@@ -182,6 +182,10 @@ fn collect_material_sources(scene: &Scene, base_dir: &std::path::Path) -> Vec<Ma
                 ),
                 (&material.occlusion_texture, TextureSemantic::Occlusion),
                 (&material.emissive_texture, TextureSemantic::Emissive),
+                (
+                    &material.specular_color_texture,
+                    TextureSemantic::SpecularColor,
+                ),
             ]
             .into_iter()
             .filter_map(|(slot, semantic)| {
@@ -292,6 +296,17 @@ pub fn convert_scene(
     let mut used_fallback_for_mat = vec![false; scene.materials.len()];
     let mut materials: Vec<ConvertedMaterial> = Vec::with_capacity(scene.materials.len());
     for (mat_idx, material) in scene.materials.iter().enumerate() {
+        if !config.load_textures {
+            let mut mat = convert_material(material, |texture_ref, _| Ok(texture_ref))?;
+            mat.textures = crate::material_converter::ConvertedMaterialTextures {
+                normal_scale: mat.textures.normal_scale,
+                occlusion_strength: mat.textures.occlusion_strength,
+                alpha_cutoff: mat.textures.alpha_cutoff,
+                ..Default::default()
+            };
+            materials.push(mat);
+            continue;
+        }
         let mat = convert_material(material, |texture_ref, semantic| {
             let key = (texture_ref.texture_index, semantic);
             let converted_index = if let Some(&index) = texture_cache.get(&key) {

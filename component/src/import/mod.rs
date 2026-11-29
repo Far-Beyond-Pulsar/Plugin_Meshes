@@ -4,6 +4,7 @@
 //! service (`asset_import::ImporterRegistration`).
 
 pub mod rig;
+pub mod settings;
 
 use std::path::{Path, PathBuf};
 
@@ -14,6 +15,7 @@ use plugin_editor_api::{SourceImage, SourceImageRole, SourceSurface, SourceUvTra
 use serde_json::Value;
 
 use crate::mesh_cache;
+use settings::Settings;
 
 pub struct ModelImporter;
 
@@ -45,15 +47,16 @@ impl Importer for ModelImporter {
         options: &OptionValues,
         previous: &Previous,
     ) -> Result<Imported, String> {
+        let settings = Settings::read(options);
         let scene = mesh_cache::load_model_scene(source, options)?;
         // A rigged model becomes a linked skeleton, skeletal mesh and
         // animations; anything else is the static mesh it always was.
         if !scene.rigs.is_empty() {
-            let surfaces = surfaces_of(&scene, source);
+            let surfaces = surfaces_of(&scene, source, settings);
             rig::import_rigs(&scene, asset, previous, surfaces)
         } else {
-            let surfaces = surfaces_of(&scene, source);
-            if scene.parts.len() > 1 {
+            let surfaces = surfaces_of(&scene, source, settings);
+            if scene.parts.len() > 1 && !settings.combine_meshes {
                 return import_parts(&scene, source, asset, previous, surfaces);
             }
             mesh_cache::write_static_mesh(scene, asset).map(|asset| Imported {
@@ -158,15 +161,24 @@ fn import_parts(
     })
 }
 
-fn role_of(semantic: helio_asset_compat::TextureSemantic) -> Option<SourceImageRole> {
+/// What the image in a source slot is for: nothing the materials import, or
+/// one or (a packed map) several roles.
+fn roles_of(
+    semantic: helio_asset_compat::TextureSemantic,
+    settings: Settings,
+) -> &'static [SourceImageRole] {
     use helio_asset_compat::TextureSemantic as T;
     match semantic {
-        T::BaseColor => Some(SourceImageRole::BaseColor),
-        T::Normal => Some(SourceImageRole::Normal),
-        T::MetallicRoughness => Some(SourceImageRole::MetallicRoughness),
-        T::Occlusion => Some(SourceImageRole::Occlusion),
-        T::Emissive => Some(SourceImageRole::Emissive),
-        T::SpecularColor | T::SpecularWeight => None,
+        T::BaseColor => &[SourceImageRole::BaseColor],
+        T::Normal => &[SourceImageRole::Normal],
+        T::MetallicRoughness => &[SourceImageRole::MetallicRoughness],
+        T::Occlusion => &[SourceImageRole::Occlusion],
+        T::Emissive => &[SourceImageRole::Emissive],
+        T::SpecularColor if settings.specular_is_orm => &[
+            SourceImageRole::MetallicRoughness,
+            SourceImageRole::Occlusion,
+        ],
+        T::SpecularColor | T::SpecularWeight => &[],
     }
 }
 
@@ -174,7 +186,11 @@ fn role_of(semantic: helio_asset_compat::TextureSemantic) -> Option<SourceImageR
 /// slots name, plus images next to the model named after the material for
 /// roles the file leaves empty. Each named image keeps its slot's UV set and
 /// UV transform. Slot `i` is the native mesh's slot `i`.
-fn surfaces_of(scene: &helio_asset_compat::ConvertedScene, source: &Path) -> Vec<SourceSurface> {
+fn surfaces_of(
+    scene: &helio_asset_compat::ConvertedScene,
+    source: &Path,
+    settings: Settings,
+) -> Vec<SourceSurface> {
     let nearby = asset_import::companion::nearby_images(source);
     let model_stem = source
         .file_stem()
@@ -192,19 +208,23 @@ fn surfaces_of(scene: &helio_asset_compat::ConvertedScene, source: &Path) -> Vec
                 images: material
                     .images
                     .iter()
-                    .filter_map(|image| {
-                        Some(SourceImage {
-                            role: role_of(image.semantic)?,
-                            path: image.path.clone(),
-                            uv_set: image.uv_channel,
-                            // The slot's `KHR_texture_transform`, in the
-                            // convention the import contract shares.
-                            transform: SourceUvTransform {
-                                offset: image.transform.offset,
-                                scale: image.transform.scale,
-                                rotation: image.transform.rotation_radians,
-                            },
-                        })
+                    .flat_map(|image| {
+                        roles_of(image.semantic, settings)
+                            .iter()
+                            .map(move |&role| SourceImage {
+                                role,
+                                path: image.path.clone(),
+                                uv_set: image.uv_channel,
+                                // The slot's `KHR_texture_transform`, in the
+                                // convention the import contract shares.
+                                transform: SourceUvTransform {
+                                    offset: image.transform.offset,
+                                    scale: image.transform.scale,
+                                    rotation: image.transform.rotation_radians,
+                                },
+                                green_down: false,
+                                strength: 1.0,
+                            })
                     })
                     .collect(),
             };
@@ -214,6 +234,13 @@ fn surfaces_of(scene: &helio_asset_compat::ConvertedScene, source: &Path) -> Vec
                 only_surface,
                 &nearby,
             );
+            for image in &mut surface.images {
+                image.green_down =
+                    settings.normals_green_down && image.role == SourceImageRole::Normal;
+                if image.role == SourceImageRole::Emissive {
+                    image.strength = settings.emissive_strength;
+                }
+            }
             surface
         })
         .collect()

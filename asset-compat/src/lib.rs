@@ -58,6 +58,10 @@ pub struct LoadConfig {
     /// transform so it acts as a unit-conversion factor (e.g. `Vec3::splat(0.01)`
     /// to convert centimetres → metres).  Defaults to `Vec3::ONE` (no change).
     pub import_scale: glam::Vec3,
+    /// Decode the source's images into [`ConvertedScene::textures`]. A caller
+    /// that only wants the files ([`ConvertedScene::material_sources`]) turns
+    /// this off: the materials then have no texture slots.
+    pub load_textures: bool,
 }
 
 impl Default for LoadConfig {
@@ -66,6 +70,7 @@ impl Default for LoadConfig {
             flip_uv_y: false,
             merge_meshes: false,
             import_scale: glam::Vec3::ONE,
+            load_textures: true,
         }
     }
 }
@@ -100,6 +105,7 @@ impl LoadConfig {
             flip_uv_y: values.bool_or(keys::FLIP_UV_V, false),
             merge_meshes: values.bool_or("merge_meshes", false),
             import_scale: glam::Vec3::splat(scale),
+            load_textures: values.bool_or("load_textures", true),
         }
     }
 }

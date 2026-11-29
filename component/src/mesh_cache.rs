@@ -356,13 +356,30 @@ pub fn option_values_from_hashmap(
     vals
 }
 
-/// Deserialize importer settings saved in an import database record.
+/// Deserialize importer settings saved in an import database record: the plain
+/// `{key: value}` object [`option_values_to_json`] writes, or the configurator's
+/// own tagged form, which the legacy options store holds.
 pub fn option_values_from_json(
     json: &serde_json::Value,
 ) -> Option<HashMap<String, Box<dyn Any + Send>>> {
-    serde_json::from_value::<helio_asset_compat::OptionValues>(json.clone())
-        .ok()
-        .map(|values| hashmap_from_option_values(&values))
+    if let Ok(values) = serde_json::from_value::<helio_asset_compat::OptionValues>(json.clone()) {
+        return Some(hashmap_from_option_values(&values));
+    }
+    json.as_object()?
+        .iter()
+        .map(|(key, value)| {
+            let value: Box<dyn Any + Send> = match value {
+                serde_json::Value::Bool(value) => Box::new(*value),
+                serde_json::Value::String(value) => Box::new(value.clone()),
+                serde_json::Value::Number(number) => match number.as_i64() {
+                    Some(integer) => Box::new(integer),
+                    None => Box::new(number.as_f64()?),
+                },
+                _ => return None,
+            };
+            Some((key.clone(), value))
+        })
+        .collect()
 }
 
 /// Serialize importer settings for storage in an import database record.
@@ -387,12 +404,63 @@ pub fn native_mesh_path(dest_dir: &Path, source: &Path) -> PathBuf {
 }
 
 /// The import-options schema advertised for source extension `ext` (no leading
-/// dot), for driving a configurator UI. `None` if the format isn't importable.
+/// dot), for driving a configurator UI: the format loader's options and the
+/// engine's own ([`crate::import::settings`]). `None` if the format isn't
+/// importable.
 pub fn options_schema(ext: &str) -> Option<OptionsSchema> {
     let helio_schema = helio_asset_compat::options_schema_for_extension(ext)?;
-    Some(OptionsSchema {
-        fields: helio_schema.fields.iter().map(convert_field).collect(),
-    })
+    let mut fields: Vec<ImportField> = helio_schema.fields.iter().map(convert_field).collect();
+    fields.extend(crate::import::settings::fields());
+    Some(OptionsSchema { fields })
+}
+
+/// An on/off import option.
+pub(crate) fn bool_field(key: &str, label: &str, doc: &str, default: bool) -> ImportField {
+    ImportField {
+        key: key.into(),
+        label: label.into(),
+        doc: doc.into(),
+        type_info: RUNTIME_TYPE_REGISTRY
+            .get::<bool>()
+            .expect("bool registered"),
+        default: Box::new(default),
+        constraints: FieldConstraints::default(),
+    }
+}
+
+/// A number import option within `range`.
+pub(crate) fn number_field(
+    key: &str,
+    label: &str,
+    doc: &str,
+    default: f64,
+    range: (f64, f64),
+) -> ImportField {
+    ImportField {
+        key: key.into(),
+        label: label.into(),
+        doc: doc.into(),
+        type_info: RUNTIME_TYPE_REGISTRY.get::<f64>().expect("f64 registered"),
+        default: Box::new(default),
+        constraints: FieldConstraints {
+            min: Some(range.0),
+            max: Some(range.1),
+            step: Some(0.5),
+        },
+    }
+}
+
+/// An import option choosing one of `choices`, the first by default.
+pub(crate) fn choice_field(key: &str, label: &str, doc: &str, choices: &[&str]) -> ImportField {
+    let owned: Vec<String> = choices.iter().map(|choice| (*choice).to_string()).collect();
+    ImportField {
+        key: key.into(),
+        label: label.into(),
+        doc: doc.into(),
+        type_info: build_enum_type_info(label, &owned),
+        default: Box::new(owned[0].clone()),
+        constraints: FieldConstraints::default(),
+    }
 }
 
 /// Whether `ext` (without leading dot) is a source model format we import.
@@ -1016,7 +1084,7 @@ fn material_slot(
             .map(|material| ImportedSurfaceMaterial {
                 base_color: material.gpu.base_color,
                 roughness: material.gpu.roughness_metallic[0],
-                metallic: material.gpu.roughness_metallic[1],
+                metallic: material.metallic_factor,
                 emissive: [
                     material.gpu.emissive[0],
                     material.gpu.emissive[1],
@@ -1118,6 +1186,27 @@ fn sectioned_asset(
         bounds,
         settings: MeshAssetSettings::default(),
     })
+}
+
+/// Keep one copy of each distinct vertex and point the indices at it. Formats
+/// that store attributes per face corner (FBX) load with three vertices per
+/// triangle, several times what the mesh needs in memory, on disk and on the
+/// GPU. Only for static geometry: skin weights are indexed by source vertex.
+fn weld_vertices(mesh: &mut MeshUpload) {
+    let source = std::mem::take(&mut mesh.vertices);
+    let mut unique: HashMap<&[u8], u32> = HashMap::with_capacity(source.len() / 3);
+    let remap: Vec<u32> = source
+        .iter()
+        .map(|vertex| {
+            *unique.entry(bytemuck::bytes_of(vertex)).or_insert_with(|| {
+                mesh.vertices.push(*vertex);
+                (mesh.vertices.len() - 1) as u32
+            })
+        })
+        .collect();
+    for index in &mut mesh.indices {
+        *index = remap[*index as usize];
+    }
 }
 
 fn unpack_snorm4x8(packed: u32) -> [f32; 3] {
@@ -1253,6 +1342,12 @@ pub fn load_model_scene(
     // bakes node transforms and emits a section table grouped by source
     // material.
     ov.set("merge_meshes", helio_asset_compat::OptionValue::Bool(true));
+    // A native mesh keeps no texels: the import hands the source's images on
+    // as files (`material_sources`), so they are not decoded here.
+    ov.set(
+        "load_textures",
+        helio_asset_compat::OptionValue::Bool(false),
+    );
     helio_asset_compat::load_scene_file_with_values(source, &ov)
         .map_err(|e| format!("import conversion failed: {e}"))
 }
@@ -1263,8 +1358,9 @@ pub fn write_static_mesh(
     scene: helio_asset_compat::ConvertedScene,
     native: &Path,
 ) -> Result<PathBuf, String> {
-    let upload = mesh_asset_from_converted_scene(scene)
+    let mut upload = mesh_asset_from_converted_scene(scene)
         .ok_or_else(|| "model contained no sectioned mesh geometry".to_string())?;
+    weld_vertices(&mut upload.geometry);
     write_mesh_asset(upload, native)
 }
 
@@ -1289,9 +1385,11 @@ pub fn write_mesh_parts(
 ) -> Result<Vec<WrittenPart>, String> {
     let mut written: Vec<WrittenPart> = Vec::new();
     for part in &scene.parts {
-        let Some((upload, source_materials)) = mesh_asset_from_part(&scene.materials, part) else {
+        let Some((mut upload, source_materials)) = mesh_asset_from_part(&scene.materials, part)
+        else {
             continue;
         };
+        weld_vertices(&mut upload.geometry);
         let mut file = format!("{stem}_{}", sanitize_file_name(&part.name));
         // Distinct meshes can share a name; the file must not.
         let mut suffix = 1;
@@ -1370,6 +1468,44 @@ pub fn import_model_to_native_default(source: &Path, dest_dir: &Path) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn welding_shares_identical_vertices_and_keeps_every_corner() {
+        let vertex = |x: f32| {
+            let mut vertex = PackedVertex::zeroed();
+            vertex.position = [x, 0.0, 0.0];
+            vertex
+        };
+        // Two triangles of an unshared quad: corners 1 and 2 appear twice.
+        let corners = [0.0, 1.0, 2.0, 2.0, 1.0, 3.0];
+        let mut mesh = MeshUpload {
+            vertices: corners.iter().map(|x| vertex(*x)).collect(),
+            indices: (0..6).collect(),
+        };
+        weld_vertices(&mut mesh);
+        assert_eq!(mesh.vertices.len(), 4);
+        let positions: Vec<f32> = mesh
+            .indices
+            .iter()
+            .map(|i| mesh.vertices[*i as usize].position[0])
+            .collect();
+        assert_eq!(positions, corners);
+    }
+
+    #[test]
+    fn saved_import_options_read_back_for_a_reimport() {
+        let mut options: HashMap<String, Box<dyn Any + Send>> = HashMap::new();
+        options.insert("generate_normals".into(), Box::new(true));
+        options.insert("unit_scale".into(), Box::new(0.5_f64));
+        options.insert("normal_map_convention".into(), Box::new(1_u64));
+        let read = option_values_from_json(&option_values_to_json(&options)).expect("reads");
+        assert_eq!(read["generate_normals"].downcast_ref::<bool>(), Some(&true));
+        assert_eq!(read["unit_scale"].downcast_ref::<f64>(), Some(&0.5));
+        assert_eq!(
+            read["normal_map_convention"].downcast_ref::<i64>(),
+            Some(&1)
+        );
+    }
 
     #[test]
     fn native_path_uses_stem_and_dot_mesh() {

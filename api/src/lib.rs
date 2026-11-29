@@ -328,6 +328,9 @@ pub const RAY_INSTANCE_MASKED: u32 = 2;
 /// [`RayInstance::flags`]: both faces are its outside (a double-sided
 /// material): a ray meeting its back has met a surface, not an inside.
 pub const RAY_INSTANCE_TWO_SIDED: u32 = 4;
+/// [`RayInstance::flags`]: its material may emit light
+/// (`helio_mats::FLAG_EMITS`): the section is a candidate emitter.
+pub const RAY_INSTANCE_EMITS: u32 = 16;
 /// [`RayInstance::flags`]: where its coordinate space slot is (bits 8..16).
 pub const RAY_INSTANCE_SPACE_SHIFT: u32 = 8;
 

@@ -35,6 +35,9 @@ pub struct ConvertedMaterialTextures {
 #[derive(Debug, Clone)]
 pub struct ConvertedMaterial {
     pub gpu: GpuMaterial,
+    /// The source's metalness. `gpu`'s metallic channel holds the specular
+    /// weight instead in the specular workflow.
+    pub metallic_factor: f32,
     pub textures: ConvertedMaterialTextures,
 }
 
@@ -230,6 +233,7 @@ where
     };
 
     Ok(ConvertedMaterial {
+        metallic_factor: material.metallic_factor,
         gpu: GpuMaterial {
             base_color: [
                 material.base_color_factor.x,

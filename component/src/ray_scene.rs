@@ -94,8 +94,8 @@ use glam::{DMat4, DVec3};
 use helio_core::{BlasGeometry, BlasManager, BlasSegment, TlasInstanceInput, TlasManager};
 use helio_mats::instance::{MaterialInstanceComponent, row_of};
 use helio_mesh_api::{
-    RAY_INSTANCE_MASKED, RAY_INSTANCE_SKINNED, RAY_INSTANCE_TWO_SIDED, RAY_SPACE_GROUP,
-    RAY_SPACE_SLOTS, RayInstance, RayProgram, RayPrograms, RayTransform,
+    RAY_INSTANCE_EMITS, RAY_INSTANCE_MASKED, RAY_INSTANCE_SKINNED, RAY_INSTANCE_TWO_SIDED,
+    RAY_SPACE_GROUP, RAY_SPACE_SLOTS, RayInstance, RayProgram, RayPrograms, RayTransform,
 };
 use helio_pass_mesh_rays::RayTracingSettings;
 use pulsar_scene_model::attachments::ComponentOwner;
@@ -192,7 +192,8 @@ enum BlasState {
 struct Surface {
     /// Blended (glass): not traced.
     blended: bool,
-    /// `RAY_INSTANCE_MASKED` and `RAY_INSTANCE_TWO_SIDED` bits.
+    /// `RAY_INSTANCE_MASKED`, `RAY_INSTANCE_TWO_SIDED` and
+    /// `RAY_INSTANCE_EMITS` bits.
     flags: u32,
     /// The program its material is evaluated by at a hit: an index of the
     /// published programs.
@@ -300,6 +301,9 @@ struct Stats {
     blases: usize,
     queued: usize,
     failed: usize,
+    /// Traced sections whose material may emit, and their triangles.
+    emitting_sections: usize,
+    emitting_triangles: u64,
     skipped: Vec<(&'static str, usize)>,
 }
 
@@ -1627,6 +1631,7 @@ impl WorldRayScene {
         let surface = row.map(|row| {
             let masked = row.flags & helio_mats::FLAG_ALPHA_TEST != 0;
             let two_sided = row.flags & helio_mats::FLAG_DOUBLE_SIDED != 0;
+            let emits = row.flags & helio_mats::FLAG_EMITS != 0;
             let program = key.map_or(RayProgram::TABLE, |key| RayProgram {
                 template: key.material_class,
                 graph_hash: key.graph_hash,
@@ -1639,7 +1644,8 @@ impl WorldRayScene {
             Surface {
                 blended: !masked && row.flags & helio_mats::FLAG_ALPHA_BLEND != 0,
                 flags: if masked { RAY_INSTANCE_MASKED } else { 0 }
-                    | if two_sided { RAY_INSTANCE_TWO_SIDED } else { 0 },
+                    | if two_sided { RAY_INSTANCE_TWO_SIDED } else { 0 }
+                    | if emits { RAY_INSTANCE_EMITS } else { 0 },
                 program: index,
             }
         });
@@ -1659,7 +1665,26 @@ impl WorldRayScene {
             .map(|(skip, n)| (skip.label(), n))
             .collect();
         skipped.sort();
+        let (mut emitting_sections, mut emitting_triangles) = (0, 0);
+        for entity in &self.slots {
+            let Some(Ok(traced)) = self.entries.get(entity).map(|e| &e.state) else {
+                continue;
+            };
+            let sections = match &traced.key {
+                BlasKey::Mesh { sections, .. }
+                | BlasKey::Deforming { sections, .. }
+                | BlasKey::Skinned { sections, .. } => sections,
+            };
+            for (row, (_, index_count, _)) in traced.rows.iter().zip(sections) {
+                if row.flags & RAY_INSTANCE_EMITS != 0 {
+                    emitting_sections += 1;
+                    emitting_triangles += u64::from(index_count / 3);
+                }
+            }
+        }
         Stats {
+            emitting_sections,
+            emitting_triangles,
             meshes: self.entries.len(),
             traced: self.slots.len(),
             rows: self.rows.len(),
@@ -1694,12 +1719,14 @@ impl WorldRayScene {
             .collect::<Vec<_>>()
             .join(", ");
         tracing::info!(
-            "Meshes: ray-traced scene: {} of {} meshes traced ({} sections, {} BLASes, {} failed){}",
+            "Meshes: ray-traced scene: {} of {} meshes traced ({} sections, {} BLASes, {} failed; {} emitting sections, {} triangles){}",
             stats.traced,
             stats.meshes,
             stats.rows,
             stats.blases,
             stats.failed,
+            stats.emitting_sections,
+            stats.emitting_triangles,
             if skipped.is_empty() {
                 String::new()
             } else {
