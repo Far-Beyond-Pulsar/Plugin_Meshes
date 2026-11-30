@@ -227,5 +227,5 @@ fn mesh_rays_occlusion(@builtin(global_invocation_id) id: vec3<u32>) {
     let through = transmittance(ray, ray_seed(id.x), cull);
     // Nothing of the meshes on the way: the row stays as it is.
     if all(through >= vec3<f32>(1.0)) { return; }
-    hits[id.x] = scene_occlusion(scene_occlusion_through(held) * through);
+    hits[id.x] = scene_occlusion(held, through);
 }
