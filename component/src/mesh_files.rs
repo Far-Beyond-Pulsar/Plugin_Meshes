@@ -84,6 +84,7 @@ pub fn load_mesh_asset_upload(path: &Path) -> Option<crate::mesh_cache::MeshAsse
         import_scale: glam::Vec3::ONE,
         // A mesh asset keeps no texels.
         load_textures: false,
+        repair_stretched_uvs: false,
     };
 
     // Try disk first.

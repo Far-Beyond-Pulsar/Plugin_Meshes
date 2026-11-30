@@ -7,6 +7,7 @@ use crate::Result;
 use helio_mesh_api::PackedVertex;
 use solid_rs::geometry::{Topology, Vertex};
 use solid_rs::scene::Mesh;
+use std::borrow::Cow;
 use std::sync::Once;
 
 static WARNED_MISSING_NORMAL: Once = Once::new();
@@ -37,15 +38,14 @@ pub fn convert_vertex(v: &Vertex, flip_uv_y: bool) -> PackedVertex {
         [0.0, 0.0]
     };
 
-    // Extract tangent XYZ and bitangent handedness sign from the Vec4.
-    // SolidRS stores tangent as Vec4 where w = bitangent sign (+1 or -1),
-    // following the MikkTSpace / FBX / glTF convention.
-    // The SolidRS FBX loader already flips V (1.0 - v) to convert from the
-    // DirectX top-left UV origin to the OpenGL bottom-left convention.
-    // Flipping V inverts the bitangent direction, so we negate w here to
-    // keep the TBN frame consistent with the flipped UVs.
+    // The source's tangent, with w the bitangent sign (MikkTSpace, FBX and
+    // glTF). A source's sign points its bitangent up the image under the UVs
+    // the loader hands over, the engine's convention (see `crate::tangents`);
+    // flipping V again here turns it over. A vertex without a tangent gets a
+    // placeholder, which [`convert_primitive`] replaces from the UVs.
     let (tangent, bitangent_sign) = if let Some(t) = v.tangent {
-        ([t.x, t.y, t.z], -t.w)
+        let sign = if flip_uv_y { -t.w } else { t.w };
+        ([t.x, t.y, t.z], sign)
     } else {
         (normal_to_tangent(normal), 1.0)
     };
@@ -132,13 +132,37 @@ pub fn convert_primitive(
         }
     }
 
-    let vertices: Vec<PackedVertex> = mesh
-        .vertices
+    let repaired = (config.repair_stretched_uvs && has_uvs)
+        .then(|| crate::uv_repair::repair(&mesh.vertices, &primitive.indices, config.flip_uv_y))
+        .flatten();
+    let (source, mut indices) = match repaired {
+        Some(repaired) => {
+            log::debug!(
+                "Mesh '{}': {} stretched triangles box projected",
+                mesh.name,
+                repaired.triangles
+            );
+            (Cow::Owned(repaired.vertices), repaired.indices)
+        }
+        None => (
+            Cow::Borrowed(mesh.vertices.as_slice()),
+            primitive.indices.clone(),
+        ),
+    };
+
+    let mut vertices: Vec<PackedVertex> = source
         .iter()
         .map(|v| convert_vertex(v, config.flip_uv_y))
         .collect();
 
-    let indices = primitive.indices.clone();
+    let lacks_tangents = indices.iter().any(|&index| {
+        source
+            .get(index as usize)
+            .is_some_and(|v| v.tangent.is_none())
+    });
+    if has_uvs && lacks_tangents {
+        generate_tangents(&source, &mut vertices, &mut indices, config.flip_uv_y);
+    }
 
     let max_index = indices.iter().max().copied().unwrap_or(0);
     let vertices_len = vertices.len();
@@ -153,6 +177,39 @@ pub fn convert_primitive(
     }
 
     Ok((vertices, indices))
+}
+
+/// Replace the tangents of `vertices` (converted from `source`) with ones that
+/// follow the UVs.
+fn generate_tangents(
+    source: &[Vertex],
+    vertices: &mut Vec<PackedVertex>,
+    indices: &mut [u32],
+    flip_uv_y: bool,
+) {
+    let converted = vertices.clone();
+    crate::tangents::generate(
+        vertices,
+        indices,
+        |i| {
+            let v = &source[i];
+            crate::tangents::Corner {
+                position: converted[i].position,
+                normal: v.normal.map_or([0.0, 1.0, 0.0], |n| [n.x, n.y, n.z]),
+                uv: converted[i].tex_coords0,
+            }
+        },
+        |i, tangent, sign| {
+            let mut v = source[i].clone();
+            // Packed as a source tangent is, so give the sign as a source
+            // would.
+            let w = if flip_uv_y { -sign } else { sign };
+            v.tangent = Some(solid_rs::glam::Vec4::new(
+                tangent[0], tangent[1], tangent[2], w,
+            ));
+            convert_vertex(&v, flip_uv_y)
+        },
+    );
 }
 
 /// Convert a SolidRS mesh to Helio vertex/index buffers (deprecated - merges all primitives)
@@ -262,5 +319,132 @@ mod tests {
         assert_eq!(packed.position, [1.0, 2.0, 3.0]);
         assert_eq!(packed.tex_coords0, [0.0, 0.0]);
         assert_eq!(packed.lightmap_uv(), [0.0, 0.0]);
+    }
+
+    fn corner(position: [f32; 3], uv: [f32; 2]) -> Vertex {
+        use solid_rs::glam::{Vec2, Vec3};
+        let mut v = Vertex::new(Vec3::from(position)).with_normal(Vec3::Y);
+        v.uvs[0] = Some(Vec2::from(uv));
+        v
+    }
+
+    fn primitive_of(
+        vertices: Vec<Vertex>,
+        indices: Vec<u32>,
+        flip_uv_y: bool,
+    ) -> (Vec<PackedVertex>, Vec<u32>) {
+        let mut mesh = Mesh::new("test");
+        mesh.vertices = vertices;
+        let primitive = solid_rs::geometry::Primitive::triangles(indices, None);
+        let config = crate::LoadConfig::default().with_uv_flip(flip_uv_y);
+        convert_primitive(&mesh, &primitive, &config).expect("converts")
+    }
+
+    fn tangent_of(v: &PackedVertex) -> glam::Vec3 {
+        let [x, y, z, _] = v.tangent.to_le_bytes().map(|b| f32::from(b as i8) / 127.0);
+        glam::Vec3::new(x, y, z)
+    }
+
+    /// The shader's bitangent for a +Y normal.
+    fn bitangent_of(v: &PackedVertex) -> glam::Vec3 {
+        glam::Vec3::Y.cross(tangent_of(v)) * v.bitangent_sign()
+    }
+
+    fn near(a: glam::Vec3, b: glam::Vec3) -> bool {
+        a.distance(b) < 0.02
+    }
+
+    /// A +Y quad with U along `u_axis` (+1 or -1 times X) and V, down the
+    /// image, along +Z.
+    fn quad(u_axis: f32) -> Vec<Vertex> {
+        let u = |x: f32| if u_axis > 0.0 { x } else { 1.0 - x };
+        [[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]]
+            .map(|[x, z]| corner([x, 0.0, z], [u(x), z]))
+            .to_vec()
+    }
+
+    #[test]
+    fn missing_tangents_follow_the_uvs() {
+        for u_axis in [1.0, -1.0] {
+            let (vertices, indices) = primitive_of(quad(u_axis), vec![0, 1, 2, 0, 2, 3], false);
+            assert_eq!(vertices.len(), 4, "one tangent a vertex: nothing splits");
+            for &i in &indices {
+                let v = &vertices[i as usize];
+                assert!(near(tangent_of(v), glam::Vec3::X * u_axis), "tangent along U");
+                // Up the image is against V, whichever way U runs.
+                assert!(near(bitangent_of(v), -glam::Vec3::Z), "{u_axis}");
+            }
+        }
+    }
+
+    #[test]
+    fn tangents_follow_the_uvs_a_second_flip_hands_over() {
+        let (vertices, indices) = primitive_of(quad(1.0), vec![0, 1, 2, 0, 2, 3], true);
+        for &i in &indices {
+            // V now runs the other way, so up the image does too.
+            assert!(near(bitangent_of(&vertices[i as usize]), glam::Vec3::Z));
+        }
+    }
+
+    #[test]
+    fn a_mirrored_uv_seam_splits_the_shared_vertices() {
+        // Two quads sharing the edge x = 0, the second's U mirrored onto the
+        // first's texels: one position, normal and UV there, two tangents.
+        let vertices = vec![
+            corner([0.0, 0.0, 0.0], [0.0, 0.0]),
+            corner([0.0, 0.0, 1.0], [0.0, 1.0]),
+            corner([1.0, 0.0, 1.0], [1.0, 1.0]),
+            corner([1.0, 0.0, 0.0], [1.0, 0.0]),
+            corner([-1.0, 0.0, 1.0], [1.0, 1.0]),
+            corner([-1.0, 0.0, 0.0], [1.0, 0.0]),
+        ];
+        let indices = vec![0, 1, 2, 0, 2, 3, 0, 5, 4, 0, 4, 1];
+        let (out, out_indices) = primitive_of(vertices, indices, false);
+        assert_eq!(out.len(), 8, "the two seam vertices are copied");
+        for (corner, &i) in out_indices.iter().enumerate() {
+            let along = if corner < 6 {
+                glam::Vec3::X
+            } else {
+                -glam::Vec3::X
+            };
+            let v = &out[i as usize];
+            assert!(near(tangent_of(v), along), "corner {corner}");
+            assert!(near(bitangent_of(v), -glam::Vec3::Z), "corner {corner}");
+        }
+    }
+
+    #[test]
+    fn stretched_uvs_are_replaced_only_when_asked_and_get_tangents() {
+        // A +Y quad with every UV at one point.
+        let mut vertices = quad(1.0);
+        for v in &mut vertices {
+            v.uvs[0] = Some(solid_rs::glam::Vec2::new(0.5, 0.5));
+        }
+        let mut mesh = Mesh::new("test");
+        mesh.vertices = vertices;
+        let primitive = solid_rs::geometry::Primitive::triangles(vec![0, 1, 2, 0, 2, 3], None);
+        let mut config = crate::LoadConfig::default();
+        let (kept, _) = convert_primitive(&mesh, &primitive, &config).expect("converts");
+        assert!(kept.iter().all(|v| v.tex_coords0 == [0.5, 0.5]));
+
+        config.repair_stretched_uvs = true;
+        let (out, indices) = convert_primitive(&mesh, &primitive, &config).expect("converts");
+        assert_eq!(out.len(), 4);
+        for &i in &indices {
+            let v = &out[i as usize];
+            // The projection from above: U along +X, V down along +Z.
+            assert!((v.tex_coords0[0] - v.position[0]).abs() < 1e-5);
+            assert!((v.tex_coords0[1] - v.position[2]).abs() < 1e-5);
+            assert!(near(tangent_of(v), glam::Vec3::X));
+            assert!(near(bitangent_of(v), -glam::Vec3::Z));
+        }
+    }
+
+    #[test]
+    fn a_source_tangent_keeps_its_sign_unless_v_is_flipped_again() {
+        let mut v = corner([0.0; 3], [0.0; 2]);
+        v.tangent = Some(solid_rs::glam::Vec4::new(1.0, 0.0, 0.0, -1.0));
+        assert_eq!(convert_vertex(&v, false).bitangent_sign(), -1.0);
+        assert_eq!(convert_vertex(&v, true).bitangent_sign(), 1.0);
     }
 }

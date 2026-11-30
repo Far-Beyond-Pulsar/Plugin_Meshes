@@ -24,6 +24,9 @@ solid-obj = { git = "https://github.com/Far-Beyond-Pulsar/Solid3D", rev = "a87fd
 solid-usd = { git = "https://github.com/Far-Beyond-Pulsar/Solid3D", rev = "a87fdf07061c159963f7c73bbe22b68fec60bc12", features = ["configurator"] }
 solid-unreal = { git = "https://github.com/Far-Beyond-Pulsar/Solid3D", rev = "a87fdf07061c159963f7c73bbe22b68fec60bc12" }
 
+# MikkTSpace tangents for sources that carry none
+bevy_mikktspace = { workspace = true }
+
 # Math and utilities
 glam.workspace = true
 log.workspace = true

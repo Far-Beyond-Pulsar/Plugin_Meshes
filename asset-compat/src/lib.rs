@@ -12,7 +12,9 @@ mod material_converter;
 mod mesh_converter;
 mod rig_converter;
 mod scene_converter;
+mod tangents;
 mod texture_loader;
+mod uv_repair;
 
 use std::io::Cursor;
 use std::path::PathBuf;
@@ -36,6 +38,9 @@ pub use scene_converter::{
 pub use texture_loader::TextureSemantic;
 
 use std::path::Path;
+
+/// The option key for [`LoadConfig::repair_stretched_uvs`].
+pub const REPAIR_STRETCHED_UVS: &str = "repair_stretched_uvs";
 
 /// Configuration for asset loading
 /// Re-exports of the Solid3D configurator types, so hosts can build import
@@ -62,6 +67,9 @@ pub struct LoadConfig {
     /// that only wants the files ([`ConvertedScene::material_sources`]) turns
     /// this off: the materials then have no texture slots.
     pub load_textures: bool,
+    /// Give triangles whose UVs are collapsed or badly stretched new, box
+    /// projected ones. This replaces authored data.
+    pub repair_stretched_uvs: bool,
 }
 
 impl Default for LoadConfig {
@@ -71,6 +79,7 @@ impl Default for LoadConfig {
             merge_meshes: false,
             import_scale: glam::Vec3::ONE,
             load_textures: true,
+            repair_stretched_uvs: false,
         }
     }
 }
@@ -106,6 +115,7 @@ impl LoadConfig {
             merge_meshes: values.bool_or("merge_meshes", false),
             import_scale: glam::Vec3::splat(scale),
             load_textures: values.bool_or("load_textures", true),
+            repair_stretched_uvs: values.bool_or(REPAIR_STRETCHED_UVS, false),
         }
     }
 }
