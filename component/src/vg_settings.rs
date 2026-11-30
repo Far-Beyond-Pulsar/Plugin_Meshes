@@ -336,6 +336,8 @@ pub fn schema() -> NamespaceSchema {
             i64::from(defaults.page_budget_mb),
         )
         .label("Page Budget (MB)")
+        // Read when the page store is made.
+        .requires_restart()
         .page("Rendering / Virtual Geometry")
         .field_type(FieldType::NumberInput {
             min: Some(f64::from(budget_min)),

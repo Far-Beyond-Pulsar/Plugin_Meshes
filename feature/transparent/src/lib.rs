@@ -55,6 +55,8 @@ struct TransparentGlobals {
 }
 
 pub struct TransparentPass {
+    /// How its materials' specular anti-aliasing widens roughness.
+    specular_aa: helio_mats::SpecularAa,
     /// The frame's integrated medium (`helio_frame_api::media`), when a
     /// media feature published one.
     media: Option<helio_frame_api::media::MediaResources>,
@@ -103,6 +105,12 @@ pub struct TransparentPass {
 }
 
 impl TransparentPass {
+    /// Build the material pipelines with the host's specular anti-aliasing.
+    pub fn with_specular_aa(mut self, specular_aa: helio_mats::SpecularAa) -> Self {
+        self.specular_aa = specular_aa;
+        self
+    }
+
     pub fn new(device: &wgpu::Device, _surface_format: wgpu::TextureFormat) -> Self {
         let material_binding = helio_mats::MaterialBindingConfig::for_device(device);
         let globals_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -341,6 +349,7 @@ impl TransparentPass {
             medium_fallback,
             medium_fallback_parameters,
             medium_sampler,
+            specular_aa: Default::default(),
             pipelines: Default::default(),
             program,
             local_templates: helio_mats::RadiantTemplateRegistry::new_transparent(),
@@ -1063,6 +1072,7 @@ impl TransparentPass {
         let reactive_mask = self.reactive_mask;
         let layout = self.pipeline_layout.clone();
         let material_binding = helio_mats::MaterialBindingConfig::for_device(device);
+        let specular_aa = self.specular_aa.constants();
         let label = format!(
             "Transparent template {} graph {:x} flags {:x}",
             key.template_id, key.graph_hash, key.feature_flags,
@@ -1170,7 +1180,10 @@ impl TransparentPass {
                         fragment: Some(wgpu::FragmentState {
                             module: &module,
                             entry_point: Some("fs_main"),
-                            compilation_options: Default::default(),
+                            compilation_options: wgpu::PipelineCompilationOptions {
+                                constants: &specular_aa,
+                                ..Default::default()
+                            },
                             targets: &targets,
                         }),
                         primitive: wgpu::PrimitiveState {

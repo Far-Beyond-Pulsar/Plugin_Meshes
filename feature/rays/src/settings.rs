@@ -42,6 +42,22 @@ pub static RAY_TRACING: Group = Group {
             1 << 18,
             "Triangles of posed skinned meshes refit a frame, nearest first; the rest keep last frame's pose in rays",
         )),
+        live(integer(
+            "build_triangles",
+            "Build Budget (triangles)",
+            "Ray Tracing",
+            (1, 1 << 30),
+            1 << 20,
+            "Triangles of newly traced meshes built a frame (at least one mesh is): more bring meshes into rays sooner, with longer frames while they load",
+        )),
+        live(integer(
+            "mesh_updates",
+            "Mesh Updates per Frame",
+            "Ray Tracing",
+            (1, 65_536),
+            256,
+            "Changed meshes the ray-traced scene takes in a frame; the rest follow in later frames",
+        )),
     ],
 };
 
@@ -56,6 +72,10 @@ pub struct RayTracingSettings {
     /// Triangles of skinned BLASes refit (or rebuilt) a frame, at least one
     /// BLAS's.
     pub skinned_refit_triangles: u64,
+    /// Triangles of new BLASes built a frame, at least one BLAS's.
+    pub build_triangles: u64,
+    /// Meshes (re-)evaluated a frame.
+    pub mesh_updates: usize,
 }
 
 impl Default for RayTracingSettings {
@@ -74,6 +94,8 @@ impl RayTracingSettings {
                 .clamp(0.0, 90.0)
                 .to_radians(),
             skinned_refit_triangles: settings.number("skinned_refit_triangles").max(1.0) as u64,
+            build_triangles: settings.number("build_triangles").max(1.0) as u64,
+            mesh_updates: settings.number("mesh_updates").max(1.0) as usize,
         }
     }
 
@@ -118,5 +140,35 @@ mod tests {
             ..s
         };
         assert!(all.traces(1e7, 0.0, 1.0), "angle 0 traces every instance");
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+    use helio_settings::Value;
+
+    #[test]
+    fn the_defaults_are_todays_budgets() {
+        let defaults = RayTracingSettings::default();
+        assert_eq!(defaults.build_triangles, 1 << 20);
+        assert_eq!(defaults.mesh_updates, 256);
+    }
+
+    #[test]
+    fn every_setting_reaches_the_projections() {
+        for setting in RAY_TRACING.settings {
+            let Value::Number(default) = setting.default else {
+                panic!("`{}` is a number", setting.key);
+            };
+            let changed = RAY_TRACING
+                .resolve(|key| (key == setting.key).then_some(Value::Number(default * 2.0)));
+            assert_ne!(
+                RayTracingSettings::from_settings(&changed),
+                RayTracingSettings::default(),
+                "`{}` reaches nothing",
+                setting.key
+            );
+        }
     }
 }

@@ -10,6 +10,13 @@ use helio_frame_api::{color, media, FrameNode, Phase};
 
 use crate::{TransparentCompositePass, TransparentPass};
 
+/// The materials' specular anti-aliasing in the graph being built.
+fn specular_aa(env: &helio_feature_api::BuildEnv<'_>) -> helio_mats::SpecularAa {
+    env.setting::<helio_mats::SpecularAa>()
+        .copied()
+        .unwrap_or_default()
+}
+
 /// Transparent meshes ([`crate`]).
 pub struct TransparentDrawers;
 
@@ -33,7 +40,8 @@ impl Feature for TransparentDrawers {
                 "Accumulates transparent meshes with weighted blended order-independent transparency.",
                 |build| {
                     let media = media::current(build.env);
-                    let pass = TransparentPass::new(build.env.device, build.env.scene_format());
+                    let pass = TransparentPass::new(build.env.device, build.env.scene_format())
+                        .with_specular_aa(specular_aa(build.env));
                     let pass = if build.env.setting::<color::ReactiveMask>().is_some() {
                         pass.with_reactive_mask()
                     } else {

@@ -8,6 +8,13 @@ use helio_frame_api::{phase_settings, FrameNode, Phase};
 
 use crate::ForwardLitPass;
 
+/// The materials' specular anti-aliasing in the graph being built.
+fn specular_aa(env: &helio_feature_api::BuildEnv<'_>) -> helio_mats::SpecularAa {
+    env.setting::<helio_mats::SpecularAa>()
+        .copied()
+        .unwrap_or_default()
+}
+
 /// Meshes lit in one forward pass ([`crate`]).
 pub struct ForwardDrawers;
 
@@ -33,7 +40,8 @@ impl Feature for ForwardDrawers {
                     if phase_settings(build.env).runs(Phase::GBuffer) {
                         return Ok(());
                     }
-                    let mut pass = ForwardLitPass::new(build.env.device, build.env.scene_format());
+                    let mut pass = ForwardLitPass::new(build.env.device, build.env.scene_format())
+                        .with_specular_aa(specular_aa(build.env));
                     pass.render_all_opaque = true;
                     pass.view = helio_frame_api::view::view_of(build.env);
                     build.graph.add_pass(Box::new(pass));

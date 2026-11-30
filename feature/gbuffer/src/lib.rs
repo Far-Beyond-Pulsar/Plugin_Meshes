@@ -79,6 +79,8 @@ pub struct GBufferGlobals {
 // ── Pass struct ───────────────────────────────────────────────────────────────
 
 pub struct GBufferPass {
+    /// How its materials' specular anti-aliasing widens roughness.
+    specular_aa: helio_mats::SpecularAa,
     /// The draw slots the vertex shader reads (see [`DrawSlots`]).
     draw_slots: DrawSlots,
     timing_query: Option<wgpu::QuerySet>,
@@ -166,6 +168,12 @@ struct Occurrences {
 }
 
 impl GBufferPass {
+    /// Build the material pipelines with the host's specular anti-aliasing.
+    pub fn with_specular_aa(mut self, specular_aa: helio_mats::SpecularAa) -> Self {
+        self.specular_aa = specular_aa;
+        self
+    }
+
     /// Draws `view` (`helio_frame_api::view::view_of`): a mirrored view's
     /// winding and a clipped view's plane.
     pub fn with_view(mut self, view: helio_core::ViewDescription) -> Self {
@@ -394,6 +402,7 @@ impl GBufferPass {
             draw_slots: DrawSlots::default(),
             timing_query: None,
             material_binding,
+            specular_aa: Default::default(),
             pipelines: Default::default(),
             wireframe_supported: device
                 .features()
@@ -1199,6 +1208,7 @@ impl GBufferPass {
             None => (self.pipeline_layout.clone(), "vs_main", "fs_main"),
         };
         let material_binding = self.material_binding;
+        let specular_aa = self.specular_aa.constants();
         let clipped = self.view.clipped;
         let front_face = helio_mesh_api::front_face(self.view.front_face(), key.feature_flags);
         let double_sided = key.feature_flags & helio_mats::FLAG_DOUBLE_SIDED != 0;
@@ -1262,10 +1272,14 @@ impl GBufferPass {
                             module: &module,
                             entry_point: Some(fragment_entry),
                             compilation_options: wgpu::PipelineCompilationOptions {
-                                constants: &[(
-                                    helio_frame_api::view::CLIP_CONSTANT,
-                                    if clipped { 1.0 } else { 0.0 },
-                                )],
+                                constants: &[
+                                    (
+                                        helio_frame_api::view::CLIP_CONSTANT,
+                                        if clipped { 1.0 } else { 0.0 },
+                                    ),
+                                    specular_aa[0],
+                                    specular_aa[1],
+                                    ],
                                 ..Default::default()
                             },
                             targets: &helio_frame_api::gbuffer::color_targets(),

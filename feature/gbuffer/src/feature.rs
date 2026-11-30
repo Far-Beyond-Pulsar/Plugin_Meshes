@@ -8,6 +8,13 @@ use helio_frame_api::{FrameNode, Phase};
 
 use crate::GBufferPass;
 
+/// The materials' specular anti-aliasing in the graph being built.
+fn specular_aa(env: &helio_feature_api::BuildEnv<'_>) -> helio_mats::SpecularAa {
+    env.setting::<helio_mats::SpecularAa>()
+        .copied()
+        .unwrap_or_default()
+}
+
 /// Meshes in the G-buffer ([`crate`]).
 pub struct GBufferDrawers;
 
@@ -35,6 +42,7 @@ impl Feature for GBufferDrawers {
                     let lightmap = helio_frame_api::gbuffer::payload(build.env)
                         == Some(helio_bake_api::LIGHTMAP_UV);
                     let mut pass = GBufferPass::new(build.env.device)
+                        .with_specular_aa(specular_aa(build.env))
                         .with_lightmap_payload(lightmap)
                         .with_view(helio_frame_api::view::view_of(build.env));
                     if let Some(templates) = build.env.setting::<helio_mats::MaterialTemplates>() {
@@ -54,6 +62,7 @@ impl Feature for GBufferDrawers {
                 "The meshes again through the frame's portal chains (helio_portal_api): each occurrence mapped by its chain, clipped to what the chain shows, with the G-buffer program's own occurrence entry points. A member only while the frame has portal chains.",
                 |build| {
                     let mut pass = GBufferPass::new(build.env.device)
+                        .with_specular_aa(specular_aa(build.env))
                         .with_view(helio_frame_api::view::view_of(build.env))
                         .portal_occurrences(build.env.device);
                     if let Some(templates) = build.env.setting::<helio_mats::MaterialTemplates>() {

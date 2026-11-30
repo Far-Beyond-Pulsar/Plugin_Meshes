@@ -109,10 +109,6 @@ use crate::components::{
 use crate::mesh_materials::MeshMaterials;
 use crate::skin_cache::{SkinCache, SkinCacheFrame};
 
-/// Triangles of new BLASes built a frame (at least one BLAS is).
-const BUILD_TRIANGLES_PER_FRAME: u64 = 1 << 20;
-/// Meshes (re-)evaluated a frame.
-const EVALUATIONS_PER_FRAME: usize = 256;
 /// Ancestors followed from a mesh's owner (as the transform hierarchy).
 const MAX_DEPTH: usize = 64;
 /// How far past the culling thresholds a traced instance stays traced.
@@ -461,7 +457,7 @@ impl WorldRayScene {
         // level loading spreads over them).
         let mut evaluated = 0;
         for entity in dirty {
-            if evaluated >= EVALUATIONS_PER_FRAME {
+            if evaluated >= self.settings.mesh_updates {
                 self.pending.insert(entity);
                 continue;
             }
@@ -1203,7 +1199,7 @@ impl WorldRayScene {
     fn build_blases(&mut self, store: &SceneGpuStore, encoder: &mut wgpu::CommandEncoder) {
         let vertex_pool = store.resolve_buffer_handle(helio_mesh_api::MESH_VERTICES.key());
         let index_pool = store.resolve_buffer_handle(helio_mesh_api::MESH_INDICES.key());
-        let mut budget = BUILD_TRIANGLES_PER_FRAME;
+        let mut budget = self.settings.build_triangles;
         let mut built_any = false;
         while let Some(key) = self.build_queue.front() {
             let Some(blas) = self.blases.get(key) else {
