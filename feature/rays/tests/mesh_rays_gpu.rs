@@ -1285,13 +1285,15 @@ fn cut_outs_stop_rays_only_where_their_alpha_passes() {
     assert!((second - 0.5).abs() < 0.1, "{second}");
 }
 
+/// The sheet's tint in [`occlusion_scene`].
+const SHEET_TINT: Vec3 = Vec3::new(0.5, 0.25, 1.0);
+
 /// Occlusion rays through a tinted sheet, a sheet then an opaque quad, a
 /// cut-out's holes and its leaves, a row another tracer tinted already, one
-/// it blocked, and a ray whose mask sees none of them.
-#[test]
-fn occlusion_rows_multiply_what_the_meshes_let_through() {
-    let Some(gpu) = gpu() else { return };
-    let tint = Vec3::new(0.5, 0.25, 1.0);
+/// it blocked, and a ray whose mask sees none of them: the scene, its
+/// materials, the rays and their rows before the meshes trace them.
+fn occlusion_scene(gpu: &Gpu) -> (Scene, Materials, Vec<SceneRay>, Vec<SceneHit>) {
+    let tint = SHEET_TINT;
     let at = |x: f32, z: f32, half: f32| {
         Mat4::from_translation(Vec3::new(x, 0.0, z)) * Mat4::from_scale(Vec3::new(half, 1.0, 1.0))
     };
@@ -1342,18 +1344,41 @@ fn occlusion_rows_multiply_what_the_meshes_let_through() {
         b: 1023 | (1023 << 10) | (1023 << 20),
         c: 0,
     };
-    let held = [clear, clear, clear, clear, half, blocked, clear];
-    let traced = trace(
+    let held = vec![clear, clear, clear, clear, half, blocked, clear];
+    (scene, table, rays.to_vec(), held)
+}
+
+/// [`occlusion_scene`]'s rays traced from rows `held`.
+fn trace_occlusion(
+    gpu: &Gpu,
+    scene: &Scene,
+    table: &Materials,
+    rays: &[SceneRay],
+    held: &[SceneHit],
+) -> Traced {
+    trace(
         gpu,
         RayClass::Occlusion,
-        &rays,
+        rays,
         rays.len() as u32,
-        Some(&held),
+        Some(held),
         None,
-        Some(&scene),
-        Some(&table),
+        Some(scene),
+        Some(table),
         1,
-    );
+    )
+}
+
+/// [`occlusion_scene`]'s rays: each row lets through what the row let
+/// through times what the meshes do.
+#[test]
+fn occlusion_rows_multiply_what_the_meshes_let_through() {
+    let Some(gpu) = gpu() else { return };
+    let tint = SHEET_TINT;
+    let (scene, table, rays, held) = occlusion_scene(gpu);
+    let clear = SceneHit::default();
+    let blocked = held[5];
+    let traced = trace_occlusion(gpu, &scene, &table, &rays, &held);
     let through = |k: usize| Vec3::from(traced.hits[k].through());
     let near = |k: usize, want: Vec3| {
         assert!(
@@ -1382,6 +1407,44 @@ fn occlusion_rows_multiply_what_the_meshes_let_through() {
         traced.hits[6], clear,
         "a movable-only ray met static casters"
     );
+}
+
+/// [`occlusion_scene`]'s rows asking about a light for a ray leaving a
+/// surface (`SceneHit::ask`, the ray-stream contract): the meshes' answer
+/// (`t`, `b`) is the unseeded rows', row for row, and the question (`a`,
+/// `c`) is the consumer's as seeded, whether the meshes stopped the ray,
+/// tinted it, let it by or found it blocked already.
+#[test]
+fn occlusion_rows_keep_the_light_and_origin_they_ask_about() {
+    let Some(gpu) = gpu() else { return };
+    let (scene, table, rays, held) = occlusion_scene(gpu);
+    let traced = trace_occlusion(gpu, &scene, &table, &rays, &held);
+    let seeded: Vec<SceneHit> = held
+        .iter()
+        .enumerate()
+        .map(|(k, row)| {
+            let k = k as u32;
+            let origin = ((k % 15 + 1) << 28) | (SceneHit::PAYLOAD - k);
+            SceneHit {
+                t: row.t,
+                b: row.b,
+                ..SceneHit::ask(0xf000_0000 | (0x0abc_def0 + k), origin)
+            }
+        })
+        .collect();
+    let asked = trace_occlusion(gpu, &scene, &table, &rays, &seeded);
+    for (k, (row, seed)) in asked.hits.iter().zip(&seeded).enumerate() {
+        assert_eq!(
+            (row.a, row.c),
+            (seed.a, seed.c),
+            "ray {k}: the light and origin it asked about"
+        );
+        assert_eq!(
+            (row.t, row.b),
+            (traced.hits[k].t, traced.hits[k].b),
+            "ray {k}: the answer"
+        );
+    }
 }
 
 /// A virtual-geometry instance traced through its proxy (the proxy pool's
