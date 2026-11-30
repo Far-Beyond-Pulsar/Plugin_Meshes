@@ -1,6 +1,7 @@
 //!use frame_ray_stream
 //!use mesh_ray_rows
 //!use mesh_ray_surface
+//!use frame_hash
 enable wgpu_ray_query;
 // The meshes' tracer of a ray stream (`helio_frame_api::rays::stream`,
 // crate docs): each ray queries the frame's TLAS from its origin up to the
@@ -89,12 +90,6 @@ fn other_space(ray: SceneRay, i: u32) -> bool {
     return i >= arrayLength(&instances) || ray_instance_space(instances[i]) + 1u != scene_ray_space(ray);
 }
 
-fn hash(x: u32) -> u32 {
-    var h = x * 747796405u + 2891336453u;
-    h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
-    return (h >> 22u) ^ h;
-}
-
 // Whether the cut-out candidate `c`, met along unit `dir` by a ray whose
 // footprint there is `width` across, is its surface: its material's alpha
 // at the hit (uv0 by the barycentrics) passes the material's cutoff, as the
@@ -129,14 +124,14 @@ fn cut_out_surface(c: RayIntersection, dir: vec3<f32>, width: f32, seed: u32) ->
     let footprint = max(width * width / slant, 1e-12);
     let lod = vga_lod_for_area(a, uv_area, area / footprint);
     let alpha = vga_alpha_level(a, uv[0] * b.x + uv[1] * b.y + uv[2] * b.z, lod);
-    let u = (f32(hash(seed ^ (c.primitive_index * 0x9e3779b9u) ^ (c.instance_index * 0x85ebca6bu)) >> 8u) + 0.5) / 16777216.0;
+    let u = (f32(frame_hash(seed ^ (c.primitive_index * 0x9e3779b9u) ^ (c.instance_index * 0x85ebca6bu)) >> 8u) + 0.5) / 16777216.0;
     return alpha > 0.001 && alpha >= mix(a.cutoff, u, saturate(lod));
 }
 
 // Ray `index`'s seed this frame: the frame's, never the stream's, so two
 // consumers' rays through one canopy draw independently of each other.
 fn ray_seed(index: u32) -> u32 {
-    return hash(index ^ trace.info.x);
+    return frame_hash(index ^ trace.info.x);
 }
 
 @compute @workgroup_size(RAY_STREAM_GROUP)

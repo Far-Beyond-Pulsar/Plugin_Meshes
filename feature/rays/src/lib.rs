@@ -222,8 +222,9 @@ pub fn shader_source(binding: MaterialBindingConfig) -> String {
 }
 
 /// What the shader resolves (`//!use` markers).
-pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 3] = [
+pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 4] = [
     helio_frame_api::rays::stream::SNIPPET,
+    helio_frame_api::sampling::HASH_SNIPPET,
     helio_mesh_api::RAY_ROWS_SNIPPET,
     helio_mesh_api::RAY_SURFACE_SNIPPET,
 ];
