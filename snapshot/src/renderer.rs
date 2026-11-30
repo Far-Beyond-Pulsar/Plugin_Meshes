@@ -593,6 +593,7 @@ async fn render_snapshot_async<P: AsRef<Path>>(
             light_function_index: -1,
             ies_angle_scale: 0.0,
             ies_angle_offset: 0.0,
+            ..Default::default()
         },
     );
     insert_light(
@@ -621,6 +622,7 @@ async fn render_snapshot_async<P: AsRef<Path>>(
             light_function_index: -1,
             ies_angle_scale: 0.0,
             ies_angle_offset: 0.0,
+            ..Default::default()
         },
     );
     scene_db.world.flush_gpu_mirror(&queue);
@@ -1092,6 +1094,7 @@ impl SnapshotBatch {
                     light_function_index: -1,
                     ies_angle_scale: 0.0,
                     ies_angle_offset: 0.0,
+                    ..Default::default()
                 })),
             );
             self.live_entities.push(light);
