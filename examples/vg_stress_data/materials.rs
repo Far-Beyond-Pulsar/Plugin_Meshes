@@ -204,7 +204,7 @@ impl Mat {
             emissive_intensity: 0.0,
         };
         match self {
-            // Polished marble: glossy, so HLFS reflections read on the floor.
+            // Polished marble: glossy, so reflections read on the floor.
             Mat::MarbleWhite => s([0.86, 0.85, 0.81, 1.0], 0.0, 0.10),
             Mat::MarbleCartago => s([0.09, 0.09, 0.10, 1.0], 0.0, 0.08),
             Mat::MarbleGrey => s([0.50, 0.50, 0.52, 1.0], 0.0, 0.12),

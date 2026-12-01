@@ -355,31 +355,22 @@ pub fn populate(world: &mut World) {
         );
         match index {
             0 => {
-                world.insert(
-                    material,
-                    crate::hlfs_capture::architectural_materials::StoneMaterial,
-                );
+                world.insert(material, crate::architectural_materials::StoneMaterial);
                 mesh.world_space_uv(2.0);
             }
             1 => {
                 world.insert(
                     material,
-                    crate::hlfs_capture::architectural_materials::CarvedStoneMaterial,
+                    crate::architectural_materials::CarvedStoneMaterial,
                 );
                 mesh.world_space_uv(1.5);
             }
             3 => {
-                world.insert(
-                    material,
-                    crate::hlfs_capture::architectural_materials::FloorMaterial,
-                );
+                world.insert(material, crate::architectural_materials::FloorMaterial);
                 mesh.world_space_uv(2.0);
             }
             4 => {
-                world.insert(
-                    material,
-                    crate::hlfs_capture::architectural_materials::WoodMaterial,
-                );
+                world.insert(material, crate::architectural_materials::WoodMaterial);
                 mesh.world_space_uv(0.8);
             }
             _ => {}
@@ -394,14 +385,7 @@ pub fn populate(world: &mut World) {
         spawn_object(world, mesh, material, Mat4::IDENTITY, 160.)
             .expect("cathedral-scale architecture");
     }
-    let glass_alpha = std::env::var("HLFS_GLASS_ALPHA")
-        .map(|value| {
-            value
-                .parse::<f32>()
-                .expect("HLFS_GLASS_ALPHA must be a number")
-        })
-        .unwrap_or(0.65);
-    assert!((0.0..=1.0).contains(&glass_alpha));
+    let glass_alpha = 0.65;
     for (mesh, colour) in panes.into_iter().zip(colours) {
         let mut material = make_material(
             [colour[0], colour[1], colour[2], glass_alpha],
@@ -412,11 +396,7 @@ pub fn populate(world: &mut World) {
         );
         material.flags |= helio_mats::FLAG_ALPHA_BLEND | helio_mats::FLAG_TRANSPARENT_ONLY;
         let material = spawn_material(world, material);
-        let transmission = if std::env::var_os("HLFS_CLEAR_GLASS").is_some() {
-            [1.0; 3]
-        } else {
-            colour.map(|c| 0.04 + 0.76 * c)
-        };
+        let transmission = colour.map(|c| 0.04 + 0.76 * c);
         world.insert(
             material,
             helio_mesh_host::ray_tracing::RayTransmission(transmission),

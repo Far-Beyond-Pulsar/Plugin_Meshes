@@ -5,7 +5,7 @@
 //! cursors, so it lives with them (moved from helio-default-passes in the
 //! layered rewrite's phase 1). Passes consume only what the renderer publishes
 //! of it ([`SceneDbRayTracing::publish`]): the TLAS, transmission rows
-//! (`helio_pass_hlfs`, Pulsar-Native#1066), each instance's row
+//! (`helio_frame_api::rays::RAY_TRANSMISSION`), each instance's row
 //! (`RayInstance`: where its triangles are, its material and the program
 //! the meshes' tracer evaluates it by at a hit) and the programs the rows
 //! name (`helio_mesh_api::RAY_PROGRAMS`).

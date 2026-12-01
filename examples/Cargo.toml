@@ -60,14 +60,6 @@ name = "indoor_cathedral_fxaa"
 path = "indoor_cathedral_fxaa.rs"
 
 [[bin]]
-name = "indoor_cathedral_fxaa_hlfs"
-path = "indoor_cathedral_fxaa_hlfs.rs"
-
-[[bin]]
-name = "indoor_cathedral_hlfs"
-path = "indoor_cathedral_hlfs.rs"
-
-[[bin]]
 name = "drone_flight"
 path = "drone_flight.rs"
 
@@ -220,7 +212,6 @@ helio-mats = { workspace = true, features = ["host-rows"] }
 helio-asset-compat = { workspace = true }
 helio-pass-tsr = { workspace = true }
 helio-pass-fxaa = { workspace = true }
-helio-pass-hlfs = { workspace = true }
 helio-pass-billboard = { workspace = true }
 helio-pass-debug-overlay = { workspace = true }
 helio-pass-perf-overlay = { workspace = true }
@@ -267,14 +258,6 @@ path = "cloud_engine.rs"
 [[bin]]
 name = "cloud_engine_curve"
 path = "cloud_engine_curve.rs"
-
-[[bin]]
-name = "monumental_arch_hlfs"
-path = "monumental_arch_hlfs.rs"
-
-[[bin]]
-name = "technology_gallery_hlfs"
-path = "technology_gallery_hlfs.rs"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 openxr = "0.21"
