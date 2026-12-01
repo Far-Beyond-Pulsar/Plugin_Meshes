@@ -1570,7 +1570,7 @@ fn a_skinned_instance_is_traced_where_its_pose_puts_it() {
         skinned_vertex: 0,
         program: 0,
         emitter: 0,
-                _pad: 0,
+        _pad: 0,
     }];
     let instances = init(
         "ray instances",
@@ -3693,8 +3693,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                         "A light batch, a stream and density questions.",
                         move |build| {
                             let batch = LightBatch::new("emitter_probe", CAPACITY);
-                            let stream =
-                                Stream::new("emitter_probe", RayClass::Nearest, CAPACITY);
+                            let stream = Stream::new("emitter_probe", RayClass::Nearest, CAPACITY);
                             let pdf_batch = LightPdfBatch::new("emitter_probe", CAPACITY, stream);
                             let mut writes = vec![batch.header, batch.queries, batch.samples];
                             writes.extend([stream.header, stream.rays, stream.hits]);
@@ -3746,11 +3745,19 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                 if !rows.queries.is_empty() {
                     ctx.write_buffer(&self.lights.queries, 0, bytemuck::cast_slice(&rows.queries));
                 }
-                ctx.write_buffer(&self.rays.header, 0, bytemuck::bytes_of(&header(rows.rays.len())));
+                ctx.write_buffer(
+                    &self.rays.header,
+                    0,
+                    bytemuck::bytes_of(&header(rows.rays.len())),
+                );
                 if !rows.rays.is_empty() {
                     ctx.write_buffer(&self.rays.rays, 0, bytemuck::cast_slice(&rows.rays));
                 }
-                ctx.write_buffer(&self.pdfs.header, 0, bytemuck::bytes_of(&header(rows.asked.len())));
+                ctx.write_buffer(
+                    &self.pdfs.header,
+                    0,
+                    bytemuck::bytes_of(&header(rows.asked.len())),
+                );
                 if !rows.asked.is_empty() {
                     ctx.write_buffer(&self.pdfs.queries, 0, bytemuck::cast_slice(&rows.asked));
                 }
@@ -4012,7 +4019,14 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                 rows.asked.clear();
                 rows.rays = at
                     .iter()
-                    .map(|p| SceneRay::new((*p + normal * 0.05).to_array(), 0.1, (-normal).to_array(), SceneRay::cone(0.0, 0.0, MASK_ALL)))
+                    .map(|p| {
+                        SceneRay::new(
+                            (*p + normal * 0.05).to_array(),
+                            0.1,
+                            (-normal).to_array(),
+                            SceneRay::cone(0.0, 0.0, MASK_ALL),
+                        )
+                    })
                     .collect();
             }
             frames.run(1, queue, scene, rays, renderer);
@@ -4026,7 +4040,10 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                 .map(|(p, n)| {
                     let mut e = 0.0;
                     for (k, y) in at.iter().enumerate() {
-                        assert!(hits[k].t > 0.0, "the quadrature's ray {k} missed the emitter");
+                        assert!(
+                            hits[k].t > 0.0,
+                            "the quadrature's ray {k} missed the emitter"
+                        );
                         let le = luminance(stream::unpack_radiance(surfaces[k].emissive));
                         let gap = *y - *p;
                         let d2 = f64::from(gap.length_squared());
@@ -4077,7 +4094,9 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 
         #[test]
         fn a_textured_emitter_lights_by_its_texels() {
-            let Some((device, queue)) = device() else { return };
+            let Some((device, queue)) = device() else {
+                return;
+            };
             let errors = device.push_error_scope(wgpu::ErrorFilter::Validation);
             let mut scene = scene_db(&device, &queue);
             // Bright where u < 1/2, dark past it.
@@ -4111,12 +4130,30 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                 // The bake, the bottom tree, the records, the tree's rebuild.
                 frames.run(12, &queue, &mut scene, &mut rays, &mut renderer);
                 let reference = quadrature(
-                    &device, &queue, &mut scene, &mut rays, &mut renderer, &frames, &rows, centre,
-                    normal, u_axis, side, 128, &points,
+                    &device,
+                    &queue,
+                    &mut scene,
+                    &mut rays,
+                    &mut renderer,
+                    &frames,
+                    &rows,
+                    centre,
+                    normal,
+                    u_axis,
+                    side,
+                    128,
+                    &points,
                 );
                 let samples = sample_at(
-                    &device, &queue, &mut scene, &mut rays, &mut renderer, &frames, &rows,
-                    &points, n,
+                    &device,
+                    &queue,
+                    &mut scene,
+                    &mut rays,
+                    &mut renderer,
+                    &frames,
+                    &rows,
+                    &points,
+                    n,
                 );
                 let found = samples.iter().flatten().filter(|s| s.found()).count();
                 assert!(found > (n as usize), "{found} samples found");
@@ -4124,7 +4161,11 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                     let (e, se) = estimate(&samples[k], point.1);
                     eprintln!(
                         "{} point {k}: sampled {e:.5} (se {se:.5}) against the quadrature's {:.5}",
-                        if mean { "mean emission" } else { "exact emission" },
+                        if mean {
+                            "mean emission"
+                        } else {
+                            "exact emission"
+                        },
                         reference[k]
                     );
                     results.push((mean, e, se, reference[k]));
@@ -4150,16 +4191,30 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 
         #[test]
         fn an_emitter_keeps_its_light_culled_and_laid_out_again() {
-            let Some((device, queue)) = device() else { return };
+            let Some((device, queue)) = device() else {
+                return;
+            };
             let errors = device.push_error_scope(wgpu::ErrorFilter::Validation);
             let mut scene = scene_db(&device, &queue);
-            spawn_box(&mut scene.world, Vec3::new(0.0, -1.0, 0.0), Vec3::splat(0.5), [0.5; 3]);
+            spawn_box(
+                &mut scene.world,
+                Vec3::new(0.0, -1.0, 0.0),
+                Vec3::splat(0.5),
+                [0.5; 3],
+            );
             // A 2 m panel 2 km away facing the origin (0.06 degrees from it:
             // past the culling radius and under its angle).
             let (centre, normal, u_axis, side) =
                 (Vec3::new(0.0, 0.0, 2000.0), -Vec3::Z, Vec3::X, 2.0);
             let strength = 10.0;
-            spawn_square(&mut scene.world, centre, normal, u_axis, side, glowing(strength, None));
+            spawn_square(
+                &mut scene.world,
+                centre,
+                normal,
+                u_axis,
+                side,
+                glowing(strength, None),
+            );
             let rows = Arc::new(Mutex::new(Rows::default()));
             let mut renderer = renderer(&device, &queue, &scene, &rows, false);
             let mut rays = SceneDbRayTracing::partial(device.clone(), queue.clone());
@@ -4197,18 +4252,42 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                     "{what}: {e} against {reference} (se {se})"
                 );
                 let light = samples.iter().find(|s| s.found()).expect("a sample").light;
-                assert!(samples.iter().filter(|s| s.found()).all(|s| s.light == light));
+                assert!(samples
+                    .iter()
+                    .filter(|s| s.found())
+                    .all(|s| s.light == light));
                 light
             };
             let culled = sample_at(
-                &device, &queue, &mut scene, &mut rays, &mut renderer, &frames, &rows, &[point], n,
+                &device,
+                &queue,
+                &mut scene,
+                &mut rays,
+                &mut renderer,
+                &frames,
+                &rows,
+                &[point],
+                n,
             );
             let light = check(&culled[0], "culled");
             // The rows laid out again: an object before... another one in.
-            spawn_box(&mut scene.world, Vec3::new(3.0, -1.0, 0.0), Vec3::splat(0.5), [0.5; 3]);
+            spawn_box(
+                &mut scene.world,
+                Vec3::new(3.0, -1.0, 0.0),
+                Vec3::splat(0.5),
+                [0.5; 3],
+            );
             frames.run(4, &queue, &mut scene, &mut rays, &mut renderer);
             let again = sample_at(
-                &device, &queue, &mut scene, &mut rays, &mut renderer, &frames, &rows, &[point], n,
+                &device,
+                &queue,
+                &mut scene,
+                &mut rays,
+                &mut renderer,
+                &frames,
+                &rows,
+                &[point],
+                n,
             );
             assert_eq!(check(&again[0], "laid out again"), light, "the same light");
             // Traced again (no eye: no culling), and its densities.
@@ -4216,7 +4295,15 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             frames.run(4, &queue, &mut scene, &mut rays, &mut renderer);
             assert_eq!(rays.culled_count(), 0);
             let traced = sample_at(
-                &device, &queue, &mut scene, &mut rays, &mut renderer, &frames, &rows, &[point], n,
+                &device,
+                &queue,
+                &mut scene,
+                &mut rays,
+                &mut renderer,
+                &frames,
+                &rows,
+                &[point],
+                n,
             );
             assert_eq!(check(&traced[0], "traced"), light, "the same light");
             {

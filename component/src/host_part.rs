@@ -286,7 +286,9 @@ impl RenderHostPart for MeshesHostPart {
                 renderer.set_scene_payload(&helio_mesh_api::RAY_PROGRAMS, rays.programs());
             }
             match rays.emitters() {
-                Some(emitters) => renderer.set_scene_payload(&helio_mesh_api::RAY_EMITTERS, emitters),
+                Some(emitters) => {
+                    renderer.set_scene_payload(&helio_mesh_api::RAY_EMITTERS, emitters)
+                }
                 None => renderer.clear_scene_payload(&helio_mesh_api::RAY_EMITTERS),
             }
         }

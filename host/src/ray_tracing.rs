@@ -624,8 +624,11 @@ impl SceneDbRayTracing {
             if let Some(key) = self.culled.get(&change.entity) {
                 match object {
                     Some(o) if CasterKey::of(o) == *key && !self.traces(o, 1.0) => {
-                        self.emitters
-                            .set_transform(entity_bits(change.entity), 0, tlas_transform(o));
+                        self.emitters.set_transform(
+                            entity_bits(change.entity),
+                            0,
+                            tlas_transform(o),
+                        );
                         continue;
                     }
                     _ => return Ok(false),
@@ -880,7 +883,9 @@ impl SceneDbRayTracing {
             let (id, first_index, base_vertex, flags) = match lookup {
                 Lookup::Pending => unsupported!("virtual geometry whose proxy is not built yet"),
                 Lookup::OverBudget => {
-                    unsupported!("virtual geometry whose proxy does not fit the scene's proxy budget")
+                    unsupported!(
+                        "virtual geometry whose proxy does not fit the scene's proxy budget"
+                    )
                 }
                 Lookup::Proxy(..) if transmits => unsupported!("transmitting virtual geometry"),
                 Lookup::Proxy(key, range) => {
@@ -1077,7 +1082,8 @@ impl SceneDbRayTracing {
                 transform: tlas_transform(object),
             });
         }
-        self.emitters.retain_owners(|owner| emitting.contains(&owner));
+        self.emitters
+            .retain_owners(|owner| emitting.contains(&owner));
         if let Some(vg) = self.vg.as_mut() {
             vg.retain(&proxies_used);
         }

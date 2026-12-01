@@ -24,9 +24,9 @@
 mod asset_types;
 mod culled_batch_frame_data;
 pub mod draw;
-mod emitters;
 mod draw_segments;
 pub mod draw_slots;
+mod emitters;
 #[cfg(feature = "host-rows")]
 pub mod host_rows;
 mod indirect_draw;
@@ -38,14 +38,14 @@ pub mod stats;
 pub use asset_types::{MeshUpload, PackedVertex, SectionedMeshUpload};
 pub use culled_batch_frame_data::CulledBatchFrameData;
 pub use draw::*;
-pub use emitters::{
-    EmitterShapeKey, EmitterTable, RayEmitter, RayEmitterShape, RayEmitters, RAY_EMITTERS,
-    RAY_EMITTER_LIVE, RAY_EMITTER_SPACE_SHIFT, RAY_EMITTER_TWO_SIDED,
-};
 pub use draw_segments::{
     front_face, DrawSegment, DrawSegments, ShadingBucket, RASTER_FLAG_REVERSED_WINDING,
 };
 pub use draw_slots::{DrawSlots, DRAW_SLOT_LAYOUT, DRAW_SLOT_LOCATION};
+pub use emitters::{
+    EmitterShapeKey, EmitterTable, RayEmitter, RayEmitterShape, RayEmitters, RAY_EMITTERS,
+    RAY_EMITTER_LIVE, RAY_EMITTER_SPACE_SHIFT, RAY_EMITTER_TWO_SIDED,
+};
 pub use indirect_draw::{multi_draw_indexed_indirect, GpuDrawCount, DRAW_INDEXED_INDIRECT_STRIDE};
 pub use object_batch_frame_data::{IndirectDispatchArgs, ObjectBatchFrameData};
 pub use portal_occurrence_frame_data::{PortalOccurrenceFrameData, PORTAL_OCCURRENCES};

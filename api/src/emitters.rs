@@ -241,7 +241,12 @@ impl EmitterTable {
     /// The owners `keep` says no to stop being emitters (a projection's
     /// rebuild keeps the slots of the sections that still emit).
     pub fn retain_owners(&mut self, mut keep: impl FnMut(u64) -> bool) {
-        let gone: Vec<u64> = self.by_owner.keys().copied().filter(|o| !keep(*o)).collect();
+        let gone: Vec<u64> = self
+            .by_owner
+            .keys()
+            .copied()
+            .filter(|o| !keep(*o))
+            .collect();
         for owner in gone {
             self.remove_owner(owner);
         }
@@ -291,7 +296,11 @@ impl EmitterTable {
 
     /// Uploads what changed since the last call and returns the frame's
     /// payload (`None` while no section emits: nothing to publish).
-    pub fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Arc<RayEmitters>> {
+    pub fn upload(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> Option<Arc<RayEmitters>> {
         if self.live == 0 {
             self.dirty_instances.clear();
             self.published = None;
@@ -303,10 +312,12 @@ impl EmitterTable {
         }
         let instance_bytes =
             (self.instances.len().max(1) * std::mem::size_of::<RayEmitter>()) as u64;
-        let shape_bytes = (self.shapes.len().max(1) * std::mem::size_of::<RayEmitterShape>()) as u64;
-        let grow = self.gpu.as_ref().is_none_or(|(i, s)| {
-            i.size() < instance_bytes || s.size() < shape_bytes
-        });
+        let shape_bytes =
+            (self.shapes.len().max(1) * std::mem::size_of::<RayEmitterShape>()) as u64;
+        let grow = self
+            .gpu
+            .as_ref()
+            .is_none_or(|(i, s)| i.size() < instance_bytes || s.size() < shape_bytes);
         if grow {
             let make = |label: &str, size: u64| {
                 device.create_buffer(&wgpu::BufferDescriptor {
@@ -407,7 +418,10 @@ mod tests {
         let a = table.set(1, 0, key(5), row(), ID, 0, false);
         let b = table.set(2, 0, key(5), row(), ID, 0, false);
         assert_ne!(a, b);
-        assert_eq!(table.instances[a as usize].shape, table.instances[b as usize].shape);
+        assert_eq!(
+            table.instances[a as usize].shape,
+            table.instances[b as usize].shape
+        );
         assert_eq!(table.live(), 2);
         // Moving keeps the slot.
         let mut moved = ID;

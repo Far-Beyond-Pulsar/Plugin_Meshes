@@ -165,9 +165,7 @@ enum Source {
     },
     /// A skinned instance's vertices in the skin cache (by its entity), its
     /// indices in the mesh pool from `first_index`.
-    Skinned {
-        first_index: u32,
-    },
+    Skinned { first_index: u32 },
 }
 
 struct Blas {
@@ -220,10 +218,7 @@ enum Skip {
 
 impl Skip {
     fn retried(self) -> bool {
-        matches!(
-            self,
-            Self::Unloaded | Self::Unmirrored | Self::NoMaterials
-        )
+        matches!(self, Self::Unloaded | Self::Unmirrored | Self::NoMaterials)
     }
 
     fn label(self) -> &'static str {
@@ -867,11 +862,7 @@ impl WorldRayScene {
                 first_index: *first,
                 index_count: *count,
                 material: entity_bits(material),
-                revision: self
-                    .material_revisions
-                    .get(&material)
-                    .copied()
-                    .unwrap_or(0),
+                revision: self.material_revisions.get(&material).copied().unwrap_or(0),
             };
             let shape = RayEmitterShape {
                 first_index: row.first_index,
@@ -1094,7 +1085,7 @@ impl WorldRayScene {
                     skinned_vertex: skin.cache_vertex,
                     program: surface.program,
                     emitter: 0,
-                _pad: 0,
+                    _pad: 0,
                 })
                 .collect(),
             materials: vec![material; sections.len()],
@@ -1559,12 +1550,14 @@ impl WorldRayScene {
             let owner = entity_bits(*entity);
             let emitters = &self.emitters;
             self.rows
-                .extend(traced.rows.iter().enumerate().map(|(section, row)| RayInstance {
-                    instance: slot as u32,
-                    emitter: emitters
-                        .slot(owner, section as u32)
-                        .map_or(0, |emitter| emitter + 1),
-                    ..*row
+                .extend(traced.rows.iter().enumerate().map(|(section, row)| {
+                    RayInstance {
+                        instance: slot as u32,
+                        emitter: emitters
+                            .slot(owner, section as u32)
+                            .map_or(0, |emitter| emitter + 1),
+                        ..*row
+                    }
                 }));
         }
         if groups != self.space_groups || self.space_groups_buffer.is_none() {

@@ -48,9 +48,9 @@ use helio_core::{PassContext, PrepareContext, RenderPass, ResourceKey, Result as
 use helio_feature_api::NodeBuild;
 use helio_frame_api::rays::light_samples::{
     self, BottomBuffers, BottomBuild, LightBatch, LightPdfBatch, LightRecord, LightRecords,
-    LightSampler, LightTreeNode, RecordsFrame, SamplerId, BOTTOM_INFO_STRIDE,
-    BOTTOM_NODE_ALIGN, BOTTOM_RECORD_ALIGN, CHANGES_HEADER_WORDS, LIGHT_TREE_INFO,
-    LIGHT_TREE_LEAVES, LIGHT_TREE_NODES,
+    LightSampler, LightTreeNode, RecordsFrame, SamplerId, BOTTOM_INFO_STRIDE, BOTTOM_NODE_ALIGN,
+    BOTTOM_RECORD_ALIGN, CHANGES_HEADER_WORDS, LIGHT_TREE_INFO, LIGHT_TREE_LEAVES,
+    LIGHT_TREE_NODES,
 };
 use helio_frame_api::rays::stream::{
     self, RayClass, SceneHit, SceneRay, SceneSurface, StreamHeader, SurfaceDetail, TracerId,
@@ -292,7 +292,12 @@ impl Kernel {
     }
 }
 
-fn buffer(device: &wgpu::Device, label: &str, size: u64, usage: wgpu::BufferUsages) -> wgpu::Buffer {
+fn buffer(
+    device: &wgpu::Device,
+    label: &str,
+    size: u64,
+    usage: wgpu::BufferUsages,
+) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
         size: size.max(16),
@@ -491,8 +496,18 @@ impl Bake {
                 StreamHeader::BYTES,
                 STORAGE | wgpu::BufferUsages::INDIRECT,
             ),
-            rays: buffer(device, "Mesh emitter bake rays", r * SceneRay::BYTES, STORAGE),
-            hits: buffer(device, "Mesh emitter bake hits", r * SceneHit::BYTES, STORAGE),
+            rays: buffer(
+                device,
+                "Mesh emitter bake rays",
+                r * SceneRay::BYTES,
+                STORAGE,
+            ),
+            hits: buffer(
+                device,
+                "Mesh emitter bake hits",
+                r * SceneHit::BYTES,
+                STORAGE,
+            ),
             surfaces: buffer(
                 device,
                 "Mesh emitter bake surfaces",
@@ -573,7 +588,12 @@ impl EmitterRecordsPass {
                 p,
                 wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             ),
-            unused: buffer(device, "Mesh emitter unused", 64, wgpu::BufferUsages::STORAGE),
+            unused: buffer(
+                device,
+                "Mesh emitter unused",
+                64,
+                wgpu::BufferUsages::STORAGE,
+            ),
             state: RecordsState::new(device, queue),
             bake: None,
             surfaces: MeshHitSurfaces::new(device, programs, SurfaceDetail::Diffuse, RESOLVE),
@@ -671,7 +691,12 @@ impl RenderPass for EmitterRecordsPass {
         if slots > state.capacity {
             let capacity = slots.next_power_of_two();
             let c = u64::from(capacity);
-            state.records = buffer(ctx.device, "Mesh emitter records", c * LightRecord::BYTES, STORAGE);
+            state.records = buffer(
+                ctx.device,
+                "Mesh emitter records",
+                c * LightRecord::BYTES,
+                STORAGE,
+            );
             state.changes = buffer(
                 ctx.device,
                 "Mesh emitter record changes",
@@ -781,10 +806,34 @@ impl RenderPass for EmitterRecordsPass {
         let records = u64::from(state.record_pool.capacity);
         let nodes = u64::from(state.node_pool.capacity);
         let infos = shapes.len().max(1) as u64;
-        Self::grow(device, &mut copies, &mut state.bottom.records, "Mesh emitter triangles", records * LightRecord::BYTES);
-        Self::grow(device, &mut copies, &mut state.bottom.leaves, "Mesh emitter bottom leaves", records * 4);
-        Self::grow(device, &mut copies, &mut state.bottom.nodes, "Mesh emitter bottom nodes", nodes * LightTreeNode::BYTES);
-        Self::grow(device, &mut copies, &mut state.bottom.infos, "Mesh emitter bottom infos", infos * BOTTOM_INFO_STRIDE);
+        Self::grow(
+            device,
+            &mut copies,
+            &mut state.bottom.records,
+            "Mesh emitter triangles",
+            records * LightRecord::BYTES,
+        );
+        Self::grow(
+            device,
+            &mut copies,
+            &mut state.bottom.leaves,
+            "Mesh emitter bottom leaves",
+            records * 4,
+        );
+        Self::grow(
+            device,
+            &mut copies,
+            &mut state.bottom.nodes,
+            "Mesh emitter bottom nodes",
+            nodes * LightTreeNode::BYTES,
+        );
+        Self::grow(
+            device,
+            &mut copies,
+            &mut state.bottom.infos,
+            "Mesh emitter bottom infos",
+            infos * BOTTOM_INFO_STRIDE,
+        );
         Self::grow(
             device,
             &mut copies,
@@ -938,7 +987,8 @@ impl RenderPass for EmitterRecordsPass {
         let Some(payload) = self.payload.clone() else {
             return Ok(());
         };
-        let pool = |key: helio_core::BufferKey| ctx.scene_buffers.get(key).map(|h| h.buffer.clone());
+        let pool =
+            |key: helio_core::BufferKey| ctx.scene_buffers.get(key).map(|h| h.buffer.clone());
         let (Some(vertices), Some(indices)) = (
             pool(helio_mesh_api::MESH_VERTICES.key()),
             pool(helio_mesh_api::MESH_INDICES.key()),
@@ -974,7 +1024,10 @@ impl RenderPass for EmitterRecordsPass {
         };
         let slots = payload.instance_slots;
         let groups = |n: u32| n.div_ceil(64);
-        let materials_rows = ctx.scene_buffers.get(helio_mats::MATERIALS.key()).map(|h| h.buffer.clone());
+        let materials_rows = ctx
+            .scene_buffers
+            .get(helio_mats::MATERIALS.key())
+            .map(|h| h.buffer.clone());
         let textures = ctx
             .registry
             .get::<MaterialTextureBindings<'_>>(helio_mats::material_textures());
@@ -995,7 +1048,9 @@ impl RenderPass for EmitterRecordsPass {
             pass.dispatch_workgroups(groups(slots), 1, 1);
         }
         if let (true, Some(bake)) = (self.plan.rows > 0, bake) {
-            let rows = self.bake_rows.group(&self.cache, &device, &self.params, &by);
+            let rows = self
+                .bake_rows
+                .group(&self.cache, &device, &self.params, &by);
             {
                 let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("Mesh emitter bake"),
@@ -1024,7 +1079,9 @@ impl RenderPass for EmitterRecordsPass {
                 }),
                 materials_rows.as_ref().zip(textures),
             );
-            let power = self.bake_power.group(&self.cache, &device, &self.params, &by);
+            let power = self
+                .bake_power
+                .group(&self.cache, &device, &self.params, &by);
             let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("Mesh emitter bake power"),
                 timestamp_writes: None,
@@ -1112,7 +1169,12 @@ fn evaluate_pipelines(build: &mut NodeBuild<'_, '_>) -> Arc<EvaluatePipelines> {
                     &[1, 2, 3, 4, 5, 6, 7, 8, 20, 21, 22, 23, 24, 26, 27, 28],
                     &[25],
                 ),
-                unused: buffer(&device, "Mesh emitter unused", 64, wgpu::BufferUsages::STORAGE),
+                unused: buffer(
+                    &device,
+                    "Mesh emitter unused",
+                    64,
+                    wgpu::BufferUsages::STORAGE,
+                ),
             })
         })
         .clone()
@@ -1199,8 +1261,18 @@ impl EmitterEvaluatePass {
                 wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             ),
             surfaces: MeshHitSurfaces::new(device, programs, SurfaceDetail::Diffuse, RESOLVE),
-            rays: buffer(device, "Mesh emitter points", rows * SceneRay::BYTES, STORAGE),
-            hits: buffer(device, "Mesh emitter point hits", rows * SceneHit::BYTES, STORAGE),
+            rays: buffer(
+                device,
+                "Mesh emitter points",
+                rows * SceneRay::BYTES,
+                STORAGE,
+            ),
+            hits: buffer(
+                device,
+                "Mesh emitter point hits",
+                rows * SceneHit::BYTES,
+                STORAGE,
+            ),
             resolved: buffer(
                 device,
                 "Mesh emitter point surfaces",
@@ -1302,9 +1374,18 @@ impl RenderPass for EmitterEvaluatePass {
                 _ => unused,
             })
         };
-        let draw = self.pipelines.draw.group(&self.cache, &device, &self.params, &by);
-        let finish = self.pipelines.finish.group(&self.cache, &device, &self.params, &by);
-        let materials_rows = ctx.scene_buffers.get(helio_mats::MATERIALS.key()).map(|h| h.buffer.clone());
+        let draw = self
+            .pipelines
+            .draw
+            .group(&self.cache, &device, &self.params, &by);
+        let finish = self
+            .pipelines
+            .finish
+            .group(&self.cache, &device, &self.params, &by);
+        let materials_rows = ctx
+            .scene_buffers
+            .get(helio_mats::MATERIALS.key())
+            .map(|h| h.buffer.clone());
         let textures = ctx
             .registry
             .get::<MaterialTextureBindings<'_>>(helio_mats::material_textures());
@@ -1482,7 +1563,10 @@ impl RenderPass for EmitterDensityPass {
                 _ => unused,
             })
         };
-        let group = self.pipelines.density.group(&self.cache, &device, &self.params, &by);
+        let group = self
+            .pipelines
+            .density
+            .group(&self.cache, &device, &self.params, &by);
         let mut cmds = ctx.graphics_cmds();
         let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("Mesh emitter densities"),
