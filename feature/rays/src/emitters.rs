@@ -1033,8 +1033,8 @@ impl RenderPass for EmitterRecordsPass {
             .get::<MaterialTextureBindings<'_>>(helio_mats::material_textures());
         let mut cmds = ctx.graphics_cmds();
         if self.plan.write {
-            let rows = self.rows.group(&self.cache, &device, &self.params, &by);
-            let records = self.records.group(&self.cache, &device, &self.params, &by);
+            let rows = self.rows.group(&self.cache, &device, &self.params, by);
+            let records = self.records.group(&self.cache, &device, &self.params, by);
             cmds.clear_buffer(&state.changes, 0, Some(u64::from(CHANGES_HEADER_WORDS) * 4));
             let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("Mesh emitter records"),
@@ -1048,9 +1048,7 @@ impl RenderPass for EmitterRecordsPass {
             pass.dispatch_workgroups(groups(slots), 1, 1);
         }
         if let (true, Some(bake)) = (self.plan.rows > 0, bake) {
-            let rows = self
-                .bake_rows
-                .group(&self.cache, &device, &self.params, &by);
+            let rows = self.bake_rows.group(&self.cache, &device, &self.params, by);
             {
                 let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("Mesh emitter bake"),
@@ -1081,7 +1079,7 @@ impl RenderPass for EmitterRecordsPass {
             );
             let power = self
                 .bake_power
-                .group(&self.cache, &device, &self.params, &by);
+                .group(&self.cache, &device, &self.params, by);
             let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("Mesh emitter bake power"),
                 timestamp_writes: None,
@@ -1377,11 +1375,11 @@ impl RenderPass for EmitterEvaluatePass {
         let draw = self
             .pipelines
             .draw
-            .group(&self.cache, &device, &self.params, &by);
+            .group(&self.cache, &device, &self.params, by);
         let finish = self
             .pipelines
             .finish
-            .group(&self.cache, &device, &self.params, &by);
+            .group(&self.cache, &device, &self.params, by);
         let materials_rows = ctx
             .scene_buffers
             .get(helio_mats::MATERIALS.key())
@@ -1566,7 +1564,7 @@ impl RenderPass for EmitterDensityPass {
         let group = self
             .pipelines
             .density
-            .group(&self.cache, &device, &self.params, &by);
+            .group(&self.cache, &device, &self.params, by);
         let mut cmds = ctx.graphics_cmds();
         let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("Mesh emitter densities"),

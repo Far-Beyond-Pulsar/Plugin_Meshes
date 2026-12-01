@@ -131,6 +131,7 @@ impl EmitterTable {
     /// is `row`, its serial the table's), placed by `transform` (a TLAS row)
     /// in space slot `space`, both faces emitting when `two_sided`. Its slot,
     /// kept while the section lives.
+    #[allow(clippy::too_many_arguments)]
     pub fn set(
         &mut self,
         owner: u64,
