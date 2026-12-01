@@ -1,0 +1,1564 @@
+//! The emissive meshes as lights: the meshes' answer to the frame's light
+//! contract (`helio_frame_api::rays::light_samples`), the sampler
+//! [`SAMPLER`].
+//!
+//! - **Records** ([`EmitterRecordsPass`]): one record an emitting section
+//!   instance (`helio_mesh_api::RAY_EMITTERS`, published by the meshes'
+//!   projections at stable slots, culled sections too), at its slot:
+//!   `RECORD_INSTANCE`, the root of its shape's bottom-level tree taken to
+//!   the frame by its transform. A re-layout of the TLAS moves nothing here;
+//!   a section the projection culls from the rays keeps its light.
+//! - **Bottom-level trees**: a shape (a section's triangles under one
+//!   material) is baked once: `BAKE_POINTS` stratified points a triangle,
+//!   shaded by the meshes' hit programs (`MeshHitSurfaces`, the material's
+//!   emission at each, textures at each stratum's footprint), give each
+//!   triangle a record of its area times its mean emitted luminance; the
+//!   frame's tree builds the tree over them (`BottomBuild`: one builder for
+//!   every tree of the frame). Baked again only when the shape changes
+//!   (another material, new positions), a budget of triangles a frame.
+//! - **Evaluation** ([`EmitterEvaluatePass`]): for a query whose chosen
+//!   record is an instance, the bottom tree's descent picks a triangle
+//!   (`light_bottom_choose`), a point on it uniform by area, and the point's
+//!   **exact** emission is resolved by the meshes' hit programs as a hit of
+//!   the ray from the query to it: a textured emitter lights by its texels,
+//!   never by its triangle's mean (the mean is the tree's importance only).
+//! - **Densities** ([`EmitterDensityPass`]): a ray whose nearest hit is an
+//!   emitter (its row names its slot, `RayInstance::emitter`) gets the
+//!   density the light technique gives its direction at the point it left:
+//!   the tree's probability of the instance, the bottom tree's of the
+//!   triangle, and the point's area density as a solid angle.
+//!
+//! **Tier**: the meshes' tracer answers occlusion rays only with hardware
+//! ray queries; without them an emitter has no occluders to be shadowed by,
+//! so the sampler answers no batch there and emission stays emission at
+//! hits.
+//!
+//! What scales with what: records, one dispatch over the slots on a frame
+//! the emitters changed (the projection's cadence) or a shape finished
+//! baking; a bake, its shape's triangles times `BAKE_POINTS` hit-program
+//! evaluations once; a choice, the top tree's descent plus the bottom
+//! tree's (O(log triangles)); a sample's emission, one hit-program
+//! evaluation; memory, a record, two nodes and a leaf word a triangle of each
+//! shape (not of each instance).
+
+use std::sync::Arc;
+
+use bytemuck::{Pod, Zeroable};
+use helio_core::{PassContext, PrepareContext, RenderPass, ResourceKey, Result as HelioResult};
+use helio_feature_api::NodeBuild;
+use helio_frame_api::rays::light_samples::{
+    self, BottomBuffers, BottomBuild, LightBatch, LightPdfBatch, LightRecord, LightRecords,
+    LightSampler, LightTreeNode, RecordsFrame, SamplerId, BOTTOM_INFO_STRIDE,
+    BOTTOM_NODE_ALIGN, BOTTOM_RECORD_ALIGN, CHANGES_HEADER_WORDS, LIGHT_TREE_INFO,
+    LIGHT_TREE_LEAVES, LIGHT_TREE_NODES,
+};
+use helio_frame_api::rays::stream::{
+    self, RayClass, SceneHit, SceneRay, SceneSurface, StreamHeader, SurfaceDetail, TracerId,
+};
+use helio_mats::MaterialTextureBindings;
+use helio_mesh_api::{RayEmitterShape, RayEmitters, RayInstance, RayTransform, RAY_EMITTERS};
+
+use crate::surfaces::{HitPrograms, MeshHitScene, MeshHitSurfaces, SharedHitPrograms};
+use crate::{mesh_rays_supported, storage, StreamBindings};
+
+/// The sampler's name (`light_samples::id_of`).
+pub const SAMPLER: &str = "emissive meshes";
+/// Stratified points a triangle the bake shades (a 4 x 4 grid of the
+/// triangle's area). Matches `BAKE_POINTS` in `emitter_records.wgsl`.
+pub const BAKE_POINTS: u32 = 16;
+/// Triangles a frame's bake shades at most (a shape larger than this bakes
+/// over several frames).
+pub const BAKE_TRIANGLES: u32 = 16384;
+/// The tracer id the private streams' hits carry (the hit programs shade
+/// the rows that name it; `RESOLVE_TRACER` in the shaders).
+const RESOLVE: TracerId = TracerId(1);
+/// `BOTTOM_INFO_STRIDE` in words (`INFO_WORDS` in the shaders).
+#[cfg(test)]
+const INFO_WORDS: u64 = BOTTOM_INFO_STRIDE / 4;
+
+/// The sampler's private graph resources (its records pass publishes them,
+/// its evaluation and density passes read them).
+const TREES: &str = "mesh_emitter_trees";
+const BOTTOM_NODES: &str = "mesh_emitter_bottom_nodes";
+const BOTTOM_LEAVES: &str = "mesh_emitter_bottom_leaves";
+const BOTTOM_INFOS: &str = "mesh_emitter_bottom_infos";
+const TRI_RECORDS: &str = "mesh_emitter_triangles";
+const RESOLVE_ROWS: &str = "mesh_emitter_resolve_rows";
+const RESOLVE_TRANSFORMS: &str = "mesh_emitter_resolve_transforms";
+
+/// The snippets the sampler's shaders are built with.
+const SNIPPETS: [helio_core::shader::ShaderSnippet; 9] = [
+    stream::SNIPPET,
+    stream::SURFACE_SNIPPET,
+    helio_frame_api::gbuffer::SURFACE_SNIPPET,
+    helio_frame_api::sampling::HASH_SNIPPET,
+    light_samples::SNIPPET,
+    light_samples::RECORDS_SNIPPET,
+    light_samples::BOTTOM_SNIPPET,
+    helio_mesh_api::RAY_ROWS_SNIPPET,
+    helio_mesh_api::RAY_SURFACE_SNIPPET,
+];
+const EVALUATE_SNIPPETS: [helio_core::shader::ShaderSnippet; 10] = [
+    stream::SNIPPET,
+    stream::SURFACE_SNIPPET,
+    helio_frame_api::gbuffer::SURFACE_SNIPPET,
+    helio_frame_api::sampling::HASH_SNIPPET,
+    light_samples::SNIPPET,
+    light_samples::RECORDS_SNIPPET,
+    light_samples::TREE_SNIPPET,
+    light_samples::BOTTOM_SNIPPET,
+    helio_mesh_api::RAY_ROWS_SNIPPET,
+    helio_mesh_api::RAY_SURFACE_SNIPPET,
+];
+const RECORDS_SHADER: &str = include_str!("../shaders/emitter_records.wgsl");
+const EVALUATE_SHADER: &str = include_str!("../shaders/emitter_evaluate.wgsl");
+
+/// Measurement only, a renderer feature setting: samples shaded by their
+/// triangle's mean emitted luminance (grey) instead of the material's
+/// emission at the point: the biased shortcut the tests show against the
+/// exact one.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MeanEmission;
+
+/// The emissive meshes' [`LightSampler`] (what [`crate::MeshRays`]
+/// registers).
+pub fn sampler() -> LightSampler {
+    LightSampler {
+        name: SAMPLER,
+        supported: Arc::new(|env| mesh_rays_supported(env.device)),
+        records: Arc::new(
+            |build: &mut NodeBuild<'_, '_>, records: &LightRecords, id: SamplerId| {
+                let programs = hit_programs(build);
+                let (device, queue) = (build.env.device.clone(), build.env.queue.clone());
+                build.graph.add_pass(Box::new(EmitterRecordsPass::new(
+                    &device,
+                    &queue,
+                    records.clone(),
+                    id,
+                    programs,
+                )));
+                Ok(())
+            },
+        ),
+        evaluate: Arc::new(
+            |build: &mut NodeBuild<'_, '_>, batch: &LightBatch, id: SamplerId| {
+                let mean = build.env.setting::<MeanEmission>().is_some();
+                let programs = hit_programs(build);
+                let pipelines = evaluate_pipelines(build);
+                let device = build.env.device.clone();
+                build.graph.add_pass(Box::new(EmitterEvaluatePass::new(
+                    &device, pipelines, programs, *batch, id, mean,
+                )));
+                Ok(())
+            },
+        ),
+        pdf: Some(Arc::new(
+            |build: &mut NodeBuild<'_, '_>, batch: &LightPdfBatch, id: SamplerId| {
+                if batch.stream.class != RayClass::Nearest {
+                    return Ok(false);
+                }
+                let Some(tracer) = stream::id_of(build.env, crate::TRACER) else {
+                    return Ok(false);
+                };
+                let pipelines = evaluate_pipelines(build);
+                let device = build.env.device.clone();
+                build.graph.add_pass(Box::new(EmitterDensityPass::new(
+                    &device, pipelines, *batch, id, tracer,
+                )));
+                Ok(true)
+            },
+        )),
+    }
+}
+
+/// The graph's hit programs (one set, shared with the tracer's surfaces).
+fn hit_programs(build: &mut NodeBuild<'_, '_>) -> Arc<HitPrograms> {
+    let templates = build
+        .env
+        .setting::<helio_mats::MaterialTemplates>()
+        .map(|templates| templates.opaque.clone());
+    let (device, queue) = (build.env.device.clone(), build.env.queue.clone());
+    build
+        .env
+        .shared(|| SharedHitPrograms(None))
+        .0
+        .get_or_insert_with(|| Arc::new(HitPrograms::new(&device, &queue, templates)))
+        .clone()
+}
+
+/// Whether the frame has an emitter (the sampler's passes' membership).
+fn has_emitters(scene: &mut helio_core::graph::SceneContent<'_>) -> bool {
+    scene
+        .scene_buffers()
+        .and_then(|buffers| buffers.payload(&RAY_EMITTERS))
+        .is_some_and(|emitters| emitters.live > 0)
+}
+
+// ── Layouts ─────────────────────────────────────────────────────────────────
+
+fn uniform(binding: u32, size: u64) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: wgpu::BufferSize::new(size),
+        },
+        count: None,
+    }
+}
+
+/// A kernel's layout and pipeline: `reads` and `writes` its storage
+/// bindings, 0 its uniform of `params` bytes.
+struct Kernel {
+    layout: wgpu::BindGroupLayout,
+    pipeline: helio_core::shader::DeferredCompute,
+    bindings: Vec<u32>,
+}
+
+impl Kernel {
+    fn new(
+        device: &wgpu::Device,
+        module: &wgpu::ShaderModule,
+        entry: &str,
+        params: u64,
+        reads: &[u32],
+        writes: &[u32],
+    ) -> Self {
+        let mut entries = vec![uniform(0, params)];
+        entries.extend(reads.iter().map(|b| storage(*b, true)));
+        entries.extend(writes.iter().map(|b| storage(*b, false)));
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(entry),
+            entries: &entries,
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some(entry),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let pipeline = helio_core::shader::create_compute_pipeline_deferred(
+            device,
+            wgpu::ComputePipelineDescriptor {
+                label: Some(entry),
+                layout: Some(&pipeline_layout),
+                module,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: None,
+            },
+        );
+        let mut bindings = vec![0];
+        bindings.extend_from_slice(reads);
+        bindings.extend_from_slice(writes);
+        Self {
+            layout,
+            pipeline,
+            bindings,
+        }
+    }
+
+    /// The kernel's bind group: `params` at 0, `buffer(b)` at each of its
+    /// storage bindings.
+    fn group<'a>(
+        &self,
+        cache: &helio_core::gpu_cache::GpuCache,
+        device: &wgpu::Device,
+        params: &wgpu::Buffer,
+        buffer: impl Fn(u32) -> &'a wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        let entries: Vec<wgpu::BindGroupEntry<'_>> = self
+            .bindings
+            .iter()
+            .map(|b| wgpu::BindGroupEntry {
+                binding: *b,
+                resource: if *b == 0 {
+                    params.as_entire_binding()
+                } else {
+                    buffer(*b).as_entire_binding()
+                },
+            })
+            .collect();
+        cache.bind_group(
+            device,
+            &wgpu::BindGroupDescriptor {
+                label: Some("Mesh emitters"),
+                layout: &self.layout,
+                entries: &entries,
+            },
+        )
+    }
+}
+
+fn buffer(device: &wgpu::Device, label: &str, size: u64, usage: wgpu::BufferUsages) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: size.max(16),
+        usage,
+        mapped_at_creation: false,
+    })
+}
+
+const STORAGE: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE
+    .union(wgpu::BufferUsages::COPY_DST)
+    .union(wgpu::BufferUsages::COPY_SRC);
+
+// ── Records ─────────────────────────────────────────────────────────────────
+
+/// `Params` (`emitter_records.wgsl`).
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct RecordsParams {
+    slots: u32,
+    sampler: u32,
+    moved: u32,
+    batch: u32,
+    rows: u32,
+    _pad: [u32; 3],
+    delta: [f32; 4],
+}
+
+/// `EmitterTree` (both shaders): a shape's bottom tree in the sampler's
+/// buffers.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+struct EmitterTree {
+    node_base: u32,
+    record_base: u32,
+    triangles: u32,
+    built: u32,
+}
+
+/// First-fit ranges of a pool of slots, merged when freed.
+#[derive(Default)]
+struct Ranges {
+    capacity: u32,
+    free: Vec<(u32, u32)>,
+}
+
+impl Ranges {
+    /// `len` slots starting on a multiple of `align`, if they fit.
+    fn take(&mut self, len: u32, align: u32) -> Option<u32> {
+        for i in 0..self.free.len() {
+            let (start, size) = self.free[i];
+            let at = start.div_ceil(align) * align;
+            if at + len <= start + size {
+                self.free.remove(i);
+                if at > start {
+                    self.free.push((start, at - start));
+                }
+                if at + len < start + size {
+                    self.free.push((at + len, start + size - at - len));
+                }
+                self.free.sort_unstable();
+                return Some(at);
+            }
+        }
+        None
+    }
+
+    fn give(&mut self, start: u32, len: u32) {
+        self.free.push((start, len));
+        self.free.sort_unstable();
+        let mut merged: Vec<(u32, u32)> = Vec::with_capacity(self.free.len());
+        for (s, l) in self.free.drain(..) {
+            match merged.last_mut() {
+                Some((ms, ml)) if *ms + *ml == s => *ml += l,
+                _ => merged.push((s, l)),
+            }
+        }
+        self.free = merged;
+    }
+
+    /// The pool grown to `capacity` (the new slots free).
+    fn grow(&mut self, capacity: u32) {
+        if capacity > self.capacity {
+            let old = self.capacity;
+            self.capacity = capacity;
+            self.give(old, capacity - old);
+        }
+    }
+}
+
+/// A shape as the sampler holds it: its serial, its ranges, how far its
+/// bake got, whether its tree was asked for and is built.
+#[derive(Clone, Copy, Default)]
+struct Shape {
+    serial: u32,
+    triangles: u32,
+    record_base: u32,
+    node_base: u32,
+    baked: u32,
+    asked: bool,
+    built: bool,
+}
+
+/// The records pass's persistent state (swapped whole across graph
+/// rebuilds).
+struct RecordsState {
+    /// Slots the records buffers hold, and their generation.
+    capacity: u32,
+    generation: u64,
+    records: wgpu::Buffer,
+    changes: wgpu::Buffer,
+    resolve_rows: wgpu::Buffer,
+    resolve_transforms: wgpu::Buffer,
+    /// The bottom trees: their records, nodes, leaves, infos and the
+    /// trees' rows, by shape slot.
+    bottom: BottomBuffers,
+    trees: wgpu::Buffer,
+    record_pool: Ranges,
+    node_pool: Ranges,
+    shapes: Vec<Shape>,
+    tree_rows: Vec<EmitterTree>,
+    /// The projection's shape list last synced, the shapes waiting for their
+    /// bake, and those whose tree was asked for (built by next frame).
+    seen: Option<Arc<Vec<RayEmitterShape>>>,
+    to_bake: std::collections::VecDeque<(u32, u32)>,
+    asked: Vec<(u32, u32)>,
+    /// The bake's instance rows, one a shape slot, and the identity
+    /// transform they name.
+    bake_rows: wgpu::Buffer,
+    identity: wgpu::Buffer,
+    /// What the records were last written from, and the frame's origin.
+    written: Option<u64>,
+    origin: Option<glam::DVec3>,
+}
+
+impl RecordsState {
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+        let identity = buffer(device, "Mesh emitter identity", 48, STORAGE);
+        let rows = [
+            [1.0f32, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ];
+        helio_core::upload::write_buffer(queue, &identity, 0, bytemuck::cast_slice(&rows));
+        Self {
+            capacity: 0,
+            generation: 0,
+            records: buffer(device, "Mesh emitter records", 0, STORAGE),
+            changes: buffer(
+                device,
+                "Mesh emitter record changes",
+                u64::from(CHANGES_HEADER_WORDS + 1) * 4,
+                STORAGE,
+            ),
+            resolve_rows: buffer(device, "Mesh emitter rows", 0, STORAGE),
+            resolve_transforms: buffer(device, "Mesh emitter transforms", 0, STORAGE),
+            bottom: BottomBuffers {
+                records: buffer(device, "Mesh emitter triangles", 0, STORAGE),
+                nodes: buffer(device, "Mesh emitter bottom nodes", 0, STORAGE),
+                leaves: buffer(device, "Mesh emitter bottom leaves", 0, STORAGE),
+                infos: buffer(device, "Mesh emitter bottom infos", 0, STORAGE),
+            },
+            trees: buffer(device, "Mesh emitter trees", 0, STORAGE),
+            record_pool: Ranges::default(),
+            node_pool: Ranges::default(),
+            shapes: Vec::new(),
+            tree_rows: Vec::new(),
+            seen: None,
+            to_bake: std::collections::VecDeque::new(),
+            asked: Vec::new(),
+            bake_rows: buffer(device, "Mesh emitter bake rows", 0, STORAGE),
+            identity,
+            written: None,
+            origin: None,
+        }
+    }
+}
+
+/// A bake's private stream and its batch table, for `rows` rows.
+struct Bake {
+    rows: u32,
+    header: wgpu::Buffer,
+    rays: wgpu::Buffer,
+    hits: wgpu::Buffer,
+    surfaces: wgpu::Buffer,
+    batch: wgpu::Buffer,
+}
+
+impl Bake {
+    fn new(device: &wgpu::Device, rows: u32) -> Self {
+        let r = u64::from(rows.max(1));
+        Self {
+            rows,
+            header: buffer(
+                device,
+                "Mesh emitter bake header",
+                StreamHeader::BYTES,
+                STORAGE | wgpu::BufferUsages::INDIRECT,
+            ),
+            rays: buffer(device, "Mesh emitter bake rays", r * SceneRay::BYTES, STORAGE),
+            hits: buffer(device, "Mesh emitter bake hits", r * SceneHit::BYTES, STORAGE),
+            surfaces: buffer(
+                device,
+                "Mesh emitter bake surfaces",
+                r * SceneSurface::BYTES,
+                STORAGE,
+            ),
+            batch: buffer(device, "Mesh emitter bake batch", 16 * 256, STORAGE),
+        }
+    }
+}
+
+/// What a frame of the records pass does (`prepare`'s decision).
+#[derive(Default)]
+struct RecordsPlan {
+    /// The instances' rows and records are written.
+    write: bool,
+    /// Bake entries (shape slot, first triangle, triangles, first row) and
+    /// their rows.
+    bake: Vec<[u32; 4]>,
+    rows: u32,
+}
+
+/// The emitters' records and bake (module docs), once a graph, before the
+/// frame's light tree.
+pub struct EmitterRecordsPass {
+    published: LightRecords,
+    sampler: SamplerId,
+    rows: Kernel,
+    bake_rows: Kernel,
+    bake_power: Kernel,
+    records: Kernel,
+    params: wgpu::Buffer,
+    /// Bindings for what the bake does not read (no proxies, no skin).
+    unused: wgpu::Buffer,
+    state: RecordsState,
+    bake: Option<Bake>,
+    surfaces: MeshHitSurfaces,
+    plan: RecordsPlan,
+    payload: Option<Arc<RayEmitters>>,
+    cache: helio_core::gpu_cache::GpuCache,
+}
+
+impl EmitterRecordsPass {
+    pub fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        published: LightRecords,
+        sampler: SamplerId,
+        programs: Arc<HitPrograms>,
+    ) -> Self {
+        let module = helio_core::shader::module_with(
+            device,
+            "Mesh emitter records",
+            RECORDS_SHADER,
+            &SNIPPETS,
+        );
+        let p = std::mem::size_of::<RecordsParams>() as u64;
+        let pools = [11, 12, 13, 14, 15, 16];
+        let mut bake_reads = vec![17];
+        bake_reads.extend(pools);
+        let mut power_reads = vec![3, 17, 20];
+        power_reads.extend(pools);
+        Self {
+            rows: Kernel::new(device, &module, "emitter_rows", p, &[1, 2], &[9, 10]),
+            bake_rows: Kernel::new(device, &module, "bake_rows", p, &bake_reads, &[18, 19]),
+            bake_power: Kernel::new(device, &module, "bake_power", p, &power_reads, &[21]),
+            records: Kernel::new(
+                device,
+                &module,
+                "emitter_records",
+                p,
+                &[1, 3, 4, 5],
+                &[7, 8],
+            ),
+            params: buffer(
+                device,
+                "Mesh emitter records params",
+                p,
+                wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            ),
+            unused: buffer(device, "Mesh emitter unused", 64, wgpu::BufferUsages::STORAGE),
+            state: RecordsState::new(device, queue),
+            bake: None,
+            surfaces: MeshHitSurfaces::new(device, programs, SurfaceDetail::Diffuse, RESOLVE),
+            plan: RecordsPlan::default(),
+            payload: None,
+            cache: helio_core::gpu_cache::GpuCache::new(),
+            published,
+            sampler,
+        }
+    }
+
+    /// Grows a buffer to `size` bytes, keeping what it holds.
+    fn grow(
+        device: &wgpu::Device,
+        cmds: &mut Vec<(wgpu::Buffer, wgpu::Buffer, u64)>,
+        held: &mut wgpu::Buffer,
+        label: &str,
+        size: u64,
+    ) {
+        if held.size() >= size {
+            return;
+        }
+        let fresh = buffer(device, label, size.next_power_of_two(), STORAGE);
+        cmds.push((held.clone(), fresh.clone(), held.size()));
+        *held = fresh;
+    }
+}
+
+impl RenderPass for EmitterRecordsPass {
+    fn name(&self) -> &'static str {
+        "MeshEmitterRecords"
+    }
+
+    fn writes(&self) -> &'static [&'static str] {
+        helio_frame_api::static_names(&[
+            self.published.records,
+            self.published.changes,
+            TREES,
+            BOTTOM_NODES,
+            BOTTOM_LEAVES,
+            BOTTOM_INFOS,
+            TRI_RECORDS,
+            RESOLVE_ROWS,
+            RESOLVE_TRANSFORMS,
+        ])
+    }
+
+    fn reads(&self) -> &'static [&'static str] {
+        &[helio_mats::MATERIAL_TEXTURES]
+    }
+
+    fn scene_buffers(&self) -> &'static [&'static str] {
+        const LIST: &[&str] = &[
+            helio_mesh_api::MESH_VERTICES.name(),
+            helio_mesh_api::MESH_INDICES.name(),
+            helio_mats::MATERIALS.name(),
+        ];
+        LIST
+    }
+
+    fn is_member(&mut self, scene: &mut helio_core::graph::SceneContent<'_>) -> bool {
+        has_emitters(scene)
+    }
+
+    fn on_leave(&mut self, _device: &wgpu::Device) {
+        // No emitter: the tree takes none of its records.
+        let mut frame = self.published.frame.lock().unwrap();
+        frame.capacity = 0;
+        frame.written = false;
+    }
+
+    fn inherit_persistent_state(&mut self, previous: &mut dyn RenderPass) -> bool {
+        let Some(previous) = previous.as_any_mut().downcast_mut::<Self>() else {
+            return false;
+        };
+        std::mem::swap(&mut self.state, &mut previous.state);
+        self.bake = previous.bake.take();
+        true
+    }
+
+    fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
+        self.plan = RecordsPlan::default();
+        self.payload = ctx.scene_buffers.payload(&RAY_EMITTERS);
+        let Some(payload) = self.payload.clone() else {
+            *self.published.frame.lock().unwrap() = RecordsFrame {
+                capacity: 0,
+                written: false,
+                generation: self.state.generation,
+            };
+            return Ok(());
+        };
+        let state = &mut self.state;
+        let slots = payload.instance_slots;
+        let mut regrown = false;
+        if slots > state.capacity {
+            let capacity = slots.next_power_of_two();
+            let c = u64::from(capacity);
+            state.records = buffer(ctx.device, "Mesh emitter records", c * LightRecord::BYTES, STORAGE);
+            state.changes = buffer(
+                ctx.device,
+                "Mesh emitter record changes",
+                (c + u64::from(CHANGES_HEADER_WORDS)) * 4,
+                STORAGE,
+            );
+            state.resolve_rows = buffer(
+                ctx.device,
+                "Mesh emitter rows",
+                c * std::mem::size_of::<RayInstance>() as u64,
+                STORAGE,
+            );
+            state.resolve_transforms = buffer(
+                ctx.device,
+                "Mesh emitter transforms",
+                c * std::mem::size_of::<RayTransform>() as u64,
+                STORAGE,
+            );
+            state.capacity = capacity;
+            state.generation += 1;
+            state.written = None;
+            regrown = true;
+        }
+        // The shapes, when the projection's list changed: a slot holding
+        // another shape (a new serial) is baked again. A tree asked for last
+        // frame is built now. Nothing here runs over every shape on a frame
+        // the list held still.
+        let mut trees_dirty = false;
+        let mut built_now = false;
+        let shapes = &payload.shapes;
+        for (slot, serial) in std::mem::take(&mut state.asked) {
+            let shape = &mut state.shapes[slot as usize];
+            if shape.serial == serial && shape.asked && !shape.built {
+                shape.built = true;
+                state.tree_rows[slot as usize].built = 1;
+                trees_dirty = true;
+                built_now = true;
+            }
+        }
+        let fresh = !state
+            .seen
+            .as_ref()
+            .is_some_and(|seen| Arc::ptr_eq(seen, shapes));
+        if fresh {
+            state.seen = Some(shapes.clone());
+            if state.shapes.len() < shapes.len() {
+                state.shapes.resize(shapes.len(), Shape::default());
+                state.tree_rows.resize(shapes.len(), EmitterTree::default());
+                trees_dirty = true;
+            }
+            for (slot, row) in shapes.iter().enumerate() {
+                let held = state.shapes[slot];
+                if held.serial == row.serial {
+                    continue;
+                }
+                if held.serial != 0 && held.triangles > 0 {
+                    state.record_pool.give(
+                        held.record_base,
+                        held.triangles.div_ceil(BOTTOM_RECORD_ALIGN) * BOTTOM_RECORD_ALIGN,
+                    );
+                    state.node_pool.give(
+                        held.node_base,
+                        (2 * held.triangles).div_ceil(BOTTOM_NODE_ALIGN) * BOTTOM_NODE_ALIGN,
+                    );
+                }
+                state.shapes[slot] = Shape {
+                    serial: row.serial,
+                    triangles: row.triangles,
+                    ..Default::default()
+                };
+                state.tree_rows[slot] = EmitterTree::default();
+                trees_dirty = true;
+                built_now |= held.built;
+                if row.serial == 0 || row.triangles == 0 {
+                    continue;
+                }
+                let records_len = row.triangles.div_ceil(BOTTOM_RECORD_ALIGN) * BOTTOM_RECORD_ALIGN;
+                let nodes_len = (2 * row.triangles).div_ceil(BOTTOM_NODE_ALIGN) * BOTTOM_NODE_ALIGN;
+                let record_base = loop {
+                    if let Some(at) = state.record_pool.take(records_len, BOTTOM_RECORD_ALIGN) {
+                        break at;
+                    }
+                    let grown = (state.record_pool.capacity + records_len).next_power_of_two();
+                    state.record_pool.grow(grown);
+                };
+                let node_base = loop {
+                    if let Some(at) = state.node_pool.take(nodes_len, BOTTOM_NODE_ALIGN) {
+                        break at;
+                    }
+                    let grown = (state.node_pool.capacity + nodes_len).next_power_of_two();
+                    state.node_pool.grow(grown);
+                };
+                state.shapes[slot].record_base = record_base;
+                state.shapes[slot].node_base = node_base;
+                state.tree_rows[slot] = EmitterTree {
+                    node_base,
+                    record_base,
+                    triangles: row.triangles,
+                    built: 0,
+                };
+                state.to_bake.push_back((slot as u32, row.serial));
+            }
+        }
+        // The pools' buffers, grown keeping their contents.
+        let mut copies = Vec::new();
+        let device = ctx.device;
+        let records = u64::from(state.record_pool.capacity);
+        let nodes = u64::from(state.node_pool.capacity);
+        let infos = shapes.len().max(1) as u64;
+        Self::grow(device, &mut copies, &mut state.bottom.records, "Mesh emitter triangles", records * LightRecord::BYTES);
+        Self::grow(device, &mut copies, &mut state.bottom.leaves, "Mesh emitter bottom leaves", records * 4);
+        Self::grow(device, &mut copies, &mut state.bottom.nodes, "Mesh emitter bottom nodes", nodes * LightTreeNode::BYTES);
+        Self::grow(device, &mut copies, &mut state.bottom.infos, "Mesh emitter bottom infos", infos * BOTTOM_INFO_STRIDE);
+        Self::grow(
+            device,
+            &mut copies,
+            &mut state.trees,
+            "Mesh emitter trees",
+            infos * std::mem::size_of::<EmitterTree>() as u64,
+        );
+        Self::grow(
+            device,
+            &mut copies,
+            &mut state.bake_rows,
+            "Mesh emitter bake rows",
+            infos * std::mem::size_of::<RayInstance>() as u64,
+        );
+        if !copies.is_empty() {
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Mesh emitter pools grown"),
+            });
+            for (from, to, size) in &copies {
+                encoder.copy_buffer_to_buffer(from, 0, to, 0, *size);
+            }
+            ctx.queue.submit([encoder.finish()]);
+            trees_dirty = true;
+        }
+        if trees_dirty {
+            helio_core::upload::write_buffer(
+                ctx.queue,
+                &state.trees,
+                0,
+                bytemuck::cast_slice(&state.tree_rows),
+            );
+            // The bake's rows: each shape as a hit names it (object space:
+            // the identity transform).
+            let rows: Vec<RayInstance> = shapes
+                .iter()
+                .map(|s| RayInstance {
+                    first_index: s.first_index,
+                    base_vertex: s.base_vertex,
+                    flags: s.flags,
+                    material: s.material,
+                    program: s.program,
+                    ..Default::default()
+                })
+                .collect();
+            if !rows.is_empty() {
+                helio_core::upload::write_buffer(
+                    ctx.queue,
+                    &state.bake_rows,
+                    0,
+                    bytemuck::cast_slice(&rows),
+                );
+            }
+        }
+        // This frame's bake: the shapes waiting, first come first, a budget
+        // of triangles (a shape larger than it bakes over frames).
+        let mut budget = BAKE_TRIANGLES;
+        let mut builds = Vec::new();
+        while let Some(&(slot, serial)) = state.to_bake.front() {
+            if budget == 0 || self.plan.bake.len() >= 256 {
+                break;
+            }
+            let shape = &mut state.shapes[slot as usize];
+            if shape.serial != serial || shape.baked >= shape.triangles {
+                state.to_bake.pop_front();
+                continue;
+            }
+            let count = (shape.triangles - shape.baked).min(budget);
+            self.plan
+                .bake
+                .push([slot, shape.baked, count, self.plan.rows]);
+            self.plan.rows += count * BAKE_POINTS;
+            shape.baked += count;
+            budget -= count;
+            if shape.baked == shape.triangles {
+                shape.asked = true;
+                state.asked.push((slot, serial));
+                state.to_bake.pop_front();
+                builds.push(BottomBuild {
+                    record_base: shape.record_base,
+                    count: shape.triangles,
+                    node_base: shape.node_base,
+                    info: slot,
+                });
+            }
+        }
+        {
+            let mut bottoms = self.published.bottoms.lock().unwrap();
+            bottoms.buffers = Some(state.bottom.clone());
+            bottoms.builds = builds;
+        }
+        if self.plan.rows > 0 {
+            if self.bake.as_ref().is_none_or(|b| b.rows < self.plan.rows) {
+                self.bake = Some(Bake::new(device, self.plan.rows.next_power_of_two()));
+            }
+            let bake = self.bake.as_ref().expect("made above");
+            helio_core::upload::write_buffer(
+                ctx.queue,
+                &bake.header,
+                0,
+                bytemuck::bytes_of(&StreamHeader::of(self.plan.rows)),
+            );
+            helio_core::upload::write_buffer(
+                ctx.queue,
+                &bake.batch,
+                0,
+                bytemuck::cast_slice(&self.plan.bake),
+            );
+            self.surfaces.write_frame(ctx.frame_num, |buffer, bytes| {
+                ctx.write_buffer(buffer, 0, bytes)
+            });
+            let programs = ctx.scene_buffers.payload(&helio_mesh_api::RAY_PROGRAMS);
+            self.surfaces
+                .set_programs(device, programs.as_deref(), |buffer, offset, bytes| {
+                    ctx.write_buffer(buffer, offset, bytes)
+                });
+        }
+        // The instances' records: on a change of the emitters, a tree built,
+        // an origin move.
+        let origin = ctx.world_origin;
+        let moved = state.origin.is_some_and(|o| o != origin);
+        let delta = state.origin.map_or(glam::DVec3::ZERO, |o| o - origin);
+        state.origin = Some(origin);
+        self.plan.write = regrown
+            || built_now
+            || moved
+            || state.written != Some(payload.generation)
+            || trees_dirty;
+        if self.plan.write {
+            state.written = Some(payload.generation);
+        }
+        let params = RecordsParams {
+            slots,
+            sampler: self.sampler.0,
+            moved: u32::from(moved),
+            batch: self.plan.bake.len() as u32,
+            rows: self.plan.rows,
+            _pad: [0; 3],
+            delta: [delta.x as f32, delta.y as f32, delta.z as f32, 0.0],
+        };
+        helio_core::upload::write_buffer(ctx.queue, &self.params, 0, bytemuck::bytes_of(&params));
+        *self.published.frame.lock().unwrap() = RecordsFrame {
+            capacity: slots,
+            written: self.plan.write,
+            generation: state.generation,
+        };
+        Ok(())
+    }
+
+    fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
+        self.cache.end_frame();
+        let Some(payload) = self.payload.clone() else {
+            return Ok(());
+        };
+        let pool = |key: helio_core::BufferKey| ctx.scene_buffers.get(key).map(|h| h.buffer.clone());
+        let (Some(vertices), Some(indices)) = (
+            pool(helio_mesh_api::MESH_VERTICES.key()),
+            pool(helio_mesh_api::MESH_INDICES.key()),
+        ) else {
+            return Ok(());
+        };
+        let device = ctx.device.clone();
+        let state = &self.state;
+        let unused = &self.unused;
+        let bake = self.bake.as_ref();
+        let by = |b: u32| -> &wgpu::Buffer {
+            match b {
+                1 => &payload.instances,
+                2 => &payload.shapes_buffer,
+                3 => &state.trees,
+                4 => &state.bottom.infos,
+                5 => &state.bottom.nodes,
+                6 => &state.bottom.leaves,
+                7 => &state.records,
+                8 => &state.changes,
+                9 => &state.resolve_rows,
+                10 => &state.resolve_transforms,
+                11 => &state.bake_rows,
+                12 => &vertices,
+                13 => &indices,
+                17 => bake.map_or(unused, |b| &b.batch),
+                18 => bake.map_or(unused, |b| &b.rays),
+                19 => bake.map_or(unused, |b| &b.hits),
+                20 => bake.map_or(unused, |b| &b.surfaces),
+                21 => &state.bottom.records,
+                _ => unused,
+            }
+        };
+        let slots = payload.instance_slots;
+        let groups = |n: u32| n.div_ceil(64);
+        let materials_rows = ctx.scene_buffers.get(helio_mats::MATERIALS.key()).map(|h| h.buffer.clone());
+        let textures = ctx
+            .registry
+            .get::<MaterialTextureBindings<'_>>(helio_mats::material_textures());
+        let mut cmds = ctx.graphics_cmds();
+        if self.plan.write {
+            let rows = self.rows.group(&self.cache, &device, &self.params, &by);
+            let records = self.records.group(&self.cache, &device, &self.params, &by);
+            cmds.clear_buffer(&state.changes, 0, Some(u64::from(CHANGES_HEADER_WORDS) * 4));
+            let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("Mesh emitter records"),
+                timestamp_writes: None,
+            });
+            pass.set_bind_group(0, Some(&rows), &[]);
+            pass.set_pipeline(&self.rows.pipeline);
+            pass.dispatch_workgroups(groups(slots), 1, 1);
+            pass.set_bind_group(0, Some(&records), &[]);
+            pass.set_pipeline(&self.records.pipeline);
+            pass.dispatch_workgroups(groups(slots), 1, 1);
+        }
+        if let (true, Some(bake)) = (self.plan.rows > 0, bake) {
+            let rows = self.bake_rows.group(&self.cache, &device, &self.params, &by);
+            {
+                let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("Mesh emitter bake"),
+                    timestamp_writes: None,
+                });
+                pass.set_bind_group(0, Some(&rows), &[]);
+                pass.set_pipeline(&self.bake_rows.pipeline);
+                pass.dispatch_workgroups(groups(self.plan.rows), 1, 1);
+            }
+            self.surfaces.record(
+                &device,
+                &mut cmds,
+                StreamBindings {
+                    header: &bake.header,
+                    rays: &bake.rays,
+                    hits: &bake.hits,
+                    surfaces: Some(&bake.surfaces),
+                },
+                Some(MeshHitScene {
+                    instances: &state.bake_rows,
+                    transforms: &state.identity,
+                    vertices: &vertices,
+                    indices: &indices,
+                    proxies: None,
+                    skinned: None,
+                }),
+                materials_rows.as_ref().zip(textures),
+            );
+            let power = self.bake_power.group(&self.cache, &device, &self.params, &by);
+            let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("Mesh emitter bake power"),
+                timestamp_writes: None,
+            });
+            pass.set_bind_group(0, Some(&power), &[]);
+            pass.set_pipeline(&self.bake_power.pipeline);
+            pass.dispatch_workgroups(groups(self.plan.rows / BAKE_POINTS), 1, 1);
+        }
+        Ok(())
+    }
+
+    fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
+        let s = &self.state;
+        let name = "MeshEmitterRecords";
+        frame.write_buffer_binding(self.published.records, &s.records, name);
+        frame.write_buffer_binding(self.published.changes, &s.changes, name);
+        frame.write_buffer_binding(TREES, &s.trees, name);
+        frame.write_buffer_binding(BOTTOM_NODES, &s.bottom.nodes, name);
+        frame.write_buffer_binding(BOTTOM_LEAVES, &s.bottom.leaves, name);
+        frame.write_buffer_binding(BOTTOM_INFOS, &s.bottom.infos, name);
+        frame.write_buffer_binding(TRI_RECORDS, &s.bottom.records, name);
+        frame.write_buffer_binding(RESOLVE_ROWS, &s.resolve_rows, name);
+        frame.write_buffer_binding(RESOLVE_TRANSFORMS, &s.resolve_transforms, name);
+    }
+}
+
+// ── Evaluation and densities ────────────────────────────────────────────────
+
+/// `Params` (`emitter_evaluate.wgsl`).
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct EvaluateParams {
+    info: [u32; 4],
+}
+
+/// `Drawn` (`emitter_evaluate.wgsl`).
+const DRAWN_BYTES: u64 = 16;
+
+/// The evaluation's and the densities' kernels (one set a graph).
+pub struct EvaluatePipelines {
+    draw: Kernel,
+    finish: Kernel,
+    density: Kernel,
+    unused: wgpu::Buffer,
+}
+
+struct SharedEvaluate(Option<Arc<EvaluatePipelines>>);
+
+fn evaluate_pipelines(build: &mut NodeBuild<'_, '_>) -> Arc<EvaluatePipelines> {
+    let device = build.env.device.clone();
+    build
+        .env
+        .shared(|| SharedEvaluate(None))
+        .0
+        .get_or_insert_with(|| {
+            let module = helio_core::shader::module_with(
+                &device,
+                "Mesh emitter evaluation",
+                EVALUATE_SHADER,
+                &EVALUATE_SNIPPETS,
+            );
+            let p = std::mem::size_of::<EvaluateParams>() as u64;
+            Arc::new(EvaluatePipelines {
+                draw: Kernel::new(
+                    &device,
+                    &module,
+                    "emitter_draw",
+                    p,
+                    &[1, 2, 3, 4, 5, 7, 8, 13, 14],
+                    &[15, 16, 17, 19],
+                ),
+                finish: Kernel::new(
+                    &device,
+                    &module,
+                    "emitter_finish",
+                    p,
+                    &[1, 2, 3, 4, 7, 8, 13, 14, 18, 29],
+                    &[15, 17, 19],
+                ),
+                density: Kernel::new(
+                    &device,
+                    &module,
+                    "emitter_density",
+                    p,
+                    &[1, 2, 3, 4, 5, 6, 7, 8, 20, 21, 22, 23, 24, 26, 27, 28],
+                    &[25],
+                ),
+                unused: buffer(&device, "Mesh emitter unused", 64, wgpu::BufferUsages::STORAGE),
+            })
+        })
+        .clone()
+}
+
+/// The resources every evaluation and density reads (`None`: not this
+/// frame).
+struct Common {
+    payload: Arc<RayEmitters>,
+    trees: wgpu::Buffer,
+    infos: wgpu::Buffer,
+    nodes: wgpu::Buffer,
+    leaves: wgpu::Buffer,
+    tri_records: wgpu::Buffer,
+    vertices: wgpu::Buffer,
+    indices: wgpu::Buffer,
+}
+
+fn common(ctx: &PassContext) -> Option<Common> {
+    let binding = |name: &str| ctx.registry.buffer_binding(name).cloned();
+    let pool = |key: helio_core::BufferKey| ctx.scene_buffers.get(key).map(|h| h.buffer.clone());
+    Some(Common {
+        payload: ctx.scene_buffers.payload(&RAY_EMITTERS)?,
+        trees: binding(TREES)?,
+        infos: binding(BOTTOM_INFOS)?,
+        nodes: binding(BOTTOM_NODES)?,
+        leaves: binding(BOTTOM_LEAVES)?,
+        tri_records: binding(TRI_RECORDS)?,
+        vertices: pool(helio_mesh_api::MESH_VERTICES.key())?,
+        indices: pool(helio_mesh_api::MESH_INDICES.key())?,
+    })
+}
+
+impl Common {
+    fn by(&self, b: u32) -> Option<&wgpu::Buffer> {
+        Some(match b {
+            1 => &self.payload.instances,
+            2 => &self.payload.shapes_buffer,
+            3 => &self.trees,
+            4 => &self.infos,
+            5 => &self.nodes,
+            6 => &self.leaves,
+            7 => &self.vertices,
+            8 => &self.indices,
+            29 => &self.tri_records,
+            _ => return None,
+        })
+    }
+}
+
+/// One batch's evaluation of the tree's choices of emitters (module docs):
+/// the draw, the point's surface by the hit programs, the sample.
+pub struct EmitterEvaluatePass {
+    batch: LightBatch,
+    pipelines: Arc<EvaluatePipelines>,
+    params: wgpu::Buffer,
+    sampler: SamplerId,
+    mean: bool,
+    surfaces: MeshHitSurfaces,
+    rays: wgpu::Buffer,
+    hits: wgpu::Buffer,
+    resolved: wgpu::Buffer,
+    drawn: wgpu::Buffer,
+    cache: helio_core::gpu_cache::GpuCache,
+    reads: &'static [&'static str],
+    writes: &'static [&'static str],
+}
+
+impl EmitterEvaluatePass {
+    fn new(
+        device: &wgpu::Device,
+        pipelines: Arc<EvaluatePipelines>,
+        programs: Arc<HitPrograms>,
+        batch: LightBatch,
+        sampler: SamplerId,
+        mean: bool,
+    ) -> Self {
+        let rows = u64::from(batch.capacity.max(1));
+        Self {
+            params: buffer(
+                device,
+                "Mesh emitter evaluation params",
+                std::mem::size_of::<EvaluateParams>() as u64,
+                wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            ),
+            surfaces: MeshHitSurfaces::new(device, programs, SurfaceDetail::Diffuse, RESOLVE),
+            rays: buffer(device, "Mesh emitter points", rows * SceneRay::BYTES, STORAGE),
+            hits: buffer(device, "Mesh emitter point hits", rows * SceneHit::BYTES, STORAGE),
+            resolved: buffer(
+                device,
+                "Mesh emitter point surfaces",
+                rows * SceneSurface::BYTES,
+                STORAGE,
+            ),
+            drawn: buffer(device, "Mesh emitter drawn", rows * DRAWN_BYTES, STORAGE),
+            cache: helio_core::gpu_cache::GpuCache::new(),
+            reads: helio_frame_api::static_names(&[
+                batch.header,
+                batch.queries,
+                batch.samples,
+                TREES,
+                BOTTOM_NODES,
+                BOTTOM_LEAVES,
+                BOTTOM_INFOS,
+                TRI_RECORDS,
+                RESOLVE_ROWS,
+                RESOLVE_TRANSFORMS,
+                helio_mats::MATERIAL_TEXTURES,
+            ]),
+            writes: helio_frame_api::static_names(&[batch.samples]),
+            batch,
+            pipelines,
+            sampler,
+            mean,
+        }
+    }
+}
+
+impl RenderPass for EmitterEvaluatePass {
+    fn name(&self) -> &'static str {
+        "MeshEmitterEvaluate"
+    }
+
+    fn reads(&self) -> &'static [&'static str] {
+        self.reads
+    }
+
+    fn writes(&self) -> &'static [&'static str] {
+        self.writes
+    }
+
+    fn scene_buffers(&self) -> &'static [&'static str] {
+        const LIST: &[&str] = &[
+            helio_mesh_api::MESH_VERTICES.name(),
+            helio_mesh_api::MESH_INDICES.name(),
+            helio_mats::MATERIALS.name(),
+        ];
+        LIST
+    }
+
+    fn is_member(&mut self, scene: &mut helio_core::graph::SceneContent<'_>) -> bool {
+        has_emitters(scene)
+    }
+
+    fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
+        let params = EvaluateParams {
+            info: [self.sampler.0, 0, u32::from(self.mean), 0],
+        };
+        helio_core::upload::write_buffer(ctx.queue, &self.params, 0, bytemuck::bytes_of(&params));
+        self.surfaces.write_frame(ctx.frame_num, |buffer, bytes| {
+            ctx.write_buffer(buffer, 0, bytes)
+        });
+        let programs = ctx.scene_buffers.payload(&helio_mesh_api::RAY_PROGRAMS);
+        self.surfaces
+            .set_programs(ctx.device, programs.as_deref(), |buffer, offset, bytes| {
+                ctx.write_buffer(buffer, offset, bytes)
+            });
+        Ok(())
+    }
+
+    fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
+        self.cache.end_frame();
+        let Some(common) = common(ctx) else {
+            return Ok(());
+        };
+        let binding = |name: &str| ctx.registry.buffer_binding(name).cloned();
+        let (Some(header), Some(queries), Some(samples), Some(rows), Some(transforms)) = (
+            binding(self.batch.header),
+            binding(self.batch.queries),
+            binding(self.batch.samples),
+            binding(RESOLVE_ROWS),
+            binding(RESOLVE_TRANSFORMS),
+        ) else {
+            return Ok(());
+        };
+        let device = ctx.device.clone();
+        let unused = &self.pipelines.unused;
+        let by = |b: u32| -> &wgpu::Buffer {
+            common.by(b).unwrap_or(match b {
+                13 => &header,
+                14 => &queries,
+                15 => &samples,
+                16 => &self.rays,
+                17 => &self.hits,
+                18 => &self.resolved,
+                19 => &self.drawn,
+                _ => unused,
+            })
+        };
+        let draw = self.pipelines.draw.group(&self.cache, &device, &self.params, &by);
+        let finish = self.pipelines.finish.group(&self.cache, &device, &self.params, &by);
+        let materials_rows = ctx.scene_buffers.get(helio_mats::MATERIALS.key()).map(|h| h.buffer.clone());
+        let textures = ctx
+            .registry
+            .get::<MaterialTextureBindings<'_>>(helio_mats::material_textures());
+        let mut cmds = ctx.graphics_cmds();
+        {
+            let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("Mesh emitter draw"),
+                timestamp_writes: None,
+            });
+            pass.set_bind_group(0, Some(&draw), &[]);
+            pass.set_pipeline(&self.pipelines.draw.pipeline);
+            pass.dispatch_workgroups_indirect(&header, 0);
+        }
+        self.surfaces.record(
+            &device,
+            &mut cmds,
+            StreamBindings {
+                header: &header,
+                rays: &self.rays,
+                hits: &self.hits,
+                surfaces: Some(&self.resolved),
+            },
+            Some(MeshHitScene {
+                instances: &rows,
+                transforms: &transforms,
+                vertices: &common.vertices,
+                indices: &common.indices,
+                proxies: None,
+                skinned: None,
+            }),
+            materials_rows.as_ref().zip(textures),
+        );
+        let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("Mesh emitter samples"),
+            timestamp_writes: None,
+        });
+        pass.set_bind_group(0, Some(&finish), &[]);
+        pass.set_pipeline(&self.pipelines.finish.pipeline);
+        pass.dispatch_workgroups_indirect(&header, 0);
+        Ok(())
+    }
+}
+
+/// One density batch's answers for the hits on emitters (module docs).
+pub struct EmitterDensityPass {
+    batch: LightPdfBatch,
+    pipelines: Arc<EvaluatePipelines>,
+    params: wgpu::Buffer,
+    sampler: SamplerId,
+    tracer: TracerId,
+    cache: helio_core::gpu_cache::GpuCache,
+    reads: &'static [&'static str],
+    writes: &'static [&'static str],
+}
+
+impl EmitterDensityPass {
+    fn new(
+        device: &wgpu::Device,
+        pipelines: Arc<EvaluatePipelines>,
+        batch: LightPdfBatch,
+        sampler: SamplerId,
+        tracer: TracerId,
+    ) -> Self {
+        Self {
+            params: buffer(
+                device,
+                "Mesh emitter density params",
+                std::mem::size_of::<EvaluateParams>() as u64,
+                wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            ),
+            reads: helio_frame_api::static_names(&[
+                batch.header,
+                batch.queries,
+                batch.stream.rays,
+                batch.stream.hits,
+                TREES,
+                BOTTOM_NODES,
+                BOTTOM_LEAVES,
+                BOTTOM_INFOS,
+                LIGHT_TREE_NODES,
+                LIGHT_TREE_LEAVES,
+                LIGHT_TREE_INFO,
+                helio_mesh_api::RAY_INSTANCES,
+            ]),
+            writes: helio_frame_api::static_names(&[batch.densities]),
+            batch,
+            pipelines,
+            sampler,
+            tracer,
+            cache: helio_core::gpu_cache::GpuCache::new(),
+        }
+    }
+}
+
+impl RenderPass for EmitterDensityPass {
+    fn name(&self) -> &'static str {
+        "MeshEmitterDensity"
+    }
+
+    fn reads(&self) -> &'static [&'static str] {
+        self.reads
+    }
+
+    fn writes(&self) -> &'static [&'static str] {
+        self.writes
+    }
+
+    fn scene_buffers(&self) -> &'static [&'static str] {
+        const LIST: &[&str] = &[
+            helio_mesh_api::MESH_VERTICES.name(),
+            helio_mesh_api::MESH_INDICES.name(),
+        ];
+        LIST
+    }
+
+    fn is_member(&mut self, scene: &mut helio_core::graph::SceneContent<'_>) -> bool {
+        has_emitters(scene)
+    }
+
+    fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
+        let params = EvaluateParams {
+            info: [self.sampler.0, self.tracer.0, 0, 0],
+        };
+        helio_core::upload::write_buffer(ctx.queue, &self.params, 0, bytemuck::bytes_of(&params));
+        Ok(())
+    }
+
+    fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
+        self.cache.end_frame();
+        let Some(common) = common(ctx) else {
+            return Ok(());
+        };
+        let binding = |name: &str| ctx.registry.buffer_binding(name).cloned();
+        let rows = ctx
+            .registry
+            .get::<&wgpu::Buffer>(ResourceKey::new(helio_mesh_api::RAY_INSTANCES))
+            .map(|b| (*b).clone());
+        let (
+            Some(header),
+            Some(queries),
+            Some(densities),
+            Some(rays),
+            Some(hits),
+            Some(nodes),
+            Some(leaves),
+            Some(info),
+            Some(rows),
+        ) = (
+            binding(self.batch.header),
+            binding(self.batch.queries),
+            binding(self.batch.densities),
+            binding(self.batch.stream.rays),
+            binding(self.batch.stream.hits),
+            binding(LIGHT_TREE_NODES),
+            binding(LIGHT_TREE_LEAVES),
+            binding(LIGHT_TREE_INFO),
+            rows,
+        )
+        else {
+            return Ok(());
+        };
+        let device = ctx.device.clone();
+        let unused = &self.pipelines.unused;
+        let by = |b: u32| -> &wgpu::Buffer {
+            common.by(b).unwrap_or(match b {
+                20 => &nodes,
+                21 => &leaves,
+                22 => &info,
+                23 => &header,
+                24 => &queries,
+                25 => &densities,
+                26 => &rays,
+                27 => &hits,
+                28 => &rows,
+                _ => unused,
+            })
+        };
+        let group = self.pipelines.density.group(&self.cache, &device, &self.params, &by);
+        let mut cmds = ctx.graphics_cmds();
+        let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("Mesh emitter densities"),
+            timestamp_writes: None,
+        });
+        pass.set_bind_group(0, Some(&group), &[]);
+        pass.set_pipeline(&self.pipelines.density.pipeline);
+        pass.dispatch_workgroups_indirect(&header, 0);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use helio_frame_api::rays::light_samples::LightTreeInfo;
+
+    /// The sampler's shaders validate as their passes compose them, their
+    /// rows are the Rust's, and the constants agree.
+    #[test]
+    fn the_shaders_validate() {
+        for (source, snippets) in [
+            (RECORDS_SHADER, &SNIPPETS[..]),
+            (EVALUATE_SHADER, &EVALUATE_SNIPPETS[..]),
+        ] {
+            let text = helio_core::shader::resolve_with(source, snippets);
+            let module = wgpu::naga::front::wgsl::parse_str(&text)
+                .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&text)));
+            wgpu::naga::valid::Validator::new(
+                wgpu::naga::valid::ValidationFlags::all(),
+                wgpu::naga::valid::Capabilities::all(),
+            )
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&text)));
+            let size = |name: &str| {
+                module
+                    .types
+                    .iter()
+                    .find_map(|(_, ty)| match ty.inner {
+                        wgpu::naga::TypeInner::Struct { span, .. }
+                            if ty.name.as_deref() == Some(name) =>
+                        {
+                            Some(span as usize)
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("no {name}"))
+            };
+            assert_eq!(size("EmitterTree"), std::mem::size_of::<EmitterTree>());
+            assert_eq!(size("Params"), {
+                if source == RECORDS_SHADER {
+                    std::mem::size_of::<RecordsParams>()
+                } else {
+                    std::mem::size_of::<EvaluateParams>()
+                }
+            });
+            assert!(text.contains(&format!("const INFO_WORDS: u32 = {INFO_WORDS}u;")));
+        }
+        assert!(RECORDS_SHADER.contains(&format!("const BAKE_POINTS: u32 = {BAKE_POINTS}u;")));
+        assert!(EVALUATE_SHADER.contains(&format!("const RESOLVE_TRACER: u32 = {}u;", RESOLVE.0)));
+        assert_eq!(DRAWN_BYTES, 16);
+        assert!(LightTreeInfo::BYTES <= BOTTOM_INFO_STRIDE);
+    }
+
+    /// Ranges are taken first-fit on their alignment and merged when given
+    /// back.
+    #[test]
+    fn ranges_take_and_give() {
+        let mut r = Ranges::default();
+        r.grow(256);
+        assert_eq!(r.take(64, 64), Some(0));
+        assert_eq!(r.take(10, 64), Some(64));
+        assert_eq!(r.take(200, 64), None);
+        r.give(0, 64);
+        r.give(64, 10);
+        assert_eq!(r.free, vec![(0, 256)]);
+        assert_eq!(r.take(256, 64), Some(0));
+    }
+}

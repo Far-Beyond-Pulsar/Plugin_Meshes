@@ -14,6 +14,7 @@ helio-settings = { workspace = true }
 helio-mats = { workspace = true }
 wgpu = { workspace = true }
 bytemuck = { workspace = true, features = ["derive"] }
+glam = { workspace = true }
 
 [dev-dependencies]
 # The GPU tests: small scenes as a TLAS of their own, and a mesh scene's
@@ -23,5 +24,4 @@ helio-presets = { workspace = true }
 helio-mesh-host = { workspace = true }
 helio-mats = { workspace = true, features = ["host-rows"] }
 pulsar_scenedb = { workspace = true }
-glam = { workspace = true }
 pollster = { version = "0.4" }

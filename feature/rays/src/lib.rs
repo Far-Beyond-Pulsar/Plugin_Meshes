@@ -50,6 +50,7 @@
 //! groups made when their inputs change, one 16-byte uniform written a
 //! frame.
 
+pub mod emitters;
 pub mod feature;
 mod settings;
 pub mod surfaces;
@@ -110,12 +111,15 @@ pub fn mesh_rays_supported(device: &wgpu::Device) -> bool {
         && device.limits().max_tlas_instance_count > 0
 }
 
+/// The meshes' tracer's name (`stream::id_of`).
+pub const TRACER: &str = "meshes";
+
 /// The meshes' tracer, as [`MeshRays`] registers it. A host without
 /// features offers it to the graph being built
 /// (`helio_frame_api::rays::stream::offer(env, tracer())`).
 pub fn tracer() -> Tracer {
     Tracer {
-        name: "meshes",
+        name: TRACER,
         supported: Arc::new(|env| mesh_rays_supported(env.device)),
         trace: Arc::new(|build, stream, id| {
             // One set of pipelines for every stream of the graph.

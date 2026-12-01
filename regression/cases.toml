@@ -151,3 +151,25 @@ type = "log"
 id = "denoise_ms"
 prefix = "[timings] Denoise "
 report_only = true
+
+[[case]]
+name = "emitter_mis_box"
+guards = """
+The energy of multiple importance sampling: the reference path tracer with
+the panel sampled as a light (the emissive meshes' sampler: a light sample of
+the panel and the emission a BSDF ray meets, each weighted by the power
+heuristic) against its image without it (emitter_path_traced_box, recorded by
+BSDF sampling alone), 2400 frames at up to 12 bounces: both count every
+bounce's light once, so their ratio is 1 within the path tracer's noise
+(rendering.md section 8, step 5). Run by name: a path tracer's image."""
+exe = "emissive_scenes"
+package = "meshes-examples"
+gate = false
+timeout_s = 2400
+env = { HELIO_EMISSIVE_SCENE = "box", HELIO_DEBUG_MODE = "62", HELIO_REFERENCE_MAX_DEPTH = "12", HELIO_CAPTURE = "{out}/f.png", HELIO_CAPTURE_FRAME = "2400" }
+
+[[case.metric]]
+type = "path_traced"
+id = "lit_pt"
+frames = "f.png"
+reference = "emitter_path_traced_box"

@@ -11,7 +11,8 @@
 // `RAY_INSTANCE_*` bits and, at `RAY_INSTANCE_SPACE_SHIFT`, the coordinate
 // space slot; `instance` its TLAS instance (its `RayTransform`); `program`
 // the frame's `RayPrograms` entry its material is evaluated by (0: the
-// table-driven evaluation).
+// table-driven evaluation); `emitter` its emitter slot plus one
+// (`RAY_EMITTERS`; 0: not an emitter).
 struct RayInstance {
     first_index: u32,
     base_vertex: u32,
@@ -21,7 +22,8 @@ struct RayInstance {
     instance: u32,
     skinned_vertex: u32,
     program: u32,
-    _pad: vec2<u32>,
+    emitter: u32,
+    _pad: u32,
 }
 
 // `helio_mesh_api::RAY_INSTANCE_PROXY`: the instance's triangles are in the
@@ -84,4 +86,32 @@ fn ray_space_cull(classes: u32, space: u32, entry: u32) -> vec2<u32> {
     if space == 0u { return vec2<u32>(c * 0x55u, 0u); }
     if (entry & RAY_SPACE_PRESENT) == 0u { return vec2<u32>(0u); }
     return vec2<u32>(c << (2u * (entry & RAY_SPACE_GROUP)), select(0u, 1u, (entry & RAY_SPACE_SHARED) != 0u));
+}
+
+// `helio_mesh_api::RayEmitter`: an emitting section instance at its stable
+// slot (`RAY_EMITTERS`): its object-to-frame transform, its shape's slot,
+// `RAY_EMITTER_*` bits and its space slot in `info`.
+struct RayEmitter {
+    transform: RayTransform,
+    shape: u32,
+    info: u32,
+    _pad: vec2<u32>,
+}
+
+const RAY_EMITTER_LIVE: u32 = 1u;
+const RAY_EMITTER_TWO_SIDED: u32 = 2u;
+const RAY_EMITTER_SPACE_SHIFT: u32 = 8u;
+
+// `helio_mesh_api::RayEmitterShape`: what a shape emits from (its triangles
+// as a `RayInstance` names them, its material and program, its flags) and
+// the serial its slot holds it under.
+struct RayEmitterShape {
+    first_index: u32,
+    base_vertex: u32,
+    flags: u32,
+    material: u32,
+    program: u32,
+    triangles: u32,
+    serial: u32,
+    _pad: u32,
 }

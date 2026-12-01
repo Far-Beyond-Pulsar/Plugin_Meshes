@@ -12,9 +12,10 @@
 //!   ([`RAY_INSTANCE_TRANSFORMS`]), the coordinate spaces' mask groups
 //!   ([`RAY_SPACE_GROUPS`]) and the proxy pool ([`RAY_PROXY_VERTICES`],
 //!   [`RAY_PROXY_INDICES`]); in WGSL, [`RAY_ROWS_SNIPPET`] and
-//!   [`RAY_SURFACE_SNIPPET`]; and, as a
-//!   payload, the programs the rows' materials are evaluated by at hits
-//!   ([`RAY_PROGRAMS`]).
+//!   [`RAY_SURFACE_SNIPPET`]; and, as
+//!   payloads, the programs the rows' materials are evaluated by at hits
+//!   ([`RAY_PROGRAMS`]) and the emitting sections as the frame's lights
+//!   ([`RAY_EMITTERS`]).
 //!
 //! No passes: a kind that reads meshes depends on this crate, never on the
 //! meshes' feature crates. With `host-rows`, the rows as SceneDB components
@@ -23,6 +24,7 @@
 mod asset_types;
 mod culled_batch_frame_data;
 pub mod draw;
+mod emitters;
 mod draw_segments;
 pub mod draw_slots;
 #[cfg(feature = "host-rows")]
@@ -36,6 +38,10 @@ pub mod stats;
 pub use asset_types::{MeshUpload, PackedVertex, SectionedMeshUpload};
 pub use culled_batch_frame_data::CulledBatchFrameData;
 pub use draw::*;
+pub use emitters::{
+    EmitterShapeKey, EmitterTable, RayEmitter, RayEmitterShape, RayEmitters, RAY_EMITTERS,
+    RAY_EMITTER_LIVE, RAY_EMITTER_SPACE_SHIFT, RAY_EMITTER_TWO_SIDED,
+};
 pub use draw_segments::{
     front_face, DrawSegment, DrawSegments, ShadingBucket, RASTER_FLAG_REVERSED_WINDING,
 };
@@ -245,7 +251,11 @@ pub struct RayInstance {
     /// frame's [`RayPrograms`] ([`RAY_PROGRAMS`]); 0 the table-driven
     /// evaluation ([`RayProgram::TABLE`]).
     pub program: u32,
-    pub _pad: [u32; 2],
+    /// The section's emitter slot plus one ([`RAY_EMITTERS`]: the stable
+    /// slot of a section whose material may emit, which a hit on it names
+    /// its light by); 0: not an emitter.
+    pub emitter: u32,
+    pub _pad: u32,
 }
 
 /// The program a material is evaluated by (the drawers' material key,
