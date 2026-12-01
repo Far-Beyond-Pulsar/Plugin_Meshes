@@ -1626,7 +1626,7 @@ mod tests {
         assert!(RECORDS_SHADER.contains(&format!("const BAKE_POINTS: u32 = {BAKE_POINTS}u;")));
         assert!(EVALUATE_SHADER.contains(&format!("const RESOLVE_TRACER: u32 = {}u;", RESOLVE.0)));
         assert_eq!(DRAWN_BYTES, 16);
-        assert!(LightTreeInfo::BYTES <= BOTTOM_INFO_STRIDE);
+        const { assert!(LightTreeInfo::BYTES <= BOTTOM_INFO_STRIDE) };
     }
 
     /// Ranges are taken first-fit on their alignment and merged when given

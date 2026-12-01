@@ -4335,9 +4335,40 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             let probe = renderer.find_pass::<EmitterProbePass>().unwrap();
             let hits: Vec<SceneHit> = read_from(&device, &queue, &probe.rays.hits);
             let densities: Vec<f32> = read_from(&device, &queue, &probe.pdfs.densities);
+            // A ray along a sample's packed direction (`pack_unit`, within
+            // `PACKED` radians) from a point whose f32 coordinates near 2 km
+            // are `ULP` apart may meet the triangle beside the drawn one
+            // where the point lies on their shared diagonal: there its
+            // density is that triangle's (by solid angle, not the drawn
+            // one's), so such hits are not compared.
+            const PACKED: f32 = 5e-5;
+            let ulp = 2000.0f32.next_up() - 2000.0;
+            let corners = [-1.0f32, 1.0].map(|a| {
+                [-1.0f32, 1.0].map(|b| {
+                    centre + u_axis * (a * side * 0.5) + normal.cross(u_axis) * (b * side * 0.5)
+                })
+            });
+            let diagonals = [
+                (corners[0][0], corners[1][1]),
+                (corners[0][1], corners[1][0]),
+            ];
             let mut compared = 0;
+            let mut on_diagonal = 0;
             for (i, s) in traced[0].iter().enumerate() {
                 if !s.found() || hits[i].t <= 0.0 {
+                    continue;
+                }
+                let dir = Vec3::from_array(stream::unpack_unit(s.dir));
+                let at = point.0 + dir * hits[i].t;
+                let cos = normal.dot(-dir).abs().max(1e-6);
+                let reach = hits[i].t * 2.0 * PACKED / cos + 4.0 * ulp;
+                let near = diagonals.iter().any(|(a, b)| {
+                    let line = (*b - *a).normalize();
+                    let off = at - *a;
+                    (off - line * off.dot(line)).length() < reach
+                });
+                if near {
+                    on_diagonal += 1;
                     continue;
                 }
                 assert!(
@@ -4348,6 +4379,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                 );
                 compared += 1;
             }
+            eprintln!("densities: {compared} compared, {on_diagonal} on the shared diagonal");
             assert!(compared > n / 2, "{compared} compared");
             let error = pollster::block_on(errors.pop());
             assert!(error.is_none(), "{error:?}");

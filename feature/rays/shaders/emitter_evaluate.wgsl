@@ -13,8 +13,8 @@
 //
 // - `emitter_draw`: for every row of a light batch whose chosen record is
 //   an emitting instance of this sampler, a triangle of its shape by the
-//   bottom tree's descent (`light_bottom_choose`), a point on it uniform by
-//   area, and the hit of the ray from the query's point to that point as a
+//   bottom tree's descent (`light_bottom_choose`), a point on it uniform in
+//   the solid angle it subtends or by area (`spherical_triangle_draw`), and the hit of the ray from the query's point to that point as a
 //   row of a private stream: the meshes' hit programs then shade it as any
 //   hit (`MeshHitSurfaces`), so the light's emission there is the
 //   material's, textures included.
@@ -151,6 +151,107 @@ fn emitting_cosine(tri: FrameTriangle, two_sided: bool, toward_p: vec3<f32>) -> 
     return select(max(c, 0.0), abs(c), two_sided);
 }
 
+// A point on a triangle seen from `p`: uniform in the solid angle it
+// subtends (Arvo 1995, in pbrt-v4's form) where that is well conditioned in
+// f32, uniform by area elsewhere (pbrt-v4's switch: a solid angle under
+// 3e-4 sr leaves the spherical construction to rounding, one over 6.22 sr
+// is a receiver almost on the triangle's plane). By area the density in
+// solid angle is `d^2 / (cos_l area)`, which grows without bound for a
+// receiver beside the triangle (a ceiling beside a panel's side); in solid
+// angle it is `1 / omega`, bounded by the triangle's extent.
+const ARVO_PI: f32 = 3.14159265358979;
+const SPHERICAL_FROM: f32 = 3e-4;
+const SPHERICAL_TO: f32 = 6.22;
+
+// The solid angle `tri` subtends at `p` (Van Oosterom and Strackee).
+fn triangle_solid_angle(tri: FrameTriangle, p: vec3<f32>) -> f32 {
+    let a = normalize(tri.corners[0] - p);
+    let b = normalize(tri.corners[1] - p);
+    let c = normalize(tri.corners[2] - p);
+    return abs(2.0 * atan2(dot(a, cross(b, c)), 1.0 + dot(a, b) + dot(a, c) + dot(b, c)));
+}
+
+// Whether a point of `tri` is drawn by its solid angle `omega` at `p`.
+fn by_solid_angle(omega: f32) -> bool {
+    return omega >= SPHERICAL_FROM && omega <= SPHERICAL_TO;
+}
+
+fn angle_between(v1: vec3<f32>, v2: vec3<f32>) -> f32 {
+    if dot(v1, v2) < 0.0 { return ARVO_PI - 2.0 * asin(min(length(v1 + v2) * 0.5, 1.0)); }
+    return 2.0 * asin(min(length(v2 - v1) * 0.5, 1.0));
+}
+
+fn gram_schmidt(v: vec3<f32>, w: vec3<f32>) -> vec3<f32> {
+    return v - dot(v, w) * w;
+}
+
+// Barycentrics of a point of `tri` uniform in the solid angle it subtends
+// at `p`, by `u` (pbrt-v4 `SampleSphericalTriangle`); `found` false where
+// the triangle is degenerate seen from `p`.
+struct SphericalDraw {
+    b: vec3<f32>,
+    found: bool,
+}
+
+fn spherical_triangle_draw(tri: FrameTriangle, p: vec3<f32>, u: vec2<f32>) -> SphericalDraw {
+    var out = SphericalDraw(vec3<f32>(1.0 / 3.0), false);
+    let a = normalize(tri.corners[0] - p);
+    let b = normalize(tri.corners[1] - p);
+    let c = normalize(tri.corners[2] - p);
+    var n_ab = cross(a, b);
+    var n_bc = cross(b, c);
+    var n_ca = cross(c, a);
+    if dot(n_ab, n_ab) == 0.0 || dot(n_bc, n_bc) == 0.0 || dot(n_ca, n_ca) == 0.0 { return out; }
+    n_ab = normalize(n_ab);
+    n_bc = normalize(n_bc);
+    n_ca = normalize(n_ca);
+    let alpha = angle_between(n_ab, -n_ca);
+    let beta = angle_between(n_bc, -n_ab);
+    let gamma = angle_between(n_ca, -n_bc);
+    let a_pi = alpha + beta + gamma;
+    if !(a_pi - ARVO_PI > 0.0) { return out; }
+    // The sub-triangle's area, then the point on the arc that gives it.
+    let ap_pi = mix(ARVO_PI, a_pi, u.x);
+    let cos_alpha = cos(alpha);
+    let sin_alpha = sin(alpha);
+    let sin_phi = sin(ap_pi) * cos_alpha - cos(ap_pi) * sin_alpha;
+    let cos_phi = cos(ap_pi) * cos_alpha + sin(ap_pi) * sin_alpha;
+    let k1 = cos_phi + cos_alpha;
+    let k2 = sin_phi - sin_alpha * dot(a, b);
+    var cos_bp = (k2 + (k2 * cos_phi - k1 * sin_phi) * cos_alpha) / ((k2 * sin_phi + k1 * cos_phi) * sin_alpha);
+    cos_bp = clamp(cos_bp, -1.0, 1.0);
+    let sin_bp = sqrt(max(1.0 - cos_bp * cos_bp, 0.0));
+    let cp = cos_bp * a + sin_bp * normalize(gram_schmidt(c, a));
+    let cos_theta = 1.0 - u.y * (1.0 - dot(cp, b));
+    let sin_theta = sqrt(max(1.0 - cos_theta * cos_theta, 0.0));
+    let w = cos_theta * b + sin_theta * normalize(gram_schmidt(cp, b));
+    // Where the direction meets the triangle's plane, as barycentrics.
+    let e1 = tri.corners[1] - tri.corners[0];
+    let e2 = tri.corners[2] - tri.corners[0];
+    let s1 = cross(w, e2);
+    let divisor = dot(s1, e1);
+    if divisor == 0.0 { return out; }
+    let s = p - tri.corners[0];
+    var b1 = clamp(dot(s, s1) / divisor, 0.0, 1.0);
+    var b2 = clamp(dot(w, cross(s, e1)) / divisor, 0.0, 1.0);
+    if b1 + b2 > 1.0 {
+        let sum = b1 + b2;
+        b1 /= sum;
+        b2 /= sum;
+    }
+    out.b = vec3<f32>(1.0 - b1 - b2, b1, b2);
+    out.found = true;
+    return out;
+}
+
+// The density in solid angle at `p` of the point `y` of `tri`, `d` away,
+// emitting `cos_l` toward `p`: as `emitter_draw` draws it.
+fn point_density(tri: FrameTriangle, p: vec3<f32>, d: f32, cos_l: f32) -> f32 {
+    let omega = triangle_solid_angle(tri, p);
+    if by_solid_angle(omega) { return 1.0 / omega; }
+    return d * d / (cos_l * tri.area);
+}
+
 @compute @workgroup_size(RAY_STREAM_GROUP)
 fn emitter_draw(@builtin(global_invocation_id) id: vec3<u32>) {
     let i = id.x;
@@ -171,8 +272,23 @@ fn emitter_draw(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let tri = frame_triangle(p, c.record);
     let u = light_query_position_uniforms(q);
-    let s = sqrt(u.x);
-    let b = vec3<f32>(1.0 - s, s * (1.0 - u.y), s * u.y);
+    let omega = triangle_solid_angle(tri, q.position);
+    let spherical = by_solid_angle(omega);
+    var b: vec3<f32>;
+    if spherical {
+        // (Degenerate seen from the point only where its solid angle is
+        // below the switch's floor: no sample rather than another rule than
+        // the density's.)
+        let drawn_point = spherical_triangle_draw(tri, q.position, u);
+        if !drawn_point.found {
+            samples[i] = LightSample(vec3<f32>(0.0), 0.0, 0u, 0.0, 0u, 0u);
+            return;
+        }
+        b = drawn_point.b;
+    } else {
+        let s = sqrt(u.x);
+        b = vec3<f32>(1.0 - s, s * (1.0 - u.y), s * u.y);
+    }
     let y = tri.corners[0] * b.x + tri.corners[1] * b.y + tri.corners[2] * b.z;
     let gap = y - q.position;
     let d = length(gap);
@@ -182,7 +298,7 @@ fn emitter_draw(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     let L = gap / d;
-    let density = d * d / (cos_l * tri.area);
+    let density = point_density(tri, q.position, d, cos_l);
     drawn[i] = Drawn(scene_pack_unit(L), d, density, chosen.pdf * c.probability);
     // The point as a hit of a ray from the query's point: its material's
     // emission at its finest detail (no width).
@@ -237,5 +353,5 @@ fn emitter_density(@builtin(global_invocation_id) id: vec3<u32>) {
     if !(d > 0.0) || !(cos_l > 0.0) || !(tri.area > 0.0) { return; }
     let top = light_tree_probability(q, light_tree_record(params.info.x, e));
     let bottom = light_bottom_probability(q, p.tree, p.x, hit.b);
-    densities[i] = top * bottom * d * d / (cos_l * tri.area);
+    densities[i] = top * bottom * point_density(tri, q.position, d, cos_l);
 }

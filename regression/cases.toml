@@ -161,7 +161,12 @@ the panel and the emission a BSDF ray meets, each weighted by the power
 heuristic) against its image without it (emitter_path_traced_box, recorded by
 BSDF sampling alone), 2400 frames at up to 12 bounces: both count every
 bounce's light once, so their ratio is 1 within the path tracer's noise
-(rendering.md section 8, step 5). Run by name: a path tracer's image."""
+where both techniques ask from the same point. The reference's rays leave a
+hit offset by a share of the path's footprint, which BSDF rays see the panel
+from and light samples do not, so with that offset it reads 0.96 (both with
+the offset's width 0: 1.0016; rendering.md section 8, "As built: step 5",
+Found). Not blessed until the reference's offset is settled. Run by name:
+a path tracer's image."""
 exe = "emissive_scenes"
 package = "meshes-examples"
 gate = false
