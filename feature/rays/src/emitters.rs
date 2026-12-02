@@ -169,6 +169,7 @@ pub fn sampler() -> LightSampler {
                 Ok(true)
             },
         )),
+        content: Arc::new(has_emitters),
     }
 }
 

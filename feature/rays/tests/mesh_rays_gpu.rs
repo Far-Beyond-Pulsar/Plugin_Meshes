@@ -3817,16 +3817,38 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             100.0,
         );
         let mut rays = SceneDbRayTracing::partial(device.clone(), queue.clone());
-        for _ in 0..4 {
+        // The hit programs compile off the frame, each asked for the frame
+        // its hits are first seen: render (waiting for the compiles between
+        // frames, as a host's loading screen does) until two frames in a row
+        // had none compiling and asked for none new, so every program a hit
+        // asked for is bound
+        // (not a count of frames: the graph's other passes joining when the
+        // scene shows content move when the hits are first seen).
+        let start = std::time::Instant::now();
+        let mut settled = 0;
+        let mut seen = None;
+        while settled < 2 {
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(120),
+                "the hit programs never settled"
+            );
             scene.world.flush_gpu_mirror(&queue);
             rays.prepare(&scene.world).unwrap();
             rays.publish(&mut renderer);
             renderer.render(&camera, &view).unwrap();
-            // The hit programs compile off the frame: wait for them between
-            // frames, as a host's loading screen does.
             while helio_core::compile::in_flight() > 0 {
                 std::thread::yield_now();
             }
+            let stats = renderer.frame_stats().latest();
+            let pending = stats.get(helio_mesh_api::stats::HIT_PROGRAMS_PENDING);
+            let now = stats.get(helio_mesh_api::stats::HIT_PROGRAMS_SEEN);
+            let same = now.is_some() && now == seen;
+            seen = now;
+            settled = if pending == Some(0) && same {
+                settled + 1
+            } else {
+                0
+            };
         }
         let bins = renderer.frame_stats().latest().get("meshes.hit_bins");
         assert_eq!(
