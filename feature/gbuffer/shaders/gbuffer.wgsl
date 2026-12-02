@@ -313,17 +313,23 @@ fn fs_occurrence(vertex: VertexOutput, @builtin(front_facing) front: bool) -> GB
     return mesh_fragment(vertex, front, rotation, eye);
 }
 
-fn occurrence_discard(vertex: VertexOutput) {
+// Whether the chain shows this fragment (see above).
+fn occurrence_shows(vertex: VertexOutput) -> bool {
     let chain = portal_chains[vertex.chain];
     let p = vertex.content_position;
     let mask = textureLoad(portal_mask, vec2<i32>(vertex.clip_position.xy), 0).r;
-    if !portal_outer_shows(chain, portal_stages[chain.first_stage], p, mask) { discard; }
+    if !portal_outer_shows(chain, portal_stages[chain.first_stage], p, mask) { return false; }
     for (var s = 1u; s < chain.stage_count; s += 1u) {
-        if !portal_stage_shows(portal_stages[chain.first_stage + s], p) { discard; }
+        if !portal_stage_shows(portal_stages[chain.first_stage + s], p) { return false; }
     }
     for (var h = 0u; h < chain.hole_count; h += 1u) {
-        if portal_hole_covers(portal_stages[chain.first_hole + h], p) { discard; }
+        if portal_hole_covers(portal_stages[chain.first_hole + h], p) { return false; }
     }
+    return true;
+}
+
+fn occurrence_discard(vertex: VertexOutput) {
+    if !occurrence_shows(vertex) { discard; }
 }
 
 // The feedback pass's fragments (`GBufferPass::feedback`): the same material
@@ -335,7 +341,9 @@ fn occurrence_discard(vertex: VertexOutput) {
 fn fs_feedback(vertex: VertexOutput, @builtin(front_facing) front: bool) {
     texture_feedback_begin(vertex.clip_position);
     mesh_keeps_cut_out = true;
-    if HELIO_VIEW_CLIP && helio_view_clipped(cameras[0], vertex.world_position) { discard; }
+    // A clipped lane is evaluated like any other (a discard here would leave its
+    // quad's other lanes with undefined derivatives) and notes nothing.
+    if HELIO_VIEW_CLIP && helio_view_clipped(cameras[0], vertex.world_position) { texture_demand_live = false; }
     let identity = mat3x3<f32>(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), vec3f(0.0, 0.0, 1.0));
     _ = mesh_feedback(vertex, front, identity, cameras[0].position_near.xyz);
 }
@@ -344,7 +352,8 @@ fn fs_feedback(vertex: VertexOutput, @builtin(front_facing) front: bool) {
 fn fs_occurrence_feedback(vertex: VertexOutput, @builtin(front_facing) front: bool) {
     texture_feedback_begin(vertex.clip_position);
     mesh_keeps_cut_out = true;
-    occurrence_discard(vertex);
+    // As `fs_feedback`: a lane the chain hides is evaluated and notes nothing.
+    if !occurrence_shows(vertex) { texture_demand_live = false; }
     let chain = portal_chains[vertex.chain];
     let rotation = portal_chain_rotation(chain);
     let eye = transpose(rotation) * (cameras[0].position_near.xyz - chain.content_to_drawn[3].xyz);

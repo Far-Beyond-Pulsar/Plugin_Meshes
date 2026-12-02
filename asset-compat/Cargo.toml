@@ -36,5 +36,9 @@ bytemuck = { workspace = true, features = ["derive"] }
 # Image decoding
 image = { workspace = true, features = ["png", "jpeg"] }
 
+[dev-dependencies]
+# The fixture image of a test: a real file on the machine's disk.
+engine_fs = { workspace = true }
+
 [lints]
 workspace = true

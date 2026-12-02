@@ -67,8 +67,17 @@ impl Feature for ForwardDrawers {
                     if phase_settings(build.env).runs(Phase::GBuffer) {
                         return Ok(());
                     }
+                    let layout = build
+                        .env
+                        .setting::<helio_mats::FeedbackLayout>()
+                        .copied()
+                        .unwrap_or_default();
+                    if !layout.enabled {
+                        return Ok(());
+                    }
                     let mut pass =
                         ForwardLitPass::feedback(build.env.device, build.env.scene_format())
+                            .with_feedback_layout(layout)
                             .with_specular_aa(specular_aa(build.env));
                     pass.render_all_opaque = true;
                     pass.view = helio_frame_api::view::view_of(build.env);

@@ -146,7 +146,9 @@ fn forward_surface(input: VertexOutput) -> SurfaceData {
 @fragment
 fn fs_feedback(input: VertexOutput) {
     texture_feedback_begin(input.clip_position);
-    if HELIO_VIEW_CLIP && helio_view_clipped(cameras[0], input.world_position) { discard; }
+    // A clipped lane is evaluated like any other (a discard before the material's
+    // derivatives leaves its quad's other lanes with undefined ones) and notes nothing.
+    if HELIO_VIEW_CLIP && helio_view_clipped(cameras[0], input.world_position) { texture_demand_live = false; }
     _ = forward_surface(input);
 }
 

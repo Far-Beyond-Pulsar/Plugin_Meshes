@@ -15,6 +15,14 @@ fn specular_aa(env: &helio_feature_api::BuildEnv<'_>) -> helio_mats::SpecularAa 
         .unwrap_or_default()
 }
 
+/// The texture feedback passes' layout in the graph being built: whether they
+/// exist and at what resolution (`helio_mats::FeedbackLayout`).
+fn feedback_layout(env: &helio_feature_api::BuildEnv<'_>) -> helio_mats::FeedbackLayout {
+    env.setting::<helio_mats::FeedbackLayout>()
+        .copied()
+        .unwrap_or_default()
+}
+
 /// Meshes in the G-buffer ([`crate`]).
 pub struct GBufferDrawers;
 
@@ -86,7 +94,12 @@ impl Feature for GBufferDrawers {
                 "Passes: Feedback",
                 "The G-buffer's meshes again at a fraction of the resolution, noting which mip of each material texture the visible surfaces read (texture streaming's demand). Draws no pixels.",
                 |build| {
+                    let layout = feedback_layout(build.env);
+                    if !layout.enabled {
+                        return Ok(());
+                    }
                     let mut pass = GBufferPass::feedback(build.env.device)
+                        .with_feedback_layout(layout)
                         .with_specular_aa(specular_aa(build.env))
                         .with_view(helio_frame_api::view::view_of(build.env));
                     if let Some(templates) = build.env.setting::<helio_mats::MaterialTemplates>() {
@@ -105,7 +118,12 @@ impl Feature for GBufferDrawers {
                 "Passes: Feedback",
                 "The meshes' occurrences through the frame's portal chains, again at a fraction of the resolution, noting the textures they read where they are visible. A member only while the frame has portal chains.",
                 |build| {
+                    let layout = feedback_layout(build.env);
+                    if !layout.enabled {
+                        return Ok(());
+                    }
                     let mut pass = GBufferPass::feedback(build.env.device)
+                        .with_feedback_layout(layout)
                         .with_specular_aa(specular_aa(build.env))
                         .with_view(helio_frame_api::view::view_of(build.env))
                         .portal_occurrences(build.env.device);

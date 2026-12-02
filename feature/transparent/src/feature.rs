@@ -89,7 +89,16 @@ impl Feature for TransparentDrawers {
                 "Passes: Feedback",
                 "The transparent meshes again at a fraction of the resolution, noting which mip of each material texture they read where they are visible (texture streaming's demand). Draws no pixels.",
                 |build| {
+                    let layout = build
+                        .env
+                        .setting::<helio_mats::FeedbackLayout>()
+                        .copied()
+                        .unwrap_or_default();
+                    if !layout.enabled {
+                        return Ok(());
+                    }
                     let pass = TransparentPass::feedback(build.env.device)
+                        .with_feedback_layout(layout)
                         .with_specular_aa(specular_aa(build.env));
                     build.graph.add_pass(Box::new(pass));
                     Ok(())
