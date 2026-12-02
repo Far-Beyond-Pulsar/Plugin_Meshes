@@ -86,6 +86,10 @@ struct MaskedState {
     material_textures: wgpu::Buffer,
     views: Vec<wgpu::TextureView>,
     sampler: wgpu::Sampler,
+    entries: wgpu::Buffer,
+    demand: wgpu::Buffer,
+    feedback: wgpu::Buffer,
+    feedback_origin: [u32; 2],
 }
 
 impl DenseNonRtPass {
@@ -188,6 +192,10 @@ impl DenseNonRtPass {
             material_textures: t.material_textures.clone(),
             views: t.texture_views.iter().map(|v| (*v).clone()).collect(),
             sampler: t.sampler.clone(),
+            entries: t.entries.clone(),
+            demand: t.demand.clone(),
+            feedback: t.feedback.clone(),
+            feedback_origin: t.feedback_origin,
         });
     }
 
@@ -541,6 +549,10 @@ impl DenseNonRtPass {
                             material_textures: &ms.material_textures,
                             texture_views: &view_refs,
                             sampler: &ms.sampler,
+                            entries: &ms.entries,
+                            demand: &ms.demand,
+                            feedback: &ms.feedback,
+                            feedback_origin: ms.feedback_origin,
                             version: 0,
                         },
                     ),

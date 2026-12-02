@@ -79,8 +79,15 @@ pub struct GBufferGlobals {
 // ── Pass struct ───────────────────────────────────────────────────────────────
 
 pub struct GBufferPass {
+    /// What the pass is for: shading the G-buffer, or the texture feedback pass
+    /// that re-draws it at a reduced resolution to measure which mip each
+    /// texture is read at ([`Self::feedback`], `helio_mats::feedback`).
+    role: helio_mats::ProgramRole,
     /// How its materials' specular anti-aliasing widens roughness.
     specular_aa: helio_mats::SpecularAa,
+    /// The feedback pass's resolution and whether it runs (`helio_mats::FeedbackLayout`:
+    /// the table's, from the same project settings). The default without one.
+    feedback_layout: helio_mats::FeedbackLayout,
     /// The draw slots the vertex shader reads (see [`DrawSlots`]).
     draw_slots: DrawSlots,
     timing_query: Option<wgpu::QuerySet>,
@@ -118,7 +125,9 @@ pub struct GBufferPass {
     bind_group_0_key: Option<[wgpu::Buffer; 8]>,
     /// Group 1: materials + material_textures + bindless texture arrays.
     bind_group_1: Option<wgpu::BindGroup>,
-    bind_group_1_version: Option<(u64, u64)>,
+    /// What bind group 1 was built from: the table's version, the material rows'
+    /// epoch and, for the feedback pass, the frame depth it samples.
+    groups_1: helio_mats::feedback::DepthGroups<(u64, u64), Option<wgpu::TextureView>, wgpu::BindGroup>,
     /// Per-frame globals uploaded in `prepare()`.
     globals_buf: wgpu::Buffer,
     /// CSM cascade split distances. Must match the values used in shadow_matrices.wgsl
@@ -174,6 +183,12 @@ impl GBufferPass {
         self
     }
 
+    /// The feedback pass's layout (`helio_mats::FeedbackLayout`).
+    pub fn with_feedback_layout(mut self, layout: helio_mats::FeedbackLayout) -> Self {
+        self.feedback_layout = layout;
+        self
+    }
+
     /// Draws `view` (`helio_frame_api::view::view_of`): a mirrored view's
     /// winding and a clipped view's plane.
     pub fn with_view(mut self, view: helio_core::ViewDescription) -> Self {
@@ -220,7 +235,9 @@ impl GBufferPass {
             bind_group_layouts: &[
                 Some(&self.bind_group_layout_0),
                 Some(&self.bind_group_layout_1),
-                Some(&self.uv_grid_bind_group_layout),
+                // The feedback pass draws no debug view, so no reference image.
+                (self.role == helio_mats::ProgramRole::Shading)
+                    .then_some(&self.uv_grid_bind_group_layout),
                 Some(&layout),
             ],
             immediate_size: 0,
@@ -246,6 +263,20 @@ impl GBufferPass {
     }
 
     pub fn new(device: &wgpu::Device) -> Self {
+        Self::build(device, helio_mats::ProgramRole::Shading)
+    }
+
+    /// The texture feedback pass of the G-buffer (`helio_mats::feedback`): the
+    /// same culled draws, program and pipelines per material variant, drawn at
+    /// a reduced resolution into no target, with fragment shaders that only
+    /// note the textures they read and only where the fragment is the frame's
+    /// visible surface. A shading pass records nothing, so it keeps early
+    /// depth rejection.
+    pub fn feedback(device: &wgpu::Device) -> Self {
+        Self::build(device, helio_mats::ProgramRole::Feedback)
+    }
+
+    fn build(device: &wgpu::Device, role: helio_mats::ProgramRole) -> Self {
         let material_binding = helio_mats::MaterialBindingConfig::for_device(device);
         // ── Globals buffer ────────────────────────────────────────────────────
         let globals_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -367,18 +398,20 @@ impl GBufferPass {
             });
 
         // ── Bind Group Layout 1: material + textures ──────────────────────────
-        let bind_group_layout_1 = create_material_bgl(device, material_binding);
+        let bind_group_layout_1 = create_material_bgl(device, material_binding, role);
         let uv_grid_bind_group_layout = uv_grid_layout(device);
         let (uv_grid_texture, uv_grid_pixels, uv_grid_extent, uv_grid_bind_group) =
             create_uv_grid(device, &uv_grid_bind_group_layout, false);
 
         // ── Pipeline layout (shared by all pipeline variants) ─────────────────
+        let shading = role == helio_mats::ProgramRole::Shading;
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("GBuffer PL"),
             bind_group_layouts: &[
                 Some(&bind_group_layout_0),
                 Some(&bind_group_layout_1),
-                Some(&uv_grid_bind_group_layout),
+                // The debug views' reference image: the feedback pass draws none.
+                shading.then_some(&uv_grid_bind_group_layout),
             ],
             immediate_size: 0,
         });
@@ -399,10 +432,12 @@ impl GBufferPass {
         });
 
         Self {
+            role,
             draw_slots: DrawSlots::default(),
             timing_query: None,
             material_binding,
             specular_aa: Default::default(),
+            feedback_layout: Default::default(),
             pipelines: Default::default(),
             wireframe_supported: device
                 .features()
@@ -423,7 +458,7 @@ impl GBufferPass {
             bind_group_0: None,
             bind_group_0_key: None,
             bind_group_1: None,
-            bind_group_1_version: None,
+            groups_1: Default::default(),
             globals_buf,
             // Default CSM splits — single source of truth is helio_light_api::CSM_SPLITS.
             csm_splits: helio_light_api::CSM_SPLITS,
@@ -467,10 +502,11 @@ impl RenderPass for GBufferPass {
     }
 
     fn name(&self) -> &'static str {
-        if self.occurrences.is_some() {
-            "GBufferPortalOccurrences"
-        } else {
-            "GBuffer"
+        match (self.role, self.occurrences.is_some()) {
+            (helio_mats::ProgramRole::Shading, true) => "GBufferPortalOccurrences",
+            (helio_mats::ProgramRole::Shading, false) => "GBuffer",
+            (helio_mats::ProgramRole::Feedback, true) => "GBufferPortalOccurrencesFeedback",
+            (helio_mats::ProgramRole::Feedback, false) => "GBufferFeedback",
         }
     }
 
@@ -488,6 +524,20 @@ impl RenderPass for GBufferPass {
 
     fn declare_resources(&self, builder: &mut ResourceBuilder) {
         builder.read("object_batch");
+        if self.role == helio_mats::ProgramRole::Feedback {
+            // The complete frame: the pass draws after the G-buffer phase's
+            // drawers, into no target of its own (it attaches the frame's
+            // depth, read-only, and samples it).
+            builder.read(helio_frame_api::gbuffer::GROUP);
+            builder.read(helio_frame_api::gbuffer::DEPTH);
+            if self.occurrences.is_some() {
+                builder.read(helio_mesh_api::PORTAL_OCCURRENCES);
+                builder.read(helio_portal_api::PORTAL_MASK);
+            } else {
+                builder.read("culled_batch");
+            }
+            return;
+        }
         if self.occurrences.is_some() {
             // The opener's G-buffer, loaded (a second writer would allocate a
             // second set), the occurrences and the aperture mask.
@@ -576,6 +626,26 @@ impl RenderPass for GBufferPass {
         resources: &'a helio_core::ResourceRegistry<'a>,
         storage: &'a mut helio_core::RenderFrameStorage,
     ) -> Option<wgpu::RenderPassDescriptor<'a>> {
+        if self.role == helio_mats::ProgramRole::Feedback {
+            // A render the pass does not run in opens no render pass at all.
+            if helio_mats::feedback::skips(resources) {
+                return None;
+            }
+            // No target: the frame's depth, read-only (the pass samples it as
+            // its guard), is the one attachment a pass needs.
+            return Some(wgpu::RenderPassDescriptor {
+                label: Some(if self.occurrences.is_some() {
+                    "GBuffer Portal Occurrences Feedback"
+                } else {
+                    "GBuffer Feedback"
+                }),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(helio_mats::feedback::depth_attachment(depth)),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+        }
         let gbuffer = resources.read::<helio_core::ViewGroup<'_, 4>>(
             helio_core::ResourceKey::new(helio_frame_api::gbuffer::GROUP),
             "GBuffer",
@@ -713,8 +783,10 @@ impl RenderPass for GBufferPass {
     }
 
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
-        // The reference image exists only while its debug view is selected.
-        let uv_view = self.debug_mode == UV_DEBUG_MODE;
+        // The reference image exists only while its debug view is selected
+        // (the feedback pass draws no debug view).
+        let uv_view = self.debug_mode == UV_DEBUG_MODE
+            && self.role == helio_mats::ProgramRole::Shading;
         if uv_view != self.uv_grid_full {
             (
                 self.uv_grid_texture,
@@ -871,6 +943,11 @@ impl RenderPass for GBufferPass {
             .registry
             .get::<helio_mats::MaterialTextureBindings<'_>>(helio_mats::material_textures())
             .unwrap_or_else(|| stand_in.textures());
+        if self.role == helio_mats::ProgramRole::Feedback && helio_mats::feedback::skips(ctx.registry) {
+            // Not a render the feedback pass runs in (its cadence, off, or a
+            // multiview frame).
+            return Ok(());
+        }
         let Some(vertices_handle) = ctx.scene_buffers.get(helio_mesh_api::MESH_VERTICES.key())
         else {
             return Ok(());
@@ -972,11 +1049,18 @@ impl RenderPass for GBufferPass {
             .unwrap_or(stand_in.rows());
         let materials_epoch = materials_handle.map(|handle| handle.epoch).unwrap_or(0);
 
-        // Rebuild bind group 1 when material textures version changes.
-        let needs_rebuild = self.bind_group_1_version
-            != Some((material_textures.version, materials_epoch))
-            || self.bind_group_1.is_none();
-        if needs_rebuild {
+        // Rebuild bind group 1 when material textures version changes (or the
+        // frame depth the feedback pass samples is another view).
+        let feedback = self.role == helio_mats::ProgramRole::Feedback;
+        let bound = (
+            material_textures.version,
+            materials_epoch,
+            feedback.then(|| ctx.depth.clone()),
+        );
+        let cached = self.groups_1.get((bound.0, bound.1), &bound.2);
+        if let Some(group) = cached {
+            self.bind_group_1 = Some(group);
+        } else {
             log::debug!("GBuffer: rebuilding bind group 1 (material textures version changed)");
             let mut entries = vec![
                 wgpu::BindGroupEntry {
@@ -993,13 +1077,25 @@ impl RenderPass for GBufferPass {
                 2,
                 material_textures.texture_views,
                 material_textures.sampler,
+                material_textures.entries,
             );
-            self.bind_group_1 = Some(ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            if feedback {
+                // The demand buffer and the guard's inputs: only the feedback
+                // pass records.
+                self.material_binding.append_feedback_bind_group_entries(
+                    &mut entries,
+                    2,
+                    &material_textures,
+                    ctx.depth,
+                );
+            }
+            let group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("GBuffer BG 1"),
                 layout: &self.bind_group_layout_1,
                 entries: &entries,
-            }));
-            self.bind_group_1_version = Some((material_textures.version, materials_epoch));
+            });
+            self.groups_1.insert((bound.0, bound.1), bound.2, group.clone());
+            self.bind_group_1 = Some(group);
         }
 
         // The slot indexes `compacted_indices`.
@@ -1011,7 +1107,19 @@ impl RenderPass for GBufferPass {
         let mut pass = ctx.render_cmds().unwrap();
         pass.set_bind_group(0, self.bind_group_0.as_ref().unwrap(), &[]);
         pass.set_bind_group(1, self.bind_group_1.as_ref().unwrap(), &[]);
-        pass.set_bind_group(2, &self.uv_grid_bind_group, &[]);
+        if feedback {
+            // A fraction of the frame's resolution, each pixel standing for
+            // one texel of its block this frame (`helio_mats::feedback`).
+            let [x, y, width, height] = helio_mats::feedback::viewport_for(
+                self.feedback_layout,
+                ctx.width,
+                ctx.height,
+                material_textures.feedback_origin,
+            );
+            pass.set_viewport(x, y, width, height, 0.0, 1.0);
+        } else {
+            pass.set_bind_group(2, &self.uv_grid_bind_group, &[]);
+        }
         if let Some(group) = occurrence_group.as_ref() {
             pass.set_bind_group(3, group, &[]);
         }
@@ -1032,6 +1140,9 @@ impl RenderPass for GBufferPass {
             if let Some(pipeline) = self.drawable_pipeline(&ctx.device, key) {
                 pass.set_pipeline(pipeline);
                 multi_draw_indexed_indirect(&mut pass, indirect, 0, max_draws, draw_count);
+                if feedback {
+                    helio_mats::feedback::note_drawn_at(ctx.registry, self.feedback_layout.divisor);
+                }
             }
         } else {
             for (index, segment) in segments.in_bucket(helio_mesh_api::ShadingBucket::Opaque) {
@@ -1045,6 +1156,9 @@ impl RenderPass for GBufferPass {
                 if let Some(pipeline) = self.drawable_pipeline(&ctx.device, key) {
                     pass.set_pipeline(pipeline);
                     segments.draw(&mut pass, index);
+                    if feedback {
+                        helio_mats::feedback::note_drawn_at(ctx.registry, self.feedback_layout.divisor);
+                    }
                 }
             }
         }
@@ -1155,7 +1269,9 @@ impl GBufferPass {
         if self.pipelines.contains(&key) {
             return;
         }
-        let wireframe = self.wireframe_supported && self.debug_mode == WIREFRAME_DEBUG_MODE;
+        let wireframe = self.wireframe_supported
+            && self.debug_mode == WIREFRAME_DEBUG_MODE
+            && self.role == helio_mats::ProgramRole::Shading;
         let lightmap_payload = self.lightmap_payload;
         let graph_wgsl = if key.graph_hash != 0 {
             helio_mats::graph_source(key.graph_hash).unwrap_or_default()
@@ -1199,25 +1315,35 @@ impl GBufferPass {
                     .clone()
             }
         };
-        let (layout, vertex_entry, fragment_entry) = match self.occurrences.as_ref() {
-            Some(occurrences) => (
+        let role = self.role;
+        let feedback = role == helio_mats::ProgramRole::Feedback;
+        let (layout, vertex_entry, fragment_entry) = match (self.occurrences.as_ref(), feedback) {
+            (Some(occurrences), false) => (
                 occurrences.pipeline_layout.clone(),
                 "vs_occurrence",
                 "fs_occurrence",
             ),
-            None => (self.pipeline_layout.clone(), "vs_main", "fs_main"),
+            (Some(occurrences), true) => (
+                occurrences.pipeline_layout.clone(),
+                "vs_occurrence",
+                "fs_occurrence_feedback",
+            ),
+            (None, false) => (self.pipeline_layout.clone(), "vs_main", "fs_main"),
+            (None, true) => (self.pipeline_layout.clone(), "vs_main", "fs_feedback"),
         };
         let material_binding = self.material_binding;
         let specular_aa = self.specular_aa.constants();
+        let feedback_layout = self.feedback_layout;
         let clipped = self.view.clipped;
         let front_face = helio_mesh_api::front_face(self.view.front_face(), key.feature_flags);
         let double_sided = key.feature_flags & helio_mats::FLAG_DOUBLE_SIDED != 0;
         let label = format!(
             "{} template {} graph {:x} flags {:x}",
-            if self.occurrences.is_some() {
-                "GBuffer portal occurrences"
-            } else {
-                "GBuffer"
+            match (self.occurrences.is_some(), feedback) {
+                (true, false) => "GBuffer portal occurrences",
+                (true, true) => "GBuffer portal occurrences feedback",
+                (false, false) => "GBuffer",
+                (false, true) => "GBuffer feedback",
             },
             key.template_id,
             key.graph_hash,
@@ -1228,12 +1354,26 @@ impl GBufferPass {
             &key,
             || label,
             move |device| {
+                let mut fragment_constants = vec![
+                    (
+                        helio_frame_api::view::CLIP_CONSTANT,
+                        if clipped { 1.0 } else { 0.0 },
+                    ),
+                    specular_aa[0],
+                    specular_aa[1],
+                ];
+                if feedback {
+                    // The pass's pixels are larger than the frame's.
+                    fragment_constants.extend(helio_mats::feedback::fragment_constants_for(feedback_layout));
+                }
+                let color_targets = helio_frame_api::gbuffer::color_targets();
                 let source = helio_mats::radiant::compose_program(
                     &template,
                     GBUFFER_PROGRAM,
                     &graph_wgsl,
                     &GBUFFER_PROGRAM_SNIPPETS,
                     material_binding,
+                    role,
                 );
                 // Runtime-generated WGSL (template + material graph + webgpu
                 // fixups): there is no source file to watch, so it cannot go
@@ -1272,17 +1412,11 @@ impl GBufferPass {
                             module: &module,
                             entry_point: Some(fragment_entry),
                             compilation_options: wgpu::PipelineCompilationOptions {
-                                constants: &[
-                                    (
-                                        helio_frame_api::view::CLIP_CONSTANT,
-                                        if clipped { 1.0 } else { 0.0 },
-                                    ),
-                                    specular_aa[0],
-                                    specular_aa[1],
-                                    ],
+                                constants: &fragment_constants,
                                 ..Default::default()
                             },
-                            targets: &helio_frame_api::gbuffer::color_targets(),
+                            // The feedback pass draws into no target.
+                            targets: if feedback { &[] } else { &color_targets },
                         }),
                         primitive: wgpu::PrimitiveState {
                             topology: wgpu::PrimitiveTopology::TriangleList,
@@ -1299,12 +1433,16 @@ impl GBufferPass {
                             },
                             ..Default::default()
                         },
-                        depth_stencil: Some(wgpu::DepthStencilState {
-                            format: wgpu::TextureFormat::Depth32Float,
-                            depth_write_enabled: Some(true),
-                            depth_compare: Some(helio_core::depth::NEARER_EQUAL),
-                            stencil: wgpu::StencilState::default(),
-                            bias: wgpu::DepthBiasState::default(),
+                        depth_stencil: Some(if feedback {
+                            helio_mats::feedback::depth_stencil_state()
+                        } else {
+                            wgpu::DepthStencilState {
+                                format: wgpu::TextureFormat::Depth32Float,
+                                depth_write_enabled: Some(true),
+                                depth_compare: Some(helio_core::depth::NEARER_EQUAL),
+                                stencil: wgpu::StencilState::default(),
+                                bias: wgpu::DepthBiasState::default(),
+                            }
                         }),
                         multisample: wgpu::MultisampleState::default(),
                         multiview_mask: None,
@@ -1408,9 +1546,13 @@ fn uv_grid_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     })
 }
 
+/// The material group of a mesh drawing pass of `role`: the table, and for the
+/// feedback pass the demand buffer and the guard's inputs (a shading pass
+/// records nothing and binds none of them).
 pub fn create_material_bgl(
     device: &wgpu::Device,
     material_binding: helio_mats::MaterialBindingConfig,
+    role: helio_mats::ProgramRole,
 ) -> wgpu::BindGroupLayout {
     let mut entries = vec![
         wgpu::BindGroupLayoutEntry {
@@ -1435,6 +1577,9 @@ pub fn create_material_bgl(
         },
     ];
     material_binding.append_layout_entries(&mut entries, 2, wgpu::ShaderStages::FRAGMENT);
+    if role == helio_mats::ProgramRole::Feedback {
+        material_binding.append_feedback_layout_entries(&mut entries, 2, wgpu::ShaderStages::FRAGMENT);
+    }
 
     device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("GBuffer BGL 1"),

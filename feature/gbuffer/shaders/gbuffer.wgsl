@@ -4,6 +4,9 @@ enable wgpu_binding_array;
 //!use specular_aa
 //!use material_row
 //!use material_surface
+//!use texture_demand
+//!use scene_texture_table
+//!use texture_feedback
 //!use frame_surface
 //!use mesh_draw_rows
 //!use mesh_skinning
@@ -90,8 +93,13 @@ override HELIO_VIEW_CLIP: bool = false;
 
 @group(1) @binding(0) var<storage, read>    materials:          array<GpuMaterial>;
 @group(1) @binding(1) var<storage, read>    material_textures:  array<MaterialTextureData>;
-@group(1) @binding(2) var                   scene_sampler:      sampler;
-@group(1) @binding(3) var                   scene_textures:     binding_array<texture_2d<f32>, 256>;
+//!declare scene_texture_table(1, 2)
+// The feedback pass's (`GBufferPass::feedback`; the shading program drops these
+// three, `helio_mats::without_texture_demand`): the mip each texture slot is
+// read at this frame (`texture_demand.wgsl`), the frame's depth and which texel
+// of each block this frame samples (`texture_feedback.wgsl`).
+//!declare texture_demand(1, 2)
+//!declare texture_feedback(1, 2)
 
 @group(2) @binding(0) var uv_reference_texture: texture_2d<f32>;
 @group(2) @binding(1) var uv_reference_sampler: sampler;
@@ -297,35 +305,122 @@ fn fs_main(vertex: VertexOutput, @builtin(front_facing) front: bool) -> GBufferO
 // opening (that chain draws there).
 @fragment
 fn fs_occurrence(vertex: VertexOutput, @builtin(front_facing) front: bool) -> GBufferOutput {
+    occurrence_discard(vertex);
     let chain = portal_chains[vertex.chain];
-    let p = vertex.content_position;
-    let mask = textureLoad(portal_mask, vec2<i32>(vertex.clip_position.xy), 0).r;
-    if !portal_outer_shows(chain, portal_stages[chain.first_stage], p, mask) { discard; }
-    for (var s = 1u; s < chain.stage_count; s += 1u) {
-        if !portal_stage_shows(portal_stages[chain.first_stage + s], p) { discard; }
-    }
-    for (var h = 0u; h < chain.hole_count; h += 1u) {
-        if portal_hole_covers(portal_stages[chain.first_hole + h], p) { discard; }
-    }
     let rotation = portal_chain_rotation(chain);
     let eye = transpose(rotation) * (cameras[0].position_near.xyz - chain.content_to_drawn[3].xyz);
     return mesh_fragment(vertex, front, rotation, eye);
 }
 
-fn mesh_fragment(vertex: VertexOutput, front: bool, content_to_drawn: mat3x3<f32>, eye: vec3<f32>) -> GBufferOutput {
-    var input = vertex;
-    let material = material_at(input.material_id);
-    let material_tex = material_texture_data(material,input.material_id);
+// Whether the chain shows this fragment (see above).
+fn occurrence_shows(vertex: VertexOutput) -> bool {
+    let chain = portal_chains[vertex.chain];
+    let p = vertex.content_position;
+    let mask = textureLoad(portal_mask, vec2<i32>(vertex.clip_position.xy), 0).r;
+    if !portal_outer_shows(chain, portal_stages[chain.first_stage], p, mask) { return false; }
+    for (var s = 1u; s < chain.stage_count; s += 1u) {
+        if !portal_stage_shows(portal_stages[chain.first_stage + s], p) { return false; }
+    }
+    for (var h = 0u; h < chain.hole_count; h += 1u) {
+        if portal_hole_covers(portal_stages[chain.first_hole + h], p) { return false; }
+    }
+    return true;
+}
+
+fn occurrence_discard(vertex: VertexOutput) {
+    if !occurrence_shows(vertex) { discard; }
+}
+
+// The feedback pass's fragments (`GBufferPass::feedback`): the same material
+// evaluation as the shading entries above, at the pixels of the low-resolution
+// pass where the fragment is the frame's visible surface, and nothing written:
+// its reads note the textures they read (`texture_demand.wgsl`). The guard goes
+// first, in uniform control flow (it takes a derivative).
+@fragment
+fn fs_feedback(vertex: VertexOutput, @builtin(front_facing) front: bool) {
+    texture_feedback_begin(vertex.clip_position);
+    mesh_keeps_cut_out = true;
+    // A clipped lane is evaluated like any other (a discard here would leave its
+    // quad's other lanes with undefined derivatives) and notes nothing.
+    if HELIO_VIEW_CLIP && helio_view_clipped(cameras[0], vertex.world_position) { texture_demand_live = false; }
+    let identity = mat3x3<f32>(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), vec3f(0.0, 0.0, 1.0));
+    _ = mesh_feedback(vertex, front, identity, cameras[0].position_near.xyz);
+}
+
+@fragment
+fn fs_occurrence_feedback(vertex: VertexOutput, @builtin(front_facing) front: bool) {
+    texture_feedback_begin(vertex.clip_position);
+    mesh_keeps_cut_out = true;
+    // As `fs_feedback`: a lane the chain hides is evaluated and notes nothing.
+    if !occurrence_shows(vertex) { texture_demand_live = false; }
+    let chain = portal_chains[vertex.chain];
+    let rotation = portal_chain_rotation(chain);
+    let eye = transpose(rotation) * (cameras[0].position_near.xyz - chain.content_to_drawn[3].xyz);
+    _ = mesh_feedback(vertex, front, rotation, eye);
+}
+
+// The feedback entries keep a cut-out fragment (its coarse, four times larger pixel
+// may cut what the frame's own pixel keeps, and a discard would lose every read
+// after it): they note everything the material reads for any fragment the guard
+// accepts, which can only over-ask (a hole in a card over a visible surface).
+var<private> mesh_keeps_cut_out: bool = false;
+
+// A fragment's cut-out test, which every program makes before any other
+// texture read: the empty pixels of a card are not the surface.
+fn mesh_cut_out(material: GpuMaterial, material_tex: MaterialTextureData, uv: vec2<f32>) {
     // Reject empty card pixels before normal/ORM/extension texture reads,
     // including debug views. Graph materials retain their post-evaluation test.
     if (material.flags & MATERIAL_FLAG_ALPHA_TEST) != 0u && (material.flags & MATERIAL_FLAG_HAS_CUSTOM_SHADER) == 0u && material.material_class == MATERIAL_CLASS_DEFAULT {
-        let alpha = material.base_color.a * sample_texture(material_tex.base_color, input.tex_coords, vec4<f32>(1.0)).a;
-        if alpha < material_tex.params.z { discard; }
+        let alpha = material.base_color.a * sample_texture(material_tex.base_color, uv, vec4<f32>(1.0)).a;
+        if alpha < material_tex.params.z && !mesh_keeps_cut_out { discard; }
     }
+}
+
+// The fragment as its back faces see it: a two-sided material turns its normal.
+fn mesh_face(vertex: VertexOutput, front: bool, material: GpuMaterial) -> VertexOutput {
+    var input = vertex;
     if !front && (material.flags & MATERIAL_FLAG_DOUBLE_SIDED) != 0u {
         input.world_normal = -input.world_normal;
         input.bitangent_sign = -input.bitangent_sign;
     }
+    return input;
+}
+
+// The fragment's surface, as the material evaluates it and every program
+// that draws it needs it: the material graph's, cut out where it is empty,
+// its normal in the drawn frame.
+// Material graphs evaluate in the content's world. Only the final
+// G-buffer normal rotates back into the projected frame's world.
+fn mesh_surface(input: VertexOutput, material: GpuMaterial, material_tex: MaterialTextureData, content_to_drawn: mat3x3<f32>, eye: vec3<f32>) -> SurfaceData {
+    let drawn_to_content = transpose(content_to_drawn);
+    var surface = radiant_eval_surface(material, material_tex, MaterialInput(
+        input.clip_position, input.content_position, drawn_to_content * input.world_normal,
+        drawn_to_content * input.world_tangent, input.bitangent_sign, input.tex_coords,
+        eye, globals.frame,
+    ));
+
+    // Alpha test
+    if surface.alpha <= 0.001 && !mesh_keeps_cut_out { discard; }
+    if surface.alpha < material_tex.params.z && !mesh_keeps_cut_out { discard; }
+
+    surface.normal = content_to_drawn * surface.normal;
+    return surface;
+}
+
+// What the feedback pass evaluates: the surface of `mesh_fragment`, without
+// its debug views or its output.
+fn mesh_feedback(vertex: VertexOutput, front: bool, content_to_drawn: mat3x3<f32>, eye: vec3<f32>) -> SurfaceData {
+    let material = material_at(vertex.material_id);
+    let material_tex = material_texture_data(material, vertex.material_id);
+    mesh_cut_out(material, material_tex, vertex.tex_coords);
+    return mesh_surface(mesh_face(vertex, front, material), material, material_tex, content_to_drawn, eye);
+}
+
+fn mesh_fragment(vertex: VertexOutput, front: bool, content_to_drawn: mat3x3<f32>, eye: vec3<f32>) -> GBufferOutput {
+    let material = material_at(vertex.material_id);
+    let material_tex = material_texture_data(material,vertex.material_id);
+    mesh_cut_out(material, material_tex, vertex.tex_coords);
+    let input = mesh_face(vertex, front, material);
 
     // DEBUG MODE 1: Show the shared UV reference texture across UV0.
     if globals.debug_mode == 1u {
@@ -378,19 +473,6 @@ fn mesh_fragment(vertex: VertexOutput, front: bool, content_to_drawn: mat3x3<f32
         );
     }
 
-    // Material graphs evaluate in the content's world. Only the final
-    // G-buffer normal rotates back into the projected frame's world.
-    let drawn_to_content = transpose(content_to_drawn);
-    var surface = radiant_eval_surface(material, material_tex, MaterialInput(
-        input.clip_position, input.content_position, drawn_to_content * input.world_normal,
-        drawn_to_content * input.world_tangent, input.bitangent_sign, input.tex_coords,
-        eye, globals.frame,
-    ));
-
-    // Alpha test
-    if surface.alpha <= 0.001 { discard; }
-    if surface.alpha < material_tex.params.z { discard; }
-
-    surface.normal = content_to_drawn * surface.normal;
+    let surface = mesh_surface(input, material, material_tex, content_to_drawn, eye);
     return gbuffer_output(surface, input.lightmap_uv, compute_velocity(input));
 }

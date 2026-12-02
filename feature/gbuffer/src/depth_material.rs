@@ -16,7 +16,7 @@ impl DepthMaterialBindings {
     pub fn new(device: &wgpu::Device) -> Self {
         let config = helio_mats::MaterialBindingConfig::for_device(device);
         Self {
-            layout: crate::create_material_bgl(device, config),
+            layout: crate::create_material_bgl(device, config, helio_mats::ProgramRole::Shading),
             group: None,
             config,
             key: None,
@@ -25,18 +25,14 @@ impl DepthMaterialBindings {
     }
 
     pub fn shader_source(&self, geometry: &str) -> String {
-        let source = format!(
+        // A shadow pass records no demand (see the program): its notes are empty.
+        let source = helio_mats::without_texture_demand(&format!(
             "{}\n{}",
             include_str!("../shaders/depth_material.wgsl"),
             geometry
-        );
-        let source = helio_core::shader::resolve_with(&source, &helio_mats::MATERIAL_SNIPPETS)
-            .replace("256>", &format!("{}>", self.config.max_textures));
-        if self.config.uses_binding_arrays() {
-            source
-        } else {
-            helio_mats::apply_webgpu_material_bindings(&source, self.config.max_textures)
-        }
+        ));
+        let source = helio_core::shader::resolve_with(&source, &helio_mats::MATERIAL_SNIPPETS);
+        self.config.lower_scene_texture_table(&source)
     }
 
     /// Rebuild on material-pool replacement or texture publication. The return
@@ -76,6 +72,7 @@ impl DepthMaterialBindings {
             2,
             textures.texture_views,
             textures.sampler,
+            textures.entries,
         );
         self.group = Some(ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Depth material bindings"),

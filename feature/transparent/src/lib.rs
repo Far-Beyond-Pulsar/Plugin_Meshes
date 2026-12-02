@@ -42,11 +42,7 @@ struct TransparentGlobals {
     num_tiles_y: u32,
     screen_width: f32,
     screen_height: f32,
-    // 1 when `lights`/`transforms` share the same raw entity index
-    // (SceneDB-direct); 0 when `lights` is `ctx.scene.lights`, a freshly
-    // rebuilt dense array needing `light_entity_indices[light_idx]`. See
-    // `transparent_base.wgsl`'s `light_entity_indices` binding doc.
-    light_mode_direct_index: u32,
+    _pad0: u32,
     /// The host-driven frame clock (`PrepareContext::time`): the
     /// shader-graph `time` node.
     time: f32,
@@ -57,6 +53,8 @@ struct TransparentGlobals {
 pub struct TransparentPass {
     /// How its materials' specular anti-aliasing widens roughness.
     specular_aa: helio_mats::SpecularAa,
+    /// The feedback pass's resolution (`helio_mats::FeedbackLayout`, the table's).
+    feedback_layout: helio_mats::FeedbackLayout,
     /// The frame's integrated medium (`helio_frame_api::media`), when a
     /// media feature published one.
     media: Option<helio_frame_api::media::MediaResources>,
@@ -87,17 +85,19 @@ pub struct TransparentPass {
     bind_group_key: Option<[wgpu::Buffer; 4]>,
     bind_group_layout_1: wgpu::BindGroupLayout,
     bind_group_1: Option<wgpu::BindGroup>,
-    bind_group_1_key: Option<(
-        usize,
-        usize,
-        Option<wgpu::Buffer>,
-        Option<wgpu::Buffer>,
-        usize,
-        usize,
-        u64,
-    )>,
+    /// What the feedback role's group 1 was built from: the material rows' epoch, the
+    /// table's version and the frame depth it samples.
+    feedback_groups: helio_mats::feedback::DepthGroups<(usize, u64), wgpu::TextureView, wgpu::BindGroup>,
+    bind_group_1_key: Option<(usize, Option<wgpu::Buffer>, Option<wgpu::Buffer>, usize, u64)>,
     globals_buf: wgpu::Buffer,
     material_binding: helio_mats::MaterialBindingConfig,
+    /// What the pass is for: accumulating the transparent surfaces, or the
+    /// texture feedback pass that re-draws them at a reduced resolution to
+    /// measure which mip each texture is read at ([`Self::feedback`],
+    /// `helio_mats::feedback`). The accumulation records nothing, so it binds
+    /// no demand buffer and its fragment stage stays within WebGPU's default of
+    /// 8 storage buffers.
+    role: helio_mats::ProgramRole,
     stand_in: Option<helio_mats::MaterialStandIn>,
     reactive_mask: bool,
     timing_query: Option<wgpu::QuerySet>,
@@ -111,7 +111,26 @@ impl TransparentPass {
         self
     }
 
+    /// The feedback pass's layout (`helio_mats::FeedbackLayout`).
+    pub fn with_feedback_layout(mut self, layout: helio_mats::FeedbackLayout) -> Self {
+        self.feedback_layout = layout;
+        self
+    }
+
     pub fn new(device: &wgpu::Device, _surface_format: wgpu::TextureFormat) -> Self {
+        Self::build(device, helio_mats::ProgramRole::Shading)
+    }
+
+    /// The texture feedback pass of the transparent surfaces
+    /// (`helio_mats::feedback`): the same culled transparent draws and material
+    /// programs, drawn at a reduced resolution into no target, noting the
+    /// textures their materials read where they are in front of the frame's
+    /// opaque depth.
+    pub fn feedback(device: &wgpu::Device) -> Self {
+        Self::build(device, helio_mats::ProgramRole::Feedback)
+    }
+
+    fn build(device: &wgpu::Device, role: helio_mats::ProgramRole) -> Self {
         let material_binding = helio_mats::MaterialBindingConfig::for_device(device);
         let globals_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Transparent Globals"),
@@ -207,31 +226,7 @@ impl TransparentPass {
                 },
                 count: None,
             },
-            // 3: light_entity_indices storage read -- parallel to `lights`
-            // only in CPU-resolved mode, see `transparent_base.wgsl`'s
-            // binding doc.
-            wgpu::BindGroupLayoutEntry {
-                binding: 3,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: true },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            // 4: SceneDB `Transform` storage read -- entity-indexed the same
-            // way `lights` is, see `transparent_base.wgsl`'s binding doc.
-            wgpu::BindGroupLayoutEntry {
-                binding: 4,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: true },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
+            // Bindings 3 and 4 are unused (see `transparent.wgsl`).
             wgpu::BindGroupLayoutEntry {
                 binding: 5,
                 visibility: wgpu::ShaderStages::FRAGMENT,
@@ -254,11 +249,28 @@ impl TransparentPass {
                 count: None,
             },
         ];
+        let feedback = role == helio_mats::ProgramRole::Feedback;
+        if feedback {
+            // The feedback pass lights nothing: it keeps the material rows and
+            // texture metadata (bindings 5 and 6) and drops the lights, cluster
+            // lists and transforms, so its fragment stage binds a few storage
+            // buffers (binding numbers need not be contiguous).
+            material_entries.retain(|entry| entry.binding >= 5);
+        }
         material_binding.append_layout_entries(
             &mut material_entries,
             7,
             wgpu::ShaderStages::FRAGMENT,
         );
+        if feedback {
+            // The demand buffer and the guard's inputs: only the feedback pass
+            // records.
+            material_binding.append_feedback_layout_entries(
+                &mut material_entries,
+                7,
+                wgpu::ShaderStages::FRAGMENT,
+            );
+        }
         let bgl_1 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Transparent BGL 1"),
             entries: &material_entries,
@@ -325,7 +337,8 @@ impl TransparentPass {
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Transparent PL"),
-            bind_group_layouts: &[Some(&bgl_0), Some(&bgl_1), Some(&medium_layout)],
+            // The feedback pass has no medium: it composites nothing.
+            bind_group_layouts: &[Some(&bgl_0), Some(&bgl_1), (!feedback).then_some(&medium_layout)],
             immediate_size: 0,
         });
 
@@ -350,6 +363,7 @@ impl TransparentPass {
             medium_fallback_parameters,
             medium_sampler,
             specular_aa: Default::default(),
+            feedback_layout: Default::default(),
             pipelines: Default::default(),
             program,
             local_templates: helio_mats::RadiantTemplateRegistry::new_transparent(),
@@ -361,8 +375,10 @@ impl TransparentPass {
             bind_group_layout_1: bgl_1,
             bind_group_1: None,
             bind_group_1_key: None,
+            feedback_groups: Default::default(),
             globals_buf,
             material_binding,
+            role,
             stand_in: None,
             reactive_mask: false,
             timing_query: None,
@@ -595,10 +611,21 @@ impl RenderPass for TransparentPass {
     }
 
     fn name(&self) -> &'static str {
-        "TransparentPass"
+        match self.role {
+            helio_mats::ProgramRole::Shading => "TransparentPass",
+            helio_mats::ProgramRole::Feedback => "TransparentFeedbackPass",
+        }
     }
 
     fn reads(&self) -> &'static [&'static str] {
+        if self.role == helio_mats::ProgramRole::Feedback {
+            return &[
+                helio_mats::MATERIAL_TEXTURES,
+                helio_frame_api::gbuffer::DEPTH,
+                "object_batch",
+                "culled_batch",
+            ];
+        }
         // The scene colour drawn over and the medium are named when the pass
         // is built, so declared once per distinct list.
         let mut reads = Vec::with_capacity(8);
@@ -616,6 +643,9 @@ impl RenderPass for TransparentPass {
     }
 
     fn writes(&self) -> &'static [&'static str] {
+        if self.role == helio_mats::ProgramRole::Feedback {
+            return &[];
+        }
         let mut writes = Vec::with_capacity(3);
         writes.extend([OIT_ACCUMULATION, OIT_REVEALAGE]);
         if self.reactive_mask {
@@ -625,6 +655,14 @@ impl RenderPass for TransparentPass {
     }
 
     fn declare_resources(&self, builder: &mut ResourceBuilder) {
+        if self.role == helio_mats::ProgramRole::Feedback {
+            // Draws into no target: the frame's depth, read-only, and the draws.
+            builder.read(helio_mats::MATERIAL_TEXTURES);
+            builder.read(helio_frame_api::gbuffer::DEPTH);
+            builder.read("object_batch");
+            builder.read("culled_batch");
+            return;
+        }
         builder.write_color_raw(
             OIT_ACCUMULATION,
             wgpu::TextureFormat::Rgba16Float,
@@ -656,13 +694,7 @@ impl RenderPass for TransparentPass {
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
         let num_tiles_x = ctx.width.div_ceil(16);
         let num_tiles_y = ctx.height.div_ceil(16);
-        // Prefer the SceneDB-direct `"scene_lights"` buffer (fixed capacity
-        // `MAX_LIGHTS`) when populated; else the `Renderer`-seeded
-        // `LightsFrameData` bridge's `movable_light_count`, production's
-        // actual light count today -- see `ForwardLitPass`'s identical
-        // `light_mode_direct_index` doc for the full reasoning.
         let scene_lights = ctx.scene_buffers.get(helio_light_api::SCENE_LIGHTS.key());
-        let use_direct_index = scene_lights.is_some();
         let light_count = scene_lights.map_or(0, |lights| lights.row_capacity());
         ctx.write_buffer(
             &self.globals_buf,
@@ -678,7 +710,7 @@ impl RenderPass for TransparentPass {
                 num_tiles_y,
                 screen_width: ctx.width as f32,
                 screen_height: ctx.height as f32,
-                light_mode_direct_index: use_direct_index as u32,
+                _pad0: 0,
                 time: ctx.time,
                 _pad1: 0,
                 _pad2: 0,
@@ -694,6 +726,22 @@ impl RenderPass for TransparentPass {
         resources: &'a helio_core::ResourceRegistry<'a>,
         storage: &'a mut helio_core::RenderFrameStorage,
     ) -> Option<wgpu::RenderPassDescriptor<'a>> {
+        if self.role == helio_mats::ProgramRole::Feedback {
+            // A render the pass does not run in opens no render pass at all.
+            if helio_mats::feedback::skips(resources) {
+                return None;
+            }
+            // No target: the frame's depth, read-only (the pass samples it as its
+            // guard), is the one attachment a pass needs.
+            return Some(wgpu::RenderPassDescriptor {
+                label: Some("Transparent Feedback"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(helio_mats::feedback::depth_attachment(depth)),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+        }
         let accumulation =
             resources.texture_view(helio_core::ResourceKey::new(OIT_ACCUMULATION))?;
         let revealage = resources.texture_view(helio_core::ResourceKey::new(OIT_REVEALAGE))?;
@@ -811,6 +859,11 @@ impl RenderPass for TransparentPass {
             .registry
             .get::<helio_mats::MaterialTextureBindings<'_>>(helio_mats::material_textures())
             .unwrap_or_else(|| stand_in.textures());
+        if self.role == helio_mats::ProgramRole::Feedback && helio_mats::feedback::skips(ctx.registry) {
+            // Not a render the feedback pass runs in (its cadence, off, or a
+            // multiview frame).
+            return Ok(());
+        }
         let materials_handle = ctx.scene_buffers.get(helio_mats::MATERIALS.key());
         let materials_buf = materials_handle
             .map(|handle| &handle.buffer)
@@ -819,27 +872,57 @@ impl RenderPass for TransparentPass {
         // SceneDB epoch, not this frame's handle address: a reallocated
         // lights buffer can land at the same address.
         let lights_ptr = lights_handle.map_or(usize::MAX, |handle| handle.epoch as usize);
-        let light_entity_indices_ptr = 0;
-        let transforms_ptr = 0;
         let bg1_key = (
             lights_ptr,
-            light_entity_indices_ptr,
             cluster.map(|c| c.tile_light_lists.clone()),
             cluster.map(|c| c.tile_light_counts.clone()),
-            transforms_ptr,
             materials_epoch,
             material_textures.version,
         );
-        if self.bind_group_1_key.as_ref() != Some(&bg1_key) {
+        let feedback = self.role == helio_mats::ProgramRole::Feedback;
+        if feedback {
+            // The material rows, their texture metadata and the table, with the
+            // demand buffer and the guard's inputs; no lights.
+            let key = (materials_epoch, material_textures.version, ctx.depth.clone());
+            let epoch = (key.0, key.1);
+            if let Some(group) = self.feedback_groups.get(epoch, &key.2) {
+                self.bind_group_1 = Some(group);
+            } else {
+                let mut entries = vec![
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: materials_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: material_textures.material_textures.as_entire_binding(),
+                    },
+                ];
+                self.material_binding.append_bind_group_entries(
+                    &mut entries,
+                    7,
+                    material_textures.texture_views,
+                    material_textures.sampler,
+                    material_textures.entries,
+                );
+                self.material_binding.append_feedback_bind_group_entries(
+                    &mut entries,
+                    7,
+                    &material_textures,
+                    ctx.depth,
+                );
+                let group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("Transparent Feedback BG 1"),
+                    layout: &self.bind_group_layout_1,
+                    entries: &entries,
+                });
+                self.feedback_groups.insert(epoch, key.2, group.clone());
+                self.bind_group_1 = Some(group);
+            }
+        } else if self.bind_group_1_key.as_ref() != Some(&bg1_key) {
             let fallback = batch.instances;
             let tile_lists = cluster.map(|c| c.tile_light_lists).unwrap_or(fallback);
             let tile_counts = cluster.map(|c| c.tile_light_counts).unwrap_or(fallback);
-            // `light_count` is 0 whenever no real `Transform` buffer exists
-            // yet, so this fallback is never actually dereferenced at a live
-            // light's index in practice -- same reasoning as
-            // `helio_pass_forward_lit`'s identical fallback.
-            let transforms = fallback;
-            let light_entity_indices_buf = fallback;
             let mut entries = vec![
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -852,14 +935,6 @@ impl RenderPass for TransparentPass {
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: tile_counts.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: light_entity_indices_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: transforms.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 5,
@@ -875,6 +950,7 @@ impl RenderPass for TransparentPass {
                 7,
                 material_textures.texture_views,
                 material_textures.sampler,
+                material_textures.entries,
             );
             self.bind_group_1 = Some(ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("Transparent BG 1"),
@@ -985,7 +1061,19 @@ impl RenderPass for TransparentPass {
         let mut rp = ctx.render_cmds().unwrap();
         rp.set_bind_group(0, self.bind_group.as_ref().unwrap(), &[]);
         rp.set_bind_group(1, self.bind_group_1.as_ref().unwrap(), &[]);
-        rp.set_bind_group(2, self.medium_group.as_ref().unwrap(), &[]);
+        if feedback {
+            // A fraction of the frame's resolution, each pixel standing for one
+            // texel of its block this frame (`helio_mats::feedback`).
+            let [x, y, width, height] = helio_mats::feedback::viewport_for(
+                self.feedback_layout,
+                ctx.width,
+                ctx.height,
+                material_textures.feedback_origin,
+            );
+            rp.set_viewport(x, y, width, height, 0.0, 1.0);
+        } else {
+            rp.set_bind_group(2, self.medium_group.as_ref().unwrap(), &[]);
+        }
         rp.set_vertex_buffer(0, vertices.slice(..));
         rp.set_vertex_buffer(1, slots.slice(..));
         rp.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
@@ -1000,6 +1088,9 @@ impl RenderPass for TransparentPass {
             if let Some(pipeline) = self.drawable_pipeline(&ctx.device, key) {
                 rp.set_pipeline(pipeline);
                 segments.draw(&mut rp, index);
+                if feedback {
+                    helio_mats::feedback::note_drawn_at(ctx.registry, self.feedback_layout.divisor);
+                }
             }
         }
         Ok(())
@@ -1072,7 +1163,10 @@ impl TransparentPass {
         let reactive_mask = self.reactive_mask;
         let layout = self.pipeline_layout.clone();
         let material_binding = helio_mats::MaterialBindingConfig::for_device(device);
+        let role = self.role;
+        let feedback = role == helio_mats::ProgramRole::Feedback;
         let specular_aa = self.specular_aa.constants();
+        let feedback_layout = self.feedback_layout;
         let label = format!(
             "Transparent template {} graph {:x} flags {:x}",
             key.template_id, key.graph_hash, key.feature_flags,
@@ -1082,6 +1176,11 @@ impl TransparentPass {
             &key,
             || label,
             move |device| {
+                let mut fragment_constants = specular_aa.to_vec();
+                if feedback {
+                    // The pass's pixels are larger than the frame's.
+                    fragment_constants.extend(helio_mats::feedback::fragment_constants_for(feedback_layout));
+                }
                 let source = helio_mats::radiant::compose_program(
                     &template,
                     program,
@@ -1096,6 +1195,7 @@ impl TransparentPass {
                         helio_frame_api::media::SNIPPET,
                     ],
                     material_binding,
+                    role,
                 );
                 // Runtime-generated WGSL (template + material graph + webgpu
                 // fixups): there is no source file to watch, so it cannot go
@@ -1141,7 +1241,11 @@ impl TransparentPass {
                         write_mask: wgpu::ColorWrites::ALL,
                     }),
                 ];
-                if reactive_mask {
+                if feedback {
+                    // The feedback pass draws into no target.
+                    targets.clear();
+                }
+                if reactive_mask && !feedback {
                     targets.push(Some(wgpu::ColorTargetState {
                         format: wgpu::TextureFormat::R8Unorm,
                         blend: Some(wgpu::BlendState {
@@ -1179,9 +1283,9 @@ impl TransparentPass {
                         },
                         fragment: Some(wgpu::FragmentState {
                             module: &module,
-                            entry_point: Some("fs_main"),
+                            entry_point: Some(if feedback { "fs_feedback" } else { "fs_main" }),
                             compilation_options: wgpu::PipelineCompilationOptions {
-                                constants: &specular_aa,
+                                constants: &fragment_constants,
                                 ..Default::default()
                             },
                             targets: &targets,
@@ -1191,12 +1295,16 @@ impl TransparentPass {
                             cull_mode: None,
                             ..Default::default()
                         },
-                        depth_stencil: Some(wgpu::DepthStencilState {
-                            format: wgpu::TextureFormat::Depth32Float,
-                            depth_write_enabled: Some(false),
-                            depth_compare: Some(helio_core::depth::NEARER),
-                            stencil: wgpu::StencilState::default(),
-                            bias: wgpu::DepthBiasState::default(),
+                        depth_stencil: Some(if feedback {
+                            helio_mats::feedback::depth_stencil_state()
+                        } else {
+                            wgpu::DepthStencilState {
+                                format: wgpu::TextureFormat::Depth32Float,
+                                depth_write_enabled: Some(false),
+                                depth_compare: Some(helio_core::depth::NEARER),
+                                stencil: wgpu::StencilState::default(),
+                                bias: wgpu::DepthBiasState::default(),
+                            }
                         }),
                         multisample: wgpu::MultisampleState::default(),
                         multiview_mask: None,

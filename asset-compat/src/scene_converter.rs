@@ -708,12 +708,14 @@ mod tests {
     /// what the editor's import companion builds its graph from.
     #[test]
     // The converter locates images on the real file system (`texture_loader`
-    // has no engine_fs), so the fixture image is a real file.
-    #[allow(clippy::disallowed_methods)]
+    // has no engine_fs), so the fixture image is a real file, made through the
+    // local provider.
     fn material_images_keep_their_slots_uv_set_and_transform() {
         let dir = std::env::temp_dir().join(format!("asset-compat-sources-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("bark.png"), b"png").unwrap();
+        use engine_fs::FsProvider as _;
+        let disk = engine_fs::LocalFsProvider::new();
+        disk.create_dir_all(&dir).unwrap();
+        disk.write_file(&dir.join("bark.png"), b"png").unwrap();
 
         let mut scene = Scene::new();
         scene.images.push(Image::from_uri("bark", "bark.png"));
@@ -732,7 +734,7 @@ mod tests {
         scene.materials.push(material);
 
         let sources = collect_material_sources(&scene, &dir);
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = disk.delete_path(&dir);
         let images = &sources[0].images;
         assert_eq!(images.len(), 2);
         let base = &images[0];

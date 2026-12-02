@@ -55,7 +55,7 @@ pub fn load(
     if stone.is_empty() && carved_stone.is_empty() && floor.is_empty() && wood.is_empty() {
         return None;
     }
-    let mut store = TextureStore::new(12);
+    let mut store = TextureStore::new(13); // slot 0 is the fallback: twelve textures
     if !stone.is_empty() {
         let base = upload(
             device,

@@ -115,19 +115,8 @@ pub fn program_source(
     graph: &str,
     binding: MaterialBindingConfig,
 ) -> String {
-    let composed = template.compose(
-        HIT_PROGRAM,
-        graph,
-        binding.max_textures,
-        &HIT_PROGRAM_SNIPPETS,
-    );
-    let bindless = binding.uses_binding_arrays();
-    let composed = if bindless {
-        composed
-    } else {
-        RadiantTemplate::apply_webgpu_fixups(&composed, binding.max_textures)
-    };
-    helio_mats::shader::explicit_gradients(&composed, binding.max_textures, bindless)
+    let composed = template.compose(HIT_PROGRAM, graph, binding, &HIT_PROGRAM_SNIPPETS);
+    helio_mats::shader::explicit_gradients(&composed, binding.uses_binding_arrays())
 }
 
 fn build_program(
@@ -226,6 +215,7 @@ impl HitPrograms {
         });
         let mut material_entries = vec![storage(0, true), storage(1, true)];
         binding.append_layout_entries(&mut material_entries, 2, wgpu::ShaderStages::COMPUTE);
+        binding.append_demand_layout_entry(&mut material_entries, 2, wgpu::ShaderStages::COMPUTE);
         let materials_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Mesh hit surfaces materials"),
             entries: &material_entries,
@@ -803,7 +793,11 @@ impl MeshHitSurfaces {
                 2,
                 textures.texture_views,
                 textures.sampler,
+                textures.entries,
             );
+            programs
+                .binding
+                .append_demand_bind_group_entry(&mut entries, 2, textures.demand);
             let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("Mesh hit surfaces materials"),
                 layout: &programs.materials_layout,

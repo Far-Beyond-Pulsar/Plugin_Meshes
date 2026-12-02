@@ -285,6 +285,9 @@ fn run(s: &Setup, double_sided: bool, flip_front: bool, with_tables: bool) -> Ve
     let material_textures = buf(device, "material textures", cast_slice(&tex_data));
     queue.write_buffer(&material_textures, 0, cast_slice(&tex_data));
     let view_refs: Vec<&wgpu::TextureView> = views.iter().collect();
+    let entries = helio_mats::create_identity_entries(device, 4);
+    let demand = helio_mats::create_demand_buffer(device, 4);
+    let feedback = helio_mats::create_feedback_buffer(device);
 
     let cfg = DenseConfig::default();
     let mut pass = DenseNonRtPass::new(device, cfg).expect("pass");
@@ -295,6 +298,10 @@ fn run(s: &Setup, double_sided: bool, flip_front: bool, with_tables: bool) -> Ve
                 material_textures: &material_textures,
                 texture_views: &view_refs,
                 sampler: &sampler,
+                entries: &entries,
+                demand: &demand,
+                feedback: &feedback,
+                feedback_origin: [0, 0],
                 version: 0,
             },
         )));

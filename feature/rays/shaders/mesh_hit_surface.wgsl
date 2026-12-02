@@ -7,6 +7,8 @@ enable wgpu_binding_array;
 //!use specular_aa
 //!use material_row
 //!use material_surface
+//!use texture_demand
+//!use scene_texture_table
 //!use material_gradients
 
 // The meshes' hit program (helio-pass-mesh-rays `HIT_PROGRAM`): the surface
@@ -49,8 +51,9 @@ enable wgpu_binding_array;
 // (`material_surface`'s names).
 @group(1) @binding(0) var<storage, read> materials: array<GpuMaterial>;
 @group(1) @binding(1) var<storage, read> material_textures: array<MaterialTextureData>;
-@group(1) @binding(2) var scene_sampler: sampler;
-@group(1) @binding(3) var scene_textures: binding_array<texture_2d<f32>, 256>;
+//!declare scene_texture_table(1, 2)
+// The mip each texture slot is read at this frame (`material_surface.wgsl`, `texture_demand_note`).
+//!declare texture_demand(1, 2)
 
 // `mesh_hit_bins.wgsl`'s layout: a bin's words (dispatch x, y, z, list
 // offset, count, three unused).

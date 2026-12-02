@@ -17,12 +17,12 @@ helio-pass-forward-lit = { workspace = true }
 pulsar_scenedb = { workspace = true }
 
 # SolidRS - 3D asset loading
-solid-rs = { git = "https://github.com/Far-Beyond-Pulsar/Solid3D", rev = "a87fdf07061c159963f7c73bbe22b68fec60bc12", features = ["configurator"] }
-solid-gltf = { git = "https://github.com/Far-Beyond-Pulsar/Solid3D", rev = "a87fdf07061c159963f7c73bbe22b68fec60bc12", features = ["configurator"] }
-solid-fbx = { git = "https://github.com/Far-Beyond-Pulsar/Solid3D", rev = "a87fdf07061c159963f7c73bbe22b68fec60bc12", features = ["configurator"] }
-solid-obj = { git = "https://github.com/Far-Beyond-Pulsar/Solid3D", rev = "a87fdf07061c159963f7c73bbe22b68fec60bc12", features = ["configurator"] }
-solid-usd = { git = "https://github.com/Far-Beyond-Pulsar/Solid3D", rev = "a87fdf07061c159963f7c73bbe22b68fec60bc12", features = ["configurator"] }
-solid-unreal = { git = "https://github.com/Far-Beyond-Pulsar/Solid3D", rev = "a87fdf07061c159963f7c73bbe22b68fec60bc12" }
+solid-rs = { git = "https://github.com/Far-Beyond-Pulsar/Solid3D", rev = "2e30b3b0871a9f56ddbbc3e7f0d75747f896147b", features = ["configurator"] }
+solid-gltf = { git = "https://github.com/Far-Beyond-Pulsar/Solid3D", rev = "2e30b3b0871a9f56ddbbc3e7f0d75747f896147b", features = ["configurator"] }
+solid-fbx = { git = "https://github.com/Far-Beyond-Pulsar/Solid3D", rev = "2e30b3b0871a9f56ddbbc3e7f0d75747f896147b", features = ["configurator"] }
+solid-obj = { git = "https://github.com/Far-Beyond-Pulsar/Solid3D", rev = "2e30b3b0871a9f56ddbbc3e7f0d75747f896147b", features = ["configurator"] }
+solid-usd = { git = "https://github.com/Far-Beyond-Pulsar/Solid3D", rev = "2e30b3b0871a9f56ddbbc3e7f0d75747f896147b", features = ["configurator"] }
+solid-unreal = { git = "https://github.com/Far-Beyond-Pulsar/Solid3D", rev = "2e30b3b0871a9f56ddbbc3e7f0d75747f896147b" }
 
 # MikkTSpace tangents for sources that carry none
 bevy_mikktspace = { workspace = true }
@@ -38,6 +38,10 @@ bytemuck = { workspace = true, features = ["derive"] }
 
 # Image decoding
 image = { workspace = true, features = ["png", "jpeg"] }
+
+[dev-dependencies]
+# The fixture image of a test: a real file on the machine's disk.
+engine_fs = { workspace = true }
 
 [lints]
 workspace = true

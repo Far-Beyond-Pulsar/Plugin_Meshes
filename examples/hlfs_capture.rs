@@ -236,7 +236,7 @@ pub fn run_scene_animated(
         // Diagnostic material texture, not an architectural art asset. Keep
         // ownership in SceneDB's store and refer to its slot from material rows.
         if std::env::var_os("HLFS_TEXTURE_CHECKER").is_some() {
-            let mut store = pulsar_scenedb::gpu::TextureStore::new(1);
+            let mut store = pulsar_scenedb::gpu::TextureStore::new(2); // slot 0 is the fallback: one texture
             let slot = register_checker(&device, &queue, &mut store, false);
             let materials: Vec<_> = scene_db
                 .world
