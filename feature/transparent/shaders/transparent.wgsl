@@ -6,6 +6,7 @@
 //!use material_row
 //!use material_surface
 //!use texture_demand
+//!use scene_texture_table
 //!use texture_feedback
 //!use frame_surface
 //!use mesh_draw_rows
@@ -71,15 +72,13 @@ struct Transform {
 
 @group(1) @binding(5) var<storage, read> materials: array<GpuMaterial>;
 @group(1) @binding(6) var<storage, read> material_textures: array<MaterialTextureData>;
-@group(1) @binding(7) var scene_sampler: sampler;
-@group(1) @binding(8) var scene_textures: binding_array<texture_2d<f32>, 256>;
+//!declare scene_texture_table(1, 7)
 // The feedback pass's (`TransparentPass::feedback`; the shading program drops these three,
 // `helio_mats::without_texture_demand`): the mip each texture slot is read at this frame
 // (`texture_demand.wgsl`), the frame's depth and which texel of each block this frame
 // samples (`texture_feedback.wgsl`).
-@group(1) @binding(9) var<storage, read_write> texture_demand: array<atomic<u32>>;
-@group(1) @binding(10) var texture_feedback_depth: texture_depth_2d;
-@group(1) @binding(11) var<storage, read> texture_feedback: TextureFeedbackParams;
+//!declare texture_demand(1, 7)
+//!declare texture_feedback(1, 7)
 
 struct Vertex {
     @location(0) position:       vec3<f32>,

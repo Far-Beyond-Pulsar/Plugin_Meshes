@@ -169,6 +169,7 @@ pub mod shader_source {
 //!use material_row
 //!use material_surface
 //!use texture_demand
+//!use scene_texture_table
 //!use material_gradients
 //!use frame_surface
 {}
@@ -188,14 +189,8 @@ pub mod shader_source {
         binding: helio_mats::MaterialBindingConfig,
         decode: &str,
     ) -> String {
-        let composed = template.compose(&shade_program(decode), "", binding.max_textures, &[]);
-        let bindless = binding.uses_binding_arrays();
-        let composed = if bindless {
-            composed
-        } else {
-            helio_mats::RadiantTemplate::apply_webgpu_fixups(&composed, binding.max_textures)
-        };
-        helio_mats::shader::explicit_gradients(&composed, binding.max_textures, bindless)
+        let composed = template.compose(&shade_program(decode), "", binding, &[]);
+        helio_mats::shader::explicit_gradients(&composed, binding.uses_binding_arrays())
     }
 }
 
@@ -1528,9 +1523,11 @@ mod tests {
     fn the_shade_program_takes_a_template_and_the_material_table() {
         let program = shader_source::shade_program(&shared_decode());
         assert!(!program.contains("fn radiant_eval_surface"));
-        assert!(program.contains("binding_array<texture_2d<f32>, 256>"));
+        assert!(program.contains("//!declare scene_texture_table(1, 2)"));
         let registry = helio_mats::RadiantTemplateRegistry::new();
-        let composed = registry.get(0).unwrap().compose(&program, "", 256, &[]);
+        let binding = material_binding(helio_mats::MaterialBindingMode::BindingArray, 256);
+        let composed = registry.get(0).unwrap().compose(&program, "", binding, &[]);
+        assert!(composed.contains("binding_array<texture_2d<f32>, 256>"));
         assert!(composed.contains("fn radiant_eval_surface"));
         assert!(composed.contains("fn default_pbr_surface"));
     }

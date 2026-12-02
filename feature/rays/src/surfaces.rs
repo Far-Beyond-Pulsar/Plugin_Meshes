@@ -115,19 +115,8 @@ pub fn program_source(
     graph: &str,
     binding: MaterialBindingConfig,
 ) -> String {
-    let composed = template.compose(
-        HIT_PROGRAM,
-        graph,
-        binding.max_textures,
-        &HIT_PROGRAM_SNIPPETS,
-    );
-    let bindless = binding.uses_binding_arrays();
-    let composed = if bindless {
-        composed
-    } else {
-        RadiantTemplate::apply_webgpu_fixups(&composed, binding.max_textures)
-    };
-    helio_mats::shader::explicit_gradients(&composed, binding.max_textures, bindless)
+    let composed = template.compose(HIT_PROGRAM, graph, binding, &HIT_PROGRAM_SNIPPETS);
+    helio_mats::shader::explicit_gradients(&composed, binding.uses_binding_arrays())
 }
 
 fn build_program(

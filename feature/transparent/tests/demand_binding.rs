@@ -18,12 +18,13 @@ fn transparent_declares_the_feedback_bindings_where_the_layout_binds_them() {
     let source = include_str!("../shaders/transparent.wgsl");
     let bindless = MaterialBindingConfig { mode: MaterialBindingMode::BindingArray, max_textures: 4 };
     let expanded = MaterialBindingConfig { mode: MaterialBindingMode::Expanded, max_textures: 4 };
+    let written = bindless.lower_scene_texture_table(source);
     // As written (the binding-array form).
-    assert_eq!(declared_demand_binding(source), Some((1, bindless.demand_binding(7))));
-    assert_eq!(binding_of(source, "var texture_feedback_depth:"), Some(bindless.feedback_depth_binding(7)));
-    assert_eq!(binding_of(source, "var<storage, read> texture_feedback:"), Some(bindless.feedback_params_binding(7)));
+    assert_eq!(declared_demand_binding(&written), Some((1, bindless.demand_binding(7))));
+    assert_eq!(binding_of(&written, "var texture_feedback_depth:"), Some(bindless.feedback_depth_binding(7)));
+    assert_eq!(binding_of(&written, "var<storage, read> texture_feedback:"), Some(bindless.feedback_params_binding(7)));
     // Lowered for the expanded table, the declarations move with the layout.
-    let lowered = helio_mats::apply_webgpu_decal_bindings(source, 4);
+    let lowered = expanded.lower_scene_texture_table(source);
     assert_eq!(declared_demand_binding(&lowered), Some((1, expanded.demand_binding(7))));
     assert_eq!(binding_of(&lowered, "var texture_feedback_depth:"), Some(expanded.feedback_depth_binding(7)));
     assert_eq!(binding_of(&lowered, "var<storage, read> texture_feedback:"), Some(expanded.feedback_params_binding(7)));

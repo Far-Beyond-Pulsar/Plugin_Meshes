@@ -38,9 +38,21 @@ fn validate_program(
         };
         for class in registry.keys() {
             let template = registry.get(class).unwrap();
-            let native = template.compose(&program, "", 4, snippets);
+            let native_binding = helio_mats::MaterialBindingConfig {
+                mode: helio_mats::MaterialBindingMode::BindingArray,
+                max_textures: 4,
+            };
+            let native = template.compose(&program, "", native_binding, snippets);
             validate(&format!("{name} {role:?} / {}", template.name), &native);
-            let expanded = helio_mats::apply_webgpu_material_bindings(&native, 4);
+            let expanded = template.compose(
+                &program,
+                "",
+                helio_mats::MaterialBindingConfig {
+                    mode: helio_mats::MaterialBindingMode::Expanded,
+                    max_textures: 4,
+                },
+                snippets,
+            );
             validate(
                 &format!("{name} {role:?} / {} (expanded)", template.name),
                 &expanded,
@@ -123,15 +135,14 @@ fn depth_cutouts_validate_for_native_and_expanded_texture_bindings() {
                 helio_frame_api::rays::stream::SNIPPET,
             ],
         );
-        let native = helio_core::shader::resolve_with(
-            &helio_mats::without_texture_demand(&format!("{material}\n{geometry}")),
-            &helio_mats::MATERIAL_SNIPPETS,
-        )
-        .replace("256>", "4>");
-        for source in [
-            native.clone(),
-            helio_mats::apply_webgpu_material_bindings(&native, 4),
+        let program = helio_mats::without_texture_demand(&format!("{material}\n{geometry}"));
+        let resolved = helio_core::shader::resolve_with(&program, &helio_mats::MATERIAL_SNIPPETS);
+        for mode in [
+            helio_mats::MaterialBindingMode::BindingArray,
+            helio_mats::MaterialBindingMode::Expanded,
         ] {
+            let source = helio_mats::MaterialBindingConfig { mode, max_textures: 4 }
+                .lower_scene_texture_table(&resolved);
             validate("shadow cut-outs", &source);
         }
     }

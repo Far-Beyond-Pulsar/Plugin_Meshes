@@ -31,13 +31,8 @@ impl DepthMaterialBindings {
             include_str!("../shaders/depth_material.wgsl"),
             geometry
         ));
-        let source = helio_core::shader::resolve_with(&source, &helio_mats::MATERIAL_SNIPPETS)
-            .replace("256>", &format!("{}>", self.config.max_textures));
-        if self.config.uses_binding_arrays() {
-            source
-        } else {
-            helio_mats::apply_webgpu_material_bindings(&source, self.config.max_textures)
-        }
+        let source = helio_core::shader::resolve_with(&source, &helio_mats::MATERIAL_SNIPPETS);
+        self.config.lower_scene_texture_table(&source)
     }
 
     /// Rebuild on material-pool replacement or texture publication. The return

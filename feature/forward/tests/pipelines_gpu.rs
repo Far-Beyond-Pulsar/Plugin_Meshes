@@ -53,7 +53,7 @@ fn both_roles_create_their_pipelines_at_baseline_limits() {
             source: wgpu::ShaderSource::Wgsl(source.into()),
         });
         let mut constants = vec![("SPECULAR_AA_VARIANCE", 0.15), ("SPECULAR_AA_CLAMP", 0.2)];
-        constants.extend(helio_mats::feedback::fragment_constants().into_iter().filter(|_| feedback));
+        constants.extend(helio_mats::feedback::fragment_constants_for(helio_mats::FeedbackLayout::default()).into_iter().filter(|_| feedback));
         let color_targets = [Some(wgpu::ColorTargetState {
             format: wgpu::TextureFormat::Rgba16Float,
             blend: None,

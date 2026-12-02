@@ -3,6 +3,7 @@ enable wgpu_binding_array;
 //!use specular_aa
 //!use material_surface
 //!use texture_demand
+//!use scene_texture_table
 //!use frame_surface
 
 // The material table for cut-out-aware depth drawers (shadow casters): the
@@ -12,8 +13,7 @@ enable wgpu_binding_array;
 
 @group(1) @binding(0) var<storage, read>    materials:          array<GpuMaterial>;
 @group(1) @binding(1) var<storage, read>    material_textures:  array<MaterialTextureData>;
-@group(1) @binding(2) var                   scene_sampler:      sampler;
-@group(1) @binding(3) var                   scene_textures:     binding_array<texture_2d<f32>, 256>;
+//!declare scene_texture_table(1, 2)
 // A shadow pass records no texture demand: the camera's own feedback pass
 // measures what the camera sees, and a shadow cascade's texel density is not
 // the camera's (`texture_demand.wgsl`; the notes here are empty).
