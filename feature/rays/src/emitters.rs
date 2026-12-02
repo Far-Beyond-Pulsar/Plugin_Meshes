@@ -1116,7 +1116,7 @@ struct EvaluateParams {
 }
 
 /// `Drawn` (`emitter_evaluate.wgsl`).
-const DRAWN_BYTES: u64 = 16;
+const DRAWN_BYTES: u64 = 24;
 
 /// The evaluation's and the densities' kernels (one set a graph).
 pub struct EvaluatePipelines {
@@ -1148,7 +1148,7 @@ fn evaluate_pipelines(build: &mut NodeBuild<'_, '_>) -> Arc<EvaluatePipelines> {
                     &module,
                     "emitter_draw",
                     p,
-                    &[1, 2, 3, 4, 5, 7, 8, 13, 14],
+                    &[1, 2, 3, 4, 5, 6, 7, 8, 13, 14],
                     &[15, 16, 17, 19],
                 ),
                 finish: Kernel::new(
@@ -1625,7 +1625,7 @@ mod tests {
         }
         assert!(RECORDS_SHADER.contains(&format!("const BAKE_POINTS: u32 = {BAKE_POINTS}u;")));
         assert!(EVALUATE_SHADER.contains(&format!("const RESOLVE_TRACER: u32 = {}u;", RESOLVE.0)));
-        assert_eq!(DRAWN_BYTES, 16);
+        assert_eq!(DRAWN_BYTES, 24);
         const { assert!(LightTreeInfo::BYTES <= BOTTOM_INFO_STRIDE) };
     }
 

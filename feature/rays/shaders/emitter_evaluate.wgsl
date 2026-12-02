@@ -21,6 +21,20 @@
 // - `emitter_finish`: each drawn row's sample: the emission at the point
 //   over the point's solid-angle density and the choice's probability (the
 //   tree's times the bottom tree's).
+// - An "at" query (`light_query_is_at`) names an emitter and a point on it:
+//   `emitter_draw` takes that point instead of drawing one, and
+//   `emitter_finish` answers in the emitter's own measure (area: the
+//   emission times `cos_l / d^2`), the density as a draw's would be.
+//
+// A point on an emitter in its own coordinates (`LightSample::point`): its
+// triangle within the emitter's shape in the word's low bits (as many as the
+// shape's triangle count needs), then two numbers of equal bits for where
+// on the triangle, in the square that maps onto the triangle uniformly by
+// area (`b = (1 - sqrt(a), sqrt(a) (1 - c), sqrt(a) c)`), so every word
+// names a point inside its triangle. A drawn point is encoded and the
+// emitter evaluated at the decoded one, so the word is what was evaluated:
+// a shape of up to 65,536 triangles keeps 8 bits a number (a step of 1/256
+// of its triangle), of 16 million 4.
 // - `emitter_density`: a density question about a hit on an emitter (its
 //   ray row names it: `RayInstance::emitter`): the tree's probability of the
 //   instance's record, the bottom tree's of the triangle, and the point's
@@ -41,12 +55,16 @@ struct EmitterTree {
 }
 
 // A drawn sample waiting on its surface: toward the point (`scene_pack_unit`),
-// its distance, its solid-angle density, the choice's probability.
+// its distance, its solid-angle density, the choice's probability, the
+// share of the emitter's area a unit of solid angle holds there
+// (`cos_l / d^2`) and the point's word.
 struct Drawn {
     dir: u32,
     distance: f32,
     density: f32,
     chosen: f32,
+    measure: f32,
+    point: u32,
 }
 
 const INFO_WORDS: u32 = 64u;
@@ -252,43 +270,96 @@ fn point_density(tri: FrameTriangle, p: vec3<f32>, d: f32, cos_l: f32) -> f32 {
     return d * d / (cos_l * tri.area);
 }
 
+// The bits a shape of `triangles` triangles needs for a triangle's index.
+fn emitter_index_bits(triangles: u32) -> u32 {
+    return select(32u - countLeadingZeros(triangles - 1u), 0u, triangles <= 1u);
+}
+
+// The word of the point of barycentrics `b` on triangle `t` of a shape of
+// `triangles` triangles.
+fn emitter_point_word(t: u32, b: vec3<f32>, triangles: u32) -> u32 {
+    let k = emitter_index_bits(triangles);
+    let m = (32u - k) / 2u;
+    let steps = f32(1u << m);
+    let s = b.y + b.z;
+    let q = vec2<u32>(min(vec2<f32>(s * s, select(0.5, b.z / s, s > 0.0)) * steps, vec2<f32>(steps - 1.0)));
+    return t | (q.x << k) | (q.y << (k + m));
+}
+
+// The triangle and barycentrics a word names (`t` past the shape's
+// triangles: none).
+struct EmitterPoint {
+    t: u32,
+    b: vec3<f32>,
+}
+
+fn emitter_point_of(word: u32, triangles: u32) -> EmitterPoint {
+    let k = emitter_index_bits(triangles);
+    let m = (32u - k) / 2u;
+    let mask = (1u << m) - 1u;
+    let t = select(word & ((1u << k) - 1u), 0u, k == 0u);
+    let a = (vec2<f32>(f32((word >> k) & mask), f32((word >> (k + m)) & mask)) + 0.5) / f32(1u << m);
+    let s = sqrt(a.x);
+    return EmitterPoint(t, vec3<f32>(1.0 - s, s * (1.0 - a.y), s * a.y));
+}
+
 @compute @workgroup_size(RAY_STREAM_GROUP)
 fn emitter_draw(@builtin(global_invocation_id) id: vec3<u32>) {
     let i = id.x;
     if i >= header.count { return; }
     // Not drawn: no surface is wanted for this row.
     resolve_hits[i] = SceneHit(0.0, 0u, 0u, 0u);
-    drawn[i] = Drawn(0u, 0.0, 0.0, 0.0);
+    drawn[i] = Drawn(0u, 0.0, 0.0, 0.0, 0.0, 0u);
     let chosen = samples[i];
     if light_id_sampler(chosen.light) != params.info.x { return; }
     let e = light_id_local(chosen.light);
     let q = queries[i];
     let p = placed(e);
     if !p.found { samples[i] = LightSample(vec3<f32>(0.0), 0.0, 0u, 0.0, 0u, 0u); return; }
-    let c = light_bottom_choose(q, p.tree, p.x);
-    if !c.found || c.record >= p.shape.triangles {
-        samples[i] = LightSample(vec3<f32>(0.0), 0.0, 0u, 0.0, 0u, 0u);
-        return;
-    }
-    let tri = frame_triangle(p, c.record);
-    let u = light_query_position_uniforms(q);
-    let omega = triangle_solid_angle(tri, q.position);
-    let spherical = by_solid_angle(omega);
-    var b: vec3<f32>;
-    if spherical {
-        // (Degenerate seen from the point only where its solid angle is
-        // below the switch's floor: no sample rather than another rule than
-        // the density's.)
-        let drawn_point = spherical_triangle_draw(tri, q.position, u);
-        if !drawn_point.found {
+    let at = light_query_is_at(q);
+    var t: u32;
+    var bottom: f32;
+    if at {
+        // The point the query names: the tree's probability of the emitter
+        // (the choice pass's) times the bottom tree's of its triangle.
+        t = emitter_point_of(light_query_at_point(q), p.shape.triangles).t;
+        if t >= p.shape.triangles {
             samples[i] = LightSample(vec3<f32>(0.0), 0.0, 0u, 0.0, 0u, 0u);
             return;
         }
-        b = drawn_point.b;
+        bottom = light_bottom_probability(q, p.tree, p.x, t);
     } else {
-        let s = sqrt(u.x);
-        b = vec3<f32>(1.0 - s, s * (1.0 - u.y), s * u.y);
+        let c = light_bottom_choose(q, p.tree, p.x);
+        if !c.found || c.record >= p.shape.triangles {
+            samples[i] = LightSample(vec3<f32>(0.0), 0.0, 0u, 0.0, 0u, 0u);
+            return;
+        }
+        t = c.record;
+        bottom = c.probability;
     }
+    let tri = frame_triangle(p, t);
+    var word = light_query_at_point(q);
+    if !at {
+        let u = light_query_position_uniforms(q);
+        var drawn_b: vec3<f32>;
+        if by_solid_angle(triangle_solid_angle(tri, q.position)) {
+            // (Degenerate seen from the point only where its solid angle is
+            // below the switch's floor: no sample rather than another rule
+            // than the density's.)
+            let drawn_point = spherical_triangle_draw(tri, q.position, u);
+            if !drawn_point.found {
+                samples[i] = LightSample(vec3<f32>(0.0), 0.0, 0u, 0.0, 0u, 0u);
+                return;
+            }
+            drawn_b = drawn_point.b;
+        } else {
+            let s = sqrt(u.x);
+            drawn_b = vec3<f32>(1.0 - s, s * (1.0 - u.y), s * u.y);
+        }
+        word = emitter_point_word(t, drawn_b, p.shape.triangles);
+    }
+    // The point the word names: what is evaluated.
+    let b = emitter_point_of(word, p.shape.triangles).b;
     let y = tri.corners[0] * b.x + tri.corners[1] * b.y + tri.corners[2] * b.z;
     let gap = y - q.position;
     let d = length(gap);
@@ -299,11 +370,11 @@ fn emitter_draw(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let L = gap / d;
     let density = point_density(tri, q.position, d, cos_l);
-    drawn[i] = Drawn(scene_pack_unit(L), d, density, chosen.pdf * c.probability);
+    drawn[i] = Drawn(scene_pack_unit(L), d, density, chosen.pdf * bottom, cos_l / (d * d), word);
     // The point as a hit of a ray from the query's point: its material's
     // emission at its finest detail (no width).
     resolve_rays[i] = SceneRay(q.position, d, L, scene_ray_cone(0.0, 0.0, RAY_MASK_ALL));
-    resolve_hits[i] = scene_nearest(RESOLVE_TRACER, d, false, e, c.record, pack2x16unorm(b.yz));
+    resolve_hits[i] = scene_nearest(RESOLVE_TRACER, d, false, e, t, pack2x16unorm(b.yz));
 }
 
 @compute @workgroup_size(RAY_STREAM_GROUP)
@@ -313,7 +384,12 @@ fn emitter_finish(@builtin(global_invocation_id) id: vec3<u32>) {
     let chosen = samples[i];
     if light_id_sampler(chosen.light) != params.info.x { return; }
     let w = drawn[i];
-    if !(w.chosen > 0.0) || !(w.density > 0.0) { return; }
+    let q = queries[i];
+    let at = light_query_is_at(q);
+    // (A drawn row the tree did not choose, or a point not drawn, was
+    // cleared by `emitter_draw`; an "at" answer stands whatever the tree's
+    // probability there.)
+    if !(w.density > 0.0) || (!at && !(w.chosen > 0.0)) { return; }
     var emission = scene_surface_unpack(resolve_surfaces[i]).emissive;
     if params.info.z != 0u {
         // The shortcut: the triangle's mean luminance, grey.
@@ -324,8 +400,11 @@ fn emitter_finish(@builtin(global_invocation_id) id: vec3<u32>) {
         let area = tri.area / light_bottom_area_scale(p.x);
         emission = vec3<f32>(record.power / max(area, 1e-30));
     }
-    let q = queries[i];
-    samples[i] = light_sample_of(q, chosen.light, w.chosen, emission / w.density, scene_unpack_unit(w.dir), w.distance, w.density);
+    if at {
+        samples[i] = light_sample_at(q, w.chosen, emission * w.measure, scene_unpack_unit(w.dir), w.distance, w.density);
+        return;
+    }
+    samples[i] = light_sample_of(chosen.light, w.chosen, emission / w.density, scene_unpack_unit(w.dir), w.distance, w.density, w.point);
 }
 
 @compute @workgroup_size(RAY_STREAM_GROUP)

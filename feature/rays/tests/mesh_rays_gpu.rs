@@ -3649,7 +3649,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         use super::*;
         use helio_frame_api::rays::light_samples::{
             self, LightBatch, LightBatchBuffers, LightPdfBatch, LightPdfBatchBuffers,
-            LightPdfQuery, LightQuery, LightSample,
+            LightPdfQuery, LightQuery, LightSample, QUERY_AT,
         };
         use helio_frame_api::sampling::hash;
         use std::sync::Mutex;
@@ -4090,6 +4090,135 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                 .enumerate()
                 .map(|(k, _)| samples[k * n as usize..(k + 1) * n as usize].to_vec())
                 .collect()
+        }
+
+        /// The answers to `queries`.
+        #[allow(clippy::too_many_arguments)]
+        fn answer(
+            device: &wgpu::Device,
+            queue: &wgpu::Queue,
+            scene: &mut pulsar_scenedb::SceneDb,
+            rays: &mut SceneDbRayTracing,
+            renderer: &mut helio::Renderer,
+            frames: &Frames,
+            rows: &Arc<Mutex<Rows>>,
+            queries: Vec<LightQuery>,
+        ) -> Vec<LightSample> {
+            let n = queries.len();
+            {
+                let mut rows = rows.lock().unwrap();
+                rows.rays.clear();
+                rows.asked.clear();
+                rows.queries = queries;
+            }
+            frames.run(1, queue, scene, rays, renderer);
+            let probe = renderer.find_pass::<EmitterProbePass>().unwrap();
+            let samples: Vec<LightSample> = read_from(device, queue, &probe.lights.samples);
+            samples[..n].to_vec()
+        }
+
+        /// A drawn sample's point on an emitter (its triangle and where on
+        /// it, in the emitter's own coordinates) asked again with an "at"
+        /// query: at the draw's receiver the answer is the draw (direction,
+        /// distance, density) in the emitter's area measure (its emission
+        /// times `cos_l / d^2`), and from another receiver it is the same
+        /// place on the panel.
+        #[test]
+        fn an_emitter_answers_at_the_point_a_sample_names() {
+            let Some((device, queue)) = device() else {
+                return;
+            };
+            let errors = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let mut scene = scene_db(&device, &queue);
+            let (centre, normal, u_axis, side) = (Vec3::new(0.0, 1.2, 0.0), -Vec3::Y, Vec3::X, 1.0);
+            spawn_square(
+                &mut scene.world,
+                centre,
+                normal,
+                u_axis,
+                side,
+                glowing(10.0, None),
+            );
+            let rows = Arc::new(Mutex::new(Rows::default()));
+            let mut renderer = renderer(&device, &queue, &scene, &rows, false);
+            let mut rays = SceneDbRayTracing::partial(device.clone(), queue.clone());
+            rays.set_view(None, helio_pass_mesh_rays::RayTracingSettings::default());
+            let frames = Frames::new(&device);
+            frames.run(12, &queue, &mut scene, &mut rays, &mut renderer);
+            let (here, there) = (Vec3::new(0.2, 0.0, 0.1), Vec3::new(-0.3, 0.1, 0.25));
+            let drawn = answer(
+                &device,
+                &queue,
+                &mut scene,
+                &mut rays,
+                &mut renderer,
+                &frames,
+                &rows,
+                (0..2048).map(|i| query(here, Vec3::Y, i)).collect(),
+            );
+            let kept: Vec<LightSample> = drawn.into_iter().filter(|s| s.found()).collect();
+            assert!(kept.len() > 2000, "{} of 2048 drawn", kept.len());
+            let at = |from: Vec3, s: &LightSample| LightQuery {
+                position: from.to_array(),
+                width: 0.0,
+                normal: stream::pack_unit([0.0, 1.0, 0.0]),
+                random: s.point,
+                pick: s.light,
+                space: QUERY_AT,
+            };
+            let mut asks: Vec<LightQuery> = kept.iter().map(|s| at(here, s)).collect();
+            asks.extend(kept.iter().map(|s| at(there, s)));
+            let answers = answer(
+                &device,
+                &queue,
+                &mut scene,
+                &mut rays,
+                &mut renderer,
+                &frames,
+                &rows,
+                asks,
+            );
+            let (same, other) = answers.split_at(kept.len());
+            let mut triangles = [0usize; 2];
+            for ((s, a), b) in kept.iter().zip(same).zip(other) {
+                assert_eq!(
+                    (a.light, a.point),
+                    (s.light, s.point),
+                    "an answer names its question"
+                );
+                let dir = Vec3::from(stream::unpack_unit(s.dir));
+                assert!(Vec3::from(stream::unpack_unit(a.dir)).dot(dir) > 1.0 - 1e-6);
+                assert!((a.distance - s.distance).abs() <= 1e-4 * s.distance);
+                assert!(
+                    (a.pdf - s.pdf).abs() <= 1e-4 * s.pdf,
+                    "density {} against the draw's {}",
+                    a.pdf,
+                    s.pdf
+                );
+                let measure = normal.dot(-dir) / (s.distance * s.distance);
+                let expected = luminance(s.radiance) * f64::from(s.pdf * measure);
+                assert!(
+                    (luminance(a.radiance) - expected).abs() <= 1e-3 * expected,
+                    "answered {} against the draw's {expected}",
+                    luminance(a.radiance)
+                );
+                // The same place from the other receiver, on the panel.
+                assert!(b.found(), "the other receiver sees the whole panel");
+                let y = here + dir * s.distance;
+                let y_there = there + Vec3::from(stream::unpack_unit(b.dir)) * b.distance;
+                assert!(
+                    (y - y_there).length() <= 4e-4,
+                    "{y} from here, {y_there} from there"
+                );
+                assert!((y.y - centre.y).abs() < 1e-4);
+                // Which of the panel's two triangles (its low bit).
+                triangles[(s.point & 1) as usize] += 1;
+            }
+            assert!(
+                triangles.iter().all(|&n| n > 500),
+                "both triangles drawn: {triangles:?}"
+            );
+            assert!(pollster::block_on(errors.pop()).is_none());
         }
 
         #[test]
