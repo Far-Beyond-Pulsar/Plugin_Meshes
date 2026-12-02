@@ -398,6 +398,9 @@ impl Materials {
                 material_textures: metadata,
                 texture_views: views,
                 sampler,
+                // Every slot of the test's table is the same texture, so the stand-in's entries
+                // (every handle the fallback, slot 0) read what the identity would.
+                entries: self.stand_in.textures().entries,
                 // The shaders under test do not read it back: the stand-in's.
                 demand: self.stand_in.textures().demand,
                 feedback: self.stand_in.textures().feedback,

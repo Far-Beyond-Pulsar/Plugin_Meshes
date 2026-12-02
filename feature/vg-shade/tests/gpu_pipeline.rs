@@ -462,6 +462,7 @@ fn resolve_bin_shade_and_final_depth() {
     upload(&gpu, &white, &vec![255u8; (N * N * 4) as usize], 4);
     let white_view = white.create_view(&Default::default());
     let sampler = device.create_sampler(&wgpu::SamplerDescriptor::default());
+    let entries = helio_mats::create_identity_entries(device, binding.max_textures);
     let demand = helio_mats::create_demand_buffer(device, binding.max_textures);
     let feedback = helio_mats::create_feedback_buffer(device);
     let views: Vec<&wgpu::TextureView> = (0..binding.max_textures).map(|_| &white_view).collect();
@@ -593,6 +594,7 @@ fn resolve_bin_shade_and_final_depth() {
                     material_textures: &material_textures,
                     texture_views: &views,
                     sampler: &sampler,
+                    entries: &entries,
                     demand: &demand,
                     feedback: &feedback,
                     feedback_origin: [0, 0],

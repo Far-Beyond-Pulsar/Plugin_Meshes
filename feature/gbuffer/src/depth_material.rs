@@ -72,6 +72,7 @@ impl DepthMaterialBindings {
             2,
             textures.texture_views,
             textures.sampler,
+            textures.entries,
         );
         self.group = Some(ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Depth material bindings"),

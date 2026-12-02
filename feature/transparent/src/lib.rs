@@ -949,6 +949,7 @@ impl RenderPass for TransparentPass {
                     7,
                     material_textures.texture_views,
                     material_textures.sampler,
+                    material_textures.entries,
                 );
                 self.material_binding.append_feedback_bind_group_entries(
                     &mut entries,
@@ -1009,6 +1010,7 @@ impl RenderPass for TransparentPass {
                 7,
                 material_textures.texture_views,
                 material_textures.sampler,
+                material_textures.entries,
             );
             self.bind_group_1 = Some(ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("Transparent BG 1"),

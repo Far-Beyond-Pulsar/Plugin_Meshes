@@ -793,6 +793,7 @@ impl MeshHitSurfaces {
                 2,
                 textures.texture_views,
                 textures.sampler,
+                textures.entries,
             );
             programs
                 .binding

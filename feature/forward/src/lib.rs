@@ -715,6 +715,7 @@ impl RenderPass for ForwardLitPass {
                 2,
                 material_textures.texture_views,
                 material_textures.sampler,
+                material_textures.entries,
             );
             if feedback {
                 // The demand buffer and the guard's inputs: only the feedback
