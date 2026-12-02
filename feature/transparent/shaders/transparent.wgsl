@@ -32,11 +32,7 @@ struct Globals {
     num_tiles_y:       u32,
     screen_width:      f32,
     screen_height:     f32,
-    // 1 when `lights[i]`/`transforms[i]` share the same raw entity index
-    // (SceneDB-direct); 0 when `lights` is `ctx.scene.lights`, a freshly
-    // rebuilt dense array needing `light_entity_indices[i]`. See that
-    // binding's doc.
-    light_mode_direct_index: u32,
+    _pad0: u32,
     time: f32, // RADIANT_GLOBALS_TIME: seconds since start, for graph time nodes
     _pad1: u32,
     _pad2: u32,
@@ -53,23 +49,10 @@ struct Globals {
 @group(1) @binding(1) var<storage, read> tile_light_lists:  array<u32>;
 @group(1) @binding(2) var<storage, read> tile_light_counts: array<u32>;
 
-// Parallel to `lights` when `globals.light_mode_direct_index == 0` -- entry
-// `i` is the real SceneDB entity index `lights[i]` was built from this frame
-// (`ctx.scene.lights` is a freshly-rebuilt dense array every frame, not
-// itself entity-indexed). Ignored (identity) when
-// `light_mode_direct_index == 1`, since `lights` is then the SceneDB
-// `"scene_lights"` buffer directly, already entity-indexed the same way
-// `transforms` is.
-@group(1) @binding(3) var<storage, read> light_entity_indices: array<u32>;
-// Legacy template ABI; the default path uses the world-space position in
-// LightComponent.position_range, matching the other SceneDB render passes.
-struct Transform {
-    position: array<f32, 3>,
-    rotation: array<f32, 3>,
-    scale:    array<f32, 3>,
-}
-@group(1) @binding(4) var<storage, read> transforms: array<Transform>;
-
+// Bindings 3 and 4 are unused: the pass once declared a light-entity index
+// list and a SceneDB transform buffer, never read them, and bound a fallback
+// buffer to each. They are gone, which keeps the fragment stage at 7 storage
+// buffers plus the texture entry buffer (8, WebGPU's default per-stage limit).
 @group(1) @binding(5) var<storage, read> materials: array<GpuMaterial>;
 @group(1) @binding(6) var<storage, read> material_textures: array<MaterialTextureData>;
 //!declare scene_texture_table(1, 7)

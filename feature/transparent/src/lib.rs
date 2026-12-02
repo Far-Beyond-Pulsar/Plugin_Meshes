@@ -42,11 +42,7 @@ struct TransparentGlobals {
     num_tiles_y: u32,
     screen_width: f32,
     screen_height: f32,
-    // 1 when `lights`/`transforms` share the same raw entity index
-    // (SceneDB-direct); 0 when `lights` is `ctx.scene.lights`, a freshly
-    // rebuilt dense array needing `light_entity_indices[light_idx]`. See
-    // `transparent_base.wgsl`'s `light_entity_indices` binding doc.
-    light_mode_direct_index: u32,
+    _pad0: u32,
     /// The host-driven frame clock (`PrepareContext::time`): the
     /// shader-graph `time` node.
     time: f32,
@@ -92,15 +88,7 @@ pub struct TransparentPass {
     /// What the feedback role's group 1 was built from: the material rows' epoch, the
     /// table's version and the frame depth it samples.
     feedback_groups: helio_mats::feedback::DepthGroups<(usize, u64), wgpu::TextureView, wgpu::BindGroup>,
-    bind_group_1_key: Option<(
-        usize,
-        usize,
-        Option<wgpu::Buffer>,
-        Option<wgpu::Buffer>,
-        usize,
-        usize,
-        u64,
-    )>,
+    bind_group_1_key: Option<(usize, Option<wgpu::Buffer>, Option<wgpu::Buffer>, usize, u64)>,
     globals_buf: wgpu::Buffer,
     material_binding: helio_mats::MaterialBindingConfig,
     /// What the pass is for: accumulating the transparent surfaces, or the
@@ -238,31 +226,7 @@ impl TransparentPass {
                 },
                 count: None,
             },
-            // 3: light_entity_indices storage read -- parallel to `lights`
-            // only in CPU-resolved mode, see `transparent_base.wgsl`'s
-            // binding doc.
-            wgpu::BindGroupLayoutEntry {
-                binding: 3,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: true },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            // 4: SceneDB `Transform` storage read -- entity-indexed the same
-            // way `lights` is, see `transparent_base.wgsl`'s binding doc.
-            wgpu::BindGroupLayoutEntry {
-                binding: 4,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: true },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
+            // Bindings 3 and 4 are unused (see `transparent.wgsl`).
             wgpu::BindGroupLayoutEntry {
                 binding: 5,
                 visibility: wgpu::ShaderStages::FRAGMENT,
@@ -730,13 +694,7 @@ impl RenderPass for TransparentPass {
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
         let num_tiles_x = ctx.width.div_ceil(16);
         let num_tiles_y = ctx.height.div_ceil(16);
-        // Prefer the SceneDB-direct `"scene_lights"` buffer (fixed capacity
-        // `MAX_LIGHTS`) when populated; else the `Renderer`-seeded
-        // `LightsFrameData` bridge's `movable_light_count`, production's
-        // actual light count today -- see `ForwardLitPass`'s identical
-        // `light_mode_direct_index` doc for the full reasoning.
         let scene_lights = ctx.scene_buffers.get(helio_light_api::SCENE_LIGHTS.key());
-        let use_direct_index = scene_lights.is_some();
         let light_count = scene_lights.map_or(0, |lights| lights.row_capacity());
         ctx.write_buffer(
             &self.globals_buf,
@@ -752,7 +710,7 @@ impl RenderPass for TransparentPass {
                 num_tiles_y,
                 screen_width: ctx.width as f32,
                 screen_height: ctx.height as f32,
-                light_mode_direct_index: use_direct_index as u32,
+                _pad0: 0,
                 time: ctx.time,
                 _pad1: 0,
                 _pad2: 0,
@@ -914,14 +872,10 @@ impl RenderPass for TransparentPass {
         // SceneDB epoch, not this frame's handle address: a reallocated
         // lights buffer can land at the same address.
         let lights_ptr = lights_handle.map_or(usize::MAX, |handle| handle.epoch as usize);
-        let light_entity_indices_ptr = 0;
-        let transforms_ptr = 0;
         let bg1_key = (
             lights_ptr,
-            light_entity_indices_ptr,
             cluster.map(|c| c.tile_light_lists.clone()),
             cluster.map(|c| c.tile_light_counts.clone()),
-            transforms_ptr,
             materials_epoch,
             material_textures.version,
         );
@@ -969,12 +923,6 @@ impl RenderPass for TransparentPass {
             let fallback = batch.instances;
             let tile_lists = cluster.map(|c| c.tile_light_lists).unwrap_or(fallback);
             let tile_counts = cluster.map(|c| c.tile_light_counts).unwrap_or(fallback);
-            // `light_count` is 0 whenever no real `Transform` buffer exists
-            // yet, so this fallback is never actually dereferenced at a live
-            // light's index in practice -- same reasoning as
-            // `helio_pass_forward_lit`'s identical fallback.
-            let transforms = fallback;
-            let light_entity_indices_buf = fallback;
             let mut entries = vec![
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -987,14 +935,6 @@ impl RenderPass for TransparentPass {
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: tile_counts.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: light_entity_indices_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: transforms.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 5,
