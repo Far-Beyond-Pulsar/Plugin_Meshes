@@ -103,7 +103,6 @@ const RESOLVE_TRACER: u32 = 1u;
 @group(0) @binding(23) var<storage, read> pdf_header: RayStreamHeader;
 @group(0) @binding(24) var<storage, read> pdf_queries: array<LightPdfQuery>;
 @group(0) @binding(25) var<storage, read_write> densities: array<f32>;
-@group(0) @binding(26) var<storage, read> stream_rays: array<SceneRay>;
 @group(0) @binding(27) var<storage, read> stream_hits: array<SceneHit>;
 @group(0) @binding(28) var<storage, read> ray_rows: array<RayInstance>;
 // The triangles' records (the measurement's mean emission).

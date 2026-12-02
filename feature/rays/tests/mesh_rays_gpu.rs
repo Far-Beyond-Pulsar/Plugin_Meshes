@@ -1713,17 +1713,24 @@ fn trace_scene(
     hits: MeshHitScene<'_>,
     materials: &Materials,
 ) -> Traced {
-    let stream = Stream::new(
-        "mesh_rays_test_skinned",
-        RayClass::Nearest,
-        rays.len() as u32,
-    );
+    trace_scene_as(gpu, RayClass::Nearest, rays, scene, hits, materials)
+}
+
+/// [`trace_scene`] of a stream of `class`.
+fn trace_scene_as(
+    gpu: &Gpu,
+    class: RayClass,
+    rays: &[SceneRay],
+    scene: MeshRayScene<'_>,
+    hits: MeshHitScene<'_>,
+    materials: &Materials,
+) -> Traced {
+    let stream = Stream::new("mesh_rays_test_scene", class, rays.len() as u32);
     let buffers = StreamBuffers::new(&gpu.device, &stream);
     gpu.queue
         .write_buffer(&buffers.rays, 0, bytemuck::cast_slice(rays));
     buffers.set_count(&gpu.queue, rays.len() as u32);
-    let mut tracer =
-        MeshRayTracer::new(&gpu.device, &gpu.queue, RayClass::Nearest, MESHES).unwrap();
+    let mut tracer = MeshRayTracer::new(&gpu.device, &gpu.queue, class, MESHES).unwrap();
     tracer.write_frame(1, |buffer, bytes| gpu.queue.write_buffer(buffer, 0, bytes));
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
     {
@@ -1745,7 +1752,7 @@ fn trace_scene(
         );
         surfaces_of(
             gpu,
-            RayClass::Nearest,
+            class,
             1,
             &mut cmds,
             bindings,
@@ -1758,7 +1765,11 @@ fn trace_scene(
     gpu.queue.submit([encoder.finish()]);
     Traced {
         hits: read(gpu, &buffers.hits),
-        surfaces: read(gpu, buffers.surfaces.as_ref().unwrap()),
+        surfaces: buffers
+            .surfaces
+            .as_ref()
+            .map(|s| read(gpu, s))
+            .unwrap_or_default(),
     }
 }
 
@@ -3068,6 +3079,273 @@ mod graph {
             (all[1] - 999.5).abs() < 1e-2,
             "every object without an eye: {all:?}"
         );
+    }
+
+    // ── The projection, seen through its occlusion answers ────────────────
+
+    /// A sheet across the x axis at x = `x` (one triangle 200 m across),
+    /// casting shadows, drawn with `material` (an entity holding a
+    /// `MaterialComponent`): its mesh's and its object's entities.
+    fn spawn_sheet(
+        world: &mut pulsar_scenedb::World,
+        x: f32,
+        material: pulsar_scenedb::Entity,
+    ) -> (pulsar_scenedb::Entity, pulsar_scenedb::Entity) {
+        let mesh = world.spawn();
+        let vertices = [[x, -100.0, -100.0], [x, 100.0, -100.0], [x, 0.0, 100.0]]
+            .map(|position| helio_mesh_api::PackedVertex {
+                position,
+                ..Default::default()
+            })
+            .to_vec();
+        world.insert(
+            mesh,
+            MeshComponent {
+                vertices,
+                indices: vec![0, 1, 2],
+            },
+        );
+        let object = world.spawn();
+        sheet_object(world, object, mesh, material);
+        (mesh, object)
+    }
+
+    /// `object` as the shadow-casting instance of `mesh` drawn with
+    /// `material`, where the mesh stands.
+    fn sheet_object(
+        world: &mut pulsar_scenedb::World,
+        object: pulsar_scenedb::Entity,
+        mesh: pulsar_scenedb::Entity,
+        material: pulsar_scenedb::Entity,
+    ) {
+        let store = world.gpu_mirror().cloned().unwrap();
+        let vertices = MeshComponent::vertices_gpu_handle(store.store(), mesh.index()).unwrap();
+        let indices = MeshComponent::indices_gpu_handle(store.store(), mesh.index()).unwrap();
+        world.insert(
+            object,
+            StaticObjectComponent::from(helio_mesh_api::StaticObjectRow::new(
+                mesh.index(),
+                mesh.generation().wrapping_add(1),
+                material.index(),
+                material.generation().wrapping_add(1),
+                Mat4::IDENTITY,
+                [0.0, 0.0, 0.0, 200.0],
+                indices.count,
+                indices.offset,
+                vertices.offset as i32,
+                0,
+                0,
+                helio_mesh_api::INSTANCE_FLAG_CASTS_SHADOW,
+            )),
+        );
+    }
+
+    /// A rough white material's entity.
+    fn white(world: &mut pulsar_scenedb::World) -> pulsar_scenedb::Entity {
+        let material = world.spawn();
+        world.insert(
+            material,
+            MaterialComponent::from(helio_mats::MaterialRow::new(
+                [1.0; 4], 0.5, 0.0, [0.0; 3], 0.0,
+            )),
+        );
+        material
+    }
+
+    /// Moves every vertex of `mesh` along x by `dx` (an edit in place).
+    fn edit_mesh(world: &mut pulsar_scenedb::World, mesh: pulsar_scenedb::Entity, dx: f32) {
+        let mut mesh = world.get_mut::<MeshComponent>(mesh).unwrap();
+        for vertex in &mut mesh.vertices {
+            vertex.position[0] += dx;
+        }
+    }
+
+    /// What `projection` (prepared for `world` first) lets through along
+    /// the x axis from the origin over 10 m (an occlusion ray the meshes
+    /// trace against the projection's TLAS and rows), or the preparation's
+    /// failure.
+    fn through_projection(
+        gpu: &Gpu,
+        projection: &mut SceneDbRayTracing,
+        world: &mut pulsar_scenedb::World,
+    ) -> Result<Vec3, String> {
+        world.flush_gpu_mirror(&gpu.queue);
+        projection.prepare(world).map_err(|e| e.to_string())?;
+        let scene_rays = projection
+            .scene_rays()
+            .expect("a prepared projection has a ray scene");
+        let store = world.gpu_mirror().unwrap().store();
+        let pool = |key: helio_core::BufferKey| store.resolve_buffer_handle(key).unwrap().buffer;
+        let (vertices, indices) = (
+            pool(helio_mesh_api::MESH_VERTICES.key()),
+            pool(helio_mesh_api::MESH_INDICES.key()),
+        );
+        let instances = scene_rays.buffer(helio_mesh_api::RAY_INSTANCES).unwrap();
+        let scene = MeshRayScene {
+            tlas: &scene_rays.tlas,
+            instances,
+            space_groups: scene_rays.buffer(helio_mesh_api::RAY_SPACE_GROUPS),
+            vertices: &vertices,
+            indices: &indices,
+            proxies: None,
+            skinned: None,
+        };
+        let hits = MeshHitScene {
+            instances,
+            transforms: scene_rays
+                .buffer(helio_mesh_api::RAY_INSTANCE_TRANSFORMS)
+                .unwrap(),
+            vertices: &vertices,
+            indices: &indices,
+            proxies: None,
+            skinned: None,
+        };
+        let table = materials(gpu, &[material(0.5, 0.0); 8]);
+        let rays = [ray(Vec3::ZERO, Vec3::X, 10.0, 0.0, MASK_ALL)];
+        let traced = trace_scene_as(gpu, RayClass::Occlusion, &rays, scene, hits, &table);
+        Ok(Vec3::from(traced.hits[0].through()))
+    }
+
+    /// Whether `v` lets `want` through in every channel, to the row's
+    /// 10-bit packing.
+    fn lets(v: Vec3, want: f32) -> bool {
+        (v - Vec3::splat(want)).abs().max_element() <= 1.0 / 1023.0
+    }
+
+    /// The full projection (`SceneDbRayTracing::new`, shadow casters only)
+    /// follows the scene, as the meshes' tracer answers through it: a sheet
+    /// added blocks the ray; made glass with a transmission, it lets that
+    /// through; an opaque second instance of the same mesh blocks again and,
+    /// removed, leaves the glass; a transmission that is no colour, or a
+    /// cut-out in a full projection, fails the preparation and leaves no ray
+    /// scene to publish (a frame then has no TLAS, never the last good
+    /// one's); the mesh edited in place (its BLAS rebuilt: a mesh is
+    /// `Dynamic` unless it says otherwise), the object moved (its instance
+    /// rewritten) and the object removed each show at once.
+    #[test]
+    fn the_projection_follows_edits_moves_transmission_and_removal() {
+        use helio_mesh_host::ray_tracing::RayTransmission;
+        let Some(gpu) = gpu() else { return };
+        let queue = Arc::new(gpu.queue.clone());
+        let mut scene = scene_db(&gpu.device, &queue);
+        let world = &mut scene.world;
+        let mut projection = SceneDbRayTracing::new(gpu.device.clone(), queue.clone());
+        let mut through = |p: &mut SceneDbRayTracing, w: &mut pulsar_scenedb::World| {
+            through_projection(gpu, p, w)
+        };
+        assert!(
+            lets(through(&mut projection, world).unwrap(), 1.0),
+            "nothing to stop it"
+        );
+        let material = white(world);
+        let (mesh, object) = spawn_sheet(world, 5.0, material);
+        assert!(
+            lets(through(&mut projection, world).unwrap(), 0.0),
+            "the sheet added"
+        );
+        world.get_mut::<MaterialComponent>(material).unwrap().flags |= helio_mats::FLAG_ALPHA_BLEND;
+        world.insert(material, RayTransmission([1.0; 3]));
+        assert!(
+            lets(through(&mut projection, world).unwrap(), 1.0),
+            "clear glass"
+        );
+        // One mesh drawn with two materials: the opaque instance blocks.
+        let opaque = white(world);
+        let second = world.spawn();
+        sheet_object(world, second, mesh, opaque);
+        assert!(
+            lets(through(&mut projection, world).unwrap(), 0.0),
+            "the opaque instance"
+        );
+        world.despawn(second);
+        assert!(
+            lets(through(&mut projection, world).unwrap(), 1.0),
+            "its removal keeps the glass"
+        );
+        world.insert(material, RayTransmission([0.25; 3]));
+        assert!(
+            lets(through(&mut projection, world).unwrap(), 0.25),
+            "tinted glass"
+        );
+        world.insert(material, RayTransmission([f32::NAN; 3]));
+        assert!(
+            through(&mut projection, world).is_err(),
+            "no colour fails the build"
+        );
+        assert!(projection.scene_rays().is_none(), "and leaves no ray scene");
+        world.remove::<RayTransmission>(material);
+        world.get_mut::<MaterialComponent>(material).unwrap().flags &=
+            !helio_mats::FLAG_ALPHA_BLEND;
+        assert!(
+            lets(through(&mut projection, world).unwrap(), 0.0),
+            "opaque again"
+        );
+        edit_mesh(world, mesh, 20.0);
+        assert!(
+            lets(through(&mut projection, world).unwrap(), 1.0),
+            "the mesh edited past the ray"
+        );
+        {
+            let mut row = world.get_mut::<StaticObjectComponent>(object).unwrap();
+            *row = row
+                .with_transform(
+                    Mat4::from_translation(Vec3::new(-20.0, 0.0, 0.0)),
+                    [0.0, 0.0, 0.0, 200.0],
+                )
+                .into();
+        }
+        assert!(
+            lets(through(&mut projection, world).unwrap(), 0.0),
+            "the object moved back"
+        );
+        world.get_mut::<MaterialComponent>(material).unwrap().flags |= helio_mats::FLAG_ALPHA_TEST;
+        assert!(
+            through(&mut projection, world).is_err(),
+            "a cut-out fails a full projection"
+        );
+        assert!(projection.scene_rays().is_none());
+        world.get_mut::<MaterialComponent>(material).unwrap().flags &= !helio_mats::FLAG_ALPHA_TEST;
+        world.despawn(object);
+        assert!(
+            lets(through(&mut projection, world).unwrap(), 1.0),
+            "the object removed"
+        );
+    }
+
+    /// A mesh whose `Movability` says it does not deform keeps its BLAS when
+    /// its vertices change (the promise is not checked: no hash of its
+    /// vertices is taken), and marked `Dynamic` it is rebuilt from them.
+    #[test]
+    fn a_mesh_that_does_not_deform_keeps_its_blas_until_marked_dynamic() {
+        use helio_core::Movability;
+        let Some(gpu) = gpu() else { return };
+        let queue = Arc::new(gpu.queue.clone());
+        let mut scene = scene_db(&gpu.device, &queue);
+        let world = &mut scene.world;
+        let mut projection = SceneDbRayTracing::new(gpu.device.clone(), queue.clone());
+        let material = white(world);
+        let (mesh, _) = spawn_sheet(world, 5.0, material);
+        world.insert(mesh, Movability::Static);
+        let through = |p: &mut SceneDbRayTracing, w: &mut pulsar_scenedb::World| {
+            through_projection(gpu, p, w).unwrap()
+        };
+        assert!(
+            lets(through(&mut projection, world), 0.0),
+            "the static sheet"
+        );
+        let builds = projection.blas_counters().builds;
+        edit_mesh(world, mesh, 20.0);
+        assert!(
+            lets(through(&mut projection, world), 0.0),
+            "a static mesh traces the BLAS it built"
+        );
+        assert_eq!(projection.blas_counters().builds, builds, "no rebuild");
+        world.insert(mesh, Movability::Dynamic);
+        assert!(
+            lets(through(&mut projection, world), 1.0),
+            "a dynamic mesh is rebuilt from its vertices"
+        );
+        assert!(projection.blas_counters().builds > builds);
     }
 
     // ── One surface, two encodings ─────────────────────────────────────────

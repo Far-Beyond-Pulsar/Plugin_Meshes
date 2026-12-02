@@ -210,8 +210,54 @@ fn uniform(binding: u32, size: u64) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
-/// A kernel's layout and pipeline: `reads` and `writes` its storage
-/// bindings, 0 its uniform of `params` bytes.
+/// A kernel's bindings: its entry point, 0 its uniform, `reads` and
+/// `writes` its storage bindings. Its layout is made from these, and its
+/// shader test checks them against what the entry point uses.
+struct Bindings {
+    entry: &'static str,
+    reads: &'static [u32],
+    writes: &'static [u32],
+}
+
+/// The pools of shapes' triangles the bake reads (`bake_rows`, `bake_power`).
+const ROWS: Bindings = Bindings {
+    entry: "emitter_rows",
+    reads: &[1, 2],
+    writes: &[9, 10],
+};
+const BAKE_ROWS: Bindings = Bindings {
+    entry: "bake_rows",
+    reads: &[17, 11, 12, 13, 14, 15, 16],
+    writes: &[18, 19],
+};
+const BAKE_POWER: Bindings = Bindings {
+    entry: "bake_power",
+    reads: &[3, 17, 20, 11, 12, 13, 14, 15, 16],
+    writes: &[21],
+};
+const RECORDS: Bindings = Bindings {
+    entry: "emitter_records",
+    reads: &[1, 3, 4, 5],
+    writes: &[7, 8],
+};
+const DRAW: Bindings = Bindings {
+    entry: "emitter_draw",
+    reads: &[1, 2, 3, 4, 5, 6, 7, 8, 13, 14],
+    writes: &[15, 16, 17, 19],
+};
+const FINISH: Bindings = Bindings {
+    entry: "emitter_finish",
+    reads: &[1, 2, 3, 4, 7, 8, 13, 14, 18, 29],
+    writes: &[15, 17, 19],
+};
+const DENSITY: Bindings = Bindings {
+    entry: "emitter_density",
+    reads: &[1, 2, 3, 4, 5, 6, 7, 8, 20, 21, 22, 23, 24, 27, 28],
+    writes: &[25],
+};
+
+/// A kernel's layout and pipeline ([`Bindings`]; its uniform of `params`
+/// bytes).
 struct Kernel {
     layout: wgpu::BindGroupLayout,
     pipeline: helio_core::shader::DeferredCompute,
@@ -222,11 +268,14 @@ impl Kernel {
     fn new(
         device: &wgpu::Device,
         module: &wgpu::ShaderModule,
-        entry: &str,
+        kernel: &Bindings,
         params: u64,
-        reads: &[u32],
-        writes: &[u32],
     ) -> Self {
+        let Bindings {
+            entry,
+            reads,
+            writes,
+        } = *kernel;
         let mut entries = vec![uniform(0, params)];
         entries.extend(reads.iter().map(|b| storage(*b, true)));
         entries.extend(writes.iter().map(|b| storage(*b, false)));
@@ -565,23 +614,11 @@ impl EmitterRecordsPass {
             &SNIPPETS,
         );
         let p = std::mem::size_of::<RecordsParams>() as u64;
-        let pools = [11, 12, 13, 14, 15, 16];
-        let mut bake_reads = vec![17];
-        bake_reads.extend(pools);
-        let mut power_reads = vec![3, 17, 20];
-        power_reads.extend(pools);
         Self {
-            rows: Kernel::new(device, &module, "emitter_rows", p, &[1, 2], &[9, 10]),
-            bake_rows: Kernel::new(device, &module, "bake_rows", p, &bake_reads, &[18, 19]),
-            bake_power: Kernel::new(device, &module, "bake_power", p, &power_reads, &[21]),
-            records: Kernel::new(
-                device,
-                &module,
-                "emitter_records",
-                p,
-                &[1, 3, 4, 5],
-                &[7, 8],
-            ),
+            rows: Kernel::new(device, &module, &ROWS, p),
+            bake_rows: Kernel::new(device, &module, &BAKE_ROWS, p),
+            bake_power: Kernel::new(device, &module, &BAKE_POWER, p),
+            records: Kernel::new(device, &module, &RECORDS, p),
             params: buffer(
                 device,
                 "Mesh emitter records params",
@@ -1143,30 +1180,9 @@ fn evaluate_pipelines(build: &mut NodeBuild<'_, '_>) -> Arc<EvaluatePipelines> {
             );
             let p = std::mem::size_of::<EvaluateParams>() as u64;
             Arc::new(EvaluatePipelines {
-                draw: Kernel::new(
-                    &device,
-                    &module,
-                    "emitter_draw",
-                    p,
-                    &[1, 2, 3, 4, 5, 6, 7, 8, 13, 14],
-                    &[15, 16, 17, 19],
-                ),
-                finish: Kernel::new(
-                    &device,
-                    &module,
-                    "emitter_finish",
-                    p,
-                    &[1, 2, 3, 4, 7, 8, 13, 14, 18, 29],
-                    &[15, 17, 19],
-                ),
-                density: Kernel::new(
-                    &device,
-                    &module,
-                    "emitter_density",
-                    p,
-                    &[1, 2, 3, 4, 5, 6, 7, 8, 20, 21, 22, 23, 24, 26, 27, 28],
-                    &[25],
-                ),
+                draw: Kernel::new(&device, &module, &DRAW, p),
+                finish: Kernel::new(&device, &module, &FINISH, p),
+                density: Kernel::new(&device, &module, &DENSITY, p),
                 unused: buffer(
                     &device,
                     "Mesh emitter unused",
@@ -1457,7 +1473,6 @@ impl EmitterDensityPass {
             reads: helio_frame_api::static_names(&[
                 batch.header,
                 batch.queries,
-                batch.stream.rays,
                 batch.stream.hits,
                 TREES,
                 BOTTOM_NODES,
@@ -1525,7 +1540,6 @@ impl RenderPass for EmitterDensityPass {
             Some(header),
             Some(queries),
             Some(densities),
-            Some(rays),
             Some(hits),
             Some(nodes),
             Some(leaves),
@@ -1535,7 +1549,6 @@ impl RenderPass for EmitterDensityPass {
             binding(self.batch.header),
             binding(self.batch.queries),
             binding(self.batch.densities),
-            binding(self.batch.stream.rays),
             binding(self.batch.stream.hits),
             binding(LIGHT_TREE_NODES),
             binding(LIGHT_TREE_LEAVES),
@@ -1555,7 +1568,6 @@ impl RenderPass for EmitterDensityPass {
                 23 => &header,
                 24 => &queries,
                 25 => &densities,
-                26 => &rays,
                 27 => &hits,
                 28 => &rows,
                 _ => unused,
@@ -1583,14 +1595,47 @@ mod tests {
     use helio_frame_api::rays::light_samples::LightTreeInfo;
 
     /// The sampler's shaders validate as their passes compose them, their
-    /// rows are the Rust's, and the constants agree.
+    /// rows are the Rust's, the constants agree, and every kernel's layout
+    /// holds exactly what its entry point uses (the uniform at 0, its reads
+    /// read-only, its writes read-write).
     #[test]
     fn the_shaders_validate() {
-        for (source, snippets) in [
-            (RECORDS_SHADER, &SNIPPETS[..]),
-            (EVALUATE_SHADER, &EVALUATE_SNIPPETS[..]),
+        for (source, snippets, kernels) in [
+            (
+                RECORDS_SHADER,
+                &SNIPPETS[..],
+                &[ROWS, BAKE_ROWS, BAKE_POWER, RECORDS][..],
+            ),
+            (
+                EVALUATE_SHADER,
+                &EVALUATE_SNIPPETS[..],
+                &[DRAW, FINISH, DENSITY][..],
+            ),
         ] {
             let text = helio_core::shader::resolve_with(source, snippets);
+            for kernel in kernels {
+                use helio_core::shader::reflection::{reflect_entry, ReflectedLayout};
+                let mut layout = vec![(0, ReflectedLayout::UniformBuffer)];
+                layout.extend(
+                    kernel
+                        .reads
+                        .iter()
+                        .map(|&b| (b, ReflectedLayout::StorageBuffer { read_only: true })),
+                );
+                layout.extend(
+                    kernel
+                        .writes
+                        .iter()
+                        .map(|&b| (b, ReflectedLayout::StorageBuffer { read_only: false })),
+                );
+                layout.sort_by_key(|(b, _)| *b);
+                let used: Vec<_> = reflect_entry(&text, kernel.entry)
+                    .unwrap_or_else(|e| panic!("{}: {e}", kernel.entry))
+                    .into_iter()
+                    .map(|b| (b.binding, b.layout))
+                    .collect();
+                assert_eq!(used, layout, "`{}`'s layout against its uses", kernel.entry);
+            }
             let module = wgpu::naga::front::wgsl::parse_str(&text)
                 .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&text)));
             wgpu::naga::valid::Validator::new(
