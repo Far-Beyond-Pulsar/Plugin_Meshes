@@ -57,8 +57,6 @@ enable wgpu_binding_array;
 const HIT_BIN_WORDS: u32 = 8u;
 const HIT_BINS: u32 = 64u;
 const HIT_UNBINNED: u32 = 0xffffffffu;
-// A bin's workgroups wrap at this many along x (`mesh_hit_bins.wgsl`).
-const HIT_ROW_GROUPS: u32 = 32768u;
 
 // A point of a triangle by barycentrics.
 fn mesh_hit_at3(p: array<vec3<f32>, 3>, b: vec3<f32>) -> vec3<f32> {
@@ -117,9 +115,9 @@ fn mesh_hit_normal_at(t: RayTriangle, x: RayTransform, b: vec3<f32>, flip: bool)
     return select(unit, -unit, flip);
 }
 
-@compute @workgroup_size(64)
-fn mesh_hit_surface(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
-    let local = (group.y * HIT_ROW_GROUPS + group.x) * 64u + lane;
+@compute @workgroup_size(RAY_STREAM_GROUP)
+fn mesh_hit_surface(@builtin(global_invocation_id) id: vec3<u32>) {
+    let local = ray_stream_row(id);
     var i = local;
     if hit_bin.x == HIT_UNBINNED {
         if i >= header.count || i >= arrayLength(&rays) { return; }

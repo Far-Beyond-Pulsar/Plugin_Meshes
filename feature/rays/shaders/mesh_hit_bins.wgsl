@@ -18,7 +18,7 @@
 //   mesh_hit_scatter  each binned hit's row into its bin's list
 //
 // `bins` (`u32` words, the indirect arguments): bin `k` at `8k`: dispatch
-// x, y, z (64 rays a workgroup, x wrapping at `HIT_ROW_GROUPS`), list
+// x, y, z (the frame's `ray_stream_groups` of the bin's count), list
 // offset, count. `list`: the ray rows, bin by bin. `counters`: the count
 // pass's counter a bin. Three buffers: the arguments are written by plain
 // stores, and the list, read by every shading invocation, lives in a
@@ -41,21 +41,21 @@
 
 const HIT_BIN_WORDS: u32 = 8u;
 const HIT_BINS: u32 = 64u;
-const HIT_ROW_GROUPS: u32 = 32768u;
 const HIT_NONE: u32 = 0xffffffffu;
 
 var<workgroup> group_counts: array<atomic<u32>, 64>;
 var<workgroup> group_bases: array<u32, 64>;
 var<workgroup> scan: array<u32, 64>;
 
-@compute @workgroup_size(64)
+@compute @workgroup_size(RAY_STREAM_GROUP)
 fn mesh_hit_count(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
+    let row = ray_stream_row(id);
     atomicStore(&group_counts[lane], 0u);
     workgroupBarrier();
     var bin = HIT_NONE;
     var rank = 0u;
-    if id.x < header.count && id.x < arrayLength(&hits) {
-        let hit = hits[id.x];
+    if row < header.count && row < arrayLength(&hits) {
+        let hit = hits[row];
         if hit.t > 0.0 && scene_hit_tracer(hit) == hit_frame.x {
             let row = scene_hit_payload(hit);
             let program = select(0u, instances[row].program, row < arrayLength(&instances));
@@ -69,8 +69,8 @@ fn mesh_hit_count(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_i
         group_bases[lane] = atomicAdd(&counters[lane], count);
     }
     workgroupBarrier();
-    if id.x < arrayLength(&ranks) {
-        ranks[id.x] = select((bin << 24u) | (group_bases[min(bin, HIT_BINS - 1u)] + rank), HIT_NONE, bin == HIT_NONE);
+    if row < arrayLength(&ranks) {
+        ranks[row] = select((bin << 24u) | (group_bases[min(bin, HIT_BINS - 1u)] + rank), HIT_NONE, bin == HIT_NONE);
     }
 }
 
@@ -88,19 +88,20 @@ fn mesh_hit_offsets(@builtin(local_invocation_index) k: u32) {
         workgroupBarrier();
     }
     let at = k * HIT_BIN_WORDS;
-    let groups = (count + 63u) / 64u;
-    bins[at] = min(groups, HIT_ROW_GROUPS);
-    bins[at + 1u] = (groups + HIT_ROW_GROUPS - 1u) / HIT_ROW_GROUPS;
-    bins[at + 2u] = 1u;
+    let groups = ray_stream_groups(count);
+    bins[at] = groups.x;
+    bins[at + 1u] = groups.y;
+    bins[at + 2u] = groups.z;
     bins[at + 3u] = scan[k] - count;
     bins[at + 4u] = count;
 }
 
-@compute @workgroup_size(64)
+@compute @workgroup_size(RAY_STREAM_GROUP)
 fn mesh_hit_scatter(@builtin(global_invocation_id) id: vec3<u32>) {
-    if id.x >= header.count || id.x >= arrayLength(&ranks) { return; }
-    let r = ranks[id.x];
+    let row = ray_stream_row(id);
+    if row >= header.count || row >= arrayLength(&ranks) { return; }
+    let r = ranks[row];
     if r == HIT_NONE { return; }
     let bin = r >> 24u;
-    list[bins[bin * HIT_BIN_WORDS + 3u] + (r & 0xffffffu)] = id.x;
+    list[bins[bin * HIT_BIN_WORDS + 3u] + (r & 0xffffffu)] = row;
 }

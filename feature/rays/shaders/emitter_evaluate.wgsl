@@ -304,7 +304,7 @@ fn emitter_point_of(word: u32, triangles: u32) -> EmitterPoint {
 
 @compute @workgroup_size(RAY_STREAM_GROUP)
 fn emitter_draw(@builtin(global_invocation_id) id: vec3<u32>) {
-    let i = id.x;
+    let i = ray_stream_row(id);
     if i >= header.count { return; }
     // Not drawn: no surface is wanted for this row.
     resolve_hits[i] = SceneHit(0.0, 0u, 0u, 0u);
@@ -378,7 +378,7 @@ fn emitter_draw(@builtin(global_invocation_id) id: vec3<u32>) {
 
 @compute @workgroup_size(RAY_STREAM_GROUP)
 fn emitter_finish(@builtin(global_invocation_id) id: vec3<u32>) {
-    let i = id.x;
+    let i = ray_stream_row(id);
     if i >= header.count { return; }
     let chosen = samples[i];
     if light_id_sampler(chosen.light) != params.info.x { return; }
@@ -408,7 +408,7 @@ fn emitter_finish(@builtin(global_invocation_id) id: vec3<u32>) {
 
 @compute @workgroup_size(RAY_STREAM_GROUP)
 fn emitter_density(@builtin(global_invocation_id) id: vec3<u32>) {
-    let i = id.x;
+    let i = ray_stream_row(id);
     if i >= pdf_header.count { return; }
     let question = pdf_queries[i];
     let hit = stream_hits[question.row];

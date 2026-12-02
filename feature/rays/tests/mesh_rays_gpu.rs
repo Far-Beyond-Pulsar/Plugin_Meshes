@@ -1025,6 +1025,57 @@ fn nearest_hits_and_surfaces_match_the_cpu() {
     );
 }
 
+/// A stream past the widest dispatch along x (65,535 workgroups: 4,194,240
+/// rays) is answered whole: its header wraps into y, and the meshes' trace,
+/// hit binning and surface kernels read each row by `ray_stream_row`. Three
+/// rows of y, the last partly filled; every ray meets the quad.
+#[test]
+fn a_stream_past_the_widest_dispatch_is_answered_whole() {
+    let Some(gpu) = gpu() else { return };
+    let count = 2 * stream::ROW_GROUPS * stream::GROUP + 1000;
+    assert!(count > 65_535 * stream::GROUP);
+    let quads = [Quad::default()];
+    let rows = [material(0.5, 0.0)];
+    let scene = scene(gpu, &quads);
+    let table = materials(gpu, &quad_rows(&quads, &rows));
+    let rays: Vec<SceneRay> = (0..count)
+        .map(|n| {
+            let at = Vec3::new(
+                (n % 1024) as f32 / 1024.0 - 0.5,
+                (n / 1024 % 1024) as f32 / 1024.0 - 0.5,
+                0.0,
+            );
+            ray(at + Vec3::Z * 2.0, -Vec3::Z, 10.0, 0.0, MASK_ALL)
+        })
+        .collect();
+    let traced = trace(
+        gpu,
+        RayClass::Nearest,
+        &rays,
+        count,
+        None,
+        None,
+        Some(&scene),
+        Some(&table),
+        1,
+    );
+    let unanswered: Vec<usize> = (0..count as usize)
+        .filter(|&k| {
+            let hit = &traced.hits[k];
+            !(hit.t > 1.99
+                && hit.t < 2.01
+                && hit.tracer() == MESHES
+                && traced.surfaces[k].base_color != 0)
+        })
+        .collect();
+    assert!(
+        unanswered.is_empty(),
+        "{} of {count} rows unanswered, the first {:?}",
+        unanswered.len(),
+        &unanswered[..unanswered.len().min(8)]
+    );
+}
+
 /// A quad 2 m down the rays: a row already holding a nearer hit (another
 /// tracer's, 1 m) keeps it and its surface; one holding a farther hit (5 m)
 /// takes the meshes'.
