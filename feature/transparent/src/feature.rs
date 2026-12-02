@@ -6,7 +6,7 @@
 //! anti-aliasing reads.
 
 use helio_feature_api::{pass_node, Feature, FeatureRegistrar};
-use helio_frame_api::{color, media, FrameNode, Phase};
+use helio_frame_api::{color, media, FrameNode, Phase, Slot};
 
 use crate::{TransparentCompositePass, TransparentPass};
 
@@ -76,6 +76,26 @@ impl Feature for TransparentDrawers {
                 },
             )
             .drawer(Phase::Transparent, 1),
+        );
+        // The texture feedback of the accumulation (`helio_mats::feedback`): the
+        // same transparent draws at a fraction of the resolution, into no target,
+        // noting the textures their materials read where they are in front of
+        // the opaque depth. The accumulation records nothing: it binds no demand
+        // buffer, so its fragment stage stays within WebGPU's default limits.
+        registrar.node(
+            pass_node(
+                "transparent_feedback",
+                "Feedback: Transparent Textures",
+                "Passes: Feedback",
+                "The transparent meshes again at a fraction of the resolution, noting which mip of each material texture they read where they are visible (texture streaming's demand). Draws no pixels.",
+                |build| {
+                    let pass = TransparentPass::feedback(build.env.device)
+                        .with_specular_aa(specular_aa(build.env));
+                    build.graph.add_pass(Box::new(pass));
+                    Ok(())
+                },
+            )
+            .in_slot(Slot::Feedback, 20),
         );
     }
 }

@@ -1,0 +1,234 @@
+//! The forward program composed for each role (the shading pass, the texture
+//! feedback pass) with every material template, in the native and the
+//! baseline-WebGPU (expanded) texture bindings: it validates, and each entry
+//! point reaches only bindings its pass's layout holds, at the positions the
+//! layout puts them. The feedback pass's sparse layout also binds far fewer
+//! storage buffers than the shading pass, within baseline WebGPU's limit.
+
+use helio_mats::{
+    MaterialBindingConfig, MaterialBindingMode, ProgramRole, RadiantTemplateRegistry,
+};
+use helio_pass_forward_lit::{
+    material_layout_entries, scene_layout_entries, FORWARD_PROGRAM, FORWARD_PROGRAM_SNIPPETS,
+};
+use wgpu::{BindingType, BufferBindingType, ShaderStages};
+
+/// Baseline WebGPU's `maxStorageBuffersPerShaderStage`.
+const BASELINE_STORAGE_BUFFERS_PER_STAGE: usize = 8;
+
+const MAX_TEXTURES: usize = 4;
+
+fn configs() -> [MaterialBindingConfig; 2] {
+    [
+        MaterialBindingConfig { mode: MaterialBindingMode::BindingArray, max_textures: MAX_TEXTURES },
+        MaterialBindingConfig { mode: MaterialBindingMode::Expanded, max_textures: MAX_TEXTURES },
+    ]
+}
+
+/// The layout of both groups of a pass of `role`: `(group, entry)`.
+fn layout(
+    config: MaterialBindingConfig,
+    role: ProgramRole,
+) -> Vec<(u32, wgpu::BindGroupLayoutEntry)> {
+    scene_layout_entries(role)
+        .into_iter()
+        .map(|entry| (0, entry))
+        .chain(material_layout_entries(config, role).into_iter().map(|entry| (1, entry)))
+        .collect()
+}
+
+fn storage_buffers(layout: &[(u32, wgpu::BindGroupLayoutEntry)], stage: ShaderStages) -> usize {
+    layout
+        .iter()
+        .filter(|(_, entry)| {
+            entry.visibility.contains(stage)
+                && matches!(
+                    entry.ty,
+                    BindingType::Buffer { ty: BufferBindingType::Storage { .. }, .. }
+                )
+        })
+        .count()
+}
+
+/// Composes `FORWARD_PROGRAM` with every class of the materials' registry
+/// (and the demo's custom ones) for `role` in `config`, as the pass does.
+fn programs(config: MaterialBindingConfig, role: ProgramRole) -> Vec<(String, String)> {
+    let mut registry = RadiantTemplateRegistry::new();
+    for (name, source) in [
+        ("opal", helio_mats::templates::OPAL),
+        ("glass", helio_mats::templates::GLASS),
+        ("water", helio_mats::templates::WATER),
+        (
+            "iridescent",
+            include_str!("../../../examples/shaders/radiant_iridescent.wgsl"),
+        ),
+    ] {
+        registry.register_str(name, source.to_string());
+    }
+    registry
+        .keys()
+        .into_iter()
+        .map(|class| {
+            let template = registry.get(class).unwrap();
+            let source = helio_mats::radiant::compose_program(
+                template,
+                FORWARD_PROGRAM,
+                "",
+                &FORWARD_PROGRAM_SNIPPETS,
+                config,
+                role,
+            );
+            (template.name.to_string(), source)
+        })
+        .collect()
+}
+
+/// The `(group, binding)` and name of every global an entry point reaches, by
+/// entry point name.
+fn reached(source: &str, name: &str) -> Vec<(String, Vec<(u32, u32, String)>)> {
+    let module = naga::front::wgsl::parse_str(source)
+        .unwrap_or_else(|error| panic!("{name}: {}", error.emit_to_string(source)));
+    let info = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::all(),
+    )
+    .validate(&module)
+    .unwrap_or_else(|error| panic!("{name}: {error:?}"));
+    module
+        .entry_points
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            let function = info.get_entry_point(index);
+            let globals = module
+                .global_variables
+                .iter()
+                .filter(|(handle, _)| !function[*handle].is_empty())
+                .filter_map(|(_, variable)| {
+                    let binding = variable.binding?;
+                    Some((
+                        binding.group,
+                        binding.binding,
+                        variable.name.clone().unwrap_or_default(),
+                    ))
+                })
+                .collect();
+            (entry.name.clone(), globals)
+        })
+        .collect()
+}
+
+#[test]
+fn every_entry_point_reaches_only_what_its_layout_binds() {
+    for config in configs() {
+        for role in [ProgramRole::Shading, ProgramRole::Feedback] {
+            let layout = layout(config, role);
+            let entries = match role {
+                ProgramRole::Shading => [("vs_main", ShaderStages::VERTEX), ("fs_main", ShaderStages::FRAGMENT)],
+                ProgramRole::Feedback => [("vs_main", ShaderStages::VERTEX), ("fs_feedback", ShaderStages::FRAGMENT)],
+            };
+            for (class, source) in programs(config, role) {
+                let name = format!("forward {role:?} / {class} / {:?}", config.mode);
+                let reached = reached(&source, &name);
+                for (entry_point, stage) in entries {
+                    let (_, globals) = reached
+                        .iter()
+                        .find(|(entry, _)| entry == entry_point)
+                        .unwrap_or_else(|| panic!("{name}: no {entry_point}"));
+                    for (group, binding, global) in globals {
+                        let held = layout
+                            .iter()
+                            .find(|(g, entry)| g == group && entry.binding == *binding)
+                            .unwrap_or_else(|| {
+                                panic!("{name}: {entry_point} reaches {global} at @group({group}) @binding({binding}), which the layout lacks")
+                            });
+                        assert!(
+                            held.1.visibility.contains(stage),
+                            "{name}: {global} is bound without {stage:?} for {entry_point}"
+                        );
+                    }
+                    // Where the demand buffer and the guard's inputs are.
+                    for (global, at) in [
+                        ("texture_demand", config.demand_binding(2)),
+                        ("texture_feedback_depth", config.feedback_depth_binding(2)),
+                        ("texture_feedback", config.feedback_params_binding(2)),
+                    ] {
+                        if let Some((group, binding, _)) = globals.iter().find(|(_, _, n)| n == global) {
+                            assert_eq!((*group, *binding), (1, at), "{name}: {global}");
+                        }
+                    }
+                }
+                // The feedback entry records behind its guard; nothing else does.
+                let touches = |entry_point: &str, global: &str| {
+                    reached
+                        .iter()
+                        .find(|(entry, _)| entry == entry_point)
+                        .is_some_and(|(_, globals)| globals.iter().any(|(_, _, n)| n == global))
+                };
+                match role {
+                    ProgramRole::Feedback => {
+                        assert!(touches("fs_feedback", "texture_demand"), "{name}");
+                        assert!(touches("fs_feedback", "texture_feedback_depth"), "{name}");
+                        assert!(touches("fs_feedback", "texture_feedback"), "{name}");
+                        // No lighting: not one of the shading pass's bindings.
+                        for global in ["lights", "tile_light_lists", "tile_light_counts"] {
+                            assert!(!touches("fs_feedback", global), "{name}: {global}");
+                        }
+                    }
+                    ProgramRole::Shading => {
+                        assert!(!touches("fs_main", "texture_demand"), "{name}");
+                        assert!(touches("fs_main", "lights"), "{name}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_feedback_pass_binds_far_fewer_storage_buffers() {
+    for config in configs() {
+        let shading = layout(config, ProgramRole::Shading);
+        let feedback = layout(config, ProgramRole::Feedback);
+        for stage in [ShaderStages::VERTEX, ShaderStages::FRAGMENT] {
+            let (shading_count, feedback_count) =
+                (storage_buffers(&shading, stage), storage_buffers(&feedback, stage));
+            assert!(shading_count <= BASELINE_STORAGE_BUFFERS_PER_STAGE, "shading {stage:?}");
+            assert!(feedback_count <= BASELINE_STORAGE_BUFFERS_PER_STAGE, "feedback {stage:?}");
+            if stage == ShaderStages::FRAGMENT {
+                // The lights' list and binning are the shading pass's alone (the feedback pass binds the
+                // material rows and metadata, the demand buffer and the guard's parameters).
+                assert_eq!(shading_count, 6, "{:?}", config.mode);
+                assert_eq!(feedback_count, 5, "{:?}", config.mode);
+            }
+        }
+        // The sparse group: no light bindings, and the numbers are not contiguous.
+        let scene: Vec<u32> = scene_layout_entries(ProgramRole::Feedback)
+            .iter()
+            .map(|entry| entry.binding)
+            .collect();
+        assert_eq!(scene, [0, 1, 2, 3, 9, 10]);
+    }
+}
+
+#[test]
+fn the_shading_group_binds_no_recording() {
+    for config in configs() {
+        let shading: Vec<u32> = material_layout_entries(config, ProgramRole::Shading)
+            .iter()
+            .map(|entry| entry.binding)
+            .collect();
+        let feedback: Vec<u32> = material_layout_entries(config, ProgramRole::Feedback)
+            .iter()
+            .map(|entry| entry.binding)
+            .collect();
+        for binding in [
+            config.demand_binding(2),
+            config.feedback_depth_binding(2),
+            config.feedback_params_binding(2),
+        ] {
+            assert!(!shading.contains(&binding), "{:?}", config.mode);
+            assert!(feedback.contains(&binding), "{:?}", config.mode);
+        }
+    }
+}

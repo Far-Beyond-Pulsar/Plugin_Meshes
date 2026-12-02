@@ -4,7 +4,7 @@
 //! occurrences through the frame's portal chains (`helio_portal_api`).
 
 use helio_feature_api::{pass_node, Feature, FeatureRegistrar};
-use helio_frame_api::{FrameNode, Phase};
+use helio_frame_api::{FrameNode, Phase, Slot};
 
 use crate::GBufferPass;
 
@@ -73,6 +73,50 @@ impl Feature for GBufferDrawers {
                 },
             )
             .drawer(Phase::GBuffer, helio_portal_api::OCCURRENCE_ORDER),
+        );
+        // The texture feedback of the two above (`helio_mats::feedback`): the
+        // same draws again after the phase, at a reduced resolution, into no
+        // target, noting the textures their materials read where the surface
+        // is the frame's visible one. The shading passes record nothing, so
+        // they keep early depth rejection.
+        registrar.node(
+            pass_node(
+                "gbuffer_feedback",
+                "Feedback: GBuffer Textures",
+                "Passes: Feedback",
+                "The G-buffer's meshes again at a fraction of the resolution, noting which mip of each material texture the visible surfaces read (texture streaming's demand). Draws no pixels.",
+                |build| {
+                    let mut pass = GBufferPass::feedback(build.env.device)
+                        .with_specular_aa(specular_aa(build.env))
+                        .with_view(helio_frame_api::view::view_of(build.env));
+                    if let Some(templates) = build.env.setting::<helio_mats::MaterialTemplates>() {
+                        pass = pass.with_template_registry(templates.opaque.clone());
+                    }
+                    build.graph.add_pass(Box::new(pass));
+                    Ok(())
+                },
+            )
+            .in_slot(Slot::Feedback, 0),
+        );
+        registrar.node(
+            pass_node(
+                "gbuffer_portal_occurrences_feedback",
+                "Feedback: GBuffer Textures Through Portals",
+                "Passes: Feedback",
+                "The meshes' occurrences through the frame's portal chains, again at a fraction of the resolution, noting the textures they read where they are visible. A member only while the frame has portal chains.",
+                |build| {
+                    let mut pass = GBufferPass::feedback(build.env.device)
+                        .with_specular_aa(specular_aa(build.env))
+                        .with_view(helio_frame_api::view::view_of(build.env))
+                        .portal_occurrences(build.env.device);
+                    if let Some(templates) = build.env.setting::<helio_mats::MaterialTemplates>() {
+                        pass = pass.with_template_registry(templates.opaque.clone());
+                    }
+                    build.graph.add_pass(Box::new(pass));
+                    Ok(())
+                },
+            )
+            .in_slot(Slot::Feedback, 10),
         );
     }
 }

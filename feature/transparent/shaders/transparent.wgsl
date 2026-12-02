@@ -5,6 +5,8 @@
 //!use specular_aa
 //!use material_row
 //!use material_surface
+//!use texture_demand
+//!use texture_feedback
 //!use frame_surface
 //!use mesh_draw_rows
 //!use mesh_skinning
@@ -71,6 +73,13 @@ struct Transform {
 @group(1) @binding(6) var<storage, read> material_textures: array<MaterialTextureData>;
 @group(1) @binding(7) var scene_sampler: sampler;
 @group(1) @binding(8) var scene_textures: binding_array<texture_2d<f32>, 256>;
+// The feedback pass's (`TransparentPass::feedback`; the shading program drops these three,
+// `helio_mats::without_texture_demand`): the mip each texture slot is read at this frame
+// (`texture_demand.wgsl`), the frame's depth and which texel of each block this frame
+// samples (`texture_feedback.wgsl`).
+@group(1) @binding(9) var<storage, read_write> texture_demand: array<atomic<u32>>;
+@group(1) @binding(10) var texture_feedback_depth: texture_depth_2d;
+@group(1) @binding(11) var<storage, read> texture_feedback: TextureFeedbackParams;
 
 struct Vertex {
     @location(0) position:       vec3<f32>,
@@ -169,4 +178,28 @@ fn fs_main(input: VertexOutput) -> TransparentOutput {
         alpha,
         vec4<f32>(alpha),
     );
+}
+
+// The feedback pass's fragment (`TransparentPass::feedback`): where a
+// transparent surface is in front of the frame's opaque depth it evaluates the
+// material's reads, which note the textures they read (`texture_demand.wgsl`).
+// It lights and writes nothing. The guard goes first, in uniform control flow.
+@fragment
+fn fs_feedback(input: VertexOutput) {
+    texture_feedback_begin(input.clip_position);
+    let material = material_at(input.material_id);
+    let material_tex = material_texture_data(material, input.material_id);
+    let material_input = MaterialInput(
+        input.clip_position, input.world_position, input.world_normal,
+        input.world_tangent, input.bitangent_sign, input.tex_coords,
+        cameras[0].position_near.xyz, globals.frame,
+    );
+    // The template's own reads, and the default surface the shading entry also
+    // evaluates (its alpha is the coverage both read).
+    let surface = radiant_eval_transparent(
+        material, material_tex, material_input,
+        globals.ambient_color.rgb * globals.ambient_intensity,
+    );
+    let pbr = default_pbr_surface(material, material_tex, material_input);
+    if clamp(surface.a * pbr.alpha, 0.0, 1.0) <= 0.001 { discard; }
 }

@@ -226,6 +226,7 @@ impl HitPrograms {
         });
         let mut material_entries = vec![storage(0, true), storage(1, true)];
         binding.append_layout_entries(&mut material_entries, 2, wgpu::ShaderStages::COMPUTE);
+        binding.append_demand_layout_entry(&mut material_entries, 2, wgpu::ShaderStages::COMPUTE);
         let materials_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Mesh hit surfaces materials"),
             entries: &material_entries,
@@ -804,6 +805,9 @@ impl MeshHitSurfaces {
                 textures.texture_views,
                 textures.sampler,
             );
+            programs
+                .binding
+                .append_demand_bind_group_entry(&mut entries, 2, textures.demand);
             let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("Mesh hit surfaces materials"),
                 layout: &programs.materials_layout,

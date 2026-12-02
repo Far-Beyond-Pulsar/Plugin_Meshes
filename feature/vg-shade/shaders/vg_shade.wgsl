@@ -59,6 +59,8 @@ const FLAG_CONTENT_REMAPS: u32 = 32u;
 @group(1) @binding(1) var<storage, read>    material_textures:  array<MaterialTextureData>;
 @group(1) @binding(2) var                   scene_sampler:      sampler;
 @group(1) @binding(3) var                   scene_textures:     binding_array<texture_2d<f32>, 256>;
+// The mip each texture slot is read at this frame (`material_surface.wgsl`, `texture_demand_note`).
+@group(1) @binding(4) var<storage, read_write> texture_demand: array<atomic<u32>>;
 
 @group(2) @binding(0) var payload_tex: texture_2d<u32>;
 @group(2) @binding(1) var resolved_depth: texture_2d<f32>;

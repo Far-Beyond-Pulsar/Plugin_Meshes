@@ -175,6 +175,8 @@ struct Alpha {
     material_textures: wgpu::Buffer,
     views: Vec<wgpu::TextureView>,
     sampler: wgpu::Sampler,
+    demand: wgpu::Buffer,
+    feedback: wgpu::Buffer,
 }
 
 fn alpha_resources(g: &Gpu, double_sided: bool) -> Alpha {
@@ -266,6 +268,8 @@ fn alpha_resources(g: &Gpu, double_sided: bool) -> Alpha {
         material_textures: buffer_init(g, "material textures", &tex_data, st),
         views,
         sampler: nearest,
+        demand: helio_mats::create_demand_buffer(&g.device, 4),
+        feedback: helio_mats::create_feedback_buffer(&g.device),
     }
 }
 
@@ -385,6 +389,9 @@ fn run(g: &Gpu, s: &Scene, alpha: &Alpha, software: bool) -> Run {
                 material_textures: &alpha.material_textures,
                 texture_views: &view_refs,
                 sampler: &alpha.sampler,
+                demand: &alpha.demand,
+                feedback: &alpha.feedback,
+                feedback_origin: [0, 0],
                 version: 0,
             },
             hw_indirect_offset: 64,

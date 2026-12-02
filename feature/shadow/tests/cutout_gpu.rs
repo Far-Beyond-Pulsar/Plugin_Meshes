@@ -129,6 +129,8 @@ fn leaf_opacity_casts_identical_cutout_shadows_from_both_sides() {
             },
         ];
         binding.append_bind_group_entries(&mut entries, 2, &views, &sampler);
+        let demand = helio_mats::create_demand_buffer(&device, binding.max_textures);
+        binding.append_demand_bind_group_entry(&mut entries, 2, &demand);
         let group1 = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &bindings.layout,

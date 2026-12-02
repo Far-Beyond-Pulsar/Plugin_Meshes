@@ -398,6 +398,10 @@ impl Materials {
                 material_textures: metadata,
                 texture_views: views,
                 sampler,
+                // The shaders under test do not read it back: the stand-in's.
+                demand: self.stand_in.textures().demand,
+                feedback: self.stand_in.textures().feedback,
+                feedback_origin: [0, 0],
                 version: 0,
             },
             None => self.stand_in.textures(),

@@ -168,6 +168,7 @@ pub mod shader_source {
 {}
 //!use material_row
 //!use material_surface
+//!use texture_demand
 //!use material_gradients
 //!use frame_surface
 {}
@@ -568,6 +569,7 @@ impl VgShade {
         });
         let mut s1 = vec![storage_entry(0, true), storage_entry(1, true)];
         binding.append_layout_entries(&mut s1, 2, CS);
+        binding.append_demand_layout_entry(&mut s1, 2, CS);
         let shade_bgl1 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("VgShade shade 1 (materials)"),
             entries: &s1,
@@ -1239,6 +1241,8 @@ impl VgShade {
             mt.texture_views,
             mt.sampler,
         );
+        self.binding
+            .append_demand_bind_group_entry(&mut material_entries, 2, mt.demand);
         let shade1 = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("VgShade shade 1"),
             layout: &self.shade_bgl1,
@@ -1466,8 +1470,11 @@ mod tests {
                     src.contains("textureSampleGrad"),
                     "class {class}: no gradient sampling"
                 );
+                // An explicit-level read is legal in a compute shader (a graph's
+                // level node, `material_graph_sample_level`); an implicit-derivative
+                // one is not.
                 assert!(
-                    !src.contains("textureSample(") && !src.contains("textureSampleLevel("),
+                    !src.contains("textureSample("),
                     "class {class}: implicit-derivative sampling left in a compute shader"
                 );
                 let m = validate(&format!("vg_shade class {class} bindless={bindless}"), &src);
