@@ -76,10 +76,11 @@ const BIN_STRIDE: u64 = 256;
 /// surface function and a graph are composed after it.
 pub const HIT_PROGRAM: &str = include_str!("../shaders/mesh_hit_surface.wgsl");
 /// The snippets [`HIT_PROGRAM`] composes with besides the materials'.
-pub const HIT_PROGRAM_SNIPPETS: [helio_core::shader::ShaderSnippet; 4] = [
+pub const HIT_PROGRAM_SNIPPETS: [helio_core::shader::ShaderSnippet; 5] = [
     helio_frame_api::rays::stream::SNIPPET,
     helio_frame_api::rays::stream::SURFACE_SNIPPET,
     helio_mesh_api::RAY_ROWS_SNIPPET,
+    helio_mesh_api::MESH_VERTEX_DECODE_SNIPPET,
     helio_mesh_api::RAY_SURFACE_SNIPPET,
 ];
 const BINS_SHADER: &str = include_str!("../shaders/mesh_hit_bins.wgsl");

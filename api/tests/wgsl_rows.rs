@@ -6,6 +6,7 @@ use helio_mesh_api::*;
 
 /// The storage `mesh_ray_surface` reads, as a reader declares it.
 const RAY_SURFACE_READER: &str = "//!use mesh_ray_surface
+//!use mesh_vertex_decode
 //!use mesh_ray_rows
 //!use frame_ray_stream
 @group(0) @binding(0) var<storage, read> instances: array<RayInstance>;
@@ -93,6 +94,7 @@ fn the_ray_surface_rows_match_the_rust() {
     let m = modules(
         RAY_SURFACE_READER,
         &[
+            MESH_VERTEX_DECODE_SNIPPET,
             RAY_SURFACE_SNIPPET,
             RAY_ROWS_SNIPPET,
             helio_frame_api::rays::stream::SNIPPET,

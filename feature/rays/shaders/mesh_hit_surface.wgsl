@@ -3,6 +3,7 @@ enable wgpu_binding_array;
 //!use frame_ray_surface
 //!use frame_surface
 //!use mesh_ray_rows
+//!use mesh_vertex_decode
 //!use mesh_ray_surface
 //!use specular_aa
 //!use material_row

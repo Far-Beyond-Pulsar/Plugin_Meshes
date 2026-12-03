@@ -86,8 +86,11 @@ const TRI_RECORDS: &str = "mesh_emitter_triangles";
 const RESOLVE_ROWS: &str = "mesh_emitter_resolve_rows";
 const RESOLVE_TRANSFORMS: &str = "mesh_emitter_resolve_transforms";
 
-/// The snippets the sampler's shaders are built with.
-const SNIPPETS: [helio_core::shader::ShaderSnippet; 9] = [
+const EMITTER_MATH_SNIPPET: helio_core::shader::ShaderSnippet =
+    helio_core::wgsl_snippet!("//!use mesh_emitter_math", "../shaders/emitter_math.wgsl");
+
+/// The snippets the sampler's records shader is built with.
+const SNIPPETS: [helio_core::shader::ShaderSnippet; 10] = [
     stream::SNIPPET,
     stream::SURFACE_SNIPPET,
     helio_frame_api::gbuffer::SURFACE_SNIPPET,
@@ -96,22 +99,174 @@ const SNIPPETS: [helio_core::shader::ShaderSnippet; 9] = [
     light_samples::RECORDS_SNIPPET,
     light_samples::BOTTOM_SNIPPET,
     helio_mesh_api::RAY_ROWS_SNIPPET,
+    helio_mesh_api::MESH_VERTEX_DECODE_SNIPPET,
     helio_mesh_api::RAY_SURFACE_SNIPPET,
 ];
-const EVALUATE_SNIPPETS: [helio_core::shader::ShaderSnippet; 10] = [
+const EVAL_SNIPPETS: [helio_core::shader::ShaderSnippet; 3] = [
+    helio_mesh_api::RAY_ROWS_SNIPPET,
+    helio_mesh_api::MESH_VERTEX_DECODE_SNIPPET,
+    EMITTER_MATH_SNIPPET,
+];
+const RESOLVE_SNIPPETS: [helio_core::shader::ShaderSnippet; 10] = [
     stream::SNIPPET,
     stream::SURFACE_SNIPPET,
     helio_frame_api::gbuffer::SURFACE_SNIPPET,
+    helio_frame_api::sampling::HASH_SNIPPET,
+    light_samples::SNIPPET,
+    light_samples::RECORDS_SNIPPET,
+    light_samples::BOTTOM_SNIPPET,
+    helio_mesh_api::RAY_ROWS_SNIPPET,
+    helio_mesh_api::MESH_VERTEX_DECODE_SNIPPET,
+    EMITTER_MATH_SNIPPET,
+];
+const DENSITY_SNIPPETS: [helio_core::shader::ShaderSnippet; 9] = [
+    stream::SNIPPET,
     helio_frame_api::sampling::HASH_SNIPPET,
     light_samples::SNIPPET,
     light_samples::RECORDS_SNIPPET,
     light_samples::TREE_SNIPPET,
     light_samples::BOTTOM_SNIPPET,
     helio_mesh_api::RAY_ROWS_SNIPPET,
-    helio_mesh_api::RAY_SURFACE_SNIPPET,
+    helio_mesh_api::MESH_VERTEX_DECODE_SNIPPET,
+    EMITTER_MATH_SNIPPET,
 ];
 const RECORDS_SHADER: &str = include_str!("../shaders/emitter_records.wgsl");
-const EVALUATE_SHADER: &str = include_str!("../shaders/emitter_evaluate.wgsl");
+const EVAL_SNIPPET_SOURCE: &str = include_str!("../shaders/emitter_eval_snippet.wgsl");
+const RESOLVE_SHADER: &str = include_str!("../shaders/emitter_resolve.wgsl");
+const DENSITY_SHADER: &str = include_str!("../shaders/emitter_density.wgsl");
+
+const EVAL_BINDINGS: [light_samples::SamplerBinding; 9] = {
+    const fn ro_storage(name: &'static str, wgsl: &'static str) -> light_samples::SamplerBinding {
+        light_samples::SamplerBinding {
+            name,
+            wgsl,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+        }
+    }
+    [
+        ro_storage("emitters", "var<storage, read> emitters: array<RayEmitter>"),
+        ro_storage(
+            "shapes",
+            "var<storage, read> shapes: array<RayEmitterShape>",
+        ),
+        ro_storage("trees", "var<storage, read> trees: array<EmitterTree>"),
+        ro_storage(
+            "bottom_infos",
+            "var<storage, read> bottom_infos: array<u32>",
+        ),
+        ro_storage(
+            "light_bottom_nodes",
+            "var<storage, read> light_bottom_nodes: array<LightTreeNode>",
+        ),
+        ro_storage(
+            "light_bottom_leaves",
+            "var<storage, read> light_bottom_leaves: array<u32>",
+        ),
+        ro_storage("vertices", "var<storage, read> vertices: array<u32>"),
+        ro_storage("indices", "var<storage, read> indices: array<u32>"),
+        ro_storage(
+            "tri_records",
+            "var<storage, read> tri_records: array<LightRecord>",
+        ),
+    ]
+};
+
+struct EmitterBinder {
+    payload: Option<Arc<RayEmitters>>,
+    stand_in: wgpu::Buffer,
+}
+
+impl light_samples::SamplerBinder for EmitterBinder {
+    fn optional_reads(&self) -> &[&'static str] {
+        const OPTIONAL: &[&str] = &[
+            TREES,
+            BOTTOM_INFOS,
+            BOTTOM_NODES,
+            BOTTOM_LEAVES,
+            TRI_RECORDS,
+        ];
+        OPTIONAL
+    }
+
+    fn scene_buffers(&self) -> &[&'static str] {
+        const BUFFERS: &[&str] = &[
+            helio_mesh_api::MESH_VERTICES.name(),
+            helio_mesh_api::MESH_INDICES.name(),
+        ];
+        BUFFERS
+    }
+
+    fn bind<'a>(
+        &'a mut self,
+        ctx: &'a PassContext<'_>,
+        first_binding: u32,
+    ) -> Vec<wgpu::BindGroupEntry<'a>> {
+        self.payload = ctx.scene_buffers.payload(&RAY_EMITTERS);
+        let stand_in_entries = || {
+            (0..9u32)
+                .map(|offset| wgpu::BindGroupEntry {
+                    binding: first_binding + offset,
+                    resource: self.stand_in.as_entire_binding(),
+                })
+                .collect()
+        };
+        let Some(ref emitters) = self.payload else {
+            return stand_in_entries();
+        };
+        let binding = |name: &str| {
+            ctx.registry
+                .buffer_binding(name)
+                .map(|b| b.as_entire_buffer_binding())
+        };
+        let pool = |key: helio_core::BufferKey| {
+            ctx.scene_buffers
+                .get(key)
+                .map(|h| h.buffer.as_entire_buffer_binding())
+        };
+        let (
+            Some(trees),
+            Some(infos),
+            Some(nodes),
+            Some(leaves),
+            Some(vertices),
+            Some(indices),
+            Some(tri_records),
+        ) = (
+            binding(TREES),
+            binding(BOTTOM_INFOS),
+            binding(BOTTOM_NODES),
+            binding(BOTTOM_LEAVES),
+            pool(helio_mesh_api::MESH_VERTICES.key()),
+            pool(helio_mesh_api::MESH_INDICES.key()),
+            binding(TRI_RECORDS),
+        )
+        else {
+            return stand_in_entries();
+        };
+        let bufs = [
+            emitters.instances.as_entire_buffer_binding(),
+            emitters.shapes_buffer.as_entire_buffer_binding(),
+            trees,
+            infos,
+            nodes,
+            leaves,
+            vertices,
+            indices,
+            tri_records,
+        ];
+        bufs.into_iter()
+            .enumerate()
+            .map(|(offset, resource)| wgpu::BindGroupEntry {
+                binding: first_binding + offset as u32,
+                resource: wgpu::BindingResource::Buffer(resource),
+            })
+            .collect()
+    }
+}
 
 /// Measurement only, a renderer feature setting: samples shaded by their
 /// triangle's mean emitted luminance (grey) instead of the material's
@@ -141,18 +296,37 @@ pub fn sampler() -> LightSampler {
                 Ok(())
             },
         ),
-        evaluate: Arc::new(
+        evaluation: light_samples::SamplerEvaluation {
+            prefix: "emitters",
+            source: EVAL_SNIPPET_SOURCE,
+            snippets: &EVAL_SNIPPETS,
+            bindings: &EVAL_BINDINGS,
+            make_binder: Arc::new(|env, _| {
+                Box::new(EmitterBinder {
+                    payload: None,
+                    stand_in: buffer(
+                        env.device,
+                        "Mesh emitter evaluation stand-in",
+                        256,
+                        wgpu::BufferUsages::STORAGE,
+                    ),
+                })
+            }),
+        },
+        resolve: Some(Arc::new(
             |build: &mut NodeBuild<'_, '_>, batch: &LightBatch, id: SamplerId| {
-                let mean = build.env.setting::<MeanEmission>().is_some();
+                if build.env.setting::<MeanEmission>().is_some() {
+                    return Ok(());
+                }
                 let programs = hit_programs(build);
-                let pipelines = evaluate_pipelines(build);
+                let pipelines = resolve_pipelines(build);
                 let device = build.env.device.clone();
-                build.graph.add_pass(Box::new(EmitterEvaluatePass::new(
-                    &device, pipelines, programs, *batch, id, mean,
+                build.graph.add_pass(Box::new(EmitterResolvePass::new(
+                    &device, pipelines, programs, *batch, id,
                 )));
                 Ok(())
             },
-        ),
+        )),
         pdf: Some(Arc::new(
             |build: &mut NodeBuild<'_, '_>, batch: &LightPdfBatch, id: SamplerId| {
                 if batch.stream.class != RayClass::Nearest {
@@ -161,7 +335,7 @@ pub fn sampler() -> LightSampler {
                 let Some(tracer) = stream::id_of(build.env, crate::TRACER) else {
                     return Ok(false);
                 };
-                let pipelines = evaluate_pipelines(build);
+                let pipelines = density_pipelines(build);
                 let device = build.env.device.clone();
                 build.graph.add_pass(Box::new(EmitterDensityPass::new(
                     &device, pipelines, *batch, id, tracer,
@@ -241,20 +415,20 @@ const RECORDS: Bindings = Bindings {
     reads: &[1, 3, 4, 5],
     writes: &[7, 8],
 };
-const DRAW: Bindings = Bindings {
-    entry: "emitter_draw",
-    reads: &[1, 2, 3, 4, 5, 6, 7, 8, 13, 14],
-    writes: &[15, 16, 17, 19],
+const RESOLVE_PREP: Bindings = Bindings {
+    entry: "emitter_resolve_prep",
+    reads: &[1, 2, 3, 4, 7, 8, 9, 10],
+    writes: &[11, 12, 13],
 };
-const FINISH: Bindings = Bindings {
-    entry: "emitter_finish",
-    reads: &[1, 2, 3, 4, 7, 8, 13, 14, 18, 29],
-    writes: &[15, 17, 19],
+const RESOLVE_APPLY: Bindings = Bindings {
+    entry: "emitter_resolve_apply",
+    reads: &[1, 2, 3, 4, 7, 8, 9, 14, 15],
+    writes: &[11, 13],
 };
 const DENSITY: Bindings = Bindings {
     entry: "emitter_density",
-    reads: &[1, 2, 3, 4, 5, 6, 7, 8, 20, 21, 22, 23, 24, 27, 28],
-    writes: &[25],
+    reads: &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16],
+    writes: &[14],
 };
 
 /// A kernel's layout and pipeline ([`Bindings`]; its uniform of `params`
@@ -1144,45 +1318,75 @@ impl RenderPass for EmitterRecordsPass {
     }
 }
 
-// ── Evaluation and densities ────────────────────────────────────────────────
+// ── Resolve and densities ───────────────────────────────────────────────────
 
-/// `Params` (`emitter_evaluate.wgsl`).
+/// `Params` (`emitter_resolve.wgsl`, `emitter_density.wgsl`).
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct EvaluateParams {
     info: [u32; 4],
 }
 
-/// `Drawn` (`emitter_evaluate.wgsl`).
-const DRAWN_BYTES: u64 = 24;
-
-/// The evaluation's and the densities' kernels (one set a graph).
-pub struct EvaluatePipelines {
-    draw: Kernel,
-    finish: Kernel,
-    density: Kernel,
+/// Exact textured emission resolve kernels (one set a graph).
+pub struct ResolvePipelines {
+    prep: Kernel,
+    apply: Kernel,
     unused: wgpu::Buffer,
 }
 
-struct SharedEvaluate(Option<Arc<EvaluatePipelines>>);
+struct SharedResolve(Option<Arc<ResolvePipelines>>);
 
-fn evaluate_pipelines(build: &mut NodeBuild<'_, '_>) -> Arc<EvaluatePipelines> {
+fn resolve_pipelines(build: &mut NodeBuild<'_, '_>) -> Arc<ResolvePipelines> {
     let device = build.env.device.clone();
     build
         .env
-        .shared(|| SharedEvaluate(None))
+        .shared(|| SharedResolve(None))
         .0
         .get_or_insert_with(|| {
             let module = helio_core::shader::module_with(
                 &device,
-                "Mesh emitter evaluation",
-                EVALUATE_SHADER,
-                &EVALUATE_SNIPPETS,
+                "Mesh emitter resolve",
+                RESOLVE_SHADER,
+                &RESOLVE_SNIPPETS,
             );
             let p = std::mem::size_of::<EvaluateParams>() as u64;
-            Arc::new(EvaluatePipelines {
-                draw: Kernel::new(&device, &module, &DRAW, p),
-                finish: Kernel::new(&device, &module, &FINISH, p),
+            Arc::new(ResolvePipelines {
+                prep: Kernel::new(&device, &module, &RESOLVE_PREP, p),
+                apply: Kernel::new(&device, &module, &RESOLVE_APPLY, p),
+                unused: buffer(
+                    &device,
+                    "Mesh emitter unused",
+                    64,
+                    wgpu::BufferUsages::STORAGE,
+                ),
+            })
+        })
+        .clone()
+}
+
+/// Density kernel (one set a graph).
+pub struct DensityPipelines {
+    density: Kernel,
+    unused: wgpu::Buffer,
+}
+
+struct SharedDensity(Option<Arc<DensityPipelines>>);
+
+fn density_pipelines(build: &mut NodeBuild<'_, '_>) -> Arc<DensityPipelines> {
+    let device = build.env.device.clone();
+    build
+        .env
+        .shared(|| SharedDensity(None))
+        .0
+        .get_or_insert_with(|| {
+            let module = helio_core::shader::module_with(
+                &device,
+                "Mesh emitter density",
+                DENSITY_SHADER,
+                &DENSITY_SNIPPETS,
+            );
+            let p = std::mem::size_of::<EvaluateParams>() as u64;
+            Arc::new(DensityPipelines {
                 density: Kernel::new(&device, &module, &DENSITY, p),
                 unused: buffer(
                     &device,
@@ -1234,44 +1438,42 @@ impl Common {
             6 => &self.leaves,
             7 => &self.vertices,
             8 => &self.indices,
-            29 => &self.tri_records,
             _ => return None,
         })
     }
 }
 
-/// One batch's evaluation of the tree's choices of emitters (module docs):
-/// the draw, the point's surface by the hit programs, the sample.
-pub struct EmitterEvaluatePass {
+/// Resolves exact textured emission on rows of a [`LightBatch`] that sample
+/// emitting meshes (`LightSampler::resolve`): replaces mean triangle
+/// luminance from `emitters_draw` / `emitters_at` with the material emission
+/// shaded by `MeshHitSurfaces`.
+pub struct EmitterResolvePass {
     batch: LightBatch,
-    pipelines: Arc<EvaluatePipelines>,
+    pipelines: Arc<ResolvePipelines>,
     params: wgpu::Buffer,
     sampler: SamplerId,
-    mean: bool,
     surfaces: MeshHitSurfaces,
     rays: wgpu::Buffer,
     hits: wgpu::Buffer,
     resolved: wgpu::Buffer,
-    drawn: wgpu::Buffer,
     cache: helio_core::gpu_cache::GpuCache,
     reads: &'static [&'static str],
     writes: &'static [&'static str],
 }
 
-impl EmitterEvaluatePass {
+impl EmitterResolvePass {
     fn new(
         device: &wgpu::Device,
-        pipelines: Arc<EvaluatePipelines>,
+        pipelines: Arc<ResolvePipelines>,
         programs: Arc<HitPrograms>,
         batch: LightBatch,
         sampler: SamplerId,
-        mean: bool,
     ) -> Self {
         let rows = u64::from(batch.capacity.max(1));
         Self {
             params: buffer(
                 device,
-                "Mesh emitter evaluation params",
+                "Mesh emitter resolve params",
                 std::mem::size_of::<EvaluateParams>() as u64,
                 wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             ),
@@ -1294,15 +1496,12 @@ impl EmitterEvaluatePass {
                 rows * SceneSurface::BYTES,
                 STORAGE,
             ),
-            drawn: buffer(device, "Mesh emitter drawn", rows * DRAWN_BYTES, STORAGE),
             cache: helio_core::gpu_cache::GpuCache::new(),
             reads: helio_frame_api::static_names(&[
                 batch.header,
                 batch.queries,
                 batch.samples,
                 TREES,
-                BOTTOM_NODES,
-                BOTTOM_LEAVES,
                 BOTTOM_INFOS,
                 TRI_RECORDS,
                 RESOLVE_ROWS,
@@ -1313,14 +1512,13 @@ impl EmitterEvaluatePass {
             batch,
             pipelines,
             sampler,
-            mean,
         }
     }
 }
 
-impl RenderPass for EmitterEvaluatePass {
+impl RenderPass for EmitterResolvePass {
     fn name(&self) -> &'static str {
-        "MeshEmitterEvaluate"
+        "MeshEmitterResolve"
     }
 
     fn reads(&self) -> &'static [&'static str] {
@@ -1346,7 +1544,7 @@ impl RenderPass for EmitterEvaluatePass {
 
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
         let params = EvaluateParams {
-            info: [self.sampler.0, 0, u32::from(self.mean), 0],
+            info: [self.sampler.0, 0, 0, 0],
         };
         helio_core::upload::write_buffer(ctx.queue, &self.params, 0, bytemuck::bytes_of(&params));
         self.surfaces.write_frame(ctx.frame_num, |buffer, bytes| {
@@ -1379,23 +1577,23 @@ impl RenderPass for EmitterEvaluatePass {
         let unused = &self.pipelines.unused;
         let by = |b: u32| -> &wgpu::Buffer {
             common.by(b).unwrap_or(match b {
-                13 => &header,
-                14 => &queries,
-                15 => &samples,
-                16 => &self.rays,
-                17 => &self.hits,
-                18 => &self.resolved,
-                19 => &self.drawn,
+                9 => &header,
+                10 => &queries,
+                11 => &samples,
+                12 => &self.rays,
+                13 => &self.hits,
+                14 => &self.resolved,
+                15 => &common.tri_records,
                 _ => unused,
             })
         };
-        let draw = self
+        let prep = self
             .pipelines
-            .draw
+            .prep
             .group(&self.cache, &device, &self.params, by);
-        let finish = self
+        let apply = self
             .pipelines
-            .finish
+            .apply
             .group(&self.cache, &device, &self.params, by);
         let materials_rows = ctx
             .scene_buffers
@@ -1407,11 +1605,11 @@ impl RenderPass for EmitterEvaluatePass {
         let mut cmds = ctx.graphics_cmds();
         {
             let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("Mesh emitter draw"),
+                label: Some("Mesh emitter resolve prep"),
                 timestamp_writes: None,
             });
-            pass.set_bind_group(0, Some(&draw), &[]);
-            pass.set_pipeline(&self.pipelines.draw.pipeline);
+            pass.set_bind_group(0, Some(&prep), &[]);
+            pass.set_pipeline(&self.pipelines.prep.pipeline);
             pass.dispatch_workgroups_indirect(&header, 0);
         }
         self.surfaces.record(
@@ -1434,11 +1632,11 @@ impl RenderPass for EmitterEvaluatePass {
             materials_rows.as_ref().zip(textures),
         );
         let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("Mesh emitter samples"),
+            label: Some("Mesh emitter resolve apply"),
             timestamp_writes: None,
         });
-        pass.set_bind_group(0, Some(&finish), &[]);
-        pass.set_pipeline(&self.pipelines.finish.pipeline);
+        pass.set_bind_group(0, Some(&apply), &[]);
+        pass.set_pipeline(&self.pipelines.apply.pipeline);
         pass.dispatch_workgroups_indirect(&header, 0);
         Ok(())
     }
@@ -1447,7 +1645,7 @@ impl RenderPass for EmitterEvaluatePass {
 /// One density batch's answers for the hits on emitters (module docs).
 pub struct EmitterDensityPass {
     batch: LightPdfBatch,
-    pipelines: Arc<EvaluatePipelines>,
+    pipelines: Arc<DensityPipelines>,
     params: wgpu::Buffer,
     sampler: SamplerId,
     tracer: TracerId,
@@ -1459,7 +1657,7 @@ pub struct EmitterDensityPass {
 impl EmitterDensityPass {
     fn new(
         device: &wgpu::Device,
-        pipelines: Arc<EvaluatePipelines>,
+        pipelines: Arc<DensityPipelines>,
         batch: LightPdfBatch,
         sampler: SamplerId,
         tracer: TracerId,
@@ -1563,14 +1761,14 @@ impl RenderPass for EmitterDensityPass {
         let unused = &self.pipelines.unused;
         let by = |b: u32| -> &wgpu::Buffer {
             common.by(b).unwrap_or(match b {
-                20 => &nodes,
-                21 => &leaves,
-                22 => &info,
-                23 => &header,
-                24 => &queries,
-                25 => &densities,
-                27 => &hits,
-                28 => &rows,
+                9 => &nodes,
+                10 => &leaves,
+                11 => &info,
+                12 => &header,
+                13 => &queries,
+                14 => &densities,
+                15 => &hits,
+                16 => &rows,
                 _ => unused,
             })
         };
@@ -1608,10 +1806,11 @@ mod tests {
                 &[ROWS, BAKE_ROWS, BAKE_POWER, RECORDS][..],
             ),
             (
-                EVALUATE_SHADER,
-                &EVALUATE_SNIPPETS[..],
-                &[DRAW, FINISH, DENSITY][..],
+                RESOLVE_SHADER,
+                &RESOLVE_SNIPPETS[..],
+                &[RESOLVE_PREP, RESOLVE_APPLY][..],
             ),
+            (DENSITY_SHADER, &DENSITY_SNIPPETS[..], &[DENSITY][..]),
         ] {
             let text = helio_core::shader::resolve_with(source, snippets);
             for kernel in kernels {
@@ -1669,9 +1868,31 @@ mod tests {
             });
             assert!(text.contains(&format!("const INFO_WORDS: u32 = {INFO_WORDS}u;")));
         }
+
+        // Also validate emitter_eval_snippet composed via frame_light_evaluate.
+        let s = sampler();
+        let consumer = "\
+            //!use frame_light_evaluate\n\
+            @group(0) @binding(0) var<storage, read_write> out_buf: array<LightSample>;\n\
+            @compute @workgroup_size(1)\n\
+            fn main() {\n\
+                let q = LightQuery(vec3<f32>(0.0), 0.0, 0u, 0u, 0u, 0u);\n\
+                let d = light_evaluate_draw(q, 1u);\n\
+                let a = light_evaluate_at(q, 1u, 0u);\n\
+                let pdf = light_evaluate_density(q, 1u, 0u);\n\
+                out_buf[0] = LightSample(d.radiance + a.radiance, pdf, 0u, 0.0, d.point, 0u);\n\
+            }\n";
+        let resolved = light_samples::resolve_evaluation_for_test(
+            1,
+            &[(SamplerId(1), s.name, &s.evaluation)],
+            consumer,
+            &[],
+        );
+        helio_core::shader::reflection::reflect_entry(&resolved, "main")
+            .unwrap_or_else(|e| panic!("{e}"));
+
         assert!(RECORDS_SHADER.contains(&format!("const BAKE_POINTS: u32 = {BAKE_POINTS}u;")));
-        assert!(EVALUATE_SHADER.contains(&format!("const RESOLVE_TRACER: u32 = {}u;", RESOLVE.0)));
-        assert_eq!(DRAWN_BYTES, 24);
+        assert!(RESOLVE_SHADER.contains(&format!("const RESOLVE_TRACER: u32 = {}u;", RESOLVE.0)));
         const { assert!(LightTreeInfo::BYTES <= BOTTOM_INFO_STRIDE) };
     }
 

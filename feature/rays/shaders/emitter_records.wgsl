@@ -6,6 +6,7 @@
 //!use frame_light_records
 //!use frame_light_bottom
 //!use mesh_ray_rows
+//!use mesh_vertex_decode
 //!use mesh_ray_surface
 // The emissive meshes' records (`helio_pass_mesh_rays::emitters`): what the
 // meshes publish to the frame's light tree.

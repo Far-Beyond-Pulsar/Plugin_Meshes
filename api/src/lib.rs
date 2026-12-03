@@ -64,9 +64,17 @@ pub use rows::{
 pub const RAY_ROWS_SNIPPET: helio_core::shader::ShaderSnippet =
     helio_core::wgsl_snippet!("//!use mesh_ray_rows", "shaders/ray_rows.wgsl");
 
+/// Mesh packed-vertex decode (`//!use mesh_vertex_decode`): `MESH_VERTEX_WORDS`,
+/// `mesh_vertex_position`, `mesh_vertex_uv`, `mesh_vertex_normal`,
+/// `mesh_vertex_tangent`, `mesh_vertex_bitangent_sign` over
+/// `vertices: array<u32>` (`MESH_VERTICES`).
+pub const MESH_VERTEX_DECODE_SNIPPET: helio_core::shader::ShaderSnippet =
+    helio_core::wgsl_snippet!("//!use mesh_vertex_decode", "shaders/vertex_decode.wgsl");
+
 /// The meshes' surfaces as rays see them, for a tracer's WGSL
-/// (`//!use mesh_ray_surface`, with [`RAY_ROWS_SNIPPET`] and the frame's ray
-/// stream snippet): the mesh pools' vertex decode, the proxy pool's,
+/// (`//!use mesh_ray_surface`, with [`RAY_ROWS_SNIPPET`],
+/// [`MESH_VERTEX_DECODE_SNIPPET`] and the frame's ray
+/// stream snippet): the proxy pool's vertex decode,
 /// `ray_triangle`, which fetches a hit's triangle by instance and primitive,
 /// its outside (`ray_triangle_outside`, `mesh_ray_outside`), tangent frame
 /// (`ray_triangle_tangent`) and the normals a hit is oriented by
