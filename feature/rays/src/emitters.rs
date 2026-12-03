@@ -16,7 +16,8 @@
 //!   frame's tree builds the tree over them (`BottomBuild`: one builder for
 //!   every tree of the frame). Baked again only when the shape changes
 //!   (another material, new positions), a budget of triangles a frame.
-//! - **Evaluation** ([`EmitterEvaluatePass`]): for a query whose chosen
+//! - **Evaluation** (`EmitterBinder` via `//!use frame_light_evaluate`, plus
+//!   [`EmitterResolvePass`]): for a query whose chosen
 //!   record is an instance, the bottom tree's descent picks a triangle
 //!   (`light_bottom_choose`), a point on it uniform by area, and the point's
 //!   **exact** emission is resolved by the meshes' hit programs as a hit of
