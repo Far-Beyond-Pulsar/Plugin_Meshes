@@ -190,7 +190,12 @@ fn mesh_rays_nearest(@builtin(global_invocation_id) id: vec3<u32>) {
 // sheet it crosses (its candidates; traversal order does not matter for a
 // product). A ray tested by space passes rows of another space, and its
 // forced opaque triangles (no transmission) stop it.
-fn transmittance(ray: SceneRay, seed: u32, cull: vec2<u32>) -> vec3<f32> {
+struct Transmittance {
+    through: vec3<f32>,
+    t: f32,
+}
+
+fn transmittance(ray: SceneRay, seed: u32, cull: vec2<u32>) -> Transmittance {
     let by_space = cull.y != 0u;
     var q: ray_query;
     rayQueryInitialize(&q, acc_struct, RayDesc(FIRST_HIT | select(0u, FORCE_NON_OPAQUE, by_space), cull.x, 0.0, ray.t_max, ray.origin, ray.dir));
@@ -204,16 +209,19 @@ fn transmittance(ray: SceneRay, seed: u32, cull: vec2<u32>) -> vec3<f32> {
             cut_outs++;
             if cut_outs <= MAX_CUT_OUTS && !cut_out_surface(sheet, ray.dir, scene_ray_footprint(ray, sheet.t), seed) { continue; }
             rayQueryTerminate(&q);
-            return vec3<f32>(0.0);
+            return Transmittance(vec3<f32>(0.0), sheet.t);
         }
         through *= select(vec3<f32>(0.0), instances[row].transmission.rgb, row < arrayLength(&instances));
         if all(through <= vec3<f32>(0.0)) {
             rayQueryTerminate(&q);
-            return vec3<f32>(0.0);
+            return Transmittance(vec3<f32>(0.0), sheet.t);
         }
     }
-    if rayQueryGetCommittedIntersection(&q).kind != RAY_QUERY_INTERSECTION_NONE { return vec3<f32>(0.0); }
-    return through;
+    let committed = rayQueryGetCommittedIntersection(&q);
+    if committed.kind != RAY_QUERY_INTERSECTION_NONE {
+        return Transmittance(vec3<f32>(0.0), committed.t);
+    }
+    return Transmittance(through, ray.t_max);
 }
 
 @compute @workgroup_size(RAY_STREAM_GROUP)
@@ -227,8 +235,8 @@ fn mesh_rays_occlusion(@builtin(global_invocation_id) id: vec3<u32>) {
     if held.t > 0.0 { return; }
     let cull = ray_cull(ray);
     if cull.x == 0u { return; }
-    let through = transmittance(ray, ray_seed(row), cull);
+    let res = transmittance(ray, ray_seed(row), cull);
     // Nothing of the meshes on the way: the row stays as it is.
-    if all(through >= vec3<f32>(1.0)) { return; }
-    hits[row] = scene_occlusion(held, through);
+    if all(res.through >= vec3<f32>(1.0)) { return; }
+    hits[row] = scene_occlusion_at(held, res.through, res.t);
 }
