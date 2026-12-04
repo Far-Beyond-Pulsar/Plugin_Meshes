@@ -79,6 +79,12 @@ path = "indoor_server_room.rs"
 name = "outdoor_city"
 path = "outdoor_city.rs"
 
+# Scenes lit only by emissive panels (a tunnel, a closed room): the meshes'
+# render regression cases (`regression/cases.toml`).
+[[bin]]
+name = "emissive_scenes"
+path = "emissive_scenes.rs"
+
 [[bin]]
 name = "outdoor_volcano"
 path = "outdoor_volcano.rs"
@@ -202,6 +208,8 @@ helio = { workspace = true }
 helio-bake = { workspace = true }
 helio-bake-host = { workspace = true }
 helio-core = { workspace = true }
+helio-capture = { workspace = true }
+helio-pass-reference = { workspace = true }
 helio-vg-build = { workspace = true }
 helio-vg-format = { workspace = true }
 helio-vg-stream = { workspace = true }

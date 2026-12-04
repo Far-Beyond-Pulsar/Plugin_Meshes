@@ -285,6 +285,12 @@ impl RenderHostPart for MeshesHostPart {
                     .set_scene_payload(&helio_frame_api::rays::SCENE_RAYS, Arc::new(scene_rays));
                 renderer.set_scene_payload(&helio_mesh_api::RAY_PROGRAMS, rays.programs());
             }
+            match rays.emitters() {
+                Some(emitters) => {
+                    renderer.set_scene_payload(&helio_mesh_api::RAY_EMITTERS, emitters)
+                }
+                None => renderer.clear_scene_payload(&helio_mesh_api::RAY_EMITTERS),
+            }
         }
     }
 

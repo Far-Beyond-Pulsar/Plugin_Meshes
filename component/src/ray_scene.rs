@@ -81,6 +81,15 @@
 //! a hit is shaded by its material in full (the meshes' tracer's surface
 //! passes), graphs included.
 //!
+//! - **Emitters** (`helio_mesh_api::RAY_EMITTERS`): every traced section of
+//!   a rigid mesh whose material may emit (`RAY_INSTANCE_EMITS`) holds a
+//!   stable emitter slot (an `EmitterTable`), culled or not, with its
+//!   transform and its shape (the section's triangles, its material, the
+//!   material's revision); its rows name the slot
+//!   (`RayInstance::emitter`), so the meshes' light sampler keeps one record
+//!   a section instance whatever the TLAS's layout. Skinned and deforming
+//!   meshes are not emitters (their triangles move in the object).
+//!
 //! How others do it: Unreal's ray-tracing scene keeps one instance per
 //! primitive with a BLAS per mesh LOD whose segments are its sections (hit
 //! groups per segment), updated from primitive changes, BLAS builds
@@ -94,8 +103,9 @@ use glam::{DMat4, DVec3};
 use helio_core::{BlasGeometry, BlasManager, BlasSegment, TlasInstanceInput, TlasManager};
 use helio_mats::instance::{MaterialInstanceComponent, row_of};
 use helio_mesh_api::{
-    RAY_INSTANCE_EMITS, RAY_INSTANCE_MASKED, RAY_INSTANCE_SKINNED, RAY_INSTANCE_TWO_SIDED,
-    RAY_SPACE_GROUP, RAY_SPACE_SLOTS, RayInstance, RayProgram, RayPrograms, RayTransform,
+    EmitterShapeKey, EmitterTable, RAY_INSTANCE_EMITS, RAY_INSTANCE_MASKED, RAY_INSTANCE_SKINNED,
+    RAY_INSTANCE_TWO_SIDED, RAY_SPACE_GROUP, RAY_SPACE_SLOTS, RayEmitterShape, RayEmitters,
+    RayInstance, RayProgram, RayPrograms, RayTransform,
 };
 use helio_pass_mesh_rays::RayTracingSettings;
 use pulsar_scene_model::attachments::ComponentOwner;
@@ -155,9 +165,7 @@ enum Source {
     },
     /// A skinned instance's vertices in the skin cache (by its entity), its
     /// indices in the mesh pool from `first_index`.
-    Skinned {
-        first_index: u32,
-    },
+    Skinned { first_index: u32 },
 }
 
 struct Blas {
@@ -210,10 +218,7 @@ enum Skip {
 
 impl Skip {
     fn retried(self) -> bool {
-        matches!(
-            self,
-            Self::Unloaded | Self::Unmirrored | Self::NoMaterials
-        )
+        matches!(self, Self::Unloaded | Self::Unmirrored | Self::NoMaterials)
     }
 
     fn label(self) -> &'static str {
@@ -361,6 +366,13 @@ pub struct WorldRayScene {
     eye: DVec3,
     tested_at: Option<DVec3>,
     culled: usize,
+    /// The emitting sections' stable slots and shapes, and this frame's
+    /// payload of them (`None`: no emitter).
+    emitters: EmitterTable,
+    emitters_payload: Option<Arc<RayEmitters>>,
+    /// Each material instance's revision: bumped on every change of it, so
+    /// an emitting shape of a changed material is a new shape (baked again).
+    material_revisions: HashMap<Entity, u64>,
 }
 
 impl WorldRayScene {
@@ -409,6 +421,9 @@ impl WorldRayScene {
             eye: DVec3::ZERO,
             tested_at: None,
             culled: 0,
+            emitters: EmitterTable::default(),
+            emitters_payload: None,
+            material_revisions: HashMap::new(),
         })
     }
 
@@ -492,6 +507,16 @@ impl WorldRayScene {
                 }
             }
             self.all_moved = true;
+            // Every emitter, culled ones too, in the new frame.
+            for (entity, entry) in &self.entries {
+                if let Ok(traced) = &entry.state {
+                    let owner = entity_bits(*entity);
+                    let transform = tlas_transform(traced.world, origin);
+                    for section in 0..traced.rows.len() as u32 {
+                        self.emitters.set_transform(owner, section, transform);
+                    }
+                }
+            }
         }
         self.build_blases(store, encoder);
         self.refit_skinned(store, skins, encoder);
@@ -500,6 +525,7 @@ impl WorldRayScene {
             self.write_rows();
         }
         self.write_transforms();
+        self.emitters_payload = self.emitters.upload(&self.device, &self.queue);
         match self
             .tlas
             .build_masked(encoder, &self.instances, &self.blas, &self.masks)
@@ -554,6 +580,12 @@ impl WorldRayScene {
     /// publish with [`Self::scene_rays`].
     pub fn programs(&self) -> Arc<RayPrograms> {
         self.programs.clone()
+    }
+
+    /// The emitting sections (`helio_mesh_api::RAY_EMITTERS`), to publish
+    /// with [`Self::scene_rays`] (`None`: no emitter, publish none).
+    pub fn emitters(&self) -> Option<Arc<RayEmitters>> {
+        self.emitters_payload.clone()
     }
 
     /// The frame's ray-traced scene, after [`Self::prepare`].
@@ -651,6 +683,7 @@ impl WorldRayScene {
                         let changed: HashSet<_> = materials.into_iter().collect();
                         for entity in &changed {
                             self.surfaces.remove(entity);
+                            *self.material_revisions.entry(*entity).or_default() += 1;
                         }
                         for (mesh, entry) in &self.entries {
                             if let Ok(traced) = &entry.state {
@@ -716,6 +749,7 @@ impl WorldRayScene {
             self.forget(entity, old);
         }
         let Some(mut entry) = entry else {
+            self.emitters.remove_owner(entity_bits(entity));
             return;
         };
         if let Ok(traced) = &mut entry.state {
@@ -799,7 +833,60 @@ impl WorldRayScene {
                 }
             }
         }
+        self.set_emitters(entity, &entry);
         self.entries.insert(entity, entry);
+    }
+
+    /// The emitting sections of mesh `entity` as `entry` traces it: a slot
+    /// each (kept from before where the section emitted already), none for
+    /// a skinned or deforming mesh or one not traced.
+    fn set_emitters(&mut self, entity: Entity, entry: &Entry) {
+        let owner = entity_bits(entity);
+        let Ok(traced) = &entry.state else {
+            self.emitters.remove_owner(owner);
+            return;
+        };
+        let BlasKey::Mesh { geometry, sections } = &traced.key else {
+            self.emitters.remove_owner(owner);
+            return;
+        };
+        let transform = tlas_transform(traced.world, self.origin);
+        let mut emitting = Vec::new();
+        for (index, (row, (first, count, _))) in traced.rows.iter().zip(sections).enumerate() {
+            if row.flags & RAY_INSTANCE_EMITS == 0 || *count < 3 {
+                continue;
+            }
+            let material = traced.materials[index];
+            let key = EmitterShapeKey {
+                geometry: *geometry,
+                first_index: *first,
+                index_count: *count,
+                material: entity_bits(material),
+                revision: self.material_revisions.get(&material).copied().unwrap_or(0),
+            };
+            let shape = RayEmitterShape {
+                first_index: row.first_index,
+                base_vertex: row.base_vertex,
+                flags: row.flags,
+                material: row.material,
+                program: row.program,
+                triangles: count / 3,
+                serial: 0,
+                _pad: 0,
+            };
+            let two_sided = row.flags & RAY_INSTANCE_TWO_SIDED != 0;
+            self.emitters.set(
+                owner,
+                index as u32,
+                key,
+                shape,
+                transform,
+                traced.space,
+                two_sided,
+            );
+            emitting.push(index as u32);
+        }
+        self.emitters.keep_sections(owner, &emitting);
     }
 
     /// Drop what `entity` traced.
@@ -997,7 +1084,8 @@ impl WorldRayScene {
                     instance: 0,
                     skinned_vertex: skin.cache_vertex,
                     program: surface.program,
-                    _pad: [0; 2],
+                    emitter: 0,
+                    _pad: 0,
                 })
                 .collect(),
             materials: vec![material; sections.len()],
@@ -1087,7 +1175,8 @@ impl WorldRayScene {
                 instance: 0,
                 skinned_vertex: 0,
                 program: surface.program,
-                _pad: [0; 2],
+                emitter: 0,
+                _pad: 0,
             };
         let movable = movability.can_move();
         let traced_sections = sections
@@ -1191,6 +1280,12 @@ impl WorldRayScene {
         if let Some(slot) = traced.slot {
             self.instances[slot].transform = tlas_transform(matrix, self.origin);
             self.moved_slots.push(slot);
+        }
+        // Its emitters move with it, culled or not.
+        let owner = entity_bits(entity);
+        let transform = tlas_transform(matrix, self.origin);
+        for section in 0..traced.rows.len() as u32 {
+            self.emitters.set_transform(owner, section, transform);
         }
         self.cull(entity);
     }
@@ -1452,10 +1547,18 @@ impl WorldRayScene {
                 groups[traced.space as usize % RAY_SPACE_SLOTS] & RAY_SPACE_GROUP,
                 traced.movable,
             );
-            self.rows.extend(traced.rows.iter().map(|row| RayInstance {
-                instance: slot as u32,
-                ..*row
-            }));
+            let owner = entity_bits(*entity);
+            let emitters = &self.emitters;
+            self.rows
+                .extend(traced.rows.iter().enumerate().map(|(section, row)| {
+                    RayInstance {
+                        instance: slot as u32,
+                        emitter: emitters
+                            .slot(owner, section as u32)
+                            .map_or(0, |emitter| emitter + 1),
+                        ..*row
+                    }
+                }));
         }
         if groups != self.space_groups || self.space_groups_buffer.is_none() {
             self.space_groups = groups;
@@ -1587,6 +1690,9 @@ impl WorldRayScene {
         }
         if changed.is_empty() {
             return;
+        }
+        for entity in &changed {
+            *self.material_revisions.entry(*entity).or_default() += 1;
         }
         for (mesh, entry) in &self.entries {
             let users = match &entry.state {

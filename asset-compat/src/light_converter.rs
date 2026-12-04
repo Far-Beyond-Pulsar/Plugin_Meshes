@@ -1,7 +1,6 @@
 //! Light conversion from SolidRS to Helio GPU light data.
 
-use helio_light_api::GpuLight;
-use helio_light_api::LightType;
+use helio_light_api::{GpuLight, LightShape, LightType};
 use solid_rs::scene::{AreaLight, DirectionalLight, Light, PointLight, SpotLight};
 
 /// Convert a SolidRS light to Helio's GPU light format.
@@ -10,13 +9,7 @@ pub fn convert_light(light: &Light) -> Option<GpuLight> {
         Light::Directional(dir_light) => Some(convert_directional(dir_light)),
         Light::Point(point_light) => Some(convert_point(point_light)),
         Light::Spot(spot_light) => Some(convert_spot(spot_light)),
-        Light::Area(area_light) => {
-            log::warn!(
-                "Area light '{}' not supported in Helio yet - converting to point light",
-                area_light.base.name
-            );
-            Some(convert_area_as_point(area_light))
-        }
+        Light::Area(area_light) => Some(convert_area(area_light)),
     }
 }
 
@@ -79,7 +72,9 @@ fn convert_spot(light: &SpotLight) -> GpuLight {
     }
 }
 
-fn convert_area_as_point(light: &AreaLight) -> GpuLight {
+/// A rectangular area light: a one-sided rect light facing -Z, its width
+/// along X, its intensity the axial intensity as the other kinds'.
+fn convert_area(light: &AreaLight) -> GpuLight {
     let range = (light.width.max(light.height) * 5.0).max(10.0);
     GpuLight {
         position_range: [0.0, 0.0, 0.0, range],
@@ -91,9 +86,16 @@ fn convert_area_as_point(light: &AreaLight) -> GpuLight {
             light.base.intensity,
         ],
         shadow_index: u32::MAX,
-        light_type: LightType::Point as u32,
+        light_type: LightType::Area as u32,
         inner_angle: 0.0,
         _pad: 0,
+        shape: [
+            LightShape::Rect as u32 as f32,
+            0.0,
+            light.width.max(0.0),
+            light.height.max(0.0),
+        ],
+        tangent: [1.0, 0.0, 0.0, 0.0],
         ..Default::default()
     }
 }
@@ -118,6 +120,23 @@ mod tests {
         let scene_light = convert_directional(&light);
         assert_eq!(scene_light.color_intensity, [1.0, 0.9, 0.8, 5.0]);
         assert_eq!(scene_light.light_type, LightType::Directional as u32);
+    }
+
+    #[test]
+    fn an_area_light_is_a_rect_light() {
+        let light = AreaLight {
+            base: LightBase {
+                name: "Panel".to_string(),
+                color: Vec3::ONE,
+                intensity: 50.0,
+            },
+            width: 2.0,
+            height: 0.5,
+            extensions: Default::default(),
+        };
+        let row = convert_area(&light);
+        assert_eq!(row.light_type, LightType::Area as u32);
+        assert_eq!(row.shape, [LightShape::Rect as u32 as f32, 0.0, 2.0, 0.5]);
     }
 
     #[test]

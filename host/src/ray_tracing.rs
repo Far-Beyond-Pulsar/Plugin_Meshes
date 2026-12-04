@@ -29,6 +29,13 @@
 //! preparation adds the acceleration structures' stats to the renderer's
 //! frame stats once a host hands them over ([`SceneDbRayTracing::set_stats`]).
 //!
+//! Emitters (`helio_mesh_api::RAY_EMITTERS`): every opaque object whose
+//! material may emit (`helio_mats::FLAG_EMITS`) and whose mesh is classic
+//! holds a stable emitter slot (an `EmitterTable`), culled or not, its rows
+//! naming it (`RayInstance::emitter`); its shape is keyed by its mesh, its
+//! draw range, its material's emission and, for a mesh that may deform, its
+//! positions' hash (new positions: a new shape, baked again).
+//!
 //! Why this is a projection of its own: it reads the standalone hosts' scene
 //! model (`StaticObjectComponent` rows a host authors with their mesh and
 //! material slots), where the engine's world (`meshes_component::ray_scene`)
@@ -44,7 +51,8 @@ use helio_core::{
 };
 use helio_mats::host_rows::MaterialComponent;
 use helio_mesh_api::{
-    RayInstance, RayProgram, RayPrograms, RAY_INSTANCE_MASKED, RAY_INSTANCE_PROXY,
+    EmitterShapeKey, EmitterTable, RayEmitterShape, RayEmitters, RayInstance, RayProgram,
+    RayPrograms, RAY_INSTANCE_EMITS, RAY_INSTANCE_MASKED, RAY_INSTANCE_PROXY,
     RAY_INSTANCE_TWO_SIDED,
 };
 use pulsar_scenedb::{
@@ -126,6 +134,100 @@ fn casts_shadow(object: &StaticObjectComponent) -> bool {
     object.flags & helio_mesh_api::INSTANCE_FLAG_CASTS_SHADOW != 0
 }
 
+/// An entity as a key's bits (index and generation).
+fn entity_bits(entity: Entity) -> u64 {
+    (u64::from(entity.generation()) << 32) | u64::from(entity.index())
+}
+
+fn content_hash(bytes: &[u8]) -> u64 {
+    let mut hash = twox_hash::XxHash3_64::default();
+    hash.write(bytes);
+    hash.finish()
+}
+
+/// What `object` emits from, if it is an emitter: an opaque object (no
+/// cut-out, no glass) of a classic mesh whose material may emit. Its shape's
+/// key and row and whether both faces emit; `positions` caches each mesh's
+/// positions' hash (a mesh that may deform: new positions are a new shape).
+#[allow(clippy::too_many_arguments)]
+fn emitter_shape(
+    world: &World,
+    store: &pulsar_scenedb::gpu::SceneGpuStore,
+    object: &StaticObjectComponent,
+    materials: &HashMap<u32, (Entity, &MaterialComponent)>,
+    meshes: &HashMap<u32, (Entity, &MeshComponent)>,
+    virtual_geometry: bool,
+    programs: &mut RayPrograms,
+    positions: &mut HashMap<u64, u64>,
+) -> Option<(EmitterShapeKey, RayEmitterShape, bool)> {
+    let (material_entity, material) = materials.get(&object.material_slot)?;
+    if material.flags & helio_mats::FLAG_EMITS == 0
+        || material.flags & (helio_mats::FLAG_ALPHA_TEST | helio_mats::FLAG_ALPHA_BLEND) != 0
+        || world.get::<RayTransmission>(*material_entity).is_some()
+    {
+        return None;
+    }
+    let (mesh_entity, mesh) = meshes.get(&object.mesh_slot)?;
+    if virtual_geometry && world.get::<VirtualGeometryMesh>(*mesh_entity).is_some() {
+        return None;
+    }
+    let vertices = MeshComponent::vertices_gpu_handle(store, mesh_entity.index())?;
+    let indices = MeshComponent::indices_gpu_handle(store, mesh_entity.index())?;
+    if object.index_count < 3
+        || object.index_count != indices.count
+        || object.first_index != indices.offset
+        || object.vertex_offset != vertices.offset as i32
+    {
+        return None;
+    }
+    let identity = entity_bits(*mesh_entity);
+    let deforms = world
+        .get::<Movability>(*mesh_entity)
+        .is_none_or(|movability| movability.can_deform());
+    let revision = if deforms {
+        *positions
+            .entry(identity)
+            .or_insert_with(|| content_hash(bytemuck::cast_slice(&mesh.vertices)))
+    } else {
+        0
+    };
+    // The material's emission inputs: a change is a new shape.
+    let emission = content_hash(bytemuck::cast_slice(&[
+        material.emissive[0].to_bits(),
+        material.emissive[1].to_bits(),
+        material.emissive[2].to_bits(),
+        material.emissive[3].to_bits(),
+        material.tex_emissive,
+        material.flags,
+        material.material_class,
+        (object.row().graph_hash() >> 32) as u32,
+        object.row().graph_hash() as u32,
+    ]));
+    let program = programs.index(RayProgram {
+        template: object.material_class,
+        graph_hash: object.row().graph_hash(),
+    });
+    let two_sided = material.flags & helio_mats::FLAG_DOUBLE_SIDED != 0;
+    let key = EmitterShapeKey {
+        geometry: (u128::from(identity) << 64) | u128::from(revision),
+        first_index: object.first_index,
+        index_count: object.index_count,
+        material: entity_bits(*material_entity),
+        revision: emission,
+    };
+    let shape = RayEmitterShape {
+        first_index: indices.offset,
+        base_vertex: vertices.offset,
+        flags: RAY_INSTANCE_EMITS | if two_sided { RAY_INSTANCE_TWO_SIDED } else { 0 },
+        material: object.material_slot,
+        program,
+        triangles: object.index_count / 3,
+        serial: 0,
+        _pad: 0,
+    };
+    Some((key, shape, two_sided))
+}
+
 /// Row-major 3x4 TLAS transform of an object's column-major world matrix.
 fn tlas_transform(object: &StaticObjectComponent) -> [f32; 12] {
     let m = object.row().transform().to_cols_array();
@@ -183,6 +285,10 @@ pub struct SceneDbRayTracing {
     culling: helio_pass_mesh_rays::RayTracingSettings,
     culled: HashMap<Entity, CasterKey>,
     stats: Option<helio_core::FrameStats>,
+    /// The emitting objects' stable slots and shapes, and this frame's
+    /// payload of them (`None`: no emitter).
+    emitters: EmitterTable,
+    emitters_payload: Option<Arc<RayEmitters>>,
 }
 
 /// How far past the culling thresholds a traced object stays traced.
@@ -242,6 +348,8 @@ impl SceneDbRayTracing {
             culling: helio_pass_mesh_rays::RayTracingSettings::default(),
             culled: HashMap::new(),
             stats: None,
+            emitters: EmitterTable::default(),
+            emitters_payload: None,
         }
     }
 
@@ -372,6 +480,7 @@ impl SceneDbRayTracing {
             self.cursors = None;
             return Err(error);
         }
+        self.emitters_payload = self.emitters.upload(&self.device, &self.queue);
         if let Some(stats) = &self.stats {
             self.blas.report(stats);
             self.tlas.report(stats);
@@ -447,6 +556,12 @@ impl SceneDbRayTracing {
         self.programs.clone()
     }
 
+    /// The emitting objects (`helio_mesh_api::RAY_EMITTERS`) after a
+    /// successful preparation (`None`: no emitter).
+    pub fn emitters(&self) -> Option<Arc<RayEmitters>> {
+        self.emitters_payload.clone()
+    }
+
     /// Publishes [`Self::scene_rays`] and [`Self::programs`] for
     /// `renderer`'s next frame (nothing when the preparation failed: that
     /// frame has no TLAS).
@@ -457,6 +572,12 @@ impl SceneDbRayTracing {
                 std::sync::Arc::new(rays),
             );
             renderer.set_scene_payload(&helio_mesh_api::RAY_PROGRAMS, self.programs());
+            match self.emitters() {
+                Some(emitters) => {
+                    renderer.set_scene_payload(&helio_mesh_api::RAY_EMITTERS, emitters)
+                }
+                None => renderer.clear_scene_payload(&helio_mesh_api::RAY_EMITTERS),
+            }
         }
     }
 
@@ -498,10 +619,18 @@ impl SceneDbRayTracing {
                     world.get::<StaticObjectComponent>(change.entity)
                 }
             };
-            // A culled object: a move that brings it in rescans.
+            // A culled object: a move that brings it in rescans; its emitter
+            // (if it is one) moves with it.
             if let Some(key) = self.culled.get(&change.entity) {
                 match object {
-                    Some(o) if CasterKey::of(o) == *key && !self.traces(o, 1.0) => continue,
+                    Some(o) if CasterKey::of(o) == *key && !self.traces(o, 1.0) => {
+                        self.emitters.set_transform(
+                            entity_bits(change.entity),
+                            0,
+                            tlas_transform(o),
+                        );
+                        continue;
+                    }
                     _ => return Ok(false),
                 }
             }
@@ -527,6 +656,8 @@ impl SceneDbRayTracing {
                     let transform = tlas_transform(object);
                     if self.instances[slot].transform != transform {
                         self.instances[slot].transform = transform;
+                        self.emitters
+                            .set_transform(entity_bits(change.entity), 0, transform);
                         moved = true;
                     }
                 }
@@ -627,12 +758,33 @@ impl SceneDbRayTracing {
         let mut instance_rows = Vec::<RayInstance>::new();
         let mut programs = RayPrograms::default();
         let mut has_transmission = false;
+        // The emitters this build keeps, and each deforming mesh's positions'
+        // hash (once a build).
+        let mut emitting = HashSet::new();
+        let mut positions = HashMap::new();
+        let virtual_geometry = self.vg.is_some();
         for (object_entity, (object,)) in world.query::<(&StaticObjectComponent,)>() {
             if !self.projects(object) {
                 continue;
             }
             if !self.traces(object, 1.0) {
                 self.culled.insert(object_entity, CasterKey::of(object));
+                // Culled from the rays, not from the lights.
+                if let Some((key, shape, two_sided)) = emitter_shape(
+                    world,
+                    store,
+                    object,
+                    &materials,
+                    &meshes,
+                    virtual_geometry,
+                    &mut programs,
+                    &mut positions,
+                ) {
+                    let owner = entity_bits(object_entity);
+                    self.emitters
+                        .set(owner, 0, key, shape, tlas_transform(object), 0, two_sided);
+                    emitting.insert(owner);
+                }
                 continue;
             }
             // An object the projection cannot represent: left out of a
@@ -731,7 +883,9 @@ impl SceneDbRayTracing {
             let (id, first_index, base_vertex, flags) = match lookup {
                 Lookup::Pending => unsupported!("virtual geometry whose proxy is not built yet"),
                 Lookup::OverBudget => {
-                    unsupported!("virtual geometry whose proxy does not fit the scene's proxy budget")
+                    unsupported!(
+                        "virtual geometry whose proxy does not fit the scene's proxy budget"
+                    )
                 }
                 Lookup::Proxy(..) if transmits => unsupported!("transmitting virtual geometry"),
                 Lookup::Proxy(key, range) => {
@@ -880,16 +1034,45 @@ impl SceneDbRayTracing {
                 template: object.material_class,
                 graph_hash: object.row().graph_hash(),
             });
+            // An emitter (a classic mesh's opaque section): its slot.
+            let mut emitter = 0;
+            let mut emits = 0;
+            if flags & RAY_INSTANCE_PROXY == 0 {
+                if let Some((key, shape, two_sided)) = emitter_shape(
+                    world,
+                    store,
+                    object,
+                    &materials,
+                    &meshes,
+                    virtual_geometry,
+                    &mut programs,
+                    &mut positions,
+                ) {
+                    let owner = entity_bits(object_entity);
+                    emitter = self.emitters.set(
+                        owner,
+                        0,
+                        key,
+                        shape,
+                        tlas_transform(object),
+                        0,
+                        two_sided,
+                    ) + 1;
+                    emits = RAY_INSTANCE_EMITS;
+                    emitting.insert(owner);
+                }
+            }
             instance_rows.push(RayInstance {
                 first_index,
                 base_vertex,
-                flags: flags | row.flags,
+                flags: flags | row.flags | emits,
                 material: object.material_slot,
                 transmission: rgb,
                 instance: instances.len() as u32,
                 skinned_vertex: 0,
                 program,
-                _pad: [0; 2],
+                emitter,
+                _pad: 0,
             });
             self.caster_slots.insert(object_entity, self.casters.len());
             self.casters.push((object_entity, CasterKey::of(object)));
@@ -899,6 +1082,8 @@ impl SceneDbRayTracing {
                 transform: tlas_transform(object),
             });
         }
+        self.emitters
+            .retain_owners(|owner| emitting.contains(&owner));
         if let Some(vg) = self.vg.as_mut() {
             vg.retain(&proxies_used);
         }
