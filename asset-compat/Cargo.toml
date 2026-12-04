@@ -17,12 +17,12 @@ helio-pass-forward-lit = { workspace = true }
 pulsar_scenedb = { workspace = true }
 
 # SolidRS - 3D asset loading
-solid-rs = { git = "https://github.com/Far-Beyond-Pulsar/Solid3D", rev = "2e30b3b0871a9f56ddbbc3e7f0d75747f896147b", features = ["configurator"] }
-solid-gltf = { git = "https://github.com/Far-Beyond-Pulsar/Solid3D", rev = "2e30b3b0871a9f56ddbbc3e7f0d75747f896147b", features = ["configurator"] }
-solid-fbx = { git = "https://github.com/Far-Beyond-Pulsar/Solid3D", rev = "2e30b3b0871a9f56ddbbc3e7f0d75747f896147b", features = ["configurator"] }
-solid-obj = { git = "https://github.com/Far-Beyond-Pulsar/Solid3D", rev = "2e30b3b0871a9f56ddbbc3e7f0d75747f896147b", features = ["configurator"] }
-solid-usd = { git = "https://github.com/Far-Beyond-Pulsar/Solid3D", rev = "2e30b3b0871a9f56ddbbc3e7f0d75747f896147b", features = ["configurator"] }
-solid-unreal = { git = "https://github.com/Far-Beyond-Pulsar/Solid3D", rev = "2e30b3b0871a9f56ddbbc3e7f0d75747f896147b" }
+solid-rs = { git = "https://github.com/Far-Beyond-Pulsar/Solid3D", rev = "a972e85b08972df78aa7ddeb0e0622f2e674501c", features = ["configurator"] }
+solid-gltf = { git = "https://github.com/Far-Beyond-Pulsar/Solid3D", rev = "a972e85b08972df78aa7ddeb0e0622f2e674501c", features = ["configurator"] }
+solid-fbx = { git = "https://github.com/Far-Beyond-Pulsar/Solid3D", rev = "a972e85b08972df78aa7ddeb0e0622f2e674501c", features = ["configurator"] }
+solid-obj = { git = "https://github.com/Far-Beyond-Pulsar/Solid3D", rev = "a972e85b08972df78aa7ddeb0e0622f2e674501c", features = ["configurator"] }
+solid-usd = { git = "https://github.com/Far-Beyond-Pulsar/Solid3D", rev = "a972e85b08972df78aa7ddeb0e0622f2e674501c", features = ["configurator"] }
+solid-unreal = { git = "https://github.com/Far-Beyond-Pulsar/Solid3D", rev = "a972e85b08972df78aa7ddeb0e0622f2e674501c" }
 
 # MikkTSpace tangents for sources that carry none
 bevy_mikktspace = { workspace = true }
