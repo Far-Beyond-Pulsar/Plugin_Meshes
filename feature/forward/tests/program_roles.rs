@@ -199,8 +199,8 @@ fn the_feedback_pass_binds_far_fewer_storage_buffers() {
                 // The lights' list and binning are the shading pass's alone (the feedback pass binds the
                 // material rows and metadata, the demand buffer and the guard's parameters). The table's entry
                 // buffer (`scene_texture_entries`) is one of each pass's.
-                assert_eq!(shading_count, 7, "{:?}", config.mode);
-                assert_eq!(feedback_count, 6, "{:?}", config.mode);
+                assert_eq!(shading_count, 8, "{:?}", config.mode);
+                assert_eq!(feedback_count, 7, "{:?}", config.mode);
             }
         }
         // The sparse group: no light bindings, and the numbers are not contiguous.

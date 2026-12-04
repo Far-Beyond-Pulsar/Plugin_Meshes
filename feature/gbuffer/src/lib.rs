@@ -1078,6 +1078,7 @@ impl RenderPass for GBufferPass {
                 material_textures.texture_views,
                 material_textures.sampler,
                 material_textures.entries,
+                material_textures.graph_textures,
             );
             if feedback {
                 // The demand buffer and the guard's inputs: only the feedback

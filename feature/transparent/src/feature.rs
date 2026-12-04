@@ -7,6 +7,7 @@
 
 use helio_feature_api::{pass_node, Feature, FeatureRegistrar};
 use helio_frame_api::{color, media, FrameNode, Phase, Slot};
+use helio_light_api::ShadowSettings;
 
 use crate::{TransparentCompositePass, TransparentPass};
 
@@ -47,7 +48,14 @@ impl Feature for TransparentDrawers {
                     } else {
                         pass
                     };
-                    let pass = pass.with_media(media);
+                    let shadows = build
+                        .env
+                        .setting::<ShadowSettings>()
+                        .copied()
+                        .unwrap_or_default();
+                    let pass = pass
+                        .with_media(media)
+                        .with_shadow_quality(build.env.device, shadows.quality);
                     build.graph.add_pass(Box::new(pass));
                     Ok(())
                 },

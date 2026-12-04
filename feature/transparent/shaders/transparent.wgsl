@@ -1,7 +1,14 @@
 //!use helio_prelude
+//!use frame_sky
+//!use sky_table
+//!use surface_ambient
 //!use frame_bsdf
 //!use light_list
 //!use light_forward
+//!use shadow_atlas
+//!use shadow_lookup
+//!use shadow_filter
+//!use light_visibility
 //!use specular_aa
 //!use material_row
 //!use material_surface
@@ -44,15 +51,17 @@ struct Globals {
 // The skin cache (`helio_mesh_api::SKIN_CACHE`, `mesh_skinning`).
 @group(0) @binding(3) var<storage, read> skin_cache: array<SkinnedVertex>;
 @group(0) @binding(4) var<storage, read> skin_cache_rows: array<SkinCacheRow>;
+// The sky over the surfaces (the frame's `sky` contract; zero without one).
+@group(0) @binding(5) var<uniform> sky_frame: SkyFrame;
+@group(0) @binding(6) var<uniform> sky_table: array<vec4<f32>, SKY_TABLE_VEC4S>;
 
 @group(1) @binding(0) var<storage, read> lights:            array<GpuLight>;
 @group(1) @binding(1) var<storage, read> tile_light_lists:  array<u32>;
 @group(1) @binding(2) var<storage, read> tile_light_counts: array<u32>;
 
-// Bindings 3 and 4 are unused: the pass once declared a light-entity index
-// list and a SceneDB transform buffer, never read them, and bound a fallback
-// buffer to each. They are gone, which keeps the fragment stage at 7 storage
-// buffers plus the texture entry buffer (8, WebGPU's default per-stage limit).
+// Bindings 3 and 4 are unused. The fragment stage binds 8 storage buffers,
+// WebGPU's default per-stage limit; a device with room for more also shadows
+// these surfaces (bind group 3, `helio_light_api::ForwardShadows`).
 @group(1) @binding(5) var<storage, read> materials: array<GpuMaterial>;
 @group(1) @binding(6) var<storage, read> material_textures: array<MaterialTextureData>;
 //!declare scene_texture_table(1, 7)
@@ -131,13 +140,13 @@ fn fs_main(input: VertexOutput) -> TransparentOutput {
         input.world_tangent, input.bitangent_sign, input.tex_coords,
         cameras[0].position_near.xyz, globals.frame,
     );
-    var surface = radiant_eval_transparent(
-        material, material_tex, material_input,
-        globals.ambient_color.rgb * globals.ambient_intensity,
-    );
-
     let pbr = default_pbr_surface(material, material_tex, material_input);
     let N = select(-pbr.normal, pbr.normal, dot(pbr.normal, V) >= 0.0);
+    var surface = radiant_eval_transparent(
+        material, material_tex, material_input,
+        surface_ambient(input.world_position - cameras[0].position_near.xyz, N,
+            globals.ambient_color.rgb * globals.ambient_intensity, true),
+    );
 
     let Lo = light_forward(
         input.clip_position.xy, globals.num_tiles_x, input.world_position,

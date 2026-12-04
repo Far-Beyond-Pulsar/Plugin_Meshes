@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 use asset_import::db::ImportOutput;
 use asset_import::options::OptionsSchema;
 use asset_import::{Imported, ImportedPart, Importer, OptionValues, Previous};
-use plugin_editor_api::{SourceImage, SourceImageRole, SourceSurface, SourceUvTransform};
+use plugin_editor_api::{
+    SourceAlpha, SourceFactors, SourceImage, SourceImageRole, SourceSurface, SourceUvTransform,
+};
 use serde_json::Value;
 
 use crate::mesh_cache;
@@ -130,15 +132,10 @@ fn import_parts(
         .iter()
         .map(|part| ImportedPart {
             asset: part.path.clone(),
-            surfaces: part
+            slots: part
                 .source_materials
                 .iter()
-                .enumerate()
-                .filter_map(|(slot, material)| {
-                    let mut surface = surfaces.get((*material)?)?.clone();
-                    surface.slot = slot as u32;
-                    Some(surface)
-                })
+                .map(|material| material.map(|index| index as u32))
                 .collect(),
         })
         .collect();
@@ -182,16 +179,41 @@ fn roles_of(
     }
 }
 
+/// The constants of a glTF material, which says all there is to say.
+fn factors_of(factors: helio_asset_compat::MaterialFactors) -> SourceFactors {
+    use helio_asset_compat::MaterialCoverage as C;
+    SourceFactors {
+        base_color: factors.base_color,
+        metallic: factors.metallic,
+        roughness: factors.roughness,
+        emissive: factors.emissive,
+        alpha: match factors.coverage {
+            C::Opaque => SourceAlpha::Opaque,
+            C::Mask { cutoff } => SourceAlpha::Mask { cutoff },
+            C::Blend => SourceAlpha::Blend,
+        },
+    }
+}
+
 /// The source's materials as neutral surfaces: the images their texture
-/// slots name, plus images next to the model named after the material for
-/// roles the file leaves empty. Each named image keeps its slot's UV set and
-/// UV transform. Slot `i` is the native mesh's slot `i`.
+/// slots name, each with its slot's UV set and UV transform. A glTF material
+/// is complete as written, so it carries its constants too; for other
+/// formats, images next to the model named after the material fill the roles
+/// the file leaves empty. Slot `i` is source material `i` (the native mesh's
+/// slot `i` where the source became one mesh).
 fn surfaces_of(
     scene: &helio_asset_compat::ConvertedScene,
     source: &Path,
     settings: Settings,
 ) -> Vec<SourceSurface> {
-    let nearby = asset_import::companion::nearby_images(source);
+    let complete = source.extension().is_some_and(|ext| {
+        ext.eq_ignore_ascii_case("gltf") || ext.eq_ignore_ascii_case("glb")
+    });
+    let nearby = if complete {
+        Vec::new()
+    } else {
+        asset_import::companion::nearby_images(source)
+    };
     let model_stem = source
         .file_stem()
         .and_then(|stem| stem.to_str())
@@ -227,6 +249,7 @@ fn surfaces_of(
                             })
                     })
                     .collect(),
+                factors: complete.then(|| factors_of(material.factors)),
             };
             asset_import::companion::complete_from_siblings(
                 &mut surface,

@@ -290,6 +290,7 @@ fn run(s: &Setup, double_sided: bool, flip_front: bool, with_tables: bool) -> Ve
     let feedback = helio_mats::create_feedback_buffer(device);
 
     let cfg = DenseConfig::default();
+    let graph_textures = helio_mats::create_empty_graph_textures(device);
     let mut pass = DenseNonRtPass::new(device, cfg).expect("pass");
     if with_tables {
         pass.set_masked(Some((
@@ -299,6 +300,7 @@ fn run(s: &Setup, double_sided: bool, flip_front: bool, with_tables: bool) -> Ve
                 texture_views: &view_refs,
                 sampler: &sampler,
                 entries: &entries,
+                graph_textures: &graph_textures,
                 demand: &demand,
                 feedback: &feedback,
                 feedback_origin: [0, 0],

@@ -129,7 +129,8 @@ fn leaf_opacity_casts_identical_cutout_shadows_from_both_sides() {
             },
         ];
         let identity_entries = helio_mats::create_identity_entries(&device, views.len().max(1));
-        binding.append_bind_group_entries(&mut entries, 2, &views, &sampler, &identity_entries);
+        let graph_textures = helio_mats::create_empty_graph_textures(&device);
+        binding.append_bind_group_entries(&mut entries, 2, &views, &sampler, &identity_entries, &graph_textures);
         // The shading layout binds no demand buffer (a shadow pass records nothing).
         let group1 = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,

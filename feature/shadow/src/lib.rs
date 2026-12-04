@@ -134,7 +134,7 @@ pub fn caster_geometry() -> String {
 
 pub struct ShadowPass {
     depth_materials: helio_pass_gbuffer::depth_material::DepthMaterialBindings,
-    /// Shadow geometry pipeline (depth-only, front-face culled, depth-bias = 2.0).
+    /// Shadow geometry pipeline (depth-only, both faces, slope bias 2).
     pipeline: helio_core::shader::DeferredRender,
     face_static_gen: Vec<u64>,
     face_light_gen: Vec<u64>,
@@ -425,9 +425,7 @@ impl ShadowPass {
                 }),
                 primitive: wgpu::PrimitiveState {
                     topology: wgpu::PrimitiveTopology::TriangleList,
-                    // Front-face culling: light "looks into" the scene; culling the faces
-                    // visible to the light prevents writing depth for lit-surface geometry
-                    // directly, eliminating shadow acne.  Identical convention to UE4/Unity.
+                    // Both faces cast (see `shadow.wgsl`).
                     cull_mode: None,
                     ..Default::default()
                 },

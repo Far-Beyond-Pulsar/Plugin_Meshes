@@ -1236,6 +1236,7 @@ impl VgShade {
             mt.texture_views,
             mt.sampler,
             mt.entries,
+            mt.graph_textures,
         );
         self.binding
             .append_demand_bind_group_entry(&mut material_entries, 2, mt.demand);

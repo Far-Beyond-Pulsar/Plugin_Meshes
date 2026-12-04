@@ -33,7 +33,7 @@ pub use rig_converter::{
 };
 pub use scene_converter::{
     convert_scene, ConvertedMesh, ConvertedMeshSection, ConvertedScene, ConvertedSectionedMesh,
-    MaterialImage, MaterialSource,
+    MaterialCoverage, MaterialFactors, MaterialImage, MaterialSource,
 };
 pub use texture_loader::TextureSemantic;
 
@@ -234,9 +234,20 @@ pub fn load_scene_file_with_values<P: AsRef<Path>>(
     );
 
     let registry = import_registry();
-    let solid_scene = registry
-        .load_file_configured(path, values)
-        .map_err(AssetError::Solid)?;
+    // A glTF names its `.bin` and textures relative to the file, and
+    // configured loading passes no base directory. The Unreal loader reads
+    // options of its own, which only configured loading hands it.
+    let solid_scene = if matches!(
+        extension.to_ascii_lowercase().as_str(),
+        "uasset" | "umap"
+    ) {
+        registry.load_file_configured(path, values)
+    } else {
+        let mut options = values.to_load_options();
+        options.base_dir = path.parent().map(Path::to_path_buf);
+        registry.load_file_with_options(path, &options)
+    }
+    .map_err(AssetError::Solid)?;
 
     log::info!(
         "Loaded SolidRS scene '{}' - {} meshes, {} materials, {} lights",

@@ -157,11 +157,50 @@ pub struct MaterialImage {
     pub transform: helio_mats::TextureTransform,
 }
 
-/// A source material: its name and the image files its texture slots name.
+/// How a source material covers what is behind it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MaterialCoverage {
+    Opaque,
+    Mask { cutoff: f32 },
+    Blend,
+}
+
+/// The constants a source material states, as the file states them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MaterialFactors {
+    pub base_color: [f32; 4],
+    pub metallic: f32,
+    pub roughness: f32,
+    pub emissive: [f32; 3],
+    pub coverage: MaterialCoverage,
+}
+
+/// A source material: its name, its constants and the image files its texture
+/// slots name.
 #[derive(Debug, Clone)]
 pub struct MaterialSource {
     pub name: String,
+    pub factors: MaterialFactors,
     pub images: Vec<MaterialImage>,
+}
+
+fn material_factors(material: &solid_rs::scene::Material) -> MaterialFactors {
+    use solid_rs::scene::AlphaMode;
+    let color = material.base_color_factor;
+    let emissive = material.emissive_factor;
+    MaterialFactors {
+        base_color: [color.x, color.y, color.z, color.w],
+        metallic: material.metallic_factor,
+        roughness: material.roughness_factor,
+        emissive: [emissive.x, emissive.y, emissive.z],
+        coverage: match material.alpha_mode {
+            AlphaMode::Opaque => MaterialCoverage::Opaque,
+            AlphaMode::Mask => MaterialCoverage::Mask {
+                cutoff: material.alpha_cutoff,
+            },
+            AlphaMode::Blend => MaterialCoverage::Blend,
+        },
+    }
 }
 
 /// The name and located image files of each source material, parallel to
@@ -173,6 +212,7 @@ fn collect_material_sources(scene: &Scene, base_dir: &std::path::Path) -> Vec<Ma
         .iter()
         .map(|material| MaterialSource {
             name: material.name.clone(),
+            factors: material_factors(material),
             images: [
                 (&material.base_color_texture, TextureSemantic::BaseColor),
                 (&material.normal_texture, TextureSemantic::Normal),

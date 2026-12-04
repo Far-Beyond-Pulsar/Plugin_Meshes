@@ -13,12 +13,13 @@ pub const FORWARD_PROGRAM: &str = include_str!("../shaders/forward_lit.wgsl");
 
 /// The snippets [`FORWARD_PROGRAM`] composes with: the meshes' draw rows and
 /// skin cache, the lights' list and forward function, and the frame's BSDF.
-pub const FORWARD_PROGRAM_SNIPPETS: [helio_core::shader::ShaderSnippet; 6] = [
+pub const FORWARD_PROGRAM_SNIPPETS: [helio_core::shader::ShaderSnippet; 7] = [
     helio_mesh_api::DRAW_ROWS_SNIPPET,
     helio_mesh_api::SKINNING_SNIPPET,
     helio_frame_api::rays::stream::SNIPPET,
     helio_light_api::LIGHT_LIST_SNIPPET,
     helio_light_api::LIGHT_FORWARD_SNIPPET,
+    helio_light_api::LIGHT_UNSHADOWED_SNIPPET,
     helio_frame_api::gbuffer::BSDF_SNIPPET,
 ];
 
@@ -716,6 +717,7 @@ impl RenderPass for ForwardLitPass {
                 material_textures.texture_views,
                 material_textures.sampler,
                 material_textures.entries,
+                material_textures.graph_textures,
             );
             if feedback {
                 // The demand buffer and the guard's inputs: only the feedback

@@ -463,6 +463,7 @@ fn resolve_bin_shade_and_final_depth() {
     let white_view = white.create_view(&Default::default());
     let sampler = device.create_sampler(&wgpu::SamplerDescriptor::default());
     let entries = helio_mats::create_identity_entries(device, binding.max_textures);
+    let graph_textures = helio_mats::create_empty_graph_textures(device);
     let demand = helio_mats::create_demand_buffer(device, binding.max_textures);
     let feedback = helio_mats::create_feedback_buffer(device);
     let views: Vec<&wgpu::TextureView> = (0..binding.max_textures).map(|_| &white_view).collect();
@@ -595,6 +596,7 @@ fn resolve_bin_shade_and_final_depth() {
                     texture_views: &views,
                     sampler: &sampler,
                     entries: &entries,
+                    graph_textures: &graph_textures,
                     demand: &demand,
                     feedback: &feedback,
                     feedback_origin: [0, 0],

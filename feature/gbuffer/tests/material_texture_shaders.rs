@@ -70,10 +70,14 @@ fn every_material_class_composes_into_every_mesh_program() {
         helio_frame_api::rays::stream::SNIPPET,
         helio_light_api::LIGHT_LIST_SNIPPET,
         helio_light_api::LIGHT_FORWARD_SNIPPET,
+        helio_light_api::LIGHT_UNSHADOWED_SNIPPET,
         // The forward drawers light through the frame's BSDF (as
         // `helio_pass_forward` and `helio_pass_transparent` compose them).
         helio_frame_api::gbuffer::BSDF_SNIPPET,
         helio_frame_api::media::SNIPPET,
+        helio_frame_api::lighting::sky::SKY_SNIPPET,
+        helio_frame_api::lighting::sky::SKY_TABLE_SNIPPET,
+        helio_frame_api::lighting::sky::SURFACE_AMBIENT_SNIPPET,
     ];
     let opaque_custom = [
         ("opal", helio_mats::templates::OPAL),
@@ -116,6 +120,27 @@ fn every_material_class_composes_into_every_mesh_program() {
             ),
         ],
         &[ProgramRole::Shading, ProgramRole::Feedback],
+    );
+    // The transparent drawer on a device with room for its shadows
+    // (`helio_light_api::ForwardShadows`).
+    let shadowed: Vec<ShaderSnippet> = lit
+        .iter()
+        .filter(|snippet| snippet.source != helio_light_api::LIGHT_UNSHADOWED_SNIPPET.source)
+        .copied()
+        .chain([
+            helio_light_api::SHADOW_ATLAS_SNIPPET,
+            helio_light_api::SHADOW_LOOKUP_SNIPPET,
+            helio_light_api::SHADOW_FILTER_SNIPPET,
+            helio_light_api::FORWARD_SHADOWS_SNIPPET,
+        ])
+        .collect();
+    validate_program(
+        "shadowed transparent",
+        include_str!("../../transparent/shaders/transparent.wgsl"),
+        &shadowed,
+        RadiantTemplateRegistry::new_transparent(),
+        &[],
+        &[ProgramRole::Shading],
     );
 }
 

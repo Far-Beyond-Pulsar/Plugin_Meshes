@@ -2,6 +2,7 @@
 //!use frame_bsdf
 //!use light_list
 //!use light_forward
+//!use light_visibility
 //!use specular_aa
 //!use material_row
 //!use material_surface

@@ -50,6 +50,20 @@ struct TransparentGlobals {
     _pad2: u32,
 }
 
+/// A uniform of the frame's sky, `size` bytes, at `binding` of group 0.
+fn sky_entry(binding: u32, size: u64) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: wgpu::BufferSize::new(size),
+        },
+        count: None,
+    }
+}
+
 pub struct TransparentPass {
     /// How its materials' specular anti-aliasing widens roughness.
     specular_aa: helio_mats::SpecularAa,
@@ -64,6 +78,12 @@ pub struct TransparentPass {
     medium_fallback: wgpu::TextureView,
     medium_fallback_parameters: wgpu::Buffer,
     medium_sampler: wgpu::Sampler,
+    /// A zeroed sky frame and table, bound without a sky: no atmosphere.
+    no_sky: [wgpu::Buffer; 2],
+    /// The shadows of the surfaces it lights, on a device whose limits have
+    /// room for them beside the pass's own bindings; without, they are lit
+    /// unshadowed.
+    shadows: Option<helio_light_api::ForwardShadows>,
     /// The material variants' pipelines, compiled off the frame.
     pipelines: helio_core::compile::Variants<RadiantShaderKey, helio_core::shader::DeferredRender>,
     /// This pass's own class-0 override (the transparent base — never
@@ -82,7 +102,7 @@ pub struct TransparentPass {
     /// across frames, so this can't be built once at construction time (see
     /// `bind_group_key`).
     bind_group: Option<wgpu::BindGroup>,
-    bind_group_key: Option<[wgpu::Buffer; 4]>,
+    bind_group_key: Option<[wgpu::Buffer; 6]>,
     bind_group_layout_1: wgpu::BindGroupLayout,
     bind_group_1: Option<wgpu::BindGroup>,
     /// What the feedback role's group 1 was built from: the material rows' epoch, the
@@ -192,7 +212,21 @@ impl TransparentPass {
                     },
                     count: None,
                 },
+                sky_entry(5, helio_frame_api::lighting::sky::SKY_FRAME_BYTES),
+                sky_entry(6, helio_frame_api::lighting::sky::SKY_TABLE_BYTES),
             ],
+        });
+        let no_sky = [
+            helio_frame_api::lighting::sky::SKY_FRAME_BYTES,
+            helio_frame_api::lighting::sky::SKY_TABLE_BYTES,
+        ]
+        .map(|size| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Transparent: no sky"),
+                size,
+                usage: wgpu::BufferUsages::UNIFORM,
+                mapped_at_creation: false,
+            })
         });
 
         let mut material_entries = vec![
@@ -335,12 +369,20 @@ impl TransparentPass {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("Transparent PL"),
-            // The feedback pass has no medium: it composites nothing.
-            bind_group_layouts: &[Some(&bgl_0), Some(&bgl_1), (!feedback).then_some(&medium_layout)],
-            immediate_size: 0,
-        });
+        let shadows = (!feedback && Self::shadows_fit(device))
+            .then(|| {
+                helio_light_api::ForwardShadows::new(
+                    device,
+                    helio_light_api::ShadowSettings::default().quality,
+                )
+            });
+        let pipeline_layout = Self::pipeline_layout(
+            device,
+            &bgl_0,
+            &bgl_1,
+            (!feedback).then_some(&medium_layout),
+            shadows.as_ref(),
+        );
 
         // The program with each fragment composited through the frame's
         // media at its own depth.
@@ -355,6 +397,8 @@ impl TransparentPass {
             .as_str();
 
         Self {
+            no_sky,
+            shadows,
             media: None,
             medium_layout,
             medium_group: None,
@@ -384,6 +428,66 @@ impl TransparentPass {
             timing_query: None,
             draw_slots: Default::default(),
         }
+    }
+
+    /// Storage buffers its shading fragment stage binds without shadows: the
+    /// cameras, the lights and their two tile lists, and the materials' rows,
+    /// texture metadata, texture entries and graph texture lists.
+    const FRAGMENT_STORAGE_BUFFERS: u32 = 8;
+
+    /// Whether `device` has room for the surfaces' shadows beside the pass's
+    /// own bindings. Without binding arrays the material table already fills
+    /// the sampled textures up to the reserve it leaves its readers.
+    fn shadows_fit(device: &wgpu::Device) -> bool {
+        let materials = helio_mats::MaterialBindingConfig::for_device(device);
+        let table = if materials.uses_binding_arrays() {
+            0
+        } else {
+            materials.max_textures as u32
+        };
+        helio_light_api::ForwardShadows::fits(
+            &device.limits(),
+            Self::FRAGMENT_STORAGE_BUFFERS,
+            // The medium's volume.
+            table + 1,
+        )
+    }
+
+    fn pipeline_layout(
+        device: &wgpu::Device,
+        scene: &wgpu::BindGroupLayout,
+        materials: &wgpu::BindGroupLayout,
+        medium: Option<&wgpu::BindGroupLayout>,
+        shadows: Option<&helio_light_api::ForwardShadows>,
+    ) -> wgpu::PipelineLayout {
+        let mut groups = vec![Some(scene), Some(materials), medium];
+        groups.extend(shadows.map(|shadows| Some(shadows.layout())));
+        device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Transparent PL"),
+            bind_group_layouts: &groups,
+            immediate_size: 0,
+        })
+    }
+
+    /// Filter the surfaces' shadows as `quality` asks, where the device has
+    /// room for them.
+    pub fn with_shadow_quality(
+        mut self,
+        device: &wgpu::Device,
+        quality: helio_light_api::ShadowQuality,
+    ) -> Self {
+        if self.shadows.is_some() {
+            let shadows = helio_light_api::ForwardShadows::new(device, quality);
+            self.pipeline_layout = Self::pipeline_layout(
+                device,
+                &self.bind_group_layout_0,
+                &self.bind_group_layout_1,
+                Some(&self.medium_layout),
+                Some(&shadows),
+            );
+            self.shadows = Some(shadows);
+        }
+        self
     }
 
     /// Composite each fragment through `media` at its own depth (over a
@@ -636,6 +740,7 @@ impl RenderPass for TransparentPass {
         reads.extend([
             helio_frame_api::gbuffer::DEPTH,
             helio_light_api::CLUSTER_LIGHT_GRID,
+            helio_core::resource_keys::RENDER_ENVIRONMENT,
             "object_batch",
             "culled_batch",
         ]);
@@ -687,11 +792,23 @@ impl RenderPass for TransparentPass {
         }
         builder.read(helio_frame_api::gbuffer::DEPTH);
         builder.read(helio_light_api::CLUSTER_LIGHT_GRID);
+        builder.read_optional(helio_frame_api::lighting::sky::SKY_FRAME);
+        builder.read_optional(helio_frame_api::lighting::sky::SKY_TABLE);
+        if self.shadows.is_some() {
+            helio_light_api::ForwardShadows::declare(builder);
+        }
         builder.read("object_batch");
         builder.read("culled_batch");
     }
 
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
+        // The environment's ambient, as the opaque lighting takes it.
+        let (ambient_color, ambient_intensity) = ctx
+            .registry
+            .get::<helio_core::RenderEnvironment>(helio_core::resource_keys::render_environment())
+            .map_or(([0.0; 3], 0.0), |environment| {
+                (environment.ambient_color, environment.ambient_intensity)
+            });
         let num_tiles_x = ctx.width.div_ceil(16);
         let num_tiles_y = ctx.height.div_ceil(16);
         let scene_lights = ctx.scene_buffers.get(helio_light_api::SCENE_LIGHTS.key());
@@ -703,9 +820,9 @@ impl RenderPass for TransparentPass {
                 frame: ctx.frame_num as u32,
                 delta_time: 0.0,
                 light_count,
-                ambient_intensity: 0.6,
-                ambient_color: [0.3, 0.35, 0.4, 1.0],
-                csm_splits: [0.0; 4],
+                ambient_intensity,
+                ambient_color: [ambient_color[0], ambient_color[1], ambient_color[2], 1.0],
+                csm_splits: helio_light_api::CSM_SPLITS,
                 num_tiles_x,
                 num_tiles_y,
                 screen_width: ctx.width as f32,
@@ -904,6 +1021,7 @@ impl RenderPass for TransparentPass {
                     material_textures.texture_views,
                     material_textures.sampler,
                     material_textures.entries,
+                    material_textures.graph_textures,
                 );
                 self.material_binding.append_feedback_bind_group_entries(
                     &mut entries,
@@ -951,6 +1069,7 @@ impl RenderPass for TransparentPass {
                 material_textures.texture_views,
                 material_textures.sampler,
                 material_textures.entries,
+                material_textures.graph_textures,
             );
             self.bind_group_1 = Some(ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("Transparent BG 1"),
@@ -974,11 +1093,19 @@ impl RenderPass for TransparentPass {
             .get(helio_mesh_api::SKIN_CACHE_ROWS.key())
             .map(|h| h.buffer.clone())
             .unwrap_or_else(|| batch.instances.clone());
+        let sky = |name, absent: &wgpu::Buffer| {
+            ctx.registry
+                .get::<&wgpu::Buffer>(helio_core::ResourceKey::new(name))
+                .unwrap_or(absent)
+                .clone()
+        };
         let bg0_key = [
             ctx.camera.clone(),
             batch.instances.clone(),
             skin_buf,
             palette_buf,
+            sky(helio_frame_api::lighting::sky::SKY_FRAME, &self.no_sky[0]),
+            sky(helio_frame_api::lighting::sky::SKY_TABLE, &self.no_sky[1]),
         ];
         if self.bind_group_key.as_ref() != Some(&bg0_key) {
             self.bind_group = Some(ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1004,6 +1131,14 @@ impl RenderPass for TransparentPass {
                     wgpu::BindGroupEntry {
                         binding: 4,
                         resource: bg0_key[3].as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: bg0_key[4].as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: bg0_key[5].as_entire_binding(),
                     },
                 ],
             }));
@@ -1058,6 +1193,7 @@ impl RenderPass for TransparentPass {
                 ),
             )
             .clone();
+        let shadow_group = self.shadows.as_mut().map(|shadows| shadows.bind_group(ctx).clone());
         let mut rp = ctx.render_cmds().unwrap();
         rp.set_bind_group(0, self.bind_group.as_ref().unwrap(), &[]);
         rp.set_bind_group(1, self.bind_group_1.as_ref().unwrap(), &[]);
@@ -1073,6 +1209,9 @@ impl RenderPass for TransparentPass {
             rp.set_viewport(x, y, width, height, 0.0, 1.0);
         } else {
             rp.set_bind_group(2, self.medium_group.as_ref().unwrap(), &[]);
+            if let Some(group) = shadow_group.as_ref() {
+                rp.set_bind_group(helio_light_api::FORWARD_SHADOWS_GROUP, group, &[]);
+            }
         }
         rp.set_vertex_buffer(0, vertices.slice(..));
         rp.set_vertex_buffer(1, slots.slice(..));
@@ -1165,6 +1304,7 @@ impl TransparentPass {
         let material_binding = helio_mats::MaterialBindingConfig::for_device(device);
         let role = self.role;
         let feedback = role == helio_mats::ProgramRole::Feedback;
+        let shadowed = self.shadows.is_some();
         let specular_aa = self.specular_aa.constants();
         let feedback_layout = self.feedback_layout;
         let label = format!(
@@ -1181,19 +1321,33 @@ impl TransparentPass {
                     // The pass's pixels are larger than the frame's.
                     fragment_constants.extend(helio_mats::feedback::fragment_constants_for(feedback_layout));
                 }
+                let mut snippets = vec![
+                    helio_mesh_api::DRAW_ROWS_SNIPPET,
+                    helio_mesh_api::SKINNING_SNIPPET,
+                    helio_frame_api::rays::stream::SNIPPET,
+                    helio_light_api::LIGHT_LIST_SNIPPET,
+                    helio_light_api::LIGHT_FORWARD_SNIPPET,
+                    helio_frame_api::gbuffer::BSDF_SNIPPET,
+                    helio_frame_api::media::SNIPPET,
+                    helio_frame_api::lighting::sky::SKY_SNIPPET,
+                    helio_frame_api::lighting::sky::SKY_TABLE_SNIPPET,
+                    helio_frame_api::lighting::sky::SURFACE_AMBIENT_SNIPPET,
+                ];
+                if shadowed {
+                    snippets.extend([
+                        helio_light_api::SHADOW_ATLAS_SNIPPET,
+                        helio_light_api::SHADOW_LOOKUP_SNIPPET,
+                        helio_light_api::SHADOW_FILTER_SNIPPET,
+                        helio_light_api::FORWARD_SHADOWS_SNIPPET,
+                    ]);
+                } else {
+                    snippets.push(helio_light_api::LIGHT_UNSHADOWED_SNIPPET);
+                }
                 let source = helio_mats::radiant::compose_program(
                     &template,
                     program,
                     &graph_wgsl,
-                    &[
-                        helio_mesh_api::DRAW_ROWS_SNIPPET,
-                        helio_mesh_api::SKINNING_SNIPPET,
-                        helio_frame_api::rays::stream::SNIPPET,
-                        helio_light_api::LIGHT_LIST_SNIPPET,
-                        helio_light_api::LIGHT_FORWARD_SNIPPET,
-                        helio_frame_api::gbuffer::BSDF_SNIPPET,
-                        helio_frame_api::media::SNIPPET,
-                    ],
+                    &snippets,
                     material_binding,
                     role,
                 );
