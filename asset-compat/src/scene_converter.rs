@@ -409,17 +409,19 @@ pub fn convert_scene(
 
     // Walk the scene node DAG to compute per-mesh world-space transforms.
     // A mesh may be referenced by multiple nodes (instancing); we collect all
-    // transforms so each instance becomes its own ConvertedMesh entry.
+    // transforms so each instance becomes its own ConvertedMesh entry. An
+    // instance the source hides is not part of the scene, so a mesh only
+    // hidden nodes place has no instance at all.
     let mut mesh_world_transforms: HashMap<usize, Vec<(glam::Mat4, Option<usize>)>> =
         HashMap::new();
     {
-        // Iterative DFS: (node_id, parent_world_mat)
-        let mut stack: Vec<(solid_rs::scene::NodeId, glam::Mat4)> = scene
+        // Iterative DFS: (node_id, parent_world_mat, hidden by an ancestor)
+        let mut stack: Vec<(solid_rs::scene::NodeId, glam::Mat4, bool)> = scene
             .roots
             .iter()
-            .map(|&id| (id, glam::Mat4::IDENTITY))
+            .map(|&id| (id, glam::Mat4::IDENTITY, false))
             .collect();
-        while let Some((node_id, parent_world)) = stack.pop() {
+        while let Some((node_id, parent_world, parent_hidden)) = stack.pop() {
             let Some(node) = scene.node(node_id) else {
                 continue;
             };
@@ -428,14 +430,16 @@ pub fn convert_scene(
             let node_mat = node.transform.to_matrix();
             let node_mat_ws = glam::Mat4::from_cols_array(&node_mat.to_cols_array());
             let world = parent_world * node_mat_ws;
+            let hidden =
+                parent_hidden || node.extensions.get::<solid_rs::scene::Hidden>().is_some();
             if let Some(mesh_idx) = node.mesh {
-                mesh_world_transforms
-                    .entry(mesh_idx)
-                    .or_default()
-                    .push((world, node.skin));
+                let instances = mesh_world_transforms.entry(mesh_idx).or_default();
+                if !hidden {
+                    instances.push((world, node.skin));
+                }
             }
             for &child_id in &node.children {
-                stack.push((child_id, world));
+                stack.push((child_id, world, hidden));
             }
         }
     }
@@ -453,6 +457,11 @@ pub fn convert_scene(
             .get(&mesh_idx)
             .map(|v| v.as_slice())
             .unwrap_or(&[(glam::Mat4::IDENTITY, None)]);
+
+        if world_transforms.is_empty() {
+            log::debug!("Mesh '{}' is hidden in the source, skipping", mesh.name);
+            continue;
+        }
 
         if world_transforms.len() > 1 {
             log::debug!(
