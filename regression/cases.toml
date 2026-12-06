@@ -153,20 +153,40 @@ prefix = "[timings] Denoise "
 report_only = true
 
 [[case]]
+name = "emitter_bsdf_path_traced_box"
+guards = """
+The reference `emitter_mis_box` is measured against: the reference path
+tracer's image of the box by BSDF sampling alone (no light sample: every
+emission a BSDF ray meets at weight 1; `HELIO_REFERENCE_LIGHT_SAMPLES=0`), up
+to 12 bounces, summed over 4800 frames. Refreshed only when the path tracer
+or the scene changes."""
+exe = "emissive_scenes"
+package = "meshes-examples"
+reference_only = true
+runs = 1
+timeout_s = 2400
+env = { HELIO_EMISSIVE_SCENE = "box", HELIO_DEBUG_MODE = "62", HELIO_REFERENCE_MAX_DEPTH = "12", HELIO_REFERENCE_LIGHT_SAMPLES = "0", HELIO_CAPTURE = "{out}/f.png", HELIO_CAPTURE_FRAME = "4800" }
+
+[[case.metric]]
+type = "image"
+id = "lit"
+frames = "f.png"
+
+[[case]]
 name = "emitter_mis_box"
 guards = """
 The energy of multiple importance sampling: the reference path tracer with
 the panel sampled as a light (the emissive meshes' sampler: a light sample of
 the panel and the emission a BSDF ray meets, each weighted by the power
-heuristic) against its image without it (emitter_path_traced_box, recorded by
-BSDF sampling alone), 2400 frames at up to 12 bounces: both count every
-bounce's light once, so their ratio is 1 within the path tracer's noise
-where both techniques ask from the same point. The reference's rays leave a
-hit offset by a share of the path's footprint, which BSDF rays see the panel
-from and light samples do not, so with that offset it reads 0.96 (both with
-the offset's width 0: 1.0016; rendering.md section 8, "As built: step 5",
-Found). Not blessed until the reference's offset is settled. Run by name:
-a path tracer's image."""
+heuristic) against its image by BSDF sampling alone
+(emitter_bsdf_path_traced_box), 2400 frames at up to 12 bounces: both count
+every bounce's light once, so their ratio is 1 within the path tracer's
+noise.
+Guards the reference's multiple importance sampling (each technique's
+weight against the other's density at the same point) and that both
+techniques leave a surface from the same place (the contract's offset of no
+width: with a share of the path's footprint it read 0.960; rendering.md
+section 8, "As built: step 5b"). Run by name: a path tracer's image."""
 exe = "emissive_scenes"
 package = "meshes-examples"
 gate = false
@@ -177,4 +197,4 @@ env = { HELIO_EMISSIVE_SCENE = "box", HELIO_DEBUG_MODE = "62", HELIO_REFERENCE_M
 type = "path_traced"
 id = "lit_pt"
 frames = "f.png"
-reference = "emitter_path_traced_box"
+reference = "emitter_bsdf_path_traced_box"
