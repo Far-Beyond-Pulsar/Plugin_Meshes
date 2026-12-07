@@ -23,6 +23,8 @@ struct Globals {
 }
 
 override HELIO_VIEW_CLIP: bool = false;
+// Whether `fs_main` declares its depth conservative (`conservative_draw_source`).
+override IMPOSTOR_CONSERVATIVE_DEPTH: bool = false;
 
 @group(0) @binding(0) var<storage, read> cameras: array<Camera, 2>;
 @group(0) @binding(1) var<uniform> globals: Globals;
@@ -108,7 +110,10 @@ fn impostor_shade(in: VertexOutput, pixel: ImpostorPixel) -> GBufferDepthOutput 
         discard;
     }
     let clip = camera.proj * (camera.view * world);
-    let depth = clip.z / clip.w;
+    // With the depth declared conservative (`conservative_draw_source`),
+    // never nearer than the box face rasterised here (rounding at a face).
+    let marched = clip.z / clip.w;
+    let depth = select(marched, in.clip.z, IMPOSTOR_CONSERVATIVE_DEPTH && helio_depth_is_nearer(marched, in.clip.z));
     let space_id = instance_coordinate_space(inst.flags);
     let space = coordinate_spaces[space_id];
     let rotation = mat3x3<f32>(space[0].xyz, space[1].xyz, space[2].xyz);

@@ -309,6 +309,22 @@ pub fn cull_source() -> &'static str {
     include_str!("../shaders/impostor_cull.wgsl")
 }
 
+/// [`draw_source`] with the fragment entry's depth declared conservative: a
+/// hit lies inside the proxy box, never nearer than the box face the fragment
+/// rasterised (`fs_main` clamps it so under `IMPOSTOR_CONSERVATIVE_DEPTH`),
+/// so with reversed depth the written
+/// depth is less than or equal to the rasterised one and the depth test may
+/// run before the march. Occluded proxy fragments are then never marched.
+/// Needs `SHADER_EARLY_DEPTH_TEST` on the device.
+pub fn conservative_draw_source() -> String {
+    debug_assert_eq!(helio_core::depth::NEARER_EQUAL, wgpu::CompareFunction::GreaterEqual);
+    draw_source().replacen(
+        "@fragment\nfn fs_main(",
+        "@fragment @early_depth_test(less_equal)\nfn fs_main(",
+        1,
+    )
+}
+
 /// The drawer's shader as given to the shader loader.
 pub fn draw_source() -> String {
     format!(
@@ -587,7 +603,14 @@ impl ImpostorGBufferPass {
             ],
         });
         let atlas = atlas_layout(device);
-        let source = draw_source();
+        let conservative = device
+            .features()
+            .contains(wgpu::Features::SHADER_EARLY_DEPTH_TEST);
+        let source = if conservative {
+            conservative_draw_source()
+        } else {
+            draw_source()
+        };
         let module = helio_core::shader::module_with(
             device,
             "Impostor GBuffer",
@@ -604,6 +627,7 @@ impl ImpostorGBufferPass {
             f64::from(u8::from(view.clipped)),
         )];
         constants.extend(march.constants());
+        constants.push(("IMPOSTOR_CONSERVATIVE_DEPTH", f64::from(u8::from(conservative))));
         let targets = helio_frame_api::gbuffer::color_targets();
         let pipeline = helio_core::shader::create_render_pipeline_deferred(
             device,
