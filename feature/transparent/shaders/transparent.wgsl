@@ -209,12 +209,39 @@ fn transparent_project(p: vec4<f32>) -> vec3<f32> {
     return vec3<f32>(helio_ndc_to_uv(clip.xy / clip.w), 1.0);
 }
 
+// World point `p` on the screen: its position (xy), depth (z) and whether it
+// is in front of the eye and on the screen (w).
+fn transparent_project_depth(p: vec3<f32>) -> vec4<f32> {
+    let clip = cameras[0].view_proj * vec4<f32>(p, 1.0);
+    if clip.w <= 1.0e-6 { return vec4<f32>(0.0); }
+    let uv = helio_ndc_to_uv(clip.xy / clip.w);
+    let on = all(uv >= vec2<f32>(0.0)) && all(uv <= vec2<f32>(1.0));
+    return vec4<f32>(uv, clip.z / clip.w, select(0.0, 1.0, on));
+}
+
+// Whether the ray's point `q` (`transparent_project_depth`) has passed behind
+// the opaque scene: the scene there is nearer than it, and is no occluder in
+// front of the glass surface (`surface_depth`).
+fn transparent_ray_behind_scene(q: vec4<f32>, surface_depth: f32) -> bool {
+    let seen = transparent_depth_at(q.xy);
+    return !helio_is_sky(seen) && !helio_depth_is_nearer(seen, surface_depth)
+        && helio_depth_is_nearer(seen, q.z);
+}
+
+// Steps a refracted ray takes through the depth buffer, and halvings of the
+// step it crosses the scene in.
+const TRANSPARENT_RAY_STEPS: i32 = 12;
+const TRANSPARENT_RAY_HALVINGS: i32 = 4;
+
 // The ray leaving a refracting surface at `exit` along `dir`, seen in the
-// opaque scene: the scene behind the surface's own pixel `uv` is `reach`
-// metres from the surface (its depth sample), so the ray meets the scene
-// about that far along `dir`. A ray that leaves the screen or lands on
-// something in front of the surface takes the screen's edge, or the sky
-// where the edge is sky.
+// opaque scene: it is marched through the depth buffer out to twice the
+// distance to the scene behind the surface's own pixel (its depth sample), in
+// even steps, and the step where it passes behind the scene is halved down to
+// where it meets it. (Taking that distance alone lands on the wrong surface
+// where the ray crosses from one to another, the ground in front of a wall:
+// a stair-step.) A ray that meets nothing in its march keeps that distance. A
+// ray that leaves the screen or lands on something in front of the surface
+// takes the screen's edge, or the sky where the edge is sky.
 fn transparent_behind(uv: vec2<f32>, surface_depth: f32, exit: vec3<f32>, dir: vec3<f32>) -> Behind {
     var out: Behind;
     out.dir = dir;
@@ -231,6 +258,27 @@ fn transparent_behind(uv: vec2<f32>, surface_depth: f32, exit: vec3<f32>, dir: v
         let behind = helio_world_from_depth(cameras[0].view_proj_inv, uv, behind_depth);
         let surface = helio_world_from_depth(cameras[0].view_proj_inv, uv, surface_depth);
         out.reach = max(length(behind - surface), 0.0);
+        let far = clamp(out.reach * 2.0, 0.05, 1000.0);
+        var near_t = 0.0;
+        var cross_t = -1.0;
+        for (var i = 1; i <= TRANSPARENT_RAY_STEPS; i++) {
+            let t = far * f32(i) / f32(TRANSPARENT_RAY_STEPS);
+            let q = transparent_project_depth(exit + dir * t);
+            if q.w < 0.5 { break; }
+            if transparent_ray_behind_scene(q, surface_depth) { cross_t = t; break; }
+            near_t = t;
+        }
+        if cross_t > 0.0 {
+            for (var h = 0; h < TRANSPARENT_RAY_HALVINGS; h++) {
+                let mid = 0.5 * (near_t + cross_t);
+                if transparent_ray_behind_scene(transparent_project_depth(exit + dir * mid), surface_depth) {
+                    cross_t = mid;
+                } else {
+                    near_t = mid;
+                }
+            }
+            out.reach = cross_t;
+        }
         goal = vec4<f32>(exit + dir * out.reach, 1.0);
     }
     let projected = transparent_project(goal);
