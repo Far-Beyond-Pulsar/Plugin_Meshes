@@ -35,14 +35,15 @@ enable wgpu_binding_array;
 //                 shader resolved itself), a: sum of w * coverage
 //   transmittance rgb: product of what each layer lets through of the scene
 //                 behind, by colour; a: product of (1 - coverage)
-//   refraction    sum of k * (screen offset, blur level) and of k, k the
-//                 layer's refracting weight (0 for a surface that is no glass)
+//   refraction    xy: sum of coverage * screen offset (the layers' bends add
+//                 up), z: sum of k * blur level, a: sum of k, k the layer's
+//                 refracting weight (0 for a surface that is no glass)
 //
 // The composite (`oit_composite.wgsl`) reads the opaque scene behind at the
-// averaged refraction offset, blurred by the averaged level, multiplies it by
+// summed refraction offset, blurred by the averaged level, multiplies it by
 // the transmittance and adds the normalised radiance. One layer is exact;
-// overlapping layers average their radiance and refraction, multiply their
-// transmittance exactly.
+// overlapping layers average their radiance, add their bends and multiply
+// their transmittance exactly.
 
 struct Globals {
     frame:             u32,
@@ -252,32 +253,81 @@ fn transparent_behind(uv: vec2<f32>, surface_depth: f32, exit: vec3<f32>, dir: v
     return out;
 }
 
-// How far light crosses a glass body entering at this front face (the
-// distance to the nearest back face behind it, metres); -1 where no back face
-// is drawn at its pixel; -2 where the nearest back face lies in front of this
-// face (a far wall of a hollow body seen through its near wall, or glass seen
-// through other glass), whose own extent the one back-face layer cannot say.
-fn transparent_glass_path(uv: vec2<f32>, front_depth: f32) -> f32 {
+// How far light crosses a glass body entering at this front face (x: the
+// distance to the nearest back face behind it, metres) and which back-face
+// layer that face is in (y: 0 the first, 1 the second). x is -1 where no back
+// face is drawn at its pixel; -2 where this face lies behind both back-face
+// layers (a hollow body's far wall seen through its near wall: a wall, not a
+// body); -3 where it lies behind the first and the second layer is not drawn
+// (`concave_glass` off), whose own extent the one layer cannot say.
+fn transparent_glass_path(uv: vec2<f32>, front_depth: f32) -> vec2<f32> {
     let dims = vec2<f32>(textureDimensions(glass_back));
     let texel = clamp(vec2<i32>(uv * dims), vec2<i32>(0), vec2<i32>(dims) - vec2<i32>(1));
     let back_depth = textureLoad(glass_back, texel, 0);
     if helio_is_sky(back_depth) {
-        return -1.0;
+        return vec2<f32>(-1.0, 0.0);
     }
     if !helio_depth_is_nearer(front_depth, back_depth) {
         // Behind the first back face: the second one, where there is one
-        // behind this face (a concave body re-entered, a hollow body's far
-        // wall).
+        // behind this face (a concave body re-entered, a liquid in a glass,
+        // a hollow body's far wall).
+        if textureDimensions(glass_back_second).x <= 1u {
+            return vec2<f32>(-3.0, 0.0);
+        }
         let second = textureLoad(glass_back_second, texel, 0);
         if helio_is_sky(second) || !helio_depth_is_nearer(front_depth, second) {
-            return -2.0;
+            return vec2<f32>(-2.0, 0.0);
         }
         let front = helio_world_from_depth(cameras[0].view_proj_inv, uv, front_depth);
-        return length(helio_world_from_depth(cameras[0].view_proj_inv, uv, second) - front);
+        return vec2<f32>(length(helio_world_from_depth(cameras[0].view_proj_inv, uv, second) - front), 1.0);
     }
     let front = helio_world_from_depth(cameras[0].view_proj_inv, uv, front_depth);
     let back = helio_world_from_depth(cameras[0].view_proj_inv, uv, back_depth);
-    return length(back - front);
+    return vec2<f32>(length(back - front), 0.0);
+}
+
+// The world point of a back-face layer's texel (its depth `depth`).
+fn transparent_back_point(texel: vec2<i32>, dims: vec2<f32>, depth: f32) -> vec3<f32> {
+    let uv = (vec2<f32>(texel) + 0.5) / dims;
+    return helio_world_from_depth(cameras[0].view_proj_inv, uv, depth);
+}
+
+// The depth of a back-face layer (0 the first, 1 the second) at `texel`.
+fn transparent_back_depth(layer: f32, texel: vec2<i32>) -> f32 {
+    if layer > 0.5 {
+        return textureLoad(glass_back_second, texel, 0);
+    }
+    return textureLoad(glass_back, texel, 0);
+}
+
+// The outward normal of the back face where light that entered at `uv` leaves
+// the body (back-face layer `layer`), from that layer's depths: the texel's
+// neighbours on each axis, the one on the same surface (the nearer depth).
+// Zero where the neighbours are no back face (the body's silhouette).
+fn transparent_back_normal(uv: vec2<f32>, layer: f32, eye_to: vec3<f32>) -> vec3<f32> {
+    let dims = vec2<f32>(textureDimensions(glass_back));
+    let size = vec2<i32>(dims) - vec2<i32>(1);
+    let texel = clamp(vec2<i32>(uv * dims), vec2<i32>(0), size);
+    let d0 = transparent_back_depth(layer, texel);
+    let p0 = transparent_back_point(texel, dims, d0);
+    var axes: array<vec3<f32>, 2>;
+    for (var a = 0; a < 2; a++) {
+        let step = select(vec2<i32>(0, 1), vec2<i32>(1, 0), a == 0);
+        let tp = clamp(texel + step, vec2<i32>(0), size);
+        let tm = clamp(texel - step, vec2<i32>(0), size);
+        let dp = transparent_back_depth(layer, tp);
+        let dm = transparent_back_depth(layer, tm);
+        let p_ok = !helio_is_sky(dp) && any(tp != texel);
+        let m_ok = !helio_is_sky(dm) && any(tm != texel);
+        if !p_ok && !m_ok { return vec3<f32>(0.0); }
+        let use_p = p_ok && (!m_ok || abs(dp - d0) <= abs(dm - d0));
+        axes[a] = select(p0 - transparent_back_point(tm, dims, dm), transparent_back_point(tp, dims, dp) - p0, use_p);
+    }
+    let n = cross(axes[0], axes[1]);
+    if dot(n, n) < 1.0e-20 { return vec3<f32>(0.0); }
+    // A back face's outward normal points away from the eye.
+    let unit = normalize(n);
+    return select(-unit, unit, dot(unit, eye_to) >= 0.0);
 }
 
 // The back-face pass's vertex stage draws with `vs_main`; it writes depth
@@ -369,10 +419,12 @@ fn fs_main(input: VertexOutput) -> TransparentOutput {
     if transmits > 0.0 {
         let thickness = glass.thickness * input.world_scale;
         let surface_uv = input.clip_position.xy / vec2<f32>(textureDimensions(scene_depth));
-        // Into the volume, and out again where a convex body of this
-        // thickness would let it out (a sphere's chord, the exit normal the
-        // entry normal mirrored about the ray); a thin wall's two faces
-        // cancel: straight through.
+        // Into the volume, and out again through the body's back face: its
+        // normal from the back-face layer where that face is drawn (a thin
+        // wall's two faces then cancel: a parallel slab; a solid body bends
+        // as a lens), else where a convex body of this thickness would let it
+        // out (a sphere's chord: the exit normal the entry normal mirrored
+        // about the ray).
         var dir = -V;
         var exit = input.world_position;
         var path = 0.0;
@@ -385,12 +437,19 @@ fn fs_main(input: VertexOutput) -> TransparentOutput {
             // (a two-sided surface), a convex body of the material's
             // thickness.
             let measured = transparent_glass_path(surface_uv, input.clip_position.z);
-            let unmeasured = select(thickness * max(dot(-N, inside), 0.0), 0.0, measured < -1.5);
-            path = select(unmeasured, measured, measured >= 0.0);
+            let unmeasured = select(thickness * max(dot(-N, inside), 0.0), 0.0, measured.x < -1.5);
+            path = select(unmeasured, measured.x, measured.x >= 0.0);
             exit = input.world_position + inside * path;
-            let n_exit = normalize(N - 2.0 * dot(N, inside) * inside);
+            var n_exit = normalize(N - 2.0 * dot(N, inside) * inside);
+            if measured.x >= 0.0 {
+                let n_back = transparent_back_normal(surface_uv, measured.y, from_camera);
+                if dot(n_back, n_back) > 0.5 { n_exit = n_back; }
+            }
             let out_dir = refract(inside, -n_exit, glass.ior);
             dir = select(reflect(inside, -n_exit), out_dir, dot(out_dir, out_dir) > 0.5);
+            // Behind both back-face layers: a hollow body's far wall, a wall
+            // (straight through), not a body.
+            if measured.x < -1.5 && measured.x > -2.5 { dir = -V; }
         }
         // The colour tints the light that crosses the body once. A body with a
         // volume is its front faces: the whole colour there. Thin glass is
@@ -436,10 +495,14 @@ fn fs_main(input: VertexOutput) -> TransparentOutput {
     let coverage = max(1.0 - (transmittance.r + transmittance.g + transmittance.b) / 3.0, 1.0 / 64.0);
     let w = transparent_weight(length(from_camera));
     let k = w * alpha * transmits * refraction.w;
+    // The layers' bends add up (light crosses each in turn: a liquid's lens
+    // behind a bottle's thin walls is the liquid's), each in the share of the
+    // pixel it covers; the blur level is their average.
+    let bend = alpha * select(0.0, 1.0, transmits > 0.0) * refraction.w;
     return TransparentOutput(
         vec4<f32>(layer_radiance * w, coverage * w),
         vec4<f32>(vec3<f32>(1.0) - transmittance, coverage),
-        vec4<f32>(refraction.xy * k, refraction.z * k, k),
+        vec4<f32>(refraction.xy * bend, refraction.z * k, k),
         vec4<f32>(coverage),
     );
 }

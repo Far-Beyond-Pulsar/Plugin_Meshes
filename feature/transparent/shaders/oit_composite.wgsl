@@ -1,5 +1,5 @@
 // Resolves the transparent layers (`transparent.wgsl`) over the opaque scene
-// colour: the scene behind, read where the layers' averaged refraction sends
+// colour: the scene behind, read where the layers' summed refraction sends
 // it and blurred by their averaged level, times their coloured transmittance,
 // plus their normalised radiance.
 struct VertexOutput {
@@ -41,7 +41,7 @@ fn fs_main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     var behind = scene.rgb;
     if refracted.a > 1.0e-6 {
         let dims = vec2<f32>(textureDimensions(scene_color));
-        let uv = clamp(position.xy / dims + refracted.xy / refracted.a, vec2<f32>(0.0), vec2<f32>(1.0));
+        let uv = clamp(position.xy / dims + refracted.xy, vec2<f32>(0.0), vec2<f32>(1.0));
         let level = refracted.z / refracted.a;
         behind = textureSampleLevel(scene_color, linear_clamp, uv, 0.0).rgb;
         let levels = f32(textureNumLevels(background));
