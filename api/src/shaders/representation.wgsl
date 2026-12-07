@@ -2,12 +2,25 @@
 // `REPRESENTATION_SNIPPET`, `//!use mesh_representation`, with the Helio
 // prelude's `Camera`).
 
+// `helio_mesh_api::IMPOSTOR_SWITCH_FULL_RADIUS`: a mesh with a bounding radius
+// of at least this many metres switches at the full switch width; a smaller one
+// at a width in proportion to its radius, so it switches no nearer than such a
+// mesh would. A grass clump a few metres away stays geometry (its contact
+// shadows and its gaps), while far away it is an impostor.
+const MESH_SWITCH_FULL_RADIUS: f32 = 4.0;
+
+// The switch width, in pixels, of a mesh of bounding `radius`.
+fn mesh_impostor_switch_width(radius: f32, switch_pixels: f32) -> f32 {
+    return switch_pixels * min(1.0, radius / MESH_SWITCH_FULL_RADIUS);
+}
+
 // How wide a bounding sphere of `radius` at `distance_` from the eye is in a
-// view `view_height` pixels high, as a fraction of `switch_pixels` (an
-// orthographic view's distance does not matter). Negative without a switch;
-// huge from inside the sphere.
+// view `view_height` pixels high, as a fraction of its switch width
+// (`mesh_impostor_switch_width`; an orthographic view's distance does not
+// matter). Negative without a switch; huge from inside the sphere.
 fn mesh_impostor_switch_ratio(camera: Camera, radius: f32, distance_: f32, view_height: f32, switch_pixels: f32) -> f32 {
-    if switch_pixels <= 0.0 {
+    let width = mesh_impostor_switch_width(radius, switch_pixels);
+    if !(width > 0.0) {
         return -1.0;
     }
     var reach = 1.0;
@@ -17,7 +30,7 @@ fn mesh_impostor_switch_ratio(camera: Camera, radius: f32, distance_: f32, view_
         }
         reach = distance_;
     }
-    return radius * abs(camera.proj[1][1]) * view_height / (switch_pixels * reach);
+    return radius * abs(camera.proj[1][1]) * view_height / (width * reach);
 }
 
 // Whether a ready impostor draws that sphere: it is no wider than

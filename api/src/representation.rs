@@ -80,6 +80,21 @@ pub const REPRESENTATION_ROWS_SNIPPET: helio_core::shader::ShaderSnippet = helio
 pub const REPRESENTATION_SNIPPET: helio_core::shader::ShaderSnippet =
     helio_core::wgsl_snippet!("//!use mesh_representation", "shaders/representation.wgsl");
 
+/// A mesh whose bounding radius is at least this many metres switches to its
+/// impostor at the full [`ImpostorSwitch::pixels`] width; a smaller one at a
+/// width in proportion to its radius (`mesh_impostor_switch_width`), so it
+/// switches no nearer than a mesh of this radius would. With the default 512 px
+/// switch at a 1080-line view that is about 15 m: a grass clump a few metres
+/// away keeps its geometry (contact shadows, gaps between blades) and only
+/// distant ones become impostors. Trees (radius 5 to 15 m) are unaffected.
+pub const IMPOSTOR_SWITCH_FULL_RADIUS: f32 = 4.0;
+
+/// The switch width, in pixels, of a mesh of bounding `radius` (the CPU twin
+/// of `mesh_impostor_switch_width`).
+pub fn impostor_switch_width(radius: f32, switch: ImpostorSwitch) -> f32 {
+    switch.pixels * (radius / IMPOSTOR_SWITCH_FULL_RADIUS).min(1.0)
+}
+
 /// The CPU twin of `mesh_impostor_takes` for a perspective view: `distance`
 /// from the eye to the sphere's centre, `projection_y` the projection
 /// matrix's `[1][1]`.
@@ -90,9 +105,8 @@ pub fn impostor_takes(
     view_height: f32,
     switch: ImpostorSwitch,
 ) -> bool {
-    switch.pixels > 0.0
-        && distance > radius
-        && radius * projection_y.abs() * view_height <= switch.pixels * distance
+    let width = impostor_switch_width(radius, switch);
+    width > 0.0 && distance > radius && radius * projection_y.abs() * view_height <= width * distance
 }
 
 /// The menu category of the mesh impostors' debug views.
@@ -174,6 +188,31 @@ mod tests {
         // Never from inside, and never without an impostor drawer.
         assert!(!impostor_takes(1.0, 5.0, p, 1.0, switch));
         assert!(!impostor_takes(1e6, 5.0, p, 1080.0, ImpostorSwitch::default()));
+    }
+
+    #[test]
+    fn a_small_mesh_switches_no_nearer_than_a_full_radius_mesh() {
+        let switch = ImpostorSwitch {
+            pixels: 512.0,
+            ..ImpostorSwitch::default()
+        };
+        let p = 1.0 / (30.0f32.to_radians()).tan();
+        let full = IMPOSTOR_SWITCH_FULL_RADIUS;
+        // The distance a full-radius mesh switches at.
+        let at = full * p * 1080.0 / 512.0;
+        for radius in [0.1, 0.4, 1.0, 2.5, full] {
+            assert!(!impostor_takes(at * 0.99, radius, p, 1080.0, switch), "{radius}");
+            assert!(impostor_takes(at * 1.01, radius, p, 1080.0, switch), "{radius}");
+        }
+        // At or past the full radius the width is the switch's.
+        assert_eq!(impostor_switch_width(full * 3.0, switch), 512.0);
+        assert_eq!(impostor_switch_width(full * 0.25, switch), 128.0);
+    }
+
+    #[test]
+    fn the_wgsl_full_radius_is_the_rust_one() {
+        let wgsl = include_str!("shaders/representation.wgsl");
+        assert!(wgsl.contains(&format!("const MESH_SWITCH_FULL_RADIUS: f32 = {IMPOSTOR_SWITCH_FULL_RADIUS:?};")));
     }
 
     #[test]
