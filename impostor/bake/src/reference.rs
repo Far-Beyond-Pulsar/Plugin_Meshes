@@ -9,7 +9,8 @@
 use crate::{Bvh, Hit, Mesh};
 use glam::{Vec2, Vec3};
 use helio_impostor_format::{
-    frame_basis, frame_dir, oct_decode, pick_frames, Impostor, ViewMapping, MAP_COLOUR, MAP_DEPTH,
+    frame_basis, frame_bounds, frame_dir, oct_decode, pick_frames, FrameBounds, Impostor, ViewMapping,
+    MAP_COLOUR, MAP_DEPTH,
     MAP_NORMAL, MAP_SURFACE,
 };
 use rayon::prelude::*;
@@ -173,13 +174,15 @@ fn fetch(impostor: &Impostor, map: usize, level: u32, cell: [u32; 2], uv: Vec2) 
 }
 
 /// March `origin + direction * t` against view `cell`.
+#[allow(clippy::too_many_arguments)]
 fn march(
     impostor: &Impostor,
+    bounds: &[FrameBounds],
     level: u32,
     cell: [u32; 2],
     origin: Vec3,
     direction: Vec3,
-    (t0, t1): (f32, f32),
+    range: (f32, f32),
     threshold: f32,
 ) -> Option<(f32, Vec2)> {
     let d = &impostor.desc;
@@ -199,6 +202,7 @@ fn march(
         direction.dot(u) * scale.y,
         direction.dot(f) / d.radius,
     );
+    let (t0, t1) = content_range(impostor, bounds, level, cell, a, b, range)?;
     let inside = |s: Vec3| (0.0..=1.0).contains(&s.x) && (0.0..=1.0).contains(&s.y);
     let solid = |s: Vec3| {
         if !inside(s) {
@@ -242,6 +246,32 @@ fn march(
         previous = t;
     }
     None
+}
+
+/// The part of the frame-space ray `a + b t` within `range` that can meet
+/// view `cell`'s content (`impostor_content_range` in `impostor_march.wgsl`):
+/// its covered texels padded by two texels of `level`, and its depths with the
+/// shell behind them and two levels of 255 either side.
+fn content_range(
+    impostor: &Impostor,
+    bounds: &[FrameBounds],
+    level: u32,
+    cell: [u32; 2],
+    a: Vec3,
+    b: Vec3,
+    range: (f32, f32),
+) -> Option<(f32, f32)> {
+    let d = &impostor.desc;
+    let fb = bounds.get((cell[1] * d.grid + cell[0]) as usize)?;
+    let pad = Vec2::new(d.frame[0] as f32, d.frame[1] as f32).recip() * (2.0 * (1u32 << level) as f32);
+    let lo = Vec3::new(fb.uv_min[0] - pad.x, fb.uv_min[1] - pad.y, fb.depth_min - SHELL - 0.03);
+    let hi = Vec3::new(fb.uv_max[0] + pad.x, fb.uv_max[1] + pad.y, fb.depth_max + 0.03);
+    let step = Vec3::select(b.abs().cmplt(Vec3::splat(1e-20)), Vec3::splat(1e-20), b);
+    let inverse = step.recip();
+    let (p, q) = ((lo - a) * inverse, (hi - a) * inverse);
+    let t0 = range.0.max(p.min(q).max_element());
+    let t1 = range.1.min(p.max(q).min_element());
+    (t0 < t1).then_some((t0, t1))
 }
 
 fn slab(min: Vec3, max: Vec3, origin: Vec3, direction: Vec3) -> Option<(f32, f32)> {
@@ -297,10 +327,12 @@ pub enum Reconstruction {
     Nearest,
 }
 
-/// One sample of the impostor along a ray. `random` picks the view, the
+/// One sample of the impostor along a ray. `bounds` are the atlas's
+/// [`frame_bounds`] (what the runtime uploads beside it); `random` picks the view, the
 /// coverage threshold and (two values) the normal.
 pub fn sample(
     impostor: &Impostor,
+    bounds: &[FrameBounds],
     level: u32,
     reconstruction: Reconstruction,
     origin: Vec3,
@@ -334,7 +366,7 @@ pub fn sample(
         }
     };
     let threshold = 0.03 + 0.94 * random[1];
-    let (t, uv) = march(impostor, level, cell, origin, direction, range, threshold)?;
+    let (t, uv) = march(impostor, bounds, level, cell, origin, direction, range, threshold)?;
     Some(shade(impostor, level, cell, uv, t, [random[2], random[3]]))
 }
 
@@ -414,6 +446,7 @@ pub fn render_impostor(
     sun: Vec3,
 ) -> Vec<Pixel> {
     let level = level_for(impostor, view);
+    let bounds = frame_bounds(impostor);
     (0..view.size * view.size)
         .into_par_iter()
         .map(|p| {
@@ -423,7 +456,7 @@ pub fn render_impostor(
                     let jitter = Vec2::new(random(&mut state), random(&mut state));
                     let (origin, direction) = view_ray(view, impostor, p, jitter);
                     let xi = std::array::from_fn(|_| random(&mut state));
-                    sample(impostor, level, reconstruction, origin, direction, xi)
+                    sample(impostor, &bounds, level, reconstruction, origin, direction, xi)
                         .map(|s| (s.albedo, s.normal, s.occlusion))
                 }),
                 samples,

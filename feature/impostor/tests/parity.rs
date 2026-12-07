@@ -109,10 +109,13 @@ fn the_gpu_march_matches_the_cpu_reference() {
         .collect();
     let (hits, _) = tracer.trace(&device, &queue, &atlas, &rays);
 
+    // The march is bounded by each view's content, as the runtime uploads it.
+    let bounds = helio_impostor_format::frame_bounds(&impostor);
     let (mut cpu_hits, mut disagreed, mut both, mut close) = (0u32, 0u32, 0u32, 0u32);
     for (ray, hit) in rays.iter().zip(&hits) {
         let cpu = sample(
             &impostor,
+            &bounds,
             ray.level,
             Reconstruction::Stochastic,
             Vec3::from_array(ray.origin),
