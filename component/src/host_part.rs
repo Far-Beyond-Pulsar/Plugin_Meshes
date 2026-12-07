@@ -185,6 +185,10 @@ impl RenderHostPart for MeshesHostPart {
         config
     }
 
+    fn pipeline_installed(&mut self) {
+        self.virtual_geometry.runtime().graph_installed();
+    }
+
     fn derivations(
         &mut self,
         device: &Arc<wgpu::Device>,

@@ -60,7 +60,9 @@
 //! ray-traced scene (`crate::ray_scene`). Turning `virtual_geometry` off on an
 //! instance shows its full geometry again (the property hook), as does the
 //! project's mode `Off`, a renderer whose device cannot draw virtual geometry
-//! (`VgRuntime::draws_virtual_geometry`), or a failed build. The fallback is
+//! (`VgRuntime::renderer_decision`), or a failed build. A mesh that stores its
+//! cluster data is loaded with its fallback and bound to it, so its full
+//! geometry is not uploaded at all. The fallback is
 //! written into the world, which every renderer of it draws, so it is shown
 //! only while all of them draw virtual geometry (`WorldRenderers`): a
 //! second viewport with virtual geometry off keeps the full geometry for
@@ -156,8 +158,9 @@ pub struct VgGeometryBytes {
     pub fallback: u64,
 }
 
-/// Whether each renderer of a world draws virtual geometry, by world (its
-/// address) and host. The fallback replaces the full geometry in the world
+/// Whether each renderer of a world draws virtual geometry (`None` until its
+/// graph is built), by world (its address) and host. The fallback replaces the
+/// full geometry in the world
 /// itself, which every renderer of the world draws, so it is shown only when
 /// all of them draw virtual geometry; one that does not (its mode `Off`, a
 /// device without the features) draws the full geometry, and so do the
@@ -165,8 +168,21 @@ pub struct VgGeometryBytes {
 /// agreement two renderers that disagree would swap the same meshes back and
 /// forth every frame.
 struct WorldRenderers {
-    votes: std::sync::Mutex<HashMap<usize, HashMap<u64, bool>>>,
+    votes: std::sync::Mutex<HashMap<usize, HashMap<u64, Option<bool>>>>,
     next_host: std::sync::atomic::AtomicU64,
+}
+
+impl WorldRenderers {
+    /// Whether any renderer said it does not draw virtual geometry.
+    fn any_declines(&self) -> bool {
+        let votes = self
+            .votes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        votes
+            .values()
+            .any(|world| world.values().any(|draws| *draws == Some(false)))
+    }
 }
 
 fn world_renderers() -> &'static WorldRenderers {
@@ -195,8 +211,9 @@ impl WorldVote {
     }
 
     /// Record whether this host's renderer `draws` virtual geometry of
-    /// `world`; whether every renderer of that world does.
-    fn vote(&mut self, world: &World, draws: bool) -> bool {
+    /// `world`; whether every renderer of that world does: `Some(false)` once
+    /// one says no, `None` while none has and some have yet to say.
+    fn vote(&mut self, world: &World, draws: Option<bool>) -> Option<bool> {
         let key = std::ptr::from_ref(world) as usize;
         let mut votes = world_renderers()
             .votes
@@ -208,10 +225,16 @@ impl WorldVote {
         self.world = Some(key);
         let world_votes = votes.entry(key).or_default();
         world_votes.insert(self.host, draws);
-        world_votes.values().all(|draws| *draws)
+        if world_votes.values().any(|draws| *draws == Some(false)) {
+            Some(false)
+        } else if world_votes.values().all(|draws| *draws == Some(true)) {
+            Some(true)
+        } else {
+            None
+        }
     }
 
-    fn leave(votes: &mut HashMap<usize, HashMap<u64, bool>>, world: usize, host: u64) {
+    fn leave(votes: &mut HashMap<usize, HashMap<u64, Option<bool>>>, world: usize, host: u64) {
         if let Some(world_votes) = votes.get_mut(&world) {
             world_votes.remove(&host);
             if world_votes.is_empty() {
@@ -254,9 +277,8 @@ pub struct VirtualGeometryHost {
     /// Generated full geometry kept while its instances show their fallback,
     /// shared by them.
     owned: HashMap<u128, Weak<MeshGeometry>>,
-    /// Whether the last sync showed fallbacks (every renderer of the world
-    /// drew virtual geometry).
-    drawn: bool,
+    /// What the last sync's vote said of the world's renderers.
+    drawn: Option<bool>,
     /// The GPU bytes of the contents in use ([`Self::geometry_bytes`]).
     bytes: VgGeometryBytes,
     /// `StaticMeshComponent`'s change journal (`None` until the first scan).
@@ -283,7 +305,7 @@ impl VirtualGeometryHost {
             dirty: HashSet::new(),
             swaps: VecDeque::new(),
             owned: HashMap::new(),
-            drawn: false,
+            drawn: None,
             bytes: VgGeometryBytes::default(),
             cursor: None,
             changes: Vec::new(),
@@ -346,7 +368,7 @@ impl VirtualGeometryHost {
         // Fallbacks shown (this renderer and every other renderer of the
         // world draw virtual geometry) started or stopped: every instance may
         // swap.
-        let drawn = self.vote.vote(world, self.runtime.draws_virtual_geometry());
+        let drawn = self.vote.vote(world, self.runtime.renderer_decision());
         if drawn != self.drawn {
             self.drawn = drawn;
             self.dirty.extend(self.instances.keys().copied());
@@ -381,7 +403,7 @@ impl VirtualGeometryHost {
                 Some(HostAsset::Ready(bytes)) => {
                     let source: Arc<dyn VgeoSource> = bytes.clone();
                     self.runtime.request_asset(content, source);
-                    if drawn {
+                    if drawn == Some(true) {
                         let bytes = bytes.clone();
                         self.ask_cut(world, content, entity, bytes, fallback_error, revision);
                     }
@@ -397,21 +419,34 @@ impl VirtualGeometryHost {
                 continue;
             };
             let failed = matches!(self.assets.get(&instance.content), Some(HostAsset::Failed));
-            if instance.wanted && drawn && !failed {
-                if let Some((fallback, _)) = self
-                    .fallbacks
-                    .get(&instance.content)
-                    .and_then(|f| f.current.as_ref())
-                {
-                    if instance.shows != fallback.key.0 {
-                        self.swaps
-                            .push_back((entity, Swap::Fallback(instance.content, fallback.clone())));
+            let show = if instance.wanted && !failed {
+                drawn
+            } else {
+                Some(false)
+            };
+            match show {
+                Some(true) => {
+                    // No fallback yet: it keeps what it shows (its full
+                    // geometry, or the previous fallback while a new one is
+                    // cut).
+                    if let Some((fallback, _)) = self
+                        .fallbacks
+                        .get(&instance.content)
+                        .and_then(|f| f.current.as_ref())
+                    {
+                        if instance.shows != fallback.key.0 {
+                            self.swaps.push_back((
+                                entity,
+                                Swap::Fallback(instance.content, fallback.clone()),
+                            ));
+                        }
                     }
                 }
-                // No fallback yet: it keeps what it shows (its full geometry,
-                // or the previous fallback while a new one is cut).
-            } else if instance.showing_fallback {
-                self.swaps.push_back((entity, Swap::Full));
+                Some(false) if instance.showing_fallback => {
+                    self.swaps.push_back((entity, Swap::Full));
+                }
+                // No renderer has said yet: it keeps what it shows.
+                _ => {}
             }
         }
         self.measure(world, mirror);
@@ -513,6 +548,18 @@ impl VirtualGeometryHost {
         let Some(mesh) = world.get::<StaticMeshComponent>(entity) else {
             return;
         };
+        // The cut the asset was loaded with: the job below then only checks
+        // its error bound.
+        if fallback.current.is_none() {
+            fallback.current = world
+                .asset_payload::<LoadedMesh>(mesh.mesh)
+                .filter(|loaded| loaded.content_id == content)
+                .and_then(|loaded| loaded.fallback.clone());
+            if fallback.current.is_some() {
+                self.dirty
+                    .extend(self.by_content.get(&content).into_iter().flatten());
+            }
+        }
         fallback.asked = Some(asked);
         fallback.failed = false;
         fallback.job = Some(spawn_cut(
@@ -719,7 +766,7 @@ pub fn memory_rows() -> Vec<engine_backend::services::memory_owners::MemoryRow> 
 /// The content a mesh asks virtual geometry for: its full geometry's key,
 /// when `virtual_geometry` is set, its geometry is bound and it may be
 /// virtual geometry at all.
-fn wanted_content(mesh: &StaticMeshComponent) -> Option<u128> {
+pub(crate) fn wanted_content(mesh: &StaticMeshComponent) -> Option<u128> {
     let content = mesh.source_key().0;
     (mesh.virtual_geometry
         && content != 0
@@ -822,6 +869,38 @@ fn fallback_geometry(
         indices: lod.indices.as_slice().into(),
         sections,
     }
+}
+
+/// The fallback of the mesh file at `path`, cut as the asset is loaded (on a
+/// loader thread) from the cluster data it stores, with the error bound it was
+/// cut at: instances that draw virtual geometry are bound to it, so their full
+/// geometry is never uploaded. `None` where virtual geometry is off, a renderer
+/// declined it, or the mesh stores no current cluster data (the host builds it
+/// and swaps).
+pub(crate) fn load_fallback(
+    path: &Path,
+    content: u128,
+    sections: &[MeshSection],
+    asset_error: Option<f32>,
+) -> Option<(Arc<MeshGeometry>, f32)> {
+    use crate::vg_settings::{VirtualGeometryMode, VirtualGeometrySettings};
+    if content == 0 || world_renderers().any_declines() {
+        return None;
+    }
+    let settings =
+        VirtualGeometrySettings::from_config(engine_state::settings::global_config()).sanitized();
+    if settings.mode == VirtualGeometryMode::Off {
+        return None;
+    }
+    let (lo, hi) = VirtualGeometrySettings::FALLBACK_RELATIVE_ERROR_RANGE;
+    let error = asset_error
+        .filter(|e| e.is_finite())
+        .unwrap_or(settings.fallback_relative_error)
+        .clamp(lo, hi);
+    let source = load_stored(&Store::Embedded(path.to_path_buf()), content)?;
+    let proxy = helio_vg_stream::build_proxy(&source, &ProxyOptions::fallback(error), None).ok()?;
+    let geometry = fallback_geometry(fallback_key(content, error), proxy.lods.first()?, sections);
+    Some((Arc::new(geometry), error))
 }
 
 /// Cut `content`'s fallback as a background task: read the mesh asset's
@@ -981,8 +1060,9 @@ fn spawn_build(
     let (tx, rx) = mpsc::channel();
     let store = store_for(&mesh.mesh_asset, content);
     let name = display_name(&mesh.mesh_asset, content);
-    let vertices = mesh.source_vertices().to_vec();
-    let indices = mesh.source_indices().to_vec();
+    // Shared with the component, not copied: a stored hierarchy reads neither.
+    let vertices = mesh.source_shared_vertices();
+    let indices = mesh.source_shared_indices();
     let sections: Vec<(u32, u32)> = mesh
         .source_sections()
         .iter()
@@ -1005,15 +1085,24 @@ fn spawn_build(
 /// The stored `.vgeo` for `content`, if it is current (same content id and
 /// cook revision).
 fn load_stored(store: &Store, content: u128) -> Option<VgeoBytes> {
-    let bytes = match store {
+    // Read where it lies when the file system can, so a mesh's cluster data
+    // costs its tables in memory, and each page only while it is uploaded.
+    let streams = engine_fs::virtual_fs::open_read_streams;
+    let loaded = match store {
+        Store::Embedded(path) if streams(path) => {
+            VgeoBytes::open_reader(crate::mesh_cache::EmbeddedVgeoReader::open(path)?)
+        }
         Store::Embedded(path) => {
             let file = engine_fs::virtual_fs::read_file(path).ok()?;
-            crate::mesh_cache::embedded_vgeo(&file)?.to_vec()
+            VgeoBytes::new(crate::mesh_cache::embedded_vgeo(&file)?.to_vec())
         }
-        Store::Cache(path) => engine_fs::virtual_fs::read_file(path).ok()?,
+        Store::Cache(path) if streams(path) => {
+            VgeoBytes::open_reader(engine_fs::virtual_fs::open_read(path).ok()?)
+        }
+        Store::Cache(path) => VgeoBytes::new(engine_fs::virtual_fs::read_file(path).ok()?),
         Store::None => return None,
-    };
-    let loaded = VgeoBytes::new(bytes).ok()?;
+    }
+    .ok()?;
     (loaded.header().content_id == content_words(content)
         && helio_vg_build::is_current_cook(&loaded.header()))
     .then_some(loaded)
@@ -1083,7 +1172,13 @@ fn build_or_load(
         Store::None => Err("no project is open".into()),
     };
     match saved {
-        Ok(path) => tracing::info!("virtual geometry: saved to {}", path.display()),
+        Ok(path) => {
+            tracing::info!("virtual geometry: saved to {}", path.display());
+            // Read from the file from now on, not from the built image.
+            if let Some(stored) = load_stored(store, content) {
+                return Ok(Arc::new(stored));
+            }
+        }
         // The data is still used this run (a read-only project, a mesh that
         // changed on disk meanwhile); it is built again next time.
         Err(error) => tracing::warn!("virtual geometry: not saved ({error}); built again next run"),
@@ -1188,24 +1283,36 @@ mod tests {
         let mut vg = WorldVote::new();
         let mut classic = WorldVote::new();
         let mut elsewhere = WorldVote::new();
-        assert!(vg.vote(&world, true), "a lone VG renderer shows fallbacks");
-        assert!(!elsewhere.vote(&other_world, false));
-        assert!(vg.vote(&world, true), "another world's renderer has no say");
-        assert!(!classic.vote(&world, false));
-        assert!(
-            !vg.vote(&world, true),
+        let (yes, no) = (Some(true), Some(false));
+        assert_eq!(
+            vg.vote(&world, yes),
+            yes,
+            "a lone VG renderer shows fallbacks"
+        );
+        assert_eq!(elsewhere.vote(&other_world, no), no);
+        assert_eq!(
+            vg.vote(&world, yes),
+            yes,
+            "another world's renderer has no say"
+        );
+        assert_eq!(classic.vote(&world, None), None, "it has yet to say");
+        assert_eq!(classic.vote(&world, no), no);
+        assert_eq!(
+            vg.vote(&world, yes),
+            no,
             "a classic renderer of the world vetoes"
         );
         drop(classic);
-        assert!(vg.vote(&world, true), "the vote left with its renderer");
+        assert_eq!(vg.vote(&world, yes), yes, "the vote left with its renderer");
         // Drawing another world moves the vote.
         let mut moving = WorldVote::new();
-        assert!(!moving.vote(&world, false));
-        assert!(
-            !moving.vote(&other_world, true),
+        assert_eq!(moving.vote(&world, no), no);
+        assert_eq!(
+            moving.vote(&other_world, yes),
+            no,
             "the other world's classic renderer vetoes"
         );
-        assert!(vg.vote(&world, true));
+        assert_eq!(vg.vote(&world, yes), yes);
     }
 
     /// The swap and its way back: a generated mesh's instances show the

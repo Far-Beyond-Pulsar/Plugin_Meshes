@@ -252,6 +252,9 @@ pub struct LoadedMesh {
     pub bounds_local: [f32; 4],
     /// The content id the file was read as (0 when it has none).
     pub content_id: u128,
+    /// The virtual-geometry fallback cut as the file was loaded, with its
+    /// error bound: what an instance that draws virtual geometry is bound to.
+    pub fallback: Option<(Arc<MeshGeometry>, f32)>,
 }
 
 /// A view's lease on a streamed mesh's geometry in SceneDB's shared GPU
@@ -288,7 +291,11 @@ impl LoadedMesh {
             .iter()
             .map(|slot| slot.name.len())
             .sum::<usize>();
+        let fallback = self.fallback.as_ref().map_or(0, |(geometry, _)| {
+            std::mem::size_of_val(&*geometry.vertices) + std::mem::size_of_val(&*geometry.indices)
+        });
         geometry
+            .saturating_add(fallback)
             .saturating_add(sections)
             .saturating_add(std::mem::size_of::<crate::mesh_cache::MeshLocalBounds>())
             .saturating_add(material_metadata)
@@ -481,9 +488,16 @@ fn load_mesh_asset_data(source: &str) -> Result<LoadedMesh, String> {
         sections,
         material_slots,
         bounds,
-        ..
+        settings,
     } = upload;
+    let fallback = crate::virtual_geometry_host::load_fallback(
+        path,
+        content_id,
+        &sections,
+        settings.vg_fallback_error,
+    );
     Ok(LoadedMesh {
+        fallback,
         vertices: geometry.vertices.into(),
         indices: geometry.indices.into(),
         sections,
@@ -525,6 +539,16 @@ fn bind_mesh_asset(component: &mut StaticMeshComponent, view: &AssetView) {
         // No content id from the file: this load of this asset.
         (view.id.0 ^ u128::from(view.version).rotate_left(64)).max(1)
     });
+    // An instance that draws virtual geometry shows the fallback from the
+    // start, so its full geometry is never uploaded. The virtual-geometry host
+    // shows the full one again where a renderer cannot draw clusters.
+    if let Some((fallback, _)) = &mesh.fallback {
+        if crate::virtual_geometry_host::wanted_content(component) == Some(mesh.content_id) {
+            let key = MeshGeometryKey(mesh.content_id);
+            let full = Arc::clone(&mesh);
+            component.show_fallback(fallback, |_| FullGeometry::Asset { key, mesh: full });
+        }
+    }
 }
 
 /// The "no mesh" geometry: what a component without a loadable mesh shows.
@@ -1381,6 +1405,20 @@ impl StaticMeshComponent {
         self.full_geometry
             .as_ref()
             .map_or(&self.mesh_sections, FullGeometry::sections)
+    }
+
+    /// [`Self::source_vertices`], shared rather than copied.
+    pub fn source_shared_vertices(&self) -> Arc<[PackedVertex]> {
+        self.full_geometry
+            .as_ref()
+            .map_or_else(|| Arc::clone(&self.vertices), FullGeometry::shared_vertices)
+    }
+
+    /// [`Self::source_indices`], shared rather than copied.
+    pub fn source_shared_indices(&self) -> Arc<[u32]> {
+        self.full_geometry
+            .as_ref()
+            .map_or_else(|| Arc::clone(&self.indices), FullGeometry::shared_indices)
     }
 
     /// Show `fallback` in place of the full geometry, keeping the full one in

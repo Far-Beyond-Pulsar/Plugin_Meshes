@@ -492,6 +492,10 @@ pub struct VgRaster {
     /// Built on first use: devices and scenes without alpha-tested materials
     /// never compile (or pay for) the masked pipelines.
     masked: std::sync::OnceLock<MaskedPipelines>,
+    /// The masked tiers' material groups (hardware, software): they hold the
+    /// texture table.
+    hw_alpha: helio_core::gpu_cache::BindGroupSlot,
+    sw_alpha: helio_core::gpu_cache::BindGroupSlot,
     /// Group 3 of a chain-clipped run (render and compute visibility).
     clip_bgl: Option<(wgpu::BindGroupLayout, wgpu::BindGroupLayout)>,
 }
@@ -699,6 +703,8 @@ impl VgRaster {
             classify_bgl,
             binding: helio_mats::MaterialBindingConfig::for_device(device),
             masked: std::sync::OnceLock::new(),
+            hw_alpha: Default::default(),
+            sw_alpha: Default::default(),
             clip_bgl,
         }
     }
@@ -935,16 +941,19 @@ impl VgRaster {
             let g0v = g0(&self.bgl0_vertex, &t.params[slot]);
             let masked_hw = i.masked.as_ref().map(|mi| {
                 let m = self.masked_pipelines(device);
-                let alpha = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("VG HW Masked alpha"),
-                    layout: &m.hw_bgl1,
-                    entries: &helio_mats::vg_alpha::bind_entries(
-                        self.binding,
-                        0,
-                        mi.materials,
-                        mi.material_textures,
-                    ),
-                });
+                let alpha = self.hw_alpha.get(
+                    device,
+                    &wgpu::BindGroupDescriptor {
+                        label: Some("VG HW Masked alpha"),
+                        layout: &m.hw_bgl1,
+                        entries: &helio_mats::vg_alpha::bind_entries(
+                            self.binding,
+                            0,
+                            mi.materials,
+                            mi.material_textures,
+                        ),
+                    },
+                );
                 (m, alpha, mi.hw_indirect_offset)
             });
             let (color_load, depth_load) = if phase == 0 {
@@ -1045,16 +1054,19 @@ impl VgRaster {
                             bind(4, i.sw_meta),
                         ],
                     });
-                    let alpha = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("VG SW Masked alpha"),
-                        layout: alpha_bgl,
-                        entries: &helio_mats::vg_alpha::bind_entries(
-                            self.binding,
-                            0,
-                            mi.materials,
-                            mi.material_textures,
-                        ),
-                    });
+                    let alpha = self.sw_alpha.get(
+                        device,
+                        &wgpu::BindGroupDescriptor {
+                            label: Some("VG SW Masked alpha"),
+                            layout: alpha_bgl,
+                            entries: &helio_mats::vg_alpha::bind_entries(
+                                self.binding,
+                                0,
+                                mi.materials,
+                                mi.material_textures,
+                            ),
+                        },
+                    );
                     cpass.set_pipeline(pipeline);
                     cpass.set_bind_group(0, &g0m, &[]);
                     cpass.set_bind_group(1, &g1m, &[]);

@@ -287,6 +287,8 @@ struct Size {
 /// size changes (the first `encode` does it too).
 pub struct VgShade {
     binding: helio_mats::MaterialBindingConfig,
+    /// Group 1 of shading, which holds the texture table.
+    materials_group: helio_core::gpu_cache::BindGroupSlot,
     decode: String,
     templates: Option<helio_mats::SharedTemplateRegistry>,
     bin_mask: Option<u32>,
@@ -700,6 +702,7 @@ impl VgShade {
 
         Self {
             binding,
+            materials_group: Default::default(),
             decode: decode.to_string(),
             templates: None,
             bin_mask: None,
@@ -1249,11 +1252,14 @@ impl VgShade {
         );
         self.binding
             .append_demand_bind_group_entry(&mut material_entries, 2, mt.demand);
-        let shade1 = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("VgShade shade 1"),
-            layout: &self.shade_bgl1,
-            entries: &material_entries,
-        });
+        let shade1 = self.materials_group.get(
+            device,
+            &wgpu::BindGroupDescriptor {
+                label: Some("VgShade shade 1"),
+                layout: &self.shade_bgl1,
+                entries: &material_entries,
+            },
+        );
         let shade2 = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("VgShade shade 2"),
             layout: &self.shade_bgl2,

@@ -132,6 +132,9 @@ struct Inner {
     /// Bumped whenever [`VgRuntime::assets`] may change.
     assets_version: AtomicU64,
     support: AtomicU8,
+    /// A graph's virtual-geometry node said its support since the last
+    /// [`VgRuntime::graph_installed`].
+    reported: std::sync::atomic::AtomicBool,
     tier3: Mutex<VgTier3Stats>,
 }
 
@@ -162,6 +165,7 @@ impl VgRuntime {
             host_version: AtomicU64::new(1),
             assets_version: AtomicU64::new(1),
             support: AtomicU8::new(SUPPORT_UNKNOWN),
+            reported: Default::default(),
             tier3: Mutex::new(VgTier3Stats::default()),
         }))
     }
@@ -173,15 +177,30 @@ impl VgRuntime {
             if supported { SUPPORT_YES } else { SUPPORT_NO },
             Ordering::Relaxed,
         );
+        self.0.reported.store(true, Ordering::Relaxed);
     }
 
-    /// Whether virtual geometry is drawn: the mode is not `Off` and the
-    /// renderer's passes were built on a device that supports them. False
-    /// until a graph was built for the runtime: until then, and wherever it
-    /// stays false, instances draw classic geometry only.
-    pub fn draws_virtual_geometry(&self) -> bool {
-        self.settings().mode != VgMode::Off
-            && self.0.support.load(Ordering::Relaxed) == SUPPORT_YES
+    /// The renderer installed a render graph it built. One without a
+    /// virtual-geometry node said nothing: it draws none.
+    pub fn graph_installed(&self) {
+        if !self.0.reported.swap(false, Ordering::Relaxed) {
+            self.0.support.store(SUPPORT_NO, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether virtual geometry is drawn, once the renderer can say: the mode
+    /// is not `Off` and its passes were built on a device that supports them.
+    /// `None` until a graph was built for the runtime (the mode `Off` says no
+    /// at once).
+    pub fn renderer_decision(&self) -> Option<bool> {
+        if self.settings().mode == VgMode::Off {
+            return Some(false);
+        }
+        match self.0.support.load(Ordering::Relaxed) {
+            SUPPORT_YES => Some(true),
+            SUPPORT_NO => Some(false),
+            _ => None,
+        }
     }
 
     pub fn settings(&self) -> VgRuntimeSettings {

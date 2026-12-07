@@ -68,6 +68,8 @@ pub struct DenseNonRtPass {
     /// little workgroup storage for it).
     masked_peel: std::sync::OnceLock<Option<MaskedPeel>>,
     masked: Option<MaskedState>,
+    /// The masked peel's material group, which holds the texture table.
+    alpha_group: helio_core::gpu_cache::BindGroupSlot,
     /// Set around [`Self::record_masked_into_scoped`].
     masked_only: bool,
     dense_bin_only: bool,
@@ -174,6 +176,7 @@ impl DenseNonRtPass {
             binding: helio_mats::MaterialBindingConfig::for_device(device),
             masked_peel: std::sync::OnceLock::new(),
             masked: None,
+            alpha_group: Default::default(),
             masked_only: false,
             dense_bin_only: false,
             out_override: None,
@@ -540,7 +543,7 @@ impl DenseNonRtPass {
             // Alpha-masked clusters: same tiles, merged by depth into `dense_key`.
             if let (Some(ms), Some(mp)) = (&self.masked, self.masked_pipeline(device)) {
                 let view_refs: Vec<&wgpu::TextureView> = ms.views.iter().collect();
-                let alpha_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                let alpha_bg = self.alpha_group.get(device, &wgpu::BindGroupDescriptor {
                     label: Some("vg_dense masked alpha"),
                     layout: &mp.bgl1,
                     entries: &helio_mats::vg_alpha::bind_entries(
