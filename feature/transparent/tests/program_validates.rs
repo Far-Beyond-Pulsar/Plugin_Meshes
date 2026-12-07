@@ -37,7 +37,10 @@ fn the_transparent_program_composes_with_every_template_and_validates() {
         for role in [ProgramRole::Shading, ProgramRole::Feedback] {
             for class in registry.keys() {
                 let template = registry.get(class).unwrap();
-                for graph in ["", GRAPH] {
+                // A graph material's class is its own (custom), which shades
+                // with class 0, its graph composed in.
+                let graphs: &[&str] = if class == 0 { &["", GRAPH] } else { &[""] };
+                for graph in graphs.iter().copied() {
                     for mode in [
                         helio_mats::MaterialBindingMode::BindingArray,
                         helio_mats::MaterialBindingMode::Expanded,

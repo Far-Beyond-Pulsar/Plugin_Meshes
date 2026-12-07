@@ -188,20 +188,19 @@ fn factors_of(
 ) -> SourceFactors {
     use helio_asset_compat::MaterialCoverage as C;
     SourceFactors {
-        // Glass absorbs by its volume: the base colour is what is left of the
-        // light after crossing the thickness (thin: one pass).
-        base_color: [
-            factors.base_color[0] * extras.volume_tint[0],
-            factors.base_color[1] * extras.volume_tint[1],
-            factors.base_color[2] * extras.volume_tint[2],
-            factors.base_color[3],
-        ],
+        // A glass volume's absorption is the renderer's (by the thickness
+        // the light crosses), not baked into the colour.
+        base_color: factors.base_color,
         metallic: factors.metallic,
         roughness: factors.roughness,
         // The emissive strength extension multiplies the factor.
         emissive: factors.emissive.map(|c| c * extras.emissive_strength),
         transmission: extras.transmission,
         specular_transmission: extras.specular_transmission,
+        ior: extras.ior,
+        thickness: extras.thickness,
+        attenuation_color: extras.attenuation_color,
+        attenuation_distance: extras.attenuation_distance,
         sheen_color: extras.sheen_color,
         sheen_roughness: extras.sheen_roughness,
         unlit: extras.unlit,

@@ -41,8 +41,16 @@ pub struct MaterialExtras {
     /// (`KHR_materials_diffuse_transmission`: leaves, paper).
     pub transmission: f32,
     /// The share of light a surface lets straight through
-    /// (`KHR_materials_transmission`: glass): coverage, not scattering.
+    /// (`KHR_materials_transmission`: glass): refraction, not scattering.
     pub specular_transmission: f32,
+    /// `KHR_materials_ior`: the index of refraction (1.5 without it).
+    pub ior: f32,
+    /// `KHR_materials_volume`: the thickness of the volume under the surface,
+    /// in the mesh's units (0: a thin wall), and the colour white light keeps
+    /// after crossing `attenuation_distance` of it (0: no absorption).
+    pub thickness: f32,
+    pub attenuation_color: [f32; 3],
+    pub attenuation_distance: f32,
     /// `KHR_materials_sheen`: the sheen colour factor (black: none) and roughness.
     pub sheen_color: [f32; 3],
     pub sheen_roughness: f32,
@@ -55,10 +63,6 @@ pub struct MaterialExtras {
     /// `KHR_materials_clearcoat`: the coat's strength (0: none) and roughness.
     pub clearcoat: f32,
     pub clearcoat_roughness: f32,
-    /// What the volume's absorption leaves of the light after crossing the
-    /// thickness (`KHR_materials_volume`): `attenuationColor` raised to
-    /// `thickness / attenuationDistance`; white without a finite distance.
-    pub volume_tint: [f32; 3],
     /// Layers the surface states that the material has no counterpart for.
     pub unsupported: Vec<&'static str>,
 }
@@ -69,6 +73,10 @@ impl Default for MaterialExtras {
             emissive_strength: 1.0,
             transmission: 0.0,
             specular_transmission: 0.0,
+            ior: 1.5,
+            thickness: 0.0,
+            attenuation_color: [1.0; 3],
+            attenuation_distance: 0.0,
             sheen_color: [0.0; 3],
             sheen_roughness: 0.0,
             unlit: false,
@@ -76,7 +84,6 @@ impl Default for MaterialExtras {
             specular_weight: 1.0,
             clearcoat: 0.0,
             clearcoat_roughness: 0.0,
-            volume_tint: [1.0; 3],
             unsupported: Vec::new(),
         }
     }
@@ -230,20 +237,22 @@ impl GltfDocument {
             }
             extras.specular_weight = specular["specularFactor"].as_f64().unwrap_or(1.0).clamp(0.0, 1.0) as f32;
         }
+        if let Some(ior) = ext["KHR_materials_ior"]["ior"].as_f64() {
+            // glTF: 0 stands for an infinite index (a perfect mirror); the
+            // renderer's range tops out below that.
+            extras.ior = if ior == 0.0 { 4.0 } else { (ior as f32).clamp(1.0, 4.0) };
+        }
         let volume = &ext["KHR_materials_volume"];
-        if let Some(distance) = volume["attenuationDistance"].as_f64() {
-            let thickness = volume["thicknessFactor"].as_f64().unwrap_or(0.0);
-            let color = volume["attenuationColor"]
-                .as_array()
-                .map(|c| {
-                    let at = |i: usize| c.get(i).and_then(Value::as_f64).unwrap_or(1.0);
-                    [at(0), at(1), at(2)]
-                })
-                .unwrap_or([1.0; 3]);
-            if distance > 0.0 && thickness > 0.0 {
-                let depth = thickness / distance;
-                extras.volume_tint = color.map(|c| c.clamp(0.0, 1.0).powf(depth) as f32);
+        if volume.is_object() {
+            extras.thickness = volume["thicknessFactor"].as_f64().unwrap_or(0.0).max(0.0) as f32;
+            if let Some(c) = volume["attenuationColor"].as_array() {
+                let at = |i: usize| c.get(i).and_then(Value::as_f64).unwrap_or(1.0).clamp(0.0, 1.0) as f32;
+                extras.attenuation_color = [at(0), at(1), at(2)];
             }
+            extras.attenuation_distance = volume["attenuationDistance"]
+                .as_f64()
+                .filter(|d| d.is_finite() && *d > 0.0)
+                .unwrap_or(0.0) as f32;
         }
         for (name, label) in [
             ("KHR_materials_iridescence", "iridescence"),
@@ -628,8 +637,10 @@ mod tests {
         assert_eq!(extras.emissive_strength, 16.0);
         assert_eq!(extras.specular_transmission, 0.75);
         assert_eq!(extras.transmission, 0.0);
-        assert!((extras.volume_tint[0] - 0.5).abs() < 1e-6);
-        assert_eq!(extras.volume_tint[1], 1.0);
+        assert_eq!(extras.thickness, 1.0);
+        assert_eq!(extras.attenuation_color, [0.25, 1.0, 0.25]);
+        assert_eq!(extras.attenuation_distance, 2.0);
+        assert_eq!(extras.ior, 1.5);
         assert_eq!(extras.clearcoat, 1.0);
         assert!(extras.unsupported.is_empty());
         assert_eq!(doc.material(1), MaterialExtras::default());

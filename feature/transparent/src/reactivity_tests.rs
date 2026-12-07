@@ -82,9 +82,10 @@ fn graph_routed_coverage_is_attached_and_cleared_without_draws() {
                     &mut storage,
                 )
                 .expect("graph-owned coverage must not suppress the transparent pass");
-            assert_eq!(descriptor.color_attachments.len(), 3);
+            // Accumulation, transmittance, refraction, then the coverage.
+            assert_eq!(descriptor.color_attachments.len(), 4);
             assert_eq!(
-                descriptor.color_attachments[2].as_ref().unwrap().view,
+                descriptor.color_attachments[3].as_ref().unwrap().view,
                 &coverage_view
             );
             let read = device.create_buffer(&wgpu::BufferDescriptor {
@@ -135,22 +136,22 @@ fn production_pipelines_accept_coverage_and_legacy_templates() {
                 pass.reactive_mask = coverage;
                 if legacy {
                     // A program without coverage support writes the
-                    // accumulation and the revealage only (no location 2)
-                    // and must remain usable with either graph.
+                    // accumulation, transmittance and refraction only (no
+                    // location 3) and must remain usable with either graph.
                     let source = pass
                         .program
                         .replace("HELIO_TRANSPARENT_REACTIVITY", "LEGACY_TEMPLATE")
                         .lines()
                         .filter(|line| {
                             let line = line.trim();
-                            line != "@location(2) reactivity: vec4<f32>,"
-                                && line != "vec4<f32>(alpha),"
+                            line != "@location(3) reactivity: vec4<f32>,"
+                                && line != "vec4<f32>(coverage),"
                         })
                         .collect::<Vec<_>>()
                         .join("\n");
                     assert!(
                         !source.contains("reactivity: vec4<f32>")
-                            && !source.contains("vec4<f32>(alpha),"),
+                            && !source.contains("vec4<f32>(coverage),"),
                         "the legacy program still writes coverage: the transparent \
                          program's output changed, update this test's edit"
                     );
