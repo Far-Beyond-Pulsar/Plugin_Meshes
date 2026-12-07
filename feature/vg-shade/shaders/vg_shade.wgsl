@@ -230,6 +230,13 @@ fn vg_shade(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
     // plus one: 0 is no instance).
     material_instance_key = inst.object_row + 1u;
     var surface = radiant_eval_surface(material, material_tex, material_input);
+    // The shade runs a material's template, not its graph: a graph's thin
+    // surface lets light through as its row says (`material_transmitted`,
+    // what every reader that cannot run the graph takes), as the classic
+    // drawer's graph program does.
+    if (surface.flags & SURFACE_FLAG_TWO_SIDED) == 0u && material_transmission(material) > 0.0 {
+        surface = surface_with_transmission(surface, material_transmitted(material, surface.albedo.rgb));
+    }
     // The material shades in its content's space; the G-buffer holds the
     // drawn space's normal.
     surface.normal = content_to_drawn * surface.normal;
