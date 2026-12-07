@@ -10,7 +10,7 @@
 // instance's custom data plus its `geometry_index`). `flags` holds the
 // `RAY_INSTANCE_*` bits and, at `RAY_INSTANCE_SPACE_SHIFT`, the coordinate
 // space slot; `instance` its TLAS instance (its `RayTransform`); `program`
-// the frame's `RayPrograms` entry its material is evaluated by (0: the
+// the frame's `MaterialPrograms` entry its material is evaluated by (0: the
 // table-driven evaluation).
 struct RayInstance {
     first_index: u32,

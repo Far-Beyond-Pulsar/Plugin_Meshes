@@ -80,9 +80,10 @@ draw phases and api crates.
 - **Materials at hits**: each traced row names the program its material is
   evaluated by (`RayInstance::program`, an index of the `RAY_PROGRAMS`
   payload both projections publish with the TLAS). The tracer's surface
-  passes (`helio_pass_mesh_rays::surfaces`) run the table-driven program, or
-  bin the hits by program and run each compiled program over its own hits;
-  a program not compiled yet or past `MAX_HIT_PROGRAMS` shades by the
+  passes (`helio_pass_mesh_rays::surfaces`) are a kernel of the materials'
+  compute evaluation (`helio_mats::compute`): the table-driven program, or
+  the hits binned by program and each compiled program run over its own hits;
+  a program not compiled yet or past `MAX_MATERIAL_BINS` shades by the
   table. Helio's `rendering.md`, "Materials at mesh hits", has the design
   and the costs.
 

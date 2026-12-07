@@ -1,4 +1,5 @@
 //!use gbuffer_output
+//!use frame_motion
 enable wgpu_binding_array;
 //!use helio_prelude
 //!use specular_aa
@@ -9,6 +10,8 @@ enable wgpu_binding_array;
 //!use texture_feedback
 //!use frame_surface
 //!use mesh_draw_rows
+//!use mesh_representation
+//!use mesh_representation_debug
 //!use mesh_skinning
 //!use frame_ray_stream
 //!use lightmap_regions
@@ -65,6 +68,14 @@ override LIGHTMAP_PAYLOAD: bool = false;
 // (`helio_frame_api::view::CLIP_CONSTANT`): only then does the fragment
 // stage test it, so the primary view keeps early depth.
 override HELIO_VIEW_CLIP: bool = false;
+// The impostor switch in pixels (`helio_mesh_api::ImpostorSwitch`), which the
+// switch band debug view compares against.
+override MESH_SWITCH_PIXELS: f32 = 0.0;
+// `ImpostorSwitch::dissolve_band`: past the switch, the ratio of the instance
+// to its width on screen where the classic geometry and the impostor dissolve
+// pixel by pixel (`mesh_dissolve_level`). 0: no instance dissolves, and the
+// program is the one without the test.
+override MESH_DISSOLVE_BAND: f32 = 0.0;
 
 @group(0) @binding(0) var<storage, read> cameras: array<Camera, 2>;
 @group(0) @binding(1) var<uniform>          globals:                Globals;
@@ -134,7 +145,8 @@ struct VertexOutput {
     // space changed since last frame), else 0.
     @location(8) @interpolate(flat) moving: u32,
     // An occurrence's chain (`portal_chains` row), and its point in its own
-    // world (before the chain's map) for the clip. Unused by `vs_main`.
+    // world (before the chain's map) for the clip. `vs_main` draws no chain: in
+    // the switch band debug view it holds the instance's switch ratio's bits.
     @location(9) @interpolate(flat) chain: u32,
     @location(10) content_position: vec3<f32>,
 }
@@ -151,6 +163,13 @@ fn vs_main(v: Vertex, @location(15) slot: u32, @builtin(vertex_index) vertex_ind
         vec4<f32>(1.0, 0.0, 0.0, 0.0), vec4<f32>(0.0, 1.0, 0.0, 0.0),
         vec4<f32>(0.0, 0.0, 1.0, 0.0), vec4<f32>(0.0, 0.0, 0.0, 1.0));
     var out = mesh_vertex(v, instance_data[compacted_indices[slot]], vertex_index, identity, identity);
+    if globals.debug_mode == MESH_DEBUG_SWITCH_BAND {
+        out.chain = bitcast<u32>(mesh_switch_ratio_of(instance_data[compacted_indices[slot]]));
+    } else if MESH_DISSOLVE_BAND > 0.0 {
+        // The geometry's level and the instance key, for the fragment's dither.
+        let inst = instance_data[compacted_indices[slot]];
+        out.chain = (mesh_dissolve_level(mesh_switch_ratio_of(inst), MESH_DISSOLVE_BAND) << 16u) | mesh_dissolve_key(inst.bounds.xyz);
+    }
     return out;
 }
 
@@ -169,6 +188,16 @@ fn vs_occurrence(v: Vertex, @location(15) slot: u32, @builtin(vertex_index) vert
     // The surface's tag: drawn through the chain's remap.
     out.lightmap_uv = gbuffer_remap_tag(chain.remap, GBUFFER_TAG_PLAIN);
     return out;
+}
+
+// `mesh_impostor_switch_ratio` of an instance with a ready impostor, or -1.
+fn mesh_switch_ratio_of(inst: GpuInstanceData) -> f32 {
+    if (inst.flags & INSTANCE_FLAG_IMPOSTOR_READY) == 0u {
+        return -1.0;
+    }
+    let center = (coordinate_spaces[instance_coordinate_space(inst.flags)] * vec4<f32>(inst.bounds.xyz, 1.0)).xyz;
+    return mesh_impostor_switch_ratio(cameras[0], inst.bounds.w, distance(center, cameras[0].position_near.xyz),
+        globals.screen_height, MESH_SWITCH_PIXELS);
 }
 
 /// The meshes' vertex: `inst` in its coordinate space, then through `map`
@@ -269,35 +298,27 @@ fn mesh_vertex(
 // `GBufferOutput`: the frame's targets (`//!use gbuffer_output`).
 
 fn compute_velocity(input: VertexOutput) -> vec4<f32> {
-    let prev_ndc = input.prev_clip_position.xy / input.prev_clip_position.w;
-    let prev_pixel_x = (prev_ndc.x * 0.5 + 0.5) * globals.screen_width;
-    let prev_pixel_y = (0.5 - prev_ndc.y * 0.5) * globals.screen_height;
-    let prev_pixel = vec2<f32>(prev_pixel_x, prev_pixel_y);
-    let p=cameras[0].proj;
-    var residual=0.0;
-    var valid=0.0;
-    if abs(p[2].w)==1.0 && p[3].w==0.0 && p[0].y==0.0 && p[1].x==0.0
-        && p[0].z==0.0 && p[1].z==0.0 && p[0].w==0.0 && p[1].w==0.0
-        && p[3].x==0.0 && p[3].y==0.0 {
-        let reconstructed_z=p[3].z/(p[2].w*input.clip_position.z-p[2].z);
-        let actual_z=(cameras[0].view*vec4<f32>(input.world_position,1.0)).z;
-        residual=actual_z-reconstructed_z;
-        valid=select(0.0,2.0,abs(residual)<60000.0);
-        residual=select(0.0,residual,valid==2.0);
-    }
-    // Store only the small reconstruction error in FP16, not the large view
-    // depth itself. This preserves contact-scale precision at long distances.
-    // w: 2 when the residual is valid, plus 1 when the instance moves by
-    // itself (helio-pass-tsr MOTION_VECTORS: static geometry leaves its
-    // camera motion to TSR, which derives it from depth at full precision).
-    return vec4<f32>(input.clip_position.xy-prev_pixel,residual,valid+f32(input.moving));
+    return gbuffer_motion(
+        cameras[0].proj, cameras[0].view, input.clip_position.xy, input.clip_position.z, input.world_position,
+        input.prev_clip_position, vec2<f32>(globals.screen_width, globals.screen_height),
+        input.moving);
 }
 
 @fragment
 fn fs_main(vertex: VertexOutput, @builtin(front_facing) front: bool) -> GBufferOutput {
-    if HELIO_VIEW_CLIP && helio_view_clipped(cameras[0], vertex.world_position) { discard; }
+    if MESH_DISSOLVE_BAND > 0.0 && globals.debug_mode != MESH_DEBUG_SWITCH_BAND
+        && !mesh_dissolve_keeps_geometry(vec2<u32>(vertex.clip_position.xy), vertex.chain & 0xffffu, vertex.chain >> 16u) {
+        discard;
+    }
+    if HELIO_VIEW_CLIP && helio_view_clipped(cameras[0].view_info.y, cameras[0].clip_plane, vertex.world_position) { discard; }
     let identity = mat3x3<f32>(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), vec3f(0.0, 0.0, 1.0));
-    return mesh_fragment(vertex, front, identity, cameras[0].position_near.xyz);
+    var shaded = mesh_fragment(vertex, front, identity, cameras[0].position_near.xyz);
+    if globals.debug_mode == MESH_DEBUG_REPRESENTATION {
+        shaded.albedo = vec4<f32>(MESH_COLOUR_TRIANGLES, 1.0);
+    } else if globals.debug_mode == MESH_DEBUG_SWITCH_BAND {
+        shaded.albedo = vec4<f32>(mesh_switch_band_colour(bitcast<f32>(vertex.chain)), 1.0);
+    }
+    return shaded;
 }
 
 // What a chain shows: beyond its outermost opening where the aperture mask
@@ -342,7 +363,7 @@ fn fs_feedback(vertex: VertexOutput, @builtin(front_facing) front: bool) {
     mesh_keeps_cut_out = true;
     // A clipped lane is evaluated like any other (a discard here would leave its
     // quad's other lanes with undefined derivatives) and notes nothing.
-    if HELIO_VIEW_CLIP && helio_view_clipped(cameras[0], vertex.world_position) { texture_demand_live = false; }
+    if HELIO_VIEW_CLIP && helio_view_clipped(cameras[0].view_info.y, cameras[0].clip_plane, vertex.world_position) { texture_demand_live = false; }
     let identity = mat3x3<f32>(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), vec3f(0.0, 0.0, 1.0));
     _ = mesh_feedback(vertex, front, identity, cameras[0].position_near.xyz);
 }

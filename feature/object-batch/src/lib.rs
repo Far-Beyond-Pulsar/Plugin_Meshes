@@ -493,9 +493,6 @@ pub struct ObjectBatchPass {
     moved_list: Option<wgpu::Buffer>,
     /// Bind groups of the moved-slot gather, by list buffer.
     moved_bgs: Vec<(wgpu::Buffer, MovedBinds)>,
-    /// A full run has not been copied for readback yet (the copy trails the
-    /// run by a frame; see `poll_and_kick_off`).
-    readback_pending: bool,
 
     /// Fallback bound in `static_objects`'/`materials`' place before either
     /// has ever been resolved (mirrors every other SceneDB-direct pass's
@@ -527,6 +524,7 @@ impl ObjectBatchPass {
             &[
                 helio_mats::MATERIAL_ROW_SNIPPET,
                 helio_mesh_api::OBJECT_ROW_SNIPPET,
+                helio_mesh_api::REPRESENTATION_ROWS_SNIPPET,
             ],
         );
 
@@ -851,7 +849,6 @@ impl ObjectBatchPass {
             use_moved: false,
             moved_list: None,
             moved_bgs: Vec::new(),
-            readback_pending: false,
             suppress_buf: fallback_buf.clone(),
             suppress_key: None,
             fallback_buf,
@@ -1502,15 +1499,17 @@ impl ObjectBatchPass {
     /// `prepare()` performs each frame, for tests driving the pass outside a
     /// `RenderGraph` (pair with [`Self::run_once_for_testing`]).
     pub fn poll_readback_for_testing(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        // The run before this call has executed.
+        self.readback.run_recorded();
         self.readback
-            .poll_and_kick_off(device, queue, &self.scratch, true, true);
+            .poll_and_kick_off(device, queue, &self.scratch, true);
     }
 
     /// The readback step of a frame on which the batch did not run (nothing
     /// it reads changed): it copies only what an earlier copy still owes.
     pub fn poll_idle_readback_for_testing(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         self.readback
-            .poll_and_kick_off(device, queue, &self.scratch, false, true);
+            .poll_and_kick_off(device, queue, &self.scratch, true);
     }
 }
 
@@ -1525,6 +1524,16 @@ impl RenderPass for ObjectBatchPass {
 
     fn name(&self) -> &'static str {
         "ObjectBatch"
+    }
+
+    /// A rebuilt graph keeps the scene's material keys, so its draws have
+    /// their segments from the first frame ([`readback`]).
+    fn inherit_persistent_state(&mut self, previous: &mut dyn RenderPass) -> bool {
+        let Some(previous) = previous.as_any_mut().downcast_mut::<Self>() else {
+            return false;
+        };
+        self.readback.inherit(&mut previous.readback);
+        true
     }
 
     fn render_pass_descriptor<'a>(
@@ -1727,10 +1736,6 @@ impl RenderPass for ObjectBatchPass {
                 self.moved_list = Some(list.buffer.clone());
             }
         }
-        if !self.skip_this_frame && !self.transform_only {
-            self.readback_pending = true;
-        }
-
         ctx.write_buffer(
             &self.batch_uniform,
             0,
@@ -1743,19 +1748,15 @@ impl RenderPass for ObjectBatchPass {
         );
 
         // The tables read back (counts, ranges) come from the sort and the
-        // grouping, so a run that only moved objects has nothing new to copy,
-        // unless an earlier full run's results are still waiting to be.
-        let kick_off_copy =
-            !self.skip_this_frame && (!self.transform_only || self.readback_pending);
-        let kicked = self.readback.poll_and_kick_off(
-            ctx.device,
-            ctx.queue,
-            &self.scratch,
-            kick_off_copy,
-            ctx.owns_device,
-        );
-        if kicked {
-            self.readback_pending = false;
+        // grouping, so a run that only moved objects has nothing new to copy;
+        // a run that rebuilds them is copied by the next frame's call.
+        if grew {
+            self.readback.scratch_replaced();
+        }
+        self.readback
+            .poll_and_kick_off(ctx.device, ctx.queue, &self.scratch, ctx.owns_device);
+        if !self.skip_this_frame && !self.transform_only {
+            self.readback.run_recorded();
         }
         Ok(())
     }

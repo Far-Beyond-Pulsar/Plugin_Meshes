@@ -1,0 +1,75 @@
+//! The transparent drawer's programs as the pass compiles them (its program
+//! with the media composite, every built-in surface template and the demo's
+//! custom ones, with and without a material graph, both binding tiers, the
+//! shading and feedback roles, shadowed and not), and the composite and blur
+//! programs, validate with naga.
+
+use helio_mats::{ProgramRole, RadiantTemplateRegistry};
+
+fn validate(name: &str, source: &str) {
+    let module = naga::front::wgsl::parse_str(source)
+        .unwrap_or_else(|error| panic!("{name}: {}", error.emit_to_string(source)));
+    naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::all(),
+    )
+    .validate(&module)
+    .unwrap_or_else(|error| panic!("{name}: {error:?}"));
+}
+
+/// A material graph's two parts as `materials_component` emits them: one
+/// module-scope declaration and a body over the template's locals.
+const GRAPH: &str = "/*RADIANT_GRAPH_DECLARATIONS*/\nfn graph_tint() -> vec3<f32> { return vec3<f32>(0.5, 0.7, 1.0); }\n/*RADIANT_GRAPH_BODY*/\nalbedo = vec4<f32>(graph_tint(), 0.4);\nalpha = 0.4;\nroughness = 0.1;\n";
+
+#[test]
+fn the_transparent_program_composes_with_every_template_and_validates() {
+    let mut registry = RadiantTemplateRegistry::new();
+    for (name, source) in [
+        ("opal", helio_mats::templates::OPAL),
+        ("glass", helio_mats::templates::GLASS),
+        ("water", helio_mats::templates::WATER),
+    ] {
+        registry.register_str(name, source.to_string());
+    }
+    let program = helio_pass_transparent::shading_program();
+    for shadowed in [false, true] {
+        let snippets = helio_pass_transparent::program_snippets(shadowed);
+        for role in [ProgramRole::Shading, ProgramRole::Feedback] {
+            for class in registry.keys() {
+                let template = registry.get(class).unwrap();
+                for graph in ["", GRAPH] {
+                    for mode in [
+                        helio_mats::MaterialBindingMode::BindingArray,
+                        helio_mats::MaterialBindingMode::Expanded,
+                    ] {
+                        let source = helio_mats::compose_program(
+                            template,
+                            program,
+                            graph,
+                            &snippets,
+                            helio_mats::MaterialBindingConfig {
+                                mode,
+                                max_textures: 4,
+                            },
+                            role,
+                        );
+                        validate(
+                            &format!(
+                                "transparent {role:?} / {} shadowed {shadowed} graph {} {mode:?}",
+                                template.name,
+                                !graph.is_empty()
+                            ),
+                            &source,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_composite_and_blur_programs_validate() {
+    validate("composite", include_str!("../shaders/oit_composite.wgsl"));
+    validate("blur", include_str!("../shaders/background_blur.wgsl"));
+}

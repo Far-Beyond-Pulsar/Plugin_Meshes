@@ -18,6 +18,41 @@ pub const SHADOW_BATCHES: &str = "meshes.shadow_batches";
 /// Issued draws holding a shadow caster.
 pub const SHADOW_DRAWS: &str = "meshes.shadow_draws";
 
+// The mesh impostors', `meshes.impostor.*`. The instance counts are the main
+// view's, per frame; the pixel counts only while they are asked for
+// (`ImpostorRuntime::set_count_pixels` and the impostor debug views).
+/// Instances drawn from their impostor.
+pub const IMPOSTOR_INSTANCES: &str = "meshes.impostor.instances";
+/// Instances with a ready impostor drawn as geometry: wider on screen than
+/// the switch.
+pub const IMPOSTOR_AS_GEOMETRY: &str = "meshes.impostor.as_geometry";
+/// Instances the impostor drawer would take whose bounds are outside the
+/// frustum.
+pub const IMPOSTOR_FRUSTUM_CULLED: &str = "meshes.impostor.frustum_culled";
+/// Instances the impostor drawer would take that are farther than the draw
+/// distance (`impostors.draw_distance`), so nothing draws them.
+pub const IMPOSTOR_DISTANCE_CULLED: &str = "meshes.impostor.distance_culled";
+/// Instances waiting for their atlas (drawn as geometry meanwhile).
+pub const IMPOSTOR_PENDING: &str = "meshes.impostor.pending";
+/// Proxy fragments the impostor drawer marched (counted on one in sixteen, times sixteen).
+pub const IMPOSTOR_FRAGMENTS: &str = "meshes.impostor.fragments";
+/// Marched fragments that hit a surface and shaded a pixel (the same estimate).
+pub const IMPOSTOR_PIXELS: &str = "meshes.impostor.pixels";
+/// March steps of the marched fragments, summed (the same estimate).
+pub const IMPOSTOR_MARCH_STEPS: &str = "meshes.impostor.march_steps";
+/// Instances drawn from their atlas into the shadow faces of the last
+/// measured caster cull.
+pub const IMPOSTOR_SHADOW_CASTERS: &str = "meshes.impostor.shadow_casters";
+/// Atlases resident on the GPU, baking or loading, and failed.
+pub const IMPOSTOR_ATLASES: &str = "meshes.impostor.atlases";
+pub const IMPOSTOR_ATLASES_PENDING: &str = "meshes.impostor.atlases_pending";
+pub const IMPOSTOR_ATLASES_FAILED: &str = "meshes.impostor.atlases_failed";
+/// Bytes of the resident atlases' textures.
+pub const IMPOSTOR_ATLAS_BYTES: &str = "meshes.impostor.atlas_bytes";
+/// Milliseconds the longest atlas of the level took from its request until it
+/// was ready.
+pub const IMPOSTOR_ATLAS_LOAD_MS: &str = "meshes.impostor.atlas_load_ms";
+
 /// Bytes of the skin cache: its vertices (resident skinned instances'
 /// posed vertices) and its instance table.
 pub const SKIN_CACHE_BYTES: &str = "meshes.skin_cache_bytes";
@@ -45,6 +80,13 @@ pub const VG_RAY_PROXIES_OVER_BUDGET: &str = "meshes.vg_ray_proxies_over_budget"
 /// that is still resident.
 pub const VG_FALLBACK_BYTES: &str = "meshes.vg_fallback_bytes";
 pub const VG_CLASSIC_BYTES: &str = "meshes.vg_classic_bytes";
+/// CPU microseconds of the last frame's impostor sync, virtual-geometry sync
+/// and ray-traced scene preparation (the profiler's scopes `impostors.sync`,
+/// `virtual_geometry.sync`, `ray_scene.prepare`, as numbers any view of the
+/// statistics shows).
+pub const CPU_IMPOSTORS_SYNC_US: &str = "meshes.cpu.impostors_sync_us";
+pub const CPU_VIRTUAL_GEOMETRY_SYNC_US: &str = "meshes.cpu.virtual_geometry_sync_us";
+pub const CPU_RAY_SCENE_PREPARE_US: &str = "meshes.cpu.ray_scene_prepare_us";
 /// Programs the ray-traced scene's rows name this frame
 /// (`crate::RAY_PROGRAMS`), the table-driven one included.
 pub const RAY_PROGRAMS: &str = "meshes.ray_programs";

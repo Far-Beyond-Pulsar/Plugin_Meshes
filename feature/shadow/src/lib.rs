@@ -8,9 +8,22 @@
 //! casters drawn into the tile (a viewport, the face's constants and one
 //! multi-draw each), and their matrices published and dirty state cleared in
 //! one dispatch (`retire.wgsl`), only after the matching depth commands.
+//! A static layer's casters are culled to its face first (`caster_cull`),
+//! which also picks those the face draws from a proxy instead
+//! (`helio_mesh_api::ShadowProxies`: a mesh's impostor), drawn after them.
 //! Pending dirty bits survive deferral.
+//! A static layer whose casters hold more triangles than the frame's budget is
+//! redrawn over several frames into a back tile, while the published one stays
+//! in use (`spread`).
+//! A change of the material table's textures (streaming moving a mip in or
+//! out) is not such a change: a cached face is still a valid shadow, drawn
+//! with the cut-out levels resident then, and is redrawn once the table has
+//! settled (`material_refresh`), not on every change.
 
+mod caster_cull;
 pub mod feature;
+mod material_refresh;
+mod spread;
 pub use feature::ShadowDrawers;
 
 use helio_core::graph::ResourceBuilder;
@@ -80,6 +93,19 @@ const MOVABLE_COUNTS: usize = 0;
 const STATIC_COUNTS: usize = 1;
 const TRANSMISSIVE_COUNTS: usize = 2;
 
+/// How a serviced face is drawn, as `retire.wgsl` reads it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Service {
+    /// Its layers are drawn in place, from the matrix the light has now.
+    InPlace,
+    /// Its static layer is redrawn over frames (`spread`): only the dynamic
+    /// layer is drawn, against the published matrix.
+    Held,
+    /// A spread redraw reaches the atlas: the dynamic layer is redrawn against
+    /// the matrix it was built with, which is published.
+    Swapped,
+}
+
 /// Byte offset of `face`'s count in a region of `face_geom_count_buf`.
 fn face_count_offset(region: usize, face: usize) -> u64 {
     (region * MAX_SHADOW_FACES + face) as u64 * 4
@@ -96,6 +122,8 @@ const RETIRE_WORD_CAPACITY: u64 = 2 + MAX_SHADOW_FACES as u64;
 /// map finished, and whether the map was started (it is, the frame after the
 /// copy was submitted).
 struct DirtyReadback {
+    /// The frame whose pending bits it copies.
+    frame: u64,
     buffer: helio_core::gpu_cache::PooledBuffer,
     ready: Arc<AtomicBool>,
     mapping: bool,
@@ -104,14 +132,20 @@ struct DirtyReadback {
 /// The lists a frame builds, owned by the pass so they are allocated once.
 #[derive(Default)]
 struct Scratch {
-    /// (face, rebuilds the static layer, urgency), then ranked.
-    candidates: Vec<(usize, bool, f32)>,
-    /// The faces serviced this frame and whether each rebuilds its static layer.
-    selected: Vec<(usize, bool)>,
+    /// (face, rebuilds the static layer, spread, urgency), then ranked.
+    candidates: Vec<(usize, bool, bool, f32)>,
+    /// The faces serviced this frame, whether each redraws all it is drawn
+    /// with, and how.
+    selected: Vec<(usize, bool, Service)>,
     /// The depth-clear draw's jobs, as written to `clear_jobs`.
     clear: Vec<[u32; 4]>,
     /// The retire dispatch's words, as written to `retire_jobs`.
     retire: Vec<u32>,
+    /// The serviced faces by how much a culled caster list saves them:
+    /// (face, gate bit, rank).
+    cull: Vec<(usize, u32, u64)>,
+    /// The faces drawing proxies and their tiles (origin, size).
+    proxies: Vec<(helio_mesh_api::ShadowProxyFace, [u32; 3])>,
 }
 
 // ── Pass struct ───────────────────────────────────────────────────────────────
@@ -134,9 +168,11 @@ pub fn caster_geometry() -> String {
 
 pub struct ShadowPass {
     depth_materials: helio_pass_gbuffer::depth_material::DepthMaterialBindings,
-    /// Shadow geometry pipeline (depth-only, both faces, slope bias 2).
+    /// Shadow geometry pipeline (depth-only, both faces, no raster bias).
     pipeline: helio_core::shader::DeferredRender,
     face_static_gen: Vec<u64>,
+    /// Which faces' static layers are behind the material table's textures.
+    material_refresh: material_refresh::MaterialRefresh,
     face_light_gen: Vec<u64>,
     face_last_update: Vec<u64>,
     face_strength: Vec<f32>,
@@ -176,6 +212,15 @@ pub struct ShadowPass {
     /// serviced face has static work, which decides if the static layer's pass
     /// opens at all.
     pending_bits: Vec<u32>,
+    /// The frame `pending_bits` shows.
+    pending_frame: u64,
+    /// Static redraws spread over frames; needs a GPU draw count.
+    spread: Option<spread::Spread>,
+    /// Each face's caster triangles as its last cull measured them.
+    triangles: Vec<u64>,
+    /// The frame each face last took a spread redraw: pending bits read back
+    /// from before it are the ones that redraw answered.
+    face_swapped: Vec<u64>,
     /// The frame's lists, kept between frames so a frame allocates nothing.
     scratch: Scratch,
     /// Edge of both atlases in texels.
@@ -190,7 +235,11 @@ pub struct ShadowPass {
     // ── Dynamic shadow atlas (Movable objects only) ───────────────────────────
     face_views: Box<[wgpu::TextureView]>,
     bg_0: Option<wgpu::BindGroup>,
-    bg_0_key: Option<[wgpu::Buffer; 5]>,
+    bg_0_key: Option<[wgpu::Buffer; 6]>,
+    /// `bg_0` over the published matrices, and over a spread redraw's frozen
+    /// ones.
+    bg_published: Option<wgpu::BindGroup>,
+    bg_spread: Option<wgpu::BindGroup>,
 
     // ── Static shadow atlas (Static/Stationary objects only) ─────────────────
     static_face_views: Box<[wgpu::TextureView]>,
@@ -224,9 +273,22 @@ pub struct ShadowPass {
     /// falls back to a full LoadOp::Clear + multi_draw_indexed_indirect (no per-face GPU culling).
     supports_multi_draw_count: bool,
     draw_slots: helio_mesh_api::DrawSlots,
+    /// Per-face static caster lists; needs a GPU draw count.
+    caster_cull: Option<caster_cull::CasterCull>,
+    /// The graph's offer of caster proxies.
+    proxies: helio_mesh_api::ShadowProxies,
+    /// What the cached faces chose proxies by: their state, and the view's
+    /// projection scale, kind and height.
+    proxy_key: Option<(helio_mesh_api::ShadowProxyState, [u32; 3])>,
 }
 
 impl ShadowPass {
+    /// Casts through `proxies` where a face may (`caster_cull`).
+    pub fn with_proxies(mut self, proxies: helio_mesh_api::ShadowProxies) -> Self {
+        self.proxies = proxies;
+        self
+    }
+
     /// Reserved atlas operations and texels in the last frame; GPU dirty gates may reduce actual work.
     pub fn last_update_work(&self) -> (u32, u32) {
         self.last_work
@@ -236,6 +298,32 @@ impl ShadowPass {
     /// unmetered because only the GPU's dirty flags decide their work).
     pub fn last_face_visits(&self) -> (usize, usize) {
         self.last_visits
+    }
+
+    /// The faces whose static casters were culled in the last frame, in region
+    /// order, and the buffer of how many draws each kept (one `u32` a face).
+    /// `None` on a device without a GPU draw count.
+    pub fn last_caster_cull(&self) -> Option<(&[usize], &wgpu::Buffer)> {
+        self.caster_cull
+            .as_ref()
+            .map(caster_cull::CasterCull::regions)
+    }
+
+    /// The movable casters' depth atlas, one layer.
+    pub fn dynamic_atlas(&self) -> &wgpu::TextureView {
+        &self.dynamic_array_view
+    }
+
+    /// The cached static layer's depth atlas, one layer.
+    pub fn static_atlas(&self) -> Option<&wgpu::TextureView> {
+        self.static_array_view.as_ref()
+    }
+
+    /// The spread redraw in progress: its face, the slices drawn and how many
+    /// it takes.
+    pub fn spreading(&self) -> Option<(usize, u32, u32)> {
+        let redraw = self.spread.as_ref()?.active?;
+        Some((redraw.began.face, redraw.next, redraw.slices))
     }
 
     /// Allocate persistent atlas resources.
@@ -434,18 +522,12 @@ impl ShadowPass {
                     depth_write_enabled: Some(true),
                     depth_compare: Some(wgpu::CompareFunction::Less),
                     stencil: wgpu::StencilState::default(),
-                    // slope_scale compensates for FP depth precision on surfaces at
-                    // grazing angles to the light.  Without it the shadow map depth for
-                    // a surface can be equal-to or less-than the depth reconstructed in
-                    // the lighting shader for that same surface, causing self-shadowing
-                    // on every light independently (making each light appear to inherit
-                    // every other light's shadow geometry).
-                    // constant is left at 0 — that was the source of the visible offset.
-                    bias: wgpu::DepthBiasState {
-                        constant: 0,
-                        slope_scale: 2.0,
-                        clamp: 0.0,
-                    },
+                    // No bias: the casters write their own depth. What a texel cannot say of
+                    // the surface across it is the receivers' (`shadow_receiver_depth`,
+                    // `sample_cascade_shadow_sun`'s plane), once; a caster's depth pushed
+                    // away from the light by the slope pulled every shadow off its
+                    // contact.
+                    bias: wgpu::DepthBiasState::default(),
                 }),
                 multisample: wgpu::MultisampleState::default(),
                 multiview_mask: None,
@@ -553,6 +635,7 @@ impl ShadowPass {
                 storage_entry(3, false, compute),
                 storage_entry(4, false, compute),
                 storage_entry(5, false, compute),
+                storage_entry(6, true, compute),
             ],
         });
         let retire_pipeline = helio_core::shader::create_compute_pipeline_deferred(
@@ -651,6 +734,7 @@ impl ShadowPass {
             face_ownership: vec![(0, Default::default()); MAX_SHADOW_FACES],
             pipeline,
             face_static_gen: vec![u64::MAX; MAX_SHADOW_FACES],
+            material_refresh: material_refresh::MaterialRefresh::new(MAX_SHADOW_FACES),
             face_light_gen: vec![u64::MAX; MAX_SHADOW_FACES],
             face_last_update: vec![0; MAX_SHADOW_FACES],
             face_strength: vec![0.0; MAX_SHADOW_FACES],
@@ -687,6 +771,21 @@ impl ShadowPass {
                 .features()
                 .contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT),
             draw_slots: Default::default(),
+            caster_cull: device
+                .features()
+                .contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT)
+                .then(|| caster_cull::CasterCull::new(device, caster_cull::CULL_REGIONS)),
+            spread: device
+                .features()
+                .contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT)
+                .then(|| spread::Spread::new(device, MAX_SHADOW_FACES)),
+            pending_frame: 0,
+            triangles: vec![0; MAX_SHADOW_FACES],
+            face_swapped: vec![0; MAX_SHADOW_FACES],
+            bg_published: None,
+            bg_spread: None,
+            proxies: Default::default(),
+            proxy_key: None,
         }
     }
 
@@ -718,6 +817,7 @@ impl RenderPass for ShadowPass {
             helio_mesh_api::MESH_INDICES.name(),
             helio_mesh_api::MESH_VERTICES.name(),
             helio_mats::MATERIALS.name(),
+            helio_mesh_api::CLASSIC_SUPPRESSED.name(),
             helio_mesh_api::SKIN_CACHE_ROWS.name(),
             helio_mesh_api::SKIN_CACHE.name(),
         ];
@@ -775,6 +875,12 @@ impl RenderPass for ShadowPass {
 
     fn prepare(&mut self, _ctx: &PrepareContext) -> HelioResult<()> {
         helio_core::cpu_scope!("Shadow: prepare");
+        if let Some(cull) = self.caster_cull.as_mut() {
+            cull.measured(&mut self.triangles);
+        }
+        if let Some(spread) = self.spread.as_mut() {
+            spread.cull.measured(&mut self.triangles);
+        }
         // Last frames' pending bits: map the copy once it has been submitted,
         // and read it once mapped. A face with a bit set stays serviced for a
         // few frames (`DIRTY_LINGER_FRAMES`); the rest are not visited.
@@ -789,6 +895,7 @@ impl RenderPass for ShadowPass {
                         .slice(..MAX_SHADOW_FACES as u64 * 4)
                         .get_mapped_range();
                     if let Ok(bytes) = view.map(|bytes| bytes.to_vec()) {
+                        self.pending_frame = readback.frame;
                         for (face, word) in bytes.chunks_exact(4).enumerate() {
                             let bits = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
                             self.pending_bits[face] = bits;
@@ -809,9 +916,16 @@ impl RenderPass for ShadowPass {
         helio_core::cpu_scope!("Shadow: execute");
         self.last_work = (0, 0);
         self.last_visits = (0, 0);
+        if let Some(stats) = ctx.stats() {
+            let casters = self.caster_cull.as_ref().map_or(0, |cull| cull.proxy_casters)
+                + self.spread.as_ref().map_or(0, |spread| spread.cull.proxy_casters);
+            stats.add_named(helio_mesh_api::stats::IMPOSTOR_SHADOW_CASTERS, casters);
+        }
+        // Noted before anything can return: a rebinding is reported once. The
+        // frame is the one this execute schedules.
         if self.depth_materials.update(ctx) {
-            self.face_static_gen.fill(u64::MAX);
-            self.face_light_gen.fill(u64::MAX);
+            self.material_refresh
+                .textures_changed(self.schedule_frame + 1);
         }
         if self.depth_materials.group.is_none() {
             return Ok(());
@@ -858,52 +972,112 @@ impl RenderPass for ShadowPass {
             coords.coordinate_spaces.clone(),
             skin.map_or_else(|| batch.instances.clone(), |h| h.buffer.clone()),
             palette.map_or_else(|| batch.instances.clone(), |h| h.buffer.clone()),
+            data.shadow_matrices.clone(),
         ];
         if self.bg_0_key.as_ref() != Some(&key) {
             helio_core::cpu_scope!("Shadow: rebuild bind group");
-            self.bg_0 = Some(ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("Shadow tiles"),
-                layout: &self.bgl_0,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: desired.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: batch.instances.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: &self.face_idx_buf,
-                            offset: 0,
-                            size: std::num::NonZeroU64::new(16),
-                        }),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: coords.coordinate_spaces.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: self.face_dirty_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: key[3].as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 6,
-                        resource: key[4].as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 7,
-                        resource: self.face_pages_buf.as_entire_binding(),
-                    },
-                ],
-            }));
+            let tiles = |matrices: &wgpu::Buffer| {
+                ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("Shadow tiles"),
+                    layout: &self.bgl_0,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: matrices.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: batch.instances.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &self.face_idx_buf,
+                                offset: 0,
+                                size: std::num::NonZeroU64::new(16),
+                            }),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: coords.coordinate_spaces.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: self.face_dirty_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: key[3].as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 6,
+                            resource: key[4].as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 7,
+                            resource: self.face_pages_buf.as_entire_binding(),
+                        },
+                    ],
+                })
+            };
+            self.bg_0 = Some(tiles(desired));
+            self.bg_published = Some(tiles(data.shadow_matrices));
+            self.bg_spread = self.spread.as_ref().map(|spread| tiles(&spread.matrices));
             self.bg_0_key = Some(key);
+        }
+        // A cached face holds the proxies it chose: redraw them all when what
+        // the choice reads changes.
+        let proxy_drawer = self.proxies.drawer();
+        let representation = ctx
+            .scene_buffers
+            .get(helio_mesh_api::CLASSIC_SUPPRESSED.key());
+        if let Some(cull) = self.caster_cull.as_mut() {
+            let state = cull.proxies(proxy_drawer.as_deref().filter(|_| representation.is_some()));
+            let camera = &ctx.camera_data.proj;
+            let view = if state.switch_pixels > 0.0 {
+                [camera[5].to_bits(), camera[15].to_bits(), ctx.height]
+            } else {
+                [0; 3]
+            };
+            if self
+                .proxy_key
+                .replace((state, view))
+                .is_some_and(|held| held != (state, view))
+            {
+                self.face_static_gen.fill(u64::MAX);
+                // A redraw in progress chose by the old state: it starts over.
+                if let Some(spread) = self.spread.as_mut() {
+                    spread.active = None;
+                }
+            }
+        }
+        if let Some(spread) = self.spread.as_mut() {
+            spread
+                .cull
+                .proxies(proxy_drawer.as_deref().filter(|_| representation.is_some()));
+        }
+        // Redraws spread over frames need the pending matrices apart from the
+        // published ones, and the static casters' own list.
+        let limit = if self.spread.is_some()
+            && data.desired_matrices.is_some()
+            && batch.shadow_static_draws().0 > 0
+        {
+            u64::from(data.budget.static_triangles_per_frame)
+        } else {
+            0
+        };
+        // A redraw whose face lost its place is dropped.
+        if let Some(spread) = self.spread.as_mut() {
+            if spread.active.is_some_and(|redraw| {
+                let r = &residency.residents[redraw.began.face / 6];
+                limit == 0
+                    || r.owner != redraw.began.owner
+                    || r.tiles[redraw.began.face % 6] != redraw.began.tile
+                    || self.face_light_gen[redraw.began.face]
+                        != data.per_caster_dirty_gen[redraw.began.face / 6]
+            }) {
+                spread.active = None;
+            }
         }
         helio_core::cpu_scope!("Shadow: gather candidates");
         self.schedule_frame += 1;
@@ -944,8 +1118,16 @@ impl RenderPass for ShadowPass {
                     );
                     self.face_strength_written[face] = written;
                 }
-                let static_dirty =
-                    changed || self.face_static_gen[face] != batch.shadow_static_generation;
+                let static_dirty = changed
+                    || self.face_static_gen[face] != batch.shadow_static_generation
+                    || self.material_refresh.due(face, self.schedule_frame);
+                // A face that holds a shadow and costs more than a frame's
+                // budget to redraw is redrawn over frames (`spread`). A new or
+                // re-placed face has nothing to show meanwhile.
+                let spread = !changed
+                    && self.face_last_update[face] != 0
+                    && r.flags & 16 == 0
+                    && spread::slices(self.triangles[face], limit) > 1;
                 // A face nothing has dirtied is not visited: its cached layers
                 // are current and its tile costs no commands.
                 if !static_dirty && self.recently_dirty[face] == 0 {
@@ -956,12 +1138,12 @@ impl RenderPass for ShadowPass {
                     .schedule_frame
                     .saturating_sub(self.face_last_update[face]) as f32;
                 let urgency = if changed { 1.0e6 } else { r.score + age * 0.01 };
-                candidates.push((face, static_dirty, urgency));
+                candidates.push((face, static_dirty, spread, urgency));
             }
         }
         {
             helio_core::cpu_scope!("Shadow: rank candidates");
-            candidates.sort_by(|a, b| b.2.total_cmp(&a.2).then(a.0.cmp(&b.0)));
+            candidates.sort_by(|a, b| b.3.total_cmp(&a.3).then(a.0.cmp(&b.0)));
         }
         let mut updates = 0u32;
         let mut texels = 0u32;
@@ -982,7 +1164,50 @@ impl RenderPass for ShadowPass {
         helio_core::cpu_scope!("Shadow: select faces");
         let mut selected = std::mem::take(&mut self.scratch.selected);
         selected.clear();
-        for &(face, static_dirty, _) in &candidates {
+        // The redraw to spread next: of the faces that need one, the one whose
+        // last redraw is oldest (then the most urgent), so that none starves
+        // while another's light keeps moving.
+        if let Some(spread) = self.spread.as_mut().filter(|s| s.active.is_none()) {
+            let next = candidates
+                .iter()
+                .filter(|&&(face, static_dirty, spread, _)| {
+                    spread
+                        && (static_dirty
+                            || (self.pending_bits[face] & FACE_REGION_GATES[2] != 0
+                                && self.pending_frame > self.face_swapped[face]))
+                })
+                .min_by_key(|&&(face, ..)| self.face_swapped[face]);
+            if let Some(&(face, ..)) = next {
+                let r = &residency.residents[face / 6];
+                spread.active = Some(spread::Redraw {
+                    began: spread::Began {
+                        face,
+                        owner: r.owner,
+                        tile: r.tiles[face % 6],
+                        static_generation: batch.shadow_static_generation,
+                        light_generation: data.per_caster_dirty_gen[face / 6],
+                        material_epoch: self.material_refresh.epoch(),
+                    },
+                    slices: spread::slices(self.triangles[face], limit),
+                    next: 0,
+                });
+            }
+        }
+        let redraw = self.spread.as_ref().and_then(|s| s.active);
+        let swap = redraw.filter(|r| r.next + 1 == r.slices).map(|r| r.began);
+        for &(face, static_dirty, spread, _) in &candidates {
+            // A face being spread draws only its dynamic layer, when that is
+            // pending; nothing of its static layer is drawn in place.
+            if spread || redraw.is_some_and(|r| r.began.face == face) {
+                if self.recently_dirty[face] > 0
+                    && swap.is_none_or(|s| s.face != face)
+                    && free_visits < MAX_UNMETERED_FACES_PER_FRAME
+                {
+                    free_visits += 1;
+                    selected.push((face, false, Service::Held));
+                }
+                continue;
+            }
             let r = &residency.residents[face / 6];
             let tile = r.tiles[face % 6];
             let layers = 3;
@@ -1013,9 +1238,12 @@ impl RenderPass for ShadowPass {
                 }
                 free_visits += 1;
             }
-            selected.push((face, static_dirty));
+            selected.push((face, static_dirty, Service::InPlace));
         }
         self.last_visits = (selected.len() - free_visits, free_visits);
+        if let Some(began) = swap {
+            selected.push((began.face, true, Service::Swapped));
+        }
 
         self.scratch.candidates = candidates;
 
@@ -1026,8 +1254,16 @@ impl RenderPass for ShadowPass {
         let mut clear_jobs = std::mem::take(&mut self.scratch.clear);
         clear_jobs.clear();
         clear_jobs.push([self.atlas_size, 0, 0, 0]);
+        // The static jobs first, then the dynamic ones.
+        let mut static_jobs = 0u32;
         for is_static in [true, false] {
-            for &(face, static_dirty) in &selected {
+            for &(face, static_dirty, service) in &selected {
+                if is_static {
+                    if service != Service::InPlace {
+                        continue;
+                    }
+                    static_jobs += 1;
+                }
                 let tile = residency.residents[face / 6].tiles[face % 6];
                 // The dirty bit the layer is gated on (1 dynamic, 2 static);
                 // 0 clears it unconditionally (its static layer is rebuilt).
@@ -1065,6 +1301,7 @@ impl RenderPass for ShadowPass {
                 MAX_SHADOW_FACES as u64 * 4,
             );
             self.dirty_readback = Some(DirtyReadback {
+                frame: self.schedule_frame,
                 buffer,
                 ready: Arc::new(AtomicBool::new(false)),
                 mapping: false,
@@ -1080,12 +1317,183 @@ impl RenderPass for ShadowPass {
         // a character walked through a cascade.
         let static_bit = FACE_REGION_GATES[2];
         let static_work = !self.supports_multi_draw_count
-            || selected
-                .iter()
-                .any(|&(face, rebuilding)| rebuilding || self.pending_bits[face] & static_bit != 0);
+            || selected.iter().any(|&(face, rebuilding, service)| {
+                service == Service::InPlace
+                    && (rebuilding || self.pending_bits[face] & static_bit != 0)
+            });
+        // ── Each static face's casters: its own list where a region is free,
+        // the rebuilds and the pending static faces first, then the largest
+        // tiles. ────────────────────────────────────────────────────────────
+        if let Some(cull) = self.caster_cull.as_mut() {
+            let mut order = std::mem::take(&mut self.scratch.cull);
+            order.clear();
+            if static_work && batch.shadow_static_draws().0 > 0 {
+                for &(face, rebuilding, service) in &selected {
+                    let r = &residency.residents[face / 6];
+                    if r.flags & 16 != 0 || service != Service::InPlace {
+                        continue;
+                    }
+                    let pending = self.pending_bits[face] & static_bit != 0;
+                    let rank = (u64::from(rebuilding) << 41)
+                        | (u64::from(pending) << 40)
+                        | u64::from(r.tiles[face % 6].size);
+                    let gate = if rebuilding { 0 } else { static_bit };
+                    order.push((face, gate, rank));
+                }
+                order.sort_unstable_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
+            }
+            cull.prepare(
+                ctx,
+                caster_cull::CullInputs {
+                    shadow_matrices: desired,
+                    instances: batch.instances,
+                    coordinate_spaces: coords.coordinate_spaces,
+                    casters: batch.shadow_static_indirect,
+                    batch_counts: batch.draw_counts_gpu,
+                    face_dirty: &self.face_dirty_buf,
+                    camera: ctx.camera,
+                    representation: representation.map(|rows| &rows.buffer),
+                    view_height: ctx.height,
+                },
+                order.iter().map(|&(face, gate, _)| caster_cull::CullFace {
+                    face,
+                    gate,
+                    // Faces 0..4 of a directional light are its cascades;
+                    // other lights' faces are perspective and take no proxy.
+                    nearest_receiver: helio_light_api::csm_nearest_receiver(face % 6),
+                    slice: (0, 1),
+                }),
+            );
+            if !order.is_empty() {
+                ctx.begin_gpu_scope(&mut cmds, "Shadow: caster cull");
+                cull.record(ctx.device, &mut cmds);
+                ctx.end_gpu_scope(&mut cmds, "Shadow: caster cull");
+            }
+            self.scratch.cull = order;
+        }
+        // ── The slice of a spread redraw, and its swap into the atlas ────────
+        if let (Some(spread), Some(redraw), Some(bg_spread)) =
+            (self.spread.as_mut(), redraw, self.bg_spread.as_ref())
+        {
+            helio_core::cpu_scope!("Shadow: static spread");
+            ctx.begin_gpu_scope(&mut cmds, "Shadow: static spread");
+            let spread::Redraw {
+                began,
+                slices: count,
+                next,
+            } = redraw;
+            let (face, tile) = (began.face, began.tile);
+            if next == 0 {
+                let row = face as u64 * spread::MATRIX_ROW;
+                cmds.copy_buffer_to_buffer(desired, row, &spread.matrices, row, spread::MATRIX_ROW);
+            }
+            spread.cull.prepare(
+                ctx,
+                caster_cull::CullInputs {
+                    shadow_matrices: &spread.matrices,
+                    instances: batch.instances,
+                    coordinate_spaces: coords.coordinate_spaces,
+                    casters: batch.shadow_static_indirect,
+                    batch_counts: batch.draw_counts_gpu,
+                    face_dirty: &self.face_dirty_buf,
+                    camera: ctx.camera,
+                    representation: representation.map(|rows| &rows.buffer),
+                    view_height: ctx.height,
+                },
+                std::iter::once(caster_cull::CullFace {
+                    face,
+                    gate: 0,
+                    nearest_receiver: helio_light_api::csm_nearest_receiver(face % 6),
+                    slice: (next, count),
+                }),
+            );
+            spread.cull.record(ctx.device, &mut cmds);
+            let back = spread.back(ctx.device, tile).clone();
+            {
+                let mut pass = cmds.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("Shadow: static spread"),
+                    color_attachments: &[],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &back,
+                        depth_ops: Some(wgpu::Operations {
+                            load: if next == 0 {
+                                wgpu::LoadOp::Clear(1.0)
+                            } else {
+                                wgpu::LoadOp::Load
+                            },
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_viewport(
+                    tile.x as f32,
+                    tile.y as f32,
+                    tile.size as f32,
+                    tile.size as f32,
+                    0.0,
+                    1.0,
+                );
+                let offset = face_idx_offset(face, true, true);
+                pass.set_pipeline(&self.pipeline);
+                pass.set_bind_group(0, bg_spread, &[offset]);
+                pass.set_bind_group(1, self.depth_materials.group.as_ref().unwrap(), &[]);
+                pass.set_vertex_buffer(0, vertices.buffer.slice(..));
+                pass.set_vertex_buffer(1, slots.slice(..));
+                pass.set_index_buffer(indices.buffer.slice(..), wgpu::IndexFormat::Uint32);
+                match spread.cull.list(face) {
+                    Some(list) => helio_mesh_api::multi_draw_indexed_indirect(
+                        &mut pass,
+                        list.indirect,
+                        list.first,
+                        list.capacity,
+                        Some(list.count),
+                    ),
+                    // A list too large to cull: the whole of it, in one slice.
+                    None if next == 0 => helio_mesh_api::multi_draw_indexed_indirect(
+                        &mut pass,
+                        batch.shadow_static_indirect,
+                        0,
+                        batch.shadow_static_draws().0,
+                        batch.shadow_static_draws().1,
+                    ),
+                    None => {}
+                }
+                if let (Some(drawer), Some(lists), Some(proxy)) = (
+                    &proxy_drawer,
+                    spread.cull.proxy_lists(),
+                    spread.cull.proxy_face(face, offset),
+                ) {
+                    drawer.draw(
+                        ctx.device,
+                        &mut pass,
+                        &helio_mesh_api::ShadowProxyBuffers {
+                            shadow_matrices: &spread.matrices,
+                            instances: batch.instances,
+                            coordinate_spaces: coords.coordinate_spaces,
+                            face: &self.face_idx_buf,
+                            visible: lists.visible,
+                            args: lists.args,
+                        },
+                        &[(proxy, [tile.x, tile.y, tile.size])],
+                        lists.slots,
+                    );
+                }
+            }
+            if swap.is_some() {
+                spread.swap_in(&mut cmds, &self.static_face_views[0], tile);
+                spread.active = None;
+            } else if let Some(active) = spread.active.as_mut() {
+                active.next += 1;
+            }
+            ctx.end_gpu_scope(&mut cmds, "Shadow: static spread");
+        }
         for is_static in [true, false]
             .into_iter()
-            .filter(|&is_static| serviced > 0 && (!is_static || static_work))
+            .filter(|&is_static| serviced > 0 && (!is_static || (static_work && static_jobs > 0)))
         {
             let scope = if is_static {
                 "Shadow: static layer"
@@ -1116,14 +1524,14 @@ impl RenderPass for ShadowPass {
                     multiview_mask: None,
                 });
                 if serviced > 0 {
-                    let first = if is_static {
-                        0
+                    let (first, jobs) = if is_static {
+                        (0, static_jobs)
                     } else {
-                        serviced * PAGES_PER_FACE
+                        (static_jobs * PAGES_PER_FACE, serviced)
                     };
                     pass.set_pipeline(&self.depth_clear_pipeline);
                     pass.set_bind_group(0, &self.clear_group, &[]);
-                    pass.draw(0..6, first..first + serviced * PAGES_PER_FACE);
+                    pass.draw(0..6, first..first + jobs * PAGES_PER_FACE);
                     let (max_draws, count) = if is_static {
                         batch.shadow_static_draws()
                     } else {
@@ -1147,11 +1555,18 @@ impl RenderPass for ShadowPass {
                         pass.set_vertex_buffer(0, vertices.buffer.slice(..));
                         pass.set_vertex_buffer(1, slots.slice(..));
                         pass.set_index_buffer(indices.buffer.slice(..), wgpu::IndexFormat::Uint32);
-                        for &(face, static_dirty) in &selected {
+                        for &(face, static_dirty, service) in &selected {
                             let r = &residency.residents[face / 6];
-                            if r.flags & if is_static { 16 } else { 32 } != 0 {
+                            if r.flags & if is_static { 16 } else { 32 } != 0
+                                || (is_static && service != Service::InPlace)
+                            {
                                 continue;
                             }
+                            let bg = match service {
+                                Service::InPlace => bg,
+                                Service::Held => self.bg_published.as_ref().unwrap(),
+                                Service::Swapped => self.bg_spread.as_ref().unwrap(),
+                            };
                             let tile = r.tiles[face % 6];
                             pass.set_viewport(
                                 tile.x as f32,
@@ -1182,8 +1597,60 @@ impl RenderPass for ShadowPass {
                             } else {
                                 count
                             };
-                            helio_mesh_api::multi_draw_indexed_indirect(
-                                &mut pass, indirect, 0, max_draws, count,
+                            let culled = self
+                                .caster_cull
+                                .as_ref()
+                                .filter(|_| is_static)
+                                .and_then(|cull| cull.list(face));
+                            match culled {
+                                Some(list) => helio_mesh_api::multi_draw_indexed_indirect(
+                                    &mut pass,
+                                    list.indirect,
+                                    list.first,
+                                    list.capacity,
+                                    Some(list.count),
+                                ),
+                                None => helio_mesh_api::multi_draw_indexed_indirect(
+                                    &mut pass, indirect, 0, max_draws, count,
+                                ),
+                            }
+                        }
+                        // The casters the faces draw from a proxy instead.
+                        let lists = self
+                            .caster_cull
+                            .as_ref()
+                            .filter(|_| is_static)
+                            .and_then(|cull| Some((cull, cull.proxy_lists()?)));
+                        if let (Some(drawer), Some((cull, lists))) = (&proxy_drawer, lists) {
+                            let faces = &mut self.scratch.proxies;
+                            faces.clear();
+                            faces.extend(selected.iter().filter_map(
+                                |&(face, static_dirty, service)| {
+                                    let r = &residency.residents[face / 6];
+                                    if r.flags & 16 != 0 || service != Service::InPlace {
+                                        return None;
+                                    }
+                                    let tile = r.tiles[face % 6];
+                                    let offset = face_idx_offset(face, static_dirty, true);
+                                    Some((
+                                        cull.proxy_face(face, offset)?,
+                                        [tile.x, tile.y, tile.size],
+                                    ))
+                                },
+                            ));
+                            drawer.draw(
+                                ctx.device,
+                                &mut pass,
+                                &helio_mesh_api::ShadowProxyBuffers {
+                                    shadow_matrices: desired,
+                                    instances: batch.instances,
+                                    coordinate_spaces: coords.coordinate_spaces,
+                                    face: &self.face_idx_buf,
+                                    visible: lists.visible,
+                                    args: lists.args,
+                                },
+                                faces,
+                                lists.slots,
                             );
                         }
                     }
@@ -1196,12 +1663,16 @@ impl RenderPass for ShadowPass {
             helio_core::cpu_scope!("Shadow: transmittance");
             ctx.begin_gpu_scope(&mut cmds, "Shadow: transmittance");
             let materials = ctx.scene_buffers.get(helio_mats::MATERIALS.key());
-            for &(face, static_dirty) in &selected {
+            for &(face, static_dirty, service) in &selected {
                 // Glass is cached with the static layer: with none in the
                 // scene, only a rebuild has a stale tile to clear.
-                if !static_dirty && !self.has_glass {
+                if service == Service::Held || (!static_dirty && !self.has_glass) {
                     continue;
                 }
+                let bg = match service {
+                    Service::Swapped => self.bg_spread.as_ref().unwrap(),
+                    _ => bg,
+                };
                 let r = &residency.residents[face / 6];
                 let tile = r.tiles[face % 6];
                 let face_count = |region| helio_mesh_api::GpuDrawCount {
@@ -1248,9 +1719,14 @@ impl RenderPass for ShadowPass {
             retire.clear();
             retire.push(serviced);
             retire.push(MAX_SHADOW_FACES as u32);
-            retire.extend(selected.iter().map(|&(face, _)| face as u32));
+            retire.extend(
+                selected
+                    .iter()
+                    .map(|&(face, _, service)| face as u32 | ((service as u32) << 16)),
+            );
             ctx.write_buffer(&self.retire_jobs, 0, bytemuck::cast_slice(&retire));
             self.scratch.retire = retire;
+            let frozen = self.spread.as_ref().map_or(desired, |s| &s.matrices);
             let key = [desired.clone(), data.shadow_matrices.clone()];
             if self.retire_group_key.as_ref() != Some(&key) {
                 self.retire_group =
@@ -1282,6 +1758,10 @@ impl RenderPass for ShadowPass {
                                 binding: 5,
                                 resource: self.face_geom_count_buf.as_entire_binding(),
                             },
+                            wgpu::BindGroupEntry {
+                                binding: 6,
+                                resource: frozen.as_entire_binding(),
+                            },
                         ],
                     }));
                 self.retire_group_key = Some(key);
@@ -1298,7 +1778,11 @@ impl RenderPass for ShadowPass {
             }
             ctx.end_gpu_scope(&mut cmds, "Shadow: activate faces");
         }
-        for &(face, static_dirty) in &selected {
+        for &(face, static_dirty, service) in &selected {
+            if service == Service::Held {
+                self.face_last_update[face] = self.schedule_frame;
+                continue;
+            }
             // The "ready" marker only changes when the face was (re)assigned:
             // a rebuild of its static layer, or its first service.
             if static_dirty || self.face_last_update[face] == 0 {
@@ -1308,8 +1792,22 @@ impl RenderPass for ShadowPass {
                     bytemuck::bytes_of(&2u32),
                 );
             }
-            self.face_static_gen[face] = batch.shadow_static_generation;
-            self.face_light_gen[face] = data.per_caster_dirty_gen[face / 6];
+            // What the static layer now holds: as of this frame, or as of
+            // when a spread redraw began.
+            let began = swap.filter(|_| service == Service::Swapped);
+            if static_dirty {
+                let epoch =
+                    began.map_or_else(|| self.material_refresh.epoch(), |b| b.material_epoch);
+                self.material_refresh
+                    .drawn(face, self.schedule_frame, epoch);
+            }
+            if began.is_some() {
+                self.face_swapped[face] = self.schedule_frame;
+            }
+            self.face_static_gen[face] =
+                began.map_or(batch.shadow_static_generation, |b| b.static_generation);
+            self.face_light_gen[face] =
+                began.map_or(data.per_caster_dirty_gen[face / 6], |b| b.light_generation);
             self.face_last_update[face] = self.schedule_frame;
         }
         self.scratch.selected = selected;

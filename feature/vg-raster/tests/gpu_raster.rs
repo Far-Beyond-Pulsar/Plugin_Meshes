@@ -306,10 +306,21 @@ struct Output {
 }
 
 fn run(g: &Gpu, s: &Scene, force_fallback: bool, thresholds: (u32, u32)) -> Output {
+    run_counting(g, s, force_fallback, thresholds, true)
+}
+
+fn run_counting(
+    g: &Gpu,
+    s: &Scene,
+    force_fallback: bool,
+    thresholds: (u32, u32),
+    count_tiles: bool,
+) -> Output {
     let cfg = VgRasterConfig {
         force_tile_fallback: force_fallback,
         dense_tri_threshold: thresholds.0,
         dense_hit_threshold: thresholds.1,
+        count_tiles,
         ..Default::default()
     };
     let raster = VgRaster::new(&g.device, cfg);
@@ -504,6 +515,40 @@ fn raster_matches_reference() {
     } else {
         eprintln!("64-bit atomics unavailable on this adapter: atomic kernel not exercised");
     }
+}
+
+/// The tile counters feed only the dense classification: turning them off leaves
+/// every pixel of the visibility target, the depth and the software keys as they
+/// were, and the software kernel then writes no counter at all.
+#[test]
+fn skipping_the_tile_counters_leaves_the_pixels_unchanged() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(g) = gpu() else {
+        eprintln!("skipping: no GPU adapter");
+        return;
+    };
+    if !g.int64 {
+        eprintln!("64-bit atomics unavailable on this adapter: atomic kernel not exercised");
+        return;
+    }
+    let s = scene();
+    let thr = (u32::MAX, 300);
+    let counted = run_counting(&g, &s, false, thr, true);
+    let skipped = run_counting(&g, &s, false, thr, false);
+    assert!(!skipped.fallback);
+    assert!(
+        counted.tile_counters.iter().any(|&c| c != 0),
+        "the counted run must have counted something"
+    );
+    assert!(
+        skipped.tile_counters.iter().all(|&c| c == 0),
+        "the software kernel wrote a tile counter with counting off"
+    );
+    assert_eq!(counted.vis, skipped.vis, "visibility target differs");
+    assert_eq!(counted.keys, skipped.keys, "software keys differ");
+    let depth_bits = |o: &Output| o.depth.iter().map(|d| d.to_bits()).collect::<Vec<_>>();
+    assert_eq!(depth_bits(&counted), depth_bits(&skipped), "depth differs");
+    assert_eq!(counted.stats, skipped.stats);
 }
 
 #[test]

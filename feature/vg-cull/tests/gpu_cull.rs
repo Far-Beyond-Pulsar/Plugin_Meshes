@@ -1219,14 +1219,38 @@ fn opaque_materials_leave_the_opaque_bins_untouched() {
         return;
     };
     let s = scene(false);
-    // The material table is bound, but the material is not alpha tested.
-    let (out, want, _) = masked_cull(&g, &s, helio_mats::FLAG_DOUBLE_SIDED, true, false);
+    // The material table is bound, but the material is neither alpha tested
+    // nor two-sided.
+    let (out, want, _) = masked_cull(&g, &s, 0, true, false);
     let got: BTreeSet<(u32, u32)> = out.items.iter().map(|i| (i.0, i.1)).collect();
     assert_eq!(got, want);
     assert_eq!(
         out.ranges[BIN_HW_MASKED as usize].1 + out.ranges[BIN_SW_MASKED as usize].1,
         0
     );
+}
+
+#[test]
+fn two_sided_opaque_materials_take_the_masked_bins_that_keep_their_back_faces() {
+    use helio_pass_vg_cull::{BIN_HW_MASKED, BIN_SW_MASKED};
+    let Some(g) = gpu() else {
+        return;
+    };
+    let s = scene(false);
+    // Not alpha tested: the opaque pipelines would cull the back faces.
+    let (out, want, _) = masked_cull(&g, &s, helio_mats::FLAG_DOUBLE_SIDED, true, false);
+    let got: BTreeSet<(u32, u32)> = out.items.iter().map(|i| (i.0, i.1)).collect();
+    assert_eq!(got, want, "the same clusters, only the bin differs");
+    assert!(!got.is_empty());
+    for item in &out.items {
+        assert!(
+            item.2 == BIN_HW_MASKED || item.2 == BIN_SW_MASKED,
+            "{item:?}"
+        );
+    }
+    for b in 0..6usize {
+        assert_eq!(out.ranges[b].1, 0, "opaque bin {b} stays empty");
+    }
 }
 
 #[test]

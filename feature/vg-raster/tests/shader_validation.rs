@@ -7,7 +7,13 @@ use naga::valid::{Capabilities, ValidationFlags, Validator};
 fn validate(label: &str, src: &str, caps: Capabilities) -> Result<naga::Module, String> {
     // What the device compiles: the prelude and the chain clip's snippet
     // expanded.
-    let src = &*helio_core::shader::resolve_with(src, &[helio_portal_api::PORTAL_CHAIN_SNIPPET]);
+    let src = &*helio_core::shader::resolve_with(
+        src,
+        &[
+            helio_portal_api::PORTAL_CHAIN_SNIPPET,
+            helio_mesh_api::REPRESENTATION_SNIPPET,
+        ],
+    );
     let module = naga::front::wgsl::parse_str(src)
         .map_err(|e| format!("{label}: parse: {}", e.emit_to_string(src)))?;
     Validator::new(ValidationFlags::all(), caps)

@@ -1,0 +1,1473 @@
+//! The sun's shadows of impostor casters traced per pixel instead of cast
+//! into the sun's faces (setting `impostors.traced_shadows`, off by default).
+//!
+//! [`TraceGridPass`] lists, on the GPU, the static instances
+//! `mesh_traced_caster` names in a grid across the sun, rebuilt only when the
+//! sun, the window round the eye or the casters change. The shadow caster
+//! cull leaves the same instances out of the sun's faces
+//! ([`helio_mesh_api::ShadowProxyDrawer::traced_sun`]). [`TracePass`] sends a
+//! ray from every surface of the G-buffer towards the sun and writes the
+//! occluders' [`DIRECTIONAL_VISIBILITY`], which the lighting multiplies into
+//! the shadow maps' term (terrain, grass and everything else still cast into
+//! them). [`TraceDebugPass`] draws the debug views.
+//!
+//! With the setting off the graph has none of these passes, and no shader,
+//! layout or pipeline of the tracer exists; changing the setting rebuilds the
+//! graph. With it on, they are made on a task ([`Lazy`]) inside the device's
+//! error scopes: what the device rejects is logged once, nothing is traced and
+//! every caster stays in the shadow maps; the graph is never taken down.
+//!
+//! Not traced: movable instances (they cast their geometry into the dynamic
+//! layer), instances without a resident atlas, in another coordinate space or
+//! over [`helio_mesh_api::TRACED_MAX_RADIUS`], and slots past
+//! [`helio_mesh_api::TRACED_SLOTS`]: all of those keep their shadow maps.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use bytemuck::{Pod, Zeroable};
+use helio_core::{
+    DebugViewDescriptor, DebugViewLegend, DebugViewLegendStop, PassContext, RenderPass,
+    Result as HelioResult,
+};
+use helio_frame_api::history;
+use helio_frame_api::lighting::DIRECTIONAL_VISIBILITY;
+use helio_mesh_api::TRACED_SLOTS;
+
+use crate::pass::{lock, SharedDraws};
+use crate::{GpuImpostorDesc, ImpostorRuntime, PROXY_WGSL, VIEWS_WGSL};
+
+/// Debug view: the traced term alone.
+pub const DEBUG_TERM: u32 = 72;
+/// Debug view: casters listed in each pixel's grid cell.
+pub const DEBUG_CELLS: u32 = 73;
+/// Debug view: casters marched from each pixel.
+pub const DEBUG_ENTERED: u32 = 74;
+/// Debug view: march steps of each pixel.
+pub const DEBUG_STEPS: u32 = 75;
+
+/// Frame statistics (`helio_core::stats`), from the grid's last build.
+pub const STAT_TREES: &str = "impostors.traced_casters";
+pub const STAT_REFS: &str = "impostors.traced_grid_references";
+pub const STAT_DROPPED: &str = "impostors.traced_grid_references_dropped";
+/// Caster sections that ask for an impostor whose atlas is not ready (they
+/// cast their geometry).
+pub const STAT_NOT_READY: &str = "impostors.traced_sections_without_atlas";
+/// Caster instances with an atlas that stay in the shadow maps (movable, too
+/// large, another space or a slot past the tracer's).
+pub const STAT_NOT_TRACED: &str = "impostors.traced_casters_left_to_maps";
+pub const STAT_CELLS: &str = "impostors.traced_grid_cells_used";
+pub const STAT_LONGEST: &str = "impostors.traced_grid_longest_cell";
+pub const STAT_BUILDS: &str = "impostors.traced_grid_builds";
+pub const STAT_GRID_BYTES: &str = "impostors.traced_grid_bytes";
+pub const STAT_IMAGE_BYTES: &str = "impostors.traced_image_bytes";
+/// Passes of the tracer whose shaders the device rejected.
+pub const STAT_FAILED: &str = "impostors.traced_unavailable";
+const GPU_STATS: [&str; 8] = [
+    STAT_TREES,
+    STAT_REFS,
+    STAT_DROPPED,
+    STAT_NOT_READY,
+    STAT_NOT_TRACED,
+    STAT_CELLS,
+    STAT_LONGEST,
+    STAT_BUILDS,
+];
+
+/// `GRID_SIDE` of `traced_grid.wgsl`.
+pub const GRID_SIDE: u32 = 512;
+const GRID_CELLS: u64 = (GRID_SIDE as u64) * (GRID_SIDE as u64);
+const FRAME_BYTES: u64 = 96;
+const TREE_BYTES: u64 = 32;
+const COUNT_BYTES: u64 = 64;
+const DISPATCH_BYTES: u64 = 36;
+const MIN_REFS: u64 = 1 << 20;
+const MAX_REFS: u64 = 1 << 23;
+const VISIBILITY_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+const HISTORY_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;
+const DEBUG_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+/// Frames the running average reaches back over.
+const HISTORY_FRAMES: f32 = 16.0;
+/// History under which the resolve borrows from a pixel's neighbours.
+const SETTLED_FRAMES: f32 = 6.0;
+
+fn core_source() -> String {
+    format!(
+        "{VIEWS_WGSL}\n{PROXY_WGSL}\n{}",
+        include_str!("../shaders/traced_core.wgsl")
+    )
+}
+
+/// The grid builder's shader as given to the shader loader.
+pub fn grid_source() -> String {
+    format!(
+        "{}\n{VIEWS_WGSL}\n{PROXY_WGSL}",
+        include_str!("../shaders/traced_grid.wgsl")
+    )
+}
+
+/// The per-pixel tracer's shader as given to the shader loader.
+pub fn screen_source() -> String {
+    format!(
+        "enable wgpu_binding_array;\n{}\n{}",
+        include_str!("../shaders/traced_screen.wgsl"),
+        core_source()
+    )
+}
+
+/// The traversal alone, for a test to put its own entry points before: the
+/// grid's lookup and the march.
+pub fn traversal_source(entry_points: &str) -> String {
+    format!(
+        "enable wgpu_binding_array;\n{entry_points}\n{}",
+        core_source()
+    )
+}
+
+pub fn resolve_source() -> &'static str {
+    include_str!("../shaders/traced_resolve.wgsl")
+}
+
+/// The snippets the traced shaders opt into.
+pub fn traced_snippets() -> [helio_core::shader::ShaderSnippet; 5] {
+    [
+        helio_mesh_api::DRAW_ROWS_SNIPPET,
+        helio_mesh_api::REPRESENTATION_ROWS_SNIPPET,
+        helio_mesh_api::TRACED_SHADOWS_SNIPPET,
+        helio_light_api::LIGHT_LIST_SNIPPET,
+        history::SNIPPET,
+    ]
+}
+
+pub use crate::lazy::try_make;
+use crate::lazy::Lazy;
+
+/// What a failed traced program leaves missing.
+const WITHOUT: &str = "traced impostor shadows are unavailable, casters stay in the shadow maps";
+
+/// Makes every shader and pipeline of the tracer on `device`, as the passes do
+/// when first asked for; `target` is the frame the debug views draw into.
+pub fn make_all(
+    device: &wgpu::Device,
+    target: wgpu::TextureFormat,
+) -> std::result::Result<(), String> {
+    try_make(device, GridBuilder::new)?;
+    try_make(device, TraceKit::new)?;
+    try_make(device, |device| DebugKit::new(device, target))?;
+    Ok(())
+}
+
+/// What a graph's traced passes and its shadow caster share.
+#[derive(Default)]
+pub struct Traced {
+    /// The graph traces (a G-buffer lighting model that reads the
+    /// visibility, and the frame's history).
+    available: AtomicBool,
+    /// A shadow caster cull asked for the proxies: casters can be left out of
+    /// the faces.
+    culls: AtomicBool,
+    /// The grid's frame, which starts with `MeshTracedSun`.
+    frame: Mutex<Option<wgpu::Buffer>>,
+}
+
+pub type SharedTraced = Arc<Traced>;
+
+impl Traced {
+    fn set_available(&self, available: bool) {
+        self.available.store(available, Ordering::Relaxed);
+    }
+
+    /// Called by the shadow drawer's cull: whether the casters are traced.
+    pub(crate) fn casters_traced(&self, runtime: &ImpostorRuntime) -> bool {
+        self.culls.store(true, Ordering::Relaxed);
+        runtime.traced_shadows() && self.available.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn sun(&self) -> Option<wgpu::Buffer> {
+        self.frame.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+}
+
+fn debug_mode_ours(mode: u32) -> bool {
+    (DEBUG_TERM..=DEBUG_STEPS).contains(&mode)
+}
+
+fn buffer(
+    device: &wgpu::Device,
+    label: &str,
+    size: u64,
+    usage: wgpu::BufferUsages,
+) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size,
+        usage,
+        mapped_at_creation: false,
+    })
+}
+
+#[derive(Clone, Copy)]
+enum Bind {
+    Uniform,
+    Read,
+    Write,
+    Depth,
+    Float,
+    Uint,
+    Storage(wgpu::TextureFormat),
+    Depths,
+    Sampler,
+}
+
+fn layout(device: &wgpu::Device, label: &str, binds: &[Bind]) -> wgpu::BindGroupLayout {
+    let entries: Vec<_> = binds
+        .iter()
+        .enumerate()
+        .map(|(binding, bind)| {
+            let buffer = |ty| wgpu::BindingType::Buffer {
+                ty,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            };
+            let texture = |sample_type| wgpu::BindingType::Texture {
+                sample_type,
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            };
+            let float = wgpu::TextureSampleType::Float { filterable: true };
+            wgpu::BindGroupLayoutEntry {
+                binding: binding as u32,
+                visibility: wgpu::ShaderStages::COMPUTE | wgpu::ShaderStages::FRAGMENT,
+                ty: match *bind {
+                    Bind::Uniform => buffer(wgpu::BufferBindingType::Uniform),
+                    Bind::Read => buffer(wgpu::BufferBindingType::Storage { read_only: true }),
+                    Bind::Write => buffer(wgpu::BufferBindingType::Storage { read_only: false }),
+                    Bind::Depth => texture(wgpu::TextureSampleType::Depth),
+                    Bind::Float | Bind::Depths => texture(float),
+                    Bind::Uint => texture(wgpu::TextureSampleType::Uint),
+                    Bind::Storage(format) => wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    Bind::Sampler => {
+                        wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)
+                    }
+                },
+                count: matches!(bind, Bind::Depths)
+                    .then(|| std::num::NonZeroU32::new(TRACED_SLOTS))
+                    .flatten(),
+            }
+        })
+        .collect();
+    // Writable bindings are not visible to fragment stages.
+    let entries: Vec<_> = entries
+        .into_iter()
+        .map(|mut entry| {
+            if matches!(
+                entry.ty,
+                wgpu::BindingType::StorageTexture { .. }
+                    | wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        ..
+                    }
+            ) {
+                entry.visibility = wgpu::ShaderStages::COMPUTE;
+            }
+            entry
+        })
+        .collect();
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some(label),
+        entries: &entries,
+    })
+}
+
+fn compute(
+    device: &wgpu::Device,
+    module: &wgpu::ShaderModule,
+    layouts: &[&wgpu::BindGroupLayout],
+    entry: &'static str,
+) -> wgpu::ComputePipeline {
+    let layouts: Vec<_> = layouts.iter().map(|l| Some(*l)).collect();
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(entry),
+        bind_group_layouts: &layouts,
+        immediate_size: 0,
+    });
+    helio_core::shader::create_compute_pipeline(
+        device,
+        wgpu::ComputePipelineDescriptor {
+            label: Some(entry),
+            layout: Some(&pipeline_layout),
+            module,
+            entry_point: Some(entry),
+            compilation_options: Default::default(),
+            cache: None,
+        },
+    )
+}
+
+fn group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    resources: Vec<wgpu::BindingResource<'_>>,
+) -> wgpu::BindGroup {
+    let entries: Vec<_> = resources
+        .into_iter()
+        .enumerate()
+        .map(|(binding, resource)| wgpu::BindGroupEntry {
+            binding: binding as u32,
+            resource,
+        })
+        .collect();
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("Impostor Trace"),
+        layout,
+        entries: &entries,
+    })
+}
+
+/// The grid's buffers, shared by the builder and the tracer of a graph.
+#[derive(Clone)]
+pub struct GridBuffers {
+    pub frame: wgpu::Buffer,
+    pub cells: wgpu::Buffer,
+    pub refs: wgpu::Buffer,
+    pub trees: wgpu::Buffer,
+    pub descs: wgpu::Buffer,
+}
+
+pub type SharedGrid = Arc<Mutex<Option<GridBuffers>>>;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GridParams {
+    revision: [u32; 4],
+    stats: [[u32; 4]; 2],
+    /// x: the first cascade the traced casters leave.
+    cascades: [u32; 4],
+}
+
+/// Receivers nearer than this read sun cascades that keep the traced casters
+/// (`first_cascade` of them do): the tracer leaves them to the maps. Half
+/// way through the lookup's blend zone, so the two halves of the blend err by
+/// half the band each.
+pub fn traced_near(first_cascade: u32) -> f32 {
+    match first_cascade {
+        0 => 0.0,
+        k => helio_light_api::CSM_SPLITS[(k as usize - 1).min(3)],
+    }
+}
+
+/// What the grid builder reads of the frame.
+pub struct GridInputs<'a> {
+    pub camera: &'a wgpu::Buffer,
+    pub lights: &'a wgpu::Buffer,
+    pub casters: &'a wgpu::Buffer,
+    pub batch_counts: &'a wgpu::Buffer,
+    pub instances: &'a wgpu::Buffer,
+    pub coordinate_spaces: &'a wgpu::Buffer,
+    pub representation: &'a wgpu::Buffer,
+    pub stats: &'a wgpu::Buffer,
+}
+
+/// The GPU grid build, apart from the graph (the pass and its test).
+pub struct GridBuilder {
+    layout: wgpu::BindGroupLayout,
+    pipelines: [wgpu::ComputePipeline; 8],
+    params: wgpu::Buffer,
+    counts: wgpu::Buffer,
+    dispatches: wgpu::Buffer,
+    indirect: wgpu::Buffer,
+    buffers: Option<GridBuffers>,
+    held: Option<([wgpu::Buffer; 8], wgpu::BindGroup)>,
+}
+
+impl GridBuilder {
+    pub fn new(device: &wgpu::Device) -> Self {
+        use Bind::{Read, Uniform, Write};
+        let layout = layout(
+            device,
+            "Impostor Trace Grid",
+            &[
+                Uniform, Read, Read, Read, Read, Read, Read, Read, Read, Write, Write, Write,
+                Write, Write, Write, Write,
+            ],
+        );
+        let source = grid_source();
+        let mut snippets = traced_snippets().to_vec();
+        snippets.truncate(4);
+        let module = helio_core::shader::module_with(
+            device,
+            "Impostor Trace Grid",
+            source.as_str(),
+            &snippets,
+        );
+        let pipelines = [
+            "begin",
+            "pick_brightest",
+            "pick_row",
+            "decide",
+            "clear",
+            "gather",
+            "allot",
+            "fill",
+        ]
+        .map(|entry| compute(device, &module, &[&layout], entry));
+        let storage = wgpu::BufferUsages::STORAGE;
+        Self {
+            layout,
+            pipelines,
+            params: buffer(
+                device,
+                "Impostor Trace Grid Params",
+                std::mem::size_of::<GridParams>() as u64,
+                wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            ),
+            counts: buffer(
+                device,
+                "Impostor Trace Grid Counts",
+                COUNT_BYTES,
+                storage | wgpu::BufferUsages::COPY_SRC,
+            ),
+            dispatches: buffer(
+                device,
+                "Impostor Trace Grid Dispatches",
+                DISPATCH_BYTES,
+                storage | wgpu::BufferUsages::COPY_SRC,
+            ),
+            indirect: buffer(
+                device,
+                "Impostor Trace Grid Indirect",
+                DISPATCH_BYTES,
+                wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
+            ),
+            buffers: None,
+            held: None,
+        }
+    }
+
+    /// The grid's buffers, sized for `casters` rows of the static list.
+    pub fn buffers(&mut self, device: &wgpu::Device, casters: u32) -> GridBuffers {
+        let trees = u64::from(casters.max(1)).next_power_of_two() * TREE_BYTES;
+        if self.buffers.as_ref().is_none_or(|b| b.trees.size() < trees) {
+            let storage = wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC;
+            let refs = (u64::from(casters) * 64).clamp(MIN_REFS, MAX_REFS);
+            self.buffers = Some(GridBuffers {
+                frame: buffer(device, "Impostor Trace Frame", FRAME_BYTES, storage),
+                cells: buffer(device, "Impostor Trace Cells", GRID_CELLS * 8, storage),
+                refs: buffer(device, "Impostor Trace References", refs * 4, storage),
+                trees: buffer(device, "Impostor Trace Casters", trees, storage),
+                descs: buffer(
+                    device,
+                    "Impostor Trace Atlases",
+                    u64::from(TRACED_SLOTS) * std::mem::size_of::<GpuImpostorDesc>() as u64,
+                    storage,
+                ),
+            });
+            self.held = None;
+        }
+        // Just made when it was missing.
+        self.buffers.clone().unwrap_or_else(|| unreachable!())
+    }
+
+    /// The grid's build state counters (`COUNT_*`).
+    pub fn counts(&self) -> &wgpu::Buffer {
+        &self.counts
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.buffers.as_ref().map_or(0, |b| {
+            b.cells.size() + b.refs.size() + b.trees.size() + b.descs.size() + b.frame.size()
+        })
+    }
+
+    /// Records this frame's decision and, when something changed, the build.
+    /// `revision`: x moves with the casters and atlases, y the atlas slots
+    /// (0: nothing is traced), w forces a build. [`Self::buffers`] first.
+    pub fn record(
+        &mut self,
+        device: &wgpu::Device,
+        cmds: &mut helio_core::CommandRecorder<'_>,
+        write: &dyn Fn(&wgpu::Buffer, &[u8]),
+        inputs: GridInputs<'_>,
+        mut revision: [u32; 4],
+        stat_slots: [u32; 8],
+        first_cascade: u32,
+    ) {
+        let Some(buffers) = self.buffers.clone() else {
+            return;
+        };
+        revision[2] = (inputs.casters.size() / helio_mesh_api::DRAW_INDEXED_INDIRECT_STRIDE) as u32;
+        let params = GridParams {
+            revision,
+            stats: [
+                [stat_slots[0], stat_slots[1], stat_slots[2], stat_slots[3]],
+                [stat_slots[4], stat_slots[5], stat_slots[6], stat_slots[7]],
+            ],
+            cascades: [first_cascade, 0, 0, 0],
+        };
+        write(&self.params, bytemuck::bytes_of(&params));
+        let key = [
+            inputs.camera,
+            inputs.lights,
+            inputs.casters,
+            inputs.batch_counts,
+            inputs.instances,
+            inputs.coordinate_spaces,
+            inputs.representation,
+            inputs.stats,
+        ]
+        .map(wgpu::Buffer::clone);
+        if self.held.as_ref().is_none_or(|(held, _)| *held != key) {
+            let all = [
+                &self.params,
+                &key[0],
+                &key[1],
+                &key[2],
+                &key[3],
+                &key[4],
+                &key[5],
+                &key[6],
+                &buffers.descs,
+                &buffers.frame,
+                &self.counts,
+                &buffers.cells,
+                &buffers.trees,
+                &buffers.refs,
+                &self.dispatches,
+                &key[7],
+            ];
+            let bound = group(
+                device,
+                &self.layout,
+                all.iter().map(|b| b.as_entire_binding()).collect(),
+            );
+            self.held = Some((key, bound));
+        }
+        let Some((_, bound)) = self.held.as_ref() else {
+            return;
+        };
+        let lights = (inputs.lights.size() / 128).div_ceil(64) as u32;
+        {
+            let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("Impostor Trace Grid: decide"),
+                timestamp_writes: None,
+            });
+            pass.set_bind_group(0, bound, &[]);
+            for (index, groups) in [(0, 1), (1, lights), (2, lights), (3, 1)] {
+                pass.set_pipeline(&self.pipelines[index]);
+                pass.dispatch_workgroups(groups, 1, 1);
+            }
+        }
+        cmds.copy_buffer_to_buffer(&self.dispatches, 0, &self.indirect, 0, DISPATCH_BYTES);
+        let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("Impostor Trace Grid: build"),
+            timestamp_writes: None,
+        });
+        pass.set_bind_group(0, bound, &[]);
+        for (index, offset) in [(4, 0), (5, 12), (6, 24), (7, 12)] {
+            pass.set_pipeline(&self.pipelines[index]);
+            pass.dispatch_workgroups_indirect(&self.indirect, offset);
+        }
+    }
+}
+
+/// Builds the grid before the shadow faces are culled.
+pub struct TraceGridPass {
+    draws: SharedDraws,
+    traced: SharedTraced,
+    grid: SharedGrid,
+    builder: Lazy<GridBuilder>,
+    mode: u32,
+    /// The atlas revision the descriptions were written from, and their
+    /// buffer.
+    written: Option<(u64, wgpu::Buffer)>,
+    no_stats: wgpu::Buffer,
+    /// The first sun cascade the traced casters leave.
+    first_cascade: u32,
+}
+
+impl TraceGridPass {
+    pub fn new(
+        device: &wgpu::Device,
+        draws: SharedDraws,
+        traced: SharedTraced,
+        grid: SharedGrid,
+        first_cascade: u32,
+    ) -> Self {
+        Self {
+            first_cascade,
+            draws,
+            traced,
+            grid,
+            builder: Lazy::new(),
+            mode: 0,
+            written: None,
+            no_stats: buffer(
+                device,
+                "Impostor Trace No Stats",
+                u64::from(helio_core::stats::CAPACITY) * 4,
+                wgpu::BufferUsages::STORAGE,
+            ),
+        }
+    }
+}
+
+impl RenderPass for TraceGridPass {
+    fn name(&self) -> &'static str {
+        "ImpostorTraceGrid"
+    }
+
+    fn set_debug_mode(&mut self, mode: u32) {
+        self.mode = mode;
+    }
+
+    fn scene_buffers(&self) -> &'static [&'static str] {
+        const LIST: &[&str] = &[
+            helio_mesh_api::CLASSIC_SUPPRESSED.name(),
+            helio_light_api::SCENE_LIGHTS.name(),
+        ];
+        LIST
+    }
+
+    fn render_pass_descriptor<'a>(
+        &'a self,
+        _target: &'a wgpu::TextureView,
+        _depth: &'a wgpu::TextureView,
+        _resources: &'a helio_core::ResourceRegistry<'a>,
+    ) -> Option<wgpu::RenderPassDescriptor<'a>> {
+        None
+    }
+
+    fn declare_resources(&self, builder: &mut helio_core::graph::ResourceBuilder) {
+        builder.read("object_batch");
+    }
+
+    fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
+        let batch = ctx
+            .registry
+            .get::<helio_mesh_api::ObjectBatchFrameData<'_>>(helio_core::ResourceKey::new(
+                "object_batch",
+            ));
+        let coords = ctx
+            .registry
+            .get::<helio_core::CoordinateSpacesFrameData<'_>>(
+                helio_core::resource_keys::coordinate_spaces(),
+            );
+        let representation = ctx
+            .scene_buffers
+            .get(helio_mesh_api::CLASSIC_SUPPRESSED.key());
+        let lights = ctx.scene_buffers.get(helio_light_api::SCENE_LIGHTS.key());
+        let (Some(batch), Some(coords), Some(representation), Some(lights)) =
+            (batch, coords, representation, lights)
+        else {
+            return Ok(());
+        };
+        let casters = (batch.shadow_static_indirect.size()
+            / helio_mesh_api::DRAW_INDEXED_INDIRECT_STRIDE) as u32;
+        if casters == 0 {
+            return Ok(());
+        }
+        let device = ctx.device;
+        let Some(builder) =
+            self.builder
+                .poll(device, "Compile traced shadow grid", WITHOUT, GridBuilder::new)
+        else {
+            if self.builder.failed() {
+                if let Some(stats) = ctx.stats() {
+                    stats.add_named(STAT_FAILED, 1);
+                }
+            }
+            return Ok(());
+        };
+        let buffers = builder.buffers(device, casters);
+        *self.traced.frame.lock().unwrap_or_else(|p| p.into_inner()) = Some(buffers.frame.clone());
+        let (slots, atlases) = {
+            let draws = lock(&self.draws);
+            let atlases = draws.revision().unwrap_or(0);
+            let texels: Vec<u32> = draws.atlas_texels().take(TRACED_SLOTS as usize).collect();
+            let stale = self
+                .written
+                .as_ref()
+                .is_none_or(|(held, to)| *held != atlases || *to != buffers.descs);
+            if stale {
+                let mut descs = vec![GpuImpostorDesc::zeroed(); TRACED_SLOTS as usize];
+                for (slot, desc) in descs.iter_mut().enumerate().take(texels.len()) {
+                    if let Some(from) = draws.desc(slot as u32) {
+                        *desc = GpuImpostorDesc::from(from);
+                    }
+                }
+                ctx.write_buffer(&buffers.descs, 0, bytemuck::cast_slice(&descs));
+                self.written = Some((atlases, buffers.descs.clone()));
+            }
+            (texels.len() as u32, atlases)
+        };
+        // Without a cull that leaves them out, the casters are still in the
+        // faces: only a debug view traces them then.
+        let traces = self.traced.culls.load(Ordering::Relaxed) || debug_mode_ours(self.mode);
+        let generation = batch.shadow_static_generation;
+        let revision = [
+            (atlases as u32).wrapping_mul(0x9e37_79b9)
+                ^ (generation as u32)
+                ^ ((generation >> 32) as u32).rotate_left(16),
+            if traces { slots } else { 0 },
+            0,
+            0,
+        ];
+        let stats = ctx.stats().map(|stats| {
+            stats.add_named(STAT_GRID_BYTES, builder.bytes());
+            (
+                stats.buffer().clone(),
+                GPU_STATS.map(|name| stats.slot(name).index()),
+            )
+        });
+        let (stats, slots) = stats.unwrap_or_else(|| {
+            let last = helio_core::stats::CAPACITY - 1;
+            (self.no_stats.clone(), [last; 8])
+        });
+        let inputs = GridInputs {
+            camera: ctx.camera,
+            lights: &lights.buffer,
+            casters: batch.shadow_static_indirect,
+            batch_counts: batch.draw_counts_gpu,
+            instances: batch.instances,
+            coordinate_spaces: coords.coordinate_spaces,
+            representation: &representation.buffer,
+            stats: &stats,
+        };
+        let mut cmds = ctx.graphics_cmds();
+        builder.record(
+            device,
+            &mut cmds,
+            &|buffer, data| ctx.write_buffer(buffer, 0, data),
+            inputs,
+            revision,
+            slots,
+            self.first_cascade,
+        );
+        *self.grid.lock().unwrap_or_else(|p| p.into_inner()) = Some(buffers);
+        Ok(())
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ScreenParams {
+    size: [u32; 2],
+    frame: u32,
+    rate: u32,
+    pixel: f32,
+    reach: f32,
+    history: f32,
+    debug: u32,
+    near: f32,
+    _pad: [u32; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ResolveParams {
+    size: [u32; 2],
+    prior: u32,
+    settled: f32,
+}
+
+/// The per-pixel images.
+struct Images {
+    size: [u32; 2],
+    history: [wgpu::TextureView; 2],
+    visibility: wgpu::TextureView,
+    debug: wgpu::TextureView,
+    debugging: bool,
+    /// Frames written since made: the first reads nothing.
+    frames: u64,
+    bytes: u64,
+}
+
+fn image(
+    device: &wgpu::Device,
+    label: &str,
+    size: [u32; 2],
+    format: wgpu::TextureFormat,
+) -> wgpu::TextureView {
+    device
+        .create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width: size[0],
+                height: size[1],
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
+            view_formats: &[],
+        })
+        .create_view(&Default::default())
+}
+
+impl Images {
+    fn new(device: &wgpu::Device, size: [u32; 2], debugging: bool) -> Self {
+        let debug_size = if debugging { size } else { [1, 1] };
+        let pixels = u64::from(size[0]) * u64::from(size[1]);
+        Self {
+            size,
+            history: [0, 1].map(|_| image(device, "Impostor Trace History", size, HISTORY_FORMAT)),
+            visibility: image(device, "Impostor Trace Visibility", size, VISIBILITY_FORMAT),
+            debug: image(device, "Impostor Trace Debug", debug_size, DEBUG_FORMAT),
+            debugging,
+            frames: 0,
+            bytes: pixels * 16 + if debugging { pixels * 8 } else { 8 },
+        }
+    }
+}
+
+/// The debug images [`TraceDebugPass`] draws.
+pub type SharedImages = Arc<Mutex<Option<(wgpu::TextureView, wgpu::TextureView)>>>;
+
+/// The tracer's layouts, pipelines and fixed resources.
+struct TraceKit {
+    core_layout: wgpu::BindGroupLayout,
+    screen_layout: wgpu::BindGroupLayout,
+    resolve_layout: wgpu::BindGroupLayout,
+    trace: wgpu::ComputePipeline,
+    resolve: wgpu::ComputePipeline,
+    sampler: wgpu::Sampler,
+    no_atlas: wgpu::TextureView,
+    no_prior: wgpu::TextureView,
+    screen_params: wgpu::Buffer,
+    resolve_params: wgpu::Buffer,
+}
+
+impl TraceKit {
+    fn new(device: &wgpu::Device) -> Self {
+        use Bind::{Depth, Depths, Float, Read, Sampler, Storage, Uint, Uniform};
+        let core_layout = layout(
+            device,
+            "Impostor Trace Core",
+            &[Read, Read, Read, Read, Read, Read, Read, Depths, Sampler],
+        );
+        let screen_layout = layout(
+            device,
+            "Impostor Trace Screen",
+            &[
+                Uniform,
+                Read,
+                Depth,
+                Float,
+                Float,
+                Uint,
+                Storage(HISTORY_FORMAT),
+                Storage(DEBUG_FORMAT),
+            ],
+        );
+        let resolve_layout = layout(
+            device,
+            "Impostor Trace Resolve",
+            &[
+                Uniform,
+                Read,
+                Read,
+                Depth,
+                Float,
+                Uint,
+                Float,
+                Storage(VISIBILITY_FORMAT),
+            ],
+        );
+        let snippets = traced_snippets();
+        let source = screen_source();
+        let module =
+            helio_core::shader::module_with(device, "Impostor Trace", source.as_str(), &snippets);
+        let trace = compute(device, &module, &[&core_layout, &screen_layout], "trace");
+        let module = helio_core::shader::module_with(
+            device,
+            "Impostor Trace Resolve",
+            resolve_source(),
+            &snippets,
+        );
+        let resolve = compute(device, &module, &[&resolve_layout], "resolve");
+        let uniform = wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST;
+        let stand_in = |label, format| {
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d {
+                        width: 1,
+                        height: 1,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default())
+        };
+        Self {
+            core_layout,
+            screen_layout,
+            resolve_layout,
+            trace,
+            resolve,
+            sampler: device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("Impostor Trace"),
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                ..Default::default()
+            }),
+            no_atlas: stand_in("Impostor Trace No Atlas", wgpu::TextureFormat::Rgba8Unorm),
+            no_prior: stand_in("Impostor Trace No Prior", VISIBILITY_FORMAT),
+            screen_params: buffer(
+                device,
+                "Impostor Trace Params",
+                std::mem::size_of::<ScreenParams>() as u64,
+                uniform,
+            ),
+            resolve_params: buffer(
+                device,
+                "Impostor Trace Resolve Params",
+                std::mem::size_of::<ResolveParams>() as u64,
+                uniform,
+            ),
+        }
+    }
+}
+
+/// The ray per surface towards the sun, and the occluders' visibility.
+pub struct TracePass {
+    runtime: ImpostorRuntime,
+    draws: SharedDraws,
+    grid: SharedGrid,
+    shown: SharedImages,
+    traced: SharedTraced,
+    kit: Lazy<TraceKit>,
+    core: Option<(u64, [wgpu::Buffer; 6], wgpu::BindGroup)>,
+    images: Option<Images>,
+    mode: u32,
+    published: bool,
+}
+
+impl TracePass {
+    pub fn new(
+        runtime: ImpostorRuntime,
+        draws: SharedDraws,
+        grid: SharedGrid,
+        shown: SharedImages,
+        traced: SharedTraced,
+    ) -> Self {
+        Self {
+            runtime,
+            draws,
+            grid,
+            shown,
+            traced,
+            kit: Lazy::new(),
+            core: None,
+            images: None,
+            mode: 0,
+            published: false,
+        }
+    }
+}
+
+impl RenderPass for TracePass {
+    fn name(&self) -> &'static str {
+        "ImpostorTrace"
+    }
+
+    fn set_debug_mode(&mut self, mode: u32) {
+        self.mode = mode;
+    }
+
+    fn writes(&self) -> &'static [&'static str] {
+        &[DIRECTIONAL_VISIBILITY]
+    }
+
+    fn render_pass_descriptor<'a>(
+        &'a self,
+        _target: &'a wgpu::TextureView,
+        _depth: &'a wgpu::TextureView,
+        _resources: &'a helio_core::ResourceRegistry<'a>,
+    ) -> Option<wgpu::RenderPassDescriptor<'a>> {
+        None
+    }
+
+    fn declare_resources(&self, builder: &mut helio_core::graph::ResourceBuilder) {
+        builder.read("object_batch");
+        builder.read(helio_frame_api::gbuffer::GROUP);
+        builder.read_optional(history::PIXELS);
+        // An earlier occluder's term, which this one multiplies.
+        builder.read_optional(DIRECTIONAL_VISIBILITY);
+    }
+
+    fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
+        // Only while it is the term of casters left out of the faces: a debug
+        // view alone changes no lighting.
+        if let Some(images) = self.images.as_ref().filter(|_| self.published) {
+            frame.write_texture_binding(DIRECTIONAL_VISIBILITY, &images.visibility, self.name());
+        }
+    }
+
+    fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
+        self.published = false;
+        // The casters leave the faces only after a frame that traced them.
+        let traced = self.traced.clone();
+        traced.set_available(false);
+        let device = ctx.device;
+        let Some(kit) = self
+            .kit
+            .poll(device, "Compile traced shadow tracer", WITHOUT, TraceKit::new)
+        else {
+            if self.kit.failed() {
+                if let Some(stats) = ctx.stats() {
+                    stats.add_named(STAT_FAILED, 1);
+                }
+            }
+            return Ok(());
+        };
+        let Some(grid) = self.grid.lock().unwrap_or_else(|p| p.into_inner()).clone() else {
+            return Ok(());
+        };
+        let batch = ctx
+            .registry
+            .get::<helio_mesh_api::ObjectBatchFrameData<'_>>(helio_core::ResourceKey::new(
+                "object_batch",
+            ));
+        let coords = ctx
+            .registry
+            .get::<helio_core::CoordinateSpacesFrameData<'_>>(
+                helio_core::resource_keys::coordinate_spaces(),
+            );
+        let gbuffer = ctx.registry.read::<helio_core::ViewGroup<'_, 4>>(
+            helio_core::ResourceKey::new(helio_frame_api::gbuffer::GROUP),
+            "ImpostorTrace",
+        );
+        let pixels = ctx.registry.texture_binding(history::PIXELS);
+        let (Some(batch), Some(coords), Some(gbuffer), Some(pixels)) =
+            (batch, coords, gbuffer, pixels)
+        else {
+            return Ok(());
+        };
+        let extent = ctx.depth.texture().size();
+        let size = [extent.width, extent.height];
+        let debugging = debug_mode_ours(self.mode);
+        if self
+            .images
+            .as_ref()
+            .is_none_or(|i| i.size != size || i.debugging != debugging)
+        {
+            self.images = Some(Images::new(ctx.device, size, debugging));
+        }
+        let Some(images) = self.images.as_mut() else {
+            return Ok(());
+        };
+        let now = (images.frames % 2) as usize;
+        images.frames += 1;
+        let current = &images.history[now];
+        // The other image is the last frame's.
+        let previous = &images.history[1 - now];
+
+        let draws = lock(&self.draws);
+        let revision = draws.revision().unwrap_or(0);
+        let key = [
+            &grid.frame,
+            &grid.cells,
+            &grid.refs,
+            &grid.trees,
+            batch.instances,
+            coords.coordinate_spaces,
+        ]
+        .map(wgpu::Buffer::clone);
+        if self
+            .core
+            .as_ref()
+            .is_none_or(|(held, buffers, _)| *held != revision || *buffers != key)
+        {
+            let views: Vec<wgpu::TextureView> = (0..TRACED_SLOTS)
+                .map(|slot| {
+                    draws.atlas(slot).map_or_else(
+                        || kit.no_atlas.clone(),
+                        |atlas| atlas.textures()[1].create_view(&Default::default()),
+                    )
+                })
+                .collect();
+            let views: Vec<&wgpu::TextureView> = views.iter().collect();
+            let mut resources: Vec<_> = key.iter().map(|b| b.as_entire_binding()).collect();
+            resources.push(grid.descs.as_entire_binding());
+            resources.push(wgpu::BindingResource::TextureViewArray(&views));
+            resources.push(wgpu::BindingResource::Sampler(&kit.sampler));
+            let bound = group(ctx.device, &kit.core_layout, resources);
+            self.core = Some((revision, key, bound));
+        }
+        drop(draws);
+
+        let proj = ctx.camera_data.proj;
+        let params = ScreenParams {
+            size,
+            frame: ctx.frame_num as u32,
+            rate: self.runtime.traced_rate(),
+            pixel: 2.0 / (proj[5].abs().max(1e-3) * size[1] as f32),
+            reach: helio_light_api::CSM_SPLITS[3],
+            history: HISTORY_FRAMES,
+            debug: u32::from(debugging),
+            near: traced_near(self.runtime.traced_first_cascade()),
+            _pad: [0; 3],
+        };
+        ctx.write_buffer(&kit.screen_params, 0, bytemuck::bytes_of(&params));
+        let prior = ctx.registry.texture_binding(DIRECTIONAL_VISIBILITY);
+        let params = ResolveParams {
+            size,
+            prior: u32::from(prior.is_some()),
+            settled: SETTLED_FRAMES,
+        };
+        ctx.write_buffer(&kit.resolve_params, 0, bytemuck::bytes_of(&params));
+        use wgpu::BindingResource::TextureView;
+        let normal = gbuffer.views[1];
+        let screen = group(
+            ctx.device,
+            &kit.screen_layout,
+            vec![
+                kit.screen_params.as_entire_binding(),
+                ctx.camera.as_entire_binding(),
+                TextureView(ctx.depth),
+                TextureView(normal),
+                TextureView(pixels),
+                TextureView(previous),
+                TextureView(current),
+                TextureView(&images.debug),
+            ],
+        );
+        let resolve = group(
+            ctx.device,
+            &kit.resolve_layout,
+            vec![
+                kit.resolve_params.as_entire_binding(),
+                grid.frame.as_entire_binding(),
+                ctx.camera.as_entire_binding(),
+                TextureView(ctx.depth),
+                TextureView(normal),
+                TextureView(current),
+                TextureView(prior.unwrap_or(&kit.no_prior)),
+                TextureView(&images.visibility),
+            ],
+        );
+        let Some((_, _, core)) = self.core.as_ref() else {
+            return Ok(());
+        };
+        *self.shown.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some((images.debug.clone(), current.clone()));
+        self.published = self.runtime.traced_shadows();
+        traced.set_available(true);
+        if let Some(stats) = ctx.stats() {
+            stats.add_named(STAT_IMAGE_BYTES, images.bytes);
+        }
+        let groups = [size[0].div_ceil(8), size[1].div_ceil(8)];
+        let mut cmds = ctx.graphics_cmds();
+        for (label, resolving) in [
+            ("Impostor Trace: rays", false),
+            ("Impostor Trace: resolve", true),
+        ] {
+            ctx.begin_gpu_scope(&mut cmds, label);
+            {
+                let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some(label),
+                    timestamp_writes: None,
+                });
+                if resolving {
+                    pass.set_pipeline(&kit.resolve);
+                    pass.set_bind_group(0, &resolve, &[]);
+                } else {
+                    pass.set_pipeline(&kit.trace);
+                    pass.set_bind_group(0, core, &[]);
+                    pass.set_bind_group(1, &screen, &[]);
+                }
+                pass.dispatch_workgroups(groups[0], groups[1], 1);
+            }
+            ctx.end_gpu_scope(&mut cmds, label);
+        }
+        Ok(())
+    }
+}
+
+/// The debug views' layout and pipeline.
+struct DebugKit {
+    layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::RenderPipeline,
+    params: wgpu::Buffer,
+}
+
+impl DebugKit {
+    fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
+        let layout = layout(
+            device,
+            "Impostor Trace Debug",
+            &[Bind::Uniform, Bind::Float, Bind::Uint],
+        );
+        let module = helio_core::shader::module_with(
+            device,
+            "Impostor Trace Debug",
+            include_str!("../shaders/traced_debug.wgsl"),
+            &[],
+        );
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Impostor Trace Debug"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let pipeline = helio_core::shader::create_render_pipeline(
+            device,
+            wgpu::RenderPipelineDescriptor {
+                label: Some("Impostor Trace Debug"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some("fs_main"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(target_format.into())],
+                }),
+                multiview_mask: None,
+                cache: None,
+            },
+        );
+        Self {
+            layout,
+            pipeline,
+            params: buffer(
+                device,
+                "Impostor Trace Debug Params",
+                16,
+                wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            ),
+        }
+    }
+}
+
+/// The debug views over the final image.
+pub struct TraceDebugPass {
+    shown: SharedImages,
+    target_format: wgpu::TextureFormat,
+    kit: Lazy<DebugKit>,
+    mode: u32,
+}
+
+impl TraceDebugPass {
+    pub fn new(shown: SharedImages, target_format: wgpu::TextureFormat) -> Self {
+        Self {
+            shown,
+            target_format,
+            kit: Lazy::new(),
+            mode: 0,
+        }
+    }
+}
+
+const fn stop(label: &'static str, color: [u8; 3]) -> DebugViewLegendStop {
+    DebugViewLegendStop { label, color }
+}
+
+macro_rules! heat_legend {
+    ($title:literal, $unit:literal, $($label:literal),+) => {{
+        const COLOURS: [[u8; 3]; 7] = [[0, 0, 0], [0, 0, 255], [0, 255, 255], [0, 255, 0], [255, 255, 0], [255, 0, 0], [255, 255, 255]];
+        const LABELS: [&str; 7] = [$($label),+];
+        const STOPS: [DebugViewLegendStop; 7] = [
+            stop(LABELS[0], COLOURS[0]), stop(LABELS[1], COLOURS[1]), stop(LABELS[2], COLOURS[2]),
+            stop(LABELS[3], COLOURS[3]), stop(LABELS[4], COLOURS[4]), stop(LABELS[5], COLOURS[5]),
+            stop(LABELS[6], COLOURS[6]),
+        ];
+        Some(DebugViewLegend { title: $title, unit: $unit, stops: &STOPS })
+    }};
+}
+
+impl RenderPass for TraceDebugPass {
+    fn name(&self) -> &'static str {
+        "ImpostorTraceDebug"
+    }
+
+    fn is_member(&mut self, _scene: &mut helio_core::SceneContent<'_>) -> bool {
+        debug_mode_ours(self.mode)
+    }
+
+    fn set_debug_mode(&mut self, mode: u32) {
+        self.mode = mode;
+    }
+
+    fn debug_views(&self) -> &'static [DebugViewDescriptor] {
+        &[
+            DebugViewDescriptor {
+                name: "Traced Sun Shadow Term",
+                debug_mode: DEBUG_TERM,
+                description: "The impostors' traced sun visibility alone",
+            },
+            DebugViewDescriptor {
+                name: "Traced Shadow Grid Occupancy",
+                debug_mode: DEBUG_CELLS,
+                description: "Casters listed in each pixel's cell of the grid across the sun, cells checkered",
+            },
+            DebugViewDescriptor {
+                name: "Traced Shadow Casters Marched",
+                debug_mode: DEBUG_ENTERED,
+                description: "Impostors a pixel's ray marched",
+            },
+            DebugViewDescriptor {
+                name: "Traced Shadow March Steps",
+                debug_mode: DEBUG_STEPS,
+                description: "Atlas march steps of a pixel's ray",
+            },
+        ]
+    }
+
+    fn debug_view_legend(&self, debug_mode: u32) -> Option<DebugViewLegend> {
+        match debug_mode {
+            DEBUG_CELLS => heat_legend!(
+                "Casters in the cell",
+                "casters",
+                "0",
+                "8",
+                "16",
+                "24",
+                "32",
+                "40",
+                "48+"
+            ),
+            DEBUG_ENTERED => heat_legend!(
+                "Casters marched",
+                "casters",
+                "0",
+                "2",
+                "4",
+                "6",
+                "8",
+                "10",
+                "12+"
+            ),
+            DEBUG_STEPS => heat_legend!(
+                "March steps",
+                "steps",
+                "0",
+                "40",
+                "80",
+                "120",
+                "160",
+                "200",
+                "240+"
+            ),
+            _ => None,
+        }
+    }
+
+    fn debug_view_category(&self, _debug_mode: u32) -> &'static str {
+        helio_mesh_api::IMPOSTOR_DEBUG_CATEGORY
+    }
+
+    fn prepare(&mut self, ctx: &helio_core::PrepareContext) -> HelioResult<()> {
+        if debug_mode_ours(self.mode) {
+            let format = self.target_format;
+            self.kit.poll(
+                ctx.device,
+                "Compile traced shadow debug views",
+                WITHOUT,
+                move |device| DebugKit::new(device, format),
+            );
+        }
+        Ok(())
+    }
+
+    fn render_pass_descriptor_with_storage<'a>(
+        &'a self,
+        target: &'a wgpu::TextureView,
+        _depth: &'a wgpu::TextureView,
+        _resources: &'a helio_core::ResourceRegistry<'a>,
+        storage: &'a mut helio_core::RenderFrameStorage,
+    ) -> Option<wgpu::RenderPassDescriptor<'a>> {
+        if !debug_mode_ours(self.mode) || self.kit.get().is_none() {
+            return None;
+        }
+        let color_attachments =
+            storage.retain_boxed_slice(Box::new([Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })]));
+        Some(wgpu::RenderPassDescriptor {
+            label: Some("Impostor Trace Debug"),
+            color_attachments,
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        })
+    }
+
+    fn render_pass_descriptor<'a>(
+        &'a self,
+        _target: &'a wgpu::TextureView,
+        _depth: &'a wgpu::TextureView,
+        _resources: &'a helio_core::ResourceRegistry<'a>,
+    ) -> Option<wgpu::RenderPassDescriptor<'a>> {
+        None
+    }
+
+    fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
+        let Some((debug, history)) = self.shown.lock().unwrap_or_else(|p| p.into_inner()).clone()
+        else {
+            return Ok(());
+        };
+        let Some(kit) = self.kit.get().filter(|_| debug_mode_ours(self.mode)) else {
+            return Ok(());
+        };
+        ctx.write_buffer(&kit.params, 0, bytemuck::cast_slice(&[self.mode, 0, 0, 0]));
+        let bound = group(
+            ctx.device,
+            &kit.layout,
+            vec![
+                kit.params.as_entire_binding(),
+                wgpu::BindingResource::TextureView(&debug),
+                wgpu::BindingResource::TextureView(&history),
+            ],
+        );
+        let Some(mut pass) = ctx.render_cmds() else {
+            return Ok(());
+        };
+        pass.set_pipeline(&kit.pipeline);
+        pass.set_bind_group(0, &bound, &[]);
+        pass.draw(0..3, 0..1);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod near_tests {
+    use super::traced_near;
+
+    #[test]
+    fn receivers_nearer_than_the_first_traced_cascade_s_split_are_left_to_the_maps() {
+        let splits = helio_light_api::CSM_SPLITS;
+        assert_eq!(traced_near(0), 0.0, "every cascade traced: every receiver");
+        assert_eq!(traced_near(1), splits[0]);
+        assert_eq!(traced_near(2), splits[1]);
+        assert_eq!(traced_near(4), splits[3], "no cascade traced: the tracer's reach");
+        assert_eq!(traced_near(9), splits[3]);
+    }
+}

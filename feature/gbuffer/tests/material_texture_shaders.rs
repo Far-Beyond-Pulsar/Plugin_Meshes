@@ -104,44 +104,8 @@ fn every_material_class_composes_into_every_mesh_program() {
         &opaque_custom,
         &[ProgramRole::Shading, ProgramRole::Feedback],
     );
-    validate_program(
-        "transparent",
-        include_str!("../../transparent/shaders/transparent.wgsl"),
-        &lit,
-        RadiantTemplateRegistry::new_transparent(),
-        &[
-            (
-                "glass_transparent",
-                helio_mats::templates::GLASS_TRANSPARENT,
-            ),
-            (
-                "water_transparent",
-                helio_mats::templates::WATER_TRANSPARENT,
-            ),
-        ],
-        &[ProgramRole::Shading, ProgramRole::Feedback],
-    );
-    // The transparent drawer on a device with room for its shadows
-    // (`helio_light_api::ForwardShadows`).
-    let shadowed: Vec<ShaderSnippet> = lit
-        .iter()
-        .filter(|snippet| snippet.source != helio_light_api::LIGHT_UNSHADOWED_SNIPPET.source)
-        .copied()
-        .chain([
-            helio_light_api::SHADOW_ATLAS_SNIPPET,
-            helio_light_api::SHADOW_LOOKUP_SNIPPET,
-            helio_light_api::SHADOW_FILTER_SNIPPET,
-            helio_light_api::FORWARD_SHADOWS_SNIPPET,
-        ])
-        .collect();
-    validate_program(
-        "shadowed transparent",
-        include_str!("../../transparent/shaders/transparent.wgsl"),
-        &shadowed,
-        RadiantTemplateRegistry::new_transparent(),
-        &[],
-        &[ProgramRole::Shading],
-    );
+    // The transparent drawer validates its own program
+    // (`helio_pass_transparent`'s `program_validates` test).
 }
 
 #[test]

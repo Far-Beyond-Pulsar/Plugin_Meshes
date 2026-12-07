@@ -37,8 +37,14 @@
 //! (the previous tables stay current), the staging grows, and the copy is
 //! *owed*: taken again on the next call whether or not the batch runs again.
 //! A copy lost any other way (a failed map, staging rebuilt under a map in
-//! flight) is owed the same way. A truncated table is never published, and a
-//! copy older than the published one never replaces it.
+//! flight) is owed the same way, and so is the copy of every run that
+//! rebuilt the tables: whatever the next frame does (the same run again, a
+//! placements run, nothing), it copies them. A truncated table is never
+//! published, and a copy older than the published one never replaces it.
+//!
+//! A rebuilt graph's batch takes over the published tables of the one it
+//! replaces ([`RangeReadback::inherit`]), so its first frames draw every key
+//! the scene had.
 //!
 //! The draw segments are built from these tables, and the GPU skips the
 //! draws of a key that has no segment, so tables that stop catching up hide
@@ -50,10 +56,13 @@
 //! prepare()`, which the render graph runs BEFORE this same pass's
 //! `execute()` each frame (the same ordering every other pass's `prepare()`-
 //! side uniform upload already relies on). So at the moment this runs for
-//! frame N, `scratch`'s buffers still hold whatever frame (N-1)'s
-//! `execute()` last wrote -- copying them now is copying valid, complete
-//! data, and it is submitted (hence GPU-ordered) strictly before frame N's
-//! own `execute()` dispatch overwrites them with fresh values.
+//! frame N, `scratch`'s buffers still hold whatever the last run before it
+//! wrote -- copying them now is copying valid, complete data, and it is
+//! submitted (hence GPU-ordered) strictly before frame N's own `execute()`
+//! dispatch overwrites them. Frame N's own run is not in them yet: it is
+//! noted after this call ([`RangeReadback::run_recorded`]) and copied by the
+//! next one. A new batch, or one whose scratch buffers were just replaced,
+//! has no run to copy.
 
 use std::sync::{Arc, Mutex};
 
@@ -156,11 +165,11 @@ pub struct RangeReadback {
     /// The copy the published tables came from: an older copy resolving
     /// later never replaces them.
     published: u64,
-    /// A copy was dropped before it was published (its tables did not fit
-    /// the staging, its map failed, or its staging was rebuilt), so the
-    /// published tables may be older than what the GPU holds. The next call
-    /// copies again even when the batch did not run: its tables are still
-    /// in the scratch buffers, and nothing else would ever copy them.
+    /// The scratch buffers hold tables no copy has: a run rebuilt them since
+    /// the last one, or a copy was dropped before it was published (its
+    /// tables did not fit the staging, its map failed, or its staging was
+    /// rebuilt). The next call copies, whether or not the batch runs again:
+    /// nothing else would ever copy them.
     owed: bool,
     /// Calls so far, and the call that last published tables.
     calls: u64,
@@ -236,16 +245,45 @@ impl RangeReadback {
         self.shadow_static_generation
     }
 
-    /// See this module's doc for the full ordering rationale. Never blocks.
-    /// Returns whether a copy was kicked off this call.
+    /// The batch records, after this frame's [`Self::poll_and_kick_off`], a
+    /// run that rebuilds the tables: they are in the scratch buffers once it
+    /// executed, so a later call copies them.
+    pub fn run_recorded(&mut self) {
+        self.owed = true;
+    }
+
+    /// The scratch buffers were replaced: they hold no run to copy.
+    pub fn scratch_replaced(&mut self) {
+        self.owed = false;
+    }
+
+    /// Takes over what `previous` (the batch of a replaced graph, over the
+    /// same scene) published, so the draws know the scene's material keys
+    /// before this one's first copy lands.
+    pub fn inherit(&mut self, previous: &mut Self) {
+        std::mem::swap(&mut self.opaque, &mut previous.opaque);
+        std::mem::swap(&mut self.transparent, &mut previous.transparent);
+        std::mem::swap(&mut self.forward, &mut previous.forward);
+        self.range_capacity = previous.range_capacity;
+        self.draw_count = previous.draw_count;
+        self.shadow_static = previous.shadow_static;
+        self.shadow_movable = previous.shadow_movable;
+        self.shadow_transmissive = previous.shadow_transmissive;
+        self.shadow_membership_fingerprint = previous.shadow_membership_fingerprint;
+        self.instance_count = previous.instance_count;
+        self.shadow_static_generation = previous.shadow_static_generation;
+    }
+
+    /// Publishes the copies that landed and takes the one owed. Called before
+    /// the frame's run executes; see this module's doc for the ordering.
+    /// Never blocks.
     pub fn poll_and_kick_off(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         scratch: &ScratchBuffers,
-        kick_off_copy: bool,
         poll_device: bool,
-    ) -> bool {
+    ) {
         self.calls += 1;
         // A shared device is maintained by every `Queue::submit` (see
         // `PrepareContext::owns_device`), which delivers the map callbacks.
@@ -363,14 +401,13 @@ impl RangeReadback {
             self.next = 0;
         }
 
-        // 2. Queue a fresh copy+map into the next free generation, when the
-        // batch produced new tables or a copy is owed. With every generation
-        // still waiting on its map (the GPU/CPU would have to be more than
-        // `GENERATIONS` frames behind) this frame takes no copy rather than
-        // stomping on a buffer still being read; the request stands for the
-        // next call.
-        if !kick_off_copy && !self.owed {
-            return false;
+        // 2. Queue a fresh copy+map into the next free generation, when a copy
+        // is owed. With every generation still waiting on its map (the GPU/CPU
+        // would have to be more than `GENERATIONS` frames behind) this frame
+        // takes no copy rather than stomping on a buffer still being read; it
+        // stays owed for the next call.
+        if !self.owed {
+            return;
         }
 
         let count = self.gens.len();
@@ -378,19 +415,12 @@ impl RangeReadback {
             .map(|offset| (self.next + offset) % count)
             .find(|&index| self.gens[index].pending.is_none())
         else {
-            self.owed = true;
-            return false;
+            return;
         };
         self.next = (slot + 1) % count;
         self.owed = false;
         self.copies += 1;
         let copy = self.copies;
-        if std::env::var("PROBE_SEGMENTS").is_ok() {
-            eprintln!(
-                "PROBE kick copy={copy} requested={kick_off_copy} cap={}",
-                self.range_capacity
-            );
-        }
 
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("ObjBatch Readback Copy"),
@@ -479,7 +509,6 @@ impl RangeReadback {
             transparent_ready: false,
             forward_ready: false,
         });
-        true
     }
 }
 

@@ -1,0 +1,12 @@
+[package]
+name = "helio-impostor-bake"
+version = "0.1.0"
+edition = "2021"
+description = "The CPU side of a mesh impostor bake: view layout, BVH and atlas assembly (no GPU dependencies), and a CPU reference of the march"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+helio-impostor-format = { workspace = true }
+glam = { workspace = true }
+rayon = "1"
+bytemuck = { workspace = true, features = ["derive"] }

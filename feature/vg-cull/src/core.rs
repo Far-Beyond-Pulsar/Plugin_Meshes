@@ -71,6 +71,9 @@ fn grown_to(capacity: u32, demand: u64, ceiling: u32) -> u32 {
 /// Tunables. Defaults match the plan (tau 1 px, SW at <= 2 px edges).
 #[derive(Clone, Debug)]
 pub struct VgCullConfig {
+    /// When a ready impostor takes an instance over, which this cull then
+    /// skips: only on a view whose graph draws the impostors.
+    pub impostor_switch: helio_mesh_api::ImpostorSwitch,
     /// Screen-space error threshold in pixels.
     pub tau_px: f32,
     /// Projected average triangle edge at or below which a cluster is SW.
@@ -129,6 +132,7 @@ pub struct VgCullConfig {
 impl Default for VgCullConfig {
     fn default() -> Self {
         Self {
+            impostor_switch: Default::default(),
             tau_px: 1.0,
             sw_edge_px: 2.0,
             tile_density_limit: helio_vg_format::DEFAULT_TILE_DENSITY_LIMIT,
@@ -372,7 +376,8 @@ struct GpuParams {
     tiles_x: u32,
     tiles_y: u32,
     tile_base: u32,
-    _pad: [u32; 3],
+    impostor_switch: f32,
+    _pad: [u32; 2],
 }
 
 #[repr(C)]
@@ -967,7 +972,8 @@ impl VgCullCore {
             tiles_x: b.tiles[0],
             tiles_y: b.tiles[1],
             tile_base: b.tile_base(),
-            _pad: [0; 3],
+            impostor_switch: self.config.impostor_switch.pixels,
+            _pad: [0, 0],
         };
         helio_core::upload::write_buffer(queue, &self.params_buf, 0, bytemuck::bytes_of(&params));
         self.prepared = true;

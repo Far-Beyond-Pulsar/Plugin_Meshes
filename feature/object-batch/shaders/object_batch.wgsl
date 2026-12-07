@@ -1,4 +1,5 @@
 //!use material_row
+//!use mesh_representation_rows
 //!use mesh_object_row
 //! GPU-driven object sort/group/batch pipeline.
 //!
@@ -258,10 +259,12 @@ struct GpuInstanceAabbOut {
 @group(0) @binding(5) var<storage, read_write> prev_rows_fg: array<PrevRow>;
 
 @group(0) @binding(6) var<storage, read_write> sorted_position_fg: array<u32>;
-// Per `static_objects` row: non-zero = another renderer (virtual geometry) draws
-// it in the main view. The row stays in the batch (shadows keep drawing it).
+// Per `static_objects` row, its representation (`REPRESENTATION_*`): another
+// renderer (virtual geometry) draws it in the main view, or a ready impostor may
+// take it over. The row stays in the batch (shadows keep drawing it).
 @group(0) @binding(7) var<storage, read> classic_suppressed_fg: array<u32>;
-const INSTANCE_FLAG_CLASSIC_SUPPRESSED: u32 = 1u << 4u; // mirrors helio_pass_object_batch
+const INSTANCE_FLAG_CLASSIC_SUPPRESSED: u32 = 1u << 4u; // mirrors helio_mesh_api
+const INSTANCE_FLAG_IMPOSTOR_READY: u32 = 1u << 7u; // mirrors helio_mesh_api
 
 fn gather_one(i: u32, src: u32) {
     let row = static_objects_fg[src];
@@ -272,8 +275,14 @@ fn gather_one(i: u32, src: u32) {
     let identity = vec4<u32>(row.mesh_slot, row.mesh_generation, row.material_slot, row.material_generation);
     let last = prev_rows_fg[src];
     var row_flags = row.flags;
-    if src < arrayLength(&classic_suppressed_fg) && classic_suppressed_fg[src] != 0u {
-        row_flags = row_flags | INSTANCE_FLAG_CLASSIC_SUPPRESSED;
+    if src < arrayLength(&classic_suppressed_fg) {
+        let representation = classic_suppressed_fg[src];
+        if (representation & REPRESENTATION_SUPPRESSED) != 0u {
+            row_flags = row_flags | INSTANCE_FLAG_CLASSIC_SUPPRESSED;
+        }
+        if (representation & REPRESENTATION_IMPOSTOR) != 0u {
+            row_flags = row_flags | INSTANCE_FLAG_IMPOSTOR_READY;
+        }
     }
     var prev_transform = row.transform;
     if all(last.identity == identity) {

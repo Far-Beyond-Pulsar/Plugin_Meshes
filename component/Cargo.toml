@@ -25,6 +25,8 @@ editor = ["dep:gpui-ce", "dep:ui", "dep:ui_common", "pulsar_reflection/prims-gpu
 engine_backend = { path = "../../../../crates/core/engine_backend", default-features = false, features = ["render"] }
 # The engine's shared pieces: the asset seams, images, movability.
 helio_component = { workspace = true }
+# Block compression of impostor atlases, a strip of rows a worker.
+rayon = "1"
 helio = { workspace = true }
 helio-core = { workspace = true }
 helio-feature-api = { workspace = true }
@@ -36,6 +38,9 @@ helio-mats = { workspace = true, features = ["instances"] }
 helio-asset-compat = { workspace = true }
 helio-pass-forward-lit = { workspace = true }
 helio-pass-gbuffer = { workspace = true }
+helio-impostor-bake = { workspace = true }
+helio-impostor-format = { workspace = true }
+helio-pass-impostor = { workspace = true }
 helio-pass-object-batch = { workspace = true }
 helio-pass-occlusion-cull = { workspace = true }
 helio-pass-mesh-rays = { workspace = true }
@@ -66,7 +71,10 @@ pulsar_class = { workspace = true }
 pulsar-config = { workspace = true }
 plugin_editor_api = { workspace = true }
 engine_fs = { workspace = true }
+pulsar_findings = { workspace = true }
 engine_state = { workspace = true }
+# Whether this is a shipped game, which loads atlases and never bakes them.
+pulsar_content = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 tracing = { workspace = true }
@@ -88,6 +96,7 @@ profiling = { workspace = true }
 # The unit tests: headless devices and WGSL validation.
 pollster = "=0.4.0"
 naga = { version = "30.0.0", features = ["wgsl-in"] }
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

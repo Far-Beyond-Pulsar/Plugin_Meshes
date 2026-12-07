@@ -73,9 +73,10 @@
 //! are other components and stay classic, as do deforming (`Dynamic`)
 //! static meshes: virtual geometry is for rigid geometry.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
+use std::time::{Duration, Instant};
 use std::sync::{Arc, Weak};
 
 use helio_core::{SceneDerivation, SceneDerivationContext, SceneDerivationOutput};
@@ -84,6 +85,7 @@ use helio_vg_format::{VgAssetReadyRow, FORMAT_VERSION};
 use helio_vg_stream::{
     content_words, ProxyOptions, VgAssetReport, VgRuntime, VgRuntimeSettings, VgeoBytes, VgeoSource,
 };
+use pulsar_findings::{Category, Finding, Severity};
 use pulsar_scenedb::gpu::GpuMirrorHandle;
 use pulsar_scenedb::handle_ledger::HandleId;
 use pulsar_scenedb::{
@@ -248,7 +250,7 @@ pub struct VirtualGeometryHost {
     /// Instances to look at this frame.
     dirty: HashSet<Entity>,
     /// Changes for [`Self::apply`].
-    swaps: Vec<(Entity, Swap)>,
+    swaps: VecDeque<(Entity, Swap)>,
     /// Generated full geometry kept while its instances show their fallback,
     /// shared by them.
     owned: HashMap<u128, Weak<MeshGeometry>>,
@@ -279,7 +281,7 @@ impl VirtualGeometryHost {
             instances: HashMap::new(),
             by_content: HashMap::new(),
             dirty: HashSet::new(),
-            swaps: Vec::new(),
+            swaps: VecDeque::new(),
             owned: HashMap::new(),
             drawn: false,
             bytes: VgGeometryBytes::default(),
@@ -403,13 +405,13 @@ impl VirtualGeometryHost {
                 {
                     if instance.shows != fallback.key.0 {
                         self.swaps
-                            .push((entity, Swap::Fallback(instance.content, fallback.clone())));
+                            .push_back((entity, Swap::Fallback(instance.content, fallback.clone())));
                     }
                 }
                 // No fallback yet: it keeps what it shows (its full geometry,
                 // or the previous fallback while a new one is cut).
             } else if instance.showing_fallback {
-                self.swaps.push((entity, Swap::Full));
+                self.swaps.push_back((entity, Swap::Full));
             }
         }
         self.measure(world, mirror);
@@ -424,8 +426,24 @@ impl VirtualGeometryHost {
     /// fallback (its full geometry kept on the CPU, released from the GPU) or
     /// its full geometry again. An instance that changed meanwhile is left
     /// for the next sync, which sees its change.
-    pub fn apply(&mut self, world: &mut World) {
-        for (entity, swap) in std::mem::take(&mut self.swaps) {
+    ///
+    /// At most `budget` of swapping is done a call (always at least one swap,
+    /// so progress never stops): each swap rewrites the instance's mesh
+    /// component, and the whole forest swapping in one frame held the scene
+    /// write lock for a minute. The swaps left stay queued, in order, for the
+    /// next call ([`Self::has_swaps`]); an instance that is still showing its
+    /// full geometry meanwhile draws it, as before the fallback existed.
+    pub fn apply(&mut self, world: &mut World, budget: Duration) {
+        let started = Instant::now();
+        let mut applied = 0u32;
+        while !self.swaps.is_empty() {
+            if applied > 0 && started.elapsed() >= budget {
+                break;
+            }
+            let Some((entity, swap)) = self.swaps.pop_front() else {
+                break;
+            };
+            applied += 1;
             match swap {
                 Swap::Full => {
                     if let Some(mut mesh) = world.get_mut::<StaticMeshComponent>(entity) {
@@ -921,6 +939,39 @@ fn attribute_bytes(vertices: &[PackedVertex]) -> Vec<u8> {
         .collect()
 }
 
+/// The meshes whose virtual geometry could not be built, by name, for the
+/// Problems panel: such a mesh is drawn and casts shadows as its fallback.
+static FAILED_BUILDS: std::sync::Mutex<std::collections::BTreeMap<String, String>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Records how a build of `name` ended and republishes the failures.
+fn report_build(name: &str, error: Option<&str>) {
+    let mut failed = FAILED_BUILDS.lock().unwrap_or_else(|e| e.into_inner());
+    let changed = match error {
+        Some(error) => failed.insert(name.to_owned(), error.to_owned()).as_deref() != Some(error),
+        None => failed.remove(name).is_some(),
+    };
+    if !changed {
+        return;
+    }
+    let findings = failed
+        .iter()
+        .map(|(name, error)| {
+            Finding::new(
+                format!("vg-build:{name}"),
+                Category::Performance,
+                Severity::Warning,
+                format!("Virtual geometry for {name} could not be built"),
+            )
+            .detail(format!(
+                "{error}. The mesh is drawn and casts shadows without virtual geometry, which                  costs far more for a detailed mesh. Reduce or split the mesh and reimport it."
+            ))
+            .subject(name.clone())
+        })
+        .collect();
+    pulsar_findings::publish("Virtual geometry", findings);
+}
+
 /// Load or build the mesh's `.vgeo` as a background task and keep it where
 /// [`store_for`] says.
 fn spawn_build(
@@ -944,6 +995,7 @@ fn spawn_build(
             if let Err(error) = &result {
                 tracing::error!("virtual geometry for {name} could not be built: {error}");
             }
+            report_build(&name, result.as_ref().err().map(String::as_str));
             let _ = tx.send(result);
         },
     );
@@ -1181,11 +1233,11 @@ mod tests {
         let mut host = VirtualGeometryHost::new();
         host.follow(&world);
         let cut = fallback(7, 3);
-        host.swaps = vec![
+        host.swaps = VecDeque::from(vec![
             (a, Swap::Fallback(7, cut.clone())),
             (b, Swap::Fallback(7, cut.clone())),
-        ];
-        host.apply(&mut world);
+        ]);
+        host.apply(&mut world, Duration::MAX);
         for entity in [a, b] {
             let mesh = world.get::<StaticMeshComponent>(entity).unwrap();
             assert_eq!(mesh.geometry_key, cut.key);
@@ -1213,13 +1265,62 @@ mod tests {
         assert!(host.instances[&a].showing_fallback);
         assert_eq!(host.instances[&a].content, 7);
 
-        host.swaps = vec![(a, Swap::Full)];
-        host.apply(&mut world);
+        host.swaps = [(a, Swap::Full)].into();
+        host.apply(&mut world, Duration::MAX);
         let mesh = world.get::<StaticMeshComponent>(a).unwrap();
         assert_eq!(mesh.geometry_key, MeshGeometryKey(7));
         assert_eq!(mesh.vertices.len(), 9);
         assert_eq!(mesh.mesh_sections, full.mesh_sections);
         assert!(mesh.full_geometry.is_none());
+    }
+
+    /// A swap budget bounds the swaps made a call, always makes one, keeps
+    /// the rest queued in order, and an unlimited budget empties the queue.
+    #[test]
+    fn a_swap_budget_spreads_the_swaps_over_calls() {
+        let mut world = World::new();
+        let full = StaticMeshComponent {
+            vertices: vec![PackedVertex::default(); 9].into(),
+            indices: (0..9).collect(),
+            mesh_sections: vec![MeshSection {
+                first_index: 0,
+                index_count: 9,
+                material_slot: 0,
+            }],
+            ..vg_mesh(7, true)
+        };
+        let entities: Vec<Entity> = (0..5)
+            .map(|_| {
+                let entity = world.spawn();
+                world.insert(entity, full.clone());
+                entity
+            })
+            .collect();
+        let mut host = VirtualGeometryHost::new();
+        host.follow(&world);
+        let cut = fallback(7, 3);
+        host.swaps = entities
+            .iter()
+            .map(|&entity| (entity, Swap::Fallback(7, cut.clone())))
+            .collect();
+        let shown = |world: &World| {
+            entities
+                .iter()
+                .filter(|&&e| world.get::<StaticMeshComponent>(e).unwrap().vertices.len() == 3)
+                .count()
+        };
+        host.apply(&mut world, Duration::ZERO);
+        assert_eq!(shown(&world), 1, "a zero budget still makes one swap");
+        assert!(host.has_swaps());
+        host.apply(&mut world, Duration::ZERO);
+        assert_eq!(shown(&world), 2);
+        // In order: the first two entities are the ones swapped.
+        for &entity in &entities[..2] {
+            assert_eq!(world.get::<StaticMeshComponent>(entity).unwrap().vertices.len(), 3);
+        }
+        host.apply(&mut world, Duration::MAX);
+        assert_eq!(shown(&world), 5);
+        assert!(!host.has_swaps());
     }
 
     /// The fallback keeps the full mesh's sections in order (an ordinal the

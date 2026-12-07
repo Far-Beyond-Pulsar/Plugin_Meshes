@@ -23,6 +23,13 @@ fn feedback_layout(env: &helio_feature_api::BuildEnv<'_>) -> helio_mats::Feedbac
         .unwrap_or_default()
 }
 
+/// The graph's impostor switch (none without an impostor drawer).
+fn impostor_switch(env: &helio_feature_api::BuildEnv<'_>) -> helio_mesh_api::ImpostorSwitch {
+    env.setting::<helio_mesh_api::ImpostorSwitch>()
+        .copied()
+        .unwrap_or_default()
+}
+
 /// Meshes in the G-buffer ([`crate`]).
 pub struct GBufferDrawers;
 
@@ -52,6 +59,7 @@ impl Feature for GBufferDrawers {
                     let mut pass = GBufferPass::new(build.env.device)
                         .with_specular_aa(specular_aa(build.env))
                         .with_lightmap_payload(lightmap)
+                        .with_impostor_switch(impostor_switch(build.env))
                         .with_view(helio_frame_api::view::view_of(build.env));
                     if let Some(templates) = build.env.setting::<helio_mats::MaterialTemplates>() {
                         pass = pass.with_template_registry(templates.opaque.clone());

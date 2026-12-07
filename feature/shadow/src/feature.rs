@@ -26,6 +26,7 @@ impl Feature for ShadowDrawers {
         registrar.consumes(helio_mesh_api::MESH_INDICES);
         registrar.consumes(helio_mesh_api::MESH_VERTICES);
         registrar.consumes(helio_mats::MATERIALS);
+        registrar.consumes(helio_mesh_api::CLASSIC_SUPPRESSED);
         registrar.consumes(helio_mesh_api::SKIN_CACHE_ROWS);
         registrar.consumes(helio_mesh_api::SKIN_CACHE);
         // What shader hot reload may swap without rebuilding the graph: the
@@ -90,14 +91,21 @@ impl Feature for ShadowDrawers {
                             )
                         })
                         .ok_or_else(|| missing("Shadow Maps", "Shadow Dirty Flags"))?;
-                    build.graph.add_pass(Box::new(ShadowPass::new_tiled(
-                        build.env.device,
-                        build.env.queue,
-                        face_dirty,
-                        face_geom_count,
-                        face_pages,
-                        atlas_size,
-                    )));
+                    let proxies = build
+                        .env
+                        .shared(helio_mesh_api::ShadowProxies::default)
+                        .clone();
+                    build.graph.add_pass(Box::new(
+                        ShadowPass::new_tiled(
+                            build.env.device,
+                            build.env.queue,
+                            face_dirty,
+                            face_geom_count,
+                            face_pages,
+                            atlas_size,
+                        )
+                        .with_proxies(proxies),
+                    ));
                     Ok(())
                 },
             )

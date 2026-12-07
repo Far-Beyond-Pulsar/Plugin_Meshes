@@ -6,15 +6,15 @@
 //! `helio-pass-vg-shade` advertises through `RenderPass::debug_views` under the
 //! category [`CATEGORY`]. The ids are stable (never renumbered): `20`/`21` are
 //! the original triangle/cluster views, the rest start at [`FIRST_ID`]. The
-//! deferred lighting pass treats ids in `100..128` (and `20`/`21`) as "show the
-//! G-buffer albedo unlit", which is where the shade pass writes the colours.
+//! shade pass writes the colours into the G-buffer albedo and says so
+//! (`RenderPass::debug_view_unlit`), so lighting shows them as they are.
 
 /// Category shown by the editor's debug-view menu and the demo's cycler.
 pub const CATEGORY: &str = "Virtual Geometry";
 /// First id of the views added after the original two.
 pub const FIRST_ID: u32 = 100;
-/// One past the last id the lighting pass reserves for albedo-passthrough
-/// debug views (`FIRST_ID..END_ID`).
+/// One past the last id reserved for the virtual-geometry views
+/// (`FIRST_ID..END_ID`).
 pub const END_ID: u32 = 128;
 /// Environment variable naming a view (id or [`VgDebugView::key`]) to select
 /// at renderer creation; meant for tests and headless captures.

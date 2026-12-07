@@ -30,6 +30,8 @@ pub mod host_rows;
 mod indirect_draw;
 mod object_batch_frame_data;
 mod portal_occurrence_frame_data;
+mod representation;
+mod shadow_proxies;
 pub mod rows;
 pub mod stats;
 
@@ -43,6 +45,16 @@ pub use draw_slots::{DrawSlots, DRAW_SLOT_LAYOUT, DRAW_SLOT_LOCATION};
 pub use indirect_draw::{multi_draw_indexed_indirect, GpuDrawCount, DRAW_INDEXED_INDIRECT_STRIDE};
 pub use object_batch_frame_data::{IndirectDispatchArgs, ObjectBatchFrameData};
 pub use portal_occurrence_frame_data::{PortalOccurrenceFrameData, PORTAL_OCCURRENCES};
+pub use shadow_proxies::{
+    ShadowProxies, ShadowProxyBuffers, ShadowProxyDrawer, ShadowProxyFace, ShadowProxyState,
+    SHADOW_PROXY_RULE_SNIPPET, TRACED_MAX_RADIUS, TRACED_SHADOWS_SNIPPET, TRACED_SLOTS,
+};
+pub use representation::{
+    dissolve_level, dissolve_mask, impostor_takes, ImpostorSwitch, DISSOLVE_ONE, IMPOSTOR_DEBUG_CATEGORY, REPRESENTATION_COLOURS,
+    REPRESENTATION_DEBUG_SNIPPET, REPRESENTATION_DEBUG_VIEW, REPRESENTATION_IMPOSTOR,
+    REPRESENTATION_IMPOSTOR_FIRST, REPRESENTATION_ROWS_SNIPPET, REPRESENTATION_SLOT_SHIFT,
+    REPRESENTATION_SNIPPET, REPRESENTATION_SUPPRESSED, SWITCH_BANDS, SWITCH_BAND_DEBUG_VIEW,
+};
 pub use rows::{
     RenderGroupRow, SkinCacheRow, SkinVertex, SkinnedVertex, StaticObjectRow, BONE_PALETTE,
     CLASSIC_SUPPRESSED, MESH_INDICES, MESH_VERTICES, OBJECTS_MOVED, OBJECTS_STRUCTURE,
@@ -98,6 +110,12 @@ pub const OBJECT_ROW_SNIPPET: helio_core::shader::ShaderSnippet =
 /// `GpuInstanceData` ([`DRAW_ROWS_SNIPPET`]).
 pub const SKINNING_SNIPPET: helio_core::shader::ShaderSnippet =
     helio_core::wgsl_snippet!("//!use mesh_skinning", "shaders/skinning.wgsl");
+
+/// Sphere-against-frustum tests for clip matrices with depth [0, 1]
+/// (`extract_frustum_planes`, `sphere_vs_frustum`): what dirties a shadow
+/// face and what culls its casters.
+pub const FRUSTUM_SNIPPET: helio_core::shader::ShaderSnippet =
+    helio_core::wgsl_snippet!("//!use mesh_frustum", "shaders/frustum.wgsl");
 
 /// Graph key of the rows that follow the frame's TLAS instance order: a
 /// [`RayInstance`] a traced section, an instance's sections from its custom
@@ -242,72 +260,18 @@ pub struct RayInstance {
     /// bitangent's sign from the mesh pool as for any mesh. Zero otherwise.
     pub skinned_vertex: u32,
     /// The program that evaluates its material at a hit: an index of the
-    /// frame's [`RayPrograms`] ([`RAY_PROGRAMS`]); 0 the table-driven
-    /// evaluation ([`RayProgram::TABLE`]).
+    /// frame's [`helio_mats::MaterialPrograms`] ([`RAY_PROGRAMS`]); 0 the
+    /// table-driven evaluation ([`helio_mats::MaterialProgram::TABLE`]).
     pub program: u32,
     pub _pad: [u32; 2],
 }
 
-/// The program a material is evaluated by (the drawers' material key,
-/// `helio_mats::RadiantShaderKey` without its raster flags): its material
-/// class's template and, for a material graph, the graph's hash. A traced
-/// section's [`RayInstance::program`] names one of the frame's
-/// [`RayPrograms`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct RayProgram {
-    pub template: u32,
-    pub graph_hash: u64,
-}
-
-impl RayProgram {
-    /// The default material class with no graph: the table-driven
-    /// evaluation every row's material falls back to (its row's factors and
-    /// textures), always program 0.
-    pub const TABLE: Self = Self {
-        template: 0,
-        graph_hash: 0,
-    };
-}
-
-/// The programs the traced sections' materials are evaluated by, indexed by
-/// [`RayInstance::program`]: entry 0 is always [`RayProgram::TABLE`]. The
-/// projection that lays the rows out publishes it each frame with the TLAS
-/// ([`RAY_PROGRAMS`]), so the tracer knows, without reading rows back, which
-/// programs a frame's hits may need and compiles them before they do.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RayPrograms {
-    programs: Vec<RayProgram>,
-}
-
-impl Default for RayPrograms {
-    fn default() -> Self {
-        Self {
-            programs: vec![RayProgram::TABLE],
-        }
-    }
-}
-
-impl RayPrograms {
-    /// `program`'s index, added if new.
-    pub fn index(&mut self, program: RayProgram) -> u32 {
-        match self.programs.iter().position(|p| *p == program) {
-            Some(index) => index as u32,
-            None => {
-                self.programs.push(program);
-                (self.programs.len() - 1) as u32
-            }
-        }
-    }
-
-    /// The programs, by index.
-    pub fn programs(&self) -> &[RayProgram] {
-        &self.programs
-    }
-}
-
-/// The frame's [`RayPrograms`], published by the projection that writes
-/// [`RAY_INSTANCES`] beside the TLAS.
-pub const RAY_PROGRAMS: helio_core::PayloadContract<RayPrograms> =
+/// The frame's programs ([`helio_mats::MaterialPrograms`]) a traced
+/// section's [`RayInstance::program`] names one of, published by the
+/// projection that writes [`RAY_INSTANCES`] beside the TLAS, so the tracer
+/// knows, without reading rows back, which programs a frame's hits may need
+/// and compiles them before they do.
+pub const RAY_PROGRAMS: helio_core::PayloadContract<helio_mats::MaterialPrograms> =
     helio_core::PayloadContract::new("ray_programs");
 
 /// [`RayInstance::flags`]: a skinned instance, its positions and normals

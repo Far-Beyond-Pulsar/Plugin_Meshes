@@ -148,13 +148,13 @@ fn fs_feedback(input: VertexOutput) {
     texture_feedback_begin(input.clip_position);
     // A clipped lane is evaluated like any other (a discard before the material's
     // derivatives leaves its quad's other lanes with undefined ones) and notes nothing.
-    if HELIO_VIEW_CLIP && helio_view_clipped(cameras[0], input.world_position) { texture_demand_live = false; }
+    if HELIO_VIEW_CLIP && helio_view_clipped(cameras[0].view_info.y, cameras[0].clip_plane, input.world_position) { texture_demand_live = false; }
     _ = forward_surface(input);
 }
 
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
-    if HELIO_VIEW_CLIP && helio_view_clipped(cameras[0], input.world_position) { discard; }
+    if HELIO_VIEW_CLIP && helio_view_clipped(cameras[0].view_info.y, cameras[0].clip_plane, input.world_position) { discard; }
     let surface = forward_surface(input);
 
     let V = normalize(cameras[0].position_near.xyz - input.world_position);

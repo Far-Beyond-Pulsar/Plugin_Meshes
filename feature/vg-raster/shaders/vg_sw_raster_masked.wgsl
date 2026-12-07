@@ -98,9 +98,12 @@ fn sw_raster_masked_main(
             let ty0 = u32(s.py0) >> 4u;
             let tx1 = min(u32(s.px1) >> 4u, tx0 + 7u);
             let ty1 = min(u32(s.py1) >> 4u, ty0 + 7u);
-            for (var ty = ty0; ty <= ty1; ty++) {
-                for (var tx = tx0; tx <= tx1; tx++) {
-                    atomicAdd(&tile_counters[(ty * vg_params.tiles_x + tx) * 2u], 1u);
+            let count_tiles = (vg_params.flags & VG_FLAG_COUNT_TILES) != 0u;
+            if (count_tiles) {
+                for (var ty = ty0; ty <= ty1; ty++) {
+                    for (var tx = tx0; tx <= tx1; tx++) {
+                        atomicAdd(&tile_counters[(ty * vg_params.tiles_x + tx) * 2u], 1u);
+                    }
                 }
             }
 
@@ -112,22 +115,24 @@ fn sw_raster_masked_main(
                     let d = c.w;
                     if (d < 0.0) { continue; }
                     if (d < textureLoad(hw_depth, vec2<i32>(x, y), 0)) { continue; }
-                    if (vg_chain_clipped(vis.instance, vg_pixel_world(x, y, d), vec2<i32>(x, y))) { continue; }
+                    if (vg_dissolved(vis.instance, vec2<i32>(x, y)) || vg_chain_clipped(vis.instance, vg_pixel_world(x, y, d), vec2<i32>(x, y))) { continue; }
                     // Alpha test before the race.
                     let wgt = c.xyz * iw;
                     let uv = (uva * wgt.x + uvb * wgt.y + uvc * wgt.z) / max(wgt.x + wgt.y + wgt.z, 1.0e-30);
                     if (vga_rejects(alpha_mat, vga_alpha_level(alpha_mat, uv, lod))) { continue; }
                     let key = (u64(bitcast<u32>(d)) << 32u) | u64(id);
                     atomicMax(&sw_keys[u32(y) * vg_params.width + u32(x)], key);
-                    let tile = (u32(y) >> 4u) * vg_params.tiles_x + (u32(x) >> 4u);
-                    if (tile != run_tile) {
-                        if (run_hits != 0u) {
-                            atomicAdd(&tile_counters[run_tile * 2u + 1u], run_hits);
+                    if (count_tiles) {
+                        let tile = (u32(y) >> 4u) * vg_params.tiles_x + (u32(x) >> 4u);
+                        if (tile != run_tile) {
+                            if (run_hits != 0u) {
+                                atomicAdd(&tile_counters[run_tile * 2u + 1u], run_hits);
+                            }
+                            run_tile = tile;
+                            run_hits = 0u;
                         }
-                        run_tile = tile;
-                        run_hits = 0u;
+                        run_hits++;
                     }
-                    run_hits++;
                 }
                 if (run_hits != 0u) {
                     atomicAdd(&tile_counters[run_tile * 2u + 1u], run_hits);

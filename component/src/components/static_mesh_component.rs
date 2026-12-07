@@ -1258,6 +1258,16 @@ pub struct StaticMeshComponent {
     #[serde(default)]
     pub virtual_geometry: bool,
 
+    /// Draw this mesh as an impostor where it is small on screen: a baked
+    /// atlas of it from a set of views, marched per pixel. An asset-level
+    /// default like [`Self::virtual_geometry`]. The atlas is baked once, in
+    /// the background, and kept in the project's cache
+    /// (`crate::impostor_host`); until it is resident the mesh draws its
+    /// geometry. Rigid, opaque meshes only.
+    #[property]
+    #[serde(default)]
+    pub impostor: bool,
+
     /// The mesh asset `mesh_asset` names, as the world resolves it
     /// (SceneDB#84): set from `mesh_asset` when a value is decoded or
     /// `mesh_asset` is written, never authored or saved. The world loads it
@@ -1484,7 +1494,9 @@ pub fn mesh_asset_settings(mesh_asset: &MeshAssetPath) -> crate::mesh_cache::Mes
 /// Done when the component is placed for a mesh or pointed at another one,
 /// never when a saved component loads (its own values win).
 fn seed_from_asset_settings(component: &mut StaticMeshComponent) {
-    component.virtual_geometry = mesh_asset_settings(&component.mesh_asset).virtual_geometry;
+    let settings = mesh_asset_settings(&component.mesh_asset);
+    component.virtual_geometry = settings.virtual_geometry;
+    component.impostor = settings.impostor;
 }
 
 /// `StaticMeshComponent`'s JSON boundary decoder (Pulsar-Native#561 Phase

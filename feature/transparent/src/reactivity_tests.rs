@@ -31,7 +31,7 @@ fn graph_routed_coverage_is_attached_and_cleared_without_draws() {
                 wgpu::TextureUsages::RENDER_ATTACHMENT,
             );
             let revealage = texture(
-                wgpu::TextureFormat::R16Float,
+                wgpu::TextureFormat::Rgba8Unorm,
                 wgpu::TextureUsages::RENDER_ATTACHMENT,
             );
             let depth = texture(
@@ -44,6 +44,11 @@ fn graph_routed_coverage_is_attached_and_cleared_without_draws() {
                     | wgpu::TextureUsages::COPY_SRC
                     | wgpu::TextureUsages::COPY_DST,
             );
+            let refraction = texture(
+                wgpu::TextureFormat::Rgba16Float,
+                wgpu::TextureUsages::RENDER_ATTACHMENT,
+            );
+            let refraction_view = refraction.create_view(&Default::default());
             let accumulation_view = accumulation.create_view(&Default::default());
             let revealage_view = revealage.create_view(&Default::default());
             let depth_view = depth.create_view(&Default::default());
@@ -66,7 +71,8 @@ fn graph_routed_coverage_is_attached_and_cleared_without_draws() {
                 "test",
             );
             resources.write_texture_binding(OIT_ACCUMULATION, &accumulation_view, "test");
-            resources.write_texture_binding(OIT_REVEALAGE, &revealage_view, "test");
+            resources.write_texture_binding(OIT_TRANSMITTANCE, &revealage_view, "test");
+            resources.write_texture_binding(OIT_REFRACTION, &refraction_view, "test");
             let mut storage = helio_core::RenderFrameStorage::new();
             let descriptor = pass
                 .render_pass_descriptor_with_storage(

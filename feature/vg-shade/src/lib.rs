@@ -16,7 +16,10 @@
 //!    through **the classic G-buffer's own evaluator** (its WGSL is spliced
 //!    out of `helio-pass-gbuffer/shaders/gbuffer.wgsl` at build time, template
 //!    overrides included), writing all eight G-buffer targets by storage
-//!    texture, velocity included.
+//!    texture, velocity included. A compute shader has no `front_facing`, so
+//!    it derives the facing the rasterizer would report from the triangle's
+//!    clip positions and turns a two-sided material's back-face normal as the
+//!    classic fragment does (`tests/back_face.rs`).
 //! 4. Final depth (render pass): a fullscreen triangle writes `Depth32Float`
 //!    with `frag_depth`, depth-tested `>=` against the classic depth.
 //!
@@ -172,6 +175,7 @@ pub mod shader_source {
 //!use scene_texture_table
 //!use material_gradients
 //!use frame_surface
+//!use frame_motion
 {}
 {COMMON_WGSL}
 {decode}
@@ -189,7 +193,12 @@ pub mod shader_source {
         binding: helio_mats::MaterialBindingConfig,
         decode: &str,
     ) -> String {
-        let composed = template.compose(&shade_program(decode), "", binding, &[]);
+        let composed = template.compose(
+            &shade_program(decode),
+            "",
+            binding,
+            &[helio_frame_api::gbuffer::MOTION_SNIPPET],
+        );
         helio_mats::shader::explicit_gradients(&composed, binding.uses_binding_arrays())
     }
 }
@@ -1528,7 +1537,12 @@ mod tests {
         assert!(program.contains("//!declare scene_texture_table(1, 2)"));
         let registry = helio_mats::RadiantTemplateRegistry::new();
         let binding = material_binding(helio_mats::MaterialBindingMode::BindingArray, 256);
-        let composed = registry.get(0).unwrap().compose(&program, "", binding, &[]);
+        let composed = registry.get(0).unwrap().compose(
+            &program,
+            "",
+            binding,
+            &[helio_frame_api::gbuffer::MOTION_SNIPPET],
+        );
         assert!(composed.contains("binding_array<texture_2d<f32>, 256>"));
         assert!(composed.contains("fn radiant_eval_surface"));
         assert!(composed.contains("fn default_pbr_surface"));

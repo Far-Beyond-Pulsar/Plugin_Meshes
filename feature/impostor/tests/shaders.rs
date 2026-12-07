@@ -1,0 +1,128 @@
+//! The frame shaders compose and validate.
+
+use helio_pass_impostor::pass::{cull_source, draw_source, snippets};
+use helio_pass_impostor::{shadow_snippets, shadow_source};
+
+fn validate(name: &str, source: &str) {
+    let source = helio_core::shader::resolve_with(source, snippets());
+    validate_resolved(name, &source);
+}
+
+fn validate_resolved(name: &str, source: &str) {
+    let module = naga::front::wgsl::parse_str(source)
+        .unwrap_or_else(|error| panic!("{name}: {}", error.emit_to_string(source)));
+    naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::all(),
+    )
+    .validate(&module)
+    .unwrap_or_else(|error| panic!("{name}: {error:?}"));
+}
+
+#[test]
+fn the_cull_shader_is_valid() {
+    validate("impostor_cull", cull_source());
+}
+
+#[test]
+fn the_gbuffer_shader_is_valid() {
+    validate("impostor_gbuffer", &draw_source());
+}
+
+#[test]
+fn the_shadow_caster_shader_is_valid() {
+    let source = helio_core::shader::resolve_with(&shadow_source(), shadow_snippets()).into_owned();
+    validate_resolved("impostor_shadow", &source);
+}
+
+#[cfg(windows)]
+#[test]
+fn the_shadow_caster_shader_compiles_under_fxc() {
+    let Some(fxc_exe) = fxc::find_fxc() else {
+        eprintln!("fxc not found; skipping");
+        return;
+    };
+    let source = helio_core::shader::resolve_with(&shadow_source(), shadow_snippets()).into_owned();
+    let failures = fxc::fxc_failures(&fxc_exe, "impostor_shadow", &source);
+    assert!(
+        failures.is_empty(),
+        "FXC rejected:
+{}",
+        failures.join(
+            "
+"
+        )
+    );
+}
+
+#[cfg(windows)]
+#[path = "../../../test-support/fxc.rs"]
+mod fxc;
+
+/// Windows on ARM has no DXC. Slow.
+#[cfg(windows)]
+#[test]
+fn the_cull_shader_compiles_under_fxc() {
+    let Some(fxc_exe) = fxc::find_fxc() else {
+        eprintln!("fxc not found; skipping");
+        return;
+    };
+    let failures = fxc::fxc_failures(
+        &fxc_exe,
+        "impostor_cull",
+        &helio_core::shader::resolve_with(cull_source(), snippets()),
+    );
+    assert!(
+        failures.is_empty(),
+        "FXC rejected:\n{}",
+        failures.join("\n")
+    );
+}
+
+/// The bake runs on the machine that cooks the asset, which may be a Windows
+/// on ARM one. FXC takes no overrides, so both values are compiled.
+#[cfg(windows)]
+#[test]
+fn the_bake_trace_shader_compiles_under_fxc() {
+    let Some(fxc_exe) = fxc::find_fxc() else {
+        eprintln!("fxc not found; skipping");
+        return;
+    };
+    const DECLARED: &str = "override OCCLUSION: bool = false;";
+    let source = helio_pass_impostor::bake::trace_source();
+    assert!(source.contains(DECLARED));
+    let mut failures = Vec::new();
+    for (name, value) in [("surface", false), ("occlusion", true)] {
+        failures.extend(fxc::fxc_failures(
+            &fxc_exe,
+            &format!("impostor_bake_trace_{name}"),
+            &source.replace(DECLARED, &format!("const OCCLUSION: bool = {value};")),
+        ));
+    }
+    assert!(
+        failures.is_empty(),
+        "FXC rejected:\n{}",
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn the_traced_shadow_shaders_are_valid() {
+    use helio_pass_impostor::traced;
+    let snippets = traced::traced_snippets();
+    for (name, source) in [
+        ("impostor_trace_grid", traced::grid_source()),
+        ("impostor_trace", traced::screen_source()),
+        (
+            "impostor_trace_resolve",
+            traced::resolve_source().to_owned(),
+        ),
+        (
+            "impostor_trace_debug",
+            include_str!("../shaders/traced_debug.wgsl").to_owned(),
+        ),
+    ] {
+        let source = helio_core::shader::resolve_with(&source, &snippets).into_owned();
+        validate_resolved(name, &source);
+    }
+}

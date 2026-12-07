@@ -247,6 +247,10 @@ impl RenderPass for VgInputsPass {
             .ensure_targets(ctx.device, ctx.width, ctx.height);
         self.raster
             .set_dense_sensitivity(settings.dense_sensitivity);
+        // The tile counters feed only the dense classification: with Tier 3 off
+        // (and no debug view) the software kernels skip them.
+        self.raster
+            .set_tier3(self.dense_enabled && settings.tier3);
         let (dense_mask, dense_tiles) = match self.raster.dense_mask_last_frame() {
             Some((mask, tiles))
                 if self.dense_enabled && settings.tier3 && self.runtime.tier3_stats().engaged =>
@@ -388,6 +392,7 @@ pub fn add_virtual_geometry_passes(
     device: &Arc<wgpu::Device>,
     settings: &helio_vg_stream::VgSettings,
     view: helio_core::ViewDescription,
+    impostors: helio_mesh_api::ImpostorSwitch,
 ) -> bool {
     let Some(id) = settings.runtime else {
         return false;
@@ -409,7 +414,7 @@ pub fn add_virtual_geometry_passes(
         return false;
     }
 
-    add_run(graph, device, runtime, view, &VgRun::DIRECT, None);
+    add_run(graph, device, runtime, view, &VgRun::DIRECT, None, impostors);
     true
 }
 
@@ -434,7 +439,16 @@ pub fn add_portal_virtual_geometry_passes(
     }
     let gate = VgRunGate::default();
     graph.add_pass(Box::new(VgPortalInstancesPass::new(device, gate.clone())));
-    add_run(graph, device, runtime, view, &VgRun::SECONDARY, Some(gate));
+    add_run(
+        graph,
+        device,
+        runtime,
+        view,
+        &VgRun::SECONDARY,
+        Some(gate),
+        // Impostors draw no portal occurrences: those stay clusters.
+        Default::default(),
+    );
     true
 }
 
@@ -449,6 +463,7 @@ fn add_run(
     view: helio_core::ViewDescription,
     run: &'static VgRun,
     gate: Option<VgRunGate>,
+    impostors: helio_mesh_api::ImpostorSwitch,
 ) {
     let secondary = run.remapped();
     let raster = VgRasterPasses::new(
@@ -456,6 +471,7 @@ fn add_run(
         VgRasterConfig {
             clip: view.clipped,
             chain_clip: secondary,
+            impostor_switch: impostors,
             ..VgRasterConfig::default()
         },
         run,
@@ -471,6 +487,7 @@ fn add_run(
         sw_masked: !raster.shared.uses_tile_fallback(),
         current_hiz: run.builds_hiz_early,
         seeds_instances: run.tree.is_none(),
+        impostor_switch: impostors,
         ..VgCullConfig::default()
     };
     let (cull_early, cull_late) = VgCullEarlyPass::pair_for(device, cull_config, run);
@@ -523,7 +540,8 @@ fn add_run(
     };
     let tau_runtime = runtime.clone();
     let shade = VgShadePass::for_run(device, dense.is_some(), run)
-        .with_tau_source(Arc::new(move || tau_runtime.settings().tau_px));
+        .with_tau_source(Arc::new(move || tau_runtime.settings().tau_px))
+        .with_impostor_switch(impostors);
     match gate {
         None => {
             graph.add_pass(Box::new(VgBvhPass::new(device)));

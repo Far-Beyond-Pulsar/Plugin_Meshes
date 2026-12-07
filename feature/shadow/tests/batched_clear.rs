@@ -3,8 +3,9 @@
 //! the shipped shaders on the GPU and check what the per-face viewport and
 //! buffer commands used to guarantee: the clear lands in the face's tile and
 //! nowhere else, a gated face is cleared only when its dirty bit is set, the
-//! dynamic layer clears only the pages in the face's mask, and retiring copies
-//! the matrix and zeroes the dirty state of the serviced faces and of no other.
+//! dynamic layer clears only the pages in the face's mask, and retiring publishes
+//! the matrix and zeroes the dirty state of the serviced faces and of no other,
+//! as each face was drawn (in place, held, or swapped in).
 //! They return without checking when there is no GPU.
 
 use wgpu::util::DeviceExt;
@@ -100,11 +101,13 @@ fn run_clear(
     });
     let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: None,
-        layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: None,
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
-        })),
+        layout: Some(
+            &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: None,
+                bind_group_layouts: &[Some(&layout)],
+                immediate_size: 0,
+            }),
+        ),
         vertex: wgpu::VertexState {
             module: &module,
             entry_point: Some("vs_main"),
@@ -283,15 +286,25 @@ fn retiring_publishes_the_matrix_and_clears_only_the_serviced_faces() {
         eprintln!("no GPU adapter: skipped");
         return;
     };
-    const FACES: u32 = 4;
+    const FACES: u32 = 8;
     // Faces per region of the count buffer.
-    const REGION: u32 = 4;
-    let serviced = [1u32, 3];
+    const REGION: u32 = 8;
+    // The mode above the face, as `retire.wgsl` reads it.
+    const HELD: u32 = 1 << 16;
+    const SWAPPED: u32 = 2 << 16;
+    // Faces 1 and 3 drawn in place; 4 and 5 held; 6 and 7 swapped in. The
+    // light's matrix moved on from the published one of face 5 and from the
+    // frozen one of face 7.
+    let serviced = [1u32, 3, 4 | HELD, 5 | HELD, 6 | SWAPPED, 7 | SWAPPED];
     let mut jobs = vec![serviced.len() as u32, REGION];
     jobs.extend(serviced);
     // `LightMatrix` is 24 words: 16 of matrix, then atlas and policy.
     let desired: Vec<u32> = (0..FACES * 24).map(|i| 1000 + i).collect();
-    let published: Vec<u32> = (0..FACES * 24).map(|i| 5000 + i).collect();
+    let mut published: Vec<u32> = (0..FACES * 24).map(|i| 5000 + i).collect();
+    let mut frozen: Vec<u32> = (0..FACES * 24).map(|i| 9000 + i).collect();
+    let matrix = |face: usize| face * 24..face * 24 + 16;
+    published[matrix(4)].copy_from_slice(&desired[matrix(4)]);
+    frozen[matrix(6)].copy_from_slice(&desired[matrix(6)]);
     let dirty = vec![7u32; FACES as usize];
     let pages = vec![9u32; FACES as usize * 2];
     let counts = vec![11u32; 3 * REGION as usize];
@@ -310,6 +323,7 @@ fn retiring_publishes_the_matrix_and_clears_only_the_serviced_faces() {
             storage_entry(3, false, compute),
             storage_entry(4, false, compute),
             storage_entry(5, false, compute),
+            storage_entry(6, true, compute),
         ],
     });
     let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -326,7 +340,10 @@ fn retiring_publishes_the_matrix_and_clears_only_the_serviced_faces() {
         compilation_options: Default::default(),
         cache: None,
     });
-    let buffers = [&jobs, &desired, &published, &dirty, &pages, &counts].map(|w| storage(&device, w));
+    let buffers = [
+        &jobs, &desired, &published, &dirty, &pages, &counts, &frozen,
+    ]
+    .map(|w| storage(&device, w));
     let entries: Vec<wgpu::BindGroupEntry> = buffers
         .iter()
         .enumerate()
@@ -351,37 +368,34 @@ fn retiring_publishes_the_matrix_and_clears_only_the_serviced_faces() {
 
     let published_after = read_buffer(&device, &queue, &buffers[2]);
     for face in 0..FACES as usize {
-        let was_serviced = serviced.contains(&(face as u32));
         for word in 0..24 {
             let at = face * 24 + word;
-            let expected = if was_serviced && word < 16 {
-                desired[at]
-            } else {
-                published[at]
+            let source = match face {
+                1 | 3 if word < 16 => &desired,
+                6 | 7 if word < 16 => &frozen,
+                _ => &published,
             };
-            assert_eq!(published_after[at], expected, "face {face} word {word}");
+            assert_eq!(published_after[at], source[at], "face {face} word {word}");
         }
     }
     let dirty_after = read_buffer(&device, &queue, &buffers[3]);
     let pages_after = read_buffer(&device, &queue, &buffers[4]);
     let counts_after = read_buffer(&device, &queue, &buffers[5]);
     for face in 0..FACES as usize {
-        let cleared = serviced.contains(&(face as u32));
-        assert_eq!(dirty_after[face], if cleared { 0 } else { 7 }, "dirty {face}");
+        // Face 7's frozen matrix was published but is behind: dirty in both
+        // layers, every page. Face 5 keeps what it had.
+        let (dirty, pages, count) = match face {
+            1 | 3 | 4 | 6 => (0, 0, 0),
+            7 => (3, u32::MAX, 11),
+            _ => (7, 9, 11),
+        };
+        assert_eq!(dirty_after[face], dirty, "dirty {face}");
         for word in 0..2 {
-            assert_eq!(
-                pages_after[face * 2 + word],
-                if cleared { 0 } else { 9 },
-                "pages {face}"
-            );
+            assert_eq!(pages_after[face * 2 + word], pages, "pages {face}");
         }
         for region in 0..3 {
             let at = region * REGION as usize + face;
-            assert_eq!(
-                counts_after[at],
-                if cleared { 0 } else { 11 },
-                "count {region} {face}"
-            );
+            assert_eq!(counts_after[at], count, "count {region} {face}");
         }
     }
 }

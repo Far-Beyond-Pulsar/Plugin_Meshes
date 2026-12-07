@@ -41,7 +41,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 pub use asset_import::options::{FieldConstraints, ImportField, OptionsSchema};
-use bytemuck::Zeroable;
 use helio_mesh_api::{MeshUpload, PackedVertex};
 use pulsar_reflection::{RuntimeTypeInfo, TypeStructure, RUNTIME_TYPE_REGISTRY};
 
@@ -130,6 +129,10 @@ pub struct MeshAssetSettings {
     /// Whether instances of this mesh render through virtual geometry.
     #[serde(default)]
     pub virtual_geometry: bool,
+    /// Whether instances of this mesh draw as impostors where they are small
+    /// on screen.
+    #[serde(default)]
+    pub impostor: bool,
     /// Error bound of the mesh's virtual-geometry fallback (the classic
     /// stand-in kept on the GPU while its full geometry is released), as a
     /// fraction of its bounding radius; `None` takes the project's
@@ -1348,7 +1351,11 @@ pub fn load_model_scene(
         "load_textures",
         helio_asset_compat::OptionValue::Bool(false),
     );
-    helio_asset_compat::load_scene_file_with_values(source, &ov)
+    // A glTF that requires extensions which only add a layer loads through a
+    // copy that does not (the base material is their fallback).
+    let document = crate::import::gltf_extras::GltfDocument::read(source);
+    let load = crate::import::gltf_extras::loadable(source, document.as_ref());
+    helio_asset_compat::load_scene_file_with_values(load.path(), &ov)
         .map_err(|e| format!("import conversion failed: {e}"))
 }
 
@@ -1467,6 +1474,7 @@ pub fn import_model_to_native_default(source: &Path, dest_dir: &Path) -> Result<
 
 #[cfg(test)]
 mod tests {
+    use bytemuck::Zeroable;
     use super::*;
 
     #[test]
@@ -1686,6 +1694,7 @@ mod tests {
 
         let on = MeshAssetSettings {
             virtual_geometry: true,
+            impostor: true,
             vg_fallback_error: Some(0.02),
         };
         let revision = asset_settings_revision();

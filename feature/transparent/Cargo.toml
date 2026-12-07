@@ -11,6 +11,7 @@ helio-mesh-api = { workspace = true }
 helio-frame-api = { workspace = true }
 helio-feature-api = { workspace = true }
 helio-core  = { workspace = true }
+helio-settings = { workspace = true }
 helio-mats  = { workspace = true }
 helio-pass-occlusion-cull = { workspace = true }
 wgpu      = { workspace = true }
@@ -20,3 +21,4 @@ pulsar_scenedb = { workspace = true }
 
 [dev-dependencies]
 pollster = { version = "0.4" }
+naga = { version = "30", features = ["wgsl-in"] }

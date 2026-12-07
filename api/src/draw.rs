@@ -69,6 +69,18 @@ pub const INSTANCE_FLAG_SKINNED: u32 = 1 << 5;
 /// instance draws classically. Nothing else reads it.
 pub const INSTANCE_FLAG_VIRTUAL_GEOMETRY: u32 = 1 << 6;
 
+/// A baked impostor of the instance's mesh is ready and takes the instance over
+/// in views where it is small enough (`crate::REPRESENTATION_SNIPPET`): such an
+/// instance's geometry is skipped by that view's cull. Set by the object batch
+/// from the representation rows.
+pub const INSTANCE_FLAG_IMPOSTOR_READY: u32 = 1 << 7;
+
+/// The instance asks to be drawn as a baked impostor where it is small on
+/// screen (the static mesh component's `impostor` property, written by its draw
+/// rows). The impostor derivation marks it ready only once the mesh's atlas is
+/// baked and resident; nothing else reads it.
+pub const INSTANCE_FLAG_IMPOSTOR: u32 = 1 << 16;
+
 /// Bit offset of the coordinate-space id within [`GpuInstanceData::flags`].
 ///
 /// # Coordinate spaces

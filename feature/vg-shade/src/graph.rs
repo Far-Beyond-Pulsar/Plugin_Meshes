@@ -150,9 +150,28 @@ pub struct VgShadePass {
     has_dense: bool,
     debug_mode: u32,
     tau: Option<VgTauSource>,
+    /// The impostor switch the switch band view compares against.
+    impostor_switch: helio_mesh_api::ImpostorSwitch,
     globals: VgShadeGlobals,
     run: &'static VgRun,
     gate: Option<helio_vg_format::VgRunGate>,
+}
+
+/// The mesh representation views (`helio_mesh_api`): every drawer paints its
+/// own pixels in them.
+fn is_representation_view(mode: u32) -> bool {
+    mode == helio_mesh_api::REPRESENTATION_DEBUG_VIEW
+        || mode == helio_mesh_api::SWITCH_BAND_DEBUG_VIEW
+}
+
+/// `debug_mode`, if the debug pass paints virtual geometry's pixels in it: a
+/// virtual-geometry view, a mesh representation view, or the renderer-wide "Ray
+/// Trace vs Raster" mode (registered by the lighting pass, but only the pixels
+/// of virtual geometry know their source).
+fn painted_mode(debug_mode: u32) -> Option<u32> {
+    VgDebugView::from_active_id(debug_mode)
+        .map(VgDebugView::id)
+        .or_else(|| is_representation_view(debug_mode).then_some(debug_mode))
 }
 
 impl VgShadePass {
@@ -174,6 +193,7 @@ impl VgShadePass {
             has_dense,
             debug_mode: 0,
             tau: None,
+            impostor_switch: Default::default(),
             globals: VgShadeGlobals::default(),
             run,
             gate: None,
@@ -190,6 +210,12 @@ impl VgShadePass {
     /// The LOD error threshold the debug views compare against (default 1 px).
     pub fn with_tau_source(mut self, tau: VgTauSource) -> Self {
         self.tau = Some(tau);
+        self
+    }
+
+    /// The graph's impostor switch, for the switch band view.
+    pub fn with_impostor_switch(mut self, switch: helio_mesh_api::ImpostorSwitch) -> Self {
+        self.impostor_switch = switch;
         self
     }
 
@@ -244,6 +270,11 @@ impl RenderPass for VgShadePass {
 
     fn set_debug_mode(&mut self, mode: u32) {
         self.debug_mode = mode;
+    }
+
+    /// The debug resolve writes its colours into the G-buffer albedo.
+    fn debug_view_unlit(&self, debug_mode: u32) -> bool {
+        VgDebugView::from_id(debug_mode).is_some() || is_representation_view(debug_mode)
     }
 
     /// The views are the pipeline's, registered once by the frame's own run;
@@ -381,11 +412,9 @@ impl RenderPass for VgShadePass {
             view_remaps: reg.buffer_binding(helio_frame_api::lighting::VIEW_REMAPS),
             dense_mask: dense.map(|d| d.tile_mask),
             dense_merge: dense.is_some_and(|d| d.merge),
-            // `from_active_id`, not `from_id`: the renderer-wide "Ray Trace vs Raster"
-            // mode is registered by the lighting pass, but the pixels of virtual
-            // geometry in it can only be painted here (they know their source).
-            debug: VgDebugView::from_active_id(self.debug_mode).map(|view| VgShadeDebug {
-                view,
+            debug: painted_mode(self.debug_mode).map(|mode| VgShadeDebug {
+                mode,
+                switch_pixels: self.impostor_switch.pixels,
                 stream: cull_inputs.stream,
                 cull_state: cull.state,
                 bin_capacity: cull.bin_capacity,

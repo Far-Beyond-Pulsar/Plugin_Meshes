@@ -44,6 +44,11 @@ impl Feature for VgFeature {
                         build.env.device,
                         &settings,
                         helio_frame_api::view::view_of(build.env),
+                        build
+                            .env
+                            .setting::<helio_mesh_api::ImpostorSwitch>()
+                            .copied()
+                            .unwrap_or_default(),
                     );
                     Ok(())
                 },

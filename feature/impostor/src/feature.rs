@@ -1,0 +1,297 @@
+//! Mesh impostors as a feature: the cull beside the meshes' culling, the
+//! drawer of the G-buffer phase, and the material evaluation of atlas bakes. A graph has them when the host set up an
+//! [`ImpostorRuntime`] and impostors are on.
+
+use helio_feature_api::{pass_node, Feature, FeatureRegistrar};
+use helio_frame_api::{FrameNode, Phase, Slot};
+
+use crate::bake::ImpostorBakePass;
+use crate::pass::{ImpostorCullPass, ImpostorGBufferPass, SharedDraws};
+use crate::shadow::ImpostorShadowCaster;
+use crate::traced::{
+    SharedGrid, SharedImages, SharedTraced, TraceDebugPass, TraceGridPass, TracePass,
+};
+use crate::views::ImpostorDebugPass;
+use crate::settings::ImpostorDrawDistance;
+use crate::{ImpostorMarch, ImpostorRuntime, ImpostorSettings};
+use helio_frame_api::history;
+
+/// The graph's impostor switch (never without one).
+fn switch_of(env: &helio_feature_api::BuildEnv<'_>) -> helio_mesh_api::ImpostorSwitch {
+    env.setting::<helio_mesh_api::ImpostorSwitch>()
+        .copied()
+        .unwrap_or_default()
+}
+
+/// The graph's march constants (the built-in march without them).
+fn march_of(env: &helio_feature_api::BuildEnv<'_>) -> ImpostorMarch {
+    env.setting::<ImpostorMarch>().copied().unwrap_or_default()
+}
+
+/// The graph's impostor draw distance (none without one).
+fn draw_distance_of(env: &helio_feature_api::BuildEnv<'_>) -> f32 {
+    env.setting::<ImpostorDrawDistance>().map_or(0.0, |d| d.0)
+}
+
+/// Mesh impostors ([`crate`]).
+pub struct ImpostorFeature;
+
+/// The draws a graph's two passes share.
+#[derive(Default)]
+struct Shared(SharedDraws);
+
+impl Feature for ImpostorFeature {
+    fn id(&self) -> &'static str {
+        "helio.mesh.impostor"
+    }
+
+    fn register(&self, registrar: &mut FeatureRegistrar<'_>) {
+        registrar.consumes(helio_mesh_api::CLASSIC_SUPPRESSED);
+        registrar.consumes(helio_light_api::SCENE_LIGHTS);
+        register_traced(registrar);
+        registrar.node(
+            pass_node(
+                "impostor_bake",
+                "Bake: Mesh Impostors",
+                "Passes: Scene Prep",
+                "Traces an atlas bake and evaluates its materials; nothing while none runs.",
+                |build| {
+                    let Some(runtime) = build.env.setting::<ImpostorRuntime>().cloned() else {
+                        return Ok(());
+                    };
+                    let templates = build
+                        .env
+                        .setting::<helio_mats::MaterialTemplates>()
+                        .map(|t| t.opaque.clone());
+                    build
+                        .graph
+                        .add_pass(Box::new(ImpostorBakePass::new(runtime, templates)));
+                    Ok(())
+                },
+            )
+            .in_slot(Slot::Output, 25),
+        );
+        registrar.node(
+            pass_node(
+                "impostor_cull",
+                "Culling: Mesh Impostors",
+                "Passes: Scene Prep",
+                "Which meshes this view draws from their impostor atlas, as one indirect draw an atlas.",
+                |build| {
+                    let Some(runtime) = build.env.setting::<ImpostorRuntime>().cloned() else {
+                        return Ok(());
+                    };
+                    let switch = switch_of(build.env);
+                    let shared = build.env.shared(Shared::default).0.clone();
+                    // The same atlases cast: offered to the mesh shadow drawer.
+                    let proxies = build
+                        .env
+                        .shared(helio_mesh_api::ShadowProxies::default)
+                        .clone();
+                    let traced = build.env.shared(TracedShared::default).0.clone();
+                    proxies.offer(ImpostorShadowCaster::new(
+                        build.env.device,
+                        runtime.clone(),
+                        shared.clone(),
+                        switch,
+                        march_of(build.env),
+                        traced,
+                    ));
+                    build.graph.add_pass(Box::new(ImpostorCullPass::new(
+                        build.env.device,
+                        runtime,
+                        shared,
+                        switch,
+                        draw_distance_of(build.env),
+                        build.env.stats,
+                    )));
+                    Ok(())
+                },
+            )
+            .in_slot(Slot::Visibility, 25),
+        );
+        registrar.node(
+            pass_node(
+                "impostor_gbuffer",
+                "Geometry: Mesh Impostors",
+                "Passes: Geometry",
+                "Marches the impostor atlases into the GBuffer and the scene depth.",
+                |build| {
+                    let Some(runtime) = build.env.setting::<ImpostorRuntime>().cloned() else {
+                        return Ok(());
+                    };
+                    let view = helio_frame_api::view::view_of(build.env);
+                    let shared = build.env.shared(Shared::default).0.clone();
+                    let switch = switch_of(build.env);
+                    build.graph.add_pass(Box::new(ImpostorGBufferPass::new(
+                        build.env.device,
+                        runtime,
+                        shared,
+                        view,
+                        switch,
+                        march_of(build.env),
+                        build.env.stats,
+                    )));
+                    Ok(())
+                },
+            )
+            .drawer(Phase::GBuffer, 25),
+        );
+        registrar.node(
+            pass_node(
+                "impostor_debug",
+                "Debug: Mesh Impostors",
+                "Passes: Debug",
+                "The impostors' march and box debug views over the final image; recorded only while one is selected.",
+                |build| {
+                    let Some(runtime) = build.env.setting::<ImpostorRuntime>().cloned() else {
+                        return Ok(());
+                    };
+                    if build.graph.find_pass::<ImpostorGBufferPass>().is_none() {
+                        return Ok(());
+                    }
+                    let shared = build.env.shared(Shared::default).0.clone();
+                    let proxies = build
+                        .env
+                        .shared(helio_mesh_api::ShadowProxies::default)
+                        .clone();
+                    let switch = switch_of(build.env);
+                    let view = helio_frame_api::view::view_of(build.env);
+                    build.graph.add_pass(Box::new(ImpostorDebugPass::new(
+                        runtime,
+                        shared,
+                        switch,
+                        proxies,
+                        view,
+                        build.env.frame.surface_format,
+                    )));
+                    Ok(())
+                },
+            )
+            .in_slot(Slot::Display, 21),
+        );
+    }
+}
+
+/// What a graph's traced shadow passes share.
+#[derive(Default)]
+struct TracedShared(SharedTraced);
+
+#[derive(Default)]
+struct TracedGrid(SharedGrid);
+
+#[derive(Default)]
+struct TracedImages(SharedImages);
+
+/// The traced sun shadows' passes ([`crate::traced`]): built with the setting
+/// on, in graphs of the deferred lighting, which reads the visibility they
+/// write, on devices with binding arrays. With it off a graph has none of them.
+fn register_traced(registrar: &mut FeatureRegistrar<'_>) {
+    registrar.node(
+        pass_node(
+            "impostor_trace_grid",
+            "Shadows: Traced Impostor Grid",
+            "Passes: Scene Prep",
+            "Lists the casters of the traced sun shadows in a grid across the sun.",
+            |build| {
+                let Some(runtime) = build.env.setting::<ImpostorRuntime>().cloned() else {
+                    return Ok(());
+                };
+                let deferred = helio_frame_api::lighting::lighting_model(build.env)
+                    == Some(helio_frame_api::lighting::model::DEFERRED);
+                let arrays = build
+                    .env
+                    .device
+                    .features()
+                    .contains(helio_core::TEXTURE_BINDING_ARRAYS);
+                if !runtime.traced_shadows() || !deferred || !arrays {
+                    return Ok(());
+                }
+                let draws = build.env.shared(Shared::default).0.clone();
+                let traced = build.env.shared(TracedShared::default).0.clone();
+                let grid = build.env.shared(TracedGrid::default).0.clone();
+                build.graph.add_pass(Box::new(TraceGridPass::new(
+                    build.env.device,
+                    draws,
+                    traced,
+                    grid,
+                    runtime.traced_first_cascade(),
+                )));
+                Ok(())
+            },
+        )
+        .once_per_frame()
+        .in_slot(Slot::Prepare, 50),
+    );
+    registrar.node(
+        pass_node(
+            "impostor_trace",
+            "Shadows: Traced Impostors",
+            "Passes: Lighting",
+            "Traces a ray from every surface towards the sun against the impostor atlases.",
+            |build| {
+                let Some(runtime) = build.env.setting::<ImpostorRuntime>().cloned() else {
+                    return Ok(());
+                };
+                let traced = build.env.shared(TracedShared::default).0.clone();
+                let grid = build.env.shared(TracedGrid::default).0.clone();
+                if build.graph.find_pass::<TraceGridPass>().is_none() {
+                    return Ok(());
+                }
+                // Here, before the tracer: the history's passes stand where
+                // their first reader asked.
+                if !history::request(build, history::Need::Pixels)? {
+                    return Ok(());
+                }
+                let draws = build.env.shared(Shared::default).0.clone();
+                let shown = build.env.shared(TracedImages::default).0.clone();
+                build.graph.add_pass(Box::new(TracePass::new(
+                    runtime, draws, grid, shown, traced,
+                )));
+                Ok(())
+            },
+        )
+        .in_slot(Slot::LightingInputs, -10),
+    );
+    registrar.node(
+        pass_node(
+            "impostor_trace_debug",
+            "Debug: Traced Impostor Shadows",
+            "Passes: Debug",
+            "The traced sun shadows' debug views over the final image.",
+            |build| {
+                if build.graph.find_pass::<TracePass>().is_none() {
+                    return Ok(());
+                }
+                let shown = build.env.shared(TracedImages::default).0.clone();
+                build.graph.add_pass(Box::new(TraceDebugPass::new(
+                    shown,
+                    build.env.frame.surface_format,
+                )));
+                Ok(())
+            },
+        )
+        .in_slot(Slot::Display, 20),
+    );
+}
+
+/// Gives a renderer's graphs impostors drawn from `runtime`, with `settings`.
+pub fn with_impostors(
+    mut config: helio::RendererConfig,
+    runtime: &ImpostorRuntime,
+    settings: ImpostorSettings,
+) -> helio::RendererConfig {
+    runtime.set_drawn_leaf_normals(settings.drawn_leaf_normals);
+    runtime.set_cast_shadows(settings.cast_shadows);
+    runtime.set_count_pixels(settings.count_pixels);
+    runtime.set_upload_budget(settings.atlas_upload_bytes);
+    runtime.set_traced_shadows(settings.traced_shadows);
+    runtime.set_traced_rate(settings.traced_shadow_block);
+    runtime.set_traced_first_cascade(settings.traced_first_cascade);
+    runtime.set_bake_batches(settings.bake.batches_per_frame);
+    config.features.insert(settings.switch());
+    config.features.insert(settings.march);
+    config.features.insert(ImpostorDrawDistance(settings.draw_distance));
+    config.features.insert(runtime.clone());
+    config
+}

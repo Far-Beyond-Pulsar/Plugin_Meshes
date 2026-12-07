@@ -26,6 +26,10 @@
 pub mod authored_lod;
 pub mod components;
 pub mod host_part;
+mod impostor_findings;
+pub mod impostor_host;
+mod impostor_materials;
+pub mod impostor_store;
 pub mod import;
 pub mod mesh_cache;
 pub mod mesh_files;
@@ -56,6 +60,7 @@ pub fn render_features() -> helio_feature_api::FeatureSet {
         .with(helio_pass_forward_lit::ForwardDrawers)
         .with(helio_pass_transparent::TransparentDrawers)
         .with(helio_pass_vg::VgFeature)
+        .with(helio_pass_impostor::ImpostorFeature)
         .with(helio_pass_mesh_rays::MeshRays)
 }
 
@@ -69,8 +74,18 @@ pub fn render_features() -> helio_feature_api::FeatureSet {
 /// placeholder runtime, and the node's pins are those of the chain. A
 /// renderer's config has the host part's runtime before this runs
 /// ([`host_part::MeshesHostPart`] configures first), and a setting already
-/// there is left alone.
+/// there is left alone. The impostor nodes likewise get a runtime with no
+/// atlas.
 pub fn configure_renderer(mut config: helio::RendererConfig) -> helio::RendererConfig {
+    if config
+        .features
+        .get::<helio_pass_impostor::ImpostorRuntime>()
+        .is_none()
+    {
+        config
+            .features
+            .insert(helio_pass_impostor::ImpostorRuntime::default());
+    }
     if config
         .features
         .get::<helio_vg_stream::VgSettings>()

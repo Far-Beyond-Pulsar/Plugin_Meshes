@@ -19,6 +19,11 @@ struct DebugParams {
     tiles_y: u32,
     tau_px: f32,
     dense_resolved: u32,
+    // `helio_mesh_api::ImpostorSwitch`, for the switch band view.
+    switch_pixels: f32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 }
 
 @group(0) @binding(0) var<storage, read> cameras: array<Camera, 2>;
@@ -183,6 +188,22 @@ fn vg_debug(@builtin(global_invocation_id) gid: vec3<u32>) {
     let cluster = vgd_load_cluster(cs);
     let inst = vg_instances[vis.instance];
     let tri_id = vg_vis_tri(payload.x);
+    if mode == MESH_DEBUG_REPRESENTATION {
+        textureStore(out_albedo, px, vec4<f32>(MESH_COLOUR_VIRTUAL_GEOMETRY, 1.0));
+        return;
+    }
+    if mode == MESH_DEBUG_SWITCH_BAND {
+        // The cull's own bounds and ratio (`impostor_draws` of the cull).
+        var ratio = -1.0;
+        if (inst.flags & VG_INST_IMPOSTOR) != 0u {
+            let at = inst.object_row * VGS_OBJ_WORDS + VGS_OBJ_BOUNDS;
+            let sphere = vgs_obj_vec4(at);
+            ratio = mesh_impostor_switch_ratio(cameras[0], sphere.w,
+                distance(sphere.xyz, cameras[0].position_near.xyz), f32(dp.height), dp.switch_pixels);
+        }
+        textureStore(out_albedo, px, vec4<f32>(mesh_switch_band_colour(ratio), 1.0));
+        return;
+    }
     let row_word = (inst.object_row + (cluster.counts_material >> 16u)) * VGS_OBJ_WORDS;
     let model = vgs_obj_mat4(row_word + VGS_OBJ_TRANSFORM);
     let scale = max(length(model[0].xyz), max(length(model[1].xyz), length(model[2].xyz)));

@@ -102,6 +102,7 @@ impl ShadowDirtyPass {
                 helio_light_api::SHADOW_ATLAS_SNIPPET,
                 helio_mesh_api::DRAW_ROWS_SNIPPET,
                 helio_mesh_api::SKINNING_SNIPPET,
+                helio_mesh_api::FRUSTUM_SNIPPET,
                 helio_frame_api::rays::stream::SNIPPET,
             ],
         );
@@ -660,6 +661,7 @@ mod tests {
                 helio_light_api::SHADOW_ATLAS_SNIPPET,
                 helio_mesh_api::DRAW_ROWS_SNIPPET,
                 helio_mesh_api::SKINNING_SNIPPET,
+                helio_mesh_api::FRUSTUM_SNIPPET,
                 helio_frame_api::rays::stream::SNIPPET,
             ],
         );

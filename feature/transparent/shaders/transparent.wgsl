@@ -1,6 +1,7 @@
 //!use helio_prelude
 //!use frame_sky
 //!use sky_table
+//!use sky_radiance
 //!use surface_ambient
 //!use frame_bsdf
 //!use light_list
@@ -22,11 +23,26 @@
 enable wgpu_binding_array;
 
 // The meshes' transparent program: the vertex layout and instance rows,
-// shaded by the material's transparent template (`radiant_eval_transparent`,
-// composed after this by `RadiantTemplate::compose`) and lit by the lights'
-// forward function (the lights plugin's snippets).
-// Camera struct matches the gbuffer's layout so position_near is correct.
-
+// shaded by the material's own surface (the opaque template's
+// `radiant_eval_surface`, with its material graph, composed after this by
+// `RadiantTemplate::compose`), lit by the lights' forward function and the
+// sky, and accumulated as weighted blended order-independent transparency
+// with coloured transmittance and refraction (McGuire and Mara 2017,
+// "Phenomenological Transparency"):
+//
+//   accumulation  rgb: sum of w * radiance (premultiplied: what the layer
+//                 reflects and emits, and what it lets through that this
+//                 shader resolved itself), a: sum of w * coverage
+//   transmittance rgb: product of what each layer lets through of the scene
+//                 behind, by colour; a: product of (1 - coverage)
+//   refraction    sum of k * (screen offset, blur level) and of k, k the
+//                 layer's refracting weight (0 for a surface that is no glass)
+//
+// The composite (`oit_composite.wgsl`) reads the opaque scene behind at the
+// averaged refraction offset, blurred by the averaged level, multiplies it by
+// the transmittance and adds the normalised radiance. One layer is exact;
+// overlapping layers average their radiance and refraction, multiply their
+// transmittance exactly.
 
 struct Globals {
     frame:             u32,
@@ -39,9 +55,11 @@ struct Globals {
     num_tiles_y:       u32,
     screen_width:      f32,
     screen_height:     f32,
-    _pad0: u32,
+    // 1: refract the scene behind glass (`TransparencySettings::refraction`).
+    refraction:        u32,
     time: f32, // RADIANT_GLOBALS_TIME: seconds since start, for graph time nodes
-    _pad1: u32,
+    // Most blur levels the composite has (`TransparencySettings::blur_levels`).
+    blur_levels:       f32,
     _pad2: u32,
 }
 
@@ -54,6 +72,14 @@ struct Globals {
 // The sky over the surfaces (the frame's `sky` contract; zero without one).
 @group(0) @binding(5) var<uniform> sky_frame: SkyFrame;
 @group(0) @binding(6) var<uniform> sky_table: array<vec4<f32>, SKY_TABLE_VEC4S>;
+// The sky's radiance by direction (`sky::SKY_RADIANCE`, its stand-in without
+// a sky): what glass reflects, and what it shows where its refraction leaves
+// the screen into the sky.
+@group(0) @binding(7) var sky_radiance: texture_3d<f32>;
+@group(0) @binding(8) var sky_radiance_sampler: sampler;
+// The opaque scene's depth (the frame's depth, attached read-only): how far
+// the scene behind a glass surface is.
+@group(0) @binding(9) var scene_depth: texture_depth_2d;
 
 @group(1) @binding(0) var<storage, read> lights:            array<GpuLight>;
 @group(1) @binding(1) var<storage, read> tile_light_lists:  array<u32>;
@@ -87,6 +113,8 @@ struct VertexOutput {
     @location(3) world_tangent: vec3<f32>,
     @location(4) @interpolate(flat) bitangent_sign: f32,
     @location(5) @interpolate(flat) material_id: u32,
+    // The instance's mean scale: a material's thickness is in the mesh's units.
+    @location(6) @interpolate(flat) world_scale: f32,
 }
 
 fn decode_snorm8x4(packed: u32) -> vec3<f32> {
@@ -118,56 +146,233 @@ fn vs_main(vertex: Vertex, @location(15) slot: u32, @builtin(vertex_index) verte
     out.tex_coords     = vertex.tex_coords;
     out.bitangent_sign = unpack4x8snorm(vertex.tangent).w;
     out.material_id    = inst.material_id;
+    out.world_scale    = (length(inst.transform[0].xyz) + length(inst.transform[1].xyz)
+        + length(inst.transform[2].xyz)) / 3.0;
     return out;
 }
 
-// HELIO_TRANSPARENT_REACTIVITY: location 2 carries alpha coverage for TAA.
+// HELIO_TRANSPARENT_REACTIVITY: location 3 carries alpha coverage for TAA.
 struct TransparentOutput {
     @location(0) accumulation: vec4<f32>,
-    @location(1) revealage: f32,
-    @location(2) reactivity: vec4<f32>,
+    @location(1) transmittance: vec4<f32>,
+    @location(2) refraction: vec4<f32>,
+    @location(3) reactivity: vec4<f32>,
 }
+
+// The weight of a layer at view distance `z` metres in the weighted average:
+// nearer layers count more (McGuire and Bavoil 2013's distance weight, on the
+// view distance, not on reversed depth), bounded so a half float keeps
+// `radiance * weight`.
+fn transparent_weight(z: f32) -> f32 {
+    let s = z / 12.0;
+    return clamp(1.0 / (1.0e-2 + s * s * s), 1.0e-2, 30.0);
+}
+
+// Where the scene behind a refracting surface shows, as a screen position, or
+// where the scene leaves the screen into the sky.
+struct Behind {
+    // The opaque scene's screen position the refracted ray meets (0..1).
+    uv:      vec2<f32>,
+    // Its distance from the surface along the ray (metres), for the blur.
+    reach:   f32,
+    // Its view distance (metres), for the blur's size on screen.
+    depth:   f32,
+    // 1: the ray leaves into the sky beyond the screen: shade it with the sky
+    // along `dir` here instead.
+    sky:     f32,
+    dir:     vec3<f32>,
+}
+
+fn transparent_depth_at(uv: vec2<f32>) -> f32 {
+    let dims = vec2<f32>(textureDimensions(scene_depth));
+    let texel = clamp(vec2<i32>(uv * dims), vec2<i32>(0), vec2<i32>(dims) - vec2<i32>(1));
+    return textureLoad(scene_depth, texel, 0);
+}
+
+// The screen position of world point `p` (`w` 0: a direction at infinity),
+// and whether it is in front of the eye.
+fn transparent_project(p: vec4<f32>) -> vec3<f32> {
+    let clip = cameras[0].view_proj * p;
+    if clip.w <= 1.0e-6 { return vec3<f32>(0.0, 0.0, 0.0); }
+    return vec3<f32>(helio_ndc_to_uv(clip.xy / clip.w), 1.0);
+}
+
+// The ray leaving a refracting surface at `exit` along `dir`, seen in the
+// opaque scene: the scene behind the surface's own pixel `uv` is `reach`
+// metres from the surface (its depth sample), so the ray meets the scene
+// about that far along `dir`. A ray that leaves the screen or lands on
+// something in front of the surface takes the screen's edge, or the sky
+// where the edge is sky.
+fn transparent_behind(uv: vec2<f32>, surface_depth: f32, exit: vec3<f32>, dir: vec3<f32>) -> Behind {
+    var out: Behind;
+    out.dir = dir;
+    out.sky = 0.0;
+    let eye = cameras[0].position_near.xyz;
+    let behind_depth = transparent_depth_at(uv);
+    var goal: vec4<f32>;
+    if helio_is_sky(behind_depth) {
+        // Nothing behind: the ray goes to the sky; its screen position is its
+        // direction's.
+        goal = vec4<f32>(dir, 0.0);
+        out.reach = 1.0e6;
+    } else {
+        let behind = helio_world_from_depth(cameras[0].view_proj_inv, uv, behind_depth);
+        let surface = helio_world_from_depth(cameras[0].view_proj_inv, uv, surface_depth);
+        out.reach = max(length(behind - surface), 0.0);
+        goal = vec4<f32>(exit + dir * out.reach, 1.0);
+    }
+    let projected = transparent_project(goal);
+    var hit = projected.xy;
+    let on_screen = projected.z > 0.5 && all(hit >= vec2<f32>(0.0)) && all(hit <= vec2<f32>(1.0));
+    if !on_screen {
+        if projected.z < 0.5 {
+            hit = uv;
+        }
+        hit = clamp(hit, vec2<f32>(0.0), vec2<f32>(1.0));
+        out.sky = select(0.0, 1.0, helio_is_sky(transparent_depth_at(hit)));
+    } else if helio_depth_is_nearer(transparent_depth_at(hit), surface_depth) {
+        // Something in front of the surface is there: show what is straight
+        // behind instead of the occluder.
+        hit = uv;
+    }
+    out.uv = hit;
+    let seen = transparent_depth_at(hit);
+    out.depth = select(helio_view_depth(cameras[0].proj, seen), 1.0e6, helio_is_sky(seen));
+    return out;
+}
+
 @fragment
 fn fs_main(input: VertexOutput) -> TransparentOutput {
-    // RADIANT_OVERRIDE_TRANSPARENT
-    // RADIANT_OVERRIDE_END
-
     let material = material_at(input.material_id);
     let material_tex = material_texture_data(material, input.material_id);
-    let V = normalize(cameras[0].position_near.xyz - input.world_position);
+    let eye = cameras[0].position_near.xyz;
+    let V = normalize(eye - input.world_position);
     let material_input = MaterialInput(
         input.clip_position, input.world_position, input.world_normal,
         input.world_tangent, input.bitangent_sign, input.tex_coords,
-        cameras[0].position_near.xyz, globals.frame,
+        eye, globals.frame,
     );
-    let pbr = default_pbr_surface(material, material_tex, material_input);
-    let N = select(-pbr.normal, pbr.normal, dot(pbr.normal, V) >= 0.0);
-    var surface = radiant_eval_transparent(
-        material, material_tex, material_input,
-        surface_ambient(input.world_position - cameras[0].position_near.xyz, N,
-            globals.ambient_color.rgb * globals.ambient_intensity, true),
-    );
+    // The material's own surface, its graph run (colour, opacity, normal,
+    // roughness, emission per pixel).
+    let s = radiant_eval_surface(material, material_tex, material_input);
 
-    let Lo = light_forward(
-        input.clip_position.xy, globals.num_tiles_x, input.world_position,
-        N, V, pbr.specular_f0, pbr.albedo.rgb,
-        pbr.roughness, pbr.metallic,
-    );
-
-    surface = vec4<f32>(surface.rgb + Lo, clamp(surface.a * pbr.alpha, 0.0, 1.0));
-    // HELIO_VIEW_SURFACE_EFFECT
-    let alpha = clamp(surface.a, 0.0, 1.0);
+    var alpha = clamp(s.alpha, 0.0, 1.0);
+    // A cut-out (masked) surface is there or not: what the mask keeps is
+    // whole, the rest is cut.
+    if (material.flags & MATERIAL_FLAG_ALPHA_TEST) != 0u || material_tex.params.z > 0.0 {
+        let cutoff = select(MATERIAL_DEFAULT_ALPHA_CUTOFF, material_tex.params.z, material_tex.params.z > 0.0);
+        if alpha < cutoff { discard; }
+        alpha = 1.0;
+    }
     if alpha <= 0.001 { discard; }
-    let depth = clamp(input.clip_position.z, 0.0, 1.0);
-    let weight = clamp(
-        (alpha * 8.0 + 0.01) * pow(max(0.01, 1.0 - depth * 0.9), 3.0),
-        0.01,
-        8.0,
+
+    // The side seen: a two-sided surface seen from behind is lit and refracts
+    // as its back (the pipeline culls the back of a one-sided one).
+    let facing = select(-1.0, 1.0, dot(input.world_normal, V) >= 0.0);
+    let Ng = normalize(input.world_normal) * facing;
+    var N = normalize(s.normal) * facing;
+    // A normal map may turn the shading normal away from the eye.
+    N = normalize(N + Ng * max(0.0, 1.0e-3 - dot(N, V)));
+    let NoV = clamp(dot(N, V), 1.0e-4, 1.0);
+
+    let glass = material_glass(material);
+    let metallic = clamp(s.metallic, 0.0, 1.0);
+    // What passes by refraction (none through metal).
+    let transmits = glass.weight * (1.0 - metallic);
+    // Glass reflects by its index; a plain surface by its material's F0.
+    let f0_ior = pow((glass.ior - 1.0) / (glass.ior + 1.0), 2.0);
+    let f0 = select(s.specular_f0, mix(vec3<f32>(f0_ior), s.albedo.rgb, metallic), transmits > 0.0);
+    let roughness = clamp(s.roughness, 0.045, 1.0);
+
+    // ── What the surface reflects and emits ─────────────────────────────────
+    let Lo = light_forward_split(
+        input.clip_position.xy, globals.num_tiles_x, input.world_position,
+        N, V, f0, s.albedo.rgb, roughness, metallic,
     );
+    let from_camera = input.world_position - eye;
+    let ambient = surface_ambient(from_camera, N,
+        globals.ambient_color.rgb * globals.ambient_intensity, true) * s.ao;
+    // The specular lobe's reflectance (energy kept by multiple scattering)
+    // and the environment along the mirror direction: the sky's radiance, or
+    // the ambient hemisphere without a sky.
+    let lobe = bsdf_environment_lobe(NoV, roughness, f0);
+    let R = reflect(-V, N);
+    var environment = surface_ambient(from_camera, R,
+        globals.ambient_color.rgb * globals.ambient_intensity, true);
+    if sky_frame.planet.w > 0.5 {
+        environment = sky_radiance_eval(from_camera * 0.001, R);
+    }
+    // The body: diffuse reflection of what does not pass through.
+    let body = (1.0 - transmits) * (Lo.diffuse + s.albedo.rgb * (1.0 - metallic) * ambient);
+    var radiance = body + Lo.specular + lobe * environment * s.ao + s.emissive;
+
+    // ── What the surface lets through ───────────────────────────────────────
+    // The share of the light behind that is not reflected, tinted by the
+    // colour (the base colour tints glass, glTF's transmission) and by the
+    // volume crossed (Beer-Lambert).
+    var through = vec3<f32>(0.0);
+    var refraction = vec4<f32>(0.0);
+    if transmits > 0.0 {
+        let thickness = glass.thickness * input.world_scale;
+        let surface_uv = input.clip_position.xy / vec2<f32>(textureDimensions(scene_depth));
+        // Into the volume, and out again where a convex body of this
+        // thickness would let it out (a sphere's chord, the exit normal the
+        // entry normal mirrored about the ray); a thin wall's two faces
+        // cancel: straight through.
+        var dir = -V;
+        var exit = input.world_position;
+        var path = 0.0;
+        if thickness > 0.0 {
+            let inside = refract(-V, N, 1.0 / glass.ior);
+            path = thickness * max(dot(-N, inside), 0.0);
+            exit = input.world_position + inside * path;
+            let n_exit = normalize(N - 2.0 * dot(N, inside) * inside);
+            let out_dir = refract(inside, -n_exit, glass.ior);
+            dir = select(reflect(inside, -n_exit), out_dir, dot(out_dir, out_dir) > 0.5);
+        }
+        let tint = s.albedo.rgb * exp(-glass.absorption * path);
+        through = transmits * (vec3<f32>(1.0) - lobe) * clamp(tint, vec3<f32>(0.0), vec3<f32>(1.0));
+
+        if globals.refraction != 0u {
+            let behind = transparent_behind(surface_uv, input.clip_position.z, exit, dir);
+            // A rough surface blurs what it lets through: its lobe's width
+            // (about alpha times the index's bending, twice for a wall's two
+            // faces) over the distance to what is behind, in pixels where
+            // that is seen.
+            let a = roughness * roughness;
+            let spread = a * 2.0 * (1.0 - 1.0 / glass.ior);
+            let pixel_angle = 2.0 / (cameras[0].proj[1][1] * globals.screen_height);
+            let pixels = spread * behind.reach / max(behind.depth * pixel_angle, 1.0e-6);
+            let level = clamp(log2(max(pixels, 1.0)), 0.0, globals.blur_levels);
+            if behind.sky > 0.5 && sky_frame.planet.w > 0.5 {
+                // Through the glass to the sky beyond the screen: resolved here.
+                radiance += through * sky_radiance_eval(from_camera * 0.001, behind.dir);
+                through = vec3<f32>(0.0);
+            } else {
+                refraction = vec4<f32>(behind.uv - surface_uv, level, 1.0);
+            }
+        }
+    }
+
+    // What the scene behind keeps: what is not covered, and what the covered
+    // part lets through.
+    let transmittance = vec3<f32>(1.0 - alpha) + alpha * through;
+    // The layer's radiance, premultiplied by its coverage. Seen through a
+    // medium it is dimmed by it, and it adds the light the medium scatters in
+    // front of it in the share the scene behind (which already holds that
+    // light) no longer shows.
+    var layer_radiance = radiance * alpha;
+    let in_scatter_share = vec3<f32>(1.0) - transmittance;
+    // HELIO_VIEW_SURFACE_EFFECT
+    // The layer's share in the average: how much of what is behind it hides.
+    let coverage = max(1.0 - (transmittance.r + transmittance.g + transmittance.b) / 3.0, 1.0 / 64.0);
+    let w = transparent_weight(length(from_camera));
+    let k = w * alpha * transmits * refraction.w;
     return TransparentOutput(
-        vec4<f32>(surface.rgb * alpha * weight, alpha * weight),
-        alpha,
-        vec4<f32>(alpha),
+        vec4<f32>(layer_radiance * w, coverage * w),
+        vec4<f32>(vec3<f32>(1.0) - transmittance, coverage),
+        vec4<f32>(refraction.xy * k, refraction.z * k, k),
+        vec4<f32>(coverage),
     );
 }
 
@@ -185,12 +390,7 @@ fn fs_feedback(input: VertexOutput) {
         input.world_tangent, input.bitangent_sign, input.tex_coords,
         cameras[0].position_near.xyz, globals.frame,
     );
-    // The template's own reads, and the default surface the shading entry also
-    // evaluates (its alpha is the coverage both read).
-    let surface = radiant_eval_transparent(
-        material, material_tex, material_input,
-        globals.ambient_color.rgb * globals.ambient_intensity,
-    );
-    let pbr = default_pbr_surface(material, material_tex, material_input);
-    if clamp(surface.a * pbr.alpha, 0.0, 1.0) <= 0.001 { discard; }
+    // The surface's own reads (its graph's), the same the shading entry makes.
+    let surface = radiant_eval_surface(material, material_tex, material_input);
+    if surface.alpha <= 0.001 { discard; }
 }

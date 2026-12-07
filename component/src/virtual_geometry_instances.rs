@@ -102,6 +102,10 @@ pub const CLASSIC_SUPPRESSED_KEY: BufferKey = helio_mesh_api::CLASSIC_SUPPRESSED
 /// Asset readiness rows published by `helio-vg-stream`. See the module doc.
 pub const VG_ASSET_READY_KEY: BufferKey = BufferKey::of("vg_asset_ready");
 
+/// Resident impostor atlases (`crate::impostor_host::ImpostorReadyRow`).
+pub const IMPOSTOR_READY_KEY: BufferKey = BufferKey::of("impostor_ready");
+
+pub const IMPOSTOR_READY_ROW_BYTES: u64 = 32;
 pub const VG_INSTANCE_ROW_BYTES: u64 = 16;
 pub const VG_INSTANCE_COUNT_ROW_BYTES: u64 = 16;
 pub const LOD_SUPPRESSED_ROW_BYTES: u64 = 4;
@@ -138,6 +142,9 @@ pub struct VgInstanceKeys {
     /// Static-mesh instances' asset identities (`static_mesh_draw_vg_asset`:
     /// the content id of each one's full geometry, four `u32` words).
     pub vg_assets: BufferKey,
+    /// Static-mesh instances' impostor keys (`static_mesh_draw_impostor`,
+    /// four `u32` words).
+    pub impostor_keys: BufferKey,
 }
 
 impl VgInstanceKeys {
@@ -151,6 +158,7 @@ impl VgInstanceKeys {
             overrides: BufferKey::of("vg_instance_overrides"),
             section_handles: BufferKey::of("static_mesh_draw_sections::handles"),
             vg_assets: BufferKey::of(crate::components::MESH_VG_ASSET_BUFFER),
+            impostor_keys: BufferKey::of(crate::components::MESH_IMPOSTOR_BUFFER),
         }
     }
 }
@@ -183,10 +191,11 @@ impl VgInstanceControl {
 /// then the derivation.
 pub fn shader_source() -> String {
     helio_scene_join::join_source(&format!(
-        "{}\n{}\n{}\n{}",
+        "{}\n{}\n{}\n{}\n{}",
         helio_vg_format::WGSL,
         helio_mesh_api::OBJECT_ROW_SNIPPET.source,
         helio_mesh_api::DRAW_ROWS_SNIPPET.source,
+        helio_mesh_api::REPRESENTATION_ROWS_SNIPPET.source,
         include_str!("virtual_geometry_instances.wgsl")
     ))
 }
@@ -268,6 +277,7 @@ pub struct VirtualGeometryInstances {
     scatter: wgpu::ComputePipeline,
     classify: wgpu::ComputePipeline,
     compact: wgpu::ComputePipeline,
+    impostors: wgpu::ComputePipeline,
     uniforms: wgpu::Buffer,
     /// Bound in place of an input that is not registered (yet).
     empty: wgpu::Buffer,
@@ -305,6 +315,7 @@ impl VirtualGeometryInstances {
             scatter: pipeline("cs_scatter_overrides"),
             classify: pipeline("cs_classify"),
             compact: pipeline("cs_compact"),
+            impostors: pipeline("cs_impostors"),
             uniforms: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("VG Instances Uniforms"),
                 size: std::mem::size_of::<Uniforms>() as u64,
@@ -431,6 +442,8 @@ impl SceneDerivation for VirtualGeometryInstances {
         let vg_assets = self.input(inputs, keys.vg_assets, VG_ASSET_ROW_BYTES);
         let objects = self.input(inputs, OBJECTS_KEY, OBJECT_ROW_BYTES);
         let asset_ready = self.input(inputs, VG_ASSET_READY_KEY, VG_ASSET_READY_ROW_BYTES);
+        let impostor_keys = self.input(inputs, keys.impostor_keys, VG_ASSET_ROW_BYTES);
+        let impostor_ready = self.input(inputs, IMPOSTOR_READY_KEY, IMPOSTOR_READY_ROW_BYTES);
         let enabled = self.control.enabled();
 
         let instance_rows = section_handles.map_or(0, |h| rows_of(h, HANDLE_ROW_BYTES));
@@ -468,6 +481,8 @@ impl SceneDerivation for VirtualGeometryInstances {
                 vg_assets,
                 objects_input,
                 asset_ready,
+                impostor_keys,
+                impostor_ready,
             ],
             &[
                 objects_layout[0],
@@ -581,6 +596,27 @@ impl SceneDerivation for VirtualGeometryInstances {
                     &classify,
                     instance_rows.div_ceil(WORKGROUP).max(1),
                 );
+                if let (Some(keys), Some(ready)) = (impostor_keys, impostor_ready) {
+                    let impostors = bind(
+                        device,
+                        &self.impostors,
+                        &[
+                            entry(0, &self.uniforms),
+                            entry(5, &section_handles.buffer),
+                            entry(7, &objects.buffer),
+                            entry(10, &self.candidates.buffer),
+                            entry(14, &self.classic.buffer),
+                            entry(15, &keys.buffer),
+                            entry(16, &ready.buffer),
+                        ],
+                    );
+                    run(
+                        "Impostor Instances",
+                        &self.impostors,
+                        &impostors,
+                        instance_rows.div_ceil(WORKGROUP).max(1),
+                    );
+                }
                 run("VG Compact Instances", &self.compact, &compact, 1);
             }
             self.instances.content_generation += 1;

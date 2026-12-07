@@ -226,6 +226,8 @@ fn the_draw_rows_match_the_rust() {
             "INSTANCE_FLAG_VIRTUAL_GEOMETRY",
             INSTANCE_FLAG_VIRTUAL_GEOMETRY,
         ),
+        ("INSTANCE_FLAG_IMPOSTOR_READY", INSTANCE_FLAG_IMPOSTOR_READY),
+        ("INSTANCE_FLAG_IMPOSTOR", INSTANCE_FLAG_IMPOSTOR),
         (
             "INSTANCE_FLAG_CLASSIC_SUPPRESSED",
             INSTANCE_FLAG_CLASSIC_SUPPRESSED,
@@ -270,25 +272,4 @@ fn spaces_take_mask_groups() {
     .in_space(200);
     assert_eq!(row.space(), 200);
     assert_eq!(row.flags & 0xff, RAY_INSTANCE_MASKED);
-}
-
-/// Program 0 is always the table-driven evaluation, and an index, once
-/// given, stays its program's.
-#[test]
-fn ray_programs_keep_the_table_first_and_their_indices() {
-    let mut programs = RayPrograms::default();
-    assert_eq!(programs.programs(), &[RayProgram::TABLE]);
-    assert_eq!(programs.index(RayProgram::TABLE), 0);
-    let graph = RayProgram {
-        template: 0,
-        graph_hash: 0xabcd,
-    };
-    let foliage = RayProgram {
-        template: 5,
-        graph_hash: 0,
-    };
-    assert_eq!(programs.index(graph), 1);
-    assert_eq!(programs.index(foliage), 2);
-    assert_eq!(programs.index(graph), 1);
-    assert_eq!(programs.programs().len(), 3);
 }

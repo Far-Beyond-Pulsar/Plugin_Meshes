@@ -149,18 +149,9 @@ impl ApplicationHandler for App {
             glass_class
         );
 
-        // Register transparent version at the gbuffer glass class ID so the
-        // transparent pass finds the glass shader instead of falling back to default.
-        let glass_transparent_wgsl = helio_mats::templates::GLASS_TRANSPARENT;
-        templates.transparent.write().unwrap().register_str_at(
-            glass_class,
-            "glass_transparent",
-            glass_transparent_wgsl.to_string(),
-        );
-        log::info!(
-            "[RADIANT] Glass (transparent) template registered as class {}",
-            glass_class
-        );
+        // The transparent drawer shades with the same registry: a blended
+        // material of this class is lit forward with the glass template's
+        // surface, and its row's glass (`MaterialGlass`) refracts the scene.
 
         // ── Register water template ─────────────────────────────────────────
 
@@ -173,19 +164,6 @@ impl ApplicationHandler for App {
         log::info!(
             "[RADIANT] Water (gbuffer) template registered as class {}",
             water_class
-        );
-
-        // Also register a transparent water template so the transparent pass
-        // renders it with real alpha blending instead of the fixed overlay.
-        let water_transparent_wgsl = helio_mats::templates::WATER_TRANSPARENT;
-        let water_transparent_class = templates
-            .transparent
-            .write()
-            .unwrap()
-            .register_str("water_transparent", water_transparent_wgsl.to_string());
-        log::info!(
-            "[RADIANT] Water (transparent) template registered as class {}",
-            water_transparent_class
         );
 
         // Tier-2 templates (clear_coat, subsurface, anisotropic, skin) are
@@ -302,8 +280,10 @@ impl ApplicationHandler for App {
 
         // ── Glass material ────────────────────────────────────────────────────
 
-        let glass_component: MaterialComponent = GpuMaterial {
-            base_color: [0.85, 0.90, 0.95, 0.70], // slightly blue-tinted glass
+        // Clear glass: blended, transmitting 90% by refraction through a
+        // sphere's diameter (2 m) of glass of index 1.5, tinted by its colour.
+        let glass_row = GpuMaterial {
+            base_color: [0.85, 0.90, 0.95, 1.0], // slightly blue-tinted glass
             emissive: [0.0; 4],
             roughness_metallic: [0.015, 0.0, 1.5, 0.0],
             tex_base_color: GpuMaterial::NO_TEXTURE,
@@ -312,10 +292,18 @@ impl ApplicationHandler for App {
             tex_emissive: GpuMaterial::NO_TEXTURE,
             tex_occlusion: GpuMaterial::NO_TEXTURE,
             workflow: 0,
-            flags: helio_mats::FLAG_TRANSPARENT_ONLY,
+            flags: helio_mats::FLAG_ALPHA_BLEND | helio_mats::FLAG_TRANSPARENT_ONLY,
             material_class: glass_class,
             class_params: [0.0; 4],
-        }
+        };
+        let glass_component: MaterialComponent = GpuMaterial::from(
+            helio_mats::MaterialRow::from(glass_row).with_glass(helio_mats::MaterialGlass {
+                weight: 0.9,
+                ior: 1.5,
+                thickness: 2.0,
+                absorption: [0.0; 3],
+            }),
+        )
         .into();
         let glass_mat = spawn_material(&mut scene_db.world, glass_component);
 

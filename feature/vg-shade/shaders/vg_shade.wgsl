@@ -80,6 +80,24 @@ const FLAG_CONTENT_REMAPS: u32 = 32u;
 
 override BIN: u32 = 0u;
 
+// Whether the triangle's winding is reversed on screen for the same reasons the
+// raster reverses it (`vg_is_mirrored`, vg_bindings.wgsl): a negative-determinant
+// object transform, xor a mirrored view (a planar reflection).
+fn vgs_transform_mirrored(m: mat4x4<f32>, view_flags: u32) -> bool {
+    let view_mirrored = (view_flags & HELIO_VIEW_MIRRORED) != 0u;
+    return (dot(cross(m[0].xyz, m[1].xyz), m[2].xyz) < 0.0) != view_mirrored;
+}
+
+// The rasterizer's `front_facing` for the triangle with clip vertices c0..c2:
+// counter-clockwise on screen (the raster's front, `vg_tri_setup`), the
+// vertices swapped back for a mirrored winding. The sign of the determinant of
+// the homogeneous (x, y, w) rows is the signed area before the perspective
+// divide, so it holds for a triangle crossing the near plane too.
+fn vgs_front_facing(c0: vec4<f32>, c1: vec4<f32>, c2: vec4<f32>, mirrored: bool) -> bool {
+    let det = dot(vec3<f32>(c0.x, c0.y, c0.w), cross(vec3<f32>(c1.x, c1.y, c1.w), vec3<f32>(c2.x, c2.y, c2.w)));
+    return (det > 0.0) != mirrored;
+}
+
 @compute @workgroup_size(64)
 fn vg_shade(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
     let bin = bins[BIN];
@@ -178,6 +196,16 @@ fn vg_shade(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
 
     let material = material_at(input.material_id);
     let material_tex = material_texture_data(material, input.material_id);
+    // The classic fragment's `mesh_face`: a back face of a two-sided material
+    // turns its normal (and the tangent frame's handedness) toward the viewer,
+    // with the gradients of the normal.
+    if (material.flags & MATERIAL_FLAG_DOUBLE_SIDED) != 0u
+        && !vgs_front_facing(c0, c1, c2, vgs_transform_mirrored(transform, cam.view_info.y)) {
+        input.world_normal = -input.world_normal;
+        input.bitangent_sign = -input.bitangent_sign;
+        material_dn_dx = -material_dn_dx;
+        material_dn_dy = -material_dn_dy;
+    }
     var material_input = MaterialInput(
         input.clip_position, input.world_position, input.world_normal,
         input.world_tangent, input.bitangent_sign, input.tex_coords,
@@ -198,6 +226,9 @@ fn vg_shade(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
             content_to_drawn = transpose(turn);
         }
     }
+    // The instance's key for a graph's per-instance variation (the scene row,
+    // plus one: 0 is no instance).
+    material_instance_key = inst.object_row + 1u;
     var surface = radiant_eval_surface(material, material_tex, material_input);
     // The material shades in its content's space; the G-buffer holds the
     // drawn space's normal.

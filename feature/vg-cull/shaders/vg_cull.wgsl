@@ -51,7 +51,9 @@ struct CullParams {
     tiles_x: u32,
     tiles_y: u32,
     tile_base: u32,
-    pad0: u32,
+    // `ImpostorSwitch::pixels` of the view; 0 where no impostor drawer
+    // follows.
+    impostor_switch: f32,
     pad1: u32,
     pad2: u32,
 }
@@ -898,7 +900,14 @@ fn try_cluster(inst: u32, cs: u32, ic: InstCtx) {
         let gref = vg_group_refs[vg_group_ref_base(ic.asset) + c.group_id];
         let child_page = vg_global_page(ic.asset, gref);
         kids_resident = vg_page_resident(child_page);
-        let tau_s = ic.tau * tile_scale(cw, rw);
+        // The valve scale is >= 1 and only raises the threshold, so below the
+        // unscaled hold threshold neither the refine decision nor the prefetch
+        // test can depend on it: the footprint is not computed there.
+        var scale_s = 1.0;
+        if s_px > ic.tau * VGC_TAU_HOLD || s_px * params.prefetch_k > ic.tau {
+            scale_s = tile_scale(cw, rw);
+        }
+        let tau_s = ic.tau * scale_s;
         self_refined = group_refines(inst, c.sphere, c.self_error, s_px, tau_s);
         // Streaming demand: urgent while the children are wanted now, a
         // prefetch while the error is within `prefetch_k` of the threshold
@@ -908,7 +917,11 @@ fn try_cluster(inst: u32, cs: u32, ic: InstCtx) {
             vg_demand_page(child_page, self_refined);
         }
     }
-    let parent_refined = group_refines(inst, c.parent_sphere, c.parent_error, p_px, ic.tau * tile_scale(pw, prw));
+    var scale_p = 1.0;
+    if p_px > ic.tau * VGC_TAU_HOLD {
+        scale_p = tile_scale(pw, prw);
+    }
+    let parent_refined = group_refines(inst, c.parent_sphere, c.parent_error, p_px, ic.tau * scale_p);
     let draw = parent_refined && (!self_refined || !kids_resident);
     if !draw { return; }
 
@@ -943,7 +956,10 @@ fn try_cluster(inst: u32, cs: u32, ic: InstCtx) {
     var bin = choose_bin(triangles, ic, cw, rw, job_key(job));
     if (params.flags & VGC_FLAG_MASKED) != 0u {
         let mflags = section_material_flags(inst, c.counts_material >> 16u);
-        if (mflags & MATERIAL_FLAG_ALPHA_TEST) != 0u { bin = masked_bin(bin); }
+        // A two-sided surface is also drawn from behind (the opaque pipelines
+        // cull back faces), so it takes the masked raster, which keeps them
+        // and cuts the material's own empty pixels as the classic one does.
+        if (mflags & (MATERIAL_FLAG_ALPHA_TEST | MATERIAL_FLAG_DOUBLE_SIDED)) != 0u { bin = masked_bin(bin); }
     }
     emit_cluster(inst, cs, bin, triangles, cw, rw);
 }
@@ -1060,6 +1076,17 @@ fn try_root_shortcut(inst: u32, hdr: VgAssetHeader) -> bool {
     return true;
 }
 
+// Whether a ready impostor draws instance `inst` in this view instead (the
+// impostor cull asks the same function of the same bounds).
+fn impostor_draws(inst: VgInstance) -> bool {
+    if (inst.flags & VG_INST_IMPOSTOR) == 0u {
+        return false;
+    }
+    let b = objects[inst.object_row].bounds;
+    return mesh_impostor_takes(cameras[0], vec3<f32>(b[0], b[1], b[2]), b[3],
+        f32(params.screen_height), params.impostor_switch);
+}
+
 fn job_instance(job: vec2<u32>) {
     if job.x >= params.instance_count { return; }
     let inst = vg_instances[job.x];
@@ -1072,6 +1099,7 @@ fn job_instance(job: vec2<u32>) {
     // Not VG-active until the root pages are resident: draw nothing (the
     // derivation keeps such instances on the classic path).
     if !vg_asset_ready(inst.asset_slot) { return; }
+    if impostor_draws(inst) { return; }
     let hdr = vg_asset_headers[inst.asset_slot];
     if hdr.node_count == 0u { return; }
     if try_root_shortcut(job.x, hdr) { return; }
@@ -1098,7 +1126,10 @@ fn job_asset_item(job: vec2<u32>) {
     // smallest threshold a group below may be held at (hysteresis).
     let mpe = vg_nodes[parent].max_parent_error[slot];
     let mpe_px = proj_err(mpe * ic.err_scale * ic.scale, cw, rw);
-    if mpe_px <= ic.tau * VGC_TAU_HOLD * tile_scale_min(cw, rw) {
+    // `tile_scale_min` is >= 1: at the unscaled threshold the node is pruned
+    // whatever the valve says, so the footprint is only read above it.
+    let hold_px = ic.tau * VGC_TAU_HOLD;
+    if mpe_px <= hold_px || mpe_px <= hold_px * tile_scale_min(cw, rw) {
         stat_add(VGC_STAT_CULLED_SSE);
         return;
     }

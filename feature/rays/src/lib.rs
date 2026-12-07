@@ -40,7 +40,7 @@
 //! the hits of one material program ([`surfaces`]).
 //!
 //! How others do it: DXR and Vulkan ray-tracing pipelines run a closest-hit
-//! shader per hit group (Unreal's ray-tracing materials, RTXPT), which sees
+//! shader per hit group (another engine's ray-tracing materials, RTXPT), which sees
 //! the instance's transform and writes a payload; wavefront tracers split
 //! intersection from shading through a hit buffer and keep the instance
 //! table on the GPU (Laine et al. 2013), as this tracer does.
@@ -55,7 +55,7 @@ mod settings;
 pub mod surfaces;
 pub use feature::MeshRays;
 pub use settings::{RayTracingSettings, RAY_TRACING};
-pub use surfaces::{HitPrograms, MeshHitSurfacePass, MeshHitSurfaces, MAX_HIT_PROGRAMS};
+pub use surfaces::{HitPrograms, MeshHitSurfacePass, MeshHitSurfaces};
 
 use std::sync::Arc;
 

@@ -64,7 +64,7 @@
 //!   restricted to a space sees that space's instances alone. A space slot
 //!   assigned or taken (`SpaceSlot`'s journal) re-evaluates the meshes below.
 //! - **Culled by distance and angle** (`RAY_TRACING`'s `culling_radius` and
-//!   `culling_angle`, Unreal's ray-tracing culling): an instance past the
+//!   `culling_angle`, another engine's ray-tracing culling): an instance past the
 //!   radius whose bounding sphere spans less than the angle from the eye
 //!   leaves the TLAS (with a tenth of slack, so one at a threshold does not
 //!   flicker). The eye's moves re-test the traced instances only after it
@@ -81,7 +81,7 @@
 //! a hit is shaded by its material in full (the meshes' tracer's surface
 //! passes), graphs included.
 //!
-//! How others do it: Unreal's ray-tracing scene keeps one instance per
+//! How others do it: another engine's ray-tracing scene keeps one instance per
 //! primitive with a BLAS per mesh LOD whose segments are its sections (hit
 //! groups per segment), updated from primitive changes, BLAS builds
 //! budgeted and compacted, and virtualized meshes traced through fallback
@@ -93,9 +93,10 @@ use std::sync::Arc;
 use glam::{DMat4, DVec3};
 use helio_core::{BlasGeometry, BlasManager, BlasSegment, TlasInstanceInput, TlasManager};
 use helio_mats::instance::{MaterialInstanceComponent, row_of};
+use helio_mats::{MaterialProgram, MaterialPrograms};
 use helio_mesh_api::{
     RAY_INSTANCE_EMITS, RAY_INSTANCE_MASKED, RAY_INSTANCE_SKINNED, RAY_INSTANCE_TWO_SIDED,
-    RAY_SPACE_GROUP, RAY_SPACE_SLOTS, RayInstance, RayProgram, RayPrograms, RayTransform,
+    RAY_SPACE_GROUP, RAY_SPACE_SLOTS, RayInstance, RayTransform,
 };
 use helio_pass_mesh_rays::RayTracingSettings;
 use pulsar_scene_model::attachments::ComponentOwner;
@@ -343,7 +344,7 @@ pub struct WorldRayScene {
     /// The programs rows name (`RAY_PROGRAMS`): every program a traced
     /// material was evaluated by since the scene began (an index, once
     /// given, stays that program's), published with the TLAS.
-    programs: Arc<RayPrograms>,
+    programs: Arc<MaterialPrograms>,
     /// Meshes to re-evaluate past last frame's budget.
     pending: HashSet<Entity>,
     /// The material rows' and keys' flush sequences the surfaces were last
@@ -397,7 +398,7 @@ impl WorldRayScene {
             cursors: None,
             changes: Vec::new(),
             surfaces: HashMap::new(),
-            programs: Arc::new(RayPrograms::default()),
+            programs: Arc::new(MaterialPrograms::default()),
             pending: HashSet::new(),
             materials_seen: (0, 0),
             tlas_ok: false,
@@ -552,7 +553,7 @@ impl WorldRayScene {
 
     /// The programs the rows name (`helio_mesh_api::RAY_PROGRAMS`), to
     /// publish with [`Self::scene_rays`].
-    pub fn programs(&self) -> Arc<RayPrograms> {
+    pub fn programs(&self) -> Arc<MaterialPrograms> {
         self.programs.clone()
     }
 
@@ -1628,7 +1629,7 @@ impl WorldRayScene {
             let masked = row.flags & helio_mats::FLAG_ALPHA_TEST != 0;
             let two_sided = row.flags & helio_mats::FLAG_DOUBLE_SIDED != 0;
             let emits = row.flags & helio_mats::FLAG_EMITS != 0;
-            let program = key.map_or(RayProgram::TABLE, |key| RayProgram {
+            let program = key.map_or(MaterialProgram::TABLE, |key| MaterialProgram {
                 template: key.material_class,
                 graph_hash: key.graph_hash,
             });

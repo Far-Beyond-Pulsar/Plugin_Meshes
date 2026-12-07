@@ -142,6 +142,8 @@ pub struct GBufferPass {
     /// Whether the graph requested baked lighting's lightmap UV as the
     /// G-buffer's surface payload (`LIGHTMAP_PAYLOAD` in gbuffer.wgsl).
     lightmap_payload: bool,
+    /// [`Self::with_impostor_switch`].
+    impostor_switch: helio_mesh_api::ImpostorSwitch,
     /// Zeroed sentinel storage for scenes without skeletal assets.
     fallback_skeletal_storage: wgpu::Buffer,
     /// What the material bind group holds without the materials plugin's
@@ -156,8 +158,11 @@ pub struct GBufferPass {
 pub const GBUFFER_PROGRAM: &str = include_str!("../shaders/gbuffer.wgsl");
 /// The snippets [`GBUFFER_PROGRAM`] composes with: the meshes' draw rows and
 /// skin cache, and the frame's G-buffer output.
-pub const GBUFFER_PROGRAM_SNIPPETS: [helio_core::shader::ShaderSnippet; 6] = [
+pub const GBUFFER_PROGRAM_SNIPPETS: [helio_core::shader::ShaderSnippet; 9] = [
+    helio_frame_api::gbuffer::MOTION_SNIPPET,
     helio_mesh_api::DRAW_ROWS_SNIPPET,
+    helio_mesh_api::REPRESENTATION_SNIPPET,
+    helio_mesh_api::REPRESENTATION_DEBUG_SNIPPET,
     helio_mesh_api::SKINNING_SNIPPET,
     helio_frame_api::rays::stream::SNIPPET,
     helio_frame_api::gbuffer::OUTPUT_SNIPPET,
@@ -186,6 +191,12 @@ impl GBufferPass {
     /// The feedback pass's layout (`helio_mats::FeedbackLayout`).
     pub fn with_feedback_layout(mut self, layout: helio_mats::FeedbackLayout) -> Self {
         self.feedback_layout = layout;
+        self
+    }
+
+    /// The graph's impostor switch, for the switch band debug view.
+    pub fn with_impostor_switch(mut self, switch: helio_mesh_api::ImpostorSwitch) -> Self {
+        self.impostor_switch = switch;
         self
     }
 
@@ -302,10 +313,10 @@ impl GBufferPass {
                         },
                         count: None,
                     },
-                    // binding 1: globals (uniform, FRAGMENT)
+                    // binding 1: globals (uniform, VERTEX | FRAGMENT)
                     wgpu::BindGroupLayoutEntry {
                         binding: 1,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
                         ty: wgpu::BindingType::Buffer {
                             ty: wgpu::BufferBindingType::Uniform,
                             has_dynamic_offset: false,
@@ -465,6 +476,7 @@ impl GBufferPass {
             debug_mode: 0,
             no_lightmap_regions,
             lightmap_payload: false,
+            impostor_switch: Default::default(),
             fallback_skeletal_storage,
             stand_in: None,
         }
@@ -1175,6 +1187,11 @@ impl RenderPass for GBufferPass {
         self.debug_mode = mode;
     }
 
+    /// The UV grid and raw texture views are albedo.
+    fn debug_view_unlit(&self, debug_mode: u32) -> bool {
+        matches!(debug_mode, 1 | 2)
+    }
+
     fn debug_views(&self) -> &'static [DebugViewDescriptor] {
         static WIREFRAME_VIEW: DebugViewDescriptor = DebugViewDescriptor {
             name: "Wireframe",
@@ -1336,6 +1353,8 @@ impl GBufferPass {
         let specular_aa = self.specular_aa.constants();
         let feedback_layout = self.feedback_layout;
         let clipped = self.view.clipped;
+        let switch_pixels = self.impostor_switch.pixels;
+        let dissolve_band = self.impostor_switch.dissolve_band;
         let front_face = helio_mesh_api::front_face(self.view.front_face(), key.feature_flags);
         let double_sided = key.feature_flags & helio_mats::FLAG_DOUBLE_SIDED != 0;
         let label = format!(
@@ -1362,6 +1381,7 @@ impl GBufferPass {
                     ),
                     specular_aa[0],
                     specular_aa[1],
+                    ("MESH_DISSOLVE_BAND", f64::from(dissolve_band)),
                 ];
                 if feedback {
                     // The pass's pixels are larger than the frame's.
@@ -1393,10 +1413,14 @@ impl GBufferPass {
                             module: &module,
                             entry_point: Some(vertex_entry),
                             compilation_options: wgpu::PipelineCompilationOptions {
-                                constants: &[(
-                                    "LIGHTMAP_PAYLOAD",
-                                    if lightmap_payload { 1.0 } else { 0.0 },
-                                )],
+                                constants: &[
+                                    (
+                                        "LIGHTMAP_PAYLOAD",
+                                        if lightmap_payload { 1.0 } else { 0.0 },
+                                    ),
+                                    ("MESH_SWITCH_PIXELS", f64::from(switch_pixels)),
+                                    ("MESH_DISSOLVE_BAND", f64::from(dissolve_band)),
+                                ],
                                 ..Default::default()
                             },
                             // The shared mesh pool's whole vertex.

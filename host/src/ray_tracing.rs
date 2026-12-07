@@ -23,7 +23,7 @@
 //!
 //! Given an eye ([`SceneDbRayTracing::set_view`]), objects are culled as the
 //! engine world's projection culls them (`helio_pass_mesh_rays::RAY_TRACING`:
-//! past the culling radius and smaller than the culling angle, Unreal's
+//! past the culling radius and smaller than the culling angle, another engine's
 //! ray-tracing culling); the eye's moves rescan only after it moved a
 //! twentieth of the radius. Without one, every object is traced. Each
 //! preparation adds the acceleration structures' stats to the renderer's
@@ -43,8 +43,9 @@ use helio_core::{
     BlasGeometry, BlasManager, BlasSegment, Movability, TlasInstanceInput, TlasManager,
 };
 use helio_mats::host_rows::MaterialComponent;
+use helio_mats::{MaterialProgram, MaterialPrograms};
 use helio_mesh_api::{
-    RayInstance, RayProgram, RayPrograms, RAY_INSTANCE_MASKED, RAY_INSTANCE_PROXY,
+    RayInstance, RAY_INSTANCE_MASKED, RAY_INSTANCE_PROXY,
     RAY_INSTANCE_TWO_SIDED,
 };
 use pulsar_scenedb::{
@@ -145,7 +146,7 @@ pub struct SceneDbRayTracing {
     /// Each instance's row (`RayInstance`), in TLAS order.
     instances_buffer: Option<wgpu::Buffer>,
     /// The programs the rows name (`RAY_PROGRAMS`), from the last build.
-    programs: Arc<RayPrograms>,
+    programs: Arc<MaterialPrograms>,
     /// Each TLAS instance's transform (`RAY_INSTANCE_TRANSFORMS`).
     transforms_buffer: Option<wgpu::Buffer>,
     instance_rows: Vec<RayInstance>,
@@ -222,7 +223,7 @@ impl SceneDbRayTracing {
             has_transmission: false,
             transmission_rows: Vec::new(),
             instances_buffer: None,
-            programs: Arc::new(RayPrograms::default()),
+            programs: Arc::new(MaterialPrograms::default()),
             transforms_buffer: None,
             instance_rows: Vec::new(),
             partial,
@@ -443,7 +444,7 @@ impl SceneDbRayTracing {
 
     /// The programs the rows name (`helio_mesh_api::RAY_PROGRAMS`), after a
     /// successful preparation.
-    pub fn programs(&self) -> Arc<RayPrograms> {
+    pub fn programs(&self) -> Arc<MaterialPrograms> {
         self.programs.clone()
     }
 
@@ -625,7 +626,7 @@ impl SceneDbRayTracing {
         let mut instances = Vec::new();
         let mut transmission_rows = Vec::<[f32; 4]>::new();
         let mut instance_rows = Vec::<RayInstance>::new();
-        let mut programs = RayPrograms::default();
+        let mut programs = MaterialPrograms::default();
         let mut has_transmission = false;
         for (object_entity, (object,)) in world.query::<(&StaticObjectComponent,)>() {
             if !self.projects(object) {
@@ -876,7 +877,7 @@ impl SceneDbRayTracing {
             transmission_rows.push([rgb[0], rgb[1], rgb[2], 0.0]);
             // The program its material is evaluated by at a hit: its class's
             // template and its graph, as the drawers key their pipelines.
-            let program = programs.index(RayProgram {
+            let program = programs.index(MaterialProgram {
                 template: object.material_class,
                 graph_hash: object.row().graph_hash(),
             });

@@ -7,6 +7,8 @@ const VGS_OBJ_MATERIAL_SLOT: u32 = 2u;
 const VGS_OBJ_TRANSFORM: u32 = 4u;
 const VGS_OBJ_PREV_TRANSFORM: u32 = 20u;
 const VGS_OBJ_NORMAL_MAT: u32 = 36u;
+// The bounding sphere: frame-space centre, radius.
+const VGS_OBJ_BOUNDS: u32 = 48u;
 const VGS_OBJ_FLAGS: u32 = 58u;
 const VGS_INVALID: u32 = 0xffffffffu;
 // Ids of the ray-traced backend start here (`helio_pass_vg_dense::DENSE_RT_VISIBLE_BASE`);

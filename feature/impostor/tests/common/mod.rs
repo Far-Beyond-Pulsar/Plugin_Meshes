@@ -1,0 +1,122 @@
+//! A bake without a graph: a device, the baker driven batch by batch, and
+//! material rows of the test's own.
+
+use std::sync::Arc;
+
+use helio_impostor_bake::{BakeOptions, Mesh, Texel};
+use helio_impostor_format::Impostor;
+use helio_mats::{MaterialRow, MaterialStandIn};
+use helio_pass_impostor::{BakeBatch, BakeJob, BakeSlot, Baker, ImpostorRuntime};
+use wgpu::util::DeviceExt;
+
+pub fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
+    let instance = wgpu::Instance::default();
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        ..Default::default()
+    }))
+    .ok()?;
+    let features =
+        helio::required_wgpu_features(adapter.features() - wgpu::Features::EXPERIMENTAL_RAY_QUERY);
+    pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        required_features: features,
+        required_limits: helio::required_wgpu_limits(adapter.limits()),
+        experimental_features: helio::required_experimental_features(features),
+        ..Default::default()
+    }))
+    .ok()
+}
+
+/// A material of the test: its colour, and whether it has a surface at all
+/// (an alpha-tested row with no alpha is a hole everywhere).
+#[derive(Clone, Copy)]
+pub struct Paint {
+    pub colour: [f32; 3],
+    pub hole: bool,
+}
+
+fn row(paint: Paint) -> MaterialRow {
+    let [r, g, b] = paint.colour;
+    let mut row = MaterialRow::new([r, g, b, 1.0], 0.7, 0.0, [0.0; 3], 0.0);
+    row.flags = helio_mats::FLAG_DOUBLE_SIDED;
+    if paint.hole {
+        row.base_color[3] = 0.0;
+        row.flags |= helio_mats::FLAG_ALPHA_TEST;
+    }
+    row
+}
+
+/// Bakes `mesh` with a material a slot, as the pass would.
+pub fn bake(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    mesh: &Mesh,
+    paints: &[Paint],
+    options: &BakeOptions,
+) -> Impostor {
+    let rows: Vec<MaterialRow> = paints.iter().map(|&p| row(p)).collect();
+    let rows = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("test materials"),
+        contents: bytemuck::cast_slice(&rows),
+        usage: wgpu::BufferUsages::STORAGE,
+    });
+    let textures = MaterialStandIn::new(device, queue);
+    let job = Arc::new(BakeJob::new(mesh, options).expect("a job"));
+    let slots: Arc<[BakeSlot]> = paints
+        .iter()
+        .enumerate()
+        .map(|(row, paint)| BakeSlot {
+            row: row as u32,
+            program: 0,
+            two_sided: true,
+            solid: !paint.hole,
+        })
+        .collect();
+    let runtime = ImpostorRuntime::default();
+    let _session = runtime.bake_session();
+    let mut baker = Baker::new(None);
+    let mut pending = Vec::new();
+    let mut first = 0;
+    while (first as usize) < job.plan.texels() {
+        let batch = BakeBatch::new(job.clone(), slots.clone(), Default::default(), first);
+        first += batch.texel_count;
+        pending.push((batch.clone(), runtime.evaluate(batch)));
+    }
+    let mut texels = vec![Texel::default(); job.plan.texels()];
+    for _ in 0..10_000 {
+        if pending.is_empty() {
+            return job.plan.finish(&texels);
+        }
+        baker.prepare(
+            device,
+            queue,
+            |buffer, offset, bytes| queue.write_buffer(buffer, offset, bytes),
+            &runtime,
+        );
+        let mut encoder = device.create_command_encoder(&Default::default());
+        if baker.staged() {
+            let mut cmds = helio_core::CommandRecorder::from_encoder(&mut encoder);
+            baker.record(device, &mut cmds, (&rows, textures.textures()));
+        }
+        queue.submit([encoder.finish()]);
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("the device");
+        pending.retain_mut(|(batch, answer)| match answer.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => true,
+            Err(error) => panic!("a batch was dropped: {error}"),
+            Ok(result) => {
+                let result = result.expect("a batch");
+                if result.unfinished > 0 && batch.layers < helio_pass_impostor::MAX_LAYERS {
+                    batch.layers = (batch.layers * 2).min(helio_pass_impostor::MAX_LAYERS);
+                    *answer = runtime.evaluate(batch.clone());
+                    return true;
+                }
+                let at = batch.first_texel as usize;
+                texels[at..at + result.texels.len()].copy_from_slice(&result.texels);
+                false
+            }
+        });
+    }
+    panic!("the bake did not finish: {} batches left", pending.len());
+}

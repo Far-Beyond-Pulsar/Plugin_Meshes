@@ -7,6 +7,8 @@
 //   cs_scatter_overrides  per VG component row: by_owner[owner] = its override row
 //   cs_classify           per static-mesh instance row: candidate VgInstance
 //                         (flags == 0 when not VG-active) + lod_suppressed flag
+//   cs_impostors          per static-mesh instance row: representation rows of
+//                         the instances with a resident impostor atlas
 //   cs_compact            one workgroup: ordered compaction of the active
 //                         candidates into vg_instances, count in vg_instance_count
 
@@ -24,6 +26,15 @@ struct AssetReady {
     flags: u32,
     _pad0: u32,
     _pad1: u32,
+}
+
+/// `crate::impostor_host::ImpostorReadyRow`.
+struct ImpostorReady {
+    key: vec4<u32>,
+    slot: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 }
 
 struct Uniforms {
@@ -60,6 +71,11 @@ const OVERRIDE_PRESENT: u32 = 0x80000000u;
 @group(0) @binding(13) var<storage, read_write> out_count: array<u32>;
 // Per static_objects row: set for every section row of a VG-active instance.
 @group(0) @binding(14) var<storage, read_write> classic_suppressed: array<atomic<u32>>;
+// Per static-mesh instance: its impostor key, zero for none
+// (`StaticMeshDraw::impostor`).
+@group(0) @binding(15) var<storage, read> impostor_keys: array<vec4<u32>>;
+// Resident atlases, sorted ascending by key like `asset_ready`.
+@group(0) @binding(16) var<storage, read> impostor_ready: array<ImpostorReady>;
 
 /// Whether content id `a` sorts before `b`, both read as a `u128` whose
 /// word 3 is the most significant (`VgAssetReadyRow::sort_key`).
@@ -167,7 +183,7 @@ fn cs_classify(@builtin(global_invocation_id) gid: vec3<u32>) {
             // Only authored bits; derived ones are set below.
             flags = VG_INST_ENABLED | (authored.x
                 & ~(OVERRIDE_PRESENT | VG_INST_LOD_SUPPRESS | VG_INST_CONE_CULL
-                    | (VG_INST_SECTION_MASK << VG_INST_SECTION_SHIFT)));
+                    | VG_INST_IMPOSTOR | (VG_INST_SECTION_MASK << VG_INST_SECTION_SHIFT)));
             scale = bitcast<f32>(authored.y);
         }
     }
@@ -188,8 +204,79 @@ fn cs_classify(@builtin(global_invocation_id) gid: vec3<u32>) {
     for (var section = 0u; section < draws.count; section = section + 1u) {
         let object_row = draws.offset + section;
         if object_row < arrayLength(&classic_suppressed) {
-            atomicStore(&classic_suppressed[object_row], 1u);
+            atomicStore(&classic_suppressed[object_row], REPRESENTATION_SUPPRESSED);
         }
+    }
+}
+
+fn find_impostor(key: vec4<u32>) -> u32 {
+    if all(key == vec4<u32>(0u)) {
+        return NO_ASSET;
+    }
+    let n = arrayLength(&impostor_ready);
+    var low = 0u;
+    var high = n;
+    loop {
+        if low >= high { break; }
+        let mid = low + (high - low) / 2u;
+        if content_less(impostor_ready[mid].key, key) {
+            low = mid + 1u;
+        } else {
+            high = mid;
+        }
+    }
+    if low < n && all(impostor_ready[low].key == key) {
+        return low;
+    }
+    return NO_ASSET;
+}
+
+// Marks the section rows of every instance whose impostor atlas is resident,
+// the first with the atlas's slot, and the instance itself when virtual
+// geometry draws it: which representation draws is then each view's choice.
+// Runs after cs_classify, before cs_compact.
+@compute @workgroup_size(64)
+fn cs_impostors(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let row = gid.x;
+    if row >= u.instance_rows || row >= arrayLength(&section_handles)
+        || row >= arrayLength(&impostor_keys) || row >= arrayLength(&candidates) {
+        return;
+    }
+    let found = find_impostor(impostor_keys[row]);
+    if found == NO_ASSET {
+        return;
+    }
+    let virtualized = (candidates[row].flags & VG_INST_ENABLED) != 0u;
+    let draws = section_handles[row];
+    if draws.count == 0u || draws.offset >= arrayLength(&objects) {
+        return;
+    }
+    let object = objects[draws.offset];
+    if object.mesh_slot != row || object.mesh_generation == 0u
+        || (object.flags & INSTANCE_FLAG_IMPOSTOR) == 0u {
+        return;
+    }
+    if virtualized {
+        // The cluster cull places an instance by its transform alone, so it
+        // can only ask the impostors' question in the root space.
+        if instance_coordinate_space(object.flags) != 0u {
+            return;
+        }
+        candidates[row].flags = candidates[row].flags | VG_INST_IMPOSTOR;
+    }
+    for (var section = 0u; section < draws.count; section = section + 1u) {
+        let object_row = draws.offset + section;
+        if object_row >= arrayLength(&classic_suppressed) {
+            break;
+        }
+        var bits = REPRESENTATION_IMPOSTOR | (impostor_ready[found].slot << REPRESENTATION_SLOT_SHIFT);
+        if virtualized {
+            bits = bits | REPRESENTATION_SUPPRESSED;
+        }
+        if section == 0u {
+            bits = bits | REPRESENTATION_IMPOSTOR_FIRST;
+        }
+        atomicStore(&classic_suppressed[object_row], bits);
     }
 }
 

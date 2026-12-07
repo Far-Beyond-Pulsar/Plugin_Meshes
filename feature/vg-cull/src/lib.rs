@@ -107,7 +107,9 @@
 //! tile marked dense in last frame's `dense_tile_mask`, plus
 //! `TierLock::Dense`). Hardware-class clusters are never moved to dense:
 //! the dense tier re-processes tiles, it does not claim whole clusters.
-//! **Alpha-masked clusters** (their section's material has `FLAG_ALPHA_TEST`; needs
+//! **Alpha-masked clusters** (their section's material has `FLAG_ALPHA_TEST` or
+//! `FLAG_DOUBLE_SIDED`: the opaque pipelines cull back faces, the masked ones keep
+//! a two-sided material's, and cut a material's empty pixels as the classic fragment does; needs
 //! `VgCullInputs::materials`, otherwise the cull is the opaque-only path with no
 //! material loads) leave those bins: `6` = hardware masked (always 384 vertices per
 //! cluster, one `draw_indirect` at word 24 of the phase's args block), `7` = software
@@ -597,8 +599,8 @@ pub const FLAG_TWO_PHASE: u32 = 1;
 pub const FLAG_DENSE_MASK: u32 = 2;
 pub const FLAG_STATS: u32 = 4;
 /// The material table is bound: clusters are checked for an alpha-tested
-/// material and routed to the masked bins (and two-sided materials skip the
-/// normal-cone test). Clear = the opaque-only path, no material loads at all.
+/// material and routed to the masked bins (two-sided materials too, and they
+/// skip the normal-cone test). Clear = the opaque-only path, no material loads at all.
 pub const FLAG_MASKED: u32 = 8;
 /// Masked clusters of the software class may use [`BIN_SW_MASKED`] (the raster
 /// has the 64-bit atomic kernel); clear = they go to [`BIN_HW_MASKED`].
@@ -703,6 +705,7 @@ pub fn shader_source() -> String {
 {}
 {}
 {}
+{}
 {}",
         wgsl_constants(),
         // The material row's words and flags (the materials' snippet).
@@ -710,6 +713,8 @@ pub fn shader_source() -> String {
         // The scene join's object row (the meshes' snippet).
         helio_mesh_api::OBJECT_ROW_SNIPPET.source,
         helio_mesh_api::DRAW_ROWS_SNIPPET.source,
+        // Which instances impostors take over.
+        helio_mesh_api::REPRESENTATION_SNIPPET.source,
         helio_vg_format::WGSL,
         helio_vg_stream::bindings_wgsl(0, 4, true),
         helio_vg_stream::WGSL,

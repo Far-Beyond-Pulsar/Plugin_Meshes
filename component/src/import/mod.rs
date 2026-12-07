@@ -3,8 +3,10 @@
 //! skeletal asset set ([`rig`]). Registered with the engine's import
 //! service (`asset_import::ImporterRegistration`).
 
+pub mod gltf_extras;
 pub mod rig;
 pub mod settings;
+pub mod spec_gloss;
 
 use std::path::{Path, PathBuf};
 
@@ -54,10 +56,10 @@ impl Importer for ModelImporter {
         // A rigged model becomes a linked skeleton, skeletal mesh and
         // animations; anything else is the static mesh it always was.
         if !scene.rigs.is_empty() {
-            let surfaces = surfaces_of(&scene, source, settings);
+            let surfaces = surfaces_of(&scene, source, asset, settings);
             rig::import_rigs(&scene, asset, previous, surfaces)
         } else {
-            let surfaces = surfaces_of(&scene, source, settings);
+            let surfaces = surfaces_of(&scene, source, asset, settings);
             if scene.parts.len() > 1 && !settings.combine_meshes {
                 return import_parts(&scene, source, asset, previous, surfaces);
             }
@@ -180,13 +182,33 @@ fn roles_of(
 }
 
 /// The constants of a glTF material, which says all there is to say.
-fn factors_of(factors: helio_asset_compat::MaterialFactors) -> SourceFactors {
+fn factors_of(
+    factors: helio_asset_compat::MaterialFactors,
+    extras: &gltf_extras::MaterialExtras,
+) -> SourceFactors {
     use helio_asset_compat::MaterialCoverage as C;
     SourceFactors {
-        base_color: factors.base_color,
+        // Glass absorbs by its volume: the base colour is what is left of the
+        // light after crossing the thickness (thin: one pass).
+        base_color: [
+            factors.base_color[0] * extras.volume_tint[0],
+            factors.base_color[1] * extras.volume_tint[1],
+            factors.base_color[2] * extras.volume_tint[2],
+            factors.base_color[3],
+        ],
         metallic: factors.metallic,
         roughness: factors.roughness,
-        emissive: factors.emissive,
+        // The emissive strength extension multiplies the factor.
+        emissive: factors.emissive.map(|c| c * extras.emissive_strength),
+        transmission: extras.transmission,
+        specular_transmission: extras.specular_transmission,
+        sheen_color: extras.sheen_color,
+        sheen_roughness: extras.sheen_roughness,
+        unlit: extras.unlit,
+        specular_color: extras.specular_color,
+        specular_weight: extras.specular_weight,
+        clearcoat: extras.clearcoat,
+        clearcoat_roughness: extras.clearcoat_roughness,
         alpha: match factors.coverage {
             C::Opaque => SourceAlpha::Opaque,
             C::Mask { cutoff } => SourceAlpha::Mask { cutoff },
@@ -204,8 +226,12 @@ fn factors_of(factors: helio_asset_compat::MaterialFactors) -> SourceFactors {
 fn surfaces_of(
     scene: &helio_asset_compat::ConvertedScene,
     source: &Path,
+    asset: &Path,
     settings: Settings,
 ) -> Vec<SourceSurface> {
+    // What the loader leaves of a glTF: the extensions a surface keeps and
+    // the images the document holds itself.
+    let document = gltf_extras::GltfDocument::read(source);
     let complete = source.extension().is_some_and(|ext| {
         ext.eq_ignore_ascii_case("gltf") || ext.eq_ignore_ascii_case("glb")
     });
@@ -249,8 +275,118 @@ fn surfaces_of(
                             })
                     })
                     .collect(),
-                factors: complete.then(|| factors_of(material.factors)),
+                factors: None,
             };
+            if complete {
+                let extras = document
+                    .as_ref()
+                    .map(|document| document.material(slot))
+                    .unwrap_or_default();
+                if !extras.unsupported.is_empty() {
+                    tracing::warn!(
+                        "material '{}' of {}: its {} layer has no counterpart and is not imported",
+                        material.name,
+                        source.display(),
+                        extras.unsupported.join(", ")
+                    );
+                }
+                let mut factors = factors_of(material.factors, &extras);
+                // A specular-glossiness material (the loader reads none of it):
+                // converted to metallic-roughness, per texel where it has
+                // textures (`spec_gloss`).
+                if let Some(sg) = document.as_ref().and_then(|d| d.spec_gloss(slot)) {
+                    let dir = asset.parent().unwrap_or_else(|| Path::new("."));
+                    let images_dir = dir.join(format!("{model_stem}_images"));
+                    let resolve = |t: &Option<gltf_extras::SpecGlossTexture>| -> Option<PathBuf> {
+                        let t = t.as_ref()?;
+                        match (&t.file, &document) {
+                            (Some(file), _) => Some(source.parent().unwrap_or_else(|| Path::new(".")).join(file)),
+                            (None, Some(document)) => {
+                                gltf_extras::write_embedded_image(document, t.image, &images_dir, model_stem)
+                            }
+                            _ => None,
+                        }
+                    };
+                    let diffuse_image = resolve(&sg.texture);
+                    let specular_image = resolve(&sg.specular_texture);
+                    let inputs = spec_gloss::Inputs {
+                        diffuse_image: diffuse_image.as_deref(),
+                        specular_image: specular_image.as_deref(),
+                        diffuse_factor: sg.diffuse,
+                        specular_factor: sg.specular,
+                        glossiness_factor: sg.glossiness,
+                    };
+                    let uv_set = sg.texture.as_ref().or(sg.specular_texture.as_ref()).map_or(0, |t| t.uv_set);
+                    let identity = SourceUvTransform { offset: [0.0, 0.0], scale: [1.0, 1.0], rotation: 0.0 };
+                    if diffuse_image.is_some() || specular_image.is_some() {
+                        let stem = format!("{model_stem}_{}", file_name_safe(&material.name));
+                        if let Some((base, orm)) = spec_gloss::write_textures(&inputs, &images_dir, &stem) {
+                            surface.images.retain(|i| {
+                                i.role != SourceImageRole::BaseColor && i.role != SourceImageRole::MetallicRoughness
+                            });
+                            for (role, path) in [(SourceImageRole::BaseColor, base), (SourceImageRole::MetallicRoughness, orm)] {
+                                surface.images.push(SourceImage {
+                                    role,
+                                    path,
+                                    uv_set,
+                                    transform: identity,
+                                    green_down: false,
+                                    strength: 1.0,
+                                });
+                            }
+                            // The textures carry the colour, metal and roughness.
+                            factors.base_color = [1.0, 1.0, 1.0, factors.base_color[3]];
+                            factors.metallic = 1.0;
+                            factors.roughness = 1.0;
+                        }
+                    } else {
+                        let (color, metallic, roughness) =
+                            spec_gloss::convert([sg.diffuse[0], sg.diffuse[1], sg.diffuse[2]], sg.specular, sg.glossiness);
+                        factors.base_color = [color[0], color[1], color[2], sg.diffuse[3]];
+                        factors.metallic = metallic;
+                        factors.roughness = roughness;
+                    }
+                }
+                surface.factors = Some(factors);
+                // Images the document holds itself (a `.glb`'s binary
+                // chunk, a data URI) for the roles the loader found no file
+                // for: written beside the native asset and wired like files.
+                if let Some(document) = &document {
+                    for embedded in document.embedded_slots(slot) {
+                        let has = surface.images.iter().any(|i| i.role == embedded.role);
+                        if has {
+                            continue;
+                        }
+                        let dir = asset.parent().unwrap_or_else(|| Path::new("."));
+                        let Some(path) = gltf_extras::write_embedded_image(
+                            document,
+                            embedded.image,
+                            &dir.join(format!("{model_stem}_images")),
+                            model_stem,
+                        ) else {
+                            tracing::warn!(
+                                "{}: image {} of material '{}' could not be extracted",
+                                source.display(),
+                                embedded.image,
+                                material.name
+                            );
+                            continue;
+                        };
+                        surface.images.push(SourceImage {
+                            role: embedded.role,
+                            path,
+                            uv_set: embedded.uv_set,
+                            transform: SourceUvTransform {
+                                offset: embedded.offset,
+                                scale: embedded.scale,
+                                rotation: embedded.rotation,
+                            },
+                            green_down: false,
+                            strength: 1.0,
+                        });
+                    }
+                }
+            }
             asset_import::companion::complete_from_siblings(
                 &mut surface,
                 model_stem,
@@ -267,4 +403,106 @@ fn surfaces_of(
             surface
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    /// A one-triangle `.glb` whose only material states a transmissive,
+    /// strongly emissive surface with a base colour image held in the binary
+    /// chunk, and whose `extensionsRequired` lists a layer extension the
+    /// loader refuses.
+    fn glb() -> Vec<u8> {
+        let png = [
+            0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, b'I', b'H', b'D', b'R',
+            0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 0x1f, 0x15, 0xc4, 0x89, 0, 0, 0, 0x0d, b'I',
+            b'D', b'A', b'T', 0x78, 0x9c, 0x63, 0xf8, 0xff, 0xff, 0x3f, 0, 0x05, 0xfe, 0x02, 0xfe,
+            0xdc, 0xcc, 0x59, 0xe7, 0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xae, 0x42, 0x60, 0x82,
+        ];
+        let mut bin: Vec<u8> = [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let image_at = bin.len();
+        bin.extend_from_slice(&png);
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+        let json = serde_json::json!({
+            "asset": {"version": "2.0"},
+            "extensionsUsed": ["KHR_materials_transmission", "KHR_materials_emissive_strength", "KHR_materials_clearcoat"],
+            "extensionsRequired": ["KHR_materials_clearcoat"],
+            "scene": 0,
+            "scenes": [{"nodes": [0]}],
+            "nodes": [{"mesh": 0}],
+            "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "material": 0}]}],
+            "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+                           "min": [0.0, 0.0, 0.0], "max": [1.0, 1.0, 0.0]}],
+            "bufferViews": [
+                {"buffer": 0, "byteOffset": 0, "byteLength": 36},
+                {"buffer": 0, "byteOffset": image_at, "byteLength": png.len()}
+            ],
+            "buffers": [{"byteLength": bin.len()}],
+            "images": [{"bufferView": 1, "mimeType": "image/png"}],
+            "textures": [{"source": 0}],
+            "materials": [{
+                "pbrMetallicRoughness": {"baseColorTexture": {"index": 0}},
+                "emissiveFactor": [0.5, 0.25, 0.0],
+                "extensions": {
+                    "KHR_materials_transmission": {"transmissionFactor": 0.5},
+                    "KHR_materials_emissive_strength": {"emissiveStrength": 4.0},
+                    "KHR_materials_clearcoat": {"clearcoatFactor": 1.0}
+                }
+            }]
+        });
+        let mut json = serde_json::to_vec(&json).unwrap();
+        while json.len() % 4 != 0 {
+            json.push(b' ');
+        }
+        let total = 12 + 8 + json.len() + 8 + bin.len();
+        let mut out = Vec::new();
+        out.extend_from_slice(b"glTF");
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&(total as u32).to_le_bytes());
+        out.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        out.extend_from_slice(b"JSON");
+        out.extend_from_slice(&json);
+        out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        out.extend_from_slice(b"BIN\0");
+        out.extend_from_slice(&bin);
+        out
+    }
+
+    /// A glTF that requires a layer extension loads, its embedded image is
+    /// written beside the native asset and wired as the base colour, and the
+    /// emissive strength and transmission reach the surface's constants.
+    #[test]
+    fn a_glb_with_layers_and_embedded_images_imports_them() {
+        let dir = std::env::temp_dir().join(format!("pulsar_import_ext_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("glass.glb");
+        std::fs::write(&source, glb()).unwrap();
+        let scene = crate::mesh_cache::load_model_scene(&source, &HashMap::new())
+            .expect("a layer-only requirement does not fail the load");
+        let surfaces = surfaces_of(&scene, &source, &dir.join("glass.mesh"), Settings::default());
+        let surface = &surfaces[0];
+        let factors = surface.factors.expect("a glTF states its constants");
+        assert_eq!(factors.specular_transmission, 0.5);
+        assert_eq!(factors.transmission, 0.0);
+        assert_eq!(factors.emissive, [2.0, 1.0, 0.0]);
+        let base = surface
+            .images
+            .iter()
+            .find(|image| image.role == SourceImageRole::BaseColor)
+            .expect("the embedded base colour image is wired");
+        assert!(base.path.is_file(), "{}", base.path.display());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+fn file_name_safe(name: &str) -> String {
+    name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect()
 }

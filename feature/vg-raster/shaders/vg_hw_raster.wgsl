@@ -60,7 +60,7 @@ fn fs_main(in: VsOut) -> @location(0) u32 {
     if HELIO_VIEW_CLIP && vg_view_clipped(in.world) {
         discard;
     }
-    if vg_chain_clipped(in.instance, in.world, vec2<i32>(in.pos.xy)) {
+    if vg_dissolved(in.instance, vec2<i32>(in.pos.xy)) || vg_chain_clipped(in.instance, in.world, vec2<i32>(in.pos.xy)) {
         discard;
     }
     return in.id;

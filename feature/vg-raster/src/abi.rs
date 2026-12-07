@@ -60,9 +60,9 @@ pub fn sw_dispatch_args(count: u32) -> [u32; 3] {
     ]
 }
 
-/// Uniform block shared by all raster kernels. 32 bytes.
+/// Uniform block shared by all raster kernels. 48 bytes.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
 pub struct VgRasterParams {
     pub width: u32,
     pub height: u32,
@@ -76,10 +76,18 @@ pub struct VgRasterParams {
     /// buffer: 0 for a standalone [`SwMeta`], or the cull's
     /// `state::RANGES + phase * 12 + BIN_SW * 2` when binding its `state`.
     pub sw_meta_word: u32,
+    /// `ImpostorSwitch::pixels` (the switch the dissolve band is measured from).
+    pub switch_pixels: f32,
+    /// `ImpostorSwitch::dissolve_band`: 0 = no instance dissolves.
+    pub dissolve_band: f32,
+    pub _pad: [u32; 2],
 }
 
 impl VgRasterParams {
     pub const FLAG_CULL_BACK: u32 = 1;
+    /// The software kernels count per-tile triangles and pixel hits, the dense-tile
+    /// classifier's input. Off while nothing reads the classification.
+    pub const FLAG_COUNT_TILES: u32 = 2;
 }
 
 /// Uniform block of `tile_classify`. 32 bytes.
@@ -129,6 +137,6 @@ mod tests {
         assert_eq!(sw_dispatch_args(32768), [32768, 1, 1]);
         assert_eq!(sw_dispatch_args(70000), [32768, 3, 1]);
         assert_eq!(OBJECT_STRIDE, 240);
-        assert_eq!(std::mem::size_of::<VgRasterParams>(), 32);
+        assert_eq!(std::mem::size_of::<VgRasterParams>(), 48);
     }
 }

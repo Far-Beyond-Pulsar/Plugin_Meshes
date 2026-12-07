@@ -120,7 +120,7 @@ impl LoadConfig {
     }
 }
 
-/// Load a 3D scene file (FBX, glTF, OBJ, USD, Unreal uasset/umap, etc.) and convert to Helio structures
+/// Load a 3D scene file (FBX, glTF, OBJ, USD, engine-package asset/map files, etc.) and convert to Helio structures
 ///
 /// This is the main entry point for loading 3D assets. It:
 /// 1. Detects the file format from the extension
@@ -235,7 +235,7 @@ pub fn load_scene_file_with_values<P: AsRef<Path>>(
 
     let registry = import_registry();
     // A glTF names its `.bin` and textures relative to the file, and
-    // configured loading passes no base directory. The Unreal loader reads
+    // configured loading passes no base directory. The engine-package loader reads
     // options of its own, which only configured loading hands it.
     let solid_scene = if matches!(
         extension.to_ascii_lowercase().as_str(),

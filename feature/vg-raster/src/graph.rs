@@ -56,6 +56,17 @@ pub struct VgRasterFrameData<'a> {
 struct Shared {
     raster: VgRaster,
     targets: Option<VgTargets>,
+    /// Tier 3 is on: the dense classification is consumed.
+    tier3: bool,
+    /// A virtual geometry debug view is painted (it reads the tile counters).
+    debug_view: bool,
+}
+
+impl Shared {
+    /// The tile counters are written while something reads them.
+    fn sync_counting(&mut self) {
+        self.raster.config.count_tiles = self.tier3 || self.debug_view;
+    }
 }
 
 /// The raster and its targets, shared by the three passes (and by the
@@ -72,7 +83,24 @@ impl VgRasterShared {
         Self(Arc::new(Mutex::new(Shared {
             raster: VgRaster::new(device, config),
             targets: None,
+            tier3: true,
+            debug_view: false,
         })))
+    }
+
+    /// Whether Tier 3 (the consumer of the dense classification) is on. While it is
+    /// off and no debug view is painted, the software kernels skip the tile counters.
+    pub fn set_tier3(&self, on: bool) {
+        let mut shared = lock(&self.0);
+        shared.tier3 = on;
+        shared.sync_counting();
+    }
+
+    /// A virtual geometry debug view is active (its density views read the counters).
+    pub fn set_debug_view(&self, on: bool) {
+        let mut shared = lock(&self.0);
+        shared.debug_view = on;
+        shared.sync_counting();
     }
 
     /// The dense-tile classifier's sensitivity (`VirtualGeometrySettings`): both
@@ -205,7 +233,9 @@ fn record_phase(
         .registry
         .get::<VgCullFrameData<'_>>(ResourceKey::new(cull_key))?;
     let mut guard = lock(&shared.0);
-    let Shared { raster, targets } = &mut *guard;
+    let Shared {
+        raster, targets, ..
+    } = &mut *guard;
     let targets = targets.as_mut()?;
     let hw_offset = ARGS_BYTE_OFFSET + u64::from(phase) * ARGS_PHASE_BYTES;
     // Alpha-masked clusters need the material table; without it the cull emits
@@ -312,6 +342,12 @@ impl RenderPass for VgRasterEarlyPass {
 
     fn name(&self) -> &'static str {
         self.run.names.raster_early
+    }
+
+    /// The painted virtual geometry views read the tile counters.
+    fn set_debug_mode(&mut self, mode: u32) {
+        self.shared
+            .set_debug_view(helio_vg_format::debug_view::VgDebugView::from_id(mode).is_some());
     }
 
     fn reads(&self) -> &'static [&'static str] {

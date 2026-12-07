@@ -9,13 +9,28 @@ use helio_feature_api::{pass_node, Feature, FeatureRegistrar};
 use helio_frame_api::{color, media, FrameNode, Phase, Slot};
 use helio_light_api::ShadowSettings;
 
-use crate::{TransparentCompositePass, TransparentPass};
+use crate::{TransparencySettings, TransparentCompositePass, TransparentPass};
 
 /// The materials' specular anti-aliasing in the graph being built.
 fn specular_aa(env: &helio_feature_api::BuildEnv<'_>) -> helio_mats::SpecularAa {
     env.setting::<helio_mats::SpecularAa>()
         .copied()
         .unwrap_or_default()
+}
+
+/// The project's transparency settings in the graph being built.
+fn transparency(env: &helio_feature_api::BuildEnv<'_>) -> TransparencySettings {
+    env.setting::<TransparencySettings>()
+        .copied()
+        .unwrap_or_default()
+}
+
+/// The materials' surface templates in the graph being built (the G-buffer's).
+fn with_templates(pass: TransparentPass, env: &helio_feature_api::BuildEnv<'_>) -> TransparentPass {
+    match env.setting::<helio_mats::MaterialTemplates>() {
+        Some(templates) => pass.with_template_registry(templates.opaque.clone()),
+        None => pass,
+    }
 }
 
 /// Transparent meshes ([`crate`]).
@@ -38,11 +53,13 @@ impl Feature for TransparentDrawers {
                 "transparent",
                 "Transparency: Accumulate",
                 "Passes: Post",
-                "Accumulates transparent meshes with weighted blended order-independent transparency.",
+                "Accumulates transparent meshes with weighted blended order-independent transparency: their radiance, the coloured share of the scene behind they let through, and where glass refracts it.",
                 |build| {
                     let media = media::current(build.env);
                     let pass = TransparentPass::new(build.env.device, build.env.scene_format())
-                        .with_specular_aa(specular_aa(build.env));
+                        .with_specular_aa(specular_aa(build.env))
+                        .with_settings(transparency(build.env));
+                    let pass = with_templates(pass, build.env);
                     let pass = if build.env.setting::<color::ReactiveMask>().is_some() {
                         pass.with_reactive_mask()
                     } else {
@@ -67,7 +84,7 @@ impl Feature for TransparentDrawers {
                 "transparent_composite",
                 "Transparency: Composite",
                 "Passes: Post",
-                "Composites order-independent transparent accumulation over scene colour.",
+                "Composites the transparent layers over the scene colour: the scene behind refracted, blurred behind rough glass (blur levels made only while the scene has glass) and tinted, plus the layers' radiance.",
                 |build| {
                     let input = color::current(build.env);
                     let alias = color::alias(build.env);
@@ -78,7 +95,8 @@ impl Feature for TransparentDrawers {
                         input,
                         alias,
                         output,
-                    )));
+                    )
+                    .with_settings(transparency(build.env))));
                     color::advance(build.env, output);
                     Ok(())
                 },
@@ -108,6 +126,7 @@ impl Feature for TransparentDrawers {
                     let pass = TransparentPass::feedback(build.env.device)
                         .with_feedback_layout(layout)
                         .with_specular_aa(specular_aa(build.env));
+                    let pass = with_templates(pass, build.env);
                     build.graph.add_pass(Box::new(pass));
                     Ok(())
                 },

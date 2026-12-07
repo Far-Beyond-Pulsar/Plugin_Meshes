@@ -101,7 +101,7 @@ impl RayTracingSettings {
 
     /// Whether an instance whose bounding sphere has `radius` and its centre
     /// `distance` from the eye is in the ray-traced scene: within the
-    /// culling radius, or spanning at least the culling angle (Unreal's
+    /// culling radius, or spanning at least the culling angle (another engine's
     /// ray-tracing culling by radius and solid angle). `slack` > 1 widens
     /// both (an instance already traced leaves only past `slack` times the
     /// thresholds, so one at a threshold does not flicker in and out).

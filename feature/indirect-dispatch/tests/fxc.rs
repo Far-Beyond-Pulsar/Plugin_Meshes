@@ -13,7 +13,12 @@ fn compute_shaders_compile_under_fxc() {
     };
     let sources: Vec<(&str, String)> = vec![(
         "indirect_dispatch",
-        include_str!("../shaders/indirect_dispatch.wgsl").to_string(),
+        format!(
+            "{}
+{}",
+            include_str!("../shaders/indirect_dispatch.wgsl"),
+            helio_mesh_api::REPRESENTATION_SNIPPET.source
+        ),
     )];
     let mut failures = Vec::new();
     for (name, src) in sources {

@@ -1,17 +1,21 @@
-//! Transparent geometry pass with weighted blended order-independent
-//! transparency, read-only depth, and Radiant template support.
+//! Transparent geometry pass: weighted blended order-independent transparency
+//! with coloured transmittance and refraction, read-only depth, and the
+//! materials' own surfaces.
 //!
 //! The pass's program ([`TRANSPARENT_PROGRAM`]: the meshes' vertex layout and
-//! instance rows, lit by the lights' forward function, each fragment through
-//! the frame's media) hosts a material's transparent template
-//! (`radiant_eval_transparent`, `RadiantTemplate::compose`). The materials'
-//! transparent registry (`helio_mats::MaterialTemplates::transparent`) does
-//! not reach this pass yet: it draws with the built-in default template
-//! (`helio_mats::templates::TRANSPARENT_DEFAULT`), which reads the material's
-//! tint, alpha and emission.
+//! instance rows, lit by the lights' forward function and the sky, each
+//! fragment through the frame's media) shades a material with the same
+//! template and graph the G-buffer does (`radiant_eval_surface`, composed by
+//! `RadiantTemplate::compose` from the materials' opaque registry), so a
+//! graph's per-pixel colour, opacity, normal and roughness hold on a blended
+//! surface too. Glass (`helio_mats::MaterialGlass`) lets the scene behind
+//! through tinted, absorbed, refracted and blurred by its roughness; the
+//! composite ([`TransparentCompositePass`]) reads the opaque scene there.
 
 pub mod feature;
+pub mod settings;
 pub use feature::TransparentDrawers;
+pub use settings::{TransparencySettings, TRANSPARENCY};
 
 use std::sync::OnceLock;
 
@@ -21,13 +25,71 @@ use helio_core::{PassContext, PrepareContext, RenderPass, Result as HelioResult}
 use helio_mats::radiant::RadiantShaderKey;
 
 /// The meshes' transparent program (`shaders/transparent.wgsl`): a
-/// material's transparent template (its `radiant_eval_transparent`) is
-/// composed after it.
+/// material's surface template (its `radiant_eval_surface`, with its graph)
+/// is composed after it.
 pub const TRANSPARENT_PROGRAM: &str = include_str!("../shaders/transparent.wgsl");
 
-/// Per-frame weighted blended OIT accumulation and revealage targets.
+/// Per-frame targets of the transparent layers (`transparent.wgsl`): the
+/// weighted radiance and coverage, the coloured transmittance of the scene
+/// behind, and the weighted refraction offset and blur level.
 pub const OIT_ACCUMULATION: &str = "mesh_transparency_accumulation";
-pub const OIT_REVEALAGE: &str = "mesh_transparency_revealage";
+pub const OIT_TRANSMITTANCE: &str = "mesh_transparency_transmittance";
+pub const OIT_REFRACTION: &str = "mesh_transparency_refraction";
+const ACCUMULATION_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+const TRANSMITTANCE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+const REFRACTION_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+
+/// [`TRANSPARENT_PROGRAM`] as the pass compiles it: each layer seen through
+/// the frame's medium at its own depth (`shaders/medium.wgsl`).
+pub fn shading_program() -> &'static str {
+    static PROGRAM: OnceLock<String> = OnceLock::new();
+    PROGRAM
+        .get_or_init(|| {
+            TRANSPARENT_PROGRAM.replace(
+                "// HELIO_VIEW_SURFACE_EFFECT",
+                "layer_radiance = apply_medium(layer_radiance, in_scatter_share, input.world_position);",
+            ) + include_str!("../shaders/medium.wgsl")
+        })
+        .as_str()
+}
+
+/// The snippets [`shading_program`] composes with: the meshes' rows, the
+/// lights' forward function (with the forward shadows where the device has
+/// room for them, `shadowed`), the frame's BSDF, media and sky.
+pub fn program_snippets(shadowed: bool) -> Vec<helio_core::shader::ShaderSnippet> {
+    let mut snippets = vec![
+        helio_mesh_api::DRAW_ROWS_SNIPPET,
+        helio_mesh_api::SKINNING_SNIPPET,
+        helio_frame_api::rays::stream::SNIPPET,
+        helio_light_api::LIGHT_LIST_SNIPPET,
+        helio_light_api::LIGHT_FORWARD_SNIPPET,
+        helio_frame_api::gbuffer::BSDF_SNIPPET,
+        helio_frame_api::media::SNIPPET,
+        helio_frame_api::lighting::sky::SKY_SNIPPET,
+        helio_frame_api::lighting::sky::SKY_TABLE_SNIPPET,
+        helio_frame_api::lighting::sky::SURFACE_AMBIENT_SNIPPET,
+        helio_frame_api::lighting::sky::SKY_RADIANCE_SNIPPET,
+    ];
+    if shadowed {
+        snippets.extend([
+            helio_light_api::SHADOW_ATLAS_SNIPPET,
+            helio_light_api::SHADOW_LOOKUP_SNIPPET,
+            helio_light_api::SHADOW_FILTER_SNIPPET,
+            helio_light_api::FORWARD_SHADOWS_SNIPPET,
+        ]);
+    } else {
+        snippets.push(helio_light_api::LIGHT_UNSHADOWED_SNIPPET);
+    }
+    snippets
+}
+
+/// Whether a material row (`helio_mats::MaterialRow`'s bytes) is glass.
+fn row_is_glass(row: &[u8]) -> bool {
+    // `flags` is the row's 19th word (`MATERIAL_FLAGS_WORD`).
+    row.get(72..76)
+        .map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]]))
+        .is_some_and(|flags| flags & helio_mats::FLAG_SPECULAR_TRANSMISSION != 0)
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -42,12 +104,32 @@ struct TransparentGlobals {
     num_tiles_y: u32,
     screen_width: f32,
     screen_height: f32,
-    _pad0: u32,
+    /// 1: refract the scene behind glass ([`TransparencySettings::refraction`]).
+    refraction: u32,
     /// The host-driven frame clock (`PrepareContext::time`): the
     /// shader-graph `time` node.
     time: f32,
-    _pad1: u32,
+    /// The most blur levels the composite has.
+    blur_levels: f32,
     _pad2: u32,
+}
+
+/// A texture binding of `sample_type` and `dimension`, fragment stage.
+fn texture_entry(
+    binding: u32,
+    sample_type: wgpu::TextureSampleType,
+    view_dimension: wgpu::TextureViewDimension,
+) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture {
+            sample_type,
+            view_dimension,
+            multisampled: false,
+        },
+        count: None,
+    }
 }
 
 /// A uniform of the frame's sky, `size` bytes, at `binding` of group 0.
@@ -80,20 +162,25 @@ pub struct TransparentPass {
     medium_sampler: wgpu::Sampler,
     /// A zeroed sky frame and table, bound without a sky: no atmosphere.
     no_sky: [wgpu::Buffer; 2],
+    /// The sky radiance table's stand-in (no sky) and its sampler.
+    no_sky_radiance: wgpu::TextureView,
+    sky_radiance_sampler: wgpu::Sampler,
+    /// Refraction and blur levels ([`TransparencySettings`]).
+    settings: TransparencySettings,
     /// The shadows of the surfaces it lights, on a device whose limits have
     /// room for them beside the pass's own bindings; without, they are lit
     /// unshadowed.
     shadows: Option<helio_light_api::ForwardShadows>,
     /// The material variants' pipelines, compiled off the frame.
     pipelines: helio_core::compile::Variants<RadiantShaderKey, helio_core::shader::DeferredRender>,
-    /// This pass's own class-0 override (the transparent base — never
-    /// synced from the scene).
     /// [`TRANSPARENT_PROGRAM`] with the media composite.
     program: &'static str,
-    /// The built-in transparent template (class 0).
+    /// The built-in surface templates (classes 0 to 5), as the G-buffer has
+    /// them, while no shared registry is given.
     local_templates: helio_mats::RadiantTemplateRegistry,
-    /// User-registered custom templates (from `FIRST_CUSTOM_MATERIAL_CLASS` up), shared with the renderer
-    /// and other passes — never deep-cloned (see `SharedTemplateRegistry`).
+    /// The materials' opaque registry (`helio_mats::MaterialTemplates::opaque`):
+    /// the templates the G-buffer shades with, custom ones included, shared
+    /// with the renderer and other passes, never deep-cloned.
     shared_registry: Option<helio_mats::radiant::SharedTemplateRegistry>,
     pipeline_layout: wgpu::PipelineLayout,
     bind_group_layout_0: wgpu::BindGroupLayout,
@@ -102,7 +189,7 @@ pub struct TransparentPass {
     /// across frames, so this can't be built once at construction time (see
     /// `bind_group_key`).
     bind_group: Option<wgpu::BindGroup>,
-    bind_group_key: Option<[wgpu::Buffer; 6]>,
+    bind_group_key: Option<([wgpu::Buffer; 6], [wgpu::TextureView; 2])>,
     bind_group_layout_1: wgpu::BindGroupLayout,
     bind_group_1: Option<wgpu::BindGroup>,
     /// What the feedback role's group 1 was built from: the material rows' epoch, the
@@ -128,6 +215,22 @@ impl TransparentPass {
     /// Build the material pipelines with the host's specular anti-aliasing.
     pub fn with_specular_aa(mut self, specular_aa: helio_mats::SpecularAa) -> Self {
         self.specular_aa = specular_aa;
+        self
+    }
+
+    /// Shade with the materials' opaque templates as the G-buffer does
+    /// (`helio_mats::MaterialTemplates::opaque`), custom ones included.
+    pub fn with_template_registry(
+        mut self,
+        templates: helio_mats::radiant::SharedTemplateRegistry,
+    ) -> Self {
+        self.shared_registry = Some(templates);
+        self
+    }
+
+    /// Refract and blur through glass as `settings` say.
+    pub fn with_settings(mut self, settings: TransparencySettings) -> Self {
+        self.settings = settings;
         self
     }
 
@@ -214,8 +317,26 @@ impl TransparentPass {
                 },
                 sky_entry(5, helio_frame_api::lighting::sky::SKY_FRAME_BYTES),
                 sky_entry(6, helio_frame_api::lighting::sky::SKY_TABLE_BYTES),
+                texture_entry(
+                    7,
+                    wgpu::TextureSampleType::Float { filterable: true },
+                    wgpu::TextureViewDimension::D3,
+                ),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 8,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                texture_entry(
+                    9,
+                    wgpu::TextureSampleType::Depth,
+                    wgpu::TextureViewDimension::D2,
+                ),
             ],
         });
+        let no_sky_radiance = helio_frame_api::lighting::sky::sky_radiance_stand_in(device);
+        let sky_radiance_sampler = helio_frame_api::lighting::sky::sky_radiance_sampler(device);
         let no_sky = [
             helio_frame_api::lighting::sky::SKY_FRAME_BYTES,
             helio_frame_api::lighting::sky::SKY_TABLE_BYTES,
@@ -386,18 +507,13 @@ impl TransparentPass {
 
         // The program with each fragment composited through the frame's
         // media at its own depth.
-        static PROGRAM: OnceLock<String> = OnceLock::new();
-        let program: &'static str = PROGRAM
-            .get_or_init(|| {
-                TRANSPARENT_PROGRAM.replace(
-                    "// HELIO_VIEW_SURFACE_EFFECT",
-                    "surface = apply_medium(surface, input.world_position);",
-                ) + include_str!("../shaders/medium.wgsl")
-            })
-            .as_str();
+        let program = shading_program();
 
         Self {
             no_sky,
+            no_sky_radiance,
+            sky_radiance_sampler,
+            settings: TransparencySettings::default(),
             shadows,
             media: None,
             medium_layout,
@@ -410,7 +526,7 @@ impl TransparentPass {
             feedback_layout: Default::default(),
             pipelines: Default::default(),
             program,
-            local_templates: helio_mats::RadiantTemplateRegistry::new_transparent(),
+            local_templates: helio_mats::RadiantTemplateRegistry::new(),
             shared_registry: None,
             pipeline_layout,
             bind_group_layout_0: bgl_0,
@@ -448,8 +564,8 @@ impl TransparentPass {
         helio_light_api::ForwardShadows::fits(
             &device.limits(),
             Self::FRAGMENT_STORAGE_BUFFERS,
-            // The medium's volume.
-            table + 1,
+            // The medium's volume, the sky's radiance and the frame's depth.
+            table + 3,
         )
     }
 
@@ -522,9 +638,28 @@ impl TransparentPass {
     }
 }
 
-/// Resolves weighted accumulation and revealage into the colour chain. The
-/// intermediate targets are graph-owned and therefore resize and alias with
-/// the frame like every other transient render resource.
+/// The opaque scene's blur levels rough glass reads (`background_blur.wgsl`):
+/// half the frame's resolution, then halvings, each a 4x4 average of the
+/// level above.
+struct BlurLevels {
+    /// Kept alive for its views.
+    _texture: wgpu::Texture,
+    /// One view a level, the target that level is drawn into.
+    levels: Vec<wgpu::TextureView>,
+    /// Every level, as the composite samples them.
+    all: wgpu::TextureView,
+    /// The bind group drawing level `i + 1` from level `i`.
+    from_level: Vec<wgpu::BindGroup>,
+    size: [u32; 2],
+}
+
+/// Resolves the transparent layers into the colour chain
+/// (`oit_composite.wgsl`): the opaque scene behind, refracted and blurred
+/// where glass is, times the layers' coloured transmittance, plus their
+/// radiance. While the scene has glass and the blur levels are on it first
+/// draws the opaque scene's blur levels (pass-owned, freed when the glass
+/// goes). The layer targets are graph-owned and therefore resize and alias
+/// with the frame like every other transient render resource.
 pub struct TransparentCompositePass {
     input: &'static str,
     input_alias: Option<&'static str>,
@@ -532,7 +667,22 @@ pub struct TransparentCompositePass {
     format: wgpu::TextureFormat,
     pipeline: helio_core::shader::DeferredRender,
     layout: wgpu::BindGroupLayout,
-    bindings: Option<([wgpu::TextureView; 3], wgpu::BindGroup)>,
+    bindings: Option<([wgpu::TextureView; 5], wgpu::BindGroup)>,
+    sampler: wgpu::Sampler,
+    blur_pipeline: helio_core::shader::DeferredRender,
+    blur_layout: wgpu::BindGroupLayout,
+    /// Most levels ([`TransparencySettings::blur_levels`]); 0: none.
+    blur_levels: u32,
+    levels: Option<BlurLevels>,
+    /// The bind group drawing the first level from the scene colour, with the
+    /// view it reads.
+    first_level: Option<(wgpu::TextureView, wgpu::BindGroup)>,
+    /// Bound while there are no blur levels: one texel, which the composite
+    /// does not read.
+    no_background: wgpu::TextureView,
+    /// Whether the scene's materials hold glass (a row with
+    /// `FLAG_SPECULAR_TRANSMISSION`), read back only when they change.
+    glass: helio_core::SceneBufferLiveness,
 }
 
 impl TransparentCompositePass {
@@ -543,58 +693,110 @@ impl TransparentCompositePass {
         input_alias: Option<&'static str>,
         output: &'static str,
     ) -> Self {
-        let entries = [0, 1, 2].map(|binding| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                view_dimension: wgpu::TextureViewDimension::D2,
-                multisampled: false,
-            },
-            count: None,
-        });
+        let float = |filterable| wgpu::TextureSampleType::Float { filterable };
+        let d2 = wgpu::TextureViewDimension::D2;
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Transparent OIT Composite BGL"),
-            entries: &entries,
+            entries: &[
+                texture_entry(0, float(true), d2),
+                texture_entry(1, float(false), d2),
+                texture_entry(2, float(false), d2),
+                texture_entry(3, float(false), d2),
+                texture_entry(4, float(true), d2),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
         });
-        let module = helio_core::shader::module(
-            device,
+        let blur_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Transparent background blur BGL"),
+            entries: &[
+                texture_entry(0, float(true), d2),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let fullscreen = |label: &'static str,
+                          source: &'static str,
+                          layout: &wgpu::BindGroupLayout,
+                          format: wgpu::TextureFormat| {
+            let module = helio_core::shader::module(device, label, source);
+            let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(label),
+                bind_group_layouts: &[Some(layout)],
+                immediate_size: 0,
+            });
+            helio_core::shader::create_render_pipeline_deferred(
+                device,
+                wgpu::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(&pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module: &module,
+                        entry_point: Some("vs_main"),
+                        compilation_options: Default::default(),
+                        buffers: &[],
+                    },
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module: &module,
+                        entry_point: Some("fs_main"),
+                        compilation_options: Default::default(),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                },
+            )
+        };
+        let pipeline = fullscreen(
             "Transparent OIT Composite",
             include_str!("../shaders/oit_composite.wgsl"),
+            &layout,
+            format,
         );
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("Transparent OIT Composite PL"),
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
+        let blur_pipeline = fullscreen(
+            "Transparent background blur",
+            include_str!("../shaders/background_blur.wgsl"),
+            &blur_layout,
+            BLUR_FORMAT,
+        );
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("Transparent composite linear clamp"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
         });
-        let pipeline = helio_core::shader::create_render_pipeline_deferred(
-            device,
-            wgpu::RenderPipelineDescriptor {
-                label: Some("Transparent OIT Composite Pipeline"),
-                layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &module,
-                    entry_point: Some("vs_main"),
-                    compilation_options: Default::default(),
-                    buffers: &[],
+        let no_background = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("Transparent: no blur levels"),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
                 },
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &module,
-                    entry_point: Some("fs_main"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview_mask: None,
-                cache: None,
-            },
-        );
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: BLUR_FORMAT,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
         Self {
             input,
             input_alias,
@@ -603,8 +805,107 @@ impl TransparentCompositePass {
             pipeline,
             layout,
             bindings: None,
+            sampler,
+            blur_pipeline,
+            blur_layout,
+            blur_levels: TransparencySettings::default().blur_levels,
+            levels: None,
+            first_level: None,
+            no_background,
+            glass: helio_core::SceneBufferLiveness::with_row_predicate(row_is_glass),
         }
     }
+
+    /// Blur rough glass with `settings`' levels (0: none, no copy made).
+    pub fn with_settings(mut self, settings: TransparencySettings) -> Self {
+        self.blur_levels = settings.blur_levels;
+        self
+    }
+
+    /// The blur levels for a frame of `width` x `height`, made or remade.
+    fn levels_for(&mut self, device: &wgpu::Device, width: u32, height: u32) -> &BlurLevels {
+        let size = [(width / 2).max(1), (height / 2).max(1)];
+        let count = self
+            .blur_levels
+            .min(32 - size[0].min(size[1]).leading_zeros())
+            .max(1);
+        let stale = self.levels.as_ref().is_none_or(|levels| {
+            levels.size != size || levels.levels.len() as u32 != count
+        });
+        if stale {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("Transparent background blur levels"),
+                size: wgpu::Extent3d {
+                    width: size[0],
+                    height: size[1],
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: count,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: BLUR_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let levels: Vec<_> = (0..count)
+                .map(|level| {
+                    texture.create_view(&wgpu::TextureViewDescriptor {
+                        label: Some("Transparent background blur level"),
+                        base_mip_level: level,
+                        mip_level_count: Some(1),
+                        ..Default::default()
+                    })
+                })
+                .collect();
+            let from_level = levels[..levels.len() - 1]
+                .iter()
+                .map(|source| self.blur_group(device, source))
+                .collect();
+            self.levels = Some(BlurLevels {
+                all: texture.create_view(&Default::default()),
+                _texture: texture,
+                levels,
+                from_level,
+                size,
+            });
+            self.bindings = None;
+        }
+        self.levels.as_ref().expect("made above")
+    }
+
+    fn blur_group(&self, device: &wgpu::Device, source: &wgpu::TextureView) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Transparent background blur BG"),
+            layout: &self.blur_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(source),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+            ],
+        })
+    }
+}
+
+/// The blur levels' format: scene-linear colour, filterable and renderable
+/// everywhere.
+const BLUR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+
+/// A colour attachment of `view` cleared to transparent.
+fn cleared(view: &wgpu::TextureView) -> [Option<wgpu::RenderPassColorAttachment<'_>>; 1] {
+    [Some(wgpu::RenderPassColorAttachment {
+        view,
+        resolve_target: None,
+        depth_slice: None,
+        ops: wgpu::Operations {
+            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+            store: wgpu::StoreOp::Store,
+        },
+    })]
 }
 
 impl RenderPass for TransparentCompositePass {
@@ -612,8 +913,13 @@ impl RenderPass for TransparentCompositePass {
         "TransparentCompositePass"
     }
 
+    fn scene_buffers(&self) -> &'static [&'static str] {
+        const LIST: &[&str] = &[helio_mats::MATERIALS.name()];
+        LIST
+    }
+
     fn reads(&self) -> &'static [&'static str] {
-        let mut reads = vec![self.input, OIT_ACCUMULATION, OIT_REVEALAGE];
+        let mut reads = vec![self.input, OIT_ACCUMULATION, OIT_TRANSMITTANCE, OIT_REFRACTION];
         reads.extend(self.input_alias);
         helio_frame_api::static_names(&reads)
     }
@@ -628,55 +934,91 @@ impl RenderPass for TransparentCompositePass {
             builder.read(alias);
         }
         builder.read(OIT_ACCUMULATION);
-        builder.read(OIT_REVEALAGE);
+        builder.read(OIT_TRANSMITTANCE);
+        builder.read(OIT_REFRACTION);
         builder.write_color_raw(self.output, self.format, ResourceSize::MatchSurface);
+    }
+
+    fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
+        self.glass.update(
+            ctx.device,
+            ctx.queue,
+            ctx.scene_buffers.get(helio_mats::MATERIALS.key()),
+        );
+        Ok(())
     }
 
     fn render_pass_descriptor_with_storage<'a>(
         &'a self,
         _target: &'a wgpu::TextureView,
         _depth: &'a wgpu::TextureView,
-        resources: &'a helio_core::ResourceRegistry<'a>,
-        storage: &'a mut helio_core::RenderFrameStorage,
+        _resources: &'a helio_core::ResourceRegistry<'a>,
+        _storage: &'a mut helio_core::RenderFrameStorage,
     ) -> Option<wgpu::RenderPassDescriptor<'a>> {
-        let target = resources.texture_view(helio_core::ResourceKey::new(self.output))?;
-        let attachments: &'a [Option<wgpu::RenderPassColorAttachment<'a>>] = storage
-            .retain_boxed_slice(Box::new([Some(wgpu::RenderPassColorAttachment {
-                view: target,
-                resolve_target: None,
-                depth_slice: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    store: wgpu::StoreOp::Store,
-                },
-            })]));
-        Some(wgpu::RenderPassDescriptor {
-            label: Some("Transparent OIT Composite"),
-            color_attachments: attachments,
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        })
+        // It opens its own passes: the blur levels, then the composite.
+        None
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
-        let views = [
+        let view = |name: &'static str| {
             ctx.registry
-                .get::<&wgpu::TextureView>(helio_core::ResourceKey::new(self.input))
-                .ok_or_else(|| helio_core::Error::ResourceNotFound(self.input.to_string()))?
-                .clone(),
-            ctx.registry
-                .get::<&wgpu::TextureView>(helio_core::ResourceKey::new(OIT_ACCUMULATION))
-                .ok_or_else(|| helio_core::Error::ResourceNotFound(OIT_ACCUMULATION.to_string()))?
-                .clone(),
-            ctx.registry
-                .get::<&wgpu::TextureView>(helio_core::ResourceKey::new(OIT_REVEALAGE))
-                .ok_or_else(|| helio_core::Error::ResourceNotFound(OIT_REVEALAGE.to_string()))?
-                .clone(),
-        ];
+                .get::<&wgpu::TextureView>(helio_core::ResourceKey::new(name))
+                .map(|view| (*view).clone())
+                .ok_or_else(|| helio_core::Error::ResourceNotFound(name.to_string()))
+        };
+        let scene = view(self.input)?;
+        let accumulation = view(OIT_ACCUMULATION)?;
+        let transmittance = view(OIT_TRANSMITTANCE)?;
+        let refraction = view(OIT_REFRACTION)?;
+        let output = view(self.output)?;
+
+        // The blur levels, while the scene has glass to blur behind.
+        let glass = ctx
+            .scene_buffers
+            .get(helio_mats::MATERIALS.key())
+            .is_some_and(|materials| self.glass.maybe_live(materials));
+        if self.blur_levels == 0 || !glass {
+            if self.levels.take().is_some() {
+                self.bindings = None;
+                self.first_level = None;
+            }
+        } else {
+            let device = ctx.device.clone();
+            self.levels_for(&device, ctx.width, ctx.height);
+            if self.first_level.as_ref().map(|(view, _)| view) != Some(&scene) {
+                let group = self.blur_group(&device, &scene);
+                self.first_level = Some((scene.clone(), group));
+            }
+            let levels = self.levels.as_ref().expect("made above");
+            for (index, target) in levels.levels.iter().enumerate() {
+                let group = if index == 0 {
+                    &self.first_level.as_ref().expect("made above").1
+                } else {
+                    &levels.from_level[index - 1]
+                };
+                let attachments = cleared(target);
+                let descriptor = wgpu::RenderPassDescriptor {
+                    label: Some("Transparent background blur level"),
+                    color_attachments: &attachments,
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                };
+                let mut pass = ctx.begin_render_pass(&descriptor);
+                pass.set_pipeline(&self.blur_pipeline);
+                pass.set_bind_group(0, group, &[]);
+                pass.draw(0..3, 0..1);
+            }
+        }
+
+        let background = self
+            .levels
+            .as_ref()
+            .map_or_else(|| self.no_background.clone(), |levels| levels.all.clone());
+        let views = [scene, accumulation, transmittance, refraction, background];
         if self.bindings.as_ref().map(|(old, _)| old) != Some(&views) {
-            let entries: Vec<_> = views
+            let mut entries: Vec<_> = views
                 .iter()
                 .enumerate()
                 .map(|(binding, view)| wgpu::BindGroupEntry {
@@ -684,6 +1026,10 @@ impl RenderPass for TransparentCompositePass {
                     resource: wgpu::BindingResource::TextureView(view),
                 })
                 .collect();
+            entries.push(wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::Sampler(&self.sampler),
+            });
             self.bindings = Some((
                 views.clone(),
                 ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -693,9 +1039,19 @@ impl RenderPass for TransparentCompositePass {
                 }),
             ));
         }
-        let mut pass = ctx.render_cmds().unwrap();
+        let attachments = cleared(&output);
+        let descriptor = wgpu::RenderPassDescriptor {
+            label: Some("Transparent OIT Composite"),
+            color_attachments: &attachments,
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        };
+        let group = self.bindings.as_ref().expect("made above").1.clone();
+        let mut pass = ctx.begin_render_pass(&descriptor);
         pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &self.bindings.as_ref().unwrap().1, &[]);
+        pass.set_bind_group(0, &group, &[]);
         pass.draw(0..3, 0..1);
         Ok(())
     }
@@ -752,7 +1108,7 @@ impl RenderPass for TransparentPass {
             return &[];
         }
         let mut writes = Vec::with_capacity(3);
-        writes.extend([OIT_ACCUMULATION, OIT_REVEALAGE]);
+        writes.extend([OIT_ACCUMULATION, OIT_TRANSMITTANCE, OIT_REFRACTION]);
         if self.reactive_mask {
             writes.push(helio_frame_api::color::REACTIVE_MASK);
         }
@@ -768,16 +1124,9 @@ impl RenderPass for TransparentPass {
             builder.read("culled_batch");
             return;
         }
-        builder.write_color_raw(
-            OIT_ACCUMULATION,
-            wgpu::TextureFormat::Rgba16Float,
-            ResourceSize::MatchSurface,
-        );
-        builder.write_color_raw(
-            OIT_REVEALAGE,
-            wgpu::TextureFormat::R16Float,
-            ResourceSize::MatchSurface,
-        );
+        builder.write_color_raw(OIT_ACCUMULATION, ACCUMULATION_FORMAT, ResourceSize::MatchSurface);
+        builder.write_color_raw(OIT_TRANSMITTANCE, TRANSMITTANCE_FORMAT, ResourceSize::MatchSurface);
+        builder.write_color_raw(OIT_REFRACTION, REFRACTION_FORMAT, ResourceSize::MatchSurface);
         if self.reactive_mask {
             builder.write_color_raw(
                 helio_frame_api::color::REACTIVE_MASK,
@@ -794,6 +1143,7 @@ impl RenderPass for TransparentPass {
         builder.read(helio_light_api::CLUSTER_LIGHT_GRID);
         builder.read_optional(helio_frame_api::lighting::sky::SKY_FRAME);
         builder.read_optional(helio_frame_api::lighting::sky::SKY_TABLE);
+        builder.read_optional(helio_frame_api::lighting::sky::SKY_RADIANCE);
         if self.shadows.is_some() {
             helio_light_api::ForwardShadows::declare(builder);
         }
@@ -827,9 +1177,9 @@ impl RenderPass for TransparentPass {
                 num_tiles_y,
                 screen_width: ctx.width as f32,
                 screen_height: ctx.height as f32,
-                _pad0: 0,
+                refraction: u32::from(self.settings.refraction),
                 time: ctx.time,
-                _pad1: 0,
+                blur_levels: self.settings.blur_levels as f32,
                 _pad2: 0,
             }),
         );
@@ -861,7 +1211,9 @@ impl RenderPass for TransparentPass {
         }
         let accumulation =
             resources.texture_view(helio_core::ResourceKey::new(OIT_ACCUMULATION))?;
-        let revealage = resources.texture_view(helio_core::ResourceKey::new(OIT_REVEALAGE))?;
+        let transmittance =
+            resources.texture_view(helio_core::ResourceKey::new(OIT_TRANSMITTANCE))?;
+        let refraction = resources.texture_view(helio_core::ResourceKey::new(OIT_REFRACTION))?;
         let mut attachments = vec![
             Some(wgpu::RenderPassColorAttachment {
                 view: accumulation,
@@ -872,12 +1224,22 @@ impl RenderPass for TransparentPass {
                     store: wgpu::StoreOp::Store,
                 },
             }),
+            // Nothing in front yet: the scene behind is kept whole.
             Some(wgpu::RenderPassColorAttachment {
-                view: revealage,
+                view: transmittance,
                 resolve_target: None,
                 depth_slice: None,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+                    store: wgpu::StoreOp::Store,
+                },
+            }),
+            Some(wgpu::RenderPassColorAttachment {
+                view: refraction,
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                     store: wgpu::StoreOp::Store,
                 },
             }),
@@ -899,17 +1261,11 @@ impl RenderPass for TransparentPass {
         Some(wgpu::RenderPassDescriptor {
             label: Some("Transparent"),
             color_attachments,
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                // The graph-provided depth view matches the active scene
-                // resolution. FULL_RES_DEPTH can be larger when rendering
-                // the scene at a reduced scale.
-                view: depth,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                }),
-                stencil_ops: None,
-            }),
+            // The graph-provided depth view matches the active scene
+            // resolution (FULL_RES_DEPTH can be larger when rendering the
+            // scene at a reduced scale). Read-only: the layers test against it
+            // and glass samples it (how far the scene behind is).
+            depth_stencil_attachment: Some(helio_mats::feedback::depth_attachment(depth)),
             timestamp_writes: self.timing_query.as_ref().map(|query| {
                 wgpu::RenderPassTimestampWrites {
                     query_set: query,
@@ -1107,6 +1463,13 @@ impl RenderPass for TransparentPass {
             sky(helio_frame_api::lighting::sky::SKY_FRAME, &self.no_sky[0]),
             sky(helio_frame_api::lighting::sky::SKY_TABLE, &self.no_sky[1]),
         ];
+        let sky_radiance = ctx
+            .registry
+            .get::<&wgpu::TextureView>(helio_core::ResourceKey::new(
+                helio_frame_api::lighting::sky::SKY_RADIANCE,
+            ))
+            .map_or_else(|| self.no_sky_radiance.clone(), |view| (*view).clone());
+        let bg0_key = (bg0_key, [sky_radiance, ctx.depth.clone()]);
         if self.bind_group_key.as_ref() != Some(&bg0_key) {
             self.bind_group = Some(ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("Transparent BG 0"),
@@ -1126,19 +1489,31 @@ impl RenderPass for TransparentPass {
                     },
                     wgpu::BindGroupEntry {
                         binding: 3,
-                        resource: bg0_key[2].as_entire_binding(),
+                        resource: bg0_key.0[2].as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 4,
-                        resource: bg0_key[3].as_entire_binding(),
+                        resource: bg0_key.0[3].as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 5,
-                        resource: bg0_key[4].as_entire_binding(),
+                        resource: bg0_key.0[4].as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 6,
-                        resource: bg0_key[5].as_entire_binding(),
+                        resource: bg0_key.0[5].as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: wgpu::BindingResource::TextureView(&bg0_key.1[0]),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: wgpu::BindingResource::Sampler(&self.sky_radiance_sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 9,
+                        resource: wgpu::BindingResource::TextureView(&bg0_key.1[1]),
                     },
                 ],
             }));
@@ -1267,28 +1642,20 @@ impl TransparentPass {
         if self.pipelines.contains(&key) {
             return;
         }
-        // Ids from `FIRST_CUSTOM_MATERIAL_CLASS` up are user-registered custom
-        // templates that live in the shared scene-wide registry; class 0 is
-        // this pass's own transparent base.
-        let shared = if key.template_id >= helio_mats::FIRST_CUSTOM_MATERIAL_CLASS {
-            self.shared_registry.clone()
-        } else {
-            None
-        };
+        // The material's surface template as the G-buffer has it: the
+        // materials' shared registry (built-ins and custom classes), else the
+        // built-ins; an unknown class (a graph's custom one) shades with
+        // class 0, its graph composed into it.
+        let shared = self.shared_registry.clone();
         let guard = shared.as_ref().map(|shared| shared.read().unwrap());
         let template = guard
             .as_ref()
-            .and_then(|guard| guard.get(key.template_id))
+            .and_then(|guard| guard.get(key.template_id).or_else(|| guard.get(0)))
+            .or_else(|| self.local_templates.get(key.template_id))
             .unwrap_or_else(|| {
-                if key.template_id >= helio_mats::FIRST_CUSTOM_MATERIAL_CLASS {
-                    log::debug!(
-                        "[Transparent] template class {} not found, falling back to class 0",
-                        key.template_id
-                    );
-                }
                 self.local_templates
                     .get(0)
-                    .expect("the default transparent template (class 0)")
+                    .expect("the default surface template (class 0)")
             })
             .clone();
         drop(guard);
@@ -1305,6 +1672,8 @@ impl TransparentPass {
         let role = self.role;
         let feedback = role == helio_mats::ProgramRole::Feedback;
         let shadowed = self.shadows.is_some();
+        let double_sided = key.feature_flags & helio_mats::FLAG_DOUBLE_SIDED != 0;
+        let front_face = helio_mesh_api::front_face(wgpu::FrontFace::Ccw, key.feature_flags);
         let specular_aa = self.specular_aa.constants();
         let feedback_layout = self.feedback_layout;
         let label = format!(
@@ -1321,28 +1690,7 @@ impl TransparentPass {
                     // The pass's pixels are larger than the frame's.
                     fragment_constants.extend(helio_mats::feedback::fragment_constants_for(feedback_layout));
                 }
-                let mut snippets = vec![
-                    helio_mesh_api::DRAW_ROWS_SNIPPET,
-                    helio_mesh_api::SKINNING_SNIPPET,
-                    helio_frame_api::rays::stream::SNIPPET,
-                    helio_light_api::LIGHT_LIST_SNIPPET,
-                    helio_light_api::LIGHT_FORWARD_SNIPPET,
-                    helio_frame_api::gbuffer::BSDF_SNIPPET,
-                    helio_frame_api::media::SNIPPET,
-                    helio_frame_api::lighting::sky::SKY_SNIPPET,
-                    helio_frame_api::lighting::sky::SKY_TABLE_SNIPPET,
-                    helio_frame_api::lighting::sky::SURFACE_AMBIENT_SNIPPET,
-                ];
-                if shadowed {
-                    snippets.extend([
-                        helio_light_api::SHADOW_ATLAS_SNIPPET,
-                        helio_light_api::SHADOW_LOOKUP_SNIPPET,
-                        helio_light_api::SHADOW_FILTER_SNIPPET,
-                        helio_light_api::FORWARD_SHADOWS_SNIPPET,
-                    ]);
-                } else {
-                    snippets.push(helio_light_api::LIGHT_UNSHADOWED_SNIPPET);
-                }
+                let snippets = program_snippets(shadowed);
                 let source = helio_mats::radiant::compose_program(
                     &template,
                     program,
@@ -1385,13 +1733,19 @@ impl TransparentPass {
                 };
                 let mut targets = vec![
                     Some(wgpu::ColorTargetState {
-                        format: wgpu::TextureFormat::Rgba16Float,
+                        format: ACCUMULATION_FORMAT,
                         blend: Some(additive),
                         write_mask: wgpu::ColorWrites::ALL,
                     }),
+                    // Multiplied by what each layer lets through.
                     Some(wgpu::ColorTargetState {
-                        format: wgpu::TextureFormat::R16Float,
+                        format: TRANSMITTANCE_FORMAT,
                         blend: Some(reveal),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    }),
+                    Some(wgpu::ColorTargetState {
+                        format: REFRACTION_FORMAT,
+                        blend: Some(additive),
                         write_mask: wgpu::ColorWrites::ALL,
                     }),
                 ];
@@ -1444,9 +1798,14 @@ impl TransparentPass {
                             },
                             targets: &targets,
                         }),
+                        // A one-sided material shows its front only (as the
+                        // G-buffer draws it): a closed glass body is its front
+                        // faces, whose thickness stands for the volume behind
+                        // them.
                         primitive: wgpu::PrimitiveState {
                             topology: wgpu::PrimitiveTopology::TriangleList,
-                            cull_mode: None,
+                            front_face,
+                            cull_mode: (!double_sided).then_some(wgpu::Face::Back),
                             ..Default::default()
                         },
                         depth_stencil: Some(if feedback {

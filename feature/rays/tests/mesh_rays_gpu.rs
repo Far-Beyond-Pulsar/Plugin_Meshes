@@ -23,9 +23,10 @@ use helio_frame_api::rays::stream::{
     self, space_of_slot, RayClass, SceneHit, SceneRay, SceneSurface, Stream, StreamBuffers,
     TracerId, MASK_ALL, MASK_MOVABLE, MASK_STATIC, SPACE_ANY,
 };
+use helio_mats::{MaterialProgram, MaterialPrograms};
 use helio_mesh_api::{
-    RayInstance, RayProgram, RayPrograms, RayTransform, RAY_INSTANCE_MASKED, RAY_INSTANCE_PROXY,
-    RAY_INSTANCE_TWO_SIDED, RAY_SPACE_GROUP,
+    RayInstance, RayTransform, RAY_INSTANCE_MASKED, RAY_INSTANCE_PROXY, RAY_INSTANCE_TWO_SIDED,
+    RAY_SPACE_GROUP,
 };
 use helio_pass_mesh_rays::surfaces::MeshHitScene;
 use helio_pass_mesh_rays::{
@@ -94,7 +95,7 @@ struct Quad {
     uv: f32,
     flags: u32,
     material: u32,
-    program: RayProgram,
+    program: MaterialProgram,
     transmission: Vec3,
     transform: Mat4,
     mask: u8,
@@ -113,7 +114,7 @@ impl Default for Quad {
             uv: 1.0,
             flags: 0,
             material: 0,
-            program: RayProgram::TABLE,
+            program: MaterialProgram::TABLE,
             transmission: Vec3::ZERO,
             transform: Mat4::IDENTITY,
             mask: MASK_STATIC,
@@ -151,7 +152,7 @@ struct Scene {
     vertices: wgpu::Buffer,
     indices: wgpu::Buffer,
     proxies: Option<(wgpu::Buffer, wgpu::Buffer)>,
-    programs: RayPrograms,
+    programs: MaterialPrograms,
 }
 
 impl Scene {
@@ -214,7 +215,7 @@ fn scene(gpu: &Gpu, quads: &[Quad]) -> Scene {
     let mut proxy_vertices = Vec::<f32>::new();
     let mut proxy_indices = Vec::<u32>::new();
     let mut rows = Vec::new();
-    let mut programs = RayPrograms::default();
+    let mut programs = MaterialPrograms::default();
     for q in quads {
         let uvs = [[0.0, 0.0], [q.uv, 0.0], [q.uv, q.uv], [0.0, q.uv]];
         let (first_index, base_vertex) = if q.proxy() {
@@ -724,7 +725,7 @@ fn surfaces_of(
     bindings: StreamBindings<'_>,
     scene: Option<MeshHitScene<'_>>,
     materials: Option<(&wgpu::Buffer, helio_mats::MaterialTextureBindings<'_>)>,
-    programs: Option<&RayPrograms>,
+    programs: Option<&MaterialPrograms>,
     detail: SurfaceDetail,
 ) -> usize {
     if class != RayClass::Nearest {
@@ -736,14 +737,18 @@ fn surfaces_of(
         gpu.queue.write_buffer(buffer, offset, bytes)
     };
     // Ask once (starting the compiles), wait for them, ask again.
-    surfaces.set_programs(&gpu.device, programs, write);
+    surfaces
+        .dispatch()
+        .set_programs(&gpu.device, programs, write);
     shared.wait();
-    surfaces.set_programs(&gpu.device, programs, write);
+    surfaces
+        .dispatch()
+        .set_programs(&gpu.device, programs, write);
     surfaces.write_frame(frame, |buffer, bytes| {
         gpu.queue.write_buffer(buffer, 0, bytes)
     });
     surfaces.record(&gpu.device, cmds, bindings, scene, materials);
-    surfaces.bin_count()
+    surfaces.dispatch().bin_count()
 }
 
 // ── The CPU reference ───────────────────────────────────────────────────────
@@ -1826,7 +1831,7 @@ fn rays_onto(quads: usize, n: usize, spread: f32) -> Vec<SceneRay> {
 }
 
 /// Quads side by side along x (3 m apart), each with `program`.
-fn side_by_side(programs: &[RayProgram]) -> Vec<Quad> {
+fn side_by_side(programs: &[MaterialProgram]) -> Vec<Quad> {
     programs
         .iter()
         .enumerate()
@@ -1850,22 +1855,22 @@ fn side_by_side(programs: &[RayProgram]) -> Vec<Quad> {
 fn hits_are_shaded_by_their_material_program() {
     let Some(gpu) = gpu() else { return };
     let programs = [
-        RayProgram::TABLE,
-        RayProgram {
+        MaterialProgram::TABLE,
+        MaterialProgram {
             template: helio_mats::MATERIAL_CLASS_CLEAR_COAT,
             graph_hash: 0,
         },
-        RayProgram {
+        MaterialProgram {
             template: helio_mats::MATERIAL_CLASS_FOLIAGE,
             graph_hash: 0,
         },
         // A graph whose source is not registered: waits, the table shades.
-        RayProgram {
+        MaterialProgram {
             template: 0,
             graph_hash: 0x5eed_0000_dead_beef,
         },
         // A custom class no registry holds: the table's.
-        RayProgram {
+        MaterialProgram {
             template: helio_mats::FIRST_CUSTOM_MATERIAL_CLASS + 900,
             graph_hash: 0,
         },
@@ -2093,7 +2098,7 @@ fn hit_surface_cost() {
     row.tex_roughness = 0;
     row.flags = helio_mats::FLAG_HAS_NORMAL_MAP;
     // Graph programs: each sets its own colour (registered sources).
-    let graph = |k: u32| RayProgram {
+    let graph = |k: u32| MaterialProgram {
         template: 0,
         graph_hash: 0x6a5e_0000_0000_0000 | u64::from(k),
     };
@@ -2138,13 +2143,18 @@ fn hit_surface_cost() {
     println!("|---|---|---|---|---|---|---|---|");
     // (what, programs present, program of quad k, programs present that
     // no quad uses).
-    type ProgramOf = Box<dyn Fn(u32) -> RayProgram>;
-    let cases: Vec<(&str, u32, ProgramOf, Vec<RayProgram>)> = vec![
-        ("table alone", 1, Box::new(|_| RayProgram::TABLE), vec![]),
+    type ProgramOf = Box<dyn Fn(u32) -> MaterialProgram>;
+    let cases: Vec<(&str, u32, ProgramOf, Vec<MaterialProgram>)> = vec![
+        (
+            "table alone",
+            1,
+            Box::new(|_| MaterialProgram::TABLE),
+            vec![],
+        ),
         (
             "table, an unused program present",
             2,
-            Box::new(|_| RayProgram::TABLE),
+            Box::new(|_| MaterialProgram::TABLE),
             vec![graph(1)],
         ),
         (
@@ -2152,7 +2162,7 @@ fn hit_surface_cost() {
             64,
             Box::new(move |k| {
                 if k % 2 == 0 {
-                    RayProgram::TABLE
+                    MaterialProgram::TABLE
                 } else {
                     graph(1)
                 }
@@ -2164,7 +2174,7 @@ fn hit_surface_cost() {
             2,
             Box::new(move |k| {
                 if k % 2 == 0 {
-                    RayProgram::TABLE
+                    MaterialProgram::TABLE
                 } else {
                     graph(1)
                 }
@@ -2176,7 +2186,7 @@ fn hit_surface_cost() {
             8,
             Box::new(move |k| {
                 if k % 8 == 0 {
-                    RayProgram::TABLE
+                    MaterialProgram::TABLE
                 } else {
                     graph(k % 8)
                 }
@@ -2188,7 +2198,7 @@ fn hit_surface_cost() {
             64,
             Box::new(move |k| {
                 if k % 64 == 0 {
-                    RayProgram::TABLE
+                    MaterialProgram::TABLE
                 } else {
                     graph(k % 64)
                 }
@@ -2243,9 +2253,13 @@ fn hit_surface_cost() {
                 MeshHitSurfaces::new(&gpu.device, programs_shared.clone(), detail, MESHES);
             let write =
                 |b: &wgpu::Buffer, o: u64, bytes: &[u8]| gpu.queue.write_buffer(b, o, bytes);
-            surfaces.set_programs(&gpu.device, Some(&scene.programs), write);
+            surfaces
+                .dispatch()
+                .set_programs(&gpu.device, Some(&scene.programs), write);
             programs_shared.wait();
-            surfaces.set_programs(&gpu.device, Some(&scene.programs), write);
+            surfaces
+                .dispatch()
+                .set_programs(&gpu.device, Some(&scene.programs), write);
             surfaces.write_frame(1, |b, bytes| gpu.queue.write_buffer(b, 0, bytes));
             // One frame whose bin counts come back, as a running stream's
             // do: programs present without hits then take no bin.
@@ -2259,14 +2273,18 @@ fn hit_surface_cost() {
             );
             gpu.queue.submit([encoder.finish()]);
             for _ in 0..2 {
-                surfaces.set_programs(&gpu.device, Some(&scene.programs), write);
+                surfaces
+                    .dispatch()
+                    .set_programs(&gpu.device, Some(&scene.programs), write);
                 gpu.device
                     .poll(wgpu::PollType::wait_indefinitely())
                     .unwrap();
             }
-            surfaces.set_programs(&gpu.device, Some(&scene.programs), write);
+            surfaces
+                .dispatch()
+                .set_programs(&gpu.device, Some(&scene.programs), write);
             surfaces.write_frame(1, |b, bytes| gpu.queue.write_buffer(b, 0, bytes));
-            bins = surfaces.bin_count();
+            bins = surfaces.dispatch().bin_count();
             // 24 pipelined frames of 16 runs each (the GPU kept busy), the
             // last two runs of each frame timed stage by stage. A pass's
             // beginning timestamp may be written before the work ahead of
@@ -2284,7 +2302,7 @@ fn hit_surface_cost() {
                 let mut encoder = gpu.device.create_command_encoder(&Default::default());
                 for run in 0..RUNS {
                     let timed = frame >= 8 && run >= RUNS - 2;
-                    surfaces.set_stage_timestamps(
+                    surfaces.dispatch().set_stage_timestamps(
                         timed.then(|| (queries.clone(), (frame - 8) * 16 + 8 * (run + 2 - RUNS))),
                     );
                     let mut cmds = helio_core::CommandRecorder::from_encoder(&mut encoder);
@@ -2298,7 +2316,7 @@ fn hit_surface_cost() {
                 }
                 gpu.queue.submit([encoder.finish()]);
             }
-            surfaces.set_stage_timestamps(None);
+            surfaces.dispatch().set_stage_timestamps(None);
             let resolve = gpu.device.create_buffer(&wgpu::BufferDescriptor {
                 label: None,
                 size: u64::from(FRAMES) * 128,
@@ -2313,7 +2331,7 @@ fn hit_surface_cost() {
             // Per stage (count, prefix, scatter, shading), from pass ends:
             // f[0..8] the run before, f[8..16] the timed run; an end is at
             // 2 * stage + 1.
-            let binned = surfaces.bin_count() > 1;
+            let binned = surfaces.dispatch().bin_count() > 1;
             let stage = |k: usize| {
                 let mut ms: Vec<f64> = stamps
                     .chunks(16)
@@ -2344,7 +2362,7 @@ fn hit_surface_cost() {
                 // Each bin in a pass of its own, its end stamped: a bin's
                 // time is its end less the bin before's (the median over
                 // frames of 16 runs, the last run stamped).
-                let n = surfaces.bin_count() as u32;
+                let n = surfaces.dispatch().bin_count() as u32;
                 let queries = gpu.device.create_query_set(&wgpu::QuerySetDescriptor {
                     label: None,
                     ty: wgpu::QueryType::Timestamp,
@@ -2353,7 +2371,7 @@ fn hit_surface_cost() {
                 for frame in 0..FRAMES + 8 {
                     let mut encoder = gpu.device.create_command_encoder(&Default::default());
                     for run in 0..RUNS {
-                        surfaces.set_bin_timestamps(
+                        surfaces.dispatch().set_bin_timestamps(
                             (frame >= 8 && run == RUNS - 1)
                                 .then(|| (queries.clone(), (frame - 8) * n)),
                         );
@@ -2367,7 +2385,7 @@ fn hit_surface_cost() {
                     }
                     gpu.queue.submit([encoder.finish()]);
                 }
-                surfaces.set_bin_timestamps(None);
+                surfaces.dispatch().set_bin_timestamps(None);
                 let resolve = gpu.device.create_buffer(&wgpu::BufferDescriptor {
                     label: None,
                     size: u64::from(FRAMES * n) * 8,
@@ -3481,7 +3499,13 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             100.0,
         );
         let mut rays = SceneDbRayTracing::partial(device.clone(), queue.clone());
-        for _ in 0..4 {
+        for frame in 0..5 {
+            // Frame statistics come back without waiting: before the last
+            // frame, let the earlier ones land, so `latest` is a frame that
+            // ran the compiled program.
+            if frame == 4 {
+                device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            }
             scene.world.flush_gpu_mirror(&queue);
             rays.prepare(&scene.world).unwrap();
             rays.publish(&mut renderer);

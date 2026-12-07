@@ -233,3 +233,30 @@ fn the_shading_group_binds_no_recording() {
         }
     }
 }
+
+/// A material graph that sets its transmission (`GRAPH_TRANSMISSION_BODY`)
+/// composes into the default template's override point and validates in every
+/// binding mode and role: the surface it makes is the frame's two-sided one.
+#[test]
+fn a_transmitting_graph_composes_into_the_default_template() {
+    let registry = RadiantTemplateRegistry::new();
+    let template = registry.get(helio_mats::MATERIAL_CLASS_DEFAULT).expect("the default template");
+    let graph = format!(
+        "/*RADIANT_GRAPH_DECLARATIONS*/\n\n/*RADIANT_GRAPH_BODY*/\nalbedo = vec4<f32>(0.2, 0.5, 0.1, 1.0);{}",
+        helio_mats::radiant::GRAPH_TRANSMISSION_BODY
+    );
+    for config in configs() {
+        for role in [ProgramRole::Shading, ProgramRole::Feedback] {
+            let source = helio_mats::radiant::compose_program(
+                template,
+                FORWARD_PROGRAM,
+                &graph,
+                &FORWARD_PROGRAM_SNIPPETS,
+                config,
+                role,
+            );
+            assert!(source.contains("SURFACE_FLAG_TWO_SIDED"), "the override body is composed in");
+            reached(&source, "a transmitting graph");
+        }
+    }
+}

@@ -57,6 +57,14 @@ pub struct VgRasterConfig {
     /// what its instance's chain shows (`shaders/vg_chain_clip.wgsl`, group 3,
     /// [`VgChainClip`]).
     pub chain_clip: bool,
+    /// The software kernels count each tile's triangles and pixel hits, which only
+    /// the dense-tile classification reads. Turn it off while nothing consumes that
+    /// classification (Tier 3 off, no debug view): the counters are contended
+    /// atomics on a few thousand words and the pixels do not depend on them.
+    pub count_tiles: bool,
+    /// The impostor switch the run dissolves its instances at
+    /// (`vg_dissolved`); a zero `dissolve_band` dissolves nothing.
+    pub impostor_switch: helio_mesh_api::ImpostorSwitch,
 }
 
 /// Calibration override (measurement runs only): a `u32` from the environment.
@@ -78,6 +86,8 @@ impl Default for VgRasterConfig {
             force_tile_fallback: false,
             clip: false,
             chain_clip: false,
+            count_tiles: true,
+            impostor_switch: helio_mesh_api::ImpostorSwitch::default(),
         }
     }
 }
@@ -418,22 +428,37 @@ fn module(device: &wgpu::Device, label: &str, src: String) -> wgpu::ShaderModule
         device,
         label,
         src.as_str(),
-        &[helio_portal_api::PORTAL_CHAIN_SNIPPET],
+        &[
+            helio_portal_api::PORTAL_CHAIN_SNIPPET,
+            helio_mesh_api::REPRESENTATION_SNIPPET,
+        ],
     )
 }
+/// `VG_DISSOLVE` (`vg_bindings.wgsl`) for a pipeline whose kernel tests
+/// `vg_dissolved`: on only when the switch has a dissolve band, so a run
+/// without one compiles the test away.
+fn dissolve_constants(config: &VgRasterConfig) -> [(&'static str, f64); 1] {
+    let on = config.impostor_switch.pixels > 0.0 && config.impostor_switch.dissolve_band > 0.0;
+    [("VG_DISSOLVE", if on { 1.0 } else { 0.0 })]
+}
+
 fn compute(
     device: &wgpu::Device,
     label: &str,
     layout: &wgpu::PipelineLayout,
     module: &wgpu::ShaderModule,
     entry: &str,
+    constants: &[(&str, f64)],
 ) -> helio_core::shader::DeferredCompute {
     helio_core::shader::create_compute_pipeline_deferred(device, wgpu::ComputePipelineDescriptor {
         label: Some(label),
         layout: Some(layout),
         module,
         entry_point: Some(entry),
-        compilation_options: Default::default(),
+        compilation_options: wgpu::PipelineCompilationOptions {
+            constants,
+            ..Default::default()
+        },
         cache: None,
     })
 }
@@ -495,6 +520,7 @@ impl VgRaster {
         let bgl0_vertex = bgl(device, "VG Raster G0 (vertex)", &group0(v));
         let bgl0_compute = bgl(device, "VG Raster G0 (compute)", &group0(c));
         let clip = config.chain_clip;
+        let dissolve = dissolve_constants(&config);
         let clip_bgl = clip.then(|| {
             (
                 clip_layout(
@@ -525,10 +551,13 @@ impl VgRaster {
                 module: &hw_mod,
                 entry_point: Some("fs_main"),
                 compilation_options: wgpu::PipelineCompilationOptions {
-                    constants: &[(
-                        helio_frame_api::view::CLIP_CONSTANT,
-                        if config.clip { 1.0 } else { 0.0 },
-                    )],
+                    constants: &[
+                        (
+                            helio_frame_api::view::CLIP_CONSTANT,
+                            if config.clip { 1.0 } else { 0.0 },
+                        ),
+                        dissolve_constants(&config)[0],
+                    ],
                     ..Default::default()
                 },
                 targets: &[Some(wgpu::ColorTargetState {
@@ -576,7 +605,7 @@ impl VgRaster {
             );
             (
                 Some(Sw64 {
-                    pipeline: compute(device, "VG SW Raster", &pl, &m, "sw_raster_main"),
+                    pipeline: compute(device, "VG SW Raster", &pl, &m, "sw_raster_main", &dissolve),
                     bgl1,
                 }),
                 None,
@@ -615,9 +644,9 @@ impl VgRaster {
             (
                 None,
                 Some(TileFallback {
-                    bin: compute(device, "VG SW Bin", &bpl, &bm, "sw_bin_main"),
+                    bin: compute(device, "VG SW Bin", &bpl, &bm, "sw_bin_main", &[]),
                     bin_bgl1,
-                    raster: compute(device, "VG Tile Raster", &tpl, &tm, "tile_raster_main"),
+                    raster: compute(device, "VG Tile Raster", &tpl, &tm, "tile_raster_main", &dissolve),
                     raster_bgl1,
                 }),
             )
@@ -646,6 +675,7 @@ impl VgRaster {
             &cpl,
             &cm,
             "classify_kept_main",
+            &[],
         );
         let classify_new = compute(
             device,
@@ -653,8 +683,9 @@ impl VgRaster {
             &cpl,
             &cm,
             "classify_new_main",
+            &[],
         );
-        let classify_args = compute(device, "VG Dense Args", &cpl, &cm, "dense_args_main");
+        let classify_args = compute(device, "VG Dense Args", &cpl, &cm, "dense_args_main", &[]);
         Self {
             config,
             hw,
@@ -716,10 +747,13 @@ impl VgRaster {
                     module: &hw_mod,
                     entry_point: Some("fs_masked"),
                     compilation_options: wgpu::PipelineCompilationOptions {
-                        constants: &[(
-                            helio_frame_api::view::CLIP_CONSTANT,
-                            if self.config.clip { 1.0 } else { 0.0 },
-                        )],
+                        constants: &[
+                            (
+                                helio_frame_api::view::CLIP_CONSTANT,
+                                if self.config.clip { 1.0 } else { 0.0 },
+                            ),
+                            dissolve_constants(&self.config)[0],
+                        ],
                         ..Default::default()
                     },
                     targets: &[Some(wgpu::ColorTargetState {
@@ -770,6 +804,7 @@ impl VgRaster {
                         &pl,
                         &m,
                         "sw_raster_masked_main",
+                        &dissolve_constants(&self.config),
                     ),
                     alpha_bgl,
                 )
@@ -846,10 +881,17 @@ impl VgRaster {
                 VgRasterParams::FLAG_CULL_BACK
             } else {
                 0
+            } | if self.config.count_tiles {
+                VgRasterParams::FLAG_COUNT_TILES
+            } else {
+                0
             },
             tile_bin_cap: self.config.tile_bin_cap,
             view_index: i.view_index,
             sw_meta_word: i.sw_meta_offset_words,
+            switch_pixels: self.config.impostor_switch.pixels,
+            dissolve_band: self.config.impostor_switch.dissolve_band,
+            _pad: [0; 2],
         };
         queue.write_buffer(&t.params[slot], 0, bytemuck::bytes_of(&params));
         if let Some(mi) = &i.masked {

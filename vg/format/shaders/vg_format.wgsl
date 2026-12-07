@@ -14,6 +14,9 @@ const VG_INST_SHADOW_CASTER: u32 = 2u;
 const VG_INST_FORCE_ROOT_ONLY: u32 = 4u;
 const VG_INST_LOD_SUPPRESS: u32 = 8u;
 const VG_INST_CONE_CULL: u32 = 16u;
+// A baked impostor of the mesh is ready: a view it takes the instance over in
+// draws no clusters of it (`mesh_impostor_takes`).
+const VG_INST_IMPOSTOR: u32 = 32u;
 const VG_INST_TIER_SHIFT: u32 = 8u;
 const VG_INST_TIER_MASK: u32 = 3u;
 const VG_INST_SECTION_SHIFT: u32 = 16u;

@@ -568,6 +568,8 @@ pub const INST_FORCE_ROOT_ONLY: u32 = 4;
 /// Set on VG-active instances: the authored-LOD selection must skip them.
 pub const INST_LOD_SUPPRESS: u32 = 8;
 pub const INST_CONE_CULL: u32 = 16;
+/// A baked impostor of the mesh is ready (`VG_INST_IMPOSTOR`).
+pub const INST_IMPOSTOR: u32 = 32;
 pub const INST_TIER_SHIFT: u32 = 8;
 /// The instance's material sections (`static_objects` rows from `object_row`,
 /// one per section), in `flags >> INST_SECTION_SHIFT & INST_SECTION_MASK`:

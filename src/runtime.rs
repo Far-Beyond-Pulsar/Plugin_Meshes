@@ -4,6 +4,7 @@
 use engine_backend::scene::ObjectJoinRegistration;
 use engine_backend::scene::game_hooks::ContentReportRegistration;
 use engine_backend::services::memory_owners::MemoryOwnerRegistration;
+use engine_backend::services::vram::VramProviderRegistration;
 use engine_backend::scene::{ClassSpec, ComponentsBuilder};
 use engine_backend::subsystems::render::helio_renderer::{
     ContentGeometryRegistration, RenderHostPartRegistration,
@@ -147,6 +148,19 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         rows: meshes_component::virtual_geometry_host::memory_rows,
     });
 
+    // Each impostor atlas's memory, and its textures' claims on video memory.
+    p.add(MemoryOwnerRegistration {
+        origin: p.origin(),
+        owner: "Mesh impostors",
+        columns: meshes_component::impostor_host::MEMORY_COLUMNS,
+        rows: meshes_component::impostor_host::memory_rows,
+    });
+    p.add(VramProviderRegistration {
+        origin: p.origin(),
+        owner: "Mesh impostors",
+        claims: meshes_component::impostor_host::vram_claims,
+    });
+
     // The `project.virtual_geometry` settings.
     p.add(pulsar_settings::project::ProjectSettingsRegistration {
         origin: p.origin(),
@@ -160,6 +174,23 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         pulsar_settings::project::rendering::SettingsGroupRegistration {
             origin: p.origin(),
             group: &helio_pass_mesh_rays::RAY_TRACING,
+        },
+    );
+
+    // The project's `transparency` settings group: refraction and rough
+    // glass blur.
+    p.add(
+        pulsar_settings::project::rendering::SettingsGroupRegistration {
+            origin: p.origin(),
+            group: &helio_pass_transparent::TRANSPARENCY,
+        },
+    );
+
+    // The project's `impostors` settings group.
+    p.add(
+        pulsar_settings::project::rendering::SettingsGroupRegistration {
+            origin: p.origin(),
+            group: &helio_pass_impostor::IMPOSTORS,
         },
     );
 

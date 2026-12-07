@@ -10,7 +10,7 @@ use crate::material_converter::{convert_material, ConvertedMaterial, ConvertedTe
 use crate::texture_loader::{load_texture_upload, TextureSemantic};
 use crate::{camera_converter, light_converter, mesh_converter, CameraData, Result};
 
-/// Build a high-res checkerboard fallback matching Unreal Engine's style:
+/// Build a high-res checkerboard fallback matching the common game-engine style:
 ///   • 1024×1024, 8×8 grid of 128px tiles, 3px deep grout groove
 ///   • Tiles curve smoothly down into the groove (cosine easing over 12px)
 ///   • Normal map encodes the curved depression geometry
@@ -282,7 +282,7 @@ pub struct ConvertedMeshSection {
 
 /// A multi-material merged mesh (produced when [`crate::LoadConfig::merge_meshes`] is true).
 ///
-/// Mirrors Unreal Engine's Static Mesh sections: all sections share one vertex buffer.
+/// Mirrors static-mesh sections in common game engines: all sections share one vertex buffer.
 /// Use [`helio::Scene::insert_sectioned_mesh`] + [`helio::Scene::insert_sectioned_object`]
 /// to submit this to the GPU.
 pub struct ConvertedSectionedMesh {
