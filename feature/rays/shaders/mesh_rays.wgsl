@@ -11,7 +11,7 @@ enable wgpu_ray_query;
 // BLAS, `RayInstance::transmission`) are passed by nearest-hit rays and tint
 // occlusion rays. Cut-outs (`RAY_INSTANCE_MASKED`: alpha-tested materials,
 // non-opaque too) stop a ray only where their alpha says the surface is
-// (`cut_out_surface`).
+// (`cut_out_surface`; occlusion rays from either side, `cut_out_shadow`).
 //
 // A ray restricted to a coordinate space whose mask group other spaces
 // share (`RAY_SPACE_SHARED`: more traced spaces than the mask has groups) is
@@ -54,8 +54,9 @@ struct MeshRayFrame {
 }
 
 // Ray flags: every candidate to the any-hit loop; an occlusion ray ends at
-// its first opaque hit. (`MAX_CUT_OUTS`, `ray_row`, `is_cut_out`, `hash` and
-// `cut_out_surface` are the meshes api's `mesh_ray_cut_out`.)
+// its first opaque hit. (`MAX_CUT_OUTS`, `ray_row`, `is_cut_out`, `hash`,
+// `cut_out_surface` and `cut_out_shadow` are the meshes api's
+// `mesh_ray_cut_out`.)
 const FORCE_NON_OPAQUE: u32 = 0x02u;
 const FIRST_HIT: u32 = 0x04u;
 
@@ -149,7 +150,8 @@ fn transmittance(ray: SceneRay, seed: u32, cull: vec2<u32>) -> vec3<f32> {
         if by_space && other_space(ray, row) { continue; }
         if is_cut_out(row) {
             cut_outs++;
-            if cut_outs <= MAX_CUT_OUTS && !cut_out_surface(sheet, ray.dir, scene_ray_footprint(ray, sheet.t), seed) { continue; }
+            // A shadow ray: a cut-out casts from both sides (`cut_out_shadow`).
+            if cut_outs <= MAX_CUT_OUTS && !cut_out_shadow(sheet, ray.dir, scene_ray_footprint(ray, sheet.t), seed) { continue; }
             rayQueryTerminate(&q);
             return vec3<f32>(0.0);
         }
