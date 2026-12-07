@@ -4053,6 +4053,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                                 pdf_batch.header,
                                 pdf_batch.queries,
                                 pdf_batch.densities,
+                                pdf_batch.radiances,
                             ]);
                             build.graph.add_pass(Box::new(EmitterProbePass {
                                 lights: LightBatchBuffers::new(build.env.device, &batch),
