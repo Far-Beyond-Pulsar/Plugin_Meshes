@@ -67,7 +67,7 @@ pub(crate) struct BakeRequest {
 pub(crate) enum Update {
     /// Texels traced so far, of the atlas's.
     Progress(usize, usize),
-    /// Every texel, or why there will be no atlas. `batches` counts those
+    /// The traced sheet (`Plan::sheet`, every view placed), or why there will be no atlas. `batches` counts those
     /// traced, `again` those traced more than once.
     Done(Result<Vec<Texel>, String>, Tally),
 }
@@ -202,7 +202,9 @@ struct InFlight {
 /// A job being traced.
 struct Tracing {
     request: BakeRequest,
-    texels: Vec<Texel>,
+    /// Level 0 of the atlas, each accepted batch laid in where the atlas
+    /// holds it (`Plan::place`): the one copy of the traced views.
+    sheet: Vec<Texel>,
     done: usize,
     /// The first texel not yet handed out.
     next: u32,
@@ -332,7 +334,7 @@ impl Evaluation {
             };
             self.stalled = Duration::ZERO;
             self.tracing = Some(Tracing {
-                texels: vec![Texel::default(); request.job.plan.texels()],
+                sheet: request.job.plan.sheet(),
                 request,
                 done: 0,
                 next: 0,
@@ -357,7 +359,7 @@ impl Evaluation {
         };
         let tally = tracing.tally;
         if let Some(tracing) = self.tracing.take() {
-            let result = result.map(|()| tracing.texels);
+            let result = result.map(|()| tracing.sheet);
             // The task may have given the bake up.
             let _ = tracing.request.updates.send(Update::Done(result, tally));
         }
@@ -406,7 +408,7 @@ impl Evaluation {
                 progressed = true;
             } else {
                 let at = first as usize;
-                tracing.texels[at..at + answer.texels.len()].copy_from_slice(&answer.texels);
+                tracing.request.job.plan.place(&mut tracing.sheet, at, &answer.texels);
                 tracing.done += answer.texels.len();
                 tracing.accepted = true;
                 progressed = true;
@@ -414,12 +416,12 @@ impl Evaluation {
         }
         if progressed {
             self.stalled = Duration::ZERO;
-            let update = Update::Progress(tracing.done, tracing.texels.len());
+            let update = Update::Progress(tracing.done, tracing.request.job.plan.texels());
             if tracing.request.updates.send(update).is_err() {
                 return Err("cancelled".into());
             }
         }
-        if tracing.done == tracing.texels.len() {
+        if tracing.done == tracing.request.job.plan.texels() {
             return Ok(true);
         }
         if self.stalled >= STALL {
@@ -438,7 +440,7 @@ impl Evaluation {
         let ahead = if tracing.accepted { AHEAD } else { 1 };
         let (slots, programs): (Arc<[BakeSlot]>, _) = (slots.into(), Arc::new(programs));
         let verified = Arc::new(self.levels.clone());
-        let texels = tracing.texels.len() as u32;
+        let texels = tracing.request.job.plan.texels() as u32;
         while tracing.in_flight.len() < ahead {
             let (first, layers) = match tracing.again.pop_front() {
                 Some(again) => again,

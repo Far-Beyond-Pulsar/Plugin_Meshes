@@ -250,9 +250,11 @@ const DILATION: u32 = 8;
 /// `atlas` with the surface values of covered texels spread into the empty
 /// ones beside them, frame by frame, so that a filtered read at an edge mixes
 /// surface with surface. Coverage stays zero there.
-fn dilated(atlas: &[Texel], width: usize, frame: [usize; 2]) -> Vec<Texel> {
-    let mut out = atlas.to_vec();
-    let mut filled: Vec<bool> = atlas.iter().map(|t| t.coverage > 0.0).collect();
+/// Spreads every view's edge texels into its empty ones, in place. A spread
+/// texel keeps coverage 0, so the coverage-weighted mips below never see it:
+/// the next level averages the same as from the undilated sheet.
+fn dilate(out: &mut [Texel], width: usize, frame: [usize; 2]) {
+    let mut filled: Vec<bool> = out.iter().map(|t| t.coverage > 0.0).collect();
     for _ in 0..DILATION {
         let grown: Vec<(usize, Texel)> = (0..out.len())
             .into_par_iter()
@@ -294,7 +296,6 @@ fn dilated(atlas: &[Texel], width: usize, frame: [usize; 2]) -> Vec<Texel> {
             filled[i] = true;
         }
     }
-    out
 }
 
 impl Plan {
@@ -308,42 +309,48 @@ impl Plan {
         self.frame_texels() * self.views.len()
     }
 
-    /// The atlas of the traced `texels` ([`Self::texels`] of them): the views
-    /// laid out in one sheet, with coverage-weighted mips and every level's
-    /// edges spread into its empty texels.
-    pub fn finish(&self, texels: &[Texel]) -> Impostor {
-        assert_eq!(texels.len(), self.texels(), "a texel for every view's texel");
+    /// The sheet traced texels are laid into ([`Self::place`]): level 0 of
+    /// the atlas, every texel empty.
+    pub fn sheet(&self) -> Vec<Texel> {
+        vec![Texel::empty(); self.desc.level_texels(0)]
+    }
+
+    /// Lays `texels`, traced from texel `first` on (views in order, rows
+    /// going up each frame, as `bake_trace.wgsl` writes them), into `sheet`
+    /// where the atlas holds them. A tracer keeps one sheet, never a second
+    /// copy of the views.
+    pub fn place(&self, sheet: &mut [Texel], first: usize, texels: &[Texel]) {
         let desc = &self.desc;
-        let mut atlas = vec![Texel::empty(); desc.level_texels(0)];
+        let (fw, fh) = (desc.frame[0] as usize, desc.frame[1] as usize);
         let width = desc.level_size(0)[0] as usize;
-        for (i, line) in texels.chunks(desc.frame[0] as usize).enumerate() {
-            let view = i / desc.frame[1] as usize;
-            let cell = [view as u32 % desc.grid, view as u32 / desc.grid];
-            let x = (cell[0] * desc.frame[0]) as usize;
-            let y = (cell[1] * desc.frame[1]) as usize + i % desc.frame[1] as usize;
-            for (into, texel) in atlas[y * width + x..y * width + x + line.len()]
-                .iter_mut()
-                .zip(line)
-            {
-                // A texel nothing covered is the empty one, whatever traced it.
-                if texel.coverage > 0.0 {
-                    *into = *texel;
-                }
-            }
+        for (k, texel) in texels.iter().enumerate() {
+            let i = first + k;
+            let (line, x_in) = (i / fw, i % fw);
+            let view = line / fh;
+            let cell = [view % desc.grid as usize, view / desc.grid as usize];
+            let y = cell[1] * fh + line % fh;
+            // A texel nothing covered is the empty one, whatever traced it.
+            sheet[y * width + cell[0] * fw + x_in] =
+                if texel.coverage > 0.0 { *texel } else { Texel::empty() };
         }
+    }
+
+    /// The atlas of a traced `sheet` ([`Self::sheet`], every view
+    /// [`Self::place`]d): coverage-weighted mips with every level's edges
+    /// spread into its empty texels. Works in the sheet: one level and its
+    /// four maps at a time.
+    pub fn finish(&self, sheet: Vec<Texel>) -> Impostor {
+        assert_eq!(sheet.len(), self.desc.level_texels(0), "the atlas's level 0");
+        let mut atlas = sheet;
         let mut levels = Vec::with_capacity(self.desc.mips as usize);
         for level in 0..self.desc.mips {
             let frame = [
                 (self.desc.frame[0] >> level) as usize,
                 (self.desc.frame[1] >> level) as usize,
             ];
-            let quantised: Vec<[[u8; 4]; MAPS]> =
-                dilated(&atlas, self.desc.level_size(level)[0] as usize, frame)
-                    .par_iter()
-                    .map(Texel::quantise)
-                    .collect();
+            dilate(&mut atlas, self.desc.level_size(level)[0] as usize, frame);
             levels.push(std::array::from_fn(|m| {
-                quantised.iter().map(|q| q[m]).collect()
+                atlas.par_iter().map(|t| t.quantise()[m]).collect()
             }));
             if level + 1 < self.desc.mips {
                 let w = self.desc.level_size(level)[0] as usize;
@@ -366,6 +373,72 @@ impl Plan {
             desc: self.desc,
             levels,
         }
+    }
+}
+
+#[cfg(test)]
+mod sheet_tests {
+    use super::*;
+
+    fn plan_2x2() -> Plan {
+        Plan {
+            desc: ImpostorDesc {
+                mapping: helio_impostor_format::ViewMapping::Sphere,
+                grid: 2,
+                frame: [4, 4],
+                square: 4,
+                mips: 2,
+                center: Vec3::ZERO,
+                radius: 1.0,
+                bounds_min: Vec3::splat(-1.0),
+                bounds_max: Vec3::splat(1.0),
+            },
+            options: BakeOptions::default(),
+            views: vec![[Vec3::Z, Vec3::X, Vec3::Y]; 4],
+        }
+    }
+
+    fn texel(depth: f32, coverage: f32) -> Texel {
+        Texel { depth, coverage, ..Texel::empty() }
+    }
+
+    /// A texel traced at index i lands in its view's cell, row by row; an
+    /// uncovered one is the empty texel, whatever was traced.
+    #[test]
+    fn placed_texels_land_in_their_views_cell() {
+        let plan = plan_2x2();
+        let mut sheet = plan.sheet();
+        assert_eq!(sheet.len(), 64);
+        // View 3 (cell 1, 1), its row 2, column 1: trace index 3 * 16 + 2 * 4 + 1.
+        let traced: Vec<Texel> = (0..plan.texels()).map(|i| texel(i as f32, if i == 5 { 0.0 } else { 1.0 })).collect();
+        // In two batches, as a tracer hands them out.
+        plan.place(&mut sheet, 0, &traced[..40]);
+        plan.place(&mut sheet, 40, &traced[40..]);
+        let at = |x: usize, y: usize| sheet[y * 8 + x];
+        assert_eq!(at(4 + 1, 4 + 2).depth, (3 * 16 + 2 * 4 + 1) as f32);
+        assert_eq!(at(0, 0).depth, 0.0);
+        // Index 5 (view 0, row 1, column 1) was traced uncovered: the empty texel.
+        assert_eq!(at(1, 1), Texel::empty());
+    }
+
+    /// Finishing in place keeps level 1 the coverage-weighted mean of the
+    /// covered texels only: spreading edges into empty texels changes nothing.
+    #[test]
+    fn spread_texels_do_not_reach_the_mips() {
+        let plan = plan_2x2();
+        let mut sheet = plan.sheet();
+        // One covered texel in view 0's top-left 2x2 block, the rest empty.
+        let mut traced = vec![texel(0.0, 0.0); plan.texels()];
+        traced[0] = texel(0.5, 1.0);
+        plan.place(&mut sheet, 0, &traced);
+        let atlas = plan.finish(sheet);
+        // Level 1 texel (0, 0): only the covered child, at a quarter coverage.
+        let depth = atlas.levels[1][MAP_DEPTH][0];
+        assert_eq!(depth[0], unorm(0.5 * 0.5 + 0.5));
+        assert_eq!(depth[1], unorm(0.25).max(1));
+        // Its neighbour block got spread texels at level 0 but stays empty at level 1.
+        let next = atlas.levels[1][MAP_DEPTH][1];
+        assert_eq!(next[1], 0);
     }
 }
 

@@ -442,16 +442,16 @@ fn trace(
                 let percent = done * 100 / texels.max(1);
                 task.set_phase(&format!("Baking the atlas: {percent}%"));
             }
-            Ok(Update::Done(texels, tally)) => {
-                let texels = texels.map_err(Failure::Failed)?;
+            Ok(Update::Done(sheet, tally)) => {
+                let sheet = sheet.map_err(Failure::Failed)?;
                 tracing::info!(
                     "impostor: {} texels traced in {} batches, {} of them again",
-                    texels.len(),
+                    job.plan.texels(),
                     tally.batches,
                     tally.again
                 );
                 task.set_phase("Building the atlas's mips");
-                return Ok(job.plan.finish(&texels));
+                return Ok(job.plan.finish(sheet));
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return Err(Failure::Abandoned),

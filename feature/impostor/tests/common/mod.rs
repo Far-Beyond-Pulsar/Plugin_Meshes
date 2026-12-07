@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use helio_impostor_bake::{BakeOptions, Mesh, Texel};
+use helio_impostor_bake::{BakeOptions, Mesh};
 use helio_impostor_format::Impostor;
 use helio_mats::{MaterialRow, MaterialStandIn};
 use helio_pass_impostor::{BakeBatch, BakeJob, BakeSlot, Baker, ImpostorRuntime};
@@ -82,10 +82,10 @@ pub fn bake(
         first += batch.texel_count;
         pending.push((batch.clone(), runtime.evaluate(batch)));
     }
-    let mut texels = vec![Texel::default(); job.plan.texels()];
+    let mut sheet = job.plan.sheet();
     for _ in 0..10_000 {
         if pending.is_empty() {
-            return job.plan.finish(&texels);
+            return job.plan.finish(sheet);
         }
         baker.prepare(
             device,
@@ -113,7 +113,7 @@ pub fn bake(
                     return true;
                 }
                 let at = batch.first_texel as usize;
-                texels[at..at + result.texels.len()].copy_from_slice(&result.texels);
+                job.plan.place(&mut sheet, at, &result.texels);
                 false
             }
         });
