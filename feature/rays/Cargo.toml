@@ -12,6 +12,10 @@ helio-feature-api = { workspace = true }
 helio-core = { workspace = true }
 helio-settings = { workspace = true }
 helio-mats = { workspace = true }
+# The meshes as a ground foliage grows on (`ground`).
+helio-foliage-api = { workspace = true }
+glam = { workspace = true }
+log = { workspace = true }
 wgpu = { workspace = true }
 bytemuck = { workspace = true, features = ["derive"] }
 
@@ -23,5 +27,4 @@ helio-presets = { workspace = true }
 helio-mesh-host = { workspace = true }
 helio-mats = { workspace = true, features = ["host-rows"] }
 pulsar_scenedb = { workspace = true }
-glam = { workspace = true }
 pollster = { version = "0.4" }

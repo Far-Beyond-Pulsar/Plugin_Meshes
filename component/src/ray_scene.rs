@@ -95,7 +95,7 @@ use helio_core::{BlasGeometry, BlasManager, BlasSegment, TlasInstanceInput, Tlas
 use helio_mats::instance::{MaterialInstanceComponent, row_of};
 use helio_mats::{MaterialProgram, MaterialPrograms};
 use helio_mesh_api::{
-    RAY_INSTANCE_EMITS, RAY_INSTANCE_MASKED, RAY_INSTANCE_SKINNED, RAY_INSTANCE_TWO_SIDED,
+    RAY_INSTANCE_EMITS, RAY_INSTANCE_GROUND, RAY_INSTANCE_MASKED, RAY_INSTANCE_SKINNED, RAY_INSTANCE_TWO_SIDED,
     RAY_SPACE_GROUP, RAY_SPACE_SLOTS, RayInstance, RayTransform,
 };
 use helio_pass_mesh_rays::RayTracingSettings;
@@ -187,8 +187,13 @@ enum BlasState {
 /// What a ray sees of a material instance.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Surface {
-    /// Blended or glass: not traced.
+    /// Blended (not glass): not traced.
     blended: bool,
+    /// Glass (`helio_mats::MaterialGlass`): traced as a sheet, a non-opaque
+    /// segment nearest-hit rays pass and occlusion rays are tinted by
+    /// (`RayInstance::transmission`, this), the sun's rays too
+    /// (`RAY_TRANSMISSION`).
+    sheet: Option<[f32; 3]>,
     /// `RAY_INSTANCE_MASKED`, `RAY_INSTANCE_TWO_SIDED` and
     /// `RAY_INSTANCE_EMITS` bits.
     flags: u32,
@@ -325,6 +330,17 @@ pub struct WorldRayScene {
     instances: Vec<TlasInstanceInput>,
     masks: Vec<u8>,
     rows: Vec<RayInstance>,
+    /// Each TLAS instance's sheet tint for the sun's rays
+    /// (`helio_frame_api::rays::RAY_TRANSMISSION`: a header, then one row an
+    /// instance; zero: opaque), while some instance is glass.
+    transmission_rows: Vec<[f32; 4]>,
+    transmission_buffer: Option<wgpu::Buffer>,
+    /// Glass stops the sun like a solid (`TransparencySettings::opaque_shadows`):
+    /// no sun rows are published, so the sun's rays take every hit as opaque.
+    opaque_glass_shadows: bool,
+    /// Rows flagged `RAY_INSTANCE_GROUND` (`RAY_GROUND_ROWS`), counted
+    /// when the rows are laid out.
+    ground_rows: u32,
     rows_dirty: bool,
     instances_buffer: Option<wgpu::Buffer>,
     /// Each TLAS instance's transform (`RAY_INSTANCE_TRANSFORMS`), and the
@@ -387,6 +403,10 @@ impl WorldRayScene {
             instances: Vec::new(),
             masks: Vec::new(),
             rows: Vec::new(),
+            transmission_rows: Vec::new(),
+            transmission_buffer: None,
+            opaque_glass_shadows: false,
+            ground_rows: 0,
             rows_dirty: true,
             instances_buffer: None,
             transforms_buffer: None,
@@ -557,6 +577,12 @@ impl WorldRayScene {
         self.programs.clone()
     }
 
+    /// Rows that are ground foliage grows on (`helio_mesh_api::RAY_GROUND_ROWS`),
+    /// to publish with [`Self::scene_rays`].
+    pub fn ground_rows(&self) -> u32 {
+        self.ground_rows
+    }
+
     /// The frame's ray-traced scene, after [`Self::prepare`].
     pub fn scene_rays(&self) -> Option<helio_frame_api::rays::SceneRays> {
         if !self.tlas_ok {
@@ -568,6 +594,13 @@ impl WorldRayScene {
         }
         if let Some(transforms) = &self.transforms_buffer {
             rays = rays.with(helio_mesh_api::RAY_INSTANCE_TRANSFORMS, transforms.clone());
+        }
+        if let Some(transmission) = self
+            .transmission_buffer
+            .as_ref()
+            .filter(|_| !self.transmission_rows.is_empty())
+        {
+            rays = rays.with(helio_frame_api::rays::RAY_TRANSMISSION, transmission.clone());
         }
         if let Some(groups) = &self.space_groups_buffer {
             rays = rays.with(helio_mesh_api::RAY_SPACE_GROUPS, groups.clone());
@@ -976,7 +1009,7 @@ impl WorldRayScene {
         if sections.is_empty() {
             return Err(Skip::Unloaded);
         }
-        let opaque = surface.flags & RAY_INSTANCE_MASKED == 0;
+        let opaque = surface.flags & RAY_INSTANCE_MASKED == 0 && surface.sheet.is_none();
         let (center, radius) = world_sphere(world_matrix, mesh.bounds_local);
         Ok(Traced {
             key: BlasKey::Skinned {
@@ -994,7 +1027,7 @@ impl WorldRayScene {
                     base_vertex: skin.mesh_vertex,
                     flags: RAY_INSTANCE_SKINNED | surface.flags,
                     material: row_of(material),
-                    transmission: [0.0; 3],
+                    transmission: surface.sheet.unwrap_or([0.0; 3]),
                     instance: 0,
                     skinned_vertex: skin.cache_vertex,
                     program: surface.program,
@@ -1084,7 +1117,7 @@ impl WorldRayScene {
                 base_vertex,
                 flags: flags | surface.flags,
                 material: row_of(material),
-                transmission: [0.0; 3],
+                transmission: surface.sheet.unwrap_or([0.0; 3]),
                 instance: 0,
                 skinned_vertex: 0,
                 program: surface.program,
@@ -1097,7 +1130,7 @@ impl WorldRayScene {
                 (
                     s.first_index,
                     s.index_count,
-                    surface.flags & RAY_INSTANCE_MASKED == 0,
+                    surface.flags & RAY_INSTANCE_MASKED == 0 && surface.sheet.is_none(),
                 )
             })
             .collect();
@@ -1137,7 +1170,11 @@ impl WorldRayScene {
                 row(
                     indices.offset + s.first_index,
                     vertices.offset,
-                    0,
+                    if mesh.foliage_ground {
+                        RAY_INSTANCE_GROUND
+                    } else {
+                        0
+                    },
                     *material,
                     surface,
                 )
@@ -1428,6 +1465,71 @@ impl WorldRayScene {
         }
     }
 
+    /// The sun's rows (`RAY_TRANSMISSION`): an instance whose non-opaque
+    /// segments are all glass lets the sun through by its glass's tint (the
+    /// darkest of them); any other instance is opaque to it (a cut-out
+    /// stops the sun, as before). Published only while some instance is
+    /// glass; its BLAS opacity matches the rows (`RAY_TRANSMISSION_OPACITY_MATCHES`).
+    fn write_transmission(&mut self) {
+        if self.opaque_glass_shadows {
+            self.transmission_rows.clear();
+            return;
+        }
+        let mut rows = Vec::with_capacity(self.slots.len());
+        let mut any = false;
+        for entity in &self.slots {
+            let tint = match self.entries.get(entity).map(|e| &e.state) {
+                Some(Ok(traced)) => {
+                    let masked = traced.rows.iter().any(|row| row.flags & RAY_INSTANCE_MASKED != 0);
+                    let sheets: Vec<_> = traced
+                        .rows
+                        .iter()
+                        .map(|row| row.transmission)
+                        .filter(|t| t.iter().any(|c| *c > 0.0))
+                        .collect();
+                    if masked || sheets.is_empty() {
+                        [0.0; 3]
+                    } else {
+                        sheets.iter().fold([1.0f32; 3], |a, t| [a[0].min(t[0]), a[1].min(t[1]), a[2].min(t[2])])
+                    }
+                }
+                _ => [0.0; 3],
+            };
+            any |= tint.iter().any(|c| *c > 0.0);
+            rows.push([tint[0], tint[1], tint[2], 0.0]);
+        }
+        if !any {
+            self.transmission_rows.clear();
+            return;
+        }
+        let size = ((rows.len() + 1) * 16).max(32) as u64;
+        let fresh = self.transmission_buffer.as_ref().is_none_or(|buffer| buffer.size() < size);
+        if fresh {
+            self.transmission_buffer = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("World RT sheet transmission"),
+                size: size.next_power_of_two(),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }
+        if fresh || self.transmission_rows != rows {
+            let buffer = self.transmission_buffer.as_ref().expect("made above");
+            let header = [1u32, rows.len() as u32, 0, 0];
+            self.queue.write_buffer(buffer, 0, bytemuck::cast_slice(&header));
+            self.queue.write_buffer(buffer, 16, bytemuck::cast_slice(&rows));
+            self.transmission_rows = rows;
+        }
+    }
+
+    /// Whether glass stops the sun like a solid (`TransparencySettings::opaque_shadows`);
+    /// the rows are laid out again when it changes.
+    pub fn set_opaque_glass_shadows(&mut self, opaque: bool) {
+        if opaque != self.opaque_glass_shadows {
+            self.opaque_glass_shadows = opaque;
+            self.rows_dirty = true;
+        }
+    }
+
     /// Lay the traced meshes' rows out in TLAS order (each instance's custom
     /// data its first row, each row its instance), give the spaces their
     /// mask groups and each instance its mask, and upload them.
@@ -1458,6 +1560,12 @@ impl WorldRayScene {
                 ..*row
             }));
         }
+        self.write_transmission();
+        self.ground_rows = self
+            .rows
+            .iter()
+            .filter(|row| row.flags & RAY_INSTANCE_GROUND != 0)
+            .count() as u32;
         if groups != self.space_groups || self.space_groups_buffer.is_none() {
             self.space_groups = groups;
             let buffer = self.space_groups_buffer.get_or_insert_with(|| {
@@ -1638,12 +1746,17 @@ impl WorldRayScene {
                 Some(index) => index as u32,
                 None => Arc::make_mut(programs).index(program),
             };
-            // Glass is left out like a blended surface even where it is also
-            // cut out (a broken pane): traced as a cut-out it would block the
-            // sun and probe rays like a solid.
-            let glass = row.flags & helio_mats::FLAG_SPECULAR_TRANSMISSION != 0;
+            // Glass is a sheet even where it is also cut out (a broken pane):
+            // as a cut-out it would block the sun and probe rays like a solid.
+            let glass = helio_mats::MaterialRow::from(row).glass();
+            let sheet = glass.map(|glass| {
+                let base = row.base_color;
+                glass.shadow_transmittance([base[0], base[1], base[2]])
+            });
+            let masked = masked && sheet.is_none();
             Surface {
-                blended: glass || (!masked && row.flags & helio_mats::FLAG_ALPHA_BLEND != 0),
+                blended: sheet.is_none() && !masked && row.flags & helio_mats::FLAG_ALPHA_BLEND != 0,
+                sheet,
                 flags: if masked { RAY_INSTANCE_MASKED } else { 0 }
                     | if two_sided { RAY_INSTANCE_TWO_SIDED } else { 0 }
                     | if emits { RAY_INSTANCE_EMITS } else { 0 },

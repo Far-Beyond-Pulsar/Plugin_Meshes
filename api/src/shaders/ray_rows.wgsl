@@ -34,6 +34,8 @@ const RAY_INSTANCE_TWO_SIDED: u32 = 4u;
 // `helio_mesh_api::RAY_INSTANCE_SKINNED`: positions and normals in the skin
 // cache at `skinned_vertex`.
 const RAY_INSTANCE_SKINNED: u32 = 8u;
+// `helio_mesh_api::RAY_INSTANCE_GROUND`: ground foliage grows on.
+const RAY_INSTANCE_GROUND: u32 = 32u;
 // `helio_mesh_api::RAY_INSTANCE_SPACE_SHIFT`: the row's coordinate space slot.
 const RAY_INSTANCE_SPACE_SHIFT: u32 = 8u;
 

@@ -9,7 +9,8 @@
 //! sheets, cut-outs and opaque meshes, a proxy (virtual-geometry) instance,
 //! rows past the header's count, a frame without a TLAS, and coordinate
 //! spaces (overlapping placements in different spaces, a group each and
-//! shared groups). The last test
+//! shared groups), and foliage placement's ground queries answered on the
+//! ground rows alone (a slope under a crown that is not ground). The last test
 //! traces a stream in a mesh scene's graph, its TLAS from the standalone
 //! projection. Needs hardware ray queries: without them each test returns
 //! at once.
@@ -2553,6 +2554,154 @@ fn a_ray_meets_only_its_own_space() {
         );
         assert_eq!(through[3], [1.0; 3], "{what}: nothing in an empty space");
     }
+}
+
+// ── Foliage ground ──────────────────────────────────────────────────────────
+
+/// Placement's queries (`GpuGroundQuery`) answered by the meshes of `scene`
+/// (`helio_pass_mesh_rays::ground`), the hits read back.
+fn answer_ground(
+    gpu: &Gpu,
+    scene: &Scene,
+    queries: &[helio_foliage_api::GpuGroundQuery],
+) -> Vec<helio_foliage_api::GpuGroundHit> {
+    let init = |label, contents: &[u8], usage| {
+        gpu.device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(label),
+                contents,
+                usage,
+            })
+    };
+    let count = queries.len() as u32;
+    let args = helio_foliage_api::GpuGroundArgs {
+        groups: [count.div_ceil(helio_foliage_api::GROUND_WORKGROUP), 1, 1],
+        count,
+    };
+    let queries = init(
+        "ground queries",
+        bytemuck::cast_slice(queries),
+        wgpu::BufferUsages::STORAGE,
+    );
+    // Every hit starts as something no answer writes: a row left so is a
+    // query the dispatch missed.
+    let unwritten = vec![
+        helio_foliage_api::GpuGroundHit {
+            distance: 7,
+            normal: 7,
+            ground: 7,
+            colour: 7,
+        };
+        count as usize
+    ];
+    let hits = init(
+        "ground hits",
+        bytemuck::cast_slice(&unwritten),
+        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+    );
+    let args = init(
+        "ground args",
+        bytemuck::bytes_of(&args),
+        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT,
+    );
+    let mut pass = helio_pass_mesh_rays::MeshGroundPass::new(&gpu.device).unwrap();
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    {
+        let mut cmds = helio_core::CommandRecorder::from_encoder(&mut encoder);
+        pass.record(
+            &gpu.device,
+            &mut cmds,
+            helio_pass_mesh_rays::GroundBindings {
+                queries: &queries,
+                hits: &hits,
+                args: &args,
+            },
+            scene.rays(),
+        );
+    }
+    gpu.queue.submit([encoder.finish()]);
+    read(gpu, &hits)
+}
+
+/// A flat quad facing +Y, `half` metres each way about the origin, at
+/// height `y`, placed by `transform`, with `flags`.
+fn level_quad(half: f32, y: f32, transform: Mat4, flags: u32) -> Quad {
+    Quad {
+        corner: Vec3::new(-half, y, half),
+        u: Vec3::X * 2.0 * half,
+        v: Vec3::NEG_Z * 2.0 * half,
+        normal: Some(Vec3::Y),
+        transform,
+        flags,
+        ..Default::default()
+    }
+}
+
+/// A query down +Y's opposite from `start`.
+fn down_from(start: Vec3, length: f32) -> helio_foliage_api::GpuGroundQuery {
+    helio_foliage_api::GpuGroundQuery {
+        start: start.to_array(),
+        length,
+        up: [0.0, 1.0, 0.0],
+        _pad: 0,
+    }
+}
+
+#[test]
+fn ground_queries_land_on_ground_meshes_only() {
+    let Some(gpu) = gpu() else { return };
+    use helio_mesh_api::RAY_INSTANCE_GROUND;
+    // A slope (20 degrees about X, so it rises toward -Z), and a crown over
+    // it at 5 m that is not ground.
+    let tilt = Mat4::from_rotation_x(20f32.to_radians());
+    let quads = [
+        level_quad(10.0, 0.0, tilt, RAY_INSTANCE_GROUND),
+        level_quad(3.0, 5.0, Mat4::IDENTITY, 0),
+    ];
+    let scene = scene(gpu, &quads);
+    let slope_n = tilt.transform_vector3(Vec3::Y).normalize();
+    // The slope's height at (x, z): the plane through the origin.
+    let height = |x: f32, z: f32| -(slope_n.x * x + slope_n.z * z) / slope_n.y;
+    let mut rng = Lcg(5);
+    let mut queries: Vec<_> = (0..256)
+        .map(|_| {
+            let p = rng.in_box(8.0);
+            down_from(Vec3::new(p.x, 12.0, p.z), 30.0)
+        })
+        .collect();
+    // Off the slope's edge, and a segment too short to reach it.
+    queries.push(down_from(Vec3::new(40.0, 12.0, 0.0), 30.0));
+    queries.push(down_from(Vec3::new(0.0, 12.0, 0.0), 4.0));
+    let hits = answer_ground(gpu, &scene, &queries);
+    let n = queries.len();
+    for (i, (q, hit)) in queries[..n - 2].iter().zip(&hits).enumerate() {
+        assert_eq!(hit.ground, 0, "query {i}: on the ground");
+        let distance = f32::from_bits(hit.distance);
+        let expected = q.start[1] - height(q.start[0], q.start[2]);
+        assert!(
+            (distance - expected).abs() < 1e-3,
+            "query {i}: {distance} m down, the slope is {expected} m down (the crown at 5 m is not ground)"
+        );
+        let normal = helio_foliage_api::unpack_octahedral(hit.normal);
+        assert!(
+            normal.dot(slope_n) > 0.999,
+            "query {i}: normal {normal}, the slope's {slope_n}"
+        );
+    }
+    for hit in &hits[n - 2..] {
+        assert_eq!(*hit, helio_foliage_api::GpuGroundHit::MISS);
+    }
+}
+
+#[test]
+fn without_ground_rows_every_query_misses() {
+    let Some(gpu) = gpu() else { return };
+    let scene = scene(gpu, &[level_quad(10.0, 0.0, Mat4::IDENTITY, 0)]);
+    let queries: Vec<_> = (0..70)
+        .map(|i| down_from(Vec3::new(i as f32 * 0.2 - 7.0, 3.0, 1.0), 10.0))
+        .collect();
+    let hits = answer_ground(gpu, &scene, &queries);
+    assert!(hits.iter().all(|h| *h == helio_foliage_api::GpuGroundHit::MISS));
 }
 
 // ── In a graph ──────────────────────────────────────────────────────────────

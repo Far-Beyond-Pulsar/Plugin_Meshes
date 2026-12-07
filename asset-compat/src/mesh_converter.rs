@@ -12,6 +12,7 @@ use std::sync::Once;
 
 static WARNED_MISSING_NORMAL: Once = Once::new();
 static WARNED_EXTRA_UVS: Once = Once::new();
+static WARNED_UV1_CLAMPED: Once = Once::new();
 static WARNED_VERTEX_COLORS: Once = Once::new();
 
 /// Convert a SolidRS vertex to Helio's PackedVertex format
@@ -60,6 +61,11 @@ pub fn convert_vertex(v: &Vertex, flip_uv_y: bool) -> PackedVertex {
     } else {
         [0.0, 0.0]
     };
+    // The vertex stores the second set as unorm16 over 0..1 (`PackedVertex::set_lightmap_uv`):
+    // a tiling set loses its repeat. Widening the format is a held decision, so say so.
+    if tex_coords1.iter().any(|c| !(0.0..=1.0).contains(c)) {
+        WARNED_UV1_CLAMPED.call_once(|| log::warn!("A mesh's second UV set leaves 0..1 and is clamped to it (the vertex stores unorm16): a texture that reads set 1 will not tile"));
+    }
 
     if v.uvs.iter().skip(2).any(|uv| uv.is_some()) {
         WARNED_EXTRA_UVS.call_once(|| log::warn!("Vertex has more than two UV channels - only UV0/UV1 are supported, higher channels will be discarded"));

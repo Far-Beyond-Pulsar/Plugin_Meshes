@@ -8,7 +8,7 @@
 #[path = "../../../test-support/fxc.rs"]
 mod fxc;
 
-const GRAPH: &str = "/*RADIANT_GRAPH_DECLARATIONS*/\nfn graph_tint() -> vec3<f32> { return vec3<f32>(0.5, 0.7, 1.0); }\n/*RADIANT_GRAPH_BODY*/\nalbedo = vec4<f32>(graph_tint(), 0.4);\nalpha = 0.4;\n";
+const GRAPH: &str = "/*RADIANT_GRAPH_DECLARATIONS*/\nfn graph_tint() -> vec3<f32> { return vec3<f32>(0.5, 0.7, 1.0); }\n/*RADIANT_GRAPH_BODY*/\nalbedo = vec4<f32>(graph_tint(), 0.4);\nalpha = 0.4;\nmaterial_graph_transmission = 0.5;\n";
 
 #[test]
 fn transparent_programs_compile_under_fxc() {
@@ -27,7 +27,8 @@ fn transparent_programs_compile_under_fxc() {
             // The expanded tier: the binding-array tier's texture array needs
             // wgpu's register assignment, which naga's fake bindings (one
             // register a binding) do not give (FXC X4610, overlapping ranges).
-            for mode in [helio_mats::MaterialBindingMode::Expanded] {
+            {
+                let mode = helio_mats::MaterialBindingMode::Expanded;
                 sources.push((
                     format!("transparent_s{}_g{}_{mode:?}", u8::from(shadowed), u8::from(!graph.is_empty())),
                     helio_mats::compose_program(

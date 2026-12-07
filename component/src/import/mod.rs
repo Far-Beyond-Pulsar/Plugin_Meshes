@@ -201,6 +201,7 @@ fn factors_of(
         thickness: extras.thickness,
         attenuation_color: extras.attenuation_color,
         attenuation_distance: extras.attenuation_distance,
+        double_sided: extras.double_sided,
         sheen_color: extras.sheen_color,
         sheen_roughness: extras.sheen_roughness,
         unlit: extras.unlit,
@@ -344,6 +345,22 @@ fn surfaces_of(
                         factors.base_color = [color[0], color[1], color[2], sg.diffuse[3]];
                         factors.metallic = metallic;
                         factors.roughness = roughness;
+                    }
+                }
+                // Glass's transmission by texel (`SourceImageRole::Transmission`).
+                if factors.specular_transmission > 0.0 {
+                    let dir = asset.parent().unwrap_or_else(|| Path::new("."));
+                    if let Some(path) = document.as_ref().and_then(|document| {
+                        document.transmission_image(slot, &dir.join(format!("{model_stem}_images")), model_stem)
+                    }) {
+                        surface.images.push(SourceImage {
+                            role: SourceImageRole::Transmission,
+                            path,
+                            uv_set: 0,
+                            transform: SourceUvTransform { offset: [0.0, 0.0], scale: [1.0, 1.0], rotation: 0.0 },
+                            green_down: false,
+                            strength: 1.0,
+                        });
                     }
                 }
                 surface.factors = Some(factors);

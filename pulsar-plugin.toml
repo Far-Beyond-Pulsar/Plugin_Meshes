@@ -19,6 +19,7 @@ requires = [
     { id = "pulsar.animation.api", optional = true },
     { id = "pulsar.bake.api", optional = true },
     { id = "pulsar.portals.api", optional = true },
+    { id = "pulsar.foliage.api", optional = true },
 ]
 
 # The plugin's root crate (the package in this directory): the one place it

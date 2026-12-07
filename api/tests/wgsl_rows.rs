@@ -110,6 +110,7 @@ fn the_ray_surface_rows_match_the_rust() {
     assert_eq!(constant(&m, "RAY_SPACE_PRESENT"), RAY_SPACE_PRESENT);
     assert_eq!(constant(&m, "RAY_INSTANCE_PROXY"), RAY_INSTANCE_PROXY);
     assert_eq!(constant(&m, "RAY_INSTANCE_MASKED"), RAY_INSTANCE_MASKED);
+    assert_eq!(constant(&m, "RAY_INSTANCE_GROUND"), RAY_INSTANCE_GROUND);
     assert_eq!(
         constant(&m, "RAY_INSTANCE_TWO_SIDED"),
         RAY_INSTANCE_TWO_SIDED

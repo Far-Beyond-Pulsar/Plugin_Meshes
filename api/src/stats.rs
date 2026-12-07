@@ -32,6 +32,11 @@ pub const IMPOSTOR_FRUSTUM_CULLED: &str = "meshes.impostor.frustum_culled";
 /// Instances the impostor drawer would take that are farther than the draw
 /// distance (`impostors.draw_distance`), so nothing draws them.
 pub const IMPOSTOR_DISTANCE_CULLED: &str = "meshes.impostor.distance_culled";
+/// Foliage placement's ground queries the meshes answered this frame
+/// (`helio-pass-mesh-rays` `ground`: one ray each; none at rest).
+pub const GROUND_QUERIES: &str = "meshes.ground.queries";
+/// Traced rows that are ground foliage grows on (`RAY_GROUND_ROWS`).
+pub const GROUND_ROWS: &str = "meshes.ground.rows";
 /// Instances waiting for their atlas (drawn as geometry meanwhile).
 pub const IMPOSTOR_PENDING: &str = "meshes.impostor.pending";
 /// Proxy fragments the impostor drawer marched (counted on one in sixteen, times sixteen).

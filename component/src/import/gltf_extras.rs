@@ -51,6 +51,8 @@ pub struct MaterialExtras {
     pub thickness: f32,
     pub attenuation_color: [f32; 3],
     pub attenuation_distance: f32,
+    /// glTF `doubleSided`: the surface is seen from both sides.
+    pub double_sided: bool,
     /// `KHR_materials_sheen`: the sheen colour factor (black: none) and roughness.
     pub sheen_color: [f32; 3],
     pub sheen_roughness: f32,
@@ -77,6 +79,7 @@ impl Default for MaterialExtras {
             thickness: 0.0,
             attenuation_color: [1.0; 3],
             attenuation_distance: 0.0,
+            double_sided: false,
             sheen_color: [0.0; 3],
             sheen_roughness: 0.0,
             unlit: false,
@@ -198,6 +201,7 @@ impl GltfDocument {
         let Some(material) = self.json["materials"].get(index) else {
             return extras;
         };
+        extras.double_sided = material["doubleSided"].as_bool().unwrap_or(false);
         let ext = &material["extensions"];
         if let Some(strength) = ext["KHR_materials_emissive_strength"]["emissiveStrength"].as_f64() {
             extras.emissive_strength = (strength as f32).max(0.0);
@@ -363,6 +367,21 @@ impl GltfDocument {
             });
         }
         slots
+    }
+
+    /// The image of material `index`'s `KHR_materials_transmission`
+    /// texture: a file beside the document, or an image the document holds
+    /// (written to `images_dir`). `None` without one.
+    pub fn transmission_image(&self, index: usize, images_dir: &Path, stem: &str) -> Option<PathBuf> {
+        let info = &self.json["materials"].get(index)?["extensions"]["KHR_materials_transmission"]["transmissionTexture"];
+        let texture = info["index"].as_u64()?;
+        let image = self.json["textures"][texture as usize]["source"].as_u64()? as usize;
+        if self.image_is_embedded(image) {
+            return write_embedded_image(self, image, images_dir, stem);
+        }
+        let uri = self.json["images"][image]["uri"].as_str()?;
+        let decoded = uri.replace("%20", " ");
+        Some(self.dir.join(decoded))
     }
 
     fn image_is_embedded(&self, image: usize) -> bool {
@@ -641,6 +660,7 @@ mod tests {
         assert_eq!(extras.attenuation_color, [0.25, 1.0, 0.25]);
         assert_eq!(extras.attenuation_distance, 2.0);
         assert_eq!(extras.ior, 1.5);
+        assert!(!extras.double_sided, "glTF materials are one-sided unless they say");
         assert_eq!(extras.clearcoat, 1.0);
         assert!(extras.unsupported.is_empty());
         assert_eq!(doc.material(1), MaterialExtras::default());

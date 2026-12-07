@@ -1268,6 +1268,16 @@ pub struct StaticMeshComponent {
     #[serde(default)]
     pub impostor: bool,
 
+    /// Foliage grows on this mesh: the level's foliage placement asks it
+    /// where the ground is (a ray down through each blade's spot, answered
+    /// against the meshes marked so and no others), so grass lands on a
+    /// terrain mesh and never on the crowns or rocks over it. Needs a device
+    /// with ray queries; off by default, so levels saved before it load
+    /// unchanged.
+    #[property]
+    #[serde(default)]
+    pub foliage_ground: bool,
+
     /// The mesh asset `mesh_asset` names, as the world resolves it
     /// (SceneDB#84): set from `mesh_asset` when a value is decoded or
     /// `mesh_asset` is written, never authored or saved. The world loads it

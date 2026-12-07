@@ -71,7 +71,9 @@ fn the_shader_is_valid_and_agrees_on_the_shell() {
     )
     .validate(&module)
     .expect("valid WGSL");
-    assert!(MARCH_WGSL.contains(&format!("const IMPOSTOR_SHELL: f32 = {SHELL:?};")));
+    // The shell is a pipeline constant (`impostors.depth_shell`) whose default
+    // is the reference's.
+    assert!(MARCH_WGSL.contains(&format!("override IMPOSTOR_SHELL: f32 = {SHELL:?};")));
 }
 
 #[test]

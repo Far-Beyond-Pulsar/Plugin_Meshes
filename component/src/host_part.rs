@@ -364,6 +364,7 @@ impl RenderHostPart for MeshesHostPart {
         if let RayScene::Ready(rays) = &mut self.ray_scene {
             profiling::profile_scope!("ray_scene.prepare");
             let started = std::time::Instant::now();
+            rays.set_opaque_glass_shadows(transparency_settings().opaque_shadows);
             rays.prepare(
                 &scene.world,
                 renderer.world_origin(),
@@ -385,6 +386,8 @@ impl RenderHostPart for MeshesHostPart {
                 renderer
                     .set_scene_payload(&helio_frame_api::rays::SCENE_RAYS, Arc::new(scene_rays));
                 renderer.set_scene_payload(&helio_mesh_api::RAY_PROGRAMS, rays.programs());
+                renderer
+                    .set_scene_payload(&helio_mesh_api::RAY_GROUND_ROWS, Arc::new(rays.ground_rows()));
             }
         }
     }

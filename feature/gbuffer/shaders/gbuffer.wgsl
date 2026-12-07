@@ -149,6 +149,8 @@ struct VertexOutput {
     // the switch band debug view it holds the instance's switch ratio's bits.
     @location(9) @interpolate(flat) chain: u32,
     @location(10) content_position: vec3<f32>,
+    // UV1 as the mesh stores it (a material texture may use the second set).
+    @location(11) tex_coords1:       vec2<f32>,
 }
 
 fn decode_snorm8x4(packed: u32) -> vec3<f32> {
@@ -265,6 +267,7 @@ fn mesh_vertex(
     out.world_tangent      = normalize(model_mat3  * local_tangent);
     out.bitangent_sign     = unpack4x8snorm(v.tangent).w;
     out.tex_coords         = v.tex_coords;
+    out.tex_coords1        = v.lightmap_uv;
     out.material_id        = inst.material_id;
     out.prev_clip_position = prev_clip;
     out.chain              = 0u;
@@ -416,7 +419,7 @@ fn mesh_surface(input: VertexOutput, material: GpuMaterial, material_tex: Materi
     let drawn_to_content = transpose(content_to_drawn);
     var surface = radiant_eval_surface(material, material_tex, MaterialInput(
         input.clip_position, input.content_position, drawn_to_content * input.world_normal,
-        drawn_to_content * input.world_tangent, input.bitangent_sign, input.tex_coords,
+        drawn_to_content * input.world_tangent, input.bitangent_sign, input.tex_coords, input.tex_coords1,
         eye, globals.frame,
     ));
 

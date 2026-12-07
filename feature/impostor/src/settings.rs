@@ -43,7 +43,7 @@ pub static IMPOSTORS: Group = Group {
             "Switch Size (pixels)",
             SELECTION,
             (8, 4096),
-            256,
+            512,
             "A mesh whose bounds are no wider on screen than this is drawn as its impostor. A larger number switches nearer the camera: less geometry to draw, softer trees past the atlas's frame size (Bake / Frame Resolution)",
         ),
         number(
@@ -131,7 +131,7 @@ pub static IMPOSTORS: Group = Group {
             "Texel Size (cm)",
             BAKE,
             (0.0, 50.0, 0.5),
-            0.0,
+            5.5,
             "Above 0: the size of one atlas texel on the mesh, so a mesh's frame resolution follows its size and every mesh is as sharp at the same distance (5.5 cm gives a 16 m tree 448 texels). 0: every mesh gets Frame Resolution texels whatever its size. Changing it bakes every atlas again",
         )),
         live(integer(
@@ -163,8 +163,8 @@ pub static IMPOSTORS: Group = Group {
             "Occlusion Rays",
             BAKE,
             (0, 16),
-            4,
-            "Ambient occlusion rays a sample traces into the mesh itself: darkens the inside of a crown. 0: no occlusion baked. Changing it bakes every atlas again",
+            0,
+            "Ambient occlusion rays a sample traces into the mesh itself: darkens the inside of a crown. 0 (the default): no occlusion baked, so an impostor takes the same light as its mesh, whose leaves carry only their material's occlusion (the lighting's GI and shadows occlude both). Above 0 the impostor reads darker than the geometry it hands over from. Changing it bakes every atlas again",
         )),
         live(number(
             "bake_occlusion_range",
@@ -415,7 +415,7 @@ mod tests {
     fn a_project_without_keys_keeps_the_built_in_behaviour() {
         let s = ImpostorSettings::default();
         assert!(s.enabled);
-        assert_eq!(s.switch_pixels, 256);
+        assert_eq!(s.switch_pixels, 512);
         assert_eq!(s.dissolve_band, 0.0);
         assert_eq!(s.draw_distance, 0.0);
         assert!(s.drawn_leaf_normals);
@@ -431,8 +431,15 @@ mod tests {
                 trilinear: true
             }
         );
+        // Texel-size atlases by default (5.5 cm), every other bake option the
+        // bake's own default (whose texel 0, a fixed frame size, is what
+        // atlases baked before the setting are keyed by).
         let o = s.bake.options;
-        let d = BakeOptions::default();
+        let d = BakeOptions {
+            texel: 0.055,
+            occlusion_rays: 0,
+            ..BakeOptions::default()
+        };
         assert_eq!(o, d);
         assert_eq!(s.bake.batches_per_frame, 4);
         assert_eq!(s.bake.at_once, 2);
@@ -487,7 +494,7 @@ mod tests {
             ("trilinear", Value::Bool(false)),
             ("bake_views", Value::Number(16.0)),
             ("bake_resolution", Value::Number(448.0)),
-            ("bake_texel_cm", Value::Number(5.5)),
+            ("bake_texel_cm", Value::Number(8.0)),
             ("bake_max_resolution", Value::Number(512.0)),
             ("bake_views_from", Value::Text("sphere".into())),
             ("bake_supersample", Value::Number(2.0)),

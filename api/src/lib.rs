@@ -87,6 +87,16 @@ pub const RAY_ROWS_SNIPPET: helio_core::shader::ShaderSnippet =
 pub const RAY_SURFACE_SNIPPET: helio_core::shader::ShaderSnippet =
     helio_core::wgsl_snippet!("//!use mesh_ray_surface", "shaders/ray_surface.wgsl");
 
+/// The meshes' cut-out test for a ray query's candidate
+/// (`//!use mesh_ray_cut_out`, with [`RAY_ROWS_SNIPPET`],
+/// [`RAY_SURFACE_SNIPPET`] and `helio_mats::vg_alpha` in front):
+/// `cut_out_surface` (the material's alpha at the hit, as the raster cuts),
+/// `is_cut_out`, `ray_row` and `MAX_CUT_OUTS`, the bound on the candidates a
+/// ray tests. The one test every TLAS reader (the meshes' tracer, the sun's
+/// rays) cuts leaves, fences and decals with.
+pub const RAY_CUT_OUT_SNIPPET: helio_core::shader::ShaderSnippet =
+    helio_core::wgsl_snippet!("//!use mesh_ray_cut_out", "shaders/ray_cut_out.wgsl");
+
 /// The object batch's rows in WGSL (`//!use mesh_draw_rows`):
 /// [`GpuInstanceData`], [`GpuDrawCall`], [`DrawIndexedIndirectArgs`] (as
 /// `DrawIndexedIndirect`), the `INSTANCE_FLAG_*` bits and
@@ -295,6 +305,16 @@ pub const RAY_INSTANCE_TWO_SIDED: u32 = 4;
 /// [`RayInstance::flags`]: its material may emit light
 /// (`helio_mats::FLAG_EMITS`): the section is a candidate emitter.
 pub const RAY_INSTANCE_EMITS: u32 = 16;
+/// [`RayInstance::flags`]: the instance is ground foliage grows on (the
+/// static mesh component's `foliage_ground`): the meshes' answer to foliage
+/// placement's ground queries meets these rows alone.
+pub const RAY_INSTANCE_GROUND: u32 = 32;
+
+/// Rows flagged [`RAY_INSTANCE_GROUND`] in the frame's traced scene,
+/// published with the TLAS: whether the meshes offer foliage a ground this
+/// frame (none published or zero: placement keeps its own ground).
+pub const RAY_GROUND_ROWS: helio_core::PayloadContract<u32> =
+    helio_core::PayloadContract::new("ray_ground_rows");
 /// [`RayInstance::flags`]: where its coordinate space slot is (bits 8..16).
 pub const RAY_INSTANCE_SPACE_SHIFT: u32 = 8;
 

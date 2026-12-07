@@ -64,6 +64,7 @@ struct Vertex {
     @location(2) tex_coords:     vec2<f32>,
     @location(3) normal:         u32,
     @location(4) tangent:        u32,
+    @location(5) tex_coords1:    vec2<f32>,
 }
 
 struct VertexOutput {
@@ -74,6 +75,7 @@ struct VertexOutput {
     @location(3) world_tangent:  vec3<f32>,
     @location(4) bitangent_sign: f32,
     @location(5) @interpolate(flat) material_id: u32,
+    @location(6) tex_coords1:    vec2<f32>,
 }
 
 fn decode_snorm8x4(packed: u32) -> vec3<f32> {
@@ -112,6 +114,7 @@ fn vs_main(v: Vertex, @location(15) slot: u32, @builtin(vertex_index) vertex_ind
     out.world_tangent  = normalize(model_mat3  * local_tangent);
     out.bitangent_sign = unpack4x8snorm(v.tangent).w;
     out.tex_coords     = v.tex_coords;
+    out.tex_coords1    = v.tex_coords1;
     out.material_id    = inst.material_id;
     return out;
 }
@@ -130,7 +133,7 @@ fn forward_surface(input: VertexOutput) -> SurfaceData {
 
     let surface = radiant_eval_surface(material, material_tex, MaterialInput(
         input.clip_position, input.world_position, input.world_normal,
-        input.world_tangent, input.bitangent_sign, input.tex_coords,
+        input.world_tangent, input.bitangent_sign, input.tex_coords, input.tex_coords1,
         cameras[0].position_near.xyz, globals.frame,
     ));
 

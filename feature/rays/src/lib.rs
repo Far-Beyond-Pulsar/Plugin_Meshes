@@ -51,9 +51,11 @@
 //! frame.
 
 pub mod feature;
+pub mod ground;
 mod settings;
 pub mod surfaces;
 pub use feature::MeshRays;
+pub use ground::{GroundBindings, MeshGround, MeshGroundPass};
 pub use settings::{RayTracingSettings, RAY_TRACING};
 pub use surfaces::{HitPrograms, MeshHitSurfacePass, MeshHitSurfaces};
 
@@ -222,10 +224,11 @@ pub fn shader_source(binding: MaterialBindingConfig) -> String {
 }
 
 /// What the shader resolves (`//!use` markers).
-pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 3] = [
+pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 4] = [
     helio_frame_api::rays::stream::SNIPPET,
     helio_mesh_api::RAY_ROWS_SNIPPET,
     helio_mesh_api::RAY_SURFACE_SNIPPET,
+    helio_mesh_api::RAY_CUT_OUT_SNIPPET,
 ];
 
 pub(crate) fn storage(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {

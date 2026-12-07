@@ -160,7 +160,7 @@ fn mesh_hit_surface(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invo
     // ray, the surface a bounce left).
     var surface = radiant_eval_surface(material, material_tex, MaterialInput(
         vec4<f32>(0.0), position, normals.shading, ray_transform_vector(x, tangent.xyz),
-        sign, uv, ray.origin, hit_frame.y,
+        sign, uv, uv, ray.origin, hit_frame.y,
     ));
     // A shading normal turned away from the ray (an interpolated or mapped
     // normal at a silhouette's grazing hit) is the face's.

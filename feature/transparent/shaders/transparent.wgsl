@@ -85,6 +85,9 @@ struct Globals {
 // a glass body at a front face leaves it again, so a hollow vase is crossed
 // by its wall and a solid ball by its chord.
 @group(0) @binding(10) var glass_back: texture_depth_2d;
+// The second back face (`TransparencySettings::concave_glass`; a stand-in
+// without it): where light that entered a concave body again leaves it.
+@group(0) @binding(11) var glass_back_second: texture_depth_2d;
 
 @group(1) @binding(0) var<storage, read> lights:            array<GpuLight>;
 @group(1) @binding(1) var<storage, read> tile_light_lists:  array<u32>;
@@ -108,6 +111,7 @@ struct Vertex {
     @location(2) tex_coords:     vec2<f32>,
     @location(3) normal:         u32,
     @location(4) tangent:        u32,
+    @location(5) tex_coords1:    vec2<f32>,
 }
 
 struct VertexOutput {
@@ -120,6 +124,7 @@ struct VertexOutput {
     @location(5) @interpolate(flat) material_id: u32,
     // The instance's mean scale: a material's thickness is in the mesh's units.
     @location(6) @interpolate(flat) world_scale: f32,
+    @location(7) tex_coords1:    vec2<f32>,
 }
 
 fn decode_snorm8x4(packed: u32) -> vec3<f32> {
@@ -149,6 +154,7 @@ fn vs_main(vertex: Vertex, @location(15) slot: u32, @builtin(vertex_index) verte
     out.world_normal   = normalize(normal_mat * local_normal);
     out.world_tangent  = normalize(normal_mat * local_tangent);
     out.tex_coords     = vertex.tex_coords;
+    out.tex_coords1    = vertex.tex_coords1;
     out.bitangent_sign = unpack4x8snorm(vertex.tangent).w;
     out.material_id    = inst.material_id;
     out.world_scale    = (length(inst.transform[0].xyz) + length(inst.transform[1].xyz)
@@ -247,14 +253,27 @@ fn transparent_behind(uv: vec2<f32>, surface_depth: f32, exit: vec3<f32>, dir: v
 }
 
 // How far light crosses a glass body entering at this front face (the
-// distance to the nearest back face behind it, metres), or a negative value
-// where no back face lies behind the surface at its pixel.
+// distance to the nearest back face behind it, metres); -1 where no back face
+// is drawn at its pixel; -2 where the nearest back face lies in front of this
+// face (a far wall of a hollow body seen through its near wall, or glass seen
+// through other glass), whose own extent the one back-face layer cannot say.
 fn transparent_glass_path(uv: vec2<f32>, front_depth: f32) -> f32 {
     let dims = vec2<f32>(textureDimensions(glass_back));
     let texel = clamp(vec2<i32>(uv * dims), vec2<i32>(0), vec2<i32>(dims) - vec2<i32>(1));
     let back_depth = textureLoad(glass_back, texel, 0);
-    if helio_is_sky(back_depth) || !helio_depth_is_nearer(front_depth, back_depth) {
+    if helio_is_sky(back_depth) {
         return -1.0;
+    }
+    if !helio_depth_is_nearer(front_depth, back_depth) {
+        // Behind the first back face: the second one, where there is one
+        // behind this face (a concave body re-entered, a hollow body's far
+        // wall).
+        let second = textureLoad(glass_back_second, texel, 0);
+        if helio_is_sky(second) || !helio_depth_is_nearer(front_depth, second) {
+            return -2.0;
+        }
+        let front = helio_world_from_depth(cameras[0].view_proj_inv, uv, front_depth);
+        return length(helio_world_from_depth(cameras[0].view_proj_inv, uv, second) - front);
     }
     let front = helio_world_from_depth(cameras[0].view_proj_inv, uv, front_depth);
     let back = helio_world_from_depth(cameras[0].view_proj_inv, uv, back_depth);
@@ -262,7 +281,14 @@ fn transparent_glass_path(uv: vec2<f32>, front_depth: f32) -> f32 {
 }
 
 // The back-face pass's vertex stage draws with `vs_main`; it writes depth
-// only.
+// only. The second back-face pass keeps only back faces behind the first
+// (`glass_back`), so its nearest is the second.
+@fragment
+fn fs_glass_back_second(input: VertexOutput) {
+    let dims = vec2<f32>(textureDimensions(glass_back));
+    let texel = clamp(vec2<i32>(input.clip_position.xy), vec2<i32>(0), vec2<i32>(dims) - vec2<i32>(1));
+    if !helio_depth_is_nearer(textureLoad(glass_back, texel, 0), input.clip_position.z) { discard; }
+}
 
 @fragment
 fn fs_main(input: VertexOutput) -> TransparentOutput {
@@ -270,9 +296,17 @@ fn fs_main(input: VertexOutput) -> TransparentOutput {
     let material_tex = material_texture_data(material, input.material_id);
     let eye = cameras[0].position_near.xyz;
     let V = normalize(eye - input.world_position);
+    // The side seen (before the material is evaluated, so a dropped face
+    // costs nothing): a surface seen from behind is lit and refracts as its
+    // back. A glass body with a volume is its front faces (their thickness
+    // stands for the body behind them), so its back faces are not layers.
+    let facing = select(-1.0, 1.0, dot(input.world_normal, V) >= 0.0);
+    let volume = material_glass(material).thickness > 0.0
+        && (material.flags & MATERIAL_FLAG_DOUBLE_SIDED) == 0u;
+    if facing < 0.0 && volume { discard; }
     let material_input = MaterialInput(
         input.clip_position, input.world_position, input.world_normal,
-        input.world_tangent, input.bitangent_sign, input.tex_coords,
+        input.world_tangent, input.bitangent_sign, input.tex_coords, input.tex_coords1,
         eye, globals.frame,
     );
     // The material's own surface, its graph run (colour, opacity, normal,
@@ -289,9 +323,6 @@ fn fs_main(input: VertexOutput) -> TransparentOutput {
     }
     if alpha <= 0.001 { discard; }
 
-    // The side seen: a two-sided surface seen from behind is lit and refracts
-    // as its back (the pipeline culls the back of a one-sided one).
-    let facing = select(-1.0, 1.0, dot(input.world_normal, V) >= 0.0);
     let Ng = normalize(input.world_normal) * facing;
     var N = normalize(s.normal) * facing;
     // A normal map may turn the shading normal away from the eye.
@@ -301,7 +332,7 @@ fn fs_main(input: VertexOutput) -> TransparentOutput {
     let glass = material_glass(material);
     let metallic = clamp(s.metallic, 0.0, 1.0);
     // What passes by refraction (none through metal).
-    let transmits = glass.weight * (1.0 - metallic);
+    let transmits = glass.weight * clamp(material_graph_transmission, 0.0, 1.0) * (1.0 - metallic);
     // Glass reflects by its index; a plain surface by its material's F0.
     let f0_ior = pow((glass.ior - 1.0) / (glass.ior + 1.0), 2.0);
     let f0 = select(s.specular_f0, mix(vec3<f32>(f0_ior), s.albedo.rgb, metallic), transmits > 0.0);
@@ -348,15 +379,26 @@ fn fs_main(input: VertexOutput) -> TransparentOutput {
         if thickness > 0.0 {
             let inside = refract(-V, N, 1.0 / glass.ior);
             // The body's own extent behind this face where its back faces
-            // say it, else a convex body of the material's thickness.
+            // say it; a face behind the nearest back face is taken as thin
+            // (a hollow body's far wall: its absorption is missed rather than
+            // the body's full thickness counted); with no back face at all
+            // (a two-sided surface), a convex body of the material's
+            // thickness.
             let measured = transparent_glass_path(surface_uv, input.clip_position.z);
-            path = select(thickness * max(dot(-N, inside), 0.0), measured, measured >= 0.0);
+            let unmeasured = select(thickness * max(dot(-N, inside), 0.0), 0.0, measured < -1.5);
+            path = select(unmeasured, measured, measured >= 0.0);
             exit = input.world_position + inside * path;
             let n_exit = normalize(N - 2.0 * dot(N, inside) * inside);
             let out_dir = refract(inside, -n_exit, glass.ior);
             dir = select(reflect(inside, -n_exit), out_dir, dot(out_dir, out_dir) > 0.5);
         }
-        let tint = s.albedo.rgb * exp(-glass.absorption * path);
+        // The colour tints the light that crosses the body once. A body with a
+        // volume is its front faces: the whole colour there. Thin glass is
+        // drawn on every face it has (a closed thin body twice, a pane once
+        // from either side): each crossing takes the colour's square root, so
+        // two give the colour and a pane its root (as Cycles' glass does).
+        let crossing = select(sqrt(max(s.albedo.rgb, vec3<f32>(0.0))), s.albedo.rgb, volume);
+        let tint = crossing * exp(-glass.absorption * path);
         through = transmits * (vec3<f32>(1.0) - lobe) * clamp(tint, vec3<f32>(0.0), vec3<f32>(1.0));
 
         if globals.refraction != 0u {
@@ -413,7 +455,7 @@ fn fs_feedback(input: VertexOutput) {
     let material_tex = material_texture_data(material, input.material_id);
     let material_input = MaterialInput(
         input.clip_position, input.world_position, input.world_normal,
-        input.world_tangent, input.bitangent_sign, input.tex_coords,
+        input.world_tangent, input.bitangent_sign, input.tex_coords, input.tex_coords1,
         cameras[0].position_near.xyz, globals.frame,
     );
     // The surface's own reads (its graph's), the same the shading entry makes.

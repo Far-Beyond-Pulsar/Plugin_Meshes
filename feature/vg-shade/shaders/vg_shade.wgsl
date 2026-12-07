@@ -208,7 +208,7 @@ fn vg_shade(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
     }
     var material_input = MaterialInput(
         input.clip_position, input.world_position, input.world_normal,
-        input.world_tangent, input.bitangent_sign, input.tex_coords,
+        input.world_tangent, input.bitangent_sign, input.tex_coords, input.tex_coords,
         cam.position_near.xyz, globals.frame,
     );
     var content_to_drawn = mat3x3<f32>(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), vec3f(0.0, 0.0, 1.0));

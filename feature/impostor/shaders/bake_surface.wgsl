@@ -88,7 +88,7 @@ fn impostor_bake_surface(@builtin(workgroup_id) group: vec3<u32>, @builtin(local
     let material = material_at(point.material);
     let material_tex = material_texture_data(material, point.material);
     let surface = radiant_eval_surface(material, material_tex, MaterialInput(
-        vec4<f32>(0.0), point.position, point.normal, tangent, point.tangent.w, point.uv,
+        vec4<f32>(0.0), point.position, point.normal, tangent, point.tangent.w, point.uv, point.uv,
         point.position - point.direction * BAKE_EYE_DISTANCE, 0u,
     ));
     var normal = surface.normal;

@@ -19,7 +19,7 @@ fn validate(name: &str, source: &str) {
 
 /// A material graph's two parts as `materials_component` emits them: one
 /// module-scope declaration and a body over the template's locals.
-const GRAPH: &str = "/*RADIANT_GRAPH_DECLARATIONS*/\nfn graph_tint() -> vec3<f32> { return vec3<f32>(0.5, 0.7, 1.0); }\n/*RADIANT_GRAPH_BODY*/\nalbedo = vec4<f32>(graph_tint(), 0.4);\nalpha = 0.4;\nroughness = 0.1;\n";
+const GRAPH: &str = "/*RADIANT_GRAPH_DECLARATIONS*/\nfn graph_tint() -> vec3<f32> { return vec3<f32>(0.5, 0.7, 1.0); }\n/*RADIANT_GRAPH_BODY*/\nalbedo = vec4<f32>(graph_tint(), 0.4);\nalpha = 0.4;\nmaterial_graph_transmission = 0.5;\nroughness = 0.1;\n";
 
 #[test]
 fn the_transparent_program_composes_with_every_template_and_validates() {
