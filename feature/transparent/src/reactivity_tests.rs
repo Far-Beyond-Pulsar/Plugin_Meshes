@@ -63,25 +63,26 @@ fn graph_routed_coverage_is_attached_and_cleared_without_draws() {
                 },
                 extent,
             );
-            let mut resources = helio_core::ResourceRegistry::empty();
-            // Graph-owned attachments are bindings, not typed resource slots.
-            resources.write_texture_binding(
-                helio_frame_api::color::REACTIVE_MASK,
-                &coverage_view,
-                "test",
-            );
-            resources.write_texture_binding(OIT_ACCUMULATION, &accumulation_view, "test");
-            resources.write_texture_binding(OIT_TRANSMITTANCE, &revealage_view, "test");
-            resources.write_texture_binding(OIT_REFRACTION, &refraction_view, "test");
+            // The pass opens its layers itself (`execute`), cleared even in a
+            // frame with nothing to draw; the graph opens no pass for it.
+            let resources = helio_core::ResourceRegistry::empty();
             let mut storage = helio_core::RenderFrameStorage::new();
-            let descriptor = pass
+            assert!(pass
                 .render_pass_descriptor_with_storage(
                     &accumulation_view,
                     &depth_view,
                     &resources,
                     &mut storage,
                 )
-                .expect("graph-owned coverage must not suppress the transparent pass");
+                .is_none());
+            let targets = LayerTargets {
+                accumulation: accumulation_view.clone(),
+                transmittance: revealage_view.clone(),
+                refraction: refraction_view.clone(),
+                reactive: pass.reactive_mask.then(|| coverage_view.clone()),
+            };
+            let attachments = targets.attachments();
+            let descriptor = TransparentPass::layers_descriptor(&attachments, &depth_view, None);
             // Accumulation, transmittance, refraction, then the coverage.
             assert_eq!(descriptor.color_attachments.len(), 4);
             assert_eq!(

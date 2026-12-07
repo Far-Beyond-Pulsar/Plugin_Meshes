@@ -80,6 +80,11 @@ struct Globals {
 // The opaque scene's depth (the frame's depth, attached read-only): how far
 // the scene behind a glass surface is.
 @group(0) @binding(9) var scene_depth: texture_depth_2d;
+// The nearest back face of the transparent surfaces at each pixel (the pass
+// draws their back faces first, `TransparentPass`): where light that entered
+// a glass body at a front face leaves it again, so a hollow vase is crossed
+// by its wall and a solid ball by its chord.
+@group(0) @binding(10) var glass_back: texture_depth_2d;
 
 @group(1) @binding(0) var<storage, read> lights:            array<GpuLight>;
 @group(1) @binding(1) var<storage, read> tile_light_lists:  array<u32>;
@@ -241,6 +246,24 @@ fn transparent_behind(uv: vec2<f32>, surface_depth: f32, exit: vec3<f32>, dir: v
     return out;
 }
 
+// How far light crosses a glass body entering at this front face (the
+// distance to the nearest back face behind it, metres), or a negative value
+// where no back face lies behind the surface at its pixel.
+fn transparent_glass_path(uv: vec2<f32>, front_depth: f32) -> f32 {
+    let dims = vec2<f32>(textureDimensions(glass_back));
+    let texel = clamp(vec2<i32>(uv * dims), vec2<i32>(0), vec2<i32>(dims) - vec2<i32>(1));
+    let back_depth = textureLoad(glass_back, texel, 0);
+    if helio_is_sky(back_depth) || !helio_depth_is_nearer(front_depth, back_depth) {
+        return -1.0;
+    }
+    let front = helio_world_from_depth(cameras[0].view_proj_inv, uv, front_depth);
+    let back = helio_world_from_depth(cameras[0].view_proj_inv, uv, back_depth);
+    return length(back - front);
+}
+
+// The back-face pass's vertex stage draws with `vs_main`; it writes depth
+// only.
+
 @fragment
 fn fs_main(input: VertexOutput) -> TransparentOutput {
     let material = material_at(input.material_id);
@@ -324,7 +347,10 @@ fn fs_main(input: VertexOutput) -> TransparentOutput {
         var path = 0.0;
         if thickness > 0.0 {
             let inside = refract(-V, N, 1.0 / glass.ior);
-            path = thickness * max(dot(-N, inside), 0.0);
+            // The body's own extent behind this face where its back faces
+            // say it, else a convex body of the material's thickness.
+            let measured = transparent_glass_path(surface_uv, input.clip_position.z);
+            path = select(thickness * max(dot(-N, inside), 0.0), measured, measured >= 0.0);
             exit = input.world_position + inside * path;
             let n_exit = normalize(N - 2.0 * dot(N, inside) * inside);
             let out_dir = refract(inside, -n_exit, glass.ior);

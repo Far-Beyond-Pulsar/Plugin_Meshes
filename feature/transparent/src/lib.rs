@@ -35,6 +35,9 @@ pub const TRANSPARENT_PROGRAM: &str = include_str!("../shaders/transparent.wgsl"
 pub const OIT_ACCUMULATION: &str = "mesh_transparency_accumulation";
 pub const OIT_TRANSMITTANCE: &str = "mesh_transparency_transmittance";
 pub const OIT_REFRACTION: &str = "mesh_transparency_refraction";
+/// The nearest back face of the transparent surfaces (depth): where light
+/// entering a glass body leaves it.
+pub const OIT_GLASS_BACK: &str = "mesh_transparency_glass_back";
 const ACCUMULATION_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const TRANSMITTANCE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const REFRACTION_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -171,6 +174,13 @@ pub struct TransparentPass {
     /// room for them beside the pass's own bindings; without, they are lit
     /// unshadowed.
     shadows: Option<helio_light_api::ForwardShadows>,
+    /// The back faces' depth pipelines (by reversed winding), compiled off
+    /// the frame, and their layout (the scene group only).
+    back_pipelines: helio_core::compile::Variants<bool, helio_core::shader::DeferredRender>,
+    back_layout: wgpu::PipelineLayout,
+    /// Bound as the glass back faces where the pass has drawn none (the
+    /// feedback role).
+    no_glass_back: wgpu::TextureView,
     /// The material variants' pipelines, compiled off the frame.
     pipelines: helio_core::compile::Variants<RadiantShaderKey, helio_core::shader::DeferredRender>,
     /// [`TRANSPARENT_PROGRAM`] with the media composite.
@@ -189,7 +199,7 @@ pub struct TransparentPass {
     /// across frames, so this can't be built once at construction time (see
     /// `bind_group_key`).
     bind_group: Option<wgpu::BindGroup>,
-    bind_group_key: Option<([wgpu::Buffer; 6], [wgpu::TextureView; 2])>,
+    bind_group_key: Option<([wgpu::Buffer; 6], [wgpu::TextureView; 3])>,
     bind_group_layout_1: wgpu::BindGroupLayout,
     bind_group_1: Option<wgpu::BindGroup>,
     /// What the feedback role's group 1 was built from: the material rows' epoch, the
@@ -333,8 +343,34 @@ impl TransparentPass {
                     wgpu::TextureSampleType::Depth,
                     wgpu::TextureViewDimension::D2,
                 ),
+                texture_entry(
+                    10,
+                    wgpu::TextureSampleType::Depth,
+                    wgpu::TextureViewDimension::D2,
+                ),
             ],
         });
+        let back_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Transparent back faces PL"),
+            bind_group_layouts: &[Some(&bgl_0)],
+            immediate_size: 0,
+        });
+        let no_glass_back = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("Transparent: no glass back faces"),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Depth32Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
         let no_sky_radiance = helio_frame_api::lighting::sky::sky_radiance_stand_in(device);
         let sky_radiance_sampler = helio_frame_api::lighting::sky::sky_radiance_sampler(device);
         let no_sky = [
@@ -514,6 +550,9 @@ impl TransparentPass {
             no_sky_radiance,
             sky_radiance_sampler,
             settings: TransparencySettings::default(),
+            back_pipelines: Default::default(),
+            back_layout,
+            no_glass_back,
             shadows,
             media: None,
             medium_layout,
@@ -564,8 +603,9 @@ impl TransparentPass {
         helio_light_api::ForwardShadows::fits(
             &device.limits(),
             Self::FRAGMENT_STORAGE_BUFFERS,
-            // The medium's volume, the sky's radiance and the frame's depth.
-            table + 3,
+            // The medium's volume, the sky's radiance, the frame's depth and
+            // the glass back faces.
+            table + 4,
         )
     }
 
@@ -1108,7 +1148,7 @@ impl RenderPass for TransparentPass {
             return &[];
         }
         let mut writes = Vec::with_capacity(3);
-        writes.extend([OIT_ACCUMULATION, OIT_TRANSMITTANCE, OIT_REFRACTION]);
+        writes.extend([OIT_ACCUMULATION, OIT_TRANSMITTANCE, OIT_REFRACTION, OIT_GLASS_BACK]);
         if self.reactive_mask {
             writes.push(helio_frame_api::color::REACTIVE_MASK);
         }
@@ -1127,6 +1167,7 @@ impl RenderPass for TransparentPass {
         builder.write_color_raw(OIT_ACCUMULATION, ACCUMULATION_FORMAT, ResourceSize::MatchSurface);
         builder.write_color_raw(OIT_TRANSMITTANCE, TRANSMITTANCE_FORMAT, ResourceSize::MatchSurface);
         builder.write_color_raw(OIT_REFRACTION, REFRACTION_FORMAT, ResourceSize::MatchSurface);
+        builder.write_depth(OIT_GLASS_BACK, ResourceSize::MatchSurface);
         if self.reactive_mask {
             builder.write_color_raw(
                 helio_frame_api::color::REACTIVE_MASK,
@@ -1209,83 +1250,191 @@ impl RenderPass for TransparentPass {
                 multiview_mask: None,
             });
         }
-        let accumulation =
-            resources.texture_view(helio_core::ResourceKey::new(OIT_ACCUMULATION))?;
-        let transmittance =
-            resources.texture_view(helio_core::ResourceKey::new(OIT_TRANSMITTANCE))?;
-        let refraction = resources.texture_view(helio_core::ResourceKey::new(OIT_REFRACTION))?;
-        let mut attachments = vec![
-            Some(wgpu::RenderPassColorAttachment {
-                view: accumulation,
-                resolve_target: None,
-                depth_slice: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    store: wgpu::StoreOp::Store,
-                },
-            }),
-            // Nothing in front yet: the scene behind is kept whole.
-            Some(wgpu::RenderPassColorAttachment {
-                view: transmittance,
-                resolve_target: None,
-                depth_slice: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
-                    store: wgpu::StoreOp::Store,
-                },
-            }),
-            Some(wgpu::RenderPassColorAttachment {
-                view: refraction,
-                resolve_target: None,
-                depth_slice: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    store: wgpu::StoreOp::Store,
-                },
-            }),
-        ];
-        if self.reactive_mask {
-            attachments.push(Some(wgpu::RenderPassColorAttachment {
-                view: resources.texture_view(helio_core::ResourceKey::new(
-                    helio_frame_api::color::REACTIVE_MASK,
-                ))?,
-                resolve_target: None,
-                depth_slice: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    store: wgpu::StoreOp::Store,
-                },
-            }));
-        }
-        let color_attachments = storage.retain_boxed_slice(attachments.into_boxed_slice());
-        Some(wgpu::RenderPassDescriptor {
-            label: Some("Transparent"),
-            color_attachments,
-            // The graph-provided depth view matches the active scene
-            // resolution (FULL_RES_DEPTH can be larger when rendering the
-            // scene at a reduced scale). Read-only: the layers test against it
-            // and glass samples it (how far the scene behind is).
-            depth_stencil_attachment: Some(helio_mats::feedback::depth_attachment(depth)),
-            timestamp_writes: self.timing_query.as_ref().map(|query| {
-                wgpu::RenderPassTimestampWrites {
-                    query_set: query,
-                    beginning_of_pass_write_index: Some(0),
-                    end_of_pass_write_index: Some(1),
-                }
-            }),
-            occlusion_query_set: None,
-            multiview_mask: None,
-        })
+        // The shading pass opens its own passes (the back faces, then the
+        // layers: `execute`).
+        let _ = (resources, storage);
+        None
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
+        let drew = self.record(ctx)?;
+        if !drew && self.role == helio_mats::ProgramRole::Shading {
+            // Nothing transparent this frame: the composite still reads the
+            // layers, cleared.
+            let targets = self.layer_targets(ctx)?;
+            let attachments = targets.attachments();
+            let depth = ctx.depth.clone();
+            let descriptor = Self::layers_descriptor(&attachments, &depth, self.timing_query.as_ref());
+            drop(ctx.begin_render_pass(&descriptor));
+        }
+        Ok(())
+    }
+}
+
+/// This frame's views of the layer targets (`OIT_*`, the reactive mask).
+struct LayerTargets {
+    accumulation: wgpu::TextureView,
+    transmittance: wgpu::TextureView,
+    refraction: wgpu::TextureView,
+    reactive: Option<wgpu::TextureView>,
+}
+
+impl LayerTargets {
+    /// The layers' attachments, cleared: no radiance, the scene behind kept
+    /// whole, no refraction, no coverage.
+    fn attachments(&self) -> Vec<Option<wgpu::RenderPassColorAttachment<'_>>> {
+        let cleared = |view, color| {
+            Some(wgpu::RenderPassColorAttachment {
+                view,
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(color),
+                    store: wgpu::StoreOp::Store,
+                },
+            })
+        };
+        let mut attachments = vec![
+            cleared(&self.accumulation, wgpu::Color::TRANSPARENT),
+            cleared(&self.transmittance, wgpu::Color::WHITE),
+            cleared(&self.refraction, wgpu::Color::TRANSPARENT),
+        ];
+        if let Some(reactive) = &self.reactive {
+            attachments.push(cleared(reactive, wgpu::Color::TRANSPARENT));
+        }
+        attachments
+    }
+}
+
+impl TransparentPass {
+    fn layer_targets(&self, ctx: &PassContext) -> HelioResult<LayerTargets> {
+        let view = |name: &'static str| {
+            ctx.registry
+                .get::<&wgpu::TextureView>(helio_core::ResourceKey::new(name))
+                .map(|view| (*view).clone())
+                .ok_or_else(|| helio_core::Error::ResourceNotFound(name.to_string()))
+        };
+        Ok(LayerTargets {
+            accumulation: view(OIT_ACCUMULATION)?,
+            transmittance: view(OIT_TRANSMITTANCE)?,
+            refraction: view(OIT_REFRACTION)?,
+            reactive: if self.reactive_mask {
+                Some(view(helio_frame_api::color::REACTIVE_MASK)?)
+            } else {
+                None
+            },
+        })
+    }
+
+    /// The layers' pass over `attachments`: the frame's depth attached
+    /// read-only (the layers test against it, glass samples it).
+    fn layers_descriptor<'a>(
+        attachments: &'a [Option<wgpu::RenderPassColorAttachment<'a>>],
+        depth: &'a wgpu::TextureView,
+        timing: Option<&'a wgpu::QuerySet>,
+    ) -> wgpu::RenderPassDescriptor<'a> {
+        wgpu::RenderPassDescriptor {
+            label: Some("Transparent"),
+            color_attachments: attachments,
+            depth_stencil_attachment: Some(helio_mats::feedback::depth_attachment(depth)),
+            timestamp_writes: timing.map(|query| wgpu::RenderPassTimestampWrites {
+                query_set: query,
+                beginning_of_pass_write_index: Some(0),
+                end_of_pass_write_index: Some(1),
+            }),
+            occlusion_query_set: None,
+            multiview_mask: None,
+        }
+    }
+
+    /// Starts compiling the back-face pipelines (one a winding: `reversed`
+    /// for mirrored instances): the program's vertex stage, depth only,
+    /// front faces culled, the nearest back face kept.
+    fn request_back_face_pipelines(&mut self, device: &wgpu::Device) {
+        for reversed in [false, true] {
+            if self.back_pipelines.contains(&reversed) {
+                continue;
+            }
+            let layout = self.back_layout.clone();
+            let program = self.program;
+            let material_binding = helio_mats::MaterialBindingConfig::for_device(device);
+            let shadowed = self.shadows.is_some();
+            let template = self
+                .local_templates
+                .get(0)
+                .expect("the default surface template (class 0)")
+                .clone();
+            self.back_pipelines.get(
+                device,
+                &reversed,
+                || format!("Transparent back faces (reversed {reversed})"),
+                move |device| {
+                    let source = helio_mats::radiant::compose_program(
+                        &template,
+                        program,
+                        "",
+                        &program_snippets(shadowed),
+                        material_binding,
+                        helio_mats::ProgramRole::Shading,
+                    );
+                    // Runtime-generated WGSL: no source file to watch.
+                    #[allow(clippy::disallowed_methods)]
+                    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some("Transparent back faces"),
+                        source: wgpu::ShaderSource::Wgsl(source.into()),
+                    });
+                    helio_core::shader::create_render_pipeline_deferred(
+                        device,
+                        wgpu::RenderPipelineDescriptor {
+                            label: Some("Transparent back faces"),
+                            layout: Some(&layout),
+                            vertex: wgpu::VertexState {
+                                module: &module,
+                                entry_point: Some("vs_main"),
+                                compilation_options: Default::default(),
+                                buffers: &[
+                                    Some(wgpu::VertexBufferLayout {
+                                        array_stride: helio_mesh_api::PackedVertex::STRIDE,
+                                        step_mode: wgpu::VertexStepMode::Vertex,
+                                        attributes: &helio_mesh_api::PackedVertex::ATTRIBUTES,
+                                    }),
+                                    Some(helio_mesh_api::DRAW_SLOT_LAYOUT),
+                                ],
+                            },
+                            fragment: None,
+                            primitive: wgpu::PrimitiveState {
+                                topology: wgpu::PrimitiveTopology::TriangleList,
+                                front_face: if reversed { wgpu::FrontFace::Cw } else { wgpu::FrontFace::Ccw },
+                                cull_mode: Some(wgpu::Face::Front),
+                                ..Default::default()
+                            },
+                            depth_stencil: Some(wgpu::DepthStencilState {
+                                format: wgpu::TextureFormat::Depth32Float,
+                                depth_write_enabled: Some(true),
+                                depth_compare: Some(helio_core::depth::NEARER),
+                                stencil: wgpu::StencilState::default(),
+                                bias: wgpu::DepthBiasState::default(),
+                            }),
+                            multisample: wgpu::MultisampleState::default(),
+                            multiview_mask: None,
+                            cache: None,
+                        },
+                    )
+                },
+            );
+        }
+    }
+
+    /// Draws the transparent layers (`TransparentPass::execute`); whether it
+    /// drew (opened its passes) or found nothing to draw.
+    fn record(&mut self, ctx: &mut PassContext) -> HelioResult<bool> {
         let Some(batch) = ctx
             .registry
             .get::<helio_mesh_api::ObjectBatchFrameData<'_>>(helio_core::ResourceKey::new(
                 "object_batch",
             ))
         else {
-            return Ok(());
+            return Ok(false);
         };
         let Some(culled) = ctx
             .registry
@@ -1293,7 +1442,7 @@ impl RenderPass for TransparentPass {
                 "culled_batch",
             ))
         else {
-            return Ok(());
+            return Ok(false);
         };
         let segments = culled.segments;
         if segments
@@ -1301,15 +1450,15 @@ impl RenderPass for TransparentPass {
             .next()
             .is_none()
         {
-            return Ok(());
+            return Ok(false);
         }
 
         let Some(vertices_handle) = ctx.scene_buffers.get(helio_mesh_api::MESH_VERTICES.key())
         else {
-            return Ok(());
+            return Ok(false);
         };
         let Some(indices_handle) = ctx.scene_buffers.get(helio_mesh_api::MESH_INDICES.key()) else {
-            return Ok(());
+            return Ok(false);
         };
         let vertices = &vertices_handle.buffer;
         let indices = &indices_handle.buffer;
@@ -1335,7 +1484,7 @@ impl RenderPass for TransparentPass {
         if self.role == helio_mats::ProgramRole::Feedback && helio_mats::feedback::skips(ctx.registry) {
             // Not a render the feedback pass runs in (its cadence, off, or a
             // multiview frame).
-            return Ok(());
+            return Ok(false);
         }
         let materials_handle = ctx.scene_buffers.get(helio_mats::MATERIALS.key());
         let materials_buf = materials_handle
@@ -1469,7 +1618,15 @@ impl RenderPass for TransparentPass {
                 helio_frame_api::lighting::sky::SKY_RADIANCE,
             ))
             .map_or_else(|| self.no_sky_radiance.clone(), |view| (*view).clone());
-        let bg0_key = (bg0_key, [sky_radiance, ctx.depth.clone()]);
+        // The glass back faces this pass draws (the feedback role draws none).
+        let glass_back = if feedback {
+            self.no_glass_back.clone()
+        } else {
+            ctx.registry
+                .get::<&wgpu::TextureView>(helio_core::ResourceKey::new(OIT_GLASS_BACK))
+                .map_or_else(|| self.no_glass_back.clone(), |view| (*view).clone())
+        };
+        let bg0_key = (bg0_key, [sky_radiance, ctx.depth.clone(), glass_back]);
         if self.bind_group_key.as_ref() != Some(&bg0_key) {
             self.bind_group = Some(ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("Transparent BG 0"),
@@ -1514,6 +1671,10 @@ impl RenderPass for TransparentPass {
                     wgpu::BindGroupEntry {
                         binding: 9,
                         resource: wgpu::BindingResource::TextureView(&bg0_key.1[1]),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 10,
+                        resource: wgpu::BindingResource::TextureView(&bg0_key.1[2]),
                     },
                 ],
             }));
@@ -1568,8 +1729,62 @@ impl RenderPass for TransparentPass {
                 ),
             )
             .clone();
+        let feedback_origin = material_textures.feedback_origin;
         let shadow_group = self.shadows.as_mut().map(|shadows| shadows.bind_group(ctx).clone());
-        let mut rp = ctx.render_cmds().unwrap();
+        // What the draws read of the frame while a pass holds it.
+        let device = ctx.device.clone();
+        let registry = ctx.registry;
+        let (width, height) = (ctx.width, ctx.height);
+        if !feedback {
+            // The back faces first: where light that entered a glass body
+            // leaves it (`transparent_glass_path`).
+            let back = ctx
+                .registry
+                .get::<&wgpu::TextureView>(helio_core::ResourceKey::new(OIT_GLASS_BACK))
+                .map(|view| (*view).clone())
+                .ok_or_else(|| helio_core::Error::ResourceNotFound(OIT_GLASS_BACK.to_string()))?;
+            self.request_back_face_pipelines(&device);
+            let pipelines = [false, true].map(|reversed| self.back_pipelines.ready(&reversed));
+            let descriptor = wgpu::RenderPassDescriptor {
+                label: Some("Transparent back faces"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &back,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(helio_core::depth::CLEAR),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            };
+            let mut rp = ctx.begin_render_pass(&descriptor);
+            rp.set_bind_group(0, self.bind_group.as_ref().unwrap(), &[]);
+            rp.set_vertex_buffer(0, vertices.slice(..));
+            rp.set_vertex_buffer(1, slots.slice(..));
+            rp.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
+            for (index, segment) in segments.in_bucket(helio_mesh_api::ShadingBucket::Transparent) {
+                let reversed = helio_mesh_api::front_face(wgpu::FrontFace::Ccw, segment.raster_flags())
+                    != wgpu::FrontFace::Ccw;
+                if let Some(pipeline) = &pipelines[usize::from(reversed)] {
+                    rp.set_pipeline(pipeline);
+                    segments.draw(&mut rp, index);
+                }
+            }
+        }
+        let layers = (!feedback).then(|| self.layer_targets(ctx)).transpose()?;
+        let attachments = layers.as_ref().map(LayerTargets::attachments);
+        let timing = self.timing_query.clone();
+        let depth = ctx.depth.clone();
+        let descriptor = attachments
+            .as_ref()
+            .map(|attachments| Self::layers_descriptor(attachments, &depth, timing.as_ref()));
+        let mut rp = match &descriptor {
+            Some(descriptor) => ctx.begin_render_pass(descriptor),
+            None => ctx.render_cmds().unwrap(),
+        };
         rp.set_bind_group(0, self.bind_group.as_ref().unwrap(), &[]);
         rp.set_bind_group(1, self.bind_group_1.as_ref().unwrap(), &[]);
         if feedback {
@@ -1577,9 +1792,9 @@ impl RenderPass for TransparentPass {
             // texel of its block this frame (`helio_mats::feedback`).
             let [x, y, width, height] = helio_mats::feedback::viewport_for(
                 self.feedback_layout,
-                ctx.width,
-                ctx.height,
-                material_textures.feedback_origin,
+                width,
+                height,
+                feedback_origin,
             );
             rp.set_viewport(x, y, width, height, 0.0, 1.0);
         } else {
@@ -1599,19 +1814,18 @@ impl RenderPass for TransparentPass {
                 graph_hash: segment.graph_hash,
                 feature_flags: segment.raster_flags(),
             };
-            if let Some(pipeline) = self.drawable_pipeline(&ctx.device, key) {
+            if let Some(pipeline) = self.drawable_pipeline(&device, key) {
                 rp.set_pipeline(pipeline);
                 segments.draw(&mut rp, index);
                 if feedback {
-                    helio_mats::feedback::note_drawn_at(ctx.registry, self.feedback_layout.divisor);
+                    helio_mats::feedback::note_drawn_at(registry, self.feedback_layout.divisor);
                 }
             }
         }
-        Ok(())
+        Ok(true)
     }
-}
 
-impl TransparentPass {
+
     /// The pipeline to draw `key`'s segment with: its own once compiled, else
     /// the default transparent material's of the same raster state, else none
     /// (the segment is skipped until one is ready; the frame never waits for a

@@ -187,7 +187,7 @@ enum BlasState {
 /// What a ray sees of a material instance.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Surface {
-    /// Blended (glass): not traced.
+    /// Blended or glass: not traced.
     blended: bool,
     /// `RAY_INSTANCE_MASKED`, `RAY_INSTANCE_TWO_SIDED` and
     /// `RAY_INSTANCE_EMITS` bits.
@@ -1638,8 +1638,12 @@ impl WorldRayScene {
                 Some(index) => index as u32,
                 None => Arc::make_mut(programs).index(program),
             };
+            // Glass is left out like a blended surface even where it is also
+            // cut out (a broken pane): traced as a cut-out it would block the
+            // sun and probe rays like a solid.
+            let glass = row.flags & helio_mats::FLAG_SPECULAR_TRANSMISSION != 0;
             Surface {
-                blended: !masked && row.flags & helio_mats::FLAG_ALPHA_BLEND != 0,
+                blended: glass || (!masked && row.flags & helio_mats::FLAG_ALPHA_BLEND != 0),
                 flags: if masked { RAY_INSTANCE_MASKED } else { 0 }
                     | if two_sided { RAY_INSTANCE_TWO_SIDED } else { 0 }
                     | if emits { RAY_INSTANCE_EMITS } else { 0 },
