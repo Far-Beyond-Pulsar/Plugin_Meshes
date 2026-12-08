@@ -45,6 +45,12 @@
 //!   avoid repeated atomic writes. Last frame's marks are copied to a read-only
 //!   buffer (`VgCullBuffers::history_ro`) and the marks cleared before the early
 //!   phase, so every per-job lookup is a cached load rather than an L2 atomic.
+//! * **Budget.** The visible-cluster bins are bounded
+//!   (`max_visible_clusters`), and a cut that asks for more than a bin holds
+//!   would lose whichever clusters arrive last: holes anywhere. While a bin that
+//!   cannot grow overflows, tau is raised for the next frames until the cut
+//!   fits, small instances first (`budget_tau_scale`), and falls back once the
+//!   bins have room. The `error <= tau` bound holds only within the budget.
 //! * **Prefetch** ([`VgCullDynamic::prefetch_factor`]). Child pages are
 //!   requested (and resident ones touched) while `error * k > tau`, so fine pages
 //!   are resident before the cut needs them; a page the cut needs now is

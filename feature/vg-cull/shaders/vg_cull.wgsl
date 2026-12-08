@@ -54,7 +54,8 @@ struct CullParams {
     // `ImpostorSwitch::pixels` of the view; 0 where no impostor drawer
     // follows.
     impostor_switch: f32,
-    pad1: u32,
+    // How far tau is raised so the cut fits the visible-cluster bins (>= 1).
+    budget_scale: f32,
     pad2: u32,
 }
 
@@ -349,8 +350,23 @@ fn load_inst(id: u32) -> InstCtx {
         c.flags = c.flags & ~VG_INST_CONE_CULL;
     }
     c.asset = inst.asset_slot;
-    c.tau = select(params.tau_px, ROOT_ONLY_TAU, (inst.flags & VG_INST_FORCE_ROOT_ONLY) != 0u);
+    c.tau = select(params.tau_px * budget_tau_scale(inst), ROOT_ONLY_TAU, (inst.flags & VG_INST_FORCE_ROOT_ONLY) != 0u);
     return c;
+}
+
+// Radius on screen, in pixels, from which an instance is the last to coarsen
+// when the cut is over its budget.
+const VGC_BUDGET_KEEP_PX: f32 = 128.0;
+
+// This instance's share of `params.budget_scale`: all of it for an instance
+// small on screen, less the larger it is, so distant geometry gives way first.
+// One value per instance, so both sides of a refine decision agree.
+fn budget_tau_scale(inst: VgInstance) -> f32 {
+    if params.budget_scale <= 1.0 { return 1.0; }
+    let b = objects[inst.object_row].bounds;
+    let d = max(distance(vec3<f32>(b[0], b[1], b[2]), cameras[0].position_near.xyz), cameras[0].position_near.w);
+    let r_px = b[3] * cameras[0].proj[1][1] * 0.5 * f32(params.screen_height) / d;
+    return clamp(params.budget_scale * VGC_BUDGET_KEEP_PX / max(r_px, 1.0), 1.0, params.budget_scale);
 }
 
 // ── Hi-Z (mirrors helio-pass-occlusion-cull, parameterised on the matrix) ─

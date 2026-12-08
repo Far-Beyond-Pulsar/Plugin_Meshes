@@ -59,6 +59,45 @@ impl VgCullDemand {
     }
 }
 
+/// The most the error threshold is raised to make a cut fit.
+const MAX_BUDGET_SCALE: f32 = 4096.0;
+
+/// The next frame's budget scale, from how many clusters the fullest bin was
+/// asked to hold. A full bin drops whichever clusters arrive last, which
+/// leaves holes anywhere in the frame; a coarser cut draws every surface. It
+/// rises while a bin that cannot grow overflows (by the square root of the
+/// excess: the read-back is a few frames old), falls back slowly once the
+/// fullest bin is under half full, and holds in between.
+fn next_budget_scale(scale: f32, asked: u32, capacity: u32, cannot_grow: bool) -> f32 {
+    if cannot_grow && asked > capacity {
+        let excess = asked as f32 / capacity.max(1) as f32;
+        (scale * excess.sqrt().clamp(1.1, 2.0)).min(MAX_BUDGET_SCALE)
+    } else if asked < capacity / 2 {
+        (scale / 1.05).max(1.0)
+    } else {
+        scale
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::{next_budget_scale, MAX_BUDGET_SCALE};
+
+    #[test]
+    fn rises_only_when_a_full_bin_cannot_grow() {
+        assert_eq!(next_budget_scale(1.0, 4000, 1000, false), 1.0);
+        assert_eq!(next_budget_scale(1.0, 4000, 1000, true), 2.0);
+        assert_eq!(next_budget_scale(MAX_BUDGET_SCALE, 4000, 1000, true), MAX_BUDGET_SCALE);
+    }
+
+    #[test]
+    fn holds_when_nearly_full_and_relaxes_when_slack() {
+        assert_eq!(next_budget_scale(8.0, 800, 1000, true), 8.0);
+        assert!(next_budget_scale(8.0, 100, 1000, true) < 8.0);
+        assert_eq!(next_budget_scale(1.0, 0, 1000, true), 1.0);
+    }
+}
+
 /// `capacity` grown to hold `demand` entries, in powers of two, no further than
 /// `ceiling`. Never smaller than it was.
 fn grown_to(capacity: u32, demand: u64, ceiling: u32) -> u32 {
@@ -377,7 +416,8 @@ struct GpuParams {
     tiles_y: u32,
     tile_base: u32,
     impostor_switch: f32,
-    _pad: [u32; 2],
+    budget_scale: f32,
+    _pad: u32,
 }
 
 #[repr(C)]
@@ -522,6 +562,9 @@ pub struct VgCullCore {
     valve_readback: TileValveReadback,
     last_stats: Option<Vec<u32>>,
     pending_capacity_stats: Option<Vec<u32>>,
+    /// How far the error threshold is raised so the cut fits the bins (1 =
+    /// it fits as asked), see [`next_budget_scale`].
+    budget_scale: f32,
     size: (u32, u32),
     prepared: bool,
     /// An early phase deferred work that no late phase has taken yet.
@@ -739,6 +782,7 @@ impl VgCullCore {
             valve_readback: TileValveReadback::default(),
             last_stats: None,
             pending_capacity_stats: None,
+            budget_scale: 1.0,
             size: (1, 1),
             prepared: false,
             late_owed: false,
@@ -884,6 +928,14 @@ impl VgCullCore {
                 .map(|i| words[i as usize])
                 .max()
                 .unwrap_or(0);
+            // A bin that cannot grow and was asked for more than it holds
+            // dropped clusters: coarsen the cut until it fits.
+            self.budget_scale = next_budget_scale(
+                self.budget_scale,
+                max_bin,
+                b.bin_capacity,
+                b.bin_capacity >= bin_ceiling,
+            );
             if st(stats::VISIBLE_OVERFLOW) > 0 || max_bin > bin_cap / 4 * 3 {
                 let seen = (max_bin.max(b.bin_capacity) * 2).next_power_of_two();
                 bin_cap = bin_cap.max(seen.min(bin_ceiling));
@@ -893,7 +945,7 @@ impl VgCullCore {
             }
             if std::env::var_os("VG_DEBUG").is_some() {
                 eprintln!(
-                    "VgCull stats: bins {:?} jobs {} tested {} emitted {} deferred {} culled(frustum {} occl {} cone {} sse {}) page_req {} overflow(job {} vis {})",
+                    "VgCull stats: bins {:?} jobs {} tested {} emitted {} deferred {} culled(frustum {} occl {} cone {} sse {}) page_req {} overflow(job {} vis {}) budget_scale {:.2}",
                     &words[..crate::BIN_COUNT as usize],
                     words[(state::STATS + stats::JOBS) as usize],
                     words[(state::STATS + stats::CLUSTERS_TESTED) as usize],
@@ -906,6 +958,7 @@ impl VgCullCore {
                     words[(state::STATS + stats::PAGE_REQUESTS) as usize],
                     words[(state::STATS + stats::JOB_OVERFLOW) as usize],
                     words[(state::STATS + stats::VISIBLE_OVERFLOW) as usize],
+                    self.budget_scale,
                 );
             }
             self.last_stats = Some(words);
@@ -973,7 +1026,8 @@ impl VgCullCore {
             tiles_y: b.tiles[1],
             tile_base: b.tile_base(),
             impostor_switch: self.config.impostor_switch.pixels,
-            _pad: [0, 0],
+            budget_scale: self.budget_scale,
+            _pad: 0,
         };
         helio_core::upload::write_buffer(queue, &self.params_buf, 0, bytemuck::bytes_of(&params));
         self.prepared = true;
