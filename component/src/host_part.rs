@@ -337,7 +337,10 @@ impl RenderHostPart for MeshesHostPart {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("Meshes: skin cache and ray-traced scene"),
         });
-        let scene = scene.read();
+        let scene = {
+            profiling::profile_scope!("meshes publish: scene read lock");
+            scene.read()
+        };
         let settings = {
             use engine_backend::subsystems::render::helio_renderer::project_settings;
             helio_pass_mesh_rays::RayTracingSettings::from_settings(&project_settings::resolved(
@@ -350,7 +353,10 @@ impl RenderHostPart for MeshesHostPart {
             view_proj: camera.view_proj_in(camera.eye),
             rays: settings,
         });
-        let skin_frame = skins.update(&scene.world, view.as_ref(), &queue, &mut encoder);
+        let skin_frame = {
+            profiling::profile_scope!("skin_cache.update");
+            skins.update(&scene.world, view.as_ref(), &queue, &mut encoder)
+        };
         let stats = renderer.frame_stats().clone();
         skins.report(&stats);
         self.impostors.report(&stats);
@@ -381,7 +387,11 @@ impl RenderHostPart for MeshesHostPart {
                 started.elapsed().as_micros() as u64,
             );
         }
-        queue.submit([encoder.finish()]);
+        {
+            // The acceleration structure builds are encoded here.
+            profiling::profile_scope!("meshes publish: finish and submit");
+            queue.submit([encoder.finish()]);
+        }
         if let RayScene::Ready(rays) = &self.ray_scene {
             if let Some(scene_rays) = rays.scene_rays() {
                 renderer

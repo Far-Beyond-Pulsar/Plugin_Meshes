@@ -40,6 +40,7 @@ pub mod mesh_files;
 pub mod mesh_materials;
 pub mod mesh_spatial;
 pub mod ray_scene;
+mod ray_table;
 pub mod records;
 pub mod skin_cache;
 pub mod vg_settings;
