@@ -5,9 +5,9 @@
 //!
 //! Turns every live `StaticObjectComponent` SceneDB row into the exact same
 //! shape `Scene::rebuild_instance_buffers`'s CPU implementation used to
-//! produce: a sorted-by-`(material_class, graph_hash, mirrors, mesh_id,
+//! produce: a sorted-by-`(material_class, graph_hash, mirrors, geometry,
 //! material_id)` `instances`/`aabbs` array, one `draw_calls` entry per
-//! contiguous same-`(mesh_id, material_id, mirrors)` run (a mirroring
+//! contiguous same-`(geometry, material_id, mirrors)` run (a mirroring
 //! transform's run draws with the opposite front face, its range's class
 //! carrying `SEGMENT_RASTER_REVERSED_WINDING`), and `(class, graph_hash, start, count)`
 //! ranges over those draw-call groups (split into opaque/transparent/
@@ -29,14 +29,15 @@
 //!    later stage) — same technique as the sprites plugin's sprite cull's
 //!    `sprite_sort.wgsl::cs_prepare`.
 //! 3. `helio_core::radix_sort` — a stable LSD radix sort of `(key, index)`
-//!    pairs, 4-bit digits, eight passes; ends in `keys_a`/`indices_a`.
+//!    pairs, 4-bit digits, eight passes; ends in `keys_a`/`indices_a`. Run
+//!    twice: by draw, then (after `cs_range_keys`) by range.
 //! 4. `cs_final_gather` — re-reads `static_objects[indices_a[i]]` in final
 //!    sorted order and writes `instances[i]`/`aabbs[i]`. (`keys_a`/
 //!    `indices_a` only ever carry the sort key + row index, not the full
 //!    ~236-byte row, to keep the sort's per-element payload small.)
 //! 5. `cs_group_local_scan` / `cs_group_block_scan` / `cs_group_write` —
-//!    detect draw-call group boundaries (`sorted_keys_a[i] !=
-//!    sorted_keys_a[i-1]`) and turn them into *stable* (position-ordered,
+//!    detect draw-call group boundaries (`!same_draw_group` of neighbouring
+//!    sorted rows) and turn them into *stable* (position-ordered,
 //!    not execution-ordered) group indices via the same two-level
 //!    Hillis-Steele-per-block + single-thread-cross-block-prefix-sum scan
 //!    technique `cs_scatter`'s rank calculation already uses at the
@@ -135,51 +136,41 @@ struct PrevRow {
 }
 @group(0) @binding(5) var<storage, read_write> prev_rows: array<PrevRow>;
 
-/// A hierarchical per-row sort key matching the CPU reference's tuple sort
-/// PRIORITY ORDER `(material_class, graph_hash, mirrors, mesh_id, material_id)`,
-/// not just its highest field: `material_class` occupies the top 8 bits
-/// (exact, no hashing -- assumes <=256 material classes, matching every
-/// other `& 0xFFu`-masked use of `material_class` in this codebase), an
-/// 11-bit hash of `graph_hash` occupies the next 11 bits, whether the
-/// transform mirrors (`object_row_mirrors`) the next bit, so a `(class,
-/// graph)`'s mirrored rows sort into a run of their own (their own range and
-/// segment, drawn with the opposite front face), and a 12-bit hash of
-/// `(mesh_slot, material_slot)` occupies the low 12 bits.
-///
-/// The field SEPARATION (not just concatenation into one combined hash) is
-/// the whole point: two rows sharing the same `(class, graph_hash)` but
-/// different mesh/material get the same top 20 bits and therefore always
-/// sort into one CONTIGUOUS run (differing only in the low, mesh/material-
-/// derived bits) -- exactly what `cs_range_local_scan`/`cs_range_write`
-/// need to find every draw-call group belonging to one range without
-/// re-scanning the whole array. An earlier version of this function XORed
-/// all three fields into a single 24-bit hash instead, which does NOT
-/// preserve this property (`graph_hash`'s contribution gets scrambled by
-/// whichever mesh/material bits happened to be set) and produced
-/// fragmented, non-contiguous ranges for the same `(class, graph_hash)` --
-/// caught by `tests/gpu_object_batch_validation.rs`, not by inspection.
-///
-/// Both 12-bit hashes CAN still collide (two different `graph_hash` values
-/// landing in the same 4096-slot bucket, say) -- exactly as before, this
-/// never causes a wrong MERGE: `cs_group_local_scan`/`cs_group_write`
-/// compare rows' REAL `mesh_slot`/`material_slot` (`same_draw_group`), and
-/// `cs_range_local_scan`/`cs_range_write` compare groups' REAL
-/// `(material_class, graph_hash)`, never the hash. A collision only costs a
-/// slightly less-tidy internal sort order within the affected bucket.
-fn hash12(x: u32) -> u32 {
+// A draw is one geometry range with one material and one winding, drawn once
+// for every instance of it: SceneDB holds identical geometry once and the
+// materials share their rows, so every copy of a mesh names the same range.
+// `mesh_slot` is the instance's own row and no part of it.
+//
+// The rows are ordered by two stable sorts (the least significant key first):
+//   1. `draw_key`, which brings the instances of a draw together;
+//   2. `range_key`, which brings the draws of a `(material_class, graph_hash,
+//      mirrors)` range together and keeps the order of the first within it.
+// Both are hashes. A collision never merges two draws or two ranges
+// (`same_draw_group` and the range scans compare the real fields); it only
+// splits one into more than one.
+
+fn mix32(x: u32) -> u32 {
     var h = x;
-    h = h ^ (h >> 16u);
-    h = h * 0x45D9F3Bu;
-    h = h ^ (h >> 13u);
-    return h & 0xFFFu;
+    h = (h ^ (h >> 16u)) * 0x45D9F3Bu;
+    h = (h ^ (h >> 16u)) * 0x45D9F3Bu;
+    return h ^ (h >> 16u);
 }
 
-fn compute_sort_key(row: StaticObjectRow) -> u32 {
-    let graph_hash_bucket = hash12(row.graph_hash_lo ^ (row.graph_hash_hi * 0x9E3779B1u));
-    let mesh_material_bucket = hash12(row.mesh_slot ^ (row.material_slot * 0x85EBCA6Bu));
+fn draw_key(row: StaticObjectRow) -> u32 {
+    var h = mix32(row.first_index);
+    h = mix32(h ^ u32(row.vertex_offset));
+    h = mix32(h ^ row.index_count);
+    h = mix32(h ^ row.material_slot);
+    return mix32(h ^ select(0u, 1u, object_row_mirrors(row)));
+}
+
+// The class exactly (at most 256, as every `& 0xFFu` use of it assumes), then
+// 23 bits of the graph's hash, then whether the transform mirrors: mirrored
+// rows draw with the opposite front face, so they are a range of their own.
+fn range_key(row: StaticObjectRow) -> u32 {
+    let graph = mix32(row.graph_hash_lo ^ (row.graph_hash_hi * 0x9E3779B1u));
     let mirrors = select(0u, 1u, object_row_mirrors(row));
-    return ((row.material_class & 0xFFu) << 24u) | ((graph_hash_bucket & 0x7FFu) << 13u)
-        | (mirrors << 12u) | mesh_material_bucket;
+    return ((row.material_class & 0xFFu) << 24u) | ((graph >> 9u) << 1u) | mirrors;
 }
 
 @compute @workgroup_size(WG)
@@ -197,7 +188,7 @@ fn cs_gather(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let slot = atomicAdd(&gather_count[1], 1u);
     if slot < batch.max_objects {
-        gathered_keys[slot] = compute_sort_key(row);
+        gathered_keys[slot] = draw_key(row);
         gathered_indices[slot] = i;
     }
 }
@@ -229,7 +220,21 @@ fn cs_prepare() {
 // ── Stage 3: the sort ────────────────────────────────────────────────────────
 //
 // `helio_core::radix_sort` (its own shader), over `keys_a`/`indices_a` with
-// `keys_b`/`indices_b` as scratch, sized by `frame_uniform`/`dispatch_args`.
+// `keys_b`/`indices_b` as scratch, sized by `frame_uniform`/`dispatch_args`:
+// by `draw_key`, then `cs_range_keys` below, then by `range_key`.
+
+@group(0) @binding(0) var<uniform> fu_rk: FrameUniform;
+@group(0) @binding(1) var<storage, read> sorted_indices_rk: array<u32>;
+@group(0) @binding(2) var<storage, read> static_objects_rk: array<StaticObjectRow>;
+@group(0) @binding(3) var<storage, read_write> keys_rk: array<u32>;
+
+@compute @workgroup_size(WG)
+fn cs_range_keys(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if gid.x >= fu_rk.count {
+        return;
+    }
+    keys_rk[gid.x] = range_key(static_objects_rk[sorted_indices_rk[gid.x]]);
+}
 
 // ── Stage 4: cs_final_gather ─────────────────────────────────────────────────
 
@@ -356,17 +361,8 @@ fn cs_final_gather_moved(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 // ── Stage 5: group boundary detection (two-level scan) ──────────────────────
 //
-// Boundaries here MUST compare the real `(mesh_slot, material_slot)` pair
-// (via `static_objects[sorted_indices[i]]`), never just `sorted_keys[i]`.
-// The sort key is a 24-bit HASH (see `compute_sort_key`'s doc) -- two
-// genuinely different `(mesh, material)` pairs can collide onto the same
-// key, and the radix sort would then place them adjacently. Treating equal
-// KEYS as equal GROUPS would silently merge those two different objects
-// into one draw call, using only the first one's mesh/material for the
-// whole group -- a real (if rare) rendering-correctness bug, not just a
-// missed-optimization one. Comparing the real fields makes a collision cost
-// only a slightly less-tidy sort order (two unrelated groups sharing a
-// key-driven sort position), never a wrong merge.
+// Boundaries compare the real fields of the sorted rows (`same_draw_group`),
+// never the sort keys, which are hashes.
 
 @group(0) @binding(0) var<uniform> fu_gls: FrameUniform;
 @group(0) @binding(1) var<storage, read> sorted_indices_gls: array<u32>;
@@ -377,10 +373,12 @@ fn cs_final_gather_moved(@builtin(global_invocation_id) gid: vec3<u32>) {
 var<workgroup> group_scan_buf: array<u32, 256>;
 
 // Mirrored instances draw with the opposite front face, so never with
-// unmirrored ones in one draw.
+// unmirrored ones in one draw; and a draw never spans two pipelines.
 fn same_draw_group(a: StaticObjectRow, b: StaticObjectRow) -> bool {
-    return a.mesh_slot == b.mesh_slot && a.material_slot == b.material_slot
-        && object_row_mirrors(a) == object_row_mirrors(b);
+    return a.first_index == b.first_index && a.vertex_offset == b.vertex_offset
+        && a.index_count == b.index_count && a.material_slot == b.material_slot
+        && a.material_class == b.material_class && a.graph_hash_lo == b.graph_hash_lo
+        && a.graph_hash_hi == b.graph_hash_hi && object_row_mirrors(a) == object_row_mirrors(b);
 }
 
 // Downstream frustum/occlusion kernels assign one workgroup to each draw.

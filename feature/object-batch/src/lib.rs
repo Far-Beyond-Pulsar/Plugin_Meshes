@@ -281,6 +281,7 @@ struct MovedBinds {
 struct BindGroupLayouts {
     gather: wgpu::BindGroupLayout,
     prepare: wgpu::BindGroupLayout,
+    range_keys: wgpu::BindGroupLayout,
     final_gather: wgpu::BindGroupLayout,
     moved: wgpu::BindGroupLayout,
     moved_args: wgpu::BindGroupLayout,
@@ -299,6 +300,7 @@ struct BindGroupLayouts {
 struct Pipelines {
     gather: helio_core::shader::DeferredCompute,
     prepare: helio_core::shader::DeferredCompute,
+    range_keys: helio_core::shader::DeferredCompute,
     final_gather: helio_core::shader::DeferredCompute,
     moved_args: helio_core::shader::DeferredCompute,
     final_gather_moved: helio_core::shader::DeferredCompute,
@@ -448,6 +450,7 @@ pub struct ObjectBatchPass {
 
     gather_bg: Option<wgpu::BindGroup>,
     prepare_bg: Option<wgpu::BindGroup>,
+    range_keys_bg: Option<wgpu::BindGroup>,
     final_gather_bg: Option<wgpu::BindGroup>,
     group_local_scan_bg: Option<wgpu::BindGroup>,
     group_block_scan_bg: Option<wgpu::BindGroup>,
@@ -547,6 +550,15 @@ impl ObjectBatchPass {
                     bgl_entry_storage(0, cs, true),
                     bgl_entry_storage(1, cs, false),
                     bgl_entry_storage(2, cs, false),
+                ],
+            }),
+            range_keys: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("ObjBatch RangeKeys BGL"),
+                entries: &[
+                    bgl_entry_uniform(0, cs),
+                    bgl_entry_storage(1, cs, true),
+                    bgl_entry_storage(2, cs, true),
+                    bgl_entry_storage(3, cs, false),
                 ],
             }),
             final_gather: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -701,6 +713,13 @@ impl ObjectBatchPass {
                 &shader,
                 "cs_prepare",
             ),
+            range_keys: make_compute_pipeline(
+                device,
+                "ObjBatch RangeKeys",
+                &bgls.range_keys,
+                &shader,
+                "cs_range_keys",
+            ),
             final_gather: make_compute_pipeline(
                 device,
                 "ObjBatch FinalGather",
@@ -828,6 +847,7 @@ impl ObjectBatchPass {
             scratch_capacity,
             gather_bg: None,
             prepare_bg: None,
+            range_keys_bg: None,
             final_gather_bg: None,
             group_local_scan_bg: None,
             group_block_scan_bg: None,
@@ -939,6 +959,17 @@ impl ObjectBatchPass {
         ));
 
         // The sort's eight (even) passes end back in A.
+        self.range_keys_bg = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ObjBatch RangeKeys BG"),
+            layout: &self.bgls.range_keys,
+            entries: &[
+                bg_entry(0, &s.frame_uniform),
+                bg_entry(1, &s.indices_a),
+                bg_entry(2, static_objects),
+                bg_entry(3, &s.keys_a),
+            ],
+        }));
+
         self.final_gather_bg = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ObjBatch FinalGather BG"),
             layout: &self.bgls.final_gather,
@@ -1186,12 +1217,16 @@ impl ObjectBatchPass {
                 label: Some("ObjBatch Sort"),
                 timestamp_writes: None,
             });
-            self.sort.record(
-                &mut pass,
-                self.sort_binds.as_ref().unwrap(),
-                &self.scratch.dispatch_args,
-                0,
-            );
+            // Stable, so the second sort keeps the first's order within a
+            // range (`object_batch.wgsl`, `draw_key` and `range_key`).
+            let sorted = self.sort_binds.as_ref().unwrap();
+            self.sort
+                .record(&mut pass, sorted, &self.scratch.dispatch_args, 0);
+            pass.set_pipeline(&self.pipelines.range_keys);
+            pass.set_bind_group(0, self.range_keys_bg.as_ref().unwrap(), &[]);
+            pass.dispatch_workgroups_indirect(&self.scratch.dispatch_args, 0);
+            self.sort
+                .record(&mut pass, sorted, &self.scratch.dispatch_args, 0);
         }
         {
             let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
