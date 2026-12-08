@@ -15,8 +15,11 @@ name = "meshes_component"
 # this crate needs its own feature of exactly this name. On by default.
 default = ["gpu"]
 gpu = []
+# Preparing assets (impostor atlases, virtual geometry) on the preparation
+# thread. The editor's and the packager's: a game is built without it.
+prepare = ["dep:asset_preparation"]
 # Scene editing widgets are needed only when the editor links this component.
-editor = ["dep:gpui-ce", "dep:ui", "dep:ui_common", "pulsar_reflection/prims-gpui", "plugin_editor_api/editor"]
+editor = ["prepare", "dep:gpui-ce", "dep:ui", "dep:ui_common", "pulsar_reflection/prims-gpui", "plugin_editor_api/editor"]
 
 [dependencies]
 # The game's slim feature set (as pulsar_game): linking the plugin must not
@@ -52,6 +55,8 @@ helio-vg-stream = { workspace = true }
 helio-vg-build = { workspace = true }
 # The `.vgeo` builds run as host tasks (`virtual_geometry_host`).
 helio-tasks = { workspace = true }
+asset_preparation = { workspace = true, optional = true }
+parking_lot = { workspace = true }
 # The animation runtime and skeletal formats the skeletal mesh decodes and
 # drives (the animation plugin's crate; see the plan doc's step 1 audit).
 skeletal_assets = { workspace = true }

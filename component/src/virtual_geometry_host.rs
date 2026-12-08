@@ -1,6 +1,6 @@
 //! The CPU side of virtual geometry for a host (editor, game): which meshes
-//! need a `.vgeo`, building and caching it as a background task, handing it
-//! to the streaming runtime, cutting each mesh's error-bounded fallback and
+//! need a `.vgeo`, loading it as a background task (and, in the editor,
+//! having a missing one prepared first), handing it to the streaming runtime, cutting each mesh's error-bounded fallback and
 //! swapping it in for the full classic geometry, and publishing which assets
 //! are ready to the GPU.
 //!
@@ -10,8 +10,9 @@
 //!                       - StaticMeshComponent change journal -> the instances
 //!                         with `virtual_geometry` set, by content, and the
 //!                         instances showing a fallback
-//!                       - per wanted content: load or build its `.vgeo`
-//!                         (a `helio_tasks` job), then
+//!                       - per wanted content: load its stored `.vgeo` (a
+//!                         `helio_tasks` job; none stored: have it
+//!                         prepared on the preparation thread), then
 //!                         VgRuntime::request_asset(content), and cut its
 //!                         fallback (another job)
 //!                       - the instances whose geometry must change
@@ -39,11 +40,13 @@
 //! geometry, a mesh read straight from a source model) is derived data in the
 //! project's `.pulsar/cache/vgeo/`, keyed by content id and format version.
 //!
-//! **Builds are tasks.** Each load-or-build is a `helio_tasks` job named
-//! after its mesh: the editor shows it in the Tasks window with its phases
-//! and log, a failure is an error in that log, and the content is retried the
-//! next time an instance asks for it after none did (turning the toggle off
-//! and on again). So is each fallback cut.
+//! **Loads and builds are tasks** named after their mesh: the editor shows
+//! them in the Tasks window with their phases and log. A build is a
+//! preparation job (`asset_preparation`), run by the editor when a mesh is
+//! used and by packaging for every mesh it ships; **a game builds nothing**.
+//! A failure is an error in the task's log, and the content is tried again
+//! the next time an instance asks for it after none did (turning the toggle
+//! off and on again). Each fallback cut is a task too.
 //!
 //! **Only the fallback stays on the GPU.** A mesh's fallback is one cut of its
 //! cluster DAG at an explicit error bound (`helio_vg_stream::ProxyOptions::fallback`:
@@ -104,7 +107,12 @@ use crate::virtual_geometry_instances::{
 };
 
 enum HostAsset {
-    Building(mpsc::Receiver<Result<Arc<VgeoBytes>, String>>),
+    /// Reading the stored cluster data; `None`: nothing current is stored.
+    Loading(mpsc::Receiver<Option<Arc<VgeoBytes>>>),
+    NotPrepared,
+    /// With where the job leaves what it built.
+    #[cfg(feature = "prepare")]
+    Preparing(asset_preparation::Ticket, Arc<std::sync::OnceLock<Arc<VgeoBytes>>>),
     Ready(Arc<VgeoBytes>),
     Failed,
 }
@@ -375,9 +383,12 @@ impl VirtualGeometryHost {
         }
 
         // The contents wanted, and one instance of each (the one a build
-        // reads).
+        // reads). Switched off with no asset or fallback held there is
+        // nothing to build, request, cut or forget, so a scene's instances
+        // are not walked every frame to find that out.
+        let idle = !on && self.assets.is_empty() && self.fallbacks.is_empty();
         let mut wanted: HashMap<u128, Entity> = HashMap::new();
-        for (&entity, instance) in &self.instances {
+        for (&entity, instance) in self.instances.iter().filter(|_| !idle) {
             if instance.wanted {
                 wanted.entry(instance.content).or_insert(entity);
             }
@@ -387,8 +398,10 @@ impl VirtualGeometryHost {
         self.assets.retain(|content, asset| {
             !matches!(asset, HostAsset::Failed) || wanted.contains_key(content)
         });
-        let used: HashSet<u128> = self.by_content.keys().copied().collect();
-        self.fallbacks.retain(|content, _| used.contains(content));
+        if !self.fallbacks.is_empty() {
+            let used: HashSet<u128> = self.by_content.keys().copied().collect();
+            self.fallbacks.retain(|content, _| used.contains(content));
+        }
         self.owned.retain(|_, geometry| geometry.strong_count() > 0);
 
         let revision = crate::mesh_cache::asset_settings_revision();
@@ -397,7 +410,17 @@ impl VirtualGeometryHost {
                 None if on => {
                     if let Some(mesh) = world.get::<StaticMeshComponent>(entity) {
                         self.assets
-                            .insert(content, HostAsset::Building(spawn_build(content, mesh)));
+                            .insert(content, HostAsset::Loading(spawn_load(content, mesh)));
+                    }
+                }
+                Some(HostAsset::NotPrepared) => {
+                    if let Some(mesh) = world.get::<StaticMeshComponent>(entity) {
+                        let next = prepare(content, mesh);
+                        if matches!(next, HostAsset::Failed) {
+                            self.dirty
+                                .extend(self.by_content.get(&content).into_iter().flatten());
+                        }
+                        self.assets.insert(content, next);
                     }
                 }
                 Some(HostAsset::Ready(bytes)) => {
@@ -667,22 +690,36 @@ impl VirtualGeometryHost {
         }
     }
 
-    /// Take the results of finished builds.
+    /// Take the results of finished loads and preparations.
     fn collect_builds(&mut self) {
         for (content, asset) in &mut self.assets {
-            if let HostAsset::Building(rx) = asset {
-                match rx.try_recv() {
-                    Ok(Ok(bytes)) => *asset = HostAsset::Ready(bytes),
-                    // The task logged why: its instances show their full
-                    // geometry.
-                    Ok(Err(_)) | Err(mpsc::TryRecvError::Disconnected) => {
-                        *asset = HostAsset::Failed;
-                        self.dirty
-                            .extend(self.by_content.get(content).into_iter().flatten());
-                    }
-                    Err(mpsc::TryRecvError::Empty) => {}
-                }
+            let next = match asset {
+                HostAsset::Loading(rx) => match rx.try_recv() {
+                    Ok(Some(bytes)) => Some(HostAsset::Ready(bytes)),
+                    Ok(None) => Some(HostAsset::NotPrepared),
+                    Err(mpsc::TryRecvError::Disconnected) => Some(HostAsset::Failed),
+                    Err(mpsc::TryRecvError::Empty) => None,
+                },
+                #[cfg(feature = "prepare")]
+                HostAsset::Preparing(ticket, built) => match ticket.poll() {
+                    None => None,
+                    // Another renderer's job made it: read what it stored.
+                    Some(Ok(())) => Some(
+                        built
+                            .get()
+                            .map_or(HostAsset::NotPrepared, |bytes| HostAsset::Ready(bytes.clone())),
+                    ),
+                    Some(Err(_)) => Some(HostAsset::Failed),
+                },
+                _ => None,
+            };
+            let Some(next) = next else { continue };
+            // The task logged why: its instances show their full geometry.
+            if matches!(next, HostAsset::Failed) {
+                self.dirty
+                    .extend(self.by_content.get(content).into_iter().flatten());
             }
+            *asset = next;
         }
     }
 
@@ -1051,35 +1088,128 @@ fn report_build(name: &str, error: Option<&str>) {
     pulsar_findings::publish("Virtual geometry", findings);
 }
 
-/// Load or build the mesh's `.vgeo` as a background task and keep it where
-/// [`store_for`] says.
-fn spawn_build(
+/// Read the mesh's stored `.vgeo` as a background task.
+fn spawn_load(
     content: u128,
     mesh: &StaticMeshComponent,
-) -> mpsc::Receiver<Result<Arc<VgeoBytes>, String>> {
+) -> mpsc::Receiver<Option<Arc<VgeoBytes>>> {
     let (tx, rx) = mpsc::channel();
     let store = store_for(&mesh.mesh_asset, content);
     let name = display_name(&mesh.mesh_asset, content);
-    // Shared with the component, not copied: a stored hierarchy reads neither.
-    let vertices = mesh.source_shared_vertices();
-    let indices = mesh.source_shared_indices();
-    let sections: Vec<(u32, u32)> = mesh
-        .source_sections()
-        .iter()
-        .map(|s| (s.first_index, s.index_count))
-        .collect();
     helio_tasks::submit(
-        helio_tasks::JobSpec::new(format!("Build virtual geometry: {name}")).owner("meshes"),
+        helio_tasks::JobSpec::new(format!("Load virtual geometry: {name}")).owner("meshes"),
         move |task| {
-            let result = build_or_load(task, content, &store, &vertices, &indices, &sections);
-            if let Err(error) = &result {
-                tracing::error!("virtual geometry for {name} could not be built: {error}");
+            task.set_phase("Reading stored cluster data");
+            let stored = load_stored(&store, content).map(Arc::new);
+            if stored.is_some() {
+                report_build(&name, None);
             }
-            report_build(&name, result.as_ref().err().map(String::as_str));
-            let _ = tx.send(result);
+            let _ = tx.send(stored);
         },
     );
     rx
+}
+
+/// The cluster data to build of one mesh. The geometry is shared with the
+/// component, not copied.
+#[cfg(feature = "prepare")]
+struct Build {
+    content: u128,
+    name: String,
+    store: Store,
+    vertices: Arc<[PackedVertex]>,
+    indices: Arc<[u32]>,
+    sections: Vec<(u32, u32)>,
+}
+
+#[cfg(feature = "prepare")]
+impl Build {
+    fn of(content: u128, mesh: &StaticMeshComponent) -> Self {
+        Self {
+            content,
+            name: display_name(&mesh.mesh_asset, content),
+            store: store_for(&mesh.mesh_asset, content),
+            vertices: mesh.source_shared_vertices(),
+            indices: mesh.source_shared_indices(),
+            sections: mesh
+                .source_sections()
+                .iter()
+                .map(|s| (s.first_index, s.index_count))
+                .collect(),
+        }
+    }
+
+    /// The preparation job, leaving what it built in `built`.
+    fn job(self, built: Arc<std::sync::OnceLock<Arc<VgeoBytes>>>) -> asset_preparation::Job {
+        asset_preparation::Job::new(
+            format!("vgeo:{:032x}", self.content),
+            format!("Prepare virtual geometry: {}", self.name),
+            move |task| {
+                let result = self.run(task);
+                report_build(&self.name, result.as_ref().err().map(String::as_str));
+                let _ = built.set(result?);
+                Ok(())
+            },
+        )
+    }
+}
+
+/// Has `mesh`'s cluster data prepared.
+#[cfg(feature = "prepare")]
+fn prepare(content: u128, mesh: &StaticMeshComponent) -> HostAsset {
+    let built = Arc::new(std::sync::OnceLock::new());
+    let job = Build::of(content, mesh).job(built.clone());
+    HostAsset::Preparing(asset_preparation::request(job), built)
+}
+
+/// A game prepares nothing.
+#[cfg(not(feature = "prepare"))]
+fn prepare(content: u128, mesh: &StaticMeshComponent) -> HostAsset {
+    let name = display_name(&mesh.mesh_asset, content);
+    let reason = "no current cluster data came with this mesh; open it in the editor and package again";
+    tracing::error!("virtual geometry for {name}: {reason}");
+    report_build(&name, Some(reason));
+    HostAsset::Failed
+}
+
+/// What the `.mesh` file at `asset` of `project` needs: nothing unless its
+/// asset settings ask for virtual geometry and none current is stored in it.
+#[cfg(feature = "prepare")]
+pub fn jobs(
+    task: &asset_preparation::TaskContext,
+    project: &Path,
+    asset: &Path,
+) -> Result<Vec<asset_preparation::Job>, String> {
+    if asset.extension().and_then(|e| e.to_str()) != Some("mesh")
+        || !crate::mesh_cache::read_asset_settings(asset).virtual_geometry
+    {
+        return Ok(Vec::new());
+    }
+    let root = engine_state::get_project_path().ok_or("no project is open")?;
+    let relative = asset
+        .strip_prefix(project)
+        .or_else(|_| asset.strip_prefix(&root))
+        .map_err(|_| format!("{} is outside the project", asset.display()))?
+        .to_string_lossy()
+        .replace('\\', "/");
+    task.set_phase(format!("{relative}: loading the mesh"));
+    let mut world = World::new();
+    let entity = world.spawn();
+    world.insert(entity, StaticMeshComponent::for_mesh_asset(&relative));
+    if !world.resolve_assets_blocking(Duration::from_secs(120)) {
+        return Err(format!("{relative} did not load"));
+    }
+    let mesh = world
+        .get::<StaticMeshComponent>(entity)
+        .ok_or("the mesh left its world")?;
+    // Not eligible (deforming, no geometry): it draws its triangles.
+    let Some(content) = wanted_content(mesh) else {
+        return Ok(Vec::new());
+    };
+    if load_stored(&store_for(&mesh.mesh_asset, content), content).is_some() {
+        return Ok(Vec::new());
+    }
+    Ok(vec![Build::of(content, mesh).job(Default::default())])
 }
 
 /// The stored `.vgeo` for `content`, if it is current (same content id and
@@ -1108,19 +1238,23 @@ fn load_stored(store: &Store, content: u128) -> Option<VgeoBytes> {
     .then_some(loaded)
 }
 
-fn build_or_load(
-    task: &helio_tasks::TaskContext,
-    content: u128,
-    store: &Store,
-    vertices: &[PackedVertex],
-    indices: &[u32],
-    sections: &[(u32, u32)],
-) -> Result<Arc<VgeoBytes>, String> {
-    task.set_phase("Reading stored cluster data");
-    if let Some(loaded) = load_stored(store, content) {
-        tracing::info!("virtual geometry: using the stored cluster data");
-        return Ok(Arc::new(loaded));
-    }
+#[cfg(feature = "prepare")]
+impl Build {
+    fn run(&self, task: &asset_preparation::TaskContext) -> Result<Arc<VgeoBytes>, String> {
+        let Self {
+            content,
+            store,
+            vertices,
+            indices,
+            sections,
+            ..
+        } = self;
+        let content = *content;
+        task.set_phase("Reading stored cluster data");
+        if let Some(loaded) = load_stored(store, content) {
+            tracing::info!("virtual geometry: using the stored cluster data");
+            return Ok(Arc::new(loaded));
+        }
 
     task.set_phase("Building the cluster hierarchy");
     let started = std::time::Instant::now();
@@ -1184,6 +1318,7 @@ fn build_or_load(
         Err(error) => tracing::warn!("virtual geometry: not saved ({error}); built again next run"),
     }
     VgeoBytes::new(bytes).map(Arc::new)
+    }
 }
 
 /// Publishes `vg_asset_ready` from the runtime (sorted by interned vertex

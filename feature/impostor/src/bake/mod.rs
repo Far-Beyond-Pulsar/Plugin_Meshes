@@ -2,22 +2,22 @@
 //! in compute (`bake_trace.wgsl`), and the materials of their hits evaluated
 //! as the drawers evaluate them ([`helio_mats::compute`]).
 //!
-//! A host makes a [`BakeJob`] of a mesh once, and hands its renderer's
-//! [`ImpostorRuntime`](crate::ImpostorRuntime) the atlas's texels a
-//! [`BakeBatch`] at a time, as many at once as it likes. The [`ImpostorBakePass`]
-//! traces a few a frame once every program they name has compiled, reading the
+//! Whoever prepares an atlas makes a [`BakeJob`] of the mesh once, queues the
+//! atlas's texels on an [`ImpostorRuntime`](crate::ImpostorRuntime) of its own
+//! a [`BakeBatch`] at a time, and drives a [`Baker`] on its own thread. The
+//! baker traces them once every program they name has compiled, reading the
 //! textures as they are resident, and answers each with its texels and the
 //! texture levels the reads wanted ([`BakeAnswer`]). Whether the resident
-//! textures were fine enough is the host's to judge: the pass knows no
-//! streaming.
+//! textures were fine enough is the caller's to judge: the baker knows no
+//! streaming. No renderer's graph bakes.
 
 mod baker;
 mod job;
-mod pass;
 
-pub use baker::{Baker, BATCHES_PER_FRAME, MAX_BATCHES_PER_FRAME};
-pub use job::{BakeAnswer, BakeBatch, BakeDemand, BakeJob, BakeSlot, MAX_LAYERS};
-pub use pass::ImpostorBakePass;
+pub use baker::{Baker, BATCHES_PER_SUBMISSION, MAX_BATCHES_PER_SUBMISSION};
+pub use job::{
+    cutout_layers, BakeAnswer, BakeBatch, BakeDemand, BakeJob, BakeSlot, MAX_LAYERS,
+};
 
 use bytemuck::{Pod, Zeroable};
 use helio_mats::compute::MaterialKernel;

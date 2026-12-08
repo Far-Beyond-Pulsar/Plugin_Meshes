@@ -29,6 +29,10 @@ pub mod host_part;
 mod impostor_findings;
 pub mod impostor_host;
 mod impostor_materials;
+#[cfg(feature = "prepare")]
+pub mod impostor_prepare;
+#[cfg(feature = "prepare")]
+mod impostor_progress;
 pub mod impostor_store;
 pub mod import;
 pub mod mesh_cache;

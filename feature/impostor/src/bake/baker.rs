@@ -23,20 +23,24 @@ pub(super) const PRIMARY_RAYS: u32 = 1 << 18;
 /// The rays of a batch at most, and the hits a layer: what bounds the video
 /// memory a bake takes (about 230 MiB).
 pub(super) const RAYS: u32 = 1 << 20;
-/// Batches read back at once.
-const SLOTS: usize = 12;
-/// Batches recorded in a frame unless the project says otherwise
-/// (`ImpostorRuntime::bake_batches`).
-pub const BATCHES_PER_FRAME: usize = 4;
-/// The most batches a frame may record: as many as are read back at once.
-pub const MAX_BATCHES_PER_FRAME: usize = SLOTS;
+/// Batches given to the GPU in one submission unless the project says
+/// otherwise (`ImpostorRuntime::bake_batches`).
+pub const BATCHES_PER_SUBMISSION: usize = 4;
+/// The most batches one submission takes: bounds the GPU time it holds the
+/// queue and the read-back slots a bake holds.
+pub const MAX_BATCHES_PER_SUBMISSION: usize = 12;
+/// The most read-back slots: submissions on their way back while another is
+/// recorded. A slot is made when first needed.
+const SLOTS: usize = 3 * MAX_BATCHES_PER_SUBMISSION;
 
 pub(super) const SAMPLE_BYTES: u64 = 96;
 pub(super) const QUEUE_BYTES: u64 = 12;
 const TEXEL_BYTES: u64 = std::mem::size_of::<helio_impostor_bake::Texel>() as u64;
-const STATE_BYTES: u64 = 16;
+const STATE_BYTES: u64 = 32;
 /// `state[3]` of the shader: rays whose layers ran out.
 const LEFT_OFFSET: usize = 3;
+/// `state[5]`: the most layers that had a ray.
+const DEEPEST_OFFSET: usize = 5;
 
 /// `BakeParams` of the shader.
 #[repr(C)]
@@ -263,6 +267,42 @@ fn buffer(
     })
 }
 
+impl Slot {
+    fn new(device: &wgpu::Device, texel_bytes: u64) -> Self {
+        use wgpu::BufferUsages as Use;
+        Self {
+            params: buffer(
+                device,
+                "Impostor bake batch",
+                PARAMS_BYTES as u64,
+                Use::UNIFORM | Use::COPY_DST,
+            ),
+            texels: texel_readback(device, texel_bytes),
+            state_words: buffer(
+                device,
+                "Impostor bake state read-back",
+                STATE_BYTES,
+                Use::MAP_READ | Use::COPY_DST,
+            ),
+            demand: None,
+            queued: None,
+            state: Arc::new(AtomicU8::new(IDLE)),
+        }
+    }
+
+    /// Room for a batch of `texel_bytes`. Only for a slot nothing is mapping.
+    fn fit(&mut self, device: &wgpu::Device, texel_bytes: u64) {
+        if self.texels.size() < texel_bytes {
+            self.texels = texel_readback(device, texel_bytes);
+        }
+    }
+}
+
+fn texel_readback(device: &wgpu::Device, size: u64) -> wgpu::Buffer {
+    use wgpu::BufferUsages as Use;
+    buffer(device, "Impostor bake texel read-back", size, Use::MAP_READ | Use::COPY_DST)
+}
+
 impl Work {
     fn new(device: &wgpu::Device, programs: &Programs) -> Self {
         use wgpu::BufferUsages as Use;
@@ -305,31 +345,7 @@ impl Work {
         );
         let mut dispatch = MaterialDispatch::new(device, programs.kernels.clone(), 0);
         dispatch.bin_every_program();
-        let readback = (0..SLOTS)
-            .map(|_| Slot {
-                params: buffer(
-                    device,
-                    "Impostor bake batch",
-                    PARAMS_BYTES as u64,
-                    Use::UNIFORM | Use::COPY_DST,
-                ),
-                texels: buffer(
-                    device,
-                    "Impostor bake texel read-back",
-                    samples * TEXEL_BYTES,
-                    Use::MAP_READ | Use::COPY_DST,
-                ),
-                state_words: buffer(
-                    device,
-                    "Impostor bake state read-back",
-                    STATE_BYTES,
-                    Use::MAP_READ | Use::COPY_DST,
-                ),
-                demand: None,
-                queued: None,
-                state: Arc::new(AtomicU8::new(IDLE)),
-            })
-            .collect();
+        let readback = Vec::new();
         Self {
             dispatch,
             slots_table: None,
@@ -445,10 +461,10 @@ fn read(slot: &Slot, texels: usize) -> Option<BakeAnswer> {
         let all: &[helio_impostor_bake::Texel] = bytemuck::cast_slice(&view);
         all[..texels].to_vec()
     };
-    let unfinished = {
+    let (unfinished, deepest) = {
         let view = slot.state_words.slice(..).get_mapped_range().ok()?;
         let words: &[u32] = bytemuck::cast_slice(&view);
-        words[LEFT_OFFSET]
+        (words[LEFT_OFFSET], words[DEEPEST_OFFSET])
     };
     let (demand, tiled) = match &slot.demand {
         Some((buffer, tile_words)) => {
@@ -462,6 +478,7 @@ fn read(slot: &Slot, texels: usize) -> Option<BakeAnswer> {
         demand,
         tiled,
         unfinished,
+        deepest,
     })
 }
 
@@ -570,25 +587,29 @@ impl Baker {
             }
         }
         let work = self.work.get_or_insert_with(|| Work::new(device, programs));
-        // The batches of a frame share the mesh, the slots and the programs.
+        // The batches of a submission share the mesh, the slots and the programs.
         let alike = |batch: &BakeBatch| {
             Arc::ptr_eq(&batch.job, &first.job)
                 && batch.slots == first.slots
                 && batch.programs == first.programs
                 && batch.refusal().is_none()
         };
-        let per_frame = runtime.bake_batches();
-        for index in 0..work.readback.len() {
-            if work.staged.len() >= per_frame {
+        let per_submission = runtime.bake_batches();
+        let texel_bytes = u64::from(first.job.batch_texels()) * TEXEL_BYTES;
+        while work.staged.len() < per_submission {
+            let free = work.readback.iter().position(|s| s.queued.is_none());
+            if free.is_none() && work.readback.len() >= SLOTS {
                 break;
-            }
-            if work.readback[index].queued.is_some() {
-                continue;
             }
             let Some(queued) = runtime.take_batch(alike) else {
                 break;
             };
+            let index = free.unwrap_or_else(|| {
+                work.readback.push(Slot::new(device, texel_bytes));
+                work.readback.len() - 1
+            });
             let slot = &mut work.readback[index];
+            slot.fit(device, texel_bytes);
             write(&slot.params, 0, bytemuck::bytes_of(&params(&queued.batch)));
             slot.queued = Some(queued);
             slot.state.store(STAGED, Ordering::Release);
@@ -942,3 +963,4 @@ mod tests {
         }
     }
 }
+

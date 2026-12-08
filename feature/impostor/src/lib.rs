@@ -20,7 +20,7 @@ mod texels;
 pub mod views;
 
 pub use bake::{
-    BakeAnswer, BakeBatch, BakeDemand, BakeJob, BakePoint, BakeResult, BakeSlot, Baker, MAX_LAYERS,
+    BakeAnswer, BakeBatch, BakeDemand, BakeJob, BakePoint, BakeResult, BakeSlot, Baker, cutout_layers, MAX_LAYERS,
 };
 pub use batch::{BatchHit, BatchRay, BatchTracer, MAX_RAYS};
 pub use feature::{with_impostors, ImpostorFeature};

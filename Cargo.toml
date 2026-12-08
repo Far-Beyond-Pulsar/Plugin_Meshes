@@ -14,7 +14,10 @@ dll = ["editor", "plugin_editor_api/editor", "plugin_editor_api/shared-dylibs"]
 # The editor's registrations (the hierarchy icon, the Create menu's meshes,
 # the asset browser's thumbnails) and the crates they need. A game links the
 # root without it, so it takes no editor dependency.
-editor = ["dep:meshes_editor", "dep:ui_level_editor", "dep:ui_common", "dep:ui", "dep:pulsar_scene_model", "meshes_component/editor", "plugin_editor_api/editor"]
+# Preparing meshes (impostor atlases): the editor and packaging. A game is
+# built without it.
+prepare = ["meshes_component/prepare", "dep:asset_preparation"]
+editor = ["prepare", "dep:meshes_editor", "dep:ui_level_editor", "dep:ui_common", "dep:ui", "dep:pulsar_scene_model", "meshes_component/editor", "plugin_editor_api/editor"]
 
 [dependencies]
 # The meshes' api, re-exported for hosts and tests (`helio_mesh_api`).
@@ -31,6 +34,7 @@ pulsar_plugins = { workspace = true }
 meshes_component = { workspace = true }
 meshes_editor = { workspace = true, optional = true }
 # The engine seams the plugin registers into.
+asset_preparation = { workspace = true, optional = true }
 engine_backend = { path = "../../../crates/core/engine_backend", default-features = false, features = ["render"] }
 helio_component = { workspace = true }
 helio-mats = { workspace = true, features = ["instances"] }

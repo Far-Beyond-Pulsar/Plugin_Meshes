@@ -175,12 +175,12 @@ pub static IMPOSTORS: Group = Group {
             "How far an occlusion ray looks for the mesh, as a fraction of its bounding radius. Changing it bakes every atlas again",
         )),
         live(integer(
-            "bake_batches_per_frame",
-            "Bake Batches a Frame",
+            "bake_batches_per_submission",
+            "Bake Batches per Submission",
             BAKE,
             (1, 12),
             4,
-            "How many batches of a bake the GPU traces in one drawn frame: the bake's share of each frame while one runs. More finishes bakes sooner and makes those frames longer",
+            "How many batches of a bake the GPU is given at once. More prepares atlases sooner; fewer leaves the editor's own drawing smoother while one bakes",
         )),
         live(integer(
             "bakes_at_once",
@@ -297,7 +297,7 @@ impl ImpostorMarch {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ImpostorBakeSettings {
     pub options: BakeOptions,
-    pub batches_per_frame: u32,
+    pub batches_per_submission: u32,
     pub at_once: usize,
     /// Bytes the resident atlases may take; 0: no limit.
     pub budget_bytes: u64,
@@ -370,7 +370,7 @@ impl ImpostorSettings {
                     occlusion_rays: whole("bake_occlusion_rays") as u32,
                     occlusion_range: settings.number("bake_occlusion_range") as f32,
                 },
-                batches_per_frame: whole("bake_batches_per_frame").max(1.0) as u32,
+                batches_per_submission: whole("bake_batches_per_submission").max(1.0) as u32,
                 at_once: whole("bakes_at_once").max(1.0) as usize,
                 budget_bytes: (whole("atlas_budget_mb") as u64) << 20,
                 compress: settings.bool("atlas_compression"),
@@ -441,7 +441,7 @@ mod tests {
             ..BakeOptions::default()
         };
         assert_eq!(o, d);
-        assert_eq!(s.bake.batches_per_frame, 4);
+        assert_eq!(s.bake.batches_per_submission, 4);
         assert_eq!(s.bake.at_once, 2);
         assert_eq!(s.bake.budget_bytes, 0);
         assert!(s.bake.compress);
@@ -500,7 +500,7 @@ mod tests {
             ("bake_supersample", Value::Number(2.0)),
             ("bake_occlusion_rays", Value::Number(8.0)),
             ("bake_occlusion_range", Value::Number(0.5)),
-            ("bake_batches_per_frame", Value::Number(8.0)),
+            ("bake_batches_per_submission", Value::Number(8.0)),
             ("bakes_at_once", Value::Number(4.0)),
             ("atlas_upload_mb", Value::Number(16.0)),
             ("atlas_budget_mb", Value::Number(1024.0)),
@@ -567,7 +567,7 @@ mod tests {
             assert!(rebuilds(key), "{key}");
         }
         // Read by the host each frame.
-        for key in ["drawn_leaf_normals", "bake_batches_per_frame", "bakes_at_once",
+        for key in ["drawn_leaf_normals", "bake_batches_per_submission", "bakes_at_once",
             "atlas_upload_mb", "atlas_budget_mb", "atlas_compression", "cast_shadows", "bake_views", "bake_resolution", "bake_texel_cm", "bake_max_resolution",
             "bake_views_from", "bake_supersample", "bake_occlusion_rays", "bake_occlusion_range", "traced_shadow_block", "count_pixels"] {
             assert!(!rebuilds(key), "{key}");

@@ -1,20 +1,17 @@
 //! The CPU side of mesh impostors for a host: which meshes with `impostor`
-//! set need an atlas, loading it or baking it as a background task, handing it
-//! to the renderer's [`ImpostorRuntime`], and publishing which are ready to
-//! the GPU.
+//! set need an atlas, loading it as a background task, handing it to the
+//! renderer's [`ImpostorRuntime`], and publishing which are ready to the GPU.
 //!
 //! ```text
 //! host frame          ImpostorHost::sync(world)
 //!                       - StaticMeshComponent change journal -> the instances
 //!                         with an atlas wanted, by [`impostor_key`]
-//!                       - per wanted key: load or bake its atlas (a
+//!                       - per wanted key: load its stored atlas (a
 //!                         `helio_tasks` job, shared by every renderer), then
 //!                         ImpostorRuntime::insert
-//!                       - a baking atlas is traced on this renderer's GPU
-//!                         (`impostor_materials`)
-//! host frame          ImpostorHost::stream(mirror)
-//!                       - asks the texture residency for the levels the
-//!                         bakes read
+//!                       - none stored, in the editor: have it prepared
+//!                         (`impostor_prepare`, on the preparation thread),
+//!                         then load it
 //!                       - keys nobody wants any more leave the runtime
 //!                       - what cannot be done goes to the Problems panel
 //!                         (`impostor_findings`)
@@ -26,37 +23,37 @@
 //! An atlas is of one geometry with one set of slot materials: the
 //! [`impostor_key`] covers the geometry, what the slots name, and the baker;
 //! not what a material asset holds. It is baked once and kept beside the mesh
-//! ([`crate::impostor_store`]), from where it ships with it; a shipped game
-//! never bakes. Until a mesh's atlas is resident its instances draw their
-//! geometry.
+//! ([`crate::impostor_store`]), from where it ships with it. A shipped game
+//! has no code that bakes one. Until a mesh's atlas is resident its instances
+//! draw their geometry.
 //!
 //! What the atlases cost and how long they took is published as frame
 //! statistics ([`ImpostorHost::report`]), a Memory Explorer table
 //! ([`memory_rows`]) and video memory claims ([`vram_claims`]).
 
 use std::collections::{HashMap, HashSet};
-use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
-use glam::{Vec2, Vec3, Vec4};
-use helio_component::texture_demand::{self, DemandEntry};
+#[cfg(feature = "prepare")]
+use glam::{Vec2, Vec4};
+#[cfg(any(feature = "prepare", test))]
+use glam::Vec3;
 use helio_core::{SceneDerivation, SceneDerivationContext, SceneDerivationOutput};
 use helio_impostor_bake::BakeOptions;
 use helio_pass_impostor::{AtlasMap, AtlasTexels, ImpostorBakeSettings, TexelFormat};
 use helio_impostor_format::{Identity, Impostor, ImpostorDesc, FORMAT_VERSION};
 use helio_mats::asset::MaterialInputs;
 use helio_mats::instance::MaterialInstanceComponent;
-use helio_pass_impostor::{AtlasSource, BakeJob, ImpostorRuntime};
-use pulsar_scenedb::gpu::GpuMirrorHandle;
+use helio_pass_impostor::{AtlasSource, ImpostorRuntime};
 use pulsar_scenedb::{
     ChangeCursor, ChangeRead, ComponentChange, ComponentChangeKind, Entity, World,
 };
 
 use crate::components::StaticMeshComponent;
 use crate::impostor_findings::{self as findings, Note};
-use crate::impostor_materials::{signature, BakeRequest, Evaluation, Request, Update};
+use crate::impostor_materials::{inputs, signature};
 use crate::impostor_store::{place, Store};
 use crate::virtual_geometry_instances::{Output, IMPOSTOR_READY_KEY, IMPOSTOR_READY_ROW_BYTES};
 
@@ -65,6 +62,13 @@ const BAKE_REVISION: u32 = 3;
 
 /// The least opacity a slot may have in an atlas.
 pub(crate) const OPAQUE_ALPHA: f32 = 0.999;
+
+/// How long a mesh's materials may take to load before it is given up.
+const MATERIALS_WAIT: Duration = Duration::from_secs(120);
+
+/// What a shipped game, which prepares nothing, says of a missing atlas.
+const NOT_PREPARED: &str =
+    "no current atlas came with this mesh; open it in the editor and package again";
 
 /// Whether `mesh` is to have an impostor, and may: rigid, opaque, with its
 /// geometry bound.
@@ -91,7 +95,7 @@ pub fn impostor_key(mesh: &StaticMeshComponent) -> Option<u128> {
 }
 
 /// [`impostor_key`], with the part of it a shipped game checks.
-fn identity(mesh: &StaticMeshComponent) -> Option<Identity> {
+pub(crate) fn identity(mesh: &StaticMeshComponent) -> Option<Identity> {
     if !eligible(mesh) {
         return None;
     }
@@ -130,8 +134,9 @@ fn identity(mesh: &StaticMeshComponent) -> Option<Identity> {
 /// Why a key has no atlas.
 #[derive(Debug)]
 enum Failure {
-    /// The host tracing its bake went away: another may bake it.
-    Abandoned,
+    /// No current atlas is stored for these material contents (their
+    /// fingerprint).
+    NotPrepared(u128),
     Failed(String),
 }
 
@@ -190,7 +195,7 @@ impl Loaded {
     }
 }
 
-/// One atlas being loaded or baked, or the outcome. Shared by every renderer
+/// One atlas being loaded, or the outcome. Shared by every renderer
 /// that wants the same key.
 struct Atlas {
     /// The mesh it is of.
@@ -247,18 +252,18 @@ fn atlases() -> std::sync::MutexGuard<'static, HashMap<u128, Weak<Atlas>>> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// The atlas of `key`, starting its load-or-bake from `mesh` if no host has;
-/// the host that starts it also traces its bake.
+/// The atlas of `key`, starting its load from `mesh` with `materials` (what
+/// they are made of, or why that is not known) if no host has.
 fn request(
     key: u128,
     mesh: &StaticMeshComponent,
-    runtime: &ImpostorRuntime,
+    materials: Result<Vec<MaterialInputs>, String>,
     options: BakeOptions,
     compress: bool,
-) -> (Arc<Atlas>, Option<Evaluation>) {
+) -> Arc<Atlas> {
     let mut held = atlases();
     if let Some(atlas) = held.get(&key).and_then(Weak::upgrade) {
-        return (atlas, None);
+        return atlas;
     }
     held.retain(|_, atlas| atlas.strong_count() > 0);
     let name = std::path::Path::new(mesh.mesh_asset.as_str())
@@ -269,22 +274,23 @@ fn request(
         );
     let atlas = Arc::new(Atlas::new(name, key));
     held.insert(key, Arc::downgrade(&atlas));
-    let (requests, evaluation) = Evaluation::new(runtime);
-    spawn(key, mesh, Arc::clone(&atlas), requests, options, compress);
-    (atlas, Some(evaluation))
+    spawn(key, mesh, Arc::clone(&atlas), materials, options, compress);
+    atlas
 }
 
 /// An owned copy of what a bake traces.
-struct Source {
+#[cfg(feature = "prepare")]
+pub(crate) struct Source {
     positions: Vec<Vec3>,
     normals: Vec<Vec3>,
     uvs: Vec<Vec2>,
     tangents: Vec<Vec4>,
-    indices: Vec<u32>,
+    pub(crate) indices: Vec<u32>,
     /// The slot of each triangle.
     materials: Vec<u32>,
 }
 
+#[cfg(feature = "prepare")]
 fn unpack_normal(packed: u32) -> Vec3 {
     let [x, y, z, _] = packed
         .to_le_bytes()
@@ -292,8 +298,20 @@ fn unpack_normal(packed: u32) -> Vec3 {
     Vec3::new(x, y, z).normalize_or(Vec3::Y)
 }
 
+#[cfg(feature = "prepare")]
 impl Source {
-    fn of(mesh: &StaticMeshComponent) -> Self {
+    pub(crate) fn mesh(&self) -> helio_impostor_bake::Mesh<'_> {
+        helio_impostor_bake::Mesh {
+            positions: &self.positions,
+            normals: &self.normals,
+            uvs: &self.uvs,
+            tangents: &self.tangents,
+            indices: &self.indices,
+            materials: &self.materials,
+        }
+    }
+
+    pub(crate) fn of(mesh: &StaticMeshComponent) -> Self {
         let vertices = mesh.source_vertices();
         let indices = mesh.source_indices();
         let indices = indices[..indices.len() / 3 * 3].to_vec();
@@ -322,76 +340,35 @@ impl Source {
     }
 }
 
-fn load_or_bake(
+/// The stored atlas of `identity` for these `materials`.
+fn read_stored(
     task: &helio_tasks::TaskContext,
     identity: Identity,
     store: &Store,
-    source: &Source,
-    requests: mpsc::Sender<Request>,
-    options: &BakeOptions,
-) -> Result<Arc<Impostor>, Failure> {
+    materials: Result<Vec<MaterialInputs>, String>,
+) -> Result<Impostor, Failure> {
     // A shipped game has only what came with it, and reads no materials.
     let identity = if store.shipped {
         identity
     } else {
+        task.set_phase("Reading the mesh's textures");
+        let materials = materials.map_err(Failure::Failed)?;
         Identity {
-            materials: materials(task, &requests)?,
+            materials: fingerprint(&materials).map_err(Failure::Failed)?,
             ..identity
         }
     };
     task.set_phase("Reading the stored atlas");
-    if let Some(impostor) = store.load(identity) {
-        tracing::info!("impostor: using the stored atlas");
-        return Ok(Arc::new(impostor));
+    match store.load(identity) {
+        Some(impostor) => Ok(impostor),
+        None if store.shipped => Err(Failure::Failed(NOT_PREPARED.into())),
+        None => Err(Failure::NotPrepared(identity.materials)),
     }
-    if store.shipped {
-        return Err(Failure::Failed(
-            "no current atlas came with this mesh; bake it in the editor and package again".into(),
-        ));
-    }
-
-    let started = std::time::Instant::now();
-    let impostor = trace(task, source, &requests, options)?;
-    tracing::info!(
-        "impostor: baked {} triangles into {} KiB in {:.1} s",
-        source.indices.len() / 3,
-        impostor.bytes() / 1024,
-        started.elapsed().as_secs_f64()
-    );
-
-    task.set_phase("Saving the atlas");
-    store.save(&impostor, identity);
-    Ok(Arc::new(impostor))
-}
-
-/// What the mesh's materials are made of, as one identity, asked of the host
-/// at the other end of `requests` once they have loaded.
-fn materials(
-    task: &helio_tasks::TaskContext,
-    requests: &mpsc::Sender<Request>,
-) -> Result<u128, Failure> {
-    task.set_phase("Waiting for the mesh's materials");
-    let (reply, told) = mpsc::channel();
-    requests
-        .send(Request::Surfaces(reply))
-        .map_err(|_| Failure::Abandoned)?;
-    let inputs = loop {
-        match task.wait(|| told.recv_timeout(Duration::from_millis(100))) {
-            Ok(inputs) => break inputs.map_err(Failure::Failed)?,
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return Err(Failure::Abandoned),
-        }
-        if task.stop_requested() {
-            return Err(Failure::Failed("cancelled".into()));
-        }
-    };
-    task.set_phase("Reading the mesh's textures");
-    fingerprint(&inputs).map_err(Failure::Failed)
 }
 
 /// One identity of `inputs`: each material's definition and the contents of
 /// the files it samples, wherever the project is.
-fn fingerprint(inputs: &[MaterialInputs]) -> Result<u128, String> {
+pub(crate) fn fingerprint(inputs: &[MaterialInputs]) -> Result<u128, String> {
     let materials = inputs
         .iter()
         .map(|material| {
@@ -411,61 +388,10 @@ fn fingerprint(inputs: &[MaterialInputs]) -> Result<u128, String> {
     Ok(twox_hash::XxHash3_128::oneshot(&bytes))
 }
 
-/// The atlas of `source`, traced by the host at the other end of `requests`.
-fn trace(
-    task: &helio_tasks::TaskContext,
-    source: &Source,
-    requests: &mpsc::Sender<Request>,
-    options: &BakeOptions,
-) -> Result<helio_impostor_format::Impostor, Failure> {
-    task.set_phase("Laying the atlas out");
-    let mesh = helio_impostor_bake::Mesh {
-        positions: &source.positions,
-        normals: &source.normals,
-        uvs: &source.uvs,
-        tangents: &source.tangents,
-        indices: &source.indices,
-        materials: &source.materials,
-    };
-    let job = Arc::new(BakeJob::new(&mesh, options).map_err(Failure::Failed)?);
-    let (updates, told) = mpsc::channel();
-    requests
-        .send(Request::Bake(BakeRequest {
-            job: job.clone(),
-            updates,
-        }))
-        .map_err(|_| Failure::Abandoned)?;
-    task.set_phase("Waiting for the mesh's materials");
-    loop {
-        match task.wait(|| told.recv_timeout(Duration::from_millis(100))) {
-            Ok(Update::Progress(done, texels)) => {
-                let percent = done * 100 / texels.max(1);
-                task.set_phase(&format!("Baking the atlas: {percent}%"));
-            }
-            Ok(Update::Done(sheet, tally)) => {
-                let sheet = sheet.map_err(Failure::Failed)?;
-                tracing::info!(
-                    "impostor: {} texels traced in {} batches, {} of them again",
-                    job.plan.texels(),
-                    tally.batches,
-                    tally.again
-                );
-                task.set_phase("Building the atlas's mips");
-                return Ok(job.plan.finish(sheet));
-            }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return Err(Failure::Abandoned),
-        }
-        if task.stop_requested() {
-            return Err(Failure::Failed("cancelled".into()));
-        }
-    }
-}
-
 /// `identity` for an atlas baked with `options`: the same as before for the
 /// built-in options, so the atlases stored with them stay current; other
 /// options are part of the shape (and so of everything stored).
-fn baked_with(identity: Identity, options: &BakeOptions) -> Identity {
+pub(crate) fn baked_with(identity: Identity, options: &BakeOptions) -> Identity {
     if *options == BakeOptions::default() {
         return identity;
     }
@@ -541,18 +467,17 @@ pub fn gpu_texels(impostor: &Impostor, compress: bool) -> AtlasTexels {
     }
 }
 
-/// Load or bake `key`'s atlas from `mesh` with `options` as a background
-/// task, block compressed when `compress` ([`gpu_texels`]).
+/// Load `key`'s atlas of `mesh` as a background task, block compressed when
+/// `compress` ([`gpu_texels`]).
 fn spawn(
     key: u128,
     mesh: &StaticMeshComponent,
     atlas: Arc<Atlas>,
-    requests: mpsc::Sender<Request>,
+    materials: Result<Vec<MaterialInputs>, String>,
     options: BakeOptions,
     compress: bool,
 ) {
     let name = atlas.name.clone();
-    let source = Source::of(mesh);
     // The key came from this mesh, so it has an identity.
     let identity = baked_with(
         identity(mesh).unwrap_or(Identity {
@@ -564,15 +489,15 @@ fn spawn(
     );
     let store = Store::of(mesh, identity);
     helio_tasks::submit(
-        helio_tasks::JobSpec::new(format!("Bake impostor: {name}")).owner("meshes"),
+        helio_tasks::JobSpec::new(format!("Load impostor: {name}")).owner("meshes"),
         move |task| {
-            let result = load_or_bake(task, identity, &store, &source, requests, &options).map(|impostor| {
+            let result = read_stored(task, identity, &store, materials).map(|impostor| {
                 task.set_phase("Compressing the atlas");
                 let started = Instant::now();
                 let texels = gpu_texels(&impostor, compress);
                 drop(impostor);
                 tracing::info!(
-                    "impostor: {name} {} KiB on the GPU, prepared in {:.0} ms",
+                    "impostor: {name} {} KiB on the GPU, compressed in {:.0} ms",
                     texels.bytes() / 1024,
                     started.elapsed().as_secs_f64() * 1000.0
                 );
@@ -580,11 +505,10 @@ fn spawn(
             });
             match &result {
                 Err(Failure::Failed(error)) => {
-                    tracing::error!("the impostor of {name} could not be baked: {error}");
+                    tracing::error!("the impostor of {name} could not be loaded: {error}");
                 }
-                Err(Failure::Abandoned) => {
-                    // The next host that wants it starts afresh.
-                    forget(key, &atlas);
+                Err(Failure::NotPrepared(_)) => {
+                    tracing::info!("impostor: {name} has no current atlas stored");
                 }
                 Ok(loaded) => {
                     let took = atlas.requested.elapsed();
@@ -601,10 +525,18 @@ fn spawn(
     );
 }
 
+/// The preparation an atlas waits for, in a build that can prepare.
+#[cfg(feature = "prepare")]
+type Preparing = asset_preparation::Ticket;
+#[cfg(not(feature = "prepare"))]
+type Preparing = std::convert::Infallible;
+
 struct Wanted {
     atlas: Arc<Atlas>,
-    /// This host's part in baking it.
-    evaluation: Option<Evaluation>,
+    /// Set while the atlas is being prepared.
+    preparing: Option<Preparing>,
+    /// Why there will be no atlas.
+    failed: Option<String>,
     /// Taken: in the runtime, or failed and reported.
     settled: bool,
     /// Ready, but left out of the runtime by the atlas memory budget.
@@ -619,8 +551,10 @@ pub struct ImpostorHost {
     instances: HashMap<Entity, u128>,
     by_key: HashMap<u128, HashSet<Entity>>,
     wanted: HashMap<u128, Wanted>,
-    /// The texture levels the bakes read, to ask for ([`Self::stream`]).
-    demand: Vec<DemandEntry>,
+    /// Keys whose materials are still loading, since when.
+    loading_materials: HashMap<u128, Instant>,
+    /// Keys prepared for this host: still missing after that is a failure.
+    prepared: HashSet<u128>,
     /// `StaticMeshComponent`'s change journal (`None` until the first scan).
     cursor: Option<ChangeCursor>,
     changes: Vec<ComponentChange>,
@@ -653,7 +587,8 @@ impl ImpostorHost {
         let budget_changed = bake.budget_bytes != self.bake.budget_bytes;
         self.bake = bake;
         if rebake {
-            tracing::info!("impostor: the bake settings changed; loading or baking every atlas again");
+            tracing::info!("impostor: the bake settings changed; loading every atlas again");
+            self.prepared.clear();
             for (key, wanted) in self.wanted.drain() {
                 forget(key, &wanted.atlas);
                 self.runtime.remove(key);
@@ -719,10 +654,9 @@ impl ImpostorHost {
     }
 
     /// Per-frame service: follows the instances' changes, starts what a new
-    /// key needs, evaluates the materials of the bakes it started and hands
-    /// finished atlases to the runtime. Cheap when nothing changed: its work
-    /// is what changed and what is still baking.
-    pub fn sync(&mut self, world: &World, mirror: &GpuMirrorHandle) {
+    /// key needs and hands loaded atlases to the runtime. Cheap when nothing
+    /// changed: its work is what changed and what is not resident yet.
+    pub fn sync(&mut self, world: &World) {
         let mut report = self.follow(world);
         if self.materials_changed(world) {
             report |= self.drop_repainted(world);
@@ -741,35 +675,8 @@ impl ImpostorHost {
             }
             used
         });
-        let mut unsettled = self.wanted.values().filter(|w| !w.settled).count();
-        for (&key, entities) in &self.by_key {
-            if unsettled < self.bake.at_once && !self.wanted.contains_key(&key) {
-                let mesh = entities
-                    .iter()
-                    .find_map(|entity| world.get::<StaticMeshComponent>(*entity));
-                if let Some(mesh) = mesh {
-                    let (atlas, evaluation) =
-                        request(
-                            key,
-                            mesh,
-                            &self.runtime,
-                            self.bake.options,
-                            self.block_compress && self.bake.compress,
-                        );
-                    unsettled += 1;
-                    self.wanted.insert(
-                        key,
-                        Wanted {
-                            atlas,
-                            evaluation,
-                            settled: false,
-                            over_budget: false,
-                        },
-                    );
-                }
-            }
-        }
-        let mut abandoned = Vec::new();
+        self.start(world);
+        let mut again = Vec::new();
         let mut room = match self.bake.budget_bytes {
             0 => u64::MAX,
             budget => budget.saturating_sub(self.resident_bytes()),
@@ -783,7 +690,6 @@ impl ImpostorHost {
                     // Kept: tried again when the budget changes.
                     wanted.settled = true;
                     wanted.over_budget = true;
-                    wanted.evaluation = None;
                     report = true;
                 }
                 Some(Ok(loaded)) => {
@@ -796,31 +702,96 @@ impl ImpostorHost {
                         );
                     }
                     wanted.settled = true;
-                    wanted.evaluation = None;
                 }
                 // Not asked for again until nobody wants it.
-                Some(Err(Failure::Failed(_))) => {
+                Some(Err(Failure::Failed(reason))) => {
+                    wanted.failed = Some(reason.clone());
                     wanted.settled = true;
-                    wanted.evaluation = None;
                     report = true;
                 }
-                Some(Err(Failure::Abandoned)) => abandoned.push(key),
-                None => {
+                Some(Err(Failure::NotPrepared(materials))) => {
                     let entity = self.by_key.get(&key).and_then(|set| set.iter().next());
-                    if let (Some(evaluation), Some(&entity)) = (&mut wanted.evaluation, entity) {
-                        evaluation.serve(&self.runtime, world, mirror, entity, &mut self.demand);
-                        if let Some(materials) = evaluation.signature() {
-                            let _ = wanted.atlas.materials.set(materials);
+                    let mesh = entity.and_then(|&e| world.get::<StaticMeshComponent>(e));
+                    match prepare(wanted, mesh, self.bake.options, *materials, &mut self.prepared) {
+                        Step::Waiting => {}
+                        Step::Load => again.push(key),
+                        Step::Failed(reason) => {
+                            wanted.failed = Some(reason);
+                            wanted.settled = true;
+                            report = true;
                         }
                     }
                 }
+                None => {}
             }
         }
-        for key in abandoned {
-            self.wanted.remove(&key);
+        for key in again {
+            if let Some(wanted) = self.wanted.remove(&key) {
+                forget(key, &wanted.atlas);
+            }
         }
         if report {
             self.findings.publish(self.current_findings());
+        }
+    }
+
+    /// Starts loading the atlases of keys that have none yet, a few at once.
+    /// One waits until its materials have loaded: they are part of which
+    /// atlas is current.
+    fn start(&mut self, world: &World) {
+        let mut loading = self
+            .wanted
+            .values()
+            .filter(|w| !w.settled && w.preparing.is_none())
+            .count();
+        let shipped = pulsar_content::current().is_some_and(|content| content.is_packaged());
+        for (&key, entities) in &self.by_key {
+            if loading >= self.bake.at_once {
+                break;
+            }
+            if self.wanted.contains_key(&key) {
+                continue;
+            }
+            let Some((entity, mesh)) = entities
+                .iter()
+                .find_map(|&e| world.get::<StaticMeshComponent>(e).map(|mesh| (e, mesh)))
+            else {
+                continue;
+            };
+            let materials = if shipped {
+                Ok(Vec::new())
+            } else {
+                match inputs(world, entity) {
+                    Ok(materials) => Ok(materials),
+                    Err(reason) => {
+                        let since = self.loading_materials.entry(key).or_insert_with(Instant::now);
+                        if since.elapsed() < MATERIALS_WAIT {
+                            continue;
+                        }
+                        Err(reason)
+                    }
+                }
+            };
+            self.loading_materials.remove(&key);
+            let atlas = request(
+                key,
+                mesh,
+                materials,
+                self.bake.options,
+                self.block_compress && self.bake.compress,
+            );
+            let _ = atlas.materials.set(signature(world, entity));
+            loading += 1;
+            self.wanted.insert(
+                key,
+                Wanted {
+                    atlas,
+                    preparing: None,
+                    failed: None,
+                    settled: false,
+                    over_budget: false,
+                },
+            );
         }
     }
 
@@ -854,6 +825,7 @@ impl ImpostorHost {
             if let Some(wanted) = self.wanted.remove(key) {
                 forget(*key, &wanted.atlas);
                 self.runtime.remove(*key);
+                self.prepared.remove(key);
             }
         }
         !repainted.is_empty()
@@ -915,21 +887,9 @@ impl ImpostorHost {
         stats.add_named(named::IMPOSTOR_ATLAS_LOAD_MS, took.as_millis() as u64);
     }
 
-    /// Asks the texture residency for the levels the bakes read. Call it each
-    /// frame after [`Self::sync`], with the scene unlocked: it may start
-    /// uploads.
-    pub fn stream(&mut self, mirror: &GpuMirrorHandle) {
-        if !self.demand.is_empty() {
-            texture_demand::submit(mirror, &self.demand);
-            self.demand.clear();
-        }
-    }
-
     fn current_findings(&self) -> Vec<pulsar_findings::Finding> {
         let failed = self.wanted.iter().filter_map(|(key, wanted)| {
-            let Some(Err(Failure::Failed(reason))) = wanted.atlas.result.get() else {
-                return None;
-            };
+            let reason = wanted.failed.as_ref()?;
             let entity = self.by_key.get(key)?.iter().next()?;
             Some((self.notes.get(entity)?, reason.as_str()))
         });
@@ -1014,6 +974,56 @@ impl ImpostorHost {
         }
         true
     }
+}
+
+/// What an atlas with nothing stored does next.
+#[cfg_attr(not(feature = "prepare"), allow(dead_code))]
+enum Step {
+    Waiting,
+    /// Prepared: load it.
+    Load,
+    Failed(String),
+}
+
+/// Has the atlas `wanted` waits for prepared, and says how that stands.
+#[cfg(feature = "prepare")]
+fn prepare(
+    wanted: &mut Wanted,
+    mesh: Option<&StaticMeshComponent>,
+    options: BakeOptions,
+    materials: u128,
+    prepared: &mut HashSet<u128>,
+) -> Step {
+    let key = wanted.atlas.key;
+    if let Some(ticket) = &wanted.preparing {
+        return match ticket.poll() {
+            None => Step::Waiting,
+            Some(Ok(())) => {
+                prepared.insert(key);
+                Step::Load
+            }
+            Some(Err(reason)) => Step::Failed(reason),
+        };
+    }
+    if prepared.contains(&key) {
+        return Step::Failed("it was prepared, but no current atlas was stored".into());
+    }
+    let Some(mesh) = mesh else { return Step::Waiting };
+    let job = crate::impostor_prepare::job(mesh.clone(), options, materials);
+    wanted.preparing = Some(asset_preparation::request(job));
+    Step::Waiting
+}
+
+/// A game prepares nothing.
+#[cfg(not(feature = "prepare"))]
+fn prepare(
+    _: &mut Wanted,
+    _: Option<&StaticMeshComponent>,
+    _: BakeOptions,
+    _: u128,
+    _: &mut HashSet<u128>,
+) -> Step {
+    Step::Failed(NOT_PREPARED.into())
 }
 
 /// Every atlas some host holds.
@@ -1229,7 +1239,13 @@ mod tests {
         atlases().insert(7, Arc::downgrade(&atlas));
         host.wanted.insert(
             7,
-            Wanted { atlas: atlas.clone(), evaluation: None, settled: true, over_budget: false },
+            Wanted {
+                atlas: atlas.clone(),
+                preparing: None,
+                failed: None,
+                settled: true,
+                over_budget: false,
+            },
         );
         let budget = ImpostorBakeSettings { budget_bytes: 1 << 30, ..host.bake };
         host.set_bake_settings(budget);
@@ -1394,6 +1410,7 @@ mod tests {
         assert_ne!(loaded().version, loaded().version);
     }
 
+    #[cfg(feature = "prepare")]
     #[test]
     fn packed_normals_unpack() {
         let vertex = PackedVertex::from_components(

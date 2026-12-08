@@ -5,7 +5,6 @@
 use helio_feature_api::{pass_node, Feature, FeatureRegistrar};
 use helio_frame_api::{FrameNode, Phase, Slot};
 
-use crate::bake::ImpostorBakePass;
 use crate::pass::{ImpostorCullPass, ImpostorGBufferPass, SharedDraws};
 use crate::shadow::ImpostorShadowCaster;
 use crate::traced::{
@@ -49,28 +48,6 @@ impl Feature for ImpostorFeature {
         registrar.consumes(helio_mesh_api::CLASSIC_SUPPRESSED);
         registrar.consumes(helio_light_api::SCENE_LIGHTS);
         register_traced(registrar);
-        registrar.node(
-            pass_node(
-                "impostor_bake",
-                "Bake: Mesh Impostors",
-                "Passes: Scene Prep",
-                "Traces an atlas bake and evaluates its materials; nothing while none runs.",
-                |build| {
-                    let Some(runtime) = build.env.setting::<ImpostorRuntime>().cloned() else {
-                        return Ok(());
-                    };
-                    let templates = build
-                        .env
-                        .setting::<helio_mats::MaterialTemplates>()
-                        .map(|t| t.opaque.clone());
-                    build
-                        .graph
-                        .add_pass(Box::new(ImpostorBakePass::new(runtime, templates)));
-                    Ok(())
-                },
-            )
-            .in_slot(Slot::Output, 25),
-        );
         registrar.node(
             pass_node(
                 "impostor_cull",
@@ -288,7 +265,6 @@ pub fn with_impostors(
     runtime.set_traced_shadows(settings.traced_shadows);
     runtime.set_traced_rate(settings.traced_shadow_block);
     runtime.set_traced_first_cascade(settings.traced_first_cascade);
-    runtime.set_bake_batches(settings.bake.batches_per_frame);
     config.features.insert(settings.switch());
     config.features.insert(settings.march);
     config.features.insert(ImpostorDrawDistance(settings.draw_distance));

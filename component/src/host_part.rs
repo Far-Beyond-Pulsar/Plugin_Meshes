@@ -266,14 +266,11 @@ impl RenderHostPart for MeshesHostPart {
             self.impostors
                 .runtime()
                 .set_traced_rate(live.traced_shadow_block);
-            self.impostors
-                .runtime()
-                .set_bake_batches(live.bake.batches_per_frame);
             self.impostors.set_bake_settings(live.bake);
             {
                 profiling::profile_scope!("impostors.sync");
                 let started = std::time::Instant::now();
-                self.impostors.sync(&scene.world, mirror);
+                self.impostors.sync(&scene.world);
                 self.sync_micros[0] = started.elapsed().as_micros() as u64;
             }
             {
@@ -289,9 +286,9 @@ impl RenderHostPart for MeshesHostPart {
             }
             mirror.clone()
         };
-        {
-            profiling::profile_scope!("impostors.stream");
-            self.impostors.stream(&mirror);
+        if let RayScene::Ready(rays) = &mut self.ray_scene {
+            profiling::profile_scope!("ray_scene.stream");
+            rays.stream(&mirror);
         }
         if self.virtual_geometry.has_swaps() {
             profiling::profile_scope!("virtual_geometry.apply");

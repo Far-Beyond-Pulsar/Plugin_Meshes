@@ -123,7 +123,7 @@ struct Texel {
 @group(0) @binding(2) var<storage, read> mesh: array<u32>;
 // A slot: its material row, its program, its flags.
 @group(0) @binding(3) var<storage, read> slots: array<vec4<u32>>;
-@group(0) @binding(4) var<storage, read_write> state: array<atomic<u32>, 4>;
+@group(0) @binding(4) var<storage, read_write> state: array<atomic<u32>, 8>;
 @group(0) @binding(5) var<storage, read> queue_in: array<QueueEntry>;
 @group(0) @binding(6) var<storage, read_write> queue_out: array<QueueEntry>;
 @group(0) @binding(7) var<storage, read_write> points: array<BakePoint>;
@@ -145,6 +145,9 @@ const NEXT: u32 = 1u;
 const HITS: u32 = 2u;
 // Rays still going when their layers ran out.
 const LEFT: u32 = 3u;
+// Layers traced so far of the rays queued, and the most that had a ray.
+const LAYER: u32 = 4u;
+const DEEPEST: u32 = 5u;
 
 // A slot's flags.
 const TWO_SIDED: u32 = 1u;
@@ -447,6 +450,8 @@ fn bake_begin() {
     atomicStore(&state[NEXT], sample_count());
     atomicStore(&state[HITS], 0u);
     atomicStore(&state[LEFT], 0u);
+    atomicStore(&state[LAYER], 0u);
+    atomicStore(&state[DEEPEST], 0u);
 }
 
 @compute @workgroup_size(64)
@@ -466,6 +471,10 @@ fn bake_advance() {
     atomicStore(&state[QUEUED], queued);
     atomicStore(&state[NEXT], 0u);
     atomicStore(&state[HITS], 0u);
+    let layer = atomicAdd(&state[LAYER], 1u) + 1u;
+    if queued > 0u {
+        atomicMax(&state[DEEPEST], layer);
+    }
     trace_args = array<u32, 3>((queued + 63u) / 64u, 1u, 1u);
 }
 
@@ -557,6 +566,7 @@ fn bake_resolve(@builtin(global_invocation_id) id: vec3<u32>) {
 fn bake_finish() {
     atomicAdd(&state[LEFT], atomicLoad(&state[NEXT]));
     atomicStore(&state[NEXT], 0u);
+    atomicStore(&state[LAYER], 0u);
 }
 
 @compute @workgroup_size(64)

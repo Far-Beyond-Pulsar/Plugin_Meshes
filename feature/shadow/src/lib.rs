@@ -812,6 +812,17 @@ impl ShadowPass {
 // ── RenderPass impl ───────────────────────────────────────────────────────────
 
 impl RenderPass for ShadowPass {
+    fn declare_frame_demands(
+        &mut self,
+        _ctx: &helio_core::PrepareContext,
+        demands: &mut helio_core::FrameDemands,
+    ) {
+        // Tinted casters colour the traced sun through their maps.
+        if self.has_glass {
+            demands.demand(helio_light_api::SUN_SHADOW_MAPS);
+        }
+    }
+
     fn scene_buffers(&self) -> &'static [&'static str] {
         const LIST: &[&str] = &[
             helio_mesh_api::MESH_INDICES.name(),

@@ -111,6 +111,8 @@ pub(crate) struct Store {
     pub shipped: bool,
 }
 
+// A game only reads what came with it.
+#[cfg_attr(not(feature = "prepare"), allow(dead_code))]
 impl Store {
     /// The store of the atlas `mesh` wants under `identity`.
     pub fn of(mesh: &StaticMeshComponent, identity: Identity) -> Self {
@@ -140,6 +142,18 @@ impl Store {
             beside,
             cache,
             shipped,
+        }
+    }
+
+    /// Where an unfinished bake of this atlas is kept: a folder of the cache.
+    pub fn progress(&self) -> Option<PathBuf> {
+        self.cache.as_ref().map(|path| path.with_extension("partial"))
+    }
+
+    /// Holds the cache to [`CACHE`].
+    pub fn trim(&self) {
+        if let Some(folder) = self.cache.as_ref().and_then(|path| path.parent()) {
+            engine_fs::disk_budget::enforce(folder, &CACHE);
         }
     }
 
@@ -194,13 +208,8 @@ impl Store {
             tracing::warn!("impostor: no project is open; baked again next run");
             return;
         };
-        match write(path, &bytes) {
-            Ok(()) => {
-                if let Some(folder) = path.parent() {
-                    engine_fs::disk_budget::enforce(folder, &CACHE);
-                }
-            }
-            Err(error) => tracing::warn!("impostor: not saved ({error}); baked again next run"),
+        if let Err(error) = write(path, &bytes) {
+            tracing::warn!("impostor: not saved ({error}); baked again next run");
         }
     }
 }

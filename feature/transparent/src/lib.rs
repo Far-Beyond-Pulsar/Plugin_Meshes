@@ -153,6 +153,8 @@ fn sky_entry(binding: u32, size: u64) -> wgpu::BindGroupLayoutEntry {
 }
 
 pub struct TransparentPass {
+    /// Whether the last frame drew a transparent layer.
+    drew_layers: bool,
     /// How its materials' specular anti-aliasing widens roughness.
     specular_aa: helio_mats::SpecularAa,
     /// The feedback pass's resolution (`helio_mats::FeedbackLayout`, the table's).
@@ -561,6 +563,7 @@ impl TransparentPass {
         let program = shading_program();
 
         Self {
+            drew_layers: false,
             no_sky,
             no_sky_radiance,
             sky_radiance_sampler,
@@ -1115,6 +1118,17 @@ impl RenderPass for TransparentCompositePass {
 }
 
 impl RenderPass for TransparentPass {
+    fn declare_frame_demands(
+        &mut self,
+        _ctx: &helio_core::PrepareContext,
+        demands: &mut helio_core::FrameDemands,
+    ) {
+        // Transparent surfaces are shadowed by the maps.
+        if self.drew_layers {
+            demands.demand(helio_light_api::SUN_SHADOW_MAPS);
+        }
+    }
+
     fn scene_buffers(&self) -> &'static [&'static str] {
         const LIST: &[&str] = &[
             helio_mesh_api::MESH_INDICES.name(),
@@ -1281,6 +1295,7 @@ impl RenderPass for TransparentPass {
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
         let drew = self.record(ctx)?;
+        self.drew_layers = drew;
         if !drew && self.role == helio_mats::ProgramRole::Shading {
             // Nothing transparent this frame: the composite still reads the
             // layers, cleared.

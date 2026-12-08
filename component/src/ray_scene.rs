@@ -112,6 +112,20 @@ use crate::skin_cache::{SkinCache, SkinCacheFrame};
 
 /// Ancestors followed from a mesh's owner (as the transform hierarchy).
 const MAX_DEPTH: usize = 64;
+/// The finest level of each texture `handles` names, once each.
+fn alpha_demand(
+    handles: impl Iterator<Item = u32>,
+) -> Vec<helio_component::texture_demand::DemandEntry> {
+    let mut ids: Vec<u32> = handles
+        .map(pulsar_scenedb::gpu::texture_entry::handle_id)
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids.into_iter()
+        .map(|id| helio_component::texture_demand::DemandEntry { id, needed_mip: 0 })
+        .collect()
+}
+
 /// How far past the culling thresholds a traced instance stays traced.
 const CULLING_SLACK: f64 = 1.1;
 /// The share of the culling radius the eye moves before the traced
@@ -200,6 +214,9 @@ struct Surface {
     /// The program its material is evaluated by at a hit: an index of the
     /// published programs.
     program: u32,
+    /// The texture a ray reads a cut-out's alpha from (its handle), if it
+    /// is one.
+    alpha: Option<u32>,
 }
 
 /// Why a mesh is not traced. The first four are retried every frame (they
@@ -357,6 +374,9 @@ pub struct WorldRayScene {
     changes: Vec<ComponentChange>,
     /// Material instances' surfaces, until they change.
     surfaces: HashMap<Entity, Option<Surface>>,
+    /// What [`Self::stream`] asks for, rebuilt when a surface changes.
+    alpha_demand: Vec<helio_component::texture_demand::DemandEntry>,
+    alpha_stale: bool,
     /// The programs rows name (`RAY_PROGRAMS`): every program a traced
     /// material was evaluated by since the scene began (an index, once
     /// given, stays that program's), published with the TLAS.
@@ -368,6 +388,9 @@ pub struct WorldRayScene {
     materials_seen: (u64, u64),
     tlas_ok: bool,
     logged: Option<Stats>,
+    /// Something [`Self::stats`] counts may have changed since it was last
+    /// counted: counting walks every mesh, so a still scene does not.
+    stats_stale: bool,
     warned: bool,
     /// Traced skinned instances the culling keeps.
     skinned: HashSet<Entity>,
@@ -418,11 +441,14 @@ impl WorldRayScene {
             cursors: None,
             changes: Vec::new(),
             surfaces: HashMap::new(),
+            alpha_demand: Vec::new(),
+            alpha_stale: false,
             programs: Arc::new(MaterialPrograms::default()),
             pending: HashSet::new(),
             materials_seen: (0, 0),
             tlas_ok: false,
             logged: None,
+            stats_stale: true,
             warned: false,
             skinned: HashSet::new(),
             skinned_vertices: None,
@@ -493,7 +519,8 @@ impl WorldRayScene {
         }
         // The eye moved far enough: test every traced instance again.
         let retest = (self.settings.culling_radius * CULLING_RETEST).max(1.0);
-        if self.tested_at.is_none_or(|at| at.distance(eye) > retest) {
+        let retested = self.tested_at.is_none_or(|at| at.distance(eye) > retest);
+        if retested {
             self.tested_at = Some(eye);
             let traced: Vec<Entity> = self
                 .entries
@@ -514,6 +541,8 @@ impl WorldRayScene {
             }
             self.all_moved = true;
         }
+        self.stats_stale |=
+            evaluated > 0 || retested || self.rows_dirty || !self.build_queue.is_empty();
         self.build_blases(store, encoder);
         self.refit_skinned(store, skins, encoder);
         self.admit_built();
@@ -1756,6 +1785,8 @@ impl WorldRayScene {
             let masked = masked && sheet.is_none();
             Surface {
                 blended: sheet.is_none() && !masked && row.flags & helio_mats::FLAG_ALPHA_BLEND != 0,
+                alpha: (masked && row.tex_base_color != helio_mats::GpuMaterial::NO_TEXTURE)
+                    .then_some(row.tex_base_color),
                 sheet,
                 flags: if masked { RAY_INSTANCE_MASKED } else { 0 }
                     | if two_sided { RAY_INSTANCE_TWO_SIDED } else { 0 }
@@ -1764,7 +1795,23 @@ impl WorldRayScene {
             }
         });
         self.surfaces.insert(entity, surface);
+        self.alpha_stale = true;
         surface
+    }
+
+    /// Asks the texture residency for the finest level of every texture the
+    /// rays alpha-test. Rays are no view, so no feedback names these: a leaf
+    /// texture no raster had sampled for a while was dropped to the coarse
+    /// tier, its thin leaves fell below the cutoff and their shadows vanished
+    /// until the camera came near again. The budget still limits the level.
+    /// Call it each frame with the scene unlocked: it may start uploads.
+    pub fn stream(&mut self, mirror: &GpuMirrorHandle) {
+        if std::mem::take(&mut self.alpha_stale) {
+            self.alpha_demand = alpha_demand(self.surfaces.values().flatten().filter_map(|s| s.alpha));
+        }
+        if !self.alpha_demand.is_empty() {
+            helio_component::texture_demand::submit(mirror, &self.alpha_demand);
+        }
     }
 
     fn stats(&self) -> Stats {
@@ -1822,6 +1869,11 @@ impl WorldRayScene {
 
     /// One line when what the scene traces settles on something new.
     fn log_stats(&mut self) {
+        // Builds still queued: nothing has settled to report.
+        if !self.stats_stale || !self.build_queue.is_empty() {
+            return;
+        }
+        self.stats_stale = false;
         let stats = self.stats();
         if stats.queued > 0 || self.logged.as_ref() == Some(&stats) {
             return;
@@ -1927,5 +1979,20 @@ mod tests {
         assert_eq!(chain_of(&world, owner), vec![owner, mid, root]);
         world.insert(root, Parent(owner));
         assert_eq!(chain_of(&world, owner), vec![owner, mid, root]);
+    }
+}
+
+#[cfg(test)]
+mod alpha_demand_tests {
+    use pulsar_scenedb::gpu::texture_entry::pack_handle;
+
+    /// Each alpha-tested texture is asked for once, at its finest level, by
+    /// its id whatever generation the handle has.
+    #[test]
+    fn each_cut_out_texture_is_asked_for_once_at_full_detail() {
+        let handles = [pack_handle(7, 1), pack_handle(3, 0), pack_handle(7, 2)];
+        let asked = super::alpha_demand(handles.into_iter());
+        let ids: Vec<(u32, u8)> = asked.iter().map(|e| (e.id, e.needed_mip)).collect();
+        assert_eq!(ids, [(3, 0), (7, 0)]);
     }
 }

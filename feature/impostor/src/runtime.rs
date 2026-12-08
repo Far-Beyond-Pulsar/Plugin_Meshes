@@ -78,7 +78,7 @@ struct State {
     traced_rate: u32,
     /// The first sun cascade the traced casters leave.
     traced_first_cascade: u32,
-    /// Bake batches traced in a frame; 0: [`crate::bake::BATCHES_PER_FRAME`].
+    /// Bake batches in a submission; 0: [`crate::bake::BATCHES_PER_SUBMISSION`].
     bake_batches: u32,
     /// Batches to trace, oldest first.
     batches: VecDeque<Queued>,
@@ -331,12 +331,12 @@ impl ImpostorRuntime {
         self.state().upload_budget = bytes;
     }
 
-    /// Bake batches the bake pass traces in a frame (`impostors.bake_batches_per_frame`),
-    /// at least one and at most as many as it can read back at once.
+    /// The batches a [`crate::Baker`] puts in a submission
+    /// (`impostors.bake_batches_per_submission`), at least one.
     pub fn bake_batches(&self) -> usize {
         match self.state().bake_batches {
-            0 => crate::bake::BATCHES_PER_FRAME,
-            n => (n as usize).min(crate::bake::MAX_BATCHES_PER_FRAME),
+            0 => crate::bake::BATCHES_PER_SUBMISSION,
+            n => (n as usize).min(crate::bake::MAX_BATCHES_PER_SUBMISSION),
         }
     }
 

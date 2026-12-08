@@ -13,6 +13,16 @@ pub const MAX_LAYERS: u32 = 192;
 /// The layers a batch with cut-outs starts with.
 const FIRST_LAYERS: u32 = 24;
 
+/// The cut-out layers to record for a batch of a bake whose rays have needed
+/// `needed`: a few more, as every recorded layer costs the GPU and the CPU
+/// whether or not a ray reaches it.
+pub fn cutout_layers(needed: u32) -> u32 {
+    needed
+        .saturating_add(4)
+        .next_multiple_of(8)
+        .clamp(FIRST_LAYERS, MAX_LAYERS)
+}
+
 /// A mesh laid out for its bake: the atlas's shape, and the triangles as the
 /// tracing shader reads them.
 pub struct BakeJob {
@@ -198,6 +208,8 @@ pub struct BakeAnswer {
     /// Rays still going through cut-outs when the batch's layers ran out: the
     /// texels are right only with more.
     pub unfinished: u32,
+    /// The most cut-out layers that had a ray.
+    pub deepest: u32,
 }
 
 #[cfg(test)]
@@ -221,6 +233,15 @@ mod tests {
             materials: &[0, 0],
         };
         BakeJob::new(&mesh, &BakeOptions::default()).unwrap()
+    }
+
+    #[test]
+    fn a_batch_records_a_few_layers_more_than_the_rays_needed() {
+        assert_eq!(cutout_layers(0), FIRST_LAYERS);
+        assert_eq!(cutout_layers(20), 24);
+        assert_eq!(cutout_layers(30), 40);
+        assert_eq!(cutout_layers(100), 104);
+        assert_eq!(cutout_layers(1000), MAX_LAYERS);
     }
 
     #[test]

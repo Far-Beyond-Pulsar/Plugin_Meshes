@@ -46,6 +46,20 @@ pub fn build(p: &mut pulsar_plugins::PluginBuilder) {
     runtime::build(p);
     #[cfg(feature = "editor")]
     editor::build(p);
+    #[cfg(feature = "prepare")]
+    p.add(asset_preparation::AssetPreparer {
+        origin: p.origin(),
+        id: "meshes.impostor",
+        label: "Mesh impostors",
+        jobs: meshes_component::impostor_prepare::jobs,
+    });
+    #[cfg(feature = "prepare")]
+    p.add(asset_preparation::AssetPreparer {
+        origin: p.origin(),
+        id: "meshes.virtual_geometry",
+        label: "Virtual geometry",
+        jobs: meshes_component::virtual_geometry_host::jobs,
+    });
 }
 
 pub use helio_mesh_api;
