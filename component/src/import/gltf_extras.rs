@@ -620,7 +620,7 @@ pub fn write_embedded_image(
     engine_fs::virtual_fs::create_dir_all(dir).ok()?;
     let path = dir.join(format!("{stem}_image{image}.{ext}"));
     if engine_fs::virtual_fs::read_file(&path).ok().as_deref() != Some(bytes.as_slice()) {
-        std::fs::write(&path, &bytes).ok()?;
+        engine_fs::virtual_fs::write_file(&path, &bytes).ok()?;
     }
     Some(path)
 }
