@@ -521,6 +521,18 @@ fn bind_mesh_asset(component: &mut StaticMeshComponent, view: &AssetView) {
         clear_mesh_geometry(component);
         return;
     };
+    bind_loaded_mesh(component, mesh, view.id, view.version);
+}
+
+/// Takes in the loaded `mesh` of the asset `id` (its `version` of it): what binding the
+/// asset to a component in a world does, and what a component outside one is given
+/// ([`StaticMeshComponent::for_loaded_mesh`]).
+fn bind_loaded_mesh(
+    component: &mut StaticMeshComponent,
+    mesh: Arc<LoadedMesh>,
+    id: AssetId,
+    version: u64,
+) {
     component.bounds_local = mesh.bounds_local;
     // The asset's geometry replaces whatever the instance showed (its
     // fallback included); the virtual-geometry host cuts a new one.
@@ -537,7 +549,7 @@ fn bind_mesh_asset(component: &mut StaticMeshComponent, view: &AssetView) {
         mesh.content_id
     } else {
         // No content id from the file: this load of this asset.
-        (view.id.0 ^ u128::from(view.version).rotate_left(64)).max(1)
+        (id.0 ^ u128::from(version).rotate_left(64)).max(1)
     });
     // An instance that draws virtual geometry shows the fallback from the
     // start, so its full geometry is never uploaded. The virtual-geometry host
@@ -645,6 +657,7 @@ impl LegacyMaterialOverrideData {
             emissive: self.emissive_color,
             emissive_intensity: self.emissive_intensity,
             alpha: self.alpha,
+            ..Default::default()
         }
     }
 }
@@ -1520,6 +1533,42 @@ impl StaticMeshComponent {
         };
         attach_mesh_asset(&mut component);
         seed_from_asset_settings(&mut component);
+        component
+    }
+
+    /// A component no object places, for the asset at the project-relative `path` with
+    /// `materials` (the JSON of its `material_slots`; empty: the mesh's own): what a world holds
+    /// for an owner that draws the mesh without an object (stored foliage), so the mesh and its
+    /// materials are bound and resident in the shared pools while it is drawn by that owner.
+    /// Neither an impostor nor virtual geometry: it is never drawn itself.
+    pub fn unplaced(path: &str, materials: &str) -> Self {
+        let mut component = Self {
+            mesh_asset: MeshAssetPath::new(path),
+            impostor: false,
+            virtual_geometry: false,
+            ..Default::default()
+        };
+        if !matches!(materials.trim(), "" | "null") {
+            match serde_json::from_str(materials) {
+                Ok(slots) => component.material_slots = slots,
+                Err(error) => {
+                    tracing::warn!("the material slots of '{path}' do not parse: {error}");
+                }
+            }
+        }
+        component.mesh = mesh_asset_id(&component.mesh_asset);
+        component
+    }
+
+    /// A component outside any world showing the loaded `mesh` of the asset at `path` with
+    /// `materials` ([`Self::unplaced`]) and an impostor asked for: what an owner with no mesh
+    /// object is keyed and baked from. Bound as a world binds the asset, so it has the key an
+    /// object of that mesh and materials has. Never drawn.
+    pub fn for_loaded_mesh(path: &str, materials: &str, mesh: Arc<LoadedMesh>) -> Self {
+        let mut component = Self::unplaced(path, materials);
+        component.impostor = true;
+        let id = component.mesh;
+        bind_loaded_mesh(&mut component, mesh, id, 0);
         component
     }
 }

@@ -79,10 +79,11 @@ pub fn ground_shader_source() -> &'static str {
 }
 
 /// What `mesh_ground.wgsl` resolves.
-pub const GROUND_SNIPPETS: [helio_core::shader::ShaderSnippet; 4] = [
+pub const GROUND_SNIPPETS: [helio_core::shader::ShaderSnippet; 5] = [
     helio_frame_api::rays::stream::SNIPPET,
     helio_mesh_api::RAY_ROWS_SNIPPET,
     helio_mesh_api::RAY_SURFACE_SNIPPET,
+    helio_mesh_api::RAY_GROUND_SNIPPET,
     helio_foliage_api::GROUND_SNIPPET,
 ];
 

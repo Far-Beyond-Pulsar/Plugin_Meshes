@@ -102,6 +102,10 @@ pub struct GBufferPass {
     /// instead of the culled instances (`Self::portal_occurrences`): loads
     /// the G-buffer the phase's opener cleared.
     occurrences: Option<Occurrences>,
+    /// Draws the instances other plugins offer (`Self::classic_sources`) instead of the object
+    /// batch's: loads the G-buffer the phase's opener cleared. A member only while an offered
+    /// source is live.
+    classic: Option<helio_mesh_api::ClassicSources>,
     /// The materials' opaque templates (`helio_mats::MaterialTemplates`),
     /// shared, never deep-cloned (see `SharedTemplateRegistry`). `None`: the
     /// built-in templates.
@@ -158,9 +162,10 @@ pub struct GBufferPass {
 pub const GBUFFER_PROGRAM: &str = include_str!("../shaders/gbuffer.wgsl");
 /// The snippets [`GBUFFER_PROGRAM`] composes with: the meshes' draw rows and
 /// skin cache, and the frame's G-buffer output.
-pub const GBUFFER_PROGRAM_SNIPPETS: [helio_core::shader::ShaderSnippet; 9] = [
+pub const GBUFFER_PROGRAM_SNIPPETS: [helio_core::shader::ShaderSnippet; 10] = [
     helio_frame_api::gbuffer::MOTION_SNIPPET,
     helio_mesh_api::DRAW_ROWS_SNIPPET,
+    helio_mesh_api::IMPOSTOR_MEAN_SNIPPET,
     helio_mesh_api::REPRESENTATION_SNIPPET,
     helio_mesh_api::REPRESENTATION_DEBUG_SNIPPET,
     helio_mesh_api::SKINNING_SNIPPET,
@@ -259,6 +264,13 @@ impl GBufferPass {
             group: helio_core::CachedBindGroup::default(),
             live: false,
         });
+        self
+    }
+
+    /// Draws the instances of the sources offered to `sources` (`helio_mesh_api::ClassicSources`)
+    /// with the same program and pipelines as the batch, after it, into the open G-buffer.
+    pub fn classic_sources(mut self, sources: helio_mesh_api::ClassicSources) -> Self {
+        self.classic = Some(sources);
         self
     }
 
@@ -455,6 +467,7 @@ impl GBufferPass {
                 .contains(wgpu::Features::POLYGON_MODE_LINE),
             view: helio_core::ViewDescription::PRIMARY,
             occurrences: None,
+            classic: None,
             template_registry: None,
             pipeline_layout,
             bind_group_layout_0,
@@ -515,6 +528,8 @@ impl RenderPass for GBufferPass {
 
     fn name(&self) -> &'static str {
         match (self.role, self.occurrences.is_some()) {
+            (helio_mats::ProgramRole::Shading, false) if self.classic.is_some() => "GBufferClassicSources",
+            (helio_mats::ProgramRole::Feedback, false) if self.classic.is_some() => "GBufferClassicSourcesFeedback",
             (helio_mats::ProgramRole::Shading, true) => "GBufferPortalOccurrences",
             (helio_mats::ProgramRole::Shading, false) => "GBuffer",
             (helio_mats::ProgramRole::Feedback, true) => "GBufferPortalOccurrencesFeedback",
@@ -525,6 +540,9 @@ impl RenderPass for GBufferPass {
     /// The occurrence mode is a member while the frame publishes portal
     /// chains; the direct draw always.
     fn is_member(&mut self, scene: &mut helio_core::SceneContent<'_>) -> bool {
+        if let Some(sources) = self.classic.as_ref() {
+            return sources.any_live();
+        }
         let Some(occurrences) = self.occurrences.as_mut() else {
             return true;
         };
@@ -535,6 +553,15 @@ impl RenderPass for GBufferPass {
     }
 
     fn declare_resources(&self, builder: &mut ResourceBuilder) {
+        if self.classic.is_some() {
+            // The opener's G-buffer (and, for the feedback pass, the finished frame's depth),
+            // loaded: the sources draw into what the batch drew.
+            builder.read(helio_frame_api::gbuffer::GROUP);
+            if self.role == helio_mats::ProgramRole::Feedback {
+                builder.read(helio_frame_api::gbuffer::DEPTH);
+            }
+            return;
+        }
         builder.read("object_batch");
         if self.role == helio_mats::ProgramRole::Feedback {
             // The complete frame: the pass draws after the G-buffer phase's
@@ -646,7 +673,9 @@ impl RenderPass for GBufferPass {
             // No target: the frame's depth, read-only (the pass samples it as
             // its guard), is the one attachment a pass needs.
             return Some(wgpu::RenderPassDescriptor {
-                label: Some(if self.occurrences.is_some() {
+                label: Some(if self.classic.is_some() {
+                    "GBuffer Classic Sources Feedback"
+                } else if self.occurrences.is_some() {
                     "GBuffer Portal Occurrences Feedback"
                 } else {
                     "GBuffer Feedback"
@@ -680,7 +709,7 @@ impl RenderPass for GBufferPass {
         )?;
         // The occurrences draw into the G-buffer the phase's opener cleared
         // (and its depth, cleared behind the openings by the portals' mask).
-        let loads = self.occurrences.is_some();
+        let loads = self.occurrences.is_some() || self.classic.is_some();
         let open = |clear: wgpu::Color| {
             if loads {
                 wgpu::LoadOp::Load
@@ -764,7 +793,9 @@ impl RenderPass for GBufferPass {
                 }),
             ]));
         Some(wgpu::RenderPassDescriptor {
-            label: Some(if loads {
+            label: Some(if self.classic.is_some() {
+                "GBuffer Classic Sources"
+            } else if loads {
                 "GBuffer Portal Occurrences"
             } else {
                 "GBuffer"
@@ -875,16 +906,37 @@ impl RenderPass for GBufferPass {
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
-        let Some(batch) = ctx
-            .registry
-            .get::<crate::ObjectBatchFrameData<'_>>(helio_core::ResourceKey::new("object_batch"))
-        else {
+        // The classic-source mode draws each live source's lists in turn, with the batch's
+        // program and pipelines; every other mode draws the batch once.
+        let lists: Vec<helio_mesh_api::ClassicSourceBuffers> = self
+            .classic
+            .as_ref()
+            .map(|sources| sources.sources().iter().filter_map(|source| source.buffers()).collect())
+            .unwrap_or_default();
+        if self.classic.is_some() && lists.is_empty() {
             return Ok(());
-        };
+        }
+        let rounds = if self.classic.is_some() { lists.len() } else { 1 };
+        for round in 0..rounds {
+        let source = self.classic.is_some().then(|| &lists[round]);
+        let batch = ctx
+            .registry
+            .get::<crate::ObjectBatchFrameData<'_>>(helio_core::ResourceKey::new("object_batch"));
+        if source.is_none() && batch.is_none() {
+            return Ok(());
+        }
         // What to draw: the culled instances, or their occurrences through
         // the portal chains (with the chains' group).
-        let (compacted_indices, indirect, segments, occurrence_group) =
-            if let Some(occurrences) = self.occurrences.as_mut() {
+        let (instances_buffer, compacted_indices, indirect, segments, occurrence_group) =
+            if let Some(list) = source {
+                let segments = helio_mesh_api::DrawSegments {
+                    indirect: &list.indirect,
+                    counts: None,
+                    segments: &list.segments,
+                    table: &list.indirect,
+                };
+                (&list.instances, &list.visible, &list.indirect, segments, None)
+            } else if let Some(occurrences) = self.occurrences.as_mut() {
                 let Some(found) = ctx
                     .registry
                     .get::<helio_mesh_api::PortalOccurrenceFrameData<'_>>(
@@ -929,7 +981,13 @@ impl RenderPass for GBufferPass {
                         },
                     )
                     .clone();
-                (found.instances, found.indirect, found.segments, Some(group))
+                (
+                    batch.expect("the batch").instances,
+                    found.instances,
+                    found.indirect,
+                    found.segments,
+                    Some(group),
+                )
             } else {
                 let Some(culled) = ctx.registry.get::<crate::CulledBatchFrameData<'_>>(
                     helio_core::ResourceKey::new("culled_batch"),
@@ -937,15 +995,19 @@ impl RenderPass for GBufferPass {
                     return Ok(());
                 };
                 (
+                    batch.expect("the batch").instances,
                     culled.compacted_indices,
                     culled.indirect,
                     culled.segments,
                     None,
                 )
             };
-        let (max_draws, draw_count) = batch.all_draws();
-        if max_draws == 0 {
+        let (max_draws, draw_count) = batch.map_or((0, None), |batch| batch.all_draws());
+        if max_draws == 0 && source.is_none() {
             return Ok(());
+        }
+        if source.is_some() && segments.is_empty() {
+            continue;
         }
         // The materials' texture table, or the stand-in without them.
         let stand_in = self
@@ -997,7 +1059,7 @@ impl RenderPass for GBufferPass {
             .unwrap_or(&self.no_lightmap_regions);
         let key = [
             ctx.camera.clone(),
-            batch.instances.clone(),
+            instances_buffer.clone(),
             lightmap_regions.clone(),
             compacted_indices.clone(),
             coordinate_spaces_buf.clone(),
@@ -1021,7 +1083,7 @@ impl RenderPass for GBufferPass {
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
-                        resource: batch.instances.as_entire_binding(),
+                        resource: instances_buffer.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 3,
@@ -1174,6 +1236,7 @@ impl RenderPass for GBufferPass {
                     }
                 }
             }
+        }
         }
         Ok(())
     }
@@ -1357,6 +1420,7 @@ impl GBufferPass {
         let dissolve_band = self.impostor_switch.dissolve_band;
         let front_face = helio_mesh_api::front_face(self.view.front_face(), key.feature_flags);
         let double_sided = key.feature_flags & helio_mats::FLAG_DOUBLE_SIDED != 0;
+        let hashed_alpha = key.feature_flags & helio_mesh_api::RASTER_FLAG_HASHED_ALPHA != 0;
         let label = format!(
             "{} template {} graph {:x} flags {:x}",
             match (self.occurrences.is_some(), feedback) {
@@ -1382,6 +1446,10 @@ impl GBufferPass {
                     specular_aa[0],
                     specular_aa[1],
                     ("MESH_DISSOLVE_BAND", f64::from(dissolve_band)),
+                    (
+                        "MESH_HASHED_ALPHA",
+                        if hashed_alpha { 1.0 } else { 0.0 },
+                    ),
                 ];
                 if feedback {
                     // The pass's pixels are larger than the frame's.

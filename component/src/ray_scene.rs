@@ -96,7 +96,7 @@ use helio_core::{BlasGeometry, BlasManager, BlasSegment, TlasInstanceInput, Tlas
 use helio_mats::instance::{MaterialInstanceComponent, row_of};
 use helio_mats::{MaterialProgram, MaterialPrograms};
 use helio_mesh_api::{
-    RAY_INSTANCE_EMITS, RAY_INSTANCE_GROUND, RAY_INSTANCE_MASKED, RAY_INSTANCE_SKINNED, RAY_INSTANCE_TWO_SIDED,
+    CanopyVolume, CanopyVolumes, RAY_INSTANCE_EMITS, RAY_INSTANCE_GROUND, RAY_INSTANCE_MASKED, RAY_INSTANCE_SKINNED, RAY_INSTANCE_TWO_SIDED,
     RAY_SPACE_GROUP, RAY_SPACE_SLOTS, RayInstance, RayTransform,
 };
 use helio_pass_mesh_rays::RayTracingSettings;
@@ -108,6 +108,7 @@ use pulsar_scenedb::{ChangeCursor, ChangeRead, ComponentChange, Entity, World};
 use crate::components::{
     MeshGeometryKey, SkeletalMeshComponent, StaticMeshComponent, StaticMeshDraw,
 };
+use crate::canopy_scene::{CanopyTail, TailKey, BOX_INDICES, BOX_VERTICES, VOLUME_MASK};
 use crate::mesh_materials::MeshMaterials;
 use crate::ray_table::{runs, RayTable};
 use crate::skin_cache::{SkinCache, SkinCacheFrame};
@@ -413,7 +414,43 @@ pub struct WorldRayScene {
     eye: DVec3,
     tested_at: Option<DVec3>,
     culled: usize,
+    /// Coarse volumes (`CanopyVolumes`) at the end of the TLAS's slots (`crate::canopy_scene`), the
+    /// volumes wanted at the eye, and what they were gathered for.
+    canopy: CanopyTail,
+    canopy_volumes: Vec<CanopyVolume>,
+    canopy_gathered: Option<CanopyGathered>,
+    /// The tail is not what is wanted: gathered anew, or taken off for a mesh to join or leave.
+    canopy_stale: bool,
+    canopy_box: Option<VolumeBox>,
+    /// The canopy cover grid for the far sun (`crate::canopy_cover`), its buffer, and what it was built for.
+    cover: Option<crate::canopy_cover::CoverGrid>,
+    cover_buffer: Option<wgpu::Buffer>,
+    cover_built: Option<(DVec3, u64, usize, f32)>,
+    /// The frame origin and sky occlusion scale the buffer was uploaded for.
+    cover_uploaded: Option<(DVec3, f32)>,
 }
+
+/// What the volumes were last gathered for.
+#[derive(Clone, Copy, PartialEq)]
+struct CanopyGathered {
+    eye: DVec3,
+    origin: DVec3,
+    scale: f32,
+    sources: usize,
+    revisions: u64,
+}
+
+/// The shared unit box volumes are instances of: its buffers (published as the proxy pool while any
+/// volume is held) and its BLAS.
+struct VolumeBox {
+    id: u64,
+    vertices: wgpu::Buffer,
+    indices: wgpu::Buffer,
+    built: bool,
+}
+
+/// The most volumes the TLAS holds (the nearest, when more are in range).
+const MAX_VOLUMES: usize = 4096;
 
 impl WorldRayScene {
     /// `None` without hardware ray queries on `device`.
@@ -469,6 +506,15 @@ impl WorldRayScene {
             eye: DVec3::ZERO,
             tested_at: None,
             culled: 0,
+            canopy: CanopyTail::default(),
+            canopy_volumes: Vec::new(),
+            canopy_gathered: None,
+            cover: None,
+            cover_buffer: None,
+            cover_built: None,
+            cover_uploaded: None,
+            canopy_stale: false,
+            canopy_box: None,
         })
     }
 
@@ -570,6 +616,11 @@ impl WorldRayScene {
             profiling::profile_scope!("ray_scene: admit built");
             self.admit_built();
         }
+        {
+            profiling::profile_scope!("ray_scene: canopy volumes");
+            self.sync_canopy(world, encoder);
+            self.sync_cover(world);
+        }
         if self.table_dirty {
             profiling::profile_scope!("ray_scene: upload table");
             self.upload_table();
@@ -601,8 +652,9 @@ impl WorldRayScene {
         self.tlas.report(stats);
         stats.add_named(
             helio_mesh_api::stats::RAY_INSTANCES,
-            self.slots.len() as u64,
+            (self.slots.len() - self.canopy.len()) as u64,
         );
+        stats.add_named(helio_mesh_api::stats::RAY_CANOPY_VOLUMES, self.canopy.len() as u64);
         stats.add_named(
             helio_mesh_api::stats::RAY_INSTANCES_CULLED,
             self.culled as u64,
@@ -711,6 +763,14 @@ impl WorldRayScene {
         if let Some(groups) = &self.space_groups_buffer {
             rays = rays.with(helio_mesh_api::RAY_SPACE_GROUPS, groups.clone());
         }
+        if let (Some(volume_box), true) = (&self.canopy_box, self.canopy.len() > 0) {
+            rays = rays
+                .with(helio_mesh_api::RAY_PROXY_VERTICES, volume_box.vertices.clone())
+                .with(helio_mesh_api::RAY_PROXY_INDICES, volume_box.indices.clone());
+        }
+        if let (Some(buffer), Some(_)) = (&self.cover_buffer, &self.cover) {
+            rays = rays.with(helio_mesh_api::RAY_CANOPY_COVER, buffer.clone());
+        }
         if let Some(skinned) = self
             .skinned_vertices
             .as_ref()
@@ -723,7 +783,7 @@ impl WorldRayScene {
 
     /// How many meshes the TLAS holds.
     pub fn instance_count(&self) -> usize {
-        self.slots.len()
+        self.slots.len() - self.canopy.len()
     }
 
     /// The journals' changes since last frame, as meshes to re-evaluate
@@ -976,6 +1036,7 @@ impl WorldRayScene {
     /// Take TLAS slot `slot`'s instance out (the last slot's moves in): its
     /// `rows` rows of the table from `first_row`, in space `space`.
     fn leave_slot(&mut self, slot: usize, first_row: u32, rows: usize, space: u32) {
+        self.detach_canopy();
         self.table.remove(slot, first_row, rows, space);
         self.slots.swap_remove(slot);
         self.instances.swap_remove(slot);
@@ -1561,6 +1622,9 @@ impl WorldRayScene {
                 )
             })
             .collect();
+        if !ready.is_empty() {
+            self.detach_canopy();
+        }
         for entity in ready {
             self.awaiting_blas.remove(&entity);
             let Some(Ok(traced)) = self.entries.get_mut(&entity).map(|e| &mut e.state) else {
@@ -1583,6 +1647,193 @@ impl WorldRayScene {
             self.moved_slots.push(slot);
             self.table_dirty = true;
         }
+    }
+
+    /// Takes the volumes off the end of the TLAS's slots (before a mesh joins or leaves them); they come
+    /// back the same frame, in [`Self::sync_canopy`].
+    fn detach_canopy(&mut self) {
+        if self.canopy.detach(
+            &mut self.slots,
+            &mut self.instances,
+            &mut self.masks,
+            &mut self.table,
+            &mut self.moved_slots,
+        ) {
+            self.table_dirty = true;
+            self.canopy_stale = true;
+        }
+    }
+
+    /// The shared unit box volumes are instances of: made on first use, its BLAS built once. `false`
+    /// when its BLAS could not be built (volumes are then left out).
+    fn ensure_volume_box(&mut self, encoder: &mut wgpu::CommandEncoder) -> bool {
+        if let Some(volume_box) = &self.canopy_box {
+            return volume_box.built;
+        }
+        let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::BLAS_INPUT | wgpu::BufferUsages::COPY_DST;
+        let buffer = |label: &str, bytes: &[u8]| {
+            let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: bytes.len() as u64,
+                usage,
+                mapped_at_creation: false,
+            });
+            self.queue.write_buffer(&buffer, 0, bytes);
+            buffer
+        };
+        let vertices = buffer("World RT volume box vertices", bytemuck::cast_slice(&BOX_VERTICES));
+        let indices = buffer("World RT volume box indices", bytemuck::cast_slice(&BOX_INDICES));
+        let id = self.next_id;
+        self.next_id += 1;
+        let built = match self.blas.build(
+            id,
+            encoder,
+            vec![BlasSegment {
+                geometry: BlasGeometry {
+                    positions_revision: 0,
+                    topology_revision: 0,
+                    vertices: &vertices,
+                    first_vertex: 0,
+                    vertex_count: BOX_VERTICES.len() as u32,
+                    vertex_stride: helio_mesh_api::RAY_PROXY_VERTEX_BYTES,
+                    indices: Some(&indices),
+                    first_index: 0,
+                    index_count: BOX_INDICES.len() as u32,
+                },
+                opaque: false,
+            }],
+            helio_core::Movability::Static,
+        ) {
+            Ok(_) => true,
+            Err(error) => {
+                tracing::warn!("Meshes: the volumes' box BLAS could not be built ({error}); volumes are not traced");
+                false
+            }
+        };
+        self.canopy_box = Some(VolumeBox { id, vertices, indices, built });
+        built
+    }
+
+    /// Brings the volumes at the end of the TLAS's slots up to date (`crate::canopy_scene`): gathered from
+    /// the world's [`CanopyVolumes`] when the eye moved a twentieth of the culling radius or a source,
+    /// the origin or the density setting changed, put back after a mesh moved them. Reads the few
+    /// owners' components a frame, and the volumes of the cells in range when they are gathered.
+    fn sync_canopy(&mut self, world: &World, encoder: &mut wgpu::CommandEncoder) {
+        let scale = self.settings.volume_density_scale;
+        if scale <= 0.0 {
+            self.detach_canopy();
+            self.canopy_volumes.clear();
+            self.canopy_gathered = None;
+            self.canopy_stale = false;
+            return;
+        }
+        let (mut sources, mut revisions) = (0usize, 0u64);
+        for (_, owner) in world.query::<&CanopyVolumes>() {
+            sources += 1;
+            revisions = revisions.wrapping_mul(31).wrapping_add(owner.0.revision());
+        }
+        let now = CanopyGathered { eye: self.eye, origin: self.origin, scale, sources, revisions };
+        let far = (self.settings.culling_radius * CULLING_RETEST).max(1.0);
+        let regather = self.canopy_gathered.is_none_or(|was| {
+            was.eye.distance(now.eye) > far
+                || (was.origin, was.scale, was.sources, was.revisions)
+                    != (now.origin, now.scale, now.sources, now.revisions)
+        });
+        if regather {
+            self.canopy_gathered = Some(now);
+            let (eye, radius) = ([self.eye.x, self.eye.y, self.eye.z], self.settings.culling_radius as f32);
+            let mut volumes = std::mem::take(&mut self.canopy_volumes);
+            volumes.clear();
+            for (_, owner) in world.query::<&CanopyVolumes>() {
+                owner.0.volumes_near(eye, radius, &mut volumes);
+            }
+            if volumes.len() > MAX_VOLUMES {
+                let eye = self.eye;
+                let distance = |v: &CanopyVolume| (DVec3::from_array(v.center) - eye).length_squared();
+                volumes.select_nth_unstable_by(MAX_VOLUMES, |a, b| distance(a).total_cmp(&distance(b)));
+                volumes.truncate(MAX_VOLUMES);
+            }
+            self.canopy_volumes = volumes;
+        }
+        if !regather && !self.canopy_stale {
+            return;
+        }
+        let wanted = TailKey { volumes: std::mem::take(&mut self.canopy_volumes), origin: self.origin, scale };
+        if self.canopy.is(&wanted) {
+            self.canopy_volumes = wanted.volumes;
+            self.canopy_stale = false;
+            return;
+        }
+        self.detach_canopy();
+        self.canopy_stale = false;
+        if wanted.volumes.is_empty() || !self.ensure_volume_box(encoder) {
+            self.canopy_volumes = wanted.volumes;
+            return;
+        }
+        let geometry = self.canopy_box.as_ref().expect("made above").id;
+        self.canopy_volumes = wanted.volumes.clone();
+        self.canopy.attach(
+            wanted,
+            geometry,
+            VOLUME_MASK,
+            &mut self.slots,
+            &mut self.instances,
+            &mut self.masks,
+            &mut self.table,
+            &mut self.moved_slots,
+        );
+        self.table_dirty = true;
+    }
+
+    /// Keeps the canopy cover grid (`crate::canopy_cover`) up to date: rebuilt from the sources' volumes
+    /// within `canopy_cover_radius` when the eye moved a sixteenth of it or a source changed, uploaded when
+    /// rebuilt or when the frame's origin or the sky occlusion scale (`canopy_sky_occlusion`) changed.
+    /// Nothing is built with the radius 0.
+    fn sync_cover(&mut self, world: &World) {
+        let radius = self.settings.canopy_cover_radius;
+        if radius <= 0.0 {
+            self.cover = None;
+            self.cover_built = None;
+            return;
+        }
+        let (mut sources, mut revisions) = (0usize, 0u64);
+        for (_, owner) in world.query::<&CanopyVolumes>() {
+            sources += 1;
+            revisions = revisions.wrapping_mul(31).wrapping_add(owner.0.revision());
+        }
+        let stale = self.cover_built.is_none_or(|(eye, rev, count, r)| {
+            eye.distance(self.eye) > f64::from(radius) / 16.0 || (rev, count, r) != (revisions, sources, radius)
+        });
+        if stale {
+            let mut volumes = Vec::new();
+            let eye = [self.eye.x, self.eye.y, self.eye.z];
+            for (_, owner) in world.query::<&CanopyVolumes>() {
+                owner.0.fine_volumes_near(eye, radius * std::f32::consts::SQRT_2, &mut volumes);
+            }
+            let grid = crate::canopy_cover::CoverGrid::build(self.eye, radius, &volumes);
+            self.cover = (!grid.is_empty()).then_some(grid);
+            self.cover_built = Some((self.eye, revisions, sources, radius));
+            self.cover_uploaded = None;
+        }
+        let Some(grid) = &self.cover else {
+            return;
+        };
+        let sky = self.settings.canopy_sky_occlusion;
+        if self.cover_uploaded == Some((self.origin, sky)) {
+            return;
+        }
+        let words = grid.words(self.origin, sky);
+        let bytes: &[u8] = bytemuck::cast_slice(&words);
+        if self.cover_buffer.as_ref().is_none_or(|b| b.size() < bytes.len() as u64) {
+            self.cover_buffer = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("World RT canopy cover"),
+                size: bytes.len() as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }
+        self.queue.write_buffer(self.cover_buffer.as_ref().expect("made above"), 0, bytes);
+        self.cover_uploaded = Some((self.origin, sky));
     }
 
     /// Whether glass stops the sun like a solid (`TransparencySettings::opaque_shadows`).
@@ -1890,7 +2141,7 @@ impl WorldRayScene {
             emitting_sections,
             emitting_triangles,
             meshes: self.entries.len(),
-            traced: self.slots.len(),
+            traced: self.slots.len() - self.canopy.len(),
             rows: self.table.live(),
             blases: self.blases.len(),
             // Skinned BLASes of culled instances stay queued.

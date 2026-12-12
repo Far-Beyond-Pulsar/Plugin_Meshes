@@ -345,7 +345,8 @@ impl VirtualGeometryHost {
             VgInstanceKeys::standard(),
         ));
         let control = derivation.control();
-        control.set_enabled(self.runtime.settings().mode != helio_vg_format::VgMode::Off);
+        let settings = self.runtime.settings();
+        control.set_enabled(settings.mode != helio_vg_format::VgMode::Off && settings.meshes);
         self.control = Some(control);
         derivation
     }
@@ -365,7 +366,9 @@ impl VirtualGeometryHost {
         fallback_error: f32,
     ) {
         self.runtime.set_settings(settings);
-        let on = settings.mode != helio_vg_format::VgMode::Off;
+        // Ordinary meshes take part only when the settings say so (not while the machinery runs
+        // for Clade alone).
+        let on = settings.mode != helio_vg_format::VgMode::Off && settings.meshes;
         if let Some(control) = &self.control {
             control.set_enabled(on);
         }

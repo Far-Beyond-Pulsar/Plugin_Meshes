@@ -9,7 +9,7 @@
 //! projections (the engine's `meshes_component::ray_scene` and the standalone
 //! hosts' `helio_mesh_host::ray_tracing`) already link this crate.
 
-use helio_settings::{integer, live, number, Group, Resolved};
+use helio_settings::{choice, integer, live, number, pick, Applies, Group, Kind, Resolved, Setting, Value};
 
 /// The meshes' ray-traced scene's host settings: a host lists it with its
 /// other settings groups.
@@ -58,10 +58,129 @@ pub static RAY_TRACING: Group = Group {
             256,
             "Changed meshes the ray-traced scene takes in a frame; the rest follow in later frames",
         )),
+        live(number(
+            "volume_density_scale",
+            "Traced Volume Density",
+            "Ray Tracing",
+            (0.0, 2.0, 0.05),
+            1.0,
+            "Times the density of the coarse volumes (a forest's canopy, one box a cell) the ray-traced scene holds within the culling radius: they block and tint rays; 0 leaves them out, higher darkens the ground under them more",
+        )),
+        live(number(
+            "canopy_cover_radius",
+            "Canopy Cover Radius (m)",
+            "Ray Tracing",
+            (0.0, 16_000.0, 250.0),
+            4000.0,
+            "Metres from the eye the coarse volumes are splatted top-down into the canopy cover grid the far sun reads (shadows: far sun from canopy cover); 0 builds no grid",
+        )),
+        live(number(
+            "canopy_sky_occlusion",
+            "Canopy Sky Occlusion",
+            "Ray Tracing",
+            (0.0, 2.0, 0.05),
+            1.0,
+            "Times the crowns of the canopy cover grid that hide the sky from what lies under a forest (the ground, trunks, low plants): its sky light is the share of the sky seen through the crowns. Applied where no global illumination lights the frame (GI resolves the canopy itself); 0 turns it off",
+        )),
+        Setting {
+            key: "canopy_leaf_reflectance",
+            label: "Canopy Leaf Reflectance",
+            description: "Linear share of the light a leaf of the canopy reflects, per channel: with the transmittance and the crown leaf area it gives how much sunlight and skylight the crowns pass on to what lies under them (their lit undersides). Defaults to a green broadleaf leaf's measured spectrum",
+            page: "Ray Tracing",
+            kind: Kind::Color,
+            default: Value::Color(LEAF_REFLECTANCE),
+            applies: Applies::Rebuild,
+        },
+        Setting {
+            key: "canopy_leaf_transmittance",
+            label: "Canopy Leaf Transmittance",
+            description: "Linear share of the light a leaf of the canopy lets through, per channel (see Canopy Leaf Reflectance). Defaults to a green broadleaf leaf's measured spectrum",
+            page: "Ray Tracing",
+            kind: Kind::Color,
+            default: Value::Color(LEAF_TRANSMITTANCE),
+            applies: Applies::Rebuild,
+        },
+        number(
+            "canopy_crown_leaf_area",
+            "Canopy Crown Leaf Area",
+            "Ray Tracing",
+            (0.0, 20.0, 0.5),
+            4.0,
+            "Leaf area a vertical line through one crown crosses, per area (the crown's own leaf area index): deeper crowns pass on less light and greener. 0: crowns pass all of it",
+        ),
+        pick(
+            "canopy_return_model",
+            "Canopy Return Model",
+            "Ray Tracing",
+            &[
+                choice("canopy", "Canopy two-stream"),
+                choice("crown", "Per crown"),
+            ],
+            "canopy",
+            "How the light the crowns send down to what lies under a forest is found. Canopy two-stream: crowns are porous (their leaf area sets how much of the sky they hide; 0 hides none) and send down what the whole canopy's leaves scatter. Per crown: crowns hide the sky whole and each passes on a share of the light on its top",
+        ),
     ],
 };
 
-/// [`RAY_TRACING`] as the projections read it.
+/// How the crowns' returned light is found (`ray_tracing.canopy_return_model`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CanopyReturn {
+    /// Porous crowns; the whole canopy's scattered light (canopy two-stream).
+    Canopy,
+    /// Opaque crowns, each passing on [`crown_transmittance`] of the light on its top.
+    Crown,
+}
+
+/// A green broadleaf leaf's reflectance in the red, green and blue bands
+/// (about 650, 550 and 450 nm; measured leaf spectra, e.g. the LOPEX
+/// database's broadleaf averages), linear RGB.
+const LEAF_REFLECTANCE: [f32; 4] = [0.06, 0.12, 0.05, 1.0];
+/// The same leaf's transmittance (linear RGB).
+const LEAF_TRANSMITTANCE: [f32; 4] = [0.03, 0.09, 0.01, 1.0];
+
+/// What one crown of `leaf_area` (its leaf area index along a vertical
+/// line) passes on of the light that reaches its top, per channel, from its
+/// leaves' `reflectance` and `transmittance`: the diffuse transmittance of a
+/// layer of randomly oriented leaves (the Kubelka-Munk two-stream solution,
+/// as canopy radiative transfer uses it: Goudriaan 1977, Sellers 1985),
+/// uncollided and scattered light together.
+///
+/// Per unit leaf area a diffuse stream meets leaves at rate 1 (a random
+/// leaf's projection 1/2, times the diffuse path's 2). Of what it meets, a
+/// leaf absorbs `1 - r - t` and sends back `(5 r + t) / 6`: a leaf facing
+/// the light at the area-weighted mean slope of random leaves (cosine 2/3)
+/// sends a sixth of what it reflects and five sixths of what it transmits
+/// on downward. With absorption `k`, back-scatter `s`, `a = 1 + k / s`,
+/// `b = sqrt(a^2 - 1)`, the layer passes `b / (a sinh(b s L) + b cosh(b s L))`.
+pub fn crown_transmittance(reflectance: [f32; 3], transmittance: [f32; 3], leaf_area: f32) -> [f32; 3] {
+    let leaf_area = f64::from(leaf_area.max(0.0));
+    std::array::from_fn(|c| {
+        let (mut r, mut t) = (f64::from(reflectance[c].max(0.0)), f64::from(transmittance[c].max(0.0)));
+        // A leaf returns at most what reaches it.
+        let scale = (r + t).max(1.0);
+        (r, t) = (r / scale, t / scale);
+        let k = 1.0 - r - t;
+        let s = (5.0 * r + t) / 6.0;
+        let passed = if s <= 1e-9 {
+            (-k * leaf_area).exp()
+        } else if k <= 1e-9 {
+            1.0 / (1.0 + s * leaf_area)
+        } else {
+            let a = 1.0 + k / s;
+            let b = (a * a - 1.0).sqrt();
+            let x = (b * s * leaf_area).min(700.0);
+            b / (a * x.sinh() + b * x.cosh())
+        };
+        passed as f32
+    })
+}
+
+/// A colour setting's channels as a share in 0..=1.
+fn rgb(color: [f32; 4]) -> [f32; 3] {
+    [0, 1, 2].map(|c| if color[c].is_finite() { color[c].clamp(0.0, 1.0) } else { 0.0 })
+}
+
+/// [`RAY_TRACING`] as the projections and the canopy's sky occlusion read it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RayTracingSettings {
     /// Metres from the eye inside which every instance is traced.
@@ -76,6 +195,22 @@ pub struct RayTracingSettings {
     pub build_triangles: u64,
     /// Meshes (re-)evaluated a frame.
     pub mesh_updates: usize,
+    /// Times the density of the coarse volumes plugins offer for what they draw without an entity a
+    /// plant (`helio_mesh_api::CanopyVolumes`: a forest's canopy); 0 leaves them out of the traced scene.
+    /// They are traced within `culling_radius`.
+    pub volume_density_scale: f32,
+    /// Half-size of the canopy cover grid about the eye, metres (0: none).
+    pub canopy_cover_radius: f32,
+    /// Times the crowns the grid holds for the canopy's sky occlusion (0: none).
+    pub canopy_sky_occlusion: f32,
+    /// A canopy leaf's reflectance, linear RGB ([`crown_transmittance`]).
+    pub canopy_leaf_reflectance: [f32; 3],
+    /// A canopy leaf's transmittance, linear RGB.
+    pub canopy_leaf_transmittance: [f32; 3],
+    /// A crown's leaf area index along a vertical line.
+    pub canopy_crown_leaf_area: f32,
+    /// How the crowns' returned light is found.
+    pub canopy_return: CanopyReturn,
 }
 
 impl Default for RayTracingSettings {
@@ -96,7 +231,39 @@ impl RayTracingSettings {
             skinned_refit_triangles: settings.number("skinned_refit_triangles").max(1.0) as u64,
             build_triangles: settings.number("build_triangles").max(1.0) as u64,
             mesh_updates: settings.number("mesh_updates").max(1.0) as usize,
+            volume_density_scale: settings.number("volume_density_scale").clamp(0.0, 2.0) as f32,
+            canopy_cover_radius: settings.number("canopy_cover_radius").clamp(0.0, 16_000.0) as f32,
+            canopy_sky_occlusion: settings.number("canopy_sky_occlusion").clamp(0.0, 2.0) as f32,
+            canopy_leaf_reflectance: rgb(settings.color("canopy_leaf_reflectance")),
+            canopy_leaf_transmittance: rgb(settings.color("canopy_leaf_transmittance")),
+            canopy_crown_leaf_area: settings.number("canopy_crown_leaf_area").clamp(0.0, 20.0) as f32,
+            canopy_return: match settings.text("canopy_return_model") {
+                "crown" => CanopyReturn::Crown,
+                _ => CanopyReturn::Canopy,
+            },
         }
+    }
+
+    /// The share of a ray one crown intercepts crossing it: `1 - exp(-L)`, L its leaf area (the
+    /// diffuse interaction rate 1 a unit of leaf area).
+    pub fn canopy_intercept(&self) -> f32 {
+        1.0 - (-self.canopy_crown_leaf_area.max(0.0)).exp()
+    }
+
+    /// The canopy leaves' scattering coefficient r + t, linear RGB (at most 1, as
+    /// [`crown_transmittance`] takes them).
+    pub fn canopy_leaf_scattering(&self) -> [f32; 3] {
+        std::array::from_fn(|c| (self.canopy_leaf_reflectance[c] + self.canopy_leaf_transmittance[c]).min(1.0))
+    }
+
+    /// What one crown passes on of the light reaching its top, linear RGB
+    /// ([`crown_transmittance`] of the leaf settings).
+    pub fn crown_transmittance(&self) -> [f32; 3] {
+        crown_transmittance(
+            self.canopy_leaf_reflectance,
+            self.canopy_leaf_transmittance,
+            self.canopy_crown_leaf_area,
+        )
     }
 
     /// Whether an instance whose bounding sphere has `radius` and its centre
@@ -144,6 +311,35 @@ mod tests {
 }
 
 #[cfg(test)]
+mod crown_tests {
+    use super::*;
+
+    /// No leaves pass everything; black leaves pass the uncollided light
+    /// (`e^-L`, the diffuse stream's unit interaction rate); a non-absorbing
+    /// layer passes `1 / (1 + s L)`; the defaults pass a few per cent, most in
+    /// green, and less through deeper crowns.
+    #[test]
+    fn a_crown_passes_what_its_leaves_scatter_and_its_gaps_let_through() {
+        let leaf = |r: f32, t: f32| ([r; 3], [t; 3]);
+        let (r, t) = leaf(0.1, 0.1);
+        assert_eq!(crown_transmittance(r, t, 0.0), [1.0; 3]);
+        let (r, t) = leaf(0.0, 0.0);
+        assert!((crown_transmittance(r, t, 2.0)[0] - (-2.0f32).exp()).abs() < 1e-6);
+        let (r, t) = leaf(0.6, 0.4);
+        let s = (5.0 * 0.6 + 0.4) / 6.0;
+        assert!((crown_transmittance(r, t, 3.0)[1] - 1.0 / (1.0 + s * 3.0)).abs() < 1e-5);
+
+        let s = RayTracingSettings::default();
+        let crown = s.crown_transmittance();
+        assert!(crown.iter().all(|&c| (0.01..0.05).contains(&c)), "{crown:?}");
+        assert!(crown[1] > crown[0] && crown[1] > crown[2], "green passes most: {crown:?}");
+        let deeper = crown_transmittance(s.canopy_leaf_reflectance, s.canopy_leaf_transmittance, 8.0);
+        assert!(deeper.iter().zip(crown).all(|(d, c)| *d < c));
+        assert!(deeper[1] / deeper[0] > crown[1] / crown[0], "and greener");
+    }
+}
+
+#[cfg(test)]
 mod budget_tests {
     use super::*;
     use helio_settings::Value;
@@ -158,11 +354,19 @@ mod budget_tests {
     #[test]
     fn every_setting_reaches_the_projections() {
         for setting in RAY_TRACING.settings {
-            let Value::Number(default) = setting.default else {
-                panic!("`{}` is a number", setting.key);
+            let changed_value = match &setting.default {
+                Value::Number(default) => Value::Number(default * 2.0),
+                Value::Color(c) => Value::Color([c[0] * 0.5, c[1] * 0.5, c[2] * 0.5, c[3]]),
+                Value::Text(t) => match setting.kind {
+                    Kind::Choice(options) => Value::Text(
+                        options.iter().find(|o| o.value != t.as_ref()).expect("another choice").value.into(),
+                    ),
+                    _ => panic!("`{}` is text", setting.key),
+                },
+                other => panic!("`{}` is {other:?}", setting.key),
             };
             let changed = RAY_TRACING
-                .resolve(|key| (key == setting.key).then_some(Value::Number(default * 2.0)));
+                .resolve(|key| (key == setting.key).then_some(changed_value.clone()));
             assert_ne!(
                 RayTracingSettings::from_settings(&changed),
                 RayTracingSettings::default(),

@@ -72,6 +72,9 @@ pub const RAY_INSTANCES: &str = "meshes.ray_instances";
 /// Instances the ray-tracing culling left out this frame (past the culling
 /// radius and smaller than the culling angle).
 pub const RAY_INSTANCES_CULLED: &str = "meshes.ray_instances_culled";
+/// Coarse volumes (`CanopyVolumes`: a forest's canopy, one box a cell) the traced scene holds as the last
+/// TLAS slots; `meshes.ray_instances` counts the meshes alone.
+pub const RAY_CANOPY_VOLUMES: &str = "meshes.ray_canopy_volumes";
 /// Bytes of the virtual-geometry ray proxies a standalone projection holds
 /// (vertices and indices), and the scene budget they live in.
 pub const VG_RAY_PROXY_BYTES: &str = "meshes.vg_ray_proxy_bytes";

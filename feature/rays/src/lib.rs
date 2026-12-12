@@ -50,13 +50,14 @@
 //! groups made when their inputs change, one 16-byte uniform written a
 //! frame.
 
+pub mod canopy_sky;
 pub mod feature;
 pub mod ground;
 mod settings;
 pub mod surfaces;
 pub use feature::MeshRays;
 pub use ground::{GroundBindings, MeshGround, MeshGroundPass};
-pub use settings::{RayTracingSettings, RAY_TRACING};
+pub use settings::{CanopyReturn, RayTracingSettings, RAY_TRACING};
 pub use surfaces::{HitPrograms, MeshHitSurfacePass, MeshHitSurfaces};
 
 use std::sync::Arc;
@@ -106,10 +107,7 @@ const FRAME_BYTES: u64 = std::mem::size_of::<GpuFrame>() as u64;
 /// Whether `device` can trace rays against meshes (hardware ray queries and
 /// a TLAS).
 pub fn mesh_rays_supported(device: &wgpu::Device) -> bool {
-    device
-        .features()
-        .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
-        && device.limits().max_tlas_instance_count > 0
+    helio_mesh_api::ray_queries_supported(device)
 }
 
 /// The meshes' tracer, as [`MeshRays`] registers it. A host without

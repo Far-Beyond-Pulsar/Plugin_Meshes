@@ -49,8 +49,41 @@ const INSTANCE_FLAG_SKINNED: u32 = 32u;
 const INSTANCE_FLAG_VIRTUAL_GEOMETRY: u32 = 64u;
 const INSTANCE_FLAG_IMPOSTOR_READY: u32 = 128u;
 const INSTANCE_FLAG_IMPOSTOR: u32 = 65536u;
+const INSTANCE_FLAG_TINT_SEED: u32 = 131072u;
+const INSTANCE_FLAG_GROUND_CONFORM: u32 = 262144u;
 // `helio_mesh_api::INSTANCE_COORDINATE_SPACE_SHIFT`.
 const INSTANCE_COORDINATE_SPACE_SHIFT: u32 = 8u;
+
+// The previous transform of a row (`INSTANCE_FLAG_GROUND_CONFORM`: its transform; the field holds the ground).
+fn instance_prev_model(inst: GpuInstanceData) -> mat4x4<f32> {
+    if (inst.flags & INSTANCE_FLAG_GROUND_CONFORM) != 0u {
+        return inst.transform;
+    }
+    return inst.prev_model;
+}
+
+// How far a vertex at frame-space `p` of a ground-conforming row (`INSTANCE_FLAG_GROUND_CONFORM`) is lifted to
+// follow the ground (metres, along +y; 0 for any other row): the ground's 3 x 3 heights about the root (in
+// `prev_model`), bilinear across the bounding radius, fading out from the root to a metre (or the plant's height).
+fn mesh_ground_conform(inst: GpuInstanceData, p: vec3<f32>) -> f32 {
+    if (inst.flags & INSTANCE_FLAG_GROUND_CONFORM) == 0u {
+        return 0.0;
+    }
+    let root = inst.transform[3].xyz;
+    let reach = max(inst.bounds.w, 1e-3);
+    let fall = clamp(2.0 * (inst.bounds.y - root.y), 0.05, 1.0);
+    let g = clamp((p.xz - root.xz) / reach, vec2<f32>(-1.0), vec2<f32>(1.0)) + vec2<f32>(1.0);
+    let c = min(vec2<u32>(g), vec2<u32>(1u));
+    let f = g - vec2<f32>(c);
+    let m = inst.prev_model;
+    var h: array<f32, 9>;
+    h[0] = m[0].x; h[1] = m[0].y; h[2] = m[0].z; h[3] = m[0].w; h[4] = m[1].x;
+    h[5] = m[1].y; h[6] = m[1].z; h[7] = m[1].w; h[8] = m[2].x;
+    let i = c.y * 3u + c.x;
+    let top = mix(h[i], h[i + 1u], f.x);
+    let bottom = mix(h[i + 3u], h[i + 4u], f.x);
+    return mix(top, bottom, f.y) * clamp(1.0 - (p.y - root.y) / fall, 0.0, 1.0);
+}
 
 // The coordinate space an instance lives in (`helio_mesh_api::coordinate_space`):
 // its row in the frame's `coordinate_spaces`, 0 the frame's own.
