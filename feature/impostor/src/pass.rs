@@ -13,7 +13,7 @@ use crate::{frame_upload_budget, AtlasGpu, AtlasKey, ImpostorAtlas, ImpostorRunt
 /// Resource the cull writes and the drawer reads.
 pub(crate) const DRAWS: &str = "impostor_draws";
 /// Bytes of a slot's indirect draw (`wgpu::util::DrawIndirectArgs`).
-pub(crate) const ARGS_BYTES: u64 = 16;
+pub(crate) const ARGS_BYTES: u64 = helio_mesh_api::IMPOSTOR_ARGS_BYTES;
 /// A proxy box's twelve triangles (`PROXY_VERTICES` of `impostor_cull.wgsl`).
 pub(crate) const PROXY_VERTICES: u32 = 36;
 const MIN_VISIBLE: u32 = 256;
@@ -150,6 +150,7 @@ impl Draws {
             .last_prepare
             .replace(now)
             .map_or(0.0, |before| now.duration_since(before).as_secs_f32());
+        crate::release_idle_atlases();
         if self.uploading == 0 {
             return;
         }
@@ -295,7 +296,8 @@ fn bind(
     })
 }
 
-const SNIPPETS: [helio_core::shader::ShaderSnippet; 6] = [
+const SNIPPETS: [helio_core::shader::ShaderSnippet; 7] = [
+    helio_mesh_api::IMPOSTOR_MEAN_SNIPPET,
     helio_mesh_api::DRAW_ROWS_SNIPPET,
     helio_mesh_api::REPRESENTATION_ROWS_SNIPPET,
     helio_mesh_api::REPRESENTATION_SNIPPET,
@@ -566,6 +568,9 @@ pub struct ImpostorGBufferPass {
     shared: SharedDraws,
     layout: wgpu::BindGroupLayout,
     pipeline: DeferredRender,
+    /// The same draw with the far rectangle's vertex entry (`vs_far`), without culling: the bands past
+    /// an offer's `near_bands`.
+    far_pipeline: DeferredRender,
     globals: wgpu::Buffer,
     draw_slots: helio_mesh_api::DrawSlots,
     view: helio_core::view::ViewDescription,
@@ -577,6 +582,8 @@ pub struct ImpostorGBufferPass {
     /// The program that counts and paints the drawer's views, made when first
     /// asked for.
     debug: Lazy<DrawDebugKit>,
+    /// Instances other plugins offer, drawn after the batch's.
+    sources: helio_mesh_api::ImpostorSources,
 }
 
 impl ImpostorGBufferPass {
@@ -629,20 +636,20 @@ impl ImpostorGBufferPass {
         constants.extend(march.constants());
         constants.push(("IMPOSTOR_CONSERVATIVE_DEPTH", f64::from(u8::from(conservative))));
         let targets = helio_frame_api::gbuffer::color_targets();
-        let pipeline = helio_core::shader::create_render_pipeline_deferred(
+        let make = |entry: &str, cull_mode: Option<wgpu::Face>| helio_core::shader::create_render_pipeline_deferred(
             device,
             wgpu::RenderPipelineDescriptor {
                 label: Some("Impostor GBuffer"),
                 layout: Some(&pipeline_layout),
                 vertex: wgpu::VertexState {
                     module: &module,
-                    entry_point: Some("vs_main"),
+                    entry_point: Some(entry),
                     compilation_options: Default::default(),
                     buffers: &[Some(helio_mesh_api::DRAW_SLOT_LAYOUT)],
                 },
                 primitive: wgpu::PrimitiveState {
                     front_face: view.front_face(),
-                    cull_mode: Some(wgpu::Face::Back),
+                    cull_mode,
                     ..Default::default()
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
@@ -666,11 +673,14 @@ impl ImpostorGBufferPass {
                 cache: None,
             },
         );
+        let pipeline = make("vs_main", Some(wgpu::Face::Back));
+        let far_pipeline = make("vs_far", None);
         Self {
             runtime,
             shared,
             layout,
             pipeline,
+            far_pipeline,
             globals: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("Impostor Globals"),
                 size: std::mem::size_of::<Globals>() as u64,
@@ -684,7 +694,14 @@ impl ImpostorGBufferPass {
             stats: stats.clone(),
             mode: 0,
             debug: Lazy::new(),
+            sources: Default::default(),
         }
+    }
+
+    /// Draws the instances offered through `sources` after the object batch's.
+    pub fn with_sources(mut self, sources: helio_mesh_api::ImpostorSources) -> Self {
+        self.sources = sources;
+        self
     }
 
     /// Whether the frame draws with the debug program: a view it paints is
@@ -869,9 +886,29 @@ impl RenderPass for ImpostorGBufferPass {
             None => (&self.layout, &*self.pipeline),
         };
         let group = bind(ctx.device, "Impostor GBuffer", layout, &buffers);
-        let slots = self
-            .draw_slots
-            .buffer(ctx.device, (visible.size() / 4) as u32);
+        // What other plugins offer: their instances and lists in place of the
+        // batch's, the same bindings otherwise.
+        let offered: Vec<helio_mesh_api::ImpostorSourceBuffers> = self
+            .sources
+            .sources()
+            .iter()
+            .filter_map(|source| source.buffers())
+            .filter(|offer| offer.slots > 0)
+            .collect();
+        let offered_groups: Vec<wgpu::BindGroup> = offered
+            .iter()
+            .map(|offer| {
+                let mut buffers = buffers.clone();
+                buffers[2] = &offer.instances;
+                buffers[3] = &offer.visible;
+                bind(ctx.device, "Impostor GBuffer Source", layout, &buffers)
+            })
+            .collect();
+        let rows = offered
+            .iter()
+            .map(|offer| (offer.visible.size() / 4) as u32)
+            .fold((visible.size() / 4) as u32, u32::max);
+        let slots = self.draw_slots.buffer(ctx.device, rows);
         let Some(mut pass) = ctx.render_cmds() else {
             return Ok(());
         };
@@ -882,6 +919,27 @@ impl RenderPass for ImpostorGBufferPass {
             if let Some(atlas) = draws.atlas(slot) {
                 pass.set_bind_group(1, atlas.bind_group(), &[]);
                 pass.draw_indirect(args, u64::from(slot) * ARGS_BYTES);
+            }
+        }
+        for (offer, group) in offered.iter().zip(&offered_groups) {
+            pass.set_bind_group(0, group, &[]);
+            // Nearest band first: what it covers rejects the proxies behind it before their
+            // atlas is marched. A slot's atlas is bound again for each band.
+            for band in 0..offer.bands.clamp(1, helio_mesh_api::IMPOSTOR_MAX_BANDS) {
+                // The far bands draw their rectangles, in the debug program too.
+                let far = band >= offer.near_bands;
+                pass.set_pipeline(match (far, kit) {
+                    (true, Some(kit)) => &kit.far_pipeline,
+                    (true, None) => &*self.far_pipeline,
+                    (false, _) => pipeline,
+                });
+                for slot in 0..offer.slots.min(draws.slots) {
+                    if let Some(atlas) = draws.atlas(slot) {
+                        pass.set_bind_group(1, atlas.bind_group(), &[]);
+                        let draw = u64::from(band) * u64::from(helio_mesh_api::IMPOSTOR_MAX_SLOTS) + u64::from(slot);
+                        pass.draw_indirect(&offer.args, draw * ARGS_BYTES);
+                    }
+                }
             }
         }
         Ok(())

@@ -14,7 +14,10 @@
 mod file;
 mod map;
 
-pub use file::{decode, encode, DecodeError, Identity, FORMAT_VERSION};
+pub use file::{
+    decode, decode_header, encode, encode_header, has_magic, DecodeError, Identity, FORMAT_VERSION,
+    HEAD_BYTES, MAGIC_BLOCKS, MAGIC_RAW,
+};
 pub use map::{frame_basis, frame_dir, oct_decode, oct_encode, pick_frames, ViewMapping};
 
 use glam::Vec3;
@@ -28,8 +31,11 @@ pub const MAP_DEPTH: usize = 1;
 /// Octahedral object-space normal in rg.
 pub const MAP_NORMAL: usize = 2;
 /// r: normal spread (length of the averaged normal), g: roughness,
-/// b: metallic, a: transmission.
+/// b: metallic, a: transmission over [`TRANSMISSION_SCALE`].
 pub const MAP_SURFACE: usize = 3;
+/// What the surface map's alpha is the transmission over: a leaf lets through up to several times its colour
+/// (the materials' largest share), so the stored 0 to 1 spans 0 to this.
+pub const TRANSMISSION_SCALE: f32 = 8.0;
 
 /// The shape of an atlas.
 #[derive(Clone, Copy, Debug, PartialEq)]

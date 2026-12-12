@@ -117,6 +117,7 @@ fn every_view_program_builds_on_the_editors_backends() {
                     refine_steps: 4,
                     mip_bias: -0.75,
                     trilinear: true,
+                    settle_magnified: true,
                 },
                 &stats,
             );

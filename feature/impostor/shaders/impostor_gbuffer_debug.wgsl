@@ -48,6 +48,13 @@ fn vs_debug(@builtin(vertex_index) vertex: u32, @location(15) slot: u32) -> Debu
     return DebugVertexOutput(base.clip, base.local, base.instance, slot);
 }
 
+// The far rectangle with the debug outputs: the drawer's far bands, counted like the near ones.
+@vertex
+fn vs_debug_far(@builtin(vertex_index) vertex: u32, @location(15) slot: u32) -> DebugVertexOutput {
+    let base = impostor_far_vertex(vertex, slot);
+    return DebugVertexOutput(base.clip, base.local, base.instance, slot);
+}
+
 fn impostor_view_colour(base: VertexOutput, order: u32, pixel: ImpostorPixel) -> vec3<f32> {
     let hit = pixel.hit;
     let level = f32(pixel.level);

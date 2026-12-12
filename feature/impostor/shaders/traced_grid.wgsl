@@ -1,26 +1,19 @@
 //!use helio_prelude
-//!use light_list
 //!use mesh_draw_rows
 //!use mesh_representation_rows
 //!use mesh_traced_shadows
 // Builds the grid of the traced sun shadows (`traced_core.wgsl`) on the GPU,
-// from the static casters: picks the sun, and when it, the window round the
+// from the static casters: takes the primary sun, and when it, the window round the
 // eye or the casters changed, lists in every cell of the plane across the sun
 // the instances `mesh_traced_caster` names whose box covers it. Comes after
 // `impostor_views.wgsl` and `impostor_proxy.wgsl`.
 
 const GRID_SIDE: u32 = 512u;
-const GRID_CELL: f32 = 8.0;
 // The window moves by this many cells at a time.
 const GRID_SNAP: f32 = 64.0;
 const GRID_CELLS: u32 = GRID_SIDE * GRID_SIDE;
-// Most cells along a side one caster may cover (a box past
-// `MESH_TRACED_MAX_RADIUS` is not traced).
-const GRID_SPAN: u32 = 32u;
 
-const COUNT_BEST: u32 = 0u;
-const COUNT_ROW: u32 = 1u;
-const COUNT_TREES: u32 = 2u;
+const COUNT_TREES: u32 = MESH_TRACED_COUNT_TREES;
 const COUNT_REFS: u32 = 3u;
 const COUNT_DROPPED: u32 = 4u;
 const COUNT_NOT_READY: u32 = 5u;
@@ -37,17 +30,9 @@ struct GridParams {
     // waiting for an atlas, casters left to the shadow maps, cells used, the
     // longest list, builds.
     stats: array<vec4<u32>, 2>,
-    // x: the first cascade the traced casters leave (`MeshTracedSun::cascades`).
+    // x: the first cascade the traced casters leave (`MeshTracedSun::cascades`); y: a cell's side in metres, f32 bits
+    // (`impostors.traced_cell_metres`: the window is `GRID_SIDE` of them across).
     cascades: vec4<u32>,
-}
-
-struct TracedFrame {
-    toward: vec4<f32>,
-    cascades: vec4<u32>,
-    u: vec4<f32>,
-    v: vec4<f32>,
-    window: vec4<f32>,
-    key: vec4<u32>,
 }
 
 struct GridCell {
@@ -55,18 +40,13 @@ struct GridCell {
     count: atomic<u32>,
 }
 
-struct TracedTree {
-    center: vec3<f32>,
-    radius: f32,
-    instance: u32,
-    slot: u32,
-    lo: u32,
-    hi: u32,
-}
-
 @group(0) @binding(0) var<uniform> params: GridParams;
 @group(0) @binding(1) var<storage, read> cameras: array<Camera, 2>;
-@group(0) @binding(2) var<storage, read> lights: array<GpuLight>;
+// The lights' directional lights (`helio_light_api::DIRECTIONAL_LIGHTS`) as raw vec4s: the primary sun's
+// toward (w 1; 0 without one), then its radiance (w: the penumbra tangent, negative when it casts no shadow).
+// The lights pick the sun once; a reader never scans the light list (whose shadow index says nothing of a
+// ray-traced sun's shadow).
+@group(0) @binding(2) var<storage, read> directional: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read> casters: array<DrawIndexedIndirect>;
 @group(0) @binding(4) var<storage, read> batch_counts: array<u32>;
 @group(0) @binding(5) var<storage, read> instances: array<GpuInstanceData>;
@@ -78,40 +58,17 @@ struct TracedTree {
 @group(0) @binding(11) var<storage, read_write> cells: array<GridCell>;
 @group(0) @binding(12) var<storage, read_write> trees: array<TracedTree>;
 @group(0) @binding(13) var<storage, read_write> refs: array<u32>;
-// Three dispatches: over the cells, over the casters, over the cells.
-@group(0) @binding(14) var<storage, read_write> dispatches: array<u32, 9>;
+// Four dispatches: over the cells (clear), over the instance casters (gather), over the cells (allot), over
+// every caster the list can hold (fill: the sources' too, `helio_mesh_api::TracedCasterSource`).
+@group(0) @binding(14) var<storage, read_write> dispatches: array<u32, MESH_TRACED_DISPATCH_WORDS>;
 @group(0) @binding(15) var<storage, read_write> stats: array<atomic<u32>>;
 
 var<private> impostor: ImpostorDesc;
 
-fn sun_candidate(row: u32) -> bool {
-    if row >= arrayLength(&lights) { return false; }
-    let light = lights[row];
-    return light.light_type == LIGHT_DIRECTIONAL && light.shadow_index != LIGHT_NO_SHADOW
-        && light.color_intensity.w > 0.0 && light_space(light) == 0u;
-}
-
-fn brightness(row: u32) -> u32 {
-    let c = lights[row].color_intensity;
-    return bitcast<u32>(max(c.w * max(c.x, max(c.y, c.z)), 1e-20));
-}
-
-@compute @workgroup_size(1)
-fn begin() {
-    atomicStore(&counts[COUNT_BEST], 0u);
-    atomicStore(&counts[COUNT_ROW], 0xffffffffu);
-}
-
-@compute @workgroup_size(64)
-fn pick_brightest(@builtin(global_invocation_id) id: vec3<u32>) {
-    if sun_candidate(id.x) { atomicMax(&counts[COUNT_BEST], brightness(id.x)); }
-}
-
-@compute @workgroup_size(64)
-fn pick_row(@builtin(global_invocation_id) id: vec3<u32>) {
-    if sun_candidate(id.x) && brightness(id.x) == atomicLoad(&counts[COUNT_BEST]) {
-        atomicMin(&counts[COUNT_ROW], id.x);
-    }
+// Whether there is a primary sun that casts shadows.
+fn sun_present() -> bool {
+    return arrayLength(&directional) >= 2u && directional[0].w > 0.5 && directional[1].w >= 0.0
+        && dot(directional[0].xyz, directional[0].xyz) > 0.0;
 }
 
 fn mix_key(h: u32, v: u32) -> u32 {
@@ -128,29 +85,29 @@ fn decide() {
     for (var i = 0u; i < 8u; i++) {
         atomicAdd(&stats[params.stats[i / 4u][i % 4u]], atomicLoad(&counts[counted[i]]));
     }
-    for (var i = 0u; i < 9u; i++) { dispatches[i] = 0u; }
-    let row = atomicLoad(&counts[COUNT_ROW]);
+    for (var i = 0u; i < MESH_TRACED_DISPATCH_WORDS; i++) { dispatches[i] = 0u; }
     let live = min(batch_counts[1], params.revision.z);
-    if row >= arrayLength(&lights) || params.revision.y == 0u {
+    if !sun_present() || params.revision.y == 0u {
         traced_frame.toward = vec4<f32>(0.0);
         traced_frame.cascades = vec4<u32>(0u);
         traced_frame.key = vec4<u32>(0u);
         return;
     }
-    traced_frame.cascades = params.cascades;
-    let toward = -normalize(lights[row].direction_outer.xyz);
+    traced_frame.cascades = vec4<u32>(params.cascades.x, 0u, 0u, 0u);
+    let cell = bitcast<f32>(params.cascades.y);
+    let toward = normalize(directional[0].xyz);
     let helper = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(toward.y) < 0.99);
     let u = normalize(cross(helper, toward));
     let v = cross(toward, u);
     let eye = cameras[0].position_near.xyz;
-    let step = GRID_SNAP * GRID_CELL;
+    let step = GRID_SNAP * cell;
     let centre = round(vec2<f32>(dot(eye, u), dot(eye, v)) / step) * step;
-    let lower = centre - vec2<f32>(0.5 * f32(GRID_SIDE) * GRID_CELL);
+    let lower = centre - vec2<f32>(0.5 * f32(GRID_SIDE) * cell);
     let bits = bitcast<vec3<u32>>(toward);
     let window = bitcast<vec2<u32>>(lower);
     let key = vec4<u32>(
         mix_key(mix_key(bits.x, bits.y), bits.z),
-        mix_key(window.x, window.y),
+        mix_key(mix_key(window.x, window.y), params.cascades.y),
         mix_key(mix_key(params.revision.x, params.revision.y), live),
         1u,
     );
@@ -158,7 +115,7 @@ fn decide() {
         return;
     }
     traced_frame.toward = vec4<f32>(toward, 1.0);
-    traced_frame.u = vec4<f32>(u, GRID_CELL);
+    traced_frame.u = vec4<f32>(u, cell);
     traced_frame.v = vec4<f32>(v, 0.0);
     traced_frame.window = vec4<f32>(lower, f32(GRID_SIDE), f32(arrayLength(&refs)));
     traced_frame.key = key;
@@ -170,7 +127,8 @@ fn decide() {
     dispatches[0] = over_cells;
     dispatches[3] = (live + 63u) / 64u;
     dispatches[6] = over_cells;
-    for (var i = 0u; i < 3u; i++) {
+    dispatches[9] = (arrayLength(&trees) + 63u) / 64u;
+    for (var i = 0u; i < 4u; i++) {
         dispatches[3u * i + 1u] = 1u;
         dispatches[3u * i + 2u] = 1u;
     }
@@ -225,14 +183,13 @@ fn gather(@builtin(global_invocation_id) id: vec3<u32>) {
         to = max(to, at);
         reach = max(reach, distance(corner, center));
     }
-    let lo = floor((lowest - traced_frame.window.xy) / GRID_CELL);
-    let hi = floor((to - traced_frame.window.xy) / GRID_CELL);
-    if any(hi < vec2<f32>(0.0)) || any(lo >= vec2<f32>(f32(GRID_SIDE))) { return; }
-    let first = vec2<u32>(max(lo, vec2<f32>(0.0)));
-    let last = min(vec2<u32>(min(hi, vec2<f32>(f32(GRID_SIDE - 1u)))), first + vec2<u32>(GRID_SPAN - 1u));
+    let covered = mesh_traced_cells(traced_frame, lowest, to);
+    let first = cell_at(covered.x);
+    let last = cell_at(covered.y);
+    if any(last < first) { return; }
     let tree = atomicAdd(&counts[COUNT_TREES], 1u);
     if tree >= arrayLength(&trees) { return; }
-    trees[tree] = TracedTree(center, reach * 1.0001 + 0.001, index, slot, first.x | (first.y << 16u), last.x | (last.y << 16u));
+    trees[tree] = TracedTree(center, reach * 1.0001 + 0.001, index, slot, covered.x, covered.y, vec3<f32>(0.0), 0.0, vec4<u32>(0u));
     for (var y = first.y; y <= last.y; y++) {
         for (var x = first.x; x <= last.x; x++) {
             atomicAdd(&cells[y * GRID_SIDE + x].count, 1u);
@@ -250,7 +207,7 @@ fn allot(@builtin(global_invocation_id) id: vec3<u32>) {
     atomicMax(&counts[COUNT_LONGEST], count);
 }
 
-// Dispatched as `gather` was: thread i fills tree i.
+// Over every caster the list can hold: thread i fills tree i.
 @compute @workgroup_size(64)
 fn fill(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x >= min(atomicLoad(&counts[COUNT_TREES]), arrayLength(&trees)) { return; }

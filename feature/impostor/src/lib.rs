@@ -35,11 +35,16 @@ use std::sync::{Arc, Mutex, Weak};
 
 use helio_impostor_format::{FrameBounds, Impostor, ImpostorDesc, ViewMapping, MAPS};
 
-/// What every march of an atlas shares (`impostor_views.wgsl`).
-pub const VIEWS_WGSL: &str = include_str!("../shaders/impostor_views.wgsl");
+/// What every march of an atlas shares (`impostor_views.wgsl`), behind the atlas's view mapping, which the
+/// meshes api owns (`helio_mesh_api::IMPOSTOR_VIEW_MAPPING_SNIPPET` is the same file).
+pub const VIEWS_WGSL: &str = concat!(
+    include_str!("../../../api/src/shaders/impostor_view_mapping.wgsl"),
+    include_str!("../shaders/impostor_views.wgsl")
+);
 
 /// `impostor_trace` and its bindings (bind group 1, [`ImpostorAtlas::layout`]).
 pub const MARCH_WGSL: &str = concat!(
+    include_str!("../../../api/src/shaders/impostor_view_mapping.wgsl"),
     include_str!("../shaders/impostor_views.wgsl"),
     include_str!("../shaders/impostor_march.wgsl")
 );
@@ -275,6 +280,70 @@ pub struct AtlasGpu {
 
 type Shared = Vec<(AtlasKey, Weak<AtlasGpu>)>;
 
+/// How long an atlas's textures are kept after the last renderer let go of
+/// them. A renderer rebuilt for a graph setting makes its host part afresh
+/// and wants the same atlases again within seconds; without this the
+/// textures are freed and every atlas is read, compressed and uploaded
+/// again (1.7 GB of uploads for 42 atlases, and driver memory that did not
+/// come back). After it the textures go: an atlas nobody wants is not kept.
+pub const RETAIN_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The most one `write_texture` carries. A call makes a staging buffer of
+/// its size; a slow frame's budget is hundreds of MiB, which made staging
+/// buffers of that size.
+pub const MAX_WRITE_BYTES: u64 = 32 << 20;
+
+/// The size of the next slice of an upload with `remaining` bytes of
+/// budget left in the frame.
+fn slice_limit(remaining: u64) -> u64 {
+    remaining.min(MAX_WRITE_BYTES)
+}
+
+/// An atlas's textures held past their renderers (see [`RETAIN_IDLE`]).
+struct Retained {
+    gpu: Arc<AtlasGpu>,
+    /// Since when nothing but this list holds it.
+    idle_since: Option<std::time::Instant>,
+}
+
+fn retained() -> std::sync::MutexGuard<'static, Vec<Retained>> {
+    static HELD: Mutex<Vec<Retained>> = Mutex::new(Vec::new());
+    HELD.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Lets go of the atlases nobody has used for [`RETAIN_IDLE`]. Cheap (one
+/// short list); the renderers call it as they upload.
+pub fn release_idle_atlases() {
+    release_idle_atlases_at(RETAIN_IDLE, std::time::Instant::now());
+}
+
+#[doc(hidden)]
+pub fn release_idle_atlases_at(idle: std::time::Duration, now: std::time::Instant) {
+    // Dropped after the lock is let go: freeing textures is not quick.
+    let mut gone = Vec::new();
+    {
+        let mut held = retained();
+        let mut index = 0;
+        while index < held.len() {
+            let entry = &mut held[index];
+            if Arc::strong_count(&entry.gpu) > 1 {
+                entry.idle_since = None;
+            } else if entry.idle_since.is_none() {
+                entry.idle_since = Some(now);
+            }
+            let expired = entry
+                .idle_since
+                .is_some_and(|since| now.duration_since(since) >= idle);
+            if expired {
+                gone.push(held.swap_remove(index));
+            } else {
+                index += 1;
+            }
+        }
+    }
+    drop(gone);
+}
+
 /// The atlases that are on some device, by key: one upload a device.
 fn registry() -> std::sync::MutexGuard<'static, Shared> {
     static SHARED: Mutex<Shared> = Mutex::new(Vec::new());
@@ -395,6 +464,10 @@ impl AtlasGpu {
         });
         if let Some(key) = key {
             registry().push((key, Arc::downgrade(&gpu)));
+            retained().push(Retained {
+                gpu: gpu.clone(),
+                idle_since: None,
+            });
         }
         gpu
     }
@@ -433,7 +506,7 @@ impl AtlasGpu {
         let budget = if budget == 0 { u64::MAX } else { budget };
         let mut written = 0u64;
         while written < budget {
-            let Some(slice) = cursor.next(&self.layout, budget - written) else {
+            let Some(slice) = cursor.next(&self.layout, slice_limit(budget - written)) else {
                 break;
             };
             let map = &texels.maps[slice.map];
@@ -731,6 +804,67 @@ mod tests {
             }
             assert!(wall < 1.0 + frame, "{frame}: {wall} s");
         }
+    }
+
+    #[test]
+    fn one_write_never_carries_more_than_the_cap_whatever_the_frame_budget() {
+        assert_eq!(slice_limit(100), 100);
+        assert_eq!(slice_limit(MAX_WRITE_BYTES), MAX_WRITE_BYTES);
+        assert_eq!(slice_limit(u64::MAX), MAX_WRITE_BYTES, "all at once is many writes");
+    }
+
+    #[test]
+    fn textures_nobody_uses_are_released_after_the_idle_time_and_used_ones_are_kept() {
+        use std::time::{Duration, Instant};
+        let Some(gpu) = test_atlas() else {
+            eprintln!("no GPU: skipped");
+            return;
+        };
+        let idle = Duration::from_secs(60);
+        let start = Instant::now();
+        // A renderer holds it: never idle.
+        release_idle_atlases_at(idle, start + idle * 3);
+        assert!(retained().iter().any(|r| Arc::ptr_eq(&r.gpu, &gpu)));
+        let weak = Arc::downgrade(&gpu);
+        drop(gpu);
+        // Idle starts when first seen idle, and expires `idle` after that.
+        release_idle_atlases_at(idle, start);
+        assert!(weak.upgrade().is_some(), "kept for a rebuilt renderer");
+        release_idle_atlases_at(idle, start + idle / 2);
+        assert!(weak.upgrade().is_some());
+        // Taken again by a rebuilt renderer: the clock restarts.
+        let again = weak.upgrade().unwrap();
+        release_idle_atlases_at(idle, start + idle * 2);
+        assert!(weak.upgrade().is_some());
+        drop(again);
+        release_idle_atlases_at(idle, start + idle * 3);
+        release_idle_atlases_at(idle, start + idle * 5);
+        assert!(weak.upgrade().is_none(), "released");
+    }
+
+    /// A tiny atlas on a device, if there is one.
+    fn test_atlas() -> Option<Arc<AtlasGpu>> {
+        let instance = wgpu::Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            force_fallback_adapter: false,
+            ..Default::default()
+        }))
+        .ok()?;
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()?;
+        let desc = desc();
+        let impostor = Impostor {
+            desc,
+            levels: (0..desc.mips)
+                .map(|level| std::array::from_fn(|_| vec![[0u8; 4]; desc.level_texels(level) as usize]))
+                .collect(),
+        };
+        let texels = Arc::new(AtlasTexels::raw(&impostor));
+        let key = AtlasKey {
+            content: 0x7e57,
+            version: 1,
+        };
+        Some(AtlasGpu::new(&device, &queue, texels, "retained test", Some(key)))
     }
 
     #[test]

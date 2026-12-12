@@ -136,8 +136,8 @@ fn trace(
 }
 
 /// Depth of the solid behind a baked surface, in radii.
-pub const SHELL: f32 = 0.3;
-const MAX_STEPS: u32 = 64;
+pub const SHELL: f32 = 0.12;
+const MAX_STEPS: u32 = 40;
 const REFINE_STEPS: u32 = 6;
 
 /// A sample's surface.
@@ -210,15 +210,11 @@ fn march(
         }
         let texel = fetch(impostor, MAP_DEPTH, level, cell, s.truncate());
         let depth = texel[0] * 2.0 - 1.0;
-        texel[1] > 0.0 && s.z <= depth && s.z >= depth - SHELL
+        texel[1] > 0.02 && s.z <= depth && s.z >= depth - SHELL
     };
-    // No step crosses most of the shell in depth, or two texels sideways.
+    // No step crosses most of the shell in depth.
     let span = b.z.abs() * (t1 - t0);
-    let texels = (b.truncate()
-        * Vec2::new((d.frame[0] >> level) as f32, (d.frame[1] >> level) as f32))
-    .length()
-        * (t1 - t0);
-    let steps = ((span / (0.8 * SHELL)).max(texels / 2.0).ceil() as u32).clamp(6, MAX_STEPS);
+    let steps = ((span / (0.8 * SHELL)).ceil() as u32).clamp(6, MAX_STEPS);
     let dt = (t1 - t0) / steps as f32;
     let mut previous = t0;
     let mut was_solid = false;

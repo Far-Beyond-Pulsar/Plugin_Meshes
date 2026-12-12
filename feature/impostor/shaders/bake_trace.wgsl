@@ -40,12 +40,15 @@ struct BakeParams {
     faces: u32,
     node_count: u32,
     slot_count: u32,
-    _pad: u32,
+    // Sky-visibility rays a sample traces after its occlusion rays (uniform over
+    // the sphere, 2.2 radii): SmartImposter's visibility fit, folded into the
+    // occlusion the texel stores.
+    visibility_rays: u32,
 }
 
 struct QueueEntry {
-    // A sample of the batch; times the occlusion rays, plus the ray, for an
-    // occlusion ray.
+    // A sample of the batch; times its rays (), plus the ray,
+    // for an occlusion or sky-visibility ray.
     ray: u32,
     t_min: f32,
     // The triangle not to meet at `t_min`.
@@ -234,9 +237,65 @@ fn primary_ray(sample: u32) -> Ray {
     return Ray(origin, -f, 2.1 * params.radius);
 }
 
-// Ray `id % occlusion_rays` about the normal of sample `id / occlusion_rays`.
+// The rays a sample traces after it is found: its occlusion rays, then its
+// sky-visibility rays.
+fn sample_rays() -> u32 {
+    return params.occlusion_rays + params.visibility_rays;
+}
+
+// The direction of sky-visibility ray `k` (of `visibility_rays`) of sample
+// `sample`: uniform over the sphere, drawn by the texel and sub-sample alone
+// so `bake_texels` can draw it again.
+fn visibility_dir(sample: u32, k: u32) -> vec3<f32> {
+    let per = samples_per_texel();
+    let texel = params.first_texel + sample / per;
+    var s = hash(hash(texel * 64u + sample % per) ^ 0x9e3779b9u);
+    for (var j = 0u; j < k; j++) {
+        _ = random(&s);
+        _ = random(&s);
+    }
+    let z = 1.0 - 2.0 * random(&s);
+    let a = TAU * random(&s);
+    let radial = sqrt(max(1.0 - z * z, 0.0));
+    return vec3<f32>(radial * cos(a), z, radial * sin(a));
+}
+
+// What a sky-visibility ray in direction `dir` counts for: the visibility
+// fit `a + 2/3 b.y` of SmartImposter's bake (the mean of V(L) (1 + 2 L.y) over
+// the sphere: the sky seen, cosine-weighted about up).
+fn visibility_weight(dir: vec3<f32>) -> f32 {
+    return 1.0 + 2.0 * dir.y;
+}
+
+// What a blocked ray of a sample adds to its `blocked` word: an occlusion
+// ray 1 (bits 0..8), a sky-visibility ray 1 << 8 (bits 8..16) and its weight
+// plus one in 16ths << 16 (bits 16..32).
+fn blocked_word(ray: u32) -> u32 {
+    let k = ray % sample_rays();
+    if k < params.occlusion_rays {
+        return 1u;
+    }
+    let dir = visibility_dir(ray / sample_rays(), k - params.occlusion_rays);
+    return (1u << 8u) + (visibility_sixteenths(dir) << 16u);
+}
+
+// A sky-visibility ray's weight plus one, in 16ths (0 to 64), as summed.
+fn visibility_sixteenths(dir: vec3<f32>) -> u32 {
+    return u32(round((visibility_weight(dir) + 1.0) * 16.0));
+}
+
+// Ray `id % sample_rays()` of sample `id / sample_rays()`: an occlusion ray
+// about its normal, or a sky-visibility ray through the whole mesh.
 fn occlusion_ray(id: u32) -> Ray {
-    let sample = id / params.occlusion_rays;
+    let sample = id / sample_rays();
+    let k = id % sample_rays();
+    if k >= params.occlusion_rays {
+        let dir = visibility_dir(sample, k - params.occlusion_rays);
+        // Off the face on the side the ray leaves by.
+        var face = samples[sample].face_normal;
+        face = select(face, -face, dot(face, dir) < 0.0);
+        return Ray(samples[sample].position + face * (1e-4 * params.radius), dir, 2.2 * params.radius);
+    }
     let per = samples_per_texel();
     let texel = params.first_texel + sample / per;
     let frame_texels = params.frame.x * params.frame.y;
@@ -245,7 +304,7 @@ fn occlusion_ray(id: u32) -> Ray {
     let n = facing(samples[sample].hit_normal, f);
     let face = facing(samples[sample].face_normal, f);
     var s = hash(((texel % frame_texels) * 64u + sample % per) ^ hash(view));
-    for (var k = 0u; k < id % params.occlusion_rays; k++) {
+    for (var j = 0u; j < k; j++) {
         _ = random(&s);
         _ = random(&s);
     }
@@ -509,7 +568,7 @@ fn bake_trace(@builtin(global_invocation_id) id: vec3<u32>) {
             }
         }
         if OCCLUSION && (slot.z & SOLID) != 0u {
-            atomicAdd(&blocked[queued.ray / params.occlusion_rays], 1u);
+            atomicAdd(&blocked[queued.ray / sample_rays()], blocked_word(queued.ray));
             return;
         }
         let at = atomicAdd(&state[HITS], 1u);
@@ -539,7 +598,7 @@ fn bake_resolve(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     if OCCLUSION {
-        atomicAdd(&blocked[point.ray / params.occlusion_rays], 1u);
+        atomicAdd(&blocked[point.ray / sample_rays()], blocked_word(point.ray));
         return;
     }
     let view = -point.direction;
@@ -575,9 +634,10 @@ fn bake_occlusion(@builtin(global_invocation_id) id: vec3<u32>) {
     if i >= sample_count() || samples[i].covered == 0u {
         return;
     }
-    let at = atomicAdd(&state[NEXT], params.occlusion_rays);
-    for (var k = 0u; k < params.occlusion_rays; k++) {
-        queue_out[at + k] = QueueEntry(i * params.occlusion_rays + k, 0.0, samples[i].triangle);
+    let rays = sample_rays();
+    let at = atomicAdd(&state[NEXT], rays);
+    for (var k = 0u; k < rays; k++) {
+        queue_out[at + k] = QueueEntry(i * rays + k, 0.0, samples[i].triangle);
     }
 }
 
@@ -592,6 +652,7 @@ fn bake_texels(@builtin(global_invocation_id) id: vec3<u32>) {
     var sum = Texel();
     var normal = vec3<f32>(0.0);
     var hits = 0.0;
+    var sky = 0.0;
     for (var k = 0u; k < per; k++) {
         let i = id.x * per + k;
         let sample = samples[i];
@@ -599,9 +660,21 @@ fn bake_texels(@builtin(global_invocation_id) id: vec3<u32>) {
             continue;
         }
         hits += 1.0;
+        let word = atomicLoad(&blocked[i]);
         var open = 1.0;
         if params.occlusion_rays > 0u {
-            open = 1.0 - f32(atomicLoad(&blocked[i])) / f32(params.occlusion_rays);
+            open = 1.0 - f32(word & 0xffu) / f32(params.occlusion_rays);
+        }
+        if params.visibility_rays > 0u {
+            // The sky seen: the weights of every ray less those of the blocked
+            // (in 16ths of the weight plus one, as `blocked_word` sums them).
+            var all = 0u;
+            for (var j = 0u; j < params.visibility_rays; j++) {
+                all += visibility_sixteenths(visibility_dir(i, j));
+            }
+            let open_sixteenths = f32(all - (word >> 16u)) / 16.0;
+            let open_rays = f32(params.visibility_rays - ((word >> 8u) & 0xffu));
+            sky += (open_sixteenths - open_rays) / f32(params.visibility_rays);
         }
         sum.albedo += sample.albedo;
         sum.occlusion += open;
@@ -616,6 +689,11 @@ fn bake_texels(@builtin(global_invocation_id) id: vec3<u32>) {
         let mean = normal / hits;
         sum.albedo /= hits;
         sum.occlusion /= hits;
+        if params.visibility_rays > 0u {
+            // SmartImposter's `ao x mix(0.7, 1, skyVis)` (`impostor.rchit`), which
+            // scales only the sky's light as the stored occlusion does: baked in.
+            sum.occlusion *= mix(0.7, 1.0, clamp(sky / hits, 0.0, 1.0));
+        }
         sum.depth /= hits;
         sum.coverage = hits / f32(per);
         sum.normal = safe_normalize(mean, f);

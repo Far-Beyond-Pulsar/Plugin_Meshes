@@ -61,8 +61,19 @@ pub const STAT_LONGEST: &str = "impostors.traced_grid_longest_cell";
 pub const STAT_BUILDS: &str = "impostors.traced_grid_builds";
 pub const STAT_GRID_BYTES: &str = "impostors.traced_grid_bytes";
 pub const STAT_IMAGE_BYTES: &str = "impostors.traced_image_bytes";
+/// Casters with no instance row the sources may add to a build (`helio_mesh_api::TracedCasterSource`).
+pub const STAT_PLACED_CAPACITY: &str = "impostors.traced_placed_capacity";
+/// Frames the grid pass traced anything (atlas slots and a reason to: a cull, a debug view or a source).
+pub const STAT_TRACING: &str = "impostors.traced_frames";
 /// Passes of the tracer whose shaders the device rejected.
 pub const STAT_FAILED: &str = "impostors.traced_unavailable";
+/// Pixels whose lookup stopped at its work bound with casters left in the cell
+/// (`traced_core.wgsl`, `TRACED_MAX_REFS` and `TRACED_PIXEL_STEPS`): their shadow
+/// misses those casters. 0 while every cell is walked whole.
+pub const STAT_LOOKUPS_CUT: &str = "impostors.traced_lookups_cut";
+/// The most march steps one pixel took in the frame (bound: `TRACED_PIXEL_STEPS`
+/// plus one march).
+pub const STAT_PIXEL_STEPS_MOST: &str = "impostors.traced_pixel_steps_most";
 const GPU_STATS: [&str; 8] = [
     STAT_TREES,
     STAT_REFS,
@@ -74,13 +85,21 @@ const GPU_STATS: [&str; 8] = [
     STAT_BUILDS,
 ];
 
+/// Steps one march takes at most (`TRACED_MAX_STEPS` of `traced_core.wgsl`, plus its last).
+pub const TRACED_MARCH_STEPS: u32 = 41;
+/// References one lookup walks at most (`TRACED_MAX_REFS` of `traced_core.wgsl`).
+pub const TRACED_MAX_REFS: u32 = 512;
+/// March steps after which a lookup starts no other march (`TRACED_PIXEL_STEPS`): eight whole marches. A
+/// lookup takes at most this plus one march.
+pub const TRACED_PIXEL_STEPS: u32 = 8 * TRACED_MARCH_STEPS;
+
 /// `GRID_SIDE` of `traced_grid.wgsl`.
 pub const GRID_SIDE: u32 = 512;
 const GRID_CELLS: u64 = (GRID_SIDE as u64) * (GRID_SIDE as u64);
 const FRAME_BYTES: u64 = 96;
-const TREE_BYTES: u64 = 32;
+const TREE_BYTES: u64 = helio_mesh_api::TRACED_TREE_BYTES;
 const COUNT_BYTES: u64 = 64;
-const DISPATCH_BYTES: u64 = 36;
+const DISPATCH_BYTES: u64 = helio_mesh_api::TRACED_DISPATCH_WORDS as u64 * 4;
 const MIN_REFS: u64 = 1 << 20;
 const MAX_REFS: u64 = 1 << 23;
 const VISIBILITY_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -129,12 +148,11 @@ pub fn resolve_source() -> &'static str {
 }
 
 /// The snippets the traced shaders opt into.
-pub fn traced_snippets() -> [helio_core::shader::ShaderSnippet; 5] {
+pub fn traced_snippets() -> [helio_core::shader::ShaderSnippet; 4] {
     [
         helio_mesh_api::DRAW_ROWS_SNIPPET,
         helio_mesh_api::REPRESENTATION_ROWS_SNIPPET,
         helio_mesh_api::TRACED_SHADOWS_SNIPPET,
-        helio_light_api::LIGHT_LIST_SNIPPET,
         history::SNIPPET,
     ]
 }
@@ -345,7 +363,7 @@ pub type SharedGrid = Arc<Mutex<Option<GridBuffers>>>;
 struct GridParams {
     revision: [u32; 4],
     stats: [[u32; 4]; 2],
-    /// x: the first cascade the traced casters leave.
+    /// x: the first cascade the traced casters leave; y: a cell's side (m), f32 bits.
     cascades: [u32; 4],
 }
 
@@ -360,22 +378,43 @@ pub fn traced_near(first_cascade: u32) -> f32 {
     }
 }
 
+/// Receivers farther than this read no traced shadow: the grid's window less the half snap the eye may be off
+/// its centre (`GRID_SNAP` cells of `cell` metres), whether or not a cull left the instances' casters out of the
+/// faces. (It was the cascades' end while one did: receivers from 1400 m to the window then read neither the
+/// placed casters nor, short of `shadows.sun_far_cover_from`, the cover stand-in: a light band round the eye.)
+pub fn traced_reach(cell: f32) -> f32 {
+    0.5 * GRID_SIDE as f32 * cell - 0.5 * GRID_SNAP_CELLS * cell
+}
+
+/// A grid cell's side before the settings apply (`impostors.traced_cell_metres`' default, m).
+pub const GRID_CELL_DEFAULT: f32 = 8.0;
+/// `GRID_SNAP` of `traced_grid.wgsl`: the window moves by this many cells at a time.
+pub const GRID_SNAP_CELLS: f32 = 64.0;
+
 /// What the grid builder reads of the frame.
 pub struct GridInputs<'a> {
     pub camera: &'a wgpu::Buffer,
-    pub lights: &'a wgpu::Buffer,
+    /// The lights' directional lights (`helio_light_api::DIRECTIONAL_LIGHTS`): the primary sun first.
+    pub sun: &'a wgpu::Buffer,
     pub casters: &'a wgpu::Buffer,
     pub batch_counts: &'a wgpu::Buffer,
     pub instances: &'a wgpu::Buffer,
     pub coordinate_spaces: &'a wgpu::Buffer,
     pub representation: &'a wgpu::Buffer,
     pub stats: &'a wgpu::Buffer,
+    /// Casters with no instance row (`helio_mesh_api::TracedCasterSource`), listed after the instances'.
+    pub sources: &'a [Arc<dyn helio_mesh_api::TracedCasterSource>],
+    /// The frame's world origin, for the sources.
+    pub origin: [f32; 4],
+    /// The static list's casters are traced (a shadow caster cull leaves them out of the sun's faces); without
+    /// it only the sources' are.
+    pub instances_traced: bool,
 }
 
 /// The GPU grid build, apart from the graph (the pass and its test).
 pub struct GridBuilder {
     layout: wgpu::BindGroupLayout,
-    pipelines: [wgpu::ComputePipeline; 8],
+    pipelines: [wgpu::ComputePipeline; 5],
     params: wgpu::Buffer,
     counts: wgpu::Buffer,
     dispatches: wgpu::Buffer,
@@ -397,23 +436,14 @@ impl GridBuilder {
         );
         let source = grid_source();
         let mut snippets = traced_snippets().to_vec();
-        snippets.truncate(4);
+        snippets.truncate(3);
         let module = helio_core::shader::module_with(
             device,
             "Impostor Trace Grid",
             source.as_str(),
             &snippets,
         );
-        let pipelines = [
-            "begin",
-            "pick_brightest",
-            "pick_row",
-            "decide",
-            "clear",
-            "gather",
-            "allot",
-            "fill",
-        ]
+        let pipelines = ["decide", "clear", "gather", "allot", "fill"]
         .map(|entry| compute(device, &module, &[&layout], entry));
         let storage = wgpu::BufferUsages::STORAGE;
         Self {
@@ -448,7 +478,7 @@ impl GridBuilder {
         }
     }
 
-    /// The grid's buffers, sized for `casters` rows of the static list.
+    /// The grid's buffers, sized for `casters` casters (the static list's rows and the sources' capacity).
     pub fn buffers(&mut self, device: &wgpu::Device, casters: u32) -> GridBuffers {
         let trees = u64::from(casters.max(1)).next_power_of_two() * TREE_BYTES;
         if self.buffers.as_ref().is_none_or(|b| b.trees.size() < trees) {
@@ -492,28 +522,33 @@ impl GridBuilder {
         &mut self,
         device: &wgpu::Device,
         cmds: &mut helio_core::CommandRecorder<'_>,
-        write: &dyn Fn(&wgpu::Buffer, &[u8]),
+        write: &dyn Fn(&wgpu::Buffer, u64, &[u8]),
         inputs: GridInputs<'_>,
         mut revision: [u32; 4],
         stat_slots: [u32; 8],
         first_cascade: u32,
+        cell_metres: f32,
     ) {
         let Some(buffers) = self.buffers.clone() else {
             return;
         };
-        revision[2] = (inputs.casters.size() / helio_mesh_api::DRAW_INDEXED_INDIRECT_STRIDE) as u32;
+        revision[2] = if inputs.instances_traced {
+            (inputs.casters.size() / helio_mesh_api::DRAW_INDEXED_INDIRECT_STRIDE) as u32
+        } else {
+            0
+        };
         let params = GridParams {
             revision,
             stats: [
                 [stat_slots[0], stat_slots[1], stat_slots[2], stat_slots[3]],
                 [stat_slots[4], stat_slots[5], stat_slots[6], stat_slots[7]],
             ],
-            cascades: [first_cascade, 0, 0, 0],
+            cascades: [first_cascade, cell_metres.to_bits(), 0, 0],
         };
-        write(&self.params, bytemuck::bytes_of(&params));
+        write(&self.params, 0, bytemuck::bytes_of(&params));
         let key = [
             inputs.camera,
-            inputs.lights,
+            inputs.sun,
             inputs.casters,
             inputs.batch_counts,
             inputs.instances,
@@ -551,34 +586,53 @@ impl GridBuilder {
         let Some((_, bound)) = self.held.as_ref() else {
             return;
         };
-        let lights = (inputs.lights.size() / 128).div_ceil(64) as u32;
         {
             let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("Impostor Trace Grid: decide"),
                 timestamp_writes: None,
             });
             pass.set_bind_group(0, bound, &[]);
-            for (index, groups) in [(0, 1), (1, lights), (2, lights), (3, 1)] {
-                pass.set_pipeline(&self.pipelines[index]);
-                pass.dispatch_workgroups(groups, 1, 1);
-            }
+            pass.set_pipeline(&self.pipelines[0]);
+            pass.dispatch_workgroups(1, 1, 1);
         }
         cmds.copy_buffer_to_buffer(&self.dispatches, 0, &self.indirect, 0, DISPATCH_BYTES);
-        let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("Impostor Trace Grid: build"),
-            timestamp_writes: None,
-        });
-        pass.set_bind_group(0, bound, &[]);
-        for (index, offset) in [(4, 0), (5, 12), (6, 24), (7, 12)] {
-            pass.set_pipeline(&self.pipelines[index]);
-            pass.dispatch_workgroups_indirect(&self.indirect, offset);
+        // Clear, the instances' casters, then the sources' (on their own encoders' passes), then the layout.
+        let build = |cmds: &mut helio_core::CommandRecorder<'_>, steps: &[(usize, u64)]| {
+            let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("Impostor Trace Grid: build"),
+                timestamp_writes: None,
+            });
+            pass.set_bind_group(0, bound, &[]);
+            for &(index, offset) in steps {
+                pass.set_pipeline(&self.pipelines[index]);
+                pass.dispatch_workgroups_indirect(&self.indirect, offset);
+            }
+        };
+        build(cmds, &[(1, 0), (2, 12)]);
+        if !inputs.sources.is_empty() {
+            let gather = helio_mesh_api::TracedGather {
+                device,
+                frame: &buffers.frame,
+                counts: &self.counts,
+                cells: &buffers.cells,
+                trees: &buffers.trees,
+                dispatches: &self.dispatches,
+                origin: inputs.origin,
+                write,
+            };
+            for source in inputs.sources {
+                source.gather(cmds, &gather);
+            }
         }
+        build(cmds, &[(3, 24), (4, 36)]);
     }
 }
 
 /// Builds the grid before the shadow faces are culled.
 pub struct TraceGridPass {
     draws: SharedDraws,
+    /// The sources of casters with no instance row (`helio_mesh_api::TracedCasterSource`), read each frame.
+    proxies: helio_mesh_api::ShadowProxies,
     traced: SharedTraced,
     grid: SharedGrid,
     builder: Lazy<GridBuilder>,
@@ -589,6 +643,8 @@ pub struct TraceGridPass {
     no_stats: wgpu::Buffer,
     /// The first sun cascade the traced casters leave.
     first_cascade: u32,
+    /// A grid cell's side (m).
+    cell_metres: f32,
 }
 
 impl TraceGridPass {
@@ -598,10 +654,14 @@ impl TraceGridPass {
         traced: SharedTraced,
         grid: SharedGrid,
         first_cascade: u32,
+        cell_metres: f32,
+        proxies: helio_mesh_api::ShadowProxies,
     ) -> Self {
         Self {
             first_cascade,
+            cell_metres,
             draws,
+            proxies,
             traced,
             grid,
             builder: Lazy::new(),
@@ -629,7 +689,7 @@ impl RenderPass for TraceGridPass {
     fn scene_buffers(&self) -> &'static [&'static str] {
         const LIST: &[&str] = &[
             helio_mesh_api::CLASSIC_SUPPRESSED.name(),
-            helio_light_api::SCENE_LIGHTS.name(),
+            helio_light_api::DIRECTIONAL_LIGHTS,
         ];
         LIST
     }
@@ -661,15 +721,19 @@ impl RenderPass for TraceGridPass {
         let representation = ctx
             .scene_buffers
             .get(helio_mesh_api::CLASSIC_SUPPRESSED.key());
-        let lights = ctx.scene_buffers.get(helio_light_api::SCENE_LIGHTS.key());
-        let (Some(batch), Some(coords), Some(representation), Some(lights)) =
-            (batch, coords, representation, lights)
+        let sun = ctx.scene_buffers.get(helio_light_api::DIRECTIONAL_LIGHTS_ROW.key());
+        let (Some(batch), Some(coords), Some(representation), Some(sun)) =
+            (batch, coords, representation, sun)
         else {
             return Ok(());
         };
         let casters = (batch.shadow_static_indirect.size()
             / helio_mesh_api::DRAW_INDEXED_INDIRECT_STRIDE) as u32;
-        if casters == 0 {
+        let sources = self.proxies.traced_sources();
+        let placed = sources
+            .iter()
+            .fold(0u32, |sum, source| sum.saturating_add(source.capacity()));
+        if casters == 0 && placed == 0 {
             return Ok(());
         }
         let device = ctx.device;
@@ -684,7 +748,7 @@ impl RenderPass for TraceGridPass {
             }
             return Ok(());
         };
-        let buffers = builder.buffers(device, casters);
+        let buffers = builder.buffers(device, casters.saturating_add(placed));
         *self.traced.frame.lock().unwrap_or_else(|p| p.into_inner()) = Some(buffers.frame.clone());
         let (slots, atlases) = {
             let draws = lock(&self.draws);
@@ -708,18 +772,33 @@ impl RenderPass for TraceGridPass {
         };
         // Without a cull that leaves them out, the casters are still in the
         // faces: only a debug view traces them then.
-        let traces = self.traced.culls.load(Ordering::Relaxed) || debug_mode_ours(self.mode);
+        // A source's casters cast through the tracer alone, so they are traced whenever it runs.
+        let culled = self.traced.culls.load(Ordering::Relaxed);
+        let traces = culled || debug_mode_ours(self.mode) || placed != 0;
         let generation = batch.shadow_static_generation;
+        let sourced = sources
+            .iter()
+            .fold(0u64, |key, source| key.rotate_left(13) ^ source.revision());
+        // The grid holds casters in the frame's space: a moved world origin moves every caster, so it builds
+        // again (the window alone can come out the same, the eye being near the origin before and after).
+        let o = ctx.world_origin;
+        let origin = o.x.to_bits() ^ o.y.to_bits().rotate_left(21) ^ o.z.to_bits().rotate_left(42);
         let revision = [
             (atlases as u32).wrapping_mul(0x9e37_79b9)
                 ^ (generation as u32)
-                ^ ((generation >> 32) as u32).rotate_left(16),
+                ^ ((generation >> 32) as u32).rotate_left(16)
+                ^ (sourced as u32).wrapping_mul(0x85eb_ca6b)
+                ^ ((sourced >> 32) as u32).rotate_left(7)
+                ^ (origin as u32).wrapping_mul(0xc2b2_ae35)
+                ^ ((origin >> 32) as u32).rotate_left(11),
             if traces { slots } else { 0 },
             0,
             0,
         ];
         let stats = ctx.stats().map(|stats| {
             stats.add_named(STAT_GRID_BYTES, builder.bytes());
+            stats.add_named(STAT_PLACED_CAPACITY, u64::from(placed));
+            stats.add_named(STAT_TRACING, u64::from(traces && slots != 0));
             (
                 stats.buffer().clone(),
                 GPU_STATS.map(|name| stats.slot(name).index()),
@@ -731,23 +810,32 @@ impl RenderPass for TraceGridPass {
         });
         let inputs = GridInputs {
             camera: ctx.camera,
-            lights: &lights.buffer,
+            sun: &sun.buffer,
             casters: batch.shadow_static_indirect,
             batch_counts: batch.draw_counts_gpu,
             instances: batch.instances,
             coordinate_spaces: coords.coordinate_spaces,
             representation: &representation.buffer,
             stats: &stats,
+            sources: &sources,
+            origin: [
+                ctx.world_origin.x as f32,
+                ctx.world_origin.y as f32,
+                ctx.world_origin.z as f32,
+                0.0,
+            ],
+            instances_traced: culled || debug_mode_ours(self.mode),
         };
         let mut cmds = ctx.graphics_cmds();
         builder.record(
             device,
             &mut cmds,
-            &|buffer, data| ctx.write_buffer(buffer, 0, data),
+            &|buffer, offset, data| ctx.write_buffer(buffer, offset, data),
             inputs,
             revision,
             slots,
             self.first_cascade,
+            self.cell_metres,
         );
         *self.grid.lock().unwrap_or_else(|p| p.into_inner()) = Some(buffers);
         Ok(())
@@ -765,7 +853,9 @@ struct ScreenParams {
     history: f32,
     debug: u32,
     near: f32,
-    _pad: [u32; 3],
+    cut_stat: u32,
+    steps_stat: u32,
+    _pad: u32,
 }
 
 #[repr(C)]
@@ -843,11 +933,13 @@ struct TraceKit {
     no_prior: wgpu::TextureView,
     screen_params: wgpu::Buffer,
     resolve_params: wgpu::Buffer,
+    /// The counters the tracer adds to with no frame statistics to add to.
+    no_stats: wgpu::Buffer,
 }
 
 impl TraceKit {
     fn new(device: &wgpu::Device) -> Self {
-        use Bind::{Depth, Depths, Float, Read, Sampler, Storage, Uint, Uniform};
+        use Bind::{Depth, Depths, Float, Read, Sampler, Storage, Uint, Uniform, Write};
         let core_layout = layout(
             device,
             "Impostor Trace Core",
@@ -865,6 +957,7 @@ impl TraceKit {
                 Uint,
                 Storage(HISTORY_FORMAT),
                 Storage(DEBUG_FORMAT),
+                Write,
             ],
         );
         let resolve_layout = layout(
@@ -937,6 +1030,12 @@ impl TraceKit {
                 "Impostor Trace Resolve Params",
                 std::mem::size_of::<ResolveParams>() as u64,
                 uniform,
+            ),
+            no_stats: buffer(
+                device,
+                "Impostor Trace No Stats",
+                u64::from(helio_core::stats::CAPACITY) * 4,
+                wgpu::BufferUsages::STORAGE,
             ),
         }
     }
@@ -1110,17 +1209,34 @@ impl RenderPass for TracePass {
         }
         drop(draws);
 
+        let culled = self.traced.culls.load(Ordering::Relaxed);
         let proj = ctx.camera_data.proj;
+        let (stats, [cut_stat, steps_stat]) = ctx
+            .stats()
+            .map(|stats| {
+                (
+                    stats.buffer().clone(),
+                    [STAT_LOOKUPS_CUT, STAT_PIXEL_STEPS_MOST].map(|name| stats.slot(name).index()),
+                )
+            })
+            .unwrap_or_else(|| {
+                let last = helio_core::stats::CAPACITY - 1;
+                (kit.no_stats.clone(), [last; 2])
+            });
         let params = ScreenParams {
             size,
             frame: ctx.frame_num as u32,
             rate: self.runtime.traced_rate(),
             pixel: 2.0 / (proj[5].abs().max(1e-3) * size[1] as f32),
-            reach: helio_light_api::CSM_SPLITS[3],
+            reach: traced_reach(self.runtime.traced_cell_metres()),
             history: HISTORY_FRAMES,
             debug: u32::from(debugging),
-            near: traced_near(self.runtime.traced_first_cascade()),
-            _pad: [0; 3],
+            // Receivers nearer read the cascades that keep the instances' casters, and trace the sources'
+            // alone (they cast into no face); with no cull leaving casters out of the faces, nothing is kept.
+            near: if culled { traced_near(self.runtime.traced_first_cascade()) } else { 0.0 },
+            cut_stat,
+            steps_stat,
+            _pad: 0,
         };
         ctx.write_buffer(&kit.screen_params, 0, bytemuck::bytes_of(&params));
         let prior = ctx.registry.texture_binding(DIRECTIONAL_VISIBILITY);
@@ -1144,6 +1260,7 @@ impl RenderPass for TracePass {
                 TextureView(previous),
                 TextureView(current),
                 TextureView(&images.debug),
+                stats.as_entire_binding(),
             ],
         );
         let resolve = group(
@@ -1469,5 +1586,41 @@ mod near_tests {
         assert_eq!(traced_near(2), splits[1]);
         assert_eq!(traced_near(4), splits[3], "no cascade traced: the tracer's reach");
         assert_eq!(traced_near(9), splits[3]);
+    }
+}
+
+#[cfg(test)]
+mod reach_tests {
+    use super::{grid_source, traced_reach, GRID_CELL_DEFAULT, GRID_SIDE, GRID_SNAP_CELLS};
+
+    #[test]
+    fn the_lookup_s_bounds_are_the_core_shader_s() {
+        let source = super::core_source();
+        let max_steps = super::TRACED_MARCH_STEPS - 1;
+        assert!(source.contains(&format!("const TRACED_MAX_STEPS: u32 = {max_steps}u;")));
+        let refs = super::TRACED_MAX_REFS;
+        assert!(source.contains(&format!("const TRACED_MAX_REFS: u32 = {refs}u;")));
+        let steps = super::TRACED_PIXEL_STEPS;
+        assert!(source.contains(&format!("const TRACED_PIXEL_STEPS: u32 = {steps}u;")));
+    }
+
+    #[test]
+    fn the_window_s_constants_are_the_grid_shader_s() {
+        let source = grid_source();
+        assert!(source.contains(&format!("const GRID_SIDE: u32 = {GRID_SIDE}u;")));
+        assert!(source.contains(&format!("const GRID_SNAP: f32 = {GRID_SNAP_CELLS:.1};")));
+        assert!(source.contains("let cell = bitcast<f32>(params.cascades.y);"));
+    }
+
+    #[test]
+    fn sources_alone_are_traced_inside_the_window_wherever_the_eye_is_in_its_snap() {
+        for cell in [4.0, GRID_CELL_DEFAULT, 16.0, 32.0] {
+            let half = 0.5 * GRID_SIDE as f32 * cell;
+            assert!(traced_reach(cell) + 0.5 * GRID_SNAP_CELLS * cell <= half);
+        }
+        // Past the last cascade (the instances' casters cast into nothing there), at any cell.
+        assert!(traced_reach(4.0) > helio_light_api::CSM_SPLITS[3] / 2.0);
+        assert!(traced_reach(GRID_CELL_DEFAULT) > helio_light_api::CSM_SPLITS[3]);
+        assert!(traced_reach(16.0) > 3500.0, "16 m cells reach {}", traced_reach(16.0));
     }
 }

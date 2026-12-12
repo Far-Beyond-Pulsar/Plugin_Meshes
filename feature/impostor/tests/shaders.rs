@@ -37,6 +37,19 @@ fn the_conservative_gbuffer_shader_declares_early_depth() {
 }
 
 #[test]
+fn the_bake_trace_shader_is_valid() {
+    const DECLARED: &str = "override OCCLUSION: bool = false;";
+    let source = helio_pass_impostor::bake::trace_source();
+    assert!(source.contains(DECLARED));
+    for (name, value) in [("surface", false), ("occlusion", true)] {
+        validate_resolved(
+            &format!("impostor_bake_trace_{name}"),
+            &source.replace(DECLARED, &format!("const OCCLUSION: bool = {value};")),
+        );
+    }
+}
+
+#[test]
 fn the_shadow_caster_shader_is_valid() {
     let source = helio_core::shader::resolve_with(&shadow_source(), shadow_snippets()).into_owned();
     validate_resolved("impostor_shadow", &source);

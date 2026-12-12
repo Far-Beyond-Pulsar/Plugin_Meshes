@@ -109,7 +109,8 @@ impl BakeJob {
     /// The most texels a batch holds.
     pub fn batch_texels(&self) -> u32 {
         let per = self.per_texel();
-        let rays = per * self.plan.options.occlusion_rays.max(1);
+        let options = &self.plan.options;
+        let rays = per * (options.occlusion_rays + options.visibility_rays).max(1);
         (PRIMARY_RAYS / per).min(RAYS / rays).max(1)
     }
 }

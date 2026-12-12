@@ -4,7 +4,7 @@ use crate::{Impostor, ImpostorDesc, ViewMapping, MAPS};
 use glam::Vec3;
 
 /// Bumps whenever the layout of the stored bytes changes.
-pub const FORMAT_VERSION: u32 = 3;
+pub const FORMAT_VERSION: u32 = 4;
 const MAGIC: &[u8; 4] = b"PIMP";
 const HEADER_WORDS: usize = 18;
 const IDENTITY: usize = 48;
@@ -41,8 +41,18 @@ pub struct Identity {
     pub materials: u128,
 }
 
-pub fn encode(impostor: &Impostor, identity: Identity) -> Vec<u8> {
-    let d = &impostor.desc;
+/// The magic of an atlas stored as RGBA8 texels ([`encode`]).
+pub const MAGIC_RAW: &[u8; 4] = MAGIC;
+/// The magic of an atlas stored as the block-compressed maps a renderer
+/// uploads (the crate that makes them writes the bytes after the header).
+pub const MAGIC_BLOCKS: &[u8; 4] = b"PIMC";
+/// Bytes of a header.
+pub const HEAD_BYTES: usize = HEAD;
+
+/// The header of a stored atlas of `desc` baked for `identity`, ending in
+/// `magic` ([`MAGIC_RAW`] or [`MAGIC_BLOCKS`]).
+pub fn encode_header(desc: &ImpostorDesc, identity: Identity, magic: &[u8; 4]) -> Vec<u8> {
+    let d = desc;
     let mut words = [0u32; HEADER_WORDS];
     words[0] = FORMAT_VERSION;
     words[1] = matches!(d.mapping, ViewMapping::Sphere) as u32;
@@ -66,23 +76,23 @@ pub fn encode(impostor: &Impostor, identity: Identity) -> Vec<u8> {
     for (word, value) in words[7..17].iter_mut().zip(floats) {
         *word = value.to_bits();
     }
-    let mut out = Vec::with_capacity(HEAD + impostor.bytes());
-    out.extend_from_slice(MAGIC);
+    let mut out = Vec::with_capacity(HEAD);
+    out.extend_from_slice(magic);
     out.extend_from_slice(&identity.content.to_le_bytes());
     out.extend_from_slice(&identity.shape.to_le_bytes());
     out.extend_from_slice(&identity.materials.to_le_bytes());
     out.extend(words.iter().flat_map(|w| w.to_le_bytes()));
-    for maps in &impostor.levels {
-        for map in maps {
-            out.extend(map.iter().flatten());
-        }
-    }
     out
 }
 
-/// The atlas and what it was baked for.
-pub fn decode(bytes: &[u8]) -> Result<(Impostor, Identity), DecodeError> {
-    if bytes.len() < HEAD || &bytes[..4] != MAGIC {
+/// Whether `bytes` start as a stored atlas with `magic`.
+pub fn has_magic(bytes: &[u8], magic: &[u8; 4]) -> bool {
+    bytes.len() >= HEAD && &bytes[..4] == magic
+}
+
+/// What a header says: the atlas's shape and what it was baked for.
+pub fn decode_header(bytes: &[u8], magic: &[u8; 4]) -> Result<(ImpostorDesc, Identity), DecodeError> {
+    if !has_magic(bytes, magic) {
         return Err(DecodeError::NotAnImpostor);
     }
     let id = |at: usize| u128::from_le_bytes(bytes[at..at + 16].try_into().expect("16 bytes"));
@@ -118,6 +128,23 @@ pub fn decode(bytes: &[u8]) -> Result<(Impostor, Identity), DecodeError> {
     if !sane {
         return Err(DecodeError::Shape);
     }
+    Ok((desc, identity))
+}
+
+pub fn encode(impostor: &Impostor, identity: Identity) -> Vec<u8> {
+    let mut out = encode_header(&impostor.desc, identity, MAGIC);
+    out.reserve(impostor.bytes());
+    for maps in &impostor.levels {
+        for map in maps {
+            out.extend(map.iter().flatten());
+        }
+    }
+    out
+}
+
+/// The atlas and what it was baked for.
+pub fn decode(bytes: &[u8]) -> Result<(Impostor, Identity), DecodeError> {
+    let (desc, identity) = decode_header(bytes, MAGIC)?;
     let expected: usize = (0..desc.mips)
         .map(|l| desc.level_texels(l) * 4 * MAPS)
         .sum();

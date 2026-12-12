@@ -34,6 +34,12 @@ pub struct BakeOptions {
     pub occlusion_rays: u32,
     /// Reach of the occlusion rays, in bounding radii.
     pub occlusion_range: f32,
+    /// Sky-visibility rays a sample traces through the whole mesh (uniform
+    /// over the sphere, 2.2 radii): the large-scale sky a texel sees,
+    /// cosine-weighted about up, scales its stored occlusion by
+    /// `mix(0.7, 1, visibility)` (SmartImposter's `bake.rgen` visibility fit
+    /// and `impostor.rchit`). 0: none.
+    pub visibility_rays: u32,
 }
 
 impl Default for BakeOptions {
@@ -47,6 +53,7 @@ impl Default for BakeOptions {
             supersample: 3,
             occlusion_rays: 4,
             occlusion_range: 0.25,
+            visibility_rays: 0,
         }
     }
 }
@@ -194,7 +201,7 @@ impl Texel {
             unorm(self.spread),
             unorm(self.roughness),
             unorm(self.metallic),
-            unorm(self.transmission),
+            unorm(self.transmission / helio_impostor_format::TRANSMISSION_SCALE),
         ];
         out
     }
