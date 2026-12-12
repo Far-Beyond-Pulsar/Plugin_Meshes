@@ -7,7 +7,7 @@ use engine_backend::services::memory_owners::MemoryOwnerRegistration;
 use engine_backend::services::vram::VramProviderRegistration;
 use engine_backend::scene::{ClassSpec, ComponentsBuilder};
 use engine_backend::subsystems::render::helio_renderer::{
-    ContentGeometryRegistration, RenderHostPartRegistration,
+    PickRegistration, RenderHostPartRegistration,
 };
 use engine_backend::subsystems::render::{AnimatedContentRegistration, RenderFeatureRegistration};
 use helio_component::asset_component::{AssetComponentRegistration, AssetReloadRegistration};
@@ -20,6 +20,15 @@ use meshes_component::{
 };
 use plugin_editor_api::AssetKind;
 use pulsar_scenedb::gpu::BufferKey;
+
+/// The meshes' renderer config, with the project's `ray_tracing` settings the canopy's sky occlusion
+/// builds from (`helio_pass_mesh_rays::canopy_sky`: the crowns' leaf optics).
+fn configure_renderer(config: helio::RendererConfig) -> helio::RendererConfig {
+    use engine_backend::subsystems::render::helio_renderer::project_settings;
+    meshes_component::configure_renderer(config).with_feature(helio_pass_mesh_rays::RayTracingSettings::from_settings(
+        &project_settings::resolved(&helio_pass_mesh_rays::RAY_TRACING),
+    ))
+}
 
 /// Everything the plugin registers for a game (and the editor).
 pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
@@ -38,7 +47,7 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
     p.add(RenderFeatureRegistration {
         origin: p.origin(),
         features: meshes_component::render_features,
-        configure: meshes_component::configure_renderer,
+        configure: configure_renderer,
     });
 
     // The scene join: first, since the other joins and the row joins read the
@@ -60,12 +69,13 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
     });
 
     // Picking, framing and debug geometry over enabled meshes.
-    p.add(ContentGeometryRegistration {
+    p.add(PickRegistration {
         origin: p.origin(),
         name: "meshes",
-        local_bounds: meshes_component::mesh_local_bounds,
-        hit: meshes_component::mesh_hit,
-        triangles: meshes_component::mesh_triangles,
+        shape: meshes_component::mesh_pick_shape,
+        hit: Some(meshes_component::mesh_hit),
+        triangles: Some(meshes_component::mesh_triangles),
+        sub_objects: None,
     });
 
     // A mesh drawn with a shader graph that reads the frame clock animates; the
@@ -183,6 +193,14 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         pulsar_settings::project::rendering::SettingsGroupRegistration {
             origin: p.origin(),
             group: &helio_pass_transparent::TRANSPARENCY,
+        },
+    );
+
+    // The project's `clade` settings group (near composed plants).
+    p.add(
+        pulsar_settings::project::rendering::SettingsGroupRegistration {
+            origin: p.origin(),
+            group: &meshes_component::clade_settings::CLADE,
         },
     );
 

@@ -1,0 +1,17 @@
+[package]
+name = "helio-clade-build"
+version = "0.1.0"
+edition = "2021"
+description = "Clade: CPU side of plant parts (the fidelity measure every Clade level is held to; prototype levels; the cook lands here at M1). Pure CPU, no GPU"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+bytemuck = { workspace = true }
+meshopt = "=0.7.0"
+rayon = "1"
+serde_json = { workspace = true }
+helio-clade-format = { path = "../format" }
+
+
+[dev-dependencies]
+image = { workspace = true }

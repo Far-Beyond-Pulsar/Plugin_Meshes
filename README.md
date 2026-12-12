@@ -40,7 +40,7 @@ draw phases and api crates.
 | `helio-pass-vg-cull` | `feature/vg-cull/` | Virtual geometry GPU culling: instance BVH + cluster DAG cut, two-phase Hi-Z occlusion, tier/bin output |
 | `helio-pass-vg-dense` | `feature/vg-dense/` | Virtual geometry Tier 3 (ultra-dense overlap): tiled depth-peel compute raster (3-NonRT) and ray-query primary visibility over proxy-LOD BLASes (3-RT) |
 | `helio-pass-vg-raster` | `feature/vg-raster/` | Helio virtual geometry raster: Tier 1 hardware visbuffer raster, Tier 2 software micro-polygon raster, tile classification |
-| `helio-pass-vg-shade` | `feature/vg-shade/` | Virtual geometry deferred shading: vis resolve, material binning, G-buffer attribute/material evaluation and final depth |
+| `helio-pass-vg-shade` | `feature/vg-shade/` | Virtual geometry deferred shading: vis resolve, G-buffer attribute/material evaluation as a materials compute kernel binned by material program (template and graph), and final depth |
 | `helio-mesh-host` | `host/` | The meshes' SceneDB components and ray-tracing projection for standalone Helio hosts (pulsar.meshes): the plugin's examples, tests, web and Android demos. Engines register their own components. |
 | `helio-snapshot` | `snapshot/` | Headless snapshot renderer for Helio — loads a model file, renders one frame, saves a PNG |
 | `helio-vg-build` | `vg/build/` | Virtual geometry cluster-DAG builder and .vgeo writer/reader (pure CPU, no GPU dependencies) |
