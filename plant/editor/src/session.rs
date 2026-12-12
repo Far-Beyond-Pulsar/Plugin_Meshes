@@ -156,11 +156,11 @@ pub fn merged_toml(existing: &str, values: &[(&str, f64)], toggles: &[&str]) -> 
 /// Writes the listed settings' current values to `<project>/.pulsar/project/clade.toml`, keeping its other entries.
 pub fn write_project(root: &std::path::Path, values: &[(&'static str, f64)]) -> Result<(), String> {
     let path = root.join(".pulsar").join("project").join("clade.toml");
-    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let existing = engine_fs::virtual_fs::read_to_string(&path).unwrap_or_default();
     let toggles: Vec<&str> = rows().iter().filter(|r| r.range.is_none()).map(|r| r.key).collect();
     let text = merged_toml(&existing, values, &toggles)?;
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        engine_fs::virtual_fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     engine_fs::virtual_fs::write_file_atomically(&path, text.as_bytes()).map_err(|e| e.to_string())
 }
