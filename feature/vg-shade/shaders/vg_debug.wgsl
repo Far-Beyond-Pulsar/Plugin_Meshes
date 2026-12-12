@@ -42,6 +42,9 @@ struct DebugParams {
 @group(0) @binding(17) var<storage, read> dense_mask: array<u32>;
 // Tiles Tier 3 resolved (union mask); only valid when `dp.dense_resolved != 0`.
 @group(0) @binding(18) var<storage, read> resolved_mask: array<u32>;
+// Composed instances' rows (`static_objects`' layout) and part table.
+@group(0) @binding(19) var<storage, read> vg_composed_words: array<u32>;
+@group(0) @binding(20) var<storage, read> vg_composed_parts: VgComposedTable;
 
 @group(1) @binding(0) var payload_tex: texture_2d<u32>;
 @group(1) @binding(1) var out_albedo: texture_storage_2d<rgba8unorm, write>;
@@ -65,6 +68,33 @@ const DBG_HUGE_PX: f32 = 3.0e38;
 
 // Blue -> cyan -> green -> yellow -> red, the legend of the lighting pass's
 // heat views.
+// The composed plant views (`VgDebugView::Plant*`): other virtual geometry is grey, or blue in
+// the tier view.
+fn dbg_plant(mode: u32, inst: VgInstance, row_word: u32, row: u32) -> vec3<f32> {
+    if !vg_inst_composed(inst) {
+        return select(vec3<f32>(0.25), vec3<f32>(0.15, 0.35, 0.95), mode == VGDBG_PLANT_TIER);
+    }
+    if mode == VGDBG_PLANT_TIER {
+        return vec3<f32>(0.15, 0.85, 0.3);
+    }
+    let r = vgs_composed_ref(row_word);
+    let part = vg_composed_part(r, row);
+    if mode == VGDBG_PLANT_PART {
+        return dbg_hash_colour(part.piece * 2654435761u + r.parts * 40503u + 1u);
+    }
+    if mode == VGDBG_PLANT_LEVEL {
+        // The row's level is in its kind word (`composed::KIND_LEVEL_SHIFT`).
+        let level = min((part.kind >> VG_COMPOSED_KIND_LEVEL_SHIFT) & 0xffu, 7u);
+        return dbg_heat(f32(level) / 7.0);
+    }
+    if mode == VGDBG_PLANT_RANK {
+        return dbg_heat(f32(mp_rank_of(r.rank + part.piece) >> 8u) / 16777216.0);
+    }
+    let m = vgs_obj_mat4(row_word + VGS_OBJ_TRANSFORM);
+    let f = vg_composed_factors(part, m, cameras[0].view_proj, f32(dp.height));
+    return dbg_heat(clamp(log2(max(max(f.x, f.y), 1.0)) / 2.0, 0.0, 1.0));
+}
+
 fn dbg_heat(t: f32) -> vec3<f32> {
     let x = clamp(t, 0.0, 1.0) * 4.0;
     if x < 1.0 { return mix(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(0.0, 1.0, 1.0), x); }
@@ -196,7 +226,7 @@ fn vg_debug(@builtin(global_invocation_id) gid: vec3<u32>) {
         // The cull's own bounds and ratio (`impostor_draws` of the cull).
         var ratio = -1.0;
         if (inst.flags & VG_INST_IMPOSTOR) != 0u {
-            let at = inst.object_row * VGS_OBJ_WORDS + VGS_OBJ_BOUNDS;
+            let at = vgs_row(inst, 0u) + VGS_OBJ_BOUNDS;
             let sphere = vgs_obj_vec4(at);
             ratio = mesh_impostor_switch_ratio(cameras[0], sphere.w,
                 distance(sphere.xyz, cameras[0].position_near.xyz), f32(dp.height), dp.switch_pixels);
@@ -204,8 +234,9 @@ fn vg_debug(@builtin(global_invocation_id) gid: vec3<u32>) {
         textureStore(out_albedo, px, vec4<f32>(mesh_switch_band_colour(ratio), 1.0));
         return;
     }
-    let row_word = (inst.object_row + (cluster.counts_material >> 16u)) * VGS_OBJ_WORDS;
-    let model = vgs_obj_mat4(row_word + VGS_OBJ_TRANSFORM);
+    let row_word = vgs_row(inst, cluster.counts_material >> 16u);
+    let part_row = vgs_part_row(cs, cluster, vgd_tri(cs, cluster, tri_id).x);
+    let model = vgs_model(inst, row_word, part_row, f32(dp.height));
     let scale = max(length(model[0].xyz), max(length(model[1].xyz), length(model[2].xyz)));
     let err_k = max(inst.lod_error_scale, 1.0e-4) * scale;
     let cw = (model * vec4<f32>(cluster.sphere.xyz, 1.0)).xyz;
@@ -250,9 +281,9 @@ fn vg_debug(@builtin(global_invocation_id) gid: vec3<u32>) {
             let blk = vgd_pos_block(cs, cluster, inst.asset_slot);
             let tri = vgd_tri(cs, cluster, tri_id);
             let cam = cameras[0];
-            let c0 = cam.proj * (cam.view * vec4<f32>(vgs_world_pos(row_word, vgd_pos(blk, tri.x)), 1.0));
-            let c1 = cam.proj * (cam.view * vec4<f32>(vgs_world_pos(row_word, vgd_pos(blk, tri.y)), 1.0));
-            let c2 = cam.proj * (cam.view * vec4<f32>(vgs_world_pos(row_word, vgd_pos(blk, tri.z)), 1.0));
+            let c0 = cam.proj * (cam.view * vec4<f32>(vgs_world_pos(row_word, model, vgd_pos(blk, tri.x)), 1.0));
+            let c1 = cam.proj * (cam.view * vec4<f32>(vgs_world_pos(row_word, model, vgd_pos(blk, tri.y)), 1.0));
+            let c2 = cam.proj * (cam.view * vec4<f32>(vgs_world_pos(row_word, model, vgd_pos(blk, tri.z)), 1.0));
             var area = 0.0;
             if c0.w > 0.0 && c1.w > 0.0 && c2.w > 0.0 {
                 let size = vec2<f32>(f32(dp.width), f32(dp.height));
@@ -349,11 +380,26 @@ fn vg_debug(@builtin(global_invocation_id) gid: vec3<u32>) {
             let nm0 = vgs_obj_vec4(row_word + VGS_OBJ_NORMAL_MAT);
             let nm1 = vgs_obj_vec4(row_word + VGS_OBJ_NORMAL_MAT + 4u);
             let nm2 = vgs_obj_vec4(row_word + VGS_OBJ_NORMAL_MAT + 8u);
-            let normal_mat = space_rot * mat3x3<f32>(nm0.xyz, nm1.xyz, nm2.xyz);
+            let normal_mat = space_rot * mat3x3<f32>(nm0.xyz, nm1.xyz, nm2.xyz) * vgs_normal_pre(inst, row_word, part_row, f32(dp.height));
             col = normalize(normal_mat * (a0.normal * b.x + a1.normal * b.y + a2.normal * b.z)) * 0.5 + 0.5;
         }
+        case VGDBG_PLANT_PART: {
+            col = dbg_plant(mode, inst, row_word, part_row);
+        }
+        case VGDBG_PLANT_LEVEL: {
+            col = dbg_plant(mode, inst, row_word, part_row);
+        }
+        case VGDBG_PLANT_RANK: {
+            col = dbg_plant(mode, inst, row_word, part_row);
+        }
+        case VGDBG_PLANT_GROW: {
+            col = dbg_plant(mode, inst, row_word, part_row);
+        }
+        case VGDBG_PLANT_TIER: {
+            col = dbg_plant(mode, inst, row_word, part_row);
+        }
         case VGDBG_MATERIAL: {
-            let material_row = static_objects[row_word + VGS_OBJ_MATERIAL_SLOT];
+            let material_row = vgs_row_read(row_word + VGS_OBJ_MATERIAL_SLOT);
             let mclass = materials[material_row * MATERIAL_WORDS + MATERIAL_CLASS_WORD];
             col = dbg_hash_colour(min(mclass, DBG_BIN_COUNT - 1u) * 977u + 3u);
         }

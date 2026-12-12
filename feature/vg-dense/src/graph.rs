@@ -382,6 +382,7 @@ impl RenderPass for VgDensePass {
             asset_quant: inputs.stream.asset_quant,
             vg_instances: inputs.instances,
             objects: inputs.objects,
+            composed: inputs.composed_objects.zip(inputs.composed_parts),
         };
         // Alpha-masked clusters (cull bins 6 and 7) need the material tables: the
         // masked peel evaluates the alpha test per fragment.

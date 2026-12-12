@@ -48,9 +48,48 @@ pub struct DenseNonRtInputs<'a> {
     pub vg_instances: &'a wgpu::Buffer,
     /// The scene join's `static_objects` rows (240 B).
     pub objects: &'a wgpu::Buffer,
+    /// `vg_composed_objects` and `vg_composed_parts` (`helio_vg_format::composed`):
+    /// what `INST_COMPOSED` instances read; `None` binds stand-ins (never read).
+    pub composed: Option<(&'a wgpu::Buffer, &'a wgpu::Buffer)>,
+}
+
+/// The composed rows and part table a kernel binds while none are published
+/// (made on first use, never read).
+#[derive(Default)]
+pub(crate) struct ComposedStandIn(std::sync::OnceLock<(wgpu::Buffer, wgpu::Buffer)>);
+
+impl ComposedStandIn {
+    pub(crate) fn pick<'b>(
+        &'b self,
+        device: &wgpu::Device,
+        composed: Option<(&'b wgpu::Buffer, &'b wgpu::Buffer)>,
+    ) -> (&'b wgpu::Buffer, &'b wgpu::Buffer) {
+        if let Some(c) = composed {
+            return c;
+        }
+        let (o, p) = self.0.get_or_init(|| {
+            let make = |label: &str, size: u64| {
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(label),
+                    size,
+                    usage: wgpu::BufferUsages::STORAGE,
+                    mapped_at_creation: false,
+                })
+            };
+            (
+                make("vg_dense no composed rows", 240),
+                make(
+                    "vg_dense no composed parts",
+                    helio_vg_format::composed::stand_in().len() as u64,
+                ),
+            )
+        });
+        (o, p)
+    }
 }
 
 pub struct DenseNonRtPass {
+    composed_stand_in: ComposedStandIn,
     cfg: DenseConfig,
     compact: wgpu::ComputePipeline,
     args: wgpu::ComputePipeline,
@@ -138,6 +177,8 @@ impl DenseNonRtPass {
                 bgl_entry(7, storage(false)),
                 bgl_entry(8, storage(false)),
                 bgl_entry(10, storage(true)),
+                bgl_entry(15, storage(true)),
+                bgl_entry(16, storage(true)),
                 bgl_entry(11, storage(true)),
             ],
         );
@@ -154,6 +195,8 @@ impl DenseNonRtPass {
                 bgl_entry(8, storage(false)),
                 bgl_entry(9, storage(false)),
                 bgl_entry(10, storage(true)),
+                bgl_entry(15, storage(true)),
+                bgl_entry(16, storage(true)),
             ],
         );
         let tiles = config::tiles_source(&cfg);
@@ -161,6 +204,7 @@ impl DenseNonRtPass {
         let bin = config::bin_source(&cfg);
         let peel = config::peel_source(&cfg);
         Ok(Self {
+            composed_stand_in: Default::default(),
             compact: pipeline(device, "vg_dense compact", &tiles, "compact", &compact_bgl),
             args: pipeline(device, "vg_dense make_args", &args, "make_args", &args_bgl),
             bin: pipeline(device, "vg_dense bin", &bin, "bin", &bin_bgl),
@@ -425,6 +469,7 @@ impl DenseNonRtPass {
     ) {
         self.ensure_buffers(device, frame.viewport);
         let masked_only = self.masked_only;
+        let composed = self.composed_stand_in.pick(device, inputs.composed);
         let out_key = self.out_override.clone();
         let b = self.buffers.as_ref().unwrap();
         b.write_params_flags(
@@ -475,6 +520,8 @@ impl DenseNonRtPass {
                 bg_entry(7, &b.slot_lists),
                 bg_entry(8, &b.state),
                 bg_entry(10, inputs.objects),
+                bg_entry(15, composed.0),
+                bg_entry(16, composed.1),
                 bg_entry(11, &b.args),
             ],
         });
@@ -491,6 +538,8 @@ impl DenseNonRtPass {
                 bg_entry(8, &b.state),
                 bg_entry(9, key_buf),
                 bg_entry(10, inputs.objects),
+                bg_entry(15, composed.0),
+                bg_entry(16, composed.1),
             ],
         });
 

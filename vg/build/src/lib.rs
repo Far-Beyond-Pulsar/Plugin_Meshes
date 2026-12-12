@@ -26,6 +26,8 @@ mod file;
 mod math;
 mod mesh;
 mod pack;
+mod parts;
+mod part_chains;
 mod partition;
 mod reader;
 mod simplify;
@@ -41,6 +43,9 @@ pub use file::{
 pub use math::sphere_contains;
 pub use mesh::{BuildError, MeshInput, VertexStore};
 pub use pack::{write_vgeo, BuildOptions, MAX_ROOT_PAGES};
+pub use part_chains::{build_part_chains, part_chain_dag, part_row, PartChain, PartChainsAsset, PartChainsInput, PartLevel, BUNDLE_TRIANGLES};
+pub use parts::{build_parts, group_parts, Grouping, PartsOptions, PartsStats};
+pub use helio_vg_format::parts::{density_for, quat_rotate, rank_of, survivor_scale, survives, Instance, InstanceDraw, PartsAsset, PartsPlan, PartsTuning, PartsView, ProtoLod, Prototype, PARTS_MAGIC, PARTS_VERSION};
 pub use reader::{PageView, ParseError, VgeoReader};
 
 /// Builder revision stored in the upper 16 bits of asset flags. The binary
@@ -54,7 +59,7 @@ pub use reader::{PageView, ParseError, VgeoReader};
 /// Revision 13 simplifies with attribute-aware quadrics and optimal vertex
 /// placement under an error limit, partitions with meshoptimizer and stores a
 /// rigorous two-sided deviation from the original surface.
-pub const COOK_REVISION: u32 = 13;
+pub const COOK_REVISION: u32 = 14;
 
 pub fn is_current_cook(header: &helio_vg_format::VgeoHeader) -> bool {
     header.asset.flags >> 16 == COOK_REVISION

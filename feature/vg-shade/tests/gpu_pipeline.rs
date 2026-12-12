@@ -106,7 +106,11 @@ fn resolve_bin_shade_and_final_depth() {
         storage,
     );
     let mut rows = object_row(0);
-    rows.extend(object_row(1));
+    let mut row_b = object_row(1);
+    // Section 1's row names the clear-coat class (`StaticObjectRow::material_class`),
+    // as the scene join writes the key the drawers bin by.
+    row_b[55] = 1;
+    rows.extend(row_b);
     let static_objects = init("static_objects", bytemuck::cast_slice(&rows), storage);
     let mut mat_a = material([0.8, 0.4, 0.2, 1.0], 0);
     mat_a[12] = 0; // base colour texture 0 (white): exercises textureSampleGrad
@@ -260,6 +264,7 @@ fn resolve_bin_shade_and_final_depth() {
             VgShadeInputs {
                 camera: &camera,
                 static_objects: &static_objects,
+                composed: None,
                 coordinate_spaces: &coordinate_spaces,
                 coordinate_spaces_prev: &coordinate_spaces,
                 materials: &materials,
@@ -293,7 +298,12 @@ fn resolve_bin_shade_and_final_depth() {
             }
         };
     }
-    let mut pass = VgShade::new(device);
+    let mut pass = VgShade::new(device, &gpu.queue);
+    // The frame's programs, as the graph pass lists them from the rows' keys.
+    let mut programs = helio_mats::MaterialPrograms::default();
+    let clear_coat = programs.index(helio_mats::MaterialProgram { template: 1, graph_hash: 0 });
+    pass.set_programs(&programs);
+    pass.compile_programs(device);
     let mut encoder = device.create_command_encoder(&Default::default());
     pass.encode(
         device,
@@ -393,33 +403,18 @@ fn resolve_bin_shade_and_final_depth() {
         );
     }
 
-    // ── binning ──
-    let bins = read_buffer(&gpu, pass.bins_buffer(), 16 * 16);
+    // ── each pixel's program, and a bin a program ──
     let word = |b: &[u8], i: usize| u32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap());
-    assert_eq!(word(&bins, 1) as usize, in_a, "bin 0 count");
-    assert_eq!(word(&bins, 4 + 1) as usize, in_b, "bin 1 count");
-    assert_eq!(word(&bins, 0), 0);
-    assert_eq!(word(&bins, 4) as usize, in_a, "bin 1 starts after bin 0");
-    let args = read_buffer(&gpu, pass.dispatch_args_buffer(), 16 * 16);
-    assert_eq!(word(&args, 0) as usize, in_a.div_ceil(64));
-    assert_eq!(word(&args, 4) as usize, in_b.div_ceil(64));
-    assert_eq!(word(&args, 8), 0, "empty bin dispatches nothing");
-    let list = read_buffer(
-        &gpu,
-        pass.pixel_list_buffer().unwrap(),
-        u64::from(N * N * 4),
-    );
-    let mut seen = std::collections::HashSet::new();
-    for slot in 0..(in_a + in_b) {
-        let pixel = word(&list, slot) as usize;
-        assert!(seen.insert(pixel), "pixel {pixel} listed twice");
-        let want_bin = expect[pixel].as_ref().expect("listed pixel is VG").tri;
-        assert_eq!(
-            usize::from(slot >= in_a),
-            want_bin,
-            "pixel {pixel} in the wrong bin"
-        );
+    let pixel_programs = read_buffer(&gpu, pass.pixel_program_buffer().unwrap(), u64::from(N * N * 4));
+    for i in 0..(N * N) as usize {
+        let want = match &expect[i] {
+            Some(e) if e.tri == 0 => 0,
+            Some(_) => clear_coat,
+            None => u32::MAX,
+        };
+        assert_eq!(word(&pixel_programs, i), want, "pixel {i}: program");
     }
+    assert_eq!(pass.bin_count(), 2, "the table-driven program and the clear coat's");
 
     // ── shaded G-buffer ──
     let albedo_px = read_texture(&gpu, &albedo, 4, wgpu::TextureAspect::All);

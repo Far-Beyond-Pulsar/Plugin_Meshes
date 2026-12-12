@@ -6,7 +6,8 @@
 // fragment stage for single-sided materials (the pipeline culls nothing, so
 // two-sided foliage keeps both faces).
 //
-// One `draw_indirect` of `3 * 128` vertices per cluster (bin 6 of the cull).
+// One `draw_indirect` of `3 * 128` vertices per cluster (bin 6 of the cull),
+// first_instance 0: the bin's base is `bin_first`, as in `vg_hw_raster.wgsl`.
 // Separate pipeline: the opaque pipeline has no texture bindings and no
 // branches.
 //
@@ -30,8 +31,10 @@ override HELIO_VIEW_CLIP: bool = false;
 @vertex
 fn vs_masked(
     @builtin(vertex_index) vi: u32,
-    @builtin(instance_index) ii: u32,
+    @builtin(instance_index) draw_instance: u32,
+    @location(0) bin_first: u32,
 ) -> MVsOut {
+    let ii = draw_instance + bin_first;
     var out: MVsOut;
     out.pos = vec4<f32>(0.0, 0.0, 2.0, 1.0);
     out.id = 0u;
@@ -47,7 +50,7 @@ fn vs_masked(
     if (tri >= vgd_tri_count(cl)) {
         return out;
     }
-    let m = vg_object_transform(vis);
+    let m = vg_cluster_transform(vis, cl);
     var corner = vi % 3u;
     if (corner != 0u && vg_is_mirrored(m)) {
         corner = 3u - corner;
@@ -55,13 +58,14 @@ fn vs_masked(
     let idx = vgd_tri(cs, cl, tri);
     let blk = vgd_pos_block(cs, cl, vg_asset_of(vis));
     let p = vgd_pos(blk, idx[corner]);
-    out.pos = vg_to_clip(m, p);
-    out.world = (m * vec4<f32>(p, 1.0)).xyz;
+    let mv = vg_vertex_transform(vis, cl, cs, m, idx[corner]);
+    out.pos = vg_to_clip(mv, p);
+    out.world = (mv * vec4<f32>(p, 1.0)).xyz;
     out.id = vg_vis_pack(ii, tri);
     out.instance = vis.instance;
     out.uv = vga_uv0(cs, blk, idx[corner]);
     // Section `material_slot` of the instance is the object row's material.
-    out.material = vg_objects[vg_instances[vis.instance].object_row + vgd_material(cl)].head[2];
+    out.material = vg_object(vg_instances[vis.instance], vgd_material(cl)).head[2];
     return out;
 }
 

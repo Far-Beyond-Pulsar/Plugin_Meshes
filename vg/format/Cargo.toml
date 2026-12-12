@@ -7,6 +7,8 @@ license = "MIT OR Apache-2.0"
 
 [dependencies]
 bytemuck = { workspace = true, features = ["derive"] }
+# The thinning rules smart parts uses (their owner: Clade).
+helio-clade-format = { workspace = true }
 
 [dev-dependencies]
 naga = { version = "30.0.0", features = ["wgsl-in"] }

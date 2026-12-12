@@ -8,19 +8,24 @@
 //!    classic scene depth, recomputes **exact perspective-correct
 //!    barycentrics** from the decoded triangle and the pixel, and writes the
 //!    unified payload `RG32Uint` (`R` = vis id, `G` = `bary_pack(u, v)`) plus
-//!    the resolved depth `R32Float`.
-//! 2. Material binning (compute): per-class pixel counts, prefix sum,
-//!    per-class pixel lists and indirect dispatch arguments.
-//! 3. `vg_shade` (compute, one indirect dispatch per class): interpolates the
-//!    attribute stream with analytic UV derivatives and evaluates the material
-//!    through **the classic G-buffer's own evaluator** (its WGSL is spliced
-//!    out of `helio-pass-gbuffer/shaders/gbuffer.wgsl` at build time, template
-//!    overrides included), writing all eight G-buffer targets by storage
-//!    texture, velocity included. A compute shader has no `front_facing`, so
+//!    the resolved depth `R32Float`, and each pixel's material program: the
+//!    row's material class and graph, looked up in the frame's program table
+//!    ([`VgShade::set_programs`]).
+//! 2. `vg_shade` (compute): a kernel of the materials' compute evaluation
+//!    ([`helio_mats::compute`], [`shader_source::kernel`]) over the screen's
+//!    pixels, binned there by program, one dispatch a program. It
+//!    interpolates the attribute stream with analytic UV derivatives and
+//!    evaluates the material through **the classic G-buffer's own
+//!    evaluator** (its WGSL is spliced out of
+//!    `helio-pass-gbuffer/shaders/gbuffer.wgsl` at build time; the material's
+//!    template and graph are composed after it as into the G-buffer's), writing
+//!    all eight G-buffer targets by storage texture, velocity included. A
+//!    pixel whose program is not compiled yet takes the table-driven one for
+//!    those frames. A compute shader has no `front_facing`, so
 //!    it derives the facing the rasterizer would report from the triangle's
 //!    clip positions and turns a two-sided material's back-face normal as the
 //!    classic fragment does (`tests/back_face.rs`).
-//! 4. Final depth (render pass): a fullscreen triangle writes `Depth32Float`
+//! 3. Final depth (render pass): a fullscreen triangle writes `Depth32Float`
 //!    with `frag_depth`, depth-tested `>=` against the classic depth.
 //!
 //! The pass is driven through [`VgShade::encode`] with explicit resources
@@ -34,28 +39,43 @@ pub mod cpu_ref;
 mod debug;
 pub mod graph;
 pub use debug::{debug_source, VgShadeDebug, DEBUG_WGSL};
-pub use graph::VgShadePass;
+pub use graph::{VgShadePass, VgShadeSources};
 pub use helio_vg_format::debug_view as debug_views;
 
 use bytemuck::{Pod, Zeroable};
-use std::collections::HashMap;
+use helio_mats::compute::{MaterialDispatch, MaterialKernel, MaterialKernels, MaterialPoints};
+use helio_mats::MaterialPrograms;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 
-/// Material classes are binned into this many bins; the last bin takes every
-/// class `>= BIN_COUNT - 1`. Each bin runs its own pipeline (the template for
-/// that class).
-pub const BIN_COUNT: u32 = 16;
 /// Words per `static_objects` row (240 bytes).
 pub const OBJECT_ROW_WORDS: u32 = 60;
-/// Workgroups per dispatch row of the shade dispatches (`vg_bin.wgsl`).
-pub const SHADE_ROW_GROUPS: u32 = 32768;
-/// Marks "no VG pixel" in the vis payload and per-pixel material rows.
+/// Marks "no VG pixel" in the vis payload and the per-pixel programs
+/// (`MATERIAL_POINT_NONE` of the materials' binning).
 pub const INVALID: u32 = u32::MAX;
+/// Workgroups of the shade's dispatches wrap at this many along x
+/// (`MATERIAL_ROW_GROUPS`).
+const ROW_GROUPS: u32 = 32768;
+/// The fewest rows of the program table (`vg_resolve.wgsl`'s `program_table`).
+const MIN_PROGRAM_ROWS: usize = 16;
 
 pub const RESOLVE_WGSL: &str = include_str!("../shaders/vg_resolve.wgsl");
-pub const BIN_WGSL: &str = include_str!("../shaders/vg_bin.wgsl");
 pub const SHADE_WGSL: &str = include_str!("../shaders/vg_shade.wgsl");
+/// The shade's points as the materials' binning reads them.
+pub const POINTS_WGSL: &str = include_str!("../shaders/vg_shade_points.wgsl");
 pub const DEPTH_WGSL: &str = include_str!("../shaders/vg_depth.wgsl");
 pub const COMMON_WGSL: &str = include_str!("../shaders/vg_common.wgsl");
+/// [`COMMON_WGSL`] with what it needs composed before it: the row accessor
+/// `vgs_row` / `vgs_row_read` (`static_objects` or `vg_composed_words`,
+/// `helio_vg_format::object_words_wgsl`) and the composed parts' rules
+/// (`helio_vg_format::composed`).
+pub fn common_wgsl() -> String {
+    format!(
+        "{}\n{}\n{COMMON_WGSL}",
+        helio_vg_format::object_words_wgsl("vgs_row", OBJECT_ROW_WORDS, "static_objects", "vg_composed_words"),
+        helio_vg_format::composed::wgsl()
+    )
+}
 /// The shared vertex decode (positions, indices, attributes): `helio_vg_format::DECODE_WGSL`
 /// followed by `DECODE_ATTR_WGSL`. The shade shaders declare `vg_page_pool` and
 /// `vg_asset_quant` themselves.
@@ -83,7 +103,7 @@ struct VgShadeParams {
     width: u32,
     height: u32,
     flags: u32,
-    bin_count: u32,
+    _p: u32,
     pixel_count: u32,
     _pad: [u32; 3],
 }
@@ -133,15 +153,10 @@ pub mod shader_source {
     /// `vis_resolve` module.
     pub fn resolve(decode: &str) -> String {
         format!(
-            "{}\n{COMMON_WGSL}\n{decode}\n{RESOLVE_WGSL}",
-            helio_vg_format::WGSL
+            "{}\n{}\n{decode}\n{RESOLVE_WGSL}",
+            helio_vg_format::WGSL,
+            common_wgsl()
         )
-    }
-
-    /// Material binning module (`bin_count`, `bin_scan`, `bin_scatter`).
-    pub fn bin() -> String {
-        // The material row's words (the materials' snippet).
-        format!("{}\n{BIN_WGSL}", helio_mats::MATERIAL_ROW_SNIPPET.source)
     }
 
     /// Final depth module (`vs_main`, `fs_main`).
@@ -149,13 +164,15 @@ pub mod shader_source {
         format!("{}\n{}", helio_vg_format::WGSL, DEPTH_WGSL)
     }
 
-    /// The shade module as a drawer program: the G-buffer program's view
-    /// declarations, `vg_shade.wgsl` and the G-buffer's `compute_velocity`,
-    /// over the materials' snippets (the row, `material_surface`, specular
-    /// anti-aliasing). A material template's surface function is composed
-    /// after it (`RadiantTemplate::compose`), as into the G-buffer's;
-    /// `textureSample` is still the materials' implicit call, lowered by
-    /// [`shade`] (`helio_mats::shader::explicit_gradients`).
+    /// The shade module as a material kernel's program: the G-buffer
+    /// program's view declarations, `vg_shade.wgsl` and the G-buffer's
+    /// `compute_velocity`, over the materials' snippets (the row,
+    /// `material_surface`, specular anti-aliasing) and the compute
+    /// evaluation's dispatch. A material template's surface function and graph
+    /// are composed after it (`RadiantTemplate::compose`), as into the
+    /// G-buffer's; `textureSample` is still the materials' implicit call,
+    /// lowered by [`helio_mats::compute::kernel_source`]
+    /// (`helio_mats::shader::explicit_gradients`).
     pub fn shade_program(decode: &str) -> String {
         let gbuffer = GBUFFER_WGSL.replace("\r\n", "\n");
         // Globals (the camera is the prelude's).
@@ -176,30 +193,239 @@ pub mod shader_source {
 //!use material_gradients
 //!use frame_surface
 //!use frame_motion
+//!use material_bin_layout
+//!use material_dispatch
 {}
-{COMMON_WGSL}
+{}
 {decode}
 {declarations}
 {SHADE_WGSL}
 {velocity}",
             helio_mats::SPECULAR_AA_MARKER,
-            helio_vg_format::WGSL
+            helio_vg_format::WGSL,
+            common_wgsl()
         )
     }
 
-    /// The final shade module for one material template.
+    /// The shade as a kernel of the materials' compute evaluation, for the
+    /// vertex decode `decode`. A kernel's program is `'static`: each distinct
+    /// decode's program is made once a process and kept (there is one, the
+    /// shared decode, outside tests).
+    pub fn kernel(decode: &str) -> MaterialKernel {
+        static PROGRAMS: Mutex<Vec<(String, &'static str)>> = Mutex::new(Vec::new());
+        let mut programs = PROGRAMS.lock().unwrap_or_else(|e| e.into_inner());
+        let program = match programs.iter().find(|(d, _)| d == decode) {
+            Some((_, program)) => *program,
+            None => {
+                let program: &'static str = Box::leak(shade_program(decode).into_boxed_str());
+                programs.push((decode.to_string(), program));
+                program
+            }
+        };
+        MaterialKernel {
+            label: "VgShade vg_shade",
+            program,
+            entry: "vg_shade",
+            snippets: &[helio_frame_api::gbuffer::MOTION_SNIPPET],
+            points: POINTS_WGSL,
+            point_snippets: &[],
+            variants: &[&[]],
+        }
+    }
+
+    /// The final shade module for one material template and graph (empty:
+    /// none): what a program compiles.
     pub fn shade(
         template: &helio_mats::RadiantTemplate,
+        graph: &str,
         binding: helio_mats::MaterialBindingConfig,
         decode: &str,
     ) -> String {
-        let composed = template.compose(
-            &shade_program(decode),
-            "",
-            binding,
-            &[helio_frame_api::gbuffer::MOTION_SNIPPET],
+        helio_mats::compute::kernel_source(&kernel(decode), template, graph, binding)
+    }
+
+    /// The binning module of the shade's points.
+    pub fn binning(decode: &str) -> String {
+        helio_mats::compute::binning_source(&kernel(decode))
+    }
+}
+
+/// The table [`VgShade::set_programs`] uploads: `(class, graph hash low,
+/// high, program)` rows, open-addressed at [`program_slot`] with linear
+/// probing, a power-of-two count of rows at most half full and at least
+/// `min_rows` (a power of two); an empty row's
+/// program is [`INVALID`]. `vg_resolve.wgsl`'s `vgs_program_of` reads it.
+pub fn program_table_rows(programs: &MaterialPrograms, min_rows: usize) -> Vec<[u32; 4]> {
+    let keyed = programs.programs().len();
+    let rows = (keyed * 2).next_power_of_two().max(min_rows).max(MIN_PROGRAM_ROWS);
+    let mut table = vec![[0, 0, 0, INVALID]; rows];
+    for (index, program) in programs.programs().iter().enumerate() {
+        let class = program.template & 0xffff;
+        let (lo, hi) = (program.graph_hash as u32, (program.graph_hash >> 32) as u32);
+        // The default class without a graph is program 0 without a lookup.
+        if class == 0 && program.graph_hash == 0 {
+            continue;
+        }
+        let mut slot = program_slot(class, lo, hi) as usize & (rows - 1);
+        while table[slot][3] != INVALID {
+            if table[slot][..3] == [class, lo, hi] {
+                break;
+            }
+            slot = (slot + 1) & (rows - 1);
+        }
+        if table[slot][3] == INVALID {
+            table[slot] = [class, lo, hi, index as u32];
+        }
+    }
+    table
+}
+
+/// The program table's hash of a key (`vgs_program_hash`, its twin).
+pub fn program_slot(class: u32, lo: u32, hi: u32) -> u32 {
+    let mut h = lo ^ hi.wrapping_mul(0x9E37_79B1) ^ class.wrapping_mul(0x85EB_CA77);
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x045D_9F3B);
+    h ^= h >> 13;
+    h
+}
+
+/// The shade's material kernels: the layouts its bind groups are made for,
+/// and, once a worker has built them (the table-driven program compiles
+/// there: it is long, every material class's surface), the programs. Clones
+/// share them: every run of a renderer shades with one set, so a program
+/// compiles once ([`VgShadeSources::kernels`]).
+#[derive(Clone)]
+pub struct VgShadeKernels(Arc<KernelSlot>);
+
+struct KernelSlot {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    templates: Option<helio_mats::SharedTemplateRegistry>,
+    kernel: MaterialKernel,
+    /// The kernel's group 0.
+    shade_layout: wgpu::BindGroupLayout,
+    /// The binning's group 0 (`vg_shade_points.wgsl`).
+    points_layout: wgpu::BindGroupLayout,
+    started: AtomicBool,
+    /// 1 while the worker builds them ([`VgShade::pipelines_probe`]).
+    pending: Arc<AtomicU32>,
+    built: Arc<Mutex<Option<Arc<MaterialKernels>>>>,
+}
+
+impl VgShadeKernels {
+    /// Kernels of the shared decode over `templates` (the built-in classes
+    /// without), not built until [`Self::start`].
+    pub fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        templates: Option<helio_mats::SharedTemplateRegistry>,
+    ) -> Self {
+        Self::with_decode(device, queue, templates, &shared_decode())
+    }
+
+    fn with_decode(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        templates: Option<helio_mats::SharedTemplateRegistry>,
+        decode: &str,
+    ) -> Self {
+        use helio_frame_api::gbuffer as G;
+        let mut s0 = vec![storage_entry(0, true), uniform_entry(1)];
+        s0.extend((2..=8).map(|b| storage_entry(b, true)));
+        s0.push(uniform_entry(9));
+        s0.push(texture_entry(10, CS, UINT));
+        s0.push(texture_entry(11, CS, UNFILTERABLE));
+        s0.push(storage_entry(12, true));
+        s0.push(storage_entry(13, true));
+        s0.push(uniform_entry(14));
+        // 15, 16: composed rows and part table.
+        s0.push(storage_entry(15, true));
+        s0.push(storage_entry(16, true));
+        // The frame's G-buffer targets, written as storage.
+        for (binding, format) in [
+            (17, G::ALBEDO_FORMAT),
+            (18, G::NORMAL_FORMAT),
+            (19, G::ORM_FORMAT),
+            (20, G::EMISSIVE_FORMAT),
+            (21, G::SSS_FORMAT),
+            (22, G::EXTRA_FORMAT),
+            (23, G::VELOCITY_FORMAT),
+        ] {
+            s0.push(storage_texture_entry(binding, format.to_wgpu()));
+        }
+        let shade_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("VgShade shade 0"),
+            entries: &s0,
+        });
+        let points_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("VgShade points"),
+            entries: &[uniform_entry(0), storage_entry(1, true)],
+        });
+        Self(Arc::new(KernelSlot {
+            device: device.clone(),
+            queue: queue.clone(),
+            templates,
+            kernel: shader_source::kernel(decode),
+            shade_layout,
+            points_layout,
+            started: AtomicBool::new(false),
+            pending: Arc::new(AtomicU32::new(0)),
+            built: Arc::new(Mutex::new(None)),
+        }))
+    }
+
+    /// Starts building the kernels on a registered task
+    /// ([`helio_tasks::submit`]), once; later calls do nothing.
+    pub fn start(&self) {
+        if self.0.started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let slot = &self.0;
+        let (device, queue, templates, kernel) =
+            (slot.device.clone(), slot.queue.clone(), slot.templates.clone(), slot.kernel);
+        let (shade_layout, points_layout) = (slot.shade_layout.clone(), slot.points_layout.clone());
+        let (pending, built) = (Arc::clone(&slot.pending), Arc::clone(&slot.built));
+        pending.fetch_add(1, Ordering::AcqRel);
+        helio_tasks::submit(
+            helio_tasks::JobSpec::new("Compile VG shade pipelines").owner("meshes"),
+            move |_| {
+                let kernels = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    MaterialKernels::new(&device, &queue, templates, kernel, &shade_layout, &points_layout)
+                }));
+                // A rejected program leaves the pixels unshaded (the panic was
+                // reported) rather than a frame waiting forever.
+                *built.lock().unwrap_or_else(|e| e.into_inner()) = kernels.ok().map(Arc::new);
+                pending.fetch_sub(1, Ordering::AcqRel);
+            },
         );
-        helio_mats::shader::explicit_gradients(&composed, binding.uses_binding_arrays())
+    }
+
+    /// The kernels, once built.
+    pub fn ready(&self) -> Option<Arc<MaterialKernels>> {
+        self.0.built.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Whether no build is running (started and landed, or not started).
+    pub fn probe(&self) -> impl Fn() -> bool + Send + Sync + 'static {
+        let pending = Arc::clone(&self.0.pending);
+        move || pending.load(Ordering::Acquire) == 0
+    }
+
+    /// Starts the build if it is not and waits for it: for a run nothing
+    /// else draws meanwhile, tests and tools.
+    pub fn wait(&self) {
+        self.start();
+        while self.0.pending.load(Ordering::Acquire) != 0 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    /// Blocks until every program asked for so far has compiled: tests and
+    /// tools, never a frame.
+    pub fn wait_programs(&self) {
+        if let Some(kernels) = self.ready() {
+            kernels.wait();
+        }
     }
 }
 
@@ -228,6 +454,9 @@ pub struct VgShadeInputs<'a> {
     pub camera: &'a wgpu::Buffer,
     pub static_objects: &'a wgpu::Buffer,
     pub coordinate_spaces: &'a wgpu::Buffer,
+    /// `vg_composed_objects` and `vg_composed_parts` (`helio_vg_format::composed`): what
+    /// `INST_COMPOSED` instances read; `None` binds stand-ins (never read).
+    pub composed: Option<(&'a wgpu::Buffer, &'a wgpu::Buffer)>,
     pub coordinate_spaces_prev: &'a wgpu::Buffer,
     pub materials: &'a wgpu::Buffer,
     pub material_textures: helio_mats::MaterialTextureBindings<'a>,
@@ -286,26 +515,25 @@ struct Size {
 /// The pass. Create once per device; call [`Self::resize`] when the target
 /// size changes (the first `encode` does it too).
 pub struct VgShade {
-    binding: helio_mats::MaterialBindingConfig,
-    /// Group 1 of shading, which holds the texture table.
-    materials_group: helio_core::gpu_cache::BindGroupSlot,
-    decode: String,
-    templates: Option<helio_mats::SharedTemplateRegistry>,
-    bin_mask: Option<u32>,
+    queue: wgpu::Queue,
 
     resolve_bgl0: wgpu::BindGroupLayout,
     resolve_bgl1: wgpu::BindGroupLayout,
     resolve_pipeline: helio_core::shader::DeferredCompute,
-    bin_bgl: wgpu::BindGroupLayout,
-    bin_count_pipeline: helio_core::shader::DeferredCompute,
-    bin_scan_pipeline: helio_core::shader::DeferredCompute,
-    bin_scatter_pipeline: helio_core::shader::DeferredCompute,
-    shade_bgl0: wgpu::BindGroupLayout,
-    shade_bgl1: wgpu::BindGroupLayout,
-    shade_bgl2: wgpu::BindGroupLayout,
-    shade_layout: wgpu::PipelineLayout,
-    shade_modules: HashMap<u32, wgpu::ShaderModule>,
-    shade_pipelines: Vec<Option<helio_core::shader::DeferredCompute>>,
+    /// The material kernels, shared with the renderer's other runs.
+    kernels: VgShadeKernels,
+    /// The evaluation over this pass's pixels, once the kernels are built.
+    dispatch: Option<MaterialDispatch>,
+    /// The frame's programs ([`Self::set_programs`]) and their table.
+    programs: MaterialPrograms,
+    program_table: wgpu::Buffer,
+    programs_uploaded: bool,
+    /// The shade's dispatch over every pixel (64 a workgroup).
+    point_args: wgpu::Buffer,
+    /// The run's owner draws classic until the kernels are built
+    /// ([`Self::set_classic_while_compiling`]); without one the first shade
+    /// waits for them, as nothing else would draw those pixels.
+    classic_while_compiling: bool,
     depth_bgl: wgpu::BindGroupLayout,
     depth_pipeline: helio_core::shader::DeferredRender,
     /// The final depth of a run drawn through another space ([`Self::with_remaps`]):
@@ -316,16 +544,15 @@ pub struct VgShade {
 
     params: wgpu::Buffer,
     globals: wgpu::Buffer,
-    bins: wgpu::Buffer,
-    dispatch_args: wgpu::Buffer,
     dummy_keys: wgpu::Buffer,
     dummy_view_remaps: wgpu::Buffer,
+    /// Bound as the composed rows and part table while none are published.
+    dummy_composed: (wgpu::Buffer, wgpu::Buffer),
     dummy_rt_payload: wgpu::TextureView,
     dummy_rt_depth: wgpu::TextureView,
 
     size: Option<Size>,
-    pixel_material: Option<wgpu::Buffer>,
-    pixel_list: Option<wgpu::Buffer>,
+    pixel_program: Option<wgpu::Buffer>,
     payload_view: Option<wgpu::TextureView>,
     depth_view: Option<wgpu::TextureView>,
     payload_tex: Option<wgpu::Texture>,
@@ -402,12 +629,12 @@ const DEPTH: wgpu::TextureSampleType = wgpu::TextureSampleType::Depth;
 const CS: wgpu::ShaderStages = wgpu::ShaderStages::COMPUTE;
 
 impl VgShade {
-    pub fn new(device: &wgpu::Device) -> Self {
-        Self::with_decode(device, &shared_decode())
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+        Self::with_decode(device, queue, &shared_decode())
     }
 
     /// The shading of a run drawn through another space
-    /// (`helio_vg_format::VgRun::remapped`): its final depth tags each pixel
+    /// (`helio_vg_format::VgRun::chained`): its final depth tags each pixel
     /// with its instance's remap ([`VgShadeInputs::remaps`]).
     pub fn with_remaps(mut self, device: &wgpu::Device) -> Self {
         let f = wgpu::ShaderStages::FRAGMENT;
@@ -477,8 +704,7 @@ impl VgShade {
 
     /// As [`Self::new`] with an explicit vertex-decode include (default:
     /// [`shared_decode`]).
-    pub fn with_decode(device: &wgpu::Device, decode: &str) -> Self {
-        let binding = helio_mats::MaterialBindingConfig::for_device(device);
+    pub fn with_decode(device: &wgpu::Device, queue: &wgpu::Queue, decode: &str) -> Self {
         let module = |label: &str, source: String| {
             helio_core::shader::module(device, label, source.as_str())
         };
@@ -489,6 +715,11 @@ impl VgShade {
         e0.push(storage_entry(10, false));
         e0.push(storage_entry(11, true));
         e0.push(storage_entry(12, true));
+        // 13, 14: composed rows and part table.
+        e0.push(storage_entry(13, true));
+        e0.push(storage_entry(14, true));
+        // 15: the program table.
+        e0.push(storage_entry(15, true));
         let resolve_bgl0 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("VgShade resolve 0"),
             entries: &e0,
@@ -531,76 +762,6 @@ impl VgShade {
             &resolve_module,
             "vis_resolve",
         );
-
-        // ── binning ──
-        let bin_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("VgShade bin"),
-            entries: &[
-                uniform_entry(0),
-                storage_entry(1, true),
-                storage_entry(2, true),
-                storage_entry(3, false),
-                storage_entry(4, false),
-                storage_entry(5, false),
-            ],
-        });
-        let bin_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("VgShade bin"),
-            bind_group_layouts: &[Some(&bin_bgl)],
-            immediate_size: 0,
-        });
-        let bin_module = module("VgShade bin", shader_source::bin());
-        let bin_count_pipeline =
-            compute("VgShade bin_count", &bin_layout, &bin_module, "bin_count");
-        let bin_scan_pipeline = compute("VgShade bin_scan", &bin_layout, &bin_module, "bin_scan");
-        let bin_scatter_pipeline = compute(
-            "VgShade bin_scatter",
-            &bin_layout,
-            &bin_module,
-            "bin_scatter",
-        );
-
-        // ── shade ──
-        let mut s0 = vec![storage_entry(0, true), uniform_entry(1)];
-        s0.extend((2..=8).map(|b| storage_entry(b, true)));
-        s0.push(uniform_entry(9));
-        s0.push(storage_entry(10, true));
-        s0.push(storage_entry(11, true));
-        s0.push(storage_entry(12, true));
-        s0.push(storage_entry(13, true));
-        s0.push(uniform_entry(14));
-        let shade_bgl0 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("VgShade shade 0"),
-            entries: &s0,
-        });
-        let mut s1 = vec![storage_entry(0, true), storage_entry(1, true)];
-        binding.append_layout_entries(&mut s1, 2, CS);
-        binding.append_demand_layout_entry(&mut s1, 2, CS);
-        let shade_bgl1 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("VgShade shade 1 (materials)"),
-            entries: &s1,
-        });
-        use helio_frame_api::gbuffer as G;
-        let shade_bgl2 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("VgShade shade 2 (payload, targets)"),
-            entries: &[
-                texture_entry(0, CS, UINT),
-                texture_entry(1, CS, UNFILTERABLE),
-                // The frame's G-buffer targets, written as storage.
-                storage_texture_entry(2, G::ALBEDO_FORMAT.to_wgpu()),
-                storage_texture_entry(3, G::NORMAL_FORMAT.to_wgpu()),
-                storage_texture_entry(4, G::ORM_FORMAT.to_wgpu()),
-                storage_texture_entry(5, G::EMISSIVE_FORMAT.to_wgpu()),
-                storage_texture_entry(6, G::SSS_FORMAT.to_wgpu()),
-                storage_texture_entry(7, G::EXTRA_FORMAT.to_wgpu()),
-                storage_texture_entry(8, G::VELOCITY_FORMAT.to_wgpu()),
-            ],
-        });
-        let shade_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("VgShade shade"),
-            bind_group_layouts: &[Some(&shade_bgl0), Some(&shade_bgl1), Some(&shade_bgl2)],
-            immediate_size: 0,
-        });
 
         // ── final depth ──
         let depth_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -665,15 +826,20 @@ impl VgShade {
             std::mem::size_of::<VgShadeGlobals>() as u64,
             wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         );
-        let bins = buffer(
-            "VgShade bins",
-            u64::from(BIN_COUNT) * 16,
-            storage | wgpu::BufferUsages::COPY_SRC,
+        let program_table = buffer(
+            "VgShade program table",
+            (MIN_PROGRAM_ROWS * 16) as u64,
+            storage,
         );
-        let dispatch_args = buffer(
-            "VgShade dispatch args",
-            u64::from(BIN_COUNT) * 16,
-            storage | wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_SRC,
+        queue.write_buffer(
+            &program_table,
+            0,
+            bytemuck::cast_slice(&program_table_rows(&MaterialPrograms::default(), MIN_PROGRAM_ROWS)),
+        );
+        let point_args = buffer(
+            "VgShade point dispatch",
+            12,
+            wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
         );
         let dummy_keys = buffer("VgShade empty keys", 8, storage);
         let dummy_view_remaps = buffer(
@@ -701,39 +867,37 @@ impl VgShade {
         };
 
         Self {
-            binding,
-            materials_group: Default::default(),
-            decode: decode.to_string(),
-            templates: None,
-            bin_mask: None,
+            queue: queue.clone(),
             resolve_bgl0,
             resolve_bgl1,
             resolve_pipeline,
-            bin_bgl,
-            bin_count_pipeline,
-            bin_scan_pipeline,
-            bin_scatter_pipeline,
-            shade_bgl0,
-            shade_bgl1,
-            shade_bgl2,
-            shade_layout,
-            shade_modules: HashMap::new(),
-            shade_pipelines: (0..BIN_COUNT).map(|_| None).collect(),
+            kernels: VgShadeKernels::with_decode(device, queue, None, decode),
+            dispatch: None,
+            programs: MaterialPrograms::default(),
+            program_table,
+            programs_uploaded: true,
+            point_args,
+            classic_while_compiling: false,
             depth_bgl,
             depth_pipeline,
             depth_remapped: None,
             params,
             globals,
-            bins,
-            dispatch_args,
             dummy_keys,
             dummy_view_remaps,
+            dummy_composed: (
+                buffer("VgShade no composed rows", u64::from(OBJECT_ROW_WORDS) * 4, storage),
+                buffer(
+                    "VgShade no composed parts",
+                    helio_vg_format::composed::stand_in().len() as u64,
+                    storage,
+                ),
+            ),
             dummy_rt_payload: dummy("VgShade no rt payload", wgpu::TextureFormat::Rg32Uint),
             dummy_rt_depth: dummy("VgShade no rt depth", wgpu::TextureFormat::R32Float),
             debug: None,
             size: None,
-            pixel_material: None,
-            pixel_list: None,
+            pixel_program: None,
             payload_view: None,
             depth_view: None,
             source_view: None,
@@ -743,20 +907,52 @@ impl VgShade {
         }
     }
 
-    /// Share the renderer's material template registry (custom classes).
-    /// Without one, the built-in templates are used.
-    pub fn set_template_registry(&mut self, registry: helio_mats::SharedTemplateRegistry) {
-        self.templates = Some(registry);
-        self.shade_modules.clear();
-        self.shade_pipelines.iter_mut().for_each(|p| *p = None);
+    /// Whether the shade's kernels are built: what a run's gate watches
+    /// (`helio_vg_format::VgRunGate::watch`), so its owner draws classic
+    /// until then.
+    pub fn pipelines_probe(&self) -> impl Fn() -> bool + Send + Sync + 'static {
+        self.kernels.probe()
     }
 
-    /// Restrict shading to the material-class bins in `mask` (bit `b` = bin
-    /// `b`), so only classes that exist in the scene compile a pipeline. The
-    /// default is every bin with a registered template.
-    pub fn set_bin_mask(&mut self, mask: u32) {
-        self.bin_mask = Some(mask);
+    /// The kernels this pass shades with.
+    pub fn kernels(&self) -> &VgShadeKernels {
+        &self.kernels
     }
+
+    /// Shade with `kernels` (the renderer's, shared by its runs) from the next
+    /// frame.
+    pub fn set_kernels(&mut self, kernels: VgShadeKernels) {
+        self.kernels = kernels;
+        self.dispatch = None;
+    }
+
+    /// The material programs the frame's virtual geometry may name (the
+    /// owners' material keys: [`VgShadePass`] lists them), so they compile
+    /// before they are needed and each pixel finds its own. A pixel whose
+    /// program is not listed, or not compiled yet, is shaded by the
+    /// table-driven program.
+    pub fn set_programs(&mut self, programs: &MaterialPrograms) {
+        if *programs != self.programs {
+            self.programs = programs.clone();
+            self.programs_uploaded = false;
+        }
+    }
+
+    /// The run's owner draws its instances classic while the shade pipelines
+    /// compile (it watches [`Self::pipelines_probe`]), so a frame never waits
+    /// for them.
+    pub fn set_classic_while_compiling(&mut self, on: bool) {
+        self.classic_while_compiling = on;
+    }
+
+    fn composed_words<'a>(&'a self, inputs: &VgShadeInputs<'a>) -> &'a wgpu::Buffer {
+        inputs.composed.map_or(&self.dummy_composed.0, |c| c.0)
+    }
+
+    fn composed_parts<'a>(&'a self, inputs: &VgShadeInputs<'a>) -> &'a wgpu::Buffer {
+        inputs.composed.map_or(&self.dummy_composed.1, |c| c.1)
+    }
+
 
     /// The unified payload (`Rg32Uint`: id, `bary_pack`) of the last encode.
     pub fn payload_view(&self) -> Option<&wgpu::TextureView> {
@@ -779,16 +975,15 @@ impl VgShade {
     pub fn resolved_depth_texture(&self) -> Option<&wgpu::Texture> {
         self.depth_tex.as_ref()
     }
-    /// Per-bin `[offset, count, cursor, _]`, for tools and tests.
-    pub fn bins_buffer(&self) -> &wgpu::Buffer {
-        &self.bins
+    /// Each pixel's material program of the last encode (an index of
+    /// [`Self::set_programs`]' list, [`INVALID`] for none), for tools and tests.
+    pub fn pixel_program_buffer(&self) -> Option<&wgpu::Buffer> {
+        self.pixel_program.as_ref()
     }
-    /// Per-bin indirect dispatch arguments.
-    pub fn dispatch_args_buffer(&self) -> &wgpu::Buffer {
-        &self.dispatch_args
-    }
-    pub fn pixel_list_buffer(&self) -> Option<&wgpu::Buffer> {
-        self.pixel_list.as_ref()
+    /// The bins of the last frame's evaluation (1: every pixel took the
+    /// table-driven program).
+    pub fn bin_count(&self) -> usize {
+        self.dispatch.as_ref().map_or(0, MaterialDispatch::bin_count)
     }
 
     /// (Re)create the size-dependent resources.
@@ -827,8 +1022,11 @@ impl VgShade {
                 view_formats: &[],
             })
         };
-        self.pixel_material = Some(buf("VgShade pixel material"));
-        self.pixel_list = Some(buf("VgShade pixel list"));
+        self.pixel_program = Some(buf("VgShade pixel program"));
+        // The shade's dispatch over every pixel, 64 a workgroup.
+        let groups = (pixels.div_ceil(64)) as u32;
+        let args = [groups.min(ROW_GROUPS), groups.div_ceil(ROW_GROUPS).max(1), 1];
+        self.queue.write_buffer(&self.point_args, 0, bytemuck::cast_slice(&args));
         let payload = tex("VgShade payload", wgpu::TextureFormat::Rg32Uint);
         let depth = tex("VgShade resolved depth", wgpu::TextureFormat::R32Float);
         let source = tex("VgShade pixel source", wgpu::TextureFormat::R32Uint);
@@ -841,78 +1039,52 @@ impl VgShade {
         self.size = Some(Size { width, height });
     }
 
-    fn registry_class_bins(&self) -> u32 {
-        match &self.templates {
-            Some(shared) => {
-                let reg = shared.read().unwrap();
-                reg.keys()
-                    .into_iter()
-                    .filter(|k| *k < BIN_COUNT)
-                    .fold(0u32, |m, k| m | 1 << k)
-            }
-            None => helio_mats::RadiantTemplateRegistry::new()
-                .keys()
-                .into_iter()
-                .filter(|k| *k < BIN_COUNT)
-                .fold(0u32, |m, k| m | 1 << k),
+    /// Takes the kernels' evaluation once they are built, starting their
+    /// build if it has not been.
+    ///
+    /// A run whose owner draws classic meanwhile
+    /// ([`Self::set_classic_while_compiling`]) shades nothing until then; any
+    /// other run waits here for what is left of the build, as nothing else
+    /// would draw its pixels.
+    fn ensure_dispatch(&mut self, device: &wgpu::Device) {
+        if self.dispatch.is_some() {
+            return;
+        }
+        if self.classic_while_compiling {
+            self.kernels.start();
+        } else {
+            self.kernels.wait();
+        }
+        if let Some(kernels) = self.kernels.ready() {
+            let mut dispatch = MaterialDispatch::new(device, kernels, 0);
+            // A frame's pixels say nothing of the next one's: every ready
+            // program takes a bin (an empty bin dispatches nothing), so a
+            // material coming into view is never shaded by the table first.
+            dispatch.bin_every_program();
+            self.dispatch = Some(dispatch);
         }
     }
 
-    fn ensure_shade_pipelines(&mut self, device: &wgpu::Device) {
-        let mask = self.bin_mask.unwrap_or_else(|| self.registry_class_bins()) | 1;
-        for bin in 0..BIN_COUNT {
-            if mask & (1 << bin) == 0 || self.shade_pipelines[bin as usize].is_some() {
-                continue;
-            }
-            // A bin without a registered template shades as class 0.
-            let class = match &self.templates {
-                Some(shared) if shared.read().unwrap().get(bin).is_some() => bin,
-                None if helio_mats::RadiantTemplateRegistry::new()
-                    .get(bin)
-                    .is_some() =>
-                {
-                    bin
-                }
-                _ => 0,
-            };
-            if !self.shade_modules.contains_key(&class) {
-                let source = match &self.templates {
-                    Some(shared) => {
-                        let reg = shared.read().unwrap();
-                        let template = reg.get(class).expect("class checked above");
-                        shader_source::shade(template, self.binding, &self.decode)
-                    }
-                    None => {
-                        let reg = helio_mats::RadiantTemplateRegistry::new();
-                        let template = reg.get(class).expect("built-in class");
-                        shader_source::shade(template, self.binding, &self.decode)
-                    }
-                };
-                let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("VgShade shade"),
-                    source: wgpu::ShaderSource::Wgsl(source.into()),
-                });
-                self.shade_modules.insert(class, module);
-            }
-            let module = &self.shade_modules[&class];
-            self.shade_pipelines[bin as usize] = Some(helio_core::shader::create_compute_pipeline_deferred(
-                device,
-                wgpu::ComputePipelineDescriptor {
-                    label: Some("VgShade vg_shade"),
-                    layout: Some(&self.shade_layout),
-                    module,
-                    entry_point: Some("vg_shade"),
-                    compilation_options: wgpu::PipelineCompilationOptions {
-                        constants: &[("BIN", f64::from(bin))],
-                        ..Default::default()
-                    },
-                    cache: None,
-                },
-            ));
+    /// Builds the kernels and compiles every program of
+    /// [`Self::set_programs`]' list, waiting for both: tests and tools, never
+    /// a frame.
+    pub fn compile_programs(&mut self, device: &wgpu::Device) {
+        self.kernels.wait();
+        self.ensure_dispatch(device);
+        if let Some(kernels) = self.kernels.ready() {
+            // Asking starts each program's compile.
+            let _ = kernels.outstanding(device, &self.programs);
+            kernels.wait();
         }
     }
 
-    /// Record resolve, binning, shading and the final depth pass.
+    /// Starts building the kernels ([`VgShadeKernels::start`]).
+    pub fn start_pipelines(&mut self) {
+        self.kernels.start();
+    }
+
+    /// Record resolve, shading (binned by material program) and the final
+    /// depth pass.
     ///
     /// Order in the frame: the classic G-buffer pass first (it clears its
     /// targets), then this. Shading overwrites G-buffer pixels only where VG
@@ -947,7 +1119,7 @@ impl VgShade {
         globals: &VgShadeGlobals,
     ) {
         self.resize(device, width, height);
-        self.ensure_shade_pipelines(device);
+        self.ensure_dispatch(device);
         if inputs.debug.is_some() {
             self.ensure_debug(device);
         }
@@ -979,16 +1151,31 @@ impl VgShade {
                 width,
                 height,
                 flags,
-                bin_count: BIN_COUNT,
+                _p: 0,
                 pixel_count: pixels,
                 _pad: [0; 3],
             }),
         );
         queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(globals));
-        encoder.clear_buffer(&self.bins, 0, None);
+        if !self.programs_uploaded {
+            // The table fills the whole buffer (the shader probes its
+            // length), so a smaller list keeps the buffer's row count.
+            let held = (self.program_table.size() / 16) as usize;
+            let rows = program_table_rows(&self.programs, held);
+            let bytes = (rows.len() * 16) as u64;
+            if self.program_table.size() != bytes {
+                self.program_table = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("VgShade program table"),
+                    size: bytes,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+            }
+            queue.write_buffer(&self.program_table, 0, bytemuck::cast_slice(&rows));
+            self.programs_uploaded = true;
+        }
 
-        let pixel_material = self.pixel_material.as_ref().unwrap();
-        let pixel_list = self.pixel_list.as_ref().unwrap();
+        let pixel_program = self.pixel_program.as_ref().unwrap();
         let payload_view = self.payload_view.as_ref().unwrap();
         let depth_view = self.depth_view.as_ref().unwrap();
         let source_view = self.source_view.as_ref().unwrap();
@@ -1041,7 +1228,7 @@ impl VgShade {
                 },
                 wgpu::BindGroupEntry {
                     binding: 10,
-                    resource: buf(pixel_material),
+                    resource: buf(pixel_program),
                 },
                 wgpu::BindGroupEntry {
                     binding: 11,
@@ -1050,6 +1237,18 @@ impl VgShade {
                 wgpu::BindGroupEntry {
                     binding: 12,
                     resource: buf(inputs.dense_mask.unwrap_or(&self.dummy_keys)),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 13,
+                    resource: buf(self.composed_words(&inputs)),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 14,
+                    resource: buf(self.composed_parts(&inputs)),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 15,
+                    resource: buf(&self.program_table),
                 },
             ],
         });
@@ -1105,217 +1304,75 @@ impl VgShade {
             pass.dispatch_workgroups(width.div_ceil(8), height.div_ceil(8), 1);
         }
 
-        // 2. material binning
-        let bin_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("VgShade bin"),
-            layout: &self.bin_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: buf(&self.params),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: buf(pixel_material),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: buf(inputs.materials),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: buf(&self.bins),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: buf(pixel_list),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: buf(&self.dispatch_args),
-                },
-            ],
-        });
-        let groups = pixels.div_ceil(64);
-        let gx = groups.min(4096).max(1);
-        let gy = groups.div_ceil(gx).max(1);
-        for (label, pipeline, dispatch) in [
-            (
-                "VgShade bin_count",
-                &self.bin_count_pipeline,
-                Some((gx, gy)),
-            ),
-            ("VgShade bin_scan", &self.bin_scan_pipeline, None),
-            (
-                "VgShade bin_scatter",
-                &self.bin_scatter_pipeline,
-                Some((gx, gy)),
-            ),
-        ] {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some(label),
-                timestamp_writes: None,
+        // 2. shade: the pixels binned by program, each bin's program over its own
+        if let Some(dispatch) = self.dispatch.as_mut() {
+            dispatch.set_programs(device, Some(&self.programs), |buffer, offset, bytes| {
+                queue.write_buffer(buffer, offset, bytes)
             });
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &bin_group, &[]);
-            match dispatch {
-                Some((x, y)) => pass.dispatch_workgroups(x, y, 1),
-                None => pass.dispatch_workgroups(1, 1, 1),
-            }
-        }
-
-        // 3. shade, one indirect dispatch per material bin
-        let mt = inputs.material_textures;
-        let shade0 = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("VgShade shade 0"),
-            layout: &self.shade_bgl0,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: buf(inputs.camera),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: buf(&self.globals),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: buf(inputs.static_objects),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: buf(inputs.coordinate_spaces),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: buf(inputs.coordinate_spaces_prev),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: buf(inputs.visible),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: buf(inputs.asset_quant),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: buf(inputs.instances),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: buf(inputs.pages),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 9,
-                    resource: buf(&self.params),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 10,
-                    resource: buf(pixel_list),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 11,
-                    resource: buf(&self.bins),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 12,
-                    resource: buf(inputs.rt_visible.unwrap_or(&self.dummy_keys)),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 13,
-                    resource: buf(inputs.remaps.unwrap_or(&self.dummy_keys)),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 14,
-                    resource: buf(inputs.view_remaps.unwrap_or(&self.dummy_view_remaps)),
-                },
-            ],
-        });
-        let mut material_entries = vec![
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: buf(inputs.materials),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: buf(mt.material_textures),
-            },
-        ];
-        self.binding.append_bind_group_entries(
-            &mut material_entries,
-            2,
-            mt.texture_views,
-            mt.sampler,
-            mt.entries,
-            mt.graph_textures,
-        );
-        self.binding
-            .append_demand_bind_group_entry(&mut material_entries, 2, mt.demand);
-        let shade1 = self.materials_group.get(
-            device,
-            &wgpu::BindGroupDescriptor {
-                label: Some("VgShade shade 1"),
-                layout: &self.shade_bgl1,
-                entries: &material_entries,
-            },
-        );
-        let shade2 = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("VgShade shade 2"),
-            layout: &self.shade_bgl2,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: res(payload_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: res(depth_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: res(targets.albedo),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: res(targets.normal),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: res(targets.orm),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: res(targets.emissive),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: res(targets.sss),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: res(targets.extra),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: res(targets.velocity),
-                },
-            ],
-        });
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("VgShade vg_shade"),
-                timestamp_writes: None,
+            let shade0 = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("VgShade shade 0"),
+                layout: &self.kernels.0.shade_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: buf(inputs.camera) },
+                    wgpu::BindGroupEntry { binding: 1, resource: buf(&self.globals) },
+                    wgpu::BindGroupEntry { binding: 2, resource: buf(inputs.static_objects) },
+                    wgpu::BindGroupEntry { binding: 3, resource: buf(inputs.coordinate_spaces) },
+                    wgpu::BindGroupEntry { binding: 4, resource: buf(inputs.coordinate_spaces_prev) },
+                    wgpu::BindGroupEntry { binding: 5, resource: buf(inputs.visible) },
+                    wgpu::BindGroupEntry { binding: 6, resource: buf(inputs.asset_quant) },
+                    wgpu::BindGroupEntry { binding: 7, resource: buf(inputs.instances) },
+                    wgpu::BindGroupEntry { binding: 8, resource: buf(inputs.pages) },
+                    wgpu::BindGroupEntry { binding: 9, resource: buf(&self.params) },
+                    wgpu::BindGroupEntry { binding: 10, resource: res(payload_view) },
+                    wgpu::BindGroupEntry { binding: 11, resource: res(depth_view) },
+                    wgpu::BindGroupEntry {
+                        binding: 12,
+                        resource: buf(inputs.rt_visible.unwrap_or(&self.dummy_keys)),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 13,
+                        resource: buf(inputs.remaps.unwrap_or(&self.dummy_keys)),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 14,
+                        resource: buf(inputs.view_remaps.unwrap_or(&self.dummy_view_remaps)),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 15,
+                        resource: buf(inputs.composed.map_or(&self.dummy_composed.0, |c| c.0)),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 16,
+                        resource: buf(inputs.composed.map_or(&self.dummy_composed.1, |c| c.1)),
+                    },
+                    wgpu::BindGroupEntry { binding: 17, resource: res(targets.albedo) },
+                    wgpu::BindGroupEntry { binding: 18, resource: res(targets.normal) },
+                    wgpu::BindGroupEntry { binding: 19, resource: res(targets.orm) },
+                    wgpu::BindGroupEntry { binding: 20, resource: res(targets.emissive) },
+                    wgpu::BindGroupEntry { binding: 21, resource: res(targets.sss) },
+                    wgpu::BindGroupEntry { binding: 22, resource: res(targets.extra) },
+                    wgpu::BindGroupEntry { binding: 23, resource: res(targets.velocity) },
+                ],
             });
-            pass.set_bind_group(0, &shade0, &[]);
-            pass.set_bind_group(1, &shade1, &[]);
-            pass.set_bind_group(2, &shade2, &[]);
-            for bin in 0..BIN_COUNT {
-                if let Some(pipeline) = &self.shade_pipelines[bin as usize] {
-                    pass.set_pipeline(pipeline);
-                    pass.dispatch_workgroups_indirect(&self.dispatch_args, u64::from(bin) * 16);
-                }
-            }
+            let points = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("VgShade points"),
+                layout: &self.kernels.0.points_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: buf(&self.params) },
+                    wgpu::BindGroupEntry { binding: 1, resource: buf(pixel_program) },
+                ],
+            });
+            dispatch.record(
+                device,
+                encoder,
+                MaterialPoints {
+                    capacity: u64::from(pixels),
+                    kernel: &shade0,
+                    binning: &points,
+                    dispatch: &self.point_args,
+                },
+                Some((inputs.materials, inputs.material_textures)),
+            );
         }
 
         // 3b. the selected debug view, over the albedo just written
@@ -1394,6 +1451,7 @@ impl VgShade {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use helio_mats::MaterialProgram;
     use glam::{Mat4, Vec2, Vec3};
 
     fn validate(name: &str, source: &str) -> naga::Module {
@@ -1422,7 +1480,7 @@ mod tests {
     }
 
     #[test]
-    fn resolve_bin_depth_validate() {
+    fn resolve_binning_depth_validate() {
         let m = validate("vg_resolve", &shader_source::resolve(&shared_decode()));
         assert_eq!(
             struct_size(&m, "VgVisibleCluster"),
@@ -1432,7 +1490,7 @@ mod tests {
             struct_size(&m, "Params"),
             std::mem::size_of::<VgShadeParams>()
         );
-        validate("vg_bin", &shader_source::bin());
+        validate("vg_shade binning", &shader_source::binning(&shared_decode()));
         validate("vg_depth", &shader_source::depth());
     }
 
@@ -1477,7 +1535,7 @@ mod tests {
                     helio_mats::MaterialBindingMode::Expanded
                 };
                 let binding = material_binding(mode, max_textures);
-                let src = shader_source::shade(template, binding, &shared_decode());
+                let src = shader_source::shade(template, "", binding, &shared_decode());
                 assert!(
                     src.contains("textureSampleGrad"),
                     "class {class}: no gradient sampling"
@@ -1504,6 +1562,58 @@ mod tests {
             }
         }
         assert!(checked >= 10);
+        // A graph composed in, as a material graph's program is.
+        let template = registry.get(0).unwrap();
+        let binding = material_binding(helio_mats::MaterialBindingMode::BindingArray, 256);
+        let src = shader_source::shade(
+            template,
+            "    albedo = vec4<f32>(1.0, 0.0, 0.0, 1.0);\n",
+            binding,
+            &shared_decode(),
+        );
+        validate("vg_shade with a graph", &src);
+    }
+
+    #[test]
+    fn every_listed_program_is_found_in_the_table() {
+        let mut programs = MaterialPrograms::default();
+        let keys: Vec<MaterialProgram> = (0..40u64)
+            .map(|i| MaterialProgram {
+                template: (i % 5) as u32,
+                graph_hash: if i % 3 == 0 { 0 } else { i.wrapping_mul(0x9E37_79B9_7F4A_7C15) },
+            })
+            .filter(|p| *p != MaterialProgram::TABLE)
+            .collect();
+        for key in &keys {
+            programs.index(*key);
+        }
+        for min_rows in [MIN_PROGRAM_ROWS, 256] {
+            let table = program_table_rows(&programs, min_rows);
+            assert!(table.len().is_power_of_two() && table.len() >= min_rows);
+            let find = |p: &MaterialProgram| {
+                let (lo, hi) = (p.graph_hash as u32, (p.graph_hash >> 32) as u32);
+                let mut slot = program_slot(p.template, lo, hi) as usize & (table.len() - 1);
+                loop {
+                    let row = table[slot];
+                    if row[3] == INVALID {
+                        return 0;
+                    }
+                    if row[..3] == [p.template, lo, hi] {
+                        return row[3];
+                    }
+                    slot = (slot + 1) & (table.len() - 1);
+                }
+            };
+            for key in &keys {
+                assert_eq!(
+                    programs.programs()[find(key) as usize],
+                    *key,
+                    "{key:?} at {min_rows} rows"
+                );
+            }
+            let absent = MaterialProgram { template: 1, graph_hash: 77 };
+            assert_eq!(find(&absent), 0, "an unlisted key is the table-driven program");
+        }
     }
 
     fn material_binding(

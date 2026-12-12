@@ -34,6 +34,17 @@ fn chain_clip(enabled: bool) -> &'static str {
     }
 }
 
+/// Group 0 ([`BINDINGS`]) with its object accessor `vg_object` (plain and
+/// composed rows, `helio_vg_format::object_row_wgsl`) and the composed parts'
+/// rules (`helio_vg_format::composed`).
+pub fn scene_bindings() -> String {
+    format!(
+        "{BINDINGS}\n{}\n{}",
+        helio_vg_format::object_row_wgsl("vg_object", "VgObject", "vg_objects", "vg_composed_objects"),
+        helio_vg_format::composed::wgsl()
+    )
+}
+
 /// Group 0 bindings 1 (page pool) and 2 (asset quant) read by [`DECODE`].
 pub fn decode_bindings() -> String {
     helio_vg_format::decode_bindings_wgsl(0, 1, 2)
@@ -45,7 +56,8 @@ fn join(parts: &[&str]) -> String {
 
 fn scene(extra: &[&str], clip: bool) -> String {
     let db = decode_bindings();
-    let mut parts: Vec<&str> = vec![FORMAT, BINDINGS, &db, DECODE, chain_clip(clip)];
+    let sb = scene_bindings();
+    let mut parts: Vec<&str> = vec![FORMAT, &sb, &db, DECODE, chain_clip(clip)];
     parts.extend_from_slice(extra);
     join(&parts)
 }
@@ -70,13 +82,14 @@ pub fn tile_raster_source(clip: bool) -> String {
 /// Tier 1 masked module; the alpha bindings are group 1 starting at binding 0.
 pub fn hw_masked_source(binding: helio_mats::MaterialBindingConfig, clip: bool) -> String {
     let db = decode_bindings();
+    let sb = scene_bindings();
     let alpha = helio_mats::vg_alpha::bindings_wgsl(binding, 1, 0);
     format!(
         "{}{}",
         helio_mats::vg_alpha::module_header(binding),
         join(&[
             FORMAT,
-            BINDINGS,
+            &sb,
             &db,
             DECODE,
             chain_clip(clip),
@@ -90,13 +103,14 @@ pub fn hw_masked_source(binding: helio_mats::MaterialBindingConfig, clip: bool) 
 /// Tier 2 masked module (64-bit atomics); the alpha bindings are group 2 starting at binding 0.
 pub fn sw_masked_source(binding: helio_mats::MaterialBindingConfig, clip: bool) -> String {
     let db = decode_bindings();
+    let sb = scene_bindings();
     let alpha = helio_mats::vg_alpha::bindings_wgsl(binding, 2, 0);
     format!(
         "{}{}",
         helio_mats::vg_alpha::module_header(binding),
         join(&[
             FORMAT,
-            BINDINGS,
+            &sb,
             &db,
             DECODE,
             chain_clip(clip),

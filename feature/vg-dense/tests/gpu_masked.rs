@@ -103,6 +103,8 @@ fn setup() -> Option<Setup> {
     let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
+        // `HELIO_TEST_FALLBACK_ADAPTER` set: the software adapter.
+        force_fallback_adapter: std::env::var_os("HELIO_TEST_FALLBACK_ADAPTER").is_some(),
         ..Default::default()
     }))
     .ok()?;
@@ -330,6 +332,7 @@ fn run(s: &Setup, double_sided: bool, flip_front: bool, with_tables: bool) -> Ve
             asset_quant: &quant,
             vg_instances: &instances,
             objects: &objects,
+            composed: None,
         },
     );
     queue.submit(Some(enc.finish()));

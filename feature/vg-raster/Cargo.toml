@@ -8,6 +8,7 @@ license = "MIT OR Apache-2.0"
 [dependencies]
 helio-core      = { workspace = true }
 helio-vg-format = { workspace = true }
+helio-tasks = { workspace = true }
 helio-mats = { workspace = true }
 helio-frame-api = { workspace = true }
 # `mesh_representation`: the switch ratio and dissolve band the fragments test.

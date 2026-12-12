@@ -32,7 +32,9 @@ struct Gpu {
 fn gpu() -> Option<Gpu> {
     let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
     let mut adapter = None;
-    for force_fallback_adapter in [false, true] {
+    // `HELIO_TEST_FALLBACK_ADAPTER` set: the software adapter only.
+    let order = if std::env::var_os("HELIO_TEST_FALLBACK_ADAPTER").is_some() { [true, true] } else { [false, true] };
+    for force_fallback_adapter in order {
         if let Ok(a) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             compatible_surface: None,
@@ -168,6 +170,8 @@ impl Resources {
             demand: VgCullDemand::default(),
             dense_tiles: [1, 1],
             remaps: None,
+            composed_objects: None,
+            composed_parts: None,
         }
     }
 
@@ -468,8 +472,8 @@ fn check_args(out: &PhaseOut, phase: usize, bin_capacity: u32) {
         let (first, count) = out.ranges[b];
         assert_eq!(
             &out.state[a + b * 4..a + b * 4 + 4],
-            &[96 * (b as u32 + 1), count, 0, first],
-            "hw draw args bin {b}"
+            &[96 * (b as u32 + 1), count, 0, 0],
+            "hw draw args bin {b} (the base is the range word, not first_instance)"
         );
         assert_eq!(
             first / bin_capacity,
@@ -1176,10 +1180,11 @@ fn alpha_tested_material_routes_clusters_to_the_masked_bins() {
         assert_eq!(n == 0, b != BIN_HW_MASKED as usize, "bin {b} holds {n}");
     }
     let a = state::ARGS as usize;
-    let (first, count) = out.ranges[BIN_HW_MASKED as usize];
+    let (_, count) = out.ranges[BIN_HW_MASKED as usize];
+    // The draw's base is the range word, not the args' first_instance (0).
     assert_eq!(
         &st[a + 24..a + 28],
-        &[HW_MASKED_VERTICES, count, 0, first],
+        &[HW_MASKED_VERTICES, count, 0, 0],
         "masked draw args"
     );
     assert_eq!(
@@ -2313,4 +2318,161 @@ fn demand_follows_the_instances_and_the_largest_asset() {
         VgCullDemand::default(),
         "no asset, nothing to draw"
     );
+}
+
+// ── Composed instances: the Clade frame report and the forced level ─────────
+
+struct Composed {
+    res: Resources,
+    objs: wgpu::Buffer,
+    parts: wgpu::Buffer,
+}
+
+/// The scene's instances as composed ones: their object rows in the composed table, and a part table
+/// whose only part (row 0, which every synthetic cluster names) is cooked at `level`. `min_part_px`
+/// 0 thins nothing; `forced` is the header's forced level word.
+fn composed_scene(g: &Gpu, s: &Scene, level: u32, forced: u32, min_part_px: f32) -> Composed {
+    use helio_vg_format::composed::{ComposedHeader, ComposedPart, KIND_LEVEL_SHIFT};
+    let mut res = upload(g, s);
+    let inst: Vec<GpuVgInstance> = s
+        .instances
+        .iter()
+        .map(|i| GpuVgInstance { flags: i.inst.flags | INST_COMPOSED, ..i.inst })
+        .collect();
+    res.instances = buf(g, "composed instances", &inst);
+    let mut rows = Vec::new();
+    for r in &s.instances {
+        let m = r.matrix;
+        rows.extend_from_slice(&object_row(m, [m[12], m[13], m[14], 300.0 * r.scale()]));
+    }
+    let objs = buf(g, "composed objects", &rows);
+    // The plant's own pixel error 1 is the cull's tau (1), so the cut is the reference's.
+    let header = ComposedHeader {
+        tuning: [1.0, 1.0, min_part_px, 1.0, 0.0, 0.0, 1.0, 0.0],
+        frame: 0,
+        flags: 0,
+        forced_level: forced,
+        _pad: 0,
+    };
+    let part = ComposedPart {
+        centre: [0.0; 3],
+        radius: 1.0,
+        axis: [0.0; 3],
+        tube_radius: 0.0,
+        piece: 0,
+        kind: level << KIND_LEVEL_SHIFT,
+        level_widen: 1.0,
+        exponents: 0,
+    };
+    let mut table: Vec<u8> = bytemuck::bytes_of(&header).to_vec();
+    table.extend_from_slice(bytemuck::bytes_of(&part));
+    let parts = buf(g, "composed parts", &table);
+    Composed { res, objs, parts }
+}
+
+fn composed_inputs(c: &Composed) -> VgCullInputs<'_> {
+    VgCullInputs { composed_objects: Some(&c.objs), composed_parts: Some(&c.parts), ..c.res.inputs() }
+}
+
+fn composed_frame(g: &Gpu, core: &mut VgCullCore, c: &Composed, eye: [f32; 3]) -> PhaseOut {
+    set_camera(g, &c.res, eye);
+    c.res.reset_feedback(g);
+    let inputs = composed_inputs(c);
+    core.begin_frame(&g.device, &g.queue, &VgCullFrame { width: W, height: H }, &inputs);
+    let mut enc = g.device.create_command_encoder(&Default::default());
+    {
+        let mut rec = CommandRecorder::from_encoder(&mut enc);
+        core.record_phase(&mut rec, &g.device, &g.queue, &c.res.camera, &inputs, None, 0);
+    }
+    g.queue.submit([enc.finish()]);
+    collect(g, core, &c.res, 0).0
+}
+
+fn composed_core(g: &Gpu, report: bool) -> VgCullCore {
+    VgCullCore::new(
+        &g.device,
+        VgCullConfig {
+            two_phase_occlusion: false,
+            initial_bin_capacity: 4096,
+            tile_density_limit: 0.0,
+            prefetch_factor: 1.0,
+            report,
+            ..Default::default()
+        },
+    )
+}
+
+fn report_of(out: &PhaseOut) -> helio_vg_format::report::CladeFrameReport {
+    helio_pass_vg_cull::VgCullStats::report_from_state_words(&out.state).expect("report block")
+}
+
+#[test]
+fn the_clade_report_is_zero_unless_asked_and_then_counts_the_cut_by_level() {
+    let Some(g) = gpu() else {
+        eprintln!("skipping vg-cull GPU test: no adapter");
+        return;
+    };
+    let s = one_instance_scene(false);
+    let c = composed_scene(&g, &s, 3, 0, 0.0);
+    let eye = [31.0, 0.0, 300.0];
+    let v = set_camera(&g, &c.res, eye);
+    let (want, _) = expected(&s, &v, 1.0, VgMode::Auto);
+    assert!(!want.is_empty());
+    let want_triangles = triangle_count(&s, &want);
+
+    // Not asked for: the cut is drawn and the block stays zero.
+    let mut off = composed_core(&g, false);
+    composed_frame(&g, &mut off, &c, [1.0e7, 0.0, 300.0]);
+    let out_off = composed_frame(&g, &mut off, &c, eye);
+    let out = out_off;
+    assert_eq!(out.state[stats_index(stats::EMITTED)] as usize, want.len(), "a composed instance draws the reference's cut");
+    assert_eq!(report_of(&out), Default::default(), "no report asked for: no counter written");
+
+    // Asked for: the same cut, counted at level 3 (the part's), equal to the CPU reference.
+    let mut on = composed_core(&g, true);
+    composed_frame(&g, &mut on, &c, [1.0e7, 0.0, 300.0]);
+    let out_on = composed_frame(&g, &mut on, &c, eye);
+    let (off_items, out) = (out.items, out_on);
+    assert_eq!(out.state[stats_index(stats::EMITTED)] as usize, want.len(), "the report does not change the cut");
+    let r = report_of(&out);
+    assert_eq!(r.level_clusters[3] as usize, want.len());
+    assert_eq!(r.level_triangles[3], want_triangles);
+    assert_eq!(r.totals(), (want.len() as u32, want_triangles), "no other level is counted");
+    assert_eq!(r.instances_walked, 1);
+    assert_eq!((r.instances_not_ready, r.instances_impostor), (0, 0));
+    assert_eq!(r.clusters_kept + r.clusters_thinned, want.len() as u32, "every cluster is judged once");
+    assert_eq!((r.clusters_thinned, r.clusters_enlarged, r.clusters_enlarged_more), (0, 0, 0), "min_part_px 0 thins and enlarges nothing");
+    // The drawn set itself is identical with and without the report.
+    assert_eq!(out.items, off_items);
+}
+
+fn stats_index(i: u32) -> usize {
+    (state::STATS + i) as usize
+}
+
+#[test]
+fn a_forced_level_draws_that_level_of_every_piece_whatever_its_error() {
+    let Some(g) = gpu() else {
+        eprintln!("skipping vg-cull GPU test: no adapter");
+        return;
+    };
+    let s = one_instance_scene(false);
+    let eye = [31.0, 0.0, 300.0];
+    let emitted = |level: u32, forced: u32| -> u32 {
+        let c = composed_scene(&g, &s, level, forced, 0.0);
+        let mut core = composed_core(&g, false);
+        composed_frame(&g, &mut core, &c, [1.0e7, 0.0, 300.0]);
+        let out = composed_frame(&g, &mut core, &c, eye);
+        out.state[stats_index(stats::EMITTED)]
+    };
+    let cut = emitted(3, 0);
+    // The part is cooked at level 3: forcing level 4 (word 5) or any level above draws it only as the
+    // coarsest of its chain, i.e. its root clusters; forcing level 3 (word 4) draws every cluster of it
+    // the traversal reaches; forcing a finer one (words 1 to 3) draws none.
+    let at_level = emitted(3, 4);
+    let coarser_chain_end = emitted(3, 5);
+    assert_eq!(emitted(3, 1), 0);
+    assert_eq!(emitted(3, 3), 0, "a level 3 part is not level 2, and its chain does not end before 2");
+    assert!(at_level > cut, "the forced level ignores the error test: {at_level} vs the cut's {cut}");
+    assert!(coarser_chain_end > 0 && coarser_chain_end < at_level, "only the chain's roots: {coarser_chain_end}");
 }

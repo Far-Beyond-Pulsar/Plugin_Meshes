@@ -13,9 +13,15 @@ pub struct Gpu {
 }
 
 pub fn gpu() -> Option<Gpu> {
-    let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
+    // The editor's flags (no validation layer, which would add indirect-call
+    // validation the editor runs without); `WGPU_BACKEND` picks the backend.
+    let instance = wgpu::Instance::new(
+        wgpu::InstanceDescriptor { flags: wgpu::InstanceFlags::empty(), ..helio_core::wgpu_instance_descriptor() }.with_env(),
+    );
     let mut adapter = None;
-    for force_fallback_adapter in [false, true] {
+    // `HELIO_TEST_FALLBACK_ADAPTER` set: the software adapter only.
+    let order = if std::env::var_os("HELIO_TEST_FALLBACK_ADAPTER").is_some() { [true, true] } else { [false, true] };
+    for force_fallback_adapter in order {
         if let Ok(a) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             compatible_surface: None,

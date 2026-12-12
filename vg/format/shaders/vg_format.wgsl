@@ -17,6 +17,14 @@ const VG_INST_CONE_CULL: u32 = 16u;
 // A baked impostor of the mesh is ready: a view it takes the instance over in
 // draws no clusters of it (`mesh_impostor_takes`).
 const VG_INST_IMPOSTOR: u32 = 32u;
+// A composed instance: `object_row` indexes `vg_composed_objects`, and its
+// clusters carry their part index (`helio_vg_format::INST_COMPOSED`).
+const VG_INST_COMPOSED: u32 = 64u;
+// `GpuCluster::PART_SHIFT`: the first part row in a cluster's `flags`.
+const VG_CLUSTER_PART_SHIFT: u32 = 8u;
+// `GpuCluster::FLAG_PARTS`: the cluster holds several parts, one byte a vertex
+// naming each vertex's (`vgd_vertex_part`).
+const VG_CLUSTER_FLAG_PARTS: u32 = 4u;
 const VG_INST_TIER_SHIFT: u32 = 8u;
 const VG_INST_TIER_MASK: u32 = 3u;
 const VG_INST_SECTION_SHIFT: u32 = 16u;
@@ -75,6 +83,11 @@ struct VgVisibleCluster {
     instance: u32,
     cluster_slot: u32,
 }
+
+// Whether an instance's object rows are composed rows (`object_row_wgsl`).
+fn vg_inst_composed(inst: VgInstance) -> bool { return (inst.flags & VG_INST_COMPOSED) != 0u; }
+// The asset-local part row a cluster's parts start at (`GpuCluster::part_index`).
+fn vg_cluster_part(c: VgCluster) -> u32 { return c.flags >> VG_CLUSTER_PART_SHIFT; }
 
 const VG_PAGE_CLUSTER_SHIFT: u32 = 11u;
 const VG_PAGE_CLUSTER_MASK: u32 = 2047u;

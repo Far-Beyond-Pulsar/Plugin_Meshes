@@ -56,6 +56,10 @@ pub struct VgRuntimeSettings {
     /// Tier 2 fallback). Off by default: enabled but idle it costs under 0.02 ms,
     /// but on an RTX 4090 it measured no gain over Tier 2 (VG_STRESS.md).
     pub tier3: bool,
+    /// Whether the scene's ordinary meshes draw with virtual geometry. False while the machinery
+    /// runs only for owners that draw their own instances (Clade foliage with the project's mode
+    /// off): the meshes keep their classic geometry and the renderer's decision for them is no.
+    pub meshes: bool,
 }
 
 impl Default for VgRuntimeSettings {
@@ -70,6 +74,7 @@ impl Default for VgRuntimeSettings {
             max_visible_clusters: 4_194_304,
             two_phase_occlusion: true,
             tier3: false,
+            meshes: true,
         }
     }
 }
@@ -136,6 +141,12 @@ struct Inner {
     /// [`VgRuntime::graph_installed`].
     reported: std::sync::atomic::AtomicBool,
     tier3: Mutex<VgTier3Stats>,
+    /// Whether something wants the Clade frame report counted ([`VgRuntime::set_report_requested`]).
+    report_requested: std::sync::atomic::AtomicBool,
+    /// Milliseconds (since the first report request in this process) until which a lease keeps the report counted.
+    report_lease_until: AtomicU64,
+    /// The latest Clade frame report sample and how many have been published.
+    clade_report: Mutex<(u64, Option<helio_vg_format::report::CladeFrameReport>)>,
 }
 
 /// See the module doc. Cloning shares the same runtime.
@@ -157,6 +168,12 @@ pub fn content_words(content_id: u128) -> [u64; 2] {
     [content_id as u64, (content_id >> 64) as u64]
 }
 
+/// Milliseconds since this process first asked (a monotonic clock for report leases).
+fn report_clock_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
+}
+
 impl VgRuntime {
     pub fn new(settings: VgRuntimeSettings) -> Self {
         Self(Arc::new(Inner {
@@ -167,6 +184,9 @@ impl VgRuntime {
             support: AtomicU8::new(SUPPORT_UNKNOWN),
             reported: Default::default(),
             tier3: Mutex::new(VgTier3Stats::default()),
+            report_requested: std::sync::atomic::AtomicBool::new(false),
+            report_lease_until: AtomicU64::new(0),
+            clade_report: Mutex::new((0, None)),
         }))
     }
 
@@ -189,11 +209,11 @@ impl VgRuntime {
     }
 
     /// Whether virtual geometry is drawn, once the renderer can say: the mode
-    /// is not `Off` and its passes were built on a device that supports them.
+    /// is not `Off`, the meshes take part ([`VgRuntimeSettings::meshes`]) and its passes were built on a device that supports them.
     /// `None` until a graph was built for the runtime (the mode `Off` says no
     /// at once).
     pub fn renderer_decision(&self) -> Option<bool> {
-        if self.settings().mode == VgMode::Off {
+        if self.settings().mode == VgMode::Off || !self.settings().meshes {
             return Some(false);
         }
         match self.0.support.load(Ordering::Relaxed) {
@@ -541,6 +561,35 @@ impl VgRuntime {
     /// The latest Tier-3 counters.
     pub fn tier3_stats(&self) -> VgTier3Stats {
         *lock(&self.0.tier3)
+    }
+
+    /// Ask for the Clade frame report to be counted (an editor tab or the MCP is looking at it); with no one
+    /// asking, the cull counts nothing for it.
+    pub fn set_report_requested(&self, requested: bool) {
+        self.0.report_requested.store(requested, Ordering::Relaxed);
+    }
+
+    /// Counts the report for the next `lease` (an editor panel that repaints calls this every time it draws, so the
+    /// counters stop on their own once it is hidden).
+    pub fn request_report_for(&self, lease: std::time::Duration) {
+        let until = report_clock_ms() + lease.as_millis() as u64;
+        self.0.report_lease_until.fetch_max(until, Ordering::Relaxed);
+    }
+
+    pub fn report_requested(&self) -> bool {
+        self.0.report_requested.load(Ordering::Relaxed) || report_clock_ms() < self.0.report_lease_until.load(Ordering::Relaxed)
+    }
+
+    /// A new report sample (the foliage run's cull, a few frames old).
+    pub fn publish_report(&self, report: helio_vg_format::report::CladeFrameReport) {
+        let mut slot = lock(&self.0.clade_report);
+        *slot = (slot.0.wrapping_add(1), Some(report));
+    }
+
+    /// The latest Clade frame report and its sample number (grows with every sample), once one arrived.
+    pub fn clade_report(&self) -> Option<(u64, helio_vg_format::report::CladeFrameReport)> {
+        let slot = lock(&self.0.clade_report);
+        slot.1.map(|r| (slot.0, r))
     }
 
     /// Update the Tier-3 counters (the `VgDense` pass).

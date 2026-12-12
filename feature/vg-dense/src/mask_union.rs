@@ -25,6 +25,7 @@ use crate::DenseFrame;
 const UNION: &str = include_str!("../shaders/mask_union.wgsl");
 
 pub struct MaskUnion {
+    composed_stand_in: crate::nonrt::ComposedStandIn,
     union_pipeline: wgpu::ComputePipeline,
     union_bgl: wgpu::BindGroupLayout,
     union_params: wgpu::Buffer,
@@ -62,6 +63,8 @@ impl MaskUnion {
                 bgl_entry(3, storage(true)),
                 bgl_entry(5, storage(true)),
                 bgl_entry(10, storage(true)),
+                bgl_entry(15, storage(true)),
+                bgl_entry(16, storage(true)),
                 bgl_entry(12, storage(false)),
                 bgl_entry(14, storage(false)),
             ],
@@ -86,6 +89,7 @@ impl MaskUnion {
             })
         };
         Self {
+            composed_stand_in: Default::default(),
             union_pipeline: pipeline(
                 device,
                 "vg_dense mask_union",
@@ -152,6 +156,7 @@ impl MaskUnion {
         last: &wgpu::Buffer,
         scopes: &mut GpuScopes<'_>,
     ) -> &wgpu::Buffer {
+        let composed = self.composed_stand_in.pick(device, inputs.composed);
         let tiles_x = frame.viewport[0].div_ceil(self.tile);
         let tiles_y = frame.viewport[1].div_ceil(self.tile);
         let tiles = tiles_x * tiles_y;
@@ -199,6 +204,8 @@ impl MaskUnion {
                 bg_entry(3, inputs.page_pool),
                 bg_entry(5, inputs.vg_instances),
                 bg_entry(10, inputs.objects),
+                bg_entry(15, composed.0),
+                bg_entry(16, composed.1),
                 bg_entry(12, &self.out),
                 bg_entry(14, &self.fp_total),
             ],

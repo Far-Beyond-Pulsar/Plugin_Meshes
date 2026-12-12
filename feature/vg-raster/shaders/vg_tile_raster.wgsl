@@ -88,13 +88,13 @@ fn tile_raster_main(
                 let vis = vg_visible[vg_vis_cluster(id)];
                 let cs = vis.cluster_slot;
                 let cl = vgd_load_cluster(cs);
-                let m = vg_object_transform(vis);
+                let m = vg_cluster_transform(vis, cl);
                 let h = vgd_pos_block(cs, cl, vg_asset_of(vis));
                 let ix = vgd_tri(cs, cl, vg_vis_tri(id));
                 s = vg_tri_setup(
-                    vg_screen_vertex(m, h, ix.x, size_f),
-                    vg_screen_vertex(m, h, ix.y, size_f),
-                    vg_screen_vertex(m, h, ix.z, size_f),
+                    vg_screen_vertex(vg_vertex_transform(vis, cl, cs, m, ix.x), h, ix.x, size_f),
+                    vg_screen_vertex(vg_vertex_transform(vis, cl, cs, m, ix.y), h, ix.y, size_f),
+                    vg_screen_vertex(vg_vertex_transform(vis, cl, cs, m, ix.z), h, ix.z, size_f),
                     size_i,
                     (vg_params.flags & VG_FLAG_CULL_BACK) != 0u,
                     vg_is_mirrored(m),

@@ -166,6 +166,9 @@ pub struct VgCullConfig {
     /// a candidate, `helio_vg_format::VgRun::tree` `None`): the traversal
     /// starts from every enabled instance instead of an instance BVH's root.
     pub seeds_instances: bool,
+    /// Count the Clade frame report ([`crate::FLAG_REPORT`]); off by default, set while an editor tab or the
+    /// MCP asks for it.
+    pub report: bool,
 }
 
 impl Default for VgCullConfig {
@@ -188,6 +191,7 @@ impl Default for VgCullConfig {
             root_shortcut: std::env::var_os("HELIO_VG_NO_ROOT_SHORTCUT").is_none(),
             current_hiz: false,
             seeds_instances: false,
+            report: false,
         }
     }
 }
@@ -224,6 +228,14 @@ pub struct VgCullInputs<'a> {
     /// through another space. The raster clips to it and the shading tags
     /// it; `None` for a run drawn where its instances are.
     pub remaps: Option<&'a wgpu::Buffer>,
+    /// `vg_composed_objects`: the object rows `INST_COMPOSED` instances index
+    /// (`StaticObjectRow` layout); `None` when the run has none (a one-row
+    /// stand-in is bound, never read).
+    pub composed_objects: Option<&'a wgpu::Buffer>,
+    /// `vg_composed_parts` (`helio_vg_format::composed`): the composed
+    /// instances' part rows and this frame's thinning; `None` with
+    /// `composed_objects` (a header-only stand-in is bound, never read).
+    pub composed_parts: Option<&'a wgpu::Buffer>,
 }
 
 /// A run's instance BVH as the cull reads it (`helio-pass-vg-bvh`).
@@ -361,7 +373,8 @@ impl VgCullBuffers {
         let state = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("VgCull State"),
             size: state_words * 4,
-            usage: usage | wgpu::BufferUsages::INDIRECT,
+            // VERTEX: the hardware raster reads each bin's range word as its draws' base.
+            usage: usage | wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::VERTEX,
             mapped_at_creation: false,
         });
         let history_ro = device.create_buffer(&wgpu::BufferDescriptor {
@@ -552,6 +565,11 @@ pub struct VgCullCore {
     sampler: wgpu::Sampler,
     dummy_view: wgpu::TextureView,
     dummy_buf: wgpu::Buffer,
+    /// Bound as `vg_composed_objects` of a run without composed instances (one
+    /// `StaticObjectRow`, never read).
+    dummy_objects: wgpu::Buffer,
+    /// Bound as `vg_composed_parts` of a run without composed instances.
+    dummy_parts: wgpu::Buffer,
     /// Bound as the tree of a run without one (the shader declares the
     /// header's 128 bytes).
     dummy_tree: wgpu::Buffer,
@@ -638,6 +656,10 @@ impl VgCullCore {
         }
         entries0.push(storage_entry(21, true));
         entries0.push(storage_entry(22, true));
+        // 23 the composed object rows.
+        entries0.push(storage_entry(23, true));
+        // 24 the composed part rows.
+        entries0.push(storage_entry(24, true));
         let bgl0 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("VgCull BGL0"),
             entries: &entries0,
@@ -735,6 +757,18 @@ impl VgCullCore {
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
+        let dummy_objects = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("VgCull Dummy Composed Objects"),
+            size: std::mem::size_of::<helio_mesh_api::StaticObjectRow>() as u64,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let dummy_parts = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("VgCull Dummy Composed Parts"),
+            size: helio_vg_format::composed::stand_in().len() as u64,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
         let history_words = (config.history_bits.next_power_of_two().max(1024)) / 32;
         let buffers = Arc::new(VgCullBuffers::new(
             device,
@@ -759,6 +793,8 @@ impl VgCullCore {
             sampler,
             dummy_view,
             dummy_buf,
+            dummy_objects,
+            dummy_parts,
             dummy_tree: {
                 let tree = device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("VgCull Empty Tree"),
@@ -997,6 +1033,9 @@ impl VgCullCore {
         if self.config.current_hiz {
             flags |= FLAG_CURRENT_HIZ;
         }
+        if self.config.report {
+            flags |= crate::FLAG_REPORT;
+        }
         if inputs.materials.is_some() {
             flags |= FLAG_MASKED;
             if self.config.sw_masked {
@@ -1220,6 +1259,8 @@ impl VgCullCore {
             &b.history_ro,
         ]);
         bufs.push(materials);
+        bufs.push(i.composed_objects.unwrap_or(&self.dummy_objects));
+        bufs.push(i.composed_parts.unwrap_or(&self.dummy_parts));
         let key: Vec<wgpu::Buffer> = bufs.iter().map(|b| (*b).clone()).collect();
         if let Some((k, v, bg)) = &self.bind_cache[slot] {
             if *k == key && v.as_ref() == hiz {
@@ -1253,6 +1294,14 @@ impl VgCullCore {
         entries.push(wgpu::BindGroupEntry {
             binding: 22,
             resource: bufs[20].as_entire_binding(),
+        });
+        entries.push(wgpu::BindGroupEntry {
+            binding: 23,
+            resource: bufs[21].as_entire_binding(),
+        });
+        entries.push(wgpu::BindGroupEntry {
+            binding: 24,
+            resource: bufs[22].as_entire_binding(),
         });
         let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("VgCull BG0"),
