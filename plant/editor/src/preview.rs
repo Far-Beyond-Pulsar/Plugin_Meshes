@@ -234,7 +234,7 @@ impl PlantPreview {
             }
         };
         let status = status.or_else(|| {
-            (!scene.project.join(&scene.plant).is_file()).then(|| format!("No mesh at {} beside the plant source: the preview has nothing to draw the plant with.", scene.plant))
+            (!engine_fs::virtual_fs::is_file(&scene.project.join(&scene.plant))).then(|| format!("No mesh at {} beside the plant source: the preview has nothing to draw the plant with.", scene.plant))
         });
         let runtime = start_runtime(&engine);
         let (focus, distance) = fit(scene.radius, scene.height);

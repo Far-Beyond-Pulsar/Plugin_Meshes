@@ -105,7 +105,7 @@ pub fn write_textures(inputs: &Inputs, dir: &Path, stem: &str) -> Option<(PathBu
             orm.put_pixel(x, y, image::Rgb([255, byte(roughness), byte(metallic)]));
         }
     }
-    std::fs::create_dir_all(dir).ok()?;
+    engine_fs::virtual_fs::create_dir_all(dir).ok()?;
     let base_path = dir.join(format!("{stem}_basecolor.png"));
     let orm_path = dir.join(format!("{stem}_orm.png"));
     base.save(&base_path).ok()?;

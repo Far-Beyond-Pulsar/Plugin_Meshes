@@ -138,7 +138,7 @@ impl GltfDocument {
     /// not parse (the loader then reports it).
     pub fn read(path: &Path) -> Option<Self> {
         let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-        let bytes = std::fs::read(path).ok()?;
+        let bytes = engine_fs::virtual_fs::read_file(path).ok()?;
         let dir = path.parent()?.to_path_buf();
         match ext.as_str() {
             "gltf" => Some(Self {
@@ -424,7 +424,7 @@ impl GltfDocument {
             Some(uri) if uri.starts_with("data:") => {
                 decode_base64(uri.split_once(";base64,")?.1)?
             }
-            Some(uri) => std::fs::read(self.dir.join(percent_decode(uri))).ok()?,
+            Some(uri) => engine_fs::virtual_fs::read_file(&self.dir.join(percent_decode(uri))).ok()?,
             None => return None,
         };
         data.get(offset..offset + length).map(<[u8]>::to_vec)
@@ -463,7 +463,7 @@ impl LoadablePath {
 impl Drop for LoadablePath {
     fn drop(&mut self) {
         if let Some(dir) = &self.scratch {
-            let _ = std::fs::remove_dir_all(dir);
+            let _ = engine_fs::virtual_fs::delete_path(dir);
         }
     }
 }
@@ -488,7 +488,7 @@ pub fn loadable(source: &Path, document: Option<&GltfDocument>) -> LoadablePath 
         std::process::id(),
         NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
-    if std::fs::create_dir_all(&scratch).is_err() {
+    if engine_fs::virtual_fs::create_dir_all(&scratch).is_err() {
         return original;
     }
     let target = scratch.join(name);
@@ -497,13 +497,13 @@ pub fn loadable(source: &Path, document: Option<&GltfDocument>) -> LoadablePath 
     } else {
         let copied = document.external_files().iter().all(|file| {
             let to = scratch.join(file);
-            to.parent().is_none_or(|p| std::fs::create_dir_all(p).is_ok())
-                && std::fs::copy(document.dir.join(file), to).is_ok()
+            to.parent().is_none_or(|p| engine_fs::virtual_fs::create_dir_all(p).is_ok())
+                && engine_fs::virtual_fs::copy(&document.dir.join(file), &to).is_ok()
         });
-        copied && std::fs::write(&target, document.patched_json()).is_ok()
+        copied && engine_fs::virtual_fs::write_file(&target, &document.patched_json()).is_ok()
     };
     if !written {
-        let _ = std::fs::remove_dir_all(&scratch);
+        let _ = engine_fs::virtual_fs::delete_path(&scratch);
         return original;
     }
     tracing::info!(
@@ -539,7 +539,7 @@ fn write_glb(path: &Path, json: &[u8], bin: Option<&[u8]>) -> bool {
         out.extend_from_slice(b"BIN\0");
         out.extend_from_slice(&bin);
     }
-    std::fs::write(path, out).is_ok()
+    engine_fs::virtual_fs::write_file(path, &out).is_ok()
 }
 
 /// A `.glb`'s JSON chunk and binary chunk.
@@ -617,10 +617,10 @@ pub fn write_embedded_image(
     stem: &str,
 ) -> Option<PathBuf> {
     let (bytes, ext) = document.image_bytes(image)?;
-    std::fs::create_dir_all(dir).ok()?;
+    engine_fs::virtual_fs::create_dir_all(dir).ok()?;
     let path = dir.join(format!("{stem}_image{image}.{ext}"));
-    if std::fs::read(&path).ok().as_deref() != Some(bytes.as_slice()) {
-        std::fs::write(&path, &bytes).ok()?;
+    if engine_fs::virtual_fs::read_file(&path).ok().as_deref() != Some(bytes.as_slice()) {
+        engine_fs::virtual_fs::write_file(&path, &bytes).ok()?;
     }
     Some(path)
 }
@@ -746,10 +746,10 @@ mod tests {
         let mut bytes = Vec::new();
         let json = br#"{"asset":{"version":"2.0"},"extensionsRequired":["KHR_materials_sheen"]}"#;
         let dir = std::env::temp_dir().join("pulsar_gltf_extras_test");
-        std::fs::create_dir_all(&dir).unwrap();
+        engine_fs::virtual_fs::create_dir_all(&dir).unwrap();
         let path = dir.join("model.glb");
         assert!(write_glb(&path, json, Some(&[1, 2, 3, 4])));
-        bytes.extend(std::fs::read(&path).unwrap());
+        bytes.extend(engine_fs::virtual_fs::read_file(&path).unwrap());
         let doc = GltfDocument::read(&path).unwrap();
         assert_eq!(doc.layer_requirements(), vec!["KHR_materials_sheen"]);
         let loadable = loadable(&path, Some(&doc));
@@ -758,7 +758,7 @@ mod tests {
         let patched = GltfDocument::read(loadable.path()).unwrap();
         assert!(patched.layer_requirements().is_empty());
         assert_eq!(patched.bin, Some(vec![1, 2, 3, 4]));
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = engine_fs::virtual_fs::delete_path(&dir);
     }
 
     #[test]

@@ -50,7 +50,7 @@ fn open(arguments: &Value) -> Result<(Document, View), String> {
         Some(p) => p.join(given),
         None => PathBuf::from(given),
     };
-    if !path.is_file() {
+    if !engine_fs::virtual_fs::is_file(&path) {
         return Err(format!("{} does not exist", path.display()));
     }
     let doc = Document::open(&path, project.as_deref());
