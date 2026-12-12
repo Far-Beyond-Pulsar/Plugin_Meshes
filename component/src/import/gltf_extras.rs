@@ -424,7 +424,7 @@ impl GltfDocument {
             Some(uri) if uri.starts_with("data:") => {
                 decode_base64(uri.split_once(";base64,")?.1)?
             }
-            Some(uri) => engine_fs::virtual_fs::read_file(self.dir.join(percent_decode(uri))).ok()?,
+            Some(uri) => engine_fs::virtual_fs::read_file(&self.dir.join(percent_decode(uri))).ok()?,
             None => return None,
         };
         data.get(offset..offset + length).map(<[u8]>::to_vec)
@@ -498,7 +498,7 @@ pub fn loadable(source: &Path, document: Option<&GltfDocument>) -> LoadablePath 
         let copied = document.external_files().iter().all(|file| {
             let to = scratch.join(file);
             to.parent().is_none_or(|p| engine_fs::virtual_fs::create_dir_all(p).is_ok())
-                && engine_fs::virtual_fs::copy(document.dir.join(file), to).is_ok()
+                && engine_fs::virtual_fs::copy(&document.dir.join(file), &to).is_ok()
         });
         copied && engine_fs::virtual_fs::write_file(&target, &document.patched_json()).is_ok()
     };
