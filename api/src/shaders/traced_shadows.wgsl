@@ -20,6 +20,82 @@ struct MeshTracedSun {
     cascades: vec4<u32>,
 }
 
+// The tracer's grid as its builder and a `helio_mesh_api::TracedCasterSource` share it: the frame it is built
+// for (`traced_frame`), its build counters, its cells and its casters (`helio_mesh_api::TracedTree`).
+
+// `helio_mesh_api::TRACED_GRID_SPAN`: most cells along a side one caster may cover.
+const MESH_TRACED_GRID_SPAN: u32 = 32u;
+// The build counters' word a source counts its casters in (`helio_mesh_api::TRACED_COUNT_TREES`).
+const MESH_TRACED_COUNT_TREES: u32 = 2u;
+// The builder's dispatch words (`helio_mesh_api::TracedGather::dispatches`): word 0 is not 0 on a frame that
+// builds the grid, the only frames a source lists its casters on.
+const MESH_TRACED_DISPATCH_WORDS: u32 = 12u;
+// `TracedTree::instance` of a caster with no instance row: placed by its own `origin`, `turn` and
+// `inverse_scale` (`helio_mesh_api::TRACED_PLACED`).
+const MESH_TRACED_PLACED: u32 = 0xffffffffu;
+
+struct TracedFrame {
+    // xyz towards the sun, w 1 while a grid is built for it (`MeshTracedSun`).
+    toward: vec4<f32>,
+    // x: the first cascade the traced casters leave (`MeshTracedSun`).
+    cascades: vec4<u32>,
+    // xyz the grid's first axis in the plane across the sun, w a cell (m).
+    u: vec4<f32>,
+    // xyz its second axis.
+    v: vec4<f32>,
+    // xy the window's lower corner in that plane, z cells along a side, w the references the list holds.
+    window: vec4<f32>,
+    // What the grid was built from.
+    key: vec4<u32>,
+}
+
+// A caster in the grid (`helio_mesh_api::TracedTree`, 64 bytes): its box's sphere in frame space, and where it
+// lies. An instance row's caster (`instance` its row) is placed by the row; a placed one (`MESH_TRACED_PLACED`)
+// by its own fields: mesh space is frame space moved to `origin`, turned by the rotation whose first two
+// columns `turn` holds (snorm16 pairs: x | y, z | x, y | z) and scaled by `1 / inverse_scale`.
+struct TracedTree {
+    center: vec3<f32>,
+    radius: f32,
+    instance: u32,
+    slot: u32,
+    // The cells its box covers: x | y << 16, both ends inside.
+    lo: u32,
+    hi: u32,
+    origin: vec3<f32>,
+    inverse_scale: f32,
+    turn: vec4<u32>,
+}
+
+// `turn` of a rotation whose first two columns (unit, at right angles) are `x` and `y`.
+fn mesh_traced_turn(x: vec3<f32>, y: vec3<f32>) -> vec4<u32> {
+    return vec4<u32>(pack2x16snorm(x.xy), pack2x16snorm(vec2<f32>(x.z, y.x)), pack2x16snorm(y.yz), 0u);
+}
+
+// The rotation `turn` holds (mesh to frame).
+fn mesh_traced_rotation(turn: vec4<u32>) -> mat3x3<f32> {
+    let a = unpack2x16snorm(turn.x);
+    let b = unpack2x16snorm(turn.y);
+    let c = unpack2x16snorm(turn.z);
+    let x = normalize(vec3<f32>(a, b.x));
+    let y = normalize(vec3<f32>(b.y, c) - x * dot(x, vec3<f32>(b.y, c)));
+    return mat3x3<f32>(x, y, cross(x, y));
+}
+
+// The cells (x | y << 16 of the first and of the last, both inside) a box covers whose extent across the sun
+// runs from `lowest` to `highest` (the plane's coordinates, `traced_frame.u` and `.v`); `vec2(1, 0)` (last
+// before first) when it misses the window. At most `MESH_TRACED_GRID_SPAN` cells a side.
+fn mesh_traced_cells(frame: TracedFrame, lowest: vec2<f32>, highest: vec2<f32>) -> vec2<u32> {
+    let side = frame.window.z;
+    let lo = floor((lowest - frame.window.xy) / frame.u.w);
+    let hi = floor((highest - frame.window.xy) / frame.u.w);
+    if any(hi < vec2<f32>(0.0)) || any(lo >= vec2<f32>(side)) {
+        return vec2<u32>(1u, 0u);
+    }
+    let first = vec2<u32>(max(lo, vec2<f32>(0.0)));
+    let last = min(vec2<u32>(min(hi, vec2<f32>(side - 1.0))), first + vec2<u32>(MESH_TRACED_GRID_SPAN - 1u));
+    return vec2<u32>(first.x | (first.y << 16u), last.x | (last.y << 16u));
+}
+
 // `bits` the instance's representation row, `radius` of its bounding sphere in
 // frame space, `texels` its proxy slot's (0: nothing resident).
 fn mesh_traced_caster(flags: u32, bits: u32, radius: f32, texels: u32) -> bool {

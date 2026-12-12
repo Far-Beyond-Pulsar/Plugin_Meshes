@@ -1,5 +1,6 @@
 //! What the meshes plugin registers for the editor (the `editor` feature):
-//! its level editor entries and the asset browser's thumbnails.
+//! its level editor entries, the asset browser's thumbnails and the Clade
+//! editor (`clade_editor`).
 
 use meshes_editor::{level_editor, thumbnails};
 use ui_common::asset_thumbnails::ThumbnailRendererRegistration;
@@ -61,4 +62,29 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
     });
 
     model_thumbnails!(p; 0, 1, 2, 3, 4, 5, 6, 7, 8, 9);
+
+    // ── Asset editors ───────────────────────────────────────────────────────
+
+    // The Clade editor: plant sources (`.plantsrc`) and cooked Clades (`.clade`).
+    p.add(plugin_manager::PluginEditorProvider {
+        origin: p.origin(),
+        id: clade_editor::PROVIDER_ID,
+        create: clade_editor::CladeEditorProvider::create,
+    });
+
+    // The same numbers as MCP tools (`clade_report`, `clade_why`).
+    crate::clade_tools::add(p);
+}
+
+#[cfg(test)]
+mod tests {
+    use plugin_manager::BuiltinEditorProvider as _;
+
+    #[test]
+    fn the_clade_editor_opens_plant_sources_and_cooked_clades() {
+        let provider = clade_editor::CladeEditorProvider::create();
+        assert_eq!(provider.provider_id(), clade_editor::PROVIDER_ID);
+        let types: Vec<String> = provider.file_types().into_iter().map(|t| t.extension).collect();
+        assert_eq!(types, ["plantsrc", "clade"]);
+    }
 }

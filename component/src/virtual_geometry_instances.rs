@@ -102,10 +102,10 @@ pub const CLASSIC_SUPPRESSED_KEY: BufferKey = helio_mesh_api::CLASSIC_SUPPRESSED
 /// Asset readiness rows published by `helio-vg-stream`. See the module doc.
 pub const VG_ASSET_READY_KEY: BufferKey = BufferKey::of("vg_asset_ready");
 
-/// Resident impostor atlases (`crate::impostor_host::ImpostorReadyRow`).
-pub const IMPOSTOR_READY_KEY: BufferKey = BufferKey::of("impostor_ready");
+/// Resident impostor atlases (`helio_mesh_api::ImpostorReadyRow`).
+pub const IMPOSTOR_READY_KEY: BufferKey = helio_mesh_api::IMPOSTOR_READY.key();
 
-pub const IMPOSTOR_READY_ROW_BYTES: u64 = 32;
+pub use helio_mesh_api::IMPOSTOR_READY_ROW_BYTES;
 pub const VG_INSTANCE_ROW_BYTES: u64 = 16;
 pub const VG_INSTANCE_COUNT_ROW_BYTES: u64 = 16;
 pub const LOD_SUPPRESSED_ROW_BYTES: u64 = 4;
@@ -152,7 +152,7 @@ impl VgInstanceKeys {
     /// `engine_backend::scene::helio_bridge` hands the scene join).
     pub const fn standard() -> Self {
         Self {
-            owners: BufferKey::of("component_owners"),
+            owners: helio_scene_join::COMPONENT_OWNERS_KEY,
             generations: helio_core::ENTITY_GENERATIONS_KEY,
             override_handles: BufferKey::of("vg_instance_overrides::handles"),
             overrides: BufferKey::of("vg_instance_overrides"),
@@ -191,11 +191,12 @@ impl VgInstanceControl {
 /// then the derivation.
 pub fn shader_source() -> String {
     helio_scene_join::join_source(&format!(
-        "{}\n{}\n{}\n{}\n{}",
+        "{}\n{}\n{}\n{}\n{}\n{}",
         helio_vg_format::WGSL,
         helio_mesh_api::OBJECT_ROW_SNIPPET.source,
         helio_mesh_api::DRAW_ROWS_SNIPPET.source,
         helio_mesh_api::REPRESENTATION_ROWS_SNIPPET.source,
+        helio_mesh_api::IMPOSTOR_READY_SNIPPET.source,
         include_str!("virtual_geometry_instances.wgsl")
     ))
 }

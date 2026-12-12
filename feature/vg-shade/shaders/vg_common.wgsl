@@ -1,6 +1,11 @@
 // Shared helpers of the virtual-geometry shade modules. The includer declares
-// `static_objects: array<u32>` (the scene join's 240-byte rows as words) and
-// `coordinate_spaces: array<mat4x4<f32>>` before this text.
+// `static_objects: array<u32>` (the scene join's 240-byte rows as words),
+// `vg_composed_words: array<u32>` (the composed rows, same layout),
+// `vg_composed_parts: VgComposedTable`, `cameras: array<Camera, 2>` and
+// `coordinate_spaces: array<mat4x4<f32>>`; `lib.rs` composes the row accessor
+// (`vgs_row`, `vgs_row_read`: `helio_vg_format::object_words_wgsl`) and the
+// composed parts' rules before this text. A row word is tagged: read it only
+// through `vgs_row_read`.
 
 const VGS_OBJ_WORDS: u32 = 60u;     // 240-byte StaticObjectRow
 const VGS_OBJ_MATERIAL_SLOT: u32 = 2u;
@@ -9,6 +14,10 @@ const VGS_OBJ_PREV_TRANSFORM: u32 = 20u;
 const VGS_OBJ_NORMAL_MAT: u32 = 36u;
 // The bounding sphere: frame-space centre, radius.
 const VGS_OBJ_BOUNDS: u32 = 48u;
+// The material key: template class (raster flags above bit 16), graph hash.
+const VGS_OBJ_MATERIAL_CLASS: u32 = 55u;
+const VGS_OBJ_GRAPH_LO: u32 = 56u;
+const VGS_OBJ_GRAPH_HI: u32 = 57u;
 const VGS_OBJ_FLAGS: u32 = 58u;
 const VGS_INVALID: u32 = 0xffffffffu;
 // Ids of the ray-traced backend start here (`helio_pass_vg_dense::DENSE_RT_VISIBLE_BASE`);
@@ -25,29 +34,67 @@ const VGS_SRC_RT: u32 = 4u;    // Tier 3 ray query
 
 fn vgs_obj_mat4(base: u32) -> mat4x4<f32> {
     return mat4x4<f32>(
-        vec4<f32>(bitcast<f32>(static_objects[base]), bitcast<f32>(static_objects[base + 1u]),
-                  bitcast<f32>(static_objects[base + 2u]), bitcast<f32>(static_objects[base + 3u])),
-        vec4<f32>(bitcast<f32>(static_objects[base + 4u]), bitcast<f32>(static_objects[base + 5u]),
-                  bitcast<f32>(static_objects[base + 6u]), bitcast<f32>(static_objects[base + 7u])),
-        vec4<f32>(bitcast<f32>(static_objects[base + 8u]), bitcast<f32>(static_objects[base + 9u]),
-                  bitcast<f32>(static_objects[base + 10u]), bitcast<f32>(static_objects[base + 11u])),
-        vec4<f32>(bitcast<f32>(static_objects[base + 12u]), bitcast<f32>(static_objects[base + 13u]),
-                  bitcast<f32>(static_objects[base + 14u]), bitcast<f32>(static_objects[base + 15u])),
+        vec4<f32>(bitcast<f32>(vgs_row_read(base)), bitcast<f32>(vgs_row_read(base + 1u)),
+                  bitcast<f32>(vgs_row_read(base + 2u)), bitcast<f32>(vgs_row_read(base + 3u))),
+        vec4<f32>(bitcast<f32>(vgs_row_read(base + 4u)), bitcast<f32>(vgs_row_read(base + 5u)),
+                  bitcast<f32>(vgs_row_read(base + 6u)), bitcast<f32>(vgs_row_read(base + 7u))),
+        vec4<f32>(bitcast<f32>(vgs_row_read(base + 8u)), bitcast<f32>(vgs_row_read(base + 9u)),
+                  bitcast<f32>(vgs_row_read(base + 10u)), bitcast<f32>(vgs_row_read(base + 11u))),
+        vec4<f32>(bitcast<f32>(vgs_row_read(base + 12u)), bitcast<f32>(vgs_row_read(base + 13u)),
+                  bitcast<f32>(vgs_row_read(base + 14u)), bitcast<f32>(vgs_row_read(base + 15u))),
     );
 }
 
 fn vgs_obj_vec4(base: u32) -> vec4<f32> {
-    return vec4<f32>(bitcast<f32>(static_objects[base]), bitcast<f32>(static_objects[base + 1u]),
-                     bitcast<f32>(static_objects[base + 2u]), bitcast<f32>(static_objects[base + 3u]));
+    return vec4<f32>(bitcast<f32>(vgs_row_read(base)), bitcast<f32>(vgs_row_read(base + 1u)),
+                     bitcast<f32>(vgs_row_read(base + 2u)), bitcast<f32>(vgs_row_read(base + 3u)));
 }
 
 fn vgs_space_id(row_word: u32) -> u32 {
-    return (static_objects[row_word + VGS_OBJ_FLAGS] >> 8u) & 0xffu;
+    return (vgs_row_read(row_word + VGS_OBJ_FLAGS) >> 8u) & 0xffu;
 }
 
-/// Asset-space point to world space (object transform, then coordinate space).
-fn vgs_world_pos(row_word: u32, p: vec3<f32>) -> vec3<f32> {
+/// The part row of a triangle of cluster `cluster` (slot `cs`) whose first
+/// local vertex is `v`: its cluster's first row plus the vertex's byte (a
+/// triangle's vertices name one part; `vgd_vertex_part`). Read only for a
+/// composed instance.
+fn vgs_part_row(cs: u32, cluster: VgCluster, v: u32) -> u32 {
+    return vg_cluster_part(cluster) + vgd_vertex_part(cs, cluster, v);
+}
+
+/// The matrix placing the vertices of instance `inst` (row `row_word`) of a
+/// triangle of part row `part_row` (`vgs_part_row`): the object's transform,
+/// times the part's placement for a composed instance (`vg_composed_matrix`,
+/// the cull's and raster's rule).
+fn vgs_model(inst: VgInstance, row_word: u32, part_row: u32, screen_height: f32) -> mat4x4<f32> {
     let m = vgs_obj_mat4(row_word + VGS_OBJ_TRANSFORM);
+    if !vg_inst_composed(inst) { return m; }
+    return m * vgs_enlargement(row_word, m, part_row, screen_height);
+}
+
+/// A composed part's placement (asset space: `vg_composed_place`), `m` its
+/// row's transform.
+fn vgs_enlargement(row_word: u32, m: mat4x4<f32>, part_row: u32, screen_height: f32) -> mat4x4<f32> {
+    return vg_composed_place(vgs_composed_ref(row_word), part_row, m, cameras[0].view_proj, screen_height);
+}
+
+/// What a triangle's normals are multiplied by before the row's normal
+/// matrix: identity, or its composed part's enlargement's (`vg_composed_normal`).
+fn vgs_normal_pre(inst: VgInstance, row_word: u32, part_row: u32, screen_height: f32) -> mat3x3<f32> {
+    if !vg_inst_composed(inst) {
+        return mat3x3<f32>(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 0.0, 1.0));
+    }
+    let m = vgs_obj_mat4(row_word + VGS_OBJ_TRANSFORM);
+    return vg_composed_normal(vgs_composed_ref(row_word), part_row, m, cameras[0].view_proj, screen_height);
+}
+
+fn vgs_composed_ref(row_word: u32) -> VgComposedRef {
+    return VgComposedRef(vgs_row_read(row_word + VG_COMPOSED_ROW_PARTS_WORD), vgs_row_read(row_word + VG_COMPOSED_ROW_RANK_WORD));
+}
+
+/// Asset-space point to world space (`m` from `vgs_model`, then the row's
+/// coordinate space).
+fn vgs_world_pos(row_word: u32, m: mat4x4<f32>, p: vec3<f32>) -> vec3<f32> {
     let space = coordinate_spaces[vgs_space_id(row_word)];
     return (space * (m * vec4<f32>(p, 1.0))).xyz;
 }

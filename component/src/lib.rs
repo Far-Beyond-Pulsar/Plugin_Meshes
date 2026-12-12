@@ -29,17 +29,33 @@ pub mod host_part;
 mod impostor_findings;
 pub mod impostor_host;
 mod impostor_materials;
+pub mod impostor_mean_reduce;
+mod impostor_blocks;
+mod impostor_owned;
+pub mod owned_composed_host;
+pub mod owned_geometry_host;
 #[cfg(feature = "prepare")]
 pub mod impostor_prepare;
 #[cfg(feature = "prepare")]
 mod impostor_progress;
 pub mod impostor_store;
+#[cfg(feature = "prepare")]
+pub mod clade_job;
+#[cfg(feature = "prepare")]
+pub mod clade_prepare;
+pub mod clade_settings;
+pub mod clade_store;
+pub mod clade_vg;
+#[cfg(feature = "prepare")]
+pub mod clade_vg_cook;
 pub mod import;
 pub mod mesh_cache;
 pub mod mesh_files;
 pub mod mesh_materials;
 pub mod mesh_spatial;
 pub mod ray_scene;
+mod canopy_cover;
+mod canopy_scene;
 mod ray_table;
 pub mod records;
 pub mod skin_cache;
@@ -189,6 +205,13 @@ pub fn mesh_local_bounds(world: &World, object: Entity) -> Option<(glam::Vec3, g
         });
     }
     local
+}
+
+/// The meshes' pick shape: the box around their bounding spheres, refined by [`mesh_hit`]
+/// (the object's triangles), so a ray inside the box but off the triangles misses.
+pub fn mesh_pick_shape(world: &World, object: Entity) -> Option<engine_backend::subsystems::render::helio_renderer::PickShape> {
+    mesh_local_bounds(world, object)
+        .map(|(min, max)| engine_backend::subsystems::render::helio_renderer::PickShape::Custom { min, max })
 }
 
 /// A local ray against `object`'s enabled meshes' triangles: their full

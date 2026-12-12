@@ -28,15 +28,6 @@ struct AssetReady {
     _pad1: u32,
 }
 
-/// `crate::impostor_host::ImpostorReadyRow`.
-struct ImpostorReady {
-    key: vec4<u32>,
-    slot: u32,
-    _pad0: u32,
-    _pad1: u32,
-    _pad2: u32,
-}
-
 struct Uniforms {
     instance_rows: u32,
     override_rows: u32,
@@ -76,15 +67,7 @@ const OVERRIDE_PRESENT: u32 = 0x80000000u;
 @group(0) @binding(15) var<storage, read> impostor_keys: array<vec4<u32>>;
 // Resident atlases, sorted ascending by key like `asset_ready`.
 @group(0) @binding(16) var<storage, read> impostor_ready: array<ImpostorReady>;
-
-/// Whether content id `a` sorts before `b`, both read as a `u128` whose
-/// word 3 is the most significant (`VgAssetReadyRow::sort_key`).
-fn content_less(a: vec4<u32>, b: vec4<u32>) -> bool {
-    if a.w != b.w { return a.w < b.w; }
-    if a.z != b.z { return a.z < b.z; }
-    if a.y != b.y { return a.y < b.y; }
-    return a.x < b.x;
-}
+// `content_less` (the order of `asset_ready` and `impostor_ready`) is `helio_mesh_api::IMPOSTOR_READY_SNIPPET`.
 
 /// Rows of `asset_ready` are sorted ascending by content id; padding rows
 /// carry an all-ones content, sort last and are never ready. A zero content
@@ -183,7 +166,8 @@ fn cs_classify(@builtin(global_invocation_id) gid: vec3<u32>) {
             // Only authored bits; derived ones are set below.
             flags = VG_INST_ENABLED | (authored.x
                 & ~(OVERRIDE_PRESENT | VG_INST_LOD_SUPPRESS | VG_INST_CONE_CULL
-                    | VG_INST_IMPOSTOR | (VG_INST_SECTION_MASK << VG_INST_SECTION_SHIFT)));
+                    | VG_INST_IMPOSTOR | VG_INST_COMPOSED
+                    | (VG_INST_SECTION_MASK << VG_INST_SECTION_SHIFT)));
             scale = bitcast<f32>(authored.y);
         }
     }

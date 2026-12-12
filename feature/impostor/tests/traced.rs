@@ -8,7 +8,7 @@ use common::{device, Paint};
 use glam::{Mat3, Mat4, Quat, Vec2, Vec3, Vec4};
 use helio_impostor_bake::{BakeOptions, Mesh};
 use helio_impostor_format::{Impostor, ViewMapping};
-use helio_light_api::{GpuLight, LightType};
+use helio_light_api::{DirectionalLight, DirectionalLights};
 use helio_mesh_api::{
     GpuInstanceData, REPRESENTATION_IMPOSTOR, REPRESENTATION_IMPOSTOR_FIRST,
     REPRESENTATION_SLOT_SHIFT, TRACED_SLOTS,
@@ -41,8 +41,8 @@ fn seed(i: u32) -> vec3<u32> { return vec3<u32>(i, 7u, 13u); }
 fn grid(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x >= arrayLength(&points) { return; }
     let p = points[id.x];
-    let ray = traced_lookup(p.xyz, p.w, seed(id.x));
-    results[id.x] = vec4<u32>(ray.mask, ray.entered, ray.references, 0u);
+    let ray = traced_lookup(p.xyz, p.w, seed(id.x), true);
+    results[id.x] = vec4<u32>(ray.mask, ray.entered, ray.references, ray.cut | (ray.steps << 1u));
 }
 
 @compute @workgroup_size(64)
@@ -60,9 +60,10 @@ fn brute(@builtin(global_invocation_id) id: vec3<u32>) {
         if !mesh_traced_caster(inst.flags, bits, inst.bounds.w, texels) { continue; }
         traced_instance(i, slot, p.xyz, p.w, seed(id.x), &ray);
     }
-    results[id.x] = vec4<u32>(ray.mask, ray.entered, 0u, 0u);
+    results[id.x] = vec4<u32>(ray.mask, ray.entered, 0u, ray.steps << 1u);
 }
 ";
+
 
 fn random(state: &mut u32) -> f32 {
     *state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -71,11 +72,16 @@ fn random(state: &mut u32) -> f32 {
 
 /// A crown of small triangles above a ground point.
 fn crown(device: &wgpu::Device, queue: &wgpu::Queue, seed: u32, tall: f32) -> Impostor {
+    leaves(device, queue, seed, tall, 900)
+}
+
+/// A crown of `count` small triangles above a ground point.
+fn leaves(device: &wgpu::Device, queue: &wgpu::Queue, seed: u32, tall: f32, count: usize) -> Impostor {
     let mut state = seed;
     let mut next = move || random(&mut state) * 2.0 - 1.0;
     let mut positions = Vec::new();
     let mut normals = Vec::new();
-    for _ in 0..900 {
+    for _ in 0..count {
         let a = Vec3::new(next(), next() * tall + tall + 0.5, next());
         let b = a + Vec3::new(next(), next(), next()) * 0.25;
         let c = a + Vec3::new(next(), next(), next()) * 0.25;
@@ -213,184 +219,327 @@ fn read(device: &wgpu::Device, queue: &wgpu::Queue, from: &wgpu::Buffer) -> Vec<
     bytemuck::cast_slice(&data).to_vec()
 }
 
-fn sun(toward: Vec3) -> GpuLight {
-    let mut light: GpuLight = bytemuck::Zeroable::zeroed();
-    let along = -toward;
-    light.direction_outer = [along.x, along.y, along.z, 0.0];
-    light.color_intensity = [1.0, 1.0, 1.0, 10.0];
-    light.light_type = LightType::Directional as u32;
-    light.shadow_index = 0;
-    light
+/// The lights' directional row with `toward` the primary sun, casting shadows (a hard edge).
+fn sun(toward: Vec3) -> DirectionalLights {
+    let mut row = DirectionalLights::default();
+    row.lights[0] = DirectionalLight {
+        toward: [toward.x, toward.y, toward.z, 1.0],
+        radiance: [10.0, 10.0, 10.0, 0.0],
+        disk: [0.0; 4],
+    };
+    row.count = [1, 0, 0, 0];
+    row
 }
 
-#[test]
-fn the_grid_meets_what_a_trace_of_every_caster_meets() {
-    let Some((device, queue)) = device() else {
-        eprintln!("no GPU adapter: skipped");
-        return;
-    };
-    if !helio_core::texture_table_uses_binding_arrays(device.features()) {
-        eprintln!("no binding arrays: skipped");
-        return;
+
+/// A scene's casters in a grid the GPU builds, and the traversal's two entry points over receivers.
+struct Rig {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    builder: GridBuilder,
+    grid: traced::GridBuffers,
+    camera: wgpu::Buffer,
+    instances: wgpu::Buffer,
+    representation: wgpu::Buffer,
+    spaces: wgpu::Buffer,
+    casters: wgpu::Buffer,
+    batch_counts: wgpu::Buffer,
+    stats: wgpu::Buffer,
+    lights: wgpu::Buffer,
+    core_layout: wgpu::BindGroupLayout,
+    io_layout: wgpu::BindGroupLayout,
+    pipelines: [wgpu::ComputePipeline; 2],
+    sampler: wgpu::Sampler,
+    views: Vec<wgpu::TextureView>,
+}
+
+/// One receiver's lookup: the rays it stopped, the casters it marched, the references its cell lists, whether it
+/// was cut and the march steps it took.
+#[derive(Clone, Copy)]
+struct Lookup {
+    mask: u32,
+    entered: u32,
+    references: u32,
+    cut: bool,
+    steps: u32,
+}
+
+impl Lookup {
+    fn from(row: &[u32]) -> Self {
+        Self {
+            mask: row[0],
+            entered: row[1],
+            references: row[2],
+            cut: row[3] & 1 != 0,
+            steps: row[3] >> 1,
+        }
     }
-    let impostors = [
-        crown(&device, &queue, 21, 1.0),
-        crown(&device, &queue, 77, 2.5),
-    ];
-    let atlas_layout = ImpostorAtlas::layout(&device, wgpu::ShaderStages::COMPUTE);
-    let atlases: Vec<ImpostorAtlas> = impostors
-        .iter()
-        .map(|i| ImpostorAtlas::new(&device, &queue, &atlas_layout, i, ""))
-        .collect();
-    let scene = scene(&impostors);
-    let rows = scene.instances.len() as u32;
+}
 
-    use wgpu::BufferUsages as U;
-    let storage = U::STORAGE | U::COPY_DST | U::COPY_SRC;
-    let camera = init(&device, &[0u8; 4096], storage);
-    let instances = init(&device, bytemuck::cast_slice(&scene.instances), storage);
-    let representation = init(
-        &device,
-        bytemuck::cast_slice(&scene.representation),
-        storage,
-    );
-    let spaces = init(
-        &device,
-        bytemuck::cast_slice(&Mat4::IDENTITY.to_cols_array()),
-        storage,
-    );
-    let casters: Vec<u32> = (0..rows).flat_map(|i| [3, 1, 0, 0, i]).collect();
-    let casters = init(&device, bytemuck::cast_slice(&casters), storage);
-    let batch_counts = init(&device, bytemuck::cast_slice(&[rows, rows, 0, 0]), storage);
-    let stats = init(
-        &device,
-        &vec![0u8; helio_core::stats::CAPACITY as usize * 4],
-        storage,
-    );
-    // The sun is not the first light: others come before it.
-    let mut lights = vec![<GpuLight as bytemuck::Zeroable>::zeroed(); 200];
-    let lights_buffer = init(&device, bytemuck::cast_slice(&lights), storage);
+impl Rig {
+    /// `None` without a GPU that binds texture arrays.
+    fn new(impostors: impl FnOnce(&wgpu::Device, &wgpu::Queue) -> Vec<Impostor>, scene: impl FnOnce(&[Impostor]) -> Scene) -> Option<(Self, Scene)> {
+        let Some((device, queue)) = device() else {
+            eprintln!("no GPU adapter: skipped");
+            return None;
+        };
+        if !helio_core::texture_table_uses_binding_arrays(device.features()) {
+            eprintln!("no binding arrays: skipped");
+            return None;
+        }
+        let impostors = impostors(&device, &queue);
+        let atlas_layout = ImpostorAtlas::layout(&device, wgpu::ShaderStages::COMPUTE);
+        let atlases: Vec<ImpostorAtlas> = impostors
+            .iter()
+            .map(|i| ImpostorAtlas::new(&device, &queue, &atlas_layout, i, ""))
+            .collect();
+        let scene = scene(&impostors);
+        let rows = scene.instances.len() as u32;
 
-    let mut builder = GridBuilder::new(&device);
-    let grid = builder.buffers(&device, rows);
-    let mut descs = vec![<GpuImpostorDesc as bytemuck::Zeroable>::zeroed(); TRACED_SLOTS as usize];
-    for (slot, impostor) in impostors.iter().enumerate() {
-        descs[slot] = GpuImpostorDesc::from(&impostor.desc);
+        use wgpu::BufferUsages as U;
+        let storage = U::STORAGE | U::COPY_DST | U::COPY_SRC;
+        let camera = init(&device, &[0u8; 4096], storage);
+        let instances = init(&device, bytemuck::cast_slice(&scene.instances), storage);
+        let representation = init(
+            &device,
+            bytemuck::cast_slice(&scene.representation),
+            storage,
+        );
+        let spaces = init(
+            &device,
+            bytemuck::cast_slice(&Mat4::IDENTITY.to_cols_array()),
+            storage,
+        );
+        let casters: Vec<u32> = (0..rows).flat_map(|i| [3, 1, 0, 0, i]).collect();
+        let casters = init(&device, bytemuck::cast_slice(&casters), storage);
+        let batch_counts = init(&device, bytemuck::cast_slice(&[rows, rows, 0, 0]), storage);
+        let stats = init(
+            &device,
+            &vec![0u8; helio_core::stats::CAPACITY as usize * 4],
+            storage,
+        );
+        let lights = init(&device, bytemuck::bytes_of(&DirectionalLights::default()), storage);
+
+        let mut builder = GridBuilder::new(&device);
+        let grid = builder.buffers(&device, rows);
+        let mut descs = vec![<GpuImpostorDesc as bytemuck::Zeroable>::zeroed(); TRACED_SLOTS as usize];
+        for (slot, impostor) in impostors.iter().enumerate() {
+            descs[slot] = GpuImpostorDesc::from(&impostor.desc);
+        }
+        queue.write_buffer(&grid.descs, 0, bytemuck::cast_slice(&descs));
+
+        // The traversal's own layout.
+        let entry = |binding, ty, count| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty,
+            count,
+        };
+        let buffer = |read_only| wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        };
+        let mut entries: Vec<_> = (0..7).map(|b| entry(b, buffer(true), None)).collect();
+        entries.push(entry(
+            7,
+            wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            std::num::NonZeroU32::new(TRACED_SLOTS),
+        ));
+        entries.push(entry(
+            8,
+            wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            None,
+        ));
+        let core_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &entries,
+        });
+        let io_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[
+                entry(0, buffer(true), None),
+                entry(1, buffer(false), None),
+                entry(2, buffer(true), None),
+            ],
+        });
+        let source = traced::traversal_source(ENTRY_POINTS);
+        let module = helio_core::shader::module_with(
+            &device,
+            "traced test",
+            source.as_str(),
+            &traced::traced_snippets(),
+        );
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[Some(&core_layout), Some(&io_layout)],
+            immediate_size: 0,
+        });
+        let pipelines = ["grid", "brute"].map(|name| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(name),
+                layout: Some(&layout),
+                module: &module,
+                entry_point: Some(name),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let views: Vec<wgpu::TextureView> = (0..TRACED_SLOTS as usize)
+            .map(|slot| {
+                atlases[slot.min(atlases.len() - 1)].textures()[1].create_view(&Default::default())
+            })
+            .collect();
+        let rig = Self {
+            device,
+            queue,
+            builder,
+            grid,
+            camera,
+            instances,
+            representation,
+            spaces,
+            casters,
+            batch_counts,
+            stats,
+            lights,
+            core_layout,
+            io_layout,
+            pipelines,
+            sampler,
+            views,
+        };
+        Some((rig, scene))
     }
-    queue.write_buffer(&grid.descs, 0, bytemuck::cast_slice(&descs));
 
-    let build = |builder: &mut GridBuilder| {
-        let mut encoder = device.create_command_encoder(&Default::default());
+    /// Builds the grid for a sun `toward` (nothing when nothing changed), and returns the builder's counters.
+    fn build(&mut self, toward: Vec3) -> Vec<u32> {
+        self.queue
+            .write_buffer(&self.lights, 0, bytemuck::bytes_of(&sun(toward)));
+        let mut encoder = self.device.create_command_encoder(&Default::default());
         {
             let mut cmds = helio_core::CommandRecorder::from_encoder(&mut encoder);
-            builder.record(
-                &device,
+            let queue = &self.queue;
+            self.builder.record(
+                &self.device,
                 &mut cmds,
-                &|buffer, data| queue.write_buffer(buffer, 0, data),
+                &|buffer, offset, data| queue.write_buffer(buffer, offset, data),
                 GridInputs {
-                    camera: &camera,
-                    lights: &lights_buffer,
-                    casters: &casters,
-                    batch_counts: &batch_counts,
-                    instances: &instances,
-                    coordinate_spaces: &spaces,
-                    representation: &representation,
-                    stats: &stats,
+                    camera: &self.camera,
+                    sun: &self.lights,
+                    casters: &self.casters,
+                    batch_counts: &self.batch_counts,
+                    instances: &self.instances,
+                    coordinate_spaces: &self.spaces,
+                    representation: &self.representation,
+                    stats: &self.stats,
+                    sources: &[],
+                    origin: [0.0; 4],
+                    instances_traced: true,
                 },
                 [1, 2, 0, 0],
                 [0, 1, 2, 3, 4, 5, 6, 7],
                 0,
+                traced::GRID_CELL_DEFAULT,
             );
         }
-        queue.submit([encoder.finish()]);
-    };
+        self.queue.submit([encoder.finish()]);
+        read(&self.device, &self.queue, self.builder.counts())
+    }
 
-    // The traversal's own layout.
-    let entry = |binding, ty, count| wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty,
-        count,
-    };
-    let buffer = |read_only| wgpu::BindingType::Buffer {
-        ty: wgpu::BufferBindingType::Storage { read_only },
-        has_dynamic_offset: false,
-        min_binding_size: None,
-    };
-    let mut entries: Vec<_> = (0..7).map(|b| entry(b, buffer(true), None)).collect();
-    entries.push(entry(
-        7,
-        wgpu::BindingType::Texture {
-            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-            view_dimension: wgpu::TextureViewDimension::D2,
-            multisampled: false,
-        },
-        std::num::NonZeroU32::new(TRACED_SLOTS),
-    ));
-    entries.push(entry(
-        8,
-        wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-        None,
-    ));
-    let core_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: None,
-        entries: &entries,
-    });
-    let io_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: None,
-        entries: &[
-            entry(0, buffer(true), None),
-            entry(1, buffer(false), None),
-            entry(2, buffer(true), None),
-        ],
-    });
-    let source = traced::traversal_source(ENTRY_POINTS);
-    let module = helio_core::shader::module_with(
-        &device,
-        "traced test",
-        source.as_str(),
-        &traced::traced_snippets(),
-    );
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: None,
-        bind_group_layouts: &[Some(&core_layout), Some(&io_layout)],
-        immediate_size: 0,
-    });
-    let pipelines = ["grid", "brute"].map(|name| {
-        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some(name),
-            layout: Some(&layout),
-            module: &module,
-            entry_point: Some(name),
-            compilation_options: Default::default(),
-            cache: None,
+    /// Every receiver (`xyz`, `w` its footprint) looked up in the grid, and traced against every caster.
+    fn trace(&self, points: &[[f32; 4]]) -> [Vec<Lookup>; 2] {
+        use wgpu::BufferUsages as U;
+        let storage = U::STORAGE | U::COPY_DST | U::COPY_SRC;
+        let device = &self.device;
+        let points_buffer = init(device, bytemuck::cast_slice(points), storage);
+        let views: Vec<&wgpu::TextureView> = self.views.iter().collect();
+        self.pipelines.each_ref().map(|pipeline| {
+            let out = init(device, &vec![0u8; points.len() * 16], storage);
+            let mut resources: Vec<_> = [
+                &self.grid.frame,
+                &self.grid.cells,
+                &self.grid.refs,
+                &self.grid.trees,
+                &self.instances,
+                &self.spaces,
+                &self.grid.descs,
+            ]
+            .iter()
+            .map(|b| b.as_entire_binding())
+            .collect();
+            resources.push(wgpu::BindingResource::TextureViewArray(&views));
+            resources.push(wgpu::BindingResource::Sampler(&self.sampler));
+            let group = |layout, resources: Vec<wgpu::BindingResource<'_>>| {
+                let entries: Vec<_> = resources
+                    .into_iter()
+                    .enumerate()
+                    .map(|(b, resource)| wgpu::BindGroupEntry {
+                        binding: b as u32,
+                        resource,
+                    })
+                    .collect();
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: None,
+                    layout,
+                    entries: &entries,
+                })
+            };
+            let core = group(&self.core_layout, resources);
+            let io = group(
+                &self.io_layout,
+                vec![
+                    points_buffer.as_entire_binding(),
+                    out.as_entire_binding(),
+                    self.representation.as_entire_binding(),
+                ],
+            );
+            let mut encoder = device.create_command_encoder(&Default::default());
+            {
+                let mut pass = encoder.begin_compute_pass(&Default::default());
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, &core, &[]);
+                pass.set_bind_group(1, &io, &[]);
+                pass.dispatch_workgroups((points.len() as u32).div_ceil(64), 1, 1);
+            }
+            self.queue.submit([encoder.finish()]);
+            read(device, &self.queue, &out)
+                .chunks_exact(4)
+                .map(Lookup::from)
+                .collect()
         })
-    });
-    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-        mag_filter: wgpu::FilterMode::Linear,
-        min_filter: wgpu::FilterMode::Linear,
-        ..Default::default()
-    });
-    let views: Vec<wgpu::TextureView> = (0..TRACED_SLOTS as usize)
-        .map(|slot| atlases[slot.min(1)].textures()[1].create_view(&Default::default()))
-        .collect();
-    let views: Vec<&wgpu::TextureView> = views.iter().collect();
+    }
+}
 
+#[test]
+fn the_grid_meets_what_a_trace_of_every_caster_meets() {
+    let Some((mut rig, scene)) = Rig::new(
+        |device, queue| vec![crown(device, queue, 21, 1.0), crown(device, queue, 77, 2.5)],
+        scene,
+    ) else {
+        return;
+    };
+    let rows = scene.instances.len() as u32;
     let mut builds = 0;
     // A high sun and one near the horizon: the second is a rebuild.
     for toward in [
         Vec3::new(0.3, 0.9, 0.2).normalize(),
         Vec3::new(-0.8, 0.12, 0.55).normalize(),
     ] {
-        lights[150] = sun(toward);
-        queue.write_buffer(&lights_buffer, 0, bytemuck::cast_slice(&lights));
-        build(&mut builder);
+        let counts = rig.build(toward);
         builds += 1;
-        let counts = read(&device, &queue, builder.counts());
         assert_eq!(counts[7], builds, "a new sun builds the grid again");
         // Unchanged inputs build nothing.
-        build(&mut builder);
-        let counts = read(&device, &queue, builder.counts());
+        let counts = rig.build(toward);
         assert_eq!(counts[7], builds, "an unchanged grid is kept");
         let (trees, references, dropped) = (counts[2], counts[3], counts[4]);
         println!(
@@ -420,75 +569,114 @@ fn the_grid_meets_what_a_trace_of_every_caster_meets() {
                 [at.x, at.y, at.z, 0.005 + 0.1 * next()]
             })
             .collect();
-        let points_buffer = init(&device, bytemuck::cast_slice(&points), storage);
-        let results = pipelines.each_ref().map(|pipeline| {
-            let out = init(&device, &vec![0u8; points.len() * 16], storage);
-            let mut resources: Vec<_> = [
-                &grid.frame,
-                &grid.cells,
-                &grid.refs,
-                &grid.trees,
-                &instances,
-                &spaces,
-                &grid.descs,
-            ]
-            .iter()
-            .map(|b| b.as_entire_binding())
-            .collect();
-            resources.push(wgpu::BindingResource::TextureViewArray(&views));
-            resources.push(wgpu::BindingResource::Sampler(&sampler));
-            let group = |layout, resources: Vec<wgpu::BindingResource<'_>>| {
-                let entries: Vec<_> = resources
-                    .into_iter()
-                    .enumerate()
-                    .map(|(b, resource)| wgpu::BindGroupEntry {
-                        binding: b as u32,
-                        resource,
-                    })
-                    .collect();
-                device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: None,
-                    layout,
-                    entries: &entries,
-                })
-            };
-            let core = group(&core_layout, resources);
-            let io = group(
-                &io_layout,
-                vec![
-                    points_buffer.as_entire_binding(),
-                    out.as_entire_binding(),
-                    representation.as_entire_binding(),
-                ],
-            );
-            let mut encoder = device.create_command_encoder(&Default::default());
-            {
-                let mut pass = encoder.begin_compute_pass(&Default::default());
-                pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, &core, &[]);
-                pass.set_bind_group(1, &io, &[]);
-                pass.dispatch_workgroups((points.len() as u32).div_ceil(64), 1, 1);
-            }
-            queue.submit([encoder.finish()]);
-            read(&device, &queue, &out)
-        });
-        let (mut shaded, mut whole, mut different, mut listed, mut marched) =
-            (0u32, 0u32, 0u32, 0u64, 0u64);
-        for (grid, brute) in results[0].chunks_exact(4).zip(results[1].chunks_exact(4)) {
-            shaded += u32::from(brute[0] != 0);
-            whole += u32::from(brute[0] == 0xffff);
-            listed += u64::from(grid[2]);
-            marched += u64::from(grid[1]);
+        let [grid, brute] = rig.trace(&points);
+        let (mut shaded, mut whole, mut different, mut listed, mut marched, mut cut, mut most) =
+            (0u32, 0u32, 0u32, 0u64, 0u64, 0u32, 0u32);
+        for (grid, brute) in grid.iter().zip(&brute) {
+            shaded += u32::from(brute.mask != 0);
+            whole += u32::from(brute.mask == 0xffff);
+            listed += u64::from(grid.references);
+            marched += u64::from(grid.entered);
+            cut += u32::from(grid.cut);
+            most = most.max(grid.steps);
             // A ray stopped for every threshold ends the grid's walk early.
-            if grid[0] != brute[0] || (brute[0] != 0xffff && grid[1] != brute[1]) {
+            if grid.mask != brute.mask || (brute.mask != 0xffff && grid.entered != brute.entered) {
                 different += 1;
             }
         }
         println!(
-            "{shaded} receivers shaded ({whole} wholly), {listed} listed, {marched} marched, {different} differ"
+            "{shaded} receivers shaded ({whole} wholly), {listed} listed, {marched} marched, {different} differ, {cut} cut, most steps {most}"
         );
         assert!(shaded > 1500, "the test's receivers are barely shaded");
         assert!(shaded - whole > 200, "no partly shaded receivers");
+        // Within its bounds the walk is whole: the comparison is with every caster.
+        assert_eq!(cut, 0, "a lookup of this scene was cut");
         assert_eq!(different, 0, "the grid and the brute force differ");
+    }
+}
+
+/// Casters of one sparse atlas stacked on one spot, so their cells list far more than a lookup walks and a ray
+/// under them marches many before it is stopped.
+fn stack(impostors: &[Impostor]) -> Scene {
+    let mut state = 5u32;
+    let mut next = move || random(&mut state);
+    let desc = &impostors[0].desc;
+    let mut scene = Scene {
+        instances: Vec::new(),
+        representation: Vec::new(),
+        expected: [0; 3],
+    };
+    for i in 0..3000u32 {
+        let position = Vec3::new(next() * 2.0 - 1.0, next() * 40.0, next() * 2.0 - 1.0);
+        let model = Mat4::from_scale_rotation_translation(
+            Vec3::ONE,
+            Quat::from_rotation_y(next() * std::f32::consts::TAU),
+            position,
+        );
+        let normal = Mat3::from_mat4(model).inverse().transpose();
+        let mut data: GpuInstanceData = bytemuck::Zeroable::zeroed();
+        data.model = model.to_cols_array();
+        data.prev_model = data.model;
+        for c in 0..3 {
+            data.normal_mat[4 * c..4 * c + 3].copy_from_slice(&normal.col(c).to_array());
+        }
+        let centre = model.transform_point3(desc.center);
+        data.bounds = [centre.x, centre.y, centre.z, desc.radius];
+        data.flags = CASTS_SHADOW | IMPOSTOR | IMPOSTOR_READY;
+        data.object_row = i;
+        scene.representation.push(REPRESENTATION_IMPOSTOR | REPRESENTATION_IMPOSTOR_FIRST);
+        scene.expected[0] += 1;
+        scene.instances.push(data);
+    }
+    scene
+}
+
+#[test]
+fn a_lookup_in_a_crowded_cell_does_bounded_work_and_counts_the_cut() {
+    let Some((mut rig, scene)) = Rig::new(|device, queue| vec![leaves(device, queue, 21, 1.0, 24)], stack)
+    else {
+        return;
+    };
+    let toward = Vec3::new(0.05, 1.0, 0.03).normalize();
+    let counts = rig.build(toward);
+    assert_eq!(counts[2], scene.expected[0], "every caster is in the grid");
+    assert!(
+        counts[9] > traced::TRACED_MAX_REFS,
+        "the stack's cell lists {} casters, no more than a lookup walks",
+        counts[9]
+    );
+    // Under the stack, whose rays march its sparse crowns until the step budget, and above it in the same cells,
+    // whose rays pass every caster by its depth along the sun: those walk the reference bound. Both are cut.
+    let mut state = 17u32;
+    let mut next = move || random(&mut state);
+    let points: Vec<[f32; 4]> = (0..4096usize)
+        .map(|i| {
+            let y = if i % 2 == 0 { -2.0 } else { 120.0 };
+            [next() * 2.0 - 1.0, y, next() * 2.0 - 1.0, 0.01]
+        })
+        .collect();
+    let [grid, brute] = rig.trace(&points);
+    let bound = traced::TRACED_PIXEL_STEPS + traced::TRACED_MARCH_STEPS;
+    let most = grid.iter().map(|l| l.steps).max().unwrap_or(0);
+    let unbounded = brute.iter().map(|l| l.steps).max().unwrap_or(0);
+    let cut = grid.iter().filter(|l| l.cut).count();
+    let listed = grid.iter().map(|l| l.references).max().unwrap_or(0);
+    println!("{cut} of {} cut, cells list {listed}, most steps {most} (every caster: {unbounded})", grid.len());
+    assert!(listed > traced::TRACED_MAX_REFS, "the receivers' cells list {listed}");
+    assert!(most <= bound, "a lookup took {most} steps, past its bound {bound}");
+    assert!(unbounded > bound, "every caster costs only {unbounded} steps: the stack does not test the bound");
+    assert!(cut > 0, "no lookup was cut");
+    let spent = grid.iter().zip(&points).filter(|(l, p)| p[1] < 0.0 && l.steps >= traced::TRACED_PIXEL_STEPS && l.cut).count();
+    assert!(spent > 0, "no receiver under the stack reached the step budget (most {most})");
+    for (lookup, point) in grid.iter().zip(&points).filter(|(_, p)| p[1] > 0.0) {
+        assert!(lookup.cut && lookup.mask == 0, "a receiver above every caster at {point:?}");
+    }
+    for (lookup, every) in grid.iter().zip(&brute) {
+        // A cut lookup still stops nothing the full walk would not.
+        assert_eq!(lookup.mask & !every.mask, 0);
+        // A ray wholly stopped misses nothing: it is not cut.
+        if lookup.mask == 0xffff {
+            assert!(!lookup.cut);
+        }
     }
 }

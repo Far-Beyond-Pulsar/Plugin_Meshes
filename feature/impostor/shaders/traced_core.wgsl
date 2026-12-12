@@ -22,38 +22,21 @@ const TRACED_REFINE_STEPS: u32 = 5u;
 const TRACED_ALL: u32 = 0xffffu;
 // Coverage below this is empty.
 const TRACED_EMPTY: f32 = 0.02;
+// A lookup's work is bounded whatever its cell holds: a cell's list is bounded
+// only by the references the grid holds, and a pixel that walks it all can
+// stall the device. It walks at most `TRACED_MAX_REFS` references and starts
+// no march once `TRACED_PIXEL_STEPS` steps are spent (eight whole marches of
+// `TRACED_MAX_STEPS + 1`); past either it stops, and the lookup is cut
+// (`TracedRay::cut`, counted as `impostors.traced_lookups_cut`). The values
+// are `helio_pass_impostor::traced`'s.
+const TRACED_MAX_REFS: u32 = 512u;
+const TRACED_PIXEL_STEPS: u32 = 328u;
 
-struct TracedFrame {
-    // xyz towards the sun, w 1 while a grid is built for it
-    // (`MeshTracedSun`).
-    toward: vec4<f32>,
-    // x: the first cascade the traced casters leave (`MeshTracedSun`).
-    cascades: vec4<u32>,
-    // xyz the grid's first axis in the plane across the sun, w a cell (m).
-    u: vec4<f32>,
-    // xyz its second axis.
-    v: vec4<f32>,
-    // xy the window's lower corner in that plane, z cells along a side, w the
-    // references the list holds.
-    window: vec4<f32>,
-    // What the grid was built from.
-    key: vec4<u32>,
-}
+// (`TracedFrame` and `TracedTree` are the grid's rows, `mesh_traced_shadows`.)
 
 struct TracedCell {
     offset: u32,
     count: u32,
-}
-
-// A caster in the grid: its box's sphere in frame space, and where it lies.
-struct TracedTree {
-    center: vec3<f32>,
-    radius: f32,
-    instance: u32,
-    slot: u32,
-    // The cells its box covers: x | y << 16, both ends inside.
-    lo: u32,
-    hi: u32,
 }
 
 struct TracedRay {
@@ -62,6 +45,8 @@ struct TracedRay {
     entered: u32,
     steps: u32,
     references: u32,
+    // 1: the walk stopped at a bound with casters left in the cell.
+    cut: u32,
 }
 
 @group(0) @binding(0) var<storage, read> traced_frame: TracedFrame;
@@ -183,8 +168,23 @@ fn traced_instance(index: u32, slot: u32, point: vec3<f32>, footprint: f32, seed
     impostor = traced_descs[slot];
     let local = impostor_local(inst, point, 1.0);
     let along = impostor_local(inst, traced_frame.toward.xyz, 0.0);
+    traced_local(slot, local, along, footprint, impostor_random(vec4<u32>(seed, inst.object_row)), ray);
+}
+
+// [`traced_instance`] of a placed caster (`MESH_TRACED_PLACED`): its own placement, its index in the list for
+// its draws.
+fn traced_placed(tree: TracedTree, index: u32, point: vec3<f32>, footprint: f32, seed: vec3<u32>, ray: ptr<function, TracedRay>) {
+    impostor = traced_descs[tree.slot];
+    let back = transpose(mesh_traced_rotation(tree.turn));
+    let local = back * (point - tree.origin) * tree.inverse_scale;
+    let along = back * traced_frame.toward.xyz * tree.inverse_scale;
+    traced_local(tree.slot, local, along, footprint, impostor_random(vec4<u32>(seed, index ^ 0x80000000u)), ray);
+}
+
+// The ray towards the sun from `local` (mesh space) along `along` (the sun's direction in mesh space, its length
+// the mesh units a metre) against the impostor of `slot`, already in `impostor`.
+fn traced_local(slot: u32, local: vec3<f32>, along: vec3<f32>, footprint: f32, xi: vec4<f32>, ray: ptr<function, TracedRay>) {
     let scale = length(along);
-    let xi = impostor_random(vec4<u32>(seed, inst.object_row));
     // One level finer than the footprint: a crisper dapple.
     let level = impostor_level(0.5 * footprint * scale);
     // The ray leaves the receiver by 5 cm and a quarter pixel (in metres,
@@ -195,8 +195,10 @@ fn traced_instance(index: u32, slot: u32, point: vec3<f32>, footprint: f32, seed
 }
 
 // The share of the sun the grid's casters let through to `point`, as the mask
-// of stopped rays.
-fn traced_lookup(point: vec3<f32>, footprint: f32, seed: vec3<u32>) -> TracedRay {
+// of stopped rays. `instances`: the instance rows' casters count (false for a
+// receiver whose cascades keep them); placed casters always do (they cast into
+// no face).
+fn traced_lookup(point: vec3<f32>, footprint: f32, seed: vec3<u32>, instances: bool) -> TracedRay {
     var ray: TracedRay;
     if traced_frame.toward.w < 0.5 {
         return ray;
@@ -212,16 +214,31 @@ fn traced_lookup(point: vec3<f32>, footprint: f32, seed: vec3<u32>) -> TracedRay
     let count = min(held.count, capacity - min(held.offset, capacity));
     ray.references = count;
     let depth = dot(point, traced_frame.toward.xyz);
-    for (var i = 0u; i < count; i++) {
+    let walked = min(count, TRACED_MAX_REFS);
+    var i = 0u;
+    for (; i < walked; i++) {
+        if ray.steps >= TRACED_PIXEL_STEPS {
+            break;
+        }
         let tree = traced_trees[traced_refs[held.offset + i]];
+        if !instances && tree.instance != MESH_TRACED_PLACED {
+            continue;
+        }
         let off = vec2<f32>(dot(tree.center, traced_frame.u.xyz), dot(tree.center, traced_frame.v.xyz)) - at;
         if dot(off, off) > tree.radius * tree.radius || dot(tree.center, traced_frame.toward.xyz) + tree.radius < depth {
             continue;
         }
-        traced_instance(tree.instance, tree.slot, point, footprint, seed, &ray);
+        if tree.instance == MESH_TRACED_PLACED {
+            traced_placed(tree, traced_refs[held.offset + i], point, footprint, seed, &ray);
+        } else {
+            traced_instance(tree.instance, tree.slot, point, footprint, seed, &ray);
+        }
         if ray.mask == TRACED_ALL {
             break;
         }
     }
+    // Casters left unwalked, unless the ray is already stopped for every
+    // threshold (nothing further can change it).
+    ray.cut = select(0u, 1u, i < count && ray.mask != TRACED_ALL);
     return ray;
 }

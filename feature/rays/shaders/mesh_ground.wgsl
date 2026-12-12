@@ -1,13 +1,14 @@
 //!use frame_ray_stream
 //!use mesh_ray_rows
 //!use mesh_ray_surface
+//!use mesh_ray_ground
 //!use helio_foliage_ground
 enable wgpu_ray_query;
 // The meshes' answer to foliage placement's ground queries
 // (`helio_foliage_api::ground`): each query is a segment from `start` down
 // `-up` for `length` metres, traced against the frame's TLAS. Only rows
 // flagged `RAY_INSTANCE_GROUND` (the static mesh component's
-// `foliage_ground`) are confirmed, so a blade lands on the terrain mesh
+// `foliage_ground`) are confirmed (`mesh_ground_hit` of `mesh_ray_ground`), so a blade lands on the terrain mesh
 // under a tree, never on its crown. A hit gives the distance, the mesh's
 // smooth normal turned to the query's up, ground id 0 and no colour (the
 // blade keeps its type's); no ground along the segment gives a miss.
@@ -26,20 +27,6 @@ enable wgpu_ray_query;
 @group(0) @binding(7) var<storage, read> proxy_vertices: array<f32>;
 @group(0) @binding(8) var<storage, read> proxy_indices: array<u32>;
 @group(0) @binding(9) var<storage, read> skinned_vertices: array<u32>;
-
-// The world's casters, both classes (`helio_mesh_api::ray_instance_mask(0, _)`).
-const GROUND_CULL_MASK: u32 = 0x03u;
-const FORCE_NON_OPAQUE: u32 = 0x02u;
-
-fn ground_row(c: RayIntersection) -> u32 {
-    return c.instance_custom_data + c.geometry_index;
-}
-
-fn is_ground(i: u32) -> bool {
-    return i < arrayLength(&instances)
-        && (instances[i].flags & RAY_INSTANCE_GROUND) != 0u
-        && ray_instance_space(instances[i]) == 0u;
-}
 
 // `helio_foliage_api::pack_octahedral`.
 fn pack_ground_normal(n_in: vec3<f32>) -> u32 {
@@ -62,20 +49,12 @@ fn mesh_ground(@builtin(global_invocation_id) id: vec3<u32>) {
         ground_hits[id.x] = ground_miss();
         return;
     }
-    var rq: ray_query;
-    rayQueryInitialize(&rq, acc_struct, RayDesc(FORCE_NON_OPAQUE, GROUND_CULL_MASK, 0.0, q.length, q.start, -up));
-    while rayQueryProceed(&rq) {
-        let candidate = rayQueryGetCandidateIntersection(&rq);
-        if candidate.kind == RAY_QUERY_INTERSECTION_TRIANGLE && is_ground(ground_row(candidate)) {
-            rayQueryConfirmIntersection(&rq);
-        }
-    }
-    let c = rayQueryGetCommittedIntersection(&rq);
+    let c = mesh_ground_hit(q.start, -up, q.length);
     if c.kind == RAY_QUERY_INTERSECTION_NONE {
         ground_hits[id.x] = ground_miss();
         return;
     }
-    let row = instances[ground_row(c)];
+    let row = instances[mesh_ground_row(c)];
     let t = ray_triangle(row, c.primitive_index);
     let b = vec3<f32>(1.0 - c.barycentrics.x - c.barycentrics.y, c.barycentrics.x, c.barycentrics.y);
     // Object to frame by the inverse transpose: the world-to-object matrix's

@@ -13,6 +13,10 @@
 //   vg_visible     helio-pass-vg-cull `visible_clusters`: {instance, cluster_slot}
 //   vg_instances   `vg_instances` (GpuVgInstance rows)
 //   vg_objects     scene join `static_objects` (240-byte / 60-word rows)
+//   vg_composed_objects  the rows `VG_INST_COMPOSED` instances index (same layout)
+//   vg_composed_parts    their part rows and this frame's thinning
+//                        (`helio_vg_format::composed`)
+// Object rows are read through `vg_object` (`helio_vg_format::object_row_wgsl`).
 
 
 // Row of the scene join's `static_objects` buffer (`StaticObjectComponent`,
@@ -54,15 +58,38 @@ const VG_SW_ROW: u32 = 32768u;
 @group(0) @binding(4) var<storage, read> vg_instances: array<VgInstance>;
 @group(0) @binding(5) var<storage, read> vg_objects:   array<VgObject>;
 @group(0) @binding(6) var<uniform>       vg_params:    VgRasterParams;
+@group(0) @binding(7) var<storage, read> vg_composed_objects: array<VgObject>;
+@group(0) @binding(8) var<storage, read> vg_composed_parts: VgComposedTable;
 
-fn vg_object_transform(vis: VgVisibleCluster) -> mat4x4<f32> {
-    let t = vg_objects[vg_instances[vis.instance].object_row].transform;
+fn vg_object_matrix(row: VgObject) -> mat4x4<f32> {
+    let t = row.transform;
     return mat4x4<f32>(
         vec4<f32>(t[0][0], t[0][1], t[0][2], t[0][3]),
         vec4<f32>(t[1][0], t[1][1], t[1][2], t[1][3]),
         vec4<f32>(t[2][0], t[2][1], t[2][2], t[2][3]),
         vec4<f32>(t[3][0], t[3][1], t[3][2], t[3][3]),
     );
+}
+
+// The transform of cluster `cl`'s object: what places its vertices, except a
+// composed instance's, whose parts are placed per vertex (`vg_vertex_transform`).
+fn vg_cluster_transform(vis: VgVisibleCluster, cl: VgCluster) -> mat4x4<f32> {
+    return vg_object_matrix(vg_object(vg_instances[vis.instance], 0u));
+}
+
+// The matrix that places local vertex `v` of cluster `cl` (slot `cs`), `m` the
+// cluster's `vg_cluster_transform`: `m` itself, or for a composed instance `m`
+// times the vertex's part's placement (`vg_composed_place`: its enlargement, or
+// collapsed when thinned out; the cull's and shade's rule).
+fn vg_vertex_transform(vis: VgVisibleCluster, cl: VgCluster, cs: u32, m: mat4x4<f32>, v: u32) -> mat4x4<f32> {
+    let inst = vg_instances[vis.instance];
+    if !vg_inst_composed(inst) {
+        return m;
+    }
+    let row = vg_object(inst, 0u);
+    let r = VgComposedRef(row.rest[VG_COMPOSED_ROW_PARTS_WORD - 20u], row.rest[VG_COMPOSED_ROW_RANK_WORD - 20u]);
+    let part = vg_cluster_part(cl) + vgd_vertex_part(cs, cl, v);
+    return vg_composed_matrix(r, part, m, vg_cameras[vg_params.view_index].view_proj, f32(vg_params.height));
 }
 
 // Winding flips under a negative-determinant (mirrored) transform, and in a
@@ -117,7 +144,7 @@ fn vg_dissolved(instance: u32, pixel: vec2<i32>) -> bool {
         return false;
     }
     // The object row's `bounds` (words 48..52 of the row).
-    let rest = vg_objects[inst.object_row].rest;
+    let rest = vg_object(inst, 0u).rest;
     let center = vec3<f32>(bitcast<f32>(rest[28]), bitcast<f32>(rest[29]), bitcast<f32>(rest[30]));
     let camera = vg_cameras[vg_params.view_index];
     let ratio = mesh_impostor_switch_ratio(camera, bitcast<f32>(rest[31]),

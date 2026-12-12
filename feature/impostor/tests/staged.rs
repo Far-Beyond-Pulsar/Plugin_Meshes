@@ -9,7 +9,9 @@ use std::sync::Arc;
 use common::device;
 use glam::Vec3;
 use helio_impostor_format::{Impostor, ImpostorDesc, ViewMapping, MAPS};
-use helio_pass_impostor::{live_atlases, AtlasGpu, AtlasKey, AtlasTexels};
+use helio_pass_impostor::{
+    live_atlases, release_idle_atlases_at, AtlasGpu, AtlasKey, AtlasTexels, RETAIN_IDLE,
+};
 
 mod common;
 
@@ -167,6 +169,13 @@ fn a_key_finds_the_textures_already_on_the_device_and_a_version_does_not() {
         "one copy a device however many renderers hold it"
     );
     drop((first, found));
-    assert!(AtlasGpu::shared(&device, key).is_none(), "gone with its last holder");
+    // The textures are kept for a renderer rebuilt within the retention window...
+    let now = std::time::Instant::now();
+    release_idle_atlases_at(RETAIN_IDLE, now);
+    release_idle_atlases_at(RETAIN_IDLE, now + RETAIN_IDLE / 2);
+    assert!(AtlasGpu::shared(&device, key).is_some(), "found again within the window");
+    // ...and go once nobody has held them for the whole window.
+    release_idle_atlases_at(RETAIN_IDLE, now + RETAIN_IDLE * 2);
+    assert!(AtlasGpu::shared(&device, key).is_none(), "gone after the window");
     assert!(live_atlases().iter().all(|a| a.key != key));
 }

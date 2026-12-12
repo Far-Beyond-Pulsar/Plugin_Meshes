@@ -16,7 +16,8 @@ use helio_pass_impostor::BakeSlot;
 use pulsar_scenedb::gpu::GpuMirrorHandle;
 use pulsar_scenedb::{Entity, World};
 
-use crate::mesh_materials::MeshMaterials;
+use crate::components::StaticMeshMaterialSlot;
+use crate::mesh_materials::{slot_source, MeshMaterials};
 
 /// The material instances of `entity`'s slots.
 fn instances(
@@ -52,6 +53,33 @@ pub(crate) fn inputs(world: &World, entity: Entity) -> Result<Vec<MaterialInputs
                 Some(material) => Ok(material.inputs()),
                 None => Err(format!("the material '{}' did not load", source.asset)),
             })
+        })
+        .collect()
+}
+
+/// What the materials the `slots` of a mesh outside any world name are made of: each is
+/// loaded now, on the caller's thread (a worker), with the materials plugin's loader. The
+/// same answer [`inputs`] gives for a mesh object with these slots.
+pub(crate) fn slot_inputs(slots: &[StaticMeshMaterialSlot]) -> Result<Vec<MaterialInputs>, String> {
+    use helio_mats::asset::{MaterialPayload, MATERIAL_ASSET_KIND};
+    slots
+        .iter()
+        .filter_map(|slot| {
+            let source = slot_source(slot);
+            // A slot with a surface of its own names none.
+            if source.asset_id().is_zero() {
+                return None;
+            }
+            Some(
+                helio_component::asset_component::load_asset_now(MATERIAL_ASSET_KIND, &source.asset)
+                    .and_then(|payload| {
+                        payload
+                            .downcast::<MaterialPayload>()
+                            .map(|material| material.0.inputs())
+                            .map_err(|_| format!("'{}' is not a material", source.asset))
+                    })
+                    .map_err(|error| format!("the material '{}' did not load: {error}", source.asset)),
+            )
         })
         .collect()
 }

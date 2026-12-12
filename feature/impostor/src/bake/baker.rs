@@ -62,7 +62,7 @@ struct Params {
     faces: u32,
     node_count: u32,
     slot_count: u32,
-    _pad: u32,
+    visibility_rays: u32,
 }
 
 pub(super) const PARAMS_BYTES: usize = std::mem::size_of::<Params>();
@@ -89,7 +89,7 @@ fn params(batch: &BakeBatch) -> Params {
         faces: job.faces,
         node_count: job.node_count,
         slot_count: batch.slots.len() as u32,
-        _pad: 0,
+        visibility_rays: options.visibility_rays,
     }
 }
 
@@ -779,7 +779,9 @@ fn record_batch(
     let batch = &queued.batch;
     let per = batch.job.per_texel();
     let sample_count = batch.texel_count * per;
-    let occlusion_rays = batch.job.plan.options.occlusion_rays;
+    let options = &batch.job.plan.options;
+    // Occlusion and sky-visibility rays of a sample, traced together.
+    let sample_rays = options.occlusion_rays + options.visibility_rays;
     let solid = batch.slots.iter().all(|s| s.solid);
     let layers = batch.layers.clamp(1, super::MAX_LAYERS);
 
@@ -880,7 +882,7 @@ fn record_batch(
     };
 
     trace_layers(cmds, false);
-    if occlusion_rays > 0 {
+    if sample_rays > 0 {
         let occlusion = one(Kernel::Occlusion, 1);
         {
             let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {

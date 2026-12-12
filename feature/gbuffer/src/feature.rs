@@ -30,6 +30,10 @@ fn impostor_switch(env: &helio_feature_api::BuildEnv<'_>) -> helio_mesh_api::Imp
         .unwrap_or_default()
 }
 
+/// Where the offered instances draw among the G-buffer phase's drawers: after the batch (order
+/// 0), before the impostors (25).
+pub const CLASSIC_SOURCES_ORDER: i32 = 5;
+
 /// Meshes in the G-buffer ([`crate`]).
 pub struct GBufferDrawers;
 
@@ -90,6 +94,27 @@ impl Feature for GBufferDrawers {
             )
             .drawer(Phase::GBuffer, helio_portal_api::OCCURRENCE_ORDER),
         );
+        registrar.node(
+            pass_node(
+                "gbuffer_classic_sources",
+                "Geometry: GBuffer Offered Instances",
+                "Passes: Geometry",
+                "Instances other plugins offer (helio_mesh_api::ClassicSources: stored foliage near plants, no entity each) drawn after the batch with the same program and material pipelines, into the open G-buffer. A member only while an offered source is live.",
+                |build| {
+                    let sources = build.env.shared(helio_mesh_api::ClassicSources::default).clone();
+                    let mut pass = GBufferPass::new(build.env.device)
+                        .with_specular_aa(specular_aa(build.env))
+                        .with_view(helio_frame_api::view::view_of(build.env))
+                        .classic_sources(sources);
+                    if let Some(templates) = build.env.setting::<helio_mats::MaterialTemplates>() {
+                        pass = pass.with_template_registry(templates.opaque.clone());
+                    }
+                    build.graph.add_pass(Box::new(pass));
+                    Ok(())
+                },
+            )
+            .drawer(Phase::GBuffer, CLASSIC_SOURCES_ORDER),
+        );
         // The texture feedback of the two above (`helio_mats::feedback`): the
         // same draws again after the phase, at a reduced resolution, into no
         // target, noting the textures their materials read where the surface
@@ -118,6 +143,32 @@ impl Feature for GBufferDrawers {
                 },
             )
             .in_slot(Slot::Feedback, 0),
+        );
+        registrar.node(
+            pass_node(
+                "gbuffer_classic_sources_feedback",
+                "Feedback: GBuffer Offered Instances",
+                "Passes: Feedback",
+                "The offered instances again at a fraction of the resolution, noting the textures they read where they are visible. A member only while an offered source is live.",
+                |build| {
+                    let layout = feedback_layout(build.env);
+                    if !layout.enabled {
+                        return Ok(());
+                    }
+                    let sources = build.env.shared(helio_mesh_api::ClassicSources::default).clone();
+                    let mut pass = GBufferPass::feedback(build.env.device)
+                        .with_feedback_layout(layout)
+                        .with_specular_aa(specular_aa(build.env))
+                        .with_view(helio_frame_api::view::view_of(build.env))
+                        .classic_sources(sources);
+                    if let Some(templates) = build.env.setting::<helio_mats::MaterialTemplates>() {
+                        pass = pass.with_template_registry(templates.opaque.clone());
+                    }
+                    build.graph.add_pass(Box::new(pass));
+                    Ok(())
+                },
+            )
+            .in_slot(Slot::Feedback, 5),
         );
         registrar.node(
             pass_node(

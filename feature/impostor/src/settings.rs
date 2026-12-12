@@ -3,7 +3,11 @@
 //! Every default is the constant the code used before the key existed, except
 //! three the user approved on 2026-12-06 for parity with SmartImposter: the
 //! level bias -0.75 with blended levels, compressed atlases and traced impostor
-//! sun shadows (`a_project_without_keys_keeps_the_built_in_behaviour`). The sections:
+//! sun shadows (`a_project_without_keys_keeps_the_built_in_behaviour`); and the
+//! divergence audit of 2026-12-09 returned the shell (0.12), the most march
+//! steps (40) and the baked occlusion (6 rays, reach 0.15 radii) to the
+//! references' values (`.agents/FOLIAGE_STORED_PLAN.md`, "Divergence ledger").
+//! The sections:
 //! Selection (which meshes draw as impostors), Quality (the march), Bake (what
 //! an atlas holds: a change bakes every atlas again), Memory, Shadows and
 //! Debug.
@@ -62,6 +66,14 @@ pub static IMPOSTORS: Group = Group {
             0.0,
             "Impostors farther from the camera than this are not drawn at all (their meshes neither): fewer instances to cull and march in very large worlds. 0: no limit",
         ),
+        number(
+            "far_quad_distance",
+            "Far Rectangle Distance (metres)",
+            QUALITY,
+            (0.0, 5000.0, 10.0),
+            192.0,
+            "Stored foliage impostors farther from the camera than this are drawn from a camera-facing rectangle of two triangles that covers the baked box's silhouette, in place of the box's twelve: the same march and the same picture, a third of the vertices. Only plants a depth band holds wholly beyond this distance use it. 0: boxes everywhere",
+        ),
         // ── Quality ─────────────────────────────────────────────────────────
         live(toggle(
             "drawn_leaf_normals",
@@ -75,16 +87,16 @@ pub static IMPOSTORS: Group = Group {
             "Depth Shell (radii)",
             QUALITY,
             (0.05, 1.0, 0.01),
-            0.3,
-            "How deep the solid behind a baked surface is, as a fraction of the mesh's bounding radius: the depth a ray must cross to hit. Thinner shows more gaps in a crown seen from the side and from below; thicker fills more of the crown. Changing it rebuilds the renderer",
+            0.12,
+            "How deep the solid behind a baked surface is, as a fraction of the mesh's bounding radius: the depth a ray must cross to hit (default 0.12, as SmartImposter marches). Thinner shows more gaps in a crown seen from the side and from below and costs more march steps (a step moves at most 0.8 of the shell in depth); thicker fills more of the crown, smears trunks seen from the side and is cheaper. Changing it rebuilds the renderer",
         ),
         integer(
             "max_march_steps",
             "Most March Steps",
             QUALITY,
             (8, 128),
-            64,
-            "The most depth samples one pixel's march takes through an impostor's box. Fewer cost less GPU time at grazing views and can miss thin parts. Changing it rebuilds the renderer",
+            40,
+            "The most depth samples one pixel's march takes through an impostor's box (default 40, as SmartImposter marches). Fewer cost less GPU time at grazing views and can miss thin parts. Changing it rebuilds the renderer",
         ),
         integer(
             "refine_steps",
@@ -101,6 +113,13 @@ pub static IMPOSTORS: Group = Group {
             (-2.0, 2.0, 0.05),
             -0.75,
             "Added to the atlas level a pixel reads (default -0.75, as SmartImposter reads). Negative reads finer levels: sharper impostors, more shimmer under motion. Positive reads coarser ones: softer and steadier. Changing it rebuilds the renderer",
+        ),
+        toggle(
+            "settle_magnified_coverage",
+            "Settle Magnified Impostor Edges",
+            QUALITY,
+            true,
+            "A plant nearer than its atlas was baked for (a pixel smaller than an atlas texel) draws its edge where the atlas's coverage crosses one half instead of at a random level: no dither band as wide as the texel is in pixels. The same for the normal: its draw across the texel's spread narrows toward the texel's own normal, so a trunk or crown seen close up is not salt-and-pepper shaded (a little brighter or darker than the spread's average there). Off: the random level and the whole spread everywhere, which the temporal resolve averages only while the camera is still. Changing it rebuilds the renderer",
         ),
         toggle(
             "trilinear",
@@ -163,16 +182,24 @@ pub static IMPOSTORS: Group = Group {
             "Occlusion Rays",
             BAKE,
             (0, 16),
-            0,
-            "Ambient occlusion rays a sample traces into the mesh itself: darkens the inside of a crown. 0 (the default): no occlusion baked, so an impostor takes the same light as its mesh, whose leaves carry only their material's occlusion (the lighting's GI and shadows occlude both). Above 0 the impostor reads darker than the geometry it hands over from. Changing it bakes every atlas again",
+            6,
+            "Ambient occlusion rays a sample traces into the mesh itself (default 6, as SmartImposter bakes): darkens the inside of a crown, which no light of the frame can reach from outside the impostor's box. 0: no occlusion baked, so an impostor takes the same light as its mesh, whose leaves carry only their material's occlusion; the crown then has no dark inside. Above 0 the impostor reads darker than the geometry it hands over from. Changing it bakes every atlas again (bake time only; the march reads the same texel)",
+        )),
+        live(integer(
+            "bake_visibility_rays",
+            "Sky Visibility Rays",
+            BAKE,
+            (0, 32),
+            12,
+            "Rays a sample traces through the whole mesh in every direction (default 12, as SmartImposter bakes): how much sky a texel sees, weighted towards up, scales its baked occlusion by 0.7 to 1, so the inside of a crown takes less of the sky's light than its open top. 0: the occlusion rays alone. Changing it bakes every atlas again (bake time only; the march reads the same texel)",
         )),
         live(number(
             "bake_occlusion_range",
             "Occlusion Reach (radii)",
             BAKE,
             (0.05, 1.0, 0.05),
-            0.25,
-            "How far an occlusion ray looks for the mesh, as a fraction of its bounding radius. Changing it bakes every atlas again",
+            0.15,
+            "How far an occlusion ray looks for the mesh, as a fraction of its bounding radius (default 0.15: SmartImposter reaches 1.5 m scaled by the radius over 8 m, kept between 0.2 and 1, which is 0.12 to 0.19 of a 8 to 12 m crown's radius). Changing it bakes every atlas again",
         )),
         live(integer(
             "bake_batches_per_submission",
@@ -239,6 +266,14 @@ pub static IMPOSTORS: Group = Group {
             2,
             "With traced shadows, the sun's cascades nearer than this one keep the meshes' own shadows (cascade 0 reaches 16 m, 1 reaches 80 m): the leaves' gaps make sun flecks on the ground near the camera, and those cascades redraw when the camera moves. 0: every tree is traced (no redraws, no flecks near the camera). Changing it rebuilds the renderer",
         ),
+        integer(
+            "traced_cell_metres",
+            "Traced Shadow Cell (m)",
+            SHADOWS,
+            (4, 32),
+            8,
+            "The side of a cell of the grid the traced sun shadows look casters up in; the grid is 512 cells across, so its reach from the eye grows with the cell (8 m: 1.8 km, 16 m: 3.8 km) and so do the casters it lists (with the square) and those a ray tests in a cell. Past the reach the sun's far cover stands in (shadows.sun_far_cover_from should start there). Changing it rebuilds the renderer",
+        ),
         live(integer(
             "traced_shadow_block",
             "Traced Shadow Block (pixels)",
@@ -271,6 +306,8 @@ pub struct ImpostorMarch {
     pub mip_bias: f32,
     /// Colour, normal and material from two blended levels.
     pub trilinear: bool,
+    /// The coverage threshold settles to its middle for a magnified atlas.
+    pub settle_magnified: bool,
 }
 
 impl Default for ImpostorMarch {
@@ -282,13 +319,14 @@ impl Default for ImpostorMarch {
 impl ImpostorMarch {
     /// The march's pipeline constants, for a pipeline whose module includes
     /// `impostor_views.wgsl` and `impostor_march.wgsl`.
-    pub fn constants(&self) -> [(&'static str, f64); 5] {
+    pub fn constants(&self) -> [(&'static str, f64); 6] {
         [
             ("IMPOSTOR_SHELL", f64::from(self.shell)),
             ("IMPOSTOR_MAX_STEPS", f64::from(self.max_steps)),
             ("IMPOSTOR_REFINE_STEPS", f64::from(self.refine_steps)),
             ("IMPOSTOR_LOD_BIAS", f64::from(self.mip_bias)),
             ("IMPOSTOR_TRILINEAR", f64::from(u8::from(self.trilinear))),
+            ("IMPOSTOR_SETTLE_MAGNIFIED", f64::from(u8::from(self.settle_magnified))),
         ]
     }
 }
@@ -320,6 +358,8 @@ pub struct ImpostorSettings {
     pub dissolve_band: f32,
     /// Metres past which no impostor draws; 0: no limit.
     pub draw_distance: f32,
+    /// Metres past which stored foliage impostors draw as a rectangle, not a box; 0: never.
+    pub far_quad_distance: f32,
     pub drawn_leaf_normals: bool,
     pub march: ImpostorMarch,
     pub bake: ImpostorBakeSettings,
@@ -331,6 +371,8 @@ pub struct ImpostorSettings {
     pub traced_shadow_block: u32,
     /// The first sun cascade traced casters leave.
     pub traced_first_cascade: u32,
+    /// A traced grid cell's side (m).
+    pub traced_cell_metres: f32,
 }
 
 impl Default for ImpostorSettings {
@@ -348,6 +390,7 @@ impl ImpostorSettings {
             switch_pixels: whole("switch_pixels") as u32,
             dissolve_band: whole("dissolve_band") as f32,
             draw_distance: whole("draw_distance") as f32,
+            far_quad_distance: whole("far_quad_distance") as f32,
             drawn_leaf_normals: settings.bool("drawn_leaf_normals"),
             march: ImpostorMarch {
                 shell: settings.number("depth_shell") as f32,
@@ -355,6 +398,7 @@ impl ImpostorSettings {
                 refine_steps: whole("refine_steps") as u32,
                 mip_bias: settings.number("mip_bias") as f32,
                 trilinear: settings.bool("trilinear"),
+                settle_magnified: settings.bool("settle_magnified_coverage"),
             },
             bake: ImpostorBakeSettings {
                 options: BakeOptions {
@@ -369,6 +413,7 @@ impl ImpostorSettings {
                     supersample: whole("bake_supersample") as u32,
                     occlusion_rays: whole("bake_occlusion_rays") as u32,
                     occlusion_range: settings.number("bake_occlusion_range") as f32,
+                    visibility_rays: whole("bake_visibility_rays") as u32,
                 },
                 batches_per_submission: whole("bake_batches_per_submission").max(1.0) as u32,
                 at_once: whole("bakes_at_once").max(1.0) as usize,
@@ -381,6 +426,7 @@ impl ImpostorSettings {
             traced_shadows: settings.bool("traced_shadows"),
             traced_shadow_block: settings.number("traced_shadow_block").max(1.0) as u32,
             traced_first_cascade: settings.number("traced_shadow_first_cascade").max(0.0) as u32,
+            traced_cell_metres: settings.number("traced_cell_metres").max(1.0) as f32,
         }
     }
 
@@ -402,6 +448,11 @@ impl ImpostorSettings {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ImpostorDrawDistance(pub f32);
 
+/// The distance past which a source's far plants draw as rectangles
+/// ([`ImpostorSettings::far_quad_distance`]), a graph setting like the draw distance.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ImpostorFarQuads(pub f32);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -418,26 +469,31 @@ mod tests {
         assert_eq!(s.switch_pixels, 512);
         assert_eq!(s.dissolve_band, 0.0);
         assert_eq!(s.draw_distance, 0.0);
+        assert_eq!(s.far_quad_distance, 192.0);
         assert!(s.drawn_leaf_normals);
         // The march's constants as `impostor_views.wgsl` and
         // `impostor_march.wgsl` declare them.
         assert_eq!(
             s.march,
             ImpostorMarch {
-                shell: 0.3,
-                max_steps: 64,
+                shell: 0.12,
+                max_steps: 40,
                 refine_steps: 6,
                 mip_bias: -0.75,
-                trilinear: true
+                trilinear: true,
+                settle_magnified: true
             }
         );
-        // Texel-size atlases by default (5.5 cm), every other bake option the
-        // bake's own default (whose texel 0, a fixed frame size, is what
-        // atlases baked before the setting are keyed by).
+        // Texel-size atlases by default (5.5 cm) with the reference's occlusion
+        // (6 rays), every other bake option the bake's own default (whose
+        // texel 0, a fixed frame size, 4 rays and reach 0.25 are what atlases
+        // baked before the settings existed are keyed by).
         let o = s.bake.options;
         let d = BakeOptions {
             texel: 0.055,
-            occlusion_rays: 0,
+            occlusion_rays: 6,
+            occlusion_range: 0.15,
+            visibility_rays: 12,
             ..BakeOptions::default()
         };
         assert_eq!(o, d);
@@ -458,14 +514,15 @@ mod tests {
         let views = include_str!("../shaders/impostor_views.wgsl");
         let march = include_str!("../shaders/impostor_march.wgsl");
         for line in [
-            "override IMPOSTOR_SHELL: f32 = 0.3;",
+            "override IMPOSTOR_SHELL: f32 = 0.12;",
             "override IMPOSTOR_LOD_BIAS: f32 = -0.75;",
             "override IMPOSTOR_TRILINEAR: bool = true;",
+            "override IMPOSTOR_SETTLE_MAGNIFIED: bool = true;",
         ] {
             assert!(views.contains(line), "{line}");
         }
         for line in [
-            "override IMPOSTOR_MAX_STEPS: u32 = 64u;",
+            "override IMPOSTOR_MAX_STEPS: u32 = 40u;",
             "override IMPOSTOR_REFINE_STEPS: u32 = 6u;",
         ] {
             assert!(march.contains(line), "{line}");
@@ -486,12 +543,14 @@ mod tests {
             ("switch_pixels", Value::Number(384.0)),
             ("dissolve_band", Value::Number(0.5)),
             ("draw_distance", Value::Number(2000.0)),
+            ("far_quad_distance", Value::Number(400.0)),
             ("drawn_leaf_normals", Value::Bool(false)),
-            ("depth_shell", Value::Number(0.12)),
-            ("max_march_steps", Value::Number(40.0)),
+            ("depth_shell", Value::Number(0.3)),
+            ("max_march_steps", Value::Number(64.0)),
             ("refine_steps", Value::Number(3.0)),
             ("mip_bias", Value::Number(0.0)),
             ("trilinear", Value::Bool(false)),
+            ("settle_magnified_coverage", Value::Bool(false)),
             ("bake_views", Value::Number(16.0)),
             ("bake_resolution", Value::Number(448.0)),
             ("bake_texel_cm", Value::Number(8.0)),
@@ -500,6 +559,7 @@ mod tests {
             ("bake_supersample", Value::Number(2.0)),
             ("bake_occlusion_rays", Value::Number(8.0)),
             ("bake_occlusion_range", Value::Number(0.5)),
+            ("bake_visibility_rays", Value::Number(4.0)),
             ("bake_batches_per_submission", Value::Number(8.0)),
             ("bakes_at_once", Value::Number(4.0)),
             ("atlas_upload_mb", Value::Number(16.0)),
@@ -509,6 +569,7 @@ mod tests {
             ("traced_shadows", Value::Bool(false)),
             ("traced_shadow_block", Value::Number(2.0)),
             ("traced_shadow_first_cascade", Value::Number(0.0)),
+            ("traced_cell_metres", Value::Number(16.0)),
             ("count_pixels", Value::Bool(true)),
         ];
         for setting in IMPOSTORS.settings {
@@ -562,14 +623,14 @@ mod tests {
     fn what_rebuilds_and_what_applies_live() {
         let rebuilds = |key: &str| IMPOSTORS.setting(key).unwrap().applies == Applies::Rebuild;
         // Pipeline constants and graph settings.
-        for key in ["enabled", "switch_pixels", "dissolve_band", "draw_distance", "depth_shell",
-            "max_march_steps", "refine_steps", "mip_bias", "trilinear", "traced_shadows", "traced_shadow_first_cascade"] {
+        for key in ["enabled", "switch_pixels", "dissolve_band", "draw_distance", "far_quad_distance", "depth_shell",
+            "max_march_steps", "refine_steps", "mip_bias", "trilinear", "settle_magnified_coverage", "traced_shadows", "traced_shadow_first_cascade", "traced_cell_metres"] {
             assert!(rebuilds(key), "{key}");
         }
         // Read by the host each frame.
         for key in ["drawn_leaf_normals", "bake_batches_per_submission", "bakes_at_once",
             "atlas_upload_mb", "atlas_budget_mb", "atlas_compression", "cast_shadows", "bake_views", "bake_resolution", "bake_texel_cm", "bake_max_resolution",
-            "bake_views_from", "bake_supersample", "bake_occlusion_rays", "bake_occlusion_range", "traced_shadow_block", "count_pixels"] {
+            "bake_views_from", "bake_supersample", "bake_occlusion_rays", "bake_occlusion_range", "bake_visibility_rays", "traced_shadow_block", "count_pixels"] {
             assert!(!rebuilds(key), "{key}");
         }
     }

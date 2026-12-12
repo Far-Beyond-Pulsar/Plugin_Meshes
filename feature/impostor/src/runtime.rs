@@ -12,7 +12,7 @@ use crate::bake::{BakeAnswer, BakeBatch};
 use crate::{AtlasGpu, AtlasTexels, ImpostorSettings};
 
 /// Atlas slots a renderer holds.
-pub const MAX_SLOTS: u32 = 1024;
+pub const MAX_SLOTS: u32 = helio_mesh_api::IMPOSTOR_MAX_SLOTS;
 
 /// What a host gives a renderer to draw an atlas from: which load or bake it
 /// is, its shape, and the texels until a renderer has them on its device.
@@ -78,6 +78,8 @@ struct State {
     traced_rate: u32,
     /// The first sun cascade the traced casters leave.
     traced_first_cascade: u32,
+    /// A traced grid cell's side (m); 0 until the settings apply.
+    traced_cell_metres: f32,
     /// Bake batches in a submission; 0: [`crate::bake::BATCHES_PER_SUBMISSION`].
     bake_batches: u32,
     /// Batches to trace, oldest first.
@@ -205,6 +207,16 @@ impl ImpostorRuntime {
 
     pub fn set_traced_first_cascade(&self, cascade: u32) {
         self.state().traced_first_cascade = cascade;
+    }
+
+    /// A traced grid cell's side (m, `impostors.traced_cell_metres`); the built-in 8 m before the settings apply.
+    pub fn traced_cell_metres(&self) -> f32 {
+        let cell = self.state().traced_cell_metres;
+        if cell > 0.0 { cell } else { crate::traced::GRID_CELL_DEFAULT }
+    }
+
+    pub fn set_traced_cell_metres(&self, metres: f32) {
+        self.state().traced_cell_metres = metres;
     }
 
     /// Moves on every [`Self::insert`], [`Self::remove`] and atlas that

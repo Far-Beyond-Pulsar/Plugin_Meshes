@@ -43,7 +43,7 @@ fn impostor_content_range(frame: ImpostorFrame, range: vec2<f32>) -> vec2<f32> {
 
 // The project settings `impostors.max_march_steps` and `refine_steps`
 // (`ImpostorMarch`).
-override IMPOSTOR_MAX_STEPS: u32 = 64u;
+override IMPOSTOR_MAX_STEPS: u32 = 40u;
 override IMPOSTOR_REFINE_STEPS: u32 = 6u;
 
 struct ImpostorHit {
@@ -54,6 +54,8 @@ struct ImpostorHit {
     occlusion: f32,
     // Object space, one draw of the texel's distribution.
     normal: vec3<f32>,
+    // The length of the texel's mean normal (1: every leaf faces one way, 0: every way at once).
+    spread: f32,
     roughness: f32,
     metallic: f32,
     transmission: f32,
@@ -71,7 +73,7 @@ fn impostor_solid(frame: ImpostorFrame, t: f32) -> bool {
     }
     let texel = textureSampleLevel(impostor_depth, impostor_sampler, impostor_atlas_uv(frame.level, frame.cell, s.xy), f32(frame.level)).rg;
     let depth = texel.r * 2.0 - 1.0;
-    return texel.g > 0.0 && s.z <= depth && s.z >= depth - IMPOSTOR_SHELL;
+    return texel.g > 0.02 && s.z <= depth && s.z >= depth - IMPOSTOR_SHELL;
 }
 
 // A normal of a texel whose normals average to `axis * length`: uniform on the
@@ -116,10 +118,9 @@ fn impostor_trace_lod(level: u32, lod: f32, origin: vec3<f32>, direction: vec3<f
         return out;
     }
 
-    // No step crosses most of the shell in depth, or two texels sideways.
+    // No step crosses most of the shell in depth.
     let span = abs(frame.step.z) * (t1 - t0);
-    let texels = length(frame.step.xy * vec2<f32>(impostor.frame >> vec2<u32>(level))) * (t1 - t0);
-    let steps = clamp(u32(ceil(max(span / (0.8 * IMPOSTOR_SHELL), texels / 2.0))), 6u, IMPOSTOR_MAX_STEPS);
+    let steps = clamp(u32(ceil(span / (0.8 * IMPOSTOR_SHELL))), 6u, IMPOSTOR_MAX_STEPS);
     let dt = (t1 - t0) / f32(steps);
     let threshold = 0.03 + 0.94 * xi.y;
     var previous = t0;
@@ -156,6 +157,7 @@ fn impostor_trace_lod(level: u32, lod: f32, origin: vec3<f32>, direction: vec3<f
                 out.albedo = colour.rgb * colour.rgb;
                 out.occlusion = colour.a;
                 out.normal = impostor_spread_normal(impostor_oct_decode(IMPOSTOR_SPHERE, n), surface.r, xi.zw);
+                out.spread = surface.r;
                 out.roughness = surface.g;
                 out.metallic = surface.b;
                 out.transmission = surface.a;

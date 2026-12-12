@@ -2,16 +2,23 @@
 // the classic G-buffer layout. This file is the MIDDLE of the shader module;
 // `lib.rs::shade_program` splices, around it, the G-buffer program's
 // Camera/Globals (before) and compute_velocity (after), over the materials'
-// snippets (the row, the texture table, default_pbr_surface), and the
-// material's template is composed after it (its radiant_eval_surface,
-// unmodified apart from the gradient sampling substitution), so the material
-// evaluator IS the classic one, template overrides included.
+// snippets (the row, the texture table, default_pbr_surface).
+//
+// A kernel of the materials' compute evaluation (`helio_mats::compute`,
+// `VgShade`'s `MaterialKernel`): its points are the screen's pixels, each
+// naming the program `vis_resolve` found for its surface (the row's material
+// class and graph). Each program is this kernel with the class's template and
+// the material's graph composed after it, as into the classic G-buffer's
+// (`RadiantTemplate::compose`), lowered to explicit gradients, so the material
+// evaluator IS the classic one, graphs and template overrides included. It runs
+// over one program's bin of pixels, or, while every pixel takes the
+// table-driven program, over the pixels themselves.
 
 struct Params {
     width: u32,
     height: u32,
     flags: u32,
-    bin_count: u32,
+    _p: u32,
     pixel_count: u32,
     _p0: u32,
     _p1: u32,
@@ -46,12 +53,23 @@ struct VertexOutput {
 @group(0) @binding(7) var<storage, read> vg_instances: array<VgInstance>;
 @group(0) @binding(8) var<storage, read> vg_page_pool: array<u32>;
 @group(0) @binding(9) var<uniform>       params: Params;
-@group(0) @binding(10) var<storage, read> pixel_list: array<u32>;
-// Per bin: [offset, count, cursor, _].
-@group(0) @binding(11) var<storage, read> bins: array<vec4<u32>>;
+// The resolve's payload (id, packed barycentrics) and depth.
+@group(0) @binding(10) var payload_tex: texture_2d<u32>;
+@group(0) @binding(11) var resolved_depth: texture_2d<f32>;
 @group(0) @binding(12) var<storage, read> rt_visible: array<VgVisibleCluster>;
 @group(0) @binding(13) var<storage, read> instance_remaps: array<u32>;
 @group(0) @binding(14) var<uniform> view_remaps: HelioViewRemaps;
+// Composed instances' rows (`static_objects`' layout) and part table.
+@group(0) @binding(15) var<storage, read> vg_composed_words: array<u32>;
+@group(0) @binding(16) var<storage, read> vg_composed_parts: VgComposedTable;
+// The frame's G-buffer targets, written as storage.
+@group(0) @binding(17) var out_albedo: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(18) var out_normal: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(19) var out_orm: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(20) var out_emissive: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(21) var out_sss: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(22) var out_extra: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(23) var out_velocity: texture_storage_2d<rgba16float, write>;
 
 const FLAG_CONTENT_REMAPS: u32 = 32u;
 
@@ -60,16 +78,7 @@ const FLAG_CONTENT_REMAPS: u32 = 32u;
 //!declare scene_texture_table(1, 2)
 // The mip each texture slot is read at this frame (`material_surface.wgsl`, `texture_demand_note`).
 //!declare texture_demand(1, 2)
-
-@group(2) @binding(0) var payload_tex: texture_2d<u32>;
-@group(2) @binding(1) var resolved_depth: texture_2d<f32>;
-@group(2) @binding(2) var out_albedo: texture_storage_2d<rgba8unorm, write>;
-@group(2) @binding(3) var out_normal: texture_storage_2d<rgba16float, write>;
-@group(2) @binding(4) var out_orm: texture_storage_2d<rgba8unorm, write>;
-@group(2) @binding(5) var out_emissive: texture_storage_2d<rgba16float, write>;
-@group(2) @binding(6) var out_sss: texture_storage_2d<rgba16float, write>;
-@group(2) @binding(7) var out_extra: texture_storage_2d<rgba16float, write>;
-@group(2) @binding(8) var out_velocity: texture_storage_2d<rgba16float, write>;
+// Group 2: the dispatch (`//!use material_dispatch`).
 
 // The pixel's screen-space UV derivatives and the geometric normal's
 // (analytic, from the exact barycentrics of the neighbouring pixel centres)
@@ -77,8 +86,6 @@ const FLAG_CONTENT_REMAPS: u32 = 32u;
 // `material_duv_dx` / `_dy`, `material_dn_dx` / `_dy`): compute shaders have
 // no implicit derivatives, so the composed program is lowered to read every
 // texture at them (`helio_mats::shader::explicit_gradients`).
-
-override BIN: u32 = 0u;
 
 // Whether the triangle's winding is reversed on screen for the same reasons the
 // raster reverses it (`vg_is_mirrored`, vg_bindings.wgsl): a negative-determinant
@@ -100,12 +107,13 @@ fn vgs_front_facing(c0: vec4<f32>, c1: vec4<f32>, c2: vec4<f32>, mirrored: bool)
 
 @compute @workgroup_size(64)
 fn vg_shade(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
-    let bin = bins[BIN];
-    let local = (wg.y * 32768u + wg.x) * 64u + li;
-    if local >= bin.y {
+    // A pixel of this program's bin, or, unbinned, any pixel (one with no
+    // virtual-geometry surface returns at its payload).
+    let point = material_dispatch_point(wg, li);
+    if point.index == MATERIAL_POINT_NONE || point.index >= params.pixel_count {
         return;
     }
-    let pidx = pixel_list[bin.x + local];
+    let pidx = point.index;
     let px = vec2<u32>(pidx % params.width, pidx / params.width);
     let ipx = vec2<i32>(px);
 
@@ -126,7 +134,7 @@ fn vg_shade(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
     let cs = vis.cluster_slot;
     let cluster = vgd_load_cluster(cs);
     let inst = vg_instances[vis.instance];
-    let row_word = (inst.object_row + (cluster.counts_material >> 16u)) * VGS_OBJ_WORDS;
+    let row_word = vgs_row(inst, cluster.counts_material >> 16u);
 
     let blk = vgd_pos_block(cs, cluster, inst.asset_slot);
     let tri = vgd_tri(cs, cluster, vg_vis_tri(payload.x));
@@ -136,14 +144,22 @@ fn vg_shade(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
     let a0 = vgd_attr(cs, blk, tri.x);
     let a1 = vgd_attr(cs, blk, tri.y);
     let a2 = vgd_attr(cs, blk, tri.z);
+    let part_row = vgs_part_row(cs, cluster, tri.x);
 
     let cam = cameras[0];
     let space_id = vgs_space_id(row_word);
     let space = coordinate_spaces[space_id];
     let space_prev = coordinate_spaces_prev[space_id];
     let space_rot = mat3x3<f32>(space[0].xyz, space[1].xyz, space[2].xyz);
-    let transform = vgs_obj_mat4(row_word + VGS_OBJ_TRANSFORM);
-    let prev_model = vgs_obj_mat4(row_word + VGS_OBJ_PREV_TRANSFORM);
+    // A composed part's enlargement applies to both frames (its motion is the
+    // row's; the enlargement's own change between frames is not motion).
+    var transform = vgs_obj_mat4(row_word + VGS_OBJ_TRANSFORM);
+    var prev_model = vgs_obj_mat4(row_word + VGS_OBJ_PREV_TRANSFORM);
+    if vg_inst_composed(inst) {
+        let enlarge = vgs_enlargement(row_word, transform, part_row, f32(params.height));
+        transform = transform * enlarge;
+        prev_model = prev_model * enlarge;
+    }
 
     let w0 = (space * (transform * vec4<f32>(p0, 1.0))).xyz;
     let w1 = (space * (transform * vec4<f32>(p1, 1.0))).xyz;
@@ -172,7 +188,7 @@ fn vg_shade(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
     let nm0 = vgs_obj_vec4(row_word + VGS_OBJ_NORMAL_MAT);
     let nm1 = vgs_obj_vec4(row_word + VGS_OBJ_NORMAL_MAT + 4u);
     let nm2 = vgs_obj_vec4(row_word + VGS_OBJ_NORMAL_MAT + 8u);
-    let normal_mat = space_rot * mat3x3<f32>(nm0.xyz, nm1.xyz, nm2.xyz);
+    let normal_mat = space_rot * mat3x3<f32>(nm0.xyz, nm1.xyz, nm2.xyz) * vgs_normal_pre(inst, row_word, part_row, f32(params.height));
     let model_mat3 = space_rot * mat3x3<f32>(transform[0].xyz, transform[1].xyz, transform[2].xyz);
 
     var input: VertexOutput;
@@ -185,7 +201,7 @@ fn vg_shade(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
     input.world_tangent = normalize(model_mat3 * (a0.tangent * b.x + a1.tangent * b.y + a2.tangent * b.z));
     input.bitangent_sign = a0.bitangent_sign;
     input.tex_coords = a0.uv0 * b.x + a1.uv0 * b.y + a2.uv0 * b.z;
-    input.material_id = static_objects[row_word + VGS_OBJ_MATERIAL_SLOT];
+    input.material_id = vgs_row_read(row_word + VGS_OBJ_MATERIAL_SLOT);
     input.lightmap_uv = GBUFFER_TAG_PLAIN;
     input.prev_clip_position = pc0 * b.x + pc1 * b.y + pc2 * b.z;
     let moved = any(prev_model[0] != transform[0]) || any(prev_model[1] != transform[1])
@@ -230,10 +246,8 @@ fn vg_shade(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
     // plus one: 0 is no instance).
     material_instance_key = inst.object_row + 1u;
     var surface = radiant_eval_surface(material, material_tex, material_input);
-    // The shade runs a material's template, not its graph: a graph's thin
-    // surface lets light through as its row says (`material_transmitted`,
-    // what every reader that cannot run the graph takes), as the classic
-    // drawer's graph program does.
+    // A thin surface lets light through as its row says
+    // (`material_transmitted`), as the classic drawer's program does.
     if (surface.flags & SURFACE_FLAG_TWO_SIDED) == 0u && material_transmission(material) > 0.0 {
         surface = surface_with_transmission(surface, material_transmitted(material, surface.albedo.rgb));
     }

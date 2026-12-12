@@ -66,6 +66,8 @@ pub(crate) fn make_passes(
             core: core.clone(),
             buffers: buffers.clone(),
             settings: None,
+            report_sink: None,
+            report_revision: 0,
             run,
             gate: None,
         },
@@ -151,6 +153,13 @@ impl VgCullEarlyPass {
         self.settings = Some(source);
         self
     }
+
+    /// Hand every new Clade frame report sample (read back asynchronously, a few frames old) to `sink`,
+    /// while [`VgCullDynamic::report`] is on.
+    pub fn with_report_sink(mut self, sink: VgCullReportSink) -> Self {
+        self.report_sink = Some(sink);
+        self
+    }
 }
 
 /// Settings that change at runtime (project settings), re-read every frame.
@@ -165,7 +174,12 @@ pub struct VgCullDynamic {
     pub two_phase_occlusion: bool,
     /// Ceiling on visible clusters per frame.
     pub max_visible_clusters: u32,
+    /// Count the Clade frame report ([`crate::VgCullConfig::report`]).
+    pub report: bool,
 }
+
+/// Where a new Clade frame report sample goes (see [`VgCullEarlyPass::with_report_sink`]).
+pub type VgCullReportSink = Arc<dyn Fn(helio_vg_format::report::CladeFrameReport) + Send + Sync>;
 
 /// Source of [`VgCullDynamic`] values.
 pub type VgCullSettingsSource = Arc<dyn Fn() -> VgCullDynamic + Send + Sync>;
@@ -175,6 +189,9 @@ pub struct VgCullEarlyPass {
     core: Arc<Mutex<VgCullCore>>,
     buffers: Arc<VgCullBuffers>,
     settings: Option<VgCullSettingsSource>,
+    report_sink: Option<VgCullReportSink>,
+    /// The read-back revision whose report was last handed to the sink.
+    report_revision: u64,
     run: &'static helio_vg_format::VgRun,
     gate: Option<helio_vg_format::VgRunGate>,
 }
@@ -253,13 +270,13 @@ impl RenderPass for VgCullEarlyPass {
                 16.0
             };
             core.config.mode = s.mode;
+            core.config.report = s.report;
             core.config.two_phase_occlusion = s.two_phase_occlusion;
             // One bin may hold a quarter of the visible-cluster budget (distant crowds put
             // nearly everything in the smallest hardware class; an even 1/8 split
             // dropped 475k clusters of a 100k-instance view). Clamped to MAX_BIN_CAPACITY
             // by the core, so bin * capacity stays under the 24-bit visible index.
-            core.config.max_bin_capacity = (s.max_visible_clusters / 4).max(16).next_power_of_two();
-            // A run culling against this frame's Hi-Z has one phase.
+            core.config.max_bin_capacity = (s.max_visible_clusters / 4).max(16).next_power_of_two();            // A run culling against this frame's Hi-Z has one phase.
             if core.config.current_hiz {
                 core.config.two_phase_occlusion = false;
             }
@@ -273,6 +290,14 @@ impl RenderPass for VgCullEarlyPass {
             },
             &inputs,
         );
+        if core.config.report && core.stats_revision() != self.report_revision {
+            self.report_revision = core.stats_revision();
+            if let (Some(sink), Some(words)) = (&self.report_sink, core.last_state_words()) {
+                if let Some(report) = crate::VgCullStats::report_from_state_words(words) {
+                    sink(report);
+                }
+            }
+        }
         self.buffers = core.buffers().clone();
         Ok(())
     }

@@ -40,13 +40,13 @@ fn sw_raster_masked_main(
     let cl = vgd_load_cluster(cs);
     let n_tris = select(0u, vgd_tri_count(cl), live);
     let n_verts = select(0u, vgd_vert_count(cl), live);
-    let m = vg_object_transform(vis);
+    let m = vg_cluster_transform(vis, cl);
     let h = vgd_pos_block(cs, cl, vg_asset_of(vis));
-    let material = vg_objects[vg_instances[vis.instance].object_row + vgd_material(cl)].head[2];
+    let material = vg_object(vg_instances[vis.instance], vgd_material(cl)).head[2];
     let alpha_mat = vga_load(material);
 
     if (lid < n_verts) {
-        sh_pos[lid] = vg_screen_vertex(m, h, lid, size_f);
+        sh_pos[lid] = vg_screen_vertex(vg_vertex_transform(vis, cl, cs, m, lid), h, lid, size_f);
         sh_uv[lid] = vga_uv0(cs, h, lid);
     }
     workgroupBarrier();

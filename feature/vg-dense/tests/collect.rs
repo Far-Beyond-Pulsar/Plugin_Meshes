@@ -148,6 +148,7 @@ fn run_frame(
         asset_quant: &s.quant,
         vg_instances: &s.instances,
         objects: &s.objects,
+        composed: None,
     };
     let mut enc = g.device.create_command_encoder(&Default::default());
     {

@@ -95,7 +95,7 @@ pub fn jobs(task: &TaskContext, project: &Path, asset: &Path) -> Result<Vec<Job>
         // Not eligible (blended, deforming, no geometry): it draws itself.
         return Ok(Vec::new());
     };
-    if ready.store.load(identity).is_some() {
+    if ready.store.is_current(identity) {
         return Ok(Vec::new());
     }
     Ok(vec![Job::new(
@@ -266,7 +266,7 @@ fn bake(
     options: &BakeOptions,
 ) -> Result<(), String> {
     let identity = ready.identity.ok_or("this mesh gets no impostor")?;
-    if ready.store.load(identity).is_some() {
+    if ready.store.is_current(identity) {
         task.info("the stored atlas is current");
         return Ok(());
     }
@@ -312,7 +312,7 @@ fn bake(
     task.set_phase(format!("{}: building the atlas's mips", stage.name));
     let impostor = job.plan.finish(sheet);
     task.set_phase(format!("{}: saving the atlas", stage.name));
-    ready.store.save(&impostor, identity);
+    ready.store.save_atlas(&impostor, identity, settings().compress);
     checkpoint.remove();
     ready.store.trim();
     task.info(format!(

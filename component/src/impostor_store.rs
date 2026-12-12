@@ -18,7 +18,11 @@ use std::time::Duration;
 
 use helio_impostor_format::{decode, encode, Identity, Impostor, FORMAT_VERSION};
 
+use helio_impostor_format::{decode_header, MAGIC_BLOCKS, MAGIC_RAW};
+use helio_pass_impostor::AtlasTexels;
+
 use crate::components::{StaticMeshComponent, StaticMeshMaterialSlot};
+use crate::impostor_blocks::{decode_blocks, encode_blocks, is_blocks};
 
 /// What every atlas file beside a mesh ends in.
 const SUFFIX: &str = ".impostor";
@@ -169,6 +173,10 @@ impl Store {
         };
         let read = |path: &PathBuf| {
             let bytes = engine_fs::virtual_fs::read_file(path).ok()?;
+            if is_blocks(&bytes) {
+                // The compressed form is read by `load_blocks`.
+                return None;
+            }
             match decode(&bytes) {
                 Ok((impostor, stored)) => accepts(stored).then_some(impostor),
                 Err(error) => {
@@ -187,6 +195,116 @@ impl Store {
             }
         }
         Some(impostor)
+    }
+
+    /// The stored atlas as a renderer uploads it, if one is current and is in the compressed form
+    /// ([`crate::impostor_blocks`]): one read, nothing to decode or encode.
+    pub fn load_blocks(&self, identity: Identity) -> Option<AtlasTexels> {
+        let path = self.beside.as_ref()?;
+        let bytes = engine_fs::virtual_fs::read_file(path).ok()?;
+        if !is_blocks(&bytes) {
+            return None;
+        }
+        match decode_blocks(&bytes) {
+            Ok((texels, stored)) => {
+                let current = if self.shipped {
+                    stored.shape == identity.shape
+                } else {
+                    stored.content == identity.content && stored.materials == identity.materials
+                };
+                current.then_some(texels)
+            }
+            Err(error) => {
+                tracing::warn!("impostor: {} is not read ({error})", path.display());
+                None
+            }
+        }
+    }
+
+    /// Whether an atlas of `identity` is stored, in either form: reads the header only.
+    pub fn is_current(&self, identity: Identity) -> bool {
+        use std::io::Read;
+        let header = |path: &PathBuf| -> Option<Identity> {
+            let mut file = engine_fs::virtual_fs::open_read(path).ok()?;
+            let mut head = vec![0u8; helio_impostor_format::HEAD_BYTES];
+            file.read_exact(&mut head).ok()?;
+            let magic = if is_blocks(&head) { MAGIC_BLOCKS } else { MAGIC_RAW };
+            decode_header(&head, magic).ok().map(|(_, stored)| stored)
+        };
+        let accepts = |stored: Identity| {
+            if self.shipped {
+                stored.shape == identity.shape
+            } else {
+                stored.content == identity.content && stored.materials == identity.materials
+            }
+        };
+        self.beside.iter().chain(self.cache.iter()).filter_map(header).any(accepts)
+    }
+
+    /// Why no stored atlas is current for `identity`: for each stored file, which parts of its
+    /// identity differ (content, shape, materials), or that there is none. For the log of an atlas
+    /// that has to be prepared.
+    pub fn mismatch(&self, identity: Identity) -> String {
+        use std::io::Read;
+        let mut found = Vec::new();
+        for path in self.beside.iter().chain(self.cache.iter()) {
+            let Ok(mut file) = engine_fs::virtual_fs::open_read(path) else {
+                continue;
+            };
+            let mut head = vec![0u8; helio_impostor_format::HEAD_BYTES];
+            if file.read_exact(&mut head).is_err() {
+                found.push(format!("{}: shorter than a header", path.display()));
+                continue;
+            }
+            let magic = if is_blocks(&head) { MAGIC_BLOCKS } else { MAGIC_RAW };
+            match decode_header(&head, magic) {
+                Ok((_, stored)) => {
+                    let parts: Vec<String> = [
+                        ("content", stored.content, identity.content),
+                        ("shape", stored.shape, identity.shape),
+                        ("materials", stored.materials, identity.materials),
+                    ]
+                    .into_iter()
+                    .filter(|(_, s, w)| s != w)
+                    .map(|(part, s, w)| format!("{part} stored {s:032x} wanted {w:032x}"))
+                    .collect();
+                    let parts = if parts.is_empty() { "nothing differs".to_string() } else { parts.join(", ") };
+                    found.push(format!("{}: {parts}", path.display()));
+                }
+                Err(error) => found.push(format!("{}: not read ({error:?})", path.display())),
+            }
+        }
+        if found.is_empty() {
+            "no stored file".into()
+        } else {
+            found.join("; ")
+        }
+    }
+
+    /// Keeps `texels` (a finished bake, or an old RGBA8 file read once) in the compressed form,
+    /// beside the mesh. A failure costs the conversion again, not this run's atlas.
+    pub fn save_blocks(&self, texels: &AtlasTexels, identity: Identity) {
+        let Some(path) = &self.beside else {
+            return;
+        };
+        match write(path, &encode_blocks(texels, identity)) {
+            Ok(()) => tracing::info!("impostor: saved to {} (compressed)", path.display()),
+            Err(error) => tracing::warn!("impostor: {} is not written ({error})", path.display()),
+        }
+    }
+
+    /// Keeps a finished bake, compressed when `compress` and the atlas can be (what a renderer
+    /// uploads, so loading it is a read), else as RGBA8. A failure costs a rebake, not this run's
+    /// atlas.
+    pub fn save_atlas(&self, impostor: &Impostor, identity: Identity, compress: bool) {
+        if compress && self.beside.is_some() {
+            let texels = crate::impostor_host::gpu_texels(impostor, true);
+            if texels.maps.iter().any(|map| map.format != helio_pass_impostor::TexelFormat::Rgba8) {
+                self.save_blocks(&texels, identity);
+                return;
+            }
+        }
+        self.save(impostor, identity);
     }
 
     /// Keeps a finished bake. A failure costs a rebake, not this run's atlas.
@@ -302,6 +420,57 @@ mod tests {
             ..baked
         };
         assert!(store(true).load(reimported).is_none());
+    }
+
+    #[test]
+    fn a_compressed_atlas_is_read_back_whole_and_an_old_raw_one_is_still_read_and_found_current() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("tree.mesh.impostor");
+        let baked = Identity {
+            content: 1,
+            shape: 2,
+            materials: 5,
+        };
+        let store = |shipped| Store {
+            beside: Some(path.clone()),
+            cache: None,
+            shipped,
+        };
+        let impostor = flat_impostor();
+        // An old RGBA8 file: the raw reader takes it, the compressed one does not, and the
+        // header check finds it current.
+        store(false).save(&impostor, baked);
+        assert!(store(false).load(baked).is_some());
+        assert!(store(false).load_blocks(baked).is_none());
+        assert!(store(false).is_current(baked));
+        let raw_len = std::fs::metadata(&path).unwrap().len();
+
+        // Converted once: the file is smaller, loads as blocks and is not an RGBA8 atlas any more.
+        let texels = crate::impostor_host::gpu_texels(&impostor, true);
+        store(false).save_blocks(&texels, baked);
+        assert!(std::fs::metadata(&path).unwrap().len() < raw_len);
+        assert_eq!(store(false).load_blocks(baked), Some(texels.clone()));
+        assert!(store(false).load(baked).is_none(), "the raw reader leaves it alone");
+        assert!(store(false).is_current(baked));
+        // The same checks as the raw form: other materials rebake, a game takes the shape.
+        let repainted = Identity {
+            materials: 6,
+            ..baked
+        };
+        assert!(store(false).load_blocks(repainted).is_none());
+        assert!(!store(false).is_current(repainted));
+        let cooked = Identity {
+            content: 3,
+            ..baked
+        };
+        assert!(store(true).load_blocks(cooked).is_some());
+        assert!(store(true).is_current(cooked));
+        assert!(!store(true).is_current(Identity { shape: 9, ..cooked }));
+        // A bake saves compressed when it can, raw when it is asked not to.
+        store(false).save_atlas(&impostor, baked, true);
+        assert!(store(false).load_blocks(baked).is_some());
+        store(false).save_atlas(&impostor, baked, false);
+        assert!(store(false).load(baked).is_some());
     }
 
     #[test]

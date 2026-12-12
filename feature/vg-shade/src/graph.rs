@@ -1,6 +1,11 @@
 //! Render-graph wrapper of the shading: [`VgShadePass`] runs `vis_resolve`,
-//! material binning, `vg_shade` (which writes the G-buffer by storage
-//! texture) and the final depth pass.
+//! `vg_shade` binned by material program (which writes the G-buffer by
+//! storage texture) and the final depth pass. It lists the frame's programs
+//! from the material keys the owners of the rows already hold on the CPU: the
+//! object batch's draw segments (`culled_batch`) for the scene's mesh rows and
+//! the owned geometry's sections ([`helio_mesh_api::OwnedGeometryLink`]) for
+//! the rows of owners without a level object per instance (stored foliage,
+//! composed plants), whose rows are copies of those sections.
 //!
 //! It is the last pass of the virtual-geometry chain and reads what the
 //! earlier ones published: `vg_cull_inputs`, `vg_cull`, `vg_raster` and
@@ -21,7 +26,30 @@ use std::sync::Arc;
 use helio_core::{DebugViewDescriptor, DebugViewLegend, DebugViewLegendStop};
 use helio_vg_format::debug_view::{self, VgDebugView};
 
-use crate::{VgShade, VgShadeDebug, VgShadeGlobals, VgShadeInputs, VgShadeTargets};
+use crate::{VgShade, VgShadeDebug, VgShadeGlobals, VgShadeInputs, VgShadeKernels, VgShadeTargets};
+
+/// What every run of a renderer shades with: its kernels (one set, so each
+/// program compiles once) and the owned geometry's sections, whose material
+/// keys the stored plants' rows carry.
+#[derive(Clone)]
+pub struct VgShadeSources {
+    pub queue: wgpu::Queue,
+    pub kernels: VgShadeKernels,
+    pub owned: Option<helio_mesh_api::OwnedGeometryLink>,
+}
+
+impl VgShadeSources {
+    /// Kernels over `templates` (the built-in classes without), built on
+    /// first use.
+    pub fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        templates: Option<helio_mats::SharedTemplateRegistry>,
+        owned: Option<helio_mesh_api::OwnedGeometryLink>,
+    ) -> Self {
+        Self { queue: queue.clone(), kernels: VgShadeKernels::new(device, queue, templates), owned }
+    }
+}
 
 /// Source of the LOD error threshold (pixels), re-read every frame; only the
 /// debug views use it.
@@ -98,6 +126,10 @@ fn legend(view: VgDebugView) -> Option<DebugViewLegend> {
         stop("Backface edge", [255, 0, 255]),
         stop("Near tau", [255, 26, 26]),
     ];
+    static PLANT_TIER: [DebugViewLegendStop; 2] = [
+        stop("Composed plant", [38, 217, 77]),
+        stop("Other virtual geometry", [38, 89, 242]),
+    ];
     static MASK: [DebugViewLegendStop; 3] = [
         stop("Empty", [10, 10, 10]),
         stop("SW tris", [64, 64, 64]),
@@ -139,6 +171,22 @@ fn legend(view: VgDebugView) -> Option<DebugViewLegend> {
             VgDebugView::PageResidency => ("Page residency", "", &RESIDENCY),
             VgDebugView::CullSurvival => ("Cull survival", "", &CULL),
             VgDebugView::DenseMask => ("Dense tile mask", "", &MASK),
+            VgDebugView::PlantLevel => (
+                "Plant piece level",
+                "cooked level",
+                heat_stops!("0 (full)", "2", "3-4", "5", "7+"),
+            ),
+            VgDebugView::PlantRank => (
+                "Plant thinning rank",
+                "rank",
+                heat_stops!("Kept first", "", "", "", "Dropped first"),
+            ),
+            VgDebugView::PlantGrow => (
+                "Plant enlargement",
+                "times",
+                heat_stops!("1", "1.4", "2", "2.8", "4+"),
+            ),
+            VgDebugView::PlantTier => ("Composed plants", "", &PLANT_TIER),
             _ => return None,
         };
     Some(DebugViewLegend { title, unit, stops })
@@ -155,6 +203,13 @@ pub struct VgShadePass {
     globals: VgShadeGlobals,
     run: &'static VgRun,
     gate: Option<helio_vg_format::VgRunGate>,
+    /// The run's owner draws classic while the shade pipelines compile, so the
+    /// compile starts when the gate first opens ([`Self::with_classic_while_compiling`]).
+    classic_while_compiling: bool,
+    owned: Option<helio_mesh_api::OwnedGeometryLink>,
+    /// The programs listed last frame, by key, and the list made of them.
+    keys: std::collections::BTreeSet<helio_mats::MaterialProgram>,
+    programs: helio_mats::MaterialPrograms,
 }
 
 /// The mesh representation views (`helio_mesh_api`): every drawer paints its
@@ -176,16 +231,22 @@ fn painted_mode(debug_mode: u32) -> Option<u32> {
 
 impl VgShadePass {
     /// `has_dense`: a `VgDensePass` precedes this one (declares the ordering).
-    pub fn new(device: &wgpu::Device, has_dense: bool) -> Self {
-        Self::for_run(device, has_dense, &VgRun::DIRECT)
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, has_dense: bool) -> Self {
+        Self::for_run(device, has_dense, &VgRun::DIRECT, &VgShadeSources::new(device, queue, None, None))
     }
 
     /// The shading of `run` (a run drawn through another space tags its
     /// pixels with their instances' remaps, [`VgShade::with_remaps`]).
-    pub fn for_run(device: &wgpu::Device, has_dense: bool, run: &'static VgRun) -> Self {
-        let shade = VgShade::new(device);
+    pub fn for_run(
+        device: &wgpu::Device,
+        has_dense: bool,
+        run: &'static VgRun,
+        sources: &VgShadeSources,
+    ) -> Self {
+        let mut shade = VgShade::new(device, &sources.queue);
+        shade.set_kernels(sources.kernels.clone());
         Self {
-            shade: if run.remapped() {
+            shade: if run.chained() {
                 shade.with_remaps(device)
             } else {
                 shade
@@ -197,7 +258,40 @@ impl VgShadePass {
             globals: VgShadeGlobals::default(),
             run,
             gate: None,
+            classic_while_compiling: false,
+            owned: sources.owned.clone(),
+            keys: Default::default(),
+            programs: Default::default(),
         }
+    }
+
+    /// Lists the frame's material programs from the keys of the scene's mesh
+    /// rows (the object batch's segments) and of the owned sections; the list
+    /// is remade only when the keys change.
+    fn list_programs(&mut self, segments: Option<&[helio_mesh_api::DrawSegment]>) {
+        let mut keys = std::collections::BTreeSet::new();
+        let program = |class: u32, graph_hash: u64| helio_mats::MaterialProgram {
+            template: class & 0xffff,
+            graph_hash,
+        };
+        for segment in segments.unwrap_or_default() {
+            keys.insert(program(segment.material_class, segment.graph_hash));
+        }
+        if let Some(owned) = &self.owned {
+            for section in owned.sections().iter() {
+                keys.insert(program(section.material_class, section.graph_hash));
+            }
+        }
+        keys.remove(&helio_mats::MaterialProgram::TABLE);
+        if keys != self.keys {
+            let mut programs = helio_mats::MaterialPrograms::default();
+            for key in &keys {
+                programs.index(*key);
+            }
+            self.keys = keys;
+            self.programs = programs;
+        }
+        self.shade.set_programs(&self.programs);
     }
 
     /// Schedule this pass only while `gate` is open (a run whose content
@@ -219,6 +313,19 @@ impl VgShadePass {
         self
     }
 
+    /// The run's owner draws classic while the shade pipelines compile
+    /// ([`VgShade::set_classic_while_compiling`]).
+    pub fn with_classic_while_compiling(mut self) -> Self {
+        self.shade.set_classic_while_compiling(true);
+        self.classic_while_compiling = true;
+        self
+    }
+
+    /// Whether the run's shade pipelines landed ([`VgShade::pipelines_probe`]).
+    pub fn pipelines_probe(&self) -> impl Fn() -> bool + Send + Sync + 'static {
+        self.shade.pipelines_probe()
+    }
+
     /// The wrapped pass, e.g. to share a template registry.
     pub fn shade_mut(&mut self) -> &mut VgShade {
         &mut self.shade
@@ -226,9 +333,15 @@ impl VgShadePass {
 }
 
 impl RenderPass for VgShadePass {
-    /// A gated run's pass is a member only while its gate is open.
+    /// A gated run's pass is a member only while its gate is open. The first
+    /// time it opens, a run whose owner draws classic meanwhile starts its
+    /// shade compile, so it is ready before the owner hands plants over.
     fn is_member(&mut self, _scene: &mut helio_core::SceneContent<'_>) -> bool {
-        self.gate.as_ref().is_none_or(|gate| gate.is_open())
+        let member = self.gate.as_ref().is_none_or(|gate| gate.is_open());
+        if member && self.classic_while_compiling {
+            self.shade.start_pipelines();
+        }
+        member
     }
 
     fn scene_buffers(&self) -> &'static [&'static str] {
@@ -263,9 +376,11 @@ impl RenderPass for VgShadePass {
         if self.has_dense {
             builder.read(self.run.dense);
         }
-        if self.run.remapped() {
+        if self.run.chained() {
             builder.read_optional(helio_frame_api::lighting::VIEW_REMAPS);
         }
+        // The scene's mesh rows' material keys (the programs the pixels name).
+        builder.read_optional("culled_batch");
     }
 
     fn set_debug_mode(&mut self, mode: u32) {
@@ -278,10 +393,10 @@ impl RenderPass for VgShadePass {
     }
 
     /// The views are the pipeline's, registered once by the frame's own run;
-    /// a later run (`VgRun::remapped`) draws them too through
+    /// a later run (`VgRun::registry`) draws them too through
     /// [`Self::set_debug_mode`].
     fn debug_views(&self) -> &'static [DebugViewDescriptor] {
-        if self.run.remapped() {
+        if self.run.registry() {
             return &[];
         }
         &VIEWS
@@ -393,6 +508,7 @@ impl RenderPass for VgShadePass {
         let inputs = VgShadeInputs {
             camera: ctx.camera,
             static_objects: cull_inputs.objects,
+            composed: cull_inputs.composed_objects.zip(cull_inputs.composed_parts),
             coordinate_spaces: spaces,
             coordinate_spaces_prev: spaces_prev,
             materials: &materials.buffer,
@@ -436,6 +552,11 @@ impl RenderPass for VgShadePass {
             velocity,
             depth: ctx.depth,
         };
+        let segments = ctx
+            .registry
+            .get::<helio_mesh_api::CulledBatchFrameData<'_>>(ResourceKey::new("culled_batch"))
+            .map(|culled| culled.segments.segments);
+        self.list_programs(segments);
         let mut rec = ctx.graphics_cmds();
         self.shade.encode_rec(
             ctx.device,

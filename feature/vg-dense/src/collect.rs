@@ -108,6 +108,7 @@ impl Grow {
 
 /// See the module docs.
 pub struct RtCollect {
+    composed_stand_in: crate::nonrt::ComposedStandIn,
     pipeline: wgpu::ComputePipeline,
     bgl: wgpu::BindGroupLayout,
     capacity: u32,
@@ -135,6 +136,8 @@ impl RtCollect {
                 bgl_entry(6, storage(true)),
                 bgl_entry(8, storage(false)),
                 bgl_entry(10, storage(true)),
+                bgl_entry(15, storage(true)),
+                bgl_entry(16, storage(true)),
                 bgl_entry(11, storage(true)),
                 bgl_entry(12, storage(false)),
                 bgl_entry(13, storage(false)),
@@ -145,6 +148,7 @@ impl RtCollect {
         let cand_words = HEADER_WORDS + capacity * STRIDE_WORDS;
         let staging_bytes = (cand_words as u64 + 1) * 4;
         Self {
+            composed_stand_in: Default::default(),
             pipeline: pipeline(device, "vg_dense collect", &src, "collect", &bgl),
             bgl,
             capacity,
@@ -288,6 +292,7 @@ impl RtCollect {
     ) {
         self.frame += 1;
         self.ensure(device, queue, instance_rows);
+        let composed = self.composed_stand_in.pick(device, inputs.composed);
         rec.clear_buffer(&self.inst_bits.buffer, 0, None);
         rec.clear_buffer(&self.cand, 0, Some(HEADER_WORDS as u64 * 4));
         let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -301,6 +306,8 @@ impl RtCollect {
                 bg_entry(6, &dense.tile_slot),
                 bg_entry(8, &dense.state),
                 bg_entry(10, inputs.objects),
+                bg_entry(15, composed.0),
+                bg_entry(16, composed.1),
                 bg_entry(11, &dense.args),
                 bg_entry(12, &self.inst_bits.buffer),
                 bg_entry(13, &self.cand),

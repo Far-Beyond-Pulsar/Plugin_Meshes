@@ -1192,6 +1192,11 @@ fn material_slot(
                 ],
                 emissive_intensity: material.gpu.emissive[3],
                 alpha: material.gpu.base_color[3],
+                // The source's sidedness and coverage (glTF `doubleSided`, `alphaMode: MASK`),
+                // which a graph material assigned to the slot inherits when it says nothing.
+                double_sided: material.gpu.flags & helio_mats::FLAG_DOUBLE_SIDED != 0,
+                alpha_cutoff: (material.gpu.flags & helio_mats::FLAG_ALPHA_TEST != 0)
+                    .then_some(material.textures.alpha_cutoff),
             })
             .unwrap_or_default(),
     }
@@ -1573,6 +1578,39 @@ pub fn import_model_to_native_default(source: &Path, dest_dir: &Path) -> Result<
 mod tests {
     use bytemuck::Zeroable;
     use super::*;
+
+    /// The slot's imported surface carries the source's sidedness and coverage (what a
+    /// graph material on the slot inherits); a mesh written before them reads one-sided
+    /// and opaque until it is imported again.
+    #[test]
+    fn a_slot_keeps_its_sources_sidedness_and_coverage_and_old_slots_read_without() {
+        let leaf = helio_asset_compat::ConvertedMaterial {
+            gpu: helio_mats::GpuMaterial {
+                flags: helio_mats::FLAG_DOUBLE_SIDED | helio_mats::FLAG_ALPHA_TEST,
+                ..helio_mats::GpuMaterial::zeroed()
+            },
+            metallic_factor: 0.0,
+            textures: helio_asset_compat::ConvertedMaterialTextures { alpha_cutoff: 0.3, ..Default::default() },
+        };
+        let slot = material_slot(&[leaf], 0);
+        assert!(slot.surface.double_sided);
+        assert_eq!(slot.surface.alpha_cutoff, Some(0.3));
+        let bark = helio_asset_compat::ConvertedMaterial {
+            gpu: helio_mats::GpuMaterial::zeroed(),
+            metallic_factor: 0.0,
+            textures: Default::default(),
+        };
+        let slot = material_slot(&[bark], 0);
+        assert!(!slot.surface.double_sided);
+        assert_eq!(slot.surface.alpha_cutoff, None);
+
+        let old: MeshMaterialSlot = serde_json::from_str(
+            r#"{"source_material":0,"name":"Material 1","surface":{"base_color":[1,1,1,1],"roughness":0.5,"metallic":0,"emissive":[0,0,0],"emissive_intensity":0,"alpha":1}}"#,
+        )
+        .expect("a slot written before sidedness reads");
+        assert!(!old.surface.double_sided);
+        assert_eq!(old.surface.alpha_cutoff, None);
+    }
 
     #[test]
     fn the_vgeo_chunk_is_read_where_it_lies() {

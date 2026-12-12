@@ -111,6 +111,7 @@ fn the_ray_surface_rows_match_the_rust() {
     assert_eq!(constant(&m, "RAY_INSTANCE_PROXY"), RAY_INSTANCE_PROXY);
     assert_eq!(constant(&m, "RAY_INSTANCE_MASKED"), RAY_INSTANCE_MASKED);
     assert_eq!(constant(&m, "RAY_INSTANCE_GROUND"), RAY_INSTANCE_GROUND);
+    assert_eq!(constant(&m, "RAY_INSTANCE_VOLUME"), RAY_INSTANCE_VOLUME);
     assert_eq!(
         constant(&m, "RAY_INSTANCE_TWO_SIDED"),
         RAY_INSTANCE_TWO_SIDED
@@ -229,6 +230,8 @@ fn the_draw_rows_match_the_rust() {
         ),
         ("INSTANCE_FLAG_IMPOSTOR_READY", INSTANCE_FLAG_IMPOSTOR_READY),
         ("INSTANCE_FLAG_IMPOSTOR", INSTANCE_FLAG_IMPOSTOR),
+        ("INSTANCE_FLAG_TINT_SEED", INSTANCE_FLAG_TINT_SEED),
+        ("INSTANCE_FLAG_GROUND_CONFORM", INSTANCE_FLAG_GROUND_CONFORM),
         (
             "INSTANCE_FLAG_CLASSIC_SUPPRESSED",
             INSTANCE_FLAG_CLASSIC_SUPPRESSED,
@@ -273,4 +276,74 @@ fn spaces_take_mask_groups() {
     .in_space(200);
     assert_eq!(row.space(), 200);
     assert_eq!(row.flags & 0xff, RAY_INSTANCE_MASKED);
+}
+
+/// What finds an atlas's slot from its key, as a reader declares it.
+const IMPOSTOR_READY_READER: &str = "//!use mesh_impostor_ready
+@group(0) @binding(0) var<storage, read> ready: array<ImpostorReady>;
+@group(0) @binding(1) var<storage, read_write> found: array<u32>;
+@compute @workgroup_size(1)
+fn main() {
+    if content_less(ready[0].key, ready[1].key) {
+        found[0] = ready[0].slot;
+    }
+}
+";
+
+#[test]
+fn the_impostor_ready_row_matches_the_rust() {
+    let m = module(IMPOSTOR_READY_READER, IMPOSTOR_READY_SNIPPET);
+    assert_eq!(struct_size(&m, "ImpostorReady"), std::mem::size_of::<ImpostorReadyRow>());
+    assert_eq!(std::mem::size_of::<ImpostorReadyRow>() as u64, IMPOSTOR_READY_ROW_BYTES);
+}
+
+/// What reads a slot's mean look and its views, as the far points do.
+const IMPOSTOR_MEAN_READER: &str = "//!use mesh_impostor_mean
+//!use mesh_impostor_view_mapping
+@group(0) @binding(0) var<storage, read> means: array<ImpostorMean>;
+@group(0) @binding(1) var<storage, read_write> out: array<vec4<f32>>;
+@compute @workgroup_size(1)
+fn main() {
+    let slot = means[0];
+    let blend = impostor_view_blend(slot.views.z, slot.views.y, vec3<f32>(0.0, 0.0, 1.0));
+    let first = slot.views.x;
+    let row = blend.cells[0].y * slot.views.y + blend.cells[0].x + first;
+    let m = impostor_mean_blend(means[row], means[row + 1u], means[row + 2u], blend.sharpened);
+    out[0] = vec4<f32>(impostor_tree_tint(7u, m.albedo.rgb), m.surface.x);
+}
+";
+
+#[test]
+fn the_impostor_mean_row_matches_the_rust() {
+    let m = modules(IMPOSTOR_MEAN_READER, &[IMPOSTOR_MEAN_SNIPPET, IMPOSTOR_VIEW_MAPPING_SNIPPET]);
+    assert_eq!(struct_size(&m, "ImpostorMean"), std::mem::size_of::<ImpostorMeanRow>());
+    assert_eq!(std::mem::size_of::<ImpostorMeanRow>() as u64, IMPOSTOR_MEAN_ROW_BYTES);
+}
+
+const TRACED_READER: &str = "//!use mesh_draw_rows
+//!use mesh_representation_rows
+//!use mesh_traced_shadows
+@group(0) @binding(0) var<storage, read_write> trees: array<TracedTree>;
+@group(0) @binding(1) var<storage, read> frame: TracedFrame;
+@compute @workgroup_size(1)
+fn main() {
+    let r = mesh_traced_rotation(mesh_traced_turn(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0)));
+    let cells = mesh_traced_cells(frame, vec2<f32>(0.0), vec2<f32>(1.0));
+    trees[0] = TracedTree(r[2], 1.0, MESH_TRACED_PLACED, 0u, cells.x, cells.y, vec3<f32>(0.0), 1.0, vec4<u32>(0u));
+}
+";
+
+#[test]
+fn the_traced_grid_rows_match_the_rust() {
+    let m = modules(
+        TRACED_READER,
+        &[DRAW_ROWS_SNIPPET, REPRESENTATION_ROWS_SNIPPET, TRACED_SHADOWS_SNIPPET],
+    );
+    assert_eq!(struct_size(&m, "TracedTree"), std::mem::size_of::<TracedTree>());
+    assert_eq!(struct_size(&m, "TracedTree") as u64, TRACED_TREE_BYTES);
+    assert_eq!(constant(&m, "MESH_TRACED_PLACED"), TRACED_PLACED);
+    assert_eq!(constant(&m, "MESH_TRACED_COUNT_TREES"), TRACED_COUNT_TREES);
+    assert_eq!(constant(&m, "MESH_TRACED_GRID_SPAN"), TRACED_GRID_SPAN);
+    assert_eq!(constant(&m, "MESH_TRACED_DISPATCH_WORDS"), TRACED_DISPATCH_WORDS);
+    assert_eq!(constant(&m, "MESH_TRACED_SLOTS"), TRACED_SLOTS);
 }

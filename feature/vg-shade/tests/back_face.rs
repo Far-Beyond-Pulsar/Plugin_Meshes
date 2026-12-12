@@ -229,7 +229,7 @@ fn a_back_face_of_a_two_sided_material_turns_its_normal_as_the_classic_fragment_
     };
     let (hw_depth_v, scene_depth_v) = (depth_view(&hw_depth_tex), depth_view(&scene_depth_tex));
 
-    let mut pass = VgShade::new(device);
+    let mut pass = VgShade::new(device, &gpu.queue);
     let mut encoder = device.create_command_encoder(&Default::default());
     pass.encode(
         device,
@@ -240,6 +240,7 @@ fn a_back_face_of_a_two_sided_material_turns_its_normal_as_the_classic_fragment_
         &VgShadeInputs {
             camera: &camera,
             static_objects: &static_objects,
+            composed: None,
             coordinate_spaces: &coordinate_spaces,
             coordinate_spaces_prev: &coordinate_spaces,
             materials: &materials,

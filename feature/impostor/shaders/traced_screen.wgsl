@@ -1,5 +1,7 @@
 //!use helio_prelude
 //!use mesh_draw_rows
+//!use mesh_representation_rows
+//!use mesh_traced_shadows
 //!use frame_history
 // The traced sun shadows per pixel: from each surface of the G-buffer a ray
 // towards the sun against the grid, averaged over frames where the pixel keeps
@@ -23,9 +25,12 @@ struct ScreenParams {
     debug: u32,
     // Receivers nearer than this read cascades that keep every caster.
     near: f32,
+    // The frame statistics' counters (`helio_core::stats`): lookups cut at a
+    // bound (`impostors.traced_lookups_cut`), and the most march steps a pixel
+    // took (`impostors.traced_pixel_steps_most`).
+    cut_stat: u32,
+    steps_stat: u32,
     _pad0: u32,
-    _pad1: u32,
-    _pad2: u32,
 }
 
 @group(1) @binding(0) var<uniform> params: ScreenParams;
@@ -37,6 +42,12 @@ struct ScreenParams {
 @group(1) @binding(6) var history_out: texture_storage_2d<r32uint, write>;
 // x refs in the pixel's cell, y casters marched, z march steps, w the cell.
 @group(1) @binding(7) var debug_out: texture_storage_2d<rgba16float, write>;
+@group(1) @binding(8) var<storage, read_write> stats: array<atomic<u32>>;
+
+// The workgroup's cut lookups and its most steps, added to the frame's
+// statistics once a workgroup rather than once a pixel.
+var<workgroup> group_cut: atomic<u32>;
+var<workgroup> group_steps: atomic<u32>;
 
 fn surface_point(pixel: vec2<u32>, depth: f32) -> vec3<f32> {
     let uv = (vec2<f32>(pixel) + 0.5) / vec2<f32>(params.size);
@@ -52,9 +63,28 @@ fn traced_turn(pixel: vec2<u32>) -> bool {
 }
 
 @compute @workgroup_size(8, 8)
-fn trace(@builtin(global_invocation_id) id: vec3<u32>) {
-    let pixel = id.xy;
-    if any(pixel >= params.size) { return; }
+fn trace(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
+    var work = vec2<u32>(0u);
+    if all(id.xy < params.size) {
+        work = trace_pixel(id.xy);
+    }
+    if work.x != 0u {
+        atomicAdd(&group_cut, 1u);
+    }
+    atomicMax(&group_steps, work.y);
+    workgroupBarrier();
+    if lane == 0u {
+        let cut = atomicLoad(&group_cut);
+        if cut != 0u {
+            atomicAdd(&stats[params.cut_stat], cut);
+        }
+        atomicMax(&stats[params.steps_stat], atomicLoad(&group_steps));
+    }
+}
+
+// One pixel's trace; x 1 when its lookup was cut, y the march steps it took.
+fn trace_pixel(pixel: vec2<u32>) -> vec2<u32> {
+    var work = vec2<u32>(0u);
     let at = vec2<i32>(pixel);
     let depth = textureLoad(scene_depth, at, 0);
     var kept = vec2<f32>(1.0, 0.0);
@@ -78,7 +108,7 @@ fn trace(@builtin(global_invocation_id) id: vec3<u32>) {
     if !helio_is_sky(depth) {
         let point = surface_point(pixel, depth);
         let distance_ = distance(point, cameras[0].position_near.xyz);
-        if distance_ < params.reach && distance_ >= params.near {
+        if distance_ < params.reach {
             if !traced_turn(pixel) && kept.y > 0.0 {
                 out = kept;
             } else {
@@ -88,11 +118,12 @@ fn trace(@builtin(global_invocation_id) id: vec3<u32>) {
                 // own inside, not the leaf the ray starts on.
                 let side = select(-1.0, 1.0, dot(normal, toward) >= 0.0);
                 let start = point + normal * (side * (0.01 + distance_ * 1.5e-4)) + toward * (0.05 + distance_ * 2e-4);
-                let ray = traced_lookup(start, distance_ * params.pixel, vec3<u32>(pixel, params.frame));
+                let ray = traced_lookup(start, distance_ * params.pixel, vec3<u32>(pixel, params.frame), distance_ >= params.near);
                 let visible = 1.0 - f32(countOneBits(ray.mask)) / 16.0;
                 let count = min(kept.y + 1.0, params.history);
                 out = vec2<f32>(mix(kept.x, visible, 1.0 / count), count);
                 debug = vec4<f32>(f32(ray.references), f32(ray.entered), f32(ray.steps), 0.0);
+                work = vec2<u32>(ray.cut, ray.steps);
             }
         }
     }
@@ -105,4 +136,5 @@ fn trace(@builtin(global_invocation_id) id: vec3<u32>) {
         }
         textureStore(debug_out, at, debug);
     }
+    return work;
 }

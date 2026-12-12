@@ -17,7 +17,7 @@ default = ["gpu"]
 gpu = []
 # Preparing assets (impostor atlases, virtual geometry) on the preparation
 # thread. The editor's and the packager's: a game is built without it.
-prepare = ["dep:asset_preparation"]
+prepare = ["dep:asset_preparation", "dep:helio-clade-build", "dep:editor_task_queue"]
 # Scene editing widgets are needed only when the editor links this component.
 editor = ["prepare", "dep:gpui-ce", "dep:ui", "dep:ui_common", "pulsar_reflection/prims-gpui", "plugin_editor_api/editor"]
 
@@ -30,6 +30,8 @@ engine_backend = { path = "../../../../crates/core/engine_backend", default-feat
 helio_component = { workspace = true }
 # Block compression of impostor atlases, a strip of rows a worker.
 rayon = "1"
+# Decoding the one coarse level of a block-compressed atlas for its mean look (impostor_mean_reduce).
+bcdec_rs = "0.2"
 helio = { workspace = true }
 helio-core = { workspace = true }
 helio-feature-api = { workspace = true }
@@ -53,9 +55,13 @@ helio-pass-vg = { workspace = true }
 helio-vg-format = { workspace = true }
 helio-vg-stream = { workspace = true }
 helio-vg-build = { workspace = true }
+# Clade: the cooked file (read by the store) and, preparing, the cook (`clade_prepare`).
+helio-clade-format = { workspace = true }
+helio-clade-build = { workspace = true, optional = true }
 # The `.vgeo` builds run as host tasks (`virtual_geometry_host`).
 helio-tasks = { workspace = true }
 asset_preparation = { workspace = true, optional = true }
+editor_task_queue = { workspace = true, optional = true }
 parking_lot = { workspace = true }
 # The animation runtime and skeletal formats the skeletal mesh decodes and
 # drives (the animation plugin's crate; see the plan doc's step 1 audit).

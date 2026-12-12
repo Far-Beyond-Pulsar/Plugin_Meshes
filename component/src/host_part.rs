@@ -27,6 +27,7 @@ use pulsar_scenedb::gpu::{BufferKey, GpuMirrorHandle};
 
 use crate::authored_lod::{AuthoredLodKeys, AuthoredLodSelection};
 use crate::impostor_host::ImpostorHost;
+use crate::owned_geometry_host::OwnedGeometryHost;
 use crate::vg_settings::{VirtualGeometryMode, VirtualGeometrySettings};
 use crate::virtual_geometry_host::VirtualGeometryHost;
 
@@ -35,6 +36,14 @@ fn impostor_settings() -> helio_pass_impostor::ImpostorSettings {
     use engine_backend::subsystems::render::helio_renderer::project_settings;
     helio_pass_impostor::ImpostorSettings::from_settings(&project_settings::resolved(
         &helio_pass_impostor::IMPOSTORS,
+    ))
+}
+
+/// The project's `clade` settings (near composed plants).
+fn clade_settings() -> crate::clade_settings::CladeSettings {
+    use engine_backend::subsystems::render::helio_renderer::project_settings;
+    crate::clade_settings::CladeSettings::from_settings(&project_settings::resolved(
+        &crate::clade_settings::CLADE,
     ))
 }
 
@@ -51,6 +60,8 @@ fn transparency_settings() -> helio_pass_transparent::TransparencySettings {
 pub struct MeshesHostPart {
     virtual_geometry: VirtualGeometryHost,
     impostors: ImpostorHost,
+    /// The geometry of owners without mesh objects (stored foliage), held resident for them.
+    owned_geometry: OwnedGeometryHost,
     /// Replaces the project's virtual-geometry settings (tests, tools).
     settings_override: Option<VirtualGeometrySettings>,
     /// The ray-traced scene, made on the first frame (the renderer's
@@ -75,6 +86,7 @@ impl MeshesHostPart {
         Self {
             virtual_geometry: VirtualGeometryHost::new(),
             impostors: ImpostorHost::new(),
+            owned_geometry: OwnedGeometryHost::new(),
             settings_override: None,
             ray_scene: RayScene::Pending,
             skin_cache: None,
@@ -152,18 +164,24 @@ pub fn impostor_runtime(
         .map(|part| part.impostors.runtime())
 }
 
-/// The project's `project.virtual_geometry` settings as the runtime's.
+/// The project's `project.virtual_geometry` settings as the runtime's. `clade`: Clade is on
+/// (`clade.enabled`), which keeps the machinery running for its foliage runs when the project's
+/// mode is off; the ordinary meshes then stay classic ([`helio_vg_stream::VgRuntimeSettings::meshes`]).
 pub fn virtual_geometry_runtime_settings(
     settings: VirtualGeometrySettings,
+    clade: bool,
 ) -> helio_vg_stream::VgRuntimeSettings {
     let settings = settings.sanitized();
+    let (mode, meshes) = match settings.mode {
+        VirtualGeometryMode::Auto => (helio_vg_format::VgMode::Auto, true),
+        VirtualGeometryMode::ForceNonRtFallback => (helio_vg_format::VgMode::ForceNonRtFallback, true),
+        VirtualGeometryMode::ForceHwRaster => (helio_vg_format::VgMode::ForceHwRaster, true),
+        VirtualGeometryMode::Off if clade => (helio_vg_format::VgMode::Auto, false),
+        VirtualGeometryMode::Off => (helio_vg_format::VgMode::Off, false),
+    };
     helio_vg_stream::VgRuntimeSettings {
-        mode: match settings.mode {
-            VirtualGeometryMode::Auto => helio_vg_format::VgMode::Auto,
-            VirtualGeometryMode::ForceNonRtFallback => helio_vg_format::VgMode::ForceNonRtFallback,
-            VirtualGeometryMode::ForceHwRaster => helio_vg_format::VgMode::ForceHwRaster,
-            VirtualGeometryMode::Off => helio_vg_format::VgMode::Off,
-        },
+        mode,
+        meshes,
         tau_px: settings.tau_pixels,
         page_budget_mb: settings.page_budget_mb,
         max_visible_clusters: settings.max_visible_clusters,
@@ -182,6 +200,7 @@ impl RenderHostPart for MeshesHostPart {
         let mut config =
             helio_pass_impostor::with_impostors(config, self.impostors.runtime(), impostor_settings());
         config.features.insert(transparency_settings());
+        config.features.insert(self.owned_geometry.link());
         config
     }
 
@@ -212,6 +231,8 @@ impl RenderHostPart for MeshesHostPart {
             Box::new(skin_buffers),
             self.virtual_geometry.asset_ready_derivation(device),
             self.impostors.ready_derivation(device),
+            self.impostors.mean_derivation(device),
+            self.owned_geometry.derivation(device),
             self.virtual_geometry.instances_derivation(device),
             Box::new(AuthoredLodSelection::new(
                 device,
@@ -243,6 +264,7 @@ impl RenderHostPart for MeshesHostPart {
                 VirtualGeometrySettings::from_config(engine_state::settings::global_config())
             })
             .sanitized();
+        let clade = clade_settings();
         let mirror = {
             let scene = {
                 profiling::profile_scope!("meshes: scene read lock");
@@ -279,13 +301,17 @@ impl RenderHostPart for MeshesHostPart {
                 self.virtual_geometry.sync(
                     &scene.world,
                     mirror,
-                    virtual_geometry_runtime_settings(settings),
+                    virtual_geometry_runtime_settings(settings, clade.enabled),
                     settings.fallback_relative_error,
                 );
                 self.sync_micros[1] = started.elapsed().as_micros() as u64;
             }
             mirror.clone()
         };
+        {
+            profiling::profile_scope!("owned_geometry.sync");
+            self.owned_geometry.sync(scene, &mirror, self.virtual_geometry.runtime(), clade);
+        }
         if let RayScene::Ready(rays) = &mut self.ray_scene {
             profiling::profile_scope!("ray_scene.stream");
             rays.stream(&mirror);
@@ -445,7 +471,7 @@ mod tests {
             tier3: true,
             ..VirtualGeometrySettings::default()
         };
-        let runtime = virtual_geometry_runtime_settings(settings);
+        let runtime = virtual_geometry_runtime_settings(settings, false);
         assert_eq!(runtime.mode, helio_vg_format::VgMode::ForceHwRaster);
         assert_eq!(runtime.tau_px, 3.5);
         assert_eq!(runtime.prefetch_factor, 4.5);
@@ -460,14 +486,40 @@ mod tests {
         assert!(runtime.tier3);
     }
 
+    /// Clade has its own switch (the user's decision, 2026-12-10): with the project's mode off and
+    /// Clade on, the machinery runs (mode `Auto`) for the Clade foliage runs, but the ordinary meshes
+    /// stay classic (`meshes` false: their instances off, the renderer's decision for them no). With
+    /// Clade off and the mode off nothing runs; with the mode on, Clade changes nothing.
+    #[test]
+    fn clade_runs_the_machinery_with_the_mode_off_and_leaves_the_meshes_classic() {
+        let off = VirtualGeometrySettings { mode: VirtualGeometryMode::Off, ..VirtualGeometrySettings::default() };
+        let clade_only = virtual_geometry_runtime_settings(off, true);
+        assert_eq!(clade_only.mode, helio_vg_format::VgMode::Auto);
+        assert!(!clade_only.meshes);
+        let nothing = virtual_geometry_runtime_settings(off, false);
+        assert_eq!(nothing.mode, helio_vg_format::VgMode::Off);
+        assert!(!nothing.meshes);
+        let on = VirtualGeometrySettings { mode: VirtualGeometryMode::Auto, ..VirtualGeometrySettings::default() };
+        for clade in [false, true] {
+            let both = virtual_geometry_runtime_settings(on, clade);
+            assert_eq!(both.mode, helio_vg_format::VgMode::Auto);
+            assert!(both.meshes);
+        }
+        let runtime = helio_vg_stream::VgRuntime::new(clade_only);
+        assert_eq!(runtime.renderer_decision(), Some(false), "ordinary meshes keep their classic geometry");
+    }
+
     #[test]
     fn out_of_range_settings_are_clamped_before_they_are_forwarded() {
-        let runtime = virtual_geometry_runtime_settings(VirtualGeometrySettings {
-            prefetch_factor: 1000.0,
-            tile_density_limit: -4.0,
-            dense_sensitivity: 0.0,
-            ..VirtualGeometrySettings::default()
-        });
+        let runtime = virtual_geometry_runtime_settings(
+            VirtualGeometrySettings {
+                prefetch_factor: 1000.0,
+                tile_density_limit: -4.0,
+                dense_sensitivity: 0.0,
+                ..VirtualGeometrySettings::default()
+            },
+            false,
+        );
         assert_eq!(
             runtime.prefetch_factor,
             VirtualGeometrySettings::PREFETCH_FACTOR_RANGE.1

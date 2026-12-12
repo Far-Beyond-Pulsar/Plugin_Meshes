@@ -21,14 +21,21 @@
 //! for standalone hosts ([`host_rows`]).
 
 mod asset_types;
+mod classic_sources;
 mod culled_batch_frame_data;
 pub mod draw;
 mod draw_segments;
 pub mod draw_slots;
 #[cfg(feature = "host-rows")]
 pub mod host_rows;
+mod impostor_mean;
+mod impostor_sources;
+mod canopy_volumes;
+mod impostor_wants;
 mod indirect_draw;
 mod object_batch_frame_data;
+mod owned_composed;
+mod owned_geometry;
 mod portal_occurrence_frame_data;
 mod representation;
 mod shadow_proxies;
@@ -36,18 +43,37 @@ pub mod rows;
 pub mod stats;
 
 pub use asset_types::{MeshUpload, PackedVertex, SectionedMeshUpload};
+pub use classic_sources::{ClassicInstanceSource, ClassicSourceBuffers, ClassicSources};
 pub use culled_batch_frame_data::CulledBatchFrameData;
 pub use draw::*;
 pub use draw_segments::{
     front_face, DrawSegment, DrawSegments, ShadingBucket, RASTER_FLAG_REVERSED_WINDING,
 };
 pub use draw_slots::{DrawSlots, DRAW_SLOT_LAYOUT, DRAW_SLOT_LOCATION};
+pub use impostor_mean::{
+    ImpostorMeanRow, IMPOSTOR_MEAN, IMPOSTOR_MEAN_ROW_BYTES, IMPOSTOR_MEAN_SNIPPET, IMPOSTOR_VIEW_MAPPING_SNIPPET,
+};
+pub use impostor_sources::{
+    ImpostorInstanceSource, ImpostorReadyRow, ImpostorSourceBuffers, ImpostorSources, IMPOSTOR_ARGS_BYTES,
+    IMPOSTOR_FAR_VERTICES, IMPOSTOR_MAX_BANDS, IMPOSTOR_MAX_SLOTS, IMPOSTOR_READY, IMPOSTOR_READY_ROW_BYTES, IMPOSTOR_READY_SNIPPET,
+};
+pub use impostor_wants::{ImpostorWant, ImpostorWants};
+pub use canopy_volumes::{volume_within, CanopyVolume, CanopyVolumeSource, CanopyVolumes};
 pub use indirect_draw::{multi_draw_indexed_indirect, GpuDrawCount, DRAW_INDEXED_INDIRECT_STRIDE};
 pub use object_batch_frame_data::{IndirectDispatchArgs, ObjectBatchFrameData};
+pub use owned_composed::{OwnedComposedRow, OwnedPlacement, OWNED_COMPOSED, OWNED_COMPOSED_PARTS, OWNED_COMPOSED_SNIPPET, OWNED_PLACEMENTS};
+pub use owned_geometry::{
+    owned_geometry_key, GpuVgInstance, OwnedGeometryInfo, OwnedGeometryLink, OwnedGeometryRow, OwnedGeometryWant, OwnedGeometryWants, OwnedSection, RASTER_FLAG_HASHED_ALPHA, VgRun, VgRunGate, VgRunOffers, INST_COMPOSED, INST_CONE_CULL, INST_ENABLED,
+    INST_IMPOSTOR, INST_SECTION_MASK, INST_SECTION_SHIFT, OWNED_GEOMETRY,
+    OWNED_GEOMETRY_NOT_READY, OWNED_GEOMETRY_ROW_BYTES, OWNED_GEOMETRY_SECTIONS, OWNED_GEOMETRY_SNIPPET,
+    VG_FORMAT_SNIPPET,
+};
 pub use portal_occurrence_frame_data::{PortalOccurrenceFrameData, PORTAL_OCCURRENCES};
 pub use shadow_proxies::{
-    ShadowProxies, ShadowProxyBuffers, ShadowProxyDrawer, ShadowProxyFace, ShadowProxyState,
-    SHADOW_PROXY_RULE_SNIPPET, TRACED_MAX_RADIUS, TRACED_SHADOWS_SNIPPET, TRACED_SLOTS,
+    ShadowCasterSource, ShadowProxies, ShadowProxyBuffers, ShadowProxyDrawer, ShadowProxyFace, ShadowProxyState,
+    ShadowSourceFrame, ShadowSourceJob, ShadowSourceLists, TracedCasterSource, TracedGather, TracedTree,
+    MAX_SOURCE_FACES, SHADOW_PROXY_RULE_SNIPPET, TRACED_COUNT_TREES, TRACED_DISPATCH_WORDS, TRACED_GRID_SPAN,
+    TRACED_MAX_RADIUS, TRACED_PLACED, TRACED_SHADOWS_SNIPPET, TRACED_SLOTS, TRACED_TREE_BYTES,
 };
 pub use representation::{
     dissolve_level, dissolve_mask, impostor_switch_width, impostor_takes, ImpostorSwitch, DISSOLVE_ONE,
@@ -88,6 +114,20 @@ pub const RAY_ROWS_SNIPPET: helio_core::shader::ShaderSnippet =
 pub const RAY_SURFACE_SNIPPET: helio_core::shader::ShaderSnippet =
     helio_core::wgsl_snippet!("//!use mesh_ray_surface", "shaders/ray_surface.wgsl");
 
+/// The ground of the traced scene for a ray query (`//!use mesh_ray_ground`, with [`RAY_ROWS_SNIPPET`] and the
+/// frame's ray stream snippet in front): `mesh_ground_hit`, the nearest row flagged [`RAY_INSTANCE_GROUND`] along a
+/// segment, and `mesh_ground_row`. The reader binds `acc_struct` (the TLAS) and `instances: array<RayInstance>`
+/// ([`RAY_INSTANCES`]). The one ground test of the meshes' answer to foliage placement and of the stored foliage's
+/// near plants.
+pub const RAY_GROUND_SNIPPET: helio_core::shader::ShaderSnippet =
+    helio_core::wgsl_snippet!("//!use mesh_ray_ground", "shaders/ray_ground.wgsl");
+
+/// Whether `device` can run a ray query against the meshes' traced scene: what every reader of the TLAS checks
+/// before it builds a pipeline that queries it.
+pub fn ray_queries_supported(device: &wgpu::Device) -> bool {
+    device.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) && device.limits().max_tlas_instance_count > 0
+}
+
 /// The meshes' cut-out test for a ray query's candidate
 /// (`//!use mesh_ray_cut_out`, with [`RAY_ROWS_SNIPPET`],
 /// [`RAY_SURFACE_SNIPPET`] and `helio_mats::vg_alpha` in front):
@@ -110,6 +150,11 @@ pub const DRAW_ROWS_SNIPPET: helio_core::shader::ShaderSnippet =
 /// the GPU.
 pub const OBJECT_ROW_SNIPPET: helio_core::shader::ShaderSnippet =
     helio_core::wgsl_snippet!("//!use mesh_object_row", "shaders/object_row.wgsl");
+
+/// `Section` and `MaterialKey` in WGSL (`//!use mesh_join_rows`): the rows of a mesh instance the
+/// meshes' scene join reads (its sections, its materials' keys), for every kernel that reads them.
+pub const MESH_JOIN_ROWS_SNIPPET: helio_core::shader::ShaderSnippet =
+    helio_core::wgsl_snippet!("//!use mesh_join_rows", "shaders/mesh_join_rows.wgsl");
 
 /// The meshes' skinning in WGSL (`//!use mesh_skinning`): the skin cache's
 /// rows ([`SkinnedVertex`], [`SkinCacheRow`]) and what a drawer reads,
@@ -222,6 +267,11 @@ pub fn ray_space_groups(spaces: impl IntoIterator<Item = u32>) -> [u32; RAY_SPAC
 pub const RAY_PROXY_VERTICES: &str = "ray_proxy_vertices";
 /// Graph key of the proxy pool's mesh-local `u32` indices.
 pub const RAY_PROXY_INDICES: &str = "ray_proxy_indices";
+/// The canopy cover grid (storage buffer of vec4: a header (origin x, origin z, cell, side) then side x side
+/// cells of (bottom, top, cover, crowns), frame-relative metres), published while the grid is held. The far
+/// sun reads the cover; the canopy's sky occlusion reads the crowns (`CanopyVolume::crowns` summed over the
+/// cell, already times the project's `ray_tracing.canopy_sky_occlusion`).
+pub const RAY_CANOPY_COVER: &str = "ray_canopy_cover";
 /// Bytes of a proxy pool vertex: position, then UV.
 pub const RAY_PROXY_VERTEX_BYTES: u64 = 20;
 
@@ -310,6 +360,10 @@ pub const RAY_INSTANCE_EMITS: u32 = 16;
 /// static mesh component's `foliage_ground`): the meshes' answer to foliage
 /// placement's ground queries meets these rows alone.
 pub const RAY_INSTANCE_GROUND: u32 = 32;
+/// [`RayInstance::flags`]: a coarse volume (`CanopyVolumes`): a closed box whose transmission is what a ray keeps
+/// entering it. The sun's rays count a volume's front faces only (a surface inside one is not shadowed by it,
+/// a surface outside is by the one face its ray enters through); other rays take every face.
+pub const RAY_INSTANCE_VOLUME: u32 = 64;
 
 /// Rows flagged [`RAY_INSTANCE_GROUND`] in the frame's traced scene,
 /// published with the TLAS: whether the meshes offer foliage a ground this

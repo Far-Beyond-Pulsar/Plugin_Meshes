@@ -58,6 +58,16 @@ pub enum VgDebugView {
     MaterialBin = 113,
     /// Which pixels the virtual-geometry shade wrote.
     VgMask = 114,
+    /// Composed plants: hashed colour per plant piece (the same at every level).
+    PlantPart = 115,
+    /// Composed plants: the cooked level each piece draws at.
+    PlantLevel = 116,
+    /// Composed plants: each piece's thinning rank.
+    PlantRank = 117,
+    /// Composed plants: how much a surviving piece is enlarged.
+    PlantGrow = 118,
+    /// Composed plants against other virtual geometry.
+    PlantTier = 119,
     /// NOT a registered view and not in [`ALL`]: the renderer-wide "Ray Trace vs
     /// Raster" mode ([`RAY_VS_RASTER_MODE`]), which the deferred lighting pass
     /// registers. The shade pass runs the debug pass for it so that virtual
@@ -87,7 +97,7 @@ pub mod pixel_source {
 }
 
 /// Every view in menu order.
-pub const ALL: [VgDebugView; 17] = [
+pub const ALL: [VgDebugView; 22] = [
     VgDebugView::TriangleId,
     VgDebugView::ClusterId,
     VgDebugView::LodLevel,
@@ -105,6 +115,11 @@ pub const ALL: [VgDebugView; 17] = [
     VgDebugView::VisNormal,
     VgDebugView::MaterialBin,
     VgDebugView::VgMask,
+    VgDebugView::PlantPart,
+    VgDebugView::PlantLevel,
+    VgDebugView::PlantRank,
+    VgDebugView::PlantGrow,
+    VgDebugView::PlantTier,
 ];
 
 impl VgDebugView {
@@ -145,6 +160,11 @@ impl VgDebugView {
             Self::VisNormal => "Vis Normal",
             Self::MaterialBin => "Material Bin",
             Self::VgMask => "Classic vs VG Mask",
+            Self::PlantPart => "Plant Pieces",
+            Self::PlantLevel => "Plant Piece Level",
+            Self::PlantRank => "Plant Thinning Rank",
+            Self::PlantGrow => "Plant Enlargement",
+            Self::PlantTier => "Composed Plants",
             Self::RayVsRaster => "Ray Trace vs Raster",
         }
     }
@@ -169,6 +189,11 @@ impl VgDebugView {
             Self::VisNormal => "normal",
             Self::MaterialBin => "material",
             Self::VgMask => "mask",
+            Self::PlantPart => "plant_part",
+            Self::PlantLevel => "plant_level",
+            Self::PlantRank => "plant_rank",
+            Self::PlantGrow => "plant_grow",
+            Self::PlantTier => "plant_tier",
             Self::RayVsRaster => "ray_vs_raster",
         }
     }
@@ -211,6 +236,11 @@ impl VgDebugView {
             Self::VisNormal => "World-space normal decoded from the vis-buffer triangle",
             Self::MaterialBin => "Material bin the pixel is shaded in",
             Self::VgMask => "Green pixels were shaded by virtual geometry, grey by the classic path",
+            Self::PlantPart => "Composed plants: one colour per twig, spray or leaf, the same at every level; other virtual geometry grey",
+            Self::PlantLevel => "Composed plants: the cooked level each piece draws at, blue full detail to red the coarsest (level 7+)",
+            Self::PlantRank => "Composed plants: each piece's thinning rank, blue kept first to red dropped first (thinned pieces are not drawn)",
+            Self::PlantGrow => "Composed plants: how much a surviving piece is enlarged to keep its covered area, blue none to red 4x and more",
+            Self::PlantTier => "Green composed plant pieces, blue other virtual geometry",
             Self::RayVsRaster => {
                 "Per-pixel source of the visible surface: warm = rasterized, cool = ray traced (see legend)"
             }

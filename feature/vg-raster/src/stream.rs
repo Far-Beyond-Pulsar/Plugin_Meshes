@@ -42,6 +42,8 @@ pub struct PoolEntry {
     pub instance: u32,
     /// uv0 per vertex (stored as f16 in the attribute stream), if any.
     pub uvs: Option<Vec<[f32; 2]>>,
+    /// Several parts (`GpuCluster::FLAG_PARTS`): the first part row and one byte a vertex.
+    pub parts: Option<(u32, Vec<u8>)>,
 }
 
 /// Collects clusters, then [`PagePool::build`] writes the page.
@@ -76,8 +78,26 @@ impl PagePool {
             material,
             instance,
             uvs: None,
+            parts: None,
         });
         (self.entries.len() - 1) as u32
+    }
+
+    /// As [`Self::push`], for a cluster holding several parts of a composed instance: its first
+    /// part row and each vertex's part as an offset from it.
+    pub fn push_with_parts(
+        &mut self,
+        positions: &[[f32; 3]],
+        tris: &[[u8; 3]],
+        material: u32,
+        instance: u32,
+        first_row: u32,
+        vertex_parts: &[u8],
+    ) -> u32 {
+        assert_eq!(positions.len(), vertex_parts.len());
+        let index = self.push(positions, tris, material, instance);
+        self.entries[index as usize].parts = Some((first_row, vertex_parts.to_vec()));
+        index
     }
 
     /// As [`Self::push`], with uv0 per vertex (for the alpha-masked kernels).
@@ -93,6 +113,13 @@ impl PagePool {
         let index = self.push(positions, tris, material, instance);
         self.entries[index as usize].uvs = Some(uvs.to_vec());
         index
+    }
+
+    /// Gives cluster `index` uv0 per vertex (a composed cluster drawn by the masked kernels).
+    pub fn set_uvs(&mut self, index: u32, uvs: &[[f32; 2]]) {
+        let entry = &mut self.entries[index as usize];
+        assert_eq!(entry.positions.len(), uvs.len());
+        entry.uvs = Some(uvs.to_vec());
     }
 
     pub fn build(&self) -> BuiltPool {
@@ -125,7 +152,8 @@ impl PagePool {
                 attrs: a.as_deref(),
             })
             .collect();
-        let page = TestPage::build(0, &clusters);
+        let parts: Vec<Option<(u32, Vec<u8>)>> = self.entries.iter().map(|e| e.parts.clone()).collect();
+        let page = TestPage::build_with_parts(0, &clusters, &parts);
         let visible = self
             .entries
             .iter()

@@ -11,7 +11,7 @@ use crate::traced::{
     SharedGrid, SharedImages, SharedTraced, TraceDebugPass, TraceGridPass, TracePass,
 };
 use crate::views::ImpostorDebugPass;
-use crate::settings::ImpostorDrawDistance;
+use crate::settings::{ImpostorDrawDistance, ImpostorFarQuads};
 use crate::{ImpostorMarch, ImpostorRuntime, ImpostorSettings};
 use helio_frame_api::history;
 
@@ -46,7 +46,8 @@ impl Feature for ImpostorFeature {
 
     fn register(&self, registrar: &mut FeatureRegistrar<'_>) {
         registrar.consumes(helio_mesh_api::CLASSIC_SUPPRESSED);
-        registrar.consumes(helio_light_api::SCENE_LIGHTS);
+        // The traced shadows' sun: the lights' primary directional light.
+        registrar.consumes(helio_light_api::DIRECTIONAL_LIGHTS_ROW);
         register_traced(registrar);
         registrar.node(
             pass_node(
@@ -100,15 +101,24 @@ impl Feature for ImpostorFeature {
                     let view = helio_frame_api::view::view_of(build.env);
                     let shared = build.env.shared(Shared::default).0.clone();
                     let switch = switch_of(build.env);
-                    build.graph.add_pass(Box::new(ImpostorGBufferPass::new(
-                        build.env.device,
-                        runtime,
-                        shared,
-                        view,
-                        switch,
-                        march_of(build.env),
-                        build.env.stats,
-                    )));
+                    // Instances other plugins offer (stored foliage), drawn after the batch's.
+                    let sources = build
+                        .env
+                        .shared(helio_mesh_api::ImpostorSources::default)
+                        .clone();
+                    sources.set_far_quad_distance(build.env.setting::<ImpostorFarQuads>().map_or(0.0, |d| d.0));
+                    build.graph.add_pass(Box::new(
+                        ImpostorGBufferPass::new(
+                            build.env.device,
+                            runtime,
+                            shared,
+                            view,
+                            switch,
+                            march_of(build.env),
+                            build.env.stats,
+                        )
+                        .with_sources(sources),
+                    ));
                     Ok(())
                 },
             )
@@ -187,12 +197,16 @@ fn register_traced(registrar: &mut FeatureRegistrar<'_>) {
                 let draws = build.env.shared(Shared::default).0.clone();
                 let traced = build.env.shared(TracedShared::default).0.clone();
                 let grid = build.env.shared(TracedGrid::default).0.clone();
+                // Casters with no instance row are offered here (`TracedCasterSource`), read every frame.
+                let proxies = build.env.shared(helio_mesh_api::ShadowProxies::default).clone();
                 build.graph.add_pass(Box::new(TraceGridPass::new(
                     build.env.device,
                     draws,
                     traced,
                     grid,
                     runtime.traced_first_cascade(),
+                    runtime.traced_cell_metres(),
+                    proxies,
                 )));
                 Ok(())
             },
@@ -265,9 +279,11 @@ pub fn with_impostors(
     runtime.set_traced_shadows(settings.traced_shadows);
     runtime.set_traced_rate(settings.traced_shadow_block);
     runtime.set_traced_first_cascade(settings.traced_first_cascade);
+    runtime.set_traced_cell_metres(settings.traced_cell_metres);
     config.features.insert(settings.switch());
     config.features.insert(settings.march);
     config.features.insert(ImpostorDrawDistance(settings.draw_distance));
+    config.features.insert(ImpostorFarQuads(settings.far_quad_distance));
     config.features.insert(runtime.clone());
     config
 }

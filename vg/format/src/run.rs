@@ -17,13 +17,20 @@ pub enum VgInstanceSource {
     Scene,
     /// Buffers a pass of the graph publishes (registry buffers): `instances`
     /// (`array<GpuVgInstance>`), `objects` (`array<StaticObjectRow>`, the rows
-    /// the instances' `object_row` index) and `remaps` (`array<u32>` per
-    /// instance row: the surface remap its pixels carry,
-    /// `helio_frame_api::lighting::VIEW_REMAPS`; `NO_REMAP` for none).
+    /// the instances' `object_row` index) and, for a run drawn through another
+    /// space ([`VgRun::chained`]), `remaps` (`array<u32>` per instance row: the
+    /// surface remap its pixels carry,
+    /// `helio_frame_api::lighting::VIEW_REMAPS`; `NO_REMAP` for none). A
+    /// registry run without `remaps` is drawn where its instances are.
     Registry {
         instances: &'static str,
         objects: &'static str,
-        remaps: &'static str,
+        remaps: Option<&'static str>,
+        /// The run's composed part table (`crate::composed`), a registry buffer of the pass that
+        /// publishes the instances; `None` for a run whose instances are never composed. A
+        /// composed instance of the run indexes the run's own `objects` (they are its composed
+        /// rows).
+        composed: Option<&'static str>,
     },
 }
 
@@ -142,14 +149,88 @@ impl VgRun {
         instances: VgInstanceSource::Registry {
             instances: "vg_secondary_instances",
             objects: "vg_secondary_objects",
-            remaps: "vg_secondary_remaps",
+            remaps: Some("vg_secondary_remaps"),
+            composed: None,
         },
     };
 
-    /// Whether the run's instances carry remaps (drawn through another
-    /// space: their surfaces are tagged and clipped).
-    pub const fn remapped(&self) -> bool {
+    /// Instances an owner without a level object per instance publishes (stored
+    /// foliage: plants in a packed file), drawn after the drawers before it,
+    /// against the depth they left, where they stand: no tree (the producer
+    /// lists only what its own cull kept visible), no remaps, no chain clip, no
+    /// Tier 3, and no streaming of its own (it reads what the frame's run
+    /// streamed).
+    pub const FOLIAGE: VgRun = VgRun {
+        names: VgRunNames {
+            inputs: "VgInputsFoliage",
+            hiz_early: "VgHizEarlyFoliage",
+            cull_early: "VgCullEarlyFoliage",
+            raster_early: "VgRasterEarlyFoliage",
+            hiz_late: "VgHizLateFoliage",
+            cull_late: "VgCullLateFoliage",
+            raster_late: "VgRasterLateFoliage",
+            dense: "VgDenseFoliage",
+            shade: "VgShadeFoliage",
+        },
+        inputs: "vg_foliage_cull_inputs",
+        hiz_early: "vg_foliage_hiz_early",
+        builds_hiz_early: true,
+        hiz_late: "vg_foliage_hiz_late",
+        cull_early: "vg_foliage_cull_early",
+        cull: "vg_foliage_cull",
+        raster_early: "vg_foliage_raster_early",
+        raster: "vg_foliage_raster",
+        tree: None,
+        dense: "vg_foliage_dense",
+        instances: VgInstanceSource::Registry {
+            instances: "vg_foliage_instances",
+            objects: "vg_foliage_objects",
+            remaps: None,
+            composed: Some("vg_foliage_composed_parts"),
+        },
+    };
+
+    /// Whether the run's instances are published by a pass of the graph
+    /// (registry buffers) rather than the scene's: such a run is a later run
+    /// (it streams nothing, has no Tier 3, registers no debug views of its own).
+    pub const fn registry(&self) -> bool {
         matches!(self.instances, VgInstanceSource::Registry { .. })
+    }
+
+    /// Whether the run's instances are drawn through another space (portal
+    /// chains): they carry remaps, their surfaces are tagged and every pixel
+    /// is clipped to its chain.
+    pub const fn chained(&self) -> bool {
+        matches!(
+            self.instances,
+            VgInstanceSource::Registry {
+                remaps: Some(_),
+                ..
+            }
+        )
+    }
+
+    /// The registry keys of a run over published instances: `(instances,
+    /// objects, remaps)`; `None` for the scene's.
+    pub const fn registry_keys(&self) -> Option<(&'static str, &'static str, Option<&'static str>)> {
+        match self.instances {
+            VgInstanceSource::Registry {
+                instances,
+                objects,
+                remaps,
+                ..
+            } => Some((instances, objects, remaps)),
+            VgInstanceSource::Scene => None,
+        }
+    }
+
+    /// The registry key of the run's composed part table ([`VgInstanceSource::Registry`]'s
+    /// `composed`), if its instances may be composed.
+    pub const fn composed_parts(&self) -> Option<&'static str> {
+        match self.instances {
+            VgInstanceSource::Registry { composed, .. } => composed,
+            VgInstanceSource::Scene => None,
+        }
     }
 
     /// [`Self::tree`] of a run that has one.
@@ -164,24 +245,68 @@ impl VgRun {
 /// Whether a run's passes are members of this frame's graph: shared by every
 /// pass of a run whose content another pass decides (a run over instances it
 /// publishes: scheduled only while it publishes some). Open by default.
-#[derive(Clone, Debug)]
-pub struct VgRunGate(std::sync::Arc<std::sync::atomic::AtomicBool>);
+///
+/// It also answers whether the run can draw yet ([`Self::pipelines_ready`]):
+/// the run's passes compile their long pipelines on a worker and each watches
+/// its compile here, so the owner draws its instances another way (its classic
+/// drawer) until they land instead of not at all.
+#[derive(Clone, Default)]
+pub struct VgRunGate(std::sync::Arc<GateState>);
 
-impl Default for VgRunGate {
+/// A run's pipelines: one probe per compile, true once it landed.
+type ReadyProbe = Box<dyn Fn() -> bool + Send + Sync>;
+
+struct GateState {
+    open: std::sync::atomic::AtomicBool,
+    probes: std::sync::Mutex<Vec<ReadyProbe>>,
+}
+
+impl Default for GateState {
     fn default() -> Self {
-        Self(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
-            true,
-        )))
+        Self {
+            open: std::sync::atomic::AtomicBool::new(true),
+            probes: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl std::fmt::Debug for VgRunGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VgRunGate")
+            .field("open", &self.is_open())
+            .field("pipelines_ready", &self.pipelines_ready())
+            .finish()
     }
 }
 
 impl VgRunGate {
     pub fn set(&self, open: bool) {
-        self.0.store(open, std::sync::atomic::Ordering::Release);
+        self.0.open.store(open, std::sync::atomic::Ordering::Release);
     }
 
     pub fn is_open(&self) -> bool {
-        self.0.load(std::sync::atomic::Ordering::Acquire)
+        self.0.open.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Adds a compile of the run's to wait for: `ready` answers whether it
+    /// landed (cheap: read every frame).
+    pub fn watch(&self, ready: impl Fn() -> bool + Send + Sync + 'static) {
+        self.0
+            .probes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Box::new(ready));
+    }
+
+    /// Whether every pipeline the run's passes compile has landed (with none
+    /// watched, yes).
+    pub fn pipelines_ready(&self) -> bool {
+        self.0
+            .probes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .all(|ready| ready())
     }
 }
 
@@ -190,34 +315,70 @@ mod tests {
     use super::*;
 
     #[test]
-    fn runs_share_no_key_or_pass_name() {
-        let keys = |r: &VgRun| {
-            vec![
-                r.inputs,
-                r.hiz_late,
-                r.cull_early,
-                r.cull,
-                r.raster_early,
-                r.raster,
-                r.dense,
-                r.names.inputs,
-                r.names.hiz_early,
-                r.names.cull_early,
-                r.names.raster_early,
-                r.names.hiz_late,
-                r.names.cull_late,
-                r.names.raster_late,
-                r.names.dense,
-                r.names.shade,
-            ]
-        };
-        let mut direct = keys(&VgRun::DIRECT);
-        let tree = VgRun::DIRECT.tree();
-        direct.extend([tree.nodes, tree.header, tree.items]);
-        assert!(VgRun::SECONDARY.tree.is_none());
-        for key in keys(&VgRun::SECONDARY) {
-            assert!(!direct.contains(&key), "{key} is shared");
+    fn a_gate_is_ready_once_every_watched_compile_landed() {
+        let gate = VgRunGate::default();
+        assert!(gate.pipelines_ready(), "nothing watched: ready");
+        let landed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let probe = std::sync::Arc::clone(&landed);
+        gate.watch(move || probe.load(std::sync::atomic::Ordering::Acquire));
+        gate.watch(|| true);
+        let clone = gate.clone();
+        assert!(!clone.pipelines_ready(), "one compile still running");
+        landed.store(true, std::sync::atomic::Ordering::Release);
+        assert!(clone.pipelines_ready());
+        assert!(clone.is_open(), "readiness leaves membership alone");
+    }
+
+    fn keys(r: &VgRun) -> Vec<&'static str> {
+        let mut keys = vec![
+            r.inputs,
+            r.hiz_early,
+            r.hiz_late,
+            r.cull_early,
+            r.cull,
+            r.raster_early,
+            r.raster,
+            r.dense,
+            r.names.inputs,
+            r.names.hiz_early,
+            r.names.cull_early,
+            r.names.raster_early,
+            r.names.hiz_late,
+            r.names.cull_late,
+            r.names.raster_late,
+            r.names.dense,
+            r.names.shade,
+        ];
+        if let Some(tree) = r.tree {
+            keys.extend([tree.nodes, tree.header, tree.items]);
         }
-        assert_ne!(VgRun::DIRECT.hiz_early, VgRun::SECONDARY.hiz_early);
+        if let Some((instances, objects, remaps)) = r.registry_keys() {
+            keys.extend([instances, objects]);
+            keys.extend(remaps);
+        }
+        keys
+    }
+
+    #[test]
+    fn runs_share_no_key_or_pass_name() {
+        // The direct run's `hiz_early` is the frame's own Hi-Z, which no other run names.
+        let runs = [VgRun::DIRECT, VgRun::SECONDARY, VgRun::FOLIAGE];
+        for (a, run) in runs.iter().enumerate() {
+            for other in &runs[a + 1..] {
+                for key in keys(run) {
+                    assert!(!keys(other).contains(&key), "{key} is shared");
+                }
+            }
+        }
+        assert!(VgRun::SECONDARY.tree.is_none() && VgRun::FOLIAGE.tree.is_none());
+    }
+
+    #[test]
+    fn a_run_is_chained_only_when_it_carries_remaps() {
+        assert!(!VgRun::DIRECT.registry() && !VgRun::DIRECT.chained());
+        assert!(VgRun::SECONDARY.registry() && VgRun::SECONDARY.chained());
+        // The foliage run is published like the secondary one but drawn where it stands.
+        assert!(VgRun::FOLIAGE.registry() && !VgRun::FOLIAGE.chained());
+        assert!(VgRun::FOLIAGE.builds_hiz_early);
     }
 }

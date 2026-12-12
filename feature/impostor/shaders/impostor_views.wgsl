@@ -35,69 +35,26 @@ fn impostor_surface_lod(lod: f32) -> f32 {
 
 // Depth of the solid behind a baked surface, in radii (the project setting
 // `impostors.depth_shell`, `ImpostorMarch`).
-override IMPOSTOR_SHELL: f32 = 0.3;
+override IMPOSTOR_SHELL: f32 = 0.12;
 // Added to the level a pixel's size reads (`impostors.mip_bias`).
 override IMPOSTOR_LOD_BIAS: f32 = -0.75;
 // Colour, normal and material read between two levels (`impostors.trilinear`);
 // the march's depth stays on the nearest whole level.
 override IMPOSTOR_TRILINEAR: bool = true;
-const IMPOSTOR_SPHERE: u32 = 1u;
-
-fn impostor_sign(v: f32) -> f32 {
-    return select(-1.0, 1.0, v >= 0.0);
-}
-
-fn impostor_oct_encode(mapping: u32, direction: vec3<f32>) -> vec2<f32> {
-    var d = direction;
-    if mapping != IMPOSTOR_SPHERE {
-        d.y = max(d.y, 0.0);
-        d /= max(abs(d.x) + d.y + abs(d.z), 1e-8);
-        return vec2<f32>(d.x + d.z, d.x - d.z) * 0.5 + 0.5;
-    }
-    d /= max(abs(d.x) + abs(d.y) + abs(d.z), 1e-8);
-    var p = d.xz;
-    if d.y < 0.0 {
-        p = vec2<f32>((1.0 - abs(d.z)) * impostor_sign(d.x), (1.0 - abs(d.x)) * impostor_sign(d.z));
-    }
-    return p * 0.5 + 0.5;
-}
-
-fn impostor_oct_decode(mapping: u32, uv: vec2<f32>) -> vec3<f32> {
-    let o = uv * 2.0 - 1.0;
-    if mapping != IMPOSTOR_SPHERE {
-        let p = vec2<f32>(o.x + o.y, o.x - o.y) * 0.5;
-        return normalize(vec3<f32>(p.x, 1.0 - abs(p.x) - abs(p.y), p.y));
-    }
-    var d = vec3<f32>(o.x, 1.0 - abs(o.x) - abs(o.y), o.y);
-    if d.y < 0.0 {
-        let x = d.x;
-        let z = d.z;
-        d.x = (1.0 - abs(z)) * impostor_sign(x);
-        d.z = (1.0 - abs(x)) * impostor_sign(z);
-    }
-    return normalize(d);
-}
+// Pull a random coverage threshold to its middle as a pixel gets smaller than an atlas texel
+// (`impostors.settle_magnified_coverage`).
+override IMPOSTOR_SETTLE_MAGNIFIED: bool = true;
+// The view mapping (`impostor_oct_encode`, `impostor_view_blend`, ...) is the
+// meshes api's `impostor_view_mapping.wgsl`, put in front of this file.
 
 // One of the three views around `direction` (towards the viewer), by their
 // sharpened barycentric weights.
 fn impostor_pick_view(direction: vec3<f32>, random: f32) -> vec2<u32> {
-    let last = f32(impostor.grid - 1u);
-    let at = impostor_oct_encode(impostor.mapping, direction) * last;
-    let base = clamp(floor(at), vec2<f32>(0.0), vec2<f32>(last - 1.0));
-    let f = at - base;
-    let b = vec2<u32>(base);
-    var cells: array<vec2<u32>, 3>;
-    var weights: vec3<f32>;
-    if f.x + f.y < 1.0 {
-        cells = array<vec2<u32>, 3>(b, b + vec2<u32>(1u, 0u), b + vec2<u32>(0u, 1u));
-        weights = vec3<f32>(1.0 - f.x - f.y, f.x, f.y);
-    } else {
-        cells = array<vec2<u32>, 3>(b + vec2<u32>(1u, 1u), b + vec2<u32>(1u, 0u), b + vec2<u32>(0u, 1u));
-        weights = vec3<f32>(f.x + f.y - 1.0, 1.0 - f.y, 1.0 - f.x);
-    }
-    let w = max(weights, vec3<f32>(0.0));
-    let sharpened = w * w * w * w;
-    var left = random * (sharpened.x + sharpened.y + sharpened.z);
+    let blend = impostor_view_blend(impostor.mapping, impostor.grid, direction);
+    let cells = blend.cells;
+    let weights = blend.weights;
+    let sharpened = blend.sharpened;
+    var left = random;
     if left < sharpened.x {
         return cells[0];
     }
@@ -135,6 +92,32 @@ struct ImpostorFrame {
     start: vec3<f32>,
     step: vec3<f32>,
 };
+
+// The coverage threshold of a pixel whose size at the mesh is `footprint`, from the random draw
+// `random` in 0..1. A pixel smaller than an atlas texel (a plant nearer than its atlas was baked for)
+// reads a coverage that is only the bilinear ramp across the texel, not sub-texel detail; a random
+// threshold on that ramp is a dither band as wide as the texel is in pixels, which a moving camera never
+// resolves, and the ramp's middle is its edge. From one texel a pixel the threshold is the random one the
+// temporal resolve averages.
+fn impostor_settled_random(random: f32, footprint: f32) -> f32 {
+    if !IMPOSTOR_SETTLE_MAGNIFIED {
+        return random;
+    }
+    return mix(0.5, random, saturate(footprint * f32(impostor.square) / (2.0 * impostor.radius)));
+}
+
+// The random draw that sets how far a normal strays from its texel's axis, from `random` in 0..1.
+// A pixel smaller than an atlas texel sees one spot of a texel whose spread stands for detail
+// finer than the atlas holds: a normal drawn across the whole spread per pixel is salt-and-pepper
+// shading (dark pixels where it faces away from the sun) that one frame never resolves. The
+// spread narrows in proportion to the pixel's size in texels (a pixel a fifth of a texel draws
+// within a fifth of it); from one texel a pixel it is the whole spread.
+fn impostor_settled_spread(random: f32, footprint: f32) -> f32 {
+    if !IMPOSTOR_SETTLE_MAGNIFIED {
+        return random;
+    }
+    return random * saturate(footprint * f32(impostor.square) / (2.0 * impostor.radius));
+}
 
 // The level, with its fraction, whose texels are as large as `footprint` (a
 // pixel's size in mesh units at the mesh), biased by the setting and kept

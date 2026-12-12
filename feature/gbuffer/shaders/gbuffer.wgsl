@@ -10,6 +10,7 @@ enable wgpu_binding_array;
 //!use texture_feedback
 //!use frame_surface
 //!use mesh_draw_rows
+//!use mesh_impostor_mean
 //!use mesh_representation
 //!use mesh_representation_debug
 //!use mesh_skinning
@@ -76,6 +77,11 @@ override MESH_SWITCH_PIXELS: f32 = 0.0;
 // pixel by pixel (`mesh_dissolve_level`). 0: no instance dissolves, and the
 // program is the one without the test.
 override MESH_DISSOLVE_BAND: f32 = 0.0;
+// 1: a cut-out is tested against a threshold hashed from the surface's texture coordinates, scaled
+// to their derivative (`helio_mesh_api::RASTER_FLAG_HASHED_ALPHA` of the draw's segment), instead of
+// the material's fixed one: a leaf keeps its coverage when minified, the temporal pass settles the
+// noise. 0: the material's threshold.
+override MESH_HASHED_ALPHA: f32 = 0.0;
 
 @group(0) @binding(0) var<storage, read> cameras: array<Camera, 2>;
 @group(0) @binding(1) var<uniform>          globals:                Globals;
@@ -151,6 +157,8 @@ struct VertexOutput {
     @location(10) content_position: vec3<f32>,
     // UV1 as the mesh stores it (a material texture may use the second set).
     @location(11) tex_coords1:       vec2<f32>,
+    // The plant's tint seed (`INSTANCE_FLAG_TINT_SEED`: `impostor_tree_tint`), 0: none.
+    @location(12) @interpolate(flat) tint: u32,
 }
 
 fn decode_snorm8x4(packed: u32) -> vec3<f32> {
@@ -229,7 +237,10 @@ fn mesh_vertex(
     let map_rot    = mat3x3<f32>(map[0].xyz, map[1].xyz, map[2].xyz);
     let space_rot  = map_rot * mat3x3<f32>(space[0].xyz, space[1].xyz, space[2].xyz);
 
-    let content_pos = space * (inst.transform * vec4<f32>(local_position, 1.0));
+    var content_pos = space * (inst.transform * vec4<f32>(local_position, 1.0));
+    // A placed plant follows the ground it stands on (`INSTANCE_FLAG_GROUND_CONFORM`; 0 for any other row).
+    let ground_lift = mesh_ground_conform(inst, content_pos.xyz);
+    content_pos.y += ground_lift;
     let world_pos  = map * content_pos;
 
     // Normals transform by the inverse-transpose (stored in normal_mat), then
@@ -254,7 +265,8 @@ fn mesh_vertex(
     // space's own previous-frame transform so a moving sublevel/portal still
     // produces correct motion vectors instead of a false one-frame pop.
     let prev_local_position = skinned.previous;
-    let prev_world  = prev_map * (space_prev * (inst.prev_model * vec4<f32>(prev_local_position, 1.0)));
+    let prev_model  = instance_prev_model(inst);
+    let prev_world  = prev_map * (space_prev * (prev_model * vec4<f32>(prev_local_position, 1.0) + vec4<f32>(0.0, ground_lift, 0.0, 0.0)));
     let prev_clip   = cameras[0].prev_view_proj * prev_world;
 
     var out: VertexOutput;
@@ -269,11 +281,12 @@ fn mesh_vertex(
     out.tex_coords         = v.tex_coords;
     out.tex_coords1        = v.lightmap_uv;
     out.material_id        = inst.material_id;
+    out.tint               = select(0u, inst.mesh_id, (inst.flags & INSTANCE_FLAG_TINT_SEED) != 0u);
     out.prev_clip_position = prev_clip;
     out.chain              = 0u;
     out.content_position   = content_pos.xyz;
-    let moved = any(inst.prev_model[0] != inst.transform[0]) || any(inst.prev_model[1] != inst.transform[1])
-        || any(inst.prev_model[2] != inst.transform[2]) || any(inst.prev_model[3] != inst.transform[3])
+    let moved = any(prev_model[0] != inst.transform[0]) || any(prev_model[1] != inst.transform[1])
+        || any(prev_model[2] != inst.transform[2]) || any(prev_model[3] != inst.transform[3])
         || any(space_prev[0] != space[0]) || any(space_prev[1] != space[1])
         || any(space_prev[2] != space[2]) || any(space_prev[3] != space[3]);
     out.moving = select(0u, 1u, moved || (inst.flags & INSTANCE_FLAG_SKINNED) != 0u);
@@ -389,14 +402,45 @@ fn fs_occurrence_feedback(vertex: VertexOutput, @builtin(front_facing) front: bo
 // accepts, which can only over-ask (a hole in a card over a visible surface).
 var<private> mesh_keeps_cut_out: bool = false;
 
+fn mesh_hash2(v: vec2<f32>) -> f32 {
+    return fract(1.0e4 * sin(17.0 * v.x + 0.1 * v.y) * (0.1 + abs(sin(13.0 * v.y + v.x))));
+}
+
+// The threshold a cut-out's alpha must reach: the material's `fixed`, or (MESH_HASHED_ALPHA) a hash of
+// the texture coordinates at the scale of their derivative, blended between the two nearest scales
+// so it does not step (hashed alpha testing, Wyman and McGuire 2017; the web forest's `mesh.wgsl`
+// uses the same). Must be called in uniform control flow (it takes derivatives).
+fn mesh_alpha_threshold(uv: vec2<f32>, fixed: f32) -> f32 {
+    if MESH_HASHED_ALPHA < 0.5 {
+        return fixed;
+    }
+    let max_deriv = max(length(dpdx(uv)), length(dpdy(uv)));
+    let pix_scale = 1.0 / max(max_deriv, 1.0e-6);
+    let scales = vec2<f32>(exp2(floor(log2(pix_scale))), exp2(ceil(log2(pix_scale))));
+    let alpha = vec2<f32>(mesh_hash2(floor(scales.x * uv)), mesh_hash2(floor(scales.y * uv)));
+    let lerp_factor = fract(log2(pix_scale));
+    let x = (1.0 - lerp_factor) * alpha.x + lerp_factor * alpha.y;
+    let a = min(lerp_factor, 1.0 - lerp_factor);
+    let cases = vec3<f32>(x * x / (2.0 * a * (1.0 - a)), (x - 0.5 * a) / (1.0 - a), 1.0 - (1.0 - x) * (1.0 - x) / (2.0 * a * (1.0 - a)));
+    var threshold = cases.z;
+    if x < 1.0 - a {
+        threshold = cases.y;
+    }
+    if x < a {
+        threshold = cases.x;
+    }
+    return clamp(threshold, 1.0e-6, 1.0);
+}
+
 // A fragment's cut-out test, which every program makes before any other
 // texture read: the empty pixels of a card are not the surface.
 fn mesh_cut_out(material: GpuMaterial, material_tex: MaterialTextureData, uv: vec2<f32>) {
+    let threshold = mesh_alpha_threshold(uv, material_tex.params.z);
     // Reject empty card pixels before normal/ORM/extension texture reads,
     // including debug views. Graph materials retain their post-evaluation test.
     if (material.flags & MATERIAL_FLAG_ALPHA_TEST) != 0u && (material.flags & MATERIAL_FLAG_HAS_CUSTOM_SHADER) == 0u && material.material_class == MATERIAL_CLASS_DEFAULT {
         let alpha = material.base_color.a * sample_texture(material_tex.base_color, uv, vec4<f32>(1.0)).a;
-        if alpha < material_tex.params.z && !mesh_keeps_cut_out { discard; }
+        if alpha < threshold && !mesh_keeps_cut_out { discard; }
     }
 }
 
@@ -425,7 +469,7 @@ fn mesh_surface(input: VertexOutput, material: GpuMaterial, material_tex: Materi
 
     // Alpha test
     if surface.alpha <= 0.001 && !mesh_keeps_cut_out { discard; }
-    if surface.alpha < material_tex.params.z && !mesh_keeps_cut_out { discard; }
+    if surface.alpha < mesh_alpha_threshold(input.tex_coords, material_tex.params.z) && !mesh_keeps_cut_out { discard; }
 
     surface.normal = content_to_drawn * surface.normal;
     return surface;
@@ -497,6 +541,22 @@ fn mesh_fragment(vertex: VertexOutput, front: bool, content_to_drawn: mat3x3<f32
         );
     }
 
-    let surface = mesh_surface(input, material, material_tex, content_to_drawn, eye);
+    let surface = mesh_tinted(mesh_surface(input, material, material_tex, content_to_drawn, eye), input.tint);
     return gbuffer_output(surface, input.lightmap_uv, compute_velocity(input));
+}
+
+// A seeded plant's surface in its own shade (`impostor_tree_tint`, as its impostor and far point shade it): its
+// colour, and the light its leaves let through with it.
+fn mesh_tinted(s: SurfaceData, seed: u32) -> SurfaceData {
+    if seed == 0u {
+        return s;
+    }
+    var out = s;
+    let tinted = impostor_tree_tint(seed, s.albedo.rgb);
+    out.albedo = vec4<f32>(tinted, s.albedo.a);
+    if (s.flags & SURFACE_FLAG_TWO_SIDED) != 0u {
+        let by = tinted / max(s.albedo.rgb, vec3<f32>(1e-4));
+        out.subsurface_color = surface_transmission_bound(tinted, s.subsurface_color * by);
+    }
+    return out;
 }

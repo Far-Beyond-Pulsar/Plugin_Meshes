@@ -137,6 +137,13 @@ fn encode_cluster(dag: &Dag, ci: usize, attrs: &[u8], stride: usize, lat: &Latti
     while idx.len() % 4 != 0 {
         idx.push(0);
     }
+    // An asset cooked from parts: each vertex's part after the indices (`GpuCluster::FLAG_PARTS`).
+    if !dag.vertex_part.is_empty() {
+        idx.extend(verts.iter().map(|&v| dag.vertex_part[v as usize]));
+        while idx.len() % 4 != 0 {
+            idx.push(0);
+        }
+    }
 
     let q: Vec<[u32; 3]> = verts
         .iter()
@@ -462,9 +469,13 @@ pub fn write_vgeo(
             if c.consumer != NONE && dag.groups[c.consumer as usize].is_root {
                 flags |= GpuCluster::FLAG_ROOT;
             }
-            if c.level == 0 {
+            if c.leaf {
                 flags |= GpuCluster::FLAG_LEAF;
             }
+            if !dag.vertex_part.is_empty() {
+                flags |= GpuCluster::FLAG_PARTS;
+            }
+            flags |= c.part << GpuCluster::PART_SHIFT;
             let rec = GpuCluster {
                 sphere: c.sphere,
                 parent_sphere: c.parent_sphere,

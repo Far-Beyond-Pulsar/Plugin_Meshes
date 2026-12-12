@@ -17,9 +17,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use helio_core::graph::{ResourceBuilder, ResourceFormat, ResourceSize};
 use helio_core::{PassContext, PrepareContext, RenderPass, ResourceKey, Result as HelioResult};
 use helio_pass_vg_cull::{
-    hw_masked_draw_args_offset, state, sw_dispatch_args_offset, sw_masked_dispatch_args_offset,
-    VgCullFrameData, VgCullInputs, ARGS_BYTE_OFFSET, ARGS_PHASE_BYTES, BIN_COUNT, BIN_SW,
-    BIN_SW_MASKED,
+    hw_masked_draw_args_offset, range_offset, state, sw_dispatch_args_offset,
+    sw_masked_dispatch_args_offset, VgCullFrameData, VgCullInputs, ARGS_BYTE_OFFSET,
+    ARGS_PHASE_BYTES, BIN_COUNT, BIN_HW_MASKED, BIN_SW, BIN_SW_MASKED,
 };
 use helio_vg_format::VgRun;
 use wgpu::util::DeviceExt;
@@ -86,6 +86,21 @@ impl VgRasterShared {
             tier3: true,
             debug_view: false,
         })))
+    }
+
+    /// The run's owner draws classic while the masked pipelines compile.
+    pub fn set_classic_while_compiling(&self, on: bool) {
+        lock(&self.0).raster.classic_while_compiling = on;
+    }
+
+    /// Starts the masked pipelines' compile ([`VgRaster::start_masked_compile`]).
+    pub fn start_pipelines(&self) {
+        lock(&self.0).raster.start_masked_compile();
+    }
+
+    /// Whether the masked pipelines landed ([`VgRaster::masked_probe`]).
+    pub fn masked_probe(&self) -> impl Fn() -> bool + Send + Sync + 'static {
+        lock(&self.0).raster.masked_probe()
     }
 
     /// Whether Tier 3 (the consumer of the dense classification) is on. While it is
@@ -249,10 +264,26 @@ fn record_phase(
             materials: &materials.buffer,
             material_textures,
             hw_indirect_offset: hw_masked_draw_args_offset(phase),
+            hw_ranges_offset: range_offset(phase, BIN_HW_MASKED),
             sw_meta_offset_words: state::RANGES + phase * BIN_COUNT * 2 + BIN_SW_MASKED * 2,
             sw_dispatch_offset: sw_masked_dispatch_args_offset(phase),
         }),
-        _ => None,
+        (materials, textures) => {
+            // The cull bins two-sided and alpha-tested clusters as masked whenever the scene has a
+            // material table; drawn with no masked inputs, those clusters would vanish unreported.
+            static WARNED: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+            let mut warned = WARNED.lock().unwrap_or_else(|p| p.into_inner());
+            if !warned.contains(&run.names.raster_early) {
+                warned.push(run.names.raster_early);
+                log::warn!(
+                    "{}: no masked raster inputs (materials {}, material textures {}): masked clusters draw nothing",
+                    run.names.raster_early,
+                    materials.is_some(),
+                    textures.is_some()
+                );
+            }
+            None
+        }
     };
     // A run drawn through portal chains: the chains it clips to, as the
     // portals published them this frame.
@@ -274,8 +305,11 @@ fn record_phase(
         visible: cull.visible_clusters,
         vg_instances: inputs.instances,
         objects: inputs.objects,
+        composed: inputs.composed_objects.zip(inputs.composed_parts),
         hw_indirect: cull.state,
         hw_indirect_offset: hw_offset,
+        hw_ranges: cull.state,
+        hw_ranges_offset: range_offset(phase, 0),
         sw_meta: cull.state,
         sw_meta_offset_words: state::RANGES + phase * BIN_COUNT * 2 + BIN_SW * 2,
         sw_dispatch: cull.state,
@@ -292,6 +326,9 @@ fn record_phase(
         &raster_inputs,
         phase,
     );
+    if phase == 1 && crate::probe::enabled(run.names.raster_early) {
+        crate::probe::record(ctx.device, &mut rec, run.names.raster_early, cull.state, cull.visible_clusters, inputs.instances, inputs.composed_objects.zip(inputs.composed_parts), inputs.stream.asset_quant, cull.bin_capacity);
+    }
     if phase == 1 {
         raster.encode_classify(
             ctx.device,
@@ -336,8 +373,18 @@ impl VgRasterEarlyPass {
 
 impl RenderPass for VgRasterEarlyPass {
     /// A gated run's pass is a member only while its gate is open.
+    /// A gated run's pass is a member only while its gate is open. The first
+    /// time it opens, a run whose owner draws classic meanwhile starts its
+    /// masked compile, so it is ready before the owner hands plants over.
     fn is_member(&mut self, _scene: &mut helio_core::SceneContent<'_>) -> bool {
-        self.gate.as_ref().is_none_or(|gate| gate.is_open())
+        let member = self.gate.as_ref().is_none_or(|gate| gate.is_open());
+        if member && self.gate.is_some() {
+            let shared = lock(&self.shared.0);
+            if shared.raster.classic_while_compiling {
+                shared.raster.start_masked_compile();
+            }
+        }
+        member
     }
 
     fn name(&self) -> &'static str {

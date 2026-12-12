@@ -81,6 +81,21 @@ pub const INSTANCE_FLAG_IMPOSTOR_READY: u32 = 1 << 7;
 /// baked and resident; nothing else reads it.
 pub const INSTANCE_FLAG_IMPOSTOR: u32 = 1 << 16;
 
+/// The row's `mesh_id` is a tint seed (a stored plant has no mesh-instance entity; `mesh_id` is read otherwise
+/// only with [`INSTANCE_FLAG_SKINNED`]): every drawer of the plant, its impostor and its classic geometry alike,
+/// shades its leaves in its own shade of green (`impostor_tree_tint`), so a plant keeps its colour across the
+/// switch. Set by the stored foliage's expansion and near drawer for a plant whose record carries a seed (its
+/// variant, 0 = none).
+pub const INSTANCE_FLAG_TINT_SEED: u32 = 1 << 17;
+
+/// The row's `prev_model` holds the ground under the plant instead of a previous transform (a placed plant never
+/// moves by itself, so its previous transform is its transform): the first nine floats are the ground's height over
+/// a 3 x 3 grid across the row's bounding radius about its root, in frame metres, each relative to the grid's centre;
+/// the vertex stage lifts each vertex by them, fading out over the plant's first metre of height
+/// (`mesh_ground_conform` of `//!use mesh_draw_rows`), so a flat patch follows the ground it stands on. Set by the
+/// stored foliage near drawer (`foliage.near_ground_conform`).
+pub const INSTANCE_FLAG_GROUND_CONFORM: u32 = 1 << 18;
+
 /// Bit offset of the coordinate-space id within [`GpuInstanceData::flags`].
 ///
 /// # Coordinate spaces

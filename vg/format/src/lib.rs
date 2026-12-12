@@ -304,7 +304,36 @@ pub fn decode_bindings_wgsl(group: u32, pool_binding: u32, quant_binding: u32) -
     )
 }
 
+/// The object-row accessor of a pass whose objects are typed rows: `fn
+/// {name}(inst: VgInstance, section: u32) -> {row}` reads row `object_row +
+/// section` of `{objects}` (the scene join's `static_objects`, or a registry
+/// run's objects), or of `{composed}` (`vg_composed_objects`) when the
+/// instance is composed (`vg_inst_composed`); `fn {name}_exists(inst, section)
+/// -> bool` is the bounds test of the same table. The pass declares both
+/// tables with element type `{row}` before this text. One definition of the
+/// choice for every pass ([`INST_COMPOSED`]).
+pub fn object_row_wgsl(name: &str, row: &str, objects: &str, composed: &str) -> String {
+    format!(
+        "fn {name}(inst: VgInstance, section: u32) -> {row} {{\n    if vg_inst_composed(inst) {{ return {composed}[inst.object_row + section]; }}\n    return {objects}[inst.object_row + section];\n}}\nfn {name}_exists(inst: VgInstance, section: u32) -> bool {{\n    if vg_inst_composed(inst) {{ return inst.object_row + section < arrayLength(&{composed}); }}\n    return inst.object_row + section < arrayLength(&{objects});\n}}\n"
+    )
+}
+
+/// The object-row accessor of a pass that reads the rows as `u32` words
+/// (`words_per_row` a row): `fn {name}(inst: VgInstance, section: u32) -> u32`
+/// is the row's first word, tagged with bit 31 when the row is in `{composed}`
+/// (so a table needs fewer than 2^31 words); `fn {name}_read(word: u32) -> u32`
+/// reads a tagged word (a row's first word plus an offset) from its table.
+/// Same choice as [`object_row_wgsl`].
+pub fn object_words_wgsl(name: &str, words_per_row: u32, objects: &str, composed: &str) -> String {
+    format!(
+        "fn {name}(inst: VgInstance, section: u32) -> u32 {{\n    let word = (inst.object_row + section) * {words_per_row}u;\n    return select(word, word | 0x80000000u, vg_inst_composed(inst));\n}}\nfn {name}_read(word: u32) -> u32 {{\n    if (word & 0x80000000u) != 0u {{ return {composed}[word & 0x7fffffffu]; }}\n    return {objects}[word];\n}}\n"
+    )
+}
+
+pub mod composed;
 pub mod debug_view;
+pub mod parts;
+pub mod report;
 pub mod run;
 pub use run::{VgInstanceSource, VgRun, VgRunGate, VgRunNames, VgRunTree, NO_REMAP};
 pub mod testing;
@@ -359,6 +388,27 @@ pub struct GpuCluster {
 impl GpuCluster {
     pub const FLAG_ROOT: u32 = 1;
     pub const FLAG_LEAF: u32 = 2;
+    /// The cluster holds several parts (`helio_vg_build::build_part_chains`):
+    /// after its triangle indices (padded to 4 bytes) one byte a vertex names
+    /// the vertex's part, as an offset from the cluster's first part row
+    /// (`flags >> PART_SHIFT`). Set only in an asset cooked from parts; an
+    /// ordinary cluster never has it, and its passes never read the bytes
+    /// (WGSL `VG_CLUSTER_FLAG_PARTS`, `vgd_vertex_part`).
+    pub const FLAG_PARTS: u32 = 4;
+    /// `flags >> PART_SHIFT`: in an asset cooked from parts with their own
+    /// level chains (`helio_vg_build::build_part_chains`), the first part row
+    /// of the cluster's parts; a vertex's own row is that plus its part byte
+    /// ([`Self::FLAG_PARTS`]). Zero in an asset cooked from one mesh. Read only
+    /// for instances with [`INST_COMPOSED`] (WGSL `vg_cluster_part`).
+    pub const PART_SHIFT: u32 = 8;
+    /// The most parts one cluster may hold (one byte a vertex).
+    pub const MAX_CLUSTER_PARTS: u32 = 256;
+    /// The most parts one asset may hold.
+    pub const MAX_PARTS: u32 = 1 << (32 - Self::PART_SHIFT);
+
+    pub fn part_index(&self) -> u32 {
+        self.flags >> Self::PART_SHIFT
+    }
 
     pub fn pack_counts(tris: u32, verts: u32, material: u32) -> u32 {
         debug_assert!(tris <= CLUSTER_MAX_TRIS && verts <= CLUSTER_MAX_VERTS && material <= 0xffff);
@@ -570,6 +620,14 @@ pub const INST_LOD_SUPPRESS: u32 = 8;
 pub const INST_CONE_CULL: u32 = 16;
 /// A baked impostor of the mesh is ready (`VG_INST_IMPOSTOR`).
 pub const INST_IMPOSTOR: u32 = 32;
+/// A composed instance (`VG_INST_COMPOSED`): `object_row` indexes the composed
+/// objects table (`vg_composed_objects`, the `StaticObjectRow` layout) instead
+/// of the scene join's `static_objects`, and its clusters carry their part
+/// index ([`GpuCluster::PART_SHIFT`]) for the composed part rows. Every read of
+/// an instance's object row goes through the accessors of [`object_row_wgsl`]
+/// and [`object_words_wgsl`]; with the flag clear they read exactly what a
+/// direct `objects[object_row]` read does.
+pub const INST_COMPOSED: u32 = 64;
 pub const INST_TIER_SHIFT: u32 = 8;
 /// The instance's material sections (`static_objects` rows from `object_row`,
 /// one per section), in `flags >> INST_SECTION_SHIFT & INST_SECTION_MASK`:

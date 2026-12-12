@@ -146,6 +146,8 @@ struct Scratch {
     cull: Vec<(usize, u32, u64)>,
     /// The faces drawing proxies and their tiles (origin, size).
     proxies: Vec<(helio_mesh_api::ShadowProxyFace, [u32; 3])>,
+    /// The faces the caster sources list this frame.
+    source_jobs: Vec<helio_mesh_api::ShadowSourceJob>,
 }
 
 // ── Pass struct ───────────────────────────────────────────────────────────────
@@ -277,9 +279,12 @@ pub struct ShadowPass {
     caster_cull: Option<caster_cull::CasterCull>,
     /// The graph's offer of caster proxies.
     proxies: helio_mesh_api::ShadowProxies,
-    /// What the cached faces chose proxies by: their state, and the view's
-    /// projection scale, kind and height.
-    proxy_key: Option<(helio_mesh_api::ShadowProxyState, [u32; 3])>,
+    /// What the cached faces chose proxies by: their state, the view's
+    /// projection scale, kind and height, and the caster sources' revisions.
+    proxy_key: Option<(helio_mesh_api::ShadowProxyState, [u32; 3], u64)>,
+    /// Whether proxies cast this frame (the proxy drawer's switch is on): the condition of the
+    /// caster sources, which have no geometry to cast instead.
+    sources_cast: bool,
 }
 
 impl ShadowPass {
@@ -786,6 +791,7 @@ impl ShadowPass {
             bg_spread: None,
             proxies: Default::default(),
             proxy_key: None,
+            sources_cast: false,
         }
     }
 
@@ -1044,16 +1050,23 @@ impl RenderPass for ShadowPass {
             .get(helio_mesh_api::CLASSIC_SUPPRESSED.key());
         if let Some(cull) = self.caster_cull.as_mut() {
             let state = cull.proxies(proxy_drawer.as_deref().filter(|_| representation.is_some()));
+            self.sources_cast = state.switch_pixels > 0.0;
             let camera = &ctx.camera_data.proj;
             let view = if state.switch_pixels > 0.0 {
                 [camera[5].to_bits(), camera[15].to_bits(), ctx.height]
             } else {
                 [0; 3]
             };
+            // A source's casters are in the cached faces too: a revision of theirs redraws them.
+            let sources_revision = self
+                .proxies
+                .sources()
+                .iter()
+                .fold(0u64, |all, source| all.rotate_left(7) ^ source.revision());
             if self
                 .proxy_key
-                .replace((state, view))
-                .is_some_and(|held| held != (state, view))
+                .replace((state, view, sources_revision))
+                .is_some_and(|held| held != (state, view, sources_revision))
             {
                 self.face_static_gen.fill(u64::MAX);
                 // A redraw in progress chose by the old state: it starts over.
@@ -1332,6 +1345,59 @@ impl RenderPass for ShadowPass {
                 service == Service::InPlace
                     && (rebuilding || self.pending_bits[face] & static_bit != 0)
             });
+        // ── Casters no object batch holds (stored foliage): each source lists them a face at a
+        // time, for the faces whose static layer is drawn this frame, and the proxy drawer draws
+        // them (a source has no geometry: it casts through its impostor, or not at all). ───────
+        let sources = if self.sources_cast && proxy_drawer.is_some() {
+            self.proxies.sources()
+        } else {
+            Vec::new()
+        };
+        let mut source_jobs = std::mem::take(&mut self.scratch.source_jobs);
+        source_jobs.clear();
+        if !sources.is_empty() {
+            let room = |jobs: &Vec<helio_mesh_api::ShadowSourceJob>| jobs.len() < helio_mesh_api::MAX_SOURCE_FACES;
+            for &(face, rebuilding, service) in &selected {
+                if static_work
+                    && service == Service::InPlace
+                    && residency.residents[face / 6].flags & 16 == 0
+                    && (rebuilding || self.pending_bits[face] & static_bit != 0)
+                    && room(&source_jobs)
+                {
+                    source_jobs.push(helio_mesh_api::ShadowSourceJob {
+                        face: face as u32,
+                        gate: if rebuilding { 0 } else { static_bit },
+                    });
+                }
+            }
+            // A spread redraw draws its faces' casters on its first slice.
+            if let Some(redraw) = redraw.filter(|redraw| redraw.next == 0) {
+                if room(&source_jobs) {
+                    source_jobs.push(helio_mesh_api::ShadowSourceJob {
+                        face: redraw.began.face as u32,
+                        gate: 0,
+                    });
+                }
+            }
+            if !source_jobs.is_empty() {
+                let write = |buffer: &wgpu::Buffer, offset: u64, data: &[u8]| ctx.write_buffer(buffer, offset, data);
+                let frame = helio_mesh_api::ShadowSourceFrame {
+                    device: ctx.device,
+                    shadow_matrices: desired,
+                    face_dirty: &self.face_dirty_buf,
+                    origin: [
+                        ctx.world_origin.x as f32,
+                        ctx.world_origin.y as f32,
+                        ctx.world_origin.z as f32,
+                        0.0,
+                    ],
+                    write: &write,
+                };
+                for source in &sources {
+                    source.prepare_faces(&frame, &source_jobs);
+                }
+            }
+        }
         // ── Each static face's casters: its own list where a region is free,
         // the rebuilds and the pending static faces first, then the largest
         // tiles. ────────────────────────────────────────────────────────────
@@ -1419,6 +1485,18 @@ impl RenderPass for ShadowPass {
                 }),
             );
             spread.cull.record(ctx.device, &mut cmds);
+            // The sources' casters of the face, listed on the first slice.
+            let source_lists: Vec<helio_mesh_api::ShadowSourceLists> = match source_jobs
+                .iter()
+                .position(|job| job.face as usize == face)
+                .filter(|_| next == 0)
+            {
+                Some(job) => sources
+                    .iter()
+                    .filter_map(|source| source.list_face(ctx.device, &mut cmds, job))
+                    .collect(),
+                None => Vec::new(),
+            };
             let back = spread.back(ctx.device, tile).clone();
             {
                 let mut pass = cmds.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1492,6 +1570,30 @@ impl RenderPass for ShadowPass {
                         &[(proxy, [tile.x, tile.y, tile.size])],
                         lists.slots,
                     );
+                }
+                if let Some(drawer) = &proxy_drawer {
+                    for lists in &source_lists {
+                        drawer.draw(
+                            ctx.device,
+                            &mut pass,
+                            &helio_mesh_api::ShadowProxyBuffers {
+                                shadow_matrices: desired,
+                                instances: &lists.instances,
+                                coordinate_spaces: coords.coordinate_spaces,
+                                face: &self.face_idx_buf,
+                                visible: &lists.visible,
+                                args: &lists.args,
+                            },
+                            &[(
+                                helio_mesh_api::ShadowProxyFace {
+                                    face_offset: offset,
+                                    args_offset: 0,
+                                },
+                                [tile.x, tile.y, tile.size],
+                            )],
+                            lists.slots,
+                        );
+                    }
                 }
             }
             if swap.is_some() {
@@ -1667,6 +1769,56 @@ impl RenderPass for ShadowPass {
                     }
                 }
             }
+            // The sources' casters, a face at a time (each face's lists are listed, then drawn in
+            // its own pass: the next face reuses the buffers).
+            if let (true, Some(drawer)) = (is_static, &proxy_drawer) {
+                for (job, face, rebuilding) in source_jobs.iter().enumerate().filter_map(|(job, planned)| {
+                    let &(_, rebuilding, service) = selected.iter().find(|(face, ..)| *face == planned.face as usize)?;
+                    (service == Service::InPlace).then_some((job, planned.face as usize, rebuilding))
+                }) {
+                    let tile = residency.residents[face / 6].tiles[face % 6];
+                    for source in &sources {
+                        let Some(lists) = source.list_face(ctx.device, &mut cmds, job) else {
+                            continue;
+                        };
+                        let mut pass = cmds.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("Shadow: source casters"),
+                            color_attachments: &[],
+                            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                                view: &self.static_face_views[0],
+                                depth_ops: Some(wgpu::Operations {
+                                    load: wgpu::LoadOp::Load,
+                                    store: wgpu::StoreOp::Store,
+                                }),
+                                stencil_ops: None,
+                            }),
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                            multiview_mask: None,
+                        });
+                        drawer.draw(
+                            ctx.device,
+                            &mut pass,
+                            &helio_mesh_api::ShadowProxyBuffers {
+                                shadow_matrices: desired,
+                                instances: &lists.instances,
+                                coordinate_spaces: coords.coordinate_spaces,
+                                face: &self.face_idx_buf,
+                                visible: &lists.visible,
+                                args: &lists.args,
+                            },
+                            &[(
+                                helio_mesh_api::ShadowProxyFace {
+                                    face_offset: face_idx_offset(face, rebuilding, true),
+                                    args_offset: 0,
+                                },
+                                [tile.x, tile.y, tile.size],
+                            )],
+                            lists.slots,
+                        );
+                    }
+                }
+            }
             ctx.end_gpu_scope(&mut cmds, scope);
         }
         // ── Glass transmittance (follows the static layer) ───────────────────
@@ -1822,6 +1974,7 @@ impl RenderPass for ShadowPass {
             self.face_last_update[face] = self.schedule_frame;
         }
         self.scratch.selected = selected;
+        self.scratch.source_jobs = source_jobs;
         self.last_work = (updates, texels);
         Ok(())
     }

@@ -283,6 +283,18 @@ pub fn debug_draw_source() -> String {
     )
 }
 
+/// The debug program's source with the fragment entry's depth declared conservative, as
+/// the drawer's own is (`conservative_draw_source`): the debug program draws the same image.
+pub fn conservative_debug_source() -> String {
+    debug_draw_source().replacen(
+        "@fragment
+fn fs_debug(",
+        "@fragment @early_depth_test(less_equal)
+fn fs_debug(",
+        1,
+    )
+}
+
 /// The marched overlay's accumulation: the drawer's program, then its entry.
 pub fn march_source() -> String {
     format!(
@@ -318,8 +330,9 @@ pub fn boxes_source() -> String {
 const COMMON_WGSL: &str = include_str!("../shaders/impostor_debug_common.wgsl");
 
 /// The snippets the view programs opt into.
-pub fn view_snippets() -> [helio_core::shader::ShaderSnippet; 11] {
+pub fn view_snippets() -> [helio_core::shader::ShaderSnippet; 12] {
     [
+        helio_mesh_api::IMPOSTOR_MEAN_SNIPPET,
         helio_mesh_api::DRAW_ROWS_SNIPPET,
         helio_mesh_api::REPRESENTATION_ROWS_SNIPPET,
         helio_mesh_api::REPRESENTATION_SNIPPET,
@@ -437,6 +450,8 @@ pub(crate) struct DrawDebug {
 pub struct DrawDebugKit {
     pub(crate) layout: wgpu::BindGroupLayout,
     pub(crate) pipeline: wgpu::RenderPipeline,
+    /// The same program with the far rectangle's vertex entry, for the far bands.
+    pub(crate) far_pipeline: wgpu::RenderPipeline,
     pub(crate) params: wgpu::Buffer,
 }
 
@@ -468,7 +483,14 @@ impl DrawDebugKit {
                 ),
             ],
         );
-        let module = module(device, "Impostor GBuffer Debug", &debug_draw_source());
+        let conservative = device
+            .features()
+            .contains(wgpu::Features::SHADER_EARLY_DEPTH_TEST);
+        let module = module(
+            device,
+            "Impostor GBuffer Debug",
+            &if conservative { conservative_debug_source() } else { debug_draw_source() },
+        );
         let layouts = pipeline_layout(
             device,
             "Impostor GBuffer Debug",
@@ -484,21 +506,22 @@ impl DrawDebugKit {
             f64::from(u8::from(view.clipped)),
         ));
         constants.extend(march.constants());
+        constants.push(("IMPOSTOR_CONSERVATIVE_DEPTH", f64::from(u8::from(conservative))));
         let targets = helio_frame_api::gbuffer::color_targets();
-        let pipeline = helio_core::shader::create_render_pipeline(
+        let make = |entry: &str, cull_mode: Option<wgpu::Face>| helio_core::shader::create_render_pipeline(
             device,
             wgpu::RenderPipelineDescriptor {
                 label: Some("Impostor GBuffer Debug"),
                 layout: Some(&layouts),
                 vertex: wgpu::VertexState {
                     module: &module,
-                    entry_point: Some("vs_debug"),
+                    entry_point: Some(entry),
                     compilation_options: Default::default(),
                     buffers: &[Some(helio_mesh_api::DRAW_SLOT_LAYOUT)],
                 },
                 primitive: wgpu::PrimitiveState {
                     front_face: view.front_face(),
-                    cull_mode: Some(wgpu::Face::Back),
+                    cull_mode,
                     ..Default::default()
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
@@ -522,9 +545,12 @@ impl DrawDebugKit {
                 cache: None,
             },
         );
+        let pipeline = make("vs_debug", Some(wgpu::Face::Back));
+        let far_pipeline = make("vs_debug_far", None);
         Self {
             layout,
             pipeline,
+            far_pipeline,
             params: uniform(
                 device,
                 "Impostor GBuffer Debug Params",

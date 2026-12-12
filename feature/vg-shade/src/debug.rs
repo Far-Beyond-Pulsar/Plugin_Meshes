@@ -86,7 +86,7 @@ pub fn debug_source() -> String {
             "const VGDBG_ST_PHASE0: u32 = {}u;",
             helio_pass_vg_cull::state::PHASE0_COUNTS
         ),
-        crate::COMMON_WGSL,
+        crate::common_wgsl(),
         crate::shared_decode(),
         DEBUG_WGSL,
     )
@@ -95,7 +95,8 @@ pub fn debug_source() -> String {
 impl DebugPipeline {
     fn new(device: &wgpu::Device) -> Self {
         let mut entries = vec![storage_entry(0, true), uniform_entry(1)];
-        entries.extend((2..=18).map(|b| storage_entry(b, true)));
+        // 19, 20: composed rows and part table.
+        entries.extend((2..=20).map(|b| storage_entry(b, true)));
         let bgl0 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("VgShade debug 0"),
             entries: &entries,
@@ -254,6 +255,14 @@ impl VgShade {
                 wgpu::BindGroupEntry {
                     binding: 18,
                     resource: buf(debug.resolved_mask.unwrap_or(&self.dummy_keys)),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 19,
+                    resource: buf(self.composed_words(inputs)),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 20,
+                    resource: buf(self.composed_parts(inputs)),
                 },
             ],
         });

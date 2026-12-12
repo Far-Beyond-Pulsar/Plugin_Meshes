@@ -1,11 +1,34 @@
 //! Virtual geometry as a feature: the node that adds the chain at the end of
 //! the classic geometry.
 
-use helio_feature_api::{pass_node, Feature, FeatureRegistrar};
+use helio_feature_api::{pass_node, BuildEnv, Feature, FeatureRegistrar};
 use helio_frame_api::{FrameNode, Phase};
 use helio_vg_stream::VgSettings;
 
-use crate::{add_portal_virtual_geometry_passes, add_virtual_geometry_passes};
+use crate::{
+    add_foliage_virtual_geometry_passes, add_portal_virtual_geometry_passes, add_virtual_geometry_passes,
+};
+use helio_pass_vg_shade::VgShadeSources;
+
+/// What every run of one graph build shades with ([`VgShadeSources`]), made
+/// by whichever run is built first: one set of material kernels, so each
+/// program compiles once for the three runs.
+struct SharedShadeSources(Option<VgShadeSources>);
+
+fn shade_sources(env: &mut BuildEnv<'_>) -> VgShadeSources {
+    let templates = env
+        .setting::<helio_mats::MaterialTemplates>()
+        .map(|templates| templates.opaque.clone());
+    let owned = env.setting::<helio_mesh_api::OwnedGeometryLink>().cloned();
+    let (device, queue) = (env.device.clone(), env.queue.clone());
+    env.shared(|| SharedShadeSources(None))
+        .0
+        .get_or_insert_with(|| VgShadeSources::new(&device, &queue, templates, owned))
+        .clone()
+}
+
+/// The foliage run draws after the portals' (`OCCLUDED_OCCURRENCE_ORDER`).
+const FOLIAGE_RUN_ORDER: i32 = helio_portal_api::OCCLUDED_OCCURRENCE_ORDER + 5;
 
 /// Virtual geometry ([`crate`]). Its runtime is the [`VgSettings`] setting.
 pub struct VgFeature;
@@ -39,6 +62,7 @@ impl Feature for VgFeature {
                         .setting::<VgSettings>()
                         .cloned()
                         .unwrap_or_default();
+                    let shade = shade_sources(build.env);
                     add_virtual_geometry_passes(
                         build.graph,
                         build.env.device,
@@ -49,6 +73,7 @@ impl Feature for VgFeature {
                             .setting::<helio_mesh_api::ImpostorSwitch>()
                             .copied()
                             .unwrap_or_default(),
+                        &shade,
                     );
                     Ok(())
                 },
@@ -71,16 +96,60 @@ impl Feature for VgFeature {
                         .setting::<VgSettings>()
                         .cloned()
                         .unwrap_or_default();
+                    let shade = shade_sources(build.env);
                     add_portal_virtual_geometry_passes(
                         build.graph,
                         build.env.device,
                         &settings,
                         helio_frame_api::view::view_of(build.env),
+                        &shade,
                     );
                     Ok(())
                 },
             )
             .drawer(Phase::GBuffer, helio_portal_api::OCCLUDED_OCCURRENCE_ORDER),
+        );
+        // The same geometry for owners that publish instances of their own
+        // (stored foliage): a third run over what they list, culled against the
+        // depth the direct run, the portals and the classic foliage left. Built
+        // only for an owner's offered gate, so it is free without one.
+        registrar.node(
+            pass_node(
+                "virtual_geometry_foliage",
+                "Geometry: Virtual Geometry For Stored Plants",
+                "Passes: Geometry",
+                "Virtual geometry over the instances an owner without a level object per instance publishes (stored foliage), culled against the frame's depth after the direct run and the portals. Members only while the owner publishes instances.",
+                |build| {
+                    let Some(gate) = build
+                        .env
+                        .shared_existing::<helio_mesh_api::VgRunOffers>()
+                        .and_then(|offers| offers.gates().into_iter().next())
+                    else {
+                        return Ok(());
+                    };
+                    let settings = build
+                        .env
+                        .setting::<VgSettings>()
+                        .cloned()
+                        .unwrap_or_default();
+                    let shade = shade_sources(build.env);
+                    add_foliage_virtual_geometry_passes(
+                        build.graph,
+                        build.env.device,
+                        &settings,
+                        helio_frame_api::view::view_of(build.env),
+                        build
+                            .env
+                            .setting::<helio_mesh_api::ImpostorSwitch>()
+                            .copied()
+                            .unwrap_or_default(),
+                        gate,
+                        &shade,
+                    );
+                    Ok(())
+                },
+            )
+            .drawer(Phase::GBuffer, FOLIAGE_RUN_ORDER),
         );
     }
 }

@@ -17,13 +17,15 @@ dll = ["editor", "plugin_editor_api/editor", "plugin_editor_api/shared-dylibs"]
 # Preparing meshes (impostor atlases): the editor and packaging. A game is
 # built without it.
 prepare = ["meshes_component/prepare", "dep:asset_preparation"]
-editor = ["prepare", "dep:meshes_editor", "dep:ui_level_editor", "dep:ui_common", "dep:ui", "dep:pulsar_scene_model", "meshes_component/editor", "plugin_editor_api/editor"]
+editor = ["prepare", "dep:meshes_editor", "dep:clade_editor", "dep:pulsar_mcp", "dep:engine_state", "dep:helio-clade-format", "dep:serde_json", "dep:plugin_manager", "dep:ui_level_editor", "dep:ui_common", "dep:ui", "dep:pulsar_scene_model", "meshes_component/editor", "plugin_editor_api/editor"]
 
 [dependencies]
 # The meshes' api, re-exported for hosts and tests (`helio_mesh_api`).
 helio-mesh-api = { workspace = true }
 # The ray-traced scene's settings group (`helio_pass_mesh_rays::RAY_TRACING`).
 helio-pass-mesh-rays = { workspace = true }
+# The renderer config the meshes' features are configured into (`runtime::configure_renderer`).
+helio = { workspace = true }
 # The impostors' settings group (`helio_pass_impostor::IMPOSTORS`).
 helio-pass-impostor = { workspace = true }
 # The transparent surfaces' settings group (`helio_pass_transparent::TRANSPARENCY`).
@@ -33,6 +35,14 @@ pulsar_plugins = { workspace = true }
 # The plugin's crates.
 meshes_component = { workspace = true }
 meshes_editor = { workspace = true, optional = true }
+# The Clade editor (`.plantsrc` and `.clade`), registered as an editor provider.
+clade_editor = { workspace = true, optional = true }
+plugin_manager = { workspace = true, optional = true }
+# The MCP tools `clade_report` and `clade_why` (`src/clade_tools.rs`): the registration, the open project, the thinning rule and the JSON they answer in.
+pulsar_mcp = { workspace = true, optional = true }
+engine_state = { workspace = true, optional = true }
+helio-clade-format = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
 # The engine seams the plugin registers into.
 asset_preparation = { workspace = true, optional = true }
 engine_backend = { path = "../../../crates/core/engine_backend", default-features = false, features = ["render"] }

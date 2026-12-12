@@ -101,10 +101,13 @@ fn entry_points_exist() {
 #[test]
 fn abi_struct_sizes_match() {
     use helio_pass_vg_raster::abi::*;
+    // Composed as the pipelines compose it: the scene bindings call into decode.
     let src = format!(
-        "{}\n{}\n@compute @workgroup_size(1) fn main() {{}}",
+        "{}\n{}\n{}\n{}\n@compute @workgroup_size(1) fn main() {{}}",
         shaders::FORMAT,
-        shaders::BINDINGS
+        shaders::scene_bindings(),
+        shaders::decode_bindings(),
+        shaders::DECODE
     );
     let module = validate("abi", &src, Capabilities::all()).unwrap();
     let mut layouter = naga::proc::Layouter::default();

@@ -43,6 +43,21 @@ fn impostor_corner(inst: GpuInstanceData, vertex: u32) -> vec3<f32> {
     return mix(impostor.bounds_min - pad, impostor.bounds_max + pad, at_corner);
 }
 
+// Two draws in 0..1 for a pixel that, over the frames, cover 0..1 evenly instead of by chance: the
+// pixel's interleaved-gradient value (neighbouring pixels differ like blue noise, not like white),
+// moved on every frame by the golden ratio's steps (the R2 sequence's two generators), so that a
+// pixel's draws after a few frames are spread over the range and the temporal resolve's average
+// reaches the expectation sooner than random draws do. `key` (the instance) offsets the pattern so two
+// boxes over one pixel do not draw alike. Same cost as a hash.
+fn impostor_stratified(pixel: vec2<u32>, frame: u32, key: u32) -> vec2<f32> {
+    let p = vec2<f32>(pixel);
+    let shift = fract(f32(key & 0xffffu) * 0.7548776662);
+    let a = fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))));
+    let b = fract(52.9829189 * fract(dot(p.yx + vec2<f32>(37.0, 17.0), vec2<f32>(0.06711056, 0.00583715))));
+    let n = f32(frame & 0xffffu);
+    return vec2<f32>(fract(a + shift + n * 0.7548776662), fract(b + shift + n * 0.5698402909));
+}
+
 // Four uniform draws in 0..1 from a seed.
 fn impostor_random(v: vec4<u32>) -> vec4<f32> {
     var x = v * 1664525u + vec4<u32>(1013904223u);
