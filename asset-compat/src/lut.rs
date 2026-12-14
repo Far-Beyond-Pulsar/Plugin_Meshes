@@ -1,4 +1,4 @@
-//! `.cube` LUT file parser (Adobe, DaVinci Resolve, Unreal Engine format).
+//! `.cube` LUT file parser (Adobe, DaVinci Resolve and game-engine formats).
 //!
 //! Supports 1D and 3D LUTs per the Cube LUT specification v1 and v2.
 //! Returns flat RGBA16F texel data ready for GPU upload.

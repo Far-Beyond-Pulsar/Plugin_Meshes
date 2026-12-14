@@ -30,7 +30,7 @@
 //! simplifier placed one.
 
 use crate::deviation::{uv_scale, Surface};
-use crate::math::{add, cross, dist, dot, edge_key, length, normalize, scale, sub, V3};
+use crate::math::{add, cross, dist, edge_key, length, scale, sub, V3};
 use crate::mesh::{Tri, VertexStore};
 use helio_vg_format::{VertexAttr, ATTR_STRIDE};
 use meshopt::SimplifyVertex;
@@ -768,7 +768,8 @@ fn simplify_floating(
         }
     }
     let card_tris: usize = cards.iter().map(Vec::len).sum();
-    let want_cards = (want * card_tris / section.len().max(1)).max(2) / 2;
+    let mean_card = (card_tris as f32 / cards.len().max(1) as f32).max(1.0);
+    let want_cards = (((want * card_tris / section.len().max(1)) as f32 / mean_card) as usize).max(1);
     if cards.len() <= want_cards.max(1) {
         // Nothing to merge: the section is thinned as a whole.
         return {
@@ -790,77 +791,27 @@ fn simplify_floating(
     (out, verts, true)
 }
 
-/// Symmetric 3x3 eigen decomposition (cyclic Jacobi, fixed sweeps, f64 so the
-/// result does not depend on the order of anything). Returns eigenvalues
-/// descending with matching unit eigenvectors.
-fn eigen_sym3(m: [[f64; 3]; 3]) -> ([f64; 3], [[f64; 3]; 3]) {
-    let mut a = m;
-    let mut v = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-    for _ in 0..24 {
-        let off = a[0][1].abs() + a[0][2].abs() + a[1][2].abs();
-        if off < 1e-18 {
-            break;
-        }
-        for (p, q) in [(0, 1), (0, 2), (1, 2)] {
-            if a[p][q].abs() < 1e-30 {
-                continue;
-            }
-            let theta = (a[q][q] - a[p][p]) / (2.0 * a[p][q]);
-            let t = theta.signum() / (theta.abs() + (theta * theta + 1.0).sqrt());
-            let (c, s) = (1.0 / (t * t + 1.0).sqrt(), t / (t * t + 1.0).sqrt());
-            for k in 0..3 {
-                let (akp, akq) = (a[k][p], a[k][q]);
-                a[k][p] = c * akp - s * akq;
-                a[k][q] = s * akp + c * akq;
-            }
-            for k in 0..3 {
-                let (apk, aqk) = (a[p][k], a[q][k]);
-                a[p][k] = c * apk - s * aqk;
-                a[q][k] = s * apk + c * aqk;
-            }
-            for k in 0..3 {
-                let (vkp, vkq) = (v[k][p], v[k][q]);
-                v[k][p] = c * vkp - s * vkq;
-                v[k][q] = s * vkp + c * vkq;
-            }
-        }
-    }
-    let mut order = [0usize, 1, 2];
-    order.sort_by(|&i, &j| a[j][j].total_cmp(&a[i][i]));
-    let vals = order.map(|i| a[i][i]);
-    let vecs = order.map(|i| [v[0][i], v[1][i], v[2][i]]);
-    (vals, vecs)
-}
 
 fn to_f32(v: [f64; 3]) -> V3 {
     [v[0] as f32, v[1] as f32, v[2] as f32]
 }
 
-/// One card-like piece reduced to the quad that stands in for it.
+/// One card-like piece: its area-weighted centre, area and triangles.
 struct Card {
     centre: V3,
-    axis: V3,
-    normal: V3,
     area: f32,
-    length: f32,
-    verts: Vec<u32>,
+    tris: Vec<[u32; 3]>,
 }
 
 fn describe_card(vs: &VertexStore, tris: &[[u32; 3]]) -> Option<Card> {
-    let mut verts: Vec<u32> = tris.iter().flatten().copied().collect();
-    verts.sort_unstable_by_key(|&v| (vs.pid[v as usize], v));
-    verts.dedup_by_key(|v| vs.pid[*v as usize]);
     let mut area = 0.0f64;
     let mut centre = [0.0f64; 3];
-    let mut n_sum = [0.0f64; 3];
     for t in tris {
         let p = t.map(|v| vs.pos[v as usize]);
-        let n = cross(sub(p[1], p[0]), sub(p[2], p[0]));
-        let a = 0.5 * length(n) as f64;
+        let a = 0.5 * length(cross(sub(p[1], p[0]), sub(p[2], p[0]))) as f64;
         area += a;
         for k in 0..3 {
             centre[k] += a * ((p[0][k] + p[1][k] + p[2][k]) / 3.0) as f64;
-            n_sum[k] += n[k] as f64;
         }
     }
     if area <= 0.0 {
@@ -869,35 +820,7 @@ fn describe_card(vs: &VertexStore, tris: &[[u32; 3]]) -> Option<Card> {
     for c in &mut centre {
         *c /= area;
     }
-    let mut cov = [[0.0f64; 3]; 3];
-    for &v in &verts {
-        let d = [0, 1, 2].map(|k| vs.pos[v as usize][k] as f64 - centre[k]);
-        for i in 0..3 {
-            for j in 0..3 {
-                cov[i][j] += d[i] * d[j];
-            }
-        }
-    }
-    let (_, e) = eigen_sym3(cov);
-    let axis = to_f32(e[0]);
-    let mut normal = to_f32(e[2]);
-    if dot(normal, to_f32(n_sum)) < 0.0 {
-        normal = scale(normal, -1.0);
-    }
-    let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
-    for &v in &verts {
-        let d = dot(sub(vs.pos[v as usize], to_f32(centre)), axis);
-        lo = lo.min(d);
-        hi = hi.max(d);
-    }
-    Some(Card {
-        centre: to_f32(centre),
-        axis,
-        normal,
-        area: area as f32,
-        length: (hi - lo).max(1e-9),
-        verts,
-    })
+    Some(Card { centre: to_f32(centre), area: area as f32, tris: tris.to_vec() })
 }
 
 /// Merge card-like pieces into `want_cards` quads (two triangles each).
@@ -1003,92 +926,45 @@ fn merge_cards(
     for cell in cells {
         let members: Vec<&Card> = cell.iter().map(|&i| &cards[i]).collect();
         let area: f32 = members.iter().map(|c| c.area).sum();
-        let reference = members
-            .iter()
-            .max_by(|a, b| a.area.total_cmp(&b.area))
-            .unwrap();
-        // Orientation-agnostic dominant axis and consistent plane normal.
-        let mut axis_cov = [[0.0f64; 3]; 3];
-        let mut centre = [0.0f64; 3];
-        let mut n_sum = [0.0f64; 3];
-        let mut mean_len = 0.0f64;
+        let mut centroid = [0.0f32; 3];
         for c in &members {
-            let w = c.area as f64;
-            for i in 0..3 {
-                centre[i] += w * c.centre[i] as f64;
-                for j in 0..3 {
-                    axis_cov[i][j] += w * (c.axis[i] * c.axis[j]) as f64;
-                }
-            }
-            let s = if dot(c.normal, reference.normal) < 0.0 {
-                -1.0
-            } else {
-                1.0
-            };
-            for i in 0..3 {
-                n_sum[i] += w * (s * c.normal[i]) as f64;
-            }
-            mean_len += w * c.length as f64;
+            centroid = add(centroid, scale(c.centre, c.area / area.max(1e-30)));
         }
-        let a_total = area.max(1e-30) as f64;
-        let centre = to_f32([
-            centre[0] / a_total,
-            centre[1] / a_total,
-            centre[2] / a_total,
-        ]);
-        let mean_len = (mean_len / a_total) as f32;
-        let normal = {
-            let n = normalize(to_f32(n_sum));
-            if length(n) > 0.0 {
-                n
-            } else {
-                reference.normal
+        // The member nearest the centroid stays, enlarged about its own centre so the cell keeps
+        // its area (its coverage), and moved to the centroid. It is still one of the pieces of the
+        // source: its own vertices, uv and normals, so a leaf stays a leaf, only larger.
+        let keep = members
+            .iter()
+            .min_by(|a, b| {
+                dist(a.centre, centroid)
+                    .total_cmp(&dist(b.centre, centroid))
+                    .then(b.area.total_cmp(&a.area))
+            })
+            .unwrap();
+        let grow = (area / keep.area.max(1e-30)).sqrt().max(1.0);
+        let mut slot: BTreeMap<u32, u32> = BTreeMap::new();
+        let mut wedge: BTreeMap<u32, u32> = BTreeMap::new();
+        for t in &keep.tris {
+            let mut tri = [0u32; 3];
+            for (k, &v) in t.iter().enumerate() {
+                tri[k] = *slot.entry(v).or_insert_with(|| {
+                    let pid = vs.pid[v as usize];
+                    let w = *wedge.entry(pid).or_insert_with(|| {
+                        placed.wedges += 1;
+                        placed.wedges - 1
+                    });
+                    let p = add(centroid, scale(sub(vs.pos[v as usize], keep.centre), grow));
+                    placed.verts.push(NewVertex {
+                        pos: p,
+                        attr: NewAttr::Record(vs.attr[v as usize]),
+                        pid: NewPid::Wedge(w),
+                        floating: true,
+                    });
+                    placed.base0 + placed.verts.len() as u32 - 1
+                });
             }
-        };
-        let (_, ev) = eigen_sym3(axis_cov);
-        let mut axis = sub(to_f32(ev[0]), scale(normal, dot(to_f32(ev[0]), normal)));
-        if length(axis) < 1e-6 {
-            axis = sub(reference.axis, scale(normal, dot(reference.axis, normal)));
+            out.push(tri);
         }
-        let axis = normalize(axis);
-        let side = normalize(cross(normal, axis));
-        let len = mean_len.max(area.sqrt());
-        let wid = area / len;
-        let (a, b) = (scale(axis, len * 0.5), scale(side, wid * 0.5));
-        let corners = [
-            sub(sub(centre, a), b),
-            sub(add(centre, a), b),
-            add(add(centre, a), b),
-            add(sub(centre, a), b),
-        ];
-        let first = placed.base0 + placed.verts.len() as u32;
-        let signs = [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
-        for (p, (sa, sb)) in corners.into_iter().zip(signs) {
-            // Attribute bytes (normal, uv, ...) of all four corners come from ONE
-            // member, the largest: the vertex of that member that lies furthest
-            // toward this corner of the card. Its texture coordinates stay a
-            // coherent quad (the member's whole leaf or needle texture is
-            // stretched over the card). Taking each corner from whichever member
-            // is nearest mixes unrelated atlas islands across the card, which
-            // sampled as dark shards.
-            let mut best = (f32::NEG_INFINITY, reference.verts[0]);
-            for &v in &reference.verts {
-                let d = sub(vs.pos[v as usize], reference.centre);
-                let score = sa * dot(d, axis) + sb * dot(d, side);
-                if score > best.0 {
-                    best = (score, v);
-                }
-            }
-            placed.verts.push(NewVertex {
-                pos: p,
-                attr: NewAttr::Record(vs.attr[best.1 as usize]),
-                pid: NewPid::Wedge(placed.wedges),
-                floating: true,
-            });
-            placed.wedges += 1;
-        }
-        out.push([first, first + 1, first + 2]);
-        out.push([first, first + 2, first + 3]);
     }
     out
 }

@@ -1,5 +1,5 @@
 //! CPU half of the asset store: asset slots, packed-array ranges, global page
-//! ids, the residency-table shadow, the CPU page cache (SceneDB `Residency`)
+//! ids, the residency-table shadow, the pages being loaded (SceneDB `Residency`)
 //! and the scheduler. Everything the GPU half needs is returned as data
 //! (ranges, table writes, uploads), so this is testable without a device.
 
@@ -530,6 +530,10 @@ impl StoreCore {
         for u in &uploads {
             self.table[u.page as usize] = u.slot;
             table_writes.push((u.page, u.slot));
+            // The upload holds the bytes until they are written; a page the
+            // pool drops later is read from its file again. No second copy of
+            // a resident page stays in memory.
+            self.caches.remove(&u.page);
         }
 
         let mut ready_changed = Vec::new();

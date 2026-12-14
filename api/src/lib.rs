@@ -22,6 +22,7 @@
 //! for standalone hosts ([`host_rows`]).
 
 mod asset_types;
+mod classic_sources;
 mod culled_batch_frame_data;
 pub mod draw;
 mod draw_segments;
@@ -29,13 +30,22 @@ pub mod draw_slots;
 mod emitters;
 #[cfg(feature = "host-rows")]
 pub mod host_rows;
+mod impostor_mean;
+mod impostor_sources;
+mod canopy_volumes;
+mod impostor_wants;
 mod indirect_draw;
 mod object_batch_frame_data;
+mod owned_composed;
+mod owned_geometry;
 mod portal_occurrence_frame_data;
+mod representation;
+mod shadow_proxies;
 pub mod rows;
 pub mod stats;
 
 pub use asset_types::{MeshUpload, PackedVertex, SectionedMeshUpload};
+pub use classic_sources::{ClassicInstanceSource, ClassicSourceBuffers, ClassicSources};
 pub use culled_batch_frame_data::CulledBatchFrameData;
 pub use draw::*;
 pub use draw_segments::{
@@ -46,9 +56,38 @@ pub use emitters::{
     EmitterShapeKey, EmitterTable, RayEmitter, RayEmitterShape, RayEmitters, RAY_EMITTERS,
     RAY_EMITTER_LIVE, RAY_EMITTER_SPACE_SHIFT, RAY_EMITTER_TWO_SIDED,
 };
+pub use impostor_mean::{
+    ImpostorMeanRow, IMPOSTOR_MEAN, IMPOSTOR_MEAN_ROW_BYTES, IMPOSTOR_MEAN_SNIPPET, IMPOSTOR_VIEW_MAPPING_SNIPPET,
+};
+pub use impostor_sources::{
+    ImpostorInstanceSource, ImpostorReadyRow, ImpostorSourceBuffers, ImpostorSources, IMPOSTOR_ARGS_BYTES,
+    IMPOSTOR_FAR_VERTICES, IMPOSTOR_MAX_BANDS, IMPOSTOR_MAX_SLOTS, IMPOSTOR_READY, IMPOSTOR_READY_ROW_BYTES, IMPOSTOR_READY_SNIPPET,
+};
+pub use impostor_wants::{ImpostorWant, ImpostorWants};
+pub use canopy_volumes::{volume_within, CanopyVolume, CanopyVolumeSource, CanopyVolumes};
 pub use indirect_draw::{multi_draw_indexed_indirect, GpuDrawCount, DRAW_INDEXED_INDIRECT_STRIDE};
 pub use object_batch_frame_data::{IndirectDispatchArgs, ObjectBatchFrameData};
+pub use owned_composed::{OwnedComposedRow, OwnedPlacement, OWNED_COMPOSED, OWNED_COMPOSED_PARTS, OWNED_COMPOSED_SNIPPET, OWNED_PLACEMENTS};
+pub use owned_geometry::{
+    owned_geometry_key, GpuVgInstance, OwnedGeometryInfo, OwnedGeometryLink, OwnedGeometryRow, OwnedGeometryWant, OwnedGeometryWants, OwnedSection, RASTER_FLAG_HASHED_ALPHA, VgRun, VgRunGate, VgRunOffers, INST_COMPOSED, INST_CONE_CULL, INST_ENABLED,
+    INST_IMPOSTOR, INST_SECTION_MASK, INST_SECTION_SHIFT, OWNED_GEOMETRY,
+    OWNED_GEOMETRY_NOT_READY, OWNED_GEOMETRY_ROW_BYTES, OWNED_GEOMETRY_SECTIONS, OWNED_GEOMETRY_SNIPPET,
+    VG_FORMAT_SNIPPET,
+};
 pub use portal_occurrence_frame_data::{PortalOccurrenceFrameData, PORTAL_OCCURRENCES};
+pub use shadow_proxies::{
+    ShadowCasterSource, ShadowProxies, ShadowProxyBuffers, ShadowProxyDrawer, ShadowProxyFace, ShadowProxyState,
+    ShadowSourceFrame, ShadowSourceJob, ShadowSourceLists, TracedCasterSource, TracedGather, TracedTree,
+    MAX_SOURCE_FACES, SHADOW_PROXY_RULE_SNIPPET, TRACED_COUNT_TREES, TRACED_DISPATCH_WORDS, TRACED_GRID_SPAN,
+    TRACED_MAX_RADIUS, TRACED_PLACED, TRACED_SHADOWS_SNIPPET, TRACED_SLOTS, TRACED_TREE_BYTES,
+};
+pub use representation::{
+    dissolve_level, dissolve_mask, impostor_switch_width, impostor_takes, ImpostorSwitch, DISSOLVE_ONE,
+    IMPOSTOR_DEBUG_CATEGORY, IMPOSTOR_SWITCH_FULL_RADIUS, REPRESENTATION_COLOURS,
+    REPRESENTATION_DEBUG_SNIPPET, REPRESENTATION_DEBUG_VIEW, REPRESENTATION_IMPOSTOR,
+    REPRESENTATION_IMPOSTOR_FIRST, REPRESENTATION_ROWS_SNIPPET, REPRESENTATION_SLOT_SHIFT,
+    REPRESENTATION_SNIPPET, REPRESENTATION_SUPPRESSED, SWITCH_BANDS, SWITCH_BAND_DEBUG_VIEW,
+};
 pub use rows::{
     RenderGroupRow, SkinCacheRow, SkinVertex, SkinnedVertex, StaticObjectRow, BONE_PALETTE,
     CLASSIC_SUPPRESSED, MESH_INDICES, MESH_VERTICES, OBJECTS_MOVED, OBJECTS_STRUCTURE,
@@ -89,6 +128,30 @@ pub const MESH_VERTEX_DECODE_SNIPPET: helio_core::shader::ShaderSnippet =
 pub const RAY_SURFACE_SNIPPET: helio_core::shader::ShaderSnippet =
     helio_core::wgsl_snippet!("//!use mesh_ray_surface", "shaders/ray_surface.wgsl");
 
+/// The ground of the traced scene for a ray query (`//!use mesh_ray_ground`, with [`RAY_ROWS_SNIPPET`] and the
+/// frame's ray stream snippet in front): `mesh_ground_hit`, the nearest row flagged [`RAY_INSTANCE_GROUND`] along a
+/// segment, and `mesh_ground_row`. The reader binds `acc_struct` (the TLAS) and `instances: array<RayInstance>`
+/// ([`RAY_INSTANCES`]). The one ground test of the meshes' answer to foliage placement and of the stored foliage's
+/// near plants.
+pub const RAY_GROUND_SNIPPET: helio_core::shader::ShaderSnippet =
+    helio_core::wgsl_snippet!("//!use mesh_ray_ground", "shaders/ray_ground.wgsl");
+
+/// Whether `device` can run a ray query against the meshes' traced scene: what every reader of the TLAS checks
+/// before it builds a pipeline that queries it.
+pub fn ray_queries_supported(device: &wgpu::Device) -> bool {
+    device.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) && device.limits().max_tlas_instance_count > 0
+}
+
+/// The meshes' cut-out test for a ray query's candidate
+/// (`//!use mesh_ray_cut_out`, with [`RAY_ROWS_SNIPPET`],
+/// [`RAY_SURFACE_SNIPPET`] and `helio_mats::vg_alpha` in front):
+/// `cut_out_surface` (the material's alpha at the hit, as the raster cuts),
+/// `is_cut_out`, `ray_row` and `MAX_CUT_OUTS`, the bound on the candidates a
+/// ray tests. The one test every TLAS reader (the meshes' tracer, the sun's
+/// rays) cuts leaves, fences and decals with.
+pub const RAY_CUT_OUT_SNIPPET: helio_core::shader::ShaderSnippet =
+    helio_core::wgsl_snippet!("//!use mesh_ray_cut_out", "shaders/ray_cut_out.wgsl");
+
 /// The object batch's rows in WGSL (`//!use mesh_draw_rows`):
 /// [`GpuInstanceData`], [`GpuDrawCall`], [`DrawIndexedIndirectArgs`] (as
 /// `DrawIndexedIndirect`), the `INSTANCE_FLAG_*` bits and
@@ -102,6 +165,11 @@ pub const DRAW_ROWS_SNIPPET: helio_core::shader::ShaderSnippet =
 pub const OBJECT_ROW_SNIPPET: helio_core::shader::ShaderSnippet =
     helio_core::wgsl_snippet!("//!use mesh_object_row", "shaders/object_row.wgsl");
 
+/// `Section` and `MaterialKey` in WGSL (`//!use mesh_join_rows`): the rows of a mesh instance the
+/// meshes' scene join reads (its sections, its materials' keys), for every kernel that reads them.
+pub const MESH_JOIN_ROWS_SNIPPET: helio_core::shader::ShaderSnippet =
+    helio_core::wgsl_snippet!("//!use mesh_join_rows", "shaders/mesh_join_rows.wgsl");
+
 /// The meshes' skinning in WGSL (`//!use mesh_skinning`): the skin cache's
 /// rows ([`SkinnedVertex`], [`SkinCacheRow`]) and what a drawer reads,
 /// `mesh_skinned_vertex` / `mesh_skinned_position` (a skinned instance's
@@ -112,6 +180,12 @@ pub const OBJECT_ROW_SNIPPET: helio_core::shader::ShaderSnippet =
 /// `GpuInstanceData` ([`DRAW_ROWS_SNIPPET`]).
 pub const SKINNING_SNIPPET: helio_core::shader::ShaderSnippet =
     helio_core::wgsl_snippet!("//!use mesh_skinning", "shaders/skinning.wgsl");
+
+/// Sphere-against-frustum tests for clip matrices with depth [0, 1]
+/// (`extract_frustum_planes`, `sphere_vs_frustum`): what dirties a shadow
+/// face and what culls its casters.
+pub const FRUSTUM_SNIPPET: helio_core::shader::ShaderSnippet =
+    helio_core::wgsl_snippet!("//!use mesh_frustum", "shaders/frustum.wgsl");
 
 /// Graph key of the rows that follow the frame's TLAS instance order: a
 /// [`RayInstance`] a traced section, an instance's sections from its custom
@@ -207,6 +281,11 @@ pub fn ray_space_groups(spaces: impl IntoIterator<Item = u32>) -> [u32; RAY_SPAC
 pub const RAY_PROXY_VERTICES: &str = "ray_proxy_vertices";
 /// Graph key of the proxy pool's mesh-local `u32` indices.
 pub const RAY_PROXY_INDICES: &str = "ray_proxy_indices";
+/// The canopy cover grid (storage buffer of vec4: a header (origin x, origin z, cell, side) then side x side
+/// cells of (bottom, top, cover, crowns), frame-relative metres), published while the grid is held. The far
+/// sun reads the cover; the canopy's sky occlusion reads the crowns (`CanopyVolume::crowns` summed over the
+/// cell, already times the project's `ray_tracing.canopy_sky_occlusion`).
+pub const RAY_CANOPY_COVER: &str = "ray_canopy_cover";
 /// Bytes of a proxy pool vertex: position, then UV.
 pub const RAY_PROXY_VERTEX_BYTES: u64 = 20;
 
@@ -256,8 +335,8 @@ pub struct RayInstance {
     /// bitangent's sign from the mesh pool as for any mesh. Zero otherwise.
     pub skinned_vertex: u32,
     /// The program that evaluates its material at a hit: an index of the
-    /// frame's [`RayPrograms`] ([`RAY_PROGRAMS`]); 0 the table-driven
-    /// evaluation ([`RayProgram::TABLE`]).
+    /// frame's [`helio_mats::MaterialPrograms`] ([`RAY_PROGRAMS`]); 0 the
+    /// table-driven evaluation ([`helio_mats::MaterialProgram::TABLE`]).
     pub program: u32,
     /// The section's emitter slot plus one ([`RAY_EMITTERS`]: the stable
     /// slot of a section whose material may emit, which a hit on it names
@@ -266,66 +345,12 @@ pub struct RayInstance {
     pub _pad: u32,
 }
 
-/// The program a material is evaluated by (the drawers' material key,
-/// `helio_mats::RadiantShaderKey` without its raster flags): its material
-/// class's template and, for a material graph, the graph's hash. A traced
-/// section's [`RayInstance::program`] names one of the frame's
-/// [`RayPrograms`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct RayProgram {
-    pub template: u32,
-    pub graph_hash: u64,
-}
-
-impl RayProgram {
-    /// The default material class with no graph: the table-driven
-    /// evaluation every row's material falls back to (its row's factors and
-    /// textures), always program 0.
-    pub const TABLE: Self = Self {
-        template: 0,
-        graph_hash: 0,
-    };
-}
-
-/// The programs the traced sections' materials are evaluated by, indexed by
-/// [`RayInstance::program`]: entry 0 is always [`RayProgram::TABLE`]. The
-/// projection that lays the rows out publishes it each frame with the TLAS
-/// ([`RAY_PROGRAMS`]), so the tracer knows, without reading rows back, which
-/// programs a frame's hits may need and compiles them before they do.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RayPrograms {
-    programs: Vec<RayProgram>,
-}
-
-impl Default for RayPrograms {
-    fn default() -> Self {
-        Self {
-            programs: vec![RayProgram::TABLE],
-        }
-    }
-}
-
-impl RayPrograms {
-    /// `program`'s index, added if new.
-    pub fn index(&mut self, program: RayProgram) -> u32 {
-        match self.programs.iter().position(|p| *p == program) {
-            Some(index) => index as u32,
-            None => {
-                self.programs.push(program);
-                (self.programs.len() - 1) as u32
-            }
-        }
-    }
-
-    /// The programs, by index.
-    pub fn programs(&self) -> &[RayProgram] {
-        &self.programs
-    }
-}
-
-/// The frame's [`RayPrograms`], published by the projection that writes
-/// [`RAY_INSTANCES`] beside the TLAS.
-pub const RAY_PROGRAMS: helio_core::PayloadContract<RayPrograms> =
+/// The frame's programs ([`helio_mats::MaterialPrograms`]) a traced
+/// section's [`RayInstance::program`] names one of, published by the
+/// projection that writes [`RAY_INSTANCES`] beside the TLAS, so the tracer
+/// knows, without reading rows back, which programs a frame's hits may need
+/// and compiles them before they do.
+pub const RAY_PROGRAMS: helio_core::PayloadContract<helio_mats::MaterialPrograms> =
     helio_core::PayloadContract::new("ray_programs");
 
 /// [`RayInstance::flags`]: a skinned instance, its positions and normals
@@ -349,6 +374,20 @@ pub const RAY_INSTANCE_TWO_SIDED: u32 = 4;
 /// [`RayInstance::flags`]: its material may emit light
 /// (`helio_mats::FLAG_EMITS`): the section is a candidate emitter.
 pub const RAY_INSTANCE_EMITS: u32 = 16;
+/// [`RayInstance::flags`]: the instance is ground foliage grows on (the
+/// static mesh component's `foliage_ground`): the meshes' answer to foliage
+/// placement's ground queries meets these rows alone.
+pub const RAY_INSTANCE_GROUND: u32 = 32;
+/// [`RayInstance::flags`]: a coarse volume (`CanopyVolumes`): a closed box whose transmission is what a ray keeps
+/// entering it. The sun's rays count a volume's front faces only (a surface inside one is not shadowed by it,
+/// a surface outside is by the one face its ray enters through); other rays take every face.
+pub const RAY_INSTANCE_VOLUME: u32 = 64;
+
+/// Rows flagged [`RAY_INSTANCE_GROUND`] in the frame's traced scene,
+/// published with the TLAS: whether the meshes offer foliage a ground this
+/// frame (none published or zero: placement keeps its own ground).
+pub const RAY_GROUND_ROWS: helio_core::PayloadContract<u32> =
+    helio_core::PayloadContract::new("ray_ground_rows");
 /// [`RayInstance::flags`]: where its coordinate space slot is (bits 8..16).
 pub const RAY_INSTANCE_SPACE_SHIFT: u32 = 8;
 

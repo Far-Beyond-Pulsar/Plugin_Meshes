@@ -1158,10 +1158,11 @@ impl RenderPass for EmitterRecordsPass {
                 ctx.write_buffer(buffer, 0, bytes)
             });
             let programs = ctx.scene_buffers.payload(&helio_mesh_api::RAY_PROGRAMS);
-            self.surfaces
-                .set_programs(device, programs.as_deref(), |buffer, offset, bytes| {
-                    ctx.write_buffer(buffer, offset, bytes)
-                });
+            self.surfaces.dispatch().set_programs(
+                device,
+                programs.as_deref(),
+                |buffer, offset, bytes| ctx.write_buffer(buffer, offset, bytes),
+            );
         }
         // The instances' records: on a change of the emitters, a tree built,
         // an origin move.
@@ -1552,10 +1553,11 @@ impl RenderPass for EmitterResolvePass {
             ctx.write_buffer(buffer, 0, bytes)
         });
         let programs = ctx.scene_buffers.payload(&helio_mesh_api::RAY_PROGRAMS);
-        self.surfaces
-            .set_programs(ctx.device, programs.as_deref(), |buffer, offset, bytes| {
-                ctx.write_buffer(buffer, offset, bytes)
-            });
+        self.surfaces.dispatch().set_programs(
+            ctx.device,
+            programs.as_deref(),
+            |buffer, offset, bytes| ctx.write_buffer(buffer, offset, bytes),
+        );
         Ok(())
     }
 

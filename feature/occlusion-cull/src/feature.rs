@@ -36,7 +36,13 @@ impl Feature for MeshCulling {
                 CATEGORY,
                 "Prepares the indirect dispatch arguments the culling passes use.",
                 |build| {
-                    let pass = IndirectDispatchPass::new(build.env.device, build.env.stats);
+                    let impostors = build
+                        .env
+                        .setting::<helio_mesh_api::ImpostorSwitch>()
+                        .copied()
+                        .unwrap_or_default();
+                    let pass = IndirectDispatchPass::new(build.env.device, build.env.stats)
+                        .with_impostor_switch(impostors);
                     build.graph.add_pass(Box::new(pass));
                     Ok(())
                 },

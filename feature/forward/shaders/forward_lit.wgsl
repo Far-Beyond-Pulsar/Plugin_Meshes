@@ -2,9 +2,13 @@
 //!use frame_bsdf
 //!use light_list
 //!use light_forward
+//!use light_visibility
 //!use specular_aa
 //!use material_row
 //!use material_surface
+//!use texture_demand
+//!use scene_texture_table
+//!use texture_feedback
 //!use frame_surface
 //!use mesh_draw_rows
 //!use mesh_skinning
@@ -47,14 +51,20 @@ struct Globals {
 
 @group(1) @binding(0) var<storage, read>    materials:         array<GpuMaterial>;
 @group(1) @binding(1) var<storage, read>    material_textures: array<MaterialTextureData>;
-@group(1) @binding(2) var                   scene_sampler:     sampler;
-@group(1) @binding(3) var                   scene_textures:    binding_array<texture_2d<f32>, 256>;
+//!declare scene_texture_table(1, 2)
+// The feedback pass's (`ForwardLitPass::feedback`; the shading program drops these
+// three, `helio_mats::without_texture_demand`): the mip each texture slot is
+// read at this frame (`texture_demand.wgsl`), the frame's depth and which texel
+// of each block this frame samples (`texture_feedback.wgsl`).
+//!declare texture_demand(1, 2)
+//!declare texture_feedback(1, 2)
 
 struct Vertex {
     @location(0) position:       vec3<f32>,
     @location(2) tex_coords:     vec2<f32>,
     @location(3) normal:         u32,
     @location(4) tangent:        u32,
+    @location(5) tex_coords1:    vec2<f32>,
 }
 
 struct VertexOutput {
@@ -65,6 +75,7 @@ struct VertexOutput {
     @location(3) world_tangent:  vec3<f32>,
     @location(4) bitangent_sign: f32,
     @location(5) @interpolate(flat) material_id: u32,
+    @location(6) tex_coords1:    vec2<f32>,
 }
 
 fn decode_snorm8x4(packed: u32) -> vec3<f32> {
@@ -103,6 +114,7 @@ fn vs_main(v: Vertex, @location(15) slot: u32, @builtin(vertex_index) vertex_ind
     out.world_tangent  = normalize(model_mat3  * local_tangent);
     out.bitangent_sign = unpack4x8snorm(v.tangent).w;
     out.tex_coords     = v.tex_coords;
+    out.tex_coords1    = v.tex_coords1;
     out.material_id    = inst.material_id;
     return out;
 }
@@ -111,19 +123,42 @@ fn vs_main(v: Vertex, @location(15) slot: u32, @builtin(vertex_index) vertex_ind
 // (`helio_frame_api::view::CLIP_CONSTANT`).
 override HELIO_VIEW_CLIP: bool = false;
 
-@fragment
-fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
-    if HELIO_VIEW_CLIP && helio_view_clipped(cameras[0], input.world_position) { discard; }
+// The fragment's surface, as the material evaluates it and every entry that
+// draws it needs it: the material graph's, discarded where it is empty. It
+// reaches only the material table, the cameras and the frame counter, which is
+// what the feedback pass's bind groups hold.
+fn forward_surface(input: VertexOutput) -> SurfaceData {
     let material = material_at(input.material_id);
     let material_tex = material_texture_data(material,input.material_id);
 
     let surface = radiant_eval_surface(material, material_tex, MaterialInput(
         input.clip_position, input.world_position, input.world_normal,
-        input.world_tangent, input.bitangent_sign, input.tex_coords,
+        input.world_tangent, input.bitangent_sign, input.tex_coords, input.tex_coords1,
         cameras[0].position_near.xyz, globals.frame,
     ));
 
     if surface.alpha <= 0.001 { discard; }
+    return surface;
+}
+
+// The feedback pass's fragment (`ForwardLitPass::feedback`): the same material
+// evaluation as `fs_main`, at the pixels of the low-resolution pass where the
+// fragment is the frame's visible surface, and no lighting and nothing written:
+// its reads note the textures they read (`texture_demand.wgsl`). The guard goes
+// first, in uniform control flow (it takes a derivative).
+@fragment
+fn fs_feedback(input: VertexOutput) {
+    texture_feedback_begin(input.clip_position);
+    // A clipped lane is evaluated like any other (a discard before the material's
+    // derivatives leaves its quad's other lanes with undefined ones) and notes nothing.
+    if HELIO_VIEW_CLIP && helio_view_clipped(cameras[0].view_info.y, cameras[0].clip_plane, input.world_position) { texture_demand_live = false; }
+    _ = forward_surface(input);
+}
+
+@fragment
+fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
+    if HELIO_VIEW_CLIP && helio_view_clipped(cameras[0].view_info.y, cameras[0].clip_plane, input.world_position) { discard; }
+    let surface = forward_surface(input);
 
     let V = normalize(cameras[0].position_near.xyz - input.world_position);
     let N = surface.normal;

@@ -103,6 +103,8 @@ fn setup() -> Option<Setup> {
     let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
+        // `HELIO_TEST_FALLBACK_ADAPTER` set: the software adapter.
+        force_fallback_adapter: std::env::var_os("HELIO_TEST_FALLBACK_ADAPTER").is_some(),
         ..Default::default()
     }))
     .ok()?;
@@ -285,8 +287,12 @@ fn run(s: &Setup, double_sided: bool, flip_front: bool, with_tables: bool) -> Ve
     let material_textures = buf(device, "material textures", cast_slice(&tex_data));
     queue.write_buffer(&material_textures, 0, cast_slice(&tex_data));
     let view_refs: Vec<&wgpu::TextureView> = views.iter().collect();
+    let entries = helio_mats::create_identity_entries(device, 4);
+    let demand = helio_mats::create_demand_buffer(device, 4);
+    let feedback = helio_mats::create_feedback_buffer(device);
 
     let cfg = DenseConfig::default();
+    let graph_textures = helio_mats::create_empty_graph_textures(device);
     let mut pass = DenseNonRtPass::new(device, cfg).expect("pass");
     if with_tables {
         pass.set_masked(Some((
@@ -295,6 +301,11 @@ fn run(s: &Setup, double_sided: bool, flip_front: bool, with_tables: bool) -> Ve
                 material_textures: &material_textures,
                 texture_views: &view_refs,
                 sampler: &sampler,
+                entries: &entries,
+                graph_textures: &graph_textures,
+                demand: &demand,
+                feedback: &feedback,
+                feedback_origin: [0, 0],
                 version: 0,
             },
         )));
@@ -321,6 +332,7 @@ fn run(s: &Setup, double_sided: bool, flip_front: bool, with_tables: bool) -> Ve
             asset_quant: &quant,
             vg_instances: &instances,
             objects: &objects,
+            composed: None,
         },
     );
     queue.submit(Some(enc.finish()));

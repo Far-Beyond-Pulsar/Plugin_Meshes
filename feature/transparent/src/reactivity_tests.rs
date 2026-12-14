@@ -31,7 +31,7 @@ fn graph_routed_coverage_is_attached_and_cleared_without_draws() {
                 wgpu::TextureUsages::RENDER_ATTACHMENT,
             );
             let revealage = texture(
-                wgpu::TextureFormat::R16Float,
+                wgpu::TextureFormat::Rgba8Unorm,
                 wgpu::TextureUsages::RENDER_ATTACHMENT,
             );
             let depth = texture(
@@ -44,6 +44,11 @@ fn graph_routed_coverage_is_attached_and_cleared_without_draws() {
                     | wgpu::TextureUsages::COPY_SRC
                     | wgpu::TextureUsages::COPY_DST,
             );
+            let refraction = texture(
+                wgpu::TextureFormat::Rgba16Float,
+                wgpu::TextureUsages::RENDER_ATTACHMENT,
+            );
+            let refraction_view = refraction.create_view(&Default::default());
             let accumulation_view = accumulation.create_view(&Default::default());
             let revealage_view = revealage.create_view(&Default::default());
             let depth_view = depth.create_view(&Default::default());
@@ -58,27 +63,30 @@ fn graph_routed_coverage_is_attached_and_cleared_without_draws() {
                 },
                 extent,
             );
-            let mut resources = helio_core::ResourceRegistry::empty();
-            // Graph-owned attachments are bindings, not typed resource slots.
-            resources.write_texture_binding(
-                helio_frame_api::color::REACTIVE_MASK,
-                &coverage_view,
-                "test",
-            );
-            resources.write_texture_binding(OIT_ACCUMULATION, &accumulation_view, "test");
-            resources.write_texture_binding(OIT_REVEALAGE, &revealage_view, "test");
+            // The pass opens its layers itself (`execute`), cleared even in a
+            // frame with nothing to draw; the graph opens no pass for it.
+            let resources = helio_core::ResourceRegistry::empty();
             let mut storage = helio_core::RenderFrameStorage::new();
-            let descriptor = pass
+            assert!(pass
                 .render_pass_descriptor_with_storage(
                     &accumulation_view,
                     &depth_view,
                     &resources,
                     &mut storage,
                 )
-                .expect("graph-owned coverage must not suppress the transparent pass");
-            assert_eq!(descriptor.color_attachments.len(), 3);
+                .is_none());
+            let targets = LayerTargets {
+                accumulation: accumulation_view.clone(),
+                transmittance: revealage_view.clone(),
+                refraction: refraction_view.clone(),
+                reactive: pass.reactive_mask.then(|| coverage_view.clone()),
+            };
+            let attachments = targets.attachments();
+            let descriptor = TransparentPass::layers_descriptor(&attachments, &depth_view, None);
+            // Accumulation, transmittance, refraction, then the coverage.
+            assert_eq!(descriptor.color_attachments.len(), 4);
             assert_eq!(
-                descriptor.color_attachments[2].as_ref().unwrap().view,
+                descriptor.color_attachments[3].as_ref().unwrap().view,
                 &coverage_view
             );
             let read = device.create_buffer(&wgpu::BufferDescriptor {
@@ -129,22 +137,22 @@ fn production_pipelines_accept_coverage_and_legacy_templates() {
                 pass.reactive_mask = coverage;
                 if legacy {
                     // A program without coverage support writes the
-                    // accumulation and the revealage only (no location 2)
-                    // and must remain usable with either graph.
+                    // accumulation, transmittance and refraction only (no
+                    // location 3) and must remain usable with either graph.
                     let source = pass
                         .program
                         .replace("HELIO_TRANSPARENT_REACTIVITY", "LEGACY_TEMPLATE")
                         .lines()
                         .filter(|line| {
                             let line = line.trim();
-                            line != "@location(2) reactivity: vec4<f32>,"
-                                && line != "vec4<f32>(alpha),"
+                            line != "@location(3) reactivity: vec4<f32>,"
+                                && line != "vec4<f32>(coverage),"
                         })
                         .collect::<Vec<_>>()
                         .join("\n");
                     assert!(
                         !source.contains("reactivity: vec4<f32>")
-                            && !source.contains("vec4<f32>(alpha),"),
+                            && !source.contains("vec4<f32>(coverage),"),
                         "the legacy program still writes coverage: the transparent \
                          program's output changed, update this test's edit"
                     );

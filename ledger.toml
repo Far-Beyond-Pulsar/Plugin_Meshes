@@ -57,7 +57,7 @@ notes = "Phase 0's failures (no draw row when added after the first frame, panel
 [[schema]]
 type = "StaticMeshDraw"
 path = "meshes_component::components::static_mesh_draw::StaticMeshDraw"
-buffers = ["static_mesh_draw_bounds", "static_mesh_draw_flags", "static_mesh_draw_vg_asset", "static_mesh_draw_sections"]
+buffers = ["static_mesh_draw_bounds", "static_mesh_draw_flags", "static_mesh_draw_vg_asset", "static_mesh_draw_impostor", "static_mesh_draw_sections"]
 clears_on_remove = false
 releases_var_len = true
 registered = true
@@ -217,9 +217,9 @@ status = "unverified"
 [[buffer]]
 key = "classic_suppressed"
 producers = []
-consumers = ["helio-pass-object-batch", "meshes_component"]
+consumers = ["helio-pass-impostor", "helio-pass-object-batch", "meshes_component"]
 owner = "helio_component::virtual_geometry_instances (output); helio-pass-object-batch (reader)"
-disposition = "keep: execution data. One u32 per static_objects row, non-zero for every section row of a VG-active instance; the object batch tags the instance INSTANCE_FLAG_CLASSIC_SUPPRESSED and the main-view frustum cull skips it so virtual geometry does not double-draw. Shadow passes still draw the row: the classic geometry (the mesh's error-bounded fallback once its clusters are drawn) is the shadow proxy (plan D5). Neither side knows the other's types"
+disposition = "keep: execution data. One u32 of representation bits per static_objects row (helio_mesh_api representation rows: suppressed for VG-active instances, impostor for instances with a resident atlas), non-zero for those instances' section rows; for a VG-active instance the object batch tags the instance INSTANCE_FLAG_CLASSIC_SUPPRESSED and the main-view frustum cull skips it so virtual geometry does not double-draw. Shadow passes still draw the row: the classic geometry (the mesh's error-bounded fallback once its clusters are drawn) is the shadow proxy (plan D5). Neither side knows the other's types"
 target_contract = "Phase 4; 03-gpu-reflection-and-rendering.md"
 test = "plugins/installed/tests/virtual_geometry_acceptance.rs (virtual_geometry_matches_the_classic_render_and_off_restores_it)"
 status = "verified"
@@ -262,6 +262,26 @@ owner = "meshes_component::components::static_mesh_draw"
 disposition = "keep: a mesh instance's virtual-geometry asset identity, the content id of its full geometry as four u32 words, the same whether it shows that geometry or its fallback; the VG instance derivation finds the asset's vg_asset_ready row by it"
 target_contract = "Phase 4; 03-gpu-reflection-and-rendering.md"
 test = "plugins/vendor/meshes/tests/virtual_geometry_instances_gpu.rs; plugins/installed/tests/virtual_geometry_acceptance.rs (the_full_classic_geometry_leaves_the_gpu_and_comes_back)"
+status = "verified"
+
+[[buffer]]
+key = "static_mesh_draw_impostor"
+producers = ["StaticMeshDraw"]
+consumers = ["meshes_component"]
+owner = "meshes_component::components::static_mesh_draw"
+disposition = "keep: a mesh instance's impostor atlas identity, four u32 words, zero when it has none; the instance derivation finds the atlas's impostor_ready row by it"
+target_contract = ".agents/MESH_IMPOSTOR_PLAN.md"
+test = "plugins/installed/tests/impostor_acceptance.rs"
+status = "verified"
+
+[[buffer]]
+key = "impostor_ready"
+producers = []
+consumers = ["meshes_component"]
+owner = "helio_component::impostor_host (ImpostorReadyPublisher scene derivation output); helio_component::virtual_geometry_instances (reader)"
+disposition = "keep: per-atlas readiness rows (atlas identity, slot) sorted by identity; an instance is drawn from its impostor only once the atlas is resident"
+target_contract = ".agents/MESH_IMPOSTOR_PLAN.md"
+test = "plugins/installed/tests/impostor_acceptance.rs"
 status = "verified"
 
 [[buffer]]
@@ -444,6 +464,16 @@ owner = "helio-pass-indirect-dispatch"
 disposition = "keep: engine-internal (no authored scene input of its own); runs in the editor graph"
 target_contract = "Phase 6; 03-gpu-reflection-and-rendering.md"
 test = "plugins/installed/tests/render_acceptance.rs (every_pass_of_the_editor_graph_runs)"
+status = "verified"
+
+[[pass]]
+crate = "helio-pass-impostor"
+in_default_graph = false
+reads = ["classic_suppressed", "materials"]
+owner = "helio-pass-impostor (the feature registers its own nodes)"
+disposition = "keep: draws far meshes from their atlases into the G-buffer, and bakes those atlases on the GPU for the assets being cooked (.agents/MESH_IMPOSTOR_PLAN.md)"
+target_contract = ".agents/MESH_IMPOSTOR_PLAN.md"
+test = "plugins/installed/tests/impostor_acceptance.rs"
 status = "verified"
 
 [[pass]]
@@ -745,6 +775,16 @@ test = "plugins/installed/tests/render_acceptance.rs (a_selected_mesh_is_outline
 status = "verified"
 
 # ── Journal cursors ─────────────────────────────────────────────
+
+[[site]]
+pattern = "change-cursor"
+file = "plugins/vendor/meshes/component/src/impostor_host.rs"
+count = 2
+owner = "meshes_component::impostor_host (ImpostorHost)"
+disposition = "keep: one cursor over the static meshes: which instances want which atlas follows what changed, an overflow scans them all"
+target_contract = ".agents/MESH_IMPOSTOR_PLAN.md"
+test = "plugins/vendor/meshes/component/src/impostor_host.rs (the_instances_follow_the_change_journal)"
+status = "verified"
 
 [[site]]
 pattern = "change-cursor"

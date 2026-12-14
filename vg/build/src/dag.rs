@@ -83,6 +83,12 @@ pub struct ClusterNode {
     pub producer: u32,
     /// Group that consumed this cluster (root groups for the final level).
     pub consumer: u32,
+    /// The first part row of the parts the cluster holds, in an asset cooked from parts with their
+    /// own level chains (`crate::build_part_chains`; `GpuCluster::PART_SHIFT`; each vertex's offset
+    /// from it in `Dag::vertex_part`); 0 otherwise.
+    pub part: u32,
+    /// Whether nothing finer replaces the cluster (no group produced it from finer clusters).
+    pub leaf: bool,
     /// Build-time only: the original (level-0) triangles this cluster stands
     /// for, as indices into the build's original triangle list. Every
     /// original triangle belongs to exactly one cluster of the current level;
@@ -113,6 +119,9 @@ pub struct Dag {
     pub groups: Vec<Group>,
     /// Triangles that survived welding/degenerate removal.
     pub source_tris: usize,
+    /// In an asset cooked from parts (`crate::build_part_chains`), the part of each vertex id as
+    /// an offset from its cluster's first part row (`GpuCluster::FLAG_PARTS`); empty otherwise.
+    pub vertex_part: Vec<u8>,
 }
 
 fn split_into_clusters(vs: &VertexStore, tris: &[MatTri]) -> Vec<Piece> {
@@ -142,6 +151,7 @@ pub fn build_dag(mesh: &MeshInput) -> Result<Dag, BuildError> {
         clusters: Vec::new(),
         groups: Vec::new(),
         source_tris: tris.len(),
+        vertex_part: Vec::new(),
     };
 
     // Vertex attribute records in the format's layout can be measured and
@@ -193,6 +203,8 @@ pub fn build_dag(mesh: &MeshInput) -> Result<Dag, BuildError> {
                 level: 0,
                 producer: NONE,
                 consumer: NONE,
+                part: 0,
+                leaf: true,
             });
         }
     }
@@ -543,6 +555,8 @@ pub fn build_dag(mesh: &MeshInput) -> Result<Dag, BuildError> {
                     level: level + 1,
                     producer: gid,
                     consumer: NONE,
+                    part: 0,
+                    leaf: false,
                     refs,
                     claimed,
                 });

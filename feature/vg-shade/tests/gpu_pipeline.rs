@@ -2,347 +2,19 @@
 //! synthetic two-triangle scene. Skips (passes) when no adapter / device with
 //! the required capabilities is available.
 
+mod common;
+
+use common::*;
 use glam::{Mat4, Vec2, Vec3, Vec4};
 use helio_pass_vg_shade::{
-    cpu_ref, shader_source, VgShade, VgShadeGlobals, VgShadeInputs, VgShadeTargets,
+    cpu_ref, VgShade, VgShadeGlobals, VgShadeInputs, VgShadeTargets,
     VgVisibleCluster,
 };
 use helio_vg_format::{vis_pack, GpuVgInstance};
 use wgpu::util::DeviceExt;
 
-const N: u32 = 64;
 const HIDDEN_FROM_ROW: u32 = 52;
 const CLASSIC_DEPTH: f32 = 0.5;
-
-struct Gpu {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
-}
-
-fn gpu() -> Option<Gpu> {
-    let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
-    let mut adapter = None;
-    for force_fallback_adapter in [false, true] {
-        if let Ok(a) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: None,
-            force_fallback_adapter,
-            apply_limit_buckets: false,
-        })) {
-            adapter = Some(a);
-            break;
-        }
-    }
-    let Some(adapter) = adapter else {
-        eprintln!("SKIP: no adapter");
-        return None;
-    };
-    let limits = adapter.limits();
-    if limits.max_storage_buffers_per_shader_stage < 20
-        || limits.max_storage_textures_per_shader_stage < 8
-    {
-        eprintln!("SKIP: adapter limits too low for the shade pass");
-        return None;
-    }
-    let features = adapter.features() & helio_mats::BINDLESS_MATERIAL_FEATURES;
-    let (device, queue) =
-        match pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("vg-shade test"),
-            required_features: features,
-            required_limits: limits,
-            ..Default::default()
-        })) {
-            Ok(d) => d,
-            Err(e) => {
-                eprintln!("SKIP: device creation failed: {e}");
-                return None;
-            }
-        };
-    device.on_uncaptured_error(std::sync::Arc::new(|e| {
-        panic!("GPU validation error: {e:?}")
-    }));
-    Some(Gpu { device, queue })
-}
-
-fn texture(
-    device: &wgpu::Device,
-    label: &str,
-    format: wgpu::TextureFormat,
-    usage: wgpu::TextureUsages,
-) -> wgpu::Texture {
-    device.create_texture(&wgpu::TextureDescriptor {
-        label: Some(label),
-        size: wgpu::Extent3d {
-            width: N,
-            height: N,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format,
-        usage,
-        view_formats: &[],
-    })
-}
-
-fn upload(gpu: &Gpu, tex: &wgpu::Texture, bytes: &[u8], bytes_per_pixel: u32) {
-    gpu.queue.write_texture(
-        tex.as_image_copy(),
-        bytes,
-        wgpu::TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(N * bytes_per_pixel),
-            rows_per_image: Some(N),
-        },
-        wgpu::Extent3d {
-            width: N,
-            height: N,
-            depth_or_array_layers: 1,
-        },
-    );
-}
-
-/// A Depth32Float texture holding `data`, produced through a render pass
-/// (depth32 is not a texture-copy destination).
-fn depth_texture(gpu: &Gpu, label: &str, data: &[f32]) -> wgpu::Texture {
-    let device = &gpu.device;
-    let source = texture(
-        device,
-        "depth source",
-        wgpu::TextureFormat::R32Float,
-        wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-    );
-    upload(gpu, &source, bytemuck::cast_slice(data), 4);
-    let depth = texture(
-        device,
-        label,
-        wgpu::TextureFormat::Depth32Float,
-        wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::TEXTURE_BINDING
-            | wgpu::TextureUsages::COPY_SRC,
-    );
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("depth fill"),
-        // Resolved as the pass resolves it (the prelude's surface tags).
-        source: wgpu::ShaderSource::Wgsl(
-            helio_core::shader::resolve(&shader_source::depth())
-                .into_owned()
-                .into(),
-        ),
-    });
-    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: None,
-        entries: &[wgpu::BindGroupLayoutEntry {
-            binding: 0,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                view_dimension: wgpu::TextureViewDimension::D2,
-                multisampled: false,
-            },
-            count: None,
-        }],
-    });
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: None,
-        bind_group_layouts: &[Some(&bgl)],
-        immediate_size: 0,
-    });
-    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: None,
-        layout: Some(&layout),
-        vertex: wgpu::VertexState {
-            module: &module,
-            entry_point: Some("vs_main"),
-            compilation_options: Default::default(),
-            buffers: &[],
-        },
-        fragment: Some(wgpu::FragmentState {
-            module: &module,
-            entry_point: Some("fs_depth_only"),
-            compilation_options: Default::default(),
-            targets: &[],
-        }),
-        primitive: wgpu::PrimitiveState::default(),
-        depth_stencil: Some(wgpu::DepthStencilState {
-            format: wgpu::TextureFormat::Depth32Float,
-            depth_write_enabled: Some(true),
-            depth_compare: Some(wgpu::CompareFunction::Always),
-            stencil: wgpu::StencilState::default(),
-            bias: wgpu::DepthBiasState::default(),
-        }),
-        multisample: wgpu::MultisampleState::default(),
-        multiview_mask: None,
-        cache: None,
-    });
-    let view = source.create_view(&Default::default());
-    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: None,
-        layout: &bgl,
-        entries: &[wgpu::BindGroupEntry {
-            binding: 0,
-            resource: wgpu::BindingResource::TextureView(&view),
-        }],
-    });
-    let depth_view = depth.create_view(&Default::default());
-    let mut encoder = device.create_command_encoder(&Default::default());
-    {
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: None,
-            color_attachments: &[],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &depth_view,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(0.0),
-                    store: wgpu::StoreOp::Store,
-                }),
-                stencil_ops: None,
-            }),
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &group, &[]);
-        pass.draw(0..3, 0..1);
-    }
-    gpu.queue.submit([encoder.finish()]);
-    depth
-}
-
-fn read_texture(
-    gpu: &Gpu,
-    tex: &wgpu::Texture,
-    bytes_per_pixel: u32,
-    aspect: wgpu::TextureAspect,
-) -> Vec<u8> {
-    let staging = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-        label: None,
-        size: u64::from(N * N * bytes_per_pixel),
-        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    let mut encoder = gpu.device.create_command_encoder(&Default::default());
-    encoder.copy_texture_to_buffer(
-        wgpu::TexelCopyTextureInfo {
-            texture: tex,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect,
-        },
-        wgpu::TexelCopyBufferInfo {
-            buffer: &staging,
-            layout: wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(N * bytes_per_pixel),
-                rows_per_image: Some(N),
-            },
-        },
-        wgpu::Extent3d {
-            width: N,
-            height: N,
-            depth_or_array_layers: 1,
-        },
-    );
-    gpu.queue.submit([encoder.finish()]);
-    map(gpu, &staging)
-}
-
-fn read_buffer(gpu: &Gpu, src: &wgpu::Buffer, size: u64) -> Vec<u8> {
-    let staging = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-        label: None,
-        size,
-        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    let mut encoder = gpu.device.create_command_encoder(&Default::default());
-    encoder.copy_buffer_to_buffer(src, 0, &staging, 0, size);
-    gpu.queue.submit([encoder.finish()]);
-    map(gpu, &staging)
-}
-
-fn map(gpu: &Gpu, staging: &wgpu::Buffer) -> Vec<u8> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    staging
-        .slice(..)
-        .map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
-    let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
-    rx.recv().unwrap().unwrap();
-    let data = staging
-        .slice(..)
-        .get_mapped_range()
-        .expect("mapped")
-        .to_vec();
-    staging.unmap();
-    data
-}
-
-fn f16_to_f32(h: u16) -> f32 {
-    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
-    let exp = ((h >> 10) & 0x1f) as i32;
-    let mant = (h & 0x3ff) as f32;
-    match exp {
-        0 => sign * mant * 2f32.powi(-24),
-        31 => sign * f32::INFINITY,
-        _ => sign * (1.0 + mant / 1024.0) * 2f32.powi(exp - 15),
-    }
-}
-
-fn f16s(bytes: &[u8], pixel: usize) -> [f32; 4] {
-    let mut out = [0.0; 4];
-    for (i, o) in out.iter_mut().enumerate() {
-        let at = pixel * 8 + i * 2;
-        *o = f16_to_f32(u16::from_le_bytes([bytes[at], bytes[at + 1]]));
-    }
-    out
-}
-
-/// Attribute rows (16 B per vertex): normal (0,0,1) snorm8x4, tangent (1,0,0)
-/// with bitangent sign +, uv0 f16x2, uv1 zero.
-fn attr_rows(uv: [[u16; 2]; 3]) -> Vec<[u8; 16]> {
-    let mut rows = Vec::new();
-    for i in 0..3 {
-        let mut r = [0u8; 16];
-        r[0..4].copy_from_slice(&(127u32 << 16).to_le_bytes());
-        r[4..8].copy_from_slice(&(127u32 | (127 << 24)).to_le_bytes());
-        r[8..12]
-            .copy_from_slice(&(u32::from(uv[i][0]) | (u32::from(uv[i][1]) << 16)).to_le_bytes());
-        rows.push(r);
-    }
-    rows
-}
-
-fn object_row(material_slot: u32) -> Vec<u32> {
-    let mut row = vec![0u32; 60];
-    row[2] = material_slot;
-    let identity = Mat4::IDENTITY.to_cols_array();
-    for i in 0..16 {
-        row[4 + i] = identity[i].to_bits();
-        row[20 + i] = identity[i].to_bits();
-    }
-    // normal_mat rows (vec4 each)
-    for (r, base) in [36usize, 40, 44].into_iter().enumerate() {
-        row[base + r] = 1.0f32.to_bits();
-    }
-    row
-}
-
-fn material(base_color: [f32; 4], class: u32) -> [u32; 24] {
-    let mut m = [0u32; 24];
-    for (i, v) in base_color.iter().enumerate() {
-        m[i] = v.to_bits();
-    }
-    m[8] = 0.5f32.to_bits(); // roughness
-    m[9] = 0.1f32.to_bits(); // metallic
-    m[10] = 1.5f32.to_bits();
-    m[11] = 0.5f32.to_bits();
-    for slot in &mut m[12..17] {
-        *slot = u32::MAX; // NO_TEXTURE
-    }
-    m[19] = class;
-    m
-}
 
 #[test]
 fn resolve_bin_shade_and_final_depth() {
@@ -434,7 +106,11 @@ fn resolve_bin_shade_and_final_depth() {
         storage,
     );
     let mut rows = object_row(0);
-    rows.extend(object_row(1));
+    let mut row_b = object_row(1);
+    // Section 1's row names the clear-coat class (`StaticObjectRow::material_class`),
+    // as the scene join writes the key the drawers bin by.
+    row_b[55] = 1;
+    rows.extend(row_b);
     let static_objects = init("static_objects", bytemuck::cast_slice(&rows), storage);
     let mut mat_a = material([0.8, 0.4, 0.2, 1.0], 0);
     mat_a[12] = 0; // base colour texture 0 (white): exercises textureSampleGrad
@@ -462,6 +138,10 @@ fn resolve_bin_shade_and_final_depth() {
     upload(&gpu, &white, &vec![255u8; (N * N * 4) as usize], 4);
     let white_view = white.create_view(&Default::default());
     let sampler = device.create_sampler(&wgpu::SamplerDescriptor::default());
+    let entries = helio_mats::create_identity_entries(device, binding.max_textures);
+    let graph_textures = helio_mats::create_empty_graph_textures(device);
+    let demand = helio_mats::create_demand_buffer(device, binding.max_textures);
+    let feedback = helio_mats::create_feedback_buffer(device);
     let views: Vec<&wgpu::TextureView> = (0..binding.max_textures).map(|_| &white_view).collect();
 
     // ── raster results, simulated on the CPU ──
@@ -584,6 +264,7 @@ fn resolve_bin_shade_and_final_depth() {
             VgShadeInputs {
                 camera: &camera,
                 static_objects: &static_objects,
+                composed: None,
                 coordinate_spaces: &coordinate_spaces,
                 coordinate_spaces_prev: &coordinate_spaces,
                 materials: &materials,
@@ -591,6 +272,11 @@ fn resolve_bin_shade_and_final_depth() {
                     material_textures: &material_textures,
                     texture_views: &views,
                     sampler: &sampler,
+                    entries: &entries,
+                    graph_textures: &graph_textures,
+                    demand: &demand,
+                    feedback: &feedback,
+                    feedback_origin: [0, 0],
                     version: 1,
                 },
                 visible: &visible,
@@ -612,7 +298,12 @@ fn resolve_bin_shade_and_final_depth() {
             }
         };
     }
-    let mut pass = VgShade::new(device);
+    let mut pass = VgShade::new(device, &gpu.queue);
+    // The frame's programs, as the graph pass lists them from the rows' keys.
+    let mut programs = helio_mats::MaterialPrograms::default();
+    let clear_coat = programs.index(helio_mats::MaterialProgram { template: 1, graph_hash: 0 });
+    pass.set_programs(&programs);
+    pass.compile_programs(device);
     let mut encoder = device.create_command_encoder(&Default::default());
     pass.encode(
         device,
@@ -712,33 +403,18 @@ fn resolve_bin_shade_and_final_depth() {
         );
     }
 
-    // ── binning ──
-    let bins = read_buffer(&gpu, pass.bins_buffer(), 16 * 16);
+    // ── each pixel's program, and a bin a program ──
     let word = |b: &[u8], i: usize| u32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap());
-    assert_eq!(word(&bins, 1) as usize, in_a, "bin 0 count");
-    assert_eq!(word(&bins, 4 + 1) as usize, in_b, "bin 1 count");
-    assert_eq!(word(&bins, 0), 0);
-    assert_eq!(word(&bins, 4) as usize, in_a, "bin 1 starts after bin 0");
-    let args = read_buffer(&gpu, pass.dispatch_args_buffer(), 16 * 16);
-    assert_eq!(word(&args, 0) as usize, in_a.div_ceil(64));
-    assert_eq!(word(&args, 4) as usize, in_b.div_ceil(64));
-    assert_eq!(word(&args, 8), 0, "empty bin dispatches nothing");
-    let list = read_buffer(
-        &gpu,
-        pass.pixel_list_buffer().unwrap(),
-        u64::from(N * N * 4),
-    );
-    let mut seen = std::collections::HashSet::new();
-    for slot in 0..(in_a + in_b) {
-        let pixel = word(&list, slot) as usize;
-        assert!(seen.insert(pixel), "pixel {pixel} listed twice");
-        let want_bin = expect[pixel].as_ref().expect("listed pixel is VG").tri;
-        assert_eq!(
-            usize::from(slot >= in_a),
-            want_bin,
-            "pixel {pixel} in the wrong bin"
-        );
+    let pixel_programs = read_buffer(&gpu, pass.pixel_program_buffer().unwrap(), u64::from(N * N * 4));
+    for i in 0..(N * N) as usize {
+        let want = match &expect[i] {
+            Some(e) if e.tri == 0 => 0,
+            Some(_) => clear_coat,
+            None => u32::MAX,
+        };
+        assert_eq!(word(&pixel_programs, i), want, "pixel {i}: program");
     }
+    assert_eq!(pass.bin_count(), 2, "the table-driven program and the clear coat's");
 
     // ── shaded G-buffer ──
     let albedo_px = read_texture(&gpu, &albedo, 4, wgpu::TextureAspect::All);
@@ -864,7 +540,8 @@ fn resolve_bin_shade_and_final_depth() {
             N,
             N,
             &inputs!(Some(helio_pass_vg_shade::VgShadeDebug {
-                view,
+                mode: view.id(),
+                switch_pixels: 0.0,
                 stream: helio_vg_stream::VgStreamBuffers {
                     page_pool: &pages,
                     residency: &residency,
@@ -921,7 +598,8 @@ fn resolve_bin_shade_and_final_depth() {
         N,
         N,
         &inputs!(Some(helio_pass_vg_shade::VgShadeDebug {
-            view: D::VgMask,
+            mode: D::VgMask.id(),
+            switch_pixels: 0.0,
             stream: helio_vg_stream::VgStreamBuffers {
                 page_pool: &pages,
                 residency: &residency,
@@ -971,7 +649,8 @@ fn resolve_bin_shade_and_final_depth() {
         N,
         N,
         &inputs!(Some(helio_pass_vg_shade::VgShadeDebug {
-            view: D::RayVsRaster,
+            mode: D::RayVsRaster.id(),
+            switch_pixels: 0.0,
             stream: helio_vg_stream::VgStreamBuffers {
                 page_pool: &pages,
                 residency: &residency,

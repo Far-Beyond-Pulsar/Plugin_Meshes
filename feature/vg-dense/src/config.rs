@@ -174,6 +174,18 @@ impl DenseConfig {
 const COMMON: &str = include_str!("../shaders/common.wgsl");
 const INPUTS: &str = include_str!("../shaders/inputs.wgsl");
 
+/// [`INPUTS`] with its object accessor `dense_object` (plain and composed rows,
+/// `helio_vg_format::object_row_wgsl`) and the composed parts' rules
+/// (`helio_vg_format::composed`).
+fn inputs() -> String {
+    [
+        INPUTS.to_string(),
+        helio_vg_format::object_row_wgsl("dense_object", "DenseObject", "vg_objects", "vg_composed_objects"),
+        helio_vg_format::composed::wgsl(),
+    ]
+    .join("\n")
+}
+
 /// Group 0 bindings 3 (page pool) and 4 (asset quant) read by the shared decode.
 fn decode_bindings() -> String {
     helio_vg_format::decode_bindings_wgsl(0, 3, 4)
@@ -215,7 +227,7 @@ pub fn bin_source(cfg: &DenseConfig) -> String {
         COMMON,
         &decode_bindings(),
         helio_vg_format::DECODE_WGSL,
-        INPUTS,
+        &inputs(),
         BOUNDS,
         BIN,
     ])
@@ -235,7 +247,7 @@ pub fn footprint_source(cfg: &DenseConfig) -> String {
         COMMON,
         &decode_bindings(),
         helio_vg_format::DECODE_WGSL,
-        INPUTS,
+        &inputs(),
         BOUNDS,
         FOOTPRINT,
     ])
@@ -257,7 +269,7 @@ const BIN_SW_BIN: u32 = {}u;
         COMMON,
         &decode_bindings(),
         helio_vg_format::DECODE_WGSL,
-        INPUTS,
+        &inputs(),
         BOUNDS,
         COLLECT,
     ])
@@ -271,7 +283,7 @@ pub fn peel_source(cfg: &DenseConfig) -> String {
         COMMON,
         &decode_bindings(),
         helio_vg_format::DECODE_WGSL,
-        INPUTS,
+        &inputs(),
         &peel_variant(false),
     ])
 }
@@ -312,7 +324,7 @@ pub fn peel_masked_source(cfg: &DenseConfig, binding: helio_mats::MaterialBindin
             COMMON,
             &decode_bindings(),
             helio_vg_format::DECODE_WGSL,
-            INPUTS,
+            &inputs(),
             &alpha,
             helio_mats::vg_alpha::WGSL,
             helio_mats::vg_alpha::UV_WGSL,

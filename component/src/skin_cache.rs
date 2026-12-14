@@ -27,11 +27,11 @@
 //!   own). Compute: the vertices of the instances posed this frame. CPU: the
 //!   instances whose component changed.
 //!
-//! How others do it: Unreal's GPU skin cache (required by its ray tracing)
+//! How others do it: another engine's GPU skin cache (required by its ray tracing)
 //! writes each skinned primitive's positions and tangents once a frame in
 //! compute and keeps the previous frame's positions for velocity; the
 //! raster and the ray-tracing geometry both read it. Frostbite and Decima
-//! pre-skin in compute as well. Unreal sizes its cache with a memory budget
+//! pre-skin in compute as well. another engine sizes its cache with a memory budget
 //! and falls back to vertex-shader skinning past it (a second skinning path);
 //! this cache holds every resident instance, so there is one path, and the
 //! lever on its memory is the skinned meshes' level of detail (open).

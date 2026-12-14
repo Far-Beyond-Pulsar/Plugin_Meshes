@@ -8,7 +8,9 @@ license = "MIT OR Apache-2.0"
 [dependencies]
 helio-frame-api = { workspace = true }
 helio-light-api = { workspace = true }
+helio-mesh-api = { workspace = true }
 helio-core = { workspace = true }
+helio-tasks = { workspace = true }
 helio-mats = { workspace = true }
 helio-pass-gbuffer = { workspace = true }
 helio-vg-format = { workspace = true }

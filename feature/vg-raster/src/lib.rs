@@ -70,6 +70,7 @@
 pub mod abi;
 pub mod graph;
 mod pass;
+mod probe;
 pub mod reference;
 pub mod shaders;
 pub mod stream;

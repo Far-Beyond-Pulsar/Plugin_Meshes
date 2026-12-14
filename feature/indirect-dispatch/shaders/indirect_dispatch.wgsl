@@ -1,4 +1,5 @@
 //!use helio_prelude
+//!use mesh_representation
 // GPU frustum culling + indirect draw command generation.
 // O(1) CPU cost: one dispatch, all culling on GPU.
 
@@ -7,9 +8,10 @@ struct CullUniforms {
     frustum_planes: array<vec4<f32>, 6>,
     // Rows `draw_calls` holds. The indirect dispatch covers the live groups.
     draw_capacity: u32,
+    view_height: f32,
+    // `helio_mesh_api::ImpostorSwitch::pixels`.
+    impostor_switch: f32,
     _pad0: u32,
-    _pad1: u32,
-    _pad2: u32,
 }
 
 struct GpuInstance {
@@ -127,6 +129,8 @@ const INSTANCE_FLAG_ALWAYS_VISIBLE: u32 = 4u;
 /// Mirrors `helio_mesh_api::INSTANCE_FLAG_CLASSIC_SUPPRESSED`: another
 /// renderer (virtual geometry) draws this instance in the main view.
 const INSTANCE_FLAG_CLASSIC_SUPPRESSED: u32 = 16u;
+/// Mirrors `helio_mesh_api::INSTANCE_FLAG_IMPOSTOR_READY`.
+const INSTANCE_FLAG_IMPOSTOR_READY: u32 = 128u;
 
 struct TransformedAabb {
     lo: vec3<f32>,
@@ -216,6 +220,12 @@ fn main(
         }
         let aabb = aabbs[slot_idx];
         let result = test_instance(inst, aabb);
+        // A ready impostor draws it in this view instead (the impostor cull
+        // asks the same function).
+        if (inst.flags & INSTANCE_FLAG_IMPOSTOR_READY) != 0u
+            && mesh_impostor_takes(cameras[0], result.world_center, inst.bounds.w, cull.view_height, cull.impostor_switch) {
+            continue;
+        }
         if result.visible {
             let slot = atomicAdd(&wg_counter, 1u);
             compacted_indices[dc.first_instance + slot] = slot_idx;

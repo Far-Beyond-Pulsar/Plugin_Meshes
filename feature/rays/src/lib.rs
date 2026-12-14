@@ -40,7 +40,7 @@
 //! the hits of one material program ([`surfaces`]).
 //!
 //! How others do it: DXR and Vulkan ray-tracing pipelines run a closest-hit
-//! shader per hit group (Unreal's ray-tracing materials, RTXPT), which sees
+//! shader per hit group (another engine's ray-tracing materials, RTXPT), which sees
 //! the instance's transform and writes a payload; wavefront tracers split
 //! intersection from shading through a hit buffer and keep the instance
 //! table on the GPU (Laine et al. 2013), as this tracer does.
@@ -50,13 +50,16 @@
 //! groups made when their inputs change, one 16-byte uniform written a
 //! frame.
 
+pub mod canopy_sky;
 pub mod emitters;
 pub mod feature;
+pub mod ground;
 mod settings;
 pub mod surfaces;
 pub use feature::MeshRays;
-pub use settings::{RayTracingSettings, RAY_TRACING};
-pub use surfaces::{HitPrograms, MeshHitSurfacePass, MeshHitSurfaces, MAX_HIT_PROGRAMS};
+pub use ground::{GroundBindings, MeshGround, MeshGroundPass};
+pub use settings::{CanopyReturn, RayTracingSettings, RAY_TRACING};
+pub use surfaces::{HitPrograms, MeshHitSurfacePass, MeshHitSurfaces};
 
 use std::sync::Arc;
 
@@ -105,10 +108,7 @@ const FRAME_BYTES: u64 = std::mem::size_of::<GpuFrame>() as u64;
 /// Whether `device` can trace rays against meshes (hardware ray queries and
 /// a TLAS).
 pub fn mesh_rays_supported(device: &wgpu::Device) -> bool {
-    device
-        .features()
-        .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
-        && device.limits().max_tlas_instance_count > 0
+    helio_mesh_api::ray_queries_supported(device)
 }
 
 /// The meshes' tracer's name (`stream::id_of`).
@@ -226,12 +226,13 @@ pub fn shader_source(binding: MaterialBindingConfig) -> String {
 }
 
 /// What the shader resolves (`//!use` markers).
-pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 5] = [
+pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 6] = [
     helio_frame_api::rays::stream::SNIPPET,
     helio_frame_api::sampling::HASH_SNIPPET,
     helio_mesh_api::RAY_ROWS_SNIPPET,
     helio_mesh_api::MESH_VERTEX_DECODE_SNIPPET,
     helio_mesh_api::RAY_SURFACE_SNIPPET,
+    helio_mesh_api::RAY_CUT_OUT_SNIPPET,
 ];
 
 pub(crate) fn storage(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {

@@ -1,0 +1,63 @@
+[package]
+name = "clade_editor"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Meshes (pulsar.meshes): the Clade editor -- views an instanced plant (.plantsrc) or its cooked Clade (.clade): its parts, levels, materials and the cook's state. Registered by the plugin's root behind `editor`"
+
+[dependencies]
+# The plant's files and what the cook decided (`helio_clade_build::report`).
+helio-clade-format = { workspace = true }
+helio-clade-build = { workspace = true }
+# Where the cooked and composed files are kept, and whether they are current (the preparer's own test).
+meshes_component = { workspace = true, features = ["prepare"] }
+engine_fs = { workspace = true }
+editor_task_queue = { workspace = true }
+# Recook: asks the asset preparer to cook this plant (`prepare_asset`).
+asset_preparation = { workspace = true }
+# The editor provider, the dock and the panels.
+plugin_manager = { workspace = true }
+plugin_editor_api = { workspace = true, features = ["editor"] }
+pulsar_install_layout = { workspace = true }
+gpui-ce = { workspace = true }
+ui = { workspace = true }
+ui_common = { workspace = true }
+# The engine's one look for rows of values (`prims::style`, as the properties panel and the SceneDB
+# Inspector draw them); `ui_common` already turns the feature on.
+pulsar_reflection = { workspace = true, features = ["prims-gpui"] }
+serde_json = { workspace = true }
+# The session's settings (the preview's forced level is a session override, never written).
+engine_state = { workspace = true }
+# The `clade` settings group's table (keys, ranges, defaults) the Settings panel lists, and the project file it writes.
+helio-settings = { workspace = true }
+# The impostors settings group (the Impostors page lists it).
+helio-pass-impostor = { workspace = true }
+toml = { workspace = true }
+# Re-pointing the preview's layer component at a new file (`set_component_property`), no renderer rebuild.
+pulsar_world_registry = { workspace = true }
+# The renderer's own Clade frame report (`helio_vg_format::report`), shown when it is bound.
+helio-vg-format = { workspace = true }
+# The renderer's VG runtime (a handle cloned out of the preview's renderer, `clade_report`).
+helio-vg-stream = { workspace = true }
+# The preview viewport (feature `preview`): the render runtime, its surface, the stored-foliage layer.
+engine_backend = { workspace = true, optional = true }
+ui_helio_viewport = { workspace = true, optional = true }
+helio-foliage-api = { workspace = true, optional = true }
+wgpu = { workspace = true, optional = true }
+parking_lot = { workspace = true, optional = true }
+pulsar_plugins = { workspace = true, optional = true }
+tracing = { workspace = true }
+
+[features]
+# The preview viewport (`src/preview.rs`): a private Helio renderer drawing the plant's placements
+# through the stored-foliage path (`.agents/CLADE_EDITOR_PLAN.md`, D5). Editor only: this crate is
+# linked behind the meshes plugin's `editor` feature.
+default = ["preview"]
+preview = ["dep:engine_backend", "dep:ui_helio_viewport", "dep:helio-foliage-api", "dep:wgpu", "dep:parking_lot", "dep:pulsar_plugins"]
+
+[dev-dependencies]
+# Headless UI tests (`src/ui_tests.rs`): GPUI's test context.
+gpui-ce = { workspace = true, features = ["test-support"] }
+
+[lints]
+workspace = true

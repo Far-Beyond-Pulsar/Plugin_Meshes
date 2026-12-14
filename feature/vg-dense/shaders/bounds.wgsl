@@ -16,15 +16,21 @@ struct TileRect {
 fn cluster_tile_rect(v: VgVisibleCluster, c: VgCluster) -> TileRect {
     var out: TileRect;
     out.ok = false;
-    let m = dense_xform(v);
+    let m = dense_xform(v, c);
     let wc = (m * vec4<f32>(c.sphere.xyz, 1.0)).xyz;
     let sc = max(length(m[0].xyz), max(length(m[1].xyz), length(m[2].xyz)));
-    let r = c.sphere.w * sc;
+    var r = c.sphere.w * sc;
     let vp = params.view_proj;
     let cc = vp * vec4<f32>(wc, 1.0);
     let lx = length(vec3<f32>(vp[0][0], vp[1][0], vp[2][0]));
     let ly = length(vec3<f32>(vp[0][1], vp[1][1], vp[2][1]));
     let lw = length(vec3<f32>(vp[0][3], vp[1][3], vp[2][3]));
+    // A composed cluster's parts may reach past its sphere when enlarged: by
+    // that many pixels at its nearest depth.
+    let near_w = cc.w - r * lw;
+    if near_w > 1.0e-4 {
+        r = r + dense_growth_px(v, c) * near_w / max(ly * 0.5 * f32(params.viewport.y), 1.0e-6);
+    }
     let wmin = cc.w - r * lw;
     let wmax = cc.w + r * lw;
     if wmax <= 0.0 { return out; }

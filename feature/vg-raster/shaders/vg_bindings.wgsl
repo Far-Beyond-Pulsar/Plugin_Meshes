@@ -1,4 +1,5 @@
 //!use helio_prelude
+//!use mesh_representation
 // Group 0 of every virtual-geometry raster kernel: the scene-side inputs.
 // Prepended after `helio_vg_format::WGSL`; `vg_page_pool` / `vg_asset_quant`
 // (bindings 1 and 2) are declared by `helio_vg_format::decode_bindings_wgsl`
@@ -12,6 +13,10 @@
 //   vg_visible     helio-pass-vg-cull `visible_clusters`: {instance, cluster_slot}
 //   vg_instances   `vg_instances` (GpuVgInstance rows)
 //   vg_objects     scene join `static_objects` (240-byte / 60-word rows)
+//   vg_composed_objects  the rows `VG_INST_COMPOSED` instances index (same layout)
+//   vg_composed_parts    their part rows and this frame's thinning
+//                        (`helio_vg_format::composed`)
+// Object rows are read through `vg_object` (`helio_vg_format::object_row_wgsl`).
 
 
 // Row of the scene join's `static_objects` buffer (`StaticObjectComponent`,
@@ -27,15 +32,23 @@ struct VgRasterParams {
     height:       u32,
     tiles_x:      u32,
     tiles_y:      u32,
-    // bit 0: cull back faces (software tiers; Tier 1 culls in the pipeline).
+    // bit 0: cull back faces (software tiers; Tier 1 culls in the pipeline); bit 1: count tiles.
     flags:        u32,
     tile_bin_cap: u32,
     view_index:   u32,
     // Word offset of `{first, count}` of the software bin in `vg_sw_meta`.
     sw_meta_word: u32,
+    // `ImpostorSwitch::pixels` and `dissolve_band`; the band is 0 unless the
+    // view dissolves its instances into impostors.
+    switch_pixels: f32,
+    dissolve_band: f32,
+    _pad0:        u32,
+    _pad1:        u32,
 }
 
 const VG_FLAG_CULL_BACK: u32 = 1u;
+// Bit 1: the software kernels count tile triangles and hits into `tile_counters`.
+const VG_FLAG_COUNT_TILES: u32 = 2u;
 // Workgroups per row of the indirect software dispatch (cull `SW_GROUP_WIDTH`).
 const VG_SW_ROW: u32 = 32768u;
 
@@ -45,15 +58,38 @@ const VG_SW_ROW: u32 = 32768u;
 @group(0) @binding(4) var<storage, read> vg_instances: array<VgInstance>;
 @group(0) @binding(5) var<storage, read> vg_objects:   array<VgObject>;
 @group(0) @binding(6) var<uniform>       vg_params:    VgRasterParams;
+@group(0) @binding(7) var<storage, read> vg_composed_objects: array<VgObject>;
+@group(0) @binding(8) var<storage, read> vg_composed_parts: VgComposedTable;
 
-fn vg_object_transform(vis: VgVisibleCluster) -> mat4x4<f32> {
-    let t = vg_objects[vg_instances[vis.instance].object_row].transform;
+fn vg_object_matrix(row: VgObject) -> mat4x4<f32> {
+    let t = row.transform;
     return mat4x4<f32>(
         vec4<f32>(t[0][0], t[0][1], t[0][2], t[0][3]),
         vec4<f32>(t[1][0], t[1][1], t[1][2], t[1][3]),
         vec4<f32>(t[2][0], t[2][1], t[2][2], t[2][3]),
         vec4<f32>(t[3][0], t[3][1], t[3][2], t[3][3]),
     );
+}
+
+// The transform of cluster `cl`'s object: what places its vertices, except a
+// composed instance's, whose parts are placed per vertex (`vg_vertex_transform`).
+fn vg_cluster_transform(vis: VgVisibleCluster, cl: VgCluster) -> mat4x4<f32> {
+    return vg_object_matrix(vg_object(vg_instances[vis.instance], 0u));
+}
+
+// The matrix that places local vertex `v` of cluster `cl` (slot `cs`), `m` the
+// cluster's `vg_cluster_transform`: `m` itself, or for a composed instance `m`
+// times the vertex's part's placement (`vg_composed_place`: its enlargement, or
+// collapsed when thinned out; the cull's and shade's rule).
+fn vg_vertex_transform(vis: VgVisibleCluster, cl: VgCluster, cs: u32, m: mat4x4<f32>, v: u32) -> mat4x4<f32> {
+    let inst = vg_instances[vis.instance];
+    if !vg_inst_composed(inst) {
+        return m;
+    }
+    let row = vg_object(inst, 0u);
+    let r = VgComposedRef(row.rest[VG_COMPOSED_ROW_PARTS_WORD - 20u], row.rest[VG_COMPOSED_ROW_RANK_WORD - 20u]);
+    let part = vg_cluster_part(cl) + vgd_vertex_part(cs, cl, v);
+    return vg_composed_matrix(r, part, m, vg_cameras[vg_params.view_index].view_proj, f32(vg_params.height));
 }
 
 // Winding flips under a negative-determinant (mirrored) transform, and in a
@@ -68,7 +104,7 @@ fn vg_is_mirrored(m: mat4x4<f32>) -> bool {
 // the cull sends every cluster crossing the plane there and drops the ones
 // wholly behind it.
 fn vg_view_clipped(world_pos: vec3<f32>) -> bool {
-    return helio_view_clipped(vg_cameras[vg_params.view_index], world_pos);
+    return helio_view_clipped(vg_cameras[vg_params.view_index].view_info.y, vg_cameras[vg_params.view_index].clip_plane, world_pos);
 }
 
 // The frame-space position of pixel (x, y) at reversed-Z depth `depth`.
@@ -88,4 +124,31 @@ fn vg_to_clip(m: mat4x4<f32>, p: vec3<f32>) -> vec4<f32> {
 
 fn vg_asset_of(vis: VgVisibleCluster) -> u32 {
     return vg_instances[vis.instance].asset_slot;
+}
+
+
+// Whether the pipeline tests the dissolve (`dissolve_constants`): only a switch
+// with a band does, so the default raster is the one without the test.
+override VG_DISSOLVE: bool = false;
+
+// Whether the impostor owns this pixel of `instance` in the switch's dissolve
+// band (`mesh_dissolve_level`), so the clusters draw nothing there. A ready
+// impostor draws the complementary pixels (`impostor_gbuffer.wgsl` asks
+// `mesh_dissolve_keeps_impostor` of the same instance key).
+fn vg_dissolved(instance: u32, pixel: vec2<i32>) -> bool {
+    if !VG_DISSOLVE {
+        return false;
+    }
+    let inst = vg_instances[instance];
+    if (inst.flags & VG_INST_IMPOSTOR) == 0u {
+        return false;
+    }
+    // The object row's `bounds` (words 48..52 of the row).
+    let rest = vg_object(inst, 0u).rest;
+    let center = vec3<f32>(bitcast<f32>(rest[28]), bitcast<f32>(rest[29]), bitcast<f32>(rest[30]));
+    let camera = vg_cameras[vg_params.view_index];
+    let ratio = mesh_impostor_switch_ratio(camera, bitcast<f32>(rest[31]),
+        distance(center, camera.position_near.xyz), f32(vg_params.height), vg_params.switch_pixels);
+    let level = mesh_dissolve_level(ratio, vg_params.dissolve_band);
+    return !mesh_dissolve_keeps_geometry(vec2<u32>(pixel), mesh_dissolve_key(center), level);
 }

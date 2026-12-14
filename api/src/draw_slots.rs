@@ -14,6 +14,15 @@
 //! their slot as a per-instance vertex attribute at [`DRAW_SLOT_LOCATION`],
 //! read from an identity buffer (`[0, 1, 2, …]`) that [`DrawSlots`] keeps
 //! large enough for the array the slot indexes.
+//!
+//! The rule for every GPU-driven draw: an indirect draw whose vertex shader
+//! indexes data with `@builtin(instance_index)` and whose args carry a nonzero
+//! `first_instance` reads the wrong rows on DX12 without indirect-call
+//! validation (the editor's `InstanceFlags::empty()`). Take the slot from this
+//! module, or write `first_instance = 0` and bind the base as a stride-0
+//! instance-rate attribute (as `helio-pass-vg-raster` does with each bin's
+//! range word). A test of such a draw creates its instance with
+//! `InstanceFlags::empty()`; the default flags hide the bug.
 
 /// Bytes per `GpuInstanceData` (helio-pass-object-batch), for passes whose
 /// slot indexes the instance buffer itself.

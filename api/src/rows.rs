@@ -140,7 +140,7 @@ pub const BONE_PALETTE: helio_core::PoolContract<[[f32; 4]; 4]> =
 /// The normal and tangent are octahedral, 16 bits an axis (the frame's
 /// unit-vector packing, `helio_frame_api::rays::stream::pack_unit` /
 /// `scene_pack_unit`): finer than the vertex shaders' float blend shows on a
-/// specular lobe, as Unreal's skin cache moved to 16-bit tangents. The
+/// specular lobe, as other engines' skin caches moved to 16-bit tangents. The
 /// tangent's handedness stays the mesh vertex's bitangent sign. `previous`
 /// is the position the cache held before this frame's pose, for motion
 /// vectors.

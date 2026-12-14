@@ -3,7 +3,9 @@
 //! virtual-geometry host (builds, caches and streams the cluster assets of
 //! static meshes with `virtual_geometry` set, and swaps their error-bounded
 //! fallbacks in for their full classic geometry; its runtime feeds the VG
-//! passes), the authored LOD selection, the skin cache
+//! passes), the impostor host ([`crate::impostor_host`]: atlases of the
+//! static meshes with `impostor` set), the authored LOD selection, the skin
+//! cache
 //! ([`crate::skin_cache`]: every drawer's and the ray-traced scene's skinned
 //! vertices) and the ray-traced scene ([`crate::ray_scene`]).
 //!
@@ -24,12 +26,42 @@ use helio_core::SceneDerivation;
 use pulsar_scenedb::gpu::{BufferKey, GpuMirrorHandle};
 
 use crate::authored_lod::{AuthoredLodKeys, AuthoredLodSelection};
+use crate::impostor_host::ImpostorHost;
+use crate::owned_geometry_host::OwnedGeometryHost;
 use crate::vg_settings::{VirtualGeometryMode, VirtualGeometrySettings};
 use crate::virtual_geometry_host::VirtualGeometryHost;
+
+/// The project's impostor settings.
+fn impostor_settings() -> helio_pass_impostor::ImpostorSettings {
+    use engine_backend::subsystems::render::helio_renderer::project_settings;
+    helio_pass_impostor::ImpostorSettings::from_settings(&project_settings::resolved(
+        &helio_pass_impostor::IMPOSTORS,
+    ))
+}
+
+/// The project's `clade` settings (near composed plants).
+fn clade_settings() -> crate::clade_settings::CladeSettings {
+    use engine_backend::subsystems::render::helio_renderer::project_settings;
+    crate::clade_settings::CladeSettings::from_settings(&project_settings::resolved(
+        &crate::clade_settings::CLADE,
+    ))
+}
+
+/// The project's transparency settings (refraction, rough glass blur), a
+/// graph setting the transparent drawers read when the graph builds.
+fn transparency_settings() -> helio_pass_transparent::TransparencySettings {
+    use engine_backend::subsystems::render::helio_renderer::project_settings;
+    helio_pass_transparent::TransparencySettings::from_settings(&project_settings::resolved(
+        &helio_pass_transparent::TRANSPARENCY,
+    ))
+}
 
 /// One renderer's meshes part.
 pub struct MeshesHostPart {
     virtual_geometry: VirtualGeometryHost,
+    impostors: ImpostorHost,
+    /// The geometry of owners without mesh objects (stored foliage), held resident for them.
+    owned_geometry: OwnedGeometryHost,
     /// Replaces the project's virtual-geometry settings (tests, tools).
     settings_override: Option<VirtualGeometrySettings>,
     /// The ray-traced scene, made on the first frame (the renderer's
@@ -37,6 +69,9 @@ pub struct MeshesHostPart {
     ray_scene: RayScene,
     /// The skin cache, made with the renderer (its pipeline compiles then).
     skin_cache: Option<crate::skin_cache::SkinCache>,
+    /// Microseconds the last frame's impostor sync and virtual-geometry sync
+    /// took, reported with the frame's statistics.
+    sync_micros: [u64; 2],
 }
 
 enum RayScene {
@@ -50,9 +85,12 @@ impl MeshesHostPart {
     pub fn new() -> Self {
         Self {
             virtual_geometry: VirtualGeometryHost::new(),
+            impostors: ImpostorHost::new(),
+            owned_geometry: OwnedGeometryHost::new(),
             settings_override: None,
             ray_scene: RayScene::Pending,
             skin_cache: None,
+            sync_micros: [0; 2],
         }
     }
 
@@ -117,18 +155,33 @@ pub fn virtual_geometry_runtime(
         .map(|part| part.virtual_geometry_runtime())
 }
 
-/// The project's `project.virtual_geometry` settings as the runtime's.
+/// `renderer`'s impostor atlases, once it is built.
+pub fn impostor_runtime(
+    renderer: &engine_backend::subsystems::render::helio_renderer::HelioRenderer,
+) -> Option<&helio_pass_impostor::ImpostorRuntime> {
+    renderer
+        .host_part::<MeshesHostPart>()
+        .map(|part| part.impostors.runtime())
+}
+
+/// The project's `project.virtual_geometry` settings as the runtime's. `clade`: Clade is on
+/// (`clade.enabled`), which keeps the machinery running for its foliage runs when the project's
+/// mode is off; the ordinary meshes then stay classic ([`helio_vg_stream::VgRuntimeSettings::meshes`]).
 pub fn virtual_geometry_runtime_settings(
     settings: VirtualGeometrySettings,
+    clade: bool,
 ) -> helio_vg_stream::VgRuntimeSettings {
     let settings = settings.sanitized();
+    let (mode, meshes) = match settings.mode {
+        VirtualGeometryMode::Auto => (helio_vg_format::VgMode::Auto, true),
+        VirtualGeometryMode::ForceNonRtFallback => (helio_vg_format::VgMode::ForceNonRtFallback, true),
+        VirtualGeometryMode::ForceHwRaster => (helio_vg_format::VgMode::ForceHwRaster, true),
+        VirtualGeometryMode::Off if clade => (helio_vg_format::VgMode::Auto, false),
+        VirtualGeometryMode::Off => (helio_vg_format::VgMode::Off, false),
+    };
     helio_vg_stream::VgRuntimeSettings {
-        mode: match settings.mode {
-            VirtualGeometryMode::Auto => helio_vg_format::VgMode::Auto,
-            VirtualGeometryMode::ForceNonRtFallback => helio_vg_format::VgMode::ForceNonRtFallback,
-            VirtualGeometryMode::ForceHwRaster => helio_vg_format::VgMode::ForceHwRaster,
-            VirtualGeometryMode::Off => helio_vg_format::VgMode::Off,
-        },
+        mode,
+        meshes,
         tau_px: settings.tau_pixels,
         page_budget_mb: settings.page_budget_mb,
         max_visible_clusters: settings.max_visible_clusters,
@@ -143,7 +196,16 @@ pub fn virtual_geometry_runtime_settings(
 
 impl RenderHostPart for MeshesHostPart {
     fn configure(&mut self, config: helio::RendererConfig) -> helio::RendererConfig {
-        helio_pass_vg::with_virtual_geometry(config, self.virtual_geometry.runtime())
+        let config = helio_pass_vg::with_virtual_geometry(config, self.virtual_geometry.runtime());
+        let mut config =
+            helio_pass_impostor::with_impostors(config, self.impostors.runtime(), impostor_settings());
+        config.features.insert(transparency_settings());
+        config.features.insert(self.owned_geometry.link());
+        config
+    }
+
+    fn pipeline_installed(&mut self) {
+        self.virtual_geometry.runtime().graph_installed();
     }
 
     fn derivations(
@@ -168,6 +230,9 @@ impl RenderHostPart for MeshesHostPart {
             // frame, in `publish_frame`).
             Box::new(skin_buffers),
             self.virtual_geometry.asset_ready_derivation(device),
+            self.impostors.ready_derivation(device),
+            self.impostors.mean_derivation(device),
+            self.owned_geometry.derivation(device),
             self.virtual_geometry.instances_derivation(device),
             Box::new(AuthoredLodSelection::new(
                 device,
@@ -199,20 +264,71 @@ impl RenderHostPart for MeshesHostPart {
                 VirtualGeometrySettings::from_config(engine_state::settings::global_config())
             })
             .sanitized();
-        {
-            let scene = scene.read();
+        let clade = clade_settings();
+        let mirror = {
+            let scene = {
+                profiling::profile_scope!("meshes: scene read lock");
+                scene.read()
+            };
             let Some(mirror) = scene.world.gpu_mirror() else {
                 return;
             };
-            self.virtual_geometry.sync(
-                &scene.world,
-                mirror,
-                virtual_geometry_runtime_settings(settings),
-                settings.fallback_relative_error,
-            );
+            let live = {
+                profiling::profile_scope!("meshes: impostor settings");
+                impostor_settings()
+            };
+            self.impostors
+                .runtime()
+                .set_drawn_leaf_normals(live.drawn_leaf_normals);
+            self.impostors.runtime().set_cast_shadows(live.cast_shadows);
+            self.impostors.runtime().set_count_pixels(live.count_pixels);
+            self.impostors
+                .runtime()
+                .set_upload_budget(live.atlas_upload_bytes);
+            self.impostors
+                .runtime()
+                .set_traced_rate(live.traced_shadow_block);
+            self.impostors.set_bake_settings(live.bake);
+            {
+                profiling::profile_scope!("impostors.sync");
+                let started = std::time::Instant::now();
+                self.impostors.sync(&scene.world);
+                self.sync_micros[0] = started.elapsed().as_micros() as u64;
+            }
+            {
+                profiling::profile_scope!("virtual_geometry.sync");
+                let started = std::time::Instant::now();
+                self.virtual_geometry.sync(
+                    &scene.world,
+                    mirror,
+                    virtual_geometry_runtime_settings(settings, clade.enabled),
+                    settings.fallback_relative_error,
+                );
+                self.sync_micros[1] = started.elapsed().as_micros() as u64;
+            }
+            mirror.clone()
+        };
+        {
+            profiling::profile_scope!("owned_geometry.sync");
+            self.owned_geometry.sync(scene, &mirror, self.virtual_geometry.runtime(), clade);
+        }
+        if let RayScene::Ready(rays) = &mut self.ray_scene {
+            profiling::profile_scope!("ray_scene.stream");
+            rays.stream(&mirror);
         }
         if self.virtual_geometry.has_swaps() {
-            self.virtual_geometry.apply(&mut scene.write().world);
+            profiling::profile_scope!("virtual_geometry.apply");
+            let mut store = {
+                profiling::profile_scope!("virtual_geometry.apply: scene write lock");
+                scene.write()
+            };
+            // The budget keeps the write lock short; what is left is applied
+            // on the next frames (`has_swaps` stays true).
+            let budget = match settings.swap_budget_ms {
+                0 => std::time::Duration::MAX,
+                ms => std::time::Duration::from_millis(u64::from(ms)),
+            };
+            self.virtual_geometry.apply(&mut store.world, budget);
         }
     }
 
@@ -247,7 +363,10 @@ impl RenderHostPart for MeshesHostPart {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("Meshes: skin cache and ray-traced scene"),
         });
-        let scene = scene.read();
+        let scene = {
+            profiling::profile_scope!("meshes publish: scene read lock");
+            scene.read()
+        };
         let settings = {
             use engine_backend::subsystems::render::helio_renderer::project_settings;
             helio_pass_mesh_rays::RayTracingSettings::from_settings(&project_settings::resolved(
@@ -260,13 +379,25 @@ impl RenderHostPart for MeshesHostPart {
             view_proj: camera.view_proj_in(camera.eye),
             rays: settings,
         });
-        let skin_frame = skins.update(&scene.world, view.as_ref(), &queue, &mut encoder);
+        let skin_frame = {
+            profiling::profile_scope!("skin_cache.update");
+            skins.update(&scene.world, view.as_ref(), &queue, &mut encoder)
+        };
         let stats = renderer.frame_stats().clone();
         skins.report(&stats);
+        self.impostors.report(&stats);
         let geometry = self.virtual_geometry.geometry_bytes();
         stats.add_named(helio_mesh_api::stats::VG_FALLBACK_BYTES, geometry.fallback);
         stats.add_named(helio_mesh_api::stats::VG_CLASSIC_BYTES, geometry.classic);
+        stats.add_named(helio_mesh_api::stats::CPU_IMPOSTORS_SYNC_US, self.sync_micros[0]);
+        stats.add_named(
+            helio_mesh_api::stats::CPU_VIRTUAL_GEOMETRY_SYNC_US,
+            self.sync_micros[1],
+        );
         if let RayScene::Ready(rays) = &mut self.ray_scene {
+            profiling::profile_scope!("ray_scene.prepare");
+            let started = std::time::Instant::now();
+            rays.set_opaque_glass_shadows(transparency_settings().opaque_shadows);
             rays.prepare(
                 &scene.world,
                 renderer.world_origin(),
@@ -277,13 +408,23 @@ impl RenderHostPart for MeshesHostPart {
                 &mut encoder,
                 &stats,
             );
+            stats.add_named(
+                helio_mesh_api::stats::CPU_RAY_SCENE_PREPARE_US,
+                started.elapsed().as_micros() as u64,
+            );
         }
-        queue.submit([encoder.finish()]);
+        {
+            // The acceleration structure builds are encoded here.
+            profiling::profile_scope!("meshes publish: finish and submit");
+            queue.submit([encoder.finish()]);
+        }
         if let RayScene::Ready(rays) = &self.ray_scene {
             if let Some(scene_rays) = rays.scene_rays() {
                 renderer
                     .set_scene_payload(&helio_frame_api::rays::SCENE_RAYS, Arc::new(scene_rays));
                 renderer.set_scene_payload(&helio_mesh_api::RAY_PROGRAMS, rays.programs());
+                renderer
+                    .set_scene_payload(&helio_mesh_api::RAY_GROUND_ROWS, Arc::new(rays.ground_rows()));
             }
             match rays.emitters() {
                 Some(emitters) => {
@@ -336,7 +477,7 @@ mod tests {
             tier3: true,
             ..VirtualGeometrySettings::default()
         };
-        let runtime = virtual_geometry_runtime_settings(settings);
+        let runtime = virtual_geometry_runtime_settings(settings, false);
         assert_eq!(runtime.mode, helio_vg_format::VgMode::ForceHwRaster);
         assert_eq!(runtime.tau_px, 3.5);
         assert_eq!(runtime.prefetch_factor, 4.5);
@@ -351,14 +492,40 @@ mod tests {
         assert!(runtime.tier3);
     }
 
+    /// Clade has its own switch (the user's decision, 2026-12-10): with the project's mode off and
+    /// Clade on, the machinery runs (mode `Auto`) for the Clade foliage runs, but the ordinary meshes
+    /// stay classic (`meshes` false: their instances off, the renderer's decision for them no). With
+    /// Clade off and the mode off nothing runs; with the mode on, Clade changes nothing.
+    #[test]
+    fn clade_runs_the_machinery_with_the_mode_off_and_leaves_the_meshes_classic() {
+        let off = VirtualGeometrySettings { mode: VirtualGeometryMode::Off, ..VirtualGeometrySettings::default() };
+        let clade_only = virtual_geometry_runtime_settings(off, true);
+        assert_eq!(clade_only.mode, helio_vg_format::VgMode::Auto);
+        assert!(!clade_only.meshes);
+        let nothing = virtual_geometry_runtime_settings(off, false);
+        assert_eq!(nothing.mode, helio_vg_format::VgMode::Off);
+        assert!(!nothing.meshes);
+        let on = VirtualGeometrySettings { mode: VirtualGeometryMode::Auto, ..VirtualGeometrySettings::default() };
+        for clade in [false, true] {
+            let both = virtual_geometry_runtime_settings(on, clade);
+            assert_eq!(both.mode, helio_vg_format::VgMode::Auto);
+            assert!(both.meshes);
+        }
+        let runtime = helio_vg_stream::VgRuntime::new(clade_only);
+        assert_eq!(runtime.renderer_decision(), Some(false), "ordinary meshes keep their classic geometry");
+    }
+
     #[test]
     fn out_of_range_settings_are_clamped_before_they_are_forwarded() {
-        let runtime = virtual_geometry_runtime_settings(VirtualGeometrySettings {
-            prefetch_factor: 1000.0,
-            tile_density_limit: -4.0,
-            dense_sensitivity: 0.0,
-            ..VirtualGeometrySettings::default()
-        });
+        let runtime = virtual_geometry_runtime_settings(
+            VirtualGeometrySettings {
+                prefetch_factor: 1000.0,
+                tile_density_limit: -4.0,
+                dense_sensitivity: 0.0,
+                ..VirtualGeometrySettings::default()
+            },
+            false,
+        );
         assert_eq!(
             runtime.prefetch_factor,
             VirtualGeometrySettings::PREFETCH_FACTOR_RANGE.1

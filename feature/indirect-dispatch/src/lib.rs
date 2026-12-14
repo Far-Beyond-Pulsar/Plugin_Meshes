@@ -27,7 +27,11 @@ struct CullUniforms {
     frustum_planes: [[f32; 4]; 6], // 6 planes × 4 floats = 96 bytes
     /// Rows `draw_calls` holds; the dispatch itself covers the live groups.
     draw_capacity: u32,
-    _pad: [u32; 3],
+    /// Rows of the view, for the impostor test.
+    view_height: f32,
+    /// `ImpostorSwitch::pixels`.
+    impostor_switch: f32,
+    _pad: u32,
 }
 
 /// Below this many entries, `indirect_buf`/`compacted_indices_buf` still
@@ -57,14 +61,17 @@ pub struct IndirectDispatchPass {
     bind_group: Option<wgpu::BindGroup>,
     /// Tuple of raw buffer pointers used as a staleness key.
     bind_group_key: Option<[wgpu::Buffer; 8]>,
+    /// When a ready impostor takes an instance over, which this cull then skips.
+    impostor_switch: helio_mesh_api::ImpostorSwitch,
 }
 
 impl IndirectDispatchPass {
     pub fn new(device: &wgpu::Device, stats: &helio_core::FrameStats) -> Self {
-        let shader = helio_core::shader::module(
+        let shader = helio_core::shader::module_with(
             device,
             "IndirectDispatch Shader",
             helio_core::include_wgsl!("../shaders/indirect_dispatch.wgsl"),
+            &[helio_mesh_api::REPRESENTATION_SNIPPET],
         );
 
         let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -227,7 +234,15 @@ impl IndirectDispatchPass {
             instance_capacity: MIN_CAPACITY,
             bind_group: None,
             bind_group_key: None,
+            impostor_switch: Default::default(),
         }
+    }
+
+    /// Skip the instances a ready impostor takes over (`ImpostorSwitch`): only
+    /// in a graph with an impostor drawer, which draws them.
+    pub fn with_impostor_switch(mut self, switch: helio_mesh_api::ImpostorSwitch) -> Self {
+        self.impostor_switch = switch;
+        self
     }
 
     /// Grows `indirect_buf`/`compacted_indices_buf` to at least
@@ -343,7 +358,9 @@ impl RenderPass for IndirectDispatchPass {
         let uniforms = CullUniforms {
             frustum_planes: planes,
             draw_capacity: batch.group_capacity,
-            _pad: [0; 3],
+            view_height: ctx.height as f32,
+            impostor_switch: self.impostor_switch.pixels,
+            _pad: 0,
         };
         ctx.queue
             .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));

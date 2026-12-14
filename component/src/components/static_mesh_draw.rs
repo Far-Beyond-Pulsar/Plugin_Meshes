@@ -40,6 +40,8 @@ pub const MESH_FLAGS_BUFFER: &str = "static_mesh_draw_flags";
 /// words (low first), the identity of its virtual-geometry asset
 /// (`vg_asset_ready` rows are keyed by it); zero for no geometry.
 pub const MESH_VG_ASSET_BUFFER: &str = "static_mesh_draw_vg_asset";
+/// Each instance's impostor key, four `u32` words, zero for none.
+pub const MESH_IMPOSTOR_BUFFER: &str = "static_mesh_draw_impostor";
 
 /// One drawable section of a mesh instance: an index range of the mesh's
 /// own indices and the material slot it draws with.
@@ -67,8 +69,17 @@ pub struct StaticMeshDraw {
     pub flags: u32,
     #[gpu(buffer = "static_mesh_draw_vg_asset")]
     pub vg_asset: [u32; 4],
+    /// The mesh's [`crate::impostor_host::impostor_key`] (low word first),
+    /// zero when it has no impostor.
+    #[gpu(buffer = "static_mesh_draw_impostor")]
+    pub impostor: [u32; 4],
     #[gpu(buffer = "static_mesh_draw_sections")]
     pub sections: Vec<MeshSectionDraw>,
+}
+
+/// A 128-bit identity as a GPU row holds it: four words, low first.
+pub(crate) fn key_words(key: u128) -> [u32; 4] {
+    std::array::from_fn(|word| (key >> (32 * word)) as u32)
 }
 
 impl StaticMeshDraw {
@@ -101,16 +112,16 @@ impl StaticMeshDraw {
         if mesh.virtual_geometry {
             flags |= helio_mesh_api::INSTANCE_FLAG_VIRTUAL_GEOMETRY;
         }
+        let impostor = crate::impostor_host::impostor_key(mesh);
+        if impostor.is_some() {
+            flags |= helio_mesh_api::INSTANCE_FLAG_IMPOSTOR;
+        }
         let key = mesh.source_key().0;
         Self {
             bounds_local: mesh.bounds_local,
             flags,
-            vg_asset: [
-                key as u32,
-                (key >> 32) as u32,
-                (key >> 64) as u32,
-                (key >> 96) as u32,
-            ],
+            vg_asset: key_words(key),
+            impostor: key_words(impostor.unwrap_or(0)),
             sections,
         }
     }

@@ -1,0 +1,589 @@
+//! Real geometry for owners that draw meshes without an object each (stored foliage).
+//!
+//! ```text
+//! owner entity        OwnedGeometryWants([want, ..])      (a component, the owner's own)
+//! host, each frame    OwnedGeometryHost::sync              one holder entity a distinct mesh and
+//!                                                          materials: a StaticMeshComponent no
+//!                                                          object places, so the world binds the
+//!                                                          mesh into the shared pools and its
+//!                                                          materials into the materials' table
+//! host, each frame    resolve                              the holder's sections -> StaticObjectRow
+//!                                                          templates (pool ranges, material row,
+//!                                                          shading key), written into each want
+//! OwnedGeometryPublisher  OWNED_GEOMETRY, OWNED_GEOMETRY_SECTIONS   written when a row changed
+//! ```
+//!
+//! A holder is the one thing an owner's mesh needs of the world: pool residency and material
+//! rows exist only for components in it, and every other consumer already reads them from
+//! there (the ray scene, the impostor bake). It is one entity a distinct mesh, never one a plant,
+//! and no object places it, so the scene join writes no rows for it and nothing draws it.
+//!
+//! A row is published only when every section of its mesh has its geometry in the pools and its
+//! material resolved; until then the owner draws its plants as impostors, as it does for a type
+//! whose atlas is not resident. `asset_slot` stays [`OWNED_GEOMETRY_NOT_READY`]: virtual
+//! geometry for owners is a separate publication (`virtual_geometry_host`).
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use engine_backend::scene::SharedScene;
+use helio_core::{SceneDerivation, SceneDerivationContext, SceneDerivationOutput};
+use helio_mesh_api::{
+    OwnedComposedRow, OwnedGeometryInfo, OwnedGeometryLink, OwnedGeometryRow, OwnedGeometryWant, OwnedGeometryWants, OwnedPlacement,
+    OwnedSection, ShadingBucket, StaticObjectRow, OWNED_COMPOSED, OWNED_COMPOSED_PARTS, OWNED_GEOMETRY, OWNED_GEOMETRY_NOT_READY,
+    OWNED_GEOMETRY_ROW_BYTES, OWNED_GEOMETRY_SECTIONS, OWNED_PLACEMENTS,
+};
+use helio_vg_format::composed::{ComposedHeader, ComposedPart};
+use helio_vg_stream::VgRuntime;
+use pulsar_scenedb::gpu::GpuMirrorHandle;
+use pulsar_scenedb::{Entity, World};
+
+use crate::components::{StaticMeshComponent, StaticMeshDraw};
+use crate::mesh_materials::MeshMaterials;
+use crate::owned_composed_host::ComposedHolder;
+use crate::clade_settings::CladeSettings;
+use crate::virtual_geometry_instances::Output;
+
+const SECTION_ROW_BYTES: u64 = std::mem::size_of::<StaticObjectRow>() as u64;
+
+const IDENTITY: [[f32; 4]; 4] = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+
+/// One resolved section: its template and what the owner's CPU needs of it (its row is set when
+/// the table is laid out).
+#[derive(Clone, Debug, PartialEq)]
+struct Resolved {
+    template: StaticObjectRow,
+    material_class: u32,
+    graph_hash: u64,
+    bucket: ShadingBucket,
+}
+
+/// Syncs a holder is kept after no owner wants its mesh any more. A layer's flip or rebind takes its
+/// wants off and puts them back (possibly a sync apart): releasing the holder in between would drop
+/// the mesh, its materials and their textures, and every plant of the type would have nothing resident
+/// to draw until they are loaded again (measured: 3 to 3.5 s with no tree). About a second at the
+/// editor's ambient rate.
+pub const RELEASE_GRACE_SYNCS: u32 = 16;
+
+/// Which holders to release after this sync, and which are idle. `idle` is the count of syncs each
+/// holder has gone unwanted (the owner of the counts keeps it between calls).
+fn expire<'a>(
+    idle: &mut HashMap<u128, u32>,
+    held: impl Iterator<Item = &'a u128>,
+    wanted: impl Fn(u128) -> bool,
+) -> Vec<u128> {
+    let mut gone = Vec::new();
+    for &key in held {
+        if wanted(key) {
+            idle.remove(&key);
+        } else {
+            let count = idle.entry(key).or_insert(0);
+            *count += 1;
+            if *count > RELEASE_GRACE_SYNCS {
+                gone.push(key);
+            }
+        }
+    }
+    for key in &gone {
+        idle.remove(key);
+    }
+    gone
+}
+
+/// The mesh a holder entity stands for.
+struct Holder {
+    entity: Entity,
+    mesh_asset: String,
+    materials: String,
+    wants: Vec<OwnedGeometryWant>,
+    /// Every section resolved, or `None` while the mesh or its materials are not resident.
+    resolved: Option<Vec<Resolved>>,
+    /// The sections' bounding spheres, found once the mesh is resident.
+    spheres: Option<Vec<[f32; 4]>>,
+    /// The Clade beside the mesh, drawn as composed instances once resident (`crate::owned_composed_host`).
+    composed: Option<ComposedHolder>,
+}
+
+/// What the publisher writes: the rows sorted by key and the sections they point at.
+#[derive(Default)]
+struct Table {
+    rows: Vec<OwnedGeometryRow>,
+    sections: Vec<StaticObjectRow>,
+    /// One a row of `rows` ([`OWNED_COMPOSED`]), the placements and the part rows they index.
+    composed: Vec<OwnedComposedRow>,
+    placements: Vec<OwnedPlacement>,
+    parts: Vec<ComposedPart>,
+    /// What the part table's header carries (`clade` settings).
+    clade: CladeSettings,
+    revision: u64,
+}
+
+/// The holders of one renderer's scene. See the module doc.
+#[derive(Default)]
+pub struct OwnedGeometryHost {
+    holders: HashMap<u128, Holder>,
+    /// Syncs each unwanted holder has been kept ([`RELEASE_GRACE_SYNCS`]).
+    idle: HashMap<u128, u32>,
+    table: Arc<Mutex<Table>>,
+    link: OwnedGeometryLink,
+    clade: CladeSettings,
+}
+
+/// The bounding sphere of the vertices a section indexes, in the mesh's space: the middle of their box and
+/// its half diagonal. An empty or out-of-range section has the mesh's.
+fn section_sphere(mesh: &StaticMeshComponent, section: &crate::components::MeshSectionDraw) -> [f32; 4] {
+    let first = section.first_index as usize;
+    let Some(indices) = mesh.indices.get(first..first.saturating_add(section.index_count as usize)) else {
+        return mesh.bounds_local;
+    };
+    let (mut low, mut high) = ([f32::MAX; 3], [f32::MIN; 3]);
+    for &index in indices {
+        let Some(vertex) = mesh.vertices.get(index as usize) else { return mesh.bounds_local };
+        for axis in 0..3 {
+            low[axis] = low[axis].min(vertex.position[axis]);
+            high[axis] = high[axis].max(vertex.position[axis]);
+        }
+    }
+    if indices.is_empty() {
+        return mesh.bounds_local;
+    }
+    let center = [0, 1, 2].map(|a| (low[a] + high[a]) * 0.5);
+    let half = [0, 1, 2].map(|a| (high[a] - low[a]) * 0.5);
+    [center[0], center[1], center[2], (half[0] * half[0] + half[1] * half[1] + half[2] * half[2]).sqrt()]
+}
+
+/// The section rows of one mesh as templates (identity placement) from what the world holds:
+/// `None` until the mesh's geometry is in the pools and each section's material has a row and a
+/// key. A section of a blended or forward-only material is kept (the rows of a mesh are
+/// positional) but draws nothing: the classic G-buffer drawer draws opaque materials only.
+fn resolve(
+    world: &World,
+    mirror: &GpuMirrorHandle,
+    entity: Entity,
+    spheres: &mut Option<Vec<[f32; 4]>>,
+) -> Option<Vec<Resolved>> {
+    let mesh = world.get::<StaticMeshComponent>(entity)?;
+    if mesh.geometry_key == crate::components::MeshGeometryKey::NONE || mesh.vertices.is_empty() || mesh.indices.is_empty() {
+        return None;
+    }
+    let store = mirror.store();
+    let vertices = StaticMeshComponent::vertices_gpu_handle(store, entity.index())?;
+    let indices = StaticMeshComponent::indices_gpu_handle(store, entity.index())?;
+    if vertices.count as usize != mesh.vertices.len() || indices.count as usize != mesh.indices.len() {
+        return None;
+    }
+    let instances = world.get::<MeshMaterials>(entity)?;
+    let sections = StaticMeshDraw::of(mesh).sections;
+    if sections.is_empty() {
+        return None;
+    }
+    // Each section's own bounding sphere (the mesh's vertices it indexes), found once: the near drawer
+    // culls a plant's sections one by one against the view (the reference's per-part test).
+    let spheres = spheres.get_or_insert_with(|| sections.iter().map(|section| section_sphere(mesh, section)).collect());
+    let mut out = Vec::with_capacity(sections.len());
+    for (index, section) in sections.iter().enumerate() {
+        let material = *instances.0.get(section.material_slot as usize)?;
+        let row = helio_mats::instance::resolved_row(mirror, material)?;
+        let key = helio_mats::instance::resolved_key(mirror, material)?;
+        let bucket = if row.flags & helio_mats::FLAG_TRANSPARENT_ONLY != 0 {
+            ShadingBucket::Transparent
+        } else if row.flags & helio_mats::FLAG_FORWARD_SHADING != 0 {
+            ShadingBucket::Forward
+        } else {
+            ShadingBucket::Opaque
+        };
+        let in_range = section.index_count != 0
+            && u64::from(section.first_index) + u64::from(section.index_count) <= u64::from(indices.count);
+        let raster = row.flags & (helio_mats::FLAG_DOUBLE_SIDED | helio_mats::FLAG_ALPHA_TEST);
+        let material_class = key.material_class | (raster << 16);
+        out.push(Resolved {
+            template: StaticObjectRow {
+                mesh_slot: entity.index(),
+                mesh_generation: 1,
+                material_slot: helio_mats::instance::row_of(material),
+                material_generation: 1,
+                transform: IDENTITY,
+                prev_transform: IDENTITY,
+                normal_mat: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
+                bounds: spheres.get(index).copied().unwrap_or(mesh.bounds_local),
+                index_count: if in_range && bucket == ShadingBucket::Opaque { section.index_count } else { 0 },
+                first_index: indices.offset + section.first_index,
+                vertex_offset: vertices.offset as i32,
+                material_class: key.material_class,
+                graph_hash_lo: key.graph_hash as u32,
+                graph_hash_hi: (key.graph_hash >> 32) as u32,
+                flags: 0,
+                section_index: index as u32,
+            },
+            material_class,
+            graph_hash: key.graph_hash,
+            bucket,
+        });
+    }
+    Some(out)
+}
+
+impl OwnedGeometryHost {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The table the drawers read the sections from; a renderer's config carries it.
+    pub fn link(&self) -> OwnedGeometryLink {
+        self.link.clone()
+    }
+
+    /// The publisher of the rows. Install it before the derivations that read them.
+    pub fn derivation(&self, device: &wgpu::Device) -> Box<OwnedGeometryPublisher> {
+        Box::new(OwnedGeometryPublisher {
+            table: Arc::clone(&self.table),
+            rows: Output::new(device, "Owned Geometry", OWNED_GEOMETRY_ROW_BYTES),
+            sections: Output::new(device, "Owned Geometry Sections", SECTION_ROW_BYTES),
+            composed: Output::new(device, "Owned Composed", std::mem::size_of::<OwnedComposedRow>() as u64),
+            placements: Output::new(device, "Owned Placements", std::mem::size_of::<OwnedPlacement>() as u64),
+            // Two rows (the header and a zero part): the shaders' smallest binding of the table.
+            parts: {
+                let mut parts = Output::new(device, "Owned Composed Parts", std::mem::size_of::<ComposedPart>() as u64);
+                parts.ensure(device, 2);
+                parts
+            },
+            frame: 0,
+            revision: None,
+        })
+    }
+
+    /// The meshes owners want now, by key: the wants of each.
+    fn wanted(world: &World) -> HashMap<u128, (String, String, Vec<OwnedGeometryWant>)> {
+        let mut wanted: HashMap<u128, (String, String, Vec<OwnedGeometryWant>)> = HashMap::new();
+        for (_, owner) in world.query::<&OwnedGeometryWants>() {
+            for want in &owner.0 {
+                let slot = wanted.entry(want.key()).or_insert_with(|| {
+                    (want.mesh_asset().trim().to_owned(), want.materials().trim().to_owned(), Vec::new())
+                });
+                if !slot.2.iter().any(|held| held.is(want)) {
+                    slot.2.push(want.clone());
+                }
+            }
+        }
+        wanted
+    }
+
+    /// Whether the holders differ from what owners want.
+    fn differs(&self, wanted: &HashMap<u128, (String, String, Vec<OwnedGeometryWant>)>) -> bool {
+        // A holder no owner wants stays (it expires in `sync`), so only the wanted keys are compared.
+        wanted.iter().any(|(key, (_, _, wants))| {
+            self.holders.get(key).is_none_or(|holder| {
+                holder.wants.len() != wants.len() || !wants.iter().all(|w| holder.wants.iter().any(|h| h.is(w)))
+            })
+        })
+    }
+
+    /// Brings the holders and the table up to date. Cheap when nothing changed: one query of
+    /// the owners' components, then a few rows' reads for the meshes held.
+    pub fn sync(&mut self, scene: &SharedScene, mirror: &GpuMirrorHandle, runtime: &VgRuntime, clade: CladeSettings) {
+        if clade != self.clade {
+            self.clade = clade;
+            self.table.lock().unwrap_or_else(|p| p.into_inner()).clade = clade;
+            self.lay_out();
+        }
+        let wanted = Self::wanted(&scene.read().world);
+        let gone = expire(&mut self.idle, self.holders.keys(), |key| wanted.contains_key(&key));
+        let mut changed = !gone.is_empty();
+        if self.differs(&wanted) || !gone.is_empty() {
+            let mut store = scene.write();
+            let world = &mut store.world;
+            for key in gone {
+                if let Some(holder) = self.holders.remove(&key) {
+                    if let Some(composed) = &holder.composed {
+                        composed.release(runtime);
+                    }
+                    holder.wants.iter().for_each(|want| want.publish(None));
+                    world.despawn(holder.entity);
+                }
+            }
+            for (key, (mesh_asset, materials, wants)) in wanted {
+                match self.holders.get_mut(&key) {
+                    Some(holder) => {
+                        // A new owner's wants on a surviving holder are told what the holder resolved.
+                        holder.wants = wants;
+                        changed = true;
+                    }
+                    None => {
+                        let entity = world.spawn();
+                        world.insert(entity, StaticMeshComponent::unplaced(&mesh_asset, &materials));
+                        let composed = ComposedHolder::of(&mesh_asset);
+                        self.holders.insert(key, Holder { entity, mesh_asset, materials, wants, resolved: None, spheres: None, composed });
+                    }
+                }
+            }
+        }
+        if self.holders.is_empty() {
+            if changed {
+                self.lay_out();
+            }
+            return;
+        }
+        let scene = scene.read();
+        for holder in self.holders.values_mut() {
+            let resolved = resolve(&scene.world, mirror, holder.entity, &mut holder.spheres);
+            if resolved != holder.resolved {
+                holder.resolved = resolved;
+                changed = true;
+            }
+            if let Some(composed) = &mut holder.composed {
+                changed |= composed.advance(runtime);
+            }
+        }
+        if changed {
+            self.lay_out();
+        }
+    }
+
+    /// Lays the resolved holders out as the table and hands each want its sections.
+    fn lay_out(&mut self) {
+        let mut ready: Vec<(u128, &mut Holder)> =
+            self.holders.iter_mut().filter(|(_, holder)| holder.resolved.is_some()).map(|(key, holder)| (*key, holder)).collect();
+        ready.sort_unstable_by_key(|(key, _)| *key);
+        let mut rows = Vec::with_capacity(ready.len());
+        let mut sections: Vec<StaticObjectRow> = Vec::new();
+        let mut described: Vec<OwnedSection> = Vec::new();
+        let mut composed_rows = Vec::with_capacity(ready.len());
+        let mut placements = Vec::new();
+        let mut parts = Vec::new();
+        let mut composed_sections = Vec::new();
+        for (key, holder) in &mut ready {
+            let resolved = holder.resolved.as_ref().expect("filtered above");
+            let first = sections.len() as u32;
+            // A resident plant: its placements, its materials onto the mesh's sections. The row's slot is
+            // its first prototype's, so the cull lists the plant near for virtual geometry.
+            let templates: Vec<StaticObjectRow> = resolved.iter().map(|section| section.template).collect();
+            let scores: Vec<u8> = resolved
+                .iter()
+                .map(|section| {
+                    let raster = section.material_class >> 16;
+                    crate::owned_composed_host::section_foliage_score(
+                        raster & helio_mats::FLAG_ALPHA_TEST != 0,
+                        raster & helio_mats::FLAG_DOUBLE_SIDED != 0,
+                    )
+                })
+                .collect();
+            let mut slot = OWNED_GEOMETRY_NOT_READY;
+            let mut composed = OwnedComposedRow::default();
+            let plant = holder.composed.as_ref().and_then(ComposedHolder::rows).filter(|_| self.clade.enabled);
+            if let Some(plant) = plant {
+                let overrides = holder.composed.as_ref().map_or(&[][..], ComposedHolder::section_overrides);
+                match crate::owned_composed_host::map_materials_with(&plant.plant.material_foliage, &scores, overrides) {
+                    Some((map, skipped)) => {
+                        if !skipped.is_empty() {
+                            tracing::warn!("clade: {}: section overrides name no material or section (material, section): {skipped:?}; the default mapping stands", holder.mesh_asset);
+                        }
+                        composed =crate::owned_composed_host::lay_out(&plant, &templates, &map, &mut composed_sections, &mut placements, &mut parts);
+                        slot = plant.slots.first().copied().unwrap_or(OWNED_GEOMETRY_NOT_READY);
+                    }
+                    None => tracing::warn!("clade: {}: no section matches the plant's materials; drawn as its mesh", holder.mesh_asset),
+                }
+            }
+            composed_rows.push(composed);
+            rows.push(OwnedGeometryRow::new(*key, slot, first, resolved.len() as u32, 1.0));
+            let info = Arc::new(OwnedGeometryInfo {
+                section_first: first,
+                sections: resolved
+                    .iter()
+                    .enumerate()
+                    .map(|(index, section)| OwnedSection {
+                        row: first + index as u32,
+                        material_class: section.material_class,
+                        graph_hash: section.graph_hash,
+                        bucket: section.bucket,
+                    })
+                    .collect(),
+            });
+            described.extend(info.sections.iter().cloned());
+            sections.extend(resolved.iter().map(|section| section.template));
+            holder.wants.iter().for_each(|want| want.publish(Some(Arc::clone(&info))));
+        }
+        for holder in self.holders.values().filter(|holder| holder.resolved.is_none()) {
+            holder.wants.iter().for_each(|want| want.publish(None));
+        }
+        // The plants' section templates follow every mesh's (the link's rows stay the meshes').
+        let base = sections.len() as u32;
+        for placement in &mut placements {
+            placement.section_first += base;
+        }
+        sections.extend(composed_sections);
+        self.link.set(described);
+        let mut table = self.table.lock().unwrap_or_else(|p| p.into_inner());
+        table.rows = rows;
+        table.composed = composed_rows;
+        table.placements = placements;
+        table.parts = parts;
+        table.sections = sections;
+        table.revision += 1;
+    }
+
+    /// How many distinct meshes owners hold (resident or not).
+    pub fn holders(&self) -> usize {
+        self.holders.len()
+    }
+
+    /// The mesh asset and materials of every holder (diagnostics).
+    pub fn describe(&self) -> Vec<(String, String, bool)> {
+        self.holders.values().map(|h| (h.mesh_asset.clone(), h.materials.clone(), h.resolved.is_some())).collect()
+    }
+}
+
+/// Publishes [`OWNED_GEOMETRY`] and [`OWNED_GEOMETRY_SECTIONS`]: rows sorted by key and padded,
+/// written when the table changed.
+pub struct OwnedGeometryPublisher {
+    table: Arc<Mutex<Table>>,
+    rows: Output,
+    sections: Output,
+    composed: Output,
+    placements: Output,
+    /// The part table: a header row (rewritten each frame: the frame the thinning rotates by),
+    /// then the parts.
+    parts: Output,
+    frame: u32,
+    revision: Option<u64>,
+}
+
+impl SceneDerivation for OwnedGeometryPublisher {
+    fn name(&self) -> &'static str {
+        "OwnedGeometryPublisher"
+    }
+
+    fn derive(&mut self, ctx: &SceneDerivationContext<'_>, _encoder: &mut wgpu::CommandEncoder) -> SceneDerivationOutput {
+        let table = self.table.lock().unwrap_or_else(|p| p.into_inner());
+        if self.revision != Some(table.revision) {
+            self.revision = Some(table.revision);
+            let mut rows = table.rows.clone();
+            self.rows.ensure(ctx.device, rows.len() as u32);
+            rows.resize(self.rows.rows as usize, OwnedGeometryRow::PADDING);
+            ctx.queue.write_buffer(&self.rows.buffer, 0, bytemuck::cast_slice(&rows));
+            self.rows.content_generation += 1;
+            let mut sections = table.sections.clone();
+            self.sections.ensure(ctx.device, sections.len() as u32);
+            sections.resize(self.sections.rows as usize, bytemuck::Zeroable::zeroed());
+            ctx.queue.write_buffer(&self.sections.buffer, 0, bytemuck::cast_slice(&sections));
+            self.sections.content_generation += 1;
+            let mut composed = table.composed.clone();
+            self.composed.ensure(ctx.device, composed.len() as u32);
+            composed.resize(self.composed.rows as usize, OwnedComposedRow::default());
+            ctx.queue.write_buffer(&self.composed.buffer, 0, bytemuck::cast_slice(&composed));
+            self.composed.content_generation += 1;
+            let mut placements = table.placements.clone();
+            self.placements.ensure(ctx.device, placements.len() as u32);
+            placements.resize(self.placements.rows as usize, OwnedPlacement::default());
+            ctx.queue.write_buffer(&self.placements.buffer, 0, bytemuck::cast_slice(&placements));
+            self.placements.content_generation += 1;
+            // Row 0 is the header (same stride). At least one part row after it, zero while no plant is
+            // laid out: the shaders' table (`VgComposedTable`) is a header and a runtime array, so its
+            // smallest binding is two rows (the passes bind it from the first frame, Clade or not).
+            let mut parts = vec![ComposedPart::default()];
+            parts.extend_from_slice(&table.parts);
+            self.parts.ensure(ctx.device, (parts.len() as u32).max(2));
+            parts.resize(self.parts.rows as usize, ComposedPart::default());
+            ctx.queue.write_buffer(&self.parts.buffer, 0, bytemuck::cast_slice(&parts));
+            self.parts.content_generation += 1;
+        }
+        // The part table's header each frame: the part rules' settings and the frame survivors rotate
+        // by. Written only while some plant is composed (48 bytes).
+        if !table.parts.is_empty() {
+            self.frame = self.frame.wrapping_add(1);
+            let header = ComposedHeader {
+                tuning: table.clade.tuning.to_gpu(),
+                frame: self.frame,
+                flags: if table.clade.temporal { helio_vg_format::composed::TEMPORAL } else { 0 },
+                forced_level: table.clade.force_level,
+                _pad: 0,
+            };
+            ctx.queue.write_buffer(&self.parts.buffer, 0, bytemuck::bytes_of(&header));
+        }
+        SceneDerivationOutput {
+            buffers: vec![
+                (OWNED_GEOMETRY.key(), self.rows.handle()),
+                (OWNED_GEOMETRY_SECTIONS.key(), self.sections.handle()),
+                (OWNED_COMPOSED.key(), self.composed.handle()),
+                (OWNED_PLACEMENTS.key(), self.placements.handle()),
+                (OWNED_COMPOSED_PARTS.key(), self.parts.handle()),
+            ],
+            flushed: Vec::new(),
+            recorded: false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The composed part table binds at the shaders' smallest size (`VgComposedTable`: a header and
+    /// one part row) before any plant is laid out. With Clade on and the project's virtual geometry
+    /// off, the VG passes bind it from the first frame: a header-only table panicked the renderer
+    /// (2026-12-10, every editor of a project with Clade on and no Clade layer would have).
+    #[test]
+    fn the_composed_part_table_binds_at_its_smallest_size_with_no_plant_laid_out() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: None,
+            force_fallback_adapter: std::env::var_os("HELIO_TEST_FALLBACK_ADAPTER").is_some(),
+            apply_limit_buckets: false,
+        }))
+        .expect("an adapter (HELIO_TEST_FALLBACK_ADAPTER=1 for the software one)");
+        let (device, _queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).expect("a device");
+        let publisher = OwnedGeometryHost::new().derivation(&device);
+        let smallest = helio_vg_format::composed::stand_in().len() as u64;
+        assert!(
+            publisher.parts.buffer.size() >= smallest,
+            "{} bytes, the shaders bind at least {smallest}",
+            publisher.parts.buffer.size()
+        );
+    }
+
+    #[test]
+    fn a_want_is_keyed_by_mesh_and_materials_and_clones_are_one_want() {
+        let a = OwnedGeometryWant::new("a.mesh", "");
+        assert_eq!(a.key(), helio_mesh_api::owned_geometry_key("a.mesh", ""));
+        assert!(a.is(&a.clone()) && !a.is(&OwnedGeometryWant::new("a.mesh", "")));
+        assert_eq!(OwnedGeometryWant::new(" a.mesh ", " ").key(), a.key(), "the host trims as the owner's key does");
+    }
+
+    #[test]
+    fn a_holder_survives_its_owners_letting_go_and_coming_back() {
+        // A layer flip takes the wants off for a sync and puts them back: the holder is never released,
+        // so there is no sync with nothing resident.
+        let mut idle = HashMap::new();
+        let held = [7u128, 9u128];
+        assert!(expire(&mut idle, held.iter(), |key| key == 9).is_empty(), "7 is unwanted for one sync");
+        assert_eq!(idle.get(&7), Some(&1));
+        assert!(expire(&mut idle, held.iter(), |_| true).is_empty());
+        assert!(idle.is_empty(), "wanted again: the count restarts");
+    }
+
+    #[test]
+    fn a_holder_nobody_wants_is_released_after_the_grace_and_only_then() {
+        let mut idle = HashMap::new();
+        let held = [7u128];
+        for sync in 1..=RELEASE_GRACE_SYNCS {
+            assert!(expire(&mut idle, held.iter(), |_| false).is_empty(), "sync {sync}: still kept");
+        }
+        assert_eq!(expire(&mut idle, held.iter(), |_| false), vec![7], "past the grace: released");
+        assert!(idle.is_empty(), "a released holder's count goes with it");
+    }
+
+    #[test]
+    fn owners_wants_become_one_holder_a_distinct_mesh() {
+        let mut world = World::new();
+        let (a, b) = (world.spawn(), world.spawn());
+        let shared = OwnedGeometryWant::new("tree.mesh", "");
+        world.insert(a, OwnedGeometryWants(vec![shared.clone(), OwnedGeometryWant::new("rock.mesh", "")]));
+        world.insert(b, OwnedGeometryWants(vec![OwnedGeometryWant::new("tree.mesh", "")]));
+        let wanted = OwnedGeometryHost::wanted(&world);
+        assert_eq!(wanted.len(), 2, "two owners naming tree.mesh share one holder");
+        assert_eq!(wanted[&shared.key()].2.len(), 2, "both wants are kept to be told");
+        let host = OwnedGeometryHost::new();
+        assert!(host.differs(&wanted));
+        assert!(!host.differs(&HashMap::new()), "nothing wanted and nothing held");
+    }
+}

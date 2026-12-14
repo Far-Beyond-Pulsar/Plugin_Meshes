@@ -129,7 +129,9 @@ fn visit_leaf(node: VgBvhNode, volume: GpuPortalVolume, chain: GpuPortalChain) {
             continue;
         }
         let inst = instances[row];
-        if (inst.flags & VG_INST_ENABLED) == 0u || inst.object_row >= arrayLength(&objects) {
+        // A composed instance (its row is in `vg_composed_objects`) is not
+        // shown through portals yet (`.agents/CLADE_PLAN.md`, M3).
+        if (inst.flags & VG_INST_ENABLED) == 0u || vg_inst_composed(inst) || inst.object_row >= arrayLength(&objects) {
             continue;
         }
         let object = objects[inst.object_row];

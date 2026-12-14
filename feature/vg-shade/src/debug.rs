@@ -7,7 +7,6 @@
 //! time and no shader code in the hot shade path.
 
 use bytemuck::{Pod, Zeroable};
-use helio_vg_format::debug_view::VgDebugView;
 use helio_vg_stream::VgStreamBuffers;
 
 use crate::{buf, storage_entry, uniform_entry, VgShade, VgShadeInputs, VgShadeTargets};
@@ -17,7 +16,11 @@ pub const DEBUG_WGSL: &str = include_str!("../shaders/vg_debug.wgsl");
 /// Extra frame data the views read, beyond what the shade already binds.
 #[derive(Clone, Copy)]
 pub struct VgShadeDebug<'a> {
-    pub view: VgDebugView,
+    /// The debug mode painted: a [`VgDebugView`](helio_vg_format::debug_view::VgDebugView)
+    /// id or a mesh representation view (`helio_mesh_api`).
+    pub mode: u32,
+    /// The impostor switch in pixels, for the switch band view.
+    pub switch_pixels: f32,
     /// The streaming store's buffers (residency, hierarchy, group refs, ...).
     pub stream: VgStreamBuffers<'a>,
     /// The cull's `state` (phase-0 counts).
@@ -49,6 +52,8 @@ pub(crate) struct DebugParams {
     tiles_y: u32,
     tau_px: f32,
     dense_resolved: u32,
+    switch_pixels: f32,
+    _pad: [u32; 3],
 }
 
 pub(crate) struct DebugPipeline {
@@ -62,8 +67,16 @@ pub(crate) struct DebugPipeline {
 pub fn debug_source() -> String {
     format!(
         "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
-        // The material row's words (the materials' snippet).
-        helio_mats::MATERIAL_ROW_SNIPPET.source,
+        // The material row's words (the materials' snippet), then the meshes'
+        // impostor switch and representation view colours.
+        format_args!(
+            "{}
+{}
+{}",
+            helio_mats::MATERIAL_ROW_SNIPPET.source,
+            helio_mesh_api::REPRESENTATION_SNIPPET.source,
+            helio_mesh_api::REPRESENTATION_DEBUG_SNIPPET.source
+        ),
         helio_vg_format::WGSL,
         // Group 0, bindings 7..=13 (page pool .. asset quant); no feedback.
         helio_vg_stream::bindings_wgsl(0, 7, false),
@@ -73,7 +86,7 @@ pub fn debug_source() -> String {
             "const VGDBG_ST_PHASE0: u32 = {}u;",
             helio_pass_vg_cull::state::PHASE0_COUNTS
         ),
-        crate::COMMON_WGSL,
+        crate::common_wgsl(),
         crate::shared_decode(),
         DEBUG_WGSL,
     )
@@ -82,7 +95,8 @@ pub fn debug_source() -> String {
 impl DebugPipeline {
     fn new(device: &wgpu::Device) -> Self {
         let mut entries = vec![storage_entry(0, true), uniform_entry(1)];
-        entries.extend((2..=18).map(|b| storage_entry(b, true)));
+        // 19, 20: composed rows and part table.
+        entries.extend((2..=20).map(|b| storage_entry(b, true)));
         let bgl0 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("VgShade debug 0"),
             entries: &entries,
@@ -151,12 +165,14 @@ impl VgShade {
             bytemuck::bytes_of(&DebugParams {
                 width,
                 height,
-                mode: debug.view.id(),
+                mode: debug.mode,
                 bin_capacity: debug.bin_capacity,
                 tiles_x: debug.tiles[0].max(1),
                 tiles_y: debug.tiles[1].max(1),
                 tau_px: debug.tau_px,
                 dense_resolved: u32::from(debug.resolved_mask.is_some()),
+                switch_pixels: debug.switch_pixels,
+                _pad: [0; 3],
             }),
         );
         let s = &debug.stream;
@@ -239,6 +255,14 @@ impl VgShade {
                 wgpu::BindGroupEntry {
                     binding: 18,
                     resource: buf(debug.resolved_mask.unwrap_or(&self.dummy_keys)),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 19,
+                    resource: buf(self.composed_words(inputs)),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 20,
+                    resource: buf(self.composed_parts(inputs)),
                 },
             ],
         });

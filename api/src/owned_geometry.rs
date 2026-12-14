@@ -1,0 +1,303 @@
+//! Geometry for owners that draw meshes without a level object each (stored
+//! foliage: plants in a packed file), and the second virtual-geometry run that
+//! draws it.
+//!
+//! The meshes' host resolves what an owner asks for (a mesh asset and its
+//! material overrides, named by [`owned_geometry_key`]) into rows the owner's
+//! passes read on the GPU:
+//!
+//! * [`OWNED_GEOMETRY`], one [`OwnedGeometryRow`] per resolved key, sorted
+//!   ascending by key: the virtual-geometry asset's slot (or
+//!   [`OWNED_GEOMETRY_NOT_READY`] while its root pages are not resident), its
+//!   section count and each section's rows;
+//! * [`OWNED_GEOMETRY_SECTIONS`], the sections' [`StaticObjectRow`] templates:
+//!   material, draw parameters and flags with an identity placement. An owner
+//!   copies a template per plant and sets the placement, normal matrix and
+//!   bounds, as the portal instances do (`VgRun::SECONDARY`).
+//!
+//! The owner publishes its instances ([`GpuVgInstance`], 16 bytes, and one
+//! object row per section) as registry buffers named by [`VgRun::FOLIAGE`] and
+//! offers a [`VgRunGate`] through [`VgRunOffers`]; the meshes' virtual-geometry
+//! feature adds the run's passes only for an offered gate, and the owner opens
+//! it only while it publishes some. A frame in which no owner has anything to
+//! draw schedules none of the run's passes.
+
+use std::sync::{Arc, Mutex};
+
+pub use helio_vg_format::{
+    GpuVgInstance, VgRun, VgRunGate, INST_COMPOSED, INST_CONE_CULL, INST_ENABLED, INST_IMPOSTOR, INST_SECTION_MASK, INST_SECTION_SHIFT,
+};
+
+use crate::StaticObjectRow;
+
+/// `asset_slot` of a row whose virtual-geometry asset is not resident.
+pub const OWNED_GEOMETRY_NOT_READY: u32 = u32::MAX;
+
+/// One resolved mesh of an owner. 32 bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct OwnedGeometryRow {
+    /// [`owned_geometry_key`], low word first.
+    pub key: [u32; 4],
+    /// The virtual-geometry asset's slot (`vg_asset_ready`), or
+    /// [`OWNED_GEOMETRY_NOT_READY`].
+    pub asset_slot: u32,
+    /// The first of [`Self::section_count`] rows in [`OWNED_GEOMETRY_SECTIONS`].
+    pub section_first: u32,
+    pub section_count: u32,
+    /// Scales the cluster error threshold (`GpuVgInstance::lod_error_scale`).
+    pub lod_error_scale: f32,
+}
+
+/// Bytes of an [`OwnedGeometryRow`].
+pub const OWNED_GEOMETRY_ROW_BYTES: u64 = 32;
+
+const _: () = assert!(std::mem::size_of::<OwnedGeometryRow>() as u64 == OWNED_GEOMETRY_ROW_BYTES);
+
+impl OwnedGeometryRow {
+    /// Past the last row: sorts last and matches nothing.
+    pub const PADDING: Self = Self {
+        key: [u32::MAX; 4],
+        asset_slot: OWNED_GEOMETRY_NOT_READY,
+        section_first: 0,
+        section_count: 0,
+        lod_error_scale: 1.0,
+    };
+
+    /// The row of `key`.
+    pub fn new(key: u128, asset_slot: u32, section_first: u32, section_count: u32, lod_error_scale: f32) -> Self {
+        Self {
+            key: [key as u32, (key >> 32) as u32, (key >> 64) as u32, (key >> 96) as u32],
+            asset_slot,
+            section_first,
+            section_count,
+            lod_error_scale,
+        }
+    }
+}
+
+/// The resolved meshes, sorted ascending by key ([`OwnedGeometryRow`]).
+pub const OWNED_GEOMETRY: helio_core::BufferContract<OwnedGeometryRow> =
+    helio_core::BufferContract::new("owned_geometry");
+
+/// The sections' object row templates ([`OwnedGeometryRow::section_first`]).
+pub const OWNED_GEOMETRY_SECTIONS: helio_core::BufferContract<StaticObjectRow> =
+    helio_core::BufferContract::new("owned_geometry_sections");
+
+/// The key of a mesh asset and the material overrides drawn with it: what an
+/// owner asks the host for, and the host's rows are found by. Stable across
+/// runs and machines (two FNV-1a words over both strings).
+pub fn owned_geometry_key(mesh_asset: &str, materials: &str) -> u128 {
+    fn fnv(seed: u64, parts: [&str; 2]) -> u64 {
+        let mut hash = 0xcbf2_9ce4_8422_2325 ^ seed;
+        for part in parts {
+            for byte in part.bytes().chain(std::iter::once(0xff)) {
+                hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        hash
+    }
+    let parts = [mesh_asset, materials];
+    let key = (u128::from(fnv(0x9e37_79b9_7f4a_7c15, parts)) << 64) | u128::from(fnv(0, parts));
+    // Zero names nothing.
+    key.max(1)
+}
+
+/// The rows and their lookup in WGSL (`//!use mesh_owned_geometry`):
+/// `OwnedGeometry`, `OWNED_NOT_READY`, `OWNED_NONE` and `owned_geometry_find`.
+/// A reader declares `owned_geometry: array<OwnedGeometry>` and includes
+/// `mesh_impostor_ready` for `content_less` ([`crate::IMPOSTOR_READY_SNIPPET`]).
+pub const OWNED_GEOMETRY_SNIPPET: helio_core::shader::ShaderSnippet =
+    helio_core::wgsl_snippet!("//!use mesh_owned_geometry", "shaders/owned_geometry.wgsl");
+
+/// `VgInstance`, its `VG_INST_*` flags and the cluster rows
+/// (`//!use helio_vg_format`): what an owner writes its instances with.
+pub const VG_FORMAT_SNIPPET: helio_core::shader::ShaderSnippet =
+    helio_core::shader::ShaderSnippet::new("//!use helio_vg_format", helio_vg_format::WGSL);
+
+/// The gates of the owners' virtual-geometry runs ([`VgRun::FOLIAGE`]): owners
+/// offer, the meshes' virtual-geometry feature reads when it builds the graph.
+/// Clones share them.
+#[derive(Clone, Default)]
+pub struct VgRunOffers(Arc<Mutex<Vec<(&'static str, VgRunGate)>>>);
+
+impl VgRunOffers {
+    /// Offers `gate` under `name`, replacing the offer of that name (a graph
+    /// rebuilt offers again). The owner opens the gate while it publishes
+    /// instances.
+    pub fn offer(&self, name: &'static str, gate: VgRunGate) {
+        let mut offers = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        match offers.iter_mut().find(|(offered, _)| *offered == name) {
+            Some(held) => held.1 = gate,
+            None => offers.push((name, gate)),
+        }
+    }
+
+    /// The offered gates, in the order they were first offered.
+    pub fn gates(&self) -> Vec<VgRunGate> {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .map(|(_, gate)| gate.clone())
+            .collect()
+    }
+}
+
+
+/// Raster flag (in [`crate::DrawSegment::raster_flags`]) of a segment whose cut-out is tested
+/// against a threshold hashed from the surface's position (hashed alpha) instead of the
+/// material's fixed one: coverage that survives minification without the thinning a fixed test
+/// gives. Set by an owner on its own segments; the classic G-buffer drawer reads it.
+pub const RASTER_FLAG_HASHED_ALPHA: u32 = 1 << 14;
+
+/// One section of an owned mesh, as the owner's draws need it on the CPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OwnedSection {
+    /// The section's row in [`OWNED_GEOMETRY_SECTIONS`]; also the index of its draw in the
+    /// owner's indirect list.
+    pub row: u32,
+    /// The segment's packed class: the material's template class, its raster flags above
+    /// (double sided, alpha test), as the object batch keys its draws.
+    pub material_class: u32,
+    pub graph_hash: u64,
+    pub bucket: crate::ShadingBucket,
+}
+
+/// What the host resolved of one [`OwnedGeometryWant`]: its sections, in order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnedGeometryInfo {
+    /// The row of the first section in [`OWNED_GEOMETRY_SECTIONS`].
+    pub section_first: u32,
+    pub sections: Arc<[OwnedSection]>,
+}
+
+struct OwnedWantState {
+    mesh_asset: String,
+    materials: String,
+    info: Mutex<Option<Arc<OwnedGeometryInfo>>>,
+    revision: std::sync::atomic::AtomicU64,
+}
+
+/// One mesh an owner without a mesh entity draws as real geometry (stored foliage: plants in a
+/// packed file). The owner puts its wants on its own entity as [`OwnedGeometryWants`]; the
+/// meshes' host holds the mesh resident in the shared pools while a want names it, publishes
+/// its rows ([`OWNED_GEOMETRY`], [`OWNED_GEOMETRY_SECTIONS`]) and writes what the CPU needs
+/// of them into the want ([`Self::info`]). Clones are the same want.
+#[derive(Clone)]
+pub struct OwnedGeometryWant(Arc<OwnedWantState>);
+
+impl OwnedGeometryWant {
+    /// A want of the mesh asset at the project-relative `mesh_asset` drawn with `materials`
+    /// (the JSON of the mesh component's `material_slots`; empty for the mesh's own).
+    pub fn new(mesh_asset: impl Into<String>, materials: impl Into<String>) -> Self {
+        Self(Arc::new(OwnedWantState {
+            mesh_asset: mesh_asset.into(),
+            materials: materials.into(),
+            info: Mutex::new(None),
+            revision: std::sync::atomic::AtomicU64::new(0),
+        }))
+    }
+
+    pub fn mesh_asset(&self) -> &str {
+        &self.0.mesh_asset
+    }
+
+    pub fn materials(&self) -> &str {
+        &self.0.materials
+    }
+
+    /// The key the host's rows are found by ([`owned_geometry_key`]).
+    pub fn key(&self) -> u128 {
+        owned_geometry_key(self.0.mesh_asset.trim(), self.0.materials.trim())
+    }
+
+    /// What the host resolved, once the mesh and its materials are resident; `None` before.
+    pub fn info(&self) -> Option<Arc<OwnedGeometryInfo>> {
+        self.0.info.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// Moves whenever [`Self::info`] changes.
+    pub fn revision(&self) -> u64 {
+        self.0.revision.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The host's side: records what it resolved. Nothing happens when it is what is held.
+    pub fn publish(&self, info: Option<Arc<OwnedGeometryInfo>>) {
+        let mut held = self.0.info.lock().unwrap_or_else(|p| p.into_inner());
+        if *held != info {
+            *held = info;
+            self.0.revision.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// Whether `other` is this very want.
+    pub fn is(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl std::fmt::Debug for OwnedGeometryWant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OwnedGeometryWant").field("mesh_asset", &self.0.mesh_asset).finish()
+    }
+}
+
+/// The meshes an owner draws as real geometry, as a component on the owner's own entity.
+#[derive(Clone, Debug, Default)]
+pub struct OwnedGeometryWants(pub Vec<OwnedGeometryWant>);
+
+/// The sections the meshes' host laid out in [`OWNED_GEOMETRY_SECTIONS`], by row, for the passes that
+/// draw them: a renderer's config carries one ([`crate::OwnedGeometryLink`] is a clone of the host's
+/// own), so a drawer builds its material segments from the same table the GPU rows come from.
+#[derive(Clone, Default)]
+pub struct OwnedGeometryLink(Arc<Mutex<Arc<[OwnedSection]>>>);
+
+impl OwnedGeometryLink {
+    /// Replaces the table: `sections[i]` describes row `i` of [`OWNED_GEOMETRY_SECTIONS`].
+    pub fn set(&self, sections: Vec<OwnedSection>) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = sections.into();
+    }
+
+    /// The table as last set.
+    pub fn sections(&self) -> Arc<[OwnedSection]> {
+        Arc::clone(&self.0.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_are_stable_distinct_and_never_zero() {
+        let a = owned_geometry_key("assets/oak.mesh", "{}");
+        assert_eq!(a, owned_geometry_key("assets/oak.mesh", "{}"));
+        assert_ne!(a, owned_geometry_key("assets/oak.mesh", "{\"0\":1}"));
+        assert_ne!(a, owned_geometry_key("assets/oak.mesh{}", ""));
+        assert_ne!(a, owned_geometry_key("assets/pine.mesh", "{}"));
+        assert_ne!(owned_geometry_key("", ""), 0);
+    }
+
+    #[test]
+    fn rows_sort_by_the_key_as_a_u128() {
+        let low = OwnedGeometryRow::new(5, 0, 0, 1, 1.0);
+        let high = OwnedGeometryRow::new(1u128 << 96, 0, 0, 1, 1.0);
+        let word = |row: &OwnedGeometryRow| {
+            (u128::from(row.key[3]) << 96) | (u128::from(row.key[2]) << 64) | (u128::from(row.key[1]) << 32) | u128::from(row.key[0])
+        };
+        assert!(word(&low) < word(&high));
+        assert!(word(&high) < word(&OwnedGeometryRow::PADDING));
+    }
+
+    #[test]
+    fn an_offer_by_name_replaces() {
+        let offers = VgRunOffers::default();
+        let first = VgRunGate::default();
+        offers.offer("owner", first.clone());
+        offers.offer("owner", VgRunGate::default());
+        assert_eq!(offers.gates().len(), 1);
+        first.set(false);
+        assert!(offers.gates()[0].is_open(), "the replaced gate is not the held one");
+    }
+}

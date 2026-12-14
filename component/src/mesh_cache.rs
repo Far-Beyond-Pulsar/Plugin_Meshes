@@ -41,7 +41,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 pub use asset_import::options::{FieldConstraints, ImportField, OptionsSchema};
-use bytemuck::Zeroable;
 use helio_mesh_api::{MeshUpload, PackedVertex};
 use pulsar_reflection::{RuntimeTypeInfo, TypeStructure, RUNTIME_TYPE_REGISTRY};
 
@@ -130,6 +129,10 @@ pub struct MeshAssetSettings {
     /// Whether instances of this mesh render through virtual geometry.
     #[serde(default)]
     pub virtual_geometry: bool,
+    /// Whether instances of this mesh draw as impostors where they are small
+    /// on screen.
+    #[serde(default)]
+    pub impostor: bool,
     /// Error bound of the mesh's virtual-geometry fallback (the classic
     /// stand-in kept on the GPU while its full geometry is released), as a
     /// fraction of its bounding radius; `None` takes the project's
@@ -801,6 +804,103 @@ pub fn embedded_vgeo(bytes: &[u8]) -> Option<&[u8]> {
     Some(&bytes[metadata_end..end])
 }
 
+/// The VG chunk of a native `.mesh` read where it lies, positions counted from
+/// the chunk's start. The chunk's tables (everything before its pages) are
+/// held; a page is read from the file when asked for. The file is opened for
+/// each such read, so nothing holds it while the mesh is rewritten or
+/// reimported, and a mesh or chunk that changed on disk is a read error.
+pub struct EmbeddedVgeoReader {
+    path: PathBuf,
+    content_id: u128,
+    len: u64,
+    tables: Vec<u8>,
+    position: u64,
+}
+
+impl EmbeddedVgeoReader {
+    /// The chunk of the mesh at `path`; `None` when it has none. For a path
+    /// the file system streams (`virtual_fs::open_read_streams`).
+    pub fn open(path: &Path) -> Option<Self> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut file = engine_fs::virtual_fs::open_read(path).ok()?;
+        let (content_id, len, start) = vgeo_chunk(&mut *file)?;
+        let mut header = vec![0u8; std::mem::size_of::<helio_vg_format::VgeoHeader>()];
+        file.seek(SeekFrom::Start(start)).ok()?;
+        file.read_exact(&mut header).ok()?;
+        let header: helio_vg_format::VgeoHeader = bytemuck::pod_read_unaligned(&header);
+        let mut tables = vec![0u8; u64::from(header.pages_offset).min(len) as usize];
+        file.seek(SeekFrom::Start(start)).ok()?;
+        file.read_exact(&mut tables).ok()?;
+        Some(Self {
+            path: path.to_path_buf(),
+            content_id,
+            len,
+            tables,
+            position: 0,
+        })
+    }
+}
+
+/// The content id of the native mesh in `file`, and the length and position of
+/// its VG chunk, which closes the file.
+fn vgeo_chunk(file: &mut dyn engine_fs::ReadSeek) -> Option<(u128, u64, u64)> {
+    use std::io::SeekFrom;
+    let mut header = [0u8; HEADER_V4];
+    file.seek(SeekFrom::Start(0)).ok()?;
+    file.read_exact(&mut header).ok()?;
+    if &header[0..4] != MAGIC {
+        return None;
+    }
+    let version = u32::from_le_bytes(header[4..8].try_into().ok()?);
+    if version != VERSION_WITH_VGEO && version != VERSION_WITH_BOUNDS {
+        return None;
+    }
+    let content_id = u128::from_le_bytes(header[HEADER..HEADER_V2].try_into().ok()?);
+    let len = u64::from_le_bytes(header[HEADER_V3..HEADER_V4].try_into().ok()?);
+    let end = file.seek(SeekFrom::End(0)).ok()?;
+    let start = end
+        .checked_sub(len)
+        .filter(|start| *start >= HEADER_V4 as u64)?;
+    (len > 0).then_some((content_id, len, start))
+}
+
+impl std::io::Read for EmbeddedVgeoReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use std::io::{Error, ErrorKind, SeekFrom};
+        let want = (buf.len() as u64).min(self.len.saturating_sub(self.position)) as usize;
+        if want == 0 {
+            return Ok(0);
+        }
+        let at = self.position as usize;
+        if at + want <= self.tables.len() {
+            buf[..want].copy_from_slice(&self.tables[at..at + want]);
+        } else {
+            let mut file = engine_fs::virtual_fs::open_read(&self.path)
+                .map_err(|e| Error::other(e.to_string()))?;
+            let (_, _, start) = vgeo_chunk(&mut *file)
+                .filter(|(id, len, _)| *id == self.content_id && *len == self.len)
+                .ok_or_else(|| Error::new(ErrorKind::InvalidData, "the mesh changed on disk"))?;
+            file.seek(SeekFrom::Start(start + self.position))?;
+            file.read_exact(&mut buf[..want])?;
+        }
+        self.position += want as u64;
+        Ok(want)
+    }
+}
+
+impl std::io::Seek for EmbeddedVgeoReader {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        use std::io::{Error, ErrorKind, SeekFrom};
+        let to = match to {
+            SeekFrom::Start(offset) => Some(offset),
+            SeekFrom::End(offset) => self.len.checked_add_signed(offset),
+            SeekFrom::Current(offset) => self.position.checked_add_signed(offset),
+        };
+        self.position = to.ok_or_else(|| Error::from(ErrorKind::InvalidInput))?;
+        Ok(self.position)
+    }
+}
+
 /// Atomically attach a baked VG payload to an existing native mesh while
 /// preserving its decoded classic geometry and authored material metadata.
 /// The mesh content id remains the identity of the original vertex/index data.
@@ -1092,6 +1192,11 @@ fn material_slot(
                 ],
                 emissive_intensity: material.gpu.emissive[3],
                 alpha: material.gpu.base_color[3],
+                // The source's sidedness and coverage (glTF `doubleSided`, `alphaMode: MASK`),
+                // which a graph material assigned to the slot inherits when it says nothing.
+                double_sided: material.gpu.flags & helio_mats::FLAG_DOUBLE_SIDED != 0,
+                alpha_cutoff: (material.gpu.flags & helio_mats::FLAG_ALPHA_TEST != 0)
+                    .then_some(material.textures.alpha_cutoff),
             })
             .unwrap_or_default(),
     }
@@ -1348,7 +1453,11 @@ pub fn load_model_scene(
         "load_textures",
         helio_asset_compat::OptionValue::Bool(false),
     );
-    helio_asset_compat::load_scene_file_with_values(source, &ov)
+    // A glTF that requires extensions which only add a layer loads through a
+    // copy that does not (the base material is their fallback).
+    let document = crate::import::gltf_extras::GltfDocument::read(source);
+    let load = crate::import::gltf_extras::loadable(source, document.as_ref());
+    helio_asset_compat::load_scene_file_with_values(load.path(), &ov)
         .map_err(|e| format!("import conversion failed: {e}"))
 }
 
@@ -1467,7 +1576,81 @@ pub fn import_model_to_native_default(source: &Path, dest_dir: &Path) -> Result<
 
 #[cfg(test)]
 mod tests {
+    use bytemuck::Zeroable;
     use super::*;
+
+    /// The slot's imported surface carries the source's sidedness and coverage (what a
+    /// graph material on the slot inherits); a mesh written before them reads one-sided
+    /// and opaque until it is imported again.
+    #[test]
+    fn a_slot_keeps_its_sources_sidedness_and_coverage_and_old_slots_read_without() {
+        let leaf = helio_asset_compat::ConvertedMaterial {
+            gpu: helio_mats::GpuMaterial {
+                flags: helio_mats::FLAG_DOUBLE_SIDED | helio_mats::FLAG_ALPHA_TEST,
+                ..helio_mats::GpuMaterial::zeroed()
+            },
+            metallic_factor: 0.0,
+            textures: helio_asset_compat::ConvertedMaterialTextures { alpha_cutoff: 0.3, ..Default::default() },
+        };
+        let slot = material_slot(&[leaf], 0);
+        assert!(slot.surface.double_sided);
+        assert_eq!(slot.surface.alpha_cutoff, Some(0.3));
+        let bark = helio_asset_compat::ConvertedMaterial {
+            gpu: helio_mats::GpuMaterial::zeroed(),
+            metallic_factor: 0.0,
+            textures: Default::default(),
+        };
+        let slot = material_slot(&[bark], 0);
+        assert!(!slot.surface.double_sided);
+        assert_eq!(slot.surface.alpha_cutoff, None);
+
+        let old: MeshMaterialSlot = serde_json::from_str(
+            r#"{"source_material":0,"name":"Material 1","surface":{"base_color":[1,1,1,1],"roughness":0.5,"metallic":0,"emissive":[0,0,0],"emissive_intensity":0,"alpha":1}}"#,
+        )
+        .expect("a slot written before sidedness reads");
+        assert!(!old.surface.double_sided);
+        assert_eq!(old.surface.alpha_cutoff, None);
+    }
+
+    #[test]
+    fn the_vgeo_chunk_is_read_where_it_lies() {
+        use std::io::{Read, Seek, SeekFrom};
+        let header = helio_vg_format::VgeoHeader {
+            pages_offset: 100,
+            ..Default::default()
+        };
+        let mut chunk = bytemuck::bytes_of(&header).to_vec();
+        chunk.extend((0..400u32).map(|i| i as u8));
+        let asset = MeshAssetUpload {
+            geometry: MeshUpload {
+                vertices: vec![PackedVertex::zeroed(); 3],
+                indices: vec![0, 1, 2],
+            },
+            sections: Vec::new(),
+            material_slots: Vec::new(),
+            bounds: MeshLocalBounds::EMPTY,
+            settings: Default::default(),
+        };
+        let dir = std::env::temp_dir().join(format!("mesh-vgeo-reader-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("chunk.mesh");
+        std::fs::write(&path, encode_asset_with_vgeo(&asset, 5, Some(&chunk))).unwrap();
+
+        let mut reader = EmbeddedVgeoReader::open(&path).expect("the mesh has a chunk");
+        let mut all = Vec::new();
+        reader.read_to_end(&mut all).unwrap();
+        assert_eq!(all, chunk);
+        let mut part = [0u8; 16];
+        reader.seek(SeekFrom::Start(300)).unwrap();
+        reader.read_exact(&mut part).unwrap();
+        assert_eq!(part, chunk[300..316]);
+
+        // Another mesh in the file's place: a page is an error, not its bytes.
+        std::fs::write(&path, encode_asset_with_vgeo(&asset, 6, Some(&chunk))).unwrap();
+        reader.seek(SeekFrom::Start(300)).unwrap();
+        assert!(reader.read_exact(&mut part).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn welding_shares_identical_vertices_and_keeps_every_corner() {
@@ -1686,6 +1869,7 @@ mod tests {
 
         let on = MeshAssetSettings {
             virtual_geometry: true,
+            impostor: true,
             vg_fallback_error: Some(0.02),
         };
         let revision = asset_settings_revision();

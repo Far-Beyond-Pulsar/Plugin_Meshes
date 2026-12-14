@@ -5,25 +5,8 @@
 // rows whose `mesh_generation` is 0). The object row indexes the materials'
 // table by the slot's row (`meshes_component::MeshMaterialRows`).
 
-/// `meshes_component::MeshSectionDraw` (16 bytes).
-struct Section {
-    first_index: u32,
-    index_count: u32,
-    // The mesh's material slot (an index of its material rows).
-    material_slot: u32,
-    _pad: u32,
-}
-
-/// `helio_mats::instance::MaterialKeyComponent` (16 bytes): how draws with
-/// the instance sort and group. `live` is 0 for no instance.
-struct MaterialKey {
-    material_class: u32,
-    graph_hash_lo: u32,
-    graph_hash_hi: u32,
-    live: u32,
-}
-
-// `StaticObjectRow`: prepended (`helio_mesh_api::OBJECT_ROW_SNIPPET`).
+// `Section`, `MaterialKey` and `StaticObjectRow`: prepended (`helio_mesh_api::MESH_JOIN_ROWS_SNIPPET`,
+// `helio_mesh_api::OBJECT_ROW_SNIPPET`).
 
 struct MeshJoinUniforms {
     instance_rows: u32,

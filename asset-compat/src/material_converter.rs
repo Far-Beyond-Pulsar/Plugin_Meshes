@@ -75,12 +75,8 @@ impl ConvertedMaterial {
             occlusion: slot(&textures.occlusion),
             specular_color: slot(&textures.specular_color),
             specular_weight: slot(&textures.specular_weight),
-            params: [
-                textures.normal_scale,
-                textures.occlusion_strength,
-                cutoff,
-                0.0,
-            ],
+            params: [textures.normal_scale, textures.occlusion_strength, cutoff],
+            graph_textures: 0,
         }
     }
 
@@ -321,7 +317,8 @@ mod tests {
         assert_eq!(data.occlusion.offset_scale, [0.0, 0.0, 1.0, 1.0]);
         assert_eq!(data.occlusion.rotation, [0.0, 1.0, 0.0, 0.0]);
         assert_eq!(data.emissive, MaterialTextureSlot::NONE);
-        assert_eq!(data.params, [0.8, 1.0, 0.3, 0.0]);
+        assert_eq!(data.params, [0.8, 1.0, 0.3]);
+        assert_eq!(data.graph_textures, 0);
 
         // Where the shaders sample: the transform as glTF defines it.
         let t = data.base_color.transform();

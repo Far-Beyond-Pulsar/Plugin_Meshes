@@ -10,7 +10,7 @@ use crate::material_converter::{convert_material, ConvertedMaterial, ConvertedTe
 use crate::texture_loader::{load_texture_upload, TextureSemantic};
 use crate::{camera_converter, light_converter, mesh_converter, CameraData, Result};
 
-/// Build a high-res checkerboard fallback matching Unreal Engine's style:
+/// Build a high-res checkerboard fallback matching the common game-engine style:
 ///   • 1024×1024, 8×8 grid of 128px tiles, 3px deep grout groove
 ///   • Tiles curve smoothly down into the groove (cosine easing over 12px)
 ///   • Normal map encodes the curved depression geometry
@@ -157,11 +157,50 @@ pub struct MaterialImage {
     pub transform: helio_mats::TextureTransform,
 }
 
-/// A source material: its name and the image files its texture slots name.
+/// How a source material covers what is behind it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MaterialCoverage {
+    Opaque,
+    Mask { cutoff: f32 },
+    Blend,
+}
+
+/// The constants a source material states, as the file states them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MaterialFactors {
+    pub base_color: [f32; 4],
+    pub metallic: f32,
+    pub roughness: f32,
+    pub emissive: [f32; 3],
+    pub coverage: MaterialCoverage,
+}
+
+/// A source material: its name, its constants and the image files its texture
+/// slots name.
 #[derive(Debug, Clone)]
 pub struct MaterialSource {
     pub name: String,
+    pub factors: MaterialFactors,
     pub images: Vec<MaterialImage>,
+}
+
+fn material_factors(material: &solid_rs::scene::Material) -> MaterialFactors {
+    use solid_rs::scene::AlphaMode;
+    let color = material.base_color_factor;
+    let emissive = material.emissive_factor;
+    MaterialFactors {
+        base_color: [color.x, color.y, color.z, color.w],
+        metallic: material.metallic_factor,
+        roughness: material.roughness_factor,
+        emissive: [emissive.x, emissive.y, emissive.z],
+        coverage: match material.alpha_mode {
+            AlphaMode::Opaque => MaterialCoverage::Opaque,
+            AlphaMode::Mask => MaterialCoverage::Mask {
+                cutoff: material.alpha_cutoff,
+            },
+            AlphaMode::Blend => MaterialCoverage::Blend,
+        },
+    }
 }
 
 /// The name and located image files of each source material, parallel to
@@ -173,6 +212,7 @@ fn collect_material_sources(scene: &Scene, base_dir: &std::path::Path) -> Vec<Ma
         .iter()
         .map(|material| MaterialSource {
             name: material.name.clone(),
+            factors: material_factors(material),
             images: [
                 (&material.base_color_texture, TextureSemantic::BaseColor),
                 (&material.normal_texture, TextureSemantic::Normal),
@@ -242,7 +282,7 @@ pub struct ConvertedMeshSection {
 
 /// A multi-material merged mesh (produced when [`crate::LoadConfig::merge_meshes`] is true).
 ///
-/// Mirrors Unreal Engine's Static Mesh sections: all sections share one vertex buffer.
+/// Mirrors static-mesh sections in common game engines: all sections share one vertex buffer.
 /// Use [`helio::Scene::insert_sectioned_mesh`] + [`helio::Scene::insert_sectioned_object`]
 /// to submit this to the GPU.
 pub struct ConvertedSectionedMesh {
@@ -369,17 +409,19 @@ pub fn convert_scene(
 
     // Walk the scene node DAG to compute per-mesh world-space transforms.
     // A mesh may be referenced by multiple nodes (instancing); we collect all
-    // transforms so each instance becomes its own ConvertedMesh entry.
+    // transforms so each instance becomes its own ConvertedMesh entry. An
+    // instance the source hides is not part of the scene, so a mesh only
+    // hidden nodes place has no instance at all.
     let mut mesh_world_transforms: HashMap<usize, Vec<(glam::Mat4, Option<usize>)>> =
         HashMap::new();
     {
-        // Iterative DFS: (node_id, parent_world_mat)
-        let mut stack: Vec<(solid_rs::scene::NodeId, glam::Mat4)> = scene
+        // Iterative DFS: (node_id, parent_world_mat, hidden by an ancestor)
+        let mut stack: Vec<(solid_rs::scene::NodeId, glam::Mat4, bool)> = scene
             .roots
             .iter()
-            .map(|&id| (id, glam::Mat4::IDENTITY))
+            .map(|&id| (id, glam::Mat4::IDENTITY, false))
             .collect();
-        while let Some((node_id, parent_world)) = stack.pop() {
+        while let Some((node_id, parent_world, parent_hidden)) = stack.pop() {
             let Some(node) = scene.node(node_id) else {
                 continue;
             };
@@ -388,14 +430,16 @@ pub fn convert_scene(
             let node_mat = node.transform.to_matrix();
             let node_mat_ws = glam::Mat4::from_cols_array(&node_mat.to_cols_array());
             let world = parent_world * node_mat_ws;
+            let hidden =
+                parent_hidden || node.extensions.get::<solid_rs::scene::Hidden>().is_some();
             if let Some(mesh_idx) = node.mesh {
-                mesh_world_transforms
-                    .entry(mesh_idx)
-                    .or_default()
-                    .push((world, node.skin));
+                let instances = mesh_world_transforms.entry(mesh_idx).or_default();
+                if !hidden {
+                    instances.push((world, node.skin));
+                }
             }
             for &child_id in &node.children {
-                stack.push((child_id, world));
+                stack.push((child_id, world, hidden));
             }
         }
     }
@@ -413,6 +457,11 @@ pub fn convert_scene(
             .get(&mesh_idx)
             .map(|v| v.as_slice())
             .unwrap_or(&[(glam::Mat4::IDENTITY, None)]);
+
+        if world_transforms.is_empty() {
+            log::debug!("Mesh '{}' is hidden in the source, skipping", mesh.name);
+            continue;
+        }
 
         if world_transforms.len() > 1 {
             log::debug!(
@@ -708,12 +757,14 @@ mod tests {
     /// what the editor's import companion builds its graph from.
     #[test]
     // The converter locates images on the real file system (`texture_loader`
-    // has no engine_fs), so the fixture image is a real file.
-    #[allow(clippy::disallowed_methods)]
+    // has no engine_fs), so the fixture image is a real file, made through the
+    // local provider.
     fn material_images_keep_their_slots_uv_set_and_transform() {
         let dir = std::env::temp_dir().join(format!("asset-compat-sources-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("bark.png"), b"png").unwrap();
+        use engine_fs::FsProvider as _;
+        let disk = engine_fs::LocalFsProvider::new();
+        disk.create_dir_all(&dir).unwrap();
+        disk.write_file(&dir.join("bark.png"), b"png").unwrap();
 
         let mut scene = Scene::new();
         scene.images.push(Image::from_uri("bark", "bark.png"));
@@ -732,7 +783,7 @@ mod tests {
         scene.materials.push(material);
 
         let sources = collect_material_sources(&scene, &dir);
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = disk.delete_path(&dir);
         let images = &sources[0].images;
         assert_eq!(images.len(), 2);
         let base = &images[0];

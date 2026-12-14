@@ -46,18 +46,43 @@ pub fn build(p: &mut pulsar_plugins::PluginBuilder) {
     runtime::build(p);
     #[cfg(feature = "editor")]
     editor::build(p);
+    #[cfg(feature = "prepare")]
+    p.add(asset_preparation::AssetPreparer {
+        origin: p.origin(),
+        id: "meshes.impostor",
+        label: "Mesh impostors",
+        jobs: meshes_component::impostor_prepare::jobs,
+    });
+    #[cfg(feature = "prepare")]
+    p.add(asset_preparation::AssetPreparer {
+        origin: p.origin(),
+        id: "meshes.virtual_geometry",
+        label: "Virtual geometry",
+        jobs: meshes_component::virtual_geometry_host::jobs,
+    });
+    #[cfg(feature = "prepare")]
+    p.add(asset_preparation::AssetPreparer {
+        origin: p.origin(),
+        id: "meshes.clade",
+        label: "Plant parts (Clade)",
+        jobs: meshes_component::clade_prepare::jobs,
+    });
 }
 
 pub use helio_mesh_api;
 pub use meshes_component;
 #[cfg(feature = "editor")]
 pub use meshes_editor;
+#[cfg(feature = "editor")]
+pub use clade_editor;
 
 mod examples;
 pub mod runtime;
 
 #[cfg(feature = "editor")]
 pub mod editor;
+#[cfg(feature = "editor")]
+mod clade_tools;
 
 // The plugin as a library of its own, loaded by the editor from `plugins/editor`
 // (`cargo build -p <this package> --release --features dll`).

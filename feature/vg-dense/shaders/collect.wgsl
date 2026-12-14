@@ -77,7 +77,10 @@ fn collect(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) 
     }
     let cap = (arrayLength(&cand) - CAND_HEADER) / CAND_STRIDE;
     if idx >= cap { return; }
-    let m = dense_xform(v);
+    // The ray-traced backend places whole instances: a composed instance goes
+    // in with its own transform, unthinned and not enlarged (open, see
+    // `.agents/CLADE_PLAN.md`, M3).
+    let m = dense_object_xform(v);
     let base = CAND_HEADER + idx * CAND_STRIDE;
     let vi = vg_instances[inst];
     atomicStore(&cand[base], inst);

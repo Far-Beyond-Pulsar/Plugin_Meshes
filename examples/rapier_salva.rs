@@ -223,7 +223,7 @@ fn physics_thread(shared_state: Arc<PhysicsSharedState>, particle_radius: f32) {
     let mut accumulator = 0.0;
     let mut last_time = std::time::Instant::now();
 
-    eprintln!("[Physics] Thread started with double buffering (Unreal-style)");
+    eprintln!("[Physics] Thread started with double buffering (conventional)");
 
     let mut loop_count = 0u64;
     let mut total_steps = 0u64;

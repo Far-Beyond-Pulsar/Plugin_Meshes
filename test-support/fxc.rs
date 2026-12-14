@@ -30,6 +30,26 @@ pub fn find_fxc() -> Option<std::path::PathBuf> {
 }
 
 pub fn fxc_failures(fxc: &std::path::Path, name: &str, src: &str) -> Vec<String> {
+    failures_for(fxc, name, src, &[naga::ShaderStage::Compute])
+}
+
+/// [`fxc_failures`] for every entry point: vertex (`vs_5_1`), fragment
+/// (`ps_5_1`) and compute (`cs_5_1`).
+pub fn fxc_failures_all_stages(fxc: &std::path::Path, name: &str, src: &str) -> Vec<String> {
+    failures_for(
+        fxc,
+        name,
+        src,
+        &[naga::ShaderStage::Vertex, naga::ShaderStage::Fragment, naga::ShaderStage::Compute],
+    )
+}
+
+fn failures_for(
+    fxc: &std::path::Path,
+    name: &str,
+    src: &str,
+    stages: &[naga::ShaderStage],
+) -> Vec<String> {
     let m = match naga::front::wgsl::parse_str(src) {
         Ok(m) => m,
         Err(e) => return vec![format!("{name}: WGSL parse failed: {e:?}")],
@@ -63,10 +83,15 @@ pub fn fxc_failures(fxc: &std::path::Path, name: &str, src: &str) -> Vec<String>
     for ep in m
         .entry_points
         .iter()
-        .filter(|e| e.stage == naga::ShaderStage::Compute)
+        .filter(|e| stages.contains(&e.stage))
     {
+        let profile = match ep.stage {
+            naga::ShaderStage::Vertex => "vs_5_1",
+            naga::ShaderStage::Fragment => "ps_5_1",
+            _ => "cs_5_1",
+        };
         let out = Command::new(fxc)
-            .args(["/nologo", "/T", "cs_5_1", "/E", &ep.name, "/Fo"])
+            .args(["/nologo", "/T", profile, "/E", &ep.name, "/Fo"])
             .arg(dir.join("out.bin"))
             .arg(&path)
             .output()
@@ -83,3 +108,4 @@ pub fn fxc_failures(fxc: &std::path::Path, name: &str, src: &str) -> Vec<String>
     }
     failures
 }
+

@@ -45,6 +45,12 @@
 //!   avoid repeated atomic writes. Last frame's marks are copied to a read-only
 //!   buffer (`VgCullBuffers::history_ro`) and the marks cleared before the early
 //!   phase, so every per-job lookup is a cached load rather than an L2 atomic.
+//! * **Budget.** The visible-cluster bins are bounded
+//!   (`max_visible_clusters`), and a cut that asks for more than a bin holds
+//!   would lose whichever clusters arrive last: holes anywhere. While a bin that
+//!   cannot grow overflows, tau is raised for the next frames until the cut
+//!   fits, small instances first (`budget_tau_scale`), and falls back once the
+//!   bins have room. The `error <= tau` bound holds only within the budget.
 //! * **Prefetch** ([`VgCullDynamic::prefetch_factor`]). Child pages are
 //!   requested (and resident ones touched) while `error * k > tau`, so fine pages
 //!   are resident before the cut needs them; a page the cut needs now is
@@ -107,7 +113,9 @@
 //! tile marked dense in last frame's `dense_tile_mask`, plus
 //! `TierLock::Dense`). Hardware-class clusters are never moved to dense:
 //! the dense tier re-processes tiles, it does not claim whole clusters.
-//! **Alpha-masked clusters** (their section's material has `FLAG_ALPHA_TEST`; needs
+//! **Alpha-masked clusters** (their section's material has `FLAG_ALPHA_TEST` or
+//! `FLAG_DOUBLE_SIDED`: the opaque pipelines cull back faces, the masked ones keep
+//! a two-sided material's, and cut a material's empty pixels as the classic fragment does; needs
 //! `VgCullInputs::materials`, otherwise the cull is the opaque-only path with no
 //! material loads) leave those bins: `6` = hardware masked (always 384 vertices per
 //! cluster, one `draw_indirect` at word 24 of the phase's args block), `7` = software
@@ -129,10 +137,10 @@
 //!
 //! | block offset | contents |
 //! |---|---|
-//! | `b * 16`, `b < 4` | `DrawIndirect {vertex_count = 96 * (b + 1), instance_count, first_vertex = 0, first_instance = first_unified_index}`. T6 pulls vertices with `instance_index` = visible cluster index (needs `INDIRECT_FIRST_INSTANCE`). |
+//! | `b * 16`, `b < 4` | `DrawIndirect {vertex_count = 96 * (b + 1), instance_count, first_vertex = 0, first_instance = 0}`. The draw's base is not in its args: T6 binds the bin's range word `first` ([`range_offset`]) as a stride-0 instance-rate vertex attribute and pulls vertices for visible cluster `instance_index + first`. An indirect `first_instance` is not reliable: wgpu on DX12 drops it from `instance_index` unless indirect-call validation is on, and the hosts turn that off in release. |
 //! | `64` | SW `DispatchIndirect {x = min(n, SW_GROUP_WIDTH), y = ceil(n / SW_GROUP_WIDTH), z = 1}`; workgroup `(x, y)` is cluster `first + y * SW_GROUP_WIDTH + x` (guard `< first + n`). |
 //! | `80` | Dense candidates, same shape as SW. |
-//! | `96` | Masked hardware `DrawIndirect {vertex_count = 384, instance_count, 0, first_instance}` (bin 6). |
+//! | `96` | Masked hardware `DrawIndirect {vertex_count = 384, instance_count, 0, first_instance = 0}` (bin 6; its base from bin 6's range word, as above). |
 //! | `112` | Masked software dispatch, same shape as SW (bin 7). |
 //!
 //! Because `state` is both a storage buffer here and the indirect source in
@@ -165,9 +173,10 @@
 //!
 //! # Required device limits
 //!
-//! The bind group has 20 storage buffers (the material table is the 20th) and one
+//! The bind group has 22 storage buffers (the material table, then the composed
+//! object and part rows, are the last three) and one
 //! sampled texture, and every pipeline uses only it and a uniform group; request
-//! `max_storage_buffers_per_shader_stage >= 20` (native adapters report far
+//! `max_storage_buffers_per_shader_stage >= 22` (native adapters report far
 //! more, WebGPU defaults do not suffice; VG is off where unavailable).
 //!
 //! # Contracts with neighbouring crates (reconciled in T10a)
@@ -202,7 +211,7 @@ pub use crate::core::{
     QUEUE_DEMAND_CEILING,
 };
 pub use crate::pass::{
-    VgCullDynamic, VgCullEarlyPass, VgCullFrameData, VgCullLatePass, VgCullSettingsSource,
+    VgCullDynamic, VgCullEarlyPass, VgCullFrameData, VgCullLatePass, VgCullReportSink, VgCullSettingsSource,
     VgTileEstimate,
 };
 
@@ -427,8 +436,11 @@ pub mod state {
     pub const RANGES: u32 = helio_vg_format::CULL_STATE_RANGES;
     pub const ARGS: u32 = 72;
     pub const ARGS_PHASE_WORDS: u32 = 32;
-    /// The counters, ranges and args above (what the stats read-back copies).
-    pub const WORDS: u32 = 136;
+    /// The Clade frame report block ([`helio_vg_format::report`]), written only under
+    /// [`super::FLAG_REPORT`]; zero otherwise.
+    pub const REPORT: u32 = 136;
+    /// The counters, ranges, args and report above (what the stats read-back copies).
+    pub const WORDS: u32 = REPORT + helio_vg_format::report::word::COUNT;
     /// First word of the rest of the buffer, the cull's own atomic memory
     /// (cache-line aligned): this frame's visibility/hysteresis marks
     /// (`VgCullBuffers::history_words`), then the per-tile block
@@ -524,6 +536,11 @@ pub struct VgCullStats {
 }
 
 impl VgCullStats {
+    /// The Clade frame report in a state read-back ([`FLAG_REPORT`] must have been set for it to hold counts).
+    pub fn report_from_state_words(words: &[u32]) -> Option<helio_vg_format::report::CladeFrameReport> {
+        helio_vg_format::report::CladeFrameReport::from_words(words.get(state::REPORT as usize..)?)
+    }
+
     pub fn from_state_words(words: &[u32]) -> Option<Self> {
         if words.len() < (state::STATS + stats::COUNT) as usize {
             return None;
@@ -597,8 +614,8 @@ pub const FLAG_TWO_PHASE: u32 = 1;
 pub const FLAG_DENSE_MASK: u32 = 2;
 pub const FLAG_STATS: u32 = 4;
 /// The material table is bound: clusters are checked for an alpha-tested
-/// material and routed to the masked bins (and two-sided materials skip the
-/// normal-cone test). Clear = the opaque-only path, no material loads at all.
+/// material and routed to the masked bins (two-sided materials too, and they
+/// skip the normal-cone test). Clear = the opaque-only path, no material loads at all.
 pub const FLAG_MASKED: u32 = 8;
 /// Masked clusters of the software class may use [`BIN_SW_MASKED`] (the raster
 /// has the 64-bit atomic kernel); clear = they go to [`BIN_HW_MASKED`].
@@ -611,6 +628,10 @@ pub const FLAG_NO_ROOT_SHORTCUT: u32 = 32;
 pub const FLAG_CURRENT_HIZ: u32 = 64;
 /// The run has an explicit list of instances selected by the host feature.
 pub const FLAG_EXPLICIT_INSTANCES: u32 = 128;
+/// The Clade frame report is requested ([`crate::VgCullConfig::report`]): the cull also counts a composed
+/// instance's clusters and triangles by level, its instances and its lead parts into `state[REPORT ..]`
+/// ([`helio_vg_format::report`]). Clear = none of it runs and the block stays zero.
+pub const FLAG_REPORT: u32 = 256;
 
 // ── Shader assembly ────────────────────────────────────────────────────────
 
@@ -650,6 +671,24 @@ pub fn wgsl_constants() -> String {
     u("VGC_FLAG_NO_ROOT_SHORTCUT", FLAG_NO_ROOT_SHORTCUT);
     u("VGC_FLAG_CURRENT_HIZ", FLAG_CURRENT_HIZ);
     u("VGC_FLAG_EXPLICIT_INSTANCES", FLAG_EXPLICIT_INSTANCES);
+    u("VGC_FLAG_REPORT", FLAG_REPORT);
+    u("VGC_ST_REPORT", state::REPORT);
+    {
+        use helio_vg_format::report::word as rw;
+        for (name, v) in [
+            ("LEVEL_CLUSTERS", rw::LEVEL_CLUSTERS),
+            ("LEVEL_TRIANGLES", rw::LEVEL_TRIANGLES),
+            ("INSTANCES_WALKED", rw::INSTANCES_WALKED),
+            ("INSTANCES_NOT_READY", rw::INSTANCES_NOT_READY),
+            ("INSTANCES_IMPOSTOR", rw::INSTANCES_IMPOSTOR),
+            ("CLUSTERS_KEPT", rw::CLUSTERS_KEPT),
+            ("CLUSTERS_THINNED", rw::CLUSTERS_THINNED),
+            ("CLUSTERS_ENLARGED", rw::CLUSTERS_ENLARGED),
+            ("CLUSTERS_ENLARGED_MORE", rw::CLUSTERS_ENLARGED_MORE),
+        ] {
+            u(&format!("VGC_RP_{name}"), v);
+        }
+    }
     u("VGC_CLUSTER_FLAG_LEAF", GpuCluster::FLAG_LEAF);
     for (name, v) in [
         ("JOBS", stats::JOBS),
@@ -673,6 +712,13 @@ pub fn wgsl_constants() -> String {
         u(&format!("VGC_STAT_{name}"), v);
     }
     s.push_str(&tile_block_wgsl());
+    let _ = writeln!(
+        s,
+        "const VGC_RP_ENLARGED_MIN: f32 = {:?};
+const VGC_RP_ENLARGED_MORE: f32 = {:?};",
+        helio_vg_format::report::ENLARGED_MIN,
+        helio_vg_format::report::ENLARGED_MORE
+    );
     let _ = writeln!(s, "const VGC_EDGE_FACTOR: f32 = {:?};", EDGE_FACTOR);
     for (name, v) in [
         ("TAU_HOLD", 1.0 / (1.0 + TAU_HYST)),
@@ -703,6 +749,9 @@ pub fn shader_source() -> String {
 {}
 {}
 {}
+{}
+{}
+{}
 {}",
         wgsl_constants(),
         // The material row's words and flags (the materials' snippet).
@@ -710,7 +759,13 @@ pub fn shader_source() -> String {
         // The scene join's object row (the meshes' snippet).
         helio_mesh_api::OBJECT_ROW_SNIPPET.source,
         helio_mesh_api::DRAW_ROWS_SNIPPET.source,
+        // Which instances impostors take over.
+        helio_mesh_api::REPRESENTATION_SNIPPET.source,
         helio_vg_format::WGSL,
+        // Object rows of plain and composed instances (`INST_COMPOSED`).
+        helio_vg_format::object_row_wgsl("vgc_object", "StaticObjectRow", "objects", "vg_composed_objects"),
+        // Composed instances' parts and their thinning.
+        helio_vg_format::composed::wgsl(),
         helio_vg_stream::bindings_wgsl(0, 4, true),
         helio_vg_stream::WGSL,
         helio_vg_stream::WGSL_FEEDBACK,

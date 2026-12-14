@@ -59,6 +59,45 @@ impl VgCullDemand {
     }
 }
 
+/// The most the error threshold is raised to make a cut fit.
+const MAX_BUDGET_SCALE: f32 = 4096.0;
+
+/// The next frame's budget scale, from how many clusters the fullest bin was
+/// asked to hold. A full bin drops whichever clusters arrive last, which
+/// leaves holes anywhere in the frame; a coarser cut draws every surface. It
+/// rises while a bin that cannot grow overflows (by the square root of the
+/// excess: the read-back is a few frames old), falls back slowly once the
+/// fullest bin is under half full, and holds in between.
+fn next_budget_scale(scale: f32, asked: u32, capacity: u32, cannot_grow: bool) -> f32 {
+    if cannot_grow && asked > capacity {
+        let excess = asked as f32 / capacity.max(1) as f32;
+        (scale * excess.sqrt().clamp(1.1, 2.0)).min(MAX_BUDGET_SCALE)
+    } else if asked < capacity / 2 {
+        (scale / 1.05).max(1.0)
+    } else {
+        scale
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::{next_budget_scale, MAX_BUDGET_SCALE};
+
+    #[test]
+    fn rises_only_when_a_full_bin_cannot_grow() {
+        assert_eq!(next_budget_scale(1.0, 4000, 1000, false), 1.0);
+        assert_eq!(next_budget_scale(1.0, 4000, 1000, true), 2.0);
+        assert_eq!(next_budget_scale(MAX_BUDGET_SCALE, 4000, 1000, true), MAX_BUDGET_SCALE);
+    }
+
+    #[test]
+    fn holds_when_nearly_full_and_relaxes_when_slack() {
+        assert_eq!(next_budget_scale(8.0, 800, 1000, true), 8.0);
+        assert!(next_budget_scale(8.0, 100, 1000, true) < 8.0);
+        assert_eq!(next_budget_scale(1.0, 0, 1000, true), 1.0);
+    }
+}
+
 /// `capacity` grown to hold `demand` entries, in powers of two, no further than
 /// `ceiling`. Never smaller than it was.
 fn grown_to(capacity: u32, demand: u64, ceiling: u32) -> u32 {
@@ -71,6 +110,9 @@ fn grown_to(capacity: u32, demand: u64, ceiling: u32) -> u32 {
 /// Tunables. Defaults match the plan (tau 1 px, SW at <= 2 px edges).
 #[derive(Clone, Debug)]
 pub struct VgCullConfig {
+    /// When a ready impostor takes an instance over, which this cull then
+    /// skips: only on a view whose graph draws the impostors.
+    pub impostor_switch: helio_mesh_api::ImpostorSwitch,
     /// Screen-space error threshold in pixels.
     pub tau_px: f32,
     /// Projected average triangle edge at or below which a cluster is SW.
@@ -124,11 +166,15 @@ pub struct VgCullConfig {
     /// a candidate, `helio_vg_format::VgRun::tree` `None`): the traversal
     /// starts from every enabled instance instead of an instance BVH's root.
     pub seeds_instances: bool,
+    /// Count the Clade frame report ([`crate::FLAG_REPORT`]); off by default, set while an editor tab or the
+    /// MCP asks for it.
+    pub report: bool,
 }
 
 impl Default for VgCullConfig {
     fn default() -> Self {
         Self {
+            impostor_switch: Default::default(),
             tau_px: 1.0,
             sw_edge_px: 2.0,
             tile_density_limit: helio_vg_format::DEFAULT_TILE_DENSITY_LIMIT,
@@ -145,6 +191,7 @@ impl Default for VgCullConfig {
             root_shortcut: std::env::var_os("HELIO_VG_NO_ROOT_SHORTCUT").is_none(),
             current_hiz: false,
             seeds_instances: false,
+            report: false,
         }
     }
 }
@@ -181,6 +228,14 @@ pub struct VgCullInputs<'a> {
     /// through another space. The raster clips to it and the shading tags
     /// it; `None` for a run drawn where its instances are.
     pub remaps: Option<&'a wgpu::Buffer>,
+    /// `vg_composed_objects`: the object rows `INST_COMPOSED` instances index
+    /// (`StaticObjectRow` layout); `None` when the run has none (a one-row
+    /// stand-in is bound, never read).
+    pub composed_objects: Option<&'a wgpu::Buffer>,
+    /// `vg_composed_parts` (`helio_vg_format::composed`): the composed
+    /// instances' part rows and this frame's thinning; `None` with
+    /// `composed_objects` (a header-only stand-in is bound, never read).
+    pub composed_parts: Option<&'a wgpu::Buffer>,
 }
 
 /// A run's instance BVH as the cull reads it (`helio-pass-vg-bvh`).
@@ -318,7 +373,8 @@ impl VgCullBuffers {
         let state = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("VgCull State"),
             size: state_words * 4,
-            usage: usage | wgpu::BufferUsages::INDIRECT,
+            // VERTEX: the hardware raster reads each bin's range word as its draws' base.
+            usage: usage | wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::VERTEX,
             mapped_at_creation: false,
         });
         let history_ro = device.create_buffer(&wgpu::BufferDescriptor {
@@ -372,7 +428,9 @@ struct GpuParams {
     tiles_x: u32,
     tiles_y: u32,
     tile_base: u32,
-    _pad: [u32; 3],
+    impostor_switch: f32,
+    budget_scale: f32,
+    _pad: u32,
 }
 
 #[repr(C)]
@@ -507,6 +565,11 @@ pub struct VgCullCore {
     sampler: wgpu::Sampler,
     dummy_view: wgpu::TextureView,
     dummy_buf: wgpu::Buffer,
+    /// Bound as `vg_composed_objects` of a run without composed instances (one
+    /// `StaticObjectRow`, never read).
+    dummy_objects: wgpu::Buffer,
+    /// Bound as `vg_composed_parts` of a run without composed instances.
+    dummy_parts: wgpu::Buffer,
     /// Bound as the tree of a run without one (the shader declares the
     /// header's 128 bytes).
     dummy_tree: wgpu::Buffer,
@@ -517,6 +580,9 @@ pub struct VgCullCore {
     valve_readback: TileValveReadback,
     last_stats: Option<Vec<u32>>,
     pending_capacity_stats: Option<Vec<u32>>,
+    /// How far the error threshold is raised so the cut fits the bins (1 =
+    /// it fits as asked), see [`next_budget_scale`].
+    budget_scale: f32,
     size: (u32, u32),
     prepared: bool,
     /// An early phase deferred work that no late phase has taken yet.
@@ -590,6 +656,10 @@ impl VgCullCore {
         }
         entries0.push(storage_entry(21, true));
         entries0.push(storage_entry(22, true));
+        // 23 the composed object rows.
+        entries0.push(storage_entry(23, true));
+        // 24 the composed part rows.
+        entries0.push(storage_entry(24, true));
         let bgl0 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("VgCull BGL0"),
             entries: &entries0,
@@ -687,6 +757,18 @@ impl VgCullCore {
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
+        let dummy_objects = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("VgCull Dummy Composed Objects"),
+            size: std::mem::size_of::<helio_mesh_api::StaticObjectRow>() as u64,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let dummy_parts = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("VgCull Dummy Composed Parts"),
+            size: helio_vg_format::composed::stand_in().len() as u64,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
         let history_words = (config.history_bits.next_power_of_two().max(1024)) / 32;
         let buffers = Arc::new(VgCullBuffers::new(
             device,
@@ -711,6 +793,8 @@ impl VgCullCore {
             sampler,
             dummy_view,
             dummy_buf,
+            dummy_objects,
+            dummy_parts,
             dummy_tree: {
                 let tree = device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("VgCull Empty Tree"),
@@ -734,6 +818,7 @@ impl VgCullCore {
             valve_readback: TileValveReadback::default(),
             last_stats: None,
             pending_capacity_stats: None,
+            budget_scale: 1.0,
             size: (1, 1),
             prepared: false,
             late_owed: false,
@@ -879,6 +964,14 @@ impl VgCullCore {
                 .map(|i| words[i as usize])
                 .max()
                 .unwrap_or(0);
+            // A bin that cannot grow and was asked for more than it holds
+            // dropped clusters: coarsen the cut until it fits.
+            self.budget_scale = next_budget_scale(
+                self.budget_scale,
+                max_bin,
+                b.bin_capacity,
+                b.bin_capacity >= bin_ceiling,
+            );
             if st(stats::VISIBLE_OVERFLOW) > 0 || max_bin > bin_cap / 4 * 3 {
                 let seen = (max_bin.max(b.bin_capacity) * 2).next_power_of_two();
                 bin_cap = bin_cap.max(seen.min(bin_ceiling));
@@ -888,7 +981,7 @@ impl VgCullCore {
             }
             if std::env::var_os("VG_DEBUG").is_some() {
                 eprintln!(
-                    "VgCull stats: bins {:?} jobs {} tested {} emitted {} deferred {} culled(frustum {} occl {} cone {} sse {}) page_req {} overflow(job {} vis {})",
+                    "VgCull stats: bins {:?} jobs {} tested {} emitted {} deferred {} culled(frustum {} occl {} cone {} sse {}) page_req {} overflow(job {} vis {}) budget_scale {:.2}",
                     &words[..crate::BIN_COUNT as usize],
                     words[(state::STATS + stats::JOBS) as usize],
                     words[(state::STATS + stats::CLUSTERS_TESTED) as usize],
@@ -901,6 +994,7 @@ impl VgCullCore {
                     words[(state::STATS + stats::PAGE_REQUESTS) as usize],
                     words[(state::STATS + stats::JOB_OVERFLOW) as usize],
                     words[(state::STATS + stats::VISIBLE_OVERFLOW) as usize],
+                    self.budget_scale,
                 );
             }
             self.last_stats = Some(words);
@@ -939,6 +1033,9 @@ impl VgCullCore {
         if self.config.current_hiz {
             flags |= FLAG_CURRENT_HIZ;
         }
+        if self.config.report {
+            flags |= crate::FLAG_REPORT;
+        }
         if inputs.materials.is_some() {
             flags |= FLAG_MASKED;
             if self.config.sw_masked {
@@ -967,7 +1064,9 @@ impl VgCullCore {
             tiles_x: b.tiles[0],
             tiles_y: b.tiles[1],
             tile_base: b.tile_base(),
-            _pad: [0; 3],
+            impostor_switch: self.config.impostor_switch.pixels,
+            budget_scale: self.budget_scale,
+            _pad: 0,
         };
         helio_core::upload::write_buffer(queue, &self.params_buf, 0, bytemuck::bytes_of(&params));
         self.prepared = true;
@@ -1160,6 +1259,8 @@ impl VgCullCore {
             &b.history_ro,
         ]);
         bufs.push(materials);
+        bufs.push(i.composed_objects.unwrap_or(&self.dummy_objects));
+        bufs.push(i.composed_parts.unwrap_or(&self.dummy_parts));
         let key: Vec<wgpu::Buffer> = bufs.iter().map(|b| (*b).clone()).collect();
         if let Some((k, v, bg)) = &self.bind_cache[slot] {
             if *k == key && v.as_ref() == hiz {
@@ -1193,6 +1294,14 @@ impl VgCullCore {
         entries.push(wgpu::BindGroupEntry {
             binding: 22,
             resource: bufs[20].as_entire_binding(),
+        });
+        entries.push(wgpu::BindGroupEntry {
+            binding: 23,
+            resource: bufs[21].as_entire_binding(),
+        });
+        entries.push(wgpu::BindGroupEntry {
+            binding: 24,
+            resource: bufs[22].as_entire_binding(),
         });
         let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("VgCull BG0"),

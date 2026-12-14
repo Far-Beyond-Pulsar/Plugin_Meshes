@@ -212,7 +212,7 @@ impl ApplicationHandler for App {
 
         let config = RendererConfig::new(size.width, size.height, surface_format);
         let mut scene_db = new_scene_db_with_gpu_mirror(&device, &queue);
-        let mut texture_store = pulsar_scenedb::gpu::TextureStore::new(2);
+        let mut texture_store = pulsar_scenedb::gpu::TextureStore::new(3); // slot 0 is the fallback: two textures
         let (brick_albedo, brick_normal) = generate_brick_textures();
         let brick_base = upload_texture(
             &device,

@@ -1,4 +1,6 @@
 enable wgpu_binding_array;
+//!use material_bin_layout
+//!use material_dispatch
 //!use frame_ray_stream
 //!use frame_ray_surface
 //!use frame_surface
@@ -8,9 +10,11 @@ enable wgpu_binding_array;
 //!use specular_aa
 //!use material_row
 //!use material_surface
+//!use texture_demand
+//!use scene_texture_table
 //!use material_gradients
 
-// The meshes' hit program (helio-pass-mesh-rays `HIT_PROGRAM`): the surface
+// The meshes' hit program (helio-pass-mesh-rays `HIT_KERNEL`): the surface
 // of a ray's hit on a mesh, its material evaluated as the G-buffer's drawers
 // evaluate it. A material class's template (`radiant_eval_surface`) and a
 // material graph are composed after it (`RadiantTemplate::compose`), and the
@@ -18,13 +22,13 @@ enable wgpu_binding_array;
 // a compute stage has no derivatives, so every texture is read at the ray
 // cone's footprint on the surface (`mesh_hit_footprint`).
 //
-// One program a material program (`helio_mesh_api::RayProgram`), two
-// pipelines a program (`MATERIAL_SURFACE_DIFFUSE`: the stream's
-// `SurfaceDetail`). It runs over one bin of the stream's meshes hits (the
-// binning pass's list, `mesh_hit_bins.wgsl`), or, where every hit takes
-// the table-driven program, over the stream's rows themselves.
+// A kernel of the materials' compute evaluation (`helio_mats::compute`):
+// one program a `MaterialProgram`, two pipelines a program
+// (`MATERIAL_SURFACE_DIFFUSE`: the stream's `SurfaceDetail`). It runs
+// over one bin of the stream's meshes hits, or, where every hit takes the
+// table-driven program, over the stream's rows themselves.
 
-// Group 0: the stream, the meshes' rows, pools and transforms, the bins.
+// Group 0: the stream, the meshes' rows, pools and transforms.
 @group(0) @binding(0) var<storage, read> header: RayStreamHeader;
 @group(0) @binding(1) var<storage, read> rays: array<SceneRay>;
 @group(0) @binding(2) var<storage, read> hits: array<SceneHit>;
@@ -36,28 +40,16 @@ enable wgpu_binding_array;
 @group(0) @binding(8) var<storage, read> proxy_vertices: array<f32>;
 @group(0) @binding(9) var<storage, read> proxy_indices: array<u32>;
 @group(0) @binding(10) var<storage, read> skinned_vertices: array<u32>;
-// The bins (`mesh_hit_bins.wgsl`: each bin's dispatch, list offset and
-// count) and the list of ray rows, bin by bin.
-@group(0) @binding(11) var<storage, read> bins: array<u32>;
-@group(0) @binding(14) var<storage, read> list: array<u32>;
 // x: the tracer's id, y: the frame.
-@group(0) @binding(12) var<uniform> hit_frame: vec4<u32>;
-// x: the bin this dispatch shades, `HIT_UNBINNED` for every row of the
-// stream (a dynamic offset into a table of every bin).
-@group(0) @binding(13) var<uniform> hit_bin: vec4<u32>;
+@group(0) @binding(11) var<uniform> hit_frame: vec4<u32>;
 
 // Group 1: the material table, as every drawer binds it
 // (`material_surface`'s names).
 @group(1) @binding(0) var<storage, read> materials: array<GpuMaterial>;
 @group(1) @binding(1) var<storage, read> material_textures: array<MaterialTextureData>;
-@group(1) @binding(2) var scene_sampler: sampler;
-@group(1) @binding(3) var scene_textures: binding_array<texture_2d<f32>, 256>;
-
-// `mesh_hit_bins.wgsl`'s layout: a bin's words (dispatch x, y, z, list
-// offset, count, three unused).
-const HIT_BIN_WORDS: u32 = 8u;
-const HIT_BINS: u32 = 64u;
-const HIT_UNBINNED: u32 = 0xffffffffu;
+//!declare scene_texture_table(1, 2)
+// The mip each texture slot is read at this frame (`material_surface.wgsl`, `texture_demand_note`).
+//!declare texture_demand(1, 2)
 
 // A point of a triangle by barycentrics.
 fn mesh_hit_at3(p: array<vec3<f32>, 3>, b: vec3<f32>) -> vec3<f32> {
@@ -116,18 +108,15 @@ fn mesh_hit_normal_at(t: RayTriangle, x: RayTransform, b: vec3<f32>, flip: bool)
     return select(unit, -unit, flip);
 }
 
-@compute @workgroup_size(RAY_STREAM_GROUP)
-fn mesh_hit_surface(@builtin(global_invocation_id) id: vec3<u32>) {
-    let local = ray_stream_row(id);
-    var i = local;
-    if hit_bin.x == HIT_UNBINNED {
+@compute @workgroup_size(64)
+fn mesh_hit_surface(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
+    let point = material_dispatch_point(group, lane);
+    let i = point.index;
+    if i == MATERIAL_POINT_NONE { return; }
+    if !point.binned {
         if i >= header.count || i >= arrayLength(&rays) { return; }
         let h = hits[i];
         if h.t <= 0.0 || scene_hit_tracer(h) != hit_frame.x { return; }
-    } else {
-        let at = hit_bin.x * HIT_BIN_WORDS;
-        if local >= bins[at + 4u] { return; }
-        i = list[bins[at + 3u] + local];
     }
     let hit = hits[i];
     let row = scene_hit_payload(hit);
@@ -172,7 +161,7 @@ fn mesh_hit_surface(@builtin(global_invocation_id) id: vec3<u32>) {
     // ray, the surface a bounce left).
     var surface = radiant_eval_surface(material, material_tex, MaterialInput(
         vec4<f32>(0.0), position, normals.shading, ray_transform_vector(x, tangent.xyz),
-        sign, uv, ray.origin, hit_frame.y,
+        sign, uv, uv, ray.origin, hit_frame.y,
     ));
     // A shading normal turned away from the ray (an interpolated or mapped
     // normal at a silhouette's grazing hit) is the face's.

@@ -116,3 +116,13 @@ fn vgd_tri(cluster_slot: u32, cl: VgCluster, tri: u32) -> vec3<u32> {
     return vec3<u32>(vgd_byte(cluster_slot, a), vgd_byte(cluster_slot, a + 1u), vgd_byte(cluster_slot, a + 2u));
 }
 
+/// The part of local vertex `i` of a cluster with `VG_CLUSTER_FLAG_PARTS`, as an
+/// offset from its first part row (`GpuCluster::FLAG_PARTS`: one byte a vertex
+/// after the triangle indices, which are padded to 4 bytes). 0 for any other
+/// cluster, whose part is its first row.
+fn vgd_vertex_part(cluster_slot: u32, cl: VgCluster, i: u32) -> u32 {
+    if (cl.flags & VG_CLUSTER_FLAG_PARTS) == 0u { return 0u; }
+    let a = cl.index_offset + ((vgd_tri_count(cl) * 3u + 3u) & ~3u) + i;
+    return vgd_byte(cluster_slot, a);
+}
+

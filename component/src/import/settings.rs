@@ -19,6 +19,10 @@ pub const EMISSIVE_STRENGTH: &str = "emissive_strength";
 const SPECULAR_CHOICES: [&str; 2] = ["ignore", "occlusion_roughness_metallic"];
 const NORMAL_CHOICES: [&str; 2] = ["opengl", "directx"];
 
+/// Whether badly stretched faces get new UVs. The model conversion reads it
+/// (`helio_asset_compat::LoadConfig`).
+pub use helio_asset_compat::REPAIR_STRETCHED_UVS;
+
 /// The fields these options add to a model format's own.
 pub fn fields() -> Vec<ImportField> {
     vec![
@@ -51,6 +55,14 @@ pub fn fields() -> Vec<ImportField> {
              which is dim for a lamp or a screen that lights a room.",
             1.0,
             (0.0, 1000.0),
+        ),
+        mesh_cache::bool_field(
+            REPAIR_STRETCHED_UVS,
+            "Repair stretched UVs",
+            "Give faces whose UVs are collapsed or stretched more than 20 to 1 new box \
+             projected ones, so their textures do not smear into streaks. Replaces authored \
+             UVs: it can leave seams, and misplace a texture meant to be read once.",
+            false,
         ),
     ]
 }

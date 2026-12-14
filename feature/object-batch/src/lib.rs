@@ -281,6 +281,7 @@ struct MovedBinds {
 struct BindGroupLayouts {
     gather: wgpu::BindGroupLayout,
     prepare: wgpu::BindGroupLayout,
+    range_keys: wgpu::BindGroupLayout,
     final_gather: wgpu::BindGroupLayout,
     moved: wgpu::BindGroupLayout,
     moved_args: wgpu::BindGroupLayout,
@@ -299,6 +300,7 @@ struct BindGroupLayouts {
 struct Pipelines {
     gather: helio_core::shader::DeferredCompute,
     prepare: helio_core::shader::DeferredCompute,
+    range_keys: helio_core::shader::DeferredCompute,
     final_gather: helio_core::shader::DeferredCompute,
     moved_args: helio_core::shader::DeferredCompute,
     final_gather_moved: helio_core::shader::DeferredCompute,
@@ -448,6 +450,7 @@ pub struct ObjectBatchPass {
 
     gather_bg: Option<wgpu::BindGroup>,
     prepare_bg: Option<wgpu::BindGroup>,
+    range_keys_bg: Option<wgpu::BindGroup>,
     final_gather_bg: Option<wgpu::BindGroup>,
     group_local_scan_bg: Option<wgpu::BindGroup>,
     group_block_scan_bg: Option<wgpu::BindGroup>,
@@ -493,9 +496,6 @@ pub struct ObjectBatchPass {
     moved_list: Option<wgpu::Buffer>,
     /// Bind groups of the moved-slot gather, by list buffer.
     moved_bgs: Vec<(wgpu::Buffer, MovedBinds)>,
-    /// A full run has not been copied for readback yet (the copy trails the
-    /// run by a frame; see `poll_and_kick_off`).
-    readback_pending: bool,
 
     /// Fallback bound in `static_objects`'/`materials`' place before either
     /// has ever been resolved (mirrors every other SceneDB-direct pass's
@@ -527,6 +527,7 @@ impl ObjectBatchPass {
             &[
                 helio_mats::MATERIAL_ROW_SNIPPET,
                 helio_mesh_api::OBJECT_ROW_SNIPPET,
+                helio_mesh_api::REPRESENTATION_ROWS_SNIPPET,
             ],
         );
 
@@ -549,6 +550,15 @@ impl ObjectBatchPass {
                     bgl_entry_storage(0, cs, true),
                     bgl_entry_storage(1, cs, false),
                     bgl_entry_storage(2, cs, false),
+                ],
+            }),
+            range_keys: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("ObjBatch RangeKeys BGL"),
+                entries: &[
+                    bgl_entry_uniform(0, cs),
+                    bgl_entry_storage(1, cs, true),
+                    bgl_entry_storage(2, cs, true),
+                    bgl_entry_storage(3, cs, false),
                 ],
             }),
             final_gather: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -703,6 +713,13 @@ impl ObjectBatchPass {
                 &shader,
                 "cs_prepare",
             ),
+            range_keys: make_compute_pipeline(
+                device,
+                "ObjBatch RangeKeys",
+                &bgls.range_keys,
+                &shader,
+                "cs_range_keys",
+            ),
             final_gather: make_compute_pipeline(
                 device,
                 "ObjBatch FinalGather",
@@ -830,6 +847,7 @@ impl ObjectBatchPass {
             scratch_capacity,
             gather_bg: None,
             prepare_bg: None,
+            range_keys_bg: None,
             final_gather_bg: None,
             group_local_scan_bg: None,
             group_block_scan_bg: None,
@@ -851,7 +869,6 @@ impl ObjectBatchPass {
             use_moved: false,
             moved_list: None,
             moved_bgs: Vec::new(),
-            readback_pending: false,
             suppress_buf: fallback_buf.clone(),
             suppress_key: None,
             fallback_buf,
@@ -942,6 +959,17 @@ impl ObjectBatchPass {
         ));
 
         // The sort's eight (even) passes end back in A.
+        self.range_keys_bg = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ObjBatch RangeKeys BG"),
+            layout: &self.bgls.range_keys,
+            entries: &[
+                bg_entry(0, &s.frame_uniform),
+                bg_entry(1, &s.indices_a),
+                bg_entry(2, static_objects),
+                bg_entry(3, &s.keys_a),
+            ],
+        }));
+
         self.final_gather_bg = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ObjBatch FinalGather BG"),
             layout: &self.bgls.final_gather,
@@ -1189,12 +1217,16 @@ impl ObjectBatchPass {
                 label: Some("ObjBatch Sort"),
                 timestamp_writes: None,
             });
-            self.sort.record(
-                &mut pass,
-                self.sort_binds.as_ref().unwrap(),
-                &self.scratch.dispatch_args,
-                0,
-            );
+            // Stable, so the second sort keeps the first's order within a
+            // range (`object_batch.wgsl`, `draw_key` and `range_key`).
+            let sorted = self.sort_binds.as_ref().unwrap();
+            self.sort
+                .record(&mut pass, sorted, &self.scratch.dispatch_args, 0);
+            pass.set_pipeline(&self.pipelines.range_keys);
+            pass.set_bind_group(0, self.range_keys_bg.as_ref().unwrap(), &[]);
+            pass.dispatch_workgroups_indirect(&self.scratch.dispatch_args, 0);
+            self.sort
+                .record(&mut pass, sorted, &self.scratch.dispatch_args, 0);
         }
         {
             let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -1502,15 +1534,17 @@ impl ObjectBatchPass {
     /// `prepare()` performs each frame, for tests driving the pass outside a
     /// `RenderGraph` (pair with [`Self::run_once_for_testing`]).
     pub fn poll_readback_for_testing(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        // The run before this call has executed.
+        self.readback.run_recorded();
         self.readback
-            .poll_and_kick_off(device, queue, &self.scratch, true, true);
+            .poll_and_kick_off(device, queue, &self.scratch, true);
     }
 
     /// The readback step of a frame on which the batch did not run (nothing
     /// it reads changed): it copies only what an earlier copy still owes.
     pub fn poll_idle_readback_for_testing(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         self.readback
-            .poll_and_kick_off(device, queue, &self.scratch, false, true);
+            .poll_and_kick_off(device, queue, &self.scratch, true);
     }
 }
 
@@ -1525,6 +1559,16 @@ impl RenderPass for ObjectBatchPass {
 
     fn name(&self) -> &'static str {
         "ObjectBatch"
+    }
+
+    /// A rebuilt graph keeps the scene's material keys, so its draws have
+    /// their segments from the first frame ([`readback`]).
+    fn inherit_persistent_state(&mut self, previous: &mut dyn RenderPass) -> bool {
+        let Some(previous) = previous.as_any_mut().downcast_mut::<Self>() else {
+            return false;
+        };
+        self.readback.inherit(&mut previous.readback);
+        true
     }
 
     fn render_pass_descriptor<'a>(
@@ -1727,10 +1771,6 @@ impl RenderPass for ObjectBatchPass {
                 self.moved_list = Some(list.buffer.clone());
             }
         }
-        if !self.skip_this_frame && !self.transform_only {
-            self.readback_pending = true;
-        }
-
         ctx.write_buffer(
             &self.batch_uniform,
             0,
@@ -1743,19 +1783,15 @@ impl RenderPass for ObjectBatchPass {
         );
 
         // The tables read back (counts, ranges) come from the sort and the
-        // grouping, so a run that only moved objects has nothing new to copy,
-        // unless an earlier full run's results are still waiting to be.
-        let kick_off_copy =
-            !self.skip_this_frame && (!self.transform_only || self.readback_pending);
-        let kicked = self.readback.poll_and_kick_off(
-            ctx.device,
-            ctx.queue,
-            &self.scratch,
-            kick_off_copy,
-            ctx.owns_device,
-        );
-        if kicked {
-            self.readback_pending = false;
+        // grouping, so a run that only moved objects has nothing new to copy;
+        // a run that rebuilds them is copied by the next frame's call.
+        if grew {
+            self.readback.scratch_replaced();
+        }
+        self.readback
+            .poll_and_kick_off(ctx.device, ctx.queue, &self.scratch, ctx.owns_device);
+        if !self.skip_this_frame && !self.transform_only {
+            self.readback.run_recorded();
         }
         Ok(())
     }

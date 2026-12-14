@@ -10,6 +10,10 @@
 //   vg_asset_quant   helio-vg-stream lattice per asset (binding 4)
 //   vg_instances     GpuVgInstance rows (asset_slot, object_row)
 //   vg_objects       scene-join `static_objects`, 240-byte rows (transform = words 4..20)
+//   vg_composed_objects / vg_composed_parts  (bindings 15, 16) the rows and
+//                    part table of `VG_INST_COMPOSED` instances
+//                    (`helio_vg_format::composed`); objects are read through
+//                    `dense_object` (`helio_vg_format::object_row_wgsl`)
 //
 // All tiers' clusters are binned, not just the dense bin: a dense tile
 // REPLACES whatever Tier 1/2 drew there, so it must see every overlapping
@@ -24,15 +28,47 @@ struct DenseObject {
     rest:      array<u32, 40>,
 }
 @group(0) @binding(10) var<storage, read> vg_objects: array<DenseObject>;
+@group(0) @binding(15) var<storage, read> vg_composed_objects: array<DenseObject>;
+@group(0) @binding(16) var<storage, read> vg_composed_parts: VgComposedTable;
 
-fn dense_xform(v: VgVisibleCluster) -> mat4x4<f32> {
-    let t = vg_objects[vg_instances[v.instance].object_row].transform;
+// The instance's own transform (its object row's).
+fn dense_object_xform(v: VgVisibleCluster) -> mat4x4<f32> {
+    let t = dense_object(vg_instances[v.instance], 0u).transform;
     return mat4x4<f32>(
         vec4<f32>(t[0][0], t[0][1], t[0][2], t[0][3]),
         vec4<f32>(t[1][0], t[1][1], t[1][2], t[1][3]),
         vec4<f32>(t[2][0], t[2][1], t[2][2], t[2][3]),
         vec4<f32>(t[3][0], t[3][1], t[3][2], t[3][3]),
     );
+}
+
+// The transform of cluster `c`'s instance: what places its vertices, except a
+// composed instance's, whose parts are placed per vertex (`dense_vertex_xform`).
+fn dense_xform(v: VgVisibleCluster, c: VgCluster) -> mat4x4<f32> {
+    return dense_object_xform(v);
+}
+
+fn dense_composed_ref(inst: VgInstance) -> VgComposedRef {
+    let row = dense_object(inst, 0u);
+    return VgComposedRef(row.rest[VG_COMPOSED_ROW_PARTS_WORD - 20u], row.rest[VG_COMPOSED_ROW_RANK_WORD - 20u]);
+}
+
+// The matrix placing local vertex `i` of cluster `c`, `m` its `dense_xform`:
+// `m`, or for a composed instance `m` times the vertex's part's placement
+// (`vg_composed_matrix`, the cull's and raster's rule).
+fn dense_vertex_xform(v: VgVisibleCluster, c: VgCluster, m: mat4x4<f32>, i: u32) -> mat4x4<f32> {
+    let inst = vg_instances[v.instance];
+    if !vg_inst_composed(inst) { return m; }
+    let part = vg_cluster_part(c) + vgd_vertex_part(v.cluster_slot, c, i);
+    return vg_composed_matrix(dense_composed_ref(inst), part, m, params.view_proj, f32(params.viewport.y));
+}
+
+// How far, in pixels, a composed cluster's enlarged parts reach past its
+// bounds (`vg_composed_growth_px`); 0 for any other.
+fn dense_growth_px(v: VgVisibleCluster, c: VgCluster) -> f32 {
+    let inst = vg_instances[v.instance];
+    if !vg_inst_composed(inst) { return 0.0; }
+    return vg_composed_growth_px(dense_composed_ref(inst), vg_cluster_part(c));
 }
 
 fn dense_asset(v: VgVisibleCluster) -> u32 {

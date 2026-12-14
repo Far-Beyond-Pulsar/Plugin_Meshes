@@ -71,8 +71,9 @@ pub fn mesh_join_source() -> String {
 /// row (`helio_mesh_api::OBJECT_ROW_SNIPPET`).
 fn join_wgsl(source: &str) -> String {
     join_source(&format!(
-        "{}\n{source}",
-        helio_mesh_api::OBJECT_ROW_SNIPPET.source
+        "{}\n{}\n{source}",
+        helio_mesh_api::OBJECT_ROW_SNIPPET.source,
+        helio_mesh_api::MESH_JOIN_ROWS_SNIPPET.source
     ))
 }
 

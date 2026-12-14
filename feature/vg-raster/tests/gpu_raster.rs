@@ -25,10 +25,20 @@ struct Gpu {
 /// development machine (a stale, uncleared attachment), so they run serially.
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Rows ahead of the scene's in `visible`: every cluster's visible index (its
+/// draw's base and its vis id) is offset by this, as the cull's bins are.
+const PAD: u32 = 3;
+
 fn gpu() -> Option<Gpu> {
-    let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
+    // The hosts' release flags (no indirect-call validation): on DX12 that path
+    // drops an indirect draw's `first_instance` from `instance_index`.
+    let instance = wgpu::Instance::new(
+        wgpu::InstanceDescriptor { flags: wgpu::InstanceFlags::empty(), ..helio_core::wgpu_instance_descriptor() }.with_env(),
+    );
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
+        // `HELIO_TEST_FALLBACK_ADAPTER` set: the software adapter.
+        force_fallback_adapter: std::env::var_os("HELIO_TEST_FALLBACK_ADAPTER").is_some(),
         ..Default::default()
     }))
     .ok()?;
@@ -195,7 +205,7 @@ fn scene() -> Scene {
         pool,
         built,
         camera,
-        sw_first: 1,
+        sw_first: PAD + 1,
         sw_count: 2,
         hw_tris: 32,
     }
@@ -209,6 +219,7 @@ struct Resources {
     instances: wgpu::Buffer,
     objects: wgpu::Buffer,
     hw_indirect: wgpu::Buffer,
+    hw_ranges: wgpu::Buffer,
     sw_meta: wgpu::Buffer,
     sw_dispatch: wgpu::Buffer,
 }
@@ -235,14 +246,21 @@ fn resources(g: &Gpu, s: &Scene) -> Resources {
         first_vertex: 0,
         first_instance: 0,
     };
+    // The HW bins' `{first, count}`: the HW cluster's row is at `PAD`.
+    let mut ranges = [[0u32; 2]; 4];
+    ranges[hw_bin_for_tris(s.hw_tris)] = [PAD, 1];
+    // Pad rows repeat cluster A: a draw that loses its base draws A under a pad's id.
+    let mut visible = vec![s.built.visible[0]; PAD as usize];
+    visible.extend_from_slice(&s.built.visible);
     Resources {
         camera: buffer_init(g, "camera", &[s.camera], st),
         pages: buffer_init(g, "pages", &pages, st),
         quant: buffer_init(g, "quant", &[s.built.quant], st),
-        visible: buffer_init(g, "visible", &s.built.visible, st),
+        visible: buffer_init(g, "visible", &visible, st),
         instances: buffer_init(g, "instances", &[inst], st),
         objects: buffer_init(g, "objects", &object, st),
         hw_indirect: buffer_init(g, "hw indirect", &hw, wgpu::BufferUsages::INDIRECT),
+        hw_ranges: buffer_init(g, "hw ranges", &ranges, wgpu::BufferUsages::VERTEX),
         sw_meta: buffer_init(
             g,
             "sw meta",
@@ -282,7 +300,7 @@ fn reference_tris(s: &Scene, range: std::ops::Range<usize>) -> Vec<RefTri> {
             let i = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
             out.push(RefTri {
                 v: [scr[i[0]], scr[i[1]], scr[i[2]]],
-                id: vis_pack(vi as u32, t as u32),
+                id: vis_pack(PAD + vi as u32, t as u32),
                 mirrored: false,
             });
         }
@@ -306,10 +324,21 @@ struct Output {
 }
 
 fn run(g: &Gpu, s: &Scene, force_fallback: bool, thresholds: (u32, u32)) -> Output {
+    run_counting(g, s, force_fallback, thresholds, true)
+}
+
+fn run_counting(
+    g: &Gpu,
+    s: &Scene,
+    force_fallback: bool,
+    thresholds: (u32, u32),
+    count_tiles: bool,
+) -> Output {
     let cfg = VgRasterConfig {
         force_tile_fallback: force_fallback,
         dense_tri_threshold: thresholds.0,
         dense_hit_threshold: thresholds.1,
+        count_tiles,
         ..Default::default()
     };
     let raster = VgRaster::new(&g.device, cfg);
@@ -323,8 +352,11 @@ fn run(g: &Gpu, s: &Scene, force_fallback: bool, thresholds: (u32, u32)) -> Outp
         visible: &r.visible,
         vg_instances: &r.instances,
         objects: &r.objects,
+        composed: None,
         hw_indirect: &r.hw_indirect,
         hw_indirect_offset: 0,
+        hw_ranges: &r.hw_ranges,
+        hw_ranges_offset: 0,
         sw_meta: &r.sw_meta,
         sw_meta_offset_words: 0,
         sw_dispatch: &r.sw_dispatch,
@@ -370,8 +402,12 @@ fn check_tier1(s: &Scene, o: &Output) {
         if got {
             assert_eq!(
                 helio_vg_format::vis_cluster(o.vis[i]),
-                0,
-                "Tier 1 drew a non-HW cluster"
+                PAD,
+                "Tier 1 drew a non-HW cluster: pixel ({},{}) vis {:#x} fallback {}",
+                i % W as usize,
+                i / W as usize,
+                o.vis[i],
+                o.fallback
             );
             assert!(
                 o.depth[i] > 0.0,
@@ -424,12 +460,12 @@ fn check_tier2(s: &Scene, o: &Output) {
     let b_wins = o
         .keys
         .iter()
-        .filter(|&&k| k != 0 && helio_vg_format::vis_cluster(k as u32) == 1)
+        .filter(|&&k| k != 0 && helio_vg_format::vis_cluster(k as u32) == PAD + 1)
         .count();
     let c_wins = o
         .keys
         .iter()
-        .filter(|&&k| k != 0 && helio_vg_format::vis_cluster(k as u32) == 2)
+        .filter(|&&k| k != 0 && helio_vg_format::vis_cluster(k as u32) == PAD + 2)
         .count();
     assert!(b_wins > 200 && c_wins > 20, "B {b_wins} C {c_wins}");
     // Tile triangle counters match the reference exactly (hit counts may differ at edges).
@@ -506,6 +542,40 @@ fn raster_matches_reference() {
     }
 }
 
+/// The tile counters feed only the dense classification: turning them off leaves
+/// every pixel of the visibility target, the depth and the software keys as they
+/// were, and the software kernel then writes no counter at all.
+#[test]
+fn skipping_the_tile_counters_leaves_the_pixels_unchanged() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(g) = gpu() else {
+        eprintln!("skipping: no GPU adapter");
+        return;
+    };
+    if !g.int64 {
+        eprintln!("64-bit atomics unavailable on this adapter: atomic kernel not exercised");
+        return;
+    }
+    let s = scene();
+    let thr = (u32::MAX, 300);
+    let counted = run_counting(&g, &s, false, thr, true);
+    let skipped = run_counting(&g, &s, false, thr, false);
+    assert!(!skipped.fallback);
+    assert!(
+        counted.tile_counters.iter().any(|&c| c != 0),
+        "the counted run must have counted something"
+    );
+    assert!(
+        skipped.tile_counters.iter().all(|&c| c == 0),
+        "the software kernel wrote a tile counter with counting off"
+    );
+    assert_eq!(counted.vis, skipped.vis, "visibility target differs");
+    assert_eq!(counted.keys, skipped.keys, "software keys differ");
+    let depth_bits = |o: &Output| o.depth.iter().map(|d| d.to_bits()).collect::<Vec<_>>();
+    assert_eq!(depth_bits(&counted), depth_bits(&skipped), "depth differs");
+    assert_eq!(counted.stats, skipped.stats);
+}
+
 #[test]
 fn dense_mask_has_hysteresis_across_frames() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -531,8 +601,11 @@ fn dense_mask_has_hysteresis_across_frames() {
         visible: &r.visible,
         vg_instances: &r.instances,
         objects: &r.objects,
+        composed: None,
         hw_indirect: &r.hw_indirect,
         hw_indirect_offset: 0,
+        hw_ranges: &r.hw_ranges,
+        hw_ranges_offset: 0,
         sw_meta: &r.sw_meta,
         sw_meta_offset_words: 0,
         sw_dispatch: &r.sw_dispatch,

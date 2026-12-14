@@ -12,9 +12,12 @@ helio-feature-api = { workspace = true }
 helio-core = { workspace = true }
 helio-settings = { workspace = true }
 helio-mats = { workspace = true }
+# The meshes as a ground foliage grows on (`ground`).
+helio-foliage-api = { workspace = true }
+glam = { workspace = true }
+log = { workspace = true }
 wgpu = { workspace = true }
 bytemuck = { workspace = true, features = ["derive"] }
-glam = { workspace = true }
 
 [dev-dependencies]
 # The GPU tests: small scenes as a TLAS of their own, and a mesh scene's

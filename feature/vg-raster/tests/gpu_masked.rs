@@ -29,6 +29,8 @@ fn gpu() -> Option<Gpu> {
     let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
+        // `HELIO_TEST_FALLBACK_ADAPTER` set: the software adapter.
+        force_fallback_adapter: std::env::var_os("HELIO_TEST_FALLBACK_ADAPTER").is_some(),
         ..Default::default()
     }))
     .ok()?;
@@ -175,6 +177,10 @@ struct Alpha {
     material_textures: wgpu::Buffer,
     views: Vec<wgpu::TextureView>,
     sampler: wgpu::Sampler,
+    entries: wgpu::Buffer,
+    graph_textures: wgpu::Buffer,
+    demand: wgpu::Buffer,
+    feedback: wgpu::Buffer,
 }
 
 fn alpha_resources(g: &Gpu, double_sided: bool) -> Alpha {
@@ -266,6 +272,10 @@ fn alpha_resources(g: &Gpu, double_sided: bool) -> Alpha {
         material_textures: buffer_init(g, "material textures", &tex_data, st),
         views,
         sampler: nearest,
+        entries: helio_mats::create_identity_entries(&g.device, 4),
+        graph_textures: helio_mats::create_empty_graph_textures(&g.device),
+        demand: helio_mats::create_demand_buffer(&g.device, 4),
+        feedback: helio_mats::create_feedback_buffer(&g.device),
     }
 }
 
@@ -361,6 +371,8 @@ fn run(g: &Gpu, s: &Scene, alpha: &Alpha, software: bool) -> Run {
     let instances = buffer_init(g, "instances", &[inst], st);
     let objects = buffer_init(g, "objects", &object, st);
     let hw_indirect = buffer_init(g, "hw indirect", &hw, wgpu::BufferUsages::INDIRECT);
+    // Every hardware bin's base row 0 (opaque bins 0..4, the masked one at byte 32).
+    let hw_ranges = buffer_init(g, "hw ranges", &[0u32; 10], wgpu::BufferUsages::VERTEX);
     let sw_meta_buf = buffer_init(g, "sw meta", &sw_meta, st);
     let sw_dispatch_buf = buffer_init(g, "sw dispatch", &sw_dispatch, wgpu::BufferUsages::INDIRECT);
     let view_refs: Vec<&wgpu::TextureView> = alpha.views.iter().collect();
@@ -373,8 +385,11 @@ fn run(g: &Gpu, s: &Scene, alpha: &Alpha, software: bool) -> Run {
         visible: &visible,
         vg_instances: &instances,
         objects: &objects,
+        composed: None,
         hw_indirect: &hw_indirect,
         hw_indirect_offset: 0,
+        hw_ranges: &hw_ranges,
+        hw_ranges_offset: 0,
         sw_meta: &sw_meta_buf,
         sw_meta_offset_words: 0,
         sw_dispatch: &sw_dispatch_buf,
@@ -385,9 +400,15 @@ fn run(g: &Gpu, s: &Scene, alpha: &Alpha, software: bool) -> Run {
                 material_textures: &alpha.material_textures,
                 texture_views: &view_refs,
                 sampler: &alpha.sampler,
+                entries: &alpha.entries,
+                graph_textures: &alpha.graph_textures,
+                demand: &alpha.demand,
+                feedback: &alpha.feedback,
+                feedback_origin: [0, 0],
                 version: 0,
             },
             hw_indirect_offset: 64,
+            hw_ranges_offset: 32,
             sw_meta_offset_words: 2,
             sw_dispatch_offset: 16,
         }),

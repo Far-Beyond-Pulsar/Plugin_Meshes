@@ -9,10 +9,8 @@ package = "com.helio.editor_demo_mini"
 label = "Helio Editor Demo Mini"
 icon = "@mipmap/ic_launcher"
 
-[package.metadata.android.signing.release]
-path = "C:\\Users\\redst\\.android\\debug.keystore"
-keystore_password = "android"
-keystore_alias = "androiddebugkey"
+# Release signing is machine-specific: set CARGO_APK_RELEASE_KEYSTORE and
+# CARGO_APK_RELEASE_KEYSTORE_PASSWORD (debug builds sign themselves).
 
 [lib]
 crate-type = ["cdylib", "rlib"]

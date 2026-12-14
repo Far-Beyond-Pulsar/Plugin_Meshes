@@ -1,4 +1,5 @@
 //!use shadow_atlas
+//!use mesh_frustum
 //!use mesh_draw_rows
 //!use mesh_skinning
 //!use frame_ray_stream
@@ -65,44 +66,6 @@ fn movable_count()->u32 { return batch_counts[2]; }
 /// Live static and transmissive shadow-caster draws this frame.
 fn static_count()->u32 { return batch_counts[1]; }
 fn transmissive_count()->u32 { return batch_counts[3]; }
-
-// ── Frustum helpers (Gribb-Hartmann) ─────────────────────────────────────────
-
-/// Extract 6 view-frustum half-space planes from a VP matrix (column-major WGSL mat4x4f).
-///
-/// Each plane is vec4f(nx, ny, nz, d) where the signed distance of a point P from the
-/// plane is:  dot(normal, P) + d.  A positive value means "inside" the frustum.
-/// The direction convention is: planes[i].xyz points INWARD into the frustum.
-fn extract_frustum_planes(m: mat4x4f) -> array<vec4f, 6> {
-    // WGSL mat4x4f: m[col][row], i.e. m[c].r accesses column c, row r.
-    // We need the rows of the matrix for Gribb-Hartmann:
-    let r0 = vec4f(m[0][0], m[1][0], m[2][0], m[3][0]);
-    let r1 = vec4f(m[0][1], m[1][1], m[2][1], m[3][1]);
-    let r2 = vec4f(m[0][2], m[1][2], m[2][2], m[3][2]);
-    let r3 = vec4f(m[0][3], m[1][3], m[2][3], m[3][3]);
-
-    var planes: array<vec4f, 6>;
-    planes[0] = r3 + r0;   // Left   plane
-    planes[1] = r3 - r0;   // Right  plane
-    planes[2] = r3 + r1;   // Bottom plane
-    planes[3] = r3 - r1;   // Top    plane
-    planes[4] = r2;         // Near   plane  (depth [0,1] convention)
-    planes[5] = r3 - r2;   // Far    plane
-    return planes;
-}
-
-/// Returns true if the sphere (center, radius) intersects or is inside all 6 planes.
-fn sphere_vs_frustum(center: vec3f, radius: f32, planes: array<vec4f, 6>) -> bool {
-    for (var i = 0u; i < 6u; i++) {
-        let p = planes[i];
-        // Signed distance from center to plane (positive = inside half-space).
-        let dist = dot(p.xyz, center) + p.w;
-        if dist < -radius*length(p.xyz) {
-            return false;  // entirely outside this plane → not in frustum
-        }
-    }
-    return true;
-}
 
 // ── Main ──────────────────────────────────────────────────────────────────────
 
@@ -194,8 +157,8 @@ fn face_total() -> u32 { return min(uniforms.face_count, arrayLength(&shadow_mat
 // every face or every caster alone:
 //   casters -> detect -> faces -> finish
 
-/// One thread per light caster (six faces): a moved light dirties both layers
-/// of its faces; a change in the movable caster count dirties every face's
+/// One thread per light caster (six faces): a face whose matrix changed (its
+/// bit of the caster's word) is dirtied in both layers; a change in the movable caster count dirties every face's
 /// dynamic layer (a caster added or removed shifts every later draw's slot,
 /// and a removed one's silhouette must be erased).
 @compute @workgroup_size(64)
@@ -203,9 +166,9 @@ fn casters(@builtin(global_invocation_id) gid:vec3u) {
     let caster=gid.x;let count=face_total();
     if caster*6u>=count {return;}
     let force_dirty_all=movable_count()!=last_movable_count[0];
-    let moved=atomicExchange(&light_dirty[caster],0u)!=0u;
+    let moved=atomicExchange(&light_dirty[caster],0u);
     for(var f=caster*6u;f<min(caster*6u+6u,count);f++) {
-        if moved {dirty_all(f);} else if force_dirty_all {dirty_dynamic(f);}
+        if (moved&(1u<<(f-caster*6u)))!=0u {dirty_all(f);} else if force_dirty_all {dirty_dynamic(f);}
     }
 }
 

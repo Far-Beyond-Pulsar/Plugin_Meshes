@@ -111,7 +111,7 @@ pub fn import_rigs(
         primary.get_or_insert(imported.asset);
         outputs.extend(imported.outputs);
     }
-    let parts = import_static_parts(scene, asset_hint, previous, &surfaces, &mut outputs)?;
+    let parts = import_static_parts(scene, asset_hint, previous, &mut outputs)?;
     // Keep removed skins/animations available, just as single-rig imports keep
     // removed clips. Match ids too, since an output may have moved since import.
     let retained: Vec<_> = previous
@@ -126,10 +126,17 @@ pub fn import_rigs(
         .cloned()
         .collect();
     outputs.extend(retained);
+    // Companions serve the static parts; the skinned meshes' slots are not
+    // assigned, so without parts there is nothing to make.
+    let surfaces = if parts.is_empty() {
+        Vec::new()
+    } else {
+        surfaces
+    };
     Ok(Imported {
         asset: primary.ok_or_else(|| "source has no imported rigs".to_string())?,
         outputs,
-        surfaces: Vec::new(),
+        surfaces,
         parts,
     })
 }
@@ -192,7 +199,6 @@ fn import_static_parts(
     scene: &ConvertedScene,
     asset_hint: &Path,
     previous: &Previous,
-    surfaces: &[SourceSurface],
     outputs: &mut Vec<ImportOutput>,
 ) -> Result<Vec<ImportedPart>, String> {
     let mut parts = Vec::new();
@@ -223,16 +229,15 @@ fn import_static_parts(
             &mut taken,
         );
         let asset = mesh_cache::write_mesh_part(scene, part, &at.path)?;
-        let part_surfaces = part
-            .sections
-            .iter()
-            .enumerate()
-            .filter_map(|(slot, section)| {
-                let mut surface = surfaces.get(section.material_index?)?.clone();
-                surface.slot = slot as u32;
-                Some(surface)
-            })
-            .collect();
+        // The part's slots are its materials in order of first use, as
+        // `write_mesh_part` lays them out.
+        let mut slots: Vec<Option<u32>> = Vec::new();
+        for section in &part.sections {
+            let material = section.material_index.map(|index| index as u32);
+            if !slots.contains(&material) {
+                slots.push(material);
+            }
+        }
         outputs.push(ImportOutput {
             path: relative_key(previous.project_root, &asset),
             kind: "mesh".into(),
@@ -240,10 +245,7 @@ fn import_static_parts(
             source_name: Some(source_name),
             source_skin: None,
         });
-        parts.push(ImportedPart {
-            asset,
-            surfaces: part_surfaces,
-        });
+        parts.push(ImportedPart { asset, slots });
     }
     Ok(parts)
 }

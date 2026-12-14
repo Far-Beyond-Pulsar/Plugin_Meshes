@@ -98,6 +98,10 @@ pub struct SelectionSelectPass {
     shared: Arc<Mutex<SelectionDraws>>,
     pipeline: helio_core::shader::DeferredCompute,
     params: wgpu::Buffer,
+    /// Bound as the draw count where the batch has no GPU count (the shader
+    /// then ignores it). It cannot be the output count: a buffer bound
+    /// read-only and read-write in one dispatch is a usage conflict.
+    no_count: wgpu::Buffer,
     bind: Option<(Vec<wgpu::Buffer>, wgpu::BindGroup)>,
 }
 
@@ -126,11 +130,18 @@ impl SelectionSelectPass {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let no_count = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Mesh Selection No Draw Count"),
+            size: 16,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
         Self {
             editor: false,
             shared,
             pipeline,
             params,
+            no_count,
             bind: None,
         }
     }
@@ -211,7 +222,7 @@ impl RenderPass for SelectionSelectPass {
         let bound = vec![
             self.params.clone(),
             culled.indirect.clone(),
-            gpu_count.map_or_else(|| count.clone(), |count| count.buffer.clone()),
+            gpu_count.map_or_else(|| self.no_count.clone(), |count| count.buffer.clone()),
             culled.compacted_indices.clone(),
             batch.instances.clone(),
             owners.buffer.clone(),

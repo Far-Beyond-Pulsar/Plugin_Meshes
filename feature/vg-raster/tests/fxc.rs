@@ -18,7 +18,13 @@ fn raster_shaders_compile_under_fxc() {
             continue;
         }
         // Resolved as the raster resolves it (the chain clip's snippet).
-        let src = helio_core::shader::resolve_with(&src, &[helio_portal_api::PORTAL_CHAIN_SNIPPET]);
+        let src = helio_core::shader::resolve_with(
+            &src,
+            &[
+                helio_portal_api::PORTAL_CHAIN_SNIPPET,
+                helio_mesh_api::REPRESENTATION_SNIPPET,
+            ],
+        );
         failures.extend(fxc::fxc_failures(&fxc_exe, name, &src));
     }
     assert!(

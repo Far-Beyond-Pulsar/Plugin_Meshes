@@ -34,11 +34,11 @@ fn sw_bin_main(
     let cl = vgd_load_cluster(cs);
     let n_tris = select(0u, vgd_tri_count(cl), live);
     let n_verts = select(0u, vgd_vert_count(cl), live);
-    let m = vg_object_transform(vis);
+    let m = vg_cluster_transform(vis, cl);
     let h = vgd_pos_block(cs, cl, vg_asset_of(vis));
 
     if (lid < n_verts) {
-        sh_pos[lid] = vg_screen_vertex(m, h, lid, size_f);
+        sh_pos[lid] = vg_screen_vertex(vg_vertex_transform(vis, cl, cs, m, lid), h, lid, size_f);
     }
     workgroupBarrier();
 

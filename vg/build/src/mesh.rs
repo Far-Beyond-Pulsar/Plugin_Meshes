@@ -45,6 +45,10 @@ pub enum BuildError {
     RootTooLarge {
         pages: u32,
     },
+    /// More part rows than `GpuCluster::MAX_PARTS` (`crate::build_part_chains`).
+    TooManyParts,
+    /// Two parts index the same vertex (`crate::build_part_chains`: a vertex names one part).
+    SharedPartVertex,
 }
 
 impl fmt::Display for BuildError {
@@ -117,7 +121,7 @@ pub struct VertexStore {
 }
 
 impl VertexStore {
-    fn new(source_records: u32, stride: usize) -> Self {
+    pub(crate) fn new(source_records: u32, stride: usize) -> Self {
         Self {
             pos: Vec::new(),
             attr: Vec::new(),

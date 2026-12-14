@@ -288,4 +288,17 @@ impl<'a> PageView<'a> {
             attributes,
         })
     }
+
+    /// Each local vertex's part, as an offset from the cluster's first part row
+    /// (`GpuCluster::FLAG_PARTS`; the CPU twin of WGSL `vgd_vertex_part`); all 0 for a cluster
+    /// without the flag.
+    pub fn vertex_parts(&self, i: u32) -> Result<Vec<u8>, ParseError> {
+        let c = self.cluster(i)?;
+        let nv = c.vert_count() as usize;
+        if c.flags & GpuCluster::FLAG_PARTS == 0 {
+            return Ok(vec![0; nv]);
+        }
+        let at = c.index_offset as usize + (c.tri_count() as usize * 3).next_multiple_of(4);
+        self.bytes.get(at..at + nv).map(<[u8]>::to_vec).ok_or(ParseError::Truncated)
+    }
 }

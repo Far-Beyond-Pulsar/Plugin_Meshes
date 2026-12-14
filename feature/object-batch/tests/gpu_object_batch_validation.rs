@@ -951,3 +951,51 @@ fn instance_prev_transform_is_last_frames_transform() {
         );
     });
 }
+
+/// What a scene join writes: every instance has a `mesh_slot` of its own, and
+/// copies of a mesh share its geometry range. One draw per geometry and
+/// material, however many instances and however many such pairs there are, and
+/// one range per material class and graph.
+#[test]
+fn instances_with_their_own_rows_share_a_draw_per_geometry_and_material() {
+    // Under the 4096 at which a long draw is split on purpose.
+    const N: u32 = 4_000;
+    const GEOMETRIES: u32 = 100;
+    const MATERIALS: u32 = 6;
+    let mut rng = Rng(0x5EED_CAFE);
+    let class_and_hash: Vec<(u32, u64)> = (0..MATERIALS)
+        .map(|m| (m % 2, 0x1000 + u64::from(m % 3)))
+        .collect();
+    let materials = vec![TestMaterial::zeroed(); MATERIALS as usize];
+    let rows: Vec<StaticObjectComponent> = (0..N)
+        .map(|instance| {
+            let mut row = make_row(&mut rng, GEOMETRIES, MATERIALS, &class_and_hash);
+            row.mesh_slot = instance;
+            row
+        })
+        .collect();
+    let draws: std::collections::HashSet<(u32, u32)> = rows
+        .iter()
+        .map(|row| (row.first_index, row.material_slot))
+        .collect();
+    let ranges: std::collections::HashSet<(u32, u32)> = rows
+        .iter()
+        .map(|row| (row.material_class, row.graph_hash_lo))
+        .collect();
+
+    let gpu = pollster::block_on(run_gpu(&rows, &materials)).expect("GPU required");
+
+    assert_eq!(gpu.group_count as usize, draws.len());
+    assert_eq!(gpu.opaque.len(), ranges.len());
+    let mut seen = std::collections::HashSet::new();
+    for &(_, first_index, _, first_instance, count) in &gpu.draw_calls {
+        let material = gpu.instances[first_instance as usize].1;
+        assert!(seen.insert((first_index, material)), "a draw was split");
+        for slot in first_instance..first_instance + count {
+            let (instance, own_material) = gpu.instances[slot as usize];
+            assert_eq!(own_material, material);
+            assert_eq!(rows[instance as usize].first_index, first_index);
+        }
+    }
+    assert_eq!(seen, draws);
+}

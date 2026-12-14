@@ -21,10 +21,12 @@ fn compute_shaders_compile_under_fxc() {
             format!(
                 "{}
 {}
+{}
 {}",
                 include_str!("../shaders/object_batch.wgsl"),
                 helio_mats::MATERIAL_ROW_SNIPPET.source,
-                helio_mesh_api::OBJECT_ROW_SNIPPET.source
+                helio_mesh_api::OBJECT_ROW_SNIPPET.source,
+                helio_mesh_api::REPRESENTATION_ROWS_SNIPPET.source
             ),
         ),
     ];

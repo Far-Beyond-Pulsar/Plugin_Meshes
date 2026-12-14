@@ -1,0 +1,91 @@
+//! The editor provider: the `.plantsrc` and `.clade` file types and the Clade editor that opens
+//! them (`.agents/CLADE_EDITOR_PLAN.md`, section 2).
+//!
+//! Both types are produced by tools, never created from the menu (an empty `default_content`).
+//! Both package as they are (`copy_file_for_cook`), as before they had a file type. A `.clade`
+//! whose source is beside it opens its source's document; one without opens read-only.
+
+use crate::editor::CladeEditor;
+use gpui::{App, AppContext as _, Window};
+use plugin_editor_api::*;
+use plugin_manager::{BuiltinEditorProvider, EditorContext};
+use std::path::PathBuf;
+use std::sync::Arc;
+use ui::dock::PanelView;
+
+/// The provider's id (the registration's).
+pub const PROVIDER_ID: &str = "com.pulsar.clade-editor";
+/// The editor's id.
+pub const EDITOR_ID: &str = "clade-editor";
+
+/// Opens plant sources and cooked Clades in the Clade editor.
+pub struct CladeEditorProvider;
+
+impl CladeEditorProvider {
+    /// The registration's factory.
+    pub fn create() -> Arc<dyn BuiltinEditorProvider> {
+        Arc::new(Self)
+    }
+}
+
+/// The file types, by extension and name.
+pub const FILE_TYPES: [(&str, &str); 2] = [(helio_clade_format::source::EXTENSION, "Plant Source"), (helio_clade_format::cooked::EXTENSION, "Cooked Clade")];
+
+impl BuiltinEditorProvider for CladeEditorProvider {
+    fn provider_id(&self) -> &str {
+        PROVIDER_ID
+    }
+
+    fn file_types(&self) -> Vec<FileTypeDefinition> {
+        FILE_TYPES
+            .iter()
+            .map(|&(extension, name)| FileTypeDefinition {
+                id: FileTypeId::new(extension),
+                extension: extension.to_owned(),
+                display_name: name.to_owned(),
+                icon: ui::IconName::Tree,
+                color: gpui::rgb(0x4CAF50).into(),
+                structure: FileStructure::Standalone,
+                // Written by the import, the species generator or the preparer, never created.
+                default_content: serde_json::Value::String(String::new()),
+                creation_directory: None,
+                cook: plugin_editor_api::file_types::copy_file_for_cook,
+                categories: vec!["Meshes".to_owned()],
+            })
+            .collect()
+    }
+
+    fn editors(&self) -> Vec<EditorMetadata> {
+        vec![EditorMetadata {
+            id: EditorId::new(EDITOR_ID),
+            display_name: "Clade Editor".into(),
+            supported_file_types: FILE_TYPES.iter().map(|&(e, _)| FileTypeId::new(e)).collect(),
+        }]
+    }
+
+    fn can_handle(&self, editor_id: &EditorId) -> bool {
+        editor_id.as_str() == EDITOR_ID
+    }
+
+    fn create_editor(&self, file_path: PathBuf, editor_context: &EditorContext, window: &mut Window, cx: &mut App) -> Result<Arc<dyn PanelView>, PluginError> {
+        let project = editor_context.project_root.clone();
+        let panel = cx.new(|cx| CladeEditor::new(file_path, project, window, cx));
+        Ok(Arc::new(panel))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offers_the_two_plant_file_types_for_one_editor() {
+        let types = CladeEditorProvider.file_types();
+        assert_eq!(types.iter().map(|t| t.extension.as_str()).collect::<Vec<_>>(), vec!["plantsrc", "clade"]);
+        assert!(types.iter().all(|t| !t.is_creatable()), "produced by tools, never created");
+        let editors = CladeEditorProvider.editors();
+        assert_eq!(editors.len(), 1);
+        assert_eq!(editors[0].supported_file_types.len(), 2);
+        assert!(CladeEditorProvider.can_handle(&EditorId::new(EDITOR_ID)));
+    }
+}

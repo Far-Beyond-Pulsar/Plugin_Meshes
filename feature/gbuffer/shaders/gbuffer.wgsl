@@ -1,11 +1,18 @@
 //!use gbuffer_output
+//!use frame_motion
 enable wgpu_binding_array;
 //!use helio_prelude
 //!use specular_aa
 //!use material_row
 //!use material_surface
+//!use texture_demand
+//!use scene_texture_table
+//!use texture_feedback
 //!use frame_surface
 //!use mesh_draw_rows
+//!use mesh_impostor_mean
+//!use mesh_representation
+//!use mesh_representation_debug
 //!use mesh_skinning
 //!use frame_ray_stream
 //!use lightmap_regions
@@ -62,6 +69,19 @@ override LIGHTMAP_PAYLOAD: bool = false;
 // (`helio_frame_api::view::CLIP_CONSTANT`): only then does the fragment
 // stage test it, so the primary view keeps early depth.
 override HELIO_VIEW_CLIP: bool = false;
+// The impostor switch in pixels (`helio_mesh_api::ImpostorSwitch`), which the
+// switch band debug view compares against.
+override MESH_SWITCH_PIXELS: f32 = 0.0;
+// `ImpostorSwitch::dissolve_band`: past the switch, the ratio of the instance
+// to its width on screen where the classic geometry and the impostor dissolve
+// pixel by pixel (`mesh_dissolve_level`). 0: no instance dissolves, and the
+// program is the one without the test.
+override MESH_DISSOLVE_BAND: f32 = 0.0;
+// 1: a cut-out is tested against a threshold hashed from the surface's texture coordinates, scaled
+// to their derivative (`helio_mesh_api::RASTER_FLAG_HASHED_ALPHA` of the draw's segment), instead of
+// the material's fixed one: a leaf keeps its coverage when minified, the temporal pass settles the
+// noise. 0: the material's threshold.
+override MESH_HASHED_ALPHA: f32 = 0.0;
 
 @group(0) @binding(0) var<storage, read> cameras: array<Camera, 2>;
 @group(0) @binding(1) var<uniform>          globals:                Globals;
@@ -90,8 +110,13 @@ override HELIO_VIEW_CLIP: bool = false;
 
 @group(1) @binding(0) var<storage, read>    materials:          array<GpuMaterial>;
 @group(1) @binding(1) var<storage, read>    material_textures:  array<MaterialTextureData>;
-@group(1) @binding(2) var                   scene_sampler:      sampler;
-@group(1) @binding(3) var                   scene_textures:     binding_array<texture_2d<f32>, 256>;
+//!declare scene_texture_table(1, 2)
+// The feedback pass's (`GBufferPass::feedback`; the shading program drops these
+// three, `helio_mats::without_texture_demand`): the mip each texture slot is
+// read at this frame (`texture_demand.wgsl`), the frame's depth and which texel
+// of each block this frame samples (`texture_feedback.wgsl`).
+//!declare texture_demand(1, 2)
+//!declare texture_feedback(1, 2)
 
 @group(2) @binding(0) var uv_reference_texture: texture_2d<f32>;
 @group(2) @binding(1) var uv_reference_sampler: sampler;
@@ -126,9 +151,14 @@ struct VertexOutput {
     // space changed since last frame), else 0.
     @location(8) @interpolate(flat) moving: u32,
     // An occurrence's chain (`portal_chains` row), and its point in its own
-    // world (before the chain's map) for the clip. Unused by `vs_main`.
+    // world (before the chain's map) for the clip. `vs_main` draws no chain: in
+    // the switch band debug view it holds the instance's switch ratio's bits.
     @location(9) @interpolate(flat) chain: u32,
     @location(10) content_position: vec3<f32>,
+    // UV1 as the mesh stores it (a material texture may use the second set).
+    @location(11) tex_coords1:       vec2<f32>,
+    // The plant's tint seed (`INSTANCE_FLAG_TINT_SEED`: `impostor_tree_tint`), 0: none.
+    @location(12) @interpolate(flat) tint: u32,
 }
 
 fn decode_snorm8x4(packed: u32) -> vec3<f32> {
@@ -143,6 +173,13 @@ fn vs_main(v: Vertex, @location(15) slot: u32, @builtin(vertex_index) vertex_ind
         vec4<f32>(1.0, 0.0, 0.0, 0.0), vec4<f32>(0.0, 1.0, 0.0, 0.0),
         vec4<f32>(0.0, 0.0, 1.0, 0.0), vec4<f32>(0.0, 0.0, 0.0, 1.0));
     var out = mesh_vertex(v, instance_data[compacted_indices[slot]], vertex_index, identity, identity);
+    if globals.debug_mode == MESH_DEBUG_SWITCH_BAND {
+        out.chain = bitcast<u32>(mesh_switch_ratio_of(instance_data[compacted_indices[slot]]));
+    } else if MESH_DISSOLVE_BAND > 0.0 {
+        // The geometry's level and the instance key, for the fragment's dither.
+        let inst = instance_data[compacted_indices[slot]];
+        out.chain = (mesh_dissolve_level(mesh_switch_ratio_of(inst), MESH_DISSOLVE_BAND) << 16u) | mesh_dissolve_key(inst.bounds.xyz);
+    }
     return out;
 }
 
@@ -161,6 +198,16 @@ fn vs_occurrence(v: Vertex, @location(15) slot: u32, @builtin(vertex_index) vert
     // The surface's tag: drawn through the chain's remap.
     out.lightmap_uv = gbuffer_remap_tag(chain.remap, GBUFFER_TAG_PLAIN);
     return out;
+}
+
+// `mesh_impostor_switch_ratio` of an instance with a ready impostor, or -1.
+fn mesh_switch_ratio_of(inst: GpuInstanceData) -> f32 {
+    if (inst.flags & INSTANCE_FLAG_IMPOSTOR_READY) == 0u {
+        return -1.0;
+    }
+    let center = (coordinate_spaces[instance_coordinate_space(inst.flags)] * vec4<f32>(inst.bounds.xyz, 1.0)).xyz;
+    return mesh_impostor_switch_ratio(cameras[0], inst.bounds.w, distance(center, cameras[0].position_near.xyz),
+        globals.screen_height, MESH_SWITCH_PIXELS);
 }
 
 /// The meshes' vertex: `inst` in its coordinate space, then through `map`
@@ -190,7 +237,10 @@ fn mesh_vertex(
     let map_rot    = mat3x3<f32>(map[0].xyz, map[1].xyz, map[2].xyz);
     let space_rot  = map_rot * mat3x3<f32>(space[0].xyz, space[1].xyz, space[2].xyz);
 
-    let content_pos = space * (inst.transform * vec4<f32>(local_position, 1.0));
+    var content_pos = space * (inst.transform * vec4<f32>(local_position, 1.0));
+    // A placed plant follows the ground it stands on (`INSTANCE_FLAG_GROUND_CONFORM`; 0 for any other row).
+    let ground_lift = mesh_ground_conform(inst, content_pos.xyz);
+    content_pos.y += ground_lift;
     let world_pos  = map * content_pos;
 
     // Normals transform by the inverse-transpose (stored in normal_mat), then
@@ -215,7 +265,8 @@ fn mesh_vertex(
     // space's own previous-frame transform so a moving sublevel/portal still
     // produces correct motion vectors instead of a false one-frame pop.
     let prev_local_position = skinned.previous;
-    let prev_world  = prev_map * (space_prev * (inst.prev_model * vec4<f32>(prev_local_position, 1.0)));
+    let prev_model  = instance_prev_model(inst);
+    let prev_world  = prev_map * (space_prev * (prev_model * vec4<f32>(prev_local_position, 1.0) + vec4<f32>(0.0, ground_lift, 0.0, 0.0)));
     let prev_clip   = cameras[0].prev_view_proj * prev_world;
 
     var out: VertexOutput;
@@ -228,12 +279,14 @@ fn mesh_vertex(
     out.world_tangent      = normalize(model_mat3  * local_tangent);
     out.bitangent_sign     = unpack4x8snorm(v.tangent).w;
     out.tex_coords         = v.tex_coords;
+    out.tex_coords1        = v.lightmap_uv;
     out.material_id        = inst.material_id;
+    out.tint               = select(0u, inst.mesh_id, (inst.flags & INSTANCE_FLAG_TINT_SEED) != 0u);
     out.prev_clip_position = prev_clip;
     out.chain              = 0u;
     out.content_position   = content_pos.xyz;
-    let moved = any(inst.prev_model[0] != inst.transform[0]) || any(inst.prev_model[1] != inst.transform[1])
-        || any(inst.prev_model[2] != inst.transform[2]) || any(inst.prev_model[3] != inst.transform[3])
+    let moved = any(prev_model[0] != inst.transform[0]) || any(prev_model[1] != inst.transform[1])
+        || any(prev_model[2] != inst.transform[2]) || any(prev_model[3] != inst.transform[3])
         || any(space_prev[0] != space[0]) || any(space_prev[1] != space[1])
         || any(space_prev[2] != space[2]) || any(space_prev[3] != space[3]);
     out.moving = select(0u, 1u, moved || (inst.flags & INSTANCE_FLAG_SKINNED) != 0u);
@@ -261,35 +314,27 @@ fn mesh_vertex(
 // `GBufferOutput`: the frame's targets (`//!use gbuffer_output`).
 
 fn compute_velocity(input: VertexOutput) -> vec4<f32> {
-    let prev_ndc = input.prev_clip_position.xy / input.prev_clip_position.w;
-    let prev_pixel_x = (prev_ndc.x * 0.5 + 0.5) * globals.screen_width;
-    let prev_pixel_y = (0.5 - prev_ndc.y * 0.5) * globals.screen_height;
-    let prev_pixel = vec2<f32>(prev_pixel_x, prev_pixel_y);
-    let p=cameras[0].proj;
-    var residual=0.0;
-    var valid=0.0;
-    if abs(p[2].w)==1.0 && p[3].w==0.0 && p[0].y==0.0 && p[1].x==0.0
-        && p[0].z==0.0 && p[1].z==0.0 && p[0].w==0.0 && p[1].w==0.0
-        && p[3].x==0.0 && p[3].y==0.0 {
-        let reconstructed_z=p[3].z/(p[2].w*input.clip_position.z-p[2].z);
-        let actual_z=(cameras[0].view*vec4<f32>(input.world_position,1.0)).z;
-        residual=actual_z-reconstructed_z;
-        valid=select(0.0,2.0,abs(residual)<60000.0);
-        residual=select(0.0,residual,valid==2.0);
-    }
-    // Store only the small reconstruction error in FP16, not the large view
-    // depth itself. This preserves contact-scale precision at long distances.
-    // w: 2 when the residual is valid, plus 1 when the instance moves by
-    // itself (helio-pass-tsr MOTION_VECTORS: static geometry leaves its
-    // camera motion to TSR, which derives it from depth at full precision).
-    return vec4<f32>(input.clip_position.xy-prev_pixel,residual,valid+f32(input.moving));
+    return gbuffer_motion(
+        cameras[0].proj, cameras[0].view, input.clip_position.xy, input.clip_position.z, input.world_position,
+        input.prev_clip_position, vec2<f32>(globals.screen_width, globals.screen_height),
+        input.moving);
 }
 
 @fragment
 fn fs_main(vertex: VertexOutput, @builtin(front_facing) front: bool) -> GBufferOutput {
-    if HELIO_VIEW_CLIP && helio_view_clipped(cameras[0], vertex.world_position) { discard; }
+    if MESH_DISSOLVE_BAND > 0.0 && globals.debug_mode != MESH_DEBUG_SWITCH_BAND
+        && !mesh_dissolve_keeps_geometry(vec2<u32>(vertex.clip_position.xy), vertex.chain & 0xffffu, vertex.chain >> 16u) {
+        discard;
+    }
+    if HELIO_VIEW_CLIP && helio_view_clipped(cameras[0].view_info.y, cameras[0].clip_plane, vertex.world_position) { discard; }
     let identity = mat3x3<f32>(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), vec3f(0.0, 0.0, 1.0));
-    return mesh_fragment(vertex, front, identity, cameras[0].position_near.xyz);
+    var shaded = mesh_fragment(vertex, front, identity, cameras[0].position_near.xyz);
+    if globals.debug_mode == MESH_DEBUG_REPRESENTATION {
+        shaded.albedo = vec4<f32>(MESH_COLOUR_TRIANGLES, 1.0);
+    } else if globals.debug_mode == MESH_DEBUG_SWITCH_BAND {
+        shaded.albedo = vec4<f32>(mesh_switch_band_colour(bitcast<f32>(vertex.chain)), 1.0);
+    }
+    return shaded;
 }
 
 // What a chain shows: beyond its outermost opening where the aperture mask
@@ -297,35 +342,153 @@ fn fs_main(vertex: VertexOutput, @builtin(front_facing) front: bool) -> GBufferO
 // opening (that chain draws there).
 @fragment
 fn fs_occurrence(vertex: VertexOutput, @builtin(front_facing) front: bool) -> GBufferOutput {
+    occurrence_discard(vertex);
     let chain = portal_chains[vertex.chain];
-    let p = vertex.content_position;
-    let mask = textureLoad(portal_mask, vec2<i32>(vertex.clip_position.xy), 0).r;
-    if !portal_outer_shows(chain, portal_stages[chain.first_stage], p, mask) { discard; }
-    for (var s = 1u; s < chain.stage_count; s += 1u) {
-        if !portal_stage_shows(portal_stages[chain.first_stage + s], p) { discard; }
-    }
-    for (var h = 0u; h < chain.hole_count; h += 1u) {
-        if portal_hole_covers(portal_stages[chain.first_hole + h], p) { discard; }
-    }
     let rotation = portal_chain_rotation(chain);
     let eye = transpose(rotation) * (cameras[0].position_near.xyz - chain.content_to_drawn[3].xyz);
     return mesh_fragment(vertex, front, rotation, eye);
 }
 
-fn mesh_fragment(vertex: VertexOutput, front: bool, content_to_drawn: mat3x3<f32>, eye: vec3<f32>) -> GBufferOutput {
-    var input = vertex;
-    let material = material_at(input.material_id);
-    let material_tex = material_texture_data(material,input.material_id);
+// Whether the chain shows this fragment (see above).
+fn occurrence_shows(vertex: VertexOutput) -> bool {
+    let chain = portal_chains[vertex.chain];
+    let p = vertex.content_position;
+    let mask = textureLoad(portal_mask, vec2<i32>(vertex.clip_position.xy), 0).r;
+    if !portal_outer_shows(chain, portal_stages[chain.first_stage], p, mask) { return false; }
+    for (var s = 1u; s < chain.stage_count; s += 1u) {
+        if !portal_stage_shows(portal_stages[chain.first_stage + s], p) { return false; }
+    }
+    for (var h = 0u; h < chain.hole_count; h += 1u) {
+        if portal_hole_covers(portal_stages[chain.first_hole + h], p) { return false; }
+    }
+    return true;
+}
+
+fn occurrence_discard(vertex: VertexOutput) {
+    if !occurrence_shows(vertex) { discard; }
+}
+
+// The feedback pass's fragments (`GBufferPass::feedback`): the same material
+// evaluation as the shading entries above, at the pixels of the low-resolution
+// pass where the fragment is the frame's visible surface, and nothing written:
+// its reads note the textures they read (`texture_demand.wgsl`). The guard goes
+// first, in uniform control flow (it takes a derivative).
+@fragment
+fn fs_feedback(vertex: VertexOutput, @builtin(front_facing) front: bool) {
+    texture_feedback_begin(vertex.clip_position);
+    mesh_keeps_cut_out = true;
+    // A clipped lane is evaluated like any other (a discard here would leave its
+    // quad's other lanes with undefined derivatives) and notes nothing.
+    if HELIO_VIEW_CLIP && helio_view_clipped(cameras[0].view_info.y, cameras[0].clip_plane, vertex.world_position) { texture_demand_live = false; }
+    let identity = mat3x3<f32>(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), vec3f(0.0, 0.0, 1.0));
+    _ = mesh_feedback(vertex, front, identity, cameras[0].position_near.xyz);
+}
+
+@fragment
+fn fs_occurrence_feedback(vertex: VertexOutput, @builtin(front_facing) front: bool) {
+    texture_feedback_begin(vertex.clip_position);
+    mesh_keeps_cut_out = true;
+    // As `fs_feedback`: a lane the chain hides is evaluated and notes nothing.
+    if !occurrence_shows(vertex) { texture_demand_live = false; }
+    let chain = portal_chains[vertex.chain];
+    let rotation = portal_chain_rotation(chain);
+    let eye = transpose(rotation) * (cameras[0].position_near.xyz - chain.content_to_drawn[3].xyz);
+    _ = mesh_feedback(vertex, front, rotation, eye);
+}
+
+// The feedback entries keep a cut-out fragment (its coarse, four times larger pixel
+// may cut what the frame's own pixel keeps, and a discard would lose every read
+// after it): they note everything the material reads for any fragment the guard
+// accepts, which can only over-ask (a hole in a card over a visible surface).
+var<private> mesh_keeps_cut_out: bool = false;
+
+fn mesh_hash2(v: vec2<f32>) -> f32 {
+    return fract(1.0e4 * sin(17.0 * v.x + 0.1 * v.y) * (0.1 + abs(sin(13.0 * v.y + v.x))));
+}
+
+// The threshold a cut-out's alpha must reach: the material's `fixed`, or (MESH_HASHED_ALPHA) a hash of
+// the texture coordinates at the scale of their derivative, blended between the two nearest scales
+// so it does not step (hashed alpha testing, Wyman and McGuire 2017; the web forest's `mesh.wgsl`
+// uses the same). Must be called in uniform control flow (it takes derivatives).
+fn mesh_alpha_threshold(uv: vec2<f32>, fixed: f32) -> f32 {
+    if MESH_HASHED_ALPHA < 0.5 {
+        return fixed;
+    }
+    let max_deriv = max(length(dpdx(uv)), length(dpdy(uv)));
+    let pix_scale = 1.0 / max(max_deriv, 1.0e-6);
+    let scales = vec2<f32>(exp2(floor(log2(pix_scale))), exp2(ceil(log2(pix_scale))));
+    let alpha = vec2<f32>(mesh_hash2(floor(scales.x * uv)), mesh_hash2(floor(scales.y * uv)));
+    let lerp_factor = fract(log2(pix_scale));
+    let x = (1.0 - lerp_factor) * alpha.x + lerp_factor * alpha.y;
+    let a = min(lerp_factor, 1.0 - lerp_factor);
+    let cases = vec3<f32>(x * x / (2.0 * a * (1.0 - a)), (x - 0.5 * a) / (1.0 - a), 1.0 - (1.0 - x) * (1.0 - x) / (2.0 * a * (1.0 - a)));
+    var threshold = cases.z;
+    if x < 1.0 - a {
+        threshold = cases.y;
+    }
+    if x < a {
+        threshold = cases.x;
+    }
+    return clamp(threshold, 1.0e-6, 1.0);
+}
+
+// A fragment's cut-out test, which every program makes before any other
+// texture read: the empty pixels of a card are not the surface.
+fn mesh_cut_out(material: GpuMaterial, material_tex: MaterialTextureData, uv: vec2<f32>) {
+    let threshold = mesh_alpha_threshold(uv, material_tex.params.z);
     // Reject empty card pixels before normal/ORM/extension texture reads,
     // including debug views. Graph materials retain their post-evaluation test.
     if (material.flags & MATERIAL_FLAG_ALPHA_TEST) != 0u && (material.flags & MATERIAL_FLAG_HAS_CUSTOM_SHADER) == 0u && material.material_class == MATERIAL_CLASS_DEFAULT {
-        let alpha = material.base_color.a * sample_texture(material_tex.base_color, input.tex_coords, vec4<f32>(1.0)).a;
-        if alpha < material_tex.params.z { discard; }
+        let alpha = material.base_color.a * sample_texture(material_tex.base_color, uv, vec4<f32>(1.0)).a;
+        if alpha < threshold && !mesh_keeps_cut_out { discard; }
     }
+}
+
+// The fragment as its back faces see it: a two-sided material turns its normal.
+fn mesh_face(vertex: VertexOutput, front: bool, material: GpuMaterial) -> VertexOutput {
+    var input = vertex;
     if !front && (material.flags & MATERIAL_FLAG_DOUBLE_SIDED) != 0u {
         input.world_normal = -input.world_normal;
         input.bitangent_sign = -input.bitangent_sign;
     }
+    return input;
+}
+
+// The fragment's surface, as the material evaluates it and every program
+// that draws it needs it: the material graph's, cut out where it is empty,
+// its normal in the drawn frame.
+// Material graphs evaluate in the content's world. Only the final
+// G-buffer normal rotates back into the projected frame's world.
+fn mesh_surface(input: VertexOutput, material: GpuMaterial, material_tex: MaterialTextureData, content_to_drawn: mat3x3<f32>, eye: vec3<f32>) -> SurfaceData {
+    let drawn_to_content = transpose(content_to_drawn);
+    var surface = radiant_eval_surface(material, material_tex, MaterialInput(
+        input.clip_position, input.content_position, drawn_to_content * input.world_normal,
+        drawn_to_content * input.world_tangent, input.bitangent_sign, input.tex_coords, input.tex_coords1,
+        eye, globals.frame,
+    ));
+
+    // Alpha test
+    if surface.alpha <= 0.001 && !mesh_keeps_cut_out { discard; }
+    if surface.alpha < mesh_alpha_threshold(input.tex_coords, material_tex.params.z) && !mesh_keeps_cut_out { discard; }
+
+    surface.normal = content_to_drawn * surface.normal;
+    return surface;
+}
+
+// What the feedback pass evaluates: the surface of `mesh_fragment`, without
+// its debug views or its output.
+fn mesh_feedback(vertex: VertexOutput, front: bool, content_to_drawn: mat3x3<f32>, eye: vec3<f32>) -> SurfaceData {
+    let material = material_at(vertex.material_id);
+    let material_tex = material_texture_data(material, vertex.material_id);
+    mesh_cut_out(material, material_tex, vertex.tex_coords);
+    return mesh_surface(mesh_face(vertex, front, material), material, material_tex, content_to_drawn, eye);
+}
+
+fn mesh_fragment(vertex: VertexOutput, front: bool, content_to_drawn: mat3x3<f32>, eye: vec3<f32>) -> GBufferOutput {
+    let material = material_at(vertex.material_id);
+    let material_tex = material_texture_data(material,vertex.material_id);
+    mesh_cut_out(material, material_tex, vertex.tex_coords);
+    let input = mesh_face(vertex, front, material);
 
     // DEBUG MODE 1: Show the shared UV reference texture across UV0.
     if globals.debug_mode == 1u {
@@ -378,19 +541,22 @@ fn mesh_fragment(vertex: VertexOutput, front: bool, content_to_drawn: mat3x3<f32
         );
     }
 
-    // Material graphs evaluate in the content's world. Only the final
-    // G-buffer normal rotates back into the projected frame's world.
-    let drawn_to_content = transpose(content_to_drawn);
-    var surface = radiant_eval_surface(material, material_tex, MaterialInput(
-        input.clip_position, input.content_position, drawn_to_content * input.world_normal,
-        drawn_to_content * input.world_tangent, input.bitangent_sign, input.tex_coords,
-        eye, globals.frame,
-    ));
-
-    // Alpha test
-    if surface.alpha <= 0.001 { discard; }
-    if surface.alpha < material_tex.params.z { discard; }
-
-    surface.normal = content_to_drawn * surface.normal;
+    let surface = mesh_tinted(mesh_surface(input, material, material_tex, content_to_drawn, eye), input.tint);
     return gbuffer_output(surface, input.lightmap_uv, compute_velocity(input));
+}
+
+// A seeded plant's surface in its own shade (`impostor_tree_tint`, as its impostor and far point shade it): its
+// colour, and the light its leaves let through with it.
+fn mesh_tinted(s: SurfaceData, seed: u32) -> SurfaceData {
+    if seed == 0u {
+        return s;
+    }
+    var out = s;
+    let tinted = impostor_tree_tint(seed, s.albedo.rgb);
+    out.albedo = vec4<f32>(tinted, s.albedo.a);
+    if (s.flags & SURFACE_FLAG_TWO_SIDED) != 0u {
+        let by = tinted / max(s.albedo.rgb, vec3<f32>(1e-4));
+        out.subsurface_color = surface_transmission_bound(tinted, s.subsurface_color * by);
+    }
+    return out;
 }

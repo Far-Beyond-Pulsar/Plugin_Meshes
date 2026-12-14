@@ -63,6 +63,13 @@ pub fn dequantize(q: [u32; 3], quant: &GpuAssetQuant) -> [f32; 3] {
 
 impl TestPage {
     pub fn build(pool_slot: u32, clusters: &[TestCluster<'_>]) -> Self {
+        Self::build_with_parts(pool_slot, clusters, &[])
+    }
+
+    /// As [`Self::build`], with cluster `i` holding several parts when `parts[i]` is
+    /// `Some((first_row, vertex_parts))` (`GpuCluster::FLAG_PARTS`: one byte a vertex after the
+    /// triangle indices, its part as an offset from `first_row`). Missing entries hold no parts.
+    pub fn build_with_parts(pool_slot: u32, clusters: &[TestCluster<'_>], parts: &[Option<(u32, Vec<u8>)>]) -> Self {
         let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
         for c in clusters {
             for p in c.positions {
@@ -87,7 +94,8 @@ impl TestPage {
         let mut attr_blocks: Vec<Vec<u8>> = Vec::new();
         let mut idx_blocks: Vec<Vec<u8>> = Vec::new();
         let mut decoded = Vec::new();
-        for c in clusters {
+        let parts_of = |i: usize| parts.get(i).and_then(Option::as_ref);
+        for (ci, c) in clusters.iter().enumerate() {
             let q: Vec<[u32; 3]> = c
                 .positions
                 .iter()
@@ -133,6 +141,13 @@ impl TestPage {
             let mut idx: Vec<u8> = c.tris.iter().flatten().copied().collect();
             while idx.len() % 4 != 0 {
                 idx.push(0);
+            }
+            if let Some((_, bytes)) = parts_of(ci) {
+                assert_eq!(bytes.len(), c.positions.len(), "one part byte a vertex");
+                idx.extend_from_slice(bytes);
+                while idx.len() % 4 != 0 {
+                    idx.push(0);
+                }
             }
             idx_blocks.push(idx);
             let mut a = Vec::new();
@@ -187,7 +202,9 @@ impl TestPage {
                 vertex_offset: po as u32,
                 index_offset: io as u32,
                 group_id: NODE_INVALID,
-                flags: GpuCluster::FLAG_LEAF | GpuCluster::FLAG_ROOT,
+                flags: GpuCluster::FLAG_LEAF
+                    | GpuCluster::FLAG_ROOT
+                    | parts_of(i).map_or(0, |(first, _)| GpuCluster::FLAG_PARTS | first << GpuCluster::PART_SHIFT),
             };
             let at = clusters_off + i * std::mem::size_of::<GpuCluster>();
             page[at..at + 64].copy_from_slice(bytemuck::bytes_of(&rec));

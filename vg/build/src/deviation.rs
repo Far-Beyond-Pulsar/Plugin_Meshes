@@ -798,6 +798,11 @@ fn uv_jacobian(p: [V3; 3], s: [&Shading; 3], ch: usize) -> Option<[V3; 2]> {
 /// the border is rendered by the neighbour, which shares the border exactly
 /// and accounts for its own changes, so originals are measured against the
 /// result together with the neighbours' surface.
+/// Percentile of the per-sample shading errors that becomes the group's shading error.
+const SHADING_PERCENTILE_PERCENT: usize = 99;
+/// Shading error is at most this many times the position error (plus a quarter mean edge).
+const SHADING_GAIN: f32 = 4.0;
+
 pub fn measure(
     original: &[[u32; 3]],
     region: Region,
@@ -870,7 +875,7 @@ pub fn measure(
         (sum / (3 * s_tris.len()) as f64) as f32
     };
     let shade = |a: Option<VertexAttr>| a.as_ref().and_then(Shading::of);
-    let mut shading = 0.0f32;
+    let mut samples_err: Vec<f32> = Vec::new();
     for &i in region.owned {
         let t = original[i as usize];
         let corners = t.map(|v| shade((surf.attr)(v)));
@@ -924,10 +929,21 @@ pub fn measure(
                 best = best.min(len);
             }
             if best.is_finite() {
-                shading = shading.max(best);
+                samples_err.push(best);
             }
         }
     }
+    // A robust statistic, bounded by the geometry: the 99th percentile of the samples (a few
+    // uv-seam or flipped-normal outliers must not set the group error), and never more than
+    // SHADING_GAIN times the measured position error plus a quarter of a mean edge, so appearance
+    // can refine the geometric bound but cannot disable the level of detail.
+    samples_err.sort_by(f32::total_cmp);
+    let robust = samples_err
+        .get((samples_err.len() * SHADING_PERCENTILE_PERCENT) / 100)
+        .or(samples_err.last())
+        .copied()
+        .unwrap_or(0.0);
+    let shading = robust.min(SHADING_GAIN * position + 0.25 * mean_edge);
     Measured {
         position,
         shading,

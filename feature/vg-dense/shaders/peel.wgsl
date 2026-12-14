@@ -57,10 +57,10 @@ var<workgroup> sh_unres_p: u32;
 //@M var<workgroup> sv_iw: array<f32, 128>;
 //@M var<workgroup> tuv: array<vec4<f32>, TRI_BATCH_X3>;
 //@M fn dense_material(v: VgVisibleCluster, c: VgCluster) -> u32 {
-//@M     return vg_objects[vg_instances[v.instance].object_row + vgd_material(c)].head[2];
+//@M     return dense_object(vg_instances[v.instance], vgd_material(c)).head[2];
 //@M }
 //@M fn dense_mirrored(v: VgVisibleCluster) -> bool {
-//@M     let m = dense_xform(v);
+//@M     let m = dense_object_xform(v);
 //@M     return dot(cross(m[0].xyz, m[1].xyz), m[2].xyz) < 0.0;
 //@M }
 
@@ -139,11 +139,11 @@ fn stage_cluster(slot: u32, ci: u32, lid: u32) -> u32 {
         let vis = visible[sh_vis];
         let c = vgd_load_cluster(vis.cluster_slot);
         let blk = vgd_pos_block(vis.cluster_slot, c, dense_asset(vis));
-        let m = dense_xform(vis);
+        let m = dense_xform(vis, c);
         let fw = f32(params.viewport.x);
         let fh = f32(params.viewport.y);
         for (var i = lid; i < sh_verts; i += WG_THREADS) {
-            let wp = m * vec4<f32>(vgd_pos(blk, i), 1.0);
+            let wp = dense_vertex_xform(vis, c, m, i) * vec4<f32>(vgd_pos(blk, i), 1.0);
             let clip = params.view_proj * wp;
             if clip.w > 1.0e-6 {
                 let ndc = clip.xyz / clip.w;

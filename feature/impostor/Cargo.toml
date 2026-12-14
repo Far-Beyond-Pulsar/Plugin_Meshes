@@ -1,0 +1,27 @@
+[package]
+name = "helio-pass-impostor"
+version = "0.1.0"
+edition = "2021"
+description = "Mesh impostors on the GPU: the atlas bake in compute, atlas textures and the WGSL march, checked ray for ray against the CPU reference"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+helio = { workspace = true }
+helio-core = { workspace = true }
+helio-feature-api = { workspace = true }
+helio-frame-api = { workspace = true }
+helio-mats = { workspace = true }
+helio-mesh-api = { workspace = true }
+helio-light-api = { workspace = true }
+helio-settings = { workspace = true }
+helio-tasks = { workspace = true }
+log = { workspace = true }
+helio-impostor-format = { workspace = true }
+helio-impostor-bake = { workspace = true }
+wgpu = { workspace = true }
+bytemuck = { workspace = true, features = ["derive"] }
+glam = { workspace = true }
+
+[dev-dependencies]
+pollster = "0.4"
+naga = { version = "30", features = ["wgsl-in"] }

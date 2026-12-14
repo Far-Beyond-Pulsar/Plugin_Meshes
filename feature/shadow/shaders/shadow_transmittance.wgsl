@@ -80,6 +80,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if in.pos.z > opaque {
         discard;
     }
-    // Tinted glass by Beer-Lambert (the materials' thin-sheet transmittance).
-    return vec4<f32>(1.0 - material_sheet_transmittance(materials[in.material]), 1.0 - in.pos.z);
+    // Glass (`material_glass`): what it lets through at normal incidence,
+    // tinted and absorbed across its volume, its two faces' reflection taken
+    // out. Another translucent caster: the materials' thin-sheet
+    // transmittance (Beer-Lambert by its alpha).
+    let material = materials[in.material];
+    var through = material_sheet_transmittance(material);
+    if (material.flags & MATERIAL_FLAG_SPECULAR_TRANSMISSION) != 0u {
+        through = material_glass_transmittance(material, material.base_color.rgb);
+    }
+    return vec4<f32>(1.0 - through, 1.0 - in.pos.z);
 }

@@ -50,8 +50,10 @@ const fn secondary_keys() -> (&'static str, &'static str, &'static str) {
         VgInstanceSource::Registry {
             instances,
             objects,
-            remaps,
+            remaps: Some(remaps),
+            ..
         } => (instances, objects, remaps),
+        VgInstanceSource::Registry { remaps: None, .. } => panic!("the secondary run has remaps"),
         VgInstanceSource::Scene => panic!("the secondary run reads published instances"),
     }
 }

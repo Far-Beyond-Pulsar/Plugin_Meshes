@@ -1,0 +1,163 @@
+//! What the cook chooses for one plant (`.agents/CLADE_PLAN.md`, "As built", M8): the twig cap, the
+//! foliage thinning size and the survivors' enlargement exponents ([`PlantTuning`]), stored in the
+//! `.clade` header and read by the decision ([`PieceKind::plant`]).
+//!
+//! Thinning keeps a thinned set's expected area by enlarging its survivors. That holds while pieces
+//! do not share pixels; where they do (beech's twigs crossing within a pixel) the plant reads too
+//! large, by an amount no rule from one piece predicts (an independent-overlap model overcorrected
+//! every plant; `study20_overlap`, `study21_twig`). Wider twigs also move bark colour into more
+//! pixels (birch's white bark), and thinning noise on high-contrast plants (heather, oak) crosses the
+//! gate's colour and p99 floor. So the cook measures, per plant:
+//!
+//! 1. **Twig cap:** the smallest of [`TWIG_CAPS`] whose triangles at the hand-over fit
+//!    [`BUDGET`] or come within 5% of the largest cap's (quality first, the budget bounding it).
+//! 2. **Exponents:** twigs bisected with leaves unthinned, then leaves, so the thinned plant covers
+//!    what the full plant covers, the mean of each view's ratio over the hand-over, 50% and 25% views ([`STEPS`] halvings
+//!    each over [`EXPONENT_RANGE`], ending on the 1/256 grid; 1 when coverage does not move).
+//! 3. **Thinning size:** the largest of [`PART_PX`] at which every hand-over view is within the
+//!    gate's floor (IoU, colour mean, p99 no worse than the full plant moved a quarter pixel; area
+//!    within 1.5%) and the hand-over triangles fit [`BUDGET`]; when none is, the one with the most
+//!    views within the floor (the largest of equals). The leaf exponent is solved again at it.
+//!
+//! # Views and cost
+//!
+//! - Hand-over: the plant's diameter [`SHARE`] of the gate's [`GATE_HEIGHT`]-pixel image at 45
+//!   degrees, rendered as the central [`HEIGHT`] pixels (same eye, same pixels a unit), yaws 0, 90,
+//!   180, 270 at pitches 0 and -30: 8 views, [`FRAMES`] temporal frames.
+//! - 50% and 25% of the hand-over distance: the gate's whole image, yaws 0 and 180 at pitch 0 and 90
+//!   and 270 at -30: 4 views each, [`NEAR_FRAMES`] frames.
+//! - Materials: the source's base colours without textures (the cook reads no textures; both sides
+//!   of every comparison are drawn alike).
+//! - Deterministic: fixed views, fixed steps, sums in view order.
+
+use crate::cook::{apply, choose_at, Cooked, Role, Thinning, DEFAULT_PIXEL_ERROR};
+use crate::fidelity::{camera_for, compare, quarter_pixel_moved, render_resolved, render_temporal, within_floor, Camera, Image, Light, Plant};
+use helio_clade_format::thinning::{quantize_exponent, PlantTuning, EXPONENT_RANGE, PART_PX, TWIG_CAPS};
+use rayon::prelude::*;
+
+/// The hand-over: the plant's diameter as a share of the gate's image height (the plan's 200 of 720).
+pub const SHARE: f32 = 200.0 / 720.0;
+pub const GATE_HEIGHT: u32 = 768;
+/// The hand-over views render the central [`HEIGHT`] pixels of the gate's image (the plant's 213 fit).
+pub const HEIGHT: u32 = 384;
+pub const SS: u32 = 2;
+pub const FRAMES: u32 = 8;
+pub const NEAR_FRAMES: u32 = 4;
+pub const STEPS: u32 = 8;
+/// Triangles a canopy plant may draw at its hand-over (plan: 8 M over about 22 plants).
+pub const BUDGET: f64 = 364_000.0;
+
+struct View {
+    cam: Camera,
+    h: u32,
+    frames: u32,
+}
+
+fn views(pieces: &Plant) -> (Vec<View>, Vec<View>) {
+    let (c, r) = pieces.sphere();
+    let fov = std::f32::consts::FRAC_PI_4;
+    let crop = GATE_HEIGHT as f32 / HEIGHT as f32;
+    let crop_fov = 2.0 * ((fov * 0.5).tan() / crop).atan();
+    let hand_over: Vec<View> = [0.0f32, -30.0]
+        .iter()
+        .flat_map(|&p| [0.0f32, 90.0, 180.0, 270.0].map(move |y| (y, p)))
+        .map(|(y, p)| View { cam: camera_for(c, r, SHARE * crop, y.to_radians(), p.to_radians(), crop_fov), h: HEIGHT, frames: FRAMES })
+        .collect();
+    let near: Vec<View> = [2.0f32, 4.0]
+        .iter()
+        .flat_map(|&k| [(0.0f32, 0.0f32), (180.0, 0.0), (90.0, -30.0), (270.0, -30.0)].map(move |(y, p)| (k, y, p)))
+        .map(|(k, y, p)| View { cam: camera_for(c, r, SHARE * k, y.to_radians(), p.to_radians(), fov), h: GATE_HEIGHT, frames: NEAR_FRAMES })
+        .collect();
+    (hand_over, near)
+}
+
+fn covered(img: &Image) -> f64 {
+    img.coverage.iter().map(|&v| v as f64).sum()
+}
+
+/// The plant's [`PlantTuning`], chosen as the module says. `cooked.plant` is ignored.
+pub fn solve(pieces: &Plant, cooked: &Cooked, roles: &[Role]) -> PlantTuning {
+    let light = Light::default();
+    let pe = DEFAULT_PIXEL_ERROR;
+    let (hand_over, near) = views(pieces);
+    let all: Vec<&View> = hand_over.iter().chain(&near).collect();
+    let thinned = |v: &View, thin: &Thinning, plant: PlantTuning| render_temporal(&|f| apply(pieces, cooked, &choose_at(pieces, cooked, roles, &v.cam, v.h, pe, thin, Some(f), plant)), &v.cam, v.h, v.h, SS, v.frames, &light).resolved;
+    // Triangles drawn at the hand-over, the mean over its views (frame 0).
+    let triangles = |thin: &Thinning, plant: PlantTuning| -> f64 {
+        let t: Vec<u64> = hand_over
+            .par_iter()
+            .map(|v| choose_at(pieces, cooked, roles, &v.cam, v.h, pe, thin, Some(0), plant).iter().zip(&pieces.placements).filter(|(c, _)| c.scale > 0.0).map(|(c, p)| cooked.chains[p.proto as usize][c.rep].proto.tris.len() as u64).sum())
+            .collect();
+        t.iter().sum::<u64>() as f64 / t.len().max(1) as f64
+    };
+    let thin = Thinning::DEFAULT;
+    let mut plant = PlantTuning::NONE;
+
+    // 1. Twig cap.
+    let largest = triangles(&thin, PlantTuning { twig_cap: TWIG_CAPS[TWIG_CAPS.len() - 1], ..plant });
+    plant.twig_cap = TWIG_CAPS.iter().copied().find(|&cap| {
+        let t = triangles(&thin, PlantTuning { twig_cap: cap, ..plant });
+        t <= BUDGET || t <= 1.05 * largest
+    }).unwrap_or(TWIG_CAPS[TWIG_CAPS.len() - 1]);
+
+    // 2. Exponents, over every view.
+    // The mean of each view's ratio: a sum over views would weigh the near views by their many more pixels
+    // and leave the hand-over under-covered (heather 0.97, `study33_heather_twig`).
+    let full: Vec<f64> = all.par_iter().map(|v| covered(&render_resolved(pieces, &v.cam, v.h, v.h, SS, v.frames, &light))).collect();
+    let ratio = |thin: &Thinning, plant: PlantTuning| -> f64 {
+        let c: Vec<f64> = all.par_iter().map(|v| covered(&thinned(v, thin, plant))).collect();
+        c.iter().zip(&full).map(|(c, f)| c / f.max(1e-12)).sum::<f64>() / c.len().max(1) as f64
+    };
+    let bisect = |f: &dyn Fn(f32) -> f64| -> f32 {
+        let (mut lo, mut hi) = EXPONENT_RANGE;
+        let (f_lo, f_hi) = (f(lo), f(hi));
+        if (f_hi - f_lo).abs() < 1e-4 {
+            return 1.0;
+        }
+        if f_lo >= 1.0 {
+            return lo;
+        }
+        if f_hi <= 1.0 {
+            return hi;
+        }
+        for _ in 0..STEPS {
+            let mid = 0.5 * (lo + hi);
+            if f(mid) > 1.0 {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        quantize_exponent(0.5 * (lo + hi))
+    };
+    let twigs_only = Thinning { min_part_px: 0.0, ..thin };
+    plant.exponents[1] = bisect(&|e| ratio(&twigs_only, PlantTuning { exponents: [1.0, e], ..plant }));
+    let leaf_at = |plant: PlantTuning| bisect(&|e| ratio(&thin, PlantTuning { exponents: [e, plant.exponents[1]], ..plant }));
+    plant.exponents[0] = leaf_at(plant);
+
+    // 3. Thinning size: views within the floor at the hand-over.
+    let truth: Vec<Image> = hand_over.par_iter().map(|v| render_temporal(&|_| pieces.clone(), &v.cam, v.h, v.h, SS, v.frames, &light).resolved).collect();
+    let floors: Vec<_> = hand_over
+        .par_iter()
+        .zip(&truth)
+        .map(|(v, t)| compare(&render_resolved(pieces, &quarter_pixel_moved(&v.cam, pieces.sphere().0, v.h), v.h, v.h, SS, v.frames, &light), t))
+        .collect();
+    let within = |plant: PlantTuning| -> usize {
+        hand_over.par_iter().zip(&truth).zip(&floors).filter(|((v, t), floor)| within_floor(&compare(&thinned(v, &thin, plant), t), floor)).count()
+    };
+    let mut best: Option<(usize, PlantTuning)> = None;
+    for &part in PART_PX.iter() {
+        let mut p = PlantTuning { part_px: part, ..plant };
+        if part != PART_PX[0] {
+            p.exponents[0] = leaf_at(p);
+        }
+        let n = within(p);
+        if n == hand_over.len() && triangles(&thin, p) <= BUDGET {
+            return p;
+        }
+        if best.is_none_or(|(b, _)| n > b) {
+            best = Some((n, p));
+        }
+    }
+    best.map_or(plant, |(_, p)| p)
+}

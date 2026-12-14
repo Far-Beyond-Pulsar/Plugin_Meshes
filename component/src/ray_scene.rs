@@ -35,8 +35,8 @@
 //!   each entity's meshes, from their ancestor chains); a material change
 //!   re-evaluates its users. A frame with no changes does no per-mesh work.
 //!   The TLAS rewrites only the instances that changed
-//!   (`TlasManager::build_masked`); the surface rows are rewritten only when
-//!   the traced set or a surface changed, not when something moves. An
+//!   (`TlasManager::build_masked`); an instance joining or leaving writes its
+//!   own surface rows (`crate::ray_table`), and moving writes none. An
 //!   origin shift re-places every instance from its cached world matrix.
 //! - **Spread out.** New BLASes are built under a per-frame triangle budget
 //!   (a mesh joins the TLAS once its BLAS is built), and mesh evaluations
@@ -64,11 +64,12 @@
 //!   restricted to a space sees that space's instances alone. A space slot
 //!   assigned or taken (`SpaceSlot`'s journal) re-evaluates the meshes below.
 //! - **Culled by distance and angle** (`RAY_TRACING`'s `culling_radius` and
-//!   `culling_angle`, Unreal's ray-tracing culling): an instance past the
+//!   `culling_angle`, another engine's ray-tracing culling): an instance past the
 //!   radius whose bounding sphere spans less than the angle from the eye
 //!   leaves the TLAS (with a tenth of slack, so one at a threshold does not
 //!   flicker). The eye's moves re-test the traced instances only after it
-//!   has moved a twentieth of the radius.
+//!   has moved a twentieth of the radius, over several frames, and applies
+//!   what changed at once.
 //!
 //! What it traces: every enabled, visible static or skinned mesh section
 //! whose material is opaque or a cut-out, within the culling criterion.
@@ -90,7 +91,7 @@
 //!   a section instance whatever the TLAS's layout. Skinned and deforming
 //!   meshes are not emitters (their triangles move in the object).
 //!
-//! How others do it: Unreal's ray-tracing scene keeps one instance per
+//! How others do it: another engine's ray-tracing scene keeps one instance per
 //! primitive with a BLAS per mesh LOD whose segments are its sections (hit
 //! groups per segment), updated from primitive changes, BLAS builds
 //! budgeted and compacted, and virtualized meshes traced through fallback
@@ -102,10 +103,11 @@ use std::sync::Arc;
 use glam::{DMat4, DVec3};
 use helio_core::{BlasGeometry, BlasManager, BlasSegment, TlasInstanceInput, TlasManager};
 use helio_mats::instance::{MaterialInstanceComponent, row_of};
+use helio_mats::{MaterialProgram, MaterialPrograms};
 use helio_mesh_api::{
-    EmitterShapeKey, EmitterTable, RAY_INSTANCE_EMITS, RAY_INSTANCE_MASKED, RAY_INSTANCE_SKINNED,
-    RAY_INSTANCE_TWO_SIDED, RAY_SPACE_GROUP, RAY_SPACE_SLOTS, RayEmitterShape, RayEmitters,
-    RayInstance, RayProgram, RayPrograms, RayTransform,
+    CanopyVolume, CanopyVolumes, EmitterShapeKey, EmitterTable, RAY_INSTANCE_EMITS,
+    RAY_INSTANCE_GROUND, RAY_INSTANCE_MASKED, RAY_INSTANCE_SKINNED, RAY_INSTANCE_TWO_SIDED,
+    RAY_SPACE_GROUP, RAY_SPACE_SLOTS, RayEmitterShape, RayEmitters, RayInstance, RayTransform,
 };
 use helio_pass_mesh_rays::RayTracingSettings;
 use pulsar_scene_model::attachments::ComponentOwner;
@@ -116,16 +118,36 @@ use pulsar_scenedb::{ChangeCursor, ChangeRead, ComponentChange, Entity, World};
 use crate::components::{
     MeshGeometryKey, SkeletalMeshComponent, StaticMeshComponent, StaticMeshDraw,
 };
+use crate::canopy_scene::{CanopyTail, TailKey, BOX_INDICES, BOX_VERTICES, VOLUME_MASK};
 use crate::mesh_materials::MeshMaterials;
+use crate::ray_table::{runs, RayTable};
 use crate::skin_cache::{SkinCache, SkinCacheFrame};
 
 /// Ancestors followed from a mesh's owner (as the transform hierarchy).
 const MAX_DEPTH: usize = 64;
+/// The finest level of each texture `handles` names, once each.
+fn alpha_demand(
+    handles: impl Iterator<Item = u32>,
+) -> Vec<helio_component::texture_demand::DemandEntry> {
+    let mut ids: Vec<u32> = handles
+        .map(pulsar_scenedb::gpu::texture_entry::handle_id)
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids.into_iter()
+        .map(|id| helio_component::texture_demand::DemandEntry { id, needed_mip: 0 })
+        .collect()
+}
+
 /// How far past the culling thresholds a traced instance stays traced.
 const CULLING_SLACK: f64 = 1.1;
 /// The share of the culling radius the eye moves before the traced
 /// instances are tested again.
 const CULLING_RETEST: f64 = 0.05;
+/// Meshes a frame of such a re-test looks at. Those it finds on the other side
+/// of the criterion change together once it has looked at all, so the TLAS is
+/// built once a re-test, not once a frame of it.
+const CULLING_SWEEP: usize = 16 * 1024;
 
 /// A BLAS: what geometry, and each segment's opacity.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -194,14 +216,22 @@ enum BlasState {
 /// What a ray sees of a material instance.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Surface {
-    /// Blended (glass): not traced.
+    /// Blended (not glass): not traced.
     blended: bool,
+    /// Glass (`helio_mats::MaterialGlass`): traced as a sheet, a non-opaque
+    /// segment nearest-hit rays pass and occlusion rays are tinted by
+    /// (`RayInstance::transmission`, this), the sun's rays too
+    /// (`RAY_TRANSMISSION`).
+    sheet: Option<[f32; 3]>,
     /// `RAY_INSTANCE_MASKED`, `RAY_INSTANCE_TWO_SIDED` and
     /// `RAY_INSTANCE_EMITS` bits.
     flags: u32,
     /// The program its material is evaluated by at a hit: an index of the
     /// published programs.
     program: u32,
+    /// The texture a ray reads a cut-out's alpha from (its handle), if it
+    /// is one.
+    alpha: Option<u32>,
 }
 
 /// Why a mesh is not traced. The first four are retried every frame (they
@@ -245,6 +275,8 @@ struct Traced {
     space: u32,
     /// Its TLAS instance, once its BLAS is built.
     slot: Option<usize>,
+    /// Its first row of the table, while it has a slot.
+    first_row: u32,
     /// Its BLAS's triangles and their count, for the build.
     source_hint: (Source, u64),
     /// Its world bounding sphere (centre, radius), for the culling.
@@ -328,12 +360,27 @@ pub struct WorldRayScene {
     slots: Vec<Entity>,
     instances: Vec<TlasInstanceInput>,
     masks: Vec<u8>,
-    rows: Vec<RayInstance>,
-    rows_dirty: bool,
+    /// The instances' surface rows and sheet tints (`crate::ray_table`).
+    table: RayTable,
+    /// Each TLAS instance's sheet tint for the sun's rays
+    /// (`helio_frame_api::rays::RAY_TRANSMISSION`: a header, then one row an
+    /// instance; zero: opaque), while some instance is glass.
+    /// Whether the buffer is published and holds every slot's tint.
+    sun_rows: bool,
+    transmission_buffer: Option<wgpu::Buffer>,
+    /// Glass stops the sun like a solid (`TransparencySettings::opaque_shadows`):
+    /// no sun rows are published, so the sun's rays take every hit as opaque.
+    opaque_glass_shadows: bool,
+    /// Instances joined or left since the table was last uploaded.
+    table_dirty: bool,
+    /// The meshes the culling's current re-test has still to look at, and
+    /// those it found on the other side of the criterion.
+    sweep: Vec<Entity>,
+    flips: Vec<Entity>,
     instances_buffer: Option<wgpu::Buffer>,
     /// Each TLAS instance's transform (`RAY_INSTANCE_TRANSFORMS`), and the
     /// slots whose transform changed since it was last written (every slot
-    /// after the rows are laid out again or the origin moves).
+    /// after the origin moves).
     transforms_buffer: Option<wgpu::Buffer>,
     moved_slots: Vec<usize>,
     all_moved: bool,
@@ -345,10 +392,13 @@ pub struct WorldRayScene {
     changes: Vec<ComponentChange>,
     /// Material instances' surfaces, until they change.
     surfaces: HashMap<Entity, Option<Surface>>,
+    /// What [`Self::stream`] asks for, rebuilt when a surface changes.
+    alpha_demand: Vec<helio_component::texture_demand::DemandEntry>,
+    alpha_stale: bool,
     /// The programs rows name (`RAY_PROGRAMS`): every program a traced
     /// material was evaluated by since the scene began (an index, once
     /// given, stays that program's), published with the TLAS.
-    programs: Arc<RayPrograms>,
+    programs: Arc<MaterialPrograms>,
     /// Meshes to re-evaluate past last frame's budget.
     pending: HashSet<Entity>,
     /// The material rows' and keys' flush sequences the surfaces were last
@@ -356,6 +406,9 @@ pub struct WorldRayScene {
     materials_seen: (u64, u64),
     tlas_ok: bool,
     logged: Option<Stats>,
+    /// Something [`Self::stats`] counts may have changed since it was last
+    /// counted: counting walks every mesh, so a still scene does not.
+    stats_stale: bool,
     warned: bool,
     /// Traced skinned instances the culling keeps.
     skinned: HashSet<Entity>,
@@ -373,7 +426,43 @@ pub struct WorldRayScene {
     /// Each material instance's revision: bumped on every change of it, so
     /// an emitting shape of a changed material is a new shape (baked again).
     material_revisions: HashMap<Entity, u64>,
+    /// Coarse volumes (`CanopyVolumes`) at the end of the TLAS's slots (`crate::canopy_scene`), the
+    /// volumes wanted at the eye, and what they were gathered for.
+    canopy: CanopyTail,
+    canopy_volumes: Vec<CanopyVolume>,
+    canopy_gathered: Option<CanopyGathered>,
+    /// The tail is not what is wanted: gathered anew, or taken off for a mesh to join or leave.
+    canopy_stale: bool,
+    canopy_box: Option<VolumeBox>,
+    /// The canopy cover grid for the far sun (`crate::canopy_cover`), its buffer, and what it was built for.
+    cover: Option<crate::canopy_cover::CoverGrid>,
+    cover_buffer: Option<wgpu::Buffer>,
+    cover_built: Option<(DVec3, u64, usize, f32)>,
+    /// The frame origin and sky occlusion scale the buffer was uploaded for.
+    cover_uploaded: Option<(DVec3, f32)>,
 }
+
+/// What the volumes were last gathered for.
+#[derive(Clone, Copy, PartialEq)]
+struct CanopyGathered {
+    eye: DVec3,
+    origin: DVec3,
+    scale: f32,
+    sources: usize,
+    revisions: u64,
+}
+
+/// The shared unit box volumes are instances of: its buffers (published as the proxy pool while any
+/// volume is held) and its BLAS.
+struct VolumeBox {
+    id: u64,
+    vertices: wgpu::Buffer,
+    indices: wgpu::Buffer,
+    built: bool,
+}
+
+/// The most volumes the TLAS holds (the nearest, when more are in range).
+const MAX_VOLUMES: usize = 4096;
 
 impl WorldRayScene {
     /// `None` without hardware ray queries on `device`.
@@ -397,8 +486,13 @@ impl WorldRayScene {
             slots: Vec::new(),
             instances: Vec::new(),
             masks: Vec::new(),
-            rows: Vec::new(),
-            rows_dirty: true,
+            table: RayTable::default(),
+            sun_rows: false,
+            transmission_buffer: None,
+            opaque_glass_shadows: false,
+            table_dirty: true,
+            sweep: Vec::new(),
+            flips: Vec::new(),
             instances_buffer: None,
             transforms_buffer: None,
             moved_slots: Vec::new(),
@@ -409,11 +503,14 @@ impl WorldRayScene {
             cursors: None,
             changes: Vec::new(),
             surfaces: HashMap::new(),
-            programs: Arc::new(RayPrograms::default()),
+            alpha_demand: Vec::new(),
+            alpha_stale: false,
+            programs: Arc::new(MaterialPrograms::default()),
             pending: HashSet::new(),
             materials_seen: (0, 0),
             tlas_ok: false,
             logged: None,
+            stats_stale: true,
             warned: false,
             skinned: HashSet::new(),
             skinned_vertices: None,
@@ -424,6 +521,15 @@ impl WorldRayScene {
             emitters: EmitterTable::default(),
             emitters_payload: None,
             material_revisions: HashMap::new(),
+            canopy: CanopyTail::default(),
+            canopy_volumes: Vec::new(),
+            canopy_gathered: None,
+            cover: None,
+            cover_buffer: None,
+            cover_built: None,
+            cover_uploaded: None,
+            canopy_stale: false,
+            canopy_box: None,
         })
     }
 
@@ -456,50 +562,52 @@ impl WorldRayScene {
         if settings != self.settings {
             self.settings = settings;
             self.tested_at = None;
+            self.sweep.clear();
+            self.flips.clear();
         }
         self.eye = eye;
         self.skinned_vertices = Some(skins.buffer().clone());
         let mut dirty = std::mem::take(&mut self.pending);
         let mut moved = HashSet::new();
-        self.read_changes(world, &mut dirty, &mut moved);
+        {
+            profiling::profile_scope!("ray_scene: read changes");
+            self.read_changes(world, &mut dirty, &mut moved);
+        }
         dirty.extend(self.waiting.drain());
         // Skinned instances the cache moved or dropped: their rows follow.
         dirty.extend(skin_frame.moved.iter().copied());
         // Material rows or keys the mirror flushed (an instance bound its
         // loaded material, a graph compiled): the surfaces read from them.
-        self.refresh_surfaces(store, mirror, world, &mut dirty);
+        {
+            profiling::profile_scope!("ray_scene: refresh surfaces");
+            self.refresh_surfaces(store, mirror, world, &mut dirty);
+        }
         // A budget of meshes a frame; the rest wait for the next frames (a
         // level loading spreads over them).
         let mut evaluated = 0;
-        for entity in dirty {
-            if evaluated >= self.settings.mesh_updates {
-                self.pending.insert(entity);
-                continue;
-            }
-            evaluated += 1;
-            moved.remove(&entity);
-            self.evaluate(world, mirror, store, skins, entity);
-        }
-        for entity in moved {
-            if !self.pending.contains(&entity) {
-                self.place(world, entity);
+        {
+            profiling::profile_scope!("ray_scene: evaluate meshes");
+            for entity in dirty {
+                if evaluated >= self.settings.mesh_updates {
+                    self.pending.insert(entity);
+                    continue;
+                }
+                evaluated += 1;
+                moved.remove(&entity);
+                self.evaluate(world, mirror, store, skins, entity);
             }
         }
-        // The eye moved far enough: test every traced instance again.
-        let retest = (self.settings.culling_radius * CULLING_RETEST).max(1.0);
-        if self.tested_at.is_none_or(|at| at.distance(eye) > retest) {
-            self.tested_at = Some(eye);
-            let traced: Vec<Entity> = self
-                .entries
-                .iter()
-                .filter(|(_, e)| e.state.is_ok())
-                .map(|(entity, _)| *entity)
-                .collect();
-            for entity in traced {
-                self.cull(entity);
+        {
+            profiling::profile_scope!("ray_scene: place moved");
+            for entity in moved {
+                if !self.pending.contains(&entity) {
+                    self.place(world, entity);
+                }
             }
         }
+        self.retest();
         if origin != self.origin {
+            profiling::profile_scope!("ray_scene: rebase to the new origin");
             self.origin = origin;
             for (slot, entity) in self.slots.iter().enumerate() {
                 if let Some(Ok(traced)) = self.entries.get(entity).map(|e| &e.state) {
@@ -518,14 +626,36 @@ impl WorldRayScene {
                 }
             }
         }
-        self.build_blases(store, encoder);
-        self.refit_skinned(store, skins, encoder);
-        self.admit_built();
-        if self.rows_dirty {
-            self.write_rows();
+        // A re-test's changes are left out: counting walks every mesh, and
+        // the line it logs is about what is traced, not where the eye is.
+        self.stats_stale |= evaluated > 0 || !self.build_queue.is_empty();
+        {
+            profiling::profile_scope!("ray_scene: build BLASes");
+            self.build_blases(store, encoder);
         }
-        self.write_transforms();
+        {
+            profiling::profile_scope!("ray_scene: refit skinned");
+            self.refit_skinned(store, skins, encoder);
+        }
+        {
+            profiling::profile_scope!("ray_scene: admit built");
+            self.admit_built();
+        }
+        {
+            profiling::profile_scope!("ray_scene: canopy volumes");
+            self.sync_canopy(world, encoder);
+            self.sync_cover(world);
+        }
+        if self.table_dirty {
+            profiling::profile_scope!("ray_scene: upload table");
+            self.upload_table();
+        }
+        {
+            profiling::profile_scope!("ray_scene: upload transforms");
+            self.write_transforms();
+        }
         self.emitters_payload = self.emitters.upload(&self.device, &self.queue);
+        profiling::profile_scope!("ray_scene: TLAS and report");
         match self
             .tlas
             .build_masked(encoder, &self.instances, &self.blas, &self.masks)
@@ -548,8 +678,9 @@ impl WorldRayScene {
         self.tlas.report(stats);
         stats.add_named(
             helio_mesh_api::stats::RAY_INSTANCES,
-            self.slots.len() as u64,
+            (self.slots.len() - self.canopy.len()) as u64,
         );
+        stats.add_named(helio_mesh_api::stats::RAY_CANOPY_VOLUMES, self.canopy.len() as u64);
         stats.add_named(
             helio_mesh_api::stats::RAY_INSTANCES_CULLED,
             self.culled as u64,
@@ -559,6 +690,54 @@ impl WorldRayScene {
             self.programs.programs().len() as u64,
         );
         self.log_stats();
+    }
+
+    /// The culling's re-test: begun when the eye has moved far enough,
+    /// looking at a slice of the meshes a frame, applied when it has looked
+    /// at them all.
+    fn retest(&mut self) {
+        profiling::profile_scope!("ray_scene: culling re-test");
+        let far = (self.settings.culling_radius * CULLING_RETEST).max(1.0);
+        if self.sweep.is_empty()
+            && self
+                .tested_at
+                .is_none_or(|at| at.distance(self.eye) > far)
+        {
+            self.tested_at = Some(self.eye);
+            self.flips.clear();
+            self.sweep.extend(
+                self.entries
+                    .iter()
+                    .filter(|(_, e)| e.state.is_ok())
+                    .map(|(entity, _)| *entity),
+            );
+        }
+        if self.sweep.is_empty() {
+            return;
+        }
+        let rest = self.sweep.len().saturating_sub(CULLING_SWEEP);
+        for at in rest..self.sweep.len() {
+            let entity = self.sweep[at];
+            if let Some(Ok(traced)) = self.entries.get(&entity).map(|e| &e.state) {
+                if self.culls(traced) != traced.culled {
+                    self.flips.push(entity);
+                }
+            }
+        }
+        self.sweep.truncate(rest);
+        if self.sweep.is_empty() {
+            for entity in std::mem::take(&mut self.flips) {
+                self.cull(entity);
+            }
+        }
+    }
+
+    /// Whether the criterion leaves `traced` out at this frame's eye.
+    fn culls(&self, traced: &Traced) -> bool {
+        let slack = if traced.culled { 1.0 } else { CULLING_SLACK };
+        !self
+            .settings
+            .traces(traced.center.distance(self.eye), traced.radius, slack)
     }
 
     /// The BLAS manager's counters (builds, refits, compactions).
@@ -578,7 +757,7 @@ impl WorldRayScene {
 
     /// The programs the rows name (`helio_mesh_api::RAY_PROGRAMS`), to
     /// publish with [`Self::scene_rays`].
-    pub fn programs(&self) -> Arc<RayPrograms> {
+    pub fn programs(&self) -> Arc<MaterialPrograms> {
         self.programs.clone()
     }
 
@@ -586,6 +765,12 @@ impl WorldRayScene {
     /// with [`Self::scene_rays`] (`None`: no emitter, publish none).
     pub fn emitters(&self) -> Option<Arc<RayEmitters>> {
         self.emitters_payload.clone()
+    }
+
+    /// Rows that are ground foliage grows on (`helio_mesh_api::RAY_GROUND_ROWS`),
+    /// to publish with [`Self::scene_rays`].
+    pub fn ground_rows(&self) -> u32 {
+        self.table.ground()
     }
 
     /// The frame's ray-traced scene, after [`Self::prepare`].
@@ -600,8 +785,23 @@ impl WorldRayScene {
         if let Some(transforms) = &self.transforms_buffer {
             rays = rays.with(helio_mesh_api::RAY_INSTANCE_TRANSFORMS, transforms.clone());
         }
+        if let Some(transmission) = self
+            .transmission_buffer
+            .as_ref()
+            .filter(|_| self.sun_rows)
+        {
+            rays = rays.with(helio_frame_api::rays::RAY_TRANSMISSION, transmission.clone());
+        }
         if let Some(groups) = &self.space_groups_buffer {
             rays = rays.with(helio_mesh_api::RAY_SPACE_GROUPS, groups.clone());
+        }
+        if let (Some(volume_box), true) = (&self.canopy_box, self.canopy.len() > 0) {
+            rays = rays
+                .with(helio_mesh_api::RAY_PROXY_VERTICES, volume_box.vertices.clone())
+                .with(helio_mesh_api::RAY_PROXY_INDICES, volume_box.indices.clone());
+        }
+        if let (Some(buffer), Some(_)) = (&self.cover_buffer, &self.cover) {
+            rays = rays.with(helio_mesh_api::RAY_CANOPY_COVER, buffer.clone());
         }
         if let Some(skinned) = self
             .skinned_vertices
@@ -615,7 +815,7 @@ impl WorldRayScene {
 
     /// How many meshes the TLAS holds.
     pub fn instance_count(&self) -> usize {
-        self.slots.len()
+        self.slots.len() - self.canopy.len()
     }
 
     /// The journals' changes since last frame, as meshes to re-evaluate
@@ -833,16 +1033,16 @@ impl WorldRayScene {
                 }
             }
         }
-        self.set_emitters(entity, &entry);
+        self.set_emitters(entity, &mut entry);
         self.entries.insert(entity, entry);
     }
 
     /// The emitting sections of mesh `entity` as `entry` traces it: a slot
     /// each (kept from before where the section emitted already), none for
     /// a skinned or deforming mesh or one not traced.
-    fn set_emitters(&mut self, entity: Entity, entry: &Entry) {
+    fn set_emitters(&mut self, entity: Entity, entry: &mut Entry) {
         let owner = entity_bits(entity);
-        let Ok(traced) = &entry.state else {
+        let Ok(traced) = &mut entry.state else {
             self.emitters.remove_owner(owner);
             return;
         };
@@ -887,10 +1087,17 @@ impl WorldRayScene {
             emitting.push(index as u32);
         }
         self.emitters.keep_sections(owner, &emitting);
+        for (index, row) in traced.rows.iter_mut().enumerate() {
+            row.emitter = self
+                .emitters
+                .slot(owner, index as u32)
+                .map_or(0, |emitter| emitter + 1);
+        }
     }
 
     /// Drop what `entity` traced.
     fn forget(&mut self, entity: Entity, old: Entry) {
+        self.emitters.remove_owner(entity_bits(entity));
         for ancestor in &old.chain {
             if let Some(meshes) = self.below.get_mut(ancestor) {
                 meshes.remove(&entity);
@@ -909,7 +1116,7 @@ impl WorldRayScene {
             self.culled -= 1;
         }
         if let Some(slot) = traced.slot {
-            self.leave_slot(slot);
+            self.leave_slot(slot, traced.first_row, traced.rows.len(), traced.space);
         }
         if let Some(blas) = self.blases.get_mut(&traced.key) {
             blas.users -= 1;
@@ -920,39 +1127,46 @@ impl WorldRayScene {
         }
     }
 
-    /// Take TLAS slot `slot`'s instance out (the last slot's moves in).
-    fn leave_slot(&mut self, slot: usize) {
+    /// Take TLAS slot `slot`'s instance out (the last slot's moves in): its
+    /// `rows` rows of the table from `first_row`, in space `space`.
+    fn leave_slot(&mut self, slot: usize, first_row: u32, rows: usize, space: u32) {
+        self.detach_canopy();
+        self.table.remove(slot, first_row, rows, space);
         self.slots.swap_remove(slot);
         self.instances.swap_remove(slot);
         self.masks.swap_remove(slot);
         if let Some(&moved) = self.slots.get(slot) {
             if let Some(Ok(other)) = self.entries.get_mut(&moved).map(|e| &mut e.state) {
                 other.slot = Some(slot);
+                self.table
+                    .renumber(slot, other.first_row, other.rows.len());
             }
+            self.moved_slots.push(slot);
         }
-        self.rows_dirty = true;
+        self.table_dirty = true;
     }
 
     /// Test the traced instance `entity` against the culling criterion at
     /// this frame's eye: it leaves the TLAS when culled (a skinned one's own
     /// BLAS is dropped), and waits for its BLAS to join again when not.
     fn cull(&mut self, entity: Entity) {
-        let eye = self.eye;
-        let settings = self.settings;
+        let Some(Ok(traced)) = self.entries.get(&entity).map(|e| &e.state) else {
+            return;
+        };
+        let culled = self.culls(traced);
         let Some(Ok(traced)) = self.entries.get_mut(&entity).map(|e| &mut e.state) else {
             return;
         };
-        let slack = if traced.culled { 1.0 } else { CULLING_SLACK };
-        let culled = !settings.traces(traced.center.distance(eye), traced.radius, slack);
         if culled == traced.culled {
             return;
         }
         traced.culled = culled;
         let (slot, skinned, key) = (traced.slot.take(), traced.skinned, traced.key.clone());
+        let (first_row, rows, space) = (traced.first_row, traced.rows.len(), traced.space);
         if culled {
             self.culled += 1;
             if let Some(slot) = slot {
-                self.leave_slot(slot);
+                self.leave_slot(slot, first_row, rows, space);
             }
             self.awaiting_blas.remove(&entity);
             self.skinned.remove(&entity);
@@ -1062,7 +1276,7 @@ impl WorldRayScene {
         if sections.is_empty() {
             return Err(Skip::Unloaded);
         }
-        let opaque = surface.flags & RAY_INSTANCE_MASKED == 0;
+        let opaque = surface.flags & RAY_INSTANCE_MASKED == 0 && surface.sheet.is_none();
         let (center, radius) = world_sphere(world_matrix, mesh.bounds_local);
         Ok(Traced {
             key: BlasKey::Skinned {
@@ -1080,7 +1294,7 @@ impl WorldRayScene {
                     base_vertex: skin.mesh_vertex,
                     flags: RAY_INSTANCE_SKINNED | surface.flags,
                     material: row_of(material),
-                    transmission: [0.0; 3],
+                    transmission: surface.sheet.unwrap_or([0.0; 3]),
                     instance: 0,
                     skinned_vertex: skin.cache_vertex,
                     program: surface.program,
@@ -1093,6 +1307,7 @@ impl WorldRayScene {
             movable: true,
             space: 0,
             slot: None,
+            first_row: 0,
             source_hint: (
                 Source::Skinned {
                     first_index: indices.offset,
@@ -1171,7 +1386,7 @@ impl WorldRayScene {
                 base_vertex,
                 flags: flags | surface.flags,
                 material: row_of(material),
-                transmission: [0.0; 3],
+                transmission: surface.sheet.unwrap_or([0.0; 3]),
                 instance: 0,
                 skinned_vertex: 0,
                 program: surface.program,
@@ -1185,7 +1400,7 @@ impl WorldRayScene {
                 (
                     s.first_index,
                     s.index_count,
-                    surface.flags & RAY_INSTANCE_MASKED == 0,
+                    surface.flags & RAY_INSTANCE_MASKED == 0 && surface.sheet.is_none(),
                 )
             })
             .collect();
@@ -1225,7 +1440,11 @@ impl WorldRayScene {
                 row(
                     indices.offset + s.first_index,
                     vertices.offset,
-                    0,
+                    if mesh.foliage_ground {
+                        RAY_INSTANCE_GROUND
+                    } else {
+                        0
+                    },
                     *material,
                     surface,
                 )
@@ -1252,6 +1471,7 @@ impl WorldRayScene {
             movable,
             space: 0,
             slot: None,
+            first_row: 0,
             source_hint,
             center,
             radius,
@@ -1385,8 +1605,10 @@ impl WorldRayScene {
                                 self.entries.get_mut(&entity).map(|e| &mut e.state)
                             {
                                 traced.slot = None;
+                                let (first_row, rows, space) =
+                                    (traced.first_row, traced.rows.len(), traced.space);
+                                self.leave_slot(slot, first_row, rows, space);
                             }
-                            self.leave_slot(slot);
                             self.awaiting_blas.insert(entity);
                         }
                     }
@@ -1502,66 +1724,243 @@ impl WorldRayScene {
                 )
             })
             .collect();
+        if !ready.is_empty() {
+            self.detach_canopy();
+        }
         for entity in ready {
             self.awaiting_blas.remove(&entity);
             let Some(Ok(traced)) = self.entries.get_mut(&entity).map(|e| &mut e.state) else {
                 continue;
             };
             let id = self.blases[&traced.key].id;
-            traced.slot = Some(self.slots.len());
+            let slot = self.slots.len();
+            traced.slot = Some(slot);
+            traced.first_row = self.table.add(&traced.rows, traced.space);
             self.slots.push(entity);
             self.instances.push(TlasInstanceInput {
                 geometry_id: id,
                 transform: tlas_transform(traced.world, self.origin),
-                custom_data: 0,
+                custom_data: traced.first_row,
             });
-            // Its mask: its caster class in its space's group, once the
-            // rows are laid out (`write_rows`).
-            self.masks.push(0);
-            self.rows_dirty = true;
+            self.masks.push(helio_mesh_api::ray_instance_mask(
+                self.space_groups[traced.space as usize % RAY_SPACE_SLOTS] & RAY_SPACE_GROUP,
+                traced.movable,
+            ));
+            self.moved_slots.push(slot);
+            self.table_dirty = true;
         }
     }
 
-    /// Lay the traced meshes' rows out in TLAS order (each instance's custom
-    /// data its first row, each row its instance), give the spaces their
-    /// mask groups and each instance its mask, and upload them.
-    fn write_rows(&mut self) {
-        self.rows_dirty = false;
-        self.all_moved = true;
-        self.rows.clear();
-        let traced_spaces: Vec<u32> = self
-            .slots
-            .iter()
-            .filter_map(|entity| match self.entries.get(entity).map(|e| &e.state) {
-                Some(Ok(traced)) => Some(traced.space),
-                _ => None,
-            })
-            .collect();
-        let groups = helio_mesh_api::ray_space_groups(traced_spaces);
-        for (slot, entity) in self.slots.iter().enumerate() {
-            let Some(Ok(traced)) = self.entries.get(entity).map(|e| &e.state) else {
-                continue;
-            };
-            self.instances[slot].custom_data = self.rows.len() as u32;
-            self.masks[slot] = helio_mesh_api::ray_instance_mask(
-                groups[traced.space as usize % RAY_SPACE_SLOTS] & RAY_SPACE_GROUP,
-                traced.movable,
-            );
-            let owner = entity_bits(*entity);
-            let emitters = &self.emitters;
-            self.rows
-                .extend(traced.rows.iter().enumerate().map(|(section, row)| {
-                    RayInstance {
-                        instance: slot as u32,
-                        emitter: emitters
-                            .slot(owner, section as u32)
-                            .map_or(0, |emitter| emitter + 1),
-                        ..*row
-                    }
-                }));
+    /// Takes the volumes off the end of the TLAS's slots (before a mesh joins or leaves them); they come
+    /// back the same frame, in [`Self::sync_canopy`].
+    fn detach_canopy(&mut self) {
+        if self.canopy.detach(
+            &mut self.slots,
+            &mut self.instances,
+            &mut self.masks,
+            &mut self.table,
+            &mut self.moved_slots,
+        ) {
+            self.table_dirty = true;
+            self.canopy_stale = true;
         }
+    }
+
+    /// The shared unit box volumes are instances of: made on first use, its BLAS built once. `false`
+    /// when its BLAS could not be built (volumes are then left out).
+    fn ensure_volume_box(&mut self, encoder: &mut wgpu::CommandEncoder) -> bool {
+        if let Some(volume_box) = &self.canopy_box {
+            return volume_box.built;
+        }
+        let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::BLAS_INPUT | wgpu::BufferUsages::COPY_DST;
+        let buffer = |label: &str, bytes: &[u8]| {
+            let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: bytes.len() as u64,
+                usage,
+                mapped_at_creation: false,
+            });
+            self.queue.write_buffer(&buffer, 0, bytes);
+            buffer
+        };
+        let vertices = buffer("World RT volume box vertices", bytemuck::cast_slice(&BOX_VERTICES));
+        let indices = buffer("World RT volume box indices", bytemuck::cast_slice(&BOX_INDICES));
+        let id = self.next_id;
+        self.next_id += 1;
+        let built = match self.blas.build(
+            id,
+            encoder,
+            vec![BlasSegment {
+                geometry: BlasGeometry {
+                    positions_revision: 0,
+                    topology_revision: 0,
+                    vertices: &vertices,
+                    first_vertex: 0,
+                    vertex_count: BOX_VERTICES.len() as u32,
+                    vertex_stride: helio_mesh_api::RAY_PROXY_VERTEX_BYTES,
+                    indices: Some(&indices),
+                    first_index: 0,
+                    index_count: BOX_INDICES.len() as u32,
+                },
+                opaque: false,
+            }],
+            helio_core::Movability::Static,
+        ) {
+            Ok(_) => true,
+            Err(error) => {
+                tracing::warn!("Meshes: the volumes' box BLAS could not be built ({error}); volumes are not traced");
+                false
+            }
+        };
+        self.canopy_box = Some(VolumeBox { id, vertices, indices, built });
+        built
+    }
+
+    /// Brings the volumes at the end of the TLAS's slots up to date (`crate::canopy_scene`): gathered from
+    /// the world's [`CanopyVolumes`] when the eye moved a twentieth of the culling radius or a source,
+    /// the origin or the density setting changed, put back after a mesh moved them. Reads the few
+    /// owners' components a frame, and the volumes of the cells in range when they are gathered.
+    fn sync_canopy(&mut self, world: &World, encoder: &mut wgpu::CommandEncoder) {
+        let scale = self.settings.volume_density_scale;
+        if scale <= 0.0 {
+            self.detach_canopy();
+            self.canopy_volumes.clear();
+            self.canopy_gathered = None;
+            self.canopy_stale = false;
+            return;
+        }
+        let (mut sources, mut revisions) = (0usize, 0u64);
+        for (_, owner) in world.query::<&CanopyVolumes>() {
+            sources += 1;
+            revisions = revisions.wrapping_mul(31).wrapping_add(owner.0.revision());
+        }
+        let now = CanopyGathered { eye: self.eye, origin: self.origin, scale, sources, revisions };
+        let far = (self.settings.culling_radius * CULLING_RETEST).max(1.0);
+        let regather = self.canopy_gathered.is_none_or(|was| {
+            was.eye.distance(now.eye) > far
+                || (was.origin, was.scale, was.sources, was.revisions)
+                    != (now.origin, now.scale, now.sources, now.revisions)
+        });
+        if regather {
+            self.canopy_gathered = Some(now);
+            let (eye, radius) = ([self.eye.x, self.eye.y, self.eye.z], self.settings.culling_radius as f32);
+            let mut volumes = std::mem::take(&mut self.canopy_volumes);
+            volumes.clear();
+            for (_, owner) in world.query::<&CanopyVolumes>() {
+                owner.0.volumes_near(eye, radius, &mut volumes);
+            }
+            if volumes.len() > MAX_VOLUMES {
+                let eye = self.eye;
+                let distance = |v: &CanopyVolume| (DVec3::from_array(v.center) - eye).length_squared();
+                volumes.select_nth_unstable_by(MAX_VOLUMES, |a, b| distance(a).total_cmp(&distance(b)));
+                volumes.truncate(MAX_VOLUMES);
+            }
+            self.canopy_volumes = volumes;
+        }
+        if !regather && !self.canopy_stale {
+            return;
+        }
+        let wanted = TailKey { volumes: std::mem::take(&mut self.canopy_volumes), origin: self.origin, scale };
+        if self.canopy.is(&wanted) {
+            self.canopy_volumes = wanted.volumes;
+            self.canopy_stale = false;
+            return;
+        }
+        self.detach_canopy();
+        self.canopy_stale = false;
+        if wanted.volumes.is_empty() || !self.ensure_volume_box(encoder) {
+            self.canopy_volumes = wanted.volumes;
+            return;
+        }
+        let geometry = self.canopy_box.as_ref().expect("made above").id;
+        self.canopy_volumes = wanted.volumes.clone();
+        self.canopy.attach(
+            wanted,
+            geometry,
+            VOLUME_MASK,
+            &mut self.slots,
+            &mut self.instances,
+            &mut self.masks,
+            &mut self.table,
+            &mut self.moved_slots,
+        );
+        self.table_dirty = true;
+    }
+
+    /// Keeps the canopy cover grid (`crate::canopy_cover`) up to date: rebuilt from the sources' volumes
+    /// within `canopy_cover_radius` when the eye moved a sixteenth of it or a source changed, uploaded when
+    /// rebuilt or when the frame's origin or the sky occlusion scale (`canopy_sky_occlusion`) changed.
+    /// Nothing is built with the radius 0.
+    fn sync_cover(&mut self, world: &World) {
+        let radius = self.settings.canopy_cover_radius;
+        if radius <= 0.0 {
+            self.cover = None;
+            self.cover_built = None;
+            return;
+        }
+        let (mut sources, mut revisions) = (0usize, 0u64);
+        for (_, owner) in world.query::<&CanopyVolumes>() {
+            sources += 1;
+            revisions = revisions.wrapping_mul(31).wrapping_add(owner.0.revision());
+        }
+        let stale = self.cover_built.is_none_or(|(eye, rev, count, r)| {
+            eye.distance(self.eye) > f64::from(radius) / 16.0 || (rev, count, r) != (revisions, sources, radius)
+        });
+        if stale {
+            let mut volumes = Vec::new();
+            let eye = [self.eye.x, self.eye.y, self.eye.z];
+            for (_, owner) in world.query::<&CanopyVolumes>() {
+                owner.0.fine_volumes_near(eye, radius * std::f32::consts::SQRT_2, &mut volumes);
+            }
+            let grid = crate::canopy_cover::CoverGrid::build(self.eye, radius, &volumes);
+            self.cover = (!grid.is_empty()).then_some(grid);
+            self.cover_built = Some((self.eye, revisions, sources, radius));
+            self.cover_uploaded = None;
+        }
+        let Some(grid) = &self.cover else {
+            return;
+        };
+        let sky = self.settings.canopy_sky_occlusion;
+        if self.cover_uploaded == Some((self.origin, sky)) {
+            return;
+        }
+        let words = grid.words(self.origin, sky);
+        let bytes: &[u8] = bytemuck::cast_slice(&words);
+        if self.cover_buffer.as_ref().is_none_or(|b| b.size() < bytes.len() as u64) {
+            self.cover_buffer = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("World RT canopy cover"),
+                size: bytes.len() as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }
+        self.queue.write_buffer(self.cover_buffer.as_ref().expect("made above"), 0, bytes);
+        self.cover_uploaded = Some((self.origin, sky));
+    }
+
+    /// Whether glass stops the sun like a solid (`TransparencySettings::opaque_shadows`).
+    pub fn set_opaque_glass_shadows(&mut self, opaque: bool) {
+        if opaque != self.opaque_glass_shadows {
+            self.opaque_glass_shadows = opaque;
+            self.table_dirty = true;
+        }
+    }
+
+    /// Upload what instances joining and leaving changed: the spaces' mask
+    /// groups (and every mask when they move), their rows, and the sun's rows.
+    fn upload_table(&mut self) {
+        self.table_dirty = false;
+        let groups = helio_mesh_api::ray_space_groups(self.table.spaces());
         if groups != self.space_groups || self.space_groups_buffer.is_none() {
             self.space_groups = groups;
+            for (slot, entity) in self.slots.iter().enumerate() {
+                if let Some(Ok(traced)) = self.entries.get(entity).map(|e| &e.state) {
+                    self.masks[slot] = helio_mesh_api::ray_instance_mask(
+                        groups[traced.space as usize % RAY_SPACE_SLOTS] & RAY_SPACE_GROUP,
+                        traced.movable,
+                    );
+                }
+            }
             let buffer = self.space_groups_buffer.get_or_insert_with(|| {
                 self.device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("World RT space groups"),
@@ -1573,7 +1972,10 @@ impl WorldRayScene {
             self.queue
                 .write_buffer(buffer, 0, bytemuck::cast_slice(&self.space_groups));
         }
-        let size = (self.rows.len().max(1) * std::mem::size_of::<RayInstance>()) as u64;
+        let (mut changed_rows, mut changed_tints) = self.table.take_changed();
+        let rows = self.table.rows();
+        let bytes = std::mem::size_of::<RayInstance>();
+        let size = (rows.len().max(1) * bytes) as u64;
         if self
             .instances_buffer
             .as_ref()
@@ -1585,19 +1987,57 @@ impl WorldRayScene {
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }));
+            changed_rows = vec![0..rows.len()];
         }
-        if !self.rows.is_empty() {
+        let buffer = self.instances_buffer.as_ref().expect("made above");
+        for run in changed_rows.into_iter().filter(|run| !run.is_empty()) {
             self.queue.write_buffer(
-                self.instances_buffer.as_ref().expect("made above"),
-                0,
-                bytemuck::cast_slice(&self.rows),
+                buffer,
+                (run.start * bytes) as u64,
+                bytemuck::cast_slice(&rows[run]),
+            );
+        }
+
+        // Published only while some instance is glass; its BLAS opacity
+        // matches the rows (`RAY_TRANSMISSION_OPACITY_MATCHES`).
+        if self.opaque_glass_shadows || !self.table.any_glass() {
+            self.sun_rows = false;
+            return;
+        }
+        let tints = self.table.tints();
+        let size = ((tints.len() + 1) * 16).max(32) as u64;
+        if self
+            .transmission_buffer
+            .as_ref()
+            .is_none_or(|buffer| buffer.size() < size)
+        {
+            self.transmission_buffer = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("World RT sheet transmission"),
+                size: size.next_power_of_two(),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+            self.sun_rows = false;
+        }
+        if !self.sun_rows {
+            changed_tints = vec![0..tints.len()];
+            self.sun_rows = true;
+        }
+        let buffer = self.transmission_buffer.as_ref().expect("made above");
+        let header = [1u32, tints.len() as u32, 0, 0];
+        self.queue.write_buffer(buffer, 0, bytemuck::cast_slice(&header));
+        for run in changed_tints {
+            self.queue.write_buffer(
+                buffer,
+                16 + run.start as u64 * 16,
+                bytemuck::cast_slice(&tints[run]),
             );
         }
     }
 
     /// Upload the transforms of the TLAS instances that moved
-    /// (`RAY_INSTANCE_TRANSFORMS`): every one after the rows were laid out
-    /// again or the origin moved, else the moved slots' runs.
+    /// (`RAY_INSTANCE_TRANSFORMS`): every one after the origin moved or the
+    /// buffer grew, else the changed slots' runs.
     fn write_transforms(&mut self) {
         let bytes = std::mem::size_of::<RayTransform>();
         let size = (self.instances.len().max(1) * bytes) as u64;
@@ -1632,23 +2072,14 @@ impl WorldRayScene {
             return;
         }
         let mut moved = std::mem::take(&mut self.moved_slots);
-        moved.retain(|&slot| slot < self.instances.len());
-        moved.sort_unstable();
-        moved.dedup();
-        let mut at = 0;
-        while at < moved.len() {
-            let first = moved[at];
-            let mut last = first;
-            while at + 1 < moved.len() && moved[at + 1] == last + 1 {
-                at += 1;
-                last = moved[at];
-            }
-            at += 1;
-            let run = rows(first..last + 1);
-            self.queue
-                .write_buffer(buffer, (first * bytes) as u64, bytemuck::cast_slice(&run));
+        for run in runs(&mut moved, self.instances.len()) {
+            let first = run.start;
+            self.queue.write_buffer(
+                buffer,
+                (first * bytes) as u64,
+                bytemuck::cast_slice(&rows(run)),
+            );
         }
-        moved.clear();
         self.moved_slots = moved;
     }
 
@@ -1734,7 +2165,7 @@ impl WorldRayScene {
             let masked = row.flags & helio_mats::FLAG_ALPHA_TEST != 0;
             let two_sided = row.flags & helio_mats::FLAG_DOUBLE_SIDED != 0;
             let emits = row.flags & helio_mats::FLAG_EMITS != 0;
-            let program = key.map_or(RayProgram::TABLE, |key| RayProgram {
+            let program = key.map_or(MaterialProgram::TABLE, |key| MaterialProgram {
                 template: key.material_class,
                 graph_hash: key.graph_hash,
             });
@@ -1743,8 +2174,19 @@ impl WorldRayScene {
                 Some(index) => index as u32,
                 None => Arc::make_mut(programs).index(program),
             };
+            // Glass is a sheet even where it is also cut out (a broken pane):
+            // as a cut-out it would block the sun and probe rays like a solid.
+            let glass = helio_mats::MaterialRow::from(row).glass();
+            let sheet = glass.map(|glass| {
+                let base = row.base_color;
+                glass.shadow_transmittance([base[0], base[1], base[2]])
+            });
+            let masked = masked && sheet.is_none();
             Surface {
-                blended: !masked && row.flags & helio_mats::FLAG_ALPHA_BLEND != 0,
+                blended: sheet.is_none() && !masked && row.flags & helio_mats::FLAG_ALPHA_BLEND != 0,
+                alpha: (masked && row.tex_base_color != helio_mats::GpuMaterial::NO_TEXTURE)
+                    .then_some(row.tex_base_color),
+                sheet,
                 flags: if masked { RAY_INSTANCE_MASKED } else { 0 }
                     | if two_sided { RAY_INSTANCE_TWO_SIDED } else { 0 }
                     | if emits { RAY_INSTANCE_EMITS } else { 0 },
@@ -1752,7 +2194,23 @@ impl WorldRayScene {
             }
         });
         self.surfaces.insert(entity, surface);
+        self.alpha_stale = true;
         surface
+    }
+
+    /// Asks the texture residency for the finest level of every texture the
+    /// rays alpha-test. Rays are no view, so no feedback names these: a leaf
+    /// texture no raster had sampled for a while was dropped to the coarse
+    /// tier, its thin leaves fell below the cutoff and their shadows vanished
+    /// until the camera came near again. The budget still limits the level.
+    /// Call it each frame with the scene unlocked: it may start uploads.
+    pub fn stream(&mut self, mirror: &GpuMirrorHandle) {
+        if std::mem::take(&mut self.alpha_stale) {
+            self.alpha_demand = alpha_demand(self.surfaces.values().flatten().filter_map(|s| s.alpha));
+        }
+        if !self.alpha_demand.is_empty() {
+            helio_component::texture_demand::submit(mirror, &self.alpha_demand);
+        }
     }
 
     fn stats(&self) -> Stats {
@@ -1788,8 +2246,8 @@ impl WorldRayScene {
             emitting_sections,
             emitting_triangles,
             meshes: self.entries.len(),
-            traced: self.slots.len(),
-            rows: self.rows.len(),
+            traced: self.slots.len() - self.canopy.len(),
+            rows: self.table.live(),
             blases: self.blases.len(),
             // Skinned BLASes of culled instances stay queued.
             queued: self
@@ -1810,6 +2268,11 @@ impl WorldRayScene {
 
     /// One line when what the scene traces settles on something new.
     fn log_stats(&mut self) {
+        // Builds still queued: nothing has settled to report.
+        if !self.stats_stale || !self.build_queue.is_empty() {
+            return;
+        }
+        self.stats_stale = false;
         let stats = self.stats();
         if stats.queued > 0 || self.logged.as_ref() == Some(&stats) {
             return;
@@ -1915,5 +2378,177 @@ mod tests {
         assert_eq!(chain_of(&world, owner), vec![owner, mid, root]);
         world.insert(root, Parent(owner));
         assert_eq!(chain_of(&world, owner), vec![owner, mid, root]);
+    }
+}
+
+#[cfg(test)]
+mod alpha_demand_tests {
+    use pulsar_scenedb::gpu::texture_entry::pack_handle;
+
+    /// Each alpha-tested texture is asked for once, at its finest level, by
+    /// its id whatever generation the handle has.
+    #[test]
+    fn each_cut_out_texture_is_asked_for_once_at_full_detail() {
+        let handles = [pack_handle(7, 1), pack_handle(3, 0), pack_handle(7, 2)];
+        let asked = super::alpha_demand(handles.into_iter());
+        let ids: Vec<(u32, u8)> = asked.iter().map(|e| (e.id, e.needed_mip)).collect();
+        assert_eq!(ids, [(3, 0), (7, 0)]);
+    }
+}
+
+#[cfg(test)]
+mod culling_tests {
+    use super::*;
+    use wgpu::util::DeviceExt;
+
+    /// Meshes join and leave as the eye travels, over more of them than a frame
+    /// of the re-test looks at: every slot's custom data still names rows that
+    /// name the slot, and what is traced is what the criterion keeps. Skipped on
+    /// a device without ray queries.
+    #[test]
+    fn rows_follow_their_instances_as_the_eye_travels() {
+        let device = pollster::block_on(async {
+            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+                backends: wgpu::Backends::VULKAN,
+                ..helio_core::wgpu_instance_descriptor()
+            });
+            let adapter = instance.request_adapter(&Default::default()).await.ok()?;
+            adapter
+                .request_device(&wgpu::DeviceDescriptor {
+                    required_features: wgpu::Features::EXPERIMENTAL_RAY_QUERY,
+                    required_limits: adapter.limits(),
+                    experimental_features: unsafe { wgpu::ExperimentalFeatures::enabled() },
+                    ..Default::default()
+                })
+                .await
+                .ok()
+        });
+        let Some((device, queue)) = device else {
+            eprintln!("skipping: no ray-query device");
+            return;
+        };
+        let (device, queue) = (Arc::new(device), Arc::new(queue));
+        let mut rays = WorldRayScene::new(device.clone(), queue.clone()).unwrap();
+        let vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None,
+            contents: bytemuck::cast_slice(&[0f32, 0., 0., 1., 0., 0., 0., 1., 0.]),
+            usage: wgpu::BufferUsages::BLAS_INPUT,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        for id in 0..48u64 {
+            rays.blas
+                .build(
+                    id,
+                    &mut encoder,
+                    vec![BlasSegment {
+                        geometry: BlasGeometry {
+                            positions_revision: 0,
+                            topology_revision: 0,
+                            vertices: &vertices,
+                            first_vertex: 0,
+                            vertex_count: 3,
+                            vertex_stride: 12,
+                            indices: None,
+                            first_index: 0,
+                            index_count: 0,
+                        },
+                        opaque: true,
+                    }],
+                    helio_core::Movability::Static,
+                )
+                .unwrap();
+        }
+        queue.submit([encoder.finish()]);
+        let key = |id: u64| BlasKey::Mesh {
+            geometry: u128::from(id),
+            sections: vec![(0, 3, true)],
+        };
+        for id in 0..48u64 {
+            rays.blases.insert(
+                key(id),
+                Blas {
+                    id,
+                    users: 1,
+                    state: BlasState::Built,
+                    source: Source::Skinned { first_index: 0 },
+                    triangles: 1,
+                    revision: 0,
+                    waited: 0,
+                    refit_due: false,
+                },
+            );
+        }
+        let mut world = World::new();
+        let mut seed = 7u64;
+        let mut random = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 33) as f64 / (1u64 << 31) as f64
+        };
+        for i in 0..40_000u64 {
+            let entity = world.spawn();
+            let center = DVec3::new(random() * 600.0 - 300.0, 0.0, random() * 600.0 - 300.0);
+            let radius = if i % 4 == 0 { 8.0 } else { 0.6 };
+            rays.entries.insert(
+                entity,
+                Entry {
+                    chain: vec![entity],
+                    state: Ok(Traced {
+                        key: key(i % 48),
+                        // Told apart by their first index.
+                        rows: vec![
+                            RayInstance {
+                                first_index: i as u32,
+                                ..bytemuck::Zeroable::zeroed()
+                            };
+                            1 + (i % 3) as usize
+                        ],
+                        materials: Vec::new(),
+                        world: DMat4::from_translation(center),
+                        movable: false,
+                        space: 0,
+                        slot: None,
+                        first_row: 0,
+                        source_hint: (Source::Skinned { first_index: 0 }, 1),
+                        center,
+                        radius,
+                        bounds_local: [0.0; 4],
+                        culled: false,
+                        skinned: false,
+                    }),
+                },
+            );
+            rays.awaiting_blas.insert(entity);
+        }
+        rays.settings.culling_radius = 300.0;
+        rays.settings.culling_angle = 1f32.to_radians() as _;
+        rays.eye = DVec3::new(0.0, 2.0, 0.0);
+        rays.tested_at = Some(rays.eye);
+        rays.admit_built();
+        rays.upload_table();
+        // There and back, so meshes leave and join again.
+        for x in [60.0, 150.0, 40.0, -90.0, 0.0] {
+            rays.eye.x = x;
+            for _ in 0..40_000 / CULLING_SWEEP + 1 {
+                rays.retest();
+            }
+            rays.admit_built();
+            rays.upload_table();
+            assert_eq!(rays.slots.len(), rays.instances.len());
+            assert_eq!(rays.slots.len(), rays.masks.len());
+            let mut rows = 0;
+            for (slot, entity) in rays.slots.iter().enumerate() {
+                let Some(Ok(traced)) = rays.entries.get(entity).map(|e| &e.state) else {
+                    panic!("slot {slot} traces no mesh");
+                };
+                assert_eq!(traced.slot, Some(slot));
+                let first = rays.instances[slot].custom_data as usize;
+                rows += traced.rows.len();
+                for (row, own) in rays.table.rows()[first..].iter().zip(&traced.rows) {
+                    assert_eq!((row.instance, row.first_index), (slot as u32, own.first_index));
+                }
+            }
+            assert_eq!(rows, rays.table.live());
+            assert_eq!(rays.slots.len() + rays.culled, 40_000);
+        }
     }
 }

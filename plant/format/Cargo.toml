@@ -1,0 +1,13 @@
+[package]
+name = "helio-clade-format"
+version = "0.1.0"
+edition = "2021"
+description = "Clade file formats: the instanced plant source (the cook's input) and the cooked Clade (its geometry levels). No dependencies, no statics"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+
+[dev-dependencies]
+# The WGSL twin of the thinning rules, checked on a software adapter (tests/thinning_gpu.rs).
+wgpu = { workspace = true }
+pollster = "0.4"

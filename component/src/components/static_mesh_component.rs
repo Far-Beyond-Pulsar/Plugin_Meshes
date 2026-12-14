@@ -252,6 +252,9 @@ pub struct LoadedMesh {
     pub bounds_local: [f32; 4],
     /// The content id the file was read as (0 when it has none).
     pub content_id: u128,
+    /// The virtual-geometry fallback cut as the file was loaded, with its
+    /// error bound: what an instance that draws virtual geometry is bound to.
+    pub fallback: Option<(Arc<MeshGeometry>, f32)>,
 }
 
 /// A view's lease on a streamed mesh's geometry in SceneDB's shared GPU
@@ -288,7 +291,11 @@ impl LoadedMesh {
             .iter()
             .map(|slot| slot.name.len())
             .sum::<usize>();
+        let fallback = self.fallback.as_ref().map_or(0, |(geometry, _)| {
+            std::mem::size_of_val(&*geometry.vertices) + std::mem::size_of_val(&*geometry.indices)
+        });
         geometry
+            .saturating_add(fallback)
             .saturating_add(sections)
             .saturating_add(std::mem::size_of::<crate::mesh_cache::MeshLocalBounds>())
             .saturating_add(material_metadata)
@@ -481,9 +488,16 @@ fn load_mesh_asset_data(source: &str) -> Result<LoadedMesh, String> {
         sections,
         material_slots,
         bounds,
-        ..
+        settings,
     } = upload;
+    let fallback = crate::virtual_geometry_host::load_fallback(
+        path,
+        content_id,
+        &sections,
+        settings.vg_fallback_error,
+    );
     Ok(LoadedMesh {
+        fallback,
         vertices: geometry.vertices.into(),
         indices: geometry.indices.into(),
         sections,
@@ -507,6 +521,18 @@ fn bind_mesh_asset(component: &mut StaticMeshComponent, view: &AssetView) {
         clear_mesh_geometry(component);
         return;
     };
+    bind_loaded_mesh(component, mesh, view.id, view.version);
+}
+
+/// Takes in the loaded `mesh` of the asset `id` (its `version` of it): what binding the
+/// asset to a component in a world does, and what a component outside one is given
+/// ([`StaticMeshComponent::for_loaded_mesh`]).
+fn bind_loaded_mesh(
+    component: &mut StaticMeshComponent,
+    mesh: Arc<LoadedMesh>,
+    id: AssetId,
+    version: u64,
+) {
     component.bounds_local = mesh.bounds_local;
     // The asset's geometry replaces whatever the instance showed (its
     // fallback included); the virtual-geometry host cuts a new one.
@@ -523,8 +549,18 @@ fn bind_mesh_asset(component: &mut StaticMeshComponent, view: &AssetView) {
         mesh.content_id
     } else {
         // No content id from the file: this load of this asset.
-        (view.id.0 ^ u128::from(view.version).rotate_left(64)).max(1)
+        (id.0 ^ u128::from(version).rotate_left(64)).max(1)
     });
+    // An instance that draws virtual geometry shows the fallback from the
+    // start, so its full geometry is never uploaded. The virtual-geometry host
+    // shows the full one again where a renderer cannot draw clusters.
+    if let Some((fallback, _)) = &mesh.fallback {
+        if crate::virtual_geometry_host::wanted_content(component) == Some(mesh.content_id) {
+            let key = MeshGeometryKey(mesh.content_id);
+            let full = Arc::clone(&mesh);
+            component.show_fallback(fallback, |_| FullGeometry::Asset { key, mesh: full });
+        }
+    }
 }
 
 /// The "no mesh" geometry: what a component without a loadable mesh shows.
@@ -621,6 +657,7 @@ impl LegacyMaterialOverrideData {
             emissive: self.emissive_color,
             emissive_intensity: self.emissive_intensity,
             alpha: self.alpha,
+            ..Default::default()
         }
     }
 }
@@ -1258,6 +1295,26 @@ pub struct StaticMeshComponent {
     #[serde(default)]
     pub virtual_geometry: bool,
 
+    /// Draw this mesh as an impostor where it is small on screen: a baked
+    /// atlas of it from a set of views, marched per pixel. An asset-level
+    /// default like [`Self::virtual_geometry`]. The atlas is baked once, in
+    /// the background, and kept in the project's cache
+    /// (`crate::impostor_host`); until it is resident the mesh draws its
+    /// geometry. Rigid, opaque meshes only.
+    #[property]
+    #[serde(default)]
+    pub impostor: bool,
+
+    /// Foliage grows on this mesh: the level's foliage placement asks it
+    /// where the ground is (a ray down through each blade's spot, answered
+    /// against the meshes marked so and no others), so grass lands on a
+    /// terrain mesh and never on the crowns or rocks over it. Needs a device
+    /// with ray queries; off by default, so levels saved before it load
+    /// unchanged.
+    #[property]
+    #[serde(default)]
+    pub foliage_ground: bool,
+
     /// The mesh asset `mesh_asset` names, as the world resolves it
     /// (SceneDB#84): set from `mesh_asset` when a value is decoded or
     /// `mesh_asset` is written, never authored or saved. The world loads it
@@ -1363,6 +1420,20 @@ impl StaticMeshComponent {
             .map_or(&self.mesh_sections, FullGeometry::sections)
     }
 
+    /// [`Self::source_vertices`], shared rather than copied.
+    pub fn source_shared_vertices(&self) -> Arc<[PackedVertex]> {
+        self.full_geometry
+            .as_ref()
+            .map_or_else(|| Arc::clone(&self.vertices), FullGeometry::shared_vertices)
+    }
+
+    /// [`Self::source_indices`], shared rather than copied.
+    pub fn source_shared_indices(&self) -> Arc<[u32]> {
+        self.full_geometry
+            .as_ref()
+            .map_or_else(|| Arc::clone(&self.indices), FullGeometry::shared_indices)
+    }
+
     /// Show `fallback` in place of the full geometry, keeping the full one in
     /// [`Self::full_geometry`] (`full` gives it the first time).
     pub fn show_fallback(&mut self, fallback: &MeshGeometry, full: impl FnOnce(&mut Self) -> FullGeometry) {
@@ -1464,6 +1535,42 @@ impl StaticMeshComponent {
         seed_from_asset_settings(&mut component);
         component
     }
+
+    /// A component no object places, for the asset at the project-relative `path` with
+    /// `materials` (the JSON of its `material_slots`; empty: the mesh's own): what a world holds
+    /// for an owner that draws the mesh without an object (stored foliage), so the mesh and its
+    /// materials are bound and resident in the shared pools while it is drawn by that owner.
+    /// Neither an impostor nor virtual geometry: it is never drawn itself.
+    pub fn unplaced(path: &str, materials: &str) -> Self {
+        let mut component = Self {
+            mesh_asset: MeshAssetPath::new(path),
+            impostor: false,
+            virtual_geometry: false,
+            ..Default::default()
+        };
+        if !matches!(materials.trim(), "" | "null") {
+            match serde_json::from_str(materials) {
+                Ok(slots) => component.material_slots = slots,
+                Err(error) => {
+                    tracing::warn!("the material slots of '{path}' do not parse: {error}");
+                }
+            }
+        }
+        component.mesh = mesh_asset_id(&component.mesh_asset);
+        component
+    }
+
+    /// A component outside any world showing the loaded `mesh` of the asset at `path` with
+    /// `materials` ([`Self::unplaced`]) and an impostor asked for: what an owner with no mesh
+    /// object is keyed and baked from. Bound as a world binds the asset, so it has the key an
+    /// object of that mesh and materials has. Never drawn.
+    pub fn for_loaded_mesh(path: &str, materials: &str, mesh: Arc<LoadedMesh>) -> Self {
+        let mut component = Self::unplaced(path, materials);
+        component.impostor = true;
+        let id = component.mesh;
+        bind_loaded_mesh(&mut component, mesh, id, 0);
+        component
+    }
 }
 
 /// The asset-level defaults of the mesh `mesh_asset` names (a header and
@@ -1484,7 +1591,9 @@ pub fn mesh_asset_settings(mesh_asset: &MeshAssetPath) -> crate::mesh_cache::Mes
 /// Done when the component is placed for a mesh or pointed at another one,
 /// never when a saved component loads (its own values win).
 fn seed_from_asset_settings(component: &mut StaticMeshComponent) {
-    component.virtual_geometry = mesh_asset_settings(&component.mesh_asset).virtual_geometry;
+    let settings = mesh_asset_settings(&component.mesh_asset);
+    component.virtual_geometry = settings.virtual_geometry;
+    component.impostor = settings.impostor;
 }
 
 /// `StaticMeshComponent`'s JSON boundary decoder (Pulsar-Native#561 Phase

@@ -51,8 +51,11 @@ struct CullParams {
     tiles_x: u32,
     tiles_y: u32,
     tile_base: u32,
-    pad0: u32,
-    pad1: u32,
+    // `ImpostorSwitch::pixels` of the view; 0 where no impostor drawer
+    // follows.
+    impostor_switch: f32,
+    // How far tau is raised so the cut fits the visible-cluster bins (>= 1).
+    budget_scale: f32,
     pad2: u32,
 }
 
@@ -96,6 +99,12 @@ struct PhaseParams {
 @group(0) @binding(21) var<storage, read> hist_ro: array<u32>;
 // GpuMaterial rows (24 words each); read only when VGC_FLAG_MASKED is set.
 @group(0) @binding(22) var<storage, read> vgc_materials: array<u32>;
+// `vg_composed_objects`: the object rows of composed instances
+// (`VG_INST_COMPOSED`), read only through `vgc_object`.
+@group(0) @binding(23) var<storage, read> vg_composed_objects: array<StaticObjectRow>;
+// `vg_composed_parts`: the part rows and this frame's thinning of composed
+// instances (`helio_vg_format::composed`), read only for them.
+@group(0) @binding(24) var<storage, read> vg_composed_parts: VgComposedTable;
 
 @group(1) @binding(0) var<uniform> rp: PhaseParams;
 
@@ -301,6 +310,8 @@ struct InstCtx {
     tau: f32,
     flags: u32,
     asset: u32,
+    // Where a composed instance's part rows and ranks start (unused otherwise).
+    cref: VgComposedRef,
 }
 
 // Axis lengths of the model matrix may differ by this fraction and still count
@@ -331,7 +342,8 @@ fn cone_cull_allowed(m: mat4x4<f32>) -> bool {
 
 fn load_inst(id: u32) -> InstCtx {
     let inst = vg_instances[id];
-    let t = objects[inst.object_row].transform;
+    let row = vgc_object(inst, 0u);
+    let t = row.transform;
     let m = mat4x4<f32>(
         vec4<f32>(t[0][0], t[0][1], t[0][2], t[0][3]),
         vec4<f32>(t[1][0], t[1][1], t[1][2], t[1][3]),
@@ -347,8 +359,33 @@ fn load_inst(id: u32) -> InstCtx {
         c.flags = c.flags & ~VG_INST_CONE_CULL;
     }
     c.asset = inst.asset_slot;
-    c.tau = select(params.tau_px, ROOT_ONLY_TAU, (inst.flags & VG_INST_FORCE_ROOT_ONLY) != 0u);
+    c.cref = VgComposedRef(row.first_index, row.index_count);
+    // A composed plant's levels are chosen under the plant's own pixel error
+    // (the `clade` group's `pixel_error`, measured against the full plant),
+    // not the mesh threshold: leaves at a mesh's error merge into denser
+    // clumps than the plant has.
+    var tau = params.tau_px;
+    let plant_error = vg_composed_parts.header.tuning.pixel_error;
+    if (inst.flags & VG_INST_COMPOSED) != 0u && plant_error > 0.0 {
+        tau = plant_error;
+    }
+    c.tau = select(tau * budget_tau_scale(inst), ROOT_ONLY_TAU, (inst.flags & VG_INST_FORCE_ROOT_ONLY) != 0u);
     return c;
+}
+
+// Radius on screen, in pixels, from which an instance is the last to coarsen
+// when the cut is over its budget.
+const VGC_BUDGET_KEEP_PX: f32 = 128.0;
+
+// This instance's share of `params.budget_scale`: all of it for an instance
+// small on screen, less the larger it is, so distant geometry gives way first.
+// One value per instance, so both sides of a refine decision agree.
+fn budget_tau_scale(inst: VgInstance) -> f32 {
+    if params.budget_scale <= 1.0 { return 1.0; }
+    let b = vgc_object(inst, 0u).bounds;
+    let d = max(distance(vec3<f32>(b[0], b[1], b[2]), cameras[0].position_near.xyz), cameras[0].position_near.w);
+    let r_px = b[3] * cameras[0].proj[1][1] * 0.5 * f32(params.screen_height) / d;
+    return clamp(params.budget_scale * VGC_BUDGET_KEEP_PX / max(r_px, 1.0), 1.0, params.budget_scale);
 }
 
 // ── Hi-Z (mirrors helio-pass-occlusion-cull, parameterised on the matrix) ─
@@ -808,9 +845,9 @@ fn choose_bin(tris: u32, ic: InstCtx, cw: vec3<f32>, rw: f32, key: u32) -> u32 {
 // `GpuMaterial::flags` of section `section` of instance `inst` (0 when out of
 // range), read from the materials' table as words (`//!use material_row`).
 fn section_material_flags(inst: u32, section: u32) -> u32 {
-    let row = vg_instances[inst].object_row + section;
-    if row >= arrayLength(&objects) { return 0u; }
-    let mslot = objects[row].material_slot;
+    let instance = vg_instances[inst];
+    if !vgc_object_exists(instance, section) { return 0u; }
+    let mslot = vgc_object(instance, section).material_slot;
     let w = mslot * MATERIAL_WORDS + MATERIAL_FLAGS_WORD;
     if w >= arrayLength(&vgc_materials) { return 0u; }
     return vgc_materials[w];
@@ -874,13 +911,63 @@ fn emit_commit(lid: u32) {
     }
 }
 
+// ── Clade frame report and forced level (composed instances only) ──────────
+
+// The report is counted with atomics straight into `state`, only while it is requested
+// (`VGC_FLAG_REPORT`): no private counters, no cost otherwise.
+fn report_on() -> bool { return (params.flags & VGC_FLAG_REPORT) != 0u; }
+fn report_add(i: u32, n: u32) { atomicAdd(&state[VGC_ST_REPORT + i], n); }
+
+// The cooked level of a composed cluster's part row (7 for level 7 and up).
+fn composed_level(ic: InstCtx, row: u32) -> u32 {
+    return min((vg_composed_part(ic.cref, row).kind >> VG_COMPOSED_KIND_LEVEL_SHIFT) & 0xffu, 7u);
+}
+
+// An accepted composed cluster: its level, and whether its lead part (the first row of its bundle,
+// whose rules hold for the bundle) is kept or thinned this frame and by how much it is enlarged.
+fn report_composed(ic: InstCtx, row: u32, triangles: u32) {
+    let level = composed_level(ic, row);
+    report_add(VGC_RP_LEVEL_CLUSTERS + level, 1u);
+    report_add(VGC_RP_LEVEL_TRIANGLES + level, triangles);
+    let part = vg_composed_part(ic.cref, row);
+    let vp = cameras[0].view_proj;
+    let h = f32(params.screen_height);
+    if !vg_composed_survives(ic.cref, part, ic.m, vp, h) {
+        report_add(VGC_RP_CLUSTERS_THINNED, 1u);
+        return;
+    }
+    report_add(VGC_RP_CLUSTERS_KEPT, 1u);
+    let f = vg_composed_factors(part, ic.m, vp, h);
+    let grow = max(f.x, f.y);
+    if grow > VGC_RP_ENLARGED_MORE {
+        report_add(VGC_RP_CLUSTERS_ENLARGED_MORE, 1u);
+    } else if grow > VGC_RP_ENLARGED_MIN {
+        report_add(VGC_RP_CLUSTERS_ENLARGED, 1u);
+    }
+}
+
+// The level a view forces on every composed plant (`ComposedHeader::forced_level`: 0 none, else
+// level + 1); 0 for anything else.
+fn forced_level_of(flags: u32) -> u32 {
+    if (flags & VG_INST_COMPOSED) == 0u { return 0u; }
+    return vg_composed_parts.header.forced_level;
+}
+
+// With a level forced, a cluster draws when it is that level, or when it is the coarsest of a chain
+// that ends before it (a piece cooked with fewer levels shows its last one rather than vanishing).
+// The cut's error tests do not apply.
+fn forced_level_draws(ic: InstCtx, row: u32, parent_error: f32, forced: u32) -> bool {
+    let level = composed_level(ic, row);
+    return level == forced || (level < forced && parent_error >= INF_ERR);
+}
+
 // ── Cluster test (cut rule, cone, frustum, occlusion, binning) ─────────────
 
 fn try_cluster(inst: u32, cs: u32, ic: InstCtx) {
     stat_add(VGC_STAT_CLUSTERS_TESTED);
     let c = vg_load_cluster(cs >> VG_PAGE_CLUSTER_SHIFT, cs & VG_PAGE_CLUSTER_MASK);
-    let cw = (ic.m * vec4<f32>(c.sphere.xyz, 1.0)).xyz;
-    let rw = c.sphere.w * ic.scale;
+    var cw = (ic.m * vec4<f32>(c.sphere.xyz, 1.0)).xyz;
+    var rw = c.sphere.w * ic.scale;
     let pw = (ic.m * vec4<f32>(c.parent_sphere.xyz, 1.0)).xyz;
     let prw = c.parent_sphere.w * ic.scale;
     let k = ic.err_scale * ic.scale;
@@ -898,7 +985,14 @@ fn try_cluster(inst: u32, cs: u32, ic: InstCtx) {
         let gref = vg_group_refs[vg_group_ref_base(ic.asset) + c.group_id];
         let child_page = vg_global_page(ic.asset, gref);
         kids_resident = vg_page_resident(child_page);
-        let tau_s = ic.tau * tile_scale(cw, rw);
+        // The valve scale is >= 1 and only raises the threshold, so below the
+        // unscaled hold threshold neither the refine decision nor the prefetch
+        // test can depend on it: the footprint is not computed there.
+        var scale_s = 1.0;
+        if s_px > ic.tau * VGC_TAU_HOLD || s_px * params.prefetch_k > ic.tau {
+            scale_s = tile_scale(cw, rw);
+        }
+        let tau_s = ic.tau * scale_s;
         self_refined = group_refines(inst, c.sphere, c.self_error, s_px, tau_s);
         // Streaming demand: urgent while the children are wanted now, a
         // prefetch while the error is within `prefetch_k` of the threshold
@@ -908,9 +1002,24 @@ fn try_cluster(inst: u32, cs: u32, ic: InstCtx) {
             vg_demand_page(child_page, self_refined);
         }
     }
-    let parent_refined = group_refines(inst, c.parent_sphere, c.parent_error, p_px, ic.tau * tile_scale(pw, prw));
-    let draw = parent_refined && (!self_refined || !kids_resident);
+    var scale_p = 1.0;
+    if p_px > ic.tau * VGC_TAU_HOLD {
+        scale_p = tile_scale(pw, prw);
+    }
+    let parent_refined = group_refines(inst, c.parent_sphere, c.parent_error, p_px, ic.tau * scale_p);
+    var draw = parent_refined && (!self_refined || !kids_resident);
+    let forced = forced_level_of(ic.flags);
+    if forced != 0u {
+        draw = forced_level_draws(ic, vg_cluster_part(c), c.parent_error, forced - 1u);
+    }
     if !draw { return; }
+    if (ic.flags & VG_INST_COMPOSED) != 0u {
+        // A composed cluster holds a bundle of parts at one level, each thinned
+        // and enlarged per vertex by the stages that place them: tested with its
+        // bounds grown by the most an enlarged part reaches, in pixels at its
+        // distance.
+        rw = rw + vg_composed_growth_px(ic.cref, vg_cluster_part(c)) / max(proj_err(1.0, cw, rw), 1.0e-6);
+    }
 
     if (ic.flags & VG_INST_CONE_CULL) != 0u {
         let cone = unpack4x8snorm(c.cone);
@@ -943,7 +1052,13 @@ fn try_cluster(inst: u32, cs: u32, ic: InstCtx) {
     var bin = choose_bin(triangles, ic, cw, rw, job_key(job));
     if (params.flags & VGC_FLAG_MASKED) != 0u {
         let mflags = section_material_flags(inst, c.counts_material >> 16u);
-        if (mflags & MATERIAL_FLAG_ALPHA_TEST) != 0u { bin = masked_bin(bin); }
+        // A two-sided surface is also drawn from behind (the opaque pipelines
+        // cull back faces), so it takes the masked raster, which keeps them
+        // and cuts the material's own empty pixels as the classic one does.
+        if (mflags & (MATERIAL_FLAG_ALPHA_TEST | MATERIAL_FLAG_DOUBLE_SIDED)) != 0u { bin = masked_bin(bin); }
+    }
+    if report_on() && (ic.flags & VG_INST_COMPOSED) != 0u {
+        report_composed(ic, vg_cluster_part(c), triangles);
     }
     emit_cluster(inst, cs, bin, triangles, cw, rw);
 }
@@ -1052,6 +1167,7 @@ fn try_root_shortcut(inst: u32, hdr: VgAssetHeader) -> bool {
     let l2 = hdr.flags;
     if l0 == 0u { return false; }
     let ic = load_inst(inst);
+    if forced_level_of(ic.flags) != 0u { return false; }
     if !root_leaf_ok(ic, l0) || !root_leaf_ok(ic, l1) || !root_leaf_ok(ic, l2) { return false; }
     stat_add(VGC_STAT_ROOT_SHORTCUT);
     do_group(inst, l0 - 1u, ic, true);
@@ -1060,20 +1176,40 @@ fn try_root_shortcut(inst: u32, hdr: VgAssetHeader) -> bool {
     return true;
 }
 
+// Whether a ready impostor draws instance `inst` in this view instead (the
+// impostor cull asks the same function of the same bounds).
+fn impostor_draws(inst: VgInstance) -> bool {
+    if (inst.flags & VG_INST_IMPOSTOR) == 0u {
+        return false;
+    }
+    let b = vgc_object(inst, 0u).bounds;
+    return mesh_impostor_takes(cameras[0], vec3<f32>(b[0], b[1], b[2]), b[3],
+        f32(params.screen_height), params.impostor_switch);
+}
+
 fn job_instance(job: vec2<u32>) {
     if job.x >= params.instance_count { return; }
     let inst = vg_instances[job.x];
     if (inst.flags & VG_INST_ENABLED) == 0u { return; }
     if (params.flags & VGC_FLAG_EXPLICIT_INSTANCES) == 0u &&
-        !helio_camera_sees_space(cameras[0], instance_coordinate_space(objects[inst.object_row].flags)) {
+        !helio_camera_sees_space(cameras[0], instance_coordinate_space(vgc_object(inst, 0u).flags)) {
         return;
     }
     if inst.asset_slot >= arrayLength(&vg_asset_headers) { return; }
     // Not VG-active until the root pages are resident: draw nothing (the
     // derivation keeps such instances on the classic path).
-    if !vg_asset_ready(inst.asset_slot) { return; }
+    let counted = report_on() && vg_inst_composed(inst);
+    if !vg_asset_ready(inst.asset_slot) {
+        if counted { report_add(VGC_RP_INSTANCES_NOT_READY, 1u); }
+        return;
+    }
+    if impostor_draws(inst) {
+        if counted { report_add(VGC_RP_INSTANCES_IMPOSTOR, 1u); }
+        return;
+    }
     let hdr = vg_asset_headers[inst.asset_slot];
     if hdr.node_count == 0u { return; }
+    if counted { report_add(VGC_RP_INSTANCES_WALKED, 1u); }
     if try_root_shortcut(job.x, hdr) { return; }
     let root = vg_node_base(inst.asset_slot) + hdr.root_node;
     let children = vg_nodes[root].children;
@@ -1098,7 +1234,11 @@ fn job_asset_item(job: vec2<u32>) {
     // smallest threshold a group below may be held at (hysteresis).
     let mpe = vg_nodes[parent].max_parent_error[slot];
     let mpe_px = proj_err(mpe * ic.err_scale * ic.scale, cw, rw);
-    if mpe_px <= ic.tau * VGC_TAU_HOLD * tile_scale_min(cw, rw) {
+    // `tile_scale_min` is >= 1: at the unscaled threshold the node is pruned
+    // whatever the valve says, so the footprint is only read above it.
+    let hold_px = ic.tau * VGC_TAU_HOLD;
+    let forced = forced_level_of(ic.flags) != 0u;
+    if !forced && (mpe_px <= hold_px || mpe_px <= hold_px * tile_scale_min(cw, rw)) {
         stat_add(VGC_STAT_CULLED_SSE);
         return;
     }
@@ -1111,7 +1251,7 @@ fn job_asset_item(job: vec2<u32>) {
     if pol == POLICY_DROP { stat_add(VGC_STAT_CULLED_OCCLUSION); return; }
     history_mark(job_key(job));
     if (child & VG_NODE_LEAF_BIT) != 0u {
-        do_group(job.x, child & ~VG_NODE_LEAF_BIT, ic, mpe_px > ic.tau);
+        do_group(job.x, child & ~VG_NODE_LEAF_BIT, ic, mpe_px > ic.tau || forced);
     } else {
         let gchild = vg_node_base(ic.asset) + child;
         let kids = vg_nodes[gchild].children;
@@ -1410,7 +1550,8 @@ fn cs_finalize() {
             atomicStore(&state[args + b * 4u], select(VGC_HW_MASKED_VERTS, 96u * (b + 1u), b < 4u));
             atomicStore(&state[args + b * 4u + 1u], c);
             atomicStore(&state[args + b * 4u + 2u], 0u);
-            atomicStore(&state[args + b * 4u + 3u], first);
+            // first_instance 0: the raster reads the base from the range word (`range_offset`).
+            atomicStore(&state[args + b * 4u + 3u], 0u);
         } else {
             let o = args + b * 4u;
             atomicStore(&state[o], min(c, VGC_SW_GROUP_WIDTH));

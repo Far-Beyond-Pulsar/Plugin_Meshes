@@ -12,7 +12,9 @@ mod material_converter;
 mod mesh_converter;
 mod rig_converter;
 mod scene_converter;
+mod tangents;
 mod texture_loader;
+mod uv_repair;
 
 use std::io::Cursor;
 use std::path::PathBuf;
@@ -31,11 +33,14 @@ pub use rig_converter::{
 };
 pub use scene_converter::{
     convert_scene, ConvertedMesh, ConvertedMeshSection, ConvertedScene, ConvertedSectionedMesh,
-    MaterialImage, MaterialSource,
+    MaterialCoverage, MaterialFactors, MaterialImage, MaterialSource,
 };
 pub use texture_loader::TextureSemantic;
 
 use std::path::Path;
+
+/// The option key for [`LoadConfig::repair_stretched_uvs`].
+pub const REPAIR_STRETCHED_UVS: &str = "repair_stretched_uvs";
 
 /// Configuration for asset loading
 /// Re-exports of the Solid3D configurator types, so hosts can build import
@@ -62,6 +67,9 @@ pub struct LoadConfig {
     /// that only wants the files ([`ConvertedScene::material_sources`]) turns
     /// this off: the materials then have no texture slots.
     pub load_textures: bool,
+    /// Give triangles whose UVs are collapsed or badly stretched new, box
+    /// projected ones. This replaces authored data.
+    pub repair_stretched_uvs: bool,
 }
 
 impl Default for LoadConfig {
@@ -71,6 +79,7 @@ impl Default for LoadConfig {
             merge_meshes: false,
             import_scale: glam::Vec3::ONE,
             load_textures: true,
+            repair_stretched_uvs: false,
         }
     }
 }
@@ -106,11 +115,12 @@ impl LoadConfig {
             merge_meshes: values.bool_or("merge_meshes", false),
             import_scale: glam::Vec3::splat(scale),
             load_textures: values.bool_or("load_textures", true),
+            repair_stretched_uvs: values.bool_or(REPAIR_STRETCHED_UVS, false),
         }
     }
 }
 
-/// Load a 3D scene file (FBX, glTF, OBJ, USD, Unreal uasset/umap, etc.) and convert to Helio structures
+/// Load a 3D scene file (FBX, glTF, OBJ, USD, engine-package asset/map files, etc.) and convert to Helio structures
 ///
 /// This is the main entry point for loading 3D assets. It:
 /// 1. Detects the file format from the extension
@@ -224,9 +234,20 @@ pub fn load_scene_file_with_values<P: AsRef<Path>>(
     );
 
     let registry = import_registry();
-    let solid_scene = registry
-        .load_file_configured(path, values)
-        .map_err(AssetError::Solid)?;
+    // A glTF names its `.bin` and textures relative to the file, and
+    // configured loading passes no base directory. The engine-package loader reads
+    // options of its own, which only configured loading hands it.
+    let solid_scene = if matches!(
+        extension.to_ascii_lowercase().as_str(),
+        "uasset" | "umap"
+    ) {
+        registry.load_file_configured(path, values)
+    } else {
+        let mut options = values.to_load_options();
+        options.base_dir = path.parent().map(Path::to_path_buf);
+        registry.load_file_with_options(path, &options)
+    }
+    .map_err(AssetError::Solid)?;
 
     log::info!(
         "Loaded SolidRS scene '{}' - {} meshes, {} materials, {} lights",

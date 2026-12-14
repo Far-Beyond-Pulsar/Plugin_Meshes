@@ -9,7 +9,8 @@
 //! sheets, cut-outs and opaque meshes, a proxy (virtual-geometry) instance,
 //! rows past the header's count, a frame without a TLAS, and coordinate
 //! spaces (overlapping placements in different spaces, a group each and
-//! shared groups). The last test
+//! shared groups), and foliage placement's ground queries answered on the
+//! ground rows alone (a slope under a crown that is not ground). The last test
 //! traces a stream in a mesh scene's graph, its TLAS from the standalone
 //! projection; the emitters' tests sample emissive meshes as lights there
 //! (`graph::emitters`). Needs hardware ray queries: without them each test
@@ -24,9 +25,10 @@ use helio_frame_api::rays::stream::{
     self, space_of_slot, RayClass, SceneHit, SceneRay, SceneSurface, Stream, StreamBuffers,
     TracerId, MASK_ALL, MASK_MOVABLE, MASK_STATIC, SPACE_ANY,
 };
+use helio_mats::{MaterialProgram, MaterialPrograms};
 use helio_mesh_api::{
-    RayInstance, RayProgram, RayPrograms, RayTransform, RAY_INSTANCE_MASKED, RAY_INSTANCE_PROXY,
-    RAY_INSTANCE_TWO_SIDED, RAY_SPACE_GROUP,
+    RayInstance, RayTransform, RAY_INSTANCE_MASKED, RAY_INSTANCE_PROXY, RAY_INSTANCE_TWO_SIDED,
+    RAY_SPACE_GROUP,
 };
 use helio_pass_mesh_rays::surfaces::MeshHitScene;
 use helio_pass_mesh_rays::{
@@ -95,7 +97,7 @@ struct Quad {
     uv: f32,
     flags: u32,
     material: u32,
-    program: RayProgram,
+    program: MaterialProgram,
     transmission: Vec3,
     transform: Mat4,
     mask: u8,
@@ -114,7 +116,7 @@ impl Default for Quad {
             uv: 1.0,
             flags: 0,
             material: 0,
-            program: RayProgram::TABLE,
+            program: MaterialProgram::TABLE,
             transmission: Vec3::ZERO,
             transform: Mat4::IDENTITY,
             mask: MASK_STATIC,
@@ -152,7 +154,7 @@ struct Scene {
     vertices: wgpu::Buffer,
     indices: wgpu::Buffer,
     proxies: Option<(wgpu::Buffer, wgpu::Buffer)>,
-    programs: RayPrograms,
+    programs: MaterialPrograms,
 }
 
 impl Scene {
@@ -215,7 +217,7 @@ fn scene(gpu: &Gpu, quads: &[Quad]) -> Scene {
     let mut proxy_vertices = Vec::<f32>::new();
     let mut proxy_indices = Vec::<u32>::new();
     let mut rows = Vec::new();
-    let mut programs = RayPrograms::default();
+    let mut programs = MaterialPrograms::default();
     for q in quads {
         let uvs = [[0.0, 0.0], [q.uv, 0.0], [q.uv, q.uv], [0.0, q.uv]];
         let (first_index, base_vertex) = if q.proxy() {
@@ -400,6 +402,14 @@ impl Materials {
                 material_textures: metadata,
                 texture_views: views,
                 sampler,
+                // Every slot of the test's table is the same texture, so the stand-in's entries
+                // (every handle the fallback, slot 0) read what the identity would.
+                entries: self.stand_in.textures().entries,
+                graph_textures: self.stand_in.textures().graph_textures,
+                // The shaders under test do not read it back: the stand-in's.
+                demand: self.stand_in.textures().demand,
+                feedback: self.stand_in.textures().feedback,
+                feedback_origin: [0, 0],
                 version: 0,
             },
             None => self.stand_in.textures(),
@@ -718,7 +728,7 @@ fn surfaces_of(
     bindings: StreamBindings<'_>,
     scene: Option<MeshHitScene<'_>>,
     materials: Option<(&wgpu::Buffer, helio_mats::MaterialTextureBindings<'_>)>,
-    programs: Option<&RayPrograms>,
+    programs: Option<&MaterialPrograms>,
     detail: SurfaceDetail,
 ) -> usize {
     if class != RayClass::Nearest {
@@ -730,14 +740,18 @@ fn surfaces_of(
         gpu.queue.write_buffer(buffer, offset, bytes)
     };
     // Ask once (starting the compiles), wait for them, ask again.
-    surfaces.set_programs(&gpu.device, programs, write);
+    surfaces
+        .dispatch()
+        .set_programs(&gpu.device, programs, write);
     shared.wait();
-    surfaces.set_programs(&gpu.device, programs, write);
+    surfaces
+        .dispatch()
+        .set_programs(&gpu.device, programs, write);
     surfaces.write_frame(frame, |buffer, bytes| {
         gpu.queue.write_buffer(buffer, 0, bytes)
     });
     surfaces.record(&gpu.device, cmds, bindings, scene, materials);
-    surfaces.bin_count()
+    surfaces.dispatch().bin_count()
 }
 
 // ── The CPU reference ───────────────────────────────────────────────────────
@@ -1946,7 +1960,7 @@ fn rays_onto(quads: usize, n: usize, spread: f32) -> Vec<SceneRay> {
 }
 
 /// Quads side by side along x (3 m apart), each with `program`.
-fn side_by_side(programs: &[RayProgram]) -> Vec<Quad> {
+fn side_by_side(programs: &[MaterialProgram]) -> Vec<Quad> {
     programs
         .iter()
         .enumerate()
@@ -1970,22 +1984,22 @@ fn side_by_side(programs: &[RayProgram]) -> Vec<Quad> {
 fn hits_are_shaded_by_their_material_program() {
     let Some(gpu) = gpu() else { return };
     let programs = [
-        RayProgram::TABLE,
-        RayProgram {
+        MaterialProgram::TABLE,
+        MaterialProgram {
             template: helio_mats::MATERIAL_CLASS_CLEAR_COAT,
             graph_hash: 0,
         },
-        RayProgram {
+        MaterialProgram {
             template: helio_mats::MATERIAL_CLASS_FOLIAGE,
             graph_hash: 0,
         },
         // A graph whose source is not registered: waits, the table shades.
-        RayProgram {
+        MaterialProgram {
             template: 0,
             graph_hash: 0x5eed_0000_dead_beef,
         },
         // A custom class no registry holds: the table's.
-        RayProgram {
+        MaterialProgram {
             template: helio_mats::FIRST_CUSTOM_MATERIAL_CLASS + 900,
             graph_hash: 0,
         },
@@ -2213,7 +2227,7 @@ fn hit_surface_cost() {
     row.tex_roughness = 0;
     row.flags = helio_mats::FLAG_HAS_NORMAL_MAP;
     // Graph programs: each sets its own colour (registered sources).
-    let graph = |k: u32| RayProgram {
+    let graph = |k: u32| MaterialProgram {
         template: 0,
         graph_hash: 0x6a5e_0000_0000_0000 | u64::from(k),
     };
@@ -2258,13 +2272,18 @@ fn hit_surface_cost() {
     println!("|---|---|---|---|---|---|---|---|");
     // (what, programs present, program of quad k, programs present that
     // no quad uses).
-    type ProgramOf = Box<dyn Fn(u32) -> RayProgram>;
-    let cases: Vec<(&str, u32, ProgramOf, Vec<RayProgram>)> = vec![
-        ("table alone", 1, Box::new(|_| RayProgram::TABLE), vec![]),
+    type ProgramOf = Box<dyn Fn(u32) -> MaterialProgram>;
+    let cases: Vec<(&str, u32, ProgramOf, Vec<MaterialProgram>)> = vec![
+        (
+            "table alone",
+            1,
+            Box::new(|_| MaterialProgram::TABLE),
+            vec![],
+        ),
         (
             "table, an unused program present",
             2,
-            Box::new(|_| RayProgram::TABLE),
+            Box::new(|_| MaterialProgram::TABLE),
             vec![graph(1)],
         ),
         (
@@ -2272,7 +2291,7 @@ fn hit_surface_cost() {
             64,
             Box::new(move |k| {
                 if k % 2 == 0 {
-                    RayProgram::TABLE
+                    MaterialProgram::TABLE
                 } else {
                     graph(1)
                 }
@@ -2284,7 +2303,7 @@ fn hit_surface_cost() {
             2,
             Box::new(move |k| {
                 if k % 2 == 0 {
-                    RayProgram::TABLE
+                    MaterialProgram::TABLE
                 } else {
                     graph(1)
                 }
@@ -2296,7 +2315,7 @@ fn hit_surface_cost() {
             8,
             Box::new(move |k| {
                 if k % 8 == 0 {
-                    RayProgram::TABLE
+                    MaterialProgram::TABLE
                 } else {
                     graph(k % 8)
                 }
@@ -2308,7 +2327,7 @@ fn hit_surface_cost() {
             64,
             Box::new(move |k| {
                 if k % 64 == 0 {
-                    RayProgram::TABLE
+                    MaterialProgram::TABLE
                 } else {
                     graph(k % 64)
                 }
@@ -2363,9 +2382,13 @@ fn hit_surface_cost() {
                 MeshHitSurfaces::new(&gpu.device, programs_shared.clone(), detail, MESHES);
             let write =
                 |b: &wgpu::Buffer, o: u64, bytes: &[u8]| gpu.queue.write_buffer(b, o, bytes);
-            surfaces.set_programs(&gpu.device, Some(&scene.programs), write);
+            surfaces
+                .dispatch()
+                .set_programs(&gpu.device, Some(&scene.programs), write);
             programs_shared.wait();
-            surfaces.set_programs(&gpu.device, Some(&scene.programs), write);
+            surfaces
+                .dispatch()
+                .set_programs(&gpu.device, Some(&scene.programs), write);
             surfaces.write_frame(1, |b, bytes| gpu.queue.write_buffer(b, 0, bytes));
             // One frame whose bin counts come back, as a running stream's
             // do: programs present without hits then take no bin.
@@ -2379,14 +2402,18 @@ fn hit_surface_cost() {
             );
             gpu.queue.submit([encoder.finish()]);
             for _ in 0..2 {
-                surfaces.set_programs(&gpu.device, Some(&scene.programs), write);
+                surfaces
+                    .dispatch()
+                    .set_programs(&gpu.device, Some(&scene.programs), write);
                 gpu.device
                     .poll(wgpu::PollType::wait_indefinitely())
                     .unwrap();
             }
-            surfaces.set_programs(&gpu.device, Some(&scene.programs), write);
+            surfaces
+                .dispatch()
+                .set_programs(&gpu.device, Some(&scene.programs), write);
             surfaces.write_frame(1, |b, bytes| gpu.queue.write_buffer(b, 0, bytes));
-            bins = surfaces.bin_count();
+            bins = surfaces.dispatch().bin_count();
             // 24 pipelined frames of 16 runs each (the GPU kept busy), the
             // last two runs of each frame timed stage by stage. A pass's
             // beginning timestamp may be written before the work ahead of
@@ -2404,7 +2431,7 @@ fn hit_surface_cost() {
                 let mut encoder = gpu.device.create_command_encoder(&Default::default());
                 for run in 0..RUNS {
                     let timed = frame >= 8 && run >= RUNS - 2;
-                    surfaces.set_stage_timestamps(
+                    surfaces.dispatch().set_stage_timestamps(
                         timed.then(|| (queries.clone(), (frame - 8) * 16 + 8 * (run + 2 - RUNS))),
                     );
                     let mut cmds = helio_core::CommandRecorder::from_encoder(&mut encoder);
@@ -2418,7 +2445,7 @@ fn hit_surface_cost() {
                 }
                 gpu.queue.submit([encoder.finish()]);
             }
-            surfaces.set_stage_timestamps(None);
+            surfaces.dispatch().set_stage_timestamps(None);
             let resolve = gpu.device.create_buffer(&wgpu::BufferDescriptor {
                 label: None,
                 size: u64::from(FRAMES) * 128,
@@ -2433,7 +2460,7 @@ fn hit_surface_cost() {
             // Per stage (count, prefix, scatter, shading), from pass ends:
             // f[0..8] the run before, f[8..16] the timed run; an end is at
             // 2 * stage + 1.
-            let binned = surfaces.bin_count() > 1;
+            let binned = surfaces.dispatch().bin_count() > 1;
             let stage = |k: usize| {
                 let mut ms: Vec<f64> = stamps
                     .chunks(16)
@@ -2464,7 +2491,7 @@ fn hit_surface_cost() {
                 // Each bin in a pass of its own, its end stamped: a bin's
                 // time is its end less the bin before's (the median over
                 // frames of 16 runs, the last run stamped).
-                let n = surfaces.bin_count() as u32;
+                let n = surfaces.dispatch().bin_count() as u32;
                 let queries = gpu.device.create_query_set(&wgpu::QuerySetDescriptor {
                     label: None,
                     ty: wgpu::QueryType::Timestamp,
@@ -2473,7 +2500,7 @@ fn hit_surface_cost() {
                 for frame in 0..FRAMES + 8 {
                     let mut encoder = gpu.device.create_command_encoder(&Default::default());
                     for run in 0..RUNS {
-                        surfaces.set_bin_timestamps(
+                        surfaces.dispatch().set_bin_timestamps(
                             (frame >= 8 && run == RUNS - 1)
                                 .then(|| (queries.clone(), (frame - 8) * n)),
                         );
@@ -2487,7 +2514,7 @@ fn hit_surface_cost() {
                     }
                     gpu.queue.submit([encoder.finish()]);
                 }
-                surfaces.set_bin_timestamps(None);
+                surfaces.dispatch().set_bin_timestamps(None);
                 let resolve = gpu.device.create_buffer(&wgpu::BufferDescriptor {
                     label: None,
                     size: u64::from(FRAMES * n) * 8,
@@ -2655,6 +2682,154 @@ fn a_ray_meets_only_its_own_space() {
         );
         assert_eq!(through[3], [1.0; 3], "{what}: nothing in an empty space");
     }
+}
+
+// ── Foliage ground ──────────────────────────────────────────────────────────
+
+/// Placement's queries (`GpuGroundQuery`) answered by the meshes of `scene`
+/// (`helio_pass_mesh_rays::ground`), the hits read back.
+fn answer_ground(
+    gpu: &Gpu,
+    scene: &Scene,
+    queries: &[helio_foliage_api::GpuGroundQuery],
+) -> Vec<helio_foliage_api::GpuGroundHit> {
+    let init = |label, contents: &[u8], usage| {
+        gpu.device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(label),
+                contents,
+                usage,
+            })
+    };
+    let count = queries.len() as u32;
+    let args = helio_foliage_api::GpuGroundArgs {
+        groups: [count.div_ceil(helio_foliage_api::GROUND_WORKGROUP), 1, 1],
+        count,
+    };
+    let queries = init(
+        "ground queries",
+        bytemuck::cast_slice(queries),
+        wgpu::BufferUsages::STORAGE,
+    );
+    // Every hit starts as something no answer writes: a row left so is a
+    // query the dispatch missed.
+    let unwritten = vec![
+        helio_foliage_api::GpuGroundHit {
+            distance: 7,
+            normal: 7,
+            ground: 7,
+            colour: 7,
+        };
+        count as usize
+    ];
+    let hits = init(
+        "ground hits",
+        bytemuck::cast_slice(&unwritten),
+        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+    );
+    let args = init(
+        "ground args",
+        bytemuck::bytes_of(&args),
+        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT,
+    );
+    let mut pass = helio_pass_mesh_rays::MeshGroundPass::new(&gpu.device).unwrap();
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    {
+        let mut cmds = helio_core::CommandRecorder::from_encoder(&mut encoder);
+        pass.record(
+            &gpu.device,
+            &mut cmds,
+            helio_pass_mesh_rays::GroundBindings {
+                queries: &queries,
+                hits: &hits,
+                args: &args,
+            },
+            scene.rays(),
+        );
+    }
+    gpu.queue.submit([encoder.finish()]);
+    read(gpu, &hits)
+}
+
+/// A flat quad facing +Y, `half` metres each way about the origin, at
+/// height `y`, placed by `transform`, with `flags`.
+fn level_quad(half: f32, y: f32, transform: Mat4, flags: u32) -> Quad {
+    Quad {
+        corner: Vec3::new(-half, y, half),
+        u: Vec3::X * 2.0 * half,
+        v: Vec3::NEG_Z * 2.0 * half,
+        normal: Some(Vec3::Y),
+        transform,
+        flags,
+        ..Default::default()
+    }
+}
+
+/// A query down +Y's opposite from `start`.
+fn down_from(start: Vec3, length: f32) -> helio_foliage_api::GpuGroundQuery {
+    helio_foliage_api::GpuGroundQuery {
+        start: start.to_array(),
+        length,
+        up: [0.0, 1.0, 0.0],
+        _pad: 0,
+    }
+}
+
+#[test]
+fn ground_queries_land_on_ground_meshes_only() {
+    let Some(gpu) = gpu() else { return };
+    use helio_mesh_api::RAY_INSTANCE_GROUND;
+    // A slope (20 degrees about X, so it rises toward -Z), and a crown over
+    // it at 5 m that is not ground.
+    let tilt = Mat4::from_rotation_x(20f32.to_radians());
+    let quads = [
+        level_quad(10.0, 0.0, tilt, RAY_INSTANCE_GROUND),
+        level_quad(3.0, 5.0, Mat4::IDENTITY, 0),
+    ];
+    let scene = scene(gpu, &quads);
+    let slope_n = tilt.transform_vector3(Vec3::Y).normalize();
+    // The slope's height at (x, z): the plane through the origin.
+    let height = |x: f32, z: f32| -(slope_n.x * x + slope_n.z * z) / slope_n.y;
+    let mut rng = Lcg(5);
+    let mut queries: Vec<_> = (0..256)
+        .map(|_| {
+            let p = rng.in_box(8.0);
+            down_from(Vec3::new(p.x, 12.0, p.z), 30.0)
+        })
+        .collect();
+    // Off the slope's edge, and a segment too short to reach it.
+    queries.push(down_from(Vec3::new(40.0, 12.0, 0.0), 30.0));
+    queries.push(down_from(Vec3::new(0.0, 12.0, 0.0), 4.0));
+    let hits = answer_ground(gpu, &scene, &queries);
+    let n = queries.len();
+    for (i, (q, hit)) in queries[..n - 2].iter().zip(&hits).enumerate() {
+        assert_eq!(hit.ground, 0, "query {i}: on the ground");
+        let distance = f32::from_bits(hit.distance);
+        let expected = q.start[1] - height(q.start[0], q.start[2]);
+        assert!(
+            (distance - expected).abs() < 1e-3,
+            "query {i}: {distance} m down, the slope is {expected} m down (the crown at 5 m is not ground)"
+        );
+        let normal = helio_foliage_api::unpack_octahedral(hit.normal);
+        assert!(
+            normal.dot(slope_n) > 0.999,
+            "query {i}: normal {normal}, the slope's {slope_n}"
+        );
+    }
+    for hit in &hits[n - 2..] {
+        assert_eq!(*hit, helio_foliage_api::GpuGroundHit::MISS);
+    }
+}
+
+#[test]
+fn without_ground_rows_every_query_misses() {
+    let Some(gpu) = gpu() else { return };
+    let scene = scene(gpu, &[level_quad(10.0, 0.0, Mat4::IDENTITY, 0)]);
+    let queries: Vec<_> = (0..70)
+        .map(|i| down_from(Vec3::new(i as f32 * 0.2 - 7.0, 3.0, 1.0), 10.0))
+        .collect();
+    let hits = answer_ground(gpu, &scene, &queries);
+    assert!(hits.iter().all(|h| *h == helio_foliage_api::GpuGroundHit::MISS));
 }
 
 // ── In a graph ──────────────────────────────────────────────────────────────

@@ -100,6 +100,10 @@ pub struct VirtualGeometrySettings {
     /// is ready, and by shadows and rays). The project default; a mesh asset
     /// may set its own (`MeshAssetSettings::vg_fallback_error`).
     pub fallback_relative_error: f32,
+    /// Most milliseconds of a frame spent swapping instances to their
+    /// fallbacks and back (each swap rewrites the instance's mesh). 0 swaps
+    /// every instance in one frame. The rest wait for the next frame.
+    pub swap_budget_ms: u32,
 }
 
 impl Default for VirtualGeometrySettings {
@@ -115,6 +119,7 @@ impl Default for VirtualGeometrySettings {
             two_phase_occlusion: true,
             tier3: false,
             fallback_relative_error: helio_vg_stream::ProxyOptions::DEFAULT_RELATIVE_ERROR,
+            swap_budget_ms: 4,
         }
     }
 }
@@ -128,6 +133,8 @@ impl VirtualGeometrySettings {
     pub const TILE_DENSITY_LIMIT_RANGE: (f32, f32) = (0.0, 256.0);
     pub const DENSE_SENSITIVITY_RANGE: (f32, f32) = (0.125, 8.0);
     pub const PAGE_BUDGET_RANGE_MB: (u32, u32) = (64, 65_536);
+    /// Largest swap budget, in milliseconds a frame.
+    pub const SWAP_BUDGET_MAX_MS: u32 = 1000;
 
     /// Read the namespace from `cfg`. Any key that is missing, of the wrong
     /// type or out of range reads as its default (settings files written by
@@ -173,6 +180,9 @@ impl VirtualGeometrySettings {
             fallback_relative_error: get("fallback_relative_error")
                 .and_then(|value| value.as_float().ok())
                 .map_or(defaults.fallback_relative_error, |value| value as f32),
+            swap_budget_ms: int("swap_budget_ms")
+                .and_then(|value| u32::try_from(value).ok())
+                .unwrap_or(defaults.swap_budget_ms),
         }
         .sanitized()
     }
@@ -216,6 +226,7 @@ impl VirtualGeometrySettings {
         );
         let (budget_min, budget_max) = Self::PAGE_BUDGET_RANGE_MB;
         self.page_budget_mb = self.page_budget_mb.clamp(budget_min, budget_max);
+        self.swap_budget_ms = self.swap_budget_ms.min(Self::SWAP_BUDGET_MAX_MS);
         self.max_visible_clusters = self
             .max_visible_clusters
             .clamp(MIN_VISIBLE_CLUSTERS, MAX_VISIBLE_CLUSTERS_LIMIT);
@@ -350,6 +361,24 @@ pub fn schema() -> NamespaceSchema {
         )),
     )
     .setting(
+        "swap_budget_ms",
+        SchemaEntry::new(
+            "Most milliseconds of a frame spent swapping instances between their full geometry and their fallback; the rest wait for the next frame, so a level with tens of thousands of instances does not stop on one frame. 0 swaps them all in one frame",
+            i64::from(defaults.swap_budget_ms),
+        )
+        .label("Fallback Swap Budget (ms per frame)")
+        .page("Rendering / Virtual Geometry")
+        .field_type(FieldType::NumberInput {
+            min: Some(0.0),
+            max: Some(f64::from(VirtualGeometrySettings::SWAP_BUDGET_MAX_MS)),
+            step: Some(1.0),
+        })
+        .validator(Validator::int_range(
+            0,
+            i64::from(VirtualGeometrySettings::SWAP_BUDGET_MAX_MS),
+        )),
+    )
+    .setting(
         "max_visible_clusters",
         SchemaEntry::new(
             "Most clusters drawn in one frame; a ceiling, memory grows only as the scene needs",
@@ -478,6 +507,18 @@ mod tests {
             .tau_pixels
             .is_finite()
         );
+    }
+
+    #[test]
+    fn the_swap_budget_reads_and_clamps() {
+        assert_eq!(VirtualGeometrySettings::default().swap_budget_ms, 4);
+        let read = |value: i64| {
+            lookup(HashMap::from([("swap_budget_ms", ConfigValue::from(value))])).swap_budget_ms
+        };
+        assert_eq!(read(0), 0, "0 is unlimited and is kept");
+        assert_eq!(read(10), 10);
+        assert_eq!(read(1 << 30), VirtualGeometrySettings::SWAP_BUDGET_MAX_MS);
+        assert_eq!(read(-3), 4, "a negative value reads as the default");
     }
 
     #[test]

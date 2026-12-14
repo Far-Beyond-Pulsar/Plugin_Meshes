@@ -1,0 +1,10 @@
+[package]
+name = "helio-impostor-format"
+version = "0.1.0"
+edition = "2021"
+description = "Mesh impostor atlas layout, view mapping and file format, shared by the baker and the renderer"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+glam = { workspace = true }
+bytemuck = { workspace = true, features = ["derive"] }
