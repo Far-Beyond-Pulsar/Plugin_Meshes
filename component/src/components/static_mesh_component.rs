@@ -891,13 +891,9 @@ fn deserialize_material_slots_json(
 }
 
 #[cfg(feature = "editor")]
-struct MaterialSlotPickerRow {
-    key: (Option<u32>, usize),
-    name: String,
-    path: String,
-    /// The mesh asset's default for this slot, shown while `path` is empty.
-    inherited: String,
-    picker: gpui::Entity<ui_common::asset_picker::AssetPicker>,
+struct MaterialSlotPicker {
+    entity: gpui::Entity<ui_common::asset_picker::AssetPicker>,
+    _subscription: gpui::Subscription,
 }
 
 #[cfg(feature = "editor")]
@@ -906,86 +902,74 @@ struct StaticMeshMaterialSlotsEditor {
     id_prefix: String,
     prop_name: String,
     value: StaticMeshMaterialSlots,
-    rows: Vec<MaterialSlotPickerRow>,
+    pickers: std::collections::HashMap<usize, MaterialSlotPicker>,
     write_back: pulsar_reflection::PropertyWriteBack,
-    subscriptions: Vec<gpui::Subscription>,
+    wake: ui_common::reflected_list::ListWake,
 }
 
 #[cfg(feature = "editor")]
 impl StaticMeshMaterialSlotsEditor {
-    fn new(
-        args: &pulsar_reflection::PropertyEditorArgs<'_>,
-        window: &mut gpui::Window,
-        cx: &mut gpui::Context<Self>,
-    ) -> Self {
-        let mut editor = Self {
-            label: args.display_name.to_owned(),
-            id_prefix: args.id_prefix.to_owned(),
-            prop_name: args.prop_name.to_owned(),
-            value: args
-                .current_value
-                .downcast_ref::<StaticMeshMaterialSlots>()
-                .cloned()
-                .unwrap_or_default(),
-            rows: Vec::new(),
-            write_back: args.write_back.clone(),
-            subscriptions: Vec::new(),
-        };
-        let initial = editor.value.clone();
-        editor.rebuild_rows(&initial, window, cx);
-        editor
+    fn changed(&self, cx: &mut gpui::Context<Self>) {
+        cx.notify();
+        let wake = self.wake.lock().ok().and_then(|wake| wake.clone());
+        if let Some(wake) = wake {
+            cx.defer(move |cx| wake(cx));
+        }
     }
 
-    fn rebuild_rows(
+    fn picker_for(
         &mut self,
-        value: &StaticMeshMaterialSlots,
+        index: usize,
+        selected: &str,
         window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
-    ) {
+    ) -> gpui::Entity<ui_common::asset_picker::AssetPicker> {
         use gpui::AppContext as _;
         use ui_common::asset_picker::{AssetPickedEvent, AssetPicker, AssetQuery};
 
-        self.rows.clear();
-        self.subscriptions.clear();
-        self.value = value.clone();
-        let project_root = engine_state::get_project_path().map(std::path::PathBuf::from);
-        let queries = vec![
-            AssetQuery::extension("mat"),
-            AssetQuery::folder_marker(helio_mats::asset::SHADER_GRAPH_FILE),
-        ];
-        for (index, slot) in value.slots.iter().enumerate() {
-            let key = (slot.source_material, index);
-            let picker = cx.new(|cx| {
+        let entry = self.pickers.entry(index).or_insert_with(|| {
+            let project_root = engine_state::get_project_path().map(std::path::PathBuf::from);
+            let key = (self.value.slots[index].source_material, index);
+            let editor = cx.weak_entity();
+            let entity = cx.new(|cx| {
                 AssetPicker::new(
-                    slot.material_asset.clone(),
+                    selected,
                     Vec::new(),
-                    project_root.clone(),
-                    queries.clone(),
+                    project_root,
+                    vec![
+                        AssetQuery::extension("mat"),
+                        AssetQuery::folder_marker(helio_mats::asset::SHADER_GRAPH_FILE),
+                    ],
                     window,
                     cx,
                 )
+                .with_create_action(
+                    move |window, cx| {
+                        let _ = editor
+                            .update(cx, |this, cx| this.create_material_asset(key, window, cx));
+                    },
+                    cx,
+                )
             });
-            self.subscriptions.push(cx.subscribe_in(
-                &picker,
+            let subscription = cx.subscribe_in(
+                &entity,
                 window,
-                move |this: &mut Self, picker, _event: &AssetPickedEvent, window, cx| {
-                    let selected = picker.read(cx).selected_path().to_owned();
-                    this.set_slot_material(key, selected, window, cx);
+                move |this, picker, _: &AssetPickedEvent, window, cx| {
+                    let path = picker.read(cx).selected_path().to_owned();
+                    this.set_slot_material(key, path, window, cx);
                 },
-            ));
-            self.rows.push(MaterialSlotPickerRow {
-                key,
-                name: if slot.name.is_empty() {
-                    format!("Material Slot {}", index + 1)
-                } else {
-                    slot.name.clone()
-                },
-                path: slot.material_asset.clone(),
-                inherited: slot.mesh_default_material.clone(),
-                picker,
-            });
+            );
+            MaterialSlotPicker {
+                entity,
+                _subscription: subscription,
+            }
+        });
+        if entry.entity.read(cx).selected_path() != selected {
+            entry
+                .entity
+                .update(cx, |picker, _| picker.set_selected_path(selected));
         }
-        cx.notify();
+        entry.entity.clone()
     }
 
     fn set_slot_material(
@@ -1004,12 +988,9 @@ impl StaticMeshMaterialSlotsEditor {
             if slot.material_asset == path {
                 return;
             }
-            slot.material_asset = path.clone();
-            if let Some(row) = self.rows.get_mut(key.1) {
-                row.path = path;
-            }
+            slot.material_asset = path;
             (self.write_back)(Box::new(self.value.clone()), window, cx);
-            cx.notify();
+            self.changed(cx);
         }
     }
 
@@ -1066,48 +1047,77 @@ impl StaticMeshMaterialSlotsEditor {
             tracing::warn!(%error, path = %path.display(), "could not write surface material asset");
             return;
         }
-        self.set_slot_material(key, relative.clone(), window, cx);
-        if let Some(row) = self.rows.get(key.1) {
-            row.picker
-                .update(cx, |picker, _| picker.set_selected_path(relative));
-        }
+        self.set_slot_material(key, relative, window, cx);
     }
 
-    fn set_value(
-        &mut self,
-        value: &StaticMeshMaterialSlots,
-        window: &mut gpui::Window,
-        cx: &mut gpui::Context<Self>,
-    ) {
-        // The inspector pushes the current value every frame. An unchanged
-        // value must not notify: a notify here invalidates this view's whole
-        // ancestor chain (properties panel, dock, app, root), which is a
-        // full UI rebuild per frame.
+    fn set_value(&mut self, value: &StaticMeshMaterialSlots, cx: &mut gpui::Context<Self>) {
         if self.value == *value {
             return;
         }
-        let same_slots = self.value.slots.len() == value.slots.len()
-            && self
-                .value
+        self.pickers.retain(|&index, _| {
+            self.value
                 .slots
-                .iter()
-                .zip(&value.slots)
-                .all(|(a, b)| a.source_material == b.source_material && a.name == b.name);
-        if !same_slots {
-            self.rebuild_rows(value, window, cx);
-            return;
-        }
+                .get(index)
+                .zip(value.slots.get(index))
+                .is_some_and(|(old, new)| {
+                    old.source_material == new.source_material && old.name == new.name
+                })
+        });
         self.value = value.clone();
-        for (row, slot) in self.rows.iter_mut().zip(&value.slots) {
-            row.inherited = slot.mesh_default_material.clone();
-            if row.path != slot.material_asset {
-                row.path = slot.material_asset.clone();
-                row.picker.update(cx, |picker, _| {
-                    picker.set_selected_path(slot.material_asset.clone())
-                });
-            }
+        self.changed(cx);
+    }
+
+    fn render_slot(
+        &mut self,
+        index: usize,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) -> gpui::AnyElement {
+        use gpui::prelude::*;
+        use ui::Sizable as _;
+        use ui::button::{Button, ButtonVariants as _};
+        use ui_common::asset_picker::AssetPicker;
+
+        let Some(slot) = self.value.slots.get(index) else {
+            return gpui::div().into_any_element();
+        };
+        let name = if slot.name.is_empty() {
+            format!("Material Slot {}", index + 1)
+        } else {
+            slot.name.clone()
+        };
+        let inherited = slot.material_asset.is_empty();
+        let selected = if inherited {
+            &slot.mesh_default_material
+        } else {
+            &slot.material_asset
         }
-        cx.notify();
+        .clone();
+        let file_name = std::path::Path::new(&selected)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(&selected);
+        let display = match (inherited, selected.is_empty()) {
+            (true, true) => "Use imported material".to_owned(),
+            (true, false) => format!("{file_name} (mesh default)"),
+            _ => file_name.to_owned(),
+        };
+        let picker = self.picker_for(index, &selected, window, cx);
+        let control = AssetPicker::control(
+            picker,
+            format!(
+                "material-slot-picker-{}-{}-{index}",
+                self.id_prefix, self.prop_name
+            ),
+            gpui::Corner::BottomRight,
+            Button::new("select-material")
+                .small()
+                .compact()
+                .ghost()
+                .tooltip(display.clone()),
+            display,
+        );
+        pulsar_reflection::prims::style::property_row(&name, control, cx)
     }
 }
 
@@ -1119,96 +1129,76 @@ impl gpui::Render for StaticMeshMaterialSlotsEditor {
         cx: &mut gpui::Context<Self>,
     ) -> impl gpui::IntoElement {
         use gpui::prelude::*;
-        use ui::button::{Button, ButtonVariants as _};
-        use ui::{ActiveTheme, Sizable, h_flex, v_flex};
+        let control = self
+            .value
+            .slots
+            .is_empty()
+            .then_some("Select a mesh to load its material slots");
+        pulsar_reflection::prims::style::property_row(
+            &self.label,
+            gpui::div().children(control),
+            cx,
+        )
+    }
+}
 
-        let mut rows = v_flex().w_full().gap_1().child(
-            gpui::div()
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .child(self.label.clone()),
-        );
-        if self.rows.is_empty() {
-            rows = rows.child(
-                gpui::div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("Select a mesh to load its material slots"),
-            );
+#[cfg(feature = "editor")]
+struct MaterialSlotRows {
+    editor: gpui::Entity<StaticMeshMaterialSlotsEditor>,
+    wake: ui_common::reflected_list::ListWake,
+}
+
+#[cfg(feature = "editor")]
+impl pulsar_reflection::VirtualRows for MaterialSlotRows {
+    fn row_count(&self, cx: &gpui::App) -> usize {
+        self.editor.read(cx).value.slots.len()
+    }
+
+    fn render_row(
+        &self,
+        index: usize,
+        window: &mut gpui::Window,
+        cx: &mut gpui::App,
+    ) -> gpui::AnyElement {
+        self.editor
+            .update(cx, |editor, cx| editor.render_slot(index, window, cx))
+    }
+
+    fn on_change(&self, wake: std::sync::Arc<dyn Fn(&mut gpui::App) + Send + Sync>) {
+        if let Ok(mut slot) = self.wake.lock() {
+            *slot = Some(wake);
         }
-        for (index, row) in self.rows.iter().enumerate() {
-            let picker = row.picker.clone();
-            let row_key = row.key;
-            let shown = if row.path.is_empty() {
-                &row.inherited
-            } else {
-                &row.path
-            };
-            let file_name = std::path::Path::new(shown)
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or(shown)
-                .to_owned();
-            let display = match (row.path.is_empty(), shown.is_empty()) {
-                (true, true) => "Use imported material".to_owned(),
-                (true, false) => format!("{file_name} (mesh default)"),
-                _ => file_name,
-            };
-            rows = rows.child(
-                h_flex()
-                    .w_full()
-                    .justify_between()
-                    .items_center()
-                    .gap_2()
-                    .child(gpui::div().text_xs().child(row.name.clone()))
-                    .child(ui_common::asset_picker::AssetPicker::control(
-                        picker.clone(),
-                        format!(
-                            "material-slot-picker-{}-{}-{index}",
-                            self.id_prefix, self.prop_name
-                        ),
-                        gpui::Corner::BottomRight,
-                        Button::new(format!(
-                            "material-slot-picker-btn-{}-{index}",
-                            self.id_prefix
-                        ))
-                        .small()
-                        .ghost(),
-                        display,
-                    ))
-                    .child(
-                        Button::new(format!(
-                            "create-material-{}-{}-{index}",
-                            self.id_prefix, self.prop_name
-                        ))
-                        .label("Create")
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                this.create_material_asset(row_key, window, cx);
-                            },
-                        )),
-                    ),
-            );
-        }
-        rows
     }
 }
 
 #[cfg(feature = "editor")]
 fn material_slots_editor(
     args: &pulsar_reflection::PropertyEditorArgs<'_>,
-    window: &mut gpui::Window,
+    _window: &mut gpui::Window,
     cx: &mut gpui::App,
 ) -> pulsar_reflection::BoundPropertyEditor {
     use gpui::AppContext as _;
-    let entity = cx.new(|cx| StaticMeshMaterialSlotsEditor::new(args, window, cx));
+    let wake = ui_common::reflected_list::ListWake::default();
+    let editor = cx.new(|_| StaticMeshMaterialSlotsEditor {
+        label: args.display_name.to_owned(),
+        id_prefix: args.id_prefix.to_owned(),
+        prop_name: args.prop_name.to_owned(),
+        value: args
+            .current_value
+            .downcast_ref::<StaticMeshMaterialSlots>()
+            .cloned()
+            .unwrap_or_default(),
+        pickers: Default::default(),
+        write_back: args.write_back.clone(),
+        wake: wake.clone(),
+    });
     pulsar_reflection::BoundPropertyEditor::new(
-        entity,
-        |editor: &mut StaticMeshMaterialSlotsEditor,
-         value: &StaticMeshMaterialSlots,
-         window,
-         cx| { editor.set_value(value, window, cx) },
+        editor.clone(),
+        |editor, value: &StaticMeshMaterialSlots, _, cx| {
+            editor.set_value(value, cx);
+        },
     )
+    .with_rows(std::sync::Arc::new(MaterialSlotRows { editor, wake }))
 }
 
 #[cfg_attr(feature = "editor", pulsar_reflection::pulsar_type(
