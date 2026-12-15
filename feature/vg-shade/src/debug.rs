@@ -116,14 +116,17 @@ impl DebugPipeline {
             immediate_size: 0,
         });
         let module = helio_core::shader::module(device, "VgShade debug", debug_source().as_str());
-        let pipeline = helio_core::shader::create_compute_pipeline_deferred(device, wgpu::ComputePipelineDescriptor {
-            label: Some("VgShade vg_debug"),
-            layout: Some(&layout),
-            module: &module,
-            entry_point: Some("vg_debug"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+        let pipeline = helio_core::shader::create_compute_pipeline_deferred(
+            device,
+            wgpu::ComputePipelineDescriptor {
+                label: Some("VgShade vg_debug"),
+                layout: Some(&layout),
+                module: &module,
+                entry_point: Some("vg_debug"),
+                compilation_options: Default::default(),
+                cache: None,
+            },
+        );
         let params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("VgShade debug params"),
             size: std::mem::size_of::<DebugParams>() as u64,

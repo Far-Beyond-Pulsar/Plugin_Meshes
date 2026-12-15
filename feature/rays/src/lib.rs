@@ -120,7 +120,7 @@ pub const TRACER: &str = "meshes";
 pub fn tracer() -> Tracer {
     Tracer {
         name: TRACER,
-        supported: Arc::new(|env| mesh_rays_supported(env.device)),
+        supported: Arc::new(|env| helio_feature_api::ray_queries_supported(env)),
         trace: Arc::new(|build, stream, id| {
             // One set of pipelines for every stream of the graph.
             let (device, queue) = (build.env.device.clone(), build.env.queue.clone());

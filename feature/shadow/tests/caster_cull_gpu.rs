@@ -277,9 +277,9 @@ fn tile_depth(side: &mut Side, [x, y, size]: [u32; 3], movables: bool) -> Vec<u3
     let device = &side.device;
     let atlas = side
         .renderer
-        .find_pass::<helio_pass_shadow::ShadowPass>()
-        .and_then(|pass| match movables {
-            true => Some(pass.dynamic_atlas()),
+        .find_pass::<helio_pass_shadow_matrix::ShadowAtlasPass>()
+        .map(|pass| match movables {
+            true => pass.dynamic_atlas(),
             false => pass.static_atlas(),
         })
         .expect("atlas");
@@ -342,7 +342,7 @@ fn frame(side: &mut Side, camera: &Camera) {
         .unwrap();
     let counts = side
         .renderer
-        .find_pass::<helio_pass_shadow::ShadowPass>()
+        .find_pass::<helio_pass_shadow::MeshShadowDrawer>()
         .and_then(|pass| pass.last_caster_cull())
         .filter(|(faces, _)| !faces.is_empty())
         .map(|(faces, counts)| (faces.len(), counts.clone()));
@@ -574,7 +574,7 @@ fn a_redraw_spread_over_frames_has_the_depth_of_a_whole_one() {
         let mut whole = side(&adapter, features, 0).await;
         let spreading = |side: &mut Side| {
             side.renderer
-                .find_pass::<helio_pass_shadow::ShadowPass>()
+                .find_pass::<helio_pass_shadow_matrix::ShadowAtlasPass>()
                 .and_then(|pass| pass.spreading())
         };
         for _ in 0..200 {

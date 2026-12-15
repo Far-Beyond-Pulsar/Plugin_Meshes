@@ -65,7 +65,9 @@ use bytemuck::{Pod, Zeroable};
 use helio_core::graph::{ResourceBuilder, ResourceSize};
 use helio_core::{PassContext, PrepareContext, RenderPass, ResourceKey, Result as HelioResult};
 use helio_feature_api::{BuildEnv, NodeBuild};
-use helio_frame_api::lighting::sky::{SKY_FRAME, SKY_FRAME_BYTES, SKY_SNIPPET, SKY_TABLE, SKY_TABLE_BYTES, SKY_TABLE_SNIPPET};
+use helio_frame_api::lighting::sky::{
+    SKY_FRAME, SKY_FRAME_BYTES, SKY_SNIPPET, SKY_TABLE, SKY_TABLE_BYTES, SKY_TABLE_SNIPPET,
+};
 use helio_frame_api::lighting::{indirect_occlusion, lighting_model, model};
 
 use crate::RayTracingSettings;
@@ -169,7 +171,11 @@ fn texture_entry(binding: u32, depth: bool) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
-fn buffer_entry(binding: u32, ty: wgpu::BufferBindingType, size: Option<u64>) -> wgpu::BindGroupLayoutEntry {
+fn buffer_entry(
+    binding: u32,
+    ty: wgpu::BufferBindingType,
+    size: Option<u64>,
+) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::FRAGMENT,
@@ -183,7 +189,10 @@ fn buffer_entry(binding: u32, ty: wgpu::BufferBindingType, size: Option<u64>) ->
 }
 
 fn view_entry(binding: u32, view: &wgpu::TextureView) -> wgpu::BindGroupEntry<'_> {
-    wgpu::BindGroupEntry { binding, resource: wgpu::BindingResource::TextureView(view) }
+    wgpu::BindGroupEntry {
+        binding,
+        resource: wgpu::BindingResource::TextureView(view),
+    }
 }
 
 impl CanopySkyPass {
@@ -245,12 +254,21 @@ impl CanopySkyPass {
             },
         );
         let buffer = |label: &str, size: u64, usage: wgpu::BufferUsages| {
-            device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false })
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size,
+                usage,
+                mapped_at_creation: false,
+            })
         };
         let no_surface = device
             .create_texture(&wgpu::TextureDescriptor {
                 label: Some("Canopy sky: no surface channel"),
-                size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
@@ -268,8 +286,16 @@ impl CanopySkyPass {
                 wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             ),
             optics,
-            no_sky_frame: buffer("Canopy sky: no sky frame", SKY_FRAME_BYTES, wgpu::BufferUsages::UNIFORM),
-            no_sky_table: buffer("Canopy sky: no sky table", SKY_TABLE_BYTES, wgpu::BufferUsages::UNIFORM),
+            no_sky_frame: buffer(
+                "Canopy sky: no sky frame",
+                SKY_FRAME_BYTES,
+                wgpu::BufferUsages::UNIFORM,
+            ),
+            no_sky_table: buffer(
+                "Canopy sky: no sky table",
+                SKY_TABLE_BYTES,
+                wgpu::BufferUsages::UNIFORM,
+            ),
             no_surface,
             cache: helio_core::gpu_cache::GpuCache::new(),
         }
@@ -282,7 +308,10 @@ impl RenderPass for CanopySkyPass {
     }
 
     fn reads(&self) -> &'static [&'static str] {
-        &[helio_frame_api::gbuffer::GROUP, helio_frame_api::gbuffer::DEPTH]
+        &[
+            helio_frame_api::gbuffer::GROUP,
+            helio_frame_api::gbuffer::DEPTH,
+        ]
     }
 
     fn declare_resources(&self, builder: &mut ResourceBuilder) {
@@ -317,8 +346,10 @@ impl RenderPass for CanopySkyPass {
         let Some(output) = ctx.resource_pool.get_view(indirect_occlusion::FAR) else {
             return Ok(());
         };
-        let gbuffer =
-            ctx.registry.read::<helio_core::ViewGroup<'_, 4>>(ResourceKey::new(helio_frame_api::gbuffer::GROUP), self.name());
+        let gbuffer = ctx.registry.read::<helio_core::ViewGroup<'_, 4>>(
+            ResourceKey::new(helio_frame_api::gbuffer::GROUP),
+            self.name(),
+        );
         let cover = ctx
             .registry
             .get::<&wgpu::Buffer>(ResourceKey::new(helio_mesh_api::RAY_CANOPY_COVER))
@@ -326,13 +357,22 @@ impl RenderPass for CanopySkyPass {
         // Without a grid (or a G-buffer) the texture is cleared to unoccluded and nothing is drawn.
         let group = match (&gbuffer, cover) {
             (Some(gbuffer), Some(cover)) => {
-                let surface =
-                    ctx.registry.get(ResourceKey::new(helio_frame_api::gbuffer::SURFACE)).unwrap_or(&self.no_surface);
-                let extra = ctx.registry.get(ResourceKey::new(helio_frame_api::gbuffer::EXTRA)).unwrap_or(&self.no_surface);
-                let sky_frame =
-                    ctx.registry.get::<&wgpu::Buffer>(ResourceKey::new(SKY_FRAME)).unwrap_or(&self.no_sky_frame);
-                let sky_table =
-                    ctx.registry.get::<&wgpu::Buffer>(ResourceKey::new(SKY_TABLE)).unwrap_or(&self.no_sky_table);
+                let surface = ctx
+                    .registry
+                    .get(ResourceKey::new(helio_frame_api::gbuffer::SURFACE))
+                    .unwrap_or(&self.no_surface);
+                let extra = ctx
+                    .registry
+                    .get(ResourceKey::new(helio_frame_api::gbuffer::EXTRA))
+                    .unwrap_or(&self.no_surface);
+                let sky_frame = ctx
+                    .registry
+                    .get::<&wgpu::Buffer>(ResourceKey::new(SKY_FRAME))
+                    .unwrap_or(&self.no_sky_frame);
+                let sky_table = ctx
+                    .registry
+                    .get::<&wgpu::Buffer>(ResourceKey::new(SKY_TABLE))
+                    .unwrap_or(&self.no_sky_table);
                 self.cache.end_frame();
                 Some(self.cache.bind_group(
                     ctx.device,
@@ -340,15 +380,30 @@ impl RenderPass for CanopySkyPass {
                         label: Some("Canopy sky occlusion"),
                         layout: &self.layout,
                         entries: &[
-                            wgpu::BindGroupEntry { binding: 0, resource: self.params.as_entire_binding() },
-                            wgpu::BindGroupEntry { binding: 1, resource: ctx.camera.as_entire_binding() },
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: self.params.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: ctx.camera.as_entire_binding(),
+                            },
                             view_entry(2, ctx.depth),
                             view_entry(3, gbuffer.views[1]),
                             view_entry(4, extra),
                             view_entry(5, surface),
-                            wgpu::BindGroupEntry { binding: 6, resource: cover.as_entire_binding() },
-                            wgpu::BindGroupEntry { binding: 7, resource: sky_frame.as_entire_binding() },
-                            wgpu::BindGroupEntry { binding: 8, resource: sky_table.as_entire_binding() },
+                            wgpu::BindGroupEntry {
+                                binding: 6,
+                                resource: cover.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 7,
+                                resource: sky_frame.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 8,
+                                resource: sky_table.as_entire_binding(),
+                            },
                         ],
                     },
                 ))
@@ -364,7 +419,12 @@ impl RenderPass for CanopySkyPass {
                 depth_slice: None,
                 ops: wgpu::Operations {
                     // Unoccluded, nothing returned (`indirect_occlusion_far_none`).
-                    load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }),
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: 1.0,
+                    }),
                     store: wgpu::StoreOp::Store,
                 },
             })],
@@ -398,8 +458,15 @@ pub fn build(build: &mut NodeBuild<'_, '_>) -> Result<(), String> {
     if !wanted(build.env) {
         return Ok(());
     }
-    let settings = build.env.setting::<RayTracingSettings>().copied().unwrap_or_default();
-    build.graph.add_pass(Box::new(CanopySkyPass::new(build.env.device, CanopyOptics::of(&settings))));
+    let settings = build
+        .env
+        .setting::<RayTracingSettings>()
+        .copied()
+        .unwrap_or_default();
+    build.graph.add_pass(Box::new(CanopySkyPass::new(
+        build.env.device,
+        CanopyOptics::of(&settings),
+    )));
     Ok(())
 }
 
@@ -416,7 +483,8 @@ mod tests {
     #[test]
     fn the_shader_validates() {
         let text = helio_core::shader::resolve_with(SOURCE, &SNIPPETS);
-        let module = wgpu::naga::front::wgsl::parse_str(&text).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&text)));
+        let module = wgpu::naga::front::wgsl::parse_str(&text)
+            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&text)));
         wgpu::naga::valid::Validator::new(
             wgpu::naga::valid::ValidationFlags::all(),
             wgpu::naga::valid::Capabilities::all(),

@@ -12,8 +12,8 @@
 
 use helio_feature_api::{pass_node, Feature, FeatureRegistrar};
 use helio_frame_api::rays::light_samples::RegisterLightSampler;
-use helio_frame_api::{FrameNode, Phase, Slot};
 use helio_frame_api::rays::stream::RegisterRayTracer;
+use helio_frame_api::{FrameNode, Phase, Slot};
 
 /// The meshes' tracer of ray streams ([`crate`]).
 pub struct MeshRays;

@@ -335,7 +335,8 @@ impl RenderPass for MeshGroundPass {
             });
             return Ok(());
         };
-        let optional = |name: &'static str| ctx.registry.get::<&wgpu::Buffer>(ResourceKey::new(name));
+        let optional =
+            |name: &'static str| ctx.registry.get::<&wgpu::Buffer>(ResourceKey::new(name));
         let scene = MeshRayScene {
             tlas,
             instances,
@@ -397,7 +398,10 @@ mod tests {
             ground.tile_frame(chart.id, [1, 2], 1),
             Some(TileFrame::flat([1, 2], 1))
         );
-        assert_eq!(ground.locate(0, DVec3::new(1.0, 2.0, 3.0)), Some([1.0, 3.0]));
+        assert_eq!(
+            ground.locate(0, DVec3::new(1.0, 2.0, 3.0)),
+            Some([1.0, 3.0])
+        );
     }
 
     /// The shader's normal packing is the api's (`pack_octahedral`), checked

@@ -5,6 +5,8 @@
 //!use surface_ambient
 //!use frame_bsdf
 //!use light_list
+//!use light_zbins
+//!use sun_occlusion
 //!use light_forward
 //!use shadow_atlas
 //!use shadow_lookup
@@ -51,7 +53,6 @@ struct Globals {
     light_count:       u32,
     ambient_intensity: f32,
     ambient_color:     vec4<f32>,
-    csm_splits:        vec4<f32>,
     num_tiles_x:       u32,
     num_tiles_y:       u32,
     screen_width:      f32,
@@ -89,14 +90,19 @@ struct Globals {
 // The second back face (`TransparencySettings::concave_glass`; a stand-in
 // without it): where light that entered a concave body again leaves it.
 @group(0) @binding(11) var glass_back_second: texture_depth_2d;
+// Terrain sun-occlusion clipmap frame uniform (`//!use sun_occlusion`; placed
+// in group 0 because group 1 holds the bindless texture array, and wgpu
+// forbids a uniform buffer in the same bind group as a binding array).
+@group(0) @binding(12) var<uniform> sun_occlusion_frame: SunOcclusionFrame;
 
-@group(1) @binding(0) var<storage, read> lights:            array<GpuLight>;
-@group(1) @binding(1) var<storage, read> tile_light_lists:  array<u32>;
-@group(1) @binding(2) var<storage, read> tile_light_counts: array<u32>;
+@group(1) @binding(0) var<storage, read> lights:              array<GpuLight>;
+@group(1) @binding(1) var<storage, read> light_zbin_data:     array<u32>;
+@group(1) @binding(2) var                sun_occlusion_maps:  texture_2d<f32>;
+@group(1) @binding(3) var<storage, read> sun_occlusion_pages: array<u32>;
 
-// Bindings 3 and 4 are unused. The fragment stage binds 8 storage buffers,
-// WebGPU's default per-stage limit; a device with room for more also shadows
-// these surfaces (bind group 3, `helio_light_api::ForwardShadows`).
+// The fragment stage binds 8 storage buffers (WebGPU's default per-stage
+// limit); a device with room for more also shadows these surfaces via the
+// shadow atlas (bind group 3, `helio_light_api::ForwardShadows`).
 @group(1) @binding(5) var<storage, read> materials: array<GpuMaterial>;
 @group(1) @binding(6) var<storage, read> material_textures: array<MaterialTextureData>;
 //!declare scene_texture_table(1, 7)

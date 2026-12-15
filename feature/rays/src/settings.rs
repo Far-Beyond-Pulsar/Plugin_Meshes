@@ -9,7 +9,9 @@
 //! projections (the engine's `meshes_component::ray_scene` and the standalone
 //! hosts' `helio_mesh_host::ray_tracing`) already link this crate.
 
-use helio_settings::{choice, integer, live, number, pick, Applies, Group, Kind, Resolved, Setting, Value};
+use helio_settings::{
+    choice, integer, live, number, pick, Applies, Group, Kind, Resolved, Setting, Value,
+};
 
 /// The meshes' ray-traced scene's host settings: a host lists it with its
 /// other settings groups.
@@ -152,10 +154,17 @@ const LEAF_TRANSMITTANCE: [f32; 4] = [0.03, 0.09, 0.01, 1.0];
 /// sends a sixth of what it reflects and five sixths of what it transmits
 /// on downward. With absorption `k`, back-scatter `s`, `a = 1 + k / s`,
 /// `b = sqrt(a^2 - 1)`, the layer passes `b / (a sinh(b s L) + b cosh(b s L))`.
-pub fn crown_transmittance(reflectance: [f32; 3], transmittance: [f32; 3], leaf_area: f32) -> [f32; 3] {
+pub fn crown_transmittance(
+    reflectance: [f32; 3],
+    transmittance: [f32; 3],
+    leaf_area: f32,
+) -> [f32; 3] {
     let leaf_area = f64::from(leaf_area.max(0.0));
     std::array::from_fn(|c| {
-        let (mut r, mut t) = (f64::from(reflectance[c].max(0.0)), f64::from(transmittance[c].max(0.0)));
+        let (mut r, mut t) = (
+            f64::from(reflectance[c].max(0.0)),
+            f64::from(transmittance[c].max(0.0)),
+        );
         // A leaf returns at most what reaches it.
         let scale = (r + t).max(1.0);
         (r, t) = (r / scale, t / scale);
@@ -177,7 +186,13 @@ pub fn crown_transmittance(reflectance: [f32; 3], transmittance: [f32; 3], leaf_
 
 /// A colour setting's channels as a share in 0..=1.
 fn rgb(color: [f32; 4]) -> [f32; 3] {
-    [0, 1, 2].map(|c| if color[c].is_finite() { color[c].clamp(0.0, 1.0) } else { 0.0 })
+    [0, 1, 2].map(|c| {
+        if color[c].is_finite() {
+            color[c].clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    })
 }
 
 /// [`RAY_TRACING`] as the projections and the canopy's sky occlusion read it.
@@ -236,7 +251,8 @@ impl RayTracingSettings {
             canopy_sky_occlusion: settings.number("canopy_sky_occlusion").clamp(0.0, 2.0) as f32,
             canopy_leaf_reflectance: rgb(settings.color("canopy_leaf_reflectance")),
             canopy_leaf_transmittance: rgb(settings.color("canopy_leaf_transmittance")),
-            canopy_crown_leaf_area: settings.number("canopy_crown_leaf_area").clamp(0.0, 20.0) as f32,
+            canopy_crown_leaf_area: settings.number("canopy_crown_leaf_area").clamp(0.0, 20.0)
+                as f32,
             canopy_return: match settings.text("canopy_return_model") {
                 "crown" => CanopyReturn::Crown,
                 _ => CanopyReturn::Canopy,
@@ -253,7 +269,9 @@ impl RayTracingSettings {
     /// The canopy leaves' scattering coefficient r + t, linear RGB (at most 1, as
     /// [`crown_transmittance`] takes them).
     pub fn canopy_leaf_scattering(&self) -> [f32; 3] {
-        std::array::from_fn(|c| (self.canopy_leaf_reflectance[c] + self.canopy_leaf_transmittance[c]).min(1.0))
+        std::array::from_fn(|c| {
+            (self.canopy_leaf_reflectance[c] + self.canopy_leaf_transmittance[c]).min(1.0)
+        })
     }
 
     /// What one crown passes on of the light reaching its top, linear RGB
@@ -331,9 +349,16 @@ mod crown_tests {
 
         let s = RayTracingSettings::default();
         let crown = s.crown_transmittance();
-        assert!(crown.iter().all(|&c| (0.01..0.05).contains(&c)), "{crown:?}");
-        assert!(crown[1] > crown[0] && crown[1] > crown[2], "green passes most: {crown:?}");
-        let deeper = crown_transmittance(s.canopy_leaf_reflectance, s.canopy_leaf_transmittance, 8.0);
+        assert!(
+            crown.iter().all(|&c| (0.01..0.05).contains(&c)),
+            "{crown:?}"
+        );
+        assert!(
+            crown[1] > crown[0] && crown[1] > crown[2],
+            "green passes most: {crown:?}"
+        );
+        let deeper =
+            crown_transmittance(s.canopy_leaf_reflectance, s.canopy_leaf_transmittance, 8.0);
         assert!(deeper.iter().zip(crown).all(|(d, c)| *d < c));
         assert!(deeper[1] / deeper[0] > crown[1] / crown[0], "and greener");
     }
@@ -359,14 +384,19 @@ mod budget_tests {
                 Value::Color(c) => Value::Color([c[0] * 0.5, c[1] * 0.5, c[2] * 0.5, c[3]]),
                 Value::Text(t) => match setting.kind {
                     Kind::Choice(options) => Value::Text(
-                        options.iter().find(|o| o.value != t.as_ref()).expect("another choice").value.into(),
+                        options
+                            .iter()
+                            .find(|o| o.value != t.as_ref())
+                            .expect("another choice")
+                            .value
+                            .into(),
                     ),
                     _ => panic!("`{}` is text", setting.key),
                 },
                 other => panic!("`{}` is {other:?}", setting.key),
             };
-            let changed = RAY_TRACING
-                .resolve(|key| (key == setting.key).then_some(changed_value.clone()));
+            let changed =
+                RAY_TRACING.resolve(|key| (key == setting.key).then_some(changed_value.clone()));
             assert_ne!(
                 RayTracingSettings::from_settings(&changed),
                 RayTracingSettings::default(),

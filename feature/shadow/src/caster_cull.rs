@@ -250,7 +250,12 @@ impl CasterCull {
         }
         if let Ok(bytes) = measure.buffer.slice(..COUNT_WORDS * 4).get_mapped_range() {
             let word = |at: usize| {
-                u32::from_le_bytes([bytes[at * 4], bytes[at * 4 + 1], bytes[at * 4 + 2], bytes[at * 4 + 3]])
+                u32::from_le_bytes([
+                    bytes[at * 4],
+                    bytes[at * 4 + 1],
+                    bytes[at * 4 + 2],
+                    bytes[at * 4 + 3],
+                ])
             };
             self.proxy_casters = (0..measure.faces.len())
                 .map(|region| u64::from(word(2 * CULL_REGIONS + region)))
@@ -474,7 +479,7 @@ impl CasterCull {
     /// This frame's proxy lists, if any caster may have a proxy.
     pub fn proxy_lists(&self) -> Option<ProxyLists<'_>> {
         let lists = self.lists.as_ref()?;
-        (!self.faces.is_empty() && !self.texels.is_empty()).then(|| ProxyLists {
+        (!self.faces.is_empty() && !self.texels.is_empty()).then_some(ProxyLists {
             visible: &lists.proxy_visible,
             args: &lists.proxy_args,
             slots: self.texels.len() as u32,

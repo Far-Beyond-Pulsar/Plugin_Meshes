@@ -69,6 +69,8 @@ fn every_material_class_composes_into_every_mesh_program() {
         helio_mesh_api::SKINNING_SNIPPET,
         helio_frame_api::rays::stream::SNIPPET,
         helio_light_api::LIGHT_LIST_SNIPPET,
+        helio_light_api::LIGHT_ZBINS_SNIPPET,
+        helio_light_api::SUN_OCCLUSION_SNIPPET,
         helio_light_api::LIGHT_FORWARD_SNIPPET,
         helio_light_api::LIGHT_UNSHADOWED_SNIPPET,
         // The forward drawers light through the frame's BSDF (as

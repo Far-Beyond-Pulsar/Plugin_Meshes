@@ -1,6 +1,8 @@
 //!use helio_prelude
 //!use frame_bsdf
 //!use light_list
+//!use light_zbins
+//!use sun_occlusion
 //!use light_forward
 //!use light_visibility
 //!use specular_aa
@@ -42,9 +44,11 @@ struct Globals {
 @group(0) @binding(1) var<uniform>          globals:           Globals;
 @group(0) @binding(2) var<storage, read>    instance_data:     array<GpuInstanceData>;
 @group(0) @binding(3) var<storage, read>    compacted_indices: array<u32>;
-@group(0) @binding(4) var<storage, read>    lights:            array<GpuLight>;
-@group(0) @binding(5) var<storage, read>    tile_light_lists:  array<u32>;
-@group(0) @binding(6) var<storage, read>    tile_light_counts: array<u32>;
+@group(0) @binding(4) var<storage, read>    lights:              array<GpuLight>;
+@group(0) @binding(5) var<storage, read>    light_zbin_data:     array<u32>;
+@group(0) @binding(6) var                   sun_occlusion_maps:  texture_2d<f32>;
+@group(0) @binding(7) var<storage, read>    sun_occlusion_pages: array<u32>;
+@group(0) @binding(8) var<uniform>          sun_occlusion_frame: SunOcclusionFrame;
 // The skin cache (`helio_mesh_api::SKIN_CACHE`, `mesh_skinning`).
 @group(0) @binding(9) var<storage, read> skin_cache: array<SkinnedVertex>;
 @group(0) @binding(10) var<storage, read> skin_cache_rows: array<SkinCacheRow>;

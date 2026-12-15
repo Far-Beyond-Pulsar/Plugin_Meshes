@@ -67,7 +67,6 @@ pub struct GBufferGlobals {
     pub light_count: u32,
     pub ambient_intensity: f32,
     pub ambient_color: [f32; 4],
-    pub csm_splits: [f32; 4],
     pub debug_mode: u32,
     pub screen_width: f32,
     pub screen_height: f32,
@@ -131,13 +130,10 @@ pub struct GBufferPass {
     bind_group_1: Option<wgpu::BindGroup>,
     /// What bind group 1 was built from: the table's version, the material rows'
     /// epoch and, for the feedback pass, the frame depth it samples.
-    groups_1: helio_mats::feedback::DepthGroups<(u64, u64), Option<wgpu::TextureView>, wgpu::BindGroup>,
+    groups_1:
+        helio_mats::feedback::DepthGroups<(u64, u64), Option<wgpu::TextureView>, wgpu::BindGroup>,
     /// Per-frame globals uploaded in `prepare()`.
     globals_buf: wgpu::Buffer,
-    /// CSM cascade split distances. Must match the values used in shadow_matrices.wgsl
-    /// so that cascade selection in any shader that reads `globals.csm_splits` is
-    /// consistent with the shadow maps that were actually generated.
-    pub csm_splits: [f32; 4],
     /// Debug visualisation mode forwarded to the GBuffer shader (0 = off).
     pub debug_mode: u32,
     /// Bound for baked lighting's lightmap regions while no bake publishes
@@ -484,8 +480,6 @@ impl GBufferPass {
             bind_group_1: None,
             groups_1: Default::default(),
             globals_buf,
-            // Default CSM splits — single source of truth is helio_light_api::CSM_SPLITS.
-            csm_splits: helio_light_api::CSM_SPLITS,
             debug_mode: 0,
             no_lightmap_regions,
             lightmap_payload: false,
@@ -528,8 +522,12 @@ impl RenderPass for GBufferPass {
 
     fn name(&self) -> &'static str {
         match (self.role, self.occurrences.is_some()) {
-            (helio_mats::ProgramRole::Shading, false) if self.classic.is_some() => "GBufferClassicSources",
-            (helio_mats::ProgramRole::Feedback, false) if self.classic.is_some() => "GBufferClassicSourcesFeedback",
+            (helio_mats::ProgramRole::Shading, false) if self.classic.is_some() => {
+                "GBufferClassicSources"
+            }
+            (helio_mats::ProgramRole::Feedback, false) if self.classic.is_some() => {
+                "GBufferClassicSourcesFeedback"
+            }
             (helio_mats::ProgramRole::Shading, true) => "GBufferPortalOccurrences",
             (helio_mats::ProgramRole::Shading, false) => "GBuffer",
             (helio_mats::ProgramRole::Feedback, true) => "GBufferPortalOccurrencesFeedback",
@@ -828,8 +826,8 @@ impl RenderPass for GBufferPass {
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
         // The reference image exists only while its debug view is selected
         // (the feedback pass draws no debug view).
-        let uv_view = self.debug_mode == UV_DEBUG_MODE
-            && self.role == helio_mats::ProgramRole::Shading;
+        let uv_view =
+            self.debug_mode == UV_DEBUG_MODE && self.role == helio_mats::ProgramRole::Shading;
         if uv_view != self.uv_grid_full {
             (
                 self.uv_grid_texture,
@@ -895,7 +893,6 @@ impl RenderPass for GBufferPass {
                 .map_or(0, |lights| lights.row_capacity()),
             ambient_intensity,
             ambient_color,
-            csm_splits: self.csm_splits,
             debug_mode: self.debug_mode,
             screen_width: ctx.width as f32,
             screen_height: ctx.height as f32,
@@ -911,332 +908,362 @@ impl RenderPass for GBufferPass {
         let lists: Vec<helio_mesh_api::ClassicSourceBuffers> = self
             .classic
             .as_ref()
-            .map(|sources| sources.sources().iter().filter_map(|source| source.buffers()).collect())
+            .map(|sources| {
+                sources
+                    .sources()
+                    .iter()
+                    .filter_map(|source| source.buffers())
+                    .collect()
+            })
             .unwrap_or_default();
         if self.classic.is_some() && lists.is_empty() {
             return Ok(());
         }
-        let rounds = if self.classic.is_some() { lists.len() } else { 1 };
+        let rounds = if self.classic.is_some() {
+            lists.len()
+        } else {
+            1
+        };
         for round in 0..rounds {
-        let source = self.classic.is_some().then(|| &lists[round]);
-        let batch = ctx
-            .registry
-            .get::<crate::ObjectBatchFrameData<'_>>(helio_core::ResourceKey::new("object_batch"));
-        if source.is_none() && batch.is_none() {
-            return Ok(());
-        }
-        // What to draw: the culled instances, or their occurrences through
-        // the portal chains (with the chains' group).
-        let (instances_buffer, compacted_indices, indirect, segments, occurrence_group) =
-            if let Some(list) = source {
-                let segments = helio_mesh_api::DrawSegments {
-                    indirect: &list.indirect,
-                    counts: None,
-                    segments: &list.segments,
-                    table: &list.indirect,
-                };
-                (&list.instances, &list.visible, &list.indirect, segments, None)
-            } else if let Some(occurrences) = self.occurrences.as_mut() {
-                let Some(found) = ctx
-                    .registry
-                    .get::<helio_mesh_api::PortalOccurrenceFrameData<'_>>(
-                        helio_core::ResourceKey::new(helio_mesh_api::PORTAL_OCCURRENCES),
+            let source = self.classic.is_some().then(|| &lists[round]);
+            let batch =
+                ctx.registry
+                    .get::<crate::ObjectBatchFrameData<'_>>(helio_core::ResourceKey::new(
+                        "object_batch",
+                    ));
+            if source.is_none() && batch.is_none() {
+                return Ok(());
+            }
+            // What to draw: the culled instances, or their occurrences through
+            // the portal chains (with the chains' group).
+            let (instances_buffer, compacted_indices, indirect, segments, occurrence_group) =
+                if let Some(list) = source {
+                    let segments = helio_mesh_api::DrawSegments {
+                        indirect: &list.indirect,
+                        counts: None,
+                        segments: &list.segments,
+                        table: &list.indirect,
+                    };
+                    (
+                        &list.instances,
+                        &list.visible,
+                        &list.indirect,
+                        segments,
+                        None,
                     )
-                else {
-                    return Ok(());
-                };
-                let (Some(chains), Some(stages), Some(mask)) = (
-                    ctx.registry.buffer_binding(helio_portal_api::PORTAL_CHAINS),
-                    ctx.registry.buffer_binding(helio_portal_api::PORTAL_STAGES),
-                    ctx.registry
-                        .texture_view(helio_core::ResourceKey::new(helio_portal_api::PORTAL_MASK)),
-                ) else {
-                    return Ok(());
-                };
-                let group = occurrences
-                    .group
-                    .get_or_create(
-                        &ctx.device,
-                        &wgpu::BindGroupDescriptor {
-                            label: Some("GBuffer Occurrences BG 3"),
-                            layout: &occurrences.layout,
-                            entries: &[
-                                wgpu::BindGroupEntry {
-                                    binding: 0,
-                                    resource: found.chains.as_entire_binding(),
-                                },
-                                wgpu::BindGroupEntry {
-                                    binding: 1,
-                                    resource: chains.as_entire_binding(),
-                                },
-                                wgpu::BindGroupEntry {
-                                    binding: 2,
-                                    resource: stages.as_entire_binding(),
-                                },
-                                wgpu::BindGroupEntry {
-                                    binding: 3,
-                                    resource: wgpu::BindingResource::TextureView(mask),
-                                },
-                            ],
-                        },
+                } else if let Some(occurrences) = self.occurrences.as_mut() {
+                    let Some(found) = ctx
+                        .registry
+                        .get::<helio_mesh_api::PortalOccurrenceFrameData<'_>>(
+                            helio_core::ResourceKey::new(helio_mesh_api::PORTAL_OCCURRENCES),
+                        )
+                    else {
+                        return Ok(());
+                    };
+                    let (Some(chains), Some(stages), Some(mask)) = (
+                        ctx.registry.buffer_binding(helio_portal_api::PORTAL_CHAINS),
+                        ctx.registry.buffer_binding(helio_portal_api::PORTAL_STAGES),
+                        ctx.registry.texture_view(helio_core::ResourceKey::new(
+                            helio_portal_api::PORTAL_MASK,
+                        )),
+                    ) else {
+                        return Ok(());
+                    };
+                    let group = occurrences
+                        .group
+                        .get_or_create(
+                            &ctx.device,
+                            &wgpu::BindGroupDescriptor {
+                                label: Some("GBuffer Occurrences BG 3"),
+                                layout: &occurrences.layout,
+                                entries: &[
+                                    wgpu::BindGroupEntry {
+                                        binding: 0,
+                                        resource: found.chains.as_entire_binding(),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 1,
+                                        resource: chains.as_entire_binding(),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 2,
+                                        resource: stages.as_entire_binding(),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 3,
+                                        resource: wgpu::BindingResource::TextureView(mask),
+                                    },
+                                ],
+                            },
+                        )
+                        .clone();
+                    (
+                        batch.expect("the batch").instances,
+                        found.instances,
+                        found.indirect,
+                        found.segments,
+                        Some(group),
                     )
-                    .clone();
-                (
-                    batch.expect("the batch").instances,
-                    found.instances,
-                    found.indirect,
-                    found.segments,
-                    Some(group),
-                )
-            } else {
-                let Some(culled) = ctx.registry.get::<crate::CulledBatchFrameData<'_>>(
-                    helio_core::ResourceKey::new("culled_batch"),
-                ) else {
-                    return Ok(());
+                } else {
+                    let Some(culled) = ctx.registry.get::<crate::CulledBatchFrameData<'_>>(
+                        helio_core::ResourceKey::new("culled_batch"),
+                    ) else {
+                        return Ok(());
+                    };
+                    (
+                        batch.expect("the batch").instances,
+                        culled.compacted_indices,
+                        culled.indirect,
+                        culled.segments,
+                        None,
+                    )
                 };
-                (
-                    batch.expect("the batch").instances,
-                    culled.compacted_indices,
-                    culled.indirect,
-                    culled.segments,
-                    None,
-                )
+            let (max_draws, draw_count) = batch.map_or((0, None), |batch| batch.all_draws());
+            if max_draws == 0 && source.is_none() {
+                return Ok(());
+            }
+            if source.is_some() && segments.is_empty() {
+                continue;
+            }
+            // The materials' texture table, or the stand-in without them.
+            let stand_in = self
+                .stand_in
+                .get_or_insert_with(|| helio_mats::MaterialStandIn::new(&ctx.device, ctx.queue));
+            let material_textures = ctx
+                .registry
+                .get::<helio_mats::MaterialTextureBindings<'_>>(helio_mats::material_textures())
+                .unwrap_or_else(|| stand_in.textures());
+            if self.role == helio_mats::ProgramRole::Feedback
+                && helio_mats::feedback::skips(ctx.registry)
+            {
+                // Not a render the feedback pass runs in (its cadence, off, or a
+                // multiview frame).
+                return Ok(());
+            }
+            let Some(vertices_handle) = ctx.scene_buffers.get(helio_mesh_api::MESH_VERTICES.key())
+            else {
+                return Ok(());
             };
-        let (max_draws, draw_count) = batch.map_or((0, None), |batch| batch.all_draws());
-        if max_draws == 0 && source.is_none() {
-            return Ok(());
-        }
-        if source.is_some() && segments.is_empty() {
-            continue;
-        }
-        // The materials' texture table, or the stand-in without them.
-        let stand_in = self
-            .stand_in
-            .get_or_insert_with(|| helio_mats::MaterialStandIn::new(&ctx.device, ctx.queue));
-        let material_textures = ctx
-            .registry
-            .get::<helio_mats::MaterialTextureBindings<'_>>(helio_mats::material_textures())
-            .unwrap_or_else(|| stand_in.textures());
-        if self.role == helio_mats::ProgramRole::Feedback && helio_mats::feedback::skips(ctx.registry) {
-            // Not a render the feedback pass runs in (its cadence, off, or a
-            // multiview frame).
-            return Ok(());
-        }
-        let Some(vertices_handle) = ctx.scene_buffers.get(helio_mesh_api::MESH_VERTICES.key())
-        else {
-            return Ok(());
-        };
-        let Some(indices_handle) = ctx.scene_buffers.get(helio_mesh_api::MESH_INDICES.key()) else {
-            return Ok(());
-        };
-        let vertices = &vertices_handle.buffer;
-        let indices = &indices_handle.buffer;
+            let Some(indices_handle) = ctx.scene_buffers.get(helio_mesh_api::MESH_INDICES.key())
+            else {
+                return Ok(());
+            };
+            let vertices = &vertices_handle.buffer;
+            let indices = &indices_handle.buffer;
 
-        // Rebuild bind group 0 when camera or instances buffers change (GrowableBuffer realloc).
-        let coord_spaces = ctx
-            .registry
-            .get::<helio_core::CoordinateSpacesFrameData<'_>>(
-                helio_core::resource_keys::coordinate_spaces(),
+            // Rebuild bind group 0 when camera or instances buffers change (GrowableBuffer realloc).
+            let coord_spaces = ctx
+                .registry
+                .get::<helio_core::CoordinateSpacesFrameData<'_>>(
+                    helio_core::resource_keys::coordinate_spaces(),
+                );
+            let coordinate_spaces_buf = coord_spaces
+                .map(|c| c.coordinate_spaces)
+                .unwrap_or(ctx.camera);
+            let coordinate_spaces_prev_buf = coord_spaces
+                .map(|c| c.coordinate_spaces_prev)
+                .unwrap_or(ctx.camera);
+            let skin_handle = ctx.scene_buffers.get(helio_mesh_api::SKIN_CACHE.key());
+            let palette_handle = ctx.scene_buffers.get(helio_mesh_api::SKIN_CACHE_ROWS.key());
+            let skin_buf = skin_handle
+                .map(|handle| &handle.buffer)
+                .unwrap_or(&self.fallback_skeletal_storage);
+            let palette_buf = palette_handle
+                .map(|handle| &handle.buffer)
+                .unwrap_or(&self.fallback_skeletal_storage);
+            // Baked lighting's lightmap regions, while a bake publishes them.
+            let lightmap_regions = ctx
+                .registry
+                .buffer_binding(helio_bake_api::LIGHTMAP_REGIONS)
+                .unwrap_or(&self.no_lightmap_regions);
+            let key = [
+                ctx.camera.clone(),
+                instances_buffer.clone(),
+                lightmap_regions.clone(),
+                compacted_indices.clone(),
+                coordinate_spaces_buf.clone(),
+                coordinate_spaces_prev_buf.clone(),
+                skin_buf.clone(),
+                palette_buf.clone(),
+            ];
+            if self.bind_group_0_key.as_ref() != Some(&key) {
+                log::debug!("GBuffer: rebuilding bind group 0 (buffers changed)");
+                self.bind_group_0 =
+                    Some(ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("GBuffer BG 0"),
+                        layout: &self.bind_group_layout_0,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: ctx.camera.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: self.globals_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: instances_buffer.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: lightmap_regions.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 4,
+                                resource: compacted_indices.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 5,
+                                resource: coordinate_spaces_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 6,
+                                resource: coordinate_spaces_prev_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 7,
+                                resource: skin_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 8,
+                                resource: palette_buf.as_entire_binding(),
+                            },
+                        ],
+                    }));
+                self.bind_group_0_key = Some(key);
+            }
+
+            // Material rows are SceneDB component data.  The pass resolves the
+            // component column by key; it must not consume a renderer-owned
+            // material table hidden inside ResourceRegistry.
+            let materials_handle = ctx.scene_buffers.get(helio_mats::MATERIALS.key());
+            let materials_buf = materials_handle
+                .map(|handle| &handle.buffer)
+                .unwrap_or(stand_in.rows());
+            let materials_epoch = materials_handle.map(|handle| handle.epoch).unwrap_or(0);
+
+            // Rebuild bind group 1 when material textures version changes (or the
+            // frame depth the feedback pass samples is another view).
+            let feedback = self.role == helio_mats::ProgramRole::Feedback;
+            let bound = (
+                material_textures.version,
+                materials_epoch,
+                feedback.then(|| ctx.depth.clone()),
             );
-        let coordinate_spaces_buf = coord_spaces
-            .map(|c| c.coordinate_spaces)
-            .unwrap_or(ctx.camera);
-        let coordinate_spaces_prev_buf = coord_spaces
-            .map(|c| c.coordinate_spaces_prev)
-            .unwrap_or(ctx.camera);
-        let skin_handle = ctx.scene_buffers.get(helio_mesh_api::SKIN_CACHE.key());
-        let palette_handle = ctx.scene_buffers.get(helio_mesh_api::SKIN_CACHE_ROWS.key());
-        let skin_buf = skin_handle
-            .map(|handle| &handle.buffer)
-            .unwrap_or(&self.fallback_skeletal_storage);
-        let palette_buf = palette_handle
-            .map(|handle| &handle.buffer)
-            .unwrap_or(&self.fallback_skeletal_storage);
-        // Baked lighting's lightmap regions, while a bake publishes them.
-        let lightmap_regions = ctx
-            .registry
-            .buffer_binding(helio_bake_api::LIGHTMAP_REGIONS)
-            .unwrap_or(&self.no_lightmap_regions);
-        let key = [
-            ctx.camera.clone(),
-            instances_buffer.clone(),
-            lightmap_regions.clone(),
-            compacted_indices.clone(),
-            coordinate_spaces_buf.clone(),
-            coordinate_spaces_prev_buf.clone(),
-            skin_buf.clone(),
-            palette_buf.clone(),
-        ];
-        if self.bind_group_0_key.as_ref() != Some(&key) {
-            log::debug!("GBuffer: rebuilding bind group 0 (buffers changed)");
-            self.bind_group_0 = Some(ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("GBuffer BG 0"),
-                layout: &self.bind_group_layout_0,
-                entries: &[
+            let cached = self.groups_1.get((bound.0, bound.1), &bound.2);
+            if let Some(group) = cached {
+                self.bind_group_1 = Some(group);
+            } else {
+                log::debug!("GBuffer: rebuilding bind group 1 (material textures version changed)");
+                let mut entries = vec![
                     wgpu::BindGroupEntry {
                         binding: 0,
-                        resource: ctx.camera.as_entire_binding(),
+                        resource: materials_buf.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
-                        resource: self.globals_buf.as_entire_binding(),
+                        resource: material_textures.material_textures.as_entire_binding(),
                     },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: instances_buffer.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: lightmap_regions.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: compacted_indices.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: coordinate_spaces_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 6,
-                        resource: coordinate_spaces_prev_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 7,
-                        resource: skin_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 8,
-                        resource: palette_buf.as_entire_binding(),
-                    },
-                ],
-            }));
-            self.bind_group_0_key = Some(key);
-        }
-
-        // Material rows are SceneDB component data.  The pass resolves the
-        // component column by key; it must not consume a renderer-owned
-        // material table hidden inside ResourceRegistry.
-        let materials_handle = ctx.scene_buffers.get(helio_mats::MATERIALS.key());
-        let materials_buf = materials_handle
-            .map(|handle| &handle.buffer)
-            .unwrap_or(stand_in.rows());
-        let materials_epoch = materials_handle.map(|handle| handle.epoch).unwrap_or(0);
-
-        // Rebuild bind group 1 when material textures version changes (or the
-        // frame depth the feedback pass samples is another view).
-        let feedback = self.role == helio_mats::ProgramRole::Feedback;
-        let bound = (
-            material_textures.version,
-            materials_epoch,
-            feedback.then(|| ctx.depth.clone()),
-        );
-        let cached = self.groups_1.get((bound.0, bound.1), &bound.2);
-        if let Some(group) = cached {
-            self.bind_group_1 = Some(group);
-        } else {
-            log::debug!("GBuffer: rebuilding bind group 1 (material textures version changed)");
-            let mut entries = vec![
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: materials_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: material_textures.material_textures.as_entire_binding(),
-                },
-            ];
-            self.material_binding.append_bind_group_entries(
-                &mut entries,
-                2,
-                material_textures.texture_views,
-                material_textures.sampler,
-                material_textures.entries,
-                material_textures.graph_textures,
-            );
-            if feedback {
-                // The demand buffer and the guard's inputs: only the feedback
-                // pass records.
-                self.material_binding.append_feedback_bind_group_entries(
+                ];
+                self.material_binding.append_bind_group_entries(
                     &mut entries,
                     2,
-                    &material_textures,
-                    ctx.depth,
+                    material_textures.texture_views,
+                    material_textures.sampler,
+                    material_textures.entries,
+                    material_textures.graph_textures,
                 );
-            }
-            let group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("GBuffer BG 1"),
-                layout: &self.bind_group_layout_1,
-                entries: &entries,
-            });
-            self.groups_1.insert((bound.0, bound.1), bound.2, group.clone());
-            self.bind_group_1 = Some(group);
-        }
-
-        // The slot indexes `compacted_indices`.
-        let slots = self
-            .draw_slots
-            .buffer(&ctx.device, DrawSlots::len_of(compacted_indices.size(), 4))
-            .clone();
-
-        let mut pass = ctx.render_cmds().unwrap();
-        pass.set_bind_group(0, self.bind_group_0.as_ref().unwrap(), &[]);
-        pass.set_bind_group(1, self.bind_group_1.as_ref().unwrap(), &[]);
-        if feedback {
-            // A fraction of the frame's resolution, each pixel standing for
-            // one texel of its block this frame (`helio_mats::feedback`).
-            let [x, y, width, height] = helio_mats::feedback::viewport_for(
-                self.feedback_layout,
-                ctx.width,
-                ctx.height,
-                material_textures.feedback_origin,
-            );
-            pass.set_viewport(x, y, width, height, 0.0, 1.0);
-        } else {
-            pass.set_bind_group(2, &self.uv_grid_bind_group, &[]);
-        }
-        if let Some(group) = occurrence_group.as_ref() {
-            pass.set_bind_group(3, group, &[]);
-        }
-        pass.set_vertex_buffer(0, vertices.slice(..));
-        pass.set_vertex_buffer(1, slots.slice(..));
-        pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
-
-        // One draw per material segment, at its fixed offset with this
-        // frame's GPU count (see `DrawSegments`).
-        if segments.is_empty() {
-            // No material key read back yet (the first frames): draw every
-            // group with the default PBR pipeline.
-            let key = RadiantShaderKey {
-                template_id: 0,
-                graph_hash: 0,
-                feature_flags: 0,
-            };
-            if let Some(pipeline) = self.drawable_pipeline(&ctx.device, key) {
-                pass.set_pipeline(pipeline);
-                multi_draw_indexed_indirect(&mut pass, indirect, 0, max_draws, draw_count);
                 if feedback {
-                    helio_mats::feedback::note_drawn_at(ctx.registry, self.feedback_layout.divisor);
+                    // The demand buffer and the guard's inputs: only the feedback
+                    // pass records.
+                    self.material_binding.append_feedback_bind_group_entries(
+                        &mut entries,
+                        2,
+                        &material_textures,
+                        ctx.depth,
+                    );
                 }
+                let group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("GBuffer BG 1"),
+                    layout: &self.bind_group_layout_1,
+                    entries: &entries,
+                });
+                self.groups_1
+                    .insert((bound.0, bound.1), bound.2, group.clone());
+                self.bind_group_1 = Some(group);
             }
-        } else {
-            for (index, segment) in segments.in_bucket(helio_mesh_api::ShadingBucket::Opaque) {
+
+            // The slot indexes `compacted_indices`.
+            let slots = self
+                .draw_slots
+                .buffer(&ctx.device, DrawSlots::len_of(compacted_indices.size(), 4))
+                .clone();
+
+            let mut pass = ctx.render_cmds().unwrap();
+            pass.set_bind_group(0, self.bind_group_0.as_ref().unwrap(), &[]);
+            pass.set_bind_group(1, self.bind_group_1.as_ref().unwrap(), &[]);
+            if feedback {
+                // A fraction of the frame's resolution, each pixel standing for
+                // one texel of its block this frame (`helio_mats::feedback`).
+                let [x, y, width, height] = helio_mats::feedback::viewport_for(
+                    self.feedback_layout,
+                    ctx.width,
+                    ctx.height,
+                    material_textures.feedback_origin,
+                );
+                pass.set_viewport(x, y, width, height, 0.0, 1.0);
+            } else {
+                pass.set_bind_group(2, &self.uv_grid_bind_group, &[]);
+            }
+            if let Some(group) = occurrence_group.as_ref() {
+                pass.set_bind_group(3, group, &[]);
+            }
+            pass.set_vertex_buffer(0, vertices.slice(..));
+            pass.set_vertex_buffer(1, slots.slice(..));
+            pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
+
+            // One draw per material segment, at its fixed offset with this
+            // frame's GPU count (see `DrawSegments`).
+            if segments.is_empty() {
+                // No material key read back yet (the first frames): draw every
+                // group with the default PBR pipeline.
                 let key = RadiantShaderKey {
-                    template_id: segment.template_class(),
-                    graph_hash: segment.graph_hash,
-                    feature_flags: segment.raster_flags(),
+                    template_id: 0,
+                    graph_hash: 0,
+                    feature_flags: 0,
                 };
-                // A variant still compiling draws with the default material's
-                // pipeline, and with nothing before that one is ready.
                 if let Some(pipeline) = self.drawable_pipeline(&ctx.device, key) {
                     pass.set_pipeline(pipeline);
-                    segments.draw(&mut pass, index);
+                    multi_draw_indexed_indirect(&mut pass, indirect, 0, max_draws, draw_count);
                     if feedback {
-                        helio_mats::feedback::note_drawn_at(ctx.registry, self.feedback_layout.divisor);
+                        helio_mats::feedback::note_drawn_at(
+                            ctx.registry,
+                            self.feedback_layout.divisor,
+                        );
+                    }
+                }
+            } else {
+                for (index, segment) in segments.in_bucket(helio_mesh_api::ShadingBucket::Opaque) {
+                    let key = RadiantShaderKey {
+                        template_id: segment.template_class(),
+                        graph_hash: segment.graph_hash,
+                        feature_flags: segment.raster_flags(),
+                    };
+                    // A variant still compiling draws with the default material's
+                    // pipeline, and with nothing before that one is ready.
+                    if let Some(pipeline) = self.drawable_pipeline(&ctx.device, key) {
+                        pass.set_pipeline(pipeline);
+                        segments.draw(&mut pass, index);
+                        if feedback {
+                            helio_mats::feedback::note_drawn_at(
+                                ctx.registry,
+                                self.feedback_layout.divisor,
+                            );
+                        }
                     }
                 }
             }
-        }
         }
         Ok(())
     }
@@ -1446,14 +1473,13 @@ impl GBufferPass {
                     specular_aa[0],
                     specular_aa[1],
                     ("MESH_DISSOLVE_BAND", f64::from(dissolve_band)),
-                    (
-                        "MESH_HASHED_ALPHA",
-                        if hashed_alpha { 1.0 } else { 0.0 },
-                    ),
+                    ("MESH_HASHED_ALPHA", if hashed_alpha { 1.0 } else { 0.0 }),
                 ];
                 if feedback {
                     // The pass's pixels are larger than the frame's.
-                    fragment_constants.extend(helio_mats::feedback::fragment_constants_for(feedback_layout));
+                    fragment_constants.extend(helio_mats::feedback::fragment_constants_for(
+                        feedback_layout,
+                    ));
                 }
                 let color_targets = helio_frame_api::gbuffer::color_targets();
                 let source = helio_mats::radiant::compose_program(
@@ -1482,10 +1508,7 @@ impl GBufferPass {
                             entry_point: Some(vertex_entry),
                             compilation_options: wgpu::PipelineCompilationOptions {
                                 constants: &[
-                                    (
-                                        "LIGHTMAP_PAYLOAD",
-                                        if lightmap_payload { 1.0 } else { 0.0 },
-                                    ),
+                                    ("LIGHTMAP_PAYLOAD", if lightmap_payload { 1.0 } else { 0.0 }),
                                     ("MESH_SWITCH_PIXELS", f64::from(switch_pixels)),
                                     ("MESH_DISSOLVE_BAND", f64::from(dissolve_band)),
                                 ],
@@ -1671,7 +1694,11 @@ pub fn create_material_bgl(
     ];
     material_binding.append_layout_entries(&mut entries, 2, wgpu::ShaderStages::FRAGMENT);
     if role == helio_mats::ProgramRole::Feedback {
-        material_binding.append_feedback_layout_entries(&mut entries, 2, wgpu::ShaderStages::FRAGMENT);
+        material_binding.append_feedback_layout_entries(
+            &mut entries,
+            2,
+            wgpu::ShaderStages::FRAGMENT,
+        );
     }
 
     device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {

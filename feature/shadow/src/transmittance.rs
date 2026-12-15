@@ -1,91 +1,34 @@
-//! Coloured shadow transmittance for translucent casters (stained glass).
+//! Coloured shadow transmittance drawer for translucent mesh casters (stained glass).
 //!
-//! Opaque casters write the depth atlases; transparent-only static casters
-//! are drawn here instead, into an `Rgba16Float` array with one layer per
-//! atlas face: rgb is 1 minus the product of every pane's transmittance in
-//! front of the nearest opaque occluder, alpha 1 minus the nearest pane's
-//! depth. Zero therefore means unfiltered, so fresh layers need no clear. Lighting
-//! and volumetric fog multiply a light by rgb for receivers behind that
-//! depth, so sunlight through a window arrives coloured.
+//! Draws transparent-only static mesh casters into the transmittance atlas
+//! owned and cleared by `lights`'s `ShadowAtlasPass`.
 
 use helio_core::{CommandRecorder, RenderCmds};
 
-/// Graph key under which the transmittance array view is published.
 pub const TRANSMITTANCE_KEY: &str = helio_light_api::SHADOW_TRANSMITTANCE;
-pub const TRANSMITTANCE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+pub const TRANSMITTANCE_FORMAT: wgpu::TextureFormat = helio_light_api::SHADOW_TRANSMITTANCE_FORMAT;
 
-pub(crate) struct Transmittance {
+pub(crate) struct TransmittanceDrawer {
     pipeline: helio_core::shader::DeferredRender,
-    clear_pipeline: helio_core::shader::DeferredRender,
     bgl_1: wgpu::BindGroupLayout,
     params: wgpu::Buffer,
-    pub(crate) view: wgpu::TextureView,
-    face_views: Box<[wgpu::TextureView]>,
-    /// Whether each face may hold a pane from its last render. A face that
-    /// does not is all zero (textures start zeroed, and emptied faces are
-    /// cleared once), so re-rendering it with no translucent caster is skipped.
+    depth_scale_written: f32,
     bg_1: Option<wgpu::BindGroup>,
     bg_1_key: Option<(wgpu::Buffer, wgpu::TextureView)>,
 }
 
-impl Transmittance {
-    pub(crate) fn new(
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        bgl_0: &wgpu::BindGroupLayout,
-        atlas_size: u32,
-        layers: u32,
-    ) -> Self {
-        // Half the depth resolution: the tint is low-frequency next to the
-        // shadow edge itself, and the opaque edge still comes from the depth.
-        let size = (atlas_size / 2).max(1);
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Shadow/Transmittance"),
-            size: wgpu::Extent3d {
-                width: size,
-                height: size,
-                depth_or_array_layers: layers,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: TRANSMITTANCE_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let view = texture.create_view(&wgpu::TextureViewDescriptor {
-            label: Some("Shadow/Transmittance Array"),
-            dimension: Some(wgpu::TextureViewDimension::D2Array),
-            ..Default::default()
-        });
-        let face_views = (0..layers)
-            .map(|layer| {
-                texture.create_view(&wgpu::TextureViewDescriptor {
-                    label: Some("Shadow/TransmittanceFace"),
-                    dimension: Some(wgpu::TextureViewDimension::D2),
-                    base_array_layer: layer,
-                    array_layer_count: Some(1),
-                    ..Default::default()
-                })
-            })
-            .collect();
-
+impl TransmittanceDrawer {
+    pub(crate) fn new(device: &wgpu::Device, bgl_0: &wgpu::BindGroupLayout) -> Self {
         let params = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Shadow/TransmittanceParams"),
+            label: Some("MeshShadow/TransmittanceParams"),
             size: 16,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let depth_scale = atlas_size as f32 / size as f32;
-        queue.write_buffer(
-            &params,
-            0,
-            bytemuck::cast_slice(&[depth_scale, 0.0, 0.0, 0.0]),
-        );
 
         let fs = wgpu::ShaderStages::FRAGMENT;
         let bgl_1 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("Shadow/Transmittance BGL 1"),
+            label: Some("MeshShadow/Transmittance BGL 1"),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
@@ -122,7 +65,7 @@ impl Transmittance {
 
         let shader = helio_core::shader::module_with(
             device,
-            "Shadow/Transmittance",
+            "MeshShadow/Transmittance",
             helio_core::include_wgsl!("../shaders/shadow_transmittance.wgsl"),
             &[
                 helio_mats::MATERIAL_ROW_SNIPPET,
@@ -133,14 +76,14 @@ impl Transmittance {
             ],
         );
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("Shadow/Transmittance PL"),
+            label: Some("MeshShadow/Transmittance PL"),
             bind_group_layouts: &[Some(bgl_0), Some(&bgl_1)],
             immediate_size: 0,
         });
         let pipeline = helio_core::shader::create_render_pipeline_deferred(
-            &device,
+            device,
             wgpu::RenderPipelineDescriptor {
-                label: Some("Shadow/Transmittance Pipeline"),
+                label: Some("MeshShadow/Transmittance Pipeline"),
                 layout: Some(&layout),
                 vertex: wgpu::VertexState {
                     module: &shader,
@@ -162,14 +105,11 @@ impl Transmittance {
                     targets: &[Some(wgpu::ColorTargetState {
                         format: TRANSMITTANCE_FORMAT,
                         blend: Some(wgpu::BlendState {
-                            // rgb = 1 - T: src (1 - dst) + dst = 1 - T_src T_dst,
-                            // so panes in series multiply.
                             color: wgpu::BlendComponent {
                                 src_factor: wgpu::BlendFactor::OneMinusDst,
                                 dst_factor: wgpu::BlendFactor::One,
                                 operation: wgpu::BlendOperation::Add,
                             },
-                            // a = 1 - nearest pane depth.
                             alpha: wgpu::BlendComponent {
                                 src_factor: wgpu::BlendFactor::One,
                                 dst_factor: wgpu::BlendFactor::One,
@@ -181,7 +121,6 @@ impl Transmittance {
                 }),
                 primitive: wgpu::PrimitiveState {
                     topology: wgpu::PrimitiveTopology::TriangleList,
-                    // Panes are single sheets: both sides filter the light.
                     cull_mode: None,
                     ..Default::default()
                 },
@@ -192,68 +131,24 @@ impl Transmittance {
             },
         );
 
-        let clear_source = format!(
-            "{}\n@fragment fn fs_clear() -> @location(0) vec4f {{ return vec4f(0); }}",
-            include_str!("../shaders/transmittance_clear.wgsl")
-        );
-        let clear_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Clear transmission tile"),
-            source: wgpu::ShaderSource::Wgsl(clear_source.into()),
-        });
-        let clear_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: None,
-            bind_group_layouts: &[Some(bgl_0)],
-            immediate_size: 0,
-        });
-        let clear_pipeline = helio_core::shader::create_render_pipeline_deferred(
-            &device,
-            wgpu::RenderPipelineDescriptor {
-                label: Some("Clear transmission tile"),
-                layout: Some(&clear_layout),
-                vertex: wgpu::VertexState {
-                    module: &clear_shader,
-                    entry_point: Some("vs_main"),
-                    compilation_options: Default::default(),
-                    buffers: &[],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &clear_shader,
-                    entry_point: Some("fs_clear"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: TRANSMITTANCE_FORMAT,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                primitive: Default::default(),
-                depth_stencil: None,
-                multisample: Default::default(),
-                multiview_mask: None,
-                cache: None,
-            },
-        );
-
         Self {
             pipeline,
-            clear_pipeline,
             bgl_1,
             params,
-            view,
-            face_views,
+            depth_scale_written: 0.0,
             bg_1: None,
             bg_1_key: None,
         }
     }
 
-    fn clear_face<'e>(
-        face_view: &wgpu::TextureView,
+    fn open_target<'e>(
+        target_view: &wgpu::TextureView,
         cmds: &'e mut CommandRecorder<'_>,
     ) -> RenderCmds<'e> {
         cmds.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("Shadow/Transmittance"),
+            label: Some("MeshShadow/Transmittance"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: face_view,
+                view: target_view,
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
@@ -268,16 +163,16 @@ impl Transmittance {
         })
     }
 
-    /// Re-renders one face: clear to white, then every translucent static
-    /// caster the static depth does not hide.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn render_face(
         &mut self,
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         cmds: &mut CommandRecorder<'_>,
+        atlas_size: u32,
+        target_view: &wgpu::TextureView,
         materials: Option<&wgpu::Buffer>,
         bg_0: &wgpu::BindGroup,
-        face: usize,
         dyn_offset: u32,
         static_depth: &wgpu::TextureView,
         indirect: &wgpu::Buffer,
@@ -286,36 +181,25 @@ impl Transmittance {
         vertices: &wgpu::Buffer,
         slots: &wgpu::Buffer,
         indices: &wgpu::Buffer,
-        tile: Option<[u32; 3]>,
+        tile: [u32; 3],
     ) {
-        if face >= self.face_views.len() {
-            return;
-        }
-        // Clear only this tile; other cached transmissions share the layer.
-        {
-            let mut pass = Self::clear_face(&self.face_views[face], cmds);
-            if let Some([x, y, size]) = tile {
-                pass.set_viewport(
-                    (x / 2) as f32,
-                    (y / 2) as f32,
-                    (size / 2) as f32,
-                    (size / 2) as f32,
-                    0.0,
-                    1.0,
-                );
-                pass.set_scissor_rect(x / 2, y / 2, (size / 2).max(1), (size / 2).max(1));
-            }
-            pass.set_pipeline(&self.clear_pipeline);
-            pass.set_bind_group(0, bg_0, &[dyn_offset]);
-            pass.draw(0..3, 0..1);
-        }
         let (Some(materials), true) = (materials, draw_count > 0) else {
             return;
         };
+        let half_size = (atlas_size / 2).max(1);
+        let depth_scale = atlas_size as f32 / half_size as f32;
+        if (self.depth_scale_written - depth_scale).abs() > 1e-6 {
+            queue.write_buffer(
+                &self.params,
+                0,
+                bytemuck::cast_slice(&[depth_scale, 0.0, 0.0, 0.0]),
+            );
+            self.depth_scale_written = depth_scale;
+        }
         let key = (materials.clone(), static_depth.clone());
         if self.bg_1_key.as_ref() != Some(&key) {
             self.bg_1 = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("Shadow/Transmittance BG 1"),
+                label: Some("MeshShadow/Transmittance BG 1"),
                 layout: &self.bgl_1,
                 entries: &[
                     wgpu::BindGroupEntry {
@@ -334,18 +218,17 @@ impl Transmittance {
             }));
             self.bg_1_key = Some(key);
         }
-        let mut pass = Self::clear_face(&self.face_views[face], cmds);
-        if let Some([x, y, size]) = tile {
-            pass.set_viewport(
-                (x / 2) as f32,
-                (y / 2) as f32,
-                (size / 2) as f32,
-                (size / 2) as f32,
-                0.0,
-                1.0,
-            );
-            pass.set_scissor_rect(x / 2, y / 2, (size / 2).max(1), (size / 2).max(1));
-        }
+        let [x, y, size] = tile;
+        let mut pass = Self::open_target(target_view, cmds);
+        pass.set_viewport(
+            (x / 2) as f32,
+            (y / 2) as f32,
+            (size / 2) as f32,
+            (size / 2) as f32,
+            0.0,
+            1.0,
+        );
+        pass.set_scissor_rect(x / 2, y / 2, (size / 2).max(1), (size / 2).max(1));
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, bg_0, &[dyn_offset]);
         pass.set_bind_group(1, self.bg_1.as_ref().unwrap(), &[]);

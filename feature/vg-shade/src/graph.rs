@@ -47,7 +47,11 @@ impl VgShadeSources {
         templates: Option<helio_mats::SharedTemplateRegistry>,
         owned: Option<helio_mesh_api::OwnedGeometryLink>,
     ) -> Self {
-        Self { queue: queue.clone(), kernels: VgShadeKernels::new(device, queue, templates), owned }
+        Self {
+            queue: queue.clone(),
+            kernels: VgShadeKernels::new(device, queue, templates),
+            owned,
+        }
     }
 }
 
@@ -232,7 +236,12 @@ fn painted_mode(debug_mode: u32) -> Option<u32> {
 impl VgShadePass {
     /// `has_dense`: a `VgDensePass` precedes this one (declares the ordering).
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, has_dense: bool) -> Self {
-        Self::for_run(device, has_dense, &VgRun::DIRECT, &VgShadeSources::new(device, queue, None, None))
+        Self::for_run(
+            device,
+            has_dense,
+            &VgRun::DIRECT,
+            &VgShadeSources::new(device, queue, None, None),
+        )
     }
 
     /// The shading of `run` (a run drawn through another space tags its
@@ -441,7 +450,6 @@ impl RenderPass for VgShadePass {
                 .map_or(0, |lights| lights.row_capacity()),
             ambient_intensity,
             ambient_color,
-            csm_splits: helio_light_api::CSM_SPLITS,
             debug_mode: self.debug_mode,
             screen_width: ctx.width as f32,
             screen_height: ctx.height as f32,

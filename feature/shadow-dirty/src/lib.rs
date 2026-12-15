@@ -10,11 +10,11 @@ use std::sync::Arc;
 
 /// Maximum shadow atlas faces.  Must match `MAX_FACES` in the WGSL shader and
 /// `MAX_SHADOW_FACES` in `helio-pass-shadow`.
-const MAX_SHADOW_FACES: usize = helio_light_api::MAX_SHADOW_FACES as usize;
+const MAX_SHADOW_FACES: usize = helio_light_api::MAX_SHADOW_FACES;
 
 /// Regions of `face_geom_count_buf`, each `MAX_SHADOW_FACES` `u32`s: the
 /// movable, static and transmissive caster counts, in that order.
-pub const FACE_GEOM_COUNT_REGIONS: usize = 3;
+pub const FACE_GEOM_COUNT_REGIONS: usize = helio_light_api::FACE_GEOM_COUNT_REGIONS;
 
 const WORKGROUP_SIZE: u32 = 64;
 
@@ -76,6 +76,8 @@ pub struct ShadowDirtyPass {
 
     /// Per-caster flags written by ShadowMatrixPass when a light matrix changes.
     light_dirty_buf: Arc<wgpu::Buffer>,
+    /// Kind-neutral control channel back to `ShadowAtlasPass`.
+    control: helio_light_api::ShadowAtlasControl,
 
     /// Bind group (lazy; rebuilt whenever the `instances` or `shadow_mats` buffer
     /// pointer changes due to `GrowableBuffer` reallocation).
@@ -91,8 +93,14 @@ pub struct ShadowDirtyPass {
 }
 
 impl ShadowDirtyPass {
-    /// Allocate all GPU resources.  Pass the shared buffers to `ShadowPass::new()`.
-    pub fn new(device: &wgpu::Device, light_dirty_buf: Arc<wgpu::Buffer>) -> Self {
+    /// Creates the dirty-face detector over the lights plugin's shared dirty
+    /// buffers and atlas control channel.
+    pub fn new(
+        device: &wgpu::Device,
+        light_dirty_buf: Arc<wgpu::Buffer>,
+        dirty_buffers: helio_light_api::ShadowDirtyBuffers,
+        control: helio_light_api::ShadowAtlasControl,
+    ) -> Self {
         // ── Shader ────────────────────────────────────────────────────────────
         let shader = helio_core::shader::module_with(
             device,
@@ -287,7 +295,7 @@ impl ShadowDirtyPass {
 
         let pipeline = |entry_point: &'static str| {
             helio_core::shader::create_compute_pipeline_deferred(
-                &device,
+                device,
                 wgpu::ComputePipelineDescriptor {
                     label: Some(entry_point),
                     layout: Some(&pl),
@@ -335,36 +343,9 @@ impl ShadowDirtyPass {
             },
         );
 
-        // face_dirty: one atomic<u32> per shadow face. Cleared by the command
-        // encoder before the compute dispatch, which provides ordering across
-        // every workgroup (a shader workgroup barrier cannot do that).
-        let face_dirty_buf = Arc::new(device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("ShadowDirty/FaceDirty"),
-            size: (MAX_SHADOW_FACES * 4) as u64,
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::INDIRECT
-                | wgpu::BufferUsages::COPY_SRC
-                | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        }));
-
-        // face_geom_count: one u32 per shadow face in each of the movable,
-        // static and transmissive regions. Written by this shader, read by ShadowPass.
-        let face_geom_count_buf = Arc::new(device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("ShadowDirty/FaceGeomCount"),
-            size: (FACE_GEOM_COUNT_REGIONS * MAX_SHADOW_FACES * 4) as u64,
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::INDIRECT
-                | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        }));
-
-        let face_pages_buf = Arc::new(device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("ShadowDirty/FacePages"),
-            size: (MAX_SHADOW_FACES * 8) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        }));
+        let face_dirty_buf = dirty_buffers.face_dirty;
+        let face_geom_count_buf = dirty_buffers.face_geom_count;
+        let face_pages_buf = dirty_buffers.face_pages;
 
         // One `Changed` (48 bytes) per movable draw slot; grown with the draw
         // capacity in `execute`.
@@ -400,6 +381,7 @@ impl ShadowDirtyPass {
             face_pages_buf,
             pages: true,
             light_dirty_buf,
+            control,
             bind_group: None,
             bind_group_key: None,
         }
@@ -466,6 +448,14 @@ impl RenderPass for ShadowDirtyPass {
         else {
             return Ok(());
         };
+        // Publish caster generation and translucency hints before `ShadowAtlasPass` schedules.
+        self.control
+            .set_static_generation(batch.shadow_static_generation);
+        self.control
+            .set_has_transmissive(batch.readback_shadow_transmissive_draw_count > 0);
+        self.control
+            .set_spread_capable(batch.shadow_static_draws().0 > 0);
+
         // Every movable draw the batch can produce this frame; the live count
         // is read on the GPU.
         let draw_capacity = batch.group_capacity;

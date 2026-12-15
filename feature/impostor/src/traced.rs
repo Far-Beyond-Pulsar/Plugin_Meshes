@@ -374,7 +374,7 @@ struct GridParams {
 pub fn traced_near(first_cascade: u32) -> f32 {
     match first_cascade {
         0 => 0.0,
-        k => helio_light_api::CSM_SPLITS[(k as usize - 1).min(3)],
+        k => helio_light_api::default_pssm_splits()[(k as usize - 1).min(3)],
     }
 }
 
@@ -444,7 +444,7 @@ impl GridBuilder {
             &snippets,
         );
         let pipelines = ["decide", "clear", "gather", "allot", "fill"]
-        .map(|entry| compute(device, &module, &[&layout], entry));
+            .map(|entry| compute(device, &module, &[&layout], entry));
         let storage = wgpu::BufferUsages::STORAGE;
         Self {
             layout,
@@ -721,7 +721,9 @@ impl RenderPass for TraceGridPass {
         let representation = ctx
             .scene_buffers
             .get(helio_mesh_api::CLASSIC_SUPPRESSED.key());
-        let sun = ctx.scene_buffers.get(helio_light_api::DIRECTIONAL_LIGHTS_ROW.key());
+        let sun = ctx
+            .scene_buffers
+            .get(helio_light_api::DIRECTIONAL_LIGHTS_ROW.key());
         let (Some(batch), Some(coords), Some(representation), Some(sun)) =
             (batch, coords, representation, sun)
         else {
@@ -737,10 +739,12 @@ impl RenderPass for TraceGridPass {
             return Ok(());
         }
         let device = ctx.device;
-        let Some(builder) =
-            self.builder
-                .poll(device, "Compile traced shadow grid", WITHOUT, GridBuilder::new)
-        else {
+        let Some(builder) = self.builder.poll(
+            device,
+            "Compile traced shadow grid",
+            WITHOUT,
+            GridBuilder::new,
+        ) else {
             if self.builder.failed() {
                 if let Some(stats) = ctx.stats() {
                     stats.add_named(STAT_FAILED, 1);
@@ -1122,10 +1126,12 @@ impl RenderPass for TracePass {
         let traced = self.traced.clone();
         traced.set_available(false);
         let device = ctx.device;
-        let Some(kit) = self
-            .kit
-            .poll(device, "Compile traced shadow tracer", WITHOUT, TraceKit::new)
-        else {
+        let Some(kit) = self.kit.poll(
+            device,
+            "Compile traced shadow tracer",
+            WITHOUT,
+            TraceKit::new,
+        ) else {
             if self.kit.failed() {
                 if let Some(stats) = ctx.stats() {
                     stats.add_named(STAT_FAILED, 1);
@@ -1233,7 +1239,11 @@ impl RenderPass for TracePass {
             debug: u32::from(debugging),
             // Receivers nearer read the cascades that keep the instances' casters, and trace the sources'
             // alone (they cast into no face); with no cull leaving casters out of the faces, nothing is kept.
-            near: if culled { traced_near(self.runtime.traced_first_cascade()) } else { 0.0 },
+            near: if culled {
+                traced_near(self.runtime.traced_first_cascade())
+            } else {
+                0.0
+            },
             cut_stat,
             steps_stat,
             _pad: 0,
@@ -1580,11 +1590,15 @@ mod near_tests {
 
     #[test]
     fn receivers_nearer_than_the_first_traced_cascade_s_split_are_left_to_the_maps() {
-        let splits = helio_light_api::CSM_SPLITS;
+        let splits = helio_light_api::default_pssm_splits();
         assert_eq!(traced_near(0), 0.0, "every cascade traced: every receiver");
         assert_eq!(traced_near(1), splits[0]);
         assert_eq!(traced_near(2), splits[1]);
-        assert_eq!(traced_near(4), splits[3], "no cascade traced: the tracer's reach");
+        assert_eq!(
+            traced_near(4),
+            splits[3],
+            "no cascade traced: the tracer's reach"
+        );
         assert_eq!(traced_near(9), splits[3]);
     }
 }
@@ -1619,8 +1633,13 @@ mod reach_tests {
             assert!(traced_reach(cell) + 0.5 * GRID_SNAP_CELLS * cell <= half);
         }
         // Past the last cascade (the instances' casters cast into nothing there), at any cell.
-        assert!(traced_reach(4.0) > helio_light_api::CSM_SPLITS[3] / 2.0);
-        assert!(traced_reach(GRID_CELL_DEFAULT) > helio_light_api::CSM_SPLITS[3]);
-        assert!(traced_reach(16.0) > 3500.0, "16 m cells reach {}", traced_reach(16.0));
+        let max_split = helio_light_api::default_pssm_splits()[3];
+        assert!(traced_reach(4.0) > max_split / 2.0);
+        assert!(traced_reach(GRID_CELL_DEFAULT) > max_split);
+        assert!(
+            traced_reach(16.0) > 3500.0,
+            "16 m cells reach {}",
+            traced_reach(16.0)
+        );
     }
 }
