@@ -801,7 +801,7 @@ impl gpui::Render for MeshAssetEditor {
     ) -> impl gpui::IntoElement {
         use gpui::prelude::*;
         use ui::button::{Button, ButtonVariants as _};
-        use ui::{ActiveTheme, Sizable, h_flex, popover::Popover};
+        use ui::{ActiveTheme, Sizable, h_flex};
 
         let display = if self.path.is_empty() {
             "No mesh selected".to_string()
@@ -827,24 +827,18 @@ impl gpui::Render for MeshAssetEditor {
                     .text_color(cx.theme().muted_foreground)
                     .child(self.label.clone()),
             )
-            .child(
-                Popover::<ui_common::asset_picker::AssetPicker>::new(format!(
-                    "mesh-asset-picker-{}-{}",
+            .child(ui_common::asset_picker::AssetPicker::control(
+                picker.clone(),
+                format!("mesh-asset-picker-{}-{}", self.id_prefix, self.prop_name),
+                gpui::Corner::BottomRight,
+                Button::new(format!(
+                    "mesh-asset-picker-btn-{}-{}",
                     self.id_prefix, self.prop_name
                 ))
-                .anchor(gpui::Corner::BottomRight)
-                .trigger(
-                    Button::new(format!(
-                        "mesh-asset-picker-btn-{}-{}",
-                        self.id_prefix, self.prop_name
-                    ))
-                    .label(display)
-                    .small()
-                    .ghost()
-                    .dropdown_caret(true),
-                )
-                .content(move |_window, _cx| picker.clone()),
-            )
+                .small()
+                .ghost(),
+                display,
+            ))
     }
 }
 
@@ -1126,7 +1120,7 @@ impl gpui::Render for StaticMeshMaterialSlotsEditor {
     ) -> impl gpui::IntoElement {
         use gpui::prelude::*;
         use ui::button::{Button, ButtonVariants as _};
-        use ui::{ActiveTheme, Sizable, h_flex, popover::Popover, v_flex};
+        use ui::{ActiveTheme, Sizable, h_flex, v_flex};
 
         let mut rows = v_flex().w_full().gap_1().child(
             gpui::div()
@@ -1167,24 +1161,21 @@ impl gpui::Render for StaticMeshMaterialSlotsEditor {
                     .items_center()
                     .gap_2()
                     .child(gpui::div().text_xs().child(row.name.clone()))
-                    .child(
-                        Popover::<ui_common::asset_picker::AssetPicker>::new(format!(
+                    .child(ui_common::asset_picker::AssetPicker::control(
+                        picker.clone(),
+                        format!(
                             "material-slot-picker-{}-{}-{index}",
                             self.id_prefix, self.prop_name
+                        ),
+                        gpui::Corner::BottomRight,
+                        Button::new(format!(
+                            "material-slot-picker-btn-{}-{index}",
+                            self.id_prefix
                         ))
-                        .anchor(gpui::Corner::BottomRight)
-                        .trigger(
-                            Button::new(format!(
-                                "material-slot-picker-btn-{}-{index}",
-                                self.id_prefix
-                            ))
-                            .label(display)
-                            .small()
-                            .ghost()
-                            .dropdown_caret(true),
-                        )
-                        .content(move |_window, _cx| picker.clone()),
-                    )
+                        .small()
+                        .ghost(),
+                        display,
+                    ))
                     .child(
                         Button::new(format!(
                             "create-material-{}-{}-{index}",

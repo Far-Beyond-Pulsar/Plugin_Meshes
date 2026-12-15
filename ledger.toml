@@ -217,7 +217,7 @@ status = "unverified"
 [[buffer]]
 key = "classic_suppressed"
 producers = []
-consumers = ["helio-pass-impostor", "helio-pass-object-batch", "meshes_component"]
+consumers = ["helio-pass-impostor", "helio-pass-object-batch", "helio-pass-shadow", "meshes_component"]
 owner = "helio_component::virtual_geometry_instances (output); helio-pass-object-batch (reader)"
 disposition = "keep: execution data. One u32 of representation bits per static_objects row (helio_mesh_api representation rows: suppressed for VG-active instances, impostor for instances with a resident atlas), non-zero for those instances' section rows; for a VG-active instance the object batch tags the instance INSTANCE_FLAG_CLASSIC_SUPPRESSED and the main-view frustum cull skips it so virtual geometry does not double-draw. Shadow passes still draw the row: the classic geometry (the mesh's error-bounded fallback once its clusters are drawn) is the shadow proxy (plan D5). Neither side knows the other's types"
 target_contract = "Phase 4; 03-gpu-reflection-and-rendering.md"
@@ -277,7 +277,7 @@ status = "verified"
 [[buffer]]
 key = "impostor_ready"
 producers = []
-consumers = ["meshes_component"]
+consumers = ["helio-pass-foliage-place", "meshes_component"]
 owner = "helio_component::impostor_host (ImpostorReadyPublisher scene derivation output); helio_component::virtual_geometry_instances (reader)"
 disposition = "keep: per-atlas readiness rows (atlas identity, slot) sorted by identity; an instance is drawn from its impostor only once the atlas is resident"
 target_contract = ".agents/MESH_IMPOSTOR_PLAN.md"
@@ -327,7 +327,7 @@ status = "verified"
 [[buffer]]
 key = "builtin_mesh_index"
 producers = ["MeshComponent", "SkeletalMeshComponent", "StaticMeshComponent"]
-consumers = ["helio-mesh-host", "helio-pass-forward-lit", "helio-pass-gbuffer", "helio-pass-mesh-rays", "helio-pass-shadow", "helio-pass-transparent", "meshes_component"]
+consumers = ["helio-mesh-host", "helio-pass-forward-lit", "helio-pass-gbuffer", "helio-pass-mesh-rays", "helio-pass-shadow", "helio-pass-shadow-matrix", "helio-pass-transparent", "meshes_component"]
 owner = "helio_component (StaticMeshComponent pools); also declared by gbuffer's MeshComponent"
 disposition = "keep: same as builtin_mesh_vertex"
 target_contract = "Phase 2; 03-gpu-reflection-and-rendering.md"
@@ -337,7 +337,7 @@ status = "verified"
 [[buffer]]
 key = "builtin_mesh_vertex"
 producers = ["MeshComponent", "SkeletalMeshComponent", "StaticMeshComponent"]
-consumers = ["helio-mesh-host", "helio-pass-forward-lit", "helio-pass-gbuffer", "helio-pass-mesh-rays", "helio-pass-shadow", "helio-pass-transparent", "meshes_component"]
+consumers = ["helio-mesh-host", "helio-pass-forward-lit", "helio-pass-gbuffer", "helio-pass-mesh-rays", "helio-pass-shadow", "helio-pass-shadow-matrix", "helio-pass-transparent", "meshes_component"]
 owner = "helio_component (StaticMeshComponent pools); also declared by gbuffer's MeshComponent"
 disposition = "keep: authored StaticMeshComponent pools are the canonical geometry; retire or merge the second, pass-owned producer"
 target_contract = "Phase 2; 03-gpu-reflection-and-rendering.md"
@@ -469,7 +469,7 @@ status = "verified"
 [[pass]]
 crate = "helio-pass-impostor"
 in_default_graph = false
-reads = ["classic_suppressed", "materials"]
+reads = ["classic_suppressed", "directional_lights"]
 owner = "helio-pass-impostor (the feature registers its own nodes)"
 disposition = "keep: draws far meshes from their atlases into the G-buffer, and bakes those atlases on the GPU for the assets being cooked (.agents/MESH_IMPOSTOR_PLAN.md)"
 target_contract = ".agents/MESH_IMPOSTOR_PLAN.md"
@@ -509,7 +509,7 @@ status = "verified"
 [[pass]]
 crate = "helio-pass-shadow"
 in_default_graph = false
-reads = ["builtin_mesh_index", "builtin_mesh_vertex", "materials", "skin_cache", "skin_cache_rows"]
+reads = ["builtin_mesh_index", "builtin_mesh_vertex", "classic_suppressed", "materials", "skin_cache", "skin_cache_rows"]
 owner = "helio-presets (mapping); helio-pass-shadow (algorithm)"
 disposition = "keep: draws the authored mesh pools into shadow maps for the joined lights"
 target_contract = "Phase 6; 03-gpu-reflection-and-rendering.md"
@@ -779,7 +779,7 @@ status = "verified"
 [[site]]
 pattern = "change-cursor"
 file = "plugins/vendor/meshes/component/src/impostor_host.rs"
-count = 2
+count = 4
 owner = "meshes_component::impostor_host (ImpostorHost)"
 disposition = "keep: one cursor over the static meshes: which instances want which atlas follows what changed, an overflow scans them all"
 target_contract = ".agents/MESH_IMPOSTOR_PLAN.md"
@@ -814,4 +814,96 @@ owner = "meshes_component::virtual_geometry_host (VirtualGeometryHost::follow)"
 disposition = "keep: an independent StaticMeshComponent cursor for the instances that want virtual geometry; no cursor, an overflow or another world rescans, opening the cursor first"
 target_contract = "Phase 5; 04-state-notifications.md"
 test = "none: no test is known to prove this cursor's behaviour (plugins/installed/tests/virtual_geometry_acceptance.rs covers virtual geometry and was not run for this row)"
+status = "unverified"
+
+# -- Impostor-owned GPU buffer rows (Pulsar-Native#2312 gate run) --
+
+[[buffer]]
+key = "impostor_mean"
+producers = []
+consumers = ["helio-pass-foliage-place", "meshes_component"]
+owner = "plugins/vendor/meshes/component"
+disposition = "keep: the impostor atlas mean colour, read by meshes_component and the foliage place pass (.agents/MESH_IMPOSTOR_PLAN.md)"
+target_contract = ".agents/MESH_IMPOSTOR_PLAN.md"
+test = "none: no named test covers these rows yet"
+status = "unverified"
+
+[[buffer]]
+key = "owned_composed"
+producers = []
+consumers = ["helio-pass-foliage-place", "meshes_component"]
+owner = "plugins/vendor/meshes/component"
+disposition = "keep: an impostor-owned geometry buffer read by meshes_component and the foliage place pass (.agents/MESH_IMPOSTOR_PLAN.md)"
+target_contract = ".agents/MESH_IMPOSTOR_PLAN.md"
+test = "none: no named test covers these rows yet"
+status = "unverified"
+
+[[buffer]]
+key = "owned_composed_parts"
+producers = []
+consumers = ["helio-pass-foliage-place", "meshes_component"]
+owner = "plugins/vendor/meshes/component"
+disposition = "keep: an impostor-owned geometry buffer read by meshes_component and the foliage place pass (.agents/MESH_IMPOSTOR_PLAN.md)"
+target_contract = ".agents/MESH_IMPOSTOR_PLAN.md"
+test = "none: no named test covers these rows yet"
+status = "unverified"
+
+[[buffer]]
+key = "owned_geometry"
+producers = []
+consumers = ["helio-pass-foliage-place", "meshes_component"]
+owner = "plugins/vendor/meshes/component"
+disposition = "keep: an impostor-owned geometry buffer read by meshes_component and the foliage place pass (.agents/MESH_IMPOSTOR_PLAN.md)"
+target_contract = ".agents/MESH_IMPOSTOR_PLAN.md"
+test = "none: no named test covers these rows yet"
+status = "unverified"
+
+[[buffer]]
+key = "owned_geometry_sections"
+producers = []
+consumers = ["helio-pass-foliage-place", "meshes_component"]
+owner = "plugins/vendor/meshes/component"
+disposition = "keep: an impostor-owned geometry buffer read by meshes_component and the foliage place pass (.agents/MESH_IMPOSTOR_PLAN.md)"
+target_contract = ".agents/MESH_IMPOSTOR_PLAN.md"
+test = "none: no named test covers these rows yet"
+status = "unverified"
+
+[[buffer]]
+key = "owned_placements"
+producers = []
+consumers = ["helio-pass-foliage-place", "meshes_component"]
+owner = "plugins/vendor/meshes/component"
+disposition = "keep: an impostor-owned geometry buffer read by meshes_component and the foliage place pass (.agents/MESH_IMPOSTOR_PLAN.md)"
+target_contract = ".agents/MESH_IMPOSTOR_PLAN.md"
+test = "none: no named test covers these rows yet"
+status = "unverified"
+
+[[site]]
+pattern = "asset-pump"
+file = "plugins/vendor/meshes/component/src/virtual_geometry_host.rs"
+count = 1
+owner = "plugins/vendor/meshes/component/src/virtual_geometry_host.rs"
+disposition = "keep: asset preparation pumps the prepared rows into the host (.agents/ASSET_PREPARATION.md)"
+target_contract = ".agents/ASSET_PREPARATION.md"
+test = "none: no named test covers this site"
+status = "unverified"
+
+[[site]]
+pattern = "change-cursor"
+file = "plugins/vendor/meshes/component/src/impostor_owned.rs"
+count = 2
+owner = "plugins/vendor/meshes/component/src/impostor_owned.rs"
+disposition = "keep: impostor-owned rows advance the scene change cursor (.agents/MESH_IMPOSTOR_PLAN.md)"
+target_contract = ".agents/MESH_IMPOSTOR_PLAN.md"
+test = "none: no named test covers this site"
+status = "unverified"
+
+[[site]]
+pattern = "mirror-replay"
+file = "plugins/vendor/meshes/component/src/impostor_prepare.rs"
+count = 1
+owner = "plugins/vendor/meshes/component/src/impostor_prepare.rs"
+disposition = "keep: preparation replays mirror changes into the impostor store (.agents/ASSET_PREPARATION.md)"
+target_contract = ".agents/ASSET_PREPARATION.md"
+test = "none: no named test covers this site"
 status = "unverified"
