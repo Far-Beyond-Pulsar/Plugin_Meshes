@@ -344,6 +344,7 @@ pub fn sampler() -> LightSampler {
                 Ok(true)
             },
         )),
+        met_by_surface_rays: true,
         content: Arc::new(has_emitters),
     }
 }
