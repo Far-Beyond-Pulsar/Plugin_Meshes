@@ -68,6 +68,8 @@ pub fn program_snippets(shadowed: bool) -> Vec<helio_core::shader::ShaderSnippet
         helio_mesh_api::SKINNING_SNIPPET,
         helio_frame_api::rays::stream::SNIPPET,
         helio_light_api::LIGHT_LIST_SNIPPET,
+        helio_light_api::LIGHT_ZBINS_SNIPPET,
+        helio_light_api::SUN_OCCLUSION_SNIPPET,
         helio_light_api::LIGHT_FORWARD_SNIPPET,
         helio_frame_api::gbuffer::BSDF_SNIPPET,
         helio_frame_api::media::SNIPPET,
@@ -105,7 +107,6 @@ struct TransparentGlobals {
     light_count: u32,
     ambient_intensity: f32,
     ambient_color: [f32; 4],
-    csm_splits: [f32; 4],
     num_tiles_x: u32,
     num_tiles_y: u32,
     screen_width: f32,
@@ -151,6 +152,15 @@ fn sky_entry(binding: u32, size: u64) -> wgpu::BindGroupLayoutEntry {
         count: None,
     }
 }
+
+type TransparentBindGroup1Key = (
+    usize,
+    Option<wgpu::Buffer>,
+    wgpu::TextureView,
+    wgpu::Buffer,
+    usize,
+    u64,
+);
 
 pub struct TransparentPass {
     /// Whether the last frame drew a transparent layer.
@@ -211,13 +221,18 @@ pub struct TransparentPass {
     /// Group 0 for the second back faces' pass: it reads the first layer and
     /// writes the second (the stand-in bound there).
     back_second_bind_group: Option<wgpu::BindGroup>,
-    bind_group_key: Option<([wgpu::Buffer; 6], [wgpu::TextureView; 4])>,
+    bind_group_key: Option<([wgpu::Buffer; 7], [wgpu::TextureView; 4])>,
     bind_group_layout_1: wgpu::BindGroupLayout,
     bind_group_1: Option<wgpu::BindGroup>,
     /// What the feedback role's group 1 was built from: the material rows' epoch, the
     /// table's version and the frame depth it samples.
-    feedback_groups: helio_mats::feedback::DepthGroups<(usize, u64), wgpu::TextureView, wgpu::BindGroup>,
-    bind_group_1_key: Option<(usize, Option<wgpu::Buffer>, Option<wgpu::Buffer>, usize, u64)>,
+    feedback_groups:
+        helio_mats::feedback::DepthGroups<(usize, u64), wgpu::TextureView, wgpu::BindGroup>,
+    bind_group_1_key: Option<TransparentBindGroup1Key>,
+    no_zbins: wgpu::Buffer,
+    no_sun_maps: wgpu::TextureView,
+    no_sun_pages: wgpu::Buffer,
+    no_sun_frame: wgpu::Buffer,
     globals_buf: wgpu::Buffer,
     material_binding: helio_mats::MaterialBindingConfig,
     /// What the pass is for: accumulating the transparent surfaces, or the
@@ -365,6 +380,8 @@ impl TransparentPass {
                     wgpu::TextureSampleType::Depth,
                     wgpu::TextureViewDimension::D2,
                 ),
+                // Terrain sun-occlusion clipmap frame uniform (`//!use sun_occlusion`).
+                sky_entry(12, helio_light_api::SUN_OCCLUSION_FRAME_BYTES),
             ],
         });
         let back_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -424,8 +441,14 @@ impl TransparentPass {
                 },
                 count: None,
             },
+            // Terrain sun-occlusion clipmap (`//!use sun_occlusion`).
+            texture_entry(
+                2,
+                wgpu::TextureSampleType::Float { filterable: false },
+                wgpu::TextureViewDimension::D2,
+            ),
             wgpu::BindGroupLayoutEntry {
-                binding: 2,
+                binding: 3,
                 visibility: wgpu::ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Storage { read_only: true },
@@ -434,7 +457,8 @@ impl TransparentPass {
                 },
                 count: None,
             },
-            // Bindings 3 and 4 are unused (see `transparent.wgsl`).
+            // Binding 4 is unused (`sun_occlusion_frame` uniform lives in group 0
+            // because group 1 holds the bindless texture array).
             wgpu::BindGroupLayoutEntry {
                 binding: 5,
                 visibility: wgpu::ShaderStages::FRAGMENT,
@@ -543,13 +567,12 @@ impl TransparentPass {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let shadows = (!feedback && Self::shadows_fit(device))
-            .then(|| {
-                helio_light_api::ForwardShadows::new(
-                    device,
-                    helio_light_api::ShadowSettings::default().quality,
-                )
-            });
+        let shadows = (!feedback && Self::shadows_fit(device)).then(|| {
+            helio_light_api::ForwardShadows::new(
+                device,
+                helio_light_api::ShadowSettings::default().quality,
+            )
+        });
         let pipeline_layout = Self::pipeline_layout(
             device,
             &bgl_0,
@@ -561,6 +584,10 @@ impl TransparentPass {
         // The program with each fragment composited through the frame's
         // media at its own depth.
         let program = shading_program();
+
+        let no_zbins = helio_light_api::zbin_stand_in(device);
+        let (no_sun_maps, no_sun_pages, no_sun_frame) =
+            helio_light_api::sun_occlusion_stand_in(device);
 
         Self {
             drew_layers: false,
@@ -594,6 +621,10 @@ impl TransparentPass {
             bind_group_layout_1: bgl_1,
             bind_group_1: None,
             bind_group_1_key: None,
+            no_zbins,
+            no_sun_maps,
+            no_sun_pages,
+            no_sun_frame,
             feedback_groups: Default::default(),
             globals_buf,
             material_binding,
@@ -623,9 +654,9 @@ impl TransparentPass {
         helio_light_api::ForwardShadows::fits(
             &device.limits(),
             Self::FRAGMENT_STORAGE_BUFFERS,
-            // The medium's volume, the sky's radiance, the frame's depth and
-            // the glass back faces (two layers).
-            table + 5,
+            // The medium's volume, the sky's radiance, the frame's depth, the
+            // glass back faces (two layers), and the terrain sun occlusion map.
+            table + 6,
         )
     }
 
@@ -889,9 +920,10 @@ impl TransparentCompositePass {
             .blur_levels
             .min(32 - size[0].min(size[1]).leading_zeros())
             .max(1);
-        let stale = self.levels.as_ref().is_none_or(|levels| {
-            levels.size != size || levels.levels.len() as u32 != count
-        });
+        let stale = self
+            .levels
+            .as_ref()
+            .is_none_or(|levels| levels.size != size || levels.levels.len() as u32 != count);
         if stale {
             let texture = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("Transparent background blur levels"),
@@ -904,7 +936,8 @@ impl TransparentCompositePass {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: BLUR_FORMAT,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             });
             let levels: Vec<_> = (0..count)
@@ -979,7 +1012,12 @@ impl RenderPass for TransparentCompositePass {
     }
 
     fn reads(&self) -> &'static [&'static str] {
-        let mut reads = vec![self.input, OIT_ACCUMULATION, OIT_TRANSMITTANCE, OIT_REFRACTION];
+        let mut reads = vec![
+            self.input,
+            OIT_ACCUMULATION,
+            OIT_TRANSMITTANCE,
+            OIT_REFRACTION,
+        ];
         reads.extend(self.input_alias);
         helio_frame_api::static_names(&reads)
     }
@@ -1166,7 +1204,8 @@ impl RenderPass for TransparentPass {
         }
         reads.extend([
             helio_frame_api::gbuffer::DEPTH,
-            helio_light_api::CLUSTER_LIGHT_GRID,
+            helio_light_api::LIGHT_ZBINS,
+            helio_light_api::LIGHT_ZBIN_DATA,
             helio_core::resource_keys::RENDER_ENVIRONMENT,
             "object_batch",
             "culled_batch",
@@ -1179,7 +1218,12 @@ impl RenderPass for TransparentPass {
             return &[];
         }
         let mut writes = Vec::with_capacity(3);
-        writes.extend([OIT_ACCUMULATION, OIT_TRANSMITTANCE, OIT_REFRACTION, OIT_GLASS_BACK]);
+        writes.extend([
+            OIT_ACCUMULATION,
+            OIT_TRANSMITTANCE,
+            OIT_REFRACTION,
+            OIT_GLASS_BACK,
+        ]);
         if self.settings.concave_glass {
             writes.push(OIT_GLASS_BACK_SECOND);
         }
@@ -1198,9 +1242,21 @@ impl RenderPass for TransparentPass {
             builder.read("culled_batch");
             return;
         }
-        builder.write_color_raw(OIT_ACCUMULATION, ACCUMULATION_FORMAT, ResourceSize::MatchSurface);
-        builder.write_color_raw(OIT_TRANSMITTANCE, TRANSMITTANCE_FORMAT, ResourceSize::MatchSurface);
-        builder.write_color_raw(OIT_REFRACTION, REFRACTION_FORMAT, ResourceSize::MatchSurface);
+        builder.write_color_raw(
+            OIT_ACCUMULATION,
+            ACCUMULATION_FORMAT,
+            ResourceSize::MatchSurface,
+        );
+        builder.write_color_raw(
+            OIT_TRANSMITTANCE,
+            TRANSMITTANCE_FORMAT,
+            ResourceSize::MatchSurface,
+        );
+        builder.write_color_raw(
+            OIT_REFRACTION,
+            REFRACTION_FORMAT,
+            ResourceSize::MatchSurface,
+        );
         builder.write_depth(OIT_GLASS_BACK, ResourceSize::MatchSurface);
         if self.settings.concave_glass {
             builder.write_depth(OIT_GLASS_BACK_SECOND, ResourceSize::MatchSurface);
@@ -1218,7 +1274,11 @@ impl RenderPass for TransparentPass {
             builder.read(media.parameters);
         }
         builder.read(helio_frame_api::gbuffer::DEPTH);
-        builder.read(helio_light_api::CLUSTER_LIGHT_GRID);
+        builder.read(helio_light_api::LIGHT_ZBINS);
+        builder.read(helio_light_api::LIGHT_ZBIN_DATA);
+        builder.read_optional(helio_light_api::SUN_OCCLUSION_MAPS);
+        builder.read_optional(helio_light_api::SUN_OCCLUSION_PAGES);
+        builder.read_optional(helio_light_api::SUN_OCCLUSION_FRAME);
         builder.read_optional(helio_frame_api::lighting::sky::SKY_FRAME);
         builder.read_optional(helio_frame_api::lighting::sky::SKY_TABLE);
         builder.read_optional(helio_frame_api::lighting::sky::SKY_RADIANCE);
@@ -1250,7 +1310,6 @@ impl RenderPass for TransparentPass {
                 light_count,
                 ambient_intensity,
                 ambient_color: [ambient_color[0], ambient_color[1], ambient_color[2], 1.0],
-                csm_splits: helio_light_api::CSM_SPLITS,
                 num_tiles_x,
                 num_tiles_y,
                 screen_width: ctx.width as f32,
@@ -1302,7 +1361,8 @@ impl RenderPass for TransparentPass {
             let targets = self.layer_targets(ctx)?;
             let attachments = targets.attachments();
             let depth = ctx.depth.clone();
-            let descriptor = Self::layers_descriptor(&attachments, &depth, self.timing_query.as_ref());
+            let descriptor =
+                Self::layers_descriptor(&attachments, &depth, self.timing_query.as_ref());
             drop(ctx.begin_render_pass(&descriptor));
         }
         Ok(())
@@ -1389,8 +1449,15 @@ impl TransparentPass {
     /// for mirrored instances): the program's vertex stage, depth only,
     /// front faces culled, the nearest back face kept.
     fn request_back_face_pipelines(&mut self, device: &wgpu::Device) {
-        let layers: &[bool] = if self.settings.concave_glass { &[false, true] } else { &[false] };
-        for (reversed, second) in [false, true].into_iter().flat_map(|r| layers.iter().map(move |s| (r, *s))) {
+        let layers: &[bool] = if self.settings.concave_glass {
+            &[false, true]
+        } else {
+            &[false]
+        };
+        for (reversed, second) in [false, true]
+            .into_iter()
+            .flat_map(|r| layers.iter().map(move |s| (r, *s)))
+        {
             if self.back_pipelines.contains(&(reversed, second)) {
                 continue;
             }
@@ -1449,7 +1516,11 @@ impl TransparentPass {
                             }),
                             primitive: wgpu::PrimitiveState {
                                 topology: wgpu::PrimitiveTopology::TriangleList,
-                                front_face: if reversed { wgpu::FrontFace::Cw } else { wgpu::FrontFace::Ccw },
+                                front_face: if reversed {
+                                    wgpu::FrontFace::Cw
+                                } else {
+                                    wgpu::FrontFace::Ccw
+                                },
                                 cull_mode: Some(wgpu::Face::Front),
                                 ..Default::default()
                             },
@@ -1508,25 +1579,42 @@ impl TransparentPass {
         let vertices = &vertices_handle.buffer;
         let indices = &indices_handle.buffer;
 
-        // Rebuild bind group 1 (lights + transforms + cluster data) when
-        // buffer pointers change. Lights are always read from the SceneDB
-        // component buffer; the camera buffer is a valid binding fallback
-        // when no light component has been authored yet.
-        let cluster = ctx.registry.get::<helio_light_api::ClusterLightGrid<'_>>(
-            helio_core::ResourceKey::new(helio_light_api::CLUSTER_LIGHT_GRID),
-        );
+        // Rebuild bind group 1 (lights + z-bin data + sun occlusion + materials)
+        // when buffer handles change.
+        let zbins =
+            ctx.registry
+                .get::<helio_light_api::LightZBinGrid<'_>>(helio_core::ResourceKey::new(
+                    helio_light_api::LIGHT_ZBINS,
+                ));
+        let (sun_maps, sun_pages, sun_frame) = match (
+            ctx.registry
+                .texture_binding(helio_light_api::SUN_OCCLUSION_MAPS),
+            ctx.registry
+                .buffer_binding(helio_light_api::SUN_OCCLUSION_PAGES),
+            ctx.registry
+                .buffer_binding(helio_light_api::SUN_OCCLUSION_FRAME),
+        ) {
+            (Some(m), Some(p), Some(f)) => (m.clone(), p.clone(), f.clone()),
+            _ => (
+                self.no_sun_maps.clone(),
+                self.no_sun_pages.clone(),
+                self.no_sun_frame.clone(),
+            ),
+        };
         let lights_handle = ctx.scene_buffers.get(helio_light_api::SCENE_LIGHTS.key());
         let lights_buf = lights_handle
             .map(|handle| &handle.buffer)
             .unwrap_or(batch.instances);
         let stand_in = self
             .stand_in
-            .get_or_insert_with(|| helio_mats::MaterialStandIn::new(&ctx.device, ctx.queue));
+            .get_or_insert_with(|| helio_mats::MaterialStandIn::new(ctx.device, ctx.queue));
         let material_textures = ctx
             .registry
             .get::<helio_mats::MaterialTextureBindings<'_>>(helio_mats::material_textures())
             .unwrap_or_else(|| stand_in.textures());
-        if self.role == helio_mats::ProgramRole::Feedback && helio_mats::feedback::skips(ctx.registry) {
+        if self.role == helio_mats::ProgramRole::Feedback
+            && helio_mats::feedback::skips(ctx.registry)
+        {
             // Not a render the feedback pass runs in (its cadence, off, or a
             // multiview frame).
             return Ok(false);
@@ -1541,8 +1629,9 @@ impl TransparentPass {
         let lights_ptr = lights_handle.map_or(usize::MAX, |handle| handle.epoch as usize);
         let bg1_key = (
             lights_ptr,
-            cluster.map(|c| c.tile_light_lists.clone()),
-            cluster.map(|c| c.tile_light_counts.clone()),
+            zbins.map(|z| z.data.clone()),
+            sun_maps.clone(),
+            sun_pages.clone(),
             materials_epoch,
             material_textures.version,
         );
@@ -1550,7 +1639,11 @@ impl TransparentPass {
         if feedback {
             // The material rows, their texture metadata and the table, with the
             // demand buffer and the guard's inputs; no lights.
-            let key = (materials_epoch, material_textures.version, ctx.depth.clone());
+            let key = (
+                materials_epoch,
+                material_textures.version,
+                ctx.depth.clone(),
+            );
             let epoch = (key.0, key.1);
             if let Some(group) = self.feedback_groups.get(epoch, &key.2) {
                 self.bind_group_1 = Some(group);
@@ -1588,9 +1681,7 @@ impl TransparentPass {
                 self.bind_group_1 = Some(group);
             }
         } else if self.bind_group_1_key.as_ref() != Some(&bg1_key) {
-            let fallback = batch.instances;
-            let tile_lists = cluster.map(|c| c.tile_light_lists).unwrap_or(fallback);
-            let tile_counts = cluster.map(|c| c.tile_light_counts).unwrap_or(fallback);
+            let zbin_data = zbins.map(|z| z.data).unwrap_or(&self.no_zbins);
             let mut entries = vec![
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -1598,11 +1689,15 @@ impl TransparentPass {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: tile_lists.as_entire_binding(),
+                    resource: zbin_data.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: tile_counts.as_entire_binding(),
+                    resource: wgpu::BindingResource::TextureView(&sun_maps),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: sun_pages.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 5,
@@ -1656,6 +1751,7 @@ impl TransparentPass {
             palette_buf,
             sky(helio_frame_api::lighting::sky::SKY_FRAME, &self.no_sky[0]),
             sky(helio_frame_api::lighting::sky::SKY_TABLE, &self.no_sky[1]),
+            sun_frame,
         ];
         let sky_radiance = ctx
             .registry
@@ -1678,62 +1774,76 @@ impl TransparentPass {
                 .get::<&wgpu::TextureView>(helio_core::ResourceKey::new(OIT_GLASS_BACK_SECOND))
                 .map_or_else(|| self.no_glass_back.clone(), |view| (*view).clone())
         };
-        let bg0_key = (bg0_key, [sky_radiance, ctx.depth.clone(), glass_back, glass_back_second]);
+        let bg0_key = (
+            bg0_key,
+            [
+                sky_radiance,
+                ctx.depth.clone(),
+                glass_back,
+                glass_back_second,
+            ],
+        );
         if self.bind_group_key.as_ref() != Some(&bg0_key) {
-            let group = |glass_back: &wgpu::TextureView, second: &wgpu::TextureView| ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("Transparent BG 0"),
-                layout: &self.bind_group_layout_0,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: ctx.camera.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: self.globals_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: batch.instances.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: bg0_key.0[2].as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: bg0_key.0[3].as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: bg0_key.0[4].as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 6,
-                        resource: bg0_key.0[5].as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 7,
-                        resource: wgpu::BindingResource::TextureView(&bg0_key.1[0]),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 8,
-                        resource: wgpu::BindingResource::Sampler(&self.sky_radiance_sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 9,
-                        resource: wgpu::BindingResource::TextureView(&bg0_key.1[1]),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 10,
-                        resource: wgpu::BindingResource::TextureView(glass_back),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 11,
-                        resource: wgpu::BindingResource::TextureView(second),
-                    },
-                ],
-            });
+            let group = |glass_back: &wgpu::TextureView, second: &wgpu::TextureView| {
+                ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("Transparent BG 0"),
+                    layout: &self.bind_group_layout_0,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: ctx.camera.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: self.globals_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: batch.instances.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: bg0_key.0[2].as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: bg0_key.0[3].as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: bg0_key.0[4].as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 6,
+                            resource: bg0_key.0[5].as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 7,
+                            resource: wgpu::BindingResource::TextureView(&bg0_key.1[0]),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 8,
+                            resource: wgpu::BindingResource::Sampler(&self.sky_radiance_sampler),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 9,
+                            resource: wgpu::BindingResource::TextureView(&bg0_key.1[1]),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 10,
+                            resource: wgpu::BindingResource::TextureView(glass_back),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 11,
+                            resource: wgpu::BindingResource::TextureView(second),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 12,
+                            resource: bg0_key.0[6].as_entire_binding(),
+                        },
+                    ],
+                })
+            };
             self.bind_group = Some(group(&bg0_key.1[2], &bg0_key.1[3]));
             // The back faces' passes write the glass back faces: their groups
             // bind the stand-in where they write.
@@ -1783,7 +1893,7 @@ impl TransparentPass {
         let slots = self
             .draw_slots
             .buffer(
-                &ctx.device,
+                ctx.device,
                 helio_mesh_api::DrawSlots::len_of(
                     batch.instances.size(),
                     helio_mesh_api::draw_slots::INSTANCE_BYTES,
@@ -1791,7 +1901,10 @@ impl TransparentPass {
             )
             .clone();
         let feedback_origin = material_textures.feedback_origin;
-        let shadow_group = self.shadows.as_mut().map(|shadows| shadows.bind_group(ctx).clone());
+        let shadow_group = self
+            .shadows
+            .as_mut()
+            .map(|shadows| shadows.bind_group(ctx).clone());
         // What the draws read of the frame while a pass holds it.
         let device = ctx.device.clone();
         let registry = ctx.registry;
@@ -1805,7 +1918,8 @@ impl TransparentPass {
                 .map(|view| (*view).clone())
                 .ok_or_else(|| helio_core::Error::ResourceNotFound(OIT_GLASS_BACK.to_string()))?;
             self.request_back_face_pipelines(&device);
-            let pipelines = [false, true].map(|reversed| self.back_pipelines.ready(&(reversed, false)));
+            let pipelines =
+                [false, true].map(|reversed| self.back_pipelines.ready(&(reversed, false)));
             let descriptor = wgpu::RenderPassDescriptor {
                 label: Some("Transparent back faces"),
                 color_attachments: &[],
@@ -1827,8 +1941,9 @@ impl TransparentPass {
             rp.set_vertex_buffer(1, slots.slice(..));
             rp.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
             for (index, segment) in segments.in_bucket(helio_mesh_api::ShadingBucket::Transparent) {
-                let reversed = helio_mesh_api::front_face(wgpu::FrontFace::Ccw, segment.raster_flags())
-                    != wgpu::FrontFace::Ccw;
+                let reversed =
+                    helio_mesh_api::front_face(wgpu::FrontFace::Ccw, segment.raster_flags())
+                        != wgpu::FrontFace::Ccw;
                 if let Some(pipeline) = &pipelines[usize::from(reversed)] {
                     rp.set_pipeline(pipeline);
                     segments.draw(&mut rp, index);
@@ -1841,8 +1956,11 @@ impl TransparentPass {
                     .registry
                     .get::<&wgpu::TextureView>(helio_core::ResourceKey::new(OIT_GLASS_BACK_SECOND))
                     .map(|view| (*view).clone())
-                    .ok_or_else(|| helio_core::Error::ResourceNotFound(OIT_GLASS_BACK_SECOND.to_string()))?;
-                let pipelines = [false, true].map(|reversed| self.back_pipelines.ready(&(reversed, true)));
+                    .ok_or_else(|| {
+                        helio_core::Error::ResourceNotFound(OIT_GLASS_BACK_SECOND.to_string())
+                    })?;
+                let pipelines =
+                    [false, true].map(|reversed| self.back_pipelines.ready(&(reversed, true)));
                 let descriptor = wgpu::RenderPassDescriptor {
                     label: Some("Transparent second back faces"),
                     color_attachments: &[],
@@ -1863,9 +1981,12 @@ impl TransparentPass {
                 rp.set_vertex_buffer(0, vertices.slice(..));
                 rp.set_vertex_buffer(1, slots.slice(..));
                 rp.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
-                for (index, segment) in segments.in_bucket(helio_mesh_api::ShadingBucket::Transparent) {
-                    let reversed = helio_mesh_api::front_face(wgpu::FrontFace::Ccw, segment.raster_flags())
-                        != wgpu::FrontFace::Ccw;
+                for (index, segment) in
+                    segments.in_bucket(helio_mesh_api::ShadingBucket::Transparent)
+                {
+                    let reversed =
+                        helio_mesh_api::front_face(wgpu::FrontFace::Ccw, segment.raster_flags())
+                            != wgpu::FrontFace::Ccw;
                     if let Some(pipeline) = &pipelines[usize::from(reversed)] {
                         rp.set_pipeline(pipeline);
                         segments.draw(&mut rp, index);
@@ -1923,7 +2044,6 @@ impl TransparentPass {
         }
         Ok(true)
     }
-
 
     /// The pipeline to draw `key`'s segment with: its own once compiled, else
     /// the default transparent material's of the same raster state, else none
@@ -1999,7 +2119,9 @@ impl TransparentPass {
                 let mut fragment_constants = specular_aa.to_vec();
                 if feedback {
                     // The pass's pixels are larger than the frame's.
-                    fragment_constants.extend(helio_mats::feedback::fragment_constants_for(feedback_layout));
+                    fragment_constants.extend(helio_mats::feedback::fragment_constants_for(
+                        feedback_layout,
+                    ));
                 }
                 let snippets = program_snippets(shadowed);
                 let source = helio_mats::radiant::compose_program(

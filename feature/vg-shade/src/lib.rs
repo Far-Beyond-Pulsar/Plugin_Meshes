@@ -72,7 +72,12 @@ pub const COMMON_WGSL: &str = include_str!("../shaders/vg_common.wgsl");
 pub fn common_wgsl() -> String {
     format!(
         "{}\n{}\n{COMMON_WGSL}",
-        helio_vg_format::object_words_wgsl("vgs_row", OBJECT_ROW_WORDS, "static_objects", "vg_composed_words"),
+        helio_vg_format::object_words_wgsl(
+            "vgs_row",
+            OBJECT_ROW_WORDS,
+            "static_objects",
+            "vg_composed_words"
+        ),
         helio_vg_format::composed::wgsl()
     )
 }
@@ -125,7 +130,6 @@ pub struct VgShadeGlobals {
     pub light_count: u32,
     pub ambient_intensity: f32,
     pub ambient_color: [f32; 4],
-    pub csm_splits: [f32; 4],
     pub debug_mode: u32,
     pub screen_width: f32,
     pub screen_height: f32,
@@ -257,7 +261,10 @@ pub mod shader_source {
 /// program is [`INVALID`]. `vg_resolve.wgsl`'s `vgs_program_of` reads it.
 pub fn program_table_rows(programs: &MaterialPrograms, min_rows: usize) -> Vec<[u32; 4]> {
     let keyed = programs.programs().len();
-    let rows = (keyed * 2).next_power_of_two().max(min_rows).max(MIN_PROGRAM_ROWS);
+    let rows = (keyed * 2)
+        .next_power_of_two()
+        .max(min_rows)
+        .max(MIN_PROGRAM_ROWS);
     let mut table = vec![[0, 0, 0, INVALID]; rows];
     for (index, program) in programs.programs().iter().enumerate() {
         let class = program.template & 0xffff;
@@ -381,8 +388,12 @@ impl VgShadeKernels {
             return;
         }
         let slot = &self.0;
-        let (device, queue, templates, kernel) =
-            (slot.device.clone(), slot.queue.clone(), slot.templates.clone(), slot.kernel);
+        let (device, queue, templates, kernel) = (
+            slot.device.clone(),
+            slot.queue.clone(),
+            slot.templates.clone(),
+            slot.kernel,
+        );
         let (shade_layout, points_layout) = (slot.shade_layout.clone(), slot.points_layout.clone());
         let (pending, built) = (Arc::clone(&slot.pending), Arc::clone(&slot.built));
         pending.fetch_add(1, Ordering::AcqRel);
@@ -390,7 +401,14 @@ impl VgShadeKernels {
             helio_tasks::JobSpec::new("Compile VG shade pipelines").owner("meshes"),
             move |_| {
                 let kernels = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    MaterialKernels::new(&device, &queue, templates, kernel, &shade_layout, &points_layout)
+                    MaterialKernels::new(
+                        &device,
+                        &queue,
+                        templates,
+                        kernel,
+                        &shade_layout,
+                        &points_layout,
+                    )
                 }));
                 // A rejected program leaves the pixels unshaded (the panic was
                 // reported) rather than a frame waiting forever.
@@ -402,7 +420,11 @@ impl VgShadeKernels {
 
     /// The kernels, once built.
     pub fn ready(&self) -> Option<Arc<MaterialKernels>> {
-        self.0.built.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.0
+            .built
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Whether no build is running (started and landed, or not started).
@@ -667,37 +689,40 @@ impl VgShade {
             "VgShade depth (remapped)",
             shader_source::depth().as_str(),
         );
-        let pipeline = helio_core::shader::create_render_pipeline_deferred(device, wgpu::RenderPipelineDescriptor {
-            label: Some("VgShade depth (remapped)"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
-                buffers: &[],
+        let pipeline = helio_core::shader::create_render_pipeline_deferred(
+            device,
+            wgpu::RenderPipelineDescriptor {
+                label: Some("VgShade depth (remapped)"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some("fs_remapped"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: helio_frame_api::gbuffer::SURFACE_FORMAT.to_wgpu(),
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(helio_core::depth::NEARER_EQUAL),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
             },
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some("fs_remapped"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: helio_frame_api::gbuffer::SURFACE_FORMAT.to_wgpu(),
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(helio_core::depth::NEARER_EQUAL),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
+        );
         self.depth_remapped = Some((layout, pipeline));
         self
     }
@@ -747,14 +772,17 @@ impl VgShade {
                        layout: &wgpu::PipelineLayout,
                        module: &wgpu::ShaderModule,
                        entry: &str| {
-            helio_core::shader::create_compute_pipeline_deferred(device, wgpu::ComputePipelineDescriptor {
-                label: Some(label),
-                layout: Some(layout),
-                module,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache: None,
-            })
+            helio_core::shader::create_compute_pipeline_deferred(
+                device,
+                wgpu::ComputePipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(layout),
+                    module,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    cache: None,
+                },
+            )
         };
         let resolve_pipeline = compute(
             "VgShade vis_resolve",
@@ -774,37 +802,40 @@ impl VgShade {
             immediate_size: 0,
         });
         let depth_module = module("VgShade depth", shader_source::depth());
-        let depth_pipeline = helio_core::shader::create_render_pipeline_deferred(device, wgpu::RenderPipelineDescriptor {
-            label: Some("VgShade depth"),
-            layout: Some(&depth_layout),
-            vertex: wgpu::VertexState {
-                module: &depth_module,
-                entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
-                buffers: &[],
+        let depth_pipeline = helio_core::shader::create_render_pipeline_deferred(
+            device,
+            wgpu::RenderPipelineDescriptor {
+                label: Some("VgShade depth"),
+                layout: Some(&depth_layout),
+                vertex: wgpu::VertexState {
+                    module: &depth_module,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &depth_module,
+                    entry_point: Some("fs_main"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: helio_frame_api::gbuffer::SURFACE_FORMAT.to_wgpu(),
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(helio_core::depth::NEARER_EQUAL),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
             },
-            fragment: Some(wgpu::FragmentState {
-                module: &depth_module,
-                entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: helio_frame_api::gbuffer::SURFACE_FORMAT.to_wgpu(),
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(helio_core::depth::NEARER_EQUAL),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
+        );
 
         // ── small fixed buffers / dummies ──
         let buffer = |label: &str, size: u64, usage: wgpu::BufferUsages| {
@@ -834,7 +865,10 @@ impl VgShade {
         queue.write_buffer(
             &program_table,
             0,
-            bytemuck::cast_slice(&program_table_rows(&MaterialPrograms::default(), MIN_PROGRAM_ROWS)),
+            bytemuck::cast_slice(&program_table_rows(
+                &MaterialPrograms::default(),
+                MIN_PROGRAM_ROWS,
+            )),
         );
         let point_args = buffer(
             "VgShade point dispatch",
@@ -886,7 +920,11 @@ impl VgShade {
             dummy_keys,
             dummy_view_remaps,
             dummy_composed: (
-                buffer("VgShade no composed rows", u64::from(OBJECT_ROW_WORDS) * 4, storage),
+                buffer(
+                    "VgShade no composed rows",
+                    u64::from(OBJECT_ROW_WORDS) * 4,
+                    storage,
+                ),
                 buffer(
                     "VgShade no composed parts",
                     helio_vg_format::composed::stand_in().len() as u64,
@@ -953,7 +991,6 @@ impl VgShade {
         inputs.composed.map_or(&self.dummy_composed.1, |c| c.1)
     }
 
-
     /// The unified payload (`Rg32Uint`: id, `bary_pack`) of the last encode.
     pub fn payload_view(&self) -> Option<&wgpu::TextureView> {
         self.payload_view.as_ref()
@@ -983,7 +1020,9 @@ impl VgShade {
     /// The bins of the last frame's evaluation (1: every pixel took the
     /// table-driven program).
     pub fn bin_count(&self) -> usize {
-        self.dispatch.as_ref().map_or(0, MaterialDispatch::bin_count)
+        self.dispatch
+            .as_ref()
+            .map_or(0, MaterialDispatch::bin_count)
     }
 
     /// (Re)create the size-dependent resources.
@@ -1025,8 +1064,13 @@ impl VgShade {
         self.pixel_program = Some(buf("VgShade pixel program"));
         // The shade's dispatch over every pixel, 64 a workgroup.
         let groups = (pixels.div_ceil(64)) as u32;
-        let args = [groups.min(ROW_GROUPS), groups.div_ceil(ROW_GROUPS).max(1), 1];
-        self.queue.write_buffer(&self.point_args, 0, bytemuck::cast_slice(&args));
+        let args = [
+            groups.min(ROW_GROUPS),
+            groups.div_ceil(ROW_GROUPS).max(1),
+            1,
+        ];
+        self.queue
+            .write_buffer(&self.point_args, 0, bytemuck::cast_slice(&args));
         let payload = tex("VgShade payload", wgpu::TextureFormat::Rg32Uint);
         let depth = tex("VgShade resolved depth", wgpu::TextureFormat::R32Float);
         let source = tex("VgShade pixel source", wgpu::TextureFormat::R32Uint);
@@ -1313,18 +1357,54 @@ impl VgShade {
                 label: Some("VgShade shade 0"),
                 layout: &self.kernels.0.shade_layout,
                 entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: buf(inputs.camera) },
-                    wgpu::BindGroupEntry { binding: 1, resource: buf(&self.globals) },
-                    wgpu::BindGroupEntry { binding: 2, resource: buf(inputs.static_objects) },
-                    wgpu::BindGroupEntry { binding: 3, resource: buf(inputs.coordinate_spaces) },
-                    wgpu::BindGroupEntry { binding: 4, resource: buf(inputs.coordinate_spaces_prev) },
-                    wgpu::BindGroupEntry { binding: 5, resource: buf(inputs.visible) },
-                    wgpu::BindGroupEntry { binding: 6, resource: buf(inputs.asset_quant) },
-                    wgpu::BindGroupEntry { binding: 7, resource: buf(inputs.instances) },
-                    wgpu::BindGroupEntry { binding: 8, resource: buf(inputs.pages) },
-                    wgpu::BindGroupEntry { binding: 9, resource: buf(&self.params) },
-                    wgpu::BindGroupEntry { binding: 10, resource: res(payload_view) },
-                    wgpu::BindGroupEntry { binding: 11, resource: res(depth_view) },
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: buf(inputs.camera),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: buf(&self.globals),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: buf(inputs.static_objects),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: buf(inputs.coordinate_spaces),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: buf(inputs.coordinate_spaces_prev),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: buf(inputs.visible),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: buf(inputs.asset_quant),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: buf(inputs.instances),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: buf(inputs.pages),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 9,
+                        resource: buf(&self.params),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 10,
+                        resource: res(payload_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 11,
+                        resource: res(depth_view),
+                    },
                     wgpu::BindGroupEntry {
                         binding: 12,
                         resource: buf(inputs.rt_visible.unwrap_or(&self.dummy_keys)),
@@ -1345,21 +1425,48 @@ impl VgShade {
                         binding: 16,
                         resource: buf(inputs.composed.map_or(&self.dummy_composed.1, |c| c.1)),
                     },
-                    wgpu::BindGroupEntry { binding: 17, resource: res(targets.albedo) },
-                    wgpu::BindGroupEntry { binding: 18, resource: res(targets.normal) },
-                    wgpu::BindGroupEntry { binding: 19, resource: res(targets.orm) },
-                    wgpu::BindGroupEntry { binding: 20, resource: res(targets.emissive) },
-                    wgpu::BindGroupEntry { binding: 21, resource: res(targets.sss) },
-                    wgpu::BindGroupEntry { binding: 22, resource: res(targets.extra) },
-                    wgpu::BindGroupEntry { binding: 23, resource: res(targets.velocity) },
+                    wgpu::BindGroupEntry {
+                        binding: 17,
+                        resource: res(targets.albedo),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 18,
+                        resource: res(targets.normal),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 19,
+                        resource: res(targets.orm),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 20,
+                        resource: res(targets.emissive),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 21,
+                        resource: res(targets.sss),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 22,
+                        resource: res(targets.extra),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 23,
+                        resource: res(targets.velocity),
+                    },
                 ],
             });
             let points = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("VgShade points"),
                 layout: &self.kernels.0.points_layout,
                 entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: buf(&self.params) },
-                    wgpu::BindGroupEntry { binding: 1, resource: buf(pixel_program) },
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: buf(&self.params),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: buf(pixel_program),
+                    },
                 ],
             });
             dispatch.record(
@@ -1451,8 +1558,8 @@ impl VgShade {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use helio_mats::MaterialProgram;
     use glam::{Mat4, Vec2, Vec3};
+    use helio_mats::MaterialProgram;
 
     fn validate(name: &str, source: &str) -> naga::Module {
         // What the device compiles: the prelude expanded.
@@ -1490,7 +1597,10 @@ mod tests {
             struct_size(&m, "Params"),
             std::mem::size_of::<VgShadeParams>()
         );
-        validate("vg_shade binning", &shader_source::binning(&shared_decode()));
+        validate(
+            "vg_shade binning",
+            &shader_source::binning(&shared_decode()),
+        );
         validate("vg_depth", &shader_source::depth());
     }
 
@@ -1580,7 +1690,11 @@ mod tests {
         let keys: Vec<MaterialProgram> = (0..40u64)
             .map(|i| MaterialProgram {
                 template: (i % 5) as u32,
-                graph_hash: if i % 3 == 0 { 0 } else { i.wrapping_mul(0x9E37_79B9_7F4A_7C15) },
+                graph_hash: if i % 3 == 0 {
+                    0
+                } else {
+                    i.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                },
             })
             .filter(|p| *p != MaterialProgram::TABLE)
             .collect();
@@ -1611,8 +1725,15 @@ mod tests {
                     "{key:?} at {min_rows} rows"
                 );
             }
-            let absent = MaterialProgram { template: 1, graph_hash: 77 };
-            assert_eq!(find(&absent), 0, "an unlisted key is the table-driven program");
+            let absent = MaterialProgram {
+                template: 1,
+                graph_hash: 77,
+            };
+            assert_eq!(
+                find(&absent),
+                0,
+                "an unlisted key is the table-driven program"
+            );
         }
     }
 

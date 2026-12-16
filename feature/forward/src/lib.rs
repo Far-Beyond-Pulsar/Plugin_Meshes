@@ -13,11 +13,13 @@ pub const FORWARD_PROGRAM: &str = include_str!("../shaders/forward_lit.wgsl");
 
 /// The snippets [`FORWARD_PROGRAM`] composes with: the meshes' draw rows and
 /// skin cache, the lights' list and forward function, and the frame's BSDF.
-pub const FORWARD_PROGRAM_SNIPPETS: [helio_core::shader::ShaderSnippet; 7] = [
+pub const FORWARD_PROGRAM_SNIPPETS: [helio_core::shader::ShaderSnippet; 9] = [
     helio_mesh_api::DRAW_ROWS_SNIPPET,
     helio_mesh_api::SKINNING_SNIPPET,
     helio_frame_api::rays::stream::SNIPPET,
     helio_light_api::LIGHT_LIST_SNIPPET,
+    helio_light_api::LIGHT_ZBINS_SNIPPET,
+    helio_light_api::SUN_OCCLUSION_SNIPPET,
     helio_light_api::LIGHT_FORWARD_SNIPPET,
     helio_light_api::LIGHT_UNSHADOWED_SNIPPET,
     helio_frame_api::gbuffer::BSDF_SNIPPET,
@@ -44,6 +46,19 @@ struct ForwardLitGlobals {
     _pad1: u32,
     _pad2: u32,
 }
+
+type ForwardBindGroup0Key = (
+    wgpu::Buffer,
+    wgpu::Buffer,
+    wgpu::Buffer,
+    usize,
+    Option<wgpu::Buffer>,
+    wgpu::TextureView,
+    wgpu::Buffer,
+    wgpu::Buffer,
+    wgpu::Buffer,
+    wgpu::Buffer,
+);
 
 pub struct ForwardLitPass {
     /// What the pass is for: lighting the meshes, or the texture feedback pass
@@ -72,23 +87,18 @@ pub struct ForwardLitPass {
     bind_group_layout_0: wgpu::BindGroupLayout,
     bind_group_layout_1: wgpu::BindGroupLayout,
     bind_group_0: Option<wgpu::BindGroup>,
-    bind_group_0_key: Option<(
-        wgpu::Buffer,
-        wgpu::Buffer,
-        wgpu::Buffer,
-        usize,
-        Option<wgpu::Buffer>,
-        Option<wgpu::Buffer>,
-        wgpu::Buffer,
-        wgpu::Buffer,
-    )>,
-    /// Zero light counts, bound while the lights publish no binning.
-    no_tiles: wgpu::Buffer,
+    bind_group_0_key: Option<ForwardBindGroup0Key>,
+    /// Empty z-bin buffer bound while the lights publish no binning.
+    no_zbins: wgpu::Buffer,
+    no_sun_maps: wgpu::TextureView,
+    no_sun_pages: wgpu::Buffer,
+    no_sun_frame: wgpu::Buffer,
     bind_group_1: Option<wgpu::BindGroup>,
     /// What bind group 1 was made from: the texture table's version, the
     /// material rows' epoch and, for the feedback pass, the frame depth it
     /// samples.
-    groups_1: helio_mats::feedback::DepthGroups<(u64, u64), Option<wgpu::TextureView>, wgpu::BindGroup>,
+    groups_1:
+        helio_mats::feedback::DepthGroups<(u64, u64), Option<wgpu::TextureView>, wgpu::BindGroup>,
     globals_buf: wgpu::Buffer,
     surface_format: wgpu::TextureFormat,
     /// When true, renders the opaque draw segments (all opaque draws)
@@ -151,6 +161,10 @@ impl ForwardLitPass {
             immediate_size: 0,
         });
 
+        let (no_sun_maps, no_sun_pages, no_sun_frame) =
+            helio_light_api::sun_occlusion_stand_in(device);
+        let no_zbins = helio_light_api::zbin_stand_in(device);
+
         Self {
             role,
             draw_slots: Default::default(),
@@ -169,12 +183,10 @@ impl ForwardLitPass {
             bind_group_1: None,
             groups_1: Default::default(),
             globals_buf,
-            no_tiles: device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("ForwardLit No Light Tiles"),
-                size: 16,
-                usage: wgpu::BufferUsages::STORAGE,
-                mapped_at_creation: false,
-            }),
+            no_zbins,
+            no_sun_maps,
+            no_sun_pages,
+            no_sun_frame,
             surface_format,
             render_all_opaque: false,
             view: helio_core::ViewDescription::PRIMARY,
@@ -278,7 +290,9 @@ impl ForwardLitPass {
                 ];
                 if feedback {
                     // The pass's pixels are larger than the frame's.
-                    fragment_constants.extend(helio_mats::feedback::fragment_constants_for(feedback_layout));
+                    fragment_constants.extend(helio_mats::feedback::fragment_constants_for(
+                        feedback_layout,
+                    ));
                 }
                 let color_targets = [Some(wgpu::ColorTargetState {
                     format: surface_format,
@@ -398,7 +412,8 @@ impl RenderPass for ForwardLitPass {
                 helio_core::resource_keys::RENDER_ENVIRONMENT,
                 helio_frame_api::gbuffer::DEPTH,
                 helio_frame_api::color::SCENE_COLOR,
-                helio_light_api::CLUSTER_LIGHT_GRID,
+                helio_light_api::LIGHT_ZBINS,
+                helio_light_api::LIGHT_ZBIN_DATA,
                 "object_batch",
                 "culled_batch",
             ],
@@ -425,7 +440,11 @@ impl RenderPass for ForwardLitPass {
             return;
         }
         builder.read(helio_frame_api::gbuffer::DEPTH);
-        builder.read(helio_light_api::CLUSTER_LIGHT_GRID);
+        builder.read(helio_light_api::LIGHT_ZBINS);
+        builder.read(helio_light_api::LIGHT_ZBIN_DATA);
+        builder.read_optional(helio_light_api::SUN_OCCLUSION_MAPS);
+        builder.read_optional(helio_light_api::SUN_OCCLUSION_PAGES);
+        builder.read_optional(helio_light_api::SUN_OCCLUSION_FRAME);
         builder.read("object_batch");
         builder.read("culled_batch");
         builder.write_color_raw(
@@ -496,7 +515,7 @@ impl RenderPass for ForwardLitPass {
     }
 
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
-        let (ambient_color, ambient_intensity) = if let Some(ref environment) = ctx
+        let (ambient_color, ambient_intensity) = if let Some(environment) = ctx
             .registry
             .get::<helio_core::RenderEnvironment>(helio_core::resource_keys::render_environment())
             .as_ref()
@@ -556,12 +575,14 @@ impl RenderPass for ForwardLitPass {
         // The materials' texture table, or the stand-in without them.
         let stand_in = self
             .stand_in
-            .get_or_insert_with(|| helio_mats::MaterialStandIn::new(&ctx.device, ctx.queue));
+            .get_or_insert_with(|| helio_mats::MaterialStandIn::new(ctx.device, ctx.queue));
         let material_textures = ctx
             .registry
             .get::<helio_mats::MaterialTextureBindings<'_>>(helio_mats::material_textures())
             .unwrap_or_else(|| stand_in.textures());
-        if self.role == helio_mats::ProgramRole::Feedback && helio_mats::feedback::skips(ctx.registry) {
+        if self.role == helio_mats::ProgramRole::Feedback
+            && helio_mats::feedback::skips(ctx.registry)
+        {
             // Not a render the feedback pass runs in (its cadence, off, or a
             // multiview frame).
             return Ok(());
@@ -608,33 +629,53 @@ impl RenderPass for ForwardLitPass {
             .map(|h| h.buffer.clone())
             .unwrap_or_else(|| batch.instances.clone());
 
-        let cluster = (!feedback)
+        let zbins = (!feedback)
             .then(|| {
-                ctx.registry.get::<helio_light_api::ClusterLightGrid<'_>>(
-                    helio_core::ResourceKey::new(helio_light_api::CLUSTER_LIGHT_GRID),
+                ctx.registry.get::<helio_light_api::LightZBinGrid<'_>>(
+                    helio_core::ResourceKey::new(helio_light_api::LIGHT_ZBINS),
                 )
             })
             .flatten();
+        let (sun_maps, sun_pages, sun_frame) = if !feedback {
+            match (
+                ctx.registry
+                    .texture_binding(helio_light_api::SUN_OCCLUSION_MAPS),
+                ctx.registry
+                    .buffer_binding(helio_light_api::SUN_OCCLUSION_PAGES),
+                ctx.registry
+                    .buffer_binding(helio_light_api::SUN_OCCLUSION_FRAME),
+            ) {
+                (Some(m), Some(p), Some(f)) => (m.clone(), p.clone(), f.clone()),
+                _ => (
+                    self.no_sun_maps.clone(),
+                    self.no_sun_pages.clone(),
+                    self.no_sun_frame.clone(),
+                ),
+            }
+        } else {
+            (
+                self.no_sun_maps.clone(),
+                self.no_sun_pages.clone(),
+                self.no_sun_frame.clone(),
+            )
+        };
 
         let bg0_key = (
             ctx.camera.clone(),
             batch.instances.clone(),
             culled.compacted_indices.clone(),
             lights_ptr,
-            cluster.map(|c| c.tile_light_lists.clone()),
-            cluster.map(|c| c.tile_light_counts.clone()),
+            zbins.map(|z| z.data.clone()),
+            sun_maps.clone(),
+            sun_pages.clone(),
+            sun_frame.clone(),
             skin_buffer.clone(),
             palette_buffer.clone(),
         );
         if self.bind_group_0_key.as_ref() != Some(&bg0_key) {
             // Without the lights' binning (no lights installed) every tile
-            // is empty: zero counts, never another buffer's words.
-            let tile_lists = cluster
-                .map(|c| c.tile_light_lists)
-                .unwrap_or(&self.no_tiles);
-            let tile_counts = cluster
-                .map(|c| c.tile_light_counts)
-                .unwrap_or(&self.no_tiles);
+            // is empty: empty z-bin header, never another buffer's words.
+            let zbin_data = zbins.map(|z| z.data).unwrap_or(&self.no_zbins);
 
             log::debug!("ForwardLit: rebuilding bind group 0 (buffers changed)");
             let mut entries = vec![
@@ -663,11 +704,19 @@ impl RenderPass for ForwardLitPass {
                     },
                     wgpu::BindGroupEntry {
                         binding: 5,
-                        resource: tile_lists.as_entire_binding(),
+                        resource: zbin_data.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 6,
-                        resource: tile_counts.as_entire_binding(),
+                        resource: wgpu::BindingResource::TextureView(&sun_maps),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: sun_pages.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: sun_frame.as_entire_binding(),
                     },
                 ]);
             }
@@ -734,7 +783,8 @@ impl RenderPass for ForwardLitPass {
                 layout: &self.bind_group_layout_1,
                 entries: &entries,
             });
-            self.groups_1.insert((bound.0, bound.1), bound.2, group.clone());
+            self.groups_1
+                .insert((bound.0, bound.1), bound.2, group.clone());
             self.bind_group_1 = Some(group);
         }
 
@@ -743,7 +793,7 @@ impl RenderPass for ForwardLitPass {
         let slots = self
             .draw_slots
             .buffer(
-                &ctx.device,
+                ctx.device,
                 helio_mesh_api::DrawSlots::len_of(culled.compacted_indices.size(), 4),
             )
             .clone();
@@ -781,7 +831,7 @@ impl RenderPass for ForwardLitPass {
                 graph_hash: 0,
                 feature_flags: if self.render_all_opaque { 1 << 31 } else { 0 },
             };
-            if let Some(pipeline) = self.drawable_pipeline(&ctx.device, key, self.render_all_opaque)
+            if let Some(pipeline) = self.drawable_pipeline(ctx.device, key, self.render_all_opaque)
             {
                 pass.set_pipeline(pipeline);
                 helio_mesh_api::multi_draw_indexed_indirect(
@@ -802,12 +852,15 @@ impl RenderPass for ForwardLitPass {
                     key.feature_flags |= 1 << 31;
                 }
                 if let Some(pipeline) =
-                    self.drawable_pipeline(&ctx.device, key, self.render_all_opaque)
+                    self.drawable_pipeline(ctx.device, key, self.render_all_opaque)
                 {
                     pass.set_pipeline(pipeline);
                     segments.draw(&mut pass, index);
                     if feedback {
-                        helio_mats::feedback::note_drawn_at(ctx.registry, self.feedback_layout.divisor);
+                        helio_mats::feedback::note_drawn_at(
+                            ctx.registry,
+                            self.feedback_layout.divisor,
+                        );
                     }
                 }
             }
@@ -856,10 +909,33 @@ pub fn scene_layout_entries(role: helio_mats::ProgramRole) -> Vec<wgpu::BindGrou
         entries.extend([
             storage_entry(4, Stage::FRAGMENT),
             storage_entry(5, Stage::FRAGMENT),
-            storage_entry(6, Stage::FRAGMENT),
+            wgpu::BindGroupLayoutEntry {
+                binding: 6,
+                visibility: Stage::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            storage_entry(7, Stage::FRAGMENT),
+            wgpu::BindGroupLayoutEntry {
+                binding: 8,
+                visibility: Stage::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
         ]);
     }
-    entries.extend([storage_entry(9, Stage::VERTEX), storage_entry(10, Stage::VERTEX)]);
+    entries.extend([
+        storage_entry(9, Stage::VERTEX),
+        storage_entry(10, Stage::VERTEX),
+    ]);
     entries
 }
 
@@ -876,7 +952,11 @@ pub fn material_layout_entries(
     ];
     material_binding.append_layout_entries(&mut entries, 2, wgpu::ShaderStages::FRAGMENT);
     if role == helio_mats::ProgramRole::Feedback {
-        material_binding.append_feedback_layout_entries(&mut entries, 2, wgpu::ShaderStages::FRAGMENT);
+        material_binding.append_feedback_layout_entries(
+            &mut entries,
+            2,
+            wgpu::ShaderStages::FRAGMENT,
+        );
     }
     entries
 }

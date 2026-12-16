@@ -78,8 +78,8 @@ pub const BAKE_KERNEL: MaterialKernel = MaterialKernel {
 };
 
 /// The tracing shader, for validation.
-pub fn trace_source() -> &'static str {
-    TRACE_SHADER
+pub fn trace_source() -> std::borrow::Cow<'static, str> {
+    helio_core::shader::resolve(TRACE_SHADER)
 }
 
 #[cfg(test)]
@@ -115,7 +115,7 @@ mod tests {
 
     #[test]
     fn the_tracing_shader_is_valid_and_shares_the_layouts() {
-        let module = validate("bake_trace", TRACE_SHADER);
+        let module = validate("bake_trace", &trace_source());
         spans(
             "bake_trace",
             &module,

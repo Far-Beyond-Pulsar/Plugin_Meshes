@@ -3,6 +3,10 @@
 Produced by `crates/examples/move_benchmark.rs` (`cargo run --release -p examples --bin move_benchmark`).
 Rerun it after every change that touches the move path and compare against these tables.
 
+The `hlfs` graph and the HLFS RT probe below were deleted with HLFS (Helio
+`docs/architecture/rendering.md`, r6 step 6); their rows are kept as history.
+The benchmark now runs the deferred graph only (no `--graph` flag).
+
 Goal: moving one object must cost the same at any scene size. A stage whose time grows
 with `objects`/`tris` in the `move_one` or `editor_resync` rows is a scaling bug.
 

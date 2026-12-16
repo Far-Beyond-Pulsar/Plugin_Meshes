@@ -1,0 +1,30 @@
+# The render regression suite's stored values for this case (`render_regress bless`).
+# tolerance = max(3 x noise, the value's resolution); noise = the largest
+# leave-one-out deviation over the bless runs; `report` values are this machine's only.
+case = "emitter_mis_box"
+build = "Build: w4 450bfc084 +changes; plugins/vendor/meshes f7a7e83 +changes; plugins/vendor/gi bfabf20 +changes. Submodules off their pins: crates/renderer/helio, plugins/vendor/voxel"
+runs = 3
+
+[[value]]
+name = "lit_pt.ratio"
+check = "near"
+reference = 0.999917959826729
+noise = 0.000000021577337805389618
+tolerance = 0.002
+runs = [
+    0.999917967019175,
+    0.999917967019175,
+    0.9999179454418371,
+]
+
+[[value]]
+name = "lit_pt.mre"
+check = "near"
+reference = 0.02394773989432587
+noise = 0.00000005240058994701591
+tolerance = 0.002
+runs = [
+    0.023947722427462553,
+    0.023947722427462553,
+    0.0239477748280525,
+]

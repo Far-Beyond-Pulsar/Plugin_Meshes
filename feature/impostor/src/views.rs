@@ -72,7 +72,11 @@ fn boxed(mode: u32) -> bool {
     (CULL_VIEW..=SHADOW_CASTERS_VIEW).contains(&mode)
 }
 
-const fn view(name: &'static str, debug_mode: u32, description: &'static str) -> DebugViewDescriptor {
+const fn view(
+    name: &'static str,
+    debug_mode: u32,
+    description: &'static str,
+) -> DebugViewDescriptor {
     DebugViewDescriptor {
         name,
         debug_mode,
@@ -375,10 +379,7 @@ fn pipeline_layout(
     })
 }
 
-fn texture_entry(
-    binding: u32,
-    sample_type: wgpu::TextureSampleType,
-) -> wgpu::BindGroupLayoutEntry {
+fn texture_entry(binding: u32, sample_type: wgpu::TextureSampleType) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::FRAGMENT,
@@ -489,7 +490,11 @@ impl DrawDebugKit {
         let module = module(
             device,
             "Impostor GBuffer Debug",
-            &if conservative { conservative_debug_source() } else { debug_draw_source() },
+            &if conservative {
+                conservative_debug_source()
+            } else {
+                debug_draw_source()
+            },
         );
         let layouts = pipeline_layout(
             device,
@@ -499,52 +504,60 @@ impl DrawDebugKit {
         let mut constants = stats.slot_constants(&[
             ("STAT_FRAGMENTS", helio_mesh_api::stats::IMPOSTOR_FRAGMENTS),
             ("STAT_PIXELS", helio_mesh_api::stats::IMPOSTOR_PIXELS),
-            ("STAT_MARCH_STEPS", helio_mesh_api::stats::IMPOSTOR_MARCH_STEPS),
+            (
+                "STAT_MARCH_STEPS",
+                helio_mesh_api::stats::IMPOSTOR_MARCH_STEPS,
+            ),
         ]);
         constants.push((
             helio_frame_api::view::CLIP_CONSTANT,
             f64::from(u8::from(view.clipped)),
         ));
         constants.extend(march.constants());
-        constants.push(("IMPOSTOR_CONSERVATIVE_DEPTH", f64::from(u8::from(conservative))));
+        constants.push((
+            "IMPOSTOR_CONSERVATIVE_DEPTH",
+            f64::from(u8::from(conservative)),
+        ));
         let targets = helio_frame_api::gbuffer::color_targets();
-        let make = |entry: &str, cull_mode: Option<wgpu::Face>| helio_core::shader::create_render_pipeline(
-            device,
-            wgpu::RenderPipelineDescriptor {
-                label: Some("Impostor GBuffer Debug"),
-                layout: Some(&layouts),
-                vertex: wgpu::VertexState {
-                    module: &module,
-                    entry_point: Some(entry),
-                    compilation_options: Default::default(),
-                    buffers: &[Some(helio_mesh_api::DRAW_SLOT_LAYOUT)],
-                },
-                primitive: wgpu::PrimitiveState {
-                    front_face: view.front_face(),
-                    cull_mode,
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: wgpu::TextureFormat::Depth32Float,
-                    depth_write_enabled: Some(true),
-                    depth_compare: Some(helio_core::depth::NEARER_EQUAL),
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState::default(),
-                }),
-                multisample: wgpu::MultisampleState::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &module,
-                    entry_point: Some("fs_debug"),
-                    compilation_options: wgpu::PipelineCompilationOptions {
-                        constants: &constants,
+        let make = |entry: &str, cull_mode: Option<wgpu::Face>| {
+            helio_core::shader::create_render_pipeline(
+                device,
+                wgpu::RenderPipelineDescriptor {
+                    label: Some("Impostor GBuffer Debug"),
+                    layout: Some(&layouts),
+                    vertex: wgpu::VertexState {
+                        module: &module,
+                        entry_point: Some(entry),
+                        compilation_options: Default::default(),
+                        buffers: &[Some(helio_mesh_api::DRAW_SLOT_LAYOUT)],
+                    },
+                    primitive: wgpu::PrimitiveState {
+                        front_face: view.front_face(),
+                        cull_mode,
                         ..Default::default()
                     },
-                    targets: &targets,
-                }),
-                multiview_mask: None,
-                cache: None,
-            },
-        );
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: wgpu::TextureFormat::Depth32Float,
+                        depth_write_enabled: Some(true),
+                        depth_compare: Some(helio_core::depth::NEARER_EQUAL),
+                        stencil: wgpu::StencilState::default(),
+                        bias: wgpu::DepthBiasState::default(),
+                    }),
+                    multisample: wgpu::MultisampleState::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module: &module,
+                        entry_point: Some("fs_debug"),
+                        compilation_options: wgpu::PipelineCompilationOptions {
+                            constants: &constants,
+                            ..Default::default()
+                        },
+                        targets: &targets,
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                },
+            )
+        };
         let pipeline = make("vs_debug", Some(wgpu::Face::Back));
         let far_pipeline = make("vs_debug_far", None);
         Self {
@@ -1225,7 +1238,10 @@ impl RenderPass for ImpostorDebugPass {
                 } else {
                     0
                 },
-                receivers: std::array::from_fn(helio_light_api::csm_nearest_receiver),
+                receivers: {
+                    let splits = helio_light_api::default_pssm_splits();
+                    std::array::from_fn(|i| helio_light_api::csm_nearest_receiver(i, splits))
+                },
                 traced: u32::from(state.traced),
                 _pad: [0; 3],
             };
@@ -1308,7 +1324,11 @@ mod tests {
         assert_eq!(unique, (140..=157).collect::<Vec<_>>());
         assert_eq!(all.len(), unique.len());
         for mode in all {
-            assert_eq!(painted_by_drawer(mode), !marched(mode) && !boxed(mode), "{mode}");
+            assert_eq!(
+                painted_by_drawer(mode),
+                !marched(mode) && !boxed(mode),
+                "{mode}"
+            );
         }
     }
 
@@ -1339,7 +1359,10 @@ mod tests {
             ("VIEW_SURFACE", SURFACE_VIEW),
             ("VIEW_TRANSMISSION", TRANSMISSION_VIEW),
         ] {
-            assert!(wgsl.contains(&format!("const {name}: u32 = {id}u;")), "{name}");
+            assert!(
+                wgsl.contains(&format!("const {name}: u32 = {id}u;")),
+                "{name}"
+            );
         }
     }
 }

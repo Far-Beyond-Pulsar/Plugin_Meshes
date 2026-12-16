@@ -212,8 +212,13 @@ async fn run_default_graph(
                 .render(&camera, &target_view)
                 .expect("budgeted shadow frame");
             let (updates, texels) = renderer
-                .find_pass::<helio_pass_shadow::ShadowPass>()
-                .unwrap()
+                .find_pass::<helio_pass_shadow_matrix::ShadowAtlasPass>()
+                .unwrap_or_else(|| {
+                    panic!(
+                        "ShadowAtlasPass missing (pipeline_status={:?})",
+                        renderer.pipeline_status()
+                    )
+                })
                 .last_update_work();
             let budget = config
                 .features

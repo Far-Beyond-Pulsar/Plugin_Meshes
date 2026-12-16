@@ -59,41 +59,6 @@ fn ldr_targets_use_unorm8() {
     assert!(ALBEDO_IS_UNORM8 && ORM_IS_UNORM8);
 }
 
-// ── CSM cascade ordering ──────────────────────────────────────────────────────
-
-#[test]
-fn csm_splits_ascending_order() {
-    let mut g: GBufferGlobals = bytemuck::Zeroable::zeroed();
-    g.csm_splits = [10.0, 30.0, 80.0, 200.0];
-    assert!(
-        g.csm_splits[0] < g.csm_splits[1]
-            && g.csm_splits[1] < g.csm_splits[2]
-            && g.csm_splits[2] < g.csm_splits[3],
-        "CSM splits must be strictly ascending"
-    );
-}
-
-#[test]
-fn csm_four_cascades() {
-    let g: GBufferGlobals = bytemuck::Zeroable::zeroed();
-    assert_eq!(g.csm_splits.len(), 4);
-}
-
-#[test]
-fn csm_first_split_positive() {
-    // The first cascade split should be a positive near distance.
-    let splits = [5.0_f32, 15.0, 50.0, 150.0];
-    assert!(splits[0] > 0.0);
-}
-
-#[test]
-fn csm_last_split_largest() {
-    // The last cascade covers the greatest depth range.
-    let splits = [5.0_f32, 15.0, 50.0, 150.0];
-    let max = splits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-    assert_eq!(max, 150.0);
-}
-
 // ── Frame and time ────────────────────────────────────────────────────────────
 
 #[test]

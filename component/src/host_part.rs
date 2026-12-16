@@ -426,6 +426,12 @@ impl RenderHostPart for MeshesHostPart {
                 renderer
                     .set_scene_payload(&helio_mesh_api::RAY_GROUND_ROWS, Arc::new(rays.ground_rows()));
             }
+            match rays.emitters() {
+                Some(emitters) => {
+                    renderer.set_scene_payload(&helio_mesh_api::RAY_EMITTERS, emitters)
+                }
+                None => renderer.clear_scene_payload(&helio_mesh_api::RAY_EMITTERS),
+            }
         }
     }
 

@@ -79,9 +79,10 @@ pub fn ground_shader_source() -> &'static str {
 }
 
 /// What `mesh_ground.wgsl` resolves.
-pub const GROUND_SNIPPETS: [helio_core::shader::ShaderSnippet; 5] = [
+pub const GROUND_SNIPPETS: [helio_core::shader::ShaderSnippet; 6] = [
     helio_frame_api::rays::stream::SNIPPET,
     helio_mesh_api::RAY_ROWS_SNIPPET,
+    helio_mesh_api::MESH_VERTEX_DECODE_SNIPPET,
     helio_mesh_api::RAY_SURFACE_SNIPPET,
     helio_mesh_api::RAY_GROUND_SNIPPET,
     helio_foliage_api::GROUND_SNIPPET,
@@ -334,7 +335,8 @@ impl RenderPass for MeshGroundPass {
             });
             return Ok(());
         };
-        let optional = |name: &'static str| ctx.registry.get::<&wgpu::Buffer>(ResourceKey::new(name));
+        let optional =
+            |name: &'static str| ctx.registry.get::<&wgpu::Buffer>(ResourceKey::new(name));
         let scene = MeshRayScene {
             tlas,
             instances,
@@ -396,7 +398,10 @@ mod tests {
             ground.tile_frame(chart.id, [1, 2], 1),
             Some(TileFrame::flat([1, 2], 1))
         );
-        assert_eq!(ground.locate(0, DVec3::new(1.0, 2.0, 3.0)), Some([1.0, 3.0]));
+        assert_eq!(
+            ground.locate(0, DVec3::new(1.0, 2.0, 3.0)),
+            Some([1.0, 3.0])
+        );
     }
 
     /// The shader's normal packing is the api's (`pack_octahedral`), checked

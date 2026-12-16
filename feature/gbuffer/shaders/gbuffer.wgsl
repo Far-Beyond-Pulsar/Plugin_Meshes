@@ -54,7 +54,6 @@ struct Globals {
     light_count: u32,
     ambient_intensity: f32,
     ambient_color: vec4<f32>,
-    csm_splits: vec4<f32>,
     debug_mode: u32,
     screen_width: f32,
     screen_height: f32,

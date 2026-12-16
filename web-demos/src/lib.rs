@@ -89,10 +89,6 @@ mod space_station;
 #[path = "../examples-wasm/light_benchmark.rs"]
 mod light_benchmark;
 
-#[cfg(feature = "hlfs_benchmark")]
-#[path = "../examples-wasm/hlfs_benchmark.rs"]
-mod hlfs_benchmark;
-
 #[cfg(feature = "load_fbx")]
 #[path = "../examples-wasm/load_fbx.rs"]
 mod load_fbx;
@@ -190,11 +186,6 @@ pub fn start() {
     #[cfg(feature = "light_benchmark")]
     {
         helio_wasm::launch::<light_benchmark::Demo>();
-        return;
-    }
-    #[cfg(feature = "hlfs_benchmark")]
-    {
-        helio_wasm::launch::<hlfs_benchmark::Demo>();
         return;
     }
     #[cfg(feature = "load_fbx")]
@@ -316,11 +307,6 @@ pub fn main() {
     #[cfg(feature = "light_benchmark")]
     {
         helio_wasm::launch::<light_benchmark::Demo>();
-        return;
-    }
-    #[cfg(feature = "hlfs_benchmark")]
-    {
-        helio_wasm::launch::<hlfs_benchmark::Demo>();
         return;
     }
     #[cfg(feature = "load_fbx")]

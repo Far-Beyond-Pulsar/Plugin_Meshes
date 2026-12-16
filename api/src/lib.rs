@@ -12,9 +12,10 @@
 //!   ([`RAY_INSTANCE_TRANSFORMS`]), the coordinate spaces' mask groups
 //!   ([`RAY_SPACE_GROUPS`]) and the proxy pool ([`RAY_PROXY_VERTICES`],
 //!   [`RAY_PROXY_INDICES`]); in WGSL, [`RAY_ROWS_SNIPPET`] and
-//!   [`RAY_SURFACE_SNIPPET`]; and, as a
-//!   payload, the programs the rows' materials are evaluated by at hits
-//!   ([`RAY_PROGRAMS`]).
+//!   [`RAY_SURFACE_SNIPPET`]; and, as
+//!   payloads, the programs the rows' materials are evaluated by at hits
+//!   ([`RAY_PROGRAMS`]) and the emitting sections as the frame's lights
+//!   ([`RAY_EMITTERS`]).
 //!
 //! No passes: a kind that reads meshes depends on this crate, never on the
 //! meshes' feature crates. With `host-rows`, the rows as SceneDB components
@@ -26,6 +27,7 @@ mod culled_batch_frame_data;
 pub mod draw;
 mod draw_segments;
 pub mod draw_slots;
+mod emitters;
 #[cfg(feature = "host-rows")]
 pub mod host_rows;
 mod impostor_mean;
@@ -50,6 +52,10 @@ pub use draw_segments::{
     front_face, DrawSegment, DrawSegments, ShadingBucket, RASTER_FLAG_REVERSED_WINDING,
 };
 pub use draw_slots::{DrawSlots, DRAW_SLOT_LAYOUT, DRAW_SLOT_LOCATION};
+pub use emitters::{
+    EmitterShapeKey, EmitterTable, RayEmitter, RayEmitterShape, RayEmitters, RAY_EMITTERS,
+    RAY_EMITTER_LIVE, RAY_EMITTER_SPACE_SHIFT, RAY_EMITTER_TWO_SIDED,
+};
 pub use impostor_mean::{
     ImpostorMeanRow, IMPOSTOR_MEAN, IMPOSTOR_MEAN_ROW_BYTES, IMPOSTOR_MEAN_SNIPPET, IMPOSTOR_VIEW_MAPPING_SNIPPET,
 };
@@ -97,9 +103,17 @@ pub use rows::{
 pub const RAY_ROWS_SNIPPET: helio_core::shader::ShaderSnippet =
     helio_core::wgsl_snippet!("//!use mesh_ray_rows", "shaders/ray_rows.wgsl");
 
+/// Mesh packed-vertex decode (`//!use mesh_vertex_decode`): `MESH_VERTEX_WORDS`,
+/// `mesh_vertex_position`, `mesh_vertex_uv`, `mesh_vertex_normal`,
+/// `mesh_vertex_tangent`, `mesh_vertex_bitangent_sign` over
+/// `vertices: array<u32>` (`MESH_VERTICES`).
+pub const MESH_VERTEX_DECODE_SNIPPET: helio_core::shader::ShaderSnippet =
+    helio_core::wgsl_snippet!("//!use mesh_vertex_decode", "shaders/vertex_decode.wgsl");
+
 /// The meshes' surfaces as rays see them, for a tracer's WGSL
-/// (`//!use mesh_ray_surface`, with [`RAY_ROWS_SNIPPET`] and the frame's ray
-/// stream snippet): the mesh pools' vertex decode, the proxy pool's,
+/// (`//!use mesh_ray_surface`, with [`RAY_ROWS_SNIPPET`],
+/// [`MESH_VERTEX_DECODE_SNIPPET`] and the frame's ray
+/// stream snippet): the proxy pool's vertex decode,
 /// `ray_triangle`, which fetches a hit's triangle by instance and primitive,
 /// its outside (`ray_triangle_outside`, `mesh_ray_outside`), tangent frame
 /// (`ray_triangle_tangent`) and the normals a hit is oriented by
@@ -324,7 +338,11 @@ pub struct RayInstance {
     /// frame's [`helio_mats::MaterialPrograms`] ([`RAY_PROGRAMS`]); 0 the
     /// table-driven evaluation ([`helio_mats::MaterialProgram::TABLE`]).
     pub program: u32,
-    pub _pad: [u32; 2],
+    /// The section's emitter slot plus one ([`RAY_EMITTERS`]: the stable
+    /// slot of a section whose material may emit, which a hit on it names
+    /// its light by); 0: not an emitter.
+    pub emitter: u32,
+    pub _pad: u32,
 }
 
 /// The frame's programs ([`helio_mats::MaterialPrograms`]) a traced

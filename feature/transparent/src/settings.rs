@@ -88,7 +88,13 @@ mod tests {
         let settings = TransparencySettings::default();
         assert!(settings.refraction);
         assert_eq!(settings.blur_levels, 6);
-        assert!(!settings.opaque_shadows, "glass lets the sun through unless asked");
-        assert!(!settings.concave_glass, "no second back-face pass unless asked");
+        assert!(
+            !settings.opaque_shadows,
+            "glass lets the sun through unless asked"
+        );
+        assert!(
+            !settings.concave_glass,
+            "no second back-face pass unless asked"
+        );
     }
 }

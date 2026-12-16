@@ -15,7 +15,7 @@
 //! * `fog_hall`        -- colonnade with a shadowed volumetric sun, point
 //!                        lights, metallic/rough spheres, emissive
 //!                        fixtures (bloom) and alpha-blended glass panes.
-//! * `cathedral_large` -- the HLFS large cathedral (416k tris, many lights,
+//! * `cathedral_large` -- the large cathedral (416k tris, many lights,
 //!                        stained glass) with its chandelier and candle lights.
 //! * `open`            -- a floor in the open: the fixed per-pixel cost of
 //!                        the graph with almost no geometry.
@@ -76,7 +76,7 @@
 
 use meshes_examples::architectural_mesh;
 mod cathedral_large;
-use meshes_examples::hlfs_capture;
+use meshes_examples::architectural_materials;
 use meshes_examples::v3_demo_common;
 
 use glam::{Mat4, Vec3};

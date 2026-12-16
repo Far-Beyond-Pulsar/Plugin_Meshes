@@ -1,3 +1,4 @@
+//!use helio_prelude
 // The tracing half of an impostor bake (helio-pass-impostor `bake`): the
 // views' rays against the mesh's BVH, in compute. A batch is a run of the
 // atlas's texels; its rays are traced a layer at a time, each layer's hits
@@ -200,14 +201,8 @@ fn facing(normal: vec3<f32>, view: vec3<f32>) -> vec3<f32> {
     return select(normal, -normal, dot(normal, view) < 0.0);
 }
 
-fn hash(value: u32) -> u32 {
-    var x = value * 747796405u + 2891336453u;
-    x = ((x >> ((x >> 28u) + 4u)) ^ x) * 277803737u;
-    return (x >> 22u) ^ x;
-}
-
 fn random(s: ptr<function, u32>) -> f32 {
-    *s = hash(*s);
+    *s = helio_pcg(*s);
     return f32(*s >> 8u) / 16777216.0;
 }
 
@@ -249,7 +244,7 @@ fn sample_rays() -> u32 {
 fn visibility_dir(sample: u32, k: u32) -> vec3<f32> {
     let per = samples_per_texel();
     let texel = params.first_texel + sample / per;
-    var s = hash(hash(texel * 64u + sample % per) ^ 0x9e3779b9u);
+    var s = helio_pcg(helio_pcg(texel * 64u + sample % per) ^ 0x9e3779b9u);
     for (var j = 0u; j < k; j++) {
         _ = random(&s);
         _ = random(&s);
@@ -303,7 +298,7 @@ fn occlusion_ray(id: u32) -> Ray {
     let f = view_axis(view, 0u);
     let n = facing(samples[sample].hit_normal, f);
     let face = facing(samples[sample].face_normal, f);
-    var s = hash(((texel % frame_texels) * 64u + sample % per) ^ hash(view));
+    var s = helio_pcg(((texel % frame_texels) * 64u + sample % per) ^ helio_pcg(view));
     for (var j = 0u; j < k; j++) {
         _ = random(&s);
         _ = random(&s);

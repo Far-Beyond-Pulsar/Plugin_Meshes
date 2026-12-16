@@ -1,15 +1,8 @@
-//! Indoor cathedral example with HLFS ScreenSpace visibility
+//! Indoor cathedral example on the deferred pipeline, flown by a drone.
 //!
 //! A Gothic interior with ribbed vaults, clustered limestone piers, marble
 //! paving, carved oak pews, bronze chandeliers and leaded stained glass.
-//! Panes use alpha blending, with explicit thin-sheet RGB shadow transmission
-//! in RT mode. Refraction and caustics are not simulated.
-//! RT defaults to one daylight sun plus interior lights. Set
-//! `HLFS_LEGACY_CATHEDRAL_LIGHTS=1` for the multi-window transmission stress setup.
-//!
-//! HLFS uses hierarchical light culling, visibility-guided sampling and
-//! temporal/spatial filtering with a bounded shadow budget per shading pixel.
-//! `--capture <directory>` renders a deterministic offscreen camera path.
+//! Panes use alpha blending. Refraction and caustics are not simulated.
 //! This variant replaces manual flight with a looping cinematic drone route.
 //!
 //! Controls:
@@ -25,7 +18,7 @@
 
 use meshes_examples::architectural_mesh;
 mod cathedral_detail;
-use meshes_examples::hlfs_capture;
+use meshes_examples::architectural_materials;
 use meshes_examples::v3_demo_common;
 
 use helio::{Camera, HelioAction, HelioCommandBridge, Renderer, RendererBuilder, RendererConfig};
@@ -85,14 +78,6 @@ const CANDLES: &[(f32, f32, f32)] = &[
 
 fn main() {
     env_logger::init();
-    if let Some(directory) = std::env::args()
-        .nth(1)
-        .filter(|a| a == "--capture")
-        .and_then(|_| std::env::args().nth(2))
-    {
-        hlfs_capture::run(&directory, populate_cathedral);
-        return;
-    }
     let event_loop = EventLoop::new().expect("event loop");
     let mut app = App::new();
     event_loop.run_app(&mut app).expect("run");
@@ -125,7 +110,6 @@ struct AppState {
     debug_overlay_enabled: bool,
 
     scene_db: SceneDb,
-    acceleration: Option<helio_mesh_host::ray_tracing::SceneDbRayTracing>,
 
     // Scene state
     chandelier_light_ids: Vec<Entity>,
@@ -150,7 +134,7 @@ impl ApplicationHandler for App {
             event_loop
                 .create_window(
                     Window::default_attributes()
-                        .with_title("Helio – Indoor Cathedral (HLFS)")
+                        .with_title("Helio – Indoor Cathedral (drone flight)")
                         .with_inner_size(winit::dpi::LogicalSize::new(1280u32, 720u32)),
                 )
                 .expect("window"),
@@ -182,42 +166,20 @@ impl ApplicationHandler for App {
         let (chandelier_light_ids, candle_light_ids) = populate_cathedral(&mut scene_db.world);
 
         let mut scene_handle = scene_db_handle(&scene_db);
-        let stone_store =
-            hlfs_capture::architectural_materials::load(&device, &queue, &mut scene_db.world);
+        let stone_store = architectural_materials::load(&device, &queue, &mut scene_db.world);
         let has_stone = stone_store.is_some();
         if let Some(store) = stone_store {
             scene_handle = scene_handle.with_texture_store(store).unwrap();
         }
         let mut renderer = RendererBuilder::new(config, scene_handle)
             .with_editor_mode(true)
-            .with_pass_build_context(Box::new(helio_mesh_host::presets::hlfs))
+            .with_pass_build_context(Box::new(helio_mesh_host::presets::deferred))
             .build_with_graphics_context(&mut graphics)
             .expect("Helio renderer");
         let surface = graphics.surface;
         if has_stone {
-            hlfs_capture::architectural_materials::configure_sampler(&mut renderer);
+            architectural_materials::configure_sampler(&mut renderer);
         }
-        let acceleration = if std::env::var_os("HLFS_RT").is_some() {
-            hlfs_capture::enable_ray_shadows(&mut scene_db.world);
-            let config = if std::env::var_os("HLFS_PRESAMPLED").is_some() {
-                helio_pass_hlfs::HlfsConfig::ray_traced_presampled()
-            } else {
-                helio_pass_hlfs::HlfsConfig {
-                    mode: helio_pass_hlfs::HlfsMode::RayTraced,
-                    ..Default::default()
-                }
-            };
-            renderer
-                .find_pass_mut::<helio_pass_hlfs::HlfsPass>()
-                .expect("HLFS pass")
-                .set_config(&device, config);
-            Some(helio_mesh_host::ray_tracing::SceneDbRayTracing::new(
-                device.clone(),
-                queue.clone(),
-            ))
-        } else {
-            None
-        };
         renderer.set_feature_live(helio::AmbientLight {
             color: [0.05, 0.05, 0.08],
             intensity: 1.0,
@@ -255,7 +217,6 @@ impl ApplicationHandler for App {
             action_rx,
             last_frame: std::time::Instant::now(),
             scene_db,
-            acceleration,
             // Start at entrance, looking toward the altar
             cam_pos: glam::Vec3::new(0.0, 2.0, 24.0),
             cam_yaw: std::f32::consts::PI,
@@ -525,22 +486,13 @@ impl AppState {
         // Candle flicker — more pronounced
         let cflicker = 1.0 + (time * 14.3).sin() * 0.07 + (time * 8.9).cos() * 0.05;
 
-        let with_shadows = |mut light: helio_light_api::GpuLight| {
-            light.set_ray_traced_shadows(self.acceleration.is_some());
-            light
-        };
         // Update flickering chandelier intensities
         for (i, &id) in self.chandelier_light_ids.iter().enumerate() {
             let z = CHANDELIER_Z[i];
             update_light(
                 &mut self.scene_db.world,
                 id,
-                with_shadows(point_light(
-                    [0.0_f32, 15.0, z],
-                    [1.0, 0.92, 0.78],
-                    160.0 * flicker,
-                    22.0,
-                )),
+                point_light([0.0_f32, 15.0, z], [1.0, 0.92, 0.78], 160.0 * flicker, 22.0),
             );
         }
         // Update flickering candle intensities
@@ -549,26 +501,13 @@ impl AppState {
             update_light(
                 &mut self.scene_db.world,
                 id,
-                with_shadows(point_light(
-                    [x, y, z],
-                    [1.0, 0.6, 0.15],
-                    8.0 * cflicker,
-                    4.0,
-                )),
+                point_light([x, y, z], [1.0, 0.6, 0.15], 8.0 * cflicker, 4.0),
             );
         }
 
         // Scene state is persistent — no per-frame setup needed.
 
         v3_demo_common::flush_scene_db(&self.scene_db, &self.queue);
-        if let Some(acceleration) = &mut self.acceleration {
-            // Refuse geometry the renderer draws but the projection cannot trace.
-            acceleration.set_untraced_geometry(renderer.untraced_geometry());
-            acceleration
-                .prepare(&self.scene_db.world)
-                .expect("cathedral RT geometry");
-            acceleration.publish(&mut renderer);
-        }
         if let Err(e) = renderer.render_window_frame(&camera, &self.surface) {
             log::error!("Render error: {:?}", e);
         }
@@ -633,31 +572,9 @@ fn populate_cathedral(world: &mut World) -> (Vec<Entity>, Vec<Entity>) {
             point_light([0.0_f32, 15.0, z], [1.0, 0.92, 0.78], 160.0, 22.0),
         ));
     }
-    // A single exterior sun supplies a coherent daylight direction. Keep the
-    // older multi-window emitter setup as an explicit transmission stress case.
-    if std::env::var_os("HLFS_RT").is_some()
-        && std::env::var_os("HLFS_LEGACY_CATHEDRAL_LIGHTS").is_none()
-    {
-        spawn_light(
-            world,
-            v3_demo_common::directional_light([0.80, -0.48, -0.30], [1.0, 0.94, 0.84], 4.0),
-        );
-    } else {
-        // Stained glass shafts — static, no need to store ids
-        // RT uses white exterior sources: pane materials supply the transmitted tint.
-        for &(x, y, z, r, g, b) in GLASS_LIGHTS {
-            let light = if std::env::var_os("HLFS_RT").is_some() {
-                let position = if x == 0.0 {
-                    [0.0, 17.0, 34.0]
-                } else {
-                    [x.signum() * 16.0, 12.0, z]
-                };
-                point_light(position, [1.0; 3], 2500.0, 65.0)
-            } else {
-                point_light([x, y, z], [r, g, b], 35.0, 10.0)
-            };
-            spawn_light(world, light);
-        }
+    // Stained glass shafts — static, no need to store ids
+    for &(x, y, z, r, g, b) in GLASS_LIGHTS {
+        spawn_light(world, point_light([x, y, z], [r, g, b], 35.0, 10.0));
     }
     let mut candle_light_ids = Vec::new();
     for &(x, y, z) in CANDLES {

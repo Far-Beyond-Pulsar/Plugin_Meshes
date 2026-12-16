@@ -119,14 +119,6 @@ pub mod presets {
         preset(Preset::DeferredFxaa).build(ctx)
     }
 
-    pub fn hlfs(ctx: PassBuildContext<'_>) -> RenderGraph {
-        preset(Preset::Model(helio_light_host::HLFS)).build(ctx)
-    }
-
-    pub fn hlfs_fxaa(ctx: PassBuildContext<'_>) -> RenderGraph {
-        preset(Preset::Model(helio_light_host::HLFS_FXAA)).build(ctx)
-    }
-
     pub fn forward(ctx: PassBuildContext<'_>) -> RenderGraph {
         preset(Preset::Forward).build(ctx)
     }

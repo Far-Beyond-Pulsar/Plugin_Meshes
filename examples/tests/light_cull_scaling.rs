@@ -6,7 +6,6 @@ use meshes_examples::v3_demo_common;
 
 use glam::{Mat4, Vec3};
 use helio::{Camera, RendererBuilder, RendererConfig};
-use helio_light_api::MAX_LIGHTS_PER_TILE;
 use helio_pass_light_cull::LightCullPass;
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -35,14 +34,36 @@ fn read(device: &wgpu::Device, queue: &wgpu::Queue, source: &wgpu::Buffer) -> Ve
     words
 }
 
-/// Light rows referenced by any tile.
+/// Light rows referenced by any tile in `LIGHT_ZBIN_DATA`.
 fn culled_rows(device: &wgpu::Device, queue: &wgpu::Queue, pass: &LightCullPass) -> BTreeSet<u32> {
-    let counts = read(device, queue, &pass.tile_light_counts);
-    let lists = read(device, queue, &pass.tile_light_lists);
+    let words = read(device, queue, &pass.zbin_data);
     let mut rows = BTreeSet::new();
-    for (tile, &count) in counts.iter().enumerate() {
-        let start = tile * MAX_LIGHTS_PER_TILE as usize;
-        rows.extend(&lists[start..start + count.min(MAX_LIGHTS_PER_TILE) as usize]);
+    if words.len() < helio_light_api::LIGHT_ZBIN_PREFIX_WORDS as usize {
+        return rows;
+    }
+    let num_tiles = (words[0] as usize) * (words[1] as usize);
+    let words_per_tile = words[3] as usize;
+    let dir_count = words[4] as usize;
+    let local_count = words[5] as usize;
+    let sorted_offset = words[10] as usize;
+    let masks_offset = words[11] as usize;
+    for i in 0..dir_count {
+        rows.insert(words[helio_light_api::LIGHT_ZBIN_DIR_OFFSET as usize + i]);
+    }
+    if local_count > 0 && words_per_tile > 0 {
+        for tile in 0..num_tiles {
+            for w in 0..words_per_tile {
+                let mut mask = words[masks_offset + tile * words_per_tile + w];
+                while mask != 0 {
+                    let bit = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let s = w * 32 + bit;
+                    if s < local_count {
+                        rows.insert(words[sorted_offset + s]);
+                    }
+                }
+            }
+        }
     }
     rows
 }

@@ -41,11 +41,3 @@ pulsar_scenedb_derive = { workspace = true }
 serde_json = { workspace = true }
 twox-hash = { workspace = true, features = ["xxhash3_64"] }
 wgpu = { workspace = true }
-
-[dev-dependencies]
-bytemuck = { workspace = true }
-half = "2"
-helio-pass-hlfs = { workspace = true }
-image = { workspace = true }
-naga = { version = "30", features = ["wgsl-in"] }
-pollster = "0.4"

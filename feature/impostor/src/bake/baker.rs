@@ -170,11 +170,11 @@ impl Programs {
             &kernel_layout,
             &binning_layout,
         ));
-        #[allow(clippy::disallowed_methods)]
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Impostor bake tracing"),
-            source: wgpu::ShaderSource::Wgsl(super::TRACE_SHADER.into()),
-        });
+        let module = helio_core::shader::module(
+            device,
+            "Impostor bake tracing",
+            helio_core::include_wgsl!("../../shaders/bake_trace.wgsl"),
+        );
         let tracing = KERNELS
             .iter()
             .map(|&(_, entry, occlusion, _)| {

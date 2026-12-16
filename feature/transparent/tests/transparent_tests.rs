@@ -5,7 +5,7 @@ use std::mem;
 
 // ── Mirror private struct ─────────────────────────────────────────────────────
 
-/// Mirrors GBufferGlobals (80 bytes, same layout as in transparent.rs).
+/// Mirrors TransparentGlobals header (32 bytes, without per-cascade CSM splits).
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct GBufferGlobals {
@@ -14,14 +14,13 @@ struct GBufferGlobals {
     light_count: u32,
     ambient_intensity: f32,
     ambient_color: [f32; 4],
-    csm_splits: [f32; 4],
 }
 
 // ── GBufferGlobals layout tests ───────────────────────────────────────────────
 
 #[test]
-fn gbuffer_globals_size_is_48() {
-    assert_eq!(mem::size_of::<GBufferGlobals>(), 48);
+fn gbuffer_globals_size_is_32() {
+    assert_eq!(mem::size_of::<GBufferGlobals>(), 32);
 }
 
 #[test]
@@ -31,14 +30,14 @@ fn gbuffer_globals_scalar_header_16_bytes() {
 }
 
 #[test]
-fn gbuffer_globals_vec4_section_32_bytes() {
-    // ambient_color + csm_splits = 2 × 16 = 32
-    assert_eq!(2 * 4 * mem::size_of::<f32>(), 32usize);
+fn gbuffer_globals_vec4_section_16_bytes() {
+    // ambient_color = 1 × 16 = 16
+    assert_eq!(4 * mem::size_of::<f32>(), 16usize);
 }
 
 #[test]
-fn gbuffer_globals_total_16_plus_32() {
-    assert_eq!(16 + 32, 48usize);
+fn gbuffer_globals_total_16_plus_16() {
+    assert_eq!(16 + 16, 32usize);
 }
 
 #[test]
@@ -59,7 +58,6 @@ fn gbuffer_globals_can_be_zero_initialised() {
         light_count: 0,
         ambient_intensity: 0.0,
         ambient_color: [0.0; 4],
-        csm_splits: [0.0; 4],
     };
     assert_eq!(g.frame, 0u32);
 }
@@ -200,19 +198,4 @@ fn oit_would_eliminate_sort_requirement() {
     let w2 = alpha / (z2.powi(4) + 0.001f32);
     // Near fragments have higher weight (as expected in WBOIT)
     assert!(w1 > w2, "near weight {w1} should exceed far weight {w2}");
-}
-
-#[test]
-fn gbuffer_globals_csm_splits_can_hold_four_cascade_depths() {
-    let g = GBufferGlobals {
-        frame: 0,
-        delta_time: 0.016,
-        light_count: 1,
-        ambient_intensity: 0.1,
-        ambient_color: [0.1, 0.1, 0.1, 1.0],
-        csm_splits: [10.0, 30.0, 70.0, 200.0],
-    };
-    assert!(g.csm_splits[0] < g.csm_splits[1]);
-    assert!(g.csm_splits[1] < g.csm_splits[2]);
-    assert!(g.csm_splits[2] < g.csm_splits[3]);
 }

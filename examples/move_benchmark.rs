@@ -37,7 +37,7 @@
 //! move_benchmark --scene cathedral_large --modes ss,rt
 //! move_benchmark --mesh-movability static     # tag every mesh entity (none|static|stationary|movable|dynamic)
 //! move_benchmark --lights 10000 --despawn-lights 9000   # sparse light rows (#838)
-//! move_benchmark --graph default --editor   # Pulsar-Native editor viewport graph
+//! move_benchmark --editor                   # the editor viewport's mode
 //! move_benchmark --no-ray-query              # ray-query fallbacks on a GPU too
 //! move_benchmark --finish-breakdown          # fill the `finish` column (Helio#330)
 //! move_benchmark --dump-frame out            # write each row's last frame to out/
@@ -61,7 +61,7 @@
 
 use meshes_examples::architectural_mesh;
 mod cathedral_large;
-use meshes_examples::hlfs_capture;
+use meshes_examples::architectural_materials;
 use meshes_examples::v3_demo_common;
 
 use glam::{Mat4, Quat, Vec3};
@@ -145,7 +145,6 @@ struct Args {
     frames: usize,
     warmup: usize,
     out: String,
-    graph: String,
     editor: bool,
     no_ray_query: bool,
     finish_breakdown: bool,
@@ -167,7 +166,6 @@ fn parse_args() -> Args {
         frames: 40,
         warmup: 8,
         out: "move_benchmark_out".into(),
-        graph: "hlfs".into(),
         editor: false,
         no_ray_query: false,
         finish_breakdown: false,
@@ -220,7 +218,6 @@ fn parse_args() -> Args {
             "--frames" => args.frames = value.parse().expect("--frames takes an integer"),
             "--warmup" => args.warmup = value.parse().expect("--warmup takes an integer"),
             "--out" => args.out = value,
-            "--graph" => args.graph = value,
             "--mesh-movability" => {
                 args.mesh_movability = match value.as_str() {
                     "none" => None,
@@ -434,7 +431,7 @@ fn populate_grid(
     }
 }
 
-/// The HLFS large cathedral with its interior lights plus one small movable prop.
+/// The large cathedral with its interior lights plus one small movable prop.
 fn populate_cathedral_large(world: &mut World) -> BenchScene {
     cathedral_large::populate(world);
     for &z in LARGE_CHANDELIER_Z {
@@ -849,12 +846,8 @@ fn build_bench(
     let mut renderer = RendererBuilder::new(config, scene_db_handle(&scene_db))
         .with_external_device()
         .with_editor_mode(args.editor)
-        .with_pass_build_context(match args.graph.as_str() {
-            "hlfs" => Box::new(helio_mesh_host::presets::hlfs),
-            // The graph Pulsar-Native's editor viewport builds.
-            "default" => Box::new(helio_mesh_host::presets::deferred),
-            other => panic!("unknown graph {other}; use hlfs or default"),
-        })
+        // The graph Pulsar-Native's editor viewport builds.
+        .with_pass_build_context(Box::new(helio_mesh_host::presets::deferred))
         .build(device.clone(), queue.clone(), WIDTH, HEIGHT, format);
     renderer.set_feature_live(helio::AmbientLight {
         color: [0.08, 0.08, 0.09],
@@ -862,15 +855,6 @@ fn build_bench(
     });
     renderer.set_frame_delta_override(Some(1.0 / 60.0));
     let acceleration = (mode == Mode::RayTraced).then(|| {
-        if let Some(pass) = renderer.find_pass_mut::<helio_pass_hlfs::HlfsPass>() {
-            pass.set_config(
-                device,
-                helio_pass_hlfs::HlfsConfig {
-                    mode: helio_pass_hlfs::HlfsMode::RayTraced,
-                    ..Default::default()
-                },
-            );
-        }
         helio_mesh_host::ray_tracing::SceneDbRayTracing::new(device.clone(), queue.clone())
     });
     let texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -1030,8 +1014,8 @@ fn main() {
 fn report(args: &Args, info: &wgpu::AdapterInfo, rows: &[Row]) {
     let mut table = String::new();
     table.push_str(&format!(
-        "Adapter: {} ({:?}), graph {}{}, mesh movability {}, {}x{}, {} measured frames per row (median ms; total also p95)\n\n",
-        info.name, info.backend, args.graph, if args.editor { " (editor mode)" } else { "" },
+        "Adapter: {} ({:?}), deferred graph{}, mesh movability {}, {}x{}, {} measured frames per row (median ms; total also p95)\n\n",
+        info.name, info.backend, if args.editor { " (editor mode)" } else { "" },
         args.mesh_movability.map_or("unset".to_string(), |m| format!("{m:?}")), WIDTH, HEIGHT, args.frames
     ));
     table.push_str("| scene | objects | tris | lights | mode | workload | update | flush | rt | rt_gpu | render | finish | gpu | total | total p95 |\n");
@@ -1082,10 +1066,9 @@ fn report(args: &Args, info: &wgpu::AdapterInfo, rows: &[Row]) {
     println!("{table}");
     std::fs::create_dir_all(&args.out).expect("create --out directory");
     let stem = format!(
-        "{}/{}_{}_{}",
+        "{}/{}_{}",
         args.out,
         args.scene,
-        args.graph,
         args.mesh_movability
             .map_or("unset".to_string(), |m| format!("{m:?}").to_lowercase())
     );

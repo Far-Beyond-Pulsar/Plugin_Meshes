@@ -1,3 +1,4 @@
+//!use helio_prelude
 // The meshes' cut-out test for a ray query's candidate
 // (`helio_mesh_api::RAY_CUT_OUT_SNIPPET`, `//!use mesh_ray_cut_out`, with
 // `//!use mesh_ray_rows`, `//!use mesh_ray_surface` and the materials'
@@ -22,12 +23,6 @@ fn ray_row(c: RayIntersection) -> u32 {
 // Whether row `i` is a cut-out.
 fn is_cut_out(i: u32) -> bool {
     return i < arrayLength(&instances) && (instances[i].flags & RAY_INSTANCE_MASKED) != 0u;
-}
-
-fn hash(x: u32) -> u32 {
-    var h = x * 747796405u + 2891336453u;
-    h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
-    return (h >> 22u) ^ h;
 }
 
 // Whether the cut-out candidate `c`, met along unit `dir` by a ray whose
@@ -76,6 +71,6 @@ fn cut_out_test(c: RayIntersection, dir: vec3<f32>, width: f32, seed: u32, both_
     let footprint = max(width * width / slant, 1e-12);
     let lod = vga_lod_for_area(a, uv_area, area / footprint);
     let alpha = vga_alpha_level(a, uv[0] * b.x + uv[1] * b.y + uv[2] * b.z, lod);
-    let u = (f32(hash(seed ^ (c.primitive_index * 0x9e3779b9u) ^ (c.instance_index * 0x85ebca6bu)) >> 8u) + 0.5) / 16777216.0;
+    let u = (f32(helio_pcg(seed ^ (c.primitive_index * 0x9e3779b9u) ^ (c.instance_index * 0x85ebca6bu)) >> 8u) + 0.5) / 16777216.0;
     return alpha > 0.001 && alpha >= mix(a.cutoff, u, saturate(lod));
 }

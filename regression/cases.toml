@@ -1,0 +1,200 @@
+# The meshes plugin's render regression cases: Pulsar-Native's
+# `tools/render_regress` (`just render-regress`; Pulsar
+# `.agents/RENDER_REGRESSION.md`) runs each as its own GPU run of a
+# meshes-examples executable and measures its frames. `refs/<case>/` holds the
+# stored values (`expect.toml`: reference, noise floor, tolerance) and the
+# reduced reference images; `render_regress bless <case>` refreshes them.
+#
+# Placeholders: {out} the run's folder, {cache} the case's persistent working
+# folder, {repo} the checkout, {plugin} this plugin's folder. The captures
+# render at a fixed 1/60 s step counted from the first frame with no pipeline
+# compile in flight (`helio_capture::SurfaceCapture`); the scenes are written
+# once, nothing moves.
+
+[[case]]
+name = "emitters_path_traced_tunnel"
+guards = """
+The reference `emitters_tunnel` is measured against: the reference path
+tracer's image (debug view 62) at up to 12 bounces, summed over 4800 frames.
+Refreshed only when the path tracer or the scene changes."""
+exe = "emissive_scenes"
+package = "meshes-examples"
+reference_only = true
+runs = 1
+timeout_s = 2400
+env = { HELIO_EMISSIVE_SCENE = "tunnel", HELIO_DEBUG_MODE = "62", HELIO_REFERENCE_MAX_DEPTH = "12", HELIO_CAPTURE = "{out}/f.png", HELIO_CAPTURE_FRAME = "4800" }
+
+[[case.metric]]
+type = "image"
+id = "lit"
+frames = "f.png"
+
+[[case]]
+name = "emitters_tunnel"
+guards = """
+A closed tunnel 60 m long lit only by emissive panels (six on the ceiling,
+four small bright ones low on the walls, two textured signs), at GI's default
+quality: 32 consecutive frames from frame 1500, the lit image against the
+reference path tracer (ratio and mean relative error over the lit pixels), its
+stored image, and the burst's flash rate (speckle pixels and event frames) and
+temporal deviation. Catches the flashes of small bright emitters met by the
+gather's rays now and then (rendering.md section 8, carried 7), emission lost
+or counted twice, a textured emitter lit by its mean.
+Not in the gate (run it by name): its runs do not agree. Three bless runs read
+the lit image's luminance at 0.998-1.003 of their mean and the path tracer's
+ratio at 1.158-1.166; five later runs of the same build read 1.027-1.072 and
+1.181-1.208, the speckles steady (1.1-1.6 a frame). The
+likely cause is the cathedral's (rendering.md section 7): GI's probes and
+cache follow asynchronous read-backs, so which light the panels' rays find
+first depends on the machine's timing; this scene, lit only by what GI's rays
+meet, shows it most."""
+exe = "emissive_scenes"
+package = "meshes-examples"
+gate = false
+timeout_s = 1200
+env = { HELIO_EMISSIVE_SCENE = "tunnel", HELIO_CAPTURE = "{out}/f.png", HELIO_CAPTURE_FRAME = "1500", HELIO_CAPTURE_FRAMES = "32", HELIO_CAPTURE_TIMINGS = "1" }
+
+[[case.metric]]
+type = "path_traced"
+id = "lit_pt"
+frames = "f_*.png"
+reference = "emitters_path_traced_tunnel"
+
+[[case.metric]]
+type = "image"
+id = "lit"
+frames = "f_*.png"
+
+[[case.metric]]
+type = "temporal"
+frames = "f_*.png"
+
+[[case.metric]]
+type = "log"
+id = "gpu_graphics_ms"
+prefix = "[timings] __graph_graphics "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "gather_ms"
+prefix = "[timings] GIGather "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "denoise_ms"
+prefix = "[timings] Denoise "
+report_only = true
+
+[[case]]
+name = "emitter_path_traced_box"
+guards = """
+The reference `emitter_box` is measured against: the reference path
+tracer's image (debug view 62) at up to 12 bounces, summed over 4800 frames.
+Refreshed only when the path tracer or the scene changes."""
+exe = "emissive_scenes"
+package = "meshes-examples"
+reference_only = true
+runs = 1
+timeout_s = 2400
+env = { HELIO_EMISSIVE_SCENE = "box", HELIO_DEBUG_MODE = "62", HELIO_REFERENCE_MAX_DEPTH = "12", HELIO_CAPTURE = "{out}/f.png", HELIO_CAPTURE_FRAME = "4800" }
+
+[[case.metric]]
+type = "image"
+id = "lit"
+frames = "f.png"
+
+[[case]]
+name = "emitter_box"
+guards = """
+One emissive ceiling panel in a closed room with a cube on its floor, at
+GI's default quality: 32 consecutive frames from frame 1500 against the
+reference path tracer (ratio and mean relative error), the stored image and
+the burst's flashes and temporal deviation. The energy case: every bounce stays
+in the room, so a ratio away from 1 is light lost or made by the gather, the
+cache or the denoiser."""
+exe = "emissive_scenes"
+package = "meshes-examples"
+timeout_s = 1200
+env = { HELIO_EMISSIVE_SCENE = "box", HELIO_CAPTURE = "{out}/f.png", HELIO_CAPTURE_FRAME = "1500", HELIO_CAPTURE_FRAMES = "32", HELIO_CAPTURE_TIMINGS = "1" }
+
+[[case.metric]]
+type = "path_traced"
+id = "lit_pt"
+frames = "f_*.png"
+reference = "emitter_path_traced_box"
+
+[[case.metric]]
+type = "image"
+id = "lit"
+frames = "f_*.png"
+
+[[case.metric]]
+type = "temporal"
+frames = "f_*.png"
+
+[[case.metric]]
+type = "log"
+id = "gpu_graphics_ms"
+prefix = "[timings] __graph_graphics "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "gather_ms"
+prefix = "[timings] GIGather "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "denoise_ms"
+prefix = "[timings] Denoise "
+report_only = true
+
+[[case]]
+name = "emitter_bsdf_path_traced_box"
+guards = """
+The reference `emitter_mis_box` is measured against: the reference path
+tracer's image of the box by BSDF sampling alone (no light sample: every
+emission a BSDF ray meets at weight 1; `HELIO_REFERENCE_LIGHT_SAMPLES=0`), up
+to 12 bounces, summed over 4800 frames. Refreshed only when the path tracer
+or the scene changes."""
+exe = "emissive_scenes"
+package = "meshes-examples"
+reference_only = true
+runs = 1
+timeout_s = 2400
+env = { HELIO_EMISSIVE_SCENE = "box", HELIO_DEBUG_MODE = "62", HELIO_REFERENCE_MAX_DEPTH = "12", HELIO_REFERENCE_LIGHT_SAMPLES = "0", HELIO_CAPTURE = "{out}/f.png", HELIO_CAPTURE_FRAME = "4800" }
+
+[[case.metric]]
+type = "image"
+id = "lit"
+frames = "f.png"
+
+[[case]]
+name = "emitter_mis_box"
+guards = """
+The energy of multiple importance sampling: the reference path tracer with
+the panel sampled as a light (the emissive meshes' sampler: a light sample of
+the panel and the emission a BSDF ray meets, each weighted by the power
+heuristic) against its image by BSDF sampling alone
+(emitter_bsdf_path_traced_box), 2400 frames at up to 12 bounces: both count
+every bounce's light once, so their ratio is 1 within the path tracer's
+noise.
+Guards the reference's multiple importance sampling (each technique's
+weight against the other's density at the same point) and that both
+techniques leave a surface from the same place (the contract's offset of no
+width: with a share of the path's footprint it read 0.960; rendering.md
+section 8, "As built: step 5b"). Run by name: a path tracer's image."""
+exe = "emissive_scenes"
+package = "meshes-examples"
+gate = false
+timeout_s = 2400
+env = { HELIO_EMISSIVE_SCENE = "box", HELIO_DEBUG_MODE = "62", HELIO_REFERENCE_MAX_DEPTH = "12", HELIO_CAPTURE = "{out}/f.png", HELIO_CAPTURE_FRAME = "2400" }
+
+[[case.metric]]
+type = "path_traced"
+id = "lit_pt"
+frames = "f.png"
+reference = "emitter_bsdf_path_traced_box"

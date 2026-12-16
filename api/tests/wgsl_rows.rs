@@ -6,6 +6,7 @@ use helio_mesh_api::*;
 
 /// The storage `mesh_ray_surface` reads, as a reader declares it.
 const RAY_SURFACE_READER: &str = "//!use mesh_ray_surface
+//!use mesh_vertex_decode
 //!use mesh_ray_rows
 //!use frame_ray_stream
 @group(0) @binding(0) var<storage, read> instances: array<RayInstance>;
@@ -16,8 +17,13 @@ const RAY_SURFACE_READER: &str = "//!use mesh_ray_surface
 @group(0) @binding(5) var<storage, read> skinned_vertices: array<u32>;
 @group(0) @binding(6) var<storage, read> transforms: array<RayTransform>;
 @group(0) @binding(7) var<storage, read> space_groups: array<u32>;
+@group(0) @binding(8) var<storage, read> emitters: array<RayEmitter>;
+@group(0) @binding(9) var<storage, read> emitter_shapes: array<RayEmitterShape>;
 @compute @workgroup_size(1)
 fn main() {
+    _ = instances[0].emitter;
+    _ = emitter_shapes[emitters[0].shape].triangles;
+    _ = ray_transform_point(emitters[0].transform, vec3<f32>(f32(emitters[0].info & RAY_EMITTER_LIVE)));
     let t = ray_triangle(instances[0], 0u);
     let n = ray_triangle_outside(t, vec3<f32>(1.0, 0.0, 0.0));
     let tangent = ray_triangle_tangent(t, vec3<f32>(1.0, 0.0, 0.0));
@@ -88,6 +94,7 @@ fn the_ray_surface_rows_match_the_rust() {
     let m = modules(
         RAY_SURFACE_READER,
         &[
+            MESH_VERTEX_DECODE_SNIPPET,
             RAY_SURFACE_SNIPPET,
             RAY_ROWS_SNIPPET,
             helio_frame_api::rays::stream::SNIPPET,
@@ -100,6 +107,20 @@ fn the_ray_surface_rows_match_the_rust() {
     assert_eq!(
         struct_size(&m, "RayTransform"),
         std::mem::size_of::<RayTransform>()
+    );
+    assert_eq!(
+        struct_size(&m, "RayEmitter"),
+        std::mem::size_of::<RayEmitter>()
+    );
+    assert_eq!(
+        struct_size(&m, "RayEmitterShape"),
+        std::mem::size_of::<RayEmitterShape>()
+    );
+    assert_eq!(constant(&m, "RAY_EMITTER_LIVE"), RAY_EMITTER_LIVE);
+    assert_eq!(constant(&m, "RAY_EMITTER_TWO_SIDED"), RAY_EMITTER_TWO_SIDED);
+    assert_eq!(
+        constant(&m, "RAY_EMITTER_SPACE_SHIFT"),
+        RAY_EMITTER_SPACE_SHIFT
     );
     assert_eq!(
         constant(&m, "RAY_INSTANCE_SPACE_SHIFT"),

@@ -1,5 +1,6 @@
 //!use frame_ray_stream
 //!use mesh_ray_rows
+//!use mesh_vertex_decode
 //!use mesh_ray_surface
 //!use mesh_ray_ground
 //!use helio_foliage_ground

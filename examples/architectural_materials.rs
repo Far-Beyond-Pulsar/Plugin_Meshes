@@ -1,4 +1,4 @@
-//! Shared, embedded CC0 architectural materials for interactive and capture paths.
+//! Shared, embedded CC0 architectural materials for the cathedral examples.
 use helio_core::texture_mips::{mip_chain, TexelKind};
 use helio_mats::host_rows::MaterialComponent;
 use pulsar_scenedb::{gpu::TextureStore, Entity, World};
@@ -31,11 +31,6 @@ pub fn load(
     queue: &wgpu::Queue,
     world: &mut World,
 ) -> Option<Arc<RwLock<TextureStore>>> {
-    if std::env::var_os("HLFS_NO_STONE_TEXTURES").is_some()
-        || std::env::var_os("HLFS_TEXTURE_CHECKER").is_some()
-    {
-        return None;
-    }
     let stone: Vec<_> = world
         .query::<(&StoneMaterial,)>()
         .map(|(entity, _)| entity)
@@ -78,15 +73,7 @@ pub fn load(
             include_bytes!("assets/castle_wall_varriation/castle_wall_varriation_arm_1k.png"),
             TexelKind::Data,
         );
-        apply_material(
-            world,
-            stone,
-            base,
-            normal,
-            arm,
-            std::env::var_os("HLFS_NO_STONE_NORMALS").is_none(),
-            1.0,
-        );
+        apply_material(world, stone, base, normal, arm, 1.0);
     }
 
     if !carved_stone.is_empty() {
@@ -111,7 +98,7 @@ pub fn load(
             include_bytes!("assets/plaster_stone_wall_01/plaster_stone_wall_01_arm_2k.jpg"),
             TexelKind::Data,
         );
-        apply_material(world, carved_stone, base, normal, arm, true, 1.0);
+        apply_material(world, carved_stone, base, normal, arm, 1.0);
     }
 
     if !floor.is_empty() {
@@ -138,7 +125,7 @@ pub fn load(
         );
         // The source's median roughness is about 0.5. Worn nave paving is
         // less reflective than a newly polished slab; retain map variation.
-        apply_material(world, floor, base, normal, arm, true, 1.3);
+        apply_material(world, floor, base, normal, arm, 1.3);
     }
     if !wood.is_empty() {
         let base = upload(
@@ -162,7 +149,7 @@ pub fn load(
             include_bytes!("assets/fine_grained_wood/fine_grained_wood_arm_2k.jpg"),
             TexelKind::Data,
         );
-        apply_material(world, wood, base, normal, arm, true, 1.0);
+        apply_material(world, wood, base, normal, arm, 1.0);
     }
     Some(Arc::new(RwLock::new(store)))
 }
@@ -173,7 +160,6 @@ fn apply_material(
     base: u32,
     normal: u32,
     arm: u32,
-    normal_enabled: bool,
     roughness_scale: f32,
 ) {
     for entity in entities {
@@ -185,10 +171,8 @@ fn apply_material(
         material.tex_base_color = base;
         material.tex_roughness = arm;
         material.tex_occlusion = arm;
-        if normal_enabled {
-            material.tex_normal = normal;
-            material.flags |= helio_mats::FLAG_HAS_NORMAL_MAP;
-        }
+        material.tex_normal = normal;
+        material.flags |= helio_mats::FLAG_HAS_NORMAL_MAP;
     }
 }
 

@@ -6,9 +6,8 @@ use helio_pass_gbuffer::GBufferGlobals;
 // ── Size and alignment ────────────────────────────────────────────────────────
 
 #[test]
-fn gbuffer_globals_size_is_64() {
-    // 4+4+4+4 = 16, four [f32;4] = 64, four u32 padding = 16 → 96 bytes
-    assert_eq!(std::mem::size_of::<GBufferGlobals>(), 64);
+fn gbuffer_globals_size_is_48() {
+    assert_eq!(std::mem::size_of::<GBufferGlobals>(), 48);
 }
 
 #[test]
@@ -44,13 +43,8 @@ fn ambient_color_field_offset_is_16() {
 }
 
 #[test]
-fn csm_splits_field_offset_is_32() {
-    assert_eq!(std::mem::offset_of!(GBufferGlobals, csm_splits), 32);
-}
-
-#[test]
-fn debug_mode_field_offset_is_48() {
-    assert_eq!(std::mem::offset_of!(GBufferGlobals, debug_mode), 48);
+fn debug_mode_field_offset_is_32() {
+    assert_eq!(std::mem::offset_of!(GBufferGlobals, debug_mode), 32);
 }
 
 // ── bytemuck: Zeroable ────────────────────────────────────────────────────────
@@ -69,7 +63,6 @@ fn zeroable_produces_zeroed_scalar_fields() {
 fn zeroable_produces_zeroed_array_fields() {
     let g: GBufferGlobals = bytemuck::Zeroable::zeroed();
     assert_eq!(g.ambient_color, [0.0; 4]);
-    assert_eq!(g.csm_splits, [0.0; 4]);
 }
 
 #[test]
@@ -85,9 +78,9 @@ fn zeroed_bytes_are_all_zero() {
 // ── bytemuck: Pod roundtrip ───────────────────────────────────────────────────
 
 #[test]
-fn pod_bytes_of_length_is_64() {
+fn pod_bytes_of_length_is_48() {
     let g: GBufferGlobals = bytemuck::Zeroable::zeroed();
-    assert_eq!(bytemuck::bytes_of(&g).len(), 64);
+    assert_eq!(bytemuck::bytes_of(&g).len(), 48);
 }
 
 #[test]
@@ -106,15 +99,6 @@ fn pod_cast_roundtrip_preserves_light_count() {
     let bytes: &[u8] = bytemuck::bytes_of(&g);
     let recovered: &GBufferGlobals = bytemuck::from_bytes(bytes);
     assert_eq!(recovered.light_count, 512);
-}
-
-#[test]
-fn pod_cast_roundtrip_preserves_csm_splits() {
-    let mut g: GBufferGlobals = bytemuck::Zeroable::zeroed();
-    g.csm_splits = [5.0, 20.0, 70.0, 180.0];
-    let bytes: &[u8] = bytemuck::bytes_of(&g);
-    let recovered: &GBufferGlobals = bytemuck::from_bytes(bytes);
-    assert_eq!(recovered.csm_splits, [5.0, 20.0, 70.0, 180.0]);
 }
 
 // ── repr(C) contiguity ────────────────────────────────────────────────────────
@@ -139,12 +123,6 @@ fn repr_c_light_count_and_ambient_intensity_are_contiguous() {
 fn ambient_color_has_four_components() {
     let g: GBufferGlobals = bytemuck::Zeroable::zeroed();
     assert_eq!(g.ambient_color.len(), 4);
-}
-
-#[test]
-fn csm_splits_has_four_cascades() {
-    let g: GBufferGlobals = bytemuck::Zeroable::zeroed();
-    assert_eq!(g.csm_splits.len(), 4);
 }
 
 // ── Copy / Clone ──────────────────────────────────────────────────────────────

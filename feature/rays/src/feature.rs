@@ -1,7 +1,8 @@
 //! The meshes' tracer as a feature: registered once, it answers every ray
-//! stream a consumer's node traces (`helio_frame_api::rays::stream::trace`).
-//! It adds no node of its own; without hardware ray queries it is not
-//! offered, and the streams see no meshes.
+//! stream a consumer's node traces (`helio_frame_api::rays::stream::trace`),
+//! and the emissive meshes' light sampler answers every light batch
+//! (`crate::emitters`). Without hardware ray queries neither is offered:
+//! the streams see no meshes, and emission stays emission at hits.
 //!
 //! Its nodes: `mesh_ground` answers foliage placement's ground queries
 //! against the meshes marked `foliage_ground` ([`crate::ground`]), before
@@ -10,8 +11,9 @@
 //! far occlusion ([`crate::canopy_sky`]).
 
 use helio_feature_api::{pass_node, Feature, FeatureRegistrar};
-use helio_frame_api::{FrameNode, Phase, Slot};
+use helio_frame_api::rays::light_samples::RegisterLightSampler;
 use helio_frame_api::rays::stream::RegisterRayTracer;
+use helio_frame_api::{FrameNode, Phase, Slot};
 
 /// The meshes' tracer of ray streams ([`crate`]).
 pub struct MeshRays;
@@ -26,6 +28,7 @@ impl Feature for MeshRays {
         registrar.consumes(helio_mesh_api::MESH_INDICES);
         registrar.consumes(helio_mats::MATERIALS);
         registrar.ray_tracer(crate::tracer());
+        registrar.light_sampler(crate::emitters::sampler());
         registrar.node(
             pass_node(
                 "mesh_ground",

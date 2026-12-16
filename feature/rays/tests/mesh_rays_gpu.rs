@@ -12,8 +12,9 @@
 //! shared groups), and foliage placement's ground queries answered on the
 //! ground rows alone (a slope under a crown that is not ground). The last test
 //! traces a stream in a mesh scene's graph, its TLAS from the standalone
-//! projection. Needs hardware ray queries: without them each test returns
-//! at once.
+//! projection; the emitters' tests sample emissive meshes as lights there
+//! (`graph::emitters`). Needs hardware ray queries: without them each test
+//! returns at once.
 
 use std::sync::Arc;
 
@@ -253,7 +254,8 @@ fn scene(gpu: &Gpu, quads: &[Quad]) -> Scene {
                 instance: rows.len() as u32,
                 skinned_vertex: 0,
                 program: programs.index(q.program),
-                _pad: [0; 2],
+                emitter: 0,
+                _pad: 0,
             }
             .in_space(q.space),
         );
@@ -1037,6 +1039,57 @@ fn nearest_hits_and_surfaces_match_the_cpu() {
     );
 }
 
+/// A stream past the widest dispatch along x (65,535 workgroups: 4,194,240
+/// rays) is answered whole: its header wraps into y, and the meshes' trace,
+/// hit binning and surface kernels read each row by `ray_stream_row`. Three
+/// rows of y, the last partly filled; every ray meets the quad.
+#[test]
+fn a_stream_past_the_widest_dispatch_is_answered_whole() {
+    let Some(gpu) = gpu() else { return };
+    let count = 2 * stream::ROW_GROUPS * stream::GROUP + 1000;
+    assert!(count > 65_535 * stream::GROUP);
+    let quads = [Quad::default()];
+    let rows = [material(0.5, 0.0)];
+    let scene = scene(gpu, &quads);
+    let table = materials(gpu, &quad_rows(&quads, &rows));
+    let rays: Vec<SceneRay> = (0..count)
+        .map(|n| {
+            let at = Vec3::new(
+                (n % 1024) as f32 / 1024.0 - 0.5,
+                (n / 1024 % 1024) as f32 / 1024.0 - 0.5,
+                0.0,
+            );
+            ray(at + Vec3::Z * 2.0, -Vec3::Z, 10.0, 0.0, MASK_ALL)
+        })
+        .collect();
+    let traced = trace(
+        gpu,
+        RayClass::Nearest,
+        &rays,
+        count,
+        None,
+        None,
+        Some(&scene),
+        Some(&table),
+        1,
+    );
+    let unanswered: Vec<usize> = (0..count as usize)
+        .filter(|&k| {
+            let hit = &traced.hits[k];
+            !(hit.t > 1.99
+                && hit.t < 2.01
+                && hit.tracer() == MESHES
+                && traced.surfaces[k].base_color != 0)
+        })
+        .collect();
+    assert!(
+        unanswered.is_empty(),
+        "{} of {count} rows unanswered, the first {:?}",
+        unanswered.len(),
+        &unanswered[..unanswered.len().min(8)]
+    );
+}
+
 /// A quad 2 m down the rays: a row already holding a nearer hit (another
 /// tracer's, 1 m) keeps it and its surface; one holding a farther hit (5 m)
 /// takes the meshes'.
@@ -1299,13 +1352,15 @@ fn cut_outs_stop_rays_only_where_their_alpha_passes() {
     assert!((second - 0.5).abs() < 0.1, "{second}");
 }
 
+/// The sheet's tint in [`occlusion_scene`].
+const SHEET_TINT: Vec3 = Vec3::new(0.5, 0.25, 1.0);
+
 /// Occlusion rays through a tinted sheet, a sheet then an opaque quad, a
 /// cut-out's holes and its leaves, a row another tracer tinted already, one
-/// it blocked, and a ray whose mask sees none of them.
-#[test]
-fn occlusion_rows_multiply_what_the_meshes_let_through() {
-    let Some(gpu) = gpu() else { return };
-    let tint = Vec3::new(0.5, 0.25, 1.0);
+/// it blocked, and a ray whose mask sees none of them: the scene, its
+/// materials, the rays and their rows before the meshes trace them.
+fn occlusion_scene(gpu: &Gpu) -> (Scene, Materials, Vec<SceneRay>, Vec<SceneHit>) {
+    let tint = SHEET_TINT;
     let at = |x: f32, z: f32, half: f32| {
         Mat4::from_translation(Vec3::new(x, 0.0, z)) * Mat4::from_scale(Vec3::new(half, 1.0, 1.0))
     };
@@ -1356,18 +1411,41 @@ fn occlusion_rows_multiply_what_the_meshes_let_through() {
         b: 1023 | (1023 << 10) | (1023 << 20),
         c: 0,
     };
-    let held = [clear, clear, clear, clear, half, blocked, clear];
-    let traced = trace(
+    let held = vec![clear, clear, clear, clear, half, blocked, clear];
+    (scene, table, rays.to_vec(), held)
+}
+
+/// [`occlusion_scene`]'s rays traced from rows `held`.
+fn trace_occlusion(
+    gpu: &Gpu,
+    scene: &Scene,
+    table: &Materials,
+    rays: &[SceneRay],
+    held: &[SceneHit],
+) -> Traced {
+    trace(
         gpu,
         RayClass::Occlusion,
-        &rays,
+        rays,
         rays.len() as u32,
-        Some(&held),
+        Some(held),
         None,
-        Some(&scene),
-        Some(&table),
+        Some(scene),
+        Some(table),
         1,
-    );
+    )
+}
+
+/// [`occlusion_scene`]'s rays: each row lets through what the row let
+/// through times what the meshes do.
+#[test]
+fn occlusion_rows_multiply_what_the_meshes_let_through() {
+    let Some(gpu) = gpu() else { return };
+    let tint = SHEET_TINT;
+    let (scene, table, rays, held) = occlusion_scene(gpu);
+    let clear = SceneHit::default();
+    let blocked = held[5];
+    let traced = trace_occlusion(gpu, &scene, &table, &rays, &held);
     let through = |k: usize| Vec3::from(traced.hits[k].through());
     let near = |k: usize, want: Vec3| {
         assert!(
@@ -1396,6 +1474,44 @@ fn occlusion_rows_multiply_what_the_meshes_let_through() {
         traced.hits[6], clear,
         "a movable-only ray met static casters"
     );
+}
+
+/// [`occlusion_scene`]'s rows asking about a light for a ray leaving a
+/// surface (`SceneHit::ask`, the ray-stream contract): the meshes' answer
+/// (`t`, `b`) is the unseeded rows', row for row, and the question (`a`,
+/// `c`) is the consumer's as seeded, whether the meshes stopped the ray,
+/// tinted it, let it by or found it blocked already.
+#[test]
+fn occlusion_rows_keep_the_light_and_origin_they_ask_about() {
+    let Some(gpu) = gpu() else { return };
+    let (scene, table, rays, held) = occlusion_scene(gpu);
+    let traced = trace_occlusion(gpu, &scene, &table, &rays, &held);
+    let seeded: Vec<SceneHit> = held
+        .iter()
+        .enumerate()
+        .map(|(k, row)| {
+            let k = k as u32;
+            let origin = ((k % 15 + 1) << 28) | (SceneHit::PAYLOAD - k);
+            SceneHit {
+                t: row.t,
+                b: row.b,
+                ..SceneHit::ask(0xf000_0000 | (0x0abc_def0 + k), origin)
+            }
+        })
+        .collect();
+    let asked = trace_occlusion(gpu, &scene, &table, &rays, &seeded);
+    for (k, (row, seed)) in asked.hits.iter().zip(&seeded).enumerate() {
+        assert_eq!(
+            (row.a, row.c),
+            (seed.a, seed.c),
+            "ray {k}: the light and origin it asked about"
+        );
+        assert_eq!(
+            (row.t, row.b),
+            (traced.hits[k].t, traced.hits[k].b),
+            "ray {k}: the answer"
+        );
+    }
 }
 
 /// A virtual-geometry instance traced through its proxy (the proxy pool's
@@ -1518,7 +1634,8 @@ fn a_skinned_instance_is_traced_where_its_pose_puts_it() {
         instance: 0,
         skinned_vertex: 0,
         program: 0,
-        _pad: [0; 2],
+        emitter: 0,
+        _pad: 0,
     }];
     let instances = init(
         "ray instances",
@@ -1661,17 +1778,24 @@ fn trace_scene(
     hits: MeshHitScene<'_>,
     materials: &Materials,
 ) -> Traced {
-    let stream = Stream::new(
-        "mesh_rays_test_skinned",
-        RayClass::Nearest,
-        rays.len() as u32,
-    );
+    trace_scene_as(gpu, RayClass::Nearest, rays, scene, hits, materials)
+}
+
+/// [`trace_scene`] of a stream of `class`.
+fn trace_scene_as(
+    gpu: &Gpu,
+    class: RayClass,
+    rays: &[SceneRay],
+    scene: MeshRayScene<'_>,
+    hits: MeshHitScene<'_>,
+    materials: &Materials,
+) -> Traced {
+    let stream = Stream::new("mesh_rays_test_scene", class, rays.len() as u32);
     let buffers = StreamBuffers::new(&gpu.device, &stream);
     gpu.queue
         .write_buffer(&buffers.rays, 0, bytemuck::cast_slice(rays));
     buffers.set_count(&gpu.queue, rays.len() as u32);
-    let mut tracer =
-        MeshRayTracer::new(&gpu.device, &gpu.queue, RayClass::Nearest, MESHES).unwrap();
+    let mut tracer = MeshRayTracer::new(&gpu.device, &gpu.queue, class, MESHES).unwrap();
     tracer.write_frame(1, |buffer, bytes| gpu.queue.write_buffer(buffer, 0, bytes));
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
     {
@@ -1693,7 +1817,7 @@ fn trace_scene(
         );
         surfaces_of(
             gpu,
-            RayClass::Nearest,
+            class,
             1,
             &mut cmds,
             bindings,
@@ -1706,7 +1830,11 @@ fn trace_scene(
     gpu.queue.submit([encoder.finish()]);
     Traced {
         hits: read(gpu, &buffers.hits),
-        surfaces: read(gpu, buffers.surfaces.as_ref().unwrap()),
+        surfaces: buffers
+            .surfaces
+            .as_ref()
+            .map(|s| read(gpu, s))
+            .unwrap_or_default(),
     }
 }
 
@@ -3179,6 +3307,273 @@ mod graph {
         );
     }
 
+    // ── The projection, seen through its occlusion answers ────────────────
+
+    /// A sheet across the x axis at x = `x` (one triangle 200 m across),
+    /// casting shadows, drawn with `material` (an entity holding a
+    /// `MaterialComponent`): its mesh's and its object's entities.
+    fn spawn_sheet(
+        world: &mut pulsar_scenedb::World,
+        x: f32,
+        material: pulsar_scenedb::Entity,
+    ) -> (pulsar_scenedb::Entity, pulsar_scenedb::Entity) {
+        let mesh = world.spawn();
+        let vertices = [[x, -100.0, -100.0], [x, 100.0, -100.0], [x, 0.0, 100.0]]
+            .map(|position| helio_mesh_api::PackedVertex {
+                position,
+                ..Default::default()
+            })
+            .to_vec();
+        world.insert(
+            mesh,
+            MeshComponent {
+                vertices,
+                indices: vec![0, 1, 2],
+            },
+        );
+        let object = world.spawn();
+        sheet_object(world, object, mesh, material);
+        (mesh, object)
+    }
+
+    /// `object` as the shadow-casting instance of `mesh` drawn with
+    /// `material`, where the mesh stands.
+    fn sheet_object(
+        world: &mut pulsar_scenedb::World,
+        object: pulsar_scenedb::Entity,
+        mesh: pulsar_scenedb::Entity,
+        material: pulsar_scenedb::Entity,
+    ) {
+        let store = world.gpu_mirror().cloned().unwrap();
+        let vertices = MeshComponent::vertices_gpu_handle(store.store(), mesh.index()).unwrap();
+        let indices = MeshComponent::indices_gpu_handle(store.store(), mesh.index()).unwrap();
+        world.insert(
+            object,
+            StaticObjectComponent::from(helio_mesh_api::StaticObjectRow::new(
+                mesh.index(),
+                mesh.generation().wrapping_add(1),
+                material.index(),
+                material.generation().wrapping_add(1),
+                Mat4::IDENTITY,
+                [0.0, 0.0, 0.0, 200.0],
+                indices.count,
+                indices.offset,
+                vertices.offset as i32,
+                0,
+                0,
+                helio_mesh_api::INSTANCE_FLAG_CASTS_SHADOW,
+            )),
+        );
+    }
+
+    /// A rough white material's entity.
+    fn white(world: &mut pulsar_scenedb::World) -> pulsar_scenedb::Entity {
+        let material = world.spawn();
+        world.insert(
+            material,
+            MaterialComponent::from(helio_mats::MaterialRow::new(
+                [1.0; 4], 0.5, 0.0, [0.0; 3], 0.0,
+            )),
+        );
+        material
+    }
+
+    /// Moves every vertex of `mesh` along x by `dx` (an edit in place).
+    fn edit_mesh(world: &mut pulsar_scenedb::World, mesh: pulsar_scenedb::Entity, dx: f32) {
+        let mut mesh = world.get_mut::<MeshComponent>(mesh).unwrap();
+        for vertex in &mut mesh.vertices {
+            vertex.position[0] += dx;
+        }
+    }
+
+    /// What `projection` (prepared for `world` first) lets through along
+    /// the x axis from the origin over 10 m (an occlusion ray the meshes
+    /// trace against the projection's TLAS and rows), or the preparation's
+    /// failure.
+    fn through_projection(
+        gpu: &Gpu,
+        projection: &mut SceneDbRayTracing,
+        world: &mut pulsar_scenedb::World,
+    ) -> Result<Vec3, String> {
+        world.flush_gpu_mirror(&gpu.queue);
+        projection.prepare(world).map_err(|e| e.to_string())?;
+        let scene_rays = projection
+            .scene_rays()
+            .expect("a prepared projection has a ray scene");
+        let store = world.gpu_mirror().unwrap().store();
+        let pool = |key: helio_core::BufferKey| store.resolve_buffer_handle(key).unwrap().buffer;
+        let (vertices, indices) = (
+            pool(helio_mesh_api::MESH_VERTICES.key()),
+            pool(helio_mesh_api::MESH_INDICES.key()),
+        );
+        let instances = scene_rays.buffer(helio_mesh_api::RAY_INSTANCES).unwrap();
+        let scene = MeshRayScene {
+            tlas: &scene_rays.tlas,
+            instances,
+            space_groups: scene_rays.buffer(helio_mesh_api::RAY_SPACE_GROUPS),
+            vertices: &vertices,
+            indices: &indices,
+            proxies: None,
+            skinned: None,
+        };
+        let hits = MeshHitScene {
+            instances,
+            transforms: scene_rays
+                .buffer(helio_mesh_api::RAY_INSTANCE_TRANSFORMS)
+                .unwrap(),
+            vertices: &vertices,
+            indices: &indices,
+            proxies: None,
+            skinned: None,
+        };
+        let table = materials(gpu, &[material(0.5, 0.0); 8]);
+        let rays = [ray(Vec3::ZERO, Vec3::X, 10.0, 0.0, MASK_ALL)];
+        let traced = trace_scene_as(gpu, RayClass::Occlusion, &rays, scene, hits, &table);
+        Ok(Vec3::from(traced.hits[0].through()))
+    }
+
+    /// Whether `v` lets `want` through in every channel, to the row's
+    /// 10-bit packing.
+    fn lets(v: Vec3, want: f32) -> bool {
+        (v - Vec3::splat(want)).abs().max_element() <= 1.0 / 1023.0
+    }
+
+    /// The full projection (`SceneDbRayTracing::new`, shadow casters only)
+    /// follows the scene, as the meshes' tracer answers through it: a sheet
+    /// added blocks the ray; made glass with a transmission, it lets that
+    /// through; an opaque second instance of the same mesh blocks again and,
+    /// removed, leaves the glass; a transmission that is no colour, or a
+    /// cut-out in a full projection, fails the preparation and leaves no ray
+    /// scene to publish (a frame then has no TLAS, never the last good
+    /// one's); the mesh edited in place (its BLAS rebuilt: a mesh is
+    /// `Dynamic` unless it says otherwise), the object moved (its instance
+    /// rewritten) and the object removed each show at once.
+    #[test]
+    fn the_projection_follows_edits_moves_transmission_and_removal() {
+        use helio_mesh_host::ray_tracing::RayTransmission;
+        let Some(gpu) = gpu() else { return };
+        let queue = Arc::new(gpu.queue.clone());
+        let mut scene = scene_db(&gpu.device, &queue);
+        let world = &mut scene.world;
+        let mut projection = SceneDbRayTracing::new(gpu.device.clone(), queue.clone());
+        let mut through = |p: &mut SceneDbRayTracing, w: &mut pulsar_scenedb::World| {
+            through_projection(gpu, p, w)
+        };
+        assert!(
+            lets(through(&mut projection, world).unwrap(), 1.0),
+            "nothing to stop it"
+        );
+        let material = white(world);
+        let (mesh, object) = spawn_sheet(world, 5.0, material);
+        assert!(
+            lets(through(&mut projection, world).unwrap(), 0.0),
+            "the sheet added"
+        );
+        world.get_mut::<MaterialComponent>(material).unwrap().flags |= helio_mats::FLAG_ALPHA_BLEND;
+        world.insert(material, RayTransmission([1.0; 3]));
+        assert!(
+            lets(through(&mut projection, world).unwrap(), 1.0),
+            "clear glass"
+        );
+        // One mesh drawn with two materials: the opaque instance blocks.
+        let opaque = white(world);
+        let second = world.spawn();
+        sheet_object(world, second, mesh, opaque);
+        assert!(
+            lets(through(&mut projection, world).unwrap(), 0.0),
+            "the opaque instance"
+        );
+        world.despawn(second);
+        assert!(
+            lets(through(&mut projection, world).unwrap(), 1.0),
+            "its removal keeps the glass"
+        );
+        world.insert(material, RayTransmission([0.25; 3]));
+        assert!(
+            lets(through(&mut projection, world).unwrap(), 0.25),
+            "tinted glass"
+        );
+        world.insert(material, RayTransmission([f32::NAN; 3]));
+        assert!(
+            through(&mut projection, world).is_err(),
+            "no colour fails the build"
+        );
+        assert!(projection.scene_rays().is_none(), "and leaves no ray scene");
+        world.remove::<RayTransmission>(material);
+        world.get_mut::<MaterialComponent>(material).unwrap().flags &=
+            !helio_mats::FLAG_ALPHA_BLEND;
+        assert!(
+            lets(through(&mut projection, world).unwrap(), 0.0),
+            "opaque again"
+        );
+        edit_mesh(world, mesh, 20.0);
+        assert!(
+            lets(through(&mut projection, world).unwrap(), 1.0),
+            "the mesh edited past the ray"
+        );
+        {
+            let mut row = world.get_mut::<StaticObjectComponent>(object).unwrap();
+            *row = row
+                .with_transform(
+                    Mat4::from_translation(Vec3::new(-20.0, 0.0, 0.0)),
+                    [0.0, 0.0, 0.0, 200.0],
+                )
+                .into();
+        }
+        assert!(
+            lets(through(&mut projection, world).unwrap(), 0.0),
+            "the object moved back"
+        );
+        world.get_mut::<MaterialComponent>(material).unwrap().flags |= helio_mats::FLAG_ALPHA_TEST;
+        assert!(
+            through(&mut projection, world).is_err(),
+            "a cut-out fails a full projection"
+        );
+        assert!(projection.scene_rays().is_none());
+        world.get_mut::<MaterialComponent>(material).unwrap().flags &= !helio_mats::FLAG_ALPHA_TEST;
+        world.despawn(object);
+        assert!(
+            lets(through(&mut projection, world).unwrap(), 1.0),
+            "the object removed"
+        );
+    }
+
+    /// A mesh whose `Movability` says it does not deform keeps its BLAS when
+    /// its vertices change (the promise is not checked: no hash of its
+    /// vertices is taken), and marked `Dynamic` it is rebuilt from them.
+    #[test]
+    fn a_mesh_that_does_not_deform_keeps_its_blas_until_marked_dynamic() {
+        use helio_core::Movability;
+        let Some(gpu) = gpu() else { return };
+        let queue = Arc::new(gpu.queue.clone());
+        let mut scene = scene_db(&gpu.device, &queue);
+        let world = &mut scene.world;
+        let mut projection = SceneDbRayTracing::new(gpu.device.clone(), queue.clone());
+        let material = white(world);
+        let (mesh, _) = spawn_sheet(world, 5.0, material);
+        world.insert(mesh, Movability::Static);
+        let through = |p: &mut SceneDbRayTracing, w: &mut pulsar_scenedb::World| {
+            through_projection(gpu, p, w).unwrap()
+        };
+        assert!(
+            lets(through(&mut projection, world), 0.0),
+            "the static sheet"
+        );
+        let builds = projection.blas_counters().builds;
+        edit_mesh(world, mesh, 20.0);
+        assert!(
+            lets(through(&mut projection, world), 0.0),
+            "a static mesh traces the BLAS it built"
+        );
+        assert_eq!(projection.blas_counters().builds, builds, "no rebuild");
+        world.insert(mesh, Movability::Dynamic);
+        assert!(
+            lets(through(&mut projection, world), 1.0),
+            "a dynamic mesh is rebuilt from its vertices"
+        );
+        assert!(projection.blas_counters().builds > builds);
+    }
+
     // ── One surface, two encodings ─────────────────────────────────────────
 
     /// The view the comparison renders.
@@ -3648,22 +4043,38 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             100.0,
         );
         let mut rays = SceneDbRayTracing::partial(device.clone(), queue.clone());
-        for frame in 0..5 {
-            // Frame statistics come back without waiting: before the last
-            // frame, let the earlier ones land, so `latest` is a frame that
-            // ran the compiled program.
-            if frame == 4 {
-                device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-            }
+        // The hit programs compile off the frame, each asked for the frame
+        // its hits are first seen: render (waiting for the compiles between
+        // frames, as a host's loading screen does) until two frames in a row
+        // had none compiling and asked for none new, so every program a hit
+        // asked for is bound
+        // (not a count of frames: the graph's other passes joining when the
+        // scene shows content move when the hits are first seen).
+        let start = std::time::Instant::now();
+        let mut settled = 0;
+        let mut seen = None;
+        while settled < 2 {
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(120),
+                "the hit programs never settled"
+            );
             scene.world.flush_gpu_mirror(&queue);
             rays.prepare(&scene.world).unwrap();
             rays.publish(&mut renderer);
             renderer.render(&camera, &view).unwrap();
-            // The hit programs compile off the frame: wait for them between
-            // frames, as a host's loading screen does.
             while helio_core::compile::in_flight() > 0 {
                 std::thread::yield_now();
             }
+            let stats = renderer.frame_stats().latest();
+            let pending = stats.get(helio_mesh_api::stats::HIT_PROGRAMS_PENDING);
+            let now = stats.get(helio_mesh_api::stats::HIT_PROGRAMS_SEEN);
+            let same = now.is_some() && now == seen;
+            seen = now;
+            settled = if pending == Some(0) && same {
+                settled + 1
+            } else {
+                0
+            };
         }
         let bins = renderer.frame_stats().latest().get("meshes.hit_bins");
         assert_eq!(
@@ -3741,5 +4152,893 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         );
         let error = pollster::block_on(errors.pop());
         assert!(error.is_none(), "{error:?}");
+    }
+
+    // ── Emitters as lights ─────────────────────────────────────────────────
+
+    /// The emissive meshes' light sampler (`helio_pass_mesh_rays::emitters`)
+    /// in a mesh scene's graph, its emitters from the standalone projection:
+    ///
+    /// - **Exact emission**: a textured emitter (a bright half and a dark
+    ///   half) lights two points below it as a quadrature of its texels
+    ///   (the hit programs' emission at a dense grid of its points, met by
+    ///   rays) says, the sampler's mean within five standard errors; the
+    ///   shortcut that shades each sample by its triangle's mean emission
+    ///   (`MeanEmission`) misses it by far more at both.
+    /// - **Stable records**: an emitter the projection culls from the rays
+    ///   (2 km away) still lights a point beside it, the same light id after
+    ///   the rows are laid out again (an object added) and once it is traced
+    ///   again; its light matches the quadrature of its uniform emission.
+    /// - **Densities**: a ray along an emitter's sample meets the emitter,
+    ///   and the sampler's density answer for that hit is the sample's own.
+    mod emitters {
+        use super::*;
+        use helio_frame_api::rays::light_samples::{
+            self, LightBatch, LightBatchBuffers, LightPdfBatch, LightPdfBatchBuffers,
+            LightPdfQuery, LightQuery, LightSample, QUERY_AT,
+        };
+        use helio_frame_api::sampling::hash;
+        use std::sync::Mutex;
+
+        /// What the probe writes each frame.
+        #[derive(Default)]
+        struct Rows {
+            queries: Vec<LightQuery>,
+            rays: Vec<SceneRay>,
+            asked: Vec<LightPdfQuery>,
+        }
+
+        const CAPACITY: u32 = 16384;
+
+        /// A light batch, a nearest stream and a density batch about it.
+        struct EmitterProbe(Arc<Mutex<Rows>>);
+
+        struct EmitterProbePass {
+            batch: LightBatch,
+            lights: LightBatchBuffers,
+            stream: Stream,
+            rays: StreamBuffers,
+            pdf_batch: LightPdfBatch,
+            pdfs: LightPdfBatchBuffers,
+            rows: Arc<Mutex<Rows>>,
+            writes: &'static [&'static str],
+        }
+
+        impl Feature for EmitterProbe {
+            fn id(&self) -> &'static str {
+                "test.emitter_probe"
+            }
+
+            fn register(&self, registrar: &mut FeatureRegistrar<'_>) {
+                let rows = self.0.clone();
+                registrar.node(
+                    pass_node(
+                        "emitter_probe",
+                        "Emitter Probe",
+                        "Passes: Test",
+                        "A light batch, a stream and density questions.",
+                        move |build| {
+                            let batch = LightBatch::new("emitter_probe", CAPACITY);
+                            let stream = Stream::new("emitter_probe", RayClass::Nearest, CAPACITY);
+                            let pdf_batch = LightPdfBatch::new("emitter_probe", CAPACITY, stream);
+                            let mut writes = vec![batch.header, batch.queries, batch.samples];
+                            writes.extend([stream.header, stream.rays, stream.hits]);
+                            writes.extend(stream.surfaces);
+                            writes.extend([
+                                pdf_batch.header,
+                                pdf_batch.queries,
+                                pdf_batch.densities,
+                                pdf_batch.radiances,
+                            ]);
+                            build.graph.add_pass(Box::new(EmitterProbePass {
+                                lights: LightBatchBuffers::new(build.env.device, &batch),
+                                rays: StreamBuffers::new(build.env.device, &stream),
+                                pdfs: LightPdfBatchBuffers::new(build.env.device, &pdf_batch),
+                                rows: rows.clone(),
+                                writes: helio_frame_api::static_names(&writes),
+                                batch,
+                                stream,
+                                pdf_batch,
+                            }));
+                            light_samples::sample(build, &batch)?;
+                            stream::trace(build, &stream)?;
+                            light_samples::pdf(build, &pdf_batch)?;
+                            Ok(())
+                        },
+                    )
+                    .once_per_frame()
+                    .in_slot(Slot::Geometry, 50),
+                );
+            }
+        }
+
+        impl RenderPass for EmitterProbePass {
+            fn name(&self) -> &'static str {
+                "EmitterProbe"
+            }
+
+            fn writes(&self) -> &'static [&'static str] {
+                self.writes
+            }
+
+            fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
+                let rows = self.rows.lock().unwrap();
+                let header = |n: usize| stream::StreamHeader::of(n as u32);
+                ctx.write_buffer(
+                    &self.lights.header,
+                    0,
+                    bytemuck::bytes_of(&header(rows.queries.len())),
+                );
+                if !rows.queries.is_empty() {
+                    ctx.write_buffer(&self.lights.queries, 0, bytemuck::cast_slice(&rows.queries));
+                }
+                ctx.write_buffer(
+                    &self.rays.header,
+                    0,
+                    bytemuck::bytes_of(&header(rows.rays.len())),
+                );
+                if !rows.rays.is_empty() {
+                    ctx.write_buffer(&self.rays.rays, 0, bytemuck::cast_slice(&rows.rays));
+                }
+                ctx.write_buffer(
+                    &self.pdfs.header,
+                    0,
+                    bytemuck::bytes_of(&header(rows.asked.len())),
+                );
+                if !rows.asked.is_empty() {
+                    ctx.write_buffer(&self.pdfs.queries, 0, bytemuck::cast_slice(&rows.asked));
+                }
+                Ok(())
+            }
+
+            fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
+                let mut cmds = ctx.graphics_cmds();
+                self.lights.clear(&mut cmds);
+                self.rays.clear(&mut cmds);
+                self.pdfs.clear(&mut cmds);
+                Ok(())
+            }
+
+            fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
+                self.lights.publish(&self.batch, frame, "EmitterProbe");
+                self.rays.publish(&self.stream, frame, "EmitterProbe");
+                self.pdfs.publish(&self.pdf_batch, frame, "EmitterProbe");
+            }
+        }
+
+        /// A device with ray queries (none: the test returns).
+        fn device() -> Option<(Arc<wgpu::Device>, Arc<wgpu::Queue>)> {
+            let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
+            let adapter =
+                pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    ..Default::default()
+                }))
+                .ok()?;
+            let features = helio::required_wgpu_features(helio::usable_adapter_features(&adapter));
+            if !features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
+                eprintln!("no ray queries: skipped");
+                return None;
+            }
+            let (device, queue) =
+                pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                    required_features: features,
+                    required_limits: helio::required_wgpu_limits(adapter.limits()),
+                    experimental_features: helio::required_experimental_features(features),
+                    ..Default::default()
+                }))
+                .ok()?;
+            Some((Arc::new(device), Arc::new(queue)))
+        }
+
+        /// A one-sided square of side `side` centred at `centre`, facing
+        /// `normal` (UV 0..1 along `u_axis` and the other side), drawn with
+        /// `row`: its object entity.
+        fn spawn_square(
+            world: &mut pulsar_scenedb::World,
+            centre: Vec3,
+            normal: Vec3,
+            u_axis: Vec3,
+            side: f32,
+            row: MaterialComponent,
+        ) -> pulsar_scenedb::Entity {
+            let v_axis = normal.cross(u_axis);
+            let half = side * 0.5;
+            let mut vertices = Vec::new();
+            for (a, b) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                let p = (u_axis * a + v_axis * b) * half;
+                vertices.push(helio_mesh_api::PackedVertex::from_components(
+                    p.to_array(),
+                    normal.to_array(),
+                    [(a + 1.0) * 0.5, (b + 1.0) * 0.5],
+                    u_axis.to_array(),
+                    1.0,
+                ));
+            }
+            // Wound so its face's normal is `normal`.
+            let indices = vec![0, 1, 2, 0, 2, 3];
+            let mesh = world.spawn();
+            world.insert(mesh, MeshComponent { vertices, indices });
+            let material = world.spawn();
+            world.insert(material, row);
+            let store = world.gpu_mirror().cloned().unwrap();
+            let vertex_range =
+                MeshComponent::vertices_gpu_handle(store.store(), mesh.index()).unwrap();
+            let index_range =
+                MeshComponent::indices_gpu_handle(store.store(), mesh.index()).unwrap();
+            let object = StaticObjectComponent::from(helio_mesh_api::StaticObjectRow::new(
+                mesh.index(),
+                mesh.generation().wrapping_add(1),
+                material.index(),
+                material.generation().wrapping_add(1),
+                Mat4::from_translation(centre),
+                [centre.x, centre.y, centre.z, half * 1.5],
+                index_range.count,
+                index_range.offset,
+                vertex_range.offset as i32,
+                row.material_class,
+                0,
+                0,
+            ));
+            let entity = world.spawn();
+            world.insert(entity, object);
+            entity
+        }
+
+        fn glowing(strength: f32, texture: Option<u32>) -> MaterialComponent {
+            let mut row = MaterialComponent::from(helio_mats::MaterialRow::new(
+                [0.0, 0.0, 0.0, 1.0],
+                1.0,
+                0.0,
+                [1.0, 1.0, 1.0],
+                strength,
+            ));
+            if let Some(slot) = texture {
+                row.tex_emissive = slot;
+            }
+            row
+        }
+
+        /// A renderer over `scene` with the probe (`mean`: shading samples by
+        /// their triangle's mean emission).
+        fn renderer(
+            device: &Arc<wgpu::Device>,
+            queue: &Arc<wgpu::Queue>,
+            scene: &pulsar_scenedb::SceneDb,
+            rows: &Arc<Mutex<Rows>>,
+            mean: bool,
+        ) -> helio::Renderer {
+            let mut config = helio::RendererConfig::new(32, 32, wgpu::TextureFormat::Rgba8Unorm);
+            if mean {
+                config = config.with_feature(helio_pass_mesh_rays::emitters::MeanEmission);
+            }
+            helio::RendererBuilder::new(config.clone(), scene.world.gpu_mirror().cloned().unwrap())
+                .with_graph(helio_mesh_host::presets::with(
+                    helio_presets::Preset::Deferred,
+                    &helio_feature_api::FeatureSet::new().with(EmitterProbe(rows.clone())),
+                ))
+                .with_external_device()
+                .build(
+                    device.clone(),
+                    queue.clone(),
+                    config.width,
+                    config.height,
+                    config.surface_format,
+                )
+        }
+
+        /// A frame of `renderer` with the projection's rows published.
+        struct Frames {
+            view: wgpu::TextureView,
+            camera: helio::Camera,
+        }
+
+        impl Frames {
+            fn new(device: &wgpu::Device) -> Self {
+                let target = device.create_texture(&wgpu::TextureDescriptor {
+                    label: None,
+                    size: wgpu::Extent3d {
+                        width: 32,
+                        height: 32,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    view_formats: &[],
+                });
+                Self {
+                    view: target.create_view(&Default::default()),
+                    camera: helio::Camera::perspective_look_at(
+                        Vec3::new(0.0, 0.5, 3.0),
+                        Vec3::ZERO,
+                        Vec3::Y,
+                        1.0,
+                        1.0,
+                        0.1,
+                        100.0,
+                    ),
+                }
+            }
+
+            fn run(
+                &self,
+                n: usize,
+                queue: &wgpu::Queue,
+                scene: &mut pulsar_scenedb::SceneDb,
+                rays: &mut SceneDbRayTracing,
+                renderer: &mut helio::Renderer,
+            ) {
+                for _ in 0..n {
+                    scene.world.flush_gpu_mirror(queue);
+                    rays.prepare(&scene.world).unwrap();
+                    rays.publish(renderer);
+                    renderer.render(&self.camera, &self.view).unwrap();
+                }
+            }
+        }
+
+        fn query(at: Vec3, normal: Vec3, i: u32) -> LightQuery {
+            LightQuery {
+                position: at.to_array(),
+                width: 0.0,
+                normal: stream::pack_unit(normal.to_array()),
+                random: hash(i ^ 0x51ed_270b),
+                pick: hash(i ^ 0x2c1b_3c6d),
+                space: 0,
+            }
+        }
+
+        fn luminance(c: [f32; 3]) -> f64 {
+            0.2126 * f64::from(c[0]) + 0.7152 * f64::from(c[1]) + 0.0722 * f64::from(c[2])
+        }
+
+        /// `(mean, standard error)` of the samples' luminance times the
+        /// point's cosine.
+        fn estimate(samples: &[LightSample], normal: Vec3) -> (f64, f64) {
+            let n = samples.len() as f64;
+            let values: Vec<f64> = samples
+                .iter()
+                .map(|s| {
+                    let dir = Vec3::from(stream::unpack_unit(s.dir));
+                    luminance(s.radiance) * f64::from(normal.dot(dir).max(0.0))
+                })
+                .collect();
+            let mean = values.iter().sum::<f64>() / n;
+            let var = values.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / (n - 1.0);
+            (mean, (var / n).sqrt())
+        }
+
+        /// The quadrature of an emitter at points: `grid` x `grid` rays from
+        /// just in front of the square (`centre`, facing `normal`, side
+        /// `side`) onto it, the hit programs' emission at each, summed with
+        /// each point's geometry.
+        #[allow(clippy::too_many_arguments)]
+        fn quadrature(
+            device: &wgpu::Device,
+            queue: &wgpu::Queue,
+            scene: &mut pulsar_scenedb::SceneDb,
+            rays: &mut SceneDbRayTracing,
+            renderer: &mut helio::Renderer,
+            frames: &Frames,
+            rows: &Arc<Mutex<Rows>>,
+            centre: Vec3,
+            normal: Vec3,
+            u_axis: Vec3,
+            side: f32,
+            grid: u32,
+            points: &[(Vec3, Vec3)],
+        ) -> Vec<f64> {
+            let v_axis = normal.cross(u_axis);
+            let mut at = Vec::new();
+            for j in 0..grid {
+                for i in 0..grid {
+                    let a = ((i as f32 + 0.5) / grid as f32 - 0.5) * side;
+                    let b = ((j as f32 + 0.5) / grid as f32 - 0.5) * side;
+                    at.push(centre + u_axis * a + v_axis * b);
+                }
+            }
+            {
+                let mut rows = rows.lock().unwrap();
+                rows.queries.clear();
+                rows.asked.clear();
+                rows.rays = at
+                    .iter()
+                    .map(|p| {
+                        SceneRay::new(
+                            (*p + normal * 0.05).to_array(),
+                            0.1,
+                            (-normal).to_array(),
+                            SceneRay::cone(0.0, 0.0, MASK_ALL),
+                        )
+                    })
+                    .collect();
+            }
+            frames.run(1, queue, scene, rays, renderer);
+            let probe = renderer.find_pass::<EmitterProbePass>().unwrap();
+            let hits: Vec<SceneHit> = read_from(device, queue, &probe.rays.hits);
+            let surfaces: Vec<SceneSurface> =
+                read_from(device, queue, probe.rays.surfaces.as_ref().unwrap());
+            let area = f64::from(side * side) / f64::from(grid * grid);
+            points
+                .iter()
+                .map(|(p, n)| {
+                    let mut e = 0.0;
+                    for (k, y) in at.iter().enumerate() {
+                        assert!(
+                            hits[k].t > 0.0,
+                            "the quadrature's ray {k} missed the emitter"
+                        );
+                        let le = luminance(stream::unpack_radiance(surfaces[k].emissive));
+                        let gap = *y - *p;
+                        let d2 = f64::from(gap.length_squared());
+                        let l = gap.normalize();
+                        let cos_i = f64::from(n.dot(l).max(0.0));
+                        let cos_l = f64::from(normal.dot(-l).max(0.0));
+                        e += le * cos_i * cos_l / d2 * area;
+                    }
+                    e
+                })
+                .collect()
+        }
+
+        /// The samples at `points`, `n` a point.
+        #[allow(clippy::too_many_arguments)]
+        fn sample_at(
+            device: &wgpu::Device,
+            queue: &wgpu::Queue,
+            scene: &mut pulsar_scenedb::SceneDb,
+            rays: &mut SceneDbRayTracing,
+            renderer: &mut helio::Renderer,
+            frames: &Frames,
+            rows: &Arc<Mutex<Rows>>,
+            points: &[(Vec3, Vec3)],
+            n: u32,
+        ) -> Vec<Vec<LightSample>> {
+            {
+                let mut rows = rows.lock().unwrap();
+                rows.rays.clear();
+                rows.asked.clear();
+                rows.queries = points
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(k, (p, normal))| {
+                        (0..n).map(move |i| query(*p, *normal, k as u32 * n + i))
+                    })
+                    .collect();
+            }
+            frames.run(1, queue, scene, rays, renderer);
+            let probe = renderer.find_pass::<EmitterProbePass>().unwrap();
+            let samples: Vec<LightSample> = read_from(device, queue, &probe.lights.samples);
+            points
+                .iter()
+                .enumerate()
+                .map(|(k, _)| samples[k * n as usize..(k + 1) * n as usize].to_vec())
+                .collect()
+        }
+
+        /// The answers to `queries`.
+        #[allow(clippy::too_many_arguments)]
+        fn answer(
+            device: &wgpu::Device,
+            queue: &wgpu::Queue,
+            scene: &mut pulsar_scenedb::SceneDb,
+            rays: &mut SceneDbRayTracing,
+            renderer: &mut helio::Renderer,
+            frames: &Frames,
+            rows: &Arc<Mutex<Rows>>,
+            queries: Vec<LightQuery>,
+        ) -> Vec<LightSample> {
+            let n = queries.len();
+            {
+                let mut rows = rows.lock().unwrap();
+                rows.rays.clear();
+                rows.asked.clear();
+                rows.queries = queries;
+            }
+            frames.run(1, queue, scene, rays, renderer);
+            let probe = renderer.find_pass::<EmitterProbePass>().unwrap();
+            let samples: Vec<LightSample> = read_from(device, queue, &probe.lights.samples);
+            samples[..n].to_vec()
+        }
+
+        /// A drawn sample's point on an emitter (its triangle and where on
+        /// it, in the emitter's own coordinates) asked again with an "at"
+        /// query: at the draw's receiver the answer is the draw (direction,
+        /// distance, density) in the emitter's area measure (its emission
+        /// times `cos_l / d^2`), and from another receiver it is the same
+        /// place on the panel.
+        #[test]
+        fn an_emitter_answers_at_the_point_a_sample_names() {
+            let Some((device, queue)) = device() else {
+                return;
+            };
+            let errors = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let mut scene = scene_db(&device, &queue);
+            let (centre, normal, u_axis, side) = (Vec3::new(0.0, 1.2, 0.0), -Vec3::Y, Vec3::X, 1.0);
+            spawn_square(
+                &mut scene.world,
+                centre,
+                normal,
+                u_axis,
+                side,
+                glowing(10.0, None),
+            );
+            let rows = Arc::new(Mutex::new(Rows::default()));
+            let mut renderer = renderer(&device, &queue, &scene, &rows, false);
+            let mut rays = SceneDbRayTracing::partial(device.clone(), queue.clone());
+            rays.set_view(None, helio_pass_mesh_rays::RayTracingSettings::default());
+            let frames = Frames::new(&device);
+            frames.run(12, &queue, &mut scene, &mut rays, &mut renderer);
+            let (here, there) = (Vec3::new(0.2, 0.0, 0.1), Vec3::new(-0.3, 0.1, 0.25));
+            let drawn = answer(
+                &device,
+                &queue,
+                &mut scene,
+                &mut rays,
+                &mut renderer,
+                &frames,
+                &rows,
+                (0..2048).map(|i| query(here, Vec3::Y, i)).collect(),
+            );
+            let kept: Vec<LightSample> = drawn.into_iter().filter(|s| s.found()).collect();
+            assert!(kept.len() > 2000, "{} of 2048 drawn", kept.len());
+            let at = |from: Vec3, s: &LightSample| LightQuery {
+                position: from.to_array(),
+                width: 0.0,
+                normal: stream::pack_unit([0.0, 1.0, 0.0]),
+                random: s.point,
+                pick: s.light,
+                space: QUERY_AT,
+            };
+            let mut asks: Vec<LightQuery> = kept.iter().map(|s| at(here, s)).collect();
+            asks.extend(kept.iter().map(|s| at(there, s)));
+            let answers = answer(
+                &device,
+                &queue,
+                &mut scene,
+                &mut rays,
+                &mut renderer,
+                &frames,
+                &rows,
+                asks,
+            );
+            let (same, other) = answers.split_at(kept.len());
+            let mut triangles = [0usize; 2];
+            for ((s, a), b) in kept.iter().zip(same).zip(other) {
+                assert_eq!(
+                    (a.light, a.point),
+                    (s.light, s.point),
+                    "an answer names its question"
+                );
+                let dir = Vec3::from(stream::unpack_unit(s.dir));
+                assert!(Vec3::from(stream::unpack_unit(a.dir)).dot(dir) > 1.0 - 1e-6);
+                assert!((a.distance - s.distance).abs() <= 1e-4 * s.distance);
+                assert!(
+                    (a.pdf - s.pdf).abs() <= 1e-4 * s.pdf,
+                    "density {} against the draw's {}",
+                    a.pdf,
+                    s.pdf
+                );
+                let measure = normal.dot(-dir) / (s.distance * s.distance);
+                let expected = luminance(s.radiance) * f64::from(s.pdf * measure);
+                assert!(
+                    (luminance(a.radiance) - expected).abs() <= 1e-3 * expected,
+                    "answered {} against the draw's {expected}",
+                    luminance(a.radiance)
+                );
+                // The same place from the other receiver, on the panel.
+                assert!(b.found(), "the other receiver sees the whole panel");
+                let y = here + dir * s.distance;
+                let y_there = there + Vec3::from(stream::unpack_unit(b.dir)) * b.distance;
+                assert!(
+                    (y - y_there).length() <= 4e-4,
+                    "{y} from here, {y_there} from there"
+                );
+                assert!((y.y - centre.y).abs() < 1e-4);
+                // Which of the panel's two triangles (its low bit).
+                triangles[(s.point & 1) as usize] += 1;
+            }
+            assert!(
+                triangles.iter().all(|&n| n > 500),
+                "both triangles drawn: {triangles:?}"
+            );
+            assert!(pollster::block_on(errors.pop()).is_none());
+        }
+
+        #[test]
+        fn a_textured_emitter_lights_by_its_texels() {
+            let Some((device, queue)) = device() else {
+                return;
+            };
+            let errors = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let mut scene = scene_db(&device, &queue);
+            // Bright where u < 1/2, dark past it.
+            let texture = register_texture(&scene.world, &device, &queue, 64, |x, _| {
+                if x < 32 {
+                    [255; 4]
+                } else {
+                    [16, 16, 16, 255]
+                }
+            });
+            let (centre, normal, u_axis, side) = (Vec3::new(0.0, 2.0, 0.0), -Vec3::Y, Vec3::X, 1.0);
+            spawn_square(
+                &mut scene.world,
+                centre,
+                normal,
+                u_axis,
+                side,
+                glowing(20.0, Some(texture)),
+            );
+            let points = [
+                (Vec3::new(-0.6, 0.8, 0.0), Vec3::Y),
+                (Vec3::new(0.6, 0.8, 0.0), Vec3::Y),
+            ];
+            let n = 8192;
+            let frames = Frames::new(&device);
+            let mut results = Vec::new();
+            for mean in [false, true] {
+                let rows = Arc::new(Mutex::new(Rows::default()));
+                let mut renderer = renderer(&device, &queue, &scene, &rows, mean);
+                let mut rays = SceneDbRayTracing::partial(device.clone(), queue.clone());
+                // The bake, the bottom tree, the records, the tree's rebuild.
+                frames.run(12, &queue, &mut scene, &mut rays, &mut renderer);
+                let reference = quadrature(
+                    &device,
+                    &queue,
+                    &mut scene,
+                    &mut rays,
+                    &mut renderer,
+                    &frames,
+                    &rows,
+                    centre,
+                    normal,
+                    u_axis,
+                    side,
+                    128,
+                    &points,
+                );
+                let samples = sample_at(
+                    &device,
+                    &queue,
+                    &mut scene,
+                    &mut rays,
+                    &mut renderer,
+                    &frames,
+                    &rows,
+                    &points,
+                    n,
+                );
+                let found = samples.iter().flatten().filter(|s| s.found()).count();
+                assert!(found > (n as usize), "{found} samples found");
+                for (k, point) in points.iter().enumerate() {
+                    let (e, se) = estimate(&samples[k], point.1);
+                    eprintln!(
+                        "{} point {k}: sampled {e:.5} (se {se:.5}) against the quadrature's {:.5}",
+                        if mean {
+                            "mean emission"
+                        } else {
+                            "exact emission"
+                        },
+                        reference[k]
+                    );
+                    results.push((mean, e, se, reference[k]));
+                }
+            }
+            for (mean, e, se, reference) in results {
+                let miss = (e - reference).abs();
+                if mean {
+                    assert!(
+                        miss > 10.0 * se + 0.02 * reference,
+                        "the mean's shortcut should miss: {e} against {reference} (se {se})"
+                    );
+                } else {
+                    assert!(
+                        miss <= 5.0 * se + 2e-3 * reference,
+                        "the exact emission: {e} against {reference} (se {se})"
+                    );
+                }
+            }
+            let error = pollster::block_on(errors.pop());
+            assert!(error.is_none(), "{error:?}");
+        }
+
+        #[test]
+        fn an_emitter_keeps_its_light_culled_and_laid_out_again() {
+            let Some((device, queue)) = device() else {
+                return;
+            };
+            let errors = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let mut scene = scene_db(&device, &queue);
+            spawn_box(
+                &mut scene.world,
+                Vec3::new(0.0, -1.0, 0.0),
+                Vec3::splat(0.5),
+                [0.5; 3],
+            );
+            // A 2 m panel 2 km away facing the origin (0.06 degrees from it:
+            // past the culling radius and under its angle).
+            let (centre, normal, u_axis, side) =
+                (Vec3::new(0.0, 0.0, 2000.0), -Vec3::Z, Vec3::X, 2.0);
+            let strength = 10.0;
+            spawn_square(
+                &mut scene.world,
+                centre,
+                normal,
+                u_axis,
+                side,
+                glowing(strength, None),
+            );
+            let rows = Arc::new(Mutex::new(Rows::default()));
+            let mut renderer = renderer(&device, &queue, &scene, &rows, false);
+            let mut rays = SceneDbRayTracing::partial(device.clone(), queue.clone());
+            let settings = helio_pass_mesh_rays::RayTracingSettings::default();
+            rays.set_view(Some(glam::DVec3::ZERO), settings);
+            let frames = Frames::new(&device);
+            frames.run(12, &queue, &mut scene, &mut rays, &mut renderer);
+            assert_eq!(rays.culled_count(), 1, "the panel is culled from the rays");
+            // The quadrature of a uniform panel (no rays needed: its
+            // emission is its strength).
+            let point = (Vec3::new(0.3, 0.2, 1998.5), Vec3::Z);
+            let grid = 256;
+            let mut reference = 0.0;
+            for j in 0..grid {
+                for i in 0..grid {
+                    let a = ((i as f32 + 0.5) / grid as f32 - 0.5) * side;
+                    let b = ((j as f32 + 0.5) / grid as f32 - 0.5) * side;
+                    let y = centre + u_axis * a + normal.cross(u_axis) * b;
+                    let gap = y - point.0;
+                    let l = gap.normalize();
+                    reference += f64::from(strength)
+                        * f64::from(point.1.dot(l).max(0.0))
+                        * f64::from(normal.dot(-l).max(0.0))
+                        / f64::from(gap.length_squared())
+                        * f64::from(side * side)
+                        / f64::from(grid * grid);
+                }
+            }
+            let n = 4096;
+            let check = |samples: &[LightSample], what: &str| -> u32 {
+                let (e, se) = estimate(samples, point.1);
+                eprintln!("{what}: {e:.5} (se {se:.5}) against {reference:.5}");
+                assert!(
+                    (e - reference).abs() <= 5.0 * se + 2e-3 * reference,
+                    "{what}: {e} against {reference} (se {se})"
+                );
+                let light = samples.iter().find(|s| s.found()).expect("a sample").light;
+                assert!(samples
+                    .iter()
+                    .filter(|s| s.found())
+                    .all(|s| s.light == light));
+                light
+            };
+            let culled = sample_at(
+                &device,
+                &queue,
+                &mut scene,
+                &mut rays,
+                &mut renderer,
+                &frames,
+                &rows,
+                &[point],
+                n,
+            );
+            let light = check(&culled[0], "culled");
+            // The rows laid out again: an object before... another one in.
+            spawn_box(
+                &mut scene.world,
+                Vec3::new(3.0, -1.0, 0.0),
+                Vec3::splat(0.5),
+                [0.5; 3],
+            );
+            frames.run(4, &queue, &mut scene, &mut rays, &mut renderer);
+            let again = sample_at(
+                &device,
+                &queue,
+                &mut scene,
+                &mut rays,
+                &mut renderer,
+                &frames,
+                &rows,
+                &[point],
+                n,
+            );
+            assert_eq!(check(&again[0], "laid out again"), light, "the same light");
+            // Traced again (no eye: no culling), and its densities.
+            rays.set_view(None, settings);
+            frames.run(4, &queue, &mut scene, &mut rays, &mut renderer);
+            assert_eq!(rays.culled_count(), 0);
+            let traced = sample_at(
+                &device,
+                &queue,
+                &mut scene,
+                &mut rays,
+                &mut renderer,
+                &frames,
+                &rows,
+                &[point],
+                n,
+            );
+            assert_eq!(check(&traced[0], "traced"), light, "the same light");
+            {
+                let mut rows = rows.lock().unwrap();
+                rows.queries.clear();
+                rows.rays = traced[0]
+                    .iter()
+                    .map(|s| {
+                        SceneRay::new(
+                            point.0.to_array(),
+                            10.0,
+                            stream::unpack_unit(s.dir),
+                            SceneRay::cone(0.0, 0.0, MASK_ALL),
+                        )
+                    })
+                    .collect();
+                rows.asked = (0..n)
+                    .map(|i| LightPdfQuery {
+                        position: point.0.to_array(),
+                        width: 0.0,
+                        normal: stream::pack_unit(point.1.to_array()),
+                        space: 0,
+                        row: i,
+                        _pad: 0,
+                    })
+                    .collect();
+            }
+            frames.run(1, &queue, &mut scene, &mut rays, &mut renderer);
+            let probe = renderer.find_pass::<EmitterProbePass>().unwrap();
+            let hits: Vec<SceneHit> = read_from(&device, &queue, &probe.rays.hits);
+            let densities: Vec<f32> = read_from(&device, &queue, &probe.pdfs.densities);
+            // A ray along a sample's packed direction (`pack_unit`, within
+            // `PACKED` radians) from a point whose f32 coordinates near 2 km
+            // are `ULP` apart may meet the triangle beside the drawn one
+            // where the point lies on their shared diagonal: there its
+            // density is that triangle's (by solid angle, not the drawn
+            // one's), so such hits are not compared.
+            const PACKED: f32 = 5e-5;
+            let ulp = 2000.0f32.next_up() - 2000.0;
+            let corners = [-1.0f32, 1.0].map(|a| {
+                [-1.0f32, 1.0].map(|b| {
+                    centre + u_axis * (a * side * 0.5) + normal.cross(u_axis) * (b * side * 0.5)
+                })
+            });
+            let diagonals = [
+                (corners[0][0], corners[1][1]),
+                (corners[0][1], corners[1][0]),
+            ];
+            let mut compared = 0;
+            let mut on_diagonal = 0;
+            for (i, s) in traced[0].iter().enumerate() {
+                if !s.found() || hits[i].t <= 0.0 {
+                    continue;
+                }
+                let dir = Vec3::from_array(stream::unpack_unit(s.dir));
+                let at = point.0 + dir * hits[i].t;
+                let cos = normal.dot(-dir).abs().max(1e-6);
+                let reach = hits[i].t * 2.0 * PACKED / cos + 4.0 * ulp;
+                let near = diagonals.iter().any(|(a, b)| {
+                    let line = (*b - *a).normalize();
+                    let off = at - *a;
+                    (off - line * off.dot(line)).length() < reach
+                });
+                if near {
+                    on_diagonal += 1;
+                    continue;
+                }
+                assert!(
+                    (densities[i] - s.pdf).abs() <= 2e-3 * s.pdf,
+                    "sample {i}: density {} against the sample's {}",
+                    densities[i],
+                    s.pdf
+                );
+                compared += 1;
+            }
+            eprintln!("densities: {compared} compared, {on_diagonal} on the shared diagonal");
+            assert!(compared > n / 2, "{compared} compared");
+            let error = pollster::block_on(errors.pop());
+            assert!(error.is_none(), "{error:?}");
+        }
     }
 }

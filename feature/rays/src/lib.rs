@@ -51,6 +51,7 @@
 //! frame.
 
 pub mod canopy_sky;
+pub mod emitters;
 pub mod feature;
 pub mod ground;
 mod settings;
@@ -110,13 +111,16 @@ pub fn mesh_rays_supported(device: &wgpu::Device) -> bool {
     helio_mesh_api::ray_queries_supported(device)
 }
 
+/// The meshes' tracer's name (`stream::id_of`).
+pub const TRACER: &str = "meshes";
+
 /// The meshes' tracer, as [`MeshRays`] registers it. A host without
 /// features offers it to the graph being built
 /// (`helio_frame_api::rays::stream::offer(env, tracer())`).
 pub fn tracer() -> Tracer {
     Tracer {
-        name: "meshes",
-        supported: Arc::new(|env| mesh_rays_supported(env.device)),
+        name: TRACER,
+        supported: Arc::new(|env| helio_feature_api::ray_queries_supported(env)),
         trace: Arc::new(|build, stream, id| {
             // One set of pipelines for every stream of the graph.
             let (device, queue) = (build.env.device.clone(), build.env.queue.clone());
@@ -222,9 +226,11 @@ pub fn shader_source(binding: MaterialBindingConfig) -> String {
 }
 
 /// What the shader resolves (`//!use` markers).
-pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 4] = [
+pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 6] = [
     helio_frame_api::rays::stream::SNIPPET,
+    helio_frame_api::sampling::HASH_SNIPPET,
     helio_mesh_api::RAY_ROWS_SNIPPET,
+    helio_mesh_api::MESH_VERTEX_DECODE_SNIPPET,
     helio_mesh_api::RAY_SURFACE_SNIPPET,
     helio_mesh_api::RAY_CUT_OUT_SNIPPET,
 ];
