@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 
 use helio_core::graph::{ResourceBuilder, ResourceSize};
 use helio_core::{PassContext, PrepareContext, RenderPass, ResourceKey, Result as HelioResult};
-use helio_frame_api::selection::{MASK_DEPTH, OBJECT_SELECTED};
+use helio_frame_api::selection::{MASK_DEPTH, MASK_OWNER, OBJECT_REMOTE_SELECTED, OBJECT_SELECTED};
 use helio_mesh_api::{
     multi_draw_indexed_indirect, CulledBatchFrameData, DrawSlots, GpuDrawCount,
     ObjectBatchFrameData, DRAW_SLOT_LAYOUT, STATIC_OBJECT_OWNERS,
@@ -42,6 +42,9 @@ pub struct SelectionDraws {
     count: Option<wgpu::Buffer>,
     /// Rows `draws` holds.
     capacity: u32,
+    /// The mask value of each selected slot (`selection_select.wgsl`).
+    slot_value: Option<wgpu::Buffer>,
+    slot_capacity: u32,
     /// Whether this frame's selection ran (the editor, with selection rows and
     /// mesh owners present).
     active: bool,
@@ -73,6 +76,24 @@ impl SelectionDraws {
             mapped_at_creation: false,
         }));
         self.capacity = capacity;
+    }
+}
+
+impl SelectionDraws {
+    /// Room for a value per slot of the frame's compacted instances.
+    fn ensure_slots(&mut self, device: &wgpu::Device, slots: u32) {
+        let slots = slots.max(1);
+        if self.slot_value.is_some() && slots <= self.slot_capacity {
+            return;
+        }
+        let slots = slots.next_power_of_two();
+        self.slot_value = Some(device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Mesh Selection Slot Values"),
+            size: 4 * u64::from(slots),
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        }));
+        self.slot_capacity = slots;
     }
 }
 
@@ -153,7 +174,11 @@ impl RenderPass for SelectionSelectPass {
     }
 
     fn scene_buffers(&self) -> &'static [&'static str] {
-        const KEYS: &[&str] = &[STATIC_OBJECT_OWNERS.name(), OBJECT_SELECTED.name()];
+        const KEYS: &[&str] = &[
+            STATIC_OBJECT_OWNERS.name(),
+            OBJECT_SELECTED.name(),
+            OBJECT_REMOTE_SELECTED.name(),
+        ];
         KEYS
     }
 
@@ -207,6 +232,15 @@ impl RenderPass for SelectionSelectPass {
         let (Some(draws), Some(count)) = (shared.draws.clone(), shared.count.clone()) else {
             return Ok(());
         };
+        // Without remote rows (a host that publishes none) nothing is selected remotely.
+        let remote = ctx
+            .scene_buffers
+            .get(OBJECT_REMOTE_SELECTED.key())
+            .map_or_else(|| self.no_count.clone(), |handle| handle.buffer.clone());
+        shared.ensure_slots(ctx.device, (culled.compacted_indices.size() / 4) as u32);
+        let Some(slot_value) = shared.slot_value.clone() else {
+            return Ok(());
+        };
         let (max_draws, gpu_count) = batch.all_draws();
         let gpu_count = gpu_count.filter(|count| count.offset % 4 == 0);
         ctx.write_buffer(
@@ -229,6 +263,8 @@ impl RenderPass for SelectionSelectPass {
             selected.buffer.clone(),
             draws.clone(),
             count.clone(),
+            remote,
+            slot_value,
         ];
         if self
             .bind
@@ -313,7 +349,16 @@ impl SelectionMaskPass {
                         Some(DRAW_SLOT_LAYOUT),
                     ],
                 },
-                fragment: None,
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_main"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::R32Uint,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
                 primitive: wgpu::PrimitiveState {
                     topology: wgpu::PrimitiveTopology::TriangleList,
                     // The silhouette, whatever the winding (a mirrored or
@@ -372,6 +417,7 @@ impl RenderPass for SelectionMaskPass {
         builder.read("culled_batch");
         builder.read(SELECTION_DRAWS);
         builder.write_depth(MASK_DEPTH, ResourceSize::MatchSurface);
+        builder.write_color(MASK_OWNER, helio_core::graph::ResourceFormat::R32Uint, ResourceSize::MatchSurface);
     }
 
     fn set_editor_mode(&mut self, enabled: bool) {
@@ -383,16 +429,28 @@ impl RenderPass for SelectionMaskPass {
         _target: &'a wgpu::TextureView,
         _depth: &'a wgpu::TextureView,
         resources: &'a helio_core::ResourceRegistry<'a>,
-        _storage: &'a mut helio_core::RenderFrameStorage,
+        storage: &'a mut helio_core::RenderFrameStorage,
     ) -> Option<wgpu::RenderPassDescriptor<'a>> {
         if !self.editor {
             return None;
         }
         let mask =
             resources.read_texture_view(ResourceKey::new(MASK_DEPTH), "MeshSelectionMask")?;
+        let owner =
+            resources.read_texture_view(ResourceKey::new(MASK_OWNER), "MeshSelectionMask")?;
+        let color_attachments: &'a [Option<wgpu::RenderPassColorAttachment<'a>>] = storage
+            .retain_boxed_slice(Box::new([Some(wgpu::RenderPassColorAttachment {
+                view: owner,
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })]));
         Some(wgpu::RenderPassDescriptor {
             label: Some("Mesh Selection Mask"),
-            color_attachments: &[],
+            color_attachments,
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: mask,
                 depth_ops: Some(wgpu::Operations {
@@ -411,10 +469,17 @@ impl RenderPass for SelectionMaskPass {
         if !self.editor {
             return Ok(());
         }
-        let (draws, count, capacity) = {
+        let (draws, count, capacity, slot_value) = {
             let shared = lock(&self.shared);
-            match (shared.active, shared.draws.clone(), shared.count.clone()) {
-                (true, Some(draws), Some(count)) => (draws, count, shared.capacity),
+            match (
+                shared.active,
+                shared.draws.clone(),
+                shared.count.clone(),
+                shared.slot_value.clone(),
+            ) {
+                (true, Some(draws), Some(count), Some(values)) => {
+                    (draws, count, shared.capacity, values)
+                }
                 _ => return Ok(()),
             }
         };
@@ -457,6 +522,7 @@ impl RenderPass for SelectionMaskPass {
             spaces.clone(),
             skin.clone(),
             palette.clone(),
+            slot_value,
         ];
         if self
             .bind

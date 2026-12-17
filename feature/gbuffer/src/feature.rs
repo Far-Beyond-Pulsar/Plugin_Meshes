@@ -220,6 +220,7 @@ impl Feature for SelectionDrawers {
     fn register(&self, registrar: &mut FeatureRegistrar<'_>) {
         registrar.consumes(helio_mesh_api::STATIC_OBJECT_OWNERS);
         registrar.consumes(helio_frame_api::selection::OBJECT_SELECTED);
+        registrar.consumes(helio_frame_api::selection::OBJECT_REMOTE_SELECTED);
         registrar.consumes(helio_mesh_api::MESH_INDICES);
         registrar.consumes(helio_mesh_api::MESH_VERTICES);
         registrar.consumes(helio_mesh_api::SKIN_CACHE_ROWS);

@@ -26,24 +26,39 @@ struct Params {
 @group(0) @binding(6) var<storage, read> object_selected: array<u32>;
 @group(0) @binding(7) var<storage, read_write> selected_draws: array<DrawIndexedIndirect>;
 @group(0) @binding(8) var<storage, read_write> selected_count: array<atomic<u32>>;
+// `helio_frame_api::selection::OBJECT_REMOTE_SELECTED`: another participant's color.
+@group(0) @binding(9) var<storage, read> object_remote_selected: array<u32>;
+// The mask value of each selected slot (1 local, else the remote color), for
+// the drawer's vertex stage: written for the slots drawn, read only for them.
+@group(0) @binding(10) var<storage, read_write> slot_value: array<u32>;
 
-/// Whether the object behind instance slot `slot` (an index into
-/// `compacted_indices`) is selected.
-fn slot_selected(slot: u32) -> bool {
+/// The mask value of the object behind instance slot `slot` (an index into
+/// `compacted_indices`): 0 when it is not selected, 1 for the local
+/// selection (which wins), else the remote participant's color.
+fn slot_selected(slot: u32) -> u32 {
     if slot >= arrayLength(&compacted_indices) {
-        return false;
+        return 0u;
     }
     let instance = compacted_indices[slot];
     if instance >= arrayLength(&instances) {
-        return false;
+        return 0u;
     }
     let row = instances[instance].object_row;
     if row >= arrayLength(&object_owners) {
-        return false;
+        return 0u;
     }
     let owner = object_owners[row];
-    return owner != 0u && owner - 1u < arrayLength(&object_selected)
-        && object_selected[owner - 1u] != 0u;
+    if owner == 0u {
+        return 0u;
+    }
+    let index = owner - 1u;
+    if index < arrayLength(&object_selected) && object_selected[index] != 0u {
+        return 1u;
+    }
+    if index < arrayLength(&object_remote_selected) {
+        return object_remote_selected[index];
+    }
+    return 0u;
 }
 
 @compute @workgroup_size(64)
@@ -59,8 +74,12 @@ fn cs_select(@builtin(global_invocation_id) gid: vec3<u32>) {
     let draw = draws[d];
     for (var i = 0u; i < draw.instance_count; i = i + 1u) {
         let slot = draw.first_instance + i;
-        if !slot_selected(slot) {
+        let value = slot_selected(slot);
+        if value == 0u {
             continue;
+        }
+        if slot < arrayLength(&slot_value) {
+            slot_value[slot] = value;
         }
         let k = atomicAdd(&selected_count[0], 1u);
         if k < params.out_capacity {

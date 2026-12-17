@@ -449,7 +449,7 @@ status = "out-of-scope"
 [[pass]]
 crate = "helio-pass-gbuffer"
 in_default_graph = false
-reads = ["builtin_mesh_index", "builtin_mesh_vertex", "materials", "object_selected", "scene_lights", "skin_cache", "skin_cache_rows", "static_object_owners"]
+reads = ["builtin_mesh_index", "builtin_mesh_vertex", "materials", "object_remote_selected", "object_selected", "scene_lights", "skin_cache", "skin_cache_rows", "static_object_owners"]
 owner = "helio-presets (mapping); helio-pass-gbuffer (algorithm)"
 disposition = "keep: draws the joined mesh rows and the authored mesh pools (Phase 2); skinned instances are drawn from the skin cache. Its selection drawers draw the selected instances into the editor's selection mask, reading object_selected and static_object_owners"
 target_contract = "Phase 6; 03-gpu-reflection-and-rendering.md"
