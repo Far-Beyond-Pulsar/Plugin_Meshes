@@ -155,7 +155,13 @@ impl Stage {
         let entity = db.world.spawn();
         let name = name(&mesh);
         db.world.insert(entity, mesh);
-        let textures = MaterialTextureTable::new(&device, &queue, None, None);
+        // Materials are read through the sampler the renderers draw them with:
+        // without it the table clamps UVs to the edge and point-samples.
+        let config = engine_backend::subsystems::render::helio_renderer::render_features::configure(
+            helio::RendererConfig::new(1, 1, wgpu::TextureFormat::Rgba8Unorm),
+        );
+        let sampler = config.features.get::<helio_mats::MaterialSampler>();
+        let textures = MaterialTextureTable::new(&device, &queue, sampler, None);
         Ok(Self {
             name,
             device,
