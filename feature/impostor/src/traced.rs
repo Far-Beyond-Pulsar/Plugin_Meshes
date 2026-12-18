@@ -1,5 +1,5 @@
 //! The sun's shadows of impostor casters traced per pixel instead of cast
-//! into the sun's faces (setting `impostors.traced_shadows`, off by default).
+//! into the sun's faces (setting `impostors.traced_shadows`, on by default).
 //!
 //! [`TraceGridPass`] lists, on the GPU, the static instances
 //! `mesh_traced_caster` names in a grid across the sun, rebuilt only when the
@@ -7,9 +7,11 @@
 //! cull leaves the same instances out of the sun's faces
 //! ([`helio_mesh_api::ShadowProxyDrawer::traced_sun`]). [`TracePass`] sends a
 //! ray from every surface of the G-buffer towards the sun and writes the
-//! occluders' [`DIRECTIONAL_VISIBILITY`], which the lighting multiplies into
-//! the shadow maps' term (terrain, grass and everything else still cast into
-//! them). [`TraceDebugPass`] draws the debug views.
+//! occluders' [`DIRECTIONAL_VISIBILITY`] (one layer, the sun's, named in
+//! [`DIRECTIONAL_VISIBILITY_LIGHTS`] unless an earlier occluder names it),
+//! which the lighting multiplies into the shadow maps' term (terrain, grass
+//! and everything else still cast into them). [`TraceDebugPass`] draws the
+//! debug views.
 //!
 //! With the setting off the graph has none of these passes, and no shader,
 //! layout or pipeline of the tracer exists; changing the setting rebuilds the
@@ -31,7 +33,9 @@ use helio_core::{
     Result as HelioResult,
 };
 use helio_frame_api::history;
-use helio_frame_api::lighting::DIRECTIONAL_VISIBILITY;
+use helio_frame_api::lighting::{
+    DIRECTIONAL_VISIBILITY, DIRECTIONAL_VISIBILITY_LIGHTS, DIRECTIONAL_VISIBILITY_LIGHTS_BYTES,
+};
 use helio_mesh_api::TRACED_SLOTS;
 
 use crate::pass::{lock, SharedDraws};
@@ -231,8 +235,10 @@ enum Bind {
     Write,
     Depth,
     Float,
+    FloatArray,
     Uint,
     Storage(wgpu::TextureFormat),
+    StorageArray(wgpu::TextureFormat),
     Depths,
     Sampler,
 }
@@ -249,7 +255,10 @@ fn layout(device: &wgpu::Device, label: &str, binds: &[Bind]) -> wgpu::BindGroup
             };
             let texture = |sample_type| wgpu::BindingType::Texture {
                 sample_type,
-                view_dimension: wgpu::TextureViewDimension::D2,
+                view_dimension: match bind {
+                    Bind::FloatArray => wgpu::TextureViewDimension::D2Array,
+                    _ => wgpu::TextureViewDimension::D2,
+                },
                 multisampled: false,
             };
             let float = wgpu::TextureSampleType::Float { filterable: true };
@@ -261,12 +270,17 @@ fn layout(device: &wgpu::Device, label: &str, binds: &[Bind]) -> wgpu::BindGroup
                     Bind::Read => buffer(wgpu::BufferBindingType::Storage { read_only: true }),
                     Bind::Write => buffer(wgpu::BufferBindingType::Storage { read_only: false }),
                     Bind::Depth => texture(wgpu::TextureSampleType::Depth),
-                    Bind::Float | Bind::Depths => texture(float),
+                    Bind::Float | Bind::FloatArray | Bind::Depths => texture(float),
                     Bind::Uint => texture(wgpu::TextureSampleType::Uint),
                     Bind::Storage(format) => wgpu::BindingType::StorageTexture {
                         access: wgpu::StorageTextureAccess::WriteOnly,
                         format,
                         view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    Bind::StorageArray(format) => wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format,
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
                     },
                     Bind::Sampler => {
                         wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)
@@ -874,6 +888,7 @@ struct ResolveParams {
 struct Images {
     size: [u32; 2],
     history: [wgpu::TextureView; 2],
+    /// [`DIRECTIONAL_VISIBILITY`]'s contract: a `D2Array` view, one layer.
     visibility: wgpu::TextureView,
     debug: wgpu::TextureView,
     debugging: bool,
@@ -887,6 +902,16 @@ fn image(
     label: &str,
     size: [u32; 2],
     format: wgpu::TextureFormat,
+) -> wgpu::TextureView {
+    image_as(device, label, size, format, wgpu::TextureViewDimension::D2)
+}
+
+fn image_as(
+    device: &wgpu::Device,
+    label: &str,
+    size: [u32; 2],
+    format: wgpu::TextureFormat,
+    dimension: wgpu::TextureViewDimension,
 ) -> wgpu::TextureView {
     device
         .create_texture(&wgpu::TextureDescriptor {
@@ -903,7 +928,10 @@ fn image(
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
             view_formats: &[],
         })
-        .create_view(&Default::default())
+        .create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(dimension),
+            ..Default::default()
+        })
 }
 
 impl Images {
@@ -913,7 +941,13 @@ impl Images {
         Self {
             size,
             history: [0, 1].map(|_| image(device, "Impostor Trace History", size, HISTORY_FORMAT)),
-            visibility: image(device, "Impostor Trace Visibility", size, VISIBILITY_FORMAT),
+            visibility: image_as(
+                device,
+                "Impostor Trace Visibility",
+                size,
+                VISIBILITY_FORMAT,
+                wgpu::TextureViewDimension::D2Array,
+            ),
             debug: image(device, "Impostor Trace Debug", debug_size, DEBUG_FORMAT),
             debugging,
             frames: 0,
@@ -943,7 +977,10 @@ struct TraceKit {
 
 impl TraceKit {
     fn new(device: &wgpu::Device) -> Self {
-        use Bind::{Depth, Depths, Float, Read, Sampler, Storage, Uint, Uniform, Write};
+        use Bind::{
+            Depth, Depths, Float, FloatArray, Read, Sampler, Storage, StorageArray, Uint, Uniform,
+            Write,
+        };
         let core_layout = layout(
             device,
             "Impostor Trace Core",
@@ -974,8 +1011,9 @@ impl TraceKit {
                 Depth,
                 Float,
                 Uint,
-                Float,
-                Storage(VISIBILITY_FORMAT),
+                FloatArray,
+                StorageArray(VISIBILITY_FORMAT),
+                Write,
             ],
         );
         let snippets = traced_snippets();
@@ -1022,7 +1060,13 @@ impl TraceKit {
                 ..Default::default()
             }),
             no_atlas: stand_in("Impostor Trace No Atlas", wgpu::TextureFormat::Rgba8Unorm),
-            no_prior: stand_in("Impostor Trace No Prior", VISIBILITY_FORMAT),
+            no_prior: image_as(
+                device,
+                "Impostor Trace No Prior",
+                [1, 1],
+                VISIBILITY_FORMAT,
+                wgpu::TextureViewDimension::D2Array,
+            ),
             screen_params: buffer(
                 device,
                 "Impostor Trace Params",
@@ -1055,8 +1099,13 @@ pub struct TracePass {
     kit: Lazy<TraceKit>,
     core: Option<(u64, [wgpu::Buffer; 6], wgpu::BindGroup)>,
     images: Option<Images>,
+    /// [`DIRECTIONAL_VISIBILITY_LIGHTS`] naming the sun, for this pass's
+    /// layer.
+    sun_list: Option<wgpu::Buffer>,
     mode: u32,
     published: bool,
+    /// No earlier occluder published: the light list is this pass's too.
+    lists_sun: bool,
 }
 
 impl TracePass {
@@ -1076,8 +1125,10 @@ impl TracePass {
             kit: Lazy::new(),
             core: None,
             images: None,
+            sun_list: None,
             mode: 0,
             published: false,
+            lists_sun: false,
         }
     }
 }
@@ -1092,7 +1143,7 @@ impl RenderPass for TracePass {
     }
 
     fn writes(&self) -> &'static [&'static str] {
-        &[DIRECTIONAL_VISIBILITY]
+        &[DIRECTIONAL_VISIBILITY, DIRECTIONAL_VISIBILITY_LIGHTS]
     }
 
     fn render_pass_descriptor<'a>(
@@ -1117,6 +1168,9 @@ impl RenderPass for TracePass {
         // view alone changes no lighting.
         if let Some(images) = self.images.as_ref().filter(|_| self.published) {
             frame.write_texture_binding(DIRECTIONAL_VISIBILITY, &images.visibility, self.name());
+            if let Some(list) = self.sun_list.as_ref().filter(|_| self.lists_sun) {
+                frame.write_buffer_binding(DIRECTIONAL_VISIBILITY_LIGHTS, list, self.name());
+            }
         }
     }
 
@@ -1256,6 +1310,16 @@ impl RenderPass for TracePass {
             settled: SETTLED_FRAMES,
         };
         ctx.write_buffer(&kit.resolve_params, 0, bytemuck::bytes_of(&params));
+        self.lists_sun = prior.is_none();
+        let sun_list = self.sun_list.get_or_insert_with(|| {
+            buffer(
+                ctx.device,
+                "Impostor Trace Sun List",
+                DIRECTIONAL_VISIBILITY_LIGHTS_BYTES,
+                // The deferred composite binds the list as a uniform.
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::UNIFORM,
+            )
+        });
         use wgpu::BindingResource::TextureView;
         let normal = gbuffer.views[1];
         let screen = group(
@@ -1285,6 +1349,7 @@ impl RenderPass for TracePass {
                 TextureView(current),
                 TextureView(prior.unwrap_or(&kit.no_prior)),
                 TextureView(&images.visibility),
+                sun_list.as_entire_binding(),
             ],
         );
         let Some((_, _, core)) = self.core.as_ref() else {

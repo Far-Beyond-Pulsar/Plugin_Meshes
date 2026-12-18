@@ -320,7 +320,8 @@ pub fn cull_source() -> &'static str {
 /// Needs `SHADER_EARLY_DEPTH_TEST` on the device.
 pub fn conservative_draw_source() -> String {
     debug_assert_eq!(helio_core::depth::NEARER_EQUAL, wgpu::CompareFunction::GreaterEqual);
-    draw_source().replacen(
+    // A checkout may have CRLF line endings, which the pattern below would miss.
+    draw_source().replace("\r\n", "\n").replacen(
         "@fragment\nfn fs_main(",
         "@fragment @early_depth_test(less_equal)\nfn fs_main(",
         1,

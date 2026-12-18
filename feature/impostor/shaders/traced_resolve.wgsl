@@ -6,7 +6,9 @@
 // (`directional_visibility`: x the visibility, yzw the direction towards the
 // sun it holds for): a pixel with little history takes its neighbours' on the
 // same surface, and what an occluder before this one published for the same
-// sun multiplies in.
+// sun multiplies in. The term is one layer, the sun's, with the sun's light
+// listed beside it (`directional_visibility_lights`: count, three pad words,
+// then one light id a layer).
 
 struct ResolveParams {
     size: vec2<u32>,
@@ -22,8 +24,9 @@ struct ResolveParams {
 @group(0) @binding(3) var scene_depth: texture_depth_2d;
 @group(0) @binding(4) var scene_normal: texture_2d<f32>;
 @group(0) @binding(5) var history: texture_2d<u32>;
-@group(0) @binding(6) var prior: texture_2d<f32>;
-@group(0) @binding(7) var visibility: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(6) var prior: texture_2d_array<f32>;
+@group(0) @binding(7) var visibility: texture_storage_2d_array<rgba16float, write>;
+@group(0) @binding(8) var<storage, read_write> sun_list: array<u32>;
 
 fn surface_point(pixel: vec2<i32>, depth: f32) -> vec3<f32> {
     let uv = (vec2<f32>(pixel) + 0.5) / vec2<f32>(params.size);
@@ -35,14 +38,20 @@ fn surface_point(pixel: vec2<i32>, depth: f32) -> vec3<f32> {
 fn resolve(@builtin(global_invocation_id) id: vec3<u32>) {
     if any(id.xy >= params.size) { return; }
     let at = vec2<i32>(id.xy);
+    if all(id.xy == vec2<u32>(0u)) {
+        let row_id = traced_sun.cascades.y;
+        let listed = traced_sun.toward.w >= 0.5 && row_id != 0u;
+        sun_list[0] = select(0u, 1u, listed);
+        sun_list[4] = select(0u, (row_id - 1u) | 0x80000000u, listed);
+    }
     // Nothing traced this frame (no sun, or no caster has an atlas): the term
     // an earlier occluder published goes on unchanged, so the frame's sun
     // shadows are what they would be without this tracer.
     if traced_sun.toward.w < 0.5 {
         if params.prior != 0u {
-            textureStore(visibility, at, textureLoad(prior, at, 0));
+            textureStore(visibility, at, 0, textureLoad(prior, at, 0, 0));
         } else {
-            textureStore(visibility, at, vec4<f32>(1.0, 0.0, 0.0, 0.0));
+            textureStore(visibility, at, 0, vec4<f32>(1.0, 0.0, 0.0, 0.0));
         }
         return;
     }
@@ -72,10 +81,10 @@ fn resolve(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let toward = traced_sun.toward.xyz;
     if params.prior != 0u {
-        let before = textureLoad(prior, at, 0);
+        let before = textureLoad(prior, at, 0, 0);
         if dot(before.yzw, before.yzw) > 0.5 && dot(normalize(before.yzw), toward) > 0.99999 {
             value *= clamp(before.x, 0.0, 1.0);
         }
     }
-    textureStore(visibility, at, vec4<f32>(value, toward));
+    textureStore(visibility, at, 0, vec4<f32>(value, toward));
 }

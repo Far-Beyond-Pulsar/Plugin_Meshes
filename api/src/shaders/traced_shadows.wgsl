@@ -17,6 +17,7 @@ struct MeshTracedSun {
     // Nearer cascades keep every caster, so the ground near the eye gets the
     // sun flecks of the leaves' own gaps, and the tracer leaves the receivers
     // that read them alone (`impostors.traced_shadow_first_cascade`).
+    // y: the sun's light-list row + 1 (0 = none).
     cascades: vec4<u32>,
 }
 

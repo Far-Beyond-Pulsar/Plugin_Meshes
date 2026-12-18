@@ -126,6 +126,31 @@ fn the_bake_trace_shader_compiles_under_fxc() {
     );
 }
 
+/// `DIRECTIONAL_VISIBILITY` is a 2D array (`helio_frame_api::lighting`): the
+/// tracer reads an earlier occluder's and writes its own as one, or the
+/// lighting's and the clouds' bind groups are rejected.
+#[test]
+fn the_traced_resolve_keeps_the_directional_visibility_an_array() {
+    use helio_pass_impostor::traced;
+    let source = helio_core::shader::resolve_with(traced::resolve_source(), &traced::traced_snippets())
+        .into_owned();
+    let module = naga::front::wgsl::parse_str(&source).expect("the resolve shader parses");
+    for wanted in ["prior", "visibility"] {
+        let (_, global) = module
+            .global_variables
+            .iter()
+            .find(|(_, global)| global.name.as_deref() == Some(wanted))
+            .unwrap_or_else(|| panic!("no `{wanted}` binding"));
+        assert!(
+            matches!(
+                module.types[global.ty].inner,
+                naga::TypeInner::Image { arrayed: true, .. }
+            ),
+            "`{wanted}` is not a texture array"
+        );
+    }
+}
+
 #[test]
 fn the_traced_shadow_shaders_are_valid() {
     use helio_pass_impostor::traced;

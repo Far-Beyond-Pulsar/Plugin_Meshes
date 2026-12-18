@@ -93,7 +93,7 @@ fn decide() {
         traced_frame.key = vec4<u32>(0u);
         return;
     }
-    traced_frame.cascades = vec4<u32>(params.cascades.x, 0u, 0u, 0u);
+    traced_frame.cascades = vec4<u32>(params.cascades.x, bitcast<u32>(directional[1].w), 0u, 0u);
     let cell = bitcast<f32>(params.cascades.y);
     let toward = normalize(directional[0].xyz);
     let helper = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(toward.y) < 0.99);
