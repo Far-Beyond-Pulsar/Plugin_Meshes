@@ -526,6 +526,7 @@ fn build_mesh(rig: &ImportedRig, bone_ids: &[String], skeleton: SkeletonId) -> S
         .iter()
         .enumerate()
         .map(|(n, material)| MaterialSlot {
+            id: n as u64 + 1,
             name: material
                 .and_then(|m| rig.material_names.get(m))
                 .map(|name| name.trim())

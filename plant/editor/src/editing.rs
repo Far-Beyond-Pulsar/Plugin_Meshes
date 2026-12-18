@@ -82,6 +82,14 @@ impl CladeEditor {
         self.recompute();
     }
 
+    /// Puts the layer in memory over the freshly read source.
+    pub(crate) fn rebase_edits(&mut self) {
+        self.base = self.doc().and_then(|d| d.source.as_ref().map(|s| s.plant.clone()));
+        self.source_hash = self.doc().and_then(|d| d.source.as_ref().map(|s| s.hash)).unwrap_or(0);
+        self.proto_hashes = self.base.as_ref().map(edit::prototype_hashes).unwrap_or_default();
+        self.recompute();
+    }
+
     /// A placement's key under this plant's prototypes.
     pub(crate) fn key_of(&self, prototype: u32, t: &helio_clade_format::source::Affine) -> Key {
         Key::of(self.proto_hashes.get(prototype as usize).copied().unwrap_or(0), t)
@@ -424,6 +432,12 @@ impl CladeEditor {
 
     /// Fills the position boxes for the selection, when it or the edits changed since.
     pub(crate) fn sync_position_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((_, proto, t)) = self.selected_placement() {
+            let key = self.key_of(proto, &t).0;
+            for (input, axis) in self.pos_inputs.iter().zip(["x", "y", "z"]) {
+                self.share.caret(input, &format!("placements/{key:016x}/{axis}"), window, cx);
+            }
+        }
         let state = (self.selected, self.edit_rev);
         if self.pos_synced == Some(state) {
             return;

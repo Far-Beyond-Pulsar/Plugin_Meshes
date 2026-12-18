@@ -28,12 +28,14 @@ pub struct History {
     edits: Vec<Edit>,
     /// The edits before this index are in force; the rest can be redone.
     cursor: usize,
+    /// Undo stops here: what is below came from others in the session.
+    floor: usize,
 }
 
 impl History {
     pub fn new(edits: Vec<Edit>) -> Self {
         let cursor = edits.len();
-        Self { edits, cursor }
+        Self { edits, cursor, floor: 0 }
     }
 
     /// Makes an edit: anything that could be redone is dropped.
@@ -43,9 +45,19 @@ impl History {
         self.cursor = self.edits.len();
     }
 
+    /// Takes the edits of a session: nothing can be redone, and others' edits are not undone here.
+    pub fn adopt(&mut self, edits: Vec<Edit>) {
+        let theirs = edits.iter().rposition(|e| !self.active().contains(e));
+        self.floor = theirs.map_or(self.floor.min(edits.len()), |i| i + 1);
+        self.cursor = edits.len();
+        self.edits = edits;
+    }
+
     pub fn undo(&mut self) -> bool {
-        let can = self.cursor > 0;
-        self.cursor = self.cursor.saturating_sub(1);
+        let can = self.cursor > self.floor;
+        if can {
+            self.cursor -= 1;
+        }
         can
     }
 
@@ -56,7 +68,7 @@ impl History {
     }
 
     pub fn can_undo(&self) -> bool {
-        self.cursor > 0
+        self.cursor > self.floor
     }
 
     pub fn can_redo(&self) -> bool {

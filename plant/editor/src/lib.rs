@@ -32,6 +32,7 @@ mod preview_level;
 mod dock;
 mod editing;
 mod panels;
+mod sharing;
 mod editor;
 mod mockup;
 mod views;

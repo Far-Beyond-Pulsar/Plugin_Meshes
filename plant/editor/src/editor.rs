@@ -142,7 +142,9 @@ pub struct CladeEditor {
     pub(crate) baseline: Vec<(&'static str, f64)>,
     /// What the last Write to project did, shown beside the button.
     pub(crate) write_note: Option<String>,
-    loading: Option<Task<()>>,
+    pub(crate) loading: Option<Task<()>>,
+    /// Live sharing of the edit layer with others in the session.
+    pub(crate) share: ui::collab::ModelShare,
     pub(crate) subs: Vec<Subscription>,
 }
 
@@ -239,6 +241,7 @@ impl CladeEditor {
             saved_settings: None,
             frame_report: None,
             loading: None,
+            share: ui::collab::share_model(crate::sharing::SHARED_FIELDS, window, cx),
             subs,
         };
         this.reload(cx);
@@ -267,7 +270,12 @@ impl CladeEditor {
                 this.load = Load::Ready(Box::new(doc));
                 this.loading = None;
                 this.species = listing;
-                this.begin_edits(layer);
+                // In a session the layer in memory is the shared one: a reload keeps it.
+                if this.share.document().is_some() && this.base.is_some() {
+                    this.rebase_edits();
+                } else {
+                    this.begin_edits(layer);
+                }
                 this.pos_synced = None;
                 this.refresh_rows();
                 cx.notify();
