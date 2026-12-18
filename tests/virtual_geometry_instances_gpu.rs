@@ -280,12 +280,13 @@ fn ready_placed_enabled_instances_become_active_with_derived_flags() {
     );
     assert_eq!(rows[1].tier_lock(), TierLock::SwRaster);
 
-    // Mirrored and non-uniformly scaled instances are active but never
-    // cone-culled.
+    // Mirrored and non-uniformly scaled instances are active like any other:
+    // cone culling is asked for on every instance, and `vg_cull.wgsl`
+    // (`cone_cull_allowed`) applies it only where the transform permits.
     assert_eq!(rows[2].object_row, 3);
-    assert_eq!(rows[2].flags, defaults & !INST_CONE_CULL);
+    assert_eq!(rows[2].flags, defaults);
     assert_eq!(rows[3].object_row, 6);
-    assert_eq!(rows[3].flags, defaults & !INST_CONE_CULL);
+    assert_eq!(rows[3].flags, defaults);
 
     // The authored LOD must skip exactly the objects of active instances
     // (objects 10, 11, 13, 16); never those of inactive ones.

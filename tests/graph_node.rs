@@ -6,6 +6,9 @@
 
 // The plugin as a game links it: its root, with every registration.
 use meshes_plugin as _;
+// The shadow caster phase is opened by the lights' shadow atlas: without the
+// lights the meshes' shadow nodes have no place in a graph.
+use lights_plugin as _;
 
 use std::sync::{Arc, Mutex};
 

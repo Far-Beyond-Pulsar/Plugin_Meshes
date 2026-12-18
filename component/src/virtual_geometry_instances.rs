@@ -41,10 +41,10 @@
 //! mesh's own `virtual_geometry` property, seeded from its mesh asset), and its
 //! mesh's asset is ready. Active rows carry `INST_ENABLED | INST_LOD_SUPPRESS`,
 //! the tuning bits of the owner's `VirtualGeometryComponent` if it has one
-//! (shadow caster, force root only, tier lock), `INST_CONE_CULL`
-//! when the instance transform is a rotation, translation and a single
-//! non-zero uniform positive scale (cone culling is invalid under non-uniform
-//! scale or mirroring), the override's `lod_error_scale` (1 when absent) and
+//! (shadow caster, force root only, tier lock), `INST_CONE_CULL` (asked for
+//! on every instance; the cull pass applies it only under a transform that
+//! preserves angles and orientation, `vg_cull.wgsl`, `cone_cull_allowed`),
+//! the override's `lod_error_scale` (1 when absent) and
 //! `object_row`: the row in the scene join's `static_objects` of the
 //! instance's **first section**; its `section_handles[i].count` sections
 //! occupy `object_row .. object_row + count`.

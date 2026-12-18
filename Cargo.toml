@@ -63,6 +63,9 @@ ui = { workspace = true, optional = true }
 pulsar_scene_model = { workspace = true, optional = true }
 
 [dev-dependencies]
+# The render graph node test: the lights plugin opens the shadow caster phase
+# the meshes' shadow nodes are placed in.
+lights_plugin = { workspace = true }
 # The plugin's integration tests (`tests/`): the plugin as a game links it.
 pollster = "=0.4.0"
 editor_task_queue = { workspace = true }
