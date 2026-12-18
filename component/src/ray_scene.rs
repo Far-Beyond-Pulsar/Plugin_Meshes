@@ -319,7 +319,7 @@ impl Cursors {
             materials: world.open_change_cursor::<MaterialInstanceComponent>(),
             visibility: world.open_change_cursor::<Visibility>(),
             parents: world.open_change_cursor::<Parent>(),
-            transforms: world.open_change_cursor::<Transform>(),
+            transforms: world.open_change_cursor_coalesced::<Transform>(),
             spaces: world.open_change_cursor::<SpaceSlot>(),
         }
     }

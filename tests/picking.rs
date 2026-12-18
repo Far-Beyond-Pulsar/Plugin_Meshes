@@ -9,12 +9,12 @@ use engine_backend::subsystems::render::helio_renderer::SceneInteraction;
 use glam::{DVec3, Vec3};
 use meshes_component::components::{MeshGeometryKey, StaticMeshComponent};
 use pulsar_scene_model::world_ext::SceneWorldExt;
-use pulsar_scene_model::{SpawnObject, Transform};
+use pulsar_scene_model::{SpawnObject, Transform, TransformValue};
 use pulsar_scenedb::{Entity, World};
 
 fn spawn_cube(world: &mut World, id: &str, z: f64) {
     world
-        .spawn_object(SpawnObject::new(id).with_id(id).with_transform(Transform {
+        .spawn_object(SpawnObject::new(id).with_id(id).with_transform(TransformValue {
             position: [0.0, 0.0, z],
             ..Default::default()
         }))
@@ -28,8 +28,8 @@ fn scene_pick_does_not_select_empty_aabb_space_inside_mesh_bounds() {
     let entity = world.entity_for("triangle").unwrap();
     {
         let mut transform = world.get_mut::<Transform>(entity).unwrap();
-        transform.rotation = [0.0, 35.0, 0.0];
-        transform.scale = [-2.0, 0.5, 1.5];
+        transform.get_mut().rotation = [0.0, 35.0, 0.0];
+        transform.get_mut().scale = [-2.0, 0.5, 1.5];
     }
     let vertex = |position| {
         helio_mesh_api::PackedVertex::from_components(

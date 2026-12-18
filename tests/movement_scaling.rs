@@ -168,7 +168,7 @@ impl Bench {
                 .world
                 .spawn_object(SpawnObject::new(format!("o{i}")))
                 .expect("spawn");
-            scene.world.get_mut::<Transform>(object).unwrap().position = [
+            scene.world.get_mut::<Transform>(object).unwrap().get_mut().position = [
                 (i % 100) as f64,
                 (i / 100 % 100) as f64,
                 (i / 10_000) as f64,
@@ -224,6 +224,7 @@ impl Bench {
                 .world
                 .get_mut::<Transform>(object)
                 .unwrap()
+                .get_mut()
                 .position[1] = f64::from(phase + k as f32);
         }
         stages.mutate = start.elapsed();

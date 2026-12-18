@@ -10,7 +10,7 @@ use meshes_plugin as _;
 
 use std::sync::Arc;
 
-use engine_backend::scene::{SceneWorldExt, SpawnObject, Transform};
+use engine_backend::scene::{SceneWorldExt, SpawnObject, Transform, TransformValue};
 use helio_component::components::ObjectMovability;
 use helio_pass_object_batch::scene_join::{
     BufferHandle, BufferKey, ENTITY_GENERATIONS_KEY, SceneBufferProjection, SceneDerivation,
@@ -169,7 +169,7 @@ fn place(scene: &mut SceneDb, name: &str, position: [f64; 3]) -> Entity {
         .world
         .spawn_object(SpawnObject::new(name))
         .expect("spawn object");
-    scene.world.get_mut::<Transform>(object).unwrap().position = position;
+    scene.world.get_mut::<Transform>(object).unwrap().get_mut().position = position;
     object
 }
 
@@ -223,10 +223,10 @@ fn assert_close(got: glam::Mat4, want: glam::Mat4, what: &str) {
 }
 
 fn at_x(x: f64) -> Transform {
-    Transform {
+    Transform::new(TransformValue {
         position: [x, 0.0, 0.0],
-        ..Transform::default()
-    }
+        ..TransformValue::default()
+    })
 }
 
 /// Objects are placed under their parents on the GPU: moving a folder is one
@@ -242,20 +242,20 @@ fn moving_a_folder_moves_the_meshes_inside_it() {
     let (_, outsider) = mesh_on(
         &mut scene,
         None,
-        Transform {
+        Transform::new(TransformValue {
             position: [100.0, 0.0, 0.0],
-            ..Transform::default()
-        },
+            ..TransformValue::default()
+        }),
     );
     let children: Vec<Entity> = (0..3)
         .map(|n| {
             mesh_on(
                 &mut scene,
                 Some(folder),
-                Transform {
+                Transform::new(TransformValue {
                     position: [3.0 + f64::from(n), 0.0, 0.0],
-                    ..Transform::default()
-                },
+                    ..TransformValue::default()
+                }),
             )
             .1
         })
@@ -274,7 +274,7 @@ fn moving_a_folder_moves_the_meshes_inside_it() {
     for frame in 1..=4 {
         let x = f64::from(frame) * 2.5;
         // One write, to the folder alone.
-        scene.world.get_mut::<Transform>(folder).unwrap().position = [x, 0.0, 0.0];
+        scene.world.get_mut::<Transform>(folder).unwrap().get_mut().position = [x, 0.0, 0.0];
         let out = join.run(&mut scene);
         for (n, child) in children.iter().enumerate() {
             assert_eq!(
@@ -303,16 +303,16 @@ fn the_gpu_composes_a_parent_chain_like_the_cpu() {
     let root = place(&mut scene, "root", [0.0; 3]);
     {
         let mut t = scene.world.get_mut::<Transform>(root).unwrap();
-        t.position = [5.0, -2.0, 1.0];
-        t.rotation = [10.0, 35.0, -20.0];
-        t.scale = [2.0, 2.0, 2.0];
+        t.get_mut().position = [5.0, -2.0, 1.0];
+        t.get_mut().rotation = [10.0, 35.0, -20.0];
+        t.get_mut().scale = [2.0, 2.0, 2.0];
     }
     let middle = scene
         .world
         .spawn_object(
             SpawnObject::new("middle")
                 .with_parent(Some(root))
-                .with_transform(Transform {
+                .with_transform(TransformValue {
                     position: [1.0, 2.0, 3.0],
                     rotation: [-15.0, 50.0, 25.0],
                     scale: [0.5, 0.5, 0.5],
@@ -322,11 +322,11 @@ fn the_gpu_composes_a_parent_chain_like_the_cpu() {
     let (leaf, instance) = mesh_on(
         &mut scene,
         Some(middle),
-        Transform {
+        Transform::new(TransformValue {
             position: [-1.0, 0.5, 2.0],
             rotation: [5.0, -70.0, 15.0],
             scale: [1.0, 3.0, 2.0],
-        },
+        }),
     );
 
     engine_backend::scene::ensure_gpu_mirror(&mut scene, Arc::clone(&device), Arc::clone(&queue));
@@ -365,14 +365,14 @@ fn a_mesh_on_a_planet_keeps_its_millimetres() {
     };
     let mut scene = SceneDb::new();
     let folder = place(&mut scene, "folder", [1000.0, 6_371_002.371, -300.0]);
-    scene.world.get_mut::<Transform>(folder).unwrap().rotation = [0.0, 90.0, 0.0];
+    scene.world.get_mut::<Transform>(folder).unwrap().get_mut().rotation = [0.0, 90.0, 0.0];
     let (leaf, instance) = mesh_on(
         &mut scene,
         Some(folder),
-        Transform {
+        Transform::new(TransformValue {
             position: [0.25, 0.5, 0.125],
-            ..Transform::default()
-        },
+            ..TransformValue::default()
+        }),
     );
 
     engine_backend::scene::ensure_gpu_mirror(&mut scene, Arc::clone(&device), Arc::clone(&queue));
@@ -386,7 +386,7 @@ fn a_mesh_on_a_planet_keeps_its_millimetres() {
     let origin = glam::DVec3::new(1024.0, 6_371_328.0, 0.0);
     for frame in 0..4 {
         let step = f64::from(frame) * 0.001;
-        scene.world.get_mut::<Transform>(folder).unwrap().position =
+        scene.world.get_mut::<Transform>(folder).unwrap().get_mut().position =
             [1000.0 + step, 6_371_002.371, -300.0 - step];
         let out = join.run_at(&mut scene, origin);
         let got = glam::Vec3::from_slice(&position_of(&join, &out, instance));
@@ -419,19 +419,19 @@ fn nested_objects_far_from_the_origin_keep_their_offsets() {
     let (_, near) = mesh_on(
         &mut scene,
         Some(folder),
-        Transform {
+        Transform::new(TransformValue {
             position: [0.25, 0.0, 0.0],
-            ..Transform::default()
-        },
+            ..TransformValue::default()
+        }),
     );
     // An object with no parent shares the buffer: it must not be offset twice.
     let (_, root) = mesh_on(
         &mut scene,
         None,
-        Transform {
+        Transform::new(TransformValue {
             position: [FAR + 3.0, 0.0, 0.0],
-            ..Transform::default()
-        },
+            ..TransformValue::default()
+        }),
     );
     engine_backend::scene::ensure_gpu_mirror(&mut scene, Arc::clone(&device), Arc::clone(&queue));
     let mut join = join_for(&device, &queue);
@@ -461,10 +461,10 @@ fn a_flat_scene_is_still_made_origin_relative_by_the_join() {
     let (_, flat) = mesh_on(
         &mut scene,
         None,
-        Transform {
+        Transform::new(TransformValue {
             position: [FAR + 4.0, 0.0, 0.0],
-            ..Transform::default()
-        },
+            ..TransformValue::default()
+        }),
     );
     engine_backend::scene::ensure_gpu_mirror(&mut scene, Arc::clone(&device), Arc::clone(&queue));
     let mut join = join_for(&device, &queue);
@@ -483,10 +483,10 @@ fn hierarchical_scenes_follow_only_what_moved() {
     };
     let mut scene = SceneDb::new();
     let folder = place(&mut scene, "folder", [0.0; 3]);
-    let at = |x: f64| Transform {
+    let at = |x: f64| Transform::new(TransformValue {
         position: [x, 0.0, 0.0],
-        ..Transform::default()
-    };
+        ..TransformValue::default()
+    });
     let (inner_object, inner) = mesh_on(&mut scene, Some(folder), at(1.0));
     let (_, other_inner) = mesh_on(&mut scene, Some(folder), at(2.0));
     let (loose_object, loose) = mesh_on(&mut scene, None, at(50.0));
@@ -512,6 +512,7 @@ fn hierarchical_scenes_follow_only_what_moved() {
             .world
             .get_mut::<Transform>(inner_object)
             .unwrap()
+            .get_mut()
             .position[1] = f64::from(step);
         let out = join.run(&mut scene);
         assert_eq!(
@@ -537,7 +538,7 @@ fn hierarchical_scenes_follow_only_what_moved() {
     );
 
     // The whole folder moves: its contents follow, loose objects do not.
-    scene.world.get_mut::<Transform>(folder).unwrap().position = [10.0, 0.0, 0.0];
+    scene.world.get_mut::<Transform>(folder).unwrap().get_mut().position = [10.0, 0.0, 0.0];
     let out = join.run(&mut scene);
     assert_eq!(position_of(&join, &out, inner), [11.0, 4.0, 0.0]);
     assert_eq!(position_of(&join, &out, other_inner), [12.0, 0.0, 0.0]);
@@ -557,7 +558,7 @@ fn hierarchical_scenes_follow_only_what_moved() {
         "same place after reparenting"
     );
     // Now it moves with the folder.
-    scene.world.get_mut::<Transform>(folder).unwrap().position = [20.0, 0.0, 0.0];
+    scene.world.get_mut::<Transform>(folder).unwrap().get_mut().position = [20.0, 0.0, 0.0];
     let out = join.run(&mut scene);
     assert_eq!(position_of(&join, &out, loose), [60.0, 0.0, 0.0]);
     assert_eq!(position_of(&join, &out, inner), [21.0, 4.0, 0.0]);
@@ -576,27 +577,27 @@ fn frame_members_are_placed_in_their_frame_and_follow_the_table() {
     };
     let mut scene = SceneDb::new();
     let ship = place(&mut scene, "ship", [100.0, 0.0, 0.0]);
-    scene.world.get_mut::<Transform>(ship).unwrap().rotation = [0.0, 30.0, 0.0];
+    scene.world.get_mut::<Transform>(ship).unwrap().get_mut().rotation = [0.0, 30.0, 0.0];
     let room = scene
         .world
         .spawn_object(
             SpawnObject::new("room")
                 .with_parent(Some(ship))
-                .with_transform(Transform {
+                .with_transform(TransformValue {
                     position: [0.0, 2.0, 5.0],
                     rotation: [0.0, 10.0, 0.0],
-                    ..Transform::default()
+                    ..TransformValue::default()
                 }),
         )
         .unwrap();
     let (leaf, leaf_mesh) = mesh_on(
         &mut scene,
         Some(room),
-        Transform {
+        Transform::new(TransformValue {
             position: [3.0, 0.5, -1.0],
             scale: [1.0, 2.0, 1.0],
-            ..Transform::default()
-        },
+            ..TransformValue::default()
+        }),
     );
     let (loose, loose_mesh) = mesh_on(&mut scene, None, at_x(7.0));
     make_frame(&mut scene.world, ship).unwrap();
@@ -634,8 +635,8 @@ fn frame_members_are_placed_in_their_frame_and_follow_the_table() {
     // The ship moves and turns: only the table changes.
     {
         let mut t = scene.world.get_mut::<Transform>(ship).unwrap();
-        t.position = [250.0, 10.0, -40.0];
-        t.rotation = [0.0, 75.0, 0.0];
+        t.get_mut().position = [250.0, 10.0, -40.0];
+        t.get_mut().rotation = [0.0, 75.0, 0.0];
     }
     let out = join.run(&mut scene);
     let (after_row, after_space) = row_model(&join, &out, leaf_mesh);
