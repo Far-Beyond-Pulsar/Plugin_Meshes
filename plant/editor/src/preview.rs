@@ -75,6 +75,8 @@ pub enum PreviewEvent {
 impl EventEmitter<PreviewEvent> for PlantPreview {}
 
 pub struct PlantPreview {
+    /// The plugin that owns the renderer (`RuntimeDescription::origin`).
+    origin: &'static str,
     engine: Arc<Mutex<GpuRenderer>>,
     /// The preview's private scene: an edit that keeps the renderer writes the layer component here.
     scene_db: SharedScene,
@@ -225,7 +227,7 @@ fn build_engine(level: &Path) -> (Arc<Mutex<GpuRenderer>>, SharedScene, Option<S
 }
 
 impl PlantPreview {
-    pub fn new(scene: PreviewScene, cx: &mut Context<Self>) -> Self {
+    pub fn new(scene: PreviewScene, origin: &'static str, cx: &mut Context<Self>) -> Self {
         let (engine, scene_db, status) = match write_scene(&scene) {
             Ok(level) => build_engine(&level),
             Err(e) => {
@@ -236,11 +238,12 @@ impl PlantPreview {
         let status = status.or_else(|| {
             (!engine_fs::virtual_fs::is_file(&scene.project.join(&scene.plant))).then(|| format!("No mesh at {} beside the plant source: the preview has nothing to draw the plant with.", scene.plant))
         });
-        let runtime = start_runtime(&engine);
+        let runtime = start_runtime(&engine, origin);
         let (focus, distance) = fit(scene.radius, scene.height);
         let opening = crate::viewport_input::Rig { eye: focus, yaw: 0.0, pitch: -0.2 }.framed(focus, distance);
         let mailbox = engine.lock().ok().and_then(|e| e.editor_mailbox());
         let this = Self {
+            origin,
             engine,
             scene_db,
             mailbox,
@@ -279,8 +282,8 @@ impl PlantPreview {
     }
 
     /// A preview that only draws, for the Wipe's second half (see `editor::WipeState`).
-    pub fn new_passive(scene: PreviewScene, cx: &mut Context<Self>) -> Self {
-        let mut this = Self::new(scene, cx);
+    pub fn new_passive(scene: PreviewScene, origin: &'static str, cx: &mut Context<Self>) -> Self {
+        let mut this = Self::new(scene, origin, cx);
         this.passive = true;
         this
     }
@@ -398,7 +401,7 @@ impl PlantPreview {
                 let (engine, scene_db, note) = build_engine(&level);
                 self.scene_db = scene_db;
                 // The old runtime ends when its handle drops; the new one draws into the same surface.
-                self.runtime = start_runtime(&engine);
+                self.runtime = start_runtime(&engine, self.origin);
                 self.mailbox = engine.lock().ok().and_then(|e| e.editor_mailbox());
                 self.engine = engine;
                 self.window_presence = None;
@@ -754,9 +757,9 @@ mod tests {
     }
 }
 
-fn start_runtime(engine: &Arc<Mutex<GpuRenderer>>) -> RuntimeHandle {
+fn start_runtime(engine: &Arc<Mutex<GpuRenderer>>, origin: &'static str) -> RuntimeHandle {
     render_runtimes::global().create(
-        RuntimeDescription { label: "Clade preview".into(), origin: pulsar_plugins::origin!(), scene_label: "clade preview scene".into(), priority: 0, mode: UpdateMode::WhenVisible },
+        RuntimeDescription { label: "Clade preview".into(), origin, scene_label: "clade preview scene".into(), priority: 0, mode: UpdateMode::WhenVisible },
         Arc::clone(engine),
     )
 }

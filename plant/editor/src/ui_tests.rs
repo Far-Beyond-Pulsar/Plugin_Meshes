@@ -75,7 +75,7 @@ fn start<'a>(cx: &'a mut TestAppContext, path: PathBuf, project: &std::path::Pat
     let project = project.to_path_buf();
     let kinds = kinds.to_vec();
     let (view, cx) = cx.add_window_view(move |window, cx| {
-        let editor = cx.new(|cx| CladeEditor::new(path, Some(project), window, cx));
+        let editor = cx.new(|cx| CladeEditor::new(path, Some(project), "test", window, cx));
         Panels { editor, kinds }
     });
     let editor = view.read_with(cx, |v, _| v.editor.clone());
@@ -85,7 +85,7 @@ fn start<'a>(cx: &'a mut TestAppContext, path: PathBuf, project: &std::path::Pat
 /// A second editor entity in the same window (a fresh tab over the same plant).
 fn second(cx: &mut VisualTestContext, path: PathBuf, project: &std::path::Path) -> Entity<CladeEditor> {
     let project = project.to_path_buf();
-    cx.update(|window, app| app.new(|cx| CladeEditor::new(path, Some(project), window, cx)))
+    cx.update(|window, app| app.new(|cx| CladeEditor::new(path, Some(project), "test", window, cx)))
 }
 
 /// Draws the window once (every panel body is built) and runs what that queued.

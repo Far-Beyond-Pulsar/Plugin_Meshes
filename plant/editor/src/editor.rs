@@ -56,6 +56,8 @@ pub struct CladeEditor {
     pub(crate) focus: FocusHandle,
     pub(crate) path: PathBuf,
     project: Option<PathBuf>,
+    /// The plugin that owns the preview renderers.
+    pub(crate) origin: &'static str,
     pub(crate) load: Load,
     /// The tree's expanded nodes, its selection and its visible rows (rebuilt when either changes).
     pub(crate) open: HashSet<Node>,
@@ -149,7 +151,7 @@ pub struct CladeEditor {
 }
 
 impl CladeEditor {
-    pub fn new(path: PathBuf, project: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(path: PathBuf, project: Option<PathBuf>, origin: &'static str, window: &mut Window, cx: &mut Context<Self>) -> Self {
         bind_keys(cx);
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter prototypes, pieces, placements, materials"));
         let filter_sub = cx.subscribe_in(&filter, window, |this, input, event: &InputEvent, _window, cx| {
@@ -185,6 +187,7 @@ impl CladeEditor {
             focus: cx.focus_handle(),
             path,
             project,
+            origin,
             load: Load::Reading,
             open: [Node::Prototypes].into_iter().collect(),
             selected: Node::Plant,
@@ -699,7 +702,8 @@ impl CladeEditor {
                 main.update(cx, |p, cx| p.set_clade_path(true, cx));
                 let mut scene = main.read(cx).scene();
                 scene.virtual_geometry = false;
-                let ghost = cx.new(|cx| crate::preview::PlantPreview::new_passive(scene, cx));
+                let origin = self.origin;
+                let ghost = cx.new(|cx| crate::preview::PlantPreview::new_passive(scene, origin, cx));
                 if let Some(parts) = ghost.read(cx).follower_parts() {
                     main.update(cx, |p, _| p.add_follower(parts));
                 }

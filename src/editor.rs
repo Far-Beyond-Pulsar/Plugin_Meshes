@@ -69,7 +69,8 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
     p.add(plugin_manager::PluginEditorProvider {
         origin: p.origin(),
         id: clade_editor::PROVIDER_ID,
-        create: clade_editor::CladeEditorProvider::create,
+        // Its preview renderer is this plugin's: stopped when a project disables it.
+        create: || clade_editor::CladeEditorProvider::create(pulsar_plugins::origin!()),
     });
 
     // The same numbers as MCP tools (`clade_report`, `clade_why`).
@@ -82,7 +83,7 @@ mod tests {
 
     #[test]
     fn the_clade_editor_opens_plant_sources_and_cooked_clades() {
-        let provider = clade_editor::CladeEditorProvider::create();
+        let provider = clade_editor::CladeEditorProvider::create(pulsar_plugins::origin!());
         assert_eq!(provider.provider_id(), clade_editor::PROVIDER_ID);
         let types: Vec<String> = provider.file_types().into_iter().map(|t| t.extension).collect();
         assert_eq!(types, ["plantsrc", "clade"]);

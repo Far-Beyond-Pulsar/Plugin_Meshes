@@ -533,7 +533,8 @@ impl CladeEditor {
                 virtual_geometry: true,
                 revision: 0,
             };
-            let preview = cx.new(|cx| crate::preview::PlantPreview::new(scene, cx));
+            let origin = self.origin;
+            let preview = cx.new(|cx| crate::preview::PlantPreview::new(scene, origin, cx));
             let sub = cx.subscribe(&preview, |this, _, event: &crate::preview::PreviewEvent, cx| this.preview_event(*event, cx));
             self.subs.push(sub);
             self.preview = Some(preview);

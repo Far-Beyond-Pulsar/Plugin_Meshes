@@ -45,7 +45,6 @@ ui_helio_viewport = { workspace = true, optional = true }
 helio-foliage-api = { workspace = true, optional = true }
 wgpu = { workspace = true, optional = true }
 parking_lot = { workspace = true, optional = true }
-pulsar_plugins = { workspace = true, optional = true }
 tracing = { workspace = true }
 
 [features]
@@ -53,7 +52,7 @@ tracing = { workspace = true }
 # through the stored-foliage path (`.agents/CLADE_EDITOR_PLAN.md`, D5). Editor only: this crate is
 # linked behind the meshes plugin's `editor` feature.
 default = ["preview"]
-preview = ["dep:engine_backend", "dep:ui_helio_viewport", "dep:helio-foliage-api", "dep:wgpu", "dep:parking_lot", "dep:pulsar_plugins"]
+preview = ["dep:engine_backend", "dep:ui_helio_viewport", "dep:helio-foliage-api", "dep:wgpu", "dep:parking_lot"]
 
 [dev-dependencies]
 # Headless UI tests (`src/ui_tests.rs`): GPUI's test context.

@@ -19,12 +19,16 @@ pub const PROVIDER_ID: &str = "com.pulsar.clade-editor";
 pub const EDITOR_ID: &str = "clade-editor";
 
 /// Opens plant sources and cooked Clades in the Clade editor.
-pub struct CladeEditorProvider;
+pub struct CladeEditorProvider {
+    /// The plugin's root crate, which registers this provider: the owner of the
+    /// preview's renderer.
+    origin: &'static str,
+}
 
 impl CladeEditorProvider {
     /// The registration's factory.
-    pub fn create() -> Arc<dyn BuiltinEditorProvider> {
-        Arc::new(Self)
+    pub fn create(origin: &'static str) -> Arc<dyn BuiltinEditorProvider> {
+        Arc::new(Self { origin })
     }
 }
 
@@ -69,7 +73,7 @@ impl BuiltinEditorProvider for CladeEditorProvider {
 
     fn create_editor(&self, file_path: PathBuf, editor_context: &EditorContext, window: &mut Window, cx: &mut App) -> Result<Arc<dyn PanelView>, PluginError> {
         let project = editor_context.project_root.clone();
-        let panel = cx.new(|cx| CladeEditor::new(file_path, project, window, cx));
+        let panel = cx.new(|cx| CladeEditor::new(file_path, project, self.origin, window, cx));
         Ok(Arc::new(panel))
     }
 }
@@ -80,12 +84,12 @@ mod tests {
 
     #[test]
     fn offers_the_two_plant_file_types_for_one_editor() {
-        let types = CladeEditorProvider.file_types();
+        let types = CladeEditorProvider { origin: "test" }.file_types();
         assert_eq!(types.iter().map(|t| t.extension.as_str()).collect::<Vec<_>>(), vec!["plantsrc", "clade"]);
         assert!(types.iter().all(|t| !t.is_creatable()), "produced by tools, never created");
-        let editors = CladeEditorProvider.editors();
+        let editors = CladeEditorProvider { origin: "test" }.editors();
         assert_eq!(editors.len(), 1);
         assert_eq!(editors[0].supported_file_types.len(), 2);
-        assert!(CladeEditorProvider.can_handle(&EditorId::new(EDITOR_ID)));
+        assert!(CladeEditorProvider { origin: "test" }.can_handle(&EditorId::new(EDITOR_ID)));
     }
 }
