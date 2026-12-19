@@ -18,6 +18,12 @@
 // Two a view (`FrameBounds`): where its covered texels are (uv min, uv max)
 // and the range of their depths.
 @group(1) @binding(6) var<storage, read> impostor_bounds: array<vec4<f32>>;
+// The occupancy of each view's frame at each level (`impostor_tile_row`); word 0
+// is 0 until it is built, and nothing is skipped until then.
+@group(1) @binding(7) var<storage, read> impostor_tiles: array<u32>;
+// Skip the march of a ray whose span passes only empty tiles
+// (`impostors.skip_empty_tiles`). The image is the same either way.
+override IMPOSTOR_SKIP_EMPTY: bool = true;
 
 // The part of `frame`'s ray within `range` that can meet the view's
 // content: its covered texels, padded by two texels of the level marched
@@ -66,14 +72,66 @@ struct ImpostorHit {
     uv: vec2<f32>,
 };
 
-fn impostor_solid(frame: ImpostorFrame, t: f32) -> bool {
+// The coverage of the point at `t` where it is within the baked shell, else 0:
+// the point is solid where this is over 0.02.
+fn impostor_coverage(frame: ImpostorFrame, t: f32) -> f32 {
     let s = frame.start + frame.step * t;
     if any(s.xy < vec2<f32>(0.0)) || any(s.xy > vec2<f32>(1.0)) {
-        return false;
+        return 0.0;
     }
     let texel = textureSampleLevel(impostor_depth, impostor_sampler, impostor_atlas_uv(frame.level, frame.cell, s.xy), f32(frame.level)).rg;
     let depth = texel.r * 2.0 - 1.0;
-    return texel.g > 0.02 && s.z <= depth && s.z >= depth - IMPOSTOR_SHELL;
+    return select(0.0, texel.g, s.z <= depth && s.z >= depth - IMPOSTOR_SHELL);
+}
+
+// Whether no sample of `t0..t1` can be solid: the frame tiles the span passes
+// over hold no coverage at the frame's level. Exact rejection: where it is true
+// the march would miss. The span is taken row by row, so a slanted ray tests
+// only the tiles near it, and every bound is widened past rounding.
+fn impostor_empty_span(frame: ImpostorFrame, t0: f32, t1: f32) -> bool {
+    if !IMPOSTOR_SKIP_EMPTY || impostor_tiles[0] == 0u {
+        return false;
+    }
+    let side = f32(IMPOSTOR_TILE_SIDE);
+    let pad = 1.0 / 1024.0;
+    let span_a = frame.start.xy + frame.step.xy * t0;
+    let span_b = frame.start.xy + frame.step.xy * t1;
+    let lo = min(span_a, span_b) - pad;
+    let hi = max(span_a, span_b) + pad;
+    if any(hi < vec2<f32>(0.0)) || any(lo > vec2<f32>(1.0)) {
+        return true;
+    }
+    let first = min(u32(saturate(lo.y) * side), IMPOSTOR_TILE_SIDE - 1u);
+    let last = min(u32(saturate(hi.y) * side), IMPOSTOR_TILE_SIDE - 1u);
+    let view = frame.cell.y * impostor.grid + frame.cell.x;
+    for (var row = first; row <= last; row++) {
+        // The part of the span within this row's band.
+        var a = t0;
+        var b = t1;
+        if abs(frame.step.y) > 1e-9 {
+            let u = (f32(row) / side - pad - frame.start.y) / frame.step.y;
+            let v = (f32(row + 1u) / side + pad - frame.start.y) / frame.step.y;
+            a = max(t0, min(u, v));
+            b = min(t1, max(u, v));
+        }
+        if a > b {
+            continue;
+        }
+        let xa = frame.start.x + frame.step.x * a;
+        let xb = frame.start.x + frame.step.x * b;
+        let x_lo = min(xa, xb) - pad;
+        let x_hi = max(xa, xb) + pad;
+        if x_hi < 0.0 || x_lo > 1.0 {
+            continue;
+        }
+        let c0 = min(u32(saturate(x_lo) * side), IMPOSTOR_TILE_SIDE - 1u);
+        let c1 = min(u32(saturate(x_hi) * side), IMPOSTOR_TILE_SIDE - 1u);
+        let mask = (0xffffffffu >> (31u - (c1 - c0))) << c0;
+        if (impostor_tiles[impostor_tile_row(frame.level, view, row)] & mask) != 0u {
+            return false;
+        }
+    }
+    return true;
 }
 
 // A normal of a texel whose normals average to `axis * length`: uniform on the
@@ -114,7 +172,7 @@ fn impostor_trace_lod(level: u32, lod: f32, origin: vec3<f32>, direction: vec3<f
     let content = impostor_content_range(frame, range);
     let t0 = content.x;
     let t1 = content.y;
-    if !(t0 < t1) {
+    if !(t0 < t1) || impostor_empty_span(frame, t0, t1) {
         return out;
     }
 
@@ -127,7 +185,8 @@ fn impostor_trace_lod(level: u32, lod: f32, origin: vec3<f32>, direction: vec3<f
     var was_solid = false;
     for (var i = 0u; i <= steps; i++) {
         let t = t0 + dt * f32(i);
-        let is_solid = impostor_solid(frame, t);
+        let covered = impostor_coverage(frame, t);
+        let is_solid = covered > 0.02;
         out.steps += 1u;
         // Only a free-to-solid crossing is a surface: a ray that enters the
         // box behind the baked depth would otherwise hit extruded walls.
@@ -135,17 +194,21 @@ fn impostor_trace_lod(level: u32, lod: f32, origin: vec3<f32>, direction: vec3<f
             var low = previous;
             var high = t;
             out.steps += IMPOSTOR_REFINE_STEPS;
+            // The coverage at `high`, read once with the depth that placed it.
+            var at_high = covered;
             for (var k = 0u; k < IMPOSTOR_REFINE_STEPS; k++) {
                 let mid = 0.5 * (low + high);
-                if impostor_solid(frame, mid) {
+                let c = impostor_coverage(frame, mid);
+                if c > 0.02 {
                     high = mid;
+                    at_high = c;
                 } else {
                     low = mid;
                 }
             }
-            let s = frame.start + frame.step * high;
-            let uv = impostor_atlas_uv(level, cell, s.xy);
-            if textureSampleLevel(impostor_depth, impostor_sampler, uv, f32(level)).g > threshold {
+            if at_high > threshold {
+                let s = frame.start + frame.step * high;
+                let uv = impostor_atlas_uv(level, cell, s.xy);
                 // A blended read keeps inside the frame at its finer level.
                 let at = impostor_atlas_uv(u32(floor(lod)), cell, s.xy);
                 let colour = textureSampleLevel(impostor_colour, impostor_sampler, at, lod);

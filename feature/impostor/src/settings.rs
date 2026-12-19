@@ -128,6 +128,13 @@ pub static IMPOSTORS: Group = Group {
             true,
             "Read colour, normal and material from the two atlas levels around a pixel's size and blend them, instead of one whole level a mesh: no step in sharpness as a mesh moves away, three more texture reads a hit. The march's depth stays on the nearest whole level. Changing it rebuilds the renderer",
         ),
+        toggle(
+            "skip_empty_tiles",
+            "Skip Empty Tiles",
+            QUALITY,
+            true,
+            "Drop a pixel's march where the ray passes only parts of the atlas view that hold nothing (a 32 by 32 occupancy a view and level, built on the GPU when the atlas loads). The picture is the same; fewer depth samples for misses, a few buffer reads more for hits. Off: every ray that meets the view's content box marches. Changing it rebuilds the renderer",
+        ),
         // ── Bake ────────────────────────────────────────────────────────────
         live(integer(
             "bake_views",
@@ -308,6 +315,8 @@ pub struct ImpostorMarch {
     pub trilinear: bool,
     /// The coverage threshold settles to its middle for a magnified atlas.
     pub settle_magnified: bool,
+    /// Rays that pass only empty tiles are not marched.
+    pub skip_empty: bool,
 }
 
 impl Default for ImpostorMarch {
@@ -319,7 +328,7 @@ impl Default for ImpostorMarch {
 impl ImpostorMarch {
     /// The march's pipeline constants, for a pipeline whose module includes
     /// `impostor_views.wgsl` and `impostor_march.wgsl`.
-    pub fn constants(&self) -> [(&'static str, f64); 6] {
+    pub fn constants(&self) -> [(&'static str, f64); 7] {
         [
             ("IMPOSTOR_SHELL", f64::from(self.shell)),
             ("IMPOSTOR_MAX_STEPS", f64::from(self.max_steps)),
@@ -327,6 +336,7 @@ impl ImpostorMarch {
             ("IMPOSTOR_LOD_BIAS", f64::from(self.mip_bias)),
             ("IMPOSTOR_TRILINEAR", f64::from(u8::from(self.trilinear))),
             ("IMPOSTOR_SETTLE_MAGNIFIED", f64::from(u8::from(self.settle_magnified))),
+            ("IMPOSTOR_SKIP_EMPTY", f64::from(u8::from(self.skip_empty))),
         ]
     }
 }
@@ -399,6 +409,7 @@ impl ImpostorSettings {
                 mip_bias: settings.number("mip_bias") as f32,
                 trilinear: settings.bool("trilinear"),
                 settle_magnified: settings.bool("settle_magnified_coverage"),
+                skip_empty: settings.bool("skip_empty_tiles"),
             },
             bake: ImpostorBakeSettings {
                 options: BakeOptions {
@@ -481,7 +492,8 @@ mod tests {
                 refine_steps: 6,
                 mip_bias: -0.75,
                 trilinear: true,
-                settle_magnified: true
+                settle_magnified: true,
+                skip_empty: true
             }
         );
         // Texel-size atlases by default (5.5 cm) with the reference's occlusion
@@ -551,6 +563,7 @@ mod tests {
             ("mip_bias", Value::Number(0.0)),
             ("trilinear", Value::Bool(false)),
             ("settle_magnified_coverage", Value::Bool(false)),
+            ("skip_empty_tiles", Value::Bool(false)),
             ("bake_views", Value::Number(16.0)),
             ("bake_resolution", Value::Number(448.0)),
             ("bake_texel_cm", Value::Number(8.0)),
@@ -624,7 +637,7 @@ mod tests {
         let rebuilds = |key: &str| IMPOSTORS.setting(key).unwrap().applies == Applies::Rebuild;
         // Pipeline constants and graph settings.
         for key in ["enabled", "switch_pixels", "dissolve_band", "draw_distance", "far_quad_distance", "depth_shell",
-            "max_march_steps", "refine_steps", "mip_bias", "trilinear", "settle_magnified_coverage", "traced_shadows", "traced_shadow_first_cascade", "traced_cell_metres"] {
+            "max_march_steps", "refine_steps", "mip_bias", "trilinear", "settle_magnified_coverage", "skip_empty_tiles", "traced_shadows", "traced_shadow_first_cascade", "traced_cell_metres"] {
             assert!(rebuilds(key), "{key}");
         }
         // Read by the host each frame.

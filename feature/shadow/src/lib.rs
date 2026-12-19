@@ -476,6 +476,13 @@ impl RenderPass for MeshShadowDrawer {
             )
             .clone();
         let bg = self.bg_0.as_ref().unwrap();
+        // With the static layer closed, a face the GPU has just moved keeps its
+        // published matrix (`retire.wgsl`, `STATIC_UNDRAWN`): draw with it.
+        let in_place = if atlas.static_work {
+            bg
+        } else {
+            self.bg_published.as_ref().unwrap()
+        };
         let static_bit = FACE_REGION_GATES[2];
 
         let mut cmds = ctx.graphics_cmds();
@@ -493,10 +500,17 @@ impl RenderPass for MeshShadowDrawer {
                 jobs.len() < helio_mesh_api::MAX_SOURCE_FACES
             };
             for svc in selected {
+                let r = &residency.residents[svc.face / 6];
+                // A sun face is asked for whenever the static layer is open:
+                // the GPU marks a moved cascade this frame, which the CPU's
+                // `pending_bits` only shows frames later, when it was cleared
+                // without these casters. The source's gate skips a clean face.
                 if atlas.static_work
                     && svc.mode == ShadowFaceMode::InPlace
-                    && residency.residents[svc.face / 6].flags & 16 == 0
-                    && (svc.static_dirty || atlas.pending_bits[svc.face] & static_bit != 0)
+                    && r.flags & 16 == 0
+                    && (svc.static_dirty
+                        || r.light_type == 0
+                        || atlas.pending_bits[svc.face] & static_bit != 0)
                     && room(&source_jobs)
                 {
                     source_jobs.push(helio_mesh_api::ShadowSourceJob {
@@ -566,6 +580,7 @@ impl RenderPass for MeshShadowDrawer {
                     camera: ctx.camera,
                     representation: representation.map(|rows| &rows.buffer),
                     view_height: ctx.height,
+                    min_texels: data.budget.min_caster_texels,
                 },
                 order.iter().map(|&(face, gate, _)| caster_cull::CullFace {
                     face,
@@ -614,6 +629,7 @@ impl RenderPass for MeshShadowDrawer {
                     camera: ctx.camera,
                     representation: representation.map(|rows| &rows.buffer),
                     view_height: ctx.height,
+                    min_texels: data.budget.min_caster_texels,
                 },
                 std::iter::once(caster_cull::CullFace {
                     face,
@@ -796,7 +812,7 @@ impl RenderPass for MeshShadowDrawer {
                         continue;
                     }
                     let face_bg = match svc.mode {
-                        ShadowFaceMode::InPlace => bg,
+                        ShadowFaceMode::InPlace => in_place,
                         ShadowFaceMode::Held => self.bg_published.as_ref().unwrap(),
                         ShadowFaceMode::Swapped => self.bg_spread.as_ref().unwrap_or(bg),
                     };
@@ -946,7 +962,7 @@ impl RenderPass for MeshShadowDrawer {
                 }
                 let face_bg = match svc.mode {
                     ShadowFaceMode::Swapped => self.bg_spread.as_ref().unwrap_or(bg),
-                    _ => bg,
+                    _ => in_place,
                 };
                 let r = &residency.residents[svc.face / 6];
                 let tile = r.tiles[svc.face % 6];

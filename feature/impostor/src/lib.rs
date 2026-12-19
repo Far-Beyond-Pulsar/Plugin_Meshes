@@ -17,6 +17,7 @@ pub mod traced;
 mod settings;
 mod shadow;
 mod texels;
+mod tiles;
 pub mod views;
 
 pub use bake::{
@@ -30,6 +31,7 @@ pub use runtime::{
 pub use settings::{ImpostorBakeSettings, ImpostorMarch, ImpostorSettings, IMPOSTORS};
 pub use shadow::{shadow_snippets, shadow_source};
 pub use texels::{compressed_first_level, AtlasMap, AtlasTexels, TexelFormat};
+pub use tiles::TileBuilder;
 
 use std::sync::{Arc, Mutex, Weak};
 
@@ -270,6 +272,10 @@ pub struct AtlasGpu {
     uniform: wgpu::Buffer,
     /// The views' [`FrameBounds`] (`impostor_bounds` of the march).
     bounds: wgpu::Buffer,
+    /// The views' occupancy (`impostor_tiles`), zero until built.
+    tiles: wgpu::Buffer,
+    /// A renderer recorded the occupancy's build.
+    tiles_claimed: std::sync::atomic::AtomicBool,
     sampler: wgpu::Sampler,
     desc: ImpostorDesc,
     layout: AtlasLayout,
@@ -441,6 +447,13 @@ impl AtlasGpu {
             mapped_at_creation: false,
         });
         queue.write_buffer(&bounds, 0, bytemuck::cast_slice(&boxes));
+        // Zeroed: the march skips nothing until the build has written word 0.
+        let tiles = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Impostor Occupancy"),
+            size: tiles::tile_bytes(desc.grid, desc.mips),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("Impostor"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -452,6 +465,8 @@ impl AtlasGpu {
             textures,
             uniform,
             bounds,
+            tiles,
+            tiles_claimed: Default::default(),
             sampler,
             desc,
             layout,
@@ -571,6 +586,20 @@ impl AtlasGpu {
     pub fn textures(&self) -> &[wgpu::Texture; MAPS] {
         &self.textures
     }
+
+    /// The occupancy of the views ([`TileBuilder`] writes it).
+    pub fn tiles(&self) -> &wgpu::Buffer {
+        &self.tiles
+    }
+
+    pub(crate) fn uniform(&self) -> &wgpu::Buffer {
+        &self.uniform
+    }
+
+    /// Whether the caller is the one to record the occupancy's build.
+    pub(crate) fn claim_tiles(&self) -> bool {
+        !self.tiles_claimed.swap(true, std::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 /// One renderer's binding of an atlas.
@@ -614,6 +643,14 @@ impl ImpostorAtlas {
                 ),
                 entry(
                     6,
+                    wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                ),
+                entry(
+                    7,
                     wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Storage { read_only: true },
                         has_dynamic_offset: false,
@@ -665,6 +702,10 @@ impl ImpostorAtlas {
         entries.push(wgpu::BindGroupEntry {
             binding: 2 + MAPS as u32,
             resource: gpu.bounds.as_entire_binding(),
+        });
+        entries.push(wgpu::BindGroupEntry {
+            binding: 3 + MAPS as u32,
+            resource: gpu.tiles.as_entire_binding(),
         });
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Impostor Atlas"),

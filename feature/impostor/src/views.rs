@@ -153,7 +153,7 @@ static OVERLAY_VIEWS: [DebugViewDescriptor; 6] = [
     view(
         "Impostor Overdraw",
         OVERDRAW_VIEW,
-        "Proxy fragments marched at each pixel (the drawer has no early depth test)",
+        "Proxy fragments at each pixel, all marched (the overlay has no depth test)",
     ),
     view(
         "Impostor Hit or Miss",
@@ -290,7 +290,8 @@ pub fn debug_draw_source() -> String {
 /// The debug program's source with the fragment entry's depth declared conservative, as
 /// the drawer's own is (`conservative_draw_source`): the debug program draws the same image.
 pub fn conservative_debug_source() -> String {
-    debug_draw_source().replacen(
+    // A CRLF checkout of the shader would hide the declaration from the match.
+    debug_draw_source().replace("\r\n", "\n").replacen(
         "@fragment
 fn fs_debug(",
         "@fragment @early_depth_test(less_equal)

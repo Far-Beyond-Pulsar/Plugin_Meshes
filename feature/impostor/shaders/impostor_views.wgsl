@@ -47,6 +47,17 @@ override IMPOSTOR_SETTLE_MAGNIFIED: bool = true;
 // The view mapping (`impostor_oct_encode`, `impostor_view_blend`, ...) is the
 // meshes api's `impostor_view_mapping.wgsl`, put in front of this file.
 
+// An atlas's occupancy (`impostor_tiles.wgsl` builds it, the march reads it):
+// word 0 is 1 once built, then per level and view, `IMPOSTOR_TILE_SIDE` rows of
+// one word, bit c of row r set where a march at that level could find coverage
+// in the frame's tile (c, r). `TILE_SIDE` of `tiles.rs`.
+const IMPOSTOR_TILE_SIDE: u32 = 32u;
+
+// The word of row `row` of view `view`'s tiles at `level`.
+fn impostor_tile_row(level: u32, view: u32, row: u32) -> u32 {
+    return 1u + (level * impostor.grid * impostor.grid + view) * IMPOSTOR_TILE_SIDE + row;
+}
+
 // One of the three views around `direction` (towards the viewer), by their
 // sharpened barycentric weights.
 fn impostor_pick_view(direction: vec3<f32>, random: f32) -> vec2<u32> {

@@ -30,7 +30,8 @@ struct Jobs {
     vertices: u32,
     view_height: f32,
     switch_pixels: f32,
-    _pad: [u32; 2],
+    min_texels: f32,
+    _pad: u32,
     faces: [[u32; 4]; CULL_REGIONS],
 }
 
@@ -74,6 +75,8 @@ pub(crate) struct CullInputs<'a> {
     /// The representation rows; `None`: no caster has a proxy.
     pub representation: Option<&'a wgpu::Buffer>,
     pub view_height: u32,
+    /// `ShadowBudget::min_caster_texels`.
+    pub min_texels: f32,
 }
 
 const KEY: usize = 10;
@@ -318,6 +321,7 @@ impl CasterCull {
             vertices: self.state.vertices,
             view_height: inputs.view_height as f32,
             switch_pixels: self.state.switch_pixels,
+            min_texels: inputs.min_texels,
             ..Default::default()
         };
         for face in faces.take(regions as usize) {

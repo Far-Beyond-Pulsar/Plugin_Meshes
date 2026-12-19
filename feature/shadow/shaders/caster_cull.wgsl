@@ -36,7 +36,9 @@ struct Jobs {
     /// The main view's height in pixels and the impostor switch.
     view_height: f32,
     switch_pixels: f32,
-    _pad: vec2u,
+    /// Texels of an orthographic face a caster must span to be listed; 0: all.
+    min_texels: f32,
+    _pad: u32,
     /// A region's face; the face-dirty bit its list is gated on (0: the face
     /// is rebuilt whatever the bits say); the nearest distance from the eye at
     /// which a receiver reads the face (bits of an f32); the slice of the
@@ -89,8 +91,18 @@ fn caster(region: u32, index: u32) -> Caster {
         && !sphere_vs_frustum(center, radius, extract_frustum_planes(shadow_matrices[job.x].mat)) {
         return Caster(false, radius);
     }
-    if traced(job.x, inst, radius) { return Caster(false, radius); }
+    if traced(job.x, inst, radius) || too_small(job.x, inst, radius) { return Caster(false, radius); }
     return Caster(true, radius);
+}
+
+// Whether `inst` spans under `min_texels` texels of face `face`, a sun
+// cascade (orthographic).
+fn too_small(face: u32, inst: GpuInstanceData, radius: f32) -> bool {
+    if jobs.min_texels <= 0.0 || (inst.flags & INSTANCE_FLAG_ALWAYS_VISIBLE) != 0u { return false; }
+    let m = shadow_matrices[face].mat;
+    let w = vec3f(m[0][3], m[1][3], m[2][3]);
+    if dot(w, w) > 1e-12 { return false; }
+    return 2.0 * radius < jobs.min_texels * shadow_texel_world(face, vec3f(0.0));
 }
 
 // Whether `inst` is left out of face `face`: it is traced against the sun, and

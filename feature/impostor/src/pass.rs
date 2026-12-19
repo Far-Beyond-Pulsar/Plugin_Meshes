@@ -8,7 +8,7 @@ use helio_core::{PassContext, PrepareContext, RenderPass, Result as HelioResult}
 
 use crate::lazy::Lazy;
 use crate::views::{legend, painted_by_drawer, DrawDebug, DrawDebugKit, DRAWER_VIEWS};
-use crate::{frame_upload_budget, AtlasGpu, AtlasKey, ImpostorAtlas, ImpostorRuntime, MARCH_WGSL, MAX_SLOTS, PROXY_WGSL};
+use crate::{frame_upload_budget, AtlasGpu, AtlasKey, ImpostorAtlas, ImpostorRuntime, TileBuilder, MARCH_WGSL, MAX_SLOTS, PROXY_WGSL};
 
 /// Resource the cull writes and the drawer reads.
 pub(crate) const DRAWS: &str = "impostor_draws";
@@ -17,6 +17,9 @@ pub(crate) const ARGS_BYTES: u64 = helio_mesh_api::IMPOSTOR_ARGS_BYTES;
 /// A proxy box's twelve triangles (`PROXY_VERTICES` of `impostor_cull.wgsl`).
 pub(crate) const PROXY_VERTICES: u32 = 36;
 const MIN_VISIBLE: u32 = 256;
+/// Atlases whose occupancy is built in one frame: a level's atlases arriving
+/// together are spread over frames.
+const TILE_BUILDS_A_FRAME: usize = 4;
 
 /// What the two passes of a graph share.
 #[derive(Default)]
@@ -71,6 +74,18 @@ impl Draws {
     /// The slot's atlas, once every texel of it is uploaded.
     pub(crate) fn atlas(&self, slot: u32) -> Option<&ImpostorAtlas> {
         self.atlases.get(slot as usize)?.as_ref()?.drawn()
+    }
+
+    /// Records the occupancy of atlases that have none yet (each once a
+    /// device), a few a frame.
+    fn build_tiles(&self, device: &wgpu::Device, pass: &mut helio_core::ComputeCmds<'_>, tiles: &TileBuilder) {
+        let mut built = 0;
+        for atlas in self.atlases.iter().flatten().filter_map(Held::drawn) {
+            if built == TILE_BUILDS_A_FRAME {
+                break;
+            }
+            built += usize::from(tiles.record(device, pass, atlas.gpu()));
+        }
     }
 
     /// The slot's atlas's shape, once it is uploaded.
@@ -354,6 +369,7 @@ pub struct ImpostorCullPass {
     layout: wgpu::BindGroupLayout,
     pipelines: [DeferredCompute; 3],
     atlas_layout: wgpu::BindGroupLayout,
+    tiles: TileBuilder,
     uniforms: wgpu::Buffer,
     stats: helio_core::stats::FrameStats,
 }
@@ -411,6 +427,7 @@ impl ImpostorCullPass {
             layout,
             pipelines,
             atlas_layout: atlas_layout(device),
+            tiles: TileBuilder::new(device),
             stats: stats.clone(),
             uniforms: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("Impostor Cull Uniforms"),
@@ -552,6 +569,7 @@ impl RenderPass for ImpostorCullPass {
             label: Some("ImpostorCull"),
             timestamp_writes: None,
         });
+        draws.build_tiles(ctx.device, &mut pass, &self.tiles);
         pass.set_bind_group(0, &group, &[]);
         pass.set_pipeline(&self.pipelines[0]);
         pass.dispatch_workgroups_indirect(batch.group_dispatch.buffer, batch.group_dispatch.offset);

@@ -37,6 +37,11 @@ fn the_conservative_gbuffer_shader_declares_early_depth() {
 }
 
 #[test]
+fn the_occupancy_shader_is_valid() {
+    validate_resolved("impostor_tiles", &helio_pass_impostor::TileBuilder::source());
+}
+
+#[test]
 fn the_bake_trace_shader_is_valid() {
     const DECLARED: &str = "override OCCLUSION: bool = false;";
     let source = helio_pass_impostor::bake::trace_source();
