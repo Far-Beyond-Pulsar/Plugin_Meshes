@@ -8,7 +8,9 @@
 //! map one level coarser (a quarter of the texels). That is SmartImposter's
 //! 3.25 bytes a texel, without padding every atlas to the largest.
 
-use helio_impostor_format::{frame_bounds, FrameBounds, Impostor, ImpostorDesc, MAPS, MAP_SURFACE};
+use helio_impostor_format::{
+    frame_bounds, CoarseDepth, DepthTexel, FrameBounds, Impostor, ImpostorDesc, MAPS, MAP_DEPTH, MAP_SURFACE,
+};
 
 /// How a map's texels are stored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -67,6 +69,9 @@ pub struct AtlasTexels {
     /// Where each view has anything ([`frame_bounds`]): the march skips the
     /// rest of its box.
     pub bounds: Vec<FrameBounds>,
+    /// The march's skip grids ([`Self::coarse_depth`]); `None`: the march
+    /// reads every sample.
+    pub coarse: Option<CoarseDepth>,
 }
 
 /// The level a map starts at when the atlas is block compressed: the
@@ -83,6 +88,7 @@ impl AtlasTexels {
         Self {
             desc: impostor.desc,
             bounds: frame_bounds(impostor),
+            coarse: None,
             maps: std::array::from_fn(|map| AtlasMap {
                 format: TexelFormat::Rgba8,
                 first_level: 0,
@@ -92,6 +98,56 @@ impl AtlasTexels {
                     .collect(),
             }),
         }
+    }
+
+    /// The march's skip grids of these texels ([`CoarseDepth`]), made from the
+    /// depth map as it is stored here, so from what a device decodes: a
+    /// block's texels are given as the whole numbers of 255 around their
+    /// exact palette values. `None` when the depth map is neither RGBA8 nor
+    /// BC5 or has no level.
+    pub fn coarse_depth(&self) -> Option<CoarseDepth> {
+        let map = &self.maps[MAP_DEPTH];
+        let levels = self.levels();
+        if map.format == TexelFormat::Bc7 || map.first_level != 0 || levels == 0 {
+            return None;
+        }
+        let desc = self.desc;
+        let mut ranges = [(0u8, 0u8); 16];
+        let mut covers = [(0u8, 0u8); 16];
+        Some(CoarseDepth::build(&desc, levels, |level, cell, out| {
+            let bytes = &map.levels[level as usize];
+            let width = desc.level_size(level)[0] as usize;
+            let (fw, fh) = ((desc.frame[0] >> level) as usize, (desc.frame[1] >> level) as usize);
+            let (x0, y0) = (cell[0] as usize * fw, cell[1] as usize * fh);
+            if map.format == TexelFormat::Rgba8 {
+                for y in y0..y0 + fh {
+                    let row = &bytes[(y * width + x0) * 4..(y * width + x0 + fw) * 4];
+                    out.extend(row.chunks_exact(4).map(|t| DepthTexel::new(t[0], t[0], t[1])));
+                }
+                return;
+            }
+            out.resize(fw * fh, DepthTexel::default());
+            let blocks_wide = width.div_ceil(4);
+            for by in y0 / 4..(y0 + fh).div_ceil(4) {
+                for bx in x0 / 4..(x0 + fw).div_ceil(4) {
+                    let block = &bytes[(by * blocks_wide + bx) * 16..][..16];
+                    bc4_ranges(&block[..8], &mut ranges);
+                    bc4_ranges(&block[8..], &mut covers);
+                    for (t, (depth, cover)) in ranges.iter().zip(&covers).enumerate() {
+                        let (x, y) = (bx * 4 + t % 4, by * 4 + t / 4);
+                        if (x0..x0 + fw).contains(&x) && (y0..y0 + fh).contains(&y) {
+                            out[(y - y0) * fw + (x - x0)] = DepthTexel::new(depth.0, depth.1, cover.1);
+                        }
+                    }
+                }
+            }
+        }))
+    }
+
+    /// These texels with their skip grids ([`Self::coarse_depth`]).
+    pub fn with_coarse(mut self) -> Self {
+        self.coarse = self.coarse_depth();
+        self
     }
 
     /// Bytes of every map's levels.
@@ -138,6 +194,30 @@ impl AtlasTexels {
             }
         }
         Ok(())
+    }
+}
+
+/// The texels of one channel's 8-byte block (BC4, each half of a BC5 block),
+/// rows going up, each as the whole numbers of 255 at and around its exact
+/// value: two endpoints and the six (first above second) or four blends
+/// between them, with 0 and 255 after the four.
+fn bc4_ranges(block: &[u8], out: &mut [(u8, u8); 16]) {
+    let (a, b) = (u32::from(block[0]), u32::from(block[1]));
+    let mut bits = 0u64;
+    for (i, byte) in block[2..8].iter().enumerate() {
+        bits |= u64::from(*byte) << (8 * i);
+    }
+    for (i, texel) in out.iter_mut().enumerate() {
+        let code = ((bits >> (3 * i)) & 7) as u32;
+        let (numerator, denominator) = match code {
+            0 => (a, 1),
+            1 => (b, 1),
+            _ if a > b => ((8 - code) * a + (code - 1) * b, 7),
+            6 => (0, 1),
+            7 => (255, 1),
+            _ => ((6 - code) * a + (code - 1) * b, 5),
+        };
+        *texel = ((numerator / denominator) as u8, numerator.div_ceil(denominator) as u8);
     }
 }
 

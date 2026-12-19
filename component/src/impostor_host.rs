@@ -545,7 +545,7 @@ pub fn gpu_texels(impostor: &Impostor, compress: bool) -> AtlasTexels {
         w % 4 == 0 && h % 4 == 0
     });
     if !compress || !whole_blocks || levels == 0 {
-        return AtlasTexels::raw(impostor);
+        return AtlasTexels::raw(impostor).with_coarse();
     }
     // Strips of 64 rows (whole blocks) compressed side by side.
     const STRIP: usize = 64;
@@ -576,7 +576,10 @@ pub fn gpu_texels(impostor: &Impostor, compress: bool) -> AtlasTexels {
         desc,
         maps,
         bounds: helio_impostor_format::frame_bounds(impostor),
+        coarse: None,
     }
+    // From the blocks just made: what a device decodes is what the grids bound.
+    .with_coarse()
 }
 
 /// `texels` as RGBA8 for a device that cannot sample BC, decoded on this thread: each level as the
@@ -631,6 +634,42 @@ pub(crate) fn decoded_texels(texels: AtlasTexels) -> AtlasTexels {
         }
     });
     AtlasTexels { maps, ..texels }
+}
+
+/// An atlas as the CPU reference marches it (`helio_impostor_bake::reference`).
+pub struct ReferenceAtlas {
+    /// RGBA8; a map's levels below its first are zero.
+    pub impostor: Impostor,
+    pub bounds: Vec<helio_impostor_format::FrameBounds>,
+    /// The texels' skip grids, made here when they came without.
+    pub coarse: Option<helio_impostor_format::CoarseDepth>,
+    /// Whether the texels came with their skip grids.
+    pub stored_grids: bool,
+}
+
+/// `texels` as the CPU reference marches them: how a stored atlas is measured.
+pub fn reference_atlas(texels: AtlasTexels) -> ReferenceAtlas {
+    let stored_grids = texels.coarse.is_some();
+    let coarse = texels.coarse.clone().or_else(|| texels.coarse_depth());
+    let texels = decoded_texels(texels);
+    let desc = texels.desc;
+    let levels = (0..texels.levels())
+        .map(|level| {
+            std::array::from_fn(|map| {
+                let map = &texels.maps[map];
+                match level.checked_sub(map.first_level).and_then(|at| map.levels.get(at as usize)) {
+                    Some(bytes) => bytes.as_chunks::<4>().0.to_vec(),
+                    None => vec![[0; 4]; desc.level_texels(level)],
+                }
+            })
+        })
+        .collect();
+    ReferenceAtlas {
+        impostor: Impostor { desc, levels },
+        bounds: texels.bounds,
+        coarse,
+        stored_grids,
+    }
 }
 
 /// Load `key`'s atlas of `mesh` as a background task, block compressed when
@@ -1686,6 +1725,110 @@ mod tests {
             }
         }
         assert!(worst[0] <= 2 && worst[1] <= 2, "{worst:?}");
+    }
+
+    /// Two views of a crown-like depth map: a disc of leaves with a domed, rippled depth and ragged,
+    /// holed coverage, on uncovered texels of one depth.
+    fn leafy(frame: u32, mips: u32) -> Impostor {
+        let mut i = impostor(frame, mips);
+        for (l, maps) in i.levels.iter_mut().enumerate() {
+            let f = frame >> l;
+            let [w, _] = i.desc.level_size(l as u32);
+            for (n, t) in maps[helio_impostor_format::MAP_DEPTH].iter_mut().enumerate() {
+                let (x, y) = (n as u32 % w, n as u32 / w);
+                let view = (y / f) * 2 + x / f;
+                let u = ((x % f) as f32 + 0.5) / f as f32 - 0.35 - 0.1 * view as f32;
+                let v = ((y % f) as f32 + 0.5) / f as f32 - 0.5;
+                let from = u.hypot(v) / 0.3;
+                *t = if from < 1.0 {
+                    let depth = 90.0 + 90.0 * (1.0 - from * from) + 12.0 * (u * 60.0).sin();
+                    let hole = ((x >> l) * 7 + (y >> l) * 13) % 11 == 0;
+                    let coverage = if hole { 0.0 } else { ((1.0 - from) * 900.0).min(255.0) };
+                    [depth as u8, coverage as u8, 0, 255]
+                } else {
+                    [30, 0, 0, 255]
+                };
+            }
+        }
+        i
+    }
+
+    #[test]
+    fn a_compressed_atlas_s_skip_grids_change_no_sample_of_what_it_decodes_to() {
+        // The grids come from the blocks' exact palette values; the reference marches the eight bits
+        // they decode to.
+        let texels = gpu_texels(&leafy(128, 4), true);
+        assert_eq!(texels.maps[helio_impostor_format::MAP_DEPTH].format, TexelFormat::Bc5);
+        assert!(texels.coarse.is_some());
+        let atlas = reference_atlas(texels);
+        let found = helio_impostor_bake::reference::check_skip(&atlas.impostor, &atlas.bounds, &atlas.coarse.unwrap(), 200_000, 3)
+            .unwrap_or_else(|error| panic!("{error}"));
+        println!("{found:?}");
+        assert!(found.hits > found.rays / 100 && found.samples_skipping < found.samples_plain, "{found:?}");
+    }
+
+    #[test]
+    fn a_device_marches_a_compressed_atlas_the_same_with_its_skip_grids_and_without() {
+        use helio_pass_impostor::{AtlasGpu, BatchRay, BatchTracer, ImpostorAtlas};
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }));
+        let Some(adapter) = adapter.ok().filter(|a| a.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC)) else {
+            eprintln!("no adapter that samples BC: skipped");
+            return;
+        };
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: wgpu::Features::TEXTURE_COMPRESSION_BC,
+            ..Default::default()
+        }))
+        .expect("device");
+        let with = gpu_texels(&leafy(128, 4), true);
+        assert!(with.coarse.is_some());
+        let without = AtlasTexels { coarse: None, ..with.clone() };
+        let tracer = BatchTracer::new(&device);
+        let bind = |texels: AtlasTexels| {
+            let gpu = AtlasGpu::new(&device, &queue, Arc::new(texels), "skip test", None);
+            gpu.advance(&queue, 0);
+            ImpostorAtlas::bind(&device, tracer.atlas_layout(), gpu)
+        };
+        let mut state = 9u32;
+        let mut next = move || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 8) as f32 / (1u32 << 24) as f32
+        };
+        let rays: Vec<BatchRay> = (0..300_000u32)
+            .map(|i| {
+                let y = 2.0 * next() - 1.0;
+                let a = std::f32::consts::TAU * next();
+                let r = (1.0 - y * y).sqrt();
+                let origin = Vec3::new(r * a.cos(), y, r * a.sin()) * (0.3 + 3.0 * next());
+                let target = Vec3::new(next(), next(), next()) * 2.0 - 1.0;
+                BatchRay {
+                    origin: origin.to_array(),
+                    level: i % 4,
+                    direction: (target - origin).normalize_or(Vec3::NEG_Y).to_array(),
+                    pad: 0,
+                    xi: [next(), next(), next(), next()],
+                }
+            })
+            .collect();
+        let skipping = bind(with);
+        let (plain, _) = tracer.trace(&device, &queue, &bind(without), &rays);
+        let (skipped, _) = tracer.trace(&device, &queue, &skipping, &rays);
+        let hits = plain.iter().filter(|hit| hit.hit != 0).count();
+        assert!(hits > rays.len() / 100, "{hits} hits");
+        let differing = plain
+            .iter()
+            .zip(&skipped)
+            .filter(|(a, b)| bytemuck::bytes_of(*a) != bytemuck::bytes_of(*b))
+            .count();
+        assert_eq!(differing, 0, "of {} rays, {hits} hits", rays.len());
+        // The setting off: the same atlas, the same answers.
+        skipping.gpu().set_coarse_skip(&queue, false);
+        let (off, _) = tracer.trace(&device, &queue, &skipping, &rays);
+        assert!(bytemuck::cast_slice::<_, u8>(&off) == bytemuck::cast_slice::<_, u8>(&plain));
     }
 
     fn loaded() -> Loaded {

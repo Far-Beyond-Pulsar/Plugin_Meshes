@@ -508,6 +508,14 @@ impl DrawDebugKit {
                 "STAT_MARCH_STEPS",
                 helio_mesh_api::stats::IMPOSTOR_MARCH_STEPS,
             ),
+            (
+                "STAT_COARSE_LOOKUPS",
+                helio_mesh_api::stats::IMPOSTOR_COARSE_LOOKUPS,
+            ),
+            (
+                "STAT_COARSE_DISMISSED",
+                helio_mesh_api::stats::IMPOSTOR_COARSE_DISMISSED,
+            ),
         ]);
         constants.push((
             helio_frame_api::view::CLIP_CONSTANT,

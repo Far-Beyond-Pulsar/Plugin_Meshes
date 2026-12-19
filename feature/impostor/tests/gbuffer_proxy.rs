@@ -3,6 +3,9 @@
 //! several eyes, every G-buffer target and the depth compared byte for byte, and the fragments each
 //! rectangle launches counted (a trivial fragment entry appended to both, no depth test).
 //! Skipped without a GPU or without the variable.
+//!
+//! And the drawer's G-buffer with the march's skip grids against without (`the_skip_grids_draw_the_same_g_buffer`),
+//! which needs only a GPU.
 
 mod common;
 
@@ -335,4 +338,166 @@ fn the_hull_rectangle_draws_the_same_g_buffer_with_fewer_fragments() {
     eprintln!("fragments old {frag_old} new {frag_new}: {:.2}x", frag_old as f64 / frag_new.max(1) as f64);
     assert!(all_equal, "the hull rectangle changed a pixel");
     assert!(frag_new <= frag_old);
+}
+
+/// The drawer's G-buffer with the march's skip grids and without: one baked crown drawn as the near
+/// box (`vs_main`) and as the far rectangle (`vs_far`) from near and far eyes, on two frame indices,
+/// every G-buffer target and the depth compared byte for byte between an atlas bound with its grids
+/// (`AtlasTexels::with_coarse`) and the same atlas bound without. Skipped without a GPU.
+#[test]
+fn the_skip_grids_draw_the_same_g_buffer() {
+    use helio_pass_impostor::{AtlasGpu, AtlasTexels};
+    use std::sync::Arc;
+    let Some((device, queue)) = device() else {
+        eprintln!("no GPU: skipped");
+        return;
+    };
+    let (p, n, uv, t, i, m) = crown();
+    let mesh = Mesh { positions: &p, normals: &n, uvs: &uv, tangents: &t, indices: &i, materials: &m };
+    let options = BakeOptions { mapping: ViewMapping::Hemisphere, grid: 12, resolution: 128, supersample: 2, occlusion_rays: 0, ..Default::default() };
+    let impostor = bake(&device, &queue, &mesh, &[Paint { colour: [0.2, 0.5, 0.15], hole: false }], &options);
+    let atlas_layout = ImpostorAtlas::layout(&device, wgpu::ShaderStages::VERTEX_FRAGMENT);
+    let bind = |texels: AtlasTexels| {
+        let gpu = AtlasGpu::new(&device, &queue, Arc::new(texels), "skip test", None);
+        gpu.advance(&queue, 0);
+        ImpostorAtlas::bind(&device, &atlas_layout, gpu)
+    };
+    let atlases = [bind(AtlasTexels::raw(&impostor)), bind(AtlasTexels::raw(&impostor).with_coarse())];
+    assert!(atlases[0].gpu().coarse_bytes() == 0 && atlases[1].gpu().coarse_bytes() > 0);
+
+    let vf = wgpu::ShaderStages::VERTEX_FRAGMENT;
+    let entry = |binding, ty| wgpu::BindGroupLayoutEntry { binding, visibility: vf, ty, count: None };
+    let buf = |ty| wgpu::BindingType::Buffer { ty, has_dynamic_offset: false, min_binding_size: None };
+    let read_only = wgpu::BufferBindingType::Storage { read_only: true };
+    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[
+            entry(0, buf(read_only)),
+            entry(1, buf(wgpu::BufferBindingType::Uniform)),
+            entry(2, buf(read_only)),
+            entry(3, buf(read_only)),
+            entry(4, buf(read_only)),
+            entry(5, buf(read_only)),
+        ],
+    });
+    let layouts = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: None,
+        bind_group_layouts: &[Some(&layout), Some(&atlas_layout)],
+        immediate_size: 0,
+    });
+    let conservative = device.features().contains(wgpu::Features::SHADER_EARLY_DEPTH_TEST);
+    let source = if conservative { conservative_draw_source() } else { draw_source() };
+    let pipes = [
+        (pipeline(&device, &layouts, &source, conservative, "vs_main", false), 36u32),
+        (pipeline(&device, &layouts, &source, conservative, "vs_far", false), 6u32),
+    ];
+
+    let init = |label, contents: &[u8], usage| {
+        device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage })
+    };
+    let st = wgpu::BufferUsages::STORAGE;
+    let model = Mat4::from_translation(Vec3::new(3.0, 0.0, -2.0));
+    let instance = GpuInstanceData {
+        model: model.to_cols_array(),
+        normal_mat: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+        bounds: [3.0, 8.0, -2.0, 12.0],
+        prev_model: model.to_cols_array(),
+        mesh_id: 0,
+        material_id: 0,
+        flags: 0,
+        object_row: 0,
+    };
+    let instances = init("instances", bytemuck::bytes_of(&instance), st);
+    let visible = init("visible", bytemuck::bytes_of(&0u32), st);
+    let spaces = init("spaces", bytemuck::bytes_of(&Mat4::IDENTITY.to_cols_array()), st);
+    let slots = init("slots", bytemuck::bytes_of(&0u32), wgpu::BufferUsages::VERTEX);
+
+    let target = Vec3::new(3.0, 8.0, -2.0);
+    // Near (the atlas magnified), middling and far; level, low and from above.
+    let eyes = [
+        Vec3::new(18.0, 9.0, 10.0),
+        Vec3::new(-25.0, 30.0, 5.0),
+        Vec3::new(40.0, 3.0, -45.0),
+        Vec3::new(10.0, 90.0, 20.0),
+        Vec3::new(260.0, 60.0, 90.0),
+        Vec3::new(-90.0, 30.0, -700.0),
+    ];
+    let (mut differing, mut hit_pixels) = (0usize, 0usize);
+    for frame in [1u32, 2] {
+        let mut globals = [0u8; 32];
+        globals[0..4].copy_from_slice(&(W as f32).to_le_bytes());
+        globals[4..8].copy_from_slice(&(H as f32).to_le_bytes());
+        globals[8..12].copy_from_slice(&frame.to_le_bytes());
+        globals[12..16].copy_from_slice(&1u32.to_le_bytes());
+        let globals = init("globals", &globals, wgpu::BufferUsages::UNIFORM);
+        for eye in &eyes {
+            let cam = camera(*eye, target);
+            let cams = init("cameras", bytemuck::cast_slice(&[cam, cam]), st);
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &layout,
+                entries: &[&cams, &globals, &instances, &visible, &spaces, &spaces]
+                    .iter()
+                    .enumerate()
+                    .map(|(binding, b)| wgpu::BindGroupEntry { binding: binding as u32, resource: b.as_entire_binding() })
+                    .collect::<Vec<_>>(),
+            });
+            for (pipe, vertices) in &pipes {
+                let mut images: Vec<Vec<Vec<u8>>> = vec![];
+                for atlas in &atlases {
+                    let make = |format| device.create_texture(&wgpu::TextureDescriptor {
+                        label: None,
+                        size: wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format,
+                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                        view_formats: &[],
+                    });
+                    let colours: Vec<wgpu::Texture> = helio_frame_api::gbuffer::TARGET_FORMATS.iter().map(|f| make(*f)).collect();
+                    let depth = make(wgpu::TextureFormat::Depth32Float);
+                    let views: Vec<wgpu::TextureView> = colours.iter().map(|t| t.create_view(&Default::default())).collect();
+                    let depth_view = depth.create_view(&Default::default());
+                    let mut encoder = device.create_command_encoder(&Default::default());
+                    {
+                        let attachments: Vec<Option<wgpu::RenderPassColorAttachment>> = views
+                            .iter()
+                            .map(|v| Some(wgpu::RenderPassColorAttachment { view: v, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store } }))
+                            .collect();
+                        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: None,
+                            color_attachments: &attachments,
+                            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                                view: &depth_view,
+                                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Store }),
+                                stencil_ops: None,
+                            }),
+                            ..Default::default()
+                        });
+                        pass.set_pipeline(pipe);
+                        pass.set_bind_group(0, &group, &[]);
+                        pass.set_bind_group(1, atlas.bind_group(), &[]);
+                        pass.set_vertex_buffer(0, slots.slice(..));
+                        pass.draw(0..*vertices, 0..1);
+                    }
+                    queue.submit([encoder.finish()]);
+                    device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+                    let mut set: Vec<Vec<u8>> = colours
+                        .iter()
+                        .map(|t| read(&device, &queue, t, wgpu::TextureAspect::All, t.format().block_copy_size(None).unwrap()))
+                        .collect();
+                    set.push(read(&device, &queue, &depth, wgpu::TextureAspect::DepthOnly, 4));
+                    images.push(set);
+                }
+                let diff: usize = images[0].iter().zip(&images[1]).map(|(a, b)| a.iter().zip(b).filter(|(x, y)| x != y).count()).sum();
+                let hits = images[0].last().unwrap().chunks_exact(4).filter(|p| p != &[0, 0, 0, 0]).count();
+                eprintln!("frame {frame} eye {eye} {vertices} vertices: differing bytes {diff}; hit pixels {hits}");
+                differing += diff;
+                hit_pixels += hits;
+            }
+        }
+    }
+    assert!(hit_pixels > 10_000, "the crown was drawn: {hit_pixels} pixels");
+    assert_eq!(differing, 0, "the skip grids changed the G-buffer");
 }

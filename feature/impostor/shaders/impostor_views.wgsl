@@ -23,7 +23,9 @@ struct ImpostorDesc {
     // The atlas level the material map's first level is (a block-compressed
     // atlas keeps it one level coarser).
     surface_level: u32,
-    _pad0: u32,
+    // Texels a side of a cell of the atlas's skip grids (`impostor_coarse` of the
+    // march); 0: the atlas has none, or the skip is off (`impostors.coarse_skip`).
+    coarse: u32,
     _pad1: u32,
     _pad2: u32,
 };

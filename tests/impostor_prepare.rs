@@ -64,4 +64,77 @@ fn an_asset_is_prepared_once_without_a_renderer() {
     println!("asking again took {:.2} s", started.elapsed().as_secs_f32());
     assert!(again.succeeded(), "{:?}", again.failures);
     assert_eq!(tasks().len(), 1, "a current atlas is no work");
+
+    // The march's skip grids (`helio_impostor_format::CoarseDepth`): stored with the atlas, exact against
+    // the reference march, and given to a file that was stored without them by the preparer's second
+    // job, which bakes nothing.
+    let atlas = atlases[0].clone();
+    let (found, stored) = impostor_store::check_skip_grids(&atlas, 300_000).unwrap_or_else(|error| panic!("{error}"));
+    println!("torus: {found:?}, grids stored: {stored}");
+    assert!(found.hits > 0 && found.samples_skipping < found.samples_plain, "{found:?}");
+    let bytes = std::fs::read(&atlas).unwrap();
+    if !stored {
+        // The project stores RGBA8 atlases (no block compression on this device): no section to lose.
+        return;
+    }
+    // The file as it was stored before the grids existed: without its trailing section, whose last
+    // 16 bytes begin with its word count.
+    let words = u32::from_le_bytes(bytes[bytes.len() - 16..bytes.len() - 12].try_into().unwrap()) as usize;
+    let section = words * 4 + 16;
+    println!("{} bytes of skip grids in an atlas file of {}", section, bytes.len());
+    assert!(section * 50 < bytes.len(), "the grids are under 2% of the file");
+    std::fs::write(&atlas, &bytes[..bytes.len() - section]).unwrap();
+    assert_eq!(impostor_store::check_skip_grids(&atlas, 1000).map(|(_, stored)| stored), Ok(false));
+    let before = editor_task_queue::global()
+        .snapshots()
+        .into_iter()
+        .filter(|task| task.title.starts_with("Prepare impostor skip grid"))
+        .count();
+    let again = asset_preparation::prepare_all(project.path(), std::slice::from_ref(&mesh));
+    assert!(again.succeeded(), "{:?}", again.failures);
+    let after = editor_task_queue::global()
+        .snapshots()
+        .into_iter()
+        .filter(|task| task.title.starts_with("Prepare impostor skip grid"))
+        .count();
+    assert_eq!(after, before + 1, "one job, and not a bake");
+    assert_eq!(std::fs::read(&atlas).unwrap(), bytes, "the grids of the stored blocks are the bake's");
+    let third = asset_preparation::prepare_all(project.path(), std::slice::from_ref(&mesh));
+    assert!(third.succeeded(), "{:?}", third.failures);
+}
+
+/// The forest's stored atlases, when the bench project is on this machine: `IMPOSTOR_FOREST_PROJECT`
+/// names its folder (the one holding `assets/fab/trees`). Every atlas's skip grids (the stored ones,
+/// or the ones its blocks give) against the reference march, a million rays each, exact. Skipped
+/// without the variable or the folder. Needs no GPU.
+#[test]
+fn the_forest_s_atlases_skip_grids_change_no_sample() {
+    let Some(project) = std::env::var_os("IMPOSTOR_FOREST_PROJECT") else {
+        eprintln!("IMPOSTOR_FOREST_PROJECT not set: skipped");
+        return;
+    };
+    let trees = Path::new(&project).join("assets/fab/trees");
+    let Ok(folders) = std::fs::read_dir(&trees) else {
+        eprintln!("{} is not there: skipped", trees.display());
+        return;
+    };
+    let mut atlases = 0;
+    for folder in folders.flatten() {
+        for file in std::fs::read_dir(folder.path()).into_iter().flatten().flatten() {
+            let path = file.path();
+            if !path.to_string_lossy().ends_with(".mesh.impostor") {
+                continue;
+            }
+            let (found, stored) =
+                impostor_store::check_skip_grids(&path, 1_000_000).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            println!(
+                "{}: {found:?}, grids stored: {stored}, {:.2} of the atlas reads left",
+                path.display(),
+                found.samples_skipping as f64 / found.samples_plain.max(1) as f64
+            );
+            assert!(found.samples_skipping <= found.samples_plain);
+            atlases += 1;
+        }
+    }
+    assert!(atlases > 0, "no atlas under {}", trees.display());
 }

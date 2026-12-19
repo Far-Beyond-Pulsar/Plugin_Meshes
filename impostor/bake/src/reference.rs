@@ -9,9 +9,8 @@
 use crate::{Bvh, Hit, Mesh};
 use glam::{Vec2, Vec3};
 use helio_impostor_format::{
-    frame_basis, frame_bounds, frame_dir, oct_decode, pick_frames, FrameBounds, Impostor, ViewMapping,
-    MAP_COLOUR, MAP_DEPTH,
-    MAP_NORMAL, MAP_SURFACE,
+    frame_basis, frame_bounds, frame_dir, oct_decode, pick_frames, CoarseDepth, FrameBounds, Impostor, Skip,
+    ViewMapping, COARSE_TOP, MAP_COLOUR, MAP_DEPTH, MAP_NORMAL, MAP_SURFACE,
 };
 use rayon::prelude::*;
 
@@ -173,11 +172,23 @@ fn fetch(impostor: &Impostor, map: usize, level: u32, cell: [u32; 2], uv: Vec2) 
     })
 }
 
-/// March `origin + direction * t` against view `cell`.
+/// What a march read: the atlas depth samples of its steps (a crossing's
+/// refinement not counted) and the skip grid cells it looked up.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MarchWork {
+    pub samples: u32,
+    pub lookups: u32,
+}
+
+/// March `origin + direction * t` against view `cell`, with the atlas's skip
+/// grids when `coarse` has them (`impostor_trace_lod` in `impostor_march.wgsl`,
+/// statement for statement).
 #[allow(clippy::too_many_arguments)]
 fn march(
     impostor: &Impostor,
     bounds: &[FrameBounds],
+    coarse: Option<&CoarseDepth>,
+    work: &mut MarchWork,
     level: u32,
     cell: [u32; 2],
     origin: Vec3,
@@ -218,9 +229,46 @@ fn march(
     let dt = (t1 - t0) / steps as f32;
     let mut previous = t0;
     let mut was_solid = false;
+    // The loop is the march whatever the grids hold: a sample they show
+    // cannot be solid is taken as not solid without reading the atlas.
+    let grids = coarse.and_then(|coarse| coarse.grids(level).map(|grids| (coarse, grids)));
+    let mut free_end = 0u32;
+    let (mut top_until, mut fine_until) = (-1e30f32, -1e30f32);
     for i in 0..=steps {
         let t = t0 + dt * i as f32;
-        let is_solid = solid(a + b * t);
+        let mut known_free = i < free_end;
+        if let Some((coarse, (fine, top))) = grids.filter(|_| !known_free && t > fine_until) {
+            if inside(a + b * t) {
+                let mut skip = Skip::default();
+                if t > top_until {
+                    skip = coarse.test(d, level, cell, top, coarse.cell * COARSE_TOP, a, b, t, t1, SHELL);
+                    work.lookups += 1;
+                    if !skip.free {
+                        top_until = skip.until;
+                    }
+                }
+                if !skip.free {
+                    skip = coarse.test(d, level, cell, fine, coarse.cell, a, b, t, t1, SHELL);
+                    work.lookups += 1;
+                    if !skip.free {
+                        fine_until = skip.until;
+                    }
+                }
+                if skip.free {
+                    // Every sample up to `until`, this one included.
+                    let last = (((skip.until - t0) / dt).clamp(0.0, steps as f32) as u32).clamp(i, steps);
+                    free_end = last + 1;
+                    known_free = true;
+                    if free_end > steps {
+                        break;
+                    }
+                }
+            }
+        }
+        let is_solid = !known_free && {
+            work.samples += 1;
+            solid(a + b * t)
+        };
         // Only a free-to-solid crossing is a surface: a ray that enters the
         // box behind the baked depth would otherwise hit extruded walls.
         if is_solid && !was_solid && i > 0 {
@@ -335,6 +383,39 @@ pub fn sample(
     direction: Vec3,
     random: [f32; 4],
 ) -> Option<Shade> {
+    sample_skipping(impostor, bounds, None, level, reconstruction, origin, direction, random).0
+}
+
+/// [`sample`] with the atlas's skip grids (`None`: without), and what the
+/// march read. The sample is the same with and without them.
+#[allow(clippy::too_many_arguments)]
+pub fn sample_skipping(
+    impostor: &Impostor,
+    bounds: &[FrameBounds],
+    coarse: Option<&CoarseDepth>,
+    level: u32,
+    reconstruction: Reconstruction,
+    origin: Vec3,
+    direction: Vec3,
+    random: [f32; 4],
+) -> (Option<Shade>, MarchWork) {
+    let mut work = MarchWork::default();
+    let shade = sample_counted(impostor, bounds, coarse, &mut work, level, reconstruction, origin, direction, random);
+    (shade, work)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sample_counted(
+    impostor: &Impostor,
+    bounds: &[FrameBounds],
+    coarse: Option<&CoarseDepth>,
+    work: &mut MarchWork,
+    level: u32,
+    reconstruction: Reconstruction,
+    origin: Vec3,
+    direction: Vec3,
+    random: [f32; 4],
+) -> Option<Shade> {
     let d = &impostor.desc;
     // A texel of margin, so that flat meshes still have a box to march.
     let pad = Vec3::splat(2.0 * d.radius / d.square as f32);
@@ -362,8 +443,90 @@ pub fn sample(
         }
     };
     let threshold = 0.03 + 0.94 * random[1];
-    let (t, uv) = march(impostor, bounds, level, cell, origin, direction, range, threshold)?;
+    let (t, uv) = march(impostor, bounds, coarse, work, level, cell, origin, direction, range, threshold)?;
     Some(shade(impostor, level, cell, uv, t, [random[2], random[3]]))
+}
+
+/// What [`check_skip`] found over its rays.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SkipCheck {
+    pub rays: u32,
+    pub hits: u32,
+    /// Rays whose march read no atlas sample with the grids.
+    pub dismissed: u32,
+    /// Atlas depth samples of the marches' steps without the grids, and with.
+    pub samples_plain: u64,
+    pub samples_skipping: u64,
+    /// Grid cells looked up.
+    pub lookups: u64,
+}
+
+/// Marches `rays` random rays through the atlas's box, at every level it
+/// has, with `coarse` and without, and holds the two to the same answer bit
+/// for bit: the grids may only save reads. A ray the grids would wrongly
+/// dismiss, or start past its hit, is a ray that answers differently. `Err`
+/// names the first ray that does.
+pub fn check_skip(
+    impostor: &Impostor,
+    bounds: &[FrameBounds],
+    coarse: &CoarseDepth,
+    rays: u32,
+    seed: u32,
+) -> Result<SkipCheck, String> {
+    let d = &impostor.desc;
+    let levels = (impostor.levels.len() as u32).min(d.mips).max(1);
+    let one = |index: u32| -> Result<SkipCheck, String> {
+        let mut state = hash(index ^ seed.wrapping_mul(0x9e37_79b9));
+        let mut next = || random(&mut state);
+        // From anywhere around (inside the box too), towards a point of the box.
+        let y = 2.0 * next() - 1.0;
+        let angle = std::f32::consts::TAU * next();
+        let r = (1.0 - y * y).sqrt();
+        let from = Vec3::new(r * angle.cos(), y, r * angle.sin());
+        let origin = d.center + from * (d.radius * (0.2 + 4.0 * next()));
+        let at = Vec3::new(next(), next(), next());
+        let target = d.bounds_min + (d.bounds_max - d.bounds_min) * at;
+        let direction = (target - origin).normalize_or(Vec3::NEG_Y);
+        let xi = [next(), next(), next(), next()];
+        let level = index % levels;
+        let reconstruction = Reconstruction::Stochastic;
+        let (plain, plain_work) = sample_skipping(impostor, bounds, None, level, reconstruction, origin, direction, xi);
+        let (skipping, work) =
+            sample_skipping(impostor, bounds, Some(coarse), level, reconstruction, origin, direction, xi);
+        let bits = |shade: Option<Shade>| {
+            shade.map(|s| (s.t.to_bits(), s.albedo.to_array().map(f32::to_bits), s.normal.to_array().map(f32::to_bits)))
+        };
+        if bits(plain) != bits(skipping) {
+            return Err(format!(
+                "ray {index} (level {level}, origin {origin}, direction {direction}, xi {xi:?}): {plain:?} without \
+                 the skip grids, {skipping:?} with them"
+            ));
+        }
+        if work.samples > plain_work.samples {
+            return Err(format!("ray {index}: {} samples with the grids, {} without", work.samples, plain_work.samples));
+        }
+        Ok(SkipCheck {
+            rays: 1,
+            hits: u32::from(plain.is_some()),
+            dismissed: u32::from(work.samples == 0),
+            samples_plain: u64::from(plain_work.samples),
+            samples_skipping: u64::from(work.samples),
+            lookups: u64::from(work.lookups),
+        })
+    };
+    (0..rays)
+        .into_par_iter()
+        .map(one)
+        .try_reduce(SkipCheck::default, |a, b| {
+            Ok(SkipCheck {
+                rays: a.rays + b.rays,
+                hits: a.hits + b.hits,
+                dismissed: a.dismissed + b.dismissed,
+                samples_plain: a.samples_plain + b.samples_plain,
+                samples_skipping: a.samples_skipping + b.samples_skipping,
+                lookups: a.lookups + b.lookups,
+            })
+        })
 }
 
 /// An orthographic view of the whole mesh.
@@ -535,3 +698,91 @@ pub fn difference(mesh: &[Pixel], impostor: &[Pixel]) -> Difference {
     }
 }
 
+
+#[cfg(test)]
+mod skip_tests {
+    use super::*;
+    use helio_impostor_format::ImpostorDesc;
+
+    /// An atlas of blobs: in every view a few discs of leaves at their own
+    /// depths with ragged coverage, on uncovered texels of one far depth, and
+    /// the same picture at each level.
+    fn blobs(mapping: ViewMapping, frame: [u32; 2], mips: u32) -> Impostor {
+        let desc = ImpostorDesc {
+            mapping,
+            grid: 6,
+            frame,
+            square: frame[0].max(frame[1]),
+            mips,
+            center: Vec3::new(0.5, 4.0, -1.0),
+            radius: 5.0,
+            bounds_min: Vec3::new(-2.5, 0.0, -4.0),
+            bounds_max: Vec3::new(3.5, 8.0, 2.0),
+        };
+        let levels = (0..mips)
+            .map(|level| {
+                let (fw, fh) = (frame[0] >> level, frame[1] >> level);
+                let width = desc.grid * fw;
+                let depth: Vec<[u8; 4]> = (0..desc.level_texels(level) as u32)
+                    .map(|n| {
+                        let (x, y) = (n % width, n / width);
+                        let view = (y / fh) * desc.grid + x / fw;
+                        let uv = Vec2::new(((x % fw) as f32 + 0.5) / fw as f32, ((y % fh) as f32 + 0.5) / fh as f32);
+                        let mut texel = [20u8, 0, 0, 0];
+                        for blob in 0..4u32 {
+                            let mut state = hash(view * 16 + blob);
+                            let centre = Vec2::new(0.2 + 0.6 * random(&mut state), 0.2 + 0.6 * random(&mut state));
+                            let size = 0.05 + 0.15 * random(&mut state);
+                            let depth = 60.0 + 150.0 * random(&mut state);
+                            let from = (uv - centre).length() / size;
+                            if from < 1.0 {
+                                let ragged = hash(n ^ (level << 28) ^ (blob << 20)) % 256;
+                                let coverage = ((1.0 - from) * 400.0).min(255.0) as u32 * (128 + ragged / 2) / 255;
+                                if coverage as u8 >= texel[1] {
+                                    texel = [(depth + 30.0 * (1.0 - from * from)) as u8, coverage as u8, 0, 0];
+                                }
+                            }
+                        }
+                        texel
+                    })
+                    .collect();
+                let other = |value: u8| vec![[value; 4]; desc.level_texels(level)];
+                [other(180), depth, other(128), other(200)]
+            })
+            .collect();
+        Impostor { desc, levels }
+    }
+
+    #[test]
+    fn the_skip_grids_change_no_sample_and_save_reads() {
+        for (mapping, frame, mips) in [
+            (ViewMapping::Hemisphere, [64, 64], 3),
+            (ViewMapping::Sphere, [48, 80], 2),
+            // Frames that are not whole cells, and a level smaller than a top cell.
+            (ViewMapping::Hemisphere, [40, 20], 2),
+        ] {
+            let impostor = blobs(mapping, frame, mips);
+            let bounds = frame_bounds(&impostor);
+            let coarse = CoarseDepth::of(&impostor);
+            let found = check_skip(&impostor, &bounds, &coarse, 200_000, 7).unwrap_or_else(|error| panic!("{error}"));
+            println!("{frame:?}: {found:?}");
+            assert!(found.hits > found.rays / 100, "the rays meet the blobs: {found:?}");
+            assert!(found.hits < found.rays, "and miss them: {found:?}");
+            assert!(found.dismissed > 0, "{found:?}");
+            assert!(found.samples_skipping < found.samples_plain, "{found:?}");
+        }
+    }
+
+    #[test]
+    fn grids_that_hide_a_surface_are_caught() {
+        // The check is only worth its name if wrong grids fail it: every cell emptied.
+        let impostor = blobs(ViewMapping::Hemisphere, [64, 64], 2);
+        let bounds = frame_bounds(&impostor);
+        let mut coarse = CoarseDepth::of(&impostor);
+        let header = 2 * impostor.desc.mips as usize;
+        for word in &mut coarse.words[header..] {
+            *word = 0x00ff_00ff;
+        }
+        assert!(check_skip(&impostor, &bounds, &coarse, 20_000, 7).is_err());
+    }
+}

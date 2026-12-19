@@ -96,7 +96,25 @@ pub fn jobs(task: &TaskContext, project: &Path, asset: &Path) -> Result<Vec<Job>
         return Ok(Vec::new());
     };
     if ready.store.is_current(identity) {
-        return Ok(Vec::new());
+        // A current atlas stored before the march's skip grids existed: they are made from the
+        // stored file alone, so the game that ships it skips empty space too. No bake, no device.
+        if !ready.store.lacks_skip_grids() {
+            return Ok(Vec::new());
+        }
+        let (store, name) = (ready.store, stage.name.clone());
+        return Ok(vec![Job::new(
+            format!(
+                "impostor-skip:{:032x}:{:032x}",
+                identity.content, identity.materials
+            ),
+            format!("Prepare impostor skip grid: {name}"),
+            move |task| {
+                task.set_phase(format!("{name}: making the atlas's skip grids"));
+                let written = store.add_skip_grids()?;
+                task.info(if written { "skip grids stored with the atlas" } else { "the atlas already had its skip grids" });
+                Ok(())
+            },
+        )]);
     }
     Ok(vec![Job::new(
         format!(

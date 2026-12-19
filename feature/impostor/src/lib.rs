@@ -67,7 +67,10 @@ pub struct GpuImpostorDesc {
     pub mips: u32,
     /// The atlas level the material map's first level is.
     pub surface_level: u32,
-    pub _pad: [u32; 3],
+    /// Texels a side of a cell of the skip grids the march reads; 0: none, or
+    /// the skip is off ([`AtlasGpu::set_coarse_skip`]).
+    pub coarse: u32,
+    pub _pad: [u32; 2],
 }
 
 impl GpuImpostorDesc {
@@ -96,7 +99,8 @@ impl From<&ImpostorDesc> for GpuImpostorDesc {
             square: d.square,
             mips: d.mips,
             surface_level: 0,
-            _pad: [0; 3],
+            coarse: 0,
+            _pad: [0; 2],
         }
     }
 }
@@ -270,6 +274,13 @@ pub struct AtlasGpu {
     uniform: wgpu::Buffer,
     /// The views' [`FrameBounds`] (`impostor_bounds` of the march).
     bounds: wgpu::Buffer,
+    /// The skip grids (`impostor_coarse` of the march); a word when the atlas
+    /// has none.
+    coarse: wgpu::Buffer,
+    /// Texels a side of a skip grid cell; 0: the atlas has no grids.
+    coarse_cell: u32,
+    /// What the description's `coarse` holds now ([`Self::set_coarse_skip`]).
+    coarse_bound: std::sync::atomic::AtomicU32,
     sampler: wgpu::Sampler,
     desc: ImpostorDesc,
     layout: AtlasLayout,
@@ -419,11 +430,26 @@ impl AtlasGpu {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        // The grids are used from the first frame; `set_coarse_skip` turns them off.
+        let coarse_cell = texels.coarse.as_ref().map_or(0, |coarse| coarse.cell);
         queue.write_buffer(
             &uniform,
             0,
-            bytemuck::bytes_of(&GpuImpostorDesc::with_surface_level(&desc, texels.surface_level())),
+            bytemuck::bytes_of(&GpuImpostorDesc {
+                coarse: coarse_cell,
+                ..GpuImpostorDesc::with_surface_level(&desc, texels.surface_level())
+            }),
         );
+        // A binding is never empty: one word that nothing reads.
+        const NO_GRIDS: &[u32] = &[0];
+        let grids = texels.coarse.as_ref().map_or(NO_GRIDS, |coarse| coarse.words.as_slice());
+        let coarse = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Impostor Skip Grids"),
+            size: std::mem::size_of_val(grids) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&coarse, 0, bytemuck::cast_slice(grids));
         let views = (desc.grid * desc.grid) as usize;
         let mut boxes = texels.bounds.clone();
         // An atlas without bounds marches its whole box.
@@ -452,6 +478,9 @@ impl AtlasGpu {
             textures,
             uniform,
             bounds,
+            coarse,
+            coarse_cell,
+            coarse_bound: std::sync::atomic::AtomicU32::new(coarse_cell),
             sampler,
             desc,
             layout,
@@ -550,6 +579,27 @@ impl AtlasGpu {
         written
     }
 
+    /// Whether the march uses this atlas's skip grids (`impostors.coarse_skip`):
+    /// writes the description's `coarse` when it changes. An atlas without
+    /// grids marches without them either way. The atlas is shared by every
+    /// renderer on its device, which all read the one project setting.
+    pub fn set_coarse_skip(&self, queue: &wgpu::Queue, on: bool) {
+        use std::sync::atomic::Ordering;
+        let wanted = if on { self.coarse_cell } else { 0 };
+        if self.coarse_bound.swap(wanted, Ordering::Relaxed) != wanted {
+            queue.write_buffer(
+                &self.uniform,
+                std::mem::offset_of!(GpuImpostorDesc, coarse) as u64,
+                bytemuck::bytes_of(&wanted),
+            );
+        }
+    }
+
+    /// Bytes of the skip grids on the device (0: none).
+    pub fn coarse_bytes(&self) -> u64 {
+        if self.coarse_cell == 0 { 0 } else { self.coarse.size() }
+    }
+
     /// Whether every texel is on the GPU.
     pub fn is_complete(&self) -> bool {
         self.upload
@@ -620,6 +670,15 @@ impl ImpostorAtlas {
                         min_binding_size: None,
                     },
                 ),
+                // `impostor_coarse`.
+                entry(
+                    7,
+                    wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                ),
             ],
         })
     }
@@ -665,6 +724,10 @@ impl ImpostorAtlas {
         entries.push(wgpu::BindGroupEntry {
             binding: 2 + MAPS as u32,
             resource: gpu.bounds.as_entire_binding(),
+        });
+        entries.push(wgpu::BindGroupEntry {
+            binding: 3 + MAPS as u32,
+            resource: gpu.coarse.as_entire_binding(),
         });
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Impostor Atlas"),

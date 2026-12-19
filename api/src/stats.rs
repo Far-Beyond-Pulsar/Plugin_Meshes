@@ -45,6 +45,11 @@ pub const IMPOSTOR_FRAGMENTS: &str = "meshes.impostor.fragments";
 pub const IMPOSTOR_PIXELS: &str = "meshes.impostor.pixels";
 /// March steps of the marched fragments, summed (the same estimate).
 pub const IMPOSTOR_MARCH_STEPS: &str = "meshes.impostor.march_steps";
+/// Skip grid cells the marched fragments looked up (`impostors.coarse_skip`; the same estimate). With the grids
+/// a march step counts in `march_steps` only when it read the atlas.
+pub const IMPOSTOR_COARSE_LOOKUPS: &str = "meshes.impostor.coarse_lookups";
+/// Marched fragments the skip grids dismissed without one read of the atlas (the same estimate).
+pub const IMPOSTOR_COARSE_DISMISSED: &str = "meshes.impostor.coarse_dismissed";
 /// Instances drawn from their atlas into the shadow faces of the last
 /// measured caster cull.
 pub const IMPOSTOR_SHADOW_CASTERS: &str = "meshes.impostor.shadow_casters";

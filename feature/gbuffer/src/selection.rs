@@ -196,6 +196,13 @@ impl RenderPass for SelectionSelectPass {
         self.editor = enabled;
     }
 
+    /// A member only in the editor: outside it the selection mask phase
+    /// (the clear, every kind's mask drawer and the outline) records nothing,
+    /// and all of them leave together, so the mask has no reader left.
+    fn is_member(&mut self, _scene: &mut helio_core::SceneContent<'_>) -> bool {
+        self.editor
+    }
+
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
         let capacity = ctx
             .registry
@@ -422,6 +429,13 @@ impl RenderPass for SelectionMaskPass {
 
     fn set_editor_mode(&mut self, enabled: bool) {
         self.editor = enabled;
+    }
+
+    /// A member only in the editor: outside it the selection mask phase
+    /// (the clear, every kind's mask drawer and the outline) records nothing,
+    /// and all of them leave together, so the mask has no reader left.
+    fn is_member(&mut self, _scene: &mut helio_core::SceneContent<'_>) -> bool {
+        self.editor
     }
 
     fn render_pass_descriptor_with_storage<'a>(

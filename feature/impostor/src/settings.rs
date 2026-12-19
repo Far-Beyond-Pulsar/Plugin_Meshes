@@ -8,7 +8,8 @@
 //! steps (40) and the baked occlusion (6 rays, reach 0.15 radii) to the
 //! references' values (`.agents/FOLIAGE_STORED_PLAN.md`, "Divergence ledger").
 //! The sections:
-//! Selection (which meshes draw as impostors), Quality (the march), Bake (what
+//! Selection (which meshes draw as impostors), Quality (the march, and whether it
+//! skips empty atlas space: `coarse_skip`, live, the same picture on or off), Bake (what
 //! an atlas holds: a change bakes every atlas again), Memory, Shadows and
 //! Debug.
 
@@ -128,6 +129,13 @@ pub static IMPOSTORS: Group = Group {
             true,
             "Read colour, normal and material from the two atlas levels around a pixel's size and blend them, instead of one whole level a mesh: no step in sharpness as a mesh moves away, three more texture reads a hit. The march's depth stays on the nearest whole level. Changing it rebuilds the renderer",
         ),
+        live(toggle(
+            "coarse_skip",
+            "Skip Empty Atlas Space",
+            QUALITY,
+            true,
+            "A march looks its ray up in a coarse grid of each view's depths (stored with the atlas, about a hundredth of its size) and reads the atlas only where the ray can meet a surface: a ray that misses the plant costs one or two small reads instead of its whole march. The picture is the same, bit for bit, on or off; off is for measuring what it saves. An atlas stored without the grid marches as if this were off until it is prepared again",
+        )),
         // ── Bake ────────────────────────────────────────────────────────────
         live(integer(
             "bake_views",
@@ -288,7 +296,7 @@ pub static IMPOSTORS: Group = Group {
             "Count Impostor Pixels",
             DEBUG,
             false,
-            "Count the impostors' marched fragments, shaded pixels and march samples into the frame statistics (an estimate from one fragment in sixteen). Some GPU time while on; the impostor debug views the drawer paints count too",
+            "Count the impostors' marched fragments, shaded pixels, march samples, skip grid lookups and the fragments the skip grid dismissed into the frame statistics (an estimate from one fragment in sixteen). Some GPU time while on; the impostor debug views the drawer paints count too",
         )),
     ],
 };
@@ -361,6 +369,8 @@ pub struct ImpostorSettings {
     /// Metres past which stored foliage impostors draw as a rectangle, not a box; 0: never.
     pub far_quad_distance: f32,
     pub drawn_leaf_normals: bool,
+    /// Marches use their atlas's skip grids (`CoarseDepth`).
+    pub coarse_skip: bool,
     pub march: ImpostorMarch,
     pub bake: ImpostorBakeSettings,
     pub cast_shadows: bool,
@@ -392,6 +402,7 @@ impl ImpostorSettings {
             draw_distance: whole("draw_distance") as f32,
             far_quad_distance: whole("far_quad_distance") as f32,
             drawn_leaf_normals: settings.bool("drawn_leaf_normals"),
+            coarse_skip: settings.bool("coarse_skip"),
             march: ImpostorMarch {
                 shell: settings.number("depth_shell") as f32,
                 max_steps: whole("max_march_steps") as u32,
@@ -471,6 +482,7 @@ mod tests {
         assert_eq!(s.draw_distance, 0.0);
         assert_eq!(s.far_quad_distance, 192.0);
         assert!(s.drawn_leaf_normals);
+        assert!(s.coarse_skip);
         // The march's constants as `impostor_views.wgsl` and
         // `impostor_march.wgsl` declare them.
         assert_eq!(
@@ -551,6 +563,7 @@ mod tests {
             ("mip_bias", Value::Number(0.0)),
             ("trilinear", Value::Bool(false)),
             ("settle_magnified_coverage", Value::Bool(false)),
+            ("coarse_skip", Value::Bool(false)),
             ("bake_views", Value::Number(16.0)),
             ("bake_resolution", Value::Number(448.0)),
             ("bake_texel_cm", Value::Number(8.0)),
@@ -628,7 +641,7 @@ mod tests {
             assert!(rebuilds(key), "{key}");
         }
         // Read by the host each frame.
-        for key in ["drawn_leaf_normals", "bake_batches_per_submission", "bakes_at_once",
+        for key in ["drawn_leaf_normals", "coarse_skip", "bake_batches_per_submission", "bakes_at_once",
             "atlas_upload_mb", "atlas_budget_mb", "atlas_compression", "cast_shadows", "bake_views", "bake_resolution", "bake_texel_cm", "bake_max_resolution",
             "bake_views_from", "bake_supersample", "bake_occlusion_rays", "bake_occlusion_range", "bake_visibility_rays", "traced_shadow_block", "count_pixels"] {
             assert!(!rebuilds(key), "{key}");

@@ -274,6 +274,7 @@ pub fn with_impostors(
 ) -> helio::RendererConfig {
     runtime.set_drawn_leaf_normals(settings.drawn_leaf_normals);
     runtime.set_cast_shadows(settings.cast_shadows);
+    runtime.set_coarse_skip(settings.coarse_skip);
     runtime.set_count_pixels(settings.count_pixels);
     runtime.set_upload_budget(settings.atlas_upload_bytes);
     runtime.set_traced_shadows(settings.traced_shadows);

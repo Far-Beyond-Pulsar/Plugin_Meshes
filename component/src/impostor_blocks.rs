@@ -13,15 +13,40 @@
 //! per map (x MAPS)   u32 format (0 RGBA8, 1 BC7, 2 BC5), u32 first level, u32 levels,
 //!                    per level: u64 bytes, the bytes
 //! u32           views with bounds, then that many FrameBounds
+//! optional      the march's skip grids (`helio_impostor_format::CoarseDepth`): its words (u32 each),
+//!               then 16 bytes: u32 words, u32 cell, u32 SKIP_VERSION, "PIMK"
 //! ```
+//!
+//! The skip grids were added after files of this form existed, as a trailing section: a file that
+//! ends after the bounds is valid and marches without them, `BLOCKS_VERSION` and the atlas's
+//! identity are unchanged, and nothing is baked again. The section ends in its own description so
+//! that whether a file has it is a read of its last 16 bytes ([`has_skip_grids`]). The grids are made
+//! from the stored depth blocks alone (`AtlasTexels::coarse_depth`): a bake writes them, and a file
+//! without them gets them from the preparer (`impostor_prepare`) or the editor's first load.
 
 use helio_impostor_format::{
-    decode_header, encode_header, has_magic, FrameBounds, Identity, MAGIC_BLOCKS, MAPS,
+    decode_header, encode_header, has_magic, CoarseDepth, FrameBounds, Identity, MAGIC_BLOCKS, MAPS,
 };
 use helio_pass_impostor::{AtlasMap, AtlasTexels, TexelFormat};
 
 /// Bumps whenever the layout after the header changes.
 const BLOCKS_VERSION: u32 = 1;
+
+/// Bumps whenever what the skip grids mean or how they are laid out changes. A section of another
+/// version is passed over (the atlas marches without it) and made again.
+const SKIP_VERSION: u32 = 1;
+/// What a file with skip grids ends in.
+const SKIP_MAGIC: &[u8; 4] = b"PIMK";
+/// Bytes of the description a skip grid section ends in.
+pub(crate) const SKIP_TAIL: usize = 16;
+
+/// Whether a file of this form ending in `tail` (its last [`SKIP_TAIL`] bytes) has skip grids of
+/// this version.
+pub(crate) fn has_skip_grids(tail: &[u8]) -> bool {
+    tail.len() == SKIP_TAIL
+        && &tail[12..] == SKIP_MAGIC
+        && tail[8..12] == SKIP_VERSION.to_le_bytes()
+}
 
 /// Whether `bytes` are an atlas in this form.
 pub(crate) fn is_blocks(bytes: &[u8]) -> bool {
@@ -71,6 +96,13 @@ pub(crate) fn encode_blocks(texels: &AtlasTexels, identity: Identity) -> Vec<u8>
     }
     out.extend_from_slice(&(texels.bounds.len() as u32).to_le_bytes());
     out.extend_from_slice(bytemuck::cast_slice(&texels.bounds));
+    if let Some(coarse) = &texels.coarse {
+        out.extend_from_slice(bytemuck::cast_slice(&coarse.words));
+        for word in [coarse.words.len() as u32, coarse.cell, SKIP_VERSION] {
+            out.extend_from_slice(&word.to_le_bytes());
+        }
+        out.extend_from_slice(SKIP_MAGIC);
+    }
     out
 }
 
@@ -138,7 +170,31 @@ pub(crate) fn decode_blocks(bytes: &[u8]) -> Result<(AtlasTexels, Identity), Str
         .map(bytemuck::pod_read_unaligned::<FrameBounds>)
         .collect();
     let maps: [AtlasMap; MAPS] = maps.try_into().map_err(|_| "the atlas's maps")?;
-    Ok((AtlasTexels { desc, maps, bounds }, identity))
+    // What follows the bounds is the skip grids or nothing. A section of another version is not
+    // read; one of this version that does not fit the shape is damage, and the file is refused.
+    let rest = at.0;
+    let coarse = if rest.is_empty() {
+        None
+    } else {
+        if rest.len() < SKIP_TAIL || &rest[rest.len() - 4..] != SKIP_MAGIC {
+            return Err("the atlas file has bytes after its views that are no skip grids".into());
+        }
+        let (grids, tail) = rest.split_at(rest.len() - SKIP_TAIL);
+        let word = |i: usize| u32::from_le_bytes(tail[i * 4..i * 4 + 4].try_into().expect("4 bytes"));
+        if word(2) != SKIP_VERSION {
+            None
+        } else {
+            if grids.len() as u64 != u64::from(word(0)) * 4 {
+                return Err("the atlas's skip grids are not the size they say".into());
+            }
+            let words = grids
+                .chunks_exact(4)
+                .map(|w| u32::from_le_bytes(w.try_into().expect("4 bytes")))
+                .collect();
+            Some(CoarseDepth::from_words(&desc, word(1), words)?)
+        }
+    };
+    Ok((AtlasTexels { desc, maps, bounds, coarse }, identity))
 }
 
 #[cfg(test)]
@@ -189,6 +245,54 @@ mod tests {
         let raw = helio_impostor_format::encode(&impostor, IDENTITY);
         assert!(bytes.len() < raw.len() / 2, "{} against {}", bytes.len(), raw.len());
         assert!(!is_blocks(&raw), "the two forms tell apart");
+    }
+
+    #[test]
+    fn the_skip_grids_round_trip_and_a_file_without_them_is_still_read() {
+        let texels = gpu_texels(&atlas(), true);
+        assert!(texels.coarse.is_some(), "a bake's texels come with their grids");
+        let bytes = encode_blocks(&texels, IDENTITY);
+        assert!(has_skip_grids(&bytes[bytes.len() - SKIP_TAIL..]));
+        assert_eq!(decode_blocks(&bytes).unwrap().0.coarse, texels.coarse);
+        // A file written before the grids existed: the same bytes without the section.
+        let old = AtlasTexels { coarse: None, ..texels.clone() };
+        let old_bytes = encode_blocks(&old, IDENTITY);
+        assert_eq!(old_bytes[..], bytes[..old_bytes.len()], "the section only follows what was there");
+        assert!(!has_skip_grids(&old_bytes[old_bytes.len() - SKIP_TAIL..]));
+        assert_eq!(decode_blocks(&old_bytes).unwrap().0, old);
+        // The grids are a few percent of this tiny atlas and far less of a real one (a cell of 16 bits
+        // per 64 texels of 4 bytes).
+        assert!(bytes.len() - old_bytes.len() == texels.coarse.as_ref().unwrap().words.len() * 4 + SKIP_TAIL);
+    }
+
+    #[test]
+    fn damaged_skip_grids_are_refused_and_another_version_s_are_passed_over() {
+        let texels = gpu_texels(&atlas(), true);
+        let bytes = encode_blocks(&texels, IDENTITY);
+        let end = bytes.len();
+        // A word of the grids lost: the tail no longer says their size.
+        let mut short = bytes.clone();
+        short.drain(end - SKIP_TAIL - 4..end - SKIP_TAIL);
+        assert!(decode_blocks(&short).is_err());
+        // The count, the cell size or a level's start changed: not this shape's grids.
+        for at in [end - 16, end - 12] {
+            let mut wrong = bytes.clone();
+            wrong[at] ^= 1;
+            assert!(decode_blocks(&wrong).is_err(), "byte {at}");
+        }
+        let grids = end - SKIP_TAIL - texels.coarse.as_ref().unwrap().words.len() * 4;
+        let mut moved = bytes.clone();
+        moved[grids] ^= 1;
+        assert!(decode_blocks(&moved).is_err(), "a level's grid elsewhere");
+        // Trailing bytes that are no section.
+        let mut junk = bytes[..grids].to_vec();
+        junk.extend_from_slice(&[0; 20]);
+        assert!(decode_blocks(&junk).is_err());
+        // Another version: the atlas is read and marches without grids.
+        let mut other = bytes.clone();
+        other[end - 8] ^= 2;
+        assert!(!has_skip_grids(&other[end - SKIP_TAIL..]));
+        assert_eq!(decode_blocks(&other).unwrap().0, AtlasTexels { coarse: None, ..texels });
     }
 
     #[test]

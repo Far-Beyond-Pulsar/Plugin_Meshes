@@ -22,7 +22,7 @@ use helio_impostor_format::{decode_header, MAGIC_BLOCKS, MAGIC_RAW};
 use helio_pass_impostor::AtlasTexels;
 
 use crate::components::{StaticMeshComponent, StaticMeshMaterialSlot};
-use crate::impostor_blocks::{decode_blocks, encode_blocks, is_blocks};
+use crate::impostor_blocks::{decode_blocks, encode_blocks, has_skip_grids, is_blocks, SKIP_TAIL};
 
 /// What every atlas file beside a mesh ends in.
 const SUFFIX: &str = ".impostor";
@@ -199,6 +199,11 @@ impl Store {
 
     /// The stored atlas as a renderer uploads it, if one is current and is in the compressed form
     /// ([`crate::impostor_blocks`]): one read, nothing to decode or encode.
+    ///
+    /// Where assets are prepared (the editor and packaging, feature `prepare`), a current file stored before the march's skip grids existed gets them
+    /// here, once, and is written back with them (as an old RGBA8 file is converted once when it is
+    /// read): the grids are made from the stored depth blocks alone. A shipped game takes what came
+    /// with it and marches without grids when none did.
     pub fn load_blocks(&self, identity: Identity) -> Option<AtlasTexels> {
         let path = self.beside.as_ref()?;
         let bytes = engine_fs::virtual_fs::read_file(path).ok()?;
@@ -212,13 +217,81 @@ impl Store {
                 } else {
                     stored.content == identity.content && stored.materials == identity.materials
                 };
-                current.then_some(texels)
+                current.then(|| {
+                    // Only where assets are prepared: a game built without the preparer writes nothing.
+                    if self.shipped || !cfg!(feature = "prepare") || texels.coarse.is_some() {
+                        texels
+                    } else {
+                        self.with_skip_grids(path, texels, stored)
+                    }
+                })
             }
             Err(error) => {
                 tracing::warn!("impostor: {} is not read ({error})", path.display());
                 None
             }
         }
+    }
+
+    /// `texels`, read from the file at `path` that holds no skip grids, with them, and the file
+    /// written again with them under the identity it had. A failure to write costs the making again.
+    fn with_skip_grids(&self, path: &Path, texels: AtlasTexels, stored: Identity) -> AtlasTexels {
+        let started = std::time::Instant::now();
+        let texels = texels.with_coarse();
+        let Some(coarse) = &texels.coarse else {
+            return texels;
+        };
+        tracing::info!(
+            "impostor: skip grids of {} made in {:.0} ms ({} KiB beside {} KiB of texels)",
+            path.display(),
+            started.elapsed().as_secs_f64() * 1000.0,
+            coarse.bytes() / 1024,
+            texels.bytes() / 1024
+        );
+        if let Err(error) = write(path, &encode_blocks(&texels, stored)) {
+            tracing::warn!("impostor: {} is not written ({error})", path.display());
+        }
+        texels
+    }
+
+    /// Whether the atlas beside the mesh is in the compressed form and holds no skip grids of this
+    /// version (`impostor_blocks`): reads the header and the last bytes only.
+    pub fn lacks_skip_grids(&self) -> bool {
+        use std::io::{Read, Seek, SeekFrom};
+        let Some(path) = &self.beside else {
+            return false;
+        };
+        let Ok(mut file) = engine_fs::virtual_fs::open_read(path) else {
+            return false;
+        };
+        let mut head = vec![0u8; helio_impostor_format::HEAD_BYTES];
+        if file.read_exact(&mut head).is_err() || !is_blocks(&head) {
+            return false;
+        }
+        let mut tail = [0u8; SKIP_TAIL];
+        let read = file
+            .seek(SeekFrom::End(-(SKIP_TAIL as i64)))
+            .and_then(|_| file.read_exact(&mut tail));
+        read.is_ok() && !has_skip_grids(&tail)
+    }
+
+    /// Gives the compressed atlas beside the mesh its skip grids if it holds none: the preparer's
+    /// second job (`impostor_prepare::jobs`), which reads the stored file and no mesh, material or
+    /// device. Whether the file was written.
+    pub fn add_skip_grids(&self) -> Result<bool, String> {
+        let path = self.beside.as_ref().ok_or("the atlas has no file beside its mesh")?;
+        let bytes = engine_fs::virtual_fs::read_file(path).map_err(|error| error.to_string())?;
+        let (texels, stored) = decode_blocks(&bytes)?;
+        drop(bytes);
+        if texels.coarse.is_some() {
+            return Ok(false);
+        }
+        let texels = texels.with_coarse();
+        if texels.coarse.is_none() {
+            return Err("the atlas's depth map is in a form skip grids are not made from".into());
+        }
+        write(path, &encode_blocks(&texels, stored))?;
+        Ok(true)
     }
 
     /// Whether an atlas of `identity` is stored, in either form: reads the header only.
@@ -330,6 +403,28 @@ impl Store {
             tracing::warn!("impostor: not saved ({error}); baked again next run");
         }
     }
+}
+
+/// Holds the skip grids of the stored atlas file at `path` (either form; made from its texels when
+/// the file has none) to the reference march over `rays` random rays
+/// (`helio_impostor_bake::reference::check_skip`): what was found, and whether the file held the
+/// grids. `Err` names a ray the grids answer differently. For tests and tools that measure a
+/// project's atlases.
+pub fn check_skip_grids(
+    path: &Path,
+    rays: u32,
+) -> Result<(helio_impostor_bake::reference::SkipCheck, bool), String> {
+    let bytes = engine_fs::virtual_fs::read_file(path).map_err(|error| error.to_string())?;
+    let texels = if is_blocks(&bytes) {
+        decode_blocks(&bytes)?.0
+    } else {
+        AtlasTexels::raw(&decode(&bytes).map_err(|error| error.to_string())?.0)
+    };
+    drop(bytes);
+    let atlas = crate::impostor_host::reference_atlas(texels);
+    let coarse = atlas.coarse.ok_or("the atlas's depth map is in a form skip grids are not made from")?;
+    let found = helio_impostor_bake::reference::check_skip(&atlas.impostor, &atlas.bounds, &coarse, rays, 1)?;
+    Ok((found, atlas.stored_grids))
 }
 
 /// Replaces the file at `path` whole, so a reader never sees part of one.
@@ -450,6 +545,23 @@ mod tests {
         store(false).save_blocks(&texels, baked);
         assert!(std::fs::metadata(&path).unwrap().len() < raw_len);
         assert_eq!(store(false).load_blocks(baked), Some(texels.clone()));
+        // A file stored before the skip grids existed: a game reads it as it is; the preparer's
+        // job, or the editor's first load, gives it the grids of its own blocks, once.
+        let old = AtlasTexels { coarse: None, ..texels.clone() };
+        assert!(texels.coarse.is_some() && !store(false).lacks_skip_grids());
+        store(false).save_blocks(&old, baked);
+        assert!(store(false).lacks_skip_grids());
+        assert_eq!(store(true).load_blocks(baked), Some(old.clone()), "a game changes nothing");
+        assert!(store(false).lacks_skip_grids());
+        assert_eq!(store(false).add_skip_grids(), Ok(true));
+        assert!(!store(false).lacks_skip_grids());
+        assert_eq!(store(false).add_skip_grids(), Ok(false), "once");
+        assert_eq!(store(true).load_blocks(baked), Some(texels.clone()));
+        if cfg!(feature = "prepare") {
+            store(false).save_blocks(&old, baked);
+            assert_eq!(store(false).load_blocks(baked), Some(texels.clone()), "the editor's load makes them");
+            assert!(!store(false).lacks_skip_grids(), "and stores them");
+        }
         assert!(store(false).load(baked).is_none(), "the raw reader leaves it alone");
         assert!(store(false).is_current(baked));
         // The same checks as the raw form: other materials rebake, a game takes the shape.

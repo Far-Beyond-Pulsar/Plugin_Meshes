@@ -73,6 +73,7 @@ struct State {
     revision: u64,
     drawn_leaf_normals: Option<bool>,
     cast_shadows: Option<bool>,
+    coarse_skip: Option<bool>,
     count_pixels: bool,
     traced_shadows: bool,
     traced_rate: u32,
@@ -407,6 +408,18 @@ impl ImpostorRuntime {
         self.state()
             .drawn_leaf_normals
             .unwrap_or_else(|| ImpostorSettings::default().drawn_leaf_normals)
+    }
+
+    /// The live setting (`ImpostorSettings::coarse_skip`): whether marches use
+    /// their atlas's skip grids.
+    pub fn set_coarse_skip(&self, on: bool) {
+        self.state().coarse_skip = Some(on);
+    }
+
+    pub fn coarse_skip(&self) -> bool {
+        self.state()
+            .coarse_skip
+            .unwrap_or_else(|| ImpostorSettings::default().coarse_skip)
     }
 
     /// The live setting (`ImpostorSettings::cast_shadows`).

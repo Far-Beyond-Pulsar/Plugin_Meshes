@@ -21,6 +21,8 @@ struct DrawDebug {
 override STAT_FRAGMENTS: u32 = 0u;
 override STAT_PIXELS: u32 = 0u;
 override STAT_MARCH_STEPS: u32 = 0u;
+override STAT_COARSE_LOOKUPS: u32 = 0u;
+override STAT_COARSE_DISMISSED: u32 = 0u;
 
 // `helio_pass_impostor::views`.
 const VIEW_ORDER: u32 = 148u;
@@ -117,6 +119,14 @@ fn fs_debug(in: DebugVertexOutput) -> GBufferDepthOutput {
     if counted {
         atomicAdd(&stats[STAT_FRAGMENTS], 16u);
         atomicAdd(&stats[STAT_MARCH_STEPS], pixel.hit.steps * 16u);
+        // With the skip grids: the cells looked up, and the fragments they
+        // dismissed whole (a march that read no atlas sample).
+        if pixel.hit.lookups != 0u {
+            atomicAdd(&stats[STAT_COARSE_LOOKUPS], pixel.hit.lookups * 16u);
+            if pixel.hit.steps == 0u {
+                atomicAdd(&stats[STAT_COARSE_DISMISSED], 16u);
+            }
+        }
     }
     if !pixel.hit.hit {
         discard;

@@ -171,3 +171,45 @@ fn the_traced_shadow_shaders_are_valid() {
         validate_resolved(name, &source);
     }
 }
+
+/// The march's skip walk (`impostor_coarse_test`, binding 7 of the atlas's group) is in every program
+/// that marches an atlas through `impostor_trace`, each of which validates above or here, and its
+/// constants are the format crate's, which the grids are built with.
+#[test]
+fn every_marching_shader_has_the_skip_walk_with_the_format_s_constants() {
+    use helio_impostor_format::{COARSE_DEPTH_SLACK, COARSE_GUARD, COARSE_TOP};
+    use helio_pass_impostor::{views, BatchTracer};
+    let march = helio_pass_impostor::MARCH_WGSL;
+    for line in [
+        "@group(1) @binding(7) var<storage, read> impostor_coarse: array<u32>;".to_owned(),
+        format!("const IMPOSTOR_COARSE_TOP: u32 = {COARSE_TOP}u;"),
+        format!("const IMPOSTOR_COARSE_GUARD: f32 = {COARSE_GUARD:?};"),
+        format!("const IMPOSTOR_COARSE_SLACK: f32 = {COARSE_DEPTH_SLACK:?};"),
+        // `ImpostorDesc::coarse`, which `AtlasGpu::set_coarse_skip` writes.
+        "    coarse: u32,".to_owned(),
+    ] {
+        assert!(march.contains(&line), "{line}");
+    }
+    let batch = BatchTracer::shader_source();
+    validate_resolved("impostor_batch", &batch);
+    let shadow = helio_core::shader::resolve_with(&shadow_source(), shadow_snippets()).into_owned();
+    for (name, source) in [
+        ("impostor_gbuffer", draw_source()),
+        ("impostor_gbuffer_conservative", conservative_draw_source()),
+        ("impostor_gbuffer_debug", views::debug_draw_source()),
+        ("impostor_gbuffer_debug_conservative", views::conservative_debug_source()),
+        ("impostor_overlay", views::march_source()),
+        ("impostor_shadow", shadow),
+        ("impostor_batch", batch),
+    ] {
+        assert!(source.contains("fn impostor_coarse_test("), "{name} marches without the skip walk");
+        assert!(source.contains("impostor_coarse[2u * level]"), "{name}");
+    }
+    // The debug programs count the walk's work.
+    let debug = helio_core::shader::resolve_with(&views::debug_draw_source(), &views::view_snippets()).into_owned();
+    assert!(debug.contains("STAT_COARSE_LOOKUPS") && debug.contains("STAT_COARSE_DISMISSED"));
+    validate_resolved("impostor_gbuffer_debug", &debug);
+    let conservative =
+        helio_core::shader::resolve_with(&views::conservative_debug_source(), &views::view_snippets()).into_owned();
+    validate_resolved("impostor_gbuffer_debug_conservative", &conservative);
+}

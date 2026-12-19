@@ -281,6 +281,7 @@ impl RenderHostPart for MeshesHostPart {
                 .runtime()
                 .set_drawn_leaf_normals(live.drawn_leaf_normals);
             self.impostors.runtime().set_cast_shadows(live.cast_shadows);
+            self.impostors.runtime().set_coarse_skip(live.coarse_skip);
             self.impostors.runtime().set_count_pixels(live.count_pixels);
             self.impostors
                 .runtime()

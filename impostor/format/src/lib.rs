@@ -11,9 +11,13 @@
 //! (<https://github.com/SamG-Coder/SmartImposter>), MIT License,
 //! Copyright (c) 2026 SamG-Coder.
 
+mod coarse;
 mod file;
 mod map;
 
+pub use coarse::{
+    CoarseDepth, DepthTexel, Skip, COARSE_CELL, COARSE_DEPTH_SLACK, COARSE_GUARD, COARSE_REACH, COARSE_TOP,
+};
 pub use file::{
     decode, decode_header, encode, encode_header, has_magic, DecodeError, Identity, FORMAT_VERSION,
     HEAD_BYTES, MAGIC_BLOCKS, MAGIC_RAW,

@@ -454,6 +454,11 @@ impl RenderPass for ImpostorCullPass {
             draws.revision = Some(revision);
             draws.sync_slots(ctx.device, ctx.queue, &self.atlas_layout, &self.runtime);
         }
+        // The live setting, on every atlas held (a write only when it changed).
+        let skip = self.runtime.coarse_skip();
+        for held in draws.atlases.iter().flatten() {
+            held.atlas.gpu().set_coarse_skip(ctx.queue, skip);
+        }
         // A few slices a frame, not a whole atlas in one write.
         draws.upload(ctx.queue, &self.runtime, ctx.delta_time);
         let batch = ctx
