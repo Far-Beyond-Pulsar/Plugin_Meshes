@@ -20,6 +20,7 @@
 
 pub mod feature;
 pub mod scene_join;
+mod winding;
 pub use feature::ObjectBatchFeature;
 
 use bytemuck::{Pod, Zeroable};
@@ -353,7 +354,8 @@ struct ScratchBuffers {
     /// per-frame motion vectors (see `object_batch.wgsl`'s `PrevRow`).
     prev_rows: wgpu::Buffer,
     /// Per `static_objects` row: its position in the sorted order, from the
-    /// last full run (see `cs_final_gather`).
+    /// last full run (see `cs_final_gather`), then the changed-winding word
+    /// (`winding`).
     sorted_position: wgpu::Buffer,
     /// Dispatch size of the moved-rows gather, derived from the moved list.
     moved_args: wgpu::Buffer,
@@ -426,7 +428,11 @@ impl ScratchBuffers {
             // membership. Counts alone miss same-count static/movable swaps.
             shadow_counts: create_storage_buffer(device, "ObjBatch ShadowCounts", 24),
             prev_rows: create_storage_buffer(device, "ObjBatch PrevRows", n * PREV_ROW_BYTES),
-            sorted_position: create_storage_buffer(device, "ObjBatch SortedPosition", n * 4),
+            sorted_position: create_storage_buffer(
+                device,
+                "ObjBatch SortedPosition",
+                (n + 1) * 4,
+            ),
             moved_args: create_indirect_buffer(device, "ObjBatch MovedArgs", 16),
         }
     }
@@ -468,6 +474,9 @@ pub struct ObjectBatchPass {
     bind_group_key: Option<(u32, Option<u64>, wgpu::Buffer)>,
 
     readback: readback::RangeReadback,
+    winding: winding::WindingWatch,
+    /// A winding changed: the next frame runs in full.
+    regroup: bool,
 
     /// Inputs the last recorded run read: `static_objects` and `materials`
     /// (epoch, content generation) plus row and scratch capacity. The
@@ -861,6 +870,8 @@ impl ObjectBatchPass {
             shadow_partition_bg: None,
             bind_group_key: None,
             readback: readback::RangeReadback::new(),
+            winding: winding::WindingWatch::new(device),
+            regroup: false,
             last_inputs: None,
             settled: false,
             skip_this_frame: false,
@@ -1327,6 +1338,12 @@ impl ObjectBatchPass {
             pass.set_bind_group(0, self.shadow_partition_bg.as_ref().unwrap(), &[]);
             pass.dispatch_workgroups_indirect(&self.scratch.dispatch_args, 0);
         }
+        // These draws are grouped by the windings just gathered.
+        cmds.clear_buffer(
+            &self.scratch.sorted_position,
+            u64::from(self.scratch_capacity) * 4,
+            Some(4),
+        );
         if let Some(draw_counts) = self.draw_counts.as_ref() {
             cmds.copy_buffer_to_buffer(&self.scratch.group_count, 0, draw_counts, 0, 4);
             cmds.copy_buffer_to_buffer(&self.scratch.shadow_counts, 0, draw_counts, 4, 12);
@@ -1561,6 +1578,12 @@ impl RenderPass for ObjectBatchPass {
         "ObjectBatch"
     }
 
+    /// The winding flag of a placement run, and tables a run rebuilt, take
+    /// a few frames to read back.
+    fn needs_frame(&self) -> bool {
+        self.winding.busy() || self.regroup || self.readback.trailing()
+    }
+
     /// A rebuilt graph keeps the scene's material keys, so its draws have
     /// their segments from the first frame ([`readback`]).
     fn inherit_persistent_state(&mut self, previous: &mut dyn RenderPass) -> bool {
@@ -1770,6 +1793,26 @@ impl RenderPass for ObjectBatchPass {
                 }
                 self.moved_list = Some(list.buffer.clone());
             }
+        }
+        // A placement run mirrored an object: sort and group again.
+        if grew {
+            self.winding = winding::WindingWatch::new(ctx.device);
+            self.regroup = false;
+        }
+        self.regroup |= self.winding.poll(
+            ctx.device,
+            ctx.queue,
+            &self.scratch.sorted_position,
+            u64::from(self.scratch_capacity) * 4,
+        );
+        if std::mem::take(&mut self.regroup) {
+            self.transform_only = false;
+            self.use_moved = false;
+            self.skip_this_frame = false;
+            self.settled = false;
+        }
+        if !self.skip_this_frame && self.transform_only {
+            self.winding.placements_recorded();
         }
         ctx.write_buffer(
             &self.batch_uniform,

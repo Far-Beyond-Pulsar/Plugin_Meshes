@@ -252,6 +252,11 @@ impl RangeReadback {
         self.owed = true;
     }
 
+    /// Whether the published tables are behind the last run.
+    pub fn trailing(&self) -> bool {
+        self.owed || self.copies > self.published
+    }
+
     /// The scratch buffers were replaced: they hold no run to copy.
     pub fn scratch_replaced(&mut self) {
         self.owed = false;

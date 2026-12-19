@@ -39,7 +39,7 @@ fn emitters_draw(q: LightQuery, light: u32) -> LightDraw {
     let density = point_density(tri, q.position, d, cos_l);
     let emission = emitter_mean_emission(tri_records[p.tree.record_base + t], p, tri);
     if !any(emission > vec3<f32>(0.0)) { return light_draw_none(); }
-    return LightDraw(emission / (density * bottom), d, L, density * bottom, word);
+    return LightDraw(emission / (density * bottom), d, L, density * bottom, word, false);
 }
 
 fn emitters_at(q: LightQuery, light: u32, point: u32) -> LightDraw {
@@ -62,7 +62,7 @@ fn emitters_at(q: LightQuery, light: u32, point: u32) -> LightDraw {
     let density = point_density(tri, q.position, d, cos_l);
     let bottom = light_bottom_probability(q, p.tree, p.x, t);
     let emission = emitter_mean_emission(tri_records[p.tree.record_base + t], p, tri);
-    return LightDraw(emission * (cos_l / (d * d)), d, L, density * bottom, point);
+    return LightDraw(emission * (cos_l / (d * d)), d, L, density * bottom, point, false);
 }
 
 fn emitters_density(q: LightQuery, light: u32, point: u32) -> f32 {

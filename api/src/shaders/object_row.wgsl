@@ -32,7 +32,10 @@ const SEGMENT_RASTER_REVERSED_WINDING: u32 = 1u << 31u;
 // Whether the row's transform mirrors (a negative determinant): its
 // triangles wind the other way in the world.
 fn object_row_mirrors(row: StaticObjectRow) -> bool {
-    let t = row.transform;
+    return object_transform_mirrors(row.transform);
+}
+
+fn object_transform_mirrors(t: array<array<f32, 4>, 4>) -> bool {
     let x = vec3<f32>(t[0][0], t[0][1], t[0][2]);
     let y = vec3<f32>(t[1][0], t[1][1], t[1][2]);
     let z = vec3<f32>(t[2][0], t[2][1], t[2][2]);

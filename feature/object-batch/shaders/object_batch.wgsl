@@ -263,7 +263,9 @@ struct GpuInstanceAabbOut {
 @group(0) @binding(4) var<storage, read_write> aabbs_out: array<GpuInstanceAabbOut>;
 @group(0) @binding(5) var<storage, read_write> prev_rows_fg: array<PrevRow>;
 
-@group(0) @binding(6) var<storage, read_write> sorted_position_fg: array<u32>;
+// Each row's slot in the sorted order, then one word raised when a gather
+// finds a row whose winding changed (`src/winding.rs` reads it back).
+@group(0) @binding(6) var<storage, read_write> sorted_position_fg: array<atomic<u32>>;
 // Per `static_objects` row, its representation (`REPRESENTATION_*`): another
 // renderer (virtual geometry) draws it in the main view, or a ready impostor may
 // take it over. The row stays in the batch (shadows keep drawing it).
@@ -292,6 +294,11 @@ fn gather_one(i: u32, src: u32) {
     var prev_transform = row.transform;
     if all(last.identity == identity) {
         prev_transform = last.transform;
+        // Mirrored or unmirrored since the draws were grouped: they are
+        // grouped again.
+        if object_transform_mirrors(last.transform) != object_row_mirrors(row) {
+            atomicStore(&sorted_position_fg[arrayLength(&sorted_position_fg) - 1u], 1u);
+        }
     }
     prev_rows_fg[src] = PrevRow(row.transform, identity);
     instances_out[i] = GpuInstanceDataOut(
@@ -321,7 +328,7 @@ fn cs_final_gather(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let src = sorted_indices_fg[i];
-    sorted_position_fg[src] = i;
+    atomicStore(&sorted_position_fg[src], i);
     gather_one(i, src);
 }
 
@@ -348,10 +355,10 @@ fn cs_final_gather_moved(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let src = moved_list[2u + gid.x];
-    if src >= arrayLength(&sorted_position_fg) {
+    if src >= arrayLength(&sorted_position_fg) - 1u {
         return;
     }
-    let i = sorted_position_fg[src];
+    let i = atomicLoad(&sorted_position_fg[src]);
     // Rows the last full run did not sort (or stale entries) have no slot.
     if i >= fu_fg.count || sorted_indices_fg[i] != src {
         return;
