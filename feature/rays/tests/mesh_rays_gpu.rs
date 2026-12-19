@@ -2167,6 +2167,44 @@ fn diffuse_streams_skip_what_a_diffuse_consumer_does_not_read() {
     }
 }
 
+/// A surface that glows without lighting the scene (`FLAG_GLOW_ONLY`) emits
+/// nothing to a diffuse consumer's hit (no bounce light) and still shows its
+/// glow at full detail (a reflection).
+#[test]
+fn a_glow_only_surface_is_dark_to_diffuse_hits_and_glows_at_full_detail() {
+    let Some(gpu) = gpu() else { return };
+    let quads = [Quad {
+        base_color: Vec3::ONE,
+        emissive: Vec3::new(2.0, 1.0, 0.5),
+        ..Default::default()
+    }];
+    let scene = scene(gpu, &quads);
+    let rays = rays_onto(1, 8, 0.0);
+    for (flags, lights) in [
+        (helio_mats::FLAG_EMITS, true),
+        (helio_mats::FLAG_GLOW_ONLY, false),
+    ] {
+        let mut row = material(0.8, 0.0);
+        row.flags = flags;
+        let table = materials(gpu, &quad_rows(&quads, &[row]));
+        for detail in [SurfaceDetail::Full, SurfaceDetail::Diffuse] {
+            let (traced, _) = trace_detail(gpu, &rays, &scene, &table, detail);
+            let want = if lights || detail == SurfaceDetail::Full {
+                quads[0].emissive
+            } else {
+                Vec3::ZERO
+            };
+            for (k, surface) in traced.surfaces.iter().enumerate().take(rays.len()) {
+                let emitted = Vec3::from(stream::unpack_radiance(surface.emissive));
+                assert!(
+                    (emitted - want).abs().max_element() <= 0.02,
+                    "{detail:?}, flags {flags}, ray {k}: emission {emitted} want {want}"
+                );
+            }
+        }
+    }
+}
+
 // ── Cost ────────────────────────────────────────────────────────────────────
 
 /// The surface passes' GPU cost on GI's stream shape (174,080 rays, all
@@ -2829,7 +2867,9 @@ fn without_ground_rows_every_query_misses() {
         .map(|i| down_from(Vec3::new(i as f32 * 0.2 - 7.0, 3.0, 1.0), 10.0))
         .collect();
     let hits = answer_ground(gpu, &scene, &queries);
-    assert!(hits.iter().all(|h| *h == helio_foliage_api::GpuGroundHit::MISS));
+    assert!(hits
+        .iter()
+        .all(|h| *h == helio_foliage_api::GpuGroundHit::MISS));
 }
 
 // ── In a graph ──────────────────────────────────────────────────────────────
@@ -3220,6 +3260,42 @@ mod graph {
         }
         let error = pollster::block_on(errors.pop());
         assert!(error.is_none(), "{error:?}");
+    }
+
+    /// A glowing material that does not light the scene takes no emitter slot;
+    /// one that does takes one.
+    #[test]
+    fn a_material_opted_out_of_lighting_takes_no_emitter_slot() {
+        let Some(gpu) = gpu() else { return };
+        let glow = helio_mats::asset::SurfaceValues {
+            emissive: [1.0, 0.8, 0.6],
+            emissive_intensity: 4.0,
+            ..Default::default()
+        };
+        let emitters = |lights: bool| {
+            let mut scene = scene_db(&gpu.device, &Arc::new(gpu.queue.clone()));
+            let world = &mut scene.world;
+            let surface = helio_mats::asset::SurfaceValues {
+                emissive_lights_scene: lights,
+                ..glow
+            };
+            let row = helio_mats::MaterialRow::from(
+                surface.row([helio_mats::GpuMaterial::NO_TEXTURE; 5]),
+            );
+            spawn_box_with(
+                world,
+                Vec3::new(0.0, 0.0, -5.0),
+                Vec3::splat(1.0),
+                MaterialComponent::from(row),
+            );
+            world.flush_gpu_mirror(&gpu.queue);
+            let mut projection =
+                SceneDbRayTracing::partial(gpu.device.clone(), Arc::new(gpu.queue.clone()));
+            projection.prepare(world).unwrap();
+            projection.emitters().map_or(0, |emitters| emitters.live)
+        };
+        assert_eq!(emitters(true), 1, "a glowing box lights the scene");
+        assert_eq!(emitters(false), 0, "opted out: no emitter slot");
     }
 
     /// The standalone projection (`SceneDbRayTracing`) culls by distance and

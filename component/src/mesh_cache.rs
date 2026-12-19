@@ -1197,6 +1197,7 @@ fn material_slot(
                 double_sided: material.gpu.flags & helio_mats::FLAG_DOUBLE_SIDED != 0,
                 alpha_cutoff: (material.gpu.flags & helio_mats::FLAG_ALPHA_TEST != 0)
                     .then_some(material.textures.alpha_cutoff),
+                emissive_lights_scene: material.gpu.flags & helio_mats::FLAG_GLOW_ONLY == 0,
             })
             .unwrap_or_default(),
     }
@@ -1576,8 +1577,8 @@ pub fn import_model_to_native_default(source: &Path, dest_dir: &Path) -> Result<
 
 #[cfg(test)]
 mod tests {
-    use bytemuck::Zeroable;
     use super::*;
+    use bytemuck::Zeroable;
 
     /// The slot's imported surface carries the source's sidedness and coverage (what a
     /// graph material on the slot inherits); a mesh written before them reads one-sided
@@ -1590,7 +1591,10 @@ mod tests {
                 ..helio_mats::GpuMaterial::zeroed()
             },
             metallic_factor: 0.0,
-            textures: helio_asset_compat::ConvertedMaterialTextures { alpha_cutoff: 0.3, ..Default::default() },
+            textures: helio_asset_compat::ConvertedMaterialTextures {
+                alpha_cutoff: 0.3,
+                ..Default::default()
+            },
         };
         let slot = material_slot(&[leaf], 0);
         assert!(slot.surface.double_sided);

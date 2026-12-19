@@ -163,6 +163,12 @@ fn mesh_hit_surface(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invo
         vec4<f32>(0.0), position, normals.shading, ray_transform_vector(x, tangent.xyz),
         sign, uv, uv, ray.origin, hit_frame.y,
     ));
+    // A surface that glows without lighting the scene: a diffuse consumer
+    // (the bounce light) reads no emission from it. A full-detail hit (a
+    // reflection) still sees it glow.
+    if MATERIAL_SURFACE_DIFFUSE && !material_emission_lights(material.flags) {
+        surface.emissive = vec3<f32>(0.0);
+    }
     // A shading normal turned away from the ray (an interpolated or mapped
     // normal at a silhouette's grazing hit) is the face's.
     if dot(surface.normal, ray.dir) >= 0.0 {
