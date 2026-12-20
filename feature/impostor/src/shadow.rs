@@ -60,6 +60,7 @@ impl ImpostorShadowCaster {
         switch: ImpostorSwitch,
         march: crate::ImpostorMarch,
         traced: SharedTraced,
+        early_depth: bool,
     ) -> Arc<Self> {
         let vf = wgpu::ShaderStages::VERTEX_FRAGMENT;
         let read = wgpu::BufferBindingType::Storage { read_only: true };
@@ -81,7 +82,20 @@ impl ImpostorShadowCaster {
             ],
         });
         let atlas = atlas_layout(device);
-        let source = shadow_source();
+        // Front faces with a conservative depth reject before the march; the
+        // back faces cannot.
+        let early_depth = early_depth && device.features().contains(wgpu::Features::SHADER_EARLY_DEPTH_TEST);
+        let mut source = shadow_source();
+        let mut constants = march.constants().to_vec();
+        if early_depth {
+            // A checkout may have CRLF line endings, which the pattern would miss.
+            source = source.replace("\r\n", "\n").replacen(
+                "@fragment\nfn fs_main(",
+                "@fragment @early_depth_test(greater_equal)\nfn fs_main(",
+                1,
+            );
+        }
+        constants.push(("IMPOSTOR_SHADOW_CONSERVATIVE", f64::from(u8::from(early_depth))));
         let module = helio_core::shader::module_with(
             device,
             "Impostor Shadow",
@@ -106,7 +120,7 @@ impl ImpostorShadowCaster {
                 },
                 // One face of the box a ray: the march starts behind either.
                 primitive: wgpu::PrimitiveState {
-                    cull_mode: Some(wgpu::Face::Front),
+                    cull_mode: Some(if early_depth { wgpu::Face::Back } else { wgpu::Face::Front }),
                     ..Default::default()
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
@@ -121,7 +135,7 @@ impl ImpostorShadowCaster {
                     module: &module,
                     entry_point: Some("fs_main"),
                     compilation_options: wgpu::PipelineCompilationOptions {
-                        constants: &march.constants(),
+                        constants: &constants,
                         ..Default::default()
                     },
                     targets: &[],

@@ -39,7 +39,8 @@ struct MovedUniforms {
 @group(0) @binding(7) var<storage, read_write> stamp: array<u32>;
 @group(0) @binding(8) var<storage, read_write> moved_new: array<atomic<u32>>;
 @group(0) @binding(9) var<storage, read> moved_prev: array<u32>;
-@group(0) @binding(10) var<storage, read_write> carry_args: array<u32>;
+@group(0) @binding(10) var<storage, read> sections: array<Section>;
+@group(0) @binding(11) var<storage, read_write> carry_args: array<u32>;
 
 fn safe_inverse(v: f32) -> f32 {
     if v == 0.0 {
@@ -102,13 +103,18 @@ fn cs_join_moved(@builtin(global_invocation_id) gid: vec3<u32>) {
         if row < arrayLength(&mesh_bounds) {
             local = mesh_bounds[row];
         }
-        let center = rotation * (vec3<f32>(local[0], local[1], local[2]) * scale) + position;
-        let radius = max(local[3] * largest, 0.0);
         for (var s = 0u; s < draws.count; s = s + 1u) {
             let slot = draws.offset + s;
             if slot >= arrayLength(&objects_out) || slot >= u.output_rows {
                 break;
             }
+            // A tile's own sphere, or the instance's (as the full join).
+            var sphere = local;
+            if slot < arrayLength(&sections) && sections[slot].bounds[3] > 0.0 {
+                sphere = sections[slot].bounds;
+            }
+            let center = rotation * (vec3<f32>(sphere[0], sphere[1], sphere[2]) * scale) + position;
+            let radius = max(sphere[3] * largest, 0.0);
             objects_out[slot].transform = model;
             objects_out[slot].prev_transform = model;
             objects_out[slot].normal_mat = normal_mat;

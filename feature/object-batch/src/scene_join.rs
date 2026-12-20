@@ -51,7 +51,7 @@ pub const HANDLE_ROW_BYTES: u64 = 8;
 /// A mesh instance's object-row flags (`u32`).
 pub const MESH_FLAGS_ROW_BYTES: u64 = 4;
 /// One mesh section: draw range and its material slot.
-pub const MESH_SECTION_ROW_BYTES: u64 = 16;
+pub const MESH_SECTION_ROW_BYTES: u64 = 32;
 /// One material table row of a mesh's slot (`u32`).
 pub const MATERIAL_ROW_BYTES: u64 = 4;
 /// A material instance's key row (`helio_mats::instance::MaterialKeyComponent`).
@@ -305,9 +305,10 @@ impl MovedJoin {
                 storage(7, false),
                 storage(8, false),
                 storage(9, true),
+                storage(10, true),
             ];
             if with_args {
-                entries.push(storage(10, false));
+                entries.push(storage(11, false));
             }
             entries
         };
@@ -507,6 +508,7 @@ impl SceneJoin {
         dispatch_args: Option<&wgpu::Buffer>,
         transforms: &BufferHandle,
         section_handles: &BufferHandle,
+        sections: Option<&BufferHandle>,
         mesh_bounds: Option<&BufferHandle>,
     ) -> bool {
         helio_core::cpu_scope!("SceneJoin: moved");
@@ -538,6 +540,7 @@ impl SceneJoin {
             &self.moved.stamp,
             &self.moved.lists[next],
             &self.moved.lists[previous],
+            sections.map_or(&self.empty, |h| &h.buffer),
             &self.moved.carry_args,
         ];
         let at = match self.moved.binds.iter().position(|(buffers, _, _)| {
@@ -555,7 +558,7 @@ impl SceneJoin {
                 let plain = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("Scene Join Moved"),
                     layout: &self.moved.layout_plain,
-                    entries: &entries[..10],
+                    entries: &entries[..11],
                 });
                 let full = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("Scene Join Moved Finish"),
@@ -799,6 +802,7 @@ impl SceneDerivation for SceneJoin {
                     gpu_list,
                     transforms,
                     section_handles,
+                    sections,
                     mesh_bounds,
                 ));
             } else {

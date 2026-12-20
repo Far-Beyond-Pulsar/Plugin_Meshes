@@ -13,10 +13,15 @@ use crate::{AtlasGpu, VIEWS_WGSL};
 /// Tiles across and up a view's frame (`IMPOSTOR_TILE_SIDE`).
 pub(crate) const TILE_SIDE: u32 = 32;
 
+/// Words of a level, view and tile row: the occupancy, and two of depth
+/// ranges (`impostor_tile_depth`).
+const ROW_WORDS: u64 = 3;
+
 /// Bytes of the occupancy of an atlas of `grid` views a side and `mips`
-/// levels: a flag word, then a row word per level, view and tile row.
+/// levels: a flag word, then a row word per level, view and tile row, then
+/// the rows' depth ranges.
 pub(crate) fn tile_bytes(grid: u32, mips: u32) -> u64 {
-    4 * (1 + u64::from(mips) * u64::from(grid) * u64::from(grid) * u64::from(TILE_SIDE))
+    4 * (1 + ROW_WORDS * u64::from(mips) * u64::from(grid) * u64::from(grid) * u64::from(TILE_SIDE))
 }
 
 /// Invocations of one workgroup.
@@ -134,7 +139,8 @@ mod tests {
     #[test]
     fn the_wgsl_declares_the_tile_side_and_the_buffer_holds_every_row() {
         assert!(VIEWS_WGSL.contains(&format!("const IMPOSTOR_TILE_SIDE: u32 = {TILE_SIDE}u;")));
-        // Flag word, then 2 levels of 9 views of 32 rows.
-        assert_eq!(tile_bytes(3, 2), 4 * (1 + 2 * 9 * 32));
+        assert!(VIEWS_WGSL.contains("const IMPOSTOR_TILE_SEGMENT: u32 = 8u;"));
+        // Flag word, then 2 levels of 9 views of 32 rows, three words a row.
+        assert_eq!(tile_bytes(3, 2), 4 * (1 + 3 * 2 * 9 * 32));
     }
 }

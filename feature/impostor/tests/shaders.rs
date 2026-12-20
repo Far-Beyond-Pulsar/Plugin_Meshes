@@ -176,3 +176,11 @@ fn the_traced_shadow_shaders_are_valid() {
         validate_resolved(name, &source);
     }
 }
+
+/// Both of the compute march's programs, over a short array of atlases.
+#[test]
+fn the_compute_march_shaders_are_valid() {
+    use helio_pass_impostor::compute;
+    validate("impostor_compute", &compute::march_source(8));
+    validate("impostor_resolve", &compute::resolve_source(8));
+}

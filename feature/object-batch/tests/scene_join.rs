@@ -104,6 +104,7 @@ struct Section {
     index_count: u32,
     material_slot: u32,
     pad: u32,
+    bounds: [f32; 4],
 }
 
 /// `helio_mats::instance::MaterialKeyComponent`.
@@ -303,6 +304,7 @@ fn base_scene() -> Scene {
         index_count,
         material_slot,
         pad: 0,
+        bounds: [0.0; 4],
     };
     scene.put(
         KEYS.mesh_sections,

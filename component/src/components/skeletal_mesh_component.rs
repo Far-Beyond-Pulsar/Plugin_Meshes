@@ -462,6 +462,7 @@ fn skeletal_mesh_draw_dispatch(
             index_count: section.index_count,
             material_slot: 0,
             _pad: 0,
+            bounds: [0.0; 4],
         })
         .collect::<Vec<_>>();
     let draw = StaticMeshDraw {

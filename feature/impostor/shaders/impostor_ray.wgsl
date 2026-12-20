@@ -1,0 +1,122 @@
+// A pixel's ray against one instance's impostor, and the draws it uses: what
+// every pass that shades impostor pixels shares (the G-buffer drawer, its debug
+// views and the compute march). The includer binds `cameras` and `globals`.
+
+struct Globals {
+    screen: vec2<f32>,
+    frame: u32,
+    // `ImpostorSettings::drawn_leaf_normals`.
+    drawn_normals: u32,
+    // `ImpostorSwitch`: the switch in pixels and the dissolve band past it.
+    switch_pixels: f32,
+    dissolve_band: f32,
+    _pad: vec2<u32>,
+}
+
+struct ImpostorRay {
+    // Mesh space, unit direction.
+    origin: vec3<f32>,
+    direction: vec3<f32>,
+    // A pixel's size at the mesh, in mesh units.
+    footprint: f32,
+    level: u32,
+    lod: f32,
+    xi: vec4<f32>,
+}
+
+// The ray of the pixel `pixel` (its integer coordinates) through `through`, a
+// mesh-space point on it. `key` is the instance's index in its list.
+fn impostor_ray(inst: GpuInstanceData, through: vec3<f32>, pixel: vec2<u32>, key: u32) -> ImpostorRay {
+    let camera = cameras[0];
+    let eye = impostor_local(inst, camera.position_near.xyz, 1.0);
+    var origin = eye;
+    var direction = normalize(through - eye);
+    var reach = distance(eye, impostor.center);
+    if camera.proj[3][3] != 0.0 {
+        let along = impostor_local(inst, camera.forward_far.xyz, 0.0);
+        direction = normalize(along);
+        origin = through - direction * (4.0 * impostor.radius);
+        reach = length(along);
+    }
+    let footprint = reach * 2.0 / (abs(camera.proj[1][1]) * globals.screen.y);
+
+    let seed = vec4<u32>(pixel, globals.frame, key);
+    var xi = impostor_random(seed);
+    // The view and the coverage threshold are what a pixel's colour is most sensitive to: they
+    // come from the stratified draws, the normal's spread stays random.
+    let strata = impostor_stratified(pixel, globals.frame, key);
+    xi.x = strata.x;
+    xi.y = strata.y;
+    if IMPOSTOR_COHERENT_VIEW {
+        // One draw a plant: its pixels and frames agree on the view.
+        xi.x = fract(f32(key & 0xffffu) * 0.7548776662);
+    }
+    if globals.drawn_normals == 0u {
+        // The cap's own axis.
+        xi.z = 0.0;
+    }
+    // Magnified atlas: the threshold settles instead of dithering (`impostor_settled_random`).
+    xi.y = impostor_settled_random(xi.y, footprint);
+    xi.z = impostor_settled_spread(xi.z, footprint);
+    let level = impostor_level(footprint);
+    let lod = impostor_shade_lod(footprint, level);
+    return ImpostorRay(origin, direction, footprint, level, lod, xi);
+}
+
+// What the ray finds: the march, or for a plant small on screen its cheaper
+// forms (`IMPOSTOR_FLAT_PIXELS`, `IMPOSTOR_SMALL_PIXELS`).
+fn impostor_trace_ray(ray: ImpostorRay) -> ImpostorHit {
+    // The plant's width on screen, in pixels.
+    let width = 2.0 * impostor.radius / max(ray.footprint, 1e-9);
+    if width < IMPOSTOR_FLAT_PIXELS {
+        return impostor_flat(ray.level, ray.lod, ray.origin, ray.direction, ray.xi);
+    }
+    var refine = IMPOSTOR_REFINE_STEPS;
+    if width < IMPOSTOR_SMALL_PIXELS {
+        refine = IMPOSTOR_SMALL_REFINE;
+    }
+    return impostor_march(ray.level, ray.lod, ray.origin, ray.direction, ray.xi, refine);
+}
+
+// Whether the geometry owns the pixel in the switch's dissolve band
+// (`mesh_dissolve_level`; the geometry, virtual geometry and classic, keeps the
+// complementary pixels).
+fn impostor_dissolved_at(inst: GpuInstanceData, pixel: vec2<u32>) -> bool {
+    if globals.dissolve_band <= 0.0 {
+        return false;
+    }
+    let center = (coordinate_spaces[instance_coordinate_space(inst.flags)] * vec4<f32>(inst.bounds.xyz, 1.0)).xyz;
+    let ratio = mesh_impostor_switch_ratio(cameras[0], inst.bounds.w, distance(center, cameras[0].position_near.xyz),
+        globals.screen.y, globals.switch_pixels);
+    let level = mesh_dissolve_level(ratio, globals.dissolve_band);
+    return !mesh_dissolve_keeps_impostor(pixel, mesh_dissolve_key(inst.bounds.xyz), level);
+}
+
+// A mesh-space point on the ray of the pixel centred at `pixel` (+ 0.5), as
+// `impostor_ray` takes it, from the projection's own terms, so that its jitter
+// is the rasteriser's.
+fn impostor_pixel_through(inst: GpuInstanceData, pixel: vec2<u32>) -> vec3<f32> {
+    let camera = cameras[0];
+    let p = camera.proj;
+    let ndc = vec2<f32>(
+        (f32(pixel.x) + 0.5) / globals.screen.x * 2.0 - 1.0,
+        1.0 - (f32(pixel.y) + 0.5) / globals.screen.y * 2.0,
+    );
+    // The view matrix is rigid: its transpose turns view space back.
+    let turn = transpose(mat3x3<f32>(camera.view[0].xyz, camera.view[1].xyz, camera.view[2].xyz));
+    if p[3][3] != 0.0 {
+        let at = vec3<f32>((ndc.x - p[3][0]) / p[0][0], (ndc.y - p[3][1]) / p[1][1], 0.0);
+        return impostor_local(inst, turn * (at - camera.view[3].xyz), 1.0);
+    }
+    let z = p[2][3];
+    let toward = vec3<f32>(
+        (ndc.x - p[2][0] * z - p[3][0]) / p[0][0],
+        (ndc.y - p[2][1] * z - p[3][1]) / p[1][1],
+        z,
+    );
+    // The direction is turned as a vector and the point taken as far as the
+    // mesh: the difference of two near points would lose it to rounding.
+    let eye = impostor_local(inst, camera.position_near.xyz, 1.0);
+    let direction = normalize(impostor_local(inst, turn * toward, 0.0));
+    return eye + direction * distance(eye, impostor.center);
+}

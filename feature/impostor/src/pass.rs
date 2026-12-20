@@ -8,7 +8,7 @@ use helio_core::{PassContext, PrepareContext, RenderPass, Result as HelioResult}
 
 use crate::lazy::Lazy;
 use crate::views::{legend, painted_by_drawer, DrawDebug, DrawDebugKit, DRAWER_VIEWS};
-use crate::{frame_upload_budget, AtlasGpu, AtlasKey, ImpostorAtlas, ImpostorRuntime, TileBuilder, MARCH_WGSL, MAX_SLOTS, PROXY_WGSL};
+use crate::{frame_upload_budget, AtlasGpu, AtlasKey, ImpostorAtlas, ImpostorRuntime, TileBuilder, MARCH_WGSL, MAX_SLOTS, PROXY_WGSL, RAY_WGSL};
 
 /// Resource the cull writes and the drawer reads.
 pub(crate) const DRAWS: &str = "impostor_draws";
@@ -346,7 +346,7 @@ pub fn conservative_draw_source() -> String {
 /// The drawer's shader as given to the shader loader.
 pub fn draw_source() -> String {
     format!(
-        "{}\n{MARCH_WGSL}\n{PROXY_WGSL}",
+        "{}\n{MARCH_WGSL}\n{RAY_WGSL}\n{PROXY_WGSL}",
         include_str!("../shaders/impostor_gbuffer.wgsl")
     )
 }
@@ -354,6 +354,26 @@ pub fn draw_source() -> String {
 /// The snippets both shaders opt into.
 pub fn snippets() -> &'static [helio_core::shader::ShaderSnippet] {
     &SNIPPETS
+}
+
+/// The G-buffer's targets this frame, in the order of
+/// `helio_frame_api::gbuffer::color_targets`.
+fn gbuffer_views<'a>(resources: &'a helio_core::ResourceRegistry<'a>) -> Option<[&'a wgpu::TextureView; 8]> {
+    let gbuffer = resources.read::<helio_core::ViewGroup<'_, 4>>(
+        helio_core::ResourceKey::new(helio_frame_api::gbuffer::GROUP),
+        "ImpostorGBuffer",
+    )?;
+    let read = |name| resources.read(helio_core::ResourceKey::new(name), "ImpostorGBuffer");
+    Some([
+        gbuffer.views[0],
+        gbuffer.views[1],
+        gbuffer.views[2],
+        gbuffer.views[3],
+        read(helio_frame_api::gbuffer::SURFACE)?,
+        read(helio_frame_api::gbuffer::SSS)?,
+        read(helio_frame_api::gbuffer::EXTRA)?,
+        read(helio_frame_api::gbuffer::VELOCITY)?,
+    ])
 }
 
 /// The layout of the atlases the drawer binds.
@@ -603,6 +623,15 @@ pub struct ImpostorGBufferPass {
     debug: Lazy<DrawDebugKit>,
     /// Instances other plugins offer, drawn after the batch's.
     sources: helio_mesh_api::ImpostorSources,
+    /// The far proxy as the box's silhouette hexagon, for sources that write
+    /// its vertex count.
+    hexagon_pipeline: DeferredRender,
+    /// The other way to draw the same lists (`impostors.march_path`).
+    compute: Option<crate::compute::ComputeMarch>,
+    /// This frame draws by `compute`.
+    compute_frame: bool,
+    /// The drawer of the second batch (`ImpostorLateSources`): offers only.
+    late: bool,
 }
 
 impl ImpostorGBufferPass {
@@ -655,7 +684,8 @@ impl ImpostorGBufferPass {
         constants.extend(march.constants());
         constants.push(("IMPOSTOR_CONSERVATIVE_DEPTH", f64::from(u8::from(conservative))));
         let targets = helio_frame_api::gbuffer::color_targets();
-        let make = |entry: &str, cull_mode: Option<wgpu::Face>| helio_core::shader::create_render_pipeline_deferred(
+        let hexagon = [("IMPOSTOR_FAR_HEXAGON", 1.0)];
+        let make = |entry: &str, cull_mode: Option<wgpu::Face>, far_hexagon: bool| helio_core::shader::create_render_pipeline_deferred(
             device,
             wgpu::RenderPipelineDescriptor {
                 label: Some("Impostor GBuffer"),
@@ -663,7 +693,10 @@ impl ImpostorGBufferPass {
                 vertex: wgpu::VertexState {
                     module: &module,
                     entry_point: Some(entry),
-                    compilation_options: Default::default(),
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        constants: if far_hexagon { &hexagon } else { &[] },
+                        ..Default::default()
+                    },
                     buffers: &[Some(helio_mesh_api::DRAW_SLOT_LAYOUT)],
                 },
                 primitive: wgpu::PrimitiveState {
@@ -692,8 +725,9 @@ impl ImpostorGBufferPass {
                 cache: None,
             },
         );
-        let pipeline = make("vs_main", Some(wgpu::Face::Back));
-        let far_pipeline = make("vs_far", None);
+        let pipeline = make("vs_main", Some(wgpu::Face::Back), false);
+        let far_pipeline = make("vs_far", None, false);
+        let hexagon_pipeline = make("vs_far", None, true);
         Self {
             runtime,
             shared,
@@ -714,12 +748,32 @@ impl ImpostorGBufferPass {
             mode: 0,
             debug: Lazy::new(),
             sources: Default::default(),
+            hexagon_pipeline,
+            compute: None,
+            compute_frame: false,
+            late: false,
         }
     }
 
     /// Draws the instances offered through `sources` after the object batch's.
     pub fn with_sources(mut self, sources: helio_mesh_api::ImpostorSources) -> Self {
         self.sources = sources;
+        self
+    }
+
+    /// Draws by the compute march where `settings` ask for it and the device
+    /// can run it.
+    pub fn with_compute(mut self, device: &wgpu::Device, settings: crate::ImpostorCompute) -> Self {
+        if settings.enabled {
+            self.compute = crate::compute::ComputeMarch::new(device, settings);
+        }
+        self
+    }
+
+    /// The drawer of a second batch: its sources ([`helio_mesh_api::ImpostorLateSources`])
+    /// only, none of the object batch's instances.
+    pub fn late(mut self) -> Self {
+        self.late = true;
         self
     }
 
@@ -732,7 +786,11 @@ impl ImpostorGBufferPass {
 
 impl RenderPass for ImpostorGBufferPass {
     fn name(&self) -> &'static str {
-        "ImpostorGBuffer"
+        if self.late {
+            "ImpostorGBufferLate"
+        } else {
+            "ImpostorGBuffer"
+        }
     }
 
     fn reads(&self) -> &'static [&'static str] {
@@ -775,21 +833,12 @@ impl RenderPass for ImpostorGBufferPass {
         resources: &'a helio_core::ResourceRegistry<'a>,
         storage: &'a mut helio_core::RenderFrameStorage,
     ) -> Option<wgpu::RenderPassDescriptor<'a>> {
-        let gbuffer = resources.read::<helio_core::ViewGroup<'_, 4>>(
-            helio_core::ResourceKey::new(helio_frame_api::gbuffer::GROUP),
-            "ImpostorGBuffer",
-        )?;
-        let read = |name| resources.read(helio_core::ResourceKey::new(name), "ImpostorGBuffer");
-        let views = [
-            gbuffer.views[0],
-            gbuffer.views[1],
-            gbuffer.views[2],
-            gbuffer.views[3],
-            read(helio_frame_api::gbuffer::SURFACE)?,
-            read(helio_frame_api::gbuffer::SSS)?,
-            read(helio_frame_api::gbuffer::EXTRA)?,
-            read(helio_frame_api::gbuffer::VELOCITY)?,
-        ];
+        // The compute march records its own passes; the late drawer has
+        // nothing to open one for without offers.
+        if self.compute_frame || (self.late && self.sources.sources().is_empty()) {
+            return None;
+        }
+        let views = gbuffer_views(resources)?;
         let attachments = views.map(|view| {
             Some(wgpu::RenderPassColorAttachment {
                 view,
@@ -827,7 +876,12 @@ impl RenderPass for ImpostorGBufferPass {
     }
 
     fn debug_views(&self) -> &'static [helio_core::DebugViewDescriptor] {
-        &DRAWER_VIEWS
+        // One drawer lists them.
+        if self.late {
+            &[]
+        } else {
+            &DRAWER_VIEWS
+        }
     }
 
     fn debug_view_legend(&self, debug_mode: u32) -> Option<helio_core::DebugViewLegend> {
@@ -865,6 +919,18 @@ impl RenderPass for ImpostorGBufferPass {
                     .write_buffer(&kit.params, 0, bytemuck::bytes_of(&params));
             }
         }
+        // The debug views and counts are the raster program's.
+        self.compute_frame = false;
+        if !self.wants_debug() {
+            let resident = {
+                let draws = lock(&self.shared);
+                (0..draws.slots).filter(|&slot| draws.atlas(slot).is_some()).count()
+            };
+            let (view, march, stats) = (self.view, self.march, self.stats.clone());
+            if let Some(compute) = self.compute.as_mut() {
+                self.compute_frame = compute.ready(ctx.device, resident, view, march, &stats);
+            }
+        }
         Ok(())
     }
 
@@ -888,6 +954,51 @@ impl RenderPass for ImpostorGBufferPass {
         else {
             return Ok(());
         };
+        // What other plugins offer: their instances and lists in place of the
+        // batch's, the same bindings otherwise.
+        let offered: Vec<helio_mesh_api::ImpostorSourceBuffers> = self
+            .sources
+            .sources()
+            .iter()
+            .filter_map(|source| source.buffers())
+            .filter(|offer| offer.slots > 0)
+            .collect();
+        if self.late && offered.is_empty() {
+            return Ok(());
+        }
+        if self.compute_frame {
+            let Some(views) = gbuffer_views(ctx.registry) else {
+                return Ok(());
+            };
+            let mut lists = Vec::with_capacity(offered.len() + 1);
+            if !self.late {
+                lists.push(crate::compute::Source {
+                    instances: batch.instances,
+                    visible,
+                    args,
+                    slots: draws.slots,
+                    bands: 1,
+                });
+            }
+            lists.extend(offered.iter().map(|offer| crate::compute::Source {
+                instances: &offer.instances,
+                visible: &offer.visible,
+                args: &offer.args,
+                slots: offer.slots.min(draws.slots),
+                bands: offer.bands,
+            }));
+            if let Some(compute) = self.compute.as_mut() {
+                compute.record(
+                    ctx,
+                    &draws,
+                    &self.globals,
+                    [coords.coordinate_spaces, coords.coordinate_spaces_prev],
+                    &lists,
+                    views,
+                );
+            }
+            return Ok(());
+        }
         let kit = self.debug.get().filter(|_| self.wants_debug());
         let mut buffers = vec![
             ctx.camera,
@@ -905,15 +1016,6 @@ impl RenderPass for ImpostorGBufferPass {
             None => (&self.layout, &*self.pipeline),
         };
         let group = bind(ctx.device, "Impostor GBuffer", layout, &buffers);
-        // What other plugins offer: their instances and lists in place of the
-        // batch's, the same bindings otherwise.
-        let offered: Vec<helio_mesh_api::ImpostorSourceBuffers> = self
-            .sources
-            .sources()
-            .iter()
-            .filter_map(|source| source.buffers())
-            .filter(|offer| offer.slots > 0)
-            .collect();
         let offered_groups: Vec<wgpu::BindGroup> = offered
             .iter()
             .map(|offer| {
@@ -935,20 +1037,26 @@ impl RenderPass for ImpostorGBufferPass {
         pass.set_bind_group(0, &group, &[]);
         pass.set_vertex_buffer(0, slots.slice(..));
         for slot in 0..draws.slots {
+            if self.late {
+                break;
+            }
             if let Some(atlas) = draws.atlas(slot) {
                 pass.set_bind_group(1, atlas.bind_group(), &[]);
                 pass.draw_indirect(args, u64::from(slot) * ARGS_BYTES);
             }
         }
+        let hexagon = self.sources.far_hexagon();
         for (offer, group) in offered.iter().zip(&offered_groups) {
             pass.set_bind_group(0, group, &[]);
             // Nearest band first: what it covers rejects the proxies behind it before their
             // atlas is marched. A slot's atlas is bound again for each band.
             for band in 0..offer.bands.clamp(1, helio_mesh_api::IMPOSTOR_MAX_BANDS) {
-                // The far bands draw their rectangles, in the debug program too.
+                // The far bands draw their proxies, in the debug program too.
                 let far = band >= offer.near_bands;
                 pass.set_pipeline(match (far, kit) {
+                    (true, Some(kit)) if hexagon => &kit.hexagon_pipeline,
                     (true, Some(kit)) => &kit.far_pipeline,
+                    (true, None) if hexagon => &*self.hexagon_pipeline,
                     (true, None) => &*self.far_pipeline,
                     (false, _) => pipeline,
                 });

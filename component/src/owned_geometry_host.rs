@@ -127,29 +127,29 @@ pub struct OwnedGeometryHost {
     table: Arc<Mutex<Table>>,
     link: OwnedGeometryLink,
     clade: CladeSettings,
+    /// What the last complete sync read ([`Seen`]) and whether it left nothing to do: while a
+    /// settled reading stands the sync is skipped (`rendering.skip_unchanged_work`).
+    seen: Option<(Seen, bool)>,
 }
 
-/// The bounding sphere of the vertices a section indexes, in the mesh's space: the middle of their box and
-/// its half diagonal. An empty or out-of-range section has the mesh's.
-fn section_sphere(mesh: &StaticMeshComponent, section: &crate::components::MeshSectionDraw) -> [f32; 4] {
-    let first = section.first_index as usize;
-    let Some(indices) = mesh.indices.get(first..first.saturating_add(section.index_count as usize)) else {
-        return mesh.bounds_local;
-    };
-    let (mut low, mut high) = ([f32::MAX; 3], [f32::MIN; 3]);
-    for &index in indices {
-        let Some(vertex) = mesh.vertices.get(index as usize) else { return mesh.bounds_local };
-        for axis in 0..3 {
-            low[axis] = low[axis].min(vertex.position[axis]);
-            high[axis] = high[axis].max(vertex.position[axis]);
+/// What a sync reads from the scene: the world's writes, and the material rows and keys the
+/// mirror flushed (the section templates are made from them).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Seen {
+    revision: u64,
+    materials: (u64, u64),
+}
+
+impl Seen {
+    fn of(world: &World, mirror: &GpuMirrorHandle) -> Self {
+        let sequence = |name: &'static str| {
+            mirror.store().flushed_rows(helio_core::BufferKey::of(name)).map_or(0, |rows| rows.sequence)
+        };
+        Self {
+            revision: world.revision(),
+            materials: (sequence(helio_mats::MATERIALS.name()), sequence(helio_mats::instance::MATERIAL_KEYS)),
         }
     }
-    if indices.is_empty() {
-        return mesh.bounds_local;
-    }
-    let center = [0, 1, 2].map(|a| (low[a] + high[a]) * 0.5);
-    let half = [0, 1, 2].map(|a| (high[a] - low[a]) * 0.5);
-    [center[0], center[1], center[2], (half[0] * half[0] + half[1] * half[1] + half[2] * half[2]).sqrt()]
 }
 
 /// The section rows of one mesh as templates (identity placement) from what the world holds:
@@ -179,7 +179,15 @@ fn resolve(
     }
     // Each section's own bounding sphere (the mesh's vertices it indexes), found once: the near drawer
     // culls a plant's sections one by one against the view (the reference's per-part test).
-    let spheres = spheres.get_or_insert_with(|| sections.iter().map(|section| section_sphere(mesh, section)).collect());
+    let spheres = spheres.get_or_insert_with(|| {
+        sections
+            .iter()
+            .map(|section| {
+                crate::mesh_tiling::section_sphere(&mesh.vertices, &mesh.indices, section.first_index, section.index_count)
+                    .unwrap_or(mesh.bounds_local)
+            })
+            .collect()
+    });
     let mut out = Vec::with_capacity(sections.len());
     for (index, section) in sections.iter().enumerate() {
         let material = *instances.0.get(section.material_slot as usize)?;
@@ -285,6 +293,14 @@ impl OwnedGeometryHost {
             self.clade = clade;
             self.table.lock().unwrap_or_else(|p| p.into_inner()).clade = clade;
             self.lay_out();
+            self.seen = None;
+        }
+        let now = Seen::of(&scene.read().world, mirror);
+        if engine_backend::subsystems::render::helio_renderer::project_settings::skip_unchanged_work()
+            && now.revision != 0
+            && self.seen == Some((now, true))
+        {
+            return;
         }
         let wanted = Self::wanted(&scene.read().world);
         let gone = expire(&mut self.idle, self.holders.keys(), |key| wanted.contains_key(&key));
@@ -321,6 +337,7 @@ impl OwnedGeometryHost {
             if changed {
                 self.lay_out();
             }
+            self.settle(now);
             return;
         }
         let scene = scene.read();
@@ -337,6 +354,19 @@ impl OwnedGeometryHost {
         if changed {
             self.lay_out();
         }
+        drop(scene);
+        self.settle(now);
+    }
+
+    /// Records what a sync read. It is settled when nothing is still to come without a write (a
+    /// holder expiring by count, a mesh or material not resident yet, a plant the
+    /// virtual-geometry runtime streams) and the sync before read the same: a frame has flushed
+    /// between them, so the pool ranges read are those writes'.
+    fn settle(&mut self, now: Seen) {
+        let settled = self.seen.is_some_and(|(before, _)| before == now)
+            && self.idle.is_empty()
+            && self.holders.values().all(|holder| holder.resolved.is_some() && holder.composed.is_none());
+        self.seen = Some((now, settled));
     }
 
     /// Lays the resolved holders out as the table and hands each want its sections.

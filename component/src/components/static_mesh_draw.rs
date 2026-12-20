@@ -55,9 +55,12 @@ pub struct MeshSectionDraw {
     /// [`crate::mesh_materials::MeshMaterialRows`]).
     pub material_slot: u32,
     pub _pad: u32,
+    /// The section's own local bounding sphere (a tile, [`crate::mesh_tiling`]);
+    /// a zero radius means the instance's.
+    pub bounds: [f32; 4],
 }
 
-// SAFETY: `#[repr(C)]`, four `u32`s, no padding.
+// SAFETY: `#[repr(C)]`, four `u32`s and four `f32`s, no padding.
 unsafe impl pulsar_scenedb::page::Pod for MeshSectionDraw {}
 
 /// The derived per-instance draw data; see the module doc.
@@ -96,13 +99,18 @@ impl StaticMeshDraw {
                 material_slot: 0,
             }]
         };
+        // The tiles of the geometry shown now (a fallback's is another key).
+        let tiles = crate::mesh_tiling::bounds(mesh.geometry_key.0)
+            .filter(|tiles| tiles.spheres.len() == sections.len());
         let sections = sections
             .iter()
-            .map(|section| MeshSectionDraw {
+            .enumerate()
+            .map(|(index, section)| MeshSectionDraw {
                 first_index: section.first_index,
                 index_count: section.index_count,
                 material_slot: section.material_slot,
                 _pad: 0,
+                bounds: tiles.as_ref().map_or([0.0; 4], |tiles| tiles.spheres[index]),
             })
             .collect();
         let mut flags = 0;
@@ -115,6 +123,9 @@ impl StaticMeshDraw {
         let impostor = crate::impostor_host::impostor_key(mesh);
         if impostor.is_some() {
             flags |= helio_mesh_api::INSTANCE_FLAG_IMPOSTOR;
+        }
+        if tiles.is_some_and(|tiles| !tiles.occlusion_test) {
+            flags |= helio_mesh_api::INSTANCE_FLAG_NO_OCCLUSION;
         }
         let key = mesh.source_key().0;
         Self {

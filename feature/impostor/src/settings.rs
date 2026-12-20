@@ -28,6 +28,22 @@ const VIEW_MAPPINGS: &[Choice] = &[
     choice("sphere", "Full sphere"),
 ];
 
+const RANGE_CLAMPS: &[Choice] = &[
+    choice("off", "Off"),
+    choice("tiles", "Occupied tiles"),
+    choice("tiles_depth", "Occupied tiles and depths"),
+];
+
+const FAR_PROXIES: &[Choice] = &[
+    choice("rectangle", "Rectangle"),
+    choice("hexagon", "Silhouette hexagon"),
+];
+
+const MARCH_PATHS: &[Choice] = &[
+    choice("raster", "Raster (a march a proxy fragment)"),
+    choice("compute", "Compute (a march a pixel)"),
+];
+
 /// A host lists this with its other settings groups.
 pub static IMPOSTORS: Group = Group {
     key: "impostors",
@@ -134,6 +150,85 @@ pub static IMPOSTORS: Group = Group {
             QUALITY,
             true,
             "Drop a pixel's march where the ray passes only parts of the atlas view that hold nothing (a 32 by 32 occupancy a view and level, built on the GPU when the atlas loads). The picture is the same; fewer depth samples for misses, a few buffer reads more for hits. Off: every ray that meets the view's content box marches. Changing it rebuilds the renderer",
+        ),
+        pick(
+            "march_range_clamp",
+            "Clamp March To Occupied Tiles",
+            QUALITY,
+            RANGE_CLAMPS,
+            "tiles_depth",
+            "Take only the march samples that can lie in a part of the atlas view that holds something: by the 32 by 32 occupancy the ray passes over, and by the depths of those parts too. The samples stay where they were, so the picture is the same; fewer depth reads for a few buffer reads. Changing it rebuilds the renderer",
+        ),
+        integer(
+            "flat_below_pixels",
+            "Flat Impostor Below (pixels)",
+            QUALITY,
+            (0, 64),
+            0,
+            "A plant narrower on screen than this takes one coverage sample on the middle of its atlas view and no march, with that plane's depth: much less GPU time on distant plants, a flat depth a plant (traced shadows on distant crowns change) and slightly different silhouettes. 0: every plant marches. Changing it rebuilds the renderer",
+        ),
+        integer(
+            "small_plant_pixels",
+            "Small Plant Size (pixels)",
+            QUALITY,
+            (0, 256),
+            0,
+            "A plant narrower on screen than this refines its hits with Small Plant Refinement Steps instead of Surface Refinement Steps: less GPU time, a coarser depth on distant plants. 0: none. Changing it rebuilds the renderer",
+        ),
+        integer(
+            "small_plant_refine_steps",
+            "Small Plant Refinement Steps",
+            QUALITY,
+            (0, 10),
+            3,
+            "Halvings that place a hit of a plant narrower than Small Plant Size; unused while that is 0. Changing it rebuilds the renderer",
+        ),
+        toggle(
+            "coherent_view_pick",
+            "One View Per Plant",
+            QUALITY,
+            false,
+            "Draw every pixel of a plant from one of its atlas views, chosen once a plant, instead of blending the three nearest views by a random pick a pixel: the march reads fewer texture blocks; a plant can pop as the view angle changes and neighbouring views no longer blend. Changing it rebuilds the renderer",
+        ),
+        pick(
+            "far_proxy",
+            "Far Proxy Shape",
+            QUALITY,
+            FAR_PROXIES,
+            "rectangle",
+            "What far stored foliage (past Far Rectangle Distance) rasterizes: a rectangle that covers the baked box, or the box's silhouette as a hexagon of four triangles, which launches fewer fragments for six more vertices a plant. The picture is the same. A source that does not ask for the vertex count keeps the rectangle. Changing it rebuilds the renderer",
+        ),
+        pick(
+            "march_path",
+            "March Path",
+            QUALITY,
+            MARCH_PATHS,
+            "raster",
+            "Raster: each proxy box's fragments march and the depth test keeps the nearest hit. Compute: impostors are binned into screen tiles, each pixel marches them nearest first and stops at the first that can no longer be in front, and each covered pixel is shaded once. Needs texture binding arrays; without them, past the binding array limit of atlases and while a debug view or pixel counting is on, the raster path draws. Changing it rebuilds the renderer",
+        ),
+        integer(
+            "compute_max_instances",
+            "Compute March: Most Instances",
+            QUALITY,
+            (1024, 1_048_576),
+            262_144,
+            "The most impostor instances the compute march bins in a frame (208 bytes of video memory each); those past it are not drawn. Unused on the raster path. Changing it rebuilds the renderer",
+        ),
+        integer(
+            "compute_tile_refs",
+            "Compute March: Tile References (thousands)",
+            QUALITY,
+            (64, 16_384),
+            2048,
+            "How many thousand instance-to-screen-tile references the compute march holds in a frame (4 bytes each); past it some plants are missing from some tiles. Unused on the raster path. Changing it rebuilds the renderer",
+        ),
+        integer(
+            "compute_max_per_tile",
+            "Compute March: Most Instances Per Tile",
+            QUALITY,
+            (64, 8192),
+            1024,
+            "The most instances one 8 by 8 pixel tile of the compute march lists; past it some plants are missing from that tile. Bounds the work of one tile. Unused on the raster path. Changing it rebuilds the renderer",
         ),
         // ── Bake ────────────────────────────────────────────────────────────
         live(integer(
@@ -256,6 +351,13 @@ pub static IMPOSTORS: Group = Group {
             true,
             "Cast the sun's far shadows from the atlases where no mesh could shadow itself through them and a shadow texel is no finer than an atlas texel. Off: every shadow is cast by the triangles, exact and more GPU time over many meshes",
         )),
+        toggle(
+            "shadow_early_depth",
+            "Early Depth In Impostor Shadow Casters",
+            SHADOWS,
+            false,
+            "Impostor shadow casters rasterize the front faces of their boxes and declare the depth conservative, so a hidden shadow texel is not marched (today they rasterize the back faces, which cannot reject). Can differ where a box crosses a shadow view's near plane. Needs early depth control on the device. Changing it rebuilds the renderer",
+        ),
         // Rebuilds the graph: the tracer asks for the frame's history where
         // its pass stands, which only building the graph does.
         toggle(
@@ -317,6 +419,16 @@ pub struct ImpostorMarch {
     pub settle_magnified: bool,
     /// Rays that pass only empty tiles are not marched.
     pub skip_empty: bool,
+    /// Samples outside occupied tiles are not taken: 0 none, 1 tiles, 2 tiles
+    /// and depths.
+    pub range_clamp: u32,
+    /// Plants narrower than this (pixels) take one sample; 0: none.
+    pub flat_pixels: u32,
+    /// Plants narrower than this (pixels) refine with `small_refine`; 0: none.
+    pub small_pixels: u32,
+    pub small_refine: u32,
+    /// One view a plant.
+    pub coherent_view: bool,
 }
 
 impl Default for ImpostorMarch {
@@ -328,7 +440,7 @@ impl Default for ImpostorMarch {
 impl ImpostorMarch {
     /// The march's pipeline constants, for a pipeline whose module includes
     /// `impostor_views.wgsl` and `impostor_march.wgsl`.
-    pub fn constants(&self) -> [(&'static str, f64); 7] {
+    pub fn constants(&self) -> [(&'static str, f64); 12] {
         [
             ("IMPOSTOR_SHELL", f64::from(self.shell)),
             ("IMPOSTOR_MAX_STEPS", f64::from(self.max_steps)),
@@ -337,9 +449,43 @@ impl ImpostorMarch {
             ("IMPOSTOR_TRILINEAR", f64::from(u8::from(self.trilinear))),
             ("IMPOSTOR_SETTLE_MAGNIFIED", f64::from(u8::from(self.settle_magnified))),
             ("IMPOSTOR_SKIP_EMPTY", f64::from(u8::from(self.skip_empty))),
+            ("IMPOSTOR_RANGE_CLAMP", f64::from(self.range_clamp)),
+            ("IMPOSTOR_FLAT_PIXELS", f64::from(self.flat_pixels)),
+            ("IMPOSTOR_SMALL_PIXELS", f64::from(self.small_pixels)),
+            ("IMPOSTOR_SMALL_REFINE", f64::from(self.small_refine)),
+            ("IMPOSTOR_COHERENT_VIEW", f64::from(u8::from(self.coherent_view))),
         ]
     }
 }
+
+/// The compute march (`impostors.march_path` and its bounds), a graph setting
+/// like the march.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImpostorCompute {
+    pub enabled: bool,
+    /// Instances binned a frame.
+    pub max_instances: u32,
+    /// Tile references held a frame.
+    pub max_refs: u32,
+    /// References of one tile.
+    pub max_per_tile: u32,
+}
+
+impl Default for ImpostorCompute {
+    fn default() -> Self {
+        ImpostorSettings::default().compute
+    }
+}
+
+/// Whether impostor shadow casters declare conservative depth over front faces
+/// (`impostors.shadow_early_depth`), a graph setting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ImpostorShadowEarlyDepth(pub bool);
+
+/// Whether far proxies are the silhouette hexagon (`impostors.far_proxy`), a
+/// graph setting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ImpostorFarHexagon(pub bool);
 
 /// How atlases are loaded and baked (Bake, Memory): read by the impostor host.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -372,6 +518,9 @@ pub struct ImpostorSettings {
     pub far_quad_distance: f32,
     pub drawn_leaf_normals: bool,
     pub march: ImpostorMarch,
+    pub compute: ImpostorCompute,
+    pub far_hexagon: bool,
+    pub shadow_early_depth: bool,
     pub bake: ImpostorBakeSettings,
     pub cast_shadows: bool,
     pub count_pixels: bool,
@@ -410,7 +559,24 @@ impl ImpostorSettings {
                 trilinear: settings.bool("trilinear"),
                 settle_magnified: settings.bool("settle_magnified_coverage"),
                 skip_empty: settings.bool("skip_empty_tiles"),
+                range_clamp: match settings.text("march_range_clamp") {
+                    "off" => 0,
+                    "tiles" => 1,
+                    _ => 2,
+                },
+                flat_pixels: whole("flat_below_pixels") as u32,
+                small_pixels: whole("small_plant_pixels") as u32,
+                small_refine: whole("small_plant_refine_steps") as u32,
+                coherent_view: settings.bool("coherent_view_pick"),
             },
+            compute: ImpostorCompute {
+                enabled: settings.text("march_path") == "compute",
+                max_instances: whole("compute_max_instances") as u32,
+                max_refs: whole("compute_tile_refs") as u32 * 1000,
+                max_per_tile: whole("compute_max_per_tile") as u32,
+            },
+            far_hexagon: settings.text("far_proxy") == "hexagon",
+            shadow_early_depth: settings.bool("shadow_early_depth"),
             bake: ImpostorBakeSettings {
                 options: BakeOptions {
                     mapping: match settings.text("bake_views_from") {
@@ -493,9 +659,17 @@ mod tests {
                 mip_bias: -0.75,
                 trilinear: true,
                 settle_magnified: true,
-                skip_empty: true
+                skip_empty: true,
+                range_clamp: 2,
+                flat_pixels: 0,
+                small_pixels: 0,
+                small_refine: 3,
+                coherent_view: false,
             }
         );
+        assert!(!s.compute.enabled);
+        assert!(!s.far_hexagon);
+        assert!(!s.shadow_early_depth);
         // Texel-size atlases by default (5.5 cm) with the reference's occlusion
         // (6 rays), every other bake option the bake's own default (whose
         // texel 0, a fixed frame size, 4 rays and reach 0.25 are what atlases
@@ -536,6 +710,11 @@ mod tests {
         for line in [
             "override IMPOSTOR_MAX_STEPS: u32 = 40u;",
             "override IMPOSTOR_REFINE_STEPS: u32 = 6u;",
+            "override IMPOSTOR_RANGE_CLAMP: u32 = 2u;",
+            "override IMPOSTOR_FLAT_PIXELS: f32 = 0.0;",
+            "override IMPOSTOR_SMALL_PIXELS: f32 = 0.0;",
+            "override IMPOSTOR_SMALL_REFINE: u32 = 3u;",
+            "override IMPOSTOR_COHERENT_VIEW: bool = false;",
         ] {
             assert!(march.contains(line), "{line}");
         }
@@ -584,6 +763,17 @@ mod tests {
             ("traced_shadow_first_cascade", Value::Number(0.0)),
             ("traced_cell_metres", Value::Number(16.0)),
             ("count_pixels", Value::Bool(true)),
+            ("march_range_clamp", Value::Text("off".into())),
+            ("flat_below_pixels", Value::Number(16.0)),
+            ("small_plant_pixels", Value::Number(16.0)),
+            ("small_plant_refine_steps", Value::Number(2.0)),
+            ("coherent_view_pick", Value::Bool(true)),
+            ("far_proxy", Value::Text("hexagon".into())),
+            ("march_path", Value::Text("compute".into())),
+            ("compute_max_instances", Value::Number(65536.0)),
+            ("compute_tile_refs", Value::Number(512.0)),
+            ("compute_max_per_tile", Value::Number(256.0)),
+            ("shadow_early_depth", Value::Bool(true)),
         ];
         for setting in IMPOSTORS.settings {
             assert!(
@@ -637,7 +827,8 @@ mod tests {
         let rebuilds = |key: &str| IMPOSTORS.setting(key).unwrap().applies == Applies::Rebuild;
         // Pipeline constants and graph settings.
         for key in ["enabled", "switch_pixels", "dissolve_band", "draw_distance", "far_quad_distance", "depth_shell",
-            "max_march_steps", "refine_steps", "mip_bias", "trilinear", "settle_magnified_coverage", "skip_empty_tiles", "traced_shadows", "traced_shadow_first_cascade", "traced_cell_metres"] {
+            "max_march_steps", "refine_steps", "mip_bias", "trilinear", "settle_magnified_coverage", "skip_empty_tiles", "march_range_clamp", "flat_below_pixels",
+            "small_plant_pixels", "small_plant_refine_steps", "coherent_view_pick", "far_proxy", "march_path", "compute_max_instances", "compute_tile_refs", "compute_max_per_tile", "shadow_early_depth", "traced_shadows", "traced_shadow_first_cascade", "traced_cell_metres"] {
             assert!(rebuilds(key), "{key}");
         }
         // Read by the host each frame.

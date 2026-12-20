@@ -247,11 +247,13 @@ fn instance_pvs_occluded(inst: GpuInstanceData, center: vec3<f32>, cam_pos: vec3
 /// bake provided one, the static PVS.
 /// Mirrors `libhelio::INSTANCE_FLAG_ALWAYS_VISIBLE`.
 const INSTANCE_FLAG_ALWAYS_VISIBLE: u32 = 4u;
+/// Mirrors `helio_mesh_api::INSTANCE_FLAG_NO_OCCLUSION`.
+const INSTANCE_FLAG_NO_OCCLUSION: u32 = 524288u;
 
 fn instance_is_occluded(inst: GpuInstanceData, center: vec3<f32>, cam_pos: vec3<f32>) -> bool {
     // Per-object cull opt-out — must be honoured here as well as in the frustum stage,
     // or an object marked always-visible still vanishes behind the Hi-Z test.
-    if (inst.flags & INSTANCE_FLAG_ALWAYS_VISIBLE) != 0u {
+    if (inst.flags & (INSTANCE_FLAG_ALWAYS_VISIBLE | INSTANCE_FLAG_NO_OCCLUSION)) != 0u {
         return false;
     }
     if instance_hiz_occluded(inst, center) {

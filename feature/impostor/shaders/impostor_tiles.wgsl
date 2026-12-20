@@ -2,8 +2,10 @@
 // (so a block compressed atlas needs no decoding of our own). A tile's bit is
 // set where any texel a bilinear sample within the tile could read has
 // coverage; a filtered value is never above the texels it blends, so an unset
-// tile holds nothing the march could find solid. Layout: `impostor_tile_row`
-// (`impostor_views.wgsl`), appended before this file.
+// tile holds nothing the march could find solid. Each row also keeps, for every
+// segment of its columns, the range of the depth texels of its occupied tiles:
+// a filtered depth lies within it. Layout: `impostor_tile_row` and
+// `impostor_tile_depth` (`impostor_views.wgsl`), appended before this file.
 
 @group(0) @binding(0) var<uniform> impostor: ImpostorDesc;
 @group(0) @binding(1) var atlas_depth: texture_2d<f32>;
@@ -43,20 +45,37 @@ fn cs_tiles(@builtin(global_invocation_id) id: vec3<u32>) {
     let first_y = clamp(i32(floor(y0 - 0.01)), 0, last_texel.y);
     let last_y = clamp(i32(floor(y1 + 0.01)) + 1, 0, last_texel.y);
     var mask = 0u;
+    // Per segment, the least and most depth of its occupied tiles.
+    var segments = array<vec2<u32>, 4>(
+        vec2<u32>(255u, 0u), vec2<u32>(255u, 0u), vec2<u32>(255u, 0u), vec2<u32>(255u, 0u),
+    );
     for (var c = 0u; c < IMPOSTOR_TILE_SIDE; c++) {
         let x0 = (cell.x * frame.x + clamp(f32(c) / side * frame.x, 0.5, max(edge.x, 0.5))) * to_texel.x - 0.5;
         let x1 = (cell.x * frame.x + clamp(f32(c + 1u) / side * frame.x, 0.5, max(edge.x, 0.5))) * to_texel.x - 0.5;
         let first_x = clamp(i32(floor(x0 - 0.01)), 0, last_texel.x);
         let last_x = clamp(i32(floor(x1 + 0.01)) + 1, 0, last_texel.x);
         var found = false;
-        for (var y = first_y; y <= last_y && !found; y++) {
-            for (var x = first_x; x <= last_x && !found; x++) {
-                found = textureLoad(atlas_depth, vec2<i32>(x, y), i32(lod)).g > COVERED;
+        var low = 1.0;
+        var high = 0.0;
+        for (var y = first_y; y <= last_y; y++) {
+            for (var x = first_x; x <= last_x; x++) {
+                let texel = textureLoad(atlas_depth, vec2<i32>(x, y), i32(lod)).rg;
+                found = found || texel.g > COVERED;
+                low = min(low, texel.r);
+                high = max(high, texel.r);
             }
         }
         if found {
             mask |= 1u << c;
+            let segment = c / IMPOSTOR_TILE_SEGMENT;
+            segments[segment] = vec2<u32>(
+                min(segments[segment].x, u32(floor(saturate(low) * 255.0))),
+                max(segments[segment].y, u32(ceil(saturate(high) * 255.0))),
+            );
         }
     }
     tiles[impostor_tile_row(level, view, row)] = mask;
+    let ranges = impostor_tile_depth(level, view, row);
+    tiles[ranges] = segments[0].x | (segments[0].y << 8u) | (segments[1].x << 16u) | (segments[1].y << 24u);
+    tiles[ranges + 1u] = segments[2].x | (segments[2].y << 8u) | (segments[3].x << 16u) | (segments[3].y << 24u);
 }

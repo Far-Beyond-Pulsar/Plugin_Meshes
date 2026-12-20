@@ -252,6 +252,9 @@ pub struct LoadedMesh {
     pub bounds_local: [f32; 4],
     /// The content id the file was read as (0 when it has none).
     pub content_id: u128,
+    /// The key of the geometry as held here, where it differs from the file's content
+    /// (tiled, [`crate::mesh_tiling`]); 0 otherwise.
+    pub tiled_key: u128,
     /// The virtual-geometry fallback cut as the file was loaded, with its
     /// error bound: what an instance that draws virtual geometry is bound to.
     pub fallback: Option<(Arc<MeshGeometry>, f32)>,
@@ -389,7 +392,9 @@ pub fn acquire_mesh_asset_gpu_lease(
     asset: AssetId,
     mesh: &LoadedMesh,
 ) -> Result<LoadedMeshGpuLease, String> {
-    let identity = HandleId(if mesh.content_id != 0 {
+    let identity = HandleId(if mesh.tiled_key != 0 {
+        mesh.tiled_key
+    } else if mesh.content_id != 0 {
         mesh.content_id
     } else {
         asset.0
@@ -465,16 +470,6 @@ fn load_mesh_asset_data(source: &str) -> Result<LoadedMesh, String> {
     let upload =
         load_mesh_asset_upload(path).ok_or_else(|| format!("could not load mesh '{source}'"))?;
     let content_id = crate::mesh_cache::content_id_for_path(path).unwrap_or(0);
-    // The SceneDB asset loader runs this on an asset worker. Build the CPU
-    // spatial index before publishing the payload so the first viewport pick
-    // never has to build a BVH on the render thread.
-    if content_id != 0 {
-        crate::mesh_spatial::prewarm_mesh_bvh(
-            MeshGeometryKey(content_id),
-            &upload.geometry.vertices,
-            &upload.geometry.indices,
-        );
-    }
     tracing::info!(
         "StaticMeshComponent: loaded '{}' ({} vertices, {} indices, {} material sections)",
         source,
@@ -496,14 +491,45 @@ fn load_mesh_asset_data(source: &str) -> Result<LoadedMesh, String> {
         &sections,
         settings.vg_fallback_error,
     );
+    let (mut vertices, mut indices, mut sections) = (geometry.vertices, geometry.indices, sections);
+    // A large mesh is split into tiles that cull on their own (`mesh_tiles`). Not one that
+    // culls another way (virtual geometry, impostors).
+    let mut tiled_key = 0;
+    if content_id != 0 && fallback.is_none() && !settings.virtual_geometry && !settings.impostor {
+        let tiling = crate::mesh_tiling::TileSettings::project();
+        if let Some(tiled) = crate::mesh_tiling::tile(&vertices, &indices, &sections, &tiling) {
+            tiled_key = crate::mesh_tiling::tiled_key(content_id, &tiling);
+            tracing::info!(
+                "StaticMeshComponent: '{}' split into {} tiles",
+                source,
+                tiled.sections.len()
+            );
+            crate::mesh_tiling::register(
+                tiled_key,
+                crate::mesh_tiling::TileBounds {
+                    spheres: tiled.spheres,
+                    occlusion_test: tiling.occlusion_test,
+                },
+            );
+            (vertices, indices, sections) = (tiled.vertices, tiled.indices, tiled.sections);
+        }
+    }
+    // The SceneDB asset loader runs this on an asset worker. Build the CPU
+    // spatial index before publishing the payload so the first viewport pick
+    // never has to build a BVH on the render thread.
+    if content_id != 0 {
+        let key = if tiled_key != 0 { tiled_key } else { content_id };
+        crate::mesh_spatial::prewarm_mesh_bvh(MeshGeometryKey(key), &vertices, &indices);
+    }
     Ok(LoadedMesh {
         fallback,
-        vertices: geometry.vertices.into(),
-        indices: geometry.indices.into(),
+        vertices: vertices.into(),
+        indices: indices.into(),
         sections,
         material_slots,
         bounds_local: local_bounding_sphere_from_bounds(bounds),
         content_id,
+        tiled_key,
     })
 }
 
@@ -545,7 +571,9 @@ fn bind_loaded_mesh(
     apply_legacy_material_override(component);
     component.mesh_sections = mesh.sections.clone();
     component.material_slot_metadata = mesh.material_slots.clone();
-    component.geometry_key = MeshGeometryKey(if mesh.content_id != 0 {
+    component.geometry_key = MeshGeometryKey(if mesh.tiled_key != 0 {
+        mesh.tiled_key
+    } else if mesh.content_id != 0 {
         mesh.content_id
     } else {
         // No content id from the file: this load of this asset.

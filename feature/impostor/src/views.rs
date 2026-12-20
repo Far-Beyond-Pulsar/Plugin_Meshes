@@ -29,6 +29,27 @@ use crate::{ImpostorRuntime, MAX_SLOTS};
 
 pub use helio_mesh_api::{REPRESENTATION_DEBUG_VIEW, SWITCH_BAND_DEBUG_VIEW};
 
+/// What the debug program counts besides `helio_mesh_api::stats`' fragments,
+/// pixels and march samples, each with the shader's override for it: how the
+/// marched fragments' rays ended, their plants' width on screen, and of their
+/// samples those of the refinement, the surfaces the coverage threshold
+/// refused and the march samples the range clamp left out. All estimates from
+/// one fragment in sixteen, times sixteen. Without conservative early depth
+/// under a storage write, hidden fragments are counted too.
+pub const COUNTS: [(&str, &str); 11] = [
+    ("STAT_OUT_BOX", "meshes.impostor.out_box"),
+    ("STAT_OUT_CONTENT", "meshes.impostor.out_content"),
+    ("STAT_OUT_TILES", "meshes.impostor.out_tiles"),
+    ("STAT_OUT_MARCH", "meshes.impostor.out_march"),
+    ("STAT_OUT_HIT", "meshes.impostor.out_hit"),
+    ("STAT_WIDTH_SMALL", "meshes.impostor.width_under_8"),
+    ("STAT_WIDTH_MEDIUM", "meshes.impostor.width_8_to_16"),
+    ("STAT_WIDTH_LARGE", "meshes.impostor.width_16_up"),
+    ("STAT_REFINE_STEPS", "meshes.impostor.refine_steps"),
+    ("STAT_REFUSED", "meshes.impostor.refused_crossings"),
+    ("STAT_CLAMPED", "meshes.impostor.clamped_steps"),
+];
+
 /// Atlas depth samples the march took at each pixel, over all its fragments.
 pub const MARCH_STEPS_VIEW: u32 = 142;
 /// Proxy fragments marched at each pixel.
@@ -454,6 +475,8 @@ pub struct DrawDebugKit {
     pub(crate) pipeline: wgpu::RenderPipeline,
     /// The same program with the far rectangle's vertex entry, for the far bands.
     pub(crate) far_pipeline: wgpu::RenderPipeline,
+    /// The far bands of sources that write the hexagon's vertex count.
+    pub(crate) hexagon_pipeline: wgpu::RenderPipeline,
     pub(crate) params: wgpu::Buffer,
 }
 
@@ -510,6 +533,7 @@ impl DrawDebugKit {
                 helio_mesh_api::stats::IMPOSTOR_MARCH_STEPS,
             ),
         ]);
+        constants.extend(stats.slot_constants(&COUNTS));
         constants.push((
             helio_frame_api::view::CLIP_CONSTANT,
             f64::from(u8::from(view.clipped)),
@@ -520,7 +544,8 @@ impl DrawDebugKit {
             f64::from(u8::from(conservative)),
         ));
         let targets = helio_frame_api::gbuffer::color_targets();
-        let make = |entry: &str, cull_mode: Option<wgpu::Face>| {
+        let hexagon = [("IMPOSTOR_FAR_HEXAGON", 1.0)];
+        let make = |entry: &str, cull_mode: Option<wgpu::Face>, far_hexagon: bool| {
             helio_core::shader::create_render_pipeline(
                 device,
                 wgpu::RenderPipelineDescriptor {
@@ -529,7 +554,10 @@ impl DrawDebugKit {
                     vertex: wgpu::VertexState {
                         module: &module,
                         entry_point: Some(entry),
-                        compilation_options: Default::default(),
+                        compilation_options: wgpu::PipelineCompilationOptions {
+                            constants: if far_hexagon { &hexagon } else { &[] },
+                            ..Default::default()
+                        },
                         buffers: &[Some(helio_mesh_api::DRAW_SLOT_LAYOUT)],
                     },
                     primitive: wgpu::PrimitiveState {
@@ -559,12 +587,14 @@ impl DrawDebugKit {
                 },
             )
         };
-        let pipeline = make("vs_debug", Some(wgpu::Face::Back));
-        let far_pipeline = make("vs_debug_far", None);
+        let pipeline = make("vs_debug", Some(wgpu::Face::Back), false);
+        let far_pipeline = make("vs_debug_far", None, false);
+        let hexagon_pipeline = make("vs_debug_far", None, true);
         Self {
             layout,
             pipeline,
             far_pipeline,
+            hexagon_pipeline,
             params: uniform(
                 device,
                 "Impostor GBuffer Debug Params",

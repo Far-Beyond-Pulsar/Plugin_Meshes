@@ -23,7 +23,7 @@ pub const IMPOSTOR_MAX_SLOTS: u32 = 1024;
 /// bands in order, each band's slots after the one before, so the depth test (early where the
 /// device allows it) rejects the proxies of what a nearer band already covered before their
 /// atlas is marched. The source owns what a band is; the drawer only keeps the order.
-pub const IMPOSTOR_MAX_BANDS: u32 = 8;
+pub const IMPOSTOR_MAX_BANDS: u32 = 32;
 
 /// Bytes of a slot's indirect draw (`wgpu::util::DrawIndirectArgs`): the proxy
 /// box's vertex count, the instance count, the first vertex and the first
@@ -33,6 +33,14 @@ pub const IMPOSTOR_ARGS_BYTES: u64 = 16;
 /// Vertices of the far proxy: a rectangle of two triangles, in place of the box's
 /// twelve ([`ImpostorSourceBuffers::near_bands`]).
 pub const IMPOSTOR_FAR_VERTICES: u32 = 6;
+
+/// Vertices of the far proxy as the box's silhouette hexagon (four triangles),
+/// where the host asked for it ([`ImpostorSources::far_vertices`]).
+pub const IMPOSTOR_FAR_HEXAGON_VERTICES: u32 = 12;
+
+/// [`ImpostorSources::far_hexagon`] state: the host asked, a source read it.
+const HEXAGON_ASKED: u32 = 1;
+const HEXAGON_READ: u32 = 2;
 
 /// What a source lists this frame.
 #[derive(Clone)]
@@ -51,8 +59,8 @@ pub struct ImpostorSourceBuffers {
     /// Bands `args` holds (1..=[`IMPOSTOR_MAX_BANDS`]), drawn nearest first.
     pub bands: u32,
     /// Bands before this one draw the box proxy; this one and the bands after it draw the far
-    /// rectangle ([`IMPOSTOR_FAR_VERTICES`] vertices an instance, written into `args`). `bands` or
-    /// more: every band draws boxes.
+    /// proxy ([`ImpostorSources::far_vertices`] vertices an instance, written into `args`). `bands`
+    /// or more: every band draws boxes.
     pub near_bands: u32,
 }
 
@@ -71,7 +79,32 @@ type ImpostorOffers = Vec<(&'static str, Arc<dyn ImpostorInstanceSource>)>;
 /// The graph's offers of impostor instance sources: owners offer, the
 /// impostor drawer reads. Clones share them.
 #[derive(Clone, Default)]
-pub struct ImpostorSources(Arc<Mutex<ImpostorOffers>>, Arc<AtomicU32>);
+pub struct ImpostorSources(Arc<Mutex<ImpostorOffers>>, Arc<AtomicU32>, Arc<AtomicU32>);
+
+/// Sources drawn in a second batch, by a later drawer of the G-buffer phase
+/// (`impostor_gbuffer_late`, order [`IMPOSTOR_LATE_DRAWER_ORDER`]): instances
+/// an owner lists only after the frame's earlier depth is there to cull them
+/// against (stored foliage's far plants, tested against a depth pyramid built
+/// after the first impostor draw). The rows, lists, draws and bands are the
+/// same as [`ImpostorSources`]'; an owner lists an instance in one of the two.
+/// The owner's cull is recorded between the two drawers: it takes a drawer
+/// order between the first drawer's and [`IMPOSTOR_LATE_DRAWER_ORDER`].
+/// Shadow casters and traced shadows do not read these.
+#[derive(Clone, Default)]
+pub struct ImpostorLateSources(ImpostorSources);
+
+impl std::ops::Deref for ImpostorLateSources {
+    type Target = ImpostorSources;
+
+    fn deref(&self) -> &ImpostorSources {
+        &self.0
+    }
+}
+
+/// The order, in the G-buffer phase, of the drawer of [`ImpostorSources`].
+pub const IMPOSTOR_DRAWER_ORDER: i32 = 25;
+/// The order of the drawer of [`ImpostorLateSources`].
+pub const IMPOSTOR_LATE_DRAWER_ORDER: i32 = 29;
 
 impl ImpostorSources {
     /// Offers `source` under `name`, replacing the offer of that name (a
@@ -104,6 +137,35 @@ impl ImpostorSources {
     /// Sets [`Self::far_quad_distance`].
     pub fn set_far_quad_distance(&self, metres: f32) {
         self.1.store(metres.max(0.0).to_bits(), Ordering::Relaxed);
+    }
+
+    /// Asks sources that draw far proxies for the silhouette hexagon, set by the
+    /// drawer's owner from its setting.
+    pub fn set_far_hexagon(&self, wanted: bool) {
+        if wanted {
+            self.2.fetch_or(HEXAGON_ASKED, Ordering::Relaxed);
+        } else {
+            self.2.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// The vertices a source writes into a far band's draws:
+    /// [`IMPOSTOR_FAR_HEXAGON_VERTICES`] where the hexagon was asked for, else
+    /// [`IMPOSTOR_FAR_VERTICES`]. Reading it is the source's word that it
+    /// writes what it read.
+    pub fn far_vertices(&self) -> u32 {
+        if self.2.load(Ordering::Relaxed) & HEXAGON_ASKED != 0 {
+            self.2.fetch_or(HEXAGON_READ, Ordering::Relaxed);
+            IMPOSTOR_FAR_HEXAGON_VERTICES
+        } else {
+            IMPOSTOR_FAR_VERTICES
+        }
+    }
+
+    /// Whether the drawer draws far bands as hexagons: asked for, and a source
+    /// writes the hexagon's vertex count.
+    pub fn far_hexagon(&self) -> bool {
+        self.2.load(Ordering::Relaxed) == HEXAGON_ASKED | HEXAGON_READ
     }
 
     /// Whether anything is offered.
@@ -176,6 +238,19 @@ mod tests {
         fn buffers(&self) -> Option<ImpostorSourceBuffers> {
             None
         }
+    }
+
+    #[test]
+    fn the_hexagon_is_drawn_only_once_a_source_read_the_vertex_count() {
+        let sources = ImpostorSources::default();
+        assert_eq!(sources.far_vertices(), IMPOSTOR_FAR_VERTICES);
+        assert!(!sources.far_hexagon());
+        sources.set_far_hexagon(true);
+        assert!(!sources.far_hexagon(), "no source has asked for the count");
+        assert_eq!(sources.far_vertices(), IMPOSTOR_FAR_HEXAGON_VERTICES);
+        assert!(sources.far_hexagon());
+        sources.set_far_hexagon(false);
+        assert!(!sources.far_hexagon());
     }
 
     #[test]

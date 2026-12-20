@@ -60,7 +60,8 @@ pub use impostor_mean::{
     ImpostorMeanRow, IMPOSTOR_MEAN, IMPOSTOR_MEAN_ROW_BYTES, IMPOSTOR_MEAN_SNIPPET, IMPOSTOR_VIEW_MAPPING_SNIPPET,
 };
 pub use impostor_sources::{
-    ImpostorInstanceSource, ImpostorReadyRow, ImpostorSourceBuffers, ImpostorSources, IMPOSTOR_ARGS_BYTES,
+    ImpostorInstanceSource, ImpostorLateSources, ImpostorReadyRow, ImpostorSourceBuffers, ImpostorSources,
+    IMPOSTOR_ARGS_BYTES, IMPOSTOR_DRAWER_ORDER, IMPOSTOR_FAR_HEXAGON_VERTICES, IMPOSTOR_LATE_DRAWER_ORDER,
     IMPOSTOR_FAR_VERTICES, IMPOSTOR_MAX_BANDS, IMPOSTOR_MAX_SLOTS, IMPOSTOR_READY, IMPOSTOR_READY_ROW_BYTES, IMPOSTOR_READY_SNIPPET,
 };
 pub use impostor_wants::{ImpostorWant, ImpostorWants};

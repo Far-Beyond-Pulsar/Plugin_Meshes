@@ -53,6 +53,7 @@ pub mod mesh_cache;
 pub mod mesh_files;
 pub mod mesh_materials;
 pub mod mesh_spatial;
+pub mod mesh_tiling;
 pub mod ray_scene;
 mod canopy_cover;
 mod canopy_scene;

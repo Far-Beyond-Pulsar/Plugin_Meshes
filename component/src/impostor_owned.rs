@@ -548,6 +548,7 @@ mod tests {
             }],
             bounds_local: [0.0, 0.0, 0.0, 1.0],
             content_id: content,
+            tiled_key: 0,
             fallback: None,
         })
     }

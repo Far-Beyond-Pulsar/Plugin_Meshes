@@ -96,6 +96,12 @@ pub const INSTANCE_FLAG_TINT_SEED: u32 = 1 << 17;
 /// stored foliage near drawer (`foliage.near_ground_conform`).
 pub const INSTANCE_FLAG_GROUND_CONFORM: u32 = 1 << 18;
 
+/// The row is drawn without the occlusion test against the previous frame's depth
+/// (frustum and the other culls still apply). Set on tiles of a large mesh
+/// (`meshes_component::mesh_tiling`, `mesh_tiles.occlusion_test` off), where a tile
+/// appearing a frame late would show as a hole in the ground.
+pub const INSTANCE_FLAG_NO_OCCLUSION: u32 = 1 << 19;
+
 /// Bit offset of the coordinate-space id within [`GpuInstanceData::flags`].
 ///
 /// # Coordinate spaces

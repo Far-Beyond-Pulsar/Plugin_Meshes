@@ -11,6 +11,10 @@
 // however often it is redrawn, and its filter averages neighbouring draws to
 // the atlas's coverage.
 
+// Whether `fs_main` declares its depth conservative over a front face
+// (`impostors.shadow_early_depth`).
+override IMPOSTOR_SHADOW_CONSERVATIVE: bool = false;
+
 struct FaceIndex {
     value: u32,
     _pad0: u32,
@@ -75,5 +79,7 @@ fn fs_main(in: VertexOutput) -> @builtin(frag_depth) f32 {
     if depth < 0.0 || depth > 1.0 {
         discard;
     }
-    return depth;
+    // Never nearer the light than the front face rasterised here (rounding at
+    // a face).
+    return select(depth, max(depth, in.clip.z), IMPOSTOR_SHADOW_CONSERVATIVE);
 }

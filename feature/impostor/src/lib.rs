@@ -10,6 +10,7 @@
 pub mod bake;
 mod batch;
 mod feature;
+pub mod compute;
 mod lazy;
 pub mod pass;
 mod runtime;
@@ -28,7 +29,7 @@ pub use feature::{with_impostors, ImpostorFeature};
 pub use runtime::{
     AtlasSource, BakeReply, BakeSession, ImpostorRuntime, SlotView, MAX_SLOTS,
 };
-pub use settings::{ImpostorBakeSettings, ImpostorMarch, ImpostorSettings, IMPOSTORS};
+pub use settings::{ImpostorBakeSettings, ImpostorCompute, ImpostorMarch, ImpostorSettings, IMPOSTORS};
 pub use shadow::{shadow_snippets, shadow_source};
 pub use texels::{compressed_first_level, AtlasMap, AtlasTexels, TexelFormat};
 pub use tiles::TileBuilder;
@@ -48,8 +49,13 @@ pub const VIEWS_WGSL: &str = concat!(
 pub const MARCH_WGSL: &str = concat!(
     include_str!("../../../api/src/shaders/impostor_view_mapping.wgsl"),
     include_str!("../shaders/impostor_views.wgsl"),
+    include_str!("../shaders/impostor_bindings.wgsl"),
     include_str!("../shaders/impostor_march.wgsl")
 );
+
+/// A pixel's ray and draws against an impostor, for the passes that shade
+/// pixels (`impostor_ray.wgsl`), after a march.
+const RAY_WGSL: &str = include_str!("../shaders/impostor_ray.wgsl");
 
 /// The proxy box the drawers march from, appended after [`MARCH_WGSL`].
 const PROXY_WGSL: &str = include_str!("../shaders/impostor_proxy.wgsl");
@@ -422,7 +428,9 @@ impl AtlasGpu {
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Impostor Desc"),
             size: std::mem::size_of::<GpuImpostorDesc>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            usage: wgpu::BufferUsages::UNIFORM
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
         queue.write_buffer(
@@ -443,7 +451,10 @@ impl AtlasGpu {
         let bounds = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Impostor Frame Bounds"),
             size: std::mem::size_of_val(boxes.as_slice()) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            // Copied out by the compute march, which reads every atlas at once.
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
         queue.write_buffer(&bounds, 0, bytemuck::cast_slice(&boxes));
@@ -594,6 +605,16 @@ impl AtlasGpu {
 
     pub(crate) fn uniform(&self) -> &wgpu::Buffer {
         &self.uniform
+    }
+
+    /// The views' depth and coverage bounds.
+    pub(crate) fn bounds(&self) -> &wgpu::Buffer {
+        &self.bounds
+    }
+
+    /// Whether the occupancy's build has been recorded.
+    pub(crate) fn tiles_recorded(&self) -> bool {
+        self.tiles_claimed.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Whether the caller is the one to record the occupancy's build.

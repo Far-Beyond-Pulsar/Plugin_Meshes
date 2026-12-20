@@ -12,7 +12,8 @@
 //! Each frame, after the scene's GPU mirror is flushed, the skin cache's
 //! pass and the ray-traced scene's BLAS and TLAS builds are recorded into
 //! one encoder, in that order (the deforming BLASes refit from the vertices
-//! the pass wrote), and submitted before the frame renders.
+//! the pass wrote), and submitted with the frame's own work, ahead of it
+//! (`rendering.fold_host_submits`).
 //!
 //! Its derivations run after the object joins and before the row joins, in
 //! this order: which VG assets are ready, which instances are VG-active,
@@ -415,8 +416,8 @@ impl RenderHostPart for MeshesHostPart {
         }
         {
             // The acceleration structure builds are encoded here.
-            profiling::profile_scope!("meshes publish: finish and submit");
-            queue.submit([encoder.finish()]);
+            profiling::profile_scope!("meshes publish: finish");
+            renderer.submit_with_frame(encoder.finish());
         }
         if let RayScene::Ready(rays) = &self.ray_scene {
             if let Some(scene_rays) = rays.scene_rays() {

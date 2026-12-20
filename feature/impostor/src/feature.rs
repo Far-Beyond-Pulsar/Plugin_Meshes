@@ -11,8 +11,8 @@ use crate::traced::{
     SharedGrid, SharedImages, SharedTraced, TraceDebugPass, TraceGridPass, TracePass,
 };
 use crate::views::ImpostorDebugPass;
-use crate::settings::{ImpostorDrawDistance, ImpostorFarQuads};
-use crate::{ImpostorMarch, ImpostorRuntime, ImpostorSettings};
+use crate::settings::{ImpostorDrawDistance, ImpostorFarHexagon, ImpostorFarQuads};
+use crate::{ImpostorCompute, ImpostorMarch, ImpostorRuntime, ImpostorSettings};
 use helio_frame_api::history;
 
 /// The graph's impostor switch (never without one).
@@ -25,6 +25,16 @@ fn switch_of(env: &helio_feature_api::BuildEnv<'_>) -> helio_mesh_api::ImpostorS
 /// The graph's march constants (the built-in march without them).
 fn march_of(env: &helio_feature_api::BuildEnv<'_>) -> ImpostorMarch {
     env.setting::<ImpostorMarch>().copied().unwrap_or_default()
+}
+
+/// The graph's compute march setting (the raster path without one).
+fn compute_of(env: &helio_feature_api::BuildEnv<'_>) -> ImpostorCompute {
+    env.setting::<ImpostorCompute>().copied().unwrap_or_default()
+}
+
+/// Whether the graph's far proxies are hexagons.
+fn far_hexagon_of(env: &helio_feature_api::BuildEnv<'_>) -> bool {
+    env.setting::<ImpostorFarHexagon>().is_some_and(|h| h.0)
 }
 
 /// The graph's impostor draw distance (none without one).
@@ -74,6 +84,10 @@ impl Feature for ImpostorFeature {
                         switch,
                         march_of(build.env),
                         traced,
+                        build
+                            .env
+                            .setting::<crate::settings::ImpostorShadowEarlyDepth>()
+                            .is_some_and(|early| early.0),
                     ));
                     build.graph.add_pass(Box::new(ImpostorCullPass::new(
                         build.env.device,
@@ -107,6 +121,7 @@ impl Feature for ImpostorFeature {
                         .shared(helio_mesh_api::ImpostorSources::default)
                         .clone();
                     sources.set_far_quad_distance(build.env.setting::<ImpostorFarQuads>().map_or(0.0, |d| d.0));
+                    sources.set_far_hexagon(far_hexagon_of(build.env));
                     build.graph.add_pass(Box::new(
                         ImpostorGBufferPass::new(
                             build.env.device,
@@ -117,12 +132,51 @@ impl Feature for ImpostorFeature {
                             march_of(build.env),
                             build.env.stats,
                         )
+                        .with_compute(build.env.device, compute_of(build.env))
                         .with_sources(sources),
                     ));
                     Ok(())
                 },
             )
-            .drawer(Phase::GBuffer, 25),
+            .drawer(Phase::GBuffer, helio_mesh_api::IMPOSTOR_DRAWER_ORDER),
+        );
+        registrar.node(
+            pass_node(
+                "impostor_gbuffer_late",
+                "Geometry: Mesh Impostors, Second Batch",
+                "Passes: Geometry",
+                "Marches the instances listed after the frame's first depth was there to cull them against.",
+                |build| {
+                    let Some(runtime) = build.env.setting::<ImpostorRuntime>().cloned() else {
+                        return Ok(());
+                    };
+                    let view = helio_frame_api::view::view_of(build.env);
+                    let shared = build.env.shared(Shared::default).0.clone();
+                    let switch = switch_of(build.env);
+                    let late = build
+                        .env
+                        .shared(helio_mesh_api::ImpostorLateSources::default)
+                        .clone();
+                    late.set_far_quad_distance(build.env.setting::<ImpostorFarQuads>().map_or(0.0, |d| d.0));
+                    late.set_far_hexagon(far_hexagon_of(build.env));
+                    build.graph.add_pass(Box::new(
+                        ImpostorGBufferPass::new(
+                            build.env.device,
+                            runtime,
+                            shared,
+                            view,
+                            switch,
+                            march_of(build.env),
+                            build.env.stats,
+                        )
+                        .with_compute(build.env.device, compute_of(build.env))
+                        .with_sources((*late).clone())
+                        .late(),
+                    ));
+                    Ok(())
+                },
+            )
+            .drawer(Phase::GBuffer, helio_mesh_api::IMPOSTOR_LATE_DRAWER_ORDER),
         );
         registrar.node(
             pass_node(
@@ -284,6 +338,9 @@ pub fn with_impostors(
     config.features.insert(settings.march);
     config.features.insert(ImpostorDrawDistance(settings.draw_distance));
     config.features.insert(ImpostorFarQuads(settings.far_quad_distance));
+    config.features.insert(ImpostorFarHexagon(settings.far_hexagon));
+    config.features.insert(crate::settings::ImpostorShadowEarlyDepth(settings.shadow_early_depth));
+    config.features.insert(settings.compute);
     config.features.insert(runtime.clone());
     config
 }

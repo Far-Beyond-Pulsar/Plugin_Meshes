@@ -143,9 +143,8 @@ fn cs_join_meshes(@builtin(global_invocation_id) gid: vec3<u32>) {
     if row < arrayLength(&mesh_bounds) {
         local = mesh_bounds[row];
     }
-    let center = rotation * (vec3<f32>(local[0], local[1], local[2]) * scale) + position;
     let abs_scale = abs(scale);
-    let radius = max(local[3] * max(abs_scale.x, max(abs_scale.y, abs_scale.z)), 0.0);
+    let largest = max(abs_scale.x, max(abs_scale.y, abs_scale.z));
     var flags = 0u;
     if row < arrayLength(&mesh_flags) {
         flags = mesh_flags[row];
@@ -169,6 +168,13 @@ fn cs_join_meshes(@builtin(global_invocation_id) gid: vec3<u32>) {
             break;
         }
         let section = sections[slot];
+        // A tile's own sphere, or the instance's.
+        var sphere = local;
+        if section.bounds[3] > 0.0 {
+            sphere = section.bounds;
+        }
+        let center = rotation * (vec3<f32>(sphere[0], sphere[1], sphere[2]) * scale) + position;
+        let radius = max(sphere[3] * largest, 0.0);
         // A section whose material does not exist yet (the frame its mesh was
         // added) draws nothing until it does.
         if row >= arrayLength(&material_row_handles) {

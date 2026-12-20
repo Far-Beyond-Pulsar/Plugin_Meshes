@@ -1,13 +1,15 @@
 // The rows the meshes' scene join reads of a mesh instance, shared by every kernel that reads them
 // (the object join, the owned geometry's templates).
 
-/// `meshes_component::MeshSectionDraw` (16 bytes).
+/// `meshes_component::MeshSectionDraw` (32 bytes).
 struct Section {
     first_index: u32,
     index_count: u32,
     // The mesh's material slot (an index of its material rows).
     material_slot: u32,
     _pad: u32,
+    // The section's local bounding sphere; a zero radius means the instance's.
+    bounds: array<f32, 4>,
 }
 
 /// `helio_mats::instance::MaterialKeyComponent` (16 bytes): how draws with

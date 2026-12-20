@@ -8,24 +8,18 @@
 
 // A mesh impostor in the G-buffer: the box of the baked mesh, and in each of
 // its fragments one march of the pixel's ray against the atlas
-// (`impostor_march.wgsl`, appended with `impostor_proxy.wgsl`). A hit writes the surface, its own depth
-// and its motion; a miss writes nothing. The view, the coverage threshold and
-// the normal are drawn anew each frame: the temporal resolve integrates them.
-
-struct Globals {
-    screen: vec2<f32>,
-    frame: u32,
-    // `ImpostorSettings::drawn_leaf_normals`.
-    drawn_normals: u32,
-    // `ImpostorSwitch`: the switch in pixels and the dissolve band past it.
-    switch_pixels: f32,
-    dissolve_band: f32,
-    _pad: vec2<u32>,
-}
+// (`impostor_march.wgsl`, appended with `impostor_ray.wgsl` and
+// `impostor_proxy.wgsl`). A hit writes the surface, its own depth and its
+// motion; a miss writes nothing. The view, the coverage threshold and the
+// normal are drawn anew each frame: the temporal resolve integrates them.
 
 override HELIO_VIEW_CLIP: bool = false;
 // Whether `fs_main` declares its depth conservative (`conservative_draw_source`).
 override IMPOSTOR_CONSERVATIVE_DEPTH: bool = false;
+// Whether `vs_far` draws the box's silhouette hexagon (four triangles, twelve
+// vertices) in place of the rectangle that covers it
+// (`impostors.far_proxy`).
+override IMPOSTOR_FAR_HEXAGON: bool = false;
 
 @group(0) @binding(0) var<storage, read> cameras: array<Camera, 2>;
 @group(0) @binding(1) var<uniform> globals: Globals;
@@ -65,6 +59,9 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @location(15) slot: u32) -> Verte
 // behind the rectangle along the eye's ray, so what a fragment of it marches, and the depth it
 // declares conservative, are what the box's own fragments would have.
 fn impostor_far_vertex(vertex: u32, slot: u32) -> VertexOutput {
+    if IMPOSTOR_FAR_HEXAGON {
+        return impostor_far_hexagon(vertex, slot);
+    }
     let index = visible[slot];
     let inst = instances[index];
     let camera = cameras[0];
@@ -96,6 +93,87 @@ fn impostor_far_vertex(vertex: u32, slot: u32) -> VertexOutput {
     return out;
 }
 
+// Corner `k` (0..6) of the silhouette of a box seen from the side `side` of it
+// (-1, 0 or 1 an axis: below, within or past its range), each component -1 or 1
+// for the box's low or high face, in order around the outline.
+fn impostor_silhouette(side: vec3<i32>, k: u32) -> vec3<f32> {
+    let zeros = u32(side.x == 0) + u32(side.y == 0) + u32(side.z == 0);
+    var s = vec3<f32>(side);
+    if zeros == 0u {
+        var turns = array<vec3<f32>, 6>(
+            vec3<f32>(-1.0, 1.0, 1.0), vec3<f32>(-1.0, -1.0, 1.0), vec3<f32>(1.0, -1.0, 1.0),
+            vec3<f32>(1.0, -1.0, -1.0), vec3<f32>(1.0, 1.0, -1.0), vec3<f32>(-1.0, 1.0, -1.0),
+        );
+        return s * turns[k];
+    }
+    // The axis the eye is within (one zero), or the one it is outside of (two).
+    var odd = 0u;
+    if zeros == 1u {
+        odd = select(select(2u, 1u, side.y == 0), 0u, side.x == 0);
+    } else {
+        odd = select(select(2u, 1u, side.y != 0), 0u, side.x != 0);
+    }
+    let i = (odd + 1u) % 3u;
+    let j = (odd + 2u) % 3u;
+    var corner = vec3<f32>(0.0);
+    if zeros == 1u {
+        // Two faces, on the axes `i` and `j`.
+        var across = array<vec3<f32>, 6>(
+            vec3<f32>(1.0, -1.0, 1.0), vec3<f32>(1.0, 1.0, 1.0), vec3<f32>(-1.0, 1.0, 1.0),
+            vec3<f32>(-1.0, 1.0, -1.0), vec3<f32>(1.0, 1.0, -1.0), vec3<f32>(1.0, -1.0, -1.0),
+        );
+        corner[i] = s[i] * across[k].x;
+        corner[j] = s[j] * across[k].y;
+        corner[odd] = across[k].z;
+        return corner;
+    }
+    // One face, on the axis `odd`.
+    var face = array<vec2<f32>, 6>(
+        vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0),
+        vec2<f32>(-1.0, 1.0), vec2<f32>(-1.0, 1.0), vec2<f32>(-1.0, 1.0),
+    );
+    corner[odd] = select(s[odd], 1.0, side[odd] == 0);
+    corner[i] = face[k].x;
+    corner[j] = face[k].y;
+    return corner;
+}
+
+// The far proxy as the box's silhouette: it launches the fragments the box
+// does, and declares the box's nearest depth.
+fn impostor_far_hexagon(vertex: u32, slot: u32) -> VertexOutput {
+    let index = visible[slot];
+    let inst = instances[index];
+    let camera = cameras[0];
+    let pad = vec3<f32>(2.0 * impostor.radius / f32(impostor.square));
+    let low = impostor.bounds_min - pad;
+    let high = impostor.bounds_max + pad;
+    var side = vec3<i32>(0);
+    if camera.proj[3][3] != 0.0 {
+        side = vec3<i32>(sign(-impostor_local(inst, camera.forward_far.xyz, 0.0)));
+    } else {
+        let eye = impostor_local(inst, camera.position_near.xyz, 1.0);
+        side = select(vec3<i32>(0), vec3<i32>(1), eye > high) + select(vec3<i32>(0), vec3<i32>(-1), eye < low);
+    }
+    var ring = array<u32, 12>(0u, 1u, 2u, 0u, 2u, 3u, 0u, 3u, 4u, 0u, 4u, 5u);
+    let corner = impostor_silhouette(side, ring[min(vertex, 11u)]);
+    let world = impostor_world(inst);
+    var nearest = 0.0;
+    for (var k = 0u; k < 8u; k++) {
+        let at = vec3<f32>(f32(k & 1u), f32((k >> 1u) & 1u), f32((k >> 2u) & 1u));
+        let clip = camera.proj * (camera.view * (world * vec4<f32>(mix(low, high, at), 1.0)));
+        let depth = clip.z / clip.w;
+        if k == 0u || helio_depth_is_nearer(depth, nearest) {
+            nearest = depth;
+        }
+    }
+    var out: VertexOutput;
+    out.local = mix(low, high, vec3<f32>(corner > vec3<f32>(0.0)));
+    let clip = camera.proj * (camera.view * (world * vec4<f32>(out.local, 1.0)));
+    out.clip = vec4<f32>(clip.xy, nearest * clip.w, clip.w);
+    out.instance = index;
+    return out;
+}
+
 @vertex
 fn vs_far(@builtin(vertex_index) vertex: u32, @location(15) slot: u32) -> VertexOutput {
     return impostor_far_vertex(vertex, slot);
@@ -110,38 +188,8 @@ struct ImpostorPixel {
 }
 
 fn impostor_pixel(in: VertexOutput) -> ImpostorPixel {
-    let inst = instances[in.instance];
-    let camera = cameras[0];
-    let eye = impostor_local(inst, camera.position_near.xyz, 1.0);
-    var origin = eye;
-    var direction = normalize(in.local - eye);
-    // A pixel's size at the mesh, in mesh units.
-    var reach = distance(eye, impostor.center);
-    if camera.proj[3][3] != 0.0 {
-        let along = impostor_local(inst, camera.forward_far.xyz, 0.0);
-        direction = normalize(along);
-        origin = in.local - direction * (4.0 * impostor.radius);
-        reach = length(along);
-    }
-    let footprint = reach * 2.0 / (abs(camera.proj[1][1]) * globals.screen.y);
-
-    let seed = vec4<u32>(vec2<u32>(in.clip.xy), globals.frame, in.instance);
-    var xi = impostor_random(seed);
-    // The view and the coverage threshold are what a pixel's colour is most sensitive to: they
-    // come from the stratified draws, the normal's spread stays random.
-    let strata = impostor_stratified(vec2<u32>(in.clip.xy), globals.frame, in.instance);
-    xi.x = strata.x;
-    xi.y = strata.y;
-    if globals.drawn_normals == 0u {
-        // The cap's own axis.
-        xi.z = 0.0;
-    }
-    // Magnified atlas: the threshold settles instead of dithering (`impostor_settled_random`).
-    xi.y = impostor_settled_random(xi.y, footprint);
-    xi.z = impostor_settled_spread(xi.z, footprint);
-    let level = impostor_level(footprint);
-    let lod = impostor_shade_lod(footprint, level);
-    return ImpostorPixel(origin, direction, level, impostor_trace_lod(level, lod, origin, direction, xi));
+    let ray = impostor_ray(instances[in.instance], in.local, vec2<u32>(in.clip.xy), in.instance);
+    return ImpostorPixel(ray.origin, ray.direction, ray.level, impostor_trace_ray(ray));
 }
 
 // Where the pixel's hit is, in the frame's space.
@@ -198,19 +246,8 @@ fn impostor_shade(in: VertexOutput, pixel: ImpostorPixel) -> GBufferDepthOutput 
 }
 
 
-// Whether the geometry owns this fragment's pixel in the switch's dissolve
-// band (`mesh_dissolve_level`; the geometry, virtual geometry and classic,
-// keeps the complementary pixels).
 fn impostor_dissolved(in: VertexOutput) -> bool {
-    if globals.dissolve_band <= 0.0 {
-        return false;
-    }
-    let inst = instances[in.instance];
-    let center = (coordinate_spaces[instance_coordinate_space(inst.flags)] * vec4<f32>(inst.bounds.xyz, 1.0)).xyz;
-    let ratio = mesh_impostor_switch_ratio(cameras[0], inst.bounds.w, distance(center, cameras[0].position_near.xyz),
-        globals.screen.y, globals.switch_pixels);
-    let level = mesh_dissolve_level(ratio, globals.dissolve_band);
-    return !mesh_dissolve_keeps_impostor(vec2<u32>(in.clip.xy), mesh_dissolve_key(inst.bounds.xyz), level);
+    return impostor_dissolved_at(instances[in.instance], vec2<u32>(in.clip.xy));
 }
 
 @fragment

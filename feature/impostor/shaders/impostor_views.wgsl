@@ -52,10 +52,22 @@ override IMPOSTOR_SETTLE_MAGNIFIED: bool = true;
 // one word, bit c of row r set where a march at that level could find coverage
 // in the frame's tile (c, r). `TILE_SIDE` of `tiles.rs`.
 const IMPOSTOR_TILE_SIDE: u32 = 32u;
+// Columns a depth range of the occupancy covers.
+const IMPOSTOR_TILE_SEGMENT: u32 = 8u;
 
 // The word of row `row` of view `view`'s tiles at `level`.
 fn impostor_tile_row(level: u32, view: u32, row: u32) -> u32 {
     return 1u + (level * impostor.grid * impostor.grid + view) * IMPOSTOR_TILE_SIDE + row;
+}
+
+// The first of the two words of row `row`'s depth ranges, after every
+// occupancy word: a half word a segment of `IMPOSTOR_TILE_SEGMENT` columns,
+// the least depth texel of its occupied tiles low, the most high (255 and 0
+// for none).
+fn impostor_tile_depth(level: u32, view: u32, row: u32) -> u32 {
+    let views = impostor.grid * impostor.grid;
+    let rows = impostor.mips * views * IMPOSTOR_TILE_SIDE;
+    return 1u + rows + 2u * ((level * views + view) * IMPOSTOR_TILE_SIDE + row);
 }
 
 // One of the three views around `direction` (towards the viewer), by their

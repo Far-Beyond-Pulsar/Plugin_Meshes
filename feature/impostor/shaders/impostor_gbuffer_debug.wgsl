@@ -21,6 +21,57 @@ struct DrawDebug {
 override STAT_FRAGMENTS: u32 = 0u;
 override STAT_PIXELS: u32 = 0u;
 override STAT_MARCH_STEPS: u32 = 0u;
+// How counted fragments' rays ended (`IMPOSTOR_OUT_*`), by the plant's width
+// on screen, and what their marches did.
+override STAT_OUT_BOX: u32 = 0u;
+override STAT_OUT_CONTENT: u32 = 0u;
+override STAT_OUT_TILES: u32 = 0u;
+override STAT_OUT_MARCH: u32 = 0u;
+override STAT_OUT_HIT: u32 = 0u;
+override STAT_WIDTH_SMALL: u32 = 0u;
+override STAT_WIDTH_MEDIUM: u32 = 0u;
+override STAT_WIDTH_LARGE: u32 = 0u;
+override STAT_REFINE_STEPS: u32 = 0u;
+override STAT_REFUSED: u32 = 0u;
+override STAT_CLAMPED: u32 = 0u;
+
+// Adds one counted fragment's outcome and work (times sixteen).
+fn impostor_count(base: VertexOutput, pixel: ImpostorPixel) {
+    let hit = pixel.hit;
+    atomicAdd(&stats[STAT_FRAGMENTS], 16u);
+    atomicAdd(&stats[STAT_MARCH_STEPS], hit.steps * 16u);
+    atomicAdd(&stats[STAT_REFINE_STEPS], hit.refines * 16u);
+    atomicAdd(&stats[STAT_REFUSED], hit.refused * 16u);
+    atomicAdd(&stats[STAT_CLAMPED], hit.clamped * 16u);
+    var outcome = STAT_OUT_BOX;
+    switch hit.outcome {
+        case IMPOSTOR_OUT_CONTENT: {
+            outcome = STAT_OUT_CONTENT;
+        }
+        case IMPOSTOR_OUT_TILES: {
+            outcome = STAT_OUT_TILES;
+        }
+        case IMPOSTOR_OUT_MARCH: {
+            outcome = STAT_OUT_MARCH;
+        }
+        case IMPOSTOR_OUT_HIT: {
+            outcome = STAT_OUT_HIT;
+        }
+        default: {}
+    }
+    atomicAdd(&stats[outcome], 16u);
+    // The plant's width in pixels, as `impostor_trace_ray` takes it.
+    let inst = instances[base.instance];
+    let ray = impostor_ray(inst, base.local, vec2<u32>(base.clip.xy), base.instance);
+    let width = 2.0 * impostor.radius / max(ray.footprint, 1e-9);
+    var bin = STAT_WIDTH_LARGE;
+    if width < 8.0 {
+        bin = STAT_WIDTH_SMALL;
+    } else if width < 16.0 {
+        bin = STAT_WIDTH_MEDIUM;
+    }
+    atomicAdd(&stats[bin], 16u);
+}
 
 // `helio_pass_impostor::views`.
 const VIEW_ORDER: u32 = 148u;
@@ -115,8 +166,7 @@ fn fs_debug(in: DebugVertexOutput) -> GBufferDepthOutput {
     // forest, from every fragment adding to one address.
     let counted = ((u32(in.clip.x) | u32(in.clip.y)) & 3u) == 0u;
     if counted {
-        atomicAdd(&stats[STAT_FRAGMENTS], 16u);
-        atomicAdd(&stats[STAT_MARCH_STEPS], pixel.hit.steps * 16u);
+        impostor_count(base, pixel);
     }
     if !pixel.hit.hit {
         discard;
