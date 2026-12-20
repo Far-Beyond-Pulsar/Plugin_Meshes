@@ -38,6 +38,8 @@ fn impostor_surface_lod(lod: f32) -> f32 {
 override IMPOSTOR_SHELL: f32 = 0.12;
 // Added to the level a pixel's size reads (`impostors.mip_bias`).
 override IMPOSTOR_LOD_BIAS: f32 = -0.75;
+// An upscaled view's further bias (`camera.view_info.x`), set by its rays.
+var<private> impostor_scale_bias: f32;
 // Colour, normal and material read between two levels (`impostors.trilinear`);
 // the march's depth stays on the nearest whole level.
 override IMPOSTOR_TRILINEAR: bool = true;
@@ -147,7 +149,7 @@ fn impostor_settled_spread(random: f32, footprint: f32) -> f32 {
 // within the atlas's levels.
 fn impostor_lod(footprint: f32) -> f32 {
     let texel = 2.0 * impostor.radius / f32(impostor.square);
-    let lod = log2(max(footprint / texel, 1e-6)) + IMPOSTOR_LOD_BIAS;
+    let lod = log2(max(footprint / texel, 1e-6)) + IMPOSTOR_LOD_BIAS + impostor_scale_bias;
     return clamp(lod, 0.0, f32(impostor.mips - 1u));
 }
 

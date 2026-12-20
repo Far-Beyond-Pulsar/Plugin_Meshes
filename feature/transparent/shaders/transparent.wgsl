@@ -396,6 +396,7 @@ fn fs_glass_back_second(input: VertexOutput) {
 
 @fragment
 fn fs_main(input: VertexOutput) -> TransparentOutput {
+    scene_texture_footprint = exp2(bitcast<f32>(cameras[0].view_info.x));
     let material = material_at(input.material_id);
     let material_tex = material_texture_data(material, input.material_id);
     let eye = cameras[0].position_near.xyz;
@@ -567,6 +568,7 @@ fn fs_main(input: VertexOutput) -> TransparentOutput {
 // It lights and writes nothing. The guard goes first, in uniform control flow.
 @fragment
 fn fs_feedback(input: VertexOutput) {
+    scene_texture_footprint = exp2(bitcast<f32>(cameras[0].view_info.x));
     texture_feedback_begin(input.clip_position);
     let material = material_at(input.material_id);
     let material_tex = material_texture_data(material, input.material_id);

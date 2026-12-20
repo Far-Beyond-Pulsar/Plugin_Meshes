@@ -184,6 +184,10 @@ fn vg_shade(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
     let uv_c = a0.uv0 * bc.x + a1.uv0 * bc.y + a2.uv0 * bc.z;
     material_duv_dx = (a0.uv0 * bx.x + a1.uv0 * bx.y + a2.uv0 * bx.z) - uv_c;
     material_duv_dy = (a0.uv0 * by.x + a1.uv0 * by.y + a2.uv0 * by.z) - uv_c;
+    // An upscaled view reads finer levels (`UpscaleOptions`).
+    let texture_footprint = exp2(bitcast<f32>(cam.view_info.x));
+    material_duv_dx *= texture_footprint;
+    material_duv_dy *= texture_footprint;
 
     let nm0 = vgs_obj_vec4(row_word + VGS_OBJ_NORMAL_MAT);
     let nm1 = vgs_obj_vec4(row_word + VGS_OBJ_NORMAL_MAT + 4u);

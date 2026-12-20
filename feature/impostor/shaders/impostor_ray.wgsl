@@ -28,6 +28,7 @@ struct ImpostorRay {
 // mesh-space point on it. `key` is the instance's index in its list.
 fn impostor_ray(inst: GpuInstanceData, through: vec3<f32>, pixel: vec2<u32>, key: u32) -> ImpostorRay {
     let camera = cameras[0];
+    impostor_scale_bias = bitcast<f32>(camera.view_info.x);
     let eye = impostor_local(inst, camera.position_near.xyz, 1.0);
     var origin = eye;
     var direction = normalize(through - eye);

@@ -132,6 +132,7 @@ override HELIO_VIEW_CLIP: bool = false;
 // reaches only the material table, the cameras and the frame counter, which is
 // what the feedback pass's bind groups hold.
 fn forward_surface(input: VertexOutput) -> SurfaceData {
+    scene_texture_footprint = exp2(bitcast<f32>(cameras[0].view_info.x));
     let material = material_at(input.material_id);
     let material_tex = material_texture_data(material,input.material_id);
 

@@ -477,6 +477,7 @@ fn mesh_surface(input: VertexOutput, material: GpuMaterial, material_tex: Materi
 // What the feedback pass evaluates: the surface of `mesh_fragment`, without
 // its debug views or its output.
 fn mesh_feedback(vertex: VertexOutput, front: bool, content_to_drawn: mat3x3<f32>, eye: vec3<f32>) -> SurfaceData {
+    scene_texture_footprint = exp2(bitcast<f32>(cameras[0].view_info.x));
     let material = material_at(vertex.material_id);
     let material_tex = material_texture_data(material, vertex.material_id);
     mesh_cut_out(material, material_tex, vertex.tex_coords);
@@ -484,6 +485,7 @@ fn mesh_feedback(vertex: VertexOutput, front: bool, content_to_drawn: mat3x3<f32
 }
 
 fn mesh_fragment(vertex: VertexOutput, front: bool, content_to_drawn: mat3x3<f32>, eye: vec3<f32>) -> GBufferOutput {
+    scene_texture_footprint = exp2(bitcast<f32>(cameras[0].view_info.x));
     let material = material_at(vertex.material_id);
     let material_tex = material_texture_data(material,vertex.material_id);
     mesh_cut_out(material, material_tex, vertex.tex_coords);
