@@ -57,16 +57,29 @@ fn shader_struct_sizes_match_the_uploads() {
     assert_eq!(size("StaticObjectRow"), 240);
 }
 
-#[test]
-fn vis_id_can_address_every_bin() {
-    assert!(BIN_COUNT * MAX_BIN_CAPACITY <= MAX_VISIBLE_CLUSTERS);
-}
+// The unified visible index of every bin entry stays inside the vis id's
+// cluster field. A compile-time check: it cannot regress without the crate
+// failing to build.
+const _: () = assert!(BIN_COUNT * MAX_BIN_CAPACITY <= MAX_VISIBLE_CLUSTERS);
 
 /// Windows on ARM has no DXC, so wgpu compiles through FXC, which rejects a
 /// barrier in flow control it cannot prove uniform (X4026). Compile every
 /// entry point's HLSL with the SDK's `fxc` when one is installed.
+///
+/// FXC takes minutes on `cs_traverse` (its optimizer chokes on the traversal's
+/// workgroup-deque loads feeding the queue atomics, a shape the algorithm
+/// cannot avoid; the other entry points compile in well under a second), and
+/// nothing in the engine ever runs on FXC — Windows on ARM requires DXC
+/// (`crates/core/engine/src/dxc.rs` in Pulsar-Native) — so a successful
+/// result is memoized in the build directory, keyed by the emitted HLSL and
+/// the `fxc` binary (FXC is deterministic: the same key always gives the same
+/// verdict). Repeated runs are instant; any shader or compiler change
+/// re-verifies. Deleting the `test-cache` folder beside the test binary
+/// forces a re-check.
 #[cfg(windows)]
 #[test]
+// The test's own HLSL artifacts in the OS temp dir, not a project's files.
+#[allow(clippy::disallowed_methods)]
 fn cull_shader_compiles_under_fxc() {
     use std::process::Command;
     let Some(fxc) = find_fxc() else {
@@ -94,6 +107,16 @@ fn cull_shader_compiles_under_fxc() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("vg_cull.hlsl");
     std::fs::write(&path, &hlsl).unwrap();
+    let cache = fxc_result_cache();
+    if let Some(cache) = &cache {
+        if fxc_cache_matches(cache, &fxc, &hlsl) {
+            eprintln!(
+                "fxc result cached ({}); delete it to re-run the compile",
+                cache.display()
+            );
+            return;
+        }
+    }
     let mut failures = Vec::new();
     for ep in &m.entry_points {
         let out = Command::new(&fxc)
@@ -117,9 +140,121 @@ fn cull_shader_compiles_under_fxc() {
         "FXC rejected:\n{}",
         failures.join("\n")
     );
+    // Only a full success is memoized; a failure re-runs every time.
+    if let Some(cache) = cache {
+        write_fxc_cache(&cache, &fxc, &hlsl);
+    }
+}
+
+/// Where the memoized FXC result lives: `<target>/<profile>/test-cache/`,
+/// beside the test's own build artifacts, so it survives repeated `cargo
+/// test` runs and dies with `cargo clean`. `None` when the test binary does
+/// not run from a build directory (every run then pays the compile).
+#[cfg(windows)]
+// The memo file beside the test's own build artifacts, not a project's files.
+#[allow(clippy::disallowed_methods)]
+fn fxc_result_cache() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    // `<target>[/<triple>]/<profile>/deps/<test exe>`: two levels up is the
+    // profile directory, which `cargo clean` removes with everything else.
+    let profile = exe.parent()?.parent()?;
+    let dir = profile.join("test-cache");
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir.join("helio-pass-vg-cull-fxc.cache"))
+}
+
+/// The memo's key: the `fxc` binary's identity (path, size, mtime) on the
+/// first line, then the exact HLSL that compiled. Both must match for the
+/// memo to stand.
+#[cfg(windows)]
+// Reads the `fxc` binary's identity off this machine's disk, not a project's.
+#[allow(clippy::disallowed_methods)]
+fn fxc_cache_key(fxc: &std::path::Path) -> String {
+    let meta = std::fs::metadata(fxc).ok();
+    let mtime = meta
+        .as_ref()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!(
+        "{}\t{}\t{}",
+        fxc.display(),
+        meta.map(|m| m.len()).unwrap_or(0),
+        mtime
+    )
 }
 
 #[cfg(windows)]
+// The memo file beside the test's own build artifacts, not a project's files.
+#[allow(clippy::disallowed_methods)]
+fn fxc_cache_matches(cache: &std::path::Path, fxc: &std::path::Path, hlsl: &str) -> bool {
+    let Ok(saved) = std::fs::read_to_string(cache) else {
+        return false;
+    };
+    let Some((key, body)) = saved.split_once('\n') else {
+        return false;
+    };
+    key == fxc_cache_key(fxc) && body == hlsl
+}
+
+#[cfg(windows)]
+// The memo file beside the test's own build artifacts, not a project's files.
+#[allow(clippy::disallowed_methods)]
+fn write_fxc_cache(cache: &std::path::Path, fxc: &std::path::Path, hlsl: &str) {
+    let tmp = cache.with_extension("cache.tmp");
+    let ok = std::fs::write(&tmp, format!("{}\n{}", fxc_cache_key(fxc), hlsl))
+        .and_then(|_| std::fs::rename(&tmp, cache));
+    if let Err(error) = ok {
+        eprintln!(
+            "could not memoize the fxc result ({}): {error}",
+            cache.display()
+        );
+    }
+}
+
+/// What the memo guarantees: it stands only while the emitted HLSL and the
+/// `fxc` binary are byte-identical to the ones of the run that succeeded, so
+/// a changed shader or compiler re-verifies and a failure is never memoized.
+#[cfg(windows)]
+#[test]
+// The test's own temp files, not a project's files.
+#[allow(clippy::disallowed_methods)]
+fn the_fxc_memo_stands_only_for_the_same_source_and_compiler() {
+    let dir = std::env::temp_dir().join("vg_cull_fxc_memo_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let fxc = dir.join("fxc.exe");
+    std::fs::write(&fxc, b"compiler a").unwrap();
+    let cache = dir.join("memo.cache");
+
+    write_fxc_cache(&cache, &fxc, "shader A");
+    assert!(
+        fxc_cache_matches(&cache, &fxc, "shader A"),
+        "the same source and compiler stand on the memo"
+    );
+    assert!(
+        !fxc_cache_matches(&cache, &fxc, "shader B"),
+        "a changed shader re-verifies"
+    );
+    let other = dir.join("fxc-other.exe");
+    std::fs::write(&other, b"compiler b is longer").unwrap();
+    assert!(
+        !fxc_cache_matches(&cache, &other, "shader A"),
+        "a changed compiler re-verifies"
+    );
+    assert!(
+        !fxc_cache_matches(&dir.join("missing.cache"), &fxc, "shader A"),
+        "no memo re-verifies"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(windows)]
+// Looks for the SDK's `fxc` among the compilers installed on this machine,
+// outside any project.
+#[allow(clippy::disallowed_methods)]
 fn find_fxc() -> Option<std::path::PathBuf> {
     let root = std::path::Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
     let mut versions: Vec<_> = std::fs::read_dir(root)
