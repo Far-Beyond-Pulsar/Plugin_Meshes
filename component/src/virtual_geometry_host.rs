@@ -1043,6 +1043,8 @@ fn display_name(mesh: &MeshAssetPath, content: u128) -> String {
 }
 
 /// The `.vgeo` attribute records of `vertices` (`helio_vg_format::attr_record`).
+/// Only the preparation builds them (`Build::run`); a game never does.
+#[cfg(feature = "prepare")]
 fn attribute_bytes(vertices: &[PackedVertex]) -> Vec<u8> {
     vertices
         .iter()

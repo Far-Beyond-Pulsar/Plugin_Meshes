@@ -38,7 +38,9 @@ pub struct MaterialExtras {
     /// multiplied by (1 without it).
     pub emissive_strength: f32,
     /// The share of light a thin two-sided surface scatters through itself
-    /// (`KHR_materials_diffuse_transmission`: leaves, paper).
+    /// (`KHR_materials_diffuse_transmission`: leaves, paper): a multiple of
+    /// its colour, kept to [`helio_mats::TRANSMISSION_MAX`] (a dark leaf
+    /// passes several times its colour; the frame bounds it by energy).
     pub transmission: f32,
     /// The share of light a surface lets straight through
     /// (`KHR_materials_transmission`: glass): refraction, not scattering.
@@ -214,8 +216,13 @@ impl GltfDocument {
                     .then_some(0.0)
             });
         let diffuse = ext["KHR_materials_diffuse_transmission"]["diffuseTransmissionFactor"].as_f64();
+        // Glass's weight is a share of the light, at most one. A leaf's is a
+        // multiple of its colour (a dark leaf passes several times it), kept
+        // to the row's bound (`helio_mats::TRANSMISSION_MAX`; the frame's
+        // `surface_transmission_bound` bounds it by energy, not the colour).
         extras.specular_transmission = transmission.unwrap_or(0.0).clamp(0.0, 1.0) as f32;
-        extras.transmission = diffuse.unwrap_or(0.0).clamp(0.0, 1.0) as f32;
+        extras.transmission =
+            diffuse.unwrap_or(0.0).clamp(0.0, helio_mats::TRANSMISSION_MAX as f64) as f32;
         let sheen = &ext["KHR_materials_sheen"];
         if sheen.is_object() {
             extras.sheen_color = sheen["sheenColorFactor"]
@@ -569,7 +576,7 @@ fn percent_decode(text: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() + 0 {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
             if let Ok(value) = u8::from_str_radix(&text[i + 1..i + 3], 16) {
                 out.push(value);
                 i += 3;
@@ -696,6 +703,28 @@ mod tests {
         }]}));
         assert_eq!(doc.material(0).transmission, 0.5);
         assert_eq!(doc.material(0).specular_transmission, 0.0);
+    }
+
+    #[test]
+    fn diffuse_transmission_keeps_the_reference_foliage_s_values_and_the_row_bounds_them() {
+        // The reference foliage's leaves pass 1.1 to 2.8 times their colour:
+        // a dark leaf's light through is several times it and still inside
+        // the energy bound. The import keeps them; the row's bound is the
+        // only cap (glass's weight stays a share, at most one).
+        let doc = document(serde_json::json!({"materials": [
+            {"extensions": {"KHR_materials_diffuse_transmission": {"diffuseTransmissionFactor": 1.1}}},
+            {"extensions": {"KHR_materials_diffuse_transmission": {"diffuseTransmissionFactor": 2.8}}},
+            {"extensions": {"KHR_materials_diffuse_transmission": {"diffuseTransmissionFactor": 70.0}}},
+            {"extensions": {
+                "KHR_materials_diffuse_transmission": {"diffuseTransmissionFactor": 2.4},
+                "KHR_materials_transmission": {"transmissionFactor": 9.0}
+            }},
+        ]}));
+        assert_eq!(doc.material(0).transmission, 1.1);
+        assert_eq!(doc.material(1).transmission, 2.8);
+        assert_eq!(doc.material(2).transmission, helio_mats::TRANSMISSION_MAX);
+        assert_eq!(doc.material(3).transmission, 2.4);
+        assert_eq!(doc.material(3).specular_transmission, 1.0, "glass's weight is a share");
     }
 
     #[test]
