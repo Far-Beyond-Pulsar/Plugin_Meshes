@@ -23,9 +23,11 @@ struct ImpostorDesc {
     // The atlas level the material map's first level is (a block-compressed
     // atlas keeps it one level coarser).
     surface_level: u32,
+    // The radiance the colour map's second layer is stored over; 0: the atlas
+    // has no such layer, and the mesh gives off nothing.
+    emissive: f32,
     _pad0: u32,
     _pad1: u32,
-    _pad2: u32,
 };
 
 // The material map's level for an atlas level `lod`.

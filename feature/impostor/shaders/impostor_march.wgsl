@@ -84,6 +84,8 @@ struct ImpostorHit {
     roughness: f32,
     metallic: f32,
     transmission: f32,
+    // The radiance it gives off.
+    emissive: vec3<f32>,
     // What the march did, for the debug views and counts: the atlas depth
     // samples it took, the view it picked and where a hit read the atlas.
     steps: u32,
@@ -219,6 +221,10 @@ fn impostor_read_hit(frame: ImpostorFrame, t: f32, lod: f32, xi: vec4<f32>, foun
     (*found).roughness = surface.g;
     (*found).metallic = surface.b;
     (*found).transmission = surface.a;
+    if impostor.emissive > 0.0 {
+        let glow = impostor_emissive_texel(at, lod).rgb;
+        (*found).emissive = glow * glow * impostor.emissive;
+    }
 }
 
 // One sample of the impostor along `origin + direction * t` (mesh space,

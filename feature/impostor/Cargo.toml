@@ -12,6 +12,7 @@ helio-feature-api = { workspace = true }
 helio-frame-api = { workspace = true }
 helio-mats = { workspace = true }
 helio-mesh-api = { workspace = true }
+pulsar_scenedb = { workspace = true }
 helio-light-api = { workspace = true }
 helio-settings = { workspace = true }
 helio-tasks = { workspace = true }

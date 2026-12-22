@@ -222,7 +222,7 @@ fn impostor_shade(in: VertexOutput, pixel: ImpostorPixel) -> GBufferDepthOutput 
     let normal = normalize(rotation * (normal_mat * hit.normal));
 
     let albedo = impostor_tree_tint(select(0u, inst.mesh_id, (inst.flags & INSTANCE_FLAG_TINT_SEED) != 0u), hit.albedo);
-    var surface = surface_data(albedo, normal, clamp(hit.roughness, 0.045, 1.0), hit.metallic, vec3<f32>(0.0));
+    var surface = surface_data(albedo, normal, clamp(hit.roughness, 0.045, 1.0), hit.metallic, hit.emissive);
     surface.ao = hit.occlusion;
     surface = surface_with_transmission(surface, albedo * (hit.transmission * IMPOSTOR_TRANSMISSION_SCALE));
     // A texel stands for a crown of leaves facing every way: its light through

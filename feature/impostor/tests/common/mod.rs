@@ -55,21 +55,36 @@ pub fn bake(
     options: &BakeOptions,
 ) -> Impostor {
     let rows: Vec<MaterialRow> = paints.iter().map(|&p| row(p)).collect();
+    bake_rows(device, queue, mesh, &rows, options)
+}
+
+/// Bakes `mesh` with a material row a slot.
+pub fn bake_rows(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    mesh: &Mesh,
+    rows: &[MaterialRow],
+    options: &BakeOptions,
+) -> Impostor {
+    let solid: Vec<bool> = rows
+        .iter()
+        .map(|row| row.flags & helio_mats::FLAG_ALPHA_TEST == 0)
+        .collect();
     let rows = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("test materials"),
-        contents: bytemuck::cast_slice(&rows),
+        contents: bytemuck::cast_slice(rows),
         usage: wgpu::BufferUsages::STORAGE,
     });
     let textures = MaterialStandIn::new(device, queue);
     let job = Arc::new(BakeJob::new(mesh, options).expect("a job"));
-    let slots: Arc<[BakeSlot]> = paints
+    let slots: Arc<[BakeSlot]> = solid
         .iter()
         .enumerate()
-        .map(|(row, paint)| BakeSlot {
+        .map(|(row, &solid)| BakeSlot {
             row: row as u32,
             program: 0,
             two_sided: true,
-            solid: !paint.hole,
+            solid,
         })
         .collect();
     let runtime = ImpostorRuntime::default();
