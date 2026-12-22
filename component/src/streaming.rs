@@ -73,11 +73,11 @@ mod tests {
             },
             ..Default::default()
         };
-        std::fs::write(&path, encode_asset(&asset, 7)).unwrap();
+        engine_fs::virtual_fs::write_file(&path, &encode_asset(&asset, 7)).unwrap();
         let stated = bounds_of(&path).expect("the header states them");
         assert_eq!(radius(&stated), Some(5.0));
 
-        std::fs::write(&path, b"not a mesh, but longer than a header would be: ............................................").unwrap();
+        engine_fs::virtual_fs::write_file(&path, &[b'.'; 256]).unwrap();
         assert_eq!(bounds_of(&path), None, "the file changed");
         assert_eq!(radius(&MeshLocalBounds::EMPTY), None);
     }
