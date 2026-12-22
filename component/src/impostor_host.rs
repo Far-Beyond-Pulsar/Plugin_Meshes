@@ -1113,7 +1113,7 @@ impl ImpostorHost {
         release_idle_atlases(helio_pass_impostor::RETAIN_IDLE, now);
         crate::impostor_owned::release_idle_meshes(helio_pass_impostor::RETAIN_IDLE, now);
         let mut report = self.follow(world);
-        self.small_vg.update(small_vg_settings);
+        self.small_vg.update(world, small_vg_settings);
         report |= self.owned.follow(world);
         report |= self.owned.poll();
         if self.materials_changed(world) {

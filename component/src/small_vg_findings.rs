@@ -3,11 +3,12 @@
 //!
 //! Counted incrementally: the host that follows the `StaticMeshComponent` change journal
 //! ([`crate::impostor_host::ImpostorHost`]) hands each changed instance to [`SmallVgMeshes::track`],
-//! so a frame's work is what changed, never a walk of every instance. An object's scale and
-//! visibility are read when its mesh component changes. The stored foliage layers have their own
+//! so a frame's work is what changed, never a walk of every instance. An object's scale,
+//! visibility and component toggle are followed through their own journals, and only the meshes
+//! under what changed are looked at again. The stored foliage layers have their own
 //! check in the foliage plugin.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -15,7 +16,9 @@ use helio_mesh_api::vg_cost::{MANY_SMALL_INSTANCES, SMALL_MESH_COST, SMALL_MESH_
 use pulsar_findings::{Action, Category, Finding, Location, SettingsWindow, Severity};
 use pulsar_scene_model::attachments::ComponentOwner;
 use pulsar_scene_model::hierarchy_transform::world_transform_of;
-use pulsar_scenedb::{Entity, World};
+use pulsar_scene_model::shown::is_shown;
+use pulsar_scene_model::{Parent, Transform, Visibility};
+use pulsar_scenedb::{ChangeCursor, ChangeRead, ComponentChange, Entity, World};
 
 use crate::components::StaticMeshComponent;
 
@@ -31,14 +34,18 @@ struct Small {
 }
 
 impl Small {
-    /// `None` when `mesh` is not virtual geometry or is not small.
+    /// `None` when `mesh` (virtual geometry) is not small, or is hidden or switched off.
     fn of(world: &World, entity: Entity, mesh: &StaticMeshComponent) -> Option<Self> {
-        crate::virtual_geometry_host::wanted_content(mesh)?;
-        let owner = world.get::<ComponentOwner>(entity);
-        if owner.is_some_and(|owner| !owner.is_enabled()) {
+        if world
+            .get::<ComponentOwner>(entity)
+            .is_some_and(|owner| !owner.is_enabled())
+        {
             return None;
         }
-        let object = owner.map_or(entity, ComponentOwner::entity);
+        let object = object_of(world, entity);
+        if !is_shown(world, object) {
+            return None;
+        }
         let scale = world_transform_of(world, object).map_or(1.0, |t| {
             t.scale
                 .iter()
@@ -68,10 +75,61 @@ impl Count {
     }
 }
 
+/// The object a mesh instance is on (itself without one).
+fn object_of(world: &World, entity: Entity) -> Entity {
+    world
+        .get::<ComponentOwner>(entity)
+        .map_or(entity, ComponentOwner::entity)
+}
+
+/// `object` and every parent of it: what a mesh on it takes its scale and visibility from.
+fn chain_of(world: &World, object: Entity) -> Vec<Entity> {
+    let mut chain = vec![object];
+    let mut at = object;
+    while let Some(parent) = world.get::<Parent>(at).map(|parent| parent.0) {
+        if chain.contains(&parent) {
+            break;
+        }
+        chain.push(parent);
+        at = parent;
+    }
+    chain
+}
+
+/// An instance on virtual geometry, whether or not it counts.
+struct Candidate {
+    /// [`chain_of`] its object, as [`SmallVgMeshes::below`] lists it.
+    chain: Vec<Entity>,
+    counted: Option<Small>,
+}
+
+/// The journals that change what an instance counts as without changing its mesh.
+struct Cursors {
+    owners: ChangeCursor,
+    transforms: ChangeCursor,
+    visibility: ChangeCursor,
+    parents: ChangeCursor,
+}
+
+impl Cursors {
+    fn open(world: &World) -> Self {
+        Self {
+            owners: world.open_change_cursor::<ComponentOwner>(),
+            transforms: world.open_change_cursor_coalesced::<Transform>(),
+            visibility: world.open_change_cursor::<Visibility>(),
+            parents: world.open_change_cursor::<Parent>(),
+        }
+    }
+}
+
 /// One renderer's count of small virtual-geometry instances, and what it published.
 pub(crate) struct SmallVgMeshes {
     source: String,
-    instances: HashMap<Entity, Small>,
+    candidates: HashMap<Entity, Candidate>,
+    /// Each object's candidates: the ones whose chain holds it.
+    below: HashMap<Entity, HashSet<Entity>>,
+    cursors: Option<Cursors>,
+    changes: Vec<ComponentChange>,
     counts: BTreeMap<String, Count>,
     /// All the instances counted, whatever their impostor.
     total: usize,
@@ -88,7 +146,10 @@ impl Default for SmallVgMeshes {
                 "Small virtual geometry meshes#{}",
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ),
-            instances: HashMap::new(),
+            candidates: HashMap::new(),
+            below: HashMap::new(),
+            cursors: None,
+            changes: Vec::new(),
             counts: BTreeMap::new(),
             total: 0,
             changed: false,
@@ -107,7 +168,9 @@ impl SmallVgMeshes {
     /// Forgets every instance, before a full scan.
     pub(crate) fn clear(&mut self) {
         self.changed |= self.total != 0;
-        self.instances.clear();
+        self.candidates.clear();
+        self.below.clear();
+        self.cursors = None;
         self.counts.clear();
         self.total = 0;
     }
@@ -119,12 +182,45 @@ impl SmallVgMeshes {
         entity: Entity,
         mesh: Option<&StaticMeshComponent>,
     ) {
-        let now = mesh.and_then(|mesh| Small::of(world, entity, mesh));
-        if self.instances.get(&entity) == now.as_ref() {
+        let mesh = mesh.filter(|mesh| crate::virtual_geometry_host::wanted_content(mesh).is_some());
+        let Some(mesh) = mesh else {
+            if let Some(old) = self.candidates.remove(&entity) {
+                self.unlist(entity, &old.chain);
+                self.recount(old.counted.as_ref(), None);
+            }
             return;
+        };
+        let chain = chain_of(world, object_of(world, entity));
+        let counted = Small::of(world, entity, mesh);
+        let old = self.candidates.remove(&entity);
+        if old.as_ref().is_none_or(|old| old.chain != chain) {
+            if let Some(old) = &old {
+                self.unlist(entity, &old.chain);
+            }
+            for &above in &chain {
+                self.below.entry(above).or_default().insert(entity);
+            }
         }
-        self.changed = true;
-        if let Some(old) = self.instances.remove(&entity) {
+        let before = old.and_then(|old| old.counted);
+        if before != counted {
+            self.recount(before.as_ref(), counted.as_ref());
+        }
+        self.candidates.insert(entity, Candidate { chain, counted });
+    }
+
+    fn unlist(&mut self, entity: Entity, chain: &[Entity]) {
+        for above in chain {
+            if let Some(set) = self.below.get_mut(above) {
+                set.remove(&entity);
+                if set.is_empty() {
+                    self.below.remove(above);
+                }
+            }
+        }
+    }
+
+    fn recount(&mut self, before: Option<&Small>, now: Option<&Small>) {
+        if let Some(old) = before {
             if let Some(count) = self.counts.get_mut(&old.mesh_asset) {
                 *count.slot(old.impostor) -= 1;
                 if count.without_impostor + count.with_impostor == 0 {
@@ -132,6 +228,7 @@ impl SmallVgMeshes {
                 }
             }
             self.total -= 1;
+            self.changed = true;
         }
         if let Some(small) = now {
             *self
@@ -140,14 +237,50 @@ impl SmallVgMeshes {
                 .or_default()
                 .slot(small.impostor) += 1;
             self.total += 1;
-            self.instances.insert(entity, small);
+            self.changed = true;
+        }
+    }
+
+    /// Looks again at the instances under what moved, was hidden or shown, changed parent or had
+    /// its component toggled: work for what changed only.
+    fn follow(&mut self, world: &World) {
+        let Some(cursors) = self.cursors.as_mut() else {
+            self.cursors = Some(Cursors::open(world));
+            return;
+        };
+        let mut affected = HashSet::new();
+        let mut overflowed = false;
+        for (cursor, is_owner) in [
+            (&mut cursors.owners, true),
+            (&mut cursors.transforms, false),
+            (&mut cursors.visibility, false),
+            (&mut cursors.parents, false),
+        ] {
+            self.changes.clear();
+            overflowed |= world.read_changes(cursor, &mut self.changes) == ChangeRead::Overflowed;
+            for change in &self.changes {
+                if is_owner {
+                    if self.candidates.contains_key(&change.entity) {
+                        affected.insert(change.entity);
+                    }
+                } else if let Some(below) = self.below.get(&change.entity) {
+                    affected.extend(below.iter().copied());
+                }
+            }
+        }
+        if overflowed {
+            affected.extend(self.candidates.keys().copied());
+        }
+        for entity in affected {
+            self.track(world, entity, world.get::<StaticMeshComponent>(entity));
         }
     }
 
     /// Publishes the finding, or withdraws it, when the count or a setting changed. `settings`
     /// gives (ordinary meshes are virtual geometry, Mesh Impostors are on); it is asked only
     /// while there are enough instances to matter.
-    pub(crate) fn update(&mut self, settings: impl FnOnce() -> (bool, bool)) {
+    pub(crate) fn update(&mut self, world: &World, settings: impl FnOnce() -> (bool, bool)) {
+        self.follow(world);
         let settings = if self.total >= MANY_SMALL_INSTANCES {
             Some(settings())
         } else {
@@ -238,6 +371,9 @@ mod tests {
     use super::*;
     use crate::components::{MeshAssetPath, MeshGeometryKey};
     use helio_mesh_api::PackedVertex;
+    use pulsar_scene_model::TransformValue;
+    use pulsar_scene_model::attachments::set_enabled;
+    use pulsar_scene_model::hierarchy_transform::set_world_transform;
 
     /// A loaded virtual-geometry mesh of radius `radius`.
     fn mesh(asset: &str, radius: f32) -> StaticMeshComponent {
@@ -333,5 +469,60 @@ mod tests {
         found.track(&world, placed[1], None);
         assert!(found.finding(true, true).is_none());
         assert_eq!(found.total, MANY_SMALL_INSTANCES - 1);
+    }
+
+    #[test]
+    fn scaling_hiding_and_disabling_update_the_count() {
+        let (mut world, mut found) = (World::new(), SmallVgMeshes::default());
+        let grass = mesh("assets/grass.mesh", 0.4);
+        let parent = world.spawn();
+        let object = world.spawn();
+        world.insert(parent, Transform::new(TransformValue::default()));
+        world.insert(object, Transform::new(TransformValue::default()));
+        world.insert(object, Parent(parent));
+        let instances: Vec<Entity> = (0..MANY_SMALL_INSTANCES)
+            .map(|_| {
+                let instance = world.spawn();
+                world.insert(instance, ComponentOwner::new(object, true));
+                world.insert(instance, grass.clone());
+                found.track(&world, instance, Some(&grass));
+                instance
+            })
+            .collect();
+        found.follow(&world);
+        assert!(found.finding(true, true).is_some());
+
+        for hidden in [object, parent] {
+            world.insert(
+                hidden,
+                Visibility {
+                    visible: false,
+                    locked: false,
+                },
+            );
+            found.follow(&world);
+            assert!(found.finding(true, true).is_none(), "hidden");
+            world.insert(hidden, Visibility::default());
+            found.follow(&world);
+            assert!(found.finding(true, true).is_some(), "shown again");
+        }
+
+        let scaled = TransformValue {
+            scale: [10.0; 3],
+            ..Default::default()
+        };
+        set_world_transform(&world, object, scaled);
+        found.follow(&world);
+        assert!(found.finding(true, true).is_none(), "no longer small");
+        set_world_transform(&world, object, TransformValue::default());
+        found.follow(&world);
+        assert!(found.finding(true, true).is_some());
+
+        set_enabled(&mut world, instances[0], false);
+        found.follow(&world);
+        assert!(found.finding(true, true).is_none(), "switched off");
+        set_enabled(&mut world, instances[0], true);
+        found.follow(&world);
+        assert!(found.finding(true, true).is_some());
     }
 }
