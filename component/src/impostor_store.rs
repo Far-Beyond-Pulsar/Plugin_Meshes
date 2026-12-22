@@ -220,6 +220,14 @@ impl Store {
         }
     }
 
+    /// Whether any atlas is stored here, current or not.
+    pub fn has_stored(&self) -> bool {
+        self.beside
+            .iter()
+            .chain(self.cache.iter())
+            .any(|path| engine_fs::virtual_fs::metadata(path).is_ok())
+    }
+
     /// Whether an atlas of `identity` is stored, in either form: reads the header only.
     pub fn is_current(&self, identity: Identity) -> bool {
         use std::io::Read;
