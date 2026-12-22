@@ -585,7 +585,7 @@ mod overrides_tests {
         let o = Overrides { level_bias: 2.0, twig_cap: Some(16.0), part_px: None, exponents: Some([1.0, 1.0]), twig_px: Some(0.75) };
         let t = o.apply(cooked);
         assert_eq!((t.twig_cap, t.part_px, t.exponents, t.twig_px), (16.0, 1.5, [1.0, 1.0], 0.75));
-        assert_eq!(o.count(), 3);
+        assert_eq!(o.count(), 4);
         assert!(o.validate().is_ok() && Overrides { level_bias: 8.0, ..o }.validate().is_err());
         assert!(Overrides { twig_cap: Some(5.0), ..Overrides::NONE }.validate().is_err());
         assert!(Overrides { twig_px: Some(0.6), ..Overrides::NONE }.validate().is_err());
