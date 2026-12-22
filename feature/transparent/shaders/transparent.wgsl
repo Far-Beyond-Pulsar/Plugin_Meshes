@@ -22,6 +22,7 @@
 //!use mesh_draw_rows
 //!use mesh_skinning
 //!use frame_ray_stream
+//!use frame_indirect_occlusion
 enable wgpu_binding_array;
 
 // The meshes' transparent program: the vertex layout and instance rows,
@@ -85,11 +86,13 @@ struct Globals {
 // The nearest back face of the transparent surfaces at each pixel (the pass
 // draws their back faces first, `TransparentPass`): where light that entered
 // a glass body at a front face leaves it again, so a hollow vase is crossed
-// by its wall and a solid ball by its chord.
-@group(0) @binding(10) var glass_back: texture_depth_2d;
-// The second back face (`TransparencySettings::concave_glass`; a stand-in
-// without it): where light that entered a concave body again leaves it.
-@group(0) @binding(11) var glass_back_second: texture_depth_2d;
+// by its wall and a solid ball by its chord. Its depth, and (`glass_normals`)
+// its interpolated normal. Layer 0 is the nearest back face; layer 1, with
+// `TransparencySettings::concave_glass`, the next behind it, where light that
+// entered a concave body again leaves it. While the scene has no glass both
+// are a 1x1 stand-in of one layer, all sky: no back face.
+@group(0) @binding(10) var glass_back: texture_depth_2d_array;
+@group(0) @binding(11) var glass_normals: texture_2d_array<u32>;
 // Terrain sun-occlusion clipmap frame uniform (`//!use sun_occlusion`; placed
 // in group 0 because group 1 holds the bindless texture array, and wgpu
 // forbids a uniform buffer in the same bind group as a binding array).
@@ -225,13 +228,18 @@ fn transparent_project_depth(p: vec3<f32>) -> vec4<f32> {
     return vec4<f32>(uv, clip.z / clip.w, select(0.0, 1.0, on));
 }
 
-// Whether the ray's point `q` (`transparent_project_depth`) has passed behind
-// the opaque scene: the scene there is nearer than it, and is no occluder in
-// front of the glass surface (`surface_depth`).
-fn transparent_ray_behind_scene(q: vec4<f32>, surface_depth: f32) -> bool {
+// How far the ray's point `q` (`transparent_project_depth`) has passed behind
+// the opaque scene, as depth (x, positive behind) and whether the scene there
+// says so (y): not where it is sky, or an occluder in front of the glass
+// surface (`surface_depth`).
+fn transparent_ray_gap(q: vec4<f32>, surface_depth: f32) -> vec2<f32> {
     let seen = transparent_depth_at(q.xy);
-    return !helio_is_sky(seen) && !helio_depth_is_nearer(seen, surface_depth)
-        && helio_depth_is_nearer(seen, q.z);
+    let valid = !helio_is_sky(seen) && !helio_depth_is_nearer(seen, surface_depth);
+    return vec2<f32>(seen - q.z, select(0.0, 1.0, valid));
+}
+
+fn transparent_ray_behind(gap: vec2<f32>) -> bool {
+    return gap.y > 0.5 && gap.x > 0.0;
 }
 
 // Steps a refracted ray takes through the depth buffer, and halvings of the
@@ -242,8 +250,10 @@ const TRANSPARENT_RAY_HALVINGS: i32 = 4;
 // The ray leaving a refracting surface at `exit` along `dir`, seen in the
 // opaque scene: it is marched through the depth buffer out to twice the
 // distance to the scene behind the surface's own pixel (its depth sample), in
-// even steps, and the step where it passes behind the scene is halved down to
-// where it meets it. (Taking that distance alone lands on the wrong surface
+// even steps, the step where it passes behind the scene is halved down, and
+// what is left of it is interpolated between its two ends' depth gaps to
+// where the ray meets the scene (the halvings alone leave a stair of 1/192 of
+// the march). (Taking that distance alone lands on the wrong surface
 // where the ray crosses from one to another, the ground in front of a wall:
 // a stair-step.) A ray that meets nothing in its march keeps that distance. A
 // ray that leaves the screen or lands on something in front of the surface
@@ -267,23 +277,36 @@ fn transparent_behind(uv: vec2<f32>, surface_depth: f32, exit: vec3<f32>, dir: v
         let far = clamp(out.reach * 2.0, 0.05, 1000.0);
         var near_t = 0.0;
         var cross_t = -1.0;
+        var near_gap = vec2<f32>(0.0);
+        var cross_gap = vec2<f32>(0.0);
         for (var i = 1; i <= TRANSPARENT_RAY_STEPS; i++) {
             let t = far * f32(i) / f32(TRANSPARENT_RAY_STEPS);
             let q = transparent_project_depth(exit + dir * t);
             if q.w < 0.5 { break; }
-            if transparent_ray_behind_scene(q, surface_depth) { cross_t = t; break; }
+            let gap = transparent_ray_gap(q, surface_depth);
+            if transparent_ray_behind(gap) { cross_t = t; cross_gap = gap; break; }
             near_t = t;
+            near_gap = gap;
         }
         if cross_t > 0.0 {
             for (var h = 0; h < TRANSPARENT_RAY_HALVINGS; h++) {
                 let mid = 0.5 * (near_t + cross_t);
-                if transparent_ray_behind_scene(transparent_project_depth(exit + dir * mid), surface_depth) {
+                let gap = transparent_ray_gap(transparent_project_depth(exit + dir * mid), surface_depth);
+                if transparent_ray_behind(gap) {
                     cross_t = mid;
+                    cross_gap = gap;
                 } else {
                     near_t = mid;
+                    near_gap = gap;
                 }
             }
             out.reach = cross_t;
+            // Where the gap between the two ends crosses zero, where the near
+            // end has one (no extra sample).
+            if near_gap.y > 0.5 {
+                let share = clamp(-near_gap.x / max(cross_gap.x - near_gap.x, 1.0e-12), 0.0, 1.0);
+                out.reach = near_t + (cross_t - near_t) * share;
+            }
         }
         goal = vec4<f32>(exit + dir * out.reach, 1.0);
     }
@@ -317,7 +340,7 @@ fn transparent_behind(uv: vec2<f32>, surface_depth: f32, exit: vec3<f32>, dir: v
 fn transparent_glass_path(uv: vec2<f32>, front_depth: f32) -> vec2<f32> {
     let dims = vec2<f32>(textureDimensions(glass_back));
     let texel = clamp(vec2<i32>(uv * dims), vec2<i32>(0), vec2<i32>(dims) - vec2<i32>(1));
-    let back_depth = textureLoad(glass_back, texel, 0);
+    let back_depth = transparent_back_depth(0, texel);
     if helio_is_sky(back_depth) {
         return vec2<f32>(-1.0, 0.0);
     }
@@ -325,10 +348,10 @@ fn transparent_glass_path(uv: vec2<f32>, front_depth: f32) -> vec2<f32> {
         // Behind the first back face: the second one, where there is one
         // behind this face (a concave body re-entered, a liquid in a glass,
         // a hollow body's far wall).
-        if textureDimensions(glass_back_second).x <= 1u {
+        if textureNumLayers(glass_back) <= 1u {
             return vec2<f32>(-3.0, 0.0);
         }
-        let second = textureLoad(glass_back_second, texel, 0);
+        let second = transparent_back_depth(1, texel);
         if helio_is_sky(second) || !helio_depth_is_nearer(front_depth, second) {
             return vec2<f32>(-2.0, 0.0);
         }
@@ -340,58 +363,48 @@ fn transparent_glass_path(uv: vec2<f32>, front_depth: f32) -> vec2<f32> {
     return vec2<f32>(length(back - front), 0.0);
 }
 
-// The world point of a back-face layer's texel (its depth `depth`).
-fn transparent_back_point(texel: vec2<i32>, dims: vec2<f32>, depth: f32) -> vec3<f32> {
-    let uv = (vec2<f32>(texel) + 0.5) / dims;
-    return helio_world_from_depth(cameras[0].view_proj_inv, uv, depth);
-}
-
 // The depth of a back-face layer (0 the first, 1 the second) at `texel`.
-fn transparent_back_depth(layer: f32, texel: vec2<i32>) -> f32 {
-    if layer > 0.5 {
-        return textureLoad(glass_back_second, texel, 0);
-    }
-    return textureLoad(glass_back, texel, 0);
+fn transparent_back_depth(layer: i32, texel: vec2<i32>) -> f32 {
+    return textureLoad(glass_back, texel, layer, 0);
 }
 
-// The outward normal of the back face where light that entered at `uv` leaves
-// the body (back-face layer `layer`), from that layer's depths: the texel's
-// neighbours on each axis, the one on the same surface (the nearer depth).
-// Zero where the neighbours are no back face (the body's silhouette).
-fn transparent_back_normal(uv: vec2<f32>, layer: f32, eye_to: vec3<f32>) -> vec3<f32> {
+// The normal of the back face where light that entered at `uv` leaves the body
+// (back-face layer `layer`): the mesh's own, interpolated, so the exit is as
+// smooth as the entry (a normal of the faceted geometry bends each facet's
+// refraction differently: saw teeth and streaks across a round bottle). Kept
+// on the side the ray `inside` leaves by; a mesh whose normals point inward
+// is turned round.
+fn transparent_back_normal(uv: vec2<f32>, layer: i32, inside: vec3<f32>) -> vec3<f32> {
     let dims = vec2<f32>(textureDimensions(glass_back));
-    let size = vec2<i32>(dims) - vec2<i32>(1);
-    let texel = clamp(vec2<i32>(uv * dims), vec2<i32>(0), size);
-    let d0 = transparent_back_depth(layer, texel);
-    let p0 = transparent_back_point(texel, dims, d0);
-    var axes: array<vec3<f32>, 2>;
-    for (var a = 0; a < 2; a++) {
-        let step = select(vec2<i32>(0, 1), vec2<i32>(1, 0), a == 0);
-        let tp = clamp(texel + step, vec2<i32>(0), size);
-        let tm = clamp(texel - step, vec2<i32>(0), size);
-        let dp = transparent_back_depth(layer, tp);
-        let dm = transparent_back_depth(layer, tm);
-        let p_ok = !helio_is_sky(dp) && any(tp != texel);
-        let m_ok = !helio_is_sky(dm) && any(tm != texel);
-        if !p_ok && !m_ok { return vec3<f32>(0.0); }
-        let use_p = p_ok && (!m_ok || abs(dp - d0) <= abs(dm - d0));
-        axes[a] = select(p0 - transparent_back_point(tm, dims, dm), transparent_back_point(tp, dims, dp) - p0, use_p);
-    }
-    let n = cross(axes[0], axes[1]);
-    if dot(n, n) < 1.0e-20 { return vec3<f32>(0.0); }
-    // A back face's outward normal points away from the eye.
-    let unit = normalize(n);
-    return select(-unit, unit, dot(unit, eye_to) >= 0.0);
+    let texel = clamp(vec2<i32>(uv * dims), vec2<i32>(0), vec2<i32>(dims) - vec2<i32>(1));
+    let stored = textureLoad(glass_normals, texel, layer, 0).r;
+    var n = indirect_occlusion_oct_decode(unpack2x16unorm(stored));
+    if dot(n, inside) < -0.5 { n = -n; }
+    return normalize(n + inside * max(0.0, 1.0e-3 - dot(n, inside)));
 }
 
-// The back-face pass's vertex stage draws with `vs_main`; it writes depth
-// only. The second back-face pass keeps only back faces behind the first
-// (`glass_back`), so its nearest is the second.
+// A back-face texel: the interpolated normal, octahedral in 16 bits a
+// component (under 0.01 degrees of error; 8 bits, about 1 degree, would step a
+// round bottle's refraction in bands).
+fn transparent_back_texel(input: VertexOutput) -> u32 {
+    let e = indirect_occlusion_oct_encode(normalize(input.world_normal));
+    return pack2x16unorm(e);
+}
+
+// The back-face pass's vertex stage draws with `vs_main`. The second
+// back-face pass keeps only back faces behind the first (`glass_back`), so its
+// nearest is the second.
 @fragment
-fn fs_glass_back_second(input: VertexOutput) {
+fn fs_glass_back(input: VertexOutput) -> @location(0) u32 {
+    return transparent_back_texel(input);
+}
+
+@fragment
+fn fs_glass_back_second(input: VertexOutput) -> @location(0) u32 {
     let dims = vec2<f32>(textureDimensions(glass_back));
     let texel = clamp(vec2<i32>(input.clip_position.xy), vec2<i32>(0), vec2<i32>(dims) - vec2<i32>(1));
-    if !helio_depth_is_nearer(textureLoad(glass_back, texel, 0), input.clip_position.z) { discard; }
+    if !helio_depth_is_nearer(transparent_back_depth(0, texel), input.clip_position.z) { discard; }
+    return transparent_back_texel(input);
 }
 
 @fragment
@@ -497,8 +510,7 @@ fn fs_main(input: VertexOutput) -> TransparentOutput {
             exit = input.world_position + inside * path;
             var n_exit = normalize(N - 2.0 * dot(N, inside) * inside);
             if measured.x >= 0.0 {
-                let n_back = transparent_back_normal(surface_uv, measured.y, from_camera);
-                if dot(n_back, n_back) > 0.5 { n_exit = n_back; }
+                n_exit = transparent_back_normal(surface_uv, i32(measured.y), inside);
             }
             let out_dir = refract(inside, -n_exit, glass.ior);
             dir = select(reflect(inside, -n_exit), out_dir, dot(out_dir, out_dir) > 0.5);
