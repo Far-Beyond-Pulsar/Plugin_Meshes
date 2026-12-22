@@ -1276,15 +1276,12 @@ impl WorldRayScene {
         Some(Entry { chain, state })
     }
 
-    /// Where `owner` places a mesh, if it draws: enabled, alive, visible.
+    /// Where `owner` places a mesh, if it draws: enabled, alive, shown.
     fn placed(world: &World, link: &ComponentOwner, owner: Entity) -> Result<DMat4, Skip> {
         if !link.is_enabled() || !world.is_alive(owner) {
             return Err(Skip::Disabled);
         }
-        if world
-            .get::<Visibility>(owner)
-            .is_some_and(|visibility| !visibility.visible)
-        {
+        if !pulsar_scene_model::shown::is_shown(world, owner) {
             return Err(Skip::Hidden);
         }
         pulsar_scene_model::hierarchy_transform::world_matrix_of(world, owner).ok_or(Skip::Disabled)
