@@ -35,6 +35,9 @@ pub const SKELETAL_PALETTE_HANDLES_BUFFER: &str = "skeletal_bone_palette::handle
 /// Per-vertex skin data: the meshes api owns the row (`SKIN_VERTICES`).
 pub use helio_mesh_api::SkinVertex;
 
+mod links;
+pub use links::relink_skeletal_meshes;
+
 #[derive(Clone)]
 pub struct LoadedSkeletalMesh(pub Arc<skeletal_assets::skmesh::SkeletalMeshAsset>);
 
@@ -49,11 +52,13 @@ pub struct LoadedSkeletalMesh(pub Arc<skeletal_assets::skmesh::SkeletalMeshAsset
     deserialize,
     scene_store
 )]
-#[scene_store(collect_handles = crate::components::collect_skeletal_assets)]
 pub struct SkeletalMeshComponent {
     #[property]
     pub mesh: Option<AssetRef<SkeletalMeshAssetKind>>,
 
+    /// The resolved [`Self::mesh`]. SceneDB counts an `AssetId` field as a
+    /// reference by itself, on both sides of every write: a field read, so a
+    /// write looks nothing up ([`relink_skeletal_meshes`] follows the index).
     #[serde(skip)]
     pub mesh_asset_id: AssetId,
     /// The skeleton the mesh is bound to, read from the mesh header. The mesh
@@ -382,12 +387,15 @@ fn path_for_ref<K: AssetKind>(reference: &AssetRef<K>) -> Option<PathBuf> {
                 .ok()
                 .flatten()
         });
+    let first_miss = engine_fs::first_unresolved(K::KIND, reference.as_str(), path.is_some());
     let Some(path) = path else {
-        tracing::warn!(
-            kind = K::KIND,
-            id = reference.as_str(),
-            "skeletal asset id is not indexed in this project"
-        );
+        if first_miss {
+            tracing::warn!(
+                kind = K::KIND,
+                id = reference.as_str(),
+                "skeletal asset id is not indexed in this project"
+            );
+        }
         return None;
     };
     let full_path = root.join(&path);
@@ -434,15 +442,6 @@ fn bind_skeletal_mesh(component: &mut SkeletalMeshComponent, view: &AssetView) {
         component.clear_mesh();
     }
     component.refresh_palette();
-}
-
-/// Handle-ledger collection for the stable references.
-pub(crate) fn collect_skeletal_assets(
-    component: &SkeletalMeshComponent,
-    out: &mut Vec<pulsar_scenedb::handle_ledger::HandleId>,
-) {
-    register_skeletal_mesh_assets();
-    out.push(asset_id_for_ref(component.mesh.as_ref()).handle());
 }
 
 fn decode_skeletal_mesh_component(data: &Value) -> Result<SkeletalMeshComponent, String> {
