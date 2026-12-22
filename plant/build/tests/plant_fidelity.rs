@@ -448,6 +448,7 @@ impl M2Config {
             exponents: [self.exponents[0].unwrap_or(cooked.exponents[0]), self.exponents[1].unwrap_or(cooked.exponents[1])],
             twig_cap: self.cap.unwrap_or(cooked.twig_cap),
             part_px: self.part.unwrap_or(cooked.part_px),
+            twig_px: cooked.twig_px,
         }
     }
 }

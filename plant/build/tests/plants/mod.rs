@@ -33,7 +33,7 @@ pub fn drawn_by_piece(levels: &[PieceLevel], kind: &PieceKind, px: f32) -> f64 {
         density *= f64::from(density_for(diameter_px, kind.plant.part_px(&t), t.max_boost));
     }
     if t.min_twig_px > 0.0 && kind.tube_radius > 0.0 && diameter_px <= t.max_twig_len_px {
-        density *= f64::from((2.0 * kind.tube_radius * level.widen * px / t.min_twig_px).clamp(1.0 / kind.plant.twig_cap(&t).max(1.0), 1.0));
+        density *= f64::from((2.0 * kind.tube_radius * level.widen * px / kind.plant.twig_px(&t)).clamp(1.0 / kind.plant.twig_cap(&t).max(1.0), 1.0));
     }
     f64::from(level.triangles) * density
 }
