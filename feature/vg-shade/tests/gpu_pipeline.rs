@@ -344,7 +344,6 @@ fn resolve_bin_shade_and_final_depth() {
         4,
         wgpu::TextureAspect::All,
     );
-    let mut worst_bary = 0.0f32;
     for i in 0..(N * N) as usize {
         let id = u32::from_le_bytes(payload[i * 8..i * 8 + 4].try_into().unwrap());
         let bary_word = u32::from_le_bytes(payload[i * 8 + 4..i * 8 + 8].try_into().unwrap());
@@ -356,10 +355,7 @@ fn resolve_bin_shade_and_final_depth() {
                     depth, e.depth,
                     "pixel {i} resolved depth (merged raster depth)"
                 );
-                let b = cpu_ref::payload_unbary(bary_word);
-                for k in 0..3 {
-                    worst_bary = worst_bary.max((b[k] - e.bary[k]).abs());
-                }
+                assert_eq!(bary_word, cpu_ref::BARY_NONE, "pixel {i}: the shade solves the barycentrics");
             }
             None => {
                 assert_eq!(id, u32::MAX, "pixel {i} must be left to classic geometry");
@@ -367,8 +363,6 @@ fn resolve_bin_shade_and_final_depth() {
             }
         }
     }
-    assert!(worst_bary < 1e-3, "barycentric error {worst_bary}");
-    eprintln!("worst barycentric error on GPU: {worst_bary:e}");
 
     // ── resolve: the per-pixel source of each winner ──
     // Triangle A reached the resolve through the hardware vis target and triangle
@@ -412,7 +406,8 @@ fn resolve_bin_shade_and_final_depth() {
             Some(_) => clear_coat,
             None => u32::MAX,
         };
-        assert_eq!(word(&pixel_programs, i), want, "pixel {i}: program");
+        let point = cpu_ref::point_of([i as u32 % N, i as u32 / N], [N, N]) as usize;
+        assert_eq!(word(&pixel_programs, point), want, "pixel {i}: program");
     }
     assert_eq!(pass.bin_count(), 2, "the table-driven program and the clear coat's");
 
@@ -586,6 +581,14 @@ fn resolve_bin_shade_and_final_depth() {
             expected_distinct(view)
         );
         eprintln!("{view:?}: {} distinct colours", colours.len());
+        if view == D::Barycentrics {
+            for (i, e) in expect.iter().enumerate().filter_map(|(i, e)| Some((i, e.as_ref()?))) {
+                for k in 0..3 {
+                    let got = f32::from(px[i * 4 + k]) / 255.0;
+                    assert!((got - e.bary[k]).abs() < 0.6 / 255.0 + 1e-3, "pixel {i} barycentric {k}: {got} vs {}", e.bary[k]);
+                }
+            }
+        }
     }
 
     // The mask separates VG from classic pixels exactly.

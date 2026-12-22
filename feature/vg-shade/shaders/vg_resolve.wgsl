@@ -1,7 +1,9 @@
 //!use helio_prelude
 // vis_resolve: merge the hardware, software, dense and ray-traced visibility
-// results into the unified RG32Uint payload (R = vis id, G = bary_pack(u,v))
-// and the resolved depth, depth-testing against the classic G-buffer depth.
+// results into the unified RG32Uint payload (R = vis id, G = a ray-traced hit's
+// bary_pack(u,v), VGS_BARY_NONE for a pixel the raster drew) and the resolved
+// depth, depth-testing against the classic G-buffer depth. It reads no vertex:
+// the shade places the triangle anyway and solves the barycentrics from it.
 //
 // Reversed-Z: larger depth is nearer; 0 is "nothing".
 
@@ -40,8 +42,9 @@ const FLAG_DENSE_MERGE: u32 = 16u;
 // 64-bit raster keys as word pairs (little endian): [2i] = id, [2i+1] = depth bits.
 @group(0) @binding(8) var<storage, read> sw_keys: array<u32>;
 @group(0) @binding(9) var<storage, read> dense_keys: array<u32>;
-// Each pixel's material program (`vgs_program_of`), what the shade's binning
-// reads (`vg_shade_points.wgsl`); VGS_INVALID where no virtual geometry won.
+// Each pixel's material program (`vgs_program_of`), by the shade's point of the
+// pixel (`vgs_point_of`): what the shade's binning reads
+// (`vg_shade_points.wgsl`); VGS_INVALID where no virtual geometry won.
 @group(0) @binding(10) var<storage, read_write> pixel_program: array<u32>;
 @group(0) @binding(11) var<storage, read> rt_visible: array<VgVisibleCluster>;
 @group(0) @binding(12) var<storage, read> dense_mask: array<u32>;
@@ -65,11 +68,15 @@ const FLAG_DENSE_MERGE: u32 = 16u;
 // so they report what produced the pixel, not what the other passes think.
 @group(1) @binding(7) var out_source: texture_storage_2d<r32uint, write>;
 
-fn write_none(px: vec2<u32>, pidx: u32) {
+fn write_none(px: vec2<u32>) {
     textureStore(out_source, px, vec4<u32>(VGS_SRC_NONE, 0u, 0u, 0u));
     textureStore(out_payload, px, vec4<u32>(VGS_INVALID, 0u, 0u, 0u));
     textureStore(out_depth, px, vec4<f32>(0.0));
-    pixel_program[pidx] = VGS_INVALID;
+    write_program(px, VGS_INVALID);
+}
+
+fn write_program(px: vec2<u32>, program: u32) {
+    pixel_program[vgs_point_of(px, vec2<u32>(params.width, params.height))] = program;
 }
 
 // The table's hash of a key (`program_slot` in `lib.rs`, its twin).
@@ -114,14 +121,14 @@ fn vis_resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let px = gid.xy;
     let ipx = vec2<i32>(px);
+    // Where the raster's keys hold the pixel.
     let pidx = px.y * params.width + px.x;
 
     // Nearest candidate wins; hardware wins exact ties (checked first, strict >).
     var best_z = 0.0;
     var best_id = VGS_INVALID;
-    var best_src = 0u; // 0 none, 1 raster id (HW/SW/dense), 2 ray-traced payload
     var best_kind = VGS_SRC_NONE; // which candidate holds best_z (VGS_SRC_*)
-    var rt_bary = 0u;
+    var bary_word = VGS_BARY_NONE; // the hit's, for the ray-traced payload
 
     var in_dense = false;
     if (params.flags & FLAG_DENSE_MASK) != 0u {
@@ -137,7 +144,6 @@ fn vis_resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
         if z > best_z {
             best_z = z;
             best_id = hv;
-            best_src = 1u;
             best_kind = VGS_SRC_HW;
         }
     }
@@ -147,7 +153,6 @@ fn vis_resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
         if zbits != 0u && z > best_z {
             best_z = z;
             best_id = sw_keys[pidx * 2u];
-            best_src = 1u;
             best_kind = VGS_SRC_SW;
         }
     }
@@ -157,7 +162,6 @@ fn vis_resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
         if zbits != 0u && z > best_z {
             best_z = z;
             best_id = dense_keys[pidx * 2u];
-            best_src = 1u;
             best_kind = VGS_SRC_DENSE;
         }
     }
@@ -168,9 +172,8 @@ fn vis_resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
             if z > best_z {
                 best_z = z;
                 best_id = rp.x;
-                best_src = 2u;
                 best_kind = VGS_SRC_RT;
-                rt_bary = rp.y;
+                bary_word = rp.y;
             }
         }
     }
@@ -178,8 +181,8 @@ fn vis_resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Classic geometry nearer (or no VG at all): leave the pixel to it.
     // When the HW raster shares the classic depth buffer the HW depth equals
     // the scene depth bit for bit, which the >= keeps.
-    if best_src == 0u || best_z <= 0.0 || best_z < textureLoad(scene_depth, ipx, 0) {
-        write_none(px, pidx);
+    if best_kind == VGS_SRC_NONE || best_z <= 0.0 || best_z < textureLoad(scene_depth, ipx, 0) {
+        write_none(px);
         return;
     }
 
@@ -188,39 +191,20 @@ fn vis_resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
     if vis_index >= VGS_RT_VISIBLE_BASE {
         let rt_index = vis_index - VGS_RT_VISIBLE_BASE;
         if rt_index >= arrayLength(&rt_visible) {
-            write_none(px, pidx);
+            write_none(px);
             return;
         }
         vis = rt_visible[rt_index];
     } else {
         if vis_index >= arrayLength(&visible) {
-            write_none(px, pidx);
+            write_none(px);
             return;
         }
         vis = visible[vis_index];
     }
-    let cs = vis.cluster_slot;
-    let cluster = vgd_load_cluster(cs);
+    let cluster = vgd_load_cluster(vis.cluster_slot);
     let inst = vg_instances[vis.instance];
     let row_word = vgs_row(inst, cluster.counts_material >> 16u);
-
-    var bary_word = rt_bary;
-    if best_src == 1u {
-        let blk = vgd_pos_block(cs, cluster, inst.asset_slot);
-        let tri = vgd_tri(cs, cluster, vg_vis_tri(best_id));
-        let cam = cameras[0];
-        let size = vec2<f32>(f32(params.width), f32(params.height));
-        let ndc = vgs_pixel_ndc(vec2<f32>(px) + vec2<f32>(0.5), size);
-        let model = vgs_model(inst, row_word, vgs_part_row(cs, cluster, tri.x), f32(params.height));
-        let w0 = vgs_world_pos(row_word, model, vgd_pos(blk, tri.x));
-        let w1 = vgs_world_pos(row_word, model, vgd_pos(blk, tri.y));
-        let w2 = vgs_world_pos(row_word, model, vgd_pos(blk, tri.z));
-        let c0 = cam.proj * (cam.view * vec4<f32>(w0, 1.0));
-        let c1 = cam.proj * (cam.view * vec4<f32>(w1, 1.0));
-        let c2 = cam.proj * (cam.view * vec4<f32>(w2, 1.0));
-        let b = vgs_bary(c0, c1, c2, ndc);
-        bary_word = pack2x16unorm(clamp(vec2<f32>(b.y, b.z), vec2<f32>(0.0), vec2<f32>(1.0)));
-    }
 
     // An id in the ray-traced range is a ray-query hit whichever buffer carried it
     // (the ray-traced backend can also fill the dense keys).
@@ -231,5 +215,5 @@ fn vis_resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
     textureStore(out_source, px, vec4<u32>(source, 0u, 0u, 0u));
     textureStore(out_payload, px, vec4<u32>(best_id, bary_word, 0u, 0u));
     textureStore(out_depth, px, vec4<f32>(best_z, 0.0, 0.0, 0.0));
-    pixel_program[pidx] = vgs_program_of(row_word);
+    write_program(px, vgs_program_of(row_word));
 }

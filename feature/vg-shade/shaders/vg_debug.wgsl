@@ -95,6 +95,20 @@ fn dbg_plant(mode: u32, inst: VgInstance, row_word: u32, row: u32) -> vec3<f32> 
     return dbg_heat(clamp(log2(max(max(f.x, f.y), 1.0)) / 2.0, 0.0, 1.0));
 }
 
+/// Clip-space position of the asset-space point `p` of row `row_word`, placed by
+/// `model` (`vgs_model`).
+fn dbg_clip(row_word: u32, model: mat4x4<f32>, p: vec3<f32>) -> vec4<f32> {
+    return cameras[0].proj * (cameras[0].view * vec4<f32>(vgs_world_pos(row_word, model, p), 1.0));
+}
+
+/// The barycentrics pixel `px` is shaded at, from the payload's word `word`
+/// (`vgs_payload_bary`), of the triangle with asset-space vertices p0..p2.
+fn dbg_bary(px: vec2<u32>, word: u32, row_word: u32, model: mat4x4<f32>, p0: vec3<f32>, p1: vec3<f32>, p2: vec3<f32>) -> vec3<f32> {
+    let ndc = vgs_pixel_ndc(vec2<f32>(px) + vec2<f32>(0.5), vec2<f32>(f32(dp.width), f32(dp.height)));
+    let exact = vgs_bary(dbg_clip(row_word, model, p0), dbg_clip(row_word, model, p1), dbg_clip(row_word, model, p2), ndc);
+    return vgs_payload_bary(word, exact);
+}
+
 fn dbg_heat(t: f32) -> vec3<f32> {
     let x = clamp(t, 0.0, 1.0) * 4.0;
     if x < 1.0 { return mix(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(0.0, 1.0, 1.0), x); }
@@ -251,8 +265,6 @@ fn vg_debug(@builtin(global_invocation_id) gid: vec3<u32>) {
     let rw = cluster.sphere.w * scale;
     let s_err = dbg_proj_err(cluster.self_error * err_k, cw, rw);
     let tau = max(dp.tau_px, 1.0e-4);
-    let uv_b = unpack2x16unorm(payload.y);
-    let b = vec3<f32>(1.0 - uv_b.x - uv_b.y, uv_b.x, uv_b.y);
     let is_leaf = (cluster.flags & DBG_CLUSTER_FLAG_LEAF) != 0u;
     let bin = select(vis_index / max(dp.bin_capacity, 1u), 99u, is_rt);
 
@@ -288,10 +300,9 @@ fn vg_debug(@builtin(global_invocation_id) gid: vec3<u32>) {
         case VGDBG_TRI_SIZE: {
             let blk = vgd_pos_block(cs, cluster, inst.asset_slot);
             let tri = vgd_tri(cs, cluster, tri_id);
-            let cam = cameras[0];
-            let c0 = cam.proj * (cam.view * vec4<f32>(vgs_world_pos(row_word, model, vgd_pos(blk, tri.x)), 1.0));
-            let c1 = cam.proj * (cam.view * vec4<f32>(vgs_world_pos(row_word, model, vgd_pos(blk, tri.y)), 1.0));
-            let c2 = cam.proj * (cam.view * vec4<f32>(vgs_world_pos(row_word, model, vgd_pos(blk, tri.z)), 1.0));
+            let c0 = dbg_clip(row_word, model, vgd_pos(blk, tri.x));
+            let c1 = dbg_clip(row_word, model, vgd_pos(blk, tri.y));
+            let c2 = dbg_clip(row_word, model, vgd_pos(blk, tri.z));
             var area = 0.0;
             if c0.w > 0.0 && c1.w > 0.0 && c2.w > 0.0 {
                 let size = vec2<f32>(f32(dp.width), f32(dp.height));
@@ -375,7 +386,9 @@ fn vg_debug(@builtin(global_invocation_id) gid: vec3<u32>) {
             col = dbg_hash_colour(vis.instance * 7919u + 17u);
         }
         case VGDBG_BARY: {
-            col = b;
+            let blk = vgd_pos_block(cs, cluster, inst.asset_slot);
+            let tri = vgd_tri(cs, cluster, tri_id);
+            col = dbg_bary(px, payload.y, row_word, model, vgd_pos(blk, tri.x), vgd_pos(blk, tri.y), vgd_pos(blk, tri.z));
         }
         case VGDBG_NORMAL: {
             let blk = vgd_pos_block(cs, cluster, inst.asset_slot);
@@ -383,12 +396,13 @@ fn vg_debug(@builtin(global_invocation_id) gid: vec3<u32>) {
             let a0 = vgd_attr(cs, blk, tri.x);
             let a1 = vgd_attr(cs, blk, tri.y);
             let a2 = vgd_attr(cs, blk, tri.z);
+            let b = dbg_bary(px, payload.y, row_word, model, vgd_pos(blk, tri.x), vgd_pos(blk, tri.y), vgd_pos(blk, tri.z));
             let space = coordinate_spaces[vgs_space_id(row_word)];
             let space_rot = mat3x3<f32>(space[0].xyz, space[1].xyz, space[2].xyz);
             let nm0 = vgs_obj_vec4(row_word + VGS_OBJ_NORMAL_MAT);
             let nm1 = vgs_obj_vec4(row_word + VGS_OBJ_NORMAL_MAT + 4u);
             let nm2 = vgs_obj_vec4(row_word + VGS_OBJ_NORMAL_MAT + 8u);
-            let normal_mat = space_rot * mat3x3<f32>(nm0.xyz, nm1.xyz, nm2.xyz) * vgs_normal_pre(inst, row_word, part_row, f32(dp.height));
+            let normal_mat = space_rot * mat3x3<f32>(nm0.xyz, nm1.xyz, nm2.xyz) * vgs_normal_pre(inst, row_word, vgs_obj_mat4(row_word + VGS_OBJ_TRANSFORM), part_row, f32(dp.height));
             col = normalize(normal_mat * (a0.normal * b.x + a1.normal * b.y + a2.normal * b.z)) * 0.5 + 0.5;
         }
         case VGDBG_PLANT_PART: {

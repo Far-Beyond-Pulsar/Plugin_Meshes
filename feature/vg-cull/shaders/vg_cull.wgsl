@@ -6,7 +6,7 @@
 // constants, vg_format.wgsl, helio-vg-stream bindings + helpers (binding 4..11),
 // helio-pass-vg-bvh `NODES_WGSL`, then this
 // file. Entry points: cs_tiles, cs_seed, cs_seed_instances, cs_phase_init,
-// cs_traverse, cs_finalize. (`vg_cull_seed_args.wgsl` is a module of its own:
+// cs_traverse, cs_finalize. (`vg_cull_seed_live.wgsl` is a module of its own:
 // it sizes the seeding dispatch from the instances' producer's count.)
 //
 // Job = vec2<u32>(x, y), tag = y >> 30 (neither word is ever 0xffffffff: a
@@ -75,12 +75,14 @@ struct PhaseParams {
     pad1: u32,
 }
 
-// `VgCullCore`'s seeding block: the indirect arguments of `cs_seed_instances`
-// (`groups`), then the instance rows that are live this frame (the producer's
-// count clamped to the buffer, or the buffer's rows when the run has no count).
+// `VgCullCore`'s seed block: the instance rows that are live this frame (the
+// producer's count clamped to the buffer, or the buffer's rows when the run has
+// no count).
 struct VgSeed {
-    groups: vec3<u32>,
     live: u32,
+    _p0: u32,
+    _p1: u32,
+    _p2: u32,
 }
 
 // `StaticObjectRow` (prepended, `helio_mesh_api::OBJECT_ROW_SNIPPET`): only
@@ -622,9 +624,34 @@ fn occlusion_policy(key: u32, c: vec3<f32>, r: f32) -> u32 {
 // queued jobs that no workgroup has taken plus the workgroups that hold work;
 // it is raised before work becomes visible and lowered after, so it reaches 0
 // exactly when the phase is done, and every workgroup then exits.
+//
+// Every cursor moves by fetch-add, never by compare-exchange: a compare-exchange
+// on one word lets one workgroup through a memory round trip however many wait,
+// so with hundreds of idle workgroups the queue handed out a few jobs a
+// microsecond. Three words a queue:
+//   tail    slots reserved (may pass the end: what is past it was not used);
+//   avail   jobs queued and not claimed, as a signed count (`queue_claim`);
+//   head    slots taken. It only moves by what `avail` granted, so it never
+//           passes the tail.
+// Mirrored step by step by `reference::queue_model`.
 
+// The first slots of a phase's queue that are not stored: in the early phase of
+// a run that seeds its instances, slot `i` below this is the job of instance
+// row `i` (`cs_seed_instances`). They take no room in the queue, so no instance
+// is ever lost to a full one.
+fn queue_seeds(q: u32) -> u32 {
+    if q != 0u || (params.flags & VGC_FLAG_EXPLICIT_INSTANCES) == 0u { return 0u; }
+    return min(min(vg_seed.live, params.instance_count), arrayLength(&vg_instances));
+}
+
+// The slot past the last one queue `q` can hold.
+fn queue_end(q: u32) -> u32 {
+    return queue_seeds(q) + params.queue_capacity;
+}
+
+// `slot` is a stored one (`queue_seeds(q) ..`).
 fn queue_word(q: u32, slot: u32) -> u32 {
-    return 2u * (q * params.queue_capacity + slot);
+    return 2u * (q * params.queue_capacity + slot - queue_seeds(q));
 }
 
 fn queue_put(q: u32, slot: u32, job: vec2<u32>) {
@@ -637,6 +664,7 @@ fn queue_put(q: u32, slot: u32, job: vec2<u32>) {
 // and writes it without waiting on anything, so the spin is short; both words
 // are checked, so a half-written slot is never read.
 fn queue_take(q: u32, slot: u32) -> vec2<u32> {
+    if slot < queue_seeds(q) { return vec2<u32>(slot, 3u << 30u); }
     let w = queue_word(q, slot);
     for (var spin = 0u; spin < VGC_SLOT_SPIN_MAX; spin++) {
         let x = atomicLoad(&queues[w]);
@@ -652,52 +680,52 @@ fn queue_take(q: u32, slot: u32) -> vec2<u32> {
     return NO_JOB;
 }
 
-fn queue_tail(q: u32) -> u32 {
-    return min(atomicLoad(&state[VGC_ST_Q_TAIL + q]), params.queue_capacity);
-}
-
-// Queued jobs not yet taken.
+// Queued jobs not yet claimed (never more than there are: a claim in flight may
+// hide some for a moment, see `queue_claim`).
 fn queue_backlog(q: u32) -> u32 {
-    let t = queue_tail(q);
-    let h = atomicLoad(&state[VGC_ST_Q_HEAD + q]);
-    return select(0u, t - h, t > h);
+    return u32(max(bitcast<i32>(atomicLoad(&state[VGC_ST_Q_AVAIL + q])), 0));
 }
 
-// Reserves `n` consecutive slots for a share, or returns 0xffffffff when the
-// queue cannot take them all (the jobs then stay in the deque: nothing is
-// lost). `outstanding` is raised first, so it never undercounts.
-fn queue_reserve(q: u32, n: u32) -> u32 {
+// The most entries queue `q` has held, up to its capacity.
+fn queue_peak(q: u32, tail: u32) {
+    atomicMax(&state[VGC_ST_STATS + VGC_STAT_PEAK_QUEUE], min(tail, queue_end(q)) - queue_seeds(q));
+}
+
+// Reserves up to `n` consecutive slots for a share: (first slot, how many). What
+// does not fit the queue stays in the caller's deque: nothing is lost.
+// `outstanding` is raised first, so it never undercounts. The tail is read
+// before it is moved, so a full queue is left alone instead of pushing the tail
+// further every wave.
+fn queue_reserve(q: u32, n: u32) -> vec2<u32> {
+    let end = queue_end(q);
+    if atomicLoad(&state[VGC_ST_Q_TAIL + q]) >= end { return vec2<u32>(0u, 0u); }
     atomicAdd(&state[VGC_ST_OUTSTANDING], n);
-    var t = atomicLoad(&state[VGC_ST_Q_TAIL + q]);
-    loop {
-        if t + n > params.queue_capacity {
-            atomicSub(&state[VGC_ST_OUTSTANDING], n);
-            return 0xffffffffu;
-        }
-        let r = atomicCompareExchangeWeak(&state[VGC_ST_Q_TAIL + q], t, t + n);
-        if r.exchanged { break; }
-        t = r.old_value;
-    }
-    atomicMax(&state[VGC_ST_STATS + VGC_STAT_PEAK_QUEUE], t + n);
-    if (params.flags & VGC_FLAG_STATS) != 0u { p_stats[VGC_STAT_SPILLED] += n; }
-    return t;
+    let t = atomicAdd(&state[VGC_ST_Q_TAIL + q], n);
+    let got = min(n, end - min(t, end));
+    if got < n { atomicSub(&state[VGC_ST_OUTSTANDING], n - got); }
+    if got > 0u { atomicAdd(&state[VGC_ST_Q_AVAIL + q], got); }
+    queue_peak(q, t + n);
+    if (params.flags & VGC_FLAG_STATS) != 0u { p_stats[VGC_STAT_SPILLED] += got; }
+    return vec2<u32>(t, got);
 }
 
-// Takes up to a guided-self-scheduling share of the backlog (backlog / groups,
-// 1..WG jobs): large chunks while there is much, single jobs (the biggest
-// subtrees, shared from deque bottoms) when work is scarce. Returns
-// (first slot, count); count 0 when nothing is queued.
-fn queue_claim(q: u32) -> vec2<u32> {
-    var h = atomicLoad(&state[VGC_ST_Q_HEAD + q]);
-    loop {
-        let t = queue_tail(q);
-        if h >= t { return vec2<u32>(0u, 0u); }
-        let c = clamp((t - h) / params.max_groups, 1u, WG);
-        let r = atomicCompareExchangeWeak(&state[VGC_ST_Q_HEAD + q], h, h + c);
-        if r.exchanged { return vec2<u32>(h, c); }
-        h = r.old_value;
-    }
-    return vec2<u32>(0u, 0u);
+// Takes up to a guided-self-scheduling share of the `backlog` the caller read
+// (backlog / groups, 1..WG jobs): large chunks while there is much, few jobs
+// when work is scarce. Returns (first slot, count); count 0 when others took
+// all there was.
+//
+// `avail` is a counting semaphore: the claim takes its whole share off it and
+// puts back what was not there. Of the count it found, only what is above zero
+// is granted, and that is never more than the jobs queued and not yet granted,
+// because claims in flight only lower it. So the slots taken from the head are
+// always ones some workgroup has reserved.
+fn queue_claim(q: u32, backlog: u32) -> vec2<u32> {
+    let want = clamp(backlog / params.max_groups, 1u, WG);
+    let had = bitcast<i32>(atomicSub(&state[VGC_ST_Q_AVAIL + q], want));
+    let got = u32(clamp(had, 0, i32(want)));
+    if got < want { atomicAdd(&state[VGC_ST_Q_AVAIL + q], want - got); }
+    if got == 0u { return vec2<u32>(0u, 0u); }
+    return vec2<u32>(atomicAdd(&state[VGC_ST_Q_HEAD + q], got), got);
 }
 
 // A job whose deque is full goes to the phase queue. Lost only when that is
@@ -707,10 +735,11 @@ fn share_job(job: vec2<u32>) {
     let q = rp.phase;
     atomicAdd(&state[VGC_ST_OUTSTANDING], 1u);
     let t = atomicAdd(&state[VGC_ST_Q_TAIL + q], 1u);
-    if t < params.queue_capacity {
+    if t < queue_end(q) {
         queue_put(q, t, job);
+        atomicAdd(&state[VGC_ST_Q_AVAIL + q], 1u);
         stat_add(VGC_STAT_SPILLED);
-        atomicMax(&state[VGC_ST_STATS + VGC_STAT_PEAK_QUEUE], t + 1u);
+        queue_peak(q, t + 1u);
     } else {
         atomicSub(&state[VGC_ST_OUTSTANDING], 1u);
         stat_add(VGC_STAT_JOB_OVERFLOW);
@@ -1148,15 +1177,12 @@ fn try_cluster(inst: u32, cs: u32, ic: InstCtx) {
     let c = vg_load_cluster(cs >> VG_PAGE_CLUSTER_SHIFT, cs & VG_PAGE_CLUSTER_MASK);
     var cw = (ic.m * vec4<f32>(c.sphere.xyz, 1.0)).xyz;
     var rw = c.sphere.w * ic.scale;
-    let pw = (ic.m * vec4<f32>(c.parent_sphere.xyz, 1.0)).xyz;
-    let prw = c.parent_sphere.w * ic.scale;
-    let k = ic.err_scale * ic.scale;
-    let s_px = proj_err(c.self_error * k, cw, rw);
-    let p_px = proj_err(c.parent_error * k, pw, prw);
+    let s_px = proj_err(c.self_error * (ic.err_scale * ic.scale), cw, rw);
 
-    // The cut: this cluster is drawn when its parent group is refined (the
-    // parent is too coarse) and its own group is not (it is fine enough), or
-    // when the clusters it was simplified from (the members of its producer
+    // The cut: a cluster is drawn when its parent group is refined (the parent
+    // is too coarse; `do_group` decided that once for the group, before any of
+    // its clusters became a job) and its own group is not (it is fine enough),
+    // or when the clusters it was simplified from (the members of its producer
     // group) are not resident, so it stands in for them. `group_id` is
     // asset-local.
     var kids_resident = true;
@@ -1182,12 +1208,7 @@ fn try_cluster(inst: u32, cs: u32, ic: InstCtx) {
             vg_demand_page(child_page, self_refined);
         }
     }
-    var scale_p = 1.0;
-    if p_px > ic.tau * VGC_TAU_HOLD {
-        scale_p = tile_scale(pw, prw);
-    }
-    let parent_refined = group_refines(ic.key, c.parent_sphere, c.parent_error, p_px, ic.tau * scale_p);
-    var draw = parent_refined && (!self_refined || !kids_resident);
+    var draw = !self_refined || !kids_resident;
     let forced = forced_level_of(ic.flags);
     if forced != 0u {
         draw = forced_level_draws(ic, vg_cluster_part(c), c.parent_error, forced - 1u);
@@ -1255,6 +1276,17 @@ fn try_cluster(inst: u32, cs: u32, ic: InstCtx) {
     emit_cluster(inst, cs, bin, triangles, cw, rw);
 }
 
+// Whether the group `c` was simplified into is refined: `c` is too fine to be
+// replaced by its parent.
+fn parent_refines(c: VgCluster, ic: InstCtx) -> bool {
+    let pw = (ic.m * vec4<f32>(c.parent_sphere.xyz, 1.0)).xyz;
+    let prw = c.parent_sphere.w * ic.scale;
+    let p_px = proj_err(c.parent_error * (ic.err_scale * ic.scale), pw, prw);
+    var scale_p = 1.0;
+    if p_px > ic.tau * VGC_TAU_HOLD { scale_p = tile_scale(pw, prw); }
+    return group_refines(ic.key, c.parent_sphere, c.parent_error, p_px, ic.tau * scale_p);
+}
+
 // `gidx` is an asset-local group-ref index.
 // `demanded`: the group's own error is above tau, so the cut needs its page. A
 // group reached only through the hysteresis band of the entry test is drawn when
@@ -1267,6 +1299,12 @@ fn do_group(inst: u32, gidx: u32, ic: InstCtx, demanded: bool) {
     if slot == VG_PAGE_NOT_RESIDENT { return; }
     let first = g.first_cluster_count & 0xffffu;
     let count = g.first_cluster_count >> 16u;
+    // The clusters of a group share their parent's sphere and error, so whether
+    // the parent is refined is one answer for all of them: where it is not, none
+    // is drawn and none becomes a job. (Root clusters have an infinite parent
+    // error and spheres of their own: always refined.) A forced level draws
+    // whatever the errors say.
+    if forced_level_of(ic.flags) == 0u && !parent_refines(vg_load_cluster(slot, first), ic) { return; }
     // Each cluster becomes its own job on the workgroup stack, so the 64
     // threads of the next wave test 64 clusters instead of this thread looping
     // over the group while the other 63 wait at the wave's barrier. The group
@@ -1617,47 +1655,27 @@ fn cs_seed() {
     if vg_gcbvh_header.node_count == 0u || vg_gcbvh_header.root_node == VG_BVH_INVALID || params.instance_count == 0u { return; }
     queue_put(0u, 0u, vec2<u32>(0u, vg_gcbvh_header.root_node));
     atomicStore(&state[VGC_ST_Q_TAIL], 1u);
+    atomicStore(&state[VGC_ST_Q_AVAIL], 1u);
     atomicStore(&state[VGC_ST_OUTSTANDING], 1u);
 }
 
 // Frame start of a run whose instances are a spatial query's result
-// (`VgCullConfig::seeds_instances`, no instance tree): every enabled instance
-// is a job, one queue reservation per workgroup.
+// (`VgCullConfig::seeds_instances`, no instance tree): every live row of the
+// instance buffer is a job, already in place. The queue starts with that many
+// slots taken, which stand for the rows themselves (`queue_seeds`), so nothing
+// is written or reserved an instance and its first read is its own job's. A
+// disabled row's job ends at its flags.
 //
-// The dispatch is indirect (`vg_seed.groups`), sized by the rows that are live
-// this frame (`vg_seed.live`: what the instances' producer wrote, never the
-// buffer's capacity), in rows of `VGC_SEED_ROW_GROUPS` workgroups so no
-// dimension passes the dispatch limit. A row past `live` is not read: it may
-// hold another frame's instance.
-var<workgroup> seed_n: atomic<u32>;
-var<workgroup> seed_base: u32;
-
-@compute @workgroup_size(64)
-fn cs_seed_instances(
-    @builtin(global_invocation_id) gid: vec3<u32>,
-    @builtin(local_invocation_index) lid: u32,
-) {
+// The rows are the ones live this frame (`vg_seed.live`: what the instances'
+// producer wrote, never the buffer's capacity). A row past them is not read: it
+// may hold another frame's instance.
+@compute @workgroup_size(1)
+fn cs_seed_instances() {
     if params.mode == VGC_MODE_OFF { return; }
-    if lid == 0u { atomicStore(&seed_n, 0u); }
-    workgroupBarrier();
-    let i = gid.y * (VGC_SEED_ROW_GROUPS * 64u) + gid.x;
-    let live = min(vg_seed.live, params.instance_count);
-    var enabled = false;
-    if i < live && i < arrayLength(&vg_instances) {
-        enabled = (vg_instances[i].flags & VG_INST_ENABLED) != 0u;
-    }
-    var at = 0u;
-    if enabled { at = atomicAdd(&seed_n, 1u); }
-    workgroupBarrier();
-    if lid == 0u {
-        let n = atomicLoad(&seed_n);
-        seed_base = 0xffffffffu;
-        if n > 0u { seed_base = queue_reserve(0u, n); }
-    }
-    let base = workgroupUniformLoad(&seed_base);
-    if enabled && base != 0xffffffffu {
-        queue_put(0u, base + at, vec2<u32>(i, 3u << 30u));
-    }
+    let n = queue_seeds(0u);
+    atomicStore(&state[VGC_ST_Q_TAIL], n);
+    atomicStore(&state[VGC_ST_Q_AVAIL], n);
+    atomicStore(&state[VGC_ST_OUTSTANDING], n);
 }
 
 // One thread, late phase start: the early phase's deferred jobs (queue 1) are
@@ -1670,8 +1688,16 @@ fn cs_phase_init() {
     atomicMax(&state[VGC_ST_STATS + VGC_STAT_PEAK_QUEUE], raw);
     atomicStore(&state[VGC_ST_Q_TAIL + 1u], n);
     atomicStore(&state[VGC_ST_Q_HEAD + 1u], 0u);
+    atomicStore(&state[VGC_ST_Q_AVAIL + 1u], n);
     atomicStore(&state[VGC_ST_OUTSTANDING], n);
 }
+
+// Jobs the phase queue is kept stocked with, a workgroup: loaded workgroups
+// share while it holds fewer. Most jobs are single clusters with nothing below
+// them, so a claim of one (a stock of one a workgroup) runs a whole wave for
+// one test; a claim is backlog / workgroups, so this is also about how many
+// jobs an idle workgroup gets when work is scarce.
+const SHARE_STOCK: u32 = 8u;
 
 // Thread 0's plan for the next wave (see `Wave`). `holding` says this
 // workgroup is counted in `outstanding` (it holds work); `idle` counts the
@@ -1682,19 +1708,18 @@ fn wave_plan(q: u32, holding: ptr<function, bool>, idle: ptr<function, u32>) -> 
     let size = min(atomicLoad(&wg_top) - bot, STACK_CAP);
     if size > 0u {
         *idle = 0u;
-        // Work sharing: while fewer jobs are queued than there are
-        // workgroups (some may be starving), give away half of what exceeds
-        // one wave, from the deque bottom: the oldest, coarsest jobs, whose
-        // subtrees are the largest (work stealing's split).
-        if size > WG && queue_backlog(q) < params.max_groups {
-            let d = (size - WG) / 2u;
-            if d > 0u {
-                let dst = queue_reserve(q, d);
-                if dst != 0xffffffffu {
-                    w.share_n = d;
-                    w.share_src = bot;
-                    w.share_dst = dst;
-                }
+        // Work sharing: while the queue is short of its stock (some workgroups
+        // may be starving), give away half of what exceeds one wave, no more
+        // than is missing, from the deque bottom: the oldest, coarsest jobs,
+        // whose subtrees are the largest (work stealing's split).
+        if size > WG + 1u {
+            let stock = params.max_groups * SHARE_STOCK;
+            let backlog = queue_backlog(q);
+            if backlog < stock {
+                let dst = queue_reserve(q, min((size - WG) / 2u, stock - backlog));
+                w.share_n = dst.y;
+                w.share_src = bot;
+                w.share_dst = dst.x;
             }
         }
         let take = min(size - w.share_n, WG);
@@ -1705,12 +1730,13 @@ fn wave_plan(q: u32, holding: ptr<function, bool>, idle: ptr<function, u32>) -> 
         w.base = top;
         return w;
     }
+    let backlog = queue_backlog(q);
     if !*holding {
-        if atomicLoad(&state[VGC_ST_OUTSTANDING]) == 0u {
-            w.mode = 0u;
-            return w;
-        }
-        if queue_backlog(q) == 0u {
+        if backlog == 0u {
+            if atomicLoad(&state[VGC_ST_OUTSTANDING]) == 0u {
+                w.mode = 0u;
+                return w;
+            }
             *idle += 1u;
             // Only a group holding nothing ever stops here, so giving up
             // loses parallelism, never work (a guard against a hang).
@@ -1725,7 +1751,8 @@ fn wave_plan(q: u32, holding: ptr<function, bool>, idle: ptr<function, u32>) -> 
         atomicAdd(&state[VGC_ST_OUTSTANDING], 1u);
         *holding = true;
     }
-    let c = queue_claim(q);
+    var c = vec2<u32>(0u, 0u);
+    if backlog > 0u { c = queue_claim(q, backlog); }
     if c.y > 0u {
         atomicSub(&state[VGC_ST_OUTSTANDING], c.y);
         *idle = 0u;

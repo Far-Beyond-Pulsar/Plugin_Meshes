@@ -217,8 +217,20 @@
 //!   zeroed when taken). A workgroup whose deque is empty takes a
 //!   guided-self-scheduling share (backlog / workgroups, 1..64 jobs); one with
 //!   more than a wave shares half the excess from its deque bottom (the coarsest
-//!   jobs, the biggest subtrees) while fewer jobs are queued than there are
-//!   workgroups.
+//!   jobs, the biggest subtrees) while the queue holds fewer than `SHARE_STOCK`
+//!   jobs a workgroup.
+//! * The queue's cursors only ever move by fetch-add. A compare-exchange lets
+//!   one workgroup through a memory round trip, so it would bound the whole
+//!   dispatch to one claim a round trip, however many workgroups starve. A claim
+//!   is granted from a counting semaphore ([`state::Q_AVAIL`]) and only then
+//!   takes its slots from the head, so it never takes a slot nobody reserved
+//!   ([`reference::queue_model`] checks this over random interleavings).
+//! * A group's clusters share their parent's sphere and error, so whether the
+//!   parent is refined is asked once a group (`parent_refines`), before any of
+//!   its clusters becomes a job.
+//! * A run that seeds its instances writes no job an instance: the first slots
+//!   of its early queue stand for the live instance rows themselves
+//!   (`queue_seeds` in the shader) and take no room in it.
 //! * `state::OUTSTANDING` counts queued untaken jobs plus workgroups holding
 //!   work, raised before work appears and lowered after; every workgroup exits
 //!   when it reads 0. A waiting workgroup only waits on running ones (a taken
@@ -497,17 +509,6 @@ pub const SPHERE_UNION_SLACK: f32 = 1.00001;
 /// origin: four times the rounding of a sum in `f32` (`2^-24` of it). A centre far from the origin
 /// is rounded by more than a small radius' own slack.
 pub const SPHERE_UNION_CENTRE_SLACK: f32 = 2.4e-7;
-/// Workgroups in one row of the seeding dispatch (`cs_seed_instances`, 64 instance rows each):
-/// under the 65,535 a dispatch dimension allows.
-pub const SEED_ROW_GROUPS: u32 = 32768;
-
-/// The indirect arguments of the seeding dispatch for `live` instance rows, and the live count:
-/// the four words of the seed block (`VgSeed` in the shader), as `cs_seed_args` writes them.
-pub const fn seed_block(live: u32) -> [u32; 4] {
-    let groups = live.div_ceil(64);
-    let x = if groups < SEED_ROW_GROUPS { groups } else { SEED_ROW_GROUPS };
-    [x, groups.div_ceil(SEED_ROW_GROUPS), 1, live]
-}
 /// Error threshold used by `INST_FORCE_ROOT_ONLY` instances.
 pub const ROOT_ONLY_TAU: f32 = 1.0e30;
 /// Smallest `lod_error_scale` honoured.
@@ -527,6 +528,9 @@ pub mod state {
     pub const OUTSTANDING: u32 = 27;
     /// Job queue heads (next slot to take), per queue as [`Q_TAIL`].
     pub const Q_HEAD: u32 = 28;
+    /// Jobs queued and not yet claimed, per queue as [`Q_TAIL`]: the counting semaphore a claim
+    /// is granted from (an `i32`; below 0 for a moment while claims find it empty).
+    pub const Q_AVAIL: u32 = 30;
     /// Clamped per-bin counts after phase 0.
     pub const PHASE0_COUNTS: u32 = 32;
     pub const RANGES: u32 = helio_vg_format::CULL_STATE_RANGES;
@@ -546,6 +550,7 @@ pub mod state {
     pub const HISTORY: u32 = 256;
 }
 const _: () = assert!(state::WORDS <= state::HISTORY);
+const _: () = assert!(state::Q_AVAIL + 2 <= state::PHASE0_COUNTS);
 // The emission staging packs the bin into 3 bits (`emit_cluster`).
 const _: () = assert!(BIN_COUNT <= 8);
 
@@ -601,7 +606,8 @@ pub mod stats {
     /// queue ran low, or a full deque).
     pub const SPILLED: u32 = 12;
     /// Peak entries seen in a job queue (the deferred one counts deferrals that
-    /// found it full, so it grows).
+    /// found it full, so it grows). Seeded instances are not entries: they take
+    /// no slot (`queue_seeds` in the shader).
     pub const PEAK_QUEUE: u32 = 13;
     /// Triangles in successfully emitted clusters, across both phases.
     pub const TRIANGLES: u32 = 14;
@@ -779,6 +785,21 @@ pub const FLAG_REPORT: u32 = 256;
 
 const VG_CULL_WGSL: &str = include_str!("../shaders/vg_cull.wgsl");
 
+/// A shader file of this crate as the passes compile it: `rel`'s text on disk while shaders start
+/// from disk (`HELIO_SHADER_FROM_DISK`), else `embedded`. The snippets of other crates that a
+/// module is assembled with stay the built ones.
+fn shader_file(rel: &str, embedded: &'static str) -> std::borrow::Cow<'static, str> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        helio_core::shader::hot::source_text(env!("CARGO_MANIFEST_DIR"), rel, embedded)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = rel;
+        std::borrow::Cow::Borrowed(embedded)
+    }
+}
+
 /// `VGC_*` constants generated from the Rust values so the two cannot drift.
 pub fn wgsl_constants() -> String {
     use std::fmt::Write;
@@ -796,6 +817,7 @@ pub fn wgsl_constants() -> String {
     u("VGC_ST_STATS", state::STATS);
     u("VGC_ST_Q_TAIL", state::Q_TAIL);
     u("VGC_ST_Q_HEAD", state::Q_HEAD);
+    u("VGC_ST_Q_AVAIL", state::Q_AVAIL);
     u("VGC_ST_OUTSTANDING", state::OUTSTANDING);
     u("VGC_ST_PHASE1", state::PHASE0_COUNTS);
     u("VGC_ST_RANGES", state::RANGES);
@@ -818,7 +840,6 @@ pub fn wgsl_constants() -> String {
     u("VGC_ST_STATX", state::STATS_EXT);
     u("VGC_SLOT_SPIN_MAX", SLOT_SPIN_MAX);
     u("VGC_IDLE_SPIN_MAX", IDLE_SPIN_MAX);
-    u("VGC_SEED_ROW_GROUPS", SEED_ROW_GROUPS);
     for (name, v) in [
         ("INSTANCES_FRUSTUM", stats_ext::INSTANCES_FRUSTUM),
         ("INSTANCES_OCCLUDED", stats_ext::INSTANCES_OCCLUDED),
@@ -931,18 +952,19 @@ pub fn shader_source() -> String {
         helio_vg_stream::WGSL,
         helio_vg_stream::WGSL_FEEDBACK,
         helio_pass_vg_bvh::NODES_WGSL,
-        VG_CULL_WGSL,
+        shader_file("shaders/vg_cull.wgsl", VG_CULL_WGSL),
     )
 }
 
-const VG_CULL_SEED_ARGS_WGSL: &str = include_str!("../shaders/vg_cull_seed_args.wgsl");
+const VG_CULL_SEED_LIVE_WGSL: &str = include_str!("../shaders/vg_cull_seed_live.wgsl");
 
-/// The WGSL of the module that sizes the seeding dispatch (`cs_seed_args`): its constants, then
-/// `vg_cull_seed_args.wgsl`.
-pub fn seed_args_source() -> String {
+/// The WGSL of the module that counts the rows a run seeds itself with (`cs_seed_live`): its
+/// constant, then `vg_cull_seed_live.wgsl`.
+pub fn seed_live_source() -> String {
     format!(
-        "const VGC_SEED_COUNT_WORD: u32 = {}u;\nconst VGC_SEED_ROW_GROUPS: u32 = {SEED_ROW_GROUPS}u;\n{VG_CULL_SEED_ARGS_WGSL}",
+        "const VGC_SEED_COUNT_WORD: u32 = {}u;\n{}",
         helio_vg_format::INSTANCE_COUNT_WORD,
+        shader_file("shaders/vg_cull_seed_live.wgsl", VG_CULL_SEED_LIVE_WGSL),
     )
 }
 
@@ -953,7 +975,7 @@ pub fn validation_sources() -> Vec<(&'static str, String)> {
             "vg_cull.wgsl",
             helio_core::shader::resolve(&shader_source()).into_owned(),
         ),
-        ("vg_cull_seed_args.wgsl", seed_args_source()),
+        ("vg_cull_seed_live.wgsl", seed_live_source()),
     ]
 }
 
@@ -994,7 +1016,6 @@ mod tests {
         for line in [
             format!("const VGC_SLOT_SPIN_MAX: u32 = {SLOT_SPIN_MAX}u;"),
             format!("const VGC_IDLE_SPIN_MAX: u32 = {IDLE_SPIN_MAX}u;"),
-            format!("const VGC_SEED_ROW_GROUPS: u32 = {SEED_ROW_GROUPS}u;"),
             format!("const VGC_SW_MAX_CLUSTER_PX: f32 = {SW_MAX_CLUSTER_PX:?};"),
         ] {
             assert!(constants.contains(&line), "missing: {line}");
@@ -1007,24 +1028,16 @@ mod tests {
         assert!(SLOT_SPIN_MAX > 0 && IDLE_SPIN_MAX > 0);
     }
 
-    /// The seed block: workgroups for every live row, no dimension over the dispatch limit, and
-    /// nothing dispatched for no rows.
+    /// The queue's cursors move by fetch-add alone (the crate docs, "Traversal"): the only
+    /// compare-exchanges left are on workgroup memory, which no other workgroup contends for.
     #[test]
-    fn the_seed_block_covers_the_live_rows_within_the_dispatch_limit() {
-        assert_eq!(seed_block(0), [0, 0, 1, 0]);
-        assert_eq!(seed_block(1), [1, 1, 1, 1]);
-        assert_eq!(seed_block(64), [1, 1, 1, 64]);
-        assert_eq!(seed_block(65), [2, 1, 1, 65]);
-        let row = SEED_ROW_GROUPS * 64;
-        assert_eq!(seed_block(row), [SEED_ROW_GROUPS, 1, 1, row]);
-        assert_eq!(seed_block(row + 1), [SEED_ROW_GROUPS, 2, 1, row + 1]);
-        assert!(SEED_ROW_GROUPS <= 65535);
-        for live in [0, 1, 63, 64, 4096, row - 1, row, row + 1, 4_194_304, u32::MAX] {
-            let [x, y, z, n] = seed_block(live);
-            assert_eq!((z, n), (1, live));
-            assert!(x <= 65535 && y <= 65535, "{live}: {x} x {y}");
-            assert!(u64::from(x) * u64::from(y) * 64 >= u64::from(live), "{live} rows are not covered");
+    fn no_workgroup_waits_for_another_s_compare_exchange() {
+        let exchanges: Vec<&str> = VG_CULL_WGSL.lines().filter(|l| l.contains("atomicCompareExchange")).collect();
+        assert!(!exchanges.is_empty());
+        for line in exchanges {
+            assert!(line.contains("(&wg_"), "a compare-exchange on shared memory: {line}");
         }
+        assert!(wgsl_constants().contains(&format!("const VGC_ST_Q_AVAIL: u32 = {}u;", state::Q_AVAIL)));
     }
 
     /// The second counter block sits after the report and inside the words the read-back copies,

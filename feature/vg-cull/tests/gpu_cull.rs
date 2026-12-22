@@ -1016,7 +1016,8 @@ fn redistributed_frontier_matches_reference_without_lost_or_duplicate_clusters()
     // One persistent dispatch per phase, any workgroup count, and a job queue
     // from roomy down to the minimum (shares that do not fit stay in the
     // deque): the cut is exact, nothing lost or duplicated.
-    for (max_groups, queue_capacity) in [(1, 65536), (4, 65536), (256, 65536), (1, 256), (256, 256)]
+    for (max_groups, queue_capacity) in
+        [(1, 65536), (4, 65536), (256, 65536), (512, 65536), (1, 256), (256, 256), (512, 256)]
     {
         let mut core = VgCullCore::new(
             &g.device,
@@ -1078,7 +1079,7 @@ fn two_phase_persistent_traversal_splits_the_cut_without_loss() {
     r.bvh_nodes = bvh.nodes_buffer().clone();
     r.bvh_header = bvh.header_buffer().clone();
     r.bvh_items = bvh.items_buffer().clone();
-    for max_groups in [1, 256] {
+    for max_groups in [1, 256, 512] {
         let mut core = VgCullCore::new(
             &g.device,
             VgCullConfig {
@@ -2660,14 +2661,77 @@ fn seeding_follows_the_producer_s_count_and_reads_no_row_past_it() {
         let out = seeded_phase(&g, &mut core, &r, &inputs, None, None, 0);
         assert_eq!(instances_of(&out.items), drawn.iter().copied().collect::<BTreeSet<u32>>(), "count {count:?}");
         assert_eq!(
-            read_words(&g, core.seed_block_buffer(), 4),
-            helio_pass_vg_cull::seed_block(live),
-            "count {count:?}: the seeding dispatch is sized by the live rows"
+            read_words(&g, core.seed_block_buffer(), 1),
+            [live],
+            "count {count:?}: the seeding covers the live rows"
         );
         // Instances reaching their job: the live rows (2 is then rejected by the frustum).
         let reached = statx(&out, stats_ext::INSTANCES_WALKED) + statx(&out, stats_ext::INSTANCES_FRUSTUM);
         assert_eq!(reached, live, "count {count:?}");
         assert_eq!(out.state[stats_index(stats::JOB_OVERFLOW)], 0);
+    }
+}
+
+/// A seeded run's instances take no room in the job queue: many more rows than it holds lose
+/// nothing, disabled rows among them draw nothing, and the cut is the reference's for any
+/// workgroup count, in one phase and split over two.
+#[test]
+fn a_seeded_run_loses_no_instance_to_a_queue_smaller_than_its_rows() {
+    let Some(g) = gpu() else {
+        eprintln!("skipping vg-cull GPU test: no adapter");
+        return;
+    };
+    let mut s = scene(false);
+    let template = s.instances[0];
+    s.instances = (0..1500u32)
+        .map(|i| {
+            let mut instance = template;
+            instance.matrix[12] = (i % 50) as f32 * 3.0 - 75.0;
+            instance.matrix[13] = (i / 50) as f32 * 3.0 - 45.0;
+            instance.inst.object_row = i;
+            if i % 7 == 3 {
+                instance.inst.flags = 0;
+            }
+            instance
+        })
+        .collect();
+    let r = upload(&g, &s);
+    let view = set_camera(&g, &r, [0.0, 0.0, 3000.0]);
+    let (all, _) = expected(&s, &view, 2.0, VgMode::Auto);
+    let want: BTreeSet<Item> = all.into_iter().filter(|i| i.0 % 7 != 3).collect();
+    assert!(instances_of(&want).len() > 1000, "the test needs more drawn instances than queue slots");
+    let inputs = seeded_inputs(&r, None);
+    for (max_groups, two_phase) in [(1, false), (256, false), (512, false), (512, true)] {
+        let mut core = VgCullCore::new(
+            &g.device,
+            VgCullConfig {
+                max_groups,
+                two_phase_occlusion: two_phase,
+                initial_bin_capacity: 65536,
+                initial_queue_capacity: 256,
+                ..seeded_config()
+            },
+        );
+        seeded_begin(&g, &mut core, &inputs);
+        assert_eq!(core.buffers().queue_capacity, 256, "the frame names no demand");
+        let early = seeded_phase(&g, &mut core, &r, &inputs, None, None, 0);
+        let mut items = early.items.clone();
+        let mut last = early;
+        if two_phase {
+            last = seeded_phase(&g, &mut core, &r, &inputs, None, None, 1);
+            assert!(items.is_disjoint(&last.items), "a cluster drawn in both phases");
+            items.extend(last.items.iter().copied());
+        }
+        let what = format!("groups={max_groups}, two_phase={two_phase}");
+        assert_eq!(items, want, "{what}");
+        assert_eq!(last.state[stats_index(stats::JOB_OVERFLOW)], 0, "{what}");
+        assert_eq!(last.state[state::OUTSTANDING as usize], 0, "{what}");
+        assert_eq!(statx(&last, stats_ext::SPIN_CUT), 0, "{what}");
+        for q in 0..2 {
+            assert_eq!(last.state[(state::Q_AVAIL + q) as usize], 0, "{what}: queue {q} still counts jobs");
+        }
+        let words = read_words(&g, &core.buffers().queues, 2 * 2 * 256);
+        assert!(words.iter().all(|w| *w == 0), "{what}: a slot was left written");
     }
 }
 

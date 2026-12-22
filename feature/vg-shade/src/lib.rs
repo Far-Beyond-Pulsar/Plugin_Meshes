@@ -5,17 +5,20 @@
 //! 1. `vis_resolve` (compute): merges the hardware R32Uint vis target + depth
 //!    with the software / dense 64-bit-key buffers (nearest wins, reversed-Z)
 //!    and the optional ray-traced payload, depth-tests the winner against the
-//!    classic scene depth, recomputes **exact perspective-correct
-//!    barycentrics** from the decoded triangle and the pixel, and writes the
-//!    unified payload `RG32Uint` (`R` = vis id, `G` = `bary_pack(u, v)`) plus
-//!    the resolved depth `R32Float`, and each pixel's material program: the
-//!    row's material class and graph, looked up in the frame's program table
-//!    ([`VgShade::set_programs`]).
+//!    classic scene depth, and writes the unified payload `RG32Uint` (`R` = vis
+//!    id, `G` = a ray-traced hit's `bary_pack(u, v)`, [`cpu_ref::BARY_NONE`] for
+//!    a pixel the raster drew) plus the resolved depth `R32Float`, and each
+//!    pixel's material program: the row's material class and graph, looked up
+//!    in the frame's program table ([`VgShade::set_programs`]). It decodes no
+//!    vertex: only step 2 places the triangle.
 //! 2. `vg_shade` (compute): a kernel of the materials' compute evaluation
 //!    ([`helio_mats::compute`], [`shader_source::kernel`]) over the screen's
-//!    pixels, binned there by program, one dispatch a program. It
-//!    interpolates the attribute stream with analytic UV derivatives and
-//!    evaluates the material through **the classic G-buffer's own
+//!    pixels, binned there by program, one dispatch a program. The pixels are
+//!    listed tile by tile ([`cpu_ref::point_of`]), so a workgroup shades
+//!    neighbours, which share clusters, rows, pages and texels. It solves the
+//!    **exact perspective-correct barycentrics** from the decoded triangle and
+//!    the pixel, interpolates the attribute stream with analytic UV
+//!    derivatives and evaluates the material through **the classic G-buffer's own
 //!    evaluator** (its WGSL is spliced out of
 //!    `helio-pass-gbuffer/shaders/gbuffer.wgsl` at build time; the material's
 //!    template and graph are composed after it as into the G-buffer's), writing
@@ -45,8 +48,9 @@ pub use helio_vg_format::debug_view as debug_views;
 use bytemuck::{Pod, Zeroable};
 use helio_mats::compute::{MaterialDispatch, MaterialKernel, MaterialKernels, MaterialPoints};
 use helio_mats::MaterialPrograms;
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Words per `static_objects` row (240 bytes).
 pub const OBJECT_ROW_WORDS: u32 = 60;
@@ -65,20 +69,59 @@ pub const SHADE_WGSL: &str = include_str!("../shaders/vg_shade.wgsl");
 pub const POINTS_WGSL: &str = include_str!("../shaders/vg_shade_points.wgsl");
 pub const DEPTH_WGSL: &str = include_str!("../shaders/vg_depth.wgsl");
 pub const COMMON_WGSL: &str = include_str!("../shaders/vg_common.wgsl");
+
+/// This crate's shader files as its modules are made from them: the texts built
+/// in (the constants above), or, while shaders start from disk
+/// (`HELIO_SHADER_FROM_DISK`), the files'. Read together, once a process: the
+/// modules agree on the payload, the order of the points and the shared
+/// helpers, so files edited meanwhile are never mixed with older ones.
+pub(crate) struct ShaderTexts {
+    pub resolve: Cow<'static, str>,
+    pub shade: Cow<'static, str>,
+    pub points: Cow<'static, str>,
+    pub depth: Cow<'static, str>,
+    pub common: Cow<'static, str>,
+    pub debug: Cow<'static, str>,
+}
+
+pub(crate) fn shader_texts() -> &'static ShaderTexts {
+    static TEXTS: OnceLock<ShaderTexts> = OnceLock::new();
+    TEXTS.get_or_init(|| ShaderTexts {
+        resolve: shader_text("shaders/vg_resolve.wgsl", RESOLVE_WGSL),
+        shade: shader_text("shaders/vg_shade.wgsl", SHADE_WGSL),
+        points: shader_text("shaders/vg_shade_points.wgsl", POINTS_WGSL),
+        depth: shader_text("shaders/vg_depth.wgsl", DEPTH_WGSL),
+        common: shader_text("shaders/vg_common.wgsl", COMMON_WGSL),
+        debug: shader_text("shaders/vg_debug.wgsl", DEBUG_WGSL),
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn shader_text(rel: &str, embedded: &'static str) -> Cow<'static, str> {
+    helio_core::shader::hot::source_text(env!("CARGO_MANIFEST_DIR"), rel, embedded)
+}
+
+/// No files to read.
+#[cfg(target_arch = "wasm32")]
+fn shader_text(_rel: &str, embedded: &'static str) -> Cow<'static, str> {
+    Cow::Borrowed(embedded)
+}
+
 /// [`COMMON_WGSL`] with what it needs composed before it: the row accessor
 /// `vgs_row` / `vgs_row_read` (`static_objects` or `vg_composed_words`,
 /// `helio_vg_format::object_words_wgsl`) and the composed parts' rules
 /// (`helio_vg_format::composed`).
 pub fn common_wgsl() -> String {
     format!(
-        "{}\n{}\n{COMMON_WGSL}",
+        "{}\n{}\n{}",
         helio_vg_format::object_words_wgsl(
             "vgs_row",
             OBJECT_ROW_WORDS,
             "static_objects",
             "vg_composed_words"
         ),
-        helio_vg_format::composed::wgsl()
+        helio_vg_format::composed::wgsl(),
+        shader_texts().common
     )
 }
 /// The shared vertex decode (positions, indices, attributes): `helio_vg_format::DECODE_WGSL`
@@ -157,15 +200,16 @@ pub mod shader_source {
     /// `vis_resolve` module.
     pub fn resolve(decode: &str) -> String {
         format!(
-            "{}\n{}\n{decode}\n{RESOLVE_WGSL}",
+            "{}\n{}\n{decode}\n{}",
             helio_vg_format::WGSL,
-            common_wgsl()
+            common_wgsl(),
+            shader_texts().resolve
         )
     }
 
     /// Final depth module (`vs_main`, `fs_main`).
     pub fn depth() -> String {
-        format!("{}\n{}", helio_vg_format::WGSL, DEPTH_WGSL)
+        format!("{}\n{}", helio_vg_format::WGSL, shader_texts().depth)
     }
 
     /// The shade module as a material kernel's program: the G-buffer
@@ -207,12 +251,13 @@ pub mod shader_source {
 {}
 {decode}
 {declarations}
-{SHADE_WGSL}
+{}
 {velocity}
 {tint}",
             helio_mats::SPECULAR_AA_MARKER,
             helio_vg_format::WGSL,
-            common_wgsl()
+            common_wgsl(),
+            shader_texts().shade
         )
     }
 
@@ -240,7 +285,7 @@ pub mod shader_source {
                 helio_mesh_api::IMPOSTOR_MEAN_SNIPPET,
                 helio_mesh_api::CROWN_SKY_SNIPPET,
             ],
-            points: POINTS_WGSL,
+            points: &shader_texts().points,
             point_snippets: &[],
             variants: &[&[]],
         }
@@ -744,16 +789,11 @@ impl VgShade {
         };
 
         // ── resolve ──
-        let mut e0 = vec![storage_entry(0, true), uniform_entry(1)];
-        e0.extend((2..=9).map(|b| storage_entry(b, true)));
-        e0.push(storage_entry(10, false));
-        e0.push(storage_entry(11, true));
-        e0.push(storage_entry(12, true));
-        // 13, 14: composed rows and part table.
-        e0.push(storage_entry(13, true));
-        e0.push(storage_entry(14, true));
-        // 15: the program table.
-        e0.push(storage_entry(15, true));
+        // What `vis_resolve` reads. The shared code it is composed with also declares the camera,
+        // the coordinate spaces, the assets' lattices and the part table (0, 3, 5, 14), which only
+        // placing a vertex reads.
+        let mut e0 = vec![uniform_entry(1), storage_entry(10, false)];
+        e0.extend([2, 4, 6, 7, 8, 9, 11, 12, 13, 15].map(|b| storage_entry(b, true)));
         let resolve_bgl0 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("VgShade resolve 0"),
             entries: &e0,
@@ -1000,7 +1040,8 @@ impl VgShade {
         inputs.composed.map_or(&self.dummy_composed.1, |c| c.1)
     }
 
-    /// The unified payload (`Rg32Uint`: id, `bary_pack`) of the last encode.
+    /// The unified payload (`Rg32Uint`: id, a ray-traced hit's `bary_pack` or
+    /// [`cpu_ref::BARY_NONE`]) of the last encode.
     pub fn payload_view(&self) -> Option<&wgpu::TextureView> {
         self.payload_view.as_ref()
     }
@@ -1010,7 +1051,8 @@ impl VgShade {
         self.source_tex.as_ref()
     }
 
-    /// The unified payload (`Rg32Uint`: id, `bary_pack`) of the last encode.
+    /// The unified payload (`Rg32Uint`: id, a ray-traced hit's `bary_pack` or
+    /// [`cpu_ref::BARY_NONE`]) of the last encode.
     pub fn payload_texture(&self) -> Option<&wgpu::Texture> {
         self.payload_tex.as_ref()
     }
@@ -1022,7 +1064,8 @@ impl VgShade {
         self.depth_tex.as_ref()
     }
     /// Each pixel's material program of the last encode (an index of
-    /// [`Self::set_programs`]' list, [`INVALID`] for none), for tools and tests.
+    /// [`Self::set_programs`]' list, [`INVALID`] for none), at the pixel's
+    /// [`cpu_ref::point_of`], for tools and tests.
     pub fn pixel_program_buffer(&self) -> Option<&wgpu::Buffer> {
         self.pixel_program.as_ref()
     }
@@ -1240,10 +1283,6 @@ impl VgShade {
             layout: &self.resolve_bgl0,
             entries: &[
                 wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: buf(inputs.camera),
-                },
-                wgpu::BindGroupEntry {
                     binding: 1,
                     resource: buf(&self.params),
                 },
@@ -1252,16 +1291,8 @@ impl VgShade {
                     resource: buf(inputs.static_objects),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: buf(inputs.coordinate_spaces),
-                },
-                wgpu::BindGroupEntry {
                     binding: 4,
                     resource: buf(inputs.visible),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: buf(inputs.asset_quant),
                 },
                 wgpu::BindGroupEntry {
                     binding: 6,
@@ -1294,10 +1325,6 @@ impl VgShade {
                 wgpu::BindGroupEntry {
                     binding: 13,
                     resource: buf(self.composed_words(&inputs)),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 14,
-                    resource: buf(self.composed_parts(&inputs)),
                 },
                 wgpu::BindGroupEntry {
                     binding: 15,
@@ -1913,6 +1940,44 @@ mod tests {
         assert!(
             (p.x - ndc.x * p.w).abs() < 1e-5 * scale && (p.y - ndc.y * p.w).abs() < 1e-5 * scale
         );
+    }
+
+    /// The shade's order of the screen's pixels lists each once, at any size, and
+    /// each run of 64 (a workgroup) is one tile while the screen is whole tiles.
+    /// The WGSL is held to the twin by `tests/shared_helpers.rs`.
+    #[test]
+    fn the_points_list_every_pixel_once_in_tiles() {
+        for size in [[1, 1], [7, 3], [8, 8], [9, 17], [64, 40], [61, 53], [250, 31], [1515, 575]] {
+            let count = size[0] * size[1];
+            let mut seen = vec![false; count as usize];
+            for point in 0..count {
+                let px = cpu_ref::point_pixel(point, size);
+                assert!(px[0] < size[0] && px[1] < size[1], "{size:?}: point {point} is {px:?}");
+                assert_eq!(cpu_ref::point_of(px, size), point, "{size:?}: {px:?}");
+                let at = (px[1] * size[0] + px[0]) as usize;
+                assert!(!std::mem::replace(&mut seen[at], true), "{size:?}: {px:?} twice");
+            }
+        }
+        let size = [64, 40];
+        for group in 0..size[0] * size[1] / 64 {
+            let tile = |point| cpu_ref::point_pixel(point, size).map(|v| v / cpu_ref::POINT_TILE);
+            assert!((1..64).all(|lane| tile(group * 64 + lane) == tile(group * 64)), "group {group}");
+        }
+    }
+
+    /// The shader's constants are the twins', and no hit packs to the word that
+    /// says a pixel has none.
+    #[test]
+    fn shared_constants_match_the_twins() {
+        for constant in [
+            format!("const VGS_POINT_TILE: u32 = {}u;", cpu_ref::POINT_TILE),
+            format!("const VGS_BARY_NONE: u32 = {:#x}u;", cpu_ref::BARY_NONE),
+        ] {
+            assert!(COMMON_WGSL.contains(&constant), "{constant}");
+        }
+        for b in [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.5, 0.5]] {
+            assert_ne!(cpu_ref::payload_bary(b), cpu_ref::BARY_NONE);
+        }
     }
 
     /// Payload precision: unorm16 packing round-trips within half a step, and
