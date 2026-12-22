@@ -17,7 +17,8 @@
 //! owner draws it by its far representation or not at all, never as its mesh.
 //!
 //! An authored plant's materials map onto the mesh's sections by what they are: a foliage material
-//! onto the first section whose material is alpha-tested, a solid one onto the first that is not. A
+//! onto the first section whose material is alpha-tested, a solid one onto the first that is not;
+//! several foliage materials (leaves and flowers) onto a section each, in order (`map_materials`). A
 //! derived plant has one material a mesh section, in order, so material `i` draws with section `i`.
 //! A mesh whose sections offer no match has no Clade (logged).
 //!
@@ -442,16 +443,43 @@ pub fn section_foliage_score(alpha_tested: bool, two_sided: bool) -> u8 {
 /// [`section_foliage_score`]): foliage onto the first most leaf-like section, solid onto the first
 /// least. Where every section scores the same (a mesh whose leaves are neither cut out nor
 /// two-sided) and there are as many sections as materials, the materials take the sections in
-/// order. `None` without sections.
+/// order. Several foliage materials (leaves and flowers) each keep a section of their own
+/// (`separate_foliage_sections`). `None` without sections.
 pub fn map_materials(material_foliage: &[bool], scores: &[u8]) -> Option<Vec<usize>> {
     let (lo, hi) = (*scores.iter().min()?, *scores.iter().max()?);
     if lo == hi && scores.len() == material_foliage.len() {
         return Some((0..scores.len()).collect());
     }
-    material_foliage
+    let mut map: Vec<usize> = material_foliage
         .iter()
         .map(|&foliage| scores.iter().position(|&s| s == if foliage { hi } else { lo }))
-        .collect()
+        .collect::<Option<_>>()?;
+    separate_foliage_sections(&mut map, material_foliage, scores);
+    Some(map)
+}
+
+/// Gives each of two or more foliage materials of `map` its own section, so that one does not draw
+/// with another's colour: of the sections no solid material draws with, as many of the most
+/// leaf-like as there are foliage materials, taken in mesh order by the materials in plant order
+/// (what a mesh written from its plant holds: a section a material). `map` stands as it is with
+/// one foliage material, or where the mesh has too few such sections.
+fn separate_foliage_sections(map: &mut [usize], material_foliage: &[bool], scores: &[u8]) {
+    let foliage: Vec<usize> = (0..material_foliage.len()).filter(|&m| material_foliage[m]).collect();
+    if foliage.len() < 2 {
+        return;
+    }
+    let solid = |section: usize| map.iter().zip(material_foliage).any(|(&s, &leafy)| !leafy && s == section);
+    let mut sections: Vec<usize> = (0..scores.len()).filter(|&s| !solid(s)).collect();
+    if sections.len() < foliage.len() {
+        return;
+    }
+    // Stable: of sections that score alike, the earlier in the mesh are taken.
+    sections.sort_by_key(|&s| std::cmp::Reverse(scores[s]));
+    sections.truncate(foliage.len());
+    sections.sort_unstable();
+    for (material, section) in foliage.into_iter().zip(sections) {
+        map[material] = section;
+    }
 }
 
 /// Which of a mesh's `sections` sections each of a derived plant's `materials` materials draws with:
@@ -687,8 +715,8 @@ mod tests {
         assert_eq!(holder.material_sections(&[false, true], &scores), Some((vec![1, 0], vec![])));
         holder.derived = true;
         assert_eq!(holder.material_sections(&[false, true], &scores), Some((vec![0, 1], vec![])), "by order, not by look");
-        // Two leaf-like sections: by look both materials would land on the first.
-        assert_eq!(map_materials(&[true, true, false], &[cut, cut, solid]), Some(vec![0, 0, 2]));
+        // Two leaf-like sections and two foliage materials: a section each.
+        assert_eq!(map_materials(&[true, true, false], &[cut, cut, solid]), Some(vec![0, 1, 2]));
         assert_eq!(derived_sections(3, 3), Some(vec![0, 1, 2]));
         assert_eq!(derived_sections(1, 3), Some(vec![0]), "a mesh stored without sections is one material");
         assert_eq!((derived_sections(4, 3), derived_sections(0, 3)), (None, None), "not this mesh's source");
@@ -860,6 +888,31 @@ mod tests {
         // Sections alike: by order when the counts agree.
         assert_eq!(map_materials(&[false, true], &[solid, solid]), Some(vec![0, 1]));
         assert_eq!(map_materials(&[true], &[]), None);
+    }
+
+    /// A plant with leaves and flowers (heather: bark, leaf, flower) keeps each one's own section
+    /// (Plugin_Meshes#115: both once drew with the leaves' and the flowers lost their colour).
+    #[test]
+    fn leaf_and_flower_materials_keep_their_own_sections() {
+        let (solid, cut, two_sided) = (section_foliage_score(false, false), section_foliage_score(true, true), section_foliage_score(false, true));
+        let heather = [false, true, true];
+        // As the generator writes its mesh.
+        assert_eq!(map_materials(&heather, &[solid, two_sided, two_sided]), Some(vec![0, 1, 2]));
+        // A cut-out leaf material assigned on the mesh does not take the flowers with it, whether the
+        // flowers are two-sided or solid petals; nor does two-sided bark.
+        assert_eq!(map_materials(&heather, &[solid, cut, two_sided]), Some(vec![0, 1, 2]));
+        assert_eq!(map_materials(&heather, &[solid, cut, solid]), Some(vec![0, 1, 2]));
+        assert_eq!(map_materials(&heather, &[two_sided, cut, two_sided]), Some(vec![0, 1, 2]));
+        // Sections in another order than bark, leaf, flower: the foliage keeps mesh order.
+        assert_eq!(map_materials(&heather, &[two_sided, two_sided, solid]), Some(vec![2, 0, 1]));
+        // The most leaf-like sections are the ones taken.
+        assert_eq!(map_materials(&heather, &[solid, two_sided, cut, cut]), Some(vec![0, 2, 3]));
+        // Flowers only, no solid material.
+        assert_eq!(map_materials(&[true, true], &[cut, two_sided]), Some(vec![0, 1]));
+        // One leaf section for two foliage materials: both draw with it, as before.
+        assert_eq!(map_materials(&heather, &[solid, cut]), Some(vec![0, 1, 1]));
+        // One foliage material is mapped as before, however many sections look like leaves.
+        assert_eq!(map_materials(&[false, true], &[solid, two_sided, two_sided]), Some(vec![0, 1]));
     }
 
     #[test]
