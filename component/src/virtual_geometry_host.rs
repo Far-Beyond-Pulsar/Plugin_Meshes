@@ -278,6 +278,10 @@ pub struct VirtualGeometryHost {
     instances: HashMap<Entity, Instance>,
     /// Those instances by content.
     by_content: HashMap<u128, HashSet<Entity>>,
+    /// Of those, the ones that want virtual geometry, by content. Kept by
+    /// [`Self::track`], so a frame's work follows the distinct contents and
+    /// never walks every instance.
+    wanted_by_content: HashMap<u128, HashSet<Entity>>,
     /// Instances to look at this frame.
     dirty: HashSet<Entity>,
     /// Changes for [`Self::apply`].
@@ -310,6 +314,7 @@ impl VirtualGeometryHost {
             fallbacks: HashMap::new(),
             instances: HashMap::new(),
             by_content: HashMap::new(),
+            wanted_by_content: HashMap::new(),
             dirty: HashSet::new(),
             swaps: VecDeque::new(),
             owned: HashMap::new(),
@@ -387,15 +392,13 @@ impl VirtualGeometryHost {
 
         // The contents wanted, and one instance of each (the one a build
         // reads). Switched off with no asset or fallback held there is
-        // nothing to build, request, cut or forget, so a scene's instances
-        // are not walked every frame to find that out.
+        // nothing to build, request, cut or forget.
         let idle = !on && self.assets.is_empty() && self.fallbacks.is_empty();
-        let mut wanted: HashMap<u128, Entity> = HashMap::new();
-        for (&entity, instance) in self.instances.iter().filter(|_| !idle) {
-            if instance.wanted {
-                wanted.entry(instance.content).or_insert(entity);
-            }
-        }
+        let wanted: HashMap<u128, Entity> = if idle {
+            HashMap::new()
+        } else {
+            self.wanted_contents().collect()
+        };
         // A failed content nobody asks for any more is forgotten, so asking
         // again retries it; so is the fallback of a content nobody uses.
         self.assets.retain(|content, asset| {
@@ -476,6 +479,14 @@ impl VirtualGeometryHost {
             }
         }
         self.measure(world, mirror);
+    }
+
+    /// Each content some instance wants virtual geometry for, with one of
+    /// those instances: one step a content.
+    fn wanted_contents(&self) -> impl Iterator<Item = (u128, Entity)> + '_ {
+        self.wanted_by_content
+            .iter()
+            .filter_map(|(&content, entities)| Some((content, *entities.iter().next()?)))
     }
 
     /// Whether [`Self::apply`] has geometry to swap.
@@ -639,6 +650,7 @@ impl VirtualGeometryHost {
             self.cursor = Some(world.open_change_cursor::<StaticMeshComponent>());
             self.instances.clear();
             self.by_content.clear();
+            self.wanted_by_content.clear();
             for (entity, mesh) in world.query::<&StaticMeshComponent>() {
                 self.track(entity, Some(mesh));
             }
@@ -684,12 +696,26 @@ impl VirtualGeometryHost {
                     self.by_content.remove(&old.content);
                 }
             }
+            if old.wanted {
+                if let Some(set) = self.wanted_by_content.get_mut(&old.content) {
+                    set.remove(&entity);
+                    if set.is_empty() {
+                        self.wanted_by_content.remove(&old.content);
+                    }
+                }
+            }
         }
         if let Some(instance) = instance {
             self.by_content
                 .entry(instance.content)
                 .or_default()
                 .insert(entity);
+            if instance.wanted {
+                self.wanted_by_content
+                    .entry(instance.content)
+                    .or_default()
+                    .insert(entity);
+            }
         }
     }
 
@@ -1691,6 +1717,44 @@ mod tests {
         // Nothing changed: nothing to do.
         host.follow(&world);
         assert!(host.changes.is_empty());
+    }
+
+    /// A frame looks at each wanted content once, however many instances
+    /// share it, and the index follows instances changing and leaving.
+    #[test]
+    fn the_wanted_contents_are_one_entry_a_content() {
+        let mut world = World::new();
+        let entities: Vec<Entity> = (0..200u128)
+            .map(|i| {
+                let entity = world.spawn();
+                world.insert(entity, vg_mesh(7 + i % 2, true));
+                entity
+            })
+            .collect();
+        let mut host = VirtualGeometryHost::new();
+        host.follow(&world);
+        let contents = |host: &VirtualGeometryHost| {
+            let mut found: Vec<u128> = host.wanted_contents().map(|(content, _)| content).collect();
+            found.sort_unstable();
+            found
+        };
+        assert_eq!(contents(&host), vec![7, 8]);
+
+        // Every instance of content 8 goes: some removed, the rest off.
+        for (i, &entity) in entities.iter().enumerate().skip(1).step_by(2) {
+            if i < 100 {
+                world.remove::<StaticMeshComponent>(entity);
+            } else {
+                world
+                    .get_mut::<StaticMeshComponent>(entity)
+                    .unwrap()
+                    .virtual_geometry = false;
+            }
+        }
+        host.follow(&world);
+        assert_eq!(contents(&host), vec![7]);
+        let (content, entity) = host.wanted_contents().next().unwrap();
+        assert!(host.instances[&entity].wanted && host.instances[&entity].content == content);
     }
 
     /// A translucent slot keeps the mesh classic.
