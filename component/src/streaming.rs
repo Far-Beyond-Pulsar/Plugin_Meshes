@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
-use crate::mesh_cache::{read_local_bounds, MeshLocalBounds};
 use crate::StaticMeshComponent;
+use crate::mesh_cache::{MeshLocalBounds, read_local_bounds};
 
 /// The radius around the object's origin that holds the mesh. `None` for a mesh
 /// that has to stay in the world: one whose size its file does not state, or
@@ -54,7 +54,7 @@ fn bounds_of(path: &Path) -> Option<MeshLocalBounds> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mesh_cache::{encode_asset, MeshAssetUpload};
+    use crate::mesh_cache::{MeshAssetUpload, encode_asset};
     use helio_mesh_api::{MeshUpload, PackedVertex};
 
     #[test]
