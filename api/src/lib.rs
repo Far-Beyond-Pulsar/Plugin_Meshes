@@ -188,6 +188,13 @@ pub const MESH_JOIN_ROWS_SNIPPET: helio_core::shader::ShaderSnippet =
 pub const SKINNING_SNIPPET: helio_core::shader::ShaderSnippet =
     helio_core::wgsl_snippet!("//!use mesh_skinning", "shaders/skinning.wgsl");
 
+/// The skinned casters a shadow can reach in WGSL (`//!use mesh_skin_reach`):
+/// `SkinReach`, the buffer [`SKIN_SHADOW_REACH`] binds. No bindings.
+pub const SKIN_REACH_SNIPPET: helio_core::shader::ShaderSnippet =
+    helio_core::wgsl_snippet!("//!use mesh_skin_reach", "shaders/skin_reach.wgsl");
+
+pub use rows::{SkinReachEntry, SkinReachHeader, SKIN_SHADOW_REACH};
+
 /// Sphere-against-frustum tests for clip matrices with depth [0, 1]
 /// (`extract_frustum_planes`, `sphere_vs_frustum`): what dirties a shadow
 /// face and what culls its casters.
