@@ -238,7 +238,8 @@ impl Half {
 
     fn look(&self, rig: &Rig) {
         if let Some(mailbox) = &self.mailbox {
-            mailbox.queue_camera(EditorCameraState { position: rig.eye, yaw: rig.yaw, pitch: rig.pitch });
+            // A step, not a cut: a cut every frame of a drag left the temporal resolve no history (grain).
+            mailbox.move_camera(EditorCameraState { position: rig.eye, yaw: rig.yaw, pitch: rig.pitch });
         }
     }
 
