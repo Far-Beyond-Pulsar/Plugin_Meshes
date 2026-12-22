@@ -110,12 +110,13 @@ fn vg_cluster_transform(c: VgInstanceContext) -> mat4x4<f32> {
 
 // The matrix that places the vertices of part `offset` of composed cluster
 // `cl` (the vertex's byte, `vgd_vertex_part`), `m` the cluster's
-// `vg_cluster_transform`: `m` times the part's placement (`vg_composed_place`:
-// its enlargement, or collapsed when thinned out; the cull's and shade's rule).
+// `vg_cluster_transform`: `m` times the part's placement (`vg_composed_place_at`
+// with the dither's wider set: its enlargement, or collapsed when thinned out;
+// each pixel is then kept by `vg_part_keep`).
 // It depends on the part alone, so a kernel that holds a whole cluster computes
 // it once a part (`vg_cluster_place.wgsl`).
 fn vg_part_transform(c: VgInstanceContext, cl: VgCluster, m: mat4x4<f32>, offset: u32) -> mat4x4<f32> {
-    return vg_composed_matrix(VgComposedRef(c.parts_base, c.rank_base), vg_cluster_part(cl) + offset, m,
+    return vg_composed_matrix_dithered(VgComposedRef(c.parts_base, c.rank_base), vg_cluster_part(cl) + offset, m,
         vg_cameras[vg_params.view_index].view_proj, f32(vg_params.height));
 }
 
@@ -128,8 +129,30 @@ fn vg_vertex_transform(c: VgInstanceContext, cl: VgCluster, cs: u32, m: mat4x4<f
     return vg_part_transform(c, cl, m, vgd_vertex_part(cs, cl, v));
 }
 
+// What this raster keeps of the pixels of the part that owns local vertex `v`
+// of composed cluster `cl` (`m` its `vg_cluster_transform`):
+// `vg_composed_keep`, every pixel for anything else.
+fn vg_part_keep(c: VgInstanceContext, cs: u32, cl: VgCluster, m: mat4x4<f32>, v: u32) -> u32 {
+    if !vg_ctx_composed(c) || vg_composed_dither() <= 1.0 {
+        return VG_COMPOSED_KEEP_ALL;
+    }
+    return vg_composed_keep(VgComposedRef(c.parts_base, c.rank_base), vg_cluster_part(cl) + vgd_vertex_part(cs, cl, v), m,
+        vg_cameras[vg_params.view_index].view_proj, f32(vg_params.height));
+}
+
+// Whether the dither of thinned parts leaves this pixel to what is behind
+// (`keep` of `vg_part_keep`): the hand-over's mask (`mesh_dissolve_keeps_geometry`),
+// still without a temporal resolve, moving with the frame under one.
+fn vg_dithered_out(keep: u32, pixel: vec2<i32>) -> bool {
+    if keep == VG_COMPOSED_KEEP_ALL {
+        return false;
+    }
+    return !mesh_dissolve_keeps_geometry(vec2<u32>(pixel), keep >> 16u, vg_cameras[vg_params.view_index],
+        vg_params.frame, keep & 0xffffu);
+}
+
 // Whether `mv` places every point at one point: a part thinned out this frame
-// (`vg_composed_place` collapses it to its centre), or an object of no size.
+// (`vg_composed_place_at` collapses it to its centre), or an object of no size.
 fn vg_collapsed(mv: mat4x4<f32>) -> bool {
     return all(mv[0].xyz == vec3<f32>(0.0)) && all(mv[1].xyz == vec3<f32>(0.0)) && all(mv[2].xyz == vec3<f32>(0.0));
 }

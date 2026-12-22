@@ -8,6 +8,10 @@
 //!                      says which part, which highlight and from what distance it is decided
 //! ```
 //!
+//! A wipe draws each half only where it is seen: its surface is a strip of the view ([`strip`]) flush with its own
+//! edge, and the renderer draws that window of the whole picture ([`ViewWindow`]), so the two halves together cost
+//! about one view, not two.
+//!
 //! A half is an engine render runtime (`render_runtimes`, [`UpdateMode::WhenVisible`]) drawing into a surface of the
 //! editor's device. Its scene is level JSON (a ground plane, the default level's sun and sky, one object whose
 //! `StoredFoliageComponent` names a one-plant layer) built in an editor task: nothing here reads a file or makes a
@@ -21,7 +25,7 @@ use editor_task_queue::{TaskDescription, TaskDuration};
 use engine_backend::scene::{new_scene, RuntimeLevel, SharedScene};
 use engine_backend::services::gpu_renderer::{GpuRenderer, GpuRendererBuilder};
 use engine_backend::services::render_runtimes::{self, RuntimeDescription, RuntimeHandle, UpdateMode};
-use engine_backend::subsystems::render::helio_renderer::HelioEditorMailbox;
+use engine_backend::subsystems::render::helio_renderer::{HelioEditorMailbox, ViewWindow};
 use engine_backend::subsystems::render::EditorCameraState;
 use gpui::*;
 use helio_foliage_api::{PlacedInstance, StoredFoliage, StoredType};
@@ -48,6 +52,27 @@ const OBJECT_NAME: &str = "Clade preview";
 const OPENING_PITCH: f32 = -0.1;
 /// A `coarser` within this share of the one in force is not worth a scene write.
 const COARSER_STEP: f32 = 0.02;
+/// A wipe half's surface is a multiple of this share of the view. A divider moving within a strip changes nothing in
+/// the renderers (they keep their temporal history); only a step past it resizes one.
+const STRIP_STEP: f32 = 0.125;
+/// The divider stays this far from the edges.
+const SPLIT: (f32, f32) = (0.03, 0.97);
+
+/// The share of the view a half showing `shown` of it draws: `shown` rounded up to [`STRIP_STEP`]. While the divider is
+/// dragged a half never shrinks below `held`, so a drag resizes each renderer at most once a step.
+fn strip(shown: f32, held: f32, dragging: bool) -> f32 {
+    let wanted = ((shown / STRIP_STEP - 1e-3).ceil() * STRIP_STEP).clamp(STRIP_STEP, 1.0);
+    if dragging {
+        wanted.max(held)
+    } else {
+        wanted
+    }
+}
+
+/// Where the divider stands for a pointer `x` pixels across a view `width` pixels wide.
+fn split_at(x: f32, width: f32) -> f32 {
+    (x / width.max(1.0)).clamp(SPLIT.0, SPLIT.1)
+}
 
 /// The plant the viewport draws.
 #[derive(Clone, Debug, PartialEq)]
@@ -177,6 +202,8 @@ pub struct Half {
     /// The [`CladeView`] the scene should hold, until it is written.
     pending: Option<CladeView>,
     shows: CladeView,
+    /// The window of the view the renderer draws, when it draws a wipe's strip.
+    window: Option<ViewWindow>,
 }
 
 impl Half {
@@ -196,6 +223,16 @@ impl Half {
             pump: ui_helio_viewport::PublishedFramePump::new(),
             pending: None,
             shows: CladeView::default(),
+            window: None,
+        }
+    }
+
+    fn set_window(&mut self, window: Option<ViewWindow>) {
+        if self.window != window {
+            self.window = window;
+            if let Some(mailbox) = &self.mailbox {
+                mailbox.set_view_window(window);
+            }
         }
     }
 
@@ -297,9 +334,12 @@ pub struct Viewport {
     /// The OS pointer capture while the camera is held (`ui_helio_viewport::capture`). None where the platform could
     /// not give it: the ordinary mouse-move events drive the camera then.
     pointer: Option<PointerCapture>,
-    /// Where the wipe's divider stands, 0 to 1 of the width, and whether it is dragged.
+    /// Where the wipe's divider stands, 0 to 1 of the width.
     pub(crate) split: f32,
+    /// Whether the divider is held (followed by window listeners until the button goes up).
     wiping: bool,
+    /// The shares of the view the wipe's halves draw (original, Clade), see [`strip`].
+    strips: [f32; 2],
     /// Where the viewport last drew.
     bounds: Rc<Cell<Bounds<Pixels>>>,
     scale_factor: f32,
@@ -332,6 +372,7 @@ impl Viewport {
             pointer: None,
             split: 0.5,
             wiping: false,
+            strips: [0.0; 2],
             bounds: Rc::default(),
             scale_factor: 1.0,
             focus: cx.focus_handle(),
@@ -392,6 +433,9 @@ impl Viewport {
 
     /// Makes the halves this mode draws, hides the others, and hands them the camera and the view.
     fn follow(&mut self, cx: &mut Context<Self>) {
+        if self.shown.compare != Compare::Wipe {
+            self.wiping = false;
+        }
         for side in [Side::Original, Side::Clade] {
             let draws = self.draws(side);
             if draws && matches!(self.slot(side), Slot::Unmade) {
@@ -557,15 +601,16 @@ impl Viewport {
             }
             return;
         }
-        if event.pressed_button != Some(MouseButton::Left) {
-            (self.turning, self.wiping) = (None, false);
+        // The divider is followed by the window's own listeners (`Render`): the handle under the pointer hides this view
+        // from the pointer.
+        if self.wiping {
             return;
         }
-        if self.wiping {
-            let b = self.bounds.get();
-            self.split = (f32::from(event.position.x - b.origin.x) / f32::from(b.size.width).max(1.0)).clamp(0.03, 0.97);
-            cx.notify();
-        } else if let Some(last) = self.turning.replace(event.position) {
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.turning = None;
+            return;
+        }
+        if let Some(last) = self.turning.replace(event.position) {
             let by = |d: Pixels| f32::from(d) * viewport_input::TURN;
             self.turn(by(event.position.x - last.x), -by(event.position.y - last.y), cx);
         }
@@ -582,6 +627,65 @@ impl Viewport {
             _ => {
                 self.keys.set(key, true);
             }
+        }
+    }
+
+    /// The pointer moved while the divider is held, anywhere over the window.
+    fn drag_divider(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if event.pressed_button != Some(MouseButton::Left) {
+            return self.drop_divider(cx); // The release was missed.
+        }
+        let bounds = self.bounds.get();
+        let split = split_at(f32::from(event.position.x - bounds.origin.x), f32::from(bounds.size.width));
+        if split != self.split {
+            self.split = split;
+            cx.notify();
+        }
+    }
+
+    /// The divider was let go: the strips may shrink to what is seen.
+    fn drop_divider(&mut self, cx: &mut Context<Self>) {
+        if self.wiping {
+            self.wiping = false;
+            cx.notify();
+        }
+    }
+
+    /// Sizes the wipe's strips and tells each renderer which window of the view it draws. Every other mode draws
+    /// whole views.
+    fn window_halves(&mut self, cx: &mut Context<Self>) {
+        let width = (f32::from(self.bounds.get().size.width) * self.scale_factor).round().max(0.0) as u32;
+        let wipe = self.shown.compare == Compare::Wipe;
+        self.strips = if !wipe {
+            [0.0; 2]
+        } else if width == 0 {
+            [1.0; 2] // Not laid out yet: whole views, until it is.
+        } else {
+            [strip(self.split, self.strips[0], self.wiping), strip(1.0 - self.split, self.strips[1], self.wiping)]
+        };
+        for (slot, right) in [(&self.original, false), (&self.clade, true)] {
+            if let Slot::Ready(half) = slot {
+                let window = (wipe && width > 0).then_some(ViewWindow { full_width: width, right });
+                half.update(cx, |half, _| half.set_window(window));
+            }
+        }
+    }
+
+    /// A wipe's side: clipped to the `shown` share of the view at its edge, holding the half's strip flush with that
+    /// edge (the whole side while there is no picture to put in it).
+    fn wipe_side(&self, side: Side, shown: f32, cx: &App) -> Div {
+        let (strip, right) = match side {
+            Side::Original => (self.strips[0], false),
+            Side::Clade => (self.strips[1], true),
+        };
+        let ready = matches!(if right { &self.clade } else { &self.original }, Slot::Ready(_));
+        let inner = if ready { strip / shown } else { 1.0 };
+        let held = div().absolute().top_0().bottom_0().w(relative(inner)).child(self.pane(side, cx));
+        let outer = div().absolute().top_0().bottom_0().w(relative(shown)).overflow_hidden();
+        if right {
+            outer.right_0().child(held.right_0())
+        } else {
+            outer.left_0().child(held.left_0())
         }
     }
 
@@ -616,6 +720,7 @@ impl Viewport {
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                 this.wiping = true;
                 cx.stop_propagation();
+                cx.notify();
             }))
             .child(div().absolute().top_0().bottom_0().w(px(2.0)).bg(theme.foreground))
             .child(div().size_7().rounded_full().flex().items_center().justify_center().bg(theme.foreground).text_color(theme.background).child(Icon::new(IconName::ChevronLeft).xsmall()).child(Icon::new(IconName::ChevronRight).xsmall()))
@@ -672,6 +777,7 @@ impl Render for Viewport {
             self.frame(aspect);
             self.aim(cx);
         }
+        self.window_halves(cx);
         let split = self.split;
         let compare = self.shown.compare;
         let border = cx.theme().border;
@@ -683,17 +789,9 @@ impl Render for Viewport {
                 .child(div().flex_1().min_w_0().h_full().border_l_1().border_color(border).child(self.pane(Side::Clade, cx))),
             Compare::Wipe => div()
                 .size_full()
-                .child(self.pane(Side::Clade, cx))
-                .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .bottom_0()
-                        .left_0()
-                        .w(relative(split))
-                        .overflow_hidden()
-                        .child(div().h_full().flex_none().w(relative(1.0 / split)).bg(cx.theme().background).child(self.pane(Side::Original, cx))),
-                )
+                .relative()
+                .child(self.wipe_side(Side::Original, split, cx))
+                .child(self.wipe_side(Side::Clade, 1.0 - split, cx))
                 .child(self.divider(cx)),
             Compare::Original => div().size_full().child(self.pane(Side::Original, cx)),
             Compare::Clade => div().size_full().child(self.pane(Side::Clade, cx)),
@@ -701,6 +799,8 @@ impl Render for Viewport {
             Compare::Difference => div().size_full(),
         };
         let cell = self.bounds.clone();
+        let (viewport, wiping) = (cx.entity(), self.wiping);
+        let id = viewport.entity_id();
         div()
             .id("clade-viewport")
             .relative()
@@ -718,10 +818,10 @@ impl Render for Viewport {
             .on_mouse_down(MouseButton::Middle, cx.listener(|this, event: &MouseDownEvent, window, cx| {
                 this.begin_capture(viewport_input::capture_for(viewport_input::Button::Middle, false), capture::Button::Middle, event.position, window, cx);
             }))
-            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| (this.turning, this.wiping) = (None, false)))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.turning = None))
             .on_mouse_up(MouseButton::Right, cx.listener(|this, _, _, _| this.release()))
             .on_mouse_up(MouseButton::Middle, cx.listener(|this, _, _, _| this.release()))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, _| (this.turning, this.wiping) = (None, false)))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, _| this.turning = None))
             .on_mouse_up_out(MouseButton::Right, cx.listener(|this, _, _, _| this.release()))
             .on_mouse_up_out(MouseButton::Middle, cx.listener(|this, _, _, _| this.release()))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| this.pointer_moved(event, cx)))
@@ -742,14 +842,72 @@ impl Render for Viewport {
             }))
             .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, _| (this.keys.shift, this.keys.ctrl) = (event.modifiers.shift, event.modifiers.control)))
             .child(panes)
-            .child(canvas(move |bounds, _, _| cell.set(bounds), |_, _, _, _| {}).absolute().inset_0())
+            .child(
+                canvas(
+                    move |bounds, window, _| {
+                        if cell.replace(bounds) != bounds {
+                            // The strips and the camera's framing were made for the old size.
+                            window.on_next_frame(move |_, cx| cx.notify(id));
+                        }
+                    },
+                    move |_, _, window, _| {
+                        if !wiping {
+                            return;
+                        }
+                        let moving = viewport.clone();
+                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                            if phase == DispatchPhase::Capture {
+                                moving.update(cx, |this, cx| this.drag_divider(event, cx));
+                            }
+                        });
+                        let dropping = viewport.clone();
+                        window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                            if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+                                dropping.update(cx, |this, cx| this.drop_divider(cx));
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{coarser, fit, level_json, mesh_beside, nearest_side, side_yaw, SIDES};
+    use super::{coarser, fit, level_json, mesh_beside, nearest_side, side_yaw, split_at, strip, SIDES, SPLIT, STRIP_STEP};
     use crate::drawn::{FOV_DEGREES, HEIGHT_PX};
+
+    #[::core::prelude::v1::test]
+    fn a_wipe_draws_about_one_view_and_covers_both_sides() {
+        assert_eq!((strip(0.5, 0.0, false), strip(1.0 - 0.5, 0.0, false)), (0.5, 0.5), "the opening divider halves the cost");
+        for step in 0..=940 {
+            let split = SPLIT.0 + step as f32 * 0.001;
+            let (left, right) = (strip(split, 0.0, false), strip(1.0 - split, 0.0, false));
+            assert!(left >= split - 1e-4 && right >= 1.0 - split - 1e-4, "{split}: the strips cover what is seen");
+            assert!(left + right <= 1.0 + 2.0 * STRIP_STEP + 1e-4, "{split}: {left} + {right}");
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_dragged_divider_resizes_a_half_only_past_its_strip() {
+        // Back and forth across a strip's edge while dragging: one resize, then none.
+        let mut held = strip(0.45, 0.0, true);
+        assert_eq!(held, 0.5);
+        for split in [0.48, 0.5, 0.52, 0.49, 0.3] {
+            held = strip(split, held, true);
+        }
+        assert_eq!(held, 0.625);
+        assert_eq!(strip(0.3, held, false), 0.375, "let go, it shrinks to what is seen");
+    }
+
+    #[::core::prelude::v1::test]
+    fn the_divider_stays_inside_the_view() {
+        assert_eq!(split_at(250.0, 1000.0), 0.25);
+        assert_eq!((split_at(-80.0, 1000.0), split_at(4000.0, 1000.0)), SPLIT);
+        assert_eq!(split_at(5.0, 0.0), SPLIT.1, "not laid out: still in range");
+    }
 
     #[::core::prelude::v1::test]
     fn a_scene_has_a_sun_a_sky_a_ground_and_the_plant() {

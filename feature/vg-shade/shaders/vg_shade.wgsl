@@ -259,9 +259,10 @@ fn vg_shade(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
     }
     // A seeded plant's leaves in its own shade, as its impostor and the classic drawer shade them.
     surface = mesh_tinted(surface, vgs_tint_seed(row_word));
-    // The sky its crown hides from this point of a plant, as its impostor bakes it.
+    // The indirect light the plant hides from this point, its parts and its crown, as its
+    // impostor bakes it.
     let sky = vec2<u32>(vgs_row_read(row_word + VGS_OBJ_CROWN_SKY), vgs_row_read(row_word + VGS_OBJ_CROWN_SKY + 4u));
-    surface.ao *= crown_sky_light(crown_sky_occlusion(sky, p0 * b.x + p1 * b.y + p2 * b.z));
+    surface.ao *= 1.0 - clamp(crown_sky_occlusion(sky, p0 * b.x + p1 * b.y + p2 * b.z), 0.0, 1.0);
     // The material shades in its content's space; the G-buffer holds the
     // drawn space's normal.
     surface.normal = content_to_drawn * surface.normal;

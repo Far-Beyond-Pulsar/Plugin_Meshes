@@ -10,7 +10,7 @@
 //! as impostors), Drawing (the march), Baking (what an atlas holds: a change
 //! bakes every atlas again), Memory, Shadows and Debug.
 
-use helio_impostor_bake::BakeOptions;
+use helio_impostor_bake::{BakeOptions, REFERENCE_OCCLUSION_RANGE};
 use helio_impostor_format::ViewMapping;
 use helio_mesh_api::quality;
 use helio_settings::{
@@ -332,7 +332,7 @@ pub static IMPOSTORS: Group = Group {
             "Inner Shading Reach",
             BAKING,
             (0.05, 1.0, 0.05),
-            0.15,
+            REFERENCE_OCCLUSION_RANGE,
             "How far leaves darken each other, as a share of the mesh's radius. Larger makes darker crowns. Every stand-in is baked again",
         ))),
         advanced(live(integer(
