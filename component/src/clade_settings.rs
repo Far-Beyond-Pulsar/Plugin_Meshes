@@ -9,9 +9,11 @@
 //! camera draws identical frames). Every one is read each frame, so all apply at once.
 
 use helio_clade_format::thinning::Tuning;
+use helio_vg_format::VgCullScope;
 use helio_mesh_api::quality;
 use helio_settings::{
-    advanced, display_pixels, following, live, number, replaces, toggle, Fixed, Follows, Group, Resolved, WasUnit,
+    advanced, choice, display_pixels, following, live, number, pick, replaces, toggle, Fixed, Follows, Group,
+    Resolved, WasUnit,
 };
 
 const DETAIL: &str = "Detail";
@@ -111,6 +113,26 @@ pub static CLADE: Group = Group {
             Tuning::DEFAULT.max_twig_widen as f64,
             "How many times thicker a remaining twig may be drawn. Higher lets more twigs be left out",
         ))),
+        advanced(live(pick(
+            "cull",
+            "Hidden Piece Skipping",
+            DETAIL,
+            &[
+                choice("full", "Every Twig and Leaf"),
+                choice("frustum", "Off Screen Only"),
+                choice("plant", "Whole Trees Only"),
+            ],
+            "full",
+            "What is skipped when near trees are drawn. The picture is the same in every choice. Every Twig and Leaf skips pieces off screen or hidden, which costs time to test each. Off Screen Only does not test for hidden pieces. Whole Trees Only tests each tree once. A choice that would change the picture (too many pieces at once) is replaced by the first, and the Problems panel says so",
+        ))),
+        advanced(live(number(
+            "thinned_dither",
+            "Thinned Leaf Dither",
+            THINNING,
+            (1.0, 8.0, 0.5),
+            1.0,
+            "Draw this many times the thinned leaves and twigs, each pixel of them only part of the time, so the crown keeps its coverage in finer grain. The upscaler blends the pattern; without one it stands still as a screen door. Higher costs more, about in proportion for the thinned pieces. 1: off",
+        ))),
         advanced(live(number(
             "force_level",
             "Force Level",
@@ -136,8 +158,13 @@ pub struct CladeSettings {
     pub enabled: bool,
     pub tuning: Tuning,
     pub temporal: bool,
+    /// How many times the thinned pieces are drawn, each keeping the matching share of its pixels
+    /// ([`helio_vg_format::composed::dither_flags`]); 1 off.
+    pub dither: f32,
     /// [`helio_vg_format::composed::ComposedHeader::forced_level`]: 0 none, else the level + 1.
     pub force_level: u32,
+    /// What the foliage run's cull tests below a whole plant.
+    pub cull: VgCullScope,
 }
 
 impl Default for CladeSettings {
@@ -162,7 +189,13 @@ impl CladeSettings {
                 max_twig_widen: n("max_twig_widen"),
             },
             temporal: settings.bool("temporal"),
+            dither: n("thinned_dither"),
             force_level: settings.number("force_level").round().clamp(0.0, 8.0) as u32,
+            cull: match settings.text("cull") {
+                "frustum" => VgCullScope::Frustum,
+                "plant" => VgCullScope::Plant,
+                _ => VgCullScope::Full,
+            },
         }
     }
 
@@ -198,7 +231,8 @@ mod tests {
             (now.tuning.solid_error_scale, now.tuning.max_boost, now.tuning.max_twig_widen),
             (t.solid_error_scale, t.max_boost, t.max_twig_widen)
         );
-        assert!(now.enabled && !now.temporal && now.force_level == 0);
+        assert!(now.enabled && !now.temporal && now.dither == 1.0 && now.force_level == 0);
+        assert_eq!(now.cull, VgCullScope::Full);
     }
 
     /// The host reads them every frame: none rebuilds the renderer, and each reaches the values.
@@ -208,6 +242,7 @@ mod tests {
             assert_eq!(s.applies, Applies::Live, "{}", s.key);
             let other = match s.default {
                 Value::Bool(on) => Value::Bool(!on),
+                Value::Text(_) => Value::Text("plant".into()),
                 _ => Value::Number(6.0),
             };
             let changed = CLADE.resolve(|key| (key == s.key).then(|| other.clone()));

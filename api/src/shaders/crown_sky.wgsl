@@ -2,7 +2,9 @@
 // `crown_sky`, `//!use mesh_crown_sky`), and what is left of the sky's light
 // there. Rust twins: `CROWN_SKY_FLOOR`, `crown_sky_light`, `crown_sky_plane`.
 //
-// Occlusion is 0 where the whole sky is seen, so a zero word or row is open.
+// A placement's word and a row's plane hold the share of the indirect light
+// hidden at a point (the part occlusion and the sky the crown hides, as the
+// impostor bakes them): 0 is open, so a zero word or row is.
 
 // The share of the sky's light at a point that sees no sky: what the leaves
 // around it scatter to it. The near plant and its impostor's bake both read it.
@@ -36,7 +38,7 @@ fn crown_sky_words(plane: vec4<f32>) -> vec2<u32> {
     return vec2<u32>(pack2x16float(plane.xy), pack2x16float(plane.zw));
 }
 
-// The occlusion at `p`, a point in the space of the row's asset.
+// The hidden share at `p`, a point in the space of the row's asset.
 fn crown_sky_occlusion(words: vec2<u32>, p: vec3<f32>) -> f32 {
     return dot(vec4<f32>(unpack2x16float(words.x), unpack2x16float(words.y)), vec4<f32>(p, 1.0));
 }

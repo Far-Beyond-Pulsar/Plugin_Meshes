@@ -246,8 +246,8 @@ fn a_graph_material_shades_virtual_geometry_with_its_graph() {
         assert!((f32::from(tinted[c]) - want).abs() <= 2.0, "{plain:?} tinted is {tinted:?}, channel {c} wants {want}");
     }
 
-    // A row with a crown's sky occlusion (half floats: 0, 0, 0, 0.5 at every point): the surface's
-    // own occlusion scaled by what is left of the sky's light. Without one it is the material's.
+    // A row with a plant's hidden light (half floats: 0, 0, 0, 0.5 at every point): the surface's
+    // own occlusion scaled by what is left of it. Without one it is the material's.
     let orm = &others[1];
     let occlusion = |pass: &mut VgShade, static_objects: &wgpu::Buffer| {
         shade(pass, static_objects);
@@ -259,7 +259,7 @@ fn a_graph_material_shades_virtual_geometry_with_its_graph() {
     let mut crowned = row.clone();
     crowned[43] = 0x3800 << 16;
     let crowned = init("crowned objects", bytemuck::cast_slice(&crowned));
-    let wants = helio_mesh_api::crown_sky_light(0.5) * 255.0;
+    let wants = 0.5 * 255.0;
     let dark = occlusion(&mut pass, &crowned);
     assert!(dark.iter().all(|&ao| (f32::from(ao) - wants).abs() <= 1.0), "wants {wants}, is {:?}", dark.first());
     // A slope along x: read at the pixel's own point of the triangle, so the occlusion varies over it.

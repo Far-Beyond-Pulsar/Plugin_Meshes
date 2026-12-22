@@ -314,6 +314,7 @@ impl RenderHostPart for MeshesHostPart {
                 &live,
                 clade.enabled,
                 self.owned_geometry.wants_plants(),
+                self.virtual_geometry.runtime().foliage_cull_fell_back(),
             );
             {
                 profiling::profile_scope!("lod.findings");
@@ -331,7 +332,10 @@ impl RenderHostPart for MeshesHostPart {
                 self.virtual_geometry.sync(
                     &scene.world,
                     mirror,
-                    virtual_geometry_runtime_settings(settings, clade.enabled),
+                    helio_vg_stream::VgRuntimeSettings {
+                        foliage_cull: clade.cull,
+                        ..virtual_geometry_runtime_settings(settings, clade.enabled)
+                    },
                     settings.fallback_relative_error,
                 );
                 self.sync_micros[1] = started.elapsed().as_micros() as u64;

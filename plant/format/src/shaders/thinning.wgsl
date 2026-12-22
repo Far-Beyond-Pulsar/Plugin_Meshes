@@ -182,6 +182,21 @@ fn mp_thin(kind: MpPieceKind, level_widen: f32, px_per_unit: f32, rank: u32, fra
     return out;
 }
 
+// `thin_density`: the lower of a piece's foliage and tube densities, 1 where neither rule thins
+// it. `mp_thin` draws a piece exactly when `mp_survives_at(rank, this, ..)`.
+fn mp_thin_density(kind: MpPieceKind, level_widen: f32, px_per_unit: f32, t: MpTuning) -> f32 {
+    let diameter_px = 2.0 * kind.radius * px_per_unit;
+    var density = 1.0;
+    if t.min_part_px > 0.0 && (kind.flags & MP_KIND_FOLIAGE) != 0u {
+        density = mp_density_for(diameter_px, mp_part_px(kind, t), t.max_boost);
+    }
+    if t.min_twig_px > 0.0 && kind.tube_radius > 0.0 && diameter_px <= t.max_twig_len_px {
+        let width_px = 2.0 * kind.tube_radius * level_widen * px_per_unit;
+        density = min(density, clamp(width_px / mp_twig_px(kind, t), 1.0 / max(mp_twig_cap(kind, t), 1.0), 1.0));
+    }
+    return density;
+}
+
 // `SPAN_SLACK`: more than the rounding by which a piece's own evaluation may differ from a span's.
 const MP_SPAN_SLACK: f32 = 1.0001;
 

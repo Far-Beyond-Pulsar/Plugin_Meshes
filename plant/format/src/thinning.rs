@@ -369,6 +369,24 @@ pub fn thin(kind: &PieceKind, level_widen: f32, px_per_unit: f32, rank: u32, fra
     (scale, widen, across)
 }
 
+/// The density [`thin`] draws a piece at: the lower of its foliage and tube densities, 1 where
+/// neither rule thins it. A piece of rank `r` is drawn exactly when
+/// `survives_at(r, thin_density(..), frame)`, so a drawer that wants more pieces at a lower
+/// coverage (the composed instances' per-pixel dither) scales this one number. The GPU twin is
+/// `mp_thin_density`.
+pub fn thin_density(kind: &PieceKind, level_widen: f32, px_per_unit: f32, t: &Tuning) -> f32 {
+    let diameter_px = 2.0 * kind.radius * px_per_unit;
+    let mut density = 1.0f32;
+    if t.min_part_px > 0.0 && kind.foliage {
+        density = density_for(diameter_px, kind.plant.part_px(t), t.max_boost);
+    }
+    if t.min_twig_px > 0.0 && kind.tube_radius > 0.0 && diameter_px <= t.max_twig_len_px {
+        let width_px = 2.0 * kind.tube_radius * level_widen * px_per_unit;
+        density = density.min((width_px / kind.plant.twig_px(t)).clamp(1.0 / kind.plant.twig_cap(t).max(1.0), 1.0));
+    }
+    density
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -569,6 +587,25 @@ mod tests {
         // A word cooked before the twig width existed (bits 23 and up zero) keeps the setting.
         assert_eq!(PlantTuning::from_word(2 << 20 | 3 << 18).map(|p| p.twig_px), Some(0.0));
         assert_eq!(PlantTuning::from_word(2 << 23).map(|p| p.twig_px), Some(0.75));
+    }
+
+    /// The one number [`thin_density`] gives is [`thin`]'s survival, whatever rules apply.
+    #[test]
+    fn the_thin_density_is_the_survival_rule() {
+        let mut next = stream(19);
+        let mut unit = move || (next() >> 8) as f32 / (1u32 << 24) as f32;
+        let t = Tuning::DEFAULT;
+        let (mut kept, mut cut) = (0u32, 0u32);
+        for i in 0..20_000u32 {
+            let k = i % 4;
+            let kind = PieceKind { radius: 0.001 + unit() * 0.05, tube_radius: if k % 2 == 0 { 0.0005 + unit() * 0.002 } else { 0.0 }, needle: k == 1, solid: k == 0, foliage: k != 0, plant: PlantTuning::NONE };
+            let (lw, px, frame) = (1.0 + unit(), unit() * unit() * 400.0, (i % 3 == 0).then_some(i));
+            let drawn = thin(&kind, lw, px, rank_of(i), frame, &t).0 > 0.0;
+            assert_eq!(drawn, survives_at(rank_of(i), thin_density(&kind, lw, px, &t), frame), "{kind:?} at {px}");
+            kept += u32::from(drawn);
+            cut += u32::from(!drawn);
+        }
+        assert!(kept > 2_000 && cut > 2_000, "{kept} kept, {cut} cut");
     }
 
     #[test]

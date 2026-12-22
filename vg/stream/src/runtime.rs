@@ -62,6 +62,9 @@ pub struct VgRuntimeSettings {
     /// runs only for owners that draw their own instances (Clade foliage with the project's mode
     /// off): the meshes keep their classic geometry and the renderer's decision for them is no.
     pub meshes: bool,
+    /// What the foliage run's cull tests below a whole plant (`clade.cull`). Other runs always test
+    /// everything.
+    pub foliage_cull: helio_vg_format::VgCullScope,
 }
 
 impl Default for VgRuntimeSettings {
@@ -77,6 +80,7 @@ impl Default for VgRuntimeSettings {
             two_phase_occlusion: true,
             tier3: false,
             meshes: true,
+            foliage_cull: helio_vg_format::VgCullScope::Full,
         }
     }
 }
@@ -145,6 +149,8 @@ struct Inner {
     tier3: Mutex<VgTier3Stats>,
     /// Whether something wants the Clade frame report counted ([`VgRuntime::set_report_requested`]).
     report_requested: std::sync::atomic::AtomicBool,
+    /// The foliage run's cull asked for a narrower scope and uses the full one.
+    foliage_cull_fell_back: std::sync::atomic::AtomicBool,
     /// Milliseconds (since the first report request in this process) until which a lease keeps the report counted.
     report_lease_until: AtomicU64,
     /// The latest Clade frame report sample and how many have been published.
@@ -187,6 +193,7 @@ impl VgRuntime {
             reported: Default::default(),
             tier3: Mutex::new(VgTier3Stats::default()),
             report_requested: std::sync::atomic::AtomicBool::new(false),
+            foliage_cull_fell_back: std::sync::atomic::AtomicBool::new(false),
             report_lease_until: AtomicU64::new(0),
             clade_report: Mutex::new((0, None)),
         }))
@@ -573,6 +580,16 @@ impl VgRuntime {
 
     /// Ask for the Clade frame report to be counted (an editor tab or the MCP is looking at it); with no one
     /// asking, the cull counts nothing for it.
+    pub fn set_foliage_cull_fell_back(&self, fell_back: bool) {
+        self.0.foliage_cull_fell_back.store(fell_back, Ordering::Relaxed);
+    }
+
+    /// Whether the foliage run's cull tests everything although [`VgRuntimeSettings::foliage_cull`]
+    /// asks for less (a bin, the queue or the overdraw valve would have changed the picture).
+    pub fn foliage_cull_fell_back(&self) -> bool {
+        self.0.foliage_cull_fell_back.load(Ordering::Relaxed)
+    }
+
     pub fn set_report_requested(&self, requested: bool) {
         self.0.report_requested.store(requested, Ordering::Relaxed);
     }

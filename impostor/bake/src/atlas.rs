@@ -41,6 +41,11 @@ pub struct BakeOptions {
     pub visibility_rays: u32,
 }
 
+/// The reach of the occlusion rays, in bounding radii, of the atlases the engine bakes by
+/// default (`impostors.bake_occlusion_range`), and of the part occlusion a composed plant's cook
+/// measures to match them.
+pub const REFERENCE_OCCLUSION_RANGE: f64 = 0.15;
+
 impl Default for BakeOptions {
     fn default() -> Self {
         Self {

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use helio_impostor_bake::{BakeOptions, Mesh};
 use helio_impostor_format::Impostor;
-use helio_mats::{MaterialRow, MaterialStandIn};
+use helio_mats::{MaterialRow, MaterialStandIn, SharedTemplateRegistry};
 use helio_pass_impostor::{BakeBatch, BakeJob, BakeSlot, Baker, ImpostorRuntime};
 use wgpu::util::DeviceExt;
 
@@ -66,6 +66,18 @@ pub fn bake_rows(
     rows: &[MaterialRow],
     options: &BakeOptions,
 ) -> Impostor {
+    bake_templated(device, queue, mesh, rows, options, None)
+}
+
+/// [`bake_rows`] with the material classes' templates of `templates`.
+pub fn bake_templated(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    mesh: &Mesh,
+    rows: &[MaterialRow],
+    options: &BakeOptions,
+    templates: Option<SharedTemplateRegistry>,
+) -> Impostor {
     let solid: Vec<bool> = rows
         .iter()
         .map(|row| row.flags & helio_mats::FLAG_ALPHA_TEST == 0)
@@ -89,7 +101,7 @@ pub fn bake_rows(
         .collect();
     let runtime = ImpostorRuntime::default();
     let _session = runtime.bake_session();
-    let mut baker = Baker::new(None);
+    let mut baker = Baker::new(templates);
     let mut pending = Vec::new();
     let mut first = 0;
     while (first as usize) < job.plan.texels() {
