@@ -348,7 +348,9 @@ mod tests {
         assert_eq!((constant("MP_KIND_NEEDLE"), constant("MP_KIND_SOLID"), constant("MP_KIND_FOLIAGE")), (NEEDLE, SOLID, FOLIAGE));
         // The bits of a kind word do not overlap.
         assert_eq!((NEEDLE | SOLID | FOLIAGE) & KIND_CLUSTER, 0);
-        assert!((NEEDLE | SOLID | FOLIAGE | KIND_CLUSTER) < 1 << KIND_LEVEL_SHIFT);
+        for kind in [NEEDLE, SOLID, FOLIAGE, KIND_CLUSTER] {
+            assert!(kind < 1 << KIND_LEVEL_SHIFT);
+        }
         let real = |name: &str| -> f32 {
             let (_, c) = module.constants.iter().find(|(_, c)| c.name.as_deref() == Some(name)).expect(name);
             match module.global_expressions[c.init] {
