@@ -43,11 +43,14 @@ struct Enc {
     attr: Vec<u8>,
     idx: Vec<u8>,
     cone: u32,
+    bounds: GpuClusterBounds,
 }
 
 impl Enc {
     fn bytes(&self) -> usize {
-        std::mem::size_of::<GpuCluster>() + self.pos.len() + self.attr.len() + self.idx.len()
+        std::mem::size_of::<GpuCluster>()
+            + std::mem::size_of::<GpuClusterBounds>()
+            + self.pos.len() + self.attr.len() + self.idx.len()
     }
 }
 
@@ -107,6 +110,14 @@ struct Lattice {
 }
 
 impl Lattice {
+    /// What a reader decodes `q` to.
+    fn decode(&self, q: [u32; 3]) -> V3 {
+        helio_vg_format::testing::dequantize(
+            q,
+            &GpuAssetQuant { origin: self.origin, step: self.step },
+        )
+    }
+
     fn quantize(&self, p: V3) -> [u32; 3] {
         let mut q = [0u32; 3];
         for i in 0..3 {
@@ -187,7 +198,12 @@ fn encode_cluster(dag: &Dag, ci: usize, attrs: &[u8], stride: usize, lat: &Latti
         attr.push(0);
     }
 
+    let decoded: Vec<V3> = q.iter().map(|&q| lat.decode(q)).collect();
+    let tris = idx[..c.tris.len() * 3].chunks_exact(3).map(|t| [t[0], t[1], t[2]]);
+    let bounds = GpuClusterBounds::of(&decoded, tris);
+
     Enc {
+        bounds,
         tris: c.tris.len() as u32,
         verts: verts.len() as u32,
         pos: bytemuck::cast_slice(&words).to_vec(),
@@ -437,7 +453,8 @@ pub fn write_vgeo(
         }
         let n = members.len();
         let clusters_off = std::mem::size_of::<PageHeader>();
-        let pos_off = clusters_off + n * std::mem::size_of::<GpuCluster>();
+        let pos_off = clusters_off
+            + n * (std::mem::size_of::<GpuCluster>() + std::mem::size_of::<GpuClusterBounds>());
         let attr_off = pos_off + members.iter().map(|&c| enc[c].pos.len()).sum::<usize>();
         let idx_off = attr_off + members.iter().map(|&c| enc[c].attr.len()).sum::<usize>();
         let end = idx_off + members.iter().map(|&c| enc[c].idx.len()).sum::<usize>();
@@ -492,8 +509,10 @@ pub fn write_vgeo(
                 },
                 flags,
             };
-            let at = clusters_off + slot * std::mem::size_of::<GpuCluster>();
+            let at = hdr.cluster_offset(slot as u32);
             page[at..at + 64].copy_from_slice(bytes_of(&rec));
+            let at = hdr.bounds_offset(slot as u32);
+            page[at..at + 28].copy_from_slice(bytes_of(&e.bounds));
             po += pos.len();
             ao += e.attr.len();
             io += e.idx.len();

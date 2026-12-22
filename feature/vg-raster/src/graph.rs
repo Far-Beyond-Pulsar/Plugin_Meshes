@@ -1,7 +1,7 @@
 //! Render-graph wrappers of the raster: [`VgRasterEarlyPass`] (phase 0),
 //! [`VgHizLatePass`] (Hi-Z of the phase-0 depth, published as `vg_hiz_late`
-//! for the late cull) and [`VgRasterLatePass`] (phase 1 delta + tile
-//! classification). The three share one [`VgRasterShared`].
+//! for the late cull) and [`VgRasterLatePass`] (phase 1 delta). The three
+//! share one [`VgRasterShared`].
 //!
 //! Graph order (see `helio-presets`):
 //!
@@ -29,11 +29,11 @@ use crate::{VgChainClip, VgMaskedInputs, VgRaster, VgRasterConfig, VgRasterInput
 /// [`VgRasterFrameData`] after phase 0, of the frame's own run
 /// ([`VgRun::DIRECT`]`.raster_early`; every run names its own).
 pub const KEY_RASTER_EARLY: &str = VgRun::DIRECT.raster_early;
-/// [`VgRasterFrameData`] after phase 1 and tile classification (final), of
+/// [`VgRasterFrameData`] after phase 1 (final), of
 /// the frame's own run ([`VgRun::DIRECT`]`.raster`).
 pub const KEY_RASTER: &str = VgRun::DIRECT.raster;
 
-/// What the dense tier and the shading read. `Copy` so it lives in the frame
+/// What the shading reads. `Copy` so it lives in the frame
 /// registry.
 #[derive(Clone, Copy)]
 pub struct VgRasterFrameData<'a> {
@@ -43,8 +43,6 @@ pub struct VgRasterFrameData<'a> {
     pub depth: &'a wgpu::TextureView,
     /// Tier 2 keys, `width * height` of `vec2<u32>{id, depth bits}`.
     pub sw_keys: &'a wgpu::Buffer,
-    /// Dense-tile mask classified this frame (valid after the late pass).
-    pub dense_mask: &'a wgpu::Buffer,
     /// Per-tile software-raster counters, `vec2<u32>{triangles, pixel hits}`
     /// (row-major, [`abi::TILE_SIZE`] pixels square); valid after the late pass.
     pub tile_counters: &'a wgpu::Buffer,
@@ -56,21 +54,9 @@ pub struct VgRasterFrameData<'a> {
 struct Shared {
     raster: VgRaster,
     targets: Option<VgTargets>,
-    /// Tier 3 is on: the dense classification is consumed.
-    tier3: bool,
-    /// A virtual geometry debug view is painted (it reads the tile counters).
-    debug_view: bool,
 }
 
-impl Shared {
-    /// The tile counters are written while something reads them.
-    fn sync_counting(&mut self) {
-        self.raster.config.count_tiles = self.tier3 || self.debug_view;
-    }
-}
-
-/// The raster and its targets, shared by the three passes (and by the
-/// integration that feeds the cull last frame's dense mask).
+/// The raster and its targets, shared by the three passes.
 #[derive(Clone)]
 pub struct VgRasterShared(Arc<Mutex<Shared>>);
 
@@ -83,8 +69,6 @@ impl VgRasterShared {
         Self(Arc::new(Mutex::new(Shared {
             raster: VgRaster::new(device, config),
             targets: None,
-            tier3: true,
-            debug_view: false,
         })))
     }
 
@@ -103,25 +87,10 @@ impl VgRasterShared {
         lock(&self.0).raster.masked_probe()
     }
 
-    /// Whether Tier 3 (the consumer of the dense classification) is on. While it is
-    /// off and no debug view is painted, the software kernels skip the tile counters.
-    pub fn set_tier3(&self, on: bool) {
-        let mut shared = lock(&self.0);
-        shared.tier3 = on;
-        shared.sync_counting();
-    }
-
-    /// A virtual geometry debug view is active (its density views read the counters).
+    /// A virtual geometry debug view is active: its per-tile views read the
+    /// software kernels' tile counters, which are written only then.
     pub fn set_debug_view(&self, on: bool) {
-        let mut shared = lock(&self.0);
-        shared.debug_view = on;
-        shared.sync_counting();
-    }
-
-    /// The dense-tile classifier's sensitivity (`VirtualGeometrySettings`): both
-    /// thresholds are divided by it.
-    pub fn set_dense_sensitivity(&self, sensitivity: f32) {
-        lock(&self.0).raster.config.dense_sensitivity = sensitivity;
+        lock(&self.0).raster.config.count_tiles = on;
     }
 
     /// (Re)create the targets for `width x height`.
@@ -137,15 +106,6 @@ impl VgRasterShared {
         }
         let targets = VgTargets::new(device, w, h, &shared.raster);
         shared.targets = Some(targets);
-    }
-
-    /// The mask classified in the previous frame (this frame's cull routing
-    /// input) and the tile grid, once targets exist.
-    pub fn dense_mask_last_frame(&self) -> Option<(wgpu::Buffer, [u32; 2])> {
-        lock(&self.0)
-            .targets
-            .as_ref()
-            .map(|t| (t.dense_mask_last_frame().clone(), [t.tiles_x, t.tiles_y]))
     }
 
     pub fn uses_tile_fallback(&self) -> bool {
@@ -189,7 +149,6 @@ struct Published {
     vis: wgpu::TextureView,
     depth: wgpu::TextureView,
     sw_keys: wgpu::Buffer,
-    dense_mask: wgpu::Buffer,
     tile_counters: wgpu::Buffer,
     width: u32,
     height: u32,
@@ -202,7 +161,6 @@ impl Published {
             vis: t.vis_view.clone(),
             depth: t.depth_view.clone(),
             sw_keys: t.sw_keys.clone(),
-            dense_mask: t.dense_mask_last_frame().clone(),
             tile_counters: t.tile_counters.clone(),
             width: t.width,
             height: t.height,
@@ -219,7 +177,6 @@ impl Published {
                 vis: std::mem::transmute(&self.vis),
                 depth: std::mem::transmute(&self.depth),
                 sw_keys: std::mem::transmute(&self.sw_keys),
-                dense_mask: std::mem::transmute(&self.dense_mask),
                 tile_counters: std::mem::transmute(&self.tile_counters),
                 width: self.width,
                 height: self.height,
@@ -332,15 +289,6 @@ fn record_phase(
     if phase == 1 && crate::probe::enabled(run.names.raster_early) {
         crate::probe::record(ctx.device, &mut rec, run.names.raster_early, cull.state, cull.visible_clusters, inputs.instances, inputs.composed_objects.zip(inputs.composed_parts), inputs.stream.asset_quant, cull.bin_capacity);
     }
-    if phase == 1 {
-        raster.encode_classify(
-            ctx.device,
-            ctx.queue,
-            &mut rec,
-            targets,
-            Some(cull.tile_estimate),
-        );
-    }
     Some(Published::of(targets))
 }
 
@@ -436,7 +384,7 @@ impl RenderPass for VgRasterEarlyPass {
     }
 }
 
-/// Phase 1: draw the late cull's delta, then classify dense tiles.
+/// Phase 1: draw the late cull's delta.
 pub struct VgRasterLatePass {
     shared: VgRasterShared,
     published: Option<Published>,
@@ -520,27 +468,6 @@ fn mip0(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (any(gid.xy >= p.dst)) { return; }
     let d = textureLoad(src_depth, vec2<i32>(gid.xy), 0);
     textureStore(dst, vec2<i32>(gid.xy), vec4<f32>(d, 0.0, 0.0, 1.0));
-}
-"#;
-
-// Farthest depth of the 2x2 footprint. The engine's depth is reversed
-// (`helio_core::depth`), so the farthest value is the smallest.
-const HIZ_MIPN_WGSL: &str = r#"
-struct P { dst: vec2<u32>, src: vec2<u32> }
-@group(0) @binding(0) var<uniform> p: P;
-@group(0) @binding(1) var src_tex: texture_2d<f32>;
-@group(0) @binding(2) var dst: texture_storage_2d<r32float, write>;
-
-@compute @workgroup_size(8, 8)
-fn mipn(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if (any(gid.xy >= p.dst)) { return; }
-    let last = p.src - vec2<u32>(1u, 1u);
-    let s = gid.xy * 2u;
-    let a = textureLoad(src_tex, vec2<i32>(min(s, last)), 0).r;
-    let b = textureLoad(src_tex, vec2<i32>(min(s + vec2<u32>(1u, 0u), last)), 0).r;
-    let c = textureLoad(src_tex, vec2<i32>(min(s + vec2<u32>(0u, 1u), last)), 0).r;
-    let d = textureLoad(src_tex, vec2<i32>(min(s + vec2<u32>(1u, 1u), last)), 0).r;
-    textureStore(dst, vec2<i32>(gid.xy), vec4<f32>(min(min(a, b), min(c, d)), 0.0, 0.0, 1.0));
 }
 "#;
 
@@ -643,10 +570,7 @@ impl VgHizPass {
             ],
         );
         let pipeline = |label: &str, source: &str, entry: &str, bgl: &wgpu::BindGroupLayout| {
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(label),
-                source: wgpu::ShaderSource::Wgsl(source.into()),
-            });
+            let module = helio_core::shader::module(device, label, source);
             let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(label),
                 bind_group_layouts: &[Some(bgl)],
@@ -666,7 +590,7 @@ impl VgHizPass {
             source,
             gate: None,
             mip0: pipeline("VG Hiz mip0", HIZ_MIP0_WGSL, "mip0", &mip0_bgl),
-            mipn: pipeline("VG Hiz mipN", HIZ_MIPN_WGSL, "mipn", &mipn_bgl),
+            mipn: pipeline("VG Hiz mipN", helio_pass_hiz::HIZ_REDUCE, "main_farthest", &mipn_bgl),
             mip0_bgl,
             mipn_bgl,
             levels: Vec::new(),
@@ -706,17 +630,15 @@ impl VgHizPass {
                 (
                     &self.mipn_bgl,
                     wgpu::BindingResource::TextureView(&self.mip_views[mip - 1]),
-                    [size.0, size.1, 0, 0],
+                    // The level below, then this one.
+                    [
+                        (width.max(1) >> (mip - 1)).max(1),
+                        (height.max(1) >> (mip - 1)).max(1),
+                        size.0,
+                        size.1,
+                    ],
                 )
             };
-            // Source size of mip N is the extent of mip N-1.
-            let mut params = params;
-            if mip > 0 {
-                let prev = ((width.max(1)) >> (mip - 1)).max(1);
-                let prev_h = ((height.max(1)) >> (mip - 1)).max(1);
-                params[2] = prev;
-                params[3] = prev_h;
-            }
             let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("VG Hiz params"),
                 contents: bytemuck::cast_slice(&params),

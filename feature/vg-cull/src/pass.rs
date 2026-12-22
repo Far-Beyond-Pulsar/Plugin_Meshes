@@ -20,23 +20,6 @@ pub struct VgCullFrameData<'a> {
     /// 0 after the early pass, 1 after the late pass: the args/ranges block
     /// to draw (the late block is the delta).
     pub phase: u32,
-    /// The per-tile triangle estimate of this frame's clusters (complete after
-    /// the late phase): what the dense-tile classifier reads.
-    pub tile_estimate: VgTileEstimate<'a>,
-}
-
-/// The cull's per-tile estimate of the triangles its emitted clusters put in each
-/// 16x16 screen tile, hardware-class clusters included (a cheap projection of
-/// their bounding spheres; the software raster's counters are exact but only see
-/// the software class). `buffer[base_words + tile * TILE_WORDS + tile_word::TRIANGLES]`
-/// is the tile's estimated triangles times [`crate::TILE_FIXED`]
-/// ([`crate::TileValve`] decodes every word of a tile); tiles are row-major over
-/// `tiles` = `[tiles_x, tiles_y]`.
-#[derive(Clone, Copy)]
-pub struct VgTileEstimate<'a> {
-    pub buffer: &'a wgpu::Buffer,
-    pub base_words: u32,
-    pub tiles: [u32; 2],
 }
 
 fn frame_data<'a>(buffers: &'a VgCullBuffers, phase: u32) -> VgCullFrameData<'a> {
@@ -45,11 +28,6 @@ fn frame_data<'a>(buffers: &'a VgCullBuffers, phase: u32) -> VgCullFrameData<'a>
         state: &buffers.state,
         bin_capacity: buffers.bin_capacity,
         phase,
-        tile_estimate: VgTileEstimate {
-            buffer: &buffers.state,
-            base_words: buffers.tile_base(),
-            tiles: buffers.tiles,
-        },
     }
 }
 

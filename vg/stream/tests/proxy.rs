@@ -1,11 +1,11 @@
-//! CPU proxy-LOD pipeline: consistent cuts from a real `.vgeo`, decoded
+//! CPU proxies: consistent cuts from a real `.vgeo`, decoded
 //! positions identical to the reader's, background cache and budget.
 
 #[path = "../../build/tests/common/mod.rs"]
 mod common;
 
 use helio_vg_build::{build_vgeo, BuildOptions, VgeoReader};
-use helio_vg_format::{ATTR_STRIDE, PAGE_BYTES, VIS_TRI_BITS, VIS_TRI_MASK};
+use helio_vg_format::{ATTR_STRIDE};
 use helio_vg_stream::*;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -18,9 +18,9 @@ fn asset(subdiv: u32) -> (Vec<u8>, usize) {
 }
 
 /// Counts of how many triangles use each undirected edge, by lattice vertex id.
-fn edge_uses(lod: &ProxyLodCpu) -> HashMap<(u32, u32), u32> {
+fn edge_uses(proxy: &ProxyBuild) -> HashMap<(u32, u32), u32> {
     let mut m = HashMap::new();
-    for t in lod.indices.chunks_exact(3) {
+    for t in proxy.indices.chunks_exact(3) {
         for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
             *m.entry((a.min(b), a.max(b))).or_insert(0) += 1;
         }
@@ -28,100 +28,65 @@ fn edge_uses(lod: &ProxyLodCpu) -> HashMap<(u32, u32), u32> {
     m
 }
 
+/// Every error bound, from below the finest cluster's error to above the root's,
+/// gives a consistent cut: the original geometry at the finest, fewer triangles
+/// and more error with each coarser bound, and at none a crack.
 #[test]
-fn proxy_levels_are_consistent_cuts() {
+fn proxies_are_consistent_cuts() {
     let (bytes, source_tris) = asset(5); // 20480 triangles
     let source = VgeoBytes::new(bytes).unwrap();
-    let proxy = build_proxy(&source, &ProxyOptions::default(), None).expect("proxy");
-    assert!(proxy.lods.len() >= 3, "only {} levels", proxy.lods.len());
-    // Finest level is the original geometry, coarser ones strictly fewer
-    // triangles and strictly larger error.
-    assert_eq!(proxy.lods[0].triangle_count(), source_tris);
-    assert_eq!(proxy.source_triangles as usize, source_tris);
-    for w in proxy.lods.windows(2) {
-        assert!(w[1].triangle_count() < w[0].triangle_count());
-        assert!(w[1].error > w[0].error);
-    }
-    for (l, lod) in proxy.lods.iter().enumerate() {
+    let mut previous: Option<(usize, f32)> = None;
+    for relative in [0.0, 0.002, 0.01, 0.05, 1.0] {
+        let proxy = build_proxy(&source, &untextured_trace_at(relative), None).expect("proxy");
+        assert_eq!(proxy.source_triangles as usize, source_tris);
         // A consistent cut of a closed manifold is itself closed: no edge has
-        // more than two triangles and (almost) none has one. Cracks between
-        // clusters of different depth would show up as open edges.
-        let uses = edge_uses(lod);
-        assert!(
-            uses.values().all(|&n| n <= 2),
-            "level {l}: non-manifold proxy edge"
-        );
-        let open = uses.values().filter(|&&n| n == 1).count();
-        assert_eq!(
-            open,
-            0,
-            "level {l}: {open} open edges (cracks) of {}",
-            uses.len()
-        );
-        assert_eq!(lod.prim_map.len(), lod.triangle_count());
-        assert_eq!(lod.clusters.len(), lod.cluster_pages.len());
-        for &m in &lod.prim_map {
-            assert!(((m >> VIS_TRI_BITS) as usize) < lod.clusters.len());
-        }
-        assert!(lod
-            .indices
-            .iter()
-            .all(|&i| (i as usize) < lod.positions.len()));
+        // more than two triangles and none has one. Cracks between clusters of
+        // different depth would show up as open edges.
+        let uses = edge_uses(&proxy);
+        assert!(uses.values().all(|&n| n == 2), "bound {relative}: an open or non-manifold edge");
+        assert!(proxy.indices.iter().all(|&i| (i as usize) < proxy.positions.len()));
         // Memory: welding keeps vertices near V = T/2 for a closed mesh.
-        assert!(
-            lod.positions.len() * 10 < lod.triangle_count() * 8,
-            "level {l} is not welded"
-        );
+        assert!(proxy.positions.len() * 10 < proxy.triangle_count() * 8, "bound {relative} is not welded");
+        match previous {
+            None => assert_eq!(proxy.triangle_count(), source_tris, "the finest cut is the original geometry"),
+            Some((triangles, error)) => {
+                assert!(proxy.triangle_count() <= triangles && proxy.error > error, "bound {relative}");
+            }
+        }
+        previous = Some((proxy.triangle_count(), proxy.error));
     }
-    // The bounding sphere encloses the unit icosphere.
-    assert!(
-        proxy.bounds[3] >= 0.99 && proxy.bounds[3] < 1.5,
-        "{:?}",
-        proxy.bounds
-    );
+    assert!(previous.unwrap().0 < source_tris / 10, "the root's cut is coarse");
 }
 
+/// The proxy's triangles are the reader's decode of the clusters its error
+/// selects, bit for bit (what the raster draws of the same clusters).
 #[test]
-fn proxy_positions_and_triangles_match_the_reader() {
+fn proxy_triangles_match_the_reader() {
     let (bytes, _) = asset(4);
     let reader = VgeoReader::parse(&bytes).unwrap();
     let source = VgeoBytes::new(bytes.clone()).unwrap();
-    let proxy = build_proxy(&source, &ProxyOptions::default(), None).unwrap();
-    for lod in &proxy.lods {
-        // Every proxy triangle equals the reader's decode of its source
-        // cluster triangle, bit for bit (what the material shade will decode).
-        let mut checked = 0;
-        for (p, &m) in lod.prim_map.iter().enumerate().step_by(7) {
-            let ord = (m >> VIS_TRI_BITS) as usize;
-            let tri = (m & VIS_TRI_MASK) as usize;
-            let page = reader.page(lod.cluster_pages[ord]).unwrap();
-            let d = page.decode_cluster(lod.clusters[ord]).unwrap();
-            for k in 0..3 {
-                let want = d.positions[d.tris[tri][k] as usize];
-                let got = lod.positions[lod.indices[p * 3 + k] as usize];
-                assert_eq!(want, got, "proxy triangle {p} vertex {k}");
+    let key = |t: [[f32; 3]; 3]| t.map(|p| p.map(f32::to_bits));
+    for relative in [0.0, 0.01, 0.05] {
+        let proxy = build_proxy(&source, &untextured_trace_at(relative), None).unwrap();
+        let mut got: Vec<_> = proxy
+            .indices
+            .chunks_exact(3)
+            .map(|t| key([t[0], t[1], t[2]].map(|i| proxy.positions[i as usize])))
+            .collect();
+        let mut want = Vec::new();
+        for page in 0..reader.header.asset.page_count {
+            let page = reader.page(page).unwrap();
+            for (local, c) in page.clusters().unwrap().iter().enumerate() {
+                if c.self_error <= proxy.error && proxy.error < c.parent_error {
+                    let d = page.decode_cluster(local as u32).unwrap();
+                    want.extend(d.tris.iter().map(|t| key(t.map(|i| d.positions[i as usize]))));
+                }
             }
-            checked += 1;
         }
-        assert!(checked > 0);
+        got.sort_unstable();
+        want.sort_unstable();
+        assert!(!got.is_empty() && got == want, "bound {relative}");
     }
-}
-
-#[test]
-fn proxy_triangle_cap_skips_the_fine_levels() {
-    let (bytes, _) = asset(5);
-    let source = VgeoBytes::new(bytes).unwrap();
-    let opts = ProxyOptions {
-        max_triangles_per_lod: 3000,
-        ..ProxyOptions::default()
-    };
-    let proxy = build_proxy(&source, &opts, None).unwrap();
-    assert!(proxy.skipped_levels > 0);
-    assert!(proxy.lods.iter().all(|l| l.triangle_count() <= 3000));
-    assert!(
-        proxy.lods[0].error > 0.0,
-        "the leaf level should have been skipped"
-    );
 }
 
 /// The trace proxy without UVs: the test assets' attributes are their
@@ -192,14 +157,13 @@ fn trace_proxy_vertices_keep_their_uvs() {
         ProxyOptions::trace(0.08),
     ] {
         let proxy = build_proxy(&source, &opts, None).unwrap();
-        let lod = &proxy.lods[0];
-        assert_eq!(lod.uvs.len(), lod.positions.len());
+        assert_eq!(proxy.uvs.len(), proxy.positions.len());
         let mut seam = 0;
         // Placed vertices interpolate their uv at the optimum, so it may slide
         // along the surface by up to the cut's error (one uv unit is one unit of
         // length here); half-float rounding is the floor.
-        let tol = lod.error.max(2e-3);
-        for (p, uv) in lod.positions.iter().zip(&lod.uvs) {
+        let tol = proxy.error.max(2e-3);
+        for (p, uv) in proxy.positions.iter().zip(&proxy.uvs) {
             let u = if (uv[0] - p[0]).abs() < tol {
                 p[0]
             } else {
@@ -213,9 +177,9 @@ fn trace_proxy_vertices_keep_their_uvs() {
         }
         eprintln!(
             "trace proxy at error {}: {} triangles, {} vertices, {seam} on the seam",
-            lod.error,
-            lod.triangle_count(),
-            lod.positions.len()
+            proxy.error,
+            proxy.triangle_count(),
+            proxy.positions.len()
         );
     }
 }
@@ -228,31 +192,29 @@ fn trace_proxy_is_one_coarse_closed_cut_within_its_error() {
     let (bytes, source_tris) = asset(5);
     let source = VgeoBytes::new(bytes).unwrap();
     let proxy = build_proxy(&source, &untextured_trace(), None).unwrap();
-    assert_eq!(proxy.lods.len(), 1);
-    let lod = &proxy.lods[0];
     // 1 % of the bounding radius the build measured (the root cut's).
     let bound = ProxyOptions::DEFAULT_RELATIVE_ERROR * proxy.radius;
     assert!(
-        lod.error > 0.0 && lod.error <= bound,
+        proxy.error > 0.0 && proxy.error <= bound,
         "error {} over {bound}",
-        lod.error
+        proxy.error
     );
     assert!(
-        lod.triangle_count() * 4 < source_tris,
+        proxy.triangle_count() * 4 < source_tris,
         "{} of {source_tris} triangles",
-        lod.triangle_count()
+        proxy.triangle_count()
     );
-    let open = edge_uses(lod).values().filter(|&&n| n != 2).count();
+    let open = edge_uses(&proxy).values().filter(|&&n| n != 2).count();
     assert_eq!(open, 0, "{open} open or non-manifold edges");
-    let off = lod
+    let off = proxy
         .positions
         .iter()
         .map(|p| ((p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt() - 1.0).abs())
         .fold(0.0, f32::max);
     assert!(
-        off <= 2.0 * lod.error + 1e-3,
+        off <= 2.0 * proxy.error + 1e-3,
         "a vertex {off} off the sphere (error {})",
-        lod.error
+        proxy.error
     );
 }
 
@@ -266,29 +228,26 @@ fn a_single_cut_is_made_at_its_error_bound_whatever_it_costs() {
     let mut previous: Option<(f32, usize)> = None;
     for relative in [0.0005, 0.002, 0.01, 0.04] {
         let proxy = build_proxy(&source, &untextured_trace_at(relative), None).unwrap();
-        assert_eq!(proxy.lods.len(), 1);
-        assert_eq!(proxy.skipped_levels, 0, "a single cut skips nothing");
-        let lod = &proxy.lods[0];
         let bound = relative * proxy.radius;
         assert!(
-            lod.error <= bound,
+            proxy.error <= bound,
             "relative {relative}: error {} over its bound {bound}",
-            lod.error
+            proxy.error
         );
         if let Some((error, tris)) = previous {
-            assert!(lod.error > error);
+            assert!(proxy.error > error);
             assert!(
-                lod.triangle_count() <= tris,
+                proxy.triangle_count() <= tris,
                 "relative {relative}: {} triangles, more than the finer bound's {tris}",
-                lod.triangle_count()
+                proxy.triangle_count()
             );
         }
         eprintln!(
             "relative error {relative}: {} of {source_tris} triangles at error {}",
-            lod.triangle_count(),
-            lod.error
+            proxy.triangle_count(),
+            proxy.error
         );
-        previous = Some((lod.error, lod.triangle_count()));
+        previous = Some((proxy.error, proxy.triangle_count()));
     }
 }
 
@@ -319,13 +278,13 @@ fn a_fallback_cut_carries_its_vertices_attribute_records() {
         tri_material: &[],
     };
     let source = VgeoBytes::new(build_vgeo(&input, &BuildOptions::default()).unwrap()).unwrap();
-    let proxy = build_proxy(&source, &ProxyOptions::fallback(0.01), None).unwrap();
-    let lod = &proxy.lods[0];
-    assert!(lod.triangle_count() * 2 < mesh.tri_count());
-    assert_eq!(lod.records.len(), lod.positions.len());
-    assert_eq!(lod.uvs.len(), lod.positions.len());
+    // Coarse enough to be made of simplified clusters.
+    let proxy = build_proxy(&source, &ProxyOptions::fallback(0.04), None).unwrap();
+    assert!(proxy.triangle_count() * 2 < mesh.tri_count());
+    assert_eq!(proxy.records.len(), proxy.positions.len());
+    assert_eq!(proxy.uvs.len(), proxy.positions.len());
     let mut worst = 1.0f32;
-    for ((p, record), uv) in lod.positions.iter().zip(&lod.records).zip(&lod.uvs) {
+    for ((p, record), uv) in proxy.positions.iter().zip(&proxy.records).zip(&proxy.uvs) {
         let attr = helio_vg_format::VertexAttr::decode(record).expect("a whole record");
         let l = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
         let radial = attr.normal[0] * p[0] / l + attr.normal[1] * p[1] / l + attr.normal[2] * p[2] / l;
@@ -333,23 +292,6 @@ fn a_fallback_cut_carries_its_vertices_attribute_records() {
         assert_eq!(attr.uv0, *uv);
     }
     assert!(worst > 0.95, "a fallback normal {worst} off the radial direction");
-}
-
-#[test]
-fn proxy_pages_are_listed_and_bounded() {
-    let (bytes, _) = asset(5);
-    let source = VgeoBytes::new(bytes.clone()).unwrap();
-    let pages = (bytes.len() as u32).div_ceil(PAGE_BYTES);
-    let proxy = build_proxy(&source, &ProxyOptions::default(), None).unwrap();
-    for lod in &proxy.lods {
-        assert!(!lod.pages.is_empty());
-        assert!(lod.pages.windows(2).all(|w| w[0] < w[1]));
-        assert!(*lod.pages.last().unwrap() < pages);
-        assert!(lod
-            .cluster_pages
-            .iter()
-            .all(|p| lod.pages.binary_search(p).is_ok()));
-    }
 }
 
 fn wait_ready(cache: &mut ProxyCache, want: usize) -> Vec<(u64, Arc<ProxyBuild>)> {
@@ -373,7 +315,7 @@ fn wait_ready(cache: &mut ProxyCache, want: usize) -> Vec<(u64, Arc<ProxyBuild>)
 fn cache_builds_in_the_background_and_evicts_to_budget() {
     let a: Arc<dyn VgeoSource> = Arc::new(VgeoBytes::new(asset(4).0).unwrap());
     let b: Arc<dyn VgeoSource> = Arc::new(VgeoBytes::new(asset(5).0).unwrap());
-    let mut cache = ProxyCache::new(usize::MAX, ProxyOptions::default());
+    let mut cache = ProxyCache::new(usize::MAX, untextured_trace());
     cache.request(1, a.clone(), 1);
     cache.request(2, b.clone(), 1);
     cache.request(1, a.clone(), 1); // duplicate request is a no-op
@@ -403,7 +345,7 @@ fn cache_builds_in_the_background_and_evicts_to_budget() {
     assert_eq!(cache.poll(400), vec![2]);
 
     // A build bigger than the whole budget is rejected, not cached.
-    let mut tiny = ProxyCache::new(64, ProxyOptions::default());
+    let mut tiny = ProxyCache::new(64, untextured_trace());
     tiny.request(9, a, 1);
     let start = Instant::now();
     while matches!(tiny.state(9), Some(ProxyState::Building)) {

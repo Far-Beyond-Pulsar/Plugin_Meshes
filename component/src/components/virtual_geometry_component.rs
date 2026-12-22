@@ -33,16 +33,16 @@ use serde::{Deserialize, Serialize};
 /// Which raster tier an instance is locked to.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Reflectable)]
 pub enum VgTierLock {
-    /// Each cluster picks its tier from its projected triangle size.
+    /// Each cluster picks its tier from its projected triangle size. A level
+    /// saved with the removed dense-overlap tier loads as this.
     #[default]
+    #[serde(alias = "Dense")]
     Auto,
     /// Every cluster of the instance is rasterised by the hardware tier.
     HwRaster,
     /// Every cluster of the instance is rasterised by the software
     /// micro-polygon tier.
     SwRaster,
-    /// Every cluster of the instance goes through the dense-overlap tier.
-    Dense,
 }
 
 impl From<VgTierLock> for TierLock {
@@ -51,7 +51,6 @@ impl From<VgTierLock> for TierLock {
             VgTierLock::Auto => Self::Auto,
             VgTierLock::HwRaster => Self::HwRaster,
             VgTierLock::SwRaster => Self::SwRaster,
-            VgTierLock::Dense => Self::Dense,
         }
     }
 }
@@ -254,7 +253,6 @@ mod tests {
             VgTierLock::Auto,
             VgTierLock::HwRaster,
             VgTierLock::SwRaster,
-            VgTierLock::Dense,
         ] {
             let row = vg_override_flags(tier, false, true);
             assert_eq!(
@@ -304,7 +302,7 @@ mod tests {
         let partial: VirtualGeometryComponent =
             serde_json::from_str(r#"{"enabled": false, "tier_lock": "Dense"}"#).expect("partial");
         assert!(partial.shadow_caster);
-        assert_eq!(partial.tier_lock, VgTierLock::Dense);
+        assert_eq!(partial.tier_lock, VgTierLock::Auto, "the removed dense tier");
 
         // The GPU row is derived, never persisted.
         let json = serde_json::to_value(VirtualGeometryComponent::default()).unwrap();

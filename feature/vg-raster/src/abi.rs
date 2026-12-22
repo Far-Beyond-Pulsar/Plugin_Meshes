@@ -1,5 +1,5 @@
 //! CPU mirrors of the structs the raster shaders read, and constants of the
-//! contract with the cull pass (T5), the dense pass (T8) and the shade pass (T9).
+//! contract with the cull pass and the shade pass.
 
 use bytemuck::{Pod, Zeroable};
 
@@ -74,7 +74,7 @@ pub struct VgRasterParams {
     pub view_index: u32,
     /// Word offset of `{first, count}` of the software bin inside the `sw_meta`
     /// buffer: 0 for a standalone [`SwMeta`], or the cull's
-    /// `state::RANGES + phase * 12 + BIN_SW * 2` when binding its `state`.
+    /// `state::RANGES + phase * CULL_RANGES_PER_PHASE + BIN_SW * 2` when binding its `state`.
     pub sw_meta_word: u32,
     /// `ImpostorSwitch::pixels` (the switch the dissolve band is measured from).
     pub switch_pixels: f32,
@@ -88,32 +88,9 @@ pub struct VgRasterParams {
 
 impl VgRasterParams {
     pub const FLAG_CULL_BACK: u32 = 1;
-    /// The software kernels count per-tile triangles and pixel hits, the dense-tile
-    /// classifier's input. Off while nothing reads the classification.
+    /// The software kernels count per-tile triangles and pixel hits. Off while no
+    /// debug view or tool reads them.
     pub const FLAG_COUNT_TILES: u32 = 2;
-}
-
-/// Uniform block of `tile_classify`. 32 bytes.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
-pub struct ClassifyParams {
-    pub tile_count: u32,
-    pub tri_thresh: u32,
-    pub hit_thresh: u32,
-    pub hysteresis: f32,
-    /// Upper bound on dense tiles per frame.
-    pub max_dense: u32,
-    /// Frames a tile stays dense after its counters last qualified.
-    pub latch: u32,
-    /// Word offset of the cull's tile block in the estimate buffer
-    /// ([`ClassifyParams::NO_ESTIMATE`] = none).
-    pub est_base: u32,
-    /// Scales both thresholds (`threshold / sensitivity`).
-    pub sensitivity: f32,
-}
-
-impl ClassifyParams {
-    pub const NO_ESTIMATE: u32 = u32::MAX;
 }
 
 /// Slots of the `stats` buffer (`u32` counters, cleared every frame).
@@ -138,10 +115,9 @@ pub const TILE_SIZE: u32 = 16;
 /// `vg_raster_common.wgsl`). A larger triangle is counted in [`stat::OVERSIZE_TRIS`] and not
 /// drawn by the software tiers.
 ///
-/// The cull sends a cluster to the software tiers only while its estimated edge is at most
-/// `sw_edge_px * (1 + EDGE_HYST)`, which bounds its whole sphere on screen
-/// ([`sw_cluster_extent_px`]); the cap is far above that at any software edge the settings
-/// allow, so an ordinary frame cuts nothing.
+/// The cull sends a cluster to the software tiers only while none of its triangle edges can be
+/// longer on screen than [`helio_pass_vg_cull::SW_MAX_EDGE_PX`], which is below this by more than
+/// a sheared instance can add, so an ordinary frame cuts nothing.
 pub const SW_MAX_EXTENT_PX: u32 = 256;
 
 /// Tiles one axis of such a box touches (`VG_SW_MAX_TILE_SPAN`): the bound of the kernels' tile
@@ -152,14 +128,6 @@ pub const SW_MAX_TILE_SPAN: u32 = SW_MAX_EXTENT_PX / TILE_SIZE + 1;
 /// `VgRasterConfig::tile_bin_cap` says (`VG_TILE_BIN_CAP_MAX` in `vg_tile_raster.wgsl`); the
 /// raster clamps the configured cap to it.
 pub const TILE_BIN_CAP_MAX: u32 = 4096;
-
-/// The largest diameter on screen, in pixels, of a cluster the cull's edge rule sends to the
-/// software tiers at `sw_edge_px`: `edge = EDGE_FACTOR * r_px / sqrt(tris)` at most
-/// `sw_edge_px * (1 + EDGE_HYST)` with at most 128 triangles. No triangle of the cluster is wider.
-pub fn sw_cluster_extent_px(sw_edge_px: f32) -> f32 {
-    let tris = helio_vg_format::CLUSTER_MAX_TRIS as f32;
-    2.0 * sw_edge_px * (1.0 + helio_pass_vg_cull::EDGE_HYST) * tris.sqrt() / helio_pass_vg_cull::EDGE_FACTOR
-}
 
 #[cfg(test)]
 mod tests {
@@ -174,14 +142,13 @@ mod tests {
         assert_eq!(std::mem::size_of::<VgRasterParams>(), 48);
     }
 
-    /// The pixel-loop cap is far above anything the cull's edge rule sends to the software tiers
-    /// (8x at the default edge), so it cuts nothing in an ordinary frame, and the tile span is the
-    /// tiles such a box can touch.
+    /// The pixel-loop cap is above the longest edge the cull routes to the software tiers, however
+    /// the instance is sheared (`sqrt(3)`: the most a transform stretches over its longest axis),
+    /// and the tile span is the tiles such a box can touch.
     #[test]
     fn the_software_cap_is_above_what_the_cull_routes() {
-        let default_edge = helio_pass_vg_cull::VgCullConfig::default().sw_edge_px;
-        let widest = sw_cluster_extent_px(default_edge);
-        assert!(widest > 0.0 && widest * 8.0 <= SW_MAX_EXTENT_PX as f32, "{widest} px at edge {default_edge}");
+        let longest = helio_pass_vg_cull::SW_MAX_EDGE_PX * 3.0f32.sqrt();
+        assert!(longest + 1.0 <= SW_MAX_EXTENT_PX as f32, "{longest} px");
         // A box of the cap's width starting on a tile's last pixel.
         let span = (TILE_SIZE - 1 + SW_MAX_EXTENT_PX - 1) / TILE_SIZE + 1;
         assert_eq!(span, SW_MAX_TILE_SPAN);

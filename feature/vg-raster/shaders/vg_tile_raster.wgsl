@@ -1,12 +1,9 @@
 // Tiled shared-memory raster kernel: one workgroup per 16x16 tile, one thread
-// per pixel. REUSABLE: this is both the no-int64 fallback of Tier 2 and the
-// kernel Tier 3 (`helio-pass-vg-dense`, T8) builds on.
+// per pixel: the software raster of a device without 64-bit atomics.
 //
 // Contract
 //   input   per-tile lists of vis ids: `tile_bin_counts[tile]` entries in
-//           `tile_bin_entries[tile * cap ..]`. Anything that fills the lists
-//           can drive it (Tier 2 fallback: `vg_sw_bin.wgsl`; Tier 3: the dense
-//           tile's cluster list expanded to triangles).
+//           `tile_bin_entries[tile * cap ..]`, filled by `vg_sw_bin.wgsl`.
 //   work    the list is consumed in batches of 64 triangles. Threads 0..63
 //           cooperatively decode + project + set up one triangle each into
 //           shared memory (`sh_setup`, ~3.5 KiB); then every pixel thread

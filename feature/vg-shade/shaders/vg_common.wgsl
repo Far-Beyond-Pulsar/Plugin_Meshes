@@ -26,16 +26,11 @@ const VGS_OBJ_FLAGS: u32 = 58u;
 // `helio_mesh_api::INSTANCE_FLAG_TINT_SEED` in the row's flags: `vertex_offset` is a plant's tint seed.
 const VGS_ROW_TINT_SEED: u32 = 131072u;
 const VGS_INVALID: u32 = 0xffffffffu;
-// Ids of the ray-traced backend start here (`helio_pass_vg_dense::DENSE_RT_VISIBLE_BASE`);
-// they index `rt_visible`, not the cull's visible list.
-const VGS_RT_VISIBLE_BASE: u32 = 16777216u;
 // What produced a pixel's surface, recorded by `vis_resolve` from the candidate
 // that actually won the pixel (`helio_vg_format::debug_view::pixel_source`).
 const VGS_SRC_NONE: u32 = 0u;  // not virtual geometry (classic raster, voxel, sky)
-const VGS_SRC_HW: u32 = 1u;    // Tier 1 hardware raster
-const VGS_SRC_SW: u32 = 2u;    // Tier 2 compute micro-raster
-const VGS_SRC_DENSE: u32 = 3u; // Tier 3 depth peel
-const VGS_SRC_RT: u32 = 4u;    // Tier 3 ray query
+const VGS_SRC_HW: u32 = 1u;    // hardware raster
+const VGS_SRC_SW: u32 = 2u;    // software raster
 
 // The shade's points are the screen's pixels in this order: tiles of
 // `VGS_POINT_TILE` pixels a side, row by row, each tile's own pixels row by row
@@ -170,19 +165,11 @@ fn vgs_pixel_ndc(pixel: vec2<f32>, size: vec2<f32>) -> vec2<f32> {
     return vec2<f32>(pixel.x / size.x * 2.0 - 1.0, 1.0 - pixel.y / size.y * 2.0);
 }
 
-// The payload's barycentrics word of a pixel the raster drew: its reader has the
-// triangle placed and solves them (`vgs_payload_bary`). No hit packs to it (both
-// weights 1). `cpu_ref::BARY_NONE` is the twin.
-const VGS_BARY_NONE: u32 = 0xffffffffu;
-
-/// The barycentrics a pixel is shaded at: the hit's, from payload word `word`,
-/// or, for a pixel the raster drew, `exact` (`vgs_bary` at the pixel's centre)
-/// to the same precision.
-fn vgs_payload_bary(word: u32, exact: vec3<f32>) -> vec3<f32> {
-    var bits = word;
-    if word == VGS_BARY_NONE {
-        bits = pack2x16unorm(clamp(exact.yz, vec2<f32>(0.0), vec2<f32>(1.0)));
-    }
-    let uv = unpack2x16unorm(bits);
+/// The barycentrics a pixel is shaded at: `exact` (`vgs_bary` at its centre) kept
+/// inside the triangle. The raster snaps vertices to a sub-pixel grid, so a
+/// centre it covers can lie just outside the exact edge, where a sliver's
+/// weights grow without bound.
+fn vgs_covered_bary(exact: vec3<f32>) -> vec3<f32> {
+    let uv = clamp(exact.yz, vec2<f32>(0.0), vec2<f32>(1.0));
     return vec3<f32>(1.0 - uv.x - uv.y, uv.x, uv.y);
 }

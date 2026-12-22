@@ -59,7 +59,8 @@ pub use reader::{PageView, ParseError, VgeoReader};
 /// Revision 13 simplifies with attribute-aware quadrics and optimal vertex
 /// placement under an error limit, partitions with meshoptimizer and stores a
 /// rigorous two-sided deviation from the original surface.
-pub const COOK_REVISION: u32 = 15;
+/// Revision 16 stores each cluster's own box and longest edge (`GpuClusterBounds`).
+pub const COOK_REVISION: u32 = 16;
 
 pub fn is_current_cook(header: &helio_vg_format::VgeoHeader) -> bool {
     header.asset.flags >> 16 == COOK_REVISION

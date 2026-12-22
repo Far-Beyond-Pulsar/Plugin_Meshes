@@ -13,6 +13,36 @@ fn opts() -> BuildOptions {
     }
 }
 
+/// Every cluster's stored box holds its vertices as they decode and is their own
+/// (no wider than a rounding), inside the sphere its error is projected at, and
+/// its edge is the longest of its triangles'.
+#[test]
+fn stored_cluster_bounds_are_the_clusters_own() {
+    let mesh = icosphere(4);
+    let bytes = build_vgeo(&mesh.input(), &opts()).unwrap();
+    let r = VgeoReader::parse(&bytes).unwrap();
+    let mut smaller = 0;
+    for p in 0..r.header.asset.page_count {
+        let page = r.page(p).unwrap();
+        for (i, c) in page.clusters().unwrap().iter().enumerate() {
+            let (d, b) = (page.decode_cluster(i as u32).unwrap(), page.cluster_bounds(i as u32).unwrap());
+            for a in 0..3 {
+                let far = d.positions.iter().map(|v| (f64::from(v[a]) - f64::from(b.center[a])).abs()).fold(0.0, f64::max);
+                assert!(far <= f64::from(b.half[a]) && f64::from(b.half[a]) <= far * 1.001 + 1.0e-6, "page {p} cluster {i} axis {a}: {far} {b:?}");
+            }
+            let edge = |a: u8, b: u8| {
+                let (a, b) = (d.positions[a as usize], d.positions[b as usize]);
+                (0..3).map(|k| (a[k] - b[k]).powi(2)).sum::<f32>().sqrt()
+            };
+            let longest = d.tris.iter().map(|&[a, b, c]| edge(a, b).max(edge(b, c)).max(edge(c, a))).fold(0.0, f32::max);
+            assert!(b.max_edge >= longest * 0.999_999 && b.max_edge <= longest * 1.000_01);
+            let radius = b.half.iter().map(|h| h * h).sum::<f32>().sqrt();
+            smaller += u32::from(radius < c.sphere[3] * 0.8);
+        }
+    }
+    assert!(smaller > 0, "no cluster is smaller than its group");
+}
+
 #[test]
 fn cook_revision_invalidates_old_derived_data() {
     let mesh = icosphere(1);

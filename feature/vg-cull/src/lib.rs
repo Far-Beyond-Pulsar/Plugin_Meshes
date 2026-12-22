@@ -10,7 +10,7 @@
 //!    ([`helio_vg_format::GpuHierarchyNode`]). There is no per-instance
 //!    dispatch and no per-instance cluster list: a job is `{instance, node}`.
 //!    Each phase is **one persistent dispatch** (see "Traversal" below).
-//! 2. Every job tests its own bound: frustum, screen-space error entry test
+//! 2. Every job tests its own bound (`vg_cull_bounds.wgsl`): frustum, screen-space error entry test
 //!    (`project(max_parent_error) > tau`), two-phase Hi-Z occlusion. The
 //!    instance job tests the whole instance first (see "The instance job").
 //! 3. A cluster is drawn iff its parent group is refined and its own is not
@@ -61,11 +61,7 @@
 //!   (`tile estimate`, in `state`); next frame `cs_tiles` turns that into triangles per
 //!   covered pixel per tile. Only a tile over the limit coarsens, slowly and with
 //!   a dead band ([`TILE_BAND`]), by at most [`TILE_SCALE_MAX`]x, and only the
-//!   groups whose footprint covers it feel it. A tile in the dense-tile mask
-//!   gets the same law: the limit bounds what the cull emits (its bins, its
-//!   traversal, every raster tier), and no tier makes that free. (Exempting
-//!   dense tiles let 512 forest tiles relax to full detail, 145 M triangles and
-//!   590 k clusters dropped from full bins, #1642.) The cut is discrete, so one
+//!   groups whose footprint covers it feel it. The cut is discrete, so one
 //!   group swapping can move a tile across the whole band (a cliff, where no
 //!   scale is in the band); a tile that falls under the band right after a
 //!   coarsening step has found one and parks: it holds its scale until its
@@ -73,10 +69,20 @@
 //!   the forest's still shots cycled in hundreds of tiles. Diagnostics read the tile block back without stalling the frame
 //!   ([`VgCullCore::watch_tile_valve`], decoded as [`TileValveSample`]); the
 //!   capture's valve check (`vg_stress --capture-check-valve`) is built on it.
-//! * **Dense estimate.** The same per-tile triangle estimate (hardware-class
-//!   clusters included) is published to the dense-tile classifier
-//!   ([`VgCullFrameData::tile_estimate`]), so a tile can go dense without the
-//!   software raster having counted it.
+//!
+//! # What a cluster is tested with
+//!
+//! The error test needs one sphere for all the clusters a group produced, so
+//! that they switch together; it holds the whole group and is several times
+//! larger than any of them. Everything after the cut asks about the cluster
+//! itself, so it uses the cluster's own box ([`helio_vg_format::GpuClusterBounds`],
+//! loaded only for a cluster the cut keeps): the normal cone, the frustum, the
+//! depth pyramid (the rectangle that holds the box's eight corners, looked up
+//! by pixel at a level where it is two texels wide at most), the overdraw
+//! estimate, and the choice of rasterizer, by the length on screen of the
+//! cluster's longest triangle edge. All of it is conservative: a box, a
+//! rectangle and an edge never end inside what they stand for
+//! (`tests/bounds_gpu.rs`).
 //!
 //! # The instance job
 //!
@@ -109,9 +115,9 @@
 //!
 //! # Bounded work
 //!
-//! * A software kernel's thread walks one triangle's pixel box. A cluster wider
-//!   on screen than [`SW_MAX_CLUSTER_PX`] at its nearest point takes the
-//!   hardware raster whatever asked for the software one
+//! * A software kernel's thread walks one triangle's pixel box. A cluster whose
+//!   longest edge may be over [`SW_MAX_EDGE_PX`] on screen takes the hardware
+//!   raster whatever asked for the software one
 //!   ([`stats_ext::SW_TOO_LARGE`]).
 //! * The traversal's two waits are capped ([`SLOT_SPIN_MAX`],
 //!   [`IDLE_SPIN_MAX`]) and count what they cut ([`stats_ext::SPIN_CUT`]); an
@@ -122,8 +128,8 @@
 //!   cluster's own part row (`helio_vg_format::composed::ComposedPart::cluster`,
 //!   the row the cull reads anyway for its bounds) says whether any rank of it
 //!   may be drawn, and what is emitted follows the parts drawn. Clusters of one
-//!   bundle share a sphere and a visibility mark, so a bundle seen last frame is
-//!   tried early whichever of its clusters come up.
+//!   bundle share a visibility mark, so a bundle seen last frame is tried early
+//!   whichever of its clusters come up.
 //!
 //! # Two phases and the Hi-Z hook
 //!
@@ -160,46 +166,41 @@
 //!
 //! | buffer | layout |
 //! |---|---|
-//! | `visible_clusters` | `array<vec2<u32>>` = `{instance_id, cluster_slot}`. Eight bins of `bin_capacity` entries: entry `k` of bin `b` is at `b * bin_capacity + k`, and that **unified index** is the "visible cluster index" of the vis-buffer id (`helio_vg_format::vis_pack`). `instance_id` is a row of `vg_instances`, `cluster_slot` is `helio_vg_format::cluster_slot(pool_slot, local)` = `pool_slot << 11 | local` (page word base `pool_slot * 32768`). |
+//! | `visible_clusters` | `array<vec2<u32>>` = `{instance_id, cluster_slot}`. Seven bins of `bin_capacity` entries: entry `k` of bin `b` is at `b * bin_capacity + k`, and that **unified index** is the "visible cluster index" of the vis-buffer id (`helio_vg_format::vis_pack`). `instance_id` is a row of `vg_instances`, `cluster_slot` is `helio_vg_format::cluster_slot(pool_slot, local)` = `pool_slot << 11 | local` (page word base `pool_slot * 32768`). |
 //! | `state` | `array<u32>`, see [`state`]: bin counts, [`stats`], queue cursors, phase-0 counts, **ranges** and **indirect args**. |
 //! | page requests | Not a buffer of this pass: unresident pages are requested and used pages touched directly in `helio-vg-stream`'s `vg_feedback` (`vg_request_page`, `vg_use_or_request_page`), which the store reads back. `stats::PAGE_REQUESTS` is no longer counted. |
 //!
 //! Bins ([`BIN_HW_32`] ..): `0..=3` hardware raster by triangle-count class
 //! (`<=32`, `<=64`, `<=96`, `<=128` -> 96/192/288/384 vertices per cluster),
-//! `4` = software micro-raster (projected average triangle edge
-//! `<= sw_edge_px`, with hysteresis), `5` = dense candidates (SW-class clusters overlapping a
-//! tile marked dense in last frame's `dense_tile_mask`, plus
-//! `TierLock::Dense`). Hardware-class clusters are never moved to dense:
-//! the dense tier re-processes tiles, it does not claim whole clusters.
+//! `4` = software micro-raster (no triangle edge of the cluster longer than
+//! `sw_edge_px` on screen, with hysteresis).
 //! **Alpha-masked clusters** (their section's material has `FLAG_ALPHA_TEST` or
 //! `FLAG_DOUBLE_SIDED`: the opaque pipelines cull back faces, the masked ones keep
 //! a two-sided material's, and cut a material's empty pixels as the classic fragment does; needs
 //! `VgCullInputs::materials`, otherwise the cull is the opaque-only path with no
-//! material loads) leave those bins: `6` = hardware masked (always 384 vertices per
-//! cluster, one `draw_indirect` at word 24 of the phase's args block), `7` = software
+//! material loads) leave those bins: `5` = hardware masked (always 384 vertices per
+//! cluster, one `draw_indirect` at word 20 of the phase's args block), `6` = software
 //! masked (only with [`VgCullConfig::sw_masked`], i.e. the 64-bit atomic raster
-//! kernel; dispatch args at word 28). Software- and dense-class masked clusters go to
-//! `7`, or to `6` without `sw_masked`; tier locks and `ForceHwRaster` apply to the
-//! unmasked class the same way. The dense peel bins every range, so it picks masked
-//! clusters up from bins `>= CULL_FIRST_MASKED_BIN`. Two-sided materials skip the
+//! kernel; dispatch args at word 24). Software-class masked clusters go to
+//! `6`, or to `5` without `sw_masked`; tier locks and `ForceHwRaster` apply to the
+//! unmasked class the same way. Two-sided materials skip the
 //! normal-cone test (their back faces are visible). `TierLock` overrides apply per instance; `VgMode::ForceHwRaster` routes
 //! everything to the hardware bins; `VgMode::Off` produces nothing.
 //!
 //! **Ranges** (`state[RANGES ..]`, byte offset [`RANGES_BYTE_OFFSET`]): per
 //! phase `p`, per bin `b`: `{first_unified_index, count}` at word
-//! `RANGES + p * 12 + b * 2`. Phase 0 is `[0, count0)` of each bin, phase 1 is
+//! `RANGES + p * CULL_RANGES_PER_PHASE + b * 2`. Phase 0 is `[0, count0)` of each bin, phase 1 is
 //! the delta `[count0, count1)`; every consumer draws `first .. first+count`.
 //!
 //! **Indirect args** (`state[ARGS ..]`, byte offset [`ARGS_BYTE_OFFSET`], one
-//! 96-byte block per phase, stride [`ARGS_PHASE_BYTES`]):
+//! block per phase, stride [`ARGS_PHASE_BYTES`]):
 //!
 //! | block offset | contents |
 //! |---|---|
 //! | `b * 16`, `b < 4` | `DrawIndirect {vertex_count = 96 * (b + 1), instance_count, first_vertex = 0, first_instance = 0}`. The draw's base is not in its args: T6 binds the bin's range word `first` ([`range_offset`]) as a stride-0 instance-rate vertex attribute and pulls vertices for visible cluster `instance_index + first`. An indirect `first_instance` is not reliable: wgpu on DX12 drops it from `instance_index` unless indirect-call validation is on, and the hosts turn that off in release. |
 //! | `64` | SW `DispatchIndirect {x = min(n, SW_GROUP_WIDTH), y = ceil(n / SW_GROUP_WIDTH), z = 1}`; workgroup `(x, y)` is cluster `first + y * SW_GROUP_WIDTH + x` (guard `< first + n`). |
-//! | `80` | Dense candidates, same shape as SW. |
-//! | `96` | Masked hardware `DrawIndirect {vertex_count = 384, instance_count, 0, first_instance = 0}` (bin 6; its base from bin 6's range word, as above). |
-//! | `112` | Masked software dispatch, same shape as SW (bin 7). |
+//! | `80` | Masked hardware `DrawIndirect {vertex_count = 384, instance_count, 0, first_instance = 0}` (bin 5; its base from bin 5's range word, as above). |
+//! | `96` | Masked software dispatch, same shape as SW (bin 6). |
 //!
 //! Because `state` is both a storage buffer here and the indirect source in
 //! later passes, a consumer must not bind it as storage in the same dispatch
@@ -283,7 +284,6 @@ pub use crate::core::{
 };
 pub use crate::pass::{
     VgCullDynamic, VgCullEarlyPass, VgCullFrameData, VgCullLatePass, VgCullReportSink, VgCullSettingsSource,
-    VgTileEstimate,
 };
 
 use helio_vg_format::{GpuCluster, VgMode};
@@ -312,14 +312,13 @@ pub const BIN_HW_64: u32 = 1;
 pub const BIN_HW_96: u32 = 2;
 pub const BIN_HW_128: u32 = 3;
 pub const BIN_SW: u32 = 4;
-pub const BIN_DENSE: u32 = 5;
 /// Hardware raster of clusters whose material is alpha tested (one bin: every
 /// cluster is drawn with `HW_MASKED_VERTICES` vertices, a fragment shader
 /// samples the alpha texture and discards).
-pub const BIN_HW_MASKED: u32 = 6;
+pub const BIN_HW_MASKED: u32 = 5;
 /// Software micro-raster of alpha-tested clusters (64-bit atomic kernel only; see
 /// [`FLAG_SW_MASKED`]).
-pub const BIN_SW_MASKED: u32 = 7;
+pub const BIN_SW_MASKED: u32 = 6;
 /// Vertices drawn per cluster of the masked hardware bin (the 128-triangle class).
 pub const HW_MASKED_VERTICES: u32 = 384;
 pub const BIN_COUNT: u32 = helio_vg_format::CULL_BIN_COUNT;
@@ -340,19 +339,14 @@ pub const fn hw_bin_for_tris(tris: u32) -> u32 {
     }
 }
 
-/// Hard ceiling on a bin's capacity: `BIN_COUNT * this < 2^24`, so unified
-/// visible indices stay below the 3-RT id base (`1 << 24`, well inside the 25-bit
-/// visible cluster index of the vis id).
+/// Hard ceiling on a bin's capacity: unified visible indices stay inside the
+/// 25-bit visible cluster index of the vis id.
 pub const MAX_BIN_CAPACITY: u32 = 1 << 20;
-const _: () = assert!(BIN_COUNT * MAX_BIN_CAPACITY < helio_vg_format::VISIBLE_INDEX_LIMIT);
-/// Workgroups per row of the SW/dense indirect dispatches.
+const _: () = assert!(BIN_COUNT * MAX_BIN_CAPACITY < helio_vg_format::MAX_VISIBLE_CLUSTERS);
+/// Workgroups per row of the software raster's indirect dispatches.
 pub const SW_GROUP_WIDTH: u32 = helio_vg_format::SW_GROUP_WIDTH;
-/// Dense mask tile size in pixels.
-pub const DENSE_TILE: u32 = 16;
-/// `edge_px = EDGE_FACTOR * projected_sphere_radius_px / sqrt(tris)`: the
-/// average triangle edge of a cluster modelled as a disc of its bounding
-/// sphere's projected radius (equilateral triangles, area `sqrt(3)/4 e^2`).
-pub const EDGE_FACTOR: f32 = 2.7;
+/// Side of the overdraw valve's screen tiles, in pixels.
+pub const TILE_SIZE: u32 = 16;
 /// Hysteresis of the cut: a group refined last frame stays refined down to
 /// `tau / (1 + TAU_HYST)`. 25 % is wider than the frame-to-frame error jitter of
 /// a still camera and of one pixel of camera motion, and costs at most that much
@@ -383,7 +377,7 @@ pub const TILE_STEP_RELAX: u32 = 2;
 /// Fixed-point scale of the tile estimate words.
 pub const TILE_FIXED: f32 = 16.0;
 /// Pixels in one tile, the ceiling of the covered-area divisor of the density.
-pub const TILE_PIXELS: f32 = (DENSE_TILE * DENSE_TILE) as f32;
+pub const TILE_PIXELS: f32 = (TILE_SIZE * TILE_SIZE) as f32;
 
 /// Word offsets within one tile of the tile block.
 pub mod tile_word {
@@ -399,9 +393,8 @@ pub mod tile_word {
     pub const STEP: u32 = 4;
 }
 
-/// The WGSL constants of the tile block, for every shader that reads it (the
-/// cull itself and the dense-tile classifier).
-pub fn tile_block_wgsl() -> String {
+/// The WGSL constants of the tile block.
+fn tile_block_wgsl() -> String {
     format!(
         "const VGC_TILE_WORDS: u32 = {TILE_WORDS}u;\nconst VGC_TILE_FIXED: f32 = {TILE_FIXED:?};\n\
          const VGC_TW_TRIANGLES: u32 = {}u;\nconst VGC_TW_AREA: u32 = {}u;\n\
@@ -485,15 +478,17 @@ impl TileValveSample {
 pub const INF_ERROR: f32 = 1.0e30;
 /// Storage buffers of the cull's bind group: what a device must allow a shader stage
 /// (`max_storage_buffers_per_shader_stage`) for virtual geometry to run.
-pub const STORAGE_BUFFERS: u32 = 23;
+pub const STORAGE_BUFFERS: u32 = 22;
 /// The default of [`VgCullConfig::min_instance_px`]: an instance that is not composed and whose
 /// whole bound is narrower on screen than this, at its nearest point, draws nothing. What it
 /// could add to the image is under one pixel.
 pub const INSTANCE_MIN_PX: f32 = 1.0;
-/// The widest a cluster's sphere may be on screen, in pixels at its nearest point, and still go
-/// to the software tiers: no triangle of it has a wider pixel box, which bounds the software
-/// kernels' pixel loops. The raster's own cap on a triangle's box must be at least this.
-pub const SW_MAX_CLUSTER_PX: f32 = 128.0;
+/// The longest a cluster's longest triangle edge may be on screen, in pixels, and still go to the
+/// software raster, whatever asked for it (a tier lock, a large `sw_edge_px`): no triangle of it
+/// has a wider pixel box, which bounds the software kernels' pixel loops. The raster's own cap on
+/// a triangle's box is above this by more than an instance's shear can add (the edge is scaled by
+/// the transform's longest axis, which a shear may exceed by a factor of `sqrt(3)`).
+pub const SW_MAX_EDGE_PX: f32 = 128.0;
 /// Most reads of a queue slot a taking thread makes before it gives the job up as lost
 /// (`queue_take`; counted in [`stats::JOB_OVERFLOW`] and [`stats_ext::SPIN_CUT`]). The slot's
 /// producer writes it right after reserving it, so an ordinary frame reads it once or twice.
@@ -534,11 +529,12 @@ pub mod state {
     /// Clamped per-bin counts after phase 0.
     pub const PHASE0_COUNTS: u32 = 32;
     pub const RANGES: u32 = helio_vg_format::CULL_STATE_RANGES;
-    pub const ARGS: u32 = 72;
-    pub const ARGS_PHASE_WORDS: u32 = 32;
+    pub const ARGS: u32 = RANGES + 2 * helio_vg_format::CULL_RANGES_PER_PHASE;
+    /// Four words a bin.
+    pub const ARGS_PHASE_WORDS: u32 = 4 * helio_vg_format::CULL_BIN_COUNT;
     /// The Clade frame report block ([`helio_vg_format::report`]), written only under
     /// [`super::FLAG_REPORT`]; zero otherwise.
-    pub const REPORT: u32 = 136;
+    pub const REPORT: u32 = ARGS + 2 * ARGS_PHASE_WORDS;
     /// The second block of counters ([`stats_ext`](super::stats_ext)).
     pub const STATS_EXT: u32 = REPORT + helio_vg_format::report::word::COUNT;
     /// The counters, ranges, args and report above (what the stats read-back copies).
@@ -565,20 +561,16 @@ pub const fn hw_draw_args_offset(phase: u32, bin: u32) -> u64 {
 }
 /// Byte offset of the SW dispatch args.
 pub const fn sw_dispatch_args_offset(phase: u32) -> u64 {
-    ARGS_BYTE_OFFSET + phase as u64 * ARGS_PHASE_BYTES + 64
-}
-/// Byte offset of the dense dispatch args.
-pub const fn dense_dispatch_args_offset(phase: u32) -> u64 {
-    ARGS_BYTE_OFFSET + phase as u64 * ARGS_PHASE_BYTES + 80
+    ARGS_BYTE_OFFSET + phase as u64 * ARGS_PHASE_BYTES + BIN_SW as u64 * 16
 }
 /// Byte offset of the masked hardware draw args (one `DrawIndirect`, vertex
 /// count [`HW_MASKED_VERTICES`]) for `phase`.
 pub const fn hw_masked_draw_args_offset(phase: u32) -> u64 {
-    ARGS_BYTE_OFFSET + phase as u64 * ARGS_PHASE_BYTES + 96
+    ARGS_BYTE_OFFSET + phase as u64 * ARGS_PHASE_BYTES + BIN_HW_MASKED as u64 * 16
 }
 /// Byte offset of the masked software dispatch args for `phase`.
 pub const fn sw_masked_dispatch_args_offset(phase: u32) -> u64 {
-    ARGS_BYTE_OFFSET + phase as u64 * ARGS_PHASE_BYTES + 112
+    ARGS_BYTE_OFFSET + phase as u64 * ARGS_PHASE_BYTES + BIN_SW_MASKED as u64 * 16
 }
 /// Byte offset of `{first, count}` for `phase` and `bin`.
 pub const fn range_offset(phase: u32, bin: u32) -> u64 {
@@ -630,8 +622,8 @@ pub mod stats_ext {
     /// Composed clusters inside the frustum not emitted because every part of them is thinned out
     /// this frame.
     pub const CLUSTERS_THINNED: u32 = 4;
-    /// Clusters sent to the hardware raster because they are wider than
-    /// [`super::SW_MAX_CLUSTER_PX`] (a tier lock or the edge rule asked for the software one).
+    /// Clusters sent to the hardware raster because an edge of theirs may be longer than
+    /// [`super::SW_MAX_EDGE_PX`] (a tier lock or the edge rule asked for the software one).
     pub const SW_TOO_LARGE: u32 = 5;
     /// Waits the traversal gave up ([`super::SLOT_SPIN_MAX`], [`super::IDLE_SPIN_MAX`]): 0 unless
     /// an invariant broke.
@@ -641,7 +633,7 @@ pub mod stats_ext {
 
 /// A decoded stats sample (one to a few frames old: the async readback of
 /// `state`), for overlays and the demo's title. `tier_clusters` is the
-/// attempted cluster count per bin ([`BIN_HW_32`]..[`BIN_DENSE`]) of both
+/// attempted cluster count per bin ([`BIN_HW_32`]..[`BIN_SW_MASKED`]) of both
 /// phases.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct VgCullStats {
@@ -716,28 +708,26 @@ impl VgCullStats {
         })
     }
 
-    /// Software + dense clusters, and the hardware clusters, of the sample.
-    pub fn tier_split(&self) -> (u32, u32, u32) {
+    /// The hardware and the software raster's clusters of the sample.
+    pub fn tier_split(&self) -> (u32, u32) {
         let hw: u32 = self.tier_clusters[..BIN_SW as usize].iter().sum::<u32>()
             + self.tier_clusters[BIN_HW_MASKED as usize];
         (
             hw,
             self.tier_clusters[BIN_SW as usize] + self.tier_clusters[BIN_SW_MASKED as usize],
-            self.tier_clusters[BIN_DENSE as usize],
         )
     }
 
     /// One line for an on-screen overlay or window title.
     pub fn summary(&self) -> String {
-        let (hw, sw, dense) = self.tier_split();
+        let (hw, sw) = self.tier_split();
         format!(
-            "tris {} clusters {}/{} (HW {} SW {} dense {}) culled F{} O{} B{} E{} overflow {}",
+            "tris {} clusters {}/{} (HW {} SW {}) culled F{} O{} B{} E{} overflow {}",
             self.triangles,
             self.emitted,
             self.clusters_tested,
             hw,
             sw,
-            dense,
             self.culled_frustum,
             self.culled_occlusion,
             self.culled_cone,
@@ -751,15 +741,13 @@ impl VgCullStats {
 pub const fn mode_bits(mode: VgMode) -> u32 {
     match mode {
         VgMode::Auto => 0,
-        VgMode::ForceNonRtFallback => 1,
-        VgMode::ForceHwRaster => 2,
-        VgMode::Off => 3,
+        VgMode::ForceHwRaster => 1,
+        VgMode::Off => 2,
     }
 }
 
 /// `params.flags` bits.
 pub const FLAG_TWO_PHASE: u32 = 1;
-pub const FLAG_DENSE_MASK: u32 = 2;
 pub const FLAG_STATS: u32 = 4;
 /// The material table is bound: clusters are checked for an alpha-tested
 /// material and routed to the masked bins (two-sided materials too, and they
@@ -784,6 +772,7 @@ pub const FLAG_REPORT: u32 = 256;
 // ── Shader assembly ────────────────────────────────────────────────────────
 
 const VG_CULL_WGSL: &str = include_str!("../shaders/vg_cull.wgsl");
+const VG_CULL_BOUNDS_WGSL: &str = include_str!("../shaders/vg_cull_bounds.wgsl");
 
 /// A shader file of this crate as the passes compile it: `rel`'s text on disk while shaders start
 /// from disk (`HELIO_SHADER_FROM_DISK`), else `embedded`. The snippets of other crates that a
@@ -808,7 +797,6 @@ pub fn wgsl_constants() -> String {
         let _ = writeln!(s, "const {name}: u32 = {v}u;");
     };
     u("VGC_BIN_SW", BIN_SW);
-    u("VGC_BIN_DENSE", BIN_DENSE);
     u("VGC_BIN_HW_MASKED", BIN_HW_MASKED);
     u("VGC_BIN_SW_MASKED", BIN_SW_MASKED);
     u("VGC_HW_MASKED_VERTS", HW_MASKED_VERTICES);
@@ -824,11 +812,10 @@ pub fn wgsl_constants() -> String {
     u("VGC_ST_ARGS", state::ARGS);
     u("VGC_ARGS_PHASE_WORDS", state::ARGS_PHASE_WORDS);
     u("VGC_SW_GROUP_WIDTH", SW_GROUP_WIDTH);
-    u("VGC_TILE", DENSE_TILE);
+    u("VGC_TILE", TILE_SIZE);
     u("VGC_MODE_FORCE_HW", mode_bits(VgMode::ForceHwRaster));
     u("VGC_MODE_OFF", mode_bits(VgMode::Off));
     u("VGC_FLAG_TWO_PHASE", FLAG_TWO_PHASE);
-    u("VGC_FLAG_DENSE_MASK", FLAG_DENSE_MASK);
     u("VGC_FLAG_STATS", FLAG_STATS);
     u("VGC_FLAG_MASKED", FLAG_MASKED);
     u("VGC_FLAG_SW_MASKED", FLAG_SW_MASKED);
@@ -898,8 +885,7 @@ const VGC_RP_ENLARGED_MORE: f32 = {:?};",
         helio_vg_format::report::ENLARGED_MIN,
         helio_vg_format::report::ENLARGED_MORE
     );
-    let _ = writeln!(s, "const VGC_EDGE_FACTOR: f32 = {:?};", EDGE_FACTOR);
-    let _ = writeln!(s, "const VGC_SW_MAX_CLUSTER_PX: f32 = {:?};", SW_MAX_CLUSTER_PX);
+    let _ = writeln!(s, "const VGC_SW_MAX_EDGE_PX: f32 = {:?};", SW_MAX_EDGE_PX);
     for (name, v) in [
         ("TAU_HOLD", 1.0 / (1.0 + TAU_HYST)),
         ("EDGE_HYST", EDGE_HYST),
@@ -934,6 +920,7 @@ pub fn shader_source() -> String {
 {}
 {}
 {}
+{}
 {}",
         wgsl_constants(),
         // The material row's words and flags (the materials' snippet).
@@ -952,8 +939,15 @@ pub fn shader_source() -> String {
         helio_vg_stream::WGSL,
         helio_vg_stream::WGSL_FEEDBACK,
         helio_pass_vg_bvh::NODES_WGSL,
+        bounds_wgsl(),
         shader_file("shaders/vg_cull.wgsl", VG_CULL_WGSL),
     )
+}
+
+/// The cull's bound tests alone (`vg_cull_bounds.wgsl`): they need the helio prelude and
+/// `helio_vg_format::WGSL` before them and no binding.
+pub fn bounds_wgsl() -> std::borrow::Cow<'static, str> {
+    shader_file("shaders/vg_cull_bounds.wgsl", VG_CULL_BOUNDS_WGSL)
 }
 
 const VG_CULL_SEED_LIVE_WGSL: &str = include_str!("../shaders/vg_cull_seed_live.wgsl");
@@ -1016,13 +1010,13 @@ mod tests {
         for line in [
             format!("const VGC_SLOT_SPIN_MAX: u32 = {SLOT_SPIN_MAX}u;"),
             format!("const VGC_IDLE_SPIN_MAX: u32 = {IDLE_SPIN_MAX}u;"),
-            format!("const VGC_SW_MAX_CLUSTER_PX: f32 = {SW_MAX_CLUSTER_PX:?};"),
+            format!("const VGC_SW_MAX_EDGE_PX: f32 = {SW_MAX_EDGE_PX:?};"),
         ] {
             assert!(constants.contains(&line), "missing: {line}");
         }
         assert!(VG_CULL_WGSL.contains("spin < VGC_SLOT_SPIN_MAX"));
         assert!(VG_CULL_WGSL.contains("*idle >= VGC_IDLE_SPIN_MAX"));
-        assert!(VG_CULL_WGSL.contains("2.0 * safe_r_px <= VGC_SW_MAX_CLUSTER_PX"));
+        assert!(VG_CULL_WGSL.contains("edge_px <= VGC_SW_MAX_EDGE_PX"));
         // No literal bound is left beside them.
         assert!(!VG_CULL_WGSL.contains("1048576u"));
         assert!(SLOT_SPIN_MAX > 0 && IDLE_SPIN_MAX > 0);

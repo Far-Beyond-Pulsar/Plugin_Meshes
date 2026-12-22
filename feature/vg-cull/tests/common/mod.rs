@@ -8,9 +8,20 @@
 #![allow(dead_code)]
 
 use helio_pass_vg_cull::reference::RefAsset;
-use helio_vg_format::{GpuCluster, GpuGroupRef, GpuHierarchyNode, NODE_INVALID, NODE_LEAF_BIT};
+use helio_vg_format::{GpuCluster, GpuClusterBounds, GpuGroupRef, GpuHierarchyNode, NODE_INVALID, NODE_LEAF_BIT};
 
 pub const INF: f32 = f32::INFINITY;
+
+/// What a synthetic cluster occupies: the cube around its sphere, with triangles
+/// whose longest edge is that of equilateral ones covering the sphere's disc.
+pub fn bounds_of(c: &GpuCluster) -> GpuClusterBounds {
+    let [x, y, z, r] = c.sphere;
+    GpuClusterBounds {
+        center: [x, y, z],
+        max_edge: 2.7 * r / (c.tri_count() as f32).sqrt(),
+        half: [r; 3],
+    }
+}
 
 pub struct SynthDag {
     pub clusters: Vec<GpuCluster>,
@@ -46,6 +57,12 @@ impl SynthDag {
         move |slot, local| self.clusters[(self.page_first_slot[slot as usize] + local) as usize]
     }
 
+    /// What the cluster at `(pool slot, local index)` occupies.
+    pub fn bounds(&self) -> impl Fn(u32, u32) -> GpuClusterBounds + '_ {
+        let lookup = self.lookup();
+        move |slot, local| bounds_of(&lookup(slot, local))
+    }
+
     /// Index into `clusters` of a `cluster_slot`.
     pub fn index_of(&self, cs: u32) -> usize {
         (self.page_first_slot[helio_vg_format::cluster_slot_page(cs) as usize]
@@ -64,7 +81,8 @@ impl SynthDag {
     pub fn asset<'a>(
         &'a self,
         slots: &'a [Option<u32>],
-        lookup: &'a dyn Fn(u32, u32) -> GpuCluster,
+        lookup: &'a (dyn Fn(u32, u32) -> GpuCluster + 'a),
+        bounds: &'a (dyn Fn(u32, u32) -> GpuClusterBounds + 'a),
     ) -> RefAsset<'a> {
         RefAsset {
             root_node: self.root_node,
@@ -72,6 +90,7 @@ impl SynthDag {
             group_refs: &self.group_refs,
             page_slot: slots,
             cluster: lookup,
+            bounds,
         }
     }
 

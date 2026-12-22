@@ -10,13 +10,13 @@
 use std::collections::BTreeSet;
 
 use helio_vg_format::{
-    GpuCluster, GpuGroupRef, GpuHierarchyNode, GpuVgInstance, TierLock, VgMode, INST_CONE_CULL,
+    GpuCluster, GpuClusterBounds, GpuGroupRef, GpuHierarchyNode, GpuVgInstance, TierLock, VgMode, INST_CONE_CULL,
     INST_FORCE_ROOT_ONLY, NODE_INVALID, NODE_LEAF_BIT,
 };
 
 use crate::{
-    hw_bin_for_tris, BIN_DENSE, BIN_SW, EDGE_FACTOR, INF_ERROR, MIN_LOD_ERROR_SCALE, ROOT_ONLY_TAU,
-    SPHERE_UNION_CENTRE_SLACK, SPHERE_UNION_SLACK, SW_MAX_CLUSTER_PX,
+    hw_bin_for_tris, BIN_SW, INF_ERROR, MIN_LOD_ERROR_SCALE, ROOT_ONLY_TAU,
+    SPHERE_UNION_CENTRE_SLACK, SPHERE_UNION_SLACK, SW_MAX_EDGE_PX,
 };
 
 /// What the error projection needs from the camera.
@@ -55,6 +55,12 @@ impl RefView {
         let t = [v[12], v[13], v[14]];
         let e = |i: usize| -(v[i * 4] * t[0] + v[i * 4 + 1] * t[1] + v[i * 4 + 2] * t[2]);
         [e(0), e(1), e(2)]
+    }
+
+    /// World-space unit vector the camera looks along.
+    pub fn forward(&self) -> [f32; 3] {
+        let v = &self.view;
+        [-v[2], -v[6], -v[10]]
     }
 
     /// Positive distance along the view axis.
@@ -218,45 +224,72 @@ pub fn tile_valve_step(prev: &crate::TileValve, density: f32, limit: f32) -> cra
     next
 }
 
-/// Tier bin of a drawn cluster (no dense mask: `dense_overlap` supplied by
-/// the caller, `false` when there is none).
+/// Raster bin of a drawn cluster that occupies `bounds`, without hysteresis.
 pub fn choose_bin(
     v: &RefView,
     inst: &RefInstance,
     c: &GpuCluster,
+    bounds: &GpuClusterBounds,
     mode: VgMode,
     sw_edge_px: f32,
-    dense_overlap: bool,
 ) -> u32 {
     let hw = hw_bin_for_tris(c.tri_count());
     if mode == VgMode::ForceHwRaster {
         return hw;
     }
-    let w = inst.to_world([c.sphere[0], c.sphere[1], c.sphere[2]]);
-    let rw = c.sphere[3] * inst.scale();
-    let d = v.view_depth(w).max(v.near);
-    let r_px = rw * v.proj_y * 0.5 * v.screen_height / d;
-    // The software tiers take a cluster only while its sphere, at its nearest point, is at most
-    // `SW_MAX_CLUSTER_PX` wide (the bound of their pixel loops).
-    let safe_r_px = rw * v.proj_y * 0.5 * v.screen_height / (d - rw).max(v.near);
-    let sw_fits = 2.0 * safe_r_px <= SW_MAX_CLUSTER_PX;
-    match inst.inst.tier_lock() {
+    let edge_px = bounds.max_edge * inst.scale() * RefBox::new(inst, bounds).px_per_unit(v);
+    let limit = match inst.inst.tier_lock() {
         TierLock::HwRaster => return hw,
-        TierLock::SwRaster => return if sw_fits { BIN_SW } else { hw },
-        TierLock::Dense => return BIN_DENSE,
-        TierLock::Auto => {}
-    }
-    let edge = EDGE_FACTOR * r_px / (c.tri_count().max(1) as f32).sqrt();
-    if edge <= sw_edge_px {
-        if !sw_fits {
-            hw
-        } else if dense_overlap {
-            BIN_DENSE
-        } else {
-            BIN_SW
-        }
+        TierLock::SwRaster => SW_MAX_EDGE_PX,
+        TierLock::Auto => sw_edge_px.min(SW_MAX_EDGE_PX),
+    };
+    if edge_px <= limit {
+        BIN_SW
     } else {
         hw
+    }
+}
+
+/// A cluster's box placed in the world: its centre and three half axes. Mirror of
+/// `bound_cluster` in `vg_cull_bounds.wgsl` for a cluster that nothing grows.
+#[derive(Clone, Copy, Debug)]
+pub struct RefBox {
+    pub center: [f32; 3],
+    pub axes: [[f32; 3]; 3],
+}
+
+impl RefBox {
+    pub fn new(inst: &RefInstance, b: &GpuClusterBounds) -> Self {
+        let m = &inst.matrix;
+        Self {
+            center: inst.to_world(b.center),
+            axes: std::array::from_fn(|i| std::array::from_fn(|k| m[i * 4 + k] * b.half[i])),
+        }
+    }
+
+    /// `bound_reach`: how far it reaches from its centre along `n`.
+    pub fn reach(&self, n: [f32; 3]) -> f32 {
+        self.axes.iter().map(|a| (a[0] * n[0] + a[1] * n[1] + a[2] * n[2]).abs()).sum()
+    }
+
+    /// `bound_radius`: its farthest corner's distance from its centre.
+    pub fn radius(&self) -> f32 {
+        let [x, y, z] = self.axes;
+        [(1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)]
+            .map(|(b, c): (f32, f32)| (0..3).map(|k| (x[k] + b * y[k] + c * z[k]).powi(2)).sum::<f32>().sqrt())
+            .into_iter()
+            .fold(0.0, f32::max)
+    }
+
+    /// `bound_px_per_unit`: the most pixels a world unit inside it covers on screen.
+    pub fn px_per_unit(&self, v: &RefView) -> f32 {
+        let w = v.view_depth(self.center) - self.reach(v.forward());
+        if w <= v.near {
+            return 3.0e38;
+        }
+        let eye = v.eye();
+        let d = (0..3).map(|k| (self.center[k] - eye[k]).powi(2)).sum::<f32>().sqrt();
+        v.proj_y * 0.5 * v.screen_height / w * ((d + self.radius()) / w)
     }
 }
 
@@ -279,7 +312,7 @@ pub fn cone_enabled(inst: &GpuVgInstance) -> bool {
 
 /// The cull's cone test for one cluster of one instance, exactly as the
 /// shader does it (world axis = `normalize(M * axis)`).
-pub fn cluster_cone_culled(v: &RefView, inst: &RefInstance, c: &GpuCluster) -> bool {
+pub fn cluster_cone_culled(v: &RefView, inst: &RefInstance, c: &GpuCluster, bounds: &GpuClusterBounds) -> bool {
     if !cone_enabled(&inst.inst) {
         return false;
     }
@@ -292,8 +325,8 @@ pub fn cluster_cone_culled(v: &RefView, inst: &RefInstance, c: &GpuCluster) -> b
     ];
     let l = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
     let a = [a[0] / l, a[1] / l, a[2] / l];
-    let center = inst.to_world([c.sphere[0], c.sphere[1], c.sphere[2]]);
-    cone_culled(v.eye(), center, c.sphere[3] * inst.scale(), a, cutoff)
+    let b = RefBox::new(inst, bounds);
+    cone_culled(v.eye(), b.center, b.radius(), a, cutoff)
 }
 
 /// One asset's hierarchy + cluster pool as the cull reads it.
@@ -305,6 +338,8 @@ pub struct RefAsset<'a> {
     pub page_slot: &'a [Option<u32>],
     /// The cluster record at `(pool_slot, local_index)`.
     pub cluster: &'a dyn Fn(u32, u32) -> GpuCluster,
+    /// What that cluster occupies.
+    pub bounds: &'a dyn Fn(u32, u32) -> GpuClusterBounds,
 }
 
 impl RefAsset<'_> {
@@ -478,7 +513,7 @@ pub fn select_clusters_prefetch(
                     }
                 }
                 if cut_draws(v, tau, inst, &c, kids)
-                    && !(apply_cone && cluster_cone_culled(v, inst, &c))
+                    && !(apply_cone && cluster_cone_culled(v, inst, &c, &(asset.bounds)(pool, local)))
                 {
                     out.drawn.push(helio_vg_format::cluster_slot(pool, local));
                 }

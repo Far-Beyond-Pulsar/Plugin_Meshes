@@ -1,0 +1,184 @@
+// What a culled thing occupies, and the tests every kind of it goes through:
+// against the frustum, on the screen, in a depth pyramid, and how large its
+// triangles are there. One set of functions for the spheres the hierarchy
+// stores and for the boxes of clusters and instance tree nodes.
+//
+// Requires the helio prelude and vg_format.wgsl. No bindings: the tests
+// (`tests/bounds_gpu.rs`) run these functions against brute force.
+
+// A sphere (`r` >= 0) or a box (`r` < 0) in world space: `c` its centre, `x`,
+// `y`, `z` the box's half axes. The axes need be neither unit nor orthogonal,
+// so a cluster's box under any transform is exact.
+struct VgBound {
+    c: vec3<f32>,
+    r: f32,
+    x: vec3<f32>,
+    y: vec3<f32>,
+    z: vec3<f32>,
+}
+
+fn bound_sphere(c: vec3<f32>, r: f32) -> VgBound {
+    return VgBound(c, max(r, 0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
+}
+
+fn bound_aabb(mn: vec3<f32>, mx: vec3<f32>) -> VgBound {
+    let h = (mx - mn) * 0.5;
+    return VgBound((mn + mx) * 0.5, -1.0,
+        vec3<f32>(h.x, 0.0, 0.0), vec3<f32>(0.0, h.y, 0.0), vec3<f32>(0.0, 0.0, h.z));
+}
+
+// The box of a cluster placed by `m`, holding also everything within `growth`
+// (world units) of it. Each pair of faces moves out by `growth` along its
+// normal; in the box's own units that is `growth` times the length of the
+// matching row of m's inverse, the cross product of the other two columns over
+// the determinant. (A flat cluster has a zero half size on an axis, so the
+// directions are the matrix's, not the box's.)
+fn bound_cluster(b: VgClusterBounds, m: mat4x4<f32>, growth: f32) -> VgBound {
+    var h = b.half;
+    if growth > 0.0 {
+        let yz = cross(m[1].xyz, m[2].xyz);
+        let volume = max(abs(dot(m[0].xyz, yz)), 1.0e-30);
+        let rows = vec3<f32>(
+            length(yz), length(cross(m[2].xyz, m[0].xyz)), length(cross(m[0].xyz, m[1].xyz)));
+        h += rows * (growth / volume);
+    }
+    return VgBound((m * vec4<f32>(b.center, 1.0)).xyz, -1.0,
+        m[0].xyz * h.x, m[1].xyz * h.y, m[2].xyz * h.z);
+}
+
+// How far the bound reaches from its centre along `n` (times n's length).
+fn bound_reach(b: VgBound, n: vec3<f32>) -> f32 {
+    if b.r >= 0.0 { return b.r * length(n); }
+    return abs(dot(n, b.x)) + abs(dot(n, b.y)) + abs(dot(n, b.z));
+}
+
+// The radius of the bound around its centre: a box's farthest corner.
+fn bound_radius(b: VgBound) -> f32 {
+    if b.r >= 0.0 { return b.r; }
+    return max(
+        max(length(b.x + b.y + b.z), length(b.x + b.y - b.z)),
+        max(length(b.x - b.y + b.z), length(b.x - b.y - b.z)));
+}
+
+// Whether all of the bound is on the outer side of `plane` (inside when
+// dot(n, p) + d >= 0).
+fn bound_outside(b: VgBound, plane: vec4<f32>) -> bool {
+    return dot(plane.xyz, b.c) + plane.w < -bound_reach(b, plane.xyz);
+}
+
+// Whether the bound reaches both sides of `plane`.
+fn bound_crosses(b: VgBound, plane: vec4<f32>) -> bool {
+    return abs(dot(plane.xyz, b.c) + plane.w) <= bound_reach(b, plane.xyz);
+}
+
+// Where a bound is on the screen seen through a view-projection: the rectangle
+// (uv, 0..1 is the screen, not clamped to it) that holds its projection, and
+// its nearest depth. `ok` false: it reaches the eye's plane or is off screen.
+struct VgRect {
+    ok: bool,
+    lo: vec2<f32>,
+    hi: vec2<f32>,
+    near_z: f32,
+}
+
+fn bound_rect(b: VgBound, vp: mat4x4<f32>) -> VgRect {
+    var out: VgRect;
+    out.ok = false;
+    let forward = vec3<f32>(vp[0][3], vp[1][3], vp[2][3]);
+    let clip = vp * vec4<f32>(b.c, 1.0);
+    if !(clip.w - bound_reach(b, forward) > 0.0) { return out; }
+    var lo = vec2<f32>(3.0e38);
+    var hi = vec2<f32>(-3.0e38);
+    if b.r >= 0.0 {
+        // The slopes, across each screen axis, of the two planes through the eye
+        // that touch the sphere, from its depth `d` and its offset `s`. An
+        // off-centre projection adds a multiple of w to clip.xy: it only
+        // shifts the result.
+        let f = length(forward);
+        for (var i = 0; i < 2; i++) {
+            let row = vec3<f32>(vp[0][i], vp[1][i], vp[2][i]);
+            if f <= 1.0e-6 {
+                let k = b.r * length(row);
+                lo[i] = (clip[i] - k) / clip.w;
+                hi[i] = (clip[i] + k) / clip.w;
+                continue;
+            }
+            let shift = dot(row, forward) / (f * f);
+            let k = max(length(row - forward * shift), 1.0e-20);
+            let d = clip.w / f;
+            let s = (clip[i] - shift * clip.w) / k;
+            let den = d * d - b.r * b.r;
+            let root = b.r * sqrt(max(s * s + den, 0.0));
+            lo[i] = (s * d - root) / den * (k / f) + shift;
+            hi[i] = (s * d + root) / den * (k / f) + shift;
+        }
+        let near = clip - vp * vec4<f32>(forward * (b.r / max(f, 1.0e-20)), 0.0);
+        out.near_z = near.z / near.w;
+    } else {
+        let x = vp * vec4<f32>(b.x, 0.0);
+        let y = vp * vec4<f32>(b.y, 0.0);
+        let z = vp * vec4<f32>(b.z, 0.0);
+        out.near_z = clip.z / clip.w;
+        for (var i = 0u; i < 8u; i++) {
+            let p = clip + select(-x, x, (i & 1u) != 0u) + select(-y, y, (i & 2u) != 0u)
+                + select(-z, z, (i & 4u) != 0u);
+            let q = p.xyz / p.w;
+            lo = min(lo, q.xy);
+            hi = max(hi, q.xy);
+            out.near_z = helio_depth_nearest(out.near_z, q.z);
+        }
+    }
+    out.near_z = clamp(out.near_z, 0.0, 1.0);
+    if any(hi < vec2<f32>(-1.0)) || any(lo > vec2<f32>(1.0)) { return out; }
+    let a = helio_ndc_to_uv(lo);
+    let c = helio_ndc_to_uv(hi);
+    out.lo = min(a, c);
+    out.hi = max(a, c);
+    out.ok = true;
+    return out;
+}
+
+// Whether the depth pyramid `hiz` (farthest depth; the last texel of a level
+// covers the odd rest of the one below) hides everything behind `r`: the
+// farthest depth of the pixels the rectangle touches is nearer than it. Read at
+// the finest level where those pixels are two texels a side at most, addressed
+// by pixel, so it holds at any size of screen.
+fn hiz_hides(hiz: texture_2d<f32>, r: VgRect) -> bool {
+    if !r.ok { return false; }
+    let size = vec2<i32>(textureDimensions(hiz, 0));
+    let lo = clamp(vec2<i32>(floor(clamp(r.lo, vec2<f32>(0.0), vec2<f32>(1.0)) * vec2<f32>(size))),
+        vec2<i32>(0), size - 1);
+    let hi = clamp(vec2<i32>(ceil(clamp(r.hi, vec2<f32>(0.0), vec2<f32>(1.0)) * vec2<f32>(size))) - 1,
+        lo, size - 1);
+    let span = u32(max(hi.x - lo.x, hi.y - lo.y));
+    var mip = 0u;
+    if span > 1u {
+        // `span` <= 2^mip: at most two texels. One level finer when the
+        // rectangle happens to line up with it.
+        mip = firstLeadingBit(span - 1u) + 1u;
+        let finer = vec2<u32>(mip - 1u);
+        if all((hi >> finer) - (lo >> finer) <= vec2<i32>(1)) { mip -= 1u; }
+    }
+    if mip >= textureNumLevels(hiz) { return false; }
+    let last = max(size >> vec2<u32>(mip), vec2<i32>(1)) - 1;
+    let a = min(lo >> vec2<u32>(mip), last);
+    let b = min(hi >> vec2<u32>(mip), last);
+    let level = i32(mip);
+    let farthest = helio_depth_farthest(
+        helio_depth_farthest(textureLoad(hiz, a, level).r, textureLoad(hiz, vec2<i32>(b.x, a.y), level).r),
+        helio_depth_farthest(textureLoad(hiz, vec2<i32>(a.x, b.y), level).r, textureLoad(hiz, b, level).r));
+    return helio_hiz_occludes(farthest, r.near_z);
+}
+
+// The most pixels a world unit inside the bound covers on the screen, whatever
+// its direction, seen from `eye` through `vp` with `px` pixels a unit of slope.
+// At a point of depth w and distance l that is px / w * l / w (it lies across
+// the view ray, and the screen is slanted to it), taken at the least depth and
+// the greatest distance the bound has. Without a bound (it reaches `near`, or
+// the view is orthographic, which no software raster takes) a huge number.
+fn bound_px_per_unit(b: VgBound, vp: mat4x4<f32>, eye: vec3<f32>, near: f32, px: f32) -> f32 {
+    let forward = vec3<f32>(vp[0][3], vp[1][3], vp[2][3]);
+    let w = dot(forward, b.c) + vp[3][3] - bound_reach(b, forward);
+    if dot(forward, forward) <= 1.0e-12 || !(w > near) { return 3.0e38; }
+    return px / w * ((distance(b.c, eye) + bound_radius(b)) / w);
+}

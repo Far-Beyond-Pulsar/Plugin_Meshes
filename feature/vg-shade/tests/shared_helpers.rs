@@ -1,7 +1,7 @@
 //! The helpers the resolve and the shade share (`shaders/vg_common.wgsl`), run
 //! on the GPU against their CPU twins: the order of the shade's points at sizes
 //! that are not whole tiles (a wrong inverse shades a pixel twice and another
-//! never), and the barycentrics a payload word stands for. Skips (passes) when
+//! never), and the barycentrics a pixel is shaded at. Skips (passes) when
 //! no adapter is available.
 
 mod common;
@@ -22,13 +22,13 @@ fn test_points(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 
 @compute @workgroup_size(1)
-fn test_payload_bary() {
-    let exact = vec3<f32>(0.2, 0.3, 0.5);
-    let hit = vgs_payload_bary(params.flags, exact);
-    let raster = vgs_payload_bary(VGS_BARY_NONE, exact);
+fn test_covered_bary() {
+    if params.pixel_count != 6u { return; }
+    let inside = vgs_covered_bary(vec3<f32>(0.25, 0.25, 0.5));
+    let outside = vgs_covered_bary(vec3<f32>(-3.0, 4.5, -0.5));
     for (var k = 0u; k < 3u; k++) {
-        pixel_program[k] = bitcast<u32>(hit[k]);
-        pixel_program[3u + k] = bitcast<u32>(raster[k]);
+        pixel_program[k] = bitcast<u32>(inside[k]);
+        pixel_program[3u + k] = bitcast<u32>(outside[k]);
     }
 }
 ";
@@ -92,11 +92,8 @@ fn the_shader_helpers_match_their_twins() {
         }
     }
 
-    let hit = cpu_ref::payload_bary([0.25, 0.125, 0.625]);
-    let got = run(&gpu, &module, "test_payload_bary", [0, 0, hit, 0, 0, 0, 0, 0], 6, 1);
-    let expected = [[0.25, 0.125, 0.625], [0.2, 0.3, 0.5]];
-    for (k, (got, want)) in got.iter().zip(expected.iter().flatten()).enumerate() {
-        let got = f32::from_bits(*got);
-        assert!((got - want).abs() < 2.0 / 65535.0, "weight {k}: {got} vs {want}");
-    }
+    let covered = [0, 0, 0, 0, 6, 0, 0, 0];
+    let got = run(&gpu, &module, "test_covered_bary", covered, 6, 1);
+    let got: Vec<f32> = got.into_iter().map(f32::from_bits).collect();
+    assert_eq!(got, [0.25, 0.25, 0.5, 0.0, 1.0, 0.0], "a centre just outside a sliver stays on it");
 }

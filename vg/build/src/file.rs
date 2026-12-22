@@ -18,6 +18,7 @@
 //! ```text
 //! 0                       PageHeader (32 B)
 //! clusters_offset         [GpuCluster; cluster_count]
+//! right after             [GpuClusterBounds; cluster_count] (`PageHeader::bounds_offset`)
 //! position_stream_offset  per-cluster position blocks
 //! attribute_stream_offset per-cluster attribute blocks
 //! index_stream_offset     per-cluster u8 triangle indices (3 per tri, padded to 4)

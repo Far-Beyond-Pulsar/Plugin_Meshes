@@ -675,11 +675,9 @@ impl ApplicationHandler for App {
             .map(str::trim)
         {
             Some("hw") => helio_vg_format::VgMode::ForceHwRaster,
-            Some("nonrt") => helio_vg_format::VgMode::ForceNonRtFallback,
             Some("off") => helio_vg_format::VgMode::Off,
             _ => helio_vg_format::VgMode::Auto,
         };
-        let tier3 = std::env::var_os("VG_STRESS_TIER3").is_some_and(|v| v != "0");
         let page_budget_mb = std::env::var("VG_STRESS_PAGE_MB")
             .ok()
             .and_then(|v| v.trim().parse().ok())
@@ -692,16 +690,11 @@ impl ApplicationHandler for App {
         runtime.set_settings(VgRuntimeSettings {
             tau_px: tau,
             mode,
-            tier3,
             page_budget_mb,
             tile_density_limit,
             ..runtime.settings()
         });
-        println!("[Museum] VG mode {mode:?} (VG_STRESS_MODE=auto|hw|nonrt|off)");
-        println!(
-            "[Museum] Tier 3 dense tiles {} (VG_STRESS_TIER3=1 enables)",
-            if tier3 { "ON" } else { "off" }
-        );
+        println!("[Museum] VG mode {mode:?} (VG_STRESS_MODE=auto|hw|off)");
         println!(
             "[Museum] VG error tolerance tau = {tau} px (VG_STRESS_TAU; - and = keys change it live)"
         );

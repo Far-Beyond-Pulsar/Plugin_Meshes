@@ -557,21 +557,11 @@ test = "crates/renderer/helio/crates/passes/3d/helio-pass-vg-cull/tests/gpu_cull
 status = "verified"
 
 [[pass]]
-crate = "helio-pass-vg-dense"
-in_default_graph = false
-reads = ["materials"]
-owner = "helio-presets (mapping); helio-pass-vg-dense (algorithm)"
-disposition = "keep: Tier 3 over dense tiles, the 3-NonRT depth peel driven from the graph; the 3-RT backend exists and is tested but is not driven from the graph (it needs a CPU instance list and proxy-LOD assets, T13). Execution data only"
-target_contract = "Phase 6; 03-gpu-reflection-and-rendering.md"
-test = "crates/renderer/helio/crates/passes/3d/helio-pass-vg-dense/tests/gpu.rs; plugins/installed/tests/virtual_geometry_acceptance.rs (mode switching)"
-status = "verified"
-
-[[pass]]
 crate = "helio-pass-vg-raster"
 in_default_graph = false
 reads = ["materials"]
 owner = "helio-presets (mapping); helio-pass-vg-raster (algorithm)"
-disposition = "keep: Tier 1 hardware raster by vertex pulling, Tier 2 software micro-raster (64-bit atomic or tiled fallback), the phase-0 Hi-Z build and dense-tile classification, as early/late graph passes over the visible-cluster bins; execution data only"
+disposition = "keep: Tier 1 hardware raster by vertex pulling, Tier 2 software micro-raster (64-bit atomic or tiled fallback), the phase-0 Hi-Z build, as early/late graph passes over the visible-cluster bins; execution data only"
 target_contract = "Phase 6; 03-gpu-reflection-and-rendering.md"
 test = "crates/renderer/helio/crates/passes/3d/helio-pass-vg-raster/tests/gpu_raster.rs; plugins/installed/tests/virtual_geometry_acceptance.rs"
 status = "verified"

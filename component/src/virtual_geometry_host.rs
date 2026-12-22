@@ -854,20 +854,20 @@ fn fallback_key(content: u128, error: f32) -> u128 {
     }
 }
 
-/// The fallback geometry of `lod` (a [`ProxyOptions::fallback`] cut) for a
+/// The fallback geometry of `proxy` (a [`ProxyOptions::fallback`] cut) for a
 /// mesh whose full sections are `full_sections`: classic vertices from the
 /// cut's attribute records, its triangles by section in the full mesh's
 /// section order (a section the cut has no triangles of is empty), so each
 /// section keeps its material slot and its object row.
 fn fallback_geometry(
     key: u128,
-    lod: &helio_vg_stream::ProxyLodCpu,
+    proxy: &helio_vg_stream::ProxyBuild,
     full_sections: &[MeshSection],
 ) -> MeshGeometry {
-    let vertices: Vec<PackedVertex> = lod
+    let vertices: Vec<PackedVertex> = proxy
         .positions
         .iter()
-        .zip(&lod.records)
+        .zip(&proxy.records)
         .map(|(position, record)| {
             let attr = helio_vg_format::VertexAttr::decode(record).unwrap_or(
                 helio_vg_format::VertexAttr {
@@ -895,7 +895,7 @@ fn fallback_geometry(
         .iter()
         .enumerate()
         .map(|(ordinal, section)| {
-            let part = lod.sections.iter().find(|p| p.material == ordinal as u32);
+            let part = proxy.sections.iter().find(|p| p.material == ordinal as u32);
             MeshSection {
                 first_index: part.map_or(0, |p| p.first_index),
                 index_count: part.map_or(0, |p| p.index_count),
@@ -906,7 +906,7 @@ fn fallback_geometry(
     MeshGeometry {
         key: MeshGeometryKey(key),
         vertices: vertices.into(),
-        indices: lod.indices.as_slice().into(),
+        indices: proxy.indices.as_slice().into(),
         sections,
     }
 }
@@ -939,7 +939,7 @@ pub(crate) fn load_fallback(
         .clamp(lo, hi);
     let source = load_stored(&Store::Embedded(path.to_path_buf()), content)?;
     let proxy = helio_vg_stream::build_proxy(&source, &ProxyOptions::fallback(error), None).ok()?;
-    let geometry = fallback_geometry(fallback_key(content, error), proxy.lods.first()?, sections);
+    let geometry = fallback_geometry(fallback_key(content, error), &proxy, sections);
     Some((Arc::new(geometry), error))
 }
 
@@ -974,20 +974,16 @@ fn spawn_cut(
             }
             task.set_phase("Cutting the fallback");
             let result = helio_vg_stream::build_proxy(bytes.as_ref(), &ProxyOptions::fallback(error), None)
-                .and_then(|proxy| {
-                    let lod = proxy
-                        .lods
-                        .first()
-                        .ok_or_else(|| "the cut is empty".to_string())?;
+                .map(|proxy| {
                     tracing::info!(
                         "virtual geometry fallback for {name}: {} triangles of {} at error {:.4} ({:.2} % of its bounding radius {:.3})",
-                        lod.triangle_count(),
+                        proxy.triangle_count(),
                         proxy.source_triangles,
-                        lod.error,
+                        proxy.error,
                         error * 100.0,
                         proxy.radius,
                     );
-                    Ok(fallback_geometry(fallback_key(content, error), lod, &sections))
+                    fallback_geometry(fallback_key(content, error), &proxy, &sections)
                 });
             let _ = tx.send(match result {
                 Ok(geometry) => CutResult::Cut(Arc::new(geometry), error),
@@ -1581,16 +1577,12 @@ mod tests {
             uv1: [0.75, 1.0],
         }
         .encode();
-        let lod = helio_vg_stream::ProxyLodCpu {
+        let proxy = helio_vg_stream::ProxyBuild {
             error: 0.1,
             positions: vec![[0.0; 3], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
             uvs: vec![[0.25, 0.5]; 3],
             records: vec![record; 3],
             indices: vec![0, 1, 2, 0, 2, 1],
-            prim_map: vec![0, 1],
-            clusters: vec![0],
-            cluster_pages: vec![0],
-            pages: vec![0],
             sections: vec![
                 helio_vg_stream::ProxySection {
                     material: 0,
@@ -1603,13 +1595,15 @@ mod tests {
                     index_count: 3,
                 },
             ],
+            source_triangles: 30,
+            radius: 1.0,
         };
         let full = [5, 6, 7].map(|material_slot| MeshSection {
             first_index: 0,
             index_count: 30,
             material_slot,
         });
-        let geometry = fallback_geometry(42, &lod, &full);
+        let geometry = fallback_geometry(42, &proxy, &full);
         assert_eq!(geometry.key, MeshGeometryKey(42));
         assert_eq!(
             geometry
