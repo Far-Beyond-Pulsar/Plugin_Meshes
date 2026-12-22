@@ -641,7 +641,8 @@ impl SceneDerivation for OwnedGeometryPublisher {
             let header = ComposedHeader {
                 tuning: table.clade.tuning.to_gpu(),
                 frame: self.frame,
-                flags: if table.clade.temporal { helio_vg_format::composed::TEMPORAL } else { 0 },
+                flags: helio_vg_format::composed::dither_flags(table.clade.dither)
+                    | if table.clade.temporal { helio_vg_format::composed::TEMPORAL } else { 0 },
                 forced_level: table.clade.force_level,
                 highlight: table.highlight,
             };

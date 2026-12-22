@@ -112,6 +112,14 @@ pub static CLADE: Group = Group {
             "How many times thicker a remaining twig may be drawn. Higher lets more twigs be left out",
         ))),
         advanced(live(number(
+            "thinned_dither",
+            "Thinned Leaf Dither",
+            THINNING,
+            (1.0, 8.0, 0.5),
+            1.0,
+            "Draw this many times the thinned leaves and twigs, each pixel of them only part of the time, so the crown keeps its coverage in finer grain. The upscaler blends the pattern; without one it stands still as a screen door. Higher costs more, about in proportion for the thinned pieces. 1: off",
+        ))),
+        advanced(live(number(
             "force_level",
             "Force Level",
             DEBUG,
@@ -136,6 +144,9 @@ pub struct CladeSettings {
     pub enabled: bool,
     pub tuning: Tuning,
     pub temporal: bool,
+    /// How many times the thinned pieces are drawn, each keeping the matching share of its pixels
+    /// ([`helio_vg_format::composed::dither_flags`]); 1 off.
+    pub dither: f32,
     /// [`helio_vg_format::composed::ComposedHeader::forced_level`]: 0 none, else the level + 1.
     pub force_level: u32,
 }
@@ -162,6 +173,7 @@ impl CladeSettings {
                 max_twig_widen: n("max_twig_widen"),
             },
             temporal: settings.bool("temporal"),
+            dither: n("thinned_dither"),
             force_level: settings.number("force_level").round().clamp(0.0, 8.0) as u32,
         }
     }
@@ -198,7 +210,7 @@ mod tests {
             (now.tuning.solid_error_scale, now.tuning.max_boost, now.tuning.max_twig_widen),
             (t.solid_error_scale, t.max_boost, t.max_twig_widen)
         );
-        assert!(now.enabled && !now.temporal && now.force_level == 0);
+        assert!(now.enabled && !now.temporal && now.dither == 1.0 && now.force_level == 0);
     }
 
     /// The host reads them every frame: none rebuilds the renderer, and each reaches the values.

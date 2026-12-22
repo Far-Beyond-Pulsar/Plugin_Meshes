@@ -3,7 +3,7 @@
 //! own arithmetic: a cluster of which `vg_composed_survives` draws a part is never refused. Runs on
 //! a software adapter; skipped (it says so) where the machine has none: it never takes its GPU.
 
-use helio_vg_format::composed::{cluster_px_per_unit, cluster_survives, part_placed, part_survives, placement_offset, Columns, ComposedHeader, ComposedPart, TEMPORAL};
+use helio_vg_format::composed::{cluster_px_per_unit, cluster_survives, dither_flags, part_keep, part_placed, part_survives, placement_offset, Columns, ComposedHeader, ComposedPart, TEMPORAL};
 
 const CASES: u32 = 8192;
 /// Parts of a case's cluster, after its own row.
@@ -101,11 +101,21 @@ fn cases() -> (Vec<ComposedPart>, Vec<Case>) {
 
 #[test]
 fn the_cluster_test_answers_as_its_cpu_twin_and_never_refuses_a_drawn_part() {
+    check(TEMPORAL);
+}
+
+/// The same with the dither: the wider set, and each part's keep word.
+#[test]
+fn the_dithered_cluster_test_and_keep_words_answer_as_their_cpu_twins() {
+    check(TEMPORAL | dither_flags(2.5));
+}
+
+fn check(flags: u32) {
     let (rows, cases) = cases();
     let header = ComposedHeader {
         tuning: helio_clade_tuning(),
         frame: 77,
-        flags: TEMPORAL,
+        flags,
         ..Default::default()
     };
     let Some((device, queue)) = software_device() else {
@@ -125,6 +135,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
     let c = cases[i];
     let r = VgComposedRef(i * {stride}u, c.offset);
     let row = vg_composed_part(r, 0u);
+    out[{CASES}u * 6u + i] = vg_composed_keep(r, 1u, c.m, c.vp, 1440.0);
     out[i * 6u] = select(0u, 1u, vg_composed_cluster_survives(r, row, c.m, c.vp, 1440.0));
     var drawn = 0u;
     for (var p = 1u; p < {stride}u; p++) {{
@@ -150,7 +161,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
     let mut table: Vec<u8> = bytemuck::bytes_of(&header).to_vec();
     table.extend_from_slice(bytemuck::cast_slice(&rows));
     let (table, inputs) = (upload(&table), upload(bytemuck::cast_slice(&cases)));
-    let size = u64::from(CASES) * 24;
+    // Six words a case, then each case's keep word.
+    let size = u64::from(CASES) * 28;
     let out = device.create_buffer(&wgpu::BufferDescriptor { label: None, size, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
     let staging = device.create_buffer(&wgpu::BufferDescriptor { label: None, size, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
     let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -197,10 +209,16 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
                 assert!((got - want).abs() <= 2.0e-3, "case {i}: a part's point at {got}, the CPU says {want}");
             }
         }
+        let (keep, want_keep) = (data[CASES as usize * 6 + i], part_keep(&header, case.offset, &rows[1], &case.m, &case.vp, 1440.0));
+        // The level follows the pixel size, right to a share of itself; the key is exact.
+        let level = |k: u32| if k == u32::MAX { 32768 } else { (k & 0xffff) as i32 };
+        assert!((level(keep) - level(want_keep)).abs() <= 64, "case {i}: keeps {keep:#x}, the CPU says {want_keep:#x}");
+        assert!(keep == u32::MAX || want_keep == u32::MAX || keep >> 16 == want_keep >> 16, "case {i}");
         kept += usize::from(survives);
         dropped += usize::from(!survives);
     }
-    assert!(kept > 500 && dropped > 500, "{kept} kept, {dropped} dropped");
+    // The wider set drops fewer clusters.
+    assert!(kept > 500 && (flags != TEMPORAL || dropped > 500), "{kept} kept, {dropped} dropped");
     assert!(differ <= 32, "{differ} answers differ from the CPU's");
 }
 
