@@ -324,12 +324,8 @@ impl CasterCull {
             ..Default::default()
         };
         for face in faces.take(regions as usize) {
-            jobs.faces[self.faces.len()] = [
-                face.face as u32,
-                face.gate,
-                face.slice.0,
-                face.slice.1,
-            ];
+            jobs.faces[self.faces.len()] =
+                [face.face as u32, face.gate, face.slice.0, face.slice.1];
             self.faces.push(face.face);
             self.ungated.push(face.gate == 0);
         }

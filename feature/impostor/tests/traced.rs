@@ -675,7 +675,8 @@ fn a_sun_that_casts_no_shadows_builds_no_grid() {
     let traces = |rig: &mut Rig, casts: bool| {
         let mut row = helio_light_api::GpuLight::default();
         row.set_ray_traced_shadows(casts);
-        rig.queue.write_buffer(&rig.light_list, 0, bytemuck::bytes_of(&row));
+        rig.queue
+            .write_buffer(&rig.light_list, 0, bytemuck::bytes_of(&row));
         rig.build(toward);
         let frame = read(&rig.device, &rig.queue, &rig.grid.frame);
         f32::from_bits(frame[3]) > 0.5

@@ -827,6 +827,8 @@ mod tests {
             ("compute_tile_refs", Value::Number(512.0)),
             ("compute_max_per_tile", Value::Number(256.0)),
             ("shadow_early_depth", Value::Bool(true)),
+            ("near_hull", Value::Bool(true)),
+            ("traced_shadows_in_reflections", Value::Bool(true)),
         ];
         for setting in IMPOSTORS.settings {
             assert!(
