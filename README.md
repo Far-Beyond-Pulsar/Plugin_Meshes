@@ -75,7 +75,11 @@ play or scrub it with the animation component beside a `SkeletalMeshComponent`.
   for the instances whose palette changed, keeping the previous positions for
   motion vectors. Every drawer (G-buffer, shadow casters and transmittance,
   forward, transparent, selection) reads it through `//!use mesh_skinning`;
-  no drawer blends a palette.
+  no drawer blends a palette. It skins what the camera frames or rays trace,
+  and what only its shadow shows: the shadow cull marks which skinned casters
+  reach a live shadow face (`SKIN_SHADOW_REACH`) and the cache reads that
+  back a few frames later. When the cache is full, instances in view win and a
+  shadow-only one casts its rest pose.
 - **The ray-traced scene**: the engine world's (`meshes_component::ray_scene`,
   static and skinned meshes; a skinned instance has its own deforming BLAS,
   refit from the cache under a triangle budget a frame) and the standalone
