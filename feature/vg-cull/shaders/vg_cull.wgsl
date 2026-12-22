@@ -1276,8 +1276,8 @@ fn try_cluster(inst: u32, cs: u32, ic: InstCtx) {
         if report_on() { report_add(VGC_RP_CLUSTERS_THINNED, 1u); }
         return;
     }
+    let job = vec2<u32>(inst, (2u << 30u) | cs);
     if tested {
-        let job = vec2<u32>(inst, (2u << 30u) | cs);
         let key = cluster_key(ic.key, job, c);
         let pol = occlusion_policy(key, cw, rw);
         if pol == POLICY_DEFER && defer_job(job) { return; }
