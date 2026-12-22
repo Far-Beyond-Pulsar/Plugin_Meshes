@@ -312,7 +312,7 @@ impl Rig {
         );
         let casters: Vec<u32> = (0..rows).flat_map(|i| [3, 1, 0, 0, i]).collect();
         let casters = init(&device, bytemuck::cast_slice(&casters), storage);
-        let caster_counts = init(&device, bytemuck::cast_slice(&[rows, 0, 0, 0, 0, 0]), storage);
+        let caster_counts = init(&device, bytemuck::cast_slice(&[rows, 0, 0, 0, 0, 0, 0]), storage);
         let stats = init(
             &device,
             &vec![0u8; helio_core::stats::CAPACITY as usize * 4],
@@ -614,6 +614,10 @@ fn the_grid_builds_again_when_the_casters_move_to_other_instance_rows() {
         .write_buffer(&rig.caster_counts, 20, bytemuck::bytes_of(&0x1234_5678u32));
     assert_eq!(rig.build(toward)[7], 2, "the casters moved rows");
     assert_eq!(rig.build(toward)[7], 2, "and the new grid is kept");
+    // A static caster moved in place: word 6.
+    rig.queue
+        .write_buffer(&rig.caster_counts, 24, bytemuck::bytes_of(&1u32));
+    assert_eq!(rig.build(toward)[7], 3, "a caster was moved");
 }
 
 /// Casters of one sparse atlas stacked on one spot, so their cells list far more than a lookup walks and a ray

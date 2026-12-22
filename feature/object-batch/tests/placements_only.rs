@@ -473,3 +473,52 @@ fn a_re_sort_of_the_same_static_casters_changes_their_order_word() {
     );
     assert_ne!(swapped[5], counts[5], "the order word does");
 }
+
+/// A placement run re-gathers a moved object without a re-sort, so nothing in the
+/// caster lists changes: `SHADOW_CASTER_COUNTS[6]` is what tells a reader that
+/// keeps where the static casters stand (the impostors' traced shadow grid) to
+/// read them again. A movable object, or a run that moves nothing, leaves it.
+#[test]
+fn a_moved_static_caster_raises_the_static_move_count() {
+    let Some((device, queue)) = device() else {
+        eprintln!("GPU_VALIDATION_SKIPPED_NO_ADAPTER: object batch static moves");
+        return;
+    };
+    use wgpu::util::DeviceExt;
+    let mut rng = Rng(0x2277);
+    let mut base = rows(&mut rng, 2);
+    base[0].flags = 0;
+    base[1].flags = helio_mesh_api::INSTANCE_FLAG_MOVABLE;
+    let materials_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: None,
+        contents: bytemuck::cast_slice(&vec![materials()[0]; 32]),
+        usage: wgpu::BufferUsages::STORAGE,
+    });
+    let buffer = |rows: &[StaticObjectComponent]| {
+        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None,
+            contents: bytemuck::cast_slice(rows),
+            usage: wgpu::BufferUsages::STORAGE,
+        })
+    };
+    let mut pass = ObjectBatchPass::new(&device);
+    pass.run_once_for_testing(&device, &queue, &buffer(&base), &materials_buf, 2);
+    let moves = |pass: &ObjectBatchPass| -> u32 {
+        let counts: Vec<u32> =
+            bytemuck::pod_collect_to_vec(&read(&device, &queue, pass.shadow_counts_buffer()));
+        counts[6]
+    };
+    assert_eq!(moves(&pass), 0);
+
+    let mut rows = base.clone();
+    let mut run = |pass: &mut ObjectBatchPass, rows: &[StaticObjectComponent]| {
+        pass.run_placements_for_testing(&device, &queue, &buffer(rows), &materials_buf);
+        moves(pass)
+    };
+    assert_eq!(run(&mut pass, &rows), 0, "nothing moved");
+    rows[1].transform = translation(4.0, 0.0, 0.0);
+    assert_eq!(run(&mut pass, &rows), 0, "a movable object");
+    rows[0].transform = translation(0.0, 0.0, 7.0);
+    assert_eq!(run(&mut pass, &rows), 1, "a static one");
+    assert_eq!(run(&mut pass, &rows), 1, "once a move");
+}
