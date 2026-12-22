@@ -116,7 +116,7 @@ use pulsar_scenedb::gpu::{GpuMirrorHandle, SceneGpuStore, VarLenHandle};
 use pulsar_scenedb::{ChangeCursor, ChangeRead, ComponentChange, Entity, World};
 
 use crate::components::{
-    MeshGeometryKey, SkeletalMeshComponent, StaticMeshComponent, StaticMeshDraw,
+    MeshGeometryKey, MeshSectionDraw, SkeletalMeshComponent, StaticMeshComponent, StaticMeshDraw,
 };
 use crate::canopy_scene::{CanopyTail, TailKey, BOX_INDICES, BOX_VERTICES, VOLUME_MASK};
 use crate::mesh_materials::MeshMaterials;
@@ -1226,9 +1226,46 @@ impl WorldRayScene {
         pulsar_scene_model::hierarchy_transform::world_matrix_of(world, owner).ok_or(Skip::Disabled)
     }
 
+    /// The sections of a mesh of `index_count` indices a ray meets, each with
+    /// the material instance and surface of its own slot: all but the empty
+    /// ones and the blended ones ([`Skip::Glass`] when none is left).
+    fn traced_sections(
+        &mut self,
+        world: &World,
+        mirror: &GpuMirrorHandle,
+        entity: Entity,
+        sections: impl IntoIterator<Item = MeshSectionDraw>,
+        index_count: u32,
+    ) -> Result<Vec<(MeshSectionDraw, Entity, Surface)>, Skip> {
+        let Some(instances) = world.get::<MeshMaterials>(entity) else {
+            return Err(Skip::NoMaterials);
+        };
+        let mut traced = Vec::new();
+        for section in sections {
+            if section.index_count == 0
+                || section.first_index as u64 + section.index_count as u64 > index_count as u64
+            {
+                continue;
+            }
+            let material = *instances
+                .0
+                .get(section.material_slot as usize)
+                .ok_or(Skip::NoMaterials)?;
+            let surface = self
+                .surface(world, mirror, material)
+                .ok_or(Skip::NoMaterials)?;
+            if !surface.blended {
+                traced.push((section, material, surface));
+            }
+        }
+        if traced.is_empty() {
+            return Err(Skip::Glass);
+        }
+        Ok(traced)
+    }
+
     /// What the skinned mesh `entity` traces now: its traced sections, from
-    /// the skin cache (every section draws with the mesh's first material,
-    /// as its draw rows do).
+    /// the skin cache.
     #[allow(clippy::too_many_arguments)]
     fn trace_skinned(
         &mut self,
@@ -1254,46 +1291,27 @@ impl WorldRayScene {
         let Some(skin) = skins.instance(entity) else {
             return Err(Skip::Unmirrored);
         };
-        let Some(instances) = world.get::<MeshMaterials>(entity) else {
-            return Err(Skip::NoMaterials);
-        };
-        let material = *instances.0.first().ok_or(Skip::NoMaterials)?;
-        let surface = self
-            .surface(world, mirror, material)
-            .ok_or(Skip::NoMaterials)?;
-        if surface.blended {
-            return Err(Skip::Glass);
-        }
-        let sections: Vec<_> = mesh
-            .mesh_sections
-            .iter()
-            .filter(|s| {
-                s.index_count > 0
-                    && u64::from(s.first_index) + u64::from(s.index_count)
-                        <= u64::from(indices.count)
-            })
-            .collect();
-        if sections.is_empty() {
-            return Err(Skip::Unloaded);
-        }
-        let opaque = surface.flags & RAY_INSTANCE_MASKED == 0 && surface.sheet.is_none();
+        let sections = self.traced_sections(
+            world,
+            mirror,
+            entity,
+            mesh.mesh_sections.iter().map(Into::into),
+            indices.count,
+        )?;
         let (center, radius) = world_sphere(world_matrix, mesh.bounds_local);
         Ok(Traced {
             key: BlasKey::Skinned {
                 entity: entity_bits(entity),
                 geometry: mesh.geometry_key.0,
-                sections: sections
-                    .iter()
-                    .map(|s| (s.first_index, s.index_count, opaque))
-                    .collect(),
+                sections: segments_of(&sections),
             },
             rows: sections
                 .iter()
-                .map(|s| RayInstance {
+                .map(|(s, material, surface)| RayInstance {
                     first_index: indices.offset + s.first_index,
                     base_vertex: skin.mesh_vertex,
                     flags: RAY_INSTANCE_SKINNED | surface.flags,
-                    material: row_of(material),
+                    material: row_of(*material),
                     transmission: surface.sheet.unwrap_or([0.0; 3]),
                     instance: 0,
                     skinned_vertex: skin.cache_vertex,
@@ -1302,7 +1320,7 @@ impl WorldRayScene {
                     _pad: 0,
                 })
                 .collect(),
-            materials: vec![material; sections.len()],
+            materials: sections.iter().map(|(_, material, _)| *material).collect(),
             world: world_matrix,
             movable: true,
             space: 0,
@@ -1312,7 +1330,10 @@ impl WorldRayScene {
                 Source::Skinned {
                     first_index: indices.offset,
                 },
-                sections.iter().map(|s| u64::from(s.index_count / 3)).sum(),
+                sections
+                    .iter()
+                    .map(|(s, _, _)| u64::from(s.index_count / 3))
+                    .sum(),
             ),
             center,
             radius,
@@ -1355,31 +1376,13 @@ impl WorldRayScene {
         {
             return Err(Skip::Unmirrored);
         }
-        let Some(instances) = world.get::<MeshMaterials>(entity) else {
-            return Err(Skip::NoMaterials);
-        };
-        // The traced sections: each with its material instance and surface.
-        let mut sections = Vec::new();
-        for section in StaticMeshDraw::of(mesh).sections {
-            if section.index_count == 0
-                || section.first_index as u64 + section.index_count as u64 > indices.count as u64
-            {
-                continue;
-            }
-            let material = *instances
-                .0
-                .get(section.material_slot as usize)
-                .ok_or(Skip::NoMaterials)?;
-            let surface = self
-                .surface(world, mirror, material)
-                .ok_or(Skip::NoMaterials)?;
-            if !surface.blended {
-                sections.push((section, material, surface));
-            }
-        }
-        if sections.is_empty() {
-            return Err(Skip::Glass);
-        }
+        let sections = self.traced_sections(
+            world,
+            mirror,
+            entity,
+            StaticMeshDraw::of(mesh).sections,
+            indices.count,
+        )?;
         let row =
             |first_index, base_vertex, flags, material: Entity, surface: &Surface| RayInstance {
                 first_index,
@@ -1394,16 +1397,7 @@ impl WorldRayScene {
                 _pad: 0,
             };
         let movable = movability.can_move();
-        let traced_sections = sections
-            .iter()
-            .map(|(s, _, surface)| {
-                (
-                    s.first_index,
-                    s.index_count,
-                    surface.flags & RAY_INSTANCE_MASKED == 0 && surface.sheet.is_none(),
-                )
-            })
-            .collect();
+        let traced_sections = segments_of(&sections);
         // A deforming mesh: its own BLAS, and its geometry's content hashes
         // (positions, topology), taken when it changes, decide whether it is
         // refit or rebuilt, as the standalone projection does. A rigid mesh
@@ -2328,6 +2322,21 @@ fn world_sphere(matrix: DMat4, local: [f32; 4]) -> (DVec3, f64) {
         .max(matrix.y_axis.truncate().length())
         .max(matrix.z_axis.truncate().length());
     (center, r.max(0.0) * scale)
+}
+
+/// The BLAS segments of traced `sections` ([`BlasKey`]): first index
+/// (mesh-relative), index count and opacity each.
+fn segments_of(sections: &[(MeshSectionDraw, Entity, Surface)]) -> Vec<(u32, u32, bool)> {
+    sections
+        .iter()
+        .map(|(s, _, surface)| {
+            (
+                s.first_index,
+                s.index_count,
+                surface.flags & RAY_INSTANCE_MASKED == 0 && surface.sheet.is_none(),
+            )
+        })
+        .collect()
 }
 
 /// An entity as a key's bits (index and generation).

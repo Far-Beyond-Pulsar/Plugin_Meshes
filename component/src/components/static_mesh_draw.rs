@@ -63,6 +63,19 @@ pub struct MeshSectionDraw {
 // SAFETY: `#[repr(C)]`, four `u32`s and four `f32`s, no padding.
 unsafe impl pulsar_scenedb::page::Pod for MeshSectionDraw {}
 
+impl From<&MeshSection> for MeshSectionDraw {
+    /// The section with its own material slot, bounded by its instance.
+    fn from(section: &MeshSection) -> Self {
+        Self {
+            first_index: section.first_index,
+            index_count: section.index_count,
+            material_slot: section.material_slot,
+            _pad: 0,
+            bounds: [0.0; 4],
+        }
+    }
+}
+
 /// The derived per-instance draw data; see the module doc.
 #[derive(SceneStore, Clone, Debug)]
 pub struct StaticMeshDraw {
@@ -106,11 +119,10 @@ impl StaticMeshDraw {
             .iter()
             .enumerate()
             .map(|(index, section)| MeshSectionDraw {
-                first_index: section.first_index,
-                index_count: section.index_count,
-                material_slot: section.material_slot,
-                _pad: 0,
-                bounds: tiles.as_ref().map_or([0.0; 4], |tiles| tiles.spheres[index]),
+                bounds: tiles
+                    .as_ref()
+                    .map_or([0.0; 4], |tiles| tiles.spheres[index]),
+                ..section.into()
             })
             .collect();
         let mut flags = 0;
