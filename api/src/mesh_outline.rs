@@ -27,14 +27,14 @@ impl MeshOutline {
         positions: impl Fn(u32) -> Option<[f32; 3]>,
         indices: &[u32],
     ) -> Option<Self> {
-        let corners = |triangle: &[u32]| -> Option<[Vec3; 3]> {
+        let corners = |triangle: &[u32; 3]| -> Option<[Vec3; 3]> {
             let mut out = [Vec3::ZERO; 3];
             for (corner, index) in out.iter_mut().zip(triangle) {
                 *corner = Vec3::from(positions(*index)?);
             }
             out.iter().all(|p| p.is_finite()).then_some(out)
         };
-        let triangles = || indices.chunks_exact(3).filter_map(corners);
+        let triangles = || indices.as_chunks::<3>().0.iter().filter_map(corners);
         let mut low = Vec3::INFINITY;
         let mut high = Vec3::NEG_INFINITY;
         for p in triangles().flatten() {

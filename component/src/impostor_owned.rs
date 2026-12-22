@@ -33,7 +33,7 @@ type Resolved = Arc<OnceLock<Result<LoadedSource, String>>>;
 /// A loaded mesh as a component outside any world, and its outline (made with it, on the
 /// worker: it reads every triangle).
 #[derive(Debug)]
-struct LoadedSource {
+pub(crate) struct LoadedSource {
     mesh: StaticMeshComponent,
     outline: Option<Arc<MeshOutline>>,
 }
