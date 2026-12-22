@@ -304,6 +304,17 @@ pub fn content_report(world: &World) -> serde_json::Value {
 }
 
 pub fn meshes_read_time(world: &World) -> bool {
+    // The host asks again whenever a component it watches changes, which a
+    // level load does every frame. Instances are shared, so look at the
+    // materials first: with none that reads the clock no mesh can, and the
+    // meshes are not walked.
+    profiling::profile_scope!("meshes: animated check");
+    let timed = world
+        .query::<&helio_mats::instance::MaterialInstanceComponent>()
+        .any(|(_, instance)| instance.reads_time());
+    if !timed {
+        return false;
+    }
     world
         .query::<&StaticMeshComponent>()
         .filter(|(instance, _)| pulsar_scene_model::attachments::is_enabled(world, *instance))
