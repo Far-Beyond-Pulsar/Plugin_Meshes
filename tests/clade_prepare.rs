@@ -100,7 +100,7 @@ fn projects_with_the_same_plant_and_other_settings_share_its_cook() {
     assert_eq!(prepare(&first, &first_source), 0, "a current plant is no work");
 
     let changed = change_every_project_setting();
-    for key in ["clade.pixel_error", "clade.max_boost", "clade.temporal"] {
+    for key in ["clade.level_error", "clade.max_boost", "clade.temporal"] {
         assert!(changed.iter().any(|k| k == key), "{key} was not changed: {changed:?}");
     }
     for owner in ["rendering.", "impostors."] {
