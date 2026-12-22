@@ -59,6 +59,27 @@ pub struct AtlasMap {
     pub levels: Vec<Vec<u8>>,
 }
 
+/// The most texels a side of a frame the coarse levels keep: what an atlas
+/// that is not wanted, or does not fit the memory budget, still holds.
+pub const COARSE_SQUARE: u32 = 64;
+
+/// The finest level of the always-resident coarse tier of an atlas of `desc`:
+/// the levels before it can be left off ([`AtlasTexels::from_level`]). Only as
+/// far as the frame and square divide exactly, so the atlas without them has
+/// the same geometry.
+pub fn coarsest_base(desc: &ImpostorDesc) -> u32 {
+    let mut base = 0;
+    while base + 1 < desc.mips
+        && (desc.square >> base) > COARSE_SQUARE
+        && [desc.square, desc.frame[0], desc.frame[1]]
+            .iter()
+            .all(|side| side % (2 << base) == 0)
+    {
+        base += 1;
+    }
+    base
+}
+
 /// An atlas's maps as uploaded ([`crate::AtlasGpu`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct AtlasTexels {
@@ -92,6 +113,56 @@ impl AtlasTexels {
                     .collect(),
             }),
         }
+    }
+
+    /// The atlas without its `base` finest levels: the same views and
+    /// geometry at a lower resolution, so nothing that reads it knows. `base`
+    /// is at most [`coarsest_base`].
+    pub fn from_level(&self, base: u32) -> Self {
+        let base = base.min(coarsest_base(&self.desc));
+        if base == 0 {
+            return self.clone();
+        }
+        Self {
+            desc: Self::desc_from(&self.desc, base),
+            // In frame uv, so they hold for any level.
+            bounds: self.bounds.clone(),
+            maps: self.maps.each_ref().map(|map| AtlasMap {
+                format: map.format,
+                first_level: map.first_level.saturating_sub(base),
+                levels: map
+                    .levels
+                    .iter()
+                    .skip(base.saturating_sub(map.first_level) as usize)
+                    .cloned()
+                    .collect(),
+            }),
+        }
+    }
+
+    /// The shape of [`Self::from_level`] without making it.
+    pub fn desc_from(desc: &ImpostorDesc, base: u32) -> ImpostorDesc {
+        let base = base.min(coarsest_base(desc));
+        ImpostorDesc {
+            frame: desc.frame.map(|side| side >> base),
+            square: desc.square >> base,
+            mips: desc.mips - base,
+            ..*desc
+        }
+    }
+
+    /// Bytes of [`Self::from_level`] without making it.
+    pub fn bytes_from(&self, base: u32) -> u64 {
+        let base = base.min(coarsest_base(&self.desc));
+        self.maps
+            .iter()
+            .flat_map(|map| {
+                map.levels
+                    .iter()
+                    .skip(base.saturating_sub(map.first_level) as usize)
+            })
+            .map(|level| level.len() as u64)
+            .sum()
     }
 
     /// Bytes of every map's levels.
@@ -185,6 +256,52 @@ mod tests {
         let mut t = AtlasTexels::raw(&impostor(16, 2));
         t.maps[1].levels[1].pop();
         assert!(t.validate().is_err());
+    }
+
+    #[test]
+    fn leaving_off_fine_levels_keeps_the_geometry_and_the_coarse_texels() {
+        let t = AtlasTexels::raw(&impostor(256, 4));
+        assert_eq!(coarsest_base(&t.desc), 2, "down to 64 texels a frame");
+        let coarse = t.from_level(2);
+        assert_eq!(coarse.desc.square, 64);
+        assert_eq!(coarse.desc.frame, [64, 64]);
+        assert_eq!(coarse.desc.mips, 2);
+        assert_eq!(coarse.desc.half_extent(), t.desc.half_extent());
+        coarse.validate().unwrap();
+        for map in 0..MAPS {
+            assert_eq!(coarse.maps[map].levels, t.maps[map].levels[2..]);
+        }
+        assert_eq!(coarse.bytes(), t.bytes_from(2));
+        assert_eq!(t.bytes_from(0), t.bytes());
+        assert!(t.bytes_from(2) * 8 < t.bytes());
+        assert_eq!(
+            t.from_level(9),
+            coarse,
+            "never coarser than the coarse tier"
+        );
+    }
+
+    #[test]
+    fn a_compressed_atlas_left_off_a_level_keeps_the_material_map_whole() {
+        let mut t = AtlasTexels::raw(&impostor(256, 4));
+        // As the host compresses it: the material map starts a level down.
+        t.maps[MAP_SURFACE].first_level = 1;
+        t.maps[MAP_SURFACE].levels.remove(0);
+        let coarse = t.from_level(1);
+        assert_eq!(coarse.surface_level(), 0);
+        assert_eq!(coarse.maps[MAP_SURFACE].levels, t.maps[MAP_SURFACE].levels);
+        coarse.validate().unwrap();
+        assert_eq!(coarse.bytes(), t.bytes_from(1));
+    }
+
+    #[test]
+    fn a_frame_that_does_not_divide_keeps_its_levels() {
+        let mut desc = impostor(256, 4).desc;
+        desc.frame = [255, 256];
+        assert_eq!(coarsest_base(&desc), 0);
+        desc.mips = 1;
+        desc.frame = [256, 256];
+        assert_eq!(coarsest_base(&desc), 0);
     }
 
     #[test]

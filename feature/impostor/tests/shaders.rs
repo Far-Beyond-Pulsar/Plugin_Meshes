@@ -1,6 +1,8 @@
 //! The frame shaders compose and validate.
 
-use helio_pass_impostor::pass::{conservative_draw_source, cull_source, draw_source, snippets};
+use helio_pass_impostor::pass::{
+    conservative_draw_source, cull_source, demand_source, draw_source, snippets,
+};
 use helio_pass_impostor::{shadow_snippets, shadow_source};
 
 fn validate(name: &str, source: &str) {
@@ -22,6 +24,11 @@ fn validate_resolved(name: &str, source: &str) {
 #[test]
 fn the_cull_shader_is_valid() {
     validate("impostor_cull", cull_source());
+}
+
+#[test]
+fn the_demand_shader_is_valid() {
+    validate("impostor_demand", demand_source());
 }
 
 #[test]

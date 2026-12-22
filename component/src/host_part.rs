@@ -309,6 +309,7 @@ impl RenderHostPart for MeshesHostPart {
                 .runtime()
                 .set_traced_rate(live.traced_shadow_block);
             self.impostors.set_bake_settings(live.bake);
+            self.impostors.set_mip_bias(live.march.mip_bias);
             self.findings.update(
                 &live,
                 clade.enabled,
