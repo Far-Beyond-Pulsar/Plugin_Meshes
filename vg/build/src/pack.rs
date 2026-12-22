@@ -132,8 +132,8 @@ fn encode_cluster(dag: &Dag, ci: usize, attrs: &[u8], stride: usize, lat: &Latti
     let c = &dag.clusters[ci];
     let mut verts: Vec<u32> = Vec::new();
     let mut idx = Vec::with_capacity(c.tris.len() * 3 + 3);
-    for t in &c.tris {
-        for &v in t {
+    for t in helio_vg_codec::walk(&c.tris) {
+        for v in t {
             let li = match verts.iter().position(|&x| x == v) {
                 Some(p) => p,
                 None => {
@@ -312,7 +312,7 @@ pub fn write_vgeo(
     let lat = Lattice { origin: lo, step };
 
     // ── encode clusters ────────────────────────────────────────────────────
-    let mut enc: Vec<Enc> = (0..dag.clusters.len())
+    let enc: Vec<Enc> = (0..dag.clusters.len())
         .into_par_iter()
         .map(|ci| encode_cluster(dag, ci, attrs, stride, &lat))
         .collect();
@@ -368,8 +368,6 @@ pub fn write_vgeo(
     // Group-ref ids follow page order.
     let mut group_id = vec![NONE; dag.groups.len()];
     let mut refs: Vec<GpuGroupRef> = Vec::with_capacity(dag.groups.len());
-    let mut dir: Vec<PageDirEntry> = Vec::with_capacity(pages.len());
-    let mut cluster_total = 0u32;
     let mut group_page = vec![0u32; dag.groups.len()];
 
     // Assign every group its ref id first: a cluster stores the ref of the
@@ -479,13 +477,7 @@ pub fn write_vgeo(
     }
     deps_csr.push(deps_flat.len() as u32);
     let deps_end = page_deps_offset + (deps_csr.len() + deps_flat.len()) * 4;
-    let pages_offset = align(deps_end, 4096);
-    let total = pages_offset + pages.len() * PAGE_BYTES as usize;
-    if total > u32::MAX as usize {
-        return Err(BuildError::FileTooLarge);
-    }
-    let mut out = vec![0u8; total];
-    for (pid, groups) in pages.iter().enumerate() {
+    let stored: Vec<(Vec<u8>, PageDirEntry)> = pages.par_iter().enumerate().map(|(pid, groups)| {
         // Page-local cluster order: groups in packing order, each group's
         // clusters contiguous (that is what a GpuGroupRef addresses).
         let mut members: Vec<usize> = Vec::new();
@@ -501,7 +493,7 @@ pub fn write_vgeo(
         let end = idx_off + members.iter().map(|&c| enc[c].idx.len()).sum::<usize>();
         debug_assert!(end <= PAGE_BYTES as usize);
 
-        let page = &mut out[pages_offset + pid * PAGE_BYTES as usize..][..PAGE_BYTES as usize];
+        let mut page = vec![0u8; PAGE_BYTES as usize];
         let hdr = PageHeader {
             magic: PAGE_MAGIC,
             version: FORMAT_VERSION,
@@ -516,7 +508,7 @@ pub fn write_vgeo(
         let (mut po, mut ao, mut io) = (pos_off, attr_off, idx_off);
         let (mut min_l, mut max_l) = (u32::MAX, 0u32);
         for (slot, &ci) in members.iter().enumerate() {
-            let e = std::mem::take(&mut enc[ci]); // free scratch as pages are written
+            let e = &enc[ci];
             let c = &dag.clusters[ci];
             let mut pos = e.pos.clone();
             pos[16..20].copy_from_slice(&(ao as u32).to_le_bytes());
@@ -560,18 +552,29 @@ pub fn write_vgeo(
             min_l = min_l.min(c.level);
             max_l = max_l.max(c.level);
         }
-        cluster_total += n as u32;
-        dir.push(PageDirEntry {
+        let coded = helio_vg_codec::encode_page(&page);
+        let entry = PageDirEntry {
             file_offset: 0,
+            stored_bytes: coded.len() as u32,
             cluster_count: n as u32,
-            min_level: min_l,
-            max_level: max_l,
-        });
-    }
+            levels: PageDirEntry::pack_levels(min_l, max_l),
+        };
+        (coded, entry)
+    }).collect();
 
-    for (i, d) in dir.iter_mut().enumerate() {
-        d.file_offset = (pages_offset + i * PAGE_BYTES as usize) as u32;
+    let pages_offset = deps_end;
+    let total = pages_offset + stored.iter().map(|(coded, _)| coded.len()).sum::<usize>();
+    if total > u32::MAX as usize {
+        return Err(BuildError::FileTooLarge);
     }
+    let mut out = vec![0u8; pages_offset];
+    out.reserve_exact(total - pages_offset);
+    let mut dir: Vec<PageDirEntry> = Vec::with_capacity(stored.len());
+    for (coded, entry) in stored {
+        dir.push(PageDirEntry { file_offset: out.len() as u32, ..entry });
+        out.extend_from_slice(&coded);
+    }
+    let cluster_total = dir.iter().map(|d| d.cluster_count).sum();
 
     let bounds = root_bounds(dag);
     let header = VgeoHeader {

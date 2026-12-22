@@ -44,6 +44,7 @@ draw phases and api crates.
 | `helio-mesh-host` | `host/` | The meshes' SceneDB components and ray-tracing projection for standalone Helio hosts (pulsar.meshes): the plugin's examples, tests, web and Android demos. Engines register their own components. |
 | `helio-snapshot` | `snapshot/` | Headless snapshot renderer for Helio — loads a model file, renders one frame, saves a PNG |
 | `helio-vg-build` | `vg/build/` | Virtual geometry cluster-DAG builder and .vgeo writer/reader (pure CPU, no GPU dependencies) |
+| `helio-vg-codec` | `vg/codec/` | How a virtual geometry page is stored in a .vgeo file: lossless coding of the page the GPU reads |
 | `helio-vg-format` | `vg/format/` | Virtual geometry cluster/page/hierarchy formats shared by the offline builder, streamer and GPU passes |
 | `helio-vg-stream` | `vg/stream/` | Virtual geometry page streaming: GPU page pool, residency table, request readback, upload scheduler |
 | `helio-web-demos` | `web-demos/` | The meshes plugin's scenes compiled to WASM, one feature per demo; `cargo run --bin web` builds every demo and serves them |

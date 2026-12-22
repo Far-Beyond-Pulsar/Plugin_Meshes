@@ -280,9 +280,11 @@ fn cut_is_exact_on_a_real_asset_fully_resident_and_under_streaming_churn() {
     assert_eq!(src.hierarchy().unwrap(), r.nodes);
     assert_eq!(src.group_refs().unwrap(), r.group_refs);
     assert_eq!(src.page_deps().unwrap(), r.page_deps);
+    let page = src.read_page(1).unwrap();
+    assert_eq!(page.len(), PAGE_BYTES as usize);
     assert_eq!(
-        src.read_page(1).unwrap(),
-        bytes[r.page_dir[1].file_offset as usize..][..PAGE_BYTES as usize]
+        bytemuck::pod_read_unaligned::<PageHeader>(&page[..32]),
+        r.page(1).unwrap().header
     );
     let q = src.quant();
     assert_eq!((q.origin, q.step), (r.meta.origin, r.meta.step));

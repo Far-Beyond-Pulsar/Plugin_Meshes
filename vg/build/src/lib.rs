@@ -43,7 +43,7 @@ mod wasm_cpp_alloc;
 
 pub use dag::{build_dag, ClusterNode, Dag, Group, Stage, NONE};
 pub use file::{
-    DecodedCluster, PageDirEntry, Projection, SelectedCluster, VgeoMeta, LATTICE_BITS, LATTICE_MAX,
+    DecodedCluster, Projection, SelectedCluster, VgeoMeta, LATTICE_BITS, LATTICE_MAX,
     POS_BLOCK_HEADER_WORDS,
 };
 pub use math::sphere_contains;

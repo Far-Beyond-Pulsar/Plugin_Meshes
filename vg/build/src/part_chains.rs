@@ -1172,6 +1172,11 @@ mod tests {
             }
         }
         for list in wanted.values_mut().chain(found.values_mut()) {
+            // The builder may turn a triangle (same winding, another first corner).
+            for t in list.iter_mut() {
+                let first = (0..3).min_by_key(|&k| t[k]).unwrap();
+                t.rotate_left(first);
+            }
             list.sort_unstable();
         }
         assert_eq!(found, wanted, "every (part, level) triangle exactly once, under its own row");

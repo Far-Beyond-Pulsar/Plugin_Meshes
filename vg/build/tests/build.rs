@@ -436,16 +436,18 @@ fn round_trip() {
     assert_eq!(r.nodes.len(), a.node_count as usize);
     assert_eq!(r.group_refs.len(), a.group_count as usize);
     assert!(a.root_page_count >= 1 && a.root_page_count <= a.page_count);
-    assert_eq!(
-        (bytes.len() - r.header.pages_offset as usize) % PAGE_BYTES as usize,
-        0
-    );
-    assert_eq!(r.header.pages_offset % 4096, 0);
+    // Stored pages lie one after another and fill the file.
+    let mut end = r.header.pages_offset;
+    for e in &r.page_dir {
+        assert_eq!(e.file_offset, end);
+        end += e.stored_bytes;
+    }
+    assert_eq!(end as usize, bytes.len());
 
     // Root level comes first: page 0 holds only the coarsest levels.
     let first = r.page_dir[0];
     let last = *r.page_dir.last().unwrap();
-    assert!(first.min_level >= last.max_level || r.page_dir.len() == 1);
+    assert!(first.min_level() >= last.max_level() || r.page_dir.len() == 1);
 
     let mut seen_clusters = 0;
     let mut leaf_tris = Vec::new();
@@ -719,4 +721,36 @@ fn page_deps_cover_every_parent_page() {
             assert!(d.iter().all(|&x| (x as usize) < p));
         }
     }
+}
+
+/// The file of a mesh with real attribute records stays within the plan's
+/// budget, 20 bytes a source triangle, with every level of detail in it
+/// (about twice the source's triangles).
+#[test]
+fn a_file_takes_twenty_bytes_a_source_triangle_at_most() {
+    let mut mesh = torus(192, 96);
+    let uv: Vec<[f32; 2]> = mesh
+        .attributes
+        .chunks_exact(8)
+        .map(|b| [0, 4].map(|k| f32::from_le_bytes(b[k..k + 4].try_into().unwrap())))
+        .collect();
+    mesh.attributes = uv
+        .iter()
+        .flat_map(|uv| {
+            let (a, b) = (uv[0] * std::f32::consts::TAU, uv[1] * std::f32::consts::TAU);
+            VertexAttr {
+                normal: [b.cos() * a.cos(), b.sin(), b.cos() * a.sin()],
+                tangent: [-a.sin(), 0.0, a.cos()],
+                bitangent_sign: 1.0,
+                uv0: *uv,
+                uv1: *uv,
+            }
+            .encode()
+        })
+        .collect();
+    mesh.stride = ATTR_STRIDE as usize;
+    let bytes = build_vgeo(&mesh.input(), &opts()).unwrap();
+    let per_triangle = bytes.len() as f64 / mesh.tri_count() as f64;
+    println!("{per_triangle:.2} bytes a source triangle");
+    assert!(per_triangle <= 20.0, "{per_triangle:.2} bytes a source triangle");
 }

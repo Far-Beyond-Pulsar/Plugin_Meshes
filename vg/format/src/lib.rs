@@ -352,7 +352,8 @@ pub const PAGE_MAGIC: [u8; 4] = *b"VGPG";
 /// 5: the asset header lost the never-read `LodTable`.
 /// 6: each cluster's own box and longest edge ([`GpuClusterBounds`]).
 /// 7: a box of what is below each child of a hierarchy node ([`GpuNodeBox`]).
-pub const FORMAT_VERSION: u32 = 7;
+/// 8: pages are stored coded (`helio-vg-codec`), found through the page directory.
+pub const FORMAT_VERSION: u32 = 8;
 
 // ── Cluster ─────────────────────────────────────────────────────────────────
 
@@ -920,6 +921,31 @@ pub struct VgeoHeader {
     pub group_refs_offset: u32,
     pub page_dir_offset: u32,
     pub pages_offset: u32,
+}
+
+/// Where a page is stored. 16 bytes a page, at `VgeoHeader::page_dir_offset`.
+/// A page is stored coded (`helio-vg-codec`), so its size on disk is its own.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct PageDirEntry {
+    /// Absolute file offset of the stored page.
+    pub file_offset: u32,
+    pub stored_bytes: u32,
+    pub cluster_count: u32,
+    /// DAG levels of the clusters in the page: `min | max << 16`.
+    pub levels: u32,
+}
+
+impl PageDirEntry {
+    pub fn pack_levels(min: u32, max: u32) -> u32 {
+        min | max << 16
+    }
+    pub fn min_level(&self) -> u32 {
+        self.levels & 0xffff
+    }
+    pub fn max_level(&self) -> u32 {
+        self.levels >> 16
+    }
 }
 
 /// Header at the start of every 128 KiB page. 32 bytes.

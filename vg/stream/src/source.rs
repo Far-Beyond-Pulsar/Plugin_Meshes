@@ -6,9 +6,9 @@
 //!
 //! * hierarchy: `asset.node_count` x [`GpuHierarchyNode`] at `hierarchy_offset`
 //! * group refs: `asset.group_count` x [`GpuGroupRef`] at `group_refs_offset`
-//! * page `i`: `PAGE_BYTES` at `pages_offset + i * PAGE_BYTES`
+//! * page `i`: where entry `i` of the [`PageDirEntry`] table at
+//!   `page_dir_offset` says, coded by `helio-vg-codec`
 //!
-//! (`page_dir_offset` is not needed: pages are fixed-size and contiguous.)
 //! Root pages are page ids `0..asset.root_page_count`.
 
 use helio_vg_format::*;
@@ -22,8 +22,9 @@ pub trait VgeoSource: Send + Sync + 'static {
     fn hierarchy(&self) -> Result<Vec<GpuHierarchyNode>, String>;
     /// The group-ref table, `header().asset.group_count` entries.
     fn group_refs(&self) -> Result<Vec<GpuGroupRef>, String>;
-    /// Bytes of one page (at most `PAGE_BYTES`, starting with a [`PageHeader`]).
-    /// May block on disk; called from the SceneDB asset loader threads.
+    /// Bytes of one page as the GPU reads it (at most `PAGE_BYTES`, starting with a
+    /// [`PageHeader`]). May block on disk and decodes what is stored; called from the
+    /// SceneDB asset loader threads.
     fn read_page(&self, page_id: u32) -> Result<Vec<u8>, String>;
     /// Pages that must be resident before the asset is usable.
     /// Asset lattice (`p = origin + q * step`), uploaded as `vg_asset_quant`.
@@ -67,6 +68,7 @@ impl<T: std::io::Read + std::io::Seek + Send> VgeoReader for T {}
 pub struct VgeoBytes {
     storage: Storage,
     header: VgeoHeader,
+    page_dir: Vec<PageDirEntry>,
 }
 
 impl VgeoBytes {
@@ -77,15 +79,12 @@ impl VgeoBytes {
             return Err("vgeo: truncated header".into());
         }
         let header: VgeoHeader = bytemuck::pod_read_unaligned(&bytes[..hs]);
-        Self::validate(&header, bytes.len() as u64)?;
-        Ok(Self {
-            storage: Storage::Memory(bytes),
-            header,
-        })
+        let len = bytes.len() as u64;
+        Self::over(Storage::Memory(bytes), header, len)
     }
 
-    /// Opens `path` without reading it into memory: only the header is read
-    /// now; sections and pages are read when asked for.
+    /// Opens `path` without reading it into memory: only the header and the page
+    /// directory are read now; sections and pages are read when asked for.
     ///
     /// Takes a real path; a caller that has a virtual file system opens the
     /// file through it and calls [`Self::open_reader`].
@@ -99,7 +98,7 @@ impl VgeoBytes {
     }
 
     /// Like [`Self::open`] over a stream the caller opened: only the header
-    /// is read now.
+    /// and the page directory are read now.
     pub fn open_reader(reader: impl VgeoReader + 'static) -> Result<Self, String> {
         use std::io::{Read, Seek, SeekFrom};
         let mut file: Box<dyn VgeoReader> = Box::new(reader);
@@ -110,14 +109,24 @@ impl VgeoBytes {
         file.read_exact(&mut head)
             .map_err(|_| "vgeo: truncated header".to_string())?;
         let header: VgeoHeader = bytemuck::pod_read_unaligned(&head);
+        let storage = Storage::File { file: std::sync::Mutex::new(file), len };
+        Self::over(storage, header, len)
+    }
+
+    fn over(storage: Storage, header: VgeoHeader, len: u64) -> Result<Self, String> {
         Self::validate(&header, len)?;
-        Ok(Self {
-            storage: Storage::File {
-                file: std::sync::Mutex::new(file),
-                len,
-            },
-            header,
-        })
+        let mut source = Self { storage, header, page_dir: Vec::new() };
+        let bytes = header.asset.page_count as usize * std::mem::size_of::<PageDirEntry>();
+        source.page_dir =
+            bytemuck::pod_collect_to_vec(&source.slice(header.page_dir_offset as usize, bytes)?);
+        if source
+            .page_dir
+            .iter()
+            .any(|e| u64::from(e.file_offset) + u64::from(e.stored_bytes) > len)
+        {
+            return Err("vgeo: pages section out of bounds".into());
+        }
+        Ok(source)
     }
 
     fn validate(header: &VgeoHeader, len: u64) -> Result<(), String> {
@@ -149,9 +158,9 @@ impl VgeoBytes {
             u64::from(a.group_count) * 8,
         )?;
         check(
-            "pages",
-            header.pages_offset,
-            u64::from(a.page_count) * u64::from(PAGE_BYTES),
+            "page directory",
+            header.page_dir_offset,
+            u64::from(a.page_count) * std::mem::size_of::<PageDirEntry>() as u64,
         )
     }
 
@@ -238,11 +247,13 @@ impl VgeoSource for VgeoBytes {
         Ok(out)
     }
     fn read_page(&self, page_id: u32) -> Result<Vec<u8>, String> {
-        if page_id >= self.header.asset.page_count {
-            return Err(format!("vgeo: page {page_id} out of range"));
-        }
-        let off = self.header.pages_offset as usize + page_id as usize * PAGE_BYTES as usize;
-        Ok(self.slice(off, PAGE_BYTES as usize)?.into_owned())
+        let entry = self
+            .page_dir
+            .get(page_id as usize)
+            .ok_or_else(|| format!("vgeo: page {page_id} out of range"))?;
+        // The file's lock is released before the page is decoded.
+        let stored = self.slice(entry.file_offset as usize, entry.stored_bytes as usize)?;
+        helio_vg_codec::decode_page(&stored, PAGE_BYTES as usize)
     }
 }
 
@@ -355,13 +366,23 @@ mod tests {
         let hs = std::mem::size_of::<VgeoHeader>() as u32;
         hdr.hierarchy_offset = hs;
         hdr.group_refs_offset = hs + nodes.len() as u32 * NODE_BYTES as u32;
-        hdr.pages_offset = hdr.group_refs_offset + refs.len() as u32 * 8;
+        hdr.page_dir_offset = hdr.group_refs_offset + refs.len() as u32 * 8;
+        hdr.pages_offset = hdr.page_dir_offset + 3 * std::mem::size_of::<PageDirEntry>() as u32;
         let mut img = bytemuck::bytes_of(&hdr).to_vec();
         img.extend_from_slice(bytemuck::cast_slice(&nodes));
         img.extend_from_slice(bytemuck::cast_slice(&refs));
+        let (mut dir, mut pages) = (Vec::new(), Vec::new());
         for p in 0..3 {
-            img.extend_from_slice(&f.read_page(p).unwrap());
+            let stored = helio_vg_codec::encode_page(&f.read_page(p).unwrap());
+            dir.push(PageDirEntry {
+                file_offset: hdr.pages_offset + pages.len() as u32,
+                stored_bytes: stored.len() as u32,
+                ..Default::default()
+            });
+            pages.extend(stored);
         }
+        img.extend_from_slice(bytemuck::cast_slice(&dir));
+        img.extend_from_slice(&pages);
         let v = VgeoBytes::new(img.clone()).unwrap();
         assert_eq!(v.hierarchy().unwrap(), nodes);
         assert_eq!(v.group_refs().unwrap(), refs);
