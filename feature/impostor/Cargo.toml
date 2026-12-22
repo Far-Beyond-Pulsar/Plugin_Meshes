@@ -23,5 +23,6 @@ bytemuck = { workspace = true, features = ["derive"] }
 glam = { workspace = true }
 
 [dev-dependencies]
+half = "2"
 pollster = "0.4"
 naga = { version = "30", features = ["wgsl-in"] }
