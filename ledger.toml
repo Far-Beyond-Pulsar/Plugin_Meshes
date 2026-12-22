@@ -35,9 +35,9 @@ category = "Rendering"
 world_registered = true
 own_gpu_columns = true
 owner = "meshes_component::components::skeletal_mesh_component"
-disposition = "render: a skinned mesh named by a typed asset id that SceneDB loads and binds; it writes the shared mesh pools plus its skin stream and bone palette, and a derived StaticMeshDraw row, so the scene join draws it like a static mesh with the palette applied in mesh space. It shows the pose its animator gives it (helio_component::skinning::SkinnedMeshAccess), its bind pose without one"
+disposition = "render: a skinned mesh named by a typed asset id that SceneDB loads and binds; it writes the shared mesh pools plus its skin stream and bone palette, and a derived StaticMeshDraw row, so the scene join draws it like a static mesh with the palette applied in mesh space. It shows the pose its animator gives it (helio_component::skinning::SkinnedMeshAccess), its skeleton's rest pose for the bones that pose does not cover"
 target_contract = "SceneDB#84; 03-gpu-reflection-and-rendering.md"
-test = "none: no test covers SkeletalMeshComponent yet; the rigged import is covered by plugins/vendor/meshes/tests/import_rigged_import.rs"
+test = "plugins/vendor/meshes/tests/skeletal_links.rs (a_link_resolves_when_it_is_indexed_and_a_write_does_not_look_it_up)"
 status = "unverified"
 
 [[class]]
@@ -616,6 +616,16 @@ owner = "meshes_component::components::skeletal_mesh_component (register_skeleta
 disposition = "keep: binds a loaded skeletal mesh into SkeletalMeshComponent and refreshes its palette; the world calls it for every component naming the asset, on load and on reload"
 target_contract = "SceneDB#84; 07-assets-and-runtime-lifecycle.md"
 test = "none: no test covers SkeletalMeshComponent yet; the rigged import is covered by plugins/vendor/meshes/tests/import_rigged_import.rs"
+status = "unverified"
+
+[[site]]
+pattern = "asset-reload"
+file = "plugins/vendor/meshes/component/src/components/skeletal_mesh_component/rest_pose.rs"
+count = 1
+owner = "meshes_component::components::skeletal_mesh_component::rest_pose (reload_meshes)"
+disposition = "keep: the skeleton's rest pose is read with the skinned mesh, so a changed skeleton file, or one indexed after the mesh loaded, loads the meshes resting on it again"
+target_contract = "SceneDB#84; 07-assets-and-runtime-lifecycle.md"
+test = "plugins/vendor/meshes/tests/skeletal_links.rs (a_link_resolves_when_it_is_indexed_and_a_write_does_not_look_it_up)"
 status = "unverified"
 
 [[site]]
