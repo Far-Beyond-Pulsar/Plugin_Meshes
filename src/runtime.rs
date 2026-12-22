@@ -3,7 +3,7 @@
 
 use engine_backend::scene::ObjectJoinRegistration;
 use engine_backend::scene::game_hooks::{
-    AssetLinksChangedRegistration, ContentReportRegistration,
+    AssetChangedRegistration, AssetLinksChangedRegistration, ContentReportRegistration,
 };
 use engine_backend::services::memory_owners::MemoryOwnerRegistration;
 use engine_backend::services::vram::VramProviderRegistration;
@@ -150,6 +150,13 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         origin: p.origin(),
         name: "meshes.skeletal_asset_links",
         relink: components::relink_skeletal_meshes,
+    });
+
+    // A skinned mesh reads its skeleton's rest pose with its asset.
+    p.add(AssetChangedRegistration {
+        origin: p.origin(),
+        name: "meshes.skeletal_rest_pose",
+        on_changed: components::skeleton_file_changed,
     });
 
     // A headless run reports the mesh components and how many bound geometry.

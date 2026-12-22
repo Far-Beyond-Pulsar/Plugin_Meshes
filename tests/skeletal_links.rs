@@ -1,6 +1,7 @@
 //! A `SkeletalMeshComponent`'s asset link: resolved when the link is written
 //! and when the file index changes, never by an ordinary write
-//! (Pulsar-Native#2459).
+//! (Pulsar-Native#2459). And its mesh with no animator: at its skeleton's rest
+//! pose, read from the Skeleton asset (Pulsar-Native#2463).
 //!
 //! One test, because the project path links resolve against is a process
 //! global.
@@ -8,10 +9,13 @@
 // The plugin as a game links it: its root, with every registration.
 use meshes_plugin as _;
 
+use std::path::Path;
 use std::time::Duration;
 
-use meshes_component::components::{relink_skeletal_meshes, SkeletalMeshComponent};
-use pulsar_reflection::{AssetKind as _, SkeletalMeshAssetKind};
+use meshes_component::components::{
+    relink_skeletal_meshes, skeleton_file_changed, SkeletalMeshComponent,
+};
+use pulsar_reflection::{AssetKind as _, SkeletalMeshAssetKind, SkeletonAssetKind};
 use pulsar_scenedb::World;
 use skeletal_assets::skmesh::{Joint, MeshLod, MeshSection, SkeletalMeshAsset, SkinnedVertex};
 
@@ -113,4 +117,77 @@ fn a_link_resolves_when_it_is_indexed_and_a_write_does_not_look_it_up() {
         .unwrap()
         .set_palette(vec![[[0.0; 4]; 4]]);
     assert_eq!(world.asset_ref_count(id), 1);
+    engine_state::set_project_path(root.display().to_string());
+
+    rest_pose(&root, &index);
+}
+
+/// A mesh with no animator rests where its skeleton puts it, also when the
+/// skeleton is indexed late, and follows an edit of the skeleton file.
+fn rest_pose(root: &Path, index: &engine_fs::ProjectFileIndex) {
+    let bone = |scale: f32| skeletal_assets::skeleton::Bone {
+        id: "root".into(),
+        name: "root".into(),
+        parent: None,
+        bind_transform: skeletal_assets::math::Transform {
+            scale: skeletal_assets::math::Vec3::new(scale, scale, scale),
+            ..skeletal_assets::math::Transform::IDENTITY
+        },
+    };
+    let mut skeleton =
+        skeletal_assets::assets::SkeletonAsset::new(skeletal_assets::skeleton::Skeleton {
+            bones: vec![bone(0.01)],
+        });
+    let skeleton_path = root.join("rig.skeleton");
+    std::fs::write(&skeleton_path, skeleton.to_text()).unwrap();
+    index.refresh_path(&skeleton_path).unwrap();
+
+    let asset = triangle(Some(skeleton.id.clone()));
+    let path = root.join("figure.skmesh");
+    std::fs::write(&path, asset.encode()).unwrap();
+    index.refresh_path(&path).unwrap();
+    index
+        .record_typed_asset_id(
+            SkeletalMeshAssetKind::KIND,
+            asset.id.to_ref().as_str(),
+            &path,
+        )
+        .unwrap();
+
+    let mut component = SkeletalMeshComponent {
+        mesh: Some(asset.id.to_ref()),
+        ..Default::default()
+    };
+    component.attach_assets();
+    let mut world = World::new();
+    let entity = world.spawn();
+    world.insert(entity, component);
+    resolve(&mut world);
+    let scale = |world: &World| {
+        let component = world.get::<SkeletalMeshComponent>(entity).unwrap();
+        component.bone_palette[0][0][0]
+    };
+    assert_eq!(scale(&world), 1.0, "the skeleton is not indexed yet");
+
+    index
+        .record_typed_asset_id(
+            SkeletonAssetKind::KIND,
+            skeleton.id.to_ref().as_str(),
+            &skeleton_path,
+        )
+        .unwrap();
+    assert_eq!(relink_skeletal_meshes(&mut world), 1);
+    resolve(&mut world);
+    assert!((scale(&world) - 0.01).abs() < 1e-6, "{}", scale(&world));
+    let radius = world
+        .get::<SkeletalMeshComponent>(entity)
+        .unwrap()
+        .bounds_local[3];
+    assert!(radius < 1.0, "the bounds are the posed mesh's: {radius}");
+
+    skeleton.bones = vec![bone(0.5)];
+    std::fs::write(&skeleton_path, skeleton.to_text()).unwrap();
+    assert_eq!(skeleton_file_changed(&mut world, &skeleton_path), 1);
+    resolve(&mut world);
+    assert!((scale(&world) - 0.5).abs() < 1e-6, "{}", scale(&world));
 }

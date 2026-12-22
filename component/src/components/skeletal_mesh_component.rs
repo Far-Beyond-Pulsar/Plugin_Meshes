@@ -7,8 +7,9 @@
 //! The mesh shows the pose an animator gives it
 //! ([`SkeletalMeshComponent::show_pose`], through
 //! `helio_component::skinning::SkinnedMeshAccess`): the animation plugin owns
-//! the pose, the mesh its bind poses and palette. With no pose it shows its
-//! bind pose.
+//! the pose, the mesh its bind poses and palette. A bone the pose does not
+//! cover (every bone, with no animator) is at its skeleton's rest pose
+//! ([`rest_pose`]).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -37,9 +38,14 @@ pub use helio_mesh_api::SkinVertex;
 
 mod links;
 pub use links::relink_skeletal_meshes;
+mod rest_pose;
+pub use rest_pose::skeleton_file_changed;
 
 #[derive(Clone)]
-pub struct LoadedSkeletalMesh(pub Arc<skeletal_assets::skmesh::SkeletalMeshAsset>);
+pub struct LoadedSkeletalMesh(
+    pub Arc<skeletal_assets::skmesh::SkeletalMeshAsset>,
+    Arc<rest_pose::RestPose>,
+);
 
 /// A skinned mesh placed in the scene. The authored link is a typed UUID;
 /// loaded data and GPU-ready geometry are derived and never serialized.
@@ -65,6 +71,13 @@ pub struct SkeletalMeshComponent {
     /// is the only authority; the component never stores a skeleton ref.
     #[serde(skip)]
     pub mesh_skeleton: Option<AssetRef<SkeletonAssetKind>>,
+    /// The file [`Self::mesh_skeleton`] resolved to: what tells a changed
+    /// skeleton file.
+    #[serde(skip)]
+    skeleton_file: Option<PathBuf>,
+    /// The loaded mesh's skeleton at rest.
+    #[serde(skip)]
+    rest_pose: Arc<rest_pose::RestPose>,
     /// Repairable problems with the component's asset links, recomputed whenever
     /// they change. Never serialized.
     #[serde(skip)]
@@ -80,7 +93,7 @@ pub struct SkeletalMeshComponent {
     #[serde(skip)]
     slot_materials: Arc<[helio_mats::instance::MaterialSource]>,
     /// The pose an animator shows (model-space matrices by skeleton bone id,
-    /// [`Self::show_pose`]); empty for the bind pose. Kept so a reloaded mesh
+    /// [`Self::show_pose`]); empty for the rest pose. Kept so a reloaded mesh
     /// shows it again.
     #[serde(skip)]
     pose_bones: Arc<[String]>,
@@ -143,6 +156,7 @@ impl SkeletalMeshComponent {
         register_skeletal_mesh_assets();
         self.mesh_asset_id = asset_id_for_ref(self.mesh.as_ref());
         self.mesh_skeleton = mesh_skeleton_ref(self.mesh.as_ref());
+        self.skeleton_file = self.mesh_skeleton.as_ref().and_then(path_for_ref);
         if self.mesh_asset_id.is_zero() {
             self.loaded_mesh = None;
             self.clear_mesh();
@@ -172,7 +186,8 @@ impl SkeletalMeshComponent {
 
     /// Show `pose` (model-space matrices, `bones` naming each skeleton bone)
     /// and refresh the joint palette: each joint's bone in the pose times the
-    /// joint's inverse bind matrix. An empty pose is the bind pose.
+    /// joint's inverse bind matrix. A bone the pose does not name is at the
+    /// skeleton's rest pose.
     pub fn show_pose(&mut self, bones: Arc<[String]>, pose: Vec<[[f32; 4]; 4]>) {
         self.pose_bones = bones;
         self.pose = pose;
@@ -196,13 +211,20 @@ impl SkeletalMeshComponent {
                 )
             })
             .collect();
-        let palette = skeletal_assets::skinning::joint_matrices(mesh, &world);
-        self.set_palette(
-            palette
-                .iter()
-                .map(|m| glam::Mat4::from_cols_array(&m.0).to_cols_array_2d())
-                .collect(),
-        );
+        let palette = mesh
+            .joints
+            .iter()
+            .map(|joint| {
+                let bones = if world.contains_key(&joint.bone) {
+                    &world
+                } else {
+                    &self.rest_pose.bones
+                };
+                let m = skeletal_assets::skinning::joint_matrix(joint, bones);
+                glam::Mat4::from_cols_array(&m.0).to_cols_array_2d()
+            })
+            .collect();
+        self.set_palette(palette);
     }
 
     /// Show `current` (one matrix a joint) after whatever palette was shown
@@ -227,6 +249,7 @@ impl SkeletalMeshComponent {
         self.gpu_bone_palettes.clear();
         self.mesh_sections.clear();
         self.slot_materials = Default::default();
+        self.rest_pose = Default::default();
         self.bounds_local = [0.0, 0.0, 0.0, 0.5];
         self.geometry_key = MeshGeometryKey::NONE;
     }
@@ -425,7 +448,8 @@ fn load_skeletal_mesh(source: &str) -> Result<AssetPayload, String> {
         .map_err(|e| format!("could not read skeletal mesh '{source}': {e}"))?;
     let mesh = skeletal_assets::skmesh::SkeletalMeshAsset::decode(&bytes)
         .map_err(|e| format!("could not decode skeletal mesh '{source}': {e}"))?;
-    Ok(Arc::new(LoadedSkeletalMesh(Arc::new(mesh))))
+    let rest = rest_pose::RestPose::load(&mesh);
+    Ok(Arc::new(LoadedSkeletalMesh(Arc::new(mesh), Arc::new(rest))))
 }
 
 fn bind_skeletal_mesh(component: &mut SkeletalMeshComponent, view: &AssetView) {
@@ -434,6 +458,10 @@ fn bind_skeletal_mesh(component: &mut SkeletalMeshComponent, view: &AssetView) {
     }
     if let Some(loaded) = view.payload::<LoadedSkeletalMesh>() {
         component.load_mesh(&loaded.0);
+        component.rest_pose = loaded.1.clone();
+        if let Some(bounds) = loaded.1.bounds {
+            component.bounds_local = bounds;
+        }
         component.slot_materials =
             crate::mesh_materials::skinned_sources(&loaded.0.material_slots, path_for_ref).into();
         component.loaded_mesh = Some(loaded.0.clone());
