@@ -390,6 +390,13 @@ pub static IMPOSTORS: Group = Group {
             true,
             "Find the sun's shadow of distant trees per pixel instead of drawing them into shadow maps: crowns shade each other in detail and nothing is redrawn as you move. Fog and other effects that read the shadow maps no longer see those trees. Off: softer, coarser forest shadows",
         )),
+        advanced(only_when("traced_shadows", "true", toggle(
+            "traced_shadows_in_reflections",
+            "Traced Shadows in Reflections",
+            SHADOWS,
+            false,
+            "Trace the distant trees' sun shadows in water reflections too. Off: only the main view traces them. On costs a ray per reflected pixel while reflective water is in view",
+        ))),
         advanced(only_when("traced_shadows", "true", integer(
             "traced_shadow_first_cascade",
             "Near Range Kept in Shadow Maps",
@@ -549,6 +556,8 @@ pub struct ImpostorSettings {
     pub atlas_upload_bytes: u64,
     pub traced_shadows: bool,
     pub traced_shadow_block: u32,
+    /// Captures (reflections) trace too.
+    pub traced_shadows_in_reflections: bool,
     /// The first sun cascade traced casters leave.
     pub traced_first_cascade: u32,
     /// A traced grid cell's side (m).
@@ -621,6 +630,7 @@ impl ImpostorSettings {
             atlas_upload_bytes: (whole("atlas_upload_mb") as u64) << 20,
             traced_shadows: settings.bool("traced_shadows"),
             traced_shadow_block: settings.number("traced_shadow_block").max(1.0) as u32,
+            traced_shadows_in_reflections: settings.bool("traced_shadows_in_reflections"),
             traced_first_cascade: settings.number("traced_shadow_first_cascade").max(0.0) as u32,
             traced_cell_metres: settings.number("traced_cell_metres").max(1.0) as f32,
         }
@@ -721,6 +731,7 @@ mod tests {
         assert!(!s.count_pixels);
         assert_eq!(s.atlas_upload_bytes, 4 << 20);
         assert!(s.traced_shadows);
+        assert!(!s.traced_shadows_in_reflections);
         assert_eq!(s.traced_shadow_block, 1);
         assert_eq!(s.traced_first_cascade, 2);
     }
@@ -877,7 +888,7 @@ mod tests {
         // Pipeline constants and graph settings.
         for key in ["enabled", "switch_size", "dissolve_band", "draw_distance", "far_quad_distance", "depth_shell",
             "views_per_ray", "mip_bias", "trilinear", "settle_magnified_coverage", "skip_empty_tiles", "march_range_clamp", "flat_below_size",
-            "small_plant_size", "coherent_view_pick", "far_proxy", "march_path", "compute_max_instances", "compute_tile_refs", "compute_max_per_tile", "shadow_early_depth", "traced_shadows", "traced_shadow_first_cascade", "traced_cell_metres"] {
+            "small_plant_size", "coherent_view_pick", "far_proxy", "march_path", "compute_max_instances", "compute_tile_refs", "compute_max_per_tile", "shadow_early_depth", "traced_shadows", "traced_shadows_in_reflections", "traced_shadow_first_cascade", "traced_cell_metres"] {
             assert!(rebuilds(key), "{key}");
         }
         // Read by the host each frame.
