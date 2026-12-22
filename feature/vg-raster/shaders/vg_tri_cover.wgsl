@@ -5,7 +5,7 @@
 // Kept out of `vg_raster_common.wgsl` so the opaque kernels do not carry it.
 fn vg_tri_cover_at(s: VgTriSetup, px: i32, py: i32) -> vec4<f32> {
     let miss = vec4<f32>(0.0, 0.0, 0.0, -1.0);
-    if (s.kind == VG_TRI_EMPTY || s.kind == VG_TRI_CLIPPED) { return miss; }
+    if (!vg_tri_draws(s)) { return miss; }
     if (px < s.px0 || px > s.px1 || py < s.py0 || py > s.py1) { return miss; }
     var l0: f32;
     var l1: f32;

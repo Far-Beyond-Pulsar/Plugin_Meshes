@@ -171,12 +171,13 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         claims: meshes_component::impostor_host::vram_claims,
     });
 
-    // The `project.virtual_geometry` settings.
-    p.add(pulsar_settings::project::ProjectSettingsRegistration {
-        origin: p.origin(),
-        name: "meshes.virtual_geometry",
-        register: meshes_component::vg_settings::register,
-    });
+    // The project's `virtual_geometry` settings group.
+    p.add(
+        pulsar_settings::project::rendering::SettingsGroupRegistration {
+            origin: p.origin(),
+            group: &meshes_component::vg_settings::VIRTUAL_GEOMETRY,
+        },
+    );
 
     // The project's `ray_tracing` settings group: which meshes the
     // ray-traced scene holds, and its skinned refit budget.

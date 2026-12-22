@@ -186,6 +186,8 @@ pub mod shader_source {
             "// Whether the graph requested baked lighting",
         );
         let velocity = between(&gbuffer, "fn compute_velocity", "@fragment");
+        // The last of the file.
+        let tint = &gbuffer[gbuffer.find("fn mesh_tinted").expect("gbuffer.wgsl has `mesh_tinted`")..];
         format!(
             "enable wgpu_binding_array;
 //!use helio_prelude
@@ -199,12 +201,15 @@ pub mod shader_source {
 //!use frame_motion
 //!use material_bin_layout
 //!use material_dispatch
+//!use mesh_impostor_mean
+//!use mesh_crown_sky
 {}
 {}
 {decode}
 {declarations}
 {SHADE_WGSL}
-{velocity}",
+{velocity}
+{tint}",
             helio_mats::SPECULAR_AA_MARKER,
             helio_vg_format::WGSL,
             common_wgsl()
@@ -230,7 +235,11 @@ pub mod shader_source {
             label: "VgShade vg_shade",
             program,
             entry: "vg_shade",
-            snippets: &[helio_frame_api::gbuffer::MOTION_SNIPPET],
+            snippets: &[
+                helio_frame_api::gbuffer::MOTION_SNIPPET,
+                helio_mesh_api::IMPOSTOR_MEAN_SNIPPET,
+                helio_mesh_api::CROWN_SKY_SNIPPET,
+            ],
             points: POINTS_WGSL,
             point_snippets: &[],
             variants: &[&[]],
@@ -1778,7 +1787,11 @@ mod tests {
             &program,
             "",
             binding,
-            &[helio_frame_api::gbuffer::MOTION_SNIPPET],
+            &[
+                helio_frame_api::gbuffer::MOTION_SNIPPET,
+                helio_mesh_api::IMPOSTOR_MEAN_SNIPPET,
+                helio_mesh_api::CROWN_SKY_SNIPPET,
+            ],
         );
         assert!(composed.contains("binding_array<texture_2d<f32>, 256>"));
         assert!(composed.contains("fn radiant_eval_surface"));
@@ -1789,7 +1802,7 @@ mod tests {
     fn rust_layouts() {
         assert_eq!(std::mem::size_of::<VgVisibleCluster>(), 8);
         assert_eq!(std::mem::size_of::<VgShadeParams>(), 32);
-        assert_eq!(std::mem::size_of::<VgShadeGlobals>(), 64);
+        assert_eq!(std::mem::size_of::<VgShadeGlobals>(), 48);
         assert_eq!(OBJECT_ROW_WORDS * 4, 240);
     }
 

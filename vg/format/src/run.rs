@@ -37,6 +37,12 @@ pub enum VgInstanceSource {
 /// A per-instance remap meaning "drawn where it is" (no remap).
 pub const NO_REMAP: u32 = u32::MAX;
 
+/// Words of a run's instance count buffer ([`VgRun::instance_count`]): 16 bytes.
+pub const INSTANCE_COUNT_WORDS: u32 = 4;
+/// The word of the count buffer holding the instance rows written this frame (WGSL
+/// `VG_INSTANCE_COUNT_WORD`). A reader clamps it to the instance buffer's length.
+pub const INSTANCE_COUNT_WORD: u32 = 0;
+
 /// The names of a run's passes (timings, membership, debugging).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VgRunNames {
@@ -87,6 +93,18 @@ pub struct VgRun {
     /// Tier 3's frame data.
     pub dense: &'static str,
     pub instances: VgInstanceSource,
+    /// The run's per-instance contexts (`array<VgInstanceContext>`, [`crate::GpuVgInstanceContext`],
+    /// indexed like the run's instances): a registry buffer the run's cull writes, one row an
+    /// instance it walks, and its later stages read in place of the instance's object row
+    /// ([`crate::instance_context_wgsl`]). While the cull publishes none, readers bind
+    /// [`crate::instance_context_stand_in`] and the accessor builds the context from the object row.
+    pub instance_context: &'static str,
+    /// How many instance rows the producer wrote this frame: a registry buffer of the pass that
+    /// publishes the instances, [`INSTANCE_COUNT_WORDS`] `u32` words (word
+    /// [`INSTANCE_COUNT_WORD`] the rows written; the others are the producer's to define and no
+    /// reader of this contract reads them). `None`, or the buffer absent: the cull seeds by the
+    /// instance buffer's capacity.
+    pub instance_count: Option<&'static str>,
 }
 
 impl VgRun {
@@ -118,6 +136,8 @@ impl VgRun {
         }),
         dense: "vg_dense",
         instances: VgInstanceSource::Scene,
+        instance_context: "vg_instance_context",
+        instance_count: None,
     };
 
     /// A second instance set another pass publishes, drawn later in the
@@ -152,6 +172,8 @@ impl VgRun {
             remaps: Some("vg_secondary_remaps"),
             composed: None,
         },
+        instance_context: "vg_secondary_instance_context",
+        instance_count: None,
     };
 
     /// Instances an owner without a level object per instance publishes (stored
@@ -188,6 +210,8 @@ impl VgRun {
             remaps: None,
             composed: Some("vg_foliage_composed_parts"),
         },
+        instance_context: "vg_foliage_instance_context",
+        instance_count: Some("vg_foliage_instance_count"),
     };
 
     /// Whether the run's instances are published by a pass of the graph
@@ -339,6 +363,7 @@ mod tests {
             r.raster_early,
             r.raster,
             r.dense,
+            r.instance_context,
             r.names.inputs,
             r.names.hiz_early,
             r.names.cull_early,
@@ -356,6 +381,7 @@ mod tests {
             keys.extend([instances, objects]);
             keys.extend(remaps);
         }
+        keys.extend(r.instance_count);
         keys
     }
 
@@ -380,5 +406,12 @@ mod tests {
         // The foliage run is published like the secondary one but drawn where it stands.
         assert!(VgRun::FOLIAGE.registry() && !VgRun::FOLIAGE.chained());
         assert!(VgRun::FOLIAGE.builds_hiz_early);
+    }
+
+    #[test]
+    fn only_the_foliage_run_counts_its_instances() {
+        assert!(VgRun::DIRECT.instance_count.is_none() && VgRun::SECONDARY.instance_count.is_none());
+        assert_eq!(VgRun::FOLIAGE.instance_count, Some("vg_foliage_instance_count"));
+        assert!(INSTANCE_COUNT_WORD < INSTANCE_COUNT_WORDS);
     }
 }

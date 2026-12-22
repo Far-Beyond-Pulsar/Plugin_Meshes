@@ -21,6 +21,8 @@ use crate::{AtlasGpu, GpuImpostorDesc, ImpostorMarch, MAX_SLOTS};
 const MOST_ATLASES: u32 = 128;
 /// Pixels of a screen tile's side (`TILE`).
 const TILE: u32 = 8;
+/// The most instances a tile lists (`MOST_SORTED`).
+pub(crate) const MOST_PER_TILE: u32 = 1024;
 /// Words of `state` before the running counts (`STATE_DRAWS`).
 const STATE_DRAWS: u64 = 4;
 /// Storage buffers the march stage binds.
@@ -255,7 +257,8 @@ impl ComputeKit {
                     entry_point: Some(entries[stage]),
                     compilation_options: wgpu::PipelineCompilationOptions {
                         constants: &constants,
-                        ..Default::default()
+                        // The sort writes what it reads of the workgroup's memory.
+                        zero_initialize_workgroup_memory: false,
                     },
                     cache: None,
                 },
@@ -750,7 +753,7 @@ impl ComputeMarch {
             }
             pass.set_pipeline(&kit.pipelines[2]);
             pass.set_bind_group(0, &layout_group, &[]);
-            pass.dispatch_workgroups(1, 1, 1);
+            pass.dispatch_workgroups((tiles[0] * tiles[1]).div_ceil(64), 1, 1);
             pass.set_pipeline(&kit.pipelines[3]);
             pass.set_bind_group(0, &fill_group, &[]);
             pass.dispatch_workgroups_indirect(&frame.dispatch, 0);
@@ -799,5 +802,6 @@ mod tests {
         assert_eq!(std::mem::size_of::<super::Params>(), 32);
         assert!(include_str!("../shaders/impostor_compute.wgsl").contains("const TILE: u32 = 8u;"));
         assert!(include_str!("../shaders/impostor_compute.wgsl").contains("const MAX_SLOTS: u32 = 1024u;"));
+        assert!(include_str!("../shaders/impostor_compute.wgsl").contains(&format!("const MOST_SORTED: u32 = {}u;", super::MOST_PER_TILE)));
     }
 }

@@ -104,6 +104,8 @@ const BIN_FIRST_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLa
 /// Scene-side inputs of one raster encode. These are the (documented)
 /// placeholder bindings for T5's outputs and the scene join; see the crate docs.
 pub struct VgRasterInputs<'a> {
+    /// The frame's number (`VgRasterParams::frame`).
+    pub frame: u32,
     /// Camera storage buffer (`GpuCameraUniforms` layout; `view_index` selects).
     pub camera: &'a wgpu::Buffer,
     pub view_index: u32,
@@ -121,6 +123,13 @@ pub struct VgRasterInputs<'a> {
     /// `vg_composed_objects` and `vg_composed_parts` (`helio_vg_format::composed`):
     /// what `INST_COMPOSED` instances read; `None` binds stand-ins (never read).
     pub composed: Option<(&'a wgpu::Buffer, &'a wgpu::Buffer)>,
+    /// The run's instance contexts (`helio_vg_format::VgRun::instance_context`,
+    /// `GpuVgInstanceContext` rows indexed like `vg_instances`), when its cull
+    /// publishes them: every kernel then reads an instance's model, asset and
+    /// composed words from its row. `None` binds a zero row, and the kernels
+    /// build the same context from the object rows
+    /// (`helio_vg_format::instance_context_wgsl`).
+    pub contexts: Option<&'a wgpu::Buffer>,
     /// 4 x `DrawIndirectArgs` (one per `abi::HW_BIN_CAPS`), at this byte offset,
     /// each with `first_instance` 0.
     pub hw_indirect: &'a wgpu::Buffer,
@@ -269,7 +278,7 @@ impl VgTargets {
             | wgpu::BufferUsages::COPY_DST
             | wgpu::BufferUsages::COPY_SRC;
         let fallback = raster.uses_tile_fallback();
-        let cap = raster.config.tile_bin_cap as u64;
+        let cap = raster.tile_bin_cap() as u64;
         let make_params = || {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("VG Raster Params"),
@@ -474,6 +483,38 @@ fn compute(
     entry: &str,
     constants: &[(&str, f64)],
 ) -> helio_core::shader::DeferredCompute {
+    compute_with(device, label, layout, module, entry, constants, true)
+}
+
+/// A software raster kernel: built without the zero-initialisation of workgroup
+/// memory. That clear is one thread writing every shared word before any other
+/// starts, once a workgroup (a cluster, or a tile), and these kernels hold
+/// kilobytes there (vertices, part placements, triangle setups). Each reads a
+/// shared word only after a thread of the same workgroup wrote it: vertex rows
+/// below the cluster's vertex count (a triangle naming one past it is skipped),
+/// an owner slot and a placement row after their writers
+/// (`vg_cluster_place.wgsl`), every setup row of a batch, and the counters the
+/// tile kernel stores itself.
+fn raster_kernel(
+    device: &wgpu::Device,
+    label: &str,
+    layout: &wgpu::PipelineLayout,
+    module: &wgpu::ShaderModule,
+    entry: &str,
+    constants: &[(&str, f64)],
+) -> helio_core::shader::DeferredCompute {
+    compute_with(device, label, layout, module, entry, constants, false)
+}
+
+fn compute_with(
+    device: &wgpu::Device,
+    label: &str,
+    layout: &wgpu::PipelineLayout,
+    module: &wgpu::ShaderModule,
+    entry: &str,
+    constants: &[(&str, f64)],
+    zero_initialize_workgroup_memory: bool,
+) -> helio_core::shader::DeferredCompute {
     helio_core::shader::create_compute_pipeline_deferred(device, wgpu::ComputePipelineDescriptor {
         label: Some(label),
         layout: Some(layout),
@@ -481,7 +522,7 @@ fn compute(
         entry_point: Some(entry),
         compilation_options: wgpu::PipelineCompilationOptions {
             constants,
-            ..Default::default()
+            zero_initialize_workgroup_memory,
         },
         cache: None,
     })
@@ -532,6 +573,9 @@ pub struct VgRaster {
     clip_bgl: Option<(wgpu::BindGroupLayout, wgpu::BindGroupLayout)>,
     /// Bound as the composed rows and parts while none are published.
     composed_stand_in: (wgpu::Buffer, wgpu::Buffer),
+    /// Bound as the instance contexts while the run's cull publishes none
+    /// (`helio_vg_format::instance_context_stand_in`: one row, not written).
+    context_stand_in: wgpu::Buffer,
 }
 
 struct MaskedPipelines {
@@ -636,7 +680,7 @@ fn build_masked(device: &wgpu::Device, spec: &MaskedSpec) -> MaskedPipelines {
             spec.clip_bgl.as_ref().map(|(_, compute)| compute),
         );
         (
-            compute(
+            raster_kernel(
                 device,
                 "VG SW Raster Masked",
                 &pl,
@@ -665,6 +709,8 @@ impl VgRaster {
             // 7, 8: the composed instances' object rows and part table.
             e.push(storage_entry(7, vis, true));
             e.push(storage_entry(8, vis, true));
+            // 9: the run's instance contexts.
+            e.push(storage_entry(9, vis, true));
             e
         };
         let bgl0_vertex = bgl(device, "VG Raster G0 (vertex)", &group0(v));
@@ -755,7 +801,7 @@ impl VgRaster {
             );
             (
                 Some(Sw64 {
-                    pipeline: compute(device, "VG SW Raster", &pl, &m, "sw_raster_main", &dissolve),
+                    pipeline: raster_kernel(device, "VG SW Raster", &pl, &m, "sw_raster_main", &dissolve),
                     bgl1,
                 }),
                 None,
@@ -794,9 +840,9 @@ impl VgRaster {
             (
                 None,
                 Some(TileFallback {
-                    bin: compute(device, "VG SW Bin", &bpl, &bm, "sw_bin_main", &[]),
+                    bin: raster_kernel(device, "VG SW Bin", &bpl, &bm, "sw_bin_main", &[]),
                     bin_bgl1,
-                    raster: compute(device, "VG Tile Raster", &tpl, &tm, "tile_raster_main", &dissolve),
+                    raster: raster_kernel(device, "VG Tile Raster", &tpl, &tm, "tile_raster_main", &dissolve),
                     raster_bgl1,
                 }),
             )
@@ -869,7 +915,20 @@ impl VgRaster {
                     mapped_at_creation: false,
                 }),
             ),
+            // A new buffer is zero: one row no cull wrote.
+            context_stand_in: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("VG Raster Instance Context Stand-in"),
+                size: helio_vg_format::instance_context_stand_in().len() as u64,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            }),
         }
+    }
+
+    /// The capacity of a tile's triangle list in the tiled fallback: the
+    /// configured one, at most what the kernel walks ([`abi::TILE_BIN_CAP_MAX`]).
+    pub fn tile_bin_cap(&self) -> u32 {
+        self.config.tile_bin_cap.min(abi::TILE_BIN_CAP_MAX)
     }
 
     /// True when Tier 2 runs the tiled shared-memory fallback.
@@ -1024,12 +1083,13 @@ impl VgRaster {
             } else {
                 0
             },
-            tile_bin_cap: self.config.tile_bin_cap,
+            tile_bin_cap: self.tile_bin_cap(),
             view_index: i.view_index,
             sw_meta_word: i.sw_meta_offset_words,
             switch_pixels: self.config.impostor_switch.pixels,
             dissolve_band: self.config.impostor_switch.dissolve_band,
-            _pad: [0; 2],
+            frame: i.frame,
+            _pad: 0,
         };
         queue.write_buffer(&t.params[slot], 0, bytemuck::bytes_of(&params));
         if let Some(mi) = &i.masked {
@@ -1055,6 +1115,7 @@ impl VgRaster {
         let composed = i
             .composed
             .unwrap_or((&self.composed_stand_in.0, &self.composed_stand_in.1));
+        let contexts = i.contexts.unwrap_or(&self.context_stand_in);
         let g0 = |layout: &wgpu::BindGroupLayout, params_buf: &wgpu::Buffer| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("VG Raster G0"),
@@ -1069,6 +1130,7 @@ impl VgRaster {
                     bind(6, params_buf),
                     bind(7, composed.0),
                     bind(8, composed.1),
+                    bind(9, contexts),
                 ],
             })
         };

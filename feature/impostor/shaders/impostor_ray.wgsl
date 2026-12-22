@@ -22,6 +22,8 @@ struct ImpostorRay {
     level: u32,
     lod: f32,
     xi: vec4<f32>,
+    // How far along it a surface can still be seen (`impostor_march`).
+    reach: f32,
 }
 
 // The ray of the pixel `pixel` (its integer coordinates) through `through`, a
@@ -61,7 +63,7 @@ fn impostor_ray(inst: GpuInstanceData, through: vec3<f32>, pixel: vec2<u32>, key
     xi.z = impostor_settled_spread(xi.z, footprint);
     let level = impostor_level(footprint);
     let lod = impostor_shade_lod(footprint, level);
-    return ImpostorRay(origin, direction, footprint, level, lod, xi);
+    return ImpostorRay(origin, direction, footprint, level, lod, xi, IMPOSTOR_NO_REACH);
 }
 
 // What the ray finds: the march, or for a plant small on screen its cheaper
@@ -72,25 +74,23 @@ fn impostor_trace_ray(ray: ImpostorRay) -> ImpostorHit {
     if width < IMPOSTOR_FLAT_PIXELS {
         return impostor_flat(ray.level, ray.lod, ray.origin, ray.direction, ray.xi);
     }
-    var refine = IMPOSTOR_REFINE_STEPS;
-    if width < IMPOSTOR_SMALL_PIXELS {
-        refine = IMPOSTOR_SMALL_REFINE;
-    }
-    return impostor_march(ray.level, ray.lod, ray.origin, ray.direction, ray.xi, refine);
+    let views = select(IMPOSTOR_VIEWS, 1u, width < IMPOSTOR_SMALL_PIXELS);
+    return impostor_march(ray.level, ray.lod, ray.origin, ray.direction, ray.xi, views, ray.reach);
 }
 
 // Whether the geometry owns the pixel in the switch's dissolve band
 // (`mesh_dissolve_level`; the geometry, virtual geometry and classic, keeps the
-// complementary pixels).
+// complementary pixels). Never of a row that is its whole instance
+// (`INSTANCE_FLAG_IMPOSTOR_ALONE`): no geometry keeps the other pixels.
 fn impostor_dissolved_at(inst: GpuInstanceData, pixel: vec2<u32>) -> bool {
-    if globals.dissolve_band <= 0.0 {
+    if globals.dissolve_band <= 0.0 || (inst.flags & INSTANCE_FLAG_IMPOSTOR_ALONE) != 0u {
         return false;
     }
     let center = (coordinate_spaces[instance_coordinate_space(inst.flags)] * vec4<f32>(inst.bounds.xyz, 1.0)).xyz;
     let ratio = mesh_impostor_switch_ratio(cameras[0], inst.bounds.w, distance(center, cameras[0].position_near.xyz),
         globals.screen.y, globals.switch_pixels);
     let level = mesh_dissolve_level(ratio, globals.dissolve_band);
-    return !mesh_dissolve_keeps_impostor(pixel, mesh_dissolve_key(inst.bounds.xyz), level);
+    return !mesh_dissolve_keeps_impostor(pixel, mesh_dissolve_key(inst.bounds.xyz), globals.frame, level);
 }
 
 // A mesh-space point on the ray of the pixel centred at `pixel` (+ 0.5), as

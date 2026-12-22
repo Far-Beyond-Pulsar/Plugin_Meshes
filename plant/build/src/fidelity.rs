@@ -239,7 +239,7 @@ pub struct Image {
     pub rgb: Vec<[f32; 3]>,
 }
 
-fn linear_to_srgb(c: f32) -> f32 {
+pub fn linear_to_srgb(c: f32) -> f32 {
     let c = c.clamp(0.0, 1.0);
     if c <= 0.003_130_8 {
         c * 12.92
@@ -511,6 +511,53 @@ pub fn render_jittered(plant: &Plant, cam: &Camera, w: u32, h: u32, ss: u32, lig
     Image { w, h, coverage, rgb }
 }
 
+
+/// One picture finely sampled, from which the picture at any coarser pixel is read ([`Samples::image`]):
+/// what a form looks like at many sizes for the cost of drawing it once.
+pub struct Samples {
+    side: u32,
+    /// Per sample: whether anything is drawn there, and its colour, sRGB encoded.
+    cells: Vec<[u8; 4]>,
+}
+
+/// `plant` from `cam` at `side` x `side` single samples.
+pub fn samples(plant: &Plant, cam: &Camera, side: u32, light: &Light) -> Samples {
+    let (depth, colour) = raster(plant, cam, side, side, 1, light, [0.0, 0.0]);
+    let cells = depth
+        .iter()
+        .zip(&colour)
+        .map(|(d, c)| if d.is_finite() { [255, (linear_to_srgb(c[0]) * 255.0).round() as u8, (linear_to_srgb(c[1]) * 255.0).round() as u8, (linear_to_srgb(c[2]) * 255.0).round() as u8] } else { [0; 4] })
+        .collect();
+    Samples { side, cells }
+}
+
+impl Samples {
+    /// The picture with pixels of `k` x `k` samples, moved by `shift` samples right and down:
+    /// coverage, and colour resolved in linear light over black, as [`render`]'s.
+    pub fn image(&self, k: u32, shift: u32) -> Image {
+        let linear: Vec<f32> = (0..256).map(|v| srgb_to_linear(v as f32 / 255.0)).collect();
+        let w = (self.side + shift).div_ceil(k);
+        let mut coverage = vec![0f32; (w * w) as usize];
+        let mut rgb = vec![[0f32; 3]; (w * w) as usize];
+        for y in 0..self.side {
+            let row = &self.cells[(y * self.side) as usize..((y + 1) * self.side) as usize];
+            let to = (y + shift) / k * w;
+            for (x, c) in row.iter().enumerate().filter(|(_, c)| c[0] != 0) {
+                let o = (to + (x as u32 + shift) / k) as usize;
+                coverage[o] += 1.0;
+                for (sum, &v) in rgb[o].iter_mut().zip(&c[1..]) {
+                    *sum += linear[v as usize];
+                }
+            }
+        }
+        let n = (k * k) as f32;
+        for (c, rgb) in coverage.iter_mut().zip(&mut rgb) {
+            *c /= n;
+            *rgb = rgb.map(|x| linear_to_srgb(x / n) * 255.0);
+        }
+        Image { w, h: w, coverage, rgb }
+    }
+}
 
 /// Which placements a hierarchical-depth occlusion test keeps, against the depth of `plant` itself
 /// drawn from `cam` at `h` x `h` (one sample a pixel): per placement, its bounding sphere's screen

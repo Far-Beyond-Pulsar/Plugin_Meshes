@@ -42,6 +42,7 @@ use crate::components::{StaticMeshComponent, StaticMeshDraw};
 use crate::mesh_materials::MeshMaterials;
 use crate::owned_composed_host::ComposedHolder;
 use crate::clade_settings::CladeSettings;
+use crate::clade_view::CladeView;
 use crate::virtual_geometry_instances::Output;
 
 const SECTION_ROW_BYTES: u64 = std::mem::size_of::<StaticObjectRow>() as u64;
@@ -90,6 +91,12 @@ fn expire<'a>(
     gone
 }
 
+/// Whether a holder with these wants is given a plant (a Clade): Clade is on and some owner draws the mesh
+/// as a composed plant.
+fn wants_plant(clade_on: bool, wants: &[OwnedGeometryWant]) -> bool {
+    clade_on && wants.iter().any(OwnedGeometryWant::wants_composed)
+}
+
 /// The mesh a holder entity stands for.
 struct Holder {
     entity: Entity,
@@ -100,7 +107,9 @@ struct Holder {
     resolved: Option<Vec<Resolved>>,
     /// The sections' bounding spheres, found once the mesh is resident.
     spheres: Option<Vec<[f32; 4]>>,
-    /// The Clade beside the mesh, drawn as composed instances once resident (`crate::owned_composed_host`).
+    /// The mesh's Clade (authored beside it, else derived from it), drawn as composed instances once resident
+    /// (`crate::owned_composed_host`). `None` only without a project. While it is not resident the row's slot is
+    /// [`OWNED_GEOMETRY_NOT_READY`]: an owner whose layer draws Clades then draws the plant far, never as its mesh.
     composed: Option<ComposedHolder>,
 }
 
@@ -113,8 +122,10 @@ struct Table {
     composed: Vec<OwnedComposedRow>,
     placements: Vec<OwnedPlacement>,
     parts: Vec<ComposedPart>,
-    /// What the part table's header carries (`clade` settings).
+    /// What the part table's header carries (`clade` settings, as the renderer's [`CladeView`] scales them).
     clade: CladeSettings,
+    /// `ComposedHeader::highlight`.
+    highlight: u32,
     revision: u64,
 }
 
@@ -127,6 +138,10 @@ pub struct OwnedGeometryHost {
     table: Arc<Mutex<Table>>,
     link: OwnedGeometryLink,
     clade: CladeSettings,
+    /// The scene's [`CladeView`] the table was last laid out for.
+    viewed: CladeView,
+    /// Where each prototype's part rows start, of the first plant laid out.
+    parts_bases: Vec<u32>,
     /// What the last complete sync read ([`Seen`]) and whether it left nothing to do: while a
     /// settled reading stands the sync is skipped (`rendering.skip_unchanged_work`).
     seen: Option<(Seen, bool)>,
@@ -241,6 +256,13 @@ impl OwnedGeometryHost {
         self.link.clone()
     }
 
+    /// Puts the settings and the view into the table's header.
+    fn write_header(&self) {
+        let mut table = self.table.lock().unwrap_or_else(|p| p.into_inner());
+        table.clade = CladeSettings { tuning: self.viewed.tuning(self.clade.tuning), ..self.clade };
+        table.highlight = self.viewed.highlight.and_then(|p| self.parts_bases.get(p as usize)).map_or(0, |base| base + 1);
+    }
+
     /// The publisher of the rows. Install it before the derivations that read them.
     pub fn derivation(&self, device: &wgpu::Device) -> Box<OwnedGeometryPublisher> {
         Box::new(OwnedGeometryPublisher {
@@ -276,6 +298,11 @@ impl OwnedGeometryHost {
         wanted
     }
 
+    /// Whether an owner wants a mesh as a composed plant (a layer that draws Clades).
+    pub fn wants_plants(&self) -> bool {
+        self.holders.values().any(|holder| wants_plant(true, &holder.wants))
+    }
+
     /// Whether the holders differ from what owners want.
     fn differs(&self, wanted: &HashMap<u128, (String, String, Vec<OwnedGeometryWant>)>) -> bool {
         // A holder no owner wants stays (it expires in `sync`), so only the wanted keys are compared.
@@ -289,11 +316,16 @@ impl OwnedGeometryHost {
     /// Brings the holders and the table up to date. Cheap when nothing changed: one query of
     /// the owners' components, then a few rows' reads for the meshes held.
     pub fn sync(&mut self, scene: &SharedScene, mirror: &GpuMirrorHandle, runtime: &VgRuntime, clade: CladeSettings) {
-        if clade != self.clade {
+        let view = CladeView::of(&scene.read().world);
+        if clade != self.clade || view != self.viewed {
+            let rows_change = clade != self.clade || view.only != self.viewed.only;
             self.clade = clade;
-            self.table.lock().unwrap_or_else(|p| p.into_inner()).clade = clade;
-            self.lay_out();
-            self.seen = None;
+            self.viewed = view;
+            if rows_change {
+                self.lay_out();
+                self.seen = None;
+            }
+            self.write_header();
         }
         let now = Seen::of(&scene.read().world, mirror);
         if engine_backend::subsystems::render::helio_renderer::project_settings::skip_unchanged_work()
@@ -327,8 +359,8 @@ impl OwnedGeometryHost {
                     None => {
                         let entity = world.spawn();
                         world.insert(entity, StaticMeshComponent::unplaced(&mesh_asset, &materials));
-                        let composed = ComposedHolder::of(&mesh_asset);
-                        self.holders.insert(key, Holder { entity, mesh_asset, materials, wants, resolved: None, spheres: None, composed });
+                        // Its plant, where an owner draws it as one, is made below with every other holder's.
+                        self.holders.insert(key, Holder { entity, mesh_asset, materials, wants, resolved: None, spheres: None, composed: None });
                     }
                 }
             }
@@ -340,12 +372,18 @@ impl OwnedGeometryHost {
             self.settle(now);
             return;
         }
+        let clade_on = self.clade.enabled;
         let scene = scene.read();
         for holder in self.holders.values_mut() {
             let resolved = resolve(&scene.world, mirror, holder.entity, &mut holder.spheres);
             if resolved != holder.resolved {
                 holder.resolved = resolved;
                 changed = true;
+            }
+            // A plant for the mesh, once an owner draws it as one (`OwnedGeometryWant::composed`: a layer that
+            // draws Clades) and Clade is on: no other mesh is given a source, derived or cooked.
+            if holder.composed.is_none() && wants_plant(clade_on, &holder.wants) {
+                holder.composed = ComposedHolder::of(&holder.mesh_asset);
             }
             if let Some(composed) = &mut holder.composed {
                 changed |= composed.advance(runtime);
@@ -359,13 +397,13 @@ impl OwnedGeometryHost {
     }
 
     /// Records what a sync read. It is settled when nothing is still to come without a write (a
-    /// holder expiring by count, a mesh or material not resident yet, a plant the
+    /// holder expiring by count, a mesh or material not resident yet, a plant being derived or cooked or that the
     /// virtual-geometry runtime streams) and the sync before read the same: a frame has flushed
     /// between them, so the pool ranges read are those writes'.
     fn settle(&mut self, now: Seen) {
         let settled = self.seen.is_some_and(|(before, _)| before == now)
             && self.idle.is_empty()
-            && self.holders.values().all(|holder| holder.resolved.is_some() && holder.composed.is_none());
+            && self.holders.values().all(|holder| holder.resolved.is_some() && holder.composed.as_ref().is_none_or(ComposedHolder::is_off));
         self.seen = Some((now, settled));
     }
 
@@ -381,11 +419,13 @@ impl OwnedGeometryHost {
         let mut placements = Vec::new();
         let mut parts = Vec::new();
         let mut composed_sections = Vec::new();
+        self.parts_bases.clear();
         for (key, holder) in &mut ready {
             let resolved = holder.resolved.as_ref().expect("filtered above");
             let first = sections.len() as u32;
-            // A resident plant: its placements, its materials onto the mesh's sections. The row's slot is
-            // its first prototype's, so the cull lists the plant near for virtual geometry.
+            // A resident plant: its placements (with their bounds) and its proxy, its materials onto the
+            // mesh's sections. The row's slot is its first prototype's, so the cull lists the plant near
+            // for virtual geometry.
             let templates: Vec<StaticObjectRow> = resolved.iter().map(|section| section.template).collect();
             let scores: Vec<u8> = resolved
                 .iter()
@@ -399,18 +439,23 @@ impl OwnedGeometryHost {
                 .collect();
             let mut slot = OWNED_GEOMETRY_NOT_READY;
             let mut composed = OwnedComposedRow::default();
-            let plant = holder.composed.as_ref().and_then(ComposedHolder::rows).filter(|_| self.clade.enabled);
-            if let Some(plant) = plant {
-                let overrides = holder.composed.as_ref().map_or(&[][..], ComposedHolder::section_overrides);
-                match crate::owned_composed_host::map_materials_with(&plant.plant.material_foliage, &scores, overrides) {
+            let plant = holder.composed.as_ref().filter(|_| self.clade.enabled).and_then(|composed| Some((composed, composed.rows()?)));
+            if let Some((composed_holder, plant)) = plant {
+                match composed_holder.material_sections(&plant.plant.material_foliage, &scores) {
                     Some((map, skipped)) => {
                         if !skipped.is_empty() {
                             tracing::warn!("clade: {}: section overrides name no material or section (material, section): {skipped:?}; the default mapping stands", holder.mesh_asset);
                         }
-                        composed =crate::owned_composed_host::lay_out(&plant, &templates, &map, &mut composed_sections, &mut placements, &mut parts);
+                        let (row, bases) = crate::owned_composed_host::lay_out(&plant, self.viewed.only, &templates, &map, &mut composed_sections, &mut placements, &mut parts);
+                        composed = row;
+                        if self.parts_bases.is_empty() {
+                            self.parts_bases = bases;
+                        }
                         slot = plant.slots.first().copied().unwrap_or(OWNED_GEOMETRY_NOT_READY);
                     }
-                    None => tracing::warn!("clade: {}: no section matches the plant's materials; drawn as its mesh", holder.mesh_asset),
+                    // No Clade for this mesh: the row stays not ready, so the owner draws the plant by its far
+                    // representation, never as its mesh. Said when the table is laid out (a holder's change).
+                    None => tracing::error!("clade: {}: no section of the mesh matches the plant's materials; the plant has no Clade and is not drawn near", holder.mesh_asset),
                 }
             }
             composed_rows.push(composed);
@@ -435,10 +480,14 @@ impl OwnedGeometryHost {
         for holder in self.holders.values().filter(|holder| holder.resolved.is_none()) {
             holder.wants.iter().for_each(|want| want.publish(None));
         }
-        // The plants' section templates follow every mesh's (the link's rows stay the meshes').
+        // The plants' section templates follow every mesh's (the link's rows stay the meshes'): the
+        // placements' and the proxies' firsts move with them.
         let base = sections.len() as u32;
         for placement in &mut placements {
             placement.section_first += base;
+        }
+        for composed in composed_rows.iter_mut().filter(|composed| composed.has_proxy()) {
+            composed.proxy_section_first += base;
         }
         sections.extend(composed_sections);
         self.link.set(described);
@@ -449,6 +498,8 @@ impl OwnedGeometryHost {
         table.parts = parts;
         table.sections = sections;
         table.revision += 1;
+        drop(table);
+        self.write_header();
     }
 
     /// How many distinct meshes owners hold (resident or not).
@@ -525,7 +576,7 @@ impl SceneDerivation for OwnedGeometryPublisher {
                 frame: self.frame,
                 flags: if table.clade.temporal { helio_vg_format::composed::TEMPORAL } else { 0 },
                 forced_level: table.clade.force_level,
-                _pad: 0,
+                highlight: table.highlight,
             };
             ctx.queue.write_buffer(&self.parts.buffer, 0, bytemuck::bytes_of(&header));
         }
@@ -577,6 +628,20 @@ mod tests {
         assert_eq!(a.key(), helio_mesh_api::owned_geometry_key("a.mesh", ""));
         assert!(a.is(&a.clone()) && !a.is(&OwnedGeometryWant::new("a.mesh", "")));
         assert_eq!(OwnedGeometryWant::new(" a.mesh ", " ").key(), a.key(), "the host trims as the owner's key does");
+    }
+
+    /// A mesh gets a plant (a source beside it or derived from it, a cook, a gate) only when an owner
+    /// draws it as one and Clade is on: a rock of a layer drawn classically is never derived, so it
+    /// costs no preparation and can fail no gate.
+    #[test]
+    fn a_mesh_is_given_a_plant_only_where_an_owner_draws_it_as_one() {
+        let (plain, composed) = (OwnedGeometryWant::new("rock.mesh", ""), OwnedGeometryWant::composed("rock.mesh", ""));
+        assert!(!plain.wants_composed() && composed.wants_composed());
+        assert_eq!(plain.key(), composed.key(), "one holder a mesh, however it is wanted");
+        assert!(!wants_plant(true, &[plain.clone()]));
+        assert!(wants_plant(true, &[plain.clone(), composed.clone()]), "one owner drawing it as a plant is enough");
+        assert!(!wants_plant(false, &[composed]), "Clade off: no plant is made");
+        assert!(!wants_plant(true, &[]));
     }
 
     #[test]

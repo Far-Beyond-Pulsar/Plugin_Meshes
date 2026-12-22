@@ -23,6 +23,7 @@
 
 mod asset_types;
 mod classic_sources;
+mod crown_sky;
 mod culled_batch_frame_data;
 pub mod draw;
 mod draw_segments;
@@ -39,6 +40,7 @@ mod object_batch_frame_data;
 mod owned_composed;
 mod owned_geometry;
 mod portal_occurrence_frame_data;
+pub mod quality;
 mod representation;
 mod shadow_proxies;
 pub mod rows;
@@ -46,6 +48,7 @@ pub mod stats;
 
 pub use asset_types::{MeshUpload, PackedVertex, SectionedMeshUpload};
 pub use classic_sources::{ClassicInstanceSource, ClassicSourceBuffers, ClassicSources};
+pub use crown_sky::{crown_sky_light, crown_sky_plane, pack_crown_sky, unpack_crown_sky, CROWN_SKY_FLOOR, CROWN_SKY_SNIPPET};
 pub use culled_batch_frame_data::CulledBatchFrameData;
 pub use draw::*;
 pub use draw_segments::{
@@ -57,7 +60,8 @@ pub use emitters::{
     RAY_EMITTER_LIVE, RAY_EMITTER_SPACE_SHIFT, RAY_EMITTER_TWO_SIDED,
 };
 pub use impostor_mean::{
-    ImpostorMeanRow, IMPOSTOR_MEAN, IMPOSTOR_MEAN_ROW_BYTES, IMPOSTOR_MEAN_SNIPPET, IMPOSTOR_VIEW_MAPPING_SNIPPET,
+    ImpostorMeanRow, ImpostorThumbTexel, IMPOSTOR_MEAN, IMPOSTOR_MEAN_ROW_BYTES, IMPOSTOR_MEAN_SNIPPET, IMPOSTOR_THUMBS,
+    IMPOSTOR_THUMB_TEXELS, IMPOSTOR_THUMB_TEXEL_BYTES, IMPOSTOR_VIEW_MAPPING_SNIPPET,
 };
 pub use impostor_sources::{
     ImpostorInstanceSource, ImpostorLateSources, ImpostorReadyRow, ImpostorSourceBuffers, ImpostorSources,

@@ -22,7 +22,8 @@ rust-i18n = { workspace = true }
 ui_common = { workspace = true }
 helio_snapshot = { workspace = true }
 image = { workspace = true }
-glam = { workspace = true }
+# The one CPU rasteriser of still pictures (`helio_clade_build::raster`).
+helio-clade-build = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]

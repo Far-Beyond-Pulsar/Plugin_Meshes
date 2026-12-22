@@ -20,7 +20,9 @@
 //! offers a [`VgRunGate`] through [`VgRunOffers`]; the meshes' virtual-geometry
 //! feature adds the run's passes only for an offered gate, and the owner opens
 //! it only while it publishes some. A frame in which no owner has anything to
-//! draw schedules none of the run's passes.
+//! draw schedules none of the run's passes. The feature answers with what one
+//! cluster bin of the run holds ([`VgRunOffers::cluster_capacity`]), so an owner
+//! never publishes more than the run can draw.
 
 use std::sync::{Arc, Mutex};
 
@@ -115,11 +117,22 @@ pub const OWNED_GEOMETRY_SNIPPET: helio_core::shader::ShaderSnippet =
 pub const VG_FORMAT_SNIPPET: helio_core::shader::ShaderSnippet =
     helio_core::shader::ShaderSnippet::new("//!use helio_vg_format", helio_vg_format::WGSL);
 
+/// What one cluster bin of a run holds now (its settings can change while the graph runs).
+type ClusterCapacity = Arc<dyn Fn() -> u32 + Send + Sync>;
+
 /// The gates of the owners' virtual-geometry runs ([`VgRun::FOLIAGE`]): owners
-/// offer, the meshes' virtual-geometry feature reads when it builds the graph.
+/// offer, the meshes' virtual-geometry feature reads when it builds the graph
+/// and answers with the run's capacity ([`Self::set_cluster_capacity`]).
 /// Clones share them.
 #[derive(Clone, Default)]
-pub struct VgRunOffers(Arc<Mutex<Vec<(&'static str, VgRunGate)>>>);
+pub struct VgRunOffers(Arc<Mutex<Offers>>);
+
+#[derive(Default)]
+struct Offers {
+    gates: Vec<(&'static str, VgRunGate)>,
+    /// Of the run built for the offers; `None` until one is, and where none is.
+    capacity: Option<ClusterCapacity>,
+}
 
 impl VgRunOffers {
     /// Offers `gate` under `name`, replacing the offer of that name (a graph
@@ -127,10 +140,26 @@ impl VgRunOffers {
     /// instances.
     pub fn offer(&self, name: &'static str, gate: VgRunGate) {
         let mut offers = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        match offers.iter_mut().find(|(offered, _)| *offered == name) {
+        match offers.gates.iter_mut().find(|(offered, _)| *offered == name) {
             Some(held) => held.1 = gate,
-            None => offers.push((name, gate)),
+            None => offers.gates.push((name, gate)),
         }
+    }
+
+    /// The feature's answer when it built the run: `capacity` gives the clusters one bin of it holds
+    /// before any is dropped, whenever it is asked (0: the run draws nothing now).
+    pub fn set_cluster_capacity(&self, capacity: impl Fn() -> u32 + Send + Sync + 'static) {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).capacity = Some(Arc::new(capacity));
+    }
+
+    /// The clusters one bin of the run holds now. 0 where no run was built for the offers (the device
+    /// cannot run it, or the view is not the frame's own): nothing would draw what an owner publishes.
+    ///
+    /// Every cluster of the run may land in one bin, so an owner whose instances cannot be drawn with
+    /// more than this many clusters at their coarsest never overflows one.
+    pub fn cluster_capacity(&self) -> u32 {
+        let capacity = self.0.lock().unwrap_or_else(|p| p.into_inner()).capacity.clone();
+        capacity.map_or(0, |capacity| capacity())
     }
 
     /// The offered gates, in the order they were first offered.
@@ -138,6 +167,7 @@ impl VgRunOffers {
         self.0
             .lock()
             .unwrap_or_else(|p| p.into_inner())
+            .gates
             .iter()
             .map(|(_, gate)| gate.clone())
             .collect()
@@ -175,6 +205,7 @@ pub struct OwnedGeometryInfo {
 struct OwnedWantState {
     mesh_asset: String,
     materials: String,
+    composed: bool,
     info: Mutex<Option<Arc<OwnedGeometryInfo>>>,
     revision: std::sync::atomic::AtomicU64,
 }
@@ -194,9 +225,29 @@ impl OwnedGeometryWant {
         Self(Arc::new(OwnedWantState {
             mesh_asset: mesh_asset.into(),
             materials: materials.into(),
+            composed: false,
             info: Mutex::new(None),
             revision: std::sync::atomic::AtomicU64::new(0),
         }))
+    }
+
+    /// [`Self::new`], for an owner that draws the mesh as a composed plant (a Clade) where it is near: the
+    /// host then gives the mesh a plant source (the one beside it, else one derived from the mesh), cooks it
+    /// and publishes its rows ([`crate::OWNED_COMPOSED`]). Without it the host makes no plant of the mesh.
+    pub fn composed(mesh_asset: impl Into<String>, materials: impl Into<String>) -> Self {
+        Self(Arc::new(OwnedWantState {
+            mesh_asset: mesh_asset.into(),
+            materials: materials.into(),
+            composed: true,
+            info: Mutex::new(None),
+            revision: std::sync::atomic::AtomicU64::new(0),
+        }))
+    }
+
+    /// Whether the owner draws the mesh as a composed plant ([`Self::composed`]). Not part of the key: a
+    /// mesh wanted both ways has one holder, with its plant.
+    pub fn wants_composed(&self) -> bool {
+        self.0.composed
     }
 
     pub fn mesh_asset(&self) -> &str {
@@ -299,5 +350,20 @@ mod tests {
         assert_eq!(offers.gates().len(), 1);
         first.set(false);
         assert!(offers.gates()[0].is_open(), "the replaced gate is not the held one");
+    }
+
+    /// The capacity is asked of the run each time (its settings are live), through any clone of the
+    /// offers, and is 0 while no run answered.
+    #[test]
+    fn the_run_answers_with_its_capacity_as_it_is_now() {
+        let offers = VgRunOffers::default();
+        let owners = offers.clone();
+        assert_eq!(owners.cluster_capacity(), 0, "no run: nothing draws an owner's instances");
+        let holds = Arc::new(std::sync::atomic::AtomicU32::new(1 << 20));
+        let probe = Arc::clone(&holds);
+        offers.set_cluster_capacity(move || probe.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(owners.cluster_capacity(), 1 << 20);
+        holds.store(4096, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(owners.cluster_capacity(), 4096, "a setting changed: no rebuild needed to see it");
     }
 }

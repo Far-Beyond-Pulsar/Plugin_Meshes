@@ -17,8 +17,14 @@ pub const TILE_CLASSIFY: &str = include_str!("../shaders/vg_tile_classify.wgsl")
 pub const HW_RASTER_MASKED: &str = include_str!("../shaders/vg_hw_raster_masked.wgsl");
 /// Alpha-masked Tier 2, 64-bit atomic kernel (`sw_raster_masked_main`).
 pub const SW_RASTER_MASKED: &str = include_str!("../shaders/vg_sw_raster_masked.wgsl");
+/// A composed cluster's part placements, computed once a part in workgroup memory (the kernels
+/// that hold one cluster a workgroup: [`SW_RASTER`], [`SW_RASTER_MASKED`], [`SW_BIN`]).
+pub const CLUSTER_PLACE: &str = include_str!("../shaders/vg_cluster_place.wgsl");
 /// `vg_tri_cover_at`: coverage plus barycentrics (masked software kernel only).
 pub const TRI_COVER: &str = include_str!("../shaders/vg_tri_cover.wgsl");
+/// The 64-bit software kernels' tile counters, summed in workgroup memory and written once a
+/// tile a workgroup ([`SW_RASTER`], [`SW_RASTER_MASKED`]).
+pub const TILE_COUNT: &str = include_str!("../shaders/vg_tile_count.wgsl");
 /// `vg_chain_clipped` of a run drawn through another space (group 3,
 /// `//!use portal_chain`; `VgRasterConfig::chain_clip`).
 pub const CHAIN_CLIP: &str = include_str!("../shaders/vg_chain_clip.wgsl");
@@ -35,12 +41,25 @@ fn chain_clip(enabled: bool) -> &'static str {
 }
 
 /// Group 0 ([`BINDINGS`]) with its object accessor `vg_object` (plain and
-/// composed rows, `helio_vg_format::object_row_wgsl`) and the composed parts'
-/// rules (`helio_vg_format::composed`).
+/// composed rows, `helio_vg_format::object_row_wgsl`), its instance-context
+/// accessor `vg_context` (the cull's row when it wrote one, else the same row
+/// built from the object row: `helio_vg_format::instance_context_wgsl`, the
+/// one owner of that choice) and the composed parts' rules
+/// (`helio_vg_format::composed`).
 pub fn scene_bindings() -> String {
     format!(
-        "{BINDINGS}\n{}\n{}",
+        "{BINDINGS}\n{}\n{}\n{}",
         helio_vg_format::object_row_wgsl("vg_object", "VgObject", "vg_objects", "vg_composed_objects"),
+        helio_vg_format::instance_context_wgsl(
+            "vg_context",
+            "vg_instances",
+            "vg_contexts",
+            "vg_object",
+            "vg_object_matrix(row)",
+            // The two words of a composed row, in `VgObject::rest` (the row's words from 20).
+            "row.rest[VG_COMPOSED_ROW_PARTS_WORD - 20u]",
+            "row.rest[VG_COMPOSED_ROW_RANK_WORD - 20u]",
+        ),
         helio_vg_format::composed::wgsl()
     )
 }
@@ -69,11 +88,11 @@ pub fn hw_raster_source(clip: bool) -> String {
 }
 /// Tier 2 with 64-bit atomics (`sw_raster_main`).
 pub fn sw_raster_source(clip: bool) -> String {
-    scene(&[RASTER_COMMON, SW_RASTER], clip)
+    scene(&[RASTER_COMMON, CLUSTER_PLACE, TILE_COUNT, SW_RASTER], clip)
 }
 /// Tier 2 fallback binner (`sw_bin_main`; bins triangles, writes no pixel).
 pub fn sw_bin_source() -> String {
-    scene(&[RASTER_COMMON, SW_BIN], false)
+    scene(&[RASTER_COMMON, CLUSTER_PLACE, SW_BIN], false)
 }
 /// Tiled raster kernel (`tile_raster_main`).
 pub fn tile_raster_source(clip: bool) -> String {
@@ -115,6 +134,8 @@ pub fn sw_masked_source(binding: helio_mats::MaterialBindingConfig, clip: bool) 
             DECODE,
             chain_clip(clip),
             RASTER_COMMON,
+            CLUSTER_PLACE,
+            TILE_COUNT,
             TRI_COVER,
             &alpha,
             helio_mats::vg_alpha::WGSL,

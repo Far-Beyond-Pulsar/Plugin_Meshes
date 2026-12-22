@@ -8,7 +8,12 @@
 // `stats[VG_STAT_BIN_OVERFLOW]` (bounded, surfaced in the debug UI; see crate docs).
 // `vg_tile_raster.wgsl` consumes the lists.
 //
-// Requires vg_format.wgsl, vg_bindings.wgsl, vg_decode.wgsl, vg_raster_common.wgsl.
+// Bounded work: a triangle's box is at most VG_SW_MAX_EXTENT pixels a side
+// (`vg_tri_setup`), so it is appended to at most VG_SW_MAX_TILE_SPAN tiles an
+// axis.
+//
+// Requires vg_format.wgsl, vg_bindings.wgsl, vg_decode.wgsl, vg_raster_common.wgsl,
+// vg_cluster_place.wgsl.
 
 @group(1) @binding(0) var<storage, read_write> tile_bin_counts: array<atomic<u32>>;
 @group(1) @binding(1) var<storage, read_write> tile_bin_entries: array<u32>;
@@ -34,24 +39,39 @@ fn sw_bin_main(
     let cl = vgd_load_cluster(cs);
     let n_tris = select(0u, vgd_tri_count(cl), live);
     let n_verts = select(0u, vgd_vert_count(cl), live);
-    let m = vg_cluster_transform(vis, cl);
-    let h = vgd_pos_block(cs, cl, vg_asset_of(vis));
+    let ctx = vg_context(vis.instance);
+    let m = vg_cluster_transform(ctx);
+    let h = vgd_pos_block(cs, cl, ctx.asset_slot);
+
+    // A composed cluster's parts are placed once each (`vg_cluster_place.wgsl`).
+    let part = vg_place_part(ctx, cs, cl, lid, n_verts);
+    vg_place_claim(part, lid);
+    workgroupBarrier();
+    vg_place_owned(ctx, cl, m, part, lid);
+    workgroupBarrier();
 
     if (lid < n_verts) {
-        sh_pos[lid] = vg_screen_vertex(vg_vertex_transform(vis, cl, cs, m, lid), h, lid, size_f);
+        sh_pos[lid] = vg_screen_vertex(vg_place_vertex(ctx, cl, m, part), h, lid, size_f);
     }
     workgroupBarrier();
 
     if (lid < n_tris) {
         let ix = vgd_tri(cs, cl, lid);
-        let s = vg_tri_setup(
-            sh_pos[ix.x], sh_pos[ix.y], sh_pos[ix.z],
-            size_i,
-            (vg_params.flags & VG_FLAG_CULL_BACK) != 0u,
-            vg_is_mirrored(m),
-        );
+        var s = VgTriSetup();
+        // An index past the cluster's vertices names a vertex no thread placed.
+        s.kind = VG_TRI_CLIPPED;
+        if (all(ix < vec3<u32>(n_verts))) {
+            s = vg_tri_setup(
+                sh_pos[ix.x], sh_pos[ix.y], sh_pos[ix.z],
+                size_i,
+                (vg_params.flags & VG_FLAG_CULL_BACK) != 0u,
+                vg_is_mirrored(m),
+            );
+        }
         if (s.kind == VG_TRI_CLIPPED) {
             atomicAdd(&stats[VG_STAT_CLIPPED_TRIS], 1u);
+        } else if (s.kind == VG_TRI_OVERSIZE) {
+            atomicAdd(&stats[VG_STAT_OVERSIZE_TRIS], 1u);
         } else if (s.kind != VG_TRI_EMPTY) {
             if (s.kind == VG_TRI_FLOAT) {
                 atomicAdd(&stats[VG_STAT_FLOAT_TRIS], 1u);
@@ -59,8 +79,8 @@ fn sw_bin_main(
             let id = vg_vis_pack(first + idx, lid);
             let tx0 = u32(s.px0) >> 4u;
             let ty0 = u32(s.py0) >> 4u;
-            let tx1 = u32(s.px1) >> 4u;
-            let ty1 = u32(s.py1) >> 4u;
+            let tx1 = min(u32(s.px1) >> 4u, tx0 + VG_SW_MAX_TILE_SPAN - 1u);
+            let ty1 = min(u32(s.py1) >> 4u, ty0 + VG_SW_MAX_TILE_SPAN - 1u);
             for (var ty = ty0; ty <= ty1; ty++) {
                 for (var tx = tx0; tx <= tx1; tx++) {
                     let tile = ty * vg_params.tiles_x + tx;

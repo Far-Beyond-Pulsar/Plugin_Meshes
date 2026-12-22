@@ -4,16 +4,20 @@
 // declare `vg_composed_parts: VgComposedTable` before this text.
 //
 // A composed instance places an asset cooked from parts with their own level
-// chains (`helio_vg_build::build_part_chains`): each cluster holds a bundle of
-// parts at one level (`VG_CLUSTER_FLAG_PARTS`); a vertex's part row is the
+// chains (`helio_vg_build::build_part_chains`): each cluster holds some parts
+// of a bundle at one level (`VG_CLUSTER_FLAG_PARTS`); a vertex's part row is the
 // cluster's first row (`vg_cluster_part`) plus the vertex's byte
-// (`vgd_vertex_part`). Its object row (in `vg_composed_objects`) names where
-// the asset's part rows start (word `VG_COMPOSED_ROW_PARTS_WORD`) and the
-// first thinning rank of the placement (word `VG_COMPOSED_ROW_RANK_WORD`).
+// (`vgd_vertex_part`). A cluster's first row is its own
+// (`VG_COMPOSED_KIND_CLUSTER`): the span of its parts' ranks and what bounds
+// their sizes, so the cull drops a cluster none of whose parts is drawn this
+// frame with one row read (`vg_composed_cluster_survives`). Its object row (in
+// `vg_composed_objects`) names where the asset's part rows start (word
+// `VG_COMPOSED_ROW_PARTS_WORD`) and the placement's rank offset (word
+// `VG_COMPOSED_ROW_RANK_WORD`).
 // Thinning and enlargement are per part, so per vertex: every stage that places
 // a vertex applies `vg_composed_place` of its part row (the enlargement, or the
 // part collapsed to its centre when thinned out this frame), recomputed from
-// the same row; the cull tests a cluster grown by `vg_composed_growth_bound`.
+// the same row; the cull tests a cluster grown by `vg_composed_growth_px`.
 
 // `ComposedHeader`: the part rules' settings and this frame's rotation. 48 B (a row of the
 // table: the parts follow at the same stride).
@@ -23,24 +27,34 @@ struct VgComposedHeader {
     flags: u32,
     // 0: levels by error; n > 0: level n - 1 of every piece (`ComposedHeader::forced_level`).
     forced_level: u32,
-    _pad1: u32,
+    // The highlighted prototype's first part row + 1; 0: none (`ComposedHeader::highlight`).
+    highlight: u32,
 }
 
-// `ComposedPart`: one part at one level, in its asset's space. 48 B.
+// `ComposedPart`: one part at one level, in its asset's space; or, with
+// `VG_COMPOSED_KIND_CLUSTER`, what a cluster's parts are together (the second
+// line of each field that differs). 48 B.
 struct VgComposedPart {
     // The point the part is enlarged about, and its bounding radius.
+    // A cluster: the centre of a sphere holding its parts' spheres, and the
+    // largest of their radii.
     centre: vec3<f32>,
     radius: f32,
     // Unit axis of an elongated part (needle, tube); zero for none.
+    // A cluster: x is the radius of the sphere at `centre`.
     axis: vec3<f32>,
     // A tube's mean radius; 0 for anything else.
+    // A cluster: the largest mean radius times widening, 0 unless all are tubes.
     tube_radius: f32,
     // The part's index among the asset's parts (its thinning rank is
-    // `mp_rank_of(rank_base + piece)`).
+    // `mp_part_rank(piece, offset)`).
+    // A cluster: the lowest `mp_rank_of(piece)` of its parts.
     piece: u32,
-    // `MP_KIND_*` flags, and the row's level from bit `VG_COMPOSED_KIND_LEVEL_SHIFT`.
+    // `MP_KIND_*` flags, `VG_COMPOSED_KIND_CLUSTER`, the row's level from bit
+    // `VG_COMPOSED_KIND_LEVEL_SHIFT` (8 bits).
+    // A cluster: the extent of its ranks from bit `VG_COMPOSED_KIND_EXTENT_SHIFT`.
     kind: u32,
-    // The level's own tube widening, already in its geometry.
+    // The level's own tube widening, already in its geometry (a cluster: 1).
     level_widen: f32,
     // The plant's kind word (`PlantTuning::word`: exponents, twig cap, thinning size; 0 the settings alone).
     exponents: u32,
@@ -55,13 +69,23 @@ struct VgComposedTable {
 const VG_COMPOSED_TEMPORAL: u32 = 1u;
 // Words of a composed object row (`StaticObjectRow::first_index`,
 // `StaticObjectRow::index_count`, which a composed row does not use for a
-// mesh range): the first part row of its asset, and its first thinning rank.
+// mesh range): the first part row of its asset, and the placement's rank offset
+// (`placement_offset`).
 const VG_COMPOSED_ROW_PARTS_WORD: u32 = 53u;
 const VG_COMPOSED_ROW_RANK_WORD: u32 = 52u;
 // `composed::KIND_LEVEL_SHIFT`: a part row's level in its `kind` word.
 const VG_COMPOSED_KIND_LEVEL_SHIFT: u32 = 8u;
+// `composed::KIND_CLUSTER`: the row describes a cluster, not a part.
+const VG_COMPOSED_KIND_CLUSTER: u32 = 8u;
+// `composed::KIND_EXTENT_SHIFT`: a cluster row's rank extent, in units of 2^16
+// rounded up (`VG_COMPOSED_EXTENT_ALL`: the whole circle of ranks).
+const VG_COMPOSED_KIND_EXTENT_SHIFT: u32 = 16u;
+const VG_COMPOSED_EXTENT_ALL: u32 = 0xffffu;
 // Nearest view depth a part's pixel size is taken at (metres).
 const VG_COMPOSED_MIN_DEPTH: f32 = 0.01;
+// What the rounding of a point placed and projected may be, over the size of the
+// terms it is summed from (`composed::DEPTH_ROUNDING`).
+const VG_COMPOSED_DEPTH_ROUNDING: f32 = 1.9073486e-6;
 
 // Where a composed cluster's part is, from its object row's two words.
 struct VgComposedRef {
@@ -95,9 +119,45 @@ fn vg_composed_kind(part: VgComposedPart) -> MpPieceKind {
 fn vg_composed_survives(r: VgComposedRef, part: VgComposedPart, m: mat4x4<f32>, vp: mat4x4<f32>, screen_height: f32) -> bool {
     let h = vg_composed_parts.header;
     let ppu = vg_composed_px_per_unit(m, part, vp, screen_height);
-    let t = mp_thin(vg_composed_kind(part), part.level_widen, ppu, mp_rank_of(r.rank + part.piece),
+    let t = mp_thin(vg_composed_kind(part), part.level_widen, ppu, mp_part_rank(part.piece, r.rank),
         h.frame, (h.flags & VG_COMPOSED_TEMPORAL) != 0u, h.tuning);
     return t.scale > 0.0;
+}
+
+// At least the pixels one asset unit covers at the nearest point of any part of
+// the cluster row `row` (`vg_composed_px_per_unit` of each): taken at the nearest
+// point of the sphere that holds them all. The sphere is placed by a bound of
+// the matrix's largest stretch (Gershgorin's, of m^T m: the longest column when
+// they are orthogonal, more for a sheared one), and the depth gives way by the
+// rounding of its terms.
+fn vg_composed_cluster_px_per_unit(m: mat4x4<f32>, row: VgComposedPart, vp: mat4x4<f32>, screen_height: f32) -> f32 {
+    let xx = dot(m[0].xyz, m[0].xyz);
+    let yy = dot(m[1].xyz, m[1].xyz);
+    let zz = dot(m[2].xyz, m[2].xyz);
+    let xy = abs(dot(m[0].xyz, m[1].xyz));
+    let yz = abs(dot(m[1].xyz, m[2].xyz));
+    let zx = abs(dot(m[2].xyz, m[0].xyz));
+    let scale = sqrt(max(xx, max(yy, zz)));
+    let stretch = sqrt(max(xx + xy + zx, max(yy + xy + yz, zz + yz + zx)));
+    let reach = row.axis.x * stretch;
+    let c = (m * vec4<f32>(row.centre, 1.0)).xyz;
+    let depth = (vp * vec4<f32>(c, 1.0)).w;
+    let terms = length(vec3<f32>(vp[0][3], vp[1][3], vp[2][3])) * (length(m[3].xyz) + length(row.centre) * stretch + reach) + abs(vp[3][3]);
+    let ly = length(vec3<f32>(vp[0][1], vp[1][1], vp[2][1]));
+    let d = max(depth - reach - terms * VG_COMPOSED_DEPTH_ROUNDING, VG_COMPOSED_MIN_DEPTH);
+    return scale * ly * 0.5 * screen_height / d;
+}
+
+// Whether any part of the cluster row `row` (`VG_COMPOSED_KIND_CLUSTER`) may be
+// drawn this frame: its span of ranks, rotated by the placement and the frame,
+// against the ranks drawn at the largest density its parts can have. Never
+// false while `vg_composed_survives` holds for one of them.
+fn vg_composed_cluster_survives(r: VgComposedRef, row: VgComposedPart, m: mat4x4<f32>, vp: mat4x4<f32>, screen_height: f32) -> bool {
+    let h = vg_composed_parts.header;
+    let density = mp_span_density(vg_composed_kind(row), vg_composed_cluster_px_per_unit(m, row, vp, screen_height), h.tuning);
+    let code = row.kind >> VG_COMPOSED_KIND_EXTENT_SHIFT;
+    let extent = select(code << 16u, 0xffffffffu, code == VG_COMPOSED_EXTENT_ALL);
+    return mp_span_survives_at(row.piece + r.rank, extent, density, h.frame, (h.flags & VG_COMPOSED_TEMPORAL) != 0u);
 }
 
 // The enlargement of a surviving part: `mp_thin` asked as if it survives (rank
@@ -160,15 +220,19 @@ fn vg_composed_matrix(r: VgComposedRef, row: u32, m: mat4x4<f32>, vp: mat4x4<f32
     return m * vg_composed_place(r, row, m, vp, screen_height);
 }
 
-// How far, in pixels, an enlarged part of row `row`'s bundle reaches at most
-// (its parts share one class, so the first row's rules hold for all): the rules
+// How far, in pixels, an enlarged part of a cluster reaches at most, `row` the
+// cluster's first row (its parts share one class, so one row's rules hold for
+// all): the rules
 // enlarge a part only while it is smaller on screen than their target
 // (`mp_part_px`, `min_twig_px`) and to about that, more by the boost an
 // exponent above 1 adds (`max_boost` or the twig cap to the excess power), a
 // needle across its axis up to `max_boost` squared. The cull grows a cluster's
 // bounds by this many pixels at its distance; thinned parts collapse inside.
 fn vg_composed_growth_px(r: VgComposedRef, row: u32) -> f32 {
-    let part = vg_composed_part(r, row);
+    return vg_composed_growth_px_of(vg_composed_part(r, row));
+}
+
+fn vg_composed_growth_px_of(part: VgComposedPart) -> f32 {
     let t = vg_composed_parts.header.tuning;
     let kind = vg_composed_kind(part);
     let e = max(mp_exponents(kind), vec2<f32>(1.0));

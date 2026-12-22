@@ -253,6 +253,7 @@ fn the_draw_rows_match_the_rust() {
         ("INSTANCE_FLAG_IMPOSTOR", INSTANCE_FLAG_IMPOSTOR),
         ("INSTANCE_FLAG_TINT_SEED", INSTANCE_FLAG_TINT_SEED),
         ("INSTANCE_FLAG_GROUND_CONFORM", INSTANCE_FLAG_GROUND_CONFORM),
+        ("INSTANCE_FLAG_IMPOSTOR_ALONE", INSTANCE_FLAG_IMPOSTOR_ALONE),
         (
             "INSTANCE_FLAG_CLASSIC_SUPPRESSED",
             INSTANCE_FLAG_CLASSIC_SUPPRESSED,
@@ -323,14 +324,15 @@ const IMPOSTOR_MEAN_READER: &str = "//!use mesh_impostor_mean
 //!use mesh_impostor_view_mapping
 @group(0) @binding(0) var<storage, read> means: array<ImpostorMean>;
 @group(0) @binding(1) var<storage, read_write> out: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> thumbs: array<ImpostorThumbTexel>;
 @compute @workgroup_size(1)
 fn main() {
     let slot = means[0];
-    let blend = impostor_view_blend(slot.views.z, slot.views.y, vec3<f32>(0.0, 0.0, 1.0));
-    let first = slot.views.x;
-    let row = blend.cells[0].y * slot.views.y + blend.cells[0].x + first;
-    let m = impostor_mean_blend(means[row], means[row + 1u], means[row + 2u], blend.sharpened);
-    out[0] = vec4<f32>(impostor_tree_tint(7u, m.albedo.rgb), m.surface.x);
+    var blend = impostor_view_blend(slot.views.z & 0xffffu, slot.views.y, vec3<f32>(0.0, 0.0, 1.0));
+    let cell = blend.cells[impostor_view_drawn(blend, 0.5)];
+    let row = cell.y * slot.views.y + cell.x + slot.views.x;
+    let texel = thumbs[impostor_thumb_texel(row, vec2<f32>(0.5))];
+    out[0] = vec4<f32>(impostor_tree_tint(7u, unpack4x8unorm(texel.look).rgb), means[row].surface.x);
 }
 ";
 
@@ -339,6 +341,34 @@ fn the_impostor_mean_row_matches_the_rust() {
     let m = modules(IMPOSTOR_MEAN_READER, &[IMPOSTOR_MEAN_SNIPPET, IMPOSTOR_VIEW_MAPPING_SNIPPET]);
     assert_eq!(struct_size(&m, "ImpostorMean"), std::mem::size_of::<ImpostorMeanRow>());
     assert_eq!(std::mem::size_of::<ImpostorMeanRow>() as u64, IMPOSTOR_MEAN_ROW_BYTES);
+    assert_eq!(struct_size(&m, "ImpostorThumbTexel"), std::mem::size_of::<ImpostorThumbTexel>());
+    assert_eq!(constant(&m, "IMPOSTOR_THUMB_TEXELS"), IMPOSTOR_THUMB_TEXELS);
+    assert_eq!(constant(&m, "IMPOSTOR_MEAN_SLOTS"), IMPOSTOR_MAX_SLOTS);
+}
+
+const CROWN_SKY_READER: &str = "//!use mesh_owned_composed
+//!use mesh_crown_sky
+@group(0) @binding(0) var<storage, read> placements: array<OwnedPlacement>;
+@group(0) @binding(1) var<storage, read_write> out: array<f32>;
+@compute @workgroup_size(1)
+fn main() {
+    let p = placements[0];
+    let words = crown_sky_words(crown_sky_plane(p.sky, p.sphere, owned_placement_matrix(p)));
+    out[0] = bitcast<f32>(words.x);
+    out[1] = crown_sky_light(crown_sky_occlusion(words, vec3<f32>(out[2], out[3], out[4])));
+}
+";
+
+/// The light left where no sky is seen is one number, in the shaders and in the Rust. (What the
+/// packing gives is compared on a device: `stored_vg_gpu` of the foliage's placement.)
+#[test]
+fn the_crown_sky_floor_matches_the_rust() {
+    let m = modules(CROWN_SKY_READER, &[OWNED_COMPOSED_SNIPPET, CROWN_SKY_SNIPPET]);
+    let floor = m.constants.iter().find(|(_, c)| c.name.as_deref() == Some("CROWN_SKY_FLOOR")).expect("declared").1;
+    match m.global_expressions[floor.init] {
+        naga::Expression::Literal(naga::Literal::F32(value)) => assert_eq!(value, CROWN_SKY_FLOOR),
+        ref other => panic!("not a literal: {other:?}"),
+    }
 }
 
 const TRACED_READER: &str = "//!use mesh_draw_rows

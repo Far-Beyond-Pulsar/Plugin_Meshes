@@ -83,6 +83,8 @@ helio-core = { workspace = true }
 helio-vg-format = { workspace = true }
 helio-vg-build = { workspace = true }
 helio-pass-object-batch = { workspace = true }
+# The virtual-geometry debug pass's shader (`tests/clade_highlight.rs`).
+helio-pass-vg-shade = { workspace = true }
 skeletal_assets = { workspace = true }
 engine_state = { workspace = true }
 engine_fs = { workspace = true }

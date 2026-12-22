@@ -379,9 +379,44 @@ impl GltfDocument {
         if self.image_is_embedded(image) {
             return write_embedded_image(self, image, images_dir, stem);
         }
-        let uri = self.json["images"][image]["uri"].as_str()?;
-        let decoded = uri.replace("%20", " ");
-        Some(self.dir.join(decoded))
+        self.image_file(image)
+    }
+
+    /// The file of image `image`, for one the document does not hold itself
+    /// ([`Self::image_bytes`] otherwise).
+    pub fn image_file(&self, image: usize) -> Option<PathBuf> {
+        let uri = self.json["images"].get(image)?["uri"].as_str()?;
+        (!uri.starts_with("data:")).then(|| self.dir.join(percent_decode(uri)))
+    }
+
+    /// The materials' names, in order (empty for one without).
+    pub fn material_names(&self) -> Vec<&str> {
+        let materials = self.json["materials"].as_array().into_iter().flatten();
+        materials.map(|m| m["name"].as_str().unwrap_or_default()).collect()
+    }
+
+    /// The image behind the base colour of material `index`.
+    pub fn base_color_image(&self, index: usize) -> Option<usize> {
+        let material = self.json["materials"].get(index)?;
+        let texture = material["pbrMetallicRoughness"]["baseColorTexture"]["index"].as_u64()?;
+        Some(self.json["textures"].get(texture as usize)?["source"].as_u64()? as usize)
+    }
+
+    /// The triangles of every node's mesh, from the document alone (no
+    /// geometry is read). `None` when a primitive is not a triangle list.
+    pub fn triangles(&self) -> Option<u64> {
+        let of_mesh = |mesh: &Value| -> Option<u64> {
+            mesh["primitives"].as_array()?.iter().try_fold(0, |sum, p| {
+                let accessor = p["indices"].as_u64().or_else(|| p["attributes"]["POSITION"].as_u64())?;
+                let count = self.json["accessors"].get(accessor as usize)?["count"].as_u64()?;
+                (p["mode"].as_u64().unwrap_or(4) == 4).then_some(sum + count / 3)
+            })
+        };
+        let nodes = self.json["nodes"].as_array()?;
+        nodes
+            .iter()
+            .filter_map(|node| node["mesh"].as_u64())
+            .try_fold(0, |sum, mesh| Some(sum + of_mesh(self.json["meshes"].get(mesh as usize)?)?))
     }
 
     fn image_is_embedded(&self, image: usize) -> bool {
@@ -636,6 +671,31 @@ mod tests {
             dir: PathBuf::new(),
             is_glb: true,
         }
+    }
+
+    #[test]
+    fn a_document_names_its_base_colour_images_and_counts_its_triangles() {
+        let json = serde_json::json!({
+            "materials": [
+                {"name": "bark"},
+                {"name": "leaf", "pbrMetallicRoughness": {"baseColorTexture": {"index": 1}}}
+            ],
+            "textures": [{"source": 1}, {"source": 0}],
+            "images": [{"uri": "../tex/leaf%20b.png"}, {"uri": "data:image/png;base64,AAAA"}],
+            "accessors": [{"count": 12}, {"count": 9}],
+            "meshes": [{"primitives": [{"indices": 0, "attributes": {}}, {"attributes": {"POSITION": 1}}]}],
+            "nodes": [{"mesh": 0}, {"name": "empty"}, {"mesh": 0}]
+        });
+        let doc = document(json.clone());
+        assert_eq!(doc.material_names(), ["bark", "leaf"]);
+        assert_eq!(doc.base_color_image(1), Some(0));
+        assert_eq!(doc.base_color_image(0), None);
+        assert!(doc.image_file(0).unwrap().ends_with("../tex/leaf b.png"));
+        assert_eq!(doc.image_file(1), None, "held by the document");
+        assert_eq!(doc.triangles(), Some(14), "4 + 3 triangles, placed twice");
+        let mut strip = json;
+        strip["meshes"][0]["primitives"][0]["mode"] = 5.into();
+        assert_eq!(document(strip).triangles(), None);
     }
 
     #[test]

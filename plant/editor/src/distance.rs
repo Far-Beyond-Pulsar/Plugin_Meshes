@@ -1,5 +1,5 @@
-//! What the cook's levels do at a distance, on the CPU (`.agents/CLADE_EDITOR_PLAN.md`, 3.4: the
-//! "Why this level" twin, without a viewport).
+//! What the cook's levels do at a distance, on the CPU (`.agents/CLADE_EDITOR_PLAN.md`; the MCP
+//! tools `clade_report` and `clade_why` answer from it).
 //!
 //! The same decision the GPU makes, through `helio_clade_format::thinning::decide` (no copy of the
 //! rule): for a plant seen from a distance, every placed piece takes the cheapest level whose error
@@ -7,11 +7,11 @@
 //! what the plant draws at that distance with the settings' defaults; [`why`] explains one piece.
 
 use crate::document::Document;
-use crate::overrides::Overrides;
+use helio_clade_build::layer::Overrides;
 use helio_clade_build::cook::largest_scale;
 use helio_clade_build::report::PieceKind as Kind;
 use helio_clade_build::source::compose;
-use helio_clade_format::thinning::{decide, pixel_error_of, Decision, PieceKind, PieceLevel, PlantTuning, Tuning};
+use helio_clade_format::thinning::{decide, part_rank, pixel_error_of, placement_offset, Decision, PieceKind, PieceLevel, PlantTuning, Tuning};
 
 /// The camera the numbers are for: the plant's centre axis at `distance` metres, eye height 1.7 m.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -85,6 +85,8 @@ impl Summary {
 
 /// One piece placed, ready to decide.
 struct Placed {
+    /// Its index in its prototype.
+    piece: usize,
     mesh: usize,
     scale: f32,
     /// Distance from the eye to the nearest point of its bounding sphere, metres.
@@ -116,6 +118,7 @@ fn placed(doc: &Document, view: &View, only: Option<usize>) -> Option<Vec<Placed
         if only.is_some_and(|o| o != i) {
             continue;
         }
+        let offset = placement_offset(doc.rank_base.get(i).copied().unwrap_or(0));
         for (j, piece) in c.plant.prototypes[*proto as usize].pieces.iter().enumerate() {
             let Some(m) = c.plant.meshes.get(piece.mesh as usize) else { continue };
             let world = compose(t, &piece.transform);
@@ -123,7 +126,7 @@ fn placed(doc: &Document, view: &View, only: Option<usize>) -> Option<Vec<Placed
             let ctr = m.centre;
             let at: [f32; 3] = std::array::from_fn(|r| world[r][0] * ctr[0] + world[r][1] * ctr[1] + world[r][2] * ctr[2] + world[r][3]);
             let d = ((at[0] - eye[0]).powi(2) + (at[1] - eye[1]).powi(2) + (at[2] - eye[2]).powi(2)).sqrt();
-            out.push(Placed { mesh: piece.mesh as usize, scale, near: (d - m.radius * scale).max(0.05), rank: doc.rank_base.get(i).copied().unwrap_or(0).wrapping_add(j as u32) });
+            out.push(Placed { piece: j, mesh: piece.mesh as usize, scale, near: (d - m.radius * scale).max(0.05), rank: part_rank(j as u32, offset) });
         }
     }
     Some(out)
@@ -177,9 +180,7 @@ pub fn why(doc: &Document, view: &View, t: &Tuning, placement: usize, piece: usi
         return None;
     }
     let all = placed(doc, view, Some(placement))?;
-    // `placed` lists a placement's pieces together: find this one by its rank.
-    let rank = doc.rank_base.get(placement).copied()?.wrapping_add(piece as u32);
-    let p = all.iter().find(|p| p.rank == rank)?;
+    let p = all.iter().find(|p| p.piece == piece)?;
     let t = &view.settings(t);
     let (kind, levels) = kind_of(doc, p.mesh, view.plant_tuning(doc))?;
     let ppu = view.px_per_metre(p.near) * p.scale;
@@ -291,8 +292,8 @@ mod tests {
             let w = why(&doc, &view, &t, placement, piece).expect("a piece of the sample");
             // The decision, recomputed here from the same placed piece and chain.
             let all = placed(&doc, &view, Some(placement)).unwrap();
-            let rank = doc.rank_base[placement].wrapping_add(piece as u32);
-            let p = all.iter().find(|p| p.rank == rank).unwrap();
+            let p = all.iter().find(|p| p.piece == piece).unwrap();
+            assert_eq!(p.rank, part_rank(piece as u32, placement_offset(doc.rank_base[placement])), "the composed form's rank");
             let (kind, levels) = kind_of(&doc, p.mesh, view.plant_tuning(&doc)).unwrap();
             let expect = decide(&levels, &kind, view.px_per_metre(p.near) * p.scale, p.rank, view.frame, &view.settings(&t));
             assert_eq!(w.decision, expect, "{view:?} placement {placement} piece {piece}");

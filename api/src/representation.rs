@@ -57,17 +57,20 @@ pub fn dissolve_level(ratio: f32, band: f32) -> u32 {
 }
 
 /// The CPU twin of `mesh_dissolve_key`'s mask (`mesh_dissolve_mask`): the
-/// dither value of framebuffer pixel `(x, y)` for an instance with `key`, in
-/// `0..DISSOLVE_ONE`.
-pub fn dissolve_mask(x: u32, y: u32, key: u32) -> u32 {
+/// dither value of framebuffer pixel `(x, y)` for an instance with `key` in
+/// frame `frame`, in `0..DISSOLVE_ONE`.
+pub fn dissolve_mask(x: u32, y: u32, key: u32, frame: u32) -> u32 {
     let (x, y) = (x + (key & 15), y + ((key >> 4) & 15));
     let a = x ^ y;
     let mut order = 0;
     for i in 0..4 {
         order |= (((a >> i) & 1) << (7 - 2 * i)) | (((y >> i) & 1) << (6 - 2 * i));
     }
-    (order << 7) | (key >> 9)
+    (((order << 7) | (key >> 9)) + (frame & 0x7fff) * DISSOLVE_STEP) & (DISSOLVE_ONE - 1)
 }
+
+/// How far a pixel's dither value moves each frame (`MESH_DISSOLVE_STEP`).
+pub const DISSOLVE_STEP: u32 = 20251;
 
 /// The representation rows' bits in WGSL (`//!use mesh_representation_rows`).
 pub const REPRESENTATION_ROWS_SNIPPET: helio_core::shader::ShaderSnippet = helio_core::wgsl_snippet!(
@@ -226,6 +229,26 @@ mod tests {
         assert_eq!(dissolve_level(1.25, 0.5), DISSOLVE_ONE / 2);
     }
 
+    /// A pixel is the geometry's for the level's share of any short run of frames: what the temporal
+    /// resolve needs to show the blend instead of the dots. And its step is not the camera jitter's.
+    #[test]
+    fn a_pixel_changes_hands_over_the_frames_by_the_level_s_share() {
+        assert!(include_str!("shaders/representation.wgsl").contains(&format!("const MESH_DISSOLVE_STEP: u32 = {DISSOLVE_STEP}u;")));
+        for (x, y, key) in [(0u32, 0u32, 0u32), (13, 7, 0x1234), (100, 41, 0xffff)] {
+            for level in [DISSOLVE_ONE / 4, DISSOLVE_ONE / 2, DISSOLVE_ONE * 3 / 4] {
+                for start in [0u32, 1000, u32::MAX - 40] {
+                    let kept = (0..16).filter(|f| dissolve_mask(x, y, key, start.wrapping_add(*f)) < level).count() as f32;
+                    let want = level as f32 / DISSOLVE_ONE as f32 * 16.0;
+                    assert!((kept - want).abs() <= 2.0, "pixel ({x}, {y}) level {level} from {start}: {kept} of 16");
+                }
+            }
+        }
+        let step = f64::from(DISSOLVE_STEP) / f64::from(DISSOLVE_ONE);
+        for jitter in [0.7548776662466927f64, 0.5698402905980539] {
+            assert!([step - jitter, step + jitter - 1.0].iter().all(|d| d.abs() > 0.04), "moves with the jitter");
+        }
+    }
+
     /// Every pixel is the geometry's or the impostor's (the masks are
     /// complementary by construction), and a level gives that share of pixels.
     #[test]
@@ -235,7 +258,7 @@ mod tests {
                 let mut geometry = 0;
                 for y in 0..64 {
                     for x in 0..64 {
-                        let mask = dissolve_mask(x, y, key);
+                        let mask = dissolve_mask(x, y, key, 7);
                         assert!(mask < DISSOLVE_ONE);
                         geometry += u32::from(mask < level);
                     }

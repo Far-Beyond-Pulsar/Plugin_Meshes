@@ -81,7 +81,7 @@ fn norm(a: V3) -> V3 {
 }
 
 /// An orthographic image basis (u, v) for looking along `d`.
-fn basis(d: V3) -> (V3, V3) {
+pub(crate) fn basis(d: V3) -> (V3, V3) {
     let up = if d[1].abs() > 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
     let u = norm(cross(up, d));
     (u, cross(d, u))
@@ -160,6 +160,15 @@ impl Coverage {
     pub fn accepted(&self, a: &Acceptance) -> bool {
         self.iou >= self.floor - a.iou_slack
     }
+
+    /// Whether the covered area is within `max_change` of L0's (0.03: 3% either way). Not part of
+    /// [`Self::accepted`]: per piece the bound was measured and rejected (module doc). A level
+    /// merged across pieces is held to it (`crate::coarse`): it is drawn without the per-piece
+    /// enlargement that restores a thinned piece's area, and at its large pixel size the IoU floor
+    /// alone let a level through that had lost a quarter of its area.
+    pub fn area_within(&self, max_change: f64) -> bool {
+        (self.area - 1.0).abs() <= max_change
+    }
 }
 
 /// `level` (its triangles over its drawn positions) against `l0` (L0's triangles over the
@@ -221,6 +230,7 @@ mod tests {
         let grown = measure(&p, &t, &big, &t, 0.05, 1.0);
         assert!(grown.area > 1.15 && grown.area < 1.27, "{grown:?}");
         assert!(!grown.accepted(&Acceptance::DEFAULT));
+        assert!(same.area_within(0.03) && !grown.area_within(0.03) && grown.area_within(0.3));
     }
 
     /// A needle much thinner than the pixel is measured by its fine cells, not missed.

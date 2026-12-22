@@ -177,7 +177,7 @@ fn covered(g: &Gpu, composed: bool, texture_data: bool, masked: bool, first: u32
     row[ROW_PARTS_WORD as usize] = 0;
     row[ROW_RANK_WORD as usize] = 0;
     // One part that never thins.
-    let header = ComposedHeader { tuning: [1.0, 1.0, 4.0, 1000.0, 0.0, 0.0, 1.0, 0.0], frame: 0, flags: 0, forced_level: 0, _pad: 0 };
+    let header = ComposedHeader { tuning: [1.0, 1.0, 4.0, 1000.0, 0.0, 0.0, 1.0, 0.0], frame: 0, flags: 0, forced_level: 0, highlight: 0 };
     let part = ComposedPart { centre: [0.0, 0.0, -2.0], radius: 3.0, axis: [0.0; 3], tube_radius: 0.0, piece: 0, kind: 0, level_widen: 1.0, exponents: 0 };
     let mut table: Vec<u8> = bytemuck::bytes_of(&header).to_vec();
     table.extend_from_slice(bytemuck::bytes_of(&part));
@@ -218,6 +218,7 @@ fn covered(g: &Gpu, composed: bool, texture_data: bool, masked: bool, first: u32
     let raster = VgRaster::new(&g.device, VgRasterConfig::default());
     let mut targets = VgTargets::new(&g.device, W, H, &raster);
     let inputs = VgRasterInputs {
+        frame: 0,
         camera: &camera,
         view_index: 0,
         pages: &pages,
@@ -226,6 +227,7 @@ fn covered(g: &Gpu, composed: bool, texture_data: bool, masked: bool, first: u32
         vg_instances: &instances,
         objects: &objects,
         composed: composed.then_some((&composed_objects, &composed_parts)),
+        contexts: None,
         hw_indirect: &hw_indirect,
         hw_indirect_offset: 0,
         hw_ranges: &hw_ranges,

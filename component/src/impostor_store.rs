@@ -24,8 +24,8 @@ use helio_pass_impostor::AtlasTexels;
 use crate::components::{StaticMeshComponent, StaticMeshMaterialSlot};
 use crate::impostor_blocks::{decode_blocks, encode_blocks, is_blocks};
 
-/// What every atlas file beside a mesh ends in.
-const SUFFIX: &str = ".impostor";
+/// The extension of every atlas file beside a mesh.
+pub const EXTENSION: &str = "impostor";
 
 /// What the project's atlas cache may hold.
 pub const CACHE: engine_fs::disk_budget::Budget = engine_fs::disk_budget::Budget {
@@ -49,8 +49,7 @@ pub fn atlas_files(mesh: &Path) -> Vec<PathBuf> {
         .filter(|entry| {
             !entry.is_dir
                 && entry.name.starts_with(&prefix)
-                // The prefix ends in the dot the bare suffix starts with.
-                && entry.name[prefix.len() - 1..].ends_with(SUFFIX)
+                && Path::new(&entry.name).extension().is_some_and(|e| e == EXTENSION)
         })
         .map(|entry| folder.join(entry.name))
         .collect();
@@ -62,8 +61,8 @@ pub fn atlas_files(mesh: &Path) -> Vec<PathBuf> {
 /// (0: the asset's own materials).
 fn atlas_name(mesh: &str, variant: u64) -> String {
     match variant {
-        0 => format!("{mesh}{SUFFIX}"),
-        _ => format!("{mesh}.{variant:016x}{SUFFIX}"),
+        0 => format!("{mesh}.{EXTENSION}"),
+        _ => format!("{mesh}.{variant:016x}.{EXTENSION}"),
     }
 }
 

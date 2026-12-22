@@ -12,13 +12,19 @@ const VGS_OBJ_MATERIAL_SLOT: u32 = 2u;
 const VGS_OBJ_TRANSFORM: u32 = 4u;
 const VGS_OBJ_PREV_TRANSFORM: u32 = 20u;
 const VGS_OBJ_NORMAL_MAT: u32 = 36u;
+// The crown sky occlusion's two words (`crown_sky_words`): the fourth of the
+// normal matrix's first column, and of its second, four words on.
+const VGS_OBJ_CROWN_SKY: u32 = 39u;
 // The bounding sphere: frame-space centre, radius.
 const VGS_OBJ_BOUNDS: u32 = 48u;
 // The material key: template class (raster flags above bit 16), graph hash.
+const VGS_OBJ_VERTEX_OFFSET: u32 = 54u;
 const VGS_OBJ_MATERIAL_CLASS: u32 = 55u;
 const VGS_OBJ_GRAPH_LO: u32 = 56u;
 const VGS_OBJ_GRAPH_HI: u32 = 57u;
 const VGS_OBJ_FLAGS: u32 = 58u;
+// `helio_mesh_api::INSTANCE_FLAG_TINT_SEED` in the row's flags: `vertex_offset` is a plant's tint seed.
+const VGS_ROW_TINT_SEED: u32 = 131072u;
 const VGS_INVALID: u32 = 0xffffffffu;
 // Ids of the ray-traced backend start here (`helio_pass_vg_dense::DENSE_RT_VISIBLE_BASE`);
 // they index `rt_visible`, not the cull's visible list.
@@ -52,6 +58,14 @@ fn vgs_obj_vec4(base: u32) -> vec4<f32> {
 
 fn vgs_space_id(row_word: u32) -> u32 {
     return (vgs_row_read(row_word + VGS_OBJ_FLAGS) >> 8u) & 0xffu;
+}
+
+/// The tint seed of the row's plant (`impostor_tree_tint`), 0: none.
+fn vgs_tint_seed(row_word: u32) -> u32 {
+    if (vgs_row_read(row_word + VGS_OBJ_FLAGS) & VGS_ROW_TINT_SEED) == 0u {
+        return 0u;
+    }
+    return vgs_row_read(row_word + VGS_OBJ_VERTEX_OFFSET);
 }
 
 /// The part row of a triangle of cluster `cluster` (slot `cs`) whose first

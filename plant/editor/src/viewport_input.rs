@@ -8,15 +8,16 @@
 //! * Shift + right button, or the middle button, pans in the view plane (0.01 x speed per pixel);
 //! * the wheel with the right button held changes the fly speed (0.5 per pixel of wheel, at least 1); without it
 //!   the wheel does nothing in a perspective view;
-//! * F frames the selection (a few metres back along the current view).
+//! * F frames the plant again.
+//!
+//! What the level editor has no use for and one plant does: the left button turns the plant (the camera orbits
+//! it), the left and right arrows turn it an eighth, and the wheel alone comes closer or backs off.
 //!
 //! The fly speed starts from the editor setting `editor/viewport/camera_move_speed` (default 10, at least 1), the
 //! same key the level editor reads. The level editor has no look-inversion setting and no camera keymap entry (it
 //! polls the physical keys while the right button is held), so there is none here either.
 //!
-//! Not ported: the cursor lock and raw mouse input (they live in the level editor's `cursor` module, Win32
-//! specific): the pointer stays visible and the look follows its movement while the button is held, so a drag stops
-//! at the window's edge. The renderer's altitude speed scale needs ground the private scene does not report.
+//! Not ported: the renderer's altitude speed scale, which needs ground the private scene does not report.
 //!
 //! This file is pure (no GPUI) so the mapping is tested.
 
@@ -45,7 +46,17 @@ pub enum Capture {
     Pan,
 }
 
-/// The capture a button press starts. `None` for the left button, which selects and drags the gizmo.
+/// Radians the plant turns by per pixel of a left drag.
+pub const TURN: f32 = 0.01;
+/// An arrow key's turn: one of the eight sides the plant is compared from.
+pub const EIGHTH: f32 = std::f32::consts::FRAC_PI_4;
+/// How far a turn tips the camera: just under level with the ground, and just short of straight down.
+const TIP: (f32, f32) = (-1.45, 0.25);
+/// Closer by this share of the distance per pixel of wheel, and never nearer than this many metres.
+const ZOOM_PER_WHEEL: f32 = 0.002;
+const NEAREST: f64 = 0.3;
+
+/// The capture a button press starts. `None` for the left button, which turns the plant.
 pub fn capture_for(button: Button, shift: bool) -> Capture {
     match button {
         Button::Right if shift => Capture::Pan,
@@ -176,6 +187,28 @@ impl Rig {
         }
     }
 
+    /// Turns the plant standing at `pivot` by angles in radians: the camera moves round it, facing it.
+    pub fn turn(&mut self, pivot: [f64; 3], yaw: f32, pitch: f32) {
+        let away = self.distance(pivot);
+        self.yaw = (self.yaw + yaw).rem_euclid(std::f32::consts::TAU);
+        self.pitch = (self.pitch + pitch).clamp(TIP.0, TIP.1);
+        *self = self.framed(pivot, away as f32);
+    }
+
+    /// Comes closer to `pivot` (or backs off) by `wheel_y` pixels of wheel, along the view.
+    pub fn zoom(&mut self, pivot: [f64; 3], wheel_y: f32) {
+        let away = self.distance(pivot);
+        let to = (away * f64::from((-wheel_y * ZOOM_PER_WHEEL).clamp(-1.0, 1.0).exp())).max(NEAREST);
+        let f = self.forward();
+        for i in 0..3 {
+            self.eye[i] += f[i] * (away - to);
+        }
+    }
+
+    pub fn distance(&self, to: [f64; 3]) -> f64 {
+        (0..3).map(|i| (self.eye[i] - to[i]).powi(2)).sum::<f64>().sqrt()
+    }
+
     /// The camera that looks at `focus` from `distance` back along the current view (what F does).
     pub fn framed(&self, focus: [f64; 3], distance: f32) -> Rig {
         let f = self.forward();
@@ -274,6 +307,34 @@ mod tests {
     #[::core::prelude::v1::test]
     fn the_configured_speed_is_at_least_the_minimum() {
         assert!(configured_speed() >= MIN_SPEED);
+    }
+
+    #[::core::prelude::v1::test]
+    fn turning_circles_the_plant_at_the_same_distance_and_faces_it() {
+        let pivot = [0.0, 5.0, 0.0];
+        let mut r = Rig { eye: [0.0, 5.0, 12.0], yaw: 0.0, pitch: 0.0 };
+        for _ in 0..8 {
+            r.turn(pivot, EIGHTH, 0.0);
+            assert!((r.distance(pivot) - 12.0).abs() < 1e-3);
+            let f = r.forward();
+            assert!((0..3).all(|i| (r.eye[i] + f[i] * 12.0 - pivot[i]).abs() < 1e-3), "faces the plant");
+        }
+        r.turn(pivot, 0.0, -9.0);
+        assert!(r.eye[1] > 16.0 && r.pitch == TIP.0);
+    }
+
+    #[::core::prelude::v1::test]
+    fn the_wheel_comes_closer_and_never_through() {
+        let pivot = [0.0, 0.0, 0.0];
+        let mut r = Rig { eye: [0.0, 0.0, 10.0], yaw: 0.0, pitch: 0.0 };
+        r.zoom(pivot, 100.0);
+        assert!((r.distance(pivot) - 10.0 * (-0.2f64).exp()).abs() < 1e-3);
+        r.zoom(pivot, -100.0);
+        assert!((r.distance(pivot) - 10.0).abs() < 1e-3);
+        for _ in 0..200 {
+            r.zoom(pivot, 100.0);
+        }
+        assert!(r.eye[2] >= NEAREST - 1e-6);
     }
 
     #[::core::prelude::v1::test]

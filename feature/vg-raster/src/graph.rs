@@ -298,6 +298,7 @@ fn record_phase(
         })
     });
     let raster_inputs = VgRasterInputs {
+        frame: ctx.frame_num as u32,
         camera: ctx.camera,
         view_index: 0,
         pages: inputs.stream.page_pool,
@@ -306,6 +307,8 @@ fn record_phase(
         vg_instances: inputs.instances,
         objects: inputs.objects,
         composed: inputs.composed_objects.zip(inputs.composed_parts),
+        // The contexts the run's cull wrote this frame, when it publishes them.
+        contexts: ctx.registry.buffer(ResourceKey::new(run.instance_context)),
         hw_indirect: cull.state,
         hw_indirect_offset: hw_offset,
         hw_ranges: cull.state,
@@ -404,6 +407,8 @@ impl RenderPass for VgRasterEarlyPass {
     fn declare_resources(&self, builder: &mut ResourceBuilder) {
         builder.read(self.run.inputs);
         builder.read(self.run.cull_early);
+        // Written by the run's cull when it publishes contexts; a stand-in otherwise.
+        builder.read_optional(self.run.instance_context);
         builder.write_buffer(self.run.raster_early);
     }
 
@@ -474,6 +479,7 @@ impl RenderPass for VgRasterLatePass {
     fn declare_resources(&self, builder: &mut ResourceBuilder) {
         builder.read(self.run.raster_early);
         builder.read(self.run.cull);
+        builder.read_optional(self.run.instance_context);
         builder.write_buffer(self.run.raster);
     }
 

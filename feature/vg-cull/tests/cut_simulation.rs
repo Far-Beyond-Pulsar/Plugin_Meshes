@@ -283,8 +283,44 @@ fn tier_binning_rules() {
         .with_tier_lock(TierLock::SwRaster),
         ..auto
     };
+    // A software lock is honoured only while the cluster fits the software loops' bound
+    // (`SW_MAX_CLUSTER_PX` at its nearest point): far away it does, close up the hardware raster
+    // takes it whatever asked for the software one.
     assert_eq!(
-        choose_bin(&view(3.0), &sw, &c, VgMode::Auto, 2.0, false),
+        choose_bin(&view(300.0), &sw, &c, VgMode::Auto, 2.0, false),
         BIN_SW
     );
+    assert_eq!(
+        choose_bin(&view(3.0), &sw, &c, VgMode::Auto, 2.0, false),
+        helio_pass_vg_cull::hw_bin_for_tris(c.tri_count())
+    );
+}
+
+/// A still camera accepts the same clusters every frame: the cut is a pure function of the view,
+/// the threshold and the residency, so nothing in it can make a piece flash in and out. Several
+/// frames, the same view and instance, with the traversal re-run each time (as a frame does), and a
+/// sweep of distances that lands on and around the refine thresholds. Anything that makes a frame's
+/// answer depend on the frame (an order, a counter, a rotating bias) fails here.
+#[test]
+fn a_still_camera_accepts_the_same_clusters_every_frame() {
+    for interleave in [false, true] {
+        let dag = build(64, interleave);
+        let all = vec![true; dag.page_count()];
+        for dist in [3.0, 17.0, 30.0, 64.0, 150.0, 400.0, 800.0, 2500.0, 6000.0] {
+            for tau in [0.5, 1.0, 3.0, 12.0] {
+                let v = view(dist);
+                let inst = instance(1.0, 1.0, 0);
+                let (slots, lookup) = (dag.slots(&all), dag.lookup());
+                let asset = dag.asset(&slots, &lookup);
+                let first = select_clusters(&asset, &v, tau, &inst).drawn;
+                for frame in 1..8 {
+                    let again = select_clusters(&asset, &v, tau, &inst).drawn;
+                    assert_eq!(
+                        first, again,
+                        "interleave={interleave} dist={dist} tau={tau}: frame {frame} accepted a different set"
+                    );
+                }
+            }
+        }
+    }
 }

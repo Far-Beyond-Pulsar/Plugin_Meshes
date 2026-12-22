@@ -61,11 +61,16 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         render: thumbnails::render_mesh_thumbnail,
     });
 
+    // Clades, and sources with their Clade beside them: the whole tree.
+    for extension in [helio_clade_format::cooked::EXTENSION, helio_clade_format::source::EXTENSION] {
+        p.add(ThumbnailRendererRegistration { origin: p.origin(), extension, render: clade_editor::thumbnail::render });
+    }
+
     model_thumbnails!(p; 0, 1, 2, 3, 4, 5, 6, 7, 8, 9);
 
     // ── Asset editors ───────────────────────────────────────────────────────
 
-    // The Clade editor: plant sources (`.plantsrc`) and cooked Clades (`.clade`).
+    // The Clade editor: Clades (`.clade`) and their sources (`.plantsrc`).
     p.add(plugin_manager::PluginEditorProvider {
         origin: p.origin(),
         id: clade_editor::PROVIDER_ID,
@@ -79,7 +84,25 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
 
 #[cfg(test)]
 mod tests {
-    use plugin_manager::BuiltinEditorProvider as _;
+    #[test]
+    fn what_is_built_beside_an_asset_is_declared_and_the_clade_is_not() {
+        let derived = asset_preparation::derived_files();
+        for name in ["beech.cladevg", "beech.cladereport", "beech.mesh.impostor", "beech.mesh.81a83d7773c7a813.impostor", "BEECH.CLADEVG"] {
+            assert!(derived.contains(name), "{name}");
+        }
+        for name in ["beech.clade", "beech.plantsrc", "beech.mesh", "beech.gltf", "impostor", "cladevg", "beech.material"] {
+            assert!(!derived.contains(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn clades_and_their_sources_have_thumbnails() {
+        ui_common::asset_thumbnails::register_thumbnail_renderers();
+        for name in ["a.clade", "a.plantsrc", "a.mesh"] {
+            assert!(ui_common::thumbnails::supports_thumbnail(std::path::Path::new(name)), "{name}");
+        }
+        assert!(!ui_common::thumbnails::supports_thumbnail(std::path::Path::new("a.cladevg")));
+    }
 
     #[test]
     fn the_clade_editor_opens_plant_sources_and_cooked_clades() {

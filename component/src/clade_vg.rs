@@ -6,10 +6,12 @@
 //!   per prototype   its pieces placed in the prototype's space; each piece's levels as drawn
 //!                   (`drawn_positions`: the level's growth or tube widening baked in), one part a
 //!                   piece  -> helio_vg_build::build_part_chains -> one `.vgeo`
-//!                   part rows (one a piece's level): centre, radius, axis, tube radius, kind,
-//!                   the level's widening -> `helio_vg_format::composed::ComposedPart`
-//!   per placement   its first thinning rank: the expanded (placement, piece) order the CPU twin
-//!                   ranks by (`helio_clade_build::cook::from_asset`)
+//!                   part rows (one a cluster, then one a piece's level in it): centre, radius,
+//!                   axis, tube radius, kind, the level's widening
+//!                   -> `helio_vg_format::composed::ComposedPart`
+//!   per placement   its thinning rank offset (`helio_clade_format::thinning::placement_offset` of
+//!                   the expanded (placement, piece) order): it turns the prototype's rank order,
+//!                   which the clusters are filled in, so each placement draws another part of it
 //! ```
 //!
 //! A cluster's material is the plant's material index (`Clade::materials`); the host gives a
@@ -22,34 +24,94 @@
 //! `crate::clade_store::CACHE`), one a plant source, rewritten when the source or either cook
 //! changes. Little-endian: magic `CLVG`, version u32, source hash u64, clade cook revision
 //! u32, VG cook revision u32, counts u32 x 3 (materials, prototypes, placements); per material its
-//! role u32; per placement its prototype u32, transform 12 f32, rank base u32; per prototype its
-//! content id (2 u64), triangles u64, part count u32, parts (48 B each), `.vgeo` length u64 and
-//! bytes; FNV-1a 64 of everything before. A game reads it; only the editor and packaging write it.
+//! role u32; per placement its prototype u32, transform 12 f32, rank offset u32, bounding sphere
+//! 4 f32, coarsest error f32, crown sky word u32; per prototype its content id (2 u64), triangles u64, root cluster
+//! count u32, part count u32, parts (48 B each), `.vgeo` length u64 and bytes; the proxy: present
+//! u32 (0 or 1), then when present its content id (2 u64), triangles u64, error f32, pixels f32,
+//! crown sky plane 4 f32, `.vgeo` length u64 and bytes; the mean look: 64 B in the layout of
+//! `helio_mesh_api::ImpostorMeanRow`, then [`MEAN_PROFILE_BANDS`] f32; FNV-1a 64 of everything
+//! before. A game reads it; only the editor and packaging write it.
+//!
+//! What version 3 added (the hierarchy above a bundle, `.agents/CLADE_PERF_PLAN.md`): a
+//! prototype's root cluster count, a placement's bounds and coarsest error, the plant proxy and
+//! the mean look. A cook that computes none of them writes zeros and no proxy: a reader then
+//! culls nothing by them, draws every plant as its placements and shows no point for it.
 
 use helio_clade_format::source::Affine;
+use helio_mesh_api::ImpostorMeanRow;
 use helio_vg_format::composed::ComposedPart;
 
 /// One prototype as a composed asset.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct PrototypeAsset {
     /// The asset's content id (the VG runtime's identity of it).
     pub content: u128,
     /// Its `.vgeo`.
     pub vgeo: Vec<u8>,
-    /// Its part rows, in `helio_vg_build::part_row` order.
+    /// Its part rows, in the order its clusters name them (`helio_vg_build::PartChainsAsset::rows`).
     pub parts: Vec<ComposedPart>,
     pub triangles: u64,
+    /// Clusters of the asset's coarsest level (what a placement costs when it is small on
+    /// screen); 0: not recorded.
+    pub root_clusters: u32,
 }
 
 /// One placement of a prototype in the plant's space.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ComposedPlacement {
     pub prototype: u32,
     pub transform: Affine,
-    /// Its first thinning rank (its pieces' ranks follow).
+    /// What it adds to its pieces' thinning ranks (`helio_clade_format::thinning::placement_offset`).
     pub rank_base: u32,
+    /// Its bounding sphere in the plant's space (the prototype's bounds placed): centre, radius.
+    /// A radius of 0: not known (`helio_mesh_api::OwnedPlacement::sphere`).
+    pub sphere: [f32; 4],
+    /// The error of its prototype's coarsest level, metres in the plant's space (the placement's
+    /// scale applied); 0: not known (`helio_mesh_api::OwnedPlacement::max_error`).
+    pub max_error: f32,
+    /// The sky the crown hides from it (`helio_mesh_api::OwnedPlacement::sky`); 0: none, or not known.
+    pub sky: u32,
+}
+
+/// The whole plant as one small asset: every placement merged and simplified to a root of a few
+/// clusters, drawn in place of the placements while the plant is small on screen. Its clusters'
+/// materials are the plant's material indices, as a prototype's are (one section a plant
+/// material), and carry no parts: it is drawn as an ordinary instance, not a composed one.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PlantProxy {
+    /// The asset's content id (the VG runtime's identity of it).
+    pub content: u128,
+    /// Its `.vgeo`.
+    pub vgeo: Vec<u8>,
+    pub triangles: u64,
+    /// The error of its finest level against the full plant, metres in the plant's space
+    /// (`helio_mesh_api::OwnedComposedRow::proxy_error`).
+    pub error: f32,
+    /// The plant's width on screen, in pixels, under which the proxy draws
+    /// (`helio_mesh_api::OwnedComposedRow::proxy_pixels`).
+    pub pixels: f32,
+    /// The sky the crown hides from it (`helio_mesh_api::OwnedComposedRow::proxy_sky`); zeros: open.
+    pub sky: [f32; 4],
+}
+
+/// Bands of [`MeanLook::profile`], from the plant's base to its top.
+pub const MEAN_PROFILE_BANDS: usize = 8;
+
+/// The plant's mean look: what it is drawn as when it is too small for any geometry (a far point),
+/// with no atlas resident.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MeanLook {
+    /// The mean over every view, in the row the far points read for an atlas
+    /// (`helio_mesh_api::IMPOSTOR_MEAN`); its `views` are zero (no per-view rows) and an
+    /// `albedo[3]` of 0 marks a plant with no mean look.
+    pub mean: ImpostorMeanRow,
+    /// The share of the plant's silhouette covered in each of [`MEAN_PROFILE_BANDS`] equal bands
+    /// of its height, base first (0 to 1).
+    pub profile: [f32; MEAN_PROFILE_BANDS],
 }
 
 /// The composed form of a plant.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ComposedPlant {
     /// The plant source's hash and the two cooks it was made by: a different one makes it stale.
     pub source_hash: u64,
@@ -59,13 +121,21 @@ pub struct ComposedPlant {
     pub material_foliage: Vec<bool>,
     pub prototypes: Vec<PrototypeAsset>,
     pub placements: Vec<ComposedPlacement>,
+    /// The plant's proxy, when its cook made one.
+    pub proxy: Option<PlantProxy>,
+    pub mean_look: MeanLook,
 }
 
 const MAGIC: [u8; 4] = *b"CLVG";
 /// 2: prototypes' clusters bundle several parts (`helio_vg_build::build_part_chains`,
-/// `GpuCluster::FLAG_PARTS`) and the part rows are in the asset's order. A file of another version
-/// is refused (`peek`, `decode`) and cooked again.
-pub(crate) const VERSION: u32 = 2;
+/// `GpuCluster::FLAG_PARTS`) and the part rows are in the asset's order. 3: prototype root counts,
+/// placement bounds and errors, the plant proxy and the mean look. 4: clusters are filled in the
+/// order of their parts' thinning ranks and have a part row of their own (`ComposedPart::cluster`),
+/// and a placement holds a rank offset, not its first rank. 5: the sky the crown hides, a placement
+/// and for the proxy. A file of another version is refused
+/// (`peek`, `decode`) and cooked again; the version is in every content id
+/// (`crate::clade_vg_cook::prototype_content`), so no older `.vgeo` is taken for a new one.
+pub(crate) const VERSION: u32 = 5;
 /// The extension of the composed file.
 pub const EXTENSION: &str = "cladevg";
 
@@ -79,6 +149,7 @@ impl ComposedPlant {
         let mut out = Vec::new();
         let u32_ = |out: &mut Vec<u8>, v: u32| out.extend_from_slice(&v.to_le_bytes());
         let u64_ = |out: &mut Vec<u8>, v: u64| out.extend_from_slice(&v.to_le_bytes());
+        let f32_ = |out: &mut Vec<u8>, v: f32| out.extend_from_slice(&v.to_le_bytes());
         out.extend_from_slice(&MAGIC);
         u32_(&mut out, VERSION);
         u64_(&mut out, self.source_hash);
@@ -94,19 +165,42 @@ impl ComposedPlant {
             u32_(&mut out, p.prototype);
             for row in &p.transform {
                 for &x in row {
-                    out.extend_from_slice(&x.to_le_bytes());
+                    f32_(&mut out, x);
                 }
             }
             u32_(&mut out, p.rank_base);
+            for &x in &p.sphere {
+                f32_(&mut out, x);
+            }
+            f32_(&mut out, p.max_error);
+            u32_(&mut out, p.sky);
         }
         for p in &self.prototypes {
             u64_(&mut out, p.content as u64);
             u64_(&mut out, (p.content >> 64) as u64);
             u64_(&mut out, p.triangles);
+            u32_(&mut out, p.root_clusters);
             u32_(&mut out, p.parts.len() as u32);
             out.extend_from_slice(bytemuck::cast_slice(&p.parts));
             u64_(&mut out, p.vgeo.len() as u64);
             out.extend_from_slice(&p.vgeo);
+        }
+        u32_(&mut out, u32::from(self.proxy.is_some()));
+        if let Some(p) = &self.proxy {
+            u64_(&mut out, p.content as u64);
+            u64_(&mut out, (p.content >> 64) as u64);
+            u64_(&mut out, p.triangles);
+            f32_(&mut out, p.error);
+            f32_(&mut out, p.pixels);
+            for &x in &p.sky {
+                f32_(&mut out, x);
+            }
+            u64_(&mut out, p.vgeo.len() as u64);
+            out.extend_from_slice(&p.vgeo);
+        }
+        out.extend_from_slice(bytemuck::bytes_of(&self.mean_look.mean));
+        for &x in &self.mean_look.profile {
+            f32_(&mut out, x);
         }
         let hash = helio_clade_format::fnv1a64(&out);
         u64_(&mut out, hash);
@@ -156,24 +250,64 @@ impl ComposedPlant {
             let mut transform = [[0f32; 4]; 3];
             for row in &mut transform {
                 for x in row.iter_mut() {
-                    *x = f32::from_bits(r.u32()?);
+                    *x = r.f32()?;
                 }
             }
-            placement_rows.push(ComposedPlacement { prototype, transform, rank_base: r.u32()? });
+            let rank_base = r.u32()?;
+            let mut sphere = [0f32; 4];
+            for x in &mut sphere {
+                *x = r.f32()?;
+            }
+            placement_rows.push(ComposedPlacement { prototype, transform, rank_base, sphere, max_error: r.f32()?, sky: r.u32()? });
         }
         let mut prototype_rows = Vec::with_capacity(prototypes);
         for _ in 0..prototypes {
             let lo = r.u64()?;
             let hi = r.u64()?;
             let triangles = r.u64()?;
+            let root_clusters = r.u32()?;
             let count = r.u32()? as usize;
             let part_bytes = r.take(count.checked_mul(std::mem::size_of::<ComposedPart>()).ok_or("composed plant: parts")?)?;
             let parts = bytemuck::pod_collect_to_vec(part_bytes);
             let len = usize::try_from(r.u64()?).map_err(|_| "composed plant: asset size")?;
             let vgeo = r.take(len)?.to_vec();
-            prototype_rows.push(PrototypeAsset { content: u128::from(hi) << 64 | u128::from(lo), vgeo, parts, triangles });
+            prototype_rows.push(PrototypeAsset { content: u128::from(hi) << 64 | u128::from(lo), vgeo, parts, triangles, root_clusters });
         }
-        Ok(Self { source_hash, clade_cook, vg_cook, material_foliage, prototypes: prototype_rows, placements: placement_rows })
+        let proxy = match r.u32()? {
+            0 => None,
+            1 => {
+                let lo = r.u64()?;
+                let hi = r.u64()?;
+                let triangles = r.u64()?;
+                let error = r.f32()?;
+                let pixels = r.f32()?;
+                let mut sky = [0f32; 4];
+                for x in &mut sky {
+                    *x = r.f32()?;
+                }
+                let len = usize::try_from(r.u64()?).map_err(|_| "composed plant: proxy size")?;
+                Some(PlantProxy { content: u128::from(hi) << 64 | u128::from(lo), vgeo: r.take(len)?.to_vec(), triangles, error, pixels, sky })
+            }
+            _ => return Err("composed plant: proxy".into()),
+        };
+        let mean: ImpostorMeanRow = bytemuck::pod_read_unaligned(r.take(std::mem::size_of::<ImpostorMeanRow>())?);
+        let mut profile = [0f32; MEAN_PROFILE_BANDS];
+        for x in &mut profile {
+            *x = r.f32()?;
+        }
+        if r.at != r.bytes.len() {
+            return Err("composed plant: trailing bytes".into());
+        }
+        Ok(Self {
+            source_hash,
+            clade_cook,
+            vg_cook,
+            material_foliage,
+            prototypes: prototype_rows,
+            placements: placement_rows,
+            proxy,
+            mean_look: MeanLook { mean, profile },
+        })
     }
 }
 
@@ -194,6 +328,10 @@ impl<'a> Reader<'a> {
         Ok(u32::from_le_bytes(self.take(4)?.try_into().expect("4 bytes")))
     }
 
+    fn f32(&mut self) -> Result<f32, String> {
+        Ok(f32::from_bits(self.u32()?))
+    }
+
     fn u64(&mut self) -> Result<u64, String> {
         Ok(u64::from_le_bytes(self.take(8)?.try_into().expect("8 bytes")))
     }
@@ -204,28 +342,92 @@ impl<'a> Reader<'a> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_composed_plant_round_trips_and_refuses_damage() {
-        let plant = ComposedPlant {
+    fn plant() -> ComposedPlant {
+        ComposedPlant {
             source_hash: 7,
             clade_cook: 2,
             vg_cook: 14,
             material_foliage: vec![false, true],
-            prototypes: vec![PrototypeAsset { content: 99 << 64 | 5, vgeo: vec![1, 2, 3], parts: vec![ComposedPart { radius: 2.0, ..Default::default() }], triangles: 12 }],
-            placements: vec![ComposedPlacement { prototype: 0, transform: [[1.0, 0.0, 0.0, 4.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]], rank_base: 3 }],
-        };
+            prototypes: vec![PrototypeAsset {
+                content: 99 << 64 | 5,
+                vgeo: vec![1, 2, 3],
+                parts: vec![ComposedPart { radius: 2.0, ..Default::default() }],
+                triangles: 12,
+                root_clusters: 4,
+            }],
+            placements: vec![ComposedPlacement {
+                prototype: 0,
+                transform: [[1.0, 0.0, 0.0, 4.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
+                rank_base: 3,
+                sphere: [4.0, 0.5, 0.0, 1.25],
+                max_error: 0.03,
+                sky: 0x01fe_0380,
+            }],
+            proxy: Some(PlantProxy { content: 17 << 64 | 9, vgeo: vec![4, 5, 6, 7], triangles: 300, error: 0.2, pixels: 96.0, sky: [0.1, -0.2, 0.05, 0.6] }),
+            mean_look: MeanLook {
+                mean: ImpostorMeanRow { albedo: [0.1, 0.3, 0.05, 0.8], normal: [0.0, 0.6, 0.0, 0.7], surface: [0.4, 0.8, 0.0, 0.25], views: [0; 4] },
+                profile: [0.1, 0.2, 0.6, 0.9, 1.0, 0.9, 0.5, 0.2],
+            },
+        }
+    }
+
+    #[test]
+    fn a_composed_plant_round_trips_and_refuses_damage() {
+        let plant = plant();
         let bytes = plant.encode();
         assert_eq!(ComposedPlant::peek(&bytes), Some((7, 2, 14)));
         let back = ComposedPlant::decode(&bytes).unwrap();
-        assert_eq!(back.prototypes[0].content, 99 << 64 | 5);
-        assert_eq!(back.prototypes[0].vgeo, vec![1, 2, 3]);
-        assert_eq!(back.prototypes[0].parts, plant.prototypes[0].parts);
-        assert_eq!(back.placements, plant.placements);
-        assert_eq!(back.material_foliage, plant.material_foliage);
+        assert_eq!(back, plant);
         assert_eq!(back.encode(), bytes);
         let mut damaged = bytes.clone();
         damaged[30] ^= 1;
         assert!(ComposedPlant::decode(&damaged).is_err());
         assert!(ComposedPlant::decode(&bytes[..bytes.len() - 1]).is_err());
+    }
+
+    /// A plant whose cook made no proxy and no mean look (every cook before the hierarchy above a
+    /// bundle lands) round trips as that: no proxy, zero bounds, errors and look.
+    #[test]
+    fn a_plant_without_a_proxy_round_trips_with_zeros() {
+        let mut plant = plant();
+        plant.proxy = None;
+        plant.mean_look = MeanLook::default();
+        plant.prototypes[0].root_clusters = 0;
+        plant.placements[0].sphere = [0.0; 4];
+        plant.placements[0].max_error = 0.0;
+        let bytes = plant.encode();
+        let back = ComposedPlant::decode(&bytes).unwrap();
+        assert_eq!(back, plant);
+        assert!(back.proxy.is_none() && back.mean_look.mean.albedo[3] == 0.0);
+        assert_eq!(back.encode(), bytes);
+    }
+
+    /// A file of the version before (and of any other) is refused, so it is cooked again; so is
+    /// one whose proxy word is neither 0 nor 1, and one with bytes after its last field.
+    #[test]
+    fn another_version_and_a_malformed_tail_are_refused() {
+        let reseal = |mut body: Vec<u8>| {
+            let hash = helio_clade_format::fnv1a64(&body);
+            body.extend_from_slice(&hash.to_le_bytes());
+            body
+        };
+        let bytes = plant().encode();
+        let body = bytes[..bytes.len() - 8].to_vec();
+        let mut old = body.clone();
+        old[4..8].copy_from_slice(&(VERSION - 1).to_le_bytes());
+        let old = reseal(old);
+        assert_eq!(ComposedPlant::peek(&old), None);
+        assert_eq!(ComposedPlant::decode(&old).err().as_deref(), Some("composed plant: version"));
+        let mut extra = body.clone();
+        extra.extend_from_slice(&[0; 4]);
+        assert_eq!(ComposedPlant::decode(&reseal(extra)).err().as_deref(), Some("composed plant: trailing bytes"));
+        // The proxy word follows the header (36 B), two materials (8 B), one placement (80 B) and
+        // one prototype (24 B of ids and triangles, root count, part count, one 48 B part, the
+        // asset's length and its 3 B).
+        let proxy_word = 36 + 8 + 80 + (24 + 4 + 4 + 48 + 8 + 3);
+        assert_eq!(body[proxy_word..proxy_word + 4], 1u32.to_le_bytes());
+        let mut wrong = body;
+        wrong[proxy_word] = 2;
+        assert_eq!(ComposedPlant::decode(&reseal(wrong)).err().as_deref(), Some("composed plant: proxy"));
     }
 }

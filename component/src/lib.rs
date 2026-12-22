@@ -43,9 +43,12 @@ pub mod impostor_store;
 pub mod clade_job;
 #[cfg(feature = "prepare")]
 pub mod clade_prepare;
+#[cfg(feature = "prepare")]
+mod clade_sky;
 pub mod clade_settings;
 pub mod clade_store;
 pub mod clade_vg;
+pub mod clade_view;
 #[cfg(feature = "prepare")]
 pub mod clade_vg_cook;
 pub mod import;
@@ -59,6 +62,7 @@ mod canopy_cover;
 mod canopy_scene;
 mod ray_table;
 pub mod records;
+mod settings_findings;
 pub mod skin_cache;
 pub mod vg_settings;
 pub mod virtual_geometry_host;

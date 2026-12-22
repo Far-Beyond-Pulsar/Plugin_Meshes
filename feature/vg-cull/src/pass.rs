@@ -234,6 +234,8 @@ impl RenderPass for VgCullEarlyPass {
         // The integration publishes `VgCullInputs` before this pass.
         builder.read(self.run.inputs);
         builder.write_buffer(self.run.cull_early);
+        // The contexts of the instances this cull walks, for the run's later stages.
+        builder.write_buffer(self.run.instance_context);
     }
 
     fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
@@ -243,6 +245,11 @@ impl RenderPass for VgCullEarlyPass {
         frame.write(
             ResourceKey::new(self.run.cull_early),
             frame_data(buffers, 0),
+            self.run.names.cull_early,
+        );
+        frame.write_buffer(
+            ResourceKey::new(self.run.instance_context),
+            &buffers.contexts,
             self.run.names.cull_early,
         );
     }
@@ -276,10 +283,9 @@ impl RenderPass for VgCullEarlyPass {
             // nearly everything in the smallest hardware class; an even 1/8 split
             // dropped 475k clusters of a 100k-instance view). Clamped to MAX_BIN_CAPACITY
             // by the core, so bin * capacity stays under the 24-bit visible index.
-            core.config.max_bin_capacity = (s.max_visible_clusters / 4).max(16).next_power_of_two();            // A run culling against this frame's Hi-Z has one phase.
-            if core.config.current_hiz {
-                core.config.two_phase_occlusion = false;
-            }
+            core.config.max_bin_capacity = (s.max_visible_clusters / 4).max(16).next_power_of_two();
+            // Whether a run culling against this frame's Hi-Z has a second phase is the
+            // core's to say (`VgCullCore::two_phase`).
         }
         core.begin_frame(
             ctx.device,
@@ -313,8 +319,15 @@ impl RenderPass for VgCullEarlyPass {
         if !core.prepared() {
             return Ok(());
         }
+        // A run that culls two-pass over this frame's depth defers what last frame's pyramid
+        // (the frame's own Hi-Z, built from last frame's depth) hides.
+        let aux = if core.config.current_hiz && core.two_phase() {
+            ctx.registry.texture_view(ResourceKey::new(crate::KEY_HIZ_EARLY))
+        } else {
+            None
+        };
         let mut rec = ctx.graphics_cmds();
-        core.record_phase(&mut rec, ctx.device, ctx.queue, ctx.camera, &inputs, hiz, 0);
+        core.record_phase_over(&mut rec, ctx.device, ctx.queue, ctx.camera, &inputs, hiz, aux, 0);
         Ok(())
     }
 }
@@ -353,14 +366,21 @@ impl RenderPass for VgCullLatePass {
             return Ok(());
         };
         let mut core = self.core.lock().unwrap();
-        if !core.prepared() || !core.config.two_phase_occlusion {
+        if !core.prepared() || !core.two_phase() {
             return Ok(());
         }
         let hiz = ctx
             .registry
             .texture_view(ResourceKey::new(self.run.hiz_late));
+        // The late phase of a run drawn after other drawers also retests against the depth they
+        // left (the run's early Hi-Z): its own phase-0 pyramid holds only what the run drew.
+        let aux = if core.config.current_hiz {
+            ctx.registry.texture_view(ResourceKey::new(self.run.hiz_early))
+        } else {
+            None
+        };
         let mut rec = ctx.graphics_cmds();
-        core.record_phase(&mut rec, ctx.device, ctx.queue, ctx.camera, &inputs, hiz, 1);
+        core.record_phase_over(&mut rec, ctx.device, ctx.queue, ctx.camera, &inputs, hiz, aux, 1);
         Ok(())
     }
 }

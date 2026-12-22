@@ -20,14 +20,19 @@ fn cull_shader_validates() {
         )
         .validate(&m)
         .unwrap_or_else(|e| panic!("{name}: {e:?}"));
-        for entry in [
-            "cs_tiles",
-            "cs_seed",
-            "cs_seed_instances",
-            "cs_phase_init",
-            "cs_traverse",
-            "cs_finalize",
-        ] {
+        let entries: &[&str] = if name == "vg_cull.wgsl" {
+            &[
+                "cs_tiles",
+                "cs_seed",
+                "cs_seed_instances",
+                "cs_phase_init",
+                "cs_traverse",
+                "cs_finalize",
+            ]
+        } else {
+            &["cs_seed_args"]
+        };
+        for &entry in entries {
             assert!(
                 m.entry_points.iter().any(|e| e.name == entry),
                 "missing {entry}"
@@ -50,11 +55,41 @@ fn shader_struct_sizes_match_the_uploads() {
         layouter[h].size
     };
     assert_eq!(size("CullParams"), 96);
+    // The seed block: the indirect arguments, then the live rows.
+    assert_eq!(size("VgSeed"), 16);
+    assert_eq!(size("VgInstanceContext"), std::mem::size_of::<helio_vg_format::GpuVgInstanceContext>() as u32);
     assert_eq!(size("VgBvhNode"), 32);
     assert_eq!(size("VgBvhHeader"), 128);
     assert_eq!(size("PhaseParams"), 16);
     // Scene-join row: 60 words, only `transform` (word 4) is read.
     assert_eq!(size("StaticObjectRow"), 240);
+}
+
+/// The bind group's storage buffers are the count the crate tells a device to allow, and the
+/// module names both pyramids.
+#[test]
+fn the_cull_declares_the_storage_buffers_it_asks_a_device_for() {
+    let m = module();
+    let storage = m
+        .global_variables
+        .iter()
+        .filter(|(_, v)| matches!(v.space, naga::AddressSpace::Storage { .. }) && v.binding.as_ref().is_some_and(|b| b.group == 0))
+        .count();
+    assert_eq!(storage as u32, helio_pass_vg_cull::STORAGE_BUFFERS);
+    for name in ["hiz_tex", "hiz_aux_tex", "vg_contexts", "vg_seed"] {
+        assert!(m.global_variables.iter().any(|(_, v)| v.name.as_deref() == Some(name)), "missing {name}");
+    }
+}
+
+/// The seed-args module writes the seed block in the layout the cull reads it (`VgSeed`: three
+/// dispatch words, then the live rows) and reads the count word the format names.
+#[test]
+fn the_seed_args_module_names_the_format_s_count_word() {
+    let src = helio_pass_vg_cull::seed_args_source();
+    assert!(src.contains(&format!("const VGC_SEED_COUNT_WORD: u32 = {}u;", helio_vg_format::INSTANCE_COUNT_WORD)));
+    assert!(src.contains(&format!("const VGC_SEED_ROW_GROUPS: u32 = {}u;", helio_pass_vg_cull::SEED_ROW_GROUPS)));
+    let m = naga::front::wgsl::parse_str(&src).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));
+    assert_eq!(m.entry_points.len(), 1);
 }
 
 #[test]

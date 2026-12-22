@@ -36,7 +36,7 @@ pub use helio_mesh_api::{REPRESENTATION_DEBUG_VIEW, SWITCH_BAND_DEBUG_VIEW};
 /// refused and the march samples the range clamp left out. All estimates from
 /// one fragment in sixteen, times sixteen. Without conservative early depth
 /// under a storage write, hidden fragments are counted too.
-pub const COUNTS: [(&str, &str); 11] = [
+pub const COUNTS: [(&str, &str); 10] = [
     ("STAT_OUT_BOX", "meshes.impostor.out_box"),
     ("STAT_OUT_CONTENT", "meshes.impostor.out_content"),
     ("STAT_OUT_TILES", "meshes.impostor.out_tiles"),
@@ -45,9 +45,8 @@ pub const COUNTS: [(&str, &str); 11] = [
     ("STAT_WIDTH_SMALL", "meshes.impostor.width_under_8"),
     ("STAT_WIDTH_MEDIUM", "meshes.impostor.width_8_to_16"),
     ("STAT_WIDTH_LARGE", "meshes.impostor.width_16_up"),
-    ("STAT_REFINE_STEPS", "meshes.impostor.refine_steps"),
+    ("STAT_OTHER_VIEWS", "meshes.impostor.other_view_steps"),
     ("STAT_REFUSED", "meshes.impostor.refused_crossings"),
-    ("STAT_CLAMPED", "meshes.impostor.clamped_steps"),
 ];
 
 /// Atlas depth samples the march took at each pixel, over all its fragments.

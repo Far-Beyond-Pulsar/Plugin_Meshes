@@ -1,9 +1,10 @@
 //! The draws the impostor G-buffer makes for the view and the coverage threshold
-//! (`impostor_stratified`, `impostor_proxy.wgsl`), run on a software adapter: every pixel's draws
-//! over a few frames cover 0..1 evenly, the two draws differ, and neighbouring pixels do not draw
+//! (`impostor_stratified`, the meshes api's `impostor_view_mapping.wgsl`), run on a software adapter:
+//! every pixel's draws over a few frames cover 0..1 evenly, they still do over the frames whose camera
+//! jitter lands in one part of the pixel, the two draws differ, and neighbouring pixels do not draw
 //! alike. Taken from the shader's own source, so the test cannot drift from what is drawn.
 
-const SOURCE: &str = include_str!("../shaders/impostor_proxy.wgsl");
+const SOURCE: &str = include_str!("../../../api/src/shaders/impostor_view_mapping.wgsl");
 const SIZE: u32 = 32;
 const FRAMES: u32 = 16;
 
@@ -23,22 +24,23 @@ fn software() -> Option<(wgpu::Device, wgpu::Queue)> {
     .ok()
 }
 
-/// `impostor_stratified` as the shader file has it.
+/// `impostor_stratified` as the shader file has it, with the steps it takes.
 fn the_function() -> &'static str {
-    let from = SOURCE.find("fn impostor_stratified").expect("the function exists");
+    let from = SOURCE.find("const IMPOSTOR_DRAW_STEP").expect("the steps exist");
+    assert!(SOURCE[from..].contains("fn impostor_stratified"), "the function follows its steps");
     let rest = &SOURCE[from..];
     let end = rest.find("\n}").expect("it ends") + 2;
     &rest[..end]
 }
 
-/// Every pixel of a SIZE x SIZE patch for FRAMES frames: x and y of the draw, `FRAMES` pairs a pixel.
-fn draws(device: &wgpu::Device, queue: &wgpu::Queue) -> Vec<[f32; 2]> {
+/// Every pixel of a SIZE x SIZE patch for `frames` frames: x and y of the draw, `frames` pairs a pixel.
+fn draws(device: &wgpu::Device, queue: &wgpu::Queue, frames: u32) -> Vec<[f32; 2]> {
     let source = format!(
         "{}\n@group(0) @binding(0) var<storage, read_write> out: array<vec2<f32>>;
          @compute @workgroup_size(8, 8)
          fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
-             for (var frame = 0u; frame < {FRAMES}u; frame++) {{
-                 out[(id.y * {SIZE}u + id.x) * {FRAMES}u + frame] = impostor_stratified(id.xy, frame, 7u);
+             for (var frame = 0u; frame < {frames}u; frame++) {{
+                 out[(id.y * {SIZE}u + id.x) * {frames}u + frame] = impostor_stratified(id.xy, frame, 7u);
              }}
          }}",
         the_function()
@@ -47,7 +49,7 @@ fn draws(device: &wgpu::Device, queue: &wgpu::Queue) -> Vec<[f32; 2]> {
         label: Some("stratified"),
         source: wgpu::ShaderSource::Wgsl(source.into()),
     });
-    let bytes = u64::from(SIZE * SIZE * FRAMES) * 8;
+    let bytes = u64::from(SIZE * SIZE * frames) * 8;
     let out = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
         size: bytes,
@@ -95,7 +97,7 @@ fn a_pixels_draws_cover_the_range_evenly_over_a_few_frames() {
         eprintln!("skipped: no software adapter");
         return;
     };
-    let all = draws(&device, &queue);
+    let all = draws(&device, &queue, FRAMES);
     let mut worst = 0.0f32;
     let mut mean = [0.0f32; 2];
     for pixel in all.chunks(FRAMES as usize) {
@@ -112,13 +114,51 @@ fn a_pixels_draws_cover_the_range_evenly_over_a_few_frames() {
     assert!((mean[0] / n - 0.5).abs() < 0.02 && (mean[1] / n - 0.5).abs() < 0.02, "{mean:?}");
 }
 
+/// A temporal upscaler builds an output pixel from the frames whose jitter puts a sample near it. Draws that step
+/// with the jitter are nearly one number over those frames, and the pixel settles on it as grain: over them, the
+/// draws must do no worse than chance would, at every render scale.
+#[test]
+fn a_pixels_draws_stay_even_over_the_frames_whose_jitter_lands_in_one_place() {
+    const LONG: u32 = 128;
+    let Some((device, queue)) = software() else {
+        eprintln!("skipped: no software adapter");
+        return;
+    };
+    let all = draws(&device, &queue, LONG);
+    for scale in [0.5f32, 0.75, 1.0] {
+        // The resolve's kernel in render pixels: `tsr.filter_sigma`, 0.4 of an output pixel.
+        let sigma = 0.4 * scale;
+        let (mut error, mut chance) = (0.0f32, 0.0f32);
+        for (i, pixel) in all.chunks(LONG as usize).enumerate() {
+            // Each pixel of the patch stands for another place an output pixel can have within a render pixel.
+            let place = [i as u32 % SIZE, i as u32 / SIZE].map(|v| (v as f32 + 0.5) / SIZE as f32 - 0.5);
+            let (mut sum, mut squares, mut below) = (0.0f32, 0.0f32, [0.0f32; 2]);
+            for (frame, draw) in pixel.iter().enumerate() {
+                let jitter = helio_core::temporal::r1_r2_jitter(frame as u64);
+                // The nearest sample: samples stand a render pixel apart.
+                let off = [place[0] + jitter[0], place[1] - jitter[1]].map(|d| d - d.round());
+                let weight = (-0.5 * (off[0] * off[0] + off[1] * off[1]) / (sigma * sigma)).exp();
+                sum += weight;
+                squares += weight * weight;
+                for channel in 0..2 {
+                    below[channel] += if draw[channel] < 0.5 { weight } else { 0.0 };
+                }
+            }
+            error += below.iter().map(|b| (b / sum - 0.5).powi(2)).sum::<f32>() / 2.0;
+            // The variance of the same weighted share for independent draws.
+            chance += 0.25 * squares / (sum * sum);
+        }
+        assert!(error < chance, "render scale {scale}: error {} where chance gives {}", error.sqrt() / SIZE as f32, chance.sqrt() / SIZE as f32);
+    }
+}
+
 #[test]
 fn the_two_draws_and_neighbouring_pixels_differ() {
     let Some((device, queue)) = software() else {
         eprintln!("skipped: no software adapter");
         return;
     };
-    let all = draws(&device, &queue);
+    let all = draws(&device, &queue, FRAMES);
     let at = |x: u32, y: u32, frame: u32| all[((y * SIZE + x) * FRAMES + frame) as usize];
     // In the first frame, over the patch, x and y are not the same number and a pixel is not its
     // neighbour: no flat or striped patch of one value.

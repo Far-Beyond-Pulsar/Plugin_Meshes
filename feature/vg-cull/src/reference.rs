@@ -2,8 +2,10 @@
 //!
 //! Same formulas in `f32`, used by the hole/overlap simulation and as the
 //! oracle of the GPU test. Covers the cut rule, the hierarchy entry test,
-//! the residency fallback and tier binning; frustum/occlusion are exercised
-//! on the GPU only (the simulation uses an "everything visible" view).
+//! the residency fallback, tier binning and the instance stage's bound and size
+//! test ([`instance_bound`], [`instance_too_small`], [`select_visible_clusters`]);
+//! frustum/occlusion are exercised on the GPU only (the simulation uses an
+//! "everything visible" view).
 
 use std::collections::BTreeSet;
 
@@ -14,6 +16,7 @@ use helio_vg_format::{
 
 use crate::{
     hw_bin_for_tris, BIN_DENSE, BIN_SW, EDGE_FACTOR, INF_ERROR, MIN_LOD_ERROR_SCALE, ROOT_ONLY_TAU,
+    SPHERE_UNION_CENTRE_SLACK, SPHERE_UNION_SLACK, SW_MAX_CLUSTER_PX,
 };
 
 /// What the error projection needs from the camera.
@@ -229,19 +232,25 @@ pub fn choose_bin(
     if mode == VgMode::ForceHwRaster {
         return hw;
     }
-    match inst.inst.tier_lock() {
-        TierLock::HwRaster => return hw,
-        TierLock::SwRaster => return BIN_SW,
-        TierLock::Dense => return BIN_DENSE,
-        TierLock::Auto => {}
-    }
     let w = inst.to_world([c.sphere[0], c.sphere[1], c.sphere[2]]);
     let rw = c.sphere[3] * inst.scale();
     let d = v.view_depth(w).max(v.near);
     let r_px = rw * v.proj_y * 0.5 * v.screen_height / d;
+    // The software tiers take a cluster only while its sphere, at its nearest point, is at most
+    // `SW_MAX_CLUSTER_PX` wide (the bound of their pixel loops).
+    let safe_r_px = rw * v.proj_y * 0.5 * v.screen_height / (d - rw).max(v.near);
+    let sw_fits = 2.0 * safe_r_px <= SW_MAX_CLUSTER_PX;
+    match inst.inst.tier_lock() {
+        TierLock::HwRaster => return hw,
+        TierLock::SwRaster => return if sw_fits { BIN_SW } else { hw },
+        TierLock::Dense => return BIN_DENSE,
+        TierLock::Auto => {}
+    }
     let edge = EDGE_FACTOR * r_px / (c.tri_count().max(1) as f32).sqrt();
     if edge <= sw_edge_px {
-        if dense_overlap {
+        if !sw_fits {
+            hw
+        } else if dense_overlap {
             BIN_DENSE
         } else {
             BIN_SW
@@ -314,6 +323,74 @@ impl RefAsset<'_> {
             return true;
         }
         self.page_resident(self.group_refs[c.group_id as usize].page_id)
+    }
+}
+
+/// The smallest sphere holding `a` and `b`; an `a` of negative radius is no sphere yet. Mirror of
+/// `sphere_union` in the shader, slack included.
+pub fn sphere_union(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    if a[3] < 0.0 {
+        return b;
+    }
+    let delta = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    let d = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
+    if d + b[3] <= a[3] {
+        return a;
+    }
+    if d + a[3] <= b[3] {
+        return b;
+    }
+    let r = (d + a[3] + b[3]) * 0.5;
+    let t = (r - a[3]) / d;
+    let length = |s: [f32; 4]| (s[0] * s[0] + s[1] * s[1] + s[2] * s[2]).sqrt();
+    let centre_slack = length(a).max(length(b)) * SPHERE_UNION_CENTRE_SLACK;
+    [a[0] + delta[0] * t, a[1] + delta[1] * t, a[2] + delta[2] * t, r * SPHERE_UNION_SLACK + centre_slack]
+}
+
+/// The bound of a whole instance of `asset`, in the asset's space: the sphere holding the spheres
+/// of its root node's children, which the walk tests one by one (`instance_bound` in the shader).
+/// `None`: the root has no child.
+pub fn instance_bound(asset: &RefAsset<'_>) -> Option<[f32; 4]> {
+    let node = asset.nodes.get(asset.root_node as usize)?;
+    let mut bound = [0.0, 0.0, 0.0, -1.0];
+    for slot in 0..4 {
+        if node.children[slot] != NODE_INVALID {
+            bound = sphere_union(bound, node.spheres[slot]);
+        }
+    }
+    (bound[3] >= 0.0).then_some(bound)
+}
+
+/// The width on screen, in pixels, of an instance whose bound (asset space) is `bound`, at the
+/// bound's nearest point to the eye: what the instance job compares with
+/// [`crate::VgCullConfig::min_instance_px`].
+pub fn instance_width_px(v: &RefView, inst: &RefInstance, bound: [f32; 4]) -> f32 {
+    let c = inst.to_world([bound[0], bound[1], bound[2]]);
+    let r = bound[3] * inst.scale();
+    2.0 * r * project_error(v, 1.0, c, r)
+}
+
+/// Whether the instance job drops the instance for its size: it is not composed and narrower
+/// than `min_instance_px` on screen. A composed instance is a piece of a plant whose parts are
+/// thinned and enlarged to keep the plant's coverage, so it is never dropped for its own size.
+pub fn instance_too_small(v: &RefView, inst: &RefInstance, bound: [f32; 4], min_instance_px: f32) -> bool {
+    inst.inst.flags & helio_vg_format::INST_COMPOSED == 0 && instance_width_px(v, inst, bound) < min_instance_px
+}
+
+/// [`select_clusters`] behind the instance stage's size test: nothing for an instance the
+/// instance job drops as narrower than `min_instance_px`, the same cut for any other. (The
+/// frustum test of the instance's bound leaves the cut unchanged: the bound holds every sphere
+/// the walk tests.)
+pub fn select_visible_clusters(
+    asset: &RefAsset<'_>,
+    v: &RefView,
+    tau: f32,
+    inst: &RefInstance,
+    min_instance_px: f32,
+) -> RefSelection {
+    match instance_bound(asset) {
+        Some(bound) if instance_too_small(v, inst, bound, min_instance_px) => RefSelection::default(),
+        _ => select_clusters(asset, v, tau, inst),
     }
 }
 
@@ -414,4 +491,65 @@ pub fn select_clusters_prefetch(
     }
     out.drawn.sort_unstable();
     out
+}
+
+#[cfg(test)]
+mod instance_tests {
+    use super::*;
+
+    fn contains(outer: [f32; 4], inner: [f32; 4]) -> bool {
+        let d = ((outer[0] - inner[0]).powi(2) + (outer[1] - inner[1]).powi(2) + (outer[2] - inner[2]).powi(2)).sqrt();
+        d + inner[3] <= outer[3]
+    }
+
+    #[test]
+    fn a_union_holds_both_spheres_and_no_sphere_is_the_other() {
+        let none = [0.0, 0.0, 0.0, -1.0];
+        let a = [1.0, 2.0, 3.0, 0.5];
+        assert_eq!(sphere_union(none, a), a);
+        // One inside the other: the outer one, unchanged.
+        let big = [1.0, 2.0, 3.0, 4.0];
+        assert_eq!(sphere_union(a, big), big);
+        assert_eq!(sphere_union(big, a), big);
+        // Apart, touching, overlapping, far from the origin, very unequal.
+        for (p, q) in [
+            ([0.0, 0.0, 0.0, 1.0], [10.0, 0.0, 0.0, 1.0]),
+            ([0.0, 0.0, 0.0, 1.0], [2.0, 0.0, 0.0, 1.0]),
+            ([0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 0.0, 1.0]),
+            ([4000.0, -3000.0, 2500.0, 0.25], [4003.0, -3001.0, 2500.5, 2.0]),
+            ([0.0, 0.0, 0.0, 1.0e-3], [50.0, 50.0, 50.0, 30.0]),
+        ] {
+            let u = sphere_union(p, q);
+            assert!(contains(u, p) && contains(u, q), "{u:?} does not hold {p:?} and {q:?}");
+            let d = ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2)).sqrt();
+            assert!(u[3] <= (d + p[3] + q[3]) * 0.5 * 1.001, "not the smallest: {u:?}");
+        }
+    }
+
+    #[test]
+    fn only_an_instance_that_is_not_composed_is_dropped_for_its_size() {
+        let v = RefView::looking_down_neg_z([0.0, 0.0, 0.0], std::f32::consts::FRAC_PI_3, 0.1, 1080.0);
+        let plain = |z: f32, flags: u32| {
+            RefInstance::translated_scaled(
+                [0.0, 0.0, z],
+                1.0,
+                GpuVgInstance { asset_slot: 0, flags, lod_error_scale: 1.0, object_row: 0 },
+            )
+        };
+        let bound = [0.0, 0.0, 0.0, 0.5];
+        // 1 m wide: 935 px at 1 m of clear distance, under a pixel past about 935 m.
+        let near = plain(-10.0, helio_vg_format::INST_ENABLED);
+        let far = plain(-2000.0, helio_vg_format::INST_ENABLED);
+        assert!(instance_width_px(&v, &near, bound) > 90.0);
+        assert!(instance_width_px(&v, &far, bound) < 1.0);
+        assert!(!instance_too_small(&v, &near, bound, crate::INSTANCE_MIN_PX));
+        assert!(instance_too_small(&v, &far, bound, crate::INSTANCE_MIN_PX));
+        // 0 turns the test off; a composed instance is never dropped.
+        assert!(!instance_too_small(&v, &far, bound, 0.0));
+        let composed = plain(-2000.0, helio_vg_format::INST_ENABLED | helio_vg_format::INST_COMPOSED);
+        assert!(!instance_too_small(&v, &composed, bound, crate::INSTANCE_MIN_PX));
+        // The eye inside the bound: as wide as can be, never dropped.
+        let around = plain(0.2, helio_vg_format::INST_ENABLED);
+        assert!(!instance_too_small(&v, &around, bound, crate::INSTANCE_MIN_PX));
+    }
 }

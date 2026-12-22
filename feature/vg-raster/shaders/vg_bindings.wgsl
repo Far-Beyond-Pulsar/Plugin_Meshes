@@ -16,7 +16,10 @@
 //   vg_composed_objects  the rows `VG_INST_COMPOSED` instances index (same layout)
 //   vg_composed_parts    their part rows and this frame's thinning
 //                        (`helio_vg_format::composed`)
-// Object rows are read through `vg_object` (`helio_vg_format::object_row_wgsl`).
+//   vg_contexts          the cull's `VgInstanceContext` rows (one an instance it
+//                        walked), or a zero row
+// Object rows are read through `vg_object` (`helio_vg_format::object_row_wgsl`),
+// contexts through `vg_context` (`helio_vg_format::instance_context_wgsl`).
 
 
 // Row of the scene join's `static_objects` buffer (`StaticObjectComponent`,
@@ -42,7 +45,8 @@ struct VgRasterParams {
     // view dissolves its instances into impostors.
     switch_pixels: f32,
     dissolve_band: f32,
-    _pad0:        u32,
+    // The frame's number, as the other drawers of the view have it.
+    frame:        u32,
     _pad1:        u32,
 }
 
@@ -60,6 +64,11 @@ const VG_SW_ROW: u32 = 32768u;
 @group(0) @binding(6) var<uniform>       vg_params:    VgRasterParams;
 @group(0) @binding(7) var<storage, read> vg_composed_objects: array<VgObject>;
 @group(0) @binding(8) var<storage, read> vg_composed_parts: VgComposedTable;
+// The run's instance contexts (`helio_vg_format::VgRun::instance_context`), or
+// one zero row while its cull publishes none. Read through `vg_context`
+// (`helio_vg_format::instance_context_wgsl`, appended after this text), which
+// builds the same row from the object row when the cull wrote none.
+@group(0) @binding(9) var<storage, read> vg_contexts: array<VgInstanceContext>;
 
 fn vg_object_matrix(row: VgObject) -> mat4x4<f32> {
     let t = row.transform;
@@ -71,25 +80,73 @@ fn vg_object_matrix(row: VgObject) -> mat4x4<f32> {
     );
 }
 
-// The transform of cluster `cl`'s object: what places its vertices, except a
-// composed instance's, whose parts are placed per vertex (`vg_vertex_transform`).
-fn vg_cluster_transform(vis: VgVisibleCluster, cl: VgCluster) -> mat4x4<f32> {
-    return vg_object_matrix(vg_object(vg_instances[vis.instance], 0u));
+// Everything a kernel needs of a cluster's instance comes from its context
+// (`vg_context(vis.instance)`, 80 bytes, read once a cluster): the model, the
+// asset, the flags and a composed instance's two words. Only the section's
+// material (`vg_material_of`) and the dissolve (`vg_dissolved`) read an object
+// row.
+
+fn vg_ctx_composed(c: VgInstanceContext) -> bool {
+    return (c.flags & VG_INST_COMPOSED) != 0u;
 }
 
-// The matrix that places local vertex `v` of cluster `cl` (slot `cs`), `m` the
-// cluster's `vg_cluster_transform`: `m` itself, or for a composed instance `m`
-// times the vertex's part's placement (`vg_composed_place`: its enlargement, or
-// collapsed when thinned out; the cull's and shade's rule).
-fn vg_vertex_transform(vis: VgVisibleCluster, cl: VgCluster, cs: u32, m: mat4x4<f32>, v: u32) -> mat4x4<f32> {
-    let inst = vg_instances[vis.instance];
-    if !vg_inst_composed(inst) {
+// The context as the instance the object accessor takes (its rows by section).
+fn vg_ctx_instance(c: VgInstanceContext) -> VgInstance {
+    return VgInstance(c.asset_slot, c.flags, c.err_scale, c.object_row);
+}
+
+// `GpuMaterial` row of cluster `cl`: section `material_slot` of the instance is
+// the object row's material.
+fn vg_material_of(c: VgInstanceContext, cl: VgCluster) -> u32 {
+    return vg_object(vg_ctx_instance(c), vgd_material(cl)).head[2];
+}
+
+// The transform of the cluster's object: what places its vertices, except a
+// composed instance's, whose parts are placed each by its own rule
+// (`vg_part_transform`).
+fn vg_cluster_transform(c: VgInstanceContext) -> mat4x4<f32> {
+    return vg_context_matrix(c);
+}
+
+// The matrix that places the vertices of part `offset` of composed cluster
+// `cl` (the vertex's byte, `vgd_vertex_part`), `m` the cluster's
+// `vg_cluster_transform`: `m` times the part's placement (`vg_composed_place`:
+// its enlargement, or collapsed when thinned out; the cull's and shade's rule).
+// It depends on the part alone, so a kernel that holds a whole cluster computes
+// it once a part (`vg_cluster_place.wgsl`).
+fn vg_part_transform(c: VgInstanceContext, cl: VgCluster, m: mat4x4<f32>, offset: u32) -> mat4x4<f32> {
+    return vg_composed_matrix(VgComposedRef(c.parts_base, c.rank_base), vg_cluster_part(cl) + offset, m,
+        vg_cameras[vg_params.view_index].view_proj, f32(vg_params.height));
+}
+
+// The matrix that places local vertex `v` of cluster `cl` (slot `cs`): `m`
+// itself, or for a composed instance its part's `vg_part_transform`.
+fn vg_vertex_transform(c: VgInstanceContext, cl: VgCluster, cs: u32, m: mat4x4<f32>, v: u32) -> mat4x4<f32> {
+    if !vg_ctx_composed(c) {
         return m;
     }
-    let row = vg_object(inst, 0u);
-    let r = VgComposedRef(row.rest[VG_COMPOSED_ROW_PARTS_WORD - 20u], row.rest[VG_COMPOSED_ROW_RANK_WORD - 20u]);
-    let part = vg_cluster_part(cl) + vgd_vertex_part(cs, cl, v);
-    return vg_composed_matrix(r, part, m, vg_cameras[vg_params.view_index].view_proj, f32(vg_params.height));
+    return vg_part_transform(c, cl, m, vgd_vertex_part(cs, cl, v));
+}
+
+// Whether `mv` places every point at one point: a part thinned out this frame
+// (`vg_composed_place` collapses it to its centre), or an object of no size.
+fn vg_collapsed(mv: mat4x4<f32>) -> bool {
+    return all(mv[0].xyz == vec3<f32>(0.0)) && all(mv[1].xyz == vec3<f32>(0.0)) && all(mv[2].xyz == vec3<f32>(0.0));
+}
+
+// Local vertex `i` placed by `mv` (homogeneous, frame space). A collapsed
+// placement puts every vertex at its last column, so the vertex is not decoded:
+// the product is that column exactly (the other three are zero).
+fn vg_placed_point(mv: mat4x4<f32>, h: VgdPos, i: u32) -> vec4<f32> {
+    if vg_collapsed(mv) {
+        return mv[3];
+    }
+    return mv * vec4<f32>(vgd_pos(h, i), 1.0);
+}
+
+// A placed point in clip space.
+fn vg_placed_clip(world: vec4<f32>) -> vec4<f32> {
+    return vg_cameras[vg_params.view_index].view_proj * world;
 }
 
 // Winding flips under a negative-determinant (mirrored) transform, and in a
@@ -117,15 +174,6 @@ fn vg_pixel_world(x: i32, y: i32, depth: f32) -> vec3<f32> {
     return h.xyz / h.w;
 }
 
-// Asset-space position -> clip space.
-fn vg_to_clip(m: mat4x4<f32>, p: vec3<f32>) -> vec4<f32> {
-    return vg_cameras[vg_params.view_index].view_proj * (m * vec4<f32>(p, 1.0));
-}
-
-fn vg_asset_of(vis: VgVisibleCluster) -> u32 {
-    return vg_instances[vis.instance].asset_slot;
-}
-
 
 // Whether the pipeline tests the dissolve (`dissolve_constants`): only a switch
 // with a band does, so the default raster is the one without the test.
@@ -150,5 +198,5 @@ fn vg_dissolved(instance: u32, pixel: vec2<i32>) -> bool {
     let ratio = mesh_impostor_switch_ratio(camera, bitcast<f32>(rest[31]),
         distance(center, camera.position_near.xyz), f32(vg_params.height), vg_params.switch_pixels);
     let level = mesh_dissolve_level(ratio, vg_params.dissolve_band);
-    return !mesh_dissolve_keeps_geometry(vec2<u32>(pixel), mesh_dissolve_key(center), level);
+    return !mesh_dissolve_keeps_geometry(vec2<u32>(pixel), mesh_dissolve_key(center), vg_params.frame, level);
 }

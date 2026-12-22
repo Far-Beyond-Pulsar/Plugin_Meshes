@@ -1,9 +1,11 @@
 //! The WGSL thinning rules (`THINNING_WGSL`) give the Rust rules' answers bit for bit, run on a
 //! software adapter. Skipped (it says so) where the machine has none: it never takes the machine's GPU.
 
-use helio_clade_format::thinning::{density_for, rank_of, survives_at, THINNING_WGSL};
+use helio_clade_format::thinning::{density_for, part_rank, rank_of, span_density, span_survives_at, survives_at, PieceKind, PlantTuning, Tuning, THINNING_WGSL};
 
 const N: u32 = 65_536;
+/// Words the shader writes an item.
+const WORDS: u32 = 8;
 
 fn software_device() -> Option<(wgpu::Device, wgpu::Queue)> {
     let instance = wgpu::Instance::default();
@@ -32,6 +34,7 @@ fn wgsl_thinning_matches_rust() {
         eprintln!("no software adapter: skipped");
         return;
     };
+    let tuning = Tuning::DEFAULT.to_gpu().map(|x| format!("{x:?}")).join(", ");
     let source = format!(
         "{THINNING_WGSL}
 @group(0) @binding(0) var<storage, read_write> out: array<u32>;
@@ -44,15 +47,24 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
     let frame = i / 7u;
     let px = f32(i % 97u) * 0.05;
     let rank = mp_rank_of(index);
-    out[i * 4u] = rank;
-    out[i * 4u + 1u] = select(0u, 1u, mp_survives_at(rank, density, frame, true));
-    out[i * 4u + 2u] = select(0u, 1u, mp_survives_at(rank, density, frame, false));
-    out[i * 4u + 3u] = bitcast<u32>(mp_density_for(px, 2.0, 3.0));
+    let at = i * {WORDS}u;
+    out[at] = rank;
+    out[at + 1u] = select(0u, 1u, mp_survives_at(rank, density, frame, true));
+    out[at + 2u] = select(0u, 1u, mp_survives_at(rank, density, frame, false));
+    out[at + 3u] = bitcast<u32>(mp_density_for(px, 2.0, 3.0));
+    let offset = mp_rank_of(~i);
+    let extent = mp_rank_of(i) >> (i % 32u);
+    out[at + 4u] = mp_part_rank(index, offset);
+    out[at + 5u] = select(0u, 1u, mp_span_survives_at(rank + offset, extent, density, frame, true));
+    out[at + 6u] = select(0u, 1u, mp_span_survives_at(rank + offset, extent, density, frame, false));
+    let kind = MpPieceKind(0.02 + f32(i % 13u) * 0.01, f32(i % 5u) * 0.001, (i % 2u) * MP_KIND_FOLIAGE, (i % 4u) << 18u);
+    let t = MpTuning({tuning});
+    out[at + 7u] = bitcast<u32>(mp_span_density(kind, 1.0 + f32(i % 401u), t));
 }}"
     );
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("thinning"), source: wgpu::ShaderSource::Wgsl(source.into()) });
     let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: None, layout: None, module: &module, entry_point: Some("main"), compilation_options: Default::default(), cache: None });
-    let bytes = (N * 16) as u64;
+    let bytes = u64::from(N * WORDS * 4);
     let out = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: bytes, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
     let staging = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: bytes, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
     let group = device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &pipeline.get_bind_group_layout(0), entries: &[wgpu::BindGroupEntry { binding: 0, resource: out.as_entire_binding() }] });
@@ -71,10 +83,20 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
     for i in 0..N {
         let (index, density, frame, px) = inputs(i);
         let rank = rank_of(index);
-        let at = (i * 4) as usize;
+        let at = (i * WORDS) as usize;
         assert_eq!(data[at], rank, "rank of {index}");
         assert_eq!(data[at + 1] != 0, survives_at(rank, density, Some(frame)), "temporal {i}");
         assert_eq!(data[at + 2] != 0, survives_at(rank, density, None), "static {i}");
         assert_eq!(f32::from_bits(data[at + 3]), density_for(px, 2.0, 3.0), "density {i}");
+        let (offset, extent) = (rank_of(!i), rank_of(i) >> (i % 32));
+        assert_eq!(data[at + 4], part_rank(index, offset), "part rank {i}");
+        let start = rank.wrapping_add(offset);
+        assert_eq!(data[at + 5] != 0, span_survives_at(start, extent, density, Some(frame)), "temporal span {i}");
+        assert_eq!(data[at + 6] != 0, span_survives_at(start, extent, density, None), "static span {i}");
+        // The span's density divides, which a GPU rounds as it likes: the same to a few ulps.
+        let plant = PlantTuning::from_word((i % 4) << 18).expect("a cap code");
+        let kind = PieceKind { radius: 0.02 + (i % 13) as f32 * 0.01, tube_radius: (i % 5) as f32 * 0.001, needle: false, solid: false, foliage: i % 2 == 1, plant };
+        let (got, want) = (f32::from_bits(data[at + 7]), span_density(&kind, 1.0 + (i % 401) as f32, &Tuning::DEFAULT));
+        assert!((got - want).abs() <= want * 2.0e-6, "span density {i}: {got} against {want}");
     }
 }

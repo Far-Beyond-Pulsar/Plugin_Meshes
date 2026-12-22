@@ -64,6 +64,8 @@ const _: () = assert!(std::mem::size_of::<BakePoint>() == 96);
 const _: () = assert!(std::mem::size_of::<BakeResult>() == 48);
 
 const TRACE_SHADER: &str = include_str!("../../shaders/bake_trace.wgsl");
+/// The snippets the tracing shader is compiled with.
+const TRACE_SNIPPETS: [helio_core::shader::ShaderSnippet; 1] = [helio_mesh_api::CROWN_SKY_SNIPPET];
 const SURFACE_SHADER: &str = include_str!("../../shaders/bake_surface.wgsl");
 
 /// The bake's hits as a material evaluation's kernel and points.
@@ -79,7 +81,7 @@ pub const BAKE_KERNEL: MaterialKernel = MaterialKernel {
 
 /// The tracing shader, for validation.
 pub fn trace_source() -> std::borrow::Cow<'static, str> {
-    helio_core::shader::resolve(TRACE_SHADER)
+    helio_core::shader::resolve_with(TRACE_SHADER, &TRACE_SNIPPETS)
 }
 
 #[cfg(test)]

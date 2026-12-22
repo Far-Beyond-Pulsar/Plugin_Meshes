@@ -25,7 +25,8 @@
 
 use crate::acceptance::Acceptance;
 use crate::fidelity::{Camera, Material, Placement, Plant, Proto, Vertex, V3};
-use crate::levels::build_levels;
+use crate::picture::Reference;
+use crate::piece::{forms, Form};
 use crate::report::{CookReport, LevelReport, PieceKind, PieceReport, Verdict};
 use rayon::prelude::*;
 
@@ -33,7 +34,8 @@ use rayon::prelude::*;
 #[derive(Clone, Debug)]
 pub struct Rep {
     pub proto: Proto,
-    /// Object-space error, prototype units (growth and widening included).
+    /// Prototype units: the smallest pixel the level is the same picture at as level 0, times the
+    /// pixel error levels are chosen under ([`crate::picture`]).
     pub error: f32,
     /// Enlargement about the prototype's centre when drawn (foliage).
     pub grow: f32,
@@ -191,7 +193,10 @@ pub fn cook_with(plant: &Plant, foliage: &[bool], opts: &CookOptions) -> Cooked 
     let results: Vec<(Vec<Rep>, PieceShape)> = plant
         .protos
         .par_iter()
-        .map(|p| cook_piece(p, p.tri_material.iter().any(|&m| foliage.get(m as usize).copied().unwrap_or(false)), opts))
+        .map(|p| {
+            let leaf = |m: &u32| foliage.get(*m as usize).copied().unwrap_or(false);
+            cook_piece(p, p.tri_material.iter().any(leaf), p.tri_material.iter().all(leaf), opts)
+        })
         .collect();
     let (chains, shapes) = results.into_iter().unzip();
     let mut cooked = Cooked { chains, shapes, materials: plant.materials.clone(), plant: helio_clade_format::thinning::PlantTuning::NONE };
@@ -204,7 +209,7 @@ pub fn cook_with(plant: &Plant, foliage: &[bool], opts: &CookOptions) -> Cooked 
 /// The piece's thinnest visible dimension, what the acceptance raster must resolve: a tube's
 /// diameter, else the one-sided area over the length along the principal axis (a needle's or a
 /// leaf's mean width; a solid lump's is a fraction of its size, which errs fine).
-fn thinnest(p: &Proto, tube: f32) -> f32 {
+pub fn thinnest(p: &Proto, tube: f32) -> f32 {
     if tube > 0.0 {
         return 2.0 * tube;
     }
@@ -245,51 +250,80 @@ pub fn drawn_positions(p: &Proto, shape: &PieceShape, rep_grow: f32, rep_widen: 
     p.verts.iter().map(|v| std::array::from_fn(|r| m[r][0] * v.p[0] + m[r][1] * v.p[1] + m[r][2] * v.p[2] + m[r][3])).collect()
 }
 
-/// One piece's level chain and shape (`leafy`: it holds foliage). With an acceptance, a level
-/// whose drawn coverage fails it is dropped.
-fn cook_piece(p: &Proto, leafy: bool, opts: &CookOptions) -> (Vec<Rep>, PieceShape) {
-    let (chain, shape, _) = cook_piece_reported(p, leafy, opts);
+/// One piece's level chain and shape (`leafy`: it holds foliage, `sheet`: nothing else). With an
+/// acceptance, a level is kept where its drawn coverage passes, from the pixel size on that it does
+/// ([`crate::picture`]), when no coarser one passes from as near.
+fn cook_piece(p: &Proto, leafy: bool, sheet: bool, opts: &CookOptions) -> (Vec<Rep>, PieceShape) {
+    let (chain, shape, _) = cook_piece_reported(p, leafy, sheet, opts);
     (chain, shape)
 }
 
 /// [`cook_piece`], with every level built and the verdict on it ([`crate::report`]).
-fn cook_piece_reported(p: &Proto, leafy: bool, opts: &CookOptions) -> (Vec<Rep>, PieceShape, Vec<LevelReport>) {
+fn cook_piece_reported(p: &Proto, leafy: bool, sheet: bool, opts: &CookOptions) -> (Vec<Rep>, PieceShape, Vec<LevelReport>) {
     let (centre, radius) = bounds(p);
     let tube = if leafy { 0.0 } else { tube_radius(p) };
     let shape = PieceShape { centre, radius, tube_radius: tube, offset_radius: offset_radius(p, tube), needle_axis: if leafy { needle_axis(p) } else { None } };
-    let a0 = area(p, &p.tris);
-    let positions: Vec<V3> = p.verts.iter().map(|v| v.p).collect();
-    let thin = thinnest(p, tube);
-    let reach = p.verts.iter().map(|v| ((v.p[0] - centre[0]).powi(2) + (v.p[1] - centre[1]).powi(2) + (v.p[2] - centre[2]).powi(2)).sqrt()).fold(0.0, f32::max);
-    // A level's error as drawn: its own, or how far its growth or widening moves its surface.
-    let error_of = |e: f32, grow: f32, widen: f32| e.max((grow - 1.0).abs() * reach).max(shape.offset_radius * (widen - 1.0).abs());
-    let mut chain = Vec::new();
-    let mut report = Vec::new();
-    for (i, l) in build_levels(p).into_iter().enumerate() {
-        let (grow, widen) = if leafy {
-            (l.grow, 1.0)
-        } else if tube > 0.0 {
-            (1.0, (a0 / area(p, &l.tris).max(1e-30)).clamp(1.0, 4.0))
-        } else {
-            (1.0, 1.0)
-        };
-        let proto = Proto { verts: p.verts.clone(), tris: l.tris, tri_material: l.tri_material };
-        let error = if i == 0 { 0.0 } else { error_of(l.error, grow, widen) };
-        let verdict = match opts.acceptance {
-            _ if i == 0 => Verdict::Authored,
-            None => Verdict::Unmeasured,
-            Some(a) if a.max_grow > 0.0 && grow > a.max_grow => Verdict::RefusedGrow { max: a.max_grow },
-            // A level with no error is the piece itself, wherever it is chosen.
-            Some(a) if error / a.pixel_error <= 0.0 => Verdict::Exact,
-            Some(a) => {
-                let c = crate::acceptance::measure(&positions, &p.tris, &drawn_positions(&proto, &shape, grow, widen), &proto.tris, error / a.pixel_error, thin);
-                if c.accepted(&a) { Verdict::Accepted(c) } else { Verdict::Refused(c) }
+    let mut chain = vec![Rep { proto: p.clone(), error: 0.0, grow: 1.0, widen: 1.0 }];
+    let mut report = vec![LevelReport { triangles: p.tris.len() as u32, error: 0.0, grow: 1.0, widen: 1.0, verdict: Verdict::Authored }];
+    let mut forms = forms(p, &shape, leafy, leafy && sheet);
+    let picture = opts.acceptance.and_then(|_| Reference::of_piece(p, thinnest(p, tube)));
+    // Every form judged on its picture: its error, and the verdict.
+    let judge = |f: &Form| -> (f32, Verdict) {
+        match (opts.acceptance, &picture) {
+            (Some(a), _) if a.max_grow > 0.0 && f.grow > a.max_grow => (f.moved, Verdict::RefusedGrow { max: a.max_grow }),
+            // A form that moved nothing is the piece itself, wherever it is chosen.
+            _ if f.moved <= 0.0 => (0.0, Verdict::Exact),
+            (Some(a), Some(picture)) => {
+                let verts: Vec<Vertex> = p.verts.iter().chain(&f.own).copied().collect();
+                let form = Proto { verts, tris: f.tris.clone(), tri_material: Vec::new() };
+                let drawn = drawn_positions(&form, &shape, f.grow, f.widen);
+                let drawn = Proto { verts: form.verts.iter().zip(drawn).map(|(v, p)| Vertex { p, ..*v }).collect(), ..form };
+                match picture.nearest(&drawn, |c| c.accepted(&a)) {
+                    // Passing at the smallest pixel measured, it passes nearer too as far as its surface moved
+                    // by less than the pixel error there.
+                    (Some(at), _) if Some(at.pixel) == picture.finest() => ((a.pixel_error * at.pixel).min(f.moved), Verdict::Accepted(at.coverage)),
+                    (Some(at), _) => (a.pixel_error * at.pixel, Verdict::Accepted(at.coverage)),
+                    (None, last) => (f.moved, Verdict::Refused(last.map_or_else(Default::default, |at| at.coverage))),
+                }
             }
-        };
-        report.push(LevelReport { triangles: proto.tris.len() as u32, error, grow, widen, verdict });
-        if verdict.kept() {
-            chain.push(Rep { proto, error, grow, widen });
+            // A study without acceptance, or a piece with no picture: the simplifier's word.
+            _ => (f.moved, Verdict::Unmeasured),
         }
+    };
+    if opts.acceptance.is_none() {
+        // Only the simplifier's own levels have an error without a picture.
+        forms.retain(|f| f.own.is_empty());
+    }
+    let mut judged: Vec<(Form, f32, Verdict)> = forms.into_iter().map(|f| { let (error, verdict) = judge(&f); (f, error, verdict) }).collect();
+    judged.sort_by(|a, b| b.0.tris.len().cmp(&a.0.tris.len()).then(b.1.total_cmp(&a.1)));
+    // Of the forms that passed, the ones no form of as few triangles matches from as near.
+    let mut nearest = f32::INFINITY;
+    let mut worth: Vec<bool> = judged
+        .iter()
+        .rev()
+        .map(|(_, error, verdict)| {
+            let keep = !verdict.kept() || opts.acceptance.is_none() || *error < nearest;
+            if verdict.kept() {
+                nearest = nearest.min(*error);
+            }
+            keep
+        })
+        .collect();
+    worth.reverse();
+    let mut verts = p.verts.clone();
+    for ((form, error, verdict), _) in judged.into_iter().zip(worth).filter(|(_, worth)| *worth) {
+        report.push(LevelReport { triangles: form.tris.len() as u32, error, grow: form.grow, widen: form.widen, verdict });
+        if verdict.kept() {
+            // Its own vertices go after every other level's: a piece's levels share one array.
+            let by = (verts.len() - p.verts.len()) as u32;
+            let first = p.verts.len() as u32;
+            let tris = form.tris.iter().map(|t| t.map(|i| if i < first { i } else { i + by })).collect();
+            verts.extend_from_slice(&form.own);
+            chain.push(Rep { proto: Proto { verts: Vec::new(), tris, tri_material: form.tri_material }, error, grow: form.grow, widen: form.widen });
+        }
+    }
+    for rep in &mut chain {
+        rep.proto.verts.clone_from(&verts);
     }
     (chain, shape, report)
 }
@@ -310,8 +344,14 @@ fn piece_kind(p: &Proto, shape: &PieceShape, foliage: &[bool]) -> PieceKind {
 /// 2: levels accepted by rendered coverage ([`crate::acceptance`]). 3: the plant's twig cap, thinning size
 /// and enlargement exponents chosen at cook ([`crate::plant_tuning`]). 4: the exponents solved on the mean of
 /// each view's coverage ratio, not the summed pixels; a mesh of bark and leaves split by role into its
-/// pieces (alder_C).
-pub const COOK_REVISION: u32 = 4;
+/// pieces (alder_C). 5: the composed form made from the plant holds the hierarchy above the pieces
+/// (a prototype's merge levels, the plant proxy, placement bounds and errors, the mean look:
+/// [`crate::coarse`]). 6: a merged level's covered area corrected by measurement.
+/// 7: levels made for the picture and allowed from the pixel size they pass at ([`crate::picture`]):
+/// outlines of leaves and tubes around curves in the pieces' chains ([`crate::piece`], vertices of
+/// their own after the piece's), merged levels gathered from the full prototype ([`crate::anatomy`]).
+/// 8: the pieces' levels end where a prototype's merged ones begin.
+pub const COOK_REVISION: u32 = 8;
 
 /// The cook options' hash stored in a `.clade`: the stored file is always cooked with
 /// [`CookOptions::DEFAULT`] (a change of the defaults bumps [`COOK_REVISION`]); thinning and the
@@ -374,7 +414,7 @@ pub fn cook_asset_reported(src: &helio_clade_format::source::PlantSource, source
             }).collect());
         }
     }
-    let cooked: Vec<(Vec<Rep>, PieceShape, Vec<LevelReport>)> = pieces.par_iter().map(|p| cook_piece_reported(p, is_leafy(p), opts)).collect();
+    let cooked: Vec<(Vec<Rep>, PieceShape, Vec<LevelReport>)> = pieces.par_iter().map(|p| cook_piece_reported(p, is_leafy(p), p.tri_material.iter().all(|&m| foliage.get(m as usize).copied().unwrap_or(false)), opts)).collect();
     let mut source_mesh = vec![0u32; pieces.len()];
     for (m, ids) in map.iter().enumerate() {
         for &id in ids {
@@ -389,7 +429,8 @@ pub fn cook_asset_reported(src: &helio_clade_format::source::PlantSource, source
         .map(|(i, (p, (chain, shape, levels)))| {
             report.pieces.push(PieceReport { source_mesh: source_mesh[i], kind: piece_kind(p, &shape, &foliage), levels });
             CookedMesh {
-                vertices: p.verts.iter().map(|v| SourceVertex { position: v.p, normal: v.n, uv: v.uv }).collect(),
+                // The piece's own vertices, then the ones its coarser levels brought.
+                vertices: chain[0].proto.verts.iter().map(|v| SourceVertex { position: v.p, normal: v.n, uv: v.uv }).collect(),
                 centre: shape.centre,
                 radius: shape.radius,
                 tube_radius: shape.tube_radius,
@@ -478,8 +519,10 @@ pub fn kind_of(plant: &helio_clade_format::cooked::Clade, mesh: usize, shape: &P
 }
 
 fn cooked_l0(m: &helio_clade_format::cooked::CookedMesh) -> Proto {
+    // The source's vertices come first; the coarser levels' own follow the last one level 0 uses.
+    let own = m.levels[0].triangles.iter().flatten().max().map_or(0, |&v| v as usize + 1);
     Proto {
-        verts: m.vertices.iter().map(|v| Vertex { p: v.position, n: v.normal, uv: v.uv }).collect(),
+        verts: m.vertices[..own].iter().map(|v| Vertex { p: v.position, n: v.normal, uv: v.uv }).collect(),
         tris: m.levels[0].triangles.clone(),
         tri_material: m.levels[0].triangle_material.clone(),
     }
@@ -551,7 +594,14 @@ pub fn choose(plant: &Plant, cooked: &Cooked, roles: &[Role], cam: &Camera, h: u
 /// [`choose`] with given per-plant values (the cook's choice tries them).
 #[allow(clippy::too_many_arguments)]
 pub fn choose_at(plant: &Plant, cooked: &Cooked, roles: &[Role], cam: &Camera, h: u32, pixel_error: f32, thin: &Thinning, frame: Option<u32>, plant_tuning: helio_clade_format::thinning::PlantTuning) -> Vec<Choice> {
-    use helio_clade_format::thinning::{decide, rank_of, PieceKind, PieceLevel, Tuning};
+    choose_ranked(plant, cooked, roles, cam, h, pixel_error, thin, frame, plant_tuning, |i| helio_clade_format::thinning::rank_of(i as u32))
+}
+
+/// [`choose_at`] with the thinning rank of each placement: the renderer's is
+/// [`helio_clade_format::thinning::part_rank`], which piece goes first within each placed prototype.
+#[allow(clippy::too_many_arguments)]
+pub fn choose_ranked(plant: &Plant, cooked: &Cooked, roles: &[Role], cam: &Camera, h: u32, pixel_error: f32, thin: &Thinning, frame: Option<u32>, plant_tuning: helio_clade_format::thinning::PlantTuning, rank: impl Fn(usize) -> u32) -> Vec<Choice> {
+    use helio_clade_format::thinning::{decide, PieceKind, PieceLevel, Tuning};
     let px_at_unit = cam.scale(h);
     let tuning = Tuning {
         pixel_error,
@@ -576,7 +626,7 @@ pub fn choose_at(plant: &Plant, cooked: &Cooked, roles: &[Role], cam: &Camera, h
             let px_per_unit = px_at_unit / (d - r * s).max(1e-3) * s;
             let role = roles[pl.proto as usize];
             let kind = PieceKind { radius: r, tube_radius: shape.tube_radius, needle: shape.needle_axis.is_some(), solid: role == Role::Solid, foliage: role == Role::Foliage, plant: plant_tuning };
-            let d = decide(&chains[pl.proto as usize], &kind, px_per_unit, rank_of(i as u32), frame, &tuning);
+            let d = decide(&chains[pl.proto as usize], &kind, px_per_unit, rank(i), frame, &tuning);
             Choice { rep: d.level as usize, scale: d.scale, widen: d.widen, across: d.across }
         })
         .collect()
@@ -662,7 +712,7 @@ fn split_by_role(p: &Proto, foliage: &[bool]) -> Vec<Vec<usize>> {
 }
 
 /// `tris` of `p` as a prototype of their own (vertices compacted).
-fn sub_proto(p: &Proto, tris: &[usize]) -> Proto {
+pub(crate) fn sub_proto(p: &Proto, tris: &[usize]) -> Proto {
     let mut map = std::collections::HashMap::new();
     let mut out = Proto::default();
     for &ti in tris {

@@ -13,7 +13,7 @@ use helio_core::{CommandRecorder, GpuCameraUniforms};
 use helio_pass_vg_bvh::gpu_types::{GpuBvhHeader, GpuBvhNode, NODE_LEAF_BIT};
 use helio_pass_vg_cull::reference::{choose_bin, select_clusters, RefInstance, RefView};
 use helio_pass_vg_cull::{
-    state, stats, TileValve, TileValveSample, VgCullConfig, VgCullCore, VgCullDemand, VgCullFrame,
+    state, stats, stats_ext, TileValve, TileValveSample, VgCullConfig, VgCullCore, VgCullDemand, VgCullFrame,
     VgCullInputs, BIN_COUNT, MAX_BIN_CAPACITY, QUEUE_DEMAND_CEILING, TILE_WORDS,
 };
 use helio_vg_format::*;
@@ -53,8 +53,11 @@ fn gpu() -> Option<Gpu> {
         ..Default::default()
     }))
     .ok()?;
-    if device.limits().max_storage_buffers_per_shader_stage < 20 {
-        eprintln!("skipping: adapter has fewer than 20 storage buffers per stage");
+    if device.limits().max_storage_buffers_per_shader_stage < helio_pass_vg_cull::STORAGE_BUFFERS {
+        eprintln!(
+            "skipping: adapter has fewer than {} storage buffers per stage",
+            helio_pass_vg_cull::STORAGE_BUFFERS
+        );
         return None;
     }
     device.on_uncaptured_error(std::sync::Arc::new(|e| {
@@ -172,6 +175,7 @@ impl Resources {
             remaps: None,
             composed_objects: None,
             composed_parts: None,
+            instance_count_words: None,
         }
     }
 
@@ -2332,7 +2336,15 @@ struct Composed {
 /// whose only part (row 0, which every synthetic cluster names) is cooked at `level`. `min_part_px`
 /// 0 thins nothing; `forced` is the header's forced level word.
 fn composed_scene(g: &Gpu, s: &Scene, level: u32, forced: u32, min_part_px: f32) -> Composed {
-    use helio_vg_format::composed::{ComposedHeader, ComposedPart, KIND_LEVEL_SHIFT};
+    // The plant's own pixel error 1 is the cull's tau (1), so the cut is the reference's.
+    composed_scene_with(g, s, level << helio_vg_format::composed::KIND_LEVEL_SHIFT, forced, [1.0, 1.0, min_part_px, 1.0, 0.0, 0.0, 1.0, 0.0])
+}
+
+/// [`composed_scene`] with the part's whole `kind` word and the header's tuning (`MpTuning`:
+/// pixel error, solid error scale, min part px, max boost, min twig px, max twig length px, max
+/// twig widen, pad).
+fn composed_scene_with(g: &Gpu, s: &Scene, kind: u32, forced: u32, tuning: [f32; 8]) -> Composed {
+    use helio_vg_format::composed::{ComposedHeader, ComposedPart};
     let mut res = upload(g, s);
     let inst: Vec<GpuVgInstance> = s
         .instances
@@ -2346,13 +2358,12 @@ fn composed_scene(g: &Gpu, s: &Scene, level: u32, forced: u32, min_part_px: f32)
         rows.extend_from_slice(&object_row(m, [m[12], m[13], m[14], 300.0 * r.scale()]));
     }
     let objs = buf(g, "composed objects", &rows);
-    // The plant's own pixel error 1 is the cull's tau (1), so the cut is the reference's.
     let header = ComposedHeader {
-        tuning: [1.0, 1.0, min_part_px, 1.0, 0.0, 0.0, 1.0, 0.0],
+        tuning,
         frame: 0,
         flags: 0,
         forced_level: forced,
-        _pad: 0,
+        highlight: 0,
     };
     let part = ComposedPart {
         centre: [0.0; 3],
@@ -2360,7 +2371,7 @@ fn composed_scene(g: &Gpu, s: &Scene, level: u32, forced: u32, min_part_px: f32)
         axis: [0.0; 3],
         tube_radius: 0.0,
         piece: 0,
-        kind: level << KIND_LEVEL_SHIFT,
+        kind,
         level_widen: 1.0,
         exponents: 0,
     };
@@ -2475,4 +2486,438 @@ fn a_forced_level_draws_that_level_of_every_piece_whatever_its_error() {
     assert_eq!(emitted(3, 3), 0, "a level 3 part is not level 2, and its chain does not end before 2");
     assert!(at_level > cut, "the forced level ignores the error test: {at_level} vs the cut's {cut}");
     assert!(coarser_chain_end > 0 && coarser_chain_end < at_level, "only the chain's roots: {coarser_chain_end}");
+}
+
+// ── The instance stage, counted seeding, bounded work and the two-pass run ──
+
+fn statx(out: &PhaseOut, i: u32) -> u32 {
+    out.state[(state::STATS_EXT + i) as usize]
+}
+
+/// A run that seeds its instances (no tree), as the foliage and portal runs do.
+fn seeded_config() -> VgCullConfig {
+    VgCullConfig {
+        two_phase_occlusion: false,
+        seeds_instances: true,
+        initial_bin_capacity: 4096,
+        tau_px: 2.0,
+        ..Default::default()
+    }
+}
+
+fn seeded_inputs<'a>(r: &'a Resources, counts: Option<&'a wgpu::Buffer>) -> VgCullInputs<'a> {
+    VgCullInputs { tree: None, instance_count_words: counts, ..r.inputs() }
+}
+
+fn seeded_begin(g: &Gpu, core: &mut VgCullCore, inputs: &VgCullInputs<'_>) {
+    core.begin_frame(&g.device, &g.queue, &VgCullFrame { width: W, height: H }, inputs);
+}
+
+fn seeded_phase(
+    g: &Gpu,
+    core: &mut VgCullCore,
+    r: &Resources,
+    inputs: &VgCullInputs<'_>,
+    hiz: Option<&wgpu::TextureView>,
+    aux: Option<&wgpu::TextureView>,
+    phase: u32,
+) -> PhaseOut {
+    let mut enc = g.device.create_command_encoder(&Default::default());
+    {
+        let mut rec = CommandRecorder::from_encoder(&mut enc);
+        core.record_phase_over(&mut rec, &g.device, &g.queue, &r.camera, inputs, hiz, aux, phase);
+    }
+    g.queue.submit([enc.finish()]);
+    collect(g, core, r, phase as usize).0
+}
+
+fn instances_of(items: &BTreeSet<Item>) -> BTreeSet<u32> {
+    items.iter().map(|i| i.0).collect()
+}
+
+/// R1: the instance job writes one context row an instance it walks, with what its jobs and the
+/// raster read, and no row for an instance it rejects whole.
+#[test]
+fn the_instance_job_writes_a_context_for_each_instance_it_walks_and_none_for_one_it_rejects() {
+    let Some(g) = gpu() else {
+        eprintln!("skipping vg-cull GPU test: no adapter");
+        return;
+    };
+    let s = scene(false);
+    let r = upload(&g, &s);
+    let mut core = VgCullCore::new(
+        &g.device,
+        VgCullConfig { two_phase_occlusion: false, initial_bin_capacity: 4096, tau_px: 2.0, ..Default::default() },
+    );
+    let v = set_camera(&g, &r, [31.0, 0.0, 400.0]);
+    let (want, _) = expected(&s, &v, 2.0, VgMode::Auto);
+    begin(&g, &mut core, &r);
+    run_phase(&g, &mut core, &r, 0);
+    let (out, _) = collect(&g, &core, &r, 0);
+    assert_eq!(out.items, want, "the instance tests leave the cut of visible instances unchanged");
+
+    let rows = s.instances.len();
+    assert!(core.buffers().context_rows as usize >= rows);
+    let words = read_words(&g, &core.buffers().contexts, rows as u64 * 20);
+    let contexts: &[GpuVgInstanceContext] = bytemuck::cast_slice(&words);
+    for (i, inst) in s.instances.iter().enumerate().take(2) {
+        let c = contexts[i];
+        let m = inst.matrix;
+        assert!(c.written(), "instance {i} is walked");
+        for row in 0..3 {
+            assert_eq!(c.model[row], [m[row], m[4 + row], m[8 + row], m[12 + row]], "instance {i}, model row {row}");
+        }
+        assert_eq!(c.scale, inst.scale());
+        assert_eq!(c.err_scale, inst.inst.lod_error_scale);
+        assert_eq!(c.tau, 2.0, "the run's threshold, no budget scale");
+        assert_eq!(c.flags, inst.inst.flags);
+        assert_eq!((c.asset_slot, c.object_row), (inst.inst.asset_slot, inst.inst.object_row));
+        assert_eq!((c.parts_base, c.rank_base), (0, 0), "not composed");
+    }
+    // The third instance is far outside the frustum: rejected whole, before a row is written or
+    // a node of it loaded.
+    assert!(!contexts[2].written(), "a rejected instance has no context");
+    assert_eq!(statx(&out, stats_ext::INSTANCES_FRUSTUM), 1);
+    assert_eq!(statx(&out, stats_ext::INSTANCES_WALKED), 2);
+    assert_eq!((statx(&out, stats_ext::INSTANCES_SMALL), statx(&out, stats_ext::INSTANCES_OCCLUDED)), (0, 0));
+    assert_eq!(statx(&out, stats_ext::SPIN_CUT), 0, "no wait was cut");
+}
+
+/// R1: an instance narrower than a pixel draws nothing; with the test off it draws the cut.
+#[test]
+fn an_instance_narrower_than_a_pixel_draws_nothing() {
+    use helio_pass_vg_cull::reference::{instance_bound, instance_width_px, select_visible_clusters};
+    let Some(g) = gpu() else {
+        eprintln!("skipping vg-cull GPU test: no adapter");
+        return;
+    };
+    let s = one_instance_scene(false);
+    let r = upload(&g, &s);
+    let eye = [-87.0, 0.0, 1.0e6];
+    let v = set_camera(&g, &r, eye);
+    let slots = s.dag.slots(&s.resident);
+    let lookup = s.dag.lookup();
+    let asset = s.dag.asset(&slots, &lookup);
+    let bound = instance_bound(&asset).expect("the root has children");
+    let width = instance_width_px(&v, &s.instances[0], bound);
+    assert!(width > 0.0 && width < 1.0, "the test needs a sub-pixel instance: {width} px");
+    assert!(select_visible_clusters(&asset, &v, 1.0, &s.instances[0], helio_pass_vg_cull::INSTANCE_MIN_PX).drawn.is_empty());
+
+    let config = |min_instance_px: f32| VgCullConfig {
+        two_phase_occlusion: false,
+        initial_bin_capacity: 4096,
+        min_instance_px,
+        ..Default::default()
+    };
+    let mut on = VgCullCore::new(&g.device, config(helio_pass_vg_cull::INSTANCE_MIN_PX));
+    let (out, _) = frame_at(&g, &mut on, &r, eye);
+    assert!(out.items.is_empty(), "under a pixel: nothing drawn");
+    assert_eq!(statx(&out, stats_ext::INSTANCES_SMALL), 1);
+    assert_eq!(out.state[stats_index(stats::CLUSTERS_TESTED)], 0, "no cluster of it was loaded");
+
+    let mut off = VgCullCore::new(&g.device, config(0.0));
+    let (out, _) = frame_at(&g, &mut off, &r, eye);
+    let (want, _) = expected(&s, &v, 1.0, VgMode::Auto);
+    assert!(!want.is_empty());
+    assert_eq!(out.items, want, "the test off: the coverage-complete cut");
+    assert_eq!(statx(&out, stats_ext::INSTANCES_SMALL), 0);
+
+    // Wide enough again: drawn with the test on.
+    let near = [-87.0, 0.0, 400.0];
+    let v = set_camera(&g, &r, near);
+    let mut on = VgCullCore::new(&g.device, config(helio_pass_vg_cull::INSTANCE_MIN_PX));
+    let (out, _) = frame_at(&g, &mut on, &r, near);
+    assert_eq!(out.items, expected(&s, &v, 1.0, VgMode::Auto).0);
+}
+
+/// R1: a run that seeds its instances seeds the rows its producer counted, and reads none past
+/// them; without a count it seeds every row.
+#[test]
+fn seeding_follows_the_producer_s_count_and_reads_no_row_past_it() {
+    let Some(g) = gpu() else {
+        eprintln!("skipping vg-cull GPU test: no adapter");
+        return;
+    };
+    let s = scene(false);
+    let r = upload(&g, &s);
+    set_camera(&g, &r, [31.0, 0.0, 400.0]);
+    let rows = s.instances.len() as u32;
+    // (count the producer wrote, instances that may then be drawn, rows the seeding covers).
+    // Instances 0 and 1 are in view; 2 is outside the frustum.
+    for (count, drawn, live) in [
+        (Some(1u32), vec![0u32], 1u32),
+        (Some(2), vec![0, 1], 2),
+        (Some(rows), vec![0, 1], rows),
+        // A count past the buffer is clamped to its rows.
+        (Some(100), vec![0, 1], rows),
+        (Some(0), vec![], 0),
+        (None, vec![0, 1], rows),
+    ] {
+        let counts = count.map(|n| buf(&g, "instance count", &[n, 0, 0, 0]));
+        let inputs = seeded_inputs(&r, counts.as_ref());
+        let mut core = VgCullCore::new(&g.device, seeded_config());
+        seeded_begin(&g, &mut core, &inputs);
+        let out = seeded_phase(&g, &mut core, &r, &inputs, None, None, 0);
+        assert_eq!(instances_of(&out.items), drawn.iter().copied().collect::<BTreeSet<u32>>(), "count {count:?}");
+        assert_eq!(
+            read_words(&g, core.seed_block_buffer(), 4),
+            helio_pass_vg_cull::seed_block(live),
+            "count {count:?}: the seeding dispatch is sized by the live rows"
+        );
+        // Instances reaching their job: the live rows (2 is then rejected by the frustum).
+        let reached = statx(&out, stats_ext::INSTANCES_WALKED) + statx(&out, stats_ext::INSTANCES_FRUSTUM);
+        assert_eq!(reached, live, "count {count:?}");
+        assert_eq!(out.state[stats_index(stats::JOB_OVERFLOW)], 0);
+    }
+}
+
+fn two_instances(swapped: bool) -> Scene {
+    let dag = build(64, true);
+    let resident = vec![true; dag.page_count()];
+    let mk = |t: [f32; 3], s: f32, lod: f32, row: u32| {
+        RefInstance::translated_scaled(t, s, GpuVgInstance { asset_slot: 0, flags: INST_ENABLED, lod_error_scale: lod, object_row: row })
+    };
+    let instances = if swapped {
+        vec![mk([0.0, 0.0, 0.0], 2.0, 0.5, 0), mk([-150.0, 0.0, 0.0], 1.0, 1.0, 1)]
+    } else {
+        vec![mk([-150.0, 0.0, 0.0], 1.0, 1.0, 0), mk([0.0, 0.0, 0.0], 2.0, 0.5, 1)]
+    };
+    Scene { dag, resident, instances }
+}
+
+/// A run over this frame's depth, two-pass.
+fn two_pass_config() -> VgCullConfig {
+    VgCullConfig {
+        two_phase_occlusion: true,
+        current_hiz: true,
+        two_pass_over_current_hiz: true,
+        ..seeded_config()
+    }
+}
+
+/// The owner's rule for a run drawn over other drawers: last frame's visible set first, then
+/// everything else retested against this frame's depth, so nothing this frame's depth leaves
+/// visible is missing.
+#[test]
+fn a_two_pass_run_over_current_depth_defers_replays_and_drops_what_a_pyramid_hides() {
+    let Some(g) = gpu() else {
+        eprintln!("skipping vg-cull GPU test: no adapter");
+        return;
+    };
+    let s = two_instances(false);
+    let r = upload(&g, &s);
+    let v = set_camera(&g, &r, [31.0, 0.0, 400.0]);
+    let (want, _) = expected(&s, &v, 2.0, VgMode::Auto);
+    assert!(!want.is_empty());
+    let inputs = seeded_inputs(&r, None);
+    let mut core = VgCullCore::new(&g.device, two_pass_config());
+    assert!(core.two_phase());
+    let (hides_all, hides_nothing) = (hiz_texture(&g, 1.0), hiz_texture(&g, 0.0));
+    let deferred = |out: &PhaseOut| out.state[stats_index(stats::DEFERRED)];
+
+    // Frame 1: nothing was visible before. The early phase draws nothing and defers every
+    // instance; the late phase draws them all (no pyramid hides them).
+    seeded_begin(&g, &mut core, &inputs);
+    let p0 = seeded_phase(&g, &mut core, &r, &inputs, Some(&hides_nothing), None, 0);
+    assert!(p0.items.is_empty(), "a cold early phase draws nothing");
+    assert_eq!(deferred(&p0), 2, "each instance is deferred whole");
+    let p1 = seeded_phase(&g, &mut core, &r, &inputs, Some(&hides_nothing), Some(&hides_nothing), 1);
+    assert_eq!(p1.items, want, "the late phase draws what was deferred: nothing is missing");
+
+    // Frame 2: last frame's visible set is drawn early; the late phase has nothing left.
+    seeded_begin(&g, &mut core, &inputs);
+    let p0 = seeded_phase(&g, &mut core, &r, &inputs, Some(&hides_nothing), Some(&hides_nothing), 0);
+    assert_eq!(p0.items, want, "the early phase replays last frame's visible set");
+    let p1 = seeded_phase(&g, &mut core, &r, &inputs, Some(&hides_nothing), Some(&hides_nothing), 1);
+    assert!(p1.items.is_empty());
+
+    // Frame 3: last frame's pyramid hides everything (the early phase's second pyramid), this
+    // frame's depth hides nothing: all deferred, then all drawn late. Nothing pops.
+    seeded_begin(&g, &mut core, &inputs);
+    let p0 = seeded_phase(&g, &mut core, &r, &inputs, Some(&hides_nothing), Some(&hides_all), 0);
+    assert!(p0.items.is_empty(), "what last frame's pyramid hides waits for this frame's depth");
+    assert_eq!(p0.state[stats_index(stats::CULLED_OCCLUSION)], 0, "the early phase drops nothing on last frame's depth");
+    let p1 = seeded_phase(&g, &mut core, &r, &inputs, Some(&hides_nothing), Some(&hides_nothing), 1);
+    assert_eq!(p1.items, want);
+
+    // Frame 4: the depth the drawers before the run left hides everything: dropped early, whole
+    // instances at a time, and nothing is left for the late phase.
+    seeded_begin(&g, &mut core, &inputs);
+    let p0 = seeded_phase(&g, &mut core, &r, &inputs, Some(&hides_all), Some(&hides_nothing), 0);
+    assert!(p0.items.is_empty());
+    assert_eq!(statx(&p0, stats_ext::INSTANCES_OCCLUDED), 2);
+    let p1 = seeded_phase(&g, &mut core, &r, &inputs, Some(&hides_nothing), Some(&hides_nothing), 1);
+    assert!(p1.items.is_empty(), "nothing was deferred");
+
+    // Frame 5: nothing was visible in frame 4, so all is deferred; the late phase drops it on
+    // the depth before the run (its second pyramid), though the run's own depth hides nothing.
+    seeded_begin(&g, &mut core, &inputs);
+    let p0 = seeded_phase(&g, &mut core, &r, &inputs, Some(&hides_nothing), Some(&hides_nothing), 0);
+    assert!(p0.items.is_empty());
+    let p1 = seeded_phase(&g, &mut core, &r, &inputs, Some(&hides_nothing), Some(&hides_all), 1);
+    assert!(p1.items.is_empty(), "hidden by the depth the run is drawn over");
+    assert!(p1.state[stats_index(stats::CULLED_OCCLUSION)] > 0);
+
+    // Without the second pass the same run is one exact phase, as before.
+    let mut one = VgCullCore::new(&g.device, VgCullConfig { two_pass_over_current_hiz: false, ..two_pass_config() });
+    assert!(!one.two_phase());
+    seeded_begin(&g, &mut one, &inputs);
+    let p0 = seeded_phase(&g, &mut one, &r, &inputs, Some(&hides_nothing), None, 0);
+    assert_eq!(p0.items, want, "one phase: everything not hidden is drawn at once");
+}
+
+/// A seeded run's rows are a query's result, in another order every frame: its visibility and
+/// hysteresis marks follow the instance (where it stands, what it draws), not the row.
+#[test]
+fn a_seeded_run_s_marks_follow_the_instance_when_its_rows_change_order() {
+    let Some(g) = gpu() else {
+        eprintln!("skipping vg-cull GPU test: no adapter");
+        return;
+    };
+    let (a, b) = (two_instances(false), two_instances(true));
+    let (ra, rb) = (upload(&g, &a), upload(&g, &b));
+    let eye = [31.0, 0.0, 400.0];
+    let mut core = VgCullCore::new(&g.device, two_pass_config());
+    // Two frames in the first order: cold, then everything visible early.
+    for _ in 0..2 {
+        set_camera(&g, &ra, eye);
+        let inputs = seeded_inputs(&ra, None);
+        seeded_begin(&g, &mut core, &inputs);
+        seeded_phase(&g, &mut core, &ra, &inputs, None, None, 0);
+        seeded_phase(&g, &mut core, &ra, &inputs, None, None, 1);
+    }
+    // The same instances, their rows swapped: still last frame's visible set.
+    let v = set_camera(&g, &rb, eye);
+    let (want, _) = expected(&b, &v, 2.0, VgMode::Auto);
+    let inputs = seeded_inputs(&rb, None);
+    seeded_begin(&g, &mut core, &inputs);
+    let p0 = seeded_phase(&g, &mut core, &rb, &inputs, None, None, 0);
+    assert_eq!(p0.state[stats_index(stats::DEFERRED)], 0, "no instance is new for having moved rows");
+    assert_eq!(p0.items, want, "drawn early, under its new row");
+}
+
+/// R7: a cluster wider on screen than the software tiers' bound takes the hardware raster, even
+/// when its instance is locked to the software tier; a small one stays software.
+#[test]
+fn a_cluster_wider_than_the_software_bound_takes_the_hardware_raster() {
+    let Some(g) = gpu() else {
+        eprintln!("skipping vg-cull GPU test: no adapter");
+        return;
+    };
+    let mut s = scene(false);
+    for i in &mut s.instances {
+        i.inst = i.inst.with_tier_lock(TierLock::SwRaster);
+    }
+    let r = upload(&g, &s);
+    let v = set_camera(&g, &r, [31.0, 0.0, 400.0]);
+    // (tau, whether the cut's clusters are wide): the roots at a huge tau, the leaves at a tiny one.
+    for (tau, wide) in [(1.0e5f32, true), (0.01, false)] {
+        let mut core = VgCullCore::new(
+            &g.device,
+            VgCullConfig { two_phase_occlusion: false, initial_bin_capacity: 4096, tau_px: tau, ..Default::default() },
+        );
+        begin(&g, &mut core, &r);
+        run_phase(&g, &mut core, &r, 0);
+        let (out, _) = collect(&g, &core, &r, 0);
+        let (want, _) = expected(&s, &v, tau, VgMode::Auto);
+        assert_eq!(out.items, want, "tau {tau}: the reference's bins");
+        let hardware = out.items.iter().filter(|i| i.2 < helio_pass_vg_cull::BIN_SW).count();
+        assert_eq!(statx(&out, stats_ext::SW_TOO_LARGE) as usize, hardware, "tau {tau}: each one counted");
+        if wide {
+            assert!(hardware > 0 && hardware == out.items.len(), "tau {tau}: every root is over the bound");
+        } else {
+            assert_eq!(hardware, 0, "tau {tau}: a leaf is a few pixels wide");
+            assert!(out.items.iter().all(|i| i.2 == helio_pass_vg_cull::BIN_SW));
+        }
+    }
+}
+
+/// R6 (cull side): a composed cluster of one part whose part is thinned out this frame is not
+/// emitted; with thinning off the same cluster is.
+#[test]
+fn a_composed_cluster_whose_one_part_is_thinned_out_is_not_emitted() {
+    let Some(g) = gpu() else {
+        eprintln!("skipping vg-cull GPU test: no adapter");
+        return;
+    };
+    // `MP_KIND_FOLIAGE` of the part rules: the part is thinned by its size.
+    const FOLIAGE: u32 = 4;
+    let s = one_instance_scene(false);
+    let eye = [31.0, 0.0, 300.0];
+    let run = |tuning: [f32; 8]| -> PhaseOut {
+        let c = composed_scene_with(&g, &s, FOLIAGE, 0, tuning);
+        let mut core = composed_core(&g, true);
+        composed_frame(&g, &mut core, &c, eye)
+    };
+    let v = {
+        let c = composed_scene_with(&g, &s, FOLIAGE, 0, [1.0; 8]);
+        set_camera(&g, &c.res, eye)
+    };
+    let (want, _) = expected(&s, &v, 1.0, VgMode::Auto);
+    assert!(!want.is_empty());
+
+    // Thinning off (`min_part_px` 0): every cluster of the cut is emitted.
+    let kept = run([1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0]);
+    assert_eq!(kept.state[stats_index(stats::EMITTED)] as usize, want.len());
+    assert_eq!(statx(&kept, stats_ext::CLUSTERS_THINNED), 0);
+
+    // A part a few pixels wide against a huge `min_part_px` with a large `max_boost`: the density
+    // is one in a million and rank 0's survivor threshold is far under its rank, so the part is
+    // thinned out. Every cluster of the cut names that one part: none is emitted, each is
+    // counted, and the report (which judges the same clusters) agrees.
+    let thinned = run([1.0, 1.0, 1.0e6, 1.0e3, 0.0, 0.0, 1.0, 0.0]);
+    assert_eq!(thinned.state[stats_index(stats::EMITTED)], 0, "nothing of a thinned part reaches a bin");
+    assert!(thinned.items.is_empty());
+    let dropped = statx(&thinned, stats_ext::CLUSTERS_THINNED);
+    assert_eq!(dropped as usize, want.len(), "every cluster of the cut");
+    let report = report_of(&thinned);
+    assert_eq!(report.clusters_thinned, dropped, "the report's thinned count is the clusters dropped");
+    assert_eq!(report.clusters_kept, 0);
+    assert_eq!(thinned.state[stats_index(stats::TRIANGLES)], 0);
+}
+
+/// A cluster's own part row (`ComposedPart::cluster`) decides for all its parts: with the drawn
+/// ranks somewhere else on the circle nothing is emitted, and with the span turned onto them (the
+/// placement's rank offset) every cluster of the cut is, although the parts are as small.
+#[test]
+fn a_composed_cluster_is_emitted_only_when_its_span_of_ranks_meets_the_drawn_ones() {
+    use helio_vg_format::composed::{ComposedHeader, ComposedPart, ROW_RANK_WORD};
+    let Some(g) = gpu() else {
+        eprintln!("skipping vg-cull GPU test: no adapter");
+        return;
+    };
+    const FOLIAGE: u32 = 4;
+    let s = one_instance_scene(false);
+    let eye = [31.0, 0.0, 300.0];
+    // Parts a few pixels wide thinned to one in nine.
+    let tuning = [1.0, 1.0, 1.0e6, 3.0, 0.0, 0.0, 1.0, 0.0];
+    let member = |piece: u32| ComposedPart { radius: 1.0, piece, kind: FOLIAGE, level_widen: 1.0, ..Default::default() };
+    let (rank, row) = (helio_vg_format::composed::part_rank(7, 0), ComposedPart::cluster(&[member(7)]));
+    let run = |offset: u32| -> PhaseOut {
+        let mut c = composed_scene_with(&g, &s, FOLIAGE, 0, tuning);
+        let header = ComposedHeader { tuning, ..Default::default() };
+        let mut table: Vec<u8> = bytemuck::bytes_of(&header).to_vec();
+        table.extend_from_slice(bytemuck::cast_slice(&[row, member(7)]));
+        c.parts = buf(&g, "a cluster's rows", &table);
+        g.queue.write_buffer(&c.objs, u64::from(ROW_RANK_WORD) * 4, bytemuck::bytes_of(&offset));
+        let mut core = composed_core(&g, true);
+        composed_frame(&g, &mut core, &c, eye)
+    };
+    let v = {
+        let c = composed_scene_with(&g, &s, FOLIAGE, 0, tuning);
+        set_camera(&g, &c.res, eye)
+    };
+    let (want, _) = expected(&s, &v, 1.0, VgMode::Auto);
+    assert!(!want.is_empty());
+    // Rank 0 is drawn at any density; rank 2^31 at none under a half.
+    let drawn = run(0u32.wrapping_sub(rank));
+    assert_eq!(drawn.state[stats_index(stats::EMITTED)] as usize, want.len());
+    assert_eq!(statx(&drawn, stats_ext::CLUSTERS_THINNED), 0);
+    let hidden = run((1u32 << 31).wrapping_sub(rank));
+    assert_eq!(hidden.state[stats_index(stats::EMITTED)], 0);
+    assert_eq!(statx(&hidden, stats_ext::CLUSTERS_THINNED) as usize, want.len());
+    let (kept, thinned) = (report_of(&drawn), report_of(&hidden));
+    assert_eq!((kept.clusters_kept as usize, kept.clusters_thinned), (want.len(), 0));
+    assert_eq!((thinned.clusters_kept, thinned.clusters_thinned as usize), (0, want.len()));
+    assert_eq!(thinned.totals(), (0, 0), "a level counts what is emitted");
 }

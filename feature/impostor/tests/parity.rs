@@ -63,7 +63,7 @@ fn clumps(device: &wgpu::Device, queue: &wgpu::Queue) -> Impostor {
 }
 
 #[test]
-fn the_shader_is_valid_and_agrees_on_the_shell() {
+fn the_shader_is_valid_and_agrees_on_the_hidden_depth() {
     let module = naga::front::wgsl::parse_str(&BatchTracer::shader_source()).expect("WGSL");
     naga::valid::Validator::new(
         naga::valid::ValidationFlags::all(),
@@ -71,7 +71,7 @@ fn the_shader_is_valid_and_agrees_on_the_shell() {
     )
     .validate(&module)
     .expect("valid WGSL");
-    // The shell is a pipeline constant (`impostors.depth_shell`) whose default
+    // The hidden depth is a pipeline constant (`impostors.depth_shell`) whose default
     // is the reference's.
     assert!(MARCH_WGSL.contains(&format!("override IMPOSTOR_SHELL: f32 = {SHELL:?};")));
 }

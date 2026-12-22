@@ -10,7 +10,7 @@
 //! hosts' `helio_mesh_host::ray_tracing`) already link this crate.
 
 use helio_settings::{
-    choice, integer, live, number, pick, Applies, Group, Kind, Resolved, Setting, Value,
+    choice, color, integer, live, number, pick, Group, Resolved,
 };
 
 /// The meshes' ray-traced scene's host settings: a host lists it with its
@@ -84,24 +84,20 @@ pub static RAY_TRACING: Group = Group {
             1.0,
             "Times the crowns of the canopy cover grid that hide the sky from what lies under a forest (the ground, trunks, low plants): its sky light is the share of the sky seen through the crowns. Applied where no global illumination lights the frame (GI resolves the canopy itself); 0 turns it off",
         )),
-        Setting {
-            key: "canopy_leaf_reflectance",
-            label: "Canopy Leaf Reflectance",
-            description: "Linear share of the light a leaf of the canopy reflects, per channel: with the transmittance and the crown leaf area it gives how much sunlight and skylight the crowns pass on to what lies under them (their lit undersides). Defaults to a green broadleaf leaf's measured spectrum",
-            page: "Ray Tracing",
-            kind: Kind::Color,
-            default: Value::Color(LEAF_REFLECTANCE),
-            applies: Applies::Rebuild,
-        },
-        Setting {
-            key: "canopy_leaf_transmittance",
-            label: "Canopy Leaf Transmittance",
-            description: "Linear share of the light a leaf of the canopy lets through, per channel (see Canopy Leaf Reflectance). Defaults to a green broadleaf leaf's measured spectrum",
-            page: "Ray Tracing",
-            kind: Kind::Color,
-            default: Value::Color(LEAF_TRANSMITTANCE),
-            applies: Applies::Rebuild,
-        },
+        color(
+            "canopy_leaf_reflectance",
+            "Canopy Leaf Reflectance",
+            "Ray Tracing",
+            LEAF_REFLECTANCE,
+            "Linear share of the light a leaf of the canopy reflects, per channel: with the transmittance and the crown leaf area it gives how much sunlight and skylight the crowns pass on to what lies under them (their lit undersides). Defaults to a green broadleaf leaf's measured spectrum",
+        ),
+        color(
+            "canopy_leaf_transmittance",
+            "Canopy Leaf Transmittance",
+            "Ray Tracing",
+            LEAF_TRANSMITTANCE,
+            "Linear share of the light a leaf of the canopy lets through, per channel (see Canopy Leaf Reflectance). Defaults to a green broadleaf leaf's measured spectrum",
+        ),
         number(
             "canopy_crown_leaf_area",
             "Canopy Crown Leaf Area",
@@ -367,7 +363,7 @@ mod crown_tests {
 #[cfg(test)]
 mod budget_tests {
     use super::*;
-    use helio_settings::Value;
+    use helio_settings::{Kind, Value};
 
     #[test]
     fn the_defaults_are_todays_budgets() {

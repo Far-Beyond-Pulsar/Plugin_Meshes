@@ -84,6 +84,9 @@ pub struct VgDensePass {
     selector: Tier3Selector,
     mode: Box<dyn Fn() -> VgMode + Send + Sync>,
     runtime: Option<VgRuntime>,
+    /// The share of the display's resolution frames have
+    /// (`helio_vg_stream::VgSettings::render_scale`).
+    render_scale: f32,
     tier_cfg: RtTierConfig,
     tier: Option<RtTier>,
     tier_failed: bool,
@@ -173,6 +176,7 @@ impl VgDensePass {
             selector: Tier3Selector::new(AutoPolicy::dense_regions()),
             mode,
             runtime: None,
+            render_scale: 1.0,
             tier_cfg: RtTierConfig::default(),
             tier: None,
             tier_failed: false,
@@ -189,8 +193,10 @@ impl VgDensePass {
     /// Enable the ray-traced backend: the runtime gives the pass the stream
     /// store (proxy sources, page residency), the settings (tau) and the
     /// counters it reports to. Without it the pass is NonRT-only.
-    pub fn with_runtime(mut self, runtime: VgRuntime) -> Self {
+    /// `render_scale` is the graph's: the settings' error is in display pixels.
+    pub fn with_runtime(mut self, runtime: VgRuntime, render_scale: f32) -> Self {
         self.runtime = Some(runtime);
+        self.render_scale = render_scale;
         self
     }
 
@@ -308,7 +314,7 @@ impl RenderPass for VgDensePass {
             queue: ctx.queue,
             runtime: &runtime,
             frame: &frame,
-            tau_px: runtime.settings().tau_px,
+            tau_px: runtime.settings().tau_px * self.render_scale,
             px_per_unit: pixels_per_unit_from_proj(&cam.proj, ctx.height),
         };
         let tier = self.tier.as_mut().expect("created above");
