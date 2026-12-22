@@ -382,11 +382,14 @@ struct InstCtx {
 // Axis lengths of the model matrix may differ by this fraction and still count
 // as a uniform (angle-preserving) scale.
 const UNIFORM_SCALE_TOLERANCE: f32 = 1.0e-3;
+// The cosine of the angle between two axes may differ from zero by this much
+// and still count as perpendicular (not sheared).
+const PERPENDICULAR_TOLERANCE: f32 = 1.0e-3;
 
 /// Cone (backface) culling in asset space is valid only while the instance
-/// transform preserves angles and orientation: finite non-zero uniform scale
-/// and no mirroring. Decided here, from this frame's transform, so an object
-/// that moves changes nothing the instance derivation writes.
+/// transform preserves angles and orientation: finite non-zero uniform scale,
+/// no shear and no mirroring. Decided here, from this frame's transform, so an
+/// object that moves changes nothing the instance derivation writes.
 fn cone_cull_allowed(m: mat4x4<f32>) -> bool {
     let c0 = m[0].xyz;
     let c1 = m[1].xyz;
@@ -402,7 +405,15 @@ fn cone_cull_allowed(m: mat4x4<f32>) -> bool {
     if high - low > UNIFORM_SCALE_TOLERANCE * high {
         return false;
     }
-    return dot(cross(c0, c1), c2) > 0.0;
+    // Unit axes, so the tests below do not depend on the size of the scale.
+    let n0 = c0 / l0;
+    let n1 = c1 / l1;
+    let n2 = c2 / l2;
+    let skew = max(abs(dot(n0, n1)), max(abs(dot(n1, n2)), abs(dot(n2, n0))));
+    if skew > PERPENDICULAR_TOLERANCE {
+        return false;
+    }
+    return dot(cross(n0, n1), n2) > 0.0;
 }
 
 // What names instance `id` from one frame to the next. A run over an instance

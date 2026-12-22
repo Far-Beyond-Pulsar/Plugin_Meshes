@@ -75,6 +75,7 @@ struct State {
     cast_shadows: Option<bool>,
     count_pixels: bool,
     traced_shadows: bool,
+    traced_in_captures: bool,
     traced_rate: u32,
     /// The first sun cascade the traced casters leave.
     traced_first_cascade: u32,
@@ -188,6 +189,15 @@ impl ImpostorRuntime {
 
     pub fn set_traced_shadows(&self, traced: bool) {
         self.state().traced_shadows = traced;
+    }
+
+    /// Whether captures (reflections) trace too.
+    pub fn traced_in_captures(&self) -> bool {
+        self.state().traced_in_captures
+    }
+
+    pub fn set_traced_in_captures(&self, traced: bool) {
+        self.state().traced_in_captures = traced;
     }
 
     /// Pixels of a 2x2 per traced ray: 1 or 4 (a side of 1 or 2).

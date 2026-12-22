@@ -35,7 +35,7 @@ pub static TRANSPARENCY: Group = Group {
             "Concave Glass Absorption",
             QUALITY,
             false,
-            "Glass bodies that light enters and leaves more than once along a view (a coiled figure, a hollow vase's far wall) absorb over each crossing: a second pass over the transparent meshes' back faces (depth only) and a second depth image (4 bytes a pixel). Off: only the first crossing absorbs; the faces behind it are thin. Changing it rebuilds the renderer",
+            "Glass bodies that light enters and leaves more than once along a view (a coiled figure, a hollow vase's far wall) absorb over each crossing: a second pass over the transparent meshes' back faces (depth only) and a second layer of back-face depth and normals (8 bytes a pixel, only while the scene has glass). Off: only the first crossing absorbs; the faces behind it are thin. Changing it rebuilds the renderer",
         ),
         live(toggle(
             "opaque_shadows",

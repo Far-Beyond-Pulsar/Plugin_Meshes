@@ -107,6 +107,16 @@ impl PackedVertex {
         }
     }
 
+    /// The stored normal, as close to unit length as a byte a channel keeps it.
+    pub fn unpacked_normal(&self) -> [f32; 3] {
+        unpack_snorm3(self.normal)
+    }
+
+    /// The stored tangent's direction ([`Self::bitangent_sign`] is its w).
+    pub fn unpacked_tangent(&self) -> [f32; 3] {
+        unpack_snorm3(self.tangent)
+    }
+
     /// Keeps only whether `sign` is negative.
     pub fn set_bitangent_sign(&mut self, sign: f32) {
         let w = if sign < 0.0 { -1.0 } else { 1.0 };
@@ -134,6 +144,12 @@ const fn attribute(
         offset: offset as u64,
         shader_location,
     }
+}
+
+/// The xyz of a [`pack_snorm4x8`] word.
+fn unpack_snorm3(packed: u32) -> [f32; 3] {
+    let [x, y, z, _] = packed.to_le_bytes();
+    [x, y, z].map(|c| (f32::from(c as i8) / 127.0).max(-1.0))
 }
 
 fn pack_snorm4x8(v: [f32; 4]) -> u32 {

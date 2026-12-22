@@ -1615,6 +1615,35 @@ fn decode_static_mesh_component(data: &serde_json::Value) -> Result<StaticMeshCo
     Ok(component)
 }
 
+/// The static mesh a saved component places, for preparing what its own
+/// settings ask for: `None` unless `placed` is a `StaticMeshComponent` that
+/// `wants` something and draws a `.mesh` file of the open project. Other
+/// meshes keep what is derived from them outside what ships, as for
+/// preparation by asset.
+#[cfg(feature = "prepare")]
+pub(crate) fn placed_static_mesh(
+    placed: &asset_preparation::Placed,
+    wants: fn(&StaticMeshComponent) -> bool,
+) -> Result<Option<StaticMeshComponent>, String> {
+    if placed.class_name != "StaticMeshComponent" {
+        return Ok(None);
+    }
+    let component = decode_static_mesh_component(&placed.data)?;
+    let path = component.mesh_asset.as_str().trim();
+    if !wants(&component)
+        || path.is_empty()
+        || component.mesh_asset.generated_content_id().is_some()
+    {
+        return Ok(None);
+    }
+    let root = engine_state::get_project_path().ok_or("no project is open")?;
+    let file = std::path::PathBuf::from(mesh_source(&root, path));
+    // A missing file is the cook's unresolved asset to report.
+    let ships = file.extension().and_then(|e| e.to_str()) == Some("mesh")
+        && engine_fs::virtual_fs::is_file(&file);
+    Ok(ships.then_some(component))
+}
+
 /// `property_written` hook: a reflected write that changed `mesh_asset`
 /// (the properties panel's mesh picker, a script) points the component at
 /// the newly named mesh asset, which the world loads and binds, and takes
