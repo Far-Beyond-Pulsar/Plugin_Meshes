@@ -38,6 +38,9 @@ pub mod owned_geometry_host;
 pub mod impostor_prepare;
 #[cfg(feature = "prepare")]
 mod impostor_progress;
+/// The bake state of a mesh's impostor, for the details panel.
+#[cfg(feature = "prepare")]
+pub mod impostor_status;
 pub mod impostor_store;
 #[cfg(feature = "prepare")]
 pub mod clade_job;
