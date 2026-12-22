@@ -355,7 +355,7 @@ pub fn boxes_source() -> String {
 const COMMON_WGSL: &str = include_str!("../shaders/impostor_debug_common.wgsl");
 
 /// The snippets the view programs opt into.
-pub fn view_snippets() -> [helio_core::shader::ShaderSnippet; 12] {
+pub fn view_snippets() -> [helio_core::shader::ShaderSnippet; 13] {
     [
         helio_mesh_api::IMPOSTOR_MEAN_SNIPPET,
         helio_mesh_api::DRAW_ROWS_SNIPPET,
@@ -366,6 +366,7 @@ pub fn view_snippets() -> [helio_core::shader::ShaderSnippet; 12] {
         helio_mesh_api::SHADOW_PROXY_RULE_SNIPPET,
         helio_mesh_api::TRACED_SHADOWS_SNIPPET,
         helio_light_api::SHADOW_ATLAS_SNIPPET,
+        helio_light_api::SHADOW_LOOKUP_SNIPPET,
         helio_frame_api::gbuffer::OUTPUT_SNIPPET,
         helio_frame_api::gbuffer::MOTION_SNIPPET,
         helio_frame_api::gbuffer::SURFACE_SNIPPET,
@@ -767,7 +768,6 @@ struct BoxParams {
     view_height: f32,
     switch_pixels: f32,
     slots: u32,
-    receivers: [f32; 4],
     traced: u32,
     _pad: [u32; 3],
 }
@@ -1267,10 +1267,6 @@ impl RenderPass for ImpostorDebugPass {
                     self.texels.len() as u32
                 } else {
                     0
-                },
-                receivers: {
-                    let splits = helio_light_api::default_pssm_splits();
-                    std::array::from_fn(|i| helio_light_api::csm_nearest_receiver(i, splits))
                 },
                 traced: u32::from(state.traced),
                 _pad: [0; 3],

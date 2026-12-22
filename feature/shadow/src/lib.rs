@@ -585,10 +585,6 @@ impl RenderPass for MeshShadowDrawer {
                 order.iter().map(|&(face, gate, _)| caster_cull::CullFace {
                     face,
                     gate,
-                    nearest_receiver: helio_light_api::csm_nearest_receiver(
-                        face % 6,
-                        helio_light_api::default_pssm_splits(),
-                    ),
                     slice: (0, 1),
                 }),
             );
@@ -634,10 +630,6 @@ impl RenderPass for MeshShadowDrawer {
                 std::iter::once(caster_cull::CullFace {
                     face,
                     gate: 0,
-                    nearest_receiver: helio_light_api::csm_nearest_receiver(
-                        face % 6,
-                        helio_light_api::default_pssm_splits(),
-                    ),
                     slice: (spread_job.next, spread_job.slices),
                 }),
             );

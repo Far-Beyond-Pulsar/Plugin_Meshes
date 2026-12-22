@@ -3,6 +3,9 @@
 //!use mesh_representation_rows
 //!use mesh_traced_shadows
 //!use frame_history
+//!use light_list
+//!use shadow_atlas
+//!use shadow_lookup
 // The traced sun shadows per pixel: from each surface of the G-buffer a ray
 // towards the sun against the grid, averaged over frames where the pixel keeps
 // its surface, and written as the occluders' sun visibility
@@ -23,8 +26,8 @@ struct ScreenParams {
     history: f32,
     // 1: write the debug image.
     debug: u32,
-    // Receivers nearer than this read cascades that keep every caster.
-    near: f32,
+    // How many of the sun's nearest cascades keep every caster.
+    kept_cascades: u32,
     // The frame statistics' counters (`helio_core::stats`): lookups cut at a
     // bound (`impostors.traced_lookups_cut`), and the most march steps a pixel
     // took (`impostors.traced_pixel_steps_most`).
@@ -43,6 +46,18 @@ struct ScreenParams {
 // x refs in the pixel's cell, y casters marched, z march steps, w the cell.
 @group(1) @binding(7) var debug_out: texture_storage_2d<rgba16float, write>;
 @group(1) @binding(8) var<storage, read_write> stats: array<atomic<u32>>;
+@group(1) @binding(9) var<storage, read> shadow_matrices: array<LightMatrix>;
+@group(1) @binding(10) var<storage, read> lights: array<GpuLight>;
+
+// Receivers nearer than this read cascades that keep every caster: the tracer
+// leaves the instances' casters to the maps there. The split the maps' readers
+// use this frame (`shadow_csm_splits`; it moves with what the view shows),
+// half way through their blend, so the two halves err by half the band each.
+fn traced_near() -> f32 {
+    if params.kept_cascades == 0u { return 0.0; }
+    let splits = shadow_csm_splits(lights[traced_frame.cascades.y - 1u].shadow_index);
+    return splits[min(params.kept_cascades, 4u) - 1u];
+}
 
 // The workgroup's cut lookups and its most steps, added to the frame's
 // statistics once a workgroup rather than once a pixel.
@@ -118,7 +133,7 @@ fn trace_pixel(pixel: vec2<u32>) -> vec2<u32> {
                 // own inside, not the leaf the ray starts on.
                 let side = select(-1.0, 1.0, dot(normal, toward) >= 0.0);
                 let start = point + normal * (side * (0.01 + distance_ * 1.5e-4)) + toward * (0.05 + distance_ * 2e-4);
-                let ray = traced_lookup(start, distance_ * params.pixel, vec3<u32>(pixel, params.frame), distance_ >= params.near);
+                let ray = traced_lookup(start, distance_ * params.pixel, vec3<u32>(pixel, params.frame), distance_ >= traced_near());
                 let visible = 1.0 - f32(countOneBits(ray.mask)) / 16.0;
                 let count = min(kept.y + 1.0, params.history);
                 out = vec2<f32>(mix(kept.x, visible, 1.0 / count), count);

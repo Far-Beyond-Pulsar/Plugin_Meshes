@@ -224,7 +224,8 @@ fn sun(toward: Vec3) -> DirectionalLights {
     let mut row = DirectionalLights::default();
     row.lights[0] = DirectionalLight {
         toward: [toward.x, toward.y, toward.z, 1.0],
-        radiance: [10.0, 10.0, 10.0, 0.0],
+        // The first row of the light list.
+        radiance: [10.0, 10.0, 10.0, f32::from_bits(1)],
         disk: [0.0; 4],
     };
     row.count = [1, 0, 0, 0];
@@ -246,6 +247,7 @@ struct Rig {
     caster_counts: wgpu::Buffer,
     stats: wgpu::Buffer,
     lights: wgpu::Buffer,
+    light_list: wgpu::Buffer,
     core_layout: wgpu::BindGroupLayout,
     io_layout: wgpu::BindGroupLayout,
     pipelines: [wgpu::ComputePipeline; 2],
@@ -319,6 +321,8 @@ impl Rig {
             storage,
         );
         let lights = init(&device, bytemuck::bytes_of(&DirectionalLights::default()), storage);
+        // The sun's row: it casts shadows.
+        let light_list = init(&device, bytemuck::bytes_of(&helio_light_api::GpuLight::default()), storage);
 
         let mut builder = GridBuilder::new(&device);
         let grid = builder.buffers(&device, rows);
@@ -412,6 +416,7 @@ impl Rig {
             caster_counts,
             stats,
             lights,
+            light_list,
             core_layout,
             io_layout,
             pipelines,
@@ -436,6 +441,7 @@ impl Rig {
                 GridInputs {
                     camera: &self.camera,
                     sun: &self.lights,
+                    lights: &self.light_list,
                     casters: &self.casters,
                     caster_counts: &self.caster_counts,
                     instances: &self.instances,
@@ -654,6 +660,29 @@ fn stack(impostors: &[Impostor]) -> Scene {
         scene.instances.push(data);
     }
     scene
+}
+
+/// A sun whose shadows are turned off throws none, traced ones included: no grid is built for it.
+#[test]
+fn a_sun_that_casts_no_shadows_builds_no_grid() {
+    let Some((mut rig, _)) = Rig::new(
+        |device, queue| vec![crown(device, queue, 21, 1.0), crown(device, queue, 77, 2.5)],
+        scene,
+    ) else {
+        return;
+    };
+    let toward = Vec3::new(0.4, 0.8, 0.3).normalize();
+    let traces = |rig: &mut Rig, casts: bool| {
+        let mut row = helio_light_api::GpuLight::default();
+        row.set_ray_traced_shadows(casts);
+        rig.queue.write_buffer(&rig.light_list, 0, bytemuck::bytes_of(&row));
+        rig.build(toward);
+        let frame = read(&rig.device, &rig.queue, &rig.grid.frame);
+        f32::from_bits(frame[3]) > 0.5
+    };
+    assert!(traces(&mut rig, true));
+    assert!(!traces(&mut rig, false));
+    assert!(traces(&mut rig, true));
 }
 
 #[test]
