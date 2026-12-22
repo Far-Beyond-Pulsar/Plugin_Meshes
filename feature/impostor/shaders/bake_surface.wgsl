@@ -50,7 +50,8 @@ struct BakeResult {
     roughness: f32,
     metallic: f32,
     transmission: f32,
-    // The radiance it gives off: rg, then b, as half floats.
+    // The radiance it gives off: rg, then b, as half floats; beside b, the
+    // material's own occlusion (`SurfaceData::ao`).
     emissive: vec2<u32>,
 }
 
@@ -106,6 +107,6 @@ fn impostor_bake_surface(@builtin(workgroup_id) group: vec3<u32>, @builtin(local
     bake_results[i] = BakeResult(
         surface.albedo.rgb, select(0u, 1u, opaque), normal, surface.roughness,
         surface.metallic, transmission,
-        vec2<u32>(pack2x16float(emissive.rg), pack2x16float(vec2<f32>(emissive.b, 0.0))),
+        vec2<u32>(pack2x16float(emissive.rg), pack2x16float(vec2<f32>(emissive.b, clamp(surface.ao, 0.0, 1.0)))),
     );
 }
