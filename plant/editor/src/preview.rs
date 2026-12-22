@@ -20,7 +20,7 @@
 use crate::drawn::{px_per_metre_at_one, side_yaw};
 use crate::look::Compare;
 use crate::model::SIDES;
-use crate::viewport_input::{self, Capture, Keys, Rig};
+use crate::viewport_input::{self, Capture, Change, Keys, Rig};
 use editor_task_queue::{TaskDescription, TaskDuration};
 use engine_backend::scene::{new_scene, RuntimeLevel, SharedScene};
 use engine_backend::services::gpu_renderer::{GpuRenderer, GpuRendererBuilder};
@@ -236,10 +236,15 @@ impl Half {
         }
     }
 
-    fn look(&self, rig: &Rig) {
+    fn look(&self, rig: &Rig, change: Change) {
         if let Some(mailbox) = &self.mailbox {
-            // A step, not a cut: a cut every frame of a drag left the temporal resolve no history (grain).
-            mailbox.move_camera(EditorCameraState { position: rig.eye, yaw: rig.yaw, pitch: rig.pitch });
+            let camera = EditorCameraState { position: rig.eye, yaw: rig.yaw, pitch: rig.pitch };
+            // A cut every frame of a drag leaves the temporal resolve no history (grain).
+            if change.is_cut() {
+                mailbox.queue_camera(camera);
+            } else {
+                mailbox.move_camera(camera);
+            }
         }
     }
 
@@ -466,19 +471,19 @@ impl Viewport {
                 half.read(cx).runtime.set_visible(draws);
             }
         }
-        self.aim(cx);
+        self.aim(Change::Step, cx);
     }
 
-    /// Hands both halves the camera, and the Clade what it shows from there.
-    fn aim(&mut self, cx: &mut Context<Self>) {
+    /// Hands both halves the camera, as this kind of change, and the Clade what it shows from there.
+    fn aim(&mut self, change: Change, cx: &mut Context<Self>) {
         let rig = self.rig;
         let view = CladeView { only: self.shown.only, highlight: self.shown.highlight.filter(|_| self.shown.only.is_none()), coarser: self.coarser() };
         if let Slot::Ready(half) = &self.original {
-            half.read(cx).look(&rig);
+            half.read(cx).look(&rig, change);
         }
         if let Slot::Ready(half) = &self.clade {
             half.update(cx, |half, _| {
-                half.look(&rig);
+                half.look(&rig, change);
                 half.show(view);
             });
         }
@@ -507,7 +512,7 @@ impl Viewport {
         self.moved = false;
         self.rig.pitch = OPENING_PITCH;
         self.frame(self.pane_aspect());
-        self.aim(cx);
+        self.aim(Change::Cut, cx);
     }
 
     fn pane_aspect(&self) -> f32 {
@@ -519,7 +524,14 @@ impl Viewport {
     /// The camera moved by the user's hand.
     fn moved(&mut self, cx: &mut Context<Self>) {
         self.moved = true;
-        self.aim(cx);
+        self.aim(Change::Step, cx);
+    }
+
+    /// An arrow key: straight to the next of the eight sides, a cut.
+    fn turn_cut(&mut self, yaw: f32, cx: &mut Context<Self>) {
+        self.rig.turn(self.pivot(), yaw, 0.0);
+        self.moved = true;
+        self.aim(Change::Cut, cx);
     }
 
     pub fn turn(&mut self, yaw: f32, pitch: f32, cx: &mut Context<Self>) {
@@ -622,8 +634,8 @@ impl Viewport {
         (self.keys.shift, self.keys.ctrl) = (event.keystroke.modifiers.shift, event.keystroke.modifiers.control);
         match key {
             "escape" => self.release(),
-            "left" => self.turn(-viewport_input::EIGHTH, 0.0, cx),
-            "right" => self.turn(viewport_input::EIGHTH, 0.0, cx),
+            "left" => self.turn_cut(-viewport_input::EIGHTH, cx),
+            "right" => self.turn_cut(viewport_input::EIGHTH, cx),
             "f" => self.frame_again(cx),
             _ => {
                 self.keys.set(key, true);
@@ -776,7 +788,7 @@ impl Render for Viewport {
         let aspect = self.pane_aspect();
         if !self.moved && self.bounds.get().size.height > px(1.0) && (aspect / self.framed_for - 1.0).abs() > 0.01 {
             self.frame(aspect);
-            self.aim(cx);
+            self.aim(Change::Step, cx);
         }
         self.window_halves(cx);
         let split = self.split;
