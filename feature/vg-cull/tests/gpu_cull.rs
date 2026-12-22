@@ -909,6 +909,46 @@ fn cone_cull_honours_the_instance_flag() {
     assert!(out.state[(state::STATS + stats::CULLED_CONE) as usize] > 0);
 }
 
+/// Every VG instance asks for cone culling; the cull applies it only while the
+/// instance transform preserves angles and orientation (`cone_cull_allowed`).
+/// A mirrored or non-uniformly scaled instance with back-facing cones therefore
+/// keeps all its clusters.
+#[test]
+fn cone_cull_is_dropped_for_mirrored_and_non_uniformly_scaled_instances() {
+    let Some(g) = gpu() else {
+        return;
+    };
+    // (diagonal element of the model matrix, its value)
+    for (element, value) in [(0usize, -1.0f32), (10, 2.0)] {
+        let mut s = scene(false);
+        let cone = helio_vg_format::pack_cone([0.0, 0.0, -1.0], 0.866); // cos(30 deg)
+        for c in &mut s.dag.clusters {
+            c.cone = cone;
+        }
+        s.instances[0].inst.flags |= helio_vg_format::INST_CONE_CULL;
+        s.instances[0].matrix[element] = value;
+        let r = upload(&g, &s);
+        let v = set_camera(&g, &r, [31.0, 0.0, 400.0]);
+        let mut core = VgCullCore::new(
+            &g.device,
+            VgCullConfig {
+                two_phase_occlusion: false,
+                initial_bin_capacity: 4096,
+                tau_px: 2.0,
+                ..Default::default()
+            },
+        );
+        begin(&g, &mut core, &r);
+        run_phase(&g, &mut core, &r, 0);
+        let (out, _) = collect(&g, &core, &r, 0);
+        // The reference applies no cone test: the whole cut of every instance.
+        let (want, _) = expected(&s, &v, 2.0, VgMode::Auto);
+        assert!(want.iter().any(|i| i.0 == 0));
+        assert_eq!(out.items, want, "matrix[{element}] = {value}");
+        assert_eq!(out.state[(state::STATS + stats::CULLED_CONE) as usize], 0);
+    }
+}
+
 #[test]
 fn instances_through_the_real_gcbvh_match_the_reference() {
     use helio_pass_vg_bvh::{BvhMode, VgBvhPass};
