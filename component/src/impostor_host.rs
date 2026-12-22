@@ -1860,6 +1860,105 @@ mod tests {
         assert!(pollster::block_on(scope.pop()).is_none());
     }
 
+    /// The occupancy the march skips by is built from what the sampler reads, so it holds for a block
+    /// compressed atlas at every resolution the streaming can have resident: no hit is lost or moved.
+    #[test]
+    fn a_compressed_atlas_s_occupancy_loses_no_hit_at_any_streamed_resolution() {
+        use helio_pass_impostor::{coarsest_base, AtlasGpu, BatchRay, BatchTracer, ImpostorAtlas, TileBuilder};
+
+        let instance = wgpu::Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .ok()
+        .filter(|adapter| adapter.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC));
+        let Some(adapter) = adapter else {
+            eprintln!("no adapter with BC: skipped");
+            return;
+        };
+        let features = helio::required_wgpu_features(adapter.features() - wgpu::Features::EXPERIMENTAL_RAY_QUERY)
+            | wgpu::Features::TEXTURE_COMPRESSION_BC;
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: features,
+            required_limits: helio::required_wgpu_limits(adapter.limits()),
+            experimental_features: helio::required_experimental_features(features),
+            ..Default::default()
+        }))
+        .expect("device");
+
+        // A few solid specks a view, each at its own depth: what block compression and an occupancy
+        // bit are least forgiving of.
+        let mut speckled = impostor(256, 4);
+        let desc = speckled.desc;
+        for (level, maps) in speckled.levels.iter_mut().enumerate() {
+            let [w, _] = desc.level_size(level as u32);
+            for (n, texel) in maps[helio_impostor_format::MAP_DEPTH].iter_mut().enumerate() {
+                let (x, y) = (n as u32 % w, n as u32 / w);
+                let solid = (x / 2 + y / 2 * 31) % 37 == 0;
+                *texel = [(x / 4 * 17 + y / 4 * 29) as u8, if solid { 255 } else { 0 }, 0, 255];
+            }
+        }
+        let full = gpu_texels(&speckled, true);
+        assert!(full.maps.iter().all(|m| m.format.is_block_compressed()));
+
+        let tracer = BatchTracer::new(&device);
+        let builder = TileBuilder::new(&device);
+        let coarsest = coarsest_base(&desc);
+        assert!(coarsest >= 1, "the atlas streams");
+        for base in 0..=coarsest {
+            let texels = full.from_level(base);
+            let desc = texels.desc;
+            let gpu = AtlasGpu::new(&device, &queue, Arc::new(texels), "", None);
+            gpu.advance(&queue, 0);
+            let atlas = ImpostorAtlas::bind(&device, tracer.atlas_layout(), gpu);
+            let mut state = 5u32;
+            let mut next = move || {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (state >> 8) as f32 / (1u32 << 24) as f32
+            };
+            let rays: Vec<BatchRay> = (0..100_000u32)
+                .map(|i| {
+                    // From above, where the hemisphere atlas has its views.
+                    let y = next();
+                    let a = std::f32::consts::TAU * next();
+                    let r = (1.0 - y * y).sqrt();
+                    let origin = desc.center + Vec3::new(r * a.cos(), y, r * a.sin()) * (3.0 * desc.radius);
+                    let target = desc.center + (Vec3::new(next(), next(), next()) * 2.0 - Vec3::ONE) * desc.radius;
+                    BatchRay {
+                        origin: origin.to_array(),
+                        level: i % desc.mips,
+                        direction: (target - origin).normalize().to_array(),
+                        pad: 0,
+                        xi: [next(), next(), next(), next()],
+                    }
+                })
+                .collect();
+            let (marched, _) = tracer.trace(&device, &queue, &atlas, &rays);
+
+            let mut encoder = device.create_command_encoder(&Default::default());
+            {
+                let mut cmds = helio_core::CommandRecorder::from_encoder(&mut encoder);
+                let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: None,
+                    timestamp_writes: None,
+                });
+                assert!(builder.record(&device, &mut pass, atlas.gpu()));
+            }
+            queue.submit([encoder.finish()]);
+
+            let (skipped, _) = tracer.trace(&device, &queue, &atlas, &rays);
+            let hits = marched.iter().filter(|h| h.hit != 0).count();
+            let dropped = marched
+                .iter()
+                .zip(&skipped)
+                .filter(|(a, b)| a.hit != 0 && bytemuck::bytes_of(*a) != bytemuck::bytes_of(*b))
+                .count();
+            assert!(hits > 100, "base {base}: {hits} hits");
+            assert_eq!(dropped, 0, "base {base}: the occupancy lost or moved a hit");
+        }
+    }
+
     #[test]
     fn levels_that_are_not_whole_blocks_stay_raw() {
         // One view of 6 x 6 texels: not whole 4 x 4 blocks.
