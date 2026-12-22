@@ -1,5 +1,6 @@
 // The shade's points as the materials' binning reads them
-// (`helio_mats::compute`, `MaterialKernel::points`): the screen's pixels, each
+// (`helio_mats::compute`, `MaterialKernel::points`): the screen's pixels in
+// tile order (`vgs_point_of`, `vg_common.wgsl`: `vis_resolve` writes them so), each
 // with the program `vis_resolve` found for its surface. A pixel without virtual
 // geometry is VGS_INVALID, which is MATERIAL_POINT_NONE.
 

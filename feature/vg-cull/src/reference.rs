@@ -553,3 +553,180 @@ mod instance_tests {
         assert!(!instance_too_small(&v, &around, bound, crate::INSTANCE_MIN_PX));
     }
 }
+
+/// The phase queue's cursors (`queue_reserve`, `queue_claim`, `queue_take` in the shader), one
+/// atomic a step, so a test can interleave workgroups in any order between any two of them.
+pub mod queue_model {
+    /// The queue's shared words, and which slots have been reserved and taken.
+    #[derive(Clone, Debug)]
+    pub struct Queue {
+        /// Slots that stand for instance rows (`queue_seeds`).
+        pub seeds: u32,
+        /// Stored slots (`params.queue_capacity`).
+        pub capacity: u32,
+        pub tail: u32,
+        pub avail: i32,
+        pub head: u32,
+    }
+
+    /// A share in flight.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Reserve {
+        /// Read the tail.
+        Look { n: u32 },
+        /// Move it.
+        Move { n: u32 },
+        /// Raise `avail` by what fitted, `[first, first + got)`.
+        Publish { first: u32, got: u32 },
+        Done { first: u32, got: u32 },
+    }
+
+    /// A claim in flight.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Claim {
+        /// Take the whole share off `avail`.
+        Take { want: u32 },
+        /// Put back what was not there.
+        Return { want: u32, got: u32 },
+        /// Move the head by what was granted.
+        Head { got: u32 },
+        Done { first: u32, got: u32 },
+    }
+
+    impl Queue {
+        /// The queue as `cs_seed_instances` leaves it for `seeds` live rows.
+        pub fn seeded(seeds: u32, capacity: u32) -> Self {
+            Self { seeds, capacity, tail: seeds, avail: seeds as i32, head: 0 }
+        }
+
+        /// `queue_end`.
+        pub fn end(&self) -> u32 {
+            self.seeds + self.capacity
+        }
+
+        /// `queue_backlog`.
+        pub fn backlog(&self) -> u32 {
+            self.avail.max(0) as u32
+        }
+
+        /// The next atomic of a share.
+        pub fn step_reserve(&mut self, op: Reserve) -> Reserve {
+            match op {
+                Reserve::Look { .. } if self.tail >= self.end() => Reserve::Done { first: 0, got: 0 },
+                Reserve::Look { n } => Reserve::Move { n },
+                Reserve::Move { n } => {
+                    let first = self.tail;
+                    self.tail += n;
+                    let got = n.min(self.end() - first.min(self.end()));
+                    Reserve::Publish { first, got }
+                }
+                Reserve::Publish { first, got } => {
+                    self.avail += got as i32;
+                    Reserve::Done { first, got }
+                }
+                done => done,
+            }
+        }
+
+        /// The next atomic of a claim.
+        pub fn step_claim(&mut self, op: Claim) -> Claim {
+            match op {
+                Claim::Take { want } => {
+                    let had = self.avail;
+                    self.avail -= want as i32;
+                    Claim::Return { want, got: had.clamp(0, want as i32) as u32 }
+                }
+                Claim::Return { want, got } => {
+                    self.avail += (want - got) as i32;
+                    Claim::Head { got }
+                }
+                Claim::Head { got: 0 } => Claim::Done { first: 0, got: 0 },
+                Claim::Head { got } => {
+                    let first = self.head;
+                    self.head += got;
+                    Claim::Done { first, got }
+                }
+                done => done,
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[derive(Clone, Copy)]
+        enum Op {
+            Idle,
+            Share(Reserve),
+            Take(Claim),
+        }
+
+        /// Workgroups share and claim with their atomics interleaved at random: every claimed slot
+        /// was reserved before it was claimed, no slot is claimed twice, and once everyone is done
+        /// the jobs left are exactly the ones `avail` counts. From an empty, a seeded and a full
+        /// queue.
+        #[test]
+        fn random_interleavings_hand_out_every_reserved_slot_once() {
+            for (case, (seeds, capacity)) in [(0, 64), (0, 4096), (1000, 64), (1000, 4096), (3, 1)].into_iter().enumerate() {
+                for run in 0..40u32 {
+                    let mut seed = 0x9e37_79b9u32 ^ (run * 7919 + case as u32 * 104_729 + 1);
+                    let mut random = |below: u32| {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 17;
+                        seed ^= seed << 5;
+                        seed % below
+                    };
+                    let mut q = Queue::seeded(seeds, capacity);
+                    let mut reserved = vec![false; q.end() as usize];
+                    reserved[..seeds as usize].fill(true);
+                    let mut claimed = vec![false; reserved.len()];
+                    let mut groups = [Op::Idle; 24];
+                    let mut steps = 0;
+                    while steps < 6000 || groups.iter().any(|g| !matches!(g, Op::Idle)) {
+                        steps += 1;
+                        assert!(steps < 100_000, "an operation never ends");
+                        let g = random(24) as usize;
+                        groups[g] = match groups[g] {
+                            Op::Idle if steps >= 6000 => Op::Idle,
+                            Op::Idle if random(4) == 0 => Op::Share(Reserve::Look { n: 1 + random(480) }),
+                            Op::Idle if q.backlog() == 0 => Op::Idle,
+                            Op::Idle => Op::Take(Claim::Take { want: (q.backlog() / 24).clamp(1, 64) }),
+                            Op::Share(Reserve::Done { .. }) | Op::Take(Claim::Done { .. }) => Op::Idle,
+                            Op::Share(op) => {
+                                let next = q.step_reserve(op);
+                                if let Reserve::Publish { first, got } = next {
+                                    for s in first..first + got {
+                                        assert!(!std::mem::replace(&mut reserved[s as usize], true), "slot {s} reserved twice");
+                                    }
+                                }
+                                Op::Share(next)
+                            }
+                            Op::Take(op) => {
+                                let next = q.step_claim(op);
+                                if let Claim::Done { first, got } = next {
+                                    for s in first..first + got {
+                                        assert!(reserved[s as usize], "slot {s} claimed before it was reserved");
+                                        assert!(!std::mem::replace(&mut claimed[s as usize], true), "slot {s} claimed twice");
+                                    }
+                                }
+                                Op::Take(next)
+                            }
+                        };
+                    }
+                    let left = reserved.iter().zip(&claimed).filter(|(r, c)| **r && !**c).count();
+                    assert_eq!(left as i32, q.avail, "jobs left and not counted, or counted and gone");
+                    assert_eq!(q.head as usize, claimed.iter().filter(|c| **c).count());
+                    // Whoever is left takes them all.
+                    while q.backlog() > 0 {
+                        let mut op = Claim::Take { want: q.backlog().min(64) };
+                        while !matches!(op, Claim::Done { .. }) {
+                            op = q.step_claim(op);
+                        }
+                    }
+                    assert_eq!(q.head, q.tail.min(q.end()), "every reserved slot was handed out");
+                }
+            }
+        }
+    }
+}
