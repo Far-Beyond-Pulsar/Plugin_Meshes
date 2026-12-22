@@ -73,10 +73,8 @@ fn a_link_resolves_when_it_is_indexed_and_a_write_does_not_look_it_up() {
     index.refresh_path(&path).unwrap();
 
     // Attached before the index carries the id: the link does not resolve.
-    let mut component = SkeletalMeshComponent {
-        mesh: Some(asset.id.to_ref()),
-        ..Default::default()
-    };
+    let mut component = SkeletalMeshComponent::default();
+    component.mesh = Some(asset.id.to_ref());
     component.attach_assets();
     assert!(component.mesh_asset_id.is_zero());
     let mut world = World::new();
@@ -154,10 +152,8 @@ fn rest_pose(root: &Path, index: &engine_fs::ProjectFileIndex) {
         )
         .unwrap();
 
-    let mut component = SkeletalMeshComponent {
-        mesh: Some(asset.id.to_ref()),
-        ..Default::default()
-    };
+    let mut component = SkeletalMeshComponent::default();
+    component.mesh = Some(asset.id.to_ref());
     component.attach_assets();
     let mut world = World::new();
     let entity = world.spawn();
