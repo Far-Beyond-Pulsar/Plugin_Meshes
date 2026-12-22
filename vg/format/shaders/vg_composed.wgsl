@@ -224,7 +224,7 @@ fn vg_composed_matrix(r: VgComposedRef, row: u32, m: mat4x4<f32>, vp: mat4x4<f32
 // cluster's first row (its parts share one class, so one row's rules hold for
 // all): the rules
 // enlarge a part only while it is smaller on screen than their target
-// (`mp_part_px`, `min_twig_px`) and to about that, more by the boost an
+// (`mp_part_px`, `mp_twig_px`) and to about that, more by the boost an
 // exponent above 1 adds (`max_boost` or the twig cap to the excess power), a
 // needle across its axis up to `max_boost` squared. The cull grows a cluster's
 // bounds by this many pixels at its distance; thinned parts collapse inside.
@@ -239,7 +239,7 @@ fn vg_composed_growth_px_of(part: VgComposedPart) -> f32 {
     let b = max(t.max_boost, 1.0);
     let leaf_power = select(e.x - 1.0, 2.0 * e.x - 1.0, (part.kind & MP_KIND_NEEDLE) != 0u);
     let leaf = mp_part_px(kind, t) * pow(b, leaf_power);
-    let twig = t.min_twig_px * pow(max(mp_twig_cap(kind, t), 1.0), e.y - 1.0);
+    let twig = mp_twig_px(kind, t) * pow(max(mp_twig_cap(kind, t), 1.0), e.y - 1.0);
     return max(leaf, twig);
 }
 

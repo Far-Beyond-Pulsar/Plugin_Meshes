@@ -65,6 +65,19 @@ use crate::virtual_geometry_instances::{Output, IMPOSTOR_READY_KEY, IMPOSTOR_REA
 /// Bumps whenever the same mesh and surfaces would bake differently.
 const BAKE_REVISION: u32 = 5;
 
+/// What the identity of a mesh that glows is made of besides: an atlas of one
+/// holds its emission. Meshes that do not glow keep the identity they had.
+const EMISSION_KEY: &[u8] = b"emission";
+
+/// Whether `slot` draws a surface of its own (it names no material) that
+/// gives off light. A material says so itself ([`fingerprint`]).
+fn own_surface_glows(slot: &StaticMeshMaterialSlot) -> bool {
+    match slot.surface_override {
+        Some(surface) => surface.glows(),
+        None => slot.effective_material_asset().trim().is_empty() && slot.imported_surface.glows(),
+    }
+}
+
 /// The least opacity a slot may have in an atlas.
 pub(crate) const OPAQUE_ALPHA: f32 = 0.999;
 
@@ -132,7 +145,12 @@ pub(crate) fn identity(mesh: &StaticMeshComponent) -> Option<Identity> {
     ))
     .ok()?;
     let shape = twox_hash::XxHash3_128::oneshot(&shape).max(1);
-    let content = serde_json::to_vec(&(shape.to_le_bytes(), slots, place(mesh))).ok()?;
+    let mut content = serde_json::to_vec(&(shape.to_le_bytes(), slots, place(mesh))).ok()?;
+    // A slot that draws with its own surface, not a material, and glows: its
+    // atlas has an emission layer, which one baked before there was any lacks.
+    if mesh.material_slots.slots.iter().any(own_surface_glows) {
+        content.extend_from_slice(EMISSION_KEY);
+    }
     Some(Identity {
         content: twox_hash::XxHash3_128::oneshot(&content).max(1),
         shape,
@@ -486,6 +504,9 @@ fn read_stored(
     } else {
         task.set_phase("Reading the mesh's textures");
         let materials = materials.load().map_err(Failure::Failed)?;
+        if let Some(reason) = crate::impostor_materials::refusal(&materials) {
+            return Err(Failure::Failed(reason));
+        }
         // Each material's definition and file count, for the log of a stale atlas.
         inputs_seen = materials
             .iter()
@@ -577,7 +598,10 @@ pub(crate) fn fingerprint(inputs: &[MaterialInputs]) -> Result<u128, String> {
             Ok((&material.definition, files))
         })
         .collect::<Result<Vec<_>, String>>()?;
-    let bytes = serde_json::to_vec(&materials).map_err(|error| error.to_string())?;
+    let mut bytes = serde_json::to_vec(&materials).map_err(|error| error.to_string())?;
+    if inputs.iter().any(|material| material.emits) {
+        bytes.extend_from_slice(EMISSION_KEY);
+    }
     Ok(twox_hash::XxHash3_128::oneshot(&bytes))
 }
 
@@ -674,7 +698,11 @@ pub fn gpu_texels(impostor: &Impostor, compress: bool) -> AtlasTexels {
 pub(crate) fn decoded_texels(texels: AtlasTexels) -> AtlasTexels {
     use rayon::prelude::*;
     let desc = texels.desc;
+    // `map` visits in order: which one this is says how many layers it has.
+    let mut index = 0;
     let maps = texels.maps.map(|map| {
+        let layers = desc.map_layers(index) as usize;
+        index += 1;
         if !map.format.is_block_compressed() {
             return map;
         }
@@ -685,7 +713,8 @@ pub(crate) fn decoded_texels(texels: AtlasTexels) -> AtlasTexels {
             .enumerate()
             .map(|(i, bytes)| {
                 let [w, h] = desc.level_size(map.first_level + i as u32);
-                let (w, h) = (w as usize, h as usize);
+                // Layers follow each other, each whole blocks high.
+                let (w, h) = (w as usize, h as usize * layers);
                 let blocks_wide = w.div_ceil(4);
                 let mut out = vec![0u8; w * h * 4];
                 for (index, block) in bytes.chunks_exact(16).enumerate() {
@@ -1679,6 +1708,41 @@ mod tests {
     }
 
     #[test]
+    fn only_a_glowing_mesh_takes_another_identity() {
+        let mut lit = mesh(7, true);
+        lit.material_slots
+            .slots
+            .push(crate::components::StaticMeshMaterialSlot::default());
+        let dark = identity(&lit).unwrap();
+        // The key a mesh that gives off nothing had before there was emission.
+        let slots = [("", lit.material_slots.slots[0].imported_surface)];
+        let plain = serde_json::to_vec(&(dark.shape.to_le_bytes(), slots, place(&lit))).unwrap();
+        assert_eq!(dark.content, twox_hash::XxHash3_128::oneshot(&plain).max(1));
+        lit.material_slots.slots[0].imported_surface.emissive = [1.0; 3];
+        lit.material_slots.slots[0].imported_surface.emissive_intensity = 2.0;
+        let surface = lit.material_slots.slots[0].imported_surface;
+        let slots = [("", surface)];
+        let plain = serde_json::to_vec(&(dark.shape.to_le_bytes(), slots, place(&lit))).unwrap();
+        let glowing = identity(&lit).unwrap();
+        assert_ne!(glowing.content, twox_hash::XxHash3_128::oneshot(&plain).max(1));
+        assert_eq!(glowing.shape, dark.shape, "a shipped game's check is of the geometry");
+
+        // A material's glow is in the fingerprint of what it is made of.
+        let material = MaterialInputs {
+            definition: vec![1],
+            ..Default::default()
+        };
+        let before = serde_json::to_vec(&[(&material.definition, Vec::<[u8; 16]>::new())]).unwrap();
+        let fingerprint_of = |m: &MaterialInputs| fingerprint(std::slice::from_ref(m)).unwrap();
+        assert_eq!(fingerprint_of(&material), twox_hash::XxHash3_128::oneshot(&before));
+        let emits = MaterialInputs {
+            emits: true,
+            ..material.clone()
+        };
+        assert_ne!(fingerprint_of(&emits), fingerprint_of(&material));
+    }
+
+    #[test]
     fn the_built_in_bake_keeps_the_stored_identity_and_other_options_change_it() {
         let identity = identity(&mesh(7, true)).unwrap();
         // Atlases stored before the bake settings existed stay current.
@@ -1756,6 +1820,7 @@ mod tests {
             radius: 1.0,
             bounds_min: -Vec3::ONE,
             bounds_max: Vec3::ONE,
+            emissive: 0.0,
         };
         Impostor {
             desc,
@@ -1860,6 +1925,105 @@ mod tests {
         assert!(pollster::block_on(scope.pop()).is_none());
     }
 
+    /// The occupancy the march skips by is built from what the sampler reads, so it holds for a block
+    /// compressed atlas at every resolution the streaming can have resident: no hit is lost or moved.
+    #[test]
+    fn a_compressed_atlas_s_occupancy_loses_no_hit_at_any_streamed_resolution() {
+        use helio_pass_impostor::{coarsest_base, AtlasGpu, BatchRay, BatchTracer, ImpostorAtlas, TileBuilder};
+
+        let instance = wgpu::Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .ok()
+        .filter(|adapter| adapter.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC));
+        let Some(adapter) = adapter else {
+            eprintln!("no adapter with BC: skipped");
+            return;
+        };
+        let features = helio::required_wgpu_features(adapter.features() - wgpu::Features::EXPERIMENTAL_RAY_QUERY)
+            | wgpu::Features::TEXTURE_COMPRESSION_BC;
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: features,
+            required_limits: helio::required_wgpu_limits(adapter.limits()),
+            experimental_features: helio::required_experimental_features(features),
+            ..Default::default()
+        }))
+        .expect("device");
+
+        // A few solid specks a view, each at its own depth: what block compression and an occupancy
+        // bit are least forgiving of.
+        let mut speckled = impostor(256, 4);
+        let desc = speckled.desc;
+        for (level, maps) in speckled.levels.iter_mut().enumerate() {
+            let [w, _] = desc.level_size(level as u32);
+            for (n, texel) in maps[helio_impostor_format::MAP_DEPTH].iter_mut().enumerate() {
+                let (x, y) = (n as u32 % w, n as u32 / w);
+                let solid = (x / 2 + y / 2 * 31) % 37 == 0;
+                *texel = [(x / 4 * 17 + y / 4 * 29) as u8, if solid { 255 } else { 0 }, 0, 255];
+            }
+        }
+        let full = gpu_texels(&speckled, true);
+        assert!(full.maps.iter().all(|m| m.format.is_block_compressed()));
+
+        let tracer = BatchTracer::new(&device);
+        let builder = TileBuilder::new(&device);
+        let coarsest = coarsest_base(&desc);
+        assert!(coarsest >= 1, "the atlas streams");
+        for base in 0..=coarsest {
+            let texels = full.from_level(base);
+            let desc = texels.desc;
+            let gpu = AtlasGpu::new(&device, &queue, Arc::new(texels), "", None);
+            gpu.advance(&queue, 0);
+            let atlas = ImpostorAtlas::bind(&device, tracer.atlas_layout(), gpu);
+            let mut state = 5u32;
+            let mut next = move || {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (state >> 8) as f32 / (1u32 << 24) as f32
+            };
+            let rays: Vec<BatchRay> = (0..100_000u32)
+                .map(|i| {
+                    // From above, where the hemisphere atlas has its views.
+                    let y = next();
+                    let a = std::f32::consts::TAU * next();
+                    let r = (1.0 - y * y).sqrt();
+                    let origin = desc.center + Vec3::new(r * a.cos(), y, r * a.sin()) * (3.0 * desc.radius);
+                    let target = desc.center + (Vec3::new(next(), next(), next()) * 2.0 - Vec3::ONE) * desc.radius;
+                    BatchRay {
+                        origin: origin.to_array(),
+                        level: i % desc.mips,
+                        direction: (target - origin).normalize().to_array(),
+                        pad: 0,
+                        xi: [next(), next(), next(), next()],
+                    }
+                })
+                .collect();
+            let (marched, _) = tracer.trace(&device, &queue, &atlas, &rays);
+
+            let mut encoder = device.create_command_encoder(&Default::default());
+            {
+                let mut cmds = helio_core::CommandRecorder::from_encoder(&mut encoder);
+                let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: None,
+                    timestamp_writes: None,
+                });
+                assert!(builder.record(&device, &mut pass, atlas.gpu()));
+            }
+            queue.submit([encoder.finish()]);
+
+            let (skipped, _) = tracer.trace(&device, &queue, &atlas, &rays);
+            let hits = marched.iter().filter(|h| h.hit != 0).count();
+            let dropped = marched
+                .iter()
+                .zip(&skipped)
+                .filter(|(a, b)| a.hit != 0 && bytemuck::bytes_of(*a) != bytemuck::bytes_of(*b))
+                .count();
+            assert!(hits > 100, "base {base}: {hits} hits");
+            assert_eq!(dropped, 0, "base {base}: the occupancy lost or moved a hit");
+        }
+    }
+
     #[test]
     fn levels_that_are_not_whole_blocks_stay_raw() {
         // One view of 6 x 6 texels: not whole 4 x 4 blocks.
@@ -1923,6 +2087,7 @@ mod tests {
                     radius: 1.0,
                     bounds_min: -Vec3::ONE,
                     bounds_max: Vec3::ONE,
+                    emissive: 0.0,
                 },
                 levels: vec![std::array::from_fn(|_| vec![[1, 2, 3, 4]; 16])],
             })),

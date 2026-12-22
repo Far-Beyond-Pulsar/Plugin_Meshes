@@ -27,6 +27,7 @@ fn atlas() -> Impostor {
         radius: 1.0,
         bounds_min: -Vec3::ONE,
         bounds_max: Vec3::ONE,
+        emissive: 0.0,
     };
     let levels = (0..desc.mips)
         .map(|level| {

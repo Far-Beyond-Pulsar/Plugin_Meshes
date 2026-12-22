@@ -201,7 +201,10 @@ impl AtlasTexels {
                 if w % b != 0 || h % b != 0 {
                     return Err(format!("map {index} level {level}: {w} x {h} is not whole blocks"));
                 }
-                let want = u64::from(w / b) * u64::from(h / b) * u64::from(map.format.unit_bytes());
+                let want = u64::from(w / b)
+                    * u64::from(h / b)
+                    * u64::from(map.format.unit_bytes())
+                    * u64::from(self.desc.map_layers(index));
                 let have = map.levels[(level - map.first_level) as usize].len() as u64;
                 if want != have {
                     return Err(format!("map {index} level {level}: {have} bytes, {want} expected"));
@@ -229,6 +232,7 @@ mod tests {
             radius: 1.0,
             bounds_min: Vec3::splat(-1.0),
             bounds_max: Vec3::splat(1.0),
+            emissive: 0.0,
         };
         Impostor {
             desc,

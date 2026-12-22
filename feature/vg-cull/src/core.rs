@@ -1253,6 +1253,7 @@ impl VgCullCore {
             self.last_stats = Some(words);
         }
         if bin_cap != b.bin_capacity || queue_cap != b.queue_capacity {
+            helio_core::cpu_scope!("VgCull: grow bins and queues");
             self.buffers = Arc::new(b.with_capacities(device, bin_cap, queue_cap));
             self.bind_cache = [None, None];
         }
@@ -1266,6 +1267,7 @@ impl VgCullCore {
         }
         // A context row for every instance row of the frame (powers of two, never smaller).
         if inputs.instance_count > self.buffers.context_rows {
+            helio_core::cpu_scope!("VgCull: grow instance contexts");
             let rows = inputs.instance_count.checked_next_power_of_two().unwrap_or(inputs.instance_count);
             self.buffers = Arc::new(self.buffers.with_contexts(device, rows));
             self.bind_cache = [None, None];

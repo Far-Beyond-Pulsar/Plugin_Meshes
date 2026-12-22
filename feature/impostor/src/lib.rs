@@ -12,6 +12,7 @@ mod batch;
 mod demand;
 mod feature;
 pub mod compute;
+mod hull;
 mod lazy;
 pub mod pass;
 mod runtime;
@@ -27,6 +28,7 @@ pub use bake::{
 };
 pub use batch::{BatchHit, BatchRay, BatchTracer, MAX_RAYS};
 pub use feature::{with_impostors, ImpostorFeature};
+pub use hull::{hull_bytes, hull_layout, HullBuilder};
 pub use runtime::{
     AtlasSource, BakeReply, BakeSession, ImpostorRuntime, SlotView, MAX_SLOTS,
 };
@@ -58,6 +60,10 @@ pub const MARCH_WGSL: &str = concat!(
 /// pixels (`impostor_ray.wgsl`), after a march.
 const RAY_WGSL: &str = include_str!("../shaders/impostor_ray.wgsl");
 
+/// The near proxy from the atlas's near hulls (`impostor_hull_proxy.wgsl`),
+/// part of the drawer's program.
+const HULL_PROXY_WGSL: &str = include_str!("../shaders/impostor_hull_proxy.wgsl");
+
 /// The proxy box the drawers march from, appended after [`MARCH_WGSL`].
 const PROXY_WGSL: &str = include_str!("../shaders/impostor_proxy.wgsl");
 
@@ -76,7 +82,9 @@ pub struct GpuImpostorDesc {
     pub mips: u32,
     /// The atlas level the material map's first level is.
     pub surface_level: u32,
-    pub _pad: [u32; 3],
+    /// [`ImpostorDesc::emissive`]: 0, no emission layer.
+    pub emissive: f32,
+    pub _pad: [u32; 2],
 }
 
 impl GpuImpostorDesc {
@@ -105,7 +113,8 @@ impl From<&ImpostorDesc> for GpuImpostorDesc {
             square: d.square,
             mips: d.mips,
             surface_level: 0,
-            _pad: [0; 3],
+            emissive: d.emissive,
+            _pad: [0; 2],
         }
     }
 }
@@ -183,8 +192,9 @@ impl AtlasLayout {
         }
     }
 
-    /// Units (texels or blocks) across and up `map`'s `level`, and the bytes
-    /// of a row of them; `None` below the map's first level.
+    /// Units (texels or blocks) across and up `map`'s `level`, its layers one
+    /// above the other ([`ImpostorDesc::map_layers`]), and the bytes of a row
+    /// of them; `None` below the map's first level.
     pub fn units(&self, level: u32, map: usize) -> Option<(u32, u32, u64)> {
         let (format, first) = self.maps[map];
         if level < first || level >= self.levels {
@@ -192,12 +202,17 @@ impl AtlasLayout {
         }
         let [w, h] = self.desc.level_size(level);
         let b = format.block();
-        Some((w / b, h / b, u64::from(w / b) * u64::from(format.unit_bytes())))
+        Some((
+            w / b,
+            h / b * self.desc.map_layers(map),
+            u64::from(w / b) * u64::from(format.unit_bytes()),
+        ))
     }
 }
 
 /// A slice of an atlas's levels: `rows` rows of units (texels, or 4 x 4
-/// blocks) of `map`'s `level`, from unit row `y`.
+/// blocks) of `map`'s `level`, from unit row `y` of its layers one above the
+/// other; all of one layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Slice {
     pub level: u32,
@@ -236,7 +251,10 @@ impl Cursor {
                 }
             }
         };
-        let rows = (room / row.max(1)).clamp(1, u64::from(height - self.y)) as u32;
+        // One write takes rows of one layer.
+        let layer = height / layout.desc.map_layers(self.map);
+        let left = layer - self.y % layer;
+        let rows = (room / row.max(1)).clamp(1, u64::from(left)) as u32;
         let slice = Slice {
             level: self.level,
             map: self.map,
@@ -283,6 +301,9 @@ pub struct AtlasGpu {
     tiles: wgpu::Buffer,
     /// A renderer recorded the occupancy's build.
     tiles_claimed: std::sync::atomic::AtomicBool,
+    /// The near hulls ([`HullBuilder`]), made by the first renderer that asks
+    /// for them (`impostors.near_hull`); zero until built.
+    hull: std::sync::OnceLock<wgpu::Buffer>,
     sampler: wgpu::Sampler,
     desc: ImpostorDesc,
     layout: AtlasLayout,
@@ -434,7 +455,7 @@ impl AtlasGpu {
                 size: wgpu::Extent3d {
                     width,
                     height,
-                    depth_or_array_layers: 1,
+                    depth_or_array_layers: desc.map_layers(map),
                 },
                 mip_level_count: layout.levels.saturating_sub(first).max(1),
                 sample_count: 1,
@@ -499,6 +520,7 @@ impl AtlasGpu {
             bounds,
             tiles,
             tiles_claimed: Default::default(),
+            hull: Default::default(),
             sampler,
             desc,
             layout,
@@ -561,7 +583,8 @@ impl AtlasGpu {
                 break;
             };
             let block = map.format.block();
-            let [width, _] = self.desc.level_size(slice.level);
+            let [width, height] = self.desc.level_size(slice.level);
+            let layer_rows = height / block;
             let level = &map.levels[(slice.level - map.first_level) as usize];
             let first = slice.y as usize * row as usize;
             let rows = &level[first..first + slice.rows as usize * row as usize];
@@ -572,8 +595,8 @@ impl AtlasGpu {
                     mip_level: slice.level - map.first_level,
                     origin: wgpu::Origin3d {
                         x: 0,
-                        y: slice.y * block,
-                        z: 0,
+                        y: slice.y % layer_rows * block,
+                        z: slice.y / layer_rows,
                     },
                     aspect: wgpu::TextureAspect::All,
                 },
@@ -633,6 +656,27 @@ impl AtlasGpu {
         &self.bounds
     }
 
+    /// The near hulls, once a renderer has made them.
+    pub fn hull(&self) -> Option<&wgpu::Buffer> {
+        self.hull.get()
+    }
+
+    /// Makes the near hulls' buffer of `bytes` for the caller to build into;
+    /// none where another renderer did.
+    pub(crate) fn claim_hull(&self, device: &wgpu::Device, bytes: u64) -> Option<&wgpu::Buffer> {
+        if self.hull.get().is_some() {
+            return None;
+        }
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Impostor Near Hull"),
+            size: bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        self.hull.set(buffer).ok()?;
+        self.hull.get()
+    }
+
     /// Whether the occupancy's build has been recorded.
     pub(crate) fn tiles_recorded(&self) -> bool {
         self.tiles_claimed.load(std::sync::atomic::Ordering::Relaxed)
@@ -644,10 +688,25 @@ impl AtlasGpu {
     }
 }
 
+/// The view of map `map`'s texture a march binds: the colour map's is an
+/// array, of one layer unless the mesh glows.
+pub(crate) fn map_view(texture: &wgpu::Texture, map: usize) -> wgpu::TextureView {
+    texture.create_view(&wgpu::TextureViewDescriptor {
+        dimension: Some(if map == helio_impostor_format::MAP_COLOUR {
+            wgpu::TextureViewDimension::D2Array
+        } else {
+            wgpu::TextureViewDimension::D2
+        }),
+        ..Default::default()
+    })
+}
+
 /// One renderer's binding of an atlas.
 pub struct ImpostorAtlas {
     gpu: Arc<AtlasGpu>,
     bind_group: wgpu::BindGroup,
+    /// Group 2 of the drawer's hull pipeline, once the atlas has hulls.
+    hull_group: std::sync::OnceLock<wgpu::BindGroup>,
 }
 
 impl ImpostorAtlas {
@@ -659,11 +718,14 @@ impl ImpostorAtlas {
             ty,
             count: None,
         };
-        let texture = wgpu::BindingType::Texture {
+        let dimensioned = |view_dimension| wgpu::BindingType::Texture {
             sample_type: wgpu::TextureSampleType::Float { filterable: true },
-            view_dimension: wgpu::TextureViewDimension::D2,
+            view_dimension,
             multisampled: false,
         };
+        let texture = dimensioned(wgpu::TextureViewDimension::D2);
+        // The colour map is layered: a glowing mesh's emission is its second.
+        let layered = dimensioned(wgpu::TextureViewDimension::D2Array);
         device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Impostor Atlas"),
             entries: &[
@@ -675,7 +737,7 @@ impl ImpostorAtlas {
                         min_binding_size: None,
                     },
                 ),
-                entry(1, texture),
+                entry(1, layered),
                 entry(2, texture),
                 entry(3, texture),
                 entry(4, texture),
@@ -720,10 +782,8 @@ impl ImpostorAtlas {
 
     /// `gpu` bound for a renderer whose passes use `layout`.
     pub fn bind(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, gpu: Arc<AtlasGpu>) -> Self {
-        let views = gpu
-            .textures
-            .each_ref()
-            .map(|t| t.create_view(&Default::default()));
+        let views: [wgpu::TextureView; MAPS] =
+            std::array::from_fn(|map| map_view(&gpu.textures[map], map));
         let mut entries = vec![wgpu::BindGroupEntry {
             binding: 0,
             resource: gpu.uniform.as_entire_binding(),
@@ -754,7 +814,23 @@ impl ImpostorAtlas {
             layout,
             entries: &entries,
         });
-        Self { gpu, bind_group }
+        Self { gpu, bind_group, hull_group: Default::default() }
+    }
+
+    /// The atlas's near hulls bound to `layout` ([`hull_layout`]), once they
+    /// are made.
+    pub fn hull_group(&self, device: &wgpu::Device, layout: &wgpu::BindGroupLayout) -> Option<&wgpu::BindGroup> {
+        let hull = self.gpu.hull()?;
+        Some(self.hull_group.get_or_init(|| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("Impostor Near Hull"),
+                layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: hull.as_entire_binding(),
+                }],
+            })
+        }))
     }
 
     pub fn gpu(&self) -> &Arc<AtlasGpu> {
@@ -791,6 +867,31 @@ mod tests {
             radius: 1.0,
             bounds_min: -glam::Vec3::ONE,
             bounds_max: glam::Vec3::ONE,
+            emissive: 0.0,
+        }
+    }
+
+    /// A glowing mesh's colour map goes up layer by layer, no slice across
+    /// the two.
+    #[test]
+    fn an_emission_layer_goes_up_after_the_colour_in_slices_of_one_layer() {
+        let desc = ImpostorDesc { emissive: 2.0, ..desc() };
+        let layout = AtlasLayout::raw(desc, desc.mips);
+        let [_, height] = desc.level_size(0);
+        assert_eq!(layout.units(0, 0).unwrap().1, 2 * height);
+        assert_eq!(layout.units(0, 1).unwrap().1, height);
+        for room in [1, 1000, 1 << 20] {
+            let mut cursor = Cursor::default();
+            let mut next = 0;
+            while let Some(slice) = cursor.next(&layout, room) {
+                if (slice.level, slice.map) != (0, 0) {
+                    break;
+                }
+                assert_eq!(slice.y, next);
+                assert_eq!(slice.y / height, (slice.y + slice.rows - 1) / height, "one layer");
+                next += slice.rows;
+            }
+            assert_eq!(next, 2 * height);
         }
     }
 

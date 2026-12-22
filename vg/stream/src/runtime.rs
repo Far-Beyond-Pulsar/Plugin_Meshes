@@ -346,8 +346,10 @@ impl VgRuntime {
         self.0.assets_version.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Create the store on first use and register pending assets. Cheap when
-    /// idle. Call from the renderer side (derivation or pass `prepare`).
+    /// Create the store on first use and register pending assets, at most
+    /// [`VgAssetStore::registration_room`] a streaming step (the rest wait for
+    /// the next [`VgAssetStore::update`]). Cheap when idle. Call from the
+    /// renderer side (derivation or pass `prepare`).
     pub fn service(&self, device: &wgpu::Device, queue: &wgpu::Queue) {
         let budget = self.settings().page_budget_mb;
         let mut state = lock(&self.0.state);
@@ -364,6 +366,10 @@ impl VgRuntime {
             .iter_mut()
             .filter(|e| e.handle.is_none() && !e.failed)
         {
+            // Bounded a frame: a plant's hundreds of prototypes register over several.
+            if store.registration_room() == 0 {
+                break;
+            }
             let Some(source) = entry.source.clone() else {
                 continue;
             };

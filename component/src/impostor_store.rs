@@ -395,6 +395,7 @@ mod tests {
             radius: 1.0,
             bounds_min: glam::Vec3::NEG_ONE,
             bounds_max: glam::Vec3::ONE,
+            emissive: 0.0,
         };
         let levels = vec![std::array::from_fn(|_| {
             vec![[0; 4]; desc.level_texels(0)]

@@ -203,9 +203,11 @@ pub struct BakeAnswer {
     /// The batch's texels.
     pub texels: Vec<Texel>,
     pub demand: Vec<BakeDemand>,
-    /// A tiled texture was read: which of its tiles were resident is not
-    /// told, so neither is what the texels read of it.
-    pub tiled: bool,
+    /// The page-table words of the tiles the batch's reads of tiled textures
+    /// wanted (`pulsar_scenedb::gpu::tile_pool::requested_words`), in
+    /// increasing order. A read of a tile that was not resident took a
+    /// coarser one: the texels are right only if all of these were.
+    pub tiles: Vec<u32>,
     /// Rays still going through cut-outs when the batch's layers ran out: the
     /// texels are right only with more.
     pub unfinished: u32,

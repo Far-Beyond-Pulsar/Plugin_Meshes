@@ -57,10 +57,22 @@ const INSTANCE_FLAG_IMPOSTOR_ALONE: u32 = 1048576u;
 // `helio_mesh_api::INSTANCE_COORDINATE_SPACE_SHIFT`.
 const INSTANCE_COORDINATE_SPACE_SHIFT: u32 = 8u;
 
-// The previous transform of a row (`INSTANCE_FLAG_GROUND_CONFORM`: its transform; the field holds the ground).
+// The previous transform of a row. A `INSTANCE_FLAG_GROUND_CONFORM` row's field holds the ground, so its
+// previous transform is its transform, sheared by how much a lean about the root changed since last frame
+// (`prev_model[2].yz`, metres a metre of height; zero for a still row, which gives the transform bit for bit).
 fn instance_prev_model(inst: GpuInstanceData) -> mat4x4<f32> {
     if (inst.flags & INSTANCE_FLAG_GROUND_CONFORM) != 0u {
-        return inst.transform;
+        let change = inst.prev_model[2].yz;
+        let m = inst.transform;
+        if all(change == vec2<f32>(0.0)) {
+            return m;
+        }
+        return mat4x4<f32>(
+            m[0] + vec4<f32>(change.x * m[0].y, 0.0, change.y * m[0].y, 0.0),
+            m[1] + vec4<f32>(change.x * m[1].y, 0.0, change.y * m[1].y, 0.0),
+            m[2] + vec4<f32>(change.x * m[2].y, 0.0, change.y * m[2].y, 0.0),
+            m[3],
+        );
     }
     return inst.prev_model;
 }

@@ -190,7 +190,9 @@ impl Document {
         });
 
         // The cooked and composed files: from the store of the source, or the file opened.
-        let wanted = source.as_ref().map(|s| Wanted { cook_revision: COOK_REVISION, options_hash: OPTIONS_HASH, source_hash: s.hash });
+        // The edit layer is part of what is current; with one that does not read, nothing is.
+        let layer_hash = source.as_ref().and_then(|s| meshes_component::clade_prepare::layer_of(&s.info.path).map(|l| l.cook_hash()).map_err(|e| problems.push(e)).ok());
+        let wanted = source.as_ref().map(|s| Wanted { cook_revision: COOK_REVISION, options_hash: OPTIONS_HASH ^ layer_hash.unwrap_or(0), source_hash: s.hash });
         let store = source_path.as_deref().map(|p| Store::of(p, project));
         let cooked_bytes: Option<(PathBuf, Vec<u8>)> = match &store {
             Some(store) => first_present(&store_places(store)),
@@ -199,7 +201,7 @@ impl Document {
         let cooked = cooked_bytes.and_then(|(p, bytes)| match Clade::decode(&bytes) {
             Ok(plant) => {
                 let freshness = match wanted {
-                    Some(w) if is_current(&bytes, w) => Freshness::Current,
+                    Some(w) if layer_hash.is_some() && is_current(&bytes, w) => Freshness::Current,
                     Some(_) => Freshness::Stale,
                     None => Freshness::Unknown,
                 };
