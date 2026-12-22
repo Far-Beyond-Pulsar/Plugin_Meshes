@@ -883,6 +883,8 @@ pub struct ImpostorHost {
     /// The instances with `impostor` on, for the Problems panel.
     notes: HashMap<Entity, Note>,
     findings: findings::Source,
+    /// The count behind the finding about many small virtual-geometry meshes.
+    small_vg: crate::small_vg_findings::SmallVgMeshes,
     /// The project's bake and memory settings ([`Self::set_bake_settings`]).
     bake: ImpostorBakeSettings,
     /// The renderer's device samples BC: atlases are block compressed.
@@ -1111,6 +1113,7 @@ impl ImpostorHost {
         release_idle_atlases(helio_pass_impostor::RETAIN_IDLE, now);
         crate::impostor_owned::release_idle_meshes(helio_pass_impostor::RETAIN_IDLE, now);
         let mut report = self.follow(world);
+        self.small_vg.update(small_vg_settings);
         report |= self.owned.follow(world);
         report |= self.owned.poll();
         if self.materials_changed(world) {
@@ -1414,9 +1417,11 @@ impl ImpostorHost {
             self.instances.clear();
             self.by_key.clear();
             self.notes.clear();
+            self.small_vg.clear();
             for (entity, mesh) in world.query::<&StaticMeshComponent>() {
                 self.track(entity, impostor_key(mesh));
                 self.note(entity, Note::of(mesh));
+                self.small_vg.track(world, entity, Some(mesh));
             }
             return true;
         }
@@ -1431,6 +1436,7 @@ impl ImpostorHost {
             };
             changed |= self.track(change.entity, mesh.and_then(impostor_key));
             changed |= self.note(change.entity, mesh.and_then(Note::of));
+            self.small_vg.track(world, change.entity, mesh);
         }
         self.changes = changes;
         changed
@@ -1467,6 +1473,19 @@ impl ImpostorHost {
         }
         true
     }
+}
+
+/// (ordinary meshes are virtual geometry, Mesh Impostors are on), as the project's settings have
+/// them, for [`crate::small_vg_findings`].
+fn small_vg_settings() -> (bool, bool) {
+    use engine_backend::subsystems::render::helio_renderer::project_settings;
+    let vg = crate::vg_settings::VirtualGeometrySettings::from_settings(&project_settings::resolved(
+        &crate::vg_settings::VIRTUAL_GEOMETRY,
+    ));
+    let impostors = helio_pass_impostor::ImpostorSettings::from_settings(&project_settings::resolved(
+        &helio_pass_impostor::IMPOSTORS,
+    ));
+    (vg.mode.is_on(), impostors.enabled)
 }
 
 /// What an atlas with nothing stored does next.
