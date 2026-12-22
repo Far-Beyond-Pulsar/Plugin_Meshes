@@ -99,7 +99,8 @@ play or scrub it with the animation component beside a `SkeletalMeshComponent`.
   passes (`helio_pass_mesh_rays::surfaces`) are a kernel of the materials'
   compute evaluation (`helio_mats::compute`): the table-driven program, or
   the hits binned by program and each compiled program run over its own hits;
-  a program not compiled yet or past `MAX_MATERIAL_BINS` shades by the
+  a program not compiled yet, or one of more than `MAX_MATERIAL_BINS` in one
+  frame, shades by the
   table. Helio's `rendering.md`, "Materials at mesh hits", has the design
   and the costs.
 
