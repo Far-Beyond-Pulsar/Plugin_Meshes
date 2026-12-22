@@ -38,6 +38,8 @@ pub use helio_mesh_api::SkinVertex;
 
 mod links;
 pub use links::relink_skeletal_meshes;
+mod pose_holder;
+pub use pose_holder::{drive_held_bones, held_pose, release_held_bones, set_animated_meshes};
 mod rest_pose;
 pub use rest_pose::skeleton_file_changed;
 
@@ -99,6 +101,10 @@ pub struct SkeletalMeshComponent {
     pose_bones: Arc<[String]>,
     #[serde(skip)]
     pose: Vec<[[f32; 4]; 4]>,
+    /// What the mesh showed before a physics rig drove its bones; `None` while
+    /// no rig does ([`pose_holder`]).
+    #[serde(skip)]
+    under_rig: Option<pose_holder::ShownPose>,
     #[serde(skip)]
     pub bounds_local: [f32; 4],
     #[serde(skip)]

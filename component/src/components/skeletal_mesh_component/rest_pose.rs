@@ -26,6 +26,9 @@ pub(super) struct RestPose {
     /// Bounding sphere of the most detailed LOD posed at rest; `None` with no
     /// bones, where the stored vertices' own sphere holds.
     pub(super) bounds: Option<[f32; 4]>,
+    /// The skeleton's hierarchy, in the bone order a physics rig indexes;
+    /// `None` with no bones.
+    pub(super) skeleton: Option<RuntimeSkeleton>,
 }
 
 impl RestPose {
@@ -51,7 +54,11 @@ impl RestPose {
                     .map(|v| [v.position.x, v.position.y, v.position.z]),
             )
         });
-        Ok(Self { bones, bounds })
+        Ok(Self {
+            bones,
+            bounds,
+            skeleton: Some(runtime),
+        })
     }
 
     /// The rest pose of `mesh`'s skeleton, found through the file index. Reads
