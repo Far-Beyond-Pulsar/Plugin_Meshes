@@ -32,6 +32,12 @@ pub const CHAIN_CLIP: &str = include_str!("../shaders/vg_chain_clip.wgsl");
 /// (no bindings, compiled away).
 pub const CHAIN_CLIP_NONE: &str = "fn vg_chain_clipped(instance: u32, world: vec3<f32>, pixel: vec2<i32>) -> bool {\n    return false;\n}\n";
 
+/// `embedded`, or its file's text on disk while shaders start from disk
+/// (`helio_core::shader::hot::source_text`).
+fn file(name: &str, embedded: &'static str) -> std::borrow::Cow<'static, str> {
+    helio_core::shader::hot::source_text(env!("CARGO_MANIFEST_DIR"), &format!("shaders/{name}"), embedded)
+}
+
 fn chain_clip(enabled: bool) -> &'static str {
     if enabled {
         CHAIN_CLIP
@@ -115,7 +121,7 @@ pub fn hw_masked_source(binding: helio_mats::MaterialBindingConfig, clip: bool) 
             &alpha,
             helio_mats::vg_alpha::WGSL,
             helio_mats::vg_alpha::UV_WGSL,
-            HW_RASTER_MASKED
+            &file("vg_hw_raster_masked.wgsl", HW_RASTER_MASKED)
         ])
     )
 }
@@ -140,7 +146,7 @@ pub fn sw_masked_source(binding: helio_mats::MaterialBindingConfig, clip: bool) 
             &alpha,
             helio_mats::vg_alpha::WGSL,
             helio_mats::vg_alpha::UV_WGSL,
-            SW_RASTER_MASKED
+            &file("vg_sw_raster_masked.wgsl", SW_RASTER_MASKED)
         ])
     )
 }

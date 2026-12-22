@@ -30,7 +30,7 @@ fn cull_shader_validates() {
                 "cs_finalize",
             ]
         } else {
-            &["cs_seed_args"]
+            &["cs_seed_live"]
         };
         for &entry in entries {
             assert!(
@@ -55,7 +55,7 @@ fn shader_struct_sizes_match_the_uploads() {
         layouter[h].size
     };
     assert_eq!(size("CullParams"), 96);
-    // The seed block: the indirect arguments, then the live rows.
+    // The seed block: the live rows and padding.
     assert_eq!(size("VgSeed"), 16);
     assert_eq!(size("VgInstanceContext"), std::mem::size_of::<helio_vg_format::GpuVgInstanceContext>() as u32);
     assert_eq!(size("VgBvhNode"), 32);
@@ -81,13 +81,11 @@ fn the_cull_declares_the_storage_buffers_it_asks_a_device_for() {
     }
 }
 
-/// The seed-args module writes the seed block in the layout the cull reads it (`VgSeed`: three
-/// dispatch words, then the live rows) and reads the count word the format names.
+/// The module that counts the live rows reads the count word the format names.
 #[test]
-fn the_seed_args_module_names_the_format_s_count_word() {
-    let src = helio_pass_vg_cull::seed_args_source();
+fn the_seed_live_module_names_the_format_s_count_word() {
+    let src = helio_pass_vg_cull::seed_live_source();
     assert!(src.contains(&format!("const VGC_SEED_COUNT_WORD: u32 = {}u;", helio_vg_format::INSTANCE_COUNT_WORD)));
-    assert!(src.contains(&format!("const VGC_SEED_ROW_GROUPS: u32 = {}u;", helio_pass_vg_cull::SEED_ROW_GROUPS)));
     let m = naga::front::wgsl::parse_str(&src).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));
     assert_eq!(m.entry_points.len(), 1);
 }

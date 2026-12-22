@@ -1,6 +1,7 @@
 //! CPU references of the shader math, for tests and for tools that want to
-//! reproduce the resolve (e.g. a debug picker). Mirrors `vgs_bary` and
-//! `vgs_pixel_ndc` in `shaders/vg_common.wgsl` exactly.
+//! reproduce the shade (e.g. a debug picker). Mirrors `vgs_bary`,
+//! `vgs_pixel_ndc`, `vgs_point_of` and `vgs_point_pixel` in
+//! `shaders/vg_common.wgsl` exactly.
 
 use glam::{Mat4, Vec2, Vec3, Vec4};
 
@@ -60,6 +61,37 @@ pub fn bary_from_ray(v: [Vec3; 3], origin: Vec3, dir: Vec3) -> Option<[f32; 3]> 
     let b2 = n.dot((v[1] - v[0]).cross(p - v[0])) / area;
     Some([1.0 - b1 - b2, b1, b2])
 }
+
+/// Pixels a side of a tile of the shade's points (WGSL `VGS_POINT_TILE`).
+pub const POINT_TILE: u32 = 8;
+
+/// The shade's point of pixel `px` of a target of `size` pixels: tiles of
+/// [`POINT_TILE`] row by row, each tile's pixels row by row, the last column and
+/// row of tiles cut to the target.
+pub fn point_of(px: [u32; 2], size: [u32; 2]) -> u32 {
+    let tile = px.map(|v| v / POINT_TILE);
+    let rows = POINT_TILE.min(size[1] - tile[1] * POINT_TILE);
+    let cols = POINT_TILE.min(size[0] - tile[0] * POINT_TILE);
+    tile[1] * POINT_TILE * size[0]
+        + tile[0] * POINT_TILE * rows
+        + (px[1] % POINT_TILE) * cols
+        + px[0] % POINT_TILE
+}
+
+/// The pixel of `point` (less than the target's pixels): [`point_of`]'s inverse.
+pub fn point_pixel(point: u32, size: [u32; 2]) -> [u32; 2] {
+    let band = point / (POINT_TILE * size[0]);
+    let rows = POINT_TILE.min(size[1] - band * POINT_TILE);
+    let in_band = point - band * POINT_TILE * size[0];
+    let column = in_band / (POINT_TILE * rows);
+    let cols = POINT_TILE.min(size[0] - column * POINT_TILE);
+    let in_tile = in_band - column * POINT_TILE * rows;
+    [column * POINT_TILE + in_tile % cols, band * POINT_TILE + in_tile / cols]
+}
+
+/// The payload word `G` of a pixel the raster drew: the shade solves its
+/// barycentrics (WGSL `VGS_BARY_NONE`).
+pub const BARY_NONE: u32 = u32::MAX;
 
 /// The unified payload word `G` for barycentrics `b` (vertex 0 implied).
 pub fn payload_bary(b: [f32; 3]) -> u32 {

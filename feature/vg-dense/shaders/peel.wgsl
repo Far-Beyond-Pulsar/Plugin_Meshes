@@ -313,7 +313,7 @@ fn peel(
                             if z > best_z || (z == best_z && id > best_id) {
 //@M                                 let q = tuv[i * 3u] * w0 + tuv[i * 3u + 1u] * w1 + tuv[i * 3u + 2u] * w2;
 //@M                                 let uv = q.xy / max(q.z, 1.0e-30);
-//@M                                 if vga_rejects(am, vga_alpha_level(am, uv, tuv[i * 3u].w)) { continue; }
+//@M                                 if vga_is_masked(am) && vga_rejects(am, vga_alpha_level(am, uv, tuv[i * 3u].w)) { continue; }
                                 best_z = z;
                                 best_id = id;
                             }

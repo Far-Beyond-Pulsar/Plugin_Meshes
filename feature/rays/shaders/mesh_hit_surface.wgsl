@@ -159,6 +159,7 @@ fn mesh_hit_surface(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invo
     let material_tex = material_texture_data(material, instance.material);
     // What the material looks from: the ray's origin (the eye of a camera
     // ray, the surface a bounce left).
+    texture_demand_take_turn(i, hit_frame.y);
     var surface = radiant_eval_surface(material, material_tex, MaterialInput(
         vec4<f32>(0.0), position, normals.shading, ray_transform_vector(x, tangent.xyz),
         sign, uv, uv, ray.origin, hit_frame.y,

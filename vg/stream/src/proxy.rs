@@ -14,8 +14,8 @@
 //!   cracks or double coverage between clusters of different depth.
 //!   Positions are expanded with the same lattice decode the GPU uses
 //!   (`origin + q * step`, [`helio_vg_format::testing::dequantize`]), so a hit
-//!   triangle's barycentrics apply to exactly the vertices `vis_resolve` later
-//!   decodes from the page pool.
+//!   triangle's barycentrics apply to exactly the vertices the material shade
+//!   later decodes from the page pool.
 //! * [`ProxyCache`] runs builds on background threads (never the render
 //!   thread), keeps finished builds under a byte budget, and evicts the least
 //!   recently used entries that are not in active use.

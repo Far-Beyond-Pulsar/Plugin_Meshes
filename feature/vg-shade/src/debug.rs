@@ -88,7 +88,7 @@ pub fn debug_source() -> String {
         ),
         crate::common_wgsl(),
         crate::shared_decode(),
-        DEBUG_WGSL,
+        crate::shader_texts().debug,
     )
 }
 

@@ -213,7 +213,9 @@ pub struct VgCullConfig {
     pub two_phase_occlusion: bool,
     /// Persistent workgroups of a phase's traversal dispatch. Any value is
     /// correct (workgroups that do not fit on the GPU at once start late and
-    /// find the work done); more than fit only adds idle polling.
+    /// find the work done); more than fit only adds idle polling. A wave is
+    /// mostly waiting for memory, so a wide GPU needs several workgroups a core
+    /// to stay busy: 256 is two a core on one with 128.
     pub max_groups: u32,
     /// Entries per bin before anything is drawn (8 bytes each). The bins grow
     /// ahead of each frame to what it can emit ([`VgCullDemand`]), up to
@@ -248,7 +250,7 @@ pub struct VgCullConfig {
     pub current_hiz: bool,
     /// The run's instances are the result of a spatial query (few, every one
     /// a candidate, `helio_vg_format::VgRun::tree` `None`): the traversal
-    /// starts from every enabled instance instead of an instance BVH's root.
+    /// starts from every live instance row instead of an instance BVH's root.
     pub seeds_instances: bool,
     /// Count the Clade frame report ([`crate::FLAG_REPORT`]); off by default, set while an editor tab or the
     /// MCP asks for it.
@@ -275,7 +277,7 @@ impl Default for VgCullConfig {
             prefetch_factor: 2.0,
             mode: VgMode::Auto,
             two_phase_occlusion: true,
-            max_groups: 256,
+            max_groups: 512,
             initial_bin_capacity: INITIAL_CAPACITY,
             initial_queue_capacity: INITIAL_CAPACITY,
             history_bits: 1 << 22,
@@ -687,8 +689,8 @@ struct Pipelines {
     phase_init: helio_core::shader::DeferredCompute,
     traverse: helio_core::shader::DeferredCompute,
     finalize: helio_core::shader::DeferredCompute,
-    /// `cs_seed_args` (its own module and bind group).
-    seed_args: helio_core::shader::DeferredCompute,
+    /// `cs_seed_live` (its own module and bind group).
+    seed_live: helio_core::shader::DeferredCompute,
 }
 
 /// The buffers, the phase's pyramid and the second pyramid a bind group was built for.
@@ -717,14 +719,13 @@ pub struct VgCullCore {
     /// Bound as the tree of a run without one (the shader declares the
     /// header's 128 bytes).
     dummy_tree: wgpu::Buffer,
-    /// The seed block (`VgSeed`: [`crate::seed_block`]): the indirect arguments of the seeding
-    /// dispatch, then the live instance rows. Written from the CPU every frame for the buffer's
-    /// rows, then by `cs_seed_args` from the producer's count when the run has one.
+    /// The seed block (`VgSeed`): the live instance rows. Written from the CPU every frame for the
+    /// buffer's rows, then by `cs_seed_live` from the producer's count when the run has one.
     seed_buf: wgpu::Buffer,
-    /// What `cs_seed_args` clamps the count to (the instance rows of the frame).
+    /// What `cs_seed_live` clamps the count to (the instance rows of the frame).
     seed_limits_buf: wgpu::Buffer,
     seed_bgl: wgpu::BindGroupLayout,
-    /// The seed-args bind group and the count buffer it was built for.
+    /// The bind group of `cs_seed_live` and the count buffer it was built for.
     seed_bind: Option<(wgpu::Buffer, wgpu::BindGroup)>,
     buffers: Arc<VgCullBuffers>,
     bind_cache: [BindCache; 2],
@@ -894,25 +895,25 @@ impl VgCullCore {
             ],
         });
         let seed_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("VgCull Seed Args PL"),
+            label: Some("VgCull Seed Live PL"),
             bind_group_layouts: &[Some(&seed_bgl)],
             immediate_size: 0,
         });
-        let seed_source = crate::seed_args_source();
-        let seed_module = helio_core::shader::module(device, "VgCull Seed Args", seed_source.as_str());
-        let seed_args = helio_core::shader::create_compute_pipeline_deferred(
+        let seed_source = crate::seed_live_source();
+        let seed_module = helio_core::shader::module(device, "VgCull Seed Live", seed_source.as_str());
+        let seed_live = helio_core::shader::create_compute_pipeline_deferred(
             device,
             wgpu::ComputePipelineDescriptor {
-                label: Some("VgCull Seed Args"),
+                label: Some("VgCull Seed Live"),
                 layout: Some(&seed_layout),
                 module: &seed_module,
-                entry_point: Some("cs_seed_args"),
+                entry_point: Some("cs_seed_live"),
                 compilation_options: Default::default(),
                 cache: None,
             },
         );
         let pipelines = Pipelines {
-            seed_args,
+            seed_live,
             tiles: pipeline("VgCull Tiles", &pl2, "cs_tiles"),
             seed: pipeline("VgCull Seed", &pl2, "cs_seed"),
             seed_instances: pipeline("VgCull Seed Instances", &pl2, "cs_seed_instances"),
@@ -998,7 +999,6 @@ impl VgCullCore {
             label: Some("VgCull Seed"),
             size: 16,
             usage: wgpu::BufferUsages::UNIFORM
-                | wgpu::BufferUsages::INDIRECT
                 | wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::COPY_DST
                 | wgpu::BufferUsages::COPY_SRC,
@@ -1075,8 +1075,8 @@ impl VgCullCore {
             && (!self.config.current_hiz || self.config.two_pass_over_current_hiz)
     }
 
-    /// The seed block: what the seeding dispatch of a run that seeds its instances was sized by
-    /// (tests and diagnostics read it back).
+    /// The seed block: word 0 is the instance rows a run that seeds its instances covers this
+    /// frame (tests and diagnostics read it back).
     pub fn seed_block_buffer(&self) -> &wgpu::Buffer {
         &self.seed_buf
     }
@@ -1270,13 +1270,13 @@ impl VgCullCore {
             self.buffers = Arc::new(self.buffers.with_contexts(device, rows));
             self.bind_cache = [None, None];
         }
-        // The seed block for every row of the buffer; `cs_seed_args` narrows it to the rows the
+        // The seed block for every row of the buffer; `cs_seed_live` narrows it to the rows the
         // producer wrote when the run counts them (`record_phase`).
         helio_core::upload::write_buffer(
             queue,
             &self.seed_buf,
             0,
-            bytemuck::cast_slice(&crate::seed_block(inputs.instance_count)),
+            bytemuck::cast_slice(&[inputs.instance_count, 0, 0, 0]),
         );
         helio_core::upload::write_buffer(
             queue,
@@ -1462,16 +1462,16 @@ impl VgCullCore {
         );
 
         let bg0 = self.bind_group0(device, camera, inputs, hiz, aux, phase as usize, &b);
-        // The rows the producer wrote this frame size the seeding (and are all it reads).
+        // The rows the producer wrote this frame are all the seeding covers.
         let seeds = phase == 0 && self.config.seeds_instances;
         if let (true, Some(counts)) = (seeds, inputs.instance_count_words) {
             let group = self.seed_bind_group(device, counts);
             let mut pass = rec.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("VgCull Seed Args"),
+                label: Some("VgCull Seed Live"),
                 timestamp_writes: None,
             });
             pass.set_bind_group(0, &group, &[]);
-            pass.set_pipeline(&self.pipelines.seed_args);
+            pass.set_pipeline(&self.pipelines.seed_live);
             pass.dispatch_workgroups(1, 1, 1);
         }
         if phase == 0 {
@@ -1505,19 +1505,16 @@ impl VgCullCore {
         });
         pass.set_bind_group(0, &bg0, &[]);
         pass.set_bind_group(1, &self.bg1, &[block as u32]);
-        // The phase's queued work: the root (early), the early phase's
-        // deferrals (late).
-        if seeds {
-            pass.set_pipeline(&self.pipelines.seed_instances);
-            pass.dispatch_workgroups_indirect(&self.seed_buf, 0);
+        // The phase's queued work: the root or the run's instances (early), the
+        // early phase's deferrals (late).
+        pass.set_pipeline(if seeds {
+            &self.pipelines.seed_instances
+        } else if phase == 0 {
+            &self.pipelines.seed
         } else {
-            pass.set_pipeline(if phase == 0 {
-                &self.pipelines.seed
-            } else {
-                &self.pipelines.phase_init
-            });
-            pass.dispatch_workgroups(1, 1, 1);
-        }
+            &self.pipelines.phase_init
+        });
+        pass.dispatch_workgroups(1, 1, 1);
         // The whole traversal, one persistent dispatch (see the crate docs).
         pass.set_pipeline(&self.pipelines.traverse);
         pass.dispatch_workgroups(self.config.max_groups.max(1), 1, 1);
@@ -1541,7 +1538,7 @@ impl VgCullCore {
         }
     }
 
-    /// The bind group of `cs_seed_args` for the run's count buffer (rebuilt only when the
+    /// The bind group of `cs_seed_live` for the run's count buffer (rebuilt only when the
     /// producer replaces that buffer).
     fn seed_bind_group(&mut self, device: &wgpu::Device, counts: &wgpu::Buffer) -> wgpu::BindGroup {
         if let Some((held, group)) = &self.seed_bind {
@@ -1550,7 +1547,7 @@ impl VgCullCore {
             }
         }
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("VgCull Seed Args BG"),
+            label: Some("VgCull Seed Live BG"),
             layout: &self.seed_bgl,
             entries: &[
                 wgpu::BindGroupEntry {

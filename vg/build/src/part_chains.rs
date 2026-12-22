@@ -1245,6 +1245,13 @@ mod tests {
                 assert!(c.parent_error > c.self_error);
             }
         }
+        // The cull asks one cluster of a group whether the parent is refined.
+        for g in dag.groups.iter().filter(|g| !g.is_root) {
+            for &c in &g.clusters {
+                let c = &dag.clusters[c as usize];
+                assert_eq!((c.parent_error, c.parent_sphere), (g.error, g.sphere));
+            }
+        }
         for b in bundles(&parts, &parts.iter().map(|p| {
             Some(Prepared { levels: Vec::new(), errors: vec![0.0], sphere: [0.0; 4], finest: p.levels[0].indices.len() / 3, rank: p.rank, first_row: 0 })
         }).collect::<Vec<_>>()) {

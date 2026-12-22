@@ -5,7 +5,8 @@
 // snippets (the row, the texture table, default_pbr_surface).
 //
 // A kernel of the materials' compute evaluation (`helio_mats::compute`,
-// `VgShade`'s `MaterialKernel`): its points are the screen's pixels, each
+// `VgShade`'s `MaterialKernel`): its points are the screen's pixels in tile
+// order (`vgs_point_pixel`), so a workgroup shades a square of them, each
 // naming the program `vis_resolve` found for its surface (the row's material
 // class and graph). Each program is this kernel with the class's template and
 // the material's graph composed after it, as into the classic G-buffer's
@@ -53,7 +54,8 @@ struct VertexOutput {
 @group(0) @binding(7) var<storage, read> vg_instances: array<VgInstance>;
 @group(0) @binding(8) var<storage, read> vg_page_pool: array<u32>;
 @group(0) @binding(9) var<uniform>       params: Params;
-// The resolve's payload (id, packed barycentrics) and depth.
+// The resolve's payload (id, a ray-traced hit's barycentrics: `vgs_payload_bary`)
+// and depth.
 @group(0) @binding(10) var payload_tex: texture_2d<u32>;
 @group(0) @binding(11) var resolved_depth: texture_2d<f32>;
 @group(0) @binding(12) var<storage, read> rt_visible: array<VgVisibleCluster>;
@@ -113,16 +115,13 @@ fn vg_shade(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
     if point.index == MATERIAL_POINT_NONE || point.index >= params.pixel_count {
         return;
     }
-    let pidx = point.index;
-    let px = vec2<u32>(pidx % params.width, pidx / params.width);
+    let px = vgs_point_pixel(point.index, vec2<u32>(params.width, params.height));
     let ipx = vec2<i32>(px);
 
     let payload = textureLoad(payload_tex, ipx, 0).xy;
     if payload.x == VGS_INVALID {
         return;
     }
-    let uv_b = unpack2x16unorm(payload.y);
-    let b = vec3<f32>(1.0 - uv_b.x - uv_b.y, uv_b.x, uv_b.y);
 
     let vis_index = vg_vis_cluster(payload.x);
     var vis: VgVisibleCluster;
@@ -153,10 +152,11 @@ fn vg_shade(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
     let space_rot = mat3x3<f32>(space[0].xyz, space[1].xyz, space[2].xyz);
     // A composed part's enlargement applies to both frames (its motion is the
     // row's; the enlargement's own change between frames is not motion).
-    var transform = vgs_obj_mat4(row_word + VGS_OBJ_TRANSFORM);
+    let row_transform = vgs_obj_mat4(row_word + VGS_OBJ_TRANSFORM);
+    var transform = row_transform;
     var prev_model = vgs_obj_mat4(row_word + VGS_OBJ_PREV_TRANSFORM);
     if vg_inst_composed(inst) {
-        let enlarge = vgs_enlargement(row_word, transform, part_row, f32(params.height));
+        let enlarge = vgs_enlargement(row_word, row_transform, part_row, f32(params.height));
         transform = transform * enlarge;
         prev_model = prev_model * enlarge;
     }
@@ -179,6 +179,7 @@ fn vg_shade(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
     let size = vec2<f32>(f32(params.width), f32(params.height));
     let centre = vec2<f32>(px) + vec2<f32>(0.5);
     let bc = vgs_bary(c0, c1, c2, vgs_pixel_ndc(centre, size));
+    let b = vgs_payload_bary(payload.y, bc);
     let bx = vgs_bary(c0, c1, c2, vgs_pixel_ndc(centre + vec2<f32>(1.0, 0.0), size));
     let by = vgs_bary(c0, c1, c2, vgs_pixel_ndc(centre + vec2<f32>(0.0, 1.0), size));
     let uv_c = a0.uv0 * bc.x + a1.uv0 * bc.y + a2.uv0 * bc.z;
@@ -192,7 +193,7 @@ fn vg_shade(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
     let nm0 = vgs_obj_vec4(row_word + VGS_OBJ_NORMAL_MAT);
     let nm1 = vgs_obj_vec4(row_word + VGS_OBJ_NORMAL_MAT + 4u);
     let nm2 = vgs_obj_vec4(row_word + VGS_OBJ_NORMAL_MAT + 8u);
-    let normal_mat = space_rot * mat3x3<f32>(nm0.xyz, nm1.xyz, nm2.xyz) * vgs_normal_pre(inst, row_word, part_row, f32(params.height));
+    let normal_mat = space_rot * mat3x3<f32>(nm0.xyz, nm1.xyz, nm2.xyz) * vgs_normal_pre(inst, row_word, row_transform, part_row, f32(params.height));
     let model_mat3 = space_rot * mat3x3<f32>(transform[0].xyz, transform[1].xyz, transform[2].xyz);
 
     var input: VertexOutput;
@@ -249,6 +250,7 @@ fn vg_shade(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
     // The instance's key for a graph's per-instance variation (the scene row,
     // plus one: 0 is no instance).
     material_instance_key = inst.object_row + 1u;
+    texture_demand_take_turn(point.index, globals.frame);
     var surface = radiant_eval_surface(material, material_tex, material_input);
     // A thin surface lets light through as its row says
     // (`material_transmitted`), as the classic drawer's program does.

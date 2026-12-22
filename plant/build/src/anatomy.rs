@@ -10,9 +10,10 @@
 //!   within a share of the cell, its area restored about its centroid.
 //! - Neighbouring pieces become one of them, at the group's middle, with the group's area, while that
 //!   moves little cover (`grouped`: what hides behind the rest counts for less, [`Anatomy::weigh`]);
-//!   which of them stands for the group keeps the way the foliage faces. A twig short for the cell is
-//!   a piece as a leaf is. This is pruning with the area kept (Cook, Halstead, Planck, Ryu, SIGGRAPH
-//!   2007).
+//!   which of them stands for the group keeps the way the foliage faces. This is pruning with the area
+//!   kept (Cook, Halstead, Planck, Ryu, SIGGRAPH 2007).
+//! - Twigs short for the cell are pruned the same way, but the longest of a group stands for it where it
+//!   grows, wider: a twig in the middle of a group would be a branch where the plant has none.
 //!
 //! Every level is made from the full plant's own parts, so what one level loses the next does not
 //! inherit. Everything is real geometry of the plant: a leaf stands for leaves, a tube for a tube.
