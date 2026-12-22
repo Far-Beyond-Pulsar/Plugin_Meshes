@@ -35,7 +35,7 @@ use helio_pass_impostor::{
 use pulsar_scenedb::gpu::GpuMirrorHandle;
 use pulsar_scenedb::Entity;
 
-use crate::components::StaticMeshComponent;
+use crate::components::{placed_static_mesh, StaticMeshComponent};
 use crate::impostor_host::{baked_with, fingerprint, identity, Source};
 use crate::impostor_materials::{inputs, slots};
 use crate::impostor_progress::Checkpoint;
@@ -87,7 +87,24 @@ pub fn jobs(task: &TaskContext, project: &Path, asset: &Path) -> Result<Vec<Job>
         .map_err(|_| format!("{} is outside the project", asset.display()))?
         .to_string_lossy()
         .replace('\\', "/");
-    let mesh = StaticMeshComponent::for_mesh_asset(&relative);
+    mesh_jobs(task, StaticMeshComponent::for_mesh_asset(&relative))
+}
+
+/// What a placed mesh needs: the atlas of an impostor turned on for the
+/// instance, or of the materials it assigns over the asset's.
+pub fn placed_jobs(
+    task: &TaskContext,
+    _project: &Path,
+    placed: &asset_preparation::Placed,
+) -> Result<Vec<Job>, String> {
+    match placed_static_mesh(placed, |mesh| mesh.impostor)? {
+        Some(mesh) => mesh_jobs(task, mesh),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// The bake `mesh`, with its materials, is missing.
+fn mesh_jobs(task: &TaskContext, mesh: StaticMeshComponent) -> Result<Vec<Job>, String> {
     let options = settings().options;
     let mut stage = Stage::new(mesh)?;
     let ready = stage.load(task, &options)?;
