@@ -267,9 +267,12 @@ pub struct ConvertedScene {
     /// has several parts; their sections index the shared `materials`.
     pub parts: Vec<ConvertedSectionedMesh>,
     /// The skeleton, skin weights and animations, when the source has a skinned
-    /// mesh. The static `meshes` / `sectioned_mesh` above are produced as
-    /// before either way.
+    /// mesh, or moving nodes and [`crate::LoadConfig::rig_node_animations`].
+    /// The static `meshes` / `sectioned_mesh` above are produced as before
+    /// either way.
     pub rigs: Vec<crate::ImportedRig>,
+    /// The animations that move what a source without a rig draws.
+    pub unrigged_animations: Vec<String>,
 }
 
 /// One material section of a sectioned (multi-material) merged mesh.
@@ -320,6 +323,7 @@ pub fn convert_scene(
     config: &crate::LoadConfig,
 ) -> Result<ConvertedScene> {
     let rigs = crate::extract_rigs(scene, config)?;
+    let unrigged_animations = crate::unrigged_animations(scene, &rigs);
     log::info!(
         "Converting SolidRS scene '{}' with {} meshes, {} materials, {} textures",
         scene.name,
@@ -576,6 +580,7 @@ pub fn convert_scene(
             sectioned_mesh: Some(sectioned),
             parts,
             rigs,
+            unrigged_animations,
         });
     }
 
@@ -601,6 +606,7 @@ pub fn convert_scene(
         sectioned_mesh: None,
         parts,
         rigs,
+        unrigged_animations,
     })
 }
 

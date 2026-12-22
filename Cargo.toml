@@ -80,6 +80,7 @@ bytemuck = { workspace = true, features = ["derive"] }
 image = { workspace = true }
 helio = { workspace = true }
 helio-core = { workspace = true }
+helio-asset-compat = { workspace = true }
 helio-vg-format = { workspace = true }
 helio-vg-build = { workspace = true }
 helio-pass-object-batch = { workspace = true }

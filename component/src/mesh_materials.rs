@@ -108,8 +108,41 @@ pub fn resolve_slot_material(
         .unwrap_or_else(|| ResolvedMaterial::surface(&source.fallback))
 }
 
+/// What the slots of a skinned mesh asset draw: the material each names (by
+/// its id, which survives a move; else by its path), declared so the world
+/// loads it, or the default surface. One default for a mesh without slots.
+pub(crate) fn skinned_sources(
+    slots: &[skeletal_assets::skmesh::MaterialSlot],
+    path_of: impl Fn(&pulsar_reflection::MaterialRef) -> Option<std::path::PathBuf>,
+) -> Vec<MaterialSource> {
+    if slots.is_empty() {
+        return vec![default_source()];
+    }
+    slots
+        .iter()
+        .map(|slot| {
+            let path = slot
+                .material_id
+                .as_ref()
+                .and_then(&path_of)
+                .map(|path| path.to_string_lossy().into_owned())
+                .or_else(|| slot.material.clone())
+                .unwrap_or_default();
+            let Some(asset) = helio_component::asset_component::asset_source(&path) else {
+                return default_source();
+            };
+            helio_component::asset_component::declared_asset_id(MATERIAL_ASSET_KIND, &asset);
+            MaterialSource {
+                asset,
+                surface: None,
+                fallback: Default::default(),
+            }
+        })
+        .collect()
+}
+
 /// What a mesh with no slots draws.
-fn default_source() -> MaterialSource {
+pub(crate) fn default_source() -> MaterialSource {
     MaterialSource::surface(Default::default())
 }
 
@@ -179,15 +212,26 @@ impl MeshMaterialInstances {
         }
     }
 
+    /// Whether `entity` holds live instances of exactly `sources`.
+    fn holds(&self, world: &World, entity: Entity, sources: &[MaterialSource]) -> bool {
+        self.held.get(&entity).is_some_and(|(held, instances)| {
+            held == sources && instances.iter().all(|i| world.is_alive(*i))
+        })
+    }
+
     fn sync(&mut self, world: &mut World, entity: Entity, present: bool) {
         let sources = if !present {
             None
         } else if let Some(mesh) = world.get::<StaticMeshComponent>(entity) {
             Some(static_sources(mesh))
-        } else if world.get::<SkeletalMeshComponent>(entity).is_some() {
-            // Skeletal meshes have no slots yet: every section draws the
-            // default surface.
-            Some(vec![default_source()])
+        } else if let Some(mesh) = world.get::<SkeletalMeshComponent>(entity) {
+            // A posed mesh changes every frame, its materials do not: compare
+            // before copying them.
+            let sources = mesh.slot_materials();
+            if self.holds(world, entity, sources) {
+                return;
+            }
+            Some(sources.to_vec())
         } else {
             None
         };
@@ -204,9 +248,7 @@ impl MeshMaterialInstances {
             }
             return;
         };
-        if self.held.get(&entity).is_some_and(|(held, instances)| {
-            *held == sources && instances.iter().all(|i| world.is_alive(*i))
-        }) {
+        if self.holds(world, entity, &sources) {
             return;
         }
         let instances: Vec<Entity> = sources

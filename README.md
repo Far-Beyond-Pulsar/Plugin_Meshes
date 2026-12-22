@@ -60,6 +60,13 @@ draw phases and api crates.
 - **Its standalone hosts also compose**: `helio-light-api, helio-light-host, helio-pass-billboard, helio-pass-deferred-light, helio-pass-light-cull` (lights); `helio-mats, helio-pass-materials` (materials) (demos and GPU tests
   draw a whole scene; the plugin itself does not depend on these).
 
+## Animated models without a skin
+
+A `.glb` whose animations move plain nodes (hinges, doors, landing gear) imports as a static
+mesh, without its animations, unless its import option **Node animations** is on. Then it
+becomes a skeletal mesh with rigid parts, its skeleton and one animation sequence a clip;
+play or scrub it with the animation component beside a `SkeletalMeshComponent`.
+
 ## Skinning and the ray-traced scene
 
 - **The skin cache** (`meshes_component::skin_cache`): one compute pass
