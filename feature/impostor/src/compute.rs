@@ -132,7 +132,18 @@ fn atlas_array_layout(device: &wgpu::Device, visibility: wgpu::ShaderStages, len
         multisampled: false,
     };
     let read = wgpu::BufferBindingType::Storage { read_only: true };
-    let mut entries: Vec<_> = (0..4).map(|map| entry(map, texture, NonZeroU32::new(length))).collect();
+    // Map 0, the colour map, is layered (`crate::map_view`).
+    let layered = wgpu::BindingType::Texture {
+        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+        view_dimension: wgpu::TextureViewDimension::D2Array,
+        multisampled: false,
+    };
+    let mut entries: Vec<_> = (0..4)
+        .map(|map| {
+            let ty = if map == 0 { layered } else { texture };
+            entry(map, ty, NonZeroU32::new(length))
+        })
+        .collect();
     entries.push(entry(
         4,
         wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
@@ -428,7 +439,8 @@ pub(crate) struct ComputeMarch {
     atlases: Option<Atlases>,
     params: Vec<wgpu::Buffer>,
     /// Bound in the slots of an array past the atlases.
-    empty: Option<wgpu::TextureView>,
+    /// The view of each map bound where a slot has no atlas.
+    empty: Option<[wgpu::TextureView; 4]>,
 }
 
 impl ComputeMarch {
@@ -500,8 +512,8 @@ impl ComputeMarch {
         let Some(frame) = self.frame.as_ref() else {
             return;
         };
-        let empty: &wgpu::TextureView = self.empty.get_or_insert_with(|| {
-            device
+        let empty: &[wgpu::TextureView; 4] = self.empty.get_or_insert_with(|| {
+            let none = device
                 .create_texture(&wgpu::TextureDescriptor {
                     label: Some("Impostor No Atlas"),
                     size: wgpu::Extent3d {
@@ -515,8 +527,8 @@ impl ComputeMarch {
                     format: wgpu::TextureFormat::Rgba8Unorm,
                     usage: wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
-                })
-                .create_view(&Default::default())
+                });
+            std::array::from_fn(|map| crate::map_view(&none, map))
         });
 
         let mut cmds = ctx.graphics_cmds();
@@ -549,15 +561,16 @@ impl ComputeMarch {
                 .map(|map| {
                     atlases
                         .iter()
-                        .map(|(_, gpu)| gpu.textures()[map].create_view(&Default::default()))
+                        .map(|(_, gpu)| crate::map_view(&gpu.textures()[map], map))
                         .collect()
                 })
                 .collect();
             let arrays: Vec<Vec<&wgpu::TextureView>> = views
                 .iter()
-                .map(|views| {
+                .enumerate()
+                .map(|(map, views)| {
                     (0..self.length as usize)
-                        .map(|i| views.get(i).unwrap_or(empty))
+                        .map(|i| views.get(i).unwrap_or(&empty[map]))
                         .collect()
                 })
                 .collect();

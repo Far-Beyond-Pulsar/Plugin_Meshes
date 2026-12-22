@@ -2,12 +2,14 @@
 //! program through its box (`vs_main`), its rectangle and its silhouette hexagon (`vs_far`), from
 //! several eyes.
 //!
-//! What must hold follows from the proxies' construction. A fragment's ray leaves the eye through its
-//! pixel whichever proxy launched it, so what it finds in the atlas does not depend on the proxy: the
-//! same pixels are covered, by the same surface. Only the point the ray is taken from differs, so the
-//! ray differs by the rounding of an interpolated position. The hexagon is the box's silhouette, so it
+//! What must hold follows from the proxies' construction. A fragment's ray is made from its pixel and
+//! the camera (`impostor_ray`), so what it finds does not depend on the proxy that launched it: the
+//! G-buffer through every proxy is the box's to the last bit. The hexagon is the box's silhouette, so it
 //! covers the pixels the box does; the rectangle contains it. Both launch one fragment a pixel, where
 //! the box launches its front faces' and its back faces'.
+//!
+//! The ray itself is checked against one worked out here in double precision from the camera's
+//! matrices, for perspective, jittered, off-centre (an eye of a headset) and orthographic cameras.
 //!
 //! The debug program draws the same surface through the same proxies, and each view it paints only
 //! replaces the albedo. Skipped without a GPU.
@@ -15,7 +17,7 @@
 mod common;
 
 use common::{bake, device, Paint};
-use glam::{Mat4, Vec2, Vec3, Vec4};
+use glam::{DMat4, DVec3, DVec4, Mat3, Mat4, Vec2, Vec3, Vec4};
 use helio_core::GpuCameraUniforms;
 use helio_impostor_bake::{BakeOptions, Mesh};
 use helio_impostor_format::ViewMapping;
@@ -323,6 +325,7 @@ struct Stage {
     device: wgpu::Device,
     queue: wgpu::Queue,
     atlas: ImpostorAtlas,
+    atlas_layout: wgpu::BindGroupLayout,
     layout: wgpu::BindGroupLayout,
     pipeline_layout: wgpu::PipelineLayout,
     /// The bindings that no view changes: 1 to 5, and the counters at 7.
@@ -364,7 +367,10 @@ impl Stage {
             }],
             &options,
         );
-        let atlas_layout = ImpostorAtlas::layout(&device, wgpu::ShaderStages::VERTEX_FRAGMENT);
+        let atlas_layout = ImpostorAtlas::layout(
+            &device,
+            wgpu::ShaderStages::VERTEX_FRAGMENT | wgpu::ShaderStages::COMPUTE,
+        );
         let atlas = ImpostorAtlas::new(&device, &queue, &atlas_layout, &impostor, "proxy test");
 
         let both = wgpu::ShaderStages::VERTEX_FRAGMENT;
@@ -443,6 +449,7 @@ impl Stage {
                 wgpu::BufferUsages::VERTEX,
             ),
             atlas,
+            atlas_layout,
             layout,
             pipeline_layout,
             device,
@@ -693,8 +700,8 @@ fn difference(reference: &[Vec<u8>], images: &[Vec<u8>], with_albedo: bool) -> D
 }
 
 impl Difference {
-    /// A ray taken from another point of the same line differs by rounding alone. That moves a hit by
-    /// parts in a million, and where the march's choice was a tie (which sample a crossing is found
+    /// The same ray in another program (the debug one is compiled with its counters and paints) may
+    /// round differently. That moves a hit by parts in a million, and where the march's choice was a tie (which sample a crossing is found
     /// at) it lands on the neighbouring one: a pixel in a hundred at most.
     fn assert_rounding(&self, what: &str, hits: usize) {
         let ties = 1 + hits / 100;
@@ -751,10 +758,19 @@ fn the_far_proxies_draw_what_the_box_draws() {
         for (name, images, covered) in [&rectangle, &hexagon] {
             let found = difference(&reference, images, true);
             eprintln!(
-                "eye {at}, {name}: {hits} pixels hit, {} through one proxy only, {} of another surface, depth within {:.1e}, motion within {:.1e}; {} fragments, the box's {}",
-                found.hit, found.surface, found.depth, found.motion, count(covered), count(&silhouette),
+                "eye {at}, {name}: {hits} pixels hit, {} fragments, the box's {}",
+                count(covered),
+                count(&silhouette),
             );
-            found.assert_rounding(&format!("eye {at}, {name}"), hits);
+            assert!(
+                found.hit == 0 && found.surface == 0 && found.depth == 0.0 && found.motion == 0.0,
+                "eye {at}, {name}: {} pixels hit through one proxy only, {} of another surface, depth {:.1e} apart, motion {:.1e} apart",
+                found.hit, found.surface, found.depth, found.motion,
+            );
+            assert!(
+                reference == *images,
+                "eye {at}, {name}: the G-buffer is not the box's byte for byte"
+            );
         }
         let missed = silhouette
             .iter()
@@ -833,6 +849,266 @@ fn every_view_the_drawer_paints_draws_the_same_crown() {
             assert!(
                 replaced >= expected,
                 "{what}: the surface's albedo shows through"
+            );
+        }
+    }
+}
+
+/// Sample pixels a side, and the pixels between two of them.
+const SAMPLES: u32 = 64;
+const STRIDE: u32 = 8;
+
+const RAYS_ENTRY: &str = "
+struct RayOut { origin: vec4<f32>, direction: vec4<f32> }
+@group(2) @binding(0) var<storage, read_write> rays_out: array<RayOut>;
+@compute @workgroup_size(8, 8)
+fn cs_rays(@builtin(global_invocation_id) id: vec3<u32>) {
+    let ray = impostor_ray(instances[0], id.xy * 8u + 3u, 0u);
+    rays_out[id.y * 64u + id.x] = RayOut(vec4<f32>(ray.origin, 0.0), vec4<f32>(ray.direction, 0.0));
+}
+";
+
+/// The cameras the ray is checked for: an eye, its projection, and a name.
+fn ray_cameras() -> Vec<(&'static str, Vec3, Mat4)> {
+    let aspect = W as f32 / H as f32;
+    let perspective = Mat4::perspective_infinite_reverse_rh(0.9, aspect, 0.1);
+    // Off centre, as an eye of a headset is.
+    let mut off_centre = perspective;
+    off_centre.z_axis.x = 0.21;
+    off_centre.z_axis.y = -0.13;
+    let jitter = Mat4::from_translation(Vec3::new(0.7 / W as f32, -0.9 / H as f32, 0.0));
+    // Reversed depth: the far plane first.
+    let ortho = Mat4::orthographic_rh(-14.0, 14.0, -12.0, 12.0, 2000.0, 0.1);
+    let near = Vec3::new(21.0, 19.0, 17.0);
+    let far = Vec3::new(-310.0, 140.0, 260.0);
+    vec![
+        ("perspective", near, perspective),
+        ("perspective, far", far, perspective),
+        ("jittered", near, jitter * perspective),
+        ("off centre", near, off_centre),
+        ("off centre and jittered", far, jitter * off_centre),
+        ("orthographic", near, ortho),
+        ("orthographic and jittered", far, jitter * ortho),
+    ]
+}
+
+/// A placed instance: turned, unevenly scaled and, with `side` -1, mirrored.
+fn placed(side: f32) -> (Mat4, GpuInstanceData) {
+    let model = Mat4::from_translation(Vec3::new(3.0, 0.0, -2.0))
+        * Mat4::from_rotation_y(0.8)
+        * Mat4::from_rotation_x(0.2)
+        * Mat4::from_scale(Vec3::new(side * 1.3, 0.7, 1.1));
+    let normal = Mat3::from_mat4(model).inverse().transpose();
+    let mut normal_mat = [0.0; 12];
+    for (column, axis) in [normal.x_axis, normal.y_axis, normal.z_axis]
+        .into_iter()
+        .enumerate()
+    {
+        normal_mat[4 * column..4 * column + 3].copy_from_slice(&axis.to_array());
+    }
+    let instance = GpuInstanceData {
+        model: model.to_cols_array(),
+        normal_mat,
+        bounds: [3.0, 8.0, -2.0, 12.0],
+        prev_model: model.to_cols_array(),
+        mesh_id: 0,
+        material_id: 0,
+        flags: 0,
+        object_row: 0,
+    };
+    (model, instance)
+}
+
+/// `impostor_ray` as the raster and compute marches both take it, against the same pixel's line worked
+/// out from the whole inverse view projection in double precision, in mesh space.
+#[test]
+fn the_pixel_s_ray_is_the_camera_s_line_through_it() {
+    let Some(stage) = Stage::new() else {
+        eprintln!("no GPU: skipped");
+        return;
+    };
+    let device = &stage.device;
+    let mut source = draw_source();
+    source.push_str(RAYS_ENTRY);
+    let module = helio_core::shader::module_with(device, "ray test", source.as_str(), snippets());
+    let layout_of = |entries: &[(u32, wgpu::BufferBindingType)]| {
+        let entries: Vec<_> = entries
+            .iter()
+            .map(|&(binding, ty)| wgpu::BindGroupLayoutEntry {
+                binding,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            })
+            .collect();
+        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ray test"),
+            entries: &entries,
+        })
+    };
+    let read_only = wgpu::BufferBindingType::Storage { read_only: true };
+    let frame_layout = layout_of(&[
+        (0, read_only),
+        (1, wgpu::BufferBindingType::Uniform),
+        (2, read_only),
+        (4, read_only),
+    ]);
+    let out_layout = layout_of(&[(0, wgpu::BufferBindingType::Storage { read_only: false })]);
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("ray test"),
+        bind_group_layouts: &[
+            Some(&frame_layout),
+            Some(&stage.atlas_layout),
+            Some(&out_layout),
+        ],
+        immediate_size: 0,
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("ray test"),
+        layout: Some(&pipeline_layout),
+        module: &module,
+        entry_point: Some("cs_rays"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    let init = |contents: &[u8], usage| {
+        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("ray test"),
+            contents,
+            usage,
+        })
+    };
+    let size = u64::from(SAMPLES * SAMPLES) * 32;
+    let buffer = |usage| {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ray test"),
+            size,
+            usage,
+            mapped_at_creation: false,
+        })
+    };
+    let out = buffer(wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
+    let back = buffer(wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ);
+    let spaces = init(
+        bytemuck::bytes_of(&Mat4::IDENTITY.to_cols_array()),
+        wgpu::BufferUsages::STORAGE,
+    );
+    let out_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("ray test out"),
+        layout: &out_layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: out.as_entire_binding(),
+        }],
+    });
+
+    for side in [1.0f32, -1.0] {
+        let (model, instance) = placed(side);
+        let instances = init(bytemuck::bytes_of(&instance), wgpu::BufferUsages::STORAGE);
+        let to_mesh = model.as_dmat4().inverse();
+        for (name, eye, proj) in ray_cameras() {
+            let mut camera = camera(eye, TARGET);
+            let view = Mat4::from_cols_array(&camera.view);
+            camera.proj = proj.to_cols_array();
+            camera.view_proj = (proj * view).to_cols_array();
+            camera.inv_view_proj = (proj * view).inverse().to_cols_array();
+            let cameras = init(
+                bytemuck::cast_slice(&[camera, camera]),
+                wgpu::BufferUsages::STORAGE,
+            );
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ray test frame"),
+                layout: &frame_layout,
+                entries: &[
+                    (0, &cameras),
+                    (1, &stage.globals),
+                    (2, &instances),
+                    (4, &spaces),
+                ]
+                .map(|(binding, buffer)| wgpu::BindGroupEntry {
+                    binding,
+                    resource: buffer.as_entire_binding(),
+                }),
+            });
+            let mut encoder = device.create_command_encoder(&Default::default());
+            {
+                let mut pass = encoder.begin_compute_pass(&Default::default());
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &group, &[]);
+                pass.set_bind_group(1, stage.atlas.bind_group(), &[]);
+                pass.set_bind_group(2, &out_group, &[]);
+                pass.dispatch_workgroups(SAMPLES / 8, SAMPLES / 8, 1);
+            }
+            encoder.copy_buffer_to_buffer(&out, 0, &back, 0, size);
+            stage.queue.submit([encoder.finish()]);
+            back.slice(..)
+                .map_async(wgpu::MapMode::Read, |r| r.expect("map"));
+            device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .expect("poll");
+            let rays: Vec<[f32; 8]> = back
+                .slice(..)
+                .get_mapped_range()
+                .expect("mapped")
+                .chunks_exact(32)
+                .map(bytemuck::pod_read_unaligned)
+                .collect();
+            back.unmap();
+
+            let inverse: DMat4 = (proj.as_dmat4() * view.as_dmat4()).inverse();
+            let forward = (TARGET - eye).normalize().as_dvec3();
+            let eye_mesh = to_mesh.transform_point3(eye.as_dvec3());
+            let orthographic = proj.w_axis.w != 0.0;
+            let (mut angle, mut offset) = (0.0f64, 0.0f64);
+            for (at, ray) in rays.iter().enumerate() {
+                let pixel = [at as u32 % SAMPLES, at as u32 / SAMPLES].map(|p| p * STRIDE + 3);
+                let ndc = [
+                    (f64::from(pixel[0]) + 0.5) / f64::from(W) * 2.0 - 1.0,
+                    1.0 - (f64::from(pixel[1]) + 0.5) / f64::from(H) * 2.0,
+                ];
+                // Two points of the pixel's line, whichever way the depth runs.
+                let [a, b] = [0.75, 0.25].map(|depth| {
+                    let h = inverse * DVec4::new(ndc[0], ndc[1], depth, 1.0);
+                    h.truncate() / h.w
+                });
+                let along: DVec3 = if (b - a).dot(forward) > 0.0 {
+                    b - a
+                } else {
+                    a - b
+                };
+                let expected = to_mesh.transform_vector3(along).normalize();
+                let origin = Vec3::from_slice(&ray[0..3]).as_dvec3();
+                let direction = Vec3::from_slice(&ray[4..7]).as_dvec3();
+                angle = angle.max(direction.normalize().cross(expected).length());
+                // The line's distance from the ray's origin, against how far off the origin is.
+                let on_line = to_mesh.transform_point3(a);
+                let miss = (origin - on_line).cross(expected).length();
+                offset = offset.max(miss / eye_mesh.length().max(1.0));
+                assert!(
+                    direction.dot(expected) > 0.0,
+                    "{name}, side {side}: a ray turned back"
+                );
+                if !orthographic {
+                    assert!(
+                        origin.distance(eye_mesh) <= 1e-5 * eye_mesh.length().max(1.0),
+                        "{name}, side {side}: the ray does not leave the eye"
+                    );
+                }
+            }
+            eprintln!(
+                "{name}, side {side}: direction within {angle:.1e} rad, line within {offset:.1e}"
+            );
+            assert!(
+                angle <= 3e-6,
+                "{name}, side {side}: a ray is {angle:.1e} rad off its pixel"
+            );
+            assert!(
+                offset <= 3e-6,
+                "{name}, side {side}: a ray passes {offset:.1e} from its pixel's line"
             );
         }
     }

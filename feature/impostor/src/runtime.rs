@@ -549,6 +549,7 @@ mod tests {
                 radius: 1.0,
                 bounds_min: -glam::Vec3::ONE,
                 bounds_max: glam::Vec3::ONE,
+                emissive: 0.0,
             },
             levels: Vec::new(),
         }))

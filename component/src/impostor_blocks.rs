@@ -106,7 +106,7 @@ pub(crate) fn decode_blocks(bytes: &[u8]) -> Result<(AtlasTexels, Identity), Str
         return Err(format!("block atlas version {version}"));
     }
     let mut maps = Vec::with_capacity(MAPS);
-    for _ in 0..MAPS {
+    for index in 0..MAPS {
         let format = format_of(at.u32()?).ok_or("an unknown texel format")?;
         let first_level = at.u32()?;
         let count = at.u32()?;
@@ -117,7 +117,7 @@ pub(crate) fn decode_blocks(bytes: &[u8]) -> Result<(AtlasTexels, Identity), Str
         for level in 0..count {
             let [width, height] = desc.level_size(first_level + level);
             let len = at.u64()?;
-            if len != level_bytes(format, width, height) {
+            if len != level_bytes(format, width, height) * u64::from(desc.map_layers(index)) {
                 return Err("a level of the atlas is not the size its shape says".into());
             }
             levels.push(at.take(len as usize)?.to_vec());
@@ -158,11 +158,16 @@ mod tests {
             radius: 1.0,
             bounds_min: glam::Vec3::NEG_ONE,
             bounds_max: glam::Vec3::ONE,
+            emissive: 0.0,
         };
+        filled(desc)
+    }
+
+    fn filled(desc: ImpostorDesc) -> Impostor {
         let levels = (0..desc.mips)
             .map(|level| {
                 std::array::from_fn(|map| {
-                    (0..desc.level_texels(level))
+                    (0..desc.map_texels(level, map))
                         .map(|i| [(i % 251) as u8, level as u8, map as u8, 255])
                         .collect()
                 })
@@ -189,6 +194,23 @@ mod tests {
         let raw = helio_impostor_format::encode(&impostor, IDENTITY);
         assert!(bytes.len() < raw.len() / 2, "{} against {}", bytes.len(), raw.len());
         assert!(!is_blocks(&raw), "the two forms tell apart");
+    }
+
+    /// The emission layer of a glowing mesh's atlas is stored, compressed and
+    /// decoded with its map; no other map grows.
+    #[test]
+    fn an_emission_layer_round_trips_compressed() {
+        let dark = gpu_texels(&atlas(), true);
+        let glowing = filled(ImpostorDesc { emissive: 3.0, ..atlas().desc });
+        let texels = gpu_texels(&glowing, true);
+        texels.validate().unwrap();
+        assert_eq!(texels.maps[0].levels[0].len(), 2 * dark.maps[0].levels[0].len());
+        assert_eq!(texels.maps[1].levels[0].len(), dark.maps[1].levels[0].len());
+        let (back, _) = decode_blocks(&encode_blocks(&texels, IDENTITY)).unwrap();
+        assert_eq!(back, texels);
+        let decoded = crate::impostor_host::decoded_texels(texels);
+        decoded.validate().unwrap();
+        assert_eq!(decoded.maps[0].levels[0].len(), glowing.levels[0][0].len() * 4);
     }
 
     #[test]

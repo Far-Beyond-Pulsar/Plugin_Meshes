@@ -108,6 +108,8 @@ pub fn plan(mesh: &Mesh, options: &BakeOptions) -> Result<Plan, String> {
         radius,
         bounds_min,
         bounds_max,
+        // Found when the traced texels are assembled ([`Plan::finish`]).
+        emissive: 0.0,
     };
     let views = (0..desc.grid * desc.grid)
         .map(|v| {
@@ -177,7 +179,8 @@ pub struct Texel {
     pub roughness: f32,
     pub metallic: f32,
     pub transmission: f32,
-    pub _pad: [f32; 3],
+    /// The radiance it gives off.
+    pub emissive: [f32; 3],
 }
 
 const _: () = assert!(std::mem::size_of::<Texel>() == 64);
@@ -203,6 +206,12 @@ impl Texel {
             unorm(self.transmission / helio_impostor_format::TRANSMISSION_SCALE),
         ];
         out
+    }
+
+    /// The texel of the emission layer: `sqrt` of its share of `scale`.
+    fn quantise_emissive(&self, scale: f32) -> [u8; 4] {
+        let s = self.emissive.map(|c| unorm((c.max(0.0) / scale).sqrt()));
+        [s[0], s[1], s[2], 255]
     }
 
     /// The empty texel: nothing there, far behind the view.
@@ -264,7 +273,7 @@ impl Texel {
             roughness: sum(&|c| c.roughness),
             metallic: sum(&|c| c.metallic),
             transmission: sum(&|c| c.transmission),
-            _pad: [0.0; 3],
+            emissive: vector(&|c| c.emissive).to_array(),
         }
     }
 }
@@ -370,7 +379,18 @@ impl Plan {
     pub fn finish(&self, sheet: Vec<Texel>) -> Impostor {
         assert_eq!(sheet.len(), self.desc.level_texels(0), "the atlas's level 0");
         let mut atlas = sheet;
-        let mut levels = Vec::with_capacity(self.desc.mips as usize);
+        // The largest emission of any covered texel; 0: the atlas has no
+        // emission layer.
+        let emissive = atlas
+            .par_iter()
+            .filter(|t| t.coverage > 0.0)
+            .map(|t| t.emissive.into_iter().fold(0.0f32, f32::max))
+            .reduce(|| 0.0, f32::max);
+        let desc = ImpostorDesc {
+            emissive: if emissive.is_finite() { emissive } else { 0.0 },
+            ..self.desc
+        };
+        let mut levels = Vec::with_capacity(desc.mips as usize);
         for level in 0..self.desc.mips {
             let frame = [
                 (self.desc.frame[0] >> level) as usize,
@@ -378,7 +398,15 @@ impl Plan {
             ];
             dilate(&mut atlas, self.desc.level_size(level)[0] as usize, frame);
             levels.push(std::array::from_fn(|m| {
-                atlas.par_iter().map(|t| t.quantise()[m]).collect()
+                let mut map: Vec<[u8; 4]> = atlas.par_iter().map(|t| t.quantise()[m]).collect();
+                if desc.map_layers(m) > 1 {
+                    map.par_extend(
+                        atlas
+                            .par_iter()
+                            .map(|t| t.quantise_emissive(desc.emissive)),
+                    );
+                }
+                map
             }));
             if level + 1 < self.desc.mips {
                 let w = self.desc.level_size(level)[0] as usize;
@@ -398,10 +426,7 @@ impl Plan {
                     .collect();
             }
         }
-        Impostor {
-            desc: self.desc,
-            levels,
-        }
+        Impostor { desc, levels }
     }
 }
 
@@ -421,6 +446,7 @@ mod sheet_tests {
                 radius: 1.0,
                 bounds_min: Vec3::splat(-1.0),
                 bounds_max: Vec3::splat(1.0),
+                emissive: 0.0,
             },
             options: BakeOptions::default(),
             views: vec![[Vec3::Z, Vec3::X, Vec3::Y]; 4],
@@ -462,6 +488,35 @@ mod sheet_tests {
         let (near, far) = (texel(0.8, 0.5), texel(-0.6, 0.5));
         assert_eq!(Texel::over([&far, &near, &far, &near], 0.1).depth, 0.8);
         assert_eq!(Texel::over([&Texel::empty(); 4], 0.1), Texel::empty());
+    }
+
+    /// A sheet whose covered texels glow gets an emission layer over its
+    /// largest radiance, mipped with the rest; one that does not gets none.
+    #[test]
+    fn only_a_glowing_sheet_has_an_emission_layer() {
+        let plan = plan_2x2();
+        let mut traced = vec![texel(0.0, 0.0); plan.texels()];
+        traced[0] = texel(0.5, 1.0);
+        let dark = {
+            let mut sheet = plan.sheet();
+            plan.place(&mut sheet, 0, &traced);
+            plan.finish(sheet)
+        };
+        assert_eq!(dark.desc.emissive, 0.0);
+        assert_eq!(dark.levels[0][MAP_COLOUR].len(), 64);
+
+        traced[0].emissive = [4.0, 1.0, 0.0];
+        let mut sheet = plan.sheet();
+        plan.place(&mut sheet, 0, &traced);
+        let atlas = plan.finish(sheet);
+        assert_eq!(atlas.desc.emissive, 4.0);
+        assert_eq!(atlas.levels[0][MAP_COLOUR].len(), 128);
+        assert_eq!(atlas.levels[1][MAP_COLOUR].len(), 32);
+        assert_eq!(atlas.levels[0][MAP_DEPTH].len(), 64);
+        // sqrt(1), sqrt(1/4), 0 of the scale; the colour layer is as without it.
+        assert_eq!(atlas.levels[0][MAP_COLOUR][64], [255, 128, 0, 255]);
+        assert_eq!(atlas.levels[1][MAP_COLOUR][16], [255, 128, 0, 255]);
+        assert_eq!(atlas.levels[0][MAP_COLOUR][..64], dark.levels[0][MAP_COLOUR][..]);
     }
 
     /// Finishing in place keeps level 1 the coverage-weighted mean of the

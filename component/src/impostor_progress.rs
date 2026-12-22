@@ -15,11 +15,11 @@ use std::time::{Duration, Instant};
 use helio_impostor_bake::{Plan, Texel};
 use helio_impostor_format::Identity;
 
-const MAGIC: &[u8; 8] = b"PIMPART1";
+const MAGIC: &[u8; 8] = b"PIMPART2";
 const HEADER: usize = 8 + 16 + 16 + 4 + 4;
 const CHECKSUM: usize = 8;
 /// The values of a [`Texel`] that are stored.
-const VALUES: usize = 13;
+const VALUES: usize = 16;
 /// A segment is written once it holds this much, or this long after its first
 /// batch: what closing the editor can lose.
 const SEGMENT_BYTES: usize = 16 << 20;
@@ -54,6 +54,9 @@ fn values(t: &Texel) -> [f32; VALUES] {
         t.roughness,
         t.metallic,
         t.transmission,
+        t.emissive[0],
+        t.emissive[1],
+        t.emissive[2],
     ]
 }
 
@@ -68,7 +71,7 @@ fn texel(v: [f32; VALUES]) -> Texel {
         roughness: v[10],
         metallic: v[11],
         transmission: v[12],
-        _pad: [0.0; 3],
+        emissive: [v[13], v[14], v[15]],
     }
 }
 
@@ -259,6 +262,7 @@ mod tests {
                 radius: 1.0,
                 bounds_min: Vec3::NEG_ONE,
                 bounds_max: Vec3::ONE,
+                emissive: 0.0,
             },
             options: BakeOptions::default(),
             views: vec![[Vec3::Z, Vec3::X, Vec3::Y]; 4],
@@ -280,7 +284,8 @@ mod tests {
         (0..plan().texels())
             .map(|i| {
                 let v = i as f32 / 64.0;
-                texel([v, 0.5, 0.25, v, 0.0, 1.0, 0.0, -v, (i % 3) as f32 / 2.0, 1.0, v, 0.0, v])
+                let coverage = (i % 3) as f32 / 2.0;
+                texel([v, 0.5, 0.25, v, 0.0, 1.0, 0.0, -v, coverage, 1.0, v, 0.0, v, v, 2.0, 0.0])
             })
             .collect()
     }

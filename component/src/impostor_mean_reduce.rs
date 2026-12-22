@@ -21,20 +21,22 @@ use helio_pass_impostor::{AtlasMap, AtlasTexels, ImpostorRuntime, TexelFormat};
 use crate::virtual_geometry_instances::Output;
 
 /// A map's coarsest stored level as RGBA8 texels (a BC5 map has red and green; the rest are zero), or `None`
-/// when its bytes do not match `width` x `height`.
-fn coarsest(map: &AtlasMap, width: u32, height: u32) -> Option<Vec<[u8; 4]>> {
+/// when its bytes do not match `width` x `height` x `layers`. The first layer
+/// only: the mean look has no emission.
+fn coarsest(map: &AtlasMap, width: u32, height: u32, layers: u32) -> Option<Vec<[u8; 4]>> {
     let bytes = map.levels.last()?;
+    let layers = layers as usize;
     let (w, h) = (width as usize, height as usize);
     match map.format {
         TexelFormat::Rgba8 => {
-            if bytes.len() != w * h * 4 {
+            if bytes.len() != w * h * 4 * layers {
                 return None;
             }
-            Some(bytes.chunks_exact(4).map(|t| [t[0], t[1], t[2], t[3]]).collect())
+            Some(bytes.chunks_exact(4).take(w * h).map(|t| [t[0], t[1], t[2], t[3]]).collect())
         }
         TexelFormat::Bc7 | TexelFormat::Bc5 => {
             let (bw, bh) = (w.div_ceil(4), h.div_ceil(4));
-            if bytes.len() != bw * bh * 16 {
+            if bytes.len() != bw * bh * 16 * layers {
                 return None;
             }
             let mut out = vec![[0u8; 4]; w * h];
@@ -183,10 +185,10 @@ pub fn reduce_mean(texels: &AtlasTexels) -> AtlasMean {
         return none;
     }
     let (Some(colour), Some(depth), Some(normal), Some(surface)) = (
-        coarsest(colour_map, w, h),
-        coarsest(&texels.maps[MAP_DEPTH], w, h),
-        coarsest(&texels.maps[MAP_NORMAL], w, h),
-        coarsest(&texels.maps[MAP_SURFACE], w, h),
+        coarsest(colour_map, w, h, texels.desc.map_layers(MAP_COLOUR)),
+        coarsest(&texels.maps[MAP_DEPTH], w, h, 1),
+        coarsest(&texels.maps[MAP_NORMAL], w, h, 1),
+        coarsest(&texels.maps[MAP_SURFACE], w, h, 1),
     ) else {
         return none;
     };
@@ -377,6 +379,7 @@ mod tests {
             radius: 1.0,
             bounds_min: -Vec3::ONE,
             bounds_max: Vec3::ONE,
+            emissive: 0.0,
         }
     }
 
