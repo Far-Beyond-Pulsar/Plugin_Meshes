@@ -35,9 +35,9 @@ category = "Rendering"
 world_registered = true
 own_gpu_columns = true
 owner = "meshes_component::components::skeletal_mesh_component"
-disposition = "render: a skinned mesh named by a typed asset id that SceneDB loads and binds; it writes the shared mesh pools plus its skin stream and bone palette, and a derived StaticMeshDraw row, so the scene join draws it like a static mesh with the palette applied in mesh space. It shows the pose its animator gives it (helio_component::skinning::SkinnedMeshAccess), its bind pose without one"
+disposition = "render: a skinned mesh named by a typed asset id that SceneDB loads and binds; it writes the shared mesh pools plus its skin stream and bone palette, and a derived StaticMeshDraw row, so the scene join draws it like a static mesh with the palette applied in mesh space. It shows the pose its animator gives it (helio_component::skinning::SkinnedMeshAccess), its skeleton's rest pose for the bones that pose does not cover"
 target_contract = "SceneDB#84; 03-gpu-reflection-and-rendering.md"
-test = "none: no test covers SkeletalMeshComponent yet; the rigged import is covered by plugins/vendor/meshes/tests/import_rigged_import.rs"
+test = "plugins/vendor/meshes/tests/skeletal_links.rs (a_link_resolves_when_it_is_indexed_and_a_write_does_not_look_it_up)"
 status = "unverified"
 
 [[class]]
@@ -65,6 +65,20 @@ writer = "StaticMeshComponent's second GPU registration (bounds, movable flag, s
 owner = "meshes_component::components::static_mesh_draw"
 disposition = "keep: the scene join's per-instance mesh draw input (Phase 2)"
 target_contract = "Phase 2; 03-gpu-reflection-and-rendering.md"
+test = "plugins/vendor/meshes/tests/scene_join_rows.rs"
+status = "verified"
+
+[[schema]]
+type = "StaticMeshCut"
+path = "meshes_component::components::static_mesh_draw::StaticMeshCut"
+buffers = ["static_mesh_draw_cut_away"]
+clears_on_remove = true
+releases_var_len = false
+registered = true
+writer = "StaticMeshComponent's third GPU registration (its cut-away box, zero while not cut away), on every insert, write, removal and replay"
+owner = "meshes_component::components::static_mesh_draw"
+disposition = "keep: the box the G-buffer and forward drawers cut a mesh by (Pulsar-Native#2464); a row of its own so the skinned mesh's draw row needs none"
+target_contract = "Pulsar-Native#2464; .agents/RENDER_GRAPH.md"
 test = "plugins/vendor/meshes/tests/scene_join_rows.rs"
 status = "verified"
 
@@ -241,6 +255,16 @@ consumers = ["meshes_component", "meshes_plugin"]
 owner = "meshes_component::components::static_mesh_draw"
 disposition = "keep: a mesh instance's local bounds; the scene join transforms them for culling"
 target_contract = "Phase 2; 03-gpu-reflection-and-rendering.md"
+test = "plugins/vendor/meshes/tests/scene_join_rows.rs"
+status = "verified"
+
+[[buffer]]
+key = "static_mesh_draw_cut_away"
+producers = ["StaticMeshCut"]
+consumers = ["helio-pass-forward-lit", "helio-pass-gbuffer"]
+owner = "meshes_component::components::static_mesh_draw"
+disposition = "keep: a mesh instance's cut-away box (helio_mesh_api::MESH_CUT_AWAY), read by the drawers of the segments that can be cut"
+target_contract = "Pulsar-Native#2464; .agents/RENDER_GRAPH.md"
 test = "plugins/vendor/meshes/tests/scene_join_rows.rs"
 status = "verified"
 
@@ -616,6 +640,16 @@ owner = "meshes_component::components::skeletal_mesh_component (register_skeleta
 disposition = "keep: binds a loaded skeletal mesh into SkeletalMeshComponent and refreshes its palette; the world calls it for every component naming the asset, on load and on reload"
 target_contract = "SceneDB#84; 07-assets-and-runtime-lifecycle.md"
 test = "none: no test covers SkeletalMeshComponent yet; the rigged import is covered by plugins/vendor/meshes/tests/import_rigged_import.rs"
+status = "unverified"
+
+[[site]]
+pattern = "asset-reload"
+file = "plugins/vendor/meshes/component/src/components/skeletal_mesh_component/rest_pose.rs"
+count = 1
+owner = "meshes_component::components::skeletal_mesh_component::rest_pose (reload_meshes)"
+disposition = "keep: the skeleton's rest pose is read with the skinned mesh, so a changed skeleton file, or one indexed after the mesh loaded, loads the meshes resting on it again"
+target_contract = "SceneDB#84; 07-assets-and-runtime-lifecycle.md"
+test = "plugins/vendor/meshes/tests/skeletal_links.rs (a_link_resolves_when_it_is_indexed_and_a_write_does_not_look_it_up)"
 status = "unverified"
 
 [[site]]

@@ -15,6 +15,13 @@
 const MESH_RAY_FORCE_NON_OPAQUE: u32 = 0x02u;
 const MESH_RAY_FIRST_HIT: u32 = 0x04u;
 
+// Candidates one ray looks at, at most: the loop's length is the scene's
+// otherwise (every canopy volume and sheet along the ray), and a driver resets
+// the device on a dispatch that runs too long. A ray that meets more is
+// stopped there and says so (`MeshRayThrough::cut`).
+const MESH_RAY_CANDIDATES: u32 = 1024u;
+const_assert MESH_RAY_CANDIDATES > MAX_CUT_OUTS;
+
 // How ray `ray` queries the TLAS: x its cull mask (0: nothing of the meshes
 // in its space), y 1 where its candidates are tested by space.
 fn mesh_ray_cull(ray: SceneRay) -> vec2<u32> {
@@ -29,10 +36,12 @@ fn mesh_ray_other_space(ray: SceneRay, i: u32) -> bool {
 }
 
 // The share of light that gets along a ray past the meshes, and how far along
-// it was stopped (the ray's length where it was not).
+// it was stopped (the ray's length where it was not); `cut`: a bound stopped
+// it (`MESH_RAY_CANDIDATES`, `MAX_CUT_OUTS`), not a surface.
 struct MeshRayThrough {
     through: vec3<f32>,
     t: f32,
+    cut: bool,
 }
 
 // None past an opaque mesh or a cut-out's surface (from either side:
@@ -49,27 +58,33 @@ fn mesh_ray_through(ray: SceneRay, seed: u32, cull: vec2<u32>) -> MeshRayThrough
     rayQueryInitialize(&q, acc_struct, RayDesc(MESH_RAY_FIRST_HIT | select(0u, MESH_RAY_FORCE_NON_OPAQUE, by_space), cull.x, 0.0, ray.t_max, ray.origin, ray.dir));
     var through = vec3<f32>(1.0);
     var cut_outs = 0u;
+    var candidates = 0u;
     while rayQueryProceed(&q) {
         let sheet = rayQueryGetCandidateIntersection(&q);
+        candidates++;
+        if candidates > MESH_RAY_CANDIDATES {
+            rayQueryTerminate(&q);
+            return MeshRayThrough(vec3<f32>(0.0), sheet.t, true);
+        }
         let row = ray_row(sheet);
         if by_space && mesh_ray_other_space(ray, row) { continue; }
         if is_cut_out(row) {
             cut_outs++;
             if cut_outs <= MAX_CUT_OUTS && !cut_out_shadow(sheet, ray.dir, scene_ray_footprint(ray, sheet.t), seed) { continue; }
             rayQueryTerminate(&q);
-            return MeshRayThrough(vec3<f32>(0.0), sheet.t);
+            return MeshRayThrough(vec3<f32>(0.0), sheet.t, cut_outs > MAX_CUT_OUTS);
         }
         let known = row < arrayLength(&instances);
         if !volumes && known && (instances[row].flags & RAY_INSTANCE_VOLUME) != 0u { continue; }
         through *= select(vec3<f32>(0.0), instances[row].transmission.rgb, known);
         if all(through <= vec3<f32>(0.0)) {
             rayQueryTerminate(&q);
-            return MeshRayThrough(vec3<f32>(0.0), sheet.t);
+            return MeshRayThrough(vec3<f32>(0.0), sheet.t, false);
         }
     }
     let committed = rayQueryGetCommittedIntersection(&q);
     if committed.kind != RAY_QUERY_INTERSECTION_NONE {
-        return MeshRayThrough(vec3<f32>(0.0), committed.t);
+        return MeshRayThrough(vec3<f32>(0.0), committed.t, false);
     }
-    return MeshRayThrough(through, ray.t_max);
+    return MeshRayThrough(through, ray.t_max, false);
 }

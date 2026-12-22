@@ -84,26 +84,66 @@ pub fn resolve_slot_material(
     slot: Option<&StaticMeshMaterialSlot>,
     mirror: Option<&pulsar_scenedb::gpu::GpuMirrorHandle>,
 ) -> helio_mats::asset::ResolvedMaterial {
-    use helio_mats::asset::{MaterialPayload, ResolvedMaterial};
     let source = slot.map_or_else(default_source, slot_source);
-    if let Some(surface) = &source.surface {
-        return ResolvedMaterial::surface(surface);
-    }
+    let (id, material) = load_slot_material(&source);
+    resolve_loaded(&source, id, material.as_ref(), mirror)
+}
+
+/// [`resolve_slot_material`] without a scene, for a still picture, with what
+/// the material's row alone does not say (a graph's base colour). Loads the
+/// material once.
+pub fn still_slot_material(
+    slot: Option<&StaticMeshMaterialSlot>,
+) -> (
+    helio_mats::asset::ResolvedMaterial,
+    Option<helio_mats::asset::StillSurface>,
+) {
+    let source = slot.map_or_else(default_source, slot_source);
+    let (id, material) = load_slot_material(&source);
+    let still = material
+        .as_ref()
+        .and_then(|material| material.0.still(&source.fallback));
+    (resolve_loaded(&source, id, material.as_ref(), None), still)
+}
+
+/// The material asset `source` names, loaded; none for a surface override, an
+/// empty slot or a failed load.
+fn load_slot_material(
+    source: &MaterialSource,
+) -> (
+    pulsar_scenedb::AssetId,
+    Option<std::sync::Arc<helio_mats::asset::MaterialPayload>>,
+) {
     let id = source.asset_id();
-    if id.is_zero() {
-        return ResolvedMaterial::surface(&source.fallback);
+    if source.surface.is_some() || id.is_zero() {
+        return (id, None);
     }
     let loaded = match helio_component::asset_component::load_asset_now(
         MATERIAL_ASSET_KIND,
         &source.asset,
     ) {
-        Ok(payload) => payload.downcast::<MaterialPayload>().ok(),
+        Ok(payload) => payload
+            .downcast::<helio_mats::asset::MaterialPayload>()
+            .ok(),
         Err(error) => {
             tracing::warn!(source = %source.asset, %error, "static mesh material could not be loaded; using the imported material");
             None
         }
     };
-    loaded
+    (id, loaded)
+}
+
+fn resolve_loaded(
+    source: &MaterialSource,
+    id: pulsar_scenedb::AssetId,
+    material: Option<&std::sync::Arc<helio_mats::asset::MaterialPayload>>,
+    mirror: Option<&pulsar_scenedb::gpu::GpuMirrorHandle>,
+) -> helio_mats::asset::ResolvedMaterial {
+    use helio_mats::asset::ResolvedMaterial;
+    if let Some(surface) = &source.surface {
+        return ResolvedMaterial::surface(surface);
+    }
+    material
         .and_then(|material| material.0.resolve(id, 0, mirror, &source.fallback).ok())
         .unwrap_or_else(|| ResolvedMaterial::surface(&source.fallback))
 }

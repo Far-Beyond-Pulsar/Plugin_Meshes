@@ -15,6 +15,8 @@ pub(crate) enum Issue {
     Deforming,
     /// A slot is blended.
     Translucent,
+    /// The mesh can be cut away; an impostor cannot.
+    CutAway,
 }
 
 impl Issue {
@@ -31,6 +33,12 @@ impl Issue {
                 "No impostor: the mesh has a translucent slot",
                 "Impostors are baked for opaque surfaces only. Turn Impostor off for this mesh, \
                  or make the slot opaque.",
+            ),
+            Self::CutAway => (
+                "cut-away",
+                "No impostor: the mesh can be cut away",
+                "A cut-away mesh draws its triangles. Turn Impostor off for this mesh, or turn \
+                 Cut Away off.",
             ),
         };
         Finding::new(
@@ -70,6 +78,9 @@ impl Note {
         }) {
             issues.push(Issue::Translucent);
         }
+        if mesh.cut_away {
+            issues.push(Issue::CutAway);
+        }
         Some(Self {
             asset: mesh.mesh_asset.as_str().to_owned(),
             issues,
@@ -85,17 +96,20 @@ impl Note {
 
 /// The findings of `notes`, one for each mesh and issue, and of the failed
 /// bakes (the mesh's note and the reason).
-/// A mesh whose atlas is ready but past the project's atlas memory budget
-/// (`impostors.atlas_budget_mb`): it keeps drawing its geometry.
-pub(crate) fn over_budget(note: &Note, budget_mib: u64) -> Finding {
+/// A mesh whose atlas is held at a lower resolution than the view samples, to
+/// fit the project's atlas memory budget (`impostors.atlas_budget_mb`).
+pub(crate) fn softened(note: &Note, budget_mib: u64) -> Finding {
     Finding::new(
         format!("budget:{}", note.asset),
         Category::Project,
         Severity::Warning,
-        "An impostor is past the atlas memory budget",
+        "An impostor is softer than the view asks, to fit the atlas memory budget",
     )
     .detail(format!(
-        "The resident impostor atlases would take more than the {budget_mib} MiB of the          Atlas Memory Budget (Project Settings, Mesh Impostors, Memory), so this mesh keeps          drawing its geometry. Raise the budget, or turn Impostor off for meshes that do not          need one."
+        "The impostor atlases the view samples take more than the {budget_mib} MiB of the \
+         Atlas Memory Budget (Project Settings, Mesh Impostors, Memory), so this one is held \
+         at a lower resolution. Raise the budget, or turn Impostor off for meshes that do not \
+         need one."
     ))
     .subject(note.name())
 }

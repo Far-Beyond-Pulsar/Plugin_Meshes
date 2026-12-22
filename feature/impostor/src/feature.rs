@@ -2,7 +2,7 @@
 //! drawer of the G-buffer phase, and the material evaluation of atlas bakes. A graph has them when the host set up an
 //! [`ImpostorRuntime`] and impostors are on.
 
-use helio_feature_api::{pass_node, Feature, FeatureRegistrar};
+use helio_feature_api::{pass_node, Feature, FeatureRegistrar, NodeBuild};
 use helio_frame_api::{FrameNode, Phase, Slot};
 
 use crate::pass::{ImpostorCullPass, ImpostorGBufferPass, SharedDraws};
@@ -89,14 +89,27 @@ impl Feature for ImpostorFeature {
                             .setting::<crate::settings::ImpostorShadowEarlyDepth>()
                             .is_some_and(|early| early.0),
                     ));
-                    build.graph.add_pass(Box::new(ImpostorCullPass::new(
-                        build.env.device,
-                        runtime,
-                        shared,
-                        switch,
-                        draw_distance_of(build.env),
-                        build.env.stats,
-                    )));
+                    // The offers' instances count towards what is sampled too.
+                    let offered = build
+                        .env
+                        .shared(helio_mesh_api::ImpostorSources::default)
+                        .clone();
+                    let late = build
+                        .env
+                        .shared(helio_mesh_api::ImpostorLateSources::default)
+                        .clone();
+                    build.graph.add_pass(Box::new(
+                        ImpostorCullPass::new(
+                            build.env.device,
+                            runtime,
+                            shared,
+                            switch,
+                            draw_distance_of(build.env),
+                            build.env.stats,
+                        )
+                        .with_sources(offered)
+                        .with_sources((*late).clone()),
+                    ));
                     Ok(())
                 },
             )
@@ -224,6 +237,18 @@ struct TracedGrid(SharedGrid);
 #[derive(Default)]
 struct TracedImages(SharedImages);
 
+/// Whether this graph can trace: the deferred lighting reads the visibility,
+/// and the atlases are bound as an array.
+fn traces(build: &mut NodeBuild<'_, '_>) -> bool {
+    helio_frame_api::lighting::lighting_model(build.env)
+        == Some(helio_frame_api::lighting::model::DEFERRED)
+        && build
+            .env
+            .device
+            .features()
+            .contains(helio_core::TEXTURE_BINDING_ARRAYS)
+}
+
 /// The traced sun shadows' passes ([`crate::traced`]): built with the setting
 /// on, in graphs of the deferred lighting, which reads the visibility they
 /// write, on devices with binding arrays. With it off a graph has none of them.
@@ -238,14 +263,7 @@ fn register_traced(registrar: &mut FeatureRegistrar<'_>) {
                 let Some(runtime) = build.env.setting::<ImpostorRuntime>().cloned() else {
                     return Ok(());
                 };
-                let deferred = helio_frame_api::lighting::lighting_model(build.env)
-                    == Some(helio_frame_api::lighting::model::DEFERRED);
-                let arrays = build
-                    .env
-                    .device
-                    .features()
-                    .contains(helio_core::TEXTURE_BINDING_ARRAYS);
-                if !runtime.traced_shadows() || !deferred || !arrays {
+                if !runtime.traced_shadows() || !traces(build) {
                     return Ok(());
                 }
                 let draws = build.env.shared(Shared::default).0.clone();
@@ -279,6 +297,18 @@ fn register_traced(registrar: &mut FeatureRegistrar<'_>) {
                     return Ok(());
                 };
                 let traced = build.env.shared(TracedShared::default).0.clone();
+                // A capture's graph leaves the grid's once-a-frame pass out
+                // and reads what the frame's published.
+                if !helio_frame_api::view::view_of(build.env).is_primary() {
+                    if runtime.traced_shadows() && runtime.traced_in_captures() && traces(build) {
+                        let draws = build.env.shared(Shared::default).0.clone();
+                        let shown = build.env.shared(TracedImages::default).0.clone();
+                        build.graph.add_pass(Box::new(TracePass::for_capture(
+                            runtime, draws, shown, traced,
+                        )));
+                    }
+                    return Ok(());
+                }
                 let grid = build.env.shared(TracedGrid::default).0.clone();
                 if build.graph.find_pass::<TraceGridPass>().is_none() {
                     return Ok(());
@@ -332,6 +362,7 @@ pub fn with_impostors(
     runtime.set_upload_budget(settings.atlas_upload_bytes);
     runtime.set_traced_shadows(settings.traced_shadows);
     runtime.set_traced_rate(settings.traced_shadow_block);
+    runtime.set_traced_in_captures(settings.traced_shadows_in_reflections);
     runtime.set_traced_first_cascade(settings.traced_first_cascade);
     runtime.set_traced_cell_metres(settings.traced_cell_metres);
     config.features.insert_scaled(move |scale| settings.at_scale(scale).switch());

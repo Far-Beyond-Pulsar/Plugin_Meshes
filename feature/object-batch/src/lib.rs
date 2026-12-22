@@ -355,7 +355,7 @@ struct ScratchBuffers {
     prev_rows: wgpu::Buffer,
     /// Per `static_objects` row: its position in the sorted order, from the
     /// last full run (see `cs_final_gather`), then the changed-winding word
-    /// (`winding`).
+    /// (`winding`), then the count of static rows gathered somewhere new.
     sorted_position: wgpu::Buffer,
     /// Dispatch size of the moved-rows gather, derived from the moved list.
     moved_args: wgpu::Buffer,
@@ -425,13 +425,15 @@ impl ScratchBuffers {
                 n * INDIRECT_ARGS_BYTES,
             ),
             // Counts plus two commutative fingerprints of static caster row
-            // membership. Counts alone miss same-count static/movable swaps.
-            shadow_counts: create_storage_buffer(device, "ObjBatch ShadowCounts", 24),
+            // membership (counts alone miss same-count static/movable swaps),
+            // the static casters' instance rows, and how often a static caster
+            // was gathered somewhere new.
+            shadow_counts: create_storage_buffer(device, "ObjBatch ShadowCounts", 28),
             prev_rows: create_storage_buffer(device, "ObjBatch PrevRows", n * PREV_ROW_BYTES),
             sorted_position: create_storage_buffer(
                 device,
                 "ObjBatch SortedPosition",
-                (n + 1) * 4,
+                (n + 2) * 4,
             ),
             moved_args: create_indirect_buffer(device, "ObjBatch MovedArgs", 16),
         }
@@ -1156,14 +1158,29 @@ impl ObjectBatchPass {
             pass.set_bind_group(1, &moved.args, &[]);
             pass.dispatch_workgroups(1, 1, 1);
         }
-        let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("ObjBatch FinalGather (moved)"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&self.pipelines.final_gather_moved);
-        pass.set_bind_group(0, self.final_gather_bg.as_ref().unwrap(), &[]);
-        pass.set_bind_group(1, &moved.gather, &[]);
-        pass.dispatch_workgroups_indirect(&self.scratch.moved_args, 0);
+        {
+            let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("ObjBatch FinalGather (moved)"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipelines.final_gather_moved);
+            pass.set_bind_group(0, self.final_gather_bg.as_ref().unwrap(), &[]);
+            pass.set_bind_group(1, &moved.gather, &[]);
+            pass.dispatch_workgroups_indirect(&self.scratch.moved_args, 0);
+        }
+        self.publish_static_moves(cmds);
+    }
+
+    /// Copies the gathers' count of static rows found somewhere new to
+    /// `SHADOW_CASTER_COUNTS` word 6.
+    fn publish_static_moves(&self, cmds: &mut CommandRecorder<'_>) {
+        cmds.copy_buffer_to_buffer(
+            &self.scratch.sorted_position,
+            u64::from(self.scratch_capacity + 1) * 4,
+            &self.scratch.shadow_counts,
+            24,
+            4,
+        );
     }
 
     /// A run after objects only moved. The sort order, the groups, the draw
@@ -1185,13 +1202,16 @@ impl ObjectBatchPass {
                 return;
             }
         }
-        let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("ObjBatch FinalGather (placements)"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&self.pipelines.final_gather);
-        pass.set_bind_group(0, self.final_gather_bg.as_ref().unwrap(), &[]);
-        pass.dispatch_workgroups_indirect(&self.scratch.dispatch_args, 0);
+        {
+            let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("ObjBatch FinalGather (placements)"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipelines.final_gather);
+            pass.set_bind_group(0, self.final_gather_bg.as_ref().unwrap(), &[]);
+            pass.dispatch_workgroups_indirect(&self.scratch.dispatch_args, 0);
+        }
+        self.publish_static_moves(cmds);
     }
 
     /// Records the full 8-stage dispatch sequence. Shared by the graph-
@@ -1338,6 +1358,7 @@ impl ObjectBatchPass {
             pass.set_bind_group(0, self.shadow_partition_bg.as_ref().unwrap(), &[]);
             pass.dispatch_workgroups_indirect(&self.scratch.dispatch_args, 0);
         }
+        self.publish_static_moves(cmds);
         // These draws are grouped by the windings just gathered.
         cmds.clear_buffer(
             &self.scratch.sorted_position,

@@ -150,6 +150,16 @@ pub fn convert_primitive(
             );
             (Cow::Owned(repaired.vertices), repaired.indices)
         }
+        // An index out of range leaves the primitive as it is, for the error
+        // below to report.
+        None if primitive
+            .indices
+            .iter()
+            .all(|&index| (index as usize) < mesh.vertices.len()) =>
+        {
+            let (vertices, indices) = used_vertices(&mesh.vertices, &primitive.indices);
+            (Cow::Owned(vertices), indices)
+        }
         None => (
             Cow::Borrowed(mesh.vertices.as_slice()),
             primitive.indices.clone(),
@@ -183,6 +193,26 @@ pub fn convert_primitive(
     }
 
     Ok((vertices, indices))
+}
+
+/// The vertices `indices` (all in range) use, in order of first use, and the
+/// indices into them. A mesh's primitives share one vertex list; without this
+/// each would carry all of it.
+pub(crate) fn used_vertices(vertices: &[Vertex], indices: &[u32]) -> (Vec<Vertex>, Vec<u32>) {
+    let mut remap = vec![u32::MAX; vertices.len()];
+    let mut used = Vec::new();
+    let indices = indices
+        .iter()
+        .map(|&index| {
+            let new = &mut remap[index as usize];
+            if *new == u32::MAX {
+                *new = used.len() as u32;
+                used.push(vertices[index as usize].clone());
+            }
+            *new
+        })
+        .collect();
+    (used, indices)
 }
 
 /// Replace the tangents of `vertices` (converted from `source`) with ones that
@@ -417,6 +447,43 @@ mod tests {
             assert!(near(tangent_of(v), along), "corner {corner}");
             assert!(near(bitangent_of(v), -glam::Vec3::Z), "corner {corner}");
         }
+    }
+
+    #[test]
+    fn a_primitive_keeps_only_the_vertices_it_uses() {
+        let mut mesh = Mesh::new("two materials");
+        mesh.vertices = quad(1.0);
+        mesh.vertices.extend(quad(-1.0));
+        for v in &mut mesh.vertices[4..] {
+            v.position.x += 5.0;
+        }
+        let config = crate::LoadConfig::default();
+        let convert = |mesh: &Mesh, indices: &[u32]| {
+            let primitive = solid_rs::geometry::Primitive::triangles(indices.to_vec(), None);
+            convert_primitive(mesh, &primitive, &config).expect("converts")
+        };
+        for source in [[0, 1, 2, 0, 2, 3], [6, 5, 4, 7, 6, 4]] {
+            let (vertices, indices) = convert(&mesh, &source);
+            assert_eq!(vertices.len(), 4);
+            for (&new, old) in indices.iter().zip(source) {
+                let (v, s) = (&vertices[new as usize], &mesh.vertices[old as usize]);
+                assert_eq!(v.position, s.position.to_array());
+                assert_eq!(v.tex_coords0, s.uvs[0].unwrap().to_array());
+            }
+        }
+
+        // Skinned too: the rig import reads the source mesh, not these.
+        for v in &mut mesh.vertices {
+            v.skin_weights = Some(Default::default());
+        }
+        let (vertices, _) = convert(&mesh, &[6, 5, 4]);
+        assert_eq!(vertices.len(), 3);
+    }
+
+    #[test]
+    fn an_index_out_of_range_leaves_the_primitive_as_it_is() {
+        let (vertices, indices) = primitive_of(quad(1.0), vec![0, 1, 9], false);
+        assert_eq!((vertices.len(), indices), (4, vec![0, 1, 9]));
     }
 
     #[test]

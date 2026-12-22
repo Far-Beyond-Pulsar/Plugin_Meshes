@@ -243,7 +243,7 @@ struct Rig {
     representation: wgpu::Buffer,
     spaces: wgpu::Buffer,
     casters: wgpu::Buffer,
-    batch_counts: wgpu::Buffer,
+    caster_counts: wgpu::Buffer,
     stats: wgpu::Buffer,
     lights: wgpu::Buffer,
     core_layout: wgpu::BindGroupLayout,
@@ -312,7 +312,7 @@ impl Rig {
         );
         let casters: Vec<u32> = (0..rows).flat_map(|i| [3, 1, 0, 0, i]).collect();
         let casters = init(&device, bytemuck::cast_slice(&casters), storage);
-        let batch_counts = init(&device, bytemuck::cast_slice(&[rows, rows, 0, 0]), storage);
+        let caster_counts = init(&device, bytemuck::cast_slice(&[rows, 0, 0, 0, 0, 0, 0]), storage);
         let stats = init(
             &device,
             &vec![0u8; helio_core::stats::CAPACITY as usize * 4],
@@ -409,7 +409,7 @@ impl Rig {
             representation,
             spaces,
             casters,
-            batch_counts,
+            caster_counts,
             stats,
             lights,
             core_layout,
@@ -437,7 +437,7 @@ impl Rig {
                     camera: &self.camera,
                     sun: &self.lights,
                     casters: &self.casters,
-                    batch_counts: &self.batch_counts,
+                    caster_counts: &self.caster_counts,
                     instances: &self.instances,
                     coordinate_spaces: &self.spaces,
                     representation: &self.representation,
@@ -593,6 +593,31 @@ fn the_grid_meets_what_a_trace_of_every_caster_meets() {
         assert_eq!(cut, 0, "a lookup of this scene was cut");
         assert_eq!(different, 0, "the grid and the brute force differ");
     }
+}
+
+/// The trees name instance rows, so a re-sort that moves the same casters to other rows (the object batch's
+/// order word) has to build the grid again in the frame it happens (Pulsar-Native#2277): a kept grid marched
+/// another object's placement for every tree that moved.
+#[test]
+fn the_grid_builds_again_when_the_casters_move_to_other_instance_rows() {
+    let Some((mut rig, _)) = Rig::new(
+        |device, queue| vec![crown(device, queue, 21, 1.0), crown(device, queue, 77, 2.5)],
+        scene,
+    ) else {
+        return;
+    };
+    let toward = Vec3::new(0.3, 0.9, 0.2).normalize();
+    assert_eq!(rig.build(toward)[7], 1);
+    assert_eq!(rig.build(toward)[7], 1, "an unchanged grid is kept");
+    // Same count of casters, other rows: word 5 of the batch's caster counts.
+    rig.queue
+        .write_buffer(&rig.caster_counts, 20, bytemuck::bytes_of(&0x1234_5678u32));
+    assert_eq!(rig.build(toward)[7], 2, "the casters moved rows");
+    assert_eq!(rig.build(toward)[7], 2, "and the new grid is kept");
+    // A static caster moved in place: word 6.
+    rig.queue
+        .write_buffer(&rig.caster_counts, 24, bytemuck::bytes_of(&1u32));
+    assert_eq!(rig.build(toward)[7], 3, "a caster was moved");
 }
 
 /// Casters of one sparse atlas stacked on one spot, so their cells list far more than a lookup walks and a ray

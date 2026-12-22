@@ -226,3 +226,61 @@ fn the_suns_shadow_maps_are_asked_for_only_after_a_frame_that_drew() {
         }
     });
 }
+
+/// The back-face passes write each glass back face's depth and interpolated
+/// normal into a colour target: both layers, both windings, build on a device
+/// (the entry points' outputs, the targets and the bindings agree).
+#[test]
+fn the_back_face_pipelines_build_with_their_normal_targets() {
+    pollster::block_on(async {
+        let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env());
+        let adapter = instance.request_adapter(&Default::default()).await.unwrap();
+        let (device, _) = adapter.request_device(&Default::default()).await.unwrap();
+        let mut pass = TransparentPass::new(&device, wgpu::TextureFormat::Rgba16Float)
+            .with_settings(TransparencySettings {
+                concave_glass: true,
+                ..Default::default()
+            });
+        pass.request_back_face_pipelines(&device);
+        for reversed in [false, true] {
+            for second in [false, true] {
+                let key = (reversed, second);
+                if let Err(reason) = pass.back_pipelines.wait(&key).expect("asked for") {
+                    panic!("back faces {key:?} do not build: {reason}");
+                }
+            }
+        }
+    });
+}
+
+/// A scene without glass has no glass back faces: the graph declares none, the
+/// pass makes none, and drops them when the glass goes.
+#[test]
+fn the_glass_back_faces_exist_only_while_asked_for() {
+    pollster::block_on(async {
+        let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env());
+        let adapter = instance.request_adapter(&Default::default()).await.unwrap();
+        let (device, _) = adapter.request_device(&Default::default()).await.unwrap();
+        for (concave_glass, layers) in [(false, 1), (true, 2)] {
+            let mut pass = TransparentPass::new(&device, wgpu::TextureFormat::Rgba16Float)
+                .with_settings(TransparencySettings {
+                    concave_glass,
+                    ..Default::default()
+                });
+            assert!(pass.glass_back.is_none(), "nothing before glass is seen");
+            assert!(
+                !pass.writes().iter().any(|name| name.contains("glass_back")),
+                "the graph allocates no back faces: {:?}",
+                pass.writes()
+            );
+            pass.glass_back_for(&device, [64, 32]);
+            let back = pass.glass_back.as_ref().expect("made");
+            assert_eq!(back.size, [64, 32]);
+            assert_eq!(back.layers.len(), layers);
+            assert_eq!(back.depth.texture().depth_or_array_layers(), layers as u32);
+            assert_eq!(back.normals.texture().format(), GLASS_NORMAL_FORMAT);
+            pass.release_glass_back();
+            assert!(pass.glass_back.is_none());
+        }
+    });
+}

@@ -106,7 +106,7 @@ pub(crate) fn place(mesh: &StaticMeshComponent) -> (String, u64) {
 }
 
 /// Where one atlas is read from and saved to.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Store {
     beside: Option<PathBuf>,
     cache: Option<PathBuf>,
@@ -145,6 +145,15 @@ impl Store {
             beside,
             cache,
             shipped,
+        }
+    }
+
+    /// A store of the one file at `path`.
+    #[cfg(test)]
+    pub(crate) fn beside(path: PathBuf) -> Self {
+        Self {
+            beside: Some(path),
+            ..Self::default()
         }
     }
 
@@ -218,6 +227,14 @@ impl Store {
                 None
             }
         }
+    }
+
+    /// Whether any atlas is stored here, current or not.
+    pub fn has_stored(&self) -> bool {
+        self.beside
+            .iter()
+            .chain(self.cache.iter())
+            .any(|path| engine_fs::virtual_fs::metadata(path).is_ok())
     }
 
     /// Whether an atlas of `identity` is stored, in either form: reads the header only.

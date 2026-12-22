@@ -201,3 +201,90 @@ id = "lit_pt"
 frames = "f.png"
 reference = "emitter_bsdf_path_traced_box"
 max = { mre = 0.04 }
+
+# Mesh impostors. The executable is the engine's own renderer over the
+# impostor tests' scenes (Pulsar `plugins/installed/examples/impostor_regress.rs`):
+# the atlas is baked in the run, the camera is not jittered, the step is fixed.
+
+[[case]]
+name = "impostor_far"
+guards = """
+A 77k triangle two-colour sphere small enough on screen to switch,
+drawn from its atlas: the baked colours, silhouette and lighting. Catches a
+wrong view choice, march or bake, and an impostor that is not drawn at all."""
+exe = "impostor_regress"
+package = "installed_plugins"
+example = true
+timeout_s = 900
+env = { HELIO_IMPOSTOR_CASE = "far", HELIO_IMPOSTOR_PROJECT = "{out}/project", HELIO_CAPTURE = "{out}/f.png" }
+
+[[case.metric]]
+type = "image"
+id = "lit"
+frames = "f_*.png"
+
+[[case.metric]]
+type = "temporal"
+frames = "f_*.png"
+
+[[case]]
+name = "impostor_near"
+guards = """
+The same mesh up close, impostors on: the triangles draw. Catches the
+switch handing over too early, or the atlas drawn over the near mesh."""
+exe = "impostor_regress"
+package = "installed_plugins"
+example = true
+timeout_s = 900
+env = { HELIO_IMPOSTOR_CASE = "near", HELIO_IMPOSTOR_PROJECT = "{out}/project", HELIO_CAPTURE = "{out}/f.png" }
+
+[[case.metric]]
+type = "image"
+id = "lit"
+frames = "f_*.png"
+
+[[case.metric]]
+type = "temporal"
+frames = "f_*.png"
+
+[[case]]
+name = "impostor_shadow"
+guards = """
+The far impostor casting on a ground through the sun's shadow maps.
+Catches casters lost from the faces, a wrong depth written by the march, and
+acne on the ground or the proxy."""
+exe = "impostor_regress"
+package = "installed_plugins"
+example = true
+timeout_s = 900
+env = { HELIO_IMPOSTOR_CASE = "shadow", HELIO_IMPOSTOR_PROJECT = "{out}/project", HELIO_CAPTURE = "{out}/f.png" }
+
+[[case.metric]]
+type = "image"
+id = "lit"
+frames = "f_*.png"
+
+[[case.metric]]
+type = "temporal"
+frames = "f_*.png"
+
+[[case]]
+name = "impostor_traced_shadow"
+guards = """
+The same scene with `impostors.traced_shadows`: the caster leaves the
+sun's faces and is traced per pixel. Catches a rejected traced shader, a
+missing or doubled shadow, and self-shadow on the crown."""
+exe = "impostor_regress"
+package = "installed_plugins"
+example = true
+timeout_s = 900
+env = { HELIO_IMPOSTOR_CASE = "traced", HELIO_IMPOSTOR_PROJECT = "{out}/project", HELIO_CAPTURE = "{out}/f.png" }
+
+[[case.metric]]
+type = "image"
+id = "lit"
+frames = "f_*.png"
+
+[[case.metric]]
+type = "temporal"
+frames = "f_*.png"

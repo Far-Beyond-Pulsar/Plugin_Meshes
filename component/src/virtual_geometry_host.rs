@@ -278,6 +278,10 @@ pub struct VirtualGeometryHost {
     instances: HashMap<Entity, Instance>,
     /// Those instances by content.
     by_content: HashMap<u128, HashSet<Entity>>,
+    /// Of those, the ones that want virtual geometry, by content. Kept by
+    /// [`Self::track`], so a frame's work follows the distinct contents and
+    /// never walks every instance.
+    wanted_by_content: HashMap<u128, HashSet<Entity>>,
     /// Instances to look at this frame.
     dirty: HashSet<Entity>,
     /// Changes for [`Self::apply`].
@@ -310,6 +314,7 @@ impl VirtualGeometryHost {
             fallbacks: HashMap::new(),
             instances: HashMap::new(),
             by_content: HashMap::new(),
+            wanted_by_content: HashMap::new(),
             dirty: HashSet::new(),
             swaps: VecDeque::new(),
             owned: HashMap::new(),
@@ -387,15 +392,13 @@ impl VirtualGeometryHost {
 
         // The contents wanted, and one instance of each (the one a build
         // reads). Switched off with no asset or fallback held there is
-        // nothing to build, request, cut or forget, so a scene's instances
-        // are not walked every frame to find that out.
+        // nothing to build, request, cut or forget.
         let idle = !on && self.assets.is_empty() && self.fallbacks.is_empty();
-        let mut wanted: HashMap<u128, Entity> = HashMap::new();
-        for (&entity, instance) in self.instances.iter().filter(|_| !idle) {
-            if instance.wanted {
-                wanted.entry(instance.content).or_insert(entity);
-            }
-        }
+        let wanted: HashMap<u128, Entity> = if idle {
+            HashMap::new()
+        } else {
+            self.wanted_contents().collect()
+        };
         // A failed content nobody asks for any more is forgotten, so asking
         // again retries it; so is the fallback of a content nobody uses.
         self.assets.retain(|content, asset| {
@@ -476,6 +479,14 @@ impl VirtualGeometryHost {
             }
         }
         self.measure(world, mirror);
+    }
+
+    /// Each content some instance wants virtual geometry for, with one of
+    /// those instances: one step a content.
+    fn wanted_contents(&self) -> impl Iterator<Item = (u128, Entity)> + '_ {
+        self.wanted_by_content
+            .iter()
+            .filter_map(|(&content, entities)| Some((content, *entities.iter().next()?)))
     }
 
     /// Whether [`Self::apply`] has geometry to swap.
@@ -639,6 +650,7 @@ impl VirtualGeometryHost {
             self.cursor = Some(world.open_change_cursor::<StaticMeshComponent>());
             self.instances.clear();
             self.by_content.clear();
+            self.wanted_by_content.clear();
             for (entity, mesh) in world.query::<&StaticMeshComponent>() {
                 self.track(entity, Some(mesh));
             }
@@ -684,12 +696,26 @@ impl VirtualGeometryHost {
                     self.by_content.remove(&old.content);
                 }
             }
+            if old.wanted {
+                if let Some(set) = self.wanted_by_content.get_mut(&old.content) {
+                    set.remove(&entity);
+                    if set.is_empty() {
+                        self.wanted_by_content.remove(&old.content);
+                    }
+                }
+            }
         }
         if let Some(instance) = instance {
             self.by_content
                 .entry(instance.content)
                 .or_default()
                 .insert(entity);
+            if instance.wanted {
+                self.wanted_by_content
+                    .entry(instance.content)
+                    .or_default()
+                    .insert(entity);
+            }
         }
     }
 
@@ -809,6 +835,7 @@ pub fn memory_rows() -> Vec<engine_backend::services::memory_owners::MemoryRow> 
 pub(crate) fn wanted_content(mesh: &StaticMeshComponent) -> Option<u128> {
     let content = mesh.source_key().0;
     (mesh.virtual_geometry
+        && !mesh.cut_away
         && content != 0
         && !mesh.source_vertices().is_empty()
         && mesh.source_indices().len() >= 3
@@ -1144,16 +1171,31 @@ impl Build {
 
     /// The preparation job, leaving what it built in `built`.
     fn job(self, built: Arc<std::sync::OnceLock<Arc<VgeoBytes>>>) -> asset_preparation::Job {
-        asset_preparation::Job::new(
+        let input = std::mem::size_of_val(&self.vertices[..])
+            + std::mem::size_of_val(&self.indices[..]);
+        // A stored mesh is rewritten with the clusters in it.
+        let file = match &self.store {
+            Store::Embedded(path) => Some(path.clone()),
+            _ => None,
+        };
+        let job = asset_preparation::Job::new(
             format!("vgeo:{:032x}", self.content),
             format!("Prepare virtual geometry: {}", self.name),
             move |task| {
                 let result = self.run(task);
-                report_build(&self.name, result.as_ref().err().map(String::as_str));
+                // A cancelled build is not one that could not be made.
+                if !(result.is_err() && task.is_cancelled()) {
+                    report_build(&self.name, result.as_ref().err().map(String::as_str));
+                }
                 let _ = built.set(result?);
                 Ok(())
             },
         )
+        .input_bytes(input as u64);
+        match file {
+            Some(file) => job.touches(&file),
+            None => job,
+        }
     }
 }
 
@@ -1195,10 +1237,34 @@ pub fn jobs(
         .map_err(|_| format!("{} is outside the project", asset.display()))?
         .to_string_lossy()
         .replace('\\', "/");
+    mesh_jobs(task, StaticMeshComponent::for_mesh_asset(&relative))
+}
+
+/// What a placed mesh needs: cluster data for virtual geometry turned on for
+/// the instance.
+#[cfg(feature = "prepare")]
+pub fn placed_jobs(
+    task: &asset_preparation::TaskContext,
+    _project: &Path,
+    placed: &asset_preparation::Placed,
+) -> Result<Vec<asset_preparation::Job>, String> {
+    match crate::components::placed_static_mesh(placed, |mesh| mesh.virtual_geometry)? {
+        Some(mesh) => mesh_jobs(task, mesh),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// The cluster data `component`'s geometry is missing.
+#[cfg(feature = "prepare")]
+fn mesh_jobs(
+    task: &asset_preparation::TaskContext,
+    component: StaticMeshComponent,
+) -> Result<Vec<asset_preparation::Job>, String> {
+    let relative = component.mesh_asset.as_str().to_owned();
     task.set_phase(format!("{relative}: loading the mesh"));
     let mut world = World::new();
     let entity = world.spawn();
-    world.insert(entity, StaticMeshComponent::for_mesh_asset(&relative));
+    world.insert(entity, component);
     if !world.resolve_assets_blocking(Duration::from_secs(120)) {
         return Err(format!("{relative} did not load"));
     }
@@ -1259,6 +1325,10 @@ impl Build {
             return Ok(Arc::new(loaded));
         }
 
+    // The build itself runs to its end once started.
+    if task.is_cancelled() {
+        return Err("cancelled".into());
+    }
     task.set_phase("Building the cluster hierarchy");
     let started = std::time::Instant::now();
     let positions: Vec<[f32; 3]> = vertices.iter().map(|v| v.position).collect();
@@ -1691,6 +1761,44 @@ mod tests {
         // Nothing changed: nothing to do.
         host.follow(&world);
         assert!(host.changes.is_empty());
+    }
+
+    /// A frame looks at each wanted content once, however many instances
+    /// share it, and the index follows instances changing and leaving.
+    #[test]
+    fn the_wanted_contents_are_one_entry_a_content() {
+        let mut world = World::new();
+        let entities: Vec<Entity> = (0..200u128)
+            .map(|i| {
+                let entity = world.spawn();
+                world.insert(entity, vg_mesh(7 + i % 2, true));
+                entity
+            })
+            .collect();
+        let mut host = VirtualGeometryHost::new();
+        host.follow(&world);
+        let contents = |host: &VirtualGeometryHost| {
+            let mut found: Vec<u128> = host.wanted_contents().map(|(content, _)| content).collect();
+            found.sort_unstable();
+            found
+        };
+        assert_eq!(contents(&host), vec![7, 8]);
+
+        // Every instance of content 8 goes: some removed, the rest off.
+        for (i, &entity) in entities.iter().enumerate().skip(1).step_by(2) {
+            if i < 100 {
+                world.remove::<StaticMeshComponent>(entity);
+            } else {
+                world
+                    .get_mut::<StaticMeshComponent>(entity)
+                    .unwrap()
+                    .virtual_geometry = false;
+            }
+        }
+        host.follow(&world);
+        assert_eq!(contents(&host), vec![7]);
+        let (content, entity) = host.wanted_contents().next().unwrap();
+        assert!(host.instances[&entity].wanted && host.instances[&entity].content == content);
     }
 
     /// A translucent slot keeps the mesh classic.

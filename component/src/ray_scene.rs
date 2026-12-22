@@ -101,7 +101,10 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use glam::{DMat4, DVec3};
-use helio_core::{BlasGeometry, BlasManager, BlasSegment, TlasInstanceInput, TlasManager};
+use helio_core::{
+    BlasCounters, BlasGeometry, BlasManager, BlasMemory, BlasSegment, LayeredBlas,
+    TlasInstanceInput, TlasManager,
+};
 use helio_mats::instance::{MaterialInstanceComponent, row_of};
 use helio_mats::{MaterialProgram, MaterialPrograms};
 use helio_mesh_api::{
@@ -121,6 +124,7 @@ use crate::components::{
 use crate::canopy_scene::{CanopyTail, TailKey, BOX_INDICES, BOX_VERTICES, VOLUME_MASK};
 use crate::mesh_materials::MeshMaterials;
 use crate::ray_table::{runs, RayTable};
+use crate::shared_blas::{SharedBlases, SharedKey, SharedState};
 use crate::skin_cache::{SkinCache, SkinCacheFrame};
 
 /// Ancestors followed from a mesh's owner (as the transform hierarchy).
@@ -172,6 +176,17 @@ enum BlasKey {
         entity: u64,
         sections: Vec<(u32, u32, bool)>,
     },
+}
+
+impl BlasKey {
+    /// What this BLAS is to every scene of the device, when it depends on its geometry alone
+    /// (`crate::shared_blas`). A deforming or skinned one is its scene's own.
+    fn shared(&self) -> Option<SharedKey> {
+        match self {
+            Self::Mesh { geometry, sections } => Some((*geometry, sections.clone())),
+            Self::Skinned { .. } | Self::Deforming { .. } => None,
+        }
+    }
 }
 
 /// Where a BLAS's triangles are, for its build.
@@ -344,7 +359,10 @@ struct Stats {
 pub struct WorldRayScene {
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
+    /// The deforming, skinned and volume box BLASes: this scene's own.
     blas: BlasManager,
+    /// The static meshes' BLASes, shared with the device's other scenes.
+    shared: Arc<SharedBlases>,
     tlas: TlasManager,
     blases: HashMap<BlasKey, Blas>,
     build_queue: VecDeque<BlasKey>,
@@ -473,6 +491,7 @@ impl WorldRayScene {
         }
         Some(Self {
             blas: BlasManager::new(device.clone()),
+            shared: SharedBlases::of(&device),
             tlas,
             device,
             queue,
@@ -558,6 +577,7 @@ impl WorldRayScene {
         let store = mirror.store();
         // Compact the BLASes built in earlier frames (a few a frame).
         self.blas.maintain(&self.queue);
+        self.shared.lock().blas.maintain(&self.queue);
         // A new criterion re-tests every traced instance.
         if settings != self.settings {
             self.settings = settings;
@@ -656,9 +676,15 @@ impl WorldRayScene {
         }
         self.emitters_payload = self.emitters.upload(&self.device, &self.queue);
         profiling::profile_scope!("ray_scene: TLAS and report");
+        // Every shared BLAS it takes was built and submitted before this records.
+        let mut shared = self.shared.lock();
+        let blases = LayeredBlas {
+            own: &self.blas,
+            shared: &shared.blas,
+        };
         match self
             .tlas
-            .build_masked(encoder, &self.instances, &self.blas, &self.masks)
+            .build_masked(encoder, &self.instances, &blases, &self.masks)
         {
             Ok(()) => {
                 self.tlas_ok = true;
@@ -674,6 +700,8 @@ impl WorldRayScene {
                 }
             }
         }
+        shared.blas.report(stats);
+        drop(shared);
         self.blas.report(stats);
         self.tlas.report(stats);
         stats.add_named(
@@ -740,9 +768,28 @@ impl WorldRayScene {
             .traces(traced.center.distance(self.eye), traced.radius, slack)
     }
 
-    /// The BLAS manager's counters (builds, refits, compactions).
-    pub fn blas_counters(&self) -> helio_core::BlasCounters {
-        self.blas.counters()
+    /// The counters (builds, refits, compactions) of the BLASes this scene traces: its own and
+    /// the device's shared ones.
+    pub fn blas_counters(&self) -> BlasCounters {
+        let own = self.blas.counters();
+        let shared = self.shared.lock().blas.counters();
+        BlasCounters {
+            builds: own.builds + shared.builds,
+            refits: own.refits + shared.refits,
+            policy_rebuilds: own.policy_rebuilds + shared.policy_rebuilds,
+            compactions: own.compactions + shared.compactions,
+            scratch_bytes: own.scratch_bytes + shared.scratch_bytes,
+        }
+    }
+
+    /// The BLASes only this scene holds.
+    pub fn own_blas_memory(&self) -> BlasMemory {
+        self.blas.memory()
+    }
+
+    /// The static mesh BLASes of the device, shared by every scene on it.
+    pub fn shared_blas_memory(&self) -> BlasMemory {
+        self.shared.lock().blas.memory()
     }
 
     /// The TLAS manager's counters.
@@ -1006,8 +1053,13 @@ impl WorldRayScene {
                         blas
                     }
                     std::collections::hash_map::Entry::Vacant(slot) => {
-                        let id = self.next_id;
-                        self.next_id += 1;
+                        let id = match traced.key.shared() {
+                            Some(key) => self.shared.acquire(&key),
+                            None => {
+                                self.next_id += 1;
+                                self.next_id - 1
+                            }
+                        };
                         // Skinned BLASes are built by the refit budget.
                         if !skinned {
                             self.build_queue.push_back(traced.key.clone());
@@ -1121,7 +1173,10 @@ impl WorldRayScene {
         if let Some(blas) = self.blases.get_mut(&traced.key) {
             blas.users -= 1;
             if blas.users == 0 {
-                self.blas.remove_blas(blas.id);
+                match traced.key.shared() {
+                    Some(key) => self.shared.lock().release(&key),
+                    None => self.blas.remove_blas(blas.id),
+                }
                 self.blases.remove(&traced.key);
             }
         }
@@ -1510,6 +1565,9 @@ impl WorldRayScene {
         let index_pool = store.resolve_buffer_handle(helio_mesh_api::MESH_INDICES.key());
         let mut budget = self.settings.build_triangles;
         let mut built_any = false;
+        // Held until the static builds are submitted, so no scene sees one before.
+        let shared_blases = Arc::clone(&self.shared);
+        let mut shared = shared_blases.lock();
         while let Some(key) = self.build_queue.front() {
             let Some(blas) = self.blases.get(key) else {
                 self.build_queue.pop_front();
@@ -1519,7 +1577,23 @@ impl WorldRayScene {
                 self.build_queue.pop_front();
                 continue;
             }
-            if built_any && blas.triangles > budget {
+            let due = blas.triangles;
+            // A static mesh another scene has built (or could not) costs this one nothing.
+            let done = key.shared().and_then(|shared_key| {
+                match shared.ledger.state(&shared_key) {
+                    Some(SharedState::Built) => Some(BlasState::Built),
+                    Some(SharedState::Failed) => Some(BlasState::Failed),
+                    Some(SharedState::Pending) | None => None,
+                }
+            });
+            if let Some(state) = done {
+                if let Some(blas) = self.blases.get_mut(key) {
+                    blas.state = state;
+                }
+                self.build_queue.pop_front();
+                continue;
+            }
+            if built_any && due > budget {
                 break;
             }
             let key = self.build_queue.pop_front().expect("front");
@@ -1562,9 +1636,25 @@ impl WorldRayScene {
                                     opaque,
                                 })
                                 .collect();
-                        self.blas
-                            .build(blas.id, encoder, segments, movability)
-                            .map_err(|e| e.to_string())
+                        match key.shared() {
+                            // The shared builds' encoder, submitted below, before any
+                            // TLAS can take it.
+                            Some(shared_key) => shared.record(
+                                &shared_key,
+                                &self.device,
+                                |manager, id, encoder| {
+                                    manager
+                                        .build(id, encoder, segments, movability)
+                                        .map(drop)
+                                        .map_err(|e| e.to_string())
+                                },
+                            ),
+                            None => self
+                                .blas
+                                .build(blas.id, encoder, segments, movability)
+                                .map(drop)
+                                .map_err(|e| e.to_string()),
+                        }
                     }
                     _ => Err("the mesh pools are not registered".into()),
                 },
@@ -1611,6 +1701,7 @@ impl WorldRayScene {
             budget = budget.saturating_sub(triangles);
             built_any = true;
         }
+        shared.submit(&self.queue);
     }
 
     /// Build or refit the skinned instances' BLASes whose pose the skin cache
@@ -2293,6 +2384,17 @@ impl WorldRayScene {
             }
         );
         self.logged = Some(stats);
+    }
+}
+
+/// A scene going (its view closed, its renderer replaced, its device lost) releases what it
+/// held of the device's shared BLASes.
+impl Drop for WorldRayScene {
+    fn drop(&mut self) {
+        let mut shared = self.shared.lock();
+        for key in self.blases.keys().filter_map(BlasKey::shared) {
+            shared.release(&key);
+        }
     }
 }
 

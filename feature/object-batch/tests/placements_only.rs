@@ -399,3 +399,126 @@ fn a_moved_rows_run_is_byte_identical_to_a_placements_run_over_every_row() {
         assert_eq!(aabb, other_aabb, "aabb at {position:?} differs");
     }
 }
+
+/// The static casters' order word (`SHADOW_CASTER_COUNTS[5]`) follows where in
+/// the sorted instances each caster is. A material swap re-sorts the rows while
+/// the casters stay the same, which the membership words cannot see; a reader
+/// that keeps a draw's `first_instance` across frames (the impostors' traced
+/// shadow grid) would go on reading another object's row (Pulsar-Native#2277).
+#[test]
+fn a_re_sort_of_the_same_static_casters_changes_their_order_word() {
+    let Some((device, queue)) = device() else {
+        eprintln!("GPU_VALIDATION_SKIPPED_NO_ADAPTER: object batch caster order");
+        return;
+    };
+    use wgpu::util::DeviceExt;
+    let mut rng = Rng(0x2277);
+    let mut base = rows(&mut rng, 2);
+    for (i, row) in base.iter_mut().enumerate() {
+        row.flags = 0;
+        row.mesh_slot = i as u32;
+        row.first_index = i as u32 * 100;
+        row.material_slot = i as u32;
+    }
+    let materials: Vec<TestMaterial> = (0..32)
+        .map(|_| TestMaterial {
+            flags: 0,
+            ..materials()[0]
+        })
+        .collect();
+    let materials_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: None,
+        contents: bytemuck::cast_slice(&materials),
+        usage: wgpu::BufferUsages::STORAGE,
+    });
+    let mut pass = ObjectBatchPass::new(&device);
+    // The caster counts, and the instance slot of each object row.
+    let mut run = |rows: &[StaticObjectComponent]| {
+        let objects = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None,
+            contents: bytemuck::cast_slice(rows),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        pass.run_once_for_testing(&device, &queue, &objects, &materials_buf, rows.len() as u32);
+        let counts: Vec<u32> =
+            bytemuck::pod_collect_to_vec(&read(&device, &queue, pass.shadow_counts_buffer()));
+        let instances = read(&device, &queue, pass.instances_buffer());
+        let object_rows: Vec<u32> = (0..rows.len())
+            .map(|slot| {
+                let at = slot * STRIDE + 204;
+                u32::from_le_bytes(instances[at..at + 4].try_into().unwrap())
+            })
+            .collect();
+        (counts, object_rows)
+    };
+    let (counts, order) = run(&base);
+    assert_eq!(counts[0], 2, "two static casters");
+    let (again, same_order) = run(&base);
+    assert_eq!(same_order, order);
+    assert_eq!(again[5], counts[5], "an unchanged order keeps its word");
+
+    // Swap the first object's material until the sort puts it on the other row.
+    let swapped = (2..32).find_map(|slot| {
+        let mut rows = base.clone();
+        rows[0].material_slot = slot;
+        let (counts, moved) = run(&rows);
+        (moved != order).then_some(counts)
+    });
+    let swapped = swapped.expect("some material slot sorts the two the other way round");
+    assert_eq!(swapped[0], 2);
+    assert_eq!(
+        swapped[3..5],
+        counts[3..5],
+        "the same casters: the membership words do not see the re-sort"
+    );
+    assert_ne!(swapped[5], counts[5], "the order word does");
+}
+
+/// A placement run re-gathers a moved object without a re-sort, so nothing in the
+/// caster lists changes: `SHADOW_CASTER_COUNTS[6]` is what tells a reader that
+/// keeps where the static casters stand (the impostors' traced shadow grid) to
+/// read them again. A movable object, or a run that moves nothing, leaves it.
+#[test]
+fn a_moved_static_caster_raises_the_static_move_count() {
+    let Some((device, queue)) = device() else {
+        eprintln!("GPU_VALIDATION_SKIPPED_NO_ADAPTER: object batch static moves");
+        return;
+    };
+    use wgpu::util::DeviceExt;
+    let mut rng = Rng(0x2277);
+    let mut base = rows(&mut rng, 2);
+    base[0].flags = 0;
+    base[1].flags = helio_mesh_api::INSTANCE_FLAG_MOVABLE;
+    let materials_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: None,
+        contents: bytemuck::cast_slice(&vec![materials()[0]; 32]),
+        usage: wgpu::BufferUsages::STORAGE,
+    });
+    let buffer = |rows: &[StaticObjectComponent]| {
+        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None,
+            contents: bytemuck::cast_slice(rows),
+            usage: wgpu::BufferUsages::STORAGE,
+        })
+    };
+    let mut pass = ObjectBatchPass::new(&device);
+    pass.run_once_for_testing(&device, &queue, &buffer(&base), &materials_buf, 2);
+    let moves = |pass: &ObjectBatchPass| -> u32 {
+        let counts: Vec<u32> =
+            bytemuck::pod_collect_to_vec(&read(&device, &queue, pass.shadow_counts_buffer()));
+        counts[6]
+    };
+    assert_eq!(moves(&pass), 0);
+
+    let mut rows = base.clone();
+    let mut run = |pass: &mut ObjectBatchPass, rows: &[StaticObjectComponent]| {
+        pass.run_placements_for_testing(&device, &queue, &buffer(rows), &materials_buf);
+        moves(pass)
+    };
+    assert_eq!(run(&mut pass, &rows), 0, "nothing moved");
+    rows[1].transform = translation(4.0, 0.0, 0.0);
+    assert_eq!(run(&mut pass, &rows), 0, "a movable object");
+    rows[0].transform = translation(0.0, 0.0, 7.0);
+    assert_eq!(run(&mut pass, &rows), 1, "a static one");
+    assert_eq!(run(&mut pass, &rows), 1, "once a move");
+}

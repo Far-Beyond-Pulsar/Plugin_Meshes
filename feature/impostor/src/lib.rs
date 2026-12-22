@@ -9,6 +9,7 @@
 
 pub mod bake;
 mod batch;
+mod demand;
 mod feature;
 pub mod compute;
 mod lazy;
@@ -31,7 +32,7 @@ pub use runtime::{
 };
 pub use settings::{ImpostorBakeSettings, ImpostorCompute, ImpostorMarch, ImpostorSettings, IMPOSTORS};
 pub use shadow::{shadow_snippets, shadow_source};
-pub use texels::{compressed_first_level, AtlasMap, AtlasTexels, TexelFormat};
+pub use texels::{coarsest_base, compressed_first_level, AtlasMap, AtlasTexels, TexelFormat, COARSE_SQUARE};
 pub use tiles::TileBuilder;
 
 use std::sync::{Arc, Mutex, Weak};
@@ -354,6 +355,26 @@ pub fn release_idle_atlases_at(idle: std::time::Duration, now: std::time::Instan
         }
     }
     drop(gone);
+}
+
+/// Lets go of `gpu` at once instead of after [`RETAIN_IDLE`]: for textures
+/// replaced by another resolution of their atlas, which the memory budget is
+/// waiting for. A renderer still drawing them holds them.
+pub(crate) fn unretain(gpu: &Arc<AtlasGpu>) {
+    let held: Vec<Retained> = {
+        let mut held = retained();
+        let mut gone = Vec::new();
+        let mut index = 0;
+        while index < held.len() {
+            if Arc::ptr_eq(&held[index].gpu, gpu) {
+                gone.push(held.swap_remove(index));
+            } else {
+                index += 1;
+            }
+        }
+        gone
+    };
+    drop(held);
 }
 
 /// The atlases that are on some device, by key: one upload a device.
