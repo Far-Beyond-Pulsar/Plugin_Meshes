@@ -90,7 +90,7 @@ fn impostor_dissolved_at(inst: GpuInstanceData, pixel: vec2<u32>) -> bool {
     let ratio = mesh_impostor_switch_ratio(cameras[0], inst.bounds.w, distance(center, cameras[0].position_near.xyz),
         globals.screen.y, globals.switch_pixels);
     let level = mesh_dissolve_level(ratio, globals.dissolve_band);
-    return !mesh_dissolve_keeps_impostor(pixel, mesh_dissolve_key(inst.bounds.xyz), globals.frame, level);
+    return !mesh_dissolve_keeps_impostor(pixel, mesh_dissolve_key(inst.bounds.xyz), cameras[0], globals.frame, level);
 }
 
 // A mesh-space point on the ray of the pixel centred at `pixel` (+ 0.5), as

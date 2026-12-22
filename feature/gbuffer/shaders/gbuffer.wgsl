@@ -322,7 +322,7 @@ fn compute_velocity(input: VertexOutput) -> vec4<f32> {
 @fragment
 fn fs_main(vertex: VertexOutput, @builtin(front_facing) front: bool) -> GBufferOutput {
     if MESH_DISSOLVE_BAND > 0.0 && globals.debug_mode != MESH_DEBUG_SWITCH_BAND
-        && !mesh_dissolve_keeps_geometry(vec2<u32>(vertex.clip_position.xy), vertex.chain & 0xffffu, globals.frame, vertex.chain >> 16u) {
+        && !mesh_dissolve_keeps_geometry(vec2<u32>(vertex.clip_position.xy), vertex.chain & 0xffffu, cameras[0], globals.frame, vertex.chain >> 16u) {
         discard;
     }
     if HELIO_VIEW_CLIP && helio_view_clipped(cameras[0].view_info.y, cameras[0].clip_plane, vertex.world_position) { discard; }

@@ -50,7 +50,8 @@ struct GridCell {
 @group(0) @binding(3) var<storage, read> casters: array<DrawIndexedIndirect>;
 // The object batch's `SHADOW_CASTER_COUNTS`, written this frame: word 0 the
 // static casters' count, word 5 which instance row each of them is in (the
-// trees list rows, so the grid builds again when it moves).
+// trees list rows, so the grid builds again when it moves), word 6 how often
+// one of them has been moved (the trees hold where they stand).
 @group(0) @binding(4) var<storage, read> caster_counts: array<u32>;
 @group(0) @binding(5) var<storage, read> instances: array<GpuInstanceData>;
 @group(0) @binding(6) var<storage, read> coordinate_spaces: array<mat4x4<f32>>;
@@ -111,7 +112,7 @@ fn decide() {
     let key = vec4<u32>(
         mix_key(mix_key(bits.x, bits.y), bits.z),
         mix_key(mix_key(window.x, window.y), params.cascades.y),
-        mix_key(mix_key(mix_key(params.revision.x, params.revision.y), live), caster_counts[5]),
+        mix_key(mix_key(mix_key(mix_key(params.revision.x, params.revision.y), live), caster_counts[5]), caster_counts[6]),
         1u,
     );
     if all(key == traced_frame.key) && params.revision.w == 0u {

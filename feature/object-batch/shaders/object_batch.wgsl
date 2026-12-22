@@ -264,7 +264,10 @@ struct GpuInstanceAabbOut {
 @group(0) @binding(5) var<storage, read_write> prev_rows_fg: array<PrevRow>;
 
 // Each row's slot in the sorted order, then one word raised when a gather
-// finds a row whose winding changed (`src/winding.rs` reads it back).
+// finds a row whose winding changed (`src/winding.rs` reads it back), then a
+// count of the gathers that found a static (not movable) row somewhere new,
+// which the pass copies to `SHADOW_CASTER_COUNTS` word 6: what a placement run
+// leaves stale that is built from where the static casters stand.
 @group(0) @binding(6) var<storage, read_write> sorted_position_fg: array<atomic<u32>>;
 // Per `static_objects` row, its representation (`REPRESENTATION_*`): another
 // renderer (virtual geometry) draws it in the main view, or a ready impostor may
@@ -272,6 +275,17 @@ struct GpuInstanceAabbOut {
 @group(0) @binding(7) var<storage, read> classic_suppressed_fg: array<u32>;
 const INSTANCE_FLAG_CLASSIC_SUPPRESSED: u32 = 1u << 4u; // mirrors helio_mesh_api
 const INSTANCE_FLAG_IMPOSTOR_READY: u32 = 1u << 7u; // mirrors helio_mesh_api
+
+// Whether two transforms are the same, bit for bit.
+fn same_transform(a: array<array<f32, 4>, 4>, b: array<array<f32, 4>, 4>) -> bool {
+    var same = true;
+    for (var c = 0u; c < 4u; c++) {
+        for (var r = 0u; r < 4u; r++) {
+            same = same && a[c][r] == b[c][r];
+        }
+    }
+    return same;
+}
 
 fn gather_one(i: u32, src: u32) {
     let row = static_objects_fg[src];
@@ -297,7 +311,10 @@ fn gather_one(i: u32, src: u32) {
         // Mirrored or unmirrored since the draws were grouped: they are
         // grouped again.
         if object_transform_mirrors(last.transform) != object_row_mirrors(row) {
-            atomicStore(&sorted_position_fg[arrayLength(&sorted_position_fg) - 1u], 1u);
+            atomicStore(&sorted_position_fg[arrayLength(&sorted_position_fg) - 2u], 1u);
+        }
+        if (row.flags & INSTANCE_FLAG_MOVABLE) == 0u && !same_transform(last.transform, row.transform) {
+            atomicAdd(&sorted_position_fg[arrayLength(&sorted_position_fg) - 1u], 1u);
         }
     }
     prev_rows_fg[src] = PrevRow(row.transform, identity);
@@ -355,7 +372,7 @@ fn cs_final_gather_moved(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let src = moved_list[2u + gid.x];
-    if src >= arrayLength(&sorted_position_fg) - 1u {
+    if src >= arrayLength(&sorted_position_fg) - 2u {
         return;
     }
     let i = atomicLoad(&sorted_position_fg[src]);
