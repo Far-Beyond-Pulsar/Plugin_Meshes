@@ -172,3 +172,49 @@ fn production_pipelines_accept_coverage_and_legacy_templates() {
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     });
 }
+
+/// The pass keeps the sun's shadow maps alive by whether its last frame drew a
+/// transparent layer (`helio_light_api::SUN_SHADOW_MAPS`, Plugin_Lights#18): a level
+/// without glass must not pay for them where rays shadow the sun.
+#[test]
+fn the_suns_shadow_maps_are_asked_for_only_after_a_frame_that_drew() {
+    pollster::block_on(async {
+        let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env());
+        let adapter = instance.request_adapter(&Default::default()).await.unwrap();
+        let (device, queue) = adapter.request_device(&Default::default()).await.unwrap();
+        let mut pass = TransparentPass::new(&device, wgpu::TextureFormat::Rgba16Float);
+        assert!(!pass.drew_layers, "nothing was drawn yet");
+        let camera = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM,
+            mapped_at_creation: false,
+        });
+        let camera_data: helio_core::GpuCameraUniforms = bytemuck::Zeroable::zeroed();
+        let context = helio_core::PrepareContext {
+            device: &device,
+            queue: &queue,
+            frame_num: 0,
+            camera: &camera,
+            camera_data: &camera_data,
+            camera_generation: 0,
+            scene_buffers: &helio_core::SceneBufferProjection::empty(),
+            registry: &helio_core::ResourceRegistry::empty(),
+            resize: false,
+            width: 8,
+            height: 8,
+            delta_time: 0.0,
+            time: 0.0,
+            time_delta: 0.0,
+            world_origin: Default::default(),
+            owns_device: true,
+            uploads: None,
+        };
+        for drew in [false, true, false] {
+            pass.drew_layers = drew;
+            let mut demands = helio_core::FrameDemands::default();
+            pass.declare_frame_demands(&context, &mut demands);
+            assert_eq!(demands.contains(helio_light_api::SUN_SHADOW_MAPS), drew);
+        }
+    });
+}

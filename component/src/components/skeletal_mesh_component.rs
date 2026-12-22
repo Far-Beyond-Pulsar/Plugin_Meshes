@@ -70,6 +70,10 @@ pub struct SkeletalMeshComponent {
     legacy_skeleton: Option<AssetRef<SkeletonAssetKind>>,
     #[serde(skip)]
     pub loaded_mesh: Option<Arc<skeletal_assets::skmesh::SkeletalMeshAsset>>,
+    /// What the loaded mesh's material slots draw, in slot order
+    /// ([`Self::slot_materials`]); empty until it has loaded.
+    #[serde(skip)]
+    slot_materials: Arc<[helio_mats::instance::MaterialSource]>,
     /// The pose an animator shows (model-space matrices by skeleton bone id,
     /// [`Self::show_pose`]); empty for the bind pose. Kept so a reloaded mesh
     /// shows it again.
@@ -149,6 +153,18 @@ impl SkeletalMeshComponent {
         }
     }
 
+    /// What each material slot of the mesh draws: the material the mesh asset
+    /// assigns it, or the default surface.
+    pub fn slot_materials(&self) -> &[helio_mats::instance::MaterialSource] {
+        static DEFAULT: std::sync::LazyLock<[helio_mats::instance::MaterialSource; 1]> =
+            std::sync::LazyLock::new(|| [crate::mesh_materials::default_source()]);
+        if self.slot_materials.is_empty() {
+            &*DEFAULT
+        } else {
+            &self.slot_materials
+        }
+    }
+
     /// Show `pose` (model-space matrices, `bones` naming each skeleton bone)
     /// and refresh the joint palette: each joint's bone in the pose times the
     /// joint's inverse bind matrix. An empty pose is the bind pose.
@@ -205,6 +221,7 @@ impl SkeletalMeshComponent {
         self.bone_palette.clear();
         self.gpu_bone_palettes.clear();
         self.mesh_sections.clear();
+        self.slot_materials = Default::default();
         self.bounds_local = [0.0, 0.0, 0.0, 0.5];
         self.geometry_key = MeshGeometryKey::NONE;
     }
@@ -409,6 +426,8 @@ fn bind_skeletal_mesh(component: &mut SkeletalMeshComponent, view: &AssetView) {
     }
     if let Some(loaded) = view.payload::<LoadedSkeletalMesh>() {
         component.load_mesh(&loaded.0);
+        component.slot_materials =
+            crate::mesh_materials::skinned_sources(&loaded.0.material_slots, path_for_ref).into();
         component.loaded_mesh = Some(loaded.0.clone());
     } else {
         component.loaded_mesh = None;
@@ -638,5 +657,61 @@ mod authority_tests {
             [identity, identity],
             "then the previous pose's"
         );
+    }
+
+    /// Every section of a skinned mesh draws with its own slot's material: a
+    /// row a slot, since the scene join skips a section whose slot has none.
+    #[test]
+    fn each_material_slot_of_a_skinned_mesh_has_the_material_the_asset_names() {
+        use crate::mesh_materials::{MeshMaterialInstances, MeshMaterialRows, skinned_sources};
+        use pulsar_scenedb::World;
+
+        let slot = |material: Option<&str>| skeletal_assets::skmesh::MaterialSlot {
+            id: 0,
+            name: String::new(),
+            material_id: None,
+            material: material.map(str::to_string),
+        };
+        let slots = [
+            slot(Some("materials/hull.mat")),
+            slot(None),
+            slot(Some("materials/gear.mat")),
+        ];
+        let sources = skinned_sources(&slots, |_| None);
+        let assets: Vec<_> = sources.iter().map(|source| source.asset.as_str()).collect();
+        assert_eq!(assets, ["materials/hull.mat", "", "materials/gear.mat"]);
+
+        // An id wins over the path beside it: the file may have moved.
+        let mut moved = slot(Some("materials/hull.mat"));
+        moved.material_id = Some(Default::default());
+        let found = skinned_sources(&[moved], |_| Some("elsewhere/hull.mat".into()));
+        assert_eq!(found[0].asset, "elsewhere/hull.mat");
+
+        let mut world = World::new();
+        let mut instances = MeshMaterialInstances::default();
+        let entity = world.spawn();
+        world.insert(entity, SkeletalMeshComponent::default());
+        instances.step(&mut world);
+        let rows = |world: &World| world.get::<MeshMaterialRows>(entity).unwrap().rows.clone();
+        assert_eq!(
+            rows(&world).len(),
+            1,
+            "the default until the mesh has loaded"
+        );
+        world
+            .get_mut::<SkeletalMeshComponent>(entity)
+            .unwrap()
+            .slot_materials = sources.into();
+        instances.step(&mut world);
+        let held = rows(&world);
+        assert_eq!(held.len(), 3);
+        assert!(held[0] != held[1] && held[1] != held[2] && held[0] != held[2]);
+        // A new pose alone changes none of them.
+        world
+            .get_mut::<SkeletalMeshComponent>(entity)
+            .unwrap()
+            .show_pose(Arc::from(Vec::<String>::new()), Vec::new());
+        instances.step(&mut world);
+        assert_eq!(rows(&world), held);
     }
 }

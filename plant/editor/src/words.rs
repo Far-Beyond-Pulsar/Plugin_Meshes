@@ -50,6 +50,8 @@ pub fn metres(m: f32) -> String {
     format!("{m:.0} m")
 }
 
+/// A file's size, in decimal megabytes as the plan's tables count them
+/// (`.agents/CLADE_PLAN.md`). The one place the editor writes a size on disk.
 pub fn megabytes(bytes: u64) -> String {
     format!("{:.1} MB", bytes as f64 / 1e6)
 }
@@ -187,6 +189,12 @@ mod tests {
         assert_eq!([copies(1), copies(1253)], ["1 copy", "1,253 copies"]);
         assert_eq!([used_from(0.0), used_from(2.2)], ["Close up", "2 m"]);
         assert_eq!([area(&Match { outline: 0.8, area: 1.05 }), area(&Match { outline: 0.8, area: 0.97 }), area(&Match { outline: 0.8, area: 1.001 })], ["+5%", "-3%", "0%"]);
+    }
+
+    /// beech_B is 9.10 MB in the plan; divided by 2^20 it read 8.7 beside the same label.
+    #[test]
+    fn a_files_size_is_in_decimal_megabytes() {
+        assert_eq!([megabytes(9_100_000), megabytes(1_048_576), megabytes(0)], ["9.1 MB", "1.0 MB", "0.0 MB"]);
     }
 
     #[test]

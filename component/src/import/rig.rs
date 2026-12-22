@@ -44,6 +44,11 @@ pub const KIND_SKMESH: &str = "skmesh";
 /// [`ImportOutput::kind`] of an animation sequence.
 pub const KIND_ANIMSEQ: &str = "animseq";
 
+/// [`ImportOutput::source_name`] of the skeleton and mesh made from a skinless
+/// source's moving nodes. Records from before [`ImportOutput::source_skin`]
+/// have neither, and are matched to a skin instead ([`legacy_source_skin`]).
+const NODE_RIG: &str = "node animations";
+
 /// Frame rate given to imported animations; the source keys are in seconds and
 /// are kept exactly, the rate only sets the editor's timeline grid.
 const IMPORT_FPS: f32 = 30.0;
@@ -60,7 +65,8 @@ struct Placed {
     exists: bool,
 }
 
-/// Write a linked asset set per source skin, plus the unskinned node instances.
+/// Write a linked asset set per source skin plus the unskinned node instances,
+/// or the one set of a skinless source with node animations.
 pub fn import_rigs(
     scene: &ConvertedScene,
     asset_hint: &Path,
@@ -76,13 +82,21 @@ pub fn import_rigs(
         .unwrap_or("rig");
     let mut outputs = Vec::new();
     let mut primary = None;
+    let mut parts = Vec::new();
     for (index, rig) in scene.rigs.iter().enumerate() {
+        let Some(source_skin) = rig.source_skin else {
+            let imported = import_node_rig(rig, asset_hint, previous)?;
+            primary.get_or_insert(imported.asset);
+            outputs.extend(imported.outputs);
+            parts.extend(imported.parts);
+            continue;
+        };
         let scoped: Vec<_> = previous
             .outputs
             .iter()
             .filter(|output| {
-                output.source_skin == Some(rig.source_skin)
-                    || (legacy_skin == Some(rig.source_skin)
+                output.source_skin == Some(source_skin)
+                    || (legacy_skin == Some(source_skin)
                         && output.source_skin.is_none()
                         && matches!(
                             output.kind.as_str(),
@@ -91,14 +105,14 @@ pub fn import_rigs(
             })
             .map(|output| {
                 let mut output = output.clone();
-                output.source_skin = Some(rig.source_skin);
+                output.source_skin = Some(source_skin);
                 output
             })
             .collect();
         let hint = if index == 0 {
             asset_hint.to_path_buf()
         } else {
-            asset_hint.with_file_name(format!("{stem}_skin_{}.mesh", rig.source_skin))
+            asset_hint.with_file_name(format!("{stem}_skin_{source_skin}.mesh"))
         };
         let imported = import_rig(
             rig,
@@ -111,7 +125,9 @@ pub fn import_rigs(
         primary.get_or_insert(imported.asset);
         outputs.extend(imported.outputs);
     }
-    let parts = import_static_parts(scene, asset_hint, previous, &mut outputs)?;
+    if scene.rigs.iter().all(|rig| rig.source_skin.is_some()) {
+        parts = import_static_parts(scene, asset_hint, previous, &mut outputs)?;
+    }
     // Keep removed skins/animations available, just as single-rig imports keep
     // removed clips. Match ids too, since an output may have moved since import.
     let retained: Vec<_> = previous
@@ -126,8 +142,8 @@ pub fn import_rigs(
         .cloned()
         .collect();
     outputs.extend(retained);
-    // Companions serve the static parts; the skinned meshes' slots are not
-    // assigned, so without parts there is nothing to make.
+    // Companions serve the static parts and a node rig's mesh; the skinned
+    // meshes' slots are not assigned, so without parts there is nothing to make.
     let surfaces = if parts.is_empty() {
         Vec::new()
     } else {
@@ -139,6 +155,65 @@ pub fn import_rigs(
         surfaces,
         parts,
     })
+}
+
+/// The asset set of a skinless source's moving nodes. Its mesh is the whole
+/// model, so it takes the source's materials as the static mesh would.
+fn import_node_rig(
+    rig: &ImportedRig,
+    asset_hint: &Path,
+    previous: &Previous,
+) -> Result<Imported, String> {
+    let is_set = |output: &ImportOutput| {
+        output.source_skin.is_none() && output.source_name.as_deref() == Some(NODE_RIG)
+    };
+    // A clip on its own proves no earlier node rig: it can be one an old
+    // single-skin import left.
+    let known = previous.outputs.iter().any(is_set);
+    let scoped: Vec<_> = previous
+        .outputs
+        .iter()
+        .filter(|output| {
+            is_set(output) || (known && output.source_skin.is_none() && output.kind == KIND_ANIMSEQ)
+        })
+        .cloned()
+        .collect();
+    let mut imported = import_rig(
+        rig,
+        asset_hint,
+        &Previous {
+            project_root: previous.project_root,
+            outputs: &scoped,
+        },
+    )?;
+    imported.parts.push(ImportedPart {
+        asset: imported.asset.clone(),
+        slots: slot_materials(rig)
+            .into_iter()
+            .map(|material| material.map(|index| index as u32))
+            .collect(),
+    });
+    Ok(imported)
+}
+
+/// Give each `(slot, material)` of the skeletal mesh at `path` that has no
+/// material this one: what the user assigned stays.
+pub fn assign_default_materials(path: &Path, assignments: &[(u32, String)]) -> Result<(), String> {
+    let mut mesh =
+        load_skmesh_asset(path).map_err(|e| format!("read {}: {e:#}", path.display()))?;
+    let mut changed = false;
+    for (slot, material) in assignments {
+        if let Some(slot) = mesh.material_slots.get_mut(*slot as usize) {
+            if slot.material.is_none() && slot.material_id.is_none() {
+                slot.material = Some(material.clone());
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        save_skmesh_asset(path, &mesh).map_err(|e| format!("write {}: {e:#}", path.display()))?;
+    }
+    Ok(())
 }
 
 /// Legacy records lack a source skin. The saved palette identifies the rig
@@ -153,6 +228,7 @@ fn legacy_source_skin(
         .iter()
         .filter(|output| {
             output.source_skin.is_none()
+                && output.source_name.as_deref() != Some(NODE_RIG)
                 && matches!(output.kind.as_str(), KIND_SKELETON | KIND_SKMESH)
         })
         .collect();
@@ -190,7 +266,7 @@ fn legacy_source_skin(
     });
     let matched = matches.next();
     match (matched, matches.next()) {
-        (Some(rig), None) => Ok(Some(rig.source_skin)),
+        (Some(rig), None) => Ok(rig.source_skin),
         _ => Err("cannot identify the legacy source skin uniquely from the saved skeletal mesh or skeleton; restore the previous source and skeletal outputs, reimport once to record skin identities, then apply the source changes".into()),
     }
 }
@@ -265,11 +341,12 @@ fn import_rig(
         .unwrap_or_else(|| "rig".to_string());
     virtual_fs::create_dir_all(dir).map_err(|e| format!("create {}: {e:#}", dir.display()))?;
 
+    let set_name = rig.source_skin.is_none().then_some(NODE_RIG);
     let mut taken: HashSet<PathBuf> = HashSet::new();
     let skeleton_at = place(
         previous,
         KIND_SKELETON,
-        None,
+        set_name,
         dir,
         &stem,
         SKELETON_EXTENSION,
@@ -278,7 +355,7 @@ fn import_rig(
     let mesh_at = place(
         previous,
         KIND_SKMESH,
-        None,
+        set_name,
         dir,
         &stem,
         SKMESH_EXTENSION,
@@ -347,15 +424,15 @@ fn import_rig(
             path: relative_key(root, &skeleton_at.path),
             kind: KIND_SKELETON.into(),
             id: Some(skeleton.id.to_string()),
-            source_name: None,
-            source_skin: Some(rig.source_skin),
+            source_name: set_name.map(str::to_string),
+            source_skin: rig.source_skin,
         },
         ImportOutput {
             path: relative_key(root, &mesh_at.path),
             kind: KIND_SKMESH.into(),
             id: Some(mesh.id.to_string()),
-            source_name: None,
-            source_skin: Some(rig.source_skin),
+            source_name: set_name.map(str::to_string),
+            source_skin: rig.source_skin,
         },
     ];
 
@@ -399,7 +476,7 @@ fn import_rig(
             kind: KIND_ANIMSEQ.into(),
             id: Some(sequence.id.to_string()),
             source_name: Some(clip.name.clone()),
-            source_skin: Some(rig.source_skin),
+            source_skin: rig.source_skin,
         });
     }
     // Animations the source no longer has stay on disk and in the record, so
@@ -466,9 +543,20 @@ fn skeleton_bones(rig: &ImportedRig, ids: &[String]) -> Vec<Bone> {
         .collect()
 }
 
+/// The source material behind each material slot of the rig's mesh: one slot
+/// per material any LOD uses, in order of first use.
+fn slot_materials(rig: &ImportedRig) -> Vec<Option<usize>> {
+    let mut slots: Vec<Option<usize>> = Vec::new();
+    for section in rig.lods.iter().flat_map(|lod| &lod.sections) {
+        if !slots.contains(&section.material_index) {
+            slots.push(section.material_index);
+        }
+    }
+    slots
+}
+
 fn build_mesh(rig: &ImportedRig, bone_ids: &[String], skeleton: SkeletonId) -> SkeletalMeshAsset {
-    // One slot per material any LOD uses, in order of first use.
-    let mut slot_materials: Vec<Option<usize>> = Vec::new();
+    let slot_materials = slot_materials(rig);
     let lods = rig
         .lods
         .iter()
@@ -477,16 +565,10 @@ fn build_mesh(rig: &ImportedRig, bone_ids: &[String], skeleton: SkeletonId) -> S
             let mut indices = Vec::new();
             let mut sections = Vec::new();
             for section in &source_lod.sections {
-                let slot = match slot_materials
+                let slot = slot_materials
                     .iter()
                     .position(|m| *m == section.material_index)
-                {
-                    Some(slot) => slot,
-                    None => {
-                        slot_materials.push(section.material_index);
-                        slot_materials.len() - 1
-                    }
-                };
+                    .expect("every section's material has a slot");
                 sections.push(MeshSection {
                     first_index: indices.len() as u32,
                     index_count: section.indices.len() as u32,

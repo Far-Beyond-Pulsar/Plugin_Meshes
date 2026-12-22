@@ -8,6 +8,11 @@
 //! Bones are the skin's joint nodes plus every ancestor of a joint, so each
 //! bone's world transform is the joint's world transform in the source and the
 //! inverse bind matrices stay valid.
+//!
+//! A source with no skin can still move: hinges, doors, landing gear are plain
+//! nodes with keys. With [`crate::LoadConfig::rig_node_animations`] such a
+//! source gives one rig too ([`extract_node_rig`]): the moving mesh nodes and
+//! their ancestors are the bones, and every vertex follows its own node only.
 
 use std::collections::{HashMap, HashSet};
 
@@ -17,8 +22,9 @@ use solid_rs::Scene;
 /// A rigged model: one skeleton, the mesh skinned to it, and its animations.
 #[derive(Clone, Debug)]
 pub struct ImportedRig {
-    /// Index in the source skin table; independent of names and node traversal order.
-    pub source_skin: usize,
+    /// Index in the source skin table; independent of names and node traversal
+    /// order. `None` for the rig made of a skinless source's moving nodes.
+    pub source_skin: Option<usize>,
     pub name: String,
     /// Parents come before their children.
     pub bones: Vec<ImportedBone>,
@@ -143,10 +149,286 @@ pub fn extract_rigs(scene: &Scene, config: &crate::LoadConfig) -> crate::Result<
             }
         }
     }
+    if skins.is_empty() && config.rig_node_animations {
+        return Ok(extract_node_rig(scene, config)?.into_iter().collect());
+    }
     skins
         .into_iter()
         .map(|skin| extract_skin_rig(scene, config, skin))
         .collect()
+}
+
+/// One mesh node as a rig draws it: the mesh and, for a node that has no skin,
+/// the joint that carries it and where the bind pose puts it.
+struct RigMesh {
+    mesh: usize,
+    rigid: Option<(u16, glam::Mat4)>,
+}
+
+/// The name of the bone that holds a node rig's still geometry and parents its
+/// moving roots. It never moves, so no clip has root motion by accident.
+const STILL_BONE: &str = "model_root";
+
+/// A visible node of the scene, in an order with parents first.
+struct PlacedNode<'a> {
+    node: &'a solid_rs::scene::Node,
+    parent: Option<usize>,
+    /// Rest transform from the model's space, translations in import units.
+    world: glam::Mat4,
+    /// The node or one of its ancestors is animated.
+    moves: bool,
+}
+
+/// Every visible node reached from the scene's roots.
+fn placed_nodes<'a>(
+    scene: &'a Scene,
+    animated: &HashSet<NodeId>,
+    scale: f32,
+) -> Vec<PlacedNode<'a>> {
+    let mut placed: Vec<PlacedNode> = Vec::with_capacity(scene.nodes.len());
+    let mut seen: HashSet<NodeId> = HashSet::new();
+    let mut stack: Vec<(NodeId, Option<usize>)> =
+        scene.roots.iter().rev().map(|id| (*id, None)).collect();
+    while let Some((id, parent)) = stack.pop() {
+        let Some(node) = scene.node(id) else {
+            continue;
+        };
+        if node.extensions.get::<solid_rs::scene::Hidden>().is_some() || !seen.insert(id) {
+            continue;
+        }
+        let mut local = node.transform.to_matrix().to_cols_array();
+        for t in &mut local[12..15] {
+            *t *= scale;
+        }
+        let local = glam::Mat4::from_cols_array(&local);
+        let (above, moved) = parent.map_or((glam::Mat4::IDENTITY, false), |index| {
+            (placed[index].world, placed[index].moves)
+        });
+        let index = placed.len();
+        placed.push(PlacedNode {
+            node,
+            parent,
+            world: above * local,
+            moves: moved || animated.contains(&id),
+        });
+        stack.extend(
+            node.children
+                .iter()
+                .rev()
+                .map(|child| (*child, Some(index))),
+        );
+    }
+    placed
+}
+
+/// The nodes `animation` moves off their rest transform. Exporters often key
+/// every node of a still model; a channel that only repeats the rest value
+/// moves nothing.
+fn moved_nodes(scene: &Scene, animation: &solid_rs::scene::Animation) -> HashSet<NodeId> {
+    const STILL: f32 = 1e-5;
+    let mut moved = HashSet::new();
+    for channel in &animation.channels {
+        let (id, stride) = match &channel.target {
+            AnimationTarget::Translation(id) | AnimationTarget::Scale(id) => (*id, 3),
+            AnimationTarget::Rotation(id) => (*id, 4),
+            AnimationTarget::MorphWeight { .. } => continue,
+        };
+        let Some(node) = scene.node(id) else {
+            continue;
+        };
+        let t = &node.transform;
+        let rest = match &channel.target {
+            AnimationTarget::Rotation(_) => t.rotation.to_array().to_vec(),
+            AnimationTarget::Scale(_) => t.scale.to_array().to_vec(),
+            _ => t.translation.to_array().to_vec(),
+        };
+        let curve = Curve {
+            interpolation: channel.interpolation,
+            times: &channel.times,
+            values: &channel.values,
+            stride,
+        };
+        let near = |key: &[f32], sign: f32| {
+            key.iter()
+                .zip(&rest)
+                .all(|(a, b)| (a - sign * b).abs() <= STILL * b.abs().max(1.0))
+        };
+        let still = (0..curve.times.len()).all(|k| {
+            let key = curve.key(k);
+            // q and -q are the same rotation.
+            (near(key, 1.0) || (stride == 4 && near(key, -1.0)))
+                && [true, false]
+                    .iter()
+                    .all(|side| curve.tangent(k, *side).iter().all(|v| v.abs() <= STILL))
+        });
+        if !still {
+            moved.insert(id);
+        }
+    }
+    moved
+}
+
+/// The animations of a source without a rig that move something it draws.
+pub fn unrigged_animations(scene: &Scene, rigs: &[ImportedRig]) -> Vec<String> {
+    if !rigs.is_empty() {
+        return Vec::new();
+    }
+    scene
+        .animations
+        .iter()
+        .enumerate()
+        .filter(|(_, animation)| {
+            let animated = moved_nodes(scene, animation);
+            !animated.is_empty()
+                && placed_nodes(scene, &animated, 1.0)
+                    .iter()
+                    .any(|p| p.moves && p.node.mesh.is_some())
+        })
+        .map(|(n, animation)| clip_name(animation, n))
+        .collect()
+}
+
+/// The rig of a source with no skin whose animations move mesh nodes, or
+/// `None` when nothing it draws moves.
+///
+/// The geometry is baked in the rest pose, as the static mesh of the same
+/// source has it, so bounds and an unposed draw are right without a skeleton.
+/// Meshes that never move share one still joint: the palette grows with the
+/// moving parts, not with the size of the model.
+fn extract_node_rig(
+    scene: &Scene,
+    config: &crate::LoadConfig,
+) -> crate::Result<Option<ImportedRig>> {
+    let animated: HashSet<NodeId> = scene
+        .animations
+        .iter()
+        .flat_map(|animation| moved_nodes(scene, animation))
+        .collect();
+    if animated.is_empty() {
+        return Ok(None);
+    }
+    let scale = config.import_scale.x;
+    let placed = placed_nodes(scene, &animated, scale);
+    let drawn = |p: &PlacedNode| p.node.mesh.filter(|mesh| *mesh < scene.meshes.len());
+
+    // ── Bones: the moving mesh nodes and what is above them ────────────────
+    let mut kept = vec![false; placed.len()];
+    for (index, _) in placed
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.moves && drawn(p).is_some())
+    {
+        let mut current = Some(index);
+        while let Some(at) = current.filter(|at| !kept[*at]) {
+            kept[at] = true;
+            current = placed[at].parent;
+        }
+    }
+    if !kept.contains(&true) {
+        return Ok(None);
+    }
+    let mut bones = vec![ImportedBone {
+        name: STILL_BONE.to_string(),
+        parent: None,
+        translation: [0.0; 3],
+        rotation: [0.0, 0.0, 0.0, 1.0],
+        scale: [1.0; 3],
+    }];
+    let mut bone_at = vec![0usize; placed.len()];
+    let mut bone_of: HashMap<NodeId, usize> = HashMap::new();
+    for (index, p) in placed.iter().enumerate().filter(|(index, _)| kept[*index]) {
+        bone_at[index] = bones.len();
+        bone_of.insert(p.node.id, bones.len());
+        bones.push(bone(
+            p.node,
+            Some(p.parent.map_or(0, |at| bone_at[at])),
+            scale,
+        ));
+    }
+
+    // ── Joints and the geometry they carry ─────────────────────────────────
+    let identity = glam::Mat4::IDENTITY;
+    let mut joints = vec![ImportedJoint {
+        bone: 0,
+        inverse_bind: identity.to_cols_array(),
+    }];
+    let mut meshes: Vec<RigMesh> = Vec::new();
+    for (index, p) in placed.iter().enumerate() {
+        let Some(mesh) = drawn(p) else {
+            continue;
+        };
+        if !p.moves {
+            meshes.push(RigMesh {
+                mesh,
+                rigid: Some((0, p.world)),
+            });
+            continue;
+        }
+        let joint = u16::try_from(joints.len()).map_err(|_| {
+            crate::AssetError::InvalidData("more than 65535 animated mesh nodes".into())
+        })?;
+        // A part at rest with no size (scaled in by its clip) has no inverse:
+        // its vertices stay in the node's own space.
+        let inverse = p.world.inverse();
+        let (inverse_bind, at) = if inverse.is_finite() {
+            (inverse, p.world)
+        } else {
+            (identity, identity)
+        };
+        joints.push(ImportedJoint {
+            bone: bone_at[index],
+            inverse_bind: inverse_bind.to_cols_array(),
+        });
+        meshes.push(RigMesh {
+            mesh,
+            rigid: Some((joint, at)),
+        });
+    }
+    // A mesh no node names is drawn where it is, as in the static mesh.
+    let named: HashSet<usize> = scene.nodes.iter().filter_map(|node| node.mesh).collect();
+    meshes.extend(
+        (0..scene.meshes.len())
+            .filter(|mesh| !named.contains(mesh))
+            .map(|mesh| RigMesh {
+                mesh,
+                rigid: Some((0, identity)),
+            }),
+    );
+
+    Ok(Some(ImportedRig {
+        source_skin: None,
+        name: scene.name.clone(),
+        animations: extract_animations(scene, &bones, &bone_of, scale)?,
+        lods: extract_geometry(scene, config, meshes, joints.len())?,
+        bones,
+        joints,
+        material_names: scene.materials.iter().map(|m| m.name.clone()).collect(),
+    }))
+}
+
+/// `node` as a bone, its translation in import units.
+fn bone(node: &solid_rs::scene::Node, parent: Option<usize>, scale: f32) -> ImportedBone {
+    let t = &node.transform;
+    ImportedBone {
+        name: node.name.clone(),
+        parent,
+        translation: [
+            t.translation.x * scale,
+            t.translation.y * scale,
+            t.translation.z * scale,
+        ],
+        rotation: [t.rotation.x, t.rotation.y, t.rotation.z, t.rotation.w],
+        scale: [t.scale.x, t.scale.y, t.scale.z],
+    }
+}
+
+/// The name of the source's `n`th animation.
+fn clip_name(animation: &solid_rs::scene::Animation, n: usize) -> String {
+    if animation.name.is_empty() {
+        format!("Animation {}", n + 1)
+    } else {
+        animation.name.clone()
+    }
 }
 
 fn extract_skin_rig(
@@ -209,24 +491,13 @@ fn extract_skin_rig(
         let Some(node) = node_by_id.get(&id) else {
             continue;
         };
-        let t = &node.transform;
         let index = bones.len();
         if bone_of.insert(id, index).is_some() {
             return Err(crate::AssetError::InvalidData(format!(
                 "cycle or repeated node in skin {skin_index}"
             )));
         }
-        bones.push(ImportedBone {
-            name: node.name.clone(),
-            parent,
-            translation: [
-                t.translation.x * scale,
-                t.translation.y * scale,
-                t.translation.z * scale,
-            ],
-            rotation: [t.rotation.x, t.rotation.y, t.rotation.z, t.rotation.w],
-            scale: [t.scale.x, t.scale.y, t.scale.z],
-        });
+        bones.push(bone(node, parent, scale));
         for child in node.children.iter().rev().filter(|c| in_rig.contains(c)) {
             stack.push((*child, Some(index)));
         }
@@ -256,9 +527,13 @@ fn extract_skin_rig(
         })
         .collect();
 
-    let lods = extract_geometry(scene, config, mesh_indices, skin.joints.len())?;
+    let meshes = mesh_indices
+        .into_iter()
+        .map(|mesh| RigMesh { mesh, rigid: None })
+        .collect();
+    let lods = extract_geometry(scene, config, meshes, skin.joints.len())?;
     Ok(ImportedRig {
-        source_skin: skin_index,
+        source_skin: Some(skin_index),
         name: skin.name.clone(),
         animations: extract_animations(scene, &bones, &bone_of, scale)?,
         bones,
@@ -271,26 +546,31 @@ fn extract_skin_rig(
 fn extract_geometry(
     scene: &Scene,
     config: &crate::LoadConfig,
-    mesh_indices: Vec<usize>,
+    meshes: Vec<RigMesh>,
     joint_count: usize,
 ) -> crate::Result<Vec<ImportedLod>> {
     let scale = config.import_scale.x;
-    let mut mesh_lods: std::collections::BTreeMap<usize, Vec<usize>> =
+    let mut mesh_lods: std::collections::BTreeMap<usize, Vec<RigMesh>> =
         std::collections::BTreeMap::new();
-    for mesh_index in mesh_indices {
-        let name = &scene.meshes[mesh_index].name;
+    for rig_mesh in meshes {
+        let name = &scene.meshes[rig_mesh.mesh].name;
         mesh_lods
             .entry(lod_index(name).unwrap_or(0))
             .or_default()
-            .push(mesh_index);
+            .push(rig_mesh);
     }
     let mut lods = Vec::with_capacity(mesh_lods.len());
     let mut unweighted = 0usize;
-    for (_, mesh_indices) in mesh_lods {
+    for (_, rig_meshes) in mesh_lods {
         let mut vertices: Vec<RigVertex> = Vec::new();
         let mut sections: Vec<RigSection> = Vec::new();
-        for mesh_index in mesh_indices {
-            let mesh = &scene.meshes[mesh_index];
+        for RigMesh { mesh, rigid } in rig_meshes {
+            let mesh = &scene.meshes[mesh];
+            // A mirrored node turns its triangles inside out; their order is
+            // reversed with it.
+            let mirrored = rigid.is_some_and(|(_, at)| at.determinant() < 0.0);
+            let normal_matrix =
+                rigid.map(|(_, at)| glam::Mat3::from_mat4(at.inverse().transpose()));
             let base = u32::try_from(vertices.len())
                 .map_err(|_| crate::AssetError::InvalidData("too many skinned vertices".into()))?;
             let count = u32::try_from(mesh.vertices.len())
@@ -299,7 +579,18 @@ fn extract_geometry(
                 crate::AssetError::InvalidData("too many skinned vertices".into())
             })?;
             for v in &mesh.vertices {
-                let normal = v.normal.map_or([0.0, 1.0, 0.0], |n| [n.x, n.y, n.z]);
+                let mut normal = v.normal.map_or([0.0, 1.0, 0.0], |n| [n.x, n.y, n.z]);
+                let mut position = [
+                    v.position.x * scale,
+                    v.position.y * scale,
+                    v.position.z * scale,
+                ];
+                if let (Some((_, at)), Some(matrix)) = (rigid, normal_matrix) {
+                    position = at.transform_point3(position.into()).to_array();
+                    normal = (matrix * glam::Vec3::from(normal))
+                        .try_normalize()
+                        .map_or(normal, |n| n.to_array());
+                }
                 let uv = v.uvs[0].map_or([0.0, 0.0], |uv| {
                     if config.flip_uv_y {
                         [uv.x, 1.0 - uv.y]
@@ -307,20 +598,19 @@ fn extract_geometry(
                         [uv.x, uv.y]
                     }
                 });
-                let (vertex_joints, weights) = v
-                    .skin_weights
-                    .as_ref()
-                    .and_then(|sw| clean_weights(sw.joints, sw.weights, joint_count))
-                    .unwrap_or_else(|| {
-                        unweighted += 1;
-                        ([0; 4], [1.0, 0.0, 0.0, 0.0])
-                    });
+                let (vertex_joints, weights) = match rigid {
+                    Some((joint, _)) => ([joint, 0, 0, 0], [1.0, 0.0, 0.0, 0.0]),
+                    None => v
+                        .skin_weights
+                        .as_ref()
+                        .and_then(|sw| clean_weights(sw.joints, sw.weights, joint_count))
+                        .unwrap_or_else(|| {
+                            unweighted += 1;
+                            ([0; 4], [1.0, 0.0, 0.0, 0.0])
+                        }),
+                };
                 vertices.push(RigVertex {
-                    position: [
-                        v.position.x * scale,
-                        v.position.y * scale,
-                        v.position.z * scale,
-                    ],
+                    position,
                     normal,
                     uv,
                     joints: vertex_joints,
@@ -330,7 +620,7 @@ fn extract_geometry(
             for primitive in &mesh.primitives {
                 if primitive.topology != solid_rs::geometry::Topology::TriangleList {
                     log::warn!(
-                        "Skinned mesh '{}' has a non-triangle primitive; skipped",
+                        "Rigged mesh '{}' has a non-triangle primitive; skipped",
                         mesh.name
                     );
                     continue;
@@ -341,14 +631,19 @@ fn extract_geometry(
                         mesh.name
                     )));
                 }
-                let indices = primitive.indices.iter().map(|i| base + i);
+                let mut indices: Vec<u32> = primitive.indices.iter().map(|i| base + i).collect();
+                if mirrored {
+                    for triangle in indices.as_chunks_mut::<3>().0 {
+                        triangle.swap(1, 2);
+                    }
+                }
                 match sections
                     .iter_mut()
                     .find(|s| s.material_index == primitive.material_index)
                 {
                     Some(section) => section.indices.extend(indices),
                     None => sections.push(RigSection {
-                        indices: indices.collect(),
+                        indices,
                         material_index: primitive.material_index,
                     }),
                 }
@@ -797,11 +1092,7 @@ fn extract_animations(
             tracks.push(ImportedTrack { bone, keys });
         }
         clips.push(ImportedClip {
-            name: if animation.name.is_empty() {
-                format!("Animation {}", n + 1)
-            } else {
-                animation.name.clone()
-            },
+            name: clip_name(animation, n),
             duration: animation.duration(),
             tracks,
         });

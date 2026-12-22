@@ -59,6 +59,14 @@ impl Importer for ModelImporter {
             let surfaces = surfaces_of(&scene, source, asset, settings);
             rig::import_rigs(&scene, asset, previous, surfaces)
         } else {
+            if !scene.unrigged_animations.is_empty() {
+                tracing::warn!(
+                    source = %source.display(),
+                    animations = scene.unrigged_animations.join(", "),
+                    "the model's animations are not imported: turn on \"Node animations\" in its \
+                     import options to keep them"
+                );
+            }
             let surfaces = surfaces_of(&scene, source, asset, settings);
             if scene.parts.len() > 1 && !settings.combine_meshes {
                 return import_parts(&scene, source, asset, previous, surfaces);
@@ -86,8 +94,15 @@ pub fn assign_default_materials(
     native_asset: &Path,
     assignments: &[(u32, String)],
 ) -> Result<(), String> {
-    if assignments.is_empty() || native_asset.extension().is_none_or(|ext| ext != "mesh") {
+    if assignments.is_empty() {
         return Ok(());
+    }
+    match native_asset.extension().and_then(|ext| ext.to_str()) {
+        Some("mesh") => {}
+        Some(skeletal_assets::skmesh::SKMESH_EXTENSION) => {
+            return rig::assign_default_materials(native_asset, assignments);
+        }
+        _ => return Ok(()),
     }
     let bytes =
         engine_fs::virtual_fs::read_file(native_asset).map_err(|error| error.to_string())?;
