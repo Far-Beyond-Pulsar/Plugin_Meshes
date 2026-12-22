@@ -223,7 +223,6 @@ impl CladeEditor {
     /// Shows a plant as it was just read.
     fn take(&mut self, doc: Arc<Document>, model: Option<Arc<Model>>, cx: &mut Context<Self>) {
         self.drop_pictures(cx);
-        self.path = doc.path.clone();
         let (arrived, arrivals) = smol::channel::bounded(1);
         self.pictures = model.is_some().then(|| {
             Pictures::new(doc.clone(), move || {

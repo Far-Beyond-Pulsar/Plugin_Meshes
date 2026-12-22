@@ -373,7 +373,7 @@ impl Layer {
             f(&mut b, b'y', e[1]);
         }
         for m in &self.materials {
-            if m.cook_free() {
+            if m.is_empty() {
                 continue;
             }
             b.push(b'm');
@@ -389,6 +389,11 @@ impl Layer {
                 Some(false) => 1,
                 Some(true) => 2,
             });
+            // Only when set, so a layer without one keeps the key it was cooked under.
+            if let Some(s) = m.section {
+                b.push(b's');
+                b.extend_from_slice(&s.to_le_bytes());
+            }
         }
         for e in &self.edits {
             match *e {
@@ -411,15 +416,15 @@ impl Layer {
         if b.is_empty() { 0 } else { fnv1a64(&b) }
     }
 
-    /// The `(material, section)` overrides: which mesh section a material draws with (applied at compose time, in
-    /// the host, not by the cook; so they are not in [`Layer::cook_hash`]).
+    /// The `(material, section)` overrides: which mesh section a material draws with. The cook stores them in the
+    /// composed plant, which the host of the editor and of a packaged game reads.
     pub fn section_overrides(&self) -> Vec<(u32, u32)> {
         self.materials.iter().filter_map(|m| m.section.map(|s| (m.material, s))).collect()
     }
 
     /// The source the cook builds from: the placement edits applied, then the material overrides (role, alpha
-    /// cutoff, two-sided) over the source's materials. A `section` override is not a cook's: the composed
-    /// host reads it. With nothing to apply the source comes back unchanged.
+    /// cutoff, two-sided) over the source's materials. A `section` override changes nothing of the source (see
+    /// [`Layer::section_overrides`]). With nothing to apply the source comes back unchanged.
     pub fn apply_to_source(&self, source: &PlantSource) -> Applied {
         let (mut plant, orphans) = if self.edits.is_empty() { (source.clone(), Vec::new()) } else { apply(source, &self.edits) };
         let mut unknown_materials = Vec::new();
@@ -457,10 +462,9 @@ fn transform_bytes(t: &Affine) -> Vec<u8> {
 }
 
 impl MaterialOverride {
-    /// Whether the override sets nothing the cook builds. The `section` is not the cook's: it is the mesh section a
-    /// material draws with, applied when the composed rows are laid out, so changing it never recooks.
-    fn cook_free(&self) -> bool {
-        self.role.is_none() && self.alpha_cutoff.is_none() && self.two_sided.is_none()
+    /// Whether the override sets nothing.
+    fn is_empty(&self) -> bool {
+        self.role.is_none() && self.alpha_cutoff.is_none() && self.two_sided.is_none() && self.section.is_none()
     }
 }
 
@@ -609,9 +613,9 @@ mod cook_tests {
         // The bias and the base are not the cook's.
         let l = Layer { base: Some(7), overrides: Overrides { level_bias: 2.0, ..Overrides::NONE }, ..Layer::default() };
         assert_eq!(l.cook_hash(), 0);
-        // A section alone is the host's: it does not change the cook's key.
+        // A section alone is in the key: the composed plant stores it, so a changed one is composed again.
         let s = Layer { materials: vec![MaterialOverride { material: 1, section: Some(2), ..Default::default() }], ..Layer::default() };
-        assert_eq!(s.cook_hash(), 0);
+        assert_ne!(s.cook_hash(), 0);
         assert_eq!(s.section_overrides(), vec![(1, 2)]);
         assert_eq!(Layer::default().apply_to_source(&plant()).source, plant(), "an empty layer returns the source unchanged");
     }
@@ -628,6 +632,8 @@ mod cook_tests {
             Layer { overrides: Overrides { exponents: Some([0.75, 1.0]), ..Overrides::NONE }, ..base.clone() },
             Layer { materials: vec![MaterialOverride { material: 1, role: Some(Role::Solid), ..Default::default() }], ..base.clone() },
             Layer { materials: vec![MaterialOverride { material: 1, two_sided: Some(true), ..Default::default() }], ..base.clone() },
+            Layer { materials: vec![MaterialOverride { material: 1, section: Some(0), ..Default::default() }], ..base.clone() },
+            Layer { materials: vec![MaterialOverride { material: 1, section: Some(1), ..Default::default() }], ..base.clone() },
             Layer { edits: vec![Edit::Delete { key }], ..base.clone() },
             Layer { edits: vec![Edit::Move { key, to: at(9.0) }], ..base.clone() },
             Layer { edits: vec![Edit::Add { prototype: 0, transform: at(5.0) }], ..base.clone() },
