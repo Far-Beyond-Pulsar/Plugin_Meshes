@@ -1424,6 +1424,7 @@ impl SceneDerivation for VgAssetReadyPublisher {
     ) -> SceneDerivationOutput {
         if self.runtime.settings().mode != helio_vg_format::VgMode::Off {
             // Creates the store on first use and registers requested assets.
+            helio_core::cpu_scope!("VgAssetReady: register assets");
             self.runtime.service(ctx.device, ctx.queue);
         }
         let (rows, version) = self.runtime.asset_ready_rows(1);

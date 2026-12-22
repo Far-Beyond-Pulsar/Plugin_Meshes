@@ -57,7 +57,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
     out[at + 4u] = mp_part_rank(index, offset);
     out[at + 5u] = select(0u, 1u, mp_span_survives_at(rank + offset, extent, density, frame, true));
     out[at + 6u] = select(0u, 1u, mp_span_survives_at(rank + offset, extent, density, frame, false));
-    let kind = MpPieceKind(0.02 + f32(i % 13u) * 0.01, f32(i % 5u) * 0.001, (i % 2u) * MP_KIND_FOLIAGE, (i % 4u) << 18u);
+    let kind = MpPieceKind(0.02 + f32(i % 13u) * 0.01, f32(i % 5u) * 0.001, (i % 2u) * MP_KIND_FOLIAGE, (i % 4u) << 18u | ((i / 4u) % 4u) << 23u);
     let t = MpTuning({tuning});
     out[at + 7u] = bitcast<u32>(mp_span_density(kind, 1.0 + f32(i % 401u), t));
 }}"
@@ -94,7 +94,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
         assert_eq!(data[at + 5] != 0, span_survives_at(start, extent, density, Some(frame)), "temporal span {i}");
         assert_eq!(data[at + 6] != 0, span_survives_at(start, extent, density, None), "static span {i}");
         // The span's density divides, which a GPU rounds as it likes: the same to a few ulps.
-        let plant = PlantTuning::from_word((i % 4) << 18).expect("a cap code");
+        let plant = PlantTuning::from_word((i % 4) << 18 | (i / 4 % 4) << 23).expect("a cap and a width code");
         let kind = PieceKind { radius: 0.02 + (i % 13) as f32 * 0.01, tube_radius: (i % 5) as f32 * 0.001, needle: false, solid: false, foliage: i % 2 == 1, plant };
         let (got, want) = (f32::from_bits(data[at + 7]), span_density(&kind, 1.0 + (i % 401) as f32, &Tuning::DEFAULT));
         assert!((got - want).abs() <= want * 2.0e-6, "span density {i}: {got} against {want}");

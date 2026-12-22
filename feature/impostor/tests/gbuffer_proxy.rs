@@ -11,6 +11,10 @@
 //! The ray itself is checked against one worked out here in double precision from the camera's
 //! matrices, for perspective, jittered, off-centre (an eye of a headset) and orthographic cameras.
 //!
+//! The near hull's outline (`vs_hull`) stands for the box too: its G-buffer is the box's byte for byte,
+//! near and far, through placed and mirrored instances, both view mappings, several atlas resolutions and
+//! an orthographic camera, with fewer fragments up close.
+//!
 //! The debug program draws the same surface through the same proxies, and each view it paints only
 //! replaces the albedo. Skipped without a GPU.
 
@@ -23,7 +27,8 @@ use helio_impostor_bake::{BakeOptions, Mesh};
 use helio_impostor_format::ViewMapping;
 use helio_mesh_api::GpuInstanceData;
 use helio_pass_impostor::pass::{conservative_draw_source, draw_source, snippets};
-use helio_pass_impostor::{views, ImpostorAtlas, ImpostorMarch};
+use helio_core::CommandRecorder;
+use helio_pass_impostor::{hull_layout, views, HullBuilder, ImpostorAtlas, ImpostorMarch};
 use wgpu::util::DeviceExt;
 
 const W: u32 = 512;
@@ -137,37 +142,52 @@ struct Draw {
     entry: &'static str,
     hexagon: bool,
     vertices: u32,
+    /// Binds the atlas's near hulls as group 2.
+    hull: bool,
 }
 
 const BOX: Draw = Draw {
     entry: "vs_main",
     hexagon: false,
     vertices: 36,
+    hull: false,
 };
 const RECTANGLE: Draw = Draw {
     entry: "vs_far",
     hexagon: false,
     vertices: 6,
+    hull: false,
 };
 const HEXAGON: Draw = Draw {
     entry: "vs_far",
     hexagon: true,
     vertices: 12,
+    hull: false,
 };
 const DEBUG_BOX: Draw = Draw {
     entry: "vs_debug",
     hexagon: false,
     vertices: 36,
+    hull: false,
 };
 const DEBUG_RECTANGLE: Draw = Draw {
     entry: "vs_debug_far",
     hexagon: false,
     vertices: 6,
+    hull: false,
 };
 const DEBUG_HEXAGON: Draw = Draw {
     entry: "vs_debug_far",
     hexagon: true,
     vertices: 12,
+    hull: false,
+};
+
+const HULL: Draw = Draw {
+    entry: "vs_hull",
+    hexagon: false,
+    vertices: 36,
+    hull: true,
 };
 
 /// `draw`'s pipeline, made as `ImpostorGBufferPass` and its debug kit make theirs; `count` replaces the
@@ -222,6 +242,14 @@ fn pipeline(
         blend: None,
         write_mask: wgpu::ColorWrites::ALL,
     })];
+    // The hull's vertex stage picks with the march's constants.
+    let vertex: &[(&str, f64)] = if draw.hexagon {
+        &hexagon
+    } else if draw.hull {
+        &constants
+    } else {
+        &[]
+    };
     helio_core::shader::create_render_pipeline(
         device,
         wgpu::RenderPipelineDescriptor {
@@ -231,7 +259,7 @@ fn pipeline(
                 module: &module,
                 entry_point: Some(draw.entry),
                 compilation_options: wgpu::PipelineCompilationOptions {
-                    constants: if draw.hexagon { &hexagon } else { &[] },
+                    constants: vertex,
                     ..Default::default()
                 },
                 buffers: &[Some(helio_mesh_api::DRAW_SLOT_LAYOUT)],
@@ -328,6 +356,8 @@ struct Stage {
     atlas_layout: wgpu::BindGroupLayout,
     layout: wgpu::BindGroupLayout,
     pipeline_layout: wgpu::PipelineLayout,
+    hull_pipeline_layout: wgpu::PipelineLayout,
+    hull_layout: wgpu::BindGroupLayout,
     /// The bindings that no view changes: 1 to 5, and the counters at 7.
     globals: wgpu::Buffer,
     instances: wgpu::Buffer,
@@ -339,6 +369,11 @@ struct Stage {
 
 impl Stage {
     fn new() -> Option<Self> {
+        Self::baked(ViewMapping::Hemisphere, 128)
+    }
+
+    /// The crown baked with `mapping` at `resolution` texels a frame.
+    fn baked(mapping: ViewMapping, resolution: u32) -> Option<Self> {
         let (device, queue) = device()?;
         let (p, n, uv, t, i, m) = crown();
         let mesh = Mesh {
@@ -350,9 +385,9 @@ impl Stage {
             materials: &m,
         };
         let options = BakeOptions {
-            mapping: ViewMapping::Hemisphere,
+            mapping,
             grid: 12,
-            resolution: 128,
+            resolution,
             supersample: 2,
             occlusion_rays: 0,
             ..Default::default()
@@ -410,6 +445,25 @@ impl Stage {
             immediate_size: 0,
         });
 
+        let hull_layout = hull_layout(&device);
+        let hull_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("proxy test hull"),
+            bind_group_layouts: &[Some(&layout), Some(&atlas_layout), Some(&hull_layout)],
+            immediate_size: 0,
+        });
+        let builder = HullBuilder::new(&device);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut cmds = CommandRecorder::from_encoder(&mut encoder);
+            let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: None,
+                timestamp_writes: None,
+            });
+            assert!(builder.record(&device, &mut pass, atlas.gpu()));
+            assert!(!builder.record(&device, &mut pass, atlas.gpu()), "built once");
+        }
+        queue.submit([encoder.finish()]);
+
         let model = Mat4::from_translation(Vec3::new(3.0, 0.0, -2.0));
         let instance = GpuInstanceData {
             model: model.to_cols_array(),
@@ -435,7 +489,11 @@ impl Stage {
         let storage = wgpu::BufferUsages::STORAGE;
         Some(Self {
             globals: init("globals", &globals, wgpu::BufferUsages::UNIFORM),
-            instances: init("instances", bytemuck::bytes_of(&instance), storage),
+            instances: init(
+                "instances",
+                bytemuck::bytes_of(&instance),
+                storage | wgpu::BufferUsages::COPY_DST,
+            ),
             visible: init("visible", bytemuck::bytes_of(&0u32), storage),
             spaces: init(
                 "spaces",
@@ -452,17 +510,28 @@ impl Stage {
             atlas_layout,
             layout,
             pipeline_layout,
+            hull_pipeline_layout,
+            hull_layout,
             device,
             queue,
         })
     }
 
     fn pipeline(&self, draw: Draw, count: bool) -> wgpu::RenderPipeline {
-        pipeline(&self.device, &self.pipeline_layout, draw, count)
+        let layout = if draw.hull {
+            &self.hull_pipeline_layout
+        } else {
+            &self.pipeline_layout
+        };
+        pipeline(&self.device, layout, draw, count)
     }
 
     /// What `eye` sees with the debug program painting `view`.
     fn group(&self, eye: Vec3, view: u32) -> wgpu::BindGroup {
+        self.group_of(camera(eye, TARGET), view)
+    }
+
+    fn group_of(&self, camera: GpuCameraUniforms, view: u32) -> wgpu::BindGroup {
         let init = |contents: &[u8], usage| {
             self.device
                 .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -471,7 +540,6 @@ impl Stage {
                     usage,
                 })
         };
-        let camera = camera(eye, TARGET);
         let cameras = init(
             bytemuck::cast_slice(&[camera, camera]),
             wgpu::BufferUsages::STORAGE,
@@ -572,6 +640,10 @@ impl Stage {
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, group, &[]);
             pass.set_bind_group(1, self.atlas.bind_group(), &[]);
+            if draw.hull {
+                let hulls = self.atlas.hull_group(&self.device, &self.hull_layout);
+                pass.set_bind_group(2, hulls.expect("the hulls were built"), &[]);
+            }
             pass.set_vertex_buffer(0, self.slots.slice(..));
             pass.draw(0..draw.vertices, 0..1);
         }
@@ -790,6 +862,119 @@ fn the_far_proxies_draw_what_the_box_draws() {
         assert!(
             other <= 1 + count(&silhouette) / 100,
             "eye {at}: the hexagon is not the box's silhouette ({other} pixels)"
+        );
+    }
+}
+
+/// Eyes from the crown's middle: near enough that the finest hulls draw, then ever further (coarser
+/// levels, and past them the box), from the side, above and below.
+const NEAR: [Vec3; 7] = [
+    Vec3::new(34.0, 9.0, 18.0),
+    Vec3::new(-55.0, 4.0, -30.0),
+    Vec3::new(9.0, 70.0, 12.0),
+    Vec3::new(25.0, -20.0, 40.0),
+    Vec3::new(-90.0, 45.0, 60.0),
+    Vec3::new(180.0, 20.0, -110.0),
+    Vec3::new(400.0, 150.0, 260.0),
+];
+
+/// Each polytope of the atlas's hulls: how many are built, empty and unusable.
+fn polytopes(stage: &Stage) -> (usize, usize, usize) {
+    let buffer = stage.atlas.gpu().hull().expect("the hulls were built");
+    let back = stage.device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: buffer.size(),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = stage.device.create_command_encoder(&Default::default());
+    encoder.copy_buffer_to_buffer(buffer, 0, &back, 0, buffer.size());
+    stage.queue.submit([encoder.finish()]);
+    back.slice(..)
+        .map_async(wgpu::MapMode::Read, |r| r.expect("map"));
+    stage
+        .device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .expect("poll");
+    let words: Vec<u32> = back
+        .slice(..)
+        .get_mapped_range()
+        .expect("mapped")
+        .chunks_exact(4)
+        .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+        .collect();
+    assert_eq!(words[0], 1, "the build did not run");
+    let counts = words[1..].chunks_exact(145).map(|p| p[0]);
+    let built = counts.clone().filter(|&c| c > 0 && c != u32::MAX).count();
+    let empty = counts.clone().filter(|&c| c == 0).count();
+    (built, empty, counts.filter(|&c| c == u32::MAX).count())
+}
+
+#[test]
+fn the_near_hull_draws_what_the_box_draws() {
+    let atlases = [
+        (ViewMapping::Hemisphere, 128),
+        (ViewMapping::Hemisphere, 64),
+        (ViewMapping::Sphere, 128),
+    ];
+    for (mapping, resolution) in atlases {
+        let Some(stage) = Stage::baked(mapping, resolution) else {
+            eprintln!("no GPU: skipped");
+            return;
+        };
+        let (built, _, unusable) = polytopes(&stage);
+        assert!(built > 0 && unusable == 0, "{mapping:?} {resolution}: {built} built, {unusable} unusable");
+        let [boxes, hulls] = [BOX, HULL].map(|draw| {
+            (stage.pipeline(draw, false), stage.pipeline(draw, true))
+        });
+        let mut cameras: Vec<(String, GpuCameraUniforms)> = NEAR
+            .into_iter()
+            .map(|offset| (format!("eye {offset}"), camera(TARGET + offset, TARGET)))
+            .chain(EYES.into_iter().map(|eye| (format!("eye {eye}"), camera(eye, TARGET))))
+            .collect();
+        // Off the crown's middle, so that it is seen at a slant and partly off screen.
+        cameras.push(("slanted".into(), camera(TARGET + NEAR[0], TARGET + Vec3::new(9.0, 3.0, -4.0))));
+        let mut ortho = camera(TARGET + NEAR[0], TARGET);
+        let proj = Mat4::orthographic_rh(-14.0, 14.0, -14.0, 14.0, 2000.0, 0.1);
+        let view = Mat4::from_cols_array(&ortho.view);
+        ortho.proj = proj.to_cols_array();
+        ortho.view_proj = (proj * view).to_cols_array();
+        ortho.inv_view_proj = (proj * view).inverse().to_cols_array();
+        ortho.prev_view_proj = ortho.view_proj;
+        cameras.push(("orthographic".into(), ortho));
+
+        let mut fragments = [0usize; 2];
+        for (side, instance) in [(0.0f32, None), (1.0, Some(placed(1.0).1)), (-1.0, Some(placed(-1.0).1))] {
+            if let Some(instance) = instance {
+                stage
+                    .queue
+                    .write_buffer(&stage.instances, 0, bytemuck::bytes_of(&instance));
+            }
+            for (name, camera) in &cameras {
+                let what = format!("{mapping:?} {resolution}, instance {side}, {name}");
+                let group = stage.group_of(*camera, 0);
+                let reference = stage.gbuffer(&boxes.0, &group, BOX);
+                let images = stage.gbuffer(&hulls.0, &group, HULL);
+                let found = difference(&reference, &images, true);
+                assert!(
+                    reference == images,
+                    "{what}: {} pixels hit through one proxy only, {} of another surface, depth {:.1e} apart",
+                    found.hit, found.surface, found.depth,
+                );
+                let covered = [
+                    count(&stage.covered(&boxes.1, &group, BOX)),
+                    count(&stage.covered(&hulls.1, &group, HULL)),
+                ];
+                eprintln!("{what}: {} fragments, the box's {}", covered[1], covered[0]);
+                fragments[0] += covered[0];
+                fragments[1] += covered[1];
+            }
+        }
+        assert!(
+            fragments[1] < fragments[0],
+            "{mapping:?} {resolution}: the hull saved nothing ({} of {})",
+            fragments[1],
+            fragments[0]
         );
     }
 }

@@ -14,7 +14,7 @@ const IMPOSTOR_NO_ATLAS: u32 = 0xffffffffu;
 var<private> impostor: ImpostorDesc;
 var<private> impostor_slot: u32;
 
-@group(1) @binding(0) var impostor_colours: binding_array<texture_2d<f32>, IMPOSTOR_ARRAY_LENGTH>;
+@group(1) @binding(0) var impostor_colours: binding_array<texture_2d_array<f32>, IMPOSTOR_ARRAY_LENGTH>;
 @group(1) @binding(1) var impostor_depths: binding_array<texture_2d<f32>, IMPOSTOR_ARRAY_LENGTH>;
 @group(1) @binding(2) var impostor_normals: binding_array<texture_2d<f32>, IMPOSTOR_ARRAY_LENGTH>;
 @group(1) @binding(3) var impostor_surfaces: binding_array<texture_2d<f32>, IMPOSTOR_ARRAY_LENGTH>;
@@ -33,7 +33,12 @@ fn impostor_depth_texel(at: vec2<f32>, level: f32) -> vec2<f32> {
 }
 
 fn impostor_colour_texel(at: vec2<f32>, lod: f32) -> vec4<f32> {
-    return textureSampleLevel(impostor_colours[impostor_slot], impostor_sampler, at, lod);
+    return textureSampleLevel(impostor_colours[impostor_slot], impostor_sampler, at, 0, lod);
+}
+
+// Only for an atlas that has the layer (`ImpostorDesc.emissive` above 0).
+fn impostor_emissive_texel(at: vec2<f32>, lod: f32) -> vec4<f32> {
+    return textureSampleLevel(impostor_colours[impostor_slot], impostor_sampler, at, 1, lod);
 }
 
 fn impostor_normal_texel(at: vec2<f32>, lod: f32) -> vec2<f32> {

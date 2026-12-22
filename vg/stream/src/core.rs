@@ -143,6 +143,8 @@ pub struct StoreCore {
     caches: HashMap<u32, CacheEntry>,
     pub asset_slot_capacity: u32,
     table_version: u64,
+    /// New assets registered since the last [`Self::update`] ([`Self::registration_room`]).
+    registered: u32,
 }
 
 fn validate_page(bytes: &[u8], local: u32) -> Result<(), String> {
@@ -179,7 +181,19 @@ impl StoreCore {
             caches: HashMap::new(),
             asset_slot_capacity: 16,
             table_version: 1,
+            registered: 0,
         }
+    }
+
+    /// How many more new assets a host that spreads registration over frames registers before the
+    /// next [`Self::update`]: as many as one update uploads root pages. Registering parses an
+    /// asset's sections and writes them, and more assets than that gain nothing, as none draws
+    /// before its root pages are up. [`Self::register`] itself does not enforce it.
+    pub fn registration_room(&self) -> u32 {
+        self.cfg
+            .root_uploads_per_frame
+            .max(1)
+            .saturating_sub(self.registered)
     }
 
     pub fn asset(&self, slot: u32) -> Option<&AssetEntry> {
@@ -374,6 +388,7 @@ impl StoreCore {
         for &p in &root_pages {
             self.sched.pin_root(page_r.start + p);
         }
+        self.registered = self.registered.saturating_add(1);
         self.by_content.insert(hdr.content_id, slot);
         self.by_page_base.insert(page_r.start, slot);
         self.assets[slot as usize] = Some(AssetEntry {
@@ -463,6 +478,7 @@ impl StoreCore {
     /// recompute readiness. Increments the frame counter.
     pub fn update(&mut self) -> UpdateOps {
         self.frame += 1;
+        self.registered = 0;
         let frame = self.frame;
         let async_loads = self.cfg.async_loads;
         let (max_up, max_root) = (self.cfg.uploads_per_frame, self.cfg.root_uploads_per_frame);

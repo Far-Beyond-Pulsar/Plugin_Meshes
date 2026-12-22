@@ -24,7 +24,9 @@ use glam::Vec3;
 
 /// Number of stored maps, each RGBA8.
 pub const MAPS: usize = 4;
-/// `sqrt(albedo)` in rgb, ambient occlusion in a.
+/// `sqrt(albedo)` in rgb, ambient occlusion in a. An atlas of a mesh that
+/// glows ([`ImpostorDesc::emissive`]) has a second layer of this map, after
+/// the first: `sqrt(emission / emissive)` in rgb. Other atlases hold none.
 pub const MAP_COLOUR: usize = 0;
 /// r: depth along the view in `-1..1` of the radius, g: coverage.
 pub const MAP_DEPTH: usize = 1;
@@ -54,9 +56,28 @@ pub struct ImpostorDesc {
     /// Mesh bounds, which the drawn proxy and the march are clipped to.
     pub bounds_min: Vec3,
     pub bounds_max: Vec3,
+    /// The largest radiance the mesh gives off (a component of it), which the
+    /// emission layer is stored over; 0 for a mesh that gives off none, whose
+    /// atlas has no such layer.
+    pub emissive: f32,
 }
 
 impl ImpostorDesc {
+    /// The layers of map `map`: 2 for the colour map of an atlas with an
+    /// emission layer, else 1.
+    pub fn map_layers(&self, map: usize) -> u32 {
+        if map == MAP_COLOUR && self.emissive > 0.0 {
+            2
+        } else {
+            1
+        }
+    }
+
+    /// Texels of map `map` of level `level`, every layer.
+    pub fn map_texels(&self, level: u32, map: usize) -> usize {
+        self.level_texels(level) * self.map_layers(map) as usize
+    }
+
     /// Half the width and height of a frame in mesh units.
     pub fn half_extent(&self) -> [f32; 2] {
         let texel = 2.0 * self.radius / self.square as f32;
@@ -105,8 +126,8 @@ pub fn cropped_side(square: u32, mips: u32, reach: f32) -> u32 {
     side.min(square)
 }
 
-/// A baked atlas: `levels[level][map]` holds `level_texels(level)` RGBA8
-/// texels, rows going up the frame.
+/// A baked atlas: `levels[level][map]` holds `desc.map_texels(level, map)`
+/// RGBA8 texels, layer by layer, rows going up the frame.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Impostor {
     pub desc: ImpostorDesc,
@@ -197,6 +218,7 @@ mod bounds_tests {
             radius: 1.0,
             bounds_min: Vec3::splat(-1.0),
             bounds_max: Vec3::splat(1.0),
+            emissive: 0.0,
         };
         let mut depth = vec![[128u8, 0, 0, 0]; desc.level_texels(0)];
         // View (1, 0): texels (2..4, 5) covered at depths 0 and 255.

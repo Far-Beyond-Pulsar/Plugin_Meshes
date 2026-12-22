@@ -96,6 +96,14 @@ pub(crate) fn signature(world: &World, entity: Entity) -> u64 {
     hasher.finish()
 }
 
+/// Why no atlas can stand for a mesh of these materials, if none can: a
+/// bake is of opaque surfaces.
+pub(crate) fn refusal(materials: &[MaterialInputs]) -> Option<String> {
+    materials.iter().any(|material| material.translucent).then(|| {
+        "a material is translucent, and impostors are baked for opaque surfaces only".to_owned()
+    })
+}
+
 /// The materials of `entity`'s slots as a bake traces them, and the programs
 /// they name; or which is not there yet.
 #[cfg(feature = "prepare")]
@@ -150,6 +158,18 @@ fn slot(row: u32, flags: u32, program: MaterialProgram, programs: &mut MaterialP
 #[cfg(all(test, feature = "prepare"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_translucent_material_is_refused_with_its_reason() {
+        let opaque = MaterialInputs::default();
+        assert_eq!(refusal(std::slice::from_ref(&opaque)), None);
+        let glass = MaterialInputs {
+            translucent: true,
+            ..Default::default()
+        };
+        let reason = refusal(&[opaque, glass]).expect("refused");
+        assert!(reason.contains("translucent"), "{reason}");
+    }
 
     #[test]
     fn a_slot_is_solid_without_a_cut_out_or_a_graph() {

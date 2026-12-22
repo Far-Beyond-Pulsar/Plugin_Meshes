@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{bake, device, Paint};
+use common::{bake, bake_rows, device, Paint};
 use glam::{Vec2, Vec3, Vec4};
 use helio_impostor_bake::reference::{
     difference, render_impostor, render_mesh, Materials, Reconstruction, SurfaceHit, SurfaceSample,
@@ -11,6 +11,7 @@ use helio_impostor_bake::reference::{
 };
 use helio_impostor_bake::{BakeOptions, Bvh, Mesh};
 use helio_impostor_format::{Impostor, ViewMapping, MAP_COLOUR, MAP_DEPTH};
+use helio_mats::MaterialRow;
 
 struct Grey;
 impl Materials for Grey {
@@ -137,6 +138,49 @@ fn a_baked_solid_matches_its_triangles_from_between_the_views() {
     }
     // The same mesh bakes to the same atlas.
     assert_eq!(bake(&device, &queue, &mesh, &[GREY], &options), impostor);
+}
+
+/// What a mesh gives off is baked as its material says, and only an atlas of a
+/// mesh that glows holds it.
+#[test]
+fn a_glowing_mesh_bakes_its_emission_and_a_dark_one_no_layer_for_it() {
+    let Some((device, queue)) = device() else {
+        eprintln!("no GPU adapter: skipped");
+        return;
+    };
+    let solid = octahedron();
+    let mesh = solid.mesh();
+    let options = BakeOptions {
+        mapping: ViewMapping::Sphere,
+        grid: 3,
+        resolution: 64,
+        supersample: 2,
+        occlusion_rays: 0,
+        ..Default::default()
+    };
+    let painted = |emissive: [f32; 3], strength: f32| {
+        let mut row = MaterialRow::new([0.5, 0.5, 0.5, 1.0], 0.7, 0.0, emissive, strength);
+        row.flags |= helio_mats::FLAG_DOUBLE_SIDED;
+        bake_rows(&device, &queue, &mesh, &[row], &options)
+    };
+    let dark = painted([0.0; 3], 0.0);
+    assert_eq!(dark.desc.emissive, 0.0);
+    assert_eq!(dark.levels[0][MAP_COLOUR].len(), dark.desc.level_texels(0));
+
+    let glowing = painted([1.0, 0.25, 0.0], 4.0);
+    let desc = glowing.desc;
+    assert!((desc.emissive - 4.0).abs() < 0.01, "{}", desc.emissive);
+    assert_eq!(glowing.levels[0][MAP_COLOUR].len(), 2 * desc.level_texels(0));
+    // The layer after the colour: sqrt of each component over the largest.
+    let at = desc.level_texels(0)
+        + (desc.frame[1] + desc.frame[1] / 2) as usize * desc.level_size(0)[0] as usize
+        + (desc.frame[0] + desc.frame[0] / 2) as usize;
+    let texel = glowing.levels[0][MAP_COLOUR][at];
+    for (got, want) in texel.iter().zip([255u8, 128, 0, 255]) {
+        assert!(got.abs_diff(want) <= 2, "{texel:?}");
+    }
+    // The rest of the atlas is what the dark mesh bakes to.
+    assert_eq!(glowing.levels[0][MAP_COLOUR][..desc.level_texels(0)], dark.levels[0][MAP_COLOUR][..]);
 }
 
 #[test]

@@ -37,7 +37,7 @@ use crate::source::{read_material, write_material, Affine, Piece, Placement, Pro
 
 pub const MAGIC: [u8; 4] = *b"MPLT";
 /// 3: the header's fourth word holds what the cook chose for the plant ([`Clade::tuning`]: exponents,
-/// twig cap, thinning size). Another version (1 had no such word, 2 had exponents alone, as half
+/// twig cap, thinning size, twig width in bits 23-24, zero in files cooked without one). Another version (1 had no such word, 2 had exponents alone, as half
 /// floats) is refused ([`Clade::decode`]) and reads as stale ([`Clade::peek`]), so it is cooked again.
 pub const VERSION: u32 = 3;
 /// The file extension (`beech_B.clade`).
@@ -325,7 +325,7 @@ mod tests {
             cook_revision: 3,
             source_hash: 0x0123_4567_89ab_cdef,
             options_hash: 0xfeed_beef_0000_0001,
-            tuning: crate::thinning::PlantTuning { exponents: [0.90234375, 1.0], twig_cap: 8.0, part_px: 1.5 },
+            tuning: crate::thinning::PlantTuning { exponents: [0.90234375, 1.0], twig_cap: 8.0, part_px: 1.5, twig_px: 0.75 },
             materials: vec![
                 SourceMaterial { name: "bark".into(), role: MaterialRole::Solid, albedo: "bark.png".into(), base_color: [1.0; 3], alpha_cutoff: None, two_sided: false },
                 SourceMaterial { name: "leaf".into(), role: MaterialRole::Foliage, albedo: String::new(), base_color: [0.2, 0.4, 0.1], alpha_cutoff: Some(0.5), two_sided: true },
