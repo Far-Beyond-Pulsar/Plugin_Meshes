@@ -48,7 +48,10 @@ struct GridCell {
 // ray-traced sun's shadow).
 @group(0) @binding(2) var<storage, read> directional: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read> casters: array<DrawIndexedIndirect>;
-@group(0) @binding(4) var<storage, read> batch_counts: array<u32>;
+// The object batch's `SHADOW_CASTER_COUNTS`, written this frame: word 0 the
+// static casters' count, word 5 which instance row each of them is in (the
+// trees list rows, so the grid builds again when it moves).
+@group(0) @binding(4) var<storage, read> caster_counts: array<u32>;
 @group(0) @binding(5) var<storage, read> instances: array<GpuInstanceData>;
 @group(0) @binding(6) var<storage, read> coordinate_spaces: array<mat4x4<f32>>;
 @group(0) @binding(7) var<storage, read> representation: array<u32>;
@@ -86,7 +89,7 @@ fn decide() {
         atomicAdd(&stats[params.stats[i / 4u][i % 4u]], atomicLoad(&counts[counted[i]]));
     }
     for (var i = 0u; i < MESH_TRACED_DISPATCH_WORDS; i++) { dispatches[i] = 0u; }
-    let live = min(batch_counts[1], params.revision.z);
+    let live = min(caster_counts[0], params.revision.z);
     if !sun_present() || params.revision.y == 0u {
         traced_frame.toward = vec4<f32>(0.0);
         traced_frame.cascades = vec4<u32>(0u);
@@ -108,7 +111,7 @@ fn decide() {
     let key = vec4<u32>(
         mix_key(mix_key(bits.x, bits.y), bits.z),
         mix_key(mix_key(window.x, window.y), params.cascades.y),
-        mix_key(mix_key(params.revision.x, params.revision.y), live),
+        mix_key(mix_key(mix_key(params.revision.x, params.revision.y), live), caster_counts[5]),
         1u,
     );
     if all(key == traced_frame.key) && params.revision.w == 0u {
@@ -146,7 +149,7 @@ fn cell_at(c: u32) -> vec2<u32> {
 
 @compute @workgroup_size(64)
 fn gather(@builtin(global_invocation_id) id: vec3<u32>) {
-    if id.x >= min(batch_counts[1], params.revision.z) { return; }
+    if id.x >= min(caster_counts[0], params.revision.z) { return; }
     let index = casters[id.x].first_instance;
     let inst = instances[index];
     if inst.object_row >= arrayLength(&representation) { return; }

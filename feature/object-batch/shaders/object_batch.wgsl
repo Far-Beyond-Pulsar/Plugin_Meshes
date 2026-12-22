@@ -826,7 +826,10 @@ const INSTANCE_FLAG_MOVABLE: u32 = 1u << 3u; // mirrors libhelio::INSTANCE_FLAG_
 @group(0) @binding(2) var<storage, read> static_objects_sp: array<StaticObjectRow>;
 @group(0) @binding(3) var<storage, read_write> shadow_static_indirect: array<DrawIndexedIndirectArgsOut>;
 @group(0) @binding(4) var<storage, read_write> shadow_movable_indirect: array<DrawIndexedIndirectArgsOut>;
-@group(0) @binding(5) var<storage, read_write> shadow_counts: array<atomic<u32>>; // [static, movable, transmissive]
+// [static, movable, transmissive, membership, membership, static order]: the
+// counts, the static casters' membership fingerprint, and where in the sorted
+// instances each of them is.
+@group(0) @binding(5) var<storage, read_write> shadow_counts: array<atomic<u32>>;
 @group(0) @binding(6) var<storage, read> materials_sp: array<GpuMaterial>;
 @group(0) @binding(7) var<storage, read_write> shadow_transmissive_indirect: array<DrawIndexedIndirectArgsOut>;
 
@@ -880,6 +883,12 @@ fn cs_shadow_partition(@builtin(global_invocation_id) gid: vec3<u32>) {
         let identity = shadow_caster_identity(sorted_indices_sp[i], row);
         atomicXor(&shadow_counts[3], shadow_membership_hash(identity, 0x9e3779b9u));
         atomicXor(&shadow_counts[4], shadow_membership_hash(identity, 0x85ebca6bu));
+        // What the membership words leave out: a re-sort that moves a caster to
+        // another instance row, for a reader that keeps `first_instance` across
+        // frames (the impostors' traced grid). Written this frame, so it is
+        // never behind the rows it describes.
+        let placed = identity ^ shadow_membership_hash(i, 0x5bd1e995u);
+        atomicXor(&shadow_counts[5], shadow_membership_hash(placed, 0xc2b2ae35u));
         let slot = atomicAdd(&shadow_counts[0], 1u);
         shadow_static_indirect[slot] = entry;
     }
