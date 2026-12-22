@@ -149,10 +149,6 @@ pub struct ComposedHolder {
     derive: bool,
     /// Taken when used: a plant is prepared at most once, and a second missing load is final.
     prepare: bool,
-    /// The plant's material overrides of the mesh section a material draws with (`<name>.plantedit`, `(material,
-    /// section)`), read when the holder is made: applied when the rows are laid out, with no recook (the cooked
-    /// plant does not know the mesh's sections). A game reads none (it has no editor layer).
-    section_overrides: Vec<(u32, u32)>,
     /// Whether the plant's proxy was asked of the runtime (the plant has one and its asset reads).
     proxy: bool,
 }
@@ -243,7 +239,6 @@ impl ComposedHolder {
         let source = (hooks.source)(mesh_asset)?;
         let mut holder = Self {
             mesh_asset: mesh_asset.to_owned(),
-            section_overrides: if source.is_derived() { Vec::new() } else { section_overrides_of(&source.path) },
             derived: source.is_derived(),
             source: source.path.clone(),
             stage: Stage::Off,
@@ -277,13 +272,17 @@ impl ComposedHolder {
 
     /// Which mesh section each of the plant's materials draws with (`scores[s]` a section,
     /// [`section_foliage_score`]), and the overrides that named nothing: a derived plant's by order
-    /// ([`derived_sections`]), an authored one's by what they are with its overrides over them
-    /// ([`map_materials_with`]). `None`: the mesh's sections offer no match.
+    /// ([`derived_sections`]), an authored one's by what they are with the loaded plant's overrides
+    /// (of its edit layer) over them ([`map_materials_with`]). `None`: the mesh's sections offer no match.
     pub fn material_sections(&self, material_foliage: &[bool], scores: &[u8]) -> Option<(Vec<usize>, Vec<(u32, u32)>)> {
         if self.derived {
             return derived_sections(material_foliage.len(), scores.len()).map(|map| (map, Vec::new()));
         }
-        map_materials_with(material_foliage, scores, &self.section_overrides)
+        let overrides = match &self.stage {
+            Stage::Ready { plant, .. } => plant.section_overrides.as_slice(),
+            _ => &[],
+        };
+        map_materials_with(material_foliage, scores, overrides)
     }
 
     /// Whether nothing more will come of this plant without a new holder: it has no Clade. A plant
@@ -416,20 +415,6 @@ impl ComposedHolder {
                 runtime.release_asset(proxy.content);
             }
         }
-    }
-}
-
-/// The section overrides of the layer beside `source`: where plants are prepared (the editor) its
-/// `<name>.plantedit`, else none. A layer that cannot be read applies none (the preparer reports it).
-fn section_overrides_of(source: &Path) -> Vec<(u32, u32)> {
-    #[cfg(feature = "prepare")]
-    {
-        crate::clade_prepare::layer_of(source).map(|l| l.section_overrides()).unwrap_or_default()
-    }
-    #[cfg(not(feature = "prepare"))]
-    {
-        let _ = source;
-        Vec::new()
     }
 }
 
@@ -580,7 +565,6 @@ mod tests {
             hooks: given(prepare),
             derive: true,
             prepare: true,
-            section_overrides: Vec::new(),
             proxy: false,
         }
     }
@@ -672,6 +656,16 @@ mod tests {
         assert!(matches!(authored.stage, Stage::Loading(_)) && !authored.derived);
         assert_eq!(authored.source, PathBuf::from("trees/plant.plantsrc"));
         assert!(with(|_| None, never).is_none(), "no project: no holder");
+    }
+
+    /// The overrides come with the loaded plant, as in a packaged game.
+    #[test]
+    fn the_loaded_plants_section_overrides_are_drawn() {
+        let (solid, cut) = (section_foliage_score(false, false), section_foliage_score(true, true));
+        let plant = Arc::new(ComposedPlant { section_overrides: vec![(0, 2)], ..Default::default() });
+        let mut holder = holder(loaded(Some(plant)), |_| panic!("a current plant asked the preparation queue"));
+        holder.advance(&VgRuntime::default());
+        assert_eq!(holder.material_sections(&[false, true], &[solid, cut, solid]), Some((vec![2, 1], vec![])));
     }
 
     /// A derived plant's materials are the mesh's sections in order, whatever each looks like; an
