@@ -62,12 +62,13 @@ impl GrowBuf {
             mapped_at_creation: false,
         })
     }
-    /// Grow to at least `needed` bytes (geometric), copying the old contents
-    /// when `keep`. Returns whether the buffer was replaced.
+    /// Grow to at least `needed` bytes (geometric), recording the copy of the
+    /// old contents into `copies` when `keep` (the caller submits it before it
+    /// writes the new buffer). Returns whether the buffer was replaced.
     fn ensure(
         &mut self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        copies: &mut Option<wgpu::CommandEncoder>,
         needed: u64,
         keep: bool,
     ) -> bool {
@@ -77,11 +78,13 @@ impl GrowBuf {
         let new_size = needed.max(self.size * 2).next_multiple_of(4);
         let new = Self::make(device, self.label, new_size);
         if keep {
-            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("vg-stream grow"),
-            });
-            enc.copy_buffer_to_buffer(&self.buffer, 0, &new, 0, self.size);
-            queue.submit(Some(enc.finish()));
+            copies
+                .get_or_insert_with(|| {
+                    device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("vg-stream grow"),
+                    })
+                })
+                .copy_buffer_to_buffer(&self.buffer, 0, &new, 0, self.size);
         }
         self.buffer = new;
         self.size = new_size;
@@ -148,6 +151,8 @@ pub struct VgAssetStore {
     content_version: u64,
     feedback_overflows: u64,
     largest: GpuAssetHeader,
+    /// Whether [`Self::poll_feedback`] polls the device itself.
+    polls_device: bool,
 }
 
 fn make_staging(device: &wgpu::Device, bytes: u64) -> wgpu::Buffer {
@@ -234,6 +239,7 @@ impl VgAssetStore {
             content_version: 1,
             feedback_overflows: 0,
             largest: GpuAssetHeader::default(),
+            polls_device: true,
         }
     }
 
@@ -378,6 +384,20 @@ impl VgAssetStore {
             });
     }
 
+    /// Whether collecting a readback polls the device (default). A renderer
+    /// on a device its host owns says no: a poll takes the device's locks and
+    /// waits behind the host's submits, and every submit already delivers map
+    /// callbacks.
+    pub fn set_device_polling(&mut self, polls: bool) {
+        self.polls_device = polls;
+    }
+
+    /// New assets to register before the next [`Self::update`]
+    /// ([`StoreCore::registration_room`]).
+    pub fn registration_room(&self) -> u32 {
+        self.core.registration_room()
+    }
+
     /// Non-blocking: collect a finished readback, if any, into the scheduler.
     /// Returns whether one was decoded.
     pub fn poll_feedback(&mut self) -> bool {
@@ -385,7 +405,9 @@ impl VgAssetStore {
         if p.tx.is_some() {
             return false; // recorded but not yet submitted/mapped
         }
-        let _ = self.device.poll(wgpu::PollType::Poll);
+        if self.polls_device {
+            let _ = self.device.poll(wgpu::PollType::Poll);
+        }
         let Some(p) = &self.pending else { return false };
         match p.rx.try_recv() {
             Err(mpsc::TryRecvError::Empty) => false,
@@ -447,28 +469,35 @@ impl VgAssetStore {
     /// Grow GPU buffers to match the CPU-side capacities.
     fn sync_capacities(&mut self) {
         let (d, q) = (&self.device, &self.queue);
+        // Every buffer that grows now copies in one submission.
+        let mut copies = None;
+        let c = &mut copies;
         self.pool.ensure(
             d,
-            q,
+            c,
             u64::from(self.core.slot_capacity()) * u64::from(PAGE_BYTES),
             true,
         );
         self.nodes
-            .ensure(d, q, u64::from(self.core.node_alloc.capacity()) * 96, true);
+            .ensure(d, c, u64::from(self.core.node_alloc.capacity()) * 96, true);
         self.group_refs
-            .ensure(d, q, u64::from(self.core.ref_alloc.capacity()) * 8, true);
+            .ensure(d, c, u64::from(self.core.ref_alloc.capacity()) * 8, true);
         self.headers.ensure(
             d,
-            q,
+            c,
             u64::from(self.core.asset_slot_capacity) * HEADER_BYTES,
             true,
         );
         self.bases
-            .ensure(d, q, u64::from(self.core.asset_slot_capacity) * 16, true);
+            .ensure(d, c, u64::from(self.core.asset_slot_capacity) * 16, true);
         self.quant
-            .ensure(d, q, u64::from(self.core.asset_slot_capacity) * 16, true);
+            .ensure(d, c, u64::from(self.core.asset_slot_capacity) * 16, true);
         let page_cap = self.core.page_alloc.capacity();
-        if self.residency.ensure(d, q, u64::from(page_cap) * 4, false) {
+        let residency_grew = self.residency.ensure(d, c, u64::from(page_cap) * 4, false);
+        if let Some(copies) = copies {
+            q.submit(Some(copies.finish()));
+        }
+        if residency_grew {
             q.write_buffer(
                 &self.residency.buffer,
                 0,
