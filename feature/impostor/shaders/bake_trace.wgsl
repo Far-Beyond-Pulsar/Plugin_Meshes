@@ -81,12 +81,15 @@ struct BakeResult {
     roughness: f32,
     metallic: f32,
     transmission: f32,
-    // The radiance it gives off: rg, then b, as half floats.
+    // The radiance it gives off: rg, then b, as half floats; beside b, the
+    // material's own occlusion.
     emissive: vec2<u32>,
 }
 
 struct Sample {
     position: vec3<f32>,
+    // 0 where nothing was met; else 1 plus the material's own occlusion there,
+    // in 65535ths (the near drawers write it to the G-buffer).
     covered: u32,
     // The interpolated normal and the face's, towards where the ray came from.
     hit_normal: vec3<f32>,
@@ -601,7 +604,7 @@ fn bake_resolve(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     var sample = Sample();
     sample.position = point.position;
-    sample.covered = 1u;
+    sample.covered = 1u + u32(clamp(unpack2x16float(result.emissive.y).y, 0.0, 1.0) * 65535.0 + 0.5);
     sample.hit_normal = point.normal;
     sample.triangle = point.triangle;
     sample.face_normal = face;
@@ -710,7 +713,8 @@ fn bake_texels(@builtin(global_invocation_id) id: vec3<u32>) {
             sky += (open_sixteenths - open_rays) / f32(params.visibility_rays);
         }
         sum.albedo += sample.albedo;
-        sum.occlusion += open;
+        // The material's occlusion, as the near drawers hold it, then the rays'.
+        sum.occlusion += open * (f32(sample.covered - 1u) / 65535.0);
         sum.depth += sample.depth;
         normal += sample.normal;
         sum.roughness += sample.roughness;
