@@ -51,6 +51,9 @@ use crate::skeleton::{cross, length, sub};
 pub const MAX_AREA_CHANGE: f64 = 0.03;
 /// A level is kept only with at most this share of the triangles of the one before.
 pub const MIN_GAIN: (usize, usize) = (4, 5);
+/// Bark may be this many pixels from where it grows, at most, where a level takes over. Cover does not
+/// see it: a twig a few pixels beside its place covers as much as in it, and is another branch.
+pub const MAX_BARK_MOVE: f32 = 0.75;
 /// Each cell size is this many times the last.
 const CELL_STEP: f32 = 1.25;
 /// The first cell, in the smallest pixels the picture is measured at.
@@ -66,6 +69,8 @@ pub struct MergeOptions {
     pub acceptance: Acceptance,
     /// See [`MAX_AREA_CHANGE`].
     pub max_area_change: f64,
+    /// See [`MAX_BARK_MOVE`].
+    pub max_bark_move: f32,
     /// The chain ends at a level of at most this many triangles.
     pub root_triangles: usize,
     /// How a cell size becomes geometry.
@@ -73,7 +78,7 @@ pub struct MergeOptions {
 }
 
 impl MergeOptions {
-    pub const DEFAULT: Self = Self { acceptance: Acceptance::DEFAULT, max_area_change: MAX_AREA_CHANGE, root_triangles: 16, recipe: Recipe::DEFAULT };
+    pub const DEFAULT: Self = Self { acceptance: Acceptance::DEFAULT, max_area_change: MAX_AREA_CHANGE, max_bark_move: MAX_BARK_MOVE, root_triangles: 16, recipe: Recipe::DEFAULT };
 }
 
 /// One level above a prototype's pieces: its own vertices and triangles in the prototype's space,
@@ -159,7 +164,8 @@ impl Whole<'_> {
             let proto = self.level(tried, &mut balance);
             let count = proto.tris.len();
             let (at, largest) = self.picture.nearest(&proto, accepted);
-            let error = at.map_or(f32::INFINITY, |at| a.pixel_error * at.pixel);
+            let bent = if self.roles[0].is_some() { self.opts.recipe.bend * tried / self.opts.max_bark_move } else { 0.0 };
+            let error = at.map_or(f32::INFINITY, |at| a.pixel_error * at.pixel.max(bent));
             let verdict = match (at, largest) {
                 (Some(at), _) if kept.is_empty() && !cheap(count, error) => MergedVerdict::NotCheaper(at.coverage),
                 (Some(at), _) => MergedVerdict::Accepted(at.coverage),

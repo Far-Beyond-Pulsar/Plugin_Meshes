@@ -3,86 +3,24 @@
 //!
 //! `CLADE_COOKED` names a `.clade`; `CLADE_OUT` a folder for pictures.
 
-use helio_clade_build::cook::{components, drawn_positions, from_asset, largest_scale, principal_axis, thinnest};
+mod plants;
+
+use plants::{assemble, drawn, env, load, side_by_side};
+
+use helio_clade_build::cook::{components, from_asset, largest_scale, principal_axis};
 use helio_clade_build::fidelity::{Material, Plant, Proto, Vertex};
 use helio_clade_format::cooked::Clade;
 use helio_clade_format::source::MaterialRole;
-use helio_clade_format::thinning::{decide, density_for, PieceKind, PieceLevel, Tuning};
+use helio_clade_format::thinning::{decide, Tuning};
 
-/// One prototype as the composed cook hands it to `prototype_levels`.
-struct Assembled {
-    full: Proto,
-    base: Proto,
-    base_error: f32,
-    thin: f32,
-    rules: Vec<(Vec<PieceLevel>, PieceKind, f32)>,
-}
-
-impl Assembled {
-    /// Triangles the pieces draw where a unit covers `px` pixels, thinned as their rules thin them.
-    fn drawn(&self, px: f32) -> f64 {
-        self.rules.iter().map(|(levels, kind, scale)| drawn_by_piece(levels, kind, px * scale)).sum()
-    }
-}
-
-/// The composed cook's rule (`clade_vg_cook::drawn_by_piece`).
-fn drawn_by_piece(levels: &[PieceLevel], kind: &PieceKind, px: f32) -> f64 {
-    let t = Tuning::DEFAULT;
-    let Some(level) = levels.get(decide(levels, kind, px, 0, None, &t).level as usize) else { return 0.0 };
-    let diameter_px = 2.0 * kind.radius * px;
-    let mut density = 1.0f64;
-    if t.min_part_px > 0.0 && kind.foliage {
-        density *= f64::from(density_for(diameter_px, kind.plant.part_px(&t), t.max_boost));
-    }
-    if t.min_twig_px > 0.0 && kind.tube_radius > 0.0 && diameter_px <= t.max_twig_len_px {
-        density *= f64::from((2.0 * kind.tube_radius * level.widen * px / t.min_twig_px).clamp(1.0 / kind.plant.twig_cap(&t).max(1.0), 1.0));
-    }
-    f64::from(level.triangles) * density
-}
-
-fn assemble(plant: &Clade) -> (Plant, Vec<bool>, Vec<Assembled>) {
-    let materials: Vec<Material> = plant.materials.iter().map(|m| Material { tint: m.base_color, ..Material::default() }).collect();
-    let foliage: Vec<bool> = plant.materials.iter().map(|m| m.role == MaterialRole::Foliage).collect();
-    let (pieces, cooked) = from_asset(plant, materials);
-    let mut out = Vec::new();
-    for prototype in &plant.prototypes {
-        let mut a = Assembled { full: Proto::default(), base: Proto::default(), base_error: 0.0, thin: f32::INFINITY, rules: Vec::new() };
-        for piece in &prototype.pieces {
-            let mesh = piece.mesh as usize;
-            let (chain, shape, t) = (&cooked.chains[mesh], &cooked.shapes[mesh], &piece.transform);
-            let scale = largest_scale(t);
-            let leaf = |k: &u32| foliage[*k as usize];
-            let mats = &plant.meshes[mesh].levels[0].triangle_material;
-            let (leafy, all) = (mats.iter().any(leaf), mats.iter().all(leaf));
-            a.thin = a.thin.min(thinnest(&chain[0].proto, shape.tube_radius) * scale);
-            a.rules.push((
-                chain.iter().map(|r| PieceLevel { error: r.error, triangles: r.proto.tris.len() as u32, widen: r.widen }).collect(),
-                PieceKind { radius: shape.radius, tube_radius: shape.tube_radius, needle: shape.needle_axis.is_some(), solid: !leafy, foliage: all, plant: plant.tuning },
-                scale,
-            ));
-            for (level, rep) in chain.iter().enumerate() {
-                let last = level + 1 == chain.len();
-                let drawn = drawn_positions(&rep.proto, shape, rep.grow, rep.widen);
-                for (wanted, whole) in [(level == 0, &mut a.full), (last, &mut a.base)] {
-                    if wanted {
-                        let placed = Proto { verts: drawn.iter().zip(&rep.proto.verts).map(|(p, v)| Vertex { p: *p, ..*v }).collect(), tris: rep.proto.tris.clone(), tri_material: rep.proto.tri_material.clone() };
-                        helio_clade_build::coarse::append_placed(whole, &placed, t);
-                    }
-                }
-                if last {
-                    a.base_error = a.base_error.max(rep.error * scale);
-                }
-            }
-        }
-        out.push(a);
-    }
-    (pieces, foliage, out)
-}
-
-fn load() -> Option<(String, Clade)> {
-    let path = std::path::PathBuf::from(std::env::var_os("CLADE_COOKED")?);
-    let name = path.file_stem()?.to_string_lossy().into_owned();
-    Some((name, Clade::decode(&std::fs::read(&path).expect("reads the plant")).expect("decodes it")))
+/// The cook's options, with what `BEND`, `TWIG`, `THICK` and `MOVE` say instead of its own.
+fn options() -> helio_clade_build::coarse::MergeOptions {
+    let mut o = helio_clade_build::coarse::MergeOptions::DEFAULT;
+    o.recipe.bend = env("BEND", o.recipe.bend);
+    o.recipe.twig = env("TWIG", o.recipe.twig);
+    o.recipe.thick = env("THICK", o.recipe.thick);
+    o.max_bark_move = env("MOVE", o.max_bark_move);
+    o
 }
 
 /// What a cooked plant is made of.
@@ -135,33 +73,6 @@ fn role(p: &Proto, foliage: &[bool], want: bool) -> Proto {
     out
 }
 
-fn env(name: &str, default: f32) -> f32 {
-    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
-}
-
-/// A form of a plant drawn so that a pixel is `pixel` of its units at its middle.
-fn drawn(plant: &Plant, centre: [f32; 3], radius: f32, pixel: f32, yaw: f32) -> helio_clade_build::fidelity::Image {
-    use helio_clade_build::fidelity::{render_resolved, Camera, Light};
-    let side = ((2.1 * radius / pixel).ceil() as u32).clamp(8, 900);
-    let fov = 0.05f32;
-    let distance = side as f32 * pixel * 0.5 / (fov * 0.5).tan();
-    let cam = Camera { eye: [0.0; 3], yaw, pitch: -0.2, fov_y: fov };
-    let f = cam.forward();
-    let cam = Camera { eye: std::array::from_fn(|k| centre[k] - f[k] * distance), ..cam };
-    render_resolved(plant, &cam, side, side, 2, 16, &Light::default())
-}
-
-/// `full | level` over grey, each pixel `zoom` wide.
-fn side_by_side(images: &[helio_clade_build::fidelity::Image], zoom: u32) -> image::RgbImage {
-    let (w, h) = (images[0].w, images[0].h);
-    image::RgbImage::from_fn(images.len() as u32 * w * zoom, h * zoom, |x, y| {
-        let img = &images[(x / zoom / w) as usize];
-        let i = (y / zoom * w + (x / zoom) % w) as usize;
-        let sky = (1.0 - img.coverage[i]) * 200.0;
-        image::Rgb(std::array::from_fn(|k| (img.rgb[i][k] + sky).min(255.0) as u8))
-    })
-}
-
 fn picture(name: &str, full: &Proto, level: &Proto, materials: &[Material], pixel: f32) {
     let Some(out) = std::env::var_os("CLADE_OUT").map(std::path::PathBuf::from) else { return };
     std::fs::create_dir_all(&out).unwrap();
@@ -184,7 +95,7 @@ fn compare_recipes() {
     let (_, foliage, protos) = assemble(&plant);
     let recipes: Vec<Recipe> = std::env::var("RECIPES").unwrap_or_default().split(';').filter(|s| !s.is_empty()).map(|s| {
         let v: Vec<f32> = s.split(',').map(|x| x.parse().unwrap()).collect();
-        Recipe { bend: v[0], leaf: v[1], group: v[2], twig: v[3] }
+        Recipe { bend: v[0], leaf: v[1], group: v[2], twig: v[3], ..Recipe::DEFAULT }
     }).collect();
     const PIXELS: [f32; 9] = [0.006, 0.01, 0.016, 0.025, 0.04, 0.065, 0.1, 0.16, 0.25];
     let mut sums = vec![[[0.0f64; 9]; 3]; recipes.len()];
@@ -249,8 +160,9 @@ fn original_triangles() -> u64 {
 #[test]
 #[ignore]
 fn chains() {
-    use helio_clade_build::coarse::{prototype_levels, MergeOptions, MergedLevel};
+    use helio_clade_build::coarse::{prototype_levels, MergedLevel};
     let Some((name, plant)) = load() else { return };
+    let opts = options();
     let (pieces, _, protos) = assemble(&plant);
     let foliage: Vec<bool> = plant.materials.iter().map(|m| m.role == MaterialRole::Foliage).collect();
     let colours: Vec<Material> = foliage.iter().map(|&f| Material { tint: if f { [0.16, 0.34, 0.07] } else { [0.24, 0.17, 0.12] }, ..Material::default() }).collect();
@@ -258,7 +170,7 @@ fn chains() {
     let mut chains: Vec<Vec<MergedLevel>> = Vec::new();
     for (i, a) in protos.iter().enumerate() {
         let t = std::time::Instant::now();
-        let (levels, report) = prototype_levels(&a.full, &|px| a.drawn(px), &foliage, &MergeOptions::DEFAULT);
+        let (levels, report) = prototype_levels(&a.full, &|px| a.drawn(px), &foliage, &opts);
         let placed = plant.placements.iter().filter(|p| p.prototype as usize == i).count();
         println!("{name} {i} (x{placed}, {:.1} s): full {}, pieces' coarsest {} @{:.4}; levels {}", t.elapsed().as_secs_f32(), a.full.tris.len(), a.base.tris.len(), a.base_error, levels.iter().map(|l| format!("{}({}b)@{:.4}", l.proto.tris.len(), l.proto.tri_material.iter().filter(|&&m| !foliage[m as usize]).count(), l.error)).collect::<Vec<_>>().join(" "));
         if std::env::var_os("TRIED").is_some() {
@@ -454,6 +366,83 @@ fn gate_of_pieces() {
                 let drawn = apply(&plant, &cooked, &choose(&plant, &cooked, &roles, &cam, 1440, DEFAULT_PIXEL_ERROR, &thinning, None));
                 let pixels = 2.0 * radius * 1440.0 / (2.0 * 30f32.to_radians().tan()) / d;
                 println!("{name} {label} {d} m {thin}: {} triangles, gate {}", drawn.triangles(), helio_clade_build::coarse::gate(&plant, &drawn, pixels).describe());
+            }
+        }
+    }
+}
+
+/// Where a level's bark is that the full form's is not. Per level: the share of its bark's area
+/// farther than one pixel (the smallest it is drawn at) from any bark of the full form, the
+/// farthest, and the share of the full form's bark farther than that from the level's. With
+/// `CLADE_OUT`, bark alone and the whole, full beside level, at that pixel and four times finer.
+#[test]
+#[ignore]
+fn stray_bark() {
+    use helio_clade_build::coarse::prototype_levels;
+    use rayon::prelude::*;
+    let Some((name, plant)) = load() else { return };
+    let (pieces, foliage, protos) = assemble(&plant);
+    let samples = |p: &Proto, step: f32| -> Vec<([f32; 3], f32)> {
+        let mut out = Vec::new();
+        for t in &p.tris {
+            let [a, b, c] = t.map(|i| p.verts[i as usize].p);
+            let (u, v): ([f32; 3], [f32; 3]) = (std::array::from_fn(|k| b[k] - a[k]), std::array::from_fn(|k| c[k] - a[k]));
+            let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+            let area = 0.5 * n.iter().map(|x| x * x).sum::<f32>().sqrt();
+            let long = [u, v, std::array::from_fn(|k| c[k] - b[k])].iter().map(|e| e.iter().map(|x| x * x).sum::<f32>().sqrt()).fold(0.0, f32::max);
+            let m = (long / step).ceil().clamp(1.0, 64.0) as u32;
+            for i in 0..m {
+                for j in 0..m - i {
+                    let (s, r) = ((i as f32 + 0.33) / m as f32, (j as f32 + 0.33) / m as f32);
+                    out.push((std::array::from_fn(|k| a[k] + s * u[k] + r * v[k]), area / (m * (m + 1) / 2) as f32));
+                }
+            }
+        }
+        out
+    };
+    // Share of `of`'s area farther than `reach` from `to`'s samples, and the farthest (up to 16 reaches).
+    let stray = |of: &Proto, to: &Proto, reach: f32| -> (f32, f32) {
+        let mut grid: std::collections::HashMap<[i32; 3], Vec<[f32; 3]>> = std::collections::HashMap::new();
+        let at = |p: [f32; 3]| p.map(|x| (x / reach).floor() as i32);
+        for (p, _) in samples(to, 0.25 * reach) {
+            grid.entry(at(p)).or_default().push(p);
+        }
+        let far: Vec<(f32, f32)> = samples(of, 0.5 * reach)
+            .par_iter()
+            .map(|(p, area)| {
+                let c = at(*p);
+                let mut near = 16.0 * reach;
+                for ring in 0..16i32 {
+                    if near <= (ring - 1).max(0) as f32 * reach { break }
+                    for x in -ring..=ring { for y in -ring..=ring { for z in -ring..=ring {
+                        if x.abs().max(y.abs()).max(z.abs()) != ring { continue }
+                        for q in grid.get(&[c[0] + x, c[1] + y, c[2] + z]).into_iter().flatten() {
+                            near = near.min((0..3).map(|k| (p[k] - q[k]).powi(2)).sum::<f32>().sqrt());
+                        }
+                    } } }
+                }
+                (*area, near)
+            })
+            .collect();
+        let all: f32 = far.iter().map(|f| f.0).sum();
+        (far.iter().filter(|f| f.1 > reach).map(|f| f.0).sum::<f32>() / all.max(1e-30), far.iter().map(|f| f.1).fold(0.0, f32::max) / reach)
+    };
+    let opts = options();
+    for (i, a) in protos.iter().enumerate().take(env("PROTOS", 1.0) as usize) {
+        let (levels, tried) = prototype_levels(&a.full, &|px| a.drawn(px), &foliage, &opts);
+        let full = role(&a.full, &foliage, false);
+        println!("{name} prototype {i}: bark {} of {} triangles", full.tris.len(), a.full.tris.len());
+        let at: Vec<usize> = [5.0, 8.0, 12.0, 18.0, 25.0, 40.0, 60.0f32].iter().map(|m| levels.iter().rfind(|l| l.error / opts.acceptance.pixel_error <= m / 1247.0).map_or(0, |l| l.proto.tris.len())).collect();
+        println!("   TRI at 5 8 12 18 25 40 60 m: {at:?}");
+        for (n, l) in levels.iter().enumerate() {
+            let pixel = l.error / opts.acceptance.pixel_error;
+            let bark = role(&l.proto, &foliage, false);
+            let ((out, farthest), (lost, _)) = (stray(&bark, &full, pixel), stray(&full, &bark, pixel));
+            let cell = tried.iter().find(|r| r.error == l.error && r.triangles as usize == l.proto.tris.len()).map_or(0.0, |r| r.cell / pixel);
+            println!("   level {n}: cell {cell:>4.1} pixels {:>5} triangles ({:>4} bark) from pixel {pixel:.4} ({:>3.0} m): {:>5.1}% of its bark is stray, up to {farthest:.1} pixels; {:>5.1}% of the full bark has none near", l.proto.tris.len(), bark.tris.len(), pixel * 1247.0, 100.0 * out, 100.0 * lost);
+            if (env("FROM", 2.0) as usize..=env("TO", 7.0) as usize).contains(&n) {
+                picture(&format!("{name}_{i}_l{n}_bark"), &full, &bark, &pieces.materials, 0.25 * pixel);
+                picture(&format!("{name}_{i}_l{n}_all"), &a.full, &l.proto, &pieces.materials, 0.25 * pixel);
             }
         }
     }

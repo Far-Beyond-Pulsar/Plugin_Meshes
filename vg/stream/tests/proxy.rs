@@ -89,7 +89,7 @@ fn proxy_positions_and_triangles_match_the_reader() {
     let proxy = build_proxy(&source, &ProxyOptions::default(), None).unwrap();
     for lod in &proxy.lods {
         // Every proxy triangle equals the reader's decode of its source
-        // cluster triangle, bit for bit (what vis_resolve will decode).
+        // cluster triangle, bit for bit (what the material shade will decode).
         let mut checked = 0;
         for (p, &m) in lod.prim_map.iter().enumerate().step_by(7) {
             let ord = (m >> VIS_TRI_BITS) as usize;

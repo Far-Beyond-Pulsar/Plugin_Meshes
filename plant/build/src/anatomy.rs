@@ -10,9 +10,10 @@
 //!   within a share of the cell, its area restored about its centroid.
 //! - Neighbouring pieces become one of them, at the group's middle, with the group's area, while that
 //!   moves little cover (`grouped`: what hides behind the rest counts for less, [`Anatomy::weigh`]);
-//!   which of them stands for the group keeps the way the foliage faces. A twig short for the cell is
-//!   a piece as a leaf is. This is pruning with the area kept (Cook, Halstead, Planck, Ryu, SIGGRAPH
-//!   2007).
+//!   which of them stands for the group keeps the way the foliage faces. This is pruning with the area
+//!   kept (Cook, Halstead, Planck, Ryu, SIGGRAPH 2007).
+//! - Twigs short for the cell are pruned the same way, but the longest of a group stands for it where it
+//!   grows, wider: a twig in the middle of a group would be a branch where the plant has none.
 //!
 //! Every level is made from the full plant's own parts, so what one level loses the next does not
 //! inherit. Everything is real geometry of the plant: a leaf stands for leaves, a tube for a tube.
@@ -28,7 +29,7 @@ use crate::cook::{components, sub_proto};
 use crate::fidelity::{Placement, Proto, V3};
 use crate::leaf::{area_and_middle, facing, levels, Level};
 use crate::picture::shown;
-use crate::skeleton::{apply, cross, curves, dot, mean_scale, sub, tube, unit, Curve, Node, TubeShape};
+use crate::skeleton::{apply, cross, curves, dot, mean_scale, sub, tube, unit, Curve, TubeShape};
 
 /// How the cell size turns into what may move ([`Anatomy::level`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -42,10 +43,12 @@ pub struct Recipe {
     pub group: f32,
     /// A curve shorter than this share of the cell is a piece.
     pub twig: f32,
+    /// The radius a piece of bark may be given to stand for its neighbours, as a share of the cell.
+    pub thick: f32,
 }
 
 impl Recipe {
-    pub const DEFAULT: Self = Self { bend: 0.3, leaf: 0.1, group: 0.1, twig: 3.0 };
+    pub const DEFAULT: Self = Self { bend: 0.15, leaf: 0.1, group: 0.1, twig: 3.0, thick: 0.15 };
 }
 
 /// What the covered area asks of a level: foliage scaled about each piece's middle, bark widened,
@@ -294,7 +297,8 @@ impl Anatomy {
     pub fn level(&self, cell: f32, recipe: &Recipe, balance: &Balance) -> [Proto; 2] {
         let most = recipe.group * cell * cell * cell;
         let show = |shown: &[f32], i: u32| shown.get(i as usize).copied().unwrap_or(1.0);
-        let gather = |parts: &[Part], shown: &[f32], balance: &Balance| {
+        // `stay`: what stands for a group stays where it is (bark: elsewhere it would hang in the air).
+        let gather = |parts: &[Part], shown: &[f32], balance: &Balance, stay: bool| {
             let mut out = Proto::default();
             let points: Vec<V3> = parts.iter().map(|p| p.middle).collect();
             // How the foliage faces, over what was placed for it: what one group's piece gets wrong the
@@ -315,13 +319,13 @@ impl Anatomy {
                     for (o, f) in owed.iter_mut().zip(part.facing()) {
                         *o -= area * f;
                     }
-                    part.put(&mut out, recipe.leaf * cell, area * balance.foliage * balance.foliage * balance.by_facing(part.facing()), middle);
+                    part.put(&mut out, recipe.leaf * cell, area * balance.foliage * balance.foliage * balance.by_facing(part.facing()), if stay { part.middle } else { middle });
                 }
             }
             out
         };
-        let foliage = gather(&self.leaves, &self.leaves_show, balance);
-        let mut bark = gather(&self.lumps, &[], &Balance::NONE);
+        let foliage = gather(&self.leaves, &self.leaves_show, balance, false);
+        let mut bark = gather(&self.lumps, &[], &Balance::NONE, true);
         let shape = TubeShape { tolerance: recipe.bend * cell, widen: balance.bark, pointed: true };
         let (short, long): (Vec<usize>, Vec<usize>) = (0..self.curves.len()).partition(|&i| self.curves[i].length() < recipe.twig * cell);
         let shown: Vec<f32> = short.iter().map(|&i| show(&self.curves_show, i as u32)).collect();
@@ -331,15 +335,15 @@ impl Anatomy {
         }
         let middles: Vec<V3> = short.iter().map(|c| gathered(&(0..c.nodes.len() as u32).collect::<Vec<_>>(), |i| (c.nodes[i as usize].r, c.nodes[i as usize].p)).1).collect();
         for group in grouped(&middles, |i| 0.25 * short[i as usize].area * show(&shown, i), most) {
-            let (area, middle) = gathered(&group, |i| (short[i as usize].area, middles[i as usize]));
+            let area: f32 = group.iter().map(|&i| short[i as usize].area).sum();
             let longest = group.iter().copied().max_by(|&a, &b| short[a as usize].length().total_cmp(&short[b as usize].length()).then(b.cmp(&a)));
             if let Some(i) = longest {
-                // Along the longest one's chord, its thick end the base, at the group's middle.
-                let nodes = &short[i as usize].nodes;
-                let mean = std::array::from_fn(|k| 0.5 * (nodes[0].p[k] + nodes[nodes.len() - 1].p[k]));
-                let to = sub(middle, mean);
-                let ends = [nodes[0], nodes[nodes.len() - 1]].map(|n| Node { p: std::array::from_fn(|k| n.p[k] + to[k]), ..n });
-                tube(&mut bark, &Curve { nodes: ends.to_vec(), area, material: short[i as usize].material }, &shape);
+                // The longest stays where it grows, with its own bends: moved to the group's middle it
+                // was a branch in the air. It takes the others' area as width, up to `thick`.
+                let c = short[i as usize];
+                let own = c.area / (std::f32::consts::TAU * c.length()).max(1e-30);
+                let most = (recipe.thick * cell / own.max(1e-30)).max(1.0);
+                tube(&mut bark, &Curve { nodes: c.nodes.clone(), area: area.min(c.area * most), material: c.material }, &shape);
             }
         }
         [bark, foliage]
@@ -363,6 +367,7 @@ mod tests {
     use super::*;
     use crate::acceptance::directions;
     use crate::fidelity::Vertex;
+    use crate::skeleton::Node;
 
     /// Leaves of two triangles on a jittered grid, facing up and east by turns, over a bark tube.
     fn plant() -> Proto {

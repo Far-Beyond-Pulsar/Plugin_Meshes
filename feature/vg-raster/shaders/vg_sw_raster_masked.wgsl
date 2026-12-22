@@ -49,6 +49,8 @@ fn sw_raster_masked_main(
     let m = vg_cluster_transform(ctx);
     let h = vgd_pos_block(cs, cl, ctx.asset_slot);
     let alpha_mat = vga_load(vg_material_of(ctx, cl));
+    // A two-sided material that cuts nothing out needs no uv and no texture here.
+    let cuts = vga_is_masked(alpha_mat);
 
     let count_tiles = (vg_params.flags & VG_FLAG_COUNT_TILES) != 0u;
     if (count_tiles) {
@@ -65,7 +67,9 @@ fn sw_raster_masked_main(
     if (lid < n_verts) {
         let v = vg_screen_vertex(vg_place_vertex(ctx, cl, m, part), h, lid, size_f);
         sh_pos[lid] = v;
-        sh_uv[lid] = vga_uv0(cs, h, lid);
+        if (cuts) {
+            sh_uv[lid] = vga_uv0(cs, h, lid);
+        }
         if (count_tiles) {
             vg_tc_anchor_vertex(v, true, size_f);
         }
@@ -156,7 +160,7 @@ fn sw_raster_masked_main(
                     if (d < 0.0) { continue; }
                     if (d < textureLoad(hw_depth, vec2<i32>(x, y), 0)) { continue; }
                     if (vg_dissolved(vis.instance, vec2<i32>(x, y)) || vg_chain_clipped(vis.instance, vg_pixel_world(x, y, d), vec2<i32>(x, y))) { continue; }
-                    if (!alpha_ready) {
+                    if (cuts && !alpha_ready) {
                         alpha_ready = true;
                         iw = vec3<f32>(1.0 / va.w, 1.0 / vb.w, 1.0 / vc.w);
                         let e1 = uvb - uva;
@@ -171,9 +175,11 @@ fn sw_raster_masked_main(
                         lod = vga_lod_for_area(alpha_mat, uv_area, px_area);
                     }
                     // Alpha test before the race.
-                    let wgt = c.xyz * iw;
-                    let uv = (uva * wgt.x + uvb * wgt.y + uvc * wgt.z) / max(wgt.x + wgt.y + wgt.z, 1.0e-30);
-                    if (vga_rejects(alpha_mat, vga_alpha_level(alpha_mat, uv, lod))) { continue; }
+                    if (cuts) {
+                        let wgt = c.xyz * iw;
+                        let uv = (uva * wgt.x + uvb * wgt.y + uvc * wgt.z) / max(wgt.x + wgt.y + wgt.z, 1.0e-30);
+                        if (vga_rejects(alpha_mat, vga_alpha_level(alpha_mat, uv, lod))) { continue; }
+                    }
                     let key = (u64(bitcast<u32>(d)) << 32u) | u64(id);
                     atomicMax(&sw_keys[u32(y) * vg_params.width + u32(x)], key);
                     if (count_tiles) {

@@ -160,6 +160,8 @@ fn check_dag(mesh: &TestMesh) {
             if g.is_root {
                 assert!(g.error.is_infinite());
             } else {
+                // The cull asks one cluster of a group whether the parent is refined.
+                assert_eq!(cn.parent_sphere, g.sphere);
                 assert!(
                     cn.parent_error > cn.self_error,
                     "parent must exceed child error"

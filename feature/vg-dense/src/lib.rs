@@ -75,7 +75,7 @@
 //!   merging with other tiers is `max` on the `(depth, id)` pair. T9 must
 //!   *replace* (not merge) Tier 1/2 results inside dense tiles.
 //! * 3-RT additionally fills `DenseRtPass::dense_bary` (hardware barycentrics
-//!   as `bary_pack(u, v)`); NonRT leaves barycentrics to `vis_resolve`.
+//!   as `bary_pack(u, v)`); NonRT leaves barycentrics to the material shade.
 //! * 3-RT vis ids use cluster indices `>= DENSE_RT_VISIBLE_BASE (1 << 24)`,
 //!   resolved through `DenseRtPass::rt_visible()` instead of T5's visible
 //!   list. T5 must therefore keep its own indices below `1 << 24`.
