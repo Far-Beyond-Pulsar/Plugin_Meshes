@@ -10,6 +10,7 @@ use gpui::{point, px, size, AppContext as _, Entity, Modifiers, ScrollDelta, Scr
 use helio_clade_build::cook::{cook_asset_reported, CookOptions};
 use helio_clade_format::source::PlantSource;
 use meshes_component::clade_job::{CookJob, Details, State};
+use ui::dock::Panel as _;
 use ui::ContextModal as _;
 
 use crate::document::tests::{dir, sample};
@@ -298,6 +299,21 @@ fn the_layout_is_remembered_in_one_small_file(cx: &mut TestAppContext) {
     until(cx, "the plant is read again", |cx| again.read_with(cx, |e, _| e.doc.is_some()));
     let now = look(&again, cx);
     assert_eq!((now.tab, now.compare, now.sort), (Tab::Atlas, Compare::Wipe, Sort::Name));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The app finds an open tab by this path: a `.clade` opened reads its source's document and stays the tab of the
+/// `.clade`, so opening it again activates the tab instead of adding one.
+#[gpui::test]
+fn the_tab_stays_the_file_it_was_opened_with(cx: &mut TestAppContext) {
+    let root = dir("ui_tab_path");
+    let cooked = plant(&root, "bush", &sample()).with_extension("clade");
+    let (editor, cx) = open(cx, cooked.clone(), &root, 1400.0);
+    read(&editor, cx);
+    editor.read_with(cx, |e, cx| {
+        assert_eq!(e.doc.as_ref().unwrap().path, cooked.with_extension("plantsrc"));
+        assert_eq!(e.panel_file_path(cx), Some(cooked.clone()));
+    });
     let _ = std::fs::remove_dir_all(&root);
 }
 

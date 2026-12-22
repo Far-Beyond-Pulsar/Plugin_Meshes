@@ -76,7 +76,7 @@ pub use indirect_draw::{multi_draw_indexed_indirect, GpuDrawCount, DRAW_INDEXED_
 pub use object_batch_frame_data::{IndirectDispatchArgs, ObjectBatchFrameData};
 pub use owned_composed::{OwnedComposedRow, OwnedPlacement, OWNED_COMPOSED, OWNED_COMPOSED_PARTS, OWNED_COMPOSED_SNIPPET, OWNED_PLACEMENTS};
 pub use owned_geometry::{
-    owned_geometry_key, GpuVgInstance, OwnedGeometryInfo, OwnedGeometryLink, OwnedGeometryRow, OwnedGeometryWant, OwnedGeometryWants, OwnedSection, RASTER_FLAG_HASHED_ALPHA, VgRun, VgRunGate, VgRunOffers, INST_COMPOSED, INST_CONE_CULL, INST_ENABLED,
+    owned_geometry_key, GpuVgInstance, OwnedGeometryInfo, OwnedGeometryLink, OwnedGeometryRow, OwnedGeometryWant, OwnedGeometryWants, OwnedMesh, OwnedSection, RASTER_FLAG_HASHED_ALPHA, VgRun, VgRunGate, VgRunOffers, INST_COMPOSED, INST_CONE_CULL, INST_ENABLED,
     INST_IMPOSTOR, INST_SECTION_MASK, INST_SECTION_SHIFT, OWNED_GEOMETRY,
     OWNED_GEOMETRY_NOT_READY, OWNED_GEOMETRY_ROW_BYTES, OWNED_GEOMETRY_SECTIONS, OWNED_GEOMETRY_SNIPPET,
     VG_FORMAT_SNIPPET,
@@ -187,6 +187,13 @@ pub const MESH_JOIN_ROWS_SNIPPET: helio_core::shader::ShaderSnippet =
 /// `GpuInstanceData` ([`DRAW_ROWS_SNIPPET`]).
 pub const SKINNING_SNIPPET: helio_core::shader::ShaderSnippet =
     helio_core::wgsl_snippet!("//!use mesh_skinning", "shaders/skinning.wgsl");
+
+/// The skinned casters a shadow can reach in WGSL (`//!use mesh_skin_reach`):
+/// `SkinReach`, the buffer [`SKIN_SHADOW_REACH`] binds. No bindings.
+pub const SKIN_REACH_SNIPPET: helio_core::shader::ShaderSnippet =
+    helio_core::wgsl_snippet!("//!use mesh_skin_reach", "shaders/skin_reach.wgsl");
+
+pub use rows::{SkinReachEntry, SkinReachHeader, SKIN_SHADOW_REACH};
 
 /// Sphere-against-frustum tests for clip matrices with depth [0, 1]
 /// (`extract_frustum_planes`, `sphere_vs_frustum`): what dirties a shadow

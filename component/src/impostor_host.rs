@@ -32,7 +32,7 @@
 //! ([`memory_rows`]) and video memory claims ([`vram_claims`]).
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -42,7 +42,9 @@ use glam::{Vec2, Vec4};
 use glam::Vec3;
 use helio_core::{SceneDerivation, SceneDerivationContext, SceneDerivationOutput};
 use helio_impostor_bake::BakeOptions;
-use helio_pass_impostor::{AtlasMap, AtlasTexels, ImpostorBakeSettings, TexelFormat};
+use helio_pass_impostor::{
+    coarsest_base, AtlasMap, AtlasTexels, ImpostorBakeSettings, TexelFormat,
+};
 use helio_impostor_format::{Identity, Impostor, ImpostorDesc, FORMAT_VERSION};
 use helio_mats::asset::MaterialInputs;
 use helio_mats::instance::MaterialInstanceComponent;
@@ -55,18 +57,35 @@ use crate::components::StaticMeshComponent;
 use crate::impostor_findings::{self as findings, Note};
 use crate::impostor_materials::{inputs, signature, slot_inputs};
 use crate::impostor_owned::Owned;
+use crate::impostor_residency as residency;
 use crate::components::StaticMeshMaterialSlot;
 use crate::impostor_store::{place, Store};
 use crate::virtual_geometry_instances::{Output, IMPOSTOR_READY_KEY, IMPOSTOR_READY_ROW_BYTES};
 
 /// Bumps whenever the same mesh and surfaces would bake differently.
-const BAKE_REVISION: u32 = 5;
+const BAKE_REVISION: u32 = 6;
+
+/// What the identity of a mesh that glows is made of besides: an atlas of one
+/// holds its emission. Meshes that do not glow keep the identity they had.
+const EMISSION_KEY: &[u8] = b"emission";
+
+/// Whether `slot` draws a surface of its own (it names no material) that
+/// gives off light. A material says so itself ([`fingerprint`]).
+fn own_surface_glows(slot: &StaticMeshMaterialSlot) -> bool {
+    match slot.surface_override {
+        Some(surface) => surface.glows(),
+        None => slot.effective_material_asset().trim().is_empty() && slot.imported_surface.glows(),
+    }
+}
 
 /// The least opacity a slot may have in an atlas.
 pub(crate) const OPAQUE_ALPHA: f32 = 0.999;
 
 /// How long a mesh's materials may take to load before it is given up.
 const MATERIALS_WAIT: Duration = Duration::from_secs(120);
+
+/// How often the resolutions held are planned again.
+const PLAN_INTERVAL: Duration = Duration::from_millis(250);
 
 /// What a shipped game, which prepares nothing, says of a missing atlas.
 const NOT_PREPARED: &str =
@@ -76,6 +95,7 @@ const NOT_PREPARED: &str =
 /// geometry bound.
 fn eligible(mesh: &StaticMeshComponent) -> bool {
     mesh.impostor
+        && !mesh.cut_away
         && mesh.source_key().0 != 0
         && !mesh.source_vertices().is_empty()
         && mesh.source_indices().len() >= 3
@@ -125,7 +145,12 @@ pub(crate) fn identity(mesh: &StaticMeshComponent) -> Option<Identity> {
     ))
     .ok()?;
     let shape = twox_hash::XxHash3_128::oneshot(&shape).max(1);
-    let content = serde_json::to_vec(&(shape.to_le_bytes(), slots, place(mesh))).ok()?;
+    let mut content = serde_json::to_vec(&(shape.to_le_bytes(), slots, place(mesh))).ok()?;
+    // A slot that draws with its own surface, not a material, and glows: its
+    // atlas has an emission layer, which one baked before there was any lacks.
+    if mesh.material_slots.slots.iter().any(own_surface_glows) {
+        content.extend_from_slice(EMISSION_KEY);
+    }
     Some(Identity {
         content: twox_hash::XxHash3_128::oneshot(&content).max(1),
         shape,
@@ -153,10 +178,15 @@ impl Materials {
 
 /// Why a key has no atlas.
 #[derive(Debug)]
-enum Failure {
-    /// No current atlas is stored for these material contents (their
-    /// fingerprint).
-    NotPrepared(u128),
+pub(crate) enum Failure {
+    /// No current atlas is stored for these material contents.
+    NotPrepared {
+        /// Their fingerprint.
+        materials: u128,
+        /// One is stored, of another mesh, materials or bake settings.
+        #[cfg_attr(not(feature = "prepare"), allow(dead_code))]
+        stale: bool,
+    },
     Failed(String),
 }
 
@@ -164,12 +194,16 @@ enum Failure {
 /// the texels only until each renderer has them on its device. The host keeps
 /// no copy of them: a renderer that needs them after that (no atlas of this
 /// load on its device) has the atlas loaded again from its file.
-struct Loaded {
+pub(crate) struct Loaded {
     /// Which load this is; the key alone does not tell two bakes of one mesh
     /// apart (its materials may have changed).
     version: u64,
     desc: ImpostorDesc,
-    bytes: u64,
+    /// Texel bytes by the base level it is held from, finest first; the last
+    /// is the coarse tier that always stays.
+    levels: Vec<u64>,
+    /// Where it was read from, to read it again at another resolution.
+    origin: Option<Origin>,
     /// Waiting for the first renderer to take them.
     handover: Mutex<Option<Arc<AtlasTexels>>>,
     /// The mean look of the atlas, taken once when it loaded: it outlives the texels, so a host
@@ -179,40 +213,81 @@ struct Loaded {
     texels: Weak<AtlasTexels>,
 }
 
+/// The stored file of a loaded atlas.
+struct Origin {
+    store: Store,
+    identity: Identity,
+    compress: bool,
+}
+
 impl Loaded {
-    fn new(texels: Arc<AtlasTexels>) -> Self {
+    fn new(texels: Arc<AtlasTexels>, origin: Option<Origin>) -> Self {
         static VERSIONS: AtomicU64 = AtomicU64::new(1);
         Self {
             version: VERSIONS.fetch_add(1, Ordering::Relaxed),
             desc: texels.desc,
-            bytes: texels.bytes(),
+            levels: (0..=coarsest_base(&texels.desc))
+                .map(|base| texels.bytes_from(base))
+                .collect(),
+            origin,
             mean: Arc::new(crate::impostor_mean_reduce::reduce_mean(&texels)),
             texels: Arc::downgrade(&texels),
             handover: Mutex::new(Some(texels)),
         }
     }
 
-    /// What a renderer draws the atlas from. The texels go to the first that
-    /// asks and, while it is still uploading them, to others; after that
-    /// only the textures remain.
-    fn source(&self) -> AtlasSource {
+    /// What tells this load's resolutions apart, for the textures shared on
+    /// a device.
+    fn version_from(&self, base: u32) -> u64 {
+        self.version * 64 + u64::from(base)
+    }
+
+    /// Texel bytes of the whole atlas.
+    fn bytes(&self) -> u64 {
+        self.levels.first().copied().unwrap_or(0)
+    }
+
+    /// Texel bytes held from `base`.
+    fn bytes_from(&self, base: u32) -> u64 {
+        self.levels
+            .get(base as usize)
+            .or(self.levels.last())
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// The base of the tier that always stays.
+    fn coarsest(&self) -> u32 {
+        self.levels.len().saturating_sub(1) as u32
+    }
+
+    /// What a renderer draws the atlas from, held from `base`. The texels go
+    /// to the first that asks and, while it is still uploading them, to
+    /// others; after that only the textures remain.
+    fn source(&self, base: u32) -> AtlasSource {
         let taken = self
             .handover
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
         AtlasSource {
-            version: self.version,
-            desc: self.desc,
-            bytes: self.bytes,
-            data: taken.or_else(|| self.texels.upgrade()),
+            version: self.version_from(base),
+            desc: AtlasTexels::desc_from(&self.desc, base),
+            bytes: self.bytes_from(base),
+            data: taken.or_else(|| self.texels.upgrade()).map(|texels| {
+                if base == 0 {
+                    texels
+                } else {
+                    Arc::new(texels.from_level(base))
+                }
+            }),
         }
     }
 
     /// Bytes of texels this process holds in memory for the atlas.
     fn held_bytes(&self) -> u64 {
         if self.texels.strong_count() > 0 {
-            self.bytes
+            self.bytes()
         } else {
             0
         }
@@ -221,13 +296,23 @@ impl Loaded {
 
 /// One atlas being loaded, or the outcome. Shared by every renderer
 /// that wants the same key.
-struct Atlas {
+pub(crate) struct Atlas {
     /// The mesh it is of.
     name: String,
     /// The [`impostor_key`] it is of.
     key: u128,
     requested: Instant,
-    result: OnceLock<Result<Loaded, Failure>>,
+    pub(crate) result: OnceLock<Result<Loaded, Failure>>,
+    /// The key of the preparation job asked for, when nothing current was
+    /// stored: what the details panel reads the bake's progress by.
+    #[cfg_attr(not(feature = "prepare"), allow(dead_code))]
+    pub(crate) job: OnceLock<String>,
+    /// Why preparing it failed.
+    #[cfg_attr(not(feature = "prepare"), allow(dead_code))]
+    pub(crate) failed: OnceLock<String>,
+    /// Held below full resolution by the atlas memory budget.
+    #[cfg_attr(not(feature = "prepare"), allow(dead_code))]
+    pub(crate) reduced: AtomicBool,
     /// From the request until the result.
     took: OnceLock<Duration>,
     /// Which material contents it was loaded or baked for
@@ -236,12 +321,15 @@ struct Atlas {
 }
 
 impl Atlas {
-    fn new(name: String, key: u128) -> Self {
+    pub(crate) fn new(name: String, key: u128) -> Self {
         Self {
             name,
             key,
             requested: Instant::now(),
             result: OnceLock::new(),
+            job: OnceLock::new(),
+            failed: OnceLock::new(),
+            reduced: AtomicBool::new(false),
             took: OnceLock::new(),
             materials: OnceLock::new(),
         }
@@ -304,7 +392,7 @@ pub(crate) fn release_idle_atlases(idle: Duration, now: Instant) {
 }
 
 /// The atlases some host holds, by key.
-fn atlases() -> std::sync::MutexGuard<'static, HashMap<u128, Weak<Atlas>>> {
+pub(crate) fn atlases() -> std::sync::MutexGuard<'static, HashMap<u128, Weak<Atlas>>> {
     static ATLASES: OnceLock<Mutex<HashMap<u128, Weak<Atlas>>>> = OnceLock::new();
     ATLASES
         .get_or_init(Default::default)
@@ -408,7 +496,7 @@ fn read_stored(
     store: &Store,
     materials: Materials,
     compress: bool,
-) -> Result<AtlasTexels, Failure> {
+) -> Result<(AtlasTexels, Identity), Failure> {
     // A shipped game has only what came with it, and reads no materials.
     let mut inputs_seen = String::new();
     let identity = if store.shipped {
@@ -416,6 +504,9 @@ fn read_stored(
     } else {
         task.set_phase("Reading the mesh's textures");
         let materials = materials.load().map_err(Failure::Failed)?;
+        if let Some(reason) = crate::impostor_materials::refusal(&materials) {
+            return Err(Failure::Failed(reason));
+        }
         // Each material's definition and file count, for the log of a stale atlas.
         inputs_seen = materials
             .iter()
@@ -431,7 +522,7 @@ fn read_stored(
     // The compressed form is what a renderer uploads: a read, no decode, no encode.
     if let Some(texels) = store.load_blocks(identity) {
         if compress {
-            return Ok(texels);
+            return Ok((texels, identity));
         }
         // A device that cannot sample BC still draws the stored atlas: decoded here, once a load.
         task.set_phase("Decoding the compressed atlas");
@@ -444,7 +535,7 @@ fn read_stored(
             texels.bytes() / 1024,
             compressed / 1024
         );
-        return Ok(texels);
+        return Ok((texels, identity));
     }
     match store.load(identity) {
         Some(impostor) => {
@@ -460,15 +551,33 @@ fn read_stored(
             if compress && !store.shipped {
                 store.save_blocks(&texels, identity);
             }
-            Ok(texels)
+            Ok((texels, identity))
         }
         None if store.shipped => Err(Failure::Failed(NOT_PREPARED.into())),
         None => {
             // Which part of the identity moved: an atlas that keeps going stale names its cause.
             tracing::info!("impostor: no current atlas: {} (materials {inputs_seen})", store.mismatch(identity));
-            Err(Failure::NotPrepared(identity.materials))
+            Err(Failure::NotPrepared {
+                materials: identity.materials,
+                stale: store.has_stored(),
+            })
         }
     }
+}
+
+/// The stored atlas of `origin` again, held from `base`.
+fn read_again(origin: &Origin, base: u32) -> Option<AtlasTexels> {
+    let Origin {
+        store,
+        identity,
+        compress,
+    } = origin;
+    let texels = match store.load_blocks(*identity) {
+        Some(texels) if *compress => texels,
+        Some(texels) => decoded_texels(texels),
+        None => gpu_texels(&store.load(*identity)?, *compress),
+    };
+    Some(texels.from_level(base))
 }
 
 /// One identity of `inputs`: each material's definition and the contents of
@@ -489,7 +598,10 @@ pub(crate) fn fingerprint(inputs: &[MaterialInputs]) -> Result<u128, String> {
             Ok((&material.definition, files))
         })
         .collect::<Result<Vec<_>, String>>()?;
-    let bytes = serde_json::to_vec(&materials).map_err(|error| error.to_string())?;
+    let mut bytes = serde_json::to_vec(&materials).map_err(|error| error.to_string())?;
+    if inputs.iter().any(|material| material.emits) {
+        bytes.extend_from_slice(EMISSION_KEY);
+    }
     Ok(twox_hash::XxHash3_128::oneshot(&bytes))
 }
 
@@ -586,7 +698,11 @@ pub fn gpu_texels(impostor: &Impostor, compress: bool) -> AtlasTexels {
 pub(crate) fn decoded_texels(texels: AtlasTexels) -> AtlasTexels {
     use rayon::prelude::*;
     let desc = texels.desc;
+    // `map` visits in order: which one this is says how many layers it has.
+    let mut index = 0;
     let maps = texels.maps.map(|map| {
+        let layers = desc.map_layers(index) as usize;
+        index += 1;
         if !map.format.is_block_compressed() {
             return map;
         }
@@ -597,7 +713,8 @@ pub(crate) fn decoded_texels(texels: AtlasTexels) -> AtlasTexels {
             .enumerate()
             .map(|(i, bytes)| {
                 let [w, h] = desc.level_size(map.first_level + i as u32);
-                let (w, h) = (w as usize, h as usize);
+                // Layers follow each other, each whole blocks high.
+                let (w, h) = (w as usize, h as usize * layers);
                 let blocks_wide = w.div_ceil(4);
                 let mut out = vec![0u8; w * h * 4];
                 for (index, block) in bytes.chunks_exact(16).enumerate() {
@@ -657,15 +774,22 @@ fn spawn(
     helio_tasks::submit(
         helio_tasks::JobSpec::new(format!("Load impostor: {name}")).owner("meshes"),
         move |task| {
-            let result = read_stored(task, identity, &store, materials, compress).map(|texels| {
-                tracing::info!("impostor: {name} {} KiB on the GPU", texels.bytes() / 1024);
-                Loaded::new(Arc::new(texels))
-            });
+            let result = read_stored(task, identity, &store, materials, compress).map(
+                |(texels, identity)| {
+                    tracing::info!("impostor: {name} {} KiB of texels", texels.bytes() / 1024);
+                    let origin = Origin {
+                        store,
+                        identity,
+                        compress,
+                    };
+                    Loaded::new(Arc::new(texels), Some(origin))
+                },
+            );
             match &result {
                 Err(Failure::Failed(error)) => {
                     tracing::error!("the impostor of {name} could not be loaded: {error}");
                 }
-                Err(Failure::NotPrepared(_)) => {
+                Err(Failure::NotPrepared { .. }) => {
                     tracing::info!("impostor: {name} has no current atlas stored");
                 }
                 Ok(loaded) => {
@@ -674,7 +798,7 @@ fn spawn(
                     tracing::info!(
                         "impostor: {name} ready {:.0} ms after it was asked for ({} KiB)",
                         took.as_secs_f64() * 1000.0,
-                        loaded.bytes / 1024
+                        loaded.bytes() / 1024
                     );
                 }
             }
@@ -689,6 +813,9 @@ type Preparing = asset_preparation::Ticket;
 #[cfg(not(feature = "prepare"))]
 type Preparing = std::convert::Infallible;
 
+/// Another resolution of an atlas as it is read; `None` when it cannot be.
+type Reading = Arc<OnceLock<Option<Arc<AtlasTexels>>>>;
+
 struct Wanted {
     atlas: Arc<Atlas>,
     /// Set while the atlas is being prepared.
@@ -697,8 +824,37 @@ struct Wanted {
     failed: Option<String>,
     /// Taken: in the runtime, or failed and reported.
     settled: bool,
-    /// Ready, but left out of the runtime by the atlas memory budget.
-    over_budget: bool,
+    /// The level its atlas is held from in the runtime.
+    base: u32,
+    /// The finest level the views sampled lately, and when.
+    need: Option<(u32, Instant)>,
+    /// Another resolution being read.
+    loading: Option<(u32, Reading)>,
+    /// Its file could not be read again: held as it is.
+    stuck: bool,
+}
+
+impl Wanted {
+    fn new(atlas: Arc<Atlas>) -> Self {
+        Self {
+            atlas,
+            preparing: None,
+            failed: None,
+            settled: false,
+            base: 0,
+            need: None,
+            loading: None,
+            stuck: false,
+        }
+    }
+
+    /// Texel bytes its atlas takes in the runtime.
+    fn held_bytes(&self) -> u64 {
+        match self.atlas.resident() {
+            Some(loaded) if self.settled => loaded.bytes_from(self.base),
+            _ => 0,
+        }
+    }
 }
 
 /// See the module doc. Owned by whoever owns the renderer.
@@ -731,16 +887,32 @@ pub struct ImpostorHost {
     bake: ImpostorBakeSettings,
     /// The renderer's device samples BC: atlases are block compressed.
     block_compress: bool,
+    /// The march's mip bias: which level a size on screen samples.
+    mip_bias: f32,
+    /// When the atlases' resolutions were last planned.
+    planned: Option<Instant>,
+    /// The atlases held softer than the views ask.
+    softened: HashSet<u128>,
 }
 
 impl ImpostorHost {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            mip_bias: helio_pass_impostor::ImpostorSettings::default()
+                .march
+                .mip_bias,
+            ..Self::default()
+        }
+    }
+
+    /// The march's `impostors.mip_bias`.
+    pub fn set_mip_bias(&mut self, mip_bias: f32) {
+        self.mip_bias = mip_bias;
     }
 
     /// Takes the project's bake and memory settings. Other bake options give
     /// every atlas up, so each is loaded or baked again with them; a budget
-    /// change takes in what now fits and leaves out what no longer does.
+    /// change plans the resolutions held again.
     pub fn set_bake_settings(&mut self, bake: ImpostorBakeSettings) {
         if bake == self.bake {
             return;
@@ -757,52 +929,153 @@ impl ImpostorHost {
                 self.means.forget(key);
             }
         } else if budget_changed {
-            self.apply_budget();
+            self.planned = None;
         }
     }
 
     /// Bytes of the atlases this host put in its runtime.
     fn resident_bytes(&self) -> u64 {
-        self.wanted
-            .values()
-            .filter(|w| w.settled && !w.over_budget)
-            .filter_map(|w| w.atlas.resident().map(|l| l.bytes))
-            .sum()
+        self.wanted.values().map(Wanted::held_bytes).sum()
     }
 
-    /// After a budget change: leaves out resident atlases past the new budget
-    /// (largest first), and asks for those left out that may fit now.
-    fn apply_budget(&mut self) {
+    /// Keeps the resolutions held within the atlas memory budget
+    /// ([`crate::impostor_residency`]): takes what the frames sampled, hands
+    /// the runtime what was read, and reads the next atlas to change, one at
+    /// a time. Each atlas stays drawn until its replacement is up. Whether
+    /// the findings changed.
+    fn residency(&mut self, now: Instant) -> bool {
         let budget = self.bake.budget_bytes;
-        if budget != 0 {
-            let mut resident: Vec<(u128, u64)> = self
-                .wanted
-                .iter()
-                .filter(|(_, w)| w.settled && !w.over_budget)
-                .filter_map(|(&k, w)| w.atlas.resident().map(|l| (k, l.bytes)))
-                .collect();
-            resident.sort_by_key(|&(key, bytes)| (std::cmp::Reverse(bytes), key));
-            let mut total: u64 = resident.iter().map(|&(_, b)| b).sum();
-            for (key, bytes) in resident {
-                if total <= budget {
-                    break;
+        self.runtime.set_demand_wanted(budget != 0);
+        for (&key, wanted) in &mut self.wanted {
+            let Some((base, read)) = wanted
+                .loading
+                .as_ref()
+                .and_then(|(base, cell)| Some((*base, cell.get()?.clone())))
+            else {
+                continue;
+            };
+            wanted.loading = None;
+            match (read, wanted.atlas.resident()) {
+                (Some(texels), Some(loaded)) => {
+                    let source = AtlasSource::new(loaded.version_from(base), texels);
+                    if self.runtime.replace(key, source) {
+                        wanted.base = base;
+                        wanted.atlas.reduced.store(base > 0, Ordering::Relaxed);
+                    }
                 }
-                total -= bytes;
-                self.runtime.remove(key);
-                self.means.forget(key);
-                if let Some(wanted) = self.wanted.get_mut(&key) {
-                    wanted.over_budget = true;
+                _ => {
+                    wanted.stuck = true;
+                    tracing::warn!(
+                        "impostor: {} could not be read again; it is held as it is",
+                        wanted.atlas.name
+                    );
                 }
             }
         }
-        for wanted in self.wanted.values_mut() {
-            if wanted.over_budget {
-                // Tried again on the next sync.
-                wanted.settled = false;
-                wanted.over_budget = false;
+        for (key, pixels) in self.runtime.take_demand() {
+            let Some(wanted) = self.wanted.get_mut(&key) else {
+                continue;
+            };
+            let Some(square) = wanted.atlas.resident().map(|l| l.desc.square) else {
+                continue;
+            };
+            let level = residency::sampled_level(square, pixels, self.mip_bias);
+            residency::observe(&mut wanted.need, level, now);
+        }
+        if budget == 0 && self.wanted.values().all(|w| w.base == 0) && self.softened.is_empty() {
+            return false;
+        }
+        if self
+            .planned
+            .is_some_and(|at| now.duration_since(at) < PLAN_INTERVAL)
+            || self.wanted.values().any(|w| w.loading.is_some())
+        {
+            return false;
+        }
+        self.planned = Some(now);
+        let total = self.resident_bytes();
+        let mut keys = Vec::new();
+        let mut items = Vec::new();
+        let mut fixed = 0u64;
+        for (&key, wanted) in &self.wanted {
+            let Some(loaded) = wanted.atlas.resident().filter(|_| wanted.settled) else {
+                continue;
+            };
+            if wanted.stuck || loaded.origin.is_none() {
+                fixed += wanted.held_bytes();
+                continue;
+            }
+            keys.push(key);
+            items.push(residency::Item {
+                bytes: &loaded.levels,
+                base: wanted.base,
+                need: wanted.need,
+            });
+        }
+        let room = match budget {
+            0 => 0,
+            budget => budget.saturating_sub(fixed).max(1),
+        };
+        let targets = residency::plan(&items, room, now);
+        drop(items);
+        // What frees memory first, so that what takes it finds room.
+        let mut coarser = None;
+        let mut finer = None;
+        let mut softened = HashSet::new();
+        for (&key, &target) in keys.iter().zip(&targets) {
+            let wanted = &self.wanted[&key];
+            let Some(loaded) = wanted.atlas.resident() else {
+                continue;
+            };
+            if wanted.need.is_some_and(|(level, at)| {
+                now.duration_since(at) < residency::HOLD && target > level.min(loaded.coarsest())
+            }) {
+                softened.insert(key);
+            }
+            wanted
+                .atlas
+                .reduced
+                .store(wanted.base > 0, Ordering::Relaxed);
+            let held = loaded.bytes_from(wanted.base);
+            let after = loaded.bytes_from(target);
+            if target > wanted.base {
+                if coarser.is_none_or(|(_, _, freed)| held - after > freed) {
+                    coarser = Some((key, target, held - after));
+                }
+            } else if target < wanted.base && (budget == 0 || total - held + after <= budget) {
+                finer.get_or_insert((key, target));
             }
         }
-        self.findings.publish(self.current_findings());
+        if let Some((key, target)) = coarser.map(|(key, target, _)| (key, target)).or(finer) {
+            self.read(key, target);
+        }
+        let changed = softened != self.softened;
+        self.softened = softened;
+        changed
+    }
+
+    /// Reads `key`'s atlas from its file, held from `base`, as a background
+    /// task.
+    fn read(&mut self, key: u128, base: u32) {
+        let Some(wanted) = self.wanted.get_mut(&key) else {
+            return;
+        };
+        let cell = Arc::new(OnceLock::new());
+        wanted.loading = Some((base, Arc::clone(&cell)));
+        let atlas = Arc::clone(&wanted.atlas);
+        helio_tasks::submit(
+            helio_tasks::JobSpec::new(format!("Stream impostor: {}", atlas.name)).owner("meshes"),
+            move |_| {
+                let texels = match atlas.result.get() {
+                    Some(Ok(loaded)) => loaded
+                        .origin
+                        .as_ref()
+                        .and_then(|origin| read_again(origin, base)),
+                    _ => None,
+                };
+                let _ = cell.set(texels.map(Arc::new));
+            },
+        );
     }
 
     /// The atlases the passes draw, for `helio_pass_impostor::with_impostors`.
@@ -844,6 +1117,9 @@ impl ImpostorHost {
             report |= self.drop_repainted(world);
         }
         report |= self.reload_starved();
+        if self.residency(now) {
+            self.findings.publish(self.current_findings());
+        }
         if !report
             && self.wanted.len() == self.distinct_keys()
             && self.wanted.values().all(|w| w.settled)
@@ -860,31 +1136,32 @@ impl ImpostorHost {
         });
         self.start(world);
         let mut again = Vec::new();
-        let mut room = match self.bake.budget_bytes {
-            0 => u64::MAX,
-            budget => budget.saturating_sub(self.resident_bytes()),
-        };
+        let budget = self.bake.budget_bytes;
+        let mut used = self.resident_bytes();
         for (&key, wanted) in &mut self.wanted {
             if wanted.settled {
                 continue;
             }
             match wanted.atlas.result.get() {
-                Some(Ok(loaded)) if loaded.bytes > room => {
-                    // Kept: tried again when the budget changes.
-                    wanted.settled = true;
-                    wanted.over_budget = true;
-                    report = true;
-                }
                 Some(Ok(loaded)) => {
-                    room = room.saturating_sub(loaded.bytes);
+                    // Past the budget it comes up as its coarse tier, and
+                    // the views' demand makes it finer.
+                    let base = match budget {
+                        0 => 0,
+                        budget if used + loaded.bytes() <= budget => 0,
+                        _ => loaded.coarsest(),
+                    };
+                    used += loaded.bytes_from(base);
+                    wanted.atlas.reduced.store(base > 0, Ordering::Relaxed);
                     self.runtime.set_name(key, &wanted.atlas.name);
                     self.means.set(key, loaded.mean.clone());
-                    if self.runtime.insert(key, loaded.source()).is_none() {
+                    if self.runtime.insert(key, loaded.source(base)).is_none() {
                         tracing::warn!(
                             "impostor: every atlas slot is taken ({}); a mesh keeps its geometry",
                             helio_pass_impostor::MAX_SLOTS
                         );
                     }
+                    wanted.base = base;
                     wanted.settled = true;
                 }
                 // Not asked for again until nobody wants it.
@@ -893,7 +1170,7 @@ impl ImpostorHost {
                     wanted.settled = true;
                     report = true;
                 }
-                Some(Err(Failure::NotPrepared(materials))) => {
+                Some(Err(Failure::NotPrepared { materials, .. })) => {
                     let entity = self.by_key.get(&key).and_then(|set| set.iter().next());
                     let mesh = entity
                         .and_then(|&e| world.get::<StaticMeshComponent>(e))
@@ -902,6 +1179,7 @@ impl ImpostorHost {
                         Step::Waiting => {}
                         Step::Load => again.push(key),
                         Step::Failed(reason) => {
+                            let _ = wanted.atlas.failed.set(reason.clone());
                             wanted.failed = Some(reason);
                             wanted.settled = true;
                             report = true;
@@ -968,16 +1246,7 @@ impl ImpostorHost {
             );
             let _ = atlas.materials.set(signature(world, entity));
             loading += 1;
-            self.wanted.insert(
-                key,
-                Wanted {
-                    atlas,
-                    preparing: None,
-                    failed: None,
-                    settled: false,
-                    over_budget: false,
-                },
-            );
+            self.wanted.insert(key, Wanted::new(atlas));
         }
         // The atlases owners hold: their mesh is not in the world, so its materials are read
         // from its slots on the worker that loads the atlas.
@@ -1004,16 +1273,7 @@ impl ImpostorHost {
                 self.block_compress && self.bake.compress,
             );
             loading += 1;
-            self.wanted.insert(
-                key,
-                Wanted {
-                    atlas,
-                    preparing: None,
-                    failed: None,
-                    settled: false,
-                    over_budget: false,
-                },
-            );
+            self.wanted.insert(key, Wanted::new(atlas));
         }
     }
 
@@ -1092,11 +1352,11 @@ impl ImpostorHost {
             return;
         }
         let (mut resident, mut failed, mut bytes, mut took) = (0u64, 0u64, 0u64, Duration::ZERO);
-        for wanted in self.wanted.values().filter(|w| w.settled && !w.over_budget) {
+        for wanted in self.wanted.values().filter(|w| w.settled) {
             match wanted.atlas.resident() {
-                Some(loaded) => {
+                Some(_) => {
                     resident += 1;
-                    bytes += loaded.bytes;
+                    bytes += wanted.held_bytes();
                     took = took.max(wanted.atlas.took.get().copied().unwrap_or_default());
                 }
                 None => failed += 1,
@@ -1130,11 +1390,10 @@ impl ImpostorHost {
         let mut found = findings::findings(self.notes.values(), failed);
         let budget_mib = self.bake.budget_bytes >> 20;
         found.extend(
-            self.wanted
+            self.softened
                 .iter()
-                .filter(|(_, w)| w.over_budget)
-                .filter_map(|(key, _)| self.notes.get(self.by_key.get(key)?.iter().next()?))
-                .map(|note| findings::over_budget(note, budget_mib)),
+                .filter_map(|key| self.notes.get(self.by_key.get(key)?.iter().next()?))
+                .map(|note| findings::softened(note, budget_mib)),
         );
         found
     }
@@ -1244,6 +1503,7 @@ fn prepare(
     }
     let Some(mesh) = mesh else { return Step::Waiting };
     let job = crate::impostor_prepare::job(mesh.clone(), options, materials);
+    let _ = wanted.atlas.job.set(job.key.clone());
     wanted.preparing = Some(asset_preparation::request(job));
     Step::Waiting
 }
@@ -1280,13 +1540,11 @@ pub fn memory_rows() -> Vec<engine_backend::services::memory_owners::MemoryRow> 
         .map(|atlas| {
             let (label, in_memory, on_devices) = match atlas.result.get() {
                 Some(Ok(loaded)) => {
-                    let key = helio_pass_impostor::AtlasKey {
-                        content: atlas.key,
-                        version: loaded.version,
-                    };
                     let on_devices = helio_pass_impostor::live_atlases()
                         .iter()
-                        .filter(|live| live.key == key)
+                        .filter(|live| {
+                            live.key.content == atlas.key && live.key.version / 64 == loaded.version
+                        })
                         .map(|live| live.bytes)
                         .sum();
                     (
@@ -1450,6 +1708,41 @@ mod tests {
     }
 
     #[test]
+    fn only_a_glowing_mesh_takes_another_identity() {
+        let mut lit = mesh(7, true);
+        lit.material_slots
+            .slots
+            .push(crate::components::StaticMeshMaterialSlot::default());
+        let dark = identity(&lit).unwrap();
+        // The key a mesh that gives off nothing had before there was emission.
+        let slots = [("", lit.material_slots.slots[0].imported_surface)];
+        let plain = serde_json::to_vec(&(dark.shape.to_le_bytes(), slots, place(&lit))).unwrap();
+        assert_eq!(dark.content, twox_hash::XxHash3_128::oneshot(&plain).max(1));
+        lit.material_slots.slots[0].imported_surface.emissive = [1.0; 3];
+        lit.material_slots.slots[0].imported_surface.emissive_intensity = 2.0;
+        let surface = lit.material_slots.slots[0].imported_surface;
+        let slots = [("", surface)];
+        let plain = serde_json::to_vec(&(dark.shape.to_le_bytes(), slots, place(&lit))).unwrap();
+        let glowing = identity(&lit).unwrap();
+        assert_ne!(glowing.content, twox_hash::XxHash3_128::oneshot(&plain).max(1));
+        assert_eq!(glowing.shape, dark.shape, "a shipped game's check is of the geometry");
+
+        // A material's glow is in the fingerprint of what it is made of.
+        let material = MaterialInputs {
+            definition: vec![1],
+            ..Default::default()
+        };
+        let before = serde_json::to_vec(&[(&material.definition, Vec::<[u8; 16]>::new())]).unwrap();
+        let fingerprint_of = |m: &MaterialInputs| fingerprint(std::slice::from_ref(m)).unwrap();
+        assert_eq!(fingerprint_of(&material), twox_hash::XxHash3_128::oneshot(&before));
+        let emits = MaterialInputs {
+            emits: true,
+            ..material.clone()
+        };
+        assert_ne!(fingerprint_of(&emits), fingerprint_of(&material));
+    }
+
+    #[test]
     fn the_built_in_bake_keeps_the_stored_identity_and_other_options_change_it() {
         let identity = identity(&mesh(7, true)).unwrap();
         // Atlases stored before the bake settings existed stay current.
@@ -1480,16 +1773,9 @@ mod tests {
         let mut host = ImpostorHost::new();
         let atlas = Arc::new(Atlas::new("tree".into(), 7));
         atlases().insert(7, Arc::downgrade(&atlas));
-        host.wanted.insert(
-            7,
-            Wanted {
-                atlas: atlas.clone(),
-                preparing: None,
-                failed: None,
-                settled: true,
-                over_budget: false,
-            },
-        );
+        let mut wanted = Wanted::new(atlas.clone());
+        wanted.settled = true;
+        host.wanted.insert(7, wanted);
         let budget = ImpostorBakeSettings { budget_bytes: 1 << 30, ..host.bake };
         host.set_bake_settings(budget);
         assert!(host.wanted.contains_key(&7), "a budget change keeps the atlas");
@@ -1534,6 +1820,7 @@ mod tests {
             radius: 1.0,
             bounds_min: -Vec3::ONE,
             bounds_max: Vec3::ONE,
+            emissive: 0.0,
         };
         Impostor {
             desc,
@@ -1638,6 +1925,105 @@ mod tests {
         assert!(pollster::block_on(scope.pop()).is_none());
     }
 
+    /// The occupancy the march skips by is built from what the sampler reads, so it holds for a block
+    /// compressed atlas at every resolution the streaming can have resident: no hit is lost or moved.
+    #[test]
+    fn a_compressed_atlas_s_occupancy_loses_no_hit_at_any_streamed_resolution() {
+        use helio_pass_impostor::{coarsest_base, AtlasGpu, BatchRay, BatchTracer, ImpostorAtlas, TileBuilder};
+
+        let instance = wgpu::Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .ok()
+        .filter(|adapter| adapter.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC));
+        let Some(adapter) = adapter else {
+            eprintln!("no adapter with BC: skipped");
+            return;
+        };
+        let features = helio::required_wgpu_features(adapter.features() - wgpu::Features::EXPERIMENTAL_RAY_QUERY)
+            | wgpu::Features::TEXTURE_COMPRESSION_BC;
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: features,
+            required_limits: helio::required_wgpu_limits(adapter.limits()),
+            experimental_features: helio::required_experimental_features(features),
+            ..Default::default()
+        }))
+        .expect("device");
+
+        // A few solid specks a view, each at its own depth: what block compression and an occupancy
+        // bit are least forgiving of.
+        let mut speckled = impostor(256, 4);
+        let desc = speckled.desc;
+        for (level, maps) in speckled.levels.iter_mut().enumerate() {
+            let [w, _] = desc.level_size(level as u32);
+            for (n, texel) in maps[helio_impostor_format::MAP_DEPTH].iter_mut().enumerate() {
+                let (x, y) = (n as u32 % w, n as u32 / w);
+                let solid = (x / 2 + y / 2 * 31) % 37 == 0;
+                *texel = [(x / 4 * 17 + y / 4 * 29) as u8, if solid { 255 } else { 0 }, 0, 255];
+            }
+        }
+        let full = gpu_texels(&speckled, true);
+        assert!(full.maps.iter().all(|m| m.format.is_block_compressed()));
+
+        let tracer = BatchTracer::new(&device);
+        let builder = TileBuilder::new(&device);
+        let coarsest = coarsest_base(&desc);
+        assert!(coarsest >= 1, "the atlas streams");
+        for base in 0..=coarsest {
+            let texels = full.from_level(base);
+            let desc = texels.desc;
+            let gpu = AtlasGpu::new(&device, &queue, Arc::new(texels), "", None);
+            gpu.advance(&queue, 0);
+            let atlas = ImpostorAtlas::bind(&device, tracer.atlas_layout(), gpu);
+            let mut state = 5u32;
+            let mut next = move || {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (state >> 8) as f32 / (1u32 << 24) as f32
+            };
+            let rays: Vec<BatchRay> = (0..100_000u32)
+                .map(|i| {
+                    // From above, where the hemisphere atlas has its views.
+                    let y = next();
+                    let a = std::f32::consts::TAU * next();
+                    let r = (1.0 - y * y).sqrt();
+                    let origin = desc.center + Vec3::new(r * a.cos(), y, r * a.sin()) * (3.0 * desc.radius);
+                    let target = desc.center + (Vec3::new(next(), next(), next()) * 2.0 - Vec3::ONE) * desc.radius;
+                    BatchRay {
+                        origin: origin.to_array(),
+                        level: i % desc.mips,
+                        direction: (target - origin).normalize().to_array(),
+                        pad: 0,
+                        xi: [next(), next(), next(), next()],
+                    }
+                })
+                .collect();
+            let (marched, _) = tracer.trace(&device, &queue, &atlas, &rays);
+
+            let mut encoder = device.create_command_encoder(&Default::default());
+            {
+                let mut cmds = helio_core::CommandRecorder::from_encoder(&mut encoder);
+                let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: None,
+                    timestamp_writes: None,
+                });
+                assert!(builder.record(&device, &mut pass, atlas.gpu()));
+            }
+            queue.submit([encoder.finish()]);
+
+            let (skipped, _) = tracer.trace(&device, &queue, &atlas, &rays);
+            let hits = marched.iter().filter(|h| h.hit != 0).count();
+            let dropped = marched
+                .iter()
+                .zip(&skipped)
+                .filter(|(a, b)| a.hit != 0 && bytemuck::bytes_of(*a) != bytemuck::bytes_of(*b))
+                .count();
+            assert!(hits > 100, "base {base}: {hits} hits");
+            assert_eq!(dropped, 0, "base {base}: the occupancy lost or moved a hit");
+        }
+    }
+
     #[test]
     fn levels_that_are_not_whole_blocks_stay_raw() {
         // One view of 6 x 6 texels: not whole 4 x 4 blocks.
@@ -1689,38 +2075,67 @@ mod tests {
     }
 
     fn loaded() -> Loaded {
-        Loaded::new(Arc::new(AtlasTexels::raw(&Impostor {
-            desc: ImpostorDesc {
-                mapping: helio_impostor_format::ViewMapping::Sphere,
-                grid: 1,
-                frame: [4, 4],
-                square: 4,
-                mips: 1,
-                center: Vec3::ZERO,
-                radius: 1.0,
-                bounds_min: -Vec3::ONE,
-                bounds_max: Vec3::ONE,
-            },
-            levels: vec![std::array::from_fn(|_| vec![[1, 2, 3, 4]; 16])],
-        })))
+        Loaded::new(
+            Arc::new(AtlasTexels::raw(&Impostor {
+                desc: ImpostorDesc {
+                    mapping: helio_impostor_format::ViewMapping::Sphere,
+                    grid: 1,
+                    frame: [4, 4],
+                    square: 4,
+                    mips: 1,
+                    center: Vec3::ZERO,
+                    radius: 1.0,
+                    bounds_min: -Vec3::ONE,
+                    bounds_max: Vec3::ONE,
+                    emissive: 0.0,
+                },
+                levels: vec![std::array::from_fn(|_| vec![[1, 2, 3, 4]; 16])],
+            })),
+            None,
+        )
     }
 
     #[test]
     fn the_host_holds_the_texels_only_until_a_renderer_has_them() {
         let loaded = loaded();
-        assert_eq!(loaded.bytes, 4 * 16 * 4);
-        assert_eq!(loaded.held_bytes(), loaded.bytes, "held for the first renderer");
-        let first = loaded.source();
+        assert_eq!(loaded.bytes(), 4 * 16 * 4);
+        assert_eq!(
+            loaded.held_bytes(),
+            loaded.bytes(),
+            "held for the first renderer"
+        );
+        let first = loaded.source(0);
         assert!(first.data.is_some());
-        assert_eq!(first.bytes, loaded.bytes);
+        assert_eq!(first.bytes, loaded.bytes());
         // A second renderer, while the first still uploads, gets them too.
-        let second = loaded.source();
+        let second = loaded.source(0);
         assert!(second.data.is_some());
         drop((first, second));
         assert_eq!(loaded.held_bytes(), 0, "nothing keeps a copy any more");
-        let late = loaded.source();
+        let late = loaded.source(0);
         assert!(late.data.is_none(), "a late renderer has the device's textures or reloads");
-        assert_eq!(late.version, loaded.version);
+        assert_eq!(late.version, loaded.version_from(0));
+    }
+
+    #[test]
+    fn a_stored_atlas_is_read_again_without_its_finest_levels() {
+        let folder = tempfile::tempdir().unwrap();
+        let identity = Identity {
+            content: 1,
+            shape: 2,
+            materials: 3,
+        };
+        let impostor = impostor(256, 4);
+        let store = Store::beside(folder.path().join("tree.mesh.impostor"));
+        store.save(&impostor, identity);
+        let origin = Origin {
+            store,
+            identity,
+            compress: false,
+        };
+        let whole = AtlasTexels::raw(&impostor);
+        assert_eq!(read_again(&origin, 0).unwrap(), whole);
+        assert_eq!(read_again(&origin, 2).unwrap(), whole.from_level(2));
     }
 
     #[test]

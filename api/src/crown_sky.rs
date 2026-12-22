@@ -1,14 +1,15 @@
-//! Crown sky occlusion: how much of the sky a plant hides from the points inside its own crown.
+//! Crown occlusion: how much of the indirect light a plant hides from the points on its own parts.
 //!
 //! The cook of a composed plant writes it per placement as one word ([`pack_crown_sky`]: the
-//! occlusion at the centre of the placement's bounding sphere and its gradient over it, in the
+//! hidden share at the centre of the placement's bounding sphere and its gradient over it, in the
 //! mesh's space) and for the plant's proxy as one plane. Whoever writes a plant's object rows turns
 //! a word into a plane of the asset's space ([`crown_sky_plane`]) and stores it in the fourth words
 //! of the first two columns of the row's normal matrix; the virtual-geometry shade evaluates it at
-//! the pixel and scales the surface's occlusion of indirect light by [`crown_sky_light`]. The
-//! impostor's bake scales its stored occlusion by the same function of the sky its rays see.
+//! the pixel and scales the surface's occlusion of indirect light by what is left of it. What is
+//! hidden is what the plant's impostor bakes into its texels: the part occlusion of the short rays
+//! about the normal, times [`crown_sky_light`] of the sky hidden.
 //!
-//! Occlusion is 0 where the whole sky is seen, so a zero word, plane or row is open.
+//! 0 is nothing hidden, so a zero word, plane or row is open.
 
 /// The share of the sky's light at a point that sees no sky: what the leaves around it scatter to it.
 pub const CROWN_SKY_FLOOR: f32 = 0.3;

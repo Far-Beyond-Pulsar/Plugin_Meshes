@@ -76,6 +76,8 @@ pub fn encode_header(desc: &ImpostorDesc, identity: Identity, magic: &[u8; 4]) -
     for (word, value) in words[7..17].iter_mut().zip(floats) {
         *word = value.to_bits();
     }
+    // Zero in the atlases written before there was emission, which have none.
+    words[17] = d.emissive.to_bits();
     let mut out = Vec::with_capacity(HEAD);
     out.extend_from_slice(magic);
     out.extend_from_slice(&identity.content.to_le_bytes());
@@ -121,8 +123,11 @@ pub fn decode_header(bytes: &[u8], magic: &[u8; 4]) -> Result<(ImpostorDesc, Ide
         radius: float(10),
         bounds_min: Vec3::new(float(11), float(12), float(13)),
         bounds_max: Vec3::new(float(14), float(15), float(16)),
+        emissive: float(17),
     };
     let sane = (2..=64).contains(&desc.grid)
+        && desc.emissive.is_finite()
+        && desc.emissive >= 0.0
         && desc.frame.iter().all(|s| (4..=4096).contains(s))
         && (1..=12).contains(&desc.mips);
     if !sane {
@@ -146,7 +151,8 @@ pub fn encode(impostor: &Impostor, identity: Identity) -> Vec<u8> {
 pub fn decode(bytes: &[u8]) -> Result<(Impostor, Identity), DecodeError> {
     let (desc, identity) = decode_header(bytes, MAGIC)?;
     let expected: usize = (0..desc.mips)
-        .map(|l| desc.level_texels(l) * 4 * MAPS)
+        .flat_map(|l| (0..MAPS).map(move |m| (l, m)))
+        .map(|(l, m)| desc.map_texels(l, m) * 4)
         .sum();
     if bytes.len() != HEAD + expected {
         return Err(DecodeError::Shape);
@@ -154,8 +160,8 @@ pub fn decode(bytes: &[u8]) -> Result<(Impostor, Identity), DecodeError> {
     let mut rest = &bytes[HEAD..];
     let levels = (0..desc.mips)
         .map(|level| {
-            std::array::from_fn(|_| {
-                let (map, tail) = rest.split_at(desc.level_texels(level) * 4);
+            std::array::from_fn(|m| {
+                let (map, tail) = rest.split_at(desc.map_texels(level, m) * 4);
                 rest = tail;
                 map.as_chunks::<4>().0.to_vec()
             })
@@ -180,11 +186,17 @@ mod tests {
             radius: 4.0,
             bounds_min: Vec3::splat(-1.0),
             bounds_max: Vec3::splat(5.0),
+            emissive: 0.0,
         };
-        let levels = (0..desc.mips)
-            .map(|l| std::array::from_fn(|m| vec![[l as u8, m as u8, 7, 9]; desc.level_texels(l)]))
-            .collect();
-        let impostor = Impostor { desc, levels };
+        let filled = |desc: ImpostorDesc| {
+            let levels = (0..desc.mips)
+                .map(|l| {
+                    std::array::from_fn(|m| vec![[l as u8, m as u8, 7, 9]; desc.map_texels(l, m)])
+                })
+                .collect();
+            Impostor { desc, levels }
+        };
+        let impostor = filled(desc);
         let identity = Identity {
             content: 42,
             shape: 7,
@@ -194,5 +206,12 @@ mod tests {
         assert_eq!(decode(&bytes), Ok((impostor, identity)));
         assert_eq!(decode(&bytes[..bytes.len() - 1]), Err(DecodeError::Shape));
         assert_eq!(decode(b"nothing"), Err(DecodeError::NotAnImpostor));
+
+        // A glowing mesh's atlas: a second colour layer, and nothing else grows.
+        let glowing = filled(ImpostorDesc { emissive: 6.5, ..desc });
+        let glow_bytes = encode(&glowing, identity);
+        let colour: usize = (0..desc.mips).map(|l| desc.level_texels(l) * 4).sum();
+        assert_eq!(glow_bytes.len(), bytes.len() + colour);
+        assert_eq!(decode(&glow_bytes), Ok((glowing, identity)));
     }
 }

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use helio_impostor_bake::{BakeOptions, Mesh};
 use helio_impostor_format::Impostor;
-use helio_mats::{MaterialRow, MaterialStandIn};
+use helio_mats::{MaterialRow, MaterialStandIn, SharedTemplateRegistry};
 use helio_pass_impostor::{BakeBatch, BakeJob, BakeSlot, Baker, ImpostorRuntime};
 use wgpu::util::DeviceExt;
 
@@ -55,26 +55,53 @@ pub fn bake(
     options: &BakeOptions,
 ) -> Impostor {
     let rows: Vec<MaterialRow> = paints.iter().map(|&p| row(p)).collect();
+    bake_rows(device, queue, mesh, &rows, options)
+}
+
+/// Bakes `mesh` with a material row a slot.
+pub fn bake_rows(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    mesh: &Mesh,
+    rows: &[MaterialRow],
+    options: &BakeOptions,
+) -> Impostor {
+    bake_templated(device, queue, mesh, rows, options, None)
+}
+
+/// [`bake_rows`] with the material classes' templates of `templates`.
+pub fn bake_templated(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    mesh: &Mesh,
+    rows: &[MaterialRow],
+    options: &BakeOptions,
+    templates: Option<SharedTemplateRegistry>,
+) -> Impostor {
+    let solid: Vec<bool> = rows
+        .iter()
+        .map(|row| row.flags & helio_mats::FLAG_ALPHA_TEST == 0)
+        .collect();
     let rows = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("test materials"),
-        contents: bytemuck::cast_slice(&rows),
+        contents: bytemuck::cast_slice(rows),
         usage: wgpu::BufferUsages::STORAGE,
     });
     let textures = MaterialStandIn::new(device, queue);
     let job = Arc::new(BakeJob::new(mesh, options).expect("a job"));
-    let slots: Arc<[BakeSlot]> = paints
+    let slots: Arc<[BakeSlot]> = solid
         .iter()
         .enumerate()
-        .map(|(row, paint)| BakeSlot {
+        .map(|(row, &solid)| BakeSlot {
             row: row as u32,
             program: 0,
             two_sided: true,
-            solid: !paint.hole,
+            solid,
         })
         .collect();
     let runtime = ImpostorRuntime::default();
     let _session = runtime.bake_session();
-    let mut baker = Baker::new(None);
+    let mut baker = Baker::new(templates);
     let mut pending = Vec::new();
     let mut first = 0;
     while (first as usize) < job.plan.texels() {

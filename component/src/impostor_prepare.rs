@@ -8,7 +8,8 @@
 //!   check    is the stored atlas of this mesh and these materials current?
 //!   bake     BakeJob (BVH, layout), then batches of texels traced
 //!            ([`helio_pass_impostor::Baker`]) back to back, each accepted
-//!            only when every texture level its reads wanted was resident
+//!            only when every texture level, and every tile of a tiled
+//!            texture, its reads wanted was resident
 //!   save     beside the mesh ([`crate::impostor_store`])
 //! ```
 //!
@@ -17,14 +18,15 @@
 //! carries on where it stopped.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
-use std::path::Path;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use asset_preparation::{Job, TaskContext};
 use helio_component::texture_demand::{self, DemandEntry};
+use helio_component::texture_tiles;
 use helio_impostor_bake::{BakeOptions, Texel};
 use helio_impostor_format::Identity;
 use helio_mats::MaterialTextureTable;
@@ -35,9 +37,9 @@ use helio_pass_impostor::{
 use pulsar_scenedb::gpu::GpuMirrorHandle;
 use pulsar_scenedb::Entity;
 
-use crate::components::StaticMeshComponent;
+use crate::components::{placed_static_mesh, StaticMeshComponent};
 use crate::impostor_host::{baked_with, fingerprint, identity, Source};
-use crate::impostor_materials::{inputs, slots};
+use crate::impostor_materials::{inputs, refusal, slots};
 use crate::impostor_progress::Checkpoint;
 use crate::impostor_store::Store;
 
@@ -59,15 +61,38 @@ pub(crate) fn job(
     materials: u128,
 ) -> Job {
     let content = identity(&mesh).map_or(0, |identity| baked_with(identity, &options).content);
+    let file = PathBuf::from(mesh.mesh_asset.as_str());
     Job::new(
         format!("impostor:{content:032x}:{materials:032x}"),
         format!("Prepare impostor: {}", name(&mesh)),
         move |task| {
+            let _turn = gpu_turn(task)?;
             let mut stage = Stage::new(mesh)?;
             let ready = stage.load(task, &options)?;
             bake(task, &mut stage, &ready, &options)
         },
     )
+    .exclusive(GPU_GROUP)
+    .touches(&file)
+}
+
+/// Preparations that use the device take turns: two bakes at once would hold
+/// two meshes and their textures in video memory.
+const GPU_GROUP: &str = "gpu";
+
+/// The device, for one preparation at a time. A job declares [`GPU_GROUP`] too,
+/// so that it is not started just to wait here; this covers what a preparer
+/// loads to see what is needed.
+fn gpu_turn(task: &TaskContext) -> Result<parking_lot::MutexGuard<'static, ()>, String> {
+    static DEVICE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    loop {
+        if let Some(turn) = DEVICE.try_lock_for(Duration::from_millis(100)) {
+            return Ok(turn);
+        }
+        if task.is_cancelled() {
+            return Err("cancelled".into());
+        }
+    }
 }
 
 /// What the `.mesh` file at `asset` of `project` needs: nothing unless its
@@ -87,10 +112,30 @@ pub fn jobs(task: &TaskContext, project: &Path, asset: &Path) -> Result<Vec<Job>
         .map_err(|_| format!("{} is outside the project", asset.display()))?
         .to_string_lossy()
         .replace('\\', "/");
-    let mesh = StaticMeshComponent::for_mesh_asset(&relative);
+    mesh_jobs(task, StaticMeshComponent::for_mesh_asset(&relative))
+}
+
+/// What a placed mesh needs: the atlas of an impostor turned on for the
+/// instance, or of the materials it assigns over the asset's.
+pub fn placed_jobs(
+    task: &TaskContext,
+    _project: &Path,
+    placed: &asset_preparation::Placed,
+) -> Result<Vec<Job>, String> {
+    match placed_static_mesh(placed, |mesh| mesh.impostor)? {
+        Some(mesh) => mesh_jobs(task, mesh),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// The bake `mesh`, with its materials, is missing.
+fn mesh_jobs(task: &TaskContext, mesh: StaticMeshComponent) -> Result<Vec<Job>, String> {
     let options = settings().options;
+    let file = PathBuf::from(mesh.mesh_asset.as_str());
+    let turn = gpu_turn(task)?;
     let mut stage = Stage::new(mesh)?;
     let ready = stage.load(task, &options)?;
+    drop(turn);
     let Some(identity) = ready.identity else {
         // Not eligible (blended, deforming, no geometry): it draws itself.
         return Ok(Vec::new());
@@ -104,8 +149,13 @@ pub fn jobs(task: &TaskContext, project: &Path, asset: &Path) -> Result<Vec<Job>
             identity.content, identity.materials
         ),
         format!("Prepare impostor: {}", stage.name),
-        move |task| bake(task, &mut stage, &ready, &options),
-    )])
+        move |task| {
+            let _turn = gpu_turn(task)?;
+            bake(task, &mut stage, &ready, &options)
+        },
+    )
+    .exclusive(GPU_GROUP)
+    .touches(&file)])
 }
 
 fn settings() -> helio_pass_impostor::ImpostorBakeSettings {
@@ -193,6 +243,9 @@ impl Stage {
             let store = store.read().map_err(|_| "the texture store is poisoned")?;
             self.textures.sync(&self.device, &self.queue, &store)?;
         }
+        // The tiles of tiled textures: the pump above places them only while it has other
+        // asset work, so a bake that waits for some places them itself.
+        texture_tiles::advance(&self.mirror);
         self.queue.submit([]);
         Ok(())
     }
@@ -212,6 +265,11 @@ impl Stage {
             let waiting = match inputs(&scene.world, self.entity) {
                 _ if !bound => "the mesh did not load".to_owned(),
                 _ if scene.world.asset_work_pending() => "its assets were still loading".to_owned(),
+                // A tiled texture reads white, and asks for nothing, before its smallest
+                // levels are in.
+                _ if texture_tiles::tails_pending(&self.mirror) => {
+                    "a tiled texture's smallest levels were still loading".to_owned()
+                }
                 Ok(materials) => match slots(&scene.world, &self.mirror, self.entity) {
                     Ok(_) => break materials,
                     Err(reason) => reason,
@@ -239,10 +297,17 @@ impl Stage {
             .get::<StaticMeshComponent>(self.entity)
             .ok_or("the mesh left its stage")?;
         let identity = match identity(mesh) {
-            Some(identity) => Some(Identity {
-                materials: fingerprint(&materials)?,
-                ..baked_with(identity, options)
-            }),
+            Some(identity) => match refusal(&materials) {
+                // The host says so where the mesh asks for its atlas.
+                Some(reason) => {
+                    task.info(format!("{}: no impostor: {reason}", self.name));
+                    None
+                }
+                None => Some(Identity {
+                    materials: fingerprint(&materials)?,
+                    ..baked_with(identity, options)
+                }),
+            },
             None => None,
         };
         Ok(Ready {
@@ -381,6 +446,22 @@ fn verify(
     accepted
 }
 
+/// Whether every tile a batch's reads wanted was resident: when it was sent
+/// (`verified`), and still is (a page may have been taken since). A read of
+/// another took a coarser tile. Wanted tiles are added to `seen`, whose
+/// residency the next batches are sent with.
+fn tiles_verified(
+    wanted: &[u32],
+    verified: &HashSet<u32>,
+    resident: &HashSet<u32>,
+    seen: &mut HashSet<u32>,
+) -> bool {
+    seen.extend(wanted.iter().copied());
+    wanted
+        .iter()
+        .all(|word| verified.contains(word) && resident.contains(word))
+}
+
 /// What a bake took of the device.
 #[derive(Default)]
 struct Tally {
@@ -398,6 +479,19 @@ struct InFlight {
     answer: mpsc::Receiver<BakeReply>,
     /// The levels that were resident when it was sent.
     verified: Arc<Levels>,
+    /// The tiles, of those seen, that were.
+    resident: Arc<HashSet<u32>>,
+    /// The tiles it wanted the last time it was traced.
+    tiles: Arc<[u32]>,
+}
+
+/// A batch to hand out again.
+struct Again {
+    first: u32,
+    /// The layers it now needs (0: as made).
+    layers: u32,
+    /// The tiles its reads wanted.
+    tiles: Arc<[u32]>,
 }
 
 /// A job being traced.
@@ -410,14 +504,16 @@ struct Tracing {
     done: usize,
     /// The first texel not yet handed out.
     next: u32,
-    /// Batches to hand out again, with the layers they now need (0: as made).
-    again: VecDeque<(u32, u32)>,
+    /// Batches to hand out again.
+    again: VecDeque<Again>,
     in_flight: Vec<InFlight>,
     /// The cut-out layers the bake's rays have been found to need.
     needed: u32,
     accepted: bool,
     /// The levels the bake has been found to read, by texture id.
     levels: Levels,
+    /// The tiles it has been found to read, by page-table word.
+    seen: HashSet<u32>,
     tally: Tally,
 }
 
@@ -434,6 +530,7 @@ impl Tracing {
             needed: 0,
             accepted: false,
             levels: Levels::new(),
+            seen: HashSet::new(),
             tally: Tally::default(),
         }
     }
@@ -471,6 +568,22 @@ impl Tracing {
                 .collect();
             if !demand.is_empty() {
                 texture_demand::submit(&stage.mirror, &demand);
+            }
+            // Only the tiles of the batches on their way and of the next to be
+            // traced again: a pool smaller than all of the mesh's tiles gives the
+            // pages of the others to these.
+            let mut wanted: Vec<u32> = self
+                .again
+                .front()
+                .into_iter()
+                .map(|again| &again.tiles)
+                .chain(self.in_flight.iter().map(|flown| &flown.tiles))
+                .flat_map(|tiles| tiles.iter().copied())
+                .collect();
+            if !wanted.is_empty() {
+                wanted.sort_unstable();
+                wanted.dedup();
+                texture_tiles::submit_requests(&stage.mirror, &wanted);
             }
             if let Err(error) = stage.step() {
                 break Err(error);
@@ -560,10 +673,22 @@ impl Tracing {
         };
         let (slots, programs): (Arc<[BakeSlot]>, _) = (slots.into(), Arc::new(programs));
         let verified = Arc::new(self.levels.clone());
+        let on_hand = Arc::new(texture_tiles::resident_words(
+            &stage.mirror,
+            self.seen.iter().copied(),
+        ));
         let texels = self.job.plan.texels() as u32;
         while self.in_flight.len() < ahead {
-            let (first, layers) = match self.again.pop_front() {
-                Some(again) => again,
+            // The next batch to trace again waits for its tiles.
+            if self
+                .again
+                .front()
+                .is_some_and(|again| !again.tiles.iter().all(|word| on_hand.contains(word)))
+            {
+                break;
+            }
+            let (first, layers, tiles) = match self.again.pop_front() {
+                Some(again) => (again.first, again.layers, again.tiles),
                 None => {
                     let per = self.job.batch_texels();
                     while self.next < texels
@@ -576,7 +701,7 @@ impl Tracing {
                     }
                     let first = self.next;
                     self.next += per.min(texels - first);
-                    (first, 0)
+                    (first, 0, Arc::from(Vec::new()))
                 }
             };
             let mut batch =
@@ -589,6 +714,8 @@ impl Tracing {
                 answer: runtime.evaluate(batch.clone()),
                 batch,
                 verified: verified.clone(),
+                resident: on_hand.clone(),
+                tiles,
             });
         }
         Ok(())
@@ -616,22 +743,30 @@ impl Tracing {
             let flown = self.in_flight.remove(index);
             self.tally.batches += 1;
             self.tally.deepest = self.tally.deepest.max(answer.deepest);
-            if answer.tiled {
-                return Err("a material reads a tiled texture, whose resident tiles a bake \
-                            cannot verify"
-                    .into());
-            }
             let first = flown.batch.first_texel;
-            if !verify(mirror, &answer, &flown.verified, &mut self.levels) {
+            let resident = texture_tiles::resident_words(mirror, answer.tiles.iter().copied());
+            let tiles: Arc<[u32]> = Arc::from(answer.tiles.as_slice());
+            let tiled =
+                tiles_verified(&tiles, &flown.resident, &resident, &mut self.seen);
+            let levels = verify(mirror, &answer, &flown.verified, &mut self.levels);
+            if !(tiled && levels) {
                 self.tally.again += 1;
-                self.again.push_back((first, flown.batch.layers));
+                self.again.push_back(Again {
+                    first,
+                    layers: flown.batch.layers,
+                    tiles,
+                });
             } else if answer.unfinished > 0 && flown.batch.layers < MAX_LAYERS {
                 self.tally.again += 1;
                 // Rays went further than recorded: this batch twice as far,
                 // and the ones after it somewhat further.
                 let layers = flown.batch.layers;
                 self.needed = self.needed.max(layers + layers / 2);
-                self.again.push_back((first, (layers * 2).min(MAX_LAYERS)));
+                self.again.push_back(Again {
+                    first,
+                    layers: (layers * 2).min(MAX_LAYERS),
+                    tiles,
+                });
                 progressed = true;
             } else {
                 self.job
@@ -668,8 +803,20 @@ impl Tracing {
             Some((level, _)) => {
                 format!("level {level} of a texture did not arrive within {waited} s")
             }
+            None if self.tiles_missing(&stage.mirror) => format!(
+                "the tiles a batch of the bake reads did not all become resident within \
+                 {waited} s (raise streaming.texture_tiled_pool_mb)"
+            ),
             None => format!("the device did not trace the bake within {waited} s"),
         }
+    }
+
+    /// Whether the next batch to trace again still waits for a tile.
+    fn tiles_missing(&self, mirror: &GpuMirrorHandle) -> bool {
+        self.again.front().is_some_and(|again| {
+            let resident = texture_tiles::resident_words(mirror, again.tiles.iter().copied());
+            !again.tiles.iter().all(|word| resident.contains(word))
+        })
     }
 }
 
@@ -677,6 +824,22 @@ impl Tracing {
 mod tests {
     use super::*;
     use helio_component::texture_demand::HeldTexture;
+
+    #[test]
+    fn a_batch_is_accepted_only_if_its_tiles_were_resident_throughout() {
+        let set = |words: &[u32]| words.iter().copied().collect::<HashSet<u32>>();
+        let mut seen = HashSet::new();
+        // Nothing tiled read: nothing to wait for.
+        assert!(tiles_verified(&[], &set(&[]), &set(&[]), &mut seen));
+        // First met: not known to have been resident when the batch went.
+        assert!(!tiles_verified(&[7, 9], &set(&[]), &set(&[7, 9]), &mut seen));
+        assert_eq!(seen, set(&[7, 9]));
+        // Resident when sent and after.
+        assert!(tiles_verified(&[7, 9], &set(&[7, 9]), &set(&[7, 9]), &mut seen));
+        // Arrived only while it was on its way, or gone by the time it answered.
+        assert!(!tiles_verified(&[7, 9], &set(&[7]), &set(&[7, 9]), &mut seen));
+        assert!(!tiles_verified(&[7, 9], &set(&[7, 9]), &set(&[9]), &mut seen));
+    }
 
     #[test]
     fn a_texture_serves_its_level_or_the_finest_it_can_ever_hold() {

@@ -52,6 +52,17 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
 
     primitive_entries!(p; 0, 1, 2, 3);
 
+    // The impostor's bake state on the mesh's card.
+    p.add(pulsar_world_registry::ComponentStatusRegistration {
+        origin: p.origin(),
+        class_name: "StaticMeshComponent",
+        watch: |value| {
+            value
+                .downcast_ref::<meshes_component::StaticMeshComponent>()
+                .and_then(meshes_component::impostor_status::watch)
+        },
+    });
+
     // ── Asset browser ───────────────────────────────────────────────────────
 
     // Native `.mesh` assets, rasterised on the CPU.

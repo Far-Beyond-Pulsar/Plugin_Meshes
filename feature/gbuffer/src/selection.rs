@@ -5,7 +5,9 @@
 //!
 //! - [`SelectionSelectPass`], compute before the phase: of this frame's
 //!   culled draws (the G-buffer's), each instance whose object is selected
-//!   becomes a draw of its own. An instance finds its object through
+//!   becomes a draw of its own; instances with a ready impostor, which the
+//!   cull leaves out when the impostor draws them, are taken from the batch's
+//!   groups instead, so the outline does not depend on the representation. An instance finds its object through
 //!   [`helio_mesh_api::STATIC_OBJECT_OWNERS`] (structure, written by the
 //!   scene join) and reads the host's selection rows
 //!   ([`helio_frame_api::selection::OBJECT_SELECTED`]), so a selection change
@@ -13,8 +15,8 @@
 //! - [`SelectionMaskPass`], the phase's drawer: those draws, depth only and
 //!   unjittered, placed as the G-buffer places them.
 //!
-//! The selection costs one invocation per visible draw, and drawing it costs
-//! what is selected. Outside the editor neither pass records anything.
+//! The selection costs one invocation per visible draw and per batch
+//! instance (one workgroup a group), and drawing it costs what is selected. Outside the editor neither pass records anything.
 
 use std::sync::{Arc, Mutex};
 
@@ -31,6 +33,10 @@ const DRAW_BYTES: u64 = std::mem::size_of::<helio_mesh_api::DrawIndexedIndirectA
 const WORKGROUP: u32 = 64;
 /// The graph resource that orders the drawer after the selection.
 const SELECTION_DRAWS: &str = "mesh_selection_draws";
+/// The bindings of `selection_select.wgsl` each entry point uses (the
+/// pipelines' layouts are derived from the shader).
+const CULLED_BINDINGS: [u32; 11] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+const IMPOSTOR_BINDINGS: [u32; 9] = [0, 4, 5, 6, 7, 8, 9, 10, 11];
 
 /// The selected draws, written by [`SelectionSelectPass`] and drawn by
 /// [`SelectionMaskPass`] (the two passes' shared state, one per graph).
@@ -40,11 +46,10 @@ pub struct SelectionDraws {
     draws: Option<wgpu::Buffer>,
     /// `[count, ..]`: how many of `draws` were written (may exceed `capacity`).
     count: Option<wgpu::Buffer>,
-    /// Rows `draws` holds.
+    /// Rows `draws` and `selected` hold.
     capacity: u32,
-    /// The mask value of each selected slot (`selection_select.wgsl`).
-    slot_value: Option<wgpu::Buffer>,
-    slot_capacity: u32,
+    /// Each selected draw's instance and mask value (`selection_select.wgsl`).
+    selected: Option<wgpu::Buffer>,
     /// Whether this frame's selection ran (the editor, with selection rows and
     /// mesh owners present).
     active: bool,
@@ -75,25 +80,13 @@ impl SelectionDraws {
             usage: indirect,
             mapped_at_creation: false,
         }));
-        self.capacity = capacity;
-    }
-}
-
-impl SelectionDraws {
-    /// Room for a value per slot of the frame's compacted instances.
-    fn ensure_slots(&mut self, device: &wgpu::Device, slots: u32) {
-        let slots = slots.max(1);
-        if self.slot_value.is_some() && slots <= self.slot_capacity {
-            return;
-        }
-        let slots = slots.next_power_of_two();
-        self.slot_value = Some(device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Mesh Selection Slot Values"),
-            size: 4 * u64::from(slots),
+        self.selected = Some(device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Mesh Selection Instances"),
+            size: 8 * u64::from(capacity),
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         }));
-        self.slot_capacity = slots;
+        self.capacity = capacity;
     }
 }
 
@@ -118,12 +111,13 @@ pub struct SelectionSelectPass {
     editor: bool,
     shared: Arc<Mutex<SelectionDraws>>,
     pipeline: helio_core::shader::DeferredCompute,
+    impostors: helio_core::shader::DeferredCompute,
     params: wgpu::Buffer,
     /// Bound as the draw count where the batch has no GPU count (the shader
     /// then ignores it). It cannot be the output count: a buffer bound
     /// read-only and read-write in one dispatch is a usage conflict.
     no_count: wgpu::Buffer,
-    bind: Option<(Vec<wgpu::Buffer>, wgpu::BindGroup)>,
+    bind: Option<(Vec<wgpu::Buffer>, [wgpu::BindGroup; 2])>,
 }
 
 impl SelectionSelectPass {
@@ -134,17 +128,21 @@ impl SelectionSelectPass {
             helio_core::include_wgsl!("../shaders/selection_select.wgsl"),
             &[helio_mesh_api::DRAW_ROWS_SNIPPET],
         );
-        let pipeline = helio_core::shader::create_compute_pipeline_deferred(
-            device,
-            wgpu::ComputePipelineDescriptor {
-                label: Some("Mesh Selection Select"),
-                layout: None,
-                module: &shader,
-                entry_point: Some("cs_select"),
-                compilation_options: Default::default(),
-                cache: None,
-            },
-        );
+        let entry = |name: &'static str| {
+            helio_core::shader::create_compute_pipeline_deferred(
+                device,
+                wgpu::ComputePipelineDescriptor {
+                    label: Some("Mesh Selection Select"),
+                    layout: None,
+                    module: &shader,
+                    entry_point: Some(name),
+                    compilation_options: Default::default(),
+                    cache: None,
+                },
+            )
+        };
+        let pipeline = entry("cs_select");
+        let impostors = entry("cs_select_impostors");
         let params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Mesh Selection Params"),
             size: std::mem::size_of::<SelectParams>() as u64,
@@ -161,6 +159,7 @@ impl SelectionSelectPass {
             editor: false,
             shared,
             pipeline,
+            impostors,
             params,
             no_count,
             bind: None,
@@ -237,8 +236,7 @@ impl RenderPass for SelectionSelectPass {
             .scene_buffers
             .get(OBJECT_REMOTE_SELECTED.key())
             .map_or_else(|| self.no_count.clone(), |handle| handle.buffer.clone());
-        shared.ensure_slots(ctx.device, (culled.compacted_indices.size() / 4) as u32);
-        let Some(slot_value) = shared.slot_value.clone() else {
+        let Some(instances) = shared.selected.clone() else {
             return Ok(());
         };
         let (max_draws, gpu_count) = batch.all_draws();
@@ -264,28 +262,33 @@ impl RenderPass for SelectionSelectPass {
             draws.clone(),
             count.clone(),
             remote,
-            slot_value,
+            instances,
+            batch.draw_calls.clone(),
         ];
         if self
             .bind
             .as_ref()
             .is_none_or(|(cached, _)| *cached != bound)
         {
-            let layout = self.pipeline.get_bind_group_layout(0);
-            let entries: Vec<wgpu::BindGroupEntry<'_>> = bound
-                .iter()
-                .enumerate()
-                .map(|(binding, buffer)| wgpu::BindGroupEntry {
-                    binding: binding as u32,
-                    resource: buffer.as_entire_binding(),
+            let group = |pipeline: &helio_core::shader::DeferredCompute, bindings: &[u32]| {
+                let entries: Vec<wgpu::BindGroupEntry<'_>> = bindings
+                    .iter()
+                    .map(|&binding| wgpu::BindGroupEntry {
+                        binding,
+                        resource: bound[binding as usize].as_entire_binding(),
+                    })
+                    .collect();
+                ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("Mesh Selection Select"),
+                    layout: &pipeline.get_bind_group_layout(0),
+                    entries: &entries,
                 })
-                .collect();
-            let group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("Mesh Selection Select"),
-                layout: &layout,
-                entries: &entries,
-            });
-            self.bind = Some((bound, group));
+            };
+            let groups = [
+                group(&self.pipeline, &CULLED_BINDINGS),
+                group(&self.impostors, &IMPOSTOR_BINDINGS),
+            ];
+            self.bind = Some((bound, groups));
         }
         let mut cmds = ctx.graphics_cmds();
         // Unused rows must read as empty draws where the device draws a fixed
@@ -297,9 +300,16 @@ impl RenderPass for SelectionSelectPass {
                 label: Some("Mesh Selection Select"),
                 timestamp_writes: None,
             });
+            let groups = &self.bind.as_ref().expect("bound above").1;
             pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &self.bind.as_ref().expect("bound above").1, &[]);
+            pass.set_bind_group(0, &groups[0], &[]);
             pass.dispatch_workgroups(max_draws.div_ceil(WORKGROUP).min(65_535), 1, 1);
+            pass.set_pipeline(&self.impostors);
+            pass.set_bind_group(0, &groups[1], &[]);
+            pass.dispatch_workgroups_indirect(
+                batch.group_dispatch.buffer,
+                batch.group_dispatch.offset,
+            );
         }
         shared.active = true;
         Ok(())
@@ -414,10 +424,13 @@ impl RenderPass for SelectionMaskPass {
 
     fn declare_resources(&self, builder: &mut ResourceBuilder) {
         builder.read("object_batch");
-        builder.read("culled_batch");
         builder.read(SELECTION_DRAWS);
         builder.write_depth(MASK_DEPTH, ResourceSize::MatchSurface);
-        builder.write_color(MASK_OWNER, helio_core::graph::ResourceFormat::R32Uint, ResourceSize::MatchSurface);
+        builder.write_color(
+            MASK_OWNER,
+            helio_core::graph::ResourceFormat::R32Uint,
+            ResourceSize::MatchSurface,
+        );
     }
 
     fn set_editor_mode(&mut self, enabled: bool) {
@@ -469,16 +482,16 @@ impl RenderPass for SelectionMaskPass {
         if !self.editor {
             return Ok(());
         }
-        let (draws, count, capacity, slot_value) = {
+        let (draws, count, capacity, selected) = {
             let shared = lock(&self.shared);
             match (
                 shared.active,
                 shared.draws.clone(),
                 shared.count.clone(),
-                shared.slot_value.clone(),
+                shared.selected.clone(),
             ) {
-                (true, Some(draws), Some(count), Some(values)) => {
-                    (draws, count, shared.capacity, values)
+                (true, Some(draws), Some(count), Some(instances)) => {
+                    (draws, count, shared.capacity, instances)
                 }
                 _ => return Ok(()),
             }
@@ -486,12 +499,6 @@ impl RenderPass for SelectionMaskPass {
         let Some(batch) = ctx
             .registry
             .get::<ObjectBatchFrameData<'_>>(ResourceKey::new("object_batch"))
-        else {
-            return Ok(());
-        };
-        let Some(culled) = ctx
-            .registry
-            .get::<CulledBatchFrameData<'_>>(ResourceKey::new("culled_batch"))
         else {
             return Ok(());
         };
@@ -518,11 +525,10 @@ impl RenderPass for SelectionMaskPass {
         let bound = vec![
             ctx.camera.clone(),
             batch.instances.clone(),
-            culled.compacted_indices.clone(),
+            selected,
             spaces.clone(),
             skin.clone(),
             palette.clone(),
-            slot_value,
         ];
         if self
             .bind
@@ -545,14 +551,8 @@ impl RenderPass for SelectionMaskPass {
             });
             self.bind = Some((bound, group));
         }
-        // The slot indexes `compacted_indices`.
-        let slots = self
-            .draw_slots
-            .buffer(
-                &ctx.device,
-                DrawSlots::len_of(culled.compacted_indices.size(), 4),
-            )
-            .clone();
+        // The slot indexes the selected rows.
+        let slots = self.draw_slots.buffer(&ctx.device, capacity).clone();
         let gpu_count = ctx
             .device
             .features()

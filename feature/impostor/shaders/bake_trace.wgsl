@@ -81,11 +81,15 @@ struct BakeResult {
     roughness: f32,
     metallic: f32,
     transmission: f32,
-    _pad: vec2<f32>,
+    // The radiance it gives off: rg, then b, as half floats; beside b, the
+    // material's own occlusion.
+    emissive: vec2<u32>,
 }
 
 struct Sample {
     position: vec3<f32>,
+    // 0 where nothing was met; else 1 plus the material's own occlusion there,
+    // in 65535ths (the near drawers write it to the G-buffer).
     covered: u32,
     // The interpolated normal and the face's, towards where the ray came from.
     hit_normal: vec3<f32>,
@@ -98,9 +102,7 @@ struct Sample {
     normal: vec3<f32>,
     metallic: f32,
     transmission: f32,
-    _pad0: f32,
-    _pad1: f32,
-    _pad2: f32,
+    emissive: array<f32, 3>,
 }
 
 // `helio_impostor_bake::Texel`.
@@ -114,9 +116,7 @@ struct Texel {
     roughness: f32,
     metallic: f32,
     transmission: f32,
-    _pad0: f32,
-    _pad1: f32,
-    _pad2: f32,
+    emissive: array<f32, 3>,
 }
 
 @group(0) @binding(0) var<uniform> params: BakeParams;
@@ -604,7 +604,7 @@ fn bake_resolve(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     var sample = Sample();
     sample.position = point.position;
-    sample.covered = 1u;
+    sample.covered = 1u + u32(clamp(unpack2x16float(result.emissive.y).y, 0.0, 1.0) * 65535.0 + 0.5);
     sample.hit_normal = point.normal;
     sample.triangle = point.triangle;
     sample.face_normal = face;
@@ -614,6 +614,8 @@ fn bake_resolve(@builtin(global_invocation_id) id: vec3<u32>) {
     sample.normal = facing(safe_normalize(result.normal, point.normal), view);
     sample.metallic = result.metallic;
     sample.transmission = result.transmission;
+    let glow = unpack2x16float(result.emissive.x);
+    sample.emissive = array<f32, 3>(glow.x, glow.y, unpack2x16float(result.emissive.y).x);
     samples[point.ray] = sample;
 }
 
@@ -676,6 +678,7 @@ fn bake_texels(@builtin(global_invocation_id) id: vec3<u32>) {
     let f = view_axis(view, 0u);
     var sum = Texel();
     var normal = vec3<f32>(0.0);
+    var emissive = vec3<f32>(0.0);
     // Samples that hit anything, and those of the texel's layer.
     var covered = 0.0;
     var hits = 0.0;
@@ -710,12 +713,14 @@ fn bake_texels(@builtin(global_invocation_id) id: vec3<u32>) {
             sky += (open_sixteenths - open_rays) / f32(params.visibility_rays);
         }
         sum.albedo += sample.albedo;
-        sum.occlusion += open;
+        // The material's occlusion, as the near drawers hold it, then the rays'.
+        sum.occlusion += open * (f32(sample.covered - 1u) / 65535.0);
         sum.depth += sample.depth;
         normal += sample.normal;
         sum.roughness += sample.roughness;
         sum.metallic += sample.metallic;
         sum.transmission += sample.transmission;
+        emissive += vec3<f32>(sample.emissive[0], sample.emissive[1], sample.emissive[2]);
     }
     // A texel nothing covers has no coverage; the atlas gives it its values.
     if hits > 0.0 {
@@ -734,6 +739,8 @@ fn bake_texels(@builtin(global_invocation_id) id: vec3<u32>) {
         sum.roughness /= hits;
         sum.metallic /= hits;
         sum.transmission /= hits;
+        emissive /= hits;
+        sum.emissive = array<f32, 3>(emissive.x, emissive.y, emissive.z);
     }
     texels[id.x] = sum;
 }

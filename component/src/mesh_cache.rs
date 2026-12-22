@@ -1601,7 +1601,10 @@ fn sanitize_file_name(name: &str) -> String {
     }
 }
 
-fn write_mesh_asset(mut upload: MeshAssetUpload, native: &Path) -> Result<PathBuf, String> {
+/// Write an asset a caller built (a generator's plant): what every import ends in. A file already at
+/// `native` keeps its authored materials and settings (matched by slot), and the change is announced, so
+/// placed meshes reload.
+pub fn write_mesh_asset(mut upload: MeshAssetUpload, native: &Path) -> Result<PathBuf, String> {
     carry_over_authored_metadata(native, &mut upload);
     let content_id = content_id_for_bytes(&upload.geometry);
     engine_fs::virtual_fs::write_file(native, &encode_asset(&upload, content_id))

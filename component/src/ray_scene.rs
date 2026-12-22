@@ -101,7 +101,10 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use glam::{DMat4, DVec3};
-use helio_core::{BlasGeometry, BlasManager, BlasSegment, TlasInstanceInput, TlasManager};
+use helio_core::{
+    BlasCounters, BlasGeometry, BlasManager, BlasMemory, BlasSegment, LayeredBlas,
+    TlasInstanceInput, TlasManager,
+};
 use helio_mats::instance::{MaterialInstanceComponent, row_of};
 use helio_mats::{MaterialProgram, MaterialPrograms};
 use helio_mesh_api::{
@@ -116,11 +119,12 @@ use pulsar_scenedb::gpu::{GpuMirrorHandle, SceneGpuStore, VarLenHandle};
 use pulsar_scenedb::{ChangeCursor, ChangeRead, ComponentChange, Entity, World};
 
 use crate::components::{
-    MeshGeometryKey, SkeletalMeshComponent, StaticMeshComponent, StaticMeshDraw,
+    MeshGeometryKey, MeshSectionDraw, SkeletalMeshComponent, StaticMeshComponent, StaticMeshDraw,
 };
 use crate::canopy_scene::{CanopyTail, TailKey, BOX_INDICES, BOX_VERTICES, VOLUME_MASK};
 use crate::mesh_materials::MeshMaterials;
 use crate::ray_table::{runs, RayTable};
+use crate::shared_blas::{SharedBlases, SharedKey, SharedState};
 use crate::skin_cache::{SkinCache, SkinCacheFrame};
 
 /// Ancestors followed from a mesh's owner (as the transform hierarchy).
@@ -172,6 +176,17 @@ enum BlasKey {
         entity: u64,
         sections: Vec<(u32, u32, bool)>,
     },
+}
+
+impl BlasKey {
+    /// What this BLAS is to every scene of the device, when it depends on its geometry alone
+    /// (`crate::shared_blas`). A deforming or skinned one is its scene's own.
+    fn shared(&self) -> Option<SharedKey> {
+        match self {
+            Self::Mesh { geometry, sections } => Some((*geometry, sections.clone())),
+            Self::Skinned { .. } | Self::Deforming { .. } => None,
+        }
+    }
 }
 
 /// Where a BLAS's triangles are, for its build.
@@ -344,7 +359,10 @@ struct Stats {
 pub struct WorldRayScene {
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
+    /// The deforming, skinned and volume box BLASes: this scene's own.
     blas: BlasManager,
+    /// The static meshes' BLASes, shared with the device's other scenes.
+    shared: Arc<SharedBlases>,
     tlas: TlasManager,
     blases: HashMap<BlasKey, Blas>,
     build_queue: VecDeque<BlasKey>,
@@ -473,6 +491,7 @@ impl WorldRayScene {
         }
         Some(Self {
             blas: BlasManager::new(device.clone()),
+            shared: SharedBlases::of(&device),
             tlas,
             device,
             queue,
@@ -558,6 +577,7 @@ impl WorldRayScene {
         let store = mirror.store();
         // Compact the BLASes built in earlier frames (a few a frame).
         self.blas.maintain(&self.queue);
+        self.shared.lock().blas.maintain(&self.queue);
         // A new criterion re-tests every traced instance.
         if settings != self.settings {
             self.settings = settings;
@@ -656,9 +676,15 @@ impl WorldRayScene {
         }
         self.emitters_payload = self.emitters.upload(&self.device, &self.queue);
         profiling::profile_scope!("ray_scene: TLAS and report");
+        // Every shared BLAS it takes was built and submitted before this records.
+        let mut shared = self.shared.lock();
+        let blases = LayeredBlas {
+            own: &self.blas,
+            shared: &shared.blas,
+        };
         match self
             .tlas
-            .build_masked(encoder, &self.instances, &self.blas, &self.masks)
+            .build_masked(encoder, &self.instances, &blases, &self.masks)
         {
             Ok(()) => {
                 self.tlas_ok = true;
@@ -674,6 +700,8 @@ impl WorldRayScene {
                 }
             }
         }
+        shared.blas.report(stats);
+        drop(shared);
         self.blas.report(stats);
         self.tlas.report(stats);
         stats.add_named(
@@ -740,9 +768,28 @@ impl WorldRayScene {
             .traces(traced.center.distance(self.eye), traced.radius, slack)
     }
 
-    /// The BLAS manager's counters (builds, refits, compactions).
-    pub fn blas_counters(&self) -> helio_core::BlasCounters {
-        self.blas.counters()
+    /// The counters (builds, refits, compactions) of the BLASes this scene traces: its own and
+    /// the device's shared ones.
+    pub fn blas_counters(&self) -> BlasCounters {
+        let own = self.blas.counters();
+        let shared = self.shared.lock().blas.counters();
+        BlasCounters {
+            builds: own.builds + shared.builds,
+            refits: own.refits + shared.refits,
+            policy_rebuilds: own.policy_rebuilds + shared.policy_rebuilds,
+            compactions: own.compactions + shared.compactions,
+            scratch_bytes: own.scratch_bytes + shared.scratch_bytes,
+        }
+    }
+
+    /// The BLASes only this scene holds.
+    pub fn own_blas_memory(&self) -> BlasMemory {
+        self.blas.memory()
+    }
+
+    /// The static mesh BLASes of the device, shared by every scene on it.
+    pub fn shared_blas_memory(&self) -> BlasMemory {
+        self.shared.lock().blas.memory()
     }
 
     /// The TLAS manager's counters.
@@ -826,6 +873,9 @@ impl WorldRayScene {
         dirty: &mut HashSet<Entity>,
         moved: &mut HashSet<Entity>,
     ) {
+        // Traced skinned meshes written without a new mesh: their pose may
+        // have moved their bounds.
+        let mut posed = Vec::new();
         let complete = match self.cursors.as_mut() {
             None => false,
             Some(cursors) => {
@@ -841,9 +891,10 @@ impl WorldRayScene {
                     read(&mut cursors.mesh_materials),
                     read(&mut cursors.owners),
                 ];
-                // A skinned mesh's pose changes reach it through the skin
-                // cache; its journal still says when it was added, removed
-                // or re-pointed at another mesh (re-evaluated: cheap).
+                // A skinned mesh's vertices reach it through the skin cache;
+                // its journal says when it was added, removed or re-pointed
+                // at another mesh (re-evaluated: cheap) and when a pose may
+                // have moved its bounds.
                 let skeletal = read(&mut cursors.skeletal);
                 let materials = read(&mut cursors.materials);
                 // A space slot assigned or taken moves the meshes below
@@ -857,7 +908,7 @@ impl WorldRayScene {
                 if complete {
                     dirty.extend(own.into_iter().flatten());
                     for entity in skeletal {
-                        // A pose alone changes nothing here: only a new mesh
+                        // A pose alone changes only the bounds: a new mesh
                         // (or one not traced yet) re-evaluates.
                         let geometry = world
                             .get::<SkeletalMeshComponent>(entity)
@@ -871,6 +922,8 @@ impl WorldRayScene {
                         };
                         if geometry.is_none() || traced != geometry {
                             dirty.insert(entity);
+                        } else if let Some(mesh) = world.get::<SkeletalMeshComponent>(entity) {
+                            posed.push((entity, mesh.bounds_local));
                         }
                     }
                     for entity in placed.into_iter().flatten() {
@@ -897,6 +950,9 @@ impl WorldRayScene {
                 complete
             }
         };
+        for (entity, bounds_local) in posed {
+            self.rebound(entity, bounds_local);
+        }
         if !complete {
             // A first frame or a journal overflow: every mesh, from a scan.
             self.cursors = Some(Cursors::open(world));
@@ -1006,8 +1062,13 @@ impl WorldRayScene {
                         blas
                     }
                     std::collections::hash_map::Entry::Vacant(slot) => {
-                        let id = self.next_id;
-                        self.next_id += 1;
+                        let id = match traced.key.shared() {
+                            Some(key) => self.shared.acquire(&key),
+                            None => {
+                                self.next_id += 1;
+                                self.next_id - 1
+                            }
+                        };
                         // Skinned BLASes are built by the refit budget.
                         if !skinned {
                             self.build_queue.push_back(traced.key.clone());
@@ -1121,7 +1182,10 @@ impl WorldRayScene {
         if let Some(blas) = self.blases.get_mut(&traced.key) {
             blas.users -= 1;
             if blas.users == 0 {
-                self.blas.remove_blas(blas.id);
+                match traced.key.shared() {
+                    Some(key) => self.shared.lock().release(&key),
+                    None => self.blas.remove_blas(blas.id),
+                }
                 self.blases.remove(&traced.key);
             }
         }
@@ -1212,23 +1276,57 @@ impl WorldRayScene {
         Some(Entry { chain, state })
     }
 
-    /// Where `owner` places a mesh, if it draws: enabled, alive, visible.
+    /// Where `owner` places a mesh, if it draws: enabled, alive, shown.
     fn placed(world: &World, link: &ComponentOwner, owner: Entity) -> Result<DMat4, Skip> {
         if !link.is_enabled() || !world.is_alive(owner) {
             return Err(Skip::Disabled);
         }
-        if world
-            .get::<Visibility>(owner)
-            .is_some_and(|visibility| !visibility.visible)
-        {
+        if !pulsar_scene_model::shown::is_shown(world, owner) {
             return Err(Skip::Hidden);
         }
         pulsar_scene_model::hierarchy_transform::world_matrix_of(world, owner).ok_or(Skip::Disabled)
     }
 
+    /// The sections of a mesh of `index_count` indices a ray meets, each with
+    /// the material instance and surface of its own slot: all but the empty
+    /// ones and the blended ones ([`Skip::Glass`] when none is left).
+    fn traced_sections(
+        &mut self,
+        world: &World,
+        mirror: &GpuMirrorHandle,
+        entity: Entity,
+        sections: impl IntoIterator<Item = MeshSectionDraw>,
+        index_count: u32,
+    ) -> Result<Vec<(MeshSectionDraw, Entity, Surface)>, Skip> {
+        let Some(instances) = world.get::<MeshMaterials>(entity) else {
+            return Err(Skip::NoMaterials);
+        };
+        let mut traced = Vec::new();
+        for section in sections {
+            if section.index_count == 0
+                || section.first_index as u64 + section.index_count as u64 > index_count as u64
+            {
+                continue;
+            }
+            let material = *instances
+                .0
+                .get(section.material_slot as usize)
+                .ok_or(Skip::NoMaterials)?;
+            let surface = self
+                .surface(world, mirror, material)
+                .ok_or(Skip::NoMaterials)?;
+            if !surface.blended {
+                traced.push((section, material, surface));
+            }
+        }
+        if traced.is_empty() {
+            return Err(Skip::Glass);
+        }
+        Ok(traced)
+    }
+
     /// What the skinned mesh `entity` traces now: its traced sections, from
-    /// the skin cache (every section draws with the mesh's first material,
-    /// as its draw rows do).
+    /// the skin cache.
     #[allow(clippy::too_many_arguments)]
     fn trace_skinned(
         &mut self,
@@ -1254,46 +1352,27 @@ impl WorldRayScene {
         let Some(skin) = skins.instance(entity) else {
             return Err(Skip::Unmirrored);
         };
-        let Some(instances) = world.get::<MeshMaterials>(entity) else {
-            return Err(Skip::NoMaterials);
-        };
-        let material = *instances.0.first().ok_or(Skip::NoMaterials)?;
-        let surface = self
-            .surface(world, mirror, material)
-            .ok_or(Skip::NoMaterials)?;
-        if surface.blended {
-            return Err(Skip::Glass);
-        }
-        let sections: Vec<_> = mesh
-            .mesh_sections
-            .iter()
-            .filter(|s| {
-                s.index_count > 0
-                    && u64::from(s.first_index) + u64::from(s.index_count)
-                        <= u64::from(indices.count)
-            })
-            .collect();
-        if sections.is_empty() {
-            return Err(Skip::Unloaded);
-        }
-        let opaque = surface.flags & RAY_INSTANCE_MASKED == 0 && surface.sheet.is_none();
+        let sections = self.traced_sections(
+            world,
+            mirror,
+            entity,
+            mesh.mesh_sections.iter().map(Into::into),
+            indices.count,
+        )?;
         let (center, radius) = world_sphere(world_matrix, mesh.bounds_local);
         Ok(Traced {
             key: BlasKey::Skinned {
                 entity: entity_bits(entity),
                 geometry: mesh.geometry_key.0,
-                sections: sections
-                    .iter()
-                    .map(|s| (s.first_index, s.index_count, opaque))
-                    .collect(),
+                sections: segments_of(&sections),
             },
             rows: sections
                 .iter()
-                .map(|s| RayInstance {
+                .map(|(s, material, surface)| RayInstance {
                     first_index: indices.offset + s.first_index,
                     base_vertex: skin.mesh_vertex,
                     flags: RAY_INSTANCE_SKINNED | surface.flags,
-                    material: row_of(material),
+                    material: row_of(*material),
                     transmission: surface.sheet.unwrap_or([0.0; 3]),
                     instance: 0,
                     skinned_vertex: skin.cache_vertex,
@@ -1302,7 +1381,7 @@ impl WorldRayScene {
                     _pad: 0,
                 })
                 .collect(),
-            materials: vec![material; sections.len()],
+            materials: sections.iter().map(|(_, material, _)| *material).collect(),
             world: world_matrix,
             movable: true,
             space: 0,
@@ -1312,7 +1391,10 @@ impl WorldRayScene {
                 Source::Skinned {
                     first_index: indices.offset,
                 },
-                sections.iter().map(|s| u64::from(s.index_count / 3)).sum(),
+                sections
+                    .iter()
+                    .map(|(s, _, _)| u64::from(s.index_count / 3))
+                    .sum(),
             ),
             center,
             radius,
@@ -1355,31 +1437,13 @@ impl WorldRayScene {
         {
             return Err(Skip::Unmirrored);
         }
-        let Some(instances) = world.get::<MeshMaterials>(entity) else {
-            return Err(Skip::NoMaterials);
-        };
-        // The traced sections: each with its material instance and surface.
-        let mut sections = Vec::new();
-        for section in StaticMeshDraw::of(mesh).sections {
-            if section.index_count == 0
-                || section.first_index as u64 + section.index_count as u64 > indices.count as u64
-            {
-                continue;
-            }
-            let material = *instances
-                .0
-                .get(section.material_slot as usize)
-                .ok_or(Skip::NoMaterials)?;
-            let surface = self
-                .surface(world, mirror, material)
-                .ok_or(Skip::NoMaterials)?;
-            if !surface.blended {
-                sections.push((section, material, surface));
-            }
-        }
-        if sections.is_empty() {
-            return Err(Skip::Glass);
-        }
+        let sections = self.traced_sections(
+            world,
+            mirror,
+            entity,
+            StaticMeshDraw::of(mesh).sections,
+            indices.count,
+        )?;
         let row =
             |first_index, base_vertex, flags, material: Entity, surface: &Surface| RayInstance {
                 first_index,
@@ -1394,16 +1458,7 @@ impl WorldRayScene {
                 _pad: 0,
             };
         let movable = movability.can_move();
-        let traced_sections = sections
-            .iter()
-            .map(|(s, _, surface)| {
-                (
-                    s.first_index,
-                    s.index_count,
-                    surface.flags & RAY_INSTANCE_MASKED == 0 && surface.sheet.is_none(),
-                )
-            })
-            .collect();
+        let traced_sections = segments_of(&sections);
         // A deforming mesh: its own BLAS, and its geometry's content hashes
         // (positions, topology), taken when it changes, decide whether it is
         // refit or rebuilt, as the standalone projection does. A rigid mesh
@@ -1481,6 +1536,20 @@ impl WorldRayScene {
         })
     }
 
+    /// The traced mesh `entity`'s mesh-space bounds are now `bounds_local`:
+    /// move its bounding sphere and re-test its culling.
+    fn rebound(&mut self, entity: Entity, bounds_local: [f32; 4]) {
+        let Some(Ok(traced)) = self.entries.get_mut(&entity).map(|e| &mut e.state) else {
+            return;
+        };
+        if traced.bounds_local == bounds_local {
+            return;
+        }
+        traced.bounds_local = bounds_local;
+        (traced.center, traced.radius) = world_sphere(traced.world, bounds_local);
+        self.cull(entity);
+    }
+
     /// Re-place the traced mesh `entity` after a transform change above it.
     fn place(&mut self, world: &World, entity: Entity) {
         let Some(Entry {
@@ -1516,6 +1585,9 @@ impl WorldRayScene {
         let index_pool = store.resolve_buffer_handle(helio_mesh_api::MESH_INDICES.key());
         let mut budget = self.settings.build_triangles;
         let mut built_any = false;
+        // Held until the static builds are submitted, so no scene sees one before.
+        let shared_blases = Arc::clone(&self.shared);
+        let mut shared = shared_blases.lock();
         while let Some(key) = self.build_queue.front() {
             let Some(blas) = self.blases.get(key) else {
                 self.build_queue.pop_front();
@@ -1525,7 +1597,23 @@ impl WorldRayScene {
                 self.build_queue.pop_front();
                 continue;
             }
-            if built_any && blas.triangles > budget {
+            let due = blas.triangles;
+            // A static mesh another scene has built (or could not) costs this one nothing.
+            let done = key.shared().and_then(|shared_key| {
+                match shared.ledger.state(&shared_key) {
+                    Some(SharedState::Built) => Some(BlasState::Built),
+                    Some(SharedState::Failed) => Some(BlasState::Failed),
+                    Some(SharedState::Pending) | None => None,
+                }
+            });
+            if let Some(state) = done {
+                if let Some(blas) = self.blases.get_mut(key) {
+                    blas.state = state;
+                }
+                self.build_queue.pop_front();
+                continue;
+            }
+            if built_any && due > budget {
                 break;
             }
             let key = self.build_queue.pop_front().expect("front");
@@ -1568,9 +1656,25 @@ impl WorldRayScene {
                                     opaque,
                                 })
                                 .collect();
-                        self.blas
-                            .build(blas.id, encoder, segments, movability)
-                            .map_err(|e| e.to_string())
+                        match key.shared() {
+                            // The shared builds' encoder, submitted below, before any
+                            // TLAS can take it.
+                            Some(shared_key) => shared.record(
+                                &shared_key,
+                                &self.device,
+                                |manager, id, encoder| {
+                                    manager
+                                        .build(id, encoder, segments, movability)
+                                        .map(drop)
+                                        .map_err(|e| e.to_string())
+                                },
+                            ),
+                            None => self
+                                .blas
+                                .build(blas.id, encoder, segments, movability)
+                                .map(drop)
+                                .map_err(|e| e.to_string()),
+                        }
                     }
                     _ => Err("the mesh pools are not registered".into()),
                 },
@@ -1617,6 +1721,7 @@ impl WorldRayScene {
             budget = budget.saturating_sub(triangles);
             built_any = true;
         }
+        shared.submit(&self.queue);
     }
 
     /// Build or refit the skinned instances' BLASes whose pose the skin cache
@@ -2302,6 +2407,17 @@ impl WorldRayScene {
     }
 }
 
+/// A scene going (its view closed, its renderer replaced, its device lost) releases what it
+/// held of the device's shared BLASes.
+impl Drop for WorldRayScene {
+    fn drop(&mut self) {
+        let mut shared = self.shared.lock();
+        for key in self.blases.keys().filter_map(BlasKey::shared) {
+            shared.release(&key);
+        }
+    }
+}
+
 /// `owner` and its ancestors.
 fn chain_of(world: &World, owner: Entity) -> Vec<Entity> {
     let mut chain = vec![owner];
@@ -2328,6 +2444,21 @@ fn world_sphere(matrix: DMat4, local: [f32; 4]) -> (DVec3, f64) {
         .max(matrix.y_axis.truncate().length())
         .max(matrix.z_axis.truncate().length());
     (center, r.max(0.0) * scale)
+}
+
+/// The BLAS segments of traced `sections` ([`BlasKey`]): first index
+/// (mesh-relative), index count and opacity each.
+fn segments_of(sections: &[(MeshSectionDraw, Entity, Surface)]) -> Vec<(u32, u32, bool)> {
+    sections
+        .iter()
+        .map(|(s, _, surface)| {
+            (
+                s.first_index,
+                s.index_count,
+                surface.flags & RAY_INSTANCE_MASKED == 0 && surface.sheet.is_none(),
+            )
+        })
+        .collect()
 }
 
 /// An entity as a key's bits (index and generation).

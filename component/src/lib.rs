@@ -32,12 +32,16 @@ mod impostor_materials;
 pub mod impostor_mean_reduce;
 mod impostor_blocks;
 mod impostor_owned;
+mod impostor_residency;
 pub mod owned_composed_host;
 pub mod owned_geometry_host;
 #[cfg(feature = "prepare")]
 pub mod impostor_prepare;
 #[cfg(feature = "prepare")]
 mod impostor_progress;
+/// The bake state of a mesh's impostor, for the details panel.
+#[cfg(feature = "prepare")]
+pub mod impostor_status;
 pub mod impostor_store;
 #[cfg(feature = "prepare")]
 pub mod clade_job;
@@ -52,6 +56,7 @@ pub mod clade_view;
 #[cfg(feature = "prepare")]
 pub mod clade_vg_cook;
 pub mod import;
+mod lod_findings;
 pub mod mesh_cache;
 pub mod mesh_files;
 pub mod mesh_materials;
@@ -61,6 +66,7 @@ pub mod ray_scene;
 mod canopy_cover;
 mod canopy_scene;
 mod ray_table;
+mod shared_blas;
 pub mod records;
 mod settings_findings;
 pub mod skin_cache;
@@ -192,14 +198,21 @@ pub fn scene_join(
 
 // ── Picking ─────────────────────────────────────────────────────────────────
 
-/// The box around `object`'s enabled meshes' local bounding spheres.
+/// The box around `object`'s enabled meshes' local bounding spheres; a
+/// skinned mesh's is where its pose has it.
 pub fn mesh_local_bounds(world: &World, object: Entity) -> Option<(glam::Vec3, glam::Vec3)> {
-    let meshes = pulsar_scene_model::attachments::enabled_components_of::<StaticMeshComponent>(
-        world, object,
-    );
+    use pulsar_scene_model::attachments::enabled_components_of;
+    let spheres = enabled_components_of::<StaticMeshComponent>(world, object)
+        .into_iter()
+        .map(|(_, mesh)| mesh.bounds_local)
+        .chain(
+            enabled_components_of::<SkeletalMeshComponent>(world, object)
+                .into_iter()
+                .filter(|(_, mesh)| mesh.loaded_mesh.is_some())
+                .map(|(_, mesh)| mesh.bounds_local),
+        );
     let mut local: Option<(glam::Vec3, glam::Vec3)> = None;
-    for (_, mesh) in meshes {
-        let [x, y, z, radius] = mesh.bounds_local;
+    for [x, y, z, radius] in spheres {
         // No geometry loaded yet: nothing to frame.
         if !(radius > 0.0) {
             continue;
@@ -236,6 +249,11 @@ pub fn mesh_hit(
         let (vertices, indices) = (mesh.source_vertices(), mesh.source_indices());
         vertices.len() >= 3 && (indices.is_empty() || indices.len() >= 3)
     });
+    // Skinned meshes are hit as posed now.
+    let skinned = pulsar_scene_model::attachments::enabled_components_of::<SkeletalMeshComponent>(
+        world, object,
+    );
+    let has_geometry = has_geometry || skinned.iter().any(|(_, mesh)| mesh.loaded_mesh.is_some());
     if !has_geometry {
         return None;
     }
@@ -255,6 +273,11 @@ pub fn mesh_hit(
                 )
             })
             .filter(|t| *t >= 0.0 && t.is_finite())
+            .chain(
+                skinned
+                    .into_iter()
+                    .filter_map(|(_, mesh)| mesh.raycast_posed(origin, direction)),
+            )
             .min_by(f32::total_cmp),
     )
 }
@@ -306,6 +329,17 @@ pub fn content_report(world: &World) -> serde_json::Value {
 }
 
 pub fn meshes_read_time(world: &World) -> bool {
+    // The host asks again whenever a component it watches changes, which a
+    // level load does every frame. Instances are shared, so look at the
+    // materials first: with none that reads the clock no mesh can, and the
+    // meshes are not walked.
+    profiling::profile_scope!("meshes: animated check");
+    let timed = world
+        .query::<&helio_mats::instance::MaterialInstanceComponent>()
+        .any(|(_, instance)| instance.reads_time());
+    if !timed {
+        return false;
+    }
     world
         .query::<&StaticMeshComponent>()
         .filter(|(instance, _)| pulsar_scene_model::attachments::is_enabled(world, *instance))

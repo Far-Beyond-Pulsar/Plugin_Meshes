@@ -34,12 +34,12 @@ fn fs_resolve(@builtin(position) position: vec4<f32>) -> GBufferDepthOutput {
     let item = items[index];
     let inst = instances[index];
     impostor_bind(atlas_table[item.slot].x);
-    let ray = impostor_ray(inst, impostor_pixel_through(inst, pixel), pixel, item.key);
+    let ray = impostor_ray(inst, pixel, item.key);
     // The view the march met it in, and its surface where it found it.
     let cell = impostor_view_blend(impostor.mapping, impostor.grid, -ray.direction).cells[held.x >> 30u];
     let frame = impostor_frame(ray.level, cell, ray.origin, ray.direction);
     var hit: ImpostorHit;
     impostor_read_hit(frame, bitcast<f32>(held.y), ray.lod, ray.xi, &hit);
-    let base = VertexOutput(vec4<f32>(position.xy, 0.0, 1.0), vec3<f32>(0.0), index);
+    let base = VertexOutput(vec4<f32>(position.xy, 0.0, 1.0), index);
     return impostor_shade(base, ImpostorPixel(ray.origin, ray.direction, ray.level, hit));
 }

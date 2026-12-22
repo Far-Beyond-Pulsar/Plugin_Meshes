@@ -206,6 +206,11 @@ fn the_object_row_matches_the_rust() {
         constant(&m, "SEGMENT_RASTER_REVERSED_WINDING"),
         RASTER_FLAG_REVERSED_WINDING << 16
     );
+    assert_eq!(
+        constant(&m, "SEGMENT_RASTER_CUT_AWAY"),
+        RASTER_FLAG_CUT_AWAY << 16
+    );
+    assert_eq!(constant(&m, "OBJECT_ROW_CUT_AWAY"), INSTANCE_FLAG_CUT_AWAY);
 }
 
 #[test]
@@ -227,6 +232,10 @@ fn the_draw_rows_match_the_rust() {
     assert_eq!(
         struct_size(&m, "GpuInstanceData"),
         std::mem::size_of::<GpuInstanceData>()
+    );
+    assert_eq!(
+        struct_size(&m, "MeshCutAway"),
+        std::mem::size_of::<MeshCutAway>()
     );
     assert_eq!(
         struct_size(&m, "GpuDrawCall"),
@@ -254,6 +263,7 @@ fn the_draw_rows_match_the_rust() {
         ("INSTANCE_FLAG_TINT_SEED", INSTANCE_FLAG_TINT_SEED),
         ("INSTANCE_FLAG_GROUND_CONFORM", INSTANCE_FLAG_GROUND_CONFORM),
         ("INSTANCE_FLAG_IMPOSTOR_ALONE", INSTANCE_FLAG_IMPOSTOR_ALONE),
+        ("INSTANCE_FLAG_CUT_AWAY", INSTANCE_FLAG_CUT_AWAY),
         (
             "INSTANCE_FLAG_CLASSIC_SUPPRESSED",
             INSTANCE_FLAG_CLASSIC_SUPPRESSED,

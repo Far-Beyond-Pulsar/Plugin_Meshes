@@ -753,3 +753,46 @@ fn a_reused_entity_index_does_not_inherit_a_stale_parent() {
     assert_eq!(space, 0, "and not in the old parent's frame");
     assert_eq!(position_of(&join, &out, keeper), [7.0, 0.0, 0.0]);
 }
+
+/// A cut-away mesh's rows carry the flag the drawers cut by, and its box is
+/// published by the instance's row (Pulsar-Native#2464); clearing the box
+/// keeps the flag, and removing the mesh zeroes the box.
+#[test]
+fn a_cut_away_mesh_publishes_its_flag_and_box() {
+    let Some((device, queue)) = device() else {
+        eprintln!("skipping: no GPU adapter available");
+        return;
+    };
+    let mut scene = SceneDb::new();
+    let (_, plain) = mesh_on(&mut scene, None, at_x(0.0));
+    let (_, cut) = mesh_on(&mut scene, None, at_x(5.0));
+    engine_backend::scene::ensure_gpu_mirror(&mut scene, Arc::clone(&device), Arc::clone(&queue));
+    let mut join = join_for(&device, &queue);
+    {
+        let mut mesh = scene.world.get_mut::<StaticMeshComponent>(cut).unwrap();
+        mesh.cut_away = true;
+        mesh.cut_away_center = [1.0, 0.0, 0.0];
+        mesh.cut_away_size = [2.0, 4.0, 6.0];
+    }
+    let flag = helio_mesh_api::INSTANCE_FLAG_CUT_AWAY;
+    let out = join.run(&mut scene);
+    assert!(join
+        .mesh_rows(&out, cut)
+        .iter()
+        .all(|row| row.flags & flag != 0));
+    assert!(join
+        .mesh_rows(&out, plain)
+        .iter()
+        .all(|row| row.flags & flag == 0));
+    let boxes = join.read::<[f32; 8]>(&out, helio_mesh_api::MESH_CUT_AWAY.name());
+    assert_eq!(
+        boxes[cut.index() as usize],
+        [1.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 0.0]
+    );
+    assert_eq!(boxes[plain.index() as usize], [0.0; 8]);
+
+    scene.world.remove::<StaticMeshComponent>(cut);
+    let out = join.run(&mut scene);
+    let boxes = join.read::<[f32; 8]>(&out, helio_mesh_api::MESH_CUT_AWAY.name());
+    assert_eq!(boxes[cut.index() as usize], [0.0; 8]);
+}

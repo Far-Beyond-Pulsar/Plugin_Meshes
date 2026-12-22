@@ -54,7 +54,9 @@ pub struct MeshSectionDraw {
     /// The mesh's material slot (an index of its
     /// [`crate::mesh_materials::MeshMaterialRows`]).
     pub material_slot: u32,
-    pub _pad: u32,
+    /// The slot's [`material_key`]: what an authored LOD level's sections are
+    /// matched to the mesh's by; 0 for none.
+    pub material_key: u32,
     /// The section's own local bounding sphere (a tile, [`crate::mesh_tiling`]);
     /// a zero radius means the instance's.
     pub bounds: [f32; 4],
@@ -62,6 +64,31 @@ pub struct MeshSectionDraw {
 
 // SAFETY: `#[repr(C)]`, four `u32`s and four `f32`s, no padding.
 unsafe impl pulsar_scenedb::page::Pod for MeshSectionDraw {}
+
+impl From<&MeshSection> for MeshSectionDraw {
+    /// The section with its own material slot, bounded by its instance.
+    fn from(section: &MeshSection) -> Self {
+        Self {
+            first_index: section.first_index,
+            index_count: section.index_count,
+            material_slot: section.material_slot,
+            material_key: 0,
+            bounds: [0.0; 4],
+        }
+    }
+}
+
+/// A material slot's identity across the files of one mesh (its authored LOD
+/// levels): a hash of the slot's name, the source material's. 0 for none.
+pub fn material_key(name: &str) -> u32 {
+    if name.is_empty() {
+        return 0;
+    }
+    let hash = name.bytes().fold(0x811c_9dc5_u32, |hash, byte| {
+        (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+    });
+    hash.max(1)
+}
 
 /// The derived per-instance draw data; see the module doc.
 #[derive(SceneStore, Clone, Debug)]
@@ -78,6 +105,33 @@ pub struct StaticMeshDraw {
     pub impostor: [u32; 4],
     #[gpu(buffer = "static_mesh_draw_sections")]
     pub sections: Vec<MeshSectionDraw>,
+}
+
+/// An instance's cut-away box, a derived row of its own (a skinned mesh, which
+/// writes [`StaticMeshDraw`] too, has none).
+#[derive(SceneStore, Clone, Copy, Debug)]
+pub struct StaticMeshCut {
+    /// `helio_mesh_api::MeshCutAway`'s words.
+    #[gpu(buffer = "static_mesh_draw_cut_away")]
+    pub cut_away: [u32; 8],
+}
+
+impl StaticMeshCut {
+    /// The box `mesh` cuts away; zero (nothing) while it is not cut away.
+    pub fn of(mesh: &StaticMeshComponent) -> Self {
+        let cut = if mesh.cut_away {
+            helio_mesh_api::MeshCutAway {
+                center: mesh.cut_away_center,
+                half_extent: mesh.cut_away_size.map(|size| size * 0.5),
+                ..Default::default()
+            }
+        } else {
+            helio_mesh_api::MeshCutAway::default()
+        };
+        Self {
+            cut_away: bytemuck::cast(cut),
+        }
+    }
 }
 
 /// A 128-bit identity as a GPU row holds it: four words, low first.
@@ -106,11 +160,15 @@ impl StaticMeshDraw {
             .iter()
             .enumerate()
             .map(|(index, section)| MeshSectionDraw {
-                first_index: section.first_index,
-                index_count: section.index_count,
-                material_slot: section.material_slot,
-                _pad: 0,
-                bounds: tiles.as_ref().map_or([0.0; 4], |tiles| tiles.spheres[index]),
+                material_key: mesh
+                    .material_slots
+                    .slots
+                    .get(section.material_slot as usize)
+                    .map_or(0, |slot| material_key(&slot.name)),
+                bounds: tiles
+                    .as_ref()
+                    .map_or([0.0; 4], |tiles| tiles.spheres[index]),
+                ..section.into()
             })
             .collect();
         let mut flags = 0;
@@ -126,6 +184,13 @@ impl StaticMeshDraw {
         }
         if tiles.is_some_and(|tiles| !tiles.occlusion_test) {
             flags |= helio_mesh_api::INSTANCE_FLAG_NO_OCCLUSION;
+        }
+        if mesh.cut_away {
+            flags |= helio_mesh_api::INSTANCE_FLAG_CUT_AWAY;
+            // The drawers that cut test no virtual geometry cluster or
+            // impostor ray against the box: the instance draws classically.
+            flags &= !(helio_mesh_api::INSTANCE_FLAG_VIRTUAL_GEOMETRY
+                | helio_mesh_api::INSTANCE_FLAG_IMPOSTOR);
         }
         let key = mesh.source_key().0;
         Self {
@@ -149,6 +214,36 @@ fn static_mesh_draw_dispatch(
     let mesh = unsafe { &*(data as *const StaticMeshComponent) };
     let draw = StaticMeshDraw::of(mesh);
     pulsar_scenedb::gpu::write_derived_row(mirror, row, &draw, is_new_insert);
+}
+
+fn static_mesh_cut_dispatch(
+    mirror: &GpuMirrorHandle,
+    row: u32,
+    data: *const (),
+    is_new_insert: bool,
+) {
+    // SAFETY: as `static_mesh_draw_dispatch`.
+    let mesh = unsafe { &*(data as *const StaticMeshComponent) };
+    let cut = StaticMeshCut::of(mesh);
+    pulsar_scenedb::gpu::write_derived_row(mirror, row, &cut, is_new_insert);
+}
+
+fn static_mesh_cut_clear(mirror: &GpuMirrorHandle, row: u32) {
+    pulsar_scenedb::gpu::clear_derived_row::<StaticMeshCut>(mirror, row);
+}
+
+pulsar_scenedb::pulsar_reflection::inventory::submit! {
+    pulsar_scenedb::gpu::GpuMirrorRegistration {
+        component_id: pulsar_scenedb::component_id::<StaticMeshComponent>,
+        dispatch: static_mesh_cut_dispatch,
+    }
+}
+
+pulsar_scenedb::pulsar_reflection::inventory::submit! {
+    pulsar_scenedb::gpu::GpuClearRegistration {
+        component_id: pulsar_scenedb::component_id::<StaticMeshComponent>,
+        clear: static_mesh_cut_clear,
+    }
 }
 
 fn static_mesh_draw_clear(mirror: &GpuMirrorHandle, row: u32) {
@@ -183,5 +278,61 @@ mod tests {
         assert_eq!(slot.effective_material_asset(), "materials/Mine.mat");
         slot.material_asset = "  ".into();
         assert_eq!(slot.effective_material_asset(), "materials/Default.mat");
+    }
+
+    /// A cut-away mesh (Pulsar-Native#2464) draws classically with the flag the
+    /// drawers cut by, its box in the mesh's own space; the script methods move
+    /// and clear the box without leaving the cut batch.
+    #[test]
+    fn a_cut_away_mesh_draws_classically_with_its_box() {
+        use super::{StaticMeshCut, StaticMeshDraw};
+        use crate::components::{MeshGeometryKey, StaticMeshComponent};
+
+        let cut_flag = helio_mesh_api::INSTANCE_FLAG_CUT_AWAY;
+        let cut_box = |mesh: &StaticMeshComponent| -> helio_mesh_api::MeshCutAway {
+            bytemuck::cast(StaticMeshCut::of(mesh).cut_away)
+        };
+        let far =
+            helio_mesh_api::INSTANCE_FLAG_VIRTUAL_GEOMETRY | helio_mesh_api::INSTANCE_FLAG_IMPOSTOR;
+        let mut mesh = StaticMeshComponent {
+            virtual_geometry: true,
+            impostor: true,
+            geometry_key: MeshGeometryKey(7),
+            vertices: vec![helio_mesh_api::PackedVertex::default(); 3].into(),
+            indices: vec![0, 1, 2].into(),
+            cut_away_center: [1.0, 2.0, 3.0],
+            cut_away_size: [4.0, 6.0, 8.0],
+            ..Default::default()
+        };
+        // Off (the default): a box alone changes nothing.
+        assert_eq!(StaticMeshDraw::of(&mesh).flags & (cut_flag | far), far);
+        assert_eq!(cut_box(&mesh), Default::default());
+        assert_eq!(crate::virtual_geometry_host::wanted_content(&mesh), Some(7));
+        assert!(crate::impostor_host::impostor_key(&mesh).is_some());
+
+        mesh.cut_away = true;
+        assert_eq!(StaticMeshDraw::of(&mesh).flags & (cut_flag | far), cut_flag);
+        assert_eq!(
+            cut_box(&mesh),
+            helio_mesh_api::MeshCutAway {
+                center: [1.0, 2.0, 3.0],
+                half_extent: [2.0, 3.0, 4.0],
+                ..Default::default()
+            }
+        );
+        assert_eq!(crate::virtual_geometry_host::wanted_content(&mesh), None);
+        assert!(crate::impostor_host::impostor_key(&mesh).is_none());
+
+        let mut world = pulsar_scenedb::World::new();
+        let entity = world.spawn();
+        world.insert(entity, StaticMeshComponent::default());
+        StaticMeshComponent::set_cut_away(&mut world, entity, [0.0, 1.0, 0.0], [2.0; 3]).unwrap();
+        let set = world.get::<StaticMeshComponent>(entity).unwrap();
+        assert!(set.cut_away);
+        assert_eq!(cut_box(set).half_extent, [1.0; 3]);
+        StaticMeshComponent::clear_cut_away(&mut world, entity).unwrap();
+        let cleared = world.get::<StaticMeshComponent>(entity).unwrap();
+        assert!(cleared.cut_away, "it stays in the cut batch");
+        assert_eq!(cut_box(cleared).half_extent, [0.0; 3]);
     }
 }

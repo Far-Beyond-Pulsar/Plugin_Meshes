@@ -122,7 +122,7 @@ pub fn span_density(kind: &PieceKind, px_per_unit: f32, t: &Tuning) -> f32 {
     // Every piece is at most this long on screen, so where this holds the rule thins every one.
     if t.min_twig_px > 0.0 && kind.tube_radius > 0.0 && diameter_px <= t.max_twig_len_px {
         let width_px = 2.0 * kind.tube_radius * ppu;
-        density = density.min((width_px / t.min_twig_px).clamp(1.0 / kind.plant.twig_cap(t).max(1.0), 1.0));
+        density = density.min((width_px / kind.plant.twig_px(t)).clamp(1.0 / kind.plant.twig_cap(t).max(1.0), 1.0));
     }
     density * SPAN_SLACK
 }
@@ -168,6 +168,9 @@ pub const TWIG_CAPS: [f32; 3] = [4.0, 8.0, 16.0];
 /// The foliage thinning sizes a cook may choose, in pixels at the default `min_part_px` of 2: code
 /// `c` (1..=4) is `2.25 - 0.25 c`.
 pub const PART_PX: [f32; 4] = [2.0, 1.75, 1.5, 1.25];
+/// The twig thinning widths a plant may choose, in pixels at the default `min_twig_px` of 1: code
+/// `c` (1..=3) is `1.25 - 0.25 c`.
+pub const TWIG_PX: [f32; 3] = [1.0, 0.75, 0.5];
 
 /// What the cook chose for one plant (`.agents/CLADE_PLAN.md`, "As built", M8), as the decision reads
 /// it. [`PlantTuning::NONE`] decides bit for bit as before per-plant values existed.
@@ -184,6 +187,10 @@ pub struct PlantTuning {
     /// global override: at its default of 2 this is the plant's choice); one of [`PART_PX`], or 0
     /// for the setting alone.
     pub part_px: f32,
+    /// Twigs are thinned under `Tuning::min_twig_px x twig_px` pixels of width (the setting stays a
+    /// global override: at its default of 1 this is the plant's choice); one of [`TWIG_PX`], or 0
+    /// for the setting alone.
+    pub twig_px: f32,
 }
 
 impl Default for PlantTuning {
@@ -201,28 +208,31 @@ fn code_exponent(c: u32) -> f32 {
 }
 
 impl PlantTuning {
-    pub const NONE: Self = Self { exponents: [1.0; 2], twig_cap: 0.0, part_px: 0.0 };
+    pub const NONE: Self = Self { exponents: [1.0; 2], twig_cap: 0.0, part_px: 0.0, twig_px: 0.0 };
 
     /// The word the GPU reads (`MpPieceKind.plant`, decoded by `mp_exponents`, `mp_twig_cap`,
-    /// `mp_part_px`): leaf exponent code in bits 0-8, twig in 9-17 (each its grid index XOR 128, so
-    /// 1 codes as 0), twig cap code in 18-19, thinning size code in 20-22. [`Self::NONE`] is 0.
+    /// `mp_part_px`, `mp_twig_px`): leaf exponent code in bits 0-8, twig in 9-17 (each its grid index XOR 128, so
+    /// 1 codes as 0), twig cap code in 18-19, thinning size code in 20-22, twig width code in 23-24. [`Self::NONE`]
+    /// is 0.
     /// Integers only: no device needs a float16 capability to read it.
     pub fn word(&self) -> u32 {
         let cap = TWIG_CAPS.iter().position(|&c| c == self.twig_cap).map_or(0, |i| i as u32 + 1);
         let part = PART_PX.iter().position(|&p| p == self.part_px).map_or(0, |i| i as u32 + 1);
-        exponent_code(self.exponents[0]) | exponent_code(self.exponents[1]) << 9 | cap << 18 | part << 20
+        let twig = TWIG_PX.iter().position(|&p| p == self.twig_px).map_or(0, |i| i as u32 + 1);
+        exponent_code(self.exponents[0]) | exponent_code(self.exponents[1]) << 9 | cap << 18 | part << 20 | twig << 23
     }
 
     /// [`Self::word`] read back. `None` for a word no cook writes (a code out of range).
     pub fn from_word(w: u32) -> Option<Self> {
-        let (cap, part) = ((w >> 18) & 3, (w >> 20) & 7);
-        if w >> 23 != 0 || part > PART_PX.len() as u32 || ((w & 0x1ff) ^ 128) > 256 || (((w >> 9) & 0x1ff) ^ 128) > 256 {
+        let (cap, part, twig) = ((w >> 18) & 3, (w >> 20) & 7, (w >> 23) & 3);
+        if w >> 25 != 0 || part > PART_PX.len() as u32 || ((w & 0x1ff) ^ 128) > 256 || (((w >> 9) & 0x1ff) ^ 128) > 256 {
             return None;
         }
         Some(Self {
             exponents: [code_exponent(w), code_exponent(w >> 9)],
             twig_cap: if cap == 0 { 0.0 } else { (2u32 << cap) as f32 },
             part_px: if part == 0 { 0.0 } else { 2.25 - 0.25 * part as f32 },
+            twig_px: if twig == 0 { 0.0 } else { 1.25 - 0.25 * twig as f32 },
         })
     }
 
@@ -237,6 +247,15 @@ impl PlantTuning {
             t.min_part_px * self.part_px / 2.0
         } else {
             t.min_part_px
+        }
+    }
+
+    /// The twig thinning width under `t` (`mp_twig_px`).
+    pub fn twig_px(&self, t: &Tuning) -> f32 {
+        if self.twig_px > 0.0 {
+            t.min_twig_px * self.twig_px
+        } else {
+            t.min_twig_px
         }
     }
 
@@ -340,7 +359,7 @@ pub fn thin(kind: &PieceKind, level_widen: f32, px_per_unit: f32, rank: u32, fra
     if t.min_twig_px > 0.0 && kind.tube_radius > 0.0 && diameter_px <= t.max_twig_len_px {
         // Widened by the level's own factor first: that is the width the tube is drawn at.
         let width_px = 2.0 * kind.tube_radius * widen * px_per_unit;
-        let density = (width_px / t.min_twig_px).clamp(1.0 / kind.plant.twig_cap(t).max(1.0), 1.0);
+        let density = (width_px / kind.plant.twig_px(t)).clamp(1.0 / kind.plant.twig_cap(t).max(1.0), 1.0);
         if survives_at(rank, density, frame) {
             widen = if kind.plant.exponents[1] != 1.0 { widen * (1.0 / density).powf(kind.plant.exponents[1]) } else { widen / density };
         } else {
@@ -348,6 +367,24 @@ pub fn thin(kind: &PieceKind, level_widen: f32, px_per_unit: f32, rank: u32, fra
         }
     }
     (scale, widen, across)
+}
+
+/// The density [`thin`] draws a piece at: the lower of its foliage and tube densities, 1 where
+/// neither rule thins it. A piece of rank `r` is drawn exactly when
+/// `survives_at(r, thin_density(..), frame)`, so a drawer that wants more pieces at a lower
+/// coverage (the composed instances' per-pixel dither) scales this one number. The GPU twin is
+/// `mp_thin_density`.
+pub fn thin_density(kind: &PieceKind, level_widen: f32, px_per_unit: f32, t: &Tuning) -> f32 {
+    let diameter_px = 2.0 * kind.radius * px_per_unit;
+    let mut density = 1.0f32;
+    if t.min_part_px > 0.0 && kind.foliage {
+        density = density_for(diameter_px, kind.plant.part_px(t), t.max_boost);
+    }
+    if t.min_twig_px > 0.0 && kind.tube_radius > 0.0 && diameter_px <= t.max_twig_len_px {
+        let width_px = 2.0 * kind.tube_radius * level_widen * px_per_unit;
+        density = density.min((width_px / kind.plant.twig_px(t)).clamp(1.0 / kind.plant.twig_cap(t).max(1.0), 1.0));
+    }
+    density
 }
 
 #[cfg(test)]
@@ -409,7 +446,7 @@ mod tests {
         for i in 0..60_000u32 {
             let foliage = i % 3 != 0;
             let tubes = i % 3 != 1;
-            let plant = PlantTuning { exponents: [1.0; 2], twig_cap: [0.0, 4.0, 8.0][i as usize % 3], part_px: [0.0, 1.5][i as usize % 2] };
+            let plant = PlantTuning { exponents: [1.0; 2], twig_cap: [0.0, 4.0, 8.0][i as usize % 3], part_px: [0.0, 1.5][i as usize % 2], twig_px: [0.0, 0.75, 0.5][i as usize / 2 % 3] };
             let ppu = 1.0 + unit() * unit() * 600.0;
             let n = 1 + i % 9;
             let pieces: Vec<(PieceKind, f32, f32, u32)> = (0..n)
@@ -497,6 +534,35 @@ mod tests {
         }
     }
 
+    /// A plant's twig width moves the cut: at 0.75 more twigs survive, each widened less, and the
+    /// span test still drops nothing that is drawn; no value, or 1, decides as the setting alone.
+    #[test]
+    fn a_plant_s_twig_width_moves_only_its_own_cut() {
+        let t = Tuning::DEFAULT;
+        let with = |twig_px| PieceKind { radius: 0.05, tube_radius: 0.001, needle: false, solid: true, foliage: false, plant: PlantTuning { twig_px, ..PlantTuning::NONE } };
+        let (none, one, fine) = (with(0.0), with(1.0), with(0.75));
+        // 0.4 pixels of width, 20 pixels long: density 0.4 under the setting, 0.4 / 0.75 under the plant.
+        let ppu = 200.0;
+        let (mut drawn, mut drawn_fine) = (0u32, 0u32);
+        for i in 0..20_000 {
+            let rank = rank_of(i);
+            let (a, b, c) = (thin(&none, 1.0, ppu, rank, None, &t), thin(&one, 1.0, ppu, rank, None, &t), thin(&fine, 1.0, ppu, rank, None, &t));
+            assert_eq!(a, b);
+            drawn += u32::from(a.0 > 0.0);
+            drawn_fine += u32::from(c.0 > 0.0);
+            assert!(c.0 >= a.0, "a finer width drops no twig the setting keeps");
+            if a.0 > 0.0 {
+                assert!(c.1 < a.1);
+            }
+        }
+        assert!((drawn as f32 / 20_000.0 - 0.4).abs() < 0.02, "{drawn}");
+        assert!((drawn_fine as f32 / 20_000.0 - 0.4 / 0.75).abs() < 0.02, "{drawn_fine}");
+        assert!(span_density(&fine, ppu, &t) > span_density(&none, ppu, &t));
+        // The setting off stays off.
+        let off = Tuning { min_twig_px: 0.0, ..t };
+        assert_eq!(thin(&fine, 1.0, ppu, u32::MAX, None, &off), (1.0, 1.0, false));
+    }
+
     /// Every value a cook writes packs into the word and back exactly; NONE is 0; a word no cook
     /// writes is refused.
     #[test]
@@ -506,7 +572,8 @@ mod tests {
             let e = quantize_exponent(EXPONENT_RANGE.0 + i as f32 * EXPONENT_STEP);
             for (k, &cap) in [0.0].iter().chain(&TWIG_CAPS).enumerate() {
                 let part = [0.0, 2.0, 1.75, 1.5, 1.25][(i as usize + k) % 5];
-                let p = PlantTuning { exponents: [e, quantize_exponent(2.0 - e)], twig_cap: cap, part_px: part };
+                let twig_px = [0.0, 1.0, 0.75, 0.5][(i as usize + 2 * k) % 4];
+                let p = PlantTuning { exponents: [e, quantize_exponent(2.0 - e)], twig_cap: cap, part_px: part, twig_px };
                 assert!(p.is_valid(), "{p:?}");
                 assert_eq!(PlantTuning::from_word(p.word()), Some(p));
             }
@@ -515,7 +582,30 @@ mod tests {
         assert!(!PlantTuning { exponents: [0.9, 1.0], ..PlantTuning::NONE }.is_valid());
         assert!(!PlantTuning { twig_cap: 5.0, ..PlantTuning::NONE }.is_valid());
         assert_eq!(PlantTuning::from_word(5 << 20), None);
-        assert_eq!(PlantTuning::from_word(1 << 23), None);
+        assert_eq!(PlantTuning::from_word(1 << 25), None);
+        assert!(!PlantTuning { twig_px: 0.6, ..PlantTuning::NONE }.is_valid());
+        // A word cooked before the twig width existed (bits 23 and up zero) keeps the setting.
+        assert_eq!(PlantTuning::from_word(2 << 20 | 3 << 18).map(|p| p.twig_px), Some(0.0));
+        assert_eq!(PlantTuning::from_word(2 << 23).map(|p| p.twig_px), Some(0.75));
+    }
+
+    /// The one number [`thin_density`] gives is [`thin`]'s survival, whatever rules apply.
+    #[test]
+    fn the_thin_density_is_the_survival_rule() {
+        let mut next = stream(19);
+        let mut unit = move || (next() >> 8) as f32 / (1u32 << 24) as f32;
+        let t = Tuning::DEFAULT;
+        let (mut kept, mut cut) = (0u32, 0u32);
+        for i in 0..20_000u32 {
+            let k = i % 4;
+            let kind = PieceKind { radius: 0.001 + unit() * 0.05, tube_radius: if k % 2 == 0 { 0.0005 + unit() * 0.002 } else { 0.0 }, needle: k == 1, solid: k == 0, foliage: k != 0, plant: PlantTuning::NONE };
+            let (lw, px, frame) = (1.0 + unit(), unit() * unit() * 400.0, (i % 3 == 0).then_some(i));
+            let drawn = thin(&kind, lw, px, rank_of(i), frame, &t).0 > 0.0;
+            assert_eq!(drawn, survives_at(rank_of(i), thin_density(&kind, lw, px, &t), frame), "{kind:?} at {px}");
+            kept += u32::from(drawn);
+            cut += u32::from(!drawn);
+        }
+        assert!(kept > 2_000 && cut > 2_000, "{kept} kept, {cut} cut");
     }
 
     #[test]

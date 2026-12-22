@@ -45,6 +45,8 @@ const INSTANCE_FLAG_RECEIVES_SHADOW: u32 = 2u;
 const INSTANCE_FLAG_ALWAYS_VISIBLE: u32 = 4u;
 const INSTANCE_FLAG_MOVABLE: u32 = 8u;
 const INSTANCE_FLAG_CLASSIC_SUPPRESSED: u32 = 16u;
+// `helio_mesh_api::INSTANCE_FLAG_CUT_AWAY`.
+const INSTANCE_FLAG_CUT_AWAY: u32 = 2097152u;
 const INSTANCE_FLAG_SKINNED: u32 = 32u;
 const INSTANCE_FLAG_VIRTUAL_GEOMETRY: u32 = 64u;
 const INSTANCE_FLAG_IMPOSTOR_READY: u32 = 128u;
@@ -55,10 +57,22 @@ const INSTANCE_FLAG_IMPOSTOR_ALONE: u32 = 1048576u;
 // `helio_mesh_api::INSTANCE_COORDINATE_SPACE_SHIFT`.
 const INSTANCE_COORDINATE_SPACE_SHIFT: u32 = 8u;
 
-// The previous transform of a row (`INSTANCE_FLAG_GROUND_CONFORM`: its transform; the field holds the ground).
+// The previous transform of a row. A `INSTANCE_FLAG_GROUND_CONFORM` row's field holds the ground, so its
+// previous transform is its transform, sheared by how much a lean about the root changed since last frame
+// (`prev_model[2].yz`, metres a metre of height; zero for a still row, which gives the transform bit for bit).
 fn instance_prev_model(inst: GpuInstanceData) -> mat4x4<f32> {
     if (inst.flags & INSTANCE_FLAG_GROUND_CONFORM) != 0u {
-        return inst.transform;
+        let change = inst.prev_model[2].yz;
+        let m = inst.transform;
+        if all(change == vec2<f32>(0.0)) {
+            return m;
+        }
+        return mat4x4<f32>(
+            m[0] + vec4<f32>(change.x * m[0].y, 0.0, change.y * m[0].y, 0.0),
+            m[1] + vec4<f32>(change.x * m[1].y, 0.0, change.y * m[1].y, 0.0),
+            m[2] + vec4<f32>(change.x * m[2].y, 0.0, change.y * m[2].y, 0.0),
+            m[3],
+        );
     }
     return inst.prev_model;
 }
@@ -100,4 +114,18 @@ fn instance_coordinate_space(flags: u32) -> u32 {
 fn instance_mirrors(inst: GpuInstanceData) -> bool {
     let t = inst.transform;
     return dot(cross(t[0].xyz, t[1].xyz), t[2].xyz) < 0.0;
+}
+
+// A mesh instance's cut-away box (`helio_mesh_api::MeshCutAway`), in the
+// mesh's own space; by the mesh instance's entity row (`mesh_id`).
+struct MeshCutAway {
+    center: vec3<f32>,
+    pad0: u32,
+    half_extent: vec3<f32>,
+    pad1: u32,
+}
+
+// Whether the box cuts away the mesh-space point `p`. A zero box cuts nothing.
+fn mesh_cut_away_hides(cut: MeshCutAway, p: vec3<f32>) -> bool {
+    return all(abs(p - cut.center) < cut.half_extent);
 }

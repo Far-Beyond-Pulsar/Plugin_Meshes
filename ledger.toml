@@ -35,9 +35,9 @@ category = "Rendering"
 world_registered = true
 own_gpu_columns = true
 owner = "meshes_component::components::skeletal_mesh_component"
-disposition = "render: a skinned mesh named by a typed asset id that SceneDB loads and binds; it writes the shared mesh pools plus its skin stream and bone palette, and a derived StaticMeshDraw row, so the scene join draws it like a static mesh with the palette applied in mesh space. It shows the pose its animator gives it (helio_component::skinning::SkinnedMeshAccess), its bind pose without one"
+disposition = "render: a skinned mesh named by a typed asset id that SceneDB loads and binds; it writes the shared mesh pools plus its skin stream and bone palette, and a derived StaticMeshDraw row, so the scene join draws it like a static mesh with the palette applied in mesh space. It shows the pose its animator gives it (helio_component::skinning::SkinnedMeshAccess), its skeleton's rest pose for the bones that pose does not cover"
 target_contract = "SceneDB#84; 03-gpu-reflection-and-rendering.md"
-test = "none: no test covers SkeletalMeshComponent yet; the rigged import is covered by plugins/vendor/meshes/tests/import_rigged_import.rs"
+test = "plugins/vendor/meshes/tests/skeletal_links.rs (a_link_resolves_when_it_is_indexed_and_a_write_does_not_look_it_up)"
 status = "unverified"
 
 [[class]]
@@ -65,6 +65,20 @@ writer = "StaticMeshComponent's second GPU registration (bounds, movable flag, s
 owner = "meshes_component::components::static_mesh_draw"
 disposition = "keep: the scene join's per-instance mesh draw input (Phase 2)"
 target_contract = "Phase 2; 03-gpu-reflection-and-rendering.md"
+test = "plugins/vendor/meshes/tests/scene_join_rows.rs"
+status = "verified"
+
+[[schema]]
+type = "StaticMeshCut"
+path = "meshes_component::components::static_mesh_draw::StaticMeshCut"
+buffers = ["static_mesh_draw_cut_away"]
+clears_on_remove = true
+releases_var_len = false
+registered = false
+writer = "StaticMeshComponent's third GPU registration (its cut-away box, zero while not cut away), on every insert, write, removal and replay; no register_gpu_columns call names it, so SceneDB registers the column at the first write"
+owner = "meshes_component::components::static_mesh_draw"
+disposition = "keep: the box the G-buffer and forward drawers cut a mesh by (Pulsar-Native#2464); a row of its own so the skinned mesh's draw row needs none"
+target_contract = "Pulsar-Native#2464; .agents/RENDER_GRAPH.md"
 test = "plugins/vendor/meshes/tests/scene_join_rows.rs"
 status = "verified"
 
@@ -245,6 +259,16 @@ test = "plugins/vendor/meshes/tests/scene_join_rows.rs"
 status = "verified"
 
 [[buffer]]
+key = "static_mesh_draw_cut_away"
+producers = ["StaticMeshCut"]
+consumers = ["helio-pass-forward-lit", "helio-pass-gbuffer"]
+owner = "meshes_component::components::static_mesh_draw"
+disposition = "keep: a mesh instance's cut-away box (helio_mesh_api::MESH_CUT_AWAY), read by the drawers of the segments that can be cut"
+target_contract = "Pulsar-Native#2464; .agents/RENDER_GRAPH.md"
+test = "plugins/vendor/meshes/tests/scene_join_rows.rs"
+status = "verified"
+
+[[buffer]]
 key = "static_mesh_draw_flags"
 producers = ["StaticMeshDraw"]
 consumers = ["meshes_component"]
@@ -270,16 +294,6 @@ producers = ["StaticMeshDraw"]
 consumers = ["meshes_component"]
 owner = "meshes_component::components::static_mesh_draw"
 disposition = "keep: a mesh instance's impostor atlas identity, four u32 words, zero when it has none; the instance derivation finds the atlas's impostor_ready row by it"
-target_contract = ".agents/MESH_IMPOSTOR_PLAN.md"
-test = "plugins/installed/tests/impostor_acceptance.rs"
-status = "verified"
-
-[[buffer]]
-key = "impostor_ready"
-producers = []
-consumers = ["helio-pass-foliage-place", "meshes_component"]
-owner = "helio_component::impostor_host (ImpostorReadyPublisher scene derivation output); helio_component::virtual_geometry_instances (reader)"
-disposition = "keep: per-atlas readiness rows (atlas identity, slot) sorted by identity; an instance is drawn from its impostor only once the atlas is resident"
 target_contract = ".agents/MESH_IMPOSTOR_PLAN.md"
 test = "plugins/installed/tests/impostor_acceptance.rs"
 status = "verified"
@@ -327,7 +341,7 @@ status = "verified"
 [[buffer]]
 key = "builtin_mesh_index"
 producers = ["MeshComponent", "SkeletalMeshComponent", "StaticMeshComponent"]
-consumers = ["helio-mesh-host", "helio-pass-forward-lit", "helio-pass-gbuffer", "helio-pass-mesh-rays", "helio-pass-shadow", "helio-pass-shadow-matrix", "helio-pass-transparent", "meshes_component"]
+consumers = ["helio-mesh-host", "helio-pass-cables", "helio-pass-forward-lit", "helio-pass-gbuffer", "helio-pass-mesh-rays", "helio-pass-ray-fog", "helio-pass-shadow", "helio-pass-shadow-matrix", "helio-pass-transparent", "meshes_component"]
 owner = "helio_component (StaticMeshComponent pools); also declared by gbuffer's MeshComponent"
 disposition = "keep: same as builtin_mesh_vertex"
 target_contract = "Phase 2; 03-gpu-reflection-and-rendering.md"
@@ -337,7 +351,7 @@ status = "verified"
 [[buffer]]
 key = "builtin_mesh_vertex"
 producers = ["MeshComponent", "SkeletalMeshComponent", "StaticMeshComponent"]
-consumers = ["helio-mesh-host", "helio-pass-forward-lit", "helio-pass-gbuffer", "helio-pass-mesh-rays", "helio-pass-shadow", "helio-pass-shadow-matrix", "helio-pass-transparent", "meshes_component"]
+consumers = ["helio-mesh-host", "helio-pass-cables", "helio-pass-forward-lit", "helio-pass-gbuffer", "helio-pass-mesh-rays", "helio-pass-ray-fog", "helio-pass-shadow", "helio-pass-shadow-matrix", "helio-pass-transparent", "meshes_component"]
 owner = "helio_component (StaticMeshComponent pools); also declared by gbuffer's MeshComponent"
 disposition = "keep: authored StaticMeshComponent pools are the canonical geometry; retire or merge the second, pass-owned producer"
 target_contract = "Phase 2; 03-gpu-reflection-and-rendering.md"
@@ -439,7 +453,7 @@ status = "unverified"
 [[pass]]
 crate = "helio-pass-forward-lit"
 in_default_graph = false
-reads = ["builtin_mesh_index", "builtin_mesh_vertex", "materials", "scene_lights", "skin_cache", "skin_cache_rows"]
+reads = ["builtin_mesh_index", "builtin_mesh_vertex", "materials", "scene_lights", "skin_cache", "skin_cache_rows", "static_mesh_draw_cut_away"]
 owner = "helio-presets (mapping); helio-pass-forward-lit (algorithm)"
 disposition = "not in the engine's graph: part of Helio's forward graph, not the engine's deferred graph"
 target_contract = "Phase 6; 03-gpu-reflection-and-rendering.md"
@@ -449,7 +463,7 @@ status = "out-of-scope"
 [[pass]]
 crate = "helio-pass-gbuffer"
 in_default_graph = false
-reads = ["builtin_mesh_index", "builtin_mesh_vertex", "materials", "object_remote_selected", "object_selected", "scene_lights", "skin_cache", "skin_cache_rows", "static_object_owners"]
+reads = ["builtin_mesh_index", "builtin_mesh_vertex", "materials", "object_remote_selected", "object_selected", "scene_lights", "skin_cache", "skin_cache_rows", "static_mesh_draw_cut_away", "static_object_owners"]
 owner = "helio-presets (mapping); helio-pass-gbuffer (algorithm)"
 disposition = "keep: draws the joined mesh rows and the authored mesh pools (Phase 2); skinned instances are drawn from the skin cache. Its selection drawers draw the selected instances into the editor's selection mask, reading object_selected and static_object_owners"
 target_contract = "Phase 6; 03-gpu-reflection-and-rendering.md"
@@ -519,7 +533,7 @@ status = "verified"
 [[pass]]
 crate = "helio-pass-shadow-dirty"
 in_default_graph = false
-reads = ["skin_cache_rows"]
+reads = ["skin_cache_rows", "skin_shadow_reach"]
 owner = "helio-pass-shadow-dirty"
 disposition = "keep: marks which shadow casters changed; reads the skin cache's instance table (skin_cache_rows) and no authored scene row; runs in the editor graph"
 target_contract = "Phase 6; 03-gpu-reflection-and-rendering.md"
@@ -616,6 +630,16 @@ owner = "meshes_component::components::skeletal_mesh_component (register_skeleta
 disposition = "keep: binds a loaded skeletal mesh into SkeletalMeshComponent and refreshes its palette; the world calls it for every component naming the asset, on load and on reload"
 target_contract = "SceneDB#84; 07-assets-and-runtime-lifecycle.md"
 test = "none: no test covers SkeletalMeshComponent yet; the rigged import is covered by plugins/vendor/meshes/tests/import_rigged_import.rs"
+status = "unverified"
+
+[[site]]
+pattern = "asset-reload"
+file = "plugins/vendor/meshes/component/src/components/skeletal_mesh_component/rest_pose.rs"
+count = 1
+owner = "meshes_component::components::skeletal_mesh_component::rest_pose (reload_meshes)"
+disposition = "keep: the skeleton's rest pose is read with the skinned mesh, so a changed skeleton file, or one indexed after the mesh loaded, loads the meshes resting on it again"
+target_contract = "SceneDB#84; 07-assets-and-runtime-lifecycle.md"
+test = "plugins/vendor/meshes/tests/skeletal_links.rs (a_link_resolves_when_it_is_indexed_and_a_write_does_not_look_it_up)"
 status = "unverified"
 
 [[site]]
@@ -789,7 +813,7 @@ status = "verified"
 [[site]]
 pattern = "change-cursor"
 file = "plugins/vendor/meshes/component/src/ray_scene.rs"
-count = 11
+count = 10
 owner = "meshes_component::ray_scene (WorldRayScene)"
 disposition = "keep: independent cursors over the meshes, their materials, owners, visibility, hierarchy, transforms and spaces; a change re-evaluates or re-places only the meshes it touches, an overflow looks at everything"
 target_contract = "Phase 5; 04-state-notifications.md"
@@ -816,67 +840,6 @@ target_contract = "Phase 5; 04-state-notifications.md"
 test = "none: no test is known to prove this cursor's behaviour (plugins/installed/tests/virtual_geometry_acceptance.rs covers virtual geometry and was not run for this row)"
 status = "unverified"
 
-# -- Impostor-owned GPU buffer rows (Pulsar-Native#2312 gate run) --
-
-[[buffer]]
-key = "impostor_mean"
-producers = []
-consumers = ["helio-pass-foliage-place", "meshes_component"]
-owner = "plugins/vendor/meshes/component"
-disposition = "keep: the impostor atlas mean colour, read by meshes_component and the foliage place pass (.agents/MESH_IMPOSTOR_PLAN.md)"
-target_contract = ".agents/MESH_IMPOSTOR_PLAN.md"
-test = "none: no named test covers these rows yet"
-status = "unverified"
-
-[[buffer]]
-key = "owned_composed"
-producers = []
-consumers = ["helio-pass-foliage-place", "meshes_component"]
-owner = "plugins/vendor/meshes/component"
-disposition = "keep: an impostor-owned geometry buffer read by meshes_component and the foliage place pass (.agents/MESH_IMPOSTOR_PLAN.md)"
-target_contract = ".agents/MESH_IMPOSTOR_PLAN.md"
-test = "none: no named test covers these rows yet"
-status = "unverified"
-
-[[buffer]]
-key = "owned_composed_parts"
-producers = []
-consumers = ["helio-pass-foliage-place", "meshes_component"]
-owner = "plugins/vendor/meshes/component"
-disposition = "keep: an impostor-owned geometry buffer read by meshes_component and the foliage place pass (.agents/MESH_IMPOSTOR_PLAN.md)"
-target_contract = ".agents/MESH_IMPOSTOR_PLAN.md"
-test = "none: no named test covers these rows yet"
-status = "unverified"
-
-[[buffer]]
-key = "owned_geometry"
-producers = []
-consumers = ["helio-pass-foliage-place", "meshes_component"]
-owner = "plugins/vendor/meshes/component"
-disposition = "keep: an impostor-owned geometry buffer read by meshes_component and the foliage place pass (.agents/MESH_IMPOSTOR_PLAN.md)"
-target_contract = ".agents/MESH_IMPOSTOR_PLAN.md"
-test = "none: no named test covers these rows yet"
-status = "unverified"
-
-[[buffer]]
-key = "owned_geometry_sections"
-producers = []
-consumers = ["helio-pass-foliage-place", "meshes_component"]
-owner = "plugins/vendor/meshes/component"
-disposition = "keep: an impostor-owned geometry buffer read by meshes_component and the foliage place pass (.agents/MESH_IMPOSTOR_PLAN.md)"
-target_contract = ".agents/MESH_IMPOSTOR_PLAN.md"
-test = "none: no named test covers these rows yet"
-status = "unverified"
-
-[[buffer]]
-key = "owned_placements"
-producers = []
-consumers = ["helio-pass-foliage-place", "meshes_component"]
-owner = "plugins/vendor/meshes/component"
-disposition = "keep: an impostor-owned geometry buffer read by meshes_component and the foliage place pass (.agents/MESH_IMPOSTOR_PLAN.md)"
-target_contract = ".agents/MESH_IMPOSTOR_PLAN.md"
-test = "none: no named test covers these rows yet"
-status = "unverified"
 
 [[site]]
 pattern = "asset-pump"
@@ -906,4 +869,24 @@ owner = "plugins/vendor/meshes/component/src/impostor_prepare.rs"
 disposition = "keep: preparation replays mirror changes into the impostor store (.agents/ASSET_PREPARATION.md)"
 target_contract = ".agents/ASSET_PREPARATION.md"
 test = "none: no named test covers this site"
+status = "unverified"
+
+[[site]]
+pattern = "change-cursor"
+file = "plugins/vendor/meshes/component/src/lod_findings.rs"
+count = 6
+owner = "meshes_component::lod_findings"
+disposition = "keep: the LOD problems are recomputed only when a LOD, mesh or owner changed"
+target_contract = ".agents/LOD.md"
+test = "none: no test names this row"
+status = "unverified"
+
+[[buffer]]
+key = "skin_shadow_reach"
+producers = []
+consumers = ["helio-pass-shadow-dirty", "meshes_component"]
+owner = "helio_mesh_api::rows (contract SKIN_SHADOW_REACH)"
+disposition = "keep: which skinned instances' shadows the frame shows; the skin cache owns it, the shadow cull fills it"
+target_contract = "Phase 4; 03-gpu-reflection-and-rendering.md"
+test = "none: no named test covers this row yet"
 status = "unverified"

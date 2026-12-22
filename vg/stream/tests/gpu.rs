@@ -336,3 +336,34 @@ fn streams_requested_pages_through_the_gpu() {
     assert!(table.iter().all(|&v| v == PAGE_NOT_RESIDENT));
     assert_eq!(store.stats().resident_pages, 0);
 }
+
+/// A plant's hundreds of prototypes are asked for in one frame; they register over several, as many a
+/// streaming step as root pages upload in one, not all at once on the frame that asked.
+#[test]
+fn requested_assets_register_a_bounded_number_a_streaming_step() {
+    let Some((device, queue)) = device() else {
+        eprintln!("no wgpu adapter; skipping");
+        return;
+    };
+    let limit = VgStreamConfig::default().root_uploads_per_frame as usize;
+    let runtime = VgRuntime::default();
+    for i in 0..limit as u64 + 6 {
+        runtime.request_asset(u128::from(i + 1), Arc::new(FakeSource::new(i + 1, 1, 1)));
+    }
+    let registered = || {
+        runtime
+            .asset_ready_rows(0)
+            .0
+            .iter()
+            .filter(|row| **row != VgAssetReadyRow::PADDING)
+            .count()
+    };
+    runtime.service(&device, &queue);
+    assert_eq!(registered(), limit);
+    // A second service before the streaming step (the derivation and the pass both call it).
+    runtime.service(&device, &queue);
+    assert_eq!(registered(), limit);
+    runtime.update();
+    runtime.service(&device, &queue);
+    assert_eq!(registered(), limit + 6);
+}

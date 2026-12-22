@@ -14,7 +14,7 @@
 
 use helio_clade_format::fnv1a64;
 use helio_clade_format::source::{Affine, MaterialRole, Placement, PlantSource};
-use helio_clade_format::thinning::{quantize_exponent, PlantTuning, PART_PX, TWIG_CAPS};
+use helio_clade_format::thinning::{quantize_exponent, PlantTuning, PART_PX, TWIG_CAPS, TWIG_PX};
 use serde_json::{json, Map, Value};
 
 pub const EXTENSION: &str = "plantedit";
@@ -83,6 +83,8 @@ pub struct Overrides {
     pub part_px: Option<f32>,
     /// Leaf and twig exponents, on the cook's 1/256 grid.
     pub exponents: Option<[f32; 2]>,
+    /// One of [`TWIG_PX`]: this plant's `min_twig_px`.
+    pub twig_px: Option<f32>,
 }
 
 impl Default for Overrides {
@@ -92,7 +94,7 @@ impl Default for Overrides {
 }
 
 impl Overrides {
-    pub const NONE: Self = Self { level_bias: 1.0, twig_cap: None, part_px: None, exponents: None };
+    pub const NONE: Self = Self { level_bias: 1.0, twig_cap: None, part_px: None, exponents: None, twig_px: None };
 
     pub fn is_none(&self) -> bool {
         *self == Self::NONE
@@ -100,7 +102,7 @@ impl Overrides {
 
     /// How many rows differ from the cook's choice.
     pub fn count(&self) -> usize {
-        usize::from(self.level_bias != 1.0) + usize::from(self.twig_cap.is_some()) + usize::from(self.part_px.is_some()) + usize::from(self.exponents.is_some())
+        usize::from(self.level_bias != 1.0) + usize::from(self.twig_cap.is_some()) + usize::from(self.part_px.is_some()) + usize::from(self.exponents.is_some()) + usize::from(self.twig_px.is_some())
     }
 
     /// The tuning the decision reads: the cook's own, with these over it.
@@ -109,6 +111,7 @@ impl Overrides {
             exponents: self.exponents.map_or(cooked.exponents, |e| e.map(quantize_exponent)),
             twig_cap: self.twig_cap.unwrap_or(cooked.twig_cap),
             part_px: self.part_px.unwrap_or(cooked.part_px),
+            twig_px: self.twig_px.unwrap_or(cooked.twig_px),
         }
     }
 
@@ -121,6 +124,9 @@ impl Overrides {
         }
         if let Some(p) = self.part_px.filter(|p| !PART_PX.contains(p)) {
             return Err(format!("part size {p} is not one of {PART_PX:?}"));
+        }
+        if let Some(p) = self.twig_px.filter(|p| !TWIG_PX.contains(p)) {
+            return Err(format!("twig width {p} is not one of {TWIG_PX:?}"));
         }
         if let Some(e) = self.exponents.filter(|e| e.iter().any(|x| !x.is_finite() || quantize_exponent(*x) != *x)) {
             return Err(format!("exponents {e:?} are not on the cook's 1/256 grid in 0.5..1.5"));
@@ -142,6 +148,9 @@ impl Overrides {
         if let Some(e) = self.exponents {
             m.insert("exponents".into(), json!(e));
         }
+        if let Some(p) = self.twig_px {
+            m.insert("twig_px".into(), json!(p));
+        }
         Value::Object(m)
     }
 
@@ -159,11 +168,11 @@ impl Overrides {
             Some(_) => return Err("exponents must be two numbers".into()),
         };
         for k in m.keys() {
-            if !["level_bias", "twig_cap", "part_px", "exponents"].contains(&k.as_str()) {
+            if !["level_bias", "twig_cap", "part_px", "exponents", "twig_px"].contains(&k.as_str()) {
                 return Err(format!("unknown override {k}"));
             }
         }
-        let o = Self { level_bias: f("level_bias")?.unwrap_or(1.0), twig_cap: f("twig_cap")?, part_px: f("part_px")?, exponents };
+        let o = Self { level_bias: f("level_bias")?.unwrap_or(1.0), twig_cap: f("twig_cap")?, part_px: f("part_px")?, exponents, twig_px: f("twig_px")? };
         o.validate()?;
         Ok(o)
     }
@@ -372,8 +381,12 @@ impl Layer {
             f(&mut b, b'x', e[0]);
             f(&mut b, b'y', e[1]);
         }
+        // Only when set, so a layer without one keeps the key it was cooked under.
+        if let Some(p) = self.overrides.twig_px {
+            f(&mut b, b't', p);
+        }
         for m in &self.materials {
-            if m.cook_free() {
+            if m.is_empty() {
                 continue;
             }
             b.push(b'm');
@@ -389,6 +402,11 @@ impl Layer {
                 Some(false) => 1,
                 Some(true) => 2,
             });
+            // Only when set, so a layer without one keeps the key it was cooked under.
+            if let Some(s) = m.section {
+                b.push(b's');
+                b.extend_from_slice(&s.to_le_bytes());
+            }
         }
         for e in &self.edits {
             match *e {
@@ -411,15 +429,15 @@ impl Layer {
         if b.is_empty() { 0 } else { fnv1a64(&b) }
     }
 
-    /// The `(material, section)` overrides: which mesh section a material draws with (applied at compose time, in
-    /// the host, not by the cook; so they are not in [`Layer::cook_hash`]).
+    /// The `(material, section)` overrides: which mesh section a material draws with. The cook stores them in the
+    /// composed plant, which the host of the editor and of a packaged game reads.
     pub fn section_overrides(&self) -> Vec<(u32, u32)> {
         self.materials.iter().filter_map(|m| m.section.map(|s| (m.material, s))).collect()
     }
 
     /// The source the cook builds from: the placement edits applied, then the material overrides (role, alpha
-    /// cutoff, two-sided) over the source's materials. A `section` override is not a cook's: the composed
-    /// host reads it. With nothing to apply the source comes back unchanged.
+    /// cutoff, two-sided) over the source's materials. A `section` override changes nothing of the source (see
+    /// [`Layer::section_overrides`]). With nothing to apply the source comes back unchanged.
     pub fn apply_to_source(&self, source: &PlantSource) -> Applied {
         let (mut plant, orphans) = if self.edits.is_empty() { (source.clone(), Vec::new()) } else { apply(source, &self.edits) };
         let mut unknown_materials = Vec::new();
@@ -457,10 +475,9 @@ fn transform_bytes(t: &Affine) -> Vec<u8> {
 }
 
 impl MaterialOverride {
-    /// Whether the override sets nothing the cook builds. The `section` is not the cook's: it is the mesh section a
-    /// material draws with, applied when the composed rows are laid out, so changing it never recooks.
-    fn cook_free(&self) -> bool {
-        self.role.is_none() && self.alpha_cutoff.is_none() && self.two_sided.is_none()
+    /// Whether the override sets nothing.
+    fn is_empty(&self) -> bool {
+        self.role.is_none() && self.alpha_cutoff.is_none() && self.two_sided.is_none() && self.section.is_none()
     }
 }
 
@@ -540,7 +557,7 @@ mod edit_tests {
         let p = plant();
         let layer = Layer {
             base: Some(0xfeed_beef),
-            overrides: Overrides { level_bias: 2.0, twig_cap: Some(8.0), part_px: None, exponents: Some([0.75, 1.0]) },
+            overrides: Overrides { level_bias: 2.0, twig_cap: Some(8.0), part_px: None, exponents: Some([0.75, 1.0]), twig_px: Some(0.75) },
             materials: vec![MaterialOverride { material: 1, role: Some(Role::Solid), ..Default::default() }],
             edits: vec![Edit::Move { key: key(&p, 1), to: at(1.5, 2.5) }, Edit::Delete { key: key(&p, 2) }, Edit::Add { prototype: 1, transform: at(3.0, 4.0) }],
         };
@@ -562,24 +579,25 @@ mod overrides_tests {
 
     #[test]
     fn overrides_sit_over_the_cooks_choice_and_none_changes_nothing() {
-        let cooked = PlantTuning { exponents: [0.9, 1.1], twig_cap: 8.0, part_px: 1.5 };
+        let cooked = PlantTuning { exponents: [0.9, 1.1], twig_cap: 8.0, part_px: 1.5, twig_px: 0.0 };
         assert_eq!(Overrides::NONE.apply(cooked), cooked);
         assert_eq!(Overrides::NONE.count(), 0);
-        let o = Overrides { level_bias: 2.0, twig_cap: Some(16.0), part_px: None, exponents: Some([1.0, 1.0]) };
+        let o = Overrides { level_bias: 2.0, twig_cap: Some(16.0), part_px: None, exponents: Some([1.0, 1.0]), twig_px: Some(0.75) };
         let t = o.apply(cooked);
-        assert_eq!((t.twig_cap, t.part_px, t.exponents), (16.0, 1.5, [1.0, 1.0]));
+        assert_eq!((t.twig_cap, t.part_px, t.exponents, t.twig_px), (16.0, 1.5, [1.0, 1.0], 0.75));
         assert_eq!(o.count(), 3);
         assert!(o.validate().is_ok() && Overrides { level_bias: 8.0, ..o }.validate().is_err());
         assert!(Overrides { twig_cap: Some(5.0), ..Overrides::NONE }.validate().is_err());
+        assert!(Overrides { twig_px: Some(0.6), ..Overrides::NONE }.validate().is_err());
         assert!(Overrides { exponents: Some([0.123456, 1.0]), ..Overrides::NONE }.validate().is_err());
     }
 
     #[test]
     fn overrides_round_trip_through_json_and_bad_ones_are_refused() {
-        let o = Overrides { level_bias: 0.5, twig_cap: Some(8.0), part_px: Some(1.75), exponents: Some([0.75, 1.25]) };
+        let o = Overrides { level_bias: 0.5, twig_cap: Some(8.0), part_px: Some(1.75), exponents: Some([0.75, 1.25]), twig_px: Some(0.5) };
         assert_eq!(Overrides::from_json(&o.to_json()).unwrap(), o);
         assert_eq!(Overrides::from_json(&Overrides::NONE.to_json()).unwrap(), Overrides::NONE);
-        for bad in [json!({"level_bias": 9.0}), json!({"twig_cap": 3.0}), json!({"colour": 1}), json!([1]), json!({"exponents": [1.0]})] {
+        for bad in [json!({"level_bias": 9.0}), json!({"twig_cap": 3.0}), json!({"twig_px": 0.6}), json!({"colour": 1}), json!([1]), json!({"exponents": [1.0]})] {
             assert!(Overrides::from_json(&bad).is_err(), "{bad}");
         }
         let m = MaterialOverride { material: 2, role: Some(Role::Foliage), alpha_cutoff: Some(0.4), two_sided: Some(true), section: Some(1) };
@@ -609,9 +627,9 @@ mod cook_tests {
         // The bias and the base are not the cook's.
         let l = Layer { base: Some(7), overrides: Overrides { level_bias: 2.0, ..Overrides::NONE }, ..Layer::default() };
         assert_eq!(l.cook_hash(), 0);
-        // A section alone is the host's: it does not change the cook's key.
+        // A section alone is in the key: the composed plant stores it, so a changed one is composed again.
         let s = Layer { materials: vec![MaterialOverride { material: 1, section: Some(2), ..Default::default() }], ..Layer::default() };
-        assert_eq!(s.cook_hash(), 0);
+        assert_ne!(s.cook_hash(), 0);
         assert_eq!(s.section_overrides(), vec![(1, 2)]);
         assert_eq!(Layer::default().apply_to_source(&plant()).source, plant(), "an empty layer returns the source unchanged");
     }
@@ -626,8 +644,12 @@ mod cook_tests {
             Layer { overrides: Overrides { twig_cap: Some(16.0), ..Overrides::NONE }, ..base.clone() },
             Layer { overrides: Overrides { part_px: Some(PART_PX[0]), ..Overrides::NONE }, ..base.clone() },
             Layer { overrides: Overrides { exponents: Some([0.75, 1.0]), ..Overrides::NONE }, ..base.clone() },
+            Layer { overrides: Overrides { twig_px: Some(0.75), ..Overrides::NONE }, ..base.clone() },
+            Layer { overrides: Overrides { twig_px: Some(0.5), ..Overrides::NONE }, ..base.clone() },
             Layer { materials: vec![MaterialOverride { material: 1, role: Some(Role::Solid), ..Default::default() }], ..base.clone() },
             Layer { materials: vec![MaterialOverride { material: 1, two_sided: Some(true), ..Default::default() }], ..base.clone() },
+            Layer { materials: vec![MaterialOverride { material: 1, section: Some(0), ..Default::default() }], ..base.clone() },
+            Layer { materials: vec![MaterialOverride { material: 1, section: Some(1), ..Default::default() }], ..base.clone() },
             Layer { edits: vec![Edit::Delete { key }], ..base.clone() },
             Layer { edits: vec![Edit::Move { key, to: at(9.0) }], ..base.clone() },
             Layer { edits: vec![Edit::Add { prototype: 0, transform: at(5.0) }], ..base.clone() },

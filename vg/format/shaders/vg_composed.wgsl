@@ -18,6 +18,13 @@
 // a vertex applies `vg_composed_place` of its part row (the enlargement, or the
 // part collapsed to its centre when thinned out this frame), recomputed from
 // the same row; the cull tests a cluster grown by `vg_composed_growth_px`.
+//
+// Dither (`composed::dither_flags`, off by default): the cull and the rasters
+// draw `dither` times a density's pieces (`vg_composed_place_at`), and each
+// pixel of one is kept with the share that makes the expected covered area the
+// undithered set's (`vg_composed_keep`, tested per pixel by the rasters with the
+// hand-over's mask). The dense tier keeps every pixel, so it draws the
+// undithered set.
 
 // `ComposedHeader`: the part rules' settings and this frame's rotation. 48 B (a row of the
 // table: the parts follow at the same stride).
@@ -67,6 +74,12 @@ struct VgComposedTable {
 
 // `ComposedHeader::flags`: survivors rotate every frame (temporal thinning).
 const VG_COMPOSED_TEMPORAL: u32 = 1u;
+// `composed::DITHER_SHIFT`: the dither factor in the flags, in sixteenths (8 bits; 0: off).
+const VG_COMPOSED_DITHER_SHIFT: u32 = 8u;
+// A keep word (`vg_composed_keep`) whose part keeps every pixel.
+const VG_COMPOSED_KEEP_ALL: u32 = 0xffffffffu;
+// The whole of a pixel in a keep word's level (`MESH_DISSOLVE_ONE`).
+const VG_COMPOSED_KEEP_ONE: u32 = 32768u;
 // Words of a composed object row (`StaticObjectRow::first_index`,
 // `StaticObjectRow::index_count`, which a composed row does not use for a
 // mesh range): the first part row of its asset, and the placement's rank offset
@@ -114,14 +127,55 @@ fn vg_composed_kind(part: VgComposedPart) -> MpPieceKind {
     return MpPieceKind(part.radius, part.tube_radius, part.kind, part.exponents);
 }
 
-// Whether the part survives this frame's thinning (`mp_thin` with its rank and
-// the frame's rotation).
-fn vg_composed_survives(r: VgComposedRef, part: VgComposedPart, m: mat4x4<f32>, vp: mat4x4<f32>, screen_height: f32) -> bool {
+// How many times the thinned set's pieces are drawn by drawers that keep each
+// pixel with the matching share (`composed::dither_factor`): 1 off.
+fn vg_composed_dither() -> f32 {
+    return max(f32((vg_composed_parts.header.flags >> VG_COMPOSED_DITHER_SHIFT) & 0xffu) * 0.0625, 1.0);
+}
+
+// Whether the part is drawn this frame when `dither` times its density of the
+// pieces are (1: `mp_thin` with its rank and the frame's rotation).
+fn vg_composed_drawn(r: VgComposedRef, part: VgComposedPart, m: mat4x4<f32>, vp: mat4x4<f32>, screen_height: f32, dither: f32) -> bool {
     let h = vg_composed_parts.header;
     let ppu = vg_composed_px_per_unit(m, part, vp, screen_height);
-    let t = mp_thin(vg_composed_kind(part), part.level_widen, ppu, mp_part_rank(part.piece, r.rank),
-        h.frame, (h.flags & VG_COMPOSED_TEMPORAL) != 0u, h.tuning);
-    return t.scale > 0.0;
+    let rank = mp_part_rank(part.piece, r.rank);
+    let temporal = (h.flags & VG_COMPOSED_TEMPORAL) != 0u;
+    if dither <= 1.0 {
+        return mp_thin(vg_composed_kind(part), part.level_widen, ppu, rank, h.frame, temporal, h.tuning).scale > 0.0;
+    }
+    let density = mp_thin_density(vg_composed_kind(part), part.level_widen, ppu, h.tuning);
+    return mp_survives_at(rank, min(density * dither, 1.0), h.frame, temporal);
+}
+
+// Whether some drawer draws the part this frame (the cull's test): with the
+// dither, the wider set.
+fn vg_composed_survives(r: VgComposedRef, part: VgComposedPart, m: mat4x4<f32>, vp: mat4x4<f32>, screen_height: f32) -> bool {
+    return vg_composed_drawn(r, part, m, vp, screen_height, vg_composed_dither());
+}
+
+// What a drawer of the wider set keeps of part row `row`'s pixels, packed: the
+// share in the low 16 bits (of `VG_COMPOSED_KEEP_ONE`), the part's dither key
+// above; `VG_COMPOSED_KEEP_ALL` when every pixel is its own. The pieces drawn
+// times this share is the part's density, so the expected covered area is the
+// undithered set's.
+fn vg_composed_keep(r: VgComposedRef, row: u32, m: mat4x4<f32>, vp: mat4x4<f32>, screen_height: f32) -> u32 {
+    let dither = vg_composed_dither();
+    if dither <= 1.0 {
+        return VG_COMPOSED_KEEP_ALL;
+    }
+    let part = vg_composed_part(r, row);
+    let density = mp_thin_density(vg_composed_kind(part), part.level_widen,
+        vg_composed_px_per_unit(m, part, vp, screen_height), vg_composed_parts.header.tuning);
+    let drawn = min(density * dither, 1.0);
+    if density >= drawn {
+        return VG_COMPOSED_KEEP_ALL;
+    }
+    let level = u32(density / drawn * f32(VG_COMPOSED_KEEP_ONE) + 0.5);
+    if level >= VG_COMPOSED_KEEP_ONE {
+        return VG_COMPOSED_KEEP_ALL;
+    }
+    // Hashed again: the ranks drawn are a short arc, their high bits alike.
+    return level | (mp_rank_of(mp_part_rank(part.piece, r.rank)) & 0xffff0000u);
 }
 
 // At least the pixels one asset unit covers at the nearest point of any part of
@@ -154,7 +208,11 @@ fn vg_composed_cluster_px_per_unit(m: mat4x4<f32>, row: VgComposedPart, vp: mat4
 // false while `vg_composed_survives` holds for one of them.
 fn vg_composed_cluster_survives(r: VgComposedRef, row: VgComposedPart, m: mat4x4<f32>, vp: mat4x4<f32>, screen_height: f32) -> bool {
     let h = vg_composed_parts.header;
-    let density = mp_span_density(vg_composed_kind(row), vg_composed_cluster_px_per_unit(m, row, vp, screen_height), h.tuning);
+    var density = mp_span_density(vg_composed_kind(row), vg_composed_cluster_px_per_unit(m, row, vp, screen_height), h.tuning);
+    let dither = vg_composed_dither();
+    if dither > 1.0 {
+        density = min(density * dither, 1.0);
+    }
     let code = row.kind >> VG_COMPOSED_KIND_EXTENT_SHIFT;
     let extent = select(code << 16u, 0xffffffffu, code == VG_COMPOSED_EXTENT_ALL);
     return mp_span_survives_at(row.piece + r.rank, extent, density, h.frame, (h.flags & VG_COMPOSED_TEMPORAL) != 0u);
@@ -203,15 +261,22 @@ fn vg_composed_enlargement(part: VgComposedPart, m: mat4x4<f32>, vp: mat4x4<f32>
     return mat4x4<f32>(vec4<f32>(l[0], 0.0), vec4<f32>(l[1], 0.0), vec4<f32>(l[2], 0.0), vec4<f32>(t3, 1.0));
 }
 
-// The asset-space matrix that places the vertices of part row `row`: its
-// enlargement, or, when the part is thinned out this frame, the part collapsed
-// to its centre (its triangles cover nothing, so no stage draws or shades them).
-fn vg_composed_place(r: VgComposedRef, row: u32, m: mat4x4<f32>, vp: mat4x4<f32>, screen_height: f32) -> mat4x4<f32> {
+// The asset-space matrix that places the vertices of part row `row` with
+// `dither` times the pieces drawn: its enlargement, or, when the part is thinned
+// out this frame, the part collapsed to its centre (its triangles cover
+// nothing, so no stage draws or shades them).
+fn vg_composed_place_at(r: VgComposedRef, row: u32, m: mat4x4<f32>, vp: mat4x4<f32>, screen_height: f32, dither: f32) -> mat4x4<f32> {
     let part = vg_composed_part(r, row);
-    if !vg_composed_survives(r, part, m, vp, screen_height) {
+    if !vg_composed_drawn(r, part, m, vp, screen_height, dither) {
         return mat4x4<f32>(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(part.centre, 1.0));
     }
     return vg_composed_enlargement(part, m, vp, screen_height);
+}
+
+// The placement for a drawer that keeps every pixel of what it draws (the dense
+// tier): the undithered set.
+fn vg_composed_place(r: VgComposedRef, row: u32, m: mat4x4<f32>, vp: mat4x4<f32>, screen_height: f32) -> mat4x4<f32> {
+    return vg_composed_place_at(r, row, m, vp, screen_height, 1.0);
 }
 
 // The matrix that places a composed vertex of part row `row`: the object's
@@ -220,11 +285,17 @@ fn vg_composed_matrix(r: VgComposedRef, row: u32, m: mat4x4<f32>, vp: mat4x4<f32
     return m * vg_composed_place(r, row, m, vp, screen_height);
 }
 
+// The same for a drawer that applies `vg_composed_keep` to each pixel: the
+// wider set of the dither.
+fn vg_composed_matrix_dithered(r: VgComposedRef, row: u32, m: mat4x4<f32>, vp: mat4x4<f32>, screen_height: f32) -> mat4x4<f32> {
+    return m * vg_composed_place_at(r, row, m, vp, screen_height, vg_composed_dither());
+}
+
 // How far, in pixels, an enlarged part of a cluster reaches at most, `row` the
 // cluster's first row (its parts share one class, so one row's rules hold for
 // all): the rules
 // enlarge a part only while it is smaller on screen than their target
-// (`mp_part_px`, `min_twig_px`) and to about that, more by the boost an
+// (`mp_part_px`, `mp_twig_px`) and to about that, more by the boost an
 // exponent above 1 adds (`max_boost` or the twig cap to the excess power), a
 // needle across its axis up to `max_boost` squared. The cull grows a cluster's
 // bounds by this many pixels at its distance; thinned parts collapse inside.
@@ -239,7 +310,7 @@ fn vg_composed_growth_px_of(part: VgComposedPart) -> f32 {
     let b = max(t.max_boost, 1.0);
     let leaf_power = select(e.x - 1.0, 2.0 * e.x - 1.0, (part.kind & MP_KIND_NEEDLE) != 0u);
     let leaf = mp_part_px(kind, t) * pow(b, leaf_power);
-    let twig = t.min_twig_px * pow(max(mp_twig_cap(kind, t), 1.0), e.y - 1.0);
+    let twig = mp_twig_px(kind, t) * pow(max(mp_twig_cap(kind, t), 1.0), e.y - 1.0);
     return max(leaf, twig);
 }
 

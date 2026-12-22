@@ -8,7 +8,9 @@
 use std::sync::Arc;
 
 use glam::{Mat4, Vec3};
-use helio_mesh_api::{PackedVertex, SkinCacheRow, SkinVertex, SkinnedVertex};
+use helio_mesh_api::{
+    PackedVertex, SkinCacheRow, SkinReachEntry, SkinReachHeader, SkinVertex, SkinnedVertex,
+};
 use meshes_component::components::{MeshGeometryKey, SkeletalMeshComponent};
 use meshes_component::mesh_cache::MeshSection;
 use meshes_component::skin_cache::{SkinCache, SkinView};
@@ -307,6 +309,152 @@ fn the_skin_cache_skins_what_the_frame_sees() {
         frame.update_in(&world, Some(&away), &mut cache);
     }
     assert!(cache.instance(instance).is_none(), "evicted");
+}
+
+// ── Shadows ─────────────────────────────────────────────────────────────────
+
+/// A view at the origin down -z.
+fn down_z() -> SkinView {
+    SkinView {
+        eye: glam::DVec3::ZERO,
+        view_proj: helio_core::depth::perspective(1.0, 1.0, 0.1)
+            * glam::camera::rh::view::look_to_mat4(Vec3::ZERO, -Vec3::Z, Vec3::Y),
+        rays: helio_pass_mesh_rays::RayTracingSettings::default(),
+    }
+}
+
+/// A skinned mesh in front of [`down_z`], or 5 km behind it.
+fn placed(in_view: bool) -> SkeletalMeshComponent {
+    let mut mesh = skinned_mesh([Mat4::from_translation(Vec3::Z); 2]);
+    mesh.bounds_local = [0.0, 0.0, if in_view { -10.0 } else { 5000.0 }, 2.0];
+    mesh
+}
+
+impl Frame {
+    /// Enough frames for a readback round trip, the shadow cull answering
+    /// after each that the casters `hit` reach a shadow face.
+    fn with_shadows(&self, world: &World, cache: &mut SkinCache, hit: &[Entity]) {
+        for _ in 0..8 {
+            self.update_in(world, Some(&down_z()), cache);
+            let entries: Vec<SkinReachEntry> = hit
+                .iter()
+                .map(|entity| SkinReachEntry {
+                    mesh_id: entity.index(),
+                    hit: 1,
+                    ..Default::default()
+                })
+                .collect();
+            let head = std::mem::size_of::<SkinReachHeader>() as u64;
+            // A reach buffer only as large as what was asked for.
+            if head + std::mem::size_of_val(entries.as_slice()) as u64
+                <= cache.reach_buffer().size()
+            {
+                self.queue.write_buffer(
+                    cache.reach_buffer(),
+                    4,
+                    bytemuck::bytes_of(&(entries.len() as u32)),
+                );
+                self.queue
+                    .write_buffer(cache.reach_buffer(), head, bytemuck::cast_slice(&entries));
+            }
+            self.device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .unwrap();
+        }
+    }
+
+    fn row(&self, cache: &SkinCache, instance: Entity) -> SkinCacheRow {
+        self.read::<SkinCacheRow>(cache.rows())[instance.index() as usize]
+    }
+}
+
+/// An instance out of view whose shadow reaches the view is skinned, stays
+/// while it does, and bumps its row's `pose` (what redraws cached shadow
+/// faces) only when its pose changes. One no shadow reaches is not skinned.
+#[test]
+fn the_skin_cache_skins_the_casters_a_shadow_reaches() {
+    let Some((device, queue)) = device() else {
+        eprintln!("skipping: no GPU adapter available");
+        return;
+    };
+    let frame = Frame { device, queue };
+    let mut world = mirrored_world(&frame.device, &frame.queue);
+    let caster = world.spawn();
+    world.insert(caster, placed(false));
+    let other = world.spawn();
+    world.insert(other, placed(false));
+    let mut cache = SkinCache::new(frame.device.clone());
+
+    frame.with_shadows(&world, &mut cache, &[caster]);
+    assert!(cache.instance(caster).is_some(), "its shadow is on screen");
+    assert!(cache.instance(other).is_none(), "no shadow of it is");
+    let head: Vec<u32> = frame.read(cache.reach_buffer());
+    assert_eq!(head[0], 1, "the shadow cull is asked");
+    let pose = frame.row(&cache, caster).pose;
+
+    frame.with_shadows(&world, &mut cache, &[caster]);
+    assert_eq!(frame.row(&cache, caster).pose, pose, "a still pose");
+
+    world
+        .get_mut::<SkeletalMeshComponent>(caster)
+        .unwrap()
+        .set_palette(vec![Mat4::IDENTITY.to_cols_array_2d(); 2]);
+    frame.update_in(&world, Some(&down_z()), &mut cache);
+    assert_eq!(cache.frame_counts().0, 1, "a new pose, the frame it is set");
+    assert_eq!(frame.row(&cache, caster).pose, pose + 1);
+
+    // Past the eviction time, still casting.
+    for _ in 0..40 {
+        frame.with_shadows(&world, &mut cache, &[caster]);
+    }
+    assert!(cache.instance(caster).is_some());
+    // Its shadow gone, it leaves.
+    for _ in 0..40 {
+        frame.with_shadows(&world, &mut cache, &[]);
+    }
+    assert!(cache.instance(caster).is_none(), "evicted");
+}
+
+/// With every instance in view, nothing is asked of the shadow cull.
+#[test]
+fn the_skin_cache_asks_no_shadow_cull_with_everything_in_view() {
+    let Some((device, queue)) = device() else {
+        eprintln!("skipping: no GPU adapter available");
+        return;
+    };
+    let frame = Frame { device, queue };
+    let mut world = mirrored_world(&frame.device, &frame.queue);
+    let instance = world.spawn();
+    world.insert(instance, placed(true));
+    let mut cache = SkinCache::new(frame.device.clone());
+    frame.update_in(&world, Some(&down_z()), &mut cache);
+    let head: Vec<u32> = frame.read(cache.reach_buffer());
+    assert_eq!(head[0], 0);
+}
+
+/// A full cache: the instance in view takes the range of the shadow-only one,
+/// which then draws its rest pose and does not take it back.
+#[test]
+fn a_full_skin_cache_keeps_what_is_in_view() {
+    let Some((device, queue)) = device() else {
+        eprintln!("skipping: no GPU adapter available");
+        return;
+    };
+    let frame = Frame { device, queue };
+    let mut world = mirrored_world(&frame.device, &frame.queue);
+    let caster = world.spawn();
+    world.insert(caster, placed(false));
+    let mut cache = SkinCache::new(frame.device.clone());
+    cache.set_vertex_limit(3);
+    frame.with_shadows(&world, &mut cache, &[caster]);
+    assert!(cache.instance(caster).is_some(), "the only one");
+
+    let seen = world.spawn();
+    world.insert(seen, placed(true));
+    frame.with_shadows(&world, &mut cache, &[caster]);
+    assert!(cache.instance(seen).is_some(), "in view wins");
+    assert!(cache.instance(caster).is_none());
+    assert_eq!(frame.row(&cache, caster).resident, 0, "its rest pose");
 }
 
 // ── Cost ────────────────────────────────────────────────────────────────────

@@ -43,6 +43,11 @@ pub fn build(p: &mut pulsar_plugins::PluginBuilder) {
     });
     // The plugin's `examples/` folder, read-only (`examples`).
     p.add(examples::provider(p.origin()));
+    // A `.mesh` as binary glTF, from the file manager's "Export as".
+    p.add(asset_export::ExporterRegistration {
+        origin: p.origin(),
+        exporter: &export::GlbExporter,
+    });
     runtime::build(p);
     #[cfg(feature = "editor")]
     editor::build(p);
@@ -52,6 +57,8 @@ pub fn build(p: &mut pulsar_plugins::PluginBuilder) {
         id: "meshes.impostor",
         label: "Mesh impostors",
         jobs: meshes_component::impostor_prepare::jobs,
+        placed: Some(meshes_component::impostor_prepare::placed_jobs),
+        loads_to_ask: &["mesh"],
         derived: &[meshes_component::impostor_store::EXTENSION],
     });
     #[cfg(feature = "prepare")]
@@ -60,6 +67,8 @@ pub fn build(p: &mut pulsar_plugins::PluginBuilder) {
         id: "meshes.virtual_geometry",
         label: "Virtual geometry",
         jobs: meshes_component::virtual_geometry_host::jobs,
+        placed: Some(meshes_component::virtual_geometry_host::placed_jobs),
+        loads_to_ask: &["mesh"],
         // Written into the `.mesh` itself.
         derived: &[],
     });
@@ -69,6 +78,9 @@ pub fn build(p: &mut pulsar_plugins::PluginBuilder) {
         id: "meshes.clade",
         label: "Plant parts (Clade)",
         jobs: meshes_component::clade_prepare::jobs,
+        // Nothing about a plant is turned on per instance.
+        placed: None,
+        loads_to_ask: &[],
         // Not the `.clade`: that is the asset.
         derived: &meshes_component::clade_prepare::DERIVED,
     });
@@ -82,6 +94,7 @@ pub use meshes_editor;
 pub use clade_editor;
 
 mod examples;
+pub mod export;
 pub mod runtime;
 
 #[cfg(feature = "editor")]

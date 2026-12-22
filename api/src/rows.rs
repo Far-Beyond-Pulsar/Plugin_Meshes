@@ -188,6 +188,41 @@ pub const SKIN_CACHE: helio_core::BufferContract<SkinnedVertex> =
 pub const SKIN_CACHE_ROWS: helio_core::BufferContract<SkinCacheRow> =
     helio_core::BufferContract::new("skin_cache_rows");
 
+/// The head of [`SKIN_SHADOW_REACH`], one row long (WGSL `SkinReach`,
+/// `//!use mesh_skin_reach`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct SkinReachHeader {
+    /// The skin cache's: non-zero while a skinned instance is out of view, so
+    /// its shadow may be the only thing of it the frame shows.
+    pub enabled: u32,
+    /// The shadow cull's: entries it listed this frame.
+    pub count: u32,
+    pub _pad: [u32; 6],
+}
+
+/// A skinned caster the shadow cull listed, after the head of
+/// [`SKIN_SHADOW_REACH`] (WGSL `SkinReachEntry`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct SkinReachEntry {
+    /// Its bounding sphere (centre, radius), as the shadow cull tests it.
+    pub sphere: [f32; 4],
+    /// Its instance rows' `mesh_id` (the mesh-instance entity row).
+    pub mesh_id: u32,
+    /// Non-zero: the sphere reaches a live shadow face.
+    pub hit: u32,
+    pub _pad: [u32; 2],
+}
+
+/// Which skinned instances' shadows the frame shows: a [`SkinReachHeader`]
+/// then [`SkinReachEntry`] rows. The skin cache owns it; the shadow cull
+/// fills it while the head asks (each movable skinned caster against every
+/// live shadow face), and the cache reads it back to skin the casters the
+/// camera does not want.
+pub const SKIN_SHADOW_REACH: helio_core::BufferContract<SkinReachEntry> =
+    helio_core::BufferContract::new("skin_shadow_reach");
+
 /// [`VG_INSTANCES`] as a contract: [`helio_vg_format::GpuVgInstance`] rows.
 pub const VG_INSTANCE_ROWS: helio_core::BufferContract<helio_vg_format::GpuVgInstance> =
     helio_core::BufferContract::new(VG_INSTANCES);

@@ -1,6 +1,8 @@
 //! The frame shaders compose and validate.
 
-use helio_pass_impostor::pass::{conservative_draw_source, cull_source, draw_source, snippets};
+use helio_pass_impostor::pass::{
+    conservative_draw_source, cull_source, demand_source, draw_source, snippets,
+};
 use helio_pass_impostor::{shadow_snippets, shadow_source};
 
 fn validate(name: &str, source: &str) {
@@ -25,6 +27,11 @@ fn the_cull_shader_is_valid() {
 }
 
 #[test]
+fn the_demand_shader_is_valid() {
+    validate("impostor_demand", demand_source());
+}
+
+#[test]
 fn the_gbuffer_shader_is_valid() {
     validate("impostor_gbuffer", &draw_source());
 }
@@ -34,6 +41,11 @@ fn the_conservative_gbuffer_shader_declares_early_depth() {
     let source = conservative_draw_source();
     assert!(source.contains("@early_depth_test(less_equal)"), "fs_main lost its declaration");
     validate("impostor_gbuffer_conservative", &source);
+}
+
+#[test]
+fn the_near_hull_build_shader_is_valid() {
+    validate_resolved("impostor_hull_build", &helio_pass_impostor::HullBuilder::source());
 }
 
 #[test]

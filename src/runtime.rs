@@ -2,7 +2,9 @@
 //! runtime contribution, grouped by the engine seam it plugs into.
 
 use engine_backend::scene::ObjectJoinRegistration;
-use engine_backend::scene::game_hooks::ContentReportRegistration;
+use engine_backend::scene::game_hooks::{
+    AssetChangedRegistration, AssetLinksChangedRegistration, ContentReportRegistration,
+};
 use engine_backend::services::memory_owners::MemoryOwnerRegistration;
 use engine_backend::services::vram::VramProviderRegistration;
 use engine_backend::scene::{ClassSpec, ComponentsBuilder};
@@ -12,7 +14,7 @@ use engine_backend::subsystems::render::helio_renderer::{
 use engine_backend::subsystems::render::{AnimatedContentRegistration, RenderFeatureRegistration};
 use helio_component::asset_component::{AssetComponentRegistration, AssetReloadRegistration};
 use helio_component::components::MovabilityRegistration;
-use helio_component::skinning::SkinnedMeshAccess;
+use helio_component::skinning::{SkeletalPoseAccess, SkinnedMeshAccess};
 use meshes_component::components::{self, SkeletalMeshComponent};
 use meshes_component::mesh_materials::MeshMaterialInstances;
 use meshes_component::{
@@ -150,6 +152,34 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
                 .map(|mut mesh| mesh.show_pose(bones, pose))
                 .is_some()
         },
+        set_animated: components::set_animated_meshes,
+    });
+
+    // A physics rig reads and drives the pose of a skinned mesh no animator
+    // drives (a ragdoll on a bare mesh).
+    p.add(SkeletalPoseAccess {
+        origin: p.origin(),
+        name: "meshes.skeletal_pose",
+        of_mesh: true,
+        component: pulsar_scenedb::component_id::<SkeletalMeshComponent>,
+        pose: components::held_pose,
+        drive_bones: components::drive_held_bones,
+        release_bones: components::release_held_bones,
+    });
+
+    // A skinned mesh keeps the id its link resolved to; a changed file index
+    // resolves it again.
+    p.add(AssetLinksChangedRegistration {
+        origin: p.origin(),
+        name: "meshes.skeletal_asset_links",
+        relink: components::relink_skeletal_meshes,
+    });
+
+    // A skinned mesh reads its skeleton's rest pose with its asset.
+    p.add(AssetChangedRegistration {
+        origin: p.origin(),
+        name: "meshes.skeletal_rest_pose",
+        on_changed: components::skeleton_file_changed,
     });
 
     // A headless run reports the mesh components and how many bound geometry.

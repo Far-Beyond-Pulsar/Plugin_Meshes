@@ -1263,6 +1263,7 @@ type RegisteredStaticMeshMaterialSlots = StaticMeshMaterialSlots;
     deserialize,
     scene_store
 )]
+#[category("Cut Away", category_color = "#D98A3A")]
 pub struct StaticMeshComponent {
     /// Relative asset path to the mesh file (e.g. "meshes/primitives/SM_Cube.fbx").
     ///
@@ -1323,6 +1324,31 @@ pub struct StaticMeshComponent {
     #[property]
     #[serde(default)]
     pub foliage_ground: bool,
+
+    /// Cut away: this mesh's surface inside the box [`Self::cut_away_center`],
+    /// [`Self::cut_away_size`] is not drawn, so a camera above sees into a
+    /// ship or a house (Pulsar-Native#2464). Tick it on the meshes that can
+    /// be cut, then move or clear the box from a script (`set_cut_away`,
+    /// `clear_cut_away`): the box alone changes no draw batch. Shadows, ray
+    /// traced effects and picking keep the whole mesh, and no cap closes the
+    /// cut. While ticked the mesh draws classically (no virtual geometry, no
+    /// impostor). Blended surfaces (glass) are not cut. Off by default, so
+    /// levels saved before it load unchanged.
+    #[property(category = "Cut Away")]
+    #[serde(default)]
+    pub cut_away: bool,
+
+    /// Centre of the cut-away box, in the mesh's own space (the space of its
+    /// vertices: before the object's position, rotation and scale).
+    #[property(category = "Cut Away")]
+    #[serde(default)]
+    pub cut_away_center: [f32; 3],
+
+    /// Full size of the cut-away box along the mesh's axes. A box with no size
+    /// along some axis cuts nothing.
+    #[property(category = "Cut Away")]
+    #[serde(default)]
+    pub cut_away_size: [f32; 3],
 
     /// The mesh asset `mesh_asset` names, as the world resolves it
     /// (SceneDB#84): set from `mesh_asset` when a value is decoded or
@@ -1465,6 +1491,43 @@ impl StaticMeshComponent {
         self.indices = full.shared_indices();
         self.mesh_sections = full.sections().to_vec();
         self.geometry_key = full.key();
+    }
+}
+
+/// The meshes' script methods.
+#[pulsar_scenedb::component_methods]
+impl StaticMeshComponent {
+    /// Cut away this mesh's surface inside the box of `size` around `center`,
+    /// both in the mesh's own space. Turns `cut_away` on, which moves the mesh
+    /// to its own draw batch the first time: tick it in the level to avoid
+    /// that on the first call.
+    #[world_method(category = "Cut Away")]
+    pub fn set_cut_away(
+        world: &mut pulsar_scenedb::World,
+        entity: pulsar_scenedb::Entity,
+        center: [f32; 3],
+        size: [f32; 3],
+    ) -> Result<(), String> {
+        let mut mesh = world
+            .get_mut::<StaticMeshComponent>(entity)
+            .ok_or("the object has no static mesh")?;
+        mesh.cut_away = true;
+        mesh.cut_away_center = center;
+        mesh.cut_away_size = size;
+        Ok(())
+    }
+
+    /// Draw the whole mesh again: the cut-away box gets no size.
+    #[world_method(category = "Cut Away")]
+    pub fn clear_cut_away(
+        world: &mut pulsar_scenedb::World,
+        entity: pulsar_scenedb::Entity,
+    ) -> Result<(), String> {
+        let mut mesh = world
+            .get_mut::<StaticMeshComponent>(entity)
+            .ok_or("the object has no static mesh")?;
+        mesh.cut_away_size = [0.0; 3];
+        Ok(())
     }
 }
 
@@ -1613,6 +1676,35 @@ fn decode_static_mesh_component(data: &serde_json::Value) -> Result<StaticMeshCo
     let mut component: StaticMeshComponent = pulsar_world_registry::decode_json(data)?;
     attach_mesh_asset(&mut component);
     Ok(component)
+}
+
+/// The static mesh a saved component places, for preparing what its own
+/// settings ask for: `None` unless `placed` is a `StaticMeshComponent` that
+/// `wants` something and draws a `.mesh` file of the open project. Other
+/// meshes keep what is derived from them outside what ships, as for
+/// preparation by asset.
+#[cfg(feature = "prepare")]
+pub(crate) fn placed_static_mesh(
+    placed: &asset_preparation::Placed,
+    wants: fn(&StaticMeshComponent) -> bool,
+) -> Result<Option<StaticMeshComponent>, String> {
+    if placed.class_name != "StaticMeshComponent" {
+        return Ok(None);
+    }
+    let component = decode_static_mesh_component(&placed.data)?;
+    let path = component.mesh_asset.as_str().trim();
+    if !wants(&component)
+        || path.is_empty()
+        || component.mesh_asset.generated_content_id().is_some()
+    {
+        return Ok(None);
+    }
+    let root = engine_state::get_project_path().ok_or("no project is open")?;
+    let file = std::path::PathBuf::from(mesh_source(&root, path));
+    // A missing file is the cook's unresolved asset to report.
+    let ships = file.extension().and_then(|e| e.to_str()) == Some("mesh")
+        && engine_fs::virtual_fs::is_file(&file);
+    Ok(ships.then_some(component))
 }
 
 /// `property_written` hook: a reflected write that changed `mesh_asset`

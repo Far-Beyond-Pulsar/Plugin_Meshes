@@ -40,7 +40,7 @@ fn wanted(source_bytes: &[u8], layer: &Layer) -> Wanted {
     Wanted { cook_revision: COOK_REVISION, options_hash: OPTIONS_HASH ^ layer.cook_hash(), source_hash: helio_clade_format::fnv1a64(source_bytes) }
 }
 
-/// The plant's edit layer, `<name>.plantedit` beside the source (the editor writes it): empty when there is
+/// The plant's edit layer, `<name>.plantedit` beside the source: empty when there is
 /// none. A layer that is there and cannot be read is an error, never a silent cook without its edits.
 pub fn layer_of(asset: &Path) -> Result<Layer, String> {
     let path = asset.with_extension(layer::EXTENSION);
@@ -56,7 +56,12 @@ pub fn layer_of(asset: &Path) -> Result<Layer, String> {
 pub fn current_composed(project: Option<&Path>, asset: &Path, source_bytes: &[u8]) -> Option<Vec<u8>> {
     let wanted = wanted(source_bytes, &layer_of(asset).ok()?);
     let store = Store::of(asset, project);
-    let current = |bytes: &[u8]| ComposedPlant::peek(bytes) == Some((wanted.source_hash, COOK_REVISION, helio_vg_build::COOK_REVISION));
+    // The options hash too: a cook stopped between saving the `.clade` and the composed plant leaves one
+    // composed for another edit layer.
+    let current = |bytes: &[u8]| {
+        ComposedPlant::peek(bytes) == Some((wanted.source_hash, COOK_REVISION, helio_vg_build::COOK_REVISION))
+            && ComposedPlant::peek_options_hash(bytes) == wanted.options_hash
+    };
     store.is_current(wanted).then(|| store.composed().read_where(current)).flatten()
 }
 
@@ -123,7 +128,7 @@ pub fn jobs(_task: &TaskContext, project: &Path, asset: &Path) -> Result<Vec<Job
 pub fn rebuild(project: &Path, asset: &Path) -> Result<asset_preparation::Ticket, String> {
     let bytes = engine_fs::virtual_fs::read_file(asset).map_err(|e| format!("{}: {e}", asset.display()))?;
     asset_preparation::retry_failed();
-    Ok(asset_preparation::request(cook_job(project, asset, bytes, true)?))
+    Ok(asset_preparation::request(cook_job(project, asset, bytes, true)?).asked())
 }
 
 /// The cook of the source `bytes` at `asset`; `again`: also the levels a current `.clade` already holds.
@@ -135,6 +140,7 @@ fn cook_job(project: &Path, asset: &Path, bytes: Vec<u8>, again: bool) -> Result
     let report_store = store.report();
     let name = asset.file_stem().map_or_else(String::new, |s| s.to_string_lossy().into_owned());
     let path = asset.to_path_buf();
+    let input = bytes.len() as u64;
     Ok(Job::new(format!("clade:{:016x}:{COOK_REVISION}:{:016x}:{}", wanted.source_hash, wanted.options_hash, helio_vg_build::COOK_REVISION), if layer.cook_hash() == 0 { format!("Prepare Clade: {name}") } else { format!("Prepare Clade: {name} (edited)") }, move |task| {
         task.set_phase("Reading the source");
         let source = PlantSource::decode(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -155,6 +161,11 @@ fn cook_job(project: &Path, asset: &Path, bytes: Vec<u8>, again: bool) -> Result
                 job.unknown_materials = notes.unknown_materials.clone();
                 if !notes.orphans.is_empty() || !notes.unknown_materials.is_empty() {
                     tracing::warn!("clade: {} edit layer: {} edits found no placement, {} material overrides name no material", path.display(), notes.orphans.len(), notes.unknown_materials.len());
+                }
+                // Stored in the cooked plant, but a composed plant draws with the mesh's section materials.
+                let undrawn = layer.materials.iter().filter(|m| m.alpha_cutoff.is_some() || m.two_sided.is_some()).count();
+                if undrawn != 0 {
+                    task.warn(&format!("{undrawn} material overrides set an alpha cutoff or two-sided: the viewport and the game draw with the mesh section's material, which these do not change (a `section` override picks another)"));
                 }
                 if task.is_cancelled() {
                     return Ok(());
@@ -181,7 +192,8 @@ fn cook_job(project: &Path, asset: &Path, bytes: Vec<u8>, again: bool) -> Result
             return Ok(());
         }
         task.set_phase("Building the hierarchy above the pieces (prototypes, proxy, mean look)");
-        let (composed, hierarchy) = crate::clade_vg_cook::cook(&plant).map_err(|e| format!("{}: {e}", path.display()))?;
+        let (mut composed, hierarchy) = crate::clade_vg_cook::cook(&plant).map_err(|e| format!("{}: {e}", path.display()))?;
+        composed.section_overrides = layer.section_overrides();
         if task.is_cancelled() {
             return Ok(());
         }
@@ -233,7 +245,9 @@ fn cook_job(project: &Path, asset: &Path, bytes: Vec<u8>, again: bool) -> Result
             saved.display()
         );
         Ok(())
-    }))
+    })
+    .touches(asset)
+    .input_bytes(input))
 }
 
 #[cfg(test)]
@@ -241,6 +255,46 @@ mod tests {
     use super::*;
     use crate::clade_vg::{PlantProxy, PrototypeAsset};
     use helio_clade_build::report::GateFailure;
+
+    /// A stored plant is current only for the edit layer it was cooked with: a changed `section`
+    /// alone, and a composed plant left behind by a stopped cook, both make it stale.
+    #[test]
+    fn a_changed_edit_layer_makes_the_stored_plant_stale() {
+        use helio_clade_build::layer::{encode, MaterialOverride};
+        use helio_clade_format::cooked::Clade;
+
+        let dir = std::env::temp_dir().join(format!("clade_layer_current_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("plant.plantsrc");
+        let bytes = b"source".to_vec();
+        let layer = |section| Layer { materials: vec![MaterialOverride { material: 1, section: Some(section), ..Default::default() }], ..Layer::default() };
+        let write_layer = |l: &Layer| std::fs::write(source.with_extension(layer::EXTENSION), encode(l).unwrap()).unwrap();
+        let store = Store::of(&source, None);
+        let clade = |options_hash| {
+            let plant = Clade { cook_revision: COOK_REVISION, source_hash: helio_clade_format::fnv1a64(&bytes), options_hash, tuning: helio_clade_format::thinning::PlantTuning::NONE, materials: Vec::new(), meshes: Vec::new(), prototypes: Vec::new(), placements: Vec::new() };
+            std::fs::write(&store.beside, plant.encode().unwrap()).unwrap();
+        };
+        let composed = |options_hash| {
+            let plant = ComposedPlant { source_hash: helio_clade_format::fnv1a64(&bytes), clade_cook: COOK_REVISION, vg_cook: helio_vg_build::COOK_REVISION, options_hash, ..Default::default() };
+            std::fs::write(store.composed().beside, plant.encode()).unwrap();
+        };
+
+        write_layer(&layer(0));
+        let first = layer(0).cook_hash();
+        assert_ne!(first, 0, "a section override is part of the key");
+        assert_ne!(first, layer(1).cook_hash());
+        clade(first);
+        composed(first);
+        assert!(current_composed(None, &source, &bytes).is_some());
+        write_layer(&layer(1));
+        assert!(current_composed(None, &source, &bytes).is_none(), "the layer changed");
+        // The `.clade` cooked again, the composed plant not yet.
+        clade(layer(1).cook_hash());
+        assert!(current_composed(None, &source, &bytes).is_none(), "composed for the old layer");
+        composed(layer(1).cook_hash());
+        assert!(current_composed(None, &source, &bytes).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// A stored plant tells its own verdict: a prototype with many roots, no proxy and no mean look
     /// are the failures a cook of it reported, under the same keys; one that has all three passes.

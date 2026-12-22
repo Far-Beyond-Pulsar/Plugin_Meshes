@@ -194,11 +194,27 @@ pub struct OwnedSection {
     pub bucket: crate::ShadingBucket,
 }
 
-/// What the host resolved of one [`OwnedGeometryWant`]: its sections, in order.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// An owned mesh whole, where its geometry lies in the pools: what an owner needs that draws every
+/// triangle itself with a surface of its own (a cable made of a mesh).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OwnedMesh {
+    /// The first of its [`Self::index_count`] indices in [`crate::MESH_INDICES`].
+    pub first_index: u32,
+    pub index_count: u32,
+    /// What an index counts from in [`crate::MESH_VERTICES`].
+    pub base_vertex: i32,
+    /// The box its vertices fill, in its own space.
+    pub min: [f32; 3],
+    pub max: [f32; 3],
+}
+
+/// What the host resolved of one [`OwnedGeometryWant`].
+#[derive(Clone, Debug, PartialEq)]
 pub struct OwnedGeometryInfo {
+    pub mesh: OwnedMesh,
     /// The row of the first section in [`OWNED_GEOMETRY_SECTIONS`].
     pub section_first: u32,
+    /// Its sections, in order.
     pub sections: Arc<[OwnedSection]>,
 }
 
@@ -208,6 +224,7 @@ struct OwnedWantState {
     composed: bool,
     info: Mutex<Option<Arc<OwnedGeometryInfo>>>,
     revision: std::sync::atomic::AtomicU64,
+    plant_ready: std::sync::atomic::AtomicBool,
 }
 
 /// One mesh an owner without a mesh entity draws as real geometry (stored foliage: plants in a
@@ -228,6 +245,7 @@ impl OwnedGeometryWant {
             composed: false,
             info: Mutex::new(None),
             revision: std::sync::atomic::AtomicU64::new(0),
+            plant_ready: std::sync::atomic::AtomicBool::new(false),
         }))
     }
 
@@ -241,6 +259,7 @@ impl OwnedGeometryWant {
             composed: true,
             info: Mutex::new(None),
             revision: std::sync::atomic::AtomicU64::new(0),
+            plant_ready: std::sync::atomic::AtomicBool::new(false),
         }))
     }
 
@@ -280,6 +299,17 @@ impl OwnedGeometryWant {
             *held = info;
             self.0.revision.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
+    }
+
+    /// Whether the host has this mesh's composed plant resident and in its rows: an owner that
+    /// switches to drawing Clades keeps drawing what it drew before until then.
+    pub fn plant_ready(&self) -> bool {
+        self.0.plant_ready.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The host's side: records whether the plant is drawn from its rows.
+    pub fn set_plant_ready(&self, ready: bool) {
+        self.0.plant_ready.store(ready, std::sync::atomic::Ordering::Release);
     }
 
     /// Whether `other` is this very want.

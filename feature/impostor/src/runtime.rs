@@ -48,12 +48,16 @@ pub struct SlotView {
     pub source: AtlasSource,
     /// This renderer's textures, once a pass has made or found them.
     pub gpu: Option<Arc<AtlasGpu>>,
+    /// The [`AtlasSource::version`] `gpu` is of: behind `source`'s while a
+    /// replacement comes up.
+    pub gpu_version: u64,
 }
 
 struct Slot {
     content: u128,
     source: AtlasSource,
     gpu: Option<Arc<AtlasGpu>>,
+    gpu_version: u64,
     /// Every texel is on the device: the atlas may be drawn.
     resident: bool,
 }
@@ -75,11 +79,17 @@ struct State {
     cast_shadows: Option<bool>,
     count_pixels: bool,
     traced_shadows: bool,
+    traced_in_captures: bool,
     traced_rate: u32,
     /// The first sun cascade the traced casters leave.
     traced_first_cascade: u32,
     /// A traced grid cell's side (m); 0 until the settings apply.
     traced_cell_metres: f32,
+    /// Whether the host asks what the views sample ([`crate::demand`]).
+    demand_wanted: bool,
+    /// The widest each content was drawn, in pixels, since the host last
+    /// took it.
+    demand: HashMap<u128, u32>,
     /// Bake batches in a submission; 0: [`crate::bake::BATCHES_PER_SUBMISSION`].
     bake_batches: u32,
     /// Batches to trace, oldest first.
@@ -146,19 +156,49 @@ impl ImpostorRuntime {
         let kept = state.slots[slot as usize]
             .take()
             .filter(|old| old.source.version == source.version);
-        let (gpu, resident, data) = match kept {
-            Some(old) => (old.gpu, old.resident, source.data.or(old.source.data)),
-            None => (None, false, source.data),
+        let (gpu, gpu_version, resident, data) = match kept {
+            Some(old) => (
+                old.gpu,
+                old.gpu_version,
+                old.resident,
+                source.data.or(old.source.data),
+            ),
+            None => (None, 0, false, source.data),
         };
         state.slots[slot as usize] = Some(Slot {
             content,
             source: AtlasSource { data, ..source },
             gpu,
+            gpu_version,
             resident,
         });
         state.by_content.insert(content, slot);
         state.revision += 1;
         Some(slot)
+    }
+
+    /// Draws `source` in place of what `content` has (the same atlas at
+    /// another resolution) once it is on the device, keeping what is drawn
+    /// until then: no frame goes without it. False when `content` has none.
+    pub fn replace(&self, content: u128, source: AtlasSource) -> bool {
+        let mut state = self.state();
+        let State {
+            slots,
+            by_content,
+            revision,
+            ..
+        } = &mut *state;
+        let Some(slot) = by_content
+            .get(&content)
+            .and_then(|slot| slots[*slot as usize].as_mut())
+        else {
+            return false;
+        };
+        if slot.source.version != source.version {
+            slot.source = source;
+            *revision += 1;
+        }
+        true
     }
 
     pub fn remove(&self, content: u128) {
@@ -188,6 +228,15 @@ impl ImpostorRuntime {
 
     pub fn set_traced_shadows(&self, traced: bool) {
         self.state().traced_shadows = traced;
+    }
+
+    /// Whether captures (reflections) trace too.
+    pub fn traced_in_captures(&self) -> bool {
+        self.state().traced_in_captures
+    }
+
+    pub fn set_traced_in_captures(&self, traced: bool) {
+        self.state().traced_in_captures = traced;
     }
 
     /// Pixels of a 2x2 per traced ray: 1 or 4 (a side of 1 or 2).
@@ -267,6 +316,7 @@ impl ImpostorRuntime {
                     content: s.content,
                     source: s.source.clone(),
                     gpu: s.gpu.clone(),
+                    gpu_version: s.gpu_version,
                 })
             })
             .collect()
@@ -290,9 +340,70 @@ impl ImpostorRuntime {
             .and_then(|slot| slots[*slot as usize].as_mut())
             .filter(|slot| slot.source.version == version)
         {
-            slot.gpu = Some(gpu);
+            // A replacement coming up leaves what is drawn in place.
+            if !slot.resident {
+                slot.gpu = Some(gpu);
+                slot.gpu_version = version;
+            }
             slot.source.data = None;
         }
+    }
+
+    /// `gpu`, the replacement of `content`'s atlas of `version`, has every
+    /// texel and is drawn now.
+    pub(crate) fn swapped(&self, content: u128, version: u64, gpu: Arc<AtlasGpu>) {
+        let mut state = self.state();
+        let State {
+            slots,
+            by_content,
+            revision,
+            ..
+        } = &mut *state;
+        if let Some(slot) = by_content
+            .get(&content)
+            .and_then(|slot| slots[*slot as usize].as_mut())
+            .filter(|slot| slot.source.version == version && slot.gpu_version != version)
+        {
+            slot.gpu = Some(gpu);
+            slot.gpu_version = version;
+            slot.source.data = None;
+            slot.resident = true;
+            *revision += 1;
+        }
+    }
+
+    /// Whether the frames measure what they sample of each atlas.
+    pub fn demand_wanted(&self) -> bool {
+        self.state().demand_wanted
+    }
+
+    /// Set by the host: only while the atlases may not all fit their budget,
+    /// so that a project without one pays nothing.
+    pub fn set_demand_wanted(&self, wanted: bool) {
+        let mut state = self.state();
+        state.demand_wanted = wanted;
+        if !wanted {
+            state.demand.clear();
+        }
+    }
+
+    /// A frame's readback: `widest[slot]` is one more than the widest the
+    /// slot's atlas was drawn, in pixels; 0: not drawn.
+    pub fn record_demand(&self, widest: &[u32]) {
+        let mut state = self.state();
+        let State { slots, demand, .. } = &mut *state;
+        for (slot, &pixels) in slots.iter().zip(widest) {
+            let Some(slot) = slot.as_ref().filter(|_| pixels > 0) else {
+                continue;
+            };
+            let held = demand.entry(slot.content).or_default();
+            *held = (*held).max(pixels);
+        }
+    }
+
+    /// The widest each content was drawn, in pixels, since the last call.
+    pub fn take_demand(&self) -> HashMap<u128, u32> {
+        std::mem::take(&mut self.state().demand)
     }
 
     /// `content`'s atlas of `version` has every texel on the device: its
@@ -438,6 +549,7 @@ mod tests {
                 radius: 1.0,
                 bounds_min: -glam::Vec3::ONE,
                 bounds_max: glam::Vec3::ONE,
+                emissive: 0.0,
             },
             levels: Vec::new(),
         }))
@@ -527,6 +639,33 @@ mod tests {
         assert_eq!(runtime.ready().len(), 1);
         runtime.insert(1, source(8)).unwrap();
         assert!(runtime.ready().is_empty());
+    }
+
+    #[test]
+    fn a_replacement_keeps_the_atlas_drawn_until_it_is_up() {
+        let runtime = ImpostorRuntime::default();
+        assert!(!runtime.replace(1, source(2)), "nothing to replace");
+        runtime.insert(1, source(1)).unwrap();
+        runtime.mark_resident(1, 1);
+        let before = runtime.revision();
+        assert!(runtime.replace(1, source(2)));
+        assert_eq!(runtime.ready().len(), 1, "never missing");
+        assert_eq!(runtime.revision(), before + 1);
+        let slot = runtime.slots().into_iter().flatten().next().unwrap();
+        assert_eq!(slot.source.version, 2);
+    }
+
+    #[test]
+    fn demand_is_the_widest_of_the_frames_since_it_was_taken() {
+        let runtime = ImpostorRuntime::default();
+        runtime.insert(10, source(1)).unwrap();
+        runtime.insert(11, source(1)).unwrap();
+        runtime.record_demand(&[40, 0]);
+        runtime.record_demand(&[20, 0, 99]);
+        let demand = runtime.take_demand();
+        assert_eq!(demand.len(), 1);
+        assert_eq!(demand[&10], 40);
+        assert!(runtime.take_demand().is_empty());
     }
 
     #[test]

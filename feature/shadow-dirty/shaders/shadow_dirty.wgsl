@@ -2,6 +2,7 @@
 //!use mesh_frustum
 //!use mesh_draw_rows
 //!use mesh_skinning
+//!use mesh_skin_reach
 //!use frame_ray_stream
 const MAX_FACES: u32 = 1536u;
 
@@ -60,6 +61,11 @@ struct Previous { bounds:vec4f, hash:vec4u }
 /// `mesh_skinning` snippet; this pass reads no vertex of it.)
 @group(0) @binding(14) var<storage, read> skin_cache_rows: array<SkinCacheRow>;
 @group(0) @binding(15) var<storage, read> skin_cache: array<SkinnedVertex>;
+
+/// The skinned casters a shadow can reach (`SKIN_SHADOW_REACH`): listed by
+/// `detect` while the skin cache asks, marked by `faces`, read back by the
+/// cache. A stand-in of one entry (never asked) without skinned meshes.
+@group(0) @binding(16) var<storage, read_write> skin_reach: SkinReach;
 
 /// Live draw calls in `movable_draws` this frame.
 fn movable_count()->u32 { return batch_counts[2]; }
@@ -192,6 +198,16 @@ fn detect(@builtin(global_invocation_id) gid:vec3u) {
         let center=(space*vec4f(inst.bounds.xyz,1)).xyz;
         let radius=inst.bounds.w*max(length(space[0].xyz),max(length(space[1].xyz),length(space[2].xyz)));
         lo=min(lo,center-vec3f(radius));hi=max(hi,center+vec3f(radius));
+        // Listed whether it changed or not: a still caster a face reaches
+        // must stay skinned.
+        if (inst.flags&INSTANCE_FLAG_SKINNED)!=0u && skin_reach.enabled!=0u {
+            let entry=atomicAdd(&skin_reach.count,1u);
+            if entry<arrayLength(&skin_reach.entries) {
+                skin_reach.entries[entry].sphere=vec4f(center,radius);
+                skin_reach.entries[entry].mesh_id=inst.mesh_id;
+                atomicStore(&skin_reach.entries[entry].hit,0u);
+            }
+        }
     }
     var bounds=vec4f(0);
     if draw.instance_count>0u {bounds=vec4f((lo+hi)*0.5,length(hi-lo)*0.5);}
@@ -222,9 +238,16 @@ fn faces(@builtin(global_invocation_id) gid:vec3u) {
         atomicStore(&face_geom_count[2u*MAX_FACES+f],transmissive_count());
     }
     let n=min(atomicLoad(&changed_count[0]),arrayLength(&changed));
-    if n==0u || shadow_matrices[f].atlas.z==0.0 {return;}
+    let casters_listed=min(atomicLoad(&skin_reach.count),arrayLength(&skin_reach.entries));
+    if (n==0u && casters_listed==0u) || shadow_matrices[f].atlas.z==0.0 {return;}
     let m=shadow_matrices[f].mat;
     let planes=extract_frustum_planes(m);
+    // Which skinned casters this face draws: their shadows are on screen.
+    for(var i=0u;i<casters_listed;i++) {
+        if atomicLoad(&skin_reach.entries[i].hit)!=0u {continue;}
+        let sphere=skin_reach.entries[i].sphere;
+        if sphere_vs_frustum(sphere.xyz,sphere.w,planes) {atomicStore(&skin_reach.entries[i].hit,1u);}
+    }
     var pages=vec2u(0u);
     var touched=false;
     for(var i=0u;i<n;i++) {

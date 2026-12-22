@@ -35,12 +35,78 @@ pub const TRANSPARENT_PROGRAM: &str = include_str!("../shaders/transparent.wgsl"
 pub const OIT_ACCUMULATION: &str = "mesh_transparency_accumulation";
 pub const OIT_TRANSMITTANCE: &str = "mesh_transparency_transmittance";
 pub const OIT_REFRACTION: &str = "mesh_transparency_refraction";
-/// The nearest back face of the transparent surfaces (depth): where light
-/// entering a glass body leaves it.
-pub const OIT_GLASS_BACK: &str = "mesh_transparency_glass_back";
-/// The second back face (depth), with `TransparencySettings::concave_glass`:
-/// where light that entered a concave glass body again leaves it.
-pub const OIT_GLASS_BACK_SECOND: &str = "mesh_transparency_glass_back_second";
+/// The glass back faces' interpolated normals (their depths are in a
+/// `Depth32Float` beside them).
+const GLASS_NORMAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;
+
+/// The glass back faces ([`TransparentPass`] owns them): a depth and a normal
+/// image of one layer, two with concave glass. Made only while the scene has
+/// glass, 8 bytes a pixel a layer.
+struct GlassBack {
+    size: [u32; 2],
+    /// Every layer, as the transparent surfaces read them.
+    depth: wgpu::TextureView,
+    normals: wgpu::TextureView,
+    /// Layer 0 alone, as the second back faces' pass reads it while it writes
+    /// layer 1.
+    first_depth: wgpu::TextureView,
+    /// Each layer's attachments: depth, normal.
+    layers: Vec<(wgpu::TextureView, wgpu::TextureView)>,
+}
+
+impl GlassBack {
+    fn new(device: &wgpu::Device, size: [u32; 2], layers: u32) -> Self {
+        let texture = |label, format| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: size[0],
+                    height: size[1],
+                    depth_or_array_layers: layers,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+        };
+        let depth = texture(
+            "Transparent glass back depth",
+            wgpu::TextureFormat::Depth32Float,
+        );
+        let normals = texture("Transparent glass back normals", GLASS_NORMAL_FORMAT);
+        let layer = |texture: &wgpu::Texture, layer| {
+            texture.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2),
+                base_array_layer: layer,
+                array_layer_count: Some(1),
+                ..Default::default()
+            })
+        };
+        Self {
+            size,
+            depth: array_view(&depth, 0, layers),
+            normals: array_view(&normals, 0, layers),
+            first_depth: array_view(&depth, 0, 1),
+            layers: (0..layers)
+                .map(|index| (layer(&depth, index), layer(&normals, index)))
+                .collect(),
+        }
+    }
+}
+
+/// An array view of `count` layers from `first`.
+fn array_view(texture: &wgpu::Texture, first: u32, count: u32) -> wgpu::TextureView {
+    texture.create_view(&wgpu::TextureViewDescriptor {
+        dimension: Some(wgpu::TextureViewDimension::D2Array),
+        base_array_layer: first,
+        array_layer_count: Some(count),
+        ..Default::default()
+    })
+}
 const ACCUMULATION_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const TRANSMITTANCE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const REFRACTION_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -77,6 +143,8 @@ pub fn program_snippets(shadowed: bool) -> Vec<helio_core::shader::ShaderSnippet
         helio_frame_api::lighting::sky::SKY_TABLE_SNIPPET,
         helio_frame_api::lighting::sky::SURFACE_AMBIENT_SNIPPET,
         helio_frame_api::lighting::sky::SKY_RADIANCE_SNIPPET,
+        // The octahedral normal map the back faces' normals are stored in.
+        helio_frame_api::lighting::indirect_occlusion::SNIPPET,
     ];
     if shadowed {
         snippets.extend([
@@ -194,9 +262,14 @@ pub struct TransparentPass {
     /// By (reversed winding, second layer).
     back_pipelines: helio_core::compile::Variants<(bool, bool), helio_core::shader::DeferredRender>,
     back_layout: wgpu::PipelineLayout,
-    /// Bound as the glass back faces where the pass has drawn none (the
-    /// feedback role).
+    /// The glass back faces, while the scene has glass.
+    glass_back: Option<GlassBack>,
+    /// Whether the materials hold a glass row.
+    glass: helio_core::SceneBufferLiveness,
+    /// Bound as the glass back faces and their normals where there are none:
+    /// 1x1, one layer, depth 0 (sky), which reads as "no back face".
     no_glass_back: wgpu::TextureView,
+    no_glass_normals: wgpu::TextureView,
     /// The material variants' pipelines, compiled off the frame.
     pipelines: helio_core::compile::Variants<RadiantShaderKey, helio_core::shader::DeferredRender>,
     /// [`TRANSPARENT_PROGRAM`] with the media composite.
@@ -373,12 +446,12 @@ impl TransparentPass {
                 texture_entry(
                     10,
                     wgpu::TextureSampleType::Depth,
-                    wgpu::TextureViewDimension::D2,
+                    wgpu::TextureViewDimension::D2Array,
                 ),
                 texture_entry(
                     11,
-                    wgpu::TextureSampleType::Depth,
-                    wgpu::TextureViewDimension::D2,
+                    wgpu::TextureSampleType::Uint,
+                    wgpu::TextureViewDimension::D2Array,
                 ),
                 // Terrain sun-occlusion clipmap frame uniform (`//!use sun_occlusion`).
                 sky_entry(12, helio_light_api::SUN_OCCLUSION_FRAME_BYTES),
@@ -389,22 +462,24 @@ impl TransparentPass {
             bind_group_layouts: &[Some(&bgl_0)],
             immediate_size: 0,
         });
-        let no_glass_back = device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some("Transparent: no glass back faces"),
-                size: wgpu::Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Depth32Float,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            })
-            .create_view(&Default::default());
+        let [no_glass_back, no_glass_normals] =
+            [wgpu::TextureFormat::Depth32Float, GLASS_NORMAL_FORMAT].map(|format| {
+                let texture = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("Transparent: no glass back faces"),
+                    size: wgpu::Extent3d {
+                        width: 1,
+                        height: 1,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                });
+                array_view(&texture, 0, 1)
+            });
         let no_sky_radiance = helio_frame_api::lighting::sky::sky_radiance_stand_in(device);
         let sky_radiance_sampler = helio_frame_api::lighting::sky::sky_radiance_sampler(device);
         let no_sky = [
@@ -597,7 +672,10 @@ impl TransparentPass {
             settings: TransparencySettings::default(),
             back_pipelines: Default::default(),
             back_layout,
+            glass_back: None,
+            glass: helio_core::SceneBufferLiveness::with_row_predicate(row_is_glass),
             no_glass_back,
+            no_glass_normals,
             shadows,
             media: None,
             medium_layout,
@@ -655,7 +733,7 @@ impl TransparentPass {
             &device.limits(),
             Self::FRAGMENT_STORAGE_BUFFERS,
             // The medium's volume, the sky's radiance, the frame's depth, the
-            // glass back faces (two layers), and the terrain sun occlusion map.
+            // glass back faces (depth and normals), and the terrain sun occlusion map.
             table + 6,
         )
     }
@@ -1217,16 +1295,8 @@ impl RenderPass for TransparentPass {
         if self.role == helio_mats::ProgramRole::Feedback {
             return &[];
         }
-        let mut writes = Vec::with_capacity(3);
-        writes.extend([
-            OIT_ACCUMULATION,
-            OIT_TRANSMITTANCE,
-            OIT_REFRACTION,
-            OIT_GLASS_BACK,
-        ]);
-        if self.settings.concave_glass {
-            writes.push(OIT_GLASS_BACK_SECOND);
-        }
+        let mut writes = Vec::with_capacity(4);
+        writes.extend([OIT_ACCUMULATION, OIT_TRANSMITTANCE, OIT_REFRACTION]);
         if self.reactive_mask {
             writes.push(helio_frame_api::color::REACTIVE_MASK);
         }
@@ -1257,10 +1327,6 @@ impl RenderPass for TransparentPass {
             REFRACTION_FORMAT,
             ResourceSize::MatchSurface,
         );
-        builder.write_depth(OIT_GLASS_BACK, ResourceSize::MatchSurface);
-        if self.settings.concave_glass {
-            builder.write_depth(OIT_GLASS_BACK_SECOND, ResourceSize::MatchSurface);
-        }
         if self.reactive_mask {
             builder.write_color_raw(
                 helio_frame_api::color::REACTIVE_MASK,
@@ -1290,6 +1356,14 @@ impl RenderPass for TransparentPass {
     }
 
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
+        if self.role == helio_mats::ProgramRole::Shading {
+            // Read back only when the material rows change.
+            self.glass.update(
+                ctx.device,
+                ctx.queue,
+                ctx.scene_buffers.get(helio_mats::MATERIALS.key()),
+            );
+        }
         // The environment's ambient, as the opaque lighting takes it.
         let (ambient_color, ambient_intensity) = ctx
             .registry
@@ -1353,6 +1427,9 @@ impl RenderPass for TransparentPass {
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
+        if !self.scene_has_glass(ctx) {
+            self.release_glass_back();
+        }
         let drew = self.record(ctx)?;
         self.drew_layers = drew;
         if !drew && self.role == helio_mats::ProgramRole::Shading {
@@ -1445,9 +1522,47 @@ impl TransparentPass {
         }
     }
 
+    /// Whether the scene's materials hold glass: scene content, not what is
+    /// on screen. The last read-back answer while a changed table's is on its
+    /// way, and no before the first, so a scene without glass never allocates;
+    /// glass that appears is drawn unmeasured (no back face) for those frames.
+    fn scene_has_glass(&self, ctx: &PassContext) -> bool {
+        ctx.scene_buffers
+            .get(helio_mats::MATERIALS.key())
+            .and_then(|materials| {
+                self.glass
+                    .answer(materials)
+                    .or_else(|| self.glass.last_answer())
+            })
+            .unwrap_or(false)
+    }
+
+    /// The glass back faces at `size`, made or remade.
+    fn glass_back_for(&mut self, device: &wgpu::Device, size: [u32; 2]) {
+        let layers = if self.settings.concave_glass { 2 } else { 1 };
+        if self
+            .glass_back
+            .as_ref()
+            .is_none_or(|back| back.size != size || back.layers.len() != layers)
+        {
+            self.release_glass_back();
+            self.glass_back = Some(GlassBack::new(device, size, layers as u32));
+        }
+    }
+
+    /// Frees the glass back faces, with the bind groups that hold their views.
+    fn release_glass_back(&mut self) {
+        if self.glass_back.take().is_some() {
+            self.bind_group = None;
+            self.back_bind_group = None;
+            self.back_second_bind_group = None;
+            self.bind_group_key = None;
+        }
+    }
+
     /// Starts compiling the back-face pipelines (one a winding: `reversed`
-    /// for mirrored instances): the program's vertex stage, depth only,
-    /// front faces culled, the nearest back face kept.
+    /// for mirrored instances): the program's vertex stage, the back face's
+    /// depth and normal, front faces culled, the nearest back face kept.
     fn request_back_face_pipelines(&mut self, device: &wgpu::Device) {
         let layers: &[bool] = if self.settings.concave_glass {
             &[false, true]
@@ -1508,11 +1623,19 @@ impl TransparentPass {
                                 ],
                             },
                             // The second layer keeps only back faces behind the first.
-                            fragment: second.then(|| wgpu::FragmentState {
+                            fragment: Some(wgpu::FragmentState {
                                 module: &module,
-                                entry_point: Some("fs_glass_back_second"),
+                                entry_point: Some(if second {
+                                    "fs_glass_back_second"
+                                } else {
+                                    "fs_glass_back"
+                                }),
                                 compilation_options: Default::default(),
-                                targets: &[],
+                                targets: &[Some(wgpu::ColorTargetState {
+                                    format: GLASS_NORMAL_FORMAT,
+                                    blend: None,
+                                    write_mask: wgpu::ColorWrites::ALL,
+                                })],
                             }),
                             primitive: wgpu::PrimitiveState {
                                 topology: wgpu::PrimitiveTopology::TriangleList,
@@ -1759,32 +1882,30 @@ impl TransparentPass {
                 helio_frame_api::lighting::sky::SKY_RADIANCE,
             ))
             .map_or_else(|| self.no_sky_radiance.clone(), |view| (*view).clone());
-        // The glass back faces this pass draws (the feedback role draws none).
-        let glass_back = if feedback {
-            self.no_glass_back.clone()
-        } else {
-            ctx.registry
-                .get::<&wgpu::TextureView>(helio_core::ResourceKey::new(OIT_GLASS_BACK))
-                .map_or_else(|| self.no_glass_back.clone(), |view| (*view).clone())
-        };
-        let glass_back_second = if feedback || !self.settings.concave_glass {
-            self.no_glass_back.clone()
-        } else {
-            ctx.registry
-                .get::<&wgpu::TextureView>(helio_core::ResourceKey::new(OIT_GLASS_BACK_SECOND))
-                .map_or_else(|| self.no_glass_back.clone(), |view| (*view).clone())
-        };
+        // Read before the pass changes itself: the bindings may borrow its stand-in.
+        let feedback_origin = material_textures.feedback_origin;
+        // The glass back faces this pass draws, while the scene has glass (the
+        // feedback role draws none).
+        let glass = !feedback && self.scene_has_glass(ctx);
+        if glass {
+            self.glass_back_for(ctx.device, [ctx.width, ctx.height]);
+        }
+        let back = self.glass_back.as_ref();
+        let glass_back = back.map_or_else(|| self.no_glass_back.clone(), |back| back.depth.clone());
+        let glass_normals = back.map_or_else(
+            || self.no_glass_normals.clone(),
+            |back| back.normals.clone(),
+        );
+        let first_depth = back.map_or_else(
+            || self.no_glass_back.clone(),
+            |back| back.first_depth.clone(),
+        );
         let bg0_key = (
             bg0_key,
-            [
-                sky_radiance,
-                ctx.depth.clone(),
-                glass_back,
-                glass_back_second,
-            ],
+            [sky_radiance, ctx.depth.clone(), glass_back, glass_normals],
         );
         if self.bind_group_key.as_ref() != Some(&bg0_key) {
-            let group = |glass_back: &wgpu::TextureView, second: &wgpu::TextureView| {
+            let group = |glass_back: &wgpu::TextureView, normals: &wgpu::TextureView| {
                 ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("Transparent BG 0"),
                     layout: &self.bind_group_layout_0,
@@ -1835,7 +1956,7 @@ impl TransparentPass {
                         },
                         wgpu::BindGroupEntry {
                             binding: 11,
-                            resource: wgpu::BindingResource::TextureView(second),
+                            resource: wgpu::BindingResource::TextureView(normals),
                         },
                         wgpu::BindGroupEntry {
                             binding: 12,
@@ -1847,8 +1968,8 @@ impl TransparentPass {
             self.bind_group = Some(group(&bg0_key.1[2], &bg0_key.1[3]));
             // The back faces' passes write the glass back faces: their groups
             // bind the stand-in where they write.
-            self.back_bind_group = Some(group(&self.no_glass_back, &self.no_glass_back));
-            self.back_second_bind_group = Some(group(&bg0_key.1[2], &self.no_glass_back));
+            self.back_bind_group = Some(group(&self.no_glass_back, &self.no_glass_normals));
+            self.back_second_bind_group = Some(group(&first_depth, &self.no_glass_normals));
             self.bind_group_key = Some(bg0_key);
         }
 
@@ -1900,7 +2021,6 @@ impl TransparentPass {
                 ),
             )
             .clone();
-        let feedback_origin = material_textures.feedback_origin;
         let shadow_group = self
             .shadows
             .as_mut()
@@ -1909,63 +2029,22 @@ impl TransparentPass {
         let device = ctx.device.clone();
         let registry = ctx.registry;
         let (width, height) = (ctx.width, ctx.height);
-        if !feedback {
+        if glass {
             // The back faces first: where light that entered a glass body
-            // leaves it (`transparent_glass_path`).
-            let back = ctx
-                .registry
-                .get::<&wgpu::TextureView>(helio_core::ResourceKey::new(OIT_GLASS_BACK))
-                .map(|view| (*view).clone())
-                .ok_or_else(|| helio_core::Error::ResourceNotFound(OIT_GLASS_BACK.to_string()))?;
+            // leaves it (`transparent_glass_path`); with concave glass, then
+            // the second ones, behind the first.
             self.request_back_face_pipelines(&device);
-            let pipelines =
-                [false, true].map(|reversed| self.back_pipelines.ready(&(reversed, false)));
-            let descriptor = wgpu::RenderPassDescriptor {
-                label: Some("Transparent back faces"),
-                color_attachments: &[],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &back,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(helio_core::depth::CLEAR),
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            };
-            let mut rp = ctx.begin_render_pass(&descriptor);
-            rp.set_bind_group(0, self.back_bind_group.as_ref().unwrap(), &[]);
-            rp.set_vertex_buffer(0, vertices.slice(..));
-            rp.set_vertex_buffer(1, slots.slice(..));
-            rp.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
-            for (index, segment) in segments.in_bucket(helio_mesh_api::ShadingBucket::Transparent) {
-                let reversed =
-                    helio_mesh_api::front_face(wgpu::FrontFace::Ccw, segment.raster_flags())
-                        != wgpu::FrontFace::Ccw;
-                if let Some(pipeline) = &pipelines[usize::from(reversed)] {
-                    rp.set_pipeline(pipeline);
-                    segments.draw(&mut rp, index);
-                }
-            }
-            drop(rp);
-            if self.settings.concave_glass {
-                // The second back faces: behind the first (concave bodies).
-                let second = ctx
-                    .registry
-                    .get::<&wgpu::TextureView>(helio_core::ResourceKey::new(OIT_GLASS_BACK_SECOND))
-                    .map(|view| (*view).clone())
-                    .ok_or_else(|| {
-                        helio_core::Error::ResourceNotFound(OIT_GLASS_BACK_SECOND.to_string())
-                    })?;
+            let back = self.glass_back.as_ref().expect("made above");
+            for (layer, (depth, normals)) in back.layers.iter().enumerate() {
+                let second = layer > 0;
                 let pipelines =
-                    [false, true].map(|reversed| self.back_pipelines.ready(&(reversed, true)));
+                    [false, true].map(|reversed| self.back_pipelines.ready(&(reversed, second)));
+                let attachments = cleared(normals);
                 let descriptor = wgpu::RenderPassDescriptor {
-                    label: Some("Transparent second back faces"),
-                    color_attachments: &[],
+                    label: Some("Transparent back faces"),
+                    color_attachments: &attachments,
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &second,
+                        view: depth,
                         depth_ops: Some(wgpu::Operations {
                             load: wgpu::LoadOp::Clear(helio_core::depth::CLEAR),
                             store: wgpu::StoreOp::Store,
@@ -1976,8 +2055,13 @@ impl TransparentPass {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 };
+                let group = if second {
+                    &self.back_second_bind_group
+                } else {
+                    &self.back_bind_group
+                };
                 let mut rp = ctx.begin_render_pass(&descriptor);
-                rp.set_bind_group(0, self.back_second_bind_group.as_ref().unwrap(), &[]);
+                rp.set_bind_group(0, group.as_ref().unwrap(), &[]);
                 rp.set_vertex_buffer(0, vertices.slice(..));
                 rp.set_vertex_buffer(1, slots.slice(..));
                 rp.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
