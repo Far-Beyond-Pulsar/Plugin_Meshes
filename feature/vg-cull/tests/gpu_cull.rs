@@ -2587,6 +2587,215 @@ fn a_forced_level_draws_that_level_of_every_piece_whatever_its_error() {
     assert!(coarser_chain_end > 0 && coarser_chain_end < at_level, "only the chain's roots: {coarser_chain_end}");
 }
 
+// ── The report and the forced level against the draw lists ──────────────────
+// Ground truth is what the GPU wrote to the bins and the CPU twins of the part rules, never the
+// report's own words.
+
+/// `MP_KIND_FOLIAGE`: the part is thinned by its size.
+const PART_FOLIAGE: u32 = 4;
+
+/// [`scene`] with one part row a cluster (row = the cluster's index in the DAG), each at its
+/// cluster's level and of one of three sizes: never thinned near, thinned a little, thinned hard.
+fn one_part_per_cluster() -> (Scene, Vec<helio_vg_format::composed::ComposedPart>) {
+    use helio_vg_format::composed::{ComposedPart, KIND_LEVEL_SHIFT};
+    let mut s = scene(false);
+    let parts = (0..s.dag.clusters.len())
+        .map(|i| {
+            s.dag.clusters[i].flags |= (i as u32) << GpuCluster::PART_SHIFT;
+            ComposedPart {
+                radius: [20.0, 1.2, 0.05][i % 3],
+                piece: i as u32,
+                kind: PART_FOLIAGE | s.dag.level[i] << KIND_LEVEL_SHIFT,
+                level_widen: 1.0,
+                ..Default::default()
+            }
+        })
+        .collect();
+    (s, parts)
+}
+
+fn composed_parts_scene(
+    g: &Gpu,
+    s: &Scene,
+    parts: &[helio_vg_format::composed::ComposedPart],
+    tuning: [f32; 8],
+    forced: u32,
+) -> Composed {
+    use helio_vg_format::composed::ComposedHeader;
+    let mut c = composed_scene_with(g, s, PART_FOLIAGE, forced, tuning);
+    let header = ComposedHeader { tuning, forced_level: forced, ..Default::default() };
+    let mut table: Vec<u8> = bytemuck::bytes_of(&header).to_vec();
+    table.extend_from_slice(bytemuck::cast_slice(parts));
+    c.parts = buf(g, "a row per cluster", &table);
+    c
+}
+
+/// One frame at `eye` with no history of an earlier view.
+fn composed_drawn(g: &Gpu, c: &Composed, report: bool, eye: [f32; 3]) -> PhaseOut {
+    let mut core = composed_core(g, report);
+    composed_frame(g, &mut core, c, [1.0e7, 0.0, 300.0]);
+    composed_frame(g, &mut core, c, eye)
+}
+
+/// The drawn (instance, cluster slot) pairs, whatever their bin.
+fn drawn_clusters(out: &PhaseOut) -> BTreeSet<(u32, u32)> {
+    out.items.iter().map(|&(i, slot, _)| (i, slot)).collect()
+}
+
+/// The view-projection [`set_camera`] writes, as columns.
+fn view_projection(eye: [f32; 3]) -> [[f32; 4]; 4] {
+    let eye_v = glam::Vec3::from(eye);
+    let view = glam::camera::rh::view::look_at_mat4(eye_v, glam::Vec3::new(eye[0], 0.0, 0.0), glam::Vec3::Y);
+    (helio_core::depth::perspective(FOV, W as f32 / H as f32, 0.1) * view).to_cols_array_2d()
+}
+
+#[test]
+fn every_counter_of_the_clade_report_matches_what_was_drawn() {
+    use helio_vg_format::composed::{part_placed, part_survives, ComposedHeader};
+    use helio_vg_format::report::{CladeFrameReport, ENLARGED_MIN, ENLARGED_MORE, LEVELS};
+    let Some(g) = gpu() else {
+        eprintln!("skipping vg-cull GPU test: no adapter");
+        return;
+    };
+    let (s, parts) = one_part_per_cluster();
+    // Thinning off, then parts under 20 px thinned and enlarged up to 4 times.
+    let whole = [1.0, 1.0, 0.0, 4.0, 0.0, 0.0, 1.0, 0.0];
+    let thinning = [1.0, 1.0, 20.0, 4.0, 0.0, 0.0, 1.0, 0.0];
+    let header = ComposedHeader { tuning: thinning, ..Default::default() };
+    let (mut plain_seen, mut enlarged_seen, mut more_seen, mut thinned_seen) = (0, 0, 0, 0);
+    let mut levels_seen = BTreeSet::new();
+    for eye in [[31.0, 0.0, 300.0], [31.0, 0.0, 1500.0], [31.0, 0.0, 4000.0]] {
+        // Every cluster of the cut: all of the scene's visible instances lie inside the frustum.
+        let cut = drawn_clusters(&composed_drawn(&g, &composed_parts_scene(&g, &s, &parts, whole, 0), false, eye));
+        let out = composed_drawn(&g, &composed_parts_scene(&g, &s, &parts, thinning, 0), true, eye);
+        let drawn = drawn_clusters(&out);
+        assert!(!drawn.is_empty() && drawn.is_subset(&cut));
+
+        let vp = view_projection(eye);
+        let mut want = CladeFrameReport::default();
+        let mut triangles = 0;
+        for &(inst, slot) in &cut {
+            let index = s.dag.index_of(slot);
+            let matrix = s.instances[inst as usize].matrix;
+            let m: [[f32; 4]; 4] = std::array::from_fn(|c| std::array::from_fn(|r| matrix[c * 4 + r]));
+            let part = &parts[index];
+            let survives = part_survives(&header, 0, part, &m, &vp, H as f32);
+            assert_eq!(drawn.contains(&(inst, slot)), survives, "eye {eye:?}: cluster {index} of instance {inst}");
+            if !survives {
+                want.clusters_thinned += 1;
+                continue;
+            }
+            let level = (s.dag.level[index] as usize).min(LEVELS - 1);
+            let tris = s.dag.clusters[index].counts_material & 0xff;
+            levels_seen.insert(level);
+            triangles += tris;
+            want.level_clusters[level] += 1;
+            want.level_triangles[level] += tris;
+            want.clusters_kept += 1;
+            // No axis: the enlargement is the same every way, the first diagonal term.
+            let grow = part_placed(&header, 0, part, &m, &vp, H as f32).expect("survives")[0][0];
+            if grow > ENLARGED_MORE {
+                want.clusters_enlarged_more += 1;
+            } else if grow > ENLARGED_MIN {
+                want.clusters_enlarged += 1;
+            }
+        }
+        want.instances_walked = cut.iter().map(|&(inst, _)| inst).collect::<BTreeSet<_>>().len() as u32;
+        assert_eq!(want.instances_walked, 2, "the third instance is outside the frustum");
+        assert_eq!(report_of(&out), want, "eye {eye:?}");
+        assert_eq!(out.state[stats_index(stats::EMITTED)] as usize, drawn.len());
+        assert_eq!(out.state[stats_index(stats::TRIANGLES)], triangles);
+
+        thinned_seen += want.clusters_thinned;
+        enlarged_seen += want.clusters_enlarged;
+        more_seen += want.clusters_enlarged_more;
+        plain_seen += want.clusters_kept - want.clusters_enlarged - want.clusters_enlarged_more;
+    }
+    // The scene exercises every bucket, or the comparisons above would prove less than they say.
+    assert!(plain_seen > 0 && enlarged_seen > 0 && more_seen > 0 && thinned_seen > 0, "{plain_seen} {enlarged_seen} {more_seen} {thinned_seen}");
+    assert!(levels_seen.len() >= 2, "{levels_seen:?}");
+}
+
+#[test]
+fn the_clade_report_counts_the_instances_it_does_not_walk() {
+    use helio_vg_format::report::CladeFrameReport;
+    let Some(g) = gpu() else {
+        eprintln!("skipping vg-cull GPU test: no adapter");
+        return;
+    };
+    let (mut s, parts) = one_part_per_cluster();
+    let whole = [1.0, 1.0, 0.0, 4.0, 0.0, 0.0, 1.0, 0.0];
+
+    // No asset is resident: every instance that reaches the cull is counted as not ready.
+    let c = composed_parts_scene(&g, &s, &parts, whole, 0);
+    g.queue.write_buffer(&c.res.bases, 12, bytemuck::bytes_of(&0u32));
+    let out = composed_drawn(&g, &c, true, [31.0, 0.0, 300.0]);
+    assert!(out.items.is_empty());
+    assert_eq!(report_of(&out), CladeFrameReport { instances_not_ready: s.instances.len() as u32, ..Default::default() });
+
+    // Impostors take the instances narrower than the switch, before any frustum test.
+    for i in &mut s.instances {
+        i.inst.flags |= INST_IMPOSTOR;
+    }
+    let eye = [31.0, 0.0, 2000.0];
+    let switch = helio_mesh_api::ImpostorSwitch { pixels: 512.0, dissolve_band: 0.0 };
+    let c = composed_parts_scene(&g, &s, &parts, whole, 0);
+    let mut core = VgCullCore::new(
+        &g.device,
+        VgCullConfig {
+            two_phase_occlusion: false,
+            initial_bin_capacity: 4096,
+            tile_density_limit: 0.0,
+            prefetch_factor: 1.0,
+            report: true,
+            impostor_switch: switch,
+            ..Default::default()
+        },
+    );
+    composed_frame(&g, &mut core, &c, [1.0e7, 0.0, 300.0]);
+    let out = composed_frame(&g, &mut core, &c, eye);
+    let projection_y = set_camera(&g, &c.res, eye).proj_y;
+    let taken = s
+        .instances
+        .iter()
+        .filter(|i| {
+            let centre = glam::Vec3::new(i.matrix[12], i.matrix[13], i.matrix[14]);
+            let distance = centre.distance(glam::Vec3::from(eye));
+            helio_mesh_api::impostor_takes(distance, 300.0 * i.scale(), projection_y, H as f32, switch)
+        })
+        .count() as u32;
+    assert!(taken > 0 && (taken as usize) < s.instances.len(), "{taken} taken: the eye must split them");
+    let report = report_of(&out);
+    let walked = out.items.iter().map(|&(i, ..)| i).collect::<BTreeSet<_>>().len() as u32;
+    assert_eq!(report.instances_impostor, taken);
+    assert_eq!(report.instances_walked, walked);
+    assert_eq!(report.instances_not_ready, 0);
+}
+
+#[test]
+fn a_forced_level_draws_exactly_that_level_and_the_shorter_chains_ends() {
+    let Some(g) = gpu() else {
+        eprintln!("skipping vg-cull GPU test: no adapter");
+        return;
+    };
+    let (s, parts) = one_part_per_cluster();
+    let whole = [1.0, 1.0, 0.0, 4.0, 0.0, 0.0, 1.0, 0.0];
+    let coarsest = *s.dag.level.iter().max().expect("levels");
+    for forced in 0..=coarsest + 1 {
+        let out = composed_drawn(&g, &composed_parts_scene(&g, &s, &parts, whole, forced + 1), false, [31.0, 0.0, 300.0]);
+        // Instances 0 and 1 are wholly in the frustum, instance 2 wholly outside.
+        let want: BTreeSet<(u32, u32)> = (0..2)
+            .flat_map(|inst| (0..s.dag.clusters.len()).map(move |i| (inst, i)))
+            .filter(|&(_, i)| {
+                s.dag.level[i] == forced || (s.dag.level[i] < forced && s.dag.clusters[i].parent_error == f32::INFINITY)
+            })
+            .map(|(inst, i)| (inst, s.dag.slot_of(i)))
+            .collect();
+        assert!(!want.is_empty());
+        assert_eq!(drawn_clusters(&out), want, "forced level {forced}");
+    }
+}
+
 // ── The instance stage, counted seeding, bounded work and the two-pass run ──
 
 fn statx(out: &PhaseOut, i: u32) -> u32 {
