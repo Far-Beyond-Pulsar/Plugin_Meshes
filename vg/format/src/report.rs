@@ -15,6 +15,10 @@
 //!   this frame (`composed::cluster_survives`; it is not emitted), else kept once it passes
 //!   occlusion, and then its lead part (its first) is enlarged by under 2x or by more. A count of
 //!   clusters, not of individual parts: a kept cluster may hold thinned ones.
+//!
+//! A level or kept count is taken where a cluster passes the tests, before it takes a bin entry: in a
+//! frame whose bins overflow (`stats::VISIBLE_OVERFLOW`, until they grow) the report counts the
+//! clusters that found no room as well as the drawn ones.
 
 /// Levels the report keeps apart.
 pub const LEVELS: usize = 8;

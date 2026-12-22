@@ -434,6 +434,9 @@ pub fn cook(plant: &Clade) -> Result<(ComposedPlant, HierarchyReport), String> {
         source_hash: plant.source_hash,
         clade_cook: plant.cook_revision,
         vg_cook: helio_vg_build::COOK_REVISION,
+        options_hash: plant.options_hash,
+        // The layer's, which the caller has (`crate::clade_prepare`).
+        section_overrides: Vec::new(),
         material_foliage: foliage,
         prototypes,
         placements,
