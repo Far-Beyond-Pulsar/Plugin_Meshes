@@ -27,7 +27,15 @@ fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
 
 #[test]
 fn a_graph_not_ready_is_reported_not_stood_in_for() {
-    let Some((device, queue)) = gpu() else { return };
+    let Some((device, queue)) = gpu() else {
+        use std::io::Write;
+        // Not `eprintln!`: the harness captures it, and a skip must show.
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED (no GPU adapter): a_graph_not_ready_is_reported_not_stood_in_for"
+        );
+        return;
+    };
     let programs = Arc::new(HitPrograms::new(&device, &queue, None));
     let graph = MaterialProgram {
         template: 0,

@@ -8,8 +8,83 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::Arc;
 
-use helio_mesh_api::{RayInstance, RAY_INSTANCE_GROUND, RAY_INSTANCE_MASKED, RAY_SPACE_SLOTS};
+use helio_mats::{MaterialProgram, MaterialPrograms};
+use helio_mesh_api::{RAY_INSTANCE_GROUND, RAY_INSTANCE_MASKED, RAY_SPACE_SLOTS, RayInstance};
+
+/// The programs the traced meshes' rows name (`RAY_PROGRAMS`), those in use
+/// alone. A program no row names any more is released
+/// ([`Self::release_unused`]): a material since repaired or removed neither
+/// counts against the programs an evaluation takes nor keeps an exact stream
+/// waiting for it.
+#[derive(Default)]
+pub(crate) struct RayPrograms {
+    list: Arc<MaterialPrograms>,
+    /// Rows naming each index (past its end: none).
+    uses: Vec<u32>,
+    /// Some program past the table-driven one may have no row left.
+    unused: bool,
+}
+
+impl RayPrograms {
+    pub(crate) fn list(&self) -> &Arc<MaterialPrograms> {
+        &self.list
+    }
+
+    /// `program`'s index, for one more row naming it.
+    pub(crate) fn acquire(&mut self, program: MaterialProgram) -> u32 {
+        let found = self.list.programs().iter().position(|p| *p == program);
+        let index = match found {
+            Some(index) => index,
+            None => Arc::make_mut(&mut self.list).index(program) as usize,
+        };
+        if self.uses.len() <= index {
+            self.uses.resize(index + 1, 0);
+        }
+        self.uses[index] += 1;
+        index as u32
+    }
+
+    /// One row naming `index` is gone.
+    pub(crate) fn release(&mut self, index: u32) {
+        if let Some(uses) = self.uses.get_mut(index as usize) {
+            *uses = uses.saturating_sub(1);
+            self.unused |= *uses == 0 && index != 0;
+        }
+    }
+
+    /// Drops the programs no row names, if there are any: then each old
+    /// index's new one (a dropped program's: the table-driven one's), for
+    /// whoever holds an index to follow.
+    pub(crate) fn release_unused(&mut self) -> Option<Vec<u32>> {
+        if !std::mem::take(&mut self.unused) {
+            return None;
+        }
+        let mut list = MaterialPrograms::default();
+        let mut uses = vec![self.uses.first().copied().unwrap_or(0)];
+        let remap: Vec<u32> = self
+            .list
+            .programs()
+            .iter()
+            .enumerate()
+            .map(|(old, program)| {
+                let rows = self.uses.get(old).copied().unwrap_or(0);
+                if old == 0 || rows == 0 {
+                    return 0;
+                }
+                uses.push(rows);
+                list.index(*program)
+            })
+            .collect();
+        if list.programs().len() == self.list.programs().len() {
+            return None;
+        }
+        self.list = Arc::new(list);
+        self.uses = uses;
+        Some(remap)
+    }
+}
 
 pub(crate) struct RayTable {
     rows: Vec<RayInstance>,
@@ -77,7 +152,8 @@ impl RayTable {
             Some(first) => first as usize,
             None => {
                 let first = self.rows.len();
-                self.rows.resize(first + rows.len(), bytemuck::Zeroable::zeroed());
+                self.rows
+                    .resize(first + rows.len(), bytemuck::Zeroable::zeroed());
                 first
             }
         };
@@ -118,6 +194,18 @@ impl RayTable {
         for at in first as usize..first as usize + count {
             self.rows[at].instance = slot as u32;
             self.changed_rows.push(at);
+        }
+    }
+
+    /// The programs were renumbered ([`RayPrograms::release_unused`]): every
+    /// row follows, `remap[old]` its new index.
+    pub(crate) fn remap_programs(&mut self, remap: &[u32]) {
+        for (at, row) in self.rows.iter_mut().enumerate() {
+            let program = remap.get(row.program as usize).copied().unwrap_or(0);
+            if row.program != program {
+                row.program = program;
+                self.changed_rows.push(at);
+            }
         }
     }
 
@@ -226,5 +314,118 @@ mod tests {
         let mut changed = vec![7, 1, 2, 3, 2, 500, 900];
         assert_eq!(runs(&mut changed, 900), [1..8, 500..501]);
         assert!(changed.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod program_tests {
+    use super::*;
+    use helio_frame_api::rays::stream::{SurfaceDetail, TracerId};
+    use helio_pass_mesh_rays::{HitPrograms, MeshHitSurfaces, Unevaluated};
+
+    fn graph(graph_hash: u64) -> MaterialProgram {
+        MaterialProgram {
+            template: 0,
+            graph_hash,
+        }
+    }
+
+    /// A program no row names any more leaves the list, and the rows follow.
+    #[test]
+    fn an_unused_program_is_released_and_the_rows_follow() {
+        let (old, new) = (graph(1), graph(2));
+        let mut programs = RayPrograms::default();
+        assert_eq!(programs.acquire(MaterialProgram::TABLE), 0);
+        let row = programs.acquire(old);
+        let shared = programs.acquire(old);
+        assert_eq!((row, shared), (1, 1));
+        // One of its two rows gone: it stays.
+        programs.release(row);
+        assert_eq!(programs.release_unused(), None);
+        // Its material replaced: released, the new one takes its place.
+        programs.release(shared);
+        let repaired = programs.acquire(new);
+        let remap = programs.release_unused().expect("a program left");
+        assert_eq!(remap, [0, 0, 1]);
+        assert_eq!(programs.list().programs(), [MaterialProgram::TABLE, new]);
+
+        let mut table = RayTable::default();
+        let rows = [RayInstance {
+            program: repaired,
+            ..bytemuck::Zeroable::zeroed()
+        }];
+        let first = table.add(&rows, 0) as usize;
+        table.remap_programs(&remap);
+        assert_eq!(table.rows()[first].program, 1);
+        // The row's index still releases its program.
+        programs.release(1);
+        assert_eq!(programs.release_unused(), Some(vec![0, 0]));
+        assert_eq!(programs.list().programs(), [MaterialProgram::TABLE]);
+    }
+
+    /// A material graph that does not compile holds an exact evaluation (the
+    /// reference path tracer's) until the material is repaired: its program
+    /// is released with the rows that named it.
+    #[test]
+    fn a_repaired_material_ends_the_hold_of_its_broken_program() {
+        let Some((device, queue)) = device() else {
+            use std::io::Write;
+            // Not `eprintln!`: the harness captures it, and a skip must show.
+            let _ = writeln!(
+                std::io::stderr(),
+                "SKIPPED (no GPU adapter): a_repaired_material_ends_the_hold_of_its_broken_program"
+            );
+            return;
+        };
+        let (broken, repaired) = (graph(0x2224_0b0b), graph(0x2224_900d));
+        helio_mats::register_graph_source(broken.graph_hash, "not a material graph".into());
+        helio_mats::register_graph_source(repaired.graph_hash, String::new());
+        let hit_programs = Arc::new(HitPrograms::new(&device, &queue, None));
+        let mut surfaces = MeshHitSurfaces::new(
+            &device,
+            hit_programs.clone(),
+            SurfaceDetail::Full,
+            TracerId(1),
+        )
+        .exact();
+        let mut evaluate = |programs: &RayPrograms| {
+            let write = |buffer: &wgpu::Buffer, offset: u64, bytes: &[u8]| {
+                queue.write_buffer(buffer, offset, bytes)
+            };
+            // Asked, compiled (a test has no frames to wait over), asked.
+            surfaces.set_programs(&device, Some(programs.list()), write);
+            hit_programs.wait();
+            surfaces.set_programs(&device, Some(programs.list()), write)
+        };
+
+        let mut programs = RayPrograms::default();
+        let row = programs.acquire(broken);
+        assert!(matches!(evaluate(&programs), Some(Unevaluated::Never(_))));
+
+        // The repair is a new program; the mesh is traced again with it.
+        programs.release(row);
+        programs.acquire(repaired);
+        // Until the old one is released it still holds.
+        assert!(matches!(evaluate(&programs), Some(Unevaluated::Never(_))));
+        programs.release_unused().expect("the broken program left");
+        assert_eq!(evaluate(&programs), None);
+    }
+
+    /// A device as the material table is bound on it (none without an
+    /// adapter).
+    fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
+        let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
+        let limits = adapter.limits();
+        let bindless = adapter.features() & helio_mats::BINDLESS_MATERIAL_FEATURES;
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: bindless,
+            required_limits: wgpu::Limits {
+                max_buffer_size: limits.max_buffer_size.min(u32::MAX as u64),
+                ..limits
+            },
+            ..Default::default()
+        }))
+        .ok()
     }
 }
