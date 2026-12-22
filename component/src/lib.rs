@@ -55,6 +55,7 @@ pub mod clade_view;
 #[cfg(feature = "prepare")]
 pub mod clade_vg_cook;
 pub mod import;
+mod lod_findings;
 pub mod mesh_cache;
 pub mod mesh_files;
 pub mod mesh_materials;

@@ -480,7 +480,7 @@ fn skeletal_mesh_draw_dispatch(
             first_index: section.first_index,
             index_count: section.index_count,
             material_slot: 0,
-            _pad: 0,
+            material_key: 0,
             bounds: [0.0; 4],
         })
         .collect::<Vec<_>>();

@@ -7,7 +7,8 @@ struct Section {
     index_count: u32,
     // The mesh's material slot (an index of its material rows).
     material_slot: u32,
-    _pad: u32,
+    // The slot's name hashed (`meshes_component::material_key`), 0 for none.
+    material_key: u32,
     // The section's local bounding sphere; a zero radius means the instance's.
     bounds: array<f32, 4>,
 }
