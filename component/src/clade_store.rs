@@ -651,7 +651,9 @@ mod deriving {
         let key = format!("clade-derive:{:016x}:{bytes}:{modified}:{DERIVE_REVISION}:{COOK_REVISION}", helio_clade_format::fnv1a64(source.path.to_string_lossy().as_bytes()));
         let title = format!("Derive Clade source: {}", source.mesh.file_name().map_or_else(|| source.name.clone(), |n| n.to_string_lossy().into_owned()));
         let (project, mesh, name) = (project.to_path_buf(), source.mesh.clone(), source.name.clone());
-        Some(asset_preparation::request(asset_preparation::Job::new(key, title, move |task| run(task, &project, &mesh, &name))))
+        let file = mesh.clone();
+        let job = asset_preparation::Job::new(key, title, move |task| run(task, &project, &mesh, &name));
+        Some(asset_preparation::request(job.touches(&file).input_bytes(bytes)))
     }
 }
 

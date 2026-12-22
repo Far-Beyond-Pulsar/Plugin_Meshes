@@ -18,7 +18,7 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -59,15 +59,38 @@ pub(crate) fn job(
     materials: u128,
 ) -> Job {
     let content = identity(&mesh).map_or(0, |identity| baked_with(identity, &options).content);
+    let file = PathBuf::from(mesh.mesh_asset.as_str());
     Job::new(
         format!("impostor:{content:032x}:{materials:032x}"),
         format!("Prepare impostor: {}", name(&mesh)),
         move |task| {
+            let _turn = gpu_turn(task)?;
             let mut stage = Stage::new(mesh)?;
             let ready = stage.load(task, &options)?;
             bake(task, &mut stage, &ready, &options)
         },
     )
+    .exclusive(GPU_GROUP)
+    .touches(&file)
+}
+
+/// Preparations that use the device take turns: two bakes at once would hold
+/// two meshes and their textures in video memory.
+const GPU_GROUP: &str = "gpu";
+
+/// The device, for one preparation at a time. A job declares [`GPU_GROUP`] too,
+/// so that it is not started just to wait here; this covers what a preparer
+/// loads to see what is needed.
+fn gpu_turn(task: &TaskContext) -> Result<parking_lot::MutexGuard<'static, ()>, String> {
+    static DEVICE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    loop {
+        if let Some(turn) = DEVICE.try_lock_for(Duration::from_millis(100)) {
+            return Ok(turn);
+        }
+        if task.is_cancelled() {
+            return Err("cancelled".into());
+        }
+    }
 }
 
 /// What the `.mesh` file at `asset` of `project` needs: nothing unless its
@@ -106,8 +129,11 @@ pub fn placed_jobs(
 /// The bake `mesh`, with its materials, is missing.
 fn mesh_jobs(task: &TaskContext, mesh: StaticMeshComponent) -> Result<Vec<Job>, String> {
     let options = settings().options;
+    let file = PathBuf::from(mesh.mesh_asset.as_str());
+    let turn = gpu_turn(task)?;
     let mut stage = Stage::new(mesh)?;
     let ready = stage.load(task, &options)?;
+    drop(turn);
     let Some(identity) = ready.identity else {
         // Not eligible (blended, deforming, no geometry): it draws itself.
         return Ok(Vec::new());
@@ -121,8 +147,13 @@ fn mesh_jobs(task: &TaskContext, mesh: StaticMeshComponent) -> Result<Vec<Job>, 
             identity.content, identity.materials
         ),
         format!("Prepare impostor: {}", stage.name),
-        move |task| bake(task, &mut stage, &ready, &options),
-    )])
+        move |task| {
+            let _turn = gpu_turn(task)?;
+            bake(task, &mut stage, &ready, &options)
+        },
+    )
+    .exclusive(GPU_GROUP)
+    .touches(&file)])
 }
 
 fn settings() -> helio_pass_impostor::ImpostorBakeSettings {
