@@ -36,8 +36,6 @@
 //! job (T10). See [`VgShadeInputs`] for the contract with the cull/raster
 //! crates and `helio_vg_format::DECODE_WGSL` for the vertex decode.
 
-#![allow(clippy::disallowed_methods)]
-
 pub mod cpu_ref;
 mod debug;
 pub mod graph;
