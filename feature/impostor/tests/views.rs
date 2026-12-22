@@ -121,7 +121,9 @@ fn every_view_program_builds_on_the_editors_backends() {
                     ..Default::default()
                 },
                 &stats,
+                true,
             );
+            helio_pass_impostor::HullBuilder::new(device);
         })
         .unwrap_or_else(|error| panic!("{backend:?}: {error}"));
         for target in [

@@ -476,6 +476,8 @@ pub struct DrawDebugKit {
     pub(crate) far_pipeline: wgpu::RenderPipeline,
     /// The far bands of sources that write the hexagon's vertex count.
     pub(crate) hexagon_pipeline: wgpu::RenderPipeline,
+    /// The near bands' outline of the atlases' near hulls, with that setting on.
+    pub(crate) hull_pipeline: Option<wgpu::RenderPipeline>,
     pub(crate) params: wgpu::Buffer,
 }
 
@@ -485,6 +487,7 @@ impl DrawDebugKit {
         view: helio_core::view::ViewDescription,
         march: crate::ImpostorMarch,
         stats: &helio_core::stats::FrameStats,
+        near_hull: bool,
     ) -> Self {
         let vf = wgpu::ShaderStages::VERTEX_FRAGMENT;
         let fragment = wgpu::ShaderStages::FRAGMENT;
@@ -544,17 +547,17 @@ impl DrawDebugKit {
         ));
         let targets = helio_frame_api::gbuffer::color_targets();
         let hexagon = [("IMPOSTOR_FAR_HEXAGON", 1.0)];
-        let make = |entry: &str, cull_mode: Option<wgpu::Face>, far_hexagon: bool| {
+        let make = |layouts: &wgpu::PipelineLayout, entry: &str, cull_mode: Option<wgpu::Face>, vertex: &[(&str, f64)]| {
             helio_core::shader::create_render_pipeline(
                 device,
                 wgpu::RenderPipelineDescriptor {
                     label: Some("Impostor GBuffer Debug"),
-                    layout: Some(&layouts),
+                    layout: Some(layouts),
                     vertex: wgpu::VertexState {
                         module: &module,
                         entry_point: Some(entry),
                         compilation_options: wgpu::PipelineCompilationOptions {
-                            constants: if far_hexagon { &hexagon } else { &[] },
+                            constants: vertex,
                             ..Default::default()
                         },
                         buffers: &[Some(helio_mesh_api::DRAW_SLOT_LAYOUT)],
@@ -586,14 +589,29 @@ impl DrawDebugKit {
                 },
             )
         };
-        let pipeline = make("vs_debug", Some(wgpu::Face::Back), false);
-        let far_pipeline = make("vs_debug_far", None, false);
-        let hexagon_pipeline = make("vs_debug_far", None, true);
+        let pipeline = make(&layouts, "vs_debug", Some(wgpu::Face::Back), &[]);
+        let far_pipeline = make(&layouts, "vs_debug_far", None, &[]);
+        let hexagon_pipeline = make(&layouts, "vs_debug_far", None, &hexagon);
+        let hull_pipeline = near_hull.then(|| {
+            let hulls = crate::hull_layout(device);
+            let with_hulls = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("Impostor GBuffer Debug Hull"),
+                bind_group_layouts: &[Some(&layout), Some(&atlas_layout(device)), Some(&hulls)],
+                immediate_size: 0,
+            });
+            let mut vertex = constants.clone();
+            vertex.push((
+                "IMPOSTOR_HULL_FRONT_CW",
+                f64::from(u8::from(view.front_face() == wgpu::FrontFace::Cw)),
+            ));
+            make(&with_hulls, "vs_debug_hull", Some(wgpu::Face::Back), &vertex)
+        });
         Self {
             layout,
             pipeline,
             far_pipeline,
             hexagon_pipeline,
+            hull_pipeline,
             params: uniform(
                 device,
                 "Impostor GBuffer Debug Params",
@@ -893,7 +911,7 @@ pub fn make_all(
 ) -> std::result::Result<(), String> {
     let view = helio_core::view::ViewDescription::default();
     crate::lazy::try_make(device, |device| {
-        DrawDebugKit::new(device, view, crate::ImpostorMarch::default(), stats)
+        DrawDebugKit::new(device, view, crate::ImpostorMarch::default(), stats, true)
     })?;
     crate::lazy::try_make(device, |device| MarchKit::new(device, view, target))?;
     crate::lazy::try_make(device, |device| BoxKit::new(device, target))?;

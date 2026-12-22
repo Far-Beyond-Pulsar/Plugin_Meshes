@@ -11,7 +11,7 @@ use crate::traced::{
     SharedGrid, SharedImages, SharedTraced, TraceDebugPass, TraceGridPass, TracePass,
 };
 use crate::views::ImpostorDebugPass;
-use crate::settings::{ImpostorDrawDistance, ImpostorFarHexagon, ImpostorFarQuads};
+use crate::settings::{ImpostorDrawDistance, ImpostorFarHexagon, ImpostorFarQuads, ImpostorNearHull};
 use crate::{ImpostorCompute, ImpostorMarch, ImpostorRuntime, ImpostorSettings};
 use helio_frame_api::history;
 
@@ -35,6 +35,11 @@ fn compute_of(env: &helio_feature_api::BuildEnv<'_>) -> ImpostorCompute {
 /// Whether the graph's far proxies are hexagons.
 fn far_hexagon_of(env: &helio_feature_api::BuildEnv<'_>) -> bool {
     env.setting::<ImpostorFarHexagon>().is_some_and(|h| h.0)
+}
+
+/// Whether the graph's near proxies are the atlases' near hulls.
+fn near_hull_of(env: &helio_feature_api::BuildEnv<'_>) -> bool {
+    env.setting::<ImpostorNearHull>().is_some_and(|h| h.0)
 }
 
 /// The graph's impostor draw distance (none without one).
@@ -107,6 +112,7 @@ impl Feature for ImpostorFeature {
                             draw_distance_of(build.env),
                             build.env.stats,
                         )
+                        .with_near_hull(build.env.device, near_hull_of(build.env))
                         .with_sources(offered)
                         .with_sources((*late).clone()),
                     ));
@@ -144,6 +150,7 @@ impl Feature for ImpostorFeature {
                             switch,
                             march_of(build.env),
                             build.env.stats,
+                            near_hull_of(build.env),
                         )
                         .with_compute(build.env.device, compute_of(build.env))
                         .with_sources(sources),
@@ -181,6 +188,7 @@ impl Feature for ImpostorFeature {
                             switch,
                             march_of(build.env),
                             build.env.stats,
+                            near_hull_of(build.env),
                         )
                         .with_compute(build.env.device, compute_of(build.env))
                         .with_sources((*late).clone())
@@ -370,6 +378,7 @@ pub fn with_impostors(
     config.features.insert(ImpostorDrawDistance(settings.draw_distance));
     config.features.insert(ImpostorFarQuads(settings.far_quad_distance));
     config.features.insert(ImpostorFarHexagon(settings.far_hexagon));
+    config.features.insert(ImpostorNearHull(settings.near_hull));
     config.features.insert(crate::settings::ImpostorShadowEarlyDepth(settings.shadow_early_depth));
     config.features.insert(settings.compute);
     config.features.insert(runtime.clone());

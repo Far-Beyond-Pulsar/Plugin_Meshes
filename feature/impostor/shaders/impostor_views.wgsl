@@ -72,6 +72,29 @@ fn impostor_tile_depth(level: u32, view: u32, row: u32) -> u32 {
     return 1u + rows + 2u * ((level * views + view) * IMPOSTOR_TILE_SIDE + row);
 }
 
+// How deep a texel's surface is, in radii: the step of its 8-bit depth and a
+// leaf seen aslant.
+const IMPOSTOR_THICKNESS: f32 = 0.012;
+
+// The near hulls of an atlas (`impostor_hull_build.wgsl` builds them,
+// `impostor_hull_proxy.wgsl` reads them): word 0 is 1 once built, then per
+// level, square block of views and corner cell, a vertex count and three words
+// a vertex (mesh space). `hull.rs`.
+const IMPOSTOR_HULL_LEVELS: u32 = 3u;
+// Block sizes, from `IMPOSTOR_HULL_MIN_BLOCK` views a side.
+const IMPOSTOR_HULL_BLOCKS: u32 = 3u;
+const IMPOSTOR_HULL_MIN_BLOCK: u32 = 2u;
+const IMPOSTOR_HULL_VERTICES: u32 = 48u;
+const IMPOSTOR_HULL_WORDS: u32 = 145u;
+const IMPOSTOR_HULL_UNUSABLE: u32 = 0xffffffffu;
+
+fn impostor_hull_offset(level: u32, block: u32, cell: vec2<u32>) -> u32 {
+    let grid = impostor.grid;
+    let slot = (level * IMPOSTOR_HULL_BLOCKS + block - IMPOSTOR_HULL_MIN_BLOCK) * grid * grid
+        + cell.y * grid + cell.x;
+    return 1u + slot * IMPOSTOR_HULL_WORDS;
+}
+
 // Atlas coordinates of `uv` within view `cell`, kept inside the frame's texel
 // centres so bilinear filtering never reads a neighbouring view.
 fn impostor_atlas_uv(level: u32, cell: vec2<u32>, uv: vec2<f32>) -> vec2<f32> {
@@ -156,13 +179,21 @@ fn impostor_box_range(origin: vec3<f32>, direction: vec3<f32>) -> vec2<f32> {
     return vec2<f32>(max(max(lo.x, lo.y), max(lo.z, 0.0)), min(hi.x, min(hi.y, hi.z)));
 }
 
-// The ray `origin + direction * t` in the frame of view `cell`.
-fn impostor_frame(level: u32, cell: vec2<u32>, origin: vec3<f32>, direction: vec3<f32>) -> ImpostorFrame {
+// The axes of view `cell`: across it, up it and towards its viewer.
+fn impostor_view_basis(cell: vec2<u32>) -> mat3x3<f32> {
     let last = f32(impostor.grid - 1u);
     let f = impostor_oct_decode(impostor.mapping, vec2<f32>(cell) / last);
     let up = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 0.0, -1.0), abs(f.y) > 0.999);
     let right = normalize(cross(up, f));
-    let top = cross(f, right);
+    return mat3x3<f32>(right, cross(f, right), f);
+}
+
+// The ray `origin + direction * t` in the frame of view `cell`.
+fn impostor_frame(level: u32, cell: vec2<u32>, origin: vec3<f32>, direction: vec3<f32>) -> ImpostorFrame {
+    let basis = impostor_view_basis(cell);
+    let right = basis[0];
+    let top = basis[1];
+    let f = basis[2];
     let texel = 2.0 * impostor.radius / f32(impostor.square);
     let half_extent = 0.5 * vec2<f32>(impostor.frame) * texel;
     let scale = 0.5 / half_extent;

@@ -96,6 +96,13 @@ fn vs_debug(@builtin(vertex_index) vertex: u32, @location(15) slot: u32) -> Debu
     return DebugVertexOutput(base.clip, base.instance, slot);
 }
 
+// The near hull's outline with the debug outputs.
+@vertex
+fn vs_debug_hull(@builtin(vertex_index) vertex: u32, @location(15) slot: u32) -> DebugVertexOutput {
+    let base = impostor_hull_vertex(vertex, slot);
+    return DebugVertexOutput(base.clip, base.instance, slot);
+}
+
 // The far rectangle with the debug outputs: the drawer's far bands, counted like the near ones.
 @vertex
 fn vs_debug_far(@builtin(vertex_index) vertex: u32, @location(15) slot: u32) -> DebugVertexOutput {
