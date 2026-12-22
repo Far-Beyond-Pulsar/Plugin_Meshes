@@ -18,7 +18,7 @@ fn shared_mesh_keeps_each_skin_palette_inverse_binds_and_animation_targets() {
         assert_eq!(scene.rigs.len(), 2);
         let a = &scene.rigs[0];
         let b = &scene.rigs[1];
-        assert_eq!((a.source_skin, b.source_skin), (0, 1));
+        assert_eq!((a.source_skin, b.source_skin), (Some(0), Some(1)));
         assert_eq!(a.name, b.name, "skin names are deliberately identical");
         for rig in &scene.rigs {
             assert_eq!(rig.joints.len(), 9);

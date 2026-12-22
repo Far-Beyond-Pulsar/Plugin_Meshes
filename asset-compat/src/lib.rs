@@ -28,7 +28,7 @@ pub use material_converter::{
 };
 pub use mesh_converter::{convert_primitive, convert_vertex};
 pub use rig_converter::{
-    extract_rigs, ImportedBone, ImportedClip, ImportedInterpolation, ImportedJoint, ImportedKey,
+    extract_rigs, unrigged_animations, ImportedBone, ImportedClip, ImportedInterpolation, ImportedJoint, ImportedKey,
     ImportedLod, ImportedRig, ImportedTrack, RigSection, RigVertex,
 };
 pub use scene_converter::{
@@ -41,6 +41,8 @@ use std::path::Path;
 
 /// The option key for [`LoadConfig::repair_stretched_uvs`].
 pub const REPAIR_STRETCHED_UVS: &str = "repair_stretched_uvs";
+/// The option key for [`LoadConfig::rig_node_animations`].
+pub const RIG_NODE_ANIMATIONS: &str = "rig_node_animations";
 
 /// Configuration for asset loading
 /// Re-exports of the Solid3D configurator types, so hosts can build import
@@ -70,6 +72,11 @@ pub struct LoadConfig {
     /// Give triangles whose UVs are collapsed or badly stretched new, box
     /// projected ones. This replaces authored data.
     pub repair_stretched_uvs: bool,
+    /// Give a source with no skin whose animations move mesh nodes a rig
+    /// ([`ConvertedScene::rigs`]): a bone per moving node, each mesh bound
+    /// rigidly to its node. Off, only skins make rigs, and
+    /// [`ConvertedScene::unrigged_animations`] names what was left out.
+    pub rig_node_animations: bool,
 }
 
 impl Default for LoadConfig {
@@ -80,6 +87,7 @@ impl Default for LoadConfig {
             import_scale: glam::Vec3::ONE,
             load_textures: true,
             repair_stretched_uvs: false,
+            rig_node_animations: false,
         }
     }
 }
@@ -116,6 +124,7 @@ impl LoadConfig {
             import_scale: glam::Vec3::splat(scale),
             load_textures: values.bool_or("load_textures", true),
             repair_stretched_uvs: values.bool_or(REPAIR_STRETCHED_UVS, false),
+            rig_node_animations: values.bool_or(RIG_NODE_ANIMATIONS, false),
         }
     }
 }

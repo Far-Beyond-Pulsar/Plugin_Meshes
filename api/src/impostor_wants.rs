@@ -12,13 +12,17 @@
 //! mesh and materials, so an object and an owner share one atlas), has the atlas loaded
 //! or baked, and keeps it while any owner holds a want of it. The key is written into the
 //! want when it is known ([`ImpostorWant::key`]); the owner publishes it to its own
-//! passes, which find the atlas's slot from it in [`crate::IMPOSTOR_READY`].
+//! passes, which find the atlas's slot from it in [`crate::IMPOSTOR_READY`]. The host also
+//! writes the loaded mesh's coarse shape into it ([`ImpostorWant::outline`]), for an owner
+//! that answers rays (a click in the viewport) and holds no geometry of its own.
 //!
 //! The owner's entity going away, or its component being replaced, is the release: the
 //! host counts a mesh's owners and lets its atlas go with the last.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
+use crate::MeshOutline;
 
 /// One mesh an owner wants an impostor atlas of. Clones are the same want.
 #[derive(Clone)]
@@ -29,6 +33,8 @@ struct WantState {
     materials: String,
     key: Mutex<Option<u128>>,
     revision: AtomicU64,
+    /// Its own cell: a reader of outlines (a click) is not a reader of keys (every frame).
+    outline: Mutex<Option<Arc<MeshOutline>>>,
 }
 
 impl ImpostorWant {
@@ -41,6 +47,7 @@ impl ImpostorWant {
             materials: materials.into(),
             key: Mutex::new(None),
             revision: AtomicU64::new(0),
+            outline: Mutex::new(None),
         }))
     }
 
@@ -75,6 +82,17 @@ impl ImpostorWant {
             *held = key;
             self.0.revision.fetch_add(1, Ordering::Release);
         }
+    }
+
+    /// The mesh's coarse shape, once the host has loaded it; `None` until then. It stands
+    /// whether or not the mesh gets an impostor.
+    pub fn outline(&self) -> Option<Arc<MeshOutline>> {
+        self.0.outline.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
+    }
+
+    /// The host's side: records the mesh's outline.
+    pub fn publish_outline(&self, outline: Option<Arc<MeshOutline>>) {
+        *self.0.outline.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = outline;
     }
 
     /// Whether `other` is this very want (not only the same mesh).

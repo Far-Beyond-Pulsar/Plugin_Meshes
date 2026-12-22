@@ -18,7 +18,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
-use helio_mesh_api::{ImpostorWant, ImpostorWants};
+use helio_mesh_api::{ImpostorWant, ImpostorWants, MeshOutline};
 use pulsar_scenedb::{ChangeCursor, ChangeRead, ComponentChange, ComponentChangeKind, Entity, World};
 
 use crate::components::{mesh_asset_id, mesh_asset_residency, MeshAssetPath, StaticMeshComponent};
@@ -27,18 +27,41 @@ use crate::impostor_host::impostor_key;
 /// A mesh asset (project-relative) and its material slots (JSON).
 pub(crate) type SourceKey = (String, String);
 
-/// The mesh of a source as a component outside any world, once loaded.
-type Resolved = Arc<OnceLock<Result<StaticMeshComponent, String>>>;
+/// The mesh of a source, once loaded.
+type Resolved = Arc<OnceLock<Result<LoadedSource, String>>>;
+
+/// A loaded mesh as a component outside any world, and its outline (made with it, on the
+/// worker: it reads every triangle).
+#[derive(Debug)]
+pub(crate) struct LoadedSource {
+    mesh: StaticMeshComponent,
+    outline: Option<Arc<MeshOutline>>,
+}
+
+impl From<StaticMeshComponent> for LoadedSource {
+    fn from(mesh: StaticMeshComponent) -> Self {
+        let position = |index: u32| mesh.vertices.get(index as usize).map(|vertex| vertex.position);
+        let outline = MeshOutline::of_triangles(position, &mesh.indices).map(Arc::new);
+        Self { mesh, outline }
+    }
+}
 
 struct Source {
     resolved: Resolved,
     /// Whether the load has finished, well or not.
     settled: bool,
     key: Option<u128>,
-    /// Every want of this source: each gets the key.
+    /// Every want of this source: each gets the key and the outline.
     wants: Vec<ImpostorWant>,
     /// Owners and how many of their wants name it.
     owners: HashMap<Entity, usize>,
+}
+
+impl Source {
+    /// The mesh's outline, once it has loaded.
+    fn outline(&self) -> Option<Arc<MeshOutline>> {
+        self.resolved.get()?.as_ref().ok()?.outline.clone()
+    }
 }
 
 /// What the owners hold. See the module doc.
@@ -174,8 +197,9 @@ impl Owned {
         if !source.wants.iter().any(|held| held.is(want)) {
             source.wants.push(want.clone());
         }
-        // A source that has resolved already: its key is known.
+        // A source that has resolved already: its key and outline are known.
         want.publish(source.key);
+        want.publish_outline(source.outline());
     }
 
     fn release(&mut self, owner: Entity, want: &ImpostorWant) {
@@ -228,7 +252,7 @@ impl Owned {
             self.unsettled -= 1;
             settled = true;
             source.key = match result {
-                Ok(mesh) => {
+                Ok(LoadedSource { mesh, .. }) => {
                     let key = impostor_key(mesh);
                     if key.is_none() {
                         tracing::warn!(
@@ -245,6 +269,7 @@ impl Owned {
             };
             for want in &source.wants {
                 want.publish(source.key);
+                want.publish_outline(source.outline());
             }
             if let Some(key) = source.key {
                 self.keys.entry(key).or_default().insert(source_key.clone());
@@ -269,7 +294,7 @@ impl Owned {
             .get(&key)?
             .iter()
             .find_map(|source| match self.sources.get(source)?.resolved.get()? {
-                Ok(mesh) => Some(mesh),
+                Ok(loaded) => Some(&loaded.mesh),
                 Err(_) => None,
             })
     }
@@ -336,7 +361,7 @@ fn load_in_background(source: &SourceKey) -> Resolved {
     helio_tasks::submit(
         helio_tasks::JobSpec::new(format!("Load mesh for impostor: {name}")).owner("meshes"),
         move |_task| {
-            let _ = out.set(load_component(&path, &materials));
+            let _ = out.set(load_component(&path, &materials).map(LoadedSource::from));
         },
     );
     cell
@@ -398,10 +423,11 @@ mod tests {
         assert_eq!(owned.sources(), 1);
 
         // The load finishes: both wants hear the key.
-        started.lock().unwrap()[0].1.set(Ok(mesh(7))).unwrap();
+        started.lock().unwrap()[0].1.set(Ok(mesh(7).into())).unwrap();
         assert!(owned.poll());
         let key = a.key().expect("a key");
         assert_eq!(b.key(), Some(key));
+        assert!(a.outline().is_some() && a.outline() == b.outline(), "and the mesh's outline");
         assert!(owned.contains(key) && owned.mesh(key).is_some());
         assert!(!owned.poll(), "nothing is loading: free");
 
@@ -419,7 +445,7 @@ mod tests {
         let (mut owned, started) = manual();
         let path = "retained_test/tree.mesh";
         owned.set_owner(e[0], vec![ImpostorWant::new(path, "")]);
-        started.lock().unwrap()[0].1.set(Ok(mesh(11))).unwrap();
+        started.lock().unwrap()[0].1.set(Ok(mesh(11).into())).unwrap();
         owned.poll();
         drop(owned);
         let key: SourceKey = (path.to_owned(), String::new());
@@ -446,7 +472,7 @@ mod tests {
         let (mut owned, started) = manual();
         let first = ImpostorWant::new("a.mesh", "");
         owned.set_owner(e[0], vec![first.clone()]);
-        started.lock().unwrap()[0].1.set(Ok(mesh(3))).unwrap();
+        started.lock().unwrap()[0].1.set(Ok(mesh(3).into())).unwrap();
         owned.poll();
         let late = ImpostorWant::new("a.mesh", "");
         owned.set_owner(e[1], vec![late.clone()]);
@@ -502,12 +528,14 @@ mod tests {
                 } else {
                     let mut glass = mesh(9);
                     glass.impostor = false;
-                    cell.set(Ok(glass)).unwrap();
+                    cell.set(Ok(glass.into())).unwrap();
                 }
             }
         }
         assert!(owned.poll());
         assert_eq!((missing.key(), blended.key()), (None, None));
+        assert!(missing.outline().is_none(), "nothing loaded");
+        assert!(blended.outline().is_some(), "a mesh that gets no impostor still has a shape");
         assert_eq!(owned.keys().count(), 0);
         assert_eq!(owned.sources(), 2, "still held: released with their owner");
         owned.drop_owner(e[0]);

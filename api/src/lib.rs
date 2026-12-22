@@ -35,6 +35,7 @@ mod impostor_mean;
 mod impostor_sources;
 mod canopy_volumes;
 mod impostor_wants;
+mod mesh_outline;
 mod indirect_draw;
 mod object_batch_frame_data;
 mod owned_composed;
@@ -69,6 +70,7 @@ pub use impostor_sources::{
     IMPOSTOR_FAR_VERTICES, IMPOSTOR_MAX_BANDS, IMPOSTOR_MAX_SLOTS, IMPOSTOR_READY, IMPOSTOR_READY_ROW_BYTES, IMPOSTOR_READY_SNIPPET,
 };
 pub use impostor_wants::{ImpostorWant, ImpostorWants};
+pub use mesh_outline::{MeshOutline, OUTLINE_BANDS};
 pub use canopy_volumes::{volume_within, CanopyVolume, CanopyVolumeSource, CanopyVolumes};
 pub use indirect_draw::{multi_draw_indexed_indirect, GpuDrawCount, DRAW_INDEXED_INDIRECT_STRIDE};
 pub use object_batch_frame_data::{IndirectDispatchArgs, ObjectBatchFrameData};

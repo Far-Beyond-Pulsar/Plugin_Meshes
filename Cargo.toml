@@ -80,6 +80,7 @@ bytemuck = { workspace = true, features = ["derive"] }
 image = { workspace = true }
 helio = { workspace = true }
 helio-core = { workspace = true }
+helio-asset-compat = { workspace = true }
 helio-vg-format = { workspace = true }
 helio-vg-build = { workspace = true }
 helio-pass-object-batch = { workspace = true }
@@ -87,6 +88,7 @@ helio-pass-object-batch = { workspace = true }
 helio-pass-vg-shade = { workspace = true }
 skeletal_assets = { workspace = true }
 engine_state = { workspace = true }
+helio-clade-format = { workspace = true }
 engine_fs = { workspace = true }
 pulsar_scene_model = { workspace = true }
 pulsar_reflection = { workspace = true, features = ["prims-gpui"] }

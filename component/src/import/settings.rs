@@ -22,6 +22,9 @@ const NORMAL_CHOICES: [&str; 2] = ["opengl", "directx"];
 /// Whether badly stretched faces get new UVs. The model conversion reads it
 /// (`helio_asset_compat::LoadConfig`).
 pub use helio_asset_compat::REPAIR_STRETCHED_UVS;
+/// Whether a source without a skin whose animations move its nodes becomes a
+/// rigged model. The model conversion reads it.
+pub use helio_asset_compat::RIG_NODE_ANIMATIONS;
 
 /// The fields these options add to a model format's own.
 pub fn fields() -> Vec<ImportField> {
@@ -62,6 +65,15 @@ pub fn fields() -> Vec<ImportField> {
             "Give faces whose UVs are collapsed or stretched more than 20 to 1 new box \
              projected ones, so their textures do not smear into streaks. Replaces authored \
              UVs: it can leave seams, and misplace a texture meant to be read once.",
+            false,
+        ),
+        mesh_cache::bool_field(
+            RIG_NODE_ANIMATIONS,
+            "Node animations",
+            "Keep the animations of a model without a skin (a door, a landing gear): it \
+             becomes a skeletal mesh whose rigid parts follow their nodes, with one animation \
+             sequence per clip. Off, such a model is a static mesh and its animations are \
+             left out. Models with a skin always keep theirs.",
             false,
         ),
     ]
