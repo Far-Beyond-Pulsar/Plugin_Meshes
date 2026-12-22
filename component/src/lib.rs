@@ -308,6 +308,7 @@ pub fn meshes_read_time(world: &World) -> bool {
     // level load does every frame. Instances are shared, so look at the
     // materials first: with none that reads the clock no mesh can, and the
     // meshes are not walked.
+    profiling::profile_scope!("meshes: animated check");
     let timed = world
         .query::<&helio_mats::instance::MaterialInstanceComponent>()
         .any(|(_, instance)| instance.reads_time());
