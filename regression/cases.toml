@@ -52,13 +52,14 @@ exe = "emissive_scenes"
 package = "meshes-examples"
 gate = false
 timeout_s = 1200
-env = { HELIO_EMISSIVE_SCENE = "tunnel", HELIO_CAPTURE = "{out}/f.png", HELIO_CAPTURE_FRAME = "1500", HELIO_CAPTURE_FRAMES = "32", HELIO_CAPTURE_TIMINGS = "1" }
+env = { HELIO_DEBUG_MODE = "250", HELIO_EMISSIVE_SCENE = "tunnel", HELIO_CAPTURE = "{out}/f.png", HELIO_CAPTURE_FRAME = "1500", HELIO_CAPTURE_FRAMES = "32", HELIO_CAPTURE_TIMINGS = "1" }
 
 [[case.metric]]
 type = "path_traced"
 id = "lit_pt"
 frames = "f_*.png"
 reference = "emitters_path_traced_tunnel"
+max = { mre = 0.1 }
 
 [[case.metric]]
 type = "image"
@@ -117,13 +118,14 @@ cache or the denoiser."""
 exe = "emissive_scenes"
 package = "meshes-examples"
 timeout_s = 1200
-env = { HELIO_EMISSIVE_SCENE = "box", HELIO_CAPTURE = "{out}/f.png", HELIO_CAPTURE_FRAME = "1500", HELIO_CAPTURE_FRAMES = "32", HELIO_CAPTURE_TIMINGS = "1" }
+env = { HELIO_DEBUG_MODE = "250", HELIO_EMISSIVE_SCENE = "box", HELIO_CAPTURE = "{out}/f.png", HELIO_CAPTURE_FRAME = "1500", HELIO_CAPTURE_FRAMES = "32", HELIO_CAPTURE_TIMINGS = "1" }
 
 [[case.metric]]
 type = "path_traced"
 id = "lit_pt"
 frames = "f_*.png"
 reference = "emitter_path_traced_box"
+max = { mre = 0.05 }
 
 [[case.metric]]
 type = "image"
@@ -198,3 +200,4 @@ type = "path_traced"
 id = "lit_pt"
 frames = "f.png"
 reference = "emitter_bsdf_path_traced_box"
+max = { mre = 0.04 }
