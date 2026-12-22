@@ -1128,6 +1128,20 @@ fn read_asset_settings_inner(path: &Path) -> Option<MeshAssetSettings> {
     decode_metadata(&metadata).map(|(_, _, settings)| settings)
 }
 
+/// The local bounds a native `.mesh` file states in its header; its geometry is
+/// not read. `None` for a file that states none: another format, or one written
+/// before the header had them (the next load rewrites it).
+pub fn read_local_bounds(path: &Path) -> Option<MeshLocalBounds> {
+    let mut file = engine_fs::virtual_fs::open_read(path).ok()?;
+    let mut header = [0u8; HEADER_V5];
+    let read = read_up_to(&mut file, &mut header)?;
+    let version = u32::from_le_bytes(header[4..8].try_into().ok()?);
+    if read < HEADER_V5 || &header[0..4] != MAGIC || version != VERSION_WITH_BOUNDS {
+        return None;
+    }
+    read_bounds(&header[HEADER_V4..]).filter(|bounds| bounds.is_valid())
+}
+
 fn read_up_to(reader: &mut impl std::io::Read, buf: &mut [u8]) -> Option<usize> {
     let mut filled = 0;
     while filled < buf.len() {

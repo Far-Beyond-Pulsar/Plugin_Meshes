@@ -64,6 +64,8 @@ mod ray_table;
 pub mod records;
 mod settings_findings;
 pub mod skin_cache;
+/// How far a mesh matters, for a level that streams.
+pub mod streaming;
 pub mod vg_settings;
 pub mod virtual_geometry_host;
 pub mod virtual_geometry_instances;

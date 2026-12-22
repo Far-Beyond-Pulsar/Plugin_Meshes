@@ -35,10 +35,20 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
     // ── Component classes ───────────────────────────────────────────────────
 
     p.components()
-        .class::<StaticMeshComponent>(ClassSpec::default())
+        .class::<StaticMeshComponent>(ClassSpec {
+            streams: Some(meshes_component::streaming::static_mesh_reach),
+            ..ClassSpec::default()
+        })
         .class::<SkeletalMeshComponent>(ClassSpec::default())
-        .class::<LODComponent>(ClassSpec::default())
-        .class::<VirtualGeometryComponent>(ClassSpec::default());
+        // These two tune the object's mesh and reach no further than it.
+        .class::<LODComponent>(ClassSpec {
+            streams: Some(|_| Some(0.0)),
+            ..ClassSpec::default()
+        })
+        .class::<VirtualGeometryComponent>(ClassSpec {
+            streams: Some(|_| Some(0.0)),
+            ..ClassSpec::default()
+        });
 
     // ── Rendering ───────────────────────────────────────────────────────────
 
