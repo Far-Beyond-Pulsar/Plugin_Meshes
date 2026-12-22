@@ -1158,10 +1158,8 @@ pub struct TracePass {
 
 impl TracePass {
     /// The tracer of a capture (a reflection): it reads the grid the frame's
-    /// graph published, keeps no history (one frame's thresholds are its
-    /// coverage) and takes no earlier occluder's term, since what the capture
-    /// inherits under [`DIRECTIONAL_VISIBILITY`] and [`history::PIXELS`] is
-    /// the requester's screen, not its own.
+    /// graph published and keeps no history (one frame's thresholds are its
+    /// coverage).
     pub fn for_capture(
         runtime: ImpostorRuntime,
         draws: SharedDraws,
@@ -1230,9 +1228,9 @@ impl RenderPass for TracePass {
             }
         } else {
             builder.read_optional(history::PIXELS);
-            // An earlier occluder's term, which this one multiplies.
-            builder.read_optional(DIRECTIONAL_VISIBILITY);
         }
+        // An earlier occluder's term, which this one multiplies.
+        builder.read_optional(DIRECTIONAL_VISIBILITY);
     }
 
     fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
@@ -1389,10 +1387,7 @@ impl RenderPass for TracePass {
             _pad: 0,
         };
         ctx.write_buffer(&kit.screen_params, 0, bytemuck::bytes_of(&params));
-        let prior = ctx
-            .registry
-            .texture_binding(DIRECTIONAL_VISIBILITY)
-            .filter(|_| !self.capture);
+        let prior = ctx.registry.texture_binding(DIRECTIONAL_VISIBILITY);
         let params = ResolveParams {
             size,
             prior: u32::from(prior.is_some()),
