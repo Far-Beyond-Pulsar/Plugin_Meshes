@@ -1144,7 +1144,14 @@ impl Build {
 
     /// The preparation job, leaving what it built in `built`.
     fn job(self, built: Arc<std::sync::OnceLock<Arc<VgeoBytes>>>) -> asset_preparation::Job {
-        asset_preparation::Job::new(
+        let input = std::mem::size_of_val(&self.vertices[..])
+            + std::mem::size_of_val(&self.indices[..]);
+        // A stored mesh is rewritten with the clusters in it.
+        let file = match &self.store {
+            Store::Embedded(path) => Some(path.clone()),
+            _ => None,
+        };
+        let job = asset_preparation::Job::new(
             format!("vgeo:{:032x}", self.content),
             format!("Prepare virtual geometry: {}", self.name),
             move |task| {
@@ -1157,6 +1164,11 @@ impl Build {
                 Ok(())
             },
         )
+        .input_bytes(input as u64);
+        match file {
+            Some(file) => job.touches(&file),
+            None => job,
+        }
     }
 }
 
