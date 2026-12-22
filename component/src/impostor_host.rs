@@ -60,7 +60,7 @@ use crate::impostor_store::{place, Store};
 use crate::virtual_geometry_instances::{Output, IMPOSTOR_READY_KEY, IMPOSTOR_READY_ROW_BYTES};
 
 /// Bumps whenever the same mesh and surfaces would bake differently.
-const BAKE_REVISION: u32 = 3;
+const BAKE_REVISION: u32 = 5;
 
 /// The least opacity a slot may have in an atlas.
 pub(crate) const OPAQUE_ALPHA: f32 = 0.999;

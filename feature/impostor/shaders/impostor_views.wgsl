@@ -33,8 +33,8 @@ fn impostor_surface_lod(lod: f32) -> f32 {
     return max(lod - f32(impostor.surface_level), 0.0);
 }
 
-// Depth of the solid behind a baked surface, in radii (the project setting
-// `impostors.depth_shell`, `ImpostorMarch`).
+// How far behind a baked surface, in radii, a ray counts as hidden by it, so that another view is asked
+// (the project setting `impostors.depth_shell`, `ImpostorMarch`).
 override IMPOSTOR_SHELL: f32 = 0.12;
 // Added to the level a pixel's size reads (`impostors.mip_bias`).
 override IMPOSTOR_LOD_BIAS: f32 = -0.75;
@@ -70,35 +70,6 @@ fn impostor_tile_depth(level: u32, view: u32, row: u32) -> u32 {
     let views = impostor.grid * impostor.grid;
     let rows = impostor.mips * views * IMPOSTOR_TILE_SIDE;
     return 1u + rows + 2u * ((level * views + view) * IMPOSTOR_TILE_SIDE + row);
-}
-
-// One of the three views around `direction` (towards the viewer), by their
-// sharpened barycentric weights.
-fn impostor_pick_view(direction: vec3<f32>, random: f32) -> vec2<u32> {
-    let blend = impostor_view_blend(impostor.mapping, impostor.grid, direction);
-    let cells = blend.cells;
-    let weights = blend.weights;
-    let sharpened = blend.sharpened;
-    var left = random;
-    if left < sharpened.x {
-        return cells[0];
-    }
-    left -= sharpened.x;
-    if left < sharpened.y {
-        return cells[1];
-    }
-    left -= sharpened.y;
-    if left < sharpened.z {
-        return cells[2];
-    }
-    // Rounding left nothing: the heaviest view.
-    if weights.z >= weights.x && weights.z >= weights.y {
-        return cells[2];
-    }
-    if weights.y >= weights.x {
-        return cells[1];
-    }
-    return cells[0];
 }
 
 // Atlas coordinates of `uv` within view `cell`, kept inside the frame's texel

@@ -345,6 +345,7 @@ fn run_counting(
     let mut targets = VgTargets::new(&g.device, W, H, &raster);
     let r = resources(g, s);
     let inputs = VgRasterInputs {
+        frame: 0,
         camera: &r.camera,
         view_index: 0,
         pages: &r.pages,
@@ -353,6 +354,7 @@ fn run_counting(
         vg_instances: &r.instances,
         objects: &r.objects,
         composed: None,
+        contexts: None,
         hw_indirect: &r.hw_indirect,
         hw_indirect_offset: 0,
         hw_ranges: &r.hw_ranges,
@@ -526,12 +528,13 @@ fn raster_matches_reference() {
         check_tier1(&s, &atomic);
         check_tier2(&s, &atomic);
         check_classify(&atomic, thr);
-        // Both kernels produce the same keys.
+        // Both kernels draw the same triangle at every pixel, its depth to a few roundings (an adapter
+        // may fuse or reorder either kernel's sums).
         let diff = atomic
             .keys
             .iter()
             .zip(&fallback.keys)
-            .filter(|(a, b)| a != b)
+            .filter(|(a, b)| **a as u32 != **b as u32 || (**a >> 32).abs_diff(**b >> 32) > 4)
             .count();
         assert_eq!(
             diff, 0,
@@ -594,6 +597,7 @@ fn dense_mask_has_hysteresis_across_frames() {
     let mut targets = VgTargets::new(&g.device, W, H, &raster);
     let r = resources(&g, &s);
     let inputs = VgRasterInputs {
+        frame: 0,
         camera: &r.camera,
         view_index: 0,
         pages: &r.pages,
@@ -602,6 +606,7 @@ fn dense_mask_has_hysteresis_across_frames() {
         vg_instances: &r.instances,
         objects: &r.objects,
         composed: None,
+        contexts: None,
         hw_indirect: &r.hw_indirect,
         hw_indirect_offset: 0,
         hw_ranges: &r.hw_ranges,

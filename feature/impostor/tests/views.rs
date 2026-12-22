@@ -113,8 +113,7 @@ fn every_view_program_builds_on_the_editors_backends() {
                 switch,
                 helio_pass_impostor::ImpostorMarch {
                     shell: 0.12,
-                    max_steps: 40,
-                    refine_steps: 4,
+                    views: 2,
                     mip_bias: -0.75,
                     trilinear: true,
                     settle_magnified: true,

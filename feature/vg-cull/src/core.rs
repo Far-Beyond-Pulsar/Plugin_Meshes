@@ -62,17 +62,56 @@ impl VgCullDemand {
 /// The most the error threshold is raised to make a cut fit.
 const MAX_BUDGET_SCALE: f32 = 4096.0;
 
+/// How far the demand may move from what a parked budget scale held before it is released.
+const BUDGET_PARK_BAND: f32 = 1.5;
+
+/// What [`next_budget_scale`] remembers between read-backs.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct BudgetMemory {
+    /// The scale and the demand before the last relax step (the step that may have found the cliff).
+    relaxed_from: Option<(f32, u32)>,
+    /// The demand the parked scale was holding when it parked (0: not parked).
+    parked_demand: u32,
+}
+
 /// The next frame's budget scale, from how many clusters the fullest bin was
 /// asked to hold. A full bin drops whichever clusters arrive last, which
 /// leaves holes anywhere in the frame; a coarser cut draws every surface. It
 /// rises while a bin that cannot grow overflows (by the square root of the
 /// excess: the read-back is a few frames old), falls back slowly once the
 /// fullest bin is under half full, and holds in between.
-fn next_budget_scale(scale: f32, asked: u32, capacity: u32, cannot_grow: bool) -> f32 {
+///
+/// The cut is discrete: coarsening merges whole groups, so the demand falls off a cliff
+/// (far under half the capacity) and the slow relax then walks the scale back until the
+/// demand jumps over the capacity again. A controller with no memory cycles there for ever
+/// (coarsen, relax, overflow, coarsen: leaves flashing in and out on a still camera), as the
+/// tile valve did. So a relax step that is followed by an overflow has found the cliff: the
+/// scale returns to the one that fit and parks there ([`BudgetMemory`]), holding while the
+/// demand stays within [`BUDGET_PARK_BAND`] of what it was at the park; a content change
+/// (camera, streaming, edits) beyond that releases it.
+fn next_budget_scale(mem: &mut BudgetMemory, scale: f32, asked: u32, capacity: u32, cannot_grow: bool) -> f32 {
     if cannot_grow && asked > capacity {
+        let before = mem.relaxed_from.take();
+        mem.parked_demand = 0;
+        if let Some((fit_scale, fit_asked)) = before {
+            // The relax step overshot the cliff: back to the scale that fit, and hold.
+            mem.parked_demand = fit_asked.max(1);
+            return fit_scale;
+        }
         let excess = asked as f32 / capacity.max(1) as f32;
-        (scale * excess.sqrt().clamp(1.1, 2.0)).min(MAX_BUDGET_SCALE)
-    } else if asked < capacity / 2 {
+        return (scale * excess.sqrt().clamp(1.1, 2.0)).min(MAX_BUDGET_SCALE);
+    }
+    mem.relaxed_from = None;
+    if mem.parked_demand != 0 {
+        let parked = mem.parked_demand as f32;
+        let held = (asked as f32) <= parked * BUDGET_PARK_BAND && (asked as f32) >= parked / BUDGET_PARK_BAND;
+        if held {
+            return scale;
+        }
+        mem.parked_demand = 0;
+    }
+    if asked < capacity / 2 && scale > 1.0 {
+        mem.relaxed_from = Some((scale, asked));
         (scale / 1.05).max(1.0)
     } else {
         scale
@@ -81,20 +120,65 @@ fn next_budget_scale(scale: f32, asked: u32, capacity: u32, cannot_grow: bool) -
 
 #[cfg(test)]
 mod budget_tests {
-    use super::{next_budget_scale, MAX_BUDGET_SCALE};
+    use super::{next_budget_scale, BudgetMemory, MAX_BUDGET_SCALE};
+
+    fn step(scale: f32, asked: u32, capacity: u32, cannot_grow: bool) -> f32 {
+        next_budget_scale(&mut BudgetMemory::default(), scale, asked, capacity, cannot_grow)
+    }
 
     #[test]
     fn rises_only_when_a_full_bin_cannot_grow() {
-        assert_eq!(next_budget_scale(1.0, 4000, 1000, false), 1.0);
-        assert_eq!(next_budget_scale(1.0, 4000, 1000, true), 2.0);
-        assert_eq!(next_budget_scale(MAX_BUDGET_SCALE, 4000, 1000, true), MAX_BUDGET_SCALE);
+        assert_eq!(step(1.0, 4000, 1000, false), 1.0);
+        assert_eq!(step(1.0, 4000, 1000, true), 2.0);
+        assert_eq!(step(MAX_BUDGET_SCALE, 4000, 1000, true), MAX_BUDGET_SCALE);
     }
 
     #[test]
     fn holds_when_nearly_full_and_relaxes_when_slack() {
-        assert_eq!(next_budget_scale(8.0, 800, 1000, true), 8.0);
-        assert!(next_budget_scale(8.0, 100, 1000, true) < 8.0);
-        assert_eq!(next_budget_scale(1.0, 0, 1000, true), 1.0);
+        assert_eq!(step(8.0, 800, 1000, true), 8.0);
+        assert!(step(8.0, 100, 1000, true) < 8.0);
+        assert_eq!(step(1.0, 0, 1000, true), 1.0);
+    }
+
+    /// A cut whose demand falls off a cliff: `demand(scale)` is what the fullest bin is asked
+    /// for at that scale. Still camera, so the same function every frame.
+    fn cliff_demand(scale: f32) -> u32 {
+        if scale >= 3.0 { 300 } else { 5000 }
+    }
+
+    /// The scale a still camera settles on must not cycle: after the warm-up the whole window
+    /// of read-backs sees one scale (the leaves' level choice is then identical frame to frame).
+    #[test]
+    fn a_still_camera_settles_on_one_scale_across_a_demand_cliff() {
+        let capacity = 1000;
+        let mut mem = BudgetMemory::default();
+        let mut scale = 1.0_f32;
+        let mut history = Vec::new();
+        for _ in 0..400 {
+            scale = next_budget_scale(&mut mem, scale, cliff_demand(scale), capacity, true);
+            history.push(scale);
+        }
+        let tail = &history[200..];
+        assert!(tail.iter().all(|s| *s == tail[0]), "scale still moving: {tail:?}");
+        assert!(cliff_demand(tail[0]) <= capacity, "settled on a scale that overflows");
+    }
+
+    /// A content change releases the park: demand far under what it held relaxes again, and
+    /// demand over the capacity rises.
+    #[test]
+    fn a_content_change_releases_the_park() {
+        let capacity = 1000;
+        let mut mem = BudgetMemory::default();
+        let mut scale = 1.0_f32;
+        for _ in 0..200 {
+            scale = next_budget_scale(&mut mem, scale, cliff_demand(scale), capacity, true);
+        }
+        let parked = scale;
+        assert!(mem.parked_demand != 0, "the cliff was never found");
+        // The scene empties: far under the parked demand.
+        let relaxed = next_budget_scale(&mut mem, parked, 10, capacity, true);
+        assert!(relaxed < parked);
+        assert_eq!(mem.parked_demand, 0);
     }
 }
 
@@ -169,6 +253,16 @@ pub struct VgCullConfig {
     /// Count the Clade frame report ([`crate::FLAG_REPORT`]); off by default, set while an editor tab or the
     /// MCP asks for it.
     pub report: bool,
+    /// An instance that is not composed and whose whole bound is narrower on screen than this
+    /// many pixels, at its nearest point, draws nothing (0: every instance draws). Default
+    /// [`crate::INSTANCE_MIN_PX`].
+    pub min_instance_px: f32,
+    /// A [`Self::current_hiz`] run also culls against itself, in two passes (while
+    /// [`Self::two_phase_occlusion`] is on): the early phase keeps what was visible last frame
+    /// and last frame's pyramid does not hide, the late phase retests the rest against this
+    /// frame's depth, the run's own early depth included (the crate docs, "Two phases"). Off: one
+    /// exact phase against the depth the drawers before the run left.
+    pub two_pass_over_current_hiz: bool,
 }
 
 impl Default for VgCullConfig {
@@ -192,6 +286,8 @@ impl Default for VgCullConfig {
             current_hiz: false,
             seeds_instances: false,
             report: false,
+            min_instance_px: crate::INSTANCE_MIN_PX,
+            two_pass_over_current_hiz: false,
         }
     }
 }
@@ -236,6 +332,11 @@ pub struct VgCullInputs<'a> {
     /// instances' part rows and this frame's thinning; `None` with
     /// `composed_objects` (a header-only stand-in is bound, never read).
     pub composed_parts: Option<&'a wgpu::Buffer>,
+    /// The run's instance count buffer (`helio_vg_format::VgRun::instance_count`:
+    /// `INSTANCE_COUNT_WORDS` words, word `INSTANCE_COUNT_WORD` the rows the producer wrote
+    /// this frame). A run that seeds its instances then seeds only those rows; `None`: every
+    /// row of `instances` ([`Self::instance_count`]).
+    pub instance_count_words: Option<&'a wgpu::Buffer>,
 }
 
 /// A run's instance BVH as the cull reads it (`helio-pass-vg-bvh`).
@@ -276,6 +377,14 @@ pub struct VgCullBuffers {
     pub history_words: u32,
     /// The 16x16 tile grid of the screen the tile block is sized for.
     pub tiles: [u32; 2],
+    /// The run's instance contexts (`helio_vg_format::VgRun::instance_context`):
+    /// [`helio_vg_format::GpuVgInstanceContext`] rows indexed like the run's instances. The
+    /// instance job writes the row of every instance it walks, in the frame its clusters are
+    /// emitted; the cull's jobs below it and the raster read it. A row of an instance not
+    /// walked this frame is stale and is read by nobody.
+    pub contexts: wgpu::Buffer,
+    /// Rows `contexts` holds (at least the instance rows of the frame it was sized for).
+    pub context_rows: u32,
 }
 
 impl VgCullBuffers {
@@ -294,6 +403,7 @@ impl VgCullBuffers {
         queue_capacity: u32,
         history_words: u32,
         tiles: [u32; 2],
+        context_rows: u32,
     ) -> Self {
         let (state, history_ro) = Self::history_buffers(device, history_words, tiles);
         Self {
@@ -305,6 +415,30 @@ impl VgCullBuffers {
             queue_capacity,
             history_words,
             tiles,
+            contexts: Self::context_buffer(device, context_rows),
+            context_rows,
+        }
+    }
+
+    fn context_buffer(device: &wgpu::Device, rows: u32) -> wgpu::Buffer {
+        let row = std::mem::size_of::<helio_vg_format::GpuVgInstanceContext>() as u64;
+        Self::entry_buffer(device, "VgCull Instance Contexts", u64::from(rows.max(1)) * row)
+    }
+
+    /// These buffers with contexts for `rows` instance rows. A row is written again before it is
+    /// read every frame, so nothing is copied.
+    fn with_contexts(&self, device: &wgpu::Device, rows: u32) -> Self {
+        Self {
+            visible: self.visible.clone(),
+            state: self.state.clone(),
+            queues: self.queues.clone(),
+            history_ro: self.history_ro.clone(),
+            bin_capacity: self.bin_capacity,
+            queue_capacity: self.queue_capacity,
+            history_words: self.history_words,
+            tiles: self.tiles,
+            contexts: Self::context_buffer(device, rows),
+            context_rows: rows,
         }
     }
 
@@ -355,6 +489,8 @@ impl VgCullBuffers {
             queue_capacity,
             history_words: self.history_words,
             tiles: self.tiles,
+            contexts: self.contexts.clone(),
+            context_rows: self.context_rows,
         }
     }
 
@@ -400,6 +536,8 @@ impl VgCullBuffers {
             queue_capacity: self.queue_capacity,
             history_words: self.history_words,
             tiles,
+            contexts: self.contexts.clone(),
+            context_rows: self.context_rows,
         }
     }
 }
@@ -430,7 +568,7 @@ struct GpuParams {
     tile_base: u32,
     impostor_switch: f32,
     budget_scale: f32,
-    _pad: u32,
+    min_instance_px: f32,
 }
 
 #[repr(C)]
@@ -438,7 +576,9 @@ struct GpuParams {
 struct GpuPhase {
     phase: u32,
     hiz_valid: u32,
-    _pad: [u32; 2],
+    /// The second pyramid is bound and may be tested against.
+    aux_valid: u32,
+    _pad: u32,
 }
 
 struct Readback {
@@ -547,10 +687,14 @@ struct Pipelines {
     phase_init: helio_core::shader::DeferredCompute,
     traverse: helio_core::shader::DeferredCompute,
     finalize: helio_core::shader::DeferredCompute,
+    /// `cs_seed_args` (its own module and bind group).
+    seed_args: helio_core::shader::DeferredCompute,
 }
 
+/// The buffers, the phase's pyramid and the second pyramid a bind group was built for.
 type BindCache = Option<(
     Vec<wgpu::Buffer>,
+    Option<wgpu::TextureView>,
     Option<wgpu::TextureView>,
     wgpu::BindGroup,
 )>;
@@ -573,6 +717,15 @@ pub struct VgCullCore {
     /// Bound as the tree of a run without one (the shader declares the
     /// header's 128 bytes).
     dummy_tree: wgpu::Buffer,
+    /// The seed block (`VgSeed`: [`crate::seed_block`]): the indirect arguments of the seeding
+    /// dispatch, then the live instance rows. Written from the CPU every frame for the buffer's
+    /// rows, then by `cs_seed_args` from the producer's count when the run has one.
+    seed_buf: wgpu::Buffer,
+    /// What `cs_seed_args` clamps the count to (the instance rows of the frame).
+    seed_limits_buf: wgpu::Buffer,
+    seed_bgl: wgpu::BindGroupLayout,
+    /// The seed-args bind group and the count buffer it was built for.
+    seed_bind: Option<(wgpu::Buffer, wgpu::BindGroup)>,
     buffers: Arc<VgCullBuffers>,
     bind_cache: [BindCache; 2],
     frame: u64,
@@ -583,6 +736,8 @@ pub struct VgCullCore {
     /// How far the error threshold is raised so the cut fits the bins (1 =
     /// it fits as asked), see [`next_budget_scale`].
     budget_scale: f32,
+    /// What the budget controller remembers between read-backs (its park).
+    budget_memory: BudgetMemory,
     size: (u32, u32),
     prepared: bool,
     /// An early phase deferred work that no late phase has taken yet.
@@ -660,6 +815,30 @@ impl VgCullCore {
         entries0.push(storage_entry(23, true));
         // 24 the composed part rows.
         entries0.push(storage_entry(24, true));
+        // 25 the instance contexts (written by the instance job).
+        entries0.push(storage_entry(25, false));
+        // 26 the seed block.
+        entries0.push(wgpu::BindGroupLayoutEntry {
+            binding: 26,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        });
+        // 27 the second pyramid.
+        entries0.push(wgpu::BindGroupLayoutEntry {
+            binding: 27,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        });
         let bgl0 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("VgCull BGL0"),
             entries: &entries0,
@@ -696,7 +875,44 @@ impl VgCullCore {
                 },
             )
         };
+        // The seed-args module: the producer's count, the seed block, the row limit.
+        let seed_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("VgCull Seed Args BGL"),
+            entries: &[
+                storage_entry(0, true),
+                storage_entry(1, false),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let seed_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("VgCull Seed Args PL"),
+            bind_group_layouts: &[Some(&seed_bgl)],
+            immediate_size: 0,
+        });
+        let seed_source = crate::seed_args_source();
+        let seed_module = helio_core::shader::module(device, "VgCull Seed Args", seed_source.as_str());
+        let seed_args = helio_core::shader::create_compute_pipeline_deferred(
+            device,
+            wgpu::ComputePipelineDescriptor {
+                label: Some("VgCull Seed Args"),
+                layout: Some(&seed_layout),
+                module: &seed_module,
+                entry_point: Some("cs_seed_args"),
+                compilation_options: Default::default(),
+                cache: None,
+            },
+        );
         let pipelines = Pipelines {
+            seed_args,
             tiles: pipeline("VgCull Tiles", &pl2, "cs_tiles"),
             seed: pipeline("VgCull Seed", &pl2, "cs_seed"),
             seed_instances: pipeline("VgCull Seed Instances", &pl2, "cs_seed_instances"),
@@ -776,7 +992,24 @@ impl VgCullCore {
             config.initial_queue_capacity.max(256),
             history_words,
             [1, 1],
+            1,
         ));
+        let seed_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("VgCull Seed"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM
+                | wgpu::BufferUsages::INDIRECT
+                | wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let seed_limits_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("VgCull Seed Limits"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let staging = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("VgCull Stats Readback"),
             size: state::WORDS as u64 * 4,
@@ -805,6 +1038,10 @@ impl VgCullCore {
                 tree.unmap();
                 tree
             },
+            seed_buf,
+            seed_limits_buf,
+            seed_bgl,
+            seed_bind: None,
             buffers,
             bind_cache: [None, None],
             frame: 0,
@@ -819,6 +1056,7 @@ impl VgCullCore {
             last_stats: None,
             pending_capacity_stats: None,
             budget_scale: 1.0,
+            budget_memory: BudgetMemory::default(),
             size: (1, 1),
             prepared: false,
             late_owed: false,
@@ -827,6 +1065,20 @@ impl VgCullCore {
 
     pub fn buffers(&self) -> &Arc<VgCullBuffers> {
         &self.buffers
+    }
+
+    /// Whether the cull runs two phases: the setting, and for a run that tests this frame's
+    /// depth ([`VgCullConfig::current_hiz`]) only when it also culls against itself
+    /// ([`VgCullConfig::two_pass_over_current_hiz`]).
+    pub fn two_phase(&self) -> bool {
+        self.config.two_phase_occlusion
+            && (!self.config.current_hiz || self.config.two_pass_over_current_hiz)
+    }
+
+    /// The seed block: what the seeding dispatch of a run that seeds its instances was sized by
+    /// (tests and diagnostics read it back).
+    pub fn seed_block_buffer(&self) -> &wgpu::Buffer {
+        &self.seed_buf
     }
 
     /// Frames begun so far (phase-0 hi-z is trusted from the second).
@@ -967,6 +1219,7 @@ impl VgCullCore {
             // A bin that cannot grow and was asked for more than it holds
             // dropped clusters: coarsen the cut until it fits.
             self.budget_scale = next_budget_scale(
+                &mut self.budget_memory,
                 self.budget_scale,
                 max_bin,
                 b.bin_capacity,
@@ -1011,11 +1264,32 @@ impl VgCullCore {
             self.buffers = Arc::new(self.buffers.with_tiles(device, tiles));
             self.bind_cache = [None, None];
         }
+        // A context row for every instance row of the frame (powers of two, never smaller).
+        if inputs.instance_count > self.buffers.context_rows {
+            let rows = inputs.instance_count.checked_next_power_of_two().unwrap_or(inputs.instance_count);
+            self.buffers = Arc::new(self.buffers.with_contexts(device, rows));
+            self.bind_cache = [None, None];
+        }
+        // The seed block for every row of the buffer; `cs_seed_args` narrows it to the rows the
+        // producer wrote when the run counts them (`record_phase`).
+        helio_core::upload::write_buffer(
+            queue,
+            &self.seed_buf,
+            0,
+            bytemuck::cast_slice(&crate::seed_block(inputs.instance_count)),
+        );
+        helio_core::upload::write_buffer(
+            queue,
+            &self.seed_limits_buf,
+            0,
+            bytemuck::cast_slice(&[inputs.instance_count, 0, 0, 0]),
+        );
+        let two_phase = self.two_phase();
         let b = &self.buffers;
         self.frame += 1;
         self.size = (frame.width.max(1), frame.height.max(1));
         let mut flags = 0;
-        if self.config.two_phase_occlusion {
+        if two_phase {
             flags |= FLAG_TWO_PHASE;
         }
         if inputs.dense_mask.is_some() {
@@ -1066,7 +1340,11 @@ impl VgCullCore {
             tile_base: b.tile_base(),
             impostor_switch: self.config.impostor_switch.pixels,
             budget_scale: self.budget_scale,
-            _pad: 0,
+            min_instance_px: if self.config.min_instance_px.is_finite() {
+                self.config.min_instance_px.max(0.0)
+            } else {
+                0.0
+            },
         };
         helio_core::upload::write_buffer(queue, &self.params_buf, 0, bytemuck::bytes_of(&params));
         self.prepared = true;
@@ -1120,6 +1398,27 @@ impl VgCullCore {
         hiz: Option<&wgpu::TextureView>,
         phase: u32,
     ) {
+        self.record_phase_over(rec, device, queue, camera, inputs, hiz, None, phase);
+    }
+
+    /// [`Self::record_phase`] with the second pyramid of a run that culls two-pass over this
+    /// frame's depth ([`VgCullConfig::two_pass_over_current_hiz`]). For such a run `hiz` is the
+    /// depth the drawers before it left (phase 0) and the pyramid of its own phase-0 depth
+    /// (phase 1); `aux` is last frame's pyramid (phase 0) and the depth the drawers before it
+    /// left (phase 1). `aux` is ignored by any other run.
+    #[allow(clippy::too_many_arguments)] // One more than `record_phase`, which the tests call.
+    pub fn record_phase_over(
+        &mut self,
+        rec: &mut CommandRecorder<'_>,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        camera: &wgpu::Buffer,
+        inputs: &VgCullInputs<'_>,
+        hiz: Option<&wgpu::TextureView>,
+        aux: Option<&wgpu::TextureView>,
+        phase: u32,
+    ) {
+        let two_phase = self.two_phase();
         let b = self.buffers.clone();
         let marks_bytes = u64::from(state::HISTORY) * 4;
         let hist_bytes = u64::from(b.history_words) * 4;
@@ -1136,7 +1435,7 @@ impl VgCullCore {
                 let q = u64::from(b.queue_capacity) * 8;
                 rec.clear_buffer(&b.queues, q, Some(q));
             }
-            self.late_owed = self.config.two_phase_occlusion;
+            self.late_owed = two_phase;
         } else {
             self.late_owed = false;
         }
@@ -1144,8 +1443,11 @@ impl VgCullCore {
         // (frame 1 has no previous depth). Stale-but-valid is still safe.
         // This frame's Hi-Z (`current_hiz`) is valid whenever it is there.
         let hiz_valid = hiz.is_some()
-            && (self.config.current_hiz
-                || (self.config.two_phase_occlusion && (phase == 1 || self.frame >= 2)));
+            && (self.config.current_hiz || (two_phase && (phase == 1 || self.frame >= 2)));
+        // The second pyramid: last frame's in the early phase (none on the first frame), this
+        // frame's depth before the run in the late one.
+        let aux = aux.filter(|_| self.config.current_hiz && two_phase);
+        let aux_valid = aux.is_some() && (phase == 1 || self.frame >= 2);
 
         let block = u64::from(phase) * ROUND_STRIDE;
         queue.write_buffer(
@@ -1154,11 +1456,24 @@ impl VgCullCore {
             bytemuck::bytes_of(&GpuPhase {
                 phase,
                 hiz_valid: hiz_valid as u32,
-                _pad: [0; 2],
+                aux_valid: aux_valid as u32,
+                _pad: 0,
             }),
         );
 
-        let bg0 = self.bind_group0(device, camera, inputs, hiz, phase as usize, &b);
+        let bg0 = self.bind_group0(device, camera, inputs, hiz, aux, phase as usize, &b);
+        // The rows the producer wrote this frame size the seeding (and are all it reads).
+        let seeds = phase == 0 && self.config.seeds_instances;
+        if let (true, Some(counts)) = (seeds, inputs.instance_count_words) {
+            let group = self.seed_bind_group(device, counts);
+            let mut pass = rec.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("VgCull Seed Args"),
+                timestamp_writes: None,
+            });
+            pass.set_bind_group(0, &group, &[]);
+            pass.set_pipeline(&self.pipelines.seed_args);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
         if phase == 0 {
             // The valve scales of this frame, then their read-only copy (the
             // tile words the traversal accumulates into are copied too and
@@ -1192,9 +1507,9 @@ impl VgCullCore {
         pass.set_bind_group(1, &self.bg1, &[block as u32]);
         // The phase's queued work: the root (early), the early phase's
         // deferrals (late).
-        if phase == 0 && self.config.seeds_instances {
+        if seeds {
             pass.set_pipeline(&self.pipelines.seed_instances);
-            pass.dispatch_workgroups(inputs.instance_count.div_ceil(64).max(1), 1, 1);
+            pass.dispatch_workgroups_indirect(&self.seed_buf, 0);
         } else {
             pass.set_pipeline(if phase == 0 {
                 &self.pipelines.seed
@@ -1210,11 +1525,7 @@ impl VgCullCore {
         pass.dispatch_workgroups(1, 1, 1);
         drop(pass);
 
-        let last = if self.config.two_phase_occlusion {
-            1
-        } else {
-            0
-        };
+        let last = if two_phase { 1 } else { 0 };
         if phase == last && !self.readback.copied && !self.readback.in_flight {
             rec.copy_buffer_to_buffer(
                 &b.state,
@@ -1230,12 +1541,44 @@ impl VgCullCore {
         }
     }
 
+    /// The bind group of `cs_seed_args` for the run's count buffer (rebuilt only when the
+    /// producer replaces that buffer).
+    fn seed_bind_group(&mut self, device: &wgpu::Device, counts: &wgpu::Buffer) -> wgpu::BindGroup {
+        if let Some((held, group)) = &self.seed_bind {
+            if held == counts {
+                return group.clone();
+            }
+        }
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("VgCull Seed Args BG"),
+            layout: &self.seed_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: counts.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.seed_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.seed_limits_buf.as_entire_binding(),
+                },
+            ],
+        });
+        self.seed_bind = Some((counts.clone(), group.clone()));
+        group
+    }
+
+    #[allow(clippy::too_many_arguments)] // The phase's inputs, each a distinct binding source.
     fn bind_group0(
         &mut self,
         device: &wgpu::Device,
         camera: &wgpu::Buffer,
         i: &VgCullInputs<'_>,
         hiz: Option<&wgpu::TextureView>,
+        aux: Option<&wgpu::TextureView>,
         slot: usize,
         b: &VgCullBuffers,
     ) -> wgpu::BindGroup {
@@ -1261,13 +1604,16 @@ impl VgCullCore {
         bufs.push(materials);
         bufs.push(i.composed_objects.unwrap_or(&self.dummy_objects));
         bufs.push(i.composed_parts.unwrap_or(&self.dummy_parts));
+        bufs.push(&b.contexts);
+        bufs.push(&self.seed_buf);
         let key: Vec<wgpu::Buffer> = bufs.iter().map(|b| (*b).clone()).collect();
-        if let Some((k, v, bg)) = &self.bind_cache[slot] {
-            if *k == key && v.as_ref() == hiz {
+        if let Some((k, v, a, bg)) = &self.bind_cache[slot] {
+            if *k == key && v.as_ref() == hiz && a.as_ref() == aux {
                 return bg.clone();
             }
         }
         let view = hiz.unwrap_or(&self.dummy_view);
+        let aux_view = aux.unwrap_or(&self.dummy_view);
         let mut entries: Vec<wgpu::BindGroupEntry<'_>> = Vec::new();
         // bufs[0..12] = bindings 0..=11, bufs[12..16] = 12..=15, then texture (16),
         // sampler (17), then bufs[16..20] = 18..=21.
@@ -1303,12 +1649,24 @@ impl VgCullCore {
             binding: 24,
             resource: bufs[22].as_entire_binding(),
         });
+        entries.push(wgpu::BindGroupEntry {
+            binding: 25,
+            resource: bufs[23].as_entire_binding(),
+        });
+        entries.push(wgpu::BindGroupEntry {
+            binding: 26,
+            resource: bufs[24].as_entire_binding(),
+        });
+        entries.push(wgpu::BindGroupEntry {
+            binding: 27,
+            resource: wgpu::BindingResource::TextureView(aux_view),
+        });
         let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("VgCull BG0"),
             layout: &self.bgl0,
             entries: &entries,
         });
-        self.bind_cache[slot] = Some((key, hiz.cloned(), bg.clone()));
+        self.bind_cache[slot] = Some((key, hiz.cloned(), aux.cloned(), bg.clone()));
         bg
     }
 }

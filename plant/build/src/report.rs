@@ -23,6 +23,13 @@
 //! A report is shown only when its stamp equals its `.clade`'s header, so it never describes
 //! another cook. The file is bounded by [`MAX_REPORT_BYTES`]: past it, [`CookReport::encode`]
 //! keeps the first pieces that fit and sets the truncated flag, and decoding refuses a larger one.
+//!
+//! # Above the pieces
+//!
+//! [`HierarchyReport`] is what the cook built above the pieces (`crate::coarse`: each prototype's
+//! merged levels and root clusters, the plant's proxy with every run of its gate, the mean look)
+//! and [`HierarchyReport::failures`] where it fell short of the gate. It is not in the sidecar: the
+//! preparer puts it in its task's log and details and publishes the failures as findings.
 
 use crate::acceptance::Coverage;
 use helio_clade_format::cooked::Clade;
@@ -268,6 +275,194 @@ impl CookReport {
     }
 }
 
+/// Why a merged level is in a prototype's hierarchy, or why it is not.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MergedVerdict {
+    /// Kept: its coverage cleared the floor and its area is within the bound.
+    Accepted(Coverage),
+    /// Dropped: its soft IoU against the full prototype fell below the floor.
+    RefusedCoverage(Coverage),
+    /// Dropped: it covers too much more or less than the full prototype.
+    RefusedArea(Coverage),
+    /// Left out: the pieces draw fewer triangles where it would take over.
+    NotCheaper(Coverage),
+    /// Left out: a coarser level is the same picture from no farther.
+    Redundant(Coverage),
+}
+
+impl MergedVerdict {
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Accepted(c) => format!("accepted: IoU {:.3} >= floor {:.3}, area {:.3}", c.iou, c.floor, c.area),
+            Self::RefusedCoverage(c) => format!("refused: IoU {:.3} < floor {:.3}, area {:.3}", c.iou, c.floor, c.area),
+            Self::RefusedArea(c) => format!("refused: area {:.3} (IoU {:.3} >= floor {:.3})", c.area, c.iou, c.floor),
+            Self::NotCheaper(_) => "left out: the pieces draw fewer triangles there".into(),
+            Self::Redundant(_) => "left out: a coarser level passes from no farther".into(),
+        }
+    }
+}
+
+/// One level tried above a prototype's pieces.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MergedReport {
+    /// The size under which its detail was gathered, the prototype's units.
+    pub cell: f32,
+    pub triangles: u32,
+    /// The smallest pixel it is the same picture at, times the pixel error levels are chosen under
+    /// (the prototype's units); infinite when there is none.
+    pub error: f32,
+    pub verdict: MergedVerdict,
+}
+
+/// One prototype's hierarchy above its pieces.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PrototypeHierarchy {
+    /// Triangles of its pieces' coarsest levels, and the largest of those levels' errors.
+    pub base_triangles: u32,
+    pub base_error: f32,
+    /// Every merged level tried, in order; the accepted ones are the asset's levels above its bundles.
+    pub levels: Vec<MergedReport>,
+    /// Clusters of the asset's coarsest level (what a placement costs when it is small on screen),
+    /// and that level's error.
+    pub root_clusters: u32,
+    pub root_error: f32,
+}
+
+/// One run of the fidelity gate (`crate::coarse::gate`): a form of the plant against the full
+/// plant, the plant's bounding diameter `pixels` wide in an image `height` pixels high.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GateTry {
+    pub pixels: f32,
+    pub height: u32,
+    /// Cameras, and how many of them were within the floor (all of them: passed).
+    pub views: u32,
+    pub within: u32,
+    /// The first view outside the floor (the one nearest its floor when all are within), and its floor.
+    pub worst: crate::fidelity::Fidelity,
+    pub worst_floor: crate::fidelity::Fidelity,
+}
+
+impl GateTry {
+    pub fn passed(&self) -> bool {
+        self.views > 0 && self.within == self.views
+    }
+
+    pub fn describe(&self) -> String {
+        format!(
+            "{:.0} px wide: {}/{} views within the floor (IoU {:.3} against {:.3}, colour {:.2} against {:.2}, p99 {:.1} against {:.1}, area {:.3})",
+            self.pixels, self.within, self.views, self.worst.iou, self.worst_floor.iou, self.worst.mean_abs, self.worst_floor.mean_abs, self.worst.p99, self.worst_floor.p99, self.worst.area_ratio
+        )
+    }
+}
+
+/// What became of the plant's proxy.
+#[derive(Clone, Debug, Default)]
+pub struct ProxyReport {
+    /// Triangles of the proxy's finest level, its error against the full plant (the plant's
+    /// units) and the width in pixels under which it draws; zeros when none was made.
+    pub triangles: u64,
+    pub error: f32,
+    pub pixels: f32,
+    /// Every run of the gate, widest first.
+    pub tries: Vec<GateTry>,
+    /// Why the plant has no proxy; `None` when it has one.
+    pub refused: Option<String>,
+}
+
+/// A prototype whose hierarchy ends in more root clusters than this fails the gate: a small
+/// placement must cost a handful of clusters (one hierarchy leaf), not its bundles.
+pub const MAX_ROOT_CLUSTERS: u32 = 8;
+
+/// One way a cook fell short of the gate: a stable key (what it is about, never a count), a
+/// one-line title and what to do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GateFailure {
+    pub key: String,
+    pub title: String,
+    pub detail: String,
+}
+
+/// What the cook built above the pieces (`crate::coarse`), and whether it passed the gate.
+/// Indexed like the plant: `prototypes[i]` is `Clade::prototypes[i]`.
+#[derive(Clone, Debug, Default)]
+pub struct HierarchyReport {
+    pub prototypes: Vec<PrototypeHierarchy>,
+    pub proxy: ProxyReport,
+    /// The plant has a mean look (it can be drawn as a point).
+    pub mean_look: bool,
+}
+
+impl HierarchyReport {
+    /// Every way the cook fell short. Nothing that failed is in the cooked files (a refused level
+    /// is not written, a proxy that fails is not made), so what is drawn is within its error; a
+    /// failure says where the hierarchy stops short and the plant costs more than it should.
+    pub fn failures(&self) -> Vec<GateFailure> {
+        let mut out = Vec::new();
+        for (i, p) in self.prototypes.iter().enumerate() {
+            if p.root_clusters <= MAX_ROOT_CLUSTERS {
+                continue;
+            }
+            let last = p.levels.iter().rev().find(|l| !matches!(l.verdict, MergedVerdict::Accepted(_)));
+            let why = last.map_or_else(|| "no coarser level could be made".to_string(), |l| format!("the next level ({} triangles, error {:.4}) was {}", l.triangles, l.error, l.verdict.describe()));
+            out.push(GateFailure {
+                key: format!("prototype-roots:{i}"),
+                title: format!("Prototype {i} ends in {} root clusters (at most {MAX_ROOT_CLUSTERS})", p.root_clusters),
+                detail: format!(
+                    "Its pieces' coarsest levels hold {} triangles (error {:.4}); {} merged levels were accepted and {why}. Every placement of it costs {} clusters however small it is on screen. The merge step for this kind of geometry has to be fixed in the cook (helio_clade_build::coarse); there is no fallback to the full mesh.",
+                    p.base_triangles,
+                    p.base_error,
+                    p.levels.iter().filter(|l| matches!(l.verdict, MergedVerdict::Accepted(_))).count(),
+                    p.root_clusters
+                ),
+            });
+        }
+        if let Some(reason) = &self.proxy.refused {
+            let tries: Vec<String> = self.proxy.tries.iter().map(GateTry::describe).collect();
+            out.push(GateFailure {
+                key: "proxy".into(),
+                title: "The plant has no proxy".into(),
+                detail: format!(
+                    "{reason}.{} A plant without a proxy is drawn as its placements at every distance. The cook (helio_clade_build::coarse) has to be fixed; there is no fallback to the full mesh.",
+                    if tries.is_empty() { String::new() } else { format!(" Gate: {}.", tries.join("; ")) }
+                ),
+            });
+        }
+        if !self.mean_look {
+            out.push(GateFailure {
+                key: "mean-look".into(),
+                title: "The plant has no mean look".into(),
+                detail: "No view of the plant covers a pixel, so it cannot be drawn as a far point without baked views. Check the plant source's placements and materials.".into(),
+            });
+        }
+        out
+    }
+
+    pub fn passed(&self) -> bool {
+        self.failures().is_empty()
+    }
+
+    /// The report as log lines: one a prototype, the proxy, the mean look, then each failure.
+    /// Bounded: at most `max_prototypes` prototype lines, then a count of the rest.
+    pub fn lines(&self, max_prototypes: usize) -> Vec<String> {
+        let mut out = vec![format!("hierarchy: {} prototypes, gate {}", self.prototypes.len(), if self.passed() { "passed" } else { "FAILED" })];
+        for (i, p) in self.prototypes.iter().enumerate().take(max_prototypes) {
+            let levels: Vec<String> = p.levels.iter().map(|l| format!("{}@{:.4}{}", l.triangles, l.error, if matches!(l.verdict, MergedVerdict::Accepted(_)) { String::new() } else { format!(" ({})", l.verdict.describe()) })).collect();
+            out.push(format!("  prototype {i}: base {} triangles @{:.4}, {} root clusters @{:.4}: {}", p.base_triangles, p.base_error, p.root_clusters, p.root_error, if levels.is_empty() { "no merged level".to_string() } else { levels.join(", ") }));
+        }
+        if self.prototypes.len() > max_prototypes {
+            out.push(format!("  ... {} more prototypes", self.prototypes.len() - max_prototypes));
+        }
+        match &self.proxy.refused {
+            None => out.push(format!("  proxy: {} triangles, error {:.4}, draws under {:.0} px", self.proxy.triangles, self.proxy.error, self.proxy.pixels)),
+            Some(reason) => out.push(format!("  proxy: none ({reason})")),
+        }
+        out.extend(self.proxy.tries.iter().map(|t| format!("    gate {}", t.describe())));
+        out.push(format!("  mean look: {}", if self.mean_look { "written" } else { "none" }));
+        out.extend(self.failures().into_iter().map(|f| format!("  FAILED {}: {}", f.key, f.title)));
+        out
+    }
+}
+
 fn put_piece(out: &mut Vec<u8>, p: &PieceReport) {
     out.extend_from_slice(&p.source_mesh.to_le_bytes());
     out.push(match p.kind {
@@ -373,6 +568,31 @@ mod tests {
         }
         assert!(CookReport::decode(&bytes[..bytes.len() - 3]).is_err());
         assert!(CookReport::decode(&[]).is_err());
+    }
+
+    /// The hierarchy's gate: a prototype over the root cluster bound, a refused proxy and a
+    /// missing mean look are each a failure with a stable key; without them the cook passed.
+    #[test]
+    fn the_hierarchy_report_names_each_way_the_gate_failed() {
+        let c = Coverage { iou: 0.9, floor: 0.8, area: 0.8 };
+        let level = |triangles, verdict| MergedReport { cell: 0.1, triangles, error: 0.05, verdict };
+        let good = PrototypeHierarchy { base_triangles: 900, base_error: 0.02, levels: vec![level(700, MergedVerdict::Accepted(c)), level(300, MergedVerdict::Accepted(c))], root_clusters: 4, root_error: 0.05 };
+        let stuck = PrototypeHierarchy { base_triangles: 9000, base_error: 0.02, levels: vec![level(4500, MergedVerdict::RefusedArea(c))], root_clusters: 138, root_error: 0.02 };
+        let pass = HierarchyReport { prototypes: vec![good.clone()], proxy: ProxyReport { triangles: 5000, error: 0.2, pixels: 40.0, tries: vec![GateTry { pixels: 40.0, height: 60, views: 16, within: 16, ..GateTry::default() }], refused: None }, mean_look: true };
+        assert!(pass.passed() && pass.failures().is_empty());
+        assert!(pass.proxy.tries[0].passed() && !GateTry::default().passed());
+        assert!(pass.lines(8)[0].ends_with("gate passed"), "{:?}", pass.lines(8));
+        let fail = HierarchyReport {
+            prototypes: vec![good, stuck],
+            proxy: ProxyReport { tries: vec![GateTry { pixels: 40.0, height: 60, views: 16, within: 9, ..GateTry::default() }], refused: Some("no size passed the gate".into()), ..ProxyReport::default() },
+            mean_look: false,
+        };
+        let failures = fail.failures();
+        assert_eq!(failures.iter().map(|f| f.key.as_str()).collect::<Vec<_>>(), ["prototype-roots:1", "proxy", "mean-look"]);
+        assert!(failures[0].title.contains("138 root clusters") && failures[0].detail.contains("refused: area 0.800"), "{:?}", failures[0]);
+        assert!(failures[1].detail.contains("9/16 views") && failures[1].detail.contains("no fallback"), "{:?}", failures[1]);
+        let lines = fail.lines(1);
+        assert!(lines[0].ends_with("gate FAILED") && lines.iter().any(|l| l.contains("1 more prototypes")) && lines.iter().filter(|l| l.contains("FAILED ")).count() == 3, "{lines:?}");
     }
 
     #[test]

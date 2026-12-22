@@ -1,416 +1,439 @@
 //! The impostors' host settings ([`IMPOSTORS`], `helio_settings`).
 //!
-//! Every default is the constant the code used before the key existed, except
-//! three the user approved on 2026-12-06 for parity with SmartImposter: the
-//! level bias -0.75 with blended levels, compressed atlases and traced impostor
-//! sun shadows (`a_project_without_keys_keeps_the_built_in_behaviour`); and the
-//! divergence audit of 2026-12-09 returned the shell (0.12), the most march
-//! steps (40) and the baked occlusion (6 rays, reach 0.15 radii) to the
-//! references' values (`.agents/FOLIAGE_STORED_PLAN.md`, "Divergence ledger").
-//! The sections:
-//! Selection (which meshes draw as impostors), Quality (the march), Bake (what
-//! an atlas holds: a change bakes every atlas again), Memory, Shadows and
-//! Debug.
+//! An impostor is a mesh's flat stand-in: pictures of it from many sides, baked
+//! into an atlas, that a pixel looks through as if the mesh were there. All of
+//! this group is advanced: what most projects choose is on the page of whoever
+//! offers [`helio_mesh_api::quality`]'s choices, which three settings here follow.
+//!
+//! Sizes on screen are in display pixels; the graph's build converts them
+//! ([`ImpostorSettings::at_scale`]). The sections: Hand-Over (which meshes draw
+//! as impostors), Drawing (the march), Baking (what an atlas holds: a change
+//! bakes every atlas again), Memory, Shadows and Debug.
 
 use helio_impostor_bake::BakeOptions;
 use helio_impostor_format::ViewMapping;
-use helio_settings::{choice, integer, live, number, pick, toggle, Choice, Group, Resolved};
+use helio_mesh_api::quality;
+use helio_settings::{
+    advanced, choice, display_pixels, following, integer, live, metres, number, only_when, pick, replaces, toggle,
+    Choice, Fixed, Follows, Group, Resolved, WasUnit,
+};
 
-const SELECTION: &str = "Selection";
-const QUALITY: &str = "Quality";
-const BAKE: &str = "Bake";
+const HANDOVER: &str = "Hand-Over";
+const DRAWING: &str = "Drawing";
+const BAKING: &str = "Baking";
 const MEMORY: &str = "Memory";
 const SHADOWS: &str = "Shadows";
 const DEBUG: &str = "Debug";
 
 const VIEW_MAPPINGS: &[Choice] = &[
-    choice("hemisphere", "Upper hemisphere"),
-    choice("sphere", "Full sphere"),
+    choice("hemisphere", "From Above"),
+    choice("sphere", "From All Around"),
 ];
 
 const RANGE_CLAMPS: &[Choice] = &[
     choice("off", "Off"),
-    choice("tiles", "Occupied tiles"),
-    choice("tiles_depth", "Occupied tiles and depths"),
+    choice("tiles", "Skip Empty Parts"),
+    choice("tiles_depth", "Skip Empty Parts and Depths"),
 ];
 
 const FAR_PROXIES: &[Choice] = &[
     choice("rectangle", "Rectangle"),
-    choice("hexagon", "Silhouette hexagon"),
+    choice("hexagon", "Hexagon"),
 ];
 
 const MARCH_PATHS: &[Choice] = &[
-    choice("raster", "Raster (a march a proxy fragment)"),
-    choice("compute", "Compute (a march a pixel)"),
+    choice("raster", "One Plant After Another"),
+    choice("compute", "Nearest First Per Pixel"),
 ];
+
+/// The widths [`quality::SIMPLIFY_DISTANCE`] stands for.
+const SWITCH_SIZES: Follows = Follows {
+    group: quality::GROUP,
+    key: quality::SIMPLIFY_DISTANCE,
+    values: &[
+        (quality::DISTANCES[0], Fixed::Number(900.0)),
+        (quality::DISTANCES[1], Fixed::Number(680.0)),
+        (quality::DISTANCES[2], Fixed::Number(500.0)),
+        (quality::DISTANCES[3], Fixed::Number(340.0)),
+    ],
+};
+
+/// The views a ray may ask that [`quality::FAR_DETAIL`] stands for.
+const VIEWS_PER_RAY: Follows = Follows {
+    group: quality::GROUP,
+    key: quality::FAR_DETAIL,
+    values: &[
+        (quality::LEVELS[0], Fixed::Number(2.0)),
+        (quality::LEVELS[1], Fixed::Number(3.0)),
+        (quality::LEVELS[2], Fixed::Number(3.0)),
+        (quality::LEVELS[3], Fixed::Number(3.0)),
+    ],
+};
+
+/// The bands [`quality::HANDOVER`] stands for.
+const DISSOLVE_BANDS: Follows = Follows {
+    group: quality::GROUP,
+    key: quality::HANDOVER,
+    values: &[
+        (quality::HANDOVERS[0], Fixed::Number(0.0)),
+        (quality::HANDOVERS[1], Fixed::Number(0.1)),
+        (quality::HANDOVERS[2], Fixed::Number(0.25)),
+        (quality::HANDOVERS[3], Fixed::Number(0.5)),
+    ],
+};
+
+/// The widest hand-over band: every mesh in it is drawn twice.
+pub const DISSOLVE_BAND_MAX: f64 = 0.5;
 
 /// A host lists this with its other settings groups.
 pub static IMPOSTORS: Group = Group {
     key: "impostors",
     title: "Mesh Impostors",
-    description: "Meshes with impostors on are drawn from a baked atlas where they are small on screen",
+    description: "Flat stand-ins that replace meshes with Impostor on once they are small on screen. They are baked once and drawn for a fraction of the cost",
     settings: &[
-        // ── Selection ───────────────────────────────────────────────────────
-        toggle(
+        // ── Hand-Over ──────────────────────────────────────────────────
+        advanced(toggle(
             "enabled",
             "Mesh Impostors",
-            SELECTION,
+            HANDOVER,
             true,
-            "Draw meshes that have impostors on from their baked atlas where they are small on screen",
-        ),
-        integer(
-            "switch_pixels",
-            "Switch Size (pixels)",
-            SELECTION,
-            (8, 4096),
-            512,
-            "A mesh whose bounds are no wider on screen than this is drawn as its impostor. A larger number switches nearer the camera: less geometry to draw, softer trees past the atlas's frame size (Bake / Frame Resolution)",
-        ),
-        number(
+            "Replace distant meshes with their stand-ins. Off, every tree is drawn in full at any distance, which costs many times more in a forest",
+        )),
+        advanced(display_pixels(following(SWITCH_SIZES, replaces("switch_pixels", WasUnit::RenderPixels, integer(
+            "switch_size",
+            "Switch Size",
+            HANDOVER,
+            (64, 4096),
+            680,
+            "A mesh narrower than this on the display is drawn as its stand-in. At 680 on a 1080-line display a tree 10 m across changes about 19 m away (45 degree view). Larger changes closer to you: faster, and near trees look softer. Smaller keeps full trees farther out: half the size is twice the distance and about four times as many full trees",
+        ))))),
+        advanced(following(DISSOLVE_BANDS, number(
             "dissolve_band",
-            "Switch Dissolve Band",
-            SELECTION,
-            (0.0, 2.0, 0.05),
+            "Hand-Over Band",
+            HANDOVER,
+            (0.0, DISSOLVE_BAND_MAX, 0.05),
             0.0,
-            "A band outside the switch size, as a fraction of it, in which a mesh and its impostor both draw and dissolve into each other pixel by pixel, so the hand-over does not pop. 0: an instant hand-over. 0.25 spreads it over the sizes from the switch to 1.25 times it. The band costs the geometry and the impostor over it, and lets the switch size be smaller",
-        ),
-        number(
+            "How gradually a mesh fades into its stand-in, as a share of the switch size. 0 changes at once, which can be seen as a small jump. 0.25 fades between the switch size and a quarter more. Every mesh in the band is drawn twice and shows a fine dot pattern, so keep it narrow",
+        ))),
+        advanced(metres(number(
             "draw_distance",
-            "Draw Distance (metres)",
-            SELECTION,
+            "Draw Distance",
+            HANDOVER,
             (0.0, 100_000.0, 10.0),
             0.0,
-            "Impostors farther from the camera than this are not drawn at all (their meshes neither): fewer instances to cull and march in very large worlds. 0: no limit",
-        ),
-        number(
+            "Stand-ins farther away than this are not drawn, so distant hills go bare. Saves time in very large worlds. 0: no limit",
+        ))),
+        // ── Drawing ──────────────────────────────────────────────────
+        advanced(metres(number(
             "far_quad_distance",
-            "Far Rectangle Distance (metres)",
-            QUALITY,
+            "Simple Outline Distance",
+            DRAWING,
             (0.0, 5000.0, 10.0),
             192.0,
-            "Stored foliage impostors farther from the camera than this are drawn from a camera-facing rectangle of two triangles that covers the baked box's silhouette, in place of the box's twelve: the same march and the same picture, a third of the vertices. Only plants a depth band holds wholly beyond this distance use it. 0: boxes everywhere",
-        ),
-        // ── Quality ─────────────────────────────────────────────────────────
-        live(toggle(
+            "Stored plants farther away than this are drawn inside a flat outline instead of a box. The picture is the same for a third of the corner points. 0: boxes everywhere",
+        ))),
+        advanced(live(toggle(
             "drawn_leaf_normals",
-            "Per-Sample Leaf Normals",
-            QUALITY,
+            "Leaf Sparkle",
+            DRAWING,
             true,
-            "Draw each sample's normal from the atlas texel's spread, which keeps foliage as bright as its triangles at the cost of noise a temporal resolve removes. Off: one averaged normal a texel, smoother and darker",
-        )),
-        number(
+            "Light each speck of a stand-in as a leaf of its own, which keeps distant crowns as bright as near ones. It adds fine noise that the upscaler or anti-aliasing smooths. Off: calmer and darker crowns. No cost either way",
+        ))),
+        advanced(number(
             "depth_shell",
-            "Depth Shell (radii)",
-            QUALITY,
+            "Hidden Depth",
+            DRAWING,
             (0.05, 1.0, 0.01),
             0.12,
-            "How deep the solid behind a baked surface is, as a fraction of the mesh's bounding radius: the depth a ray must cross to hit (default 0.12, as SmartImposter marches). Thinner shows more gaps in a crown seen from the side and from below and costs more march steps (a step moves at most 0.8 of the shell in depth); thicker fills more of the crown, smears trunks seen from the side and is cheaper. Changing it rebuilds the renderer",
-        ),
-        integer(
-            "max_march_steps",
-            "Most March Steps",
-            QUALITY,
-            (8, 128),
-            40,
-            "The most depth samples one pixel's march takes through an impostor's box (default 40, as SmartImposter marches). Fewer cost less GPU time at grazing views and can miss thin parts. Changing it rebuilds the renderer",
-        ),
-        integer(
-            "refine_steps",
-            "Surface Refinement Steps",
-            QUALITY,
-            (0, 10),
-            6,
-            "Halvings that place a hit between the last two march samples: each halves the depth error of the surface. Changing it rebuilds the renderer",
-        ),
-        number(
+            "How far behind a leaf a pixel still counts as hidden by it, as a share of the mesh's radius; past that the next baked picture is asked what is there. Deeper closes more gaps in a dense crown and costs a little more",
+        )),
+        advanced(following(VIEWS_PER_RAY, integer(
+            "views_per_ray",
+            "Pictures per Pixel",
+            DRAWING,
+            (1, 3),
+            3,
+            "How many of the three baked pictures around your view a pixel may look through: where a leaf hides what is behind it in one, the next one sees it. 3: the fullest crowns. 1: the fastest, with holes in dense crowns",
+        ))),
+        advanced(number(
             "mip_bias",
-            "Atlas Level Bias",
-            QUALITY,
+            "Sharpness Offset",
+            DRAWING,
             (-2.0, 2.0, 0.05),
             -0.75,
-            "Added to the atlas level a pixel reads (default -0.75, as SmartImposter reads). Negative reads finer levels: sharper impostors, more shimmer under motion. Positive reads coarser ones: softer and steadier. Changing it rebuilds the renderer",
-        ),
-        toggle(
+            "Below 0 stand-ins look sharper and shimmer more while you move; above 0 they look softer and calmer. Sharper reads more texture memory",
+        )),
+        advanced(toggle(
             "settle_magnified_coverage",
-            "Settle Magnified Impostor Edges",
-            QUALITY,
+            "Clean Edges Up Close",
+            DRAWING,
             true,
-            "A plant nearer than its atlas was baked for (a pixel smaller than an atlas texel) draws its edge where the atlas's coverage crosses one half instead of at a random level: no dither band as wide as the texel is in pixels. The same for the normal: its draw across the texel's spread narrows toward the texel's own normal, so a trunk or crown seen close up is not salt-and-pepper shaded (a little brighter or darker than the spread's average there). Off: the random level and the whole spread everywhere, which the temporal resolve averages only while the camera is still. Changing it rebuilds the renderer",
-        ),
-        toggle(
+            "Draw a stand-in seen closer than it was baked for with a clean edge and calm shading. Off: its edge and bark break up into dots, which only a still camera hides",
+        )),
+        advanced(toggle(
             "trilinear",
-            "Blend Atlas Levels",
-            QUALITY,
+            "Smooth Sharpness Changes",
+            DRAWING,
             true,
-            "Read colour, normal and material from the two atlas levels around a pixel's size and blend them, instead of one whole level a mesh: no step in sharpness as a mesh moves away, three more texture reads a hit. The march's depth stays on the nearest whole level. Changing it rebuilds the renderer",
-        ),
-        toggle(
+            "Blend between the sharp and the blurry version of a stand-in as it moves away. Off: a visible step in sharpness, for three fewer texture reads a pixel",
+        )),
+        advanced(toggle(
             "skip_empty_tiles",
-            "Skip Empty Tiles",
-            QUALITY,
+            "Skip Empty Parts",
+            DRAWING,
             true,
-            "Drop a pixel's march where the ray passes only parts of the atlas view that hold nothing (a 32 by 32 occupancy a view and level, built on the GPU when the atlas loads). The picture is the same; fewer depth samples for misses, a few buffer reads more for hits. Off: every ray that meets the view's content box marches. Changing it rebuilds the renderer",
-        ),
-        pick(
+            "Do no work for pixels that look past the plant. The picture is the same and faster; turn it off only to compare",
+        )),
+        advanced(pick(
             "march_range_clamp",
-            "Clamp March To Occupied Tiles",
-            QUALITY,
+            "Search Only Filled Parts",
+            DRAWING,
             RANGE_CLAMPS,
             "tiles_depth",
-            "Take only the march samples that can lie in a part of the atlas view that holds something: by the 32 by 32 occupancy the ray passes over, and by the depths of those parts too. The samples stay where they were, so the picture is the same; fewer depth reads for a few buffer reads. Changing it rebuilds the renderer",
-        ),
-        integer(
-            "flat_below_pixels",
-            "Flat Impostor Below (pixels)",
-            QUALITY,
+            "Search for the surface only where the stand-in holds something. The picture is the same; Skip Empty Parts and Depths leaves out the most work",
+        )),
+        advanced(display_pixels(replaces("flat_below_pixels", WasUnit::RenderPixels, integer(
+            "flat_below_size",
+            "Flat Below",
+            DRAWING,
             (0, 64),
             0,
-            "A plant narrower on screen than this takes one coverage sample on the middle of its atlas view and no march, with that plane's depth: much less GPU time on distant plants, a flat depth a plant (traced shadows on distant crowns change) and slightly different silhouettes. 0: every plant marches. Changing it rebuilds the renderer",
-        ),
-        integer(
-            "small_plant_pixels",
-            "Small Plant Size (pixels)",
-            QUALITY,
+            "A plant narrower than this on the display is drawn as a flat card. Much faster for distant forests; its shadows and outline change slightly. 0: never",
+        )))),
+        advanced(display_pixels(replaces("small_plant_pixels", WasUnit::RenderPixels, integer(
+            "small_plant_size",
+            "Small Plant Below",
+            DRAWING,
             (0, 256),
             0,
-            "A plant narrower on screen than this refines its hits with Small Plant Refinement Steps instead of Surface Refinement Steps: less GPU time, a coarser depth on distant plants. 0: none. Changing it rebuilds the renderer",
-        ),
-        integer(
-            "small_plant_refine_steps",
-            "Small Plant Refinement Steps",
-            QUALITY,
-            (0, 10),
-            3,
-            "Halvings that place a hit of a plant narrower than Small Plant Size; unused while that is 0. Changing it rebuilds the renderer",
-        ),
-        toggle(
+            "A plant narrower than this on the display looks through one baked picture only (Pictures per Pixel 1): faster, with a few more holes in distant crowns. 0: never",
+        )))),
+        advanced(toggle(
             "coherent_view_pick",
-            "One View Per Plant",
-            QUALITY,
+            "One Picture per Plant",
+            DRAWING,
             false,
-            "Draw every pixel of a plant from one of its atlas views, chosen once a plant, instead of blending the three nearest views by a random pick a pixel: the march reads fewer texture blocks; a plant can pop as the view angle changes and neighbouring views no longer blend. Changing it rebuilds the renderer",
-        ),
-        pick(
+            "Draw a plant from the one baked picture nearest to your view instead of mixing three. Faster; plants visibly jump to another picture as you move around them",
+        )),
+        advanced(pick(
             "far_proxy",
-            "Far Proxy Shape",
-            QUALITY,
+            "Far Outline Shape",
+            DRAWING,
             FAR_PROXIES,
             "rectangle",
-            "What far stored foliage (past Far Rectangle Distance) rasterizes: a rectangle that covers the baked box, or the box's silhouette as a hexagon of four triangles, which launches fewer fragments for six more vertices a plant. The picture is the same. A source that does not ask for the vertex count keeps the rectangle. Changing it rebuilds the renderer",
-        ),
-        pick(
+            "The flat outline of plants past Simple Outline Distance. A hexagon fits a crown closer, so fewer pixels are tried for a few more corner points. The picture is the same",
+        )),
+        advanced(pick(
             "march_path",
-            "March Path",
-            QUALITY,
+            "Drawing Order",
+            DRAWING,
             MARCH_PATHS,
             "raster",
-            "Raster: each proxy box's fragments march and the depth test keeps the nearest hit. Compute: impostors are binned into screen tiles, each pixel marches them nearest first and stops at the first that can no longer be in front, and each covered pixel is shaded once. Needs texture binding arrays; without them, past the binding array limit of atlases and while a debug view or pixel counting is on, the raster path draws. Changing it rebuilds the renderer",
-        ),
-        integer(
+            "How overlapping stand-ins are drawn. Nearest First Per Pixel stops at the first surface a pixel meets, which is meant for dense forests and takes extra video memory. The picture is the same. Graphics cards that cannot do it, and the debug views, use the first",
+        )),
+        advanced(only_when("march_path", "compute", integer(
             "compute_max_instances",
-            "Compute March: Most Instances",
-            QUALITY,
+            "Nearest First: Most Plants",
+            DRAWING,
             (1024, 1_048_576),
             262_144,
-            "The most impostor instances the compute march bins in a frame (208 bytes of video memory each); those past it are not drawn. Unused on the raster path. Changing it rebuilds the renderer",
-        ),
-        integer(
+            "The most stand-ins Nearest First draws in a frame; more than that and some are missing. 208 bytes of video memory each",
+        ))),
+        advanced(only_when("march_path", "compute", integer(
             "compute_tile_refs",
-            "Compute March: Tile References (thousands)",
-            QUALITY,
+            "Nearest First: List Size (thousands)",
+            DRAWING,
             (64, 16_384),
             2048,
-            "How many thousand instance-to-screen-tile references the compute march holds in a frame (4 bytes each); past it some plants are missing from some tiles. Unused on the raster path. Changing it rebuilds the renderer",
-        ),
-        integer(
+            "Room for the lists of which plant covers which part of the screen, 4 bytes an entry. Too small and plants are missing in places",
+        ))),
+        advanced(only_when("march_path", "compute", integer(
             "compute_max_per_tile",
-            "Compute March: Most Instances Per Tile",
-            QUALITY,
-            (64, 8192),
+            "Nearest First: Most Plants in One Spot",
+            DRAWING,
+            (64, crate::compute::MOST_PER_TILE as i64),
             1024,
-            "The most instances one 8 by 8 pixel tile of the compute march lists; past it some plants are missing from that tile. Bounds the work of one tile. Unused on the raster path. Changing it rebuilds the renderer",
-        ),
-        // ── Bake ────────────────────────────────────────────────────────────
-        live(integer(
+            "The most plants looked at behind one 8 by 8 pixel spot. Too small and plants are missing where the forest is deepest; larger costs time there",
+        ))),
+        // ── Baking ──────────────────────────────────────────────────
+        advanced(live(integer(
             "bake_views",
-            "Views per Side",
-            BAKE,
+            "Pictures per Side",
+            BAKING,
             (4, 32),
             12,
-            "The atlas holds this many views a side of its view grid (12: 144 views). More views: less ghosting between neighbouring views, more memory (it grows with the square). Changing it bakes every atlas again",
-        )),
-        live(integer(
+            "A stand-in is baked from this many directions along each side of a grid: 12 makes 144 pictures. More turns more smoothly as you walk past; memory grows with the square. Every stand-in is baked again, which takes minutes in a large project",
+        ))),
+        advanced(live(integer(
             "bake_resolution",
-            "Frame Resolution (texels)",
-            BAKE,
+            "Picture Size (texels)",
+            BAKING,
             (64, 1024),
             256,
-            "Texels across one view's square frame, rounded up to 32 (frames are then cropped to the mesh). Sharper impostors near the switch at the cost of memory and bake time, both growing with the square. Changing it bakes every atlas again",
-        )),
-        live(number(
+            "The size of each baked picture while Baked Detail is 0. Larger is sharper up close; memory and baking time grow with the square. Every stand-in is baked again",
+        ))),
+        advanced(live(number(
             "bake_texel_cm",
-            "Texel Size (cm)",
-            BAKE,
+            "Baked Detail (cm)",
+            BAKING,
             (0.0, 50.0, 0.5),
             5.5,
-            "Above 0: the size of one atlas texel on the mesh, so a mesh's frame resolution follows its size and every mesh is as sharp at the same distance (5.5 cm gives a 16 m tree 448 texels). 0: every mesh gets Frame Resolution texels whatever its size. Changing it bakes every atlas again",
-        )),
-        live(integer(
+            "The smallest detail a stand-in keeps, so large and small plants are equally sharp at the same distance. Halving it takes four times the memory. 0: every mesh gets Picture Size. Every stand-in is baked again",
+        ))),
+        advanced(live(integer(
             "bake_max_resolution",
-            "Most Frame Resolution (texels)",
-            BAKE,
+            "Largest Picture (texels)",
+            BAKING,
             (64, 1024),
             448,
-            "The largest frame a Texel Size may give a big mesh: bounds the memory and bake time of one atlas. Changing it bakes every atlas again",
-        )),
-        live(pick(
+            "The limit on the picture size Baked Detail may give a big mesh. Higher keeps large trees sharper for more memory. Every stand-in is baked again",
+        ))),
+        advanced(live(pick(
             "bake_views_from",
-            "Views Captured From",
-            BAKE,
+            "Baked Directions",
+            BAKING,
             VIEW_MAPPINGS,
             "hemisphere",
-            "Upper hemisphere: views from above the horizon only, all the atlas's resolution where rooted meshes (trees, rocks, buildings) are seen from. Full sphere: views from below as well, for meshes seen from any side (floating, flying or upside-down), at half the views above. Changing it bakes every atlas again",
-        )),
-        live(integer(
+            "From Above suits anything standing on the ground. From All Around also covers views from below, for floating or tumbling things, with half the detail from above. Every stand-in is baked again",
+        ))),
+        advanced(live(integer(
             "bake_supersample",
-            "Sub-samples per Texel (per axis)",
-            BAKE,
+            "Baking Smoothness",
+            BAKING,
             (1, 4),
             3,
-            "Rays a texel is traced with along each axis (3: 9 rays): smoother edges and coverage, bake time grows with the square. Changing it bakes every atlas again",
-        )),
-        live(integer(
+            "Samples across each baked texel. More gives smoother edges and a longer bake (3 takes nine times as long as 1); drawing costs the same. Every stand-in is baked again",
+        ))),
+        advanced(live(integer(
             "bake_occlusion_rays",
-            "Occlusion Rays",
-            BAKE,
+            "Inner Shading Samples",
+            BAKING,
             (0, 16),
             6,
-            "Ambient occlusion rays a sample traces into the mesh itself (default 6, as SmartImposter bakes): darkens the inside of a crown, which no light of the frame can reach from outside the impostor's box. 0: no occlusion baked, so an impostor takes the same light as its mesh, whose leaves carry only their material's occlusion; the crown then has no dark inside. Above 0 the impostor reads darker than the geometry it hands over from. Changing it bakes every atlas again (bake time only; the march reads the same texel)",
-        )),
-        live(integer(
+            "Darkens the inside of a crown, which light on the stand-in cannot reach by itself. 0 bakes none: crowns look flatter and a little brighter. Longer bakes only. Every stand-in is baked again",
+        ))),
+        advanced(live(integer(
             "bake_visibility_rays",
-            "Sky Visibility Rays",
-            BAKE,
+            "Sky Shading Samples",
+            BAKING,
             (0, 32),
             12,
-            "Rays a sample traces through the whole mesh in every direction (default 12, as SmartImposter bakes): how much sky a texel sees, weighted towards up, scales its baked occlusion by 0.7 to 1, so the inside of a crown takes less of the sky's light than its open top. 0: the occlusion rays alone. Changing it bakes every atlas again (bake time only; the march reads the same texel)",
-        )),
-        live(number(
+            "Makes the inside of a crown take less skylight than its open top. 0: Inner Shading alone. Longer bakes only. Every stand-in is baked again",
+        ))),
+        advanced(live(number(
             "bake_occlusion_range",
-            "Occlusion Reach (radii)",
-            BAKE,
+            "Inner Shading Reach",
+            BAKING,
             (0.05, 1.0, 0.05),
             0.15,
-            "How far an occlusion ray looks for the mesh, as a fraction of its bounding radius (default 0.15: SmartImposter reaches 1.5 m scaled by the radius over 8 m, kept between 0.2 and 1, which is 0.12 to 0.19 of a 8 to 12 m crown's radius). Changing it bakes every atlas again",
-        )),
-        live(integer(
+            "How far leaves darken each other, as a share of the mesh's radius. Larger makes darker crowns. Every stand-in is baked again",
+        ))),
+        advanced(live(integer(
             "bake_batches_per_submission",
-            "Bake Batches per Submission",
-            BAKE,
+            "Baking Speed",
+            BAKING,
             (1, 12),
             4,
-            "How many batches of a bake the GPU is given at once. More prepares atlases sooner; fewer leaves the editor's own drawing smoother while one bakes",
-        )),
-        live(integer(
+            "How much baking is handed to the graphics card at once. More finishes sooner; less keeps the editor smooth while it bakes",
+        ))),
+        advanced(live(integer(
             "bakes_at_once",
-            "Atlases Loaded at Once",
-            BAKE,
+            "Loaded at Once",
+            BAKING,
             (1, 8),
             2,
-            "How many atlases are loaded or baked at the same time while a level opens. More readies a level's impostors sooner and holds more memory meanwhile (a loading atlas holds its file and its levels)",
-        )),
-        // ── Memory ──────────────────────────────────────────────────────────
-        live(integer(
+            "How many stand-ins load or bake together while a level opens. More is ready sooner and holds more memory meanwhile",
+        ))),
+        // ── Memory ──────────────────────────────────────────────────
+        advanced(live(integer(
             "atlas_upload_mb",
-            "Atlas Upload Budget (MiB a frame)",
+            "Loading Budget (MiB a frame)",
             MEMORY,
             (0, 256),
             4,
-            "How many megabytes of a loaded atlas go up to the GPU in a 60 Hz frame (slower frames carry more, so an atlas is up in a bounded time). An atlas is drawn once all of it is up (its meshes draw their geometry until then). 0: all of it in one frame, which stalls that frame",
-        )),
-        live(toggle(
+            "How much of a loaded stand-in goes to video memory each frame. Lower avoids hitches; until one is there its mesh is drawn in full. 0: all at once, which stalls that frame",
+        ))),
+        advanced(live(toggle(
             "atlas_compression",
-            "Compress Atlases",
+            "Compress Stand-Ins",
             MEMORY,
             true,
-            "Keep atlases block compressed on the GPU: colour and material BC7, depth and normal BC5, the material map a level coarser. 3.25 bytes a texel against 16 (an atlas takes about a fifth of the memory) and less bandwidth for the march; small block errors in colour and depth. Needs a device that samples BC; others keep the raw atlas. Changing it loads every atlas again",
-        )),
-        live(integer(
+            "Store stand-ins in about a fifth of the video memory, with small errors in colour and depth. Off only to compare. They all load again",
+        ))),
+        advanced(live(integer(
             "atlas_budget_mb",
-            "Atlas Memory Budget (MiB)",
+            "Memory Limit (MiB)",
             MEMORY,
             (0, 65_536),
             0,
-            "The most video memory the resident atlases may take together. A mesh whose atlas would go past it keeps drawing its geometry, and the Problems panel says so. 0: no limit",
-        )),
-        // ── Shadows ─────────────────────────────────────────────────────────
-        live(toggle(
+            "The most video memory all stand-ins may take. Meshes past it are drawn in full, which is slower, and the Problems panel names them. 0: no limit",
+        ))),
+        // ── Shadows ──────────────────────────────────────────────────
+        advanced(live(toggle(
             "cast_shadows",
-            "Impostor Shadow Casters",
+            "Stand-Ins Cast Far Shadows",
             SHADOWS,
             true,
-            "Cast the sun's far shadows from the atlases where no mesh could shadow itself through them and a shadow texel is no finer than an atlas texel. Off: every shadow is cast by the triangles, exact and more GPU time over many meshes",
-        )),
-        toggle(
+            "Draw the sun's far shadows from the stand-ins. Off: from the full meshes, exact and much slower where there are many",
+        ))),
+        advanced(toggle(
             "shadow_early_depth",
-            "Early Depth In Impostor Shadow Casters",
+            "Skip Hidden Shadow Work",
             SHADOWS,
             false,
-            "Impostor shadow casters rasterize the front faces of their boxes and declare the depth conservative, so a hidden shadow texel is not marched (today they rasterize the back faces, which cannot reject). Can differ where a box crosses a shadow view's near plane. Needs early depth control on the device. Changing it rebuilds the renderer",
-        ),
-        // Rebuilds the graph: the tracer asks for the frame's history where
-        // its pass stands, which only building the graph does.
-        toggle(
+            "Leave out shadow work that something nearer covers. Meant to be faster where many trees stand behind each other seen from the sun; a shadow can change where a tree crosses the edge of the shadowed area",
+        )),
+        advanced(toggle(
             "traced_shadows",
-            "Traced Impostor Sun Shadows",
+            "Traced Tree Shadows",
             SHADOWS,
             true,
-            "Static meshes with a ready atlas cast no sun shadow maps: a ray from every surface towards the sun marches their atlases instead, averaged over frames. Fog and other readers of the shadow maps lose their shadows. Needs the deferred pipeline and binding arrays. Changing it rebuilds the renderer",
-        ),
-        integer(
+            "Find the sun's shadow of distant trees per pixel instead of drawing them into shadow maps: crowns shade each other in detail and nothing is redrawn as you move. Fog and other effects that read the shadow maps no longer see those trees. Off: softer, coarser forest shadows",
+        )),
+        advanced(only_when("traced_shadows", "true", integer(
             "traced_shadow_first_cascade",
-            "First Traced Cascade",
+            "Near Range Kept in Shadow Maps",
             SHADOWS,
             (0, 4),
             2,
-            "With traced shadows, the sun's cascades nearer than this one keep the meshes' own shadows (cascade 0 reaches 16 m, 1 reaches 80 m): the leaves' gaps make sun flecks on the ground near the camera, and those cascades redraw when the camera moves. 0: every tree is traced (no redraws, no flecks near the camera). Changing it rebuilds the renderer",
-        ),
-        integer(
+            "How many of the nearest shadow ranges keep the full meshes' shadows (1: to 16 m, 2: to 80 m). More gives sun flecks through leaves farther out and redraws them as you move. 0: every tree is traced",
+        ))),
+        advanced(metres(only_when("traced_shadows", "true", integer(
             "traced_cell_metres",
-            "Traced Shadow Cell (m)",
+            "Traced Shadow Reach",
             SHADOWS,
             (4, 32),
             8,
-            "The side of a cell of the grid the traced sun shadows look casters up in; the grid is 512 cells across, so its reach from the eye grows with the cell (8 m: 1.8 km, 16 m: 3.8 km) and so do the casters it lists (with the square) and those a ray tests in a cell. Past the reach the sun's far cover stands in (shadows.sun_far_cover_from should start there). Changing it rebuilds the renderer",
-        ),
-        live(integer(
+            "The size of the grid cell trees are looked up in. It sets how far traced shadows reach: 8 gives 1.8 km, 16 gives 3.8 km. Larger costs more for every pixel in the sun",
+        )))),
+        advanced(live(only_when("traced_shadows", "true", integer(
             "traced_shadow_block",
-            "Traced Shadow Block (pixels)",
+            "Traced Shadow Sharing",
             SHADOWS,
             (1, 2),
             1,
-            "1: every pixel traces a ray every frame. 2: one pixel of each 2x2 a frame, the others keep their reprojected history: less GPU time, noisier and slower to settle",
-        )),
-        // ── Debug ───────────────────────────────────────────────────────────
-        live(toggle(
+            "1 traces every drawn pixel each frame. 2 traces one in four and keeps the rest from the frames before: faster, noisier and slower to settle",
+        )))),
+        // ── Debug ──────────────────────────────────────────────────
+        advanced(live(toggle(
             "count_pixels",
-            "Count Impostor Pixels",
+            "Count Stand-In Pixels",
             DEBUG,
             false,
-            "Count the impostors' marched fragments, shaded pixels and march samples into the frame statistics (an estimate from one fragment in sixteen). Some GPU time while on; the impostor debug views the drawer paints count too",
-        )),
+            "Add how many pixels the stand-ins try and draw to the frame statistics. Costs some time while on",
+        ))),
     ],
 };
 
-/// How a pixel marches an atlas (Quality): pipeline constants of every pass
+/// How a pixel marches an atlas (Drawing): pipeline constants of every pass
 /// that marches (`impostor_views.wgsl`, `impostor_march.wgsl`), so a change
 /// rebuilds the graph. The default is the march as it was built.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ImpostorMarch {
-    /// Depth of the solid behind a baked surface, in radii.
+    /// How far behind a surface of a view, in radii, a ray is hidden by it.
     pub shell: f32,
-    pub max_steps: u32,
-    pub refine_steps: u32,
+    /// How many of the three views around a ray it may go through.
+    pub views: u32,
     /// Added to the level a pixel's size reads.
     pub mip_bias: f32,
     /// Colour, normal and material from two blended levels.
@@ -422,11 +445,10 @@ pub struct ImpostorMarch {
     /// Samples outside occupied tiles are not taken: 0 none, 1 tiles, 2 tiles
     /// and depths.
     pub range_clamp: u32,
-    /// Plants narrower than this (pixels) take one sample; 0: none.
-    pub flat_pixels: u32,
-    /// Plants narrower than this (pixels) refine with `small_refine`; 0: none.
-    pub small_pixels: u32,
-    pub small_refine: u32,
+    /// Plants narrower than this (render pixels) take one sample; 0: none.
+    pub flat_pixels: f32,
+    /// Plants narrower than this (render pixels) go through one view; 0: none.
+    pub small_pixels: f32,
     /// One view a plant.
     pub coherent_view: bool,
 }
@@ -440,11 +462,10 @@ impl Default for ImpostorMarch {
 impl ImpostorMarch {
     /// The march's pipeline constants, for a pipeline whose module includes
     /// `impostor_views.wgsl` and `impostor_march.wgsl`.
-    pub fn constants(&self) -> [(&'static str, f64); 12] {
+    pub fn constants(&self) -> [(&'static str, f64); 10] {
         [
             ("IMPOSTOR_SHELL", f64::from(self.shell)),
-            ("IMPOSTOR_MAX_STEPS", f64::from(self.max_steps)),
-            ("IMPOSTOR_REFINE_STEPS", f64::from(self.refine_steps)),
+            ("IMPOSTOR_VIEWS", f64::from(self.views)),
             ("IMPOSTOR_LOD_BIAS", f64::from(self.mip_bias)),
             ("IMPOSTOR_TRILINEAR", f64::from(u8::from(self.trilinear))),
             ("IMPOSTOR_SETTLE_MAGNIFIED", f64::from(u8::from(self.settle_magnified))),
@@ -452,7 +473,6 @@ impl ImpostorMarch {
             ("IMPOSTOR_RANGE_CLAMP", f64::from(self.range_clamp)),
             ("IMPOSTOR_FLAT_PIXELS", f64::from(self.flat_pixels)),
             ("IMPOSTOR_SMALL_PIXELS", f64::from(self.small_pixels)),
-            ("IMPOSTOR_SMALL_REFINE", f64::from(self.small_refine)),
             ("IMPOSTOR_COHERENT_VIEW", f64::from(u8::from(self.coherent_view))),
         ]
     }
@@ -487,7 +507,7 @@ pub struct ImpostorShadowEarlyDepth(pub bool);
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ImpostorFarHexagon(pub bool);
 
-/// How atlases are loaded and baked (Bake, Memory): read by the impostor host.
+/// How atlases are loaded and baked (Baking, Memory): read by the impostor host.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ImpostorBakeSettings {
     pub options: BakeOptions,
@@ -505,11 +525,12 @@ impl Default for ImpostorBakeSettings {
     }
 }
 
-/// [`IMPOSTORS`] as read.
+/// [`IMPOSTORS`] as read: sizes on screen in display pixels, until
+/// [`Self::at_scale`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ImpostorSettings {
     pub enabled: bool,
-    pub switch_pixels: u32,
+    pub switch_size: f32,
     /// The switch's dissolve band, as a fraction of its width; 0: none.
     pub dissolve_band: f32,
     /// Metres past which no impostor draws; 0: no limit.
@@ -546,15 +567,14 @@ impl ImpostorSettings {
         let whole = |key: &str| settings.number(key).max(0.0);
         Self {
             enabled: settings.bool("enabled"),
-            switch_pixels: whole("switch_pixels") as u32,
+            switch_size: whole("switch_size") as f32,
             dissolve_band: whole("dissolve_band") as f32,
             draw_distance: whole("draw_distance") as f32,
             far_quad_distance: whole("far_quad_distance") as f32,
             drawn_leaf_normals: settings.bool("drawn_leaf_normals"),
             march: ImpostorMarch {
                 shell: settings.number("depth_shell") as f32,
-                max_steps: whole("max_march_steps") as u32,
-                refine_steps: whole("refine_steps") as u32,
+                views: whole("views_per_ray") as u32,
                 mip_bias: settings.number("mip_bias") as f32,
                 trilinear: settings.bool("trilinear"),
                 settle_magnified: settings.bool("settle_magnified_coverage"),
@@ -564,9 +584,8 @@ impl ImpostorSettings {
                     "tiles" => 1,
                     _ => 2,
                 },
-                flat_pixels: whole("flat_below_pixels") as u32,
-                small_pixels: whole("small_plant_pixels") as u32,
-                small_refine: whole("small_plant_refine_steps") as u32,
+                flat_pixels: whole("flat_below_size") as f32,
+                small_pixels: whole("small_plant_size") as f32,
                 coherent_view: settings.bool("coherent_view_pick"),
             },
             compute: ImpostorCompute {
@@ -607,11 +626,22 @@ impl ImpostorSettings {
         }
     }
 
+    /// These settings for frames rendered at `scale` of the display's
+    /// resolution: every size on screen in render pixels, so the hand-overs stay
+    /// where they are on the display. The one place they are converted
+    /// (`helio_feature_api::FeatureSettings::insert_scaled` calls it).
+    pub fn at_scale(mut self, scale: f32) -> Self {
+        self.switch_size *= scale;
+        self.march.flat_pixels *= scale;
+        self.march.small_pixels *= scale;
+        self
+    }
+
     /// What the meshes' geometry cull and the impostor cull switch at.
     pub fn switch(&self) -> helio_mesh_api::ImpostorSwitch {
         helio_mesh_api::ImpostorSwitch {
             pixels: if self.enabled {
-                self.switch_pixels as f32
+                self.switch_size
             } else {
                 0.0
             },
@@ -643,7 +673,9 @@ mod tests {
     fn a_project_without_keys_keeps_the_built_in_behaviour() {
         let s = ImpostorSettings::default();
         assert!(s.enabled);
-        assert_eq!(s.switch_pixels, 512);
+        // 510 render pixels at the default render scale of 0.75 (512 before sizes were in display pixels).
+        assert_eq!(s.switch_size, 680.0);
+        assert_eq!(s.at_scale(0.75).switch_size, 510.0);
         assert_eq!(s.dissolve_band, 0.0);
         assert_eq!(s.draw_distance, 0.0);
         assert_eq!(s.far_quad_distance, 192.0);
@@ -654,16 +686,14 @@ mod tests {
             s.march,
             ImpostorMarch {
                 shell: 0.12,
-                max_steps: 40,
-                refine_steps: 6,
+                views: 3,
                 mip_bias: -0.75,
                 trilinear: true,
                 settle_magnified: true,
                 skip_empty: true,
                 range_clamp: 2,
-                flat_pixels: 0,
-                small_pixels: 0,
-                small_refine: 3,
+                flat_pixels: 0.0,
+                small_pixels: 0.0,
                 coherent_view: false,
             }
         );
@@ -708,12 +738,10 @@ mod tests {
             assert!(views.contains(line), "{line}");
         }
         for line in [
-            "override IMPOSTOR_MAX_STEPS: u32 = 40u;",
-            "override IMPOSTOR_REFINE_STEPS: u32 = 6u;",
+            "override IMPOSTOR_VIEWS: u32 = 3u;",
             "override IMPOSTOR_RANGE_CLAMP: u32 = 2u;",
             "override IMPOSTOR_FLAT_PIXELS: f32 = 0.0;",
             "override IMPOSTOR_SMALL_PIXELS: f32 = 0.0;",
-            "override IMPOSTOR_SMALL_REFINE: u32 = 3u;",
             "override IMPOSTOR_COHERENT_VIEW: bool = false;",
         ] {
             assert!(march.contains(line), "{line}");
@@ -731,14 +759,13 @@ mod tests {
         let base = ImpostorSettings::default();
         let cases: &[(&str, Value)] = &[
             ("enabled", Value::Bool(false)),
-            ("switch_pixels", Value::Number(384.0)),
+            ("switch_size", Value::Number(384.0)),
             ("dissolve_band", Value::Number(0.5)),
             ("draw_distance", Value::Number(2000.0)),
             ("far_quad_distance", Value::Number(400.0)),
             ("drawn_leaf_normals", Value::Bool(false)),
             ("depth_shell", Value::Number(0.3)),
-            ("max_march_steps", Value::Number(64.0)),
-            ("refine_steps", Value::Number(3.0)),
+            ("views_per_ray", Value::Number(2.0)),
             ("mip_bias", Value::Number(0.0)),
             ("trilinear", Value::Bool(false)),
             ("settle_magnified_coverage", Value::Bool(false)),
@@ -764,9 +791,8 @@ mod tests {
             ("traced_cell_metres", Value::Number(16.0)),
             ("count_pixels", Value::Bool(true)),
             ("march_range_clamp", Value::Text("off".into())),
-            ("flat_below_pixels", Value::Number(16.0)),
-            ("small_plant_pixels", Value::Number(16.0)),
-            ("small_plant_refine_steps", Value::Number(2.0)),
+            ("flat_below_size", Value::Number(16.0)),
+            ("small_plant_size", Value::Number(16.0)),
             ("coherent_view_pick", Value::Bool(true)),
             ("far_proxy", Value::Text("hexagon".into())),
             ("march_path", Value::Text("compute".into())),
@@ -794,10 +820,29 @@ mod tests {
         assert_eq!(with("atlas_budget_mb", Value::Number(1024.0)).bake.budget_bytes, 1 << 30);
     }
 
+    /// A band past half the switch size draws whole stands of trees twice: a
+    /// project that stored one gets the widest that makes sense.
+    #[test]
+    fn the_band_ends_where_it_still_makes_sense() {
+        assert_eq!(with("dissolve_band", Value::Number(2.0)).dissolve_band, 0.5);
+    }
+
+    /// The hand-over is at the same width on the display at every render scale.
+    #[test]
+    fn sizes_on_screen_follow_the_display() {
+        let s = with("flat_below_size", Value::Number(16.0));
+        for scale in [0.5, 0.67, 0.75, 1.0] {
+            let at = s.at_scale(scale);
+            assert!((at.switch().pixels / scale - 680.0).abs() < 1e-3, "{scale}");
+            assert!((at.march.flat_pixels / scale - 16.0).abs() < 1e-4, "{scale}");
+            assert_eq!(at.switch().dissolve_band, s.dissolve_band, "a share of the size has no pixels");
+        }
+    }
+
     #[test]
     fn values_out_of_range_are_clamped() {
-        let s = with("max_march_steps", Value::Number(100_000.0));
-        assert_eq!(s.march.max_steps, 128);
+        let s = with("views_per_ray", Value::Number(100_000.0));
+        assert_eq!(s.march.views, 3);
         let s = with("depth_shell", Value::Number(-4.0));
         assert_eq!(s.march.shell, 0.05);
         let s = with("bakes_at_once", Value::Number(0.0));
@@ -806,7 +851,7 @@ mod tests {
 
     #[test]
     fn every_setting_is_described_bounded_and_in_a_section() {
-        let sections = [SELECTION, QUALITY, BAKE, MEMORY, SHADOWS, DEBUG];
+        let sections = [HANDOVER, DRAWING, BAKING, MEMORY, SHADOWS, DEBUG];
         let mut keys = std::collections::HashSet::new();
         for s in IMPOSTORS.settings {
             assert!(keys.insert(s.key), "{} twice", s.key);
@@ -818,7 +863,11 @@ mod tests {
                 Kind::Choice(options) => assert!(options.len() > 1, "{}", s.key),
                 Kind::Toggle | Kind::Color => {}
             }
-            assert!(s.accept(s.default.clone()).is_some(), "{}: default out of range", s.key);
+            assert_eq!(s.accept(s.default.clone()).as_ref(), Some(&s.default), "{}: default out of range", s.key);
+            assert!(s.advanced, "{}: the front page is the choices' owner's", s.key);
+            if let Some((key, _)) = s.enabled_when {
+                assert!(IMPOSTORS.setting(key).is_some(), "{} waits for {key}", s.key);
+            }
         }
     }
 
@@ -826,9 +875,9 @@ mod tests {
     fn what_rebuilds_and_what_applies_live() {
         let rebuilds = |key: &str| IMPOSTORS.setting(key).unwrap().applies == Applies::Rebuild;
         // Pipeline constants and graph settings.
-        for key in ["enabled", "switch_pixels", "dissolve_band", "draw_distance", "far_quad_distance", "depth_shell",
-            "max_march_steps", "refine_steps", "mip_bias", "trilinear", "settle_magnified_coverage", "skip_empty_tiles", "march_range_clamp", "flat_below_pixels",
-            "small_plant_pixels", "small_plant_refine_steps", "coherent_view_pick", "far_proxy", "march_path", "compute_max_instances", "compute_tile_refs", "compute_max_per_tile", "shadow_early_depth", "traced_shadows", "traced_shadow_first_cascade", "traced_cell_metres"] {
+        for key in ["enabled", "switch_size", "dissolve_band", "draw_distance", "far_quad_distance", "depth_shell",
+            "views_per_ray", "mip_bias", "trilinear", "settle_magnified_coverage", "skip_empty_tiles", "march_range_clamp", "flat_below_size",
+            "small_plant_size", "coherent_view_pick", "far_proxy", "march_path", "compute_max_instances", "compute_tile_refs", "compute_max_per_tile", "shadow_early_depth", "traced_shadows", "traced_shadow_first_cascade", "traced_cell_metres"] {
             assert!(rebuilds(key), "{key}");
         }
         // Read by the host each frame.

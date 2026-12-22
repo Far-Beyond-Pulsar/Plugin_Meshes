@@ -3,6 +3,18 @@
 //! enlargement that keeps a thinned set's expected covered area, and the per-frame rotation that
 //! lets the temporal pass resolve every piece. The cook's CPU twin and the GPU cull use these; the
 //! smart-parts code of virtual geometry re-exports them (one owner).
+//!
+//! # Ranks as a circle
+//!
+//! A piece's rank is a hash of its index in its prototype ([`rank_of`]) plus its placement's offset
+//! ([`placement_offset`]), wrapping in `u32` ([`part_rank`]); the frame's rotation adds to the
+//! same sum. So every placement of a prototype orders its pieces alike around the circle of `2^32`
+//! ranks, and what a placement draws at density `d` is an arc of that circle, `threshold(d)` long,
+//! that starts somewhere else for each placement and each frame. The order being the prototype's,
+//! the cook can sort by it: pieces next to each other on the circle share a cluster, a cluster is a
+//! short span of ranks, and one test ([`span_survives_at`]) says that none of its pieces is drawn.
+//! The test is asked at a density no piece of the span is over ([`span_density`]), so it never
+//! drops a cluster that holds a survivor.
 
 fn splitmix(mut x: u64) -> u64 {
     x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -14,6 +26,20 @@ fn splitmix(mut x: u64) -> u64 {
 /// Stable thinning rank of instance `i`.
 pub fn rank_of(i: u32) -> u32 {
     (splitmix(i as u64) >> 32) as u32
+}
+
+/// What a placement adds to its pieces' ranks: a hash of the plant-wide index of its first piece
+/// (`first`: the pieces of the placements before it). The complement keeps it clear of the piece
+/// indices [`rank_of`] hashes. Computed where the placement is written (the cook), so the GPU
+/// only adds it.
+pub fn placement_offset(first: u32) -> u32 {
+    rank_of(!first)
+}
+
+/// The rank of piece `piece` of a prototype in a placement of offset `offset`
+/// ([`placement_offset`]): the prototype's order, rotated. The GPU twin is `mp_part_rank`.
+pub fn part_rank(piece: u32, offset: u32) -> u32 {
+    rank_of(piece).wrapping_add(offset)
 }
 
 /// True when an instance with this rank is drawn at density `d` (0..1].
@@ -60,6 +86,45 @@ pub fn survives_at(rank: u32, density: f32, frame: Option<u32>) -> bool {
         None => rank,
     };
     u < threshold(density)
+}
+
+/// Whether any rank of the span `start ..= start + extent` (wrapping) may be drawn at density
+/// `density` in frame `frame`: whether [`survives_at`] holds for some rank of it. Exact for the
+/// span; integer arithmetic only, as [`survives_at`]. The GPU twin is `mp_span_survives_at`.
+pub fn span_survives_at(start: u32, extent: u32, density: f32, frame: Option<u32>) -> bool {
+    if density >= 1.0 {
+        return true;
+    }
+    let u = match frame {
+        Some(f) => start.wrapping_add(f.wrapping_mul(GOLDEN_STEP)),
+        None => start,
+    };
+    let t = threshold(density);
+    // The drawn ranks are `0 .. t`: the span starts among them, or passes `2^32` and reaches 0.
+    t != 0 && (u < t || extent > !u)
+}
+
+/// What [`span_density`] raises its pixels and its density by: more than the rounding by which a
+/// piece's own evaluation may differ from the span's (a GPU division is not correctly rounded).
+pub const SPAN_SLACK: f32 = 1.0001;
+
+/// A density no piece of a group is drawn over ([`thin`]'s densities, the lower one where both
+/// rules thin a piece). `kind` describes the group: the largest radius; the largest tube radius
+/// times level widening, or 0 when some piece is no tube; `foliage` only when every piece is.
+/// `px_per_unit` is at least any piece's. The GPU twin is `mp_span_density`.
+pub fn span_density(kind: &PieceKind, px_per_unit: f32, t: &Tuning) -> f32 {
+    let ppu = px_per_unit * SPAN_SLACK;
+    let diameter_px = 2.0 * kind.radius * ppu;
+    let mut density = 1.0f32;
+    if t.min_part_px > 0.0 && kind.foliage {
+        density = density_for(diameter_px, kind.plant.part_px(t), t.max_boost);
+    }
+    // Every piece is at most this long on screen, so where this holds the rule thins every one.
+    if t.min_twig_px > 0.0 && kind.tube_radius > 0.0 && diameter_px <= t.max_twig_len_px {
+        let width_px = 2.0 * kind.tube_radius * ppu;
+        density = density.min((width_px / t.min_twig_px).clamp(1.0 / kind.plant.twig_cap(t).max(1.0), 1.0));
+    }
+    density * SPAN_SLACK
 }
 
 /// One level of a piece as the decision reads it.
@@ -213,6 +278,12 @@ impl Tuning {
     pub fn to_gpu(&self) -> [f32; 8] {
         [self.pixel_error, self.solid_error_scale, self.min_part_px, self.max_boost, self.min_twig_px, self.max_twig_len_px, self.max_twig_widen, 0.0]
     }
+
+    /// [`Self::to_gpu`] read back.
+    pub fn from_gpu(row: &[f32; 8]) -> Self {
+        let [pixel_error, solid_error_scale, min_part_px, max_boost, min_twig_px, max_twig_len_px, max_twig_widen, _] = *row;
+        Self { pixel_error, solid_error_scale, min_part_px, max_boost, min_twig_px, max_twig_len_px, max_twig_widen }
+    }
 }
 
 /// What a piece draws this frame: a level, its enlargement (0: thinned out; across its axis only
@@ -282,6 +353,108 @@ pub fn thin(kind: &PieceKind, level_widen: f32, px_per_unit: f32, rank: u32, fra
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stream of `u32`s for the randomised tests.
+    fn stream(mut x: u64) -> impl FnMut() -> u32 {
+        move || {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (splitmix(x) >> 32) as u32
+        }
+    }
+
+    /// The span test is exactly "some rank of the span survives": against every rank of short
+    /// spans, and against the ranks that decide it (the ends, 0 and the last drawn one) of long
+    /// ones. Starts, rotations and densities at random, spans that pass `2^32` among them.
+    #[test]
+    fn a_span_survives_exactly_when_one_of_its_ranks_does() {
+        let mut next = stream(3);
+        let (mut wrapped, mut dropped) = (0, 0);
+        for i in 0..200_000u32 {
+            let density = match i % 5 {
+                0 => 0.0,
+                1 => 1.0,
+                2 => (next() % 40) as f32 * 1.0e-9,
+                _ => (next() >> 8) as f32 / (1u32 << 24) as f32,
+            };
+            let frame = (i % 3 != 0).then_some(next() % 1000);
+            let rotation = frame.map_or(0, |f| f.wrapping_mul(GOLDEN_STEP));
+            let extent = if i % 2 == 0 { next() % 24 } else { next() };
+            // Half the starts just before the circle closes.
+            let start = if i % 4 < 2 { 0u32.wrapping_sub(next() % 32).wrapping_sub(rotation) } else { next() };
+            let mut ranks = vec![start, start.wrapping_add(extent)];
+            if extent < 24 {
+                ranks = (0..=extent).map(|k| start.wrapping_add(k)).collect();
+            } else {
+                for rank in [0u32.wrapping_sub(rotation), threshold(density).wrapping_sub(1).wrapping_sub(rotation)] {
+                    if rank.wrapping_sub(start) <= extent {
+                        ranks.push(rank);
+                    }
+                }
+            }
+            let want = ranks.iter().any(|&r| survives_at(r, density, frame));
+            assert_eq!(span_survives_at(start, extent, density, frame), want, "{start:#x} + {extent:#x} at {density} in {frame:?}");
+            wrapped += usize::from(start.wrapping_add(rotation).checked_add(extent).is_none());
+            dropped += usize::from(!want);
+        }
+        assert!(wrapped > 10_000 && dropped > 10_000, "{wrapped} spans wrapped, {dropped} dropped");
+    }
+
+    /// The span's density is at least the density any of its pieces is thinned at: a piece that
+    /// survives has a span that does, whatever the pieces' sizes, kinds and distances.
+    #[test]
+    fn a_span_is_thinned_no_harder_than_any_of_its_pieces() {
+        let mut next = stream(11);
+        let mut unit = move || (next() >> 8) as f32 / (1u32 << 24) as f32;
+        let (mut culled, mut kept) = (0, 0);
+        for i in 0..60_000u32 {
+            let foliage = i % 3 != 0;
+            let tubes = i % 3 != 1;
+            let plant = PlantTuning { exponents: [1.0; 2], twig_cap: [0.0, 4.0, 8.0][i as usize % 3], part_px: [0.0, 1.5][i as usize % 2] };
+            let ppu = 1.0 + unit() * unit() * 600.0;
+            let n = 1 + i % 9;
+            let pieces: Vec<(PieceKind, f32, f32, u32)> = (0..n)
+                .map(|_| {
+                    let kind = PieceKind { radius: 0.002 + unit() * 0.05, tube_radius: if tubes { 0.0002 + unit() * 0.003 } else { 0.0 }, needle: false, solid: !foliage, foliage, plant };
+                    (kind, 1.0 + unit(), ppu * (0.5 + 0.5 * unit()), (unit() * 1.0e9) as u32)
+                })
+                .collect();
+            let kind = PieceKind {
+                radius: pieces.iter().map(|p| p.0.radius).fold(0.0, f32::max),
+                tube_radius: pieces.iter().map(|p| p.0.tube_radius * p.1).fold(0.0, f32::max),
+                ..pieces[0].0
+            };
+            let lo = pieces.iter().map(|p| p.3).min().unwrap();
+            let extent = pieces.iter().map(|p| p.3).max().unwrap() - lo;
+            let (offset, frame) = ((unit() * 4.0e9) as u32, Some(i));
+            let t = Tuning::DEFAULT;
+            let span = span_survives_at(lo.wrapping_add(offset), extent, span_density(&kind, ppu, &t), frame);
+            let any = pieces.iter().any(|(kind, widen, ppu, rank)| thin(kind, *widen, *ppu, rank.wrapping_add(offset), frame, &t).0 > 0.0);
+            assert!(span || !any, "{kind:?} at {ppu}");
+            culled += usize::from(!span);
+            kept += usize::from(span);
+        }
+        assert!(culled > 2_000 && kept > 2_000, "{culled} culled, {kept} kept");
+    }
+
+    /// A placement rotates its prototype's order and changes nothing else: at any offset the
+    /// drawn pieces are an arc of the prototype's sorted ranks, its density's share of them.
+    #[test]
+    fn a_placement_draws_an_arc_of_its_prototype_s_order() {
+        let n = 4096u32;
+        let mut order: Vec<u32> = (0..n).collect();
+        order.sort_by_key(|&p| rank_of(p));
+        let mut offsets = std::collections::BTreeSet::new();
+        for first in (0..200u32).map(|k| k * 137) {
+            let offset = placement_offset(first);
+            offsets.insert(offset);
+            let drawn: Vec<bool> = order.iter().map(|&p| survives_at(part_rank(p, offset), 1.0 / 9.0, Some(first))).collect();
+            let edges = (0..drawn.len()).filter(|&i| drawn[i] != drawn[(i + 1) % drawn.len()]).count();
+            assert_eq!(edges, 2, "one arc");
+            let share = drawn.iter().filter(|&&d| d).count() as f32 / n as f32;
+            assert!((share - 1.0 / 9.0).abs() < 0.03, "{share}");
+        }
+        assert_eq!(offsets.len(), 200, "each placement its own arc");
+    }
 
     /// Rotated by frame, every piece is drawn in its density's share of the frames, and at any
     /// one frame the survivors of a lower density are a subset of a higher one's.

@@ -1,8 +1,7 @@
 //! The Clade editor's numbers as MCP tools (`.agents/CLADE_EDITOR_PLAN.md`, C1): `clade_report` and `clade_why`.
 //!
 //! Both open the plant the way the Clade editor does (`clade_editor::document::Document::open`) and answer from
-//! the same functions the Levels panel calls (`clade_editor::distance`), so an agent reads the numbers a person
-//! sees. Neither needs the UI thread or a window; they read the files (a plant source and its cooked Clade).
+//! `clade_editor::distance`, the CPU twin of the GPU's decision. Neither needs the UI thread or a window; they read the files (a plant source and its cooked Clade).
 
 use std::path::PathBuf;
 
@@ -121,7 +120,7 @@ pub(crate) fn add(p: &mut pulsar_plugins::PluginBuilder) {
         origin: p.origin(),
         name: "clade_report",
         title: "Clade: what a plant draws at distances",
-        description: "For a plant (.plantsrc or its cooked .clade) what its Clade draws as the camera moves away: per distance the pieces placed, the pieces drawn and thinned, triangles drawn against level 0, the pieces and triangles per level, the worst error shown in pixels and the pieces still over the pixel error. The numbers the Clade editor's Levels panel shows, from the same code the GPU's decision is checked against. Defaults to the panel's eight distances (2 to 320 m); pass `distances` for others. Read-only. Call `clade_why` next to see why one piece takes its level.",
+        description: "For a plant (.plantsrc or its cooked .clade) what its Clade draws as the camera moves away: per distance the pieces placed, the pieces drawn and thinned, triangles drawn against level 0, the pieces and triangles per level, the worst error shown in pixels and the pieces still over the pixel error. From the same code the GPU's decision is checked against. Defaults to eight distances (2 to 320 m); pass `distances` for others. Read-only. Call `clade_why` next to see why one piece takes its level.",
         input_schema: REPORT_SCHEMA,
         annotations: Annotations::READ_ONLY,
         call: report,
@@ -130,7 +129,7 @@ pub(crate) fn add(p: &mut pulsar_plugins::PluginBuilder) {
         origin: p.origin(),
         name: "clade_why",
         title: "Clade: why a piece takes its level",
-        description: "Why one piece of one placement of a plant is drawn as it is from `distance` metres: its level, enlargement, tube widening and the numbers behind them (the distance, the error against the pixel error, the cheaper levels refused, the thinning test and its rank). The Levels panel's \"Why this level\" readout, from the same `clade_editor::distance::why`. `placement` is an index into the plant's placements and `piece` into its prototype's pieces. Read-only.",
+        description: "Why one piece of one placement of a plant is drawn as it is from `distance` metres: its level, enlargement, tube widening and the numbers behind them (the distance, the error against the pixel error, the cheaper levels refused, the thinning test and its rank). `placement` is an index into the plant's placements and `piece` into its prototype's pieces. Read-only.",
         input_schema: WHY_SCHEMA,
         annotations: Annotations::READ_ONLY,
         call: why,

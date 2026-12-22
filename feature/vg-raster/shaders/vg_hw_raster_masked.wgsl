@@ -50,22 +50,24 @@ fn vs_masked(
     if (tri >= vgd_tri_count(cl)) {
         return out;
     }
-    let m = vg_cluster_transform(vis, cl);
+    let ctx = vg_context(vis.instance);
+    let m = vg_cluster_transform(ctx);
     var corner = vi % 3u;
     if (corner != 0u && vg_is_mirrored(m)) {
         corner = 3u - corner;
     }
     let idx = vgd_tri(cs, cl, tri);
-    let blk = vgd_pos_block(cs, cl, vg_asset_of(vis));
-    let p = vgd_pos(blk, idx[corner]);
-    let mv = vg_vertex_transform(vis, cl, cs, m, idx[corner]);
-    out.pos = vg_to_clip(mv, p);
-    out.world = (mv * vec4<f32>(p, 1.0)).xyz;
+    let mv = vg_vertex_transform(ctx, cl, cs, m, idx[corner]);
     out.id = vg_vis_pack(ii, tri);
     out.instance = vis.instance;
+    let blk = vgd_pos_block(cs, cl, ctx.asset_slot);
+    // A corner of a part thinned out this frame sits at the part's centre: its
+    // position is not decoded (`vg_placed_point`).
+    let world = vg_placed_point(mv, blk, idx[corner]);
+    out.pos = vg_placed_clip(world);
+    out.world = world.xyz;
     out.uv = vga_uv0(cs, blk, idx[corner]);
-    // Section `material_slot` of the instance is the object row's material.
-    out.material = vg_object(vg_instances[vis.instance], vgd_material(cl)).head[2];
+    out.material = vg_material_of(ctx, cl);
     return out;
 }
 

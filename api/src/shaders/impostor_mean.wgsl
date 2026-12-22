@@ -12,22 +12,33 @@ struct ImpostorMean {
     // Mean normal spread (the surface map's red), roughness, metallic and transmission (a multiple of the colour).
     surface: vec4<f32>,
     // A slot's row: the first view row, the grid (views a side; 0: no view rows), the mapping
-    // (`IMPOSTOR_SPHERE` or the upper hemisphere). A view row: zero.
+    // (`IMPOSTOR_SPHERE` or the upper hemisphere) in the low half and the atlas's radius in the high half, and
+    // half the width and height of a view's frame (`unpack2x16float`), mesh units. Zero in a view row.
     views: vec4<u32>,
 }
 
 // What an atlas's surface map alpha is the transmission over (`helio_impostor_format::TRANSMISSION_SCALE`).
 const IMPOSTOR_TRANSMISSION_SCALE: f32 = 8.0;
 
-// `a`, `b` and `c` weighted by `w` (summing to 1): the expected look of a sample that picks one of three views
-// by those weights, without the noise of the pick.
-fn impostor_mean_blend(a: ImpostorMean, b: ImpostorMean, c: ImpostorMean, w: vec3<f32>) -> ImpostorMean {
-    var out: ImpostorMean;
-    out.albedo = a.albedo * w.x + b.albedo * w.y + c.albedo * w.z;
-    out.normal = a.normal * w.x + b.normal * w.y + c.normal * w.z;
-    out.surface = a.surface * w.x + b.surface * w.y + c.surface * w.z;
-    out.views = vec4<u32>(0u);
-    return out;
+// A view's frame boxed down to `IMPOSTOR_THUMB_TEXELS` a side (`helio_mesh_api::ImpostorThumbTexel`, 8 bytes a texel;
+// `IMPOSTOR_THUMBS`): what a plant a few pixels wide is drawn from in place of its atlas.
+struct ImpostorThumbTexel {
+    // Square root of the linear albedo, and the share of the texel that is foliage (`unpack4x8unorm`).
+    look: u32,
+    // The normal on the sphere's octahedron (`impostor_oct_decode` of `IMPOSTOR_SPHERE`), the baked occlusion, and
+    // the depth toward the viewer, 0..1 for -1 to 1 radii.
+    shape: u32,
+}
+
+// `helio_mesh_api::IMPOSTOR_THUMB_TEXELS`, and `IMPOSTOR_MAX_SLOTS`: the slot rows in front of the view rows.
+const IMPOSTOR_THUMB_TEXELS: u32 = 16u;
+const IMPOSTOR_MEAN_SLOTS: u32 = 1024u;
+
+// Where in `IMPOSTOR_THUMBS` the view of row `row` of `IMPOSTOR_MEAN` holds `at`, 0..1 across its frame and up it.
+fn impostor_thumb_texel(row: u32, at: vec2<f32>) -> u32 {
+    let side = IMPOSTOR_THUMB_TEXELS;
+    let texel = min(vec2<u32>(max(at, vec2<f32>(0.0)) * f32(side)), vec2<u32>(side - 1u));
+    return ((row - IMPOSTOR_MEAN_SLOTS) * side + texel.y) * side + texel.x;
 }
 
 // Each tree's own shade of green from its seed, on its leaves only (the reference's `treeTint`: a hue from the

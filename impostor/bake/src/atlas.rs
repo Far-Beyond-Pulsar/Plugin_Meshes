@@ -36,9 +36,8 @@ pub struct BakeOptions {
     pub occlusion_range: f32,
     /// Sky-visibility rays a sample traces through the whole mesh (uniform
     /// over the sphere, 2.2 radii): the large-scale sky a texel sees,
-    /// cosine-weighted about up, scales its stored occlusion by
-    /// `mix(0.7, 1, visibility)` (SmartImposter's `bake.rgen` visibility fit
-    /// and `impostor.rchit`). 0: none.
+    /// cosine-weighted about up, scales its stored occlusion as it scales a
+    /// near plant's (`helio_mesh_api::crown_sky_light`). 0: none.
     pub visibility_rays: u32,
 }
 
@@ -218,6 +217,25 @@ impl Texel {
         }
     }
 
+    /// The texel over four of the next finer level: their coverage, and the look and depth of the layer
+    /// (`reach` deep, in radii) that holds the most of it. The mean of leaves metres apart is a depth where nothing
+    /// is, which draws a crown as smeared sheets.
+    fn over(children: [&Texel; 4], reach: f32) -> Self {
+        let within = |near: f32, c: &Texel| c.coverage > 0.0 && c.depth <= near && c.depth > near - reach;
+        let layer = children
+            .iter()
+            .filter(|c| c.coverage > 0.0)
+            .map(|c| (children.iter().filter(|o| within(c.depth, o)).map(|o| o.coverage).sum::<f32>(), c.depth))
+            .max_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        let Some((_, near)) = layer else {
+            return Self::empty();
+        };
+        let outside = Texel { coverage: 0.0, ..Self::empty() };
+        let mut out = Self::average(children.map(|c| if within(near, c) { c } else { &outside }));
+        out.coverage = children.iter().map(|c| c.coverage).sum::<f32>() * 0.25;
+        out
+    }
+
     /// Coverage-weighted: empty texels drag nothing towards zero.
     fn average(children: [&Texel; 4]) -> Self {
         let weight: f32 = children.iter().map(|c| c.coverage).sum();
@@ -250,6 +268,9 @@ impl Texel {
         }
     }
 }
+
+/// How much of a view's depth one texel's layer spans, in texels (`TEXEL_LAYER` of `bake_trace.wgsl`).
+pub const TEXEL_LAYER: f32 = 1.5;
 
 /// Rings of covered texels' values written into the empty texels around them.
 const DILATION: u32 = 8;
@@ -361,17 +382,18 @@ impl Plan {
             }));
             if level + 1 < self.desc.mips {
                 let w = self.desc.level_size(level)[0] as usize;
+                let reach = TEXEL_LAYER * 2.0 * (2u32 << level) as f32 / self.desc.square as f32;
                 let [nw, nh] = self.desc.level_size(level + 1);
                 atlas = (0..nw as usize * nh as usize)
                     .into_par_iter()
                     .map(|i| {
                         let (x, y) = (i % nw as usize * 2, i / nw as usize * 2);
-                        Texel::average([
+                        Texel::over([
                             &atlas[y * w + x],
                             &atlas[y * w + x + 1],
                             &atlas[(y + 1) * w + x],
                             &atlas[(y + 1) * w + x + 1],
-                        ])
+                        ], reach)
                     })
                     .collect();
             }
@@ -426,6 +448,20 @@ mod sheet_tests {
         assert_eq!(at(0, 0).depth, 0.0);
         // Index 5 (view 0, row 1, column 1) was traced uncovered: the empty texel.
         assert_eq!(at(1, 1), Texel::empty());
+    }
+
+    /// Four texels on leaves at two depths: the coarser one lies on the fuller leaf, not between them, and covers
+    /// what all four do.
+    #[test]
+    fn a_coarser_texel_lies_on_one_leaf() {
+        let (near, far) = (texel(0.8, 0.4), texel(-0.6, 1.0));
+        let over = Texel::over([&near, &far, &near, &far], 0.1);
+        assert_eq!(over.depth, -0.6);
+        assert!((over.coverage - 0.7).abs() < 1e-6);
+        // Equal shares: the nearer.
+        let (near, far) = (texel(0.8, 0.5), texel(-0.6, 0.5));
+        assert_eq!(Texel::over([&far, &near, &far, &near], 0.1).depth, 0.8);
+        assert_eq!(Texel::over([&Texel::empty(); 4], 0.1), Texel::empty());
     }
 
     /// Finishing in place keeps level 1 the coverage-weighted mean of the

@@ -1,7 +1,8 @@
 // How an impostor atlas lays out its views (`helio_impostor_format::ViewMapping`): the octahedral map of a
 // direction to the view grid, and the three views around a direction with their sharpened weights. Shared by
 // whatever reads an atlas by view: the march (`impostor_views.wgsl` puts this file in front of itself) and a
-// reader of the per-view mean look (`//!use mesh_impostor_view_mapping`).
+// reader of the per-view mean look (`//!use mesh_impostor_view_mapping`). And the draws those readers pick a view
+// and decide a pixel's coverage by (`impostor_stratified`).
 //
 // Follows SmartImposter's `impostor.rint` (MIT License, Copyright (c) 2026 SamG-Coder).
 
@@ -68,4 +69,47 @@ fn impostor_view_blend(mapping: u32, grid: u32, direction: vec3<f32>) -> Imposto
     let s = w * w * w * w;
     out.sharpened = s / max(s.x + s.y + s.z, 1e-20);
     return out;
+}
+
+// Which of the blend's views (an index of its `cells`) by their sharpened weights, `random` in 0..1.
+fn impostor_view_drawn(blend: ImpostorViewBlend, random: f32) -> u32 {
+    var left = random;
+    if left < blend.sharpened.x {
+        return 0u;
+    }
+    left -= blend.sharpened.x;
+    if left < blend.sharpened.y {
+        return 1u;
+    }
+    left -= blend.sharpened.y;
+    if left < blend.sharpened.z {
+        return 2u;
+    }
+    // Rounding left nothing: the heaviest view.
+    let weights = blend.weights;
+    if weights.z >= weights.x && weights.z >= weights.y {
+        return 2u;
+    }
+    return select(0u, 1u, weights.y >= weights.x);
+}
+
+// What a frame adds to a pixel's draws: 1 / golden ratio and sqrt(3) - 1. Not the steps of the camera's jitter
+// (`helio_core::temporal::r1_r2_jitter`: 0.7548776662, 0.5698402909), nor sums of its multiples: a temporal
+// upscaler builds an output pixel from the frames whose jitter puts a sample near it, and draws that step with
+// the jitter are nearly the same number in all of those frames. The pixel then settles on one view and one
+// threshold (a grain that never averages out, the coarser the render scale), not on their mean.
+const IMPOSTOR_DRAW_STEP: vec2<f32> = vec2<f32>(0.6180339887, 0.7320508076);
+
+// Two draws in 0..1 for a pixel that, over the frames, cover 0..1 evenly instead of by chance: the
+// pixel's interleaved-gradient value (neighbouring pixels differ like blue noise, not like white),
+// moved on every frame by `IMPOSTOR_DRAW_STEP`, so that a pixel's draws after a few frames are spread
+// over the range and the temporal resolve's average reaches the expectation sooner than random draws
+// do. `key` (the instance) offsets the pattern so two plants over one pixel do not draw alike. Same
+// cost as a hash.
+fn impostor_stratified(pixel: vec2<u32>, frame: u32, key: u32) -> vec2<f32> {
+    let p = vec2<f32>(pixel);
+    let shift = fract(f32(key & 0xffffu) * 0.7548776662);
+    let a = fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))));
+    let b = fract(52.9829189 * fract(dot(p.yx + vec2<f32>(37.0, 17.0), vec2<f32>(0.06711056, 0.00583715))));
+    return fract(vec2<f32>(a, b) + shift + f32(frame & 0xffffu) * IMPOSTOR_DRAW_STEP);
 }

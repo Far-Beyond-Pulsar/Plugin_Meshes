@@ -3,10 +3,11 @@
 
 use helio_feature_api::{pass_node, BuildEnv, Feature, FeatureRegistrar};
 use helio_frame_api::{FrameNode, Phase};
-use helio_vg_stream::VgSettings;
+use helio_vg_stream::{VgRuntime, VgSettings};
 
 use crate::{
     add_foliage_virtual_geometry_passes, add_portal_virtual_geometry_passes, add_virtual_geometry_passes,
+    run_cluster_capacity,
 };
 use helio_pass_vg_shade::VgShadeSources;
 
@@ -27,8 +28,10 @@ fn shade_sources(env: &mut BuildEnv<'_>) -> VgShadeSources {
         .clone()
 }
 
-/// The foliage run draws after the portals' (`OCCLUDED_OCCURRENCE_ORDER`).
-const FOLIAGE_RUN_ORDER: i32 = helio_portal_api::OCCLUDED_OCCURRENCE_ORDER + 5;
+/// The foliage run draws after the direct run (30, whose streaming it reads) and the terrain (40), so
+/// both hide its plants, and before the impostors, which its plants hide.
+const FOLIAGE_RUN_ORDER: i32 = helio_mesh_api::IMPOSTOR_DRAWER_ORDER - 5;
+const _: () = assert!(FOLIAGE_RUN_ORDER > 40 && helio_mesh_api::IMPOSTOR_LATE_DRAWER_ORDER < helio_portal_api::MASK_ORDER);
 
 /// Virtual geometry ([`crate`]). Its runtime is the [`VgSettings`] setting.
 pub struct VgFeature;
@@ -111,20 +114,19 @@ impl Feature for VgFeature {
         );
         // The same geometry for owners that publish instances of their own
         // (stored foliage): a third run over what they list, culled against the
-        // depth the direct run, the portals and the classic foliage left. Built
+        // depth the direct run, the terrain and the classic foliage left. Built
         // only for an owner's offered gate, so it is free without one.
         registrar.node(
             pass_node(
                 "virtual_geometry_foliage",
                 "Geometry: Virtual Geometry For Stored Plants",
                 "Passes: Geometry",
-                "Virtual geometry over the instances an owner without a level object per instance publishes (stored foliage), culled against the frame's depth after the direct run and the portals. Members only while the owner publishes instances.",
+                "Virtual geometry over the instances an owner without a level object per instance publishes (stored foliage), culled against the frame's depth after the direct run, before the impostors. Members only while the owner publishes instances.",
                 |build| {
-                    let Some(gate) = build
-                        .env
-                        .shared_existing::<helio_mesh_api::VgRunOffers>()
-                        .and_then(|offers| offers.gates().into_iter().next())
-                    else {
+                    let Some(offers) = build.env.shared_existing::<helio_mesh_api::VgRunOffers>().cloned() else {
+                        return Ok(());
+                    };
+                    let Some(gate) = offers.gates().into_iter().next() else {
                         return Ok(());
                     };
                     let settings = build
@@ -133,7 +135,7 @@ impl Feature for VgFeature {
                         .cloned()
                         .unwrap_or_default();
                     let shade = shade_sources(build.env);
-                    add_foliage_virtual_geometry_passes(
+                    let added = add_foliage_virtual_geometry_passes(
                         build.graph,
                         build.env.device,
                         &settings,
@@ -146,6 +148,10 @@ impl Feature for VgFeature {
                         gate,
                         &shade,
                     );
+                    // The owner keeps its instances under what one bin of the run holds.
+                    if let Some(runtime) = settings.runtime.and_then(VgRuntime::from_handle_id).filter(|_| added) {
+                        offers.set_cluster_capacity(move || run_cluster_capacity(&runtime.settings()));
+                    }
                     Ok(())
                 },
             )

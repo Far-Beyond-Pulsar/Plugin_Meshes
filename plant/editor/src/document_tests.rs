@@ -1,6 +1,6 @@
 use super::*;
 use helio_clade_build::cook::{cook_asset_reported, CookOptions};
-use helio_clade_format::source::{Piece, Placement, Prototype, SourceMesh, SourceVertex, IDENTITY};
+use helio_clade_format::source::{MaterialRole, Piece, Placement, Prototype, SourceMesh, SourceVertex, IDENTITY};
 
 /// A small plant: a bark tube and a fine leaf in one prototype, placed three times (one mirrored).
 pub(crate) fn sample() -> PlantSource {
@@ -58,20 +58,7 @@ pub(crate) fn dir(tag: &str) -> PathBuf {
     d
 }
 
-fn all_open(doc: &Document) -> HashSet<Node> {
-    let mut open: HashSet<Node> = [Node::Materials, Node::Prototypes, Node::Placements].into_iter().collect();
-    for (i, p) in doc.prototypes.iter().enumerate() {
-        open.insert(Node::Prototype(i as u32));
-        open.insert(Node::PlacementsOf(i as u32));
-        for &(mesh, _) in &p.meshes {
-            open.insert(Node::Piece { prototype: i as u32, mesh });
-        }
-    }
-    open
-}
-
-/// A source with its current cooked file beside it: the numbers, the tree, the properties and the
-/// stats come from the files, and the cook's report adds the levels it refused.
+/// A source with its current cooked file beside it: the numbers come from the files.
 #[test]
 fn a_cooked_plant_opens_with_its_numbers() {
     let d = dir("cooked");
@@ -80,11 +67,10 @@ fn a_cooked_plant_opens_with_its_numbers() {
     let path = d.join("bush.plantsrc");
     std::fs::write(&path, &bytes).unwrap();
     std::fs::write(d.join("leaf.png"), b"x").unwrap();
-    let strict = CookOptions { acceptance: Some(helio_clade_build::acceptance::Acceptance { max_grow: 1.0 + 1e-6, ..helio_clade_build::acceptance::Acceptance::DEFAULT }), ..CookOptions::DEFAULT };
-    let (plant, report) = cook_asset_reported(&src, helio_clade_format::fnv1a64(&bytes), &CookOptions::DEFAULT);
+    let (plant, _) = cook_asset_reported(&src, helio_clade_format::fnv1a64(&bytes), &CookOptions::DEFAULT);
     std::fs::write(d.join("bush.clade"), plant.encode().unwrap()).unwrap();
 
-    let mut doc = Document::open(&path, None);
+    let doc = Document::open(&path, None);
     assert!(doc.problems.is_empty(), "{:?}", doc.problems);
     assert!(doc.read_only.is_none());
     let s = doc.source.as_ref().unwrap();
@@ -101,52 +87,12 @@ fn a_cooked_plant_opens_with_its_numbers() {
     assert_eq!(p.meshes, vec![(0, 1), (1, 2)]);
     assert_eq!(p.triangles_per_level[0], 472);
     let b = doc.bounds.unwrap();
-    assert!((b.min[0] + 0.5).abs() < 1e-4 && (b.max[0] - 3.5).abs() < 1e-4, "{b:?}");
+    // The box holds every level, and a simplified one may stand a little outside the full one.
+    assert!((b.min[0] + 0.5).abs() < 0.02 && (b.max[0] - 3.5).abs() < 0.02, "{b:?}");
     // The mirrored placement's leaf reaches y 2.08, the tube's underside y -0.01.
-    assert!((b.height() - 2.09).abs() < 1e-3, "{b:?}");
-
-    // The tree, everything open: one row per material, prototype, piece, level and placement.
-    let open = all_open(&doc);
-    let rows = doc.rows(&open);
-    let count = |f: fn(&Node) -> bool| rows.iter().filter(|r| f(&r.node)).count();
-    assert_eq!(count(|n| matches!(n, Node::Material(_))), 2);
-    assert_eq!(count(|n| matches!(n, Node::Piece { .. })), 2);
-    assert_eq!(count(|n| matches!(n, Node::Placement(_))), 3);
-    let levels = |doc: &Document| plant_levels(doc);
-    assert_eq!(count(|n| matches!(n, Node::Level { .. })), levels(&doc));
-    assert!(rows.iter().all(|r| !r.dimmed), "nothing refused without a report");
-    assert!(rows.iter().any(|r| r.node == Node::Placement(2) && r.detail.contains("mirrored")));
-    assert!(rows[0].detail.starts_with("3 placements"), "{}", rows[0].detail);
-
-    // Properties: every node has some, and none panics.
-    for r in &rows {
-        assert!(!doc.properties(r.node).is_empty(), "{:?}", r.node);
-    }
-    let mat = doc.properties(Node::Material(1));
-    assert!(mat.iter().any(|(k, v)| k == "Albedo" && v.contains("found beside")), "{mat:?}");
-    let plant_props = doc.properties(Node::Plant);
-    assert!(plant_props.iter().any(|(k, v)| k == "Cook revision" && v.contains("current")), "{plant_props:?}");
-    let stats = doc.stats();
-    assert_eq!(stats.iter().map(|(s, _)| s.as_str()).collect::<Vec<_>>(), vec!["Source", "Cooked (.clade)", "Cook"]);
-
-    // A report with a refused level: the tree lists it, greyed, with the bound that refused it.
-    let (_, strict_report) = cook_asset_reported(&src, 0, &strict);
-    assert!(strict_report.counts().1 > 0);
-    doc.set_report(strict_report);
-    let rows = doc.rows(&open);
-    let dimmed: Vec<&Row> = rows.iter().filter(|r| r.dimmed).collect();
-    assert!(!dimmed.is_empty() && dimmed.iter().all(|r| r.detail.contains("refused")), "{dimmed:?}");
-    let level = dimmed[0].node;
-    assert!(doc.properties(level).iter().any(|(_, v)| v.contains("refused")));
-    // The report from the default cook keeps exactly the file's levels.
-    doc.set_report(report);
-    assert_eq!(doc.rows(&open).iter().filter(|r| matches!(r.node, Node::Level { .. })).count(), doc.report.as_ref().unwrap().counts().0);
+    assert!((b.height() - 2.09).abs() < 0.02, "{b:?}");
+    assert!(doc.chip().contains("current"), "{}", doc.chip());
     let _ = std::fs::remove_dir_all(&d);
-}
-
-fn plant_levels(doc: &Document) -> usize {
-    // Each piece row lists its mesh's levels once per prototype that places it.
-    doc.prototypes.iter().flat_map(|p| p.meshes.iter()).map(|&(m, _)| doc.cooked.as_ref().unwrap().plant.meshes[m as usize].levels.len()).sum()
 }
 
 /// The cook report beside the `.clade` opens with it when it is of that cook, and never when it
@@ -225,13 +171,6 @@ fn damaged_files_open_as_read_only_errors() {
         assert!(doc.source.is_none(), "{tag}");
         assert!(!doc.problems.is_empty(), "{tag}");
         assert!(doc.read_only.as_deref().is_some_and(|r| r.contains("cannot re-cook")), "{tag}: {:?}", doc.read_only);
-        // Every view still answers.
-        let rows = doc.rows(&all_open(&doc));
-        assert_eq!(rows[0].node, Node::Plant, "{tag}");
-        for r in &rows {
-            let _ = doc.properties(r.node);
-        }
-        assert!(doc.stats().iter().any(|(s, _)| s == "Problems"), "{tag}");
     }
     // A missing source.
     let doc = Document::open(&d.join("missing.plantsrc"), None);
@@ -257,7 +196,6 @@ fn damaged_files_open_as_read_only_errors() {
     assert_eq!(doc.read_only.as_deref(), Some("no source: cannot re-cook"));
     let c = doc.cooked.as_ref().unwrap();
     assert_eq!(c.freshness, Freshness::Unknown);
-    assert_eq!(doc.rows(&HashSet::new())[0].detail, format!("3 placements  {} drawn  {} stored (cooked)", short(c.plant.drawn_triangles()), short(c.plant.stored_triangles())));
     // Opening the cooked file of a source opens the source's document.
     let doc = Document::open(&d.join("bush.clade"), None);
     assert_eq!(doc.path, path);
@@ -273,33 +211,22 @@ fn damaged_files_open_as_read_only_errors() {
 fn the_bench_plants_give_the_plan_numbers() {
     let bench = PathBuf::from(std::env::var("CLADE_BENCH").expect("CLADE_BENCH"));
     let trees = bench.join("ab_project").join("assets").join("fab").join("trees");
-    // (name, placements, stored, drawn, source MB)
-    let scanned = [("beech_B", 743usize, 177_294u64, 52_455_966u64, "6.26 MB"), ("hazel_B", 345, 320_912, 3_644_515, "11.43 MB")];
-    for (name, placements, stored, drawn, size) in scanned {
+    // (name, placements, stored, drawn)
+    let scanned = [("beech_B", 743usize, 177_294u64, 52_455_966u64), ("hazel_B", 345, 320_912, 3_644_515)];
+    for (name, placements, stored, drawn) in scanned {
         let started = std::time::Instant::now();
         let doc = Document::open(&trees.join(name).join(format!("{name}.plantsrc")), None);
         let opened = started.elapsed();
         assert!(doc.problems.is_empty(), "{name}: {:?}", doc.problems);
         let s = doc.source.as_ref().unwrap();
         assert_eq!((s.plant.placements.len(), s.plant.stored_triangles(), s.plant.drawn_triangles()), (placements, stored, drawn), "{name}");
-        assert_eq!(mb(s.info.bytes), size, "{name}");
         let c = doc.cooked.as_ref().expect("a cooked file beside it");
         // The bark split keeps every triangle: the cooked plant draws the source's at L0.
         assert_eq!(c.plant.drawn_triangles(), drawn, "{name}");
         assert_eq!(c.plant.placements.len(), placements, "{name}");
-        let rows = doc.rows(&all_open(&doc));
-        for r in &rows {
-            let _ = doc.properties(r.node);
-        }
-        println!("{name}: opened in {:.2} s, {} tree rows fully open", opened.as_secs_f32(), rows.len());
-        for (section, fields) in doc.stats() {
-            println!("  {section}");
-            for (k, v) in fields {
-                println!("    {k}: {v}");
-            }
-        }
+        println!("{name}: opened in {:.2} s", opened.as_secs_f32());
         if let Some(b) = doc.bounds {
-            println!("  bounds: height {}, crown radius {}", length(b.height()), length(b.crown_radius()));
+            println!("  bounds: height {:.2} m, crown radius {:.2} m", b.height(), b.crown_radius());
         }
     }
     let species = bench.join("results").join("clade_m1").join("species");
@@ -315,16 +242,15 @@ fn the_bench_plants_give_the_plan_numbers() {
         assert!(!s.plant.placements.is_empty() && s.plant.drawn_triangles() > 0);
         let b = doc.bounds.unwrap();
         println!(
-            "{}: {} placements, {} stored, {} drawn, {}, height {}, crown radius {}",
+            "{}: {} placements, {} stored, {} drawn, {} bytes, height {:.2} m, crown radius {:.2} m",
             path.file_stem().unwrap().to_string_lossy(),
             group(s.plant.placements.len() as u64),
             group(s.plant.stored_triangles()),
             group(s.plant.drawn_triangles()),
-            mb(s.info.bytes),
-            length(b.height()),
-            length(b.crown_radius())
+            group(s.info.bytes),
+            b.height(),
+            b.crown_radius()
         );
-        let _ = doc.rows(&all_open(&doc));
         opened += 1;
     }
     assert_eq!(opened, 15);
@@ -355,32 +281,6 @@ fn the_cook_writes_the_bench_files_byte_for_byte() {
     }
 }
 
-/// The document's placements are the source's and stay editable: moving one and refreshing
-/// changes the bounds, removing one changes the ranks and counts, and the cooked pieces stay.
-#[test]
-fn placements_are_the_sources_and_follow_an_edit() {
-    let d = dir("edit");
-    let src = sample();
-    let bytes = src.encode().unwrap();
-    let path = d.join("bush.plantsrc");
-    std::fs::write(&path, &bytes).unwrap();
-    let (plant, _) = cook_asset_reported(&src, helio_clade_format::fnv1a64(&bytes), &CookOptions::DEFAULT);
-    std::fs::write(d.join("bush.clade"), plant.encode().unwrap()).unwrap();
-    let mut doc = Document::open(&path, None);
-    let before = doc.bounds.unwrap();
-    let s = doc.source.as_mut().unwrap();
-    s.plant.placements[1].transform[0][3] = 10.0;
-    s.plant.placements.remove(2);
-    doc.refresh();
-    let after = doc.bounds.unwrap();
-    assert!((after.max[0] - 10.5).abs() < 1e-4 && after.max[0] > before.max[0], "{after:?}");
-    assert_eq!(doc.rank_base, vec![0, 3]);
-    assert_eq!(doc.prototypes[0].placements, 2);
-    assert_eq!((doc.prototypes[0].tubes, doc.prototypes[0].leaves), (1, 2), "the cooked pieces stay");
-    assert_eq!(doc.rows(&all_open(&doc)).iter().filter(|r| matches!(r.node, Node::Placement(_))).count(), 2);
-    let _ = std::fs::remove_dir_all(&d);
-}
-
 /// Writes `<name>.cladereport` beside the cooked file of each plant in a project folder
 /// (`CLADE_UI_PROJECT`, `assets/fab/trees/<name>/`), by the same cook the preparer runs: the
 /// "with report" state of the editor, until the preparer writes the sidecar itself.
@@ -402,36 +302,7 @@ fn write_report_sidecars_for_a_project_folder() {
     }
 }
 
-/// The tree's filter finds rows in nodes that are closed, and paths show relative to the project.
-#[test]
-fn the_filter_searches_every_node_and_paths_show_relative() {
-    let d = dir("filter");
-    let src = sample();
-    let bytes = src.encode().unwrap();
-    let path = d.join("assets").join("bush.plantsrc");
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(&path, &bytes).unwrap();
-    let (plant, _) = cook_asset_reported(&src, helio_clade_format::fnv1a64(&bytes), &CookOptions::DEFAULT);
-    std::fs::write(d.join("assets").join("bush.clade"), plant.encode().unwrap()).unwrap();
-    let doc = Document::open(&path, Some(&d));
-    assert_eq!(doc.shown(&path), "assets/bush.plantsrc");
-    assert!(doc.shown(Path::new("C:/elsewhere/deep/er/file.clade")).ends_with("deep/er/file.clade"));
-    // Nothing is open, yet "mirrored" finds the mirrored placement and a level row is found by its triangles.
-    let found = doc.rows_matching("mirrored");
-    assert_eq!(found.len(), 1);
-    assert_eq!((found[0].node, found[0].depth), (Node::Placement(2), 0));
-    assert!(doc.rows_matching("L1 ").iter().any(|r| matches!(r.node, Node::Level { .. })));
-    assert!(doc.rows_matching("no such thing").is_empty());
-    // Properties come in sections, each with fields.
-    let props = doc.properties(Node::Plant);
-    assert_eq!(props[0].0, SECTION);
-    assert!(props.iter().filter(|(k, _)| k == SECTION).count() >= 3);
-    assert!(doc.chip().contains("current"), "{}", doc.chip());
-    assert!(doc.status(Node::Placement(1)).contains("placement #1"));
-    let _ = std::fs::remove_dir_all(&d);
-}
-
-/// The Levels panel's numbers are the decision piece by piece: the whole plant's totals are the
+/// The numbers at a distance are the decision piece by piece: the whole plant's totals are the
 /// sum of every piece's `why`, nearer draws no fewer triangles than farther, and the thinning
 /// removes pieces only where the pieces are small on screen.
 #[test]
@@ -476,50 +347,5 @@ fn the_levels_at_a_distance_are_the_decision_piece_by_piece() {
         assert_eq!((drawn, tris), (s.drawn, s.triangles), "at {distance} m");
     }
     assert!(why(&doc, &at(20.0), &t, 9, 0).is_none() && why(&doc, &at(20.0), &t, 0, 9).is_none());
-    assert_eq!(doc.explain_target(Node::Placement(2)), Some((2, 0)));
-    assert_eq!(doc.explain_target(Node::Piece { prototype: 0, mesh: 1 }), Some((0, 1)));
-    assert_eq!(doc.explain_target(Node::Materials), None);
-    let _ = std::fs::remove_dir_all(&d);
-}
-
-/// The tree is a uniform list over a flat row vector, so what must scale is building that vector:
-/// 100,000 placements (a forest's worth, far past beech_B's 743) build, search and refresh in well
-/// under a second each, and the explain target and the summary stay exact.
-#[test]
-fn a_hundred_thousand_placements_build_their_rows_quickly() {
-    let d = dir("stress");
-    let src = sample();
-    let bytes = src.encode().unwrap();
-    let path = d.join("bush.plantsrc");
-    std::fs::write(&path, &bytes).unwrap();
-    let (plant, _) = cook_asset_reported(&src, helio_clade_format::fnv1a64(&bytes), &CookOptions::DEFAULT);
-    std::fs::write(d.join("bush.clade"), plant.encode().unwrap()).unwrap();
-    let mut doc = Document::open(&path, None);
-    let base = doc.source.as_ref().unwrap().plant.placements[0];
-    let s = doc.source.as_mut().unwrap();
-    s.plant.placements = (0..100_000u32)
-        .map(|i| {
-            let mut p = base;
-            p.transform[0][3] = (i % 400) as f32;
-            p.transform[2][3] = (i / 400) as f32;
-            p
-        })
-        .collect();
-    let t = std::time::Instant::now();
-    doc.refresh();
-    let refresh = t.elapsed();
-    let open = all_open(&doc);
-    let t = std::time::Instant::now();
-    let rows = doc.rows(&open);
-    let build = t.elapsed();
-    let t = std::time::Instant::now();
-    let found = doc.rows_matching("#99999");
-    let search = t.elapsed();
-    eprintln!("100k placements: refresh {refresh:?}, rows {} in {build:?}, search {} in {search:?}", rows.len(), found.len());
-    assert!(rows.len() >= 100_000 && !found.is_empty());
-    for (what, took) in [("refresh", refresh), ("rows", build), ("search", search)] {
-        assert!(took < std::time::Duration::from_millis(1500), "{what} took {took:?}");
-    }
-    assert!(doc.status(Node::Plant).contains("100,000"), "{}", doc.status(Node::Plant));
     let _ = std::fs::remove_dir_all(&d);
 }

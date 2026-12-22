@@ -34,6 +34,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 pub struct VgRuntimeSettings {
     pub mode: VgMode,
     /// Screen-space error threshold in pixels: the one thing that drives LOD.
+    /// In display pixels: a graph's passes read it times their
+    /// [`crate::VgSettings::render_scale`].
     pub tau_px: f32,
     /// Prefetch band: child pages are requested while the projected error exceeds
     /// `tau_px / prefetch_factor`, so fine pages are resident before the cut needs

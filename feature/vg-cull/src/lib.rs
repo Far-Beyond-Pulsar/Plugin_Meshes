@@ -11,7 +11,8 @@
 //!    dispatch and no per-instance cluster list: a job is `{instance, node}`.
 //!    Each phase is **one persistent dispatch** (see "Traversal" below).
 //! 2. Every job tests its own bound: frustum, screen-space error entry test
-//!    (`project(max_parent_error) > tau`), two-phase Hi-Z occlusion.
+//!    (`project(max_parent_error) > tau`), two-phase Hi-Z occlusion. The
+//!    instance job tests the whole instance first (see "The instance job").
 //! 3. A cluster is drawn iff its parent group is refined and its own is not
 //!    (see "The cut" below), after the cone cull (`INST_CONE_CULL`) and its own
 //!    frustum/occlusion test. If the pages of the clusters it was simplified
@@ -77,6 +78,53 @@
 //!   ([`VgCullFrameData::tile_estimate`]), so a tile can go dense without the
 //!   software raster having counted it.
 //!
+//! # The instance job
+//!
+//! Everything decided once an instance is decided by its instance job, before
+//! any node or cluster of it is loaded:
+//!
+//! * **One read.** The job reads the instance's first object row, resolves the
+//!   model, scale, error scale, threshold and flags, and writes them as one
+//!   [`helio_vg_format::GpuVgInstanceContext`] row (80 bytes) into the run's
+//!   contexts ([`VgCullBuffers::contexts`], published under
+//!   [`helio_vg_format::VgRun::instance_context`]). Every hierarchy and cluster
+//!   job below reads that row, and so does the raster; none reads the object
+//!   row's transform again. A row is written before any job below the instance
+//!   exists, in the frame its clusters are emitted.
+//! * **Whole-instance tests.** The bound is the sphere holding the spheres of
+//!   the asset's root node's children (what the walk tests one by one, so a
+//!   frustum rejection here leaves the cut unchanged). Against it: the frustum;
+//!   the size ([`VgCullConfig::min_instance_px`]: an instance that is not
+//!   composed and narrower than that at its nearest point draws nothing); and
+//!   the phase's occlusion policy. [`stats_ext`] counts each.
+//! * **Identity.** Hysteresis and visibility marks name an instance by its row
+//!   in a run with an instance tree, and by where it stands and what it draws
+//!   in a run that seeds its instances ([`FLAG_EXPLICIT_INSTANCES`]): those
+//!   rows are a query's result, in another order every frame.
+//! * **Seeding.** A run that seeds its instances dispatches the seeding
+//!   indirectly, sized by the rows its producer wrote this frame
+//!   ([`VgCullInputs::instance_count_words`], the run's
+//!   [`helio_vg_format::VgRun::instance_count`]), and reads no row past them.
+//!   Without a count it seeds every row of the buffer.
+//!
+//! # Bounded work
+//!
+//! * A software kernel's thread walks one triangle's pixel box. A cluster wider
+//!   on screen than [`SW_MAX_CLUSTER_PX`] at its nearest point takes the
+//!   hardware raster whatever asked for the software one
+//!   ([`stats_ext::SW_TOO_LARGE`]).
+//! * The traversal's two waits are capped ([`SLOT_SPIN_MAX`],
+//!   [`IDLE_SPIN_MAX`]) and count what they cut ([`stats_ext::SPIN_CUT`]); an
+//!   ordinary frame cuts nothing.
+//! * A composed cluster none of whose parts is drawn this frame is not emitted
+//!   ([`stats_ext::CLUSTERS_THINNED`]): every stage would place its vertices at
+//!   points. The cook fills clusters in the order of the parts' ranks, so the
+//!   cluster's own part row (`helio_vg_format::composed::ComposedPart::cluster`,
+//!   the row the cull reads anyway for its bounds) says whether any rank of it
+//!   may be drawn, and what is emitted follows the parts drawn. Clusters of one
+//!   bundle share a sphere and a visibility mark, so a bundle seen last frame is
+//!   tried early whichever of its clusters come up.
+//!
 //! # Two phases and the Hi-Z hook
 //!
 //! [`VgCullEarlyPass`] and [`VgCullLatePass`] are two graph passes sharing one
@@ -94,6 +142,16 @@
 //! If `KEY_HIZ_LATE` is absent phase 1 skips occlusion (correct, just not
 //! culled). `VgCullConfig::two_phase_occlusion = false` disables occlusion and
 //! the history entirely; the late pass then does nothing.
+//!
+//! A run drawn after other drawers ([`VgCullConfig::current_hiz`]) tests its
+//! early phase against this frame's depth as they left it, exactly, and drops
+//! what it hides. Alone that is one phase. With
+//! [`VgCullConfig::two_pass_over_current_hiz`] the run also hides itself: the
+//! early phase keeps only what was visible last frame and last frame's pyramid
+//! ([`KEY_HIZ_EARLY`], the frame's) does not hide, and defers the rest; the
+//! late phase retests the deferred work against this frame's depth before the
+//! run and the pyramid of the run's own early depth. Nothing this frame's
+//! depth leaves visible is missing, so nothing pops.
 //!
 //! # Output buffers
 //!
@@ -173,11 +231,12 @@
 //!
 //! # Required device limits
 //!
-//! The bind group has 22 storage buffers (the material table, then the composed
-//! object and part rows, are the last three) and one
-//! sampled texture, and every pipeline uses only it and a uniform group; request
-//! `max_storage_buffers_per_shader_stage >= 22` (native adapters report far
-//! more, WebGPU defaults do not suffice; VG is off where unavailable).
+//! The bind group has [`STORAGE_BUFFERS`] storage buffers (the material table,
+//! the composed object and part rows, then the instance contexts, are the last
+//! four) and two sampled textures, and every pipeline uses only it and a
+//! uniform group; request `max_storage_buffers_per_shader_stage >=
+//! STORAGE_BUFFERS` (native adapters report far more, WebGPU defaults do not
+//! suffice; VG is off where unavailable).
 //!
 //! # Contracts with neighbouring crates (reconciled in T10a)
 //!
@@ -412,6 +471,43 @@ impl TileValveSample {
 /// Error value at or above which a cluster/node is treated as infinitely
 /// coarse (root parents).
 pub const INF_ERROR: f32 = 1.0e30;
+/// Storage buffers of the cull's bind group: what a device must allow a shader stage
+/// (`max_storage_buffers_per_shader_stage`) for virtual geometry to run.
+pub const STORAGE_BUFFERS: u32 = 23;
+/// The default of [`VgCullConfig::min_instance_px`]: an instance that is not composed and whose
+/// whole bound is narrower on screen than this, at its nearest point, draws nothing. What it
+/// could add to the image is under one pixel.
+pub const INSTANCE_MIN_PX: f32 = 1.0;
+/// The widest a cluster's sphere may be on screen, in pixels at its nearest point, and still go
+/// to the software tiers: no triangle of it has a wider pixel box, which bounds the software
+/// kernels' pixel loops. The raster's own cap on a triangle's box must be at least this.
+pub const SW_MAX_CLUSTER_PX: f32 = 128.0;
+/// Most reads of a queue slot a taking thread makes before it gives the job up as lost
+/// (`queue_take`; counted in [`stats::JOB_OVERFLOW`] and [`stats_ext::SPIN_CUT`]). The slot's
+/// producer writes it right after reserving it, so an ordinary frame reads it once or twice.
+pub const SLOT_SPIN_MAX: u32 = 1 << 20;
+/// Most waves an idle workgroup waits for work before it leaves the traversal (`wave_plan`;
+/// counted in [`stats_ext::SPIN_CUT`]). Only a group that holds nothing waits, so leaving loses
+/// parallelism, never work.
+pub const IDLE_SPIN_MAX: u32 = 1 << 20;
+/// What the union of two spheres' radius is multiplied by (`sphere_union` in the shader and in
+/// [`reference`]): rounding slack, so an instance's bound never ends inside a sphere it holds.
+pub const SPHERE_UNION_SLACK: f32 = 1.00001;
+/// What that union's radius also grows by, over the larger distance of the two centres from the
+/// origin: four times the rounding of a sum in `f32` (`2^-24` of it). A centre far from the origin
+/// is rounded by more than a small radius' own slack.
+pub const SPHERE_UNION_CENTRE_SLACK: f32 = 2.4e-7;
+/// Workgroups in one row of the seeding dispatch (`cs_seed_instances`, 64 instance rows each):
+/// under the 65,535 a dispatch dimension allows.
+pub const SEED_ROW_GROUPS: u32 = 32768;
+
+/// The indirect arguments of the seeding dispatch for `live` instance rows, and the live count:
+/// the four words of the seed block (`VgSeed` in the shader), as `cs_seed_args` writes them.
+pub const fn seed_block(live: u32) -> [u32; 4] {
+    let groups = live.div_ceil(64);
+    let x = if groups < SEED_ROW_GROUPS { groups } else { SEED_ROW_GROUPS };
+    [x, groups.div_ceil(SEED_ROW_GROUPS), 1, live]
+}
 /// Error threshold used by `INST_FORCE_ROOT_ONLY` instances.
 pub const ROOT_ONLY_TAU: f32 = 1.0e30;
 /// Smallest `lod_error_scale` honoured.
@@ -439,8 +535,10 @@ pub mod state {
     /// The Clade frame report block ([`helio_vg_format::report`]), written only under
     /// [`super::FLAG_REPORT`]; zero otherwise.
     pub const REPORT: u32 = 136;
+    /// The second block of counters ([`stats_ext`](super::stats_ext)).
+    pub const STATS_EXT: u32 = REPORT + helio_vg_format::report::word::COUNT;
     /// The counters, ranges, args and report above (what the stats read-back copies).
-    pub const WORDS: u32 = REPORT + helio_vg_format::report::word::COUNT;
+    pub const WORDS: u32 = STATS_EXT + super::stats_ext::COUNT;
     /// First word of the rest of the buffer, the cull's own atomic memory
     /// (cache-line aligned): this frame's visibility/hysteresis marks
     /// (`VgCullBuffers::history_words`), then the per-tile block
@@ -512,6 +610,29 @@ pub mod stats {
     pub const COUNT: u32 = 16;
 }
 
+/// Indices into `state[STATS_EXT ..]`: the instance stage and the bounds on work (diagnostics).
+pub mod stats_ext {
+    /// Instances whose whole bound is outside the frustum (also in [`super::stats::CULLED_FRUSTUM`]).
+    pub const INSTANCES_FRUSTUM: u32 = 0;
+    /// Instances whose whole bound the phase's pyramid hides (also in
+    /// [`super::stats::CULLED_OCCLUSION`]).
+    pub const INSTANCES_OCCLUDED: u32 = 1;
+    /// Instances narrower on screen than [`super::VgCullConfig::min_instance_px`].
+    pub const INSTANCES_SMALL: u32 = 2;
+    /// Instances that passed their tests: a context written, their hierarchy walked.
+    pub const INSTANCES_WALKED: u32 = 3;
+    /// Composed clusters inside the frustum not emitted because every part of them is thinned out
+    /// this frame.
+    pub const CLUSTERS_THINNED: u32 = 4;
+    /// Clusters sent to the hardware raster because they are wider than
+    /// [`super::SW_MAX_CLUSTER_PX`] (a tier lock or the edge rule asked for the software one).
+    pub const SW_TOO_LARGE: u32 = 5;
+    /// Waits the traversal gave up ([`super::SLOT_SPIN_MAX`], [`super::IDLE_SPIN_MAX`]): 0 unless
+    /// an invariant broke.
+    pub const SPIN_CUT: u32 = 6;
+    pub const COUNT: u32 = 8;
+}
+
 /// A decoded stats sample (one to a few frames old: the async readback of
 /// `state`), for overlays and the demo's title. `tier_clusters` is the
 /// attempted cluster count per bin ([`BIN_HW_32`]..[`BIN_DENSE`]) of both
@@ -533,6 +654,18 @@ pub struct VgCullStats {
     pub root_shortcuts: u32,
     pub peak_queue: u32,
     pub tier_clusters: [u32; BIN_COUNT as usize],
+    /// The instance stage ([`stats_ext`]): instances rejected whole by the frustum, by occlusion
+    /// and for their size, and those walked.
+    pub instances_frustum: u32,
+    pub instances_occluded: u32,
+    pub instances_small: u32,
+    pub instances_walked: u32,
+    /// Composed clusters dropped because every part of them is thinned out.
+    pub clusters_thinned: u32,
+    /// Clusters kept off the software tiers for their size.
+    pub sw_too_large: u32,
+    /// Waits the traversal gave up (0 in a healthy frame).
+    pub spin_cut: u32,
 }
 
 impl VgCullStats {
@@ -546,6 +679,8 @@ impl VgCullStats {
             return None;
         }
         let st = |i: u32| words[(state::STATS + i) as usize];
+        // A read-back from before the second block existed has none: zero.
+        let sx = |i: u32| words.get((state::STATS_EXT + i) as usize).copied().unwrap_or(0);
         let mut tier_clusters = [0; BIN_COUNT as usize];
         for (b, slot) in tier_clusters.iter_mut().enumerate() {
             *slot = words[state::BINS as usize + b];
@@ -565,6 +700,13 @@ impl VgCullStats {
             peak_queue: st(stats::PEAK_QUEUE),
             root_shortcuts: st(stats::ROOT_SHORTCUT),
             tier_clusters,
+            instances_frustum: sx(stats_ext::INSTANCES_FRUSTUM),
+            instances_occluded: sx(stats_ext::INSTANCES_OCCLUDED),
+            instances_small: sx(stats_ext::INSTANCES_SMALL),
+            instances_walked: sx(stats_ext::INSTANCES_WALKED),
+            clusters_thinned: sx(stats_ext::CLUSTERS_THINNED),
+            sw_too_large: sx(stats_ext::SW_TOO_LARGE),
+            spin_cut: sx(stats_ext::SPIN_CUT),
         })
     }
 
@@ -673,6 +815,22 @@ pub fn wgsl_constants() -> String {
     u("VGC_FLAG_EXPLICIT_INSTANCES", FLAG_EXPLICIT_INSTANCES);
     u("VGC_FLAG_REPORT", FLAG_REPORT);
     u("VGC_ST_REPORT", state::REPORT);
+    u("VGC_ST_STATX", state::STATS_EXT);
+    u("VGC_SLOT_SPIN_MAX", SLOT_SPIN_MAX);
+    u("VGC_IDLE_SPIN_MAX", IDLE_SPIN_MAX);
+    u("VGC_SEED_ROW_GROUPS", SEED_ROW_GROUPS);
+    for (name, v) in [
+        ("INSTANCES_FRUSTUM", stats_ext::INSTANCES_FRUSTUM),
+        ("INSTANCES_OCCLUDED", stats_ext::INSTANCES_OCCLUDED),
+        ("INSTANCES_SMALL", stats_ext::INSTANCES_SMALL),
+        ("INSTANCES_WALKED", stats_ext::INSTANCES_WALKED),
+        ("CLUSTERS_THINNED", stats_ext::CLUSTERS_THINNED),
+        ("SW_TOO_LARGE", stats_ext::SW_TOO_LARGE),
+        ("SPIN_CUT", stats_ext::SPIN_CUT),
+        ("COUNT", stats_ext::COUNT),
+    ] {
+        u(&format!("VGC_STATX_{name}"), v);
+    }
     {
         use helio_vg_format::report::word as rw;
         for (name, v) in [
@@ -720,6 +878,7 @@ const VGC_RP_ENLARGED_MORE: f32 = {:?};",
         helio_vg_format::report::ENLARGED_MORE
     );
     let _ = writeln!(s, "const VGC_EDGE_FACTOR: f32 = {:?};", EDGE_FACTOR);
+    let _ = writeln!(s, "const VGC_SW_MAX_CLUSTER_PX: f32 = {:?};", SW_MAX_CLUSTER_PX);
     for (name, v) in [
         ("TAU_HOLD", 1.0 / (1.0 + TAU_HYST)),
         ("EDGE_HYST", EDGE_HYST),
@@ -727,6 +886,8 @@ const VGC_RP_ENLARGED_MORE: f32 = {:?};",
         ("TILE_STEP_UP", TILE_STEP_UP),
         ("TILE_STEP_DOWN", TILE_STEP_DOWN),
         ("TILE_SCALE_MAX", TILE_SCALE_MAX),
+        ("SPHERE_UNION_SLACK", SPHERE_UNION_SLACK),
+        ("SPHERE_UNION_CENTRE_SLACK", SPHERE_UNION_CENTRE_SLACK),
     ] {
         let _ = writeln!(s, "const VGC_{name}: f32 = {v:?};");
     }
@@ -774,12 +935,26 @@ pub fn shader_source() -> String {
     )
 }
 
-/// Every shader source of this crate, fully expanded, for validation tests.
+const VG_CULL_SEED_ARGS_WGSL: &str = include_str!("../shaders/vg_cull_seed_args.wgsl");
+
+/// The WGSL of the module that sizes the seeding dispatch (`cs_seed_args`): its constants, then
+/// `vg_cull_seed_args.wgsl`.
+pub fn seed_args_source() -> String {
+    format!(
+        "const VGC_SEED_COUNT_WORD: u32 = {}u;\nconst VGC_SEED_ROW_GROUPS: u32 = {SEED_ROW_GROUPS}u;\n{VG_CULL_SEED_ARGS_WGSL}",
+        helio_vg_format::INSTANCE_COUNT_WORD,
+    )
+}
+
+/// Every shader source of this crate, fully expanded, for validation tests (the cull first).
 pub fn validation_sources() -> Vec<(&'static str, String)> {
-    vec![(
-        "vg_cull.wgsl",
-        helio_core::shader::resolve(&shader_source()).into_owned(),
-    )]
+    vec![
+        (
+            "vg_cull.wgsl",
+            helio_core::shader::resolve(&shader_source()).into_owned(),
+        ),
+        ("vg_cull_seed_args.wgsl", seed_args_source()),
+    ]
 }
 
 #[cfg(test)]
@@ -809,5 +984,63 @@ mod tests {
         // expensive again at once.
         assert!(1.0 / TILE_STEP_DOWN < TILE_STEP_UP);
         assert!(TILE_SCALE_MAX > 1.0);
+    }
+
+    /// The shader's bounds are the Rust constants (`SHADER_LOOP_AUDIT.md`: a bound the CPU side
+    /// and a test share), and the shader's loops use them.
+    #[test]
+    fn the_shader_s_bounds_are_the_rust_constants() {
+        let constants = wgsl_constants();
+        for line in [
+            format!("const VGC_SLOT_SPIN_MAX: u32 = {SLOT_SPIN_MAX}u;"),
+            format!("const VGC_IDLE_SPIN_MAX: u32 = {IDLE_SPIN_MAX}u;"),
+            format!("const VGC_SEED_ROW_GROUPS: u32 = {SEED_ROW_GROUPS}u;"),
+            format!("const VGC_SW_MAX_CLUSTER_PX: f32 = {SW_MAX_CLUSTER_PX:?};"),
+        ] {
+            assert!(constants.contains(&line), "missing: {line}");
+        }
+        assert!(VG_CULL_WGSL.contains("spin < VGC_SLOT_SPIN_MAX"));
+        assert!(VG_CULL_WGSL.contains("*idle >= VGC_IDLE_SPIN_MAX"));
+        assert!(VG_CULL_WGSL.contains("2.0 * safe_r_px <= VGC_SW_MAX_CLUSTER_PX"));
+        // No literal bound is left beside them.
+        assert!(!VG_CULL_WGSL.contains("1048576u"));
+        assert!(SLOT_SPIN_MAX > 0 && IDLE_SPIN_MAX > 0);
+    }
+
+    /// The seed block: workgroups for every live row, no dimension over the dispatch limit, and
+    /// nothing dispatched for no rows.
+    #[test]
+    fn the_seed_block_covers_the_live_rows_within_the_dispatch_limit() {
+        assert_eq!(seed_block(0), [0, 0, 1, 0]);
+        assert_eq!(seed_block(1), [1, 1, 1, 1]);
+        assert_eq!(seed_block(64), [1, 1, 1, 64]);
+        assert_eq!(seed_block(65), [2, 1, 1, 65]);
+        let row = SEED_ROW_GROUPS * 64;
+        assert_eq!(seed_block(row), [SEED_ROW_GROUPS, 1, 1, row]);
+        assert_eq!(seed_block(row + 1), [SEED_ROW_GROUPS, 2, 1, row + 1]);
+        assert!(SEED_ROW_GROUPS <= 65535);
+        for live in [0, 1, 63, 64, 4096, row - 1, row, row + 1, 4_194_304, u32::MAX] {
+            let [x, y, z, n] = seed_block(live);
+            assert_eq!((z, n), (1, live));
+            assert!(x <= 65535 && y <= 65535, "{live}: {x} x {y}");
+            assert!(u64::from(x) * u64::from(y) * 64 >= u64::from(live), "{live} rows are not covered");
+        }
+    }
+
+    /// The second counter block sits after the report and inside the words the read-back copies,
+    /// below the marks.
+    #[test]
+    fn the_second_counter_block_is_inside_the_read_back() {
+        assert_eq!(state::STATS_EXT, state::REPORT + helio_vg_format::report::word::COUNT);
+        assert!(state::STATS_EXT + stats_ext::COUNT <= state::WORDS && state::WORDS <= state::HISTORY);
+        assert!(stats_ext::SPIN_CUT < stats_ext::COUNT);
+        let mut words = vec![0u32; state::WORDS as usize];
+        words[(state::STATS_EXT + stats_ext::INSTANCES_SMALL) as usize] = 7;
+        words[(state::STATS_EXT + stats_ext::CLUSTERS_THINNED) as usize] = 9;
+        let s = VgCullStats::from_state_words(&words).expect("a full read-back");
+        assert_eq!((s.instances_small, s.clusters_thinned, s.spin_cut), (7, 9, 0));
+        // A shorter (older) read-back decodes with the block at zero.
+        let old = VgCullStats::from_state_words(&words[..state::STATS_EXT as usize]).expect("the first block");
+        assert_eq!(old.instances_small, 0);
     }
 }

@@ -16,6 +16,7 @@
 //! the card levels (L2, L3).
 
 use crate::fidelity::{Camera, Placement, Plant, Proto, V3};
+use rayon::prelude::*;
 
 #[derive(Clone, Debug, Default)]
 pub struct Level {
@@ -42,21 +43,13 @@ fn weld(proto: &Proto) -> Vec<u32> {
         .collect()
 }
 
-/// L0 (the prototype) and its simplified levels, coarsest last.
-pub fn build_levels(proto: &Proto) -> Vec<Level> {
-    let l0 = Level { tris: proto.tris.clone(), tri_material: proto.tri_material.clone(), error: 0.0, grow: 1.0, grow_error: 0.0 };
-    if proto.tris.len() < 4 {
-        return vec![l0];
-    }
-    let positions: Vec<f32> = proto.verts.iter().flat_map(|v| v.p).collect();
-    let bytes: &[u8] = bytemuck::cast_slice(&positions);
-    let Ok(adapter) = meshopt::VertexDataAdapter::new(bytes, 12, 0) else { return vec![l0] };
+/// Per material of `proto`, ascending: the welded indices of its triangles.
+fn material_indices(proto: &Proto) -> Vec<(u32, Vec<u32>)> {
     let remap = weld(proto);
     let mut materials: Vec<u32> = proto.tri_material.clone();
     materials.sort_unstable();
     materials.dedup();
-    // Per material: welded indices of its triangles.
-    let per_mat: Vec<(u32, Vec<u32>)> = materials
+    materials
         .iter()
         .map(|&m| {
             let idx = proto
@@ -68,7 +61,19 @@ pub fn build_levels(proto: &Proto) -> Vec<Level> {
                 .collect();
             (m, idx)
         })
-        .collect();
+        .collect()
+}
+
+/// L0 (the prototype) and its simplified levels, coarsest last.
+pub fn build_levels(proto: &Proto) -> Vec<Level> {
+    let l0 = Level { tris: proto.tris.clone(), tri_material: proto.tri_material.clone(), error: 0.0, grow: 1.0, grow_error: 0.0 };
+    if proto.tris.len() < 4 {
+        return vec![l0];
+    }
+    let positions: Vec<f32> = proto.verts.iter().flat_map(|v| v.p).collect();
+    let bytes: &[u8] = bytemuck::cast_slice(&positions);
+    let Ok(adapter) = meshopt::VertexDataAdapter::new(bytes, 12, 0) else { return vec![l0] };
+    let per_mat = material_indices(proto);
     let a0 = area(proto, &proto.tris);
     let (centre, _) = proto_sphere(proto);
     let reach = proto.verts.iter().map(|v| dist(v.p, centre)).fold(0.0, f32::max);
@@ -134,30 +139,50 @@ pub fn build_levels(proto: &Proto) -> Vec<Level> {
 
 /// The farthest vertex of the source triangles `source` (welded indices) from the triangles
 /// `simplified`: a one-sided Hausdorff distance, what a level loses (a piece that collapses to
-/// nothing is as far as the nearest surface left). Vertices whose distance cannot exceed the current
-/// largest are skipped by a bounding test per triangle.
+/// nothing is as far as the nearest surface left).
 fn deviation(proto: &Proto, source: &[u32], simplified: &[u32]) -> f32 {
     let tris: Vec<[V3; 3]> = simplified.as_chunks::<3>().0.iter().map(|t| t.map(|i| proto.verts[i as usize].p)).collect();
+    let mut verts = source.to_vec();
+    verts.sort_unstable();
+    verts.dedup();
+    let points: Vec<V3> = verts.iter().map(|&v| proto.verts[v as usize].p).collect();
+    distance_to_surface(&points, &tris)
+}
+
+/// The largest distance from any of `points` to the surface `tris`: a one-sided Hausdorff distance
+/// sampled at the points (infinite when there are points and no surface, 0 for no points). A
+/// triangle whose bounding sphere is farther from a point than the nearest found so far is skipped
+/// without the exact test. The same value on any number of threads (a maximum of minima).
+pub fn distance_to_surface(points: &[V3], tris: &[[V3; 3]]) -> f32 {
+    if points.is_empty() {
+        return 0.0;
+    }
     if tris.is_empty() {
         return f32::INFINITY;
     }
-    let mut seen = std::collections::HashSet::new();
-    let mut worst = 0f32;
-    for &v in source {
-        if !seen.insert(v) {
-            continue;
-        }
-        let p = proto.verts[v as usize].p;
-        let mut best = f32::INFINITY;
-        for t in &tris {
-            best = best.min(point_triangle(p, t));
-            if best <= worst {
-                break;
+    let bounds: Vec<(V3, f32)> = tris
+        .iter()
+        .map(|t| {
+            let c: V3 = std::array::from_fn(|k| (t[0][k] + t[1][k] + t[2][k]) / 3.0);
+            (c, dist(c, t[0]).max(dist(c, t[1])).max(dist(c, t[2])))
+        })
+        .collect();
+    points
+        .par_iter()
+        .map(|&p| {
+            let mut best = f32::INFINITY;
+            for (t, &(c, r)) in tris.iter().zip(&bounds) {
+                if dist(p, c) - r >= best {
+                    continue;
+                }
+                best = best.min(point_triangle(p, t));
+                if best <= 0.0 {
+                    break;
+                }
             }
-        }
-        worst = worst.max(best);
-    }
-    worst
+            best
+        })
+        .reduce(|| 0.0f32, f32::max)
 }
 
 /// Distance from `p` to the triangle `t` (Ericson, "Real-Time Collision Detection", 5.1.5).
@@ -341,6 +366,21 @@ mod tests {
             }
             assert!((l.grow_error - (l.grow - 1.0)).abs() < 1e-4, "reach 1: {} {}", l.grow_error, l.grow);
         }
+    }
+
+    /// The sampled one-sided distance: a point above a triangle is its height away, one beside it
+    /// its distance to the edge; no surface is infinitely far; no points are nowhere.
+    #[test]
+    fn the_distance_to_a_surface_is_the_farthest_points() {
+        let tri = [[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]];
+        assert!(distance_to_surface(&[[0.2, 0.2, 0.0]], &tri) < 1e-6);
+        assert!((distance_to_surface(&[[0.2, 0.2, 0.5], [0.1, 0.1, 0.25]], &tri) - 0.5).abs() < 1e-6);
+        assert!((distance_to_surface(&[[-2.0, 0.5, 0.0]], &tri) - 2.0).abs() < 1e-6);
+        assert_eq!(distance_to_surface(&[[0.0; 3]], &[]), f32::INFINITY);
+        assert_eq!(distance_to_surface(&[], &tri), 0.0);
+        // A far triangle listed first does not hide a near one.
+        let two = [[[9.0, 9.0, 9.0], [10.0, 9.0, 9.0], [9.0, 10.0, 9.0]], tri[0]];
+        assert!((distance_to_surface(&[[0.2, 0.2, 0.5]], &two) - 0.5).abs() < 1e-6);
     }
 
     #[test]

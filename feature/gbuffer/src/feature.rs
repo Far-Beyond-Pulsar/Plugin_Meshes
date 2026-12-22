@@ -31,7 +31,7 @@ fn impostor_switch(env: &helio_feature_api::BuildEnv<'_>) -> helio_mesh_api::Imp
 }
 
 /// Where the offered instances draw among the G-buffer phase's drawers: after the batch (order
-/// 0), before the impostors (25).
+/// 0), before the impostors (`IMPOSTOR_DRAWER_ORDER`).
 pub const CLASSIC_SOURCES_ORDER: i32 = 5;
 
 /// Meshes in the G-buffer ([`crate`]).

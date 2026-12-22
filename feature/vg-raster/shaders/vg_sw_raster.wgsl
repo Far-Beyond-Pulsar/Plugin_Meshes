@@ -10,7 +10,16 @@
 // Requires SHADER_INT64 | SHADER_INT64_ATOMIC_MIN_MAX. Without them use
 // `vg_sw_bin.wgsl` + `vg_tile_raster.wgsl` (same results, no 64-bit atomics).
 //
-// Requires vg_format.wgsl, vg_bindings.wgsl, vg_decode.wgsl, vg_raster_common.wgsl.
+// Bounded work: a thread walks one triangle's pixel box, at most
+// VG_SW_MAX_EXTENT pixels a side (`vg_tri_setup` marks a larger one
+// VG_TRI_OVERSIZE; it is counted and not drawn).
+//
+// Per pixel an integer triangle steps its edge values by constants
+// (`vg_int_walk_begin`), and the tile counters are summed in workgroup memory
+// (`vg_tile_count.wgsl`): see .agents/CLADE_PERF_PLAN.md, "As built, raster perf".
+//
+// Requires vg_format.wgsl, vg_bindings.wgsl, vg_decode.wgsl, vg_raster_common.wgsl,
+// vg_cluster_place.wgsl, vg_tile_count.wgsl.
 
 @group(1) @binding(0) var<storage, read_write> sw_keys: array<atomic<u64>>;
 @group(1) @binding(1) var hw_depth: texture_depth_2d;
@@ -42,24 +51,53 @@ fn sw_raster_main(
     let cl = vgd_load_cluster(cs);
     let n_tris = select(0u, vgd_tri_count(cl), live);
     let n_verts = select(0u, vgd_vert_count(cl), live);
-    let m = vg_cluster_transform(vis, cl);
-    let h = vgd_pos_block(cs, cl, vg_asset_of(vis));
+    let ctx = vg_context(vis.instance);
+    let m = vg_cluster_transform(ctx);
+    let h = vgd_pos_block(cs, cl, ctx.asset_slot);
+
+    let count_tiles = (vg_params.flags & VG_FLAG_COUNT_TILES) != 0u;
+    if (count_tiles) {
+        vg_tc_init(lid);
+    }
+
+    // A composed cluster's parts are placed once each (`vg_cluster_place.wgsl`).
+    let part = vg_place_part(ctx, cs, cl, lid, n_verts);
+    vg_place_claim(part, lid);
+    workgroupBarrier();
+    vg_place_owned(ctx, cl, m, part, lid);
+    workgroupBarrier();
 
     if (lid < n_verts) {
-        sh_pos[lid] = vg_screen_vertex(vg_vertex_transform(vis, cl, cs, m, lid), h, lid, size_f);
+        let v = vg_screen_vertex(vg_place_vertex(ctx, cl, m, part), h, lid, size_f);
+        sh_pos[lid] = v;
+        if (count_tiles) {
+            vg_tc_anchor_vertex(v, true, size_f);
+        }
     }
     workgroupBarrier();
+    // Zero when not counting; read only by `vg_tc_add`.
+    var anchor = vec2<i32>(0);
+    if (count_tiles) {
+        anchor = vg_tc_anchor();
+    }
 
     if (lid < n_tris) {
         let ix = vgd_tri(cs, cl, lid);
-        let s = vg_tri_setup(
-            sh_pos[ix.x], sh_pos[ix.y], sh_pos[ix.z],
-            size_i,
-            (vg_params.flags & VG_FLAG_CULL_BACK) != 0u,
-            vg_is_mirrored(m),
-        );
+        var s = VgTriSetup();
+        // An index past the cluster's vertices names a vertex no thread placed.
+        s.kind = VG_TRI_CLIPPED;
+        if (all(ix < vec3<u32>(n_verts))) {
+            s = vg_tri_setup(
+                sh_pos[ix.x], sh_pos[ix.y], sh_pos[ix.z],
+                size_i,
+                (vg_params.flags & VG_FLAG_CULL_BACK) != 0u,
+                vg_is_mirrored(m),
+            );
+        }
         if (s.kind == VG_TRI_CLIPPED) {
             atomicAdd(&stats[VG_STAT_CLIPPED_TRIS], 1u);
+        } else if (s.kind == VG_TRI_OVERSIZE) {
+            atomicAdd(&stats[VG_STAT_OVERSIZE_TRIS], 1u);
         } else if (s.kind != VG_TRI_EMPTY) {
             if (s.kind == VG_TRI_FLOAT) {
                 atomicAdd(&stats[VG_STAT_FLOAT_TRIS], 1u);
@@ -69,48 +107,65 @@ fn sw_raster_main(
             let vis_index = first + idx;
             let id = vg_vis_pack(vis_index, lid);
 
-            // Tile overlap counters (bounded to 8x8 tiles for huge triangles).
+            // Tile overlap counters (bounded to 8x8 tiles for huge triangles),
+            // summed in workgroup memory (`vg_tile_count.wgsl`).
             let tx0 = u32(s.px0) >> 4u;
             let ty0 = u32(s.py0) >> 4u;
             let tx1 = min(u32(s.px1) >> 4u, tx0 + 7u);
             let ty1 = min(u32(s.py1) >> 4u, ty0 + 7u);
-            let count_tiles = (vg_params.flags & VG_FLAG_COUNT_TILES) != 0u;
             if (count_tiles) {
                 for (var ty = ty0; ty <= ty1; ty++) {
                     for (var tx = tx0; tx <= tx1; tx++) {
-                        atomicAdd(&tile_counters[(ty * vg_params.tiles_x + tx) * 2u], 1u);
+                        vg_tc_add(tx, ty, anchor, 0u, 1u);
                     }
                 }
             }
 
-            var run_tile = 0xffffffffu;
+            // An integer triangle's edge values step by constants
+            // (`vg_int_walk_begin`); a float one evaluates each pixel.
+            let walk = vg_int_walk_begin(s);
+            let is_int = s.kind == VG_TRI_INT;
+            var run_tx = 0xffffffffu;
             var run_hits = 0u;
             for (var y = s.py0; y <= s.py1; y++) {
+                let row_e = walk.e + walk.dy * (y - s.py0);
+                let ty = u32(y) >> 4u;
                 for (var x = s.px0; x <= s.px1; x++) {
-                    let d = vg_tri_depth_at(s, x, y);
+                    var d: f32;
+                    if (is_int) {
+                        d = vg_int_walk_cover(s, walk, row_e + walk.dx * (x - s.px0)).w;
+                    } else {
+                        d = vg_tri_depth_at(s, x, y);
+                    }
                     if (d < 0.0) { continue; }
                     if (d < textureLoad(hw_depth, vec2<i32>(x, y), 0)) { continue; }
                     if (vg_dissolved(vis.instance, vec2<i32>(x, y)) || vg_chain_clipped(vis.instance, vg_pixel_world(x, y, d), vec2<i32>(x, y))) { continue; }
                     let key = (u64(bitcast<u32>(d)) << 32u) | u64(id);
                     atomicMax(&sw_keys[u32(y) * vg_params.width + u32(x)], key);
                     if (count_tiles) {
-                        let tile = (u32(y) >> 4u) * vg_params.tiles_x + (u32(x) >> 4u);
-                        if (tile != run_tile) {
+                        let tx = u32(x) >> 4u;
+                        if (tx != run_tx) {
                             if (run_hits != 0u) {
-                                atomicAdd(&tile_counters[run_tile * 2u + 1u], run_hits);
+                                vg_tc_add(run_tx, ty, anchor, 1u, run_hits);
                             }
-                            run_tile = tile;
+                            run_tx = tx;
                             run_hits = 0u;
                         }
                         run_hits++;
                     }
                 }
                 if (run_hits != 0u) {
-                    atomicAdd(&tile_counters[run_tile * 2u + 1u], run_hits);
+                    vg_tc_add(run_tx, ty, anchor, 1u, run_hits);
                     run_hits = 0u;
                 }
-                run_tile = 0xffffffffu;
+                run_tx = 0xffffffffu;
             }
         }
+    }
+
+    // Every thread's tile adds are done: write the block to the global counters.
+    workgroupBarrier();
+    if (count_tiles) {
+        vg_tc_flush(lid);
     }
 }

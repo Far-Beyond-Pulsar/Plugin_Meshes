@@ -49,6 +49,9 @@ const STATE_REFS_LEFT: u32 = 2u;
 const STATE_ITEMS_LEFT: u32 = 3u;
 const STATE_DRAWS: u32 = 4u;
 
+// The most references a tile sorts (`MOST_PER_TILE` of `compute.rs`).
+const MOST_SORTED: u32 = 1024u;
+
 // Whether a view's plane clips (`helio_frame_api::view::CLIP_CONSTANT`).
 override HELIO_VIEW_CLIP: bool = false;
 override STAT_COMPUTE_ITEMS: u32 = 0u;
@@ -185,30 +188,37 @@ fn cs_gather(@builtin(global_invocation_id) id: vec3<u32>) {
     }
 }
 
-// Where each tile's references start, its count cut to the bounds, and the
-// fill's dispatch.
-@compute @workgroup_size(1)
-fn cs_layout() {
-    let tiles = params.tiles.x * params.tiles.y;
-    var total = 0u;
-    var left = 0u;
-    for (var t = 0u; t < tiles; t++) {
-        let wanted = atomicLoad(&tile_data[t]);
-        let held = min(min(wanted, params.max_per_tile), params.max_refs - total);
-        left += wanted - held;
-        atomicStore(&tile_data[t], held);
-        atomicStore(&tile_data[tiles + t], total);
-        total += held;
+// Where a tile's references start and its count cut to the bounds: each tile
+// takes its own range, in no order.
+@compute @workgroup_size(64)
+fn cs_layout(@builtin(global_invocation_id) id: vec3<u32>) {
+    if id.x == 0u {
+        // The fill's dispatch.
+        let gathered = min(atomicLoad(&state[STATE_ITEMS]), params.max_instances);
+        dispatch_args[0] = (gathered + 63u) / 64u;
+        dispatch_args[1] = 1u;
+        dispatch_args[2] = 1u;
+        atomicAdd(&stats[STAT_COMPUTE_ITEMS], gathered);
+        atomicAdd(&stats[STAT_COMPUTE_DROPPED], atomicLoad(&state[STATE_ITEMS_LEFT]));
     }
-    let gathered = min(atomicLoad(&state[STATE_ITEMS]), params.max_instances);
-    atomicStore(&state[STATE_REFS], total);
-    atomicStore(&state[STATE_REFS_LEFT], left);
-    dispatch_args[0] = (gathered + 63u) / 64u;
-    dispatch_args[1] = 1u;
-    dispatch_args[2] = 1u;
-    atomicAdd(&stats[STAT_COMPUTE_ITEMS], gathered);
-    atomicAdd(&stats[STAT_COMPUTE_REFS], total);
-    atomicAdd(&stats[STAT_COMPUTE_DROPPED], left + atomicLoad(&state[STATE_ITEMS_LEFT]));
+    let tiles = params.tiles.x * params.tiles.y;
+    let t = id.x;
+    if t >= tiles {
+        return;
+    }
+    let wanted = atomicLoad(&tile_data[t]);
+    if wanted == 0u {
+        return;
+    }
+    let asked = min(wanted, min(params.max_per_tile, MOST_SORTED));
+    let first = atomicAdd(&state[STATE_REFS], asked);
+    let held = min(asked, params.max_refs - min(first, params.max_refs));
+    atomicStore(&tile_data[t], held);
+    atomicStore(&tile_data[tiles + t], first);
+    atomicAdd(&stats[STAT_COMPUTE_REFS], held);
+    if held < wanted {
+        atomicAdd(&stats[STAT_COMPUTE_DROPPED], wanted - held);
+    }
 }
 
 @compute @workgroup_size(64)
@@ -232,23 +242,81 @@ fn cs_fill(@builtin(global_invocation_id) id: vec3<u32>) {
     }
 }
 
-// Puts a tile's references nearest first (reversed depth: largest first), by a
-// shell sort.
-fn sort_tile(first: u32, count: u32) {
-    var gaps = array<u32, 8>(701u, 301u, 132u, 57u, 23u, 10u, 4u, 1u);
-    for (var g = 0u; g < 8u; g++) {
-        let gap = gaps[g];
-        for (var i = gap; i < count; i++) {
-            let held = refs[first + i];
-            let depth = items[held].nearest;
-            var j = i;
-            while j >= gap && items[refs[first + j - gap]].nearest < depth {
-                refs[first + j] = refs[first + j - gap];
-                j -= gap;
-            }
-            refs[first + j] = held;
+// A tile's references and the nearest depth of each, sorted nearest first
+// (reversed depth: largest first) by the whole workgroup.
+var<workgroup> sorted_depth: array<f32, MOST_SORTED>;
+var<workgroup> sorted_index: array<u32, MOST_SORTED>;
+var<workgroup> tile_count: u32;
+
+fn sort_pair(x: u32, y: u32) {
+    let a = sorted_depth[x];
+    let b = sorted_depth[y];
+    if a < b {
+        sorted_depth[x] = b;
+        sorted_depth[y] = a;
+        let held = sorted_index[x];
+        sorted_index[x] = sorted_index[y];
+        sorted_index[y] = held;
+    }
+}
+
+// The bitonic network over the next power of two, the places past the tile's
+// references holding a depth behind every one.
+fn sort_tile(first: u32, count: u32, lane: u32) {
+    var size = 1u;
+    while size < count {
+        size = size * 2u;
+    }
+    for (var i = lane; i < size; i += 64u) {
+        if i < count {
+            let index = refs[first + i];
+            sorted_index[i] = index;
+            sorted_depth[i] = items[index].nearest;
+        } else {
+            sorted_depth[i] = -1.0;
         }
     }
+    workgroupBarrier();
+    let pairs = size / 2u;
+    for (var block = 2u; block <= size; block *= 2u) {
+        let half_block = block / 2u;
+        for (var p = lane; p < pairs; p += 64u) {
+            let base = (p / half_block) * block;
+            let at = p % half_block;
+            sort_pair(base + at, base + block - 1u - at);
+        }
+        workgroupBarrier();
+        for (var apart = half_block / 2u; apart > 0u; apart /= 2u) {
+            for (var p = lane; p < pairs; p += 64u) {
+                let x = (p / apart) * (2u * apart) + p % apart;
+                sort_pair(x, x + apart);
+            }
+            workgroupBarrier();
+        }
+    }
+}
+
+// The view-space depth that projects to `depth`; past everything where none does (a cleared pixel of an
+// endless projection).
+fn view_depth(depth: f32) -> f32 {
+    let p = cameras[0].proj;
+    let below = p[2][2] - depth * p[2][3];
+    if abs(below) < 1e-12 {
+        return -IMPOSTOR_NO_REACH;
+    }
+    return (depth * p[3][3] - p[3][2]) / below;
+}
+
+// How far along `ray` the view-space depth `z` lies, a texel's thickness past it for rounding.
+fn ray_reach(ray: ImpostorRay, world: mat4x4<f32>, z: f32) -> f32 {
+    let view = cameras[0].view;
+    let into = vec4<f32>(view[0].z, view[1].z, view[2].z, view[3].z);
+    let start = dot(into, world * vec4<f32>(ray.origin, 1.0));
+    let step = dot(into, world * vec4<f32>(ray.direction, 0.0));
+    if step >= -1e-12 {
+        return IMPOSTOR_NO_REACH;
+    }
+    return (z - start) / step + IMPOSTOR_THICKNESS * impostor.radius;
 }
 
 @compute @workgroup_size(8, 8)
@@ -259,12 +327,18 @@ fn cs_march(
 ) {
     let tiles = params.tiles.x * params.tiles.y;
     let t = tile_id.y * params.tiles.x + tile_id.x;
-    let count = atomicLoad(&tile_data[t]);
-    let first = atomicLoad(&tile_data[tiles + t]);
     if lane == 0u {
-        sort_tile(first, count);
+        tile_count = atomicLoad(&tile_data[t]);
     }
-    storageBarrier();
+    let count = workgroupUniformLoad(&tile_count);
+    if count > 1u {
+        sort_tile(atomicLoad(&tile_data[tiles + t]), count, lane);
+    } else if count == 1u && lane == 0u {
+        let index = refs[atomicLoad(&tile_data[tiles + t])];
+        sorted_index[0] = index;
+        sorted_depth[0] = items[index].nearest;
+    }
+    workgroupBarrier();
     let pixel = tile_id.xy * TILE + local.xy;
     let screen = vec2<u32>(globals.screen);
     if any(pixel >= screen) {
@@ -273,14 +347,15 @@ fn cs_march(
     let camera = cameras[0];
     // The frame's depth so far is the first thing to beat.
     var best = textureLoad(scene_depth, vec2<i32>(pixel), 0);
+    var best_z = view_depth(best);
     var best_item = 0u;
     var best_t = 0.0;
     for (var k = 0u; k < count; k++) {
-        let index = refs[first + k];
-        let item = items[index];
-        if helio_depth_is_nearer(best, item.nearest) {
+        if helio_depth_is_nearer(best, sorted_depth[k]) {
             break;
         }
+        let index = sorted_index[k];
+        let item = items[index];
         let low = vec2<u32>(item.low & 0xffffu, item.low >> 16u);
         let high = vec2<u32>(item.high & 0xffffu, item.high >> 16u);
         if any(pixel < low) || any(pixel > high) {
@@ -291,12 +366,14 @@ fn cs_march(
         if impostor_dissolved_at(inst, pixel) {
             continue;
         }
-        let ray = impostor_ray(inst, impostor_pixel_through(inst, pixel), pixel, item.key);
+        let placed = impostor_world(inst);
+        var ray = impostor_ray(inst, impostor_pixel_through(inst, pixel), pixel, item.key);
+        ray.reach = ray_reach(ray, placed, best_z);
         let hit = impostor_trace_ray(ray);
         if !hit.hit {
             continue;
         }
-        let world = impostor_world(inst) * vec4<f32>(ray.origin + ray.direction * hit.t, 1.0);
+        let world = placed * vec4<f32>(ray.origin + ray.direction * hit.t, 1.0);
         if HELIO_VIEW_CLIP && helio_view_clipped(camera.view_info.y, camera.clip_plane, world.xyz) {
             continue;
         }
@@ -304,7 +381,9 @@ fn cs_march(
         let depth = clip.z / clip.w;
         if depth >= 0.0 && depth <= 1.0 && !helio_depth_is_nearer(best, depth) {
             best = depth;
-            best_item = index + 1u;
+            best_z = view_depth(depth);
+            // The row, and which of the ray's three views met it.
+            best_item = (index + 1u) | (hit.view << 30u);
             best_t = hit.t;
         }
     }

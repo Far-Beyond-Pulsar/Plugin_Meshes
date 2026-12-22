@@ -3,8 +3,10 @@
 //! baker are measured against their source.
 //!
 //! The march follows SmartImposter's `impostor.rint` (MIT License,
-//! Copyright (c) 2026 SamG-Coder): front crossings only, a foliage shell
-//! behind the surface, one coverage decision per crossing.
+//! Copyright (c) 2026 SamG-Coder) in taking one stochastic view and one
+//! coverage decision a sample. It goes through a view texel by texel, meets
+//! each texel at that texel's own depth, and asks the next view where the
+//! first hides what is behind its surface.
 
 use crate::{Bvh, Hit, Mesh};
 use glam::{Vec2, Vec3};
@@ -135,10 +137,11 @@ fn trace(
         .collect()
 }
 
-/// Depth of the solid behind a baked surface, in radii.
+/// How far behind a baked surface, in radii, a ray counts as hidden by it.
 pub const SHELL: f32 = 0.12;
-const MAX_STEPS: u32 = 40;
-const REFINE_STEPS: u32 = 6;
+/// How deep a texel's surface is, in radii.
+const THICKNESS: f32 = 0.012;
+const MAX_TEXELS: u32 = 192;
 
 /// A sample's surface.
 #[derive(Clone, Copy, Debug)]
@@ -173,9 +176,19 @@ fn fetch(impostor: &Impostor, map: usize, level: u32, cell: [u32; 2], uv: Vec2) 
     })
 }
 
-/// March `origin + direction * t` against view `cell`.
+/// How a ray went through one view (`ImpostorWalk` in `impostor_march.wgsl`).
+enum Walk {
+    /// Where on the ray, and where in the view.
+    Hit(f32, Vec2),
+    /// Close behind a surface of the view, which does not hold what is there.
+    Hidden,
+    Missed,
+}
+
+/// `origin + direction * t` through view `cell`, texel by texel, front to back
+/// (`impostor_walk`).
 #[allow(clippy::too_many_arguments)]
-fn march(
+fn walk(
     impostor: &Impostor,
     bounds: &[FrameBounds],
     level: u32,
@@ -184,7 +197,7 @@ fn march(
     direction: Vec3,
     range: (f32, f32),
     threshold: f32,
-) -> Option<(f32, Vec2)> {
+) -> Walk {
     let d = &impostor.desc;
     let f = frame_dir(d.mapping, cell, d.grid);
     let (r, u) = frame_basis(f);
@@ -202,46 +215,57 @@ fn march(
         direction.dot(u) * scale.y,
         direction.dot(f) / d.radius,
     );
-    let (t0, t1) = content_range(impostor, bounds, level, cell, a, b, range)?;
-    let inside = |s: Vec3| (0.0..=1.0).contains(&s.x) && (0.0..=1.0).contains(&s.y);
-    let solid = |s: Vec3| {
-        if !inside(s) {
-            return false;
-        }
-        let texel = fetch(impostor, MAP_DEPTH, level, cell, s.truncate());
-        let depth = texel[0] * 2.0 - 1.0;
-        texel[1] > 0.02 && s.z <= depth && s.z >= depth - SHELL
+    let Some((t0, t1)) = content_range(impostor, bounds, level, cell, a, b, range) else {
+        return Walk::Missed;
     };
-    // No step crosses most of the shell in depth.
-    let span = b.z.abs() * (t1 - t0);
-    let steps = ((span / (0.8 * SHELL)).ceil() as u32).clamp(6, MAX_STEPS);
-    let dt = (t1 - t0) / steps as f32;
-    let mut previous = t0;
-    let mut was_solid = false;
-    for i in 0..=steps {
-        let t = t0 + dt * i as f32;
-        let is_solid = solid(a + b * t);
-        // Only a free-to-solid crossing is a surface: a ray that enters the
-        // box behind the baked depth would otherwise hit extruded walls.
-        if is_solid && !was_solid && i > 0 {
-            let (mut low, mut high) = (previous, t);
-            for _ in 0..REFINE_STEPS {
-                let mid = 0.5 * (low + high);
-                if solid(a + b * mid) {
-                    high = mid;
-                } else {
-                    low = mid;
+    let frame = [d.frame[0] >> level, d.frame[1] >> level];
+    let size = Vec2::new(frame[0] as f32, frame[1] as f32);
+    let width = (d.grid * frame[0]) as usize;
+    let from = (a + b * t0).truncate() * size;
+    let across = b.truncate() * (t1 - t0) * size;
+    let (z0, dz) = (a.z + b.z * t0, b.z * (t1 - t0));
+    let ahead = across.cmpge(Vec2::ZERO);
+    let turn = Vec2::select(ahead, Vec2::ONE, Vec2::NEG_ONE);
+    let pace = across.abs().max(Vec2::splat(1e-6)).recip();
+    let mut texel = from.floor();
+    let mut enter = z0;
+    let mut hidden = false;
+    for _ in 0..MAX_TEXELS {
+        let next = Vec2::select(ahead, texel + 1.0 - from, from - texel) * pace;
+        let at = next.min_element().min(1.0);
+        let leave = z0 + dz * at;
+        if texel.cmpge(Vec2::ZERO).all() && texel.cmplt(size).all() {
+            let (x, y) = (texel.x as usize, texel.y as usize);
+            let stored = impostor.levels[level as usize][MAP_DEPTH]
+                [(cell[1] * frame[1]) as usize * width + y * width + (cell[0] * frame[0]) as usize + x];
+            let depth = stored[0] as f32 / 255.0 * 2.0 - 1.0;
+            let covered = stored[1] as f32 / 255.0;
+            let near = enter.max(leave);
+            if covered > threshold && enter.min(leave) <= depth && near >= depth - SHELL {
+                if near >= depth - THICKNESS {
+                    let met = depth.clamp(enter.min(leave), near);
+                    let share = if dz.abs() < 1e-9 { at } else { ((met - z0) / dz).clamp(0.0, at) };
+                    let t = t0 + (t1 - t0) * share;
+                    return Walk::Hit(t, (a + b * t).truncate());
                 }
-            }
-            let s = a + b * high;
-            if fetch(impostor, MAP_DEPTH, level, cell, s.truncate())[1] > threshold {
-                return Some((high, s.truncate()));
+                hidden = true;
             }
         }
-        was_solid = is_solid;
-        previous = t;
+        if at >= 1.0 {
+            break;
+        }
+        enter = leave;
+        if next.x < next.y {
+            texel.x += turn.x;
+        } else {
+            texel.y += turn.y;
+        }
     }
-    None
+    if hidden {
+        Walk::Hidden
+    } else {
+        Walk::Missed
+    }
 }
 
 /// The part of the frame-space ray `a + b t` within `range` that can meet
@@ -317,9 +341,9 @@ fn shade(
 /// How the view of a pixel's sample is chosen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reconstruction {
-    /// One of the three views, by sharpened barycentric weight.
+    /// One of the three views, by sharpened barycentric weight, then the others where it hides.
     Stochastic,
-    /// The heaviest view only.
+    /// The heaviest view first.
     Nearest,
 }
 
@@ -340,20 +364,17 @@ pub fn sample(
     let pad = Vec3::splat(2.0 * d.radius / d.square as f32);
     let range = slab(d.bounds_min - pad, d.bounds_max + pad, origin, direction)?;
     let picked = pick_frames(d.mapping, -direction, d.grid);
-    let nearest = picked
-        .iter()
-        .max_by(|a, b| a.1.total_cmp(&b.1))
-        .expect("three views")
-        .0;
-    let cell = match reconstruction {
+    let heavier = |a: usize, b: usize| if picked[a].1 >= picked[b].1 { a } else { b };
+    let nearest = heavier(heavier(0, 1), 2);
+    let first = match reconstruction {
         Reconstruction::Nearest => nearest,
         Reconstruction::Stochastic => {
             let sharpened = picked.map(|p| p.1.max(0.0).powi(4));
             let mut left = random[0] * sharpened.iter().sum::<f32>();
             let mut chosen = nearest;
-            for (p, w) in picked.iter().zip(sharpened) {
+            for (k, w) in sharpened.into_iter().enumerate() {
                 if left < w {
-                    chosen = p.0;
+                    chosen = k;
                     break;
                 }
                 left -= w;
@@ -361,9 +382,17 @@ pub fn sample(
             chosen
         }
     };
+    let second = heavier((first + 1) % 3, (first + 2) % 3);
     let threshold = 0.03 + 0.94 * random[1];
-    let (t, uv) = march(impostor, bounds, level, cell, origin, direction, range, threshold)?;
-    Some(shade(impostor, level, cell, uv, t, [random[2], random[3]]))
+    for k in [first, second, 3 - first - second] {
+        let cell = picked[k].0;
+        match walk(impostor, bounds, level, cell, origin, direction, range, threshold) {
+            Walk::Hit(t, uv) => return Some(shade(impostor, level, cell, uv, t, [random[2], random[3]])),
+            Walk::Hidden => {}
+            Walk::Missed => return None,
+        }
+    }
+    None
 }
 
 /// An orthographic view of the whole mesh.

@@ -74,7 +74,15 @@ pub enum VgDebugView {
     /// geometry pixels are painted from the per-pixel source `vis_resolve`
     /// recorded ([`pixel_source`]), not guessed from other passes' state.
     RayVsRaster = 33,
+    /// NOT a registered view and not in [`ALL`]: an editor's highlight of one prototype of a
+    /// composed plant (`composed::ComposedHeader::highlight`). The debug pass darkens every other
+    /// virtual-geometry pixel's albedo and leaves the prototype's own; unlike the views its id is
+    /// past [`END_ID`], so the picture stays lit.
+    PlantHighlight = PLANT_HIGHLIGHT_MODE,
 }
+
+/// The renderer debug mode of [`VgDebugView::PlantHighlight`].
+pub const PLANT_HIGHLIGHT_MODE: u32 = END_ID;
 
 /// The renderer debug mode of "Ray Trace vs Raster" (registered by the deferred
 /// lighting pass; ours only paints the virtual-geometry pixels of it).
@@ -133,11 +141,15 @@ impl VgDebugView {
         ALL.iter().copied().find(|view| view.id() == id)
     }
 
-    /// Like [`Self::from_id`] but also the one mode we paint without registering:
-    /// [`RAY_VS_RASTER_MODE`]. Use this to decide whether the debug pass runs;
-    /// use [`Self::from_id`] for menus, categories and legends.
+    /// Like [`Self::from_id`] but also the modes we paint without registering:
+    /// [`RAY_VS_RASTER_MODE`] and [`PLANT_HIGHLIGHT_MODE`]. Use this to decide whether the
+    /// debug pass runs; use [`Self::from_id`] for menus, categories and legends.
     pub fn from_active_id(id: u32) -> Option<Self> {
-        Self::from_id(id).or((id == RAY_VS_RASTER_MODE).then_some(Self::RayVsRaster))
+        Self::from_id(id).or(match id {
+            RAY_VS_RASTER_MODE => Some(Self::RayVsRaster),
+            PLANT_HIGHLIGHT_MODE => Some(Self::PlantHighlight),
+            _ => None,
+        })
     }
 
     /// Menu name.
@@ -166,6 +178,7 @@ impl VgDebugView {
             Self::PlantGrow => "Plant Enlargement",
             Self::PlantTier => "Composed Plants",
             Self::RayVsRaster => "Ray Trace vs Raster",
+            Self::PlantHighlight => "Plant Highlight",
         }
     }
 
@@ -195,6 +208,7 @@ impl VgDebugView {
             Self::PlantGrow => "plant_grow",
             Self::PlantTier => "plant_tier",
             Self::RayVsRaster => "ray_vs_raster",
+            Self::PlantHighlight => "plant_highlight",
         }
     }
 
@@ -244,6 +258,7 @@ impl VgDebugView {
             Self::RayVsRaster => {
                 "Per-pixel source of the visible surface: warm = rasterized, cool = ray traced (see legend)"
             }
+            Self::PlantHighlight => "One building block of a composed plant as it is, everything else dark",
         }
     }
 }
@@ -276,6 +291,10 @@ pub fn wgsl_constants() -> String {
         s,
         "const VGDBG_RAY_VS_RASTER: u32 = {}u;",
         RAY_VS_RASTER_MODE
+    );
+    let _ = writeln!(
+        s,
+        "const VGDBG_PLANT_HIGHLIGHT: u32 = {PLANT_HIGHLIGHT_MODE}u;"
     );
     s
 }
@@ -318,6 +337,14 @@ mod tests {
         assert_eq!(VgDebugView::RayVsRaster.id(), RAY_VS_RASTER_MODE);
         assert_eq!(parse("33"), None);
         assert!(wgsl_constants().contains("const VGDBG_RAY_VS_RASTER: u32 = 33u;"));
+        // The highlight is painted, in no menu, and past the ids lighting shows unlit.
+        assert!(!ALL.contains(&VgDebugView::PlantHighlight));
+        assert_eq!(VgDebugView::from_id(PLANT_HIGHLIGHT_MODE), None);
+        assert_eq!(
+            VgDebugView::from_active_id(PLANT_HIGHLIGHT_MODE),
+            Some(VgDebugView::PlantHighlight)
+        );
+        assert!(!(FIRST_ID..END_ID).contains(&PLANT_HIGHLIGHT_MODE));
         // The five pixel sources are distinct, stable codes.
         let codes = [
             pixel_source::NONE,

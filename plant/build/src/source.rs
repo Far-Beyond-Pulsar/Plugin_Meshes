@@ -7,10 +7,17 @@
 //!   prototype, placed as authored: the cook's parts.
 //!
 //! Both draw the same triangles.
+//!
+//! A plant with no authored source gets one derived from its flat mesh, accepted only by the
+//! fidelity gate: [`from_mesh`].
 
 use helio_clade_format::source::{Affine, PlantSource};
 
 use crate::fidelity::{Material, Placement, Plant, Proto, Vertex};
+
+// Declared here, beside the source it produces, with its file next to this one (`src/from_mesh.rs`).
+#[path = "from_mesh.rs"]
+pub mod from_mesh;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shape {

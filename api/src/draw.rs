@@ -102,6 +102,12 @@ pub const INSTANCE_FLAG_GROUND_CONFORM: u32 = 1 << 18;
 /// appearing a frame late would show as a hole in the ground.
 pub const INSTANCE_FLAG_NO_OCCLUSION: u32 = 1 << 19;
 
+/// The row's impostor is the whole instance: no geometry of it is drawn this frame, so the switch's dissolve
+/// band (`mesh_dissolve_level`) takes no pixel from it. Without the flag an impostor wider than the switch and its
+/// band leaves every pixel to the geometry. Set by an owner that draws an impostor where the switch alone would
+/// have drawn the geometry (the stored foliage: a plant past its cluster budget, or whose geometry is not resident).
+pub const INSTANCE_FLAG_IMPOSTOR_ALONE: u32 = 1 << 20;
+
 /// Bit offset of the coordinate-space id within [`GpuInstanceData::flags`].
 ///
 /// # Coordinate spaces

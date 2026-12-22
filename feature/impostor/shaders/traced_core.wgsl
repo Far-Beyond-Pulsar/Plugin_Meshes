@@ -100,7 +100,8 @@ fn traced_march(slot: u32, level: u32, origin: vec3<f32>, toward: vec3<f32>, ski
         return;
     }
     (*ray).entered += 1u;
-    let cell = impostor_pick_view(toward, xi.x);
+    let blend = impostor_view_blend(impostor.mapping, impostor.grid, toward);
+    let cell = blend.cells[impostor_view_drawn(blend, xi.x)];
     let frame = impostor_frame(level, cell, origin + toward * range.y, -toward);
     let length_ = range.y - range.x;
     let span = abs(frame.step.z) * length_;

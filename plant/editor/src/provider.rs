@@ -18,7 +18,7 @@ pub const PROVIDER_ID: &str = "com.pulsar.clade-editor";
 /// The editor's id.
 pub const EDITOR_ID: &str = "clade-editor";
 
-/// Opens plant sources and cooked Clades in the Clade editor.
+/// Opens Clades and their sources in the Clade editor.
 pub struct CladeEditorProvider {
     /// The plugin's root crate, which registers this provider: the owner of the
     /// preview's renderer.
@@ -32,8 +32,9 @@ impl CladeEditorProvider {
     }
 }
 
-/// The file types, by extension and name.
-pub const FILE_TYPES: [(&str, &str); 2] = [(helio_clade_format::source::EXTENSION, "Plant Source"), (helio_clade_format::cooked::EXTENSION, "Cooked Clade")];
+/// The file types, by extension, name and icon: the Clade is the asset, its source what it is built from.
+pub const FILE_TYPES: [(&str, &str, ui::IconName); 2] =
+    [(helio_clade_format::source::EXTENSION, "Clade Source", ui::IconName::Leaf), (helio_clade_format::cooked::EXTENSION, "Clade", ui::IconName::Tree)];
 
 impl BuiltinEditorProvider for CladeEditorProvider {
     fn provider_id(&self) -> &str {
@@ -43,11 +44,11 @@ impl BuiltinEditorProvider for CladeEditorProvider {
     fn file_types(&self) -> Vec<FileTypeDefinition> {
         FILE_TYPES
             .iter()
-            .map(|&(extension, name)| FileTypeDefinition {
-                id: FileTypeId::new(extension),
-                extension: extension.to_owned(),
-                display_name: name.to_owned(),
-                icon: ui::IconName::Tree,
+            .map(|(extension, name, icon)| FileTypeDefinition {
+                id: FileTypeId::new(*extension),
+                extension: (*extension).to_owned(),
+                display_name: (*name).to_owned(),
+                icon: icon.clone(),
                 color: gpui::rgb(0x4CAF50).into(),
                 structure: FileStructure::Standalone,
                 // Written by the import, the species generator or the preparer, never created.
@@ -63,7 +64,7 @@ impl BuiltinEditorProvider for CladeEditorProvider {
         vec![EditorMetadata {
             id: EditorId::new(EDITOR_ID),
             display_name: "Clade Editor".into(),
-            supported_file_types: FILE_TYPES.iter().map(|&(e, _)| FileTypeId::new(e)).collect(),
+            supported_file_types: FILE_TYPES.iter().map(|(e, ..)| FileTypeId::new(*e)).collect(),
         }]
     }
 
@@ -85,7 +86,7 @@ mod tests {
     #[test]
     fn offers_the_two_plant_file_types_for_one_editor() {
         let types = CladeEditorProvider { origin: "test" }.file_types();
-        assert_eq!(types.iter().map(|t| t.extension.as_str()).collect::<Vec<_>>(), vec!["plantsrc", "clade"]);
+        assert_eq!(types.iter().map(|t| (t.extension.as_str(), t.display_name.as_str())).collect::<Vec<_>>(), [("plantsrc", "Clade Source"), ("clade", "Clade")]);
         assert!(types.iter().all(|t| !t.is_creatable()), "produced by tools, never created");
         let editors = CladeEditorProvider { origin: "test" }.editors();
         assert_eq!(editors.len(), 1);

@@ -55,6 +55,35 @@
 //! lattice, `vg_asset_quant` origin/step, anchor + per-axis bit widths, page
 //! relative attribute offset). [`stream`] only builds real-format test pages.
 //!
+//! # Instances and composed parts
+//!
+//! Every kernel reads a cluster's instance through `vg_context`
+//! (`helio_vg_format::instance_context_wgsl`): the 80-byte row the run's cull
+//! wrote for it ([`VgRasterInputs::contexts`], `VgRun::instance_context`), or
+//! the same row built from the object row while the cull publishes none. Only
+//! a section's material and the dissolve read an object row.
+//!
+//! A composed instance's vertices are placed by their part's rule (thinned out,
+//! or enlarged). The kernels that hold a whole cluster in a workgroup evaluate
+//! that once a part, in workgroup memory (`shaders/vg_cluster_place.wgsl`); the
+//! hardware vertex stage and the tiled kernel evaluate it per vertex. A vertex
+//! of a part thinned out this frame is not decoded: it sits at the part's
+//! centre. The results are the same bit for bit (`tests/gpu_composed.rs`).
+//!
+//! # Bounded work
+//!
+//! * One software thread walks one triangle's pixel box, at most
+//!   [`abi::SW_MAX_EXTENT_PX`] a side (after the viewport clamp). A triangle
+//!   over it is counted in `stats[stat::OVERSIZE_TRIS]` and not drawn by the
+//!   software tiers; the cull's edge rule keeps software clusters far under it
+//!   ([`abi::sw_cluster_extent_px`]), so the count is zero unless a cluster is
+//!   locked to the software tier or misrouted. The tile loops are bounded by
+//!   [`abi::SW_MAX_TILE_SPAN`], the tiled kernel's list walk by
+//!   [`abi::TILE_BIN_CAP_MAX`].
+//! * The software kernels are built without the zero-initialisation of
+//!   workgroup memory (one thread clearing kilobytes before a workgroup
+//!   starts); each reads only what a thread of the same workgroup wrote.
+//!
 //! # Limits and behaviour worth knowing
 //!
 //! * Software triangles crossing a clip plane are skipped and counted in

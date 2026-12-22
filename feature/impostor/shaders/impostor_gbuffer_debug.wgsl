@@ -31,18 +31,16 @@ override STAT_OUT_HIT: u32 = 0u;
 override STAT_WIDTH_SMALL: u32 = 0u;
 override STAT_WIDTH_MEDIUM: u32 = 0u;
 override STAT_WIDTH_LARGE: u32 = 0u;
-override STAT_REFINE_STEPS: u32 = 0u;
+override STAT_OTHER_VIEWS: u32 = 0u;
 override STAT_REFUSED: u32 = 0u;
-override STAT_CLAMPED: u32 = 0u;
 
 // Adds one counted fragment's outcome and work (times sixteen).
 fn impostor_count(base: VertexOutput, pixel: ImpostorPixel) {
     let hit = pixel.hit;
     atomicAdd(&stats[STAT_FRAGMENTS], 16u);
     atomicAdd(&stats[STAT_MARCH_STEPS], hit.steps * 16u);
-    atomicAdd(&stats[STAT_REFINE_STEPS], hit.refines * 16u);
+    atomicAdd(&stats[STAT_OTHER_VIEWS], hit.other_steps * 16u);
     atomicAdd(&stats[STAT_REFUSED], hit.refused * 16u);
-    atomicAdd(&stats[STAT_CLAMPED], hit.clamped * 16u);
     var outcome = STAT_OUT_BOX;
     switch hit.outcome {
         case IMPOSTOR_OUT_CONTENT: {

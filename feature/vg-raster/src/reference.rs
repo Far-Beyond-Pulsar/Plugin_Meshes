@@ -4,7 +4,7 @@
 //! `vg_sw_raster.wgsl`. The GPU kernels are tested against it, and it is the
 //! executable specification of the fallback kernel's results.
 
-use crate::abi::TILE_SIZE;
+use crate::abi::{SW_MAX_EXTENT_PX, TILE_SIZE};
 
 const SNAP: f32 = 256.0;
 const INT_EXTENT: f32 = 64.0;
@@ -20,6 +20,8 @@ pub enum Kind {
     Int,
     Float,
     Clipped,
+    /// Pixel box over [`SW_MAX_EXTENT_PX`] a side: counted, not drawn (`VG_TRI_OVERSIZE`).
+    Oversize,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -141,6 +143,11 @@ pub fn tri_setup(
     if s.px0 > s.px1 || s.py0 > s.py1 {
         return s;
     }
+    let cap = SW_MAX_EXTENT_PX as i32;
+    if s.px1 - s.px0 >= cap || s.py1 - s.py0 >= cap {
+        s.kind = Kind::Oversize;
+        return s;
+    }
     s.kind = Kind::Float;
     s.fx = [a[0], b[0], c[0]];
     s.fy = [a[1], b[1], c[1]];
@@ -150,7 +157,7 @@ pub fn tri_setup(
 
 /// Mirror of `vg_tri_depth_at`: depth at the pixel center or `None`.
 pub fn depth_at(s: &TriSetup, px: i32, py: i32) -> Option<f32> {
-    if matches!(s.kind, Kind::Empty | Kind::Clipped) {
+    if !matches!(s.kind, Kind::Int | Kind::Float) {
         return None;
     }
     if px < s.px0 || px > s.px1 || py < s.py0 || py > s.py1 {
@@ -208,6 +215,8 @@ pub struct RefRaster {
     pub tile_counters: Vec<u32>,
     pub float_tris: u32,
     pub clipped_tris: u32,
+    /// Triangles over the pixel-box cap (`stats[stat::OVERSIZE_TRIS]`).
+    pub oversize_tris: u32,
 }
 
 /// Rasterize `tris` the way `vg_sw_raster.wgsl` does: depth test against
@@ -229,6 +238,7 @@ pub fn raster(
         tile_counters: vec![0; (tiles_x * tiles_y * 2) as usize],
         float_tris: 0,
         clipped_tris: 0,
+        oversize_tris: 0,
     };
     for t in tris {
         let s = tri_setup(
@@ -242,6 +252,10 @@ pub fn raster(
         match s.kind {
             Kind::Clipped => {
                 out.clipped_tris += 1;
+                continue;
+            }
+            Kind::Oversize => {
+                out.oversize_tris += 1;
                 continue;
             }
             Kind::Empty => continue,
@@ -315,6 +329,57 @@ mod tests {
             t.v.swap(1, 2);
         }
         t
+    }
+
+    /// Mirror of `vg_int_walk_begin` + `vg_int_walk_cover` (`vg_raster_common.wgsl`): the sign-
+    /// normalised edge values stepped by constants, the barycentric scale 1 / |a2|.
+    fn walk_depth(s: &TriSetup, px: i32, py: i32) -> Option<f32> {
+        let sg = if s.a2 < 0 { -1 } else { 1 };
+        let v = |i: usize| (s.x[i], s.y[i]);
+        let p0 = (s.px0 * 256 + 128, s.py0 * 256 + 128);
+        let e0 = [edge_i(v(1), v(2), p0), edge_i(v(2), v(0), p0), edge_i(v(0), v(1), p0)].map(|w| w * sg);
+        let dx = [-(s.y[2] - s.y[1]), -(s.y[0] - s.y[2]), -(s.y[1] - s.y[0])].map(|d| d * 256 * sg);
+        let dy = [s.x[2] - s.x[1], s.x[0] - s.x[2], s.x[1] - s.x[0]].map(|d| d * 256 * sg);
+        let inv = 1.0 / s.a2.abs() as f32;
+        let e: Vec<i32> = (0..3).map(|i| e0[i] + dy[i] * (py - s.py0) + dx[i] * (px - s.px0)).collect();
+        if (e[0] | e[1] | e[2]) < 0 {
+            return None;
+        }
+        let (l0, l1, l2) = (e[0] as f32 * inv, e[1] as f32 * inv, e[2] as f32 * inv);
+        Some((l0 * s.z[0] + l1 * s.z[1] + l2 * s.z[2]).max(1e-30))
+    }
+
+    /// The integer walk draws exactly the per-pixel evaluation's pixels and depths, for both
+    /// windings and under a mirrored transform, over many jittered small triangles.
+    #[test]
+    fn the_incremental_integer_walk_equals_the_per_pixel_evaluation() {
+        let mut seed = 0x2545_f491u32;
+        let mut rnd = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed >> 8) as f32 / (1u32 << 24) as f32
+        };
+        let mut covered = 0;
+        for n in 0..600 {
+            let o = [rnd() * 200.0, rnd() * 200.0];
+            let span = 1.0 + rnd() * 30.0;
+            let z = [0.1 + rnd(), 0.1 + rnd(), 0.1 + rnd()];
+            let mut v = |i: usize| [o[0] + rnd() * span, o[1] + rnd() * span, z[i], 1.0];
+            let (va, vb, vc) = (v(0), v(1), v(2));
+            let s = tri_setup(va, vb, vc, [256, 256], false, n % 3 == 0);
+            if s.kind != Kind::Int {
+                continue;
+            }
+            for py in s.py0..=s.py1 {
+                for px in s.px0..=s.px1 {
+                    let (a, b) = (depth_at(&s, px, py), walk_depth(&s, px, py));
+                    assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits), "triangle {n} pixel {px},{py}");
+                    covered += a.is_some() as u32;
+                }
+            }
+        }
+        assert!(covered > 1000, "{covered}");
     }
 
     #[test]
@@ -437,6 +502,60 @@ mod tests {
         let covered = r.keys.iter().filter(|&&k| k != 0).count() as f32;
         let area = 100.0 * 100.0 / 2.0;
         assert!((covered - area).abs() < 150.0, "{covered} vs {area}");
+    }
+
+    /// The pixel loop's bound: a triangle whose box on screen is over the cap a side is counted
+    /// and draws nothing; one just under it draws as before; and a huge triangle of which the
+    /// screen shows a box under the cap still draws (the cap is on the work, not on the triangle).
+    #[test]
+    fn a_triangle_over_the_pixel_box_cap_is_counted_and_not_drawn() {
+        let cap = SW_MAX_EXTENT_PX as f32;
+        // Front-facing as written: the helper cannot wind a triangle it does not set up.
+        let over = tri([[2.0, 2.0], [2.0, 40.0], [cap + 12.0, 2.0]], 0.5, 1);
+        let r = raster(&[over], 512, 512, None, true);
+        assert_eq!((r.oversize_tris, r.float_tris), (1, 0));
+        assert!(r.keys.iter().all(|&k| k == 0));
+        assert!(r.tile_counters.iter().all(|&c| c == 0));
+
+        let under = tri([[2.0, 2.0], [cap - 12.0, 2.0], [2.0, 40.0]], 0.5, 2);
+        let r = raster(&[under, over], 512, 512, None, true);
+        assert_eq!((r.oversize_tris, r.float_tris), (1, 1));
+        let covered = r.keys.iter().filter(|&&k| k != 0).count() as f32;
+        let area = (cap - 14.0) * 38.0 / 2.0;
+        assert!((covered - area).abs() < 0.05 * area, "{covered} vs {area}");
+        assert!(r.keys.iter().all(|&k| k == 0 || raster_id(k) == 2));
+
+        // 8000 px wide, seen through a 128 px viewport: its box there is under the cap.
+        let huge = tri([[-2000.0, -2000.0], [-2000.0, 6000.0], [6000.0, -2000.0]], 0.5, 3);
+        let r = raster(&[huge], 128, 128, None, true);
+        assert_eq!((r.oversize_tris, r.float_tris), (0, 1));
+        assert!(r.keys.iter().all(|&k| raster_id(k) == 3));
+    }
+
+    /// The loop a thread runs for one triangle is bounded whatever the triangle and the screen.
+    #[test]
+    fn no_triangle_walks_more_than_the_cap_squared() {
+        let cap = SW_MAX_EXTENT_PX as i32;
+        let mut seed = 7u32;
+        let mut rnd = |scale: f32| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((seed >> 8) as f32 / (1 << 24) as f32 - 0.5) * scale
+        };
+        for _ in 0..4000 {
+            let scale = [8.0, 300.0, 5000.0, 2.0e6][(rnd(4.0) + 2.0) as usize % 4];
+            let v = |x: f32, y: f32| [1000.0 + x, 700.0 + y, 0.5, 1.0];
+            let s = tri_setup(
+                v(rnd(scale), rnd(scale)),
+                v(rnd(scale), rnd(scale)),
+                v(rnd(scale), rnd(scale)),
+                [3840, 2160],
+                false,
+                false,
+            );
+            if matches!(s.kind, Kind::Int | Kind::Float) {
+                assert!(s.px1 - s.px0 < cap && s.py1 - s.py0 < cap, "{s:?}");
+            }
+        }
     }
 
     #[test]

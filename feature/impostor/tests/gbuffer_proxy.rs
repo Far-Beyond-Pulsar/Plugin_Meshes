@@ -96,7 +96,7 @@ fn pipeline(
     let module = helio_core::shader::module_with(device, "proxy test", source.as_str(), snippets());
     let mut constants = vec![(helio_frame_api::view::CLIP_CONSTANT, 0.0)];
     constants.extend(
-        ImpostorMarch { shell: 0.12, max_steps: 40, refine_steps: 6, mip_bias: -0.75, trilinear: true, settle_magnified: true, skip_empty: true, ..ImpostorMarch::default() }
+        ImpostorMarch { shell: 0.12, views: 3, mip_bias: -0.75, trilinear: true, settle_magnified: true, skip_empty: true, ..ImpostorMarch::default() }
             .constants(),
     );
     constants.push(("IMPOSTOR_CONSERVATIVE_DEPTH", f64::from(u8::from(conservative))));

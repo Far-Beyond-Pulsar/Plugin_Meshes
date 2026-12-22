@@ -468,12 +468,25 @@ fn fit(p: &Parts, member: &Part, leader: &Part, o: &PartsOptions) -> Option<Plac
     Some(Placement { quat: q, scale: k, translation })
 }
 
-/// The grouping: prototypes (as part indices), instances, and the triangles left in the remainder.
+/// The grouping: prototypes (each the triangles of the piece that leads it, where the mesh has them), instances
+/// (every member of every prototype, the leading piece included) and the triangles left in the remainder.
 pub struct Grouping {
     pub protos: Vec<Vec<u32>>,
     pub instances: Vec<Instance>,
     pub remainder: Vec<u32>,
     pub stats: PartsStats,
+}
+
+impl Grouping {
+    /// Instance `instance`'s transform as the rows of a 3x4 matrix on column vectors: its prototype's triangles,
+    /// where the mesh has them, onto the member (`scale * rotate(quat, p) + translation`). The leading piece's
+    /// is the identity. What an instanced plant source places a prototype with (`helio_clade_build`'s derived
+    /// sources).
+    pub fn placement(&self, instance: usize) -> [[f32; 4]; 3] {
+        let i = &self.instances[instance];
+        let axes = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]].map(|e| scale(quat_rotate(i.quat, e), i.scale));
+        std::array::from_fn(|r| [axes[0][r], axes[1][r], axes[2][r], i.translation[r]])
+    }
 }
 
 pub fn group_parts(mesh: &MeshInput, o: &PartsOptions) -> Grouping {
@@ -754,3 +767,47 @@ fn proto_lods(pos: &[[f32; 3]], idx: &[u32], mat: &[u32]) -> Vec<ProtoLod> {
     lods
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A large solid piece (a tetrahedron) and `n` copies of one small quad, each turned about z, scaled and moved.
+    fn leaves(n: usize) -> (Vec<V3>, Vec<u32>) {
+        let mut positions: Vec<V3> = vec![[0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [0.0, 4.0, 0.0], [0.0, 0.0, 4.0]];
+        let mut indices: Vec<u32> = vec![0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3];
+        for k in 0..n {
+            let (s, c) = (0.7 * k as f32).sin_cos();
+            let size = 0.2 + 0.02 * k as f32;
+            let base = positions.len() as u32;
+            for (x, y) in [(0.0, 0.0), (1.0, 0.0), (1.0, 0.6), (0.0, 0.6)] {
+                positions.push([5.0 + k as f32 + size * (c * x - s * y), size * (s * x + c * y), 0.3 * k as f32]);
+            }
+            indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+        (positions, indices)
+    }
+
+    #[test]
+    fn a_placement_takes_its_prototype_onto_the_member() {
+        let n = 5;
+        let (positions, indices) = leaves(n);
+        // No normals (zero records): the fit compares positions and uvs only.
+        let attributes = vec![0u8; positions.len() * helio_vg_format::ATTR_STRIDE as usize];
+        let mesh = MeshInput { positions: &positions, attributes: &attributes, attribute_stride: helio_vg_format::ATTR_STRIDE as usize, indices: &indices, tri_material: &[] };
+        let g = group_parts(&mesh, &PartsOptions::default());
+        assert_eq!((g.protos.len(), g.instances.len(), g.remainder.len()), (1, n, 4), "{:?}", g.stats);
+        assert_eq!(g.protos[0], vec![4, 5], "the first leaf leads");
+        assert_eq!(g.placement(0), [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]]);
+        // Every triangle is the remainder's or stands behind one member.
+        assert_eq!(g.instances.len() * g.protos[0].len() + g.remainder.len(), indices.len() / 3);
+        for k in 0..n {
+            let m = g.placement(k);
+            for corner in 0..4 {
+                let (leader, member) = (positions[4 + corner], positions[4 + 4 * k + corner]);
+                let placed: V3 = std::array::from_fn(|r| m[r][0] * leader[0] + m[r][1] * leader[1] + m[r][2] * leader[2] + m[r][3]);
+                assert!(dist(placed, member) < 1e-3, "leaf {k} corner {corner}: {placed:?} for {member:?}");
+            }
+        }
+    }
+}

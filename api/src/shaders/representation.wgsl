@@ -91,10 +91,18 @@ fn mesh_dissolve_key(center: vec3<f32>) -> u32 {
     return (h ^ (h >> 16u)) & 0xffffu;
 }
 
-// The dither value of a framebuffer pixel for an instance: a 16x16 Bayer
-// order shifted by the key, then the key's remaining bits to break ties, in
-// [0, MESH_DISSOLVE_ONE).
-fn mesh_dissolve_mask(pixel: vec2<u32>, key: u32) -> u32 {
+// How far a pixel's dither value moves each frame: the golden ratio of
+// `MESH_DISSOLVE_ONE`, so a pixel's values over a few frames are spread evenly
+// and the temporal resolve sees the level itself, not a fixed grid of dots. Not
+// a step of the camera's jitter (`helio_core::temporal::r1_r2_jitter`): draws
+// that move with the jitter never average out in an upscaled view.
+const MESH_DISSOLVE_STEP: u32 = 20251u;
+
+// The dither value of a framebuffer pixel for an instance in frame `frame`: a
+// 16x16 Bayer order shifted by the key, then the key's remaining bits to break
+// ties, moved on by the frame, in [0, MESH_DISSOLVE_ONE). Every drawer of a view
+// passes the same frame, or a pixel could belong to neither.
+fn mesh_dissolve_mask(pixel: vec2<u32>, key: u32, frame: u32) -> u32 {
     let x = pixel.x + (key & 15u);
     let y = pixel.y + ((key >> 4u) & 15u);
     let a = x ^ y;
@@ -102,15 +110,15 @@ fn mesh_dissolve_mask(pixel: vec2<u32>, key: u32) -> u32 {
     for (var i = 0u; i < 4u; i++) {
         order |= (((a >> i) & 1u) << (7u - 2u * i)) | (((y >> i) & 1u) << (6u - 2u * i));
     }
-    return (order << 7u) | (key >> 9u);
+    return (((order << 7u) | (key >> 9u)) + (frame & 0x7fffu) * MESH_DISSOLVE_STEP) & (MESH_DISSOLVE_ONE - 1u);
 }
 
 // Whether the geometry keeps this pixel (the impostor draws it otherwise).
-fn mesh_dissolve_keeps_geometry(pixel: vec2<u32>, key: u32, level: u32) -> bool {
-    return level >= MESH_DISSOLVE_ONE || mesh_dissolve_mask(pixel, key) < level;
+fn mesh_dissolve_keeps_geometry(pixel: vec2<u32>, key: u32, frame: u32, level: u32) -> bool {
+    return level >= MESH_DISSOLVE_ONE || mesh_dissolve_mask(pixel, key, frame) < level;
 }
 
 // Whether the impostor keeps this pixel.
-fn mesh_dissolve_keeps_impostor(pixel: vec2<u32>, key: u32, level: u32) -> bool {
-    return level == 0u || mesh_dissolve_mask(pixel, key) >= level;
+fn mesh_dissolve_keeps_impostor(pixel: vec2<u32>, key: u32, frame: u32, level: u32) -> bool {
+    return level == 0u || mesh_dissolve_mask(pixel, key, frame) >= level;
 }

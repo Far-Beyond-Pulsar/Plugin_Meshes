@@ -4,6 +4,10 @@
 //! same way); per slot it is the same over every view. Computed when the atlas finishes uploading and published
 //! as one buffer: the slot rows first, indexed by the atlas's slot in [`crate::IMPOSTOR_READY`], each naming
 //! where its view rows start. A slot whose atlas has no mean yet reads as all zeros (`albedo[3] == 0`).
+//!
+//! Beside it, [`IMPOSTOR_THUMBS`]: each view's frame boxed down to 16 x 16 texels of coverage, colour, occlusion,
+//! normal and depth, in the order of the view rows: an impostor a plant a few pixels wide is drawn from with one
+//! read a pixel, no atlas binding and no march.
 
 /// A slot's or a view's mean look (64 bytes).
 #[repr(C)]
@@ -17,8 +21,9 @@ pub struct ImpostorMeanRow {
     pub normal: [f32; 4],
     /// Mean normal spread, roughness, metallic and transmission (the atlas's surface map).
     pub surface: [f32; 4],
-    /// A slot's row: the first view row, the views a side (0: none), the mapping (1: sphere, 0: upper
-    /// hemisphere), 0. A view row: zero.
+    /// A slot's row: the first view row, the views a side (0: none), then in the low half the mapping (1:
+    /// sphere, 0: upper hemisphere) and in the high half the atlas's radius (what the thumbs' depth is in), and
+    /// half the width and height of a view's frame (the width low), mesh units, half floats. Zero in a view row.
     pub views: [u32; 4],
 }
 
@@ -32,7 +37,34 @@ const _: () = assert!(std::mem::size_of::<ImpostorMeanRow>() as u64 == IMPOSTOR_
 pub const IMPOSTOR_MEAN: helio_core::BufferContract<ImpostorMeanRow> =
     helio_core::BufferContract::new("impostor_mean");
 
-/// `ImpostorMean` (`//!use mesh_impostor_mean`): the row, the blend of three views and the per-tree tint.
+/// Texels a side of a view's thumb: 16 hold a tree up to about 16 pixels wide (a far point at the side of a wide
+/// view), at 288 KB an atlas of 12 x 12 views; 8 turn to blocks there.
+pub const IMPOSTOR_THUMB_TEXELS: u32 = 16;
+
+/// A texel of a view's thumb (8 bytes): the frame's texels under it, averaged by their coverage.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct ImpostorThumbTexel {
+    /// Square root of the linear albedo, and the share of the texel that is foliage.
+    pub look: [u8; 4],
+    /// The normal on the sphere's octahedron (as the atlas's normal map), the baked occlusion, and the depth
+    /// toward the viewer (-1 to 1 atlas radii, as the atlas's depth map).
+    pub shape: [u8; 4],
+}
+
+/// Bytes of an [`ImpostorThumbTexel`].
+pub const IMPOSTOR_THUMB_TEXEL_BYTES: u64 = 8;
+
+const _: () = assert!(std::mem::size_of::<ImpostorThumbTexel>() as u64 == IMPOSTOR_THUMB_TEXEL_BYTES);
+
+/// The thumbs: one a view row of [`IMPOSTOR_MEAN`], in the same order (view row `r` has thumb
+/// `r - IMPOSTOR_MAX_SLOTS`), `IMPOSTOR_THUMB_TEXELS` squared texels each, rows going up the frame, published
+/// with the means.
+pub const IMPOSTOR_THUMBS: helio_core::BufferContract<ImpostorThumbTexel> =
+    helio_core::BufferContract::new("impostor_thumbs");
+
+/// `ImpostorMean` and `ImpostorThumbTexel` (`//!use mesh_impostor_mean`): the rows, a thumb's texel at a place of
+/// the frame, and the per-tree tint.
 pub const IMPOSTOR_MEAN_SNIPPET: helio_core::shader::ShaderSnippet =
     helio_core::wgsl_snippet!("//!use mesh_impostor_mean", "shaders/impostor_mean.wgsl");
 

@@ -103,3 +103,73 @@ fn vg_vis_tri(id: u32) -> u32 { return id & VG_VIS_TRI_MASK; }
 fn vg_raster_key(depth: f32, id: u32) -> vec2<u32> { return vec2<u32>(id, bitcast<u32>(depth)); }
 fn vg_raster_key_depth(key: vec2<u32>) -> f32 { return bitcast<f32>(key.y); }
 fn vg_raster_key_id(key: vec2<u32>) -> u32 { return key.x; }
+
+// `run::INSTANCE_COUNT_WORD`: the word of a run's instance count buffer
+// (`VgRun::instance_count`) holding the instance rows its producer wrote this
+// frame. A reader clamps it to the instance buffer's length.
+const VG_INSTANCE_COUNT_WORD: u32 = 0u;
+
+// `GpuVgInstanceContext` (80 bytes): what every job and stage below an instance
+// needs of it, resolved once (the run's cull writes one row an instance it
+// walks, under `VgRun::instance_context`, indexed like the instances), so no
+// later stage reads the instance's object row again. Read it through the
+// accessor of `helio_vg_format::instance_context_wgsl`, which builds the same
+// row from the object row while no cull has written one.
+struct VgInstanceContext {
+    // Rows of the instance's 3x4 affine model matrix (`vg_context_matrix`).
+    model: array<vec4<f32>, 3>,
+    // The largest scale of the model's axes.
+    scale: f32,
+    // The instance's `lod_error_scale`, floored above zero.
+    err_scale: f32,
+    // The pixel error the instance's cut is taken under, as its cull resolved
+    // it; 0 in a row no cull wrote (only the cull reads it).
+    tau: f32,
+    // The instance's `VG_INST_*` flags as its cull resolved them, always with
+    // `VG_INST_ENABLED` in a written row (`vg_context_written`).
+    flags: u32,
+    asset_slot: u32,
+    // The instance's first object row (`VgInstance::object_row`).
+    object_row: u32,
+    // A composed instance's first part row and thinning rank offset (the two
+    // words of its object row, `VgComposedRef(parts_base, rank_base)`); 0 for
+    // any other.
+    parts_base: u32,
+    rank_base: u32,
+}
+
+// Whether a cull wrote the row this frame's instance reads (a stand-in row and
+// a row never written are all zero).
+fn vg_context_written(c: VgInstanceContext) -> bool { return (c.flags & VG_INST_ENABLED) != 0u; }
+
+// The context's model matrix (columns).
+fn vg_context_matrix(c: VgInstanceContext) -> mat4x4<f32> {
+    let r = c.model;
+    return mat4x4<f32>(
+        vec4<f32>(r[0].x, r[1].x, r[2].x, 0.0),
+        vec4<f32>(r[0].y, r[1].y, r[2].y, 0.0),
+        vec4<f32>(r[0].z, r[1].z, r[2].z, 0.0),
+        vec4<f32>(r[0].w, r[1].w, r[2].w, 1.0),
+    );
+}
+
+// The context of `inst` placed by the affine `m`, with its composed words (0, 0
+// for an instance that is not composed): what a cull writes before it sets
+// `tau` and resolves the flags, and what a reader builds while none is written.
+fn vg_context_of(inst: VgInstance, m: mat4x4<f32>, parts_base: u32, rank_base: u32) -> VgInstanceContext {
+    var c: VgInstanceContext;
+    c.model = array<vec4<f32>, 3>(
+        vec4<f32>(m[0].x, m[1].x, m[2].x, m[3].x),
+        vec4<f32>(m[0].y, m[1].y, m[2].y, m[3].y),
+        vec4<f32>(m[0].z, m[1].z, m[2].z, m[3].z),
+    );
+    c.scale = max(length(m[0].xyz), max(length(m[1].xyz), length(m[2].xyz)));
+    c.err_scale = max(inst.lod_error_scale, 1.0e-4);
+    c.tau = 0.0;
+    c.flags = inst.flags;
+    c.asset_slot = inst.asset_slot;
+    c.object_row = inst.object_row;
+    c.parts_base = select(0u, parts_base, vg_inst_composed(inst));
+    c.rank_base = select(0u, rank_base, vg_inst_composed(inst));
+    return c;
+}

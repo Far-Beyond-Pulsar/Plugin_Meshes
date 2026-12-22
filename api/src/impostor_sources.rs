@@ -101,10 +101,12 @@ impl std::ops::Deref for ImpostorLateSources {
     }
 }
 
-/// The order, in the G-buffer phase, of the drawer of [`ImpostorSources`].
-pub const IMPOSTOR_DRAWER_ORDER: i32 = 25;
+/// The order, in the G-buffer phase, of the drawer of [`ImpostorSources`]: after every drawer of real
+/// geometry (its shading writes depth), so an impostor behind a near plant or the ground is rejected
+/// before it is marched, and before the portals' mask.
+pub const IMPOSTOR_DRAWER_ORDER: i32 = 50;
 /// The order of the drawer of [`ImpostorLateSources`].
-pub const IMPOSTOR_LATE_DRAWER_ORDER: i32 = 29;
+pub const IMPOSTOR_LATE_DRAWER_ORDER: i32 = 54;
 
 impl ImpostorSources {
     /// Offers `source` under `name`, replacing the offer of that name (a

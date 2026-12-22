@@ -1,15 +1,16 @@
-//! What the editor's Cook panel shows about a plant's cook (`.agents/CLADE_EDITOR_PLAN.md`, D15): one plain
+//! Where a plant's cook stands, for the Clade editor's toolbar (`.agents/CLADE_EDITOR_PLAN.md`): one plain
 //! snapshot of the preparation task `clade_prepare` runs, read from the task queue without blocking it.
 //!
 //! The data comes from two places. The queue's own task snapshot gives the state, the phase, the progress,
 //! the times, the error and the order of the work waiting (the preparation thread is one FIFO shared with the
 //! impostor bakes, so "ahead" names those too). The job adds what only it knows through
 //! `TaskContext::set_details` ([`Details`]): the cook's key, its outputs, whether the report sidecar was
-//! written, the layer it applied and the edits that found no placement. Nothing here is a static: the queue
+//! written, the layer it applied, the edits that found no placement, and whether the hierarchy above the
+//! pieces passed its gate (each failure by its title; the Problems panel has them as findings). Nothing here is a static: the queue
 //! is the one source, so there is no second copy to disagree with it (`.agents/BUILD_LESSONS.md`, per-image
 //! statics).
 //!
-//! The panel calls [`snapshot`] from an editor task on its own tick; it takes the queue's lock for the time
+//! The editor calls [`snapshot`] off the UI thread on its own tick; it takes the queue's lock for the time
 //! of one copy.
 
 use std::time::{Duration, SystemTime};
@@ -60,6 +61,11 @@ pub struct Details {
     pub orphans: Vec<String>,
     /// Material overrides that name no material.
     pub unknown_materials: Vec<u32>,
+    /// Whether the hierarchy above the pieces passed its gate (`helio_clade_build::report::HierarchyReport`;
+    /// `None`: not yet decided).
+    pub gate: Option<bool>,
+    /// Each way it fell short, one line each (the failure's title), never dropped.
+    pub gate_failures: Vec<String>,
 }
 
 impl Details {
@@ -82,6 +88,12 @@ impl Details {
         }
         if !self.unknown_materials.is_empty() {
             v.push(("unknown_materials".into(), self.unknown_materials.iter().map(u32::to_string).collect::<Vec<_>>().join(",")));
+        }
+        if let Some(passed) = self.gate {
+            v.push(("gate".into(), if passed { "passed" } else { "failed" }.into()));
+        }
+        for (i, failure) in self.gate_failures.iter().enumerate() {
+            v.push((format!("gate_failure.{i}"), failure.clone()));
         }
         v
     }
@@ -108,6 +120,10 @@ impl Details {
                 d.orphans.push(value.clone());
             } else if name == "unknown_materials" {
                 d.unknown_materials = value.split(',').filter_map(|s| s.parse().ok()).collect();
+            } else if name == "gate" {
+                d.gate = Some(value == "passed");
+            } else if name.starts_with("gate_failure.") {
+                d.gate_failures.push(value.clone());
             }
         }
         d
@@ -236,6 +252,8 @@ mod tests {
             layer: Some((3, 1)),
             orphans: vec!["move 00ab".into(), "delete 0001".into()],
             unknown_materials: vec![7, 9],
+            gate: Some(false),
+            gate_failures: vec!["Prototype 3 ends in 138 root clusters (at most 8)".into(), "The plant has no proxy".into()],
         };
         assert_eq!(Details::from_pairs(&d.to_pairs()), d);
         assert_eq!(Details::from_pairs(&[]), Details::default());

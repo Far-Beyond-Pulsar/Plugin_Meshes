@@ -1,21 +1,16 @@
-//! Virtual geometry project settings, the meshes' (plan:
-//! `.agents/plans/virtual-geometry.md` sections 3 item 5 and 7), registered
-//! with the project's settings through
-//! `pulsar_settings::project::ProjectSettingsRegistration`.
+//! The project's `virtual_geometry` settings group: static meshes drawn as clusters of triangles
+//! streamed at the detail each one's size on screen needs (plan:
+//! `.agents/plans/virtual-geometry.md` sections 3 item 5 and 7).
 //!
-//! [`register`] adds the `project.virtual_geometry` namespace. It is purely
-//! additive: a settings file written before it existed has no such keys, and
-//! every key reads as its schema default. [`VirtualGeometrySettings`] is the
-//! typed view of the namespace that the renderer's integration reads and
-//! pushes to the virtual-geometry passes; the renderer maps
-//! [`VirtualGeometryMode`] onto `helio_vg_format::VgMode`.
+//! [`VirtualGeometrySettings`] is the typed view the renderer's integration reads every frame and
+//! pushes to the passes; the renderer maps [`VirtualGeometryMode`] onto `helio_vg_format::VgMode`.
+//! The allowed error is in display pixels; each graph converts it (`helio_vg_stream::VgSettings`).
 
-use pulsar_config::{
-    ConfigManager, ConfigValue, DropdownOption, FieldType, NamespaceSchema, SchemaEntry, Validator,
+use helio_settings::{
+    advanced, after_restart, choice, display_pixels, integer, live, number, only_when, pick, replaces, toggle, Group,
+    Resolved, WasUnit,
 };
-
-pub const NS: &str = "project";
-pub const OWNER: &str = "virtual_geometry";
+use pulsar_config::ConfigManager;
 
 /// Largest visible-cluster ceiling the visibility id layout can address
 /// (`helio_vg_format::MAX_VISIBLE_CLUSTERS`, 25 bits).
@@ -65,11 +60,114 @@ impl VirtualGeometryMode {
     }
 }
 
-/// Typed view of the `project.virtual_geometry` namespace.
+const PAGE: &str = "Detail";
+const LIMITS: &str = "Limits";
+
+/// A host lists this with its other settings groups.
+pub static VIRTUAL_GEOMETRY: Group = Group {
+    key: "virtual_geometry",
+    title: "Virtual Geometry",
+    description: "Very detailed static meshes drawn at the detail their size on screen needs, for meshes with Virtual Geometry on",
+    settings: &[
+        advanced(live(pick(
+            "mode",
+            "Mode",
+            PAGE,
+            &[
+                choice("auto", "On"),
+                choice("force_non_rt_fallback", "On, Without Ray Tracing"),
+                choice("force_hw_raster", "On, Plain Drawing (for comparing)"),
+                choice("off", "Off"),
+            ],
+            "auto",
+            "Off draws every mesh in full, whatever its own Virtual Geometry switch says. Near trees of foliage layers are not affected: Clade is their switch. The other two choices are for finding a fault",
+        ))),
+        advanced(display_pixels(replaces("tau_pixels", WasUnit::RenderPixels, live(number(
+            "shape_error",
+            "Shape Error",
+            PAGE,
+            (0.1, 16.0, 0.01),
+            1.33,
+            "How far a simplified mesh may be from its real shape on the display. Higher draws fewer triangles and looks coarser; half the value draws up to four times as many",
+        ))))),
+        advanced(live(number(
+            "prefetch_factor",
+            "Load Ahead",
+            PAGE,
+            (1.0, 8.0, 0.25),
+            2.0,
+            "How early finer detail is loaded before it is needed. Higher shows fewer moments of coarse shapes as you approach and keeps more in video memory. 1: only when needed",
+        ))),
+        advanced(live(number(
+            "fallback_relative_error",
+            "Simple Copy Error",
+            PAGE,
+            (0.0001, 0.25, 0.001),
+            0.01,
+            "How far, as a share of the mesh's radius, its simple copy may be from the real shape. The copy is what shadows and rays see, and what shows until the detail has loaded. Lower is closer and takes more video memory. A mesh can set its own in the mesh viewer",
+        ))),
+        advanced(live(toggle(
+            "two_phase_occlusion",
+            "Two-Step Hidden Check",
+            PAGE,
+            true,
+            "Check what is hidden against the last frame and again against this one, so nothing appears a frame late. Off: slightly less work, and things can flash in as the camera moves",
+        ))),
+        advanced(live(number(
+            "tile_density_limit",
+            "Crowded Spot Limit",
+            LIMITS,
+            (0.0, 256.0, 1.0),
+            helio_vg_format::DEFAULT_TILE_DENSITY_LIMIT as f64,
+            "The most triangles per pixel in one spot of the screen before the meshes there get coarser. It only acts where very many overlap and keeps such spots from stalling the frame. 0: no limit",
+        ))),
+        advanced(after_restart(integer(
+            "page_budget_mb",
+            "Detail Memory (MiB)",
+            LIMITS,
+            (64, 65_536),
+            512,
+            "Video memory for loaded detail. Too little and meshes stay coarse or keep reloading",
+        ))),
+        advanced(live(integer(
+            "swap_budget_ms",
+            "Loading Budget (ms a frame)",
+            LIMITS,
+            (0, 1000),
+            4,
+            "The most time a frame spends switching meshes over to their loaded detail. Lower avoids hitches while a level loads, higher finishes sooner. 0: all at once",
+        ))),
+        advanced(live(integer(
+            "max_visible_clusters",
+            "Most Clusters Drawn",
+            LIMITS,
+            (MIN_VISIBLE_CLUSTERS as i64, MAX_VISIBLE_CLUSTERS_LIMIT as i64),
+            4_194_304,
+            "The most pieces of 128 triangles one frame may draw. Memory grows only as a scene needs it; too low and pieces of meshes are missing",
+        ))),
+        advanced(live(toggle(
+            "tier3",
+            "Rays for Crowded Spots (experimental)",
+            LIMITS,
+            false,
+            "Draw the spots where very many meshes overlap with rays. No gain was measured where it was tested",
+        ))),
+        advanced(only_when("tier3", "true", live(number(
+            "dense_sensitivity",
+            "Crowded Spot Sensitivity",
+            LIMITS,
+            (0.125, 8.0, 0.125),
+            1.0,
+            "How easily a spot counts as crowded for Rays for Crowded Spots. Higher is sooner",
+        )))),
+    ],
+};
+
+/// Typed view of [`VIRTUAL_GEOMETRY`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VirtualGeometrySettings {
     pub mode: VirtualGeometryMode,
-    /// Screen-space error threshold in pixels.
+    /// Error threshold on screen, in display pixels.
     pub tau_pixels: f32,
     /// Prefetch band: child pages are requested while the projected error exceeds
     /// `tau_pixels / prefetch_factor`, so fine pages are resident before the cut
@@ -108,125 +206,58 @@ pub struct VirtualGeometrySettings {
 
 impl Default for VirtualGeometrySettings {
     fn default() -> Self {
-        Self {
-            mode: VirtualGeometryMode::Auto,
-            tau_pixels: 1.0,
-            prefetch_factor: 2.0,
-            tile_density_limit: helio_vg_format::DEFAULT_TILE_DENSITY_LIMIT,
-            dense_sensitivity: 1.0,
-            page_budget_mb: 512,
-            max_visible_clusters: 4_194_304,
-            two_phase_occlusion: true,
-            tier3: false,
-            fallback_relative_error: helio_vg_stream::ProxyOptions::DEFAULT_RELATIVE_ERROR,
-            swap_budget_ms: 4,
-        }
+        Self::from_settings(&VIRTUAL_GEOMETRY.defaults())
     }
 }
 
 impl VirtualGeometrySettings {
-    pub const TAU_RANGE: (f32, f32) = (0.1, 16.0);
     /// A fallback's error bound, as a fraction of its mesh's bounding radius:
     /// from 0.01 % (close to the source) to 25 % (a rough silhouette).
     pub const FALLBACK_RELATIVE_ERROR_RANGE: (f32, f32) = (0.0001, 0.25);
-    pub const PREFETCH_FACTOR_RANGE: (f32, f32) = (1.0, 8.0);
-    pub const TILE_DENSITY_LIMIT_RANGE: (f32, f32) = (0.0, 256.0);
-    pub const DENSE_SENSITIVITY_RANGE: (f32, f32) = (0.125, 8.0);
-    pub const PAGE_BUDGET_RANGE_MB: (u32, u32) = (64, 65_536);
-    /// Largest swap budget, in milliseconds a frame.
-    pub const SWAP_BUDGET_MAX_MS: u32 = 1000;
 
-    /// Read the namespace from `cfg`. Any key that is missing, of the wrong
-    /// type or out of range reads as its default (settings files written by
-    /// older builds, hand edits).
-    pub fn from_config(cfg: &ConfigManager) -> Self {
-        let get = |key: &str| cfg.get(NS, OWNER, key).ok();
-        Self::from_lookup(&get)
-    }
-
-    /// As [`Self::from_config`], over any key lookup.
-    pub fn from_lookup(get: &dyn Fn(&str) -> Option<ConfigValue>) -> Self {
-        let defaults = Self::default();
-        let text = |key: &str| get(key).and_then(|value| value.as_str().ok().map(str::to_owned));
-        let int = |key: &str| get(key).and_then(|value| value.as_int().ok());
+    /// The values `settings` (of [`VIRTUAL_GEOMETRY`]) hold.
+    pub fn from_settings(settings: &Resolved) -> Self {
+        debug_assert!(std::ptr::eq(settings.group(), &VIRTUAL_GEOMETRY));
+        let f = |key: &str| settings.number(key) as f32;
+        let n = |key: &str| settings.number(key).max(0.0) as u32;
         Self {
-            mode: text("mode")
-                .and_then(|value| VirtualGeometryMode::parse(&value))
-                .unwrap_or(defaults.mode),
-            tau_pixels: get("tau_pixels")
-                .and_then(|value| value.as_float().ok())
-                .map_or(defaults.tau_pixels, |value| value as f32),
-            prefetch_factor: get("prefetch_factor")
-                .and_then(|value| value.as_float().ok())
-                .map_or(defaults.prefetch_factor, |value| value as f32),
-            tile_density_limit: get("tile_density_limit")
-                .and_then(|value| value.as_float().ok())
-                .map_or(defaults.tile_density_limit, |value| value as f32),
-            dense_sensitivity: get("dense_sensitivity")
-                .and_then(|value| value.as_float().ok())
-                .map_or(defaults.dense_sensitivity, |value| value as f32),
-            page_budget_mb: int("page_budget_mb")
-                .and_then(|value| u32::try_from(value).ok())
-                .unwrap_or(defaults.page_budget_mb),
-            max_visible_clusters: int("max_visible_clusters")
-                .and_then(|value| u32::try_from(value).ok())
-                .unwrap_or(defaults.max_visible_clusters),
-            two_phase_occlusion: get("two_phase_occlusion")
-                .and_then(|value| value.as_bool().ok())
-                .unwrap_or(defaults.two_phase_occlusion),
-            tier3: get("tier3")
-                .and_then(|value| value.as_bool().ok())
-                .unwrap_or(defaults.tier3),
-            fallback_relative_error: get("fallback_relative_error")
-                .and_then(|value| value.as_float().ok())
-                .map_or(defaults.fallback_relative_error, |value| value as f32),
-            swap_budget_ms: int("swap_budget_ms")
-                .and_then(|value| u32::try_from(value).ok())
-                .unwrap_or(defaults.swap_budget_ms),
+            mode: VirtualGeometryMode::parse(settings.text("mode")).unwrap_or_default(),
+            tau_pixels: f("shape_error"),
+            prefetch_factor: f("prefetch_factor"),
+            tile_density_limit: f("tile_density_limit"),
+            dense_sensitivity: f("dense_sensitivity"),
+            page_budget_mb: n("page_budget_mb"),
+            max_visible_clusters: n("max_visible_clusters"),
+            two_phase_occlusion: settings.bool("two_phase_occlusion"),
+            tier3: settings.bool("tier3"),
+            fallback_relative_error: f("fallback_relative_error"),
+            swap_budget_ms: n("swap_budget_ms"),
         }
-        .sanitized()
     }
 
-    /// Clamp every number into the range the passes support; a non-finite
-    /// threshold becomes the default.
+    /// The values in effect in `cfg`.
+    pub fn from_config(cfg: &ConfigManager) -> Self {
+        Self::from_settings(&pulsar_settings::project::rendering::resolve(cfg, &VIRTUAL_GEOMETRY))
+    }
+
+    /// Every number in the range its setting has (values a tool or a test made
+    /// by hand); one that is not finite becomes the default.
     pub fn sanitized(mut self) -> Self {
-        let (tau_min, tau_max) = Self::TAU_RANGE;
-        self.tau_pixels = if self.tau_pixels.is_finite() {
-            self.tau_pixels.clamp(tau_min, tau_max)
-        } else {
-            Self::default().tau_pixels
+        let held = |key: &str, value: f32| {
+            let setting = VIRTUAL_GEOMETRY.setting(key).expect("a setting of the group");
+            setting
+                .accept(helio_settings::Value::Number(f64::from(value)))
+                .or_else(|| Some(setting.default.clone()))
+                .and_then(|v| v.number())
+                .expect("a number") as f32
         };
-        let finite_in = |value: f32, (lo, hi): (f32, f32), default: f32| {
-            if value.is_finite() {
-                value.clamp(lo, hi)
-            } else {
-                default
-            }
-        };
-        let defaults = Self::default();
-        self.prefetch_factor = finite_in(
-            self.prefetch_factor,
-            Self::PREFETCH_FACTOR_RANGE,
-            defaults.prefetch_factor,
-        );
-        self.tile_density_limit = finite_in(
-            self.tile_density_limit,
-            Self::TILE_DENSITY_LIMIT_RANGE,
-            defaults.tile_density_limit,
-        );
-        self.dense_sensitivity = finite_in(
-            self.dense_sensitivity,
-            Self::DENSE_SENSITIVITY_RANGE,
-            defaults.dense_sensitivity,
-        );
-        self.fallback_relative_error = finite_in(
-            self.fallback_relative_error,
-            Self::FALLBACK_RELATIVE_ERROR_RANGE,
-            defaults.fallback_relative_error,
-        );
-        let (budget_min, budget_max) = Self::PAGE_BUDGET_RANGE_MB;
-        self.page_budget_mb = self.page_budget_mb.clamp(budget_min, budget_max);
-        self.swap_budget_ms = self.swap_budget_ms.min(Self::SWAP_BUDGET_MAX_MS);
+        self.tau_pixels = held("shape_error", self.tau_pixels);
+        self.prefetch_factor = held("prefetch_factor", self.prefetch_factor);
+        self.tile_density_limit = held("tile_density_limit", self.tile_density_limit);
+        self.dense_sensitivity = held("dense_sensitivity", self.dense_sensitivity);
+        self.fallback_relative_error = held("fallback_relative_error", self.fallback_relative_error);
+        self.page_budget_mb = held("page_budget_mb", self.page_budget_mb as f32) as u32;
+        self.swap_budget_ms = held("swap_budget_ms", self.swap_budget_ms as f32) as u32;
         self.max_visible_clusters = self
             .max_visible_clusters
             .clamp(MIN_VISIBLE_CLUSTERS, MAX_VISIBLE_CLUSTERS_LIMIT);
@@ -234,456 +265,73 @@ impl VirtualGeometrySettings {
     }
 }
 
-fn choices(values: impl IntoIterator<Item = (&'static str, &'static str)>) -> Vec<DropdownOption> {
-    values
-        .into_iter()
-        .map(|(label, value)| DropdownOption::new(label, value))
-        .collect()
-}
-
-/// The `project.virtual_geometry` schema.
-pub fn schema() -> NamespaceSchema {
-    let defaults = VirtualGeometrySettings::default();
-    let (tau_min, tau_max) = VirtualGeometrySettings::TAU_RANGE;
-    let (prefetch_min, prefetch_max) = VirtualGeometrySettings::PREFETCH_FACTOR_RANGE;
-    let (density_min, density_max) = VirtualGeometrySettings::TILE_DENSITY_LIMIT_RANGE;
-    let (sens_min, sens_max) = VirtualGeometrySettings::DENSE_SENSITIVITY_RANGE;
-    let (budget_min, budget_max) = VirtualGeometrySettings::PAGE_BUDGET_RANGE_MB;
-    let (fallback_min, fallback_max) = VirtualGeometrySettings::FALLBACK_RELATIVE_ERROR_RANGE;
-    NamespaceSchema::new(
-        "Virtual Geometry",
-        "Cluster-based mesh rendering for static meshes",
-    )
-    .setting(
-        "mode",
-        SchemaEntry::new(
-            "Which virtual geometry pipeline runs; Off draws every mesh classically",
-            defaults.mode.as_str(),
-        )
-        .label("Mode")
-        .page("Rendering / Virtual Geometry")
-        .field_type(FieldType::Dropdown {
-            options: choices([
-                ("Auto", "auto"),
-                ("Force non-ray-traced fallback", "force_non_rt_fallback"),
-                ("Force hardware raster", "force_hw_raster"),
-                ("Off", "off"),
-            ]),
-        }),
-    )
-    .setting(
-        "tau_pixels",
-        SchemaEntry::new(
-            "Largest screen-space geometric error, in pixels, a cluster may have before it is refined",
-            f64::from(defaults.tau_pixels),
-        )
-        .label("Pixel Error")
-        .page("Rendering / Virtual Geometry")
-        .field_type(FieldType::Slider {
-            min: f64::from(tau_min),
-            max: f64::from(tau_max),
-            step: 0.1,
-        })
-        .validator(Validator::float_range(f64::from(tau_min), f64::from(tau_max))),
-    )
-    .setting(
-        "prefetch_factor",
-        SchemaEntry::new(
-            "Child pages are requested while a cluster's error is above the pixel error divided by this, so fine pages arrive before they are needed (1 = only when needed)",
-            f64::from(defaults.prefetch_factor),
-        )
-        .label("Prefetch Factor")
-        .page("Rendering / Virtual Geometry")
-        .field_type(FieldType::Slider {
-            min: f64::from(prefetch_min),
-            max: f64::from(prefetch_max),
-            step: 0.25,
-        })
-        .validator(Validator::float_range(
-            f64::from(prefetch_min),
-            f64::from(prefetch_max),
-        )),
-    )
-    .setting(
-        "tile_density_limit",
-        SchemaEntry::new(
-            "Triangles per covered pixel one 16x16 screen tile may hold before the clusters over it are coarsened; a safety valve against pathological overdraw (0 = off)",
-            f64::from(defaults.tile_density_limit),
-        )
-        .label("Tile Density Limit")
-        .page("Rendering / Virtual Geometry")
-        .field_type(FieldType::NumberInput {
-            min: Some(f64::from(density_min)),
-            max: Some(f64::from(density_max)),
-            step: Some(1.0),
-        })
-        .validator(Validator::float_range(
-            f64::from(density_min),
-            f64::from(density_max),
-        )),
-    )
-    .setting(
-        "dense_sensitivity",
-        SchemaEntry::new(
-            "How little overlap makes a tile dense for Tier 3 (higher is sooner); only matters with Tier 3 on",
-            f64::from(defaults.dense_sensitivity),
-        )
-        .label("Dense-Tile Sensitivity")
-        .page("Rendering / Virtual Geometry")
-        .field_type(FieldType::Slider {
-            min: f64::from(sens_min),
-            max: f64::from(sens_max),
-            step: 0.125,
-        })
-        .validator(Validator::float_range(
-            f64::from(sens_min),
-            f64::from(sens_max),
-        )),
-    )
-    .setting(
-        "page_budget_mb",
-        SchemaEntry::new(
-            "Video memory for resident cluster pages, in MB",
-            i64::from(defaults.page_budget_mb),
-        )
-        .label("Page Budget (MB)")
-        // Read when the page store is made.
-        .requires_restart()
-        .page("Rendering / Virtual Geometry")
-        .field_type(FieldType::NumberInput {
-            min: Some(f64::from(budget_min)),
-            max: Some(f64::from(budget_max)),
-            step: Some(64.0),
-        })
-        .validator(Validator::int_range(
-            i64::from(budget_min),
-            i64::from(budget_max),
-        )),
-    )
-    .setting(
-        "swap_budget_ms",
-        SchemaEntry::new(
-            "Most milliseconds of a frame spent swapping instances between their full geometry and their fallback; the rest wait for the next frame, so a level with tens of thousands of instances does not stop on one frame. 0 swaps them all in one frame",
-            i64::from(defaults.swap_budget_ms),
-        )
-        .label("Fallback Swap Budget (ms per frame)")
-        .page("Rendering / Virtual Geometry")
-        .field_type(FieldType::NumberInput {
-            min: Some(0.0),
-            max: Some(f64::from(VirtualGeometrySettings::SWAP_BUDGET_MAX_MS)),
-            step: Some(1.0),
-        })
-        .validator(Validator::int_range(
-            0,
-            i64::from(VirtualGeometrySettings::SWAP_BUDGET_MAX_MS),
-        )),
-    )
-    .setting(
-        "max_visible_clusters",
-        SchemaEntry::new(
-            "Most clusters drawn in one frame; a ceiling, memory grows only as the scene needs",
-            i64::from(defaults.max_visible_clusters),
-        )
-        .label("Max Visible Clusters")
-        .page("Rendering / Virtual Geometry")
-        .field_type(FieldType::NumberInput {
-            min: Some(f64::from(MIN_VISIBLE_CLUSTERS)),
-            max: Some(f64::from(MAX_VISIBLE_CLUSTERS_LIMIT)),
-            step: Some(65_536.0),
-        })
-        .validator(Validator::int_range(
-            i64::from(MIN_VISIBLE_CLUSTERS),
-            i64::from(MAX_VISIBLE_CLUSTERS_LIMIT),
-        )),
-    )
-    .setting(
-        "two_phase_occlusion",
-        SchemaEntry::new(
-            "Occlusion cull in two phases, against the previous frame then the current one",
-            defaults.two_phase_occlusion,
-        )
-        .label("Two-Phase Occlusion")
-        .page("Rendering / Virtual Geometry")
-        .field_type(FieldType::Checkbox),
-    )
-    .setting(
-        "tier3",
-        SchemaEntry::new(
-            "Resolve dense overlapping tiles with the ray-traced / depth-peel Tier 3 (experimental; no measured gain on int64-atomic GPUs)",
-            defaults.tier3,
-        )
-        .label("Dense-Tile Tier 3 (experimental)")
-        .page("Rendering / Virtual Geometry")
-        .field_type(FieldType::Checkbox),
-    )
-    .setting(
-        "fallback_relative_error",
-        SchemaEntry::new(
-            "How far, as a fraction of a mesh's bounding radius, the classic stand-in of a virtual-geometry mesh may be from its surface. Only the stand-in stays in video memory beside the cluster pages; it is drawn until the clusters are ready, and by shadows and rays. A mesh asset can set its own in the mesh viewer",
-            f64::from(defaults.fallback_relative_error),
-        )
-        .label("Fallback Error (fraction of radius)")
-        .page("Rendering / Virtual Geometry")
-        .field_type(FieldType::NumberInput {
-            min: Some(f64::from(fallback_min)),
-            max: Some(f64::from(fallback_max)),
-            step: Some(0.001),
-        })
-        .validator(Validator::float_range(
-            f64::from(fallback_min),
-            f64::from(fallback_max),
-        )),
-    )
-}
-
-pub fn register(cfg: &'static ConfigManager) {
-    let _ = cfg.register(NS, OWNER, schema());
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
+    use helio_settings::{Applies, Kind, Value};
 
-    fn lookup(values: HashMap<&'static str, ConfigValue>) -> VirtualGeometrySettings {
-        VirtualGeometrySettings::from_lookup(&|key| values.get(key).cloned())
+    fn with(key: &str, value: Value) -> VirtualGeometrySettings {
+        VirtualGeometrySettings::from_settings(&VIRTUAL_GEOMETRY.resolve(|k| (k == key).then(|| value.clone())))
     }
 
     #[test]
-    fn an_empty_namespace_reads_as_the_defaults() {
-        // A settings file from before this namespace existed.
-        let settings = lookup(HashMap::new());
-        assert_eq!(settings, VirtualGeometrySettings::default());
-        assert_eq!(settings.mode, VirtualGeometryMode::Auto);
-        assert_eq!(settings.tau_pixels, 1.0);
-        assert_eq!(settings.max_visible_clusters, 4_194_304);
-        assert!(settings.two_phase_occlusion);
+    fn a_project_without_keys_reads_the_documented_defaults() {
+        let s = VirtualGeometrySettings::default();
+        assert_eq!(s.mode, VirtualGeometryMode::Auto);
+        // One render pixel at the default render scale of 0.75, as before sizes were in display pixels.
+        assert_eq!(s.tau_pixels, 1.33);
+        assert_eq!(s.prefetch_factor, 2.0);
+        assert_eq!(s.tile_density_limit, helio_vg_format::DEFAULT_TILE_DENSITY_LIMIT);
+        assert_eq!(s.dense_sensitivity, 1.0);
+        assert_eq!(s.page_budget_mb, 512);
+        assert_eq!(s.max_visible_clusters, 4_194_304);
+        assert!(s.two_phase_occlusion && !s.tier3);
+        assert_eq!(s.fallback_relative_error, helio_vg_stream::ProxyOptions::DEFAULT_RELATIVE_ERROR);
+        assert_eq!(s.swap_budget_ms, 4);
+        assert_eq!(s.sanitized(), s, "the defaults are inside their own ranges");
+        assert_eq!(VirtualGeometrySettings::from_config(&ConfigManager::new()), s, "an empty database");
+    }
+
+    /// Each setting reaches the values, and none rebuilds the renderer (the host reads them every frame).
+    #[test]
+    fn every_setting_reaches_the_values_without_a_rebuild() {
+        for s in VIRTUAL_GEOMETRY.settings {
+            assert_eq!(s.accept(s.default.clone()).as_ref(), Some(&s.default), "{}", s.key);
+            assert_ne!(s.applies, Applies::Rebuild, "{}", s.key);
+            let other = match (s.kind, &s.default) {
+                (_, Value::Bool(on)) => Value::Bool(!on),
+                (Kind::Number { max, .. }, _) => Value::Number(max),
+                (Kind::Integer { max, .. }, _) => Value::Number(max as f64),
+                _ => Value::Text("off".into()),
+            };
+            assert_ne!(with(s.key, other), VirtualGeometrySettings::default(), "{}", s.key);
+        }
     }
 
     #[test]
-    fn values_parse_and_wrong_types_fall_back() {
-        let settings = lookup(HashMap::from([
-            ("mode", ConfigValue::from("force_hw_raster")),
-            ("tau_pixels", ConfigValue::from(2.5_f64)),
-            ("page_budget_mb", ConfigValue::from(1024_i64)),
-            ("two_phase_occlusion", ConfigValue::from(false)),
-            ("max_visible_clusters", ConfigValue::from("many")),
-        ]));
-        assert_eq!(settings.mode, VirtualGeometryMode::ForceHwRaster);
-        assert_eq!(settings.tau_pixels, 2.5);
-        assert_eq!(settings.page_budget_mb, 1024);
-        assert!(!settings.two_phase_occlusion);
-        assert_eq!(settings.max_visible_clusters, 4_194_304);
-
-        let unknown = lookup(HashMap::from([("mode", ConfigValue::from("turbo"))]));
-        assert_eq!(unknown.mode, VirtualGeometryMode::Auto);
-    }
-
-    #[test]
-    fn out_of_range_numbers_are_clamped() {
-        let settings = lookup(HashMap::from([
-            ("tau_pixels", ConfigValue::from(0.0_f64)),
-            ("page_budget_mb", ConfigValue::from(1_i64)),
-            ("max_visible_clusters", ConfigValue::from(i64::MAX)),
-        ]));
-        assert_eq!(settings.tau_pixels, VirtualGeometrySettings::TAU_RANGE.0);
-        assert_eq!(
-            settings.page_budget_mb,
-            VirtualGeometrySettings::PAGE_BUDGET_RANGE_MB.0
-        );
-        // i64::MAX does not fit a u32, so the default applies, not a clamp.
-        assert_eq!(settings.max_visible_clusters, 4_194_304);
-        let huge = lookup(HashMap::from([(
-            "max_visible_clusters",
-            ConfigValue::from(1_i64 << 30),
-        )]));
-        assert_eq!(huge.max_visible_clusters, MAX_VISIBLE_CLUSTERS_LIMIT);
-        assert!(
-            VirtualGeometrySettings {
-                tau_pixels: f32::NAN,
-                ..Default::default()
-            }
-            .sanitized()
-            .tau_pixels
-            .is_finite()
-        );
-    }
-
-    #[test]
-    fn the_swap_budget_reads_and_clamps() {
-        assert_eq!(VirtualGeometrySettings::default().swap_budget_ms, 4);
-        let read = |value: i64| {
-            lookup(HashMap::from([("swap_budget_ms", ConfigValue::from(value))])).swap_budget_ms
-        };
-        assert_eq!(read(0), 0, "0 is unlimited and is kept");
-        assert_eq!(read(10), 10);
-        assert_eq!(read(1 << 30), VirtualGeometrySettings::SWAP_BUDGET_MAX_MS);
-        assert_eq!(read(-3), 4, "a negative value reads as the default");
-    }
-
-    #[test]
-    fn the_fallback_error_reads_saves_and_clamps() {
-        let defaults = VirtualGeometrySettings::default();
-        assert_eq!(
-            defaults.fallback_relative_error,
-            helio_vg_stream::ProxyOptions::DEFAULT_RELATIVE_ERROR
-        );
-        let read = |value: f64| {
-            lookup(HashMap::from([(
-                "fallback_relative_error",
-                ConfigValue::from(value),
-            )]))
-            .fallback_relative_error
-        };
-        assert_eq!(read(0.05), 0.05);
-        let (lo, hi) = VirtualGeometrySettings::FALLBACK_RELATIVE_ERROR_RANGE;
-        assert_eq!(read(0.0), lo);
-        assert_eq!(read(4.0), hi);
-        let cfg: &'static ConfigManager = Box::leak(Box::new(ConfigManager::new()));
-        let handle = cfg.register(NS, OWNER, schema()).expect("register");
-        handle
-            .set("fallback_relative_error", 0.02_f64)
-            .expect("fallback error");
-        assert_eq!(
-            VirtualGeometrySettings::from_config(cfg).fallback_relative_error,
-            0.02
-        );
-        assert!(handle.set("fallback_relative_error", 0.5_f64).is_err());
-    }
-
-    #[test]
-    fn names_round_trip() {
+    fn every_mode_is_a_choice() {
         for mode in VirtualGeometryMode::ALL {
-            assert_eq!(VirtualGeometryMode::parse(mode.as_str()), Some(mode));
+            assert_eq!(with("mode", Value::Text(mode.as_str().into())).mode, mode);
         }
         assert!(!VirtualGeometryMode::Off.is_on());
     }
 
     #[test]
-    fn registered_schema_defaults_match_the_typed_defaults() {
-        let cfg: &'static ConfigManager = Box::leak(Box::new(ConfigManager::new()));
-        let handle = cfg.register(NS, OWNER, schema()).expect("register");
-        assert_eq!(
-            VirtualGeometrySettings::from_config(cfg),
-            VirtualGeometrySettings::default()
-        );
-        handle.set("mode", "off").expect("set mode");
-        handle.set("tau_pixels", 2.0_f64).expect("set tau");
-        let settings = VirtualGeometrySettings::from_config(cfg);
-        assert_eq!(settings.mode, VirtualGeometryMode::Off);
-        assert_eq!(settings.tau_pixels, 2.0);
-    }
-
-    #[test]
-    fn new_fields_default_to_the_documented_values() {
-        let defaults = VirtualGeometrySettings::default();
-        assert_eq!(defaults.prefetch_factor, 2.0);
-        assert_eq!(defaults.tile_density_limit, 16.0);
-        assert_eq!(defaults.dense_sensitivity, 1.0);
-        assert!(!defaults.tier3);
-        // The defaults sit inside their own ranges, so sanitising keeps them.
-        assert_eq!(defaults.sanitized(), defaults);
-    }
-
-    #[test]
-    fn new_fields_clamp_at_both_ends() {
-        let read = |key: &'static str, value: f64| {
-            lookup(HashMap::from([(key, ConfigValue::from(value))]))
-        };
-        let (lo, hi) = VirtualGeometrySettings::PREFETCH_FACTOR_RANGE;
-        assert_eq!((lo, hi), (1.0, 8.0));
-        assert_eq!(read("prefetch_factor", -3.0).prefetch_factor, lo);
-        assert_eq!(read("prefetch_factor", 0.5).prefetch_factor, lo);
-        assert_eq!(read("prefetch_factor", 100.0).prefetch_factor, hi);
-
-        let (lo, hi) = VirtualGeometrySettings::TILE_DENSITY_LIMIT_RANGE;
-        assert_eq!((lo, hi), (0.0, 256.0));
-        assert_eq!(read("tile_density_limit", -5.0).tile_density_limit, lo);
-        assert_eq!(read("tile_density_limit", 1.0e6).tile_density_limit, hi);
-
-        let (lo, hi) = VirtualGeometrySettings::DENSE_SENSITIVITY_RANGE;
-        assert_eq!((lo, hi), (0.125, 8.0));
-        assert_eq!(read("dense_sensitivity", 0.0).dense_sensitivity, lo);
-        assert_eq!(read("dense_sensitivity", 64.0).dense_sensitivity, hi);
-
-        // Non-finite values fall back to the default, not a bound.
-        let defaults = VirtualGeometrySettings::default();
-        let bad = VirtualGeometrySettings {
-            prefetch_factor: f32::NAN,
-            tile_density_limit: f32::INFINITY,
-            dense_sensitivity: f32::NEG_INFINITY,
-            ..defaults
+    fn numbers_made_by_hand_are_held_to_their_ranges() {
+        let s = VirtualGeometrySettings {
+            tau_pixels: f32::NAN,
+            prefetch_factor: 1000.0,
+            tile_density_limit: 0.0,
+            max_visible_clusters: 1 << 30,
+            ..Default::default()
         }
         .sanitized();
-        assert_eq!(bad, defaults);
-    }
-
-    #[test]
-    fn a_zero_density_limit_turns_the_valve_off_and_survives() {
-        // 0 is the bottom of the range, so clamping must leave it alone: the
-        // passes read 0 as "valve off".
-        let settings = lookup(HashMap::from([(
-            "tile_density_limit",
-            ConfigValue::from(0.0_f64),
-        )]));
-        assert_eq!(settings.tile_density_limit, 0.0);
-        assert_eq!(
-            VirtualGeometrySettings::TILE_DENSITY_LIMIT_RANGE.0,
-            0.0,
-            "the range must include 0 (off)"
-        );
-        // Other fields do not accept 0: only the valve has an "off" value.
-        assert!(VirtualGeometrySettings::PREFETCH_FACTOR_RANGE.0 > 0.0);
-        assert!(VirtualGeometrySettings::DENSE_SENSITIVITY_RANGE.0 > 0.0);
-    }
-
-    #[test]
-    fn new_fields_round_trip_through_the_saved_form() {
-        let cfg: &'static ConfigManager = Box::leak(Box::new(ConfigManager::new()));
-        let handle = cfg.register(NS, OWNER, schema()).expect("register");
-        handle.set("prefetch_factor", 4.5_f64).expect("prefetch");
-        handle.set("tile_density_limit", 0.0_f64).expect("density");
-        handle
-            .set("dense_sensitivity", 2.0_f64)
-            .expect("sensitivity");
-        handle.set("tier3", true).expect("tier3");
-        let settings = VirtualGeometrySettings::from_config(cfg);
-        assert_eq!(settings.prefetch_factor, 4.5);
-        assert_eq!(settings.tile_density_limit, 0.0);
-        assert_eq!(settings.dense_sensitivity, 2.0);
-        assert!(settings.tier3);
-
-        // Values the schema validators reject never reach the saved form.
-        assert!(handle.set("prefetch_factor", 99.0_f64).is_err());
-        assert!(handle.set("tile_density_limit", -1.0_f64).is_err());
-        assert!(handle.set("dense_sensitivity", 0.0_f64).is_err());
-        assert_eq!(VirtualGeometrySettings::from_config(cfg), settings);
-    }
-
-    #[test]
-    fn older_saved_data_without_the_new_fields_loads_with_defaults() {
-        // A file written before prefetch, the valve, the sensitivity and tier 3
-        // existed has only the original keys.
-        let settings = lookup(HashMap::from([
-            ("mode", ConfigValue::from("force_hw_raster")),
-            ("tau_pixels", ConfigValue::from(3.0_f64)),
-            ("page_budget_mb", ConfigValue::from(256_i64)),
-        ]));
-        let defaults = VirtualGeometrySettings::default();
-        assert_eq!(settings.mode, VirtualGeometryMode::ForceHwRaster);
-        assert_eq!(settings.tau_pixels, 3.0);
-        assert_eq!(settings.page_budget_mb, 256);
-        assert_eq!(settings.prefetch_factor, defaults.prefetch_factor);
-        assert_eq!(settings.tile_density_limit, defaults.tile_density_limit);
-        assert_eq!(settings.dense_sensitivity, defaults.dense_sensitivity);
-        assert_eq!(settings.tier3, defaults.tier3);
-
-        // Wrong types read as defaults too.
-        let wrong = lookup(HashMap::from([
-            ("prefetch_factor", ConfigValue::from("fast")),
-            ("tile_density_limit", ConfigValue::from(true)),
-        ]));
-        assert_eq!(wrong.prefetch_factor, defaults.prefetch_factor);
-        assert_eq!(wrong.tile_density_limit, defaults.tile_density_limit);
+        assert_eq!(s.tau_pixels, 1.33);
+        assert_eq!(s.prefetch_factor, 8.0);
+        assert_eq!(s.tile_density_limit, 0.0, "0 turns the valve off and stays");
+        assert_eq!(s.max_visible_clusters, MAX_VISIBLE_CLUSTERS_LIMIT);
+        let (lo, hi) = VirtualGeometrySettings::FALLBACK_RELATIVE_ERROR_RANGE;
+        assert_eq!(with("fallback_relative_error", Value::Number(0.0)).fallback_relative_error, lo);
+        assert_eq!(with("fallback_relative_error", Value::Number(4.0)).fallback_relative_error, hi);
     }
 }

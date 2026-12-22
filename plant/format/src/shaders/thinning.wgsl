@@ -47,6 +47,12 @@ fn mp_rank_of(i: u32) -> u32 {
     return x.y;
 }
 
+// `part_rank`: the rank of piece `piece` of a prototype in a placement whose offset is `offset`
+// (`placement_offset`, hashed where the placement is written).
+fn mp_part_rank(piece: u32, offset: u32) -> u32 {
+    return mp_rank_of(piece) + offset;
+}
+
 // `threshold`: a density in (0, 1] as the rank below which an instance is drawn; 0 draws none.
 fn mp_threshold(density: f32) -> u32 {
     return u32(clamp(density, 0.0, 1.0) * 4294967040.0);
@@ -60,6 +66,18 @@ fn mp_survives_at(rank: u32, density: f32, frame: u32, temporal: bool) -> bool {
     }
     let u = select(rank, rank + frame * 0x9e3779b9u, temporal);
     return u < mp_threshold(density);
+}
+
+// `span_survives_at`: whether any rank of the span `start ..= start + extent` (wrapping) may be
+// drawn at `density` in frame `frame`. The drawn ranks are `0 .. t`: the span starts among them,
+// or passes 2^32 and reaches 0.
+fn mp_span_survives_at(start: u32, extent: u32, density: f32, frame: u32, temporal: bool) -> bool {
+    if density >= 1.0 {
+        return true;
+    }
+    let u = select(start, start + frame * 0x9e3779b9u, temporal);
+    let t = mp_threshold(density);
+    return t != 0u && (u < t || extent > ~u);
 }
 
 // `density_for`: the density at which pieces of projected size `piece_px` are thinned so survivors
@@ -156,4 +174,25 @@ fn mp_thin(kind: MpPieceKind, level_widen: f32, px_per_unit: f32, rank: u32, fra
         }
     }
     return out;
+}
+
+// `SPAN_SLACK`: more than the rounding by which a piece's own evaluation may differ from a span's.
+const MP_SPAN_SLACK: f32 = 1.0001;
+
+// `span_density`: a density no piece of a group is drawn over. `kind` describes the group: the
+// largest radius; the largest tube radius times level widening, 0 when some piece is no tube;
+// `MP_KIND_FOLIAGE` only when every piece has it. `px_per_unit` is at least any piece's.
+fn mp_span_density(kind: MpPieceKind, px_per_unit: f32, t: MpTuning) -> f32 {
+    let ppu = px_per_unit * MP_SPAN_SLACK;
+    let diameter_px = 2.0 * kind.radius * ppu;
+    var density = 1.0;
+    if t.min_part_px > 0.0 && (kind.flags & MP_KIND_FOLIAGE) != 0u {
+        density = mp_density_for(diameter_px, mp_part_px(kind, t), t.max_boost);
+    }
+    // Every piece is at most this long on screen, so where this holds the rule thins every one.
+    if t.min_twig_px > 0.0 && kind.tube_radius > 0.0 && diameter_px <= t.max_twig_len_px {
+        let width_px = 2.0 * kind.tube_radius * ppu;
+        density = min(density, clamp(width_px / t.min_twig_px, 1.0 / max(mp_twig_cap(kind, t), 1.0), 1.0));
+    }
+    return density * MP_SPAN_SLACK;
 }

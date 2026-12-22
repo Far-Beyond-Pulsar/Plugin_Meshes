@@ -1,105 +1,136 @@
 //! The project's `clade` settings group: how near Clade (`.clade`, drawn as composed
 //! virtual-geometry instances, `crate::owned_composed_host`) choose levels and thin their pieces.
 //!
-//! Every default is `helio_clade_format::thinning::Tuning::DEFAULT` (the measured, quality-first
-//! values of `.agents/CLADE_PLAN.md`, "As built", M2) with temporal rotation off (a still camera
-//! draws identical frames). A modest GPU
-//! drops levels by raising `pixel_error`.
+//! All of it is advanced: a project chooses Near Tree Detail (`helio_mesh_api::quality`), which the
+//! three sizes that matter follow. Sizes are in display pixels; the host part converts them for its
+//! renderer ([`CladeSettings::at_scale`]). At the default render scale (0.75) the defaults are
+//! `helio_clade_format::thinning::Tuning::DEFAULT` (the measured, quality-first values of
+//! `.agents/CLADE_PLAN.md`, "As built", M2) to a few percent, with temporal rotation off (a still
+//! camera draws identical frames). Every one is read each frame, so all apply at once.
 
 use helio_clade_format::thinning::Tuning;
-use helio_settings::{number, toggle, Group, Resolved};
+use helio_mesh_api::quality;
+use helio_settings::{
+    advanced, display_pixels, following, live, number, replaces, toggle, Fixed, Follows, Group, Resolved, WasUnit,
+};
 
-const SELECTION: &str = "Selection";
+const DETAIL: &str = "Detail";
 const THINNING: &str = "Thinning";
+const DEBUG: &str = "Debug";
+
+/// A size [`quality::NEAR_DETAIL`] gives, by its options.
+const fn near_detail(values: &'static [(&'static str, Fixed)]) -> Follows {
+    Follows { group: quality::GROUP, key: quality::NEAR_DETAIL, values }
+}
+
+const LEVEL_ERRORS: &[(&str, Fixed)] = &[
+    (quality::LEVELS[0], Fixed::Number(1.35)),
+    (quality::LEVELS[1], Fixed::Number(0.67)),
+    (quality::LEVELS[2], Fixed::Number(0.5)),
+    (quality::LEVELS[3], Fixed::Number(0.33)),
+];
+const LEAF_SIZES: &[(&str, Fixed)] = &[
+    (quality::LEVELS[0], Fixed::Number(4.0)),
+    (quality::LEVELS[1], Fixed::Number(2.7)),
+    (quality::LEVELS[2], Fixed::Number(2.0)),
+    (quality::LEVELS[3], Fixed::Number(1.3)),
+];
+const TWIG_SIZES: &[(&str, Fixed)] = &[
+    (quality::LEVELS[0], Fixed::Number(2.0)),
+    (quality::LEVELS[1], Fixed::Number(1.3)),
+    (quality::LEVELS[2], Fixed::Number(1.0)),
+    (quality::LEVELS[3], Fixed::Number(0.7)),
+];
 
 /// A host lists this with its other settings groups.
 pub static CLADE: Group = Group {
     key: "clade",
     title: "Clade",
-    description: "Near plants cooked from instanced sources, drawn as their twigs and leaves with virtual geometry",
+    description: "Trees close to you drawn twig by twig and leaf by leaf, in foliage layers with Virtual Geometry on",
     settings: &[
-        toggle(
+        advanced(live(toggle(
             "enabled",
             "Clade",
-            SELECTION,
+            DETAIL,
             true,
-            "Draw a mesh with a plant source beside it (beech.plantsrc next to beech.mesh) as its cooked twigs and leaves when near, in a foliage layer that draws with virtual geometry",
-        ),
-        number(
-            "pixel_error",
-            "Level Error (pixels)",
-            SELECTION,
-            (0.05, 8.0, 0.05),
-            Tuning::DEFAULT.pixel_error as f64,
-            "A piece's level is the cheapest whose error projects under this many pixels. Higher draws fewer triangles and looks coarser",
-        ),
-        number(
+            "Draw near trees from their separate twigs and leaves, in the foliage layers that have Virtual Geometry on. Off: those layers draw their near trees as whole meshes. It does not depend on the project's Virtual Geometry mode, which is about other meshes",
+        ))),
+        advanced(display_pixels(following(near_detail(LEVEL_ERRORS), replaces("pixel_error", WasUnit::RenderPixels, live(number(
+            "level_error",
+            "Shape Error",
+            DETAIL,
+            (0.05, 8.0, 0.01),
+            0.67,
+            "How far a simplified twig or leaf may be from its real shape. Higher draws fewer triangles and looks coarser; half the value draws about twice as many",
+        )))))),
+        advanced(live(number(
             "solid_error_scale",
             "Bark Error Scale",
-            SELECTION,
+            DETAIL,
             (0.25, 8.0, 0.25),
             Tuning::DEFAULT.solid_error_scale as f64,
-            "Multiplies the level error for bark: above 1, branches choose coarser levels than leaves",
-        ),
-        number(
-            "min_part_px",
-            "Thin Leaves Under (pixels)",
+            "Multiplies Shape Error for bark. Above 1, trunks and branches get coarser before leaves do, which saves triangles",
+        ))),
+        advanced(display_pixels(following(near_detail(LEAF_SIZES), replaces("min_part_px", WasUnit::RenderPixels, live(number(
+            "thin_leaves_under",
+            "Thin Leaves Under",
             THINNING,
-            (0.0, 16.0, 0.25),
-            Tuning::DEFAULT.min_part_px as f64,
-            "Leaves and sprays whose size projects under this many pixels are thinned by a stable rank, the survivors enlarged to keep the covered area (0: never)",
-        ),
-        number(
+            (0.0, 16.0, 0.1),
+            2.7,
+            "Leaves smaller than this on the display are drawn fewer and larger, so the crown stays as full for much less work. Too high looks clumpy. 0: every leaf is drawn",
+        )))))),
+        advanced(live(number(
             "max_boost",
-            "Largest Leaf Enlargement",
+            "Largest Leaf Growth",
             THINNING,
             (1.0, 8.0, 0.25),
             Tuning::DEFAULT.max_boost as f64,
-            "The most a surviving leaf is enlarged (the density never falls under one over its square)",
-        ),
-        number(
-            "min_twig_px",
-            "Thin Twigs Under (pixels)",
+            "How many times larger a remaining leaf may be drawn. Higher lets more leaves be left out, faster and clumpier",
+        ))),
+        advanced(display_pixels(following(near_detail(TWIG_SIZES), replaces("min_twig_px", WasUnit::RenderPixels, live(number(
+            "thin_twigs_under",
+            "Thin Twigs Under",
             THINNING,
-            (0.0, 8.0, 0.25),
-            Tuning::DEFAULT.min_twig_px as f64,
-            "Short twigs whose width projects under this many pixels are thinned, the survivors widened (0: never)",
-        ),
-        number(
-            "max_twig_len_px",
-            "Thin Twigs Shorter Than (pixels)",
+            (0.0, 8.0, 0.1),
+            1.3,
+            "Short twigs thinner than this on the display are drawn fewer and thicker. Too high makes bare branches look sparse. 0: every twig is drawn",
+        )))))),
+        advanced(display_pixels(replaces("max_twig_len_px", WasUnit::RenderPixels, live(number(
+            "thin_twigs_shorter",
+            "Thin Only Twigs Shorter Than",
             THINNING,
             (0.0, 512.0, 1.0),
-            Tuning::DEFAULT.max_twig_len_px as f64,
-            "Only twigs whose length projects under this many pixels are thinned: a long limb is never dropped",
-        ),
-        number(
+            43.0,
+            "Longer branches than this on the display are always drawn, so no limb goes missing. Lower thins less",
+        ))))),
+        advanced(live(number(
             "max_twig_widen",
-            "Largest Twig Widening",
+            "Largest Twig Growth",
             THINNING,
             (1.0, 16.0, 0.5),
             Tuning::DEFAULT.max_twig_widen as f64,
-            "The most a surviving twig is widened",
-        ),
-        number(
+            "How many times thicker a remaining twig may be drawn. Higher lets more twigs be left out",
+        ))),
+        advanced(live(number(
             "force_level",
             "Force Level",
-            "Debug",
+            DEBUG,
             (0.0, 8.0, 1.0),
             0.0,
-            "0 chooses every piece's level by error. 1 to 8 draws that cooked level of every piece (1 the finest; a piece cooked with fewer levels shows its coarsest), whatever its error. For looking at one level in an editor: it can draw far more or fewer triangles than the cut",
-        ),
-        toggle(
+            "For looking at one level of detail: 1 draws every piece at its finest, 8 at its coarsest, whatever its size on screen. Can be very slow. 0: chosen by Shape Error",
+        ))),
+        advanced(live(toggle(
             "temporal",
-            "Rotate Survivors",
+            "Rotate Thinned Leaves",
             THINNING,
             false,
-            "Thinned survivors change every frame so the temporal resolve averages them into the full density; on, a still camera sees them flicker (off: the same pieces every frame)",
-        ),
+            "Draw a different set of the thinned leaves each frame, which the upscaler blends into a fuller crown. A still camera can see them flicker. Off: the same leaves every frame. No cost either way",
+        ))),
     ],
 };
 
-/// The group's values as the composed part table's header wants them.
+/// The group's values, as the composed part table's header wants them once they are at the renderer's
+/// scale ([`Self::at_scale`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CladeSettings {
     pub enabled: bool,
@@ -111,7 +142,7 @@ pub struct CladeSettings {
 
 impl Default for CladeSettings {
     fn default() -> Self {
-        Self { enabled: true, tuning: Tuning::DEFAULT, temporal: false, force_level: 0 }
+        Self::from_settings(&CLADE.defaults())
     }
 }
 
@@ -122,16 +153,65 @@ impl CladeSettings {
         Self {
             enabled: settings.bool("enabled"),
             tuning: Tuning {
-                pixel_error: n("pixel_error"),
+                pixel_error: n("level_error"),
                 solid_error_scale: n("solid_error_scale"),
-                min_part_px: n("min_part_px"),
+                min_part_px: n("thin_leaves_under"),
                 max_boost: n("max_boost"),
-                min_twig_px: n("min_twig_px"),
-                max_twig_len_px: n("max_twig_len_px"),
+                min_twig_px: n("thin_twigs_under"),
+                max_twig_len_px: n("thin_twigs_shorter"),
                 max_twig_widen: n("max_twig_widen"),
             },
             temporal: settings.bool("temporal"),
             force_level: settings.number("force_level").round().clamp(0.0, 8.0) as u32,
+        }
+    }
+
+    /// These settings for a renderer whose frames are `scale` of the display's resolution: the sizes on
+    /// screen in its pixels.
+    pub fn at_scale(mut self, scale: f32) -> Self {
+        self.tuning.pixel_error *= scale;
+        self.tuning.min_part_px *= scale;
+        self.tuning.min_twig_px *= scale;
+        self.tuning.max_twig_len_px *= scale;
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use helio_settings::{Applies, Value};
+
+    /// At the default render scale a project without keys draws what it did when these sizes were in render
+    /// pixels, to a few percent.
+    #[test]
+    fn the_defaults_are_the_measured_tuning_at_the_default_scale() {
+        let scale = helio_settings::upscale::render_scale(&helio_settings::RENDERER.defaults());
+        let now = CladeSettings::default().at_scale(scale);
+        let near = |a: f32, b: f32| assert!((a / b - 1.0).abs() < 0.03, "{a} for {b}");
+        let t = Tuning::DEFAULT;
+        near(now.tuning.pixel_error, t.pixel_error);
+        near(now.tuning.min_part_px, t.min_part_px);
+        near(now.tuning.min_twig_px, t.min_twig_px);
+        near(now.tuning.max_twig_len_px, t.max_twig_len_px);
+        assert_eq!(
+            (now.tuning.solid_error_scale, now.tuning.max_boost, now.tuning.max_twig_widen),
+            (t.solid_error_scale, t.max_boost, t.max_twig_widen)
+        );
+        assert!(now.enabled && !now.temporal && now.force_level == 0);
+    }
+
+    /// The host reads them every frame: none rebuilds the renderer, and each reaches the values.
+    #[test]
+    fn every_setting_applies_at_once_and_reaches_the_values() {
+        for s in CLADE.settings {
+            assert_eq!(s.applies, Applies::Live, "{}", s.key);
+            let other = match s.default {
+                Value::Bool(on) => Value::Bool(!on),
+                _ => Value::Number(6.0),
+            };
+            let changed = CLADE.resolve(|key| (key == s.key).then(|| other.clone()));
+            assert_ne!(CladeSettings::from_settings(&changed), CladeSettings::default(), "{}", s.key);
         }
     }
 }

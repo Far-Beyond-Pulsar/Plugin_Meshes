@@ -5,15 +5,16 @@
 //! no report requested they are zero and the cull's output is unchanged.
 //!
 //! What is counted, and at which test, is honest to where the cull can see it:
-//! * levels: the clusters (and their triangles) the cull accepted for a composed instance, by the
+//! * levels: the clusters (and their triangles) the cull emitted for a composed instance, by the
 //!   cooked level of the cluster's part row (`composed::KIND_LEVEL_SHIFT`, 7 for level 7 and up);
 //! * instances: a composed instance reaching the cull, split into those not yet resident, those an
 //!   impostor draws instead, and those walked. Frustum and occlusion rejections of whole placements
 //!   are not separable (the cull rejects the hierarchy nodes of a placement): the cull's own node and
 //!   cluster counters (`VgCullStats`) carry them;
-//! * parts: each accepted cluster is judged by its lead part (the first row of its bundle, whose
-//!   rules hold for the bundle), kept or thinned this frame and, if kept, enlarged by under 2x or by
-//!   more. A count of clusters, not of individual parts.
+//! * parts: a cluster of the cut inside the frustum is thinned when none of its parts can be drawn
+//!   this frame (`composed::cluster_survives`; it is not emitted), else kept once it passes
+//!   occlusion, and then its lead part (its first) is enlarged by under 2x or by more. A count of
+//!   clusters, not of individual parts: a kept cluster may hold thinned ones.
 
 /// Levels the report keeps apart.
 pub const LEVELS: usize = 8;

@@ -14,7 +14,7 @@
 //!  VgStream        service the store, start last frame's readback, stream pages
 //!  VgBvh           instance BVH over `vg_instances`
 //!  VgInputs        publishes `VgCullInputs` as `vg_cull_inputs`
-//!  VgCullEarly     phase 0 against last frame's Hi-Z
+//!  VgCullEarly     phase 0 against last frame's Hi-Z; each instance tested whole, its context written
 //!  VgRasterEarly   Tier 1 HW + Tier 2 SW of phase 0
 //!  VgHizLate       Hi-Z of the phase-0 depth -> `vg_hiz_late`
 //!  VgCullLate      phase 1 against that Hi-Z
@@ -46,7 +46,14 @@
 //! no chain clip and no remaps ([`VgRun::chained`] is what the second run adds
 //! to a published run), and it is added only for a gate an owner offered
 //! (`helio_mesh_api::VgRunOffers`) and open only while the owner publishes
-//! instances, so a frame without them schedules none of its passes.
+//! instances, so a frame without them schedules none of its passes. Its cull is
+//! two-pass (`VgCullConfig::two_pass_over_current_hiz`, while the
+//! `two_phase_occlusion` setting is on): the early phase draws what was visible
+//! last frame and last frame's pyramid does not hide, `VgHizLateFoliage` builds
+//! a pyramid of that depth, and the late phase retests the rest against it and
+//! against the depth the drawers before the run left, so plants hide plants and
+//! nothing this frame's depth leaves visible is missing. Its seeding reads the
+//! producer's instance count ([`VgRun::instance_count`]), not the buffer's rows.
 //!
 //! Every pass of the chain records nothing in a frame where `VgInputs` did not
 //! publish `vg_cull_inputs` (virtual geometry off, no asset ready, or the
@@ -75,14 +82,15 @@ use helio_vg_stream::{VgRuntime, VgStreamBuffers};
 pub const KEY_STREAM: &str = "vg_stream";
 
 /// Whether `device` can run the virtual-geometry passes: the cull's bind
-/// group needs 22 storage buffers (the composed object and part rows included)
-/// and a sampled texture (plan section 6: the
+/// group needs [`helio_pass_vg_cull::STORAGE_BUFFERS`] storage buffers (the
+/// composed object and part rows and the instance contexts included)
+/// and two sampled textures (plan section 6: the
 /// pass set is simply absent on devices below that, and classic rendering is
 /// unchanged), the shade pass 8 storage textures, and the vertex-pulling
 /// raster `INDIRECT_FIRST_INSTANCE`.
 pub fn virtual_geometry_supported(device: &wgpu::Device) -> bool {
     let limits = device.limits();
-    limits.max_storage_buffers_per_shader_stage >= 22
+    limits.max_storage_buffers_per_shader_stage >= helio_pass_vg_cull::STORAGE_BUFFERS
         && limits.max_storage_textures_per_shader_stage >= 8
         && limits.max_bind_groups >= 4
         && device
@@ -145,6 +153,8 @@ struct InputsSnapshot {
     composed_objects: Option<wgpu::Buffer>,
     /// `vg_composed_parts`, with `composed_objects`.
     composed_parts: Option<wgpu::Buffer>,
+    /// The run's instance count buffer, when its producer publishes one.
+    instance_count_words: Option<wgpu::Buffer>,
     remaps: Option<wgpu::Buffer>,
     stream: StreamSnapshot,
     /// The run's instance BVH (nodes, header, items), if it has one.
@@ -190,6 +200,11 @@ impl RenderPass for VgInputsPass {
         }
         if let Some(parts) = self.run.composed_parts() {
             builder.read_optional(parts);
+        }
+        // A producer that does not count its rows yet publishes none: the cull then seeds
+        // every row.
+        if let Some(count) = self.run.instance_count {
+            builder.read_optional(count);
         }
         builder.write_buffer(self.run.inputs);
     }
@@ -312,6 +327,11 @@ impl RenderPass for VgInputsPass {
             remaps: remaps.cloned(),
             composed_objects,
             composed_parts,
+            instance_count_words: self
+                .run
+                .instance_count
+                .and_then(|key| reg.buffer(ResourceKey::new(key)))
+                .cloned(),
             stream,
             tree,
             dense_mask,
@@ -353,6 +373,7 @@ impl RenderPass for VgInputsPass {
                 remaps: s.remaps.as_ref(),
                 composed_objects: s.composed_objects.as_ref(),
                 composed_parts: s.composed_parts.as_ref(),
+                instance_count_words: s.instance_count_words.as_ref(),
             })
         };
         frame.write(
@@ -402,11 +423,12 @@ impl RenderPass for VgStreamEndPass {
     }
 }
 
-/// The settings the cull re-reads every frame.
-fn cull_settings(runtime: &VgRuntime, foliage: bool) -> VgCullDynamic {
+/// The settings the cull re-reads every frame, for frames rendered at `scale`
+/// of the display's resolution.
+fn cull_settings(runtime: &VgRuntime, foliage: bool, scale: f32) -> VgCullDynamic {
     let s = runtime.settings();
     VgCullDynamic {
-        tau_px: s.tau_px,
+        tau_px: s.tau_px * scale,
         prefetch_factor: s.prefetch_factor,
         tile_density_limit: s.tile_density_limit,
         mode: s.mode,
@@ -415,6 +437,17 @@ fn cull_settings(runtime: &VgRuntime, foliage: bool) -> VgCullDynamic {
         // Only the foliage run (Clade) has a report.
         report: foliage && runtime.report_requested(),
     }
+}
+
+/// The clusters one bin of a run holds before any is dropped, at the least, under `settings`; 0 while
+/// virtual geometry is off. The cull grows a bin to a quarter of `max_visible_clusters` rounded up to a
+/// power of two, and never past [`helio_pass_vg_cull::MAX_BIN_CAPACITY`]: this leaves the rounding out,
+/// so it is never more than the cull allows.
+fn run_cluster_capacity(settings: &helio_vg_stream::VgRuntimeSettings) -> u32 {
+    if settings.mode == VgMode::Off {
+        return 0;
+    }
+    (settings.max_visible_clusters / 4).min(helio_pass_vg_cull::MAX_BIN_CAPACITY)
 }
 
 /// Adds the virtual-geometry chain to `graph` if `settings` name a runtime
@@ -448,12 +481,12 @@ pub fn add_virtual_geometry_passes(
         log::info!(
             "virtual geometry: device lacks {} storage buffers per stage or INDIRECT_FIRST_INSTANCE; \
              classic rendering only",
-            22
+            helio_pass_vg_cull::STORAGE_BUFFERS
         );
         return false;
     }
 
-    add_run(graph, device, runtime, view, &VgRun::DIRECT, None, impostors, shade);
+    add_run(graph, device, runtime, settings.render_scale, view, &VgRun::DIRECT, None, impostors, shade);
     true
 }
 
@@ -483,6 +516,7 @@ pub fn add_portal_virtual_geometry_passes(
         graph,
         device,
         runtime,
+        settings.render_scale,
         view,
         &VgRun::SECONDARY,
         Some(gate),
@@ -519,7 +553,7 @@ pub fn add_foliage_virtual_geometry_passes(
     if !virtual_geometry_supported(device) {
         return false;
     }
-    add_run(graph, device, runtime, view, &VgRun::FOLIAGE, Some(gate), impostors, shade);
+    add_run(graph, device, runtime, settings.render_scale, view, &VgRun::FOLIAGE, Some(gate), impostors, shade);
     true
 }
 
@@ -528,10 +562,12 @@ pub fn add_foliage_virtual_geometry_passes(
 /// against the depth it is drawn over, has no Tier 3, and is scheduled only
 /// while `gate` is open; one drawn through portal chains ([`VgRun::chained`])
 /// also clips every pixel to its chain.
+#[allow(clippy::too_many_arguments)] // One caller a run; each argument is the run's.
 fn add_run(
     graph: &mut RenderGraph,
     device: &Arc<wgpu::Device>,
     runtime: VgRuntime,
+    render_scale: f32,
     view: helio_core::ViewDescription,
     run: &'static VgRun,
     gate: Option<VgRunGate>,
@@ -557,16 +593,20 @@ fn add_run(
     }
 
     let source_runtime = runtime.clone();
+    // The foliage run culls against itself as well as against the depth it is drawn over
+    // (two-pass); the portal run keeps its one exact phase.
+    let two_pass = *run == VgRun::FOLIAGE;
     let cull_config = VgCullConfig {
         sw_masked: !raster.shared.uses_tile_fallback(),
         current_hiz: run.builds_hiz_early,
+        two_pass_over_current_hiz: two_pass,
         seeds_instances: run.tree.is_none(),
         impostor_switch: impostors,
         ..VgCullConfig::default()
     };
     let (cull_early, cull_late) = VgCullEarlyPass::pair_for(device, cull_config, run);
     let cull_early =
-        cull_early.with_settings_source(Arc::new(move || cull_settings(&source_runtime, registry)));
+        cull_early.with_settings_source(Arc::new(move || cull_settings(&source_runtime, registry, render_scale)));
     let cull_early = if registry {
         let sink_runtime = runtime.clone();
         cull_early.with_report_sink(Arc::new(move |report| sink_runtime.publish_report(report)))
@@ -594,7 +634,7 @@ fn add_run(
         ) {
             // The runtime gives Tier 3 the stream store (proxy sources, page
             // residency) so it can use the ray-traced backend where supported.
-            Ok(dense) => Some(dense.with_runtime(runtime.clone())),
+            Ok(dense) => Some(dense.with_runtime(runtime.clone(), render_scale)),
             Err(error) => {
                 log::warn!(
                     "virtual geometry: Tier 3 unavailable ({error}); dense tiles stay on Tier 1/2"
@@ -620,7 +660,7 @@ fn add_run(
     };
     let tau_runtime = runtime.clone();
     let mut shade = VgShadePass::for_run(device, dense.is_some(), run, shade_sources)
-        .with_tau_source(Arc::new(move || tau_runtime.settings().tau_px))
+        .with_tau_source(Arc::new(move || tau_runtime.settings().tau_px * render_scale))
         .with_impostor_switch(impostors);
     // The run's long pipelines compile on workers from here on. The stored
     // plants' owner draws its instances classic until they land (it reads the
@@ -650,8 +690,9 @@ fn add_run(
         }
         Some(gate) => {
             // Its instances are what the producer's spatial query found: no
-            // tree (the cull seeds each), one exact phase against this
-            // frame's depth, no phase-0 Hi-Z.
+            // tree (the cull seeds each), an exact phase against this frame's
+            // depth, and for a two-pass run a Hi-Z of its own phase-0 depth
+            // that the late phase retests the deferred work against.
             graph.add_pass(Box::new(inputs));
             if run.builds_hiz_early {
                 graph.add_pass(Box::new(
@@ -660,6 +701,9 @@ fn add_run(
             }
             graph.add_pass(Box::new(cull_early.with_gate(gate.clone())));
             graph.add_pass(Box::new(raster.early.with_gate(gate.clone())));
+            if two_pass {
+                graph.add_pass(Box::new(raster.hiz_late.with_gate(gate.clone())));
+            }
             graph.add_pass(Box::new(cull_late.with_gate(gate.clone())));
             graph.add_pass(Box::new(raster.late.with_gate(gate.clone())));
             graph.add_pass(Box::new(shade.with_gate(gate)));
@@ -680,13 +724,36 @@ pub fn with_virtual_geometry(
     mut config: helio::RendererConfig,
     runtime: &helio_vg_stream::VgRuntime,
 ) -> helio::RendererConfig {
+    let settings = helio_vg_stream::VgSettings::for_runtime(runtime);
     config
         .features
-        .insert(helio_vg_stream::VgSettings::for_runtime(runtime));
+        .insert_scaled(move |scale| settings.at_scale(scale));
     if config.debug_mode == 0 {
         if let Some(view) = helio_vg_format::debug_view::from_env() {
             config.debug_mode = view.id();
         }
     }
     config
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use helio_vg_stream::VgRuntimeSettings;
+
+    /// What an owner is told a bin holds is never more than the cull's own ceiling (a quarter of the
+    /// visible-cluster setting, rounded up, clamped to `MAX_BIN_CAPACITY`), whatever the setting, and
+    /// nothing while virtual geometry is off.
+    #[test]
+    fn an_owner_is_never_told_more_than_a_bin_holds() {
+        let defaults = VgRuntimeSettings::default();
+        assert_eq!(run_cluster_capacity(&defaults), helio_pass_vg_cull::MAX_BIN_CAPACITY);
+        for max_visible_clusters in [0, 64, 1000, 100_000, 3_000_001, 4_194_304, u32::MAX] {
+            let told = run_cluster_capacity(&VgRuntimeSettings { max_visible_clusters, ..defaults });
+            let ceiling = (u64::from(max_visible_clusters / 4).max(16).next_power_of_two())
+                .min(u64::from(helio_pass_vg_cull::MAX_BIN_CAPACITY));
+            assert!(u64::from(told) <= ceiling, "{max_visible_clusters}: told {told}, a bin holds {ceiling}");
+        }
+        assert_eq!(run_cluster_capacity(&VgRuntimeSettings { mode: VgMode::Off, ..defaults }), 0);
+    }
 }

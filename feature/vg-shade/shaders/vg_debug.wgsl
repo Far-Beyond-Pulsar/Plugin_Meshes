@@ -88,7 +88,7 @@ fn dbg_plant(mode: u32, inst: VgInstance, row_word: u32, row: u32) -> vec3<f32> 
         return dbg_heat(f32(level) / 7.0);
     }
     if mode == VGDBG_PLANT_RANK {
-        return dbg_heat(f32(mp_rank_of(r.rank + part.piece) >> 8u) / 16777216.0);
+        return dbg_heat(f32(mp_part_rank(part.piece, r.rank) >> 8u) / 16777216.0);
     }
     let m = vgs_obj_mat4(row_word + VGS_OBJ_TRANSFORM);
     let f = vg_composed_factors(part, m, cameras[0].view_proj, f32(dp.height));
@@ -235,6 +235,14 @@ fn vg_debug(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let row_word = vgs_row(inst, cluster.counts_material >> 16u);
+    if mode == VGDBG_PLANT_HIGHLIGHT {
+        // The highlighted prototype keeps the albedo the shade pass gave it; the rest goes dark.
+        if vg_inst_composed(inst) && vgs_composed_ref(row_word).parts + 1u == vg_composed_parts.header.highlight {
+            return;
+        }
+        textureStore(out_albedo, px, vec4<f32>(vec3<f32>(0.05), 1.0));
+        return;
+    }
     let part_row = vgs_part_row(cs, cluster, vgd_tri(cs, cluster, tri_id).x);
     let model = vgs_model(inst, row_word, part_row, f32(dp.height));
     let scale = max(length(model[0].xyz), max(length(model[1].xyz), length(model[2].xyz)));

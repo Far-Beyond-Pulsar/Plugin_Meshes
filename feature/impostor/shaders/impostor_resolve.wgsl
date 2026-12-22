@@ -30,13 +30,13 @@ fn fs_resolve(@builtin(position) position: vec4<f32>) -> GBufferDepthOutput {
     if held.x == 0u {
         discard;
     }
-    let index = held.x - 1u;
+    let index = (held.x & 0x3fffffffu) - 1u;
     let item = items[index];
     let inst = instances[index];
     impostor_bind(atlas_table[item.slot].x);
     let ray = impostor_ray(inst, impostor_pixel_through(inst, pixel), pixel, item.key);
-    // The view the march picked, and its surface where it found it.
-    let cell = impostor_pick_view(-ray.direction, ray.xi.x);
+    // The view the march met it in, and its surface where it found it.
+    let cell = impostor_view_blend(impostor.mapping, impostor.grid, -ray.direction).cells[held.x >> 30u];
     let frame = impostor_frame(ray.level, cell, ray.origin, ray.direction);
     var hit: ImpostorHit;
     impostor_read_hit(frame, bitcast<f32>(held.y), ray.lod, ray.xi, &hit);

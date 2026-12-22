@@ -335,7 +335,7 @@ pub mod debug_view;
 pub mod parts;
 pub mod report;
 pub mod run;
-pub use run::{VgInstanceSource, VgRun, VgRunGate, VgRunNames, VgRunTree, NO_REMAP};
+pub use run::{VgInstanceSource, VgRun, VgRunGate, VgRunNames, VgRunTree, INSTANCE_COUNT_WORD, INSTANCE_COUNT_WORDS, NO_REMAP};
 pub mod testing;
 
 /// `.vgeo` / page identification.
@@ -612,6 +612,29 @@ impl TierLock {
     }
 }
 
+/// The instance-context accessor of a pass ([`GpuVgInstanceContext`], WGSL `VgInstanceContext`):
+/// `fn {name}(id: u32) -> VgInstanceContext` is instance `id`'s row of `{contexts}`
+/// (`array<VgInstanceContext>`, the run's [`VgRun::instance_context`]) when the run's cull wrote
+/// it this frame (`vg_context_written`), and otherwise the same row built from `{instances}[id]`
+/// and its first object row (`vg_context_of`), so a pass draws the same thing whether or not a
+/// cull publishes contexts and keeps no copy of the fallback. `{object}` is the pass's
+/// [`object_row_wgsl`] accessor; `{model}`, `{parts}` and `{rank}` are WGSL expressions over the
+/// local `row` it returns: the row's model as a `mat4x4<f32>`, and the two words of a composed
+/// row ([`composed::ROW_PARTS_WORD`], [`composed::ROW_RANK_WORD`]; read for every instance, used
+/// for a composed one). The pass declares `{instances}`, `{contexts}` and the object accessor
+/// before this text, and binds [`instance_context_stand_in`] while no cull publishes contexts.
+pub fn instance_context_wgsl(name: &str, instances: &str, contexts: &str, object: &str, model: &str, parts: &str, rank: &str) -> String {
+    format!(
+        "fn {name}(id: u32) -> VgInstanceContext {{\n    if id < arrayLength(&{contexts}) {{\n        let c = {contexts}[id];\n        if vg_context_written(c) {{ return c; }}\n    }}\n    let inst = {instances}[id];\n    let row = {object}(inst, 0u);\n    return vg_context_of(inst, {model}, {parts}, {rank});\n}}\n"
+    )
+}
+
+/// One [`GpuVgInstanceContext`], all zero (not written): what a pass binds as its contexts while
+/// the run's cull publishes none.
+pub fn instance_context_stand_in() -> [u8; std::mem::size_of::<GpuVgInstanceContext>()] {
+    [0; std::mem::size_of::<GpuVgInstanceContext>()]
+}
+
 pub const INST_ENABLED: u32 = 1;
 pub const INST_SHADOW_CASTER: u32 = 2;
 pub const INST_FORCE_ROOT_ONLY: u32 = 4;
@@ -655,6 +678,42 @@ impl GpuVgInstance {
         self.flags = (self.flags & !(INST_TIER_MASK << INST_TIER_SHIFT))
             | ((tier as u32) << INST_TIER_SHIFT);
         self
+    }
+}
+
+/// What every job and stage below an instance needs of it, resolved once: one row an instance
+/// the run's cull walks, in the registry buffer [`VgRun::instance_context`] (indexed like the
+/// run's instances), read by the cull's own later jobs and by the raster in place of the
+/// instance's object row. 80 bytes; WGSL `VgInstanceContext`, read through
+/// [`instance_context_wgsl`]. A row never written is all zero ([`Self::written`] false).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct GpuVgInstanceContext {
+    /// Rows of the instance's 3x4 affine model matrix.
+    pub model: [[f32; 4]; 3],
+    /// The largest scale of the model's axes.
+    pub scale: f32,
+    /// The instance's `lod_error_scale`, floored above zero.
+    pub err_scale: f32,
+    /// The pixel error the instance's cut is taken under, as its cull resolved it; 0 in a row no
+    /// cull wrote.
+    pub tau: f32,
+    /// The instance's `INST_*` flags as its cull resolved them; a written row has [`INST_ENABLED`].
+    pub flags: u32,
+    pub asset_slot: u32,
+    /// The instance's first object row ([`GpuVgInstance::object_row`]).
+    pub object_row: u32,
+    /// A composed instance's first part row and thinning rank offset (the words
+    /// [`composed::ROW_PARTS_WORD`] and [`composed::ROW_RANK_WORD`] of its object row); 0 for any
+    /// other.
+    pub parts_base: u32,
+    pub rank_base: u32,
+}
+
+impl GpuVgInstanceContext {
+    /// Whether a cull wrote the row (WGSL `vg_context_written`).
+    pub const fn written(&self) -> bool {
+        self.flags & INST_ENABLED != 0
     }
 }
 
@@ -948,5 +1007,59 @@ mod tests {
         assert_eq!(size_of_struct("VgGroupRef"), size_of::<GpuGroupRef>());
         assert_eq!(size_of_struct("VgAssetHeader"), size_of::<GpuAssetHeader>());
         assert_eq!(size_of_struct("VgInstance"), size_of::<GpuVgInstance>());
+        assert_eq!(size_of::<GpuVgInstanceContext>(), 80);
+        assert_eq!(size_of_struct("VgInstanceContext"), size_of::<GpuVgInstanceContext>());
+        let (_, count_word) = module.constants.iter().find(|(_, c)| c.name.as_deref() == Some("VG_INSTANCE_COUNT_WORD")).expect("VG_INSTANCE_COUNT_WORD");
+        assert!(matches!(module.global_expressions[count_word.init], naga::Expression::Literal(naga::Literal::U32(v)) if v == run::INSTANCE_COUNT_WORD));
+    }
+
+    /// The context accessor validates in a pass with typed object rows, reads the fields at the
+    /// Rust offsets, and a zeroed row (the stand-in) is not a written one.
+    #[test]
+    fn the_instance_context_accessor_validates() {
+        let src = format!(
+            "{WGSL}\n\
+             struct Row {{ transform: mat4x4<f32>, words: array<u32, 44> }}\n\
+             @group(0) @binding(0) var<storage, read> objects: array<Row>;\n\
+             @group(0) @binding(1) var<storage, read> vg_composed_objects: array<Row>;\n\
+             @group(0) @binding(2) var<storage, read> vg_instances: array<VgInstance>;\n\
+             @group(0) @binding(3) var<storage, read> vg_contexts: array<VgInstanceContext>;\n\
+             @group(0) @binding(4) var<storage, read> vg_count: array<u32>;\n\
+             @group(0) @binding(5) var<storage, read_write> out: array<f32>;\n\
+             {}{}\
+             @compute @workgroup_size(1) fn main() {{\n\
+                 let n = min(vg_count[VG_INSTANCE_COUNT_WORD], arrayLength(&vg_instances));\n\
+                 let c = ctx(n - 1u);\n\
+                 out[0] = (vg_context_matrix(c) * vec4<f32>(c.scale, c.err_scale, c.tau, 1.0)).x\n\
+                     + f32(c.flags + c.asset_slot + c.object_row + c.parts_base + c.rank_base);\n\
+             }}\n",
+            object_row_wgsl("obj", "Row", "objects", "vg_composed_objects"),
+            instance_context_wgsl("ctx", "vg_instances", "vg_contexts", "obj", "row.transform", "row.words[33]", "row.words[32]"),
+        );
+        let module = naga::front::wgsl::parse_str(&src).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        let members = module
+            .types
+            .iter()
+            .find_map(|(_, t)| match &t.inner {
+                naga::TypeInner::Struct { members, .. } if t.name.as_deref() == Some("VgInstanceContext") => Some(members.clone()),
+                _ => None,
+            })
+            .expect("VgInstanceContext");
+        let offset = |name: &str| members.iter().find(|m| m.name.as_deref() == Some(name)).unwrap_or_else(|| panic!("{name}")).offset as usize;
+        assert_eq!(offset("model"), std::mem::offset_of!(GpuVgInstanceContext, model));
+        assert_eq!(offset("scale"), std::mem::offset_of!(GpuVgInstanceContext, scale));
+        assert_eq!(offset("err_scale"), std::mem::offset_of!(GpuVgInstanceContext, err_scale));
+        assert_eq!(offset("tau"), std::mem::offset_of!(GpuVgInstanceContext, tau));
+        assert_eq!(offset("flags"), std::mem::offset_of!(GpuVgInstanceContext, flags));
+        assert_eq!(offset("asset_slot"), std::mem::offset_of!(GpuVgInstanceContext, asset_slot));
+        assert_eq!(offset("object_row"), std::mem::offset_of!(GpuVgInstanceContext, object_row));
+        assert_eq!(offset("parts_base"), std::mem::offset_of!(GpuVgInstanceContext, parts_base));
+        assert_eq!(offset("rank_base"), std::mem::offset_of!(GpuVgInstanceContext, rank_base));
+        let stand_in: GpuVgInstanceContext = bytemuck::pod_read_unaligned(&instance_context_stand_in());
+        assert!(!stand_in.written());
+        assert!(GpuVgInstanceContext { flags: INST_ENABLED | INST_COMPOSED, ..Default::default() }.written());
     }
 }

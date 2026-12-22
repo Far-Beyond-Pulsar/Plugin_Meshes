@@ -40,6 +40,14 @@ fn impostor_settings() -> helio_pass_impostor::ImpostorSettings {
     ))
 }
 
+/// The project's `virtual_geometry` settings.
+fn vg_settings() -> VirtualGeometrySettings {
+    use engine_backend::subsystems::render::helio_renderer::project_settings;
+    VirtualGeometrySettings::from_settings(&project_settings::resolved(
+        &crate::vg_settings::VIRTUAL_GEOMETRY,
+    ))
+}
+
 /// The project's `clade` settings (near composed plants).
 fn clade_settings() -> crate::clade_settings::CladeSettings {
     use engine_backend::subsystems::render::helio_renderer::project_settings;
@@ -65,6 +73,11 @@ pub struct MeshesHostPart {
     owned_geometry: OwnedGeometryHost,
     /// Replaces the project's virtual-geometry settings (tests, tools).
     settings_override: Option<VirtualGeometrySettings>,
+    /// The share of the display's resolution the renderer's frames have, as it was last seen:
+    /// what the Clade sizes are converted by.
+    render_scale: f32,
+    /// What the Problems panel says about the settings.
+    findings: crate::settings_findings::SettingsFindings,
     /// The ray-traced scene, made on the first frame (the renderer's
     /// device says whether it has ray queries).
     ray_scene: RayScene,
@@ -89,6 +102,8 @@ impl MeshesHostPart {
             impostors: ImpostorHost::new(),
             owned_geometry: OwnedGeometryHost::new(),
             settings_override: None,
+            render_scale: 1.0,
+            findings: Default::default(),
             ray_scene: RayScene::Pending,
             skin_cache: None,
             sync_micros: [0; 2],
@@ -197,6 +212,7 @@ pub fn virtual_geometry_runtime_settings(
 
 impl RenderHostPart for MeshesHostPart {
     fn configure(&mut self, config: helio::RendererConfig) -> helio::RendererConfig {
+        self.render_scale = config.render_scale;
         let config = helio_pass_vg::with_virtual_geometry(config, self.virtual_geometry.runtime());
         let mut config =
             helio_pass_impostor::with_impostors(config, self.impostors.runtime(), impostor_settings());
@@ -261,11 +277,9 @@ impl RenderHostPart for MeshesHostPart {
     fn prepare_frame(&mut self, scene: &SharedScene) {
         let settings = self
             .settings_override
-            .unwrap_or_else(|| {
-                VirtualGeometrySettings::from_config(engine_state::settings::global_config())
-            })
+            .unwrap_or_else(vg_settings)
             .sanitized();
-        let clade = clade_settings();
+        let clade = clade_settings().at_scale(self.render_scale);
         let mirror = {
             let scene = {
                 profiling::profile_scope!("meshes: scene read lock");
@@ -290,6 +304,11 @@ impl RenderHostPart for MeshesHostPart {
                 .runtime()
                 .set_traced_rate(live.traced_shadow_block);
             self.impostors.set_bake_settings(live.bake);
+            self.findings.update(
+                &live,
+                clade.enabled,
+                self.owned_geometry.wants_plants(),
+            );
             {
                 profiling::profile_scope!("impostors.sync");
                 let started = std::time::Instant::now();
@@ -342,6 +361,7 @@ impl RenderHostPart for MeshesHostPart {
         renderer: &mut helio::Renderer,
         camera: Option<&helio::Camera>,
     ) {
+        self.render_scale = renderer.render_scale();
         if matches!(self.ray_scene, RayScene::Pending) {
             self.ray_scene = match crate::ray_scene::WorldRayScene::new(
                 renderer.device().clone(),
@@ -527,14 +547,8 @@ mod tests {
             },
             false,
         );
-        assert_eq!(
-            runtime.prefetch_factor,
-            VirtualGeometrySettings::PREFETCH_FACTOR_RANGE.1
-        );
+        assert_eq!(runtime.prefetch_factor, 8.0);
         assert_eq!(runtime.tile_density_limit, 0.0);
-        assert_eq!(
-            runtime.dense_sensitivity,
-            VirtualGeometrySettings::DENSE_SENSITIVITY_RANGE.0
-        );
+        assert_eq!(runtime.dense_sensitivity, 0.125);
     }
 }

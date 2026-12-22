@@ -11,6 +11,8 @@ struct StaticObjectRow {
     material_generation: u32,
     transform: array<array<f32, 4>, 4>,
     prev_transform: array<array<f32, 4>, 4>,
+    // The fourth words of the first two columns are a plant's crown sky
+    // occlusion (`crown_sky_words`, `//!use mesh_crown_sky`); 0: none.
     normal_mat: array<array<f32, 4>, 3>,
     bounds: array<f32, 4>,
     index_count: u32,
@@ -22,6 +24,20 @@ struct StaticObjectRow {
     flags: u32,
     // Which section of its mesh the row draws.
     section_index: u32,
+}
+
+// `helio_mesh_api::INSTANCE_FLAG_TINT_SEED` in a row's `flags`: its `vertex_offset`, which only a classic
+// draw reads, is a plant's tint seed (`impostor_tree_tint`), as `mesh_id` is in an instance row.
+const OBJECT_ROW_TINT_SEED: u32 = 131072u;
+
+// The row of a plant with the tint seed `seed` (0: none).
+fn object_row_tinted(row: StaticObjectRow, seed: u32) -> StaticObjectRow {
+    var out = row;
+    out.flags = (row.flags & ~OBJECT_ROW_TINT_SEED) | select(0u, OBJECT_ROW_TINT_SEED, seed != 0u);
+    if seed != 0u {
+        out.vertex_offset = bitcast<i32>(seed);
+    }
+    return out;
 }
 
 // `helio_mesh_api::RASTER_FLAG_REVERSED_WINDING` in a draw segment's

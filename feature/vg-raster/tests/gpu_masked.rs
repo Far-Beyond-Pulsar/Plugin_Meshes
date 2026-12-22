@@ -378,6 +378,7 @@ fn run(g: &Gpu, s: &Scene, alpha: &Alpha, software: bool) -> Run {
     let view_refs: Vec<&wgpu::TextureView> = alpha.views.iter().collect();
 
     let inputs = VgRasterInputs {
+        frame: 0,
         camera: &camera,
         view_index: 0,
         pages: &pages,
@@ -386,6 +387,7 @@ fn run(g: &Gpu, s: &Scene, alpha: &Alpha, software: bool) -> Run {
         vg_instances: &instances,
         objects: &objects,
         composed: None,
+        contexts: None,
         hw_indirect: &hw_indirect,
         hw_indirect_offset: 0,
         hw_ranges: &hw_ranges,

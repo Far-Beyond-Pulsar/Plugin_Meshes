@@ -151,8 +151,8 @@ fn a_graph_material_shades_virtual_geometry_with_its_graph() {
     let o: Vec<wgpu::TextureView> = others.iter().map(v).collect();
     let (hw_vis_v, hw_depth_v, scene_depth_v) = (v(&hw_vis_tex), depth_only(&hw_depth_tex), depth_only(&scene_depth_tex));
 
-    // Shades one frame; the covered pixels' (red, green) counts.
-    let shade = |pass: &mut VgShade| {
+    // Shades one frame of `static_objects`; the covered pixels' (red, green) counts and one's albedo.
+    let shade = |pass: &mut VgShade, static_objects: &wgpu::Buffer| {
     let mut encoder = device.create_command_encoder(&Default::default());
     pass.encode(
         device,
@@ -162,7 +162,7 @@ fn a_graph_material_shades_virtual_geometry_with_its_graph() {
         N,
         &VgShadeInputs {
             camera: &camera,
-            static_objects: &static_objects,
+            static_objects,
             composed: None,
             coordinate_spaces: &coordinate_spaces,
             coordinate_spaces_prev: &coordinate_spaces,
@@ -211,25 +211,64 @@ fn a_graph_material_shades_virtual_geometry_with_its_graph() {
     gpu.queue.submit([encoder.finish()]);
     let albedo_px = read_texture(&gpu, &albedo, 4, wgpu::TextureAspect::All);
     let (mut red, mut green) = (0, 0);
+    let mut one = [0u8; 3];
     for (i, &c) in covered.iter().enumerate() {
         if !c {
             continue;
         }
         let rgba = &albedo_px[i * 4..i * 4 + 4];
+        one.copy_from_slice(&rgba[..3]);
         if rgba[0] > 200 && rgba[1] < 40 {
             red += 1;
         } else if rgba[1] > 150 && rgba[0] < 60 {
             green += 1;
         }
     }
-    (red, green)
+    (red, green, one)
     };
 
     // No program listed: the template alone, the row's factors (green). This is
     // what the shade did before it evaluated graphs.
     let mut pass = VgShade::new(device, &gpu.queue);
-    let (red, green) = shade(&mut pass);
+    let (red, green, plain) = shade(&mut pass, &static_objects);
     assert_eq!((red, green), (0, count), "unlisted, the table-driven program shades every pixel");
+
+    // A row with a plant's tint seed: its leaves in the seed's shade (`impostor_tree_tint`), as its impostor.
+    // This seed is the yellowest and brightest: (1.25, 1.03, 0.55) x 1.26.
+    let mut seeded = row.clone();
+    seeded[54] = 0x1fff;
+    seeded[58] |= helio_mesh_api::INSTANCE_FLAG_TINT_SEED;
+    let seeded = init("seeded objects", bytemuck::cast_slice(&seeded));
+    let (_, _, tinted) = shade(&mut pass, &seeded);
+    let expected = [1.575f32, 1.2978, 0.693];
+    for c in 0..3 {
+        let want = (f32::from(plain[c]) * expected[c]).min(255.0);
+        assert!((f32::from(tinted[c]) - want).abs() <= 2.0, "{plain:?} tinted is {tinted:?}, channel {c} wants {want}");
+    }
+
+    // A row with a crown's sky occlusion (half floats: 0, 0, 0, 0.5 at every point): the surface's
+    // own occlusion scaled by what is left of the sky's light. Without one it is the material's.
+    let orm = &others[1];
+    let occlusion = |pass: &mut VgShade, static_objects: &wgpu::Buffer| {
+        shade(pass, static_objects);
+        let px = read_texture(&gpu, orm, 4, wgpu::TextureAspect::All);
+        covered.iter().enumerate().filter(|(_, c)| **c).map(|(i, _)| px[i * 4]).collect::<Vec<u8>>()
+    };
+    let open = occlusion(&mut pass, &static_objects);
+    assert!(open.iter().all(|&ao| ao == 255), "a row without a crown is open");
+    let mut crowned = row.clone();
+    crowned[43] = 0x3800 << 16;
+    let crowned = init("crowned objects", bytemuck::cast_slice(&crowned));
+    let wants = helio_mesh_api::crown_sky_light(0.5) * 255.0;
+    let dark = occlusion(&mut pass, &crowned);
+    assert!(dark.iter().all(|&ao| (f32::from(ao) - wants).abs() <= 1.0), "wants {wants}, is {:?}", dark.first());
+    // A slope along x: read at the pixel's own point of the triangle, so the occlusion varies over it.
+    let mut sloped = row.clone();
+    sloped[39] = 0x3400; // 0.25 a metre
+    sloped[43] = 0x3800 << 16;
+    let sloped = init("sloped objects", bytemuck::cast_slice(&sloped));
+    let varied = occlusion(&mut pass, &sloped);
+    assert!(varied.iter().max() > varied.iter().min(), "the occlusion follows the position");
 
     // The graph's program listed (as the graph pass lists the rows' keys) and
     // compiled: the graph's albedo (red), as the classic drawer shades it.
@@ -237,7 +276,7 @@ fn a_graph_material_shades_virtual_geometry_with_its_graph() {
     programs.index(helio_mats::MaterialProgram { template: 0, graph_hash: RED_GRAPH });
     pass.set_programs(&programs);
     pass.compile_programs(device);
-    let (red, green) = shade(&mut pass);
+    let (red, green, _) = shade(&mut pass, &static_objects);
     assert_eq!(
         red, count,
         "every covered pixel takes the graph's albedo (red); {green} of {count} took the row's factors (green)"

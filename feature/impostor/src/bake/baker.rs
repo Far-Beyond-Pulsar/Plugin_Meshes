@@ -170,10 +170,11 @@ impl Programs {
             &kernel_layout,
             &binning_layout,
         ));
-        let module = helio_core::shader::module(
+        let module = helio_core::shader::module_with(
             device,
             "Impostor bake tracing",
             helio_core::include_wgsl!("../../shaders/bake_trace.wgsl"),
+            &super::TRACE_SNIPPETS,
         );
         let tracing = KERNELS
             .iter()

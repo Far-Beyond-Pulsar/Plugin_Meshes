@@ -1,4 +1,5 @@
 //!use helio_prelude
+//!use mesh_crown_sky
 // The tracing half of an impostor bake (helio-pass-impostor `bake`): the
 // views' rays against the mesh's BVH, in compute. A batch is a run of the
 // atlas's texels; its rays are traced a layer at a time, each layer's hits
@@ -636,6 +637,35 @@ fn bake_occlusion(@builtin(global_invocation_id) id: vec3<u32>) {
     }
 }
 
+// How much of a view's depth one texel's layer spans, in texels
+// (`TEXEL_LAYER` of `atlas.rs`).
+const TEXEL_LAYER: f32 = 1.5;
+
+// The near end of the layer of the texel whose samples start at `first`: the
+// span of depth that holds the most of them, the nearest of equals. Samples of
+// one texel lie on leaves metres apart, and their mean is a depth where
+// nothing is.
+fn texel_layer(first: u32, per: u32, reach: f32) -> f32 {
+    var best = -1e9;
+    var most = 0u;
+    for (var a = 0u; a < per; a++) {
+        if samples[first + a].covered == 0u {
+            continue;
+        }
+        let near = samples[first + a].depth;
+        var count = 0u;
+        for (var b = 0u; b < per; b++) {
+            let other = samples[first + b];
+            count += u32(other.covered != 0u && other.depth <= near && other.depth > near - reach);
+        }
+        if count > most || (count == most && near > best) {
+            most = count;
+            best = near;
+        }
+    }
+    return best;
+}
+
 @compute @workgroup_size(64)
 fn bake_texels(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x >= params.texel_count {
@@ -646,12 +676,20 @@ fn bake_texels(@builtin(global_invocation_id) id: vec3<u32>) {
     let f = view_axis(view, 0u);
     var sum = Texel();
     var normal = vec3<f32>(0.0);
+    // Samples that hit anything, and those of the texel's layer.
+    var covered = 0.0;
     var hits = 0.0;
     var sky = 0.0;
+    let reach = TEXEL_LAYER * 2.0 / f32(params.square);
+    let layer = texel_layer(id.x * per, per, reach);
     for (var k = 0u; k < per; k++) {
         let i = id.x * per + k;
         let sample = samples[i];
         if sample.covered == 0u {
+            continue;
+        }
+        covered += 1.0;
+        if sample.depth > layer || sample.depth <= layer - reach {
             continue;
         }
         hits += 1.0;
@@ -685,12 +723,12 @@ fn bake_texels(@builtin(global_invocation_id) id: vec3<u32>) {
         sum.albedo /= hits;
         sum.occlusion /= hits;
         if params.visibility_rays > 0u {
-            // SmartImposter's `ao x mix(0.7, 1, skyVis)` (`impostor.rchit`), which
-            // scales only the sky's light as the stored occlusion does: baked in.
-            sum.occlusion *= mix(0.7, 1.0, clamp(sky / hits, 0.0, 1.0));
+            // The sky the crown hides scales only the sky's light, as the stored
+            // occlusion does: baked into it, by the rule of the near plant.
+            sum.occlusion *= crown_sky_light(1.0 - sky / hits);
         }
         sum.depth /= hits;
-        sum.coverage = hits / f32(per);
+        sum.coverage = covered / f32(per);
         sum.normal = safe_normalize(mean, f);
         sum.spread = min(length(mean), 1.0);
         sum.roughness /= hits;

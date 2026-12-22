@@ -1,41 +1,40 @@
-//! The Clade editor (`pulsar.meshes`): views an instanced plant, its parts and levels, and the
-//! cook's state (`.agents/CLADE_EDITOR_PLAN.md`).
+//! The Clade editor (`pulsar.meshes`): a plant's original mesh beside its Clade, its building blocks and pieces, and
+//! what each costs from a distance (`.agents/CLADE_EDITOR_PLAN.md`).
 //!
-//! Phase C0, the viewer without a viewport:
-//!
-//! - [`document`]: the plant's files read and summarised, with no UI (tested without a window);
-//! - [`provider`]: the `.plantsrc` and `.clade` file types and the editor that opens them;
-//! - `editor`: the editor entity (loading the document in an editor task, the tree's state);
-//! - `dock`: the dock workspace; every part of the editor is a panel in it;
-//! - `views`: the panels' content (plant tree, materials, properties, stats, cook).
+//! - [`document`]: the plant's files read and summarised; [`distance`]: what a plant draws from a distance (also the
+//!   MCP tools' numbers); [`model`]: what the editor shows, as plain data, and its pictures. No UI in these;
+//! - [`look`] and [`words`]: the one selection the whole window follows, and every sentence it says. No UI either;
+//! - `editor`: the tab, its tasks and its frame; `parts`, `centre`, `atlas` and `inspector`: its columns;
+//! - `preview`: the real renders; `saved`: what is remembered between openings;
+//! - [`thumbnail`]: a plant's picture in the asset browser;
+//! - [`provider`]: the `.plantsrc` and `.clade` file types and the editor that opens them.
 //!
 //! This crate registers nothing: the meshes plugin's root registers [`provider`] behind its
 //! `editor` feature.
 
-pub mod debug;
 pub mod distance;
 pub mod document;
-pub mod edit;
-pub mod frame_report;
-pub mod session;
-pub mod overrides;
-pub mod place;
-pub mod species;
+mod composed;
+mod drawn;
+pub mod look;
+pub mod model;
+mod original;
+mod pictures;
 pub mod provider;
+pub mod thumbnail;
 pub mod viewport_input;
+pub mod words;
 
-#[cfg(feature = "preview")]
-mod preview;
-#[cfg(feature = "preview")]
-mod preview_level;
-
-mod dock;
-mod editing;
-mod panels;
-mod sharing;
+mod atlas;
+mod centre;
 mod editor;
-mod mockup;
-mod views;
+mod inspector;
+mod parts;
+mod picture;
+mod preview;
+mod preview_level;
+mod region;
+mod saved;
 
 pub use editor::CladeEditor;
 pub use provider::{CladeEditorProvider, PROVIDER_ID};

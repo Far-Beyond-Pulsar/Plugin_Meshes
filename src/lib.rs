@@ -52,6 +52,7 @@ pub fn build(p: &mut pulsar_plugins::PluginBuilder) {
         id: "meshes.impostor",
         label: "Mesh impostors",
         jobs: meshes_component::impostor_prepare::jobs,
+        derived: &[meshes_component::impostor_store::EXTENSION],
     });
     #[cfg(feature = "prepare")]
     p.add(asset_preparation::AssetPreparer {
@@ -59,6 +60,8 @@ pub fn build(p: &mut pulsar_plugins::PluginBuilder) {
         id: "meshes.virtual_geometry",
         label: "Virtual geometry",
         jobs: meshes_component::virtual_geometry_host::jobs,
+        // Written into the `.mesh` itself.
+        derived: &[],
     });
     #[cfg(feature = "prepare")]
     p.add(asset_preparation::AssetPreparer {
@@ -66,6 +69,8 @@ pub fn build(p: &mut pulsar_plugins::PluginBuilder) {
         id: "meshes.clade",
         label: "Plant parts (Clade)",
         jobs: meshes_component::clade_prepare::jobs,
+        // Not the `.clade`: that is the asset.
+        derived: &meshes_component::clade_prepare::DERIVED,
     });
 }
 

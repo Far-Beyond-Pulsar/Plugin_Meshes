@@ -2,9 +2,15 @@
 //
 // The CPU twin is `helio_impostor_bake::reference`, which the parity test
 // compares this against ray for ray. The march follows SmartImposter's
-// `impostor.rint` (MIT License, Copyright (c) 2026 SamG-Coder): front
-// crossings only, a foliage shell behind the surface, one stochastic view and
-// one coverage decision per crossing.
+// `impostor.rint` (MIT License, Copyright (c) 2026 SamG-Coder) in taking one
+// stochastic view and one coverage decision a sample.
+//
+// A view is a picture with one depth a texel, and leaves lie at depths that
+// have nothing to do with their neighbours'. So the ray is taken through the
+// picture texel by texel and meets a texel only at that texel's own depth: a
+// depth filtered between two leaves is a surface that is not there, and draws
+// the crown as smeared sheets. A ray that a leaf of the view hides goes on to
+// the other views, which see behind it.
 //
 // Before it come `impostor_views.wgsl` and one of the two binding files
 // (`impostor_bindings.wgsl`, `impostor_bindings_array.wgsl`), which declare
@@ -13,10 +19,9 @@
 // Skip the march of a ray whose span passes only empty tiles
 // (`impostors.skip_empty_tiles`). The image is the same either way.
 override IMPOSTOR_SKIP_EMPTY: bool = true;
-// Take only the march samples that can lie in an occupied tile
-// (`impostors.march_range_clamp`): 0 every sample, 1 by the tiles the ray
-// passes over, 2 by their depths too. The samples stay where they were, so the
-// image is the same.
+// Take the ray only through the part of a view that occupied tiles leave
+// (`impostors.march_range_clamp`): 0 all of it, 1 by the tiles the ray passes
+// over, 2 by their depths too. The image is the same.
 override IMPOSTOR_RANGE_CLAMP: u32 = 2u;
 
 // The part of `frame`'s ray within `range` that can meet the view's
@@ -41,17 +46,19 @@ fn impostor_content_range(frame: ImpostorFrame, range: vec2<f32>) -> vec2<f32> {
     return vec2<f32>(max(range.x, max(near.x, max(near.y, near.z))), min(range.y, min(far.x, min(far.y, far.z))));
 }
 
-// The project settings `impostors.max_march_steps` and `refine_steps`
-// (`ImpostorMarch`).
-override IMPOSTOR_MAX_STEPS: u32 = 40u;
-override IMPOSTOR_REFINE_STEPS: u32 = 6u;
-// Plants narrower on screen than this many pixels refine a hit with
-// `IMPOSTOR_SMALL_REFINE` halvings instead (`impostors.small_plant_pixels`,
-// `small_plant_refine_steps`); 0: none do.
+// The most texels a ray takes through one view: past the longest slant between
+// neighbouring views (16 degrees across the depth of a 448 texel frame).
+const IMPOSTOR_MAX_TEXELS: u32 = 192u;
+// How deep a texel's surface is, in radii: the step of its 8-bit depth and a
+// leaf seen aslant.
+const IMPOSTOR_THICKNESS: f32 = 0.012;
+// How many of the three views around a ray it may go through.
+override IMPOSTOR_VIEWS: u32 = 3u;
+// Plants narrower on screen than this many pixels take the first view only
+// (`impostors.small_plant_size`); 0: none do.
 override IMPOSTOR_SMALL_PIXELS: f32 = 0.0;
-override IMPOSTOR_SMALL_REFINE: u32 = 3u;
 // Plants narrower than this take one coverage sample on the view's mid plane
-// (`impostors.flat_below_pixels`); 0: none do.
+// (`impostors.flat_below_size`); 0: none do.
 override IMPOSTOR_FLAT_PIXELS: f32 = 0.0;
 // One view a plant instead of one drawn per pixel
 // (`impostors.coherent_view_pick`).
@@ -80,28 +87,16 @@ struct ImpostorHit {
     // What the march did, for the debug views and counts: the atlas depth
     // samples it took, the view it picked and where a hit read the atlas.
     steps: u32,
+    // Which of the three views around the ray (`ImpostorViewBlend`), and its cell.
+    view: u32,
     cell: vec2<u32>,
     uv: vec2<f32>,
-    // Of `steps`, the refinement samples; surfaces found and refused by the
-    // coverage threshold; march samples the range clamp left out; and
-    // `IMPOSTOR_OUT_*`.
-    refines: u32,
+    // Of `steps`, the samples of a second or third view; surfaces found and
+    // refused by the coverage threshold; and `IMPOSTOR_OUT_*`.
+    other_steps: u32,
     refused: u32,
-    clamped: u32,
     outcome: u32,
 };
-
-// The coverage of the point at `t` where it is within the baked shell, else 0:
-// the point is solid where this is over 0.02.
-fn impostor_coverage(frame: ImpostorFrame, t: f32) -> f32 {
-    let s = frame.start + frame.step * t;
-    if any(s.xy < vec2<f32>(0.0)) || any(s.xy > vec2<f32>(1.0)) {
-        return 0.0;
-    }
-    let texel = impostor_depth_texel(impostor_atlas_uv(frame.level, frame.cell, s.xy), f32(frame.level));
-    let depth = texel.r * 2.0 - 1.0;
-    return select(0.0, texel.g, s.z <= depth && s.z >= depth - IMPOSTOR_SHELL);
-}
 
 // The part of `t0..t1` that can be solid, as far as the occupancy tells: the
 // hull of the ray's passes over occupied tiles at the frame's level and, with
@@ -231,93 +226,144 @@ fn impostor_read_hit(frame: ImpostorFrame, t: f32, lod: f32, xi: vec4<f32>, foun
 // threshold and the normal; with temporal accumulation each frame draws new
 // values.
 fn impostor_trace(level: u32, origin: vec3<f32>, direction: vec3<f32>, xi: vec4<f32>) -> ImpostorHit {
-    return impostor_march(level, f32(level), origin, direction, xi, IMPOSTOR_REFINE_STEPS);
+    return impostor_march(level, f32(level), origin, direction, xi, IMPOSTOR_VIEWS, IMPOSTOR_NO_REACH);
 }
 
 // [`impostor_trace`], reading the hit's colour, normal and material at `lod`
 // (`impostor_shade_lod`) while the march reads depth at `level`.
 fn impostor_trace_lod(level: u32, lod: f32, origin: vec3<f32>, direction: vec3<f32>, xi: vec4<f32>) -> ImpostorHit {
-    return impostor_march(level, lod, origin, direction, xi, IMPOSTOR_REFINE_STEPS);
+    return impostor_march(level, lod, origin, direction, xi, IMPOSTOR_VIEWS, IMPOSTOR_NO_REACH);
 }
 
-// [`impostor_trace_lod`] with `refine` halvings of a crossing.
-fn impostor_march(level: u32, lod: f32, origin: vec3<f32>, direction: vec3<f32>, xi: vec4<f32>, refine: u32) -> ImpostorHit {
+// How a ray went through one view.
+struct ImpostorWalk {
+    hit: bool,
+    // It passed close behind a surface of the view: what it would have met
+    // there, the view does not hold.
+    hidden: bool,
+    t: f32,
+    steps: u32,
+    refused: u32,
+}
+
+// The ray of `frame` through the part `within` of its span `t0..t1`, texel by
+// texel, front to back: the first texel covered over `threshold` whose depth
+// the ray passes while over it. Every place on the ray is counted from `t0`, so
+// that where the walk begins does not move what it finds.
+fn impostor_walk(frame: ImpostorFrame, t0: f32, t1: f32, within: vec2<f32>, threshold: f32) -> ImpostorWalk {
+    var out: ImpostorWalk;
+    let size = vec2<f32>(impostor.frame >> vec2<u32>(frame.level));
+    let to_atlas = 1.0 / (size * f32(impostor.grid));
+    let corner = vec2<f32>(frame.cell) * size + 0.5;
+    // In texels, over 0..1 of the span.
+    let from_ = (frame.start.xy + frame.step.xy * t0) * size;
+    let across = frame.step.xy * (t1 - t0) * size;
+    let z0 = frame.start.z + frame.step.z * t0;
+    let dz = frame.step.z * (t1 - t0);
+    let ahead = across >= vec2<f32>(0.0);
+    let turn = select(vec2<f32>(-1.0), vec2<f32>(1.0), ahead);
+    let pace = 1.0 / max(abs(across), vec2<f32>(1e-6));
+    let first = saturate((within.x - t0) / (t1 - t0));
+    let last = saturate((within.y - t0) / (t1 - t0));
+    var texel = floor(from_ + across * first);
+    var enter = z0 + dz * first;
+    for (var i = 0u; i < IMPOSTOR_MAX_TEXELS; i++) {
+        // Where the ray leaves the texel, along each axis.
+        let next = select(from_ - texel, texel + 1.0 - from_, ahead) * pace;
+        let at = min(min(next.x, next.y), 1.0);
+        let leave = z0 + dz * at;
+        if all(texel >= vec2<f32>(0.0)) && all(texel < size) {
+            out.steps += 1u;
+            let stored = impostor_depth_texel((corner + texel) * to_atlas, f32(frame.level));
+            let depth = stored.r * 2.0 - 1.0;
+            let near = max(enter, leave);
+            if stored.g > 0.002 && min(enter, leave) <= depth && near >= depth - IMPOSTOR_SHELL {
+                if stored.g <= threshold {
+                    out.refused += 1u;
+                } else if near >= depth - IMPOSTOR_THICKNESS {
+                    out.hit = true;
+                    // Where it passes the depth, within the texel.
+                    let met = clamp(depth, min(enter, leave), near);
+                    let share = select((met - z0) / dz, at, abs(dz) < 1e-9);
+                    out.t = t0 + (t1 - t0) * clamp(share, 0.0, at);
+                    return out;
+                } else {
+                    out.hidden = true;
+                }
+            }
+        }
+        if at >= last {
+            break;
+        }
+        enter = leave;
+        if next.x < next.y {
+            texel.x += turn.x;
+        } else {
+            texel.y += turn.y;
+        }
+    }
+    return out;
+}
+
+// The reach of a ray nothing is drawn in front of.
+const IMPOSTOR_NO_REACH: f32 = 1e30;
+
+// [`impostor_trace_lod`] through at most `views` views. A surface past `reach` along the ray is hidden by what
+// is drawn already, so nothing is looked for there.
+fn impostor_march(level: u32, lod: f32, origin: vec3<f32>, direction: vec3<f32>, xi: vec4<f32>, views: u32, reach: f32) -> ImpostorHit {
     var out: ImpostorHit;
     let range = impostor_box_range(origin, direction);
-    if !(range.x < range.y) {
+    if !(range.x < range.y) || range.x > reach {
         out.outcome = IMPOSTOR_OUT_BOX;
         return out;
     }
-
-    let cell = impostor_pick_view(-direction, xi.x);
-    out.cell = cell;
-    let frame = impostor_frame(level, cell, origin, direction);
-    let content = impostor_content_range(frame, range);
-    let t0 = content.x;
-    let t1 = content.y;
-    if !(t0 < t1) {
-        out.outcome = IMPOSTOR_OUT_CONTENT;
-        return out;
-    }
-    // The part of the content range that occupied tiles leave.
-    var occupied = content;
-    if (IMPOSTOR_SKIP_EMPTY || IMPOSTOR_RANGE_CLAMP != 0u) && impostor_tile_word(0u) != 0u {
-        occupied = impostor_occupied_span(frame, t0, t1, IMPOSTOR_RANGE_CLAMP >= 2u);
-        if occupied.x > occupied.y {
-            out.outcome = IMPOSTOR_OUT_TILES;
+    let blend = impostor_view_blend(impostor.mapping, impostor.grid, -direction);
+    let picked = impostor_view_drawn(blend, xi.x);
+    // The other two, the heavier first.
+    let a = (picked + 1u) % 3u;
+    let b = (picked + 2u) % 3u;
+    let order = select(vec3<u32>(picked, b, a), vec3<u32>(picked, a, b), blend.weights[a] >= blend.weights[b]);
+    let threshold = 0.03 + 0.94 * xi.y;
+    out.view = picked;
+    out.cell = blend.cells[picked];
+    for (var k = 0u; k < min(views, 3u); k++) {
+        let view = order[k];
+        let frame = impostor_frame(level, blend.cells[view], origin, direction);
+        let span = impostor_content_range(frame, range);
+        var within = span;
+        if !(span.x < span.y) || span.x > reach {
+            out.outcome = max(out.outcome, IMPOSTOR_OUT_CONTENT);
             return out;
         }
-    }
-
-    // No step crosses most of the shell in depth.
-    let span = abs(frame.step.z) * (t1 - t0);
-    let steps = clamp(u32(ceil(span / (0.8 * IMPOSTOR_SHELL))), 6u, IMPOSTOR_MAX_STEPS);
-    let dt = (t1 - t0) / f32(steps);
-    let threshold = 0.03 + 0.94 * xi.y;
-    // The samples that can be solid: the same positions as without the
-    // clamp, and the one before them is empty.
-    var begin = 0u;
-    var end = steps;
-    if IMPOSTOR_RANGE_CLAMP != 0u {
-        begin = u32(clamp(floor((occupied.x - t0) / dt), 0.0, f32(steps)));
-        end = u32(clamp(ceil((occupied.y - t0) / dt), 0.0, f32(steps)));
-    }
-    out.clamped = steps - (end - begin);
-    out.outcome = IMPOSTOR_OUT_MARCH;
-    var previous = t0 + dt * f32(max(begin, 1u) - 1u);
-    var was_solid = false;
-    for (var i = begin; i <= end; i++) {
-        let t = t0 + dt * f32(i);
-        let covered = impostor_coverage(frame, t);
-        let is_solid = covered > 0.02;
-        out.steps += 1u;
-        // Only a free-to-solid crossing is a surface: a ray that enters the
-        // box behind the baked depth would otherwise hit extruded walls.
-        if is_solid && !was_solid && i > 0u {
-            var low = previous;
-            var high = t;
-            out.steps += refine;
-            out.refines += refine;
-            // The coverage at `high`, read once with the depth that placed it.
-            var at_high = covered;
-            for (var k = 0u; k < refine; k++) {
-                let mid = 0.5 * (low + high);
-                let c = impostor_coverage(frame, mid);
-                if c > 0.02 {
-                    high = mid;
-                    at_high = c;
-                } else {
-                    low = mid;
-                }
-            }
-            if at_high > threshold {
-                impostor_read_hit(frame, high, lod, xi, &out);
+        // The part of the content range that occupied tiles leave.
+        if (IMPOSTOR_SKIP_EMPTY || IMPOSTOR_RANGE_CLAMP != 0u) && impostor_tile_word(0u) != 0u {
+            let occupied = impostor_occupied_span(frame, span.x, span.y, IMPOSTOR_RANGE_CLAMP >= 2u);
+            if occupied.x > occupied.y {
+                out.outcome = max(out.outcome, IMPOSTOR_OUT_TILES);
                 return out;
             }
-            out.refused += 1u;
+            if IMPOSTOR_RANGE_CLAMP != 0u {
+                within = occupied;
+            }
         }
-        was_solid = is_solid;
-        previous = t;
+        if within.x > reach {
+            out.outcome = max(out.outcome, IMPOSTOR_OUT_TILES);
+            return out;
+        }
+        within.y = min(within.y, reach);
+        let walk = impostor_walk(frame, span.x, span.y, within, threshold);
+        out.outcome = IMPOSTOR_OUT_MARCH;
+        out.steps += walk.steps;
+        out.other_steps += select(walk.steps, 0u, k == 0u);
+        out.refused += walk.refused;
+        if walk.hit {
+            out.view = view;
+            impostor_read_hit(frame, walk.t, lod, xi, &out);
+            return out;
+        }
+        if !walk.hidden {
+            return out;
+        }
     }
     return out;
 }
@@ -332,7 +378,9 @@ fn impostor_flat(level: u32, lod: f32, origin: vec3<f32>, direction: vec3<f32>, 
         out.outcome = IMPOSTOR_OUT_BOX;
         return out;
     }
-    let cell = impostor_pick_view(-direction, xi.x);
+    let blend = impostor_view_blend(impostor.mapping, impostor.grid, -direction);
+    out.view = impostor_view_drawn(blend, xi.x);
+    let cell = blend.cells[out.view];
     out.cell = cell;
     let frame = impostor_frame(level, cell, origin, direction);
     let b = impostor_view_bounds(2u * (cell.y * impostor.grid + cell.x) + 1u);

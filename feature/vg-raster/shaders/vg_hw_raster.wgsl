@@ -45,17 +45,22 @@ fn vs_main(
     if (tri >= vgd_tri_count(cl)) {
         return out;
     }
-    let m = vg_cluster_transform(vis, cl);
+    let ctx = vg_context(vis.instance);
+    let m = vg_cluster_transform(ctx);
     var corner = vi % 3u;
     if (corner != 0u && vg_is_mirrored(m)) {
         corner = 3u - corner;
     }
     let idx = vgd_tri(cs, cl, tri);
-    let blk = vgd_pos_block(cs, cl, vg_asset_of(vis));
-    let p = vgd_pos(blk, idx[corner]);
-    let mv = vg_vertex_transform(vis, cl, cs, m, idx[corner]);
-    out.pos = vg_to_clip(mv, p);
-    out.world = (mv * vec4<f32>(p, 1.0)).xyz;
+    let mv = vg_vertex_transform(ctx, cl, cs, m, idx[corner]);
+    // A corner of a part thinned out this frame sits at the part's centre: its
+    // position is not decoded (`vg_placed_point`).
+    var world = mv[3];
+    if (!vg_collapsed(mv)) {
+        world = vg_placed_point(mv, vgd_pos_block(cs, cl, ctx.asset_slot), idx[corner]);
+    }
+    out.pos = vg_placed_clip(world);
+    out.world = world.xyz;
     out.id = vg_vis_pack(ii, tri);
     out.instance = vis.instance;
     return out;

@@ -77,6 +77,8 @@ pub struct StaticObjectRow {
     /// tracking real per-frame motion -- a quality simplification (a
     /// stationary-looking first frame), never a correctness one.
     pub prev_transform: [[f32; 4]; 4],
+    /// Columns of the inverse transpose. The fourth words of the first two hold the crown sky
+    /// occlusion of a plant's row (`crown_sky_words` of `crate::CROWN_SKY_SNIPPET`); 0: none.
     pub normal_mat: [[f32; 4]; 3],
     pub bounds: [f32; 4],
     /// Resolved once at spawn time from `Renderer::mesh_slice` -- see the
