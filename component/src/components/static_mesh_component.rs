@@ -1324,6 +1324,31 @@ pub struct StaticMeshComponent {
     #[serde(default)]
     pub foliage_ground: bool,
 
+    /// Cut away: this mesh's surface inside the box [`Self::cut_away_center`],
+    /// [`Self::cut_away_size`] is not drawn, so a camera above sees into a
+    /// ship or a house (Pulsar-Native#2464). Tick it on the meshes that can
+    /// be cut, then move or clear the box from a script (`set_cut_away`,
+    /// `clear_cut_away`): the box alone changes no draw batch. Shadows, ray
+    /// traced effects and picking keep the whole mesh, and no cap closes the
+    /// cut. While ticked the mesh draws classically (no virtual geometry, no
+    /// impostor). Blended surfaces (glass) are not cut. Off by default, so
+    /// levels saved before it load unchanged.
+    #[property(category = "Cut Away")]
+    #[serde(default)]
+    pub cut_away: bool,
+
+    /// Centre of the cut-away box, in the mesh's own space (the space of its
+    /// vertices: before the object's position, rotation and scale).
+    #[property(category = "Cut Away")]
+    #[serde(default)]
+    pub cut_away_center: [f32; 3],
+
+    /// Full size of the cut-away box along the mesh's axes. A box with no size
+    /// along some axis cuts nothing.
+    #[property(category = "Cut Away")]
+    #[serde(default)]
+    pub cut_away_size: [f32; 3],
+
     /// The mesh asset `mesh_asset` names, as the world resolves it
     /// (SceneDB#84): set from `mesh_asset` when a value is decoded or
     /// `mesh_asset` is written, never authored or saved. The world loads it
@@ -1465,6 +1490,43 @@ impl StaticMeshComponent {
         self.indices = full.shared_indices();
         self.mesh_sections = full.sections().to_vec();
         self.geometry_key = full.key();
+    }
+}
+
+/// The meshes' script methods.
+#[pulsar_scenedb::component_methods]
+impl StaticMeshComponent {
+    /// Cut away this mesh's surface inside the box of `size` around `center`,
+    /// both in the mesh's own space. Turns `cut_away` on, which moves the mesh
+    /// to its own draw batch the first time: tick it in the level to avoid
+    /// that on the first call.
+    #[world_method(category = "Cut Away")]
+    pub fn set_cut_away(
+        world: &mut pulsar_scenedb::World,
+        entity: pulsar_scenedb::Entity,
+        center: [f32; 3],
+        size: [f32; 3],
+    ) -> Result<(), String> {
+        let mut mesh = world
+            .get_mut::<StaticMeshComponent>(entity)
+            .ok_or("the object has no static mesh")?;
+        mesh.cut_away = true;
+        mesh.cut_away_center = center;
+        mesh.cut_away_size = size;
+        Ok(())
+    }
+
+    /// Draw the whole mesh again: the cut-away box gets no size.
+    #[world_method(category = "Cut Away")]
+    pub fn clear_cut_away(
+        world: &mut pulsar_scenedb::World,
+        entity: pulsar_scenedb::Entity,
+    ) -> Result<(), String> {
+        let mut mesh = world
+            .get_mut::<StaticMeshComponent>(entity)
+            .ok_or("the object has no static mesh")?;
+        mesh.cut_away_size = [0.0; 3];
+        Ok(())
     }
 }
 

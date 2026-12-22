@@ -81,6 +81,9 @@ override MESH_DISSOLVE_BAND: f32 = 0.0;
 // the material's fixed one: a leaf keeps its coverage when minified, the temporal pass settles the
 // noise. 0: the material's threshold.
 override MESH_HASHED_ALPHA: f32 = 0.0;
+// The draw's instances can be cut away (`helio_mesh_api::RASTER_FLAG_CUT_AWAY`
+// of its segment): the fragment stage discards what its instance's box holds.
+override MESH_CUT_AWAY: bool = false;
 
 @group(0) @binding(0) var<storage, read> cameras: array<Camera, 2>;
 @group(0) @binding(1) var<uniform>          globals:                Globals;
@@ -106,6 +109,8 @@ override MESH_HASHED_ALPHA: f32 = 0.0;
 // instance's vertices this frame and last, as the meshes' skin pass wrote them.
 @group(0) @binding(7) var<storage, read>    skin_cache: array<SkinnedVertex>;
 @group(0) @binding(8) var<storage, read>    skin_cache_rows: array<SkinCacheRow>;
+// Per mesh instance, its cut-away box (`helio_mesh_api::MESH_CUT_AWAY`).
+@group(0) @binding(9) var<storage, read>    mesh_cut_away: array<MeshCutAway>;
 
 @group(1) @binding(0) var<storage, read>    materials:          array<GpuMaterial>;
 @group(1) @binding(1) var<storage, read>    material_textures:  array<MaterialTextureData>;
@@ -158,6 +163,10 @@ struct VertexOutput {
     @location(11) tex_coords1:       vec2<f32>,
     // The plant's tint seed (`INSTANCE_FLAG_TINT_SEED`: `impostor_tree_tint`), 0: none.
     @location(12) @interpolate(flat) tint: u32,
+    // The point in the mesh's own space, and the instance's mesh row
+    // (`mesh_cut_away`'s).
+    @location(13) mesh_position: vec3<f32>,
+    @location(14) @interpolate(flat) mesh_row: u32,
 }
 
 fn decode_snorm8x4(packed: u32) -> vec3<f32> {
@@ -284,6 +293,8 @@ fn mesh_vertex(
     out.prev_clip_position = prev_clip;
     out.chain              = 0u;
     out.content_position   = content_pos.xyz;
+    out.mesh_position      = local_position;
+    out.mesh_row           = inst.mesh_id;
     let moved = any(prev_model[0] != inst.transform[0]) || any(prev_model[1] != inst.transform[1])
         || any(prev_model[2] != inst.transform[2]) || any(prev_model[3] != inst.transform[3])
         || any(space_prev[0] != space[0]) || any(space_prev[1] != space[1])
@@ -325,6 +336,7 @@ fn fs_main(vertex: VertexOutput, @builtin(front_facing) front: bool) -> GBufferO
         && !mesh_dissolve_keeps_geometry(vec2<u32>(vertex.clip_position.xy), vertex.chain & 0xffffu, globals.frame, vertex.chain >> 16u) {
         discard;
     }
+    if MESH_CUT_AWAY && mesh_cut_away_hides(mesh_cut_away[vertex.mesh_row], vertex.mesh_position) { discard; }
     if HELIO_VIEW_CLIP && helio_view_clipped(cameras[0].view_info.y, cameras[0].clip_plane, vertex.world_position) { discard; }
     let identity = mat3x3<f32>(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), vec3f(0.0, 0.0, 1.0));
     var shaded = mesh_fragment(vertex, front, identity, cameras[0].position_near.xyz);
@@ -342,6 +354,7 @@ fn fs_main(vertex: VertexOutput, @builtin(front_facing) front: bool) -> GBufferO
 @fragment
 fn fs_occurrence(vertex: VertexOutput, @builtin(front_facing) front: bool) -> GBufferOutput {
     occurrence_discard(vertex);
+    if MESH_CUT_AWAY && mesh_cut_away_hides(mesh_cut_away[vertex.mesh_row], vertex.mesh_position) { discard; }
     let chain = portal_chains[vertex.chain];
     let rotation = portal_chain_rotation(chain);
     let eye = transpose(rotation) * (cameras[0].position_near.xyz - chain.content_to_drawn[3].xyz);

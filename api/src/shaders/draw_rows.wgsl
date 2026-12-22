@@ -45,6 +45,8 @@ const INSTANCE_FLAG_RECEIVES_SHADOW: u32 = 2u;
 const INSTANCE_FLAG_ALWAYS_VISIBLE: u32 = 4u;
 const INSTANCE_FLAG_MOVABLE: u32 = 8u;
 const INSTANCE_FLAG_CLASSIC_SUPPRESSED: u32 = 16u;
+// `helio_mesh_api::INSTANCE_FLAG_CUT_AWAY`.
+const INSTANCE_FLAG_CUT_AWAY: u32 = 2097152u;
 const INSTANCE_FLAG_SKINNED: u32 = 32u;
 const INSTANCE_FLAG_VIRTUAL_GEOMETRY: u32 = 64u;
 const INSTANCE_FLAG_IMPOSTOR_READY: u32 = 128u;
@@ -100,4 +102,18 @@ fn instance_coordinate_space(flags: u32) -> u32 {
 fn instance_mirrors(inst: GpuInstanceData) -> bool {
     let t = inst.transform;
     return dot(cross(t[0].xyz, t[1].xyz), t[2].xyz) < 0.0;
+}
+
+// A mesh instance's cut-away box (`helio_mesh_api::MeshCutAway`), in the
+// mesh's own space; by the mesh instance's entity row (`mesh_id`).
+struct MeshCutAway {
+    center: vec3<f32>,
+    pad0: u32,
+    half_extent: vec3<f32>,
+    pad1: u32,
+}
+
+// Whether the box cuts away the mesh-space point `p`. A zero box cuts nothing.
+fn mesh_cut_away_hides(cut: MeshCutAway, p: vec3<f32>) -> bool {
+    return all(abs(p - cut.center) < cut.half_extent);
 }

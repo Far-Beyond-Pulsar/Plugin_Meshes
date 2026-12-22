@@ -144,7 +144,7 @@ struct PrevRow {
 // The rows are ordered by two stable sorts (the least significant key first):
 //   1. `draw_key`, which brings the instances of a draw together;
 //   2. `range_key`, which brings the draws of a `(material_class, graph_hash,
-//      mirrors)` range together and keeps the order of the first within it.
+//      mirrors, cut away)` range together and keeps the order of the first within it.
 // Both are hashes. A collision never merges two draws or two ranges
 // (`same_draw_group` and the range scans compare the real fields); it only
 // splits one into more than one.
@@ -161,16 +161,18 @@ fn draw_key(row: StaticObjectRow) -> u32 {
     h = mix32(h ^ u32(row.vertex_offset));
     h = mix32(h ^ row.index_count);
     h = mix32(h ^ row.material_slot);
-    return mix32(h ^ select(0u, 1u, object_row_mirrors(row)));
+    return mix32(h ^ select(0u, 1u, object_row_mirrors(row)) ^ select(0u, 2u, object_row_cuts_away(row)));
 }
 
 // The class exactly (at most 256, as every `& 0xFFu` use of it assumes), then
-// 23 bits of the graph's hash, then whether the transform mirrors: mirrored
-// rows draw with the opposite front face, so they are a range of their own.
+// 22 bits of the graph's hash, then whether the instance can be cut away and
+// whether the transform mirrors: each draws with a pipeline of its own
+// (the box test; the opposite front face), so is a range of its own.
 fn range_key(row: StaticObjectRow) -> u32 {
     let graph = mix32(row.graph_hash_lo ^ (row.graph_hash_hi * 0x9E3779B1u));
     let mirrors = select(0u, 1u, object_row_mirrors(row));
-    return ((row.material_class & 0xFFu) << 24u) | ((graph >> 9u) << 1u) | mirrors;
+    let cut = select(0u, 2u, object_row_cuts_away(row));
+    return ((row.material_class & 0xFFu) << 24u) | ((graph >> 10u) << 2u) | cut | mirrors;
 }
 
 @compute @workgroup_size(WG)
@@ -380,12 +382,14 @@ fn cs_final_gather_moved(@builtin(global_invocation_id) gid: vec3<u32>) {
 var<workgroup> group_scan_buf: array<u32, 256>;
 
 // Mirrored instances draw with the opposite front face, so never with
-// unmirrored ones in one draw; and a draw never spans two pipelines.
+// unmirrored ones in one draw (nor cut-away ones with whole ones); and a draw
+// never spans two pipelines.
 fn same_draw_group(a: StaticObjectRow, b: StaticObjectRow) -> bool {
     return a.first_index == b.first_index && a.vertex_offset == b.vertex_offset
         && a.index_count == b.index_count && a.material_slot == b.material_slot
         && a.material_class == b.material_class && a.graph_hash_lo == b.graph_hash_lo
-        && a.graph_hash_hi == b.graph_hash_hi && object_row_mirrors(a) == object_row_mirrors(b);
+        && a.graph_hash_hi == b.graph_hash_hi && object_row_mirrors(a) == object_row_mirrors(b)
+        && object_row_cuts_away(a) == object_row_cuts_away(b);
 }
 
 // Downstream frustum/occlusion kernels assign one workgroup to each draw.
@@ -591,6 +595,9 @@ fn cs_build_draw_calls(@builtin(global_invocation_id) gid: vec3<u32>) {
     var raster = (materials_bdc[row.material_slot].flags & (MATERIAL_FLAG_DOUBLE_SIDED | MATERIAL_FLAG_ALPHA_TEST)) << 16u;
     if object_row_mirrors(row) {
         raster |= SEGMENT_RASTER_REVERSED_WINDING;
+    }
+    if object_row_cuts_away(row) {
+        raster |= SEGMENT_RASTER_CUT_AWAY;
     }
     group_material_class[g] = row.material_class | raster;
     group_graph_hash_lo[g] = row.graph_hash_lo;

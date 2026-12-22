@@ -835,6 +835,7 @@ pub fn memory_rows() -> Vec<engine_backend::services::memory_owners::MemoryRow> 
 pub(crate) fn wanted_content(mesh: &StaticMeshComponent) -> Option<u128> {
     let content = mesh.source_key().0;
     (mesh.virtual_geometry
+        && !mesh.cut_away
         && content != 0
         && !mesh.source_vertices().is_empty()
         && mesh.source_indices().len() >= 3

@@ -76,6 +76,7 @@ const NOT_PREPARED: &str =
 /// geometry bound.
 fn eligible(mesh: &StaticMeshComponent) -> bool {
     mesh.impostor
+        && !mesh.cut_away
         && mesh.source_key().0 != 0
         && !mesh.source_vertices().is_empty()
         && mesh.source_indices().len() >= 3
