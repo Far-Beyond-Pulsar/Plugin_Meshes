@@ -90,6 +90,21 @@ fn the_seed_live_module_names_the_format_s_count_word() {
     assert_eq!(m.entry_points.len(), 1);
 }
 
+/// The plant scope's traversal is the same module with one override set: it validates too.
+#[test]
+fn cull_shader_validates_with_the_plant_scope_override() {
+    let m = module();
+    assert!(m.overrides.iter().any(|(_, o)| o.name.as_deref() == Some("VGC_PLANT_ONLY")));
+    let mut validator = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::all(),
+    );
+    let info = validator.validate(&m).unwrap();
+    let mut constants = naga::back::PipelineConstants::default();
+    constants.insert("VGC_PLANT_ONLY".to_owned(), 1.0);
+    naga::back::pipeline_constants::process_overrides(&m, &info, None, &constants).unwrap();
+}
+
 #[test]
 fn vis_id_can_address_every_bin() {
     assert!(BIN_COUNT * MAX_BIN_CAPACITY <= MAX_VISIBLE_CLUSTERS);
@@ -114,6 +129,8 @@ fn cull_shader_compiles_under_fxc() {
     )
     .validate(&m)
     .unwrap();
+    // The HLSL writer takes no overrides: their defaults (the full scope's).
+    let (m, info) = naga::back::pipeline_constants::process_overrides(&m, &info, None, &Default::default()).unwrap();
     let options = naga::back::hlsl::Options {
         shader_model: naga::back::hlsl::ShaderModel::V5_1,
         fake_missing_bindings: true,
