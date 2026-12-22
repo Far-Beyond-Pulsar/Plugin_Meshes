@@ -142,10 +142,11 @@ const LAYER_TAG: [u8; 4] = *b"LAYR";
 /// placement bounds and errors, the plant proxy and the mean look. 4: clusters are filled in the
 /// order of their parts' thinning ranks and have a part row of their own (`ComposedPart::cluster`),
 /// and a placement holds a rank offset, not its first rank. 5: the sky the crown hides, a placement
-/// and for the proxy. A file of another version is refused
+/// and for the proxy. 6: those hide the part occlusion too, not the sky alone.
+/// A file of another version is refused
 /// (`peek`, `decode`) and cooked again; the version is in every content id
 /// (`crate::clade_vg_cook::prototype_content`), so no older `.vgeo` is taken for a new one.
-pub(crate) const VERSION: u32 = 5;
+pub(crate) const VERSION: u32 = 6;
 /// The extension of the composed file.
 pub const EXTENSION: &str = "cladevg";
 

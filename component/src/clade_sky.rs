@@ -1,8 +1,12 @@
-//! The sky a plant's crown hides from its own placements (`helio_mesh_api::pack_crown_sky`): the
-//! cook's side (feature `prepare`), never a game's.
+//! The indirect light a plant hides from its own placements (`helio_mesh_api::pack_crown_sky`):
+//! the cook's side (feature `prepare`), never a game's. It is what the plant's impostor bakes into
+//! a texel's occlusion, by the bake's two measures: the share of the sky the crown hides
+//! (`crown_sky_light`), times the part occlusion, the short cosine-weighted rays about the normal
+//! that the parts around block.
 //!
-//! Points spread by area over each placement's surfaces trace rays over the whole sphere through the
-//! whole plant, weighted about up as the impostor's bake weights its sky-visibility rays
+//! Points spread by area over each placement's surfaces trace the part occlusion's rays on both
+//! sides, and rays over the whole sphere through the whole plant, weighted about up as the
+//! impostor's bake weights its sky-visibility rays
 //! (`visibility_weight` of `bake_trace.wgsl`), and with that bake's hierarchy
 //! (`helio_impostor_bake::Bvh`): one a prototype, under a tree of the placements, so the plant is
 //! never expanded. A placement keeps the linear function of position that fits its points best, and
@@ -16,8 +20,8 @@
 
 use glam::{Mat3, Vec3};
 use helio_clade_build::fidelity::Proto;
-use helio_impostor_bake::Bvh;
-use helio_mesh_api::pack_crown_sky;
+use helio_impostor_bake::{Bvh, REFERENCE_OCCLUSION_RANGE};
+use helio_mesh_api::{crown_sky_light, pack_crown_sky};
 use rayon::prelude::*;
 
 use crate::clade_vg::ComposedPlacement;
@@ -26,6 +30,8 @@ use crate::clade_vg::ComposedPlacement;
 const POINTS: usize = 64;
 /// Rays a point traces.
 const RAYS: usize = 32;
+/// Part occlusion rays a point traces a side.
+const PART_RAYS: usize = 8;
 /// How far a ray goes, in the plant's bounding radii (the impostor bake's reach).
 const REACH: f32 = 2.2;
 /// How far off its face a ray starts, in the plant's bounding radii (the impostor bake's).
@@ -201,20 +207,35 @@ impl<'a> Crown<'a> {
     }
 }
 
-/// Ray `k` of a point: even over the sphere, turned about up by `turn` (a share of a turn). The
-/// heights of a point's rays sum to zero, so the weights `1 + 2 y` of an open sky average 1.
-fn ray_direction(k: usize, turn: f32) -> Vec3 {
-    let y = 1.0 - (2 * k + 1) as f32 / RAYS as f32;
+/// Ray `k` of `count` of a point: even over the sphere, turned about up by `turn` (a share of a
+/// turn). The heights of a point's rays sum to zero, so the weights `1 + 2 y` of an open sky
+/// average 1.
+fn ray_direction(k: usize, count: usize, turn: f32) -> Vec3 {
+    let y = 1.0 - (2 * k + 1) as f32 / count as f32;
     let around = std::f32::consts::TAU * ((k as f32 * 0.618_034).fract() + turn);
     let level = (1.0 - y * y).sqrt();
     Vec3::new(level * around.cos(), y, level * around.sin())
+}
+
+/// The share of the part occlusion's rays about `normal` from `position` that nothing blocks:
+/// cosine-weighted (the normal plus a direction of the sphere), as the impostor bake's are.
+fn part_open(crown: &Crown, position: Vec3, normal: Vec3, radius: f32, turn: f32) -> f32 {
+    let origin = position + normal * (OFF_FACE * radius);
+    let open = (0..PART_RAYS)
+        .filter(|&k| {
+            let direction = (normal + ray_direction(k, PART_RAYS, turn)).normalize_or(normal);
+            !crown.blocked(origin, direction, REFERENCE_OCCLUSION_RANGE as f32 * radius)
+        })
+        .count();
+    open as f32 / PART_RAYS as f32
 }
 
 /// What one point of a placement found.
 #[derive(Clone, Copy)]
 struct Point {
     position: Vec3,
-    occlusion: f64,
+    /// The share of the indirect light hidden from it.
+    hidden: f64,
     weight: f64,
 }
 
@@ -225,7 +246,7 @@ fn fit(points: impl Iterator<Item = Point> + Clone, centre: Vec3, radius: f32) -
     let (mut weight, mut mean, mut middle) = (0.0f64, 0.0f64, [0.0f64; 3]);
     for p in points.clone() {
         weight += p.weight;
-        mean += p.weight * p.occlusion;
+        mean += p.weight * p.hidden;
         for (sum, x) in middle.iter_mut().zip(place(&p)) {
             *sum += p.weight * x;
         }
@@ -242,7 +263,7 @@ fn fit(points: impl Iterator<Item = Point> + Clone, centre: Vec3, radius: f32) -
         let from: [f64; 3] = std::array::from_fn(|k| x[k] - middle[k]);
         let share = p.weight / weight;
         for r in 0..3 {
-            slope[r] += share * from[r] * (p.occlusion - mean);
+            slope[r] += share * from[r] * (p.hidden - mean);
             for c in 0..3 {
                 spread[r][c] += share * from[r] * from[c];
             }
@@ -265,7 +286,7 @@ fn fit(points: impl Iterator<Item = Point> + Clone, centre: Vec3, radius: f32) -
     Some((at_centre, gradient))
 }
 
-/// The sky the crown of a plant hides from each of `placements` (of `prototypes`, in their order)
+/// The indirect light a plant hides from each of `placements` (of `prototypes`, in their order)
 /// and from the plant as a whole, whose bounding sphere is `sphere`.
 pub fn plant_sky(prototypes: &[SkyPrototype], placements: &[ComposedPlacement], sphere: ([f32; 3], f32)) -> PlantSky {
     let radius = sphere.1;
@@ -284,19 +305,26 @@ pub fn plant_sky(prototypes: &[SkyPrototype], placements: &[ComposedPlacement], 
                     let position = placed.turn * point + placed.offset;
                     let normal = (normals * normal).normalize_or_zero();
                     let turn = ((index * POINTS + i) as f64 * 0.618_033_988_75).fract() as f32;
-                    let (mut sky, mut seen) = (0.0f32, 0.0f32);
+                    // The sky seen, and how much of the point is seen from its front and its back.
+                    let (mut sky, mut front, mut back) = (0.0f32, 0.0f32, 0.0f32);
                     for k in 0..RAYS {
-                        let direction = ray_direction(k, turn);
+                        let direction = ray_direction(k, RAYS, turn);
                         let facing = normal.dot(direction);
                         let off = normal * (OFF_FACE * radius).copysign(facing);
                         if !crown.blocked(position + off, direction, REACH * radius) {
                             sky += 1.0 + 2.0 * direction.y;
-                            seen += 2.0 * facing.abs();
+                            front += 2.0 * facing.max(0.0);
+                            back += 2.0 * (-facing).max(0.0);
                         }
                     }
+                    // Each side's part occlusion, by how much that side is seen.
+                    let sides = [part_open(&crown, position, normal, radius, turn), part_open(&crown, position, -normal, radius, turn)];
+                    let seen = front + back;
+                    let parts = if seen > 0.0 { (sides[0] * front + sides[1] * back) / seen } else { 0.5 * (sides[0] + sides[1]) };
+                    let crown_light = crown_sky_light(1.0 - (sky / RAYS as f32).clamp(0.0, 1.0));
                     Point {
                         position,
-                        occlusion: f64::from(1.0 - (sky / RAYS as f32).clamp(0.0, 1.0)),
+                        hidden: f64::from(1.0 - parts * crown_light),
                         weight: (f64::from(seen) / RAYS as f64 + BURIED) * area,
                     }
                 })
@@ -394,7 +422,7 @@ mod tests {
         plant_sky(&[SkyPrototype::new(proto)], placements, ([0.0; 3], radius))
     }
 
-    /// The occlusion a plane gives at a point.
+    /// The hidden share a plane gives at a point.
     fn at(plane: [f32; 4], p: Vec3) -> f32 {
         Vec3::new(plane[0], plane[1], plane[2]).dot(p) + plane[3]
     }
@@ -434,9 +462,11 @@ mod tests {
         let mean = |values: &[f32]| values.iter().sum::<f32>() / values.len() as f32;
         let (inner, outer, inward) = (mean(&inner), mean(&outer), mean(&inward));
         println!("occlusion {inner:.3} inside, {outer:.3} at the rim, falling {inward:.3} a radius outward");
-        assert!(inner > 0.65, "{inner} inside");
-        assert!(outer < inner - 0.1, "{outer} at the rim, {inner} inside");
-        assert!(inward > 0.06, "the occlusion falls outward by {inward}");
+        // The sky alone hides `1 - CROWN_SKY_FLOOR` of the light of a point that sees none; the
+        // parts around hide more.
+        assert!(inner > 0.45, "{inner} inside");
+        assert!(outer < inner - 0.05, "{outer} at the rim, {inner} inside");
+        assert!(inward > 0.035, "what is hidden falls outward by {inward}");
         // Lighter at its top than at its bottom.
         assert!(sky.plant[1] < 0.0, "{:?}", sky.plant);
     }
@@ -488,15 +518,17 @@ mod tests {
     }
 
     /// The near plant and its impostor agree: over the surfaces parallel views from around the plant
-    /// see (an atlas's texels), what the placements' fits scale the sky's light by is, on average,
-    /// what the bake's own measure gives there (rays through every triangle, in random directions
-    /// of their own), and so is the proxy's.
+    /// see (an atlas's texels), the occlusion the placements' fits leave is, on average, what the
+    /// bake's own measures give there (part occlusion and sky rays through every triangle, in random
+    /// directions of their own), and so is the proxy's.
     #[test]
     fn the_fit_s_mean_light_is_the_impostor_bake_s() {
         const VIEWS: usize = 12;
         const SIDE: usize = 24;
         // An atlas texel's: 12 rays a sample, 9 samples.
         const TEXEL_RAYS: usize = 108;
+        // 6 part occlusion rays a sample and 9 samples.
+        const TEXEL_PART_RAYS: usize = 54;
         let (branch, placements) = ball();
         let radius = CROWN + BRANCH;
         let sky = sky_of(&branch, &placements, radius);
@@ -506,6 +538,7 @@ mod tests {
         let prototypes = [SkyPrototype::new(&branch)];
         let mut numbers = Numbers(23);
         let (mut count, mut baked, mut near, mut proxy, mut squares) = (0usize, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        let mut parts = 0.0f64;
         for view in 0..VIEWS {
             let y = 1.0 - (2 * view + 1) as f32 / VIEWS as f32;
             let (level, around) = ((1.0 - y * y).sqrt(), view as f32 * 2.399_963);
@@ -527,21 +560,34 @@ mod tests {
                         open += 1.0 + 2.0 * direction.y;
                     }
                 }
-                let wants = f64::from(crown_sky_light(1.0 - open / TEXEL_RAYS as f32));
+                let seen_side = if normal.dot(towards) < 0.0 { -normal } else { normal };
+                let mut unblocked = 0usize;
+                for _ in 0..TEXEL_PART_RAYS {
+                    let direction = (seen_side + numbers.direction()).normalize_or(seen_side);
+                    let off = seen_side * (OFF_FACE * radius);
+                    let reach = REFERENCE_OCCLUSION_RANGE as f32 * radius;
+                    unblocked += usize::from(whole.intersect(point + off, direction, 0.0, reach, u32::MAX).is_none());
+                }
+                let part = unblocked as f64 / TEXEL_PART_RAYS as f64;
+                parts += part;
+                let wants = part * f64::from(crown_sky_light(1.0 - open / TEXEL_RAYS as f32));
                 let placed = Placed::new(&prototypes, &placements[owner]).expect("placed");
-                let got = f64::from(crown_sky_light(at(planes[owner], placed.back * (point - placed.offset))));
+                // As `vg_shade.wgsl` scales a material's occlusion.
+                let got = f64::from(1.0 - at(planes[owner], placed.back * (point - placed.offset)).clamp(0.0, 1.0));
                 count += 1;
                 baked += wants;
                 near += got;
-                proxy += f64::from(crown_sky_light(at(sky.plant, point)));
+                proxy += f64::from(1.0 - at(sky.plant, point).clamp(0.0, 1.0));
                 squares += (got - wants).powi(2);
             }
         }
         assert!(count > 1000, "{count} surfaces seen");
         let n = count as f64;
         let (baked, near, proxy, error) = (baked / n, near / n, proxy / n, (squares / n).sqrt());
-        println!("mean light: baked {baked:.4}, near {near:.4}, proxy {proxy:.4}; {error:.4} rms a surface, {count} surfaces");
+        let parts = parts / n;
+        println!("mean light: baked {baked:.4}, near {near:.4}, proxy {proxy:.4}; {error:.4} rms a surface, parts open {parts:.4}, {count} surfaces");
         assert!(baked < 0.75, "the ball hides sky: {baked}");
+        assert!(parts < 0.93, "the parts hide light of each other: {parts}");
         assert!((near - baked).abs() < 0.04, "near {near}, baked {baked}");
         assert!((proxy - baked).abs() < 0.05, "proxy {proxy}, baked {baked}");
         assert!(error < 0.14, "{error} rms");
