@@ -78,6 +78,8 @@ pub struct MeshesHostPart {
     render_scale: f32,
     /// What the Problems panel says about the settings.
     findings: crate::settings_findings::SettingsFindings,
+    /// What the Problems panel says about LOD levels that cannot be drawn.
+    lod_findings: crate::lod_findings::LodFindings,
     /// The ray-traced scene, made on the first frame (the renderer's
     /// device says whether it has ray queries).
     ray_scene: RayScene,
@@ -104,6 +106,7 @@ impl MeshesHostPart {
             settings_override: None,
             render_scale: 1.0,
             findings: Default::default(),
+            lod_findings: Default::default(),
             ray_scene: RayScene::Pending,
             skin_cache: None,
             sync_micros: [0; 2],
@@ -242,6 +245,23 @@ impl RenderHostPart for MeshesHostPart {
         let skins = crate::skin_cache::SkinCache::new(device.clone());
         let skin_buffers = skins.derivation();
         self.skin_cache = Some(skins);
+        let lod = AuthoredLodSelection::new(
+            device,
+            AuthoredLodKeys {
+                owners,
+                generations,
+                hidden,
+                transforms,
+                level_handles: BufferKey::of("lod_component_levels::handles"),
+                levels: BufferKey::of("lod_component_levels"),
+                camera: helio_core::CAMERA_BUFFER_KEY,
+            },
+            Some(mirror.clone()),
+            // Pulsar's derivations record into one encoder: they share
+            // one staging pool.
+            engine_backend::gpu::Uploads::new(device),
+        );
+        self.lod_findings.watch(lod.levels());
         vec![
             // The skin cache's buffers, for the drawers (updated before the
             // frame, in `publish_frame`).
@@ -251,22 +271,7 @@ impl RenderHostPart for MeshesHostPart {
             self.impostors.mean_derivation(device),
             self.owned_geometry.derivation(device),
             self.virtual_geometry.instances_derivation(device),
-            Box::new(AuthoredLodSelection::new(
-                device,
-                AuthoredLodKeys {
-                    owners,
-                    generations,
-                    hidden,
-                    transforms,
-                    level_handles: BufferKey::of("lod_component_levels::handles"),
-                    levels: BufferKey::of("lod_component_levels"),
-                    camera: helio_core::CAMERA_BUFFER_KEY,
-                },
-                Some(mirror.clone()),
-                // Pulsar's derivations record into one encoder: they share
-                // one staging pool.
-                engine_backend::gpu::Uploads::new(device),
-            )),
+            Box::new(lod),
         ]
     }
 
@@ -309,6 +314,10 @@ impl RenderHostPart for MeshesHostPart {
                 clade.enabled,
                 self.owned_geometry.wants_plants(),
             );
+            {
+                profiling::profile_scope!("lod.findings");
+                self.lod_findings.update(&scene.world);
+            }
             {
                 profiling::profile_scope!("impostors.sync");
                 let started = std::time::Instant::now();

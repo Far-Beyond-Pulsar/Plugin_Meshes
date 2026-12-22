@@ -54,7 +54,9 @@ pub struct MeshSectionDraw {
     /// The mesh's material slot (an index of its
     /// [`crate::mesh_materials::MeshMaterialRows`]).
     pub material_slot: u32,
-    pub _pad: u32,
+    /// The slot's [`material_key`]: what an authored LOD level's sections are
+    /// matched to the mesh's by; 0 for none.
+    pub material_key: u32,
     /// The section's own local bounding sphere (a tile, [`crate::mesh_tiling`]);
     /// a zero radius means the instance's.
     pub bounds: [f32; 4],
@@ -70,10 +72,22 @@ impl From<&MeshSection> for MeshSectionDraw {
             first_index: section.first_index,
             index_count: section.index_count,
             material_slot: section.material_slot,
-            _pad: 0,
+            material_key: 0,
             bounds: [0.0; 4],
         }
     }
+}
+
+/// A material slot's identity across the files of one mesh (its authored LOD
+/// levels): a hash of the slot's name, the source material's. 0 for none.
+pub fn material_key(name: &str) -> u32 {
+    if name.is_empty() {
+        return 0;
+    }
+    let hash = name.bytes().fold(0x811c_9dc5_u32, |hash, byte| {
+        (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+    });
+    hash.max(1)
 }
 
 /// The derived per-instance draw data; see the module doc.
@@ -119,6 +133,11 @@ impl StaticMeshDraw {
             .iter()
             .enumerate()
             .map(|(index, section)| MeshSectionDraw {
+                material_key: mesh
+                    .material_slots
+                    .slots
+                    .get(section.material_slot as usize)
+                    .map_or(0, |slot| material_key(&slot.name)),
                 bounds: tiles
                     .as_ref()
                     .map_or([0.0; 4], |tiles| tiles.spheres[index]),
