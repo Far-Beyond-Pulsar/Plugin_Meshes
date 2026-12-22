@@ -23,7 +23,7 @@ use serde_json::Value;
 use skeletal_assets::diagnostics::Diagnostic;
 use std::collections::HashMap;
 
-use crate::components::{MeshGeometryKey, MeshSectionDraw, StaticMeshDraw};
+use crate::components::{MeshGeometryKey, StaticMeshDraw};
 use crate::mesh_cache::MeshSection;
 
 /// The skinned mesh's class name: its records and the animator's lookup.
@@ -473,27 +473,21 @@ fn skeletal_mesh_draw_dispatch(
 ) {
     // SAFETY: SceneDB invokes the registration only for this component id.
     let component = unsafe { &*(data as *const SkeletalMeshComponent) };
-    let sections = component
-        .mesh_sections
-        .iter()
-        .map(|section| MeshSectionDraw {
-            first_index: section.first_index,
-            index_count: section.index_count,
-            material_slot: 0,
-            _pad: 0,
-            bounds: [0.0; 4],
-        })
-        .collect::<Vec<_>>();
-    let draw = StaticMeshDraw {
-        bounds_local: component.bounds_local,
+    pulsar_scenedb::gpu::write_derived_row(mirror, row, &skinned_draw(component), is_new_insert);
+}
+
+/// The draw data for the skinned `mesh`: each section with its own slot's
+/// material row.
+fn skinned_draw(mesh: &SkeletalMeshComponent) -> StaticMeshDraw {
+    StaticMeshDraw {
+        bounds_local: mesh.bounds_local,
         flags: helio_mesh_api::INSTANCE_FLAG_MOVABLE | helio_mesh_api::INSTANCE_FLAG_SKINNED,
         // Skinned meshes are never virtual geometry.
         vg_asset: [0; 4],
         // Nor do they have impostors.
         impostor: [0; 4],
-        sections,
-    };
-    pulsar_scenedb::gpu::write_derived_row(mirror, row, &draw, is_new_insert);
+        sections: mesh.mesh_sections.iter().map(Into::into).collect(),
+    }
 }
 
 fn skeletal_mesh_draw_clear(mirror: &pulsar_scenedb::gpu::GpuMirrorHandle, row: u32) {
@@ -657,6 +651,25 @@ mod authority_tests {
             [identity, identity],
             "then the previous pose's"
         );
+    }
+
+    /// The scene join draws a section with the row its `material_slot` names.
+    #[test]
+    fn each_section_of_a_skinned_mesh_draws_with_its_own_slot() {
+        let mut mesh = SkeletalMeshComponent::default();
+        mesh.mesh_sections = [(0, 3, 2), (3, 6, 0), (9, 3, 1)]
+            .map(|(first_index, index_count, material_slot)| MeshSection {
+                first_index,
+                index_count,
+                material_slot,
+            })
+            .to_vec();
+        let drawn: Vec<_> = skinned_draw(&mesh)
+            .sections
+            .iter()
+            .map(|s| (s.first_index, s.index_count, s.material_slot))
+            .collect();
+        assert_eq!(drawn, [(0, 3, 2), (3, 6, 0), (9, 3, 1)]);
     }
 
     /// Every section of a skinned mesh draws with its own slot's material: a
