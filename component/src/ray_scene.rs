@@ -826,6 +826,9 @@ impl WorldRayScene {
         dirty: &mut HashSet<Entity>,
         moved: &mut HashSet<Entity>,
     ) {
+        // Traced skinned meshes written without a new mesh: their pose may
+        // have moved their bounds.
+        let mut posed = Vec::new();
         let complete = match self.cursors.as_mut() {
             None => false,
             Some(cursors) => {
@@ -841,9 +844,10 @@ impl WorldRayScene {
                     read(&mut cursors.mesh_materials),
                     read(&mut cursors.owners),
                 ];
-                // A skinned mesh's pose changes reach it through the skin
-                // cache; its journal still says when it was added, removed
-                // or re-pointed at another mesh (re-evaluated: cheap).
+                // A skinned mesh's vertices reach it through the skin cache;
+                // its journal says when it was added, removed or re-pointed
+                // at another mesh (re-evaluated: cheap) and when a pose may
+                // have moved its bounds.
                 let skeletal = read(&mut cursors.skeletal);
                 let materials = read(&mut cursors.materials);
                 // A space slot assigned or taken moves the meshes below
@@ -857,7 +861,7 @@ impl WorldRayScene {
                 if complete {
                     dirty.extend(own.into_iter().flatten());
                     for entity in skeletal {
-                        // A pose alone changes nothing here: only a new mesh
+                        // A pose alone changes only the bounds: a new mesh
                         // (or one not traced yet) re-evaluates.
                         let geometry = world
                             .get::<SkeletalMeshComponent>(entity)
@@ -871,6 +875,8 @@ impl WorldRayScene {
                         };
                         if geometry.is_none() || traced != geometry {
                             dirty.insert(entity);
+                        } else if let Some(mesh) = world.get::<SkeletalMeshComponent>(entity) {
+                            posed.push((entity, mesh.bounds_local));
                         }
                     }
                     for entity in placed.into_iter().flatten() {
@@ -897,6 +903,9 @@ impl WorldRayScene {
                 complete
             }
         };
+        for (entity, bounds_local) in posed {
+            self.rebound(entity, bounds_local);
+        }
         if !complete {
             // A first frame or a journal overflow: every mesh, from a scan.
             self.cursors = Some(Cursors::open(world));
@@ -1479,6 +1488,20 @@ impl WorldRayScene {
             culled: false,
             skinned: false,
         })
+    }
+
+    /// The traced mesh `entity`'s mesh-space bounds are now `bounds_local`:
+    /// move its bounding sphere and re-test its culling.
+    fn rebound(&mut self, entity: Entity, bounds_local: [f32; 4]) {
+        let Some(Ok(traced)) = self.entries.get_mut(&entity).map(|e| &mut e.state) else {
+            return;
+        };
+        if traced.bounds_local == bounds_local {
+            return;
+        }
+        traced.bounds_local = bounds_local;
+        (traced.center, traced.radius) = world_sphere(traced.world, bounds_local);
+        self.cull(entity);
     }
 
     /// Re-place the traced mesh `entity` after a transform change above it.

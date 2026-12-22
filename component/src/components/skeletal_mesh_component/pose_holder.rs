@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use helio_component::skinning::SkeletalPose;
 use pulsar_scenedb::{Entity, World};
+use skeletal_assets::runtime::pose::keep_scale;
 
 use super::SkeletalMeshComponent;
 
@@ -82,9 +83,8 @@ impl SkeletalMeshComponent {
         let owned: Vec<(usize, glam::Mat4)> = bones
             .iter()
             .map(|(bone, m)| {
-                let (scale, _, _) = matrices[*bone].to_scale_rotation_translation();
                 let placed = glam::Mat4::from_cols_array_2d(m);
-                (*bone, placed * glam::Mat4::from_scale(scale))
+                (*bone, keep_scale(placed, matrices[*bone]))
             })
             .collect();
         let drawn = skeleton
