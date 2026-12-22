@@ -262,7 +262,7 @@ pub fn render(plant: &Plant, cam: &Camera, w: u32, h: u32, ss: u32, light: &Ligh
 }
 
 /// The `i`-th offset of the R2 sequence in -0.5..0.5 (a low-discrepancy pixel jitter).
-fn r2(i: u32) -> [f32; 2] {
+pub(crate) fn r2(i: u32) -> [f32; 2] {
     const G: f64 = 1.324_717_957_244_746;
     let (a1, a2) = (1.0 / G, 1.0 / (G * G));
     let x = (0.5 + a1 * i as f64).fract() as f32 - 0.5;
@@ -345,7 +345,7 @@ pub fn render_temporal(plant_for: &(dyn Fn(u32) -> Plant + Sync), cam: &Camera, 
 }
 
 /// A hash of a sample and a frame in 0..1 (the threshold of hashed alpha).
-fn sample_hash(x: u32, y: u32, seed: u32) -> f32 {
+pub(crate) fn sample_hash(x: u32, y: u32, seed: u32) -> f32 {
     let mut h = x.wrapping_mul(0x8da6_b343) ^ y.wrapping_mul(0xd816_3841) ^ seed.wrapping_mul(0xcb1a_b31f);
     h ^= h >> 15;
     h = h.wrapping_mul(0x2c1b_3c6d);
@@ -357,7 +357,7 @@ fn sample_hash(x: u32, y: u32, seed: u32) -> f32 {
 
 /// Rasterises `plant` at `w * ss` x `h * ss` samples moved by `jitter` pixels: the depth (view
 /// distance along the forward axis, infinite where nothing is drawn) and lit colour of each sample.
-fn raster(plant: &Plant, cam: &Camera, w: u32, h: u32, ss: u32, light: &Light, jitter: [f32; 2]) -> (Vec<f32>, Vec<[f32; 3]>) {
+pub(crate) fn raster(plant: &Plant, cam: &Camera, w: u32, h: u32, ss: u32, light: &Light, jitter: [f32; 2]) -> (Vec<f32>, Vec<[f32; 3]>) {
     let frame_seed = jitter[0].to_bits() ^ jitter[1].to_bits().rotate_left(16);
     let (sw, sh) = (w * ss, h * ss);
     let f = cam.forward();

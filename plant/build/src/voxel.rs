@@ -6,11 +6,21 @@
 //! `depth[k] * |d[k]|`, and a ray crossing part of the cell meets its share by length, so
 //! neighbouring cells add up with neither gaps nor double cover. A triangle level must turn a
 //! dropped leaf's area into a larger leaf elsewhere; a cell keeps the area where it was.
+//!
+//! What a cell looks like is its [`Look`] ([`look`]). [`hybrid`] makes levels of cells and
+//! triangles together, [`draw`] draws them, [`score`] says how far a picture's local contrast is off.
+
+pub mod draw;
+pub mod hybrid;
+pub mod look;
+pub mod score;
 
 use std::collections::BTreeMap;
 
-use crate::fidelity::V3;
+use crate::fidelity::{Material, Proto, V3};
 use crate::picture::Triangles;
+use crate::skeleton::{cross, dot, sub, unit};
+use look::{outer, own_axes, Look};
 
 /// Samples along a cell's side; a face's samples are the bits of a `u64`.
 const SAMPLES: i32 = 8;
@@ -31,6 +41,93 @@ pub struct Voxels {
     /// The corner of cell (0, 0, 0).
     pub origin: V3,
     pub cells: Vec<Voxel>,
+    /// One a cell; empty for cells made from positions alone ([`Voxels::of`]).
+    pub looks: Vec<Look>,
+}
+
+/// A sample of a triangle on one face grid.
+struct Sample {
+    at: [i32; 3],
+    axis: usize,
+    /// Its bit among the face's.
+    bit: u32,
+    /// The corners' weights.
+    weights: [f32; 3],
+}
+
+/// Every sample a triangle covers, seen along each axis in turn.
+fn sampled(t: &[V3; 3], origin: V3, cell: f32, to: &mut impl FnMut(Sample)) {
+    let fine = cell / SAMPLES as f32;
+    for axis in 0..3 {
+        let (b, c) = ((axis + 1) % 3, (axis + 2) % 3);
+        // Samples lie at whole numbers.
+        let p = t.map(|q| [(q[b] - origin[b]) / fine - 0.5, (q[c] - origin[c]) / fine - 0.5, (q[axis] - origin[axis]) / cell]);
+        let twice = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[1][1] - p[0][1]) * (p[2][0] - p[0][0]);
+        if twice.abs() < 1e-9 {
+            continue;
+        }
+        let range = |k: usize| (p.iter().map(|q| q[k]).fold(f32::MAX, f32::min).ceil() as i32, p.iter().map(|q| q[k]).fold(f32::MIN, f32::max).floor() as i32);
+        let ((x0, x1), (y0, y1)) = (range(0), range(1));
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let (fx, fy) = (x as f32, y as f32);
+                let w0 = ((p[1][0] - fx) * (p[2][1] - fy) - (p[1][1] - fy) * (p[2][0] - fx)) / twice;
+                let w1 = ((p[2][0] - fx) * (p[0][1] - fy) - (p[2][1] - fy) * (p[0][0] - fx)) / twice;
+                let w2 = 1.0 - w0 - w1;
+                if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
+                    continue;
+                }
+                let mut at = [0; 3];
+                at[axis] = (w0 * p[0][2] + w1 * p[1][2] + w2 * p[2][2]).floor() as i32;
+                at[b] = x.div_euclid(SAMPLES);
+                at[c] = y.div_euclid(SAMPLES);
+                to(Sample { at, axis, bit: (y.rem_euclid(SAMPLES) * SAMPLES + x.rem_euclid(SAMPLES)) as u32, weights: [w0, w1, w2] });
+            }
+        }
+    }
+}
+
+fn depth(bits: u64) -> f32 {
+    -(1.0 - (bits.count_ones() as f32 / 64.0).min(FULL)).ln()
+}
+
+/// Every sample of `form` that `materials` draw: where, the area it stands for (in samples), its
+/// shading normal, its albedo, and whether it is foliage.
+fn drawn(form: &Proto, materials: &[Material], foliage: &[bool], origin: V3, cell: f32, to: &mut impl FnMut(Sample, f32, V3, V3, bool)) {
+    for (t, &m) in form.tris.iter().zip(&form.tri_material) {
+        let v = t.map(|i| form.verts[i as usize]);
+        let Some(flat) = unit(cross(sub(v[1].p, v[0].p), sub(v[2].p, v[0].p))) else { continue };
+        // A surface is sampled along each axis as often as it faces it.
+        let area = 1.0 / flat.iter().map(|x| x.abs()).sum::<f32>();
+        let (material, leafy) = (materials.get(m as usize), foliage.get(m as usize).copied().unwrap_or(false));
+        sampled(&v.map(|v| v.p), origin, cell, &mut |s| {
+            let mean = |of: [f32; 3]| of.iter().zip(s.weights).map(|(x, w)| x * w).sum::<f32>();
+            let (mut albedo, tint) = ([1.0f32; 3], material.map_or([0.5; 3], |m| m.tint));
+            if let Some(texture) = material.and_then(|m| m.albedo.as_ref()) {
+                let [r, g, b, a] = texture.sample([mean(v.map(|v| v.uv[0])), mean(v.map(|v| v.uv[1]))]);
+                if material.and_then(|m| m.alpha_cutoff).is_some_and(|cutoff| a < cutoff) {
+                    return;
+                }
+                albedo = [r, g, b];
+            }
+            let n = unit(std::array::from_fn(|k| mean(v.map(|v| v.n[k])))).unwrap_or(flat);
+            to(s, area, n, std::array::from_fn(|k| albedo[k] * tint[k]), leafy);
+        });
+    }
+}
+
+/// What the samples of a form say about one cell.
+#[derive(Default)]
+struct Gathered {
+    faces: [u64; 3],
+    /// Surface area, in samples.
+    area: f32,
+    leafy: f32,
+    albedo: V3,
+    /// Normals' outer products, then the axes read from them and the area seen along each.
+    second: [f32; 6],
+    axes: [V3; 3],
+    across: V3,
 }
 
 impl Voxels {
@@ -38,44 +135,38 @@ impl Voxels {
         let mut origin = [f32::MAX; 3];
         form.each(&mut |t| t.iter().for_each(|p| (0..3).for_each(|k| origin[k] = origin[k].min(p[k]))));
         let mut faces: BTreeMap<[i32; 3], [u64; 3]> = BTreeMap::new();
-        let fine = cell / SAMPLES as f32;
-        form.each(&mut |t| {
-            for axis in 0..3 {
-                let (b, c) = ((axis + 1) % 3, (axis + 2) % 3);
-                // Samples lie at whole numbers.
-                let p = t.map(|q| [(q[b] - origin[b]) / fine - 0.5, (q[c] - origin[c]) / fine - 0.5, (q[axis] - origin[axis]) / cell]);
-                let twice = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[1][1] - p[0][1]) * (p[2][0] - p[0][0]);
-                if twice.abs() < 1e-9 {
-                    continue;
-                }
-                let range = |k: usize| (p.iter().map(|q| q[k]).fold(f32::MAX, f32::min).ceil() as i32, p.iter().map(|q| q[k]).fold(f32::MIN, f32::max).floor() as i32);
-                let ((x0, x1), (y0, y1)) = (range(0), range(1));
-                for y in y0..=y1 {
-                    for x in x0..=x1 {
-                        let (fx, fy) = (x as f32, y as f32);
-                        let w0 = ((p[1][0] - fx) * (p[2][1] - fy) - (p[1][1] - fy) * (p[2][0] - fx)) / twice;
-                        let w1 = ((p[2][0] - fx) * (p[0][1] - fy) - (p[2][1] - fy) * (p[0][0] - fx)) / twice;
-                        let w2 = 1.0 - w0 - w1;
-                        if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
-                            continue;
-                        }
-                        let mut at = [0; 3];
-                        at[axis] = (w0 * p[0][2] + w1 * p[1][2] + w2 * p[2][2]).floor() as i32;
-                        at[b] = x.div_euclid(SAMPLES);
-                        at[c] = y.div_euclid(SAMPLES);
-                        faces.entry(at).or_default()[axis] |= 1u64 << (y.rem_euclid(SAMPLES) * SAMPLES + x.rem_euclid(SAMPLES));
-                    }
-                }
+        form.each(&mut |t| sampled(&t, origin, cell, &mut |s| faces.entry(s.at).or_default()[s.axis] |= 1u64 << s.bit));
+        Self { cell, origin, cells: faces.into_iter().map(|(at, f)| Voxel { at, depth: f.map(depth) }).collect(), looks: Vec::new() }
+    }
+
+    /// [`Self::of`] with each cell's [`Look`], what `materials` cut out left out. `foliage[m]`:
+    /// whether material `m` is foliage.
+    pub fn seen(form: &Proto, materials: &[Material], foliage: &[bool], cell: f32) -> Self {
+        let mut origin = [f32::MAX; 3];
+        form.each(&mut |t| t.iter().for_each(|p| (0..3).for_each(|k| origin[k] = origin[k].min(p[k]))));
+        let mut cells: BTreeMap<[i32; 3], Gathered> = BTreeMap::new();
+        drawn(form, materials, foliage, origin, cell, &mut |s, area, n, albedo, leafy| {
+            let c = cells.entry(s.at).or_default();
+            c.faces[s.axis] |= 1u64 << s.bit;
+            c.area += area;
+            c.leafy += if leafy { area } else { 0.0 };
+            c.albedo = std::array::from_fn(|k| c.albedo[k] + area * albedo[k]);
+            c.second = std::array::from_fn(|k| c.second[k] + area * outer(n)[k]);
+        });
+        cells.values_mut().for_each(|c| c.axes = own_axes(c.second.map(|x| x / c.area)));
+        drawn(form, materials, foliage, origin, cell, &mut |s, area, n, _, _| {
+            if let Some(c) = cells.get_mut(&s.at) {
+                c.across = std::array::from_fn(|k| c.across[k] + area * dot(n, c.axes[k]).abs());
             }
         });
-        let depth = |bits: u64| -(1.0 - (bits.count_ones() as f32 / 64.0).min(FULL)).ln();
-        Self { cell, origin, cells: faces.into_iter().map(|(at, f)| Voxel { at, depth: f.map(depth) }).collect() }
+        let looks = cells.values().map(|c| Look::new(c.albedo.map(|x| x / c.area), c.leafy / c.area, c.axes, c.across.map(|x| x / c.area))).collect();
+        Self { cell, origin, cells: cells.into_iter().map(|(at, c)| Voxel { at, depth: c.faces.map(depth) }).collect(), looks }
     }
 
     /// The optical depth met by the ray through every sample of an image (`columns` x `rows` samples
     /// `sample` apart from `corner`, on the axes `u` and `v`).
     pub fn depths(&self, (u, v, corner): (V3, V3, [f32; 2]), sample: f32, columns: usize, rows: usize) -> Vec<f32> {
-        let d = crate::skeleton::cross(u, v);
+        let d = cross(u, v);
         let mut out = vec![0f32; columns * rows];
         let half: [f32; 2] = [u, v].map(|a| 0.5 * self.cell * a.iter().map(|x| x.abs()).sum::<f32>());
         for c in &self.cells {
@@ -114,7 +205,7 @@ impl Voxels {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fidelity::{Proto, Vertex};
+    use crate::fidelity::Vertex;
 
     /// A square facing z covers half of a cell's face: half the light is stopped along z, none along
     /// x or y, and the rays through the cell agree.
