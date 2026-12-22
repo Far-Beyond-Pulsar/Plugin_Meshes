@@ -108,6 +108,40 @@ pub const INSTANCE_FLAG_NO_OCCLUSION: u32 = 1 << 19;
 /// have drawn the geometry (the stored foliage: a plant past its cluster budget, or whose geometry is not resident).
 pub const INSTANCE_FLAG_IMPOSTOR_ALONE: u32 = 1 << 20;
 
+/// The instance can be cut away (the static mesh component's `cut_away`
+/// property, written by its draw rows): the G-buffer and forward drawers
+/// discard its fragments inside its box ([`MeshCutAway`], [`MESH_CUT_AWAY`]).
+/// Only the camera's surface is cut: shadows, rays and picking keep the whole
+/// mesh. Such an instance draws classically (no virtual geometry, no impostor,
+/// which do not test the box).
+pub const INSTANCE_FLAG_CUT_AWAY: u32 = 1 << 21;
+
+/// Raster flag (in [`crate::DrawSegment::raster_flags`]) of a segment whose
+/// instances can be cut away ([`INSTANCE_FLAG_CUT_AWAY`]): only its pipelines
+/// hold the box test, so every other draw keeps early depth. The object batch
+/// sets it (`SEGMENT_RASTER_CUT_AWAY` in the `mesh_object_row` snippet).
+pub const RASTER_FLAG_CUT_AWAY: u32 = 1 << 13;
+
+/// The override constant the drawers' shaders gate the box test on.
+pub const CUT_AWAY_CONSTANT: &str = "MESH_CUT_AWAY";
+
+/// One mesh instance's cut-away box, in the mesh's own space (before the
+/// object's transform). A zero box cuts nothing. `MeshCutAway` in the
+/// `mesh_draw_rows` snippet.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct MeshCutAway {
+    pub center: [f32; 3],
+    pub _pad0: u32,
+    pub half_extent: [f32; 3],
+    pub _pad1: u32,
+}
+
+/// Per mesh instance (the mesh component's entity row, an instance row's
+/// `mesh_id`): its [`MeshCutAway`].
+pub const MESH_CUT_AWAY: helio_core::BufferContract<MeshCutAway> =
+    helio_core::BufferContract::new("static_mesh_draw_cut_away");
+
 /// Bit offset of the coordinate-space id within [`GpuInstanceData::flags`].
 ///
 /// # Coordinate spaces

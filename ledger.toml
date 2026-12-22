@@ -69,6 +69,20 @@ test = "plugins/vendor/meshes/tests/scene_join_rows.rs"
 status = "verified"
 
 [[schema]]
+type = "StaticMeshCut"
+path = "meshes_component::components::static_mesh_draw::StaticMeshCut"
+buffers = ["static_mesh_draw_cut_away"]
+clears_on_remove = true
+releases_var_len = false
+registered = true
+writer = "StaticMeshComponent's third GPU registration (its cut-away box, zero while not cut away), on every insert, write, removal and replay"
+owner = "meshes_component::components::static_mesh_draw"
+disposition = "keep: the box the G-buffer and forward drawers cut a mesh by (Pulsar-Native#2464); a row of its own so the skinned mesh's draw row needs none"
+target_contract = "Pulsar-Native#2464; .agents/RENDER_GRAPH.md"
+test = "plugins/vendor/meshes/tests/scene_join_rows.rs"
+status = "verified"
+
+[[schema]]
 type = "MeshMaterialRows"
 path = "meshes_component::mesh_materials::MeshMaterialRows"
 buffers = ["mesh_material_rows"]
@@ -241,6 +255,16 @@ consumers = ["meshes_component", "meshes_plugin"]
 owner = "meshes_component::components::static_mesh_draw"
 disposition = "keep: a mesh instance's local bounds; the scene join transforms them for culling"
 target_contract = "Phase 2; 03-gpu-reflection-and-rendering.md"
+test = "plugins/vendor/meshes/tests/scene_join_rows.rs"
+status = "verified"
+
+[[buffer]]
+key = "static_mesh_draw_cut_away"
+producers = ["StaticMeshCut"]
+consumers = ["helio-pass-forward-lit", "helio-pass-gbuffer"]
+owner = "meshes_component::components::static_mesh_draw"
+disposition = "keep: a mesh instance's cut-away box (helio_mesh_api::MESH_CUT_AWAY), read by the drawers of the segments that can be cut"
+target_contract = "Pulsar-Native#2464; .agents/RENDER_GRAPH.md"
 test = "plugins/vendor/meshes/tests/scene_join_rows.rs"
 status = "verified"
 

@@ -15,6 +15,8 @@ pub(crate) enum Issue {
     Deforming,
     /// A slot is blended.
     Translucent,
+    /// The mesh can be cut away; an impostor cannot.
+    CutAway,
 }
 
 impl Issue {
@@ -31,6 +33,12 @@ impl Issue {
                 "No impostor: the mesh has a translucent slot",
                 "Impostors are baked for opaque surfaces only. Turn Impostor off for this mesh, \
                  or make the slot opaque.",
+            ),
+            Self::CutAway => (
+                "cut-away",
+                "No impostor: the mesh can be cut away",
+                "A cut-away mesh draws its triangles. Turn Impostor off for this mesh, or turn \
+                 Cut Away off.",
             ),
         };
         Finding::new(
@@ -69,6 +77,9 @@ impl Note {
                 < crate::impostor_host::OPAQUE_ALPHA
         }) {
             issues.push(Issue::Translucent);
+        }
+        if mesh.cut_away {
+            issues.push(Issue::CutAway);
         }
         Some(Self {
             asset: mesh.mesh_asset.as_str().to_owned(),

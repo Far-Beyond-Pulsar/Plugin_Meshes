@@ -208,7 +208,7 @@ fn the_feedback_pass_binds_far_fewer_storage_buffers() {
             .iter()
             .map(|entry| entry.binding)
             .collect();
-        assert_eq!(scene, [0, 1, 2, 3, 9, 10]);
+        assert_eq!(scene, [0, 1, 2, 3, 9, 10, 11]);
     }
 }
 
