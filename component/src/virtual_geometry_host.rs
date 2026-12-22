@@ -1149,7 +1149,10 @@ impl Build {
             format!("Prepare virtual geometry: {}", self.name),
             move |task| {
                 let result = self.run(task);
-                report_build(&self.name, result.as_ref().err().map(String::as_str));
+                // A cancelled build is not one that could not be made.
+                if !(result.is_err() && task.is_cancelled()) {
+                    report_build(&self.name, result.as_ref().err().map(String::as_str));
+                }
                 let _ = built.set(result?);
                 Ok(())
             },
@@ -1195,10 +1198,34 @@ pub fn jobs(
         .map_err(|_| format!("{} is outside the project", asset.display()))?
         .to_string_lossy()
         .replace('\\', "/");
+    mesh_jobs(task, StaticMeshComponent::for_mesh_asset(&relative))
+}
+
+/// What a placed mesh needs: cluster data for virtual geometry turned on for
+/// the instance.
+#[cfg(feature = "prepare")]
+pub fn placed_jobs(
+    task: &asset_preparation::TaskContext,
+    _project: &Path,
+    placed: &asset_preparation::Placed,
+) -> Result<Vec<asset_preparation::Job>, String> {
+    match crate::components::placed_static_mesh(placed, |mesh| mesh.virtual_geometry)? {
+        Some(mesh) => mesh_jobs(task, mesh),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// The cluster data `component`'s geometry is missing.
+#[cfg(feature = "prepare")]
+fn mesh_jobs(
+    task: &asset_preparation::TaskContext,
+    component: StaticMeshComponent,
+) -> Result<Vec<asset_preparation::Job>, String> {
+    let relative = component.mesh_asset.as_str().to_owned();
     task.set_phase(format!("{relative}: loading the mesh"));
     let mut world = World::new();
     let entity = world.spawn();
-    world.insert(entity, StaticMeshComponent::for_mesh_asset(&relative));
+    world.insert(entity, component);
     if !world.resolve_assets_blocking(Duration::from_secs(120)) {
         return Err(format!("{relative} did not load"));
     }
@@ -1259,6 +1286,10 @@ impl Build {
             return Ok(Arc::new(loaded));
         }
 
+    // The build itself runs to its end once started.
+    if task.is_cancelled() {
+        return Err("cancelled".into());
+    }
     task.set_phase("Building the cluster hierarchy");
     let started = std::time::Instant::now();
     let positions: Vec<[f32; 3]> = vertices.iter().map(|v| v.position).collect();
