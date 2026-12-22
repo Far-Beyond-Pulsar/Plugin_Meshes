@@ -72,7 +72,11 @@ fn cs_select(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let draw = draws[d];
-    for (var i = 0u; i < draw.instance_count; i = i + 1u) {
+    // No more instances than there are slots from the draw's first one: past
+    // them `slot_selected` reads 0, and a garbage indirect count ends here.
+    let slots = arrayLength(&compacted_indices);
+    let drawn = min(draw.instance_count, slots - min(draw.first_instance, slots));
+    for (var i = 0u; i < drawn; i = i + 1u) {
         let slot = draw.first_instance + i;
         let value = slot_selected(slot);
         if value == 0u {
