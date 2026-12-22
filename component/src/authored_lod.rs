@@ -17,7 +17,10 @@ use helio_core::{
 use pulsar_scenedb::AssetId;
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use crate::mesh_cache::{MeshMaterialSlot, MeshSection};
 
 const OWNER_ROW_BYTES: u64 = 12;
 const TRANSFORM_ROW_BYTES: u64 = 48;
@@ -25,8 +28,10 @@ const HANDLE_ROW_BYTES: u64 = 8;
 const LEVEL_ROW_BYTES: u64 = 24;
 const SELECTION_ROW_BYTES: u64 = 28;
 const OBJECT_ROW_BYTES: u64 = std::mem::size_of::<helio_mesh_api::StaticObjectRow>() as u64;
-const ASSET_ROW_BYTES: u64 = 48;
-const SECTION_ROW_BYTES: u64 = 8;
+const ASSET_ROW_BYTES: u64 = 64;
+const SECTION_ROW_BYTES: u64 = 12;
+const BASE_SECTION_ROW_BYTES: u64 =
+    std::mem::size_of::<crate::components::MeshSectionDraw>() as u64;
 const WORKGROUP: u32 = 64;
 
 pub const LOD_SELECTIONS_KEY: BufferKey = BufferKey::of("authored_lod_selections");
@@ -37,6 +42,7 @@ const LOD_ASSETS_KEY: BufferKey = BufferKey::of("authored_lod_assets");
 const LOD_SECTIONS_KEY: BufferKey = BufferKey::of("authored_lod_sections");
 const OBJECTS_KEY: BufferKey = helio_mesh_api::STATIC_OBJECTS.key();
 const OBJECT_SECTIONS_KEY: BufferKey = BufferKey::of("static_mesh_draw_sections::handles");
+const BASE_SECTIONS_KEY: BufferKey = BufferKey::of(crate::components::MESH_SECTIONS_BUFFER);
 const OBJECTS_STRUCTURE_KEY: BufferKey = helio_pass_object_batch::scene_join::OBJECTS_STRUCTURE_KEY;
 const VERTEX_POOL_KEY: BufferKey = helio_mesh_api::MESH_VERTICES.key();
 const INDEX_POOL_KEY: BufferKey = helio_mesh_api::MESH_INDICES.key();
@@ -73,14 +79,153 @@ struct AssetGeometryRow {
     index_offset: u32,
     section_offset: u32,
     section_count: u32,
+    group_offset: u32,
+    group_count: u32,
+    _pad: [u32; 2],
     bounds_local: [f32; 4],
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 struct AssetSectionRow {
     first_index: u32,
     index_count: u32,
+    material_key: u32,
+}
+
+/// How a level's sections are drawn in a base mesh's object rows, one row a
+/// base section.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LodDraw {
+    /// Every material of the level is one of the base mesh's: each draws in
+    /// the first base section of it, and the others draw nothing.
+    Material,
+    /// Not so, but both have as many sections: the i-th draws as the i-th.
+    Position,
+    /// Neither: the base mesh is drawn.
+    Base,
+}
+
+/// A level mesh's sections, as the apply kernel reads them.
+#[derive(Debug, Default)]
+pub(crate) struct LevelSections {
+    sections: Vec<AssetSectionRow>,
+    /// One row a material, over all its sections; empty when a section has no
+    /// name, or a material's sections are not one index range.
+    groups: Vec<AssetSectionRow>,
+    /// The names of the level's materials, as its sections draw them.
+    pub(crate) materials: Vec<String>,
+}
+
+impl LevelSections {
+    /// A mesh without sections is one, of all `index_count` indices.
+    pub(crate) fn new(
+        sections: &[MeshSection],
+        slots: &[MeshMaterialSlot],
+        index_count: u32,
+    ) -> Self {
+        let whole = [MeshSection {
+            first_index: 0,
+            index_count,
+            material_slot: 0,
+        }];
+        let sections = match sections {
+            [] if index_count > 0 => &whole[..],
+            sections => sections,
+        };
+        let mut level = Self::default();
+        // Per group: the end of its index range.
+        let mut ends: Vec<u32> = Vec::new();
+        let mut counts: Vec<u32> = Vec::new();
+        let mut unnamed = false;
+        for section in sections {
+            let name = slots
+                .get(section.material_slot as usize)
+                .map_or("", |slot| slot.name.as_str());
+            let key = crate::components::material_key(name);
+            level.sections.push(AssetSectionRow {
+                first_index: section.first_index,
+                index_count: section.index_count,
+                material_key: key,
+            });
+            unnamed |= key == 0;
+            let end = section.first_index + section.index_count;
+            match level.groups.iter().position(|g| g.material_key == key) {
+                Some(at) => {
+                    let group = &mut level.groups[at];
+                    group.first_index = group.first_index.min(section.first_index);
+                    ends[at] = ends[at].max(end);
+                    counts[at] += section.index_count;
+                }
+                None => {
+                    level.materials.push(name.to_owned());
+                    level.groups.push(AssetSectionRow {
+                        first_index: section.first_index,
+                        index_count: 0,
+                        material_key: key,
+                    });
+                    ends.push(end);
+                    counts.push(section.index_count);
+                }
+            }
+        }
+        let mut split = false;
+        for ((group, end), count) in level.groups.iter_mut().zip(ends).zip(counts) {
+            group.index_count = count;
+            split |= end - group.first_index != count;
+        }
+        if unnamed || split {
+            level.groups.clear();
+        }
+        level
+    }
+
+    /// How the level draws over a base mesh whose sections have `base_keys`
+    /// (the same rule as `authored_lod_apply.wgsl`).
+    pub(crate) fn draw(&self, base_keys: &[u32]) -> LodDraw {
+        if !self.groups.is_empty()
+            && self
+                .groups
+                .iter()
+                .all(|group| base_keys.contains(&group.material_key))
+        {
+            LodDraw::Material
+        } else if self.sections.len() == base_keys.len() {
+            LodDraw::Position
+        } else {
+            LodDraw::Base
+        }
+    }
+}
+
+/// The sections of the level meshes this view has drawn, for what reports the
+/// levels that cannot be drawn ([`crate::lod_findings`]).
+#[derive(Default)]
+pub(crate) struct LodLevels {
+    /// Moves when a level is added or changes.
+    generation: AtomicU64,
+    levels: Mutex<HashMap<AssetId, Arc<LevelSections>>>,
+}
+
+impl LodLevels {
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn get(&self) -> HashMap<AssetId, Arc<LevelSections>> {
+        self.levels
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone()
+    }
+
+    fn insert(&self, asset: AssetId, level: Arc<LevelSections>) {
+        self.levels
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .insert(asset, level);
+        self.generation.fetch_add(1, Ordering::Release);
+    }
 }
 
 pub struct AuthoredLodSelection {
@@ -103,6 +248,7 @@ pub struct AuthoredLodSelection {
     written_uniforms: Option<SelectionUniforms>,
     written_apply_uniforms: Option<ApplyUniforms>,
     requested_assets: HashSet<AssetId>,
+    levels: Arc<LodLevels>,
     active_assets: HashMap<AssetId, ActiveLodAsset>,
     mirror: Option<pulsar_scenedb::gpu::GpuMirrorHandle>,
     apply_pipeline: wgpu::ComputePipeline,
@@ -131,6 +277,7 @@ pub struct AuthoredLodSelection {
 
 struct ActiveLodAsset {
     _mesh: Arc<crate::components::LoadedMesh>,
+    sections: Arc<LevelSections>,
     _gpu: crate::components::LoadedMeshGpuLease,
 }
 
@@ -193,14 +340,16 @@ impl AuthoredLodSelection {
                 layout_entry(4, wgpu::BufferBindingType::Storage { read_only: true }),
                 layout_entry(5, wgpu::BufferBindingType::Storage { read_only: true }),
                 layout_entry(6, wgpu::BufferBindingType::Storage { read_only: true }),
+                layout_entry(7, wgpu::BufferBindingType::Storage { read_only: true }),
             ],
         });
         let apply_module = helio_core::shader::module(
             device,
             "Authored LOD Apply",
             helio_scene_join::join_source(&format!(
-                "{}\n{}",
+                "{}\n{}\n{}",
                 helio_mesh_api::OBJECT_ROW_SNIPPET.source,
+                helio_mesh_api::MESH_JOIN_ROWS_SNIPPET.source,
                 include_str!("authored_lod_apply.wgsl")
             ))
             .as_str(),
@@ -249,6 +398,7 @@ impl AuthoredLodSelection {
             written_uniforms: None,
             written_apply_uniforms: None,
             requested_assets: HashSet::new(),
+            levels: Arc::default(),
             active_assets: HashMap::new(),
             mirror,
             apply_pipeline,
@@ -280,6 +430,11 @@ impl AuthoredLodSelection {
         }
     }
 
+    /// The sections of the levels drawn, shared with what reports on them.
+    pub(crate) fn levels(&self) -> Arc<LodLevels> {
+        self.levels.clone()
+    }
+
     fn ensure_output(&mut self, device: &wgpu::Device, rows: u32) -> bool {
         if self.output.is_some() && rows <= self.output_rows {
             return false;
@@ -305,7 +460,7 @@ impl AuthoredLodSelection {
         let mut ids = self.active_assets.keys().copied().collect::<Vec<_>>();
         ids.sort_unstable_by_key(|id| id.0);
         let mut assets = Vec::with_capacity(ids.len());
-        let mut sections = Vec::new();
+        let mut sections: Vec<AssetSectionRow> = Vec::new();
         for id in ids {
             let Some(active) = self.active_assets.get(&id) else {
                 continue;
@@ -313,28 +468,20 @@ impl AuthoredLodSelection {
             let vertex = active._gpu.vertex_range();
             let index = active._gpu.index_range();
             let section_offset = sections.len() as u32;
-            if active._mesh.sections.is_empty() {
-                if index.count > 0 {
-                    sections.push(AssetSectionRow {
-                        first_index: 0,
-                        index_count: index.count,
-                    });
-                }
-            } else {
-                sections.extend(active._mesh.sections.iter().map(|section| {
-                    AssetSectionRow {
-                        first_index: section.first_index,
-                        index_count: section.index_count,
-                    }
-                }));
-            }
+            sections.extend_from_slice(&active.sections.sections);
             let section_count = sections.len() as u32 - section_offset;
+            let group_offset = sections.len() as u32;
+            sections.extend_from_slice(&active.sections.groups);
+            let group_count = sections.len() as u32 - group_offset;
             assets.push(AssetGeometryRow {
                 mesh_asset: asset_words(id),
                 vertex_offset: vertex.offset,
                 index_offset: index.offset,
                 section_offset,
                 section_count,
+                group_offset,
+                group_count,
+                _pad: [0; 2],
                 bounds_local: active._mesh.bounds_local,
             });
         }
@@ -424,6 +571,7 @@ impl AuthoredLodSelection {
         selections: &BufferHandle,
         assets: &BufferHandle,
         sections: &BufferHandle,
+        base_sections: &BufferHandle,
     ) -> Option<(BufferHandle, bool)> {
         if !valid_row_size(objects, OBJECT_ROW_BYTES)
             || !valid_row_size(owners, OWNER_ROW_BYTES)
@@ -431,6 +579,7 @@ impl AuthoredLodSelection {
             || !valid_row_size(selections, SELECTION_ROW_BYTES)
             || !valid_row_size(assets, ASSET_ROW_BYTES)
             || !valid_row_size(sections, SECTION_ROW_BYTES)
+            || !valid_row_size(base_sections, BASE_SECTION_ROW_BYTES)
         {
             return None;
         }
@@ -463,6 +612,7 @@ impl AuthoredLodSelection {
             selections,
             assets,
             sections,
+            base_sections,
         ]);
         let should_run = grew || self.last_apply_signature != Some(run_signature);
         if should_run {
@@ -497,6 +647,7 @@ impl AuthoredLodSelection {
                     &selections.buffer,
                     &assets.buffer,
                     &sections.buffer,
+                    &base_sections.buffer,
                 ],
             );
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -706,10 +857,11 @@ impl SceneDerivation for AuthoredLodSelection {
             (LOD_SECTIONS_KEY, section_table.clone()),
         ];
         self.append_geometry_pool_outputs(&mut buffers);
-        if let (Some(objects), Some(owners), Some(section_handles)) = (
+        if let (Some(objects), Some(owners), Some(section_handles), Some(base_sections)) = (
             projection.get(OBJECTS_KEY),
             projection.get(self.keys.owners),
             projection.get(OBJECT_SECTIONS_KEY),
+            projection.get(BASE_SECTIONS_KEY),
         ) {
             if let Some((patched, apply_recorded)) = self.apply_lod_to_objects(
                 ctx,
@@ -720,6 +872,7 @@ impl SceneDerivation for AuthoredLodSelection {
                 &selection,
                 &asset_table,
                 &section_table,
+                base_sections,
             ) {
                 buffers.push((OBJECTS_KEY, patched));
                 recorded |= apply_recorded;
@@ -784,9 +937,16 @@ impl AuthoredLodSelection {
             };
             match crate::components::acquire_mesh_asset_gpu_lease(mirror, asset, &mesh) {
                 Ok(gpu) => {
+                    let sections = Arc::new(LevelSections::new(
+                        &mesh.sections,
+                        &mesh.material_slots,
+                        gpu.index_range().count,
+                    ));
+                    self.levels.insert(asset, sections.clone());
                     self.active_assets.insert(
                         asset,
                         ActiveLodAsset {
+                            sections,
                             _mesh: mesh,
                             _gpu: gpu,
                         },
@@ -877,7 +1037,7 @@ fn signature(handles: &[&BufferHandle]) -> u64 {
         })
 }
 
-fn asset_id(words: [u32; 4]) -> AssetId {
+pub(crate) fn asset_id(words: [u32; 4]) -> AssetId {
     AssetId(
         u128::from(words[0])
             | (u128::from(words[1]) << 32)
@@ -1198,6 +1358,163 @@ mod tests {
             "{}",
             rows.camera_distance
         );
+    }
+
+    fn level(slots: &[(&str, u32)]) -> LevelSections {
+        let mut first_index = 0;
+        let sections: Vec<MeshSection> = slots
+            .iter()
+            .enumerate()
+            .map(|(slot, &(_, index_count))| {
+                let section = MeshSection {
+                    first_index,
+                    index_count,
+                    material_slot: slot as u32,
+                };
+                first_index += index_count;
+                section
+            })
+            .collect();
+        let slots: Vec<MeshMaterialSlot> = slots
+            .iter()
+            .map(|&(name, _)| MeshMaterialSlot {
+                name: name.into(),
+                ..Default::default()
+            })
+            .collect();
+        LevelSections::new(&sections, &slots, first_index)
+    }
+
+    #[test]
+    fn a_level_draws_by_material_else_by_position_else_not() {
+        let key = crate::components::material_key;
+        let base = [key("bark"), key("leaves"), key("moss")];
+        // Fewer sections, all of them the base's.
+        assert_eq!(
+            level(&[("leaves", 3), ("bark", 3)]).draw(&base),
+            LodDraw::Material
+        );
+        // Renamed materials, as many sections: as before.
+        assert_eq!(
+            level(&[("a", 3), ("b", 3), ("c", 3)]).draw(&base),
+            LodDraw::Position
+        );
+        // A material the base has not, and another number of sections.
+        assert_eq!(level(&[("atlas", 3)]).draw(&base), LodDraw::Base);
+        // An unnamed section is never matched by material.
+        assert_eq!(level(&[("", 3)]).draw(&[0, 0]), LodDraw::Base);
+    }
+
+    /// A level with fewer materials than the base mesh, in another order:
+    /// each draws in the base section of its material, the rest draw nothing.
+    #[test]
+    fn gpu_apply_matches_a_levels_sections_to_the_mesh_by_material() {
+        let (device, queue) = gpu();
+        let mut lod = AuthoredLodSelection::new(
+            &device,
+            AuthoredLodKeys {
+                owners: BufferKey::of("owners"),
+                generations: BufferKey::of("generations"),
+                hidden: BufferKey::of("hidden"),
+                transforms: BufferKey::of("transforms"),
+                level_handles: BufferKey::of("handles"),
+                levels: BufferKey::of("levels"),
+                camera: BufferKey::of("camera"),
+            },
+            None,
+            Uploads::new(&device),
+        );
+        let key = crate::components::material_key;
+        let names = ["bark", "leaves", "moss"];
+        let base: Vec<crate::components::MeshSectionDraw> = names
+            .iter()
+            .enumerate()
+            .map(|(slot, name)| crate::components::MeshSectionDraw {
+                first_index: slot as u32 * 30,
+                index_count: 30,
+                material_slot: slot as u32,
+                material_key: key(name),
+                bounds: [0.0; 4],
+            })
+            .collect();
+        let rows: Vec<helio_mesh_api::StaticObjectRow> = (0..3)
+            .map(|section| helio_mesh_api::StaticObjectRow {
+                mesh_generation: 1,
+                index_count: 30,
+                first_index: section * 30,
+                section_index: section,
+                ..bytemuck::Zeroable::zeroed()
+            })
+            .collect();
+        let far = level(&[("moss", 6), ("bark", 9)]);
+        let mut table = far.sections.clone();
+        table.extend_from_slice(&far.groups);
+        let asset = AssetGeometryRow {
+            mesh_asset: [2, 0, 0, 0],
+            index_offset: 1000,
+            section_count: 2,
+            group_offset: 2,
+            group_count: 2,
+            ..Default::default()
+        };
+        let selection = LodSelectionRow {
+            valid: 1,
+            mesh_asset: [2, 0, 0, 0],
+            ..Default::default()
+        };
+        let buffer = BufferKey::of("apply input");
+        let objects = upload(&device, &queue, buffer, &rows);
+        let owners = upload(&device, &queue, buffer, &[[0u32, 1, 1]]);
+        let handles = upload(&device, &queue, buffer, &[[0u32, 3]]);
+        let selections = upload(&device, &queue, buffer, &[selection]);
+        let assets = upload(&device, &queue, buffer, &[asset]);
+        let sections = upload(&device, &queue, buffer, &table);
+        let base = upload(&device, &queue, buffer, &base);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let (patched, _) = lod
+            .apply_lod_to_objects(
+                &SceneDerivationContext {
+                    device: &device,
+                    queue: &queue,
+                    inputs: &helio_core::SceneBufferProjection::from_handles([]),
+                    world_origin: glam::DVec3::ZERO,
+                },
+                &mut encoder,
+                &objects,
+                &owners,
+                &handles,
+                &selections,
+                &assets,
+                &sections,
+                &base,
+            )
+            .expect("patched rows");
+        lod.uploads.finish();
+        let size = 3 * OBJECT_ROW_BYTES;
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Authored LOD apply readback"),
+            size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        encoder.copy_buffer_to_buffer(&patched.buffer, 0, &staging, 0, size);
+        queue.submit([encoder.finish()]);
+        lod.uploads.recall();
+        let slice = staging.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |result| result.expect("map rows"));
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("poll rows");
+        let bytes = slice.get_mapped_range().expect("mapped rows");
+        let drawn: Vec<(u32, u32)> = bytes
+            .chunks_exact(OBJECT_ROW_BYTES as usize)
+            .map(bytemuck::pod_read_unaligned::<helio_mesh_api::StaticObjectRow>)
+            .map(|row| (row.first_index, row.index_count))
+            .collect();
+        // bark: the level's second section; leaves: nothing; moss: its first.
+        assert_eq!(drawn[0], (1006, 9));
+        assert_eq!(drawn[1].1, 0);
+        assert_eq!(drawn[2], (1000, 6));
     }
 
     /// A camera moving every frame reruns the selection, and it reads demand

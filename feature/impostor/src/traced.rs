@@ -436,7 +436,8 @@ pub struct GridInputs<'a> {
     /// The lights' directional lights (`helio_light_api::DIRECTIONAL_LIGHTS`): the primary sun first.
     pub sun: &'a wgpu::Buffer,
     pub casters: &'a wgpu::Buffer,
-    pub batch_counts: &'a wgpu::Buffer,
+    /// The object batch's `helio_light_api::SHADOW_CASTER_COUNTS`, of this frame.
+    pub caster_counts: &'a wgpu::Buffer,
     pub instances: &'a wgpu::Buffer,
     pub coordinate_spaces: &'a wgpu::Buffer,
     pub representation: &'a wgpu::Buffer,
@@ -555,7 +556,7 @@ impl GridBuilder {
     }
 
     /// Records this frame's decision and, when something changed, the build.
-    /// `revision`: x moves with the casters and atlases, y the atlas slots
+    /// `revision`: x moves with the atlases, sources and origin, y the atlas slots
     /// (0: nothing is traced), w forces a build. [`Self::buffers`] first.
     pub fn record(
         &mut self,
@@ -589,7 +590,7 @@ impl GridBuilder {
             inputs.camera,
             inputs.sun,
             inputs.casters,
-            inputs.batch_counts,
+            inputs.caster_counts,
             inputs.instances,
             inputs.coordinate_spaces,
             inputs.representation,
@@ -748,6 +749,7 @@ impl RenderPass for TraceGridPass {
 
     fn declare_resources(&self, builder: &mut helio_core::graph::ResourceBuilder) {
         builder.read("object_batch");
+        builder.read_optional(helio_light_api::SHADOW_CASTER_COUNTS);
     }
 
     fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
@@ -783,8 +785,13 @@ impl RenderPass for TraceGridPass {
         let sun = ctx
             .scene_buffers
             .get(helio_light_api::DIRECTIONAL_LIGHTS_ROW.key());
-        let (Some(batch), Some(coords), Some(representation), Some(sun)) =
-            (batch, coords, representation, sun)
+        let caster_counts = ctx
+            .registry
+            .get::<&wgpu::Buffer>(helio_core::ResourceKey::new(
+                helio_light_api::SHADOW_CASTER_COUNTS,
+            ));
+        let (Some(batch), Some(coords), Some(representation), Some(sun), Some(caster_counts)) =
+            (batch, coords, representation, sun, caster_counts)
         else {
             return Ok(());
         };
@@ -838,7 +845,6 @@ impl RenderPass for TraceGridPass {
         // A source's casters cast through the tracer alone, so they are traced whenever it runs.
         let culled = self.traced.culls.load(Ordering::Relaxed);
         let traces = culled || debug_mode_ours(self.mode) || placed != 0;
-        let generation = batch.shadow_static_generation;
         let sourced = sources
             .iter()
             .fold(0u64, |key, source| key.rotate_left(13) ^ source.revision());
@@ -846,10 +852,11 @@ impl RenderPass for TraceGridPass {
         // again (the window alone can come out the same, the eye being near the origin before and after).
         let o = ctx.world_origin;
         let origin = o.x.to_bits() ^ o.y.to_bits().rotate_left(21) ^ o.z.to_bits().rotate_left(42);
+        // The static casters themselves (which, and in which instance rows) are
+        // keyed on the GPU, from this frame's counts (`traced_grid.wgsl`): the
+        // batch's CPU generation is a readback frames late.
         let revision = [
             (atlases as u32).wrapping_mul(0x9e37_79b9)
-                ^ (generation as u32)
-                ^ ((generation >> 32) as u32).rotate_left(16)
                 ^ (sourced as u32).wrapping_mul(0x85eb_ca6b)
                 ^ ((sourced >> 32) as u32).rotate_left(7)
                 ^ (origin as u32).wrapping_mul(0xc2b2_ae35)
@@ -875,7 +882,7 @@ impl RenderPass for TraceGridPass {
             camera: ctx.camera,
             sun: &sun.buffer,
             casters: batch.shadow_static_indirect,
-            batch_counts: batch.draw_counts_gpu,
+            caster_counts,
             instances: batch.instances,
             coordinate_spaces: coords.coordinate_spaces,
             representation: &representation.buffer,

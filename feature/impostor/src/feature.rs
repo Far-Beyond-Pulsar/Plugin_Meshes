@@ -89,14 +89,27 @@ impl Feature for ImpostorFeature {
                             .setting::<crate::settings::ImpostorShadowEarlyDepth>()
                             .is_some_and(|early| early.0),
                     ));
-                    build.graph.add_pass(Box::new(ImpostorCullPass::new(
-                        build.env.device,
-                        runtime,
-                        shared,
-                        switch,
-                        draw_distance_of(build.env),
-                        build.env.stats,
-                    )));
+                    // The offers' instances count towards what is sampled too.
+                    let offered = build
+                        .env
+                        .shared(helio_mesh_api::ImpostorSources::default)
+                        .clone();
+                    let late = build
+                        .env
+                        .shared(helio_mesh_api::ImpostorLateSources::default)
+                        .clone();
+                    build.graph.add_pass(Box::new(
+                        ImpostorCullPass::new(
+                            build.env.device,
+                            runtime,
+                            shared,
+                            switch,
+                            draw_distance_of(build.env),
+                            build.env.stats,
+                        )
+                        .with_sources(offered)
+                        .with_sources((*late).clone()),
+                    ));
                     Ok(())
                 },
             )

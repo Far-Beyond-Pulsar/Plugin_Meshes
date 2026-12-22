@@ -198,5 +198,5 @@ fn vg_dissolved(instance: u32, pixel: vec2<i32>) -> bool {
     let ratio = mesh_impostor_switch_ratio(camera, bitcast<f32>(rest[31]),
         distance(center, camera.position_near.xyz), f32(vg_params.height), vg_params.switch_pixels);
     let level = mesh_dissolve_level(ratio, vg_params.dissolve_band);
-    return !mesh_dissolve_keeps_geometry(vec2<u32>(pixel), mesh_dissolve_key(center), vg_params.frame, level);
+    return !mesh_dissolve_keeps_geometry(vec2<u32>(pixel), mesh_dissolve_key(center), camera, vg_params.frame, level);
 }

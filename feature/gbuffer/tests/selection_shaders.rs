@@ -55,3 +55,144 @@ fn a_draw_s_instance_walk_ends_at_the_slot_table() {
     ));
     assert!(source.contains("i < drawn;"));
 }
+
+fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
+    let instance = wgpu::Instance::default();
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
+    pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        required_limits: adapter.limits(),
+        ..Default::default()
+    }))
+    .ok()
+}
+
+/// A selected instance whose mesh has a ready impostor is outlined even though the
+/// cull left it out of the culled draws; a selected one without is taken from the
+/// culled draws, and neither is taken twice.
+#[test]
+fn a_selected_instance_the_impostor_draws_is_still_selected() {
+    use wgpu::util::DeviceExt;
+    let Some((device, queue)) = device() else {
+        eprintln!("no GPU adapter: skipped");
+        return;
+    };
+    const IMPOSTOR_READY: u32 = 128;
+    let storage = |words: &[u32]| {
+        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None,
+            contents: bytemuck::cast_slice(words),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        })
+    };
+    // Three instances of one group: 0 without an impostor (visible), 1 with one
+    // (culled away), 2 with one and not selected.
+    let mut instances = [0u32; 3 * 52];
+    for (i, (flags, row)) in [(0, 0), (IMPOSTOR_READY, 1), (IMPOSTOR_READY, 2)]
+        .into_iter()
+        .enumerate()
+    {
+        instances[i * 52 + 50] = flags;
+        instances[i * 52 + 51] = row;
+    }
+    let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: None,
+        // draw_capacity, out_capacity, gpu_count, count_word
+        contents: bytemuck::cast_slice(&[1u32, 8, 0, 0]),
+        usage: wgpu::BufferUsages::UNIFORM,
+    });
+    // The culled draw holds instance 0 alone.
+    let draws = storage(&[36, 1, 0, 0, 0]);
+    let draw_count = storage(&[0]);
+    let compacted = storage(&[0, 0, 0]);
+    let instances = storage(&instances);
+    let owners = storage(&[1, 2, 3]);
+    let object_selected = storage(&[1, 1, 0]);
+    let selected_draws = storage(&[0; 8 * 5]);
+    let selected_count = storage(&[0; 4]);
+    let remote = storage(&[0, 0, 0]);
+    let selected = storage(&[0; 16]);
+    // index_count, first_index, vertex_offset, first_instance, instance_count
+    let groups = storage(&[36, 0, 0, 0, 3]);
+    let buffers = [
+        &params,
+        &draws,
+        &draw_count,
+        &compacted,
+        &instances,
+        &owners,
+        &object_selected,
+        &selected_draws,
+        &selected_count,
+        &remote,
+        &selected,
+        &groups,
+    ];
+    let source = helio_core::shader::resolve_with(
+        include_str!("../shaders/selection_select.wgsl"),
+        &[helio_mesh_api::DRAW_ROWS_SNIPPET],
+    );
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: None,
+        source: wgpu::ShaderSource::Wgsl(source.into()),
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    for (entry, bindings) in [
+        ("cs_select", &[0u32, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10][..]),
+        ("cs_select_impostors", &[0, 4, 5, 6, 7, 8, 9, 10, 11][..]),
+    ] {
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: None,
+            layout: None,
+            module: &module,
+            entry_point: Some(entry),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let entries: Vec<_> = bindings
+            .iter()
+            .map(|&binding| wgpu::BindGroupEntry {
+                binding,
+                resource: buffers[binding as usize].as_entire_binding(),
+            })
+            .collect();
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &entries,
+        });
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups(1, 1, 1);
+    }
+    let read_back = |from: &wgpu::Buffer, encoder: &mut wgpu::CommandEncoder| {
+        let to = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: from.size(),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        encoder.copy_buffer_to_buffer(from, 0, &to, 0, from.size());
+        to
+    };
+    let count = read_back(&selected_count, &mut encoder);
+    let rows = read_back(&selected, &mut encoder);
+    queue.submit([encoder.finish()]);
+    let words = |buffer: &wgpu::Buffer| -> Vec<u32> {
+        buffer
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, |r| r.expect("map"));
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("the device");
+        let data = buffer.slice(..).get_mapped_range().expect("mapped");
+        bytemuck::cast_slice(&data).to_vec()
+    };
+    let count = words(&count)[0];
+    let rows = words(&rows);
+    let mut drawn: Vec<(u32, u32)> = (0..count as usize)
+        .map(|k| (rows[k * 2], rows[k * 2 + 1]))
+        .collect();
+    drawn.sort_unstable();
+    assert_eq!(drawn, [(0, 1), (1, 1)]);
+}

@@ -58,6 +58,7 @@ type ForwardBindGroup0Key = (
     wgpu::Buffer,
     wgpu::Buffer,
     wgpu::Buffer,
+    wgpu::Buffer,
 );
 
 pub struct ForwardLitPass {
@@ -90,6 +91,8 @@ pub struct ForwardLitPass {
     bind_group_0_key: Option<ForwardBindGroup0Key>,
     /// Empty z-bin buffer bound while the lights publish no binning.
     no_zbins: wgpu::Buffer,
+    /// Bound while no mesh has published a cut-away box: nothing is cut.
+    no_cut_away: wgpu::Buffer,
     no_sun_maps: wgpu::TextureView,
     no_sun_pages: wgpu::Buffer,
     no_sun_frame: wgpu::Buffer,
@@ -164,6 +167,13 @@ impl ForwardLitPass {
         let (no_sun_maps, no_sun_pages, no_sun_frame) =
             helio_light_api::sun_occlusion_stand_in(device);
         let no_zbins = helio_light_api::zbin_stand_in(device);
+        // Zeroed: a box with no size.
+        let no_cut_away = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("No cut-away boxes"),
+            size: std::mem::size_of::<helio_mesh_api::MeshCutAway>() as u64,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
 
         Self {
             role,
@@ -184,6 +194,7 @@ impl ForwardLitPass {
             groups_1: Default::default(),
             globals_buf,
             no_zbins,
+            no_cut_away,
             no_sun_maps,
             no_sun_pages,
             no_sun_frame,
@@ -266,6 +277,13 @@ impl ForwardLitPass {
         let surface_format = self.surface_format;
         let front_face = helio_mesh_api::front_face(self.view.front_face(), key.feature_flags);
         let double_sided = key.feature_flags & helio_mats::FLAG_DOUBLE_SIDED != 0;
+        // Only the segments of cut-away instances test their box: every other
+        // pipeline keeps early depth.
+        let cut_away = if key.feature_flags & helio_mesh_api::RASTER_FLAG_CUT_AWAY != 0 {
+            1.0
+        } else {
+            0.0
+        };
         let role = self.role;
         let feedback = role == helio_mats::ProgramRole::Feedback;
         let label = format!(
@@ -287,6 +305,7 @@ impl ForwardLitPass {
                     ),
                     specular_aa[0],
                     specular_aa[1],
+                    (helio_mesh_api::CUT_AWAY_CONSTANT, cut_away),
                 ];
                 if feedback {
                     // The pass's pixels are larger than the frame's.
@@ -334,7 +353,10 @@ impl ForwardLitPass {
                         vertex: wgpu::VertexState {
                             module: &module,
                             entry_point: Some("vs_main"),
-                            compilation_options: Default::default(),
+                            compilation_options: wgpu::PipelineCompilationOptions {
+                                constants: &[(helio_mesh_api::CUT_AWAY_CONSTANT, cut_away)],
+                                ..Default::default()
+                            },
                             buffers: &[
                                 Some(wgpu::VertexBufferLayout {
                                     array_stride: helio_mesh_api::PackedVertex::STRIDE,
@@ -394,6 +416,7 @@ impl RenderPass for ForwardLitPass {
             helio_light_api::SCENE_LIGHTS.name(),
             helio_mesh_api::SKIN_CACHE_ROWS.name(),
             helio_mesh_api::SKIN_CACHE.name(),
+            helio_mesh_api::MESH_CUT_AWAY.name(),
         ];
         LIST
     }
@@ -629,6 +652,12 @@ impl RenderPass for ForwardLitPass {
             .map(|h| h.buffer.clone())
             .unwrap_or_else(|| batch.instances.clone());
 
+        let cut_away_buffer = ctx
+            .scene_buffers
+            .get(helio_mesh_api::MESH_CUT_AWAY.key())
+            .map(|h| h.buffer.clone())
+            .unwrap_or_else(|| self.no_cut_away.clone());
+
         let zbins = (!feedback)
             .then(|| {
                 ctx.registry.get::<helio_light_api::LightZBinGrid<'_>>(
@@ -671,6 +700,7 @@ impl RenderPass for ForwardLitPass {
             sun_frame.clone(),
             skin_buffer.clone(),
             palette_buffer.clone(),
+            cut_away_buffer.clone(),
         );
         if self.bind_group_0_key.as_ref() != Some(&bg0_key) {
             // Without the lights' binning (no lights installed) every tile
@@ -728,6 +758,10 @@ impl RenderPass for ForwardLitPass {
                 wgpu::BindGroupEntry {
                     binding: 10,
                     resource: palette_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 11,
+                    resource: cut_away_buffer.as_entire_binding(),
                 },
             ]);
             self.bind_group_0 = Some(ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -935,6 +969,7 @@ pub fn scene_layout_entries(role: helio_mats::ProgramRole) -> Vec<wgpu::BindGrou
     entries.extend([
         storage_entry(9, Stage::VERTEX),
         storage_entry(10, Stage::VERTEX),
+        storage_entry(11, Stage::VERTEX),
     ]);
     entries
 }

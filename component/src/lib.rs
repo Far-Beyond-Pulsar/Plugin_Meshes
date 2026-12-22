@@ -32,6 +32,7 @@ mod impostor_materials;
 pub mod impostor_mean_reduce;
 mod impostor_blocks;
 mod impostor_owned;
+mod impostor_residency;
 pub mod owned_composed_host;
 pub mod owned_geometry_host;
 #[cfg(feature = "prepare")]
@@ -55,6 +56,7 @@ pub mod clade_view;
 #[cfg(feature = "prepare")]
 pub mod clade_vg_cook;
 pub mod import;
+mod lod_findings;
 pub mod mesh_cache;
 pub mod mesh_files;
 pub mod mesh_materials;
@@ -64,6 +66,7 @@ pub mod ray_scene;
 mod canopy_cover;
 mod canopy_scene;
 mod ray_table;
+mod shared_blas;
 pub mod records;
 mod settings_findings;
 pub mod skin_cache;

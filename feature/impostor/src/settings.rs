@@ -366,7 +366,7 @@ pub static IMPOSTORS: Group = Group {
             MEMORY,
             (0, 65_536),
             0,
-            "The most video memory all stand-ins may take. Meshes past it are drawn in full, which is slower, and the Problems panel names them. 0: no limit",
+            "The most video memory all stand-ins may take. Past it, stand-ins keep only the resolution the view samples, and ones out of view a small version; the Problems panel names those kept softer than the view asks. 0: no limit",
         ))),
         // ── Shadows ──────────────────────────────────────────────────
         advanced(live(toggle(

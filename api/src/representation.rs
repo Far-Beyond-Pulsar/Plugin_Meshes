@@ -218,6 +218,32 @@ mod tests {
         assert!(wgsl.contains(&format!("const MESH_SWITCH_FULL_RADIUS: f32 = {IMPOSTOR_SWITCH_FULL_RADIUS:?};")));
     }
 
+    /// Without a temporal resolve (no jitter) a moving pattern only shimmers, so both
+    /// drawers take the dither's frame from the view's camera.
+    #[test]
+    fn the_dither_stands_still_without_a_temporal_resolve() {
+        let wgsl = include_str!("shaders/representation.wgsl");
+        assert!(wgsl.contains("return select(0u, frame, any(camera.jitter_frame.xy != vec2<f32>(0.0)));"));
+        assert_eq!(wgsl.matches("mesh_dissolve_mask(pixel, key, mesh_dissolve_frame(camera, frame))").count(), 2);
+    }
+
+    /// The hand-over is continuous across the switch, which is why it cannot flicker
+    /// when the camera moves back and forth over it: no hysteresis state is needed.
+    #[test]
+    fn the_band_has_no_threshold_to_flicker_over() {
+        for band in [0.1, 0.25, 0.5] {
+            let mut last = 0;
+            for step in 0..=1000 {
+                let ratio = 1.0 + band * step as f32 / 1000.0;
+                let level = dissolve_level(ratio, band);
+                assert!(level >= last && level - last <= DISSOLVE_ONE / 900, "{band} at {ratio}: {last} to {level}");
+                last = level;
+            }
+            assert_eq!(dissolve_level(1.0, band), 0);
+            assert_eq!(last, DISSOLVE_ONE);
+        }
+    }
+
     #[test]
     fn the_dissolve_level_runs_from_the_switch_to_the_band_edge() {
         // Off, no impostor, or beyond the band: all geometry.

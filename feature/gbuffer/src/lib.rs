@@ -125,7 +125,7 @@ pub struct GBufferPass {
     uv_grid_full: bool,
     /// Group 0: camera + globals + instance_data. Rebuilt when buffer pointers change.
     bind_group_0: Option<wgpu::BindGroup>,
-    bind_group_0_key: Option<[wgpu::Buffer; 8]>,
+    bind_group_0_key: Option<[wgpu::Buffer; 9]>,
     /// Group 1: materials + material_textures + bindless texture arrays.
     bind_group_1: Option<wgpu::BindGroup>,
     /// What bind group 1 was built from: the table's version, the material rows'
@@ -413,6 +413,19 @@ impl GBufferPass {
                         },
                         count: None,
                     },
+                    // binding 9: the mesh instances' cut-away boxes (storage read,
+                    // FRAGMENT): the vertex stage has no storage buffer left at
+                    // baseline WebGPU's limit of 8.
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 9,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
                 ],
             });
 
@@ -516,6 +529,7 @@ impl RenderPass for GBufferPass {
             helio_light_api::SCENE_LIGHTS.name(),
             helio_mesh_api::SKIN_CACHE_ROWS.name(),
             helio_mesh_api::SKIN_CACHE.name(),
+            helio_mesh_api::MESH_CUT_AWAY.name(),
         ];
         LIST
     }
@@ -1071,6 +1085,13 @@ impl RenderPass for GBufferPass {
             let palette_buf = palette_handle
                 .map(|handle| &handle.buffer)
                 .unwrap_or(&self.fallback_skeletal_storage);
+            // The mesh instances' cut-away boxes; zeroes (nothing cut)
+            // while no mesh has published one.
+            let cut_away_buf = ctx
+                .scene_buffers
+                .get(helio_mesh_api::MESH_CUT_AWAY.key())
+                .map(|handle| &handle.buffer)
+                .unwrap_or(&self.fallback_skeletal_storage);
             // Baked lighting's lightmap regions, while a bake publishes them.
             let lightmap_regions = ctx
                 .registry
@@ -1085,6 +1106,7 @@ impl RenderPass for GBufferPass {
                 coordinate_spaces_prev_buf.clone(),
                 skin_buf.clone(),
                 palette_buf.clone(),
+                cut_away_buf.clone(),
             ];
             if self.bind_group_0_key.as_ref() != Some(&key) {
                 log::debug!("GBuffer: rebuilding bind group 0 (buffers changed)");
@@ -1128,6 +1150,10 @@ impl RenderPass for GBufferPass {
                             wgpu::BindGroupEntry {
                                 binding: 8,
                                 resource: palette_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 9,
+                                resource: cut_away_buf.as_entire_binding(),
                             },
                         ],
                     }));
@@ -1448,6 +1474,9 @@ impl GBufferPass {
         let front_face = helio_mesh_api::front_face(self.view.front_face(), key.feature_flags);
         let double_sided = key.feature_flags & helio_mats::FLAG_DOUBLE_SIDED != 0;
         let hashed_alpha = key.feature_flags & helio_mesh_api::RASTER_FLAG_HASHED_ALPHA != 0;
+        // Only the segments of cut-away instances test their box: every other
+        // pipeline keeps early depth.
+        let cut_away = key.feature_flags & helio_mesh_api::RASTER_FLAG_CUT_AWAY != 0;
         let label = format!(
             "{} template {} graph {:x} flags {:x}",
             match (self.occurrences.is_some(), feedback) {
@@ -1474,6 +1503,10 @@ impl GBufferPass {
                     specular_aa[1],
                     ("MESH_DISSOLVE_BAND", f64::from(dissolve_band)),
                     ("MESH_HASHED_ALPHA", if hashed_alpha { 1.0 } else { 0.0 }),
+                    (
+                        helio_mesh_api::CUT_AWAY_CONSTANT,
+                        if cut_away { 1.0 } else { 0.0 },
+                    ),
                 ];
                 if feedback {
                     // The pass's pixels are larger than the frame's.

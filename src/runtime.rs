@@ -2,7 +2,9 @@
 //! runtime contribution, grouped by the engine seam it plugs into.
 
 use engine_backend::scene::ObjectJoinRegistration;
-use engine_backend::scene::game_hooks::ContentReportRegistration;
+use engine_backend::scene::game_hooks::{
+    AssetChangedRegistration, AssetLinksChangedRegistration, ContentReportRegistration,
+};
 use engine_backend::services::memory_owners::MemoryOwnerRegistration;
 use engine_backend::services::vram::VramProviderRegistration;
 use engine_backend::scene::{ClassSpec, ComponentsBuilder};
@@ -140,6 +142,21 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
                 .map(|mut mesh| mesh.show_pose(bones, pose))
                 .is_some()
         },
+    });
+
+    // A skinned mesh keeps the id its link resolved to; a changed file index
+    // resolves it again.
+    p.add(AssetLinksChangedRegistration {
+        origin: p.origin(),
+        name: "meshes.skeletal_asset_links",
+        relink: components::relink_skeletal_meshes,
+    });
+
+    // A skinned mesh reads its skeleton's rest pose with its asset.
+    p.add(AssetChangedRegistration {
+        origin: p.origin(),
+        name: "meshes.skeletal_rest_pose",
+        on_changed: components::skeleton_file_changed,
     });
 
     // A headless run reports the mesh components and how many bound geometry.
