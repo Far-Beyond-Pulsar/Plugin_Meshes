@@ -44,6 +44,11 @@ fn the_conservative_gbuffer_shader_declares_early_depth() {
 }
 
 #[test]
+fn the_near_hull_build_shader_is_valid() {
+    validate_resolved("impostor_hull_build", &helio_pass_impostor::HullBuilder::source());
+}
+
+#[test]
 fn the_occupancy_shader_is_valid() {
     validate_resolved("impostor_tiles", &helio_pass_impostor::TileBuilder::source());
 }

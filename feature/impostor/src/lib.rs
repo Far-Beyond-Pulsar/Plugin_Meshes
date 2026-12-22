@@ -12,6 +12,7 @@ mod batch;
 mod demand;
 mod feature;
 pub mod compute;
+mod hull;
 mod lazy;
 pub mod pass;
 mod runtime;
@@ -27,6 +28,7 @@ pub use bake::{
 };
 pub use batch::{BatchHit, BatchRay, BatchTracer, MAX_RAYS};
 pub use feature::{with_impostors, ImpostorFeature};
+pub use hull::{hull_bytes, hull_layout, HullBuilder};
 pub use runtime::{
     AtlasSource, BakeReply, BakeSession, ImpostorRuntime, SlotView, MAX_SLOTS,
 };
@@ -57,6 +59,10 @@ pub const MARCH_WGSL: &str = concat!(
 /// A pixel's ray and draws against an impostor, for the passes that shade
 /// pixels (`impostor_ray.wgsl`), after a march.
 const RAY_WGSL: &str = include_str!("../shaders/impostor_ray.wgsl");
+
+/// The near proxy from the atlas's near hulls (`impostor_hull_proxy.wgsl`),
+/// part of the drawer's program.
+const HULL_PROXY_WGSL: &str = include_str!("../shaders/impostor_hull_proxy.wgsl");
 
 /// The proxy box the drawers march from, appended after [`MARCH_WGSL`].
 const PROXY_WGSL: &str = include_str!("../shaders/impostor_proxy.wgsl");
@@ -295,6 +301,9 @@ pub struct AtlasGpu {
     tiles: wgpu::Buffer,
     /// A renderer recorded the occupancy's build.
     tiles_claimed: std::sync::atomic::AtomicBool,
+    /// The near hulls ([`HullBuilder`]), made by the first renderer that asks
+    /// for them (`impostors.near_hull`); zero until built.
+    hull: std::sync::OnceLock<wgpu::Buffer>,
     sampler: wgpu::Sampler,
     desc: ImpostorDesc,
     layout: AtlasLayout,
@@ -511,6 +520,7 @@ impl AtlasGpu {
             bounds,
             tiles,
             tiles_claimed: Default::default(),
+            hull: Default::default(),
             sampler,
             desc,
             layout,
@@ -646,6 +656,27 @@ impl AtlasGpu {
         &self.bounds
     }
 
+    /// The near hulls, once a renderer has made them.
+    pub fn hull(&self) -> Option<&wgpu::Buffer> {
+        self.hull.get()
+    }
+
+    /// Makes the near hulls' buffer of `bytes` for the caller to build into;
+    /// none where another renderer did.
+    pub(crate) fn claim_hull(&self, device: &wgpu::Device, bytes: u64) -> Option<&wgpu::Buffer> {
+        if self.hull.get().is_some() {
+            return None;
+        }
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Impostor Near Hull"),
+            size: bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        self.hull.set(buffer).ok()?;
+        self.hull.get()
+    }
+
     /// Whether the occupancy's build has been recorded.
     pub(crate) fn tiles_recorded(&self) -> bool {
         self.tiles_claimed.load(std::sync::atomic::Ordering::Relaxed)
@@ -674,6 +705,8 @@ pub(crate) fn map_view(texture: &wgpu::Texture, map: usize) -> wgpu::TextureView
 pub struct ImpostorAtlas {
     gpu: Arc<AtlasGpu>,
     bind_group: wgpu::BindGroup,
+    /// Group 2 of the drawer's hull pipeline, once the atlas has hulls.
+    hull_group: std::sync::OnceLock<wgpu::BindGroup>,
 }
 
 impl ImpostorAtlas {
@@ -781,7 +814,23 @@ impl ImpostorAtlas {
             layout,
             entries: &entries,
         });
-        Self { gpu, bind_group }
+        Self { gpu, bind_group, hull_group: Default::default() }
+    }
+
+    /// The atlas's near hulls bound to `layout` ([`hull_layout`]), once they
+    /// are made.
+    pub fn hull_group(&self, device: &wgpu::Device, layout: &wgpu::BindGroupLayout) -> Option<&wgpu::BindGroup> {
+        let hull = self.gpu.hull()?;
+        Some(self.hull_group.get_or_init(|| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("Impostor Near Hull"),
+                layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: hull.as_entire_binding(),
+                }],
+            })
+        }))
     }
 
     pub fn gpu(&self) -> &Arc<AtlasGpu> {

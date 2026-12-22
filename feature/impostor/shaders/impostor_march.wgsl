@@ -49,9 +49,6 @@ fn impostor_content_range(frame: ImpostorFrame, range: vec2<f32>) -> vec2<f32> {
 // The most texels a ray takes through one view: past the longest slant between
 // neighbouring views (16 degrees across the depth of a 448 texel frame).
 const IMPOSTOR_MAX_TEXELS: u32 = 192u;
-// How deep a texel's surface is, in radii: the step of its 8-bit depth and a
-// leaf seen aslant.
-const IMPOSTOR_THICKNESS: f32 = 0.012;
 // How many of the three views around a ray it may go through.
 override IMPOSTOR_VIEWS: u32 = 3u;
 // Plants narrower on screen than this many pixels take the first view only

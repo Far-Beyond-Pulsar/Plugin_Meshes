@@ -26,6 +26,12 @@ struct ImpostorRay {
     reach: f32,
 }
 
+// A pixel's size at a mesh `reach` from the eye (the length of the view
+// direction, in mesh space, of an orthographic camera), in mesh units.
+fn impostor_footprint(reach: f32) -> f32 {
+    return reach * 2.0 / (abs(cameras[0].proj[1][1]) * globals.screen.y);
+}
+
 // The ray of the pixel `pixel` (its integer coordinates), through its centre.
 // It is made from the camera and the pixel alone, so whatever launched the
 // pixel (a proxy's fragment or the compute march) it is the same to the last
@@ -65,7 +71,7 @@ fn impostor_ray(inst: GpuInstanceData, pixel: vec2<u32>, key: u32) -> ImpostorRa
         );
         direction = normalize(impostor_local(inst, turn * toward, 0.0));
     }
-    let footprint = reach * 2.0 / (abs(p[1][1]) * globals.screen.y);
+    let footprint = impostor_footprint(reach);
 
     let seed = vec4<u32>(pixel, globals.frame, key);
     var xi = impostor_random(seed);

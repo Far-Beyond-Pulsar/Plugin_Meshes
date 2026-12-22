@@ -12,10 +12,9 @@ use pulsar_scenedb::{Entity, World};
 use skeletal_assets::math::Mat4;
 use skeletal_assets::runtime::pose::RuntimeSkeleton;
 use skeletal_assets::skeleton::Skeleton;
-use skeletal_assets::skinning::{joint_matrices, skin_lod};
 use skeletal_assets::skmesh::SkeletalMeshAsset;
 
-use super::{bounding_sphere, path_for_ref, SkeletalMeshComponent};
+use super::{SkeletalMeshComponent, path_for_ref};
 
 /// Computed once when the mesh loads, and shared by the components that draw it.
 #[derive(Debug, Default)]
@@ -23,13 +22,13 @@ pub(super) struct RestPose {
     /// Mesh-space matrix of every skeleton bone at rest, by bone id. Empty when
     /// the mesh names no readable skeleton.
     pub(super) bones: HashMap<String, Mat4>,
-    /// Bounding sphere of the most detailed LOD posed at rest; `None` with no
-    /// bones, where the stored vertices' own sphere holds.
-    pub(super) bounds: Option<[f32; 4]>,
+    /// The skeleton's hierarchy, in the bone order a physics rig indexes;
+    /// `None` with no bones.
+    pub(super) skeleton: Option<RuntimeSkeleton>,
 }
 
 impl RestPose {
-    fn new(mesh: &SkeletalMeshAsset, skeleton: &Skeleton) -> Result<Self, String> {
+    pub(super) fn new(skeleton: &Skeleton) -> Result<Self, String> {
         // The animator's own composition, so both give one size and orientation.
         let runtime = RuntimeSkeleton::new("", skeleton)?;
         let bones: HashMap<String, Mat4> = runtime
@@ -43,15 +42,10 @@ impl RestPose {
                     .map(|matrix| Mat4(matrix.to_cols_array())),
             )
             .collect();
-        let bounds = mesh.lod0().map(|lod| {
-            let posed = skin_lod(lod, &joint_matrices(mesh, &bones));
-            bounding_sphere(
-                posed
-                    .iter()
-                    .map(|v| [v.position.x, v.position.y, v.position.z]),
-            )
-        });
-        Ok(Self { bones, bounds })
+        Ok(Self {
+            bones,
+            skeleton: Some(runtime),
+        })
     }
 
     /// The rest pose of `mesh`'s skeleton, found through the file index. Reads
@@ -66,7 +60,7 @@ impl RestPose {
         };
         skeletal_assets::assets::load_skeleton_asset(&path)
             .map_err(|error| error.to_string())
-            .and_then(|asset| Self::new(mesh, &asset.skeleton()))
+            .and_then(|asset| Self::new(&asset.skeleton()))
             .unwrap_or_else(|error| {
                 tracing::warn!(%error, path = %path.display(), "could not read the mesh's rest pose");
                 Self::default()
@@ -112,6 +106,7 @@ pub(super) fn reload_meshes(world: &mut World, entities: &[Entity]) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use super::super::bounds::SkinBounds;
     use super::*;
     use skeletal_assets::math::{Transform, Vec3};
     use skeletal_assets::skeleton::Bone;
@@ -162,17 +157,14 @@ mod tests {
     #[test]
     fn a_bone_the_pose_does_not_cover_rests_where_the_skeleton_puts_it() {
         let asset = mesh();
-        let rest = RestPose::new(&asset, &armature()).unwrap();
-        let bounds = rest.bounds.expect("posed bounds");
-        assert!(
-            (bounds[0] - 1.0).abs() < 1e-5 && (bounds[3] - 1.0).abs() < 1e-5,
-            "{bounds:?}"
-        );
+        let rest = RestPose::new(&armature()).unwrap();
+        let skin_bounds = Arc::new(SkinBounds::new(&asset));
 
         let scaled = glam::Mat4::from_scale(glam::Vec3::splat(0.01)).to_cols_array_2d();
         let mut component = SkeletalMeshComponent {
             loaded_mesh: Some(Arc::new(asset)),
             rest_pose: Arc::new(rest),
+            skin_bounds,
             ..Default::default()
         };
         component.show_pose(Arc::from(Vec::<String>::new()), Vec::new());
@@ -181,6 +173,11 @@ mod tests {
                 .abs_diff_eq(glam::Mat4::from_cols_array_2d(&scaled), 1e-6)
         };
         assert!(rests(&component), "no animator");
+        let bounds = component.bounds_local;
+        assert!(
+            (bounds[0] - 1.0).abs() < 1e-3 && (bounds[3] - 1.0).abs() < 1e-3,
+            "{bounds:?}"
+        );
 
         let posed = glam::Mat4::from_translation(glam::Vec3::X).to_cols_array_2d();
         component.show_pose(Arc::from(vec!["hip".to_string()]), vec![posed]);

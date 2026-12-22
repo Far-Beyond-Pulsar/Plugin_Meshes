@@ -128,7 +128,7 @@ pub fn jobs(_task: &TaskContext, project: &Path, asset: &Path) -> Result<Vec<Job
 pub fn rebuild(project: &Path, asset: &Path) -> Result<asset_preparation::Ticket, String> {
     let bytes = engine_fs::virtual_fs::read_file(asset).map_err(|e| format!("{}: {e}", asset.display()))?;
     asset_preparation::retry_failed();
-    Ok(asset_preparation::request(cook_job(project, asset, bytes, true)?))
+    Ok(asset_preparation::request(cook_job(project, asset, bytes, true)?).asked())
 }
 
 /// The cook of the source `bytes` at `asset`; `again`: also the levels a current `.clade` already holds.

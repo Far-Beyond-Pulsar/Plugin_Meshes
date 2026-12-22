@@ -25,6 +25,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use engine_backend::scene::SharedScene;
 use helio_core::{SceneDerivation, SceneDerivationContext, SceneDerivationOutput};
@@ -38,7 +39,7 @@ use helio_vg_stream::VgRuntime;
 use pulsar_scenedb::gpu::GpuMirrorHandle;
 use pulsar_scenedb::{Entity, World};
 
-use crate::components::{StaticMeshComponent, StaticMeshDraw};
+use crate::components::{MeshAssetPath, StaticMeshComponent, StaticMeshDraw};
 use crate::mesh_materials::MeshMaterials;
 use crate::owned_composed_host::ComposedHolder;
 use crate::clade_settings::CladeSettings;
@@ -59,30 +60,25 @@ struct Resolved {
     bucket: ShadingBucket,
 }
 
-/// Syncs a holder is kept after no owner wants its mesh any more. A layer's flip or rebind takes its
-/// wants off and puts them back (possibly a sync apart): releasing the holder in between would drop
-/// the mesh, its materials and their textures, and every plant of the type would have nothing resident
-/// to draw until they are loaded again (measured: 3 to 3.5 s with no tree). About a second at the
-/// editor's ambient rate.
-pub const RELEASE_GRACE_SYNCS: u32 = 16;
-
-/// Which holders to release after this sync, and which are idle. `idle` is the count of syncs each
-/// holder has gone unwanted (the owner of the counts keeps it between calls).
+/// Which holders to release after this sync, and which are idle. `idle` is when each unwanted holder
+/// was first seen unwanted (the owner keeps it between calls). A holder is kept `grace` past that: a
+/// layer switched off and on again (by its toggle or a rebind) then still has its mesh, materials and
+/// Clade resident and draws at once, instead of nothing until they are loaded again (measured: 3 to
+/// 3.5 s with no tree). The host's grace is the one impostor atlases are kept by
+/// (`helio_pass_impostor::RETAIN_IDLE`), so the two representations of a plant go together.
 fn expire<'a>(
-    idle: &mut HashMap<u128, u32>,
+    idle: &mut HashMap<u128, Instant>,
     held: impl Iterator<Item = &'a u128>,
     wanted: impl Fn(u128) -> bool,
+    now: Instant,
+    grace: Duration,
 ) -> Vec<u128> {
     let mut gone = Vec::new();
     for &key in held {
         if wanted(key) {
             idle.remove(&key);
-        } else {
-            let count = idle.entry(key).or_insert(0);
-            *count += 1;
-            if *count > RELEASE_GRACE_SYNCS {
-                gone.push(key);
-            }
+        } else if now.duration_since(*idle.entry(key).or_insert(now)) >= grace {
+            gone.push(key);
         }
     }
     for key in &gone {
@@ -128,6 +124,16 @@ struct Holder {
     composed: Option<ComposedHolder>,
 }
 
+impl Holder {
+    /// Whether the holder's entity is still the one it made. A scene that was replaced or cleared
+    /// (a level load) takes it away, and a holder kept idle must not stand for what took its place.
+    fn stands(&self, world: &World) -> bool {
+        world
+            .get::<StaticMeshComponent>(self.entity)
+            .is_some_and(|mesh| mesh.mesh_asset.as_str() == MeshAssetPath::new(&self.mesh_asset).as_str())
+    }
+}
+
 /// What the publisher writes: the rows sorted by key and the sections they point at.
 #[derive(Default)]
 struct Table {
@@ -148,8 +154,8 @@ struct Table {
 #[derive(Default)]
 pub struct OwnedGeometryHost {
     holders: HashMap<u128, Holder>,
-    /// Syncs each unwanted holder has been kept ([`RELEASE_GRACE_SYNCS`]).
-    idle: HashMap<u128, u32>,
+    /// When each unwanted holder was first seen unwanted ([`expire`]).
+    idle: HashMap<u128, Instant>,
     table: Arc<Mutex<Table>>,
     link: OwnedGeometryLink,
     clade: CladeSettings,
@@ -327,7 +333,7 @@ impl OwnedGeometryHost {
 
     /// Whether an owner wants a mesh as a composed plant (a layer that draws Clades).
     pub fn wants_plants(&self) -> bool {
-        self.holders.values().any(|holder| wants_plant(true, &holder.wants))
+        self.holders.iter().any(|(key, holder)| !self.idle.contains_key(key) && wants_plant(true, &holder.wants))
     }
 
     /// Whether the holders differ from what owners want.
@@ -362,8 +368,15 @@ impl OwnedGeometryHost {
             return;
         }
         let wanted = Self::wanted(&scene.read().world);
-        let gone = expire(&mut self.idle, self.holders.keys(), |key| wanted.contains_key(&key));
-        let mut changed = !gone.is_empty();
+        let lost = self.drop_lost(&scene.read().world, runtime);
+        let gone = expire(
+            &mut self.idle,
+            self.holders.keys(),
+            |key| wanted.contains_key(&key),
+            Instant::now(),
+            helio_pass_impostor::RETAIN_IDLE,
+        );
+        let mut changed = lost || !gone.is_empty();
         if self.differs(&wanted) || !gone.is_empty() {
             let mut store = scene.write();
             let world = &mut store.world;
@@ -372,7 +385,10 @@ impl OwnedGeometryHost {
                     if let Some(composed) = &holder.composed {
                         composed.release(runtime);
                     }
-                    holder.wants.iter().for_each(|want| want.publish(None));
+                    holder.wants.iter().for_each(|want| {
+                        want.publish(None);
+                        want.set_plant_ready(false);
+                    });
                     world.despawn(holder.entity);
                 }
             }
@@ -423,8 +439,27 @@ impl OwnedGeometryHost {
         self.settle(now);
     }
 
+    /// Forgets the holders whose entity is no longer theirs ([`Holder::stands`]), without
+    /// despawning it: whether any was. A wanted one is made again by this sync.
+    fn drop_lost(&mut self, world: &World, runtime: &VgRuntime) -> bool {
+        let lost: Vec<u128> = self.holders.iter().filter(|(_, holder)| !holder.stands(world)).map(|(key, _)| *key).collect();
+        for key in &lost {
+            self.idle.remove(key);
+            if let Some(holder) = self.holders.remove(key) {
+                if let Some(composed) = &holder.composed {
+                    composed.release(runtime);
+                }
+                holder.wants.iter().for_each(|want| {
+                    want.publish(None);
+                    want.set_plant_ready(false);
+                });
+            }
+        }
+        !lost.is_empty()
+    }
+
     /// Records what a sync read. It is settled when nothing is still to come without a write (a
-    /// holder expiring by count, a mesh or material not resident yet, a plant being derived or cooked or that the
+    /// holder expiring by time, a mesh or material not resident yet, a plant being derived or cooked or that the
     /// virtual-geometry runtime streams) and the sync before read the same: a frame has flushed
     /// between them, so the pool ranges read are those writes'.
     fn settle(&mut self, now: Seen) {
@@ -485,6 +520,7 @@ impl OwnedGeometryHost {
                     None => tracing::error!("clade: {}: no section of the mesh matches the plant's materials; the plant has no Clade and is not drawn near", holder.mesh_asset),
                 }
             }
+            holder.wants.iter().for_each(|want| want.set_plant_ready(slot != OWNED_GEOMETRY_NOT_READY));
             composed_rows.push(composed);
             rows.push(OwnedGeometryRow::new(*key, slot, first, resolved.len() as u32, 1.0));
             let info = Arc::new(OwnedGeometryInfo {
@@ -506,7 +542,10 @@ impl OwnedGeometryHost {
             holder.wants.iter().for_each(|want| want.publish(Some(Arc::clone(&info))));
         }
         for holder in self.holders.values().filter(|holder| holder.resolved.is_none()) {
-            holder.wants.iter().for_each(|want| want.publish(None));
+            holder.wants.iter().for_each(|want| {
+                want.publish(None);
+                want.set_plant_ready(false);
+            });
         }
         // The plants' section templates follow every mesh's (the link's rows stay the meshes'): the
         // placements' and the proxies' firsts move with them.
@@ -673,26 +712,53 @@ mod tests {
     }
 
     #[test]
-    fn a_holder_survives_its_owners_letting_go_and_coming_back() {
-        // A layer flip takes the wants off for a sync and puts them back: the holder is never released,
-        // so there is no sync with nothing resident.
+    fn a_holder_survives_its_owners_letting_go_and_coming_back_seconds_later() {
+        // A layer switched off for a while and on again: the holder is never released, so there is no
+        // frame with nothing resident.
         let mut idle = HashMap::new();
         let held = [7u128, 9u128];
-        assert!(expire(&mut idle, held.iter(), |key| key == 9).is_empty(), "7 is unwanted for one sync");
-        assert_eq!(idle.get(&7), Some(&1));
-        assert!(expire(&mut idle, held.iter(), |_| true).is_empty());
-        assert!(idle.is_empty(), "wanted again: the count restarts");
+        let (start, grace) = (Instant::now(), Duration::from_secs(60));
+        let mut at = |seconds, wanted: &[u128]| {
+            expire(&mut idle, held.iter(), |key| wanted.contains(&key), start + Duration::from_secs(seconds), grace)
+        };
+        assert!(at(0, &[9]).is_empty());
+        assert!(at(30, &[9]).is_empty(), "7 is unwanted for half the grace, many syncs or one");
+        assert!(at(31, &[7, 9]).is_empty());
+        assert!(at(80, &[9]).is_empty(), "wanted again in between: the time restarts");
+        assert!(at(139, &[9]).is_empty());
     }
 
     #[test]
     fn a_holder_nobody_wants_is_released_after_the_grace_and_only_then() {
         let mut idle = HashMap::new();
         let held = [7u128];
-        for sync in 1..=RELEASE_GRACE_SYNCS {
-            assert!(expire(&mut idle, held.iter(), |_| false).is_empty(), "sync {sync}: still kept");
+        let (start, grace) = (Instant::now(), Duration::from_secs(60));
+        for seconds in [0, 1, 59] {
+            let at = start + Duration::from_secs(seconds);
+            assert!(expire(&mut idle, held.iter(), |_| false, at, grace).is_empty(), "{seconds} s: still kept");
         }
-        assert_eq!(expire(&mut idle, held.iter(), |_| false), vec![7], "past the grace: released");
-        assert!(idle.is_empty(), "a released holder's count goes with it");
+        assert_eq!(expire(&mut idle, held.iter(), |_| false, start + grace, grace), vec![7], "past the grace: released");
+        assert!(idle.is_empty(), "a released holder's time goes with it");
+    }
+
+    #[test]
+    fn a_holder_whose_entity_the_scene_took_away_does_not_stand() {
+        let mut world = World::new();
+        let entity = world.spawn();
+        world.insert(entity, StaticMeshComponent::unplaced("tree.mesh", ""));
+        let holder = Holder {
+            entity,
+            mesh_asset: "tree.mesh".into(),
+            materials: String::new(),
+            wants: Vec::new(),
+            resolved: None,
+            extents: None,
+            composed: None,
+        };
+        assert!(holder.stands(&world));
+        world.despawn(entity);
+        assert!(!holder.stands(&world));
+        assert!(!holder.stands(&World::new()), "nor in the scene that replaced it");
     }
 
     #[test]
