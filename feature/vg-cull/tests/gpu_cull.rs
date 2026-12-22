@@ -2711,14 +2711,14 @@ fn a_two_pass_run_over_current_depth_defers_replays_and_drops_what_a_pyramid_hid
     let p0 = seeded_phase(&g, &mut core, &r, &inputs, Some(&hides_nothing), None, 0);
     assert!(p0.items.is_empty(), "a cold early phase draws nothing");
     assert_eq!(deferred(&p0), 2, "each instance is deferred whole");
-    let p1 = seeded_phase(&g, &mut core, &r, &inputs, Some(&hides_nothing), Some(&hides_nothing), 1);
+    let p1 = seeded_phase(&g, &mut core, &r, &inputs, Some(&hides_nothing), None, 1);
     assert_eq!(p1.items, want, "the late phase draws what was deferred: nothing is missing");
 
     // Frame 2: last frame's visible set is drawn early; the late phase has nothing left.
     seeded_begin(&g, &mut core, &inputs);
     let p0 = seeded_phase(&g, &mut core, &r, &inputs, Some(&hides_nothing), Some(&hides_nothing), 0);
     assert_eq!(p0.items, want, "the early phase replays last frame's visible set");
-    let p1 = seeded_phase(&g, &mut core, &r, &inputs, Some(&hides_nothing), Some(&hides_nothing), 1);
+    let p1 = seeded_phase(&g, &mut core, &r, &inputs, Some(&hides_nothing), None, 1);
     assert!(p1.items.is_empty());
 
     // Frame 3: last frame's pyramid hides everything (the early phase's second pyramid), this
@@ -2727,7 +2727,7 @@ fn a_two_pass_run_over_current_depth_defers_replays_and_drops_what_a_pyramid_hid
     let p0 = seeded_phase(&g, &mut core, &r, &inputs, Some(&hides_nothing), Some(&hides_all), 0);
     assert!(p0.items.is_empty(), "what last frame's pyramid hides waits for this frame's depth");
     assert_eq!(p0.state[stats_index(stats::CULLED_OCCLUSION)], 0, "the early phase drops nothing on last frame's depth");
-    let p1 = seeded_phase(&g, &mut core, &r, &inputs, Some(&hides_nothing), Some(&hides_nothing), 1);
+    let p1 = seeded_phase(&g, &mut core, &r, &inputs, Some(&hides_nothing), None, 1);
     assert_eq!(p1.items, want);
 
     // Frame 4: the depth the drawers before the run left hides everything: dropped early, whole
@@ -2736,16 +2736,16 @@ fn a_two_pass_run_over_current_depth_defers_replays_and_drops_what_a_pyramid_hid
     let p0 = seeded_phase(&g, &mut core, &r, &inputs, Some(&hides_all), Some(&hides_nothing), 0);
     assert!(p0.items.is_empty());
     assert_eq!(statx(&p0, stats_ext::INSTANCES_OCCLUDED), 2);
-    let p1 = seeded_phase(&g, &mut core, &r, &inputs, Some(&hides_nothing), Some(&hides_nothing), 1);
+    let p1 = seeded_phase(&g, &mut core, &r, &inputs, Some(&hides_nothing), None, 1);
     assert!(p1.items.is_empty(), "nothing was deferred");
 
-    // Frame 5: nothing was visible in frame 4, so all is deferred; the late phase drops it on
-    // the depth before the run (its second pyramid), though the run's own depth hides nothing.
+    // Frame 5: nothing was visible in frame 4, so all is deferred; the late phase drops what this
+    // frame's depth hides.
     seeded_begin(&g, &mut core, &inputs);
     let p0 = seeded_phase(&g, &mut core, &r, &inputs, Some(&hides_nothing), Some(&hides_nothing), 0);
     assert!(p0.items.is_empty());
-    let p1 = seeded_phase(&g, &mut core, &r, &inputs, Some(&hides_nothing), Some(&hides_all), 1);
-    assert!(p1.items.is_empty(), "hidden by the depth the run is drawn over");
+    let p1 = seeded_phase(&g, &mut core, &r, &inputs, Some(&hides_all), None, 1);
+    assert!(p1.items.is_empty(), "hidden by this frame's depth");
     assert!(p1.state[stats_index(stats::CULLED_OCCLUSION)] > 0);
 
     // Without the second pass the same run is one exact phase, as before.

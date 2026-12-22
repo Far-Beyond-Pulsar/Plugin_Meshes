@@ -319,7 +319,13 @@ struct Output {
     tile_counters: Vec<u32>,
     stats: Vec<u32>,
     fallback: bool,
+    /// The late cull's pyramid over [`FRAME_DEPTH`]: its base and its one-texel top.
+    hiz: Vec<f32>,
+    hiz_top: f32,
 }
+
+/// The depth the frame's other drawers left everywhere: behind the clusters.
+const FRAME_DEPTH: f32 = 0.04;
 
 fn run(g: &Gpu, s: &Scene, force_fallback: bool) -> Output {
     run_counting(g, s, force_fallback, true)
@@ -363,6 +369,63 @@ fn run_counting(
     };
     let mut enc = g.device.create_command_encoder(&Default::default());
     raster.encode(&g.device, &g.queue, &mut enc, &mut targets, &inputs);
+
+    let texture = |format, mips, usage| {
+        g.device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+            mip_level_count: mips,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: usage | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        })
+    };
+    let frame_depth = texture(wgpu::TextureFormat::Depth32Float, 1, wgpu::TextureUsages::RENDER_ATTACHMENT);
+    let frame_depth = frame_depth.create_view(&Default::default());
+    enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+            view: &frame_depth,
+            depth_ops: Some(wgpu::Operations {
+                load: wgpu::LoadOp::Clear(FRAME_DEPTH),
+                store: wgpu::StoreOp::Store,
+            }),
+            stencil_ops: None,
+        }),
+        ..Default::default()
+    });
+    let hiz = texture(
+        wgpu::TextureFormat::R32Float,
+        W.ilog2() + 1,
+        wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
+    );
+    VgHizPass::late(&g.device, &helio_vg_format::VgRun::DIRECT).record(
+        &g.device,
+        &mut helio_core::CommandRecorder::from_encoder(&mut enc),
+        &hiz,
+        &frame_depth,
+        Some((&targets.depth_view, &targets.sw_keys)),
+        W,
+        H,
+    );
+    let top = g.device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 4,
+        usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    enc.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            mip_level: W.ilog2(),
+            ..hiz.as_image_copy()
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &top,
+            layout: Default::default(),
+        },
+        wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+    );
     g.queue.submit([enc.finish()]);
 
     let tiles = (targets.tiles_x * targets.tiles_y) as u64;
@@ -379,7 +442,28 @@ fn run_counting(
         tile_counters: u32s(&targets.tile_counters, tiles * 2),
         stats: u32s(&targets.stats, stat::COUNT as u64),
         fallback: raster.uses_tile_fallback(),
+        hiz: read_texture(g, &hiz, wgpu::TextureAspect::All)
+            .into_iter()
+            .map(f32::from_bits)
+            .collect(),
+        hiz_top: f32::from_bits(u32s(&top, 1)[0]),
     }
+}
+
+/// The late cull hides what is behind anything drawn so far: the frame's other drawers, the
+/// hardware raster and the compute raster, whichever is nearest at a pixel.
+fn check_hiz(o: &Output) {
+    let mut nearest_is = [0u32; 3];
+    for i in 0..(W * H) as usize {
+        let sw = f32::from_bits((o.keys[i] >> 32) as u32);
+        let from = [FRAME_DEPTH, o.depth[i], sw];
+        let nearest = from.into_iter().fold(0.0, f32::max);
+        assert_eq!(o.hiz[i], nearest, "pixel {i}: {from:?}");
+        nearest_is[from.iter().position(|d| *d == nearest).unwrap()] += 1;
+    }
+    assert!(nearest_is.iter().all(|n| *n > 0), "{nearest_is:?}");
+    let farthest = o.hiz.iter().copied().fold(f32::INFINITY, f32::min);
+    assert_eq!(o.hiz_top, farthest, "a level holds the farthest of the texels under it");
 }
 
 fn check_tier1(s: &Scene, o: &Output) {
@@ -490,12 +574,14 @@ fn raster_matches_reference() {
     assert!(fallback.fallback);
     check_tier1(&s, &fallback);
     check_tier2(&s, &fallback);
+    check_hiz(&fallback);
 
     if g.int64 {
         let atomic = run(&g, &s, false);
         assert!(!atomic.fallback);
         check_tier1(&s, &atomic);
         check_tier2(&s, &atomic);
+        check_hiz(&atomic);
         // Both kernels draw the same triangle at every pixel, its depth to a few roundings (an adapter
         // may fuse or reorder either kernel's sums).
         let diff = atomic

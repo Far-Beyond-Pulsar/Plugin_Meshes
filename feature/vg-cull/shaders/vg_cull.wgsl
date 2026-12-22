@@ -125,9 +125,8 @@ struct VgSeed {
 @group(0) @binding(25) var<storage, read_write> vg_contexts: array<VgInstanceContext>;
 @group(0) @binding(26) var<uniform> vg_seed: VgSeed;
 // A second pyramid, for a run that culls two-pass over this frame's depth
-// (`VGC_FLAG_CURRENT_HIZ` with `VGC_FLAG_TWO_PHASE`): last frame's in the early
-// phase, the depth the drawers before the run left in the late one
-// (`occlusion_policy`). A 1x1 stand-in otherwise (`aux_valid` 0).
+// (`VGC_FLAG_CURRENT_HIZ` with `VGC_FLAG_TWO_PHASE`): last frame's, in its early
+// phase (`occlusion_policy`). A 1x1 stand-in otherwise (`aux_valid` 0).
 @group(0) @binding(27) var hiz_aux_tex: texture_2d<f32>;
 
 @group(1) @binding(0) var<uniform> rp: PhaseParams;
@@ -479,7 +478,8 @@ const POLICY_DROP: u32 = 2u;
 //            frame's Hi-Z (old view-projection); everything else is deferred.
 //            Wrong answers here are safe both ways: a false "visible" is just
 //            an extra draw, a false "occluded" is retested in phase 1.
-//   phase 1: retest deferred work against the Hi-Z built from phase-0 depth.
+//   phase 1: retest deferred work against the Hi-Z of this frame's depth, the
+//            drawers before the run and the run's own phase 0.
 //   current Hi-Z (VGC_FLAG_CURRENT_HIZ): the run is drawn after other drawers
 //            and `hiz_tex` of its early phase is this frame's depth as they
 //            left it (exact, this frame's view-projection): work it hides is
@@ -487,10 +487,8 @@ const POLICY_DROP: u32 = 2u;
 //            VGC_FLAG_TWO_PHASE the run also hides itself: the early phase
 //            keeps only what was visible last frame and that last frame's
 //            pyramid (`hiz_aux_tex`, old view-projection) does not hide, and
-//            defers the rest; the late phase retests the deferred work against
-//            the depth the drawers before the run left (`hiz_aux_tex`) and the
-//            pyramid of the run's own early depth (`hiz_tex`), both exact. So
-//            nothing that this frame's depth leaves visible is missing.
+//            defers the rest to phase 1. So nothing that this frame's depth
+//            leaves visible is missing.
 fn occlusion_policy(key: u32, b: VgBound) -> u32 {
     let current = (params.flags & VGC_FLAG_CURRENT_HIZ) != 0u;
     let two_phase = (params.flags & VGC_FLAG_TWO_PHASE) != 0u;
@@ -510,7 +508,6 @@ fn occlusion_policy(key: u32, b: VgBound) -> u32 {
     }
     if !current && !two_phase { return POLICY_PROCESS; }
     let rect = bound_rect(b, cameras[0].view_proj);
-    if current && rp.aux_valid != 0u && hiz_hides(hiz_aux_tex, rect) { return POLICY_DROP; }
     if rp.hiz_valid != 0u && hiz_hides(hiz_tex, rect) { return POLICY_DROP; }
     return POLICY_PROCESS;
 }

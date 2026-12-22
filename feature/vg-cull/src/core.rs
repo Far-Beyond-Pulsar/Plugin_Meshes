@@ -1372,9 +1372,9 @@ impl VgCullCore {
 
     /// [`Self::record_phase`] with the second pyramid of a run that culls two-pass over this
     /// frame's depth ([`VgCullConfig::two_pass_over_current_hiz`]). For such a run `hiz` is the
-    /// depth the drawers before it left (phase 0) and the pyramid of its own phase-0 depth
-    /// (phase 1); `aux` is last frame's pyramid (phase 0) and the depth the drawers before it
-    /// left (phase 1). `aux` is ignored by any other run.
+    /// depth the drawers before it left (phase 0) and that depth with its own phase 0 over it
+    /// (phase 1); `aux` is last frame's pyramid, read in phase 0. `aux` is ignored by any other
+    /// run.
     #[allow(clippy::too_many_arguments)] // One more than `record_phase`, which the tests call.
     pub fn record_phase_over(
         &mut self,
@@ -1413,10 +1413,9 @@ impl VgCullCore {
         // This frame's Hi-Z (`current_hiz`) is valid whenever it is there.
         let hiz_valid = hiz.is_some()
             && (self.config.current_hiz || (two_phase && (phase == 1 || self.frame >= 2)));
-        // The second pyramid: last frame's in the early phase (none on the first frame), this
-        // frame's depth before the run in the late one.
-        let aux = aux.filter(|_| self.config.current_hiz && two_phase);
-        let aux_valid = aux.is_some() && (phase == 1 || self.frame >= 2);
+        // The second pyramid: last frame's in the early phase (none on the first frame).
+        let aux = aux.filter(|_| self.config.current_hiz && two_phase && phase == 0);
+        let aux_valid = aux.is_some() && self.frame >= 2;
 
         let block = u64::from(phase) * ROUND_STRIDE;
         queue.write_buffer(

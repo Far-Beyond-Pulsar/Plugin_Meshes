@@ -16,7 +16,7 @@
 //!  VgInputs        publishes `VgCullInputs` as `vg_cull_inputs`
 //!  VgCullEarly     phase 0 against last frame's Hi-Z; each instance tested whole, its context written
 //!  VgRasterEarly   hardware and software raster of phase 0
-//!  VgHizLate       Hi-Z of the phase-0 depth -> `vg_hiz_late`
+//!  VgHizLate       Hi-Z of the frame's depth with phase 0 over it -> `vg_hiz_late`
 //!  VgCullLate      phase 1 against that Hi-Z
 //!  VgRasterLate    delta of phase 1
 //!  VgStreamEnd     records the page-request readback

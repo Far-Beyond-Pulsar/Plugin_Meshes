@@ -140,7 +140,8 @@
 //! VgCullEarlyPass   phase 0: re-draw what was visible last frame (tested against
 //!                   last frame's Hi-Z), defer the rest; writes "vg_cull_early"
 //! <tier raster, early>   draws phase-0 args (`phase 0` ranges/args below)
-//! <Hi-Z build>      MUST publish a Hi-Z from the phase-0 depth as `KEY_HIZ_LATE`
+//! <Hi-Z build>      MUST publish a Hi-Z of the frame's depth with everything phase 0
+//!                   drew, in hardware and in compute, as `KEY_HIZ_LATE`
 //! VgCullLatePass    phase 1: retest deferred work against that Hi-Z; writes "vg_cull"
 //! <tier raster, late>    draws the phase-1 delta (`phase 1` ranges/args below)
 //! ```
@@ -155,9 +156,8 @@
 //! [`VgCullConfig::two_pass_over_current_hiz`] the run also hides itself: the
 //! early phase keeps only what was visible last frame and last frame's pyramid
 //! ([`KEY_HIZ_EARLY`], the frame's) does not hide, and defers the rest; the
-//! late phase retests the deferred work against this frame's depth before the
-//! run and the pyramid of the run's own early depth. Nothing this frame's
-//! depth leaves visible is missing, so nothing pops.
+//! late phase retests the deferred work against [`KEY_HIZ_LATE`]. Nothing this
+//! frame's depth leaves visible is missing, so nothing pops.
 //!
 //! # Output buffers
 //!

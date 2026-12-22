@@ -174,7 +174,7 @@ pub struct VgCullEarlyPass {
     gate: Option<helio_vg_format::VgRunGate>,
 }
 
-/// Phase 1: retest deferred work against the Hi-Z of the phase-0 depth.
+/// Phase 1: retest deferred work against the Hi-Z of the frame's depth with phase 0 drawn over it.
 pub struct VgCullLatePass {
     core: Arc<Mutex<VgCullCore>>,
     buffers: Arc<VgCullBuffers>,
@@ -350,15 +350,8 @@ impl RenderPass for VgCullLatePass {
         let hiz = ctx
             .registry
             .texture_view(ResourceKey::new(self.run.hiz_late));
-        // The late phase of a run drawn after other drawers also retests against the depth they
-        // left (the run's early Hi-Z): its own phase-0 pyramid holds only what the run drew.
-        let aux = if core.config.current_hiz {
-            ctx.registry.texture_view(ResourceKey::new(self.run.hiz_early))
-        } else {
-            None
-        };
         let mut rec = ctx.graphics_cmds();
-        core.record_phase_over(&mut rec, ctx.device, ctx.queue, ctx.camera, &inputs, hiz, aux, 1);
+        core.record_phase_over(&mut rec, ctx.device, ctx.queue, ctx.camera, &inputs, hiz, None, 1);
         Ok(())
     }
 }

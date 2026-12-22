@@ -1,6 +1,6 @@
 //! Render-graph wrappers of the raster: [`VgRasterEarlyPass`] (phase 0),
-//! [`VgHizLatePass`] (Hi-Z of the phase-0 depth, published as `vg_hiz_late`
-//! for the late cull) and [`VgRasterLatePass`] (phase 1 delta). The three
+//! [`VgHizPass::late`] (Hi-Z of the frame's depth with phase 0 drawn over it,
+//! published as `vg_hiz_late` for the late cull) and [`VgRasterLatePass`] (phase 1 delta). The three
 //! share one [`VgRasterShared`].
 //!
 //! Graph order (see `helio-presets`):
@@ -457,17 +457,30 @@ impl RenderPass for VgRasterLatePass {
 
 // ── Hi-Z of the phase-0 depth ───────────────────────────────────────────────
 
+/// The pyramid's base: the frame's depth so far (`mip0`), or the nearest of it
+/// and of what the run's phase 0 drew, in hardware and in compute
+/// (`mip0_with_run`; reversed-Z, a pixel nothing covers is 0).
 const HIZ_MIP0_WGSL: &str = r#"
 struct P { dst: vec2<u32>, pad: vec2<u32> }
 @group(0) @binding(0) var<uniform> p: P;
-@group(0) @binding(1) var src_depth: texture_depth_2d;
+@group(0) @binding(1) var frame_depth: texture_depth_2d;
 @group(0) @binding(2) var dst: texture_storage_2d<r32float, write>;
+@group(0) @binding(3) var hw_depth: texture_depth_2d;
+// {id, depth bits} a pixel, row by row (`VgTargets::sw_keys`).
+@group(0) @binding(4) var<storage, read> sw_keys: array<vec2<u32>>;
 
 @compute @workgroup_size(8, 8)
 fn mip0(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (any(gid.xy >= p.dst)) { return; }
-    let d = textureLoad(src_depth, vec2<i32>(gid.xy), 0);
-    textureStore(dst, vec2<i32>(gid.xy), vec4<f32>(d, 0.0, 0.0, 1.0));
+    textureStore(dst, gid.xy, vec4<f32>(textureLoad(frame_depth, gid.xy, 0), 0.0, 0.0, 1.0));
+}
+
+@compute @workgroup_size(8, 8)
+fn mip0_with_run(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (any(gid.xy >= p.dst)) { return; }
+    let hw = max(textureLoad(frame_depth, gid.xy, 0), textureLoad(hw_depth, gid.xy, 0));
+    let sw = bitcast<f32>(sw_keys[gid.y * p.dst.x + gid.x].y);
+    textureStore(dst, gid.xy, vec4<f32>(max(hw, sw), 0.0, 0.0, 1.0));
 }
 "#;
 
@@ -479,11 +492,20 @@ struct HizLevel {
 /// What a [`VgHizPass`] builds its pyramid from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VgHizSource {
-    /// The run's own phase-0 depth, into its `hiz_late` (the late cull's).
+    /// The frame's depth with what the run's phase 0 drew over it, into the
+    /// run's `hiz_late` (the late cull's).
     PhaseZero,
     /// The frame's depth as the drawers before the run left it, into the run's
     /// `hiz_early` (a run drawn after other drawers, `VgRun::builds_hiz_early`).
     FrameDepth,
+}
+
+/// What a pyramid's base is read from.
+#[derive(Clone, PartialEq)]
+struct HizBase {
+    frame_depth: wgpu::TextureView,
+    /// The run's phase-0 targets: `VgTargets::depth_view` and `sw_keys`.
+    run: Option<(wgpu::TextureView, wgpu::Buffer)>,
 }
 
 /// Builds a Hi-Z pyramid ([`VgHizSource`]) into a graph texture the run's cull
@@ -497,8 +519,8 @@ pub struct VgHizPass {
     mipn: helio_core::shader::DeferredCompute,
     mipn_bgl: wgpu::BindGroupLayout,
     levels: Vec<HizLevel>,
-    /// Source depth view the level 0 group was built for.
-    built_for: Option<(wgpu::TextureView, u32, u32)>,
+    /// The size and base sources the level groups were built for.
+    built_for: Option<(HizBase, u32, u32)>,
     mip_views: Vec<wgpu::TextureView>,
 }
 
@@ -510,7 +532,7 @@ impl VgHizPass {
         self
     }
 
-    /// The late cull's Hi-Z of the run's phase-0 depth.
+    /// The late cull's Hi-Z: the frame's depth with the run's phase 0.
     pub fn late(device: &wgpu::Device, run: &'static VgRun) -> Self {
         Self::new(device, run, VgHizSource::PhaseZero)
     }
@@ -537,8 +559,8 @@ impl VgHizPass {
             },
             count: None,
         };
-        let sampled = |sample_type| wgpu::BindGroupLayoutEntry {
-            binding: 1,
+        let sampled = |binding, sample_type| wgpu::BindGroupLayoutEntry {
+            binding,
             visibility: cs,
             ty: wgpu::BindingType::Texture {
                 sample_type,
@@ -553,19 +575,27 @@ impl VgHizPass {
                 entries,
             })
         };
-        let mip0_bgl = bgl(
-            "VG Hiz mip0",
-            &[
-                uniform(0),
-                sampled(wgpu::TextureSampleType::Depth),
-                storage_tex,
-            ],
-        );
+        let with_run = source == VgHizSource::PhaseZero;
+        let mut mip0_entries = vec![uniform(0), sampled(1, wgpu::TextureSampleType::Depth), storage_tex];
+        if with_run {
+            mip0_entries.push(sampled(3, wgpu::TextureSampleType::Depth));
+            mip0_entries.push(wgpu::BindGroupLayoutEntry {
+                binding: 4,
+                visibility: cs,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            });
+        }
+        let mip0_bgl = bgl("VG Hiz mip0", &mip0_entries);
         let mipn_bgl = bgl(
             "VG Hiz mipN",
             &[
                 uniform(0),
-                sampled(wgpu::TextureSampleType::Float { filterable: false }),
+                sampled(1, wgpu::TextureSampleType::Float { filterable: false }),
                 storage_tex,
             ],
         );
@@ -589,7 +619,12 @@ impl VgHizPass {
             run,
             source,
             gate: None,
-            mip0: pipeline("VG Hiz mip0", HIZ_MIP0_WGSL, "mip0", &mip0_bgl),
+            mip0: pipeline(
+                "VG Hiz mip0",
+                HIZ_MIP0_WGSL,
+                if with_run { "mip0_with_run" } else { "mip0" },
+                &mip0_bgl,
+            ),
             mipn: pipeline("VG Hiz mipN", helio_pass_hiz::HIZ_REDUCE, "main_farthest", &mipn_bgl),
             mip0_bgl,
             mipn_bgl,
@@ -603,7 +638,7 @@ impl VgHizPass {
         &mut self,
         device: &wgpu::Device,
         texture: &wgpu::Texture,
-        depth: &wgpu::TextureView,
+        base: HizBase,
         width: u32,
         height: u32,
     ) {
@@ -623,7 +658,7 @@ impl VgHizPass {
             let (layout, source, params): (_, wgpu::BindingResource<'_>, [u32; 4]) = if mip == 0 {
                 (
                     &self.mip0_bgl,
-                    wgpu::BindingResource::TextureView(depth),
+                    wgpu::BindingResource::TextureView(&base.frame_depth),
                     [size.0, size.1, 0, 0],
                 )
             } else {
@@ -644,23 +679,34 @@ impl VgHizPass {
                 contents: bytemuck::cast_slice(&params),
                 usage: wgpu::BufferUsages::UNIFORM,
             });
+            let mut entries = vec![
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: source,
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(dst_view),
+                },
+            ];
+            if let Some((hw_depth, sw_keys)) = base.run.as_ref().filter(|_| mip == 0) {
+                entries.push(wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(hw_depth),
+                });
+                entries.push(wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: sw_keys.as_entire_binding(),
+                });
+            }
             let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("VG Hiz level"),
                 layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: uniform.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: source,
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(dst_view),
-                    },
-                ],
+                entries: &entries,
             });
             self.levels.push(HizLevel {
                 group,
@@ -668,7 +714,43 @@ impl VgHizPass {
             });
             size = ((size.0 >> 1).max(1), (size.1 >> 1).max(1));
         }
-        self.built_for = Some((depth.clone(), width, height));
+        self.built_for = Some((base, width, height));
+    }
+
+    /// Records the pyramid of `frame_depth`, and for the late cull's of `run`
+    /// (what the run's phase 0 drew), into `texture`. All are `width x height`.
+    #[allow(clippy::too_many_arguments)] // The sources of one pyramid.
+    pub fn record(
+        &mut self,
+        device: &wgpu::Device,
+        cmds: &mut helio_core::CommandRecorder<'_>,
+        texture: &wgpu::Texture,
+        frame_depth: &wgpu::TextureView,
+        run: Option<(&wgpu::TextureView, &wgpu::Buffer)>,
+        width: u32,
+        height: u32,
+    ) {
+        debug_assert_eq!(run.is_some(), self.source == VgHizSource::PhaseZero);
+        let base = HizBase {
+            frame_depth: frame_depth.clone(),
+            run: run.map(|(depth, keys)| (depth.clone(), keys.clone())),
+        };
+        if self
+            .built_for
+            .as_ref()
+            .is_none_or(|(built, w, h)| *built != base || (*w, *h) != (width, height))
+        {
+            self.rebuild(device, texture, base, width, height);
+        }
+        let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some(self.pass_name()),
+            timestamp_writes: None,
+        });
+        for (mip, level) in self.levels.iter().enumerate() {
+            pass.set_pipeline(if mip == 0 { &self.mip0 } else { &self.mipn });
+            pass.set_bind_group(0, &level.group, &[]);
+            pass.dispatch_workgroups(level.groups.0, level.groups.1, 1);
+        }
     }
 }
 
@@ -677,6 +759,13 @@ impl VgHizPass {
         match self.source {
             VgHizSource::PhaseZero => self.run.hiz_late,
             VgHizSource::FrameDepth => self.run.hiz_early,
+        }
+    }
+
+    fn pass_name(&self) -> &'static str {
+        match self.source {
+            VgHizSource::PhaseZero => self.run.names.hiz_late,
+            VgHizSource::FrameDepth => self.run.names.hiz_early,
         }
     }
 }
@@ -688,17 +777,14 @@ impl RenderPass for VgHizPass {
     }
 
     fn name(&self) -> &'static str {
-        match self.source {
-            VgHizSource::PhaseZero => self.run.names.hiz_late,
-            VgHizSource::FrameDepth => self.run.names.hiz_early,
-        }
+        self.pass_name()
     }
 
     fn declare_resources(&self, builder: &mut ResourceBuilder) {
-        match self.source {
-            VgHizSource::PhaseZero => builder.read(self.run.raster_early),
-            // After the drawers before the run: their depth.
-            VgHizSource::FrameDepth => builder.read(helio_core::resource_keys::DEPTH),
+        // After the drawers before the run: their depth.
+        builder.read(helio_core::resource_keys::DEPTH);
+        if self.source == VgHizSource::PhaseZero {
+            builder.read(self.run.raster_early);
         }
         // Full mip chain is allocated for R32Float by the graph (like `hiz`).
         builder.write_color(
@@ -724,7 +810,7 @@ impl RenderPass for VgHizPass {
         {
             return Ok(());
         }
-        let (depth, width, height) = match self.source {
+        let run = match self.source {
             VgHizSource::PhaseZero => {
                 let Some(early) = ctx
                     .registry
@@ -732,30 +818,15 @@ impl RenderPass for VgHizPass {
                 else {
                     return Ok(());
                 };
-                (early.depth, early.width, early.height)
+                Some((early.depth, early.sw_keys))
             }
-            VgHizSource::FrameDepth => (ctx.depth, ctx.width, ctx.height),
+            VgHizSource::FrameDepth => None,
         };
         let Some(texture) = ctx.resource_pool.get_texture(self.output()) else {
             return Ok(());
         };
-        let stale = self
-            .built_for
-            .as_ref()
-            .is_none_or(|(view, w, h)| view != depth || *w != width || *h != height);
-        if stale {
-            self.rebuild(ctx.device, texture, depth, width, height);
-        }
-        let mut cmds = ctx.graphics_cmds();
-        let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some(self.name()),
-            timestamp_writes: None,
-        });
-        for (mip, level) in self.levels.iter().enumerate() {
-            pass.set_pipeline(if mip == 0 { &self.mip0 } else { &self.mipn });
-            pass.set_bind_group(0, &level.group, &[]);
-            pass.dispatch_workgroups(level.groups.0, level.groups.1, 1);
-        }
+        let (device, depth, width, height) = (ctx.device, ctx.depth, ctx.width, ctx.height);
+        self.record(device, &mut ctx.graphics_cmds(), texture, depth, run, width, height);
         Ok(())
     }
 }
