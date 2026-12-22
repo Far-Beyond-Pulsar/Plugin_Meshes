@@ -4,7 +4,7 @@
 //! GPU's division rounds a density to the other side of a rank's threshold (counted, bounded).
 //! Skipped (it says so) where the machine has no software adapter: it never takes the machine's GPU.
 
-use helio_clade_format::thinning::{decide, quantize_exponent, PieceKind, PieceLevel, PlantTuning, Tuning, PART_PX, THINNING_WGSL, TWIG_CAPS};
+use helio_clade_format::thinning::{decide, quantize_exponent, PieceKind, PieceLevel, PlantTuning, Tuning, PART_PX, THINNING_WGSL, TWIG_CAPS, TWIG_PX};
 use wgpu::util::DeviceExt;
 
 const CASES: u32 = 20_000;
@@ -68,6 +68,7 @@ fn wgsl_decision_matches_rust() {
                     exponents: [quantize_exponent(0.5 + rng.unit()), quantize_exponent(0.5 + rng.unit())],
                     twig_cap: [0.0, TWIG_CAPS[0], TWIG_CAPS[1], TWIG_CAPS[2]][rng.next() as usize % 4],
                     part_px: [0.0, PART_PX[0], PART_PX[1], PART_PX[2], PART_PX[3]][rng.next() as usize % 5],
+                    twig_px: [0.0, TWIG_PX[0], TWIG_PX[1], TWIG_PX[2]][rng.next() as usize % 4],
                 }
             },
         };
