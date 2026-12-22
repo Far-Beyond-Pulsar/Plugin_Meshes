@@ -65,6 +65,7 @@ pub mod ray_scene;
 mod canopy_cover;
 mod canopy_scene;
 mod ray_table;
+mod shared_blas;
 pub mod records;
 mod settings_findings;
 pub mod skin_cache;
