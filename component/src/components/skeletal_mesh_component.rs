@@ -40,6 +40,7 @@ mod links;
 pub use links::relink_skeletal_meshes;
 mod pose_holder;
 pub use pose_holder::{drive_held_bones, held_pose, release_held_bones, set_animated_meshes};
+mod bounds;
 mod rest_pose;
 pub use rest_pose::skeleton_file_changed;
 
@@ -47,6 +48,7 @@ pub use rest_pose::skeleton_file_changed;
 pub struct LoadedSkeletalMesh(
     pub Arc<skeletal_assets::skmesh::SkeletalMeshAsset>,
     Arc<rest_pose::RestPose>,
+    Arc<bounds::SkinBounds>,
 );
 
 /// A skinned mesh placed in the scene. The authored link is a typed UUID;
@@ -80,6 +82,9 @@ pub struct SkeletalMeshComponent {
     /// The loaded mesh's skeleton at rest.
     #[serde(skip)]
     rest_pose: Arc<rest_pose::RestPose>,
+    /// What bounds the loaded mesh in any pose.
+    #[serde(skip)]
+    skin_bounds: Arc<bounds::SkinBounds>,
     /// Repairable problems with the component's asset links, recomputed whenever
     /// they change. Never serialized.
     #[serde(skip)]
@@ -234,8 +239,14 @@ impl SkeletalMeshComponent {
     }
 
     /// Show `current` (one matrix a joint) after whatever palette was shown
-    /// before it (none, or another joint count: no motion).
+    /// before it (none, or another joint count: no motion). A changed palette
+    /// moves [`Self::bounds_local`] with it.
     pub fn set_palette(&mut self, current: Vec<[[f32; 4]; 4]>) {
+        if current != self.bone_palette {
+            if let Some(bounds) = self.skin_bounds.posed(&current) {
+                self.bounds_local = bounds;
+            }
+        }
         let previous = if self.bone_palette.len() == current.len() {
             std::mem::take(&mut self.bone_palette)
         } else {
@@ -256,6 +267,7 @@ impl SkeletalMeshComponent {
         self.mesh_sections.clear();
         self.slot_materials = Default::default();
         self.rest_pose = Default::default();
+        self.skin_bounds = Default::default();
         self.bounds_local = [0.0, 0.0, 0.0, 0.5];
         self.geometry_key = MeshGeometryKey::NONE;
     }
@@ -455,7 +467,12 @@ fn load_skeletal_mesh(source: &str) -> Result<AssetPayload, String> {
     let mesh = skeletal_assets::skmesh::SkeletalMeshAsset::decode(&bytes)
         .map_err(|e| format!("could not decode skeletal mesh '{source}': {e}"))?;
     let rest = rest_pose::RestPose::load(&mesh);
-    Ok(Arc::new(LoadedSkeletalMesh(Arc::new(mesh), Arc::new(rest))))
+    let bounds = bounds::SkinBounds::new(&mesh);
+    Ok(Arc::new(LoadedSkeletalMesh(
+        Arc::new(mesh),
+        Arc::new(rest),
+        Arc::new(bounds),
+    )))
 }
 
 fn bind_skeletal_mesh(component: &mut SkeletalMeshComponent, view: &AssetView) {
@@ -465,9 +482,7 @@ fn bind_skeletal_mesh(component: &mut SkeletalMeshComponent, view: &AssetView) {
     if let Some(loaded) = view.payload::<LoadedSkeletalMesh>() {
         component.load_mesh(&loaded.0);
         component.rest_pose = loaded.1.clone();
-        if let Some(bounds) = loaded.1.bounds {
-            component.bounds_local = bounds;
-        }
+        component.skin_bounds = loaded.2.clone();
         component.slot_materials =
             crate::mesh_materials::skinned_sources(&loaded.0.material_slots, path_for_ref).into();
         component.loaded_mesh = Some(loaded.0.clone());
