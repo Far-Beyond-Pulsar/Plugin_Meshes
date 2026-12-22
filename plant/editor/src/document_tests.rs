@@ -131,6 +131,31 @@ fn the_cook_report_sidecar_opens_only_with_its_own_cook() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A plant cooked over its edit layer reads as current, and as stale once the layer changes.
+#[test]
+fn the_edit_layer_is_part_of_what_is_current() {
+    use helio_clade_build::cook::cook_layered;
+    use helio_clade_build::layer::{encode, Layer, MaterialOverride, Role, EXTENSION};
+    let d = dir("layered");
+    let src = sample();
+    let bytes = src.encode().unwrap();
+    let path = d.join("bush.plantsrc");
+    std::fs::write(&path, &bytes).unwrap();
+    let layer = |role| Layer { materials: vec![MaterialOverride { material: 1, role: Some(role), ..Default::default() }], ..Layer::default() };
+    let write = |l: &Layer| std::fs::write(path.with_extension(EXTENSION), encode(l).unwrap()).unwrap();
+    write(&layer(Role::Solid));
+    let (plant, _, _) = cook_layered(&src, helio_clade_format::fnv1a64(&bytes), &layer(Role::Solid), &CookOptions::DEFAULT);
+    std::fs::write(d.join("bush.clade"), plant.encode().unwrap()).unwrap();
+    assert_eq!(Document::open(&path, None).cooked.unwrap().freshness, Freshness::Current);
+    write(&layer(Role::Foliage));
+    assert_eq!(Document::open(&path, None).cooked.unwrap().freshness, Freshness::Stale);
+    std::fs::write(path.with_extension(EXTENSION), b"not a layer").unwrap();
+    let doc = Document::open(&path, None);
+    assert_eq!(doc.cooked.as_ref().unwrap().freshness, Freshness::Stale);
+    assert!(doc.problems.iter().any(|p| p.contains("bush.plantedit")), "{:?}", doc.problems);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A changed source makes its cooked file stale; the document still shows it.
 #[test]
 fn a_cooked_file_of_another_source_is_stale() {

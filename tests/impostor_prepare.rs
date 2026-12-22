@@ -47,13 +47,15 @@ fn an_asset_is_prepared_once_without_a_renderer() {
     mesh_cache::set_asset_settings(&mesh, settings).expect("settings");
 
     let started = std::time::Instant::now();
-    let report = asset_preparation::prepare_all(project.path(), std::slice::from_ref(&mesh));
+    // Two loads of one mesh at once: one bake.
+    let loads = [(); 2].map(|()| asset_preparation::prepare_asset(project.path(), &mesh));
+    let report = loads.map(|load| load.wait());
     for task in tasks() {
         for line in editor_task_queue::log_of_task(task.id.get()).iter().flat_map(|log| log.read_from(0).lines) {
             println!("{line}");
         }
     }
-    assert!(report.succeeded(), "{:?}", report.failures);
+    assert_eq!(report, [Ok(()), Ok(())]);
     println!("first preparation took {:.1} s", started.elapsed().as_secs_f32());
     let atlases = impostor_store::atlas_files(&mesh);
     assert_eq!(atlases.len(), 1, "the atlas is beside the mesh");
