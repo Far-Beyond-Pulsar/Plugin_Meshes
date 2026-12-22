@@ -9,9 +9,11 @@
 //! camera draws identical frames). Every one is read each frame, so all apply at once.
 
 use helio_clade_format::thinning::Tuning;
+use helio_vg_format::VgCullScope;
 use helio_mesh_api::quality;
 use helio_settings::{
-    advanced, display_pixels, following, live, number, replaces, toggle, Fixed, Follows, Group, Resolved, WasUnit,
+    advanced, choice, display_pixels, following, live, number, pick, replaces, toggle, Fixed, Follows, Group,
+    Resolved, WasUnit,
 };
 
 const DETAIL: &str = "Detail";
@@ -111,6 +113,18 @@ pub static CLADE: Group = Group {
             Tuning::DEFAULT.max_twig_widen as f64,
             "How many times thicker a remaining twig may be drawn. Higher lets more twigs be left out",
         ))),
+        advanced(live(pick(
+            "cull",
+            "Hidden Piece Skipping",
+            DETAIL,
+            &[
+                choice("full", "Every Twig and Leaf"),
+                choice("frustum", "Off Screen Only"),
+                choice("plant", "Whole Trees Only"),
+            ],
+            "full",
+            "What is skipped when near trees are drawn. The picture is the same in every choice. Every Twig and Leaf skips pieces off screen or hidden, which costs time to test each. Off Screen Only does not test for hidden pieces. Whole Trees Only tests each tree once. A choice that would change the picture (too many pieces at once) is replaced by the first, and the Problems panel says so",
+        ))),
         advanced(live(number(
             "force_level",
             "Force Level",
@@ -138,6 +152,8 @@ pub struct CladeSettings {
     pub temporal: bool,
     /// [`helio_vg_format::composed::ComposedHeader::forced_level`]: 0 none, else the level + 1.
     pub force_level: u32,
+    /// What the foliage run's cull tests below a whole plant.
+    pub cull: VgCullScope,
 }
 
 impl Default for CladeSettings {
@@ -163,6 +179,11 @@ impl CladeSettings {
             },
             temporal: settings.bool("temporal"),
             force_level: settings.number("force_level").round().clamp(0.0, 8.0) as u32,
+            cull: match settings.text("cull") {
+                "frustum" => VgCullScope::Frustum,
+                "plant" => VgCullScope::Plant,
+                _ => VgCullScope::Full,
+            },
         }
     }
 
@@ -199,6 +220,7 @@ mod tests {
             (t.solid_error_scale, t.max_boost, t.max_twig_widen)
         );
         assert!(now.enabled && !now.temporal && now.force_level == 0);
+        assert_eq!(now.cull, VgCullScope::Full);
     }
 
     /// The host reads them every frame: none rebuilds the renderer, and each reaches the values.
@@ -208,6 +230,7 @@ mod tests {
             assert_eq!(s.applies, Applies::Live, "{}", s.key);
             let other = match s.default {
                 Value::Bool(on) => Value::Bool(!on),
+                Value::Text(_) => Value::Text("plant".into()),
                 _ => Value::Number(6.0),
             };
             let changed = CLADE.resolve(|key| (key == s.key).then(|| other.clone()));

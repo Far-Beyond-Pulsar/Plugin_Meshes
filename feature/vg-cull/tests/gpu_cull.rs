@@ -3292,3 +3292,151 @@ fn a_composed_cluster_is_emitted_only_when_its_span_of_ranks_meets_the_drawn_one
     assert_eq!((thinned.clusters_kept, thinned.clusters_thinned as usize), (0, want.len()));
     assert_eq!(thinned.totals(), (0, 0), "a level counts what is emitted");
 }
+
+// ── Cull scopes (`clade.cull`): the same picture, less tested ────────────────
+
+/// A foliage-run-like cull: this frame's depth, one phase, no valve, `scope` asked for.
+fn scoped_core(g: &Gpu, scope: VgCullScope) -> VgCullCore {
+    let mut core = VgCullCore::new(
+        &g.device,
+        VgCullConfig {
+            two_phase_occlusion: false,
+            current_hiz: true,
+            scope,
+            initial_bin_capacity: 4096,
+            tile_density_limit: 0.0,
+            prefetch_factor: 1.0,
+            ..Default::default()
+        },
+    );
+    if scope == VgCullScope::Plant {
+        core.wait_for_plant_pipeline(&g.device);
+    }
+    core
+}
+
+/// One frame of a composed scene at `eye`, occluded by `hiz` where the scope reads it.
+fn scoped_frame(g: &Gpu, core: &mut VgCullCore, c: &Composed, eye: [f32; 3], hiz: Option<&wgpu::TextureView>) -> PhaseOut {
+    set_camera(g, &c.res, eye);
+    c.res.reset_feedback(g);
+    let inputs = composed_inputs(c);
+    core.begin_frame(&g.device, &g.queue, &VgCullFrame { width: W, height: H }, &inputs);
+    let mut enc = g.device.create_command_encoder(&Default::default());
+    {
+        let mut rec = CommandRecorder::from_encoder(&mut enc);
+        core.record_phase(&mut rec, &g.device, &g.queue, &c.res.camera, &inputs, hiz, 0);
+    }
+    g.queue.submit([enc.finish()]);
+    collect(g, core, &c.res, 0).0
+}
+
+/// Across views from wholly in sight to well off the screen edge, a narrower scope draws every
+/// cluster the full one does, at the same levels (nothing outside the reference's cut), and the
+/// plant scope draws the whole cut of a plant that is partly in view.
+#[test]
+fn every_cull_scope_keeps_every_visible_piece_and_the_same_cut() {
+    let Some(g) = gpu() else {
+        eprintln!("skipping vg-cull GPU test: no adapter");
+        return;
+    };
+    let s = one_instance_scene(false);
+    let c = composed_scene(&g, &s, 0, 0, 0.0);
+    // One core a scope, kept across the views (they differ by a sideways move only, which changes no
+    // projected error).
+    let mut cores = [VgCullScope::Full, VgCullScope::Frustum, VgCullScope::Plant].map(|scope| scoped_core(&g, scope));
+    let mut less_somewhere = false;
+    for step in 0..24 {
+        // The eye slides sideways, so the plant leaves the screen on one side.
+        let eye = [31.0 + step as f32 * 25.0, 0.0, 300.0];
+        let v = set_camera(&g, &c.res, eye);
+        let cut: BTreeSet<(u32, u32)> =
+            expected(&s, &v, 1.0, VgMode::Auto).0.iter().map(|&(i, slot, _)| (i, slot)).collect();
+        // From far off first, so no refined groups are remembered and the cut is the stateless one.
+        let [full, frustum, plant] = cores.each_mut().map(|core| {
+            scoped_frame(&g, core, &c, [1.0e7, 0.0, 300.0], None);
+            drawn_clusters(&scoped_frame(&g, core, &c, eye, None))
+        });
+        assert!(full.is_subset(&frustum), "step {step}: the frustum scope lost a visible piece");
+        assert!(full.is_subset(&plant), "step {step}: the plant scope lost a visible piece");
+        assert!(frustum.is_subset(&cut) && plant.is_subset(&cut), "step {step}: another level was drawn");
+        // With no pyramid the frustum scope tests what the full one does.
+        assert_eq!(full, frustum, "step {step}");
+        if !full.is_empty() {
+            assert_eq!(plant, cut, "step {step}: a plant in view draws its whole cut");
+        }
+        less_somewhere |= !full.is_empty() && full.len() < plant.len();
+    }
+    assert!(less_somewhere, "no view tests the difference: the full scope never dropped a piece");
+}
+
+/// Behind an occluder: the full and plant scopes drop the plant, the frustum scope draws it (it
+/// reads no depth). Behind nothing all three draw the same.
+#[test]
+fn only_the_frustum_scope_ignores_the_depth_pyramid() {
+    let Some(g) = gpu() else {
+        eprintln!("skipping vg-cull GPU test: no adapter");
+        return;
+    };
+    let s = one_instance_scene(false);
+    let c = composed_scene(&g, &s, 0, 0, 0.0);
+    // Far enough that the plant's grown sphere does not reach the near plane.
+    let eye = [31.0, 0.0, 4000.0];
+    for (depth, hidden) in [(1.0f32, true), (0.0, false)] {
+        let hiz = hiz_texture(&g, depth);
+        let draw = |scope| drawn_clusters(&scoped_frame(&g, &mut scoped_core(&g, scope), &c, eye, Some(&hiz)));
+        let full = draw(VgCullScope::Full);
+        let frustum = draw(VgCullScope::Frustum);
+        let plant = draw(VgCullScope::Plant);
+        assert_eq!(full.is_empty(), hidden, "full, depth {depth}");
+        assert_eq!(plant.is_empty(), hidden, "plant, depth {depth}");
+        assert!(!frustum.is_empty(), "frustum, depth {depth}");
+        assert!(full.is_subset(&frustum) && full.is_subset(&plant));
+        if !hidden {
+            assert_eq!(full, frustum);
+        }
+    }
+}
+
+/// A narrower scope that overflows a bin that cannot grow is replaced by the full one, and says so.
+#[test]
+fn a_cull_scope_that_overflows_falls_back_to_full() {
+    let Some(g) = gpu() else {
+        eprintln!("skipping vg-cull GPU test: no adapter");
+        return;
+    };
+    let s = one_instance_scene(false);
+    let c = composed_scene(&g, &s, 0, 0, 0.0);
+    let mut core = VgCullCore::new(
+        &g.device,
+        VgCullConfig {
+            two_phase_occlusion: false,
+            current_hiz: true,
+            scope: VgCullScope::Frustum,
+            initial_bin_capacity: 16,
+            max_bin_capacity: 16,
+            tau_px: 0.01,
+            tile_density_limit: 0.0,
+            ..Default::default()
+        },
+    );
+    let eye = [31.0, 0.0, 300.0];
+    let v = set_camera(&g, &c.res, eye);
+    let mut bins = [0usize; BIN_COUNT as usize];
+    for (_, _, bin) in expected(&s, &v, 0.01, VgMode::Auto).0 {
+        bins[bin as usize] += 1;
+    }
+    assert!(bins.iter().any(|&n| n > 16), "the cut must not fit a bin: {bins:?}");
+    for _ in 0..8 {
+        scoped_frame(&g, &mut core, &c, eye, None);
+        g.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        if core.fell_back() {
+            break;
+        }
+    }
+    assert!(core.fell_back(), "the overflow was not noticed");
+    assert_eq!(core.active_scope(), VgCullScope::Full);
+    // Asking for the full scope clears it.
+    core.config.scope = VgCullScope::Full;
+    scoped_frame(&g, &mut core, &c, eye, None);
+    assert!(!core.fell_back());
+}

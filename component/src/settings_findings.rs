@@ -15,13 +15,17 @@ pub(crate) struct SettingsFindings {
 }
 
 impl SettingsFindings {
-    /// `plants_wanted`: whether a layer of the level draws its near trees as Clades.
-    pub(crate) fn update(&mut self, impostors: &ImpostorSettings, clade: bool, plants_wanted: bool) {
+    /// `plants_wanted`: whether a layer of the level draws its near trees as Clades. `cull_fell_back`:
+    /// `clade.cull` asks for less than is tested.
+    pub(crate) fn update(&mut self, impostors: &ImpostorSettings, clade: bool, plants_wanted: bool, cull_fell_back: bool) {
         // Off is the rare case: nothing is built while both are on.
-        if impostors.enabled && (clade || !plants_wanted) && self.published.is_empty() {
+        if impostors.enabled && (clade || !plants_wanted) && !cull_fell_back && self.published.is_empty() {
             return;
         }
-        let found = findings(impostors, clade, plants_wanted);
+        let mut found = findings(impostors, clade, plants_wanted);
+        if cull_fell_back {
+            found.push(cull_finding());
+        }
         if found != self.published {
             self.source.publish(found.clone());
             self.published = found;
@@ -38,6 +42,25 @@ fn finding(group: &'static helio_settings::Group, title: &str, detail: &str) -> 
             namespace: pulsar_settings::project::NS.into(),
             owner: group.key.into(),
             key: "enabled".into(),
+        })
+        .action(
+            "Open Meshes settings",
+            Action::OpenSettings { window: SettingsWindow::Project, page: Some("Meshes".into()) },
+        )
+}
+
+fn cull_finding() -> Finding {
+    Finding::new("settings:clade.cull", Category::Project, Severity::Warning, "Clade tests every piece although less was chosen")
+        .detail(
+            "Skipping less would draw a different picture here: too many pieces at once for the draw lists, or for the \
+             overdraw limit. Every Twig and Leaf is used until another choice is made. Fewer near trees avoids it.",
+        )
+        .subject(CLADE.title)
+        .location(Location::Setting {
+            window: SettingsWindow::Project,
+            namespace: pulsar_settings::project::NS.into(),
+            owner: CLADE.key.into(),
+            key: "cull".into(),
         })
         .action(
             "Open Meshes settings",

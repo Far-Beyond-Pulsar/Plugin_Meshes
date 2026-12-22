@@ -1,6 +1,7 @@
 //! Render-graph wrappers: the cull is two passes (early / late) so the Hi-Z
 //! build can sit between them.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use helio_core::{PassContext, PrepareContext, RenderPass, ResourceKey, Result as HelioResult};
@@ -68,6 +69,8 @@ pub(crate) fn make_passes(
             settings: None,
             report_sink: None,
             report_revision: 0,
+            fallback_sink: None,
+            tests_depth: Arc::new(AtomicBool::new(true)),
             run,
             gate: None,
         },
@@ -154,6 +157,19 @@ impl VgCullEarlyPass {
         self
     }
 
+    /// Whether the run's depth pyramids are wanted (false under a scope without depth tests), as of
+    /// the last prepared frame. For [`helio_vg_format::VgRun`]'s pyramid passes.
+    pub fn tests_depth(&self) -> Arc<AtomicBool> {
+        self.tests_depth.clone()
+    }
+
+    /// Tell `sink` each frame whether the asked scope was replaced by the full one
+    /// ([`crate::VgCullCore::fell_back`]).
+    pub fn with_fallback_sink(mut self, sink: VgCullFallbackSink) -> Self {
+        self.fallback_sink = Some(sink);
+        self
+    }
+
     /// Hand every new Clade frame report sample (read back asynchronously, a few frames old) to `sink`,
     /// while [`VgCullDynamic::report`] is on.
     pub fn with_report_sink(mut self, sink: VgCullReportSink) -> Self {
@@ -171,12 +187,17 @@ pub struct VgCullDynamic {
     /// Overdraw valve limit: see [`crate::VgCullConfig::tile_density_limit`].
     pub tile_density_limit: f32,
     pub mode: helio_vg_format::VgMode,
+    /// See [`crate::VgCullConfig::scope`].
+    pub scope: helio_vg_format::VgCullScope,
     pub two_phase_occlusion: bool,
     /// Ceiling on visible clusters per frame.
     pub max_visible_clusters: u32,
     /// Count the Clade frame report ([`crate::VgCullConfig::report`]).
     pub report: bool,
 }
+
+/// Where [`VgCullEarlyPass::with_fallback_sink`] reports.
+pub type VgCullFallbackSink = Arc<dyn Fn(bool) + Send + Sync>;
 
 /// Where a new Clade frame report sample goes (see [`VgCullEarlyPass::with_report_sink`]).
 pub type VgCullReportSink = Arc<dyn Fn(helio_vg_format::report::CladeFrameReport) + Send + Sync>;
@@ -192,6 +213,9 @@ pub struct VgCullEarlyPass {
     report_sink: Option<VgCullReportSink>,
     /// The read-back revision whose report was last handed to the sink.
     report_revision: u64,
+    fallback_sink: Option<VgCullFallbackSink>,
+    /// Whether the scope of the last frame tests depth, for the run's pyramid passes.
+    tests_depth: Arc<AtomicBool>,
     run: &'static helio_vg_format::VgRun,
     gate: Option<helio_vg_format::VgRunGate>,
 }
@@ -277,6 +301,7 @@ impl RenderPass for VgCullEarlyPass {
                 16.0
             };
             core.config.mode = s.mode;
+            core.config.scope = s.scope;
             core.config.report = s.report;
             core.config.two_phase_occlusion = s.two_phase_occlusion;
             // One bin may hold a quarter of the visible-cluster budget (distant crowds put
@@ -303,6 +328,10 @@ impl RenderPass for VgCullEarlyPass {
                     sink(report);
                 }
             }
+        }
+        self.tests_depth.store(core.active_scope().tests_depth(), Ordering::Relaxed);
+        if let Some(sink) = &self.fallback_sink {
+            sink(core.fell_back());
         }
         self.buffers = core.buffers().clone();
         Ok(())

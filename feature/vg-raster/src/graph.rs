@@ -565,6 +565,8 @@ pub struct VgHizPass {
     run: &'static VgRun,
     source: VgHizSource,
     gate: Option<helio_vg_format::VgRunGate>,
+    /// False while the run's cull tests no depth: no pyramid is built.
+    wanted: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     mip0: helio_core::shader::DeferredCompute,
     mip0_bgl: wgpu::BindGroupLayout,
     mipn: helio_core::shader::DeferredCompute,
@@ -580,6 +582,13 @@ impl VgHizPass {
     /// another pass decides, [`helio_vg_format::VgRunGate`]).
     pub fn with_gate(mut self, gate: helio_vg_format::VgRunGate) -> Self {
         self.gate = Some(gate);
+        self
+    }
+
+    /// Schedule this pass only while `wanted` holds (the run's cull says whether it tests depth,
+    /// `helio_pass_vg_cull::VgCullEarlyPass::tests_depth`).
+    pub fn while_wanted(mut self, wanted: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
+        self.wanted = Some(wanted);
         self
     }
 
@@ -665,6 +674,7 @@ impl VgHizPass {
             run,
             source,
             gate: None,
+            wanted: None,
             mip0: pipeline("VG Hiz mip0", HIZ_MIP0_WGSL, "mip0", &mip0_bgl),
             mipn: pipeline("VG Hiz mipN", HIZ_MIPN_WGSL, "mipn", &mipn_bgl),
             mip0_bgl,
@@ -760,9 +770,17 @@ impl VgHizPass {
 }
 
 impl RenderPass for VgHizPass {
-    /// A gated run's pass is a member only while its gate is open.
+    /// A gated run's pass is a member only while its gate is open and its pyramid is wanted.
     fn is_member(&mut self, _scene: &mut helio_core::SceneContent<'_>) -> bool {
         self.gate.as_ref().is_none_or(|gate| gate.is_open())
+            && self.wanted.as_ref().is_none_or(|wanted| wanted.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// The pyramid's texture is given back while the pass is out, so its views are stale on the way in.
+    fn on_leave(&mut self, _device: &wgpu::Device) {
+        self.levels.clear();
+        self.mip_views.clear();
+        self.built_for = None;
     }
 
     fn name(&self) -> &'static str {
