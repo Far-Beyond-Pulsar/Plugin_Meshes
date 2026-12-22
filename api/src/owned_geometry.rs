@@ -194,11 +194,27 @@ pub struct OwnedSection {
     pub bucket: crate::ShadingBucket,
 }
 
-/// What the host resolved of one [`OwnedGeometryWant`]: its sections, in order.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// An owned mesh whole, where its geometry lies in the pools: what an owner needs that draws every
+/// triangle itself with a surface of its own (a cable made of a mesh).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OwnedMesh {
+    /// The first of its [`Self::index_count`] indices in [`crate::MESH_INDICES`].
+    pub first_index: u32,
+    pub index_count: u32,
+    /// What an index counts from in [`crate::MESH_VERTICES`].
+    pub base_vertex: i32,
+    /// The box its vertices fill, in its own space.
+    pub min: [f32; 3],
+    pub max: [f32; 3],
+}
+
+/// What the host resolved of one [`OwnedGeometryWant`].
+#[derive(Clone, Debug, PartialEq)]
 pub struct OwnedGeometryInfo {
+    pub mesh: OwnedMesh,
     /// The row of the first section in [`OWNED_GEOMETRY_SECTIONS`].
     pub section_first: u32,
+    /// Its sections, in order.
     pub sections: Arc<[OwnedSection]>,
 }
 

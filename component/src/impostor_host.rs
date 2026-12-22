@@ -32,7 +32,7 @@
 //! ([`memory_rows`]) and video memory claims ([`vram_claims`]).
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -153,10 +153,15 @@ impl Materials {
 
 /// Why a key has no atlas.
 #[derive(Debug)]
-enum Failure {
-    /// No current atlas is stored for these material contents (their
-    /// fingerprint).
-    NotPrepared(u128),
+pub(crate) enum Failure {
+    /// No current atlas is stored for these material contents.
+    NotPrepared {
+        /// Their fingerprint.
+        materials: u128,
+        /// One is stored, of another mesh, materials or bake settings.
+        #[cfg_attr(not(feature = "prepare"), allow(dead_code))]
+        stale: bool,
+    },
     Failed(String),
 }
 
@@ -164,7 +169,7 @@ enum Failure {
 /// the texels only until each renderer has them on its device. The host keeps
 /// no copy of them: a renderer that needs them after that (no atlas of this
 /// load on its device) has the atlas loaded again from its file.
-struct Loaded {
+pub(crate) struct Loaded {
     /// Which load this is; the key alone does not tell two bakes of one mesh
     /// apart (its materials may have changed).
     version: u64,
@@ -221,13 +226,23 @@ impl Loaded {
 
 /// One atlas being loaded, or the outcome. Shared by every renderer
 /// that wants the same key.
-struct Atlas {
+pub(crate) struct Atlas {
     /// The mesh it is of.
     name: String,
     /// The [`impostor_key`] it is of.
     key: u128,
     requested: Instant,
-    result: OnceLock<Result<Loaded, Failure>>,
+    pub(crate) result: OnceLock<Result<Loaded, Failure>>,
+    /// The key of the preparation job asked for, when nothing current was
+    /// stored: what the details panel reads the bake's progress by.
+    #[cfg_attr(not(feature = "prepare"), allow(dead_code))]
+    pub(crate) job: OnceLock<String>,
+    /// Why preparing it failed.
+    #[cfg_attr(not(feature = "prepare"), allow(dead_code))]
+    pub(crate) failed: OnceLock<String>,
+    /// Ready, but past the atlas memory budget.
+    #[cfg_attr(not(feature = "prepare"), allow(dead_code))]
+    pub(crate) over_budget: AtomicBool,
     /// From the request until the result.
     took: OnceLock<Duration>,
     /// Which material contents it was loaded or baked for
@@ -236,12 +251,15 @@ struct Atlas {
 }
 
 impl Atlas {
-    fn new(name: String, key: u128) -> Self {
+    pub(crate) fn new(name: String, key: u128) -> Self {
         Self {
             name,
             key,
             requested: Instant::now(),
             result: OnceLock::new(),
+            job: OnceLock::new(),
+            failed: OnceLock::new(),
+            over_budget: AtomicBool::new(false),
             took: OnceLock::new(),
             materials: OnceLock::new(),
         }
@@ -304,7 +322,7 @@ pub(crate) fn release_idle_atlases(idle: Duration, now: Instant) {
 }
 
 /// The atlases some host holds, by key.
-fn atlases() -> std::sync::MutexGuard<'static, HashMap<u128, Weak<Atlas>>> {
+pub(crate) fn atlases() -> std::sync::MutexGuard<'static, HashMap<u128, Weak<Atlas>>> {
     static ATLASES: OnceLock<Mutex<HashMap<u128, Weak<Atlas>>>> = OnceLock::new();
     ATLASES
         .get_or_init(Default::default)
@@ -466,7 +484,10 @@ fn read_stored(
         None => {
             // Which part of the identity moved: an atlas that keeps going stale names its cause.
             tracing::info!("impostor: no current atlas: {} (materials {inputs_seen})", store.mismatch(identity));
-            Err(Failure::NotPrepared(identity.materials))
+            Err(Failure::NotPrepared {
+                materials: identity.materials,
+                stale: store.has_stored(),
+            })
         }
     }
 }
@@ -665,7 +686,7 @@ fn spawn(
                 Err(Failure::Failed(error)) => {
                     tracing::error!("the impostor of {name} could not be loaded: {error}");
                 }
-                Err(Failure::NotPrepared(_)) => {
+                Err(Failure::NotPrepared { .. }) => {
                     tracing::info!("impostor: {name} has no current atlas stored");
                 }
                 Ok(loaded) => {
@@ -792,6 +813,7 @@ impl ImpostorHost {
                 self.means.forget(key);
                 if let Some(wanted) = self.wanted.get_mut(&key) {
                     wanted.over_budget = true;
+                    wanted.atlas.over_budget.store(true, Ordering::Relaxed);
                 }
             }
         }
@@ -873,9 +895,11 @@ impl ImpostorHost {
                     // Kept: tried again when the budget changes.
                     wanted.settled = true;
                     wanted.over_budget = true;
+                    wanted.atlas.over_budget.store(true, Ordering::Relaxed);
                     report = true;
                 }
                 Some(Ok(loaded)) => {
+                    wanted.atlas.over_budget.store(false, Ordering::Relaxed);
                     room = room.saturating_sub(loaded.bytes);
                     self.runtime.set_name(key, &wanted.atlas.name);
                     self.means.set(key, loaded.mean.clone());
@@ -893,7 +917,7 @@ impl ImpostorHost {
                     wanted.settled = true;
                     report = true;
                 }
-                Some(Err(Failure::NotPrepared(materials))) => {
+                Some(Err(Failure::NotPrepared { materials, .. })) => {
                     let entity = self.by_key.get(&key).and_then(|set| set.iter().next());
                     let mesh = entity
                         .and_then(|&e| world.get::<StaticMeshComponent>(e))
@@ -902,6 +926,7 @@ impl ImpostorHost {
                         Step::Waiting => {}
                         Step::Load => again.push(key),
                         Step::Failed(reason) => {
+                            let _ = wanted.atlas.failed.set(reason.clone());
                             wanted.failed = Some(reason);
                             wanted.settled = true;
                             report = true;
@@ -1244,6 +1269,7 @@ fn prepare(
     }
     let Some(mesh) = mesh else { return Step::Waiting };
     let job = crate::impostor_prepare::job(mesh.clone(), options, materials);
+    let _ = wanted.atlas.job.set(job.key.clone());
     wanted.preparing = Some(asset_preparation::request(job));
     Step::Waiting
 }

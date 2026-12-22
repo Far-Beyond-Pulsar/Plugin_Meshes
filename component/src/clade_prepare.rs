@@ -135,6 +135,7 @@ fn cook_job(project: &Path, asset: &Path, bytes: Vec<u8>, again: bool) -> Result
     let report_store = store.report();
     let name = asset.file_stem().map_or_else(String::new, |s| s.to_string_lossy().into_owned());
     let path = asset.to_path_buf();
+    let input = bytes.len() as u64;
     Ok(Job::new(format!("clade:{:016x}:{COOK_REVISION}:{:016x}:{}", wanted.source_hash, wanted.options_hash, helio_vg_build::COOK_REVISION), if layer.cook_hash() == 0 { format!("Prepare Clade: {name}") } else { format!("Prepare Clade: {name} (edited)") }, move |task| {
         task.set_phase("Reading the source");
         let source = PlantSource::decode(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -233,7 +234,9 @@ fn cook_job(project: &Path, asset: &Path, bytes: Vec<u8>, again: bool) -> Result
             saved.display()
         );
         Ok(())
-    }))
+    })
+    .touches(asset)
+    .input_bytes(input))
 }
 
 #[cfg(test)]

@@ -903,6 +903,104 @@ fn cone_cull_honours_the_instance_flag() {
     assert!(out.state[(state::STATS + stats::CULLED_CONE) as usize] > 0);
 }
 
+/// The scene of the cone tests: every cluster faces away from the camera and
+/// instance 0 asks for cone culling with `axes` as the columns of its
+/// transform's linear part. `world` scales the instances' places and the
+/// camera, so a uniform scale of that size keeps the same view.
+fn cone_frame(g: &Gpu, axes: [[f32; 3]; 3], world: f32) -> (Scene, RefView, PhaseOut) {
+    let mut s = scene(false);
+    let cone = helio_vg_format::pack_cone([0.0, 0.0, -1.0], 0.866); // cos(30 deg)
+    for c in &mut s.dag.clusters {
+        c.cone = cone;
+    }
+    s.instances[0].inst.flags |= helio_vg_format::INST_CONE_CULL;
+    for (column, axis) in axes.iter().enumerate() {
+        s.instances[0].matrix[column * 4..column * 4 + 3].copy_from_slice(axis);
+    }
+    for (i, inst) in s.instances.iter_mut().enumerate() {
+        for place in &mut inst.matrix[12..15] {
+            *place *= world;
+        }
+        if i > 0 {
+            for k in [0, 5, 10] {
+                inst.matrix[k] *= world;
+            }
+        }
+    }
+    let r = upload(g, &s);
+    let v = set_camera(g, &r, [31.0 * world, 0.0, 400.0 * world]);
+    let mut core = VgCullCore::new(
+        &g.device,
+        VgCullConfig {
+            two_phase_occlusion: false,
+            initial_bin_capacity: 4096,
+            tau_px: 2.0,
+            ..Default::default()
+        },
+    );
+    begin(g, &mut core, &r);
+    run_phase(g, &mut core, &r, 0);
+    let (out, _) = collect(g, &core, &r, 0);
+    (s, v, out)
+}
+
+/// Every VG instance asks for cone culling; the cull applies it only while the
+/// instance transform preserves angles and orientation (`cone_cull_allowed`).
+/// A mirrored, non-uniformly scaled or sheared instance with back-facing cones
+/// therefore keeps all its clusters.
+#[test]
+fn cone_cull_is_dropped_where_the_transform_does_not_preserve_angles() {
+    let Some(g) = gpu() else {
+        return;
+    };
+    for (name, axes) in [
+        (
+            "mirrored",
+            [[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        ),
+        (
+            "non-uniform",
+            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 2.0]],
+        ),
+        // Equal axis lengths and a positive determinant, but not perpendicular.
+        (
+            "sheared",
+            [[1.0, 0.0, 0.0], [0.6, 0.8, 0.0], [0.0, 0.0, 1.0]],
+        ),
+    ] {
+        let (s, v, out) = cone_frame(&g, axes, 1.0);
+        // The reference applies no cone test: the whole cut of every instance.
+        let (want, _) = expected(&s, &v, 2.0, VgMode::Auto);
+        assert!(want.iter().any(|i| i.0 == 0));
+        assert_eq!(out.items, want, "{name}");
+        assert_eq!(
+            out.state[(state::STATS + stats::CULLED_CONE) as usize],
+            0,
+            "{name}"
+        );
+    }
+}
+
+/// f32 rounding of a rotated, uniformly scaled transform does not count as
+/// shear, however small or large the scale.
+#[test]
+fn cone_cull_stays_for_rotated_uniform_scales() {
+    let Some(g) = gpu() else {
+        return;
+    };
+    let rotation = glam::Quat::from_euler(glam::EulerRot::XYZ, 0.2, 0.15, 0.3);
+    for scale in [0.001f32, 1.0, 1000.0] {
+        let m = glam::Mat3::from_quat(rotation) * scale;
+        let (_, _, out) = cone_frame(&g, m.to_cols_array_2d(), scale);
+        assert!(out.items.iter().all(|i| i.0 != 0), "scale {scale}");
+        assert!(out.items.iter().any(|i| i.0 == 1), "scale {scale}");
+        assert!(
+            out.state[(state::STATS + stats::CULLED_CONE) as usize] > 0,
+            "scale {scale}"
+        );
+    }
+}
+
 #[test]
 fn instances_through_the_real_gcbvh_match_the_reference() {
     use helio_pass_vg_bvh::{BvhMode, VgBvhPass};

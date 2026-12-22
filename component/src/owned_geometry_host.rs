@@ -29,8 +29,8 @@ use std::sync::{Arc, Mutex};
 use engine_backend::scene::SharedScene;
 use helio_core::{SceneDerivation, SceneDerivationContext, SceneDerivationOutput};
 use helio_mesh_api::{
-    OwnedComposedRow, OwnedGeometryInfo, OwnedGeometryLink, OwnedGeometryRow, OwnedGeometryWant, OwnedGeometryWants, OwnedPlacement,
-    OwnedSection, ShadingBucket, StaticObjectRow, OWNED_COMPOSED, OWNED_COMPOSED_PARTS, OWNED_GEOMETRY, OWNED_GEOMETRY_NOT_READY,
+    OwnedComposedRow, OwnedGeometryInfo, OwnedGeometryLink, OwnedGeometryRow, OwnedGeometryWant, OwnedGeometryWants, OwnedMesh,
+    OwnedPlacement, OwnedSection, ShadingBucket, StaticObjectRow, OWNED_COMPOSED, OWNED_COMPOSED_PARTS, OWNED_GEOMETRY, OWNED_GEOMETRY_NOT_READY,
     OWNED_GEOMETRY_ROW_BYTES, OWNED_GEOMETRY_SECTIONS, OWNED_PLACEMENTS,
 };
 use helio_vg_format::composed::{ComposedHeader, ComposedPart};
@@ -97,6 +97,21 @@ fn wants_plant(clade_on: bool, wants: &[OwnedGeometryWant]) -> bool {
     clade_on && wants.iter().any(OwnedGeometryWant::wants_composed)
 }
 
+/// A mesh as its owners are told of it: where it is in the pools, and its sections.
+#[derive(Clone, Debug, PartialEq)]
+struct ResolvedMesh {
+    mesh: OwnedMesh,
+    sections: Vec<Resolved>,
+}
+
+/// What is found once of a holder's mesh, from its vertices.
+struct Extents {
+    /// The sections' bounding spheres.
+    spheres: Vec<[f32; 4]>,
+    min: [f32; 3],
+    max: [f32; 3],
+}
+
 /// The mesh a holder entity stands for.
 struct Holder {
     entity: Entity,
@@ -104,9 +119,9 @@ struct Holder {
     materials: String,
     wants: Vec<OwnedGeometryWant>,
     /// Every section resolved, or `None` while the mesh or its materials are not resident.
-    resolved: Option<Vec<Resolved>>,
-    /// The sections' bounding spheres, found once the mesh is resident.
-    spheres: Option<Vec<[f32; 4]>>,
+    resolved: Option<ResolvedMesh>,
+    /// Found once the mesh is resident.
+    extents: Option<Extents>,
     /// The mesh's Clade (authored beside it, else derived from it), drawn as composed instances once resident
     /// (`crate::owned_composed_host`). `None` only without a project. While it is not resident the row's slot is
     /// [`OWNED_GEOMETRY_NOT_READY`]: an owner whose layer draws Clades then draws the plant far, never as its mesh.
@@ -175,8 +190,8 @@ fn resolve(
     world: &World,
     mirror: &GpuMirrorHandle,
     entity: Entity,
-    spheres: &mut Option<Vec<[f32; 4]>>,
-) -> Option<Vec<Resolved>> {
+    extents: &mut Option<Extents>,
+) -> Option<ResolvedMesh> {
     let mesh = world.get::<StaticMeshComponent>(entity)?;
     if mesh.geometry_key == crate::components::MeshGeometryKey::NONE || mesh.vertices.is_empty() || mesh.indices.is_empty() {
         return None;
@@ -194,14 +209,17 @@ fn resolve(
     }
     // Each section's own bounding sphere (the mesh's vertices it indexes), found once: the near drawer
     // culls a plant's sections one by one against the view (the reference's per-part test).
-    let spheres = spheres.get_or_insert_with(|| {
-        sections
+    let extents = extents.get_or_insert_with(|| {
+        let spheres = sections
             .iter()
             .map(|section| {
                 crate::mesh_tiling::section_sphere(&mesh.vertices, &mesh.indices, section.first_index, section.index_count)
                     .unwrap_or(mesh.bounds_local)
             })
-            .collect()
+            .collect();
+        let empty = (glam::Vec3::INFINITY, glam::Vec3::NEG_INFINITY);
+        let (min, max) = mesh.vertices.iter().map(|vertex| glam::Vec3::from(vertex.position)).fold(empty, |(min, max), at| (min.min(at), max.max(at)));
+        Extents { spheres, min: min.to_array(), max: max.to_array() }
     });
     let mut out = Vec::with_capacity(sections.len());
     for (index, section) in sections.iter().enumerate() {
@@ -228,7 +246,7 @@ fn resolve(
                 transform: IDENTITY,
                 prev_transform: IDENTITY,
                 normal_mat: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
-                bounds: spheres.get(index).copied().unwrap_or(mesh.bounds_local),
+                bounds: extents.spheres.get(index).copied().unwrap_or(mesh.bounds_local),
                 index_count: if in_range && bucket == ShadingBucket::Opaque { section.index_count } else { 0 },
                 first_index: indices.offset + section.first_index,
                 vertex_offset: vertices.offset as i32,
@@ -243,7 +261,16 @@ fn resolve(
             bucket,
         });
     }
-    Some(out)
+    Some(ResolvedMesh {
+        mesh: OwnedMesh {
+            first_index: indices.offset,
+            index_count: indices.count,
+            base_vertex: vertices.offset as i32,
+            min: extents.min,
+            max: extents.max,
+        },
+        sections: out,
+    })
 }
 
 impl OwnedGeometryHost {
@@ -360,7 +387,7 @@ impl OwnedGeometryHost {
                         let entity = world.spawn();
                         world.insert(entity, StaticMeshComponent::unplaced(&mesh_asset, &materials));
                         // Its plant, where an owner draws it as one, is made below with every other holder's.
-                        self.holders.insert(key, Holder { entity, mesh_asset, materials, wants, resolved: None, spheres: None, composed: None });
+                        self.holders.insert(key, Holder { entity, mesh_asset, materials, wants, resolved: None, extents: None, composed: None });
                     }
                 }
             }
@@ -375,7 +402,7 @@ impl OwnedGeometryHost {
         let clade_on = self.clade.enabled;
         let scene = scene.read();
         for holder in self.holders.values_mut() {
-            let resolved = resolve(&scene.world, mirror, holder.entity, &mut holder.spheres);
+            let resolved = resolve(&scene.world, mirror, holder.entity, &mut holder.extents);
             if resolved != holder.resolved {
                 holder.resolved = resolved;
                 changed = true;
@@ -421,7 +448,7 @@ impl OwnedGeometryHost {
         let mut composed_sections = Vec::new();
         self.parts_bases.clear();
         for (key, holder) in &mut ready {
-            let resolved = holder.resolved.as_ref().expect("filtered above");
+            let ResolvedMesh { mesh, sections: resolved } = holder.resolved.as_ref().expect("filtered above");
             let first = sections.len() as u32;
             // A resident plant: its placements (with their bounds) and its proxy, its materials onto the
             // mesh's sections. The row's slot is its first prototype's, so the cull lists the plant near
@@ -461,6 +488,7 @@ impl OwnedGeometryHost {
             composed_rows.push(composed);
             rows.push(OwnedGeometryRow::new(*key, slot, first, resolved.len() as u32, 1.0));
             let info = Arc::new(OwnedGeometryInfo {
+                mesh: *mesh,
                 section_first: first,
                 sections: resolved
                     .iter()

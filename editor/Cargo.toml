@@ -22,12 +22,16 @@ rust-i18n = { workspace = true }
 ui_common = { workspace = true }
 helio_snapshot = { workspace = true }
 image = { workspace = true }
+# A graph material's texture, for its still picture.
+helio_component = { workspace = true }
+helio-mats = { workspace = true }
 # The one CPU rasteriser of still pictures (`helio_clade_build::raster`).
 helio-clade-build = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+engine_fs = { workspace = true }
 helio-mesh-api = { workspace = true }
 
 [lints]
