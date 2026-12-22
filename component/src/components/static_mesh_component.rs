@@ -1263,6 +1263,7 @@ type RegisteredStaticMeshMaterialSlots = StaticMeshMaterialSlots;
     deserialize,
     scene_store
 )]
+#[category("Cut Away", category_color = "#D98A3A")]
 pub struct StaticMeshComponent {
     /// Relative asset path to the mesh file (e.g. "meshes/primitives/SM_Cube.fbx").
     ///

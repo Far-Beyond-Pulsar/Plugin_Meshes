@@ -84,6 +84,7 @@ fn refusal(mesh: &StaticMeshComponent) -> Option<&'static str> {
     match Note::of(mesh)?.issues.first() {
         Some(Issue::Deforming) => Some("the mesh can deform"),
         Some(Issue::Translucent) => Some("a material slot is translucent"),
+        Some(Issue::CutAway) => Some("the mesh can be cut away"),
         None => None,
     }
 }

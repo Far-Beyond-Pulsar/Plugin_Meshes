@@ -113,19 +113,24 @@ pub struct StaticMeshDraw {
 pub struct StaticMeshCut {
     /// `helio_mesh_api::MeshCutAway`'s words.
     #[gpu(buffer = "static_mesh_draw_cut_away")]
-    pub cut_away: [f32; 8],
+    pub cut_away: [u32; 8],
 }
 
 impl StaticMeshCut {
     /// The box `mesh` cuts away; zero (nothing) while it is not cut away.
     pub fn of(mesh: &StaticMeshComponent) -> Self {
-        let mut cut_away = [0.0; 8];
-        if mesh.cut_away {
-            let half = mesh.cut_away_size.map(|size| size * 0.5);
-            cut_away[..3].copy_from_slice(&mesh.cut_away_center);
-            cut_away[4..7].copy_from_slice(&half);
+        let cut = if mesh.cut_away {
+            helio_mesh_api::MeshCutAway {
+                center: mesh.cut_away_center,
+                half_extent: mesh.cut_away_size.map(|size| size * 0.5),
+                ..Default::default()
+            }
+        } else {
+            helio_mesh_api::MeshCutAway::default()
+        };
+        Self {
+            cut_away: bytemuck::cast(cut),
         }
-        Self { cut_away }
     }
 }
 
@@ -284,6 +289,9 @@ mod tests {
         use crate::components::{MeshGeometryKey, StaticMeshComponent};
 
         let cut_flag = helio_mesh_api::INSTANCE_FLAG_CUT_AWAY;
+        let cut_box = |mesh: &StaticMeshComponent| -> helio_mesh_api::MeshCutAway {
+            bytemuck::cast(StaticMeshCut::of(mesh).cut_away)
+        };
         let far =
             helio_mesh_api::INSTANCE_FLAG_VIRTUAL_GEOMETRY | helio_mesh_api::INSTANCE_FLAG_IMPOSTOR;
         let mut mesh = StaticMeshComponent {
@@ -298,15 +306,19 @@ mod tests {
         };
         // Off (the default): a box alone changes nothing.
         assert_eq!(StaticMeshDraw::of(&mesh).flags & (cut_flag | far), far);
-        assert_eq!(StaticMeshCut::of(&mesh).cut_away, [0.0; 8]);
+        assert_eq!(cut_box(&mesh), Default::default());
         assert_eq!(crate::virtual_geometry_host::wanted_content(&mesh), Some(7));
         assert!(crate::impostor_host::impostor_key(&mesh).is_some());
 
         mesh.cut_away = true;
         assert_eq!(StaticMeshDraw::of(&mesh).flags & (cut_flag | far), cut_flag);
         assert_eq!(
-            StaticMeshCut::of(&mesh).cut_away,
-            [1.0, 2.0, 3.0, 0.0, 2.0, 3.0, 4.0, 0.0]
+            cut_box(&mesh),
+            helio_mesh_api::MeshCutAway {
+                center: [1.0, 2.0, 3.0],
+                half_extent: [2.0, 3.0, 4.0],
+                ..Default::default()
+            }
         );
         assert_eq!(crate::virtual_geometry_host::wanted_content(&mesh), None);
         assert!(crate::impostor_host::impostor_key(&mesh).is_none());
@@ -317,10 +329,10 @@ mod tests {
         StaticMeshComponent::set_cut_away(&mut world, entity, [0.0, 1.0, 0.0], [2.0; 3]).unwrap();
         let set = world.get::<StaticMeshComponent>(entity).unwrap();
         assert!(set.cut_away);
-        assert_eq!(StaticMeshCut::of(set).cut_away[4..7], [1.0; 3]);
+        assert_eq!(cut_box(set).half_extent, [1.0; 3]);
         StaticMeshComponent::clear_cut_away(&mut world, entity).unwrap();
         let cleared = world.get::<StaticMeshComponent>(entity).unwrap();
         assert!(cleared.cut_away, "it stays in the cut batch");
-        assert_eq!(StaticMeshCut::of(cleared).cut_away[4..7], [0.0; 3]);
+        assert_eq!(cut_box(cleared).half_extent, [0.0; 3]);
     }
 }
