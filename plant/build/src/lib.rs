@@ -27,3 +27,4 @@ pub mod raster;
 pub mod report;
 pub mod skeleton;
 pub mod source;
+pub mod voxel;

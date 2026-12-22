@@ -285,6 +285,65 @@ impl Reference {
         out
     }
 
+    /// How a form that blocks part of the light covers at each size of the ladder, finest first.
+    /// `depths` gives the optical depth at an image's samples; it is scaled by the one factor that
+    /// makes the covered area the full form's, which is returned with the curve.
+    pub fn curve_of_depths(&self, depths: impl Fn((V3, V3, [f32; 2]), f32, usize, usize) -> Vec<f32> + Sync) -> (f32, Vec<At>) {
+        let images: Vec<Vec<f32>> = self.directions.par_iter().map(|d| depths((d.u, d.v, d.origin), self.cell, d.columns, d.rows)).collect();
+        let wanted = self.directions.iter().map(|d| d.covered).sum::<u64>() as f64;
+        let covered = |scale: f32| images.par_iter().map(|i| i.iter().filter(|x| **x > 0.0).map(|x| f64::from(1.0 - (-scale * x).exp())).sum::<f64>()).sum::<f64>();
+        let (mut lo, mut hi) = (0.125f32, 8.0f32);
+        for _ in 0..12 {
+            let mid = (lo * hi).sqrt();
+            if covered(mid) < wanted { lo = mid } else { hi = mid }
+        }
+        let scale = (lo * hi).sqrt();
+        let area = covered(scale) / wanted.max(1.0);
+        let per: Vec<Vec<(f64, f64)>> = self
+            .directions
+            .par_iter()
+            .zip(&images)
+            .map(|(d, image)| {
+                let rows: Vec<f64> = image
+                    .chunks_exact(d.columns)
+                    .flat_map(|row| {
+                        let mut n = 0.0f64;
+                        std::iter::once(0.0).chain(row.iter().map(move |x| { n += f64::from(1.0 - (-scale * x).exp()); n })).collect::<Vec<_>>()
+                    })
+                    .collect();
+                self.ladder
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &k)| {
+                        summed(grids(k).iter().zip(&d.full[i]).map(|(&at, full)| {
+                            let (nx, ny) = (d.columns.div_ceil(k) + 2, d.rows.div_ceil(k) + 2);
+                            let mut out = vec![0f64; nx * ny];
+                            for y in 0..d.rows {
+                                let row = &rows[y * (d.columns + 1)..(y + 1) * (d.columns + 1)];
+                                for x in 0..nx {
+                                    let edge = |x: usize| (x * k).saturating_sub(at[0]).min(d.columns);
+                                    out[(y + at[1]) / k * nx + x] += row[edge(x + 1)] - row[edge(x)];
+                                }
+                            }
+                            out.iter().zip(full).fold((0.0, 0.0), |s, (a, &b)| (s.0 + a.min(f64::from(b)), s.1 + a.max(f64::from(b))))
+                        }))
+                    })
+                    .collect()
+            })
+            .collect();
+        let curve = self
+            .ladder
+            .iter()
+            .enumerate()
+            .map(|(i, &k)| {
+                let (inter, union) = summed(per.iter().map(|p| p[i]));
+                let (f_inter, f_union) = summed(self.directions.iter().map(|d| d.floor[i]));
+                At { pixel: k as f32 * self.cell, coverage: Coverage { iou: inter / union.max(1.0), floor: f_inter / f_union.max(1.0), area } }
+            })
+            .collect();
+        (scale, curve)
+    }
+
     /// The smallest size from which `accepted` holds at every larger one (`None` when it fails at the
     /// largest), and how `form` covers at the largest: [`from_size`] of [`Self::curve`], measured
     /// no finer than the first failure.
