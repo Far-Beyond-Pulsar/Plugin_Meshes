@@ -322,14 +322,21 @@ impl ComposedHolder {
                 }
                 Stage::Loading(rx) => match rx.try_recv() {
                     Ok(Some(LoadedPlant { plant, least })) => {
-                        for prototype in &plant.prototypes {
-                            match VgeoBytes::new(prototype.vgeo.clone()) {
-                                Ok(bytes) => runtime.request_asset(prototype.content, Arc::new(bytes)),
-                                Err(error) => {
-                                    tracing::warn!("clade: {}: a prototype's asset: {error}", self.source.display());
-                                    self.stage = Stage::Off;
-                                    return false;
+                        let assets: Result<Vec<_>, _> = plant
+                            .prototypes
+                            .iter()
+                            .map(|prototype| Ok((prototype.content, VgeoBytes::new(prototype.vgeo.clone())?)))
+                            .collect::<Result<_, String>>();
+                        match assets {
+                            Ok(assets) => {
+                                for (content, bytes) in assets {
+                                    runtime.request_asset(content, Arc::new(bytes));
                                 }
+                            }
+                            Err(error) => {
+                                tracing::warn!("clade: {}: a prototype's asset: {error}", self.source.display());
+                                self.stage = Stage::Off;
+                                return false;
                             }
                         }
                         // The proxy is an asset like a prototype's. One that does not read is left out:
@@ -368,10 +375,10 @@ impl ComposedHolder {
                     Err(mpsc::TryRecvError::Empty) => return false,
                 },
                 Stage::Ready { plant, slots, proxy_slot, version, .. } => {
-                    let (rows, now) = runtime.asset_ready_rows(0);
-                    if *version == Some(now) {
+                    if *version == Some(runtime.asset_ready_version()) {
                         return false;
                     }
+                    let (rows, now) = runtime.asset_ready_rows(0);
                     *version = Some(now);
                     let slot_of = |content: u128| {
                         let words = [content as u32, (content >> 32) as u32, (content >> 64) as u32, (content >> 96) as u32];

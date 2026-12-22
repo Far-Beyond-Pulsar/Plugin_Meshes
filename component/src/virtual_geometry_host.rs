@@ -29,9 +29,12 @@
 //! the journal overflows, as on a world swap), so a frame's work scales with
 //! what changed, never with every mesh in the world: an instance is looked at
 //! again when it changes, when its content's fallback arrives, or when the
-//! renderer starts or stops drawing virtual geometry. The binding of a mesh's
-//! geometry is a journaled write, so an instance is seen again once its mesh
-//! has loaded.
+//! renderer starts or stops drawing virtual geometry; a content when its
+//! instances change, when its load, preparation or cut ends, or when a setting
+//! they read does. The binding of a mesh's geometry is a journaled write, so an
+//! instance is seen again once its mesh has loaded. A content no instance asks
+//! for any more is released: its pages leave the pool (`VgRuntime::release_asset`)
+//! and its cluster data the memory, so a level change gives both back.
 //!
 //! **Where the cluster data lives.** A mesh with a native `.mesh` file keeps
 //! its `.vgeo` as the file's embedded chunk (`mesh_cache::write_embedded_vgeo`),
@@ -117,6 +120,38 @@ enum HostAsset {
     Failed,
 }
 
+impl HostAsset {
+    fn is_running(&self) -> bool {
+        match self {
+            HostAsset::Loading(_) => true,
+            #[cfg(feature = "prepare")]
+            HostAsset::Preparing(..) => true,
+            HostAsset::NotPrepared | HostAsset::Ready(_) | HostAsset::Failed => false,
+        }
+    }
+
+    /// What a load or preparation that has ended left; `None` while it runs.
+    fn ended(&self) -> Option<HostAsset> {
+        match self {
+            HostAsset::Loading(rx) => match rx.try_recv() {
+                Ok(Some(bytes)) => Some(HostAsset::Ready(bytes)),
+                Ok(None) => Some(HostAsset::NotPrepared),
+                Err(mpsc::TryRecvError::Disconnected) => Some(HostAsset::Failed),
+                Err(mpsc::TryRecvError::Empty) => None,
+            },
+            #[cfg(feature = "prepare")]
+            HostAsset::Preparing(ticket, built) => ticket.poll().map(|outcome| match outcome {
+                // Another renderer's job made it: read what it stored.
+                Ok(()) => built
+                    .get()
+                    .map_or(HostAsset::NotPrepared, |bytes| HostAsset::Ready(bytes.clone())),
+                Err(_) => HostAsset::Failed,
+            }),
+            HostAsset::NotPrepared | HostAsset::Ready(_) | HostAsset::Failed => None,
+        }
+    }
+}
+
 /// What a fallback cut job reports.
 enum CutResult {
     /// The asset's error bound is still `error`: the fallback in place stays.
@@ -134,8 +169,45 @@ struct Fallback {
     job: Option<mpsc::Receiver<CutResult>>,
     /// The project error and settings revision the last cut was asked at.
     asked: Option<(u32, u64)>,
-    failed: bool,
 }
+
+/// One mesh content the host's instances use.
+#[derive(Default)]
+struct Content {
+    /// The instances with virtual geometry wanted or a fallback shown.
+    entities: HashSet<Entity>,
+    /// Its `.vgeo`; `None` until an instance wants it (again).
+    asset: Option<HostAsset>,
+    /// The runtime was asked to stream it, and not told to stop.
+    streaming: bool,
+    fallback: Fallback,
+    /// Generated full geometry kept while its instances show the fallback,
+    /// shared by them.
+    full: Weak<MeshGeometry>,
+}
+
+impl Content {
+    fn failed(&self) -> bool {
+        matches!(self.asset, Some(HostAsset::Failed))
+    }
+}
+
+/// What every content's state follows besides its own instances: a change
+/// looks at all of them again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Asked {
+    on: bool,
+    /// What the vote said of the world's renderers.
+    drawn: Option<bool>,
+    /// The project's fallback error (its bits) and the asset settings' revision.
+    error: u32,
+    revision: u64,
+}
+
+/// Frames the GPU bytes are measured for after a change: a component's write
+/// reaches the interned pools when the frame's mirror is flushed, after the
+/// sync that read it.
+const MEASURED_FRAMES: u32 = 2;
 
 /// A change [`VirtualGeometryHost::apply`] makes to an instance.
 enum Swap {
@@ -270,27 +342,22 @@ pub struct VirtualGeometryHost {
     /// This renderer's say in whether its world shows fallbacks.
     vote: WorldVote,
     control: Option<VgInstanceControl>,
-    /// Loaded, building or failed `.vgeo`s, by mesh content id.
-    assets: HashMap<u128, HostAsset>,
-    /// Each content's fallback.
-    fallbacks: HashMap<u128, Fallback>,
+    /// The contents in use, by mesh content id.
+    contents: HashMap<u128, Content>,
+    /// Contents to look at this frame.
+    changed: HashSet<u128>,
+    /// Contents with a load, a preparation or a cut running.
+    busy: HashSet<u128>,
     /// The instances with virtual geometry wanted or a fallback shown.
     instances: HashMap<Entity, Instance>,
-    /// Those instances by content.
-    by_content: HashMap<u128, HashSet<Entity>>,
-    /// Of those, the ones that want virtual geometry, by content. Kept by
-    /// [`Self::track`], so a frame's work follows the distinct contents and
-    /// never walks every instance.
-    wanted_by_content: HashMap<u128, HashSet<Entity>>,
     /// Instances to look at this frame.
     dirty: HashSet<Entity>,
     /// Changes for [`Self::apply`].
     swaps: VecDeque<(Entity, Swap)>,
-    /// Generated full geometry kept while its instances show their fallback,
-    /// shared by them.
-    owned: HashMap<u128, Weak<MeshGeometry>>,
-    /// What the last sync's vote said of the world's renderers.
-    drawn: Option<bool>,
+    /// What the contents were last looked at for.
+    asked: Option<Asked>,
+    /// Frames left to measure ([`MEASURED_FRAMES`]).
+    measure: u32,
     /// The GPU bytes of the contents in use ([`Self::geometry_bytes`]).
     bytes: VgGeometryBytes,
     /// `StaticMeshComponent`'s change journal (`None` until the first scan).
@@ -310,15 +377,14 @@ impl VirtualGeometryHost {
             runtime: VgRuntime::new(VgRuntimeSettings::default()),
             vote: WorldVote::new(),
             control: None,
-            assets: HashMap::new(),
-            fallbacks: HashMap::new(),
+            contents: HashMap::new(),
+            changed: HashSet::new(),
+            busy: HashSet::new(),
             instances: HashMap::new(),
-            by_content: HashMap::new(),
-            wanted_by_content: HashMap::new(),
             dirty: HashSet::new(),
             swaps: VecDeque::new(),
-            owned: HashMap::new(),
-            drawn: None,
+            asked: None,
+            measure: 0,
             bytes: VgGeometryBytes::default(),
             cursor: None,
             changes: Vec::new(),
@@ -358,10 +424,11 @@ impl VirtualGeometryHost {
 
     /// Per-frame (or per-tick) service: pushes `settings`, follows the
     /// instances' changes, collects finished builds and cuts, starts builds
-    /// for contents that need one, offers the ready ones to the runtime and
-    /// decides which instances show their fallback (`fallback_error`: the
-    /// project's error bound, a fraction of a mesh's bounding radius). Cheap
-    /// when nothing changed: its work is what changed. The geometry swaps
+    /// for contents that need one, offers the ready ones to the runtime, takes
+    /// back those nobody asks for and decides which instances show their
+    /// fallback (`fallback_error`: the project's error bound, a fraction of a
+    /// mesh's bounding radius). A frame in which nothing changed walks no
+    /// content and no instance. The geometry swaps
     /// it decides are made by [`Self::apply`] ([`Self::has_swaps`]).
     pub fn sync(
         &mut self,
@@ -370,6 +437,15 @@ impl VirtualGeometryHost {
         settings: VgRuntimeSettings,
         fallback_error: f32,
     ) {
+        self.advance(world, settings, fallback_error);
+        if self.measure > 0 {
+            self.measure -= 1;
+            self.measure(world, mirror);
+        }
+    }
+
+    /// [`Self::sync`] but for the GPU bytes.
+    fn advance(&mut self, world: &World, settings: VgRuntimeSettings, fallback_error: f32) {
         self.runtime.set_settings(settings);
         // Ordinary meshes take part only when the settings say so (not while the machinery runs
         // for Clade alone).
@@ -378,67 +454,26 @@ impl VirtualGeometryHost {
             control.set_enabled(on);
         }
         self.follow(world);
-        self.collect_builds();
-        self.collect_cuts();
+        self.collect();
 
         // Fallbacks shown (this renderer and every other renderer of the
         // world draw virtual geometry) started or stopped: every instance may
         // swap.
         let drawn = self.vote.vote(world, self.runtime.renderer_decision());
-        if drawn != self.drawn {
-            self.drawn = drawn;
+        if self.asked.map(|asked| asked.drawn) != Some(drawn) {
             self.dirty.extend(self.instances.keys().copied());
         }
-
-        // The contents wanted, and one instance of each (the one a build
-        // reads). Switched off with no asset or fallback held there is
-        // nothing to build, request, cut or forget.
-        let idle = !on && self.assets.is_empty() && self.fallbacks.is_empty();
-        let wanted: HashMap<u128, Entity> = if idle {
-            HashMap::new()
-        } else {
-            self.wanted_contents().collect()
+        let asked = Asked {
+            on,
+            drawn,
+            error: fallback_error.to_bits(),
+            revision: crate::mesh_cache::asset_settings_revision(),
         };
-        // A failed content nobody asks for any more is forgotten, so asking
-        // again retries it; so is the fallback of a content nobody uses.
-        self.assets.retain(|content, asset| {
-            !matches!(asset, HostAsset::Failed) || wanted.contains_key(content)
-        });
-        if !self.fallbacks.is_empty() {
-            let used: HashSet<u128> = self.by_content.keys().copied().collect();
-            self.fallbacks.retain(|content, _| used.contains(content));
+        if self.asked.replace(asked) != Some(asked) {
+            self.changed.extend(self.contents.keys().copied());
         }
-        self.owned.retain(|_, geometry| geometry.strong_count() > 0);
-
-        let revision = crate::mesh_cache::asset_settings_revision();
-        for (&content, &entity) in &wanted {
-            match self.assets.get(&content) {
-                None if on => {
-                    if let Some(mesh) = world.get::<StaticMeshComponent>(entity) {
-                        self.assets
-                            .insert(content, HostAsset::Loading(spawn_load(content, mesh)));
-                    }
-                }
-                Some(HostAsset::NotPrepared) => {
-                    if let Some(mesh) = world.get::<StaticMeshComponent>(entity) {
-                        let next = prepare(content, mesh);
-                        if matches!(next, HostAsset::Failed) {
-                            self.dirty
-                                .extend(self.by_content.get(&content).into_iter().flatten());
-                        }
-                        self.assets.insert(content, next);
-                    }
-                }
-                Some(HostAsset::Ready(bytes)) => {
-                    let source: Arc<dyn VgeoSource> = bytes.clone();
-                    self.runtime.request_asset(content, source);
-                    if drawn == Some(true) {
-                        let bytes = bytes.clone();
-                        self.ask_cut(world, content, entity, bytes, fallback_error, revision);
-                    }
-                }
-                _ => {}
-            }
+        for content in std::mem::take(&mut self.changed) {
+            self.look_at(world, content, asked);
         }
 
         // The instances to look at: what they should show now.
@@ -447,8 +482,8 @@ impl VirtualGeometryHost {
             let Some(instance) = self.instances.get(&entity).copied() else {
                 continue;
             };
-            let failed = matches!(self.assets.get(&instance.content), Some(HostAsset::Failed));
-            let show = if instance.wanted && !failed {
+            let content = self.contents.get(&instance.content);
+            let show = if instance.wanted && !content.is_some_and(Content::failed) {
                 drawn
             } else {
                 Some(false)
@@ -458,10 +493,8 @@ impl VirtualGeometryHost {
                     // No fallback yet: it keeps what it shows (its full
                     // geometry, or the previous fallback while a new one is
                     // cut).
-                    if let Some((fallback, _)) = self
-                        .fallbacks
-                        .get(&instance.content)
-                        .and_then(|f| f.current.as_ref())
+                    if let Some((fallback, _)) =
+                        content.and_then(|content| content.fallback.current.as_ref())
                     {
                         if instance.shows != fallback.key.0 {
                             self.swaps.push_back((
@@ -478,7 +511,60 @@ impl VirtualGeometryHost {
                 _ => {}
             }
         }
-        self.measure(world, mirror);
+    }
+
+    /// Bring `id`'s state to what its instances ask for: load, prepare,
+    /// stream and cut it while one wants it, let go of it when none does.
+    fn look_at(&mut self, world: &World, id: u128, asked: Asked) {
+        let Some(content) = self.contents.get_mut(&id) else {
+            return;
+        };
+        let instances = &self.instances;
+        // One instance that wants it: the one a load or a build reads.
+        let wanted = content
+            .entities
+            .iter()
+            .find(|entity| instances.get(entity).is_some_and(|i| i.wanted));
+        let Some(&entity) = wanted else {
+            // A failed one is tried again when it is asked for again.
+            content.asset = None;
+            if std::mem::take(&mut content.streaming) {
+                self.runtime.release_asset(id);
+            }
+            if content.entities.is_empty() {
+                self.contents.remove(&id);
+            }
+            return;
+        };
+        let Some(mesh) = world.get::<StaticMeshComponent>(entity) else {
+            return;
+        };
+        match &content.asset {
+            None if asked.on => {
+                content.asset = Some(HostAsset::Loading(spawn_load(id, mesh)));
+                self.busy.insert(id);
+            }
+            Some(HostAsset::NotPrepared) if asked.on => {
+                content.asset = Some(prepare(id, mesh));
+                if content.failed() {
+                    self.dirty.extend(&content.entities);
+                } else {
+                    self.busy.insert(id);
+                }
+            }
+            Some(HostAsset::Ready(bytes)) => {
+                if !std::mem::replace(&mut content.streaming, true) {
+                    let source: Arc<dyn VgeoSource> = bytes.clone();
+                    self.runtime.request_asset(id, source);
+                    self.measure = MEASURED_FRAMES;
+                }
+                if asked.drawn == Some(true) {
+                    let bytes = bytes.clone();
+                    self.ask_cut(world, id, mesh, bytes, asked);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Each content some instance wants virtual geometry for, with one of
@@ -538,7 +624,7 @@ impl VirtualGeometryHost {
                                 && loaded.vertices.len() == mesh.source_vertices().len()
                                 && loaded.indices.len() == mesh.source_indices().len()
                         });
-                    let shared = self.owned.get(&content).and_then(Weak::upgrade);
+                    let shared = self.contents.get(&content).and_then(|c| c.full.upgrade());
                     let mut kept = None;
                     if let Some(mut mesh) = world.get_mut::<StaticMeshComponent>(entity) {
                         mesh.show_fallback(&fallback, |mesh| {
@@ -558,8 +644,8 @@ impl VirtualGeometryHost {
                             FullGeometry::Owned(owned)
                         });
                     }
-                    if let Some(owned) = kept {
-                        self.owned.insert(content, Arc::downgrade(&owned));
+                    if let (Some(owned), Some(content)) = (kept, self.contents.get_mut(&content)) {
+                        content.full = Arc::downgrade(&owned);
                     }
                 }
             }
@@ -571,67 +657,82 @@ impl VirtualGeometryHost {
     fn ask_cut(
         &mut self,
         world: &World,
-        content: u128,
-        entity: Entity,
+        id: u128,
+        mesh: &StaticMeshComponent,
         bytes: Arc<VgeoBytes>,
-        project_error: f32,
-        revision: u64,
+        asked: Asked,
     ) {
-        let fallback = self.fallbacks.entry(content).or_default();
-        let asked = (project_error.to_bits(), revision);
-        if fallback.job.is_some() || fallback.asked == Some(asked) {
-            return;
-        }
-        let Some(mesh) = world.get::<StaticMeshComponent>(entity) else {
+        let Some(content) = self.contents.get_mut(&id) else {
             return;
         };
+        let fallback = &mut content.fallback;
+        let bound = (asked.error, asked.revision);
+        if fallback.job.is_some() || fallback.asked == Some(bound) {
+            return;
+        }
         // The cut the asset was loaded with: the job below then only checks
         // its error bound.
         if fallback.current.is_none() {
             fallback.current = world
                 .asset_payload::<LoadedMesh>(mesh.mesh)
-                .filter(|loaded| loaded.content_id == content)
+                .filter(|loaded| loaded.content_id == id)
                 .and_then(|loaded| loaded.fallback.clone());
             if fallback.current.is_some() {
-                self.dirty
-                    .extend(self.by_content.get(&content).into_iter().flatten());
+                self.dirty.extend(&content.entities);
             }
         }
-        fallback.asked = Some(asked);
-        fallback.failed = false;
+        fallback.asked = Some(bound);
         fallback.job = Some(spawn_cut(
-            content,
+            id,
             mesh,
             bytes,
-            project_error,
+            f32::from_bits(asked.error),
             fallback.current.as_ref().map(|(_, error)| *error),
         ));
+        self.busy.insert(id);
     }
 
-    /// Take the results of finished fallback cuts: a new fallback dirties
-    /// its content's instances.
-    fn collect_cuts(&mut self) {
-        for (content, fallback) in &mut self.fallbacks {
-            let Some(job) = &fallback.job else {
-                continue;
+    /// Take the results of finished loads, preparations and fallback cuts.
+    fn collect(&mut self) {
+        let Self {
+            busy,
+            contents,
+            changed,
+            dirty,
+            ..
+        } = self;
+        busy.retain(|id| {
+            let Some(content) = contents.get_mut(id) else {
+                return false;
             };
-            let result = match job.try_recv() {
-                Ok(result) => result,
-                Err(mpsc::TryRecvError::Empty) => continue,
-                Err(mpsc::TryRecvError::Disconnected) => CutResult::Failed,
-            };
-            fallback.job = None;
-            match result {
-                CutResult::Unchanged => {}
-                CutResult::Cut(geometry, error) => {
-                    fallback.current = Some((geometry, error));
-                    self.dirty
-                        .extend(self.by_content.get(content).into_iter().flatten());
+            if let Some(next) = content.asset.as_ref().and_then(HostAsset::ended) {
+                content.asset = Some(next);
+                changed.insert(*id);
+                // The task logged why: its instances show their full geometry.
+                if content.failed() {
+                    dirty.extend(&content.entities);
                 }
-                // The task logged why; its instances keep what they show.
-                CutResult::Failed => fallback.failed = true,
             }
-        }
+            let fallback = &mut content.fallback;
+            let cut = match fallback.job.as_ref().map(|job| job.try_recv()) {
+                None | Some(Err(mpsc::TryRecvError::Empty)) => None,
+                Some(Ok(result)) => Some(result),
+                Some(Err(mpsc::TryRecvError::Disconnected)) => Some(CutResult::Failed),
+            };
+            if let Some(cut) = cut {
+                fallback.job = None;
+                // Its bound may have changed while it ran.
+                changed.insert(*id);
+                // Of a failed one the task logged why; its instances keep
+                // what they show.
+                if let CutResult::Cut(geometry, error) = cut {
+                    fallback.current = Some((geometry, error));
+                    dirty.extend(&content.entities);
+                }
+            }
+            content.fallback.job.is_some()
+                || content.asset.as_ref().is_some_and(HostAsset::is_running)
+        });
     }
 
     /// Bring [`Self::instances`] up to date from the change journal, or by a
@@ -649,14 +750,20 @@ impl VirtualGeometryHost {
             // Open first: a change made during the scan is read next frame.
             self.cursor = Some(world.open_change_cursor::<StaticMeshComponent>());
             self.instances.clear();
-            self.by_content.clear();
-            self.wanted_by_content.clear();
+            for (&id, content) in &mut self.contents {
+                content.entities.clear();
+                self.changed.insert(id);
+            }
+            self.measure = MEASURED_FRAMES;
             for (entity, mesh) in world.query::<&StaticMeshComponent>() {
                 self.track(entity, Some(mesh));
             }
             return;
         }
         let changes = std::mem::take(&mut self.changes);
+        if !changes.is_empty() {
+            self.measure = MEASURED_FRAMES;
+        }
         for change in &changes {
             let mesh = match change.kind {
                 ComponentChangeKind::Removed => None,
@@ -689,73 +796,29 @@ impl VirtualGeometryHost {
             }
             None => self.instances.remove(&entity),
         };
+        if old == instance {
+            return;
+        }
         if let Some(old) = old {
-            if let Some(set) = self.by_content.get_mut(&old.content) {
-                set.remove(&entity);
-                if set.is_empty() {
-                    self.by_content.remove(&old.content);
-                }
+            if let Some(content) = self.contents.get_mut(&old.content) {
+                content.entities.remove(&entity);
             }
-            if old.wanted {
-                if let Some(set) = self.wanted_by_content.get_mut(&old.content) {
-                    set.remove(&entity);
-                    if set.is_empty() {
-                        self.wanted_by_content.remove(&old.content);
-                    }
-                }
-            }
+            self.changed.insert(old.content);
         }
         if let Some(instance) = instance {
-            self.by_content
+            self.contents
                 .entry(instance.content)
                 .or_default()
+                .entities
                 .insert(entity);
-            if instance.wanted {
-                self.wanted_by_content
-                    .entry(instance.content)
-                    .or_default()
-                    .insert(entity);
-            }
-        }
-    }
-
-    /// Take the results of finished loads and preparations.
-    fn collect_builds(&mut self) {
-        for (content, asset) in &mut self.assets {
-            let next = match asset {
-                HostAsset::Loading(rx) => match rx.try_recv() {
-                    Ok(Some(bytes)) => Some(HostAsset::Ready(bytes)),
-                    Ok(None) => Some(HostAsset::NotPrepared),
-                    Err(mpsc::TryRecvError::Disconnected) => Some(HostAsset::Failed),
-                    Err(mpsc::TryRecvError::Empty) => None,
-                },
-                #[cfg(feature = "prepare")]
-                HostAsset::Preparing(ticket, built) => match ticket.poll() {
-                    None => None,
-                    // Another renderer's job made it: read what it stored.
-                    Some(Ok(())) => Some(
-                        built
-                            .get()
-                            .map_or(HostAsset::NotPrepared, |bytes| HostAsset::Ready(bytes.clone())),
-                    ),
-                    Some(Err(_)) => Some(HostAsset::Failed),
-                },
-                _ => None,
-            };
-            let Some(next) = next else { continue };
-            // The task logged why: its instances show their full geometry.
-            if matches!(next, HostAsset::Failed) {
-                self.dirty
-                    .extend(self.by_content.get(content).into_iter().flatten());
-            }
-            *asset = next;
+            self.changed.insert(instance.content);
         }
     }
 
     /// The GPU bytes of each content in use (its full classic geometry while
     /// any instance shows it, and its fallback), reported to the runtime for
-    /// the Memory Explorer and summed for the frame stats. Hash lookups per
-    /// content in use; no scan of the world.
+    /// the Memory Explorer and summed for the frame stats. They change with
+    /// the meshes' components, so it runs only after one did.
     fn measure(&mut self, world: &World, mirror: &GpuMirrorHandle) {
         let store = mirror.store();
         let vertices =
@@ -771,24 +834,25 @@ impl VirtualGeometryHost {
             ) + count(indices.as_ref().and_then(|p| p.resolve(HandleId(key))), 4)
         };
         let mut total = VgGeometryBytes::default();
-        for (&content, entities) in &self.by_content {
-            let fallback = self
-                .fallbacks
-                .get(&content)
-                .and_then(|f| f.current.as_ref())
+        for (&id, content) in &self.contents {
+            let fallback = content
+                .fallback
+                .current
+                .as_ref()
                 .map_or(0, |(geometry, _)| resident(geometry.key.0));
-            let classic = resident(content);
+            let classic = resident(id);
             total.classic += classic;
             total.fallback += fallback;
-            let name = entities
+            let name = content
+                .entities
                 .iter()
                 .find_map(|entity| world.get::<StaticMeshComponent>(*entity))
                 .map_or_else(
-                    || format!("{content:032x}"),
-                    |mesh| display_name(&mesh.mesh_asset, content),
+                    || format!("{id:032x}"),
+                    |mesh| display_name(&mesh.mesh_asset, id),
                 );
             self.runtime.report_asset(
-                content,
+                id,
                 VgAssetReport {
                     name,
                     classic_bytes: classic,
@@ -1425,9 +1489,9 @@ impl SceneDerivation for VgAssetReadyPublisher {
             helio_core::cpu_scope!("VgAssetReady: register assets");
             self.runtime.service(ctx.device, ctx.queue);
         }
-        let (rows, version) = self.runtime.asset_ready_rows(1);
-        let grew = self.output.ensure(ctx.device, rows.len() as u32);
-        if grew || self.last_version != Some(version) {
+        if self.last_version != Some(self.runtime.asset_ready_version()) {
+            let (rows, version) = self.runtime.asset_ready_rows(1);
+            self.output.ensure(ctx.device, rows.len() as u32);
             self.last_version = Some(version);
             let mut padded: Vec<VgAssetReadyRow> = rows;
             padded.resize(self.output.rows as usize, VgAssetReadyRow::PADDING);
@@ -1760,42 +1824,67 @@ mod tests {
         assert!(host.changes.is_empty());
     }
 
-    /// A frame looks at each wanted content once, however many instances
-    /// share it, and the index follows instances changing and leaving.
+    /// A content streams while an instance wants it and is released with the
+    /// last one, and a frame in which nothing changed looks at none.
     #[test]
-    fn the_wanted_contents_are_one_entry_a_content() {
-        let mut world = World::new();
-        let entities: Vec<Entity> = (0..200u128)
-            .map(|i| {
-                let entity = world.spawn();
-                world.insert(entity, vg_mesh(7 + i % 2, true));
-                entity
-            })
-            .collect();
-        let mut host = VirtualGeometryHost::new();
-        host.follow(&world);
-        let contents = |host: &VirtualGeometryHost| {
-            let mut found: Vec<u128> = host.wanted_contents().map(|(content, _)| content).collect();
-            found.sort_unstable();
-            found
-        };
-        assert_eq!(contents(&host), vec![7, 8]);
+    fn a_content_nobody_wants_is_released() {
+        let positions = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let bytes = helio_vg_build::build_vgeo(
+            &helio_vg_build::MeshInput {
+                positions: &positions,
+                attributes: &attribute_bytes(&[PackedVertex::default(); 3]),
+                attribute_stride: helio_vg_format::ATTR_STRIDE as usize,
+                indices: &[0, 1, 2],
+                tri_material: &[],
+            },
+            &helio_vg_build::BuildOptions {
+                content_id: content_words(7),
+                resident_levels: 2,
+            },
+        )
+        .expect("a triangle builds");
+        let bytes = Arc::new(VgeoBytes::new(bytes).expect("reads back"));
 
-        // Every instance of content 8 goes: some removed, the rest off.
-        for (i, &entity) in entities.iter().enumerate().skip(1).step_by(2) {
-            if i < 100 {
-                world.remove::<StaticMeshComponent>(entity);
-            } else {
-                world
-                    .get_mut::<StaticMeshComponent>(entity)
-                    .unwrap()
-                    .virtual_geometry = false;
-            }
-        }
+        let mut world = World::new();
+        let [a, b] = [(); 2].map(|()| {
+            let entity = world.spawn();
+            world.insert(entity, vg_mesh(7, true));
+            entity
+        });
+        let mut host = VirtualGeometryHost::new();
+        let settings = VgRuntimeSettings::default();
         host.follow(&world);
-        assert_eq!(contents(&host), vec![7]);
-        let (content, entity) = host.wanted_contents().next().unwrap();
-        assert!(host.instances[&entity].wanted && host.instances[&entity].content == content);
+        host.contents.get_mut(&7).unwrap().asset = Some(HostAsset::Ready(bytes));
+        host.advance(&world, settings, 0.01);
+        assert!(host.runtime.has_asset(7));
+        let version = host.runtime.assets_version();
+
+        host.advance(&world, settings, 0.01);
+        assert!(host.busy.is_empty() && host.changes.is_empty());
+
+        // One instance less: still wanted.
+        world.remove::<StaticMeshComponent>(a);
+        host.advance(&world, settings, 0.01);
+        assert!(host.runtime.has_asset(7));
+        assert_eq!(host.runtime.assets_version(), version);
+
+        world
+            .get_mut::<StaticMeshComponent>(b)
+            .unwrap()
+            .virtual_geometry = false;
+        host.advance(&world, settings, 0.01);
+        assert!(!host.runtime.has_asset(7));
+        assert!(host.contents.is_empty() && host.instances.is_empty());
+
+        // Another world, as after a level change: nothing of the old one stays.
+        world
+            .get_mut::<StaticMeshComponent>(b)
+            .unwrap()
+            .virtual_geometry = true;
+        host.advance(&world, settings, 0.01);
+        assert_eq!(host.contents.len(), 1);
+        host.advance(&World::new(), settings, 0.01);
+        assert!(host.contents.is_empty() && host.instances.is_empty());
     }
 
     /// A translucent slot keeps the mesh classic.

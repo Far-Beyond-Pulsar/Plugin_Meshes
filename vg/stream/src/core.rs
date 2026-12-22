@@ -5,7 +5,7 @@
 
 use crate::feedback::Feedback;
 use crate::ranges::{Range, RangeAlloc};
-use crate::scheduler::{Fetch, PageScheduler, SchedulerConfig, SchedulerStats, Upload};
+use crate::scheduler::{Fetch, PageScheduler, SchedulerConfig, SchedulerStats, Shrink, Upload};
 use crate::source::VgeoSource;
 use helio_vg_format::*;
 use pulsar_scenedb::{Prefetch, Residency};
@@ -55,7 +55,7 @@ pub struct VgStreamConfig {
     pub request_capacity: u32,
     /// Slots allocated up front.
     pub initial_slots: u32,
-    /// Slots added each time the pool grows.
+    /// The fewest slots added each time the pool grows (it grows by half).
     pub grow_chunk_slots: u32,
     /// Load page bytes on SceneDB loader threads (`Residency::prefetch`)
     /// instead of reading synchronously inside `update`.
@@ -119,8 +119,10 @@ pub struct Released {
     pub table_writes: Vec<(u32, u32)>,
 }
 
-/// Work for the GPU half after an update.
+/// Work for the GPU half after an update, in this order.
 pub struct UpdateOps {
+    /// The pool gave slots back: its pages move before anything is uploaded.
+    pub shrink: Option<Shrink>,
     pub uploads: Vec<Upload<Arc<PageBytes>>>,
     /// `(global page, slot or PAGE_NOT_RESIDENT)`.
     pub table_writes: Vec<(u32, u32)>,
@@ -145,6 +147,10 @@ pub struct StoreCore {
     table_version: u64,
     /// New assets registered since the last [`Self::update`] ([`Self::registration_room`]).
     registered: u32,
+    /// Slots of the assets whose root pages are not all resident yet.
+    unready: Vec<u32>,
+    /// An asset was released since the last [`Self::update`].
+    released: bool,
 }
 
 fn validate_page(bytes: &[u8], local: u32) -> Result<(), String> {
@@ -182,6 +188,8 @@ impl StoreCore {
             asset_slot_capacity: 16,
             table_version: 1,
             registered: 0,
+            unready: Vec::new(),
+            released: false,
         }
     }
 
@@ -250,6 +258,10 @@ impl StoreCore {
 
     pub fn is_ready(&self, slot: u32) -> bool {
         self.asset(slot).is_some_and(|a| a.ready)
+    }
+    /// Whether any asset is ready.
+    pub fn any_ready(&self) -> bool {
+        self.by_content.len() > self.unready.len()
     }
     pub fn table(&self) -> &[u32] {
         &self.table
@@ -391,6 +403,7 @@ impl StoreCore {
         self.registered = self.registered.saturating_add(1);
         self.by_content.insert(hdr.content_id, slot);
         self.by_page_base.insert(page_r.start, slot);
+        self.unready.push(slot);
         self.assets[slot as usize] = Some(AssetEntry {
             content: hdr.content_id,
             refs: 1,
@@ -438,6 +451,8 @@ impl StoreCore {
         self.ref_alloc.free(a.group_refs);
         self.page_alloc.free(a.pages);
         self.free_slots.push(slot);
+        self.unready.retain(|&s| s != slot);
+        self.released = true;
         self.table_version += 1;
         Released {
             freed: true,
@@ -456,9 +471,7 @@ impl StoreCore {
     pub fn ingest(&mut self, fb: &Feedback) {
         let frame = self.frame;
         for &p in &fb.used {
-            if self.locate(p).is_some() {
-                self.sched.touch(p, frame);
-            }
+            self.sched.touch(p, frame);
         }
         for &p in &fb.requests {
             if self.locate(p).is_some() {
@@ -480,6 +493,14 @@ impl StoreCore {
         self.frame += 1;
         self.registered = 0;
         let frame = self.frame;
+        let mut table_writes = Vec::new();
+        let shrink = std::mem::take(&mut self.released)
+            .then(|| self.sched.shrink())
+            .flatten();
+        for &(page, _, slot) in shrink.iter().flat_map(|s| &s.moves) {
+            self.table[page as usize] = slot;
+            table_writes.push((page, slot));
+        }
         let async_loads = self.cfg.async_loads;
         let (max_up, max_root) = (self.cfg.uploads_per_frame, self.cfg.root_uploads_per_frame);
 
@@ -536,7 +557,6 @@ impl StoreCore {
             }
         });
 
-        let mut table_writes = Vec::with_capacity(uploads.len() * 2);
         for u in &uploads {
             if let Some(ev) = u.evicted {
                 self.table[ev as usize] = PAGE_NOT_RESIDENT;
@@ -553,21 +573,23 @@ impl StoreCore {
         }
 
         let mut ready_changed = Vec::new();
-        for (slot, a) in self.assets.iter_mut().enumerate() {
-            let Some(a) = a else { continue };
-            if !a.ready
-                && a.root_pages
-                    .iter()
-                    .all(|&p| self.sched.is_resident(a.pages.start + p))
-            {
-                a.ready = true;
-                ready_changed.push((slot as u32, true));
+        let (assets, sched) = (&mut self.assets, &self.sched);
+        self.unready.retain(|&slot| {
+            let a = assets[slot as usize].as_mut().expect("registered asset");
+            a.ready = a
+                .root_pages
+                .iter()
+                .all(|&p| sched.is_resident(a.pages.start + p));
+            if a.ready {
+                ready_changed.push((slot, true));
             }
-        }
+            !a.ready
+        });
         if !table_writes.is_empty() {
             self.table_version += 1;
         }
         UpdateOps {
+            shrink,
             uploads,
             table_writes,
             ready_changed,

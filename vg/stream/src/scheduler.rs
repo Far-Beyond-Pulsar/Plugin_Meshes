@@ -2,7 +2,7 @@
 //! eviction that never evicts root pages, a per-frame upload budget. Pure CPU
 //! (no wgpu): the store applies the plan it returns.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 
 /// Outcome of asking the CPU tier for a page's bytes.
 pub enum Fetch<T> {
@@ -42,6 +42,7 @@ struct PageState {
     root: bool,
     last_used: u64,
     req_count: u32,
+    /// `Some` while the page is in [`PageScheduler::requested`].
     req_frame: Option<u64>,
     failed_until: u64,
     /// Pages that must be resident whenever this one is (parents of its clusters).
@@ -71,15 +72,29 @@ pub struct SchedulerStats {
     pub failures: u64,
 }
 
+/// The pool shrank ([`PageScheduler::shrink`]): it has `capacity` slots now,
+/// and `moves` (page, slot before, slot now) say which pages changed theirs.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Shrink {
+    pub capacity: u32,
+    pub moves: Vec<(u32, u32, u32)>,
+}
+
+/// A frame in which no page is requested or missing costs nothing here: the
+/// per-frame work follows the requests, never the pages there are.
 pub struct PageScheduler {
     cfg: SchedulerConfig,
     limit: u32,
     capacity: u32,
+    initial: u32,
     grow_chunk: u32,
     free: Vec<u32>,
-    pages: HashMap<u32, PageState>,
-    /// Resident non-root pages ordered by last use.
-    lru: BTreeSet<(u64, u32)>,
+    /// By global page id (ids are dense: `StoreCore` allocates them).
+    pages: Vec<PageState>,
+    /// The page in each slot.
+    in_slot: Vec<Option<u32>>,
+    /// Non-resident pages the GPU asked for.
+    requested: Vec<u32>,
     roots_pending: BTreeSet<u32>,
     resident: u32,
     roots_resident: u32,
@@ -95,10 +110,12 @@ impl PageScheduler {
             cfg,
             limit: slot_limit,
             capacity,
+            initial: capacity,
             grow_chunk: grow_chunk.max(1),
             free: (0..capacity).rev().collect(),
-            pages: HashMap::new(),
-            lru: BTreeSet::new(),
+            pages: Vec::new(),
+            in_slot: vec![None; capacity as usize],
+            requested: Vec::new(),
             roots_pending: BTreeSet::new(),
             resident: 0,
             roots_resident: 0,
@@ -114,14 +131,24 @@ impl PageScheduler {
     pub fn slot_limit(&self) -> u32 {
         self.limit
     }
+    fn state(&self, page: u32) -> Option<&PageState> {
+        self.pages.get(page as usize)
+    }
+    fn state_mut(&mut self, page: u32) -> &mut PageState {
+        let index = page as usize;
+        if index >= self.pages.len() {
+            self.pages.resize_with(index + 1, PageState::default);
+        }
+        &mut self.pages[index]
+    }
     pub fn slot_of(&self, page: u32) -> Option<u32> {
-        self.pages.get(&page).and_then(|p| p.slot)
+        self.state(page).and_then(|p| p.slot)
     }
     pub fn is_resident(&self, page: u32) -> bool {
         self.slot_of(page).is_some()
     }
     pub fn is_root(&self, page: u32) -> bool {
-        self.pages.get(&page).is_some_and(|p| p.root)
+        self.state(page).is_some_and(|p| p.root)
     }
     pub fn stats(&self) -> SchedulerStats {
         SchedulerStats {
@@ -142,13 +169,12 @@ impl PageScheduler {
 
     /// Pin a page as a root: loaded with priority, never evicted.
     pub fn pin_root(&mut self, page: u32) {
-        let st = self.pages.entry(page).or_default();
+        let st = self.state_mut(page);
         if st.root {
             return;
         }
         st.root = true;
         if st.slot.is_some() {
-            self.lru.remove(&(st.last_used, page));
             self.roots_resident += 1;
         } else {
             self.roots_pending.insert(page);
@@ -161,22 +187,20 @@ impl PageScheduler {
             self.touch(page, frame);
             return;
         }
-        let st = self.pages.entry(page).or_default();
+        let st = self.state_mut(page);
         if st.root {
             return;
         }
         st.req_count = st.req_count.saturating_add(count.max(1));
-        st.req_frame = Some(frame);
+        if st.req_frame.replace(frame).is_none() {
+            self.requested.push(page);
+        }
     }
 
     /// A resident page was needed this frame (LRU recency).
     pub fn touch(&mut self, page: u32, frame: u64) {
-        if let Some(st) = self.pages.get_mut(&page) {
+        if let Some(st) = self.pages.get_mut(page as usize) {
             if st.slot.is_some() && frame > st.last_used {
-                if !st.root {
-                    self.lru.remove(&(st.last_used, page));
-                    self.lru.insert((frame, page));
-                }
                 st.last_used = frame;
             }
         }
@@ -184,52 +208,96 @@ impl PageScheduler {
 
     /// Forget a page (asset released). Returns its slot if it was resident.
     pub fn remove_page(&mut self, page: u32) -> Option<u32> {
-        let st = self.pages.remove(&page)?;
+        let st = std::mem::take(self.pages.get_mut(page as usize)?);
         self.roots_pending.remove(&page);
+        if st.req_frame.is_some() {
+            self.requested.retain(|&p| p != page);
+        }
         let slot = st.slot?;
         self.release_deps(&st.deps);
         if st.root {
             self.roots_resident -= 1;
-        } else {
-            self.lru.remove(&(st.last_used, page));
         }
         self.resident -= 1;
+        self.in_slot[slot as usize] = None;
         self.free.push(slot);
         Some(slot)
     }
 
+    /// Give back the slots a release left empty, once the resident pages (and
+    /// room to grow by a chunk) take less than half the pool: pages past the
+    /// new end move into free slots below it.
+    pub fn shrink(&mut self) -> Option<Shrink> {
+        let capacity = (self.resident + self.grow_chunk).max(self.initial);
+        if capacity > self.capacity / 2 {
+            return None;
+        }
+        self.free.retain(|&slot| slot < capacity);
+        self.free.sort_unstable_by(|a, b| b.cmp(a));
+        let mut moves = Vec::new();
+        for from in capacity..self.capacity {
+            let Some(page) = self.in_slot[from as usize] else {
+                continue;
+            };
+            let to = self.free.pop().expect("fewer pages than slots below the end");
+            self.in_slot[to as usize] = Some(page);
+            self.pages[page as usize].slot = Some(to);
+            moves.push((page, from, to));
+        }
+        self.in_slot.truncate(capacity as usize);
+        self.capacity = capacity;
+        Some(Shrink { capacity, moves })
+    }
+
+    /// The pages that may lose their slot, least recently used first.
+    fn eviction_order(&self) -> Vec<u32> {
+        let mut pages: Vec<u32> = self
+            .in_slot
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|&page| !self.pages[page as usize].root)
+            .collect();
+        pages.sort_unstable_by_key(|&page| (self.pages[page as usize].last_used, page));
+        pages
+    }
+
+    /// A slot for a page: a free one, a new one while the pool may grow, or
+    /// the least recently used page's that may be evicted. `order`: this
+    /// frame's [`Self::eviction_order`], made when first needed.
     fn acquire_slot(
         &mut self,
         frame: u64,
         root: bool,
         taken: &[u32],
+        order: &mut Option<Vec<u32>>,
     ) -> Option<(u32, Option<u32>)> {
         if let Some(s) = self.free.pop() {
             return Some((s, None));
         }
         if self.capacity < self.limit {
-            let new_cap = (self.capacity + self.grow_chunk).min(self.limit);
+            // In proportion, so that filling a large pool copies it few times.
+            let more = self.grow_chunk.max(self.capacity / 2);
+            let new_cap = (self.capacity + more).min(self.limit);
             self.free.extend((self.capacity..new_cap).rev());
+            self.in_slot.resize(new_cap as usize, None);
             self.capacity = new_cap;
             return self.free.pop().map(|s| (s, None));
         }
         let grace = self.cfg.eviction_grace_frames;
-        let pages = &self.pages;
-        let victim = self
-            .lru
-            .iter()
-            .find(|&&(last, page)| {
-                !taken.contains(&page)
-                    && pages.get(&page).is_some_and(|s| s.dependents == 0)
-                    && (root || frame.saturating_sub(last) > grace)
-            })
-            .copied();
-        let (last, page) = victim?;
-        self.lru.remove(&(last, page));
-        let st = self.pages.get_mut(&page).expect("victim state");
+        let order = order.get_or_insert_with(|| self.eviction_order());
+        let page = order.iter().copied().find(|&page| {
+            let st = &self.pages[page as usize];
+            st.slot.is_some()
+                && st.dependents == 0
+                && (root || frame.saturating_sub(st.last_used) > grace)
+                && !taken.contains(&page)
+        })?;
+        let st = &mut self.pages[page as usize];
         let slot = st.slot.take().expect("victim slot");
         let deps = st.deps.clone();
         self.release_deps(&deps);
+        self.in_slot[slot as usize] = None;
         self.resident -= 1;
         self.evictions += 1;
         Some((slot, Some(page)))
@@ -237,7 +305,7 @@ impl PageScheduler {
 
     fn release_deps(&mut self, deps: &[u32]) {
         for d in deps {
-            if let Some(s) = self.pages.get_mut(d) {
+            if let Some(s) = self.pages.get_mut(*d as usize) {
                 s.dependents = s.dependents.saturating_sub(1);
             }
         }
@@ -248,7 +316,7 @@ impl PageScheduler {
     /// dependents is never evicted (the "upward closed" invariant the cull's
     /// cut rule relies on). Call before the page can become resident.
     pub fn set_deps(&mut self, page: u32, deps: Vec<u32>) {
-        self.pages.entry(page).or_default().deps = deps;
+        self.state_mut(page).deps = deps;
     }
 
     /// Non-resident pages that must be uploaded, in order, to make `page`
@@ -266,7 +334,7 @@ impl PageScheduler {
             if !seen.insert(p) || s.is_resident(p) {
                 return true;
             }
-            let Some(st) = s.pages.get(&p) else {
+            let Some(st) = s.state(p) else {
                 out.push(p);
                 return true;
             };
@@ -285,26 +353,21 @@ impl PageScheduler {
     }
 
     fn install(&mut self, page: u32, slot: u32, frame: u64) {
-        let deps = self
-            .pages
-            .get(&page)
-            .map(|s| s.deps.clone())
-            .unwrap_or_default();
+        let deps = self.state_mut(page).deps.clone();
         for d in deps {
-            self.pages.entry(d).or_default().dependents += 1;
+            self.state_mut(d).dependents += 1;
         }
-        let st = self.pages.entry(page).or_default();
+        self.in_slot[slot as usize] = Some(page);
+        let st = self.state_mut(page);
         st.slot = Some(slot);
         st.last_used = frame;
-        st.req_count = 0;
-        st.req_frame = None;
+        let root = st.root;
         self.resident += 1;
         self.uploads += 1;
-        if st.root {
+        self.drop_request(page);
+        if root {
             self.roots_pending.remove(&page);
             self.roots_resident += 1;
-        } else {
-            self.lru.insert((frame, page));
         }
     }
 
@@ -320,12 +383,17 @@ impl PageScheduler {
         mut fetch: impl FnMut(u32) -> Fetch<T>,
     ) -> Vec<Upload<T>> {
         let ttl = self.cfg.request_ttl_frames;
-        for st in self.pages.values_mut() {
-            if st.req_frame.is_some_and(|f| frame.saturating_sub(f) > ttl) {
+        let pages = &mut self.pages;
+        self.requested.retain(|&page| {
+            let st = &mut pages[page as usize];
+            let live = st.req_frame.is_some_and(|f| frame.saturating_sub(f) <= ttl);
+            if !live {
                 st.req_frame = None;
                 st.req_count = 0;
             }
-        }
+            live
+        });
+        let mut order: Option<Vec<u32>> = None;
         let mut out: Vec<Upload<T>> = Vec::new();
         let mut taken: Vec<u32> = Vec::new();
 
@@ -341,16 +409,13 @@ impl PageScheduler {
             if root_n >= max_root_uploads {
                 break;
             }
-            if self
-                .pages
-                .get(&page)
-                .is_some_and(|s| s.failed_until > frame)
-            {
+            if self.state(page).is_some_and(|s| s.failed_until > frame) {
                 continue;
             }
             match fetch(page) {
                 Fetch::Ready(payload) => {
-                    let Some((slot, evicted)) = self.acquire_slot(frame, true, &taken) else {
+                    let Some((slot, evicted)) = self.acquire_slot(frame, true, &taken, &mut order)
+                    else {
                         log::warn!(
                             "vg-stream: no slot for root page {page}; pool is full of root pages"
                         );
@@ -373,12 +438,11 @@ impl PageScheduler {
 
         // Requested pages: most requested, then most recently requested.
         let mut cands: Vec<(u32, u64, u32)> = self
-            .pages
+            .requested
             .iter()
-            .filter(|(_, s)| {
-                s.slot.is_none() && !s.root && s.req_frame.is_some() && s.failed_until <= frame
-            })
-            .map(|(&p, s)| (s.req_count, s.req_frame.unwrap_or(0), p))
+            .map(|&page| (page, &self.pages[page as usize]))
+            .filter(|(_, s)| s.failed_until <= frame)
+            .map(|(p, s)| (s.req_count, s.req_frame.unwrap_or(0), p))
             .collect();
         cands.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
         let mut n = 0;
@@ -398,10 +462,12 @@ impl PageScheduler {
                 match fetch(p) {
                     Fetch::Ready(payload) => {
                         let mut prot = taken.clone();
-                        if let Some(st) = self.pages.get(&p) {
+                        if let Some(st) = self.state(p) {
                             prot.extend(st.deps.iter().copied());
                         }
-                        let Some((slot, evicted)) = self.acquire_slot(frame, false, &prot) else {
+                        let Some((slot, evicted)) =
+                            self.acquire_slot(frame, false, &prot, &mut order)
+                        else {
                             break 'cands; // pool saturated with recently used pages
                         };
                         self.install(p, slot, frame);
@@ -427,10 +493,15 @@ impl PageScheduler {
 
     fn fail(&mut self, page: u32, frame: u64) {
         self.failures += 1;
-        if let Some(st) = self.pages.get_mut(&page) {
-            st.failed_until = frame + self.cfg.retry_after_frames;
-            st.req_frame = None;
-            st.req_count = 0;
+        self.state_mut(page).failed_until = frame + self.cfg.retry_after_frames;
+        self.drop_request(page);
+    }
+
+    fn drop_request(&mut self, page: u32) {
+        let st = self.state_mut(page);
+        st.req_count = 0;
+        if st.req_frame.take().is_some() {
+            self.requested.retain(|&p| p != page);
         }
     }
 }
@@ -553,6 +624,56 @@ mod tests {
         let slot = s.remove_page(2).unwrap();
         s.request(9, 1, 2);
         assert_eq!(s.plan(2, 8, 8, ready)[0].slot, slot);
+    }
+
+    /// Released pages give their slots back: the pool shrinks to what is
+    /// resident plus a chunk, and the pages past the end move below it.
+    #[test]
+    fn a_mostly_empty_pool_shrinks_and_keeps_its_pages() {
+        let mut s = PageScheduler::new(Default::default(), 2, 2, 64);
+        for p in 0..40 {
+            s.request(p, 1, 1);
+        }
+        while s.stats().resident_pages < 40 {
+            s.plan(1, 64, 0, ready);
+        }
+        assert!(s.shrink().is_none(), "a full pool keeps its slots");
+        for p in 0..37 {
+            s.remove_page(p);
+        }
+        let before: Vec<u32> = (37..40).map(|p| s.slot_of(p).unwrap()).collect();
+        let shrink = s.shrink().expect("most slots are empty");
+        assert_eq!((shrink.capacity, s.slot_capacity()), (5, 5));
+        for (page, old) in (37..40).zip(before) {
+            let now = s.slot_of(page).unwrap();
+            assert!(now < 5);
+            assert!(old == now || shrink.moves.contains(&(page, old, now)));
+        }
+        let mut slots: Vec<u32> = (37..40).map(|p| s.slot_of(p).unwrap()).collect();
+        slots.sort_unstable();
+        slots.dedup();
+        assert_eq!(slots.len(), 3, "no two pages share a slot");
+        // The slots left are handed out once each, then the pool grows again.
+        for p in 50..60 {
+            s.request(p, 1, 2);
+        }
+        s.plan(2, 64, 0, ready);
+        let mut slots: Vec<u32> = (37..40).chain(50..60).map(|p| s.slot_of(p).unwrap()).collect();
+        slots.sort_unstable();
+        slots.dedup();
+        assert_eq!(slots.len(), 13);
+        assert!(s.shrink().is_none());
+    }
+
+    #[test]
+    fn the_pool_never_grows_past_its_limit() {
+        let mut s = PageScheduler::new(Default::default(), 4, 4, 21);
+        for p in 0..100 {
+            s.request(p, 1, 1);
+        }
+        s.plan(1, 64, 0, ready);
+        assert_eq!(s.slot_capacity(), 21);
+        assert_eq!(s.stats().resident_pages, 21);
     }
 
     #[test]

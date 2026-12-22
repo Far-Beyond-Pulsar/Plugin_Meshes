@@ -26,6 +26,7 @@ use crate::core::{VgStreamConfig, VgStreamError};
 use crate::source::VgeoSource;
 use crate::store::{VgAssetHandle, VgAssetStore};
 use helio_vg_format::{VgAssetReadyRow, VgMode};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -77,10 +78,13 @@ impl Default for VgRuntimeSettings {
 }
 
 struct AssetEntry {
-    content: [u64; 2],
+    /// The [`VgRuntime::request_asset`] calls not released yet.
+    requests: u32,
     source: Option<Arc<dyn VgeoSource>>,
     handle: Option<VgAssetHandle>,
     failed: bool,
+    /// What its host last reported ([`VgRuntime::report_asset`]).
+    report: VgAssetReport,
 }
 
 /// One asset of [`VgRuntime::assets`].
@@ -116,8 +120,9 @@ pub struct VgAssetMemory {
 #[derive(Default)]
 struct State {
     store: Option<VgAssetStore>,
-    assets: Vec<AssetEntry>,
-    reports: HashMap<[u64; 2], VgAssetReport>,
+    assets: BTreeMap<[u64; 2], AssetEntry>,
+    /// Assets the store does not have yet.
+    unregistered: Vec<[u64; 2]>,
 }
 
 /// Whether the renderer a runtime's passes are built for draws virtual
@@ -235,30 +240,37 @@ impl VgRuntime {
 
     /// Ask for `content_id`'s `.vgeo` to be streamed. The content id is the
     /// asset's identity on the GPU: an instance names it, and the
-    /// `vg_asset_ready` rows map it to the asset's slot. Idempotent.
+    /// `vg_asset_ready` rows map it to the asset's slot. Everyone who uses the
+    /// asset asks once and calls [`Self::release_asset`] once when done with
+    /// it: it streams until the last of them has.
     pub fn request_asset(&self, content_id: u128, source: Arc<dyn VgeoSource>) {
         let content = content_words(content_id);
         let mut state = lock(&self.0.state);
-        if state.assets.iter().any(|e| e.content == content) {
+        if let Some(entry) = state.assets.get_mut(&content) {
+            entry.requests += 1;
             return;
         }
-        state.assets.push(AssetEntry {
+        state.assets.insert(
             content,
-            source: Some(source),
-            handle: None,
-            failed: false,
-        });
+            AssetEntry {
+                requests: 1,
+                source: Some(source),
+                handle: None,
+                failed: false,
+                report: VgAssetReport::default(),
+            },
+        );
+        state.unregistered.push(content);
         self.0.host_version.fetch_add(1, Ordering::Relaxed);
         self.0.assets_version.fetch_add(1, Ordering::Relaxed);
     }
 
     /// The host's report of `content_id` ([`VgAssetReport`]), shown by
-    /// [`Self::asset_memory`]. Cheap; an unchanged report changes nothing.
+    /// [`Self::asset_memory`]. Nothing for an asset nobody requested.
     pub fn report_asset(&self, content_id: u128, report: VgAssetReport) {
         let content = content_words(content_id);
-        let mut state = lock(&self.0.state);
-        if state.reports.get(&content) != Some(&report) {
-            state.reports.insert(content, report);
+        if let Some(entry) = lock(&self.0.state).assets.get_mut(&content) {
+            entry.report = report;
         }
     }
 
@@ -271,9 +283,9 @@ impl VgRuntime {
         let mut rows: Vec<VgAssetMemory> = state
             .assets
             .iter()
-            .map(|e| VgAssetMemory {
-                content: e.content,
-                report: state.reports.get(&e.content).cloned().unwrap_or_default(),
+            .map(|(content, e)| VgAssetMemory {
+                content: *content,
+                report: e.report.clone(),
                 page_bytes: match (e.handle, state.store.as_ref()) {
                     (Some(handle), Some(store)) => store.resident_page_bytes(handle),
                     _ => 0,
@@ -289,10 +301,7 @@ impl VgRuntime {
     /// Whether `content_id` was requested (registered or pending).
     pub fn has_asset(&self, content_id: u128) -> bool {
         let content = content_words(content_id);
-        lock(&self.0.state)
-            .assets
-            .iter()
-            .any(|e| e.content == content)
+        lock(&self.0.state).assets.contains_key(&content)
     }
 
     /// Every requested asset that was not rejected, registered or pending:
@@ -303,8 +312,8 @@ impl VgRuntime {
         state
             .assets
             .iter()
-            .filter(|e| !e.failed)
-            .filter_map(|e| {
+            .filter(|(_, e)| !e.failed)
+            .filter_map(|(content, e)| {
                 let source = match (&e.source, e.handle, state.store.as_ref()) {
                     (Some(source), _, _) => source.clone(),
                     (None, Some(handle), Some(store)) => {
@@ -313,7 +322,7 @@ impl VgRuntime {
                     _ => return None,
                 };
                 Some(VgAssetInfo {
-                    content: e.content,
+                    content: *content,
                     source,
                 })
             })
@@ -326,16 +335,22 @@ impl VgRuntime {
         self.0.assets_version.load(Ordering::Relaxed)
     }
 
-    /// Stop streaming `content_id` and free its pages.
+    /// Take back one [`Self::request_asset`] of `content_id`. The last one
+    /// stops its streaming and frees its pages.
     pub fn release_asset(&self, content_id: u128) {
         let content = content_words(content_id);
         let mut state = lock(&self.0.state);
-        let Some(index) = state.assets.iter().position(|e| e.content == content) else {
+        let Some(entry) = state.assets.get_mut(&content) else {
             return;
         };
-        let entry = state.assets.remove(index);
-        state.reports.remove(&content);
-        if let (Some(handle), Some(store)) = (entry.handle, state.store.as_mut()) {
+        entry.requests -= 1;
+        if entry.requests > 0 {
+            return;
+        }
+        let handle = entry.handle;
+        state.assets.remove(&content);
+        state.unregistered.retain(|c| *c != content);
+        if let (Some(handle), Some(store)) = (handle, state.store.as_mut()) {
             store.release(handle);
         }
         self.0.host_version.fetch_add(1, Ordering::Relaxed);
@@ -356,16 +371,19 @@ impl VgRuntime {
             };
             state.store = Some(VgAssetStore::new(device, queue, cfg));
         }
-        let State { store, assets, .. } = &mut *state;
+        let State {
+            store,
+            assets,
+            unregistered,
+            ..
+        } = &mut *state;
         let store = store.as_mut().expect("store created above");
-        for entry in assets
-            .iter_mut()
-            .filter(|e| e.handle.is_none() && !e.failed)
-        {
-            // Bounded a frame: a plant's hundreds of prototypes register over several.
-            if store.registration_room() == 0 {
-                break;
-            }
+        // Bounded a frame: a plant's hundreds of prototypes register over several.
+        let room = unregistered.len().min(store.registration_room() as usize);
+        for content in unregistered.drain(..room) {
+            let Some(entry) = assets.get_mut(&content) else {
+                continue;
+            };
             let Some(source) = entry.source.clone() else {
                 continue;
             };
@@ -407,25 +425,38 @@ impl VgRuntime {
         lock(&self.0.state).store.is_some()
     }
 
-    /// `vg_asset_ready` rows for the scene derivation, and a version that
-    /// changes whenever they may have (assets added/ready, settings).
+    /// Changes whenever [`Self::asset_ready_rows`] may have (assets added,
+    /// ready or released, settings): asked first, a frame in which nothing
+    /// did builds no rows.
+    pub fn asset_ready_version(&self) -> u64 {
+        self.ready_version(&lock(&self.0.state))
+    }
+
+    fn ready_version(&self, state: &State) -> u64 {
+        let host = self.0.host_version.load(Ordering::Relaxed);
+        match &state.store {
+            None => host,
+            Some(store) => host
+                .wrapping_mul(0x9e37_79b9)
+                .wrapping_add(store.content_version()),
+        }
+    }
+
+    /// `vg_asset_ready` rows for the scene derivation, and their
+    /// [`Self::asset_ready_version`].
     pub fn asset_ready_rows(&self, min_rows: usize) -> (Vec<VgAssetReadyRow>, u64) {
         let state = lock(&self.0.state);
-        let host = self.0.host_version.load(Ordering::Relaxed);
+        let version = self.ready_version(&state);
         let Some(store) = state.store.as_ref() else {
-            return (vec![VgAssetReadyRow::PADDING; min_rows.max(1)], host);
+            return (vec![VgAssetReadyRow::PADDING; min_rows.max(1)], version);
         };
         let contents: Vec<[u64; 2]> = state
             .assets
             .iter()
-            .filter(|e| e.handle.is_some())
-            .map(|e| e.content)
+            .filter(|(_, e)| e.handle.is_some())
+            .map(|(content, _)| *content)
             .collect();
-        (
-            store.asset_ready_rows(&contents, min_rows),
-            host.wrapping_mul(0x9e37_79b9)
-                .wrapping_add(store.content_version()),
-        )
+        (store.asset_ready_rows(&contents, min_rows), version)
     }
 }
 
@@ -436,7 +467,6 @@ impl VgRuntime {
 // here. The table holds weak references: dropping the host's last
 // [`VgRuntime`] ends the runtime.
 
-use std::collections::HashMap;
 use std::sync::{OnceLock, Weak};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -484,14 +514,10 @@ impl VgRuntime {
 
     /// Whether any registered asset has its root pages resident.
     pub fn any_ready(&self) -> bool {
-        let state = lock(&self.0.state);
-        let Some(store) = state.store.as_ref() else {
-            return false;
-        };
-        state
-            .assets
-            .iter()
-            .any(|e| e.handle.is_some_and(|h| store.is_ready(h)))
+        lock(&self.0.state)
+            .store
+            .as_ref()
+            .is_some_and(VgAssetStore::any_ready)
     }
 }
 

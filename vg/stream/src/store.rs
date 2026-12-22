@@ -63,9 +63,10 @@ impl GrowBuf {
             mapped_at_creation: false,
         })
     }
-    /// Grow to at least `needed` bytes (geometric), recording the copy of the
-    /// old contents into `copies` when `keep` (the caller submits it before it
-    /// writes the new buffer). Returns whether the buffer was replaced.
+    /// Grow to `needed` bytes, recording the copy of the old contents into `copies` when `keep`
+    /// (the caller submits it before it writes the new buffer). How far to grow at a time is the
+    /// owner's of the capacity (`RangeAlloc`, `PageScheduler`), so what it asks for is what is
+    /// allocated. Returns whether the buffer was replaced.
     fn ensure(
         &mut self,
         device: &wgpu::Device,
@@ -76,26 +77,31 @@ impl GrowBuf {
         if needed <= self.size {
             return false;
         }
-        let new_size = needed.max(self.size * 2).next_multiple_of(4);
-        let new = Self::make(device, self.label, new_size);
-        if keep {
+        let kept: &[(u64, u64, u64)] = if keep { &[(0, 0, self.size)] } else { &[] };
+        self.resize(device, copies, needed, kept);
+        true
+    }
+    /// Replace with a buffer of `size` bytes holding `kept` (offset before, offset now, bytes) of
+    /// the old one, their copies recorded into `copies`.
+    fn resize(
+        &mut self,
+        device: &wgpu::Device,
+        copies: &mut Option<wgpu::CommandEncoder>,
+        size: u64,
+        kept: &[(u64, u64, u64)],
+    ) {
+        let size = size.max(16).next_multiple_of(4);
+        let new = Self::make(device, self.label, size);
+        for &(from, to, bytes) in kept {
             copies
                 .get_or_insert_with(|| {
                     device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("vg-stream grow"),
+                        label: Some("vg-stream resize"),
                     })
                 })
-                .copy_buffer_to_buffer(&self.buffer, 0, &new, 0, self.size);
+                .copy_buffer_to_buffer(&self.buffer, from, &new, to, bytes);
         }
         self.buffer = new;
-        self.size = new_size;
-        self.version += 1;
-        true
-    }
-    /// Replace with a fresh buffer of exactly `size` bytes.
-    fn recreate(&mut self, device: &wgpu::Device, size: u64) {
-        let size = size.max(16).next_multiple_of(4);
-        self.buffer = Self::make(device, self.label, size);
         self.size = size;
         self.version += 1;
     }
@@ -254,7 +260,7 @@ impl VgAssetStore {
         source: Arc<dyn VgeoSource>,
     ) -> Result<VgAssetHandle, VgStreamError> {
         let reg = self.core.register(source)?;
-        self.sync_capacities();
+        self.sync_capacities(None);
         if let Some((nodes, refs)) = &reg.data {
             let a = self.core.asset(reg.slot).expect("registered asset");
             let largest = &mut self.largest;
@@ -324,6 +330,11 @@ impl VgAssetStore {
     /// True once every root page of the asset is resident in the pool.
     pub fn is_ready(&self, handle: VgAssetHandle) -> bool {
         self.core.is_ready(handle.0)
+    }
+
+    /// Whether any asset is ready.
+    pub fn any_ready(&self) -> bool {
+        self.core.any_ready()
     }
 
     /// See [`StoreCore::asset_ready_rows`]; upload the result as the
@@ -443,7 +454,20 @@ impl VgAssetStore {
     pub fn update(&mut self) {
         self.poll_feedback();
         let ops = self.core.update();
-        self.sync_capacities();
+        let mut resized = None;
+        if let Some(shrink) = &ops.shrink {
+            let page = u64::from(PAGE_BYTES);
+            let kept = u64::from(shrink.capacity) * page;
+            let mut copies = vec![(0, 0, kept)];
+            copies.extend(
+                shrink
+                    .moves
+                    .iter()
+                    .map(|&(_, from, to)| (u64::from(from) * page, u64::from(to) * page, page)),
+            );
+            self.pool.resize(&self.device, &mut resized, kept, &copies);
+        }
+        self.sync_capacities(resized);
         for u in &ops.uploads {
             let off = u64::from(u.slot) * u64::from(PAGE_BYTES);
             self.queue
@@ -467,11 +491,10 @@ impl VgAssetStore {
         }
     }
 
-    /// Grow GPU buffers to match the CPU-side capacities.
-    fn sync_capacities(&mut self) {
+    /// Grow GPU buffers to match the CPU-side capacities. Their copies are recorded after
+    /// `copies` (an earlier resize's) and submitted with them.
+    fn sync_capacities(&mut self, mut copies: Option<wgpu::CommandEncoder>) {
         let (d, q) = (&self.device, &self.queue);
-        // Every buffer that grows now copies in one submission.
-        let mut copies = None;
         let c = &mut copies;
         self.pool.ensure(
             d,
@@ -508,7 +531,7 @@ impl VgAssetStore {
         let want = FeedbackLayout::new(self.fb_layout.list_capacity, page_cap);
         if want.bits_words > self.fb_layout.bits_words {
             self.fb_layout = want;
-            self.feedback.recreate(d, want.total_bytes());
+            self.feedback.resize(d, &mut None, want.total_bytes(), &[]);
             q.write_buffer(
                 &self.feedback.buffer,
                 0,
