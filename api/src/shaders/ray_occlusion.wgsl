@@ -39,9 +39,12 @@ struct MeshRayThrough {
 // `cut_out_shadow`), tinted by each sheet it crosses (its candidates;
 // traversal order does not matter for a product). A ray tested by space
 // passes rows of another space, and its forced opaque triangles (no
-// transmission) stop it. `cull` is `mesh_ray_cull(ray)`.
+// transmission) stop it. Coarse volumes dim only a ray that asks for them
+// (`RAY_MASK_VOLUMES`): the TLAS mask has no bit left for them, and they are
+// candidates (sheets) anyway. `cull` is `mesh_ray_cull(ray)`.
 fn mesh_ray_through(ray: SceneRay, seed: u32, cull: vec2<u32>) -> MeshRayThrough {
     let by_space = cull.y != 0u;
+    let volumes = (scene_ray_mask(ray) & RAY_MASK_VOLUMES) != 0u;
     var q: ray_query;
     rayQueryInitialize(&q, acc_struct, RayDesc(MESH_RAY_FIRST_HIT | select(0u, MESH_RAY_FORCE_NON_OPAQUE, by_space), cull.x, 0.0, ray.t_max, ray.origin, ray.dir));
     var through = vec3<f32>(1.0);
@@ -56,7 +59,9 @@ fn mesh_ray_through(ray: SceneRay, seed: u32, cull: vec2<u32>) -> MeshRayThrough
             rayQueryTerminate(&q);
             return MeshRayThrough(vec3<f32>(0.0), sheet.t);
         }
-        through *= select(vec3<f32>(0.0), instances[row].transmission.rgb, row < arrayLength(&instances));
+        let known = row < arrayLength(&instances);
+        if !volumes && known && (instances[row].flags & RAY_INSTANCE_VOLUME) != 0u { continue; }
+        through *= select(vec3<f32>(0.0), instances[row].transmission.rgb, known);
         if all(through <= vec3<f32>(0.0)) {
             rayQueryTerminate(&q);
             return MeshRayThrough(vec3<f32>(0.0), sheet.t);

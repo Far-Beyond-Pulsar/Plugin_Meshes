@@ -122,6 +122,10 @@ pub fn tracer() -> Tracer {
         name: TRACER,
         supported: Arc::new(|env| helio_feature_api::ray_queries_supported(env)),
         trace: Arc::new(|build, stream, id| {
+            // Every mesh that casts draws a shadow map.
+            if stream.shadow_maps {
+                return Ok(());
+            }
             // One set of pipelines for every stream of the graph.
             let (device, queue) = (build.env.device.clone(), build.env.queue.clone());
             let pipelines = build

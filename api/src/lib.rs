@@ -318,6 +318,10 @@ pub const RAY_PROXY_INDICES: &str = "ray_proxy_indices";
 /// sun reads the cover; the canopy's sky occlusion reads the crowns (`CanopyVolume::crowns` summed over the
 /// cell, already times the project's `ray_tracing.canopy_sky_occlusion`).
 pub const RAY_CANOPY_COVER: &str = "ray_canopy_cover";
+/// What the cover grid ([`RAY_CANOPY_COVER`]) leaves of the sun at a point
+/// (`//!use mesh_canopy_cover`): `canopy_cover_sun`.
+pub const CANOPY_COVER_SNIPPET: helio_core::shader::ShaderSnippet =
+    helio_core::wgsl_snippet!("//!use mesh_canopy_cover", "shaders/canopy_cover.wgsl");
 /// Bytes of a proxy pool vertex: position, then UV.
 pub const RAY_PROXY_VERTEX_BYTES: u64 = 20;
 
@@ -411,8 +415,9 @@ pub const RAY_INSTANCE_EMITS: u32 = 16;
 /// placement's ground queries meets these rows alone.
 pub const RAY_INSTANCE_GROUND: u32 = 32;
 /// [`RayInstance::flags`]: a coarse volume (`CanopyVolumes`): a closed box whose transmission is what a ray keeps
-/// entering it. The sun's rays count a volume's front faces only (a surface inside one is not shadowed by it,
-/// a surface outside is by the one face its ray enters through); other rays take every face.
+/// crossing one of its faces. Only an occlusion ray that asks for volumes meets it (`RAY_MASK_VOLUMES`, a bounce's
+/// hit asking what light reaches it): a box holds air above the crowns, so in a pixel's own shadow it would be a
+/// large straight-edged one. There the canopy's cover grid ([`RAY_CANOPY_COVER`]) stands in for far crowns.
 pub const RAY_INSTANCE_VOLUME: u32 = 64;
 
 /// Rows flagged [`RAY_INSTANCE_GROUND`] in the frame's traced scene,
