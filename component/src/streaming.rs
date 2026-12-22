@@ -10,8 +10,8 @@ use crate::StaticMeshComponent;
 use crate::mesh_cache::{MeshLocalBounds, read_local_bounds};
 
 /// The radius around the object's origin that holds the mesh. `None` for a mesh
-/// that has to stay in the world: one whose size its file does not state, or
-/// one the level's foliage stands on.
+/// that has to stay in the world: one that is not a native `.mesh`, or one the
+/// level's foliage stands on.
 pub fn static_mesh_reach(component: &dyn Any) -> Option<f32> {
     let component = component.downcast_ref::<StaticMeshComponent>()?;
     if component.foliage_ground {
@@ -30,13 +30,13 @@ fn radius(bounds: &MeshLocalBounds) -> Option<f32> {
     (!bounds.is_empty).then(|| glam::Vec3::from([0, 1, 2].map(furthest)).length())
 }
 
-/// What a file stated, as of its size and time.
-type Stated = (Option<u128>, u64, Option<MeshLocalBounds>);
+/// A file's bounds, as of its size and time.
+type Known = (Option<u128>, u64, Option<MeshLocalBounds>);
 
 /// [`read_local_bounds`], once per version of a file: a level names the same
 /// few meshes thousands of times. One entry per mesh file looked at.
 fn bounds_of(path: &Path) -> Option<MeshLocalBounds> {
-    static READ: Mutex<Option<HashMap<PathBuf, Stated>>> = Mutex::new(None);
+    static READ: Mutex<Option<HashMap<PathBuf, Known>>> = Mutex::new(None);
     let file = engine_fs::virtual_fs::metadata(path).ok()?;
     let version = (file.modified_nanos(), file.size);
     let mut read = READ.lock().unwrap_or_else(PoisonError::into_inner);
@@ -54,11 +54,11 @@ fn bounds_of(path: &Path) -> Option<MeshLocalBounds> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mesh_cache::{MeshAssetUpload, encode_asset};
+    use crate::mesh_cache::{MeshAssetUpload, encode, encode_asset};
     use helio_mesh_api::{MeshUpload, PackedVertex};
 
     #[test]
-    fn a_native_mesh_states_its_radius_and_another_file_does_not() {
+    fn a_native_mesh_of_any_version_has_a_radius_and_another_file_does_not() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.mesh");
         let corner = |x: f32| {
@@ -76,6 +76,17 @@ mod tests {
         engine_fs::virtual_fs::write_file(&path, &encode_asset(&asset, 7)).unwrap();
         let stated = bounds_of(&path).expect("the header states them");
         assert_eq!(radius(&stated), Some(5.0));
+
+        // v2, as older projects hold it: its vertices are read.
+        let old = dir.path().join("old.mesh");
+        let mut geometry = asset.geometry.clone();
+        geometry.vertices.resize(40_000, corner(1.0));
+        geometry.vertices.push(corner(-3.0));
+        let bytes = encode(&geometry, 7);
+        engine_fs::virtual_fs::write_file(&old, &bytes).unwrap();
+        assert_eq!(bounds_of(&old), Some(stated));
+        engine_fs::virtual_fs::write_file(&old, &bytes[..bytes.len() / 2]).unwrap();
+        assert_eq!(bounds_of(&old), None, "cut short");
 
         engine_fs::virtual_fs::write_file(&path, &[b'.'; 256]).unwrap();
         assert_eq!(bounds_of(&path), None, "the file changed");
