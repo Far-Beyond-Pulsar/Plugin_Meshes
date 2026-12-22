@@ -1,12 +1,15 @@
 //! The transparent drawer's programs compile under FXC (see
 //! `test-support/fxc.rs`: Windows on ARM has no DXC): the shading program
 //! with the default surface template and a material graph, the expanded
-//! binding tier, shadowed and not, and the composite and blur programs. Slow.
+//! binding tier, unshadowed and with shadow maps (rays
+//! need DXC), and the composite and blur programs. Slow.
 
 #![cfg(windows)]
 
 #[path = "../../../test-support/fxc.rs"]
 mod fxc;
+
+use helio_pass_transparent::SurfaceShadows;
 
 const GRAPH: &str = "/*RADIANT_GRAPH_DECLARATIONS*/\nfn graph_tint() -> vec3<f32> { return vec3<f32>(0.5, 0.7, 1.0); }\n/*RADIANT_GRAPH_BODY*/\nalbedo = vec4<f32>(graph_tint(), 0.4);\nalpha = 0.4;\nmaterial_graph_transmission = 0.5;\n";
 
@@ -19,10 +22,16 @@ fn transparent_programs_compile_under_fxc() {
     let registry = helio_mats::RadiantTemplateRegistry::new();
     let template = registry.get(0).expect("class 0");
     let mut sources = vec![
-        ("composite".to_string(), include_str!("../shaders/oit_composite.wgsl").to_string()),
-        ("blur".to_string(), include_str!("../shaders/background_blur.wgsl").to_string()),
+        (
+            "composite".to_string(),
+            include_str!("../shaders/oit_composite.wgsl").to_string(),
+        ),
+        (
+            "blur".to_string(),
+            include_str!("../shaders/background_blur.wgsl").to_string(),
+        ),
     ];
-    for shadowed in [false, true] {
+    for shadows in [SurfaceShadows::None, SurfaceShadows::Maps] {
         for graph in ["", GRAPH] {
             // The expanded tier: the binding-array tier's texture array needs
             // wgpu's register assignment, which naga's fake bindings (one
@@ -30,13 +39,20 @@ fn transparent_programs_compile_under_fxc() {
             {
                 let mode = helio_mats::MaterialBindingMode::Expanded;
                 sources.push((
-                    format!("transparent_s{}_g{}_{mode:?}", u8::from(shadowed), u8::from(!graph.is_empty())),
+                    format!(
+                        "transparent_{:?}_g{}_{mode:?}",
+                        shadows,
+                        u8::from(!graph.is_empty())
+                    ),
                     helio_mats::compose_program(
                         template,
                         helio_pass_transparent::shading_program(),
                         graph,
-                        &helio_pass_transparent::program_snippets(shadowed),
-                        helio_mats::MaterialBindingConfig { mode, max_textures: 4 },
+                        &helio_pass_transparent::program_snippets(shadows),
+                        helio_mats::MaterialBindingConfig {
+                            mode,
+                            max_textures: 4,
+                        },
                         helio_mats::ProgramRole::Shading,
                     ),
                 ));
@@ -54,9 +70,15 @@ fn transparent_programs_compile_under_fxc() {
                 _ => line.to_string(),
             })
             .collect::<Vec<_>>()
-            .join("
-");
+            .join(
+                "
+",
+            );
         failures.extend(fxc::fxc_failures_all_stages(&fxc_exe, &name, &src));
     }
-    assert!(failures.is_empty(), "FXC rejected:\n{}", failures.join("\n"));
+    assert!(
+        failures.is_empty(),
+        "FXC rejected:\n{}",
+        failures.join("\n")
+    );
 }

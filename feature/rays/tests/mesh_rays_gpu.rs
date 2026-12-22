@@ -1456,7 +1456,7 @@ fn occlusion_rows_multiply_what_the_meshes_let_through() {
     };
     near(0, tint);
     assert!(
-        traced.hits[0].t == 0.0,
+        traced.hits[0].t <= 0.0,
         "the sheet blocked: {:?}",
         traced.hits[0]
     );

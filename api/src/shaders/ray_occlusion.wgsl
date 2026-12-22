@@ -1,0 +1,70 @@
+// What the meshes let through along a ray (helio-mesh-api
+// `RAY_OCCLUSION_SNIPPET`, `//!use mesh_ray_occlusion`, with
+// `//!use frame_ray_stream`, `//!use mesh_ray_rows`, `//!use mesh_ray_surface`
+// and `//!use mesh_ray_cut_out`): the one shadow ray against the frame's TLAS.
+// The meshes' tracer answers occlusion streams with it, and a pass that lights
+// points no stream row stands for (a glass layer's fragment, a froxel of fog)
+// asks it inline. The reader declares, besides `mesh_ray_surface`'s storage:
+//   acc_struct: acceleration_structure   (`RenderEnvironment::tlas`)
+//   space_groups: array<u32>             (`helio_mesh_api::RAY_SPACE_GROUPS`)
+// (`helio_mesh_api::RayOccluders` binds them all) and enables
+// `wgpu_ray_query`, which only a module's own source can.
+
+// Ray flags: every candidate to the any-hit loop; an occlusion ray ends at
+// its first opaque hit.
+const MESH_RAY_FORCE_NON_OPAQUE: u32 = 0x02u;
+const MESH_RAY_FIRST_HIT: u32 = 0x04u;
+
+// How ray `ray` queries the TLAS: x its cull mask (0: nothing of the meshes
+// in its space), y 1 where its candidates are tested by space.
+fn mesh_ray_cull(ray: SceneRay) -> vec2<u32> {
+    let space = scene_ray_space(ray);
+    let slot = min(max(space, 1u) - 1u, arrayLength(&space_groups) - 1u);
+    return ray_space_cull(scene_ray_mask(ray), space, space_groups[slot]);
+}
+
+// Whether candidate row `i` is of another coordinate space than `ray`'s.
+fn mesh_ray_other_space(ray: SceneRay, i: u32) -> bool {
+    return i >= arrayLength(&instances) || ray_instance_space(instances[i]) + 1u != scene_ray_space(ray);
+}
+
+// The share of light that gets along a ray past the meshes, and how far along
+// it was stopped (the ray's length where it was not).
+struct MeshRayThrough {
+    through: vec3<f32>,
+    t: f32,
+}
+
+// None past an opaque mesh or a cut-out's surface (from either side:
+// `cut_out_shadow`), tinted by each sheet it crosses (its candidates;
+// traversal order does not matter for a product). A ray tested by space
+// passes rows of another space, and its forced opaque triangles (no
+// transmission) stop it. `cull` is `mesh_ray_cull(ray)`.
+fn mesh_ray_through(ray: SceneRay, seed: u32, cull: vec2<u32>) -> MeshRayThrough {
+    let by_space = cull.y != 0u;
+    var q: ray_query;
+    rayQueryInitialize(&q, acc_struct, RayDesc(MESH_RAY_FIRST_HIT | select(0u, MESH_RAY_FORCE_NON_OPAQUE, by_space), cull.x, 0.0, ray.t_max, ray.origin, ray.dir));
+    var through = vec3<f32>(1.0);
+    var cut_outs = 0u;
+    while rayQueryProceed(&q) {
+        let sheet = rayQueryGetCandidateIntersection(&q);
+        let row = ray_row(sheet);
+        if by_space && mesh_ray_other_space(ray, row) { continue; }
+        if is_cut_out(row) {
+            cut_outs++;
+            if cut_outs <= MAX_CUT_OUTS && !cut_out_shadow(sheet, ray.dir, scene_ray_footprint(ray, sheet.t), seed) { continue; }
+            rayQueryTerminate(&q);
+            return MeshRayThrough(vec3<f32>(0.0), sheet.t);
+        }
+        through *= select(vec3<f32>(0.0), instances[row].transmission.rgb, row < arrayLength(&instances));
+        if all(through <= vec3<f32>(0.0)) {
+            rayQueryTerminate(&q);
+            return MeshRayThrough(vec3<f32>(0.0), sheet.t);
+        }
+    }
+    let committed = rayQueryGetCommittedIntersection(&q);
+    if committed.kind != RAY_QUERY_INTERSECTION_NONE {
+        return MeshRayThrough(vec3<f32>(0.0), committed.t);
+    }
+    return MeshRayThrough(through, ray.t_max);
+}

@@ -22,6 +22,7 @@
 //! for standalone hosts ([`host_rows`]).
 
 mod asset_types;
+mod canopy_volumes;
 mod classic_sources;
 mod crown_sky;
 mod culled_batch_frame_data;
@@ -33,23 +34,27 @@ mod emitters;
 pub mod host_rows;
 mod impostor_mean;
 mod impostor_sources;
-mod canopy_volumes;
 mod impostor_wants;
-mod mesh_outline;
 mod indirect_draw;
+mod mesh_outline;
 mod object_batch_frame_data;
 mod owned_composed;
 mod owned_geometry;
 mod portal_occurrence_frame_data;
 pub mod quality;
+mod ray_occluders;
 mod representation;
-mod shadow_proxies;
 pub mod rows;
+mod shadow_proxies;
 pub mod stats;
 
 pub use asset_types::{MeshUpload, PackedVertex, SectionedMeshUpload};
+pub use canopy_volumes::{volume_within, CanopyVolume, CanopyVolumeSource, CanopyVolumes};
 pub use classic_sources::{ClassicInstanceSource, ClassicSourceBuffers, ClassicSources};
-pub use crown_sky::{crown_sky_light, crown_sky_plane, pack_crown_sky, unpack_crown_sky, CROWN_SKY_FLOOR, CROWN_SKY_SNIPPET};
+pub use crown_sky::{
+    crown_sky_light, crown_sky_plane, pack_crown_sky, unpack_crown_sky, CROWN_SKY_FLOOR,
+    CROWN_SKY_SNIPPET,
+};
 pub use culled_batch_frame_data::CulledBatchFrameData;
 pub use draw::*;
 pub use draw_segments::{
@@ -61,36 +66,36 @@ pub use emitters::{
     RAY_EMITTER_LIVE, RAY_EMITTER_SPACE_SHIFT, RAY_EMITTER_TWO_SIDED,
 };
 pub use impostor_mean::{
-    ImpostorMeanRow, ImpostorThumbTexel, IMPOSTOR_MEAN, IMPOSTOR_MEAN_ROW_BYTES, IMPOSTOR_MEAN_SNIPPET, IMPOSTOR_THUMBS,
-    IMPOSTOR_THUMB_TEXELS, IMPOSTOR_THUMB_TEXEL_BYTES, IMPOSTOR_VIEW_MAPPING_SNIPPET,
+    ImpostorMeanRow, ImpostorThumbTexel, IMPOSTOR_MEAN, IMPOSTOR_MEAN_ROW_BYTES,
+    IMPOSTOR_MEAN_SNIPPET, IMPOSTOR_THUMBS, IMPOSTOR_THUMB_TEXELS, IMPOSTOR_THUMB_TEXEL_BYTES,
+    IMPOSTOR_VIEW_MAPPING_SNIPPET,
 };
 pub use impostor_sources::{
-    ImpostorInstanceSource, ImpostorLateSources, ImpostorReadyRow, ImpostorSourceBuffers, ImpostorSources,
-    IMPOSTOR_ARGS_BYTES, IMPOSTOR_DRAWER_ORDER, IMPOSTOR_FAR_HEXAGON_VERTICES, IMPOSTOR_LATE_DRAWER_ORDER,
-    IMPOSTOR_FAR_VERTICES, IMPOSTOR_MAX_BANDS, IMPOSTOR_MAX_SLOTS, IMPOSTOR_READY, IMPOSTOR_READY_ROW_BYTES, IMPOSTOR_READY_SNIPPET,
+    ImpostorInstanceSource, ImpostorLateSources, ImpostorReadyRow, ImpostorSourceBuffers,
+    ImpostorSources, IMPOSTOR_ARGS_BYTES, IMPOSTOR_DRAWER_ORDER, IMPOSTOR_FAR_HEXAGON_VERTICES,
+    IMPOSTOR_FAR_VERTICES, IMPOSTOR_LATE_DRAWER_ORDER, IMPOSTOR_MAX_BANDS, IMPOSTOR_MAX_SLOTS,
+    IMPOSTOR_READY, IMPOSTOR_READY_ROW_BYTES, IMPOSTOR_READY_SNIPPET,
 };
 pub use impostor_wants::{ImpostorWant, ImpostorWants};
-pub use mesh_outline::{MeshOutline, OUTLINE_BANDS};
-pub use canopy_volumes::{volume_within, CanopyVolume, CanopyVolumeSource, CanopyVolumes};
 pub use indirect_draw::{multi_draw_indexed_indirect, GpuDrawCount, DRAW_INDEXED_INDIRECT_STRIDE};
+pub use mesh_outline::{MeshOutline, OUTLINE_BANDS};
 pub use object_batch_frame_data::{IndirectDispatchArgs, ObjectBatchFrameData};
-pub use owned_composed::{OwnedComposedRow, OwnedPlacement, OWNED_COMPOSED, OWNED_COMPOSED_PARTS, OWNED_COMPOSED_SNIPPET, OWNED_PLACEMENTS};
+pub use owned_composed::{
+    OwnedComposedRow, OwnedPlacement, OWNED_COMPOSED, OWNED_COMPOSED_PARTS, OWNED_COMPOSED_SNIPPET,
+    OWNED_PLACEMENTS,
+};
 pub use owned_geometry::{
-    owned_geometry_key, GpuVgInstance, OwnedGeometryInfo, OwnedGeometryLink, OwnedGeometryRow, OwnedGeometryWant, OwnedGeometryWants, OwnedSection, RASTER_FLAG_HASHED_ALPHA, VgRun, VgRunGate, VgRunOffers, INST_COMPOSED, INST_CONE_CULL, INST_ENABLED,
-    INST_IMPOSTOR, INST_SECTION_MASK, INST_SECTION_SHIFT, OWNED_GEOMETRY,
-    OWNED_GEOMETRY_NOT_READY, OWNED_GEOMETRY_ROW_BYTES, OWNED_GEOMETRY_SECTIONS, OWNED_GEOMETRY_SNIPPET,
-    VG_FORMAT_SNIPPET,
+    owned_geometry_key, GpuVgInstance, OwnedGeometryInfo, OwnedGeometryLink, OwnedGeometryRow,
+    OwnedGeometryWant, OwnedGeometryWants, OwnedSection, VgRun, VgRunGate, VgRunOffers,
+    INST_COMPOSED, INST_CONE_CULL, INST_ENABLED, INST_IMPOSTOR, INST_SECTION_MASK,
+    INST_SECTION_SHIFT, OWNED_GEOMETRY, OWNED_GEOMETRY_NOT_READY, OWNED_GEOMETRY_ROW_BYTES,
+    OWNED_GEOMETRY_SECTIONS, OWNED_GEOMETRY_SNIPPET, RASTER_FLAG_HASHED_ALPHA, VG_FORMAT_SNIPPET,
 };
 pub use portal_occurrence_frame_data::{PortalOccurrenceFrameData, PORTAL_OCCURRENCES};
-pub use shadow_proxies::{
-    ShadowCasterSource, ShadowProxies, ShadowProxyBuffers, ShadowProxyDrawer, ShadowProxyFace, ShadowProxyState,
-    ShadowSourceFrame, ShadowSourceJob, ShadowSourceLists, TracedCasterSource, TracedGather, TracedTree,
-    MAX_SOURCE_FACES, SHADOW_PROXY_RULE_SNIPPET, TRACED_COUNT_TREES, TRACED_DISPATCH_WORDS, TRACED_GRID_SPAN,
-    TRACED_MAX_RADIUS, TRACED_PLACED, TRACED_SHADOWS_SNIPPET, TRACED_SLOTS, TRACED_TREE_BYTES,
-};
+pub use ray_occluders::{OccluderAlpha, RayOccluders, RAY_OCCLUDER_SNIPPETS};
 pub use representation::{
-    dissolve_level, dissolve_mask, impostor_switch_width, impostor_takes, ImpostorSwitch, DISSOLVE_ONE,
-    IMPOSTOR_DEBUG_CATEGORY, IMPOSTOR_SWITCH_FULL_RADIUS, REPRESENTATION_COLOURS,
+    dissolve_level, dissolve_mask, impostor_switch_width, impostor_takes, ImpostorSwitch,
+    DISSOLVE_ONE, IMPOSTOR_DEBUG_CATEGORY, IMPOSTOR_SWITCH_FULL_RADIUS, REPRESENTATION_COLOURS,
     REPRESENTATION_DEBUG_SNIPPET, REPRESENTATION_DEBUG_VIEW, REPRESENTATION_IMPOSTOR,
     REPRESENTATION_IMPOSTOR_FIRST, REPRESENTATION_ROWS_SNIPPET, REPRESENTATION_SLOT_SHIFT,
     REPRESENTATION_SNIPPET, REPRESENTATION_SUPPRESSED, SWITCH_BANDS, SWITCH_BAND_DEBUG_VIEW,
@@ -100,6 +105,13 @@ pub use rows::{
     CLASSIC_SUPPRESSED, MESH_INDICES, MESH_VERTICES, OBJECTS_MOVED, OBJECTS_STRUCTURE,
     RENDER_GROUPS, SKELETAL_BONE_PALETTE, SKELETAL_SKIN_VERTICES, SKIN_CACHE, SKIN_CACHE_ROWS,
     SKIN_VERTICES, STATIC_OBJECTS, STATIC_OBJECT_OWNERS, VG_INSTANCES, VG_INSTANCE_ROWS,
+};
+pub use shadow_proxies::{
+    ShadowCasterSource, ShadowProxies, ShadowProxyBuffers, ShadowProxyDrawer, ShadowProxyFace,
+    ShadowProxyState, ShadowSourceFrame, ShadowSourceJob, ShadowSourceLists, TracedCasterSource,
+    TracedGather, TracedTree, MAX_SOURCE_FACES, SHADOW_PROXY_RULE_SNIPPET, TRACED_COUNT_TREES,
+    TRACED_DISPATCH_WORDS, TRACED_GRID_SPAN, TRACED_MAX_RADIUS, TRACED_PLACED,
+    TRACED_SHADOWS_SNIPPET, TRACED_SLOTS, TRACED_TREE_BYTES,
 };
 
 /// The meshes' traced rows in WGSL (`//!use mesh_ray_rows`): the
@@ -146,7 +158,10 @@ pub const RAY_GROUND_SNIPPET: helio_core::shader::ShaderSnippet =
 /// Whether `device` can run a ray query against the meshes' traced scene: what every reader of the TLAS checks
 /// before it builds a pipeline that queries it.
 pub fn ray_queries_supported(device: &wgpu::Device) -> bool {
-    device.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) && device.limits().max_tlas_instance_count > 0
+    device
+        .features()
+        .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
+        && device.limits().max_tlas_instance_count > 0
 }
 
 /// The meshes' cut-out test for a ray query's candidate
@@ -158,6 +173,16 @@ pub fn ray_queries_supported(device: &wgpu::Device) -> bool {
 /// rays) cuts leaves, fences and decals with.
 pub const RAY_CUT_OUT_SNIPPET: helio_core::shader::ShaderSnippet =
     helio_core::wgsl_snippet!("//!use mesh_ray_cut_out", "shaders/ray_cut_out.wgsl");
+
+/// What the meshes let through along a ray (`//!use mesh_ray_occlusion`, with
+/// [`RAY_ROWS_SNIPPET`], [`RAY_SURFACE_SNIPPET`], [`RAY_CUT_OUT_SNIPPET`] and
+/// the frame's ray stream snippet): `mesh_ray_cull` (a ray's TLAS mask by its
+/// coordinate space) and `mesh_ray_through` (opaque meshes and cut-outs stop
+/// it, sheets tint it). The one shadow ray against the TLAS: the meshes'
+/// tracer answers occlusion streams with it, and a pass lighting points no
+/// stream row stands for asks it inline ([`RayOccluders`]).
+pub const RAY_OCCLUSION_SNIPPET: helio_core::shader::ShaderSnippet =
+    helio_core::wgsl_snippet!("//!use mesh_ray_occlusion", "shaders/ray_occlusion.wgsl");
 
 /// The object batch's rows in WGSL (`//!use mesh_draw_rows`):
 /// [`GpuInstanceData`], [`GpuDrawCall`], [`DrawIndexedIndirectArgs`] (as

@@ -4,6 +4,7 @@
 //!use mesh_ray_surface
 //!use frame_hash
 //!use mesh_ray_cut_out
+//!use mesh_ray_occlusion
 enable wgpu_ray_query;
 // The meshes' tracer of a ray stream (`helio_frame_api::rays::stream`,
 // crate docs): each ray queries the frame's TLAS from its origin up to the
@@ -13,7 +14,7 @@ enable wgpu_ray_query;
 // BLAS, `RayInstance::transmission`) are passed by nearest-hit rays and tint
 // occlusion rays. Cut-outs (`RAY_INSTANCE_MASKED`: alpha-tested materials,
 // non-opaque too) stop a ray only where their alpha says the surface is
-// (`cut_out_surface`; occlusion rays from either side, `cut_out_shadow`).
+// (`cut_out_surface`; occlusion rays from either side: `mesh_ray_occlusion`).
 //
 // A ray restricted to a coordinate space whose mask group other spaces
 // share (`RAY_SPACE_SHARED`: more traced spaces than the mask has groups) is
@@ -55,31 +56,10 @@ struct MeshRayFrame {
     info: vec4<u32>,
 }
 
-// Ray flags: every candidate to the any-hit loop; an occlusion ray ends at
-// its first opaque hit. (`MAX_CUT_OUTS`, `ray_row`, `is_cut_out`, `hash`,
-// `cut_out_surface` and `cut_out_shadow` are the meshes api's
-// `mesh_ray_cut_out`.)
-const FORCE_NON_OPAQUE: u32 = 0x02u;
-const FIRST_HIT: u32 = 0x04u;
-
 // Whether row `i` lets light through (a sheet) rather than stopping it.
 fn is_sheet(i: u32) -> bool {
     return i < arrayLength(&instances) && any(instances[i].transmission > vec3<f32>(0.0));
 }
-
-// How ray `ray` queries the TLAS: x its cull mask (0: nothing of the meshes
-// in its space), y 1 where its candidates are tested by space.
-fn ray_cull(ray: SceneRay) -> vec2<u32> {
-    let space = scene_ray_space(ray);
-    let slot = min(max(space, 1u) - 1u, arrayLength(&space_groups) - 1u);
-    return ray_space_cull(scene_ray_mask(ray), space, space_groups[slot]);
-}
-
-// Whether candidate row `i` is of another coordinate space than `ray`'s.
-fn other_space(ray: SceneRay, i: u32) -> bool {
-    return i >= arrayLength(&instances) || ray_instance_space(instances[i]) + 1u != scene_ray_space(ray);
-}
-
 
 // Ray `index`'s seed this frame: the frame's, never the stream's, so two
 // consumers' rays through one canopy draw independently of each other.
@@ -93,7 +73,7 @@ fn mesh_rays_nearest(@builtin(global_invocation_id) id: vec3<u32>) {
     if row >= header.count || row >= arrayLength(&rays) { return; }
     let ray = rays[row];
     if ray.t_max <= 0.0 { return; }
-    let cull = ray_cull(ray);
+    let cull = mesh_ray_cull(ray);
     if cull.x == 0u { return; }
     let by_space = cull.y != 0u;
     let reach = scene_hit_reach(ray, hits[row]);
@@ -102,12 +82,12 @@ fn mesh_rays_nearest(@builtin(global_invocation_id) id: vec3<u32>) {
     // glass. Cut-outs are confirmed where their surface is; a ray tested by
     // space confirms an opaque triangle of its own space and passes others.
     var q: ray_query;
-    rayQueryInitialize(&q, acc_struct, RayDesc(select(0u, FORCE_NON_OPAQUE, by_space), cull.x, 0.0, reach, ray.origin, ray.dir));
+    rayQueryInitialize(&q, acc_struct, RayDesc(select(0u, MESH_RAY_FORCE_NON_OPAQUE, by_space), cull.x, 0.0, reach, ray.origin, ray.dir));
     var cut_outs = 0u;
     while rayQueryProceed(&q) {
         let candidate = rayQueryGetCandidateIntersection(&q);
         let row = ray_row(candidate);
-        if by_space && other_space(ray, row) { continue; }
+        if by_space && mesh_ray_other_space(ray, row) { continue; }
         if !is_cut_out(row) {
             if by_space && !is_sheet(row) { rayQueryConfirmIntersection(&q); }
             continue;
@@ -137,46 +117,6 @@ fn mesh_rays_nearest(@builtin(global_invocation_id) id: vec3<u32>) {
     hits[row] = scene_nearest(trace.info.y, max(c.t, 1e-6), inside, ray_row(c), c.primitive_index, pack2x16unorm(c.barycentrics));
 }
 
-// The share of light that gets along `ray` (its whole length) past the
-// meshes: none past an opaque mesh or a cut-out's surface, tinted by each
-// sheet it crosses (its candidates; traversal order does not matter for a
-// product). A ray tested by space passes rows of another space, and its
-// forced opaque triangles (no transmission) stop it.
-struct Transmittance {
-    through: vec3<f32>,
-    t: f32,
-}
-
-fn transmittance(ray: SceneRay, seed: u32, cull: vec2<u32>) -> Transmittance {
-    let by_space = cull.y != 0u;
-    var q: ray_query;
-    rayQueryInitialize(&q, acc_struct, RayDesc(FIRST_HIT | select(0u, FORCE_NON_OPAQUE, by_space), cull.x, 0.0, ray.t_max, ray.origin, ray.dir));
-    var through = vec3<f32>(1.0);
-    var cut_outs = 0u;
-    while rayQueryProceed(&q) {
-        let sheet = rayQueryGetCandidateIntersection(&q);
-        let row = ray_row(sheet);
-        if by_space && other_space(ray, row) { continue; }
-        if is_cut_out(row) {
-            cut_outs++;
-            // A shadow ray: a cut-out casts from both sides (`cut_out_shadow`).
-            if cut_outs <= MAX_CUT_OUTS && !cut_out_shadow(sheet, ray.dir, scene_ray_footprint(ray, sheet.t), seed) { continue; }
-            rayQueryTerminate(&q);
-            return Transmittance(vec3<f32>(0.0), sheet.t);
-        }
-        through *= select(vec3<f32>(0.0), instances[row].transmission.rgb, row < arrayLength(&instances));
-        if all(through <= vec3<f32>(0.0)) {
-            rayQueryTerminate(&q);
-            return Transmittance(vec3<f32>(0.0), sheet.t);
-        }
-    }
-    let committed = rayQueryGetCommittedIntersection(&q);
-    if committed.kind != RAY_QUERY_INTERSECTION_NONE {
-        return Transmittance(vec3<f32>(0.0), committed.t);
-    }
-    return Transmittance(through, ray.t_max);
-}
-
 @compute @workgroup_size(RAY_STREAM_GROUP)
 fn mesh_rays_occlusion(@builtin(global_invocation_id) id: vec3<u32>) {
     let row = ray_stream_row(id);
@@ -186,9 +126,9 @@ fn mesh_rays_occlusion(@builtin(global_invocation_id) id: vec3<u32>) {
     let held = hits[row];
     // Already blocked by another tracer: nothing left to stop.
     if held.t > 0.0 { return; }
-    let cull = ray_cull(ray);
+    let cull = mesh_ray_cull(ray);
     if cull.x == 0u { return; }
-    let res = transmittance(ray, ray_seed(row), cull);
+    let res = mesh_ray_through(ray, ray_seed(row), cull);
     // Nothing of the meshes on the way: the row stays as it is.
     if all(res.through >= vec3<f32>(1.0)) { return; }
     hits[row] = scene_occlusion_at(held, res.through, res.t);
