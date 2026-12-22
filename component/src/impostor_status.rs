@@ -20,7 +20,7 @@ enum State {
     Loading,
     Queued { stale: bool },
     Baking { stale: bool, progress: Option<f32> },
-    Ready { over_budget: bool },
+    Ready { reduced: bool },
     Failed(String),
 }
 
@@ -33,7 +33,7 @@ impl State {
         match atlas.result.get() {
             None => Self::Loading,
             Some(Ok(_)) => Self::Ready {
-                over_budget: atlas.over_budget.load(Ordering::Relaxed),
+                reduced: atlas.reduced.load(Ordering::Relaxed),
             },
             Some(Err(Failure::Failed(reason))) => Self::Failed(reason.clone()),
             Some(Err(Failure::NotPrepared { stale, .. })) => {
@@ -69,9 +69,9 @@ impl State {
                 }
                 None => format!("{}baking", stale(*old)),
             },
-            Self::Ready { over_budget: false } => "ready".to_owned(),
-            Self::Ready { over_budget: true } => {
-                "ready, not drawn: past the atlas memory budget".to_owned()
+            Self::Ready { reduced: false } => "ready".to_owned(),
+            Self::Ready { reduced: true } => {
+                "ready, at reduced resolution (atlas memory budget)".to_owned()
             }
             Self::Failed(reason) => format!("failed: {reason}"),
         };

@@ -32,6 +32,7 @@ mod impostor_materials;
 pub mod impostor_mean_reduce;
 mod impostor_blocks;
 mod impostor_owned;
+mod impostor_residency;
 pub mod owned_composed_host;
 pub mod owned_geometry_host;
 #[cfg(feature = "prepare")]
