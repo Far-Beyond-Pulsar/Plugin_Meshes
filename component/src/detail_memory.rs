@@ -22,7 +22,7 @@ const ENOUGH_FOR: Duration = Duration::from_secs(10);
 /// An error on screen this many times the asked-for one is worth a finding.
 const NOTABLE: f32 = 2.0;
 
-/// What a full pool lacks, in the units the settings have.
+/// What a pool too small for the view lacks, in the units the settings have.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Short {
     limit_mib: u32,
@@ -30,22 +30,28 @@ struct Short {
     /// The largest error waiting, in display pixels, and the one asked for.
     error: f32,
     asked: f32,
+    /// Coarser When Memory Is Full made everything coarser: `wanted_mib` is what that needs.
+    raised: bool,
     automatic: bool,
     /// The limit is the largest one buffer of the device holds.
     at_most: bool,
 }
 
-/// `stats` as a shortage, if the pool is full and something visible waits.
-fn short(stats: &VgPoolStats, asked: f32, automatic: bool) -> Option<Short> {
-    if stats.resident_pages < stats.slot_limit || stats.waiting_error < NOTABLE {
+/// `stats` as a shortage: something visible waits for a full pool, or everything was made visibly
+/// coarser so that it fits (`drawn`, the error in force, is well over the `asked` one).
+fn short(stats: &VgPoolStats, asked: f32, drawn: f32, automatic: bool) -> Option<Short> {
+    let waits = stats.resident_pages >= stats.slot_limit && stats.waiting_error >= NOTABLE;
+    let raised = drawn >= asked * NOTABLE;
+    if !waits && !raised {
         return None;
     }
     let mib = |pages: u32| (u64::from(pages) * u64::from(PAGE_BYTES)).div_ceil(1 << 20) as u32;
     Some(Short {
         limit_mib: mib(stats.slot_limit),
         wanted_mib: mib(stats.wanted_pages),
-        error: stats.waiting_error * asked,
+        error: if waits { stats.waiting_error * drawn } else { drawn },
         asked,
+        raised,
         automatic,
         at_most: stats.slot_limit >= stats.slot_ceiling,
     })
@@ -66,8 +72,13 @@ fn finding(short: &Short) -> Finding {
         "Meshes are coarser than they should be: Detail Memory is full",
     )
     .detail(format!(
-        "This view needs {} MiB of loaded detail and has {} MiB, {what}. Shapes are off by up to {:.0} pixels where {:.2} is asked for.",
-        short.wanted_mib, short.limit_mib, short.error, short.asked,
+        "{} {} MiB, {what}. Shapes are off by up to {:.0} pixels where {:.2} is asked for.",
+        if short.raised {
+            "This view needs more loaded detail than fits, so all meshes were made coarser (Coarser When Memory Is Full). There are".to_owned()
+        } else {
+            format!("This view needs {} MiB of loaded detail and has", short.wanted_mib)
+        },
+        short.limit_mib, short.error, short.asked,
     ))
     .subject(group)
     .location(Location::Setting {
@@ -110,6 +121,7 @@ impl Watch {
             };
             if said.limit_mib == short.limit_mib
                 && said.automatic == short.automatic
+                && said.raised == short.raised
                 && short.wanted_mib <= said.wanted_mib + said.wanted_mib / 4
             {
                 return false;
@@ -145,15 +157,17 @@ impl DetailMemory {
             }));
         }
         let pool = runtime.with_store(|store| store.stats()).unwrap_or_default();
+        let drawn = runtime.drawn_tau_px();
         let bytes = |pages: u32| u64::from(pages) * u64::from(PAGE_BYTES);
         frame.add_named(stats::VG_DETAIL_BYTES, pool.resident_bytes);
         frame.add_named(stats::VG_DETAIL_LIMIT_BYTES, bytes(pool.slot_limit));
         frame.add_named(stats::VG_DETAIL_WANTED_BYTES, bytes(pool.wanted_pages));
         frame.add_named(
             stats::VG_DETAIL_WAITING_ERROR,
-            (pool.waiting_error * settings.tau_px * 100.0) as u64,
+            (pool.waiting_error * drawn * 100.0) as u64,
         );
-        if self.watch.step(short(&pool, settings.tau_px, automatic), now) {
+        frame.add_named(stats::VG_DETAIL_SHAPE_ERROR, (drawn * 100.0) as u64);
+        if self.watch.step(short(&pool, settings.tau_px, drawn, automatic), now) {
             self.source.publish(self.watch.said.iter().map(finding).collect());
         }
     }
@@ -177,16 +191,16 @@ mod tests {
 
     #[test]
     fn only_a_full_pool_with_a_visible_error_is_short() {
-        assert!(short(&VgPoolStats::default(), 1.33, true).is_none());
-        assert!(short(&VgPoolStats { resident_pages: 10, ..full() }, 1.33, true).is_none(), "still loading");
-        assert!(short(&VgPoolStats { waiting_error: 1.4, ..full() }, 1.33, true).is_none(), "nobody sees it");
-        let short = short(&full(), 1.5, false).unwrap();
+        assert!(short(&VgPoolStats::default(), 1.33, 1.33, true).is_none());
+        assert!(short(&VgPoolStats { resident_pages: 10, ..full() }, 1.33, 1.33, true).is_none(), "still loading");
+        assert!(short(&VgPoolStats { waiting_error: 1.4, ..full() }, 1.33, 1.33, true).is_none(), "nobody sees it");
+        let short = short(&full(), 1.5, 1.5, false).unwrap();
         assert_eq!((short.limit_mib, short.wanted_mib, short.error), (512, 2048, 12.0));
     }
 
     #[test]
     fn the_finding_names_the_setting_its_value_and_what_helps() {
-        let fixed = short(&full(), 1.5, false).unwrap();
+        let fixed = short(&full(), 1.5, 1.5, false).unwrap();
         let said = finding(&fixed);
         for part in ["2048 MiB", "512 MiB", "Detail Memory (MiB)", "12 pixels", "set it to 0"] {
             assert!(said.detail.contains(part), "{part}: {}", said.detail);
@@ -194,6 +208,8 @@ mod tests {
         assert!(matches!(&said.location, Location::Setting { key, .. } if key == "page_budget_mb"));
         let automatic = finding(&Short { automatic: true, ..fixed });
         assert!(automatic.detail.contains("automatic") && !automatic.detail.contains("set it to 0"));
+        let raised = finding(&short(&VgPoolStats { waiting_error: 0.0, ..full() }, 1.5, 6.0, false).unwrap());
+        assert!(raised.detail.contains("made coarser") && raised.detail.contains("6 pixels"), "{}", raised.detail);
         let most = finding(&Short { at_most: true, ..fixed });
         assert!(most.detail.contains("one buffer") && most.detail.contains("Shape Error"));
     }
@@ -202,13 +218,13 @@ mod tests {
     fn a_shortage_is_said_once_when_it_lasts_and_taken_back_when_it_is_over() {
         let start = Instant::now();
         let at = |seconds| start + Duration::from_secs(seconds);
-        let lack = short(&full(), 1.5, false);
+        let lack = short(&full(), 1.5, 1.5, false);
         let mut watch = Watch::default();
         assert!(!watch.step(lack, at(0)) && !watch.step(None, at(2)), "a cut");
         assert!(!watch.step(lack, at(3)) && !watch.step(lack, at(6)));
         assert!(watch.step(lack, at(7)));
         assert!(!watch.step(lack, at(8)), "said once");
-        let larger = short(&VgPoolStats { wanted_pages: 40_000, ..full() }, 1.5, false);
+        let larger = short(&VgPoolStats { wanted_pages: 40_000, ..full() }, 1.5, 1.5, false);
         assert!(watch.step(larger, at(9)), "the need grew by more than a quarter");
         assert!(!watch.step(None, at(10)) && !watch.step(larger, at(15)) && !watch.step(None, at(16)));
         assert!(watch.step(None, at(26)) && watch.said.is_none());

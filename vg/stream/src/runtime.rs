@@ -52,6 +52,9 @@ pub struct VgRuntimeSettings {
     pub page_budget_mb: u32,
     /// Pages of 128 KiB uploaded a frame at the most (root pages come on top).
     pub page_uploads: u32,
+    /// While the views need more pages than the pool may hold, `tau_px` rises for all meshes alike
+    /// until they fit ([`crate::pressure`]), to this at the most. `None`: never.
+    pub coarsest_tau_px: Option<f32>,
     /// Ceiling on visible clusters per frame (a ceiling, not an allocation).
     pub max_visible_clusters: u32,
     pub two_phase_occlusion: bool,
@@ -76,6 +79,7 @@ impl Default for VgRuntimeSettings {
             tile_density_limit: helio_vg_format::DEFAULT_TILE_DENSITY_LIMIT,
             page_budget_mb: 0,
             page_uploads: 16,
+            coarsest_tau_px: None,
             max_visible_clusters: 4_194_304,
             two_phase_occlusion: true,
             fit_surface_bins: true,
@@ -156,6 +160,8 @@ struct Inner {
     host_version: AtomicU64,
     /// Bumped whenever [`VgRuntime::assets`] may change.
     assets_version: AtomicU64,
+    /// What `tau_px` is multiplied by now (`f32` bits).
+    raise: std::sync::atomic::AtomicU32,
     support: AtomicU8,
     /// A graph's virtual-geometry node said its support since the last
     /// [`VgRuntime::graph_installed`].
@@ -202,6 +208,7 @@ impl VgRuntime {
             state: Mutex::new(State::default()),
             host_version: AtomicU64::new(1),
             assets_version: AtomicU64::new(1),
+            raise: std::sync::atomic::AtomicU32::new(1f32.to_bits()),
             support: AtomicU8::new(SUPPORT_UNKNOWN),
             reported: Default::default(),
             report_requested: std::sync::atomic::AtomicBool::new(false),
@@ -246,6 +253,13 @@ impl VgRuntime {
 
     pub fn settings(&self) -> VgRuntimeSettings {
         *lock(&self.0.settings)
+    }
+
+    /// The error threshold in force, in display pixels: `tau_px`, or more while memory is short
+    /// ([`VgRuntimeSettings::coarsest_tau_px`]). What is drawn goes by this one; the copies shadows
+    /// and rays see have their own error and never do.
+    pub fn drawn_tau_px(&self) -> f32 {
+        self.settings().tau_px * f32::from_bits(self.0.raise.load(Ordering::Relaxed))
     }
 
     pub fn set_settings(&self, settings: VgRuntimeSettings) {
@@ -433,6 +447,9 @@ impl VgRuntime {
         }
         store.set_uploads_per_frame(settings.page_uploads);
         store.update();
+        let most = settings.coarsest_tau_px.map_or(1.0, |px| px / settings.tau_px);
+        let raise = store.core_mut().step_pressure(most);
+        self.0.raise.store(raise.to_bits(), Ordering::Relaxed);
     }
 
     /// The card's memory as the system accounts it now (`None`: it cannot be

@@ -27,6 +27,7 @@
 pub mod core;
 pub mod feedback;
 pub mod pool_size;
+pub mod pressure;
 pub mod proxy;
 pub mod ranges;
 pub mod runtime;

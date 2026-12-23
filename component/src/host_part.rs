@@ -213,6 +213,7 @@ pub fn virtual_geometry_runtime_settings(
         tau_px: settings.tau_pixels,
         page_budget_mb: settings.page_budget_mb,
         page_uploads: settings.page_uploads,
+        coarsest_tau_px: settings.coarser_when_full.then_some(settings.coarser_limit),
         max_visible_clusters: settings.max_visible_clusters,
         two_phase_occlusion: settings.two_phase_occlusion,
         fit_surface_bins: settings.fit_cut_outs,
@@ -488,7 +489,7 @@ impl RenderHostPart for MeshesHostPart {
                 renderer
                     .set_scene_payload(&helio_mesh_api::RAY_GROUND_ROWS, Arc::new(rays.ground_rows()));
                 // In display pixels: never fewer than the rendered ones a ray's footprint counts in.
-                renderer.set_scene_payload(&helio_mesh_api::RAY_DRAWN_ERROR, Arc::new(self.virtual_geometry.runtime().settings().tau_px));
+                renderer.set_scene_payload(&helio_mesh_api::RAY_DRAWN_ERROR, Arc::new(self.virtual_geometry.runtime().drawn_tau_px()));
             }
             match rays.emitters() {
                 Some(emitters) => {
@@ -535,6 +536,8 @@ mod tests {
             tile_density_limit: 0.0,
             page_budget_mb: 777,
             page_uploads: 33,
+            coarser_when_full: true,
+            coarser_limit: 9.0,
             max_visible_clusters: 123_456,
             two_phase_occlusion: false,
             fit_cut_outs: false,
@@ -549,6 +552,9 @@ mod tests {
             "0 (valve off) is forwarded"
         );
         assert_eq!((runtime.page_budget_mb, runtime.page_uploads), (777, 33));
+        assert_eq!(runtime.coarsest_tau_px, Some(9.0));
+        let off = VirtualGeometrySettings { coarser_when_full: false, ..settings };
+        assert_eq!(virtual_geometry_runtime_settings(off, false).coarsest_tau_px, None);
         assert_eq!(runtime.max_visible_clusters, 123_456);
         assert!(!runtime.two_phase_occlusion);
         assert!(!runtime.fit_surface_bins);
