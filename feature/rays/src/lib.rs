@@ -26,8 +26,8 @@
 //! **Coordinate spaces.** A ray answers only with rows of its space
 //! (`SceneRay::space`). An instance's TLAS mask is one bit, its caster class
 //! in its space's group (`helio_mesh_api::ray_instance_mask`): the world's
-//! group alone, up to three other spaces a group each, so a restricted ray
-//! is culled by the hardware with no per-candidate work. Past three other
+//! group alone, up to two other spaces a group each, so a restricted ray
+//! is culled by the hardware with no per-candidate work. Past two other
 //! traced spaces they share groups, and a ray of a shared group's space has
 //! every candidate forced to the any-hit loop and passed when its row is of
 //! another space: correct at any count, the cost confined to those rays.
@@ -193,6 +193,9 @@ pub struct StreamBindings<'a> {
     /// A nearest-hit stream's (what the surface passes write); none for an
     /// occlusion stream.
     pub surfaces: Option<&'a wgpu::Buffer>,
+    /// A nearest-hit stream's per-ray origin words (`Stream::with_origins`),
+    /// if it has them (an occlusion row holds its own).
+    pub origins: Option<&'a wgpu::Buffer>,
 }
 
 /// The meshes as rays see them this frame: the TLAS, its instance rows
@@ -226,7 +229,7 @@ pub struct Pipelines {
     /// opaque row, a white texture table), as every drawer binds.
     no_materials: wgpu::BindGroup,
     /// No proxy pool: a binding for each of its buffers.
-    no_proxies: wgpu::Buffer,
+    zeroes: wgpu::Buffer,
     /// No space groups published: the world's (slot 0, group 0) alone.
     world_only: wgpu::Buffer,
 }
@@ -307,6 +310,7 @@ impl Pipelines {
             storage(10, false),
             storage(11, true),
             storage(12, true),
+            storage(13, true),
         ];
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Mesh rays"),
@@ -357,8 +361,8 @@ impl Pipelines {
             stand_in.rows(),
             stand_in.textures(),
         );
-        let no_proxies = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Mesh rays no proxies"),
+        let zeroes = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Mesh rays zeroes"),
             size: 48,
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
@@ -382,7 +386,7 @@ impl Pipelines {
             nearest,
             occlusion,
             no_materials,
-            no_proxies,
+            zeroes,
             world_only,
         }
     }
@@ -521,8 +525,8 @@ impl MeshRayTracer {
         }
         let (proxy_vertices, proxy_indices) = scene
             .proxies
-            .unwrap_or((&self.pipelines.no_proxies, &self.pipelines.no_proxies));
-        let skinned = scene.skinned.unwrap_or(&self.pipelines.no_proxies);
+            .unwrap_or((&self.pipelines.zeroes, &self.pipelines.zeroes));
+        let skinned = scene.skinned.unwrap_or(&self.pipelines.zeroes);
         let space_groups = scene.space_groups.unwrap_or(&self.pipelines.world_only);
         let buffers = [
             stream.header,
@@ -536,8 +540,9 @@ impl MeshRayTracer {
             skinned,
             space_groups,
             &self.stats.0,
+            stream.origins.unwrap_or(&self.pipelines.zeroes),
         ];
-        let mut entries: Vec<wgpu::BindGroupEntry<'_>> = [0, 1, 2, 5, 6, 7, 8, 9, 11, 12, 10]
+        let mut entries: Vec<wgpu::BindGroupEntry<'_>> = [0, 1, 2, 5, 6, 7, 8, 9, 11, 12, 10, 13]
             .into_iter()
             .zip(buffers)
             .map(|(binding, buffer)| wgpu::BindGroupEntry {
@@ -650,6 +655,7 @@ impl MeshPorts {
             rays: ctx.buffer(ports.rays),
             hits: ctx.buffer(ports.hits),
             surfaces: ports.surfaces.map(|port| ctx.buffer(port)),
+            origins: ports.origins.map(|port| ctx.buffer(port)),
         })
     }
 }
@@ -660,6 +666,7 @@ pub(crate) struct OwnedStream {
     rays: wgpu::Buffer,
     hits: wgpu::Buffer,
     surfaces: Option<wgpu::Buffer>,
+    origins: Option<wgpu::Buffer>,
 }
 
 impl OwnedStream {
@@ -669,6 +676,7 @@ impl OwnedStream {
             rays: &self.rays,
             hits: &self.hits,
             surfaces: self.surfaces.as_ref(),
+            origins: self.origins.as_ref(),
         }
     }
 }

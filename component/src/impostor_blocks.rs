@@ -55,6 +55,58 @@ fn level_bytes(format: TexelFormat, width: u32, height: u32) -> u64 {
     }
 }
 
+/// The texels of `rect` (left, bottom, width, height) of the first layer of `map.levels[index]`, a level of
+/// `size` texels and `layers` layers, as RGBA8 (a BC5 map has red and green; the rest are zero). `None` when
+/// the level's bytes are not that size or the rectangle leaves it.
+pub(crate) fn decode_texels(
+    map: &AtlasMap,
+    index: usize,
+    size: [u32; 2],
+    layers: u32,
+    rect: [u32; 4],
+) -> Option<Vec<[u8; 4]>> {
+    let bytes = map.levels.get(index)?;
+    let [w, h] = size;
+    let [left, bottom, across, up] = rect;
+    if bytes.len() as u64 != level_bytes(map.format, w, h) * u64::from(layers)
+        || left.checked_add(across)? > w
+        || bottom.checked_add(up)? > h
+    {
+        return None;
+    }
+    let mut out = vec![[0u8; 4]; across as usize * up as usize];
+    let (w, left, bottom, across, up) = (w as usize, left as usize, bottom as usize, across as usize, up as usize);
+    if map.format == TexelFormat::Rgba8 {
+        for (y, row) in out.chunks_exact_mut(across.max(1)).enumerate() {
+            let at = ((bottom + y) * w + left) * 4;
+            row.copy_from_slice(bytemuck::cast_slice(&bytes[at..at + across * 4]));
+        }
+        return Some(out);
+    }
+    for by in bottom / 4..(bottom + up).div_ceil(4) {
+        for bx in left / 4..(left + across).div_ceil(4) {
+            let block = &bytes[(by * w.div_ceil(4) + bx) * 16..][..16];
+            let mut texels = [0u8; 64];
+            if map.format == TexelFormat::Bc5 {
+                let mut rg = [0u8; 32];
+                bcdec_rs::bc5(block, &mut rg, 8, false);
+                for (texel, rg) in texels.chunks_exact_mut(4).zip(rg.chunks_exact(2)) {
+                    texel[..2].copy_from_slice(rg);
+                }
+            } else {
+                bcdec_rs::bc7(block, &mut texels, 16);
+            }
+            for (i, texel) in texels.chunks_exact(4).enumerate() {
+                let (x, y) = (bx * 4 + i % 4, by * 4 + i / 4);
+                if (left..left + across).contains(&x) && (bottom..bottom + up).contains(&y) {
+                    out[(y - bottom) * across + x - left].copy_from_slice(texel);
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
 /// `texels` with what it was baked for.
 pub(crate) fn encode_blocks(texels: &AtlasTexels, identity: Identity) -> Vec<u8> {
     let mut out = encode_header(&texels.desc, identity, MAGIC_BLOCKS);

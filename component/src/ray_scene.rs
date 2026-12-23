@@ -123,7 +123,7 @@ use helio_core::{
 use helio_mats::instance::{MaterialInstanceComponent, row_of};
 use helio_mats::{MaterialProgram, MaterialPrograms};
 use helio_mesh_api::{
-    CanopyVolume, CanopyVolumes, EmitterShapeKey, EmitterTable, RAY_INSTANCE_EMITS,
+    CanopyVolumes, EmitterShapeKey, EmitterTable, RAY_INSTANCE_EMITS,
     RAY_INSTANCE_GROUND, RAY_INSTANCE_MASKED, RAY_INSTANCE_SKINNED, RAY_INSTANCE_TWO_SIDED,
     RAY_SPACE_GROUP, RAY_SPACE_SLOTS, RayEmitterShape, RayEmitters, RayInstance, RayTransform,
 };
@@ -141,8 +141,10 @@ use crate::components::{
     MeshGeometryKey, MeshSectionDraw, SkeletalMeshComponent, StaticMeshComponent, StaticMeshDraw,
 };
 use crate::instanced_mesh_rays::{NearInstances, RaySets, StandinInput, Structure};
-use crate::canopy_scene::{CanopyTail, TailKey, BOX_INDICES, BOX_VERTICES, VOLUME_MASK};
 use crate::mesh_materials::MeshMaterials;
+use crate::plant_cards::PlantCards;
+use crate::plant_scene::{Baking, PlantScene, Slots};
+use crate::proxy_pool::ProxyPool;
 use crate::ray_standins::{Brick, MeshShade, Shades};
 use crate::ray_table::{runs, RayPrograms, RayTable};
 use crate::shared_blas::{SharedBlases, SharedKey, SharedState};
@@ -521,12 +523,7 @@ pub struct WorldRayScene {
     /// Each material instance's revision: bumped on every change of it, so
     /// an emitting shape of a changed material is a new shape (baked again).
     material_revisions: HashMap<Entity, u64>,
-    /// Coarse volumes (`CanopyVolumes`) at the end of the TLAS's slots (`crate::canopy_scene`), the
-    /// volumes wanted at the eye, and what they were gathered for.
-    canopy: CanopyTail,
-    canopy_volumes: Vec<CanopyVolume>,
-    canopy_gathered: Option<CanopyGathered>,
-    /// The nearest instances of the mesh instance sets, in the slots before the volumes'
+    /// The nearest instances of the mesh instance sets, in the slots before the plants'
     /// (`crate::instanced_mesh_rays`), and the sets they are of.
     near: NearInstances,
     ray_sets: Arc<RaySets>,
@@ -537,9 +534,12 @@ pub struct WorldRayScene {
     shades_for: (u64, u32),
     shades_revision: u64,
     shades_waiting: u32,
-    /// The tail is not what is wanted: gathered anew, or taken off for a mesh to join or leave.
-    canopy_stale: bool,
-    canopy_box: Option<VolumeBox>,
+    /// The stand-ins' bricks, made on first use.
+    bricks: Option<Vec<StandinBrick>>,
+    /// The plants that are no entities (`RayPlants`), at the end of the TLAS's slots (`crate::plant_scene`).
+    plants: PlantScene,
+    /// What the bricks' and the plants' triangles and pictures are in.
+    proxies: ProxyPool,
     /// The canopy cover grid for the far sun (`crate::canopy_cover`), its buffer, and what it was built for.
     cover: Option<crate::canopy_cover::CoverGrid>,
     cover_buffer: Option<wgpu::Buffer>,
@@ -548,38 +548,18 @@ pub struct WorldRayScene {
     cover_uploaded: Option<(DVec3, f32)>,
 }
 
-/// What the volumes were last gathered for.
-#[derive(Clone, Copy, PartialEq)]
-struct CanopyGathered {
-    eye: DVec3,
-    origin: DVec3,
-    scale: f32,
-    sources: usize,
-    revisions: u64,
-}
-
-/// The shared unit box volumes are instances of, and the stand-ins' bricks after it: their buffers
-/// (published as the proxy pool while either is held) and their BLASes.
-struct VolumeBox {
-    id: u64,
-    vertices: wgpu::Buffer,
-    indices: wgpu::Buffer,
-    built: bool,
-    /// Each depth's brick and its BLAS (none where it could not be built).
-    bricks: Vec<(Option<u64>, Brick)>,
-}
+/// A depth's brick in the proxy pool and its BLAS (none where it could not be built).
+type StandinBrick = (Option<u64>, Brick);
 
 /// Triangles of set meshes measured for the stand-ins a frame, at least one mesh's.
 const SHADE_TRIANGLES: usize = 1 << 20;
 /// Frames the stand-ins wait for the last meshes before they are gathered without them.
 const SHADE_WAIT: u32 = 60;
 
-/// The most volumes the TLAS holds (the nearest, when more are in range).
-const MAX_VOLUMES: usize = 4096;
-
 impl WorldRayScene {
     /// `None` without hardware ray queries on `device`.
-    pub fn new(device: Arc<wgpu::Device>, queue: Arc<wgpu::Queue>) -> Option<Self> {
+    /// `plant_cards` are those of the plants that are no entities.
+    pub fn new(device: Arc<wgpu::Device>, queue: Arc<wgpu::Queue>, plant_cards: PlantCards) -> Option<Self> {
         let tlas = TlasManager::new(device.clone(), 1);
         if !tlas.is_rt_available() {
             return None;
@@ -643,9 +623,6 @@ impl WorldRayScene {
             emitters: EmitterTable::default(),
             emitters_payload: None,
             material_revisions: HashMap::default(),
-            canopy: CanopyTail::default(),
-            canopy_volumes: Vec::new(),
-            canopy_gathered: None,
             near: NearInstances::default(),
             ray_sets: Arc::default(),
             shades: Shades::default(),
@@ -653,12 +630,13 @@ impl WorldRayScene {
             shades_for: (0, 0),
             shades_revision: 0,
             shades_waiting: 0,
+            bricks: None,
+            plants: PlantScene::new(plant_cards),
+            proxies: ProxyPool::default(),
             cover: None,
             cover_buffer: None,
             cover_built: None,
             cover_uploaded: None,
-            canopy_stale: false,
-            canopy_box: None,
         })
     }
 
@@ -794,13 +772,13 @@ impl WorldRayScene {
         {
             profiling::profile_scope!("ray_scene: mesh instance sets");
             if self.ray_sets.standins.on {
-                self.ensure_volume_box(encoder);
+                self.ensure_bricks(encoder);
             }
             self.sync_near();
         }
         {
-            profiling::profile_scope!("ray_scene: canopy volumes");
-            self.sync_canopy(world, encoder);
+            profiling::profile_scope!("ray_scene: plants");
+            self.sync_plants(world, encoder);
             self.sync_cover(world);
         }
         if self.table_dirty {
@@ -844,14 +822,17 @@ impl WorldRayScene {
         let (standins, standins_left_out) = self.near.standins();
         stats.add_named(
             helio_mesh_api::stats::RAY_INSTANCES,
-            (self.slots.len() - self.canopy.len() - standins) as u64,
+            (self.slots.len() - self.plants.len() - standins) as u64,
         );
         stats.add_named(helio_mesh_api::stats::RAY_STANDINS, standins as u64);
         stats.add_named(
             helio_mesh_api::stats::RAY_STANDINS_LEFT_OUT,
             standins_left_out as u64,
         );
-        stats.add_named(helio_mesh_api::stats::RAY_CANOPY_VOLUMES, self.canopy.len() as u64);
+        let (groups, plants, bytes) = self.plants_traced();
+        stats.add_named(helio_mesh_api::stats::RAY_PLANT_GROUPS, groups);
+        stats.add_named(helio_mesh_api::stats::RAY_PLANTS, plants);
+        stats.add_named(helio_mesh_api::stats::RAY_PLANT_BYTES, bytes);
         stats.add_named(
             helio_mesh_api::stats::RAY_INSTANCES_CULLED,
             self.culled as u64,
@@ -1034,6 +1015,12 @@ impl WorldRayScene {
         self.blas.memory()
     }
 
+    /// The plants traced that are no entities (`crate::plant_scene`): their groups, how many they are, and the
+    /// bytes of their corners and pictures.
+    pub fn plants_traced(&self) -> (u64, u64, u64) {
+        (self.plants.len() as u64, self.plants.plants(), self.plants.bytes(&self.proxies))
+    }
+
     /// The static mesh BLASes of the device, shared by every scene on it.
     pub fn shared_blas_memory(&self) -> BlasMemory {
         self.shared.lock().blas.memory()
@@ -1089,13 +1076,11 @@ impl WorldRayScene {
         if let Some(groups) = &self.space_groups_buffer {
             rays = rays.with(helio_mesh_api::RAY_SPACE_GROUPS, groups.clone());
         }
-        if let (Some(volume_box), true) = (
-            &self.canopy_box,
-            self.canopy.len() > 0 || self.near.standins().0 > 0,
-        ) {
+        let held = self.plants.len() > 0 || self.near.standins().0 > 0;
+        if let Some(pool) = self.proxies.buffers().filter(|_| held) {
             rays = rays
-                .with(helio_mesh_api::RAY_PROXY_VERTICES, volume_box.vertices.clone())
-                .with(helio_mesh_api::RAY_PROXY_INDICES, volume_box.indices.clone());
+                .with(helio_mesh_api::RAY_PROXY_VERTICES, pool.vertices.buffer.clone())
+                .with(helio_mesh_api::RAY_PROXY_INDICES, pool.words.buffer.clone());
         }
         if let (Some(buffer), Some(_)) = (&self.cover_buffer, &self.cover) {
             rays = rays.with(helio_mesh_api::RAY_CANOPY_COVER, buffer.clone());
@@ -1112,7 +1097,7 @@ impl WorldRayScene {
 
     /// How many meshes the TLAS holds.
     pub fn instance_count(&self) -> usize {
-        self.slots.len() - self.canopy.len() - self.near.standins().0
+        self.slots.len() - self.plants.len() - self.near.standins().0
     }
 
     /// The journals' changes since last frame, as meshes to re-evaluate
@@ -2341,25 +2326,10 @@ impl WorldRayScene {
         }
     }
 
-    /// Takes the volumes off the end of the TLAS's slots; they come back the same frame, in
-    /// [`Self::sync_canopy`]. The sets' instances before them stay.
-    fn detach_volumes(&mut self) {
-        if self.canopy.detach(
-            &mut self.slots,
-            &mut self.instances,
-            &mut self.masks,
-            &mut self.table,
-            &mut self.moved_slots,
-        ) {
-            self.table_dirty = true;
-            self.canopy_stale = true;
-        }
-    }
-
-    /// Takes the volumes and the sets' instances off the end of the TLAS's slots (before a mesh joins
+    /// Takes the plants and the sets' instances off the end of the TLAS's slots (before a mesh joins
     /// or leaves them). Only before [`Self::sync_near`], which puts the instances back.
     fn detach_tails(&mut self) {
-        self.detach_volumes();
+        self.detach_plants();
         if self.near.detach(
             &mut self.slots,
             &mut self.instances,
@@ -2377,7 +2347,7 @@ impl WorldRayScene {
     }
 
     /// Puts the sets' nearest instances back after the meshes' slots when they changed or a mesh
-    /// took them off. The volumes come off with them and follow ([`Self::sync_canopy`]).
+    /// took them off. The plants come off with them and follow ([`Self::sync_plants`]).
     fn sync_near(&mut self) {
         // The instances gathered last take over once their meshes can be traced.
         let (entries, blases, pending) = (&self.entries, &self.blases, &self.pending);
@@ -2397,10 +2367,7 @@ impl WorldRayScene {
         }
         self.detach_tails();
         let (entries, blases, origin) = (&self.entries, &self.blases, self.origin);
-        let bricks = self
-            .canopy_box
-            .as_ref()
-            .map_or(&[][..], |volume_box| volume_box.bricks.as_slice());
+        let bricks = self.bricks.as_deref().unwrap_or_default();
         self.near.attach(
             |mesh| match &entries.get(&mesh)?.state {
                 Ok(traced) => {
@@ -2559,167 +2526,96 @@ impl WorldRayScene {
         Some((MeshShade { area, material }, triangles))
     }
 
-    /// The shared unit box volumes are instances of: made on first use, its BLAS built once. `false`
-    /// when its BLAS could not be built (volumes are then left out).
-    fn ensure_volume_box(&mut self, encoder: &mut wgpu::CommandEncoder) -> bool {
-        if let Some(volume_box) = &self.canopy_box {
-            return volume_box.built;
+    /// The stand-ins' bricks, made on first use: their triangles in the proxy pool, a BLAS each.
+    fn ensure_bricks(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        if self.bricks.is_some() {
+            return;
         }
-        let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::BLAS_INPUT | wgpu::BufferUsages::COPY_DST;
-        let buffer = |label: &str, bytes: &[u8]| {
-            let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: bytes.len() as u64,
-                usage,
-                mapped_at_creation: false,
-            });
-            self.queue.write_buffer(&buffer, 0, bytes);
-            buffer
-        };
-        let (mut points, mut order) = (BOX_VERTICES.to_vec(), BOX_INDICES.to_vec());
+        let (mut points, mut order) = (Vec::new(), Vec::new());
         let bricks = crate::ray_standins::bricks(&mut points, &mut order);
-        let vertices = buffer(
-            "World RT volume box vertices",
-            bytemuck::cast_slice(&points),
-        );
-        let indices = buffer("World RT volume box indices", bytemuck::cast_slice(&order));
-        let id = self.next_id;
-        self.next_id += 1;
-        let built = match self.blas.build(
-            id,
-            encoder,
-            vec![BlasSegment {
+        let pool = self.proxies.open(&self.device);
+        let vertices = pool.vertices.put(&self.device, &self.queue, bytemuck::cast_slice(&points));
+        let words = pool.words.put(&self.device, &self.queue, bytemuck::cast_slice(&order));
+        let (Some(vertices), Some(words)) = (vertices, words) else {
+            tracing::warn!("Meshes: no room for the stand-ins' bricks in the proxy pool; they are not traced");
+            self.bricks = Some(Vec::new());
+            return;
+        };
+        let build = |brick: Brick| {
+            let brick = Brick {
+                first_index: brick.first_index + words.start,
+                base_vertex: brick.base_vertex + vertices.start,
+                ..brick
+            };
+            let id = self.next_id;
+            self.next_id += 1;
+            let segment = BlasSegment {
                 geometry: BlasGeometry {
                     positions_revision: 0,
                     topology_revision: 0,
-                    vertices: &vertices,
-                    first_vertex: 0,
-                    vertex_count: BOX_VERTICES.len() as u32,
+                    vertices: &pool.vertices.buffer,
+                    first_vertex: brick.base_vertex,
+                    vertex_count: brick.vertex_count,
                     vertex_stride: helio_mesh_api::RAY_PROXY_VERTEX_BYTES,
-                    indices: Some(&indices),
-                    first_index: 0,
-                    index_count: BOX_INDICES.len() as u32,
+                    indices: Some(&pool.words.buffer),
+                    first_index: brick.first_index,
+                    index_count: brick.index_count,
                 },
-                opaque: false,
-            }],
-            helio_core::Movability::Static,
-        ) {
-            Ok(_) => true,
-            Err(error) => {
-                tracing::warn!("Meshes: the volumes' box BLAS could not be built ({error}); volumes are not traced");
-                false
+                opaque: true,
+            };
+            match self.blas.build(id, encoder, vec![segment], helio_core::Movability::Static) {
+                Ok(_) => (Some(id), brick),
+                Err(error) => {
+                    tracing::warn!("Meshes: a stand-in brick's BLAS could not be built ({error})");
+                    (None, brick)
+                }
             }
         };
-        let bricks = bricks
-            .into_iter()
-            .map(|brick| {
-                let id = self.next_id;
-                self.next_id += 1;
-                let segment = BlasSegment {
-                    geometry: BlasGeometry {
-                        positions_revision: 0,
-                        topology_revision: 0,
-                        vertices: &vertices,
-                        first_vertex: brick.base_vertex,
-                        vertex_count: brick.vertex_count,
-                        vertex_stride: helio_mesh_api::RAY_PROXY_VERTEX_BYTES,
-                        indices: Some(&indices),
-                        first_index: brick.first_index,
-                        index_count: brick.index_count,
-                    },
-                    opaque: true,
-                };
-                match self
-                    .blas
-                    .build(id, encoder, vec![segment], helio_core::Movability::Static)
-                {
-                    Ok(_) => (Some(id), brick),
-                    Err(error) => {
-                        tracing::warn!(
-                            "Meshes: a stand-in brick's BLAS could not be built ({error})"
-                        );
-                        (None, brick)
-                    }
-                }
-            })
-            .collect();
-        self.canopy_box = Some(VolumeBox {
-            id,
-            vertices,
-            indices,
-            built,
-            bricks,
-        });
-        built
+        self.bricks = Some(bricks.map(build).into());
     }
 
-    /// Brings the volumes at the end of the TLAS's slots up to date (`crate::canopy_scene`): gathered from
-    /// the world's [`CanopyVolumes`] when the eye moved a twentieth of the culling radius or a source,
-    /// the origin or the density setting changed, put back after a mesh moved them. Reads the few
-    /// owners' components a frame, and the volumes of the cells in range when they are gathered.
-    fn sync_canopy(&mut self, world: &World, encoder: &mut wgpu::CommandEncoder) {
-        let scale = self.settings.volume_density_scale;
-        if scale <= 0.0 {
-            self.detach_volumes();
-            self.canopy_volumes.clear();
-            self.canopy_gathered = None;
-            self.canopy_stale = false;
-            return;
-        }
-        let (mut sources, mut revisions) = (0usize, 0u64);
-        for (_, owner) in world.query::<&CanopyVolumes>() {
-            sources += 1;
-            revisions = revisions.wrapping_mul(31).wrapping_add(owner.0.revision());
-        }
-        let now = CanopyGathered { eye: self.eye, origin: self.origin, scale, sources, revisions };
-        let far = (self.settings.culling_radius * CULLING_RETEST).max(1.0);
-        let regather = self.canopy_gathered.is_none_or(|was| {
-            was.eye.distance(now.eye) > far
-                || (was.origin, was.scale, was.sources, was.revisions)
-                    != (now.origin, now.scale, now.sources, now.revisions)
+    /// Takes the plants off the end of the TLAS's slots ; they come back the same frame, in
+    /// [`Self::sync_plants`]. The sets' instances before them stay.
+    fn detach_plants(&mut self) {
+        self.table_dirty |= self.plants.detach(Slots {
+            entities: &mut self.slots,
+            instances: &mut self.instances,
+            masks: &mut self.masks,
+            table: &mut self.table,
+            moved: &mut self.moved_slots,
         });
-        if regather {
-            self.canopy_gathered = Some(now);
-            let (eye, radius) = ([self.eye.x, self.eye.y, self.eye.z], self.settings.culling_radius as f32);
-            let mut volumes = std::mem::take(&mut self.canopy_volumes);
-            volumes.clear();
-            for (_, owner) in world.query::<&CanopyVolumes>() {
-                owner.0.volumes_near(eye, radius, &mut volumes);
-            }
-            if volumes.len() > MAX_VOLUMES {
-                let eye = self.eye;
-                let distance = |v: &CanopyVolume| (DVec3::from_array(v.center) - eye).length_squared();
-                volumes.select_nth_unstable_by(MAX_VOLUMES, |a, b| distance(a).total_cmp(&distance(b)));
-                volumes.truncate(MAX_VOLUMES);
-            }
-            self.canopy_volumes = volumes;
-        }
-        if !regather && !self.canopy_stale {
+    }
+
+    /// Bakes the plants that came into range (`crate::plant_scene`) and puts them at the end of the TLAS's
+    /// slots, where they changed or a mesh moved them.
+    fn sync_plants(&mut self, world: &World, encoder: &mut wgpu::CommandEncoder) {
+        self.plants.sync(
+            world,
+            self.eye,
+            self.settings.plant_radius,
+            Baking {
+                device: &self.device,
+                queue: &self.queue,
+                encoder,
+                blas: &mut self.blas,
+                next_id: &mut self.next_id,
+                pool: &mut self.proxies,
+                triangles: self.settings.build_triangles,
+            },
+        );
+        if self.plants.is_placed(self.origin) {
             return;
         }
-        let wanted = TailKey { volumes: std::mem::take(&mut self.canopy_volumes), origin: self.origin, scale };
-        if self.canopy.is(&wanted) {
-            self.canopy_volumes = wanted.volumes;
-            self.canopy_stale = false;
-            return;
-        }
-        self.detach_volumes();
-        self.canopy_stale = false;
-        if wanted.volumes.is_empty() || !self.ensure_volume_box(encoder) {
-            self.canopy_volumes = wanted.volumes;
-            return;
-        }
-        let geometry = self.canopy_box.as_ref().expect("made above").id;
-        self.canopy_volumes = wanted.volumes.clone();
-        self.canopy.attach(
-            wanted,
-            geometry,
-            VOLUME_MASK,
-            &mut self.slots,
-            &mut self.instances,
-            &mut self.masks,
-            &mut self.table,
-            &mut self.moved_slots,
+        self.detach_plants();
+        self.plants.attach(
+            self.origin,
+            Slots {
+                entities: &mut self.slots,
+                instances: &mut self.instances,
+                masks: &mut self.masks,
+                table: &mut self.table,
+                moved: &mut self.moved_slots,
+            },
         );
         self.table_dirty = true;
     }
@@ -2747,7 +2643,7 @@ impl WorldRayScene {
             let mut volumes = Vec::new();
             let eye = [self.eye.x, self.eye.y, self.eye.z];
             for (_, owner) in world.query::<&CanopyVolumes>() {
-                owner.0.fine_volumes_near(eye, radius * std::f32::consts::SQRT_2, &mut volumes);
+                owner.0.volumes_near(eye, radius * std::f32::consts::SQRT_2, &mut volumes);
             }
             let grid = crate::canopy_cover::CoverGrid::build(self.eye, radius, &volumes);
             self.cover = (!grid.is_empty()).then_some(grid);
@@ -3080,7 +2976,7 @@ impl WorldRayScene {
             emitting_sections,
             emitting_triangles,
             meshes: self.entries.len(),
-            traced: self.slots.len() - self.canopy.len() - self.near.standins().0,
+            traced: self.slots.len() - self.plants.len() - self.near.standins().0,
             rows: self.table.live(),
             // A crowd's poses come and go.
             blases: self
@@ -3465,75 +3361,113 @@ mod culling_tests {
         }
     }
 
-    /// A source of as many volumes as it says, side by side.
-    struct Boxes(std::sync::atomic::AtomicU64);
+    /// A source of as many groups as it says, a plant each, side by side.
+    struct Rows(Vec<helio_mesh_api::ImpostorWant>, u32);
 
-    impl helio_mesh_api::CanopyVolumeSource for Boxes {
-        fn revision(&self) -> u64 {
-            self.0.load(std::sync::atomic::Ordering::Relaxed)
+    impl helio_mesh_api::RayPlantSource for Rows {
+        fn kinds(&self) -> &[helio_mesh_api::ImpostorWant] {
+            &self.0
         }
-        fn volumes_near(&self, _: [f64; 3], _: f32, out: &mut Vec<CanopyVolume>) {
-            out.extend((0..self.revision()).map(|i| CanopyVolume {
-                center: [i as f64 * 10.0, 0.0, 0.0],
+        fn groups_near(&self, _: [f64; 3], _: f32, out: &mut Vec<helio_mesh_api::RayPlantGroup>) {
+            out.extend((0..self.1).map(|id| helio_mesh_api::RayPlantGroup {
+                id,
+                origin: [f64::from(id) * 10.0, 0.0, 0.0],
+                center: [f64::from(id) * 10.0, 0.0, 0.0],
                 half_extents: [4.0; 3],
-                density: 0.5,
-                crowns: 0.5,
+                count: 1,
             }));
+        }
+        fn plants_of(&self, _: u32, out: &mut Vec<helio_mesh_api::RayPlant>) {
+            out.push(helio_mesh_api::RayPlant { position: [0.0; 3], axes: glam::Mat3::IDENTITY.to_cols_array_2d(), kind: 0 });
         }
     }
 
-    /// The instances of the mesh sets and the canopy's volumes are traced side by side, whichever
-    /// comes first and whichever changes: volumes that come, change or go leave the instances in
-    /// their slots.
+    /// The instances of the mesh sets and the plants are traced side by side, whichever comes first
+    /// and whichever changes: plants that come, change or go leave the instances in their slots.
     #[test]
-    fn volumes_leave_the_sets_instances_traced() {
+    fn plants_leave_the_sets_instances_traced() {
         let Some((device, queue)) = ray_device() else {
             return;
         };
-        for volumes_first in [false, true] {
-            let mut rays = WorldRayScene::new(device.clone(), queue.clone()).unwrap();
+        let want = helio_mesh_api::ImpostorWant::new("tree.mesh", "");
+        want.publish(Some(7));
+        let cards = PlantCards::default();
+        let corner = |x: f32, y: f32| (Vec3::new(x, y, 0.0), glam::Vec2::new(x, y));
+        cards.set(
+            7,
+            Some(Arc::new(crate::plant_cards::PlantCard {
+                words: vec![1, 1, 1, 0, 0, 0, 0, 0],
+                triangles: [[corner(0.0, 0.0), corner(1.0, 0.0), corner(0.0, 1.0)]; 3],
+                reach: 1.0,
+            })),
+        );
+        let offers = |groups| helio_mesh_api::RayPlants(Arc::new(Rows(vec![want.clone()], groups)));
+        for plants_first in [false, true] {
+            let mut rays = WorldRayScene::new(device.clone(), queue.clone(), cards.clone()).unwrap();
+            rays.settings.plant_radius = 1000.0;
             let mut world = World::new();
             let holder = world.spawn();
             let key = BlasKey::Mesh { geometry: 1, sections: vec![(0, 3, true)] };
-            rays.blases.insert(key.clone(), blas(7, 1, BlasState::Built));
+            rays.blases.insert(key.clone(), blas(1 << 40, 1, BlasState::Built));
             let mut template = traced(key, vec![RayInstance::default(); 2], DVec3::ZERO, 1.0);
             (template.template, template.culled) = (true, true);
             rays.entries.insert(holder, Entry { chain: Vec::new(), state: Ok(template) });
-            let source = Arc::new(Boxes(3.into()));
             let owner = world.spawn();
             let mut encoder = device.create_command_encoder(&Default::default());
             // A frame's order, as in `prepare`.
-            let mut frame = |rays: &mut WorldRayScene, world: &World, instances: usize, volumes: usize| {
+            let mut frame = |rays: &mut WorldRayScene, world: &World, instances: usize, plants: usize| {
                 rays.sync_near();
-                rays.sync_canopy(world, &mut encoder);
-                let of_mesh = rays.instances.iter().filter(|i| i.geometry_id == 7).count();
-                assert_eq!((of_mesh, rays.canopy.len()), (instances, volumes), "volumes first: {volumes_first}");
-                assert_eq!(rays.slots.len(), instances + volumes);
-                assert_eq!((rays.instances.len(), rays.masks.len()), (instances + volumes, instances + volumes));
+                rays.sync_plants(world, &mut encoder);
+                let of_mesh = rays.instances.iter().filter(|i| i.geometry_id == 1 << 40).count();
+                assert_eq!((of_mesh, rays.plants.len()), (instances, plants), "plants first: {plants_first}");
+                assert_eq!(rays.slots.len(), instances + plants);
+                assert_eq!((rays.instances.len(), rays.masks.len()), (instances + plants, instances + plants));
                 for (slot, instance) in rays.instances.iter().enumerate() {
                     assert_eq!(rays.table.rows()[instance.custom_data as usize].instance as usize, slot);
                 }
             };
-            if volumes_first {
-                world.insert(owner, CanopyVolumes(source.clone()));
+            if plants_first {
+                world.insert(owner, offers(3));
                 frame(&mut rays, &world, 0, 3);
             }
             rays.near = NearInstances::of(holder, 5);
-            if !volumes_first {
+            if !plants_first {
                 frame(&mut rays, &world, 5, 0);
-                world.insert(owner, CanopyVolumes(source.clone()));
+                world.insert(owner, offers(3));
             }
             for _ in 0..3 {
                 frame(&mut rays, &world, 5, 3);
             }
-            source.0.store(2, std::sync::atomic::Ordering::Relaxed);
+            world.insert(owner, offers(2));
             frame(&mut rays, &world, 5, 2);
             rays.near.invalidate();
             frame(&mut rays, &world, 5, 2);
-            rays.settings.volume_density_scale = 0.0;
+            rays.settings.plant_radius = 0.0;
             frame(&mut rays, &world, 5, 0);
             frame(&mut rays, &world, 5, 0);
         }
+    }
+
+    /// The bricks and the plants share the frame's proxy pool: the bricks' triangles stay theirs when
+    /// the plants' make it grow.
+    #[test]
+    fn the_bricks_keep_their_place_in_the_pool() {
+        let Some((device, queue)) = ray_device() else {
+            return;
+        };
+        let mut rays = WorldRayScene::new(device.clone(), queue.clone(), PlantCards::default()).unwrap();
+        let taken = rays.proxies.open(&device).words.put(&device, &queue, bytemuck::cast_slice(&[9u32; 5])).unwrap();
+        let mut encoder = device.create_command_encoder(&Default::default());
+        rays.ensure_bricks(&mut encoder);
+        let bricks = rays.bricks.clone().unwrap();
+        assert!(bricks.iter().all(|(blas, _)| blas.is_some()));
+        assert_eq!(bricks[0].1.first_index, taken.start + taken.len, "after what was there");
+        for pair in bricks.windows(2) {
+            assert_eq!(pair[1].1.first_index, pair[0].1.first_index + pair[0].1.index_count);
+            assert_eq!(pair[1].1.base_vertex, pair[0].1.base_vertex + pair[0].1.vertex_count);
+        }
+        rays.ensure_bricks(&mut encoder);
+        assert_eq!(rays.bricks.as_ref(), Some(&bricks), "made once");
     }
 
     /// A walk through 60 meshes in 6 km, with their structures streamed and with all of them
@@ -3545,7 +3479,7 @@ mod culling_tests {
             return;
         };
         let scene = |stream| {
-            let mut rays = WorldRayScene::new(device.clone(), queue.clone()).unwrap();
+            let mut rays = WorldRayScene::new(device.clone(), queue.clone(), PlantCards::default()).unwrap();
             rays.settings.culling_radius = 300.0;
             rays.settings.culling_angle = 1f64.to_radians();
             rays.settings.stream_structures = stream;
@@ -3638,7 +3572,7 @@ mod culling_tests {
         let Some((device, queue)) = ray_device() else {
             return;
         };
-        let mut rays = WorldRayScene::new(device.clone(), queue.clone()).unwrap();
+        let mut rays = WorldRayScene::new(device.clone(), queue.clone(), PlantCards::default()).unwrap();
         let vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: None,
             contents: bytemuck::cast_slice(&[0f32, 0., 0., 1., 0., 0., 0., 1., 0.]),

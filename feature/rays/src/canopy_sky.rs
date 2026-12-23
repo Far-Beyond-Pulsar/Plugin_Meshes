@@ -48,7 +48,7 @@
 //! against the closed form and de Pury and Farquhar's constants, and prints these).
 //!
 //! **When.** Built for the primary view of a deferred graph when nothing in the graph publishes an
-//! indirect diffuse (`indirect_occlusion::distance` is `None`): GI's rays meet the canopy volumes
+//! indirect diffuse (`indirect_occlusion::distance` is `None`): GI's rays meet the plants
 //! themselves, and counting both would darken the floor twice. It runs at [`Slot::LightingInputs`] and
 //! writes whole texels: the screen-space term (`indirect_occlusion::TEXTURE`) is its own texture, so the
 //! near occlusion darkens the crowns' returned light too. The project's
@@ -441,7 +441,7 @@ impl RenderPass for CanopySkyPass {
 }
 
 /// Whether the graph being built gets the pass: the primary view of a deferred graph with no indirect
-/// diffuse (which, tracing the canopy volumes, holds this occlusion already).
+/// diffuse (which, tracing the plants, holds this occlusion already).
 pub fn wanted(env: &mut BuildEnv<'_>) -> bool {
     lighting_model(env) == Some(model::DEFERRED)
         && helio_frame_api::view::view_of(env).is_primary()

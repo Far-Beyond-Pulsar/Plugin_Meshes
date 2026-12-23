@@ -16,56 +16,15 @@ use helio_mesh_api::{
     ImpostorMeanRow, ImpostorThumbTexel, IMPOSTOR_MAX_SLOTS, IMPOSTOR_MEAN, IMPOSTOR_MEAN_ROW_BYTES, IMPOSTOR_THUMBS,
     IMPOSTOR_THUMB_TEXELS, IMPOSTOR_THUMB_TEXEL_BYTES,
 };
-use helio_pass_impostor::{AtlasMap, AtlasTexels, ImpostorRuntime, TexelFormat};
+use helio_pass_impostor::{AtlasMap, AtlasTexels, ImpostorRuntime};
 
+use crate::impostor_blocks::decode_texels;
 use crate::virtual_geometry_instances::Output;
 
-/// A map's coarsest stored level as RGBA8 texels (a BC5 map has red and green; the rest are zero), or `None`
-/// when its bytes do not match `width` x `height` x `layers`. The first layer
-/// only: the mean look has no emission.
+/// A map's coarsest stored level as RGBA8 texels, or `None` when its bytes do not match `width` x `height` x
+/// `layers`. The first layer only: the mean look has no emission.
 fn coarsest(map: &AtlasMap, width: u32, height: u32, layers: u32) -> Option<Vec<[u8; 4]>> {
-    let bytes = map.levels.last()?;
-    let layers = layers as usize;
-    let (w, h) = (width as usize, height as usize);
-    match map.format {
-        TexelFormat::Rgba8 => {
-            if bytes.len() != w * h * 4 * layers {
-                return None;
-            }
-            Some(bytes.chunks_exact(4).take(w * h).map(|t| [t[0], t[1], t[2], t[3]]).collect())
-        }
-        TexelFormat::Bc7 | TexelFormat::Bc5 => {
-            let (bw, bh) = (w.div_ceil(4), h.div_ceil(4));
-            if bytes.len() != bw * bh * 16 * layers {
-                return None;
-            }
-            let mut out = vec![[0u8; 4]; w * h];
-            for by in 0..bh {
-                for bx in 0..bw {
-                    let block = &bytes[(by * bw + bx) * 16..][..16];
-                    let mut texels = [0u8; 64];
-                    let two = map.format == TexelFormat::Bc5;
-                    if two {
-                        let mut rg = [0u8; 32];
-                        bcdec_rs::bc5(block, &mut rg, 8, false);
-                        for i in 0..16 {
-                            texels[i * 4] = rg[i * 2];
-                            texels[i * 4 + 1] = rg[i * 2 + 1];
-                        }
-                    } else {
-                        bcdec_rs::bc7(block, &mut texels, 16);
-                    }
-                    for i in 0..16 {
-                        let (x, y) = (bx * 4 + i % 4, by * 4 + i / 4);
-                        if x < w && y < h {
-                            out[y * w + x] = [texels[i * 4], texels[i * 4 + 1], texels[i * 4 + 2], texels[i * 4 + 3]];
-                        }
-                    }
-                }
-            }
-            Some(out)
-        }
-    }
+    decode_texels(map, map.levels.len().checked_sub(1)?, [width, height], layers, [0, 0, width, height])
 }
 
 /// The mean look of an atlas: over every view, and per view of its grid (row-major by the view's cell).

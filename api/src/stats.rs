@@ -80,13 +80,16 @@ pub const RAY_INSTANCES_CULLED: &str = "meshes.ray_instances_culled";
 pub const RAY_STRUCTURES: &str = "meshes.ray_structures";
 pub const RAY_STRUCTURES_DROPPED: &str = "meshes.ray_structures_dropped";
 pub const RAY_INSTANCES_WAITING: &str = "meshes.ray_instances_waiting";
-/// Coarse volumes (`CanopyVolumes`: a forest's canopy, one box a cell) the traced scene holds as the last
-/// TLAS slots; `meshes.ray_instances` counts the meshes alone.
-pub const RAY_CANOPY_VOLUMES: &str = "meshes.ray_canopy_volumes";
 /// Cells of untraced mesh instances the traced scene holds as stand-ins, and those left out for the
 /// project's limit (`mesh_instances.ray_standins`).
 pub const RAY_STANDINS: &str = "meshes.ray_standins";
 pub const RAY_STANDINS_LEFT_OUT: &str = "meshes.ray_standins_left_out";
+/// Groups of plants that are no entities (`RayPlants`: stored foliage, a cell each) the traced scene holds as
+/// the last TLAS slots, the plants in them and the bytes of their corners and pictures;
+/// `meshes.ray_instances` counts the meshes alone.
+pub const RAY_PLANT_GROUPS: &str = "meshes.ray_plant_groups";
+pub const RAY_PLANTS: &str = "meshes.ray_plants";
+pub const RAY_PLANT_BYTES: &str = "meshes.ray_plant_bytes";
 /// Bytes of the virtual-geometry ray proxies a standalone projection holds
 /// (vertices and indices), and the scene budget they live in.
 pub const VG_RAY_PROXY_BYTES: &str = "meshes.vg_ray_proxy_bytes";

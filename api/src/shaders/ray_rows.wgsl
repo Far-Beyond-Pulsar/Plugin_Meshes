@@ -39,8 +39,9 @@ const RAY_INSTANCE_TWO_SIDED: u32 = 4u;
 const RAY_INSTANCE_SKINNED: u32 = 8u;
 // `helio_mesh_api::RAY_INSTANCE_GROUND`: ground foliage grows on.
 const RAY_INSTANCE_GROUND: u32 = 32u;
-// `helio_mesh_api::RAY_INSTANCE_VOLUME`: a coarse volume, met only by rays of `RAY_MASK_VOLUMES`.
-const RAY_INSTANCE_VOLUME: u32 = 64u;
+// `helio_mesh_api::RAY_INSTANCE_CARD`: plants as masked cards over pictures in the proxy pool (`material` their
+// first word).
+const RAY_INSTANCE_CARD: u32 = 64u;
 // `helio_mesh_api::RAY_INSTANCE_CUT`: the drawn surface is a cut chosen by size on screen.
 const RAY_INSTANCE_CUT: u32 = 128u;
 // `helio_mesh_api::RAY_INSTANCE_SPACE_SHIFT`: the row's coordinate space slot.
@@ -81,18 +82,23 @@ fn ray_transform_normal(t: RayTransform, n: vec3<f32>) -> vec3<f32> {
 const RAY_SPACE_GROUP: u32 = 3u;
 const RAY_SPACE_SHARED: u32 = 4u;
 const RAY_SPACE_PRESENT: u32 = 8u;
+// The mask bit of plants' cards (`RAY_INSTANCE_CARD`), which stand in the world's space.
+const RAY_CARD_MASK: u32 = 0x40u;
 
 // The TLAS cull mask of a ray of caster classes `classes` (the frame's ray
-// caster mask: bit 0 casters that never move, bit 1 those that may) in
+// caster mask: bit 0 casters that never move, bit 1 those that may, bit 2 partial ones,
+// which are the plants' cards) in
 // coordinate space `space` (`SceneRay::space`), `entry` that space's
 // `RAY_SPACE_GROUPS` entry (unread for a ray of every space): x the mask (0:
 // no instance of the space is traced), y 1 where the space's group is shared
 // (its candidates are then tested by `ray_instance_space`).
 fn ray_space_cull(classes: u32, space: u32, entry: u32) -> vec2<u32> {
     let c = classes & 3u;
-    if space == 0u { return vec2<u32>(c * 0x55u, 0u); }
+    let cards = select(0u, RAY_CARD_MASK, (classes & 4u) != 0u);
+    if space == 0u { return vec2<u32>(c * 0x15u | cards, 0u); }
     if (entry & RAY_SPACE_PRESENT) == 0u { return vec2<u32>(0u); }
-    return vec2<u32>(c << (2u * (entry & RAY_SPACE_GROUP)), select(0u, 1u, (entry & RAY_SPACE_SHARED) != 0u));
+    let group = entry & RAY_SPACE_GROUP;
+    return vec2<u32>((c << (2u * group)) | select(0u, cards, group == 0u), select(0u, 1u, (entry & RAY_SPACE_SHARED) != 0u));
 }
 
 // `helio_mesh_api::RayEmitter`: an emitting section instance at its stable

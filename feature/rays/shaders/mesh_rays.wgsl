@@ -50,6 +50,9 @@ enable wgpu_ray_query;
 @group(0) @binding(12) var<storage, read> space_groups: array<u32>;
 // The frame's statistics (a stand-in where none are kept).
 @group(0) @binding(10) var<storage, read_write> stats: array<atomic<u32>>;
+// What a nearest-hit stream's rays leave, a word a ray (`Stream::with_origins`;
+// zeroes where the stream has none: an occlusion row holds its own).
+@group(0) @binding(13) var<storage, read> ray_origins: array<u32>;
 // Group 1: the material rows and the texture table for cut-outs' alpha
 // (`helio_mats::vg_alpha`, spliced in before this file, from binding 1).
 
@@ -82,10 +85,11 @@ fn drawn_error() -> f32 {
     return bitcast<f32>(trace.info.z);
 }
 
-// The same for occlusion row `row`, whose ray may leave a hit instead (it names
-// its surface): that is on the traced copy itself, not on a drawn surface.
-fn drawn_error_of(row: SceneHit) -> f32 {
-    return select(0.0, drawn_error(), scene_hit_origin(row) == SCENE_ORIGIN_SURFACE);
+// The same for a ray whose origin word is `origin`. It may leave a hit instead
+// (it names its surface): that is on the traced copy itself, not on a drawn
+// surface.
+fn drawn_error_from(origin: u32) -> f32 {
+    return select(MESH_RAY_LEAVES_NONE, drawn_error(), origin == SCENE_ORIGIN_SURFACE);
 }
 
 // The nearest surface along `ray` from `start` up to `reach`. Sheets are
@@ -137,8 +141,9 @@ fn mesh_rays_nearest(@builtin(global_invocation_id) id: vec3<u32>) {
     if cull.x == 0u { return; }
     let reach = scene_hit_reach(ray, hits[row]);
     let seed = ray_seed(row);
-    // A nearest-hit row does not say what its ray leaves; most leave a pixel.
-    let drawn = drawn_error();
+    var origin = 0u;
+    if row < arrayLength(&ray_origins) { origin = ray_origins[row]; }
+    let drawn = drawn_error_from(origin);
     var start = 0.0;
     for (var restart = 0u; start < reach; restart++) {
         let c = nearest_from(ray, cull, start, reach, seed, drawn);
@@ -185,7 +190,7 @@ fn mesh_rays_occlusion(@builtin(global_invocation_id) id: vec3<u32>) {
     if held.t > 0.0 { return; }
     let cull = mesh_ray_cull(ray);
     if cull.x == 0u { return; }
-    let res = mesh_ray_through_from(ray, ray_seed(row), cull, drawn_error_of(held));
+    let res = mesh_ray_through_from(ray, ray_seed(row), cull, drawn_error_from(scene_hit_origin(held)));
     if res.cut { count_cut(); }
     // Nothing of the meshes on the way: the row stays as it is.
     if all(res.through >= vec3<f32>(1.0)) { return; }
