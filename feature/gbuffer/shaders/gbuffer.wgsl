@@ -176,11 +176,11 @@ fn decode_snorm8x4(packed: u32) -> vec3<f32> {
 // `slot` is per-instance vertex data, which every backend offsets by the
 // indirect draw's `first_instance` (`helio_pass_gbuffer::draw_slots`).
 @vertex
-fn vs_main(v: Vertex, @location(15) slot: u32, @builtin(vertex_index) vertex_index: u32) -> VertexOutput {
+fn vs_main(v: Vertex, @location(15) slot: u32, @location(14) pool_vertex: u32) -> VertexOutput {
     let identity = mat4x4<f32>(
         vec4<f32>(1.0, 0.0, 0.0, 0.0), vec4<f32>(0.0, 1.0, 0.0, 0.0),
         vec4<f32>(0.0, 0.0, 1.0, 0.0), vec4<f32>(0.0, 0.0, 0.0, 1.0));
-    var out = mesh_vertex(v, instance_data[compacted_indices[slot]], vertex_index, identity, identity);
+    var out = mesh_vertex(v, instance_data[compacted_indices[slot]], pool_vertex, identity, identity);
     if globals.debug_mode == MESH_DEBUG_SWITCH_BAND {
         out.chain = bitcast<u32>(mesh_switch_ratio_of(instance_data[compacted_indices[slot]]));
     } else if MESH_DISSOLVE_BAND > 0.0 {
@@ -195,11 +195,11 @@ fn vs_main(v: Vertex, @location(15) slot: u32, @builtin(vertex_index) vertex_ind
 // mapped by its chain's composed matrix (this frame's and last frame's, for
 // its motion).
 @vertex
-fn vs_occurrence(v: Vertex, @location(15) slot: u32, @builtin(vertex_index) vertex_index: u32) -> VertexOutput {
+fn vs_occurrence(v: Vertex, @location(15) slot: u32, @location(14) pool_vertex: u32) -> VertexOutput {
     let chain_index = occurrence_chains[slot];
     let chain = portal_chains[chain_index];
     var out = mesh_vertex(
-        v, instance_data[compacted_indices[slot]], vertex_index,
+        v, instance_data[compacted_indices[slot]], pool_vertex,
         chain.content_to_drawn, chain.prev_content_to_drawn);
     out.chain = chain_index;
     out.moving = select(out.moving, 1u, portal_chain_moved(chain));
@@ -224,14 +224,14 @@ fn mesh_switch_ratio_of(inst: GpuInstanceData) -> f32 {
 fn mesh_vertex(
     v: Vertex,
     inst: GpuInstanceData,
-    vertex_index: u32,
+    pool_vertex: u32,
     map: mat4x4<f32>,
     prev_map: mat4x4<f32>,
 ) -> VertexOutput {
     // A skinned instance's vertex from the skin cache (its pose this frame
     // and last); a rigid one's as it is.
     let skinned = mesh_skinned_vertex(
-        inst, vertex_index, v.position, decode_snorm8x4(v.normal), decode_snorm8x4(v.tangent));
+        inst, pool_vertex, v.position, decode_snorm8x4(v.normal), decode_snorm8x4(v.tangent));
     let local_position = skinned.position;
     let local_normal = skinned.normal;
     let local_tangent = skinned.tangent;

@@ -95,7 +95,10 @@ pub use draw_segments::{
     front_face, DrawSegment, DrawSegments, ShadingBucket, RASTER_FLAG_REVERSED_WINDING,
 };
 #[cfg(feature = "gpu")]
-pub use draw_slots::{DrawSlots, DRAW_SLOT_LAYOUT, DRAW_SLOT_LOCATION};
+pub use draw_slots::{
+    draw_vertices, identity_buffer, DrawSlots, DRAW_SLOT_LAYOUT, DRAW_SLOT_LOCATION,
+    DRAW_VERTEX_LAYOUT, DRAW_VERTEX_LOCATION,
+};
 #[cfg(feature = "gpu")]
 pub use emitters::{
     EmitterShapeKey, EmitterTable, RayEmitter, RayEmitterShape, RayEmitters, RAY_EMITTERS,
@@ -150,9 +153,9 @@ pub use representation::{
 #[cfg(feature = "gpu")]
 pub use rows::{
     RenderGroupRow, SkinCacheRow, SkinnedVertex, StaticObjectRow, BONE_PALETTE, CLASSIC_SUPPRESSED,
-    MESH_INDICES, MESH_VERTICES, OBJECTS_MOVED, OBJECTS_STRUCTURE, RENDER_GROUPS,
-    SKELETAL_BONE_PALETTE, SKELETAL_SKIN_VERTICES, SKIN_CACHE, SKIN_CACHE_ROWS, SKIN_VERTICES,
-    STATIC_OBJECTS, STATIC_OBJECT_OWNERS, VG_INSTANCES, VG_INSTANCE_ROWS,
+    MESH_INDICES, MESH_POOL_VERTICES, MESH_VERTICES, OBJECTS_MOVED, OBJECTS_STRUCTURE,
+    RENDER_GROUPS, SKELETAL_BONE_PALETTE, SKELETAL_SKIN_VERTICES, SKIN_CACHE, SKIN_CACHE_ROWS,
+    SKIN_VERTICES, STATIC_OBJECTS, STATIC_OBJECT_OWNERS, VG_INSTANCES, VG_INSTANCE_ROWS,
 };
 #[cfg(feature = "gpu")]
 pub use shadow_proxies::{

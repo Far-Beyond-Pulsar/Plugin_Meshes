@@ -246,6 +246,38 @@ fn the_skin_cache_poses_settles_and_skips_unchanged_poses() {
     assert_eq!(rows[instance.index() as usize], SkinCacheRow::default());
 }
 
+/// The drawers find a posed vertex by its number in the mesh pool, wherever in
+/// the pool its mesh is.
+#[test]
+fn every_skinned_vertex_of_the_pool_has_its_number() {
+    let Some((device, queue)) = device() else {
+        eprintln!("skipping: no GPU adapter available");
+        return;
+    };
+    let frame = Frame {
+        device: device.clone(),
+        queue: queue.clone(),
+    };
+    let mut world = mirrored_world(&device, &queue);
+    let mut cache = SkinCache::new(device.clone());
+    let mut large = skinned_mesh([Mat4::IDENTITY; 2]);
+    let held = cache.pool_vertices().size() as usize / 4;
+    large.vertices = vec![large.vertices[0]; held].into();
+    large.skin_vertices = vec![large.skin_vertices[0]; held].into();
+    large.geometry_key = MeshGeometryKey(8);
+    let first = world.spawn();
+    world.insert(first, large);
+    frame.update(&world, &mut cache);
+    let last = world.spawn();
+    world.insert(last, skinned_mesh([Mat4::IDENTITY; 2]));
+    frame.update(&world, &mut cache);
+
+    let range = cache.instance(last).expect("resident");
+    let end = range.mesh_vertex + range.vertex_count;
+    assert!(end as usize > held, "past what the cache numbered at first");
+    assert!(cache.pool_vertices().size() >= u64::from(end) * 4);
+}
+
 /// With a view, an instance off-screen and past the traced range is not
 /// skinned (and its pose is kept for when it is wanted); wanted again it is
 /// skinned that frame with no motion; unwanted for long it leaves the

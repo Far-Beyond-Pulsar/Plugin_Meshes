@@ -300,8 +300,13 @@ pub struct SkinCacheFrame {
     pub moved: Vec<Entity>,
 }
 
+fn pool_vertices(device: &wgpu::Device, len: u32) -> wgpu::Buffer {
+    helio_mesh_api::identity_buffer(device, "Mesh pool vertices", len)
+}
+
 /// The cache's buffers as the frame's scene buffers
-/// ([`helio_mesh_api::SKIN_CACHE`], [`helio_mesh_api::SKIN_CACHE_ROWS`]),
+/// ([`helio_mesh_api::SKIN_CACHE`], [`helio_mesh_api::SKIN_CACHE_ROWS`],
+/// [`helio_mesh_api::MESH_POOL_VERTICES`]),
 /// shared with the derivation that publishes them ([`SkinCacheBuffers`]).
 type Published = Arc<Mutex<Vec<(BufferKey, BufferHandle)>>>;
 
@@ -319,6 +324,8 @@ pub struct SkinCache {
     row_values: Vec<SkinCacheRow>,
     rows_stale: Option<(u32, u32)>,
     cache_usage: wgpu::BufferUsages,
+    /// [`helio_mesh_api::MESH_POOL_VERTICES`].
+    pool_vertices: wgpu::Buffer,
     entries: HashMap<Entity, Entry>,
     cursor: Option<ChangeCursor>,
     changes: Vec<ComponentChange>,
@@ -446,6 +453,7 @@ impl SkinCache {
         let passes = [(); 2].map(|()| SkinPass::new(&device));
         let [own_pass, shared_pass] = passes;
         let reach = reach_buffer(&device, 1);
+        let pool_vertices = pool_vertices(&device, INITIAL_VERTICES);
         let this = Self {
             device,
             pipeline,
@@ -460,6 +468,7 @@ impl SkinCache {
             row_values: vec![SkinCacheRow::default(); 64],
             rows_stale: None,
             cache_usage,
+            pool_vertices,
             entries: HashMap::new(),
             cursor: None,
             changes: Vec::new(),
@@ -522,6 +531,12 @@ impl SkinCache {
     /// meshes' tracer reads skinned triangles from).
     pub fn buffer(&self) -> &wgpu::Buffer {
         &self.cache
+    }
+
+    /// The numbers of the mesh pool's vertices the drawers read
+    /// ([`helio_mesh_api::MESH_POOL_VERTICES`]).
+    pub fn pool_vertices(&self) -> &wgpu::Buffer {
+        &self.pool_vertices
     }
 
     /// The instance table ([`SkinCacheRow`] by entity row).
@@ -779,6 +794,7 @@ impl SkinCache {
         self.posed_last = posed;
         self.shrink(encoder, &mut out);
         self.upload_rows(queue);
+        self.number_pool_vertices();
         self.dispatch(store, queue, encoder);
         self.publish();
         out
@@ -1317,6 +1333,17 @@ impl SkinCache {
         Some(at)
     }
 
+    /// Number the mesh pool's vertices up to the end of what this frame skins.
+    fn number_pool_vertices(&mut self) {
+        let jobs = self.jobs.iter().chain(&self.shared_jobs);
+        let end = jobs.map(|job| job.mesh_vertex + job.count).max();
+        let end = end.unwrap_or(0);
+        if u64::from(end) * 4 > self.pool_vertices.size() {
+            self.pool_vertices = pool_vertices(&self.device, end.next_power_of_two());
+            self.epoch += 1;
+        }
+    }
+
     /// Set instance table row `row`; [`Self::upload_rows`] brings it to the
     /// GPU.
     fn write_row(&mut self, row: u32, value: SkinCacheRow) {
@@ -1426,6 +1453,10 @@ impl SkinCache {
                 handle(&self.rows, ROW_BYTES),
             ),
             (
+                helio_mesh_api::MESH_POOL_VERTICES.key(),
+                handle(&self.pool_vertices, 4),
+            ),
+            (
                 helio_mesh_api::SKIN_SHADOW_REACH.key(),
                 handle(&self.reach, REACH_ENTRY_BYTES),
             ),
@@ -1436,7 +1467,8 @@ impl SkinCache {
     pub fn bytes(&self) -> u64 {
         let staging = self.reach_staging.as_ref().map_or(0, |b| b.size());
         let shared = self.shared_palette.size();
-        self.cache.size() + self.rows.size() + self.reach.size() + staging + shared
+        let numbers = self.pool_vertices.size();
+        self.cache.size() + self.rows.size() + self.reach.size() + staging + shared + numbers
     }
 
     /// Add this frame's cache stats (`helio_mesh_api::stats`) to `stats`.
