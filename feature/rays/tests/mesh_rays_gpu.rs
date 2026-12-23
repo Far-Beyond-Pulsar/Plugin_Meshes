@@ -5495,7 +5495,7 @@ fn an_idle_stream_keeps_no_pool_that_grew() {
             .poll(wgpu::PollType::wait_indefinitely())
             .unwrap();
         gpu.device.generate_allocator_report().map(|report| {
-            let named = |a: &&wgpu::AllocationReport| a.name.contains(LABEL);
+            let named = |a: &&wgpu::wgt::AllocationReport| a.name.contains(LABEL);
             report.allocations.iter().filter(named).count()
         })
     };
