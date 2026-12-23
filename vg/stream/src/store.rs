@@ -111,7 +111,7 @@ impl VgAssetHandle {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct VgPoolStats {
     pub resident_pages: u32,
     pub root_pages_resident: u32,
@@ -125,7 +125,11 @@ pub struct VgPoolStats {
     pub failures: u64,
     /// Pages whose CPU bytes are tracked by SceneDB `Residency`.
     pub cpu_tracked_pages: u32,
-    pub feedback_overflows: u64,
+    /// Pages the cut needs that are not in the pool, after the last update.
+    pub waiting_pages: u32,
+    /// The largest error on screen still waiting for its page, as a multiple of
+    /// the threshold it may reach (0 when none waits).
+    pub waiting_error: f32,
 }
 
 struct Pending {
@@ -150,7 +154,6 @@ pub struct VgAssetStore {
     staging: wgpu::Buffer,
     pending: Option<Pending>,
     content_version: u64,
-    feedback_overflows: u64,
     largest: GpuAssetHeader,
     /// Whether [`Self::poll_feedback`] polls the device itself.
     polls_device: bool,
@@ -214,13 +217,8 @@ impl VgAssetStore {
             0,
             &vec![0u8; (quant.size as usize).min(1 << 20)],
         );
-        let fb_layout = FeedbackLayout::new(cfg.request_capacity.max(1), page_cap);
+        let fb_layout = FeedbackLayout::new(page_cap);
         let feedback = GrowBuf::new(device, "vg-stream feedback", fb_layout.total_bytes());
-        queue.write_buffer(
-            &feedback.buffer,
-            0,
-            bytemuck::cast_slice(&fb_layout.initial_words()),
-        );
         let staging = make_staging(device, fb_layout.total_bytes());
         Self {
             device: device.clone(),
@@ -238,7 +236,6 @@ impl VgAssetStore {
             staging,
             pending: None,
             content_version: 1,
-            feedback_overflows: 0,
             largest: GpuAssetHeader::default(),
             polls_device: true,
         }
@@ -359,12 +356,7 @@ impl VgAssetStore {
         }
         let l = self.fb_layout;
         encoder.copy_buffer_to_buffer(&self.feedback.buffer, 0, &self.staging, 0, l.total_bytes());
-        encoder.clear_buffer(&self.feedback.buffer, 0, Some(4));
-        encoder.clear_buffer(
-            &self.feedback.buffer,
-            u64::from(l.request_bits_offset_words()) * 4,
-            Some(u64::from(l.bits_words) * 12),
-        );
+        encoder.clear_buffer(&self.feedback.buffer, 0, Some(l.total_bytes()));
         let (tx, rx) = mpsc::channel();
         self.pending = Some(Pending {
             rx,
@@ -428,10 +420,7 @@ impl VgAssetStore {
                 };
                 self.staging.unmap();
                 self.pending = None;
-                let fb = feedback::decode(&words, layout, self.core.page_alloc.capacity());
-                if fb.overflowed {
-                    self.feedback_overflows += 1;
-                }
+                let fb = feedback::decode(&words, self.core.page_alloc.capacity());
                 self.core.ingest(&fb);
                 true
             }
@@ -505,15 +494,10 @@ impl VgAssetStore {
                 bytemuck::cast_slice(self.core.table()),
             );
         }
-        let want = FeedbackLayout::new(self.fb_layout.list_capacity, page_cap);
-        if want.bits_words > self.fb_layout.bits_words {
+        let want = FeedbackLayout::new(page_cap);
+        if want.words > self.fb_layout.words {
             self.fb_layout = want;
             self.feedback.recreate(d, want.total_bytes());
-            q.write_buffer(
-                &self.feedback.buffer,
-                0,
-                bytemuck::cast_slice(&want.initial_words()),
-            );
             self.staging = make_staging(d, want.total_bytes());
             self.pending = None; // layout changed under it
         }
@@ -647,7 +631,8 @@ impl VgAssetStore {
             evictions: s.evictions,
             failures: s.failures,
             cpu_tracked_pages: self.core.cached_pages() as u32,
-            feedback_overflows: self.feedback_overflows,
+            waiting_pages: s.waiting_pages,
+            waiting_error: s.waiting_class.map_or(0.0, feedback::class_error),
         }
     }
 
@@ -719,15 +704,13 @@ impl VgAssetStore {
 }
 
 /// What to record to read the feedback buffer back: a copy of the whole
-/// buffer into `staging`, then clearing the counter word and the request
-/// bits (`clears` are `(byte offset, byte size)`). Returned by
+/// buffer (its first `bytes`) into `staging`, then clearing it. Returned by
 /// [`VgAssetStore::begin_feedback_readback`] for callers that record into
 /// something other than a bare `wgpu::CommandEncoder` (the render graph).
 pub struct FeedbackReadbackPlan {
     pub src: wgpu::Buffer,
     pub staging: wgpu::Buffer,
     pub bytes: u64,
-    pub clears: [(u64, u64); 2],
 }
 
 impl VgAssetStore {
@@ -744,13 +727,6 @@ impl VgAssetStore {
             src: self.feedback.buffer.clone(),
             staging: self.staging.clone(),
             bytes: l.total_bytes(),
-            clears: [
-                (0, 4),
-                (
-                    u64::from(l.request_bits_offset_words()) * 4,
-                    u64::from(l.bits_words) * 12,
-                ),
-            ],
         };
         let (tx, rx) = mpsc::channel();
         self.pending = Some(Pending {

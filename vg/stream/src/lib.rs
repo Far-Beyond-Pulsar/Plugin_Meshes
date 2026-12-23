@@ -20,7 +20,7 @@
 //! Frame protocol:
 //! ```text
 //! store.update();                                  // before encoding passes
-//! ... cull/raster passes bind store buffers and call vg_request_page ...
+//! ... cull/raster passes bind store buffers and call vg_want_page ...
 //! store.record_feedback_readback(&mut encoder);    // after the cull dispatches
 //! queue.submit(..); store.after_submit();
 //! ```
@@ -168,15 +168,15 @@ mod tests {
     fn wgsl_prelude_validates_with_helpers_used() {
         let src = format!(
             "{}\n@compute @workgroup_size(1) fn main() {{
-                let s = vg_use_or_request_page(3u);
+                let s = vg_use_page(3u, 2.0);
                 if (s != VG_PAGE_NOT_RESIDENT) {{
                     let c = vg_load_cluster(s, 0u);
-                    vg_touch_page(u32(c.self_error));
+                    vg_want_page(u32(c.self_error), 0.5);
                 }}
                 let r = vg_asset_headers[0].root_node + vg_node_base(0u) + vg_group_ref_base(0u)
                     + vg_page_base(0u) + select(0u, 1u, vg_asset_ready(0u))
                     + vg_global_page(0u, vg_group_refs[0]) + vg_nodes[0].children.x;
-                vg_request_page(r);
+                vg_want_page(r, 4.0);
             }}",
             prelude_wgsl(0, 0)
         );

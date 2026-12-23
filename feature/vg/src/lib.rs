@@ -398,9 +398,7 @@ impl RenderPass for VgStreamEndPass {
         };
         let mut rec = ctx.graphics_cmds();
         rec.copy_buffer_to_buffer(&plan.src, 0, &plan.staging, 0, plan.bytes);
-        for (offset, size) in plan.clears {
-            rec.clear_buffer(&plan.src, offset, Some(size));
-        }
+        rec.clear_buffer(&plan.src, 0, Some(plan.bytes));
         Ok(())
     }
 }
