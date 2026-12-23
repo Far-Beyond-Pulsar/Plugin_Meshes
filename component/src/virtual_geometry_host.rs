@@ -567,14 +567,6 @@ impl VirtualGeometryHost {
         }
     }
 
-    /// Each content some instance wants virtual geometry for, with one of
-    /// those instances: one step a content.
-    fn wanted_contents(&self) -> impl Iterator<Item = (u128, Entity)> + '_ {
-        self.wanted_by_content
-            .iter()
-            .filter_map(|(&content, entities)| Some((content, *entities.iter().next()?)))
-    }
-
     /// Whether [`Self::apply`] has geometry to swap.
     pub fn has_swaps(&self) -> bool {
         !self.swaps.is_empty()
@@ -1131,7 +1123,7 @@ fn display_name(mesh: &MeshAssetPath, content: u128) -> String {
 
 /// The `.vgeo` attribute records of `vertices` (`helio_vg_format::attr_record`).
 /// Only the preparation builds them (`Build::run`); a game never does.
-#[cfg(feature = "prepare")]
+#[cfg(any(test, feature = "prepare"))]
 fn attribute_bytes(vertices: &[PackedVertex]) -> Vec<u8> {
     vertices
         .iter()
@@ -1822,6 +1814,49 @@ mod tests {
         // Nothing changed: nothing to do.
         host.follow(&world);
         assert!(host.changes.is_empty());
+    }
+
+    /// A frame looks at each wanted content once, however many instances
+    /// share it, and the index follows instances changing and leaving.
+    #[test]
+    fn the_wanted_contents_are_one_entry_a_content() {
+        let mut world = World::new();
+        let entities: Vec<Entity> = (0..200u128)
+            .map(|i| {
+                let entity = world.spawn();
+                world.insert(entity, vg_mesh(7 + i % 2, true));
+                entity
+            })
+            .collect();
+        let mut host = VirtualGeometryHost::new();
+        host.follow(&world);
+        let contents = |host: &VirtualGeometryHost| {
+            let wanted = |e: &Entity| host.instances[e].wanted;
+            let mut found: Vec<u128> = host
+                .contents
+                .iter()
+                .filter(|(_, c)| c.entities.iter().any(wanted))
+                .map(|(&content, _)| content)
+                .collect();
+            found.sort_unstable();
+            found
+        };
+        assert_eq!(contents(&host), vec![7, 8]);
+
+        // Every instance of content 8 goes: some removed, the rest off.
+        for (i, &entity) in entities.iter().enumerate().skip(1).step_by(2) {
+            if i < 100 {
+                world.remove::<StaticMeshComponent>(entity);
+            } else {
+                world
+                    .get_mut::<StaticMeshComponent>(entity)
+                    .unwrap()
+                    .virtual_geometry = false;
+            }
+        }
+        host.follow(&world);
+        assert_eq!(contents(&host), vec![7]);
+        assert_eq!(host.contents[&7].entities.len(), 100);
     }
 
     /// A content streams while an instance wants it and is released with the
