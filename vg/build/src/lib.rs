@@ -19,6 +19,7 @@
 //! sum and never a safety factor. The simplifier's own estimate only steers
 //! the collapses.
 
+pub mod batch;
 mod cluster;
 mod dag;
 mod deviation;

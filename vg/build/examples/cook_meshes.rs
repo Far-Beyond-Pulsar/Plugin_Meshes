@@ -1,80 +1,219 @@
-//! Cooks the virtual geometry of `.mesh` files from the command line: profiles the builder.
+//! Prepares the virtual geometry of `.mesh` files from the command line, as
+//! the editor does when it opens them: the cluster data goes into the file,
+//! which the editor then reads as is.
+//!
+//! ```text
+//! cook_meshes [options] <file or folder>...
+//!   --list         only say what each file needs
+//!   --force        also files whose cluster data is current
+//!   --every        also meshes whose settings do not ask for virtual geometry
+//!   --threads N    worker threads (default: all but two)
+//!   --memory-gib G most memory the builds may take together (default: half of what is free)
+//!   --profile      one at a time, with the time, processor time and memory of each stage
+//!   --out DIR      write `.vgeo` files there and leave the meshes alone
+//! ```
+//!
+//! Files are done largest first, as many at once as the memory allows. A file is
+//! replaced only when its cluster data is complete, so stopping loses nothing
+//! but the builds under way; run it again to go on.
+
 use helio_vg_build::*;
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
+#[path = "support/mesh_file.rs"]
+mod mesh_file;
 #[path = "support/process.rs"]
 mod process;
 
-fn main() {
-    let mut threads = 0usize;
-    let mut out: Option<std::path::PathBuf> = None;
-    let mut files = Vec::new();
+use mesh_file::Head;
+
+#[derive(Default)]
+struct Options {
+    list: bool,
+    force: bool,
+    every: bool,
+    profile: bool,
+    threads: Option<usize>,
+    memory: Option<f64>,
+    out: Option<PathBuf>,
+    paths: Vec<PathBuf>,
+}
+
+fn options() -> Result<Options, String> {
+    let mut o = Options::default();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
+        let mut value = || args.next().ok_or(format!("{a} needs a value"));
         match a.as_str() {
-            "--threads" => threads = args.next().unwrap().parse().unwrap(),
-            "--out" => out = Some(args.next().unwrap().into()),
-            _ => files.push(std::path::PathBuf::from(a)),
+            "--list" => o.list = true,
+            "--force" => o.force = true,
+            "--every" => o.every = true,
+            "--profile" => o.profile = true,
+            "--threads" => o.threads = Some(value()?.parse().map_err(|_| "--threads: a number")?),
+            "--memory-gib" => o.memory = Some(value()?.parse().map_err(|_| "--memory-gib: a number")?),
+            "--out" => o.out = Some(value()?.into()),
+            _ if a.starts_with("--") => return Err(format!("unknown option {a}")),
+            _ => o.paths.push(a.into()),
         }
     }
-    rayon::ThreadPoolBuilder::new().num_threads(threads).build_global().unwrap();
+    if o.paths.is_empty() {
+        return Err("no file or folder given".into());
+    }
+    Ok(o)
+}
+
+fn find(path: &Path, out: &mut Vec<PathBuf>) {
+    if path.is_dir() {
+        let mut entries: Vec<PathBuf> =
+            std::fs::read_dir(path).into_iter().flatten().flatten().map(|e| e.path()).collect();
+        entries.sort();
+        for e in entries {
+            if e.is_dir() || e.extension().is_some_and(|x| x == "mesh") {
+                find(&e, out);
+            }
+        }
+    } else {
+        out.push(path.into());
+    }
+}
+
+fn name(path: &Path) -> String {
+    path.file_stem().unwrap_or_default().to_string_lossy().into_owned()
+}
+
+/// Builds one file; what to say about it.
+fn cook(path: &Path, head: &Head, o: &Options) -> Result<String, String> {
+    let started = Instant::now();
+    let mesh = head.load(path)?;
+    let input = MeshInput {
+        positions: &mesh.positions,
+        attributes: &mesh.attributes,
+        attribute_stride: helio_vg_format::ATTR_STRIDE as usize,
+        indices: &mesh.indices,
+        tri_material: &mesh.materials,
+    };
+    let loaded = started.elapsed().as_secs_f64();
+    let options = BuildOptions { content_id: head.content, resident_levels: 2 };
+    let mut stages: BTreeMap<Stage, (f64, f64)> = BTreeMap::new();
+    let begin = (Instant::now(), process::cpu_seconds());
+    let mut last = begin;
+    let built = build_vgeo_observed(&input, &options, &mut |stage| {
+        let now = (Instant::now(), process::cpu_seconds());
+        let sum = stages.entry(stage).or_default();
+        sum.0 += (now.0 - last.0).as_secs_f64();
+        sum.1 += now.1 - last.1;
+        last = now;
+    });
+    let wall = begin.0.elapsed().as_secs_f64();
+    let triangles = head.indices / 3;
+    let mut said = format!("{triangles} triangles, {wall:.2} s, {:.0} a second", triangles as f64 / wall);
+    if o.profile {
+        let cpu = last.1 - begin.1;
+        said += &format!(
+            "; loaded in {loaded:.2} s; {cpu:.1} s of processor time, {:.1} cores; peak {} MiB so far, {} MiB expected",
+            cpu / wall,
+            process::peak_bytes() >> 20,
+            batch::build_memory(triangles, head.vertices) >> 20,
+        );
+        for (stage, (w, c)) in &stages {
+            said += &format!("\n    {:9}{w:8.2} s {:5.1} cores", format!("{stage:?}"), c / w.max(1e-9));
+        }
+    }
+    let bytes = built.map_err(|e| format!("{e} ({said})"))?;
+    drop(mesh);
+    match &o.out {
+        Some(folder) => {
+            let to = folder.join(name(path)).with_extension("vgeo");
+            std::fs::write(&to, &bytes).map_err(|e| format!("{}: {e}", to.display()))?;
+        }
+        None => head.store(path, &bytes)?,
+    }
+    Ok(format!("{} KiB; {said}", bytes.len() >> 10))
+}
+
+fn main() -> std::process::ExitCode {
+    let o = match options() {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("cook_meshes: {e}; the options are at the top of examples/cook_meshes.rs");
+            return 2.into();
+        }
+    };
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let threads = o.threads.unwrap_or(cores.saturating_sub(2)).max(1);
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build_global()
+        .expect("the only pool");
+    if let Some(out) = &o.out {
+        if let Err(e) = std::fs::create_dir_all(out) {
+            eprintln!("cook_meshes: {}: {e}", out.display());
+            return 2.into();
+        }
+    }
+    let mut files = Vec::new();
+    for p in &o.paths {
+        find(p, &mut files);
+    }
+    let failed = AtomicUsize::new(0);
+    let fail = |path: &Path, why: &str| {
+        failed.fetch_add(1, Ordering::Relaxed);
+        println!("FAILED {}: {why}", name(path));
+    };
+    let mut work: Vec<(PathBuf, Head)> = Vec::new();
+    let (mut current, mut unasked) = (0, 0);
     for path in files {
-        let t0 = Instant::now();
-        let bytes = std::fs::read(&path).unwrap();
-        assert_eq!(&bytes[0..4], b"PMSH");
-        assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 5);
-        let u = |o: usize| u64::from_le_bytes(bytes[o..o + 8].try_into().unwrap()) as usize;
-        let (nv, ni, meta) = (u(8), u(16), u(40));
-        let content = [u(24) as u64, u(32) as u64];
-        let v0 = 56 + 25;
-        let i0 = v0 + nv * 40;
-        let m0 = i0 + ni * 4;
-        let f = |o: usize| f32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
-        let w = |o: usize| u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
-        let mut positions = Vec::with_capacity(nv);
-        let mut attributes = Vec::with_capacity(nv * 16);
-        for i in 0..nv {
-            let o = v0 + i * 40;
-            positions.push([f(o), f(o + 4), f(o + 8)]);
-            let q = |x: f32| f32::from((x.clamp(0.0, 1.0) * 65535.0).round() as u16) / 65535.0;
-            attributes.extend_from_slice(&helio_vg_format::attr_record(
-                w(o + 32), w(o + 36), f(o + 12), [f(o + 16), f(o + 20)], [q(f(o + 24)), q(f(o + 28))],
-            ));
-        }
-        let indices: Vec<u32> = (0..ni).map(|i| w(i0 + i * 4)).collect();
-        let json: serde_json::Value = serde_json::from_slice(&bytes[m0..m0 + meta]).unwrap();
-        let mut mat = vec![0u32; ni / 3];
-        for (k, s) in json[0].as_array().unwrap().iter().enumerate() {
-            let a = s["first_index"].as_u64().unwrap() as usize / 3;
-            let n = s["index_count"].as_u64().unwrap() as usize / 3;
-            mat[a..a + n].fill(k as u32);
-        }
-        drop(bytes);
-        let input = MeshInput { positions: &positions, attributes: &attributes, attribute_stride: 16, indices: &indices, tri_material: &mat };
-        let load = t0.elapsed().as_secs_f64();
-        let mut stages: BTreeMap<Stage, (f64, f64)> = BTreeMap::new();
-        let start = (Instant::now(), process::cpu_seconds());
-        let mut last = start;
-        let r = build_vgeo_observed(&input, &BuildOptions { content_id: content, resident_levels: 2 }, &mut |s| {
-            let now = (Instant::now(), process::cpu_seconds());
-            let e = stages.entry(s).or_default();
-            e.0 += (now.0 - last.0).as_secs_f64();
-            e.1 += now.1 - last.1;
-            last = now;
-        });
-        let name = path.file_stem().unwrap().to_string_lossy().into_owned();
-        let wall = start.0.elapsed().as_secs_f64();
-        let cpu = process::cpu_seconds() - start.1;
-        println!("{name}: {} tris, load {load:.2} s, build {wall:.2} s, cpu {cpu:.1} s ({:.1} cores), {:.0} tris/s, peak {} MiB, {}",
-            ni / 3, cpu / wall, ni as f64 / 3.0 / wall, process::peak_bytes() >> 20,
-            match &r { Ok(b) => format!("{} KiB", b.len() >> 10), Err(e) => format!("{e}") });
-        for (s, (w, c)) in &stages {
-            println!("    {:10} {w:8.2} s wall {c:8.1} s cpu {:5.1} cores", format!("{s:?}"), c / w.max(1e-9));
-        }
-        if let (Ok(b), Some(d)) = (&r, &out) {
-            std::fs::create_dir_all(d).unwrap();
-            std::fs::write(d.join(format!("{name}.vgeo")), b).unwrap();
+        match Head::read(&path) {
+            Err(e) => fail(&path, &e),
+            Ok((_, true)) if !o.force => current += 1,
+            Ok((head, _)) if head.translucent => println!("left {}: translucent surfaces stay classic", name(&path)),
+            Ok((head, _)) if !head.wants_virtual_geometry && !o.every => unasked += 1,
+            Ok((head, _)) if head.indices < 3 => println!("left {}: no triangles", name(&path)),
+            Ok((head, _)) => work.push((path, head)),
         }
     }
+    let costs: Vec<u64> =
+        work.iter().map(|(_, h)| batch::build_memory(h.indices / 3, h.vertices)).collect();
+    let budget = match o.memory {
+        Some(g) => (g * (1u64 << 30) as f64) as u64,
+        None => process::free_bytes().map_or(8 << 30, |b| b / 2),
+    };
+    let triangles: usize = work.iter().map(|w| w.1.indices / 3).sum();
+    println!(
+        "{} meshes to do ({triangles} triangles), {current} are current, {unasked} do not ask for virtual geometry; {threads} threads, {:.1} GiB",
+        work.len(),
+        budget as f64 / (1u64 << 30) as f64
+    );
+    if o.list {
+        for ((path, head), cost) in work.iter().zip(&costs) {
+            println!("{}: {} triangles, about {} MiB", name(path), head.indices / 3, cost >> 20);
+        }
+        return 0.into();
+    }
+    let started = Instant::now();
+    let done = AtomicUsize::new(0);
+    let at_once = if o.profile { 1 } else { threads.div_ceil(2) };
+    let too_large = batch::run_within(&costs, budget, at_once, |i| {
+        let (path, head) = &work[i];
+        let result = cook(path, head, &o);
+        let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+        match result {
+            Ok(said) => println!("{n}/{} {}: {said}", work.len(), name(path)),
+            Err(e) => fail(path, &e),
+        }
+    });
+    for i in too_large {
+        fail(&work[i].0, &format!("needs about {} MiB, more than the budget", costs[i] >> 20));
+    }
+    let seconds = started.elapsed().as_secs_f64();
+    let failed = failed.into_inner();
+    println!(
+        "{triangles} triangles in {seconds:.1} s ({:.0} a second), {failed} failed, peak {} MiB",
+        triangles as f64 / seconds.max(1e-9),
+        process::peak_bytes() >> 20
+    );
+    u8::from(failed > 0).into()
 }

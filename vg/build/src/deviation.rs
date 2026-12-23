@@ -61,6 +61,7 @@ use crate::math::*;
 use crate::nearest::{bounds, Near, Stack, TriSet};
 use std::f32::consts::{PI, TAU};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
 
 /// A triangle's distance bound is refined only while it exceeds the group's
 /// sampled maximum by more than this fraction. The result is a rigorous bound
@@ -227,6 +228,56 @@ pub struct Measured {
 /// Triangles handled together; they share a [`Scratch`].
 const BATCH: usize = 256;
 
+/// A surface distances are bounded to.
+struct Target {
+    set: TriSet,
+    /// Fans already worked out, by a hash of their vertex. A slot keeps the
+    /// first fan it gets; which one that is changes no result.
+    fans: Vec<OnceLock<Box<(V3, Option<Fan>)>>>,
+}
+
+impl std::ops::Deref for Target {
+    type Target = TriSet;
+    fn deref(&self) -> &TriSet {
+        &self.set
+    }
+}
+
+impl Target {
+    /// Most fans kept (about 1 KiB each).
+    const FANS: usize = 1 << 15;
+
+    fn new(tris: Vec<[V3; 3]>) -> Self {
+        let slots = (tris.len() * 2).next_power_of_two().min(Self::FANS);
+        let set = TriSet::new(tris);
+        Self { set, fans: std::iter::repeat_with(OnceLock::new).take(slots).collect() }
+    }
+
+    /// The fan around the corner `v`.
+    fn fan<'a>(&'a self, v: V3, scratch: &'a mut Scratch) -> Option<&'a Fan> {
+        let bits = v.map(f32::to_bits);
+        let mut make = || {
+            self.set.fan(v, &mut scratch.stack, &mut scratch.ids);
+            let tris: Vec<[V3; 3]> = scratch.ids.iter().map(|&i| self.set.tris[i as usize]).collect();
+            (v, Fan::new(v, &tris))
+        };
+        let slot = &self.fans[hash(bits) as usize & (self.fans.len() - 1)];
+        let kept = slot.get_or_init(|| Box::new(make()));
+        if kept.0.map(f32::to_bits) == bits {
+            return kept.1.as_ref();
+        }
+        let fan = make();
+        scratch.fan = Some(fan);
+        scratch.fan.as_ref()?.1.as_ref()
+    }
+}
+
+/// A hash of a position's bits.
+fn hash(bits: [u32; 3]) -> u32 {
+    let h = bits.iter().fold(0u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    (h >> 32) as u32
+}
+
 /// What the bounds of one batch of triangles against one surface reuse. It
 /// holds only what is a function of that surface, never a result that depends
 /// on what came before.
@@ -238,20 +289,20 @@ struct Scratch {
     known: Vec<Option<(V3, Near)>>,
     around: Vec<u32>,
     ids: Vec<u32>,
-    fans: Vec<(V3, Option<Fan>)>,
+    /// A fan its [`Target`] had no room for.
+    fan: Option<(V3, Option<Fan>)>,
     arc: Vec<(f32, f32)>,
 }
 
 impl Scratch {
     /// [`TriSet::nearest`] of a point several triangles ask about.
-    fn nearest(&mut self, set: &TriSet, p: V3, hint: u32) -> Near {
+    fn nearest(&mut self, set: &Target, p: V3, hint: u32) -> Near {
         const KNOWN: usize = 512;
         if self.known.is_empty() {
             self.known.resize(KNOWN, None);
         }
         let bits = p.map(f32::to_bits);
-        let hash = bits.iter().fold(0u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        let slot = (hash >> 48) as usize % KNOWN;
+        let slot = hash(bits) as usize % KNOWN;
         if let Some((q, near)) = self.known[slot] {
             if q.map(f32::to_bits) == bits {
                 return near;
@@ -260,22 +311,6 @@ impl Scratch {
         let near = set.nearest(p, hint, &mut self.stack);
         self.known[slot] = Some((p, near));
         near
-    }
-
-    /// The fan around the corner `v`, from [`Self::fans`]: its index there.
-    fn fan(&mut self, set: &TriSet, v: V3) -> usize {
-        const FANS: usize = 64;
-        let bits = v.map(f32::to_bits);
-        if let Some(i) = self.fans.iter().position(|f| f.0.map(f32::to_bits) == bits) {
-            return i;
-        }
-        if self.fans.len() == FANS {
-            self.fans.clear();
-        }
-        set.fan(v, &mut self.stack, &mut self.ids);
-        let tris: Vec<[V3; 3]> = self.ids.iter().map(|&i| set.tris[i as usize]).collect();
-        self.fans.push((v, Fan::new(v, &tris)));
-        self.fans.len() - 1
     }
 }
 
@@ -301,7 +336,7 @@ fn centroid(t: &[V3; 3]) -> V3 {
 /// ([`split_bound`]); and the corners' distances plus `t`'s covering radius.
 /// Any plane gives a valid bound; the one between the
 /// candidates' regions makes it tight where `t` straddles their shared edge.
-fn tri_bound(set: &TriSet, t: [V3; 3], near: [Near; 4], enough: f32, scratch: &mut Scratch) -> Bound {
+fn tri_bound(set: &Target, t: [V3; 3], near: [Near; 4], enough: f32, scratch: &mut Scratch) -> Bound {
     let lower = near.iter().fold(0.0f32, |m, x| m.max(x.dist));
     // Distance is 1-Lipschitz and every point of a triangle lies within
     // longest edge / sqrt(3) of a corner, so the corners' distances bound it
@@ -355,12 +390,13 @@ fn tri_bound(set: &TriSet, t: [V3; 3], near: [Near; 4], enough: f32, scratch: &m
                 }
                 tried[n] = key;
                 n += 1;
-                let fan = scratch.fan(set, v);
-                if let Some(fan) = &scratch.fans[fan].1 {
-                    if let Some(b) = fan.bound(&t, upper, &mut scratch.arc) {
+                let mut arc = std::mem::take(&mut scratch.arc);
+                if let Some(fan) = set.fan(v, scratch) {
+                    if let Some(b) = fan.bound(&t, upper, &mut arc) {
                         upper = upper.min(b);
                     }
                 }
+                scratch.arc = arc;
                 if !loose(upper) {
                     break;
                 }
@@ -634,7 +670,7 @@ fn clip(poly: &[V3], o: V3, m: V3) -> ([V3; 8], usize) {
 /// `b` is the bound of `t` for this goal. No point of `t` is farther from the
 /// surface than it says, so only the triangles that close to `t` can be nearest
 /// to one: the pieces look among those.
-fn refine(set: &TriSet, t: [V3; 3], b: Bound, depth: u32, goal: f32, scratch: &mut Scratch) -> f32 {
+fn refine(set: &Target, t: [V3; 3], b: Bound, depth: u32, goal: f32, scratch: &mut Scratch) -> f32 {
     let mut around = std::mem::take(&mut scratch.around);
     set.around(&t, b.upper, &mut scratch.stack, &mut around);
     let r = refine_among(set, t, b, depth, goal, &around, scratch);
@@ -643,7 +679,7 @@ fn refine(set: &TriSet, t: [V3; 3], b: Bound, depth: u32, goal: f32, scratch: &m
 }
 
 fn refine_among(
-    set: &TriSet,
+    set: &Target,
     t: [V3; 3],
     b: Bound,
     depth: u32,
@@ -693,7 +729,7 @@ fn refine_among(
 /// The sampled distance and the cheap (Lipschitz) bound of every triangle of
 /// `tris` to the surface of `set`, with the nearest triangles of its corners
 /// and centroid.
-fn sample(tris: &[[V3; 3]], set: &TriSet) -> Vec<Bound> {
+fn sample(tris: &[[V3; 3]], set: &Target) -> Vec<Bound> {
     tris.par_chunks(BATCH)
         .flat_map_iter(|tris| {
             let mut scratch = Scratch::default();
@@ -719,8 +755,8 @@ fn sample(tris: &[[V3; 3]], set: &TriSet) -> Vec<Bound> {
 /// [`sample`] found. `lower` is the largest sampled distance and `edge` the
 /// mean edge of `b`. A bound up to `enough` is not tightened.
 fn prove(
-    (a, b_set, fwd): (&[[V3; 3]], &TriSet, &[Bound]),
-    (b, a_set, back): (&[[V3; 3]], &TriSet, &[Bound]),
+    (a, b_set, fwd): (&[[V3; 3]], &Target, &[Bound]),
+    (b, a_set, back): (&[[V3; 3]], &Target, &[Bound]),
     lower: f32,
     edge: f32,
     enough: f32,
@@ -730,7 +766,7 @@ fn prove(
     let goal0 = (lower * (1.0 + REFINE_SLACK)).max(REFINE_FLOOR * edge).max(enough);
     // ... then the exact candidate bounds only where the cheap one does not
     // already stay under it.
-    let exact = |tris: &[[V3; 3]], bounds: &[Bound], set: &TriSet| -> Vec<f32> {
+    let exact = |tris: &[[V3; 3]], bounds: &[Bound], set: &Target| -> Vec<f32> {
         bounds
             .par_chunks(BATCH)
             .zip(tris.par_chunks(BATCH))
@@ -774,17 +810,20 @@ fn prove(
     let mut done = 0;
     for batch in open.chunks(REFINE_BATCH) {
         let goal = bound;
-        let todo: Vec<&(f32, bool, u32)> = batch.iter().take_while(|x| x.0 > goal).collect();
+        let mut todo: Vec<(bool, u32)> =
+            batch.iter().take_while(|x| x.0 > goal).map(|x| (x.1, x.2)).collect();
         if todo.is_empty() {
             break;
         }
         done += todo.len();
+        // Neighbours together: they look at the same surface.
+        todo.sort_unstable();
         let r = todo
             .par_chunks(8)
             .map(|todo| {
                 let mut scratch = [Scratch::default(), Scratch::default()];
                 todo.iter()
-                    .map(|&&(_, is_back, i)| {
+                    .map(|&(is_back, i)| {
                         let (t, set, x) = if is_back {
                             (b[i as usize], a_set, back[i as usize])
                         } else {
@@ -908,9 +947,9 @@ pub fn measure(
     let targets: Vec<u32> = region.owned.iter().chain(region.claimed).copied().collect();
     let (mut s_set, mut sn_set, mut t_set) = (None, None, None);
     rayon::scope(|s| {
-        s.spawn(|_| t_set = Some(TriSet::new(targets.iter().map(|&i| tri_of(i)).collect())));
-        s_set = Some(TriSet::new(s_tris.clone()));
-        sn_set = Some(TriSet::new(s_tris.iter().chain(neighbours).copied().collect()));
+        s.spawn(|_| t_set = Some(Target::new(targets.iter().map(|&i| tri_of(i)).collect())));
+        s_set = Some(Target::new(s_tris.clone()));
+        sn_set = Some(Target::new(s_tris.iter().chain(neighbours).copied().collect()));
     });
     let (Some(s_set), Some(sn_set), Some(t_set)) = (s_set, sn_set, t_set) else {
         unreachable!("the scope waits for all three");
