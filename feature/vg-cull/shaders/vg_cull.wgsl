@@ -971,12 +971,16 @@ fn section_material_flags(ic: InstCtx, section: u32) -> u32 {
     return vgc_materials[w];
 }
 
-// Alpha-tested clusters leave the opaque bins: they are raster-ed by the masked
-// pipelines, which sample the alpha texture. The opaque bins (and their
-// pipelines) are untouched.
-fn masked_bin(bin: u32) -> u32 {
+// The bin of a cluster of `triangles` that `choose_bin` put in `bin`, by its
+// material's flags. A cut-out samples its alpha texture per pixel; a two-sided
+// surface without one only keeps its back faces, which the one-sided pipelines
+// cull. The software kernel of both reads the material itself.
+fn surface_bin(bin: u32, triangles: u32, mflags: u32) -> u32 {
+    if (mflags & (MATERIAL_FLAG_ALPHA_TEST | MATERIAL_FLAG_DOUBLE_SIDED)) == 0u { return bin; }
     if bin == VGC_BIN_SW && (params.flags & VGC_FLAG_SW_MASKED) != 0u { return VGC_BIN_SW_MASKED; }
-    return VGC_BIN_HW_MASKED;
+    if (params.flags & VGC_FLAG_ONE_CUT_OUT_BIN) != 0u { return VGC_BIN_HW_CUT_OUT + VGC_HW_CLASSES - 1u; }
+    let family = select(VGC_BIN_HW_TWO_SIDED, VGC_BIN_HW_CUT_OUT, (mflags & MATERIAL_FLAG_ALPHA_TEST) != 0u);
+    return family + tri_class(triangles);
 }
 
 // Stages an emitted cluster for the wave's bin reservation (`emit_reserve`,
@@ -986,7 +990,7 @@ fn emit_cluster(inst: u32, slot: u32, bin: u32, triangles: u32, rect: vec4<f32>)
     let e = atomicAdd(&wg_emit_n, 1u);
     if e < EMIT_CAP {
         let rank = atomicAdd(&wg_bin_n[bin], 1u);
-        wg_emit[e] = vec4<u32>(inst, slot, bin | (rank << 3u), triangles);
+        wg_emit[e] = vec4<u32>(inst, slot, bin | (rank << 4u), triangles);
         wg_emit_rect[e] = rect;
         return;
     }
@@ -1021,8 +1025,8 @@ fn emit_commit(lid: u32) {
     let staged = min(atomicLoad(&wg_emit_n), EMIT_CAP);
     for (var e = lid; e < staged; e += WG) {
         let s = wg_emit[e];
-        let bin = s.z & 7u;
-        emit_store(bin, wg_bin_base[bin] + (s.z >> 3u), s.x, s.y, s.w, wg_emit_rect[e]);
+        let bin = s.z & 15u;
+        emit_store(bin, wg_bin_base[bin] + (s.z >> 4u), s.x, s.y, s.w, wg_emit_rect[e]);
     }
 }
 
@@ -1198,11 +1202,7 @@ fn try_cluster(inst: u32, cs: u32, ic: InstCtx) {
     }
     var bin = choose_bin(triangles, ic, b, edge, job_key(ic.key, job));
     if (params.flags & VGC_FLAG_MASKED) != 0u {
-        let mflags = section_material_flags(ic, c.counts_material >> 16u);
-        // A two-sided surface is also drawn from behind (the opaque pipelines
-        // cull back faces), so it takes the masked raster, which keeps them
-        // and cuts the material's own empty pixels as the classic one does.
-        if (mflags & (MATERIAL_FLAG_ALPHA_TEST | MATERIAL_FLAG_DOUBLE_SIDED)) != 0u { bin = masked_bin(bin); }
+        bin = surface_bin(bin, triangles, section_material_flags(ic, c.counts_material >> 16u));
     }
     emit_cluster(inst, cs, bin, triangles, bound_px(b));
 }
@@ -1849,8 +1849,8 @@ fn cs_finalize() {
         let first = b * cap + skip;
         atomicStore(&state[rng + b * 2u], first);
         atomicStore(&state[rng + b * 2u + 1u], c);
-        if b < 4u || b == VGC_BIN_HW_MASKED {
-            atomicStore(&state[args + b * 4u], select(VGC_HW_MASKED_VERTS, 96u * (b + 1u), b < 4u));
+        if b < VGC_BIN_SW {
+            atomicStore(&state[args + b * 4u], 96u * (b % VGC_HW_CLASSES + 1u));
             atomicStore(&state[args + b * 4u + 1u], c);
             atomicStore(&state[args + b * 4u + 2u], 0u);
             // first_instance 0: the raster reads the base from the range word (`range_offset`).

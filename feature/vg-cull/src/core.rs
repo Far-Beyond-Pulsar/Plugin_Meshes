@@ -318,6 +318,10 @@ pub struct VgCullConfig {
     /// masked bin (the raster must have the 64-bit atomic kernel). Default false:
     /// they use the hardware masked bin.
     pub sw_masked: bool,
+    /// Cut-out and two-sided clusters go to the hardware bin of their surface family and
+    /// triangle class. Off: all of them to the cut-out family's largest class, 384 vertices
+    /// each ([`crate::FLAG_ONE_CUT_OUT_BIN`]); the same picture, for comparing.
+    pub fit_surface_bins: bool,
     /// Draw the root clusters of an instance whose whole-asset root error projects
     /// under tau directly, without walking its hierarchy (exactly the same cut).
     /// `HELIO_VG_NO_ROOT_SHORTCUT=1` turns it off for A/B measurements.
@@ -363,6 +367,7 @@ impl Default for VgCullConfig {
             stats: true,
             max_bin_capacity: MAX_BIN_CAPACITY,
             sw_masked: false,
+            fit_surface_bins: true,
             root_shortcut: std::env::var_os("HELIO_VG_NO_ROOT_SHORTCUT").is_none(),
             current_hiz: false,
             seeds_instances: false,
@@ -1480,6 +1485,9 @@ impl VgCullCore {
             flags |= FLAG_MASKED;
             if self.config.sw_masked {
                 flags |= FLAG_SW_MASKED;
+            }
+            if !self.config.fit_surface_bins {
+                flags |= crate::FLAG_ONE_CUT_OUT_BIN;
             }
         }
         let params = GpuParams {

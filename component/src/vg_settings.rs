@@ -133,6 +133,13 @@ pub static VIRTUAL_GEOMETRY: Group = Group {
             true,
             "Check what is hidden against the last frame and again against this one, so nothing appears a frame late. Off: slightly less work, and things can flash in as the camera moves",
         ))),
+        advanced(live(toggle(
+            "fit_cut_outs",
+            "Trimmed Cut-Out Drawing",
+            PAGE,
+            true,
+            "Pieces of leaves, grass and two-sided surfaces cost only the triangles they hold. Off: each costs as much as a full piece. The picture is the same; for finding a fault",
+        ))),
         advanced(live(number(
             "tile_density_limit",
             "Crowded Spot Limit",
@@ -191,6 +198,8 @@ pub struct VirtualGeometrySettings {
     pub keep_thin_shapes: bool,
     /// Two-phase (previous-frame then current-frame Hi-Z) occlusion culling.
     pub two_phase_occlusion: bool,
+    /// Cut-out and two-sided clusters are drawn with the vertices their triangles need.
+    pub fit_cut_outs: bool,
     /// Error bound of a mesh's fallback, as a fraction of its bounding
     /// radius: the classic stand-in an instance keeps on the GPU while its
     /// full classic geometry is released (drawn until its virtual geometry
@@ -237,6 +246,7 @@ impl VirtualGeometrySettings {
             max_visible_clusters: n("max_visible_clusters"),
             keep_thin_shapes: settings.bool("keep_thin_shapes"),
             two_phase_occlusion: settings.bool("two_phase_occlusion"),
+            fit_cut_outs: settings.bool("fit_cut_outs"),
             fallback_relative_error: f("fallback_relative_error"),
             fallback_largest_error: f("fallback_largest_error"),
             coarsest_copy_error: f("coarsest_copy_error"),
@@ -309,7 +319,7 @@ mod tests {
         assert_eq!(s.tile_density_limit, helio_vg_format::DEFAULT_TILE_DENSITY_LIMIT);
         assert_eq!(s.page_budget_mb, 512);
         assert_eq!(s.max_visible_clusters, 4_194_304);
-        assert!(s.two_phase_occlusion && !s.keep_thin_shapes);
+        assert!(s.two_phase_occlusion && s.fit_cut_outs && !s.keep_thin_shapes);
         assert_eq!(s.fallback_relative_error, helio_vg_stream::ProxyOptions::DEFAULT_RELATIVE_ERROR);
         assert_eq!(s.fallback_largest_error, helio_vg_stream::ProxyOptions::DEFAULT_LARGEST_ERROR);
         assert_eq!((s.coarsest_copy_error, s.fallback_budget_mb), (0.0, 0));

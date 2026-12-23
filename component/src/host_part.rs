@@ -211,6 +211,7 @@ pub fn virtual_geometry_runtime_settings(
         page_budget_mb: settings.page_budget_mb,
         max_visible_clusters: settings.max_visible_clusters,
         two_phase_occlusion: settings.two_phase_occlusion,
+        fit_surface_bins: settings.fit_cut_outs,
         prefetch_factor: settings.prefetch_factor,
         tile_density_limit: settings.tile_density_limit,
         ..helio_vg_stream::VgRuntimeSettings::default()
@@ -530,6 +531,7 @@ mod tests {
             page_budget_mb: 777,
             max_visible_clusters: 123_456,
             two_phase_occlusion: false,
+            fit_cut_outs: false,
             ..VirtualGeometrySettings::default()
         };
         let runtime = virtual_geometry_runtime_settings(settings, false);
@@ -543,6 +545,7 @@ mod tests {
         assert_eq!(runtime.page_budget_mb, 777);
         assert_eq!(runtime.max_visible_clusters, 123_456);
         assert!(!runtime.two_phase_occlusion);
+        assert!(!runtime.fit_surface_bins);
     }
 
     /// Clade has its own switch (the user's decision, 2026-12-10): with the project's mode off and

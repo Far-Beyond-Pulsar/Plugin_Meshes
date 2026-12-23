@@ -169,26 +169,26 @@
 //!
 //! | buffer | layout |
 //! |---|---|
-//! | `visible_clusters` | `array<vec2<u32>>` = `{instance_id, cluster_slot}`. Seven bins of `bin_capacity` entries: entry `k` of bin `b` is at `b * bin_capacity + k`, and that **unified index** is the "visible cluster index" of the vis-buffer id (`helio_vg_format::vis_pack`). `instance_id` is a row of `vg_instances`, `cluster_slot` is `helio_vg_format::cluster_slot(pool_slot, local)` = `pool_slot << 11 | local` (page word base `pool_slot * 32768`). |
+//! | `visible_clusters` | `array<vec2<u32>>` = `{instance_id, cluster_slot}`. Fourteen bins of `bin_capacity` entries: entry `k` of bin `b` is at `b * bin_capacity + k`, and that **unified index** is the "visible cluster index" of the vis-buffer id (`helio_vg_format::vis_pack`). `instance_id` is a row of `vg_instances`, `cluster_slot` is `helio_vg_format::cluster_slot(pool_slot, local)` = `pool_slot << 11 | local` (page word base `pool_slot * 32768`). |
 //! | `state` | `array<u32>`, see [`state`]: bin counts, [`stats`], queue cursors, phase-0 counts, **ranges** and **indirect args**. |
 //! | page requests | Not a buffer of this pass: wanted pages, in the pool or not, are recorded with the error shown without them in `helio-vg-stream`'s `vg_feedback` (`vg_want_page`, `vg_use_page`), which the store reads back. `stats::PAGE_REQUESTS` is no longer counted. |
 //!
-//! Bins ([`BIN_HW_32`] ..): `0..=3` hardware raster by triangle-count class
-//! (`<=32`, `<=64`, `<=96`, `<=128` -> 96/192/288/384 vertices per cluster),
-//! `4` = software micro-raster (no triangle edge of the cluster longer than
-//! `sw_edge_px` on screen, with hysteresis).
-//! **Alpha-masked clusters** (their section's material has `FLAG_ALPHA_TEST` or
-//! `FLAG_DOUBLE_SIDED`: the opaque pipelines cull back faces, the masked ones keep
-//! a two-sided material's, and cut a material's empty pixels as the classic fragment does; needs
-//! `VgCullInputs::materials`, otherwise the cull is the opaque-only path with no
-//! material loads) leave those bins: `5` = hardware masked (always 384 vertices per
-//! cluster, one `draw_indirect` at word 20 of the phase's args block), `6` = software
-//! masked (only with [`VgCullConfig::sw_masked`], i.e. the 64-bit atomic raster
-//! kernel; dispatch args at word 24). Software-class masked clusters go to
-//! `6`, or to `5` without `sw_masked`; tier locks and `ForceHwRaster` apply to the
-//! unmasked class the same way. Two-sided materials skip the
-//! normal-cone test (their back faces are visible). `TierLock` overrides apply per instance; `VgMode::ForceHwRaster` routes
-//! everything to the hardware bins; `VgMode::Off` produces nothing.
+//! Bins: the hardware ones are a surface family times a triangle-count class
+//! ([`hw_bin`]: `<=32`, `<=64`, `<=96`, `<=128` -> 96/192/288/384 vertices per
+//! cluster), so no cluster is drawn with more vertices than its class needs.
+//! `0..=3` ([`BIN_HW`]) one-sided surfaces; `4..=7` ([`BIN_HW_TWO_SIDED`]) two-sided
+//! ones without a cut-out, the same raster without back-face culling; `8..=11`
+//! ([`BIN_HW_CUT_OUT`]) alpha-tested ones (`FLAG_ALPHA_TEST`), whose fragment stage
+//! samples the material's alpha and discards. `12` = software micro-raster (no
+//! triangle edge of the cluster longer than `sw_edge_px` on screen, with
+//! hysteresis); `13` = software raster of cut-out and two-sided clusters, which asks
+//! the material for both (only with [`VgCullConfig::sw_masked`], i.e. the 64-bit
+//! atomic kernel; without it they take the hardware bins).
+//! The families need `VgCullInputs::materials`; without it every cluster is
+//! one-sided and no material is read. Two-sided materials skip the normal-cone
+//! test (their back faces are visible). `TierLock` overrides apply per instance;
+//! `VgMode::ForceHwRaster` routes everything to the hardware bins; `VgMode::Off`
+//! produces nothing.
 //!
 //! **Ranges** (`state[RANGES ..]`, byte offset [`RANGES_BYTE_OFFSET`]): per
 //! phase `p`, per bin `b`: `{first_unified_index, count}` at word
@@ -200,10 +200,8 @@
 //!
 //! | block offset | contents |
 //! |---|---|
-//! | `b * 16`, `b < 4` | `DrawIndirect {vertex_count = 96 * (b + 1), instance_count, first_vertex = 0, first_instance = 0}`. The draw's base is not in its args: T6 binds the bin's range word `first` ([`range_offset`]) as a stride-0 instance-rate vertex attribute and pulls vertices for visible cluster `instance_index + first`. An indirect `first_instance` is not reliable: wgpu on DX12 drops it from `instance_index` unless indirect-call validation is on, and the hosts turn that off in release. |
-//! | `64` | SW `DispatchIndirect {x = min(n, SW_GROUP_WIDTH), y = ceil(n / SW_GROUP_WIDTH), z = 1}`; workgroup `(x, y)` is cluster `first + y * SW_GROUP_WIDTH + x` (guard `< first + n`). |
-//! | `80` | Masked hardware `DrawIndirect {vertex_count = 384, instance_count, 0, first_instance = 0}` (bin 5; its base from bin 5's range word, as above). |
-//! | `96` | Masked software dispatch, same shape as SW (bin 6). |
+//! | `b * 16`, `b < 12` | `DrawIndirect {vertex_count = 96 * (b % 4 + 1), instance_count, first_vertex = 0, first_instance = 0}`. The draw's base is not in its args: T6 binds the bin's range word `first` ([`range_offset`]) as a stride-0 instance-rate vertex attribute and pulls vertices for visible cluster `instance_index + first`. An indirect `first_instance` is not reliable: wgpu on DX12 drops it from `instance_index` unless indirect-call validation is on, and the hosts turn that off in release. |
+//! | `192`, `208` | SW and SW cut-out `DispatchIndirect {x = min(n, SW_GROUP_WIDTH), y = ceil(n / SW_GROUP_WIDTH), z = 1}`; workgroup `(x, y)` is cluster `first + y * SW_GROUP_WIDTH + x` (guard `< first + n`). |
 //!
 //! Because `state` is both a storage buffer here and the indirect source in
 //! later passes, a consumer must not bind it as storage in the same dispatch
@@ -313,27 +311,27 @@ pub const KEY_CULL: &str = helio_vg_format::VgRun::DIRECT.cull;
 
 // ── Bins ───────────────────────────────────────────────────────────────────
 
-pub const BIN_HW_32: u32 = 0;
-pub const BIN_HW_64: u32 = 1;
-pub const BIN_HW_96: u32 = 2;
-pub const BIN_HW_128: u32 = 3;
-pub const BIN_SW: u32 = 4;
-/// Hardware raster of clusters whose material is alpha tested (one bin: every
-/// cluster is drawn with `HW_MASKED_VERTICES` vertices, a fragment shader
-/// samples the alpha texture and discards).
-pub const BIN_HW_MASKED: u32 = 5;
-/// Software micro-raster of alpha-tested clusters (64-bit atomic kernel only; see
-/// [`FLAG_SW_MASKED`]).
-pub const BIN_SW_MASKED: u32 = 6;
-/// Vertices drawn per cluster of the masked hardware bin (the 128-triangle class).
-pub const HW_MASKED_VERTICES: u32 = 384;
+/// First hardware bin of one-sided surfaces.
+pub const BIN_HW: u32 = 0;
+/// First hardware bin of two-sided surfaces that cut nothing out.
+pub const BIN_HW_TWO_SIDED: u32 = 4;
+/// First hardware bin of alpha-tested surfaces: a fragment shader samples the
+/// alpha texture and discards.
+pub const BIN_HW_CUT_OUT: u32 = 8;
+/// Triangle-count classes of each hardware family.
+pub const HW_CLASSES: u32 = 4;
+/// Software micro-raster.
+pub const BIN_SW: u32 = 12;
+/// Software micro-raster of cut-out and two-sided clusters (64-bit atomic kernel only;
+/// see [`FLAG_SW_MASKED`]).
+pub const BIN_SW_MASKED: u32 = 13;
 pub const BIN_COUNT: u32 = helio_vg_format::CULL_BIN_COUNT;
-/// Vertices drawn per cluster for hardware bin `b`: `96 * (b + 1)`.
+/// Vertices drawn per cluster of hardware bin `bin`: its class's most triangles.
 pub const fn hw_bin_vertex_count(bin: u32) -> u32 {
-    96 * (bin + 1)
+    96 * (bin % HW_CLASSES + 1)
 }
-/// Hardware bin of a triangle count.
-pub const fn hw_bin_for_tris(tris: u32) -> u32 {
+/// The triangle-count class of a cluster within its hardware family.
+pub const fn hw_class(tris: u32) -> u32 {
     if tris <= 32 {
         0
     } else if tris <= 64 {
@@ -522,20 +520,20 @@ pub mod state {
     /// Attempted per-bin counts (clamped by finalize).
     pub const BINS: u32 = 0;
     /// [`stats`](super::stats) counters.
-    pub const STATS: u32 = 8;
+    pub const STATS: u32 = 16;
     /// Job queue tails (next free slot): 0 = the early phase's queue, 1 = the
     /// deferred work the late phase starts from (and its queue).
-    pub const Q_TAIL: u32 = 24;
+    pub const Q_TAIL: u32 = 32;
     /// Jobs not yet queued plus workgroups holding work, during a phase's
     /// traversal (0 = the phase is done).
-    pub const OUTSTANDING: u32 = 27;
+    pub const OUTSTANDING: u32 = 35;
     /// Job queue heads (next slot to take), per queue as [`Q_TAIL`].
-    pub const Q_HEAD: u32 = 28;
+    pub const Q_HEAD: u32 = 36;
     /// Jobs queued and not yet claimed, per queue as [`Q_TAIL`]: the counting semaphore a claim
     /// is granted from (an `i32`; below 0 for a moment while claims find it empty).
-    pub const Q_AVAIL: u32 = 30;
+    pub const Q_AVAIL: u32 = 38;
     /// Clamped per-bin counts after phase 0.
-    pub const PHASE0_COUNTS: u32 = 32;
+    pub const PHASE0_COUNTS: u32 = 40;
     pub const RANGES: u32 = helio_vg_format::CULL_STATE_RANGES;
     pub const ARGS: u32 = RANGES + 2 * helio_vg_format::CULL_RANGES_PER_PHASE;
     /// Four words a bin.
@@ -555,26 +553,22 @@ pub mod state {
 }
 const _: () = assert!(state::WORDS <= state::HISTORY);
 const _: () = assert!(state::Q_AVAIL + 2 <= state::PHASE0_COUNTS);
-// The emission staging packs the bin into 3 bits (`emit_cluster`).
-const _: () = assert!(BIN_COUNT <= 8);
+const _: () = assert!(BIN_COUNT <= state::STATS && state::PHASE0_COUNTS + BIN_COUNT <= state::RANGES);
+// The emission staging packs the bin into 4 bits (`emit_cluster`).
+const _: () = assert!(BIN_COUNT <= 16);
 
 pub const RANGES_BYTE_OFFSET: u64 = state::RANGES as u64 * 4;
 pub const ARGS_BYTE_OFFSET: u64 = state::ARGS as u64 * 4;
 pub const ARGS_PHASE_BYTES: u64 = state::ARGS_PHASE_WORDS as u64 * 4;
 pub const RANGES_PHASE_BYTES: u64 = BIN_COUNT as u64 * 8;
 
-/// Byte offset of hardware draw args for `phase` (0/1) and `bin` (0..4).
+/// Byte offset of hardware draw args for `phase` (0/1) and hardware `bin`.
 pub const fn hw_draw_args_offset(phase: u32, bin: u32) -> u64 {
     ARGS_BYTE_OFFSET + phase as u64 * ARGS_PHASE_BYTES + bin as u64 * 16
 }
 /// Byte offset of the SW dispatch args.
 pub const fn sw_dispatch_args_offset(phase: u32) -> u64 {
     ARGS_BYTE_OFFSET + phase as u64 * ARGS_PHASE_BYTES + BIN_SW as u64 * 16
-}
-/// Byte offset of the masked hardware draw args (one `DrawIndirect`, vertex
-/// count [`HW_MASKED_VERTICES`]) for `phase`.
-pub const fn hw_masked_draw_args_offset(phase: u32) -> u64 {
-    ARGS_BYTE_OFFSET + phase as u64 * ARGS_PHASE_BYTES + BIN_HW_MASKED as u64 * 16
 }
 /// Byte offset of the masked software dispatch args for `phase`.
 pub const fn sw_masked_dispatch_args_offset(phase: u32) -> u64 {
@@ -644,7 +638,7 @@ pub mod stats_ext {
 
 /// A decoded stats sample (one to a few frames old: the async readback of
 /// `state`), for overlays and the demo's title. `tier_clusters` is the
-/// attempted cluster count per bin ([`BIN_HW_32`]..[`BIN_SW_MASKED`]) of both
+/// attempted cluster count per bin ([`BIN_HW`]..=[`BIN_SW_MASKED`]) of both
 /// phases.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct VgCullStats {
@@ -721,10 +715,8 @@ impl VgCullStats {
 
     /// The hardware and the software raster's clusters of the sample.
     pub fn tier_split(&self) -> (u32, u32) {
-        let hw: u32 = self.tier_clusters[..BIN_SW as usize].iter().sum::<u32>()
-            + self.tier_clusters[BIN_HW_MASKED as usize];
         (
-            hw,
+            self.tier_clusters[..BIN_SW as usize].iter().sum(),
             self.tier_clusters[BIN_SW as usize] + self.tier_clusters[BIN_SW_MASKED as usize],
         )
     }
@@ -760,12 +752,11 @@ pub const fn mode_bits(mode: VgMode) -> u32 {
 /// `params.flags` bits.
 pub const FLAG_TWO_PHASE: u32 = 1;
 pub const FLAG_STATS: u32 = 4;
-/// The material table is bound: clusters are checked for an alpha-tested
-/// material and routed to the masked bins (two-sided materials too, and they
-/// skip the normal-cone test). Clear = the opaque-only path, no material loads at all.
+/// The material table is bound: clusters go to the bins of their material's
+/// surface family, and two-sided ones skip the normal-cone test. Clear = the opaque-only path, no material loads at all.
 pub const FLAG_MASKED: u32 = 8;
-/// Masked clusters of the software class may use [`BIN_SW_MASKED`] (the raster
-/// has the 64-bit atomic kernel); clear = they go to [`BIN_HW_MASKED`].
+/// Cut-out and two-sided clusters of the software class may use [`BIN_SW_MASKED`] (the raster
+/// has the 64-bit atomic kernel); clear = they go to their hardware bins.
 pub const FLAG_SW_MASKED: u32 = 16;
 /// Set = the per-instance root early-out is OFF (A/B and equivalence tests).
 pub const FLAG_NO_ROOT_SHORTCUT: u32 = 32;
@@ -779,6 +770,9 @@ pub const FLAG_EXPLICIT_INSTANCES: u32 = 128;
 /// instance's clusters and triangles by level, its instances and its lead parts into `state[REPORT ..]`
 /// ([`helio_vg_format::report`]). Clear = none of it runs and the block stays zero.
 pub const FLAG_REPORT: u32 = 256;
+/// Cut-out and two-sided clusters all take the cut-out family's largest class
+/// ([`crate::VgCullConfig::fit_surface_bins`] off): the picture to compare the families with.
+pub const FLAG_ONE_CUT_OUT_BIN: u32 = 512;
 
 // ── Shader assembly ────────────────────────────────────────────────────────
 
@@ -808,9 +802,10 @@ pub fn wgsl_constants() -> String {
         let _ = writeln!(s, "const {name}: u32 = {v}u;");
     };
     u("VGC_BIN_SW", BIN_SW);
-    u("VGC_BIN_HW_MASKED", BIN_HW_MASKED);
+    u("VGC_BIN_HW_TWO_SIDED", BIN_HW_TWO_SIDED);
+    u("VGC_BIN_HW_CUT_OUT", BIN_HW_CUT_OUT);
+    u("VGC_HW_CLASSES", HW_CLASSES);
     u("VGC_BIN_SW_MASKED", BIN_SW_MASKED);
-    u("VGC_HW_MASKED_VERTS", HW_MASKED_VERTICES);
     u("VGC_BIN_COUNT", BIN_COUNT);
     u("VGC_ST_BINS", state::BINS);
     u("VGC_ST_STATS", state::STATS);
@@ -834,6 +829,7 @@ pub fn wgsl_constants() -> String {
     u("VGC_FLAG_CURRENT_HIZ", FLAG_CURRENT_HIZ);
     u("VGC_FLAG_EXPLICIT_INSTANCES", FLAG_EXPLICIT_INSTANCES);
     u("VGC_FLAG_REPORT", FLAG_REPORT);
+    u("VGC_FLAG_ONE_CUT_OUT_BIN", FLAG_ONE_CUT_OUT_BIN);
     u("VGC_ST_REPORT", state::REPORT);
     u("VGC_ST_STATX", state::STATS_EXT);
     u("VGC_SLOT_SPIN_MAX", SLOT_SPIN_MAX);

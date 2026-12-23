@@ -414,6 +414,7 @@ fn cull_settings(runtime: &VgRuntime, run: &VgRun, scale: f32) -> VgCullDynamic 
         tile_density_limit: s.tile_density_limit,
         mode: s.mode,
         two_phase_occlusion: s.two_phase_occlusion,
+        fit_surface_bins: s.fit_surface_bins,
         max_visible_clusters: s.max_visible_clusters,
         // Only the foliage run (Clade) has a report.
         report: foliage && runtime.report_requested(),
