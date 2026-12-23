@@ -119,18 +119,6 @@ pub(crate) fn rows_bound(device: &wgpu::Device, bytes: u64) -> u32 {
     u32::try_from(most / bytes).unwrap_or(u32::MAX)
 }
 
-/// A factor on the smallest size drawn that keeps triangles under a budget:
-/// `asked` of `budget` were wanted under the factor `held`.
-pub(crate) fn pressure(held: f32, asked: u32, budget: u32) -> f32 {
-    if asked >= budget {
-        (held * 1.5).min(64.0)
-    } else if asked < budget / 2 {
-        (held * 0.95).max(1.0)
-    } else {
-        held
-    }
-}
-
 /// A copy of counters on its way to the CPU.
 struct Copy {
     buffer: PooledBuffer,
@@ -218,19 +206,5 @@ mod tests {
         assert_eq!(grown(1024, 1_000_000, 100_000), 100_000);
         assert_eq!(grown(1 << 20, u32::MAX, 1 << 20), 1 << 20);
         assert_eq!(grown(0, u32::MAX, u32::MAX), u32::MAX);
-    }
-
-    #[test]
-    fn a_budget_passed_raises_the_smallest_size_until_it_holds() {
-        let mut held = 1.0;
-        for _ in 0..20 {
-            held = pressure(held, 100, 100);
-        }
-        assert_eq!(held, 64.0, "bounded");
-        assert_eq!(pressure(held, 60, 100), held, "it stays where it fits, without swinging");
-        for _ in 0..200 {
-            held = pressure(held, 10, 100);
-        }
-        assert_eq!(held, 1.0);
     }
 }

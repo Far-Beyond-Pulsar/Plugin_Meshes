@@ -436,9 +436,13 @@ impl VgRuntime {
         }
     }
 
-    /// The per-frame streaming step (`VgAssetStore::update`), under the pool
-    /// size and uploads the settings ask for now. No-op before the store exists.
-    pub fn update(&self) {
+    /// The per-frame streaming step, before any pass records: last frame's
+    /// readback is mapped, what finished is collected, and pages are uploaded
+    /// under the pool size, uploads and error the settings ask for now. The one
+    /// way a renderer steps the store: `VgAssetStore::update` alone knows no
+    /// settings. `owns_device`: see [`VgAssetStore::set_device_polling`]. No-op
+    /// before the store exists.
+    pub fn update(&self, owns_device: bool) {
         let settings = self.settings();
         let mut state = lock(&self.0.state);
         let limit = state.pool_limit(&settings);
@@ -453,6 +457,8 @@ impl VgRuntime {
             }
         }
         store.set_uploads_per_frame(settings.page_uploads);
+        store.set_device_polling(owns_device);
+        store.after_submit();
         store.update();
         let most = settings.coarsest_tau_px.map_or(1.0, |px| px / settings.tau_px);
         let raise = store.core_mut().step_pressure(most);

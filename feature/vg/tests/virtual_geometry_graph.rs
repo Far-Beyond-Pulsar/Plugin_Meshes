@@ -11,7 +11,8 @@ use helio::{
 };
 use helio_pass_vg_cull::VgCullEarlyPass;
 use helio_pass_vg_shade::VgShadePass;
-use helio_vg_stream::{VgRuntime, VgRuntimeSettings};
+use helio_vg_format::PAGE_BYTES;
+use helio_vg_stream::{pool_size, CardMemory, VgRuntime, VgRuntimeSettings};
 use pulsar_scenedb::gpu::{EngineGpuContext, GpuMirrorHandle, SceneGpuConfig, SceneGpuStore};
 
 /// `VG_DEBUG_VIEW` is process-wide: tests that build a VG config hold this.
@@ -145,6 +146,46 @@ fn the_chain_is_absent_by_default_and_idle_without_assets() {
     // Nothing was registered, so the store was created lazily at most and no
     // asset is ready.
     assert!(!runtime.any_ready());
+}
+
+/// The renderer's own streaming pass applies the pool's limit: the card's free memory while the
+/// setting is 0, then a size set while it runs.
+#[test]
+fn a_frame_applies_the_pool_limit_the_card_and_the_settings_give() {
+    let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((device, queue)) = device() else {
+        eprintln!("GPU_VALIDATION_SKIPPED_NO_ADAPTER: virtual geometry pool limit");
+        return;
+    };
+    if !helio_pass_vg::virtual_geometry_supported(&device) {
+        eprintln!("GPU_VALIDATION_SKIPPED_UNSUPPORTED: virtual geometry pool limit");
+        return;
+    }
+    let camera = Camera::perspective_look_at(
+        glam::Vec3::new(0.0, 1.0, 4.0),
+        -glam::Vec3::Z,
+        glam::Vec3::Y,
+        std::f32::consts::FRAC_PI_4,
+        320.0 / 180.0,
+        0.1,
+        100.0,
+    );
+    let view = target(&device);
+    let runtime = VgRuntime::new(VgRuntimeSettings::default());
+    let mut renderer = build(&device, &queue, Some(&runtime));
+    let mut limit_after_a_frame = || {
+        renderer.render(&camera, &view).unwrap();
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let stats = runtime.with_store(|s| s.stats()).expect("the pass made the store");
+        let bytes = |pages: u32| u64::from(pages) * u64::from(PAGE_BYTES);
+        (bytes(stats.slot_limit), bytes(stats.slot_ceiling))
+    };
+    let (limit, ceiling) = limit_after_a_frame();
+    assert_eq!(limit, pool_size::FLOOR.min(ceiling), "the card has not been read");
+    runtime.set_card_memory(Some(CardMemory { budget: 64 << 30, used: 1 << 30 }));
+    assert_eq!(limit_after_a_frame().0, ceiling.min(61 << 30), "a card with room");
+    runtime.set_settings(VgRuntimeSettings { page_budget_mb: 64, ..Default::default() });
+    assert_eq!(limit_after_a_frame().0, 64 << 20, "a size set while it runs");
 }
 
 #[test]

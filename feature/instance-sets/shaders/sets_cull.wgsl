@@ -13,6 +13,8 @@
 //   cs_instances  a workgroup a kept cell, a lane an instance: the same tests on
 //                 its own box; the kept ones' rows for the virtual-geometry run,
 //                 or their place in the classic list
+//   cs_admit      a lane a classic instance: the largest on screen that fit the
+//                 triangle budget stay in the list
 //   cs_layout     the classic list's ranges and draws
 //   cs_rows       a lane a classic instance: its rows
 //   cs_late       between the run's halves: what last frame's depth hid, against
@@ -29,8 +31,6 @@ struct Params {
     height: f32,
     // An instance narrower than this many pixels draws nothing.
     min_px: f32,
-    // The same for the classic list, raised while it is over its budget.
-    classic_min_px: f32,
     flags: u32,
     instance_rows: u32,
     object_rows: u32,
@@ -43,6 +43,7 @@ struct Params {
     classic_triangles: u32,
     // Jobs the run's deferred queue holds.
     queue: u32,
+    pad: u32,
 }
 
 // Last frame's depth is there and was drawn from this origin.
@@ -68,6 +69,13 @@ const W_ROWS_ASKED: u32 = 18u;
 const W_LOST: u32 = 19u;
 const W_OVER_BUDGET: u32 = 20u;
 const W_DRAWN: u32 = 21u;
+// The classic candidates' triangles by size on screen, two words (low, high) a class, exact: the
+// budget is cut by them, so they must not depend on the order of the lanes. Not read back.
+const W_SIZES: u32 = 24u;
+const SIZE_CLASSES: u32 = 64u;
+// What the budget holds: every class above `W_CUT`, and of that one the share `W_SHARE` (a float).
+const W_CUT: u32 = 152u;
+const W_SHARE: u32 = 153u;
 
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var<storage, read> cameras: array<Camera, 2>;
@@ -160,8 +168,7 @@ fn cs_cells(@builtin(global_invocation_id) gid: vec3<u32>) {
     if s.draw_distance > 0.0 && mesh_set_box_distance(world, cameras[0].position_near.xyz) > s.draw_distance { return; }
     let farthest = length(max(abs(s.mesh_min), abs(s.mesh_max)));
     let widest = 2.0 * length(cell.reach) * farthest * mesh_set_stretch(m);
-    let smallest = select(max(params.min_px, params.classic_min_px), params.min_px, in_run(s));
-    if widest * pixels_a_metre(world) < smallest { return; }
+    if widest * pixels_a_metre(world) < params.min_px { return; }
     if in_run(s) && (params.flags & FLAG_LAST_DEPTH) != 0u
         && hides(cameras[0].prev_view_proj, mesh_set_object(s.prev_object, params.origin), local) {
         let slot = atomicAdd(&work[W_DEFERRED], 1u);
@@ -179,11 +186,29 @@ fn dispatch_over(at: u32, groups: u32) {
     atomicStore(&work[at + 2u], 1u);
 }
 
+// What of the classic candidates the triangle budget holds, the largest on screen first.
+fn cut_classic() {
+    var left = f32(params.classic_triangles);
+    for (var i = SIZE_CLASSES; i > 0u; i--) {
+        let at = W_SIZES + 2u * (i - 1u);
+        let asked = f32(atomicLoad(&work[at + 1u])) * 4294967296.0 + f32(atomicLoad(&work[at]));
+        if asked > left {
+            atomicStore(&work[W_CUT], i - 1u);
+            atomicStore(&work[W_SHARE], bitcast<u32>(left / asked));
+            return;
+        }
+        left -= asked;
+    }
+    atomicStore(&work[W_CUT], 0u);
+    atomicStore(&work[W_SHARE], bitcast<u32>(1.0));
+}
+
 @compute @workgroup_size(1)
 fn cs_args() {
     dispatch_over(W_CELLS, min(atomicLoad(&work[W_KEPT_CELLS]), arrayLength(&kept_cells)));
     dispatch_over(W_LATE, min(atomicLoad(&work[W_DEFERRED]), arrayLength(&deferred)));
     dispatch_over(W_CLASSIC, (min(atomicLoad(&work[W_CLASSIC_ASKED]), params.classic_instances) + GROUP - 1u) / GROUP);
+    cut_classic();
     out_count[VG_INSTANCE_COUNT_WORD] = min(atomicLoad(&work[W_INSTANCES]), params.instance_rows);
 }
 
@@ -197,6 +222,8 @@ struct Placed {
     record: MeshInstanceRecord,
     // Its bounding sphere.
     sphere: vec4<f32>,
+    // Its width on screen.
+    pixels: f32,
     // `MESH_DISSOLVE_ONE` where it does not dissolve.
     level: u32,
 }
@@ -214,8 +241,8 @@ fn place(at: u32, s: MeshSetRow) -> Placed {
     let world = mesh_set_box_under(p.m, mesh);
     let radius = length(world.half_size);
     p.sphere = vec4<f32>(world.middle, radius);
-    let smallest = select(max(params.min_px, params.classic_min_px), params.min_px, in_run(s));
-    if 2.0 * radius * pixels_a_metre(world) < smallest { return p; }
+    p.pixels = 2.0 * radius * pixels_a_metre(world);
+    if p.pixels < params.min_px { return p; }
     p.level = MESH_DISSOLVE_ONE;
     if s.draw_distance > 0.0 {
         let distance_ = distance(world.middle, cameras[0].position_near.xyz);
@@ -292,15 +319,34 @@ fn write_run(s: MeshSetRow, p: Placed) -> u32 {
     return row;
 }
 
-// Puts the instance into the classic list.
+// An instance's triangles, in units of `TRIANGLE_UNIT`.
+fn triangles_of(s: MeshSetRow) -> u32 {
+    return s.triangles / TRIANGLE_UNIT + 1u;
+}
+
+// Four classes an octave of the width on screen, from a pixel.
+fn size_class(pixels: f32) -> u32 {
+    return u32(clamp(4.0 * log2(max(pixels, 1.0)), 0.0, f32(SIZE_CLASSES - 1u)));
+}
+
+// Whether the budget holds the instance. By its size and its record alone, so a still view keeps
+// the same ones every frame.
+fn admitted(record: u32, pixels: f32) -> bool {
+    let class_ = size_class(pixels);
+    let cut = atomicLoad(&work[W_CUT]);
+    if class_ != cut { return class_ > cut; }
+    var h = record * 0x9e3779b1u;
+    h = (h ^ (h >> 15u)) * 0x85ebca77u;
+    h = h ^ (h >> 13u);
+    return f32(h >> 8u) < bitcast<f32>(atomicLoad(&work[W_SHARE])) * 16777216.0;
+}
+
+// Makes the instance a candidate of the classic list.
 fn list_classic(owner: u32, s: MeshSetRow, record: u32, p: Placed) {
-    // Read before it is added to, and capped, so the sum cannot wrap.
-    let triangles = min(s.triangles / TRIANGLE_UNIT + 1u, 1u << 17u);
-    if atomicLoad(&work[W_CLASSIC_TRIANGLES]) >= params.classic_triangles
-        || atomicAdd(&work[W_CLASSIC_TRIANGLES], triangles) >= params.classic_triangles {
-        atomicAdd(&work[W_OVER_BUDGET], 1u);
-        return;
-    }
+    let triangles = triangles_of(s);
+    let at = W_SIZES + 2u * size_class(p.pixels);
+    let before = atomicAdd(&work[at], triangles);
+    if before + triangles < before { atomicAdd(&work[at + 1u], 1u); }
     let slot = atomicAdd(&work[W_CLASSIC_ASKED], 1u);
     if slot >= params.classic_instances {
         atomicAdd(&work[W_LOST], 1u);
@@ -309,10 +355,6 @@ fn list_classic(owner: u32, s: MeshSetRow, record: u32, p: Placed) {
     let mirrors = dot(cross(p.m[0].xyz, p.m[1].xyz), p.m[2].xyz) < 0.0;
     let turned = select(0u, 1u, mirrors != ((s.flags & MESH_SET_REVERSED_FACES) != 0u));
     classic[slot] = vec2<u32>(record, owner * 2u + turned);
-    let list = s.group * 2u + turned;
-    atomicAdd(&lists[list][0], 1u);
-    atomicStore(&lists[list][3], owner);
-    atomicAdd(&work[W_DRAWN], 1u);
 }
 
 @compute @workgroup_size(64)
@@ -378,6 +420,28 @@ fn cs_late(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_in
 
 // ── The classic list ────────────────────────────────────────────────────────
 
+// An entry of the list the budget does not hold.
+const LEFT_OUT: u32 = 0xffffffffu;
+
+@compute @workgroup_size(64)
+fn cs_admit(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
+    let at = (group.y * MAX_GROUPS + group.x) * GROUP + lane;
+    if at >= min(atomicLoad(&work[W_CLASSIC_ASKED]), params.classic_instances) { return; }
+    let entry = classic[at];
+    let owner = entry.y / 2u;
+    let s = sets[owner];
+    if !admitted(entry.x, place(entry.x, s).pixels) {
+        classic[at].y = LEFT_OUT;
+        atomicAdd(&work[W_OVER_BUDGET], 1u);
+        return;
+    }
+    let list = s.group * 2u + (entry.y & 1u);
+    atomicAdd(&lists[list][0], 1u);
+    atomicStore(&lists[list][3], owner);
+    atomicAdd(&work[W_CLASSIC_TRIANGLES], triangles_of(s));
+    atomicAdd(&work[W_DRAWN], 1u);
+}
+
 var<workgroup> scan: array<u32, 256>;
 
 @compute @workgroup_size(256)
@@ -429,6 +493,7 @@ fn cs_rows(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_in
     let at = (group.y * MAX_GROUPS + group.x) * GROUP + lane;
     if at >= min(atomicLoad(&work[W_CLASSIC_ASKED]), params.classic_instances) { return; }
     let entry = classic[at];
+    if entry.y == LEFT_OUT { return; }
     let s = sets[entry.y / 2u];
     let p = place(entry.x, s);
     let list = s.group * 2u + (entry.y & 1u);

@@ -30,7 +30,7 @@ fn layout(module: &naga::Module, name: &str) -> (u32, Vec<(String, u32)>) {
 #[test]
 fn the_view_stages_validate() {
     let module = parse("sets_cull", &resolve_with(cull::SOURCE, &cull::SNIPPETS));
-    assert_eq!(entries(&module), ["cs_cells", "cs_args", "cs_instances", "cs_late", "cs_layout", "cs_rows"]);
+    assert_eq!(entries(&module), ["cs_cells", "cs_args", "cs_instances", "cs_late", "cs_admit", "cs_layout", "cs_rows"]);
 }
 
 #[test]

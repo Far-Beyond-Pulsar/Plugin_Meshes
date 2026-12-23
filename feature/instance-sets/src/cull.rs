@@ -12,7 +12,7 @@ use helio_mesh_api::{
 };
 use helio_pass_vg_cull::VgCullFrameData;
 
-use crate::stages::{self, dispatch, grown, layout, numbered, pressure, rows_bound, storage, Counters, Groups, Slot};
+use crate::stages::{self, dispatch, grown, layout, numbered, rows_bound, storage, Counters, Groups, Slot};
 
 pub const SOURCE: &str = include_str!("../shaders/sets_cull.wgsl");
 
@@ -36,7 +36,6 @@ pub struct Params {
     pub planes: [[f32; 4]; 5],
     pub height: f32,
     pub min_px: f32,
-    pub classic_min_px: f32,
     pub flags: u32,
     pub instance_rows: u32,
     pub object_rows: u32,
@@ -46,6 +45,7 @@ pub struct Params {
     pub draws: u32,
     pub classic_triangles: u32,
     pub queue: u32,
+    pub pad: u32,
 }
 
 const _: () = assert!(std::mem::size_of::<Params>() == 144);
@@ -71,7 +71,10 @@ pub mod word {
     /// Clusters and triangles the run drew the frame before (`SetCull::count_run`).
     pub const CLUSTERS: usize = 22;
     pub const TRIANGLES: usize = 23;
+    /// The words read back.
     pub const COUNT: u64 = 24;
+    /// The words of the buffer: behind the counters what the triangle budget is cut by.
+    pub const ALL: u64 = 154;
 }
 
 /// An instance under this many pixels draws nothing: the cluster cull's own rule
@@ -166,7 +169,7 @@ impl Buffers {
             cells,
             lists_held: lists,
             draws_held: draws,
-            work: storage(device, "Mesh Sets Work", word::COUNT * 4),
+            work: storage(device, "Mesh Sets Work", word::ALL * 4),
             dispatch: storage(device, "Mesh Sets Dispatch", 48),
             kept_cells: storage(device, "Mesh Sets Kept Cells", u64::from(cells) * 4),
             deferred: storage(device, "Mesh Sets Deferred", u64::from(cells) * 16),
@@ -215,6 +218,7 @@ pub struct SetCull {
     cells: wgpu::ComputePipeline,
     args: wgpu::ComputePipeline,
     instances: wgpu::ComputePipeline,
+    admit: wgpu::ComputePipeline,
     ranges: wgpu::ComputePipeline,
     rows: wgpu::ComputePipeline,
     late: wgpu::ComputePipeline,
@@ -229,10 +233,9 @@ pub struct SetCull {
     pub most: Capacity,
     /// The most triangles the classic drawer is given, in units of 64: what is drawn this way is
     /// every triangle of a mesh, however far, so without a bound a large set takes the device down
-    /// while its clusters are still being built.
+    /// while its clusters are still being built. The largest on screen are kept, the same ones
+    /// every frame of a still view (`cs_admit`).
     classic_triangles: u32,
-    /// Raises the smallest size the classic list takes ([`pressure`]).
-    classic_pressure: f32,
     counters: Counters,
     /// The counters of the last frame read back.
     pub read: Vec<u32>,
@@ -278,6 +281,7 @@ impl SetCull {
             cells: stage("cs_cells"),
             args: stage("cs_args"),
             instances: stage("cs_instances"),
+            admit: stage("cs_admit"),
             ranges: stage("cs_layout"),
             rows: stage("cs_rows"),
             late: stages::pipeline(
@@ -302,7 +306,6 @@ impl SetCull {
             buffers: Buffers::new(device, Capacity::START, &MeshSetTable::default()),
             most: Capacity::most(device, MeshSetLimits::default().instances),
             classic_triangles: MeshSetLimits::default().classic_triangles,
-            classic_pressure: 1.0,
             counters: Counters::new("Mesh Sets Counters", 1),
             read: vec![0; word::COUNT as usize],
         }
@@ -313,7 +316,6 @@ impl SetCull {
     pub fn follow(&mut self, device: &wgpu::Device, table: &MeshSetTable) -> bool {
         let arrived = match self.counters.take() {
             Some((words, _)) if words.len() >= word::COUNT as usize => {
-                self.classic_pressure = pressure(self.classic_pressure, words[word::CLASSIC_TRIANGLES], self.classic_triangles);
                 self.read = words;
                 true
             }
@@ -343,7 +345,6 @@ impl SetCull {
             planes: [planes[0], planes[1], planes[2], planes[3], planes[4]],
             height: height as f32,
             min_px: MIN_PX,
-            classic_min_px: MIN_PX * self.classic_pressure,
             flags,
             instance_rows: capacity.instances,
             object_rows: capacity.objects,
@@ -353,6 +354,7 @@ impl SetCull {
             draws: table.draws,
             classic_triangles: self.classic_triangles,
             queue: 0,
+            pad: 0,
         }
     }
 
@@ -410,6 +412,7 @@ impl SetCull {
         dispatch(cmds, "Mesh Sets Instances", &self.instances, &bound, Groups::Indirect(&b.dispatch, word::CELLS * 4));
         args(cmds);
         if table.classic {
+            dispatch(cmds, "Mesh Sets Classic Budget", &self.admit, &bound, Groups::Indirect(&b.dispatch, word::CLASSIC * 4));
             dispatch(cmds, "Mesh Sets Classic Ranges", &self.ranges, &bound, Groups::Direct(1, 1));
             dispatch(cmds, "Mesh Sets Classic Rows", &self.rows, &bound, Groups::Indirect(&b.dispatch, word::CLASSIC * 4));
         }

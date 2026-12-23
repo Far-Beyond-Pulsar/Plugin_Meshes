@@ -466,6 +466,27 @@ fn check(label: &str, covered: impl Fn(u32, u32) -> bool, keep_all: bool, none_k
     }
 }
 
+/// Runs of one renderer build the cut-out pipelines once: a run whose own copy waits behind the
+/// scene's material programs has its instances drawn the ordinary way for seconds.
+#[test]
+fn rasters_alike_share_the_masked_pipelines() {
+    let Some(g) = gpu() else { return };
+    let share = VgMaskedShare::default();
+    let raster = |row_dissolve| {
+        let mut raster = VgRaster::new(&g.device, VgRasterConfig { row_dissolve, ..Default::default() });
+        raster.share_masked(&share);
+        raster
+    };
+    let (first, second, other) = (raster(false), raster(false), raster(true));
+    first.start_masked_compile();
+    let landed = first.masked_probe();
+    while !landed() {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(second.masked_probe()(), "the same pipelines");
+    assert!(!other.masked_probe()(), "built with other constants");
+}
+
 #[test]
 fn hardware_masked_discards_checker_holes() {
     let _lock = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
