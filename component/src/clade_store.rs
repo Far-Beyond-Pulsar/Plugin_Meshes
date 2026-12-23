@@ -442,7 +442,7 @@ mod deriving {
         }
         let grouped = helio_vg_build::group_parts(
             &helio_vg_build::MeshInput { positions: &positions, attributes: &attributes, attribute_stride: stride, indices, tri_material: &triangle_material },
-            &helio_vg_build::PartsOptions::default(),
+            &helio_vg_build::PartsOptions::plant_source(),
         );
         let grouping = from_mesh::Grouping {
             instances: grouped.instances.iter().enumerate().map(|(i, instance)| (instance.proto, grouped.placement(i))).collect(),

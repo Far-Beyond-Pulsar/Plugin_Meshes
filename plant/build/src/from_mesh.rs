@@ -3,7 +3,8 @@
 //!
 //! A plant with no authored source (`.plantsrc`) is one flat mesh: every leaf written out. The
 //! meshes' builder groups such a mesh into pieces that repeat (connected pieces fitted onto a
-//! few prototypes by a rotation, a uniform scale and a translation) and what is left over (trunk,
+//! few prototypes by a rotation and a uniform scale, or by an affine map where only that
+//! fits) and what is left over (trunk,
 //! limbs, pieces that matched nothing). [`source_from_mesh`] writes that grouping as a
 //! [`PlantSource`]: the left-over as one prototype placed once, each fitted prototype placed once
 //! per member. The cook then treats it as it treats an authored source.
@@ -31,9 +32,9 @@ use crate::fidelity::{camera_for, compare, quarter_pixel_moved, within_floor, Fi
 
 /// What a derived source must be made again for: a change of [`source_from_mesh`], of the gate's
 /// defaults ([`Gate::plan`]) or of the grouping it is given (`helio_vg_build::group_parts` and its
-/// default options) raises it, and every stored derived source, and every recorded failure, is then
+/// `PartsOptions::plant_source`) raises it, and every stored derived source, and every recorded failure, is then
 /// stale. A change of the cook raises `crate::cook::COOK_REVISION`, which a stored one also carries.
-pub const DERIVE_REVISION: u32 = 1;
+pub const DERIVE_REVISION: u32 = 2;
 
 /// The flat mesh a source is derived from: one material index a triangle.
 #[derive(Clone, Copy, Debug)]
@@ -122,7 +123,8 @@ fn compact(mesh: &FlatMesh<'_>, tris: &[u32]) -> SourceMesh {
 /// per member. Material `m` of the source is `materials[m]`, the mesh's own index.
 ///
 /// The source draws the mesh's triangle count exactly, or the grouping is refused: every triangle
-/// is in the remainder or stands behind one member, none twice. Deterministic.
+/// is in the remainder or stands behind one member, none twice. A remainder of leaves only becomes one
+/// piece per connected piece. Deterministic.
 pub fn source_from_mesh(mesh: &FlatMesh<'_>, materials: Vec<SourceMaterial>, grouping: &Grouping) -> Result<(PlantSource, DeriveStats), DeriveError> {
     let n = mesh.triangles.len();
     if n == 0 {
@@ -189,6 +191,24 @@ pub fn source_from_mesh(mesh: &FlatMesh<'_>, materials: Vec<SourceMaterial>, gro
         0
     } else {
         let id = place(&mut source, compact(mesh, &grouping.remainder));
+        // The cook keeps a mesh of leaves only as one piece, for authored leaves of several parts. What
+        // is left of a whole plant is no such leaf: each connected piece of it is one of its own, with
+        // its own levels and its own place in the thinning. (Beside bark the cook does this itself.)
+        let leaf = |t: &u32| source.materials[mesh.triangle_material[*t as usize] as usize].role == MaterialRole::Foliage;
+        if grouping.remainder.iter().all(leaf) {
+            let whole = source.meshes.pop().expect("just placed");
+            let proto = Proto {
+                verts: whole.vertices.iter().map(|v| Vertex { p: v.position, n: v.normal, uv: v.uv }).collect(),
+                tris: whole.triangles,
+                tri_material: whole.triangle_material,
+            };
+            let parts = crate::cook::components(&proto);
+            source.meshes.extend(parts.iter().map(|part| {
+                let tris: Vec<u32> = part.iter().map(|&t| grouping.remainder[t]).collect();
+                compact(mesh, &tris)
+            }));
+            source.prototypes[id as usize].pieces = (0..parts.len() as u32).map(|mesh| Piece { mesh, transform: IDENTITY }).collect();
+        }
         source.placements.push(Placement { prototype: id, transform: IDENTITY });
         1
     };
