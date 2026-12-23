@@ -68,7 +68,7 @@ impl Boxes {
     }
 }
 
-fn bounds(points: &[V3]) -> (V3, V3) {
+pub(crate) fn bounds(points: &[V3]) -> (V3, V3) {
     let (mut lo, mut hi) = (points[0], points[0]);
     for p in &points[1..] {
         for k in 0..3 {
@@ -77,6 +77,17 @@ fn bounds(points: &[V3]) -> (V3, V3) {
         }
     }
     (lo, hi)
+}
+
+/// Squared distance between the box of `t` and the box `lo..hi`.
+fn apart2(t: &[V3; 3], lo: V3, hi: V3) -> f32 {
+    let (l, h) = bounds(t);
+    let mut d2 = 0.0;
+    for k in 0..3 {
+        let d = (l[k] - hi[k]).max(lo[k] - h[k]).max(0.0);
+        d2 += d * d;
+    }
+    d2
 }
 
 /// The nearest triangle found so far.
@@ -310,19 +321,17 @@ impl TriSet {
         let (lo, hi) = bounds(t);
         let limit = self.loose(reach);
         self.visit(lo, hi, limit, stack, |leaf| {
-            for (s, i) in leaf {
-                let (l, h) = bounds(s);
-                let mut d2 = 0.0;
-                for k in 0..3 {
-                    let d = (l[k] - hi[k]).max(lo[k] - h[k]).max(0.0);
-                    d2 += d * d;
-                }
-                if d2 <= limit * limit {
-                    out.push(*i);
-                }
-            }
+            out.extend(leaf.iter().filter(|(s, _)| apart2(s, lo, hi) <= limit * limit).map(|x| x.1));
             limit
         });
+    }
+
+    /// Those of `ids` that [`Self::around`] finds around `t`.
+    pub fn keep_around(&self, t: &[V3; 3], reach: f32, ids: &[u32], out: &mut Vec<u32>) {
+        let (lo, hi) = bounds(t);
+        let limit = self.loose(reach);
+        let near = |i: &u32| apart2(&self.tris[*i as usize], lo, hi) <= limit * limit;
+        out.extend(ids.iter().copied().filter(near));
     }
 
     /// The triangles with a corner exactly at `v`, ascending.

@@ -58,7 +58,7 @@ use helio_vg_format::VertexAttr;
 use rayon::prelude::*;
 
 use crate::math::*;
-use crate::nearest::{Near, Stack, TriSet};
+use crate::nearest::{bounds, Near, Stack, TriSet};
 use std::f32::consts::{PI, TAU};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -84,6 +84,8 @@ const FRAC_1_SQRT_3: f32 = 0.577_350_3;
 const REFINE_DEPTH: u32 = 8;
 /// More triangles than this are searched through their hierarchy.
 const MANY: usize = 48;
+/// More triangles than this are looked through again for each piece.
+const FEW: usize = 8;
 
 /// Closest point of triangle `abc` to `p` (Ericson, RTCD 5.1.5): squared
 /// distance and the barycentric weights of `a`, `b` and `c` at that point.
@@ -322,16 +324,22 @@ fn tri_bound(set: &TriSet, t: [V3; 3], near: [Near; 4], enough: f32, scratch: &m
         }
     }
     let cand = &cand[..n];
+    // Squared distance of every corner to every candidate.
+    let mut far = [[0.0f32; 3]; 4];
+    for (far, &a) in far.iter_mut().zip(cand) {
+        let s = &set.tris[a as usize];
+        *far = t.map(|p| point_tri_dist2(p, s[0], s[1], s[2]));
+    }
     let mut upper = f32::INFINITY;
-    for (i, &a) in cand.iter().enumerate() {
-        let sa = &set.tris[a as usize];
-        let single = t
-            .iter()
-            .map(|&p| point_tri_dist2(p, sa[0], sa[1], sa[2]))
-            .fold(0.0f32, f32::max);
-        upper = upper.min(single);
-        for &b in &cand[i + 1..] {
-            upper = upper.min(split_bound(t, sa, &set.tris[b as usize], upper));
+    for i in 0..n {
+        upper = upper.min(far[i].iter().copied().fold(0.0f32, f32::max));
+        for j in i + 1..n {
+            // Every corner is measured against one of the two.
+            let least = (0..3).map(|k| far[i][k].min(far[j][k])).fold(0.0f32, f32::max);
+            if least < upper {
+                let [a, b] = [cand[i], cand[j]].map(|x| &set.tris[x as usize]);
+                upper = upper.min(split_bound(t, (a, far[i]), (b, far[j]), upper));
+            }
         }
     }
     // Fans around the candidates' vertices near `t`, while still loose.
@@ -367,8 +375,14 @@ fn tri_bound(set: &TriSet, t: [V3; 3], near: [Near; 4], enough: f32, scratch: &m
 /// convex, so its maximum distance to its triangle is at the part's corners:
 /// `t`'s own corners on that side and the points where `t`'s edges cross the
 /// plane (which belong to both parts). Anything from `enough` up when the bound
-/// is not below it.
-fn split_bound(t: [V3; 3], s1: &[V3; 3], s2: &[V3; 3], enough: f32) -> f32 {
+/// is not below it. `far1` and `far2` are the squared distances of `t`'s corners
+/// to `s1` and `s2`.
+fn split_bound(
+    t: [V3; 3],
+    (s1, far1): (&[V3; 3], [f32; 3]),
+    (s2, far2): (&[V3; 3], [f32; 3]),
+    enough: f32,
+) -> f32 {
     let (n, d) = separating_plane(s1, s2);
     let side = t.map(|p| dot(n, p) - d);
     let d1 = |p: V3| point_tri_dist2(p, s1[0], s1[1], s1[2]);
@@ -378,7 +392,7 @@ fn split_bound(t: [V3; 3], s1: &[V3; 3], s2: &[V3; 3], enough: f32) -> f32 {
         if worst >= enough {
             break;
         }
-        worst = worst.max(if side[k] >= 0.0 { d1(t[k]) } else { d2(t[k]) });
+        worst = worst.max(if side[k] >= 0.0 { far1[k] } else { far2[k] });
         let j = (k + 1) % 3;
         if (side[k] < 0.0) != (side[j] < 0.0) {
             let s = side[k] / (side[k] - side[j]);
@@ -430,6 +444,9 @@ struct Fan {
     n: V3,
     u: V3,
     w: V3,
+    /// Box of its triangles.
+    lo: V3,
+    hi: V3,
     wedges: Vec<Wedge>,
 }
 
@@ -461,7 +478,8 @@ impl Fan {
         normalize(sub(a, scale(n, dot(a, n))))
     };
     let w = cross(n, u);
-    let mut out = Self { v, n, u, w, wedges: Vec::with_capacity(fan.len()) };
+    let (lo, hi) = bounds(fan.as_flattened());
+    let mut out = Self { v, n, u, w, lo, hi, wedges: Vec::with_capacity(fan.len()) };
     for s in fan {
         let mut others = s.iter().copied().filter(|p| *p != v);
         let (Some(a), Some(b), None) = (others.next(), others.next(), others.next()) else {
@@ -492,8 +510,24 @@ impl Fan {
     }
 
     /// The squared distance bound of `t`, or anything from `enough` up when it
-    /// is not below that; `None` when the fan does not cover `t`.
+    /// is not below that, which `None` stands for too; `None` when the fan does
+    /// not cover `t`.
     fn bound(&self, t: &[V3; 3], enough: f32, order: &mut Vec<(f32, f32)>) -> Option<f32> {
+    // A corner is measured against one triangle of the fan. A little room, for
+    // a corner that rounding leaves between two wedges.
+    let out = enough * (1.0 + 1e-3) + 1e-30;
+    for p in t {
+        let d2 = (0..3).map(|k| (self.lo[k] - p[k]).max(p[k] - self.hi[k]).max(0.0).powi(2));
+        if d2.sum::<f32>() > out {
+            return None;
+        }
+    }
+    for &p in t {
+        let far = |w: &Wedge| point_tri_dist2(p, w.tri[0], w.tri[1], w.tri[2]) > out;
+        if self.wedges.iter().all(far) {
+            return None;
+        }
+    }
     let (v, n) = (self.v, self.n);
     // The wedges must cover every direction from `v` that `t` reaches: the
     // arc of `t`'s corners when `v` lies outside `t` (seen along `n`), else
@@ -621,6 +655,14 @@ fn refine_among(
     if b.upper <= goal || depth == 0 {
         return b.upper;
     }
+    // Fewer triangles are near a piece.
+    let mut fewer = Vec::new();
+    let around = if around.len() > FEW {
+        set.keep_around(&t, b.upper, around, &mut fewer);
+        &fewer[..]
+    } else {
+        around
+    };
     let nearest = |p: V3, hint: u32, stack: &mut Stack| {
         if around.is_empty() || around.len() > MANY {
             return set.nearest(p, hint, stack);
