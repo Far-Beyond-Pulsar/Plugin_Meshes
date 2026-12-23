@@ -69,6 +69,9 @@ fn transparency_settings() -> helio_pass_transparent::TransparencySettings {
 /// One renderer's meshes part.
 pub struct MeshesHostPart {
     virtual_geometry: VirtualGeometryHost,
+    /// Says in the editor's tasks how many meshes are still loading.
+    #[cfg(feature = "prepare")]
+    loading: crate::loading_status::LoadingStatus,
     impostors: ImpostorHost,
     /// The geometry of owners without mesh objects (stored foliage), held resident for them.
     owned_geometry: OwnedGeometryHost,
@@ -108,6 +111,8 @@ impl MeshesHostPart {
     pub fn new() -> Self {
         Self {
             virtual_geometry: VirtualGeometryHost::new(),
+            #[cfg(feature = "prepare")]
+            loading: Default::default(),
             impostors: ImpostorHost::new(),
             owned_geometry: OwnedGeometryHost::new(),
             instanced: InstancedMeshHost::new(),
@@ -444,6 +449,8 @@ impl RenderHostPart for MeshesHostPart {
         skins.report(&stats);
         self.impostors.report(&stats);
         self.instanced.report(&stats);
+        #[cfg(feature = "prepare")]
+        self.loading.follow(self.virtual_geometry.loading_meshes(), std::time::Instant::now());
         self.detail.update(self.virtual_geometry.runtime(), &device, &stats);
         let geometry = self.virtual_geometry.geometry_bytes();
         stats.add_named(helio_mesh_api::stats::VG_FALLBACK_BYTES, geometry.fallback);

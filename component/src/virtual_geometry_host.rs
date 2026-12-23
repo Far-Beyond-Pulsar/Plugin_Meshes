@@ -535,6 +535,16 @@ impl VirtualGeometryHost {
         !self.swaps.is_empty()
     }
 
+    /// The meshes wanted with virtual geometry whose cluster data is still
+    /// being read or prepared: they draw their simple copy until it is there.
+    #[cfg(feature = "prepare")]
+    pub(crate) fn loading_meshes(&self) -> usize {
+        self.wanted_by_content
+            .keys()
+            .filter(|content| matches!(self.assets.get(content), Some(HostAsset::Loading(_) | HostAsset::Preparing(..))))
+            .count()
+    }
+
     /// Make the swaps the last [`Self::sync`] decided: each instance shows its
     /// fallback (its full geometry kept on the CPU, released from the GPU) or
     /// its full geometry again. An instance that changed meanwhile is left

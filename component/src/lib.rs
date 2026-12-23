@@ -77,6 +77,8 @@ mod impostor_owned;
 pub mod impostor_prepare;
 #[cfg(feature = "prepare")]
 mod impostor_progress;
+#[cfg(feature = "prepare")]
+mod loading_status;
 #[cfg(feature = "gpu")]
 mod impostor_residency;
 /// The bake state of a mesh's impostor, for the details panel.
