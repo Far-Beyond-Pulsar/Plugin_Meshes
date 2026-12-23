@@ -309,7 +309,7 @@ mod tests {
         let mut component = SkeletalMeshComponent {
             rest_pose: Arc::new(RestPose::new(&skeleton(scale)).unwrap()),
             skin_bounds: Arc::new(SkinBounds::new(&asset)),
-            indices: asset.lods[0].indices.clone(),
+            indices: asset.lods[0].indices.clone().into(),
             loaded_mesh: Some(Arc::new(asset)),
             ..Default::default()
         };

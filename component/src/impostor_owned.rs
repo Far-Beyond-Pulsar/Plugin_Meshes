@@ -596,6 +596,7 @@ mod tests {
             content_id: content,
             tiled_key: 0,
             fallback: None,
+            warmth: Default::default(),
         })
     }
 

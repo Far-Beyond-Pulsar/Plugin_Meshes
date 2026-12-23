@@ -273,61 +273,24 @@ pub fn is_importable_model(ext: &str) -> bool {
 
 /// Serialize a mesh with an optional baked virtual-geometry payload. The
 /// classic geometry, sections and material metadata remain equivalent to a
-/// normal v5 mesh; the VG payload is a separate trailing
+/// normal mesh; the VG payload is a separate trailing
 /// chunk and can be discarded/rebuilt without reimporting the source model.
 pub fn encode_asset_with_vgeo(
     asset: &MeshAssetUpload,
     content_id: u128,
     vgeo: Option<&[u8]>,
 ) -> Vec<u8> {
-    let mut out = encode_asset(asset, content_id);
-    let vgeo = vgeo.unwrap_or_default();
-    out[4..8].copy_from_slice(&VERSION_WITH_BOUNDS.to_le_bytes());
-    out[HEADER_V3..HEADER_V4].copy_from_slice(&(vgeo.len() as u64).to_le_bytes());
-    out.extend_from_slice(vgeo);
-    out
+    file::encode(&asset.into(), content_id, vgeo.unwrap_or_default())
 }
 
-/// Borrow the embedded VG chunk from a v4/v5 `.mesh`, if present and the
+/// Borrow the embedded VG chunk from a `.mesh` (v4 or later), if present and the
 /// enclosing asset has a valid structure. Legacy mesh formats have no chunk.
 pub fn embedded_vgeo(bytes: &[u8]) -> Option<&[u8]> {
-    if bytes.len() < HEADER_V4 || &bytes[0..4] != MAGIC {
+    let layout = Layout::parse(bytes)?;
+    if layout.version < VERSION_WITH_VGEO || layout.end != bytes.len() as u64 {
         return None;
     }
-    let version = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
-    if version != VERSION_WITH_VGEO && version != VERSION_WITH_BOUNDS {
-        return None;
-    }
-    let vcount = usize::try_from(u64::from_le_bytes(bytes[8..16].try_into().ok()?)).ok()?;
-    let icount = usize::try_from(u64::from_le_bytes(bytes[16..24].try_into().ok()?)).ok()?;
-    let metadata_len = usize::try_from(u64::from_le_bytes(
-        bytes[HEADER_V2..HEADER_V3].try_into().ok()?,
-    ))
-    .ok()?;
-    let vgeo_len = usize::try_from(u64::from_le_bytes(
-        bytes[HEADER_V3..HEADER_V4].try_into().ok()?,
-    ))
-    .ok()?;
-    let vstart = if version == VERSION_WITH_BOUNDS {
-        HEADER_V5
-    } else {
-        HEADER_V4
-    };
-    if version == VERSION_WITH_BOUNDS {
-        let bounds = read_bounds(bytes.get(HEADER_V4..HEADER_V5)?)?;
-        if !bounds.is_valid() || bounds.is_empty != (vcount == 0) {
-            return None;
-        }
-    }
-    let geometry_end = vstart
-        .checked_add(vcount.checked_mul(DISK_VERTEX_BYTES)?)?
-        .checked_add(icount.checked_mul(4)?)?;
-    let metadata_end = geometry_end.checked_add(metadata_len)?;
-    let end = metadata_end.checked_add(vgeo_len)?;
-    if end != bytes.len() {
-        return None;
-    }
-    Some(&bytes[metadata_end..end])
+    Some(&bytes[layout.vgeo_start as usize..])
 }
 
 /// The VG chunk of a native `.mesh` read where it lies, positions counted from
@@ -370,24 +333,9 @@ impl EmbeddedVgeoReader {
 /// The content id of the native mesh in `file`, and the length and position of
 /// its VG chunk, which closes the file.
 fn vgeo_chunk(file: &mut dyn engine_fs::ReadSeek) -> Option<(u128, u64, u64)> {
-    use std::io::SeekFrom;
-    let mut header = [0u8; HEADER_V4];
-    file.seek(SeekFrom::Start(0)).ok()?;
-    file.read_exact(&mut header).ok()?;
-    if &header[0..4] != MAGIC {
-        return None;
-    }
-    let version = u32::from_le_bytes(header[4..8].try_into().ok()?);
-    if version != VERSION_WITH_VGEO && version != VERSION_WITH_BOUNDS {
-        return None;
-    }
-    let content_id = u128::from_le_bytes(header[HEADER..HEADER_V2].try_into().ok()?);
-    let len = u64::from_le_bytes(header[HEADER_V3..HEADER_V4].try_into().ok()?);
-    let end = file.seek(SeekFrom::End(0)).ok()?;
-    let start = end
-        .checked_sub(len)
-        .filter(|start| *start >= HEADER_V4 as u64)?;
-    (len > 0).then_some((content_id, len, start))
+    let layout = Layout::read(file)?;
+    let len = layout.end - layout.vgeo_start;
+    (len > 0).then_some((layout.content_id?, len, layout.vgeo_start))
 }
 
 impl std::io::Read for EmbeddedVgeoReader {
@@ -431,24 +379,16 @@ impl std::io::Seek for EmbeddedVgeoReader {
 /// preserving its decoded classic geometry and authored material metadata.
 /// The mesh content id remains the identity of the original vertex/index data.
 pub fn write_embedded_vgeo(path: &Path, content_id: u128, vgeo: &[u8]) -> Result<(), String> {
-    let bytes = engine_fs::virtual_fs::read_file(path)
-        .map_err(|e| format!("read {}: {e}", path.display()))?;
-    let (asset, stored_id) = decode_asset(&bytes)
-        .ok_or_else(|| format!("{} is not a valid native mesh", path.display()))?;
+    let (asset, stored_id) =
+        open_asset(path).ok_or_else(|| format!("{} is not a valid native mesh", path.display()))?;
     if stored_id != content_id {
         return Err(format!(
             "{} changed while its VG data was being built",
             path.display()
         ));
     }
-    let updated = encode_asset_with_vgeo(&asset, stored_id, Some(vgeo));
-    let tmp = path.with_extension("mesh.vgeo.tmp");
-    engine_fs::virtual_fs::write_file(&tmp, &updated)
-        .map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    engine_fs::virtual_fs::rename(&tmp, path).map_err(|e| {
-        let _ = engine_fs::virtual_fs::delete_path(&tmp);
-        format!("replace {}: {e}", path.display())
-    })?;
+    let (len, mut vgeo) = (vgeo.len() as u64, vgeo);
+    file::replace(path, &(&asset).into(), stored_id, &mut vgeo, len)?;
     prime_content_id_cache(path, stored_id);
     Ok(())
 }
@@ -660,22 +600,19 @@ pub fn asset_settings_revision() -> u64 {
     ASSET_SETTINGS_REVISION.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Decode the `.mesh` at `path`, apply `edit` to its metadata, and replace
+/// Open the `.mesh` at `path`, apply `edit` to its metadata, and replace
 /// the file atomically, keeping its geometry, content id and embedded VG.
-fn rewrite_metadata(path: &Path, edit: impl FnOnce(&mut MeshAssetUpload)) -> Result<(), String> {
-    let bytes = engine_fs::virtual_fs::read_file(path)
-        .map_err(|e| format!("read {}: {e}", path.display()))?;
+fn rewrite_metadata(path: &Path, edit: impl FnOnce(&mut MeshAssetFile)) -> Result<(), String> {
+    use std::io::{Read, Seek, SeekFrom};
     let (mut asset, id) =
-        decode_asset(&bytes).ok_or_else(|| format!("{} is not a valid .mesh", path.display()))?;
+        open_asset(path).ok_or_else(|| format!("{} is not a valid .mesh", path.display()))?;
     edit(&mut asset);
-    let encoded = embedded_vgeo(&bytes)
-        .filter(|vgeo| !vgeo.is_empty())
-        .map(|vgeo| encode_asset_with_vgeo(&asset, id, Some(vgeo)))
-        .unwrap_or_else(|| encode_asset(&asset, id));
-    let tmp = path.with_extension("mesh.tmp");
-    engine_fs::virtual_fs::write_file(&tmp, &encoded)
-        .and_then(|()| engine_fs::virtual_fs::rename(&tmp, path))
-        .map_err(|e| format!("write {}: {e}", path.display()))?;
+    let mut old = engine_fs::virtual_fs::open_read(path)
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    let (len, start) = vgeo_chunk(&mut *old).map_or((0, 0), |(_, len, start)| (len, start));
+    old.seek(SeekFrom::Start(start))
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    file::replace(path, &(&asset).into(), id, &mut old.take(len), len)?;
     prime_content_id_cache(path, id);
     pulsar_events::publish_asset_updated(
         pulsar_events::AssetUpdated::new(plugin_editor_api::AssetKind::Mesh).with_path(path),
@@ -687,15 +624,12 @@ fn rewrite_metadata(path: &Path, edit: impl FnOnce(&mut MeshAssetUpload)) -> Res
 /// settings authored on the previous version. Slots match by source material
 /// index, then by name.
 fn carry_over_authored_metadata(native: &Path, upload: &mut MeshAssetUpload) {
-    let Some((previous, _)) = engine_fs::virtual_fs::read_file(native)
-        .ok()
-        .and_then(|b| decode_asset(&b))
-    else {
+    let Some((_, previous_slots, settings)) = read_metadata(native) else {
         return;
     };
-    upload.settings = previous.settings;
+    upload.settings = settings;
     for slot in &mut upload.material_slots {
-        let old = previous.material_slots.iter().find(|old| {
+        let old = previous_slots.iter().find(|old| {
             (slot.source_material.is_some() && old.source_material == slot.source_material)
                 || (!slot.name.is_empty() && old.name == slot.name)
         });
@@ -857,8 +791,18 @@ fn sanitize_file_name(name: &str) -> String {
 pub fn write_mesh_asset(mut upload: MeshAssetUpload, native: &Path) -> Result<PathBuf, String> {
     carry_over_authored_metadata(native, &mut upload);
     let content_id = content_id_for_bytes(&upload.geometry);
-    engine_fs::virtual_fs::write_file(native, &encode_asset(&upload, content_id))
-        .map_err(|e| format!("failed to write native mesh {}: {e}", native.display()))?;
+    // A generated mesh's folder may not exist yet.
+    if let Some(folder) = native.parent() {
+        engine_fs::virtual_fs::create_dir_all(folder)
+            .map_err(|e| format!("create {}: {e}", folder.display()))?;
+    }
+    file::replace(
+        native,
+        &(&upload).into(),
+        content_id,
+        &mut std::io::empty(),
+        0,
+    )?;
 
     // Placed meshes naming this asset reload it (the level editor subscribes).
     pulsar_events::publish_asset_updated(
@@ -1227,7 +1171,7 @@ mod tests {
     }
 
     #[test]
-    fn v5_round_trips_exact_bounds_and_vgeo() {
+    fn the_current_version_round_trips_exact_bounds_and_vgeo() {
         let mesh = MeshUpload {
             vertices: vec![
                 PackedVertex {
@@ -1251,7 +1195,7 @@ mod tests {
         let bytes = encode_asset_with_vgeo(&asset, 123, Some(b"vg"));
         assert_eq!(
             u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
-            VERSION_WITH_BOUNDS
+            VERSION_MAPPABLE
         );
         let (decoded, id) = decode_asset(&bytes).unwrap();
         assert_eq!(id, 123);
@@ -1314,16 +1258,135 @@ mod tests {
         assert_eq!(decoded.bounds.max, [1.0, 2.0, 3.0]);
     }
 
+    /// The v6 file `bytes` as version 5 stored it.
+    fn as_v5(bytes: &[u8]) -> Vec<u8> {
+        let layout = Layout::parse(bytes).unwrap();
+        let (asset, _) = decode_asset(bytes).unwrap();
+        let mut v5 = bytes[..HEADER_V5].to_vec();
+        v5[4..8].copy_from_slice(&VERSION_WITH_BOUNDS.to_le_bytes());
+        v5.extend(disk_vertex_bytes(&asset.geometry.vertices));
+        v5.extend_from_slice(&bytes[layout.index_start as usize..]);
+        v5
+    }
+
+    /// An older file is converted once, into the project's cache, and mapped
+    /// from there; the file itself is not touched. A changed file is converted
+    /// again.
+    #[test]
+    fn an_older_mesh_is_mapped_from_the_cache_and_its_file_stays() {
+        let dir = std::env::temp_dir().join(format!("mesh-converted-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("m.mesh");
+        let mut asset = triangle_asset();
+        let first = asset.geometry.vertices[0];
+        asset.geometry.vertices.resize(40_000, first);
+        for (at, vertex) in asset.geometry.vertices.iter_mut().enumerate() {
+            vertex.position = [at as f32, 1.0, 2.0];
+            vertex.tex_coords0 = [0.5, at as f32];
+            vertex.set_bitangent_sign(-1.0);
+        }
+        asset.bounds = MeshLocalBounds::from_geometry(&asset.geometry).unwrap();
+        let old = as_v5(&encode_asset_with_vgeo(&asset, 9, Some(b"clusters")));
+        std::fs::write(&path, &old).unwrap();
+        assert!(open_converted(&dir.join("none.mesh")).is_none());
+
+        pulsar_scenedb::set_derived_cache_dir(Some(dir.join("derived")));
+        for _ in 0..2 {
+            let (mesh, id) = crate::mesh_files::open_mesh_asset(&path).unwrap();
+            assert_eq!(id, 9);
+            assert_eq!(mesh.vertices.is_mapped(), cfg!(windows));
+            assert_eq!(mesh.indices.is_mapped(), cfg!(windows));
+            assert_eq!(&*mesh.vertices, &asset.geometry.vertices[..]);
+            assert_eq!(&*mesh.indices, &asset.geometry.indices[..]);
+            assert_eq!(mesh.sections, asset.sections);
+            assert_eq!(mesh.bounds, asset.bounds);
+        }
+        assert_eq!(pulsar_scenedb::derived_stats().misses, 1);
+        assert_eq!(std::fs::read(&path).unwrap(), old);
+
+        asset.geometry.vertices.push(first);
+        let changed = as_v5(&encode_asset_with_vgeo(&asset, 10, None));
+        std::fs::write(&path, changed).unwrap();
+        let (mesh, id) = crate::mesh_files::open_mesh_asset(&path).unwrap();
+        assert_eq!((id, mesh.vertices.len()), (10, 40_001));
+        drop(mesh);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A placed mesh reads the file: a rewrite of it (settings, cluster data, a
+    /// reimport) leaves what is already loaded as it was, and an older file
+    /// becomes mappable without losing anything.
+    #[test]
+    fn a_mapped_mesh_is_the_file_and_the_file_can_be_replaced_under_it() {
+        let dir = std::env::temp_dir().join(format!("mesh-mapped-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("m.mesh");
+        let mut asset = triangle_asset();
+        // A reimport finds the authored slot by its name.
+        asset.material_slots[0].name = "bark".into();
+        for (at, vertex) in asset.geometry.vertices.iter_mut().enumerate() {
+            vertex.position = [at as f32, 1.0, 2.0];
+            vertex.tex_coords0 = [0.5, at as f32];
+            vertex.set_lightmap_uv([0.25, 1.0]);
+            vertex.set_bitangent_sign(-1.0);
+        }
+        asset.bounds = MeshLocalBounds::from_geometry(&asset.geometry).unwrap();
+        let current = encode_asset_with_vgeo(&asset, 9, Some(b"clusters"));
+        std::fs::write(&path, as_v5(&current)).unwrap();
+        assert!(map_asset(&path).is_none(), "version 5 is read into memory");
+        let (read, id) = open_asset(&path).unwrap();
+        assert_eq!(id, 9);
+        assert!(!read.vertices.is_mapped());
+
+        assert_eq!(upgrade_asset(&path), Ok(true));
+        assert_eq!(upgrade_asset(&path), Ok(false));
+        assert_eq!(std::fs::read(&path).unwrap(), current);
+        let (mapped, id) = open_asset(&path).unwrap();
+        assert_eq!(id, 9);
+        assert_eq!(mapped.vertices.is_mapped(), cfg!(windows));
+        assert_eq!(mapped.indices.is_mapped(), cfg!(windows));
+        assert_eq!(mapped.vertices, read.vertices);
+        assert_eq!(&*mapped.vertices, &asset.geometry.vertices[..]);
+        assert_eq!(&*mapped.indices, &asset.geometry.indices[..]);
+        assert_eq!(mapped.bounds, asset.bounds);
+
+        set_default_materials(&path, &["materials/A.mat".to_owned()]).unwrap();
+        write_embedded_vgeo(&path, 9, b"other clusters").unwrap();
+        let mut reimported = triangle_asset();
+        reimported.material_slots[0].name = "bark".into();
+        reimported.geometry.vertices[0].position = [8.0; 3];
+        reimported.bounds = MeshLocalBounds::from_geometry(&reimported.geometry).unwrap();
+        write_mesh_asset(reimported, &path).unwrap();
+        // A plain write over it (a sync, a paste) as well.
+        let bytes = std::fs::read(&path).unwrap();
+        engine_fs::virtual_fs::write_file(&path, &bytes).unwrap();
+
+        assert_eq!(&*mapped.vertices, &asset.geometry.vertices[..]);
+        let (new, _) = open_asset(&path).unwrap();
+        assert_eq!(new.vertices[0].position, [8.0; 3]);
+        assert_eq!(new.material_slots[0].material_asset, "materials/A.mat");
+        assert!(
+            std::fs::read_dir(&dir).unwrap().count() == 1,
+            "no temporary file is left"
+        );
+        drop((mapped, new));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn v3_and_v4_derive_bounds_and_v4_keeps_embedded_vgeo() {
         let geometry = MeshUpload {
             vertices: vec![
                 PackedVertex {
                     position: [-2.0, 1.0, 3.0],
+                    // The sign of 1 in its last byte: the old formats keep a sign.
+                    tangent: 127 << 24,
                     ..PackedVertex::zeroed()
                 },
                 PackedVertex {
                     position: [5.0, 7.0, -4.0],
+                    // The sign of 1 in its last byte: the old formats keep a sign.
+                    tangent: 127 << 24,
                     ..PackedVertex::zeroed()
                 },
             ],
@@ -1343,7 +1406,11 @@ mod tests {
                 ..MeshMaterialSlot::default()
             }],
         };
-        let v5 = encode_asset_with_vgeo(&asset, 17, Some(b"legacy-vgeo"));
+        let v5 = as_v5(&encode_asset_with_vgeo(&asset, 17, Some(b"legacy-vgeo")));
+        let (decoded_v5, id) = decode_asset(&v5).unwrap();
+        assert_eq!((decoded_v5.bounds, id), (asset.bounds, 17));
+        assert_eq!(decoded_v5.geometry.vertices, asset.geometry.vertices);
+        assert_eq!(embedded_vgeo(&v5), Some(b"legacy-vgeo".as_slice()));
 
         let mut v4 = v5.clone();
         v4.drain(HEADER_V4..HEADER_V5);
@@ -1353,7 +1420,7 @@ mod tests {
         assert_eq!(decoded_v4.material_slots, asset.material_slots);
         assert_eq!(embedded_vgeo(&v4), Some(b"legacy-vgeo".as_slice()));
 
-        let mut v3 = encode_asset(&asset, 17);
+        let mut v3 = as_v5(&encode_asset(&asset, 17));
         v3.drain(HEADER_V4..HEADER_V5);
         v3.drain(HEADER_V3..HEADER_V4);
         v3[4..8].copy_from_slice(&VERSION_WITH_SECTIONS.to_le_bytes());

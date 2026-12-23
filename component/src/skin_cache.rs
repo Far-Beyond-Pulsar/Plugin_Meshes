@@ -271,7 +271,7 @@ pub struct SkinCache {
     known: HashMap<Entity, Known>,
     /// Instances skinned this frame and not wanted (zero with a view).
     jobs: Vec<SkinJob>,
-    bind_group: Option<([wgpu::Buffer; 5], wgpu::BindGroup)>,
+    bind_group: helio_core::gpu_cache::BindGroupSlot,
     frame: u64,
     epoch: u64,
     generation: u64,
@@ -403,7 +403,7 @@ impl SkinCache {
             posed_last: Vec::new(),
             known: HashMap::new(),
             jobs: Vec::new(),
-            bind_group: None,
+            bind_group: Default::default(),
             frame: 0,
             epoch: 0,
             generation: 0,
@@ -1109,35 +1109,25 @@ impl SkinCache {
                 _pad: 0,
             }),
         );
-        let key = [
-            self.jobs_buffer.clone(),
-            vertices,
-            skin,
-            palette,
-            self.cache.clone(),
-        ];
-        if self.bind_group.as_ref().is_none_or(|(k, _)| *k != key) {
-            let entries: Vec<_> = std::iter::once(&self.frame_uniform)
-                .chain(key.iter())
-                .enumerate()
-                .map(|(binding, buffer)| wgpu::BindGroupEntry {
-                    binding: binding as u32,
-                    resource: buffer.as_entire_binding(),
-                })
-                .collect();
-            let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("Skin cache"),
-                layout: &self.layout,
-                entries: &entries,
-            });
-            self.bind_group = Some((key, group));
-        }
+        let bind_group = self.bind_group.buffers(
+            &self.device,
+            &self.layout,
+            "Skin cache",
+            &[
+                &self.frame_uniform,
+                &self.jobs_buffer,
+                &vertices,
+                &skin,
+                &palette,
+                &self.cache,
+            ],
+        );
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("SkinCache"),
             timestamp_writes: None,
         });
         pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &self.bind_group.as_ref().expect("made above").1, &[]);
+        pass.set_bind_group(0, &bind_group, &[]);
         pass.dispatch_workgroups(groups_x, groups.div_ceil(GROUPS_X), 1);
         drop(pass);
         self.generation += 1;
