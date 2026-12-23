@@ -5,7 +5,8 @@
 
 use crate::feedback::Feedback;
 use crate::ranges::{Range, RangeAlloc};
-use crate::scheduler::{Fetch, PageScheduler, SchedulerConfig, SchedulerStats, Upload};
+use crate::feedback::CLASS_NEEDED;
+use crate::scheduler::{Fetch, PageScheduler, PoolShrink, SchedulerConfig, SchedulerStats, Upload};
 use crate::source::VgeoSource;
 use helio_vg_format::*;
 use pulsar_scenedb::{Prefetch, Residency};
@@ -140,6 +141,8 @@ pub struct StoreCore {
     table_version: u64,
     /// New assets registered since the last [`Self::update`] ([`Self::registration_room`]).
     registered: u32,
+    /// Pages the last readback needed, root pages left out.
+    needed: u32,
 }
 
 fn validate_page(bytes: &[u8], local: u32) -> Result<(), String> {
@@ -177,6 +180,7 @@ impl StoreCore {
             asset_slot_capacity: 16,
             table_version: 1,
             registered: 0,
+            needed: 0,
         }
     }
 
@@ -293,6 +297,33 @@ impl StoreCore {
     pub fn slot_capacity(&self) -> u32 {
         self.sched.slot_capacity()
     }
+    pub fn slot_limit(&self) -> u32 {
+        self.sched.slot_limit()
+    }
+
+    /// Pages the views' cuts need as of the last readback, in the pool or not, and every root page:
+    /// the pool that would show the asked-for error everywhere.
+    pub fn wanted_pages(&self) -> u32 {
+        self.sched.pinned_roots() + self.needed
+    }
+
+    /// Let the pool hold at most `slots` pages ([`PageScheduler::set_limit`]). Returns what to copy
+    /// and the residency-table entries that changed.
+    pub fn set_slot_limit(&mut self, slots: u32) -> (PoolShrink, Vec<(u32, u32)>) {
+        let shrink = self.sched.set_limit(slots, self.frame + 1);
+        let evicted = shrink.evicted.iter().map(|&page| (page, PAGE_NOT_RESIDENT));
+        let writes: Vec<(u32, u32)> = evicted
+            .chain(shrink.moved.iter().map(|&(page, _, to)| (page, to)))
+            .collect();
+        for &(page, value) in &writes {
+            self.table[page as usize] = value;
+        }
+        if !writes.is_empty() {
+            self.table_version += 1;
+        }
+        (shrink, writes)
+    }
+
     pub fn cached_pages(&self) -> usize {
         self.caches.len()
     }
@@ -449,9 +480,11 @@ impl StoreCore {
     /// Feed one decoded readback to the scheduler.
     pub fn ingest(&mut self, fb: &Feedback) {
         let frame = self.frame;
+        self.needed = 0;
         for &(page, class) in &fb.wanted {
             if self.locate(page).is_some() {
-                self.sched.want(page, class, frame);
+                let root = self.sched.want(page, class, frame);
+                self.needed += u32::from(!root && class >= CLASS_NEEDED);
             }
         }
     }
@@ -641,6 +674,31 @@ mod tests {
             }
         }
         assert!(c.scheduler_stats().evictions > 0);
+    }
+
+    #[test]
+    fn a_smaller_limit_keeps_the_table_true_and_counts_what_is_wanted() {
+        let mut c = StoreCore::new(cfg(8), 8);
+        let r = c.register(Arc::new(FakeSource::new(9, 8, 1))).unwrap();
+        c.update();
+        c.ingest(&Feedback {
+            wanted: (1..8).map(|p| (r.page_base + p, u8::from(p < 6))).collect(),
+        });
+        c.update();
+        assert_eq!(c.scheduler_stats().resident_pages, 8);
+        assert_eq!(c.wanted_pages(), 6, "the root and five; two are only loaded ahead");
+        let version = c.table_version();
+        let (shrink, writes) = c.set_slot_limit(3);
+        assert_eq!(shrink.evicted.len(), 5);
+        assert_eq!(writes.len(), 5 + shrink.moved.len());
+        assert_ne!(c.table_version(), version);
+        for page in 0..8 {
+            let global = r.page_base + page;
+            let slot = c.slot_of_page(global).unwrap_or(PAGE_NOT_RESIDENT);
+            assert_eq!(c.table()[global as usize], slot);
+            assert!(slot == PAGE_NOT_RESIDENT || slot < 3);
+        }
+        assert_eq!(c.set_slot_limit(8).1, vec![]);
     }
 
     #[test]

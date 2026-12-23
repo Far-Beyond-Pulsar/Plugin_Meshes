@@ -83,6 +83,15 @@ impl PageState {
 /// `(0 unused, else class + 1; last wanted; page)`.
 type Victims = BinaryHeap<Reverse<(u8, u64, u32)>>;
 
+/// What a smaller pool gives up ([`PageScheduler::set_limit`]).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct PoolShrink {
+    /// Pages that left the pool.
+    pub evicted: Vec<u32>,
+    /// Pages that stay but lived past the new end: `(page, from slot, to slot)`.
+    pub moved: Vec<(u32, u32, u32)>,
+}
+
 /// One page to copy into a pool slot.
 #[derive(Debug)]
 pub struct Upload<T> {
@@ -203,16 +212,19 @@ impl PageScheduler {
 
     /// A view wants `page`, and shows an error of `class` without it. For a page
     /// in the pool this is what keeps it there; an absent one is requested.
-    pub fn want(&mut self, page: u32, class: u8, frame: u64) {
+    /// Returns whether it is a root page.
+    pub fn want(&mut self, page: u32, class: u8, frame: u64) -> bool {
         let st = self.pages.entry(page).or_default();
         let class = match st.seen {
             Some((c, f)) if f == frame => c.max(class),
             _ => class,
         };
         st.seen = Some((class, frame));
-        if st.slot.is_none() && !st.root {
+        let root = st.root;
+        if st.slot.is_none() && !root {
             self.waiting.insert(page);
         }
+        root
     }
 
     /// The host needs `page` whatever the views say (a coarser copy is made
@@ -326,19 +338,62 @@ impl PageScheduler {
             break Some(page);
         };
         heap.extend(spared);
-        let taken = page.map(|page| {
-            let st = self.pages.get_mut(&page).expect("victim state");
-            let slot = st.slot.take().expect("victim slot");
-            let parents = st.deps.clone();
-            self.release_deps(&parents);
-            heap.extend(parents.iter().filter_map(|&d| self.victim(d, frame)));
-            self.slots[slot as usize] = None;
-            self.resident -= 1;
-            self.evictions += 1;
-            (slot, Some(page))
-        });
+        let taken = page.map(|page| (self.evict(page, frame, &mut heap), Some(page)));
         *victims = Some(heap);
         taken
+    }
+
+    /// Take a victim out of the pool; its parents may now leave too. Returns its slot.
+    fn evict(&mut self, page: u32, frame: u64, victims: &mut Victims) -> u32 {
+        let st = self.pages.get_mut(&page).expect("victim state");
+        let slot = st.slot.take().expect("victim slot");
+        let parents = st.deps.clone();
+        self.release_deps(&parents);
+        victims.extend(parents.iter().filter_map(|&d| self.victim(d, frame)));
+        self.slots[slot as usize] = None;
+        self.resident -= 1;
+        self.evictions += 1;
+        slot
+    }
+
+    /// Let the pool hold at most `limit` pages from the plan of `frame` on, and
+    /// no fewer than its root pages. A pool that has more slots gives up
+    /// the pages it is asked for least and closes the gaps: slots past the
+    /// limit are empty when this returns, the caller copies `moved` and clears
+    /// the table entries of `evicted`.
+    pub fn set_limit(&mut self, limit: u32, frame: u64) -> PoolShrink {
+        let limit = limit.max(self.pinned_roots()).max(1);
+        self.limit = limit;
+        let mut out = PoolShrink::default();
+        if self.capacity <= limit {
+            return out;
+        }
+        let mut victims = self.victims(frame);
+        while self.resident > limit {
+            let Some(Reverse((.., page))) = victims.pop() else {
+                break;
+            };
+            self.evict(page, frame, &mut victims);
+            out.evicted.push(page);
+        }
+        debug_assert!(self.resident <= limit, "only roots and their dependents are kept");
+        let mut free: Vec<u32> = (0..limit)
+            .rev()
+            .filter(|&slot| self.slots[slot as usize].is_none())
+            .collect();
+        for from in limit..self.capacity {
+            let Some(page) = self.slots[from as usize].take() else {
+                continue;
+            };
+            let to = free.pop().expect("a slot for every resident page");
+            self.slots[to as usize] = Some(page);
+            self.pages.get_mut(&page).expect("resident page").slot = Some(to);
+            out.moved.push((page, from, to));
+        }
+        self.slots.truncate(limit as usize);
+        self.free = free;
+        self.capacity = limit;
+        out
     }
 
     fn release_deps(&mut self, deps: &[u32]) {
@@ -482,7 +537,9 @@ impl PageScheduler {
             }
             true
         });
-        let front = self.cfg.lookahead.min(cands.len());
+        // Twice what may go up: what is read from disk now is uploaded next.
+        let lookahead = self.cfg.lookahead.max(max_uploads as usize * 2);
+        let front = lookahead.min(cands.len());
         if front < cands.len() {
             cands.select_nth_unstable(front);
         }
@@ -605,6 +662,58 @@ mod tests {
         assert_eq!((s.stats().waiting_pages, s.stats().waiting_class), (1, Some(1)));
         assert_eq!(pages(s.plan(13, 2, 2, ready)), vec![5]);
         assert_eq!((s.stats().waiting_pages, s.stats().waiting_class), (0, None));
+    }
+
+    /// A pool made smaller keeps its roots and what is wanted most, every page it keeps with its
+    /// parents, in slots under the new end; one made larger again fills up.
+    #[test]
+    fn a_smaller_pool_keeps_the_largest_errors_and_leaves_no_slot_past_its_end() {
+        let mut s = PageScheduler::new(SchedulerConfig::default(), 16, 4, 16);
+        s.pin_root(0);
+        for page in 1..16 {
+            // Pages 1..8 each need the page before them, as levels of one mesh do.
+            s.set_deps(page, if page < 8 { vec![page - 1] } else { vec![] });
+        }
+        for page in 1..16 {
+            s.want(page, if page < 8 { 9 } else { 2 }, 1);
+        }
+        assert_eq!(s.plan(1, 32, 32, ready).len(), 16);
+        let before: HashMap<u32, u32> = (0..16).map(|p| (p, s.slot_of(p).unwrap())).collect();
+        let shrink = s.set_limit(9, 2);
+        assert_eq!(shrink.evicted.len(), 7);
+        assert!(shrink.evicted.iter().all(|&p| p >= 8), "{:?}", shrink.evicted);
+        assert_eq!((s.stats().resident_pages, s.slot_capacity()), (9, 9));
+        let mut used = HashSet::new();
+        for page in 0..16 {
+            let Some(slot) = s.slot_of(page) else { continue };
+            assert!(slot < 9 && used.insert(slot), "page {page} in slot {slot}");
+            match shrink.moved.iter().find(|m| m.0 == page) {
+                Some(&(_, from, to)) => assert_eq!((from, to), (before[&page], slot)),
+                None => assert_eq!(slot, before[&page]),
+            }
+        }
+        assert!((0..8).all(|p| s.is_resident(p)));
+        assert_eq!(s.set_limit(12, 3), PoolShrink::default());
+        for page in 1..16 {
+            s.want(page, if page < 8 { 9 } else { 2 }, 3);
+        }
+        s.plan(3, 32, 32, ready);
+        assert_eq!(s.stats().resident_pages, 12);
+        // Never under the roots.
+        s.set_limit(0, 4);
+        assert_eq!((s.slot_limit(), s.is_resident(0)), (1, true));
+    }
+
+    #[test]
+    fn more_uploads_a_frame_load_more_pages() {
+        let loaded = |uploads| {
+            let mut s = PageScheduler::new(SchedulerConfig::default(), 512, 4, 512);
+            for page in 0..300 {
+                s.want(page, 3, 1);
+            }
+            s.plan(1, uploads, 0, ready).len()
+        };
+        assert_eq!((loaded(1), loaded(16), loaded(256)), (1, 16, 256));
     }
 
     #[test]

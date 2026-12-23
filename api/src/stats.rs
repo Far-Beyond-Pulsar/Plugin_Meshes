@@ -121,6 +121,14 @@ pub const VG_COPIES_FLOOR_BYTES: &str = "meshes.vg_copies_floor_bytes";
 pub const VG_COPIES_EXTRA_BYTES: &str = "meshes.vg_copies_extra_bytes";
 pub const VG_COPIES_LIMIT_BYTES: &str = "meshes.vg_copies_limit_bytes";
 pub const VG_COPIES_COARSER: &str = "meshes.vg_copies_coarser";
+/// Virtual geometry's loaded detail (Detail Memory): bytes held, the most it may hold now, and what
+/// the views need at their shape error, loaded or not.
+pub const VG_DETAIL_BYTES: &str = "meshes.vg_detail_bytes";
+pub const VG_DETAIL_LIMIT_BYTES: &str = "meshes.vg_detail_limit_bytes";
+pub const VG_DETAIL_WANTED_BYTES: &str = "meshes.vg_detail_wanted_bytes";
+/// The largest shape error on screen that still waits for its detail, in hundredths of a display
+/// pixel (0: none waits).
+pub const VG_DETAIL_WAITING_ERROR: &str = "meshes.vg_detail_waiting_error_px100";
 /// CPU microseconds of the last frame's impostor sync, virtual-geometry sync
 /// and ray-traced scene preparation (the profiler's scopes `impostors.sync`,
 /// `virtual_geometry.sync`, `ray_scene.prepare`, as numbers any view of the

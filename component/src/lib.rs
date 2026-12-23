@@ -54,6 +54,8 @@ pub mod clade_view;
 pub mod copy_budget;
 pub mod components;
 #[cfg(feature = "gpu")]
+mod detail_memory;
+#[cfg(feature = "gpu")]
 mod expected_geometry;
 #[cfg(feature = "gpu")]
 pub mod host_part;

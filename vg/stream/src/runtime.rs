@@ -23,6 +23,7 @@
 //! GPU.
 
 use crate::core::{VgStreamConfig, VgStreamError};
+use crate::pool_size::CardMemory;
 use crate::source::VgeoSource;
 use crate::store::{VgAssetHandle, VgAssetStore};
 use helio_vg_format::{VgAssetReadyRow, VgMode};
@@ -46,8 +47,11 @@ pub struct VgRuntimeSettings {
     /// (by at most `helio_pass_vg_cull::TILE_SCALE_MAX`); it only engages on
     /// pathological overdraw.
     pub tile_density_limit: f32,
-    /// Page pool budget in MiB (applied when the store is created).
+    /// The most the page pool may take, in MiB; 0: as much as the card has free
+    /// ([`crate::pool_size`], from [`VgRuntime::set_card_memory`]).
     pub page_budget_mb: u32,
+    /// Pages of 128 KiB uploaded a frame at the most (root pages come on top).
+    pub page_uploads: u32,
     /// Ceiling on visible clusters per frame (a ceiling, not an allocation).
     pub max_visible_clusters: u32,
     pub two_phase_occlusion: bool,
@@ -70,7 +74,8 @@ impl Default for VgRuntimeSettings {
             tau_px: 1.0,
             prefetch_factor: 2.0,
             tile_density_limit: helio_vg_format::DEFAULT_TILE_DENSITY_LIMIT,
-            page_budget_mb: 512,
+            page_budget_mb: 0,
+            page_uploads: 16,
             max_visible_clusters: 4_194_304,
             two_phase_occlusion: true,
             fit_surface_bins: true,
@@ -85,6 +90,8 @@ struct AssetEntry {
     source: Option<Arc<dyn VgeoSource>>,
     handle: Option<VgAssetHandle>,
     failed: bool,
+    /// Its root pages did not fit the pool's limit: tried again under another.
+    over_budget: bool,
 }
 
 /// One asset of [`VgRuntime::assets`].
@@ -122,6 +129,18 @@ struct State {
     store: Option<VgAssetStore>,
     assets: Vec<AssetEntry>,
     reports: HashMap<[u64; 2], VgAssetReport>,
+    /// The pool's limit in bytes while no size is set, once the card's memory was read.
+    automatic: Option<u64>,
+}
+
+impl State {
+    /// The pool's limit under `settings`, in bytes.
+    fn pool_limit(&self, settings: &VgRuntimeSettings) -> u64 {
+        match settings.page_budget_mb {
+            0 => self.automatic.unwrap_or(crate::pool_size::FLOOR),
+            mb => u64::from(mb) << 20,
+        }
+    }
 }
 
 /// Whether the renderer a runtime's passes are built for draws virtual
@@ -251,6 +270,7 @@ impl VgRuntime {
             source: Some(source),
             handle: None,
             failed: false,
+            over_budget: false,
         });
         self.0.host_version.fetch_add(1, Ordering::Relaxed);
         self.0.assets_version.fetch_add(1, Ordering::Relaxed);
@@ -351,11 +371,12 @@ impl VgRuntime {
     /// the next [`VgAssetStore::update`]). Cheap when idle. Call from the
     /// renderer side (derivation or pass `prepare`).
     pub fn service(&self, device: &wgpu::Device, queue: &wgpu::Queue) {
-        let budget = self.settings().page_budget_mb;
+        let settings = self.settings();
         let mut state = lock(&self.0.state);
         if state.store.is_none() {
             let cfg = VgStreamConfig {
-                budget_mb: budget,
+                budget_mb: (state.pool_limit(&settings) >> 20) as u32,
+                uploads_per_frame: settings.page_uploads.max(1),
                 ..VgStreamConfig::default()
             };
             state.store = Some(VgAssetStore::new(device, queue, cfg));
@@ -387,18 +408,43 @@ impl VgRuntime {
                 Err(error) => {
                     log::warn!("virtual geometry: asset not registered: {error}");
                     entry.failed = true;
+                    entry.over_budget = matches!(error, VgStreamError::Budget { .. });
                     self.0.assets_version.fetch_add(1, Ordering::Relaxed);
                 }
             }
         }
     }
 
-    /// The per-frame streaming step (`VgAssetStore::update`). No-op before
-    /// the store exists.
+    /// The per-frame streaming step (`VgAssetStore::update`), under the pool
+    /// size and uploads the settings ask for now. No-op before the store exists.
     pub fn update(&self) {
-        if let Some(store) = lock(&self.0.state).store.as_mut() {
-            store.update();
+        let settings = self.settings();
+        let mut state = lock(&self.0.state);
+        let limit = state.pool_limit(&settings);
+        let State { store: Some(store), assets, .. } = &mut *state else {
+            return;
+        };
+        let before = store.core().slot_limit();
+        store.set_pool_limit(limit);
+        if store.core().slot_limit() > before {
+            for entry in assets.iter_mut().filter(|e| e.over_budget) {
+                (entry.failed, entry.over_budget) = (false, false);
+            }
         }
+        store.set_uploads_per_frame(settings.page_uploads);
+        store.update();
+    }
+
+    /// The card's memory as the system accounts it now (`None`: it cannot be
+    /// read). A host reads it about once a second; it decides the pool's limit
+    /// while the settings name none.
+    pub fn set_card_memory(&self, card: Option<CardMemory>) {
+        let mut state = lock(&self.0.state);
+        let Some((pool, most)) = state.store.as_ref().map(|s| (s.pool_bytes(), s.pool_ceiling_bytes())) else {
+            return;
+        };
+        let now = state.automatic.unwrap_or(crate::pool_size::FLOOR);
+        state.automatic = Some(crate::pool_size::automatic(now, card, pool, most));
     }
 
     /// Run `f` over the store, if it exists.

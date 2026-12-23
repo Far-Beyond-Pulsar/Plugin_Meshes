@@ -361,3 +361,82 @@ fn requested_assets_register_a_bounded_number_a_streaming_step() {
     runtime.service(&device, &queue);
     assert_eq!(registered(), limit + 6);
 }
+
+/// The pool's size and its uploads a frame follow the settings while it runs: a smaller pool keeps
+/// its pages' bytes and the residency table true and frees the memory, a larger one fills again.
+#[test]
+fn the_page_pool_follows_its_settings_without_a_restart() {
+    let Some((device, queue)) = device() else {
+        eprintln!("no wgpu adapter; skipping");
+        return;
+    };
+    const PAGES: u32 = 60;
+    let settings = |page_budget_mb, page_uploads| VgRuntimeSettings {
+        page_budget_mb,
+        page_uploads,
+        ..Default::default()
+    };
+    let runtime = VgRuntime::new(settings(8, 2));
+    let source = Arc::new(FakeSource::new(7, PAGES, 2));
+    runtime.request_asset(7, source.clone());
+    runtime.service(&device, &queue);
+    let wanted: Vec<u32> = (0..PAGES).collect();
+    let stats = || runtime.with_store(|s| s.stats()).unwrap();
+    let step = |frames: usize| {
+        let mut most = 0;
+        for _ in 0..frames {
+            let before = runtime.with_store(|s| s.stats().uploads).unwrap();
+            runtime.with_store(|s| s.core_mut().request_local_pages(0, &wanted));
+            runtime.update();
+            most = most.max(runtime.with_store(|s| s.stats().uploads).unwrap() - before);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        most
+    };
+    for _ in 0..2000 {
+        if stats().root_pages_resident == 2 {
+            break;
+        }
+        step(1);
+    }
+    assert_eq!(step(200), 2, "the uploads of one frame");
+    assert_eq!((stats().slot_limit, stats().resident_pages), (64, PAGES));
+    assert!(stats().pool_buffer_bytes <= 8 << 20);
+
+    let check = || {
+        for local in 0..PAGES {
+            let slot = runtime.with_store(|s| s.page_slot(page_of(s, local))).unwrap();
+            let Some(slot) = slot else { continue };
+            let bytes = runtime
+                .with_store(|s| {
+                    let pool = s.buffer(VgBuffer::PagePool);
+                    read_buffer(&device, &queue, pool, u64::from(slot) * u64::from(PAGE_BYTES), 4096)
+                })
+                .unwrap();
+            assert_eq!(bytes, source.read_page(local).unwrap()[..4096], "page {local} in slot {slot}");
+            let row = runtime
+                .with_store(|s| {
+                    let row = u64::from(page_of(s, local)) * 4;
+                    read_buffer(&device, &queue, s.buffer(VgBuffer::Residency), row, 4)
+                })
+                .unwrap();
+            assert_eq!(row, slot.to_le_bytes());
+        }
+    };
+    runtime.set_settings(settings(2, 16));
+    runtime.update();
+    assert_eq!((stats().slot_limit, stats().resident_pages), (16, 16));
+    assert_eq!(stats().pool_buffer_bytes, 2 << 20, "the memory is given back");
+    check();
+
+    runtime.set_settings(settings(0, 16));
+    assert!(step(200) > 2);
+    assert_eq!(stats().resident_pages, PAGES);
+    assert_eq!(stats().slot_limit, (helio_vg_stream::pool_size::FLOOR / u64::from(PAGE_BYTES)) as u32);
+    check();
+}
+
+/// The global id of page `local` of the only asset.
+fn page_of(store: &VgAssetStore, local: u32) -> u32 {
+    store.core().assets().next().expect("the asset").1.pages.start + local
+}

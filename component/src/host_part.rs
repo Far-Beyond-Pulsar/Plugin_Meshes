@@ -81,6 +81,8 @@ pub struct MeshesHostPart {
     render_scale: f32,
     /// What the Problems panel says about the settings.
     findings: crate::settings_findings::SettingsFindings,
+    /// Virtual geometry's loaded detail beside its limit.
+    detail: crate::detail_memory::DetailMemory,
     /// What the Problems panel says about LOD levels that cannot be drawn.
     lod_findings: crate::lod_findings::LodFindings,
     /// The ray-traced scene, made on the first frame (the renderer's
@@ -112,6 +114,7 @@ impl MeshesHostPart {
             settings_override: None,
             render_scale: 1.0,
             findings: Default::default(),
+            detail: Default::default(),
             lod_findings: Default::default(),
             ray_scene: RayScene::Pending,
             expected_geometry: Default::default(),
@@ -209,6 +212,7 @@ pub fn virtual_geometry_runtime_settings(
         meshes,
         tau_px: settings.tau_pixels,
         page_budget_mb: settings.page_budget_mb,
+        page_uploads: settings.page_uploads,
         max_visible_clusters: settings.max_visible_clusters,
         two_phase_occlusion: settings.two_phase_occlusion,
         fit_surface_bins: settings.fit_cut_outs,
@@ -437,6 +441,7 @@ impl RenderHostPart for MeshesHostPart {
         skins.report(&stats);
         self.impostors.report(&stats);
         self.instanced.report(&stats);
+        self.detail.update(self.virtual_geometry.runtime(), &device, &stats);
         let geometry = self.virtual_geometry.geometry_bytes();
         stats.add_named(helio_mesh_api::stats::VG_FALLBACK_BYTES, geometry.fallback);
         stats.add_named(helio_mesh_api::stats::VG_CLASSIC_BYTES, geometry.classic);
@@ -529,6 +534,7 @@ mod tests {
             prefetch_factor: 4.5,
             tile_density_limit: 0.0,
             page_budget_mb: 777,
+            page_uploads: 33,
             max_visible_clusters: 123_456,
             two_phase_occlusion: false,
             fit_cut_outs: false,
@@ -542,7 +548,7 @@ mod tests {
             runtime.tile_density_limit, 0.0,
             "0 (valve off) is forwarded"
         );
-        assert_eq!(runtime.page_budget_mb, 777);
+        assert_eq!((runtime.page_budget_mb, runtime.page_uploads), (777, 33));
         assert_eq!(runtime.max_visible_clusters, 123_456);
         assert!(!runtime.two_phase_occlusion);
         assert!(!runtime.fit_surface_bins);
