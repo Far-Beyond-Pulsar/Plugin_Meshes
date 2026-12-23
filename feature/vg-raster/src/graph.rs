@@ -24,7 +24,7 @@ use helio_pass_vg_cull::{
 use helio_vg_format::VgRun;
 use wgpu::util::DeviceExt;
 
-use crate::{VgChainClip, VgMaskedInputs, VgRaster, VgRasterConfig, VgRasterInputs, VgTargets};
+use crate::{VgChainClip, VgMaskedInputs, VgMaskedShare, VgRaster, VgRasterConfig, VgRasterInputs, VgTargets};
 
 /// [`VgRasterFrameData`] after phase 0, of the frame's own run
 /// ([`VgRun::DIRECT`]`.raster_early`; every run names its own).
@@ -75,6 +75,11 @@ impl VgRasterShared {
     /// The run's owner draws classic while the masked pipelines compile.
     pub fn set_classic_while_compiling(&self, on: bool) {
         lock(&self.0).raster.classic_while_compiling = on;
+    }
+
+    /// Shares the masked pipelines ([`VgRaster::share_masked`]).
+    pub fn share_masked(&self, share: &VgMaskedShare) {
+        lock(&self.0).raster.share_masked(share);
     }
 
     /// Starts the masked pipelines' compile ([`VgRaster::start_masked_compile`]).

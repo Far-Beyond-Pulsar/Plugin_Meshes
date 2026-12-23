@@ -602,6 +602,14 @@ fn add_run(
         run,
     );
     let raster_shared = raster.shared.clone();
+    raster_shared.share_masked(&shade_sources.masked);
+    // From the build on, ahead of the scene's material programs: queued behind them at the first
+    // frame, it held that frame, and the instances of a gated run, for seconds. A chained run's are
+    // its own, and few levels have portals: they wait for its gate.
+    if !chained {
+        raster_shared.start_pipelines();
+        shade_sources.kernels.start();
+    }
 
     let source_runtime = runtime.clone();
     // An owner's run culls against itself as well as against the depth it is drawn over
@@ -653,9 +661,8 @@ fn add_run(
     let mut shade = VgShadePass::for_run(device, run, shade_sources)
         .with_tau_source(Arc::new(move || tau_runtime.drawn_tau_px() * render_scale))
         .with_impostor_switch(impostors);
-    // The run's long pipelines compile on workers from here on. An owner of
-    // instances draws them classic until they land (it reads the
-    // gate); any other run's first draw waits for what is left of the compile.
+    // An owner of instances draws them classic until the run's long pipelines
+    // land (it reads the gate); any other run's first draw waits for what is left of the compile.
     if let Some(gate) = gate.as_ref().filter(|_| two_pass) {
         shade = shade.with_classic_while_compiling();
         raster.shared.set_classic_while_compiling(true);

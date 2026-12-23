@@ -456,15 +456,12 @@ pub struct VgRaster {
     sw64: Option<Sw64>,
     tile: Option<TileFallback>,
     binding: helio_mats::MaterialBindingConfig,
-    /// Built by a task started with the raster ([`Self::start_masked_compile`]);
-    /// empty until it lands.
-    /// `None` inside: the compile failed (reported), nothing masked draws.
-    masked: std::sync::Arc<std::sync::OnceLock<Option<MaskedPipelines>>>,
+    /// Built by a task ([`Self::start_masked_compile`]), one for every raster
+    /// that shares it ([`Self::share_masked`]).
+    masked: std::sync::Arc<MaskedSlot>,
     /// The run's owner draws classic until `masked` landed; without one the
     /// first masked draw waits for it.
     pub classic_while_compiling: bool,
-    /// Whether the masked compile was started ([`Self::start_masked_compile`]).
-    masked_started: std::sync::atomic::AtomicBool,
     /// What the masked pipelines' worker compile builds them on.
     device: wgpu::Device,
     /// The masked tiers' material groups (hardware, software): they hold the
@@ -487,6 +484,30 @@ struct MaskedPipelines {
     sw: Option<(helio_core::shader::DeferredCompute, wgpu::BindGroupLayout)>,
 }
 
+
+/// The masked pipelines of the runs of one renderer. They are long, and most runs
+/// need the same: built once a run, the instance sets waited seconds for a copy of
+/// what the frame's own run had.
+#[derive(Clone, Default)]
+pub struct VgMaskedShare(std::sync::Arc<std::sync::Mutex<Vec<(MaskedKey, std::sync::Arc<MaskedSlot>)>>>);
+
+/// What the masked pipelines of two rasters differ by.
+#[derive(Clone, Copy, PartialEq)]
+struct MaskedKey {
+    binding: helio_mats::MaterialBindingConfig,
+    clip: bool,
+    chain_clip: bool,
+    dissolve: [bool; 2],
+    software: bool,
+}
+
+#[derive(Default)]
+struct MaskedSlot {
+    started: std::sync::atomic::AtomicBool,
+    /// Empty until the compile lands; `None` inside: it failed (reported),
+    /// nothing masked draws.
+    built: std::sync::OnceLock<Option<MaskedPipelines>>,
+}
 
 /// What the masked pipelines are built from, owned by the task that builds them.
 struct MaskedSpec {
@@ -765,7 +786,6 @@ impl VgRaster {
             binding: helio_mats::MaterialBindingConfig::for_device(device),
             masked: Default::default(),
             classic_while_compiling: false,
-            masked_started: Default::default(),
             device: device.clone(),
             hw_alpha: Default::default(),
             sw_alpha: Default::default(),
@@ -811,6 +831,23 @@ impl VgRaster {
         self.sw64.is_some()
     }
 
+    /// Takes the masked pipelines of `share` a raster like this one uses, or
+    /// offers its own. Before the first compile.
+    pub fn share_masked(&mut self, share: &VgMaskedShare) {
+        let key = MaskedKey {
+            binding: self.binding,
+            clip: self.config.clip,
+            chain_clip: self.config.chain_clip,
+            dissolve: dissolve_constants(&self.config).map(|(_, value)| value != 0.0),
+            software: self.sw64.is_some(),
+        };
+        let mut held = share.0.lock().unwrap_or_else(|p| p.into_inner());
+        match held.iter().find(|(other, _)| *other == key) {
+            Some((_, slot)) => self.masked = std::sync::Arc::clone(slot),
+            None => held.push((key, std::sync::Arc::clone(&self.masked))),
+        }
+    }
+
     /// The masked pipelines, once the worker that builds them landed them.
     fn masked_pipelines(&self) -> Option<&MaskedPipelines> {
         if self.classic_while_compiling {
@@ -818,7 +855,7 @@ impl VgRaster {
         } else {
             self.wait_for_pipelines();
         }
-        self.masked.get().and_then(Option::as_ref)
+        self.masked.built.get().and_then(Option::as_ref)
     }
 
     /// Whether the masked pipelines landed: what a run's gate watches
@@ -826,13 +863,13 @@ impl VgRaster {
     /// then.
     pub fn masked_probe(&self) -> impl Fn() -> bool + Send + Sync + 'static {
         let masked = std::sync::Arc::clone(&self.masked);
-        move || masked.get().is_some()
+        move || masked.built.get().is_some()
     }
 
     /// Starts the masked compile if it was not, and blocks until it landed.
     fn wait_for_pipelines(&self) {
         self.start_masked_compile();
-        while self.masked.get().is_none() {
+        while self.masked.built.get().is_none() {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
     }
@@ -845,7 +882,8 @@ impl VgRaster {
     /// waits at its first masked draw.
     pub fn start_masked_compile(&self) {
         if self
-            .masked_started
+            .masked
+            .started
             .swap(true, std::sync::atomic::Ordering::AcqRel)
         {
             return;
@@ -873,7 +911,7 @@ impl VgRaster {
                 }))
                 .ok();
                 if let Some(slot) = slot.upgrade() {
-                    let _ = slot.set(built);
+                    let _ = slot.built.set(built);
                 }
             },
         );
