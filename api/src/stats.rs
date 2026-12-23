@@ -88,6 +88,13 @@ pub const VG_RAY_PROXIES_OVER_BUDGET: &str = "meshes.vg_ray_proxies_over_budget"
 /// that is still resident.
 pub const VG_FALLBACK_BYTES: &str = "meshes.vg_fallback_bytes";
 pub const VG_CLASSIC_BYTES: &str = "meshes.vg_classic_bytes";
+/// Bytes of the fallbacks at their coarsest (always loaded), what the finer
+/// ones take on top, and what they may take together (the project's Simple
+/// Copies Memory); how many are coarser than their settings ask for.
+pub const VG_COPIES_FLOOR_BYTES: &str = "meshes.vg_copies_floor_bytes";
+pub const VG_COPIES_EXTRA_BYTES: &str = "meshes.vg_copies_extra_bytes";
+pub const VG_COPIES_LIMIT_BYTES: &str = "meshes.vg_copies_limit_bytes";
+pub const VG_COPIES_COARSER: &str = "meshes.vg_copies_coarser";
 /// CPU microseconds of the last frame's impostor sync, virtual-geometry sync
 /// and ray-traced scene preparation (the profiler's scopes `impostors.sync`,
 /// `virtual_geometry.sync`, `ray_scene.prepare`, as numbers any view of the

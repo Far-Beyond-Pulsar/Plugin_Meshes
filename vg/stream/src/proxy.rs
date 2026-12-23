@@ -46,6 +46,10 @@ pub enum ProxyVertexData {
 pub struct ProxyOptions {
     /// Error bound of the cut, as a fraction of the asset's bounding radius.
     pub relative_error: f32,
+    /// Error bound of the cut at most, in the asset's units, where
+    /// [`Self::relative_error`] allows more (a large asset).
+    /// `f32::INFINITY`: no such limit.
+    pub largest_error: f32,
     /// What each vertex carries besides its position.
     pub vertices: ProxyVertexData,
 }
@@ -58,8 +62,25 @@ impl ProxyOptions {
     /// little stays on it. A coarser bound shows as light leaking through
     /// thin walls and creases; a finer one only costs memory. A project and
     /// each mesh asset may set their own (the meshes' virtual-geometry
-    /// settings).
+    /// settings). It says nothing about a large asset: 1 % of a terrain tile
+    /// is metres, more than its hills are high, so
+    /// [`Self::DEFAULT_LARGEST_ERROR`] holds there.
     pub const DEFAULT_RELATIVE_ERROR: f32 = 0.01;
+
+    /// The default limit of a cut's error in metres. What is seen of an error
+    /// is its size, not its share of the asset: 2 cm shift a shadow's edge by
+    /// about two pixels at 10 m (1440 rows, 60 degrees). Assets of up to 2 m
+    /// radius stay under it at [`Self::DEFAULT_RELATIVE_ERROR`].
+    pub const DEFAULT_LARGEST_ERROR: f32 = 0.02;
+
+    fn within(relative_error: f32, vertices: ProxyVertexData) -> Self {
+        Self { relative_error, largest_error: f32::INFINITY, vertices }
+    }
+
+    /// The same cut, never more than `error` (the asset's units) off.
+    pub fn at_most(self, error: f32) -> Self {
+        Self { largest_error: error.max(f32::MIN_POSITIVE), ..self }
+    }
 
     /// One proxy per asset for a scene's TLAS, at most `relative_error` of
     /// the asset's bounding radius off its surface, each vertex with its uv0
@@ -67,14 +88,14 @@ impl ProxyOptions {
     /// costs: a tracer budgets proxies scene-wide and reports what does not
     /// fit; it never coarsens one.
     pub fn trace(relative_error: f32) -> Self {
-        Self { relative_error, vertices: ProxyVertexData::Uv0 }
+        Self::within(relative_error, ProxyVertexData::Uv0)
     }
 
     /// A mesh's classic stand-in for its virtual geometry: one cut at most
     /// `relative_error` of the asset's bounding radius off its surface, each
     /// vertex with its attribute record (what a classic draw shades with).
     pub fn fallback(relative_error: f32) -> Self {
-        Self { relative_error, vertices: ProxyVertexData::Records }
+        Self::within(relative_error, ProxyVertexData::Records)
     }
 }
 
@@ -83,6 +104,10 @@ impl ProxyOptions {
 pub struct ProxyBuild {
     /// Object-space error the cut was made at (units of `GpuCluster::self_error`).
     pub error: f32,
+    /// How far off the asset's surface it really is: the largest
+    /// `GpuCluster::self_error` in it, at most [`Self::error`]. Zero for flat
+    /// ground, however few triangles it kept.
+    pub surface_error: f32,
     pub positions: Vec<[f32; 3]>,
     /// Per vertex, uv0 ([`ProxyVertexData::Uv0`] or
     /// [`ProxyVertexData::Records`]; else empty).
@@ -180,8 +205,11 @@ pub fn build_proxy(
     // Just above the root's error at most: the root cut (roots' parents are
     // infinite), which is the one cut of an asset with a single level.
     let top = largest_finite_parent_error(&nodes) * 1.0001;
-    let error = (opts.relative_error.max(f32::MIN_POSITIVE) * radius).min(top);
+    let error = (opts.relative_error.max(f32::MIN_POSITIVE) * radius)
+        .min(opts.largest_error)
+        .min(top);
 
+    let mut surface_error = 0.0f32;
     let mut positions = Vec::new();
     let mut uvs = Vec::new();
     let mut records = Vec::new();
@@ -218,6 +246,7 @@ pub fn build_proxy(
             if !(c.self_error <= error && error < c.parent_error) {
                 continue;
             }
+            surface_error = surface_error.max(c.self_error);
             let d = decode_cluster(&bytes, &c, &quant, opts.vertices)?;
             // Shared vertices decode bit-identically across clusters
             // (asset-global lattice); a seam's two sides differ in what they
@@ -265,6 +294,7 @@ pub fn build_proxy(
     }
     Ok(ProxyBuild {
         error,
+        surface_error,
         positions,
         uvs,
         records,
@@ -273,6 +303,200 @@ pub fn build_proxy(
         source_triangles,
         radius,
     })
+}
+
+// ── What the cuts of an asset cost ───────────────────────────────────────────
+
+/// Steps of a [`CutTable`] coarser than [`CutTable::REFERENCE`].
+const COARSER_STEPS: usize = 6;
+/// All steps of a [`CutTable`]: the finest is under 0.1 mm on an asset of
+/// 500 m radius.
+const CUT_STEPS: usize = 30;
+
+/// One counted cut of a [`CutTable`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+struct CutStep {
+    triangles: u32,
+    /// The largest `self_error` of its clusters: how far it really is off.
+    surface_error: f32,
+    /// Its surface area; zero where not measured ([`CutTable::area_at`]).
+    area: f32,
+}
+
+/// What the cuts of an asset hold, by their error, so which one to keep can
+/// be decided without making any: triangles, how far off the surface, how
+/// much of the surface is left. Counted at fixed steps, a third of a power of
+/// five apart, so one of them is 1 % of the radius and another 5 %.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct CutTable {
+    /// The asset's bounding radius (its root cut's).
+    pub radius: f32,
+    /// Triangles of the original asset.
+    pub source_triangles: u32,
+    /// Coarsest first.
+    steps: [CutStep; CUT_STEPS],
+}
+
+impl CutTable {
+    /// The step the others are counted from, as a share of the radius.
+    pub const REFERENCE: f32 = ProxyOptions::DEFAULT_RELATIVE_ERROR;
+
+    /// The factor between the errors of two neighbouring steps: 5^(1/3).
+    pub const RATIO: f32 = 1.709_976;
+
+    /// The steps' errors as shares of the radius.
+    const SHARES: [f32; CUT_STEPS] = {
+        // Coarsest first: REFERENCE * RATIO^COARSER_STEPS = 0.01 * 5^2.
+        let mut shares = [0.25; CUT_STEPS];
+        let mut step = 1;
+        while step < CUT_STEPS {
+            shares[step] = shares[step - 1] / Self::RATIO;
+            step += 1;
+        }
+        shares
+    };
+
+    fn step_error(&self, step: usize) -> f32 {
+        self.radius * Self::SHARES[step]
+    }
+
+    /// The coarsest step at most `error` off, but for rounding.
+    fn step_within(&self, error: f32) -> Option<usize> {
+        (0..CUT_STEPS).find(|&step| self.step_error(step) <= error * 1.0001)
+    }
+
+    /// Triangles of the cut at `error`, at most: those of the counted cut
+    /// next finer.
+    pub fn triangles_at(&self, error: f32) -> u32 {
+        self.step_within(error)
+            .map_or(self.source_triangles, |step| self.steps[step].triangles)
+    }
+
+    /// How far off the surface the cut at `error` is, at most.
+    pub fn surface_error_at(&self, error: f32) -> f32 {
+        // The counted cut next coarser, or the one at `error` itself.
+        (0..CUT_STEPS)
+            .rev()
+            .find(|&step| self.step_error(step) * 1.0001 >= error)
+            .map_or(error, |step| self.steps[step].surface_error.min(error))
+    }
+
+    /// Surface area of the cut at `error`: of the counted cut next finer.
+    /// `None` for one much finer than [`Self::REFERENCE`], which keeps its
+    /// whole surface.
+    pub fn area_at(&self, error: f32) -> Option<f32> {
+        self.step_within(error)
+            .map(|step| self.steps[step].area)
+            .filter(|&area| area > 0.0)
+    }
+
+    /// The coarsest error up to `most` whose cut keeps at least `share` of
+    /// the surface area the cut at `reference` has; `reference` itself where
+    /// none coarser does. A simplified cluster can be close to the surface
+    /// and still have lost leaves or slats, which the error does not see.
+    pub fn coarsest_keeping(&self, reference: f32, most: f32, share: f32) -> f32 {
+        let Some(area) = self.area_at(reference) else {
+            return reference;
+        };
+        (0..CUT_STEPS)
+            .take_while(|&step| self.step_error(step) > reference * 1.0001)
+            .filter(|&step| self.step_error(step) <= most * 1.0001)
+            // A cut coarser still may keep more by chance: all from the
+            // reference to it must hold.
+            .fold(None, |kept: Option<usize>, step| {
+                if self.steps[step].area >= share * area {
+                    kept.or(Some(step))
+                } else {
+                    None
+                }
+            })
+            .map_or(reference, |step| self.step_error(step))
+    }
+}
+
+/// Measure the cuts of one asset ([`CutTable`]). Reads every page once and
+/// decodes only the clusters of cuts near [`CutTable::REFERENCE`] or coarser;
+/// run it on a worker thread and keep the result.
+pub fn measure_cuts(
+    source: &dyn VgeoSource,
+    cancel: Option<&AtomicBool>,
+) -> Result<CutTable, String> {
+    let header = source.header();
+    let quant = source.quant();
+    let mut table = CutTable {
+        radius: root_cut_radius(source, &quant)?,
+        ..CutTable::default()
+    };
+    // The coarser steps, the reference and two finer ones.
+    let measured = COARSER_STEPS + 3;
+    // As `build_proxy`: no cut is coarser than the root's.
+    let top = largest_finite_parent_error(&source.hierarchy()?) * 1.0001;
+    let errors: [f32; CUT_STEPS] = std::array::from_fn(|step| table.step_error(step).min(top));
+    let mut areas = [0.0f64; CUT_STEPS];
+    for page_id in 0..header.asset.page_count {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err("proxy: cancelled".into());
+        }
+        let bytes = source.read_page(page_id)?;
+        let ph: PageHeader = bytes
+            .get(..std::mem::size_of::<PageHeader>())
+            .map(bytemuck::pod_read_unaligned)
+            .ok_or_else(|| format!("proxy: page {page_id} truncated"))?;
+        if ph.magic != PAGE_MAGIC {
+            return Err(format!("proxy: page {page_id} bad magic"));
+        }
+        for local in 0..ph.cluster_count {
+            let co =
+                ph.clusters_offset as usize + local as usize * std::mem::size_of::<GpuCluster>();
+            let c: GpuCluster = bytes
+                .get(co..co + std::mem::size_of::<GpuCluster>())
+                .map(bytemuck::pod_read_unaligned)
+                .ok_or_else(|| format!("proxy: page {page_id} cluster {local} out of range"))?;
+            if c.flags & GpuCluster::FLAG_LEAF != 0 {
+                table.source_triangles += c.tri_count();
+            }
+            let mut area = None;
+            for (step, &error) in errors.iter().enumerate() {
+                if !(c.self_error <= error && error < c.parent_error) {
+                    continue;
+                }
+                let counted = &mut table.steps[step];
+                counted.triangles += c.tri_count();
+                counted.surface_error = counted.surface_error.max(c.self_error);
+                if step < measured {
+                    if area.is_none() {
+                        let d = decode_cluster(&bytes, &c, &quant, ProxyVertexData::Positions)?;
+                        area = Some(surface_area(&d));
+                    }
+                    areas[step] += area.unwrap_or_default();
+                }
+            }
+        }
+    }
+    for (step, area) in table.steps.iter_mut().zip(areas) {
+        step.area = area as f32;
+    }
+    Ok(table)
+}
+
+fn surface_area(cluster: &Decoded) -> f64 {
+    cluster
+        .tris
+        .iter()
+        .map(|t| {
+            let [a, b, c] = t.map(|i| cluster.positions[i as usize].map(f64::from));
+            let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+            let v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+            let n = [
+                u[1] * v[2] - u[2] * v[1],
+                u[2] * v[0] - u[0] * v[2],
+                u[0] * v[1] - u[1] * v[0],
+            ];
+            0.5 * (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt()
+        })
+        .sum()
 }
 
 fn bounding_sphere(points: &[[f32; 3]]) -> [f32; 4] {

@@ -48,12 +48,21 @@ enable wgpu_ray_query;
 @group(0) @binding(11) var<storage, read> skinned_vertices: array<u32>;
 // The coordinate spaces' mask groups (`helio_mesh_api::RAY_SPACE_GROUPS`).
 @group(0) @binding(12) var<storage, read> space_groups: array<u32>;
+// The frame's statistics (a stand-in where none are kept).
+@group(0) @binding(10) var<storage, read_write> stats: array<atomic<u32>>;
 // Group 1: the material rows and the texture table for cut-outs' alpha
 // (`helio_mats::vg_alpha`, spliced in before this file, from binding 1).
 
 struct MeshRayFrame {
-    // x: this frame's seed, y: this tracer's id in the stream's hits.
+    // x: this frame's seed, y: this tracer's id in the stream's hits, z: how
+    // many pixels a drawn cut may be off its mesh (`RAY_DRAWN_ERROR`, f32), w:
+    // the statistic of rays ended by MESH_RAY_CANDIDATES (`CUT_STAT`).
     info: vec4<u32>,
+}
+
+// Counts a ray that MESH_RAY_CANDIDATES ended. Rare, so an atomic each.
+fn count_cut() {
+    atomicAdd(&stats[trace.info.w], 1u);
 }
 
 // Whether row `i` lets light through (a sheet) rather than stopping it.
@@ -67,6 +76,57 @@ fn ray_seed(index: u32) -> u32 {
     return frame_hash(index ^ trace.info.x);
 }
 
+// How far off its mesh, in a ray's footprints, a drawn surface may be (a
+// pixel's ray is a pixel wide at least).
+fn drawn_error() -> f32 {
+    return bitcast<f32>(trace.info.z);
+}
+
+// The same for occlusion row `row`, whose ray may leave a hit instead (it names
+// its surface): that is on the traced copy itself, not on a drawn surface.
+fn drawn_error_of(row: SceneHit) -> f32 {
+    return select(0.0, drawn_error(), scene_hit_origin(row) == SCENE_ORIGIN_SURFACE);
+}
+
+// The nearest surface along `ray` from `start` up to `reach`. Sheets are
+// candidates, never confirmed: nearest-hit rays see through glass. Cut-outs are
+// confirmed where their surface is; a ray tested by space confirms an opaque
+// triangle of its own space and passes others.
+fn nearest_from(ray: SceneRay, cull: vec2<u32>, start: f32, reach: f32, seed: u32, drawn: f32) -> RayIntersection {
+    let by_space = cull.y != 0u;
+    var q: ray_query;
+    rayQueryInitialize(&q, acc_struct, RayDesc(select(0u, MESH_RAY_FORCE_NON_OPAQUE, by_space), cull.x, start, reach, ray.origin, ray.dir));
+    var cut_outs = 0u;
+    var candidates = 0u;
+    while rayQueryProceed(&q) {
+        let candidate = rayQueryGetCandidateIntersection(&q);
+        candidates++;
+        let row = ray_row(candidate);
+        if by_space && mesh_ray_other_space(ray, row) { continue; }
+        if mesh_ray_own_copy(ray, candidate, drawn) { continue; }
+        if !is_cut_out(row) {
+            if by_space && !is_sheet(row) { rayQueryConfirmIntersection(&q); }
+            continue;
+        }
+        cut_outs++;
+        // Past the bound a card is there as often as it covers on average.
+        var there = false;
+        if cut_outs <= MAX_CUT_OUTS {
+            there = cut_out_surface(candidate, ray.dir, scene_ray_footprint(ray, candidate.t), seed);
+        } else {
+            if candidates > MESH_RAY_CANDIDATES {
+                count_cut();
+                rayQueryConfirmIntersection(&q);
+                rayQueryTerminate(&q);
+                break;
+            }
+            there = cut_out_draw(candidate, seed) < cut_out_mean(row);
+        }
+        if there { rayQueryConfirmIntersection(&q); }
+    }
+    return rayQueryGetCommittedIntersection(&q);
+}
+
 @compute @workgroup_size(RAY_STREAM_GROUP)
 fn mesh_rays_nearest(@builtin(global_invocation_id) id: vec3<u32>) {
     let row = ray_stream_row(id);
@@ -75,30 +135,27 @@ fn mesh_rays_nearest(@builtin(global_invocation_id) id: vec3<u32>) {
     if ray.t_max <= 0.0 { return; }
     let cull = mesh_ray_cull(ray);
     if cull.x == 0u { return; }
-    let by_space = cull.y != 0u;
     let reach = scene_hit_reach(ray, hits[row]);
     let seed = ray_seed(row);
-    // Sheets are candidates, never confirmed: nearest-hit rays see through
-    // glass. Cut-outs are confirmed where their surface is; a ray tested by
-    // space confirms an opaque triangle of its own space and passes others.
-    var q: ray_query;
-    rayQueryInitialize(&q, acc_struct, RayDesc(select(0u, MESH_RAY_FORCE_NON_OPAQUE, by_space), cull.x, 0.0, reach, ray.origin, ray.dir));
-    var cut_outs = 0u;
-    while rayQueryProceed(&q) {
-        let candidate = rayQueryGetCandidateIntersection(&q);
-        let row = ray_row(candidate);
-        if by_space && mesh_ray_other_space(ray, row) { continue; }
-        if !is_cut_out(row) {
-            if by_space && !is_sheet(row) { rayQueryConfirmIntersection(&q); }
+    // A nearest-hit row does not say what its ray leaves; most leave a pixel.
+    let drawn = drawn_error();
+    var start = 0.0;
+    for (var restart = 0u; start < reach; restart++) {
+        let c = nearest_from(ray, cull, start, reach, seed, drawn);
+        if c.kind == RAY_QUERY_INTERSECTION_NONE || ray_row(c) >= arrayLength(&instances) { return; }
+        // Opaque triangles commit without asking: past the copy of the
+        // surface the ray leaves it goes on.
+        if restart < MESH_RAY_RESTARTS && mesh_ray_own_copy(ray, c, drawn) {
+            start = mesh_ray_past(c.t);
             continue;
         }
-        cut_outs++;
-        if cut_outs > MAX_CUT_OUTS || cut_out_surface(candidate, ray.dir, scene_ray_footprint(ray, candidate.t), seed) {
-            rayQueryConfirmIntersection(&q);
-        }
+        write_nearest(row, ray, c);
+        return;
     }
-    let c = rayQueryGetCommittedIntersection(&q);
-    if c.kind == RAY_QUERY_INTERSECTION_NONE || ray_row(c) >= arrayLength(&instances) { return; }
+}
+
+// Holds hit `c` of `ray` in row `row`.
+fn write_nearest(row: u32, ray: SceneRay, c: RayIntersection) {
     // A hit no nearer than the row's stays the row's (the query reaches up
     // to it, and a tie keeps the earlier tracer's).
     let held = hits[row];
@@ -128,7 +185,8 @@ fn mesh_rays_occlusion(@builtin(global_invocation_id) id: vec3<u32>) {
     if held.t > 0.0 { return; }
     let cull = mesh_ray_cull(ray);
     if cull.x == 0u { return; }
-    let res = mesh_ray_through(ray, ray_seed(row), cull);
+    let res = mesh_ray_through_from(ray, ray_seed(row), cull, drawn_error_of(held));
+    if res.cut { count_cut(); }
     // Nothing of the meshes on the way: the row stays as it is.
     if all(res.through >= vec3<f32>(1.0)) { return; }
     hits[row] = scene_occlusion_at(held, res.through, res.t);
