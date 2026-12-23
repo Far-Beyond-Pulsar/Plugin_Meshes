@@ -193,6 +193,8 @@ pub struct Traced {
     /// A shadow caster cull asked for the proxies: casters can be left out of
     /// the faces.
     culls: AtomicBool,
+    /// This frame's grid was asked for casters: without, no ray can meet one.
+    traces: AtomicBool,
     /// The grid's frame, which starts with `MeshTracedSun`.
     frame: Mutex<Option<wgpu::Buffer>>,
 }
@@ -766,6 +768,7 @@ impl RenderPass for TraceGridPass {
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
         self.listed = None;
+        self.traced.traces.store(false, Ordering::Relaxed);
         let batch = ctx
             .registry
             .get::<helio_mesh_api::ObjectBatchFrameData<'_>>(helio_core::ResourceKey::new(
@@ -851,6 +854,9 @@ impl RenderPass for TraceGridPass {
         // A source's casters cast through the tracer alone, so they are traced whenever it runs.
         let culled = self.traced.culls.load(Ordering::Relaxed);
         let traces = culled || debug_mode_ours(self.mode) || placed != 0;
+        self.traced
+            .traces
+            .store(traces && slots != 0, Ordering::Relaxed);
         let sourced = sources
             .iter()
             .fold(0u64, |key, source| key.rotate_left(13) ^ source.revision());
@@ -1286,6 +1292,18 @@ impl RenderPass for TracePass {
         // The casters leave the faces only after a frame that traced them.
         let traced = self.traced.clone();
         traced.set_available(false);
+        // The grid lists nothing (the sun's rays meet the meshes themselves and
+        // draw no shadow map, or no atlas is there): every pixel would read
+        // "no occluder", which is what the lighting takes where no term is
+        // published. The images go too, and start again without a history.
+        if !self.capture
+            && !traced.traces.load(Ordering::Relaxed)
+            && !debug_mode_ours(self.mode)
+        {
+            self.images = None;
+            *self.shown.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            return Ok(());
+        }
         let device = ctx.device;
         let Some(kit) = self.kit.poll(
             device,
