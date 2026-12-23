@@ -40,45 +40,6 @@ const TANGENT_W_NEGATIVE: u32 = 0x8000_0000;
 impl PackedVertex {
     /// Bytes from one vertex to the next.
     pub const STRIDE: u64 = std::mem::size_of::<Self>() as u64;
-    /// Shader location 0: `vec3<f32>`.
-    pub const POSITION: wgpu::VertexAttribute = attribute(
-        wgpu::VertexFormat::Float32x3,
-        std::mem::offset_of!(Self, position),
-        0,
-    );
-    /// Shader location 2: `vec2<f32>`.
-    pub const UV0: wgpu::VertexAttribute = attribute(
-        wgpu::VertexFormat::Float32x2,
-        std::mem::offset_of!(Self, tex_coords0),
-        2,
-    );
-    /// Shader location 5: `vec2<f32>`.
-    pub const UV1: wgpu::VertexAttribute = attribute(
-        wgpu::VertexFormat::Unorm16x2,
-        std::mem::offset_of!(Self, tex_coords1),
-        5,
-    );
-    /// Shader location 3: the packed `u32`.
-    pub const NORMAL: wgpu::VertexAttribute = attribute(
-        wgpu::VertexFormat::Uint32,
-        std::mem::offset_of!(Self, normal),
-        3,
-    );
-    /// Shader location 4: the packed `u32`, the bitangent's sign in its top
-    /// byte.
-    pub const TANGENT: wgpu::VertexAttribute = attribute(
-        wgpu::VertexFormat::Uint32,
-        std::mem::offset_of!(Self, tangent),
-        4,
-    );
-    /// Every attribute, for a draw that reads the whole vertex.
-    pub const ATTRIBUTES: [wgpu::VertexAttribute; 5] = [
-        Self::POSITION,
-        Self::UV0,
-        Self::UV1,
-        Self::NORMAL,
-        Self::TANGENT,
-    ];
 
     pub fn from_components(
         position: [f32; 3],
@@ -134,6 +95,51 @@ impl PackedVertex {
     }
 }
 
+/// How a draw binds the vertex.
+#[cfg(feature = "gpu")]
+impl PackedVertex {
+    /// Shader location 0: `vec3<f32>`.
+    pub const POSITION: wgpu::VertexAttribute = attribute(
+        wgpu::VertexFormat::Float32x3,
+        std::mem::offset_of!(Self, position),
+        0,
+    );
+    /// Shader location 2: `vec2<f32>`.
+    pub const UV0: wgpu::VertexAttribute = attribute(
+        wgpu::VertexFormat::Float32x2,
+        std::mem::offset_of!(Self, tex_coords0),
+        2,
+    );
+    /// Shader location 5: `vec2<f32>`.
+    pub const UV1: wgpu::VertexAttribute = attribute(
+        wgpu::VertexFormat::Unorm16x2,
+        std::mem::offset_of!(Self, tex_coords1),
+        5,
+    );
+    /// Shader location 3: the packed `u32`.
+    pub const NORMAL: wgpu::VertexAttribute = attribute(
+        wgpu::VertexFormat::Uint32,
+        std::mem::offset_of!(Self, normal),
+        3,
+    );
+    /// Shader location 4: the packed `u32`, the bitangent's sign in its top
+    /// byte.
+    pub const TANGENT: wgpu::VertexAttribute = attribute(
+        wgpu::VertexFormat::Uint32,
+        std::mem::offset_of!(Self, tangent),
+        4,
+    );
+    /// Every attribute, for a draw that reads the whole vertex.
+    pub const ATTRIBUTES: [wgpu::VertexAttribute; 5] = [
+        Self::POSITION,
+        Self::UV0,
+        Self::UV1,
+        Self::NORMAL,
+        Self::TANGENT,
+    ];
+}
+
+#[cfg(feature = "gpu")]
 const fn attribute(
     format: wgpu::VertexFormat,
     offset: usize,
@@ -159,6 +165,17 @@ fn pack_snorm4x8(v: [f32; 4]) -> u32 {
     };
     to_i8(v[0]) | (to_i8(v[1]) << 8) | (to_i8(v[2]) << 16) | (to_i8(v[3]) << 24)
 }
+
+/// Per-vertex four-influence skin data of [`crate::rows::SKELETAL_SKIN_VERTICES`]. Kept in
+/// a storage buffer parallel to [`crate::MESH_VERTICES`], so static geometry keeps
+/// its established vertex ABI.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct SkinVertex {
+    pub joints: [u32; 4],
+    pub weights: [f32; 4],
+}
+unsafe impl pulsar_scenedb::page::Pod for SkinVertex {}
 
 #[derive(Debug, Clone)]
 pub struct MeshUpload {
