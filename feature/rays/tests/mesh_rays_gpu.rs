@@ -102,6 +102,8 @@ struct Quad {
     transform: Mat4,
     mask: u8,
     space: u32,
+    /// Its row's `RayInstance::copy_error`.
+    copy_error: f32,
 }
 
 impl Default for Quad {
@@ -121,6 +123,7 @@ impl Default for Quad {
             transform: Mat4::IDENTITY,
             mask: MASK_STATIC,
             space: 0,
+            copy_error: 0.0,
         }
     }
 }
@@ -255,7 +258,7 @@ fn scene(gpu: &Gpu, quads: &[Quad]) -> Scene {
                 skinned_vertex: 0,
                 program: programs.index(q.program),
                 emitter: 0,
-                _pad: 0,
+                copy_error: q.copy_error,
             }
             .in_space(q.space),
         );
@@ -1608,6 +1611,59 @@ fn a_proxy_instance_is_traced_by_its_face() {
     assert!(proxy_hits[0] > 30 && proxy_hits[1] > 30, "{proxy_hits:?}");
 }
 
+/// A mesh traced through a simplified copy (`RayInstance::copy_error`): a ray
+/// from the drawn surface, which lies up to the error under the copy or over
+/// it, does not meet the copy there, whatever the instance's scale; it meets
+/// what stands further on, and the copy itself from further away than its
+/// error.
+#[test]
+fn a_ray_does_not_meet_the_copy_of_the_surface_it_leaves() {
+    let Some(gpu) = gpu() else { return };
+    let copy = |x: f32, scale: f32, error: f32| Quad {
+        copy_error: error / scale,
+        transform: Mat4::from_scale_rotation_translation(
+            Vec3::splat(scale),
+            Quat::IDENTITY,
+            Vec3::new(x, 0.0, 0.0),
+        ),
+        ..Default::default()
+    };
+    let quads = [
+        copy(0.0, 1.0, 0.02),
+        copy(100.0, 20.0, 0.02),
+        // Exact: a surface under it is in its shadow.
+        copy(200.0, 1.0, 0.0),
+        // Something in the way, 1 m over the second.
+        Quad { transform: Mat4::from_scale_rotation_translation(Vec3::splat(20.0), Quat::IDENTITY, Vec3::new(100.0, 0.0, 1.0)), ..Default::default() },
+    ];
+    let scene = scene(gpu, &quads);
+    let rows = [material(0.4, 0.0)];
+    let table = materials(gpu, &quad_rows(&quads, &rows));
+    let up = Vec3::new(0.7, 0.1, 0.5).normalize();
+    let from = |x: f32, z: f32, dir: Vec3| ray(Vec3::new(x, 0.1, z), dir, 50.0, 0.0, MASK_ALL);
+    let down = Vec3::new(up.x, up.y, -up.z);
+    // Each ray and how far it gets (none: past everything).
+    let way = |height: f32| Some(height / up.z);
+    let cases = [
+        (from(0.0, -0.01, up), None),
+        (from(0.0, 0.01, down), None),
+        (from(0.0, -0.05, up), way(0.05)),
+        (from(100.0, -0.01, up), way(1.01)),
+        (from(200.0, -0.01, up), way(0.01)),
+    ];
+    let rays: Vec<SceneRay> = cases.iter().map(|(ray, _)| *ray).collect();
+    for class in [RayClass::Nearest, RayClass::Occlusion] {
+        let traced = trace(gpu, class, &rays, rays.len() as u32, None, None, Some(&scene), Some(&table), 1);
+        for (k, (_, stop)) in cases.iter().enumerate() {
+            let t = traced.hits[k].t;
+            match stop {
+                None => assert!(t <= 0.0, "ray {k} met its own surface's copy at {t}"),
+                Some(at) => assert!((t - at).abs() < 1e-3, "ray {k} stopped at {t}, not {at}"),
+            }
+        }
+    }
+}
+
 /// A skinned instance is traced from the skin cache (`RAY_INSTANCE_SKINNED`):
 /// its hit is where its pose put it and its surface's normal the skinned
 /// one, not the rest mesh's; a new pose refits its deforming BLAS
@@ -1672,7 +1728,7 @@ fn a_skinned_instance_is_traced_where_its_pose_puts_it() {
         skinned_vertex: 0,
         program: 0,
         emitter: 0,
-        _pad: 0,
+        copy_error: 0.0,
     }];
     let instances = init(
         "ray instances",

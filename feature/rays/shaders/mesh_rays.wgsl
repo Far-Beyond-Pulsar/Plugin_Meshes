@@ -67,27 +67,20 @@ fn ray_seed(index: u32) -> u32 {
     return frame_hash(index ^ trace.info.x);
 }
 
-@compute @workgroup_size(RAY_STREAM_GROUP)
-fn mesh_rays_nearest(@builtin(global_invocation_id) id: vec3<u32>) {
-    let row = ray_stream_row(id);
-    if row >= header.count || row >= arrayLength(&rays) { return; }
-    let ray = rays[row];
-    if ray.t_max <= 0.0 { return; }
-    let cull = mesh_ray_cull(ray);
-    if cull.x == 0u { return; }
+// The nearest surface along `ray` from `start` up to `reach`. Sheets are
+// candidates, never confirmed: nearest-hit rays see through glass. Cut-outs are
+// confirmed where their surface is; a ray tested by space confirms an opaque
+// triangle of its own space and passes others.
+fn nearest_from(ray: SceneRay, cull: vec2<u32>, start: f32, reach: f32, seed: u32) -> RayIntersection {
     let by_space = cull.y != 0u;
-    let reach = scene_hit_reach(ray, hits[row]);
-    let seed = ray_seed(row);
-    // Sheets are candidates, never confirmed: nearest-hit rays see through
-    // glass. Cut-outs are confirmed where their surface is; a ray tested by
-    // space confirms an opaque triangle of its own space and passes others.
     var q: ray_query;
-    rayQueryInitialize(&q, acc_struct, RayDesc(select(0u, MESH_RAY_FORCE_NON_OPAQUE, by_space), cull.x, 0.0, reach, ray.origin, ray.dir));
+    rayQueryInitialize(&q, acc_struct, RayDesc(select(0u, MESH_RAY_FORCE_NON_OPAQUE, by_space), cull.x, start, reach, ray.origin, ray.dir));
     var cut_outs = 0u;
     while rayQueryProceed(&q) {
         let candidate = rayQueryGetCandidateIntersection(&q);
         let row = ray_row(candidate);
         if by_space && mesh_ray_other_space(ray, row) { continue; }
+        if mesh_ray_own_copy(ray, candidate) { continue; }
         if !is_cut_out(row) {
             if by_space && !is_sheet(row) { rayQueryConfirmIntersection(&q); }
             continue;
@@ -97,8 +90,36 @@ fn mesh_rays_nearest(@builtin(global_invocation_id) id: vec3<u32>) {
             rayQueryConfirmIntersection(&q);
         }
     }
-    let c = rayQueryGetCommittedIntersection(&q);
-    if c.kind == RAY_QUERY_INTERSECTION_NONE || ray_row(c) >= arrayLength(&instances) { return; }
+    return rayQueryGetCommittedIntersection(&q);
+}
+
+@compute @workgroup_size(RAY_STREAM_GROUP)
+fn mesh_rays_nearest(@builtin(global_invocation_id) id: vec3<u32>) {
+    let row = ray_stream_row(id);
+    if row >= header.count || row >= arrayLength(&rays) { return; }
+    let ray = rays[row];
+    if ray.t_max <= 0.0 { return; }
+    let cull = mesh_ray_cull(ray);
+    if cull.x == 0u { return; }
+    let reach = scene_hit_reach(ray, hits[row]);
+    let seed = ray_seed(row);
+    var start = 0.0;
+    for (var restart = 0u; start < reach; restart++) {
+        let c = nearest_from(ray, cull, start, reach, seed);
+        if c.kind == RAY_QUERY_INTERSECTION_NONE || ray_row(c) >= arrayLength(&instances) { return; }
+        // Opaque triangles commit without asking: past the copy of the
+        // surface the ray leaves it goes on.
+        if restart < MESH_RAY_RESTARTS && mesh_ray_own_copy(ray, c) {
+            start = mesh_ray_past(c.t);
+            continue;
+        }
+        write_nearest(row, ray, c);
+        return;
+    }
+}
+
+// Holds hit `c` of `ray` in row `row`.
+fn write_nearest(row: u32, ray: SceneRay, c: RayIntersection) {
     // A hit no nearer than the row's stays the row's (the query reaches up
     // to it, and a tie keeps the earlier tracer's).
     let held = hits[row];

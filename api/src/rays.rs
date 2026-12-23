@@ -174,7 +174,13 @@ pub struct RayInstance {
     /// slot of a section whose material may emit, which a hit on it names
     /// its light by); 0: not an emitter.
     pub emitter: u32,
-    pub _pad: u32,
+    /// How far, in object space, the traced triangles may be off the surface
+    /// that is drawn (a virtual-geometry mesh is traced through a simplified
+    /// copy); 0: they are that surface. A ray leaves the drawn surface, so a
+    /// hit whose triangle passes this near its origin is that surface's own
+    /// copy and not something in the way: tracers pass it
+    /// (`mesh_ray_own_copy`).
+    pub copy_error: f32,
 }
 
 /// The frame's programs ([`helio_mats::MaterialPrograms`]) a traced

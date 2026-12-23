@@ -79,6 +79,10 @@ pub struct ProxyOptions {
     /// and the others divide the root's error by `ratio`; above zero, the
     /// levels are `finest, finest * ratio, ...` up to the root's error.
     pub finest_relative_error: f32,
+    /// Error of the finest level at most, in the asset's units, where
+    /// [`Self::finest_relative_error`] allows more (a large asset).
+    /// `f32::INFINITY`: no such limit.
+    pub largest_error: f32,
     /// Keep at most this many levels: the finest that fit the triangle cap.
     pub max_lods: usize,
     /// What each vertex carries besides its position.
@@ -92,6 +96,7 @@ impl Default for ProxyOptions {
             ratio: 4.0,
             max_triangles_per_lod: 8 << 20,
             finest_relative_error: 0.0,
+            largest_error: f32::INFINITY,
             max_lods: usize::MAX,
             vertices: ProxyVertexData::Positions,
         }
@@ -106,8 +111,17 @@ impl ProxyOptions {
     /// little stays on it. A coarser bound shows as light leaking through
     /// thin walls and creases; a finer one only costs memory. A project and
     /// each mesh asset may set their own (the meshes' virtual-geometry
-    /// settings).
+    /// settings). It says nothing about a large asset: 1 % of a terrain tile
+    /// is metres, more than its hills are high, so
+    /// [`Self::DEFAULT_LARGEST_ERROR`] holds there.
     pub const DEFAULT_RELATIVE_ERROR: f32 = 0.01;
+
+    /// The default limit of a single cut's error in metres. What is seen of
+    /// an error is its size, not its share of the asset: 2 cm shift a
+    /// shadow's edge by about two pixels at 10 m (1440 rows, 60 degrees).
+    /// Assets of up to 2 m radius stay under it at
+    /// [`Self::DEFAULT_RELATIVE_ERROR`].
+    pub const DEFAULT_LARGEST_ERROR: f32 = 0.02;
 
     /// One cut at `relative_error` of the asset's bounding radius and
     /// nothing coarser: the clusters with `self_error <= bound <
@@ -118,9 +132,15 @@ impl ProxyOptions {
             ratio: 2.0,
             max_triangles_per_lod: u32::MAX,
             finest_relative_error: relative_error.max(f32::MIN_POSITIVE),
+            largest_error: f32::INFINITY,
             max_lods: 1,
             vertices,
         }
+    }
+
+    /// The same cut, never more than `error` (the asset's units) off.
+    pub fn at_most(self, error: f32) -> Self {
+        Self { largest_error: error.max(f32::MIN_POSITIVE), ..self }
     }
 
     /// One proxy per asset for a scene's TLAS, at most `relative_error` of
@@ -145,6 +165,10 @@ impl ProxyOptions {
 pub struct ProxyLodCpu {
     /// Object-space error bound of this cut (units of `GpuCluster::self_error`).
     pub error: f32,
+    /// How far off the asset's surface this cut really is: the largest
+    /// `GpuCluster::self_error` in it, at most [`Self::error`]. Zero for flat
+    /// ground, however few triangles it kept.
+    pub surface_error: f32,
     pub positions: Vec<[f32; 3]>,
     /// Per vertex, uv0 ([`ProxyVertexData::Uv0`] or
     /// [`ProxyVertexData::Records`]; else empty).
@@ -196,6 +220,49 @@ impl ProxyLodCpu {
     }
 }
 
+/// Halvings of the radius [`CutCosts`] counts triangles at: down to a
+/// 60 micrometre error on an asset of 500 m radius.
+const COST_STEPS: usize = 24;
+
+/// How many triangles a cut of an asset has by its error, so memory can be
+/// planned without cutting: the counts at `radius`, `radius / 2`, ...
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CutCosts {
+    /// The asset's bounding radius (zero: nothing is known, and every cut
+    /// counts as the whole asset).
+    pub radius: f32,
+    pub source_triangles: u32,
+    triangles: [u32; COST_STEPS],
+}
+
+impl CutCosts {
+    fn new(radius: f32) -> Self {
+        Self { radius, ..Self::default() }
+    }
+
+    fn step_error(&self, step: usize) -> f32 {
+        self.radius * 0.5f32.powi(step as i32)
+    }
+
+    /// Count a cluster in the cuts that hold it.
+    fn add(&mut self, triangles: u32, self_error: f32, parent_error: f32) {
+        for step in 0..COST_STEPS {
+            let error = self.step_error(step);
+            if self_error <= error && error < parent_error {
+                self.triangles[step] += triangles;
+            }
+        }
+    }
+
+    /// Triangles of the cut at `error`, at most: those of the counted cut
+    /// next finer, less than twice as fine.
+    pub fn triangles_at(&self, error: f32) -> u32 {
+        (0..COST_STEPS)
+            .find(|&step| self.radius > 0.0 && self.step_error(step) <= error)
+            .map_or(self.source_triangles, |step| self.triangles[step])
+    }
+}
+
 /// All proxy LODs of an asset, finest first, `error` strictly increasing.
 #[derive(Clone, Debug)]
 pub struct ProxyBuild {
@@ -209,6 +276,8 @@ pub struct ProxyBuild {
     /// The bounding radius a relative error bound is taken of (the root
     /// cut's); zero when the levels were not relative to it.
     pub radius: f32,
+    /// What cuts at other errors would hold (known where `radius` is).
+    pub costs: CutCosts,
 }
 
 impl ProxyBuild {
@@ -268,7 +337,7 @@ pub fn error_ladder(root_error: f32, radius: f32, opts: &ProxyOptions) -> Vec<f3
     let top = root_error * 1.0001;
     let mut out = Vec::with_capacity(n);
     if opts.finest_relative_error > 0.0 {
-        let mut e = opts.finest_relative_error * radius;
+        let mut e = (opts.finest_relative_error * radius).min(opts.largest_error);
         while out.len() < n {
             out.push(e.min(top));
             if e >= top {
@@ -289,6 +358,7 @@ pub fn error_ladder(root_error: f32, radius: f32, opts: &ProxyOptions) -> Vec<f3
 
 struct LodBuild {
     error: f32,
+    surface_error: f32,
     positions: Vec<[f32; 3]>,
     uvs: Vec<[f32; 2]>,
     records: Vec<[u8; ATTR_STRIDE as usize]>,
@@ -329,6 +399,7 @@ pub fn build_proxy(
         .iter()
         .map(|&error| LodBuild {
             error,
+            surface_error: 0.0,
             positions: Vec::new(),
             uvs: Vec::new(),
             records: Vec::new(),
@@ -342,6 +413,7 @@ pub fn build_proxy(
         })
         .collect();
     let mut source_triangles = 0u32;
+    let mut costs = CutCosts::new(radius);
 
     for page_id in 0..header.asset.page_count {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
@@ -366,6 +438,7 @@ pub fn build_proxy(
             if c.flags & GpuCluster::FLAG_LEAF != 0 {
                 source_triangles += c.tri_count();
             }
+            costs.add(c.tri_count(), c.self_error, c.parent_error);
             // Which levels select this cluster: self <= E < parent.
             let mut decoded: Option<Decoded> = None;
             for lod in lods.iter_mut() {
@@ -377,6 +450,7 @@ pub fn build_proxy(
                 }
                 let d = decoded.as_ref().unwrap();
                 let ordinal = lod.clusters.len() as u32;
+                lod.surface_error = lod.surface_error.max(c.self_error);
                 lod.clusters.push(local);
                 lod.cluster_pages.push(page_id);
                 lod.cluster_materials.push(c.material_slot());
@@ -456,6 +530,7 @@ pub fn build_proxy(
             by_section(&lod.indices, &lod.prim_map, &lod.cluster_materials);
         out.push(ProxyLodCpu {
             error: lod.error,
+            surface_error: lod.surface_error,
             positions: lod.positions,
             uvs: lod.uvs,
             records: lod.records,
@@ -478,6 +553,7 @@ pub fn build_proxy(
         source_triangles,
         skipped_levels: skipped,
         radius,
+        costs: CutCosts { source_triangles, ..costs },
     })
 }
 

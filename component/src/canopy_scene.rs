@@ -74,7 +74,7 @@ pub(crate) fn volume_row(density: f32, scale: f32) -> RayInstance {
         skinned_vertex: 0,
         program: 0,
         emitter: 0,
-        _pad: 0,
+        copy_error: 0.0,
     }
 }
 

@@ -51,7 +51,10 @@
 //! **Only the fallback stays on the GPU.** A mesh's fallback is one cut of its
 //! cluster DAG at an explicit error bound (`helio_vg_stream::ProxyOptions::fallback`:
 //! the mesh asset's `MeshAssetSettings::vg_fallback_error`, else the
-//! project's `fallback_relative_error`), with every vertex's attributes and
+//! project's `fallback_relative_error` of the radius, at most
+//! `fallback_largest_error` metres where the mesh is placed, which gives way
+//! only to the copies' memory budget: `crate::copy_budget`), with every
+//! vertex's attributes and
 //! the mesh's material sections. Once it is cut, every instance that uses
 //! virtual geometry shows it in place of the full geometry
 //! ([`StaticMeshComponent::show_fallback`]): the full geometry's interned GPU
@@ -98,8 +101,9 @@ use pulsar_scenedb::{
 };
 
 use crate::components::{
-    FullGeometry, LoadedMesh, MeshAssetPath, MeshGeometry, MeshGeometryKey, StaticMeshComponent,
+    FallbackCut, FullGeometry, LoadedMesh, MeshAssetPath, MeshGeometry, MeshGeometryKey, StaticMeshComponent,
 };
+use crate::copy_budget::{limit_within_budget, scale_step, CopyCost, CopySettings};
 use crate::mesh_cache::MeshSection;
 use crate::virtual_geometry_instances::{
     Output, VgInstanceControl, VgInstanceKeys, VirtualGeometryInstances, VG_ASSET_READY_KEY,
@@ -119,21 +123,46 @@ enum HostAsset {
 
 /// What a fallback cut job reports.
 enum CutResult {
-    /// The asset's error bound is still `error`: the fallback in place stays.
-    Unchanged,
-    Cut(Arc<MeshGeometry>, f32),
+    /// The fallback at the bound asked for (the one in place where that is
+    /// its error already).
+    Cut(FallbackCut),
     Failed,
+}
+
+/// The error bound a fallback is asked for at: the project's share of the
+/// radius (an asset may set its own), the length limit in force in metres and
+/// the scale the mesh is placed at.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CutBound {
+    relative: f32,
+    limit: f32,
+    scale: f32,
+}
+
+/// The length limit in force for fallbacks cut as their mesh loads (a loader
+/// knows no scene): the last a host settled on ([`limit_within_budget`]) for
+/// this setting, as the bits of (setting, limit).
+static LOAD_LIMIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn publish_load_limit(setting: f32, limit: f32) {
+    let bits = u64::from(setting.to_bits()) << 32 | u64::from(limit.to_bits());
+    LOAD_LIMIT.store(bits, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn load_limit(setting: f32) -> f32 {
+    let bits = LOAD_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
+    if (bits >> 32) as u32 == setting.to_bits() { f32::from_bits(bits as u32) } else { setting }
 }
 
 /// One content's fallback.
 #[derive(Default)]
 struct Fallback {
-    /// The one in place, and the error bound it was cut at.
-    current: Option<(Arc<MeshGeometry>, f32)>,
+    /// The one in place.
+    current: Option<FallbackCut>,
     /// A cut running.
     job: Option<mpsc::Receiver<CutResult>>,
-    /// The project error and settings revision the last cut was asked at.
-    asked: Option<(u32, u64)>,
+    /// The bound and settings revision the last cut was asked at.
+    asked: Option<(CutBound, u64)>,
     failed: bool,
 }
 
@@ -274,6 +303,13 @@ pub struct VirtualGeometryHost {
     assets: HashMap<u128, HostAsset>,
     /// Each content's fallback.
     fallbacks: HashMap<u128, Fallback>,
+    /// The largest scale each content's instances were placed at when they
+    /// were last looked at ([`scale_step`]).
+    scales: HashMap<u128, f32>,
+    /// The copies' settings and the length limit they came to
+    /// ([`Self::settle_limit`]), and whether a fallback changed since.
+    copies: Option<(CopySettings, f32)>,
+    copies_changed: bool,
     /// The instances with virtual geometry wanted or a fallback shown.
     instances: HashMap<Entity, Instance>,
     /// Those instances by content.
@@ -312,6 +348,9 @@ impl VirtualGeometryHost {
             control: None,
             assets: HashMap::new(),
             fallbacks: HashMap::new(),
+            scales: HashMap::new(),
+            copies: None,
+            copies_changed: false,
             instances: HashMap::new(),
             by_content: HashMap::new(),
             wanted_by_content: HashMap::new(),
@@ -359,8 +398,8 @@ impl VirtualGeometryHost {
     /// Per-frame (or per-tick) service: pushes `settings`, follows the
     /// instances' changes, collects finished builds and cuts, starts builds
     /// for contents that need one, offers the ready ones to the runtime and
-    /// decides which instances show their fallback (`fallback_error`: the
-    /// project's error bound, a fraction of a mesh's bounding radius). Cheap
+    /// decides which instances show their fallback (`copies`: the project's
+    /// bounds on fallbacks). Cheap
     /// when nothing changed: its work is what changed. The geometry swaps
     /// it decides are made by [`Self::apply`] ([`Self::has_swaps`]).
     pub fn sync(
@@ -368,7 +407,7 @@ impl VirtualGeometryHost {
         world: &World,
         mirror: &GpuMirrorHandle,
         settings: VgRuntimeSettings,
-        fallback_error: f32,
+        copies: CopySettings,
     ) {
         self.runtime.set_settings(settings);
         // Ordinary meshes take part only when the settings say so (not while the machinery runs
@@ -380,6 +419,7 @@ impl VirtualGeometryHost {
         self.follow(world);
         self.collect_builds();
         self.collect_cuts();
+        self.follow_scales(world);
 
         // Fallbacks shown (this renderer and every other renderer of the
         // world draw virtual geometry) started or stopped: every instance may
@@ -406,8 +446,12 @@ impl VirtualGeometryHost {
         });
         if !self.fallbacks.is_empty() {
             let used: HashSet<u128> = self.by_content.keys().copied().collect();
+            let held = self.fallbacks.len();
             self.fallbacks.retain(|content, _| used.contains(content));
+            self.copies_changed |= self.fallbacks.len() != held;
+            self.scales.retain(|content, _| used.contains(content));
         }
+        let limit = self.settle_limit(copies);
         self.owned.retain(|_, geometry| geometry.strong_count() > 0);
 
         let revision = crate::mesh_cache::asset_settings_revision();
@@ -434,7 +478,9 @@ impl VirtualGeometryHost {
                     self.runtime.request_asset(content, source);
                     if drawn == Some(true) {
                         let bytes = bytes.clone();
-                        self.ask_cut(world, content, entity, bytes, fallback_error, revision);
+                        let scale = self.scales.get(&content).copied().unwrap_or(1.0);
+                        let bound = CutBound { relative: copies.relative_error, limit, scale };
+                        self.ask_cut(world, content, entity, bytes, bound, revision);
                     }
                 }
                 _ => {}
@@ -458,7 +504,7 @@ impl VirtualGeometryHost {
                     // No fallback yet: it keeps what it shows (its full
                     // geometry, or the previous fallback while a new one is
                     // cut).
-                    if let Some((fallback, _)) = self
+                    if let Some(FallbackCut { geometry: fallback, .. }) = self
                         .fallbacks
                         .get(&instance.content)
                         .and_then(|f| f.current.as_ref())
@@ -552,6 +598,7 @@ impl VirtualGeometryHost {
                                     vertices: std::mem::take(&mut mesh.vertices),
                                     indices: std::mem::take(&mut mesh.indices),
                                     sections: std::mem::take(&mut mesh.mesh_sections),
+                                    surface_error: 0.0,
                                 })
                             });
                             kept = Some(owned.clone());
@@ -566,21 +613,71 @@ impl VirtualGeometryHost {
         }
     }
 
+    /// The scale of the instances about to be looked at, to their contents'
+    /// largest: a fallback's length limit is measured in the world.
+    fn follow_scales(&mut self, world: &World) {
+        for entity in &self.dirty {
+            let Some(instance) = self.instances.get(entity) else {
+                continue;
+            };
+            let scale = scale_step(placed_scale(world, *entity));
+            let largest = self.scales.entry(instance.content).or_insert(scale);
+            *largest = largest.max(scale);
+        }
+    }
+
+    /// The length limit in force under `settings`: settled again when they or
+    /// the fallbacks changed.
+    fn settle_limit(&mut self, settings: CopySettings) -> f32 {
+        let known = self.copies.filter(|(held, _)| *held == settings);
+        if let (Some((_, limit)), false) = (known, self.copies_changed) {
+            return limit;
+        }
+        self.copies_changed = false;
+        let costs: Vec<CopyCost> =
+            self.fallbacks.values().filter_map(|f| f.current.as_ref()).map(|cut| cut.cost).collect();
+        let before = known.map_or(settings.largest_error, |(_, limit)| limit);
+        let limit = limit_within_budget(&costs, &settings, before);
+        if known.is_none() || limit != before {
+            if limit != before {
+                tracing::info!(
+                    "virtual geometry fallbacks: at most {limit} m off their meshes (was {before} m) to keep {} copies within {} MiB",
+                    costs.len(),
+                    settings.budget_bytes >> 20,
+                );
+            }
+            publish_load_limit(settings.largest_error, limit);
+        }
+        self.copies = Some((settings, limit));
+        limit
+    }
+
     /// Start a fallback cut for `content` when it has none, or when its error
-    /// bound may have changed (the project's, or a mesh asset's settings).
+    /// bound may have changed (the project's, the limit in force, the scale
+    /// it is placed at, or a mesh asset's settings).
     fn ask_cut(
         &mut self,
         world: &World,
         content: u128,
         entity: Entity,
         bytes: Arc<VgeoBytes>,
-        project_error: f32,
+        bound: CutBound,
         revision: u64,
     ) {
         let fallback = self.fallbacks.entry(content).or_default();
-        let asked = (project_error.to_bits(), revision);
+        let asked = (bound, revision);
         if fallback.job.is_some() || fallback.asked == Some(asked) {
             return;
+        }
+        // Only where it is placed or the limit moved: most copies' error stays,
+        // which needs no job.
+        if let (Some((before, looked_at)), Some(cut)) = (fallback.asked, &mut fallback.current) {
+            let cost = cut.cost.placed_at(bound.scale);
+            if looked_at == revision && before.relative == bound.relative && cost.error_at(bound.limit) == cut.error {
+                cut.cost = cost;
+                fallback.asked = Some(asked);
+                return;
+            }
         }
         let Some(mesh) = world.get::<StaticMeshComponent>(entity) else {
             return;
@@ -593,6 +690,7 @@ impl VirtualGeometryHost {
                 .filter(|loaded| loaded.content_id == content)
                 .and_then(|loaded| loaded.fallback.clone());
             if fallback.current.is_some() {
+                self.copies_changed = true;
                 self.dirty
                     .extend(self.by_content.get(&content).into_iter().flatten());
             }
@@ -603,8 +701,8 @@ impl VirtualGeometryHost {
             content,
             mesh,
             bytes,
-            project_error,
-            fallback.current.as_ref().map(|(_, error)| *error),
+            bound,
+            fallback.current.clone(),
         ));
     }
 
@@ -622,9 +720,9 @@ impl VirtualGeometryHost {
             };
             fallback.job = None;
             match result {
-                CutResult::Unchanged => {}
-                CutResult::Cut(geometry, error) => {
-                    fallback.current = Some((geometry, error));
+                CutResult::Cut(cut) => {
+                    self.copies_changed = true;
+                    fallback.current = Some(cut);
                     self.dirty
                         .extend(self.by_content.get(content).into_iter().flatten());
                 }
@@ -776,7 +874,7 @@ impl VirtualGeometryHost {
                 .fallbacks
                 .get(&content)
                 .and_then(|f| f.current.as_ref())
-                .map_or(0, |(geometry, _)| resident(geometry.key.0));
+                .map_or(0, |cut| resident(cut.geometry.key.0));
             let classic = resident(content);
             total.classic += classic;
             total.fallback += fallback;
@@ -862,6 +960,17 @@ fn is_vg_eligible(mesh: &StaticMeshComponent) -> bool {
         })
 }
 
+/// The largest scale `entity`'s mesh is placed with (1 while nothing places
+/// it).
+fn placed_scale(world: &World, entity: Entity) -> f32 {
+    let owner = pulsar_scene_model::attachments::owner_of(world, entity).unwrap_or(entity);
+    let Some(matrix) = pulsar_scene_model::hierarchy_transform::world_matrix_of(world, owner) else {
+        return 1.0;
+    };
+    let axis = |axis: glam::DVec4| axis.truncate().length();
+    axis(matrix.x_axis).max(axis(matrix.y_axis)).max(axis(matrix.z_axis)) as f32
+}
+
 /// The key a fallback of `content` cut at `error` is interned under: a
 /// stable mix of both, never zero and never the content's own.
 fn fallback_key(content: u128, error: f32) -> u128 {
@@ -935,12 +1044,47 @@ fn fallback_geometry(
         vertices: vertices.into(),
         indices: lod.indices.as_slice().into(),
         sections,
+        surface_error: lod.surface_error,
     }
 }
 
+/// Cut the fallback of `content` from `source` at `bound`, or give back
+/// `current` where that is its error already. `own_error` is the asset's own
+/// share of the radius, which stands as it is.
+fn cut_fallback(
+    source: &dyn VgeoSource,
+    content: u128,
+    sections: &[MeshSection],
+    own_error: Option<f32>,
+    bound: CutBound,
+    current: Option<FallbackCut>,
+) -> Result<FallbackCut, String> {
+    let (lo, hi) = crate::vg_settings::VirtualGeometrySettings::FALLBACK_RELATIVE_ERROR_RANGE;
+    let own_error = own_error.filter(|e| e.is_finite());
+    let relative = own_error.unwrap_or(bound.relative).clamp(lo, hi);
+    let cost = |costs, geometry: &MeshGeometry| {
+        CopyCost::new(relative, own_error.is_some(), bound.scale, costs, geometry.gpu_bytes(), geometry.indices.len() / 3)
+    };
+    if let Some(mut cut) = current {
+        cut.cost = cost(cut.cost.costs(), &cut.geometry);
+        if cut.cost.error_at(bound.limit) == cut.error {
+            return Ok(cut);
+        }
+    }
+    let mut options = ProxyOptions::fallback(relative);
+    if own_error.is_none() {
+        options = options.at_most(bound.limit / bound.scale);
+    }
+    let proxy = helio_vg_stream::build_proxy(source, &options, None)?;
+    let lod = proxy.lods.first().ok_or_else(|| "the cut is empty".to_string())?;
+    let bounded = CopyCost::new(relative, own_error.is_some(), bound.scale, proxy.costs, 0, 1).error_at(bound.limit);
+    let geometry = fallback_geometry(fallback_key(content, bounded), lod, sections);
+    Ok(FallbackCut { error: bounded, cost: cost(proxy.costs, &geometry), geometry: Arc::new(geometry) })
+}
+
 /// The fallback of the mesh file at `path`, cut as the asset is loaded (on a
-/// loader thread) from the cluster data it stores, with the error bound it was
-/// cut at: instances that draw virtual geometry are bound to it, so their full
+/// loader thread) from the cluster data it stores, for a mesh placed at its
+/// own size (the host cuts it again for another): instances that draw virtual geometry are bound to it, so their full
 /// geometry is never uploaded. `None` where virtual geometry is off, a renderer
 /// declined it, or the mesh stores no current cluster data (the host builds it
 /// and swaps).
@@ -949,7 +1093,7 @@ pub(crate) fn load_fallback(
     content: u128,
     sections: &[MeshSection],
     asset_error: Option<f32>,
-) -> Option<(Arc<MeshGeometry>, f32)> {
+) -> Option<FallbackCut> {
     use crate::vg_settings::{VirtualGeometryMode, VirtualGeometrySettings};
     if content == 0 || world_renderers().any_declines() {
         return None;
@@ -959,26 +1103,24 @@ pub(crate) fn load_fallback(
     if settings.mode == VirtualGeometryMode::Off {
         return None;
     }
-    let (lo, hi) = VirtualGeometrySettings::FALLBACK_RELATIVE_ERROR_RANGE;
-    let error = asset_error
-        .filter(|e| e.is_finite())
-        .unwrap_or(settings.fallback_relative_error)
-        .clamp(lo, hi);
+    let bound = CutBound {
+        relative: settings.fallback_relative_error,
+        limit: load_limit(settings.fallback_largest_error),
+        scale: 1.0,
+    };
     let source = load_stored(&Store::Embedded(path.to_path_buf()), content)?;
-    let proxy = helio_vg_stream::build_proxy(&source, &ProxyOptions::fallback(error), None).ok()?;
-    let geometry = fallback_geometry(fallback_key(content, error), proxy.lods.first()?, sections);
-    Some((Arc::new(geometry), error))
+    cut_fallback(&source, content, sections, asset_error, bound, None).ok()
 }
 
-/// Cut `content`'s fallback as a background task: read the mesh asset's
-/// error bound (its settings, else `project_error`), and unless it equals
-/// `current` (the bound of the fallback in place), cut the `.vgeo` there.
+/// Cut `content`'s fallback as a background task: read the mesh asset's own
+/// error, and unless `current` (the fallback in place) is what `bound` comes
+/// to, cut the `.vgeo` there.
 fn spawn_cut(
     content: u128,
     mesh: &StaticMeshComponent,
     bytes: Arc<VgeoBytes>,
-    project_error: f32,
-    current: Option<f32>,
+    bound: CutBound,
+    current: Option<FallbackCut>,
 ) -> mpsc::Receiver<CutResult> {
     let (tx, rx) = mpsc::channel();
     let name = display_name(&mesh.mesh_asset, content);
@@ -988,36 +1130,21 @@ fn spawn_cut(
         helio_tasks::JobSpec::new(format!("Cut virtual geometry fallback: {name}")).owner("meshes"),
         move |task| {
             task.set_phase("Reading the mesh's settings");
-            let (lo, hi) =
-                crate::vg_settings::VirtualGeometrySettings::FALLBACK_RELATIVE_ERROR_RANGE;
-            let error = crate::components::mesh_asset_settings(&asset)
-                .vg_fallback_error
-                .filter(|e| e.is_finite())
-                .unwrap_or(project_error)
-                .clamp(lo, hi);
-            if current == Some(error) {
-                let _ = tx.send(CutResult::Unchanged);
-                return;
-            }
+            let own_error = crate::components::mesh_asset_settings(&asset).vg_fallback_error;
             task.set_phase("Cutting the fallback");
-            let result = helio_vg_stream::build_proxy(bytes.as_ref(), &ProxyOptions::fallback(error), None)
-                .and_then(|proxy| {
-                    let lod = proxy
-                        .lods
-                        .first()
-                        .ok_or_else(|| "the cut is empty".to_string())?;
-                    tracing::info!(
-                        "virtual geometry fallback for {name}: {} triangles of {} at error {:.4} ({:.2} % of its bounding radius {:.3})",
-                        lod.triangle_count(),
-                        proxy.source_triangles,
-                        lod.error,
-                        error * 100.0,
-                        proxy.radius,
-                    );
-                    Ok(fallback_geometry(fallback_key(content, error), lod, &sections))
-                });
+            let before = current.as_ref().map(|cut| cut.error);
+            let result = cut_fallback(bytes.as_ref(), content, &sections, own_error, bound, current);
+            if let Some(cut) = result.as_ref().ok().filter(|cut| Some(cut.error) != before) {
+                tracing::info!(
+                    "virtual geometry fallback for {name}: {} triangles ({} KiB) at error {}, {} off the mesh",
+                    cut.geometry.indices.len() / 3,
+                    cut.geometry.gpu_bytes() >> 10,
+                    cut.error,
+                    cut.geometry.surface_error,
+                );
+            }
             let _ = tx.send(match result {
-                Ok(geometry) => CutResult::Cut(Arc::new(geometry), error),
+                Ok(cut) => CutResult::Cut(cut),
                 Err(message) => {
                     tracing::error!(
                         "the virtual geometry fallback of {name} could not be cut ({message}); its instances keep their full geometry"
@@ -1481,6 +1608,7 @@ mod tests {
                 index_count: 3,
                 material_slot: 0,
             }],
+            surface_error: 0.25,
         })
     }
 
@@ -1656,6 +1784,7 @@ mod tests {
         .encode();
         let lod = helio_vg_stream::ProxyLodCpu {
             error: 0.1,
+            surface_error: 0.05,
             positions: vec![[0.0; 3], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
             uvs: vec![[0.25, 0.5]; 3],
             records: vec![record; 3],

@@ -76,7 +76,7 @@ impl VgSettings {
 pub use crate::core::{PageBytes, StoreCore, VgStreamConfig, VgStreamError, PAGE_NOT_RESIDENT};
 pub use feedback::{Feedback, FeedbackLayout};
 pub use proxy::{
-    build_proxy, error_ladder, proxy_key, ProxyBuild, ProxyCache, ProxyCacheStats, ProxyLodCpu,
+    build_proxy, error_ladder, proxy_key, CutCosts, ProxyBuild, ProxyCache, ProxyCacheStats, ProxyLodCpu,
     ProxyOptions, ProxySection, ProxyState, ProxyVertexData,
 };
 pub use runtime::{

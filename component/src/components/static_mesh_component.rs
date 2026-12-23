@@ -147,6 +147,21 @@ pub struct MeshGeometry {
     pub vertices: Arc<[PackedVertex]>,
     pub indices: Arc<[u32]>,
     pub sections: Vec<MeshSection>,
+    /// How far its surface may be off the mesh's, in the mesh's units: a
+    /// virtual-geometry fallback is a simplified copy. 0: it is the mesh.
+    pub surface_error: f32,
+}
+
+/// A virtual-geometry fallback as it was cut.
+#[derive(Clone)]
+pub struct FallbackCut {
+    pub geometry: Arc<MeshGeometry>,
+    /// The error it was cut at, in the mesh's units (its surface may be
+    /// nearer: [`MeshGeometry::surface_error`]).
+    pub error: f32,
+    /// What it would cost at other errors.
+    #[cfg(feature = "gpu")]
+    pub cost: crate::copy_budget::CopyCost,
 }
 
 impl MeshGeometry {
@@ -259,8 +274,8 @@ pub struct LoadedMesh {
     /// (tiled, [`crate::mesh_tiling`]); 0 otherwise.
     pub tiled_key: u128,
     /// The virtual-geometry fallback cut as the file was loaded, with its
-    /// error bound: what an instance that draws virtual geometry is bound to.
-    pub fallback: Option<(Arc<MeshGeometry>, f32)>,
+    /// error: what an instance that draws virtual geometry is bound to.
+    pub fallback: Option<FallbackCut>,
 }
 
 impl LoadedMesh {
@@ -283,8 +298,8 @@ impl LoadedMesh {
             .iter()
             .map(|slot| slot.name.len())
             .sum::<usize>();
-        let fallback = self.fallback.as_ref().map_or(0, |(geometry, _)| {
-            std::mem::size_of_val(&*geometry.vertices) + std::mem::size_of_val(&*geometry.indices)
+        let fallback = self.fallback.as_ref().map_or(0, |cut| {
+            std::mem::size_of_val(&*cut.geometry.vertices) + std::mem::size_of_val(&*cut.geometry.indices)
         });
         geometry
             .saturating_add(fallback)
@@ -471,7 +486,7 @@ struct CookedGeometry {
     indices: Vec<u32>,
     sections: Vec<MeshSection>,
     tiled_key: u128,
-    fallback: Option<(Arc<MeshGeometry>, f32)>,
+    fallback: Option<FallbackCut>,
 }
 
 /// What drawing (and picking) the mesh wants of its geometry: the
@@ -594,11 +609,11 @@ fn show_loaded_fallback(component: &mut StaticMeshComponent, mesh: &Arc<LoadedMe
     // An instance that draws virtual geometry shows the fallback from the
     // start, so its full geometry is never uploaded. The virtual-geometry host
     // shows the full one again where a renderer cannot draw clusters.
-    if let Some((fallback, _)) = &mesh.fallback {
+    if let Some(cut) = &mesh.fallback {
         if crate::virtual_geometry_host::wanted_content(component) == Some(mesh.content_id) {
             let key = MeshGeometryKey(mesh.content_id);
             let full = Arc::clone(mesh);
-            component.show_fallback(fallback, |_| FullGeometry::Asset { key, mesh: full });
+            component.show_fallback(&cut.geometry, |_| FullGeometry::Asset { key, mesh: full });
         }
     }
 }
@@ -1436,9 +1451,20 @@ pub struct StaticMeshComponent {
     /// cluster build read the full geometry ([`Self::source_vertices`]).
     #[serde(skip)]
     pub full_geometry: Option<FullGeometry>,
+
+    /// The shown fallback's [`MeshGeometry::surface_error`]; read it with
+    /// [`Self::surface_error`].
+    #[serde(skip)]
+    pub fallback_error: f32,
 }
 
 impl StaticMeshComponent {
+    /// How far the geometry `vertices`/`indices` hold may be off the mesh's
+    /// surface, in the mesh's units: 0 unless the instance shows its fallback.
+    pub fn surface_error(&self) -> f32 {
+        if self.full_geometry.is_some() { self.fallback_error } else { 0.0 }
+    }
+
     /// The content key of the mesh's full geometry: [`Self::geometry_key`],
     /// or while the instance shows its fallback, the full geometry's. The
     /// identity of the mesh's virtual-geometry asset.
@@ -1498,6 +1524,7 @@ impl StaticMeshComponent {
         self.indices = Arc::clone(&fallback.indices);
         self.mesh_sections = fallback.sections.clone();
         self.geometry_key = fallback.key;
+        self.fallback_error = fallback.surface_error;
     }
 
     /// Show the full geometry again (a no-op unless the fallback shows).

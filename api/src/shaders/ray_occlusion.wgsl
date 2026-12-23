@@ -22,6 +22,41 @@ const MESH_RAY_FIRST_HIT: u32 = 0x04u;
 const MESH_RAY_CANDIDATES: u32 = 1024u;
 const_assert MESH_RAY_CANDIDATES > MAX_CUT_OUTS;
 
+// Times a ray starts again past its own surface's copy, at most: a copy crosses
+// the surface it stands for, so a ray near it can meet it going out, in and
+// out again.
+const MESH_RAY_RESTARTS: u32 = 3u;
+
+// How far along a ray the copy of the surface it leaves is looked for, in
+// errors of the copy: down to 2 degrees from the triangle. A longer hit is
+// something in the way whatever plane it lies in, and costs no vertex reads.
+const MESH_RAY_COPY_REACH: f32 = 32.0;
+
+// Whether `hit` is on the simplified copy of the very surface `ray` leaves: its
+// instance is traced through a copy (`RayInstance::copy_error`) and the hit's
+// triangle, extended, passes within the copy's error of the ray's origin. The
+// copy cannot say more about that place than that a surface is there, which the
+// ray's origin already says. In object space, where the error holds however the
+// instance is scaled.
+fn mesh_ray_own_copy(ray: SceneRay, hit: RayIntersection) -> bool {
+    let row = ray_row(hit);
+    if row >= arrayLength(&instances) { return false; }
+    let error = instances[row].copy_error;
+    if error <= 0.0 { return false; }
+    let way = hit.world_to_object * vec4<f32>(ray.dir * hit.t, 0.0);
+    let reach = MESH_RAY_COPY_REACH * error;
+    if dot(way, way) > reach * reach { return false; }
+    let corners = ray_triangle(instances[row], hit.primitive_index).corners;
+    let n = cross(corners[1] - corners[0], corners[2] - corners[0]);
+    let off = dot(way, n);
+    return off * off <= error * error * dot(n, n);
+}
+
+// Where a ray that met its own surface's copy at `t` starts again.
+fn mesh_ray_past(t: f32) -> f32 {
+    return t + max(1e-4, t * 1e-5);
+}
+
 // How ray `ray` queries the TLAS: x its cull mask (0: nothing of the meshes
 // in its space), y 1 where its candidates are tested by space.
 fn mesh_ray_cull(ray: SceneRay) -> vec2<u32> {
@@ -54,37 +89,48 @@ struct MeshRayThrough {
 fn mesh_ray_through(ray: SceneRay, seed: u32, cull: vec2<u32>) -> MeshRayThrough {
     let by_space = cull.y != 0u;
     let volumes = (scene_ray_mask(ray) & RAY_MASK_VOLUMES) != 0u;
-    var q: ray_query;
-    rayQueryInitialize(&q, acc_struct, RayDesc(MESH_RAY_FIRST_HIT | select(0u, MESH_RAY_FORCE_NON_OPAQUE, by_space), cull.x, 0.0, ray.t_max, ray.origin, ray.dir));
-    var through = vec3<f32>(1.0);
-    var cut_outs = 0u;
     var candidates = 0u;
-    while rayQueryProceed(&q) {
-        let sheet = rayQueryGetCandidateIntersection(&q);
-        candidates++;
-        if candidates > MESH_RAY_CANDIDATES {
-            rayQueryTerminate(&q);
-            return MeshRayThrough(vec3<f32>(0.0), sheet.t, true);
+    var start = 0.0;
+    var stopped = ray.t_max;
+    for (var restart = 0u; restart <= MESH_RAY_RESTARTS; restart++) {
+        var q: ray_query;
+        rayQueryInitialize(&q, acc_struct, RayDesc(MESH_RAY_FIRST_HIT | select(0u, MESH_RAY_FORCE_NON_OPAQUE, by_space), cull.x, start, ray.t_max, ray.origin, ray.dir));
+        var through = vec3<f32>(1.0);
+        var cut_outs = 0u;
+        while rayQueryProceed(&q) {
+            let sheet = rayQueryGetCandidateIntersection(&q);
+            candidates++;
+            if candidates > MESH_RAY_CANDIDATES {
+                rayQueryTerminate(&q);
+                return MeshRayThrough(vec3<f32>(0.0), sheet.t, true);
+            }
+            let row = ray_row(sheet);
+            if by_space && mesh_ray_other_space(ray, row) { continue; }
+            if mesh_ray_own_copy(ray, sheet) { continue; }
+            if is_cut_out(row) {
+                cut_outs++;
+                if cut_outs <= MAX_CUT_OUTS && !cut_out_shadow(sheet, ray.dir, scene_ray_footprint(ray, sheet.t), seed) { continue; }
+                rayQueryTerminate(&q);
+                return MeshRayThrough(vec3<f32>(0.0), sheet.t, cut_outs > MAX_CUT_OUTS);
+            }
+            let known = row < arrayLength(&instances);
+            if !volumes && known && (instances[row].flags & RAY_INSTANCE_VOLUME) != 0u { continue; }
+            through *= select(vec3<f32>(0.0), instances[row].transmission.rgb, known);
+            if all(through <= vec3<f32>(0.0)) {
+                rayQueryTerminate(&q);
+                return MeshRayThrough(vec3<f32>(0.0), sheet.t, false);
+            }
         }
-        let row = ray_row(sheet);
-        if by_space && mesh_ray_other_space(ray, row) { continue; }
-        if is_cut_out(row) {
-            cut_outs++;
-            if cut_outs <= MAX_CUT_OUTS && !cut_out_shadow(sheet, ray.dir, scene_ray_footprint(ray, sheet.t), seed) { continue; }
-            rayQueryTerminate(&q);
-            return MeshRayThrough(vec3<f32>(0.0), sheet.t, cut_outs > MAX_CUT_OUTS);
+        let committed = rayQueryGetCommittedIntersection(&q);
+        if committed.kind == RAY_QUERY_INTERSECTION_NONE {
+            return MeshRayThrough(through, ray.t_max, false);
         }
-        let known = row < arrayLength(&instances);
-        if !volumes && known && (instances[row].flags & RAY_INSTANCE_VOLUME) != 0u { continue; }
-        through *= select(vec3<f32>(0.0), instances[row].transmission.rgb, known);
-        if all(through <= vec3<f32>(0.0)) {
-            rayQueryTerminate(&q);
-            return MeshRayThrough(vec3<f32>(0.0), sheet.t, false);
-        }
+        stopped = committed.t;
+        if !mesh_ray_own_copy(ray, committed) { break; }
+        // Opaque triangles commit without asking, so the ray goes on past it.
+        // What it met before is met again or lies within the copy's error.
+        start = mesh_ray_past(committed.t);
+        if start >= ray.t_max { return MeshRayThrough(through, ray.t_max, false); }
     }
-    let committed = rayQueryGetCommittedIntersection(&q);
-    if committed.kind != RAY_QUERY_INTERSECTION_NONE {
-        return MeshRayThrough(vec3<f32>(0.0), committed.t, false);
-    }
-    return MeshRayThrough(through, ray.t_max, false);
+    return MeshRayThrough(vec3<f32>(0.0), stopped, false);
 }

@@ -12,7 +12,8 @@
 // space slot; `instance` its TLAS instance (its `RayTransform`); `program`
 // the frame's `RayPrograms` entry its material is evaluated by (0: the
 // table-driven evaluation); `emitter` its emitter slot plus one
-// (`RAY_EMITTERS`; 0: not an emitter).
+// (`RAY_EMITTERS`; 0: not an emitter); `copy_error` how far, in object space,
+// its triangles may be off the surface that is drawn (0: they are it).
 struct RayInstance {
     first_index: u32,
     base_vertex: u32,
@@ -23,7 +24,7 @@ struct RayInstance {
     skinned_vertex: u32,
     program: u32,
     emitter: u32,
-    _pad: u32,
+    copy_error: f32,
 }
 
 // `helio_mesh_api::RAY_INSTANCE_PROXY`: the instance's triangles are in the

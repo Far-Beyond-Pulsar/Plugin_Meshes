@@ -880,6 +880,11 @@ impl SceneDbRayTracing {
                 Some(vg) => vg.lookup(world.get::<VirtualGeometryMesh>(*entity).copied()),
                 None => Lookup::Classic,
             };
+            // How far what is traced may be off what is drawn.
+            let copy_error = match lookup {
+                Lookup::Proxy(key, _) => self.vg.as_ref().map_or(0.0, |vg| vg.surface_error(key)),
+                _ => 0.0,
+            };
             let (id, first_index, base_vertex, flags) = match lookup {
                 Lookup::Pending => unsupported!("virtual geometry whose proxy is not built yet"),
                 Lookup::OverBudget => {
@@ -1072,7 +1077,7 @@ impl SceneDbRayTracing {
                 skinned_vertex: 0,
                 program,
                 emitter,
-                _pad: 0,
+                copy_error,
             });
             self.caster_slots.insert(object_entity, self.casters.len());
             self.casters.push((object_entity, CasterKey::of(object)));

@@ -106,6 +106,22 @@ pub static VIRTUAL_GEOMETRY: Group = Group {
             0.01,
             "How far, as a share of the mesh's radius, its simple copy may be from the real shape. The copy is what shadows and rays see, and what shows until the detail has loaded. Lower is closer and takes more video memory. A mesh can set its own in the mesh viewer",
         ))),
+        advanced(live(number(
+            "fallback_largest_error",
+            "Simple Copy Error, Large Meshes (m)",
+            PAGE,
+            (0.001, 10.0, 0.001),
+            0.02,
+            "How far a simple copy may be from the real shape at most, however large the mesh. Terrain and cliffs need it: a share of their radius is metres, and their dips would lie in the shadow of the copy. A mesh that sets its own error is not held to it",
+        ))),
+        advanced(live(integer(
+            "fallback_budget_mb",
+            "Simple Copies Memory (MiB)",
+            LIMITS,
+            (16, 16_384),
+            256,
+            "Video memory for the simple copies of all meshes together. When they need more, the error allowed on large meshes is doubled until they fit. The structure ray tracing keeps over each copy comes on top",
+        ))),
         advanced(live(toggle(
             "two_phase_occlusion",
             "Two-Step Hidden Check",
@@ -198,6 +214,12 @@ pub struct VirtualGeometrySettings {
     /// is ready, and by shadows and rays). The project default; a mesh asset
     /// may set its own (`MeshAssetSettings::vg_fallback_error`).
     pub fallback_relative_error: f32,
+    /// The most a fallback may be off in metres where its mesh is placed,
+    /// whatever its radius; a mesh asset with its own error is exempt.
+    pub fallback_largest_error: f32,
+    /// Bytes (MiB) of all fallbacks' vertices and indices together; the
+    /// length limit is doubled until they fit (`crate::copy_budget`).
+    pub fallback_budget_mb: u32,
     /// Most milliseconds of a frame spent swapping instances to their
     /// fallbacks and back (each swap rewrites the instance's mesh). 0 swaps
     /// every instance in one frame. The rest wait for the next frame.
@@ -231,7 +253,18 @@ impl VirtualGeometrySettings {
             two_phase_occlusion: settings.bool("two_phase_occlusion"),
             tier3: settings.bool("tier3"),
             fallback_relative_error: f("fallback_relative_error"),
+            fallback_largest_error: f("fallback_largest_error"),
+            fallback_budget_mb: n("fallback_budget_mb"),
             swap_budget_ms: n("swap_budget_ms"),
+        }
+    }
+
+    /// The bounds on fallbacks.
+    pub fn copies(&self) -> crate::copy_budget::CopySettings {
+        crate::copy_budget::CopySettings {
+            relative_error: self.fallback_relative_error,
+            largest_error: self.fallback_largest_error,
+            budget_bytes: u64::from(self.fallback_budget_mb) << 20,
         }
     }
 
@@ -256,6 +289,8 @@ impl VirtualGeometrySettings {
         self.tile_density_limit = held("tile_density_limit", self.tile_density_limit);
         self.dense_sensitivity = held("dense_sensitivity", self.dense_sensitivity);
         self.fallback_relative_error = held("fallback_relative_error", self.fallback_relative_error);
+        self.fallback_largest_error = held("fallback_largest_error", self.fallback_largest_error);
+        self.fallback_budget_mb = held("fallback_budget_mb", self.fallback_budget_mb as f32) as u32;
         self.page_budget_mb = held("page_budget_mb", self.page_budget_mb as f32) as u32;
         self.swap_budget_ms = held("swap_budget_ms", self.swap_budget_ms as f32) as u32;
         self.max_visible_clusters = self
@@ -287,6 +322,8 @@ mod tests {
         assert_eq!(s.max_visible_clusters, 4_194_304);
         assert!(s.two_phase_occlusion && !s.tier3);
         assert_eq!(s.fallback_relative_error, helio_vg_stream::ProxyOptions::DEFAULT_RELATIVE_ERROR);
+        assert_eq!(s.fallback_largest_error, helio_vg_stream::ProxyOptions::DEFAULT_LARGEST_ERROR);
+        assert_eq!(s.fallback_budget_mb, 256);
         assert_eq!(s.swap_budget_ms, 4);
         assert_eq!(s.sanitized(), s, "the defaults are inside their own ranges");
         assert_eq!(VirtualGeometrySettings::from_config(&ConfigManager::new()), s, "an empty database");

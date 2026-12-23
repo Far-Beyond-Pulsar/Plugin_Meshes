@@ -336,7 +336,7 @@ impl RenderHostPart for MeshesHostPart {
                         foliage_cull: clade.cull,
                         ..virtual_geometry_runtime_settings(settings, clade.enabled)
                     },
-                    settings.fallback_relative_error,
+                    settings.copies(),
                 );
                 self.sync_micros[1] = started.elapsed().as_micros() as u64;
             }
