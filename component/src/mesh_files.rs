@@ -16,7 +16,13 @@ macro_rules! primitives {
     };
 }
 
-primitives!("SM_Cube", "SM_Sphere", "SM_Cylinder", "SM_Plane", "SM_Torus");
+primitives!(
+    "SM_Cube",
+    "SM_Sphere",
+    "SM_Cylinder",
+    "SM_Plane",
+    "SM_Torus"
+);
 
 fn embedded_primitive(path: &Path) -> Option<crate::mesh_cache::MeshAssetUpload> {
     let stem = path.file_stem()?.to_str()?;
@@ -136,7 +142,8 @@ mod tests {
                 "{name}"
             );
             for (g, w) in got.geometry.vertices.iter().zip(&want.geometry.vertices) {
-                let near = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-5);
+                let near =
+                    |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-5);
                 assert!(near(&g.position, &w.position), "{name}: {g:?} {w:?}");
                 assert!(near(&g.tex_coords0, &w.tex_coords0), "{name}: {g:?} {w:?}");
             }

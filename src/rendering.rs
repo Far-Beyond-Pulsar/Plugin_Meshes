@@ -8,16 +8,18 @@ use engine_backend::services::vram::VramProviderRegistration;
 use engine_backend::subsystems::render::helio_renderer::RenderHostPartRegistration;
 use engine_backend::subsystems::render::{AnimatedContentRegistration, RenderFeatureRegistration};
 use meshes_component::mesh_materials::MeshMaterialInstances;
-use meshes_component::{MESH_BOUNDS_BUFFER, StaticMeshComponent};
+use meshes_component::{StaticMeshComponent, MESH_BOUNDS_BUFFER};
 use pulsar_scenedb::gpu::BufferKey;
 
 /// The meshes' renderer config, with the project's `ray_tracing` settings the canopy's sky occlusion
 /// builds from (`helio_pass_mesh_rays::canopy_sky`: the crowns' leaf optics).
 fn configure_renderer(config: helio::RendererConfig) -> helio::RendererConfig {
     use engine_backend::subsystems::render::helio_renderer::project_settings;
-    meshes_component::configure_renderer(config).with_feature(helio_pass_mesh_rays::RayTracingSettings::from_settings(
-        &project_settings::resolved(&helio_pass_mesh_rays::RAY_TRACING),
-    ))
+    meshes_component::configure_renderer(config).with_feature(
+        helio_pass_mesh_rays::RayTracingSettings::from_settings(&project_settings::resolved(
+            &helio_pass_mesh_rays::RAY_TRACING,
+        )),
+    )
 }
 
 pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {

@@ -30,9 +30,33 @@ pub use drawing::*;
 
 #[cfg(feature = "gpu")]
 pub mod authored_lod;
+#[cfg(feature = "gpu")]
+mod canopy_cover;
+#[cfg(feature = "gpu")]
+mod canopy_scene;
+#[cfg(feature = "prepare")]
+pub mod clade_job;
+#[cfg(feature = "prepare")]
+pub mod clade_prepare;
+#[cfg(feature = "gpu")]
+pub mod clade_settings;
+#[cfg(feature = "prepare")]
+mod clade_sky;
+#[cfg(feature = "gpu")]
+pub mod clade_store;
+#[cfg(feature = "gpu")]
+pub mod clade_vg;
+#[cfg(feature = "prepare")]
+pub mod clade_vg_cook;
+#[cfg(feature = "gpu")]
+pub mod clade_view;
 pub mod components;
 #[cfg(feature = "gpu")]
 pub mod host_part;
+#[cfg(feature = "gpu")]
+pub mod import;
+#[cfg(feature = "gpu")]
+mod impostor_blocks;
 #[cfg(feature = "gpu")]
 mod impostor_findings;
 #[cfg(feature = "gpu")]
@@ -42,42 +66,18 @@ mod impostor_materials;
 #[cfg(feature = "gpu")]
 pub mod impostor_mean_reduce;
 #[cfg(feature = "gpu")]
-mod impostor_blocks;
-#[cfg(feature = "gpu")]
 mod impostor_owned;
-#[cfg(feature = "gpu")]
-mod impostor_residency;
-#[cfg(feature = "gpu")]
-pub mod owned_composed_host;
-#[cfg(feature = "gpu")]
-pub mod owned_geometry_host;
 #[cfg(feature = "prepare")]
 pub mod impostor_prepare;
 #[cfg(feature = "prepare")]
 mod impostor_progress;
+#[cfg(feature = "gpu")]
+mod impostor_residency;
 /// The bake state of a mesh's impostor, for the details panel.
 #[cfg(feature = "prepare")]
 pub mod impostor_status;
 #[cfg(feature = "gpu")]
 pub mod impostor_store;
-#[cfg(feature = "prepare")]
-pub mod clade_job;
-#[cfg(feature = "prepare")]
-pub mod clade_prepare;
-#[cfg(feature = "prepare")]
-mod clade_sky;
-#[cfg(feature = "gpu")]
-pub mod clade_settings;
-#[cfg(feature = "gpu")]
-pub mod clade_store;
-#[cfg(feature = "gpu")]
-pub mod clade_vg;
-#[cfg(feature = "gpu")]
-pub mod clade_view;
-#[cfg(feature = "prepare")]
-pub mod clade_vg_cook;
-#[cfg(feature = "gpu")]
-pub mod import;
 #[cfg(feature = "gpu")]
 mod lod_findings;
 pub mod mesh_cache;
@@ -88,18 +88,18 @@ pub mod mesh_spatial;
 #[cfg(feature = "gpu")]
 pub mod mesh_tiling;
 #[cfg(feature = "gpu")]
+pub mod owned_composed_host;
+#[cfg(feature = "gpu")]
+pub mod owned_geometry_host;
+#[cfg(feature = "gpu")]
 pub mod ray_scene;
 #[cfg(feature = "gpu")]
-mod canopy_cover;
-#[cfg(feature = "gpu")]
-mod canopy_scene;
-#[cfg(feature = "gpu")]
 mod ray_table;
-#[cfg(feature = "gpu")]
-mod shared_blas;
 pub mod records;
 #[cfg(feature = "gpu")]
 mod settings_findings;
+#[cfg(feature = "gpu")]
+mod shared_blas;
 #[cfg(feature = "gpu")]
 pub mod skin_cache;
 #[cfg(feature = "gpu")]
@@ -146,7 +146,10 @@ pub fn mesh_local_bounds(world: &World, object: Entity) -> Option<(glam::Vec3, g
 
 /// The meshes' pick shape: the box around their bounding spheres, refined by [`mesh_hit`]
 /// (the object's triangles), so a ray inside the box but off the triangles misses.
-pub fn mesh_pick_shape(world: &World, object: Entity) -> Option<engine_backend::scene::pick::PickShape> {
+pub fn mesh_pick_shape(
+    world: &World,
+    object: Entity,
+) -> Option<engine_backend::scene::pick::PickShape> {
     mesh_local_bounds(world, object)
         .map(|(min, max)| engine_backend::scene::pick::PickShape::Custom { min, max })
 }
@@ -241,4 +244,3 @@ pub fn content_report(world: &World) -> serde_json::Value {
     }
     serde_json::json!({ "components": components, "bound": bound })
 }
-

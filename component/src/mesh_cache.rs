@@ -730,4 +730,3 @@ pub fn ensure_uv0(mesh: &mut MeshUpload) {
         };
     }
 }
-

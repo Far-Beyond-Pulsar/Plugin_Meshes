@@ -23,6 +23,8 @@
 
 mod asset_types;
 #[cfg(feature = "gpu")]
+mod canopy_volumes;
+#[cfg(feature = "gpu")]
 mod classic_sources;
 #[cfg(feature = "gpu")]
 mod crown_sky;
@@ -43,13 +45,11 @@ mod impostor_mean;
 #[cfg(feature = "gpu")]
 mod impostor_sources;
 #[cfg(feature = "gpu")]
-mod canopy_volumes;
-#[cfg(feature = "gpu")]
 mod impostor_wants;
 #[cfg(feature = "gpu")]
-mod mesh_outline;
-#[cfg(feature = "gpu")]
 mod indirect_draw;
+#[cfg(feature = "gpu")]
+mod mesh_outline;
 #[cfg(feature = "gpu")]
 mod object_batch_frame_data;
 #[cfg(feature = "gpu")]
@@ -65,9 +65,9 @@ mod rays;
 #[cfg(feature = "gpu")]
 mod representation;
 #[cfg(feature = "gpu")]
-mod shadow_proxies;
-#[cfg(feature = "gpu")]
 pub mod rows;
+#[cfg(feature = "gpu")]
+mod shadow_proxies;
 #[cfg(feature = "gpu")]
 mod snippets;
 #[cfg(feature = "gpu")]
@@ -75,9 +75,14 @@ pub mod stats;
 
 pub use asset_types::{MeshUpload, PackedVertex, SectionedMeshUpload, SkinVertex};
 #[cfg(feature = "gpu")]
+pub use canopy_volumes::{volume_within, CanopyVolume, CanopyVolumeSource, CanopyVolumes};
+#[cfg(feature = "gpu")]
 pub use classic_sources::{ClassicInstanceSource, ClassicSourceBuffers, ClassicSources};
 #[cfg(feature = "gpu")]
-pub use crown_sky::{crown_sky_light, crown_sky_plane, pack_crown_sky, unpack_crown_sky, CROWN_SKY_FLOOR, CROWN_SKY_SNIPPET};
+pub use crown_sky::{
+    crown_sky_light, crown_sky_plane, pack_crown_sky, unpack_crown_sky, CROWN_SKY_FLOOR,
+    CROWN_SKY_SNIPPET,
+};
 #[cfg(feature = "gpu")]
 pub use culled_batch_frame_data::CulledBatchFrameData;
 #[cfg(feature = "gpu")]
@@ -95,57 +100,62 @@ pub use emitters::{
 };
 #[cfg(feature = "gpu")]
 pub use impostor_mean::{
-    ImpostorMeanRow, ImpostorThumbTexel, IMPOSTOR_MEAN, IMPOSTOR_MEAN_ROW_BYTES, IMPOSTOR_MEAN_SNIPPET, IMPOSTOR_THUMBS,
-    IMPOSTOR_THUMB_TEXELS, IMPOSTOR_THUMB_TEXEL_BYTES, IMPOSTOR_VIEW_MAPPING_SNIPPET,
+    ImpostorMeanRow, ImpostorThumbTexel, IMPOSTOR_MEAN, IMPOSTOR_MEAN_ROW_BYTES,
+    IMPOSTOR_MEAN_SNIPPET, IMPOSTOR_THUMBS, IMPOSTOR_THUMB_TEXELS, IMPOSTOR_THUMB_TEXEL_BYTES,
+    IMPOSTOR_VIEW_MAPPING_SNIPPET,
 };
 #[cfg(feature = "gpu")]
 pub use impostor_sources::{
-    ImpostorInstanceSource, ImpostorLateSources, ImpostorReadyRow, ImpostorSourceBuffers, ImpostorSources,
-    IMPOSTOR_ARGS_BYTES, IMPOSTOR_DRAWER_ORDER, IMPOSTOR_FAR_HEXAGON_VERTICES, IMPOSTOR_LATE_DRAWER_ORDER,
-    IMPOSTOR_FAR_VERTICES, IMPOSTOR_MAX_BANDS, IMPOSTOR_MAX_SLOTS, IMPOSTOR_READY, IMPOSTOR_READY_ROW_BYTES, IMPOSTOR_READY_SNIPPET,
+    ImpostorInstanceSource, ImpostorLateSources, ImpostorReadyRow, ImpostorSourceBuffers,
+    ImpostorSources, IMPOSTOR_ARGS_BYTES, IMPOSTOR_DRAWER_ORDER, IMPOSTOR_FAR_HEXAGON_VERTICES,
+    IMPOSTOR_FAR_VERTICES, IMPOSTOR_LATE_DRAWER_ORDER, IMPOSTOR_MAX_BANDS, IMPOSTOR_MAX_SLOTS,
+    IMPOSTOR_READY, IMPOSTOR_READY_ROW_BYTES, IMPOSTOR_READY_SNIPPET,
 };
 #[cfg(feature = "gpu")]
 pub use impostor_wants::{ImpostorWant, ImpostorWants};
 #[cfg(feature = "gpu")]
-pub use mesh_outline::{MeshOutline, OUTLINE_BANDS};
-#[cfg(feature = "gpu")]
-pub use canopy_volumes::{volume_within, CanopyVolume, CanopyVolumeSource, CanopyVolumes};
-#[cfg(feature = "gpu")]
 pub use indirect_draw::{multi_draw_indexed_indirect, GpuDrawCount, DRAW_INDEXED_INDIRECT_STRIDE};
+#[cfg(feature = "gpu")]
+pub use mesh_outline::{MeshOutline, OUTLINE_BANDS};
 #[cfg(feature = "gpu")]
 pub use object_batch_frame_data::{IndirectDispatchArgs, ObjectBatchFrameData};
 #[cfg(feature = "gpu")]
-pub use owned_composed::{OwnedComposedRow, OwnedPlacement, OWNED_COMPOSED, OWNED_COMPOSED_PARTS, OWNED_COMPOSED_SNIPPET, OWNED_PLACEMENTS};
+pub use owned_composed::{
+    OwnedComposedRow, OwnedPlacement, OWNED_COMPOSED, OWNED_COMPOSED_PARTS, OWNED_COMPOSED_SNIPPET,
+    OWNED_PLACEMENTS,
+};
 #[cfg(feature = "gpu")]
 pub use owned_geometry::{
-    owned_geometry_key, GpuVgInstance, OwnedGeometryInfo, OwnedGeometryLink, OwnedGeometryRow, OwnedGeometryWant, OwnedGeometryWants, OwnedMesh, OwnedSection, RASTER_FLAG_HASHED_ALPHA, VgRun, VgRunGate, VgRunOffers, INST_COMPOSED, INST_CONE_CULL, INST_ENABLED,
-    INST_IMPOSTOR, INST_SECTION_MASK, INST_SECTION_SHIFT, OWNED_GEOMETRY,
-    OWNED_GEOMETRY_NOT_READY, OWNED_GEOMETRY_ROW_BYTES, OWNED_GEOMETRY_SECTIONS, OWNED_GEOMETRY_SNIPPET,
-    VG_FORMAT_SNIPPET,
+    owned_geometry_key, GpuVgInstance, OwnedGeometryInfo, OwnedGeometryLink, OwnedGeometryRow,
+    OwnedGeometryWant, OwnedGeometryWants, OwnedMesh, OwnedSection, VgRun, VgRunGate, VgRunOffers,
+    INST_COMPOSED, INST_CONE_CULL, INST_ENABLED, INST_IMPOSTOR, INST_SECTION_MASK,
+    INST_SECTION_SHIFT, OWNED_GEOMETRY, OWNED_GEOMETRY_NOT_READY, OWNED_GEOMETRY_ROW_BYTES,
+    OWNED_GEOMETRY_SECTIONS, OWNED_GEOMETRY_SNIPPET, RASTER_FLAG_HASHED_ALPHA, VG_FORMAT_SNIPPET,
 };
 #[cfg(feature = "gpu")]
 pub use portal_occurrence_frame_data::{PortalOccurrenceFrameData, PORTAL_OCCURRENCES};
 #[cfg(feature = "gpu")]
-pub use shadow_proxies::{
-    ShadowCasterSource, ShadowProxies, ShadowProxyBuffers, ShadowProxyDrawer, ShadowProxyFace, ShadowProxyState,
-    ShadowSourceFrame, ShadowSourceJob, ShadowSourceLists, TracedCasterSource, TracedGather, TracedTree,
-    MAX_SOURCE_FACES, SHADOW_PROXY_RULE_SNIPPET, TRACED_COUNT_TREES, TRACED_DISPATCH_WORDS, TRACED_GRID_SPAN,
-    TRACED_MAX_RADIUS, TRACED_PLACED, TRACED_SHADOWS_SNIPPET, TRACED_SLOTS, TRACED_TREE_BYTES,
-};
-#[cfg(feature = "gpu")]
 pub use representation::{
-    dissolve_level, dissolve_mask, impostor_switch_width, impostor_takes, ImpostorSwitch, DISSOLVE_ONE,
-    IMPOSTOR_DEBUG_CATEGORY, IMPOSTOR_SWITCH_FULL_RADIUS, REPRESENTATION_COLOURS,
+    dissolve_level, dissolve_mask, impostor_switch_width, impostor_takes, ImpostorSwitch,
+    DISSOLVE_ONE, IMPOSTOR_DEBUG_CATEGORY, IMPOSTOR_SWITCH_FULL_RADIUS, REPRESENTATION_COLOURS,
     REPRESENTATION_DEBUG_SNIPPET, REPRESENTATION_DEBUG_VIEW, REPRESENTATION_IMPOSTOR,
     REPRESENTATION_IMPOSTOR_FIRST, REPRESENTATION_ROWS_SNIPPET, REPRESENTATION_SLOT_SHIFT,
     REPRESENTATION_SNIPPET, REPRESENTATION_SUPPRESSED, SWITCH_BANDS, SWITCH_BAND_DEBUG_VIEW,
 };
 #[cfg(feature = "gpu")]
 pub use rows::{
-    RenderGroupRow, SkinCacheRow, SkinnedVertex, StaticObjectRow, BONE_PALETTE,
-    CLASSIC_SUPPRESSED, MESH_INDICES, MESH_VERTICES, OBJECTS_MOVED, OBJECTS_STRUCTURE,
-    RENDER_GROUPS, SKELETAL_BONE_PALETTE, SKELETAL_SKIN_VERTICES, SKIN_CACHE, SKIN_CACHE_ROWS,
-    SKIN_VERTICES, STATIC_OBJECTS, STATIC_OBJECT_OWNERS, VG_INSTANCES, VG_INSTANCE_ROWS,
+    RenderGroupRow, SkinCacheRow, SkinnedVertex, StaticObjectRow, BONE_PALETTE, CLASSIC_SUPPRESSED,
+    MESH_INDICES, MESH_VERTICES, OBJECTS_MOVED, OBJECTS_STRUCTURE, RENDER_GROUPS,
+    SKELETAL_BONE_PALETTE, SKELETAL_SKIN_VERTICES, SKIN_CACHE, SKIN_CACHE_ROWS, SKIN_VERTICES,
+    STATIC_OBJECTS, STATIC_OBJECT_OWNERS, VG_INSTANCES, VG_INSTANCE_ROWS,
+};
+#[cfg(feature = "gpu")]
+pub use shadow_proxies::{
+    ShadowCasterSource, ShadowProxies, ShadowProxyBuffers, ShadowProxyDrawer, ShadowProxyFace,
+    ShadowProxyState, ShadowSourceFrame, ShadowSourceJob, ShadowSourceLists, TracedCasterSource,
+    TracedGather, TracedTree, MAX_SOURCE_FACES, SHADOW_PROXY_RULE_SNIPPET, TRACED_COUNT_TREES,
+    TRACED_DISPATCH_WORDS, TRACED_GRID_SPAN, TRACED_MAX_RADIUS, TRACED_PLACED,
+    TRACED_SHADOWS_SNIPPET, TRACED_SLOTS, TRACED_TREE_BYTES,
 };
 
 #[cfg(feature = "gpu")]

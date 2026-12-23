@@ -3,7 +3,7 @@
 #[cfg(feature = "gpu")]
 mod gpu_lease;
 #[cfg(feature = "gpu")]
-pub use gpu_lease::{LoadedMeshGpuLease, acquire_mesh_asset_gpu_lease};
+pub use gpu_lease::{acquire_mesh_asset_gpu_lease, LoadedMeshGpuLease};
 
 use engine_class_derive::{engine_class, register_scene_props_applier, world_component};
 use helio_mesh_api::PackedVertex;
@@ -269,7 +269,11 @@ impl LoadedMesh {
             .vertices
             .len()
             .saturating_mul(std::mem::size_of::<PackedVertex>())
-            .saturating_add(self.indices.len().saturating_mul(std::mem::size_of::<u32>()));
+            .saturating_add(
+                self.indices
+                    .len()
+                    .saturating_mul(std::mem::size_of::<u32>()),
+            );
         let sections = self
             .sections
             .len()
@@ -517,7 +521,11 @@ fn cook_to_draw(
     // spatial index before publishing the payload so the first viewport pick
     // never has to build a BVH on the render thread.
     if content_id != 0 {
-        let key = if tiled_key != 0 { tiled_key } else { content_id };
+        let key = if tiled_key != 0 {
+            tiled_key
+        } else {
+            content_id
+        };
         crate::mesh_spatial::prewarm_mesh_bvh(MeshGeometryKey(key), &vertices, &indices);
     }
     CookedGeometry {
@@ -833,7 +841,7 @@ impl gpui::Render for MeshAssetEditor {
     ) -> impl gpui::IntoElement {
         use gpui::prelude::*;
         use ui::button::{Button, ButtonVariants as _};
-        use ui::{ActiveTheme, Sizable, h_flex};
+        use ui::{h_flex, ActiveTheme, Sizable};
 
         let display = if self.path.is_empty() {
             "No mesh selected".to_string()
@@ -1106,8 +1114,8 @@ impl StaticMeshMaterialSlotsEditor {
         cx: &mut gpui::Context<Self>,
     ) -> gpui::AnyElement {
         use gpui::prelude::*;
-        use ui::Sizable as _;
         use ui::button::{Button, ButtonVariants as _};
+        use ui::Sizable as _;
         use ui_common::asset_picker::AssetPicker;
 
         let Some(slot) = self.value.slots.get(index) else {
@@ -1475,7 +1483,11 @@ impl StaticMeshComponent {
 
     /// Show `fallback` in place of the full geometry, keeping the full one in
     /// [`Self::full_geometry`] (`full` gives it the first time).
-    pub fn show_fallback(&mut self, fallback: &MeshGeometry, full: impl FnOnce(&mut Self) -> FullGeometry) {
+    pub fn show_fallback(
+        &mut self,
+        fallback: &MeshGeometry,
+        full: impl FnOnce(&mut Self) -> FullGeometry,
+    ) {
         if self.full_geometry.is_none() {
             let kept = full(self);
             self.full_geometry = Some(kept);
