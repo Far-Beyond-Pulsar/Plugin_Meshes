@@ -228,12 +228,15 @@ pub struct Measured {
 /// Triangles handled together; they share a [`Scratch`].
 const BATCH: usize = 256;
 
+/// The fan around a vertex, when its triangles allow one.
+type FanAt = (V3, Option<Fan>);
+
 /// A surface distances are bounded to.
 struct Target {
     set: TriSet,
     /// Fans already worked out, by a hash of their vertex. A slot keeps the
     /// first fan it gets; which one that is changes no result.
-    fans: Vec<OnceLock<Box<(V3, Option<Fan>)>>>,
+    fans: Vec<OnceLock<Box<FanAt>>>,
 }
 
 impl std::ops::Deref for Target {
@@ -290,7 +293,7 @@ struct Scratch {
     around: Vec<u32>,
     ids: Vec<u32>,
     /// A fan its [`Target`] had no room for.
-    fan: Option<(V3, Option<Fan>)>,
+    fan: Option<FanAt>,
     arc: Vec<(f32, f32)>,
 }
 

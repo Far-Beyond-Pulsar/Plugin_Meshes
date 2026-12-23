@@ -42,12 +42,12 @@ impl Boxes {
     fn distance2(&self, lo: V3, hi: V3) -> [f32; WIDE] {
         let mut out = [0.0f32; WIDE];
         for k in 0..3 {
-            for i in 0..WIDE {
+            for (i, out) in out.iter_mut().enumerate() {
                 let below = self.lo[k][i] - hi[k];
                 let above = lo[k] - self.hi[k][i];
                 let d = if below > above { below } else { above };
                 let d = if d > 0.0 { d } else { 0.0 };
-                out[i] += d * d;
+                *out += d * d;
             }
         }
         out

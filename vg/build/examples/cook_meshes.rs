@@ -17,6 +17,9 @@
 //! replaced only when its cluster data is complete, so stopping loses nothing
 //! but the builds under way; run it again to go on.
 
+// A command-line tool outside the engine: it has no virtual file system.
+#![allow(clippy::disallowed_methods)]
+
 use helio_vg_build::*;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
