@@ -1,5 +1,6 @@
 //!use helio_prelude
 //!use helio_vg_format
+//!use helio_vg_cull_bounds
 //!use mesh_object_row
 //!use mesh_draw_rows
 //!use mesh_representation
@@ -91,8 +92,6 @@ const W_DRAWN: u32 = 21u;
 @group(0) @binding(16) var<storage, read_write> out_rows: array<GpuInstanceData>;
 // The pyramid a phase tests: last frame's, or in `cs_late` this frame's.
 @group(0) @binding(17) var hiz_tex: texture_2d<f32>;
-// In `cs_late`, the depth the drawers before the run left.
-@group(0) @binding(18) var hiz_before_tex: texture_2d<f32>;
 
 // The run's cull: its counters and its queues (`vg_cull.wgsl`).
 @group(1) @binding(0) var<storage, read_write> vg_state: array<atomic<u32>>;
@@ -104,15 +103,16 @@ var<workgroup> hidden: array<atomic<u32>, 2>;
 
 // ── Tests ───────────────────────────────────────────────────────────────────
 
-// Whether the box `b` under `m` reaches the view. Its own axes are used, not the
-// axis-aligned box around it, so a turned plank is not kept by empty corners.
+// The box `b` under `m`: its own axes are used, not the axis-aligned box around it, so a turned plank is not
+// kept by empty corners.
+fn placed_box(m: mat4x4<f32>, b: MeshSetBox) -> VgBound {
+    return bound_cluster(VgClusterBounds(b.middle, 0.0, b.half_size), m, 0.0);
+}
+
 fn in_view(m: mat4x4<f32>, b: MeshSetBox) -> bool {
-    let at = (m * vec4<f32>(b.middle, 1.0)).xyz;
+    let bound = placed_box(m, b);
     for (var i = 0u; i < 5u; i++) {
-        let n = params.planes[i];
-        let reach = abs(dot(n.xyz, m[0].xyz)) * b.half_size.x + abs(dot(n.xyz, m[1].xyz)) * b.half_size.y
-            + abs(dot(n.xyz, m[2].xyz)) * b.half_size.z;
-        if dot(n.xyz, at) + n.w < -reach { return false; }
+        if bound_outside(bound, params.planes[i]) { return false; }
     }
     return true;
 }
@@ -124,45 +124,14 @@ fn pixels_a_metre(b: MeshSetBox) -> f32 {
     return abs(cameras[0].proj[1][1]) * 0.5 * params.height / max(nearest, cameras[0].position_near.w);
 }
 
-// Whether the depth in `pyramid`, drawn with `vp`, hides the whole of the box `b` under `m`. The box's
-// screen rectangle, a pixel wider each way (the depth was jittered), is read from the mip where it spans two
-// texels at most. Texels are loaded, not sampled: a mip drops odd rows and columns. Anything that cannot be
-// proven is not hidden.
-fn hides(pyramid: texture_2d<f32>, vp: mat4x4<f32>, m: mat4x4<f32>, b: MeshSetBox) -> bool {
-    let to_clip = vp * m;
-    let at = to_clip * vec4<f32>(b.middle, 1.0);
-    let x = to_clip[0] * b.half_size.x;
-    let y = to_clip[1] * b.half_size.y;
-    let z = to_clip[2] * b.half_size.z;
-    var low = vec2<f32>(1e30);
-    var high = vec2<f32>(-1e30);
-    var nearest = 0.0;
-    for (var k = 0u; k < 8u; k++) {
-        let clip = at + select(-x, x, (k & 1u) != 0u) + select(-y, y, (k & 2u) != 0u) + select(-z, z, (k & 4u) != 0u);
-        if clip.w <= cameras[0].position_near.w { return false; }
-        let ndc = clip.xyz / clip.w;
-        let uv = helio_ndc_to_uv(ndc.xy);
-        low = min(low, uv);
-        high = max(high, uv);
-        nearest = helio_depth_nearest(nearest, ndc.z);
-    }
-    // What is off the screen cannot be seen: only the part on it has to be hidden.
-    if any(high <= vec2<f32>(0.0)) || any(low >= vec2<f32>(1.0)) { return false; }
-    let dims = textureDimensions(pyramid, 0);
-    let last = vec2<i32>(dims) - vec2<i32>(1);
-    let a = vec2<u32>(clamp(vec2<i32>(floor(clamp(low, vec2<f32>(0.0), vec2<f32>(1.0)) * vec2<f32>(dims) - vec2<f32>(1.0))), vec2<i32>(0), last));
-    let c = vec2<u32>(clamp(vec2<i32>(floor(clamp(high, vec2<f32>(0.0), vec2<f32>(1.0)) * vec2<f32>(dims) + vec2<f32>(1.0))), vec2<i32>(0), last));
-    let span = max(c.x - a.x, c.y - a.y) + 1u;
-    let mip = 32u - countLeadingZeros(span - 1u);
-    // The pyramid's builder fills at most 12 mips (`helio-pass-hiz`, `MAX_MIP_LEVELS`).
-    if mip >= min(textureNumLevels(pyramid), 12u) { return false; }
-    let ta = a >> vec2<u32>(mip);
-    let tc = c >> vec2<u32>(mip);
-    if any(tc >= max(dims >> vec2<u32>(mip), vec2<u32>(1u))) { return false; }
-    let farthest = helio_depth_farthest(
-        helio_depth_farthest(textureLoad(pyramid, ta, mip).r, textureLoad(pyramid, vec2<u32>(tc.x, ta.y), mip).r),
-        helio_depth_farthest(textureLoad(pyramid, vec2<u32>(ta.x, tc.y), mip).r, textureLoad(pyramid, tc, mip).r));
-    return helio_hiz_occludes(farthest, nearest);
+// Whether the pyramid's depth, drawn with `vp`, hides the whole of the box `b` under `m`, taken a pixel wider
+// each way: the depth was jittered.
+fn hides(vp: mat4x4<f32>, m: mat4x4<f32>, b: MeshSetBox) -> bool {
+    var r = bound_rect(placed_box(m, b), vp);
+    let pixel = vec2<f32>(1.0) / vec2<f32>(textureDimensions(hiz_tex, 0));
+    r.lo -= pixel;
+    r.hi += pixel;
+    return hiz_hides(hiz_tex, r);
 }
 
 fn set_draws(s: MeshSetRow) -> bool {
@@ -191,10 +160,10 @@ fn cs_cells(@builtin(global_invocation_id) gid: vec3<u32>) {
     if s.draw_distance > 0.0 && mesh_set_box_distance(world, cameras[0].position_near.xyz) > s.draw_distance { return; }
     let farthest = length(max(abs(s.mesh_min), abs(s.mesh_max)));
     let widest = 2.0 * length(cell.reach) * farthest * mesh_set_stretch(m);
-    let least = select(max(params.min_px, params.classic_min_px), params.min_px, in_run(s));
-    if widest * pixels_a_metre(world) < least { return; }
+    let smallest = select(max(params.min_px, params.classic_min_px), params.min_px, in_run(s));
+    if widest * pixels_a_metre(world) < smallest { return; }
     if in_run(s) && (params.flags & FLAG_LAST_DEPTH) != 0u
-        && hides(hiz_tex, cameras[0].prev_view_proj, mesh_set_object(s.prev_object, params.origin), local) {
+        && hides(cameras[0].prev_view_proj, mesh_set_object(s.prev_object, params.origin), local) {
         let slot = atomicAdd(&work[W_DEFERRED], 1u);
         if slot < arrayLength(&deferred) { deferred[slot] = array<u32, 4>(id, 0xffffffffu, 0xffffffffu, 1u); }
         return;
@@ -245,8 +214,8 @@ fn place(at: u32, s: MeshSetRow) -> Placed {
     let world = mesh_set_box_under(p.m, mesh);
     let radius = length(world.half_size);
     p.sphere = vec4<f32>(world.middle, radius);
-    let least = select(max(params.min_px, params.classic_min_px), params.min_px, in_run(s));
-    if 2.0 * radius * pixels_a_metre(world) < least { return p; }
+    let smallest = select(max(params.min_px, params.classic_min_px), params.min_px, in_run(s));
+    if 2.0 * radius * pixels_a_metre(world) < smallest { return p; }
     p.level = MESH_DISSOLVE_ONE;
     if s.draw_distance > 0.0 {
         let distance_ = distance(world.middle, cameras[0].position_near.xyz);
@@ -356,7 +325,7 @@ fn cs_instances(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocati
             if !in_run(s) {
                 list_classic(cell.owner, s, record, p);
             } else if (params.flags & FLAG_LAST_DEPTH) != 0u
-                && hides(hiz_tex, cameras[0].prev_view_proj, last_matrix(s, p), mesh_set_mesh_box(s)) {
+                && hides(cameras[0].prev_view_proj, last_matrix(s, p), mesh_set_mesh_box(s)) {
                 atomicOr(&hidden[lane / 32u], 1u << (lane % 32u));
             } else {
                 write_run(s, p);
@@ -376,10 +345,6 @@ fn cs_instances(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocati
 
 // ── The late half ───────────────────────────────────────────────────────────
 
-fn hidden_now(m: mat4x4<f32>, b: MeshSetBox) -> bool {
-    return hides(hiz_tex, cameras[0].view_proj, m, b) || hides(hiz_before_tex, cameras[0].view_proj, m, b);
-}
-
 @compute @workgroup_size(64)
 fn cs_late(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
     let at = group.y * MAX_GROUPS + group.x;
@@ -389,9 +354,9 @@ fn cs_late(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_in
     if lane >= cell.count || (entry[1u + lane / 32u] & (1u << (lane % 32u))) == 0u { return; }
     let s = sets[cell.owner];
     // A cell deferred whole is asked for whole first: most stay hidden.
-    if entry[3] != 0u && hidden_now(mesh_set_object(s.object, params.origin), mesh_set_cell_box(cell, s)) { return; }
+    if entry[3] != 0u && hides(cameras[0].view_proj, mesh_set_object(s.object, params.origin), mesh_set_cell_box(cell, s)) { return; }
     let p = place(cell.first + lane, s);
-    if !p.draws || hidden_now(p.m, mesh_set_mesh_box(s)) { return; }
+    if !p.draws || hides(cameras[0].view_proj, p.m, mesh_set_mesh_box(s)) { return; }
     let row = write_run(s, p);
     if row == NO_ROW { return; }
     // The run's late phase takes it from its queue of deferred work, as an instance job. A tail past the queue

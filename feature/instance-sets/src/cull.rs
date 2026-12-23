@@ -17,8 +17,9 @@ use crate::stages::{self, dispatch, grown, layout, numbered, pressure, rows_boun
 pub const SOURCE: &str = include_str!("../shaders/sets_cull.wgsl");
 
 /// The snippets [`SOURCE`] is compiled with.
-pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 6] = [
+pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 7] = [
     helio_mesh_api::VG_FORMAT_SNIPPET,
+    helio_pass_vg_cull::BOUNDS_SNIPPET,
     helio_mesh_api::OBJECT_ROW_SNIPPET,
     helio_mesh_api::DRAW_ROWS_SNIPPET,
     helio_mesh_api::REPRESENTATION_SNIPPET,
@@ -246,7 +247,7 @@ impl SetCull {
             wgpu::ShaderStages::COMPUTE,
             &[
                 Uniform(false), Read, Read, Read, Read, Read, Read, Write, Write, Write, Write, Write, Write, Write,
-                Write, Write, Write, Pyramid, Pyramid,
+                Write, Write, Write, Pyramid,
             ],
         );
         let run_bgl = layout(device, "Mesh Sets Run BGL", wgpu::ShaderStages::COMPUTE, &[Write, Write]);
@@ -365,7 +366,6 @@ impl SetCull {
         slot: &BindGroupSlot,
         inputs: &Inputs<'_>,
         pyramid: Option<&wgpu::TextureView>,
-        before: Option<&wgpu::TextureView>,
     ) -> wgpu::BindGroup {
         let b = &self.buffers;
         let mut resources: Vec<wgpu::BindingResource<'_>> = [
@@ -375,9 +375,7 @@ impl SetCull {
         .into_iter()
         .map(|buffer| buffer.as_entire_binding())
         .collect();
-        for view in [pyramid, before] {
-            resources.push(wgpu::BindingResource::TextureView(view.unwrap_or(&self.no_pyramid)));
-        }
+        resources.push(wgpu::BindingResource::TextureView(pyramid.unwrap_or(&self.no_pyramid)));
         slot.get(
             device,
             &wgpu::BindGroupDescriptor { label: Some("Mesh Sets BG"), layout: &self.bgl, entries: &numbered(resources) },
@@ -400,7 +398,7 @@ impl SetCull {
             cmds.clear_buffer(&b.lists, 0, None);
             cmds.clear_buffer(&b.draws, 0, None);
         }
-        let group = self.group(device, &self.early_group, inputs, last, None);
+        let group = self.group(device, &self.early_group, inputs, last);
         let bound: [(&wgpu::BindGroup, &[u32]); 1] = [(&group, &[])];
         let args = |cmds: &mut CommandRecorder<'_>| {
             dispatch(cmds, "Mesh Sets Args", &self.args, &bound, Groups::Direct(1, 1));
@@ -417,8 +415,8 @@ impl SetCull {
         }
     }
 
-    /// Records the late half: `now` is the pyramid of the depth the run's first
-    /// half left, `before` the one of the drawers before it.
+    /// Records the late half: `now` is the pyramid of the frame's depth
+    /// with the run's first half over it.
     #[allow(clippy::too_many_arguments)] // The run's own resources, bound once.
     pub fn record_late(
         &self,
@@ -426,11 +424,10 @@ impl SetCull {
         cmds: &mut CommandRecorder<'_>,
         inputs: &Inputs<'_>,
         now: Option<&wgpu::TextureView>,
-        before: Option<&wgpu::TextureView>,
         state: &wgpu::Buffer,
         queues: &wgpu::Buffer,
     ) {
-        let group = self.group(device, &self.late_group, inputs, now, before);
+        let group = self.group(device, &self.late_group, inputs, now);
         let run = self.run_group.get(
             device,
             &wgpu::BindGroupDescriptor {
@@ -707,7 +704,6 @@ impl RenderPass for MeshSetLatePass {
 
     fn declare_resources(&self, builder: &mut ResourceBuilder) {
         builder.read(VgRun::SETS.cull_early);
-        builder.read_optional(VgRun::SETS.hiz_early);
         builder.read_optional(VgRun::SETS.hiz_late);
     }
 
@@ -739,7 +735,6 @@ impl RenderPass for MeshSetLatePass {
                 &mut cmds,
                 &inputs(ctx.camera, &rows),
                 ctx.registry.texture_view(ResourceKey::new(VgRun::SETS.hiz_late)),
-                ctx.registry.texture_view(ResourceKey::new(VgRun::SETS.hiz_early)),
                 run.state,
                 run.queues,
             );

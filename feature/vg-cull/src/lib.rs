@@ -951,6 +951,11 @@ pub fn shader_source() -> String {
     )
 }
 
+/// [`bounds_wgsl`] for a shader of another pass (`//!use helio_vg_cull_bounds`, after
+/// `//!use helio_vg_format`).
+pub const BOUNDS_SNIPPET: helio_core::shader::ShaderSnippet =
+    helio_core::shader::ShaderSnippet::new("//!use helio_vg_cull_bounds", VG_CULL_BOUNDS_WGSL);
+
 /// The cull's bound tests alone (`vg_cull_bounds.wgsl`): they need the helio prelude and
 /// `helio_vg_format::WGSL` before them and no binding.
 pub fn bounds_wgsl() -> std::borrow::Cow<'static, str> {
