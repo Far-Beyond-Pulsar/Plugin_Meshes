@@ -409,6 +409,7 @@ fn cull_settings(runtime: &VgRuntime, run: &VgRun, scale: f32) -> VgCullDynamic 
         two_phase_occlusion: s.two_phase_occlusion,
         fit_surface_bins: s.fit_surface_bins,
         leaf_error: s.leaf_error,
+        ask_in_view: s.ask_in_view,
         sw_edge_px: s.sw_edge_px,
         max_visible_clusters: s.max_visible_clusters,
         // Only the foliage run (Clade) has a report.

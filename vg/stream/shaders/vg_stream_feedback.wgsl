@@ -16,9 +16,17 @@ fn vg_error_class(ratio: f32) -> u32 {
 fn vg_want_page(global_page: u32, ratio: f32) {
     let shift = (global_page & 1u) * 16u;
     let error_class = vg_error_class(ratio);
-    let word = global_page >> 1u;
+    let word = (global_page >> 5u) * 17u + ((global_page & 31u) >> 1u);
     if (((atomicLoad(&vg_feedback[word]) >> shift) & 0xffffu) >> error_class) != 0u { return; }
     atomicOr(&vg_feedback[word], 1u << (shift + error_class));
+}
+
+// Record that something would want the page but is outside the view: a page nothing else wants is
+// counted as left out.
+fn vg_leave_page_out(global_page: u32) {
+    let word = (global_page >> 5u) * 17u + 16u;
+    let bit = 1u << (global_page & 31u);
+    if (atomicLoad(&vg_feedback[word]) & bit) == 0u { atomicOr(&vg_feedback[word], bit); }
 }
 
 // Resolve a page for drawing: records that it is wanted and returns its slot, or

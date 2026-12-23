@@ -124,6 +124,10 @@ pub struct VgPoolStats {
     /// Pages the views need as of the last readback, in the pool or not, and
     /// every root page.
     pub wanted_pages: u32,
+    /// Pages the last readback asked for, loading ahead included, and those left out as only
+    /// something outside the view wants them.
+    pub asked_pages: u32,
+    pub left_out_pages: u32,
     pub resident_bytes: u64,
     /// Bytes of the allocated page pool buffer.
     pub pool_buffer_bytes: u64,
@@ -688,6 +692,7 @@ impl VgAssetStore {
     }
 
     pub fn stats(&self) -> VgPoolStats {
+        let (asked_pages, left_out_pages) = self.core.asked_pages();
         let s = self.core.scheduler_stats();
         VgPoolStats {
             resident_pages: s.resident_pages,
@@ -696,6 +701,8 @@ impl VgAssetStore {
             slot_limit: s.slot_limit,
             slot_ceiling: self.slot_ceiling,
             wanted_pages: self.core.wanted_pages(),
+            asked_pages,
+            left_out_pages,
             resident_bytes: u64::from(s.resident_pages) * u64::from(PAGE_BYTES),
             pool_buffer_bytes: self.pool.size,
             uploads: s.uploads,

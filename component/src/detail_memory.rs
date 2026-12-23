@@ -171,6 +171,8 @@ impl DetailMemory {
         frame.add_named(stats::VG_DETAIL_BYTES, pool.resident_bytes);
         frame.add_named(stats::VG_DETAIL_LIMIT_BYTES, bytes(pool.slot_limit));
         frame.add_named(stats::VG_DETAIL_WANTED_BYTES, bytes(pool.wanted_pages));
+        frame.add_named(stats::VG_DETAIL_PAGES_ASKED, u64::from(pool.asked_pages));
+        frame.add_named(stats::VG_DETAIL_PAGES_LEFT_OUT, u64::from(pool.left_out_pages));
         frame.add_named(
             stats::VG_DETAIL_WAITING_ERROR,
             (pool.waiting_error * drawn * 100.0) as u64,

@@ -55,7 +55,8 @@
 //! * **Prefetch** ([`VgCullDynamic::prefetch_factor`]). Child pages are
 //!   requested (and resident ones touched) while `error * k > tau`, so fine pages
 //!   are resident before the cut needs them; a page the cut needs now is
-//!   *urgent* and is scheduled before every prefetch.
+//!   *urgent* and is scheduled before every prefetch. With [`VgCullDynamic::ask_in_view`] only
+//!   clusters in the view (or a margin around it) ask.
 //! * **Overdraw valve** ([`VgCullDynamic::tile_density_limit`]). Every emitted
 //!   cluster adds its triangles and covered area to the 16x16 tiles it covers
 //!   (`tile estimate`, in `state`); next frame `cs_tiles` turns that into triangles per

@@ -96,6 +96,21 @@ pub static VIRTUAL_GEOMETRY: Group = Group {
             2.0,
             "How early finer detail is loaded before it is needed. Higher shows fewer moments of coarse shapes as you approach and keeps more in video memory. 1: only when needed",
         ))),
+        advanced(live(toggle(
+            "ask_in_view",
+            "Load Only What Is in View",
+            MEMORY,
+            false,
+            "Close to a large mesh, parts beside the picture ask for full detail too; on, they do not, which takes less memory. Off: as before. A picture that stands still is the same; when the camera turns, the edge can be coarse for a moment",
+        ))),
+        advanced(only_when("ask_in_view", "true", live(number(
+            "ask_margin",
+            "Margin Around the View (%)",
+            MEMORY,
+            (0.0, 50.0, 1.0),
+            10.0,
+            "How far beside the picture detail still loads, as a share of its width and height on every side. Higher keeps the edge sharper in a turn and takes more memory",
+        )))),
         advanced(live(number(
             "fallback_relative_error",
             "Simple Copy Error",
@@ -249,6 +264,10 @@ pub struct VirtualGeometrySettings {
     pub fit_cut_outs: bool,
     /// What the stored errors of meshes with leaves count (`VgCullConfig::leaf_error`).
     pub plant_detail: f32,
+    /// Finer detail is asked for only in the view and `ask_margin` percent of it on every side
+    /// (`VgCullConfig::ask_in_view`).
+    pub ask_in_view: bool,
+    pub ask_margin: f32,
     /// Longest triangle edge the compute raster draws, in pixels.
     pub compute_edge: f32,
     /// Error bound of a mesh's fallback, as a fraction of its bounding
@@ -305,6 +324,8 @@ impl VirtualGeometrySettings {
             two_phase_occlusion: settings.bool("two_phase_occlusion"),
             fit_cut_outs: settings.bool("fit_cut_outs"),
             plant_detail: f("plant_detail"),
+            ask_in_view: settings.bool("ask_in_view"),
+            ask_margin: f("ask_margin"),
             compute_edge: f("compute_edge"),
             fallback_relative_error: f("fallback_relative_error"),
             fallback_largest_error: f("fallback_largest_error"),
@@ -346,6 +367,7 @@ impl VirtualGeometrySettings {
         self.tau_pixels = held("shape_error", self.tau_pixels);
         self.prefetch_factor = held("prefetch_factor", self.prefetch_factor);
         self.plant_detail = held("plant_detail", self.plant_detail);
+        self.ask_margin = held("ask_margin", self.ask_margin);
         self.compute_edge = held("compute_edge", self.compute_edge);
         self.tile_density_limit = held("tile_density_limit", self.tile_density_limit);
         self.fallback_relative_error = held("fallback_relative_error", self.fallback_relative_error);
@@ -388,6 +410,7 @@ mod tests {
         assert_eq!(s.max_visible_clusters, 4_194_304);
         assert!(s.two_phase_occlusion && s.fit_cut_outs && !s.keep_thin_shapes);
         assert_eq!((s.plant_detail, s.compute_edge), (1.0, 4.0), "the look before the settings");
+        assert_eq!((s.ask_in_view, s.ask_margin), (false, 10.0));
         assert_eq!(s.fallback_relative_error, helio_vg_stream::ProxyOptions::DEFAULT_RELATIVE_ERROR);
         assert_eq!(s.fallback_largest_error, helio_vg_stream::ProxyOptions::DEFAULT_LARGEST_ERROR);
         assert_eq!((s.coarsest_copy_error, s.fallback_budget_mb), (0.0, 0));

@@ -281,6 +281,9 @@ pub struct VgCullConfig {
     /// the worst leaf of each group: 99 % of the surface is within about 0.3 of it (measured on two
     /// plants). Needs the materials ([`VgCullInputs::materials`]); composed plants have their own.
     pub leaf_error: f32,
+    /// Ask for finer pages only where the asking cluster is in the view, widened on every side by
+    /// this share of its size; `None`: every cluster of the cut asks, also those outside.
+    pub ask_in_view: Option<f32>,
     /// Overdraw valve: triangles per covered pixel one 16x16 tile may hold before
     /// the groups covering it are coarsened (0 turns the valve off). Per tile, never
     /// screen-wide; see the crate docs.
@@ -361,6 +364,7 @@ impl Default for VgCullConfig {
             tau_px: 1.0,
             sw_edge_px: 4.0,
             leaf_error: 1.0,
+            ask_in_view: None,
             tile_density_limit: helio_vg_format::DEFAULT_TILE_DENSITY_LIMIT,
             prefetch_factor: 2.0,
             mode: VgMode::Auto,
@@ -655,6 +659,7 @@ struct GpuParams {
     budget_scale: f32,
     min_instance_px: f32,
     leaf_error: f32,
+    ask_margin: f32,
 }
 
 #[repr(C)]
@@ -1524,6 +1529,7 @@ impl VgCullCore {
                 0.0
             },
             leaf_error: self.config.leaf_error,
+            ask_margin: self.config.ask_in_view.unwrap_or(-1.0),
         };
         helio_core::upload::write_buffer(queue, &self.params_buf, 0, bytemuck::bytes_of(&params));
         self.prepared = true;

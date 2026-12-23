@@ -65,6 +65,9 @@ struct CullParams {
     // What the stored errors of an instance with leaves count (`has_leaves`):
     // 1 as they are, less draws it coarser.
     leaf_error: f32,
+    // A finer page is asked for only by a cluster in the view widened by this
+    // share of its size on every side; below 0: by every cluster of the cut.
+    ask_margin: f32,
 }
 
 struct PhaseParams {
@@ -177,6 +180,8 @@ struct Wave {
 }
 var<workgroup> wg_wave: Wave;
 var<workgroup> wg_planes: array<vec4<f32>, 5>;
+// The same planes with the sides moved out by `params.ask_margin`.
+var<workgroup> wg_ask_planes: array<vec4<f32>, 5>;
 
 // Emission staging (`emit_cluster`): the clusters a wave emits are collected
 // here and their bin slots reserved with one global atomic per bin per wave
@@ -309,8 +314,9 @@ fn vp_row(r: u32) -> vec4<f32> {
 
 // Normalised frustum planes, inside when dot(n, p) + d >= 0. No far plane
 // (infinite reversed-Z projection); mirrors helio_core::depth::frustum_planes.
-fn frustum_plane(i: u32) -> vec4<f32> {
-    let r3 = vp_row(3u);
+// `reach`: how far out the sides are, 1 for the view's own.
+fn frustum_plane(i: u32, reach: f32) -> vec4<f32> {
+    let r3 = vp_row(3u) * select(1.0, reach, i < 4u);
     var p: vec4<f32>;
     switch i {
         case 0u: { p = r3 + vp_row(0u); }
@@ -1119,10 +1125,18 @@ fn forced_level_draws(ic: InstCtx, row: u32, parent_error: f32, forced: u32) -> 
 
 // ── Cluster test (cut rule, cone, frustum, occlusion, binning) ─────────────
 
-// Whether the cluster's box, grown by its error `err`, is in the view.
-fn asks_in_view(cs: u32, ic: InstCtx, err: f32) -> bool {
-    let box = vg_load_cluster_bounds(cs >> VG_PAGE_CLUSTER_SHIFT, cs & VG_PAGE_CLUSTER_MASK);
-    return bound_in_frustum(bound_cluster(box, ic.m, err * ic.scale));
+// Whether a cluster of error `err` may ask for the finer page that replaces it (`ask_margin`).
+// What replaces it is where it is, to within its error; beside the near plane the spheres the
+// errors are projected from reach groups that lie wholly outside the view. A composed cluster's
+// box is not where its parts are drawn: it always asks.
+fn may_ask(cs: u32, ic: InstCtx, err: f32) -> bool {
+    if params.ask_margin < 0.0 || (ic.flags & VG_INST_COMPOSED) != 0u { return true; }
+    let extent = vg_load_cluster_bounds(cs >> VG_PAGE_CLUSTER_SHIFT, cs & VG_PAGE_CLUSTER_MASK);
+    let b = bound_cluster(extent, ic.m, err * ic.scale);
+    for (var i = 0u; i < 5u; i++) {
+        if bound_outside(b, wg_ask_planes[i]) { return false; }
+    }
+    return !(view_clips() && bound_outside(b, view_clip()));
 }
 
 fn try_cluster(inst: u32, cs: u32, ic: InstCtx) {
@@ -1157,13 +1171,13 @@ fn try_cluster(inst: u32, cs: u32, ic: InstCtx) {
         self_refined = group_refines(ic.key, c.sphere, c.self_error, s_px, tau_s);
         // Streaming demand: the children's page, worth the error shown without
         // them. Below the threshold but within `prefetch_k` of it that is a
-        // prefetch; inside the hysteresis band it is one the cut needs. Only
-        // where this cluster is in the view: what replaces it is where it is, to
-        // within its error, and beside the near plane the spheres of the errors
-        // reach groups that lie wholly outside. (A composed cluster's box is not
-        // where its parts are drawn: it always asks.)
-        if s_px * params.prefetch_k > tau_s && ((ic.flags & VG_INST_COMPOSED) != 0u || asks_in_view(cs, ic, c.self_error)) {
-            vg_want_page(child_page, select(min(s_px / tau_s, 1.0), max(s_px / tau_s, 1.001), self_refined));
+        // prefetch; inside the hysteresis band it is one the cut needs.
+        if s_px * params.prefetch_k > tau_s {
+            if may_ask(cs, ic, c.self_error) {
+                vg_want_page(child_page, select(min(s_px / tau_s, 1.0), max(s_px / tau_s, 1.001), self_refined));
+            } else {
+                vg_leave_page_out(child_page);
+            }
         }
     }
     var draw = !self_refined || !kids_resident;
@@ -1808,7 +1822,10 @@ fn wave_plan(q: u32, holding: ptr<function, bool>, idle: ptr<function, u32>, wor
 // before the next wave can emit.
 @compute @workgroup_size(64)
 fn cs_traverse(@builtin(local_invocation_index) lid: u32) {
-    if lid < 5u { wg_planes[lid] = frustum_plane(lid); }
+    if lid < 5u {
+        wg_planes[lid] = frustum_plane(lid, 1.0);
+        wg_ask_planes[lid] = frustum_plane(lid, 1.0 + 2.0 * max(params.ask_margin, 0.0));
+    }
     if lid == 0u {
         atomicStore(&wg_top, 0u);
         wg_bot = 0u;

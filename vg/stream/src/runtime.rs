@@ -63,6 +63,10 @@ pub struct VgRuntimeSettings {
     pub fit_surface_bins: bool,
     /// What the stored errors of a mesh with leaves count (`helio_pass_vg_cull::VgCullConfig::leaf_error`).
     pub leaf_error: f32,
+    /// Ask for finer pages only where the asking cluster is in the view, widened on every side by
+    /// this share of its size; `None`: every cluster of the cut asks, also those outside. See
+    /// `helio_pass_vg_cull::VgCullConfig::ask_in_view`.
+    pub ask_in_view: Option<f32>,
     /// The longest triangle edge on screen, in rendered pixels, the compute raster draws
     /// (`helio_pass_vg_cull::VgCullConfig::sw_edge_px`).
     pub sw_edge_px: f32,
@@ -89,6 +93,7 @@ impl Default for VgRuntimeSettings {
             two_phase_occlusion: true,
             fit_surface_bins: true,
             leaf_error: 1.0,
+            ask_in_view: None,
             sw_edge_px: 4.0,
             meshes: true,
             foliage_cull: helio_vg_format::VgCullScope::Full,
