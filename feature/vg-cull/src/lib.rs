@@ -168,7 +168,7 @@
 //! |---|---|
 //! | `visible_clusters` | `array<vec2<u32>>` = `{instance_id, cluster_slot}`. Seven bins of `bin_capacity` entries: entry `k` of bin `b` is at `b * bin_capacity + k`, and that **unified index** is the "visible cluster index" of the vis-buffer id (`helio_vg_format::vis_pack`). `instance_id` is a row of `vg_instances`, `cluster_slot` is `helio_vg_format::cluster_slot(pool_slot, local)` = `pool_slot << 11 | local` (page word base `pool_slot * 32768`). |
 //! | `state` | `array<u32>`, see [`state`]: bin counts, [`stats`], queue cursors, phase-0 counts, **ranges** and **indirect args**. |
-//! | page requests | Not a buffer of this pass: unresident pages are requested and used pages touched directly in `helio-vg-stream`'s `vg_feedback` (`vg_request_page`, `vg_use_or_request_page`), which the store reads back. `stats::PAGE_REQUESTS` is no longer counted. |
+//! | page requests | Not a buffer of this pass: wanted pages, in the pool or not, are recorded with the error shown without them in `helio-vg-stream`'s `vg_feedback` (`vg_want_page`, `vg_use_page`), which the store reads back. `stats::PAGE_REQUESTS` is no longer counted. |
 //!
 //! Bins ([`BIN_HW_32`] ..): `0..=3` hardware raster by triangle-count class
 //! (`<=32`, `<=64`, `<=96`, `<=128` -> 96/192/288/384 vertices per cluster),

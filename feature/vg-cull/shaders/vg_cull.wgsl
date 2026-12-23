@@ -1107,12 +1107,11 @@ fn try_cluster(inst: u32, cs: u32, ic: InstCtx) {
         }
         let tau_s = ic.tau * scale_s;
         self_refined = group_refines(ic.key, c.sphere, c.self_error, s_px, tau_s);
-        // Streaming demand: urgent while the children are wanted now, a
-        // prefetch while the error is within `prefetch_k` of the threshold
-        // (resident pages in the band are touched, so they are not evicted
-        // before the cut needs them).
+        // Streaming demand: the children's page, worth the error shown without
+        // them. Below the threshold but within `prefetch_k` of it that is a
+        // prefetch; inside the hysteresis band it is one the cut needs.
         if s_px * params.prefetch_k > tau_s {
-            vg_demand_page(child_page, self_refined);
+            vg_want_page(child_page, select(min(s_px / tau_s, 1.0), max(s_px / tau_s, 1.001), self_refined));
         }
     }
     var draw = !self_refined || !kids_resident;
@@ -1207,14 +1206,15 @@ fn parent_refines(c: VgCluster, ic: InstCtx) -> bool {
 }
 
 // `gidx` is an asset-local group-ref index.
-// `demanded`: the group's own error is above tau, so the cut needs its page. A
-// group reached only through the hysteresis band of the entry test is drawn when
-// its page is resident but never requested (that is the prefetch band's job).
-fn do_group(inst: u32, gidx: u32, ic: InstCtx, demanded: bool) {
+// `ratio`: the error on screen without the group, over tau; what its page is
+// worth. A group reached only through the hysteresis band of the entry test (at
+// most 1) is drawn when its page is resident but never requested (that is the
+// prefetch band's job).
+fn do_group(inst: u32, gidx: u32, ic: InstCtx, ratio: f32) {
     let g = vg_group_refs[vg_group_ref_base(ic.asset) + gidx];
     let page = vg_global_page(ic.asset, g);
-    if !demanded && !vg_page_resident(page) { return; }
-    let slot = vg_use_or_request_page(page);
+    if ratio <= 1.0 && !vg_page_resident(page) { return; }
+    let slot = vg_use_page(page, ratio);
     if slot == VG_PAGE_NOT_RESIDENT { return; }
     let first = g.first_cluster_count & 0xffffu;
     let count = g.first_cluster_count >> 16u;
@@ -1318,9 +1318,9 @@ fn try_root_shortcut(inst: u32, hdr: VgAssetHeader, ic: InstCtx) -> bool {
     if forced_level_of(ic.flags) != 0u { return false; }
     if !root_leaf_ok(ic, l0) || !root_leaf_ok(ic, l1) || !root_leaf_ok(ic, l2) { return false; }
     stat_add(VGC_STAT_ROOT_SHORTCUT);
-    do_group(inst, l0 - 1u, ic, true);
-    if l1 != 0u { do_group(inst, l1 - 1u, ic, true); }
-    if l2 != 0u { do_group(inst, l2 - 1u, ic, true); }
+    do_group(inst, l0 - 1u, ic, HUGE_PX);
+    if l1 != 0u { do_group(inst, l1 - 1u, ic, HUGE_PX); }
+    if l2 != 0u { do_group(inst, l2 - 1u, ic, HUGE_PX); }
     return true;
 }
 
@@ -1533,7 +1533,7 @@ fn job_asset_item(job: vec2<u32>) {
         history_mark(key);
     }
     if (child & VG_NODE_LEAF_BIT) != 0u {
-        do_group(job.x, child & ~VG_NODE_LEAF_BIT, ic, mpe_px > ic.tau || forced);
+        do_group(job.x, child & ~VG_NODE_LEAF_BIT, ic, select(mpe_px / ic.tau, HUGE_PX, forced));
     } else {
         let gchild = vg_node_base(ic.asset) + child;
         let kids = vg_nodes[gchild].children;

@@ -1,8 +1,14 @@
-//! Page upload scheduler: priority by request count and recency, LRU
-//! eviction that never evicts root pages, a per-frame upload budget. Pure CPU
-//! (no wgpu): the store applies the plan it returns.
+//! Page upload scheduler. A page is worth the error that shows on screen while
+//! it is absent ([`crate::feedback::error_class`]), whether it is waiting or in
+//! the pool: the largest error is served first, parents before children, and a
+//! full pool gives up the page with the smallest. A page in use gives way only
+//! to an error clearly larger ([`SchedulerConfig::replace_margin`]), so no two
+//! pages take turns. Root pages are never evicted. Pure CPU (no wgpu): the
+//! store applies the plan it returns.
 
-use std::collections::{BTreeSet, HashMap};
+use crate::feedback::CLASS_NEEDED;
+use std::cmp::Reverse;
+use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
 
 /// Outcome of asking the CPU tier for a page's bytes.
 pub enum Fetch<T> {
@@ -14,11 +20,16 @@ pub enum Fetch<T> {
 
 #[derive(Clone, Copy, Debug)]
 pub struct SchedulerConfig {
-    /// A resident page is only evictable once unused for more than this many
-    /// frames (readback feedback lags the GPU by a few frames).
+    /// A resident page counts as in use for this many frames after the GPU last
+    /// wanted it (readback feedback lags the GPU by a few frames).
     pub eviction_grace_frames: u64,
-    /// A request not renewed by the GPU for this many frames is dropped.
+    /// A request not renewed for this many frames is dropped. Every readback
+    /// holds the whole demand, so a page missing from the last ones is no
+    /// longer wanted: an old request must not outrank the present view.
     pub request_ttl_frames: u64,
+    /// Error classes (half octaves) by which a request must exceed a page in
+    /// use to take its place.
+    pub replace_margin: u8,
     /// A failed page is not retried for this many frames.
     pub retry_after_frames: u64,
     /// How many candidates are inspected per plan (bounds fetch/prefetch work).
@@ -29,7 +40,8 @@ impl Default for SchedulerConfig {
     fn default() -> Self {
         Self {
             eviction_grace_frames: 4,
-            request_ttl_frames: 240,
+            request_ttl_frames: 8,
+            replace_margin: 2,
             retry_after_frames: 240,
             lookahead: 64,
         }
@@ -40,15 +52,36 @@ impl Default for SchedulerConfig {
 struct PageState {
     slot: Option<u32>,
     root: bool,
-    last_used: u64,
-    req_count: u32,
-    req_frame: Option<u64>,
+    /// Error class and frame of the last readback that wanted this page.
+    seen: Option<(u8, u64)>,
+    /// Last frame the host itself held this page ([`PageScheduler::hold`]).
+    held: Option<u64>,
+    /// Frame it entered the pool.
+    loaded: u64,
     failed_until: u64,
     /// Pages that must be resident whenever this one is (parents of its clusters).
     deps: Vec<u32>,
     /// Resident pages that list this page as a dependency.
     dependents: u32,
 }
+
+impl PageState {
+    /// The error class this page is wanted at, by a view or the host, within
+    /// the last `window` frames.
+    fn wanted(&self, frame: u64, window: u64) -> Option<u8> {
+        let fresh = |f: u64| frame.saturating_sub(f) <= window;
+        let seen = self.seen.filter(|&(_, f)| fresh(f)).map(|(class, _)| class);
+        let held = self.held.filter(|&f| fresh(f)).map(|_| CLASS_NEEDED);
+        seen.max(held)
+    }
+    fn last_wanted(&self) -> u64 {
+        self.seen.map_or(0, |(_, f)| f).max(self.held.unwrap_or(0))
+    }
+}
+
+/// Resident pages nothing depends on, least worth keeping first:
+/// `(0 unused, else class + 1; last wanted; page)`.
+type Victims = BinaryHeap<Reverse<(u8, u64, u32)>>;
 
 /// One page to copy into a pool slot.
 #[derive(Debug)]
@@ -69,6 +102,10 @@ pub struct SchedulerStats {
     pub uploads: u64,
     pub evictions: u64,
     pub failures: u64,
+    /// Pages the cut needs that are not in the pool.
+    pub waiting_pages: u32,
+    /// The largest error class among them; `None` when none waits.
+    pub waiting_class: Option<u8>,
 }
 
 pub struct PageScheduler {
@@ -78,14 +115,18 @@ pub struct PageScheduler {
     grow_chunk: u32,
     free: Vec<u32>,
     pages: HashMap<u32, PageState>,
-    /// Resident non-root pages ordered by last use.
-    lru: BTreeSet<(u64, u32)>,
+    /// The page in each slot.
+    slots: Vec<Option<u32>>,
+    /// Absent pages that were asked for.
+    waiting: HashSet<u32>,
     roots_pending: BTreeSet<u32>,
     resident: u32,
     roots_resident: u32,
     uploads: u64,
     evictions: u64,
     failures: u64,
+    waiting_pages: u32,
+    waiting_class: Option<u8>,
 }
 
 impl PageScheduler {
@@ -98,13 +139,16 @@ impl PageScheduler {
             grow_chunk: grow_chunk.max(1),
             free: (0..capacity).rev().collect(),
             pages: HashMap::new(),
-            lru: BTreeSet::new(),
+            slots: vec![None; capacity as usize],
+            waiting: HashSet::new(),
             roots_pending: BTreeSet::new(),
             resident: 0,
             roots_resident: 0,
             uploads: 0,
             evictions: 0,
             failures: 0,
+            waiting_pages: 0,
+            waiting_class: None,
         }
     }
 
@@ -132,6 +176,8 @@ impl PageScheduler {
             uploads: self.uploads,
             evictions: self.evictions,
             failures: self.failures,
+            waiting_pages: self.waiting_pages,
+            waiting_class: self.waiting_class,
         }
     }
 
@@ -147,38 +193,35 @@ impl PageScheduler {
             return;
         }
         st.root = true;
+        self.waiting.remove(&page);
         if st.slot.is_some() {
-            self.lru.remove(&(st.last_used, page));
             self.roots_resident += 1;
         } else {
             self.roots_pending.insert(page);
         }
     }
 
-    /// The GPU asked for `page` (non-resident). Counts accumulate per readback.
-    pub fn request(&mut self, page: u32, count: u32, frame: u64) {
-        if self.is_resident(page) {
-            self.touch(page, frame);
-            return;
-        }
+    /// A view wants `page`, and shows an error of `class` without it. For a page
+    /// in the pool this is what keeps it there; an absent one is requested.
+    pub fn want(&mut self, page: u32, class: u8, frame: u64) {
         let st = self.pages.entry(page).or_default();
-        if st.root {
-            return;
+        let class = match st.seen {
+            Some((c, f)) if f == frame => c.max(class),
+            _ => class,
+        };
+        st.seen = Some((class, frame));
+        if st.slot.is_none() && !st.root {
+            self.waiting.insert(page);
         }
-        st.req_count = st.req_count.saturating_add(count.max(1));
-        st.req_frame = Some(frame);
     }
 
-    /// A resident page was needed this frame (LRU recency).
-    pub fn touch(&mut self, page: u32, frame: u64) {
-        if let Some(st) = self.pages.get_mut(&page) {
-            if st.slot.is_some() && frame > st.last_used {
-                if !st.root {
-                    self.lru.remove(&(st.last_used, page));
-                    self.lru.insert((frame, page));
-                }
-                st.last_used = frame;
-            }
+    /// The host needs `page` whatever the views say (a coarser copy is made
+    /// from it): as [`Self::want`] at the smallest error the cut acts on.
+    pub fn hold(&mut self, page: u32, frame: u64) {
+        let st = self.pages.entry(page).or_default();
+        st.held = Some(frame);
+        if st.slot.is_none() && !st.root {
+            self.waiting.insert(page);
         }
     }
 
@@ -186,53 +229,116 @@ impl PageScheduler {
     pub fn remove_page(&mut self, page: u32) -> Option<u32> {
         let st = self.pages.remove(&page)?;
         self.roots_pending.remove(&page);
+        self.waiting.remove(&page);
         let slot = st.slot?;
         self.release_deps(&st.deps);
         if st.root {
             self.roots_resident -= 1;
-        } else {
-            self.lru.remove(&(st.last_used, page));
         }
+        self.slots[slot as usize] = None;
         self.resident -= 1;
         self.free.push(slot);
         Some(slot)
     }
 
+    /// The pages a full pool could give up. Built at most once a plan, only
+    /// when the pool is full and something waits.
+    fn victims(&self, frame: u64) -> Victims {
+        self.slots
+            .iter()
+            .flatten()
+            .filter_map(|&page| self.victim(page, frame))
+            .collect()
+    }
+
+    /// `page` as a victim, unless it is a root, has dependents or was loaded
+    /// in this plan.
+    fn victim(&self, page: u32, frame: u64) -> Option<Reverse<(u8, u64, u32)>> {
+        let st = self.pages.get(&page)?;
+        if st.slot.is_none() || st.root || st.dependents > 0 || st.loaded == frame {
+            return None;
+        }
+        let rank = st
+            .wanted(frame, self.cfg.eviction_grace_frames)
+            .map_or(0, |class| class + 1);
+        Some(Reverse((rank, st.last_wanted(), page)))
+    }
+
+    /// Whether a request of `class` (`None`: a root) may take the place of a
+    /// victim of `rank`: an unused page always gives way, a prefetched one to
+    /// anything the cut needs, one the cut draws only to a clearly larger error.
+    fn may_replace(&self, class: Option<u8>, rank: u8) -> bool {
+        let Some(class) = class else { return true };
+        match rank {
+            0 => true,
+            1 => class >= CLASS_NEEDED,
+            _ => class > rank - 1 && class - (rank - 1) >= self.cfg.replace_margin,
+        }
+    }
+
+    /// Whether [`Self::acquire_slot`] could succeed, so that nothing is read
+    /// from disk for a page that has nowhere to go.
+    fn has_room(&self, frame: u64, class: Option<u8>, victims: &mut Option<Victims>) -> bool {
+        if !self.free.is_empty() || self.capacity < self.limit {
+            return true;
+        }
+        victims
+            .get_or_insert_with(|| self.victims(frame))
+            .peek()
+            .is_some_and(|&Reverse((rank, ..))| self.may_replace(class, rank))
+    }
+
+    /// A slot for a page of `class` (`None`: a root) that needs `deps` to stay.
     fn acquire_slot(
         &mut self,
         frame: u64,
-        root: bool,
-        taken: &[u32],
+        class: Option<u8>,
+        deps: &[u32],
+        victims: &mut Option<Victims>,
     ) -> Option<(u32, Option<u32>)> {
+        if self.free.is_empty() && self.capacity < self.limit {
+            let new_cap = (self.capacity + self.grow_chunk).min(self.limit);
+            self.free.extend((self.capacity..new_cap).rev());
+            self.slots.resize(new_cap as usize, None);
+            self.capacity = new_cap;
+        }
         if let Some(s) = self.free.pop() {
             return Some((s, None));
         }
-        if self.capacity < self.limit {
-            let new_cap = (self.capacity + self.grow_chunk).min(self.limit);
-            self.free.extend((self.capacity..new_cap).rev());
-            self.capacity = new_cap;
-            return self.free.pop().map(|s| (s, None));
-        }
-        let grace = self.cfg.eviction_grace_frames;
-        let pages = &self.pages;
-        let victim = self
-            .lru
-            .iter()
-            .find(|&&(last, page)| {
-                !taken.contains(&page)
-                    && pages.get(&page).is_some_and(|s| s.dependents == 0)
-                    && (root || frame.saturating_sub(last) > grace)
-            })
-            .copied();
-        let (last, page) = victim?;
-        self.lru.remove(&(last, page));
-        let st = self.pages.get_mut(&page).expect("victim state");
-        let slot = st.slot.take().expect("victim slot");
-        let deps = st.deps.clone();
-        self.release_deps(&deps);
-        self.resident -= 1;
-        self.evictions += 1;
-        Some((slot, Some(page)))
+        let mut heap = victims.take().unwrap_or_else(|| self.victims(frame));
+        let mut spared = Vec::new();
+        let page = loop {
+            let Some(Reverse((rank, last, page))) = heap.pop() else {
+                break None;
+            };
+            // A page that gained a dependent since the heap was built stays.
+            if self.pages.get(&page).is_none_or(|s| s.dependents > 0) {
+                continue;
+            }
+            if !self.may_replace(class, rank) {
+                spared.push(Reverse((rank, last, page)));
+                break None;
+            }
+            if deps.contains(&page) {
+                spared.push(Reverse((rank, last, page)));
+                continue;
+            }
+            break Some(page);
+        };
+        heap.extend(spared);
+        let taken = page.map(|page| {
+            let st = self.pages.get_mut(&page).expect("victim state");
+            let slot = st.slot.take().expect("victim slot");
+            let parents = st.deps.clone();
+            self.release_deps(&parents);
+            heap.extend(parents.iter().filter_map(|&d| self.victim(d, frame)));
+            self.slots[slot as usize] = None;
+            self.resident -= 1;
+            self.evictions += 1;
+            (slot, Some(page))
+        });
+        *victims = Some(heap);
+        taken
     }
 
     fn release_deps(&mut self, deps: &[u32]) {
@@ -293,18 +399,16 @@ impl PageScheduler {
         for d in deps {
             self.pages.entry(d).or_default().dependents += 1;
         }
+        self.slots[slot as usize] = Some(page);
+        self.waiting.remove(&page);
         let st = self.pages.entry(page).or_default();
         st.slot = Some(slot);
-        st.last_used = frame;
-        st.req_count = 0;
-        st.req_frame = None;
+        st.loaded = frame;
         self.resident += 1;
         self.uploads += 1;
         if st.root {
             self.roots_pending.remove(&page);
             self.roots_resident += 1;
-        } else {
-            self.lru.insert((frame, page));
         }
     }
 
@@ -319,15 +423,8 @@ impl PageScheduler {
         max_root_uploads: u32,
         mut fetch: impl FnMut(u32) -> Fetch<T>,
     ) -> Vec<Upload<T>> {
-        let ttl = self.cfg.request_ttl_frames;
-        for st in self.pages.values_mut() {
-            if st.req_frame.is_some_and(|f| frame.saturating_sub(f) > ttl) {
-                st.req_frame = None;
-                st.req_count = 0;
-            }
-        }
         let mut out: Vec<Upload<T>> = Vec::new();
-        let mut taken: Vec<u32> = Vec::new();
+        let mut victims: Option<Victims> = None;
 
         // Roots first.
         let roots: Vec<u32> = self
@@ -350,14 +447,14 @@ impl PageScheduler {
             }
             match fetch(page) {
                 Fetch::Ready(payload) => {
-                    let Some((slot, evicted)) = self.acquire_slot(frame, true, &taken) else {
+                    let Some((slot, evicted)) = self.acquire_slot(frame, None, &[], &mut victims)
+                    else {
                         log::warn!(
                             "vg-stream: no slot for root page {page}; pool is full of root pages"
                         );
                         break;
                     };
                     self.install(page, slot, frame);
-                    taken.push(page);
                     out.push(Upload {
                         page,
                         slot,
@@ -371,48 +468,58 @@ impl PageScheduler {
             }
         }
 
-        // Requested pages: most requested, then most recently requested.
-        let mut cands: Vec<(u32, u64, u32)> = self
-            .pages
-            .iter()
-            .filter(|(_, s)| {
-                s.slot.is_none() && !s.root && s.req_frame.is_some() && s.failed_until <= frame
-            })
-            .map(|(&p, s)| (s.req_count, s.req_frame.unwrap_or(0), p))
-            .collect();
-        cands.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
-        let mut n = 0;
-        'cands: for &(_, _, page) in cands.iter().take(self.cfg.lookahead) {
-            if n >= max_uploads {
-                break;
+        // Requested pages, largest error on screen first.
+        let ttl = self.cfg.request_ttl_frames;
+        let mut cands: Vec<(Reverse<u8>, u32)> = Vec::with_capacity(self.waiting.len());
+        let pages = &self.pages;
+        self.waiting.retain(|&page| {
+            let st = pages.get(&page);
+            let Some(class) = st.and_then(|s| s.wanted(frame, ttl)) else {
+                return false;
+            };
+            if st.is_some_and(|s| s.failed_until <= frame) {
+                cands.push((Reverse(class), page));
             }
+            true
+        });
+        let front = self.cfg.lookahead.min(cands.len());
+        if front < cands.len() {
+            cands.select_nth_unstable(front);
+        }
+        cands[..front].sort_unstable();
+        let first = out.len();
+        'cands: for &(Reverse(class), page) in &cands[..front] {
             let Some(chain) = self.chain(page, frame) else {
                 continue;
             };
-            if n > 0 && n + chain.len() as u32 > max_uploads {
-                continue;
-            }
             // Dependencies first: every prefix of the chain is itself upward
             // closed, so stopping part way keeps the invariant.
             for p in chain {
+                if (out.len() - first) as u32 >= max_uploads
+                    || !self.has_room(frame, Some(class), &mut victims)
+                {
+                    break 'cands;
+                }
                 match fetch(p) {
                     Fetch::Ready(payload) => {
-                        let mut prot = taken.clone();
-                        if let Some(st) = self.pages.get(&p) {
-                            prot.extend(st.deps.iter().copied());
+                        let st = self.pages.entry(p).or_default();
+                        // A parent is worth what waits below it.
+                        if st.wanted(frame, 0).is_none_or(|c| c < class) {
+                            st.seen = Some((class, frame));
                         }
-                        let Some((slot, evicted)) = self.acquire_slot(frame, false, &prot) else {
-                            break 'cands; // pool saturated with recently used pages
+                        let deps = st.deps.clone();
+                        let Some((slot, evicted)) =
+                            self.acquire_slot(frame, Some(class), &deps, &mut victims)
+                        else {
+                            break 'cands;
                         };
                         self.install(p, slot, frame);
-                        taken.push(p);
                         out.push(Upload {
                             page: p,
                             slot,
                             evicted,
                             payload,
                         });
-                        n += 1;
                     }
                     Fetch::NotYet => continue 'cands,
                     Fetch::Failed => {
@@ -422,6 +529,17 @@ impl PageScheduler {
                 }
             }
         }
+        let still = || {
+            cands
+                .iter()
+                .filter(|&&(Reverse(class), page)| class >= CLASS_NEEDED && !self.is_resident(page))
+        };
+        let (waiting_pages, waiting_class) = (
+            still().count() as u32,
+            still().map(|&(Reverse(class), _)| class).max(),
+        );
+        self.waiting_pages = waiting_pages;
+        self.waiting_class = waiting_class;
         out
     }
 
@@ -429,9 +547,10 @@ impl PageScheduler {
         self.failures += 1;
         if let Some(st) = self.pages.get_mut(&page) {
             st.failed_until = frame + self.cfg.retry_after_frames;
-            st.req_frame = None;
-            st.req_count = 0;
+            st.seen = None;
+            st.held = None;
         }
+        self.waiting.remove(&page);
     }
 }
 
@@ -464,7 +583,7 @@ mod tests {
         assert!(s.is_resident(0) && s.is_resident(1));
         for f in 2..40 {
             for p in 10..20 {
-                s.request(p, 1, f);
+                s.want(p, 1, f);
             }
             s.plan(f, 8, 8, ready);
             assert!(
@@ -476,45 +595,107 @@ mod tests {
     }
 
     #[test]
-    fn priority_by_count_then_recency_and_budget() {
+    fn the_largest_error_loads_first_within_the_budget() {
         let mut s = sched(8);
-        s.request(5, 1, 10);
-        s.request(6, 5, 9);
-        s.request(7, 1, 11);
-        let up = s.plan(12, 2, 2, ready);
-        let pages: Vec<u32> = up.iter().map(|u| u.page).collect();
-        assert_eq!(pages, vec![6, 7]); // count 5 first, then the more recent
-        let up = s.plan(13, 2, 2, ready);
-        assert_eq!(up.iter().map(|u| u.page).collect::<Vec<_>>(), vec![5]);
+        s.want(5, 1, 10);
+        s.want(6, 7, 9);
+        s.want(7, 3, 11);
+        let pages = |up: Vec<Upload<()>>| up.iter().map(|u| u.page).collect::<Vec<_>>();
+        assert_eq!(pages(s.plan(12, 2, 2, ready)), vec![6, 7]);
+        assert_eq!((s.stats().waiting_pages, s.stats().waiting_class), (1, Some(1)));
+        assert_eq!(pages(s.plan(13, 2, 2, ready)), vec![5]);
+        assert_eq!((s.stats().waiting_pages, s.stats().waiting_class), (0, None));
     }
 
     #[test]
-    fn lru_eviction_respects_grace() {
+    fn an_unused_page_leaves_before_one_in_use() {
         let mut s = sched(2);
-        s.request(1, 1, 1);
-        s.request(2, 1, 1);
+        s.want(1, 1, 1);
+        s.want(2, 1, 1);
         assert_eq!(s.plan(1, 8, 8, ready).len(), 2);
-        s.touch(2, 5);
-        s.request(3, 1, 5);
+        s.want(2, 1, 5);
+        s.want(3, 1, 5);
         let up = s.plan(5, 8, 8, ready);
         assert_eq!(up.len(), 1);
         assert_eq!(up[0].evicted, Some(1));
-        assert!(!s.is_resident(1) && s.is_resident(2) && s.is_resident(3));
-        // Everything fresh: a new request must wait (no victim inside grace).
-        s.request(4, 1, 6);
-        assert!(s.plan(6, 8, 8, ready).is_empty());
-        assert!(!s.is_resident(4));
-        let up = s.plan(20, 8, 8, ready);
-        assert_eq!(up.len(), 1);
+        // Both in use and no worse than what is asked: the request waits.
+        s.want(4, 1, 6);
+        assert!(s.plan(6, 8, 8, |_| -> Fetch<()> { panic!("read a page with no place to go") })
+            .is_empty());
+        s.want(4, 1, 20);
+        assert_eq!(s.plan(20, 8, 8, ready).len(), 1);
+    }
+
+    #[test]
+    fn a_page_in_use_gives_way_only_to_a_clearly_larger_error() {
+        let mut s = sched(2);
+        s.want(1, 5, 1);
+        s.want(2, 8, 1);
+        s.plan(1, 8, 8, ready);
+        for (class, evicted) in [(5, None), (6, None), (7, Some(1))] {
+            s.want(1, 5, 2);
+            s.want(2, 8, 2);
+            s.want(3, class, 2);
+            let up = s.plan(2, 8, 8, ready);
+            assert_eq!(up.first().and_then(|u| u.evicted), evicted, "class {class}");
+            s.pages.get_mut(&3).unwrap().seen = None;
+        }
+        // A prefetched page gives way to anything needed, never to a prefetch.
+        let mut s = sched(1);
+        s.want(1, 0, 1);
+        s.plan(1, 8, 8, ready);
+        s.want(1, 0, 2);
+        s.want(2, 0, 2);
+        assert!(s.plan(2, 8, 8, ready).is_empty());
+        s.want(3, 1, 2);
+        assert_eq!(s.plan(2, 8, 8, ready)[0].evicted, Some(1));
+    }
+
+    #[test]
+    fn parents_enter_first_and_leave_last() {
+        let mut s = sched(3);
+        s.set_deps(2, vec![1]);
+        s.set_deps(3, vec![2]);
+        s.want(3, 4, 1);
+        let up = s.plan(1, 8, 8, ready);
+        assert_eq!(up.iter().map(|u| u.page).collect::<Vec<_>>(), vec![1, 2, 3]);
+        // Nothing wants them any more; two other pages come in one after the other.
+        s.want(10, 1, 20);
+        assert_eq!(s.plan(20, 8, 8, ready)[0].evicted, Some(3));
+        s.want(10, 1, 21);
+        s.want(11, 1, 21);
+        s.want(12, 1, 21);
+        let gone: Vec<_> = s.plan(21, 8, 8, ready).iter().map(|u| u.evicted).collect();
+        assert_eq!(gone, vec![Some(2), Some(1)]);
+    }
+
+    /// Demand far beyond the pool, errors that flicker by a class every frame:
+    /// once settled, pages stop changing places.
+    #[test]
+    fn a_full_pool_settles() {
+        let mut s = sched(200);
+        let mut settled = 0;
+        for frame in 1..400u64 {
+            for p in 0..1000u32 {
+                let class = 1 + (p.wrapping_mul(2_654_435_761) >> 28) as u8 % 12;
+                let flicker = ((p as u64 * 7 + frame * 13) % 5 == 0) as u8;
+                s.want(p, class + flicker, frame);
+            }
+            s.plan(frame, 16, 64, ready);
+            if frame == 200 {
+                settled = s.stats().evictions;
+            }
+        }
+        assert_eq!(s.stats().evictions, settled, "pages still changing places");
     }
 
     #[test]
     fn root_may_evict_inside_grace() {
         let mut s = sched(1);
-        s.request(1, 1, 1);
+        s.want(1, 15, 1);
         s.plan(1, 8, 8, ready);
         s.pin_root(9);
-        let up = s.plan(1, 8, 8, ready);
+        let up = s.plan(2, 8, 8, ready);
         assert_eq!(up.len(), 1);
         assert_eq!(up[0].evicted, Some(1));
         assert!(s.is_root(9) && s.is_resident(9));
@@ -523,8 +704,8 @@ mod tests {
     #[test]
     fn not_yet_and_failed_fetches() {
         let mut s = sched(4);
-        s.request(1, 1, 1);
-        s.request(2, 1, 1);
+        s.want(1, 1, 1);
+        s.want(2, 1, 1);
         let up = s.plan(1, 8, 8, |p| {
             if p == 1 {
                 Fetch::<()>::NotYet
@@ -537,7 +718,7 @@ mod tests {
         // Page 1 stays pending, page 2 is parked until the retry window.
         let up = s.plan(2, 8, 8, ready);
         assert_eq!(up.iter().map(|u| u.page).collect::<Vec<_>>(), vec![1]);
-        s.request(2, 1, 3);
+        s.want(2, 1, 3);
         assert!(s.plan(3, 8, 8, ready).is_empty());
     }
 
@@ -546,12 +727,12 @@ mod tests {
         let mut s = PageScheduler::new(Default::default(), 1, 2, 4);
         assert_eq!(s.slot_capacity(), 1);
         for p in 0..4 {
-            s.request(p, 1, 1);
+            s.want(p, 1, 1);
         }
         assert_eq!(s.plan(1, 8, 8, ready).len(), 4);
         assert_eq!(s.slot_capacity(), 4);
         let slot = s.remove_page(2).unwrap();
-        s.request(9, 1, 2);
+        s.want(9, 1, 2);
         assert_eq!(s.plan(2, 8, 8, ready)[0].slot, slot);
     }
 
@@ -566,26 +747,42 @@ mod tests {
             4,
             4,
         );
-        s.request(1, 1, 1);
+        s.want(1, 1, 1);
         assert!(s.plan(100, 8, 8, ready).is_empty());
     }
 
-    /// A rock beside the camera against a small mesh placed a thousand times far away,
-    /// with a pool that holds a part of what both want.
+    /// A rock beside the camera against a small mesh placed a thousand times far
+    /// away, with a pool that holds a part of what both want.
     #[test]
     fn a_near_mesh_is_not_starved_by_a_thousand_far_ones() {
         const POOL: u32 = 512;
-        // Far: 1,000 pages, wanted since long ago. Near: 300 pages, wanted from frame 100.
+        // Far: 1,000 pages, wanted since long ago, two pixels off without them.
+        // Near: 300 pages, wanted from frame 100, forty pixels off.
         let (far, near) = (0u32..1000, 1000u32..1300);
         let mut s = sched(POOL);
+        let held = |s: &PageScheduler, r: &std::ops::Range<u32>| {
+            r.clone().filter(|&p| s.is_resident(p)).count()
+        };
+        let mut done = None;
         for frame in 1..400u64 {
-            for p in far.clone().chain(near.clone().filter(|_| frame >= 100)) {
-                s.request(p, 1024, frame);
+            for p in far.clone() {
+                s.want(p, 2, frame);
+            }
+            for p in near.clone().filter(|_| frame >= 100) {
+                s.want(p, 10, frame);
             }
             s.plan(frame, 16, 64, ready);
+            if held(&s, &near) == 300 {
+                done.get_or_insert(frame - 100);
+            }
         }
-        let held = |r: std::ops::Range<u32>| r.filter(|&p| s.is_resident(p)).count();
-        println!("STARVE wanted near 300 far 1000; held near {} far {}; uploads {} evictions {}", held(near.clone()), held(far.clone()), s.stats().uploads, s.stats().evictions);
-        assert_eq!(held(near), 300);
+        println!(
+            "wanted near 300 far 1000; held near {} far {}; all near pages after {done:?} frames; evictions {}",
+            held(&s, &near), held(&s, &far), s.stats().evictions,
+        );
+        assert_eq!((held(&s, &near), held(&s, &far)), (300, 212));
+        assert_eq!(done, Some(18), "300 pages at 16 a frame");
+        assert_eq!(s.stats().evictions, 300, "each near page took one far page's place, once");
+        assert_eq!(s.stats().waiting_class, Some(2));
     }
 }

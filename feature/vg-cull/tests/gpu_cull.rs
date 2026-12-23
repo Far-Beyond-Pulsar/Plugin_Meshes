@@ -142,6 +142,7 @@ struct Resources {
     bvh_items: wgpu::Buffer,
     camera: wgpu::Buffer,
     page_count: u32,
+    resident: Vec<bool>,
     instance_count: u32,
     /// The scene's `materials` table; `Some` turns on alpha-mask routing.
     materials: Option<wgpu::Buffer>,
@@ -182,7 +183,7 @@ impl Resources {
         g.queue.write_buffer(
             &self.feedback,
             0,
-            bytemuck::cast_slice(&self.layout.initial_words()),
+            &vec![0; self.layout.total_bytes() as usize],
         );
     }
 }
@@ -260,8 +261,8 @@ fn upload(g: &Gpu, s: &Scene) -> Resources {
         ..GpuBvhHeader::empty()
     };
     let items: Vec<u32> = (0..n).collect();
-    let layout = FeedbackLayout::new(4096, s.dag.page_count() as u32);
-    let feedback = buf(g, "feedback", &layout.initial_words());
+    let layout = FeedbackLayout::new(s.dag.page_count() as u32);
+    let feedback = buf(g, "feedback", &vec![0u32; layout.words as usize]);
     Resources {
         instances: buf(g, "instances", &inst),
         objects: buf(g, "objects", &rows),
@@ -291,6 +292,7 @@ fn upload(g: &Gpu, s: &Scene) -> Resources {
             mapped_at_creation: false,
         }),
         page_count: s.dag.page_count() as u32,
+        resident: s.resident.clone(),
         instance_count: n,
         materials: None,
     }
@@ -342,12 +344,7 @@ fn collect(g: &Gpu, core: &VgCullCore, res: &Resources, phase: usize) -> (PhaseO
             );
         }
     }
-    let fb = feedback::decode(
-        &read_words(g, &res.feedback, res.layout.total_words() as u64),
-        res.layout,
-        res.page_count,
-    );
-    let req: Vec<u32> = fb.requests;
+    let req = requests(g, res).into_iter().map(|(page, _)| page).collect();
     (
         PhaseOut {
             items,
@@ -1618,6 +1615,14 @@ fn the_sw_hw_edge_test_has_hysteresis() {
     );
 }
 
+/// The absent pages the feedback buffer asks for, with their error classes.
+fn requests(g: &Gpu, r: &Resources) -> Vec<(u32, u8)> {
+    let words = read_words(g, &r.feedback, u64::from(r.layout.words));
+    let mut wanted = feedback::decode(&words, r.page_count).wanted;
+    wanted.retain(|&(page, _)| !r.resident[page as usize]);
+    wanted
+}
+
 /// Page requests and the urgent subset of one frame at distance `d`.
 fn requests_at(
     g: &Gpu,
@@ -1630,14 +1635,10 @@ fn requests_at(
     r.reset_feedback(g);
     begin(g, core, r);
     run_phase(g, core, r, 0);
-    let fb = feedback::decode(
-        &read_words(g, &r.feedback, r.layout.total_words() as u64),
-        r.layout,
-        r.page_count,
-    );
+    let requests = requests(g, r);
     (
-        fb.requests.into_iter().collect(),
-        fb.urgent.into_iter().collect(),
+        requests.iter().map(|r| r.0).collect(),
+        requests.iter().filter(|r| r.1 >= feedback::CLASS_NEEDED).map(|r| r.0).collect(),
     )
 }
 

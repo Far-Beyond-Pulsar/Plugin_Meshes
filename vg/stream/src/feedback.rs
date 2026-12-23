@@ -1,110 +1,78 @@
-//! GPU -> CPU page feedback: one storage buffer holding a deduplicated
-//! request list, a request bitset (dedup), a "used" bitset (LRU recency) and an
-//! "urgent" bitset (which requests the cut needs now; the rest are prefetches).
+//! GPU -> CPU page feedback: for every page the traversal wanted, in the pool
+//! or not, how large an error shows on screen without it.
 //!
-//! Layout in u32 words (mirrored by `shaders/vg_stream.wgsl`):
-//!
-//! ```text
-//! [0] count          atomic append counter (may exceed capacity)
-//! [1] list_capacity  written once by the CPU
-//! [2] bits_words     words per bitset, written once by the CPU
-//! [3] reserved
-//! [4 .. 4+cap]                 request list (global page ids)
-//! [4+cap .. 4+cap+bits]        request bitset (dedup)
-//! [4+cap+bits .. 4+cap+2*bits] used bitset (resident pages needed)
-//! [4+cap+2*bits .. 4+cap+3*bits] urgent bitset (requested pages the cut needs now)
-//! ```
+//! The buffer holds [`CLASSES`] bits per global page, two pages to a word: bit
+//! `k` is set when something wanted the page at error class `k`, and the
+//! highest set bit is the page's demand. Every page has its place, so no
+//! request is ever lost to a full list. The host clears the buffer whenever it
+//! has copied it. Mirrored by `shaders/vg_stream_feedback.wgsl`.
 
-pub const HEADER_WORDS: u32 = 4;
+/// Error classes, half an octave apart (`vg_error_class` in the shader).
+pub const CLASSES: u32 = 16;
+
+/// The smallest class the cut acts on. Class 0 is a prefetch: the error is
+/// still below the threshold.
+pub const CLASS_NEEDED: u8 = 1;
+
+/// The class of an error that is `ratio` times the threshold it may reach.
+pub fn error_class(ratio: f32) -> u8 {
+    if ratio > 1.0 {
+        ((2.0 * ratio.min(1.0e6).log2()) as u32 + 1).min(CLASSES - 1) as u8
+    } else {
+        0
+    }
+}
+
+/// The smallest error of `class`, as a multiple of the threshold (class 0: 0).
+/// The last class holds everything above it.
+pub fn class_error(class: u8) -> f32 {
+    if class == 0 {
+        0.0
+    } else {
+        2f32.powf(f32::from(class - 1) * 0.5)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FeedbackLayout {
-    pub list_capacity: u32,
-    pub bits_words: u32,
+    pub words: u32,
 }
 
 impl FeedbackLayout {
-    pub fn new(list_capacity: u32, page_capacity: u32) -> Self {
+    pub fn new(page_capacity: u32) -> Self {
         Self {
-            list_capacity,
-            bits_words: page_capacity.div_ceil(32).max(1),
+            words: page_capacity.div_ceil(2).max(1),
         }
     }
-    pub fn total_words(&self) -> u32 {
-        HEADER_WORDS + self.list_capacity + 3 * self.bits_words
-    }
     pub fn total_bytes(&self) -> u64 {
-        u64::from(self.total_words()) * 4
-    }
-    pub fn request_bits_offset_words(&self) -> u32 {
-        HEADER_WORDS + self.list_capacity
-    }
-    pub fn used_bits_offset_words(&self) -> u32 {
-        self.request_bits_offset_words() + self.bits_words
-    }
-    pub fn urgent_bits_offset_words(&self) -> u32 {
-        self.used_bits_offset_words() + self.bits_words
-    }
-    /// Initial contents: counter 0, constants filled in, everything else 0.
-    pub fn initial_words(&self) -> Vec<u32> {
-        let mut w = vec![0u32; self.total_words() as usize];
-        w[1] = self.list_capacity;
-        w[2] = self.bits_words;
-        w
+        u64::from(self.words) * 4
     }
 }
 
 /// Decoded feedback of one readback.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Feedback {
-    /// Distinct non-resident pages the GPU wanted (ascending page id).
-    pub requests: Vec<u32>,
-    /// The requested pages the cut needs now (ascending page id); the other
-    /// requests are prefetches, pages the cut will want as the error grows.
-    pub urgent: Vec<u32>,
-    /// Distinct resident pages the GPU used (ascending page id).
-    pub used: Vec<u32>,
-    /// The request list filled up; some requests were lost this round.
-    pub overflowed: bool,
+    /// Every page wanted, with its error class (ascending page id).
+    pub wanted: Vec<(u32, u8)>,
 }
 
-/// Decode a readback of the whole feedback buffer. Defensive: ids at or past
-/// `page_count`, duplicates, and a counter past the capacity are all handled.
-pub fn decode(words: &[u32], layout: FeedbackLayout, page_count: u32) -> Feedback {
-    let mut fb = Feedback::default();
-    if words.len() < layout.total_words() as usize {
-        return fb;
-    }
-    let count = words[0];
-    let cap = layout.list_capacity;
-    fb.overflowed = count > cap;
-    let n = count.min(cap) as usize;
-    let list = &words[HEADER_WORDS as usize..HEADER_WORDS as usize + n];
-    fb.requests = list.iter().copied().filter(|&p| p < page_count).collect();
-    fb.requests.sort_unstable();
-    fb.requests.dedup();
-
-    let bitset = |offset: usize| {
-        let mut pages = Vec::new();
-        for (wi, &w) in words[offset..offset + layout.bits_words as usize]
-            .iter()
-            .enumerate()
-        {
-            let mut bits = w;
-            while bits != 0 {
-                let b = bits.trailing_zeros();
-                bits &= bits - 1;
-                let page = wi as u32 * 32 + b;
-                if page < page_count {
-                    pages.push(page);
-                }
+/// Decode a readback of the whole feedback buffer. Ids at or past `page_count`
+/// are dropped.
+pub fn decode(words: &[u32], page_count: u32) -> Feedback {
+    let mut wanted = Vec::new();
+    for (i, &word) in words.iter().enumerate() {
+        if word == 0 {
+            continue;
+        }
+        for half in 0..2 {
+            let bits = (word >> (half * CLASSES)) & 0xffff;
+            let page = i as u32 * 2 + half;
+            if bits != 0 && page < page_count {
+                wanted.push((page, bits.ilog2() as u8));
             }
         }
-        pages
-    };
-    fb.used = bitset(layout.used_bits_offset_words() as usize);
-    fb.urgent = bitset(layout.urgent_bits_offset_words() as usize);
-    fb
+    }
+    Feedback { wanted }
 }
 
 #[cfg(test)]
@@ -112,22 +80,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn decode_dedups_clamps_and_bounds() {
-        let layout = FeedbackLayout::new(4, 100);
-        let mut w = layout.initial_words();
-        w[0] = 6; // exceeds capacity 4
-        w[4..8].copy_from_slice(&[9, 3, 9, 500]);
-        let ub = layout.used_bits_offset_words() as usize;
-        w[ub] = 0b1010_0001; // pages 0, 5, 7
-        w[ub + 3] = 1 << 5; // page 101: beyond page_count 100
-        let urg = layout.urgent_bits_offset_words() as usize;
-        w[urg] = 1 << 9; // page 9 is urgent, page 3 a prefetch
-        let fb = decode(&w, layout, 100);
-        assert_eq!(fb.requests, vec![3, 9]);
-        assert_eq!(fb.urgent, vec![9]);
-        assert_eq!(fb.used, vec![0, 5, 7]);
-        assert!(fb.overflowed);
-        assert_eq!(layout.bits_words, 4);
-        assert_eq!(decode(&w[..3], layout, 100), Feedback::default());
+    fn decode_takes_the_largest_error_of_each_page() {
+        let layout = FeedbackLayout::new(7);
+        assert_eq!(layout.words, 4);
+        let mut words = vec![0u32; layout.words as usize];
+        words[0] = 0b1; // page 0: a prefetch
+        words[1] = (1 << 3 | 1 << 1) << 16; // page 3: classes 1 and 3
+        words[3] = 1 << 15 | 1 << 16; // page 6, and page 7 past the count
+        assert_eq!(decode(&words, 7).wanted, vec![(0, 0), (3, 3), (6, 15)]);
+        assert_eq!(decode(&[], 7), Feedback::default());
+    }
+
+    #[test]
+    fn classes_are_half_octaves_of_the_threshold() {
+        for (ratio, class) in [(0.0, 0), (1.0, 0), (1.01, 1), (1.42, 2), (2.01, 3), (1e30, 15)] {
+            assert_eq!(error_class(ratio), class, "{ratio}");
+        }
+        for class in 1..CLASSES as u8 {
+            assert_eq!(error_class(class_error(class) * 1.01), class);
+        }
+        assert_eq!(error_class(f32::NAN), 0);
+        assert_eq!(error_class(f32::INFINITY), 15);
     }
 }

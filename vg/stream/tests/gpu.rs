@@ -65,13 +65,12 @@ const PAGES: u32 = 12;
 const ROOTS: u32 = 2;
 
 #[test]
-fn contended_feedback_preserves_requests_touches_and_urgency_after_reset() {
+fn contended_feedback_keeps_the_largest_error_of_every_page() {
     let Some((device, queue)) = device() else {
         eprintln!("no wgpu adapter; skipping");
         return;
     };
-    let layout = FeedbackLayout::new(128, 128);
-    let initial = layout.initial_words();
+    let layout = FeedbackLayout::new(128);
     let feedback = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("contended page feedback"),
         size: layout.total_bytes(),
@@ -97,9 +96,9 @@ fn contended_feedback_preserves_requests_touches_and_urgency_after_reset() {
          {}
          @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
              let page = id.x % 128u;
-             vg_demand_page(page, false);
-             vg_demand_page(page, true);
-             vg_use_or_request_page(page);
+             vg_want_page(page, 0.5);
+             vg_want_page(page, f32(1u + (id.x / 128u) % (page + 1u)) * 0.51);
+             if id.x < 128u {{ vg_use_page(page, 0.0); }}
          }}",
         WGSL_FEEDBACK
     );
@@ -129,10 +128,10 @@ fn contended_feedback_preserves_requests_touches_and_urgency_after_reset() {
             },
         ],
     });
-    // Repeated dispatches exercise both first-writer races and already-set bits;
-    // a new epoch must record the same pages again, including urgent upgrades.
+    // Page p is wanted at every error up to (p + 1) * 0.51 thresholds at once, in
+    // no order; repeated dispatches meet bits already set, a new epoch none.
     for _ in 0..2 {
-        queue.write_buffer(&feedback, 0, bytemuck::cast_slice(&initial));
+        queue.write_buffer(&feedback, 0, &vec![0; layout.total_bytes() as usize]);
         let mut enc = device.create_command_encoder(&Default::default());
         {
             let mut pass = enc.begin_compute_pass(&Default::default());
@@ -145,15 +144,10 @@ fn contended_feedback_preserves_requests_touches_and_urgency_after_reset() {
         queue.submit([enc.finish()]);
         let bytes = read_buffer(&device, &queue, &feedback, 0, layout.total_bytes());
         let words: Vec<u32> = bytemuck::pod_collect_to_vec(&bytes);
-        assert_eq!(
-            words[0], 96,
-            "one append per missing page despite contention"
-        );
-        let decoded = feedback::decode(&words, layout, 128);
-        assert_eq!(decoded.requests, (32..128).collect::<Vec<_>>());
-        assert_eq!(decoded.urgent, decoded.requests);
-        assert_eq!(decoded.used, (0..32).collect::<Vec<_>>());
-        assert!(!decoded.overflowed);
+        let want: Vec<(u32, u8)> = (0..128)
+            .map(|p| (p, feedback::error_class((p + 1) as f32 * 0.51)))
+            .collect();
+        assert_eq!(feedback::decode(&words, 128).wanted, want);
     }
 }
 
@@ -161,7 +155,7 @@ fn shader() -> String {
     format!(
         "{}\n@group(1) @binding(0) var<storage, read_write> out_slots: array<u32>;\n\
          @compute @workgroup_size(16) fn main(@builtin(global_invocation_id) id: vec3<u32>) {{\n\
-            if (id.x < {PAGES}u) {{ out_slots[id.x] = vg_use_or_request_page(vg_page_base(0u) + id.x); }}\n\
+            if (id.x < {PAGES}u) {{ out_slots[id.x] = vg_use_page(vg_page_base(0u) + id.x, 2.0); }}\n\
          }}",
         prelude_wgsl(0, 0)
     )

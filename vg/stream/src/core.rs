@@ -15,10 +15,6 @@ use std::sync::Arc;
 /// Residency-table value for a page that is not in the pool.
 pub const PAGE_NOT_RESIDENT: u32 = 0xffff_ffff;
 
-/// Request weight of a page the cut needs now (a prefetch counts 1): urgent
-/// pages are scheduled before any prefetch.
-pub const URGENT_REQUEST_WEIGHT: u32 = 1024;
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VgStreamError {
     /// The source returned an error or inconsistent data.
@@ -51,8 +47,6 @@ pub struct VgStreamConfig {
     pub uploads_per_frame: u32,
     /// Root pages uploaded per `update` (eager, so larger than the above).
     pub root_uploads_per_frame: u32,
-    /// Capacity of the GPU request list (distinct pages per readback).
-    pub request_capacity: u32,
     /// Slots allocated up front.
     pub initial_slots: u32,
     /// Slots added each time the pool grows.
@@ -69,7 +63,6 @@ impl Default for VgStreamConfig {
             budget_mb: 512,
             uploads_per_frame: 16,
             root_uploads_per_frame: 64,
-            request_capacity: 4096,
             initial_slots: 64,
             grow_chunk_slots: 256,
             async_loads: true,
@@ -84,6 +77,8 @@ pub struct PageBytes(pub Vec<u8>);
 struct CacheEntry {
     residency: Residency<PageBytes>,
     prefetch: Option<Prefetch<PageBytes>>,
+    /// Frame the scheduler last asked for it.
+    asked: u64,
 }
 
 pub struct AssetEntry {
@@ -269,9 +264,8 @@ impl StoreCore {
         self.sched.slot_of(a.pages.start + local)
     }
 
-    /// Ask for (or keep resident) asset-local pages: each call is a request for
-    /// non-resident pages and a recency touch for resident ones, so calling it
-    /// every frame while the pages are wanted keeps them from being evicted.
+    /// Ask for asset-local pages, or keep them resident, at the smallest error
+    /// the cut acts on: call it every frame while they are needed.
     pub fn request_local_pages(&mut self, asset_slot: u32, locals: &[u32]) {
         let frame = self.frame;
         let Some(base) = self.asset(asset_slot).map(|a| (a.pages.start, a.pages.len)) else {
@@ -279,7 +273,7 @@ impl StoreCore {
         };
         for &l in locals {
             if l < base.1 {
-                self.sched.request(base.0 + l, 1, frame);
+                self.sched.hold(base.0 + l, frame);
             }
         }
     }
@@ -455,21 +449,9 @@ impl StoreCore {
     /// Feed one decoded readback to the scheduler.
     pub fn ingest(&mut self, fb: &Feedback) {
         let frame = self.frame;
-        for &p in &fb.used {
-            if self.locate(p).is_some() {
-                self.sched.touch(p, frame);
-            }
-        }
-        for &p in &fb.requests {
-            if self.locate(p).is_some() {
-                // The cut needs an urgent page now; a prefetch only ranks by how
-                // often the GPU wants it, below every urgent page.
-                let weight = if fb.urgent.binary_search(&p).is_ok() {
-                    URGENT_REQUEST_WEIGHT
-                } else {
-                    1
-                };
-                self.sched.request(p, weight, frame);
+        for &(page, class) in &fb.wanted {
+            if self.locate(page).is_some() {
+                self.sched.want(page, class, frame);
             }
         }
     }
@@ -510,8 +492,10 @@ impl StoreCore {
                         },
                     ),
                     prefetch: None,
+                    asked: frame,
                 }
             });
+            entry.asked = frame;
             if !async_loads || entry.residency.is_resident() {
                 return match entry.residency.get() {
                     Ok(b) => Fetch::Ready(b),
@@ -551,6 +535,9 @@ impl StoreCore {
             // a resident page stays in memory.
             self.caches.remove(&u.page);
         }
+        // Nor do the bytes of a page that was read but is no longer next in line.
+        let keep = self.cfg.scheduler.request_ttl_frames;
+        self.caches.retain(|_, entry| frame - entry.asked <= keep);
 
         let mut ready_changed = Vec::new();
         for (slot, a) in self.assets.iter_mut().enumerate() {
@@ -638,8 +625,7 @@ mod tests {
         for round in 0..30u32 {
             let want = r.page_base + 1 + (round % 8);
             c.ingest(&Feedback {
-                requests: vec![want],
-                ..Feedback::default()
+                wanted: vec![(want, 1)],
             });
             let ops = c.update();
             for _ in 0..6 {
@@ -665,9 +651,7 @@ mod tests {
         let r = c.register(Arc::new(bad)).unwrap();
         c.update();
         c.ingest(&Feedback {
-            requests: vec![900, r.page_base + 2],
-            used: vec![901],
-            ..Feedback::default()
+            wanted: vec![(r.page_base + 2, 1), (900, 1), (901, 1)],
         });
         let ops = c.update();
         assert!(ops.uploads.is_empty());
