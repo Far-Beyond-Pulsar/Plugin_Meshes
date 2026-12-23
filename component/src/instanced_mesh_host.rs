@@ -777,6 +777,7 @@ impl InstancedMeshHost {
             flags |= if set.authored.cast_shadows { MESH_SET_CASTS_SHADOW } else { 0 };
             flags |= if moving { MESH_SET_MOVING } else { 0 };
             flags |= if set.authored.reverse_culling { MESH_SET_REVERSED_FACES } else { 0 };
+            flags |= if set.authored.receives_decals { 0 } else { MESH_SET_NO_DECALS };
             // The fallback stands in for the mesh's clusters: they reach past its box by its error.
             let grow = if set.authored.virtual_geometry {
                 0.02 * (0..3).fold(0f32, |most, k| most.max(info.mesh.max[k] - info.mesh.min[k]))
@@ -884,6 +885,7 @@ fn same(a: &InstancedMeshComponent, b: &InstancedMeshComponent) -> bool {
         && a.virtual_geometry == b.virtual_geometry
         && a.cast_shadows == b.cast_shadows
         && a.reverse_culling == b.reverse_culling
+        && a.receives_decals == b.receives_decals
         && a.fade() == b.fade()
 }
 

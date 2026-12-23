@@ -245,6 +245,11 @@ fn sections_of(s: MeshSetRow) -> u32 {
     return min(s.section_count, MESH_SET_MAX_SECTIONS);
 }
 
+// What every row of the set says of it, whichever drawer reads it.
+fn set_row_flags(s: MeshSetRow) -> u32 {
+    return INSTANCE_FLAG_SET | select(0u, INSTANCE_FLAG_NO_DECALS, (s.flags & MESH_SET_NO_DECALS) != 0u);
+}
+
 const NO_ROW: u32 = 0xffffffffu;
 
 // Writes the instance's rows for the run. Returns its row, or `NO_ROW` when there is no room (counted: the
@@ -276,7 +281,7 @@ fn write_run(s: MeshSetRow, p: Placed) -> u32 {
             array<f32, 4>(normal[1].x, normal[1].y, normal[1].z, 0.0),
             array<f32, 4>(normal[2].x, normal[2].y, normal[2].z, 0.0));
         out.bounds = array<f32, 4>(p.sphere.x, p.sphere.y, p.sphere.z, p.sphere.w);
-        out.flags = out.flags | INSTANCE_FLAG_SET | select(0u, INSTANCE_FLAG_REVERSED_FACES, reversed);
+        out.flags = out.flags | set_row_flags(s) | select(0u, INSTANCE_FLAG_REVERSED_FACES, reversed);
         out.vertex_offset = bitcast<i32>(mesh_record_random(p.record));
         out.first_index = p.level;
         out_objects[first + i] = out;
@@ -443,7 +448,7 @@ fn cs_rows(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_in
         out.bounds = p.sphere;
         out.mesh_id = p.level;
         out.material_id = sections[s.section_first + i].material_slot;
-        out.flags = INSTANCE_FLAG_RECEIVES_SHADOW | INSTANCE_FLAG_SET;
+        out.flags = INSTANCE_FLAG_RECEIVES_SHADOW | set_row_flags(s);
         out.object_row = NO_ROW;
         out_rows[row] = out;
     }

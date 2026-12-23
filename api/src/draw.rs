@@ -126,6 +126,10 @@ pub const INSTANCE_FLAG_SET: u32 = 1 << 22;
 /// The row's triangles show the side a mirror would: its faces are culled the other way round.
 pub const INSTANCE_FLAG_REVERSED_FACES: u32 = 1 << 23;
 
+/// The object takes no decals. Every G-buffer drawer hands it on as the
+/// surface's `SURFACE_FLAG_NO_DECALS`, which the decal pass reads.
+pub const INSTANCE_FLAG_NO_DECALS: u32 = 1 << 24;
+
 /// Raster flag (in [`crate::DrawSegment::raster_flags`]) of a segment whose
 /// instances can be cut away ([`INSTANCE_FLAG_CUT_AWAY`]): only its pipelines
 /// hold the box test, so every other draw keeps early depth. The object batch

@@ -192,7 +192,9 @@ fn read<T: bytemuck::Pod>(device: &wgpu::Device, queue: &wgpu::Queue, buffer: &w
 #[test]
 fn a_million_records_leave_what_the_view_sees() {
     let Some((device, queue)) = gpu() else { return };
-    let scene = scene(&device, scattered(1_000_000, 900.0), true, 220.0);
+    let mut scene = scene(&device, scattered(1_000_000, 900.0), true, 220.0);
+    scene.row.flags |= MESH_SET_NO_DECALS;
+    queue.write_buffer(&scene.buffers[2], 0, bytemuck::bytes_of(&scene.row));
     let mut cull = SetCull::new(&device);
     // The first frames grow the buffers from the counts read back.
     let words = scene.run(&device, &queue, &mut cull, 8);
@@ -228,6 +230,7 @@ fn a_million_records_leave_what_the_view_sees() {
         for section in 0..SECTIONS {
             let object = &objects[(instance.object_row + section) as usize];
             assert_eq!(object.material_slot, 41 + section, "the section's own template");
+            assert_ne!(object.flags & helio_mesh_api::INSTANCE_FLAG_NO_DECALS, 0, "as the set says");
             let held = Mat4::from_cols_array_2d(&object.transform);
             let place = held.w_axis.truncate().to_array();
             let found = at[&key(place)].iter().any(|(m, random)| {
@@ -247,8 +250,8 @@ fn the_classic_list_draws_each_seen_instance_once() {
     let Some((device, queue)) = gpu() else { return };
     let mut scene = scene(&device, scattered(20_000, 200.0), false, 150.0);
     classic_list(&device, &queue, &scene, false);
-    // The other faces: a mirror shows its own, everything else is drawn as a mirror is.
-    scene.row.flags |= MESH_SET_REVERSED_FACES;
+    // The other faces: a mirror shows its own, everything else is drawn as a mirror is. And no decals.
+    scene.row.flags |= MESH_SET_REVERSED_FACES | MESH_SET_NO_DECALS;
     queue.write_buffer(&scene.buffers[2], 0, bytemuck::bytes_of(&scene.row));
     classic_list(&device, &queue, &scene, true);
 }
@@ -282,6 +285,8 @@ fn classic_list(device: &wgpu::Device, queue: &wgpu::Queue, scene: &Scene, rever
                 let m = Mat4::from_cols_array(&row.model);
                 assert_eq!(Mat3::from_mat4(m).determinant() < 0.0, mirrored != reversed);
                 assert_eq!(row.material_id, 41 + section as u32);
+                let no_decals = scene.row.flags & MESH_SET_NO_DECALS != 0;
+                assert_eq!(row.flags & helio_mesh_api::INSTANCE_FLAG_NO_DECALS != 0, no_decals);
             }
         }
     }
