@@ -1462,15 +1462,14 @@ pub struct EmitterResolvePass {
     params: wgpu::Buffer,
     sampler: SamplerId,
     surfaces: MeshHitSurfaces,
-    /// Held while the pass runs: a row for every query of the batch, tens of
-    /// MiB of each, and most scenes have no emitting mesh.
-    scratch: Option<ResolveScratch>,
     cache: helio_core::gpu_cache::GpuCache,
     reads: &'static [&'static str],
     writes: &'static [&'static str],
 }
 
-/// The points an [`EmitterResolvePass`] has evaluated, a row a query.
+/// The points an [`EmitterResolvePass`] has evaluated, a row a query: tens of
+/// MiB of each, taken from the frame's pool for as long as the pass records.
+/// Every batch's pass takes the same ones, and a scene without an emitter none.
 struct ResolveScratch {
     rays: wgpu::Buffer,
     hits: wgpu::Buffer,
@@ -1478,13 +1477,32 @@ struct ResolveScratch {
 }
 
 impl ResolveScratch {
-    fn new(device: &wgpu::Device, capacity: u32) -> Self {
+    const KEYS: [&'static str; 3] = [
+        "mesh_emitter_points",
+        "mesh_emitter_point_hits",
+        "mesh_emitter_point_surfaces",
+    ];
+
+    fn acquire(ctx: &PassContext<'_>, capacity: u32) -> Self {
         let rows = u64::from(capacity.max(1));
-        let of = |label, bytes| buffer(device, label, rows * bytes, STORAGE);
+        let of = |key: &'static str, label, bytes| {
+            let size = (rows * bytes).max(16);
+            let usage = helio_core::graph::LEASE_USAGE;
+            let desc = helio_core::graph::TransientBufferDesc { label, size, usage };
+            ctx.transient_buffers.acquire(ctx.device, key, desc)
+        };
+        let [rays, hits, resolved] = Self::KEYS;
         Self {
-            rays: of("Mesh emitter points", SceneRay::BYTES),
-            hits: of("Mesh emitter point hits", SceneHit::BYTES),
-            resolved: of("Mesh emitter point surfaces", SceneSurface::BYTES),
+            rays: of(rays, "Mesh emitter points", SceneRay::BYTES),
+            hits: of(hits, "Mesh emitter point hits", SceneHit::BYTES),
+            resolved: of(resolved, "Mesh emitter point surfaces", SceneSurface::BYTES),
+        }
+    }
+
+    /// The pass has recorded: they are the next pass's.
+    fn release(ctx: &PassContext<'_>) {
+        for key in Self::KEYS {
+            ctx.transient_buffers.release(key);
         }
     }
 }
@@ -1505,7 +1523,6 @@ impl EmitterResolvePass {
                 wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             ),
             surfaces: MeshHitSurfaces::new(device, programs, SurfaceDetail::Diffuse, RESOLVE),
-            scratch: None,
             cache: helio_core::gpu_cache::GpuCache::new(),
             reads: helio_frame_api::static_names(&[
                 batch.header,
@@ -1552,19 +1569,7 @@ impl RenderPass for EmitterResolvePass {
         has_emitters(scene)
     }
 
-    fn on_leave(&mut self, _device: &wgpu::Device) {
-        let Some(scratch) = self.scratch.take() else {
-            return;
-        };
-        for buffer in [&scratch.rays, &scratch.hits, &scratch.resolved] {
-            helio_core::gpu_cache::release_replaced_buffer(buffer);
-        }
-    }
-
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
-        let capacity = self.batch.capacity;
-        self.scratch
-            .get_or_insert_with(|| ResolveScratch::new(ctx.device, capacity));
         let params = EvaluateParams {
             info: [self.sampler.0, 0, 0, 0],
         };
@@ -1583,7 +1588,7 @@ impl RenderPass for EmitterResolvePass {
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
         self.cache.end_frame();
-        let (Some(common), Some(scratch)) = (common(ctx), &self.scratch) else {
+        let Some(common) = common(ctx) else {
             return Ok(());
         };
         let binding = |name: &str| ctx.registry.buffer_binding(name).cloned();
@@ -1597,6 +1602,7 @@ impl RenderPass for EmitterResolvePass {
             return Ok(());
         };
         let device = ctx.device.clone();
+        let scratch = ResolveScratch::acquire(ctx, self.batch.capacity);
         let unused = &self.pipelines.unused;
         let by = |b: u32| -> &wgpu::Buffer {
             common.by(b).unwrap_or(match b {
@@ -1661,6 +1667,9 @@ impl RenderPass for EmitterResolvePass {
         pass.set_bind_group(0, Some(&apply), &[]);
         pass.set_pipeline(&self.pipelines.apply.pipeline);
         pass.dispatch_workgroups_indirect(&header, 0);
+        drop(pass);
+        drop(cmds);
+        ResolveScratch::release(ctx);
         Ok(())
     }
 }
