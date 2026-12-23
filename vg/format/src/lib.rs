@@ -651,6 +651,10 @@ pub const INST_IMPOSTOR: u32 = 32;
 /// and [`object_words_wgsl`]; with the flag clear they read exactly what a
 /// direct `objects[object_row]` read does.
 pub const INST_COMPOSED: u32 = 64;
+/// The instance's matrix is leaned in the wind and changes every frame (`VG_INST_SWAYS`): a cull that
+/// names instances by where they stand (a run of explicit instances) names this one by what the lean
+/// leaves alone, so its visibility and level history hold while it sways.
+pub const INST_SWAYS: u32 = 1 << 10;
 pub const INST_TIER_SHIFT: u32 = 8;
 /// The instance's material sections (`static_objects` rows from `object_row`,
 /// one per section), in `flags >> INST_SECTION_SHIFT & INST_SECTION_MASK`:
@@ -1085,5 +1089,21 @@ mod tests {
         let stand_in: GpuVgInstanceContext = bytemuck::pod_read_unaligned(&instance_context_stand_in());
         assert!(!stand_in.written());
         assert!(GpuVgInstanceContext { flags: INST_ENABLED | INST_COMPOSED, ..Default::default() }.written());
+    }
+
+    /// The swaying bit is its own: the WGSL's is the Rust's and no other flag, tier or section uses it.
+    #[test]
+    fn the_swaying_bit_is_its_own() {
+        assert!(WGSL.contains(&format!("const VG_INST_SWAYS: u32 = {INST_SWAYS}u;")));
+        let used = INST_ENABLED
+            | INST_SHADOW_CASTER
+            | INST_FORCE_ROOT_ONLY
+            | INST_LOD_SUPPRESS
+            | INST_CONE_CULL
+            | INST_IMPOSTOR
+            | INST_COMPOSED
+            | (INST_TIER_MASK << INST_TIER_SHIFT)
+            | (INST_SECTION_MASK << INST_SECTION_SHIFT);
+        assert_eq!(used & INST_SWAYS, 0);
     }
 }

@@ -968,6 +968,7 @@ impl RenderPass for MeshShadowDrawer {
                     &mut cmds,
                     atlas.atlas_size,
                     atlas.transmittance_face_view,
+                    atlas.transmittance_thickness_view,
                     materials.map(|m| &m.buffer),
                     face_bg,
                     face_idx_offset(svc.face, svc.static_dirty, true),
