@@ -52,6 +52,8 @@ pub mod clade_vg_cook;
 pub mod clade_view;
 pub mod components;
 #[cfg(feature = "gpu")]
+mod expected_geometry;
+#[cfg(feature = "gpu")]
 pub mod host_part;
 #[cfg(feature = "gpu")]
 pub mod import;

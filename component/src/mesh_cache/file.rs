@@ -336,6 +336,33 @@ pub(crate) fn is_old_file(path: &Path) -> bool {
         .is_some_and(|layout| layout.version < VERSION_MAPPABLE)
 }
 
+/// What a `.mesh` header says of the geometry it holds.
+#[cfg(feature = "gpu")]
+pub(crate) struct GeometryCounts {
+    pub vertices: usize,
+    pub indices: usize,
+    pub content_id: u128,
+    /// It stores virtual-geometry clusters.
+    pub has_clusters: bool,
+    pub settings: MeshAssetSettings,
+}
+
+/// The size of the geometry in the `.mesh` at `path`: its header and metadata
+/// are read. `None` for another file, or a v1 one, which has no id.
+#[cfg(feature = "gpu")]
+pub(crate) fn geometry_counts(path: &Path) -> Option<GeometryCounts> {
+    let mut file = engine_fs::virtual_fs::open_read(path).ok()?;
+    let layout = Layout::read(&mut *file)?;
+    let (_, _, settings) = layout.read_metadata(&mut *file)?;
+    Some(GeometryCounts {
+        vertices: layout.vertices,
+        indices: layout.indices,
+        content_id: layout.content_id?,
+        has_clusters: layout.end > layout.vgeo_start,
+        settings,
+    })
+}
+
 /// What a `.mesh` is written from.
 pub(super) struct Parts<'a> {
     pub vertices: &'a [PackedVertex],

@@ -57,6 +57,14 @@ pub(crate) fn derive(request: &DerivedRequest, make: impl Fn() -> Option<Made>) 
     })
 }
 
+/// The vertex and index counts of the geometry stored for `request`, read
+/// without it; `None` when none is stored.
+pub(crate) fn stored_counts(request: &DerivedRequest) -> Option<[u64; 2]> {
+    let read = pulsar_scenedb::derived_ranges(request, &[(0, 16)])?;
+    let word = |at: usize| Some(u64::from_le_bytes(read.first()?.get(at..at + 8)?.try_into().ok()?));
+    Some([word(0)?, word(8)?])
+}
+
 fn to_bytes(made: Made) -> Vec<u8> {
     let vertices: &[u8] = bytemuck::cast_slice(&made.vertices);
     let indices: &[u8] = bytemuck::cast_slice(&made.indices);

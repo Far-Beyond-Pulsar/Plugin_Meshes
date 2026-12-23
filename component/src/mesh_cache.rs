@@ -46,6 +46,8 @@ pub use model_import::*;
 use file::Layout;
 #[cfg(feature = "prepare")]
 pub(crate) use file::is_old_file;
+#[cfg(feature = "gpu")]
+pub(crate) use file::geometry_counts;
 pub use file::{
     MeshAssetFile, map_asset, open_asset, open_converted, read_asset_file, read_metadata,
     upgrade_asset,
