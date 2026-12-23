@@ -43,6 +43,7 @@ fn the_shadow_stages_validate() {
     assert_eq!(at("draws"), std::mem::offset_of!(shadow::Faces, draws));
     assert_eq!(at("entries"), std::mem::offset_of!(shadow::Faces, entries));
     assert_eq!(at("min_texels_local"), std::mem::offset_of!(shadow::Faces, min_texels_local));
+    assert_eq!(at("share"), std::mem::offset_of!(shadow::Faces, share));
     assert_eq!(at("each"), std::mem::offset_of!(shadow::Faces, each));
 }
 

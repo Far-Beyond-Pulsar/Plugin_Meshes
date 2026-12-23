@@ -6,9 +6,8 @@ use helio_core::graph::ResourceBuilder;
 use helio_core::gpu_cache::BindGroupSlot;
 use helio_core::{BufferKey, CommandRecorder, PassContext, PrepareContext, RenderPass, ResourceKey, Result as HelioResult};
 use helio_mesh_api::{
-    ClassicInstanceSource, ClassicSourceBuffers, GpuInstanceData, GpuVgInstance, MeshSetLink, MeshSetRun,
-    MeshSetTable,
-    StaticObjectRow, VgRun, DRAW_INDEXED_INDIRECT_STRIDE, MESH_SETS, MESH_SET_CELLS, MESH_SET_DRAWS,
+    ClassicInstanceSource, ClassicSourceBuffers, GpuInstanceData, GpuVgInstance, MeshSetLimits, MeshSetLink, MeshSetRun,
+    MeshSetTable, StaticObjectRow, VgRun, DRAW_INDEXED_INDIRECT_STRIDE, MESH_SETS, MESH_SET_CELLS, MESH_SET_DRAWS,
     MESH_SET_RECORDS, OWNED_GEOMETRY_SECTIONS,
 };
 use helio_pass_vg_cull::VgCullFrameData;
@@ -78,14 +77,6 @@ pub mod word {
 /// (`helio_pass_vg_cull::INSTANCE_MIN_PX`).
 const MIN_PX: f32 = helio_pass_vg_cull::INSTANCE_MIN_PX;
 
-/// The most triangles the classic drawer is given, in units of 64: what is
-/// drawn this way is every triangle of a mesh, however far, so without a bound a
-/// large set takes the device down while its clusters are still being built.
-const CLASSIC_TRIANGLES: u32 = 64_000_000 / 64;
-
-/// The most object rows of the run (240 bytes each).
-const MAX_OBJECT_ROWS: u32 = 1 << 20;
-
 /// How many of each kind of row the buffers hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Capacity {
@@ -99,9 +90,9 @@ impl Capacity {
     pub const START: Self = Self { instances: 1 << 14, objects: 1 << 15, classic_instances: 1 << 12, classic_rows: 1 << 13 };
 
     /// The most the device binds, and the most that is worth its memory.
-    pub fn most(device: &wgpu::Device) -> Self {
-        let objects = rows_bound(device, std::mem::size_of::<StaticObjectRow>() as u64).min(MAX_OBJECT_ROWS);
-        let classic = rows_bound(device, std::mem::size_of::<GpuInstanceData>() as u64).min(MAX_OBJECT_ROWS);
+    pub fn most(device: &wgpu::Device, instances: u32) -> Self {
+        let objects = rows_bound(device, std::mem::size_of::<StaticObjectRow>() as u64).min(instances);
+        let classic = rows_bound(device, std::mem::size_of::<GpuInstanceData>() as u64).min(instances);
         Self { instances: objects, objects, classic_instances: classic, classic_rows: classic }
     }
 
@@ -112,6 +103,17 @@ impl Capacity {
             objects: grown(self.objects, words[word::OBJECTS], most.objects),
             classic_instances: grown(self.classic_instances, words[word::CLASSIC_ASKED], most.classic_instances),
             classic_rows: grown(self.classic_rows, words[word::ROWS_ASKED], most.classic_rows),
+        }
+        .within(most)
+    }
+
+    /// No more of each than `most`, which may have become less.
+    fn within(self, most: Self) -> Self {
+        Self {
+            instances: self.instances.min(most.instances),
+            objects: self.objects.min(most.objects),
+            classic_instances: self.classic_instances.min(most.classic_instances),
+            classic_rows: self.classic_rows.min(most.classic_rows),
         }
     }
 }
@@ -224,6 +226,10 @@ pub struct SetCull {
     no_pyramid: wgpu::TextureView,
     pub buffers: Buffers,
     pub most: Capacity,
+    /// The most triangles the classic drawer is given, in units of 64: what is drawn this way is
+    /// every triangle of a mesh, however far, so without a bound a large set takes the device down
+    /// while its clusters are still being built.
+    classic_triangles: u32,
     /// Raises the smallest size the classic list takes ([`pressure`]).
     classic_pressure: f32,
     counters: Counters,
@@ -293,7 +299,8 @@ impl SetCull {
             }),
             no_pyramid,
             buffers: Buffers::new(device, Capacity::START, &MeshSetTable::default()),
-            most: Capacity::most(device),
+            most: Capacity::most(device, MeshSetLimits::default().instances),
+            classic_triangles: MeshSetLimits::default().classic_triangles,
             classic_pressure: 1.0,
             counters: Counters::new("Mesh Sets Counters", 1),
             read: vec![0; word::COUNT as usize],
@@ -305,7 +312,7 @@ impl SetCull {
     pub fn follow(&mut self, device: &wgpu::Device, table: &MeshSetTable) -> bool {
         let arrived = match self.counters.take() {
             Some((words, _)) if words.len() >= word::COUNT as usize => {
-                self.classic_pressure = pressure(self.classic_pressure, words[word::CLASSIC_TRIANGLES], CLASSIC_TRIANGLES);
+                self.classic_pressure = pressure(self.classic_pressure, words[word::CLASSIC_TRIANGLES], self.classic_triangles);
                 self.read = words;
                 true
             }
@@ -317,6 +324,12 @@ impl SetCull {
             self.buffers = Buffers::new(device, capacity, table);
         }
         arrived
+    }
+
+    /// The project's limits, from the next [`Self::follow`] on.
+    pub fn limit(&mut self, device: &wgpu::Device, limits: MeshSetLimits) {
+        self.most = Capacity::most(device, limits.instances);
+        self.classic_triangles = limits.classic_triangles;
     }
 
     /// This frame's parameters, but for the run's queue.
@@ -337,7 +350,7 @@ impl SetCull {
             classic_rows: capacity.classic_rows,
             groups: table.groups,
             draws: table.draws,
-            classic_triangles: CLASSIC_TRIANGLES,
+            classic_triangles: self.classic_triangles,
             queue: 0,
         }
     }
@@ -620,6 +633,7 @@ impl RenderPass for MeshSetCullPass {
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
         let mut view = lock(&self.view);
         let view = &mut *view;
+        view.cull.limit(ctx.device, view.link.limits());
         if view.cull.follow(ctx.device, &view.table) {
             let read = &view.cull.read;
             let (drawn, lost, over) = (read[word::DRAWN], view.cull.lost(), read[word::OVER_BUDGET]);

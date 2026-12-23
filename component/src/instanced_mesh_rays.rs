@@ -1,5 +1,5 @@
 //! Mesh instance sets in the ray-traced scene: the instances that matter most
-//! at the eye, at most [`MOST`] of all the sets together.
+//! at the eye, at most [`RaySets::most`] of all the sets together.
 //!
 //! ```text
 //! InstancedMeshHost    RaySets          what is placed where, made when a set changes
@@ -15,6 +15,7 @@
 //! shines on what a ray finds it from; it is no light that is sampled.
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 
 use glam::{DMat4, DVec3, Mat3, Mat4, Vec3};
@@ -26,17 +27,19 @@ use crate::canopy_scene::VOLUME_MASK;
 use crate::instanced_mesh_host::Placements;
 use crate::ray_table::RayTable;
 
-/// The most instances traced. Each is a TLAS instance and a row a section, and
-/// the TLAS is built from all of them when one of them changes.
-pub const MOST: usize = 4096;
-
 /// The sets as rays need them, made anew by the host when one changed.
 #[derive(Default)]
 pub(crate) struct RaySets {
     pub(crate) revision: u64,
+    /// The most instances traced. Each is a TLAS instance and a row a section, and
+    /// the TLAS is built from all of them when one of them changes.
+    pub(crate) most: usize,
+    /// Whether the last gathering left some out for that.
+    pub(crate) beyond: AtomicBool,
     pub(crate) sets: Vec<RaySet>,
 }
 
+#[derive(Clone)]
 pub(crate) struct RaySet {
     pub(crate) placements: Arc<Placements>,
     /// The entity that holds its mesh.
@@ -194,7 +197,8 @@ impl NearInstances {
     }
 }
 
-/// The [`MOST`] instances that look largest from `eye`, of those `traces` keeps. Whole
+/// The instances that look largest from `eye`, of those `traces` keeps,
+/// at most [`RaySets::most`]. Whole
 /// cells are taken, the largest-looking first, so only their records are read: twice as
 /// many as are kept, for a cell can be wide and near with most of its records far off.
 fn nearest(sets: &RaySets, eye: DVec3, traces: &impl Fn(f64, f64) -> bool) -> Vec<NearInstance> {
@@ -215,9 +219,10 @@ fn nearest(sets: &RaySets, eye: DVec3, traces: &impl Fn(f64, f64) -> bool) -> Ve
         }
     }
     cells.sort_by(|a, b| b.0.total_cmp(&a.0).then((a.1, a.2).cmp(&(b.1, b.2))));
+    let all = cells.len();
     let (mut held, mut taken) = (0, 0);
     for (_, set, cell) in &cells {
-        if held >= 2 * MOST {
+        if held >= 2 * sets.most {
             break;
         }
         held += sets.sets[*set].placements.cells()[*cell].count as usize;
@@ -254,7 +259,8 @@ fn nearest(sets: &RaySets, eye: DVec3, traces: &impl Fn(f64, f64) -> bool) -> Ve
     }
     // Stable: the same eye gives the same list.
     found.sort_by(|a, b| b.0.total_cmp(&a.0));
-    found.truncate(MOST);
+    sets.beyond.store(all > taken || found.len() > sets.most, Ordering::Relaxed);
+    found.truncate(sets.most);
     found.into_iter().map(|(_, near)| near).collect()
 }
 
@@ -283,6 +289,8 @@ mod tests {
         let placements = Placements { path, index: Arc::new(index), set: 0, reach: reach.into(), mesh: Default::default() };
         RaySets {
             revision: 1,
+            most: 4096,
+            beyond: AtomicBool::default(),
             sets: vec![RaySet {
                 placements: Arc::new(placements),
                 mesh: Entity::DANGLING,
@@ -297,7 +305,7 @@ mod tests {
     fn the_nearest_instances_are_traced_and_no_more_than_the_bound() {
         let dir = std::env::temp_dir().join(format!("pulsar_ray_sets_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let sets = sets(dir.join("near.meshinstances"), 40_000);
+        let mut sets = sets(dir.join("near.meshinstances"), 40_000);
         let eye = DVec3::new(400.0, 5.0, 400.0);
         let near = nearest(&sets, eye, &|distance, _| distance < 40.0);
         // A disc of 40 m on a grid of 4 m.
@@ -306,9 +314,12 @@ mod tests {
         assert!(near.iter().all(|n| n.world.w_axis.truncate().distance(eye) < 40.0));
         assert!(near.iter().any(|n| n.world.determinant() < 0.0), "mirrors stay mirrors");
         let all = nearest(&sets, eye, &|_, _| true);
-        assert_eq!(all.len(), MOST);
+        assert_eq!(all.len(), 4096);
+        assert!(sets.beyond.load(Ordering::Relaxed));
         let farthest = all.iter().map(|n| n.world.w_axis.truncate().distance(eye)).fold(0.0, f64::max);
         assert!(farthest < 200.0, "the ones around the eye: {farthest}");
+        sets.most = 100;
+        assert_eq!(nearest(&sets, eye, &|_, _| true).len(), 100);
         let _ = std::fs::remove_dir_all(dir);
     }
 

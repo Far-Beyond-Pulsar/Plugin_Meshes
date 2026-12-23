@@ -124,7 +124,7 @@ pub use impostor_wants::{ImpostorWant, ImpostorWants};
 pub use indirect_draw::{multi_draw_indexed_indirect, GpuDrawCount, DRAW_INDEXED_INDIRECT_STRIDE};
 #[cfg(feature = "gpu")]
 pub use instance_set_rows::{
-    MeshSetCell, MeshSetDraw, MeshSetLink, MeshSetReport, MeshSetRow, MeshSetRun, MeshSetTable,
+    MeshSetCell, MeshSetDraw, MeshSetLimits, MeshSetLink, MeshSetReport, MeshSetRow, MeshSetRun, MeshSetTable,
     MESH_INSTANCE_SETS_SNIPPET, MESH_SETS, MESH_SET_CASTS_SHADOW, MESH_SET_CELLS, MESH_SET_DRAWS,
     MESH_SET_ENABLED, MESH_SET_MAX_SECTIONS, MESH_SET_MOVING, MESH_SET_RECORDS, MESH_SET_REVERSED_FACES,
     MESH_SET_VIRTUAL_GEOMETRY,

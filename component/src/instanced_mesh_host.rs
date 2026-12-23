@@ -178,7 +178,8 @@ pub(crate) struct InstancedMeshHost {
     shadow_revision: u64,
     rebuild_asked: bool,
     findings: Findings,
-    reported: Option<MeshSetReport>,
+    /// With whether some instances are past the most that are traced.
+    reported: Option<(MeshSetReport, bool)>,
     rays: Arc<RaySets>,
     /// What moves or hides an object, and the objects the sets stand on with everything
     /// above them.
@@ -245,6 +246,10 @@ impl InstancedMeshHost {
         stats.add_named(stats::SET_TRIANGLES_DRAWN, u64::from(report.triangles));
         stats.add_named(stats::SET_CASTERS_LEFT_OUT, u64::from(report.shadow_left_out));
         stats.add_named(stats::SET_CASTER_TEXELS, u64::from(report.shadow_texels));
+        let limits = self.link.limits();
+        stats.add_named(stats::SET_SHADOW_TRIANGLES, u64::from(report.shadow_triangles) * 64);
+        stats.add_named(stats::SET_SHADOW_TRIANGLES_LIMIT, u64::from(limits.shadow_triangles) * 64);
+        stats.add_named(stats::SET_INSTANCES_LIMIT, u64::from(limits.instances));
     }
 
     /// The sets as the ray-traced scene needs them.
@@ -277,11 +282,13 @@ impl InstancedMeshHost {
     pub(crate) fn sync(&mut self, scene: &SharedScene, owned: &OwnedGeometryHost, runtime: &VgRuntime) {
         let mut writes: Vec<(Entity, Write)> = Vec::new();
         let mut changed = false;
-        self.link.set_shadow_triangles(crate::instanced_mesh_settings::shadow_triangles(
-            &engine_backend::subsystems::render::helio_renderer::project_settings::resolved(
-                &crate::instanced_mesh_settings::MESH_INSTANCES,
-            ),
-        ));
+        use crate::instanced_mesh_settings::{limits, ray_instances, MESH_INSTANCES};
+        let settings = engine_backend::subsystems::render::helio_renderer::project_settings::resolved(&MESH_INSTANCES);
+        self.link.set_limits(limits(&settings));
+        if self.rays.most != ray_instances(&settings) {
+            let rays = &self.rays;
+            self.rays = Arc::new(RaySets { revision: rays.revision + 1, most: ray_instances(&settings), sets: rays.sets.clone(), ..Default::default() });
+        }
         {
             let scene = scene.read();
             let world = &scene.world;
@@ -338,10 +345,11 @@ impl InstancedMeshHost {
             }
         }
         // What a frame drew is no finding, and changes with every step.
-        let report = MeshSetReport { drawn: 0, clusters: 0, triangles: 0, ..self.link.report() };
-        if self.reported != Some(report) {
-            self.reported = Some(report);
-            self.findings.update(&report, self.sets.values());
+        let untraced = self.rays.beyond.load(std::sync::atomic::Ordering::Relaxed);
+        let report = MeshSetReport { shadow_triangles: 0, drawn: 0, clusters: 0, triangles: 0, ..self.link.report() };
+        if self.reported != Some((report, untraced)) {
+            self.reported = Some((report, untraced));
+            self.findings.update(&report, untraced.then_some(self.rays.most), self.sets.values());
         }
     }
 
@@ -703,7 +711,7 @@ impl InstancedMeshHost {
                 draw_distance: set.authored.fade().1,
             })
         });
-        RaySets { revision: self.rays.revision + 1, sets: sets.collect() }
+        RaySets { revision: self.rays.revision + 1, most: self.rays.most, sets: sets.collect(), ..Default::default() }
     }
 
     /// Writes the set rows, the draws and the table.
@@ -962,7 +970,7 @@ impl Drop for Findings {
 }
 
 impl Findings {
-    fn update<'a>(&mut self, report: &MeshSetReport, sets: impl Iterator<Item = &'a Set>) {
+    fn update<'a>(&mut self, report: &MeshSetReport, traced: Option<usize>, sets: impl Iterator<Item = &'a Set>) {
         let mut found: std::collections::BTreeMap<String, Finding> = Default::default();
         let mut add = |key: String, severity, title: &str, detail: String, subject: String| {
             let finding = Finding::new(key.clone(), Category::Project, severity, title).detail(detail).subject(subject);
@@ -1013,22 +1021,36 @@ impl Findings {
             "lost",
             report.lost,
             "Mesh instances not drawn: too many are visible",
-            " visible instances found no room on the graphics card. Give the sets a draw distance.",
+            " visible instances found no room on the graphics card. Give the sets a draw distance, or raise Most Instances Drawn in \
+             the project's Mesh Instances settings.",
         );
         lost(
             "classic",
             report.over_budget,
             "Mesh instances not drawn: too many triangles",
             " visible instances are past the triangle budget of sets drawn without virtual geometry. Turn virtual geometry \
-             on for their meshes, or give the sets a draw distance.",
+             on for their meshes, give the sets a draw distance, or raise Triangles Without Virtual Geometry in the project's \
+             Mesh Instances settings.",
         );
         lost(
             "shadow",
             report.shadow_lost,
             "Mesh instances cast no shadow: too many triangles",
             " instances are past the shadow maps' triangle budget. Give the sets a draw \
-             distance or turn off their shadows.",
+             distance, turn off their shadows, or raise Shadow Triangles in the project's Mesh Instances settings.",
         );
+        if let Some(most) = traced {
+            add(
+                "rays".to_owned(),
+                Severity::Info,
+                "Some mesh instances are not ray traced",
+                format!(
+                    "Reflections and other traced light see the {most} mesh instances that look largest. If one is missing, \
+                     raise Instances in Ray Tracing in the project's Mesh Instances settings."
+                ),
+                String::new(),
+            );
+        }
         if report.shadow_texels > 0 {
             add(
                 "small casters".to_owned(),

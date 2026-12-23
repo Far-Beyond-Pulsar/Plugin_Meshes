@@ -164,6 +164,27 @@ pub struct MeshSetReport {
     pub shadow_texels: u32,
     /// How many that face leaves out.
     pub shadow_left_out: u32,
+    /// The most triangles one face draws, in units of 64.
+    pub shadow_triangles: u32,
+}
+
+/// What the sets may cost: the project's settings, as the passes read them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MeshSetLimits {
+    /// The most triangles in one shadow face, in units of 64.
+    pub shadow_triangles: u32,
+    /// Whether casters past that share shadows instead of losing them.
+    pub share_shadows: bool,
+    /// The most instances (sections of them) drawn in a frame.
+    pub instances: u32,
+    /// The most triangles drawn in a frame without virtual geometry, in units of 64.
+    pub classic_triangles: u32,
+}
+
+impl Default for MeshSetLimits {
+    fn default() -> Self {
+        Self { shadow_triangles: 24_000_000 / 64, share_shadows: true, instances: 1 << 20, classic_triangles: 64_000_000 / 64 }
+    }
 }
 
 #[derive(Default)]
@@ -171,7 +192,7 @@ struct Link {
     table: std::sync::Mutex<std::sync::Arc<MeshSetTable>>,
     report: std::sync::Mutex<MeshSetReport>,
     built_fading: std::sync::atomic::AtomicBool,
-    shadow_triangles: std::sync::atomic::AtomicU32,
+    limits: std::sync::Mutex<MeshSetLimits>,
 }
 
 /// Between the host that publishes the sets and the passes that draw them: a
@@ -188,13 +209,12 @@ impl MeshSetLink {
         self.0.table.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
-    /// The most triangles the sets draw into one shadow face, in units of 64.
-    pub fn set_shadow_triangles(&self, units: u32) {
-        self.0.shadow_triangles.store(units, std::sync::atomic::Ordering::Release);
+    pub fn set_limits(&self, limits: MeshSetLimits) {
+        *self.0.limits.lock().unwrap_or_else(|p| p.into_inner()) = limits;
     }
 
-    pub fn shadow_triangles(&self) -> u32 {
-        self.0.shadow_triangles.load(std::sync::atomic::Ordering::Acquire)
+    pub fn limits(&self) -> MeshSetLimits {
+        *self.0.limits.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// A graph is being built: whether its drawers have to be able to dissolve

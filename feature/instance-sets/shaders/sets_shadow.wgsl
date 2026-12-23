@@ -46,8 +46,9 @@ struct Faces {
     // Texels a caster has to span: of an orthographic face, of a perspective one.
     min_texels: f32,
     min_texels_local: f32,
-    _pad0: u32,
-    _pad1: u32,
+    // 0: a caster under the cut is left out by its width alone, and none is enlarged.
+    share: u32,
+    _pad: u32,
     each: array<FaceJob, FACES>,
 }
 
@@ -232,7 +233,8 @@ fn caster(group: vec3<u32>, lane: u32) -> Caster {
     let texels = texels_of(face, 2.0 * radius, world.middle, radius);
     if too_small(face, texels) { return out; }
     // Drawn at a cut `c` with a chance of `(texels / c)^2`.
-    let octave = log2(clamp(texels / sqrt(lot(record)), 0.0625, 4096.0)) + 4.0;
+    let widest = select(texels, texels / sqrt(lot(record)), params.share != 0u);
+    let octave = log2(clamp(widest, 0.0625, 4096.0)) + 4.0;
     return Caster(true, at, record, cell.owner, s.group, min(s.triangles / TRIANGLE_UNIT + 1u, 1u << 17u), texels,
         min(u32(octave * 8.0), CLASSES - 1u));
 }
@@ -287,7 +289,7 @@ fn cs_instances(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocati
         atomicAdd(&work[counter(c.at, F_LOST)], 1u);
         return;
     }
-    let width = select(exp2(f32(first) / 8.0 - 4.0), 0.0, first == 0u);
+    let width = select(exp2(f32(first) / 8.0 - 4.0), 0.0, first == 0u || params.share == 0u);
     kept[slot] = vec4<u32>(c.record, (c.owner << 3u) | c.at, bitcast<u32>(max(width / c.texels, 1.0)), 0u);
     atomicAdd(&work[counter(c.at, F_KEPT)], 1u);
     let list = c.at * params.groups + c.group;

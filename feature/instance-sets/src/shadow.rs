@@ -16,7 +16,7 @@ use helio_light_api::{
     ShadowMatricesFrameData, SHADOW_ATLAS_TARGET, SHADOW_MATRICES,
 };
 use helio_mesh_api::{
-    DrawSlots, MeshSetLink, MeshSetTable, DRAW_INDEXED_INDIRECT_STRIDE, MESH_INDICES, MESH_SETS, MESH_SET_CELLS,
+    DrawSlots, MeshSetLimits, MeshSetLink, MeshSetTable, DRAW_INDEXED_INDIRECT_STRIDE, MESH_INDICES, MESH_SETS, MESH_SET_CELLS,
     MESH_SET_DRAWS, MESH_SET_RECORDS, MESH_VERTICES, OWNED_GEOMETRY_SECTIONS,
 };
 use helio_pass_gbuffer::depth_material::DepthMaterialBindings;
@@ -63,7 +63,8 @@ pub struct Faces {
     pub entries: u32,
     pub min_texels: f32,
     pub min_texels_local: f32,
-    pub _pad: [u32; 2],
+    pub share: u32,
+    pub _pad: u32,
     pub each: [FaceJob; FACES],
 }
 
@@ -103,7 +104,7 @@ const STATIC_BIT: u32 = 2;
 /// The kinds a caster leaves out ([`helio_light_api::ShadowResident::flags`]): static ones.
 const SKIPS_STATIC: u32 = 16;
 /// Texels a side from which on a face may draw all the triangles one may
-/// ([`MeshSetLink::shadow_triangles`]). A smaller one draws less by its area, and no
+/// ([`MeshSetLimits::shadow_triangles`]). A smaller one draws less by its area, and no
 /// less than a quarter: so the lights' budget of texels a frame bounds the
 /// triangles of a submission too. Past some length of it the device is lost.
 const FULL_TILE: f32 = 1024.0;
@@ -193,8 +194,7 @@ pub struct MeshSetShadowPass {
     slots: DrawSlots,
     table: Arc<MeshSetTable>,
     revision: Option<u64>,
-    /// The most triangles one face draws, in units of 64.
-    triangles: u32,
+    limits: MeshSetLimits,
 }
 
 impl MeshSetShadowPass {
@@ -303,7 +303,7 @@ impl MeshSetShadowPass {
             slots: DrawSlots::default(),
             table: Arc::default(),
             revision: None,
-            triangles: 0,
+            limits: MeshSetLimits::default(),
         }
     }
 
@@ -314,6 +314,7 @@ impl MeshSetShadowPass {
         for (face, words) in faces.iter().zip(own).filter(|(face, _)| **face != usize::MAX) {
             let (left_out, texels) = (words[word::LEFT_OUT], cut_texels(words[word::CUT]));
             self.link.edit_report(|report| {
+                report.shadow_triangles = report.shadow_triangles.max(words[word::TRIANGLES]);
                 report.shadow_lost = report.shadow_lost.max(words[word::LOST]).max(words[word::OVER_BUDGET]);
                 if left_out > report.shadow_left_out {
                     (report.shadow_left_out, report.shadow_texels) = (left_out, texels.ceil() as u32);
@@ -334,7 +335,9 @@ impl MeshSetShadowPass {
         self.control.invalidate_static();
         self.counters.forget();
         self.forget_cuts = true;
-        self.link.edit_report(|report| (report.shadow_lost, report.shadow_left_out, report.shadow_texels) = (0, 0, 0));
+        self.link.edit_report(|report| {
+            (report.shadow_lost, report.shadow_left_out, report.shadow_texels, report.shadow_triangles) = (0, 0, 0, 0);
+        });
     }
 
     /// Follows the counters of an earlier frame. Faces that came out short of room are drawn again.
@@ -381,9 +384,11 @@ impl RenderPass for MeshSetShadowPass {
         self.table = self.link.table();
         // The last set left, or a change: the cached faces still hold what was.
         let revision = self.table.casts.then_some(self.table.shadow_revision);
-        let triangles = self.link.shadow_triangles();
-        if (self.revision, self.triangles) != (revision, triangles) {
-            (self.revision, self.triangles) = (revision, triangles);
+        let limits = self.link.limits();
+        let shown = |limits: MeshSetLimits| (limits.shadow_triangles, limits.share_shadows);
+        let changed = (self.revision, shown(self.limits)) != (revision, shown(limits));
+        (self.revision, self.limits) = (revision, limits);
+        if changed {
             self.redraw();
         }
         self.table.casts && self.table.cells > 0
@@ -483,11 +488,12 @@ impl RenderPass for MeshSetShadowPass {
                 entries: b.entries,
                 min_texels: views.budget.min_caster_texels,
                 min_texels_local: LOCAL_MIN_TEXELS,
+                share: u32::from(self.limits.share_shadows),
                 ..Default::default()
             };
             for (job, face) in jobs.iter().zip(&mut faces.each) {
                 let share = (job.tile[2] as f32 / FULL_TILE).powi(2).clamp(0.25, 1.0);
-                let triangles = (self.triangles as f32 * share) as u32;
+                let triangles = (self.limits.shadow_triangles as f32 * share) as u32;
                 *face = FaceJob { face: job.face as u32, gate: job.gate, triangles, _pad: 0 };
             }
             bytes[..std::mem::size_of::<Faces>()].copy_from_slice(bytemuck::bytes_of(&faces));
