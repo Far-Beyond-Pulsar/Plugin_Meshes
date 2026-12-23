@@ -19,12 +19,14 @@
 //! sum and never a safety factor. The simplifier's own estimate only steers
 //! the collapses.
 
+pub mod batch;
 mod cluster;
 mod dag;
 mod deviation;
 mod file;
 mod math;
 mod mesh;
+mod nearest;
 mod pack;
 mod parts;
 mod part_chains;
@@ -35,7 +37,7 @@ mod simplify;
 #[cfg(target_arch = "wasm32")]
 mod wasm_cpp_alloc;
 
-pub use dag::{build_dag, ClusterNode, Dag, Group, NONE};
+pub use dag::{build_dag, ClusterNode, Dag, Group, Stage, NONE};
 pub use file::{
     DecodedCluster, PageDirEntry, Projection, SelectedCluster, VgeoMeta, LATTICE_BITS, LATTICE_MAX,
     POS_BLOCK_HEADER_WORDS,
@@ -68,6 +70,17 @@ pub fn is_current_cook(header: &helio_vg_format::VgeoHeader) -> bool {
 /// Build a `.vgeo` from a mesh. Same input and options give the same bytes
 /// regardless of thread count.
 pub fn build_vgeo(mesh: &MeshInput, opts: &BuildOptions) -> Result<Vec<u8>, BuildError> {
-    let dag = build_dag(mesh)?;
-    write_vgeo(&dag, mesh.attributes, mesh.attribute_stride, opts)
+    build_vgeo_observed(mesh, opts, &mut |_| {})
+}
+
+/// [`build_vgeo`], telling `done` each stage as it ends (a level's stages once a level).
+pub fn build_vgeo_observed(
+    mesh: &MeshInput,
+    opts: &BuildOptions,
+    done: &mut dyn FnMut(Stage),
+) -> Result<Vec<u8>, BuildError> {
+    let dag = dag::build_dag_observed(mesh, done)?;
+    let file = write_vgeo(&dag, mesh.attributes, mesh.attribute_stride, opts);
+    done(Stage::Pack);
+    file
 }
