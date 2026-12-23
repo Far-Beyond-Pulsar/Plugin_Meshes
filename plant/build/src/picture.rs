@@ -287,7 +287,7 @@ impl Triangles for Proto {
 }
 
 impl Reference {
-    pub fn of(full: &Proto) -> Option<Self> {
+    pub fn of(full: &dyn Triangles) -> Option<Self> {
         Self::new(full, &directions())
     }
 
@@ -368,7 +368,7 @@ impl Reference {
 
     /// The covered area of `form` over the full prototype's, over the directions, and from each of
     /// them alone ([`Self::along`]).
-    pub fn areas(&self, form: &Proto) -> (f64, Vec<f64>) {
+    pub fn areas(&self, form: &dyn Triangles) -> (f64, Vec<f64>) {
         let covered: Vec<u64> = self.directions.par_iter().map(|d| fill(form, (d.u, d.v, d.origin), self.cell, d.columns, d.rows).covered()).collect();
         let all = covered.iter().sum::<u64>() as f64 / (self.directions.iter().map(|d| d.covered).sum::<u64>() as f64).max(1.0);
         (all, covered.iter().zip(&self.directions).map(|(&c, d)| c as f64 / (d.covered as f64).max(1.0)).collect())

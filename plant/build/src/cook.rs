@@ -379,7 +379,8 @@ fn piece_kind(p: &Proto, shape: &PieceShape, foliage: &[bool]) -> PieceKind {
 /// 10: the plant's twig width chosen at cook where the setting's fails a 25% view.
 /// 11: a strip of bark that does not close around an axis is no tube.
 /// 12: an exponent the tuning views cannot measure stays 1.
-/// 13: a leaf's levels are grown to and judged on what its cut-out leaves of it, where the host has the textures.
+/// 13: a leaf's levels are grown to and judged on what its cut-out leaves of it, where the source
+/// holds its opacity; a merged level and the proxy cover as the cut-out plant does.
 pub const COOK_REVISION: u32 = 13;
 
 /// The cook options' hash stored in a `.clade`: the stored file is always cooked with
@@ -412,15 +413,8 @@ pub fn cook_asset_with(src: &helio_clade_format::source::PlantSource, source_has
 /// [`cook_asset_with`], and what it decided for each piece: every level built, the refused ones
 /// with the numbers that refused them ([`crate::report`]). The plant is the same.
 pub fn cook_asset_reported(src: &helio_clade_format::source::PlantSource, source_hash: u64, opts: &CookOptions) -> (helio_clade_format::cooked::Clade, CookReport) {
-    // The source's base colours: a source names its textures and does not hold them.
-    let materials = src.materials.iter().map(|m| Material { tint: m.base_color, ..Material::default() }).collect();
-    cook_asset_drawn(src, source_hash, opts, materials)
-}
-
-/// [`cook_asset_reported`] for a host that has the plant's textures: `materials` (by the source's material
-/// index) are what the leaves' levels and the plant's tuning are measured with, cut-outs included, so what a
-/// leaf's mask hides counts for nothing.
-pub fn cook_asset_drawn(src: &helio_clade_format::source::PlantSource, source_hash: u64, opts: &CookOptions, materials: Vec<Material>) -> (helio_clade_format::cooked::Clade, CookReport) {
+    // Every level, the tuning included, is measured with what the leaves' cut-outs leave of them.
+    let materials = crate::source::from_mesh::gate_materials(&src.materials);
     use helio_clade_format::cooked::{CookedLevel, CookedMesh, Clade};
     use helio_clade_format::source::{MaterialRole, Piece, Prototype, SourceVertex};
     let foliage: Vec<bool> = src.materials.iter().map(|m| m.role == MaterialRole::Foliage).collect();
@@ -989,8 +983,8 @@ mod tests {
         let shift = |x: f32| [[1.0, 0.0, 0.0, x], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
         let src = PlantSource {
             materials: vec![
-                SourceMaterial { name: "bark".into(), role: MaterialRole::Solid, albedo: String::new(), base_color: [0.4; 3], alpha_cutoff: None, two_sided: false },
-                SourceMaterial { name: "leaf".into(), role: MaterialRole::Foliage, albedo: String::new(), base_color: [0.2, 0.5, 0.1], alpha_cutoff: None, two_sided: true },
+                SourceMaterial { name: "bark".into(), role: MaterialRole::Solid, albedo: String::new(), base_color: [0.4; 3], alpha_cutoff: None, two_sided: false, opacity: None },
+                SourceMaterial { name: "leaf".into(), role: MaterialRole::Foliage, albedo: String::new(), base_color: [0.2, 0.5, 0.1], alpha_cutoff: None, two_sided: true, opacity: None },
             ],
             meshes: vec![to_mesh(&leafy), to_mesh(&branch)],
             prototypes: vec![Prototype { pieces: vec![Piece { mesh: 0, transform: shift(0.3) }, Piece { mesh: 1, transform: IDENTITY }, Piece { mesh: 0, transform: shift(0.7) }] }],
@@ -1049,8 +1043,8 @@ mod tests {
         fine.tri_material = vec![1; fine.tris.len()];
         let src = PlantSource {
             materials: vec![
-                SourceMaterial { name: "bark".into(), role: MaterialRole::Solid, albedo: String::new(), base_color: [0.4; 3], alpha_cutoff: None, two_sided: false },
-                SourceMaterial { name: "leaf".into(), role: MaterialRole::Foliage, albedo: String::new(), base_color: [0.2, 0.5, 0.1], alpha_cutoff: None, two_sided: true },
+                SourceMaterial { name: "bark".into(), role: MaterialRole::Solid, albedo: String::new(), base_color: [0.4; 3], alpha_cutoff: None, two_sided: false, opacity: None },
+                SourceMaterial { name: "leaf".into(), role: MaterialRole::Foliage, albedo: String::new(), base_color: [0.2, 0.5, 0.1], alpha_cutoff: None, two_sided: true, opacity: None },
             ],
             meshes: vec![to_mesh(&fine), to_mesh(&tube(6, 8, 0.01, 0.5))],
             prototypes: vec![Prototype { pieces: vec![Piece { mesh: 0, transform: IDENTITY }, Piece { mesh: 1, transform: IDENTITY }] }],
@@ -1161,7 +1155,7 @@ mod layered_tests {
     fn plant() -> PlantSource {
         let v = |x: f32, y: f32| SourceVertex { position: [x, y, 0.0], normal: [0.0, 0.0, 1.0], uv: [x, y] };
         let quad = SourceMesh { vertices: vec![v(0.0, 0.0), v(0.05, 0.0), v(0.05, 0.05), v(0.0, 0.05)], triangles: vec![[0, 1, 2], [0, 2, 3]], triangle_material: vec![1, 1] };
-        let mat = |name: &str, role| SourceMaterial { name: name.into(), role, albedo: String::new(), base_color: [0.4, 0.5, 0.3], alpha_cutoff: None, two_sided: false };
+        let mat = |name: &str, role| SourceMaterial { name: name.into(), role, albedo: String::new(), base_color: [0.4, 0.5, 0.3], alpha_cutoff: None, two_sided: false, opacity: None };
         PlantSource {
             meshes: vec![quad],
             materials: vec![mat("bark", MaterialRole::Solid), mat("leaf", MaterialRole::Foliage)],

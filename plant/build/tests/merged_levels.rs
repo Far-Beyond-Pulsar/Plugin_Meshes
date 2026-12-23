@@ -170,7 +170,7 @@ fn chains() {
     let mut chains: Vec<Vec<MergedLevel>> = Vec::new();
     for (i, a) in protos.iter().enumerate() {
         let t = std::time::Instant::now();
-        let (levels, report) = prototype_levels(&a.full, &|px| a.drawn(px), &foliage, &opts);
+        let (levels, report) = prototype_levels(&a.full, &|px| a.drawn(px), &foliage, &[], &opts);
         let placed = plant.placements.iter().filter(|p| p.prototype as usize == i).count();
         println!("{name} {i} (x{placed}, {:.1} s): full {}, pieces' coarsest {} @{:.4}; levels {}", t.elapsed().as_secs_f32(), a.full.tris.len(), a.base.tris.len(), a.base_error, levels.iter().map(|l| format!("{}({}b)@{:.4}", l.proto.tris.len(), l.proto.tri_material.iter().filter(|&&m| !foliage[m as usize]).count(), l.error)).collect::<Vec<_>>().join(" "));
         if std::env::var_os("TRIED").is_some() {
@@ -429,7 +429,7 @@ fn stray_bark() {
     };
     let opts = options();
     for (i, a) in protos.iter().enumerate().take(env("PROTOS", 1.0) as usize) {
-        let (levels, tried) = prototype_levels(&a.full, &|px| a.drawn(px), &foliage, &opts);
+        let (levels, tried) = prototype_levels(&a.full, &|px| a.drawn(px), &foliage, &[], &opts);
         let full = role(&a.full, &foliage, false);
         println!("{name} prototype {i}: bark {} of {} triangles", full.tris.len(), a.full.tris.len());
         let at: Vec<usize> = [5.0, 8.0, 12.0, 18.0, 25.0, 40.0, 60.0f32].iter().map(|m| levels.iter().rfind(|l| l.error / opts.acceptance.pixel_error <= m / 1247.0).map_or(0, |l| l.proto.tris.len())).collect();

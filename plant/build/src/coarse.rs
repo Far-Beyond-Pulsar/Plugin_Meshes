@@ -43,7 +43,7 @@ use crate::acceptance::{Acceptance, Coverage};
 use crate::anatomy::{joined, Anatomy, Balance, Recipe};
 use crate::cook::DEFAULT_PIXEL_ERROR;
 use crate::fidelity::{camera_for, compare, render, samples, srgb_to_linear, within_floor, Camera, Fidelity, Image, Light, Placement, Plant, Proto, Vertex, V3};
-use crate::picture::{Reference, Triangles};
+use crate::picture::{Cut, Cutout, Reference, Triangles};
 use crate::report::{GateTry, MergedReport, MergedVerdict};
 use crate::skeleton::{cross, length, sub};
 
@@ -95,10 +95,16 @@ struct Whole<'a> {
     picture: Reference,
     /// The full form's bark alone, and its foliage alone (`None`: it has none).
     roles: [Option<Reference>; 2],
+    /// Per material, what cuts it out.
+    masks: &'a [Option<Cutout>],
     opts: &'a MergeOptions,
 }
 
 impl Whole<'_> {
+    fn cut<'a>(&'a self, form: &'a Proto) -> Cut<'a> {
+        Cut { form, masks: self.masks }
+    }
+
     /// The level of cell size `cell`, covering what the full form does, and its bark and its foliage
     /// each covering what theirs do, but for one factor they share: gathered pieces hide more or
     /// less of the other role than the full form's do. Its foliage is given area by how it faces so
@@ -111,10 +117,10 @@ impl Whole<'_> {
         let mut shared = 1.0f64;
         for _ in 0..AREA_STEPS {
             let level = joined(&parts);
-            let (whole, from) = self.picture.areas(&level);
+            let (whole, from) = self.picture.areas(&self.cut(&level));
             let (mut bark, mut foliage) = (whole, whole);
             if both {
-                let share = |k: usize| self.roles[k].as_ref().map_or(1.0, |r| r.areas(&parts[k]).0 / shared);
+                let share = |k: usize| self.roles[k].as_ref().map_or(1.0, |r| r.areas(&self.cut(&parts[k])).0 / shared);
                 (bark, foliage) = (share(0), share(1));
             }
             let uneven = from.iter().map(|r| (r - whole).abs()).fold(0.0, f64::max);
@@ -163,7 +169,7 @@ impl Whole<'_> {
             }
             let proto = self.level(tried, &mut balance);
             let count = proto.tris.len();
-            let (at, largest) = self.picture.nearest(&proto, accepted);
+            let (at, largest) = self.picture.nearest(&self.cut(&proto), accepted);
             let bent = if self.roles[0].is_some() { self.opts.recipe.bend * tried / self.opts.max_bark_move } else { 0.0 };
             let error = at.map_or(f32::INFINITY, |at| a.pixel_error * at.pixel.max(bent));
             let verdict = match (at, largest) {
@@ -210,17 +216,18 @@ fn by_role(proto: &Proto, foliage: &[bool]) -> [Proto; 2] {
 /// - `drawn_by_pieces(px)`: the triangles the pieces themselves draw, each at the level and the
 ///   thinning density its rules give it, where one unit of the prototype covers `px` pixels. The
 ///   first level kept holds no more where it takes over (module doc).
-/// - `foliage[m]`: whether material `m` is foliage.
+/// - `foliage[m]`: whether material `m` is foliage; `masks[m]`: what cuts it out ([`Cutout::of`]; empty: nothing).
+///   A level covers what the full prototype does with both cut out.
 ///
 /// A level's error may be under the pieces' coarsest errors: from there on the pieces' coarser
 /// levels are never the better choice, and the caller leaves them out ([`pieces_below`]).
-pub fn prototype_levels(full: &Proto, drawn_by_pieces: &dyn Fn(f32) -> f64, foliage: &[bool], opts: &MergeOptions) -> (Vec<MergedLevel>, Vec<MergedReport>) {
+pub fn prototype_levels(full: &Proto, drawn_by_pieces: &dyn Fn(f32) -> f64, foliage: &[bool], masks: &[Option<Cutout>], opts: &MergeOptions) -> (Vec<MergedLevel>, Vec<MergedReport>) {
     if full.tris.is_empty() {
         return (Vec::new(), Vec::new());
     }
-    let Some(picture) = Reference::of(full) else { return (Vec::new(), Vec::new()) };
-    let roles = by_role(full, foliage).map(|p| Reference::of(&p));
-    let whole = Whole { anatomy: Anatomy::of(full, foliage), picture, roles, opts };
+    let Some(picture) = Reference::of(&Cut { form: full, masks }) else { return (Vec::new(), Vec::new()) };
+    let roles = by_role(full, foliage).map(|p| Reference::of(&Cut { form: &p, masks }));
+    let whole = Whole { anatomy: Anatomy::of(full, foliage), picture, roles, masks, opts };
     let pixel_error = opts.acceptance.pixel_error;
     whole.chain(&|count, error| count as f64 <= drawn_by_pieces(pixel_error / error))
 }
@@ -259,12 +266,13 @@ pub fn proxy_levels(prototypes: &[Proto], placements: &[Placement], foliage: &[b
     let along: Vec<V3> = gate_directions().iter().map(|&(yaw, pitch)| camera_for([0.0; 3], 1.0, 1.0, yaw, pitch, LOOK_FOV).forward()).collect();
     let split: Vec<[Proto; 2]> = prototypes.iter().map(|p| by_role(p, foliage)).collect();
     let all: Vec<&Proto> = prototypes.iter().collect();
-    let Some(picture) = Reference::new(&Placed { prototypes: &all, placements }, &along) else { return ProxyLevels::default() };
-    let roles = [0, 1].map(|k| Reference::new(&Placed { prototypes: &split.iter().map(|s| &s[k]).collect::<Vec<_>>(), placements }, &along));
+    let masks = &Cutout::of(materials)[..];
+    let Some(picture) = Reference::new(&Placed { prototypes: &all, placements, masks }, &along) else { return ProxyLevels::default() };
+    let roles = [0, 1].map(|k| Reference::new(&Placed { prototypes: &split.iter().map(|s| &s[k]).collect::<Vec<_>>(), placements, masks }, &along));
     let parts: Vec<Anatomy> = prototypes.par_iter().map(|p| Anatomy::of(p, foliage)).collect();
     let mut anatomy = Anatomy::placed(&parts, placements);
     anatomy.weigh(&along);
-    let whole = Whole { anatomy, picture, roles, opts };
+    let whole = Whole { anatomy, picture, roles, masks, opts };
     let (covering, tried) = whole.chain(&|count, _| count <= PROXY_TRIANGLES);
 
     let full = Plant { protos: prototypes.to_vec(), placements: placements.to_vec(), materials: materials.to_vec() };
@@ -304,17 +312,23 @@ pub fn proxy_levels(prototypes: &[Proto], placements: &[Placement], foliage: &[b
 struct Placed<'a> {
     prototypes: &'a [&'a Proto],
     placements: &'a [Placement],
+    masks: &'a [Option<Cutout>],
 }
 
 impl Triangles for Placed<'_> {
     fn each(&self, to: &mut dyn FnMut([V3; 3])) {
+        self.each_cut(&mut |t, _| to(t));
+    }
+
+    fn each_cut<'a>(&'a self, to: &mut dyn FnMut([V3; 3], Option<([[f32; 2]; 3], &'a Cutout)>)) {
         let mut at: Vec<V3> = Vec::new();
         for pl in self.placements {
             let Some(proto) = self.prototypes.get(pl.proto as usize) else { continue };
             at.clear();
             at.extend(proto.verts.iter().map(|v| crate::skeleton::apply(&pl.m, v.p)));
-            for t in &proto.tris {
-                to(t.map(|i| at[i as usize]));
+            for (t, &m) in proto.tris.iter().zip(&proto.tri_material) {
+                let mask = self.masks.get(m as usize).and_then(Option::as_ref);
+                to(t.map(|i| at[i as usize]), mask.map(|mask| (t.map(|i| proto.verts[i as usize].uv), mask)));
             }
         }
     }
@@ -646,7 +660,7 @@ mod tests {
     }
 
     fn levels_of(p: &Proto, drawn: &dyn Fn(f32) -> f64, opts: &MergeOptions) -> (Vec<MergedLevel>, Vec<MergedReport>) {
-        prototype_levels(p, drawn, &[false, true], opts)
+        prototype_levels(p, drawn, &[false, true], &[], opts)
     }
 
     /// With the cook's own bounds: triangles fall and errors rise strictly along the chain, it ends
@@ -684,6 +698,32 @@ mod tests {
         assert_eq!(again.0.last().unwrap().proto.tris, levels.last().unwrap().proto.tris);
     }
 
+    /// Leaves cut to a round spot, on quads four times the size: a merged level covers what is left of them, not
+    /// the quads.
+    #[test]
+    fn a_cut_out_twigs_levels_cover_what_the_cut_out_leaves() {
+        let mut p = Proto::default();
+        tube(&mut p, 6, 12, 0.01, 2.0, 0);
+        for i in 0..256 {
+            let at = p.verts.len();
+            quad(&mut p, [2.0 * (i as f32 + 0.5) / 256.0, 0.06 + 0.01 * (i % 3) as f32, 0.002 * (i % 5) as f32], 0.02, 1);
+            for (v, uv) in p.verts[at..].iter_mut().zip([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]) {
+                v.uv = uv;
+            }
+        }
+        let texels = (0..32 * 32).map(|i| [1.0, 1.0, 1.0, f32::from(u8::from(((i % 32) as f32 - 15.5).hypot((i / 32) as f32 - 15.5) < 8.0))]).collect();
+        let leaf = Material { albedo: Some(crate::fidelity::Texture { w: 32, h: 32, texels }), alpha_cutoff: Some(0.5), ..Material::default() };
+        let masks = Cutout::of(&[Material::default(), leaf]);
+        assert!(Cut { form: &by_role(&p, &[false, true])[1], masks: &masks }.kept() < 0.3);
+        let (levels, _) = prototype_levels(&p, &|_| f64::MAX, &[false, true], &masks, &MergeOptions::DEFAULT);
+        assert!(levels.len() >= 2);
+        let seen = Reference::of(&Cut { form: &p, masks: &masks }).unwrap();
+        for l in &levels {
+            let area = seen.areas(&Cut { form: &l.proto, masks: &masks }).0;
+            assert!((area - 1.0).abs() < 0.03, "{} triangles: {area}", l.proto.tris.len());
+        }
+    }
+
     /// An error is where the picture passes: at that pixel size the per-piece measure of the
     /// acceptance agrees.
     #[test]
@@ -715,7 +755,7 @@ mod tests {
         assert!(!few.is_empty() && few.len() < all.len(), "{} of {}", few.len(), all.len());
         assert!(few.iter().all(|l| l.proto.tris.len() <= 100), "{report:?}");
         assert!(levels_of(&p, &|_| 0.0, &MergeOptions::DEFAULT).0.is_empty());
-        assert!(prototype_levels(&Proto::default(), &|_| f64::MAX, &[], &MergeOptions::DEFAULT).0.is_empty());
+        assert!(prototype_levels(&Proto::default(), &|_| f64::MAX, &[], &[], &MergeOptions::DEFAULT).0.is_empty());
     }
 
     /// The pieces' levels end below the first merged level; without one they all stay.

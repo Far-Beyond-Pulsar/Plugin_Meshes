@@ -9,7 +9,7 @@
 //!   --pictures      full | grouped | cooked, near, middle and far, as PNG
 //!   --gate          also the 48 cameras of the store's gate
 //!   --threads N     worker threads (default 12)
-//!   --drawn         tune the plant with its textures and cut-outs, not with plain colours
+//!   --uncut         cook as if no leaf were cut out (what a source without opacities gives)
 //!   --vg            also the mesh as ordinary virtual geometry that keeps thin shapes, cut at one pixel
 //!   --whole         group nothing: the plant is one prototype placed once
 //!   --tolerance T   how far a piece's vertices may be from its prototype's, in piece sizes (default 0.06)
@@ -22,9 +22,9 @@
 // A command-line tool outside the engine: it has no virtual file system.
 #![allow(clippy::disallowed_methods)]
 
-use helio_clade_build::cook::{apply, choose, components, cook_asset_drawn, cook_asset_reported, from_asset, roles, CookOptions, Thinning, DEFAULT_PIXEL_ERROR};
+use helio_clade_build::cook::{apply, choose, components, cook_asset_reported, from_asset, roles, CookOptions, Thinning, DEFAULT_PIXEL_ERROR};
 use helio_clade_build::fidelity::{camera_for, compare, quarter_pixel_moved, within_floor, Fidelity, Image, Light, Material, Plant, Resolve, Texture};
-use helio_clade_build::source::from_mesh::{check, flat_plant, source_from_mesh, FlatMesh, Gate, Grouping};
+use helio_clade_build::source::from_mesh::{check, flat_plant, source_from_mesh, surface_of, FlatMesh, Gate, Grouping};
 use helio_clade_build::source::{plant, Shape};
 use helio_clade_format::source::{MaterialRole, SourceMaterial, SourceVertex};
 use serde_json::{json, Value};
@@ -55,7 +55,7 @@ struct Options {
     tolerance: Option<f32>,
     whole: bool,
     vg: bool,
-    drawn: bool,
+    uncut: bool,
     jobs: PathBuf,
 }
 
@@ -71,7 +71,7 @@ fn options() -> Result<Options, String> {
             "--gate" => o.gate = true,
             "--threads" => o.threads = value()?.parse().map_err(|_| "--threads: a number")?,
             "--vg" => o.vg = true,
-            "--drawn" => o.drawn = true,
+            "--uncut" => o.uncut = true,
             "--whole" => o.whole = true,
             "--tolerance" => o.tolerance = Some(value()?.parse().map_err(|_| "--tolerance: a number")?),
             "--only" => o.only = Some(value()?),
@@ -92,26 +92,7 @@ fn texture(path: &Path, mask: Option<(&Path, usize)>) -> Result<Texture, String>
             p.0[3] = mask.get_pixel((u64::from(x) * u64::from(mask.width()) / u64::from(w)) as u32, (u64::from(y) * u64::from(mask.height()) / u64::from(h)) as u32).0[channel];
         }
     }
-    let k = img.width().max(img.height()).div_ceil(1024).max(1);
-    let (w, h) = ((img.width() / k).max(1), (img.height() / k).max(1));
-    let linear: Vec<f32> = (0..256).map(|v| helio_clade_build::fidelity::srgb_to_linear(v as f32 / 255.0)).collect();
-    let n = (k * k) as f32;
-    let texels = (0..w * h)
-        .map(|i| {
-            let mut sum = [0f32; 4];
-            for y in 0..k {
-                for x in 0..k {
-                    let p = img.get_pixel((i % w * k + x).min(img.width() - 1), (i / w * k + y).min(img.height() - 1)).0;
-                    for c in 0..3 {
-                        sum[c] += linear[p[c] as usize];
-                    }
-                    sum[3] += p[3] as f32 / 255.0;
-                }
-            }
-            sum.map(|v| v / n)
-        })
-        .collect();
-    Ok(Texture { w, h, texels })
+    Ok(Texture::from_srgb8(img.as_raw(), img.width(), img.height(), helio_clade_format::source::MAX_OPACITY_SIDE))
 }
 
 fn numbers(f: &Fidelity) -> Value {
@@ -224,18 +205,15 @@ fn one(job: &Value, o: &Options) -> Result<Value, String> {
             }
             _ => None,
         };
-        let mean: [f32; 3] = albedo.as_ref().map_or(tint, |t| std::array::from_fn(|k| {
-            // What a cut-out hides has no say in the leaf's colour.
-            let kept = |x: &&[f32; 4]| cutoff.is_none_or(|c| x[3] >= c);
-            t.texels.iter().filter(kept).map(|x| x[k]).sum::<f32>() / t.texels.iter().filter(kept).count().max(1) as f32 * tint[k]
-        }));
+        let (mean, opacity) = albedo.as_ref().map_or(([1.0; 3], None), |t| surface_of(t, cutoff));
         materials.push(SourceMaterial {
             name: m["name"].as_str().unwrap_or("").to_string(),
             role: if cutoff.is_some() || two_sided { MaterialRole::Foliage } else { MaterialRole::Solid },
             albedo: String::new(),
-            base_color: mean,
+            base_color: std::array::from_fn(|k| mean[k] * tint[k]),
             alpha_cutoff: cutoff,
             two_sided,
+            opacity: opacity.filter(|_| !o.uncut),
         });
         drawn_with.push(Material { albedo, tint, alpha_cutoff: cutoff, hashed_alpha: false });
     }
@@ -258,10 +236,7 @@ fn one(job: &Value, o: &Options) -> Result<Value, String> {
     lap();
     let cpu = process::cpu_seconds();
     let hash = helio_clade_format::fnv1a64(&bytes);
-    let (clade, report) = match o.drawn {
-        true => cook_asset_drawn(&source, hash, &CookOptions::DEFAULT, drawn_with.clone()),
-        false => cook_asset_reported(&source, hash, &CookOptions::DEFAULT),
-    };
+    let (clade, report) = cook_asset_reported(&source, hash, &CookOptions::DEFAULT);
     out["cook_s"] = json!(lap());
     out["cook_cpu_s"] = json!(process::cpu_seconds() - cpu);
     out["tuning"] = json!(format!("{:?}", clade.tuning));

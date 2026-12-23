@@ -23,18 +23,19 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use helio_clade_format::cooked::Clade;
-use helio_clade_format::source::{Affine, MaterialRole, Piece, Placement, PlantSource, Prototype, SourceError, SourceMaterial, SourceMesh, SourceVertex, IDENTITY};
+use helio_clade_format::source::{Affine, MaterialRole, Opacity, Piece, Placement, PlantSource, Prototype, SourceError, SourceMaterial, SourceMesh, SourceVertex, IDENTITY};
 use rayon::prelude::*;
 
 use super::{plant, Shape};
 use crate::cook::{apply, choose, from_asset, roles, Thinning, DEFAULT_PIXEL_ERROR};
-use crate::fidelity::{camera_for, compare, quarter_pixel_moved, within_floor, Fidelity, Light, Material, Plant, Proto, Resolve, Vertex, View};
+use crate::fidelity::{camera_for, compare, quarter_pixel_moved, within_floor, Fidelity, Light, Material, Plant, Proto, Resolve, Texture, Vertex, View, V3};
 
 /// What a derived source must be made again for: a change of [`source_from_mesh`], of the gate's
 /// defaults ([`Gate::plan`]) or of the grouping it is given (`helio_vg_build::group_parts` and its
 /// `PartsOptions::plant_source`) raises it, and every stored derived source, and every recorded failure, is then
 /// stale. A change of the cook raises `crate::cook::COOK_REVISION`, which a stored one also carries.
-pub const DERIVE_REVISION: u32 = 2;
+/// 3: a material holds its opacity and its texture's mean colour.
+pub const DERIVE_REVISION: u32 = 3;
 
 /// The fewest triangles a repeated part needs to be a prototype of its own, placed once a member: a
 /// cluster's worth. A placement in view takes rows of its own and at least one cluster of the cull whatever
@@ -243,10 +244,31 @@ pub fn source_from_mesh(mesh: &FlatMesh<'_>, materials: Vec<SourceMaterial>, gro
     Ok((source, stats))
 }
 
-/// The materials both sides of the gate are drawn with: each source material's base colour, no
-/// texture (the cook reads none; a cut-out leaf is drawn whole on both sides alike).
+/// The materials the cook and its gates draw every form of a plant with: each source material's base colour, cut
+/// out by its opacity where the source holds it (a source without: the leaf is drawn whole on both sides alike).
 pub fn gate_materials(materials: &[SourceMaterial]) -> Vec<Material> {
-    materials.iter().map(|m| Material { tint: m.base_color, ..Material::default() }).collect()
+    materials
+        .iter()
+        .map(|m| {
+            let cut = m.alpha_cutoff.and(m.opacity.as_ref());
+            Material {
+                tint: m.base_color,
+                albedo: cut.map(|o| Texture { w: o.width, h: o.height, texels: o.alpha.iter().map(|&a| [1.0, 1.0, 1.0, f32::from(a) / 255.0]).collect() }),
+                alpha_cutoff: cut.and(m.alpha_cutoff),
+                ..Material::default()
+            }
+        })
+        .collect()
+}
+
+/// What a source material holds of its base colour `texture`, at most [`MAX_OPACITY_SIDE`] a side: its mean colour
+/// where it is there, and its opacity when `cutoff` cuts any of it.
+pub fn surface_of(texture: &Texture, cutoff: Option<f32>) -> (V3, Option<Opacity>) {
+    let kept = |x: &&[f32; 4]| cutoff.is_none_or(|c| x[3] >= c);
+    let n = texture.texels.iter().filter(kept).count();
+    let mean = std::array::from_fn(|k| (texture.texels.iter().filter(kept).map(|x| f64::from(x[k])).sum::<f64>() / n.max(1) as f64) as f32);
+    let opacity = (n < texture.texels.len()).then(|| Opacity { width: texture.w, height: texture.h, alpha: texture.texels.iter().map(|x| (x[3] * 255.0).round() as u8).collect() });
+    (mean, opacity)
 }
 
 /// `mesh` as the measure's plant of one placement.
@@ -406,8 +428,8 @@ mod tests {
 
     fn materials() -> Vec<SourceMaterial> {
         vec![
-            SourceMaterial { name: "bark".into(), role: MaterialRole::Solid, albedo: String::new(), base_color: [0.3, 0.2, 0.1], alpha_cutoff: None, two_sided: false },
-            SourceMaterial { name: "leaf".into(), role: MaterialRole::Foliage, albedo: String::new(), base_color: [0.2, 0.5, 0.1], alpha_cutoff: Some(0.5), two_sided: true },
+            SourceMaterial { name: "bark".into(), role: MaterialRole::Solid, albedo: String::new(), base_color: [0.3, 0.2, 0.1], alpha_cutoff: None, two_sided: false, opacity: None },
+            SourceMaterial { name: "leaf".into(), role: MaterialRole::Foliage, albedo: String::new(), base_color: [0.2, 0.5, 0.1], alpha_cutoff: Some(0.5), two_sided: true, opacity: None },
         ]
     }
 
