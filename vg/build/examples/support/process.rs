@@ -23,7 +23,7 @@ mod sys {
     }
 
     #[link(name = "kernel32")]
-    extern "system" {
+    unsafe extern "system" {
         pub fn GetCurrentProcess() -> *mut c_void;
         pub fn GetProcessTimes(process: *mut c_void, created: *mut u64, exited: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
         pub fn GlobalMemoryStatusEx(machine: *mut Machine) -> i32;

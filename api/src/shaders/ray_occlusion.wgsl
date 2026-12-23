@@ -107,8 +107,10 @@ fn mesh_ray_through_from(ray: SceneRay, seed: u32, cull: vec2<u32>, drawn: f32) 
     var candidates = 0u;
     var start = 0.0;
     var stopped = ray.t_max;
+    // Outside the loop: a query declared in one is zeroed each time round, which
+    // the HLSL writer has no value for.
+    var q: ray_query;
     for (var restart = 0u; restart <= MESH_RAY_RESTARTS; restart++) {
-        var q: ray_query;
         rayQueryInitialize(&q, acc_struct, RayDesc(MESH_RAY_FIRST_HIT | select(0u, MESH_RAY_FORCE_NON_OPAQUE, by_space), cull.x, start, ray.t_max, ray.origin, ray.dir));
         var through = vec3<f32>(1.0);
         var cut_outs = 0u;
