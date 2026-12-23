@@ -178,8 +178,7 @@ pub(crate) struct InstancedMeshHost {
     shadow_revision: u64,
     rebuild_asked: bool,
     findings: Findings,
-    /// With whether some instances are past the most that are traced.
-    reported: Option<(MeshSetReport, bool)>,
+    reported: Option<Reported>,
     rays: Arc<RaySets>,
     /// What moves or hides an object, and the objects the sets stand on with everything
     /// above them.
@@ -250,6 +249,10 @@ impl InstancedMeshHost {
         stats.add_named(stats::SET_SHADOW_TRIANGLES, u64::from(report.shadow_triangles) * 64);
         stats.add_named(stats::SET_SHADOW_TRIANGLES_LIMIT, u64::from(limits.shadow_triangles) * 64);
         stats.add_named(stats::SET_INSTANCES_LIMIT, u64::from(limits.instances));
+        stats.add_named(stats::SET_CLASSIC_TRIANGLES, u64::from(report.classic_triangles) * 64);
+        stats.add_named(stats::SET_CLASSIC_TRIANGLES_LIMIT, u64::from(limits.classic_triangles) * 64);
+        stats.add_named(stats::SET_RAY_INSTANCES, self.rays.traced.load(std::sync::atomic::Ordering::Relaxed) as u64);
+        stats.add_named(stats::SET_RAY_INSTANCES_LIMIT, self.rays.most as u64);
     }
 
     /// The sets as the ray-traced scene needs them.
@@ -346,10 +349,11 @@ impl InstancedMeshHost {
         }
         // What a frame drew is no finding, and changes with every step.
         let untraced = self.rays.beyond.load(std::sync::atomic::Ordering::Relaxed);
-        let report = MeshSetReport { shadow_triangles: 0, drawn: 0, clusters: 0, triangles: 0, ..self.link.report() };
-        if self.reported != Some((report, untraced)) {
-            self.reported = Some((report, untraced));
-            self.findings.update(&report, untraced.then_some(self.rays.most), self.sets.values());
+        let report = MeshSetReport { shadow_triangles: 0, classic_triangles: 0, drawn: 0, clusters: 0, triangles: 0, ..self.link.report() };
+        let now = (report, self.link.limits(), untraced.then_some(self.rays.most));
+        if self.reported != Some(now) {
+            self.reported = Some(now);
+            self.findings.update(now, self.sets.values());
         }
     }
 
@@ -970,7 +974,7 @@ impl Drop for Findings {
 }
 
 impl Findings {
-    fn update<'a>(&mut self, report: &MeshSetReport, traced: Option<usize>, sets: impl Iterator<Item = &'a Set>) {
+    fn update<'a>(&mut self, (report, limits, traced): Reported, sets: impl Iterator<Item = &'a Set>) {
         let mut found: std::collections::BTreeMap<String, Finding> = Default::default();
         let mut add = |key: String, severity, title: &str, detail: String, subject: String| {
             let finding = Finding::new(key.clone(), Category::Project, severity, title).detail(detail).subject(subject);
@@ -1011,7 +1015,8 @@ impl Findings {
                 );
             }
         }
-        let mut lost = |key: &str, count: u32, title: &str, detail: &str| {
+        let millions = |units: u32| f64::from(units) * 64.0 / 1e6;
+        let mut lost = |key: &str, count: u32, title: &str, detail: String| {
             if count > 0 {
                 // To a power of two: the count changes with the view, the finding should not.
                 add(key.to_owned(), Severity::Warning, title, format!("About {}{detail}", count.next_power_of_two()), String::new());
@@ -1021,23 +1026,32 @@ impl Findings {
             "lost",
             report.lost,
             "Mesh instances not drawn: too many are visible",
-            " visible instances found no room on the graphics card. Give the sets a draw distance, or raise Most Instances Drawn in \
-             the project's Mesh Instances settings.",
+            format!(
+                " visible instances found no room on the graphics card. Give the sets a draw distance, or raise Most Instances \
+                 Drawn (now {}) in the project's Mesh Instances settings.",
+                limits.instances
+            ),
         );
         lost(
             "classic",
             report.over_budget,
             "Mesh instances not drawn: too many triangles",
-            " visible instances are past the triangle budget of sets drawn without virtual geometry. Turn virtual geometry \
-             on for their meshes, give the sets a draw distance, or raise Triangles Without Virtual Geometry in the project's \
-             Mesh Instances settings.",
+            format!(
+                " visible instances are past the triangle budget of sets drawn without virtual geometry. Turn virtual geometry \
+                 on for their meshes, give the sets a draw distance, or raise Triangles Without Virtual Geometry (now {} \
+                 million) in the project's Mesh Instances settings.",
+                millions(limits.classic_triangles)
+            ),
         );
         lost(
             "shadow",
             report.shadow_lost,
             "Mesh instances cast no shadow: too many triangles",
-            " instances are past the shadow maps' triangle budget. Give the sets a draw \
-             distance, turn off their shadows, or raise Shadow Triangles in the project's Mesh Instances settings.",
+            format!(
+                " instances are past the shadow maps' triangle budget. Give the sets a draw distance, turn off their shadows, \
+                 or raise Shadow Triangles (now {} million) in the project's Mesh Instances settings.",
+                millions(limits.shadow_triangles)
+            ),
         );
         if let Some(most) = traced {
             add(
@@ -1046,26 +1060,31 @@ impl Findings {
                 "Some mesh instances are not ray traced",
                 format!(
                     "Reflections and other traced light see the {most} mesh instances that look largest. If one is missing, \
-                     raise Instances in Ray Tracing in the project's Mesh Instances settings."
+                     raise Instances in Ray Tracing (now {most}) in the project's Mesh Instances settings."
                 ),
                 String::new(),
             );
         }
         if report.shadow_texels > 0 {
-            add(
-                "small casters".to_owned(),
-                Severity::Warning,
-                "Small mesh instances share shadows: too many triangles",
-                format!(
-                    "A shadow map would draw more triangles than its budget, so of the instances under {} of its texels only \
-                     some cast a shadow, that wide, for the others too: about {} do not in the fullest shadow map. If it \
-                     shows, give the sets a draw distance, turn off their shadows, or raise Shadow Triangles in the \
-                     project's Mesh Instances settings.",
-                    report.shadow_texels,
-                    report.shadow_left_out.next_power_of_two()
-                ),
-                String::new(),
+            let (texels, others) = (report.shadow_texels, report.shadow_left_out.next_power_of_two());
+            let (title, what) = if limits.share_shadows {
+                (
+                    "Small mesh instances share shadows: too many triangles",
+                    format!("only some of the instances under {texels} of its texels cast a shadow, that wide, for the others too"),
+                )
+            } else {
+                (
+                    "Small mesh instances cast no shadow: too many triangles",
+                    format!("the instances under {texels} of its texels cast no shadow (Share Shadows of Small Instances is off)"),
+                )
+            };
+            let detail = format!(
+                "A shadow map would draw more triangles than its budget, so {what}: about {others} are left out of the fullest \
+                 one. If it shows, give the sets a draw distance, turn off their shadows, or raise Shadow Triangles (now {} \
+                 million) in the project's Mesh Instances settings.",
+                millions(limits.shadow_triangles)
             );
+            add("small casters".to_owned(), Severity::Warning, title, detail, String::new());
         }
         let found: Vec<Finding> = found.into_values().collect();
         if found != self.published {
@@ -1074,6 +1093,10 @@ impl Findings {
         }
     }
 }
+
+/// What the findings are made of: what the passes report, the limits they kept to, and the most
+/// instances traced when some are left out for it.
+type Reported = (MeshSetReport, helio_mesh_api::MeshSetLimits, Option<usize>);
 
 /// Publishes the sets' rows, writing only what changed.
 pub(crate) struct InstancedMeshPublisher {

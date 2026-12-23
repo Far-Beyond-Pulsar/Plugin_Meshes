@@ -642,6 +642,7 @@ impl RenderPass for MeshSetCullPass {
                 (report.clusters, report.triangles) = (read[word::CLUSTERS], read[word::TRIANGLES]);
                 report.lost = lost;
                 report.over_budget = over;
+                report.classic_triangles = read[word::CLASSIC_TRIANGLES].min(view.cull.classic_triangles);
             });
         }
         self.buffers = view.cull.buffers.clone();

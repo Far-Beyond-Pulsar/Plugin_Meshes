@@ -155,6 +155,8 @@ pub struct MeshSetReport {
     /// Instances that found every row taken and were not drawn, with the rows
     /// at the most they may grow to.
     pub lost: u32,
+    /// Triangles drawn without virtual geometry, in units of 64.
+    pub classic_triangles: u32,
     /// Classic instances past the triangle budget.
     pub over_budget: u32,
     /// Shadow casters past theirs though only the widest were left.

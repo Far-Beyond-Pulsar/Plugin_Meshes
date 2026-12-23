@@ -15,7 +15,7 @@
 //! shines on what a ray finds it from; it is no light that is sampled.
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 
 use glam::{DMat4, DVec3, Mat3, Mat4, Vec3};
@@ -36,6 +36,8 @@ pub(crate) struct RaySets {
     pub(crate) most: usize,
     /// Whether the last gathering left some out for that.
     pub(crate) beyond: AtomicBool,
+    /// How many it kept.
+    pub(crate) traced: AtomicUsize,
     pub(crate) sets: Vec<RaySet>,
 }
 
@@ -261,6 +263,7 @@ fn nearest(sets: &RaySets, eye: DVec3, traces: &impl Fn(f64, f64) -> bool) -> Ve
     found.sort_by(|a, b| b.0.total_cmp(&a.0));
     sets.beyond.store(all > taken || found.len() > sets.most, Ordering::Relaxed);
     found.truncate(sets.most);
+    sets.traced.store(found.len(), Ordering::Relaxed);
     found.into_iter().map(|(_, near)| near).collect()
 }
 
@@ -291,6 +294,7 @@ mod tests {
             revision: 1,
             most: 4096,
             beyond: AtomicBool::default(),
+            traced: AtomicUsize::default(),
             sets: vec![RaySet {
                 placements: Arc::new(placements),
                 mesh: Entity::DANGLING,

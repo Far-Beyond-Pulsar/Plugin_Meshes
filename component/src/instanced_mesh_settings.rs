@@ -33,7 +33,7 @@ pub static MESH_INSTANCES: Group = Group {
             "Limits",
             (65_536, 4_194_304),
             1_048_576,
-            "The most mesh instances one frame draws; one with several materials counts once for each. Memory grows only as a scene needs it, 240 bytes each; too low and instances are missing",
+            "The most mesh instances one frame draws; one with several materials counts once for each. Memory grows only as a scene needs it, 240 bytes each: about 240 MiB for as many as the default allows; too low and instances are missing",
         ))),
         advanced(live(number(
             "classic_triangles",

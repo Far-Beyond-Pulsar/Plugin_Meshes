@@ -287,6 +287,25 @@ fn classic_list(device: &wgpu::Device, queue: &wgpu::Queue, scene: &Scene, rever
     }
 }
 
+/// `mesh_instances.max_instances` and `mesh_instances.classic_triangles`: less of either draws less.
+#[test]
+fn a_lower_limit_draws_fewer() {
+    let Some((device, queue)) = gpu() else { return };
+    let scene_of = |clusters| scene(&device, scattered(200_000, 120.0), clusters, 0.0);
+    let run = |clusters: bool, limits: MeshSetLimits| {
+        let mut cull = SetCull::new(&device);
+        cull.limit(&device, limits);
+        scene_of(clusters).run(&device, &queue, &mut cull, 6)
+    };
+    let shipped = MeshSetLimits::default();
+    let few = MeshSetLimits { instances: 20_000, ..shipped };
+    let [all, less] = [shipped, few].map(|limits| run(true, limits));
+    assert!(less[word::DRAWN] < all[word::DRAWN], "{less:?} of {all:?}");
+    let light = MeshSetLimits { classic_triangles: 1_000, ..shipped };
+    let [all, less] = [shipped, light].map(|limits| run(false, limits));
+    assert!(less[word::DRAWN] < all[word::DRAWN], "{less:?} of {all:?}");
+}
+
 #[test]
 fn what_finds_no_room_is_counted_and_the_rest_is_drawn() {
     let Some((device, queue)) = gpu() else { return };

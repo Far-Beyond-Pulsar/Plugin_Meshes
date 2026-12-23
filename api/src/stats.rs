@@ -98,6 +98,14 @@ pub const SET_SHADOW_TRIANGLES: &str = "meshes.set_shadow_triangles";
 pub const SET_SHADOW_TRIANGLES_LIMIT: &str = "meshes.set_shadow_triangles_limit";
 /// The most instances of the sets a frame draws (`mesh_instances.max_instances`).
 pub const SET_INSTANCES_LIMIT: &str = "meshes.set_instances_limit";
+/// The triangles of the sets drawn without virtual geometry, and the most a
+/// frame draws (`mesh_instances.classic_triangles`).
+pub const SET_CLASSIC_TRIANGLES: &str = "meshes.set_classic_triangles";
+pub const SET_CLASSIC_TRIANGLES_LIMIT: &str = "meshes.set_classic_triangles_limit";
+/// The instances of the sets traced light sees, and the most
+/// (`mesh_instances.ray_instances`).
+pub const SET_RAY_INSTANCES: &str = "meshes.set_ray_instances";
+pub const SET_RAY_INSTANCES_LIMIT: &str = "meshes.set_ray_instances_limit";
 /// Bytes of the virtual-geometry fallbacks the engine world's meshes hold on
 /// the GPU (their classic stand-ins: drawn while virtual geometry is not,
 /// and by shadows and rays), and of the full classic geometry they replaced
