@@ -905,6 +905,35 @@ fn fallback_geometry(
     lod: &helio_vg_stream::ProxyLodCpu,
     full_sections: &[MeshSection],
 ) -> MeshGeometry {
+    let (vertices, indices, ranges) = cut_geometry(lod, full_sections.len());
+    MeshGeometry {
+        key: MeshGeometryKey(key),
+        vertices: vertices.into(),
+        indices: indices.into(),
+        sections: with_ranges(full_sections, &ranges),
+    }
+}
+
+/// `sections` with the first index and index count of each replaced.
+fn with_ranges(sections: &[MeshSection], ranges: &[[u32; 2]]) -> Vec<MeshSection> {
+    let empty = std::iter::repeat(&[0, 0]);
+    sections
+        .iter()
+        .zip(ranges.iter().chain(empty))
+        .map(|(section, &[first_index, index_count])| MeshSection {
+            first_index,
+            index_count,
+            material_slot: section.material_slot,
+        })
+        .collect()
+}
+
+/// The cut's vertices and indices, and the first index and index count of each
+/// of the mesh's `sections`.
+fn cut_geometry(
+    lod: &helio_vg_stream::ProxyLodCpu,
+    sections: usize,
+) -> (Vec<PackedVertex>, Vec<u32>, Vec<[u32; 2]>) {
     let vertices: Vec<PackedVertex> = lod
         .positions
         .iter()
@@ -932,24 +961,13 @@ fn fallback_geometry(
         .collect();
     // Cluster material slots are section ordinals (the build's
     // `tri_material`); a mesh without sections has one implicit section.
-    let sections = full_sections
-        .iter()
-        .enumerate()
-        .map(|(ordinal, section)| {
-            let part = lod.sections.iter().find(|p| p.material == ordinal as u32);
-            MeshSection {
-                first_index: part.map_or(0, |p| p.first_index),
-                index_count: part.map_or(0, |p| p.index_count),
-                material_slot: section.material_slot,
-            }
+    let ranges = (0..sections as u32)
+        .map(|ordinal| {
+            let part = lod.sections.iter().find(|p| p.material == ordinal);
+            part.map_or([0, 0], |p| [p.first_index, p.index_count])
         })
         .collect();
-    MeshGeometry {
-        key: MeshGeometryKey(key),
-        vertices: vertices.into(),
-        indices: lod.indices.as_slice().into(),
-        sections,
-    }
+    (vertices, lod.indices.clone(), ranges)
 }
 
 /// The fallback of the mesh file at `path`, cut as the asset is loaded (on a
@@ -978,9 +996,30 @@ pub(crate) fn load_fallback(
         .filter(|e| e.is_finite())
         .unwrap_or(settings.fallback_relative_error)
         .clamp(lo, hi);
-    let source = load_stored(&Store::Embedded(path.to_path_buf()), content)?;
-    let proxy = helio_vg_stream::build_proxy(&source, &ProxyOptions::fallback(error), None).ok()?;
-    let geometry = fallback_geometry(fallback_key(content, error), proxy.lods.first()?, sections);
+    let settings = format!("{content:032x} {:08x}", error.to_bits());
+    let request = pulsar_scenedb::DerivedRequest {
+        kind: "vg_fallback",
+        source: path,
+        settings: &settings,
+        // The cut follows the cluster format; the low byte counts changes of the cut itself.
+        version: FORMAT_VERSION << 8 | 1,
+    };
+    let stored = crate::stored_geometry::derive(&request, || {
+        let source = load_stored(&Store::Embedded(path.to_path_buf()), content)?;
+        let proxy =
+            helio_vg_stream::build_proxy(&source, &ProxyOptions::fallback(error), None).ok()?;
+        let (vertices, indices, ranges) = cut_geometry(proxy.lods.first()?, sections.len());
+        Some(crate::stored_geometry::Made { vertices, indices, ranges })
+    })?;
+    // It is uploaded next, by a thread that must not wait for the disk.
+    stored.vertices.touch();
+    stored.indices.touch();
+    let geometry = MeshGeometry {
+        key: MeshGeometryKey(fallback_key(content, error)),
+        vertices: stored.vertices,
+        indices: stored.indices,
+        sections: with_ranges(sections, &stored.ranges),
+    };
     Some((Arc::new(geometry), error))
 }
 

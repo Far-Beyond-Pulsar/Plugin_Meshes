@@ -247,16 +247,56 @@ pub fn open_asset(path: &Path) -> Option<(MeshAssetFile, u128)> {
     if let Some(mapped) = map_asset(path) {
         return Some(mapped);
     }
-    let (asset, id, version) = read_asset_file(path)?;
-    let asset = MeshAssetFile::from(asset);
-    // Not one of a game's packs, which is no file to rewrite.
-    #[cfg(feature = "prepare")]
-    if version < VERSION_MAPPABLE && engine_fs::virtual_fs::open_disk_file(path).is_some() {
-        let bytes = asset.vertices.heap_bytes() + asset.indices.heap_bytes();
-        crate::old_mesh_files::read_into_memory(path, bytes as u64);
+    let (asset, id, _) = read_asset_file(path)?;
+    Some((asset.into(), id))
+}
+
+/// The `.mesh` at `path`, whose geometry is not in the file as it is used (an
+/// older version, or vertices without a UV), converted once into the project's
+/// derived-data cache and mapped from there (`stored_geometry`): the file stays
+/// as it is. `None` for a small mesh, a v1 file (it is rewritten, for its id)
+/// and one that is no file on the disk.
+pub fn open_converted(path: &Path) -> Option<(MeshAssetFile, u128)> {
+    /// Less geometry than this is not worth a cache file.
+    const WORTH_A_FILE: u64 = 1 << 20;
+    let mut disk = engine_fs::virtual_fs::open_disk_file(path)?;
+    let layout = Layout::read(&mut disk)?;
+    let id = layout.content_id?;
+    if layout.metadata_start - layout.vertex_start < WORTH_A_FILE {
+        return None;
     }
-    #[cfg(not(feature = "prepare"))]
-    let _ = version;
+    let request = pulsar_scenedb::DerivedRequest {
+        kind: "mesh_geometry",
+        source: path,
+        settings: "",
+        version: 1,
+    };
+    let stored = crate::stored_geometry::derive(&request, || {
+        let (mut asset, ..) = read_asset_file(path)?;
+        ensure_uv0(&mut asset.geometry);
+        Some(crate::stored_geometry::Made {
+            vertices: asset.geometry.vertices,
+            indices: asset.geometry.indices,
+            ranges: Vec::new(),
+        })
+    })?;
+    // The file was replaced between the two reads.
+    if (stored.vertices.len(), stored.indices.len()) != (layout.vertices, layout.indices) {
+        return None;
+    }
+    let (sections, material_slots, settings) = layout.read_metadata(&mut disk)?;
+    let bounds = match layout.bounds {
+        Some(bounds) => bounds,
+        None => MeshLocalBounds::from_vertices(&stored.vertices)?,
+    };
+    let asset = MeshAssetFile {
+        vertices: stored.vertices,
+        indices: stored.indices,
+        sections,
+        material_slots,
+        bounds,
+        settings,
+    };
     Some((asset, id))
 }
 
@@ -286,6 +326,14 @@ pub fn map_asset(path: &Path) -> Option<(MeshAssetFile, u128)> {
         settings,
     };
     Some((asset, layout.content_id?))
+}
+
+/// Whether `path` is a file on the disk in a version that cannot be mapped.
+#[cfg(feature = "prepare")]
+pub(crate) fn is_old_file(path: &Path) -> bool {
+    engine_fs::virtual_fs::open_disk_file(path)
+        .and_then(|mut file| Layout::read(&mut file))
+        .is_some_and(|layout| layout.version < VERSION_MAPPABLE)
 }
 
 /// What a `.mesh` is written from.

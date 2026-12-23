@@ -47,30 +47,56 @@ pub fn load_mesh_asset_upload(path: &Path) -> Option<crate::mesh_cache::MeshAsse
     if !is_native(path) {
         return load_source(path);
     }
+    read_native(path).map(|(asset, ..)| asset)
+}
+
+/// The native mesh at `path` in memory, its content id and its version.
+fn read_native(path: &Path) -> Option<(crate::mesh_cache::MeshAssetUpload, u128, u32)> {
     let (mut asset, id, version) = crate::mesh_cache::read_asset_file(path)?;
     note_native(path, id, version);
     // Meshes baked before UV fallback existed still show UV materials
     // (the file's stored bytes stay as baked).
     crate::mesh_cache::ensure_uv0(&mut asset.geometry);
-    Some(asset)
+    Some((asset, id, version))
 }
 
 /// [`load_mesh_asset_upload`] for a reader that shares the geometry rather than
 /// changes it, and the content id of a native mesh (0 for others): a native
-/// mesh of the current version is mapped, and takes no memory until it is read.
+/// mesh is mapped (an older version from its converted geometry in the project's
+/// cache), and takes no memory until it is read.
 pub fn open_mesh_asset(path: &Path) -> Option<(crate::mesh_cache::MeshAssetFile, u128)> {
     if is_native(path) {
         // Reads the vertices up to the first with a UV: the first, in nearly every mesh.
         if let Some((asset, id)) = crate::mesh_cache::map_asset(path)
             .filter(|(asset, _)| !crate::mesh_cache::lacks_uv0(&asset.vertices))
+            .or_else(|| crate::mesh_cache::open_converted(path))
         {
             crate::mesh_cache::prime_content_id_cache(path, id);
+            note_memory(path, &asset);
             return Some((asset, id));
         }
+        let (asset, id, _) = read_native(path)?;
+        let asset = asset.into();
+        note_memory(path, &asset);
+        return Some((asset, id));
     }
     let asset = load_mesh_asset_upload(path)?;
     let id = crate::mesh_cache::content_id_for_path(path).unwrap_or(0);
     Some((asset.into(), id))
+}
+
+/// A native mesh was opened: one held in memory only because of its file's
+/// format is told of (`old_mesh_files`), not one of a game's packs.
+fn note_memory(path: &Path, asset: &crate::mesh_cache::MeshAssetFile) {
+    #[cfg(feature = "prepare")]
+    {
+        let bytes = asset.vertices.heap_bytes() + asset.indices.heap_bytes();
+        if bytes > 0 && crate::mesh_cache::is_old_file(path) {
+            crate::old_mesh_files::read_into_memory(path, bytes as u64);
+        }
+    }
+    #[cfg(not(feature = "prepare"))]
+    let _ = (path, asset);
 }
 
 /// Whether `path` names an engine-native baked mesh (`.mesh`), produced at

@@ -106,6 +106,7 @@ mod small_vg_findings;
 mod old_mesh_files;
 #[cfg(feature = "gpu")]
 pub mod skin_cache;
+mod stored_geometry;
 #[cfg(feature = "gpu")]
 pub mod vg_settings;
 #[cfg(feature = "gpu")]

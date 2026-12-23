@@ -1269,6 +1269,50 @@ mod tests {
         v5
     }
 
+    /// An older file is converted once, into the project's cache, and mapped
+    /// from there; the file itself is not touched. A changed file is converted
+    /// again.
+    #[test]
+    fn an_older_mesh_is_mapped_from_the_cache_and_its_file_stays() {
+        let dir = std::env::temp_dir().join(format!("mesh-converted-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("m.mesh");
+        let mut asset = triangle_asset();
+        let first = asset.geometry.vertices[0];
+        asset.geometry.vertices.resize(40_000, first);
+        for (at, vertex) in asset.geometry.vertices.iter_mut().enumerate() {
+            vertex.position = [at as f32, 1.0, 2.0];
+            vertex.tex_coords0 = [0.5, at as f32];
+            vertex.set_bitangent_sign(-1.0);
+        }
+        asset.bounds = MeshLocalBounds::from_geometry(&asset.geometry).unwrap();
+        let old = as_v5(&encode_asset_with_vgeo(&asset, 9, Some(b"clusters")));
+        std::fs::write(&path, &old).unwrap();
+        assert!(open_converted(&dir.join("none.mesh")).is_none());
+
+        pulsar_scenedb::set_derived_cache_dir(Some(dir.join("derived")));
+        for _ in 0..2 {
+            let (mesh, id) = crate::mesh_files::open_mesh_asset(&path).unwrap();
+            assert_eq!(id, 9);
+            assert_eq!(mesh.vertices.is_mapped(), cfg!(windows));
+            assert_eq!(mesh.indices.is_mapped(), cfg!(windows));
+            assert_eq!(&*mesh.vertices, &asset.geometry.vertices[..]);
+            assert_eq!(&*mesh.indices, &asset.geometry.indices[..]);
+            assert_eq!(mesh.sections, asset.sections);
+            assert_eq!(mesh.bounds, asset.bounds);
+        }
+        assert_eq!(pulsar_scenedb::derived_stats().misses, 1);
+        assert_eq!(std::fs::read(&path).unwrap(), old);
+
+        asset.geometry.vertices.push(first);
+        let changed = as_v5(&encode_asset_with_vgeo(&asset, 10, None));
+        std::fs::write(&path, changed).unwrap();
+        let (mesh, id) = crate::mesh_files::open_mesh_asset(&path).unwrap();
+        assert_eq!((id, mesh.vertices.len()), (10, 40_001));
+        drop(mesh);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A placed mesh reads the file: a rewrite of it (settings, cluster data, a
     /// reimport) leaves what is already loaded as it was, and an older file
     /// becomes mappable without losing anything.

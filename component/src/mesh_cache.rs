@@ -44,7 +44,12 @@ mod model_import;
 pub use model_import::*;
 
 use file::Layout;
-pub use file::{MeshAssetFile, map_asset, open_asset, read_asset_file, read_metadata, upgrade_asset};
+#[cfg(feature = "prepare")]
+pub(crate) use file::is_old_file;
+pub use file::{
+    MeshAssetFile, map_asset, open_asset, open_converted, read_asset_file, read_metadata,
+    upgrade_asset,
+};
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

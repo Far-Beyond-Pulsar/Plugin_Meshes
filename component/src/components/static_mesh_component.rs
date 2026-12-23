@@ -323,7 +323,7 @@ impl LoadedMesh {
             .map(|slot| slot.name.len())
             .sum::<usize>();
         let fallback = self.fallback.as_ref().map_or(0, |(geometry, _)| {
-            std::mem::size_of_val(&*geometry.vertices) + std::mem::size_of_val(&*geometry.indices)
+            geometry.vertices.heap_bytes() + geometry.indices.heap_bytes()
         });
         geometry
             .saturating_add(fallback)
