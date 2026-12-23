@@ -27,7 +27,7 @@ struct Faces {
 @group(0) @binding(1) var<storage, read> shadow_matrices: array<LightMatrix>;
 @group(0) @binding(2) var<storage, read> sets: array<MeshSetRow>;
 @group(0) @binding(3) var<storage, read> records: array<MeshInstanceRecord>;
-@group(0) @binding(4) var<storage, read> entries: array<vec2<u32>>;
+@group(0) @binding(4) var<storage, read> entries: array<vec4<u32>>;
 @group(0) @binding(5) var<storage, read> sections: array<StaticObjectRow>;
 
 struct SetShadowVertex {
@@ -46,7 +46,9 @@ fn vs_main(
     let entry = entries[slot];
     let s = sets[entry.y >> 11u];
     let m = mesh_set_object(s.object, params.origin) * mesh_record_matrix(records[entry.x]);
-    return SetShadowVertex(shadow_matrices[params.each[(entry.y >> 8u) & 7u].face].mat * (m * vec4<f32>(position, 1.0)), uv,
+    // A caster that stands for narrower ones left out is drawn larger, about its middle.
+    let at = mix((s.mesh_min + s.mesh_max) * 0.5, position, bitcast<f32>(entry.z));
+    return SetShadowVertex(shadow_matrices[params.each[(entry.y >> 8u) & 7u].face].mat * (m * vec4<f32>(at, 1.0)), uv,
         sections[s.section_first + (entry.y & 255u)].material_slot);
 }
 

@@ -16,7 +16,7 @@ pub static MESH_INSTANCES: Group = Group {
         "Shadows",
         (1.0, 200.0, 1.0),
         24.0,
-        "The most triangles, in millions, that mesh instances draw into one shadow map. Past it, the shadows of the smallest instances are left out. Higher keeps more shadows; a shadow map is drawn again when the light, the camera's surroundings or the instances change, and takes longer then",
+        "The most triangles, in millions, that mesh instances draw into one shadow map. Past it, some of the smallest instances cast a larger shadow for the others. Higher keeps finer shadows; a shadow map is drawn again when the light, the camera's surroundings or the instances change, and takes longer then",
     )))],
 };
 

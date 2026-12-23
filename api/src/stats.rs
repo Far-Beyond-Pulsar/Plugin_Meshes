@@ -89,7 +89,7 @@ pub const SET_CLUSTERS_DRAWN: &str = "meshes.set_clusters_drawn";
 pub const SET_TRIANGLES_DRAWN: &str = "meshes.set_triangles_drawn";
 /// Casters of the sets the shadow face that leaves most out leaves out to hold
 /// its triangle budget (`mesh_instances.shadow_triangles`), and the texels
-/// under which it leaves them out.
+/// under which it draws only some, enlarged to stand for the rest.
 pub const SET_CASTERS_LEFT_OUT: &str = "meshes.set_casters_left_out";
 pub const SET_CASTER_TEXELS: &str = "meshes.set_caster_texels";
 /// Bytes of the virtual-geometry fallbacks the engine world's meshes hold on

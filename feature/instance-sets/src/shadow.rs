@@ -109,7 +109,7 @@ const SKIPS_STATIC: u32 = 16;
 const FULL_TILE: f32 = 1024.0;
 /// Texels of a local light's face a caster has to span.
 const LOCAL_MIN_TEXELS: f32 = 0.5;
-/// The most casters and draws of them a face lists (8 bytes each).
+/// The most casters and draws of them a batch lists (16 bytes each).
 const MAX_ENTRIES: u32 = 1 << 22;
 
 struct Buffers {
@@ -140,10 +140,10 @@ impl Buffers {
             work: made("Mesh Set Casters Work", (word::COUNT + FACES * word::CLASSES) as u32, 4),
             dispatch: made("Mesh Set Casters Dispatch", 8, 4),
             kept_cells: made("Mesh Set Casters Cells", cells, 4 * FACES as u64),
-            kept: made("Mesh Set Casters Kept", instances, 8),
+            kept: made("Mesh Set Casters Kept", instances, 16),
             lists: made("Mesh Set Casters Ranges", groups, 16 * FACES as u64),
             out_draws: made("Mesh Set Casters Draws", draws, DRAW_INDEXED_INDIRECT_STRIDE * FACES as u64),
-            out_entries: made("Mesh Set Casters Entries", entries, 8),
+            out_entries: made("Mesh Set Casters Entries", entries, 16),
         }
     }
 
@@ -342,7 +342,7 @@ impl MeshSetShadowPass {
         let (mut instances, mut entries) = (self.buffers.instances, self.buffers.entries);
         if let Some((words, faces)) = self.counters.take() {
             let most = |at: usize| words.chunks_exact(word::COUNT).map(|batch| batch[at]).max().unwrap_or(0);
-            let limit = stages::rows_bound(device, 8).min(MAX_ENTRIES);
+            let limit = stages::rows_bound(device, 16).min(MAX_ENTRIES);
             instances = grown(instances, most(word::KEPT), limit);
             entries = grown(entries, most(word::ENTRIES_ASKED), limit);
             if instances != self.buffers.instances || entries != self.buffers.entries {

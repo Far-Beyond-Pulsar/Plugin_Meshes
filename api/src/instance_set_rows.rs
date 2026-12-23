@@ -159,8 +159,8 @@ pub struct MeshSetReport {
     pub over_budget: u32,
     /// Shadow casters past theirs though only the widest were left.
     pub shadow_lost: u32,
-    /// Shadow-map texels under which the face that leaves most casters out leaves them out to
-    /// hold that budget; 0: every face holds without.
+    /// Shadow-map texels under which the face that leaves most casters out draws only some, as
+    /// wide as that, to hold that budget; 0: every face holds without.
     pub shadow_texels: u32,
     /// How many that face leaves out.
     pub shadow_left_out: u32,

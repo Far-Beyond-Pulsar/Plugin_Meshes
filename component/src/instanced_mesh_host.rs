@@ -1026,18 +1026,18 @@ impl Findings {
             "shadow",
             report.shadow_lost,
             "Mesh instances cast no shadow: too many triangles",
-            " instances are past the shadow maps' triangle budget; the smallest are left out. Give the sets a draw \
+            " instances are past the shadow maps' triangle budget. Give the sets a draw \
              distance or turn off their shadows.",
         );
         if report.shadow_texels > 0 {
             add(
                 "small casters".to_owned(),
                 Severity::Warning,
-                "Small mesh instances cast no shadow: too many triangles",
+                "Small mesh instances share shadows: too many triangles",
                 format!(
-                    "A shadow map would draw more triangles than its budget, so instances under {} of its texels, and \
-                     some up to four times as wide, are left out, the same ones every frame: about {} in the fullest shadow \
-                     map. Give the sets a draw distance, turn off their shadows, or raise Shadow Triangles in the \
+                    "A shadow map would draw more triangles than its budget, so of the instances under {} of its texels only \
+                     some cast a shadow, that wide, for the others too: about {} do not in the fullest shadow map. If it \
+                     shows, give the sets a draw distance, turn off their shadows, or raise Shadow Triangles in the \
                      project's Mesh Instances settings.",
                     report.shadow_texels,
                     report.shadow_left_out.next_power_of_two()
