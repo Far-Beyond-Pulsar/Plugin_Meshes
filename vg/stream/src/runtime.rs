@@ -50,6 +50,9 @@ pub struct VgRuntimeSettings {
     /// The most the page pool may take, in MiB; 0: as much as the card has free
     /// ([`crate::pool_size`], from [`VgRuntime::set_card_memory`]).
     pub page_budget_mb: u32,
+    /// How long a page nobody wants keeps its place while the pool may still grow; `None`: until
+    /// the pool is at its limit.
+    pub keep_unseen: Option<std::time::Duration>,
     /// Pages of 128 KiB uploaded a frame at the most (root pages come on top).
     pub page_uploads: u32,
     /// While the views need more pages than the pool may hold, `tau_px` rises for all meshes alike
@@ -89,6 +92,7 @@ impl Default for VgRuntimeSettings {
             prefetch_factor: 2.0,
             tile_density_limit: helio_vg_format::DEFAULT_TILE_DENSITY_LIMIT,
             page_budget_mb: 0,
+            keep_unseen: None,
             page_uploads: 16,
             coarsest_tau_px: None,
             max_visible_clusters: 4_194_304,
@@ -465,6 +469,7 @@ impl VgRuntime {
             }
         }
         store.set_uploads_per_frame(settings.page_uploads);
+        store.set_keep(settings.keep_unseen);
         store.set_device_polling(owns_device);
         store.after_submit();
         store.update();
@@ -475,12 +480,14 @@ impl VgRuntime {
 
     /// The card's memory as the system accounts it now (`None`: it cannot be
     /// read). A host reads it about once a second; it decides the pool's limit
-    /// while the settings name none.
+    /// while the settings name none, and whether a larger pool fits.
     pub fn set_card_memory(&self, card: Option<CardMemory>) {
         let mut state = lock(&self.0.state);
-        let Some((pool, most)) = state.store.as_ref().map(|s| (s.pool_bytes(), s.pool_ceiling_bytes())) else {
+        let Some(store) = state.store.as_mut() else {
             return;
         };
+        store.set_card_free(card.map(|card| card.budget.saturating_sub(card.used)));
+        let (pool, most) = (store.pool_bytes(), store.pool_ceiling_bytes());
         let now = state.automatic.unwrap_or(crate::pool_size::FLOOR);
         state.automatic = Some(crate::pool_size::automatic(now, card, pool, most));
     }

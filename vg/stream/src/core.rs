@@ -322,10 +322,35 @@ impl StoreCore {
         self.asked
     }
 
+    /// Every root page, in the pool or not.
+    pub fn root_pages(&self) -> u32 {
+        self.sched.pinned_roots()
+    }
+
+    /// See [`PageScheduler::set_room`].
+    pub fn set_slot_room(&mut self, slots: u32, held: bool, old: Option<u64>) {
+        self.sched.set_room(slots, held, old);
+    }
+
+    /// See [`PageScheduler::blocked`].
+    pub fn blocked(&self) -> bool {
+        self.sched.blocked()
+    }
+
+    /// See [`PageScheduler::full_at`].
+    pub fn full_at(&self) -> u32 {
+        self.sched.full_at()
+    }
+
+    /// See [`PageScheduler::kept_since`].
+    pub fn kept_since(&self, old: u64) -> u32 {
+        self.sched.kept_since(old)
+    }
+
     /// One step of "Coarser When Memory Is Full" ([`crate::pressure`]), the error raised at most
     /// `most` times (1: off). Returns the factor on the asked-for error.
     pub fn step_pressure(&mut self, most: f32) -> f32 {
-        let (roots, limit) = (self.sched.pinned_roots(), self.sched.slot_limit());
+        let (roots, limit) = (self.sched.pinned_roots(), self.sched.full_at());
         self.pressure.step(&self.demand, roots, limit, most);
         self.pressure.raise()
     }
@@ -754,6 +779,39 @@ mod tests {
             assert!(slot == PAGE_NOT_RESIDENT || slot < 3);
         }
         assert_eq!(c.set_slot_limit(8).1, vec![]);
+    }
+
+    /// The view turns away and back before the time is up: nothing is loaded again. The same with
+    /// "Load Only What Is in View", which leaves the pages it turned from out of the demand; only
+    /// after the time do they make room.
+    #[test]
+    fn what_was_seen_a_moment_ago_is_not_loaded_again() {
+        for left_out in [0, 6] {
+            let mut c = StoreCore::new(cfg(12), 32);
+            let r = c.register(Arc::new(FakeSource::new(9, 20, 1))).unwrap();
+            let look = |c: &mut StoreCore, pages: std::ops::Range<u32>, frames: u32| {
+                let mut loaded = Vec::new();
+                for _ in 0..frames {
+                    let wanted = pages.clone().map(|p| (r.page_base + p, 1)).collect();
+                    c.ingest(&Feedback { wanted, left_out });
+                    loaded.extend(c.update().uploads.iter().map(|u| u.page - r.page_base));
+                }
+                loaded.sort_unstable();
+                loaded
+            };
+            c.set_slot_room(12, false, Some(0));
+            c.update();
+            assert_eq!(look(&mut c, 1..7, 10), (1..7).collect::<Vec<_>>());
+            // Away: five others fit beside the root and the six, the next finds no place.
+            assert_eq!(look(&mut c, 7..13, 30).len(), 5);
+            assert!(c.blocked(), "it asks for room");
+            assert_eq!(look(&mut c, 1..7, 10), vec![], "back in time");
+            // Away for longer than the time: the first six are old now.
+            let away = c.frame;
+            c.set_slot_room(12, false, Some(away));
+            assert_eq!(look(&mut c, 7..13, 10).len(), 1);
+            assert!(!c.blocked());
+        }
     }
 
     #[test]

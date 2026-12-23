@@ -136,6 +136,12 @@ pub const VG_COPIES_COARSER: &str = "meshes.vg_copies_coarser";
 pub const VG_DETAIL_BYTES: &str = "meshes.vg_detail_bytes";
 pub const VG_DETAIL_LIMIT_BYTES: &str = "meshes.vg_detail_limit_bytes";
 pub const VG_DETAIL_WANTED_BYTES: &str = "meshes.vg_detail_wanted_bytes";
+/// The video memory taken for it; how much of the loaded detail no view needs now (Keep Recently Seen
+/// Detail); and the size it would take if that fitted on the card beside the present one while it is
+/// copied (0: it does, or none is needed).
+pub const VG_DETAIL_BUFFER_BYTES: &str = "meshes.vg_detail_buffer_bytes";
+pub const VG_DETAIL_UNSEEN_BYTES: &str = "meshes.vg_detail_unseen_bytes";
+pub const VG_DETAIL_UNFIT_BYTES: &str = "meshes.vg_detail_unfit_bytes";
 /// Pages of detail (128 KiB each) the views ask for, loading ahead included, and those left out
 /// because only parts outside the view want them (Load Only What Is in View; 0 while it is off).
 pub const VG_DETAIL_PAGES_ASKED: &str = "meshes.vg_detail_pages_asked";

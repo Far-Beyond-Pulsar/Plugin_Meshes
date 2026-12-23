@@ -37,26 +37,30 @@ struct Short {
     unread: bool,
     /// The limit is the largest one buffer of the device holds.
     at_most: bool,
+    /// Full below its limit: a larger pool would gain little or not fit while it is copied.
+    held: bool,
 }
 
 /// `stats` as a shortage: something visible waits for a full pool, or everything was made visibly
 /// coarser so that it fits (`drawn`, the error in force, is well over the `asked` one).
 fn short(stats: &VgPoolStats, asked: f32, drawn: f32, automatic: bool, unread: bool) -> Option<Short> {
-    let waits = stats.resident_pages >= stats.slot_limit && stats.waiting_error >= NOTABLE;
+    let full_at = stats.full_at.unwrap_or(stats.slot_limit);
+    let waits = stats.resident_pages >= full_at && stats.waiting_error >= NOTABLE;
     let raised = drawn >= asked * NOTABLE;
     if !waits && !raised {
         return None;
     }
     let mib = |pages: u32| (u64::from(pages) * u64::from(PAGE_BYTES)).div_ceil(1 << 20) as u32;
     Some(Short {
-        limit_mib: mib(stats.slot_limit),
+        limit_mib: mib(full_at),
         wanted_mib: mib(stats.wanted_pages),
         error: if waits { stats.waiting_error * drawn } else { drawn },
         asked,
         raised,
         automatic,
         unread: automatic && unread,
-        at_most: stats.slot_limit >= stats.slot_ceiling,
+        at_most: stats.full_at.is_none() && stats.slot_limit >= stats.slot_ceiling,
+        held: stats.full_at.is_some(),
     })
 }
 
@@ -64,6 +68,7 @@ fn finding(short: &Short) -> Finding {
     let group = VIRTUAL_GEOMETRY.title;
     let setting = VIRTUAL_GEOMETRY.setting("page_budget_mb").map_or("Detail Memory", |s| s.label);
     let what = match (short.at_most, short.automatic) {
+        _ if short.held => "and takes no more: while it grows, the old and the new one are in video memory together, which does not fit now or gains too little. Free video memory elsewhere, or raise Shape Error, which asks for less".to_owned(),
         (true, _) => "more than one buffer on this card can hold; raise Shape Error, which asks for less".to_owned(),
         (_, true) if short.unread => format!("the least it takes on automatic, because this card does not say how much memory is free. Set {setting} yourself, or raise Shape Error, which asks for less"),
         (_, true) => format!("all the card has free (it is on automatic). Free video memory elsewhere, set {setting} yourself, or raise Shape Error, which asks for less"),
@@ -156,7 +161,7 @@ impl DetailMemory {
         let now = Instant::now();
         let settings = runtime.settings();
         let automatic = settings.page_budget_mb == 0;
-        if automatic && self.read.is_none_or(|at| now.duration_since(at) >= READ_EVERY) {
+        if self.read.is_none_or(|at| now.duration_since(at) >= READ_EVERY) {
             self.read = Some(now);
             let card = card_memory::read(device);
             self.unread = card.is_none();
@@ -171,6 +176,9 @@ impl DetailMemory {
         frame.add_named(stats::VG_DETAIL_BYTES, pool.resident_bytes);
         frame.add_named(stats::VG_DETAIL_LIMIT_BYTES, bytes(pool.slot_limit));
         frame.add_named(stats::VG_DETAIL_WANTED_BYTES, bytes(pool.wanted_pages));
+        frame.add_named(stats::VG_DETAIL_BUFFER_BYTES, pool.pool_buffer_bytes);
+        frame.add_named(stats::VG_DETAIL_UNSEEN_BYTES, pool.resident_bytes.saturating_sub(bytes(pool.wanted_pages)));
+        frame.add_named(stats::VG_DETAIL_UNFIT_BYTES, pool.unfit_bytes);
         frame.add_named(stats::VG_DETAIL_PAGES_ASKED, u64::from(pool.asked_pages));
         frame.add_named(stats::VG_DETAIL_PAGES_LEFT_OUT, u64::from(pool.left_out_pages));
         frame.add_named(
@@ -207,6 +215,15 @@ mod tests {
         assert!(short(&VgPoolStats { waiting_error: 1.4, ..full() }, 1.33, 1.33, true, false).is_none(), "nobody sees it");
         let short = short(&full(), 1.5, 1.5, false, false).unwrap();
         assert_eq!((short.limit_mib, short.wanted_mib, short.error), (512, 2048, 12.0));
+    }
+
+    #[test]
+    fn a_pool_that_cannot_grow_is_short_below_its_limit() {
+        let held = VgPoolStats { slot_limit: 8192, full_at: Some(4096), ..full() };
+        assert!(short(&VgPoolStats { full_at: None, ..held }, 1.5, 1.5, true, false).is_none(), "it may grow");
+        let short = short(&held, 1.5, 1.5, true, false).unwrap();
+        assert_eq!(short.limit_mib, 512);
+        assert!(finding(&short).detail.contains("takes no more"));
     }
 
     #[test]

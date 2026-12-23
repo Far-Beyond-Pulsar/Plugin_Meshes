@@ -643,6 +643,55 @@ fn single_phase_matches_the_reference_over_taus_and_residencies() {
     }
 }
 
+/// A page the cut needs is asked for together with every page above it, down from the root: the
+/// demand counts whole paths, so a pool of its size can hold them.
+#[test]
+fn a_needed_page_is_asked_for_with_its_parents() {
+    let Some(g) = gpu() else {
+        return;
+    };
+    let s = scene(false);
+    let r = upload(&g, &s);
+    let mut core = VgCullCore::new(
+        &g.device,
+        VgCullConfig {
+            two_phase_occlusion: false,
+            initial_bin_capacity: 4096,
+            tile_density_limit: 0.0,
+            ..Default::default()
+        },
+    );
+    let mut paths = 0;
+    for tau in [0.01f32, 0.5, 2.0, 6.0, 20.0] {
+        core.config.tau_px = tau;
+        flush_history(&g, &mut core, &r);
+        set_camera(&g, &r, [31.0, 0.0, 300.0]);
+        r.reset_feedback(&g);
+        begin(&g, &mut core, &r);
+        run_phase(&g, &mut core, &r, 0);
+        let words = read_words(&g, &r.feedback, u64::from(r.layout.words));
+        let needed: BTreeSet<u32> = feedback::decode(&words, r.page_count)
+            .wanted
+            .iter()
+            .filter(|&&(_, class)| class >= feedback::CLASS_NEEDED)
+            .map(|&(page, _)| page)
+            .collect();
+        for &page in &needed {
+            // The clusters simplified from this page lie in the pages above it.
+            for &cluster in &s.dag.produced_by[page as usize] {
+                let Some(parent) = s.dag.consumer_group[cluster as usize] else {
+                    continue;
+                };
+                if parent as usize != s.dag.root_group() {
+                    paths += 1;
+                    assert!(needed.contains(&parent), "tau {tau}: page {page} without {parent}");
+                }
+            }
+        }
+    }
+    assert!(paths > 0);
+}
+
 /// Close to one end of a mesh, `ask_in_view` leaves out the finest pages of what lies outside the
 /// view and says how many; a margin brings back those beside it; the default asks for all.
 #[test]

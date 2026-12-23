@@ -196,6 +196,14 @@ pub static VIRTUAL_GEOMETRY: Group = Group {
             0,
             "The most video memory loaded detail may take; only what the view needs is used. Too little and meshes stay coarse, evenly over the picture. 0: automatic, what the card has free, but at least 512. At most about 2,000 on any card",
         ))),
+        advanced(live(number(
+            "keep_seen_seconds",
+            "Keep Recently Seen Detail (seconds)",
+            MEMORY,
+            (0.0, 600.0, 1.0),
+            0.0,
+            "How long detail that is no longer in use stays in video memory before other detail may take its place. A short time takes less memory; turning back later shows it coarse for a moment. 0: no time, it stays until Detail Memory is full",
+        ))),
         advanced(live(toggle(
             "coarser_when_full",
             "Coarser When Memory Is Full",
@@ -255,6 +263,9 @@ pub struct VirtualGeometrySettings {
     /// The most resident cluster pages may take, in MiB; 0: automatic
     /// (`helio_vg_stream::pool_size`).
     pub page_budget_mb: u32,
+    /// How long detail nobody wants keeps its place while the pool may still grow; 0: until the
+    /// pool is at its limit (`helio_vg_stream::VgRuntimeSettings::keep_unseen`).
+    pub keep_seen_seconds: f32,
     /// Raise the error of everything drawn while the views need more than the pool holds
     /// (`helio_vg_stream::pressure`), up to `coarser_limit` display pixels.
     pub coarser_when_full: bool,
@@ -326,6 +337,7 @@ impl VirtualGeometrySettings {
             prefetch_factor: f("prefetch_factor"),
             tile_density_limit: f("tile_density_limit"),
             page_budget_mb: n("page_budget_mb"),
+            keep_seen_seconds: f("keep_seen_seconds"),
             page_uploads: n("page_uploads"),
             coarser_when_full: settings.bool("coarser_when_full"),
             coarser_limit: f("coarser_limit"),
@@ -391,6 +403,7 @@ impl VirtualGeometrySettings {
             mb => mb.max(Self::LEAST_PAGE_BUDGET_MB),
         };
         self.coarser_limit = held("coarser_limit", self.coarser_limit).max(self.tau_pixels);
+        self.keep_seen_seconds = held("keep_seen_seconds", self.keep_seen_seconds);
         self.page_uploads = held("page_uploads", self.page_uploads as f32) as u32;
         self.swap_budget_ms = held("swap_budget_ms", self.swap_budget_ms as f32) as u32;
         self.max_visible_clusters = self
@@ -418,6 +431,7 @@ mod tests {
         assert_eq!(s.prefetch_factor, 2.0);
         assert_eq!(s.tile_density_limit, helio_vg_format::DEFAULT_TILE_DENSITY_LIMIT);
         assert_eq!((s.page_budget_mb, s.page_uploads), (0, 16), "automatic");
+        assert_eq!(s.keep_seen_seconds, 0.0, "kept until the pool is full, as before the setting");
         assert_eq!((s.coarser_when_full, s.coarser_limit), (false, 16.0));
         assert_eq!(s.max_visible_clusters, 4_194_304);
         assert!(s.two_phase_occlusion && s.fit_cut_outs && !s.keep_thin_shapes);

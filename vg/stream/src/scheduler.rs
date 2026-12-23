@@ -120,6 +120,14 @@ pub struct SchedulerStats {
 pub struct PageScheduler {
     cfg: SchedulerConfig,
     limit: u32,
+    /// Slots it may use of its limit ([`Self::set_room`]).
+    room: u32,
+    /// It gets no more than `room`: full there as it is at its limit.
+    held: bool,
+    /// Below the limit only pages wanted last before this frame give up their place; `None`: none.
+    old: Option<u64>,
+    /// See [`Self::blocked`].
+    blocked: bool,
     capacity: u32,
     grow_chunk: u32,
     free: Vec<u32>,
@@ -144,6 +152,10 @@ impl PageScheduler {
         Self {
             cfg,
             limit: slot_limit,
+            room: u32::MAX,
+            held: false,
+            old: None,
+            blocked: false,
             capacity,
             grow_chunk: grow_chunk.max(1),
             free: (0..capacity).rev().collect(),
@@ -166,6 +178,38 @@ impl PageScheduler {
     }
     pub fn slot_limit(&self) -> u32 {
         self.limit
+    }
+    /// Let the pool grow to `slots` of its limit. Until it is `held` there, a
+    /// page gives up its place only if it was wanted last before frame `old`
+    /// (`None`: never); where none is that old, the pool is [`Self::blocked`].
+    /// Slots it already has stay.
+    pub fn set_room(&mut self, slots: u32, held: bool, old: Option<u64>) {
+        (self.room, self.held, self.old) = (slots, held, old);
+    }
+    /// A page the cut needs found no place in the last plan, or, in a pool held
+    /// below its limit, only another page's.
+    pub fn blocked(&self) -> bool {
+        self.blocked
+    }
+    /// Slots at which the pool is full.
+    pub fn full_at(&self) -> u32 {
+        if self.held {
+            self.limit.min(self.room)
+        } else {
+            self.limit
+        }
+    }
+    /// Pages in the pool that would stay if it gave up what was wanted last before frame `old`.
+    pub fn kept_since(&self, old: u64) -> u32 {
+        let stays = |page: &u32| {
+            let st = &self.pages[page];
+            st.root || st.dependents > 0 || st.last_wanted() >= old
+        };
+        self.slots.iter().flatten().filter(|page| stays(page)).count() as u32
+    }
+    /// Whether the pool may still get more slots.
+    fn grows(&self) -> bool {
+        self.capacity < self.limit.min(self.room)
     }
     pub fn slot_of(&self, page: u32) -> Option<u32> {
         self.pages.get(&page).and_then(|p| p.slot)
@@ -288,16 +332,25 @@ impl PageScheduler {
         }
     }
 
+    /// Whether a page of `class` may take the place of one of `rank` that was wanted last at
+    /// frame `last`: by age while the pool may still grow, by [`Self::may_replace`] once it is full.
+    fn gives_way(&self, class: Option<u8>, rank: u8, last: u64) -> bool {
+        if class.is_none() || self.capacity >= self.full_at() {
+            return self.may_replace(class, rank);
+        }
+        rank == 0 && self.old.is_some_and(|old| last < old)
+    }
+
     /// Whether [`Self::acquire_slot`] could succeed, so that nothing is read
     /// from disk for a page that has nowhere to go.
     fn has_room(&self, frame: u64, class: Option<u8>, victims: &mut Option<Victims>) -> bool {
-        if !self.free.is_empty() || self.capacity < self.limit {
+        if !self.free.is_empty() || self.grows() {
             return true;
         }
         victims
             .get_or_insert_with(|| self.victims(frame))
             .peek()
-            .is_some_and(|&Reverse((rank, ..))| self.may_replace(class, rank))
+            .is_some_and(|&Reverse((rank, last, _))| self.gives_way(class, rank, last))
     }
 
     /// A slot for a page of `class` (`None`: a root) that needs `deps` to stay.
@@ -308,8 +361,8 @@ impl PageScheduler {
         deps: &[u32],
         victims: &mut Option<Victims>,
     ) -> Option<(u32, Option<u32>)> {
-        if self.free.is_empty() && self.capacity < self.limit {
-            let new_cap = (self.capacity + self.grow_chunk).min(self.limit);
+        if self.free.is_empty() && self.grows() {
+            let new_cap = (self.capacity + self.grow_chunk).min(self.limit.min(self.room));
             self.free.extend((self.capacity..new_cap).rev());
             self.slots.resize(new_cap as usize, None);
             self.capacity = new_cap;
@@ -327,7 +380,7 @@ impl PageScheduler {
             if self.pages.get(&page).is_none_or(|s| s.dependents > 0) {
                 continue;
             }
-            if !self.may_replace(class, rank) {
+            if !self.gives_way(class, rank, last) {
                 spared.push(Reverse((rank, last, page)));
                 break None;
             }
@@ -338,6 +391,7 @@ impl PageScheduler {
             break Some(page);
         };
         heap.extend(spared);
+        self.blocked |= page.is_some() && self.capacity < self.limit && self.held;
         let taken = page.map(|page| (self.evict(page, frame, &mut heap), Some(page)));
         *victims = Some(heap);
         taken
@@ -480,6 +534,7 @@ impl PageScheduler {
     ) -> Vec<Upload<T>> {
         let mut out: Vec<Upload<T>> = Vec::new();
         let mut victims: Option<Victims> = None;
+        self.blocked = false;
 
         // Roots first.
         let roots: Vec<u32> = self
@@ -552,9 +607,12 @@ impl PageScheduler {
             // Dependencies first: every prefix of the chain is itself upward
             // closed, so stopping part way keeps the invariant.
             for p in chain {
-                if (out.len() - first) as u32 >= max_uploads
-                    || !self.has_room(frame, Some(class), &mut victims)
-                {
+                if (out.len() - first) as u32 >= max_uploads {
+                    break 'cands;
+                }
+                if !self.has_room(frame, Some(class), &mut victims) {
+                    // What is only loaded ahead waits, unless the pool keeps everything.
+                    self.blocked |= self.capacity < self.limit && (class >= CLASS_NEEDED || self.old.is_none());
                     break 'cands;
                 }
                 match fetch(p) {
@@ -843,6 +901,93 @@ mod tests {
         let slot = s.remove_page(2).unwrap();
         s.want(9, 1, 2);
         assert_eq!(s.plan(2, 8, 8, ready)[0].slot, slot);
+    }
+
+    /// A pool that may still grow gives up only what was unseen for long enough, the longest first,
+    /// and asks for room where nothing is.
+    #[test]
+    fn below_its_limit_a_pool_gives_up_only_old_pages() {
+        let mut s = PageScheduler::new(Default::default(), 1, 2, 16);
+        s.set_room(4, false, Some(0));
+        for p in 0..4 {
+            s.want(p, 1, 1 + u64::from(p));
+        }
+        assert_eq!(s.plan(4, 8, 8, ready).len(), 4);
+        s.want(9, 5, 100);
+        assert!(s.plan(100, 8, 8, ready).is_empty() && s.blocked(), "none is old");
+        // Pages 0 and 1 were seen last before frame 3.
+        s.set_room(4, false, Some(3));
+        s.want(9, 1, 101);
+        assert_eq!(s.plan(101, 8, 8, ready)[0].evicted, Some(0));
+        assert!(!s.blocked());
+        assert_eq!((s.slot_capacity(), s.kept_since(3)), (4, 3));
+        // Kept for good: more room, or nothing.
+        s.set_room(4, false, None);
+        s.want(10, 0, 102);
+        assert!(s.plan(102, 8, 8, ready).is_empty() && s.blocked());
+        s.set_room(6, false, None);
+        assert_eq!(s.plan(102, 8, 8, ready)[0].evicted, None);
+        assert_eq!(s.slot_capacity(), 6);
+    }
+
+    /// Held below its limit, a pool is full: the page wanted least gives way as at the limit.
+    #[test]
+    fn a_held_pool_replaces_pages_and_says_that_it_would_grow() {
+        let mut s = PageScheduler::new(Default::default(), 4, 2, 16);
+        for p in 0..4 {
+            s.want(p, 1, 1);
+        }
+        s.set_room(4, true, None);
+        assert_eq!(s.plan(1, 8, 8, ready).len(), 4);
+        assert!(!s.blocked());
+        s.want(9, 1, 100);
+        assert_eq!(s.plan(100, 8, 8, ready)[0].evicted, Some(0));
+        assert!(s.blocked());
+        assert_eq!((s.full_at(), s.slot_limit()), (4, 16));
+    }
+
+    /// A camera that moves on and never turns back, at two frame rates. With no time everything seen
+    /// stays until the pool is at its limit; with one the pool stays near what the views want.
+    #[test]
+    fn a_moving_camera_fills_the_pool_only_without_a_time() {
+        use crate::pool_size::{Ages, Ask, Growth};
+        use std::time::Duration;
+        const PAGE: u64 = helio_vg_format::PAGE_BYTES as u64;
+        const LIMIT: u32 = 6000;
+        // 1,200 pages are wanted, 240 others every second.
+        let run = |fps: u32, keep: Option<Duration>| {
+            let mut s = PageScheduler::new(Default::default(), 64, 256, LIMIT);
+            let (mut growth, mut ages) = (Growth::default(), Ages::default());
+            for frame in 1..=u64::from(50 * fps) {
+                let first = (frame * 240 / u64::from(fps)) as u32;
+                for page in first..first + 1200 {
+                    s.want(page, 1, frame);
+                }
+                let now = Duration::from_secs_f64(frame as f64 / f64::from(fps));
+                let old = keep.map(|keep| ages.mark(now, frame, keep));
+                let room = growth.step(Ask {
+                    wanted: 1200 * PAGE,
+                    most: u64::from(LIMIT) * PAGE,
+                    blocked: s.blocked(),
+                    keeps_all: keep.is_none(),
+                    ..Ask::default()
+                });
+                s.set_room((room / PAGE) as u32, growth.held(), old);
+                s.plan(frame, 16, 64, ready);
+                assert!(!growth.held());
+                if keep.is_none() && s.slot_capacity() < LIMIT {
+                    assert_eq!(s.stats().evictions, 0, "below the limit nothing leaves");
+                }
+            }
+            assert_eq!(s.stats().waiting_pages, 0);
+            s.slot_capacity()
+        };
+        assert_eq!(run(60, None), LIMIT);
+        for fps in [30, 60] {
+            assert_eq!(run(fps, Some(Duration::from_secs(1))), 2048);
+            // 1,200 and what five seconds bring do not fit 2,048: a quarter more does.
+            assert_eq!(run(fps, Some(Duration::from_secs(5))), 3072);
+        }
     }
 
     #[test]

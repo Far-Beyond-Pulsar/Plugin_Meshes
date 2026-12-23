@@ -7,10 +7,12 @@ const NODE_BYTES: u64 = std::mem::size_of::<helio_vg_format::GpuHierarchyNode>()
 
 use crate::core::*;
 use crate::feedback::{self, FeedbackLayout};
+use crate::pool_size::{self, Ages, Ask, Growth};
 use crate::source::VgeoSource;
 use helio_vg_format::*;
 use std::sync::mpsc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 const USAGE: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE
     .union(wgpu::BufferUsages::COPY_DST)
@@ -65,20 +67,20 @@ impl GrowBuf {
     }
     /// Grow to at least `needed` bytes (geometric), recording the copy of the
     /// old contents into `copies` when `keep` (the caller submits it before it
-    /// writes the new buffer). It doubles, up to `most` bytes while those are
-    /// enough. Returns whether the buffer was replaced.
+    /// writes the new buffer). It takes `aim` bytes, or doubles where that is
+    /// `None`. Returns whether the buffer was replaced.
     fn ensure(
         &mut self,
         device: &wgpu::Device,
         copies: &mut Option<wgpu::CommandEncoder>,
         needed: u64,
-        most: u64,
+        aim: Option<u64>,
         keep: bool,
     ) -> bool {
         if needed <= self.size {
             return false;
         }
-        let new_size = needed.max((self.size * 2).min(most)).next_multiple_of(4);
+        let new_size = needed.max(aim.unwrap_or(self.size * 2)).next_multiple_of(4);
         let new = Self::make(device, self.label, new_size);
         if keep {
             copies
@@ -121,6 +123,12 @@ pub struct VgPoolStats {
     pub slot_limit: u32,
     /// The most slots the device can bind in one buffer, whatever the limit.
     pub slot_ceiling: u32,
+    /// Slots at which the pool is full: its limit, or fewer where growing on
+    /// would gain little or not fit on the card ([`crate::pool_size::Growth`]).
+    pub full_at: Option<u32>,
+    /// The buffer the pool would take if it fitted on the card beside the
+    /// present one, in bytes (0: it does, or none is needed).
+    pub unfit_bytes: u64,
     /// Pages the views need as of the last readback, in the pool or not, and
     /// every root page.
     pub wanted_pages: u32,
@@ -172,6 +180,17 @@ pub struct VgAssetStore {
     slot_ceiling: u32,
     /// The limit last asked for ([`Self::set_pool_limit`]), in slots.
     asked_slots: u32,
+    growth: Growth,
+    /// What the pool may hold now, in bytes: the last [`Growth::step`].
+    room: u64,
+    /// How long a page nobody wants keeps its place below the limit ([`Self::set_keep`]).
+    keep: Option<Duration>,
+    /// `keep` got another time: give back what is older once one is.
+    trims: bool,
+    ages: Ages,
+    started: Instant,
+    /// What the card has free ([`Self::set_card_free`]).
+    card_free: Option<u64>,
 }
 
 fn make_staging(device: &wgpu::Device, bytes: u64) -> wgpu::Buffer {
@@ -256,6 +275,13 @@ impl VgAssetStore {
             polls_device: true,
             slot_ceiling,
             asked_slots: slot_limit,
+            growth: Default::default(),
+            room: 0,
+            keep: None,
+            trims: false,
+            ages: Ages::default(),
+            started: Instant::now(),
+            card_free: None,
         }
     }
 
@@ -382,6 +408,27 @@ impl VgAssetStore {
             return;
         }
         self.asked_slots = slots;
+        self.limit_slots(slots);
+    }
+
+    /// How long a page nobody wants keeps its place while the pool is below its
+    /// limit; `None`: until it is there. Given another time, the pool gives back
+    /// once what is older by then.
+    pub fn set_keep(&mut self, keep: Option<Duration>) {
+        if keep != self.keep {
+            self.keep = keep;
+            self.trims = keep.is_some();
+        }
+    }
+
+    /// What the card has free as of now (`None`: unknown): a larger pool must
+    /// fit beside the present one while it is copied.
+    pub fn set_card_free(&mut self, bytes: Option<u64>) {
+        self.card_free = bytes;
+    }
+
+    /// Hold at most `slots` pages, in a smaller buffer where the present one has more.
+    fn limit_slots(&mut self, slots: u32) {
         let (shrink, writes) = self.core.set_slot_limit(slots);
         let page = u64::from(PAGE_BYTES);
         if self.pool.size > u64::from(self.core.slot_limit()) * page {
@@ -508,6 +555,7 @@ impl VgAssetStore {
     /// configured per-frame budget), update the residency table.
     pub fn update(&mut self) {
         self.poll_feedback();
+        self.make_room();
         let ops = self.core.update();
         self.sync_capacities();
         for u in &ops.uploads {
@@ -527,36 +575,62 @@ impl VgAssetStore {
         }
     }
 
+    /// Decide what the pool may hold in this update, and which pages may leave it.
+    fn make_room(&mut self) {
+        let bytes = |pages: u32| u64::from(pages) * u64::from(PAGE_BYTES);
+        let frame = self.core.frame + 1;
+        let old = self.keep.map(|keep| self.ages.mark(self.started.elapsed(), frame, keep));
+        if let Some(old) = old.filter(|&old| self.trims && old > 0) {
+            self.trims = false;
+            let holds = self.core.wanted_pages().max(self.core.kept_since(old));
+            let size = pool_size::steady(bytes(holds));
+            if size <= self.pool.size / 4 * 3 {
+                self.limit_slots((size / u64::from(PAGE_BYTES)) as u32);
+                self.core.set_slot_limit(self.asked_slots);
+                self.growth.shrink(size);
+            }
+        }
+        self.room = self.growth.step(Ask {
+            roots: bytes(self.core.root_pages()),
+            wanted: bytes(self.core.wanted_pages()),
+            most: bytes(self.core.slot_limit()),
+            free: self.card_free,
+            blocked: self.core.blocked(),
+            keeps_all: self.keep.is_none(),
+        });
+        let slots = (self.room / u64::from(PAGE_BYTES)) as u32;
+        self.core.set_slot_room(slots, self.growth.held(), old);
+    }
+
     /// Grow GPU buffers to match the CPU-side capacities.
     fn sync_capacities(&mut self) {
         let (d, q) = (&self.device, &self.queue);
         // Every buffer that grows now copies in one submission.
         let mut copies = None;
         let c = &mut copies;
-        self.pool.ensure(
-            d,
-            c,
-            u64::from(self.core.slot_capacity()) * u64::from(PAGE_BYTES),
-            u64::from(self.core.slot_limit()) * u64::from(PAGE_BYTES),
-            true,
-        );
+        let needed = u64::from(self.core.slot_capacity()) * u64::from(PAGE_BYTES);
+        let size = self.pool.size;
+        let aim = pool_size::next_size(size, needed, self.room);
+        self.pool.ensure(d, c, needed, Some(aim), true);
+        // Until the card is read again.
+        self.card_free = self.card_free.map(|free| free.saturating_sub(self.pool.size - size));
         self.nodes
-            .ensure(d, c, u64::from(self.core.node_alloc.capacity()) * NODE_BYTES, u64::MAX, true);
+            .ensure(d, c, u64::from(self.core.node_alloc.capacity()) * NODE_BYTES, None, true);
         self.group_refs
-            .ensure(d, c, u64::from(self.core.ref_alloc.capacity()) * 8, u64::MAX, true);
+            .ensure(d, c, u64::from(self.core.ref_alloc.capacity()) * 8, None, true);
         self.headers.ensure(
             d,
             c,
             u64::from(self.core.asset_slot_capacity) * HEADER_BYTES,
-            u64::MAX,
+            None,
             true,
         );
         self.bases
-            .ensure(d, c, u64::from(self.core.asset_slot_capacity) * 16, u64::MAX, true);
+            .ensure(d, c, u64::from(self.core.asset_slot_capacity) * 16, None, true);
         self.quant
-            .ensure(d, c, u64::from(self.core.asset_slot_capacity) * 16, u64::MAX, true);
+            .ensure(d, c, u64::from(self.core.asset_slot_capacity) * 16, None, true);
         let page_cap = self.core.page_alloc.capacity();
-        let residency_grew = self.residency.ensure(d, c, u64::from(page_cap) * 4, u64::MAX, false);
+        let residency_grew = self.residency.ensure(d, c, u64::from(page_cap) * 4, None, false);
         if let Some(copies) = copies {
             q.submit(Some(copies.finish()));
         }
@@ -700,6 +774,8 @@ impl VgAssetStore {
             slot_capacity: s.slot_capacity,
             slot_limit: s.slot_limit,
             slot_ceiling: self.slot_ceiling,
+            full_at: self.growth.held().then(|| self.core.full_at()),
+            unfit_bytes: self.growth.unfit(),
             wanted_pages: self.core.wanted_pages(),
             asked_pages,
             left_out_pages,
