@@ -301,7 +301,7 @@ impl SetCull {
     /// ask for and what `table` needs. Returns whether counters arrived.
     pub fn follow(&mut self, device: &wgpu::Device, table: &MeshSetTable) -> bool {
         let arrived = match self.counters.take() {
-            Some(words) if words.len() >= word::COUNT as usize => {
+            Some((words, _)) if words.len() >= word::COUNT as usize => {
                 self.classic_pressure = pressure(self.classic_pressure, words[word::CLASSIC_TRIANGLES], CLASSIC_TRIANGLES);
                 self.read = words;
                 true
@@ -434,7 +434,7 @@ impl SetCull {
 
     /// Reads this frame's counters back, after the last stage of it.
     pub fn count(&mut self, device: &wgpu::Device, cmds: &mut CommandRecorder<'_>) {
-        self.counters.copy(device, cmds, &self.buffers.work, word::COUNT * 4);
+        self.counters.copy(device, cmds, &self.buffers.work, word::COUNT * 4, Vec::new());
     }
 
     /// Instances the last frame read back could not draw although the buffers

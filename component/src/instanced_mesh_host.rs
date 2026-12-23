@@ -1011,8 +1011,8 @@ impl Findings {
                 Severity::Warning,
                 "Small mesh instances cast no shadow: too many triangles",
                 format!(
-                    "A shadow map would draw more triangles than its budget, so instances under {} of its texels are left \
-                     out, the same ones every frame. Give the sets a draw distance or turn off their shadows.",
+                    "A shadow map would draw more triangles than its budget, so instances under {} of its texels, and \
+                     some up to four times as wide, are left out, the same ones every frame. Give the sets a draw distance or turn off their shadows.",
                     report.shadow_texels
                 ),
                 String::new(),

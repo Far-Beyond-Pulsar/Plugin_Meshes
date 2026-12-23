@@ -29,7 +29,8 @@ struct Face {
     min_texels_local: f32,
     // The most triangles, in units of `TRIANGLE_UNIT`.
     triangles: u32,
-    _pad: u32,
+    // 1: over its budget, `min_texels` is raised.
+    thinned: u32,
 }
 
 const TRIANGLE_UNIT: u32 = 64u;
@@ -143,13 +144,18 @@ fn cs_instances(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocati
     let record = cell.first + lane;
     if lane >= cell.count || record >= arrayLength(&records) { return; }
     let s = sets[cell.owner];
-    let m = mesh_set_object(s.object, params.origin) * mesh_record_matrix(records[record]);
+    let placed = records[record];
+    let m = mesh_set_object(s.object, params.origin) * mesh_record_matrix(placed);
     let mesh = mesh_set_mesh_box(s);
     if !in_face(m, mesh) { return; }
     let world = mesh_set_box_under(m, mesh);
     let radius = length(world.half_size);
     if s.draw_distance > 0.0 && distance(world.middle, params.eye) >= s.draw_distance { return; }
-    if too_small(2.0 * radius, world.middle, radius) { return; }
+    // Over the budget a caster counts for a quarter to all of its width, by its own random value:
+    // among pieces of one size some go at a time, not all at once.
+    var width = 2.0 * radius;
+    if params.thinned != 0u { width *= 0.25 + 0.75 * f32(mesh_record_random(placed)) / 255.0; }
+    if too_small(width, world.middle, radius) { return; }
     let triangles = min(s.triangles / TRIANGLE_UNIT + 1u, 1u << 17u);
     if atomicLoad(&work[W_TRIANGLES]) >= params.triangles
         || atomicAdd(&work[W_TRIANGLES], triangles) >= params.triangles {

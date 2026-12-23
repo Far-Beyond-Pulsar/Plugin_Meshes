@@ -138,6 +138,8 @@ struct Copy {
     mapping: bool,
     /// Whether what it counted still stands ([`Counters::forget`]).
     counts: bool,
+    /// What the caller counted, in the counters' order.
+    of: Vec<usize>,
 }
 
 /// Counters copied out of a buffer each frame fewer than `most` copies are under way.
@@ -153,7 +155,7 @@ impl Counters {
     }
 
     /// The counters of the earliest frame not yet taken, once.
-    pub(crate) fn take(&mut self) -> Option<Vec<u32>> {
+    pub(crate) fn take(&mut self) -> Option<(Vec<u32>, Vec<usize>)> {
         for copy in self.flying.iter_mut().filter(|copy| !copy.mapping) {
             copy.buffer.map_read(Arc::clone(&copy.ready));
             copy.mapping = true;
@@ -163,7 +165,7 @@ impl Counters {
             let words = copy.buffer.slice(..).get_mapped_range().map(|bytes| bytemuck::pod_collect_to_vec(&bytes)).ok();
             copy.buffer.unmap();
             if copy.counts {
-                return words;
+                return words.map(|words| (words, copy.of));
             }
         }
         None
@@ -174,19 +176,20 @@ impl Counters {
         self.flying.iter_mut().for_each(|copy| copy.counts = false);
     }
 
-    /// Copies the first `bytes` of `counters`. Returns whether there was room for a copy.
+    /// Copies the first `bytes` of `counters`, which count `of`. Returns whether there was room for a copy.
     pub(crate) fn copy(
         &mut self,
         device: &wgpu::Device,
         cmds: &mut CommandRecorder<'_>,
         counters: &wgpu::Buffer,
         bytes: u64,
+        of: Vec<usize>,
     ) -> bool {
         let room = self.flying.len() < self.most;
         if room {
             let buffer = self.pool.get(device, bytes);
             cmds.copy_buffer_to_buffer(counters, 0, &buffer, 0, bytes);
-            self.flying.push_back(Copy { buffer, ready: Arc::default(), mapping: false, counts: true });
+            self.flying.push_back(Copy { buffer, ready: Arc::default(), mapping: false, counts: true, of });
         }
         room
     }
