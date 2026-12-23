@@ -35,6 +35,7 @@ pub use scene_converter::{
     convert_scene, ConvertedMesh, ConvertedMeshSection, ConvertedScene, ConvertedSectionedMesh,
     MaterialCoverage, MaterialFactors, MaterialImage, MaterialSource, MeshInstance,
 };
+pub use tangents::{corner_tangents, Corner, CornerTangent};
 pub use texture_loader::TextureSemantic;
 
 use std::path::Path;

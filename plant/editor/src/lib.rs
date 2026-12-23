@@ -12,6 +12,9 @@
 //! This crate registers nothing: the meshes plugin's root registers [`provider`] behind its
 //! `editor` feature.
 
+// The editor's text, in the Interface Language (`locales/`).
+rust_i18n::i18n!("locales", fallback = "en");
+
 pub mod distance;
 pub mod document;
 mod composed;

@@ -167,6 +167,9 @@ fn cook_job(project: &Path, asset: &Path, bytes: Vec<u8>, again: bool) -> Result
                 if undrawn != 0 {
                     task.warn(&format!("{undrawn} material overrides set an alpha cutoff or two-sided: the viewport and the game draw with the mesh section's material, which these do not change (a `section` override picks another)"));
                 }
+                if plant.tuning.twig_px > 0.0 {
+                    task.info(&format!("twigs are thinned under {} times the twig width setting", plant.tuning.twig_px));
+                }
                 if task.is_cancelled() {
                     return Ok(());
                 }
