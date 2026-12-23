@@ -10,7 +10,7 @@ use crate::Mesh;
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 use helio_impostor_format::{
-    cropped_side, frame_basis, frame_dir, mip_count, oct_encode, Impostor, ImpostorDesc,
+    cropped_side, frame_basis, frame_dir, mip_count, oct_encode, Impostor, ImpostorDesc, LightThrough,
     ViewMapping, MAPS, MAP_COLOUR, MAP_DEPTH, MAP_NORMAL, MAP_SURFACE,
 };
 use rayon::prelude::*;
@@ -115,6 +115,7 @@ pub fn plan(mesh: &Mesh, options: &BakeOptions) -> Result<Plan, String> {
         bounds_max,
         // Found when the traced texels are assembled ([`Plan::finish`]).
         emissive: 0.0,
+        light_through: LightThrough::default(),
     };
     let views = (0..desc.grid * desc.grid)
         .map(|v| {
@@ -186,9 +187,14 @@ pub struct Texel {
     pub transmission: f32,
     /// The radiance it gives off.
     pub emissive: [f32; 3],
+    /// What the light it lets through has over `albedo * transmission`: zero unless its material gives that
+    /// light a colour of its own. The atlas keeps it as one tint ([`LightThrough`]).
+    pub through_shift: [f32; 3],
+    /// `transmission` times the share of that light that follows its direction.
+    pub directional: f32,
 }
 
-const _: () = assert!(std::mem::size_of::<Texel>() == 64);
+const _: () = assert!(std::mem::size_of::<Texel>() == 80);
 
 impl Texel {
     fn quantise(&self) -> [[u8; 4]; MAPS] {
@@ -279,8 +285,32 @@ impl Texel {
             metallic: sum(&|c| c.metallic),
             transmission: sum(&|c| c.transmission),
             emissive: vector(&|c| c.emissive).to_array(),
+            through_shift: vector(&|c| c.through_shift).to_array(),
+            directional: sum(&|c| c.directional),
         }
     }
+}
+
+/// What the light through all of `texels` has beyond their colour and transmission: the hue that makes the sum of
+/// `albedo * transmission * tint` over them the light their materials let through, and the share that follows
+/// its direction. Plain where no material says either. How much passes stays each texel's own.
+fn light_through(texels: &[Texel]) -> LightThrough {
+    // Of the colour, its shift, the transmission, its directional part.
+    let [r, g, b, dr, dg, db, t, d] = texels
+        .par_iter()
+        .filter(|t| t.coverage > 0.0 && t.transmission > 0.0)
+        .map(|t| {
+            let of_colour = t.albedo.map(|c| c * t.transmission);
+            let [r, g, b] = of_colour;
+            let [dr, dg, db] = t.through_shift;
+            [r, g, b, dr, dg, db, t.transmission, t.directional].map(|v| f64::from(v * t.coverage))
+        })
+        .reduce(|| [0.0; 8], |a, b| std::array::from_fn(|i| a[i] + b[i]));
+    if t <= 0.0 || (d <= 0.0 && [dr, dg, db] == [0.0; 3]) {
+        return LightThrough::default();
+    }
+    let tint = [(r, dr), (g, dg), (b, db)].map(|(c, shift)| if c > 0.0 { (1.0 + shift / c) as f32 } else { 1.0 });
+    LightThrough::new(tint, (d / t) as f32)
 }
 
 /// How much of a view's depth one texel's layer spans, in texels (`TEXEL_LAYER` of `bake_trace.wgsl`).
@@ -393,6 +423,7 @@ impl Plan {
             .reduce(|| 0.0, f32::max);
         let desc = ImpostorDesc {
             emissive: if emissive.is_finite() { emissive } else { 0.0 },
+            light_through: light_through(&atlas),
             ..self.desc
         };
         let mut levels = Vec::with_capacity(desc.mips as usize);
@@ -452,6 +483,7 @@ mod sheet_tests {
                 bounds_min: Vec3::splat(-1.0),
                 bounds_max: Vec3::splat(1.0),
                 emissive: 0.0,
+                light_through: Default::default(),
             },
             options: BakeOptions::default(),
             views: vec![[Vec3::Z, Vec3::X, Vec3::Y]; 4],
@@ -493,6 +525,49 @@ mod sheet_tests {
         let (near, far) = (texel(0.8, 0.5), texel(-0.6, 0.5));
         assert_eq!(Texel::over([&far, &near, &far, &near], 0.1).depth, 0.8);
         assert_eq!(Texel::over([&Texel::empty(); 4], 0.1), Texel::empty());
+    }
+
+    /// A leaf whose light through is greener than it is and a berry on the same sheet that lets next to none
+    /// through: one tint for the atlas, and each texel's own amount, so the berry stays opaque.
+    #[test]
+    fn a_berry_beside_a_leaf_keeps_its_own_light_through() {
+        // Means of a leaf and berry sheet: colour, and the light the original lets through.
+        let leaf = ([0.045f32, 0.066, 0.013], [0.109f32, 0.169, 0.010]);
+        let berry = ([0.174f32, 0.039, 0.021], [0.017f32, 0.007, 0.007]);
+        let luma = |c: [f32; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+        // As `bake_surface.wgsl` writes them.
+        let of = |(albedo, own): ([f32; 3], [f32; 3])| {
+            let transmission = luma(own) / luma(albedo);
+            Texel {
+                albedo,
+                transmission,
+                through_shift: std::array::from_fn(|i| own[i] - albedo[i] * transmission),
+                directional: transmission,
+                coverage: 1.0,
+                ..Texel::empty()
+            }
+        };
+        let plan = plan_2x2();
+        let traced: Vec<Texel> = (0..plan.texels()).map(|i| of(if i % 8 == 0 { berry } else { leaf })).collect();
+        let mut sheet = plan.sheet();
+        plan.place(&mut sheet, 0, &traced);
+        let through = plan.finish(sheet).desc.light_through;
+        assert!((through.directional() - 1.0).abs() < 1e-3);
+        let drawn = |(albedo, own): ([f32; 3], [f32; 3])| -> [f32; 3] {
+            let amount = luma(own) / luma(albedo);
+            std::array::from_fn(|i| albedo[i] * amount * through.tint()[i])
+        };
+        for (got, want) in drawn(leaf).iter().zip(leaf.1) {
+            assert!((got - want).abs() < 0.1 * want + 0.002, "leaf {:?}", drawn(leaf));
+        }
+        // One share for the sheet let 0.33 of the red through the berry.
+        assert!(drawn(berry)[0] < 0.05, "berry {:?}", drawn(berry));
+
+        // Materials that say nothing: the atlas says nothing.
+        let mut sheet = plan.sheet();
+        let plain = Texel { through_shift: [0.0; 3], directional: 0.0, ..of(leaf) };
+        plan.place(&mut sheet, 0, &vec![plain; plan.texels()]);
+        assert_eq!(plan.finish(sheet).desc.light_through, LightThrough::default());
     }
 
     /// A sheet whose covered texels glow gets an emission layer over its

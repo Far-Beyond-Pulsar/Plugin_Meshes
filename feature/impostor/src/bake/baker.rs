@@ -21,7 +21,7 @@ use crate::ImpostorRuntime;
 /// The primary rays (sub-samples) of a batch at most.
 pub(super) const PRIMARY_RAYS: u32 = 1 << 18;
 /// The rays of a batch at most, and the hits a layer: what bounds the video
-/// memory a bake takes (about 230 MiB).
+/// memory a bake takes (about 250 MiB).
 pub(super) const RAYS: u32 = 1 << 20;
 /// Batches given to the GPU in one submission unless the project says
 /// otherwise (`ImpostorRuntime::bake_batches`).
@@ -33,7 +33,7 @@ pub const MAX_BATCHES_PER_SUBMISSION: usize = 12;
 /// recorded. A slot is made when first needed.
 const SLOTS: usize = 3 * MAX_BATCHES_PER_SUBMISSION;
 
-pub(super) const SAMPLE_BYTES: u64 = 96;
+pub(super) const SAMPLE_BYTES: u64 = 112;
 pub(super) const QUEUE_BYTES: u64 = 12;
 const TEXEL_BYTES: u64 = std::mem::size_of::<helio_impostor_bake::Texel>() as u64;
 const STATE_BYTES: u64 = 32;
