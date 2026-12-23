@@ -94,8 +94,6 @@ impl Note {
     }
 }
 
-/// The findings of `notes`, one for each mesh and issue, and of the failed
-/// bakes (the mesh's note and the reason).
 /// A mesh whose atlas is held at a lower resolution than the view samples, to
 /// fit the project's atlas memory budget (`impostors.atlas_budget_mb`).
 pub(crate) fn softened(note: &Note, budget_mib: u64) -> Finding {
@@ -106,14 +104,16 @@ pub(crate) fn softened(note: &Note, budget_mib: u64) -> Finding {
         "An impostor is softer than the view asks, to fit the atlas memory budget",
     )
     .detail(format!(
-        "The impostor atlases the view samples take more than the {budget_mib} MiB of the \
-         Atlas Memory Budget (Project Settings, Mesh Impostors, Memory), so this one is held \
-         at a lower resolution. Raise the budget, or turn Impostor off for meshes that do not \
+        "The stand-ins the view samples take more than the {budget_mib} MiB of Stand-In Memory \
+         (Project Settings, Mesh Impostors, Memory), so this one is held at a lower \
+         resolution. Raise it, or turn Impostor off for meshes that do not \
          need one."
     ))
     .subject(note.name())
 }
 
+/// The findings of `notes`, one for each mesh and issue, and of the failed
+/// bakes (the mesh's note and the reason).
 pub(crate) fn findings<'a>(
     notes: impl Iterator<Item = &'a Note>,
     failed: impl Iterator<Item = (&'a Note, &'a str)>,

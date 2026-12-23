@@ -1381,6 +1381,7 @@ impl ImpostorHost {
         stats.add_named(named::IMPOSTOR_ATLASES_PENDING, pending);
         stats.add_named(named::IMPOSTOR_ATLASES_FAILED, failed);
         stats.add_named(named::IMPOSTOR_ATLAS_BYTES, bytes);
+        stats.add_named(named::IMPOSTOR_ATLAS_LIMIT_BYTES, self.bake.budget_bytes);
         stats.add_named(named::IMPOSTOR_ATLAS_LOAD_MS, took.as_millis() as u64);
     }
 

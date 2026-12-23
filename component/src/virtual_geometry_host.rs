@@ -1335,7 +1335,7 @@ fn copies_finding(
             "Shadows and reflections of large meshes are rough",
         )
         .detail(format!(
-            "Shadows and rays see simple copies of the meshes. {} of them are coarser than they should be, the worst by {:.1} m, because they may take {} MiB together. All of them at full accuracy take {} MiB: raise Simple Copies Memory in Project Settings, Virtual Geometry.",
+            "Shadows and rays see simple copies of the meshes. {} of them are coarser than they should be, the worst by {:.1} m, because they may take {} MiB together. All of them at full accuracy take {} MiB: raise Simple Copies Memory (Project Settings, Virtual Geometry, Limits).",
             memory.coarser,
             memory.worst,
             mib(memory.limit.max(memory.floor)),

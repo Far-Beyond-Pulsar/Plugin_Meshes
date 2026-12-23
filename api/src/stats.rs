@@ -54,6 +54,8 @@ pub const IMPOSTOR_ATLASES_PENDING: &str = "meshes.impostor.atlases_pending";
 pub const IMPOSTOR_ATLASES_FAILED: &str = "meshes.impostor.atlases_failed";
 /// Bytes of the resident atlases' textures.
 pub const IMPOSTOR_ATLAS_BYTES: &str = "meshes.impostor.atlas_bytes";
+/// Bytes they may take (the project's Stand-In Memory); 0 is no limit.
+pub const IMPOSTOR_ATLAS_LIMIT_BYTES: &str = "meshes.impostor.atlas_limit_bytes";
 /// Milliseconds the longest atlas of the level took from its request until it
 /// was ready.
 pub const IMPOSTOR_ATLAS_LOAD_MS: &str = "meshes.impostor.atlas_load_ms";
