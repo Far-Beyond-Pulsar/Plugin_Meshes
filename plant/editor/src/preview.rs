@@ -14,7 +14,7 @@
 //!
 //! A half is an engine render runtime (`render_runtimes`, [`UpdateMode::WhenVisible`]) drawing into a surface of the
 //! editor's device. Its scene is level JSON (a ground plane, the default level's sun and sky, one object whose
-//! `StoredFoliageComponent` names a one-plant layer) built in an editor task: nothing here reads a file or makes a
+//! `FoliageVolume` names a one-plant layer) built in an editor task: nothing here reads a file or makes a
 //! renderer on the UI thread. A half is made when a compare mode first draws it and hidden while none does.
 
 use crate::drawn::{px_per_metre_at_one, side_yaw};
@@ -132,7 +132,7 @@ fn level_json(layer: &str, virtual_geometry: bool) -> String {
     let plants = json!({"id": "plants", "name": OBJECT_NAME, "object_type": "Empty",
         "transform": {"position": [0.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0], "scale": [1.0, 1.0, 1.0]},
         "visible": true, "locked": false, "parent": null, "children": [], "scene_path": OBJECT_NAME, "props": {},
-        "component_instances": [{"index": 0, "class_name": "StoredFoliageComponent", "enabled": true,
+        "component_instances": [{"index": 0, "class_name": "FoliageVolume", "enabled": true,
             "data": {"file": layer, "enabled": true, "virtual_geometry": virtual_geometry}}]});
     let sun = from_str::<serde_json::Value>(crate::preview_level::SUN).unwrap_or(serde_json::Value::Null);
     let sky = from_str::<serde_json::Value>(crate::preview_level::SKY).unwrap_or(serde_json::Value::Null);
@@ -915,7 +915,7 @@ mod tests {
             let level: serde_json::Value = serde_json::from_str(&level_json("x.foliage", clade)).expect("valid JSON");
             let objects = level["objects"].as_array().unwrap();
             let has = |class: &str| objects.iter().any(|o| o["component_instances"][0]["class_name"] == class);
-            assert!(["StaticMeshComponent", "LightComponent", "AtmosphereComponent", "StoredFoliageComponent"].into_iter().all(has));
+            assert!(["StaticMeshComponent", "LightComponent", "AtmosphereComponent", "FoliageVolume"].into_iter().all(has));
             let plant = &objects.iter().find(|o| o["name"] == super::OBJECT_NAME).unwrap()["component_instances"][0]["data"];
             assert_eq!((&plant["file"], &plant["virtual_geometry"]), (&"x.foliage".into(), &clade.into()));
         }
