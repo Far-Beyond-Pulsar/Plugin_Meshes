@@ -75,7 +75,7 @@ impl CladeEditor {
         });
         let (original, clade) = self.labels(model, compare);
         let second_left = if compare == Compare::SideBySide { Some(relative(0.5)) } else { None };
-        let key = |color: Hsla, text: &'static str| h_flex().gap_1p5().items_center().child(div().size_2p5().rounded_sm().bg(color)).child(text);
+        let key = |color: Hsla, text: String| h_flex().gap_1p5().items_center().child(div().size_2p5().rounded_sm().bg(color)).child(text);
         div()
             .relative()
             .size_full()
