@@ -61,6 +61,8 @@ mod portal_occurrence_frame_data;
 #[cfg(feature = "gpu")]
 pub mod quality;
 #[cfg(feature = "gpu")]
+mod ray_occluders;
+#[cfg(feature = "gpu")]
 mod rays;
 #[cfg(feature = "gpu")]
 mod representation;
@@ -135,6 +137,8 @@ pub use owned_geometry::{
 };
 #[cfg(feature = "gpu")]
 pub use portal_occurrence_frame_data::{PortalOccurrenceFrameData, PORTAL_OCCURRENCES};
+#[cfg(feature = "gpu")]
+pub use ray_occluders::{OccluderAlpha, RayOccluders, RAY_OCCLUDER_SNIPPETS};
 #[cfg(feature = "gpu")]
 pub use representation::{
     dissolve_level, dissolve_mask, impostor_switch_width, impostor_takes, ImpostorSwitch,

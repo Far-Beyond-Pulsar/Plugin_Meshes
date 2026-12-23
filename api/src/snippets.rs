@@ -51,6 +51,21 @@ pub const RAY_GROUND_SNIPPET: helio_core::shader::ShaderSnippet =
 pub const RAY_CUT_OUT_SNIPPET: helio_core::shader::ShaderSnippet =
     helio_core::wgsl_snippet!("//!use mesh_ray_cut_out", "shaders/ray_cut_out.wgsl");
 
+/// What the meshes let through along a ray (`//!use mesh_ray_occlusion`, with
+/// [`RAY_ROWS_SNIPPET`], [`RAY_SURFACE_SNIPPET`], [`RAY_CUT_OUT_SNIPPET`] and
+/// the frame's ray stream snippet): `mesh_ray_cull` (a ray's TLAS mask by its
+/// coordinate space) and `mesh_ray_through` (opaque meshes and cut-outs stop
+/// it, sheets tint it). The one shadow ray against the TLAS: the meshes'
+/// tracer answers occlusion streams with it, and a pass lighting points no
+/// stream row stands for asks it inline ([`RayOccluders`]).
+pub const RAY_OCCLUSION_SNIPPET: helio_core::shader::ShaderSnippet =
+    helio_core::wgsl_snippet!("//!use mesh_ray_occlusion", "shaders/ray_occlusion.wgsl");
+
+/// What the cover grid ([`RAY_CANOPY_COVER`]) leaves of the sun at a point
+/// (`//!use mesh_canopy_cover`): `canopy_cover_sun`.
+pub const CANOPY_COVER_SNIPPET: helio_core::shader::ShaderSnippet =
+    helio_core::wgsl_snippet!("//!use mesh_canopy_cover", "shaders/canopy_cover.wgsl");
+
 /// The object batch's rows in WGSL (`//!use mesh_draw_rows`):
 /// [`GpuInstanceData`], [`GpuDrawCall`], [`DrawIndexedIndirectArgs`] (as
 /// `DrawIndexedIndirect`), the `INSTANCE_FLAG_*` bits and

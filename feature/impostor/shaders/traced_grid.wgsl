@@ -2,6 +2,7 @@
 //!use mesh_draw_rows
 //!use mesh_representation_rows
 //!use mesh_traced_shadows
+//!use light_list
 // Builds the grid of the traced sun shadows (`traced_core.wgsl`) on the GPU,
 // from the static casters: takes the primary sun, and when it, the window round the
 // eye or the casters changed, lists in every cell of the plane across the sun
@@ -43,9 +44,8 @@ struct GridCell {
 @group(0) @binding(0) var<uniform> params: GridParams;
 @group(0) @binding(1) var<storage, read> cameras: array<Camera, 2>;
 // The lights' directional lights (`helio_light_api::DIRECTIONAL_LIGHTS`) as raw vec4s: the primary sun's
-// toward (w 1; 0 without one), then its radiance (w: the penumbra tangent, negative when it casts no shadow).
-// The lights pick the sun once; a reader never scans the light list (whose shadow index says nothing of a
-// ray-traced sun's shadow).
+// toward (w 1; 0 without one), then its radiance (w: its row of the light list + 1). The lights pick the sun
+// once; a reader never scans the list.
 @group(0) @binding(2) var<storage, read> directional: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read> casters: array<DrawIndexedIndirect>;
 // The object batch's `SHADOW_CASTER_COUNTS`, written this frame: word 0 the
@@ -66,13 +66,18 @@ struct GridCell {
 // every caster the list can hold (fill: the sources' too, `helio_mesh_api::TracedCasterSource`).
 @group(0) @binding(14) var<storage, read_write> dispatches: array<u32, MESH_TRACED_DISPATCH_WORDS>;
 @group(0) @binding(15) var<storage, read_write> stats: array<atomic<u32>>;
+// The light list (`helio_light_api::LIGHT_LIST`): whether the sun casts shadows.
+@group(0) @binding(16) var<storage, read> lights: array<GpuLight>;
 
 var<private> impostor: ImpostorDesc;
 
 // Whether there is a primary sun that casts shadows.
 fn sun_present() -> bool {
-    return arrayLength(&directional) >= 2u && directional[0].w > 0.5 && directional[1].w >= 0.0
-        && dot(directional[0].xyz, directional[0].xyz) > 0.0;
+    if arrayLength(&directional) < 2u || directional[0].w <= 0.5 || dot(directional[0].xyz, directional[0].xyz) <= 0.0 {
+        return false;
+    }
+    let row = bitcast<u32>(directional[1].w);
+    return row != 0u && row <= arrayLength(&lights) && light_traces_shadows(lights[row - 1u]);
 }
 
 fn mix_key(h: u32, v: u32) -> u32 {

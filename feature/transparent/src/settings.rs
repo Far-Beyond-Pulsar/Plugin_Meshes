@@ -37,6 +37,14 @@ pub static TRANSPARENCY: Group = Group {
             false,
             "Glass bodies that light enters and leaves more than once along a view (a coiled figure, a hollow vase's far wall) absorb over each crossing: a second pass over the transparent meshes' back faces (depth only) and a second layer of back-face depth and normals (8 bytes a pixel, only while the scene has glass). Off: only the first crossing absorbs; the faces behind it are thin. Changing it rebuilds the renderer",
         ),
+        integer(
+            "shadow_rays",
+            "Lamp Shadow Rays",
+            SHADOWS,
+            (1, 8),
+            4,
+            "Where the renderer traces shadows with rays and draws no shadow maps: the rays toward lamps each visible glass pixel traces at most (the sun has its own). A pixel lit by no more lamps than this traces every one, exactly; one lit by more picks this many by how bright each is, right on average but grainy. More: cleaner glass under many lamps, at a ray each. Changing it rebuilds the renderer",
+        ),
         live(toggle(
             "opaque_shadows",
             "Opaque Glass Sun Shadows",
@@ -55,6 +63,9 @@ pub struct TransparencySettings {
     pub refraction: bool,
     /// Halvings of the opaque scene rough glass blurs with; 0: none.
     pub blur_levels: u32,
+    /// Rays toward local lights a fragment traces at most, where its shadows
+    /// are traced (`TransparentPass::with_traced_shadows`).
+    pub shadow_rays: u32,
     /// Glass stops the ray-traced sun like a solid (offline references).
     pub opaque_shadows: bool,
     /// A second back-face layer: concave glass absorbs past its first exit.
@@ -73,6 +84,7 @@ impl TransparencySettings {
         Self {
             refraction: settings.bool("refraction"),
             blur_levels: settings.number("blur_levels").clamp(0.0, 8.0) as u32,
+            shadow_rays: settings.number("shadow_rays").clamp(1.0, 8.0) as u32,
             opaque_shadows: settings.bool("opaque_shadows"),
             concave_glass: settings.bool("concave_glass"),
         }
