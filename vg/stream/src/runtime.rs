@@ -51,6 +51,9 @@ pub struct VgRuntimeSettings {
     /// Ceiling on visible clusters per frame (a ceiling, not an allocation).
     pub max_visible_clusters: u32,
     pub two_phase_occlusion: bool,
+    /// Cut-out and two-sided clusters are drawn with the vertices their triangles need
+    /// (`helio_pass_vg_cull::VgCullConfig::fit_surface_bins`).
+    pub fit_surface_bins: bool,
     /// Whether the scene's ordinary meshes draw with virtual geometry. False while the machinery
     /// runs only for owners that draw their own instances (Clade foliage with the project's mode
     /// off): the meshes keep their classic geometry and the renderer's decision for them is no.
@@ -70,6 +73,7 @@ impl Default for VgRuntimeSettings {
             page_budget_mb: 512,
             max_visible_clusters: 4_194_304,
             two_phase_occlusion: true,
+            fit_surface_bins: true,
             meshes: true,
             foliage_cull: helio_vg_format::VgCullScope::Full,
         }

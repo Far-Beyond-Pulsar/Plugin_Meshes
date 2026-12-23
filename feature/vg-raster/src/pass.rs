@@ -105,8 +105,8 @@ pub struct VgRasterInputs<'a> {
     /// build the same context from the object rows
     /// (`helio_vg_format::instance_context_wgsl`).
     pub contexts: Option<&'a wgpu::Buffer>,
-    /// 4 x `DrawIndirectArgs` (one per `abi::HW_BIN_CAPS`), at this byte offset,
-    /// each with `first_instance` 0.
+    /// `abi::HW_DRAWS` x `DrawIndirectArgs`, at this byte offset, each with
+    /// `first_instance` 0.
     pub hw_indirect: &'a wgpu::Buffer,
     pub hw_indirect_offset: u64,
     /// The hardware bins' `{first, count}` (bin `b`'s at `hw_ranges_offset + b * 8`; the
@@ -125,8 +125,8 @@ pub struct VgRasterInputs<'a> {
     /// `DispatchIndirect` args for the software clusters `{min(n, 32768), ceil(n / 32768), 1}` (`abi::sw_dispatch_args`).
     pub sw_dispatch: &'a wgpu::Buffer,
     pub sw_dispatch_offset: u64,
-    /// Alpha-masked clusters (bins 5 and 6 of the cull). `None` records nothing
-    /// for them; the opaque tiers are identical either way.
+    /// What cut-out clusters need (and the software raster of two-sided ones).
+    /// `None` records nothing for them; the other draws are identical either way.
     pub masked: Option<VgMaskedInputs<'a>>,
     /// The chains a run drawn through another space clips to
     /// ([`VgRasterConfig::chain_clip`]); such a run records nothing without it.
@@ -153,12 +153,6 @@ pub struct VgMaskedInputs<'a> {
     pub materials: &'a wgpu::Buffer,
     /// Material texture metadata and the texture table.
     pub material_textures: helio_mats::MaterialTextureBindings<'a>,
-    /// Byte offset in `hw_indirect` of the masked hardware `DrawIndirectArgs`
-    /// (vertex count `3 * 128`, `first_instance` 0).
-    pub hw_indirect_offset: u64,
-    /// Byte offset in [`VgRasterInputs::hw_ranges`] of the masked hardware bin's
-    /// `{first, count}` (its draw's base, as for the opaque bins).
-    pub hw_ranges_offset: u64,
     /// Word offset in `sw_meta` of the masked software bin's `{first, count}`.
     pub sw_meta_offset_words: u32,
     /// Byte offset in `sw_dispatch` of the masked software `DispatchIndirect`.
@@ -455,6 +449,8 @@ struct TileFallback {
 pub struct VgRaster {
     pub config: VgRasterConfig,
     hw: helio_core::shader::DeferredRender,
+    /// [`Self::hw`] without back-face culling.
+    hw_two_sided: helio_core::shader::DeferredRender,
     bgl0_vertex: wgpu::BindGroupLayout,
     bgl0_compute: wgpu::BindGroupLayout,
     sw64: Option<Sw64>,
@@ -551,8 +547,8 @@ fn build_masked(device: &wgpu::Device, spec: &MaskedSpec) -> MaskedPipelines {
                 write_mask: wgpu::ColorWrites::RED,
             })],
         }),
-        // Two-sided foliage must keep its back faces: the fragment stage
-        // discards them for single-sided materials instead.
+        // One draw holds one-sided and two-sided cut-outs: the fragment stage
+        // discards the back faces of the one-sided.
         primitive: wgpu::PrimitiveState {
             topology: wgpu::PrimitiveTopology::TriangleList,
             cull_mode: None,
@@ -641,8 +637,8 @@ impl VgRaster {
         let hw_mod = module(device, "VG HW Raster", shaders::hw_raster_source(clip));
         let hw_layout =
             pipeline_layout_with_clip(device, "VG HW Raster PL", &[&bgl0_vertex], clip_render);
-        let hw = helio_core::shader::create_render_pipeline_deferred(device, wgpu::RenderPipelineDescriptor {
-            label: Some("VG HW Raster"),
+        let hw_pipeline = |label, cull_mode| helio_core::shader::create_render_pipeline_deferred(device, wgpu::RenderPipelineDescriptor {
+            label: Some(label),
             layout: Some(&hw_layout),
             vertex: wgpu::VertexState {
                 module: &hw_mod,
@@ -672,7 +668,7 @@ impl VgRaster {
             }),
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: config.cull_back.then_some(wgpu::Face::Back),
+                cull_mode,
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
@@ -686,6 +682,8 @@ impl VgRaster {
             multiview_mask: None,
             cache: None,
         });
+        let hw = hw_pipeline("VG HW Raster", config.cull_back.then_some(wgpu::Face::Back));
+        let hw_two_sided = hw_pipeline("VG HW Raster Two-sided", None);
 
         // Tier 2.
         let (sw64, tile) = if int64 {
@@ -759,6 +757,7 @@ impl VgRaster {
         Self {
             config,
             hw,
+            hw_two_sided,
             bgl0_vertex,
             bgl0_compute,
             sw64,
@@ -1020,7 +1019,7 @@ impl VgRaster {
                         ),
                     },
                 );
-                Some((m, alpha, mi.hw_indirect_offset, mi.hw_ranges_offset))
+                Some((m, alpha))
             }).flatten();
             let (color_load, depth_load) = if phase == 0 {
                 (
@@ -1058,22 +1057,24 @@ impl VgRaster {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.hw);
-            pass.set_bind_group(0, &g0v, &[]);
             if let Some((render, _)) = &clip_groups {
                 pass.set_bind_group(CLIP_GROUP, render, &[]);
             }
-            // Each draw's base: its bin's range word (`VgRasterInputs::hw_ranges`).
-            for b in 0..abi::HW_BIN_CAPS.len() as u64 {
-                pass.set_vertex_buffer(0, i.hw_ranges.slice(i.hw_ranges_offset + b * 8..));
-                pass.draw_indirect(i.hw_indirect, i.hw_indirect_offset + b * 16);
-            }
-            if let Some((m, alpha, offset, ranges)) = &masked_hw {
-                pass.set_pipeline(&m.hw);
+            // The surface families in the cull's order, each a draw per triangle class.
+            let families = [Some((&self.hw, None)), Some((&self.hw_two_sided, None)), masked_hw.as_ref().map(|(m, alpha)| (&m.hw, Some(alpha)))];
+            let classes = abi::HW_BIN_CAPS.len();
+            for (family, draws) in families.into_iter().enumerate() {
+                let Some((pipeline, alpha)) = draws else { continue };
+                pass.set_pipeline(pipeline);
                 pass.set_bind_group(0, &g0v, &[]);
-                pass.set_bind_group(1, alpha, &[]);
-                pass.set_vertex_buffer(0, i.hw_ranges.slice(*ranges..));
-                pass.draw_indirect(i.hw_indirect, *offset);
+                if let Some(alpha) = alpha {
+                    pass.set_bind_group(1, alpha, &[]);
+                }
+                for b in family * classes..(family + 1) * classes {
+                    // Each draw's base: its bin's range word (`VgRasterInputs::hw_ranges`).
+                    pass.set_vertex_buffer(0, i.hw_ranges.slice(i.hw_ranges_offset + b as u64 * 8..));
+                    pass.draw_indirect(i.hw_indirect, i.hw_indirect_offset + b as u64 * 16);
+                }
             }
         }
 

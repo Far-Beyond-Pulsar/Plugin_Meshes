@@ -1,14 +1,12 @@
 // Tier 1 for alpha-tested (masked) clusters: the vertex-pulling raster of
 // `vg_hw_raster.wgsl` plus the programmable part. The vertex stage also
-// decodes uv0 and the cluster's material row; for a cut-out material the
-// fragment stage samples the base-color alpha with the interpolated uv and
-// `discard`s below the cutoff (a two-sided one that cuts nothing out comes
-// here for its back faces only), otherwise it writes the same vis id. Back faces are discarded in the
+// decodes uv0 and the cluster's material row; the fragment stage samples the
+// base-color alpha with the interpolated uv and `discard`s below the cutoff,
+// otherwise it writes the same vis id. Back faces are discarded in the
 // fragment stage for single-sided materials (the pipeline culls nothing, so
 // two-sided foliage keeps both faces).
 //
-// One `draw_indirect` of `3 * 128` vertices per cluster (bin 5 of the cull),
-// first_instance 0: the bin's base is `bin_first`, as in `vg_hw_raster.wgsl`.
+// One `draw_indirect` per triangle-count bin, as in `vg_hw_raster.wgsl`.
 // Separate pipeline: the opaque pipeline has no texture bindings and no
 // branches.
 //
@@ -91,6 +89,8 @@ fn fs_masked(in: MVsOut, @builtin(front_facing) front: bool) -> @location(0) u32
     if (!front && !vga_double_sided(a)) {
         discard;
     }
+    // A surface that cuts nothing out comes here only with the cull's families off
+    // (`fit_surface_bins`).
     if (vga_is_masked(a) && vga_rejects(a, vga_alpha_grad(a, in.uv, dx, dy))) {
         discard;
     }

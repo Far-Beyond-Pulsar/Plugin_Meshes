@@ -347,10 +347,10 @@ fn run(g: &Gpu, s: &Scene, alpha: &Alpha, software: bool) -> Run {
     // static_objects row 0: transform identity; word 2 = material slot 0.
     let mut object = [0f32; 60];
     object[4..20].copy_from_slice(&Mat4::IDENTITY.to_cols_array());
-    // Indirect: 4 opaque HW draws (empty) + the masked draw at offset 64.
-    let mut hw = [DrawIndirectArgs::default(); 5];
+    // Every hardware draw empty but the last class of the cut-outs.
+    let mut hw = [DrawIndirectArgs::default(); HW_DRAWS];
     if !software {
-        hw[4] = DrawIndirectArgs {
+        hw[HW_DRAWS - 1] = DrawIndirectArgs {
             vertex_count: 384,
             instance_count: 1,
             first_vertex: 0,
@@ -371,8 +371,8 @@ fn run(g: &Gpu, s: &Scene, alpha: &Alpha, software: bool) -> Run {
     let instances = buffer_init(g, "instances", &[inst], st);
     let objects = buffer_init(g, "objects", &object, st);
     let hw_indirect = buffer_init(g, "hw indirect", &hw, wgpu::BufferUsages::INDIRECT);
-    // Every hardware bin's base row 0 (opaque bins 0..4, the masked one at byte 32).
-    let hw_ranges = buffer_init(g, "hw ranges", &[0u32; 10], wgpu::BufferUsages::VERTEX);
+    // Every hardware bin's base is row 0.
+    let hw_ranges = buffer_init(g, "hw ranges", &[0u32; 2 * HW_DRAWS], wgpu::BufferUsages::VERTEX);
     let sw_meta_buf = buffer_init(g, "sw meta", &sw_meta, st);
     let sw_dispatch_buf = buffer_init(g, "sw dispatch", &sw_dispatch, wgpu::BufferUsages::INDIRECT);
     let view_refs: Vec<&wgpu::TextureView> = alpha.views.iter().collect();
@@ -409,8 +409,6 @@ fn run(g: &Gpu, s: &Scene, alpha: &Alpha, software: bool) -> Run {
                 feedback_origin: [0, 0],
                 version: 0,
             },
-            hw_indirect_offset: 64,
-            hw_ranges_offset: 32,
             sw_meta_offset_words: 2,
             sw_dispatch_offset: 16,
         }),

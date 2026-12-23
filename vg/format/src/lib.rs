@@ -203,9 +203,10 @@ pub const SW_GROUP_WIDTH: u32 = 32768;
 /// Word offset of the per-phase `{first, count}` bin ranges inside the cull's
 /// `state` buffer, and the layout of that table: `phase * CULL_RANGES_PER_PHASE
 /// + bin * 2` (phase 0 = early draw set, phase 1 = the late delta; bins 0..=3
-/// HW, 4 SW, 5 HW alpha-masked, 6 SW alpha-masked).
-pub const CULL_STATE_RANGES: u32 = 40;
-pub const CULL_BIN_COUNT: u32 = 7;
+/// HW one-sided, 4..=7 HW two-sided, 8..=11 HW cut-out, each by triangle class;
+/// 12 SW, 13 SW cut-out and two-sided).
+pub const CULL_STATE_RANGES: u32 = 56;
+pub const CULL_BIN_COUNT: u32 = 14;
 pub const CULL_RANGES_PER_PHASE: u32 = CULL_BIN_COUNT * 2;
 
 pub fn cluster_slot(pool_slot: u32, local: u32) -> u32 {

@@ -464,11 +464,11 @@ fn flush_history(g: &Gpu, core: &mut VgCullCore, r: &Resources) {
 
 fn check_args(out: &PhaseOut, phase: usize, bin_capacity: u32) {
     let a = state::ARGS as usize + phase * state::ARGS_PHASE_WORDS as usize;
-    for b in 0..4usize {
+    for b in 0..BIN_SW as usize {
         let (first, count) = out.ranges[b];
         assert_eq!(
             &out.state[a + b * 4..a + b * 4 + 4],
-            &[96 * (b as u32 + 1), count, 0, 0],
+            &[helio_pass_vg_cull::hw_bin_vertex_count(b as u32), count, 0, 0],
             "hw draw args bin {b} (the base is the range word, not first_instance)"
         );
         assert_eq!(
@@ -477,7 +477,8 @@ fn check_args(out: &PhaseOut, phase: usize, bin_capacity: u32) {
             "bin {b} range lies in its region"
         );
     }
-    for (b, o) in [(BIN_SW as usize, a + 16), (BIN_SW_MASKED as usize, a + 24)] {
+    for b in [BIN_SW as usize, BIN_SW_MASKED as usize] {
+        let o = a + b * 4;
         let n = out.ranges[b].1;
         let w = helio_pass_vg_cull::SW_GROUP_WIDTH;
         assert_eq!(
@@ -1222,6 +1223,7 @@ fn masked_cull(
     flags: u32,
     sw_masked: bool,
     cone: bool,
+    fit_surface_bins: bool,
 ) -> (PhaseOut, BTreeSet<(u32, u32)>, Vec<u32>) {
     let mut r = upload(g, s);
     r.materials = Some(material_table(g, flags));
@@ -1233,6 +1235,7 @@ fn masked_cull(
             initial_bin_capacity: 4096,
             tau_px: 2.0,
             sw_masked,
+            fit_surface_bins,
             ..Default::default()
         },
     );
@@ -1249,106 +1252,47 @@ fn masked_cull(
     (out, want, args)
 }
 
+/// Each surface family gets the clusters of the one-sided cut, in the class its triangle
+/// count asks for, and nothing lands in another family's bins.
 #[test]
-fn alpha_tested_material_routes_clusters_to_the_masked_bins() {
-    use helio_pass_vg_cull::{BIN_HW_MASKED, HW_MASKED_VERTICES};
+fn each_surface_family_bins_the_same_clusters_by_their_triangle_count() {
+    use helio_pass_vg_cull::{hw_class, BIN_HW, BIN_HW_CUT_OUT, BIN_HW_TWO_SIDED};
     let Some(g) = gpu() else {
         return;
     };
     let s = scene(false);
-    let flags = helio_mats::FLAG_ALPHA_TEST;
-
-    // Hardware masked only: every cluster, whatever its class, lands in the hardware masked bin.
-    let (out, want, st) = masked_cull(&g, &s, flags, false, false);
-    assert!(!want.is_empty());
-    let got: BTreeSet<(u32, u32)> = out.items.iter().map(|i| (i.0, i.1)).collect();
-    assert_eq!(
-        got, want,
-        "masked routing selects the same clusters, only the bin differs"
-    );
-    for item in &out.items {
-        assert_eq!(item.2, BIN_HW_MASKED, "{item:?}");
-    }
-    for b in 0..BIN_COUNT as usize {
-        let n = out.ranges[b].1;
-        assert_eq!(n == 0, b != BIN_HW_MASKED as usize, "bin {b} holds {n}");
-    }
-    let a = state::ARGS as usize;
-    let (_, count) = out.ranges[BIN_HW_MASKED as usize];
-    // The draw's base is the range word, not the args' first_instance (0).
-    assert_eq!(
-        &st[a + 20..a + 24],
-        &[HW_MASKED_VERTICES, count, 0, 0],
-        "masked draw args"
-    );
-    assert_eq!(
-        helio_pass_vg_cull::hw_masked_draw_args_offset(0),
-        (a as u64 + 20) * 4
-    );
-
-    // With the software masked kernel available, software-class clusters go to its bin.
-    let (out, want_sw, st) = masked_cull(&g, &s, flags, true, false);
-    let got: BTreeSet<(u32, u32)> = out.items.iter().map(|i| (i.0, i.1)).collect();
-    assert_eq!(got, want_sw);
-    let sw_n = out.ranges[BIN_SW_MASKED as usize].1;
-    assert!(sw_n > 0, "the scene has software-class clusters");
-    for item in &out.items {
-        assert!(
-            item.2 == BIN_HW_MASKED || item.2 == BIN_SW_MASKED,
-            "{item:?}"
-        );
-    }
-    assert_eq!(
-        &st[a + 24..a + 27],
-        &[
-            sw_n.min(helio_pass_vg_cull::SW_GROUP_WIDTH),
-            sw_n.div_ceil(helio_pass_vg_cull::SW_GROUP_WIDTH),
-            1
-        ]
-    );
-    for b in 0..BIN_HW_MASKED as usize {
-        assert_eq!(out.ranges[b].1, 0, "opaque bin {b} stays empty");
-    }
-}
-
-#[test]
-fn opaque_materials_leave_the_opaque_bins_untouched() {
-    use helio_pass_vg_cull::BIN_HW_MASKED;
-    let Some(g) = gpu() else {
-        return;
-    };
-    let s = scene(false);
-    // The material table is bound, but the material is neither alpha tested
-    // nor two-sided.
-    let (out, want, _) = masked_cull(&g, &s, 0, true, false);
-    let got: BTreeSet<(u32, u32)> = out.items.iter().map(|i| (i.0, i.1)).collect();
-    assert_eq!(got, want);
-    assert_eq!(
-        out.ranges[BIN_HW_MASKED as usize].1 + out.ranges[BIN_SW_MASKED as usize].1,
-        0
-    );
-}
-
-#[test]
-fn two_sided_opaque_materials_take_the_masked_bins_that_keep_their_back_faces() {
-    use helio_pass_vg_cull::BIN_HW_MASKED;
-    let Some(g) = gpu() else {
-        return;
-    };
-    let s = scene(false);
-    // Not alpha tested: the opaque pipelines would cull the back faces.
-    let (out, want, _) = masked_cull(&g, &s, helio_mats::FLAG_DOUBLE_SIDED, true, false);
-    let got: BTreeSet<(u32, u32)> = out.items.iter().map(|i| (i.0, i.1)).collect();
-    assert_eq!(got, want, "the same clusters, only the bin differs");
-    assert!(!got.is_empty());
-    for item in &out.items {
-        assert!(
-            item.2 == BIN_HW_MASKED || item.2 == BIN_SW_MASKED,
-            "{item:?}"
-        );
-    }
-    for b in 0..BIN_HW_MASKED as usize {
-        assert_eq!(out.ranges[b].1, 0, "opaque bin {b} stays empty");
+    let (cut, two) = (helio_mats::FLAG_ALPHA_TEST, helio_mats::FLAG_DOUBLE_SIDED);
+    for (flags, first) in [(0, BIN_HW), (two, BIN_HW_TWO_SIDED), (cut, BIN_HW_CUT_OUT), (cut | two, BIN_HW_CUT_OUT)] {
+        for sw_masked in [false, true] {
+            let (out, want, _) = masked_cull(&g, &s, flags, sw_masked, false, true);
+            assert!(!want.is_empty());
+            let got: BTreeSet<(u32, u32)> = out.items.iter().map(|i| (i.0, i.1)).collect();
+            assert_eq!(got, want, "flags {flags}: the same clusters, only the bin differs");
+            let software = match (flags, sw_masked) {
+                (0, _) => Some(BIN_SW),
+                (_, true) => Some(BIN_SW_MASKED),
+                _ => None,
+            };
+            let mut classes = BTreeSet::new();
+            for &(_, slot, bin) in &out.items {
+                if Some(bin) == software {
+                    continue;
+                }
+                let class = hw_class(s.dag.clusters[s.dag.index_of(slot)].tri_count());
+                assert_eq!(bin, first + class, "flags {flags}, sw_masked {sw_masked}");
+                classes.insert(class);
+            }
+            if let Some(bin) = software {
+                assert!(out.ranges[bin as usize].1 > 0, "the scene has software-class clusters");
+            }
+            check_args(&out, 0, 4096);
+        }
+        // Off (`fit_surface_bins`): the same clusters, every cut-out and two-sided one in one bin.
+        let (out, want, _) = masked_cull(&g, &s, flags, false, false, false);
+        assert_eq!(out.items.iter().map(|i| (i.0, i.1)).collect::<BTreeSet<_>>(), want);
+        if flags != 0 {
+            assert!(out.items.iter().all(|i| i.2 == BIN_HW_CUT_OUT + 3), "flags {flags}");
+        }
     }
 }
 
@@ -1364,7 +1308,7 @@ fn two_sided_masked_clusters_skip_the_normal_cone_test() {
     }
     s.instances[0].inst.flags |= helio_vg_format::INST_CONE_CULL;
     // Single-sided masked: instance 0 faces away and is cone culled.
-    let (out, want, _) = masked_cull(&g, &s, helio_mats::FLAG_ALPHA_TEST, false, true);
+    let (out, want, _) = masked_cull(&g, &s, helio_mats::FLAG_ALPHA_TEST, false, true, true);
     let got: BTreeSet<(u32, u32)> = out.items.iter().map(|i| (i.0, i.1)).collect();
     assert_eq!(got, want);
     assert!(out.state[(state::STATS + stats::CULLED_CONE) as usize] > 0);
@@ -1375,6 +1319,7 @@ fn two_sided_masked_clusters_skip_the_normal_cone_test() {
         helio_mats::FLAG_ALPHA_TEST | helio_mats::FLAG_DOUBLE_SIDED,
         false,
         false,
+        true,
     );
     assert_eq!(out.state[(state::STATS + stats::CULLED_CONE) as usize], 0);
     assert!(

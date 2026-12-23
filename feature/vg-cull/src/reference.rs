@@ -15,7 +15,7 @@ use helio_vg_format::{
 };
 
 use crate::{
-    hw_bin_for_tris, BIN_SW, INF_ERROR, MIN_LOD_ERROR_SCALE, ROOT_ONLY_TAU,
+    hw_class, BIN_SW, INF_ERROR, MIN_LOD_ERROR_SCALE, ROOT_ONLY_TAU,
     SPHERE_UNION_CENTRE_SLACK, SPHERE_UNION_SLACK, SW_MAX_EDGE_PX,
 };
 
@@ -233,7 +233,7 @@ pub fn choose_bin(
     mode: VgMode,
     sw_edge_px: f32,
 ) -> u32 {
-    let hw = hw_bin_for_tris(c.tri_count());
+    let hw = hw_class(c.tri_count());
     if mode == VgMode::ForceHwRaster {
         return hw;
     }

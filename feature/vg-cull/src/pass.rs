@@ -174,6 +174,8 @@ pub struct VgCullDynamic {
     /// See [`crate::VgCullConfig::scope`].
     pub scope: helio_vg_format::VgCullScope,
     pub two_phase_occlusion: bool,
+    /// See [`crate::VgCullConfig::fit_surface_bins`].
+    pub fit_surface_bins: bool,
     /// Ceiling on visible clusters per frame.
     pub max_visible_clusters: u32,
     /// Count the Clade frame report ([`crate::VgCullConfig::report`]).
@@ -288,6 +290,7 @@ impl RenderPass for VgCullEarlyPass {
             core.config.scope = s.scope;
             core.config.report = s.report;
             core.config.two_phase_occlusion = s.two_phase_occlusion;
+            core.config.fit_surface_bins = s.fit_surface_bins;
             // One bin may hold a quarter of the visible-cluster budget (distant crowds put
             // nearly everything in the smallest hardware class; an even 1/8 split
             // dropped 475k clusters of a 100k-instance view). Clamped to MAX_BIN_CAPACITY

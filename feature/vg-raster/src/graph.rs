@@ -17,9 +17,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use helio_core::graph::{ResourceBuilder, ResourceFormat, ResourceSize};
 use helio_core::{PassContext, PrepareContext, RenderPass, ResourceKey, Result as HelioResult};
 use helio_pass_vg_cull::{
-    hw_masked_draw_args_offset, range_offset, state, sw_dispatch_args_offset,
+    range_offset, state, sw_dispatch_args_offset,
     sw_masked_dispatch_args_offset, VgCullFrameData, VgCullInputs, ARGS_BYTE_OFFSET,
-    ARGS_PHASE_BYTES, BIN_COUNT, BIN_HW_MASKED, BIN_SW, BIN_SW_MASKED,
+    ARGS_PHASE_BYTES, BIN_COUNT, BIN_SW, BIN_SW_MASKED,
 };
 use helio_vg_format::VgRun;
 use wgpu::util::DeviceExt;
@@ -210,8 +210,8 @@ fn record_phase(
     } = &mut *guard;
     let targets = targets.as_mut()?;
     let hw_offset = ARGS_BYTE_OFFSET + u64::from(phase) * ARGS_PHASE_BYTES;
-    // Alpha-masked clusters need the material table; without it the cull emits
-    // no masked bins either (it gets the same `materials` buffer).
+    // Cut-out clusters need the material table; without it the cull emits none
+    // either (it gets the same `materials` buffer).
     let masked = match (
         ctx.scene_buffers.get(helio_mats::MATERIALS.key()),
         ctx.registry
@@ -220,14 +220,12 @@ fn record_phase(
         (Some(materials), Some(material_textures)) => Some(VgMaskedInputs {
             materials: &materials.buffer,
             material_textures,
-            hw_indirect_offset: hw_masked_draw_args_offset(phase),
-            hw_ranges_offset: range_offset(phase, BIN_HW_MASKED),
             sw_meta_offset_words: state::RANGES + phase * BIN_COUNT * 2 + BIN_SW_MASKED * 2,
             sw_dispatch_offset: sw_masked_dispatch_args_offset(phase),
         }),
         (materials, textures) => {
-            // The cull bins two-sided and alpha-tested clusters as masked whenever the scene has a
-            // material table; drawn with no masked inputs, those clusters would vanish unreported.
+            // The cull bins cut-out clusters (and software-class two-sided ones) apart whenever the
+            // scene has a material table; with no masked inputs they would vanish unreported.
             static WARNED: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
             let mut warned = WARNED.lock().unwrap_or_else(|p| p.into_inner());
             if !warned.contains(&run.names.raster_early) {
