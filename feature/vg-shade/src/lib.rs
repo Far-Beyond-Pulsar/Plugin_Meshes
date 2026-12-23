@@ -104,7 +104,7 @@ fn shader_text(_rel: &str, embedded: &'static str) -> Cow<'static, str> {
 }
 
 /// [`COMMON_WGSL`] with what it needs composed before it: the row accessor
-/// `vgs_row` / `vgs_row_read` (`static_objects` or `vg_composed_words`,
+/// `vgs_row` / `vgs_row_read4` / `vgs_row_read` (`static_objects` or `vg_composed_words`,
 /// `helio_vg_format::object_words_wgsl`) and the composed parts' rules
 /// (`helio_vg_format::composed`).
 pub fn common_wgsl() -> String {
@@ -1507,7 +1507,7 @@ impl VgShade {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use glam::{Mat4, Vec2, Vec3};
+    use glam::{Mat4, Vec2, Vec3, Vec4};
     use helio_mats::MaterialProgram;
 
     fn validate(name: &str, source: &str) -> naga::Module {
@@ -1796,7 +1796,7 @@ mod tests {
                         Vec2::new(w, h),
                     );
                     let b = cpu_ref::bary_from_clip(c, ndc);
-                    let far = inv * glam::Vec4::new(ndc.x, ndc.y, 1e-6, 1.0);
+                    let far = inv * Vec4::new(ndc.x, ndc.y, 1e-6, 1.0);
                     let dir = (far.truncate() / far.w - cam_pos).normalize();
                     let Some(r) = cpu_ref::bary_from_ray(tri, cam_pos, dir) else {
                         continue;
@@ -1854,26 +1854,137 @@ mod tests {
         );
     }
 
+    /// The weights' steps to the next pixels are the differences of the exact
+    /// solves there (in f64), at triangles from a hundredth of a pixel to the
+    /// screen, seen face on to nearly edge on: the divide is not linearised, so
+    /// a neighbour far outside a small triangle is still where it is.
+    #[test]
+    fn a_barycentric_step_is_the_difference_of_two_solves() {
+        let size = Vec2::new(2560.0, 1440.0);
+        let (view, proj) = camera(size.x, size.y);
+        let to_world = view.inverse();
+        let exact = |c: [Vec4; 3], pixel: glam::DVec2| {
+            let size = size.as_dvec2();
+            let ndc = glam::DVec2::new(pixel.x / size.x * 2.0 - 1.0, 1.0 - pixel.y / size.y * 2.0);
+            let e = c
+                .map(|c| c.as_dvec4())
+                .map(|c| c.truncate().truncate() - ndc * c.w);
+            let n = [
+                e[1].perp_dot(e[2]),
+                e[2].perp_dot(e[0]),
+                e[0].perp_dot(e[1]),
+            ];
+            let s: f64 = n.iter().sum();
+            n.map(|v| v / s)
+        };
+        let mut tested = 0;
+        for depth in [0.5f32, 4.0, 40.0, 400.0] {
+            let pixel_width = 2.0 * depth * (30f32.to_radians()).tan() / size.y;
+            for pixels in [0.01f32, 0.1, 1.0, 10.0, 500.0] {
+                // The largest errors relative to the step: the step's, and two solves' subtracted.
+                let (mut worst, mut worst_solved) = (0.0f64, 0.0f64);
+                for tilt in [0.0f32, 1.0, 1.4, 1.55] {
+                    for (x, y) in [(0.03f32, -0.02f32), (0.7, 0.4), (-0.8, -0.45)] {
+                        let r = pixels * pixel_width;
+                        let (sin, cos) = tilt.sin_cos();
+                        let centre = Vec3::new(x * depth, y * depth, -depth);
+                        let corner = |a: f32, b: f32| {
+                            to_world.transform_point3(
+                                centre + Vec3::new(a * r, b * r * cos, -b * r * sin),
+                            )
+                        };
+                        let tri = [corner(-0.5, -0.4), corner(0.6, -0.3), corner(0.1, 0.7)];
+                        let c = tri.map(|p| cpu_ref::clip(view, proj, p));
+                        if c.iter().any(|c| c.w <= 0.05) {
+                            continue;
+                        }
+                        let middle = (c[0] + c[1] + c[2]) / 3.0;
+                        let ndc = middle.truncate().truncate() / middle.w;
+                        let pixel =
+                            Vec2::new((ndc.x * 0.5 + 0.5) * size.x, (0.5 - ndc.y * 0.5) * size.y)
+                                .floor()
+                                + 0.5;
+                        let [at, dx, dy] = cpu_ref::bary_steps(
+                            c,
+                            cpu_ref::pixel_ndc(pixel, size),
+                            Vec2::new(2.0, -2.0) / size,
+                        );
+                        let pixel = pixel.as_dvec2();
+                        let here = exact(c, pixel);
+                        let old =
+                            cpu_ref::bary_from_clip(c, cpu_ref::pixel_ndc(pixel.as_vec2(), size));
+                        assert_eq!(at, old, "the weights are `vgs_bary`'s");
+                        for (step, towards) in [(dx, glam::DVec2::X), (dy, glam::DVec2::Y)] {
+                            let there = exact(c, pixel + towards);
+                            let solved = cpu_ref::bary_from_clip(
+                                c,
+                                cpu_ref::pixel_ndc((pixel + towards).as_vec2(), size),
+                            );
+                            let error = |got: [f64; 3]| {
+                                (0..3)
+                                    .map(|i| (got[i] - (there[i] - here[i])).abs())
+                                    .fold(0.0, f64::max)
+                            };
+                            let largest = (0..3)
+                                .map(|i| (there[i] - here[i]).abs())
+                                .fold(1e-12, f64::max);
+                            worst = worst.max(error(step.map(f64::from)) / largest);
+                            worst_solved = worst_solved.max(
+                                error(std::array::from_fn(|i| {
+                                    f64::from(solved[i]) - f64::from(old[i])
+                                })) / largest,
+                            );
+                            tested += 1;
+                        }
+                    }
+                }
+                assert!(
+                    worst <= worst_solved.max(1e-4),
+                    "depth {depth} size {pixels}: off by {worst}, two solves by {worst_solved}"
+                );
+            }
+        }
+        assert!(tested > 300, "{tested} steps tested");
+    }
+
     /// The shade's order of the screen's pixels lists each once, at any size, and
     /// each run of 64 (a workgroup) is one tile while the screen is whole tiles.
     /// The WGSL is held to the twin by `tests/shared_helpers.rs`.
     #[test]
     fn the_points_list_every_pixel_once_in_tiles() {
-        for size in [[1, 1], [7, 3], [8, 8], [9, 17], [64, 40], [61, 53], [250, 31], [1515, 575]] {
+        for size in [
+            [1, 1],
+            [7, 3],
+            [8, 8],
+            [9, 17],
+            [64, 40],
+            [61, 53],
+            [250, 31],
+            [1515, 575],
+        ] {
             let count = size[0] * size[1];
             let mut seen = vec![false; count as usize];
             for point in 0..count {
                 let px = cpu_ref::point_pixel(point, size);
-                assert!(px[0] < size[0] && px[1] < size[1], "{size:?}: point {point} is {px:?}");
+                assert!(
+                    px[0] < size[0] && px[1] < size[1],
+                    "{size:?}: point {point} is {px:?}"
+                );
                 assert_eq!(cpu_ref::point_of(px, size), point, "{size:?}: {px:?}");
                 let at = (px[1] * size[0] + px[0]) as usize;
-                assert!(!std::mem::replace(&mut seen[at], true), "{size:?}: {px:?} twice");
+                assert!(
+                    !std::mem::replace(&mut seen[at], true),
+                    "{size:?}: {px:?} twice"
+                );
             }
         }
         let size = [64, 40];
         for group in 0..size[0] * size[1] / 64 {
             let tile = |point| cpu_ref::point_pixel(point, size).map(|v| v / cpu_ref::POINT_TILE);
-            assert!((1..64).all(|lane| tile(group * 64 + lane) == tile(group * 64)), "group {group}");
+            assert!(
+                (1..64).all(|lane| tile(group * 64 + lane) == tile(group * 64)),
+                "group {group}"
+            );
         }
     }
 

@@ -1,6 +1,6 @@
 //! CPU references of the shader math, for tests and for tools that want to
 //! reproduce the shade (e.g. a debug picker). Mirrors `vgs_bary`,
-//! `vgs_pixel_ndc`, `vgs_point_of` and `vgs_point_pixel` in
+//! `vgs_bary_steps`, `vgs_pixel_ndc`, `vgs_point_of` and `vgs_point_pixel` in
 //! `shaders/vg_common.wgsl` exactly.
 
 use glam::{Mat4, Vec2, Vec3, Vec4};
@@ -31,6 +31,41 @@ pub fn bary_from_clip(c: [Vec4; 3], ndc: Vec2) -> [f32; 3] {
         return [1.0, 0.0, 0.0];
     }
     [b[0] / s, b[1] / s, b[2] / s]
+}
+
+/// [`bary_from_clip`] at `ndc`, and how far the weights move to the neighbours
+/// `step.x` along x and `step.y` along y (`vgs_bary_steps`).
+pub fn bary_steps(c: [Vec4; 3], ndc: Vec2, step: Vec2) -> [[f32; 3]; 3] {
+    let e = c.map(|c| c.truncate().truncate() - ndc * c.w);
+    let cross = |a: usize, b: usize| e[a].x * e[b].y - e[b].x * e[a].y;
+    let n = [cross(1, 2), cross(2, 0), cross(0, 1)];
+    let x = |a: usize, b: usize| (c[b].w * e[a].y - c[a].w * e[b].y) * step.x;
+    let y = |a: usize, b: usize| (c[a].w * e[b].x - c[b].w * e[a].x) * step.y;
+    let s = n[0] + n[1] + n[2];
+    let nothing = [1.0, 0.0, 0.0];
+    let at = if s.abs() < 1e-30 {
+        nothing
+    } else {
+        n.map(|v| v / s)
+    };
+    let moved = |along: [f32; 3]| -> [f32; 3] {
+        let more = along[0] + along[1] + along[2];
+        let there = s + more;
+        std::array::from_fn(|i| {
+            if there.abs() < 1e-30 {
+                nothing[i] - at[i]
+            } else if s.abs() < 1e-30 {
+                (n[i] + along[i]) / there - at[i]
+            } else {
+                (along[i] - at[i] * more) / there
+            }
+        })
+    };
+    [
+        at,
+        moved([x(1, 2), x(2, 0), x(0, 1)]),
+        moved([y(1, 2), y(2, 0), y(0, 1)]),
+    ]
 }
 
 /// Clip-space position under the engine's `proj * (view * world)` order.
@@ -86,5 +121,8 @@ pub fn point_pixel(point: u32, size: [u32; 2]) -> [u32; 2] {
     let column = in_band / (POINT_TILE * rows);
     let cols = POINT_TILE.min(size[0] - column * POINT_TILE);
     let in_tile = in_band - column * POINT_TILE * rows;
-    [column * POINT_TILE + in_tile % cols, band * POINT_TILE + in_tile / cols]
+    [
+        column * POINT_TILE + in_tile % cols,
+        band * POINT_TILE + in_tile / cols,
+    ]
 }
