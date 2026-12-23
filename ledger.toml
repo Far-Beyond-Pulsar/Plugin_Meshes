@@ -126,7 +126,7 @@ status = "verified"
 
 [[schema]]
 type = "VirtualGeometryOverrideRow"
-path = "meshes_component::components::virtual_geometry_component::VirtualGeometryOverrideRow"
+path = "meshes_component::components::virtual_geometry_component::rows::VirtualGeometryOverrideRow"
 buffers = ["vg_instance_overrides"]
 clears_on_remove = false
 releases_var_len = true
@@ -684,9 +684,9 @@ status = "verified"
 
 [[site]]
 pattern = "change-cursor"
-file = "plugins/vendor/meshes/src/runtime.rs"
+file = "plugins/vendor/meshes/src/rendering.rs"
 count = 2
-owner = "plugins/vendor/meshes/src/runtime.rs (the plugin root's AnimatedContent watches)"
+owner = "plugins/vendor/meshes/src/rendering.rs (the plugin root's AnimatedContent watches)"
 disposition = "keep: the kind's own, moved with it into its plugin (plugin-migration.md Phases B and C); registered from its root crate since p19"
 target_contract = "Phase C; plugin-migration.md"
 test = "none: no test names this row; the owning plugin's suites cover its behaviour"

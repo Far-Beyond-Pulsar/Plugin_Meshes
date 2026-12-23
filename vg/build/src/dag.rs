@@ -45,6 +45,25 @@ use crate::simplify::{
     COVERAGE_FOOTPRINT,
 };
 
+/// A stage of a build, as [`crate::build_vgeo_observed`] reports its end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Stage {
+    /// Vertices welded, small pieces marked.
+    Weld,
+    /// The full mesh split into clusters.
+    Cluster,
+    /// A level's clusters put into groups.
+    Group,
+    /// A level's groups simplified.
+    Simplify,
+    /// The simplified groups split into clusters.
+    Split,
+    /// The simplified groups measured against the original surface.
+    Measure,
+    /// The file written.
+    Pack,
+}
+
 pub const NONE: u32 = u32::MAX;
 /// A triangle with its material section.
 type MatTri = ([u32; 3], u32);
@@ -139,6 +158,14 @@ fn split_into_clusters(vs: &VertexStore, tris: &[MatTri]) -> Vec<Piece> {
 }
 
 pub fn build_dag(mesh: &MeshInput) -> Result<Dag, BuildError> {
+    build_dag_observed(mesh, &mut |_| {})
+}
+
+/// [`build_dag`], telling `done` each stage as it ends.
+pub(crate) fn build_dag_observed(
+    mesh: &MeshInput,
+    done: &mut dyn FnMut(Stage),
+) -> Result<Dag, BuildError> {
     mesh.validate()?;
     let (mut vs, tris) = weld(mesh);
     vs.release_lookup();
@@ -146,6 +173,7 @@ pub fn build_dag(mesh: &MeshInput) -> Result<Dag, BuildError> {
     if tris.is_empty() {
         return Err(BuildError::EmptyMesh);
     }
+    done(Stage::Weld);
     let mut dag = Dag {
         vs,
         clusters: Vec::new(),
@@ -209,6 +237,8 @@ pub fn build_dag(mesh: &MeshInput) -> Result<Dag, BuildError> {
         }
     }
 
+    done(Stage::Cluster);
+
     // ── levels ─────────────────────────────────────────────────────────────
     // Largest group whose streams are guaranteed to fit one page (worst case:
     // 128 verts/cluster, 12 B position, 3x u16 indices per triangle).
@@ -240,6 +270,7 @@ pub fn build_dag(mesh: &MeshInput) -> Result<Dag, BuildError> {
                     .collect()
             })
             .collect();
+        done(Stage::Group);
         // Reference error and diameter of each group (see the module docs).
         let reference: Vec<(f32, f32)> = groups
             .par_iter()
@@ -320,6 +351,8 @@ pub fn build_dag(mesh: &MeshInput) -> Result<Dag, BuildError> {
             break;
         }
 
+        done(Stage::Simplify);
+
         // Serial: allocate the placed vertices (ids must not depend on thread
         // scheduling) and translate output corners to global ids.
         let base0 = dag.vs.len() as u32;
@@ -384,6 +417,31 @@ pub fn build_dag(mesh: &MeshInput) -> Result<Dag, BuildError> {
             .map(|s| s.as_ref().map(|t| split_into_clusters(&dag.vs, t)))
             .collect();
 
+        done(Stage::Split);
+
+        // Each accepted group's sphere contains every child sphere (so
+        // containment is monotone up the DAG) and every vertex the simplifier
+        // produced; with it the largest error of its children.
+        let spheres: Vec<Option<([f32; 4], f32)>> = groups
+            .par_iter()
+            .zip(&staged)
+            .map(|(members, tris)| {
+                let mut sphere = dag.clusters[members[0] as usize].sphere;
+                let mut child_err = 0.0f32;
+                for &c in members {
+                    sphere = sphere_union(sphere, dag.clusters[c as usize].sphere);
+                    child_err = child_err.max(dag.clusters[c as usize].self_error);
+                }
+                for &v in tris.as_ref()?.iter().flat_map(|(t, _)| t) {
+                    let p = dag.vs.pos[v as usize];
+                    sphere = sphere_union(sphere, [p[0], p[1], p[2], 0.0]);
+                }
+                Some((sphere, child_err))
+            })
+            .collect();
+        drop(staged);
+        let floor_of = |sphere: [f32; 4]| 1e-5 * sphere[3].max(1e-6);
+
         // Measure the deviation of every simplified group from the original
         // surface it stands for (both directions, see `deviation`).
         let attr = |v: u32| attr_of(&dag.vs, v);
@@ -412,7 +470,8 @@ pub fn build_dag(mesh: &MeshInput) -> Result<Dag, BuildError> {
             .par_iter()
             .zip(parts.par_iter())
             .zip(inputs.par_iter())
-            .map(|((members, pieces), input)| {
+            .enumerate()
+            .map(|(group, ((members, pieces), input))| {
                 let pieces = pieces.as_ref()?;
                 let mut owned: Vec<u32> = members
                     .iter()
@@ -466,6 +525,12 @@ pub fn build_dag(mesh: &MeshInput) -> Result<Dag, BuildError> {
                     })
                     .collect();
                 let piece_tris: Vec<&[[u32; 3]]> = pieces.iter().map(|p| p.0.as_slice()).collect();
+                // What the group's error is at least; anything for a coverage
+                // error, which measures nothing.
+                let enough = match coverage[group] {
+                    Some(_) => f32::INFINITY,
+                    None => spheres[group].map_or(0.0, |(sphere, child)| child.max(floor_of(sphere))),
+                };
                 Some(measure(
                     &original,
                     Region {
@@ -475,38 +540,27 @@ pub fn build_dag(mesh: &MeshInput) -> Result<Dag, BuildError> {
                     &piece_tris,
                     &neighbours,
                     &surface,
+                    enough,
                 ))
             })
             .collect();
 
+        done(Stage::Measure);
         let mut next: Vec<u32> = Vec::with_capacity(cur.len());
-        for ((((members, pieces), meas), cov), st) in groups
+        for ((((members, pieces), meas), cov), sphere) in groups
             .into_iter()
             .zip(parts)
             .zip(measured)
             .zip(coverage)
-            .zip(staged)
+            .zip(spheres)
         {
-            let (Some(pieces), Some(meas), Some(st)) = (pieces, meas, st) else {
+            let (Some(pieces), Some(meas)) = (pieces, meas) else {
                 // Kept its triangles: the clusters wait for the next level.
                 next.extend_from_slice(&members);
                 continue;
             };
-            // Group sphere contains every child sphere (so containment is
-            // monotone up the DAG) and every vertex the simplifier produced.
-            let mut sphere = dag.clusters[members[0] as usize].sphere;
-            let mut child_err = 0.0f32;
-            for &c in &members {
-                sphere = sphere_union(sphere, dag.clusters[c as usize].sphere);
-                child_err = child_err.max(dag.clusters[c as usize].self_error);
-            }
-            for (t, _) in &st {
-                for &v in t {
-                    let p = dag.vs.pos[v as usize];
-                    sphere = sphere_union(sphere, [p[0], p[1], p[2], 0.0]);
-                }
-            }
-            let floor = 1e-5 * sphere[3].max(1e-6);
+            let (sphere, child_err) = sphere.expect("a group with pieces has a sphere");
+            let floor = floor_of(sphere);
             let mut error = match cov {
                 Some((n, foot)) => {
                     let spacing = sphere[3] * (4.18879 / n.max(1) as f32).cbrt();
