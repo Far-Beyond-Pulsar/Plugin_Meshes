@@ -45,7 +45,7 @@ struct VertexOutput {
 
 @group(0) @binding(0) var<storage, read> cameras: array<Camera, 2>;
 @group(0) @binding(1) var<uniform>       globals: Globals;
-@group(0) @binding(2) var<storage, read> static_objects: array<u32>;
+@group(0) @binding(2) var<storage, read> static_objects: array<vec4<u32>>;
 @group(0) @binding(3) var<storage, read> coordinate_spaces: array<mat4x4<f32>>;
 @group(0) @binding(4) var<storage, read> coordinate_spaces_prev: array<mat4x4<f32>>;
 @group(0) @binding(5) var<storage, read> visible: array<VgVisibleCluster>;
@@ -61,7 +61,7 @@ struct VertexOutput {
 @group(0) @binding(13) var<storage, read> instance_remaps: array<u32>;
 @group(0) @binding(14) var<uniform> view_remaps: HelioViewRemaps;
 // Composed instances' rows (`static_objects`' layout) and part table.
-@group(0) @binding(15) var<storage, read> vg_composed_words: array<u32>;
+@group(0) @binding(15) var<storage, read> vg_composed_words: array<vec4<u32>>;
 @group(0) @binding(16) var<storage, read> vg_composed_parts: VgComposedTable;
 // The frame's G-buffer targets, written as storage.
 @group(0) @binding(17) var out_albedo: texture_storage_2d<rgba8unorm, write>;
@@ -139,7 +139,11 @@ fn vg_shade(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
     let part_row = vgs_part_row(cs, cluster, tri.x);
 
     let cam = cameras[0];
-    let space_id = vgs_space_id(row_word);
+    // The row's words outside its matrices: each the third of its four.
+    let material_slot = vgs_row_read4(row_word + VGS_OBJ_MATERIAL_SLOT).z;
+    let row_vertex_offset = vgs_row_read4(row_word + VGS_OBJ_VERTEX_OFFSET).z;
+    let row_flags = vgs_row_read4(row_word + VGS_OBJ_FLAGS).z;
+    let space_id = vgs_flags_space(row_flags);
     let space = coordinate_spaces[space_id];
     let space_prev = coordinate_spaces_prev[space_id];
     let space_rot = mat3x3<f32>(space[0].xyz, space[1].xyz, space[2].xyz);
@@ -161,32 +165,28 @@ fn vg_shade(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
     let c1 = cam.proj * (cam.view * vec4<f32>(w1, 1.0));
     let c2 = cam.proj * (cam.view * vec4<f32>(w2, 1.0));
 
-    // Previous-frame clip positions, exactly as the classic vertex stage
-    // derives them (the coordinate space's own previous transform included).
-    let pc0 = cam.prev_view_proj * (space_prev * (prev_model * vec4<f32>(p0, 1.0)));
-    let pc1 = cam.prev_view_proj * (space_prev * (prev_model * vec4<f32>(p1, 1.0)));
-    let pc2 = cam.prev_view_proj * (space_prev * (prev_model * vec4<f32>(p2, 1.0)));
-
     // Analytic UV derivatives from the exact barycentrics of the pixel and its
     // +x / +y neighbours (the pixel ray differentials).
     let size = vec2<f32>(f32(params.width), f32(params.height));
     let centre = vec2<f32>(px) + vec2<f32>(0.5);
-    let bc = vgs_bary(c0, c1, c2, vgs_pixel_ndc(centre, size));
+    let bary = vgs_bary_steps(c0, c1, c2, vgs_pixel_ndc(centre, size), vec2<f32>(2.0, -2.0) / size);
+    let bc = bary.at;
     let b = vgs_covered_bary(bc);
-    let bx = vgs_bary(c0, c1, c2, vgs_pixel_ndc(centre + vec2<f32>(1.0, 0.0), size));
-    let by = vgs_bary(c0, c1, c2, vgs_pixel_ndc(centre + vec2<f32>(0.0, 1.0), size));
-    let uv_c = a0.uv0 * bc.x + a1.uv0 * bc.y + a2.uv0 * bc.z;
-    material_duv_dx = (a0.uv0 * bx.x + a1.uv0 * bx.y + a2.uv0 * bx.z) - uv_c;
-    material_duv_dy = (a0.uv0 * by.x + a1.uv0 * by.y + a2.uv0 * by.z) - uv_c;
+    let bx = bc + bary.dx;
+    let by = bc + bary.dy;
+    material_duv_dx = a0.uv0 * bary.dx.x + a1.uv0 * bary.dx.y + a2.uv0 * bary.dx.z;
+    material_duv_dy = a0.uv0 * bary.dy.x + a1.uv0 * bary.dy.y + a2.uv0 * bary.dy.z;
     // An upscaled view reads finer levels (`UpscaleOptions`).
     let texture_footprint = exp2(bitcast<f32>(cam.view_info.x));
     material_duv_dx *= texture_footprint;
     material_duv_dy *= texture_footprint;
 
-    let nm0 = vgs_obj_vec4(row_word + VGS_OBJ_NORMAL_MAT);
-    let nm1 = vgs_obj_vec4(row_word + VGS_OBJ_NORMAL_MAT + 4u);
-    let nm2 = vgs_obj_vec4(row_word + VGS_OBJ_NORMAL_MAT + 8u);
-    let normal_mat = space_rot * mat3x3<f32>(nm0.xyz, nm1.xyz, nm2.xyz) * vgs_normal_pre(inst, row_word, row_transform, part_row, f32(params.height));
+    let normal0 = vgs_row_read4(row_word + VGS_OBJ_NORMAL_MAT);
+    let normal1 = vgs_row_read4(row_word + VGS_OBJ_NORMAL_MAT + 4u);
+    let nm0 = bitcast<vec3<f32>>(normal0.xyz);
+    let nm1 = bitcast<vec3<f32>>(normal1.xyz);
+    let nm2 = vgs_obj_vec4(row_word + VGS_OBJ_NORMAL_MAT + 8u).xyz;
+    let normal_mat = space_rot * mat3x3<f32>(nm0, nm1, nm2) * vgs_normal_pre(inst, row_word, row_transform, part_row, f32(params.height));
     let model_mat3 = space_rot * mat3x3<f32>(transform[0].xyz, transform[1].xyz, transform[2].xyz);
 
     var input: VertexOutput;
@@ -199,15 +199,19 @@ fn vg_shade(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
     input.world_tangent = normalize(model_mat3 * (a0.tangent * b.x + a1.tangent * b.y + a2.tangent * b.z));
     input.bitangent_sign = a0.bitangent_sign;
     input.tex_coords = a0.uv0 * b.x + a1.uv0 * b.y + a2.uv0 * b.z;
-    input.material_id = vgs_row_read(row_word + VGS_OBJ_MATERIAL_SLOT);
+    input.material_id = material_slot;
     input.lightmap_uv = GBUFFER_TAG_PLAIN;
-    input.prev_clip_position = pc0 * b.x + pc1 * b.y + pc2 * b.z;
+    // The point in the asset, and where last frame had it, as the classic
+    // vertex stage derives it (the coordinate space's own previous transform
+    // included).
+    let p = p0 * b.x + p1 * b.y + p2 * b.z;
+    input.prev_clip_position = cam.prev_view_proj * (space_prev * (prev_model * vec4<f32>(p, 1.0)));
     let moved = any(prev_model[0] != transform[0]) || any(prev_model[1] != transform[1])
         || any(prev_model[2] != transform[2]) || any(prev_model[3] != transform[3])
         || any(space_prev[0] != space[0]) || any(space_prev[1] != space[1])
         || any(space_prev[2] != space[2]) || any(space_prev[3] != space[3]);
     input.marks = select(0u, MESH_MARK_MOVING, moved)
-        | select(0u, MESH_MARK_NO_DECALS, (vgs_row_read(row_word + VGS_OBJ_FLAGS) & VGS_OBJ_NO_DECALS) != 0u);
+        | select(0u, MESH_MARK_NO_DECALS, (row_flags & VGS_OBJ_NO_DECALS) != 0u);
 
     let material = material_at(input.material_id);
     let material_tex = material_texture_data(material, input.material_id);
@@ -216,7 +220,7 @@ fn vg_shade(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
     // with the gradients of the normal.
     if (material.flags & MATERIAL_FLAG_DOUBLE_SIDED) != 0u
         && !vgs_front_facing(c0, c1, c2, vgs_transform_mirrored(transform, cam.view_info.y)
-            != ((vgs_row_read(row_word + VGS_OBJ_FLAGS) & VGS_OBJ_REVERSED) != 0u)) {
+            != ((row_flags & VGS_OBJ_REVERSED) != 0u)) {
         input.world_normal = -input.world_normal;
         input.bitangent_sign = -input.bitangent_sign;
         material_dn_dx = -material_dn_dx;
@@ -246,8 +250,8 @@ fn vg_shade(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
     // plus one: 0 is no instance).
     material_instance_key = inst.object_row + 1u;
     // A set's instance has no scene row: its record's own value.
-    if (vgs_row_read(row_word + VGS_OBJ_FLAGS) & VGS_OBJ_SET) != 0u {
-        material_instance_key = vgs_row_read(row_word + VGS_OBJ_VERTEX_OFFSET) + 1u;
+    if (row_flags & VGS_OBJ_SET) != 0u {
+        material_instance_key = row_vertex_offset + 1u;
     }
     texture_demand_take_turn(point.index, globals.frame);
     var surface = radiant_eval_surface(material, material_tex, material_input);
@@ -257,11 +261,11 @@ fn vg_shade(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
         surface = surface_with_transmission(surface, material_transmitted(material, surface.albedo.rgb));
     }
     // A seeded plant's leaves in its own shade, as its impostor and the classic drawer shade them.
-    surface = mesh_tinted(surface, vgs_tint_seed(row_word));
+    surface = mesh_tinted(surface, select(0u, row_vertex_offset, (row_flags & VGS_ROW_TINT_SEED) != 0u));
     // The indirect light the plant hides from this point, its parts and its crown, as its
     // impostor bakes it.
-    let sky = vec2<u32>(vgs_row_read(row_word + VGS_OBJ_CROWN_SKY), vgs_row_read(row_word + VGS_OBJ_CROWN_SKY + 4u));
-    surface.ao *= 1.0 - clamp(crown_sky_occlusion(sky, p0 * b.x + p1 * b.y + p2 * b.z), 0.0, 1.0);
+    let sky = vec2<u32>(normal0.w, normal1.w);
+    surface.ao *= 1.0 - clamp(crown_sky_occlusion(sky, p), 0.0, 1.0);
     // The material shades in its content's space; the G-buffer holds the
     // drawn space's normal.
     surface.normal = content_to_drawn * surface.normal;

@@ -313,15 +313,20 @@ pub fn object_row_wgsl(name: &str, row: &str, objects: &str, composed: &str) -> 
     )
 }
 
-/// The object-row accessor of a pass that reads the rows as `u32` words
-/// (`words_per_row` a row): `fn {name}(inst: VgInstance, section: u32) -> u32`
-/// is the row's first word, tagged with bit 31 when the row is in `{composed}`
-/// (so a table needs fewer than 2^31 words); `fn {name}_read(word: u32) -> u32`
-/// reads a tagged word (a row's first word plus an offset) from its table.
-/// Same choice as [`object_row_wgsl`].
+/// The object-row accessor of a pass that reads the rows as words
+/// (`words_per_row` a row, whole `vec4<u32>`s): `fn {name}(inst: VgInstance,
+/// section: u32) -> u32` is the row's first word, tagged with bit 31 when the
+/// row is in `{composed}` (so a table needs fewer than 2^31 words);
+/// `fn {name}_read4(word: u32) -> vec4<u32>` reads the four words around a
+/// tagged word (a row's first word plus an offset) from its table, and
+/// `fn {name}_read(word: u32) -> u32` that word alone: a reader of several
+/// words takes them by fours, one load and one choice of table each. The pass
+/// declares both tables as `array<vec4<u32>>`. Same choice as
+/// [`object_row_wgsl`].
 pub fn object_words_wgsl(name: &str, words_per_row: u32, objects: &str, composed: &str) -> String {
+    assert!(words_per_row.is_multiple_of(4), "a row is whole vec4s");
     format!(
-        "fn {name}(inst: VgInstance, section: u32) -> u32 {{\n    let word = (inst.object_row + section) * {words_per_row}u;\n    return select(word, word | 0x80000000u, vg_inst_composed(inst));\n}}\nfn {name}_read(word: u32) -> u32 {{\n    if (word & 0x80000000u) != 0u {{ return {composed}[word & 0x7fffffffu]; }}\n    return {objects}[word];\n}}\n"
+        "fn {name}(inst: VgInstance, section: u32) -> u32 {{\n    let word = (inst.object_row + section) * {words_per_row}u;\n    return select(word, word | 0x80000000u, vg_inst_composed(inst));\n}}\nfn {name}_read4(word: u32) -> vec4<u32> {{\n    if (word & 0x80000000u) != 0u {{ return {composed}[(word & 0x7fffffffu) >> 2u]; }}\n    return {objects}[word >> 2u];\n}}\nfn {name}_read(word: u32) -> u32 {{\n    let four = {name}_read4(word);\n    return four[word & 3u];\n}}\n"
     )
 }
 
