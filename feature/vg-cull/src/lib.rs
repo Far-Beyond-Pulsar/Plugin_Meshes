@@ -285,8 +285,8 @@ mod core;
 mod pass;
 
 pub use crate::core::{
-    VgCullBuffers, VgCullConfig, VgCullCore, VgCullDemand, VgCullFrame, VgCullInputs, VgCullTree,
-    QUEUE_DEMAND_CEILING,
+    VgCullBuffers, VgCullConfig, VgCullCore, VgCullDemand, VgCullFrame, VgCullInputs, VgCullShare,
+    VgCullTree, QUEUE_DEMAND_CEILING,
 };
 pub use crate::pass::{
     VgCullDynamic, VgCullEarlyPass, VgCullFallbackSink, VgCullFrameData, VgCullLatePass, VgCullReportSink,
