@@ -102,6 +102,30 @@ pub static VIRTUAL_GEOMETRY: Group = Group {
             false,
             "Simplified vines, roots and grass are widened so that they do not get thinner and fade out with distance; close to it their outline is a little less exact. Turning it on or off prepares every mesh with virtual geometry again. Meshes too intricate for the ordinary way always do this",
         ))),
+        advanced(live(number(
+            "fallback_largest_error",
+            "Simple Copy Error, Large Meshes (m)",
+            PAGE,
+            (0.001, 10.0, 0.001),
+            0.02,
+            "How far a simple copy may be from the real shape, however large the mesh. Terrain and cliffs need it: a share of their radius is metres, and their dips would lie in the shadow of the copy. Kept as far as Simple Copies Memory allows, the furthest off first. A mesh that sets its own error is not held to it",
+        ))),
+        advanced(live(number(
+            "coarsest_copy_error",
+            "Coarsest Copy",
+            PAGE,
+            (0.0, 0.25, 0.01),
+            0.0,
+            "Saves video memory: how far, as a share of the mesh's radius, a simple copy may be from the real shape where that keeps at least 80 % of the surface. Shadows and reflections of most meshes get rougher; the meshes themselves do not. 0.05 takes about half the memory. 0: off, copies are as close as Simple Copy Error says",
+        ))),
+        advanced(live(integer(
+            "fallback_budget_mb",
+            "Simple Copies Memory (MiB)",
+            LIMITS,
+            (0, 16_384),
+            0,
+            "Video memory for the simple copies of all meshes together. When they need more, copies get rougher one by one, the ones it shows least on first, but never rougher than Simple Copy Error allows, even over this limit. The structure ray tracing keeps over each copy comes on top. 0: automatic, what that needs and 256 MiB more",
+        ))),
         advanced(live(toggle(
             "two_phase_occlusion",
             "Two-Step Hidden Check",
@@ -173,6 +197,15 @@ pub struct VirtualGeometrySettings {
     /// is ready, and by shadows and rays). The project default; a mesh asset
     /// may set its own (`MeshAssetSettings::vg_fallback_error`).
     pub fallback_relative_error: f32,
+    /// The most a fallback may be off in metres where its mesh is placed,
+    /// whatever its radius; a mesh asset with its own error is exempt.
+    pub fallback_largest_error: f32,
+    /// The share of its radius a fallback may be off where that keeps its
+    /// surface, to save memory; 0: no more than `fallback_relative_error`.
+    pub coarsest_copy_error: f32,
+    /// MiB of all fallbacks' vertices and indices together, 0: automatic
+    /// (`crate::copy_budget`).
+    pub fallback_budget_mb: u32,
     /// Most milliseconds of a frame spent swapping instances to their
     /// fallbacks and back (each swap rewrites the instance's mesh). 0 swaps
     /// every instance in one frame. The rest wait for the next frame.
@@ -205,7 +238,23 @@ impl VirtualGeometrySettings {
             keep_thin_shapes: settings.bool("keep_thin_shapes"),
             two_phase_occlusion: settings.bool("two_phase_occlusion"),
             fallback_relative_error: f("fallback_relative_error"),
+            fallback_largest_error: f("fallback_largest_error"),
+            coarsest_copy_error: f("coarsest_copy_error"),
+            fallback_budget_mb: n("fallback_budget_mb"),
             swap_budget_ms: n("swap_budget_ms"),
+        }
+    }
+
+    /// The bounds on fallbacks.
+    pub fn copies(&self) -> crate::copy_budget::CopySettings {
+        crate::copy_budget::CopySettings {
+            relative_error: self.fallback_relative_error,
+            largest_error: self.fallback_largest_error,
+            coarsest: self.coarsest_copy_error,
+            budget_bytes: match self.fallback_budget_mb {
+                0 => None,
+                mb => Some(u64::from(mb) << 20),
+            },
         }
     }
 
@@ -229,6 +278,9 @@ impl VirtualGeometrySettings {
         self.prefetch_factor = held("prefetch_factor", self.prefetch_factor);
         self.tile_density_limit = held("tile_density_limit", self.tile_density_limit);
         self.fallback_relative_error = held("fallback_relative_error", self.fallback_relative_error);
+        self.fallback_largest_error = held("fallback_largest_error", self.fallback_largest_error);
+        self.coarsest_copy_error = held("coarsest_copy_error", self.coarsest_copy_error);
+        self.fallback_budget_mb = held("fallback_budget_mb", self.fallback_budget_mb as f32) as u32;
         self.page_budget_mb = held("page_budget_mb", self.page_budget_mb as f32) as u32;
         self.swap_budget_ms = held("swap_budget_ms", self.swap_budget_ms as f32) as u32;
         self.max_visible_clusters = self
@@ -259,6 +311,9 @@ mod tests {
         assert_eq!(s.max_visible_clusters, 4_194_304);
         assert!(s.two_phase_occlusion && !s.keep_thin_shapes);
         assert_eq!(s.fallback_relative_error, helio_vg_stream::ProxyOptions::DEFAULT_RELATIVE_ERROR);
+        assert_eq!(s.fallback_largest_error, helio_vg_stream::ProxyOptions::DEFAULT_LARGEST_ERROR);
+        assert_eq!((s.coarsest_copy_error, s.fallback_budget_mb), (0.0, 0));
+        assert_eq!(s.copies().budget_bytes, None, "automatic");
         assert_eq!(s.swap_budget_ms, 4);
         assert_eq!(s.sanitized(), s, "the defaults are inside their own ranges");
         assert_eq!(VirtualGeometrySettings::from_config(&ConfigManager::new()), s, "an empty database");

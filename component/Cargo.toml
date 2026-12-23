@@ -54,6 +54,11 @@ prepare = ["gpu", "dep:asset_preparation", "dep:helio-clade-build", "dep:editor_
 # Scene editing widgets are needed only when the editor links this component.
 editor = ["prepare", "dep:gpui-ce", "dep:ui", "dep:ui_common", "pulsar_reflection/prims-gpui", "plugin_editor_api/editor"]
 
+# What meshes' simple copies cost and how far they are off, from their files.
+[[example]]
+name = "copy_costs"
+required-features = ["gpu"]
+
 [dependencies]
 # The game's slim feature set (as pulsar_game): linking the plugin must not
 # pull the editor's features into a game build. A path dependency because

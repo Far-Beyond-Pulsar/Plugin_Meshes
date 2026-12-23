@@ -50,6 +50,8 @@ pub mod clade_vg;
 pub mod clade_vg_cook;
 #[cfg(feature = "gpu")]
 pub mod clade_view;
+#[cfg(feature = "gpu")]
+pub mod copy_budget;
 pub mod components;
 #[cfg(feature = "gpu")]
 mod expected_geometry;

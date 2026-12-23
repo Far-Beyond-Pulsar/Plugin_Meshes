@@ -18,7 +18,9 @@
 //!   other, from the classic geometry its component holds: once its
 //!   virtual geometry is drawn that is its fallback, an error-bounded cut of
 //!   its cluster DAG (`crate::virtual_geometry_host`; the mesh asset's or the
-//!   project's error bound), so rays see at most that error, and its BLAS
+//!   project's error bound), so rays see at most that error, which its rows
+//!   carry (`RayInstance::copy_error`): a ray does not meet the copy of the
+//!   very surface it leaves. Its BLAS
 //!   reads the fallback's vertices already on the GPU (the full geometry is
 //!   no longer there). Until then, and where virtual geometry is not drawn,
 //!   it is the full geometry, exact.
@@ -1443,7 +1445,7 @@ impl WorldRayScene {
                     skinned_vertex: skin.cache_vertex,
                     program: 0,
                     emitter: 0,
-                    _pad: 0,
+                    copy_error: 0.0,
                 })
                 .collect(),
             materials: sections.iter().map(|(_, material, _)| *material).collect(),
@@ -1509,18 +1511,20 @@ impl WorldRayScene {
             StaticMeshDraw::of(mesh).sections,
             indices.count,
         )?;
+        // Virtual geometry draws it: its classic geometry is the fallback.
+        let cut = if mesh.full_geometry.is_some() { helio_mesh_api::RAY_INSTANCE_CUT } else { 0 };
         let row =
             |first_index, base_vertex, flags, material: Entity, surface: &Surface| RayInstance {
                 first_index,
                 base_vertex,
-                flags: flags | surface.flags,
+                flags: flags | surface.flags | cut,
                 material: row_of(material),
                 transmission: surface.sheet.unwrap_or([0.0; 3]),
                 instance: 0,
                 skinned_vertex: 0,
                 program: 0,
                 emitter: 0,
-                _pad: 0,
+                copy_error: mesh.surface_error(),
             };
         let movable = movability.can_move();
         let traced_sections = segments_of(&sections);

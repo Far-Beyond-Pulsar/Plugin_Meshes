@@ -343,7 +343,7 @@ impl RenderHostPart for MeshesHostPart {
                         foliage_cull: clade.cull,
                         ..virtual_geometry_runtime_settings(settings, clade.enabled)
                     },
-                    settings.fallback_relative_error,
+                    settings.copies(),
                 );
                 self.sync_micros[1] = started.elapsed().as_micros() as u64;
             }
@@ -439,6 +439,11 @@ impl RenderHostPart for MeshesHostPart {
         let geometry = self.virtual_geometry.geometry_bytes();
         stats.add_named(helio_mesh_api::stats::VG_FALLBACK_BYTES, geometry.fallback);
         stats.add_named(helio_mesh_api::stats::VG_CLASSIC_BYTES, geometry.classic);
+        let copies = self.virtual_geometry.copy_memory();
+        stats.add_named(helio_mesh_api::stats::VG_COPIES_FLOOR_BYTES, copies.floor);
+        stats.add_named(helio_mesh_api::stats::VG_COPIES_EXTRA_BYTES, copies.extra);
+        stats.add_named(helio_mesh_api::stats::VG_COPIES_LIMIT_BYTES, copies.limit);
+        stats.add_named(helio_mesh_api::stats::VG_COPIES_COARSER, u64::from(copies.coarser));
         stats.add_named(helio_mesh_api::stats::CPU_IMPOSTORS_SYNC_US, self.sync_micros[0]);
         stats.add_named(
             helio_mesh_api::stats::CPU_VIRTUAL_GEOMETRY_SYNC_US,
@@ -476,6 +481,8 @@ impl RenderHostPart for MeshesHostPart {
                 renderer.set_scene_payload(&helio_mesh_api::RAY_PROGRAMS, rays.programs());
                 renderer
                     .set_scene_payload(&helio_mesh_api::RAY_GROUND_ROWS, Arc::new(rays.ground_rows()));
+                // In display pixels: never fewer than the rendered ones a ray's footprint counts in.
+                renderer.set_scene_payload(&helio_mesh_api::RAY_DRAWN_ERROR, Arc::new(self.virtual_geometry.runtime().settings().tau_px));
             }
             match rays.emitters() {
                 Some(emitters) => {
