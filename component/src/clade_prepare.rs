@@ -162,11 +162,6 @@ fn cook_job(project: &Path, asset: &Path, bytes: Vec<u8>, again: bool) -> Result
                 if !notes.orphans.is_empty() || !notes.unknown_materials.is_empty() {
                     tracing::warn!("clade: {} edit layer: {} edits found no placement, {} material overrides name no material", path.display(), notes.orphans.len(), notes.unknown_materials.len());
                 }
-                // Stored in the cooked plant, but a composed plant draws with the mesh's section materials.
-                let undrawn = layer.materials.iter().filter(|m| m.alpha_cutoff.is_some() || m.two_sided.is_some()).count();
-                if undrawn != 0 {
-                    task.warn(&format!("{undrawn} material overrides set an alpha cutoff or two-sided: the viewport and the game draw with the mesh section's material, which these do not change (a `section` override picks another)"));
-                }
                 if task.is_cancelled() {
                     return Ok(());
                 }
