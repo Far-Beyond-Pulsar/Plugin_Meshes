@@ -10,13 +10,16 @@
 //!
 //! An instance has no entity: its slot's is [`Entity::DANGLING`], as a volume's
 //! (`crate::canopy_scene`), and it comes off the end of the lists before a mesh
-//! joins or leaves. It is an instance of the holder's own BLAS, which holds the
+//! joins or leaves. A new gathering takes over from the last once its meshes'
+//! structures are built, so no instance leaves before those that follow it are
+//! there. It is an instance of the holder's own BLAS, which holds the
 //! mesh's fallback triangles where the mesh has clusters. An emissive section
 //! shines on what a ray finds it from; it is no light that is sampled.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
 
 use glam::{DMat4, DVec3, Mat3, Mat4, Vec3};
 use helio_core::TlasInstanceInput;
@@ -63,6 +66,18 @@ pub(crate) struct NearInstance {
 pub(crate) trait Traces: Fn(f64, f64) -> bool + Send + 'static {}
 impl<F: Fn(f64, f64) -> bool + Send + 'static> Traces for F {}
 
+/// What there is of a mesh to trace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Structure {
+    Built,
+    Coming,
+    /// Nothing to wait for: it could not be built, or has nothing a ray meets.
+    Never,
+}
+
+/// How long a gathering waits for its structures; then it is traced without those.
+const WAIT: Duration = Duration::from_secs(2);
+
 /// What a gathering was made for.
 #[derive(Clone, Copy, PartialEq)]
 struct Asked {
@@ -73,7 +88,12 @@ struct Asked {
 #[derive(Default)]
 pub(crate) struct NearInstances {
     near: Vec<NearInstance>,
-    /// The holders of the meshes in `near`.
+    /// The sets' revision they are of.
+    revision: u64,
+    /// The ones to follow, their revision, and since when any have waited.
+    next: Option<(Vec<NearInstance>, u64)>,
+    waiting: Option<Instant>,
+    /// The holders of the meshes in `near` and `next`.
     templates: HashSet<Entity>,
     asked: Option<Asked>,
     reading: Option<mpsc::Receiver<Vec<NearInstance>>>,
@@ -109,8 +129,8 @@ impl NearInstances {
     }
 
     /// Takes what a worker gathered and sets the next one off when the sets changed
-    /// or the eye went further than `far`. The holders that joined or left the traced
-    /// ones are returned.
+    /// or the eye went further than `far`. The holders whose meshes are newly wanted are
+    /// returned; [`Self::advance`] traces them.
     pub(crate) fn gather(&mut self, sets: &Arc<RaySets>, eye: DVec3, far: f64, traces: impl Traces) -> Vec<Entity> {
         let mut changed = Vec::new();
         if let Some(reading) = &self.reading {
@@ -119,13 +139,14 @@ impl NearInstances {
                 read => read.unwrap_or_default(),
             };
             self.reading = None;
-            if read != self.near {
-                let templates: HashSet<Entity> = read.iter().map(|near| near.mesh).collect();
-                changed.extend(templates.symmetric_difference(&self.templates).copied());
-                self.templates = templates;
-                self.near = read;
-                self.stale = true;
+            let revision = self.asked.map_or(0, |asked| asked.revision);
+            // Even one alike replaces what waited before it.
+            for mesh in read.iter().map(|near| near.mesh) {
+                if self.templates.insert(mesh) {
+                    changed.push(mesh);
+                }
             }
+            self.next = Some((read, revision));
         }
         let now = Asked { eye, revision: sets.revision };
         if self.asked.is_some_and(|was| was.revision == now.revision && was.eye.distance(eye) <= far) {
@@ -146,6 +167,32 @@ impl NearInstances {
         );
         self.reading = Some(rx);
         changed
+    }
+
+    /// Traces what was gathered last, once `structure` waits for none of its meshes. At
+    /// once where the sets themselves changed (an edit shows) or nothing was traced. The
+    /// holders that are no longer wanted are returned.
+    pub(crate) fn advance(&mut self, now: Instant, structure: impl Fn(Entity) -> Structure) -> Vec<Entity> {
+        let Some((next, revision)) = &self.next else { return Vec::new() };
+        let wanted: HashSet<Entity> = next.iter().map(|near| near.mesh).collect();
+        let since = *self.waiting.get_or_insert(now);
+        let at_once = *revision != self.revision || self.near.is_empty();
+        if !at_once
+            && now.saturating_duration_since(since) < WAIT
+            && wanted.iter().any(|&mesh| structure(mesh) == Structure::Coming)
+        {
+            return Vec::new();
+        }
+        self.waiting = None;
+        let Some((next, revision)) = self.next.take() else { return Vec::new() };
+        self.revision = revision;
+        if next != self.near {
+            self.near = next;
+            self.stale = true;
+        }
+        let left = self.templates.difference(&wanted).copied().collect();
+        self.templates = wanted;
+        left
     }
 
     /// Takes the slots off the ends of the lists; the last goes first, so no other changes place.
@@ -325,6 +372,35 @@ mod tests {
         sets.most = 100;
         assert_eq!(nearest(&sets, eye, &|_, _| true).len(), 100);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The next instances wait for their meshes' structures, but not for one that will not
+    /// come, nor for ever, nor after an edit.
+    #[test]
+    fn the_old_instances_stay_until_the_new_ones_can_be_traced() {
+        let mut world = pulsar_scenedb::World::new();
+        let (a, b) = (world.spawn(), world.spawn());
+        let of = |mesh| vec![NearInstance { mesh, world: DMat4::IDENTITY }];
+        let start = Instant::now();
+        let waiting = |revision| NearInstances {
+            near: of(a),
+            revision: 1,
+            next: Some((of(b), revision)),
+            templates: HashSet::from([a, b]),
+            ..Default::default()
+        };
+        let mut near = waiting(1);
+        assert!(near.advance(start, |_| Structure::Coming).is_empty());
+        assert!(near.near == of(a) && near.is_template(b) && !near.is_stale());
+        assert_eq!(near.advance(start, |_| Structure::Built), [a]);
+        assert!(near.near == of(b) && !near.is_template(a) && near.is_stale());
+        assert!(near.advance(start, |_| Structure::Built).is_empty(), "nothing waits");
+
+        assert_eq!(waiting(1).advance(start, |_| Structure::Never), [a]);
+        assert_eq!(waiting(2).advance(start, |_| Structure::Coming), [a], "an edit");
+        let mut near = waiting(1);
+        near.advance(start, |_| Structure::Coming);
+        assert_eq!(near.advance(start + WAIT, |_| Structure::Coming), [a]);
     }
 
     #[test]
