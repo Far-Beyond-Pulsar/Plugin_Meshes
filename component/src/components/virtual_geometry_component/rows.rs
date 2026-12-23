@@ -154,7 +154,6 @@ mod tests {
             VgTierLock::Auto,
             VgTierLock::HwRaster,
             VgTierLock::SwRaster,
-            VgTierLock::Dense,
         ] {
             let row = vg_override_flags(tier, false, true);
             assert_eq!(
@@ -200,11 +199,12 @@ mod tests {
         assert_eq!(empty.tier_lock, VgTierLock::Auto);
 
         // A record from before the on/off switch moved to the static mesh
-        // still names `enabled`; it is ignored.
+        // still names `enabled`; it is ignored. A lock to the
+        // removed dense tier reads as no lock.
         let partial: VirtualGeometryComponent =
             serde_json::from_str(r#"{"enabled": false, "tier_lock": "Dense"}"#).expect("partial");
         assert!(partial.shadow_caster);
-        assert_eq!(partial.tier_lock, VgTierLock::Dense);
+        assert_eq!(partial.tier_lock, VgTierLock::Auto);
 
         // The GPU row is derived, never persisted.
         let json = serde_json::to_value(VirtualGeometryComponent::default()).unwrap();
