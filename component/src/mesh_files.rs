@@ -86,6 +86,7 @@ pub fn load_mesh_asset_upload(path: &Path) -> Option<crate::mesh_cache::MeshAsse
         load_textures: false,
         repair_stretched_uvs: false,
         rig_node_animations: false,
+        ..Default::default()
     };
 
     // Try disk first.

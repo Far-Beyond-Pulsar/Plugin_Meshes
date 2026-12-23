@@ -69,6 +69,7 @@ mod ray_table;
 mod shared_blas;
 pub mod records;
 mod settings_findings;
+mod small_vg_findings;
 pub mod skin_cache;
 pub mod vg_settings;
 pub mod virtual_geometry_host;

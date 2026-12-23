@@ -59,7 +59,7 @@ pub mod surfaces;
 pub use feature::MeshRays;
 pub use ground::{GroundBindings, MeshGround, MeshGroundPass};
 pub use settings::{CanopyReturn, RayTracingSettings, RAY_TRACING};
-pub use surfaces::{HitPrograms, MeshHitSurfacePass, MeshHitSurfaces};
+pub use surfaces::{HitPrograms, MeshHitSurfacePass, MeshHitSurfaces, Unevaluated};
 
 use std::sync::Arc;
 
@@ -154,9 +154,13 @@ pub fn tracer() -> Tracer {
                 .get_or_insert_with(|| Arc::new(HitPrograms::new(&device, &queue, templates)))
                 .clone();
             let surfaces = MeshHitSurfaces::new(build.env.device, programs, stream.detail, id);
-            build
-                .graph
-                .add_pass(Box::new(MeshHitSurfacePass::new(*stream, surfaces)));
+            let mut pass = MeshHitSurfacePass::new(*stream, surfaces);
+            // A consumer that compares against what it finds takes no
+            // stand-in for a material (`rays::exact`).
+            if helio_frame_api::rays::exact::required(build.env, stream.header) {
+                pass = pass.exact(helio_frame_api::rays::stream::answers(build.env, stream));
+            }
+            build.graph.add_pass(Box::new(pass));
             Ok(())
         }),
     }

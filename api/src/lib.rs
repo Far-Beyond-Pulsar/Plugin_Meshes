@@ -46,6 +46,7 @@ mod representation;
 mod shadow_proxies;
 pub mod rows;
 pub mod stats;
+pub mod vg_cost;
 
 pub use asset_types::{MeshUpload, PackedVertex, SectionedMeshUpload};
 pub use classic_sources::{ClassicInstanceSource, ClassicSourceBuffers, ClassicSources};
