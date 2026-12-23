@@ -280,7 +280,8 @@ impl MeshSetShadowPass {
     fn redraw(&mut self) {
         self.control.invalidate_static();
         self.counters.forget();
-        self.link.edit_report(|report| report.shadow_lost = 0);
+        let texels = if self.coarser > 1.0 { self.sun_texels(0.0).ceil() as u32 } else { 0 };
+        self.link.edit_report(|report| (report.shadow_lost, report.shadow_texels) = (0, texels));
     }
 
     /// Follows the counters of an earlier frame. A face that came out short is

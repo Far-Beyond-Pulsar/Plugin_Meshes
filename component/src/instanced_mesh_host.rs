@@ -1005,6 +1005,19 @@ impl Findings {
             " instances are past the shadow maps' triangle budget; the smallest are left out. Give the sets a draw \
              distance or turn off their shadows.",
         );
+        if report.shadow_texels > 0 {
+            add(
+                "small casters".to_owned(),
+                Severity::Warning,
+                "Small mesh instances cast no shadow: too many triangles",
+                format!(
+                    "A shadow map would draw more triangles than its budget, so instances under {} of its texels are left \
+                     out, the same ones every frame. Give the sets a draw distance or turn off their shadows.",
+                    report.shadow_texels
+                ),
+                String::new(),
+            );
+        }
         let found: Vec<Finding> = found.into_values().collect();
         if found != self.published {
             pulsar_findings::publish(&self.source, found.clone());
