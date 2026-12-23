@@ -34,7 +34,7 @@ impl CladeEditorProvider {
 
 /// The file types, by extension, name and icon: the Clade is the asset, its source what it is built from.
 pub const FILE_TYPES: [(&str, &str, ui::IconName); 2] =
-    [(helio_clade_format::source::EXTENSION, "Clade Source", ui::IconName::Leaf), (helio_clade_format::cooked::EXTENSION, "Clade", ui::IconName::Tree)];
+    [(helio_clade_format::source::EXTENSION, "Clade.FileType.Source", ui::IconName::Leaf), (helio_clade_format::cooked::EXTENSION, "Clade.FileType.Cooked", ui::IconName::Tree)];
 
 impl BuiltinEditorProvider for CladeEditorProvider {
     fn provider_id(&self) -> &str {
@@ -47,7 +47,7 @@ impl BuiltinEditorProvider for CladeEditorProvider {
             .map(|(extension, name, icon)| FileTypeDefinition {
                 id: FileTypeId::new(*extension),
                 extension: (*extension).to_owned(),
-                display_name: (*name).to_owned(),
+                display_name: rust_i18n::t!(*name).to_string(),
                 icon: icon.clone(),
                 color: gpui::rgb(0x4CAF50).into(),
                 structure: FileStructure::Standalone,
@@ -63,7 +63,7 @@ impl BuiltinEditorProvider for CladeEditorProvider {
     fn editors(&self) -> Vec<EditorMetadata> {
         vec![EditorMetadata {
             id: EditorId::new(EDITOR_ID),
-            display_name: "Clade Editor".into(),
+            display_name: rust_i18n::t!("Clade.Editor.Name").to_string(),
             supported_file_types: FILE_TYPES.iter().map(|(e, ..)| FileTypeId::new(*e)).collect(),
         }]
     }

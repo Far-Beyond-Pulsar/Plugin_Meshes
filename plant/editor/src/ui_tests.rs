@@ -86,8 +86,7 @@ fn show_model(editor: &Entity<CladeEditor>, cx: &mut VisualTestContext) -> Arc<M
     model
 }
 
-/// Whether it has been drawn. The test window keeps the bounds of what has gone, so this can't tell that something is
-/// no longer there, only that it never was.
+/// Whether the last frame drew it.
 fn shown(cx: &mut VisualTestContext, selector: &'static str) -> bool {
     cx.debug_bounds(selector).is_some()
 }
@@ -183,8 +182,8 @@ fn every_compare_mode_and_distance_draws_and_says_what_it_shows(cx: &mut TestApp
         draw(cx);
         let labels = editor.read_with(cx, |e, _| e.labels(&model, e.look.compared(&model)));
         assert_eq!((labels.0.is_some(), labels.1.is_some()), (original, clade), "{compare:?}");
+        assert_eq!((shown(cx, "label-original"), shown(cx, "label-clade")), (original, clade), "{compare:?} on screen");
     }
-    assert!(shown(cx, "label-original") && shown(cx, "label-clade"));
     click(cx, "distance-3");
     assert_eq!(look(&editor, cx).metres(), 150.0);
     let title = |e: &CladeEditor| e.labels(&model, Compare::SideBySide).1.unwrap();

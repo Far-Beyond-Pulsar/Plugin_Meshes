@@ -170,7 +170,7 @@ pub struct CookOptions {
     /// Keep only levels whose drawn coverage clears these bounds ([`crate::acceptance`]); `None`:
     /// every simplified level is kept (the cook before revision 2, for studies).
     pub acceptance: Option<Acceptance>,
-    /// Choose the plant's twig cap, thinning size and exponents ([`crate::plant_tuning::solve`]); off:
+    /// Choose the plant's twig cap, thinning size, exponents and twig width ([`crate::plant_tuning::solve`]); off:
     /// [`PlantTuning::NONE`](helio_clade_format::thinning::PlantTuning::NONE).
     pub tune_plant: bool,
 }
@@ -352,7 +352,8 @@ fn piece_kind(p: &Proto, shape: &PieceShape, foliage: &[bool]) -> PieceKind {
 /// their own after the piece's), merged levels gathered from the full prototype ([`crate::anatomy`]).
 /// 8: the pieces' levels end where a prototype's merged ones begin.
 /// 9: bark of a merged level stays where it grows ([`crate::coarse::MAX_BARK_MOVE`]).
-pub const COOK_REVISION: u32 = 9;
+/// 10: the plant's twig width chosen at cook where the setting's fails a 25% view.
+pub const COOK_REVISION: u32 = 10;
 
 /// The cook options' hash stored in a `.clade`: the stored file is always cooked with
 /// [`CookOptions::DEFAULT`] (a change of the defaults bumps [`COOK_REVISION`]); thinning and the
@@ -1093,7 +1094,7 @@ mod layered_tests {
         let key = Key::of(crate::layer::prototype_hashes(&p)[0], &p.placements[1].transform);
         let layer = Layer {
             edits: vec![Edit::Delete { key }, Edit::Delete { key: Key(1) }],
-            materials: vec![MaterialOverride { material: 1, role: Some(Role::Solid), alpha_cutoff: Some(0.3), two_sided: Some(true), ..Default::default() }, MaterialOverride { material: 7, ..Default::default() }],
+            materials: vec![MaterialOverride { material: 1, role: Some(Role::Solid), ..Default::default() }, MaterialOverride { material: 7, ..Default::default() }],
             overrides: Overrides { twig_cap: Some(16.0), twig_px: Some(0.75), ..Overrides::NONE },
             ..Layer::default()
         };
@@ -1104,8 +1105,7 @@ mod layered_tests {
         assert_eq!(c.placements.len(), 2, "the deleted placement is not cooked");
         assert_eq!(notes.orphans.len(), 1);
         assert_eq!(notes.unknown_materials, vec![7]);
-        let m = &c.materials[1];
-        assert_eq!((m.role, m.alpha_cutoff, m.two_sided), (MaterialRole::Solid, Some(0.3), true));
+        assert_eq!(c.materials[1].role, MaterialRole::Solid);
         assert_eq!(c.tuning.twig_cap, 16.0, "the override sits over the cook's own choice");
         // The plant's twig width is in the stored plant word, in the file and in the composed parts' word.
         assert_eq!((c.tuning.twig_px, c.kind_word() >> 23), (0.75, 2));

@@ -63,7 +63,8 @@ struct Globals {
     time: f32, // RADIANT_GLOBALS_TIME: seconds since start, for graph time nodes
     // Most blur levels the composite has (`TransparencySettings::blur_levels`).
     blur_levels:       f32,
-    _pad2: u32,
+    // Rays toward local lights a fragment traces (`TransparencySettings::shadow_rays`).
+    shadow_rays:       u32,
 }
 
 @group(0) @binding(0) var<storage, read> cameras: array<Camera, 2>;

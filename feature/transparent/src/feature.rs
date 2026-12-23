@@ -70,9 +70,12 @@ impl Feature for TransparentDrawers {
                         .setting::<ShadowSettings>()
                         .copied()
                         .unwrap_or_default();
-                    let pass = pass
-                        .with_media(media)
-                        .with_shadow_quality(build.env.device, shadows.quality);
+                    let pass = pass.with_media(media);
+                    let pass = if helio_light_api::shadows_traced(build.env) {
+                        pass.with_traced_shadows(build.env.device, build.env.queue)
+                    } else {
+                        pass.with_shadow_quality(build.env.device, shadows.quality)
+                    };
                     build.graph.add_pass(Box::new(pass));
                     Ok(())
                 },
