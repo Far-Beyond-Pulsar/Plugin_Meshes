@@ -2,6 +2,8 @@
 //! mesh pools they address. The object batch projects
 //! them into transient instance and coordinate-space inputs.
 
+pub use crate::asset_types::SkinVertex;
+
 /// Mesh vertices: a pool shared by every mesh. A [`StaticObjectRow`]'s
 /// `vertex_offset` addresses it. Engines fill it (Helio's standalone hosts use
 /// `helio_mesh_host::MeshComponent`).
@@ -111,17 +113,6 @@ pub const SKELETAL_BONE_PALETTE: &str = "skeletal_bone_palette";
 /// The virtual-geometry instance rows (`GpuVgInstance`), one per VG-active
 /// instance, which the VG host derives and the VG passes read.
 pub const VG_INSTANCES: &str = "vg_instances";
-
-/// Per-vertex four-influence skin data of [`SKELETAL_SKIN_VERTICES`]. Kept in
-/// a storage buffer parallel to [`MESH_VERTICES`], so static geometry keeps
-/// its established vertex ABI.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
-pub struct SkinVertex {
-    pub joints: [u32; 4],
-    pub weights: [f32; 4],
-}
-unsafe impl pulsar_scenedb::page::Pod for SkinVertex {}
 
 /// [`SKELETAL_SKIN_VERTICES`] as a contract: a pool of [`SkinVertex`]es the
 /// skinned drawers read by instance range.

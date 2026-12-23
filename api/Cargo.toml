@@ -7,21 +7,29 @@ license = "MIT OR Apache-2.0"
 
 [features]
 default = ["gpu"]
-# `#[derive(SceneStore)]` checks the deriving crate's own `gpu` feature.
-gpu = []
+# The rows, frame data and shaders of what draws meshes. Without it: the
+# geometry an asset holds (`PackedVertex`, `MeshUpload`, `SkinVertex`).
+gpu = [
+    "dep:glam",
+    "dep:helio-core",
+    "dep:helio-mats",
+    "dep:helio-vg-format",
+    "dep:wgpu",
+    "pulsar_scenedb/gpu",
+]
 # Row components for standalone hosts (`host_rows`, re-exported by
 # `helio-mesh-host`): examples and tests enable it; engines derive the rows
 # from their own components.
-host-rows = ["dep:helio-components", "dep:pulsar_scenedb_derive", "dep:pulsar_reflection", "dep:serde_json"]
+host-rows = ["gpu", "dep:helio-components", "dep:pulsar_scenedb_derive", "dep:pulsar_reflection", "dep:serde_json"]
 
 [dependencies]
 bytemuck = { workspace = true, features = ["derive"] }
-glam = { workspace = true }
-helio-core = { workspace = true }
-helio-mats = { workspace = true }
-helio-vg-format = { workspace = true }
+glam = { workspace = true, optional = true }
+helio-core = { workspace = true, optional = true }
+helio-mats = { workspace = true, optional = true }
+helio-vg-format = { workspace = true, optional = true }
 pulsar_scenedb = { workspace = true }
-wgpu = { workspace = true }
+wgpu = { workspace = true, optional = true }
 helio-components = { workspace = true, optional = true }
 pulsar_scenedb_derive = { workspace = true, optional = true }
 # `#[derive(SceneStore)]` expands to `::serde_json`, `::wgpu` and reflection paths.
