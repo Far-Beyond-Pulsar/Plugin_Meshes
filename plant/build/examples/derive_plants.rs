@@ -9,6 +9,7 @@
 //!   --pictures      full | grouped | cooked, near, middle and far, as PNG
 //!   --gate          also the 48 cameras of the store's gate
 //!   --threads N     worker threads (default 12)
+//!   --drawn         tune the plant with its textures and cut-outs, not with plain colours
 //!   --vg            also the mesh as ordinary virtual geometry that keeps thin shapes, cut at one pixel
 //!   --whole         group nothing: the plant is one prototype placed once
 //!   --tolerance T   how far a piece's vertices may be from its prototype's, in piece sizes (default 0.06)
@@ -21,7 +22,7 @@
 // A command-line tool outside the engine: it has no virtual file system.
 #![allow(clippy::disallowed_methods)]
 
-use helio_clade_build::cook::{apply, choose, components, cook_asset_reported, from_asset, roles, CookOptions, Thinning, DEFAULT_PIXEL_ERROR};
+use helio_clade_build::cook::{apply, choose, components, cook_asset_drawn, cook_asset_reported, from_asset, roles, CookOptions, Thinning, DEFAULT_PIXEL_ERROR};
 use helio_clade_build::fidelity::{camera_for, compare, quarter_pixel_moved, within_floor, Fidelity, Image, Light, Material, Plant, Resolve, Texture};
 use helio_clade_build::source::from_mesh::{check, flat_plant, source_from_mesh, FlatMesh, Gate, Grouping};
 use helio_clade_build::source::{plant, Shape};
@@ -54,6 +55,7 @@ struct Options {
     tolerance: Option<f32>,
     whole: bool,
     vg: bool,
+    drawn: bool,
     jobs: PathBuf,
 }
 
@@ -69,6 +71,7 @@ fn options() -> Result<Options, String> {
             "--gate" => o.gate = true,
             "--threads" => o.threads = value()?.parse().map_err(|_| "--threads: a number")?,
             "--vg" => o.vg = true,
+            "--drawn" => o.drawn = true,
             "--whole" => o.whole = true,
             "--tolerance" => o.tolerance = Some(value()?.parse().map_err(|_| "--tolerance: a number")?),
             "--only" => o.only = Some(value()?),
@@ -254,7 +257,11 @@ fn one(job: &Value, o: &Options) -> Result<Value, String> {
     std::fs::write(o.out.join(name).with_extension("plantsrc"), &bytes).map_err(|e| e.to_string())?;
     lap();
     let cpu = process::cpu_seconds();
-    let (clade, report) = cook_asset_reported(&source, helio_clade_format::fnv1a64(&bytes), &CookOptions::DEFAULT);
+    let hash = helio_clade_format::fnv1a64(&bytes);
+    let (clade, report) = match o.drawn {
+        true => cook_asset_drawn(&source, hash, &CookOptions::DEFAULT, drawn_with.clone()),
+        false => cook_asset_reported(&source, hash, &CookOptions::DEFAULT),
+    };
     out["cook_s"] = json!(lap());
     out["cook_cpu_s"] = json!(process::cpu_seconds() - cpu);
     out["tuning"] = json!(format!("{:?}", clade.tuning));

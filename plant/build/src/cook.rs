@@ -366,7 +366,8 @@ fn piece_kind(p: &Proto, shape: &PieceShape, foliage: &[bool]) -> PieceKind {
 /// 9: bark of a merged level stays where it grows ([`crate::coarse::MAX_BARK_MOVE`]).
 /// 10: the plant's twig width chosen at cook where the setting's fails a 25% view.
 /// 11: a strip of bark that does not close around an axis is no tube.
-pub const COOK_REVISION: u32 = 11;
+/// 12: an exponent the tuning views cannot measure stays 1.
+pub const COOK_REVISION: u32 = 12;
 
 /// The cook options' hash stored in a `.clade`: the stored file is always cooked with
 /// [`CookOptions::DEFAULT`] (a change of the defaults bumps [`COOK_REVISION`]); thinning and the
@@ -398,6 +399,15 @@ pub fn cook_asset_with(src: &helio_clade_format::source::PlantSource, source_has
 /// [`cook_asset_with`], and what it decided for each piece: every level built, the refused ones
 /// with the numbers that refused them ([`crate::report`]). The plant is the same.
 pub fn cook_asset_reported(src: &helio_clade_format::source::PlantSource, source_hash: u64, opts: &CookOptions) -> (helio_clade_format::cooked::Clade, CookReport) {
+    // The source's base colours: a source names its textures and does not hold them.
+    let materials = src.materials.iter().map(|m| Material { tint: m.base_color, ..Material::default() }).collect();
+    cook_asset_drawn(src, source_hash, opts, materials)
+}
+
+/// [`cook_asset_reported`] for a host that has the plant's textures: `materials` (by the source's material
+/// index) are what the plant's tuning is measured with, cut-outs included, so what a leaf's mask hides counts
+/// for nothing.
+pub fn cook_asset_drawn(src: &helio_clade_format::source::PlantSource, source_hash: u64, opts: &CookOptions, materials: Vec<Material>) -> (helio_clade_format::cooked::Clade, CookReport) {
     use helio_clade_format::cooked::{CookedLevel, CookedMesh, Clade};
     use helio_clade_format::source::{MaterialRole, Piece, Prototype, SourceVertex};
     let foliage: Vec<bool> = src.materials.iter().map(|m| m.role == MaterialRole::Foliage).collect();
@@ -460,9 +470,7 @@ pub fn cook_asset_reported(src: &helio_clade_format::source::PlantSource, source
         .collect();
     let mut plant = Clade { cook_revision: COOK_REVISION, source_hash, options_hash: OPTIONS_HASH, tuning: helio_clade_format::thinning::PlantTuning::NONE, materials: src.materials.clone(), meshes, prototypes, placements: src.placements.clone() };
     if opts.tune_plant {
-        // The source's base colours without textures: the cook reads none, and every comparison draws
-        // both sides alike.
-        let materials = src.materials.iter().map(|m| Material { tint: m.base_color, ..Material::default() }).collect();
+        // Every comparison draws both sides with the same materials.
         let (pieces, cooked) = from_asset(&plant, materials);
         plant.tuning = crate::plant_tuning::solve(&pieces, &cooked, &roles(&pieces, &foliage));
     }
