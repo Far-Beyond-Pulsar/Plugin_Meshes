@@ -68,7 +68,8 @@ struct Globals {
     blur_levels:       f32,
     // Rays toward local lights a fragment traces (`TransparencySettings::shadow_rays`).
     shadow_rays:       u32,
-    // 1: the indirect light is the probes' where they reach (`TransparencySettings::bounced_light`).
+    // Where the indirect light comes from (`TransparencySettings::bounced_light`): 0 the open sky, 1 the
+    // probes at the fragment, 2 the light grid for all but glass.
     bounced_light:     u32,
 }
 
@@ -487,7 +488,8 @@ fn fs_main(input: VertexOutput) -> TransparentOutput {
     );
     let from_camera = input.world_position - eye;
     let surroundings = transparent_surroundings(from_camera, N,
-        globals.ambient_color.rgb * globals.ambient_intensity);
+        globals.ambient_color.rgb * globals.ambient_intensity,
+        input.clip_position.xy / vec2<f32>(textureDimensions(scene_depth)), transmits > 0.0);
     let ambient = surroundings.light * s.ao;
     // The specular lobe's reflectance (energy kept by multiple scattering)
     // and the environment along the mirror direction: the sky's radiance, or
