@@ -357,7 +357,7 @@ fn requested_assets_register_a_bounded_number_a_streaming_step() {
     // A second service before the streaming step (the derivation and the pass both call it).
     runtime.service(&device, &queue);
     assert_eq!(registered(), limit);
-    runtime.update();
+    runtime.update(true);
     runtime.service(&device, &queue);
     assert_eq!(registered(), limit + 6);
 }
@@ -387,7 +387,7 @@ fn the_page_pool_follows_its_settings_without_a_restart() {
         for _ in 0..frames {
             let before = runtime.with_store(|s| s.stats().uploads).unwrap();
             runtime.with_store(|s| s.core_mut().request_local_pages(0, &wanted));
-            runtime.update();
+            runtime.update(true);
             most = most.max(runtime.with_store(|s| s.stats().uploads).unwrap() - before);
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
@@ -424,7 +424,7 @@ fn the_page_pool_follows_its_settings_without_a_restart() {
         }
     };
     runtime.set_settings(settings(2, 16));
-    runtime.update();
+    runtime.update(true);
     assert_eq!((stats().slot_limit, stats().resident_pages), (16, 16));
     assert_eq!(stats().pool_buffer_bytes, 2 << 20, "the memory is given back");
     check();

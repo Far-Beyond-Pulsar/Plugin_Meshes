@@ -133,15 +133,8 @@ impl RenderPass for VgStreamBeginPass {
             helio_core::cpu_scope!("VgStream: register assets");
             self.runtime.service(ctx.device, ctx.queue);
         }
-        let owns_device = ctx.owns_device;
-        self.runtime.with_store(|store| {
-            helio_core::cpu_scope!("VgStream: stream pages");
-            store.set_device_polling(owns_device);
-            // The previous frame's readback was recorded and submitted: map it,
-            // then collect whatever finished and schedule uploads.
-            store.after_submit();
-            store.update();
-        });
+        helio_core::cpu_scope!("VgStream: stream pages");
+        self.runtime.update(ctx.owns_device);
         Ok(())
     }
 
