@@ -59,10 +59,14 @@ pub struct BakeResult {
     pub transmission: f32,
     /// The radiance it gives off: rg, then b, as half floats.
     pub emissive: [u32; 2],
+    /// What the light it lets through has over `albedo * transmission`.
+    pub through_shift: [f32; 3],
+    /// `transmission` times the share of that light that follows its direction.
+    pub directional: f32,
 }
 
 const _: () = assert!(std::mem::size_of::<BakePoint>() == 96);
-const _: () = assert!(std::mem::size_of::<BakeResult>() == 48);
+const _: () = assert!(std::mem::size_of::<BakeResult>() == 64);
 
 const TRACE_SHADER: &str = include_str!("../../shaders/bake_trace.wgsl");
 /// The snippets the tracing shader is compiled with.

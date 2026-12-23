@@ -84,7 +84,9 @@ pub struct GpuImpostorDesc {
     pub surface_level: u32,
     /// [`ImpostorDesc::emissive`]: 0, no emission layer.
     pub emissive: f32,
-    pub _pad: [u32; 2],
+    /// [`ImpostorDesc::light_through`], packed.
+    pub light_through: u32,
+    pub _pad: u32,
 }
 
 impl GpuImpostorDesc {
@@ -114,7 +116,8 @@ impl From<&ImpostorDesc> for GpuImpostorDesc {
             mips: d.mips,
             surface_level: 0,
             emissive: d.emissive,
-            _pad: [0; 2],
+            light_through: d.light_through.bits(),
+            _pad: 0,
         }
     }
 }
@@ -868,6 +871,7 @@ mod tests {
             bounds_min: -glam::Vec3::ONE,
             bounds_max: glam::Vec3::ONE,
             emissive: 0.0,
+            light_through: Default::default(),
         }
     }
 

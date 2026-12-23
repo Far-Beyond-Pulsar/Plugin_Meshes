@@ -550,6 +550,7 @@ mod tests {
                 bounds_min: -glam::Vec3::ONE,
                 bounds_max: glam::Vec3::ONE,
                 emissive: 0.0,
+                light_through: Default::default(),
             },
             levels: Vec::new(),
         }))

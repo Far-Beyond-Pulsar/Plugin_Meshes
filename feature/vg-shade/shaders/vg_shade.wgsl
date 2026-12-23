@@ -259,6 +259,7 @@ fn vg_shade(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
     // (`material_transmitted`), as the classic drawer's program does.
     if (surface.flags & SURFACE_FLAG_TWO_SIDED) == 0u && material_transmission(material) > 0.0 {
         surface = surface_with_transmission(surface, material_transmitted(material, surface.albedo.rgb));
+        surface = surface_with_directional_transmission(surface, material_transmission_directional(material));
     }
     // A seeded plant's leaves in its own shade, as its impostor and the classic drawer shade them.
     surface = mesh_tinted(surface, select(0u, row_vertex_offset, (row_flags & VGS_ROW_TINT_SEED) != 0u));

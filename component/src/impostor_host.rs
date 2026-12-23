@@ -1841,6 +1841,7 @@ mod tests {
             bounds_min: -Vec3::ONE,
             bounds_max: Vec3::ONE,
             emissive: 0.0,
+            light_through: Default::default(),
         };
         Impostor {
             desc,
@@ -2108,6 +2109,7 @@ mod tests {
                     bounds_min: -Vec3::ONE,
                     bounds_max: Vec3::ONE,
                     emissive: 0.0,
+                    light_through: Default::default(),
                 },
                 levels: vec![std::array::from_fn(|_| vec![[1, 2, 3, 4]; 16])],
             })),

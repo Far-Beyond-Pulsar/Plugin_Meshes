@@ -1,12 +1,15 @@
 //! The stored form of an [`Impostor`]: a fixed header, then every level's maps.
 
-use crate::{Impostor, ImpostorDesc, ViewMapping, MAPS};
+use crate::{Impostor, ImpostorDesc, LightThrough, ViewMapping, MAPS};
 use glam::Vec3;
 
 /// Bumps whenever the layout of the stored bytes changes.
 pub const FORMAT_VERSION: u32 = 4;
 const MAGIC: &[u8; 4] = b"PIMP";
 const HEADER_WORDS: usize = 18;
+/// Beside the level count of an atlas that has a [`LightThrough`], held above the mapping's bit: a reader from
+/// before there was one finds no such level count and has the atlas baked again.
+const HAS_LIGHT_THROUGH: u32 = 1 << 16;
 const IDENTITY: usize = 48;
 const HEAD: usize = 4 + IDENTITY + HEADER_WORDS * 4;
 
@@ -55,12 +58,12 @@ pub fn encode_header(desc: &ImpostorDesc, identity: Identity, magic: &[u8; 4]) -
     let d = desc;
     let mut words = [0u32; HEADER_WORDS];
     words[0] = FORMAT_VERSION;
-    words[1] = matches!(d.mapping, ViewMapping::Sphere) as u32;
+    words[1] = matches!(d.mapping, ViewMapping::Sphere) as u32 | d.light_through.bits() << 1;
     words[2] = d.grid;
     words[3] = d.frame[0];
     words[4] = d.frame[1];
     words[5] = d.square;
-    words[6] = d.mips;
+    words[6] = d.mips | if d.light_through == LightThrough::default() { 0 } else { HAS_LIGHT_THROUGH };
     let floats = [
         d.center.x,
         d.center.y,
@@ -110,7 +113,7 @@ pub fn decode_header(bytes: &[u8], magic: &[u8; 4]) -> Result<(ImpostorDesc, Ide
     }
     let float = |i: usize| f32::from_bits(word(i));
     let desc = ImpostorDesc {
-        mapping: if word(1) == 0 {
+        mapping: if word(1) & 1 == 0 {
             ViewMapping::Hemisphere
         } else {
             ViewMapping::Sphere
@@ -118,18 +121,20 @@ pub fn decode_header(bytes: &[u8], magic: &[u8; 4]) -> Result<(ImpostorDesc, Ide
         grid: word(2),
         frame: [word(3), word(4)],
         square: word(5),
-        mips: word(6),
+        mips: word(6) & !HAS_LIGHT_THROUGH,
         center: Vec3::new(float(7), float(8), float(9)),
         radius: float(10),
         bounds_min: Vec3::new(float(11), float(12), float(13)),
         bounds_max: Vec3::new(float(14), float(15), float(16)),
         emissive: float(17),
+        light_through: LightThrough::from_bits(word(1) >> 1),
     };
     let sane = (2..=64).contains(&desc.grid)
         && desc.emissive.is_finite()
         && desc.emissive >= 0.0
         && desc.frame.iter().all(|s| (4..=4096).contains(s))
-        && (1..=12).contains(&desc.mips);
+        && (1..=12).contains(&desc.mips)
+        && (word(1) >> 1 != 0) == (word(6) & HAS_LIGHT_THROUGH != 0);
     if !sane {
         return Err(DecodeError::Shape);
     }
@@ -187,6 +192,7 @@ mod tests {
             bounds_min: Vec3::splat(-1.0),
             bounds_max: Vec3::splat(5.0),
             emissive: 0.0,
+            light_through: Default::default(),
         };
         let filled = |desc: ImpostorDesc| {
             let levels = (0..desc.mips)
@@ -213,5 +219,16 @@ mod tests {
         let colour: usize = (0..desc.mips).map(|l| desc.level_texels(l) * 4).sum();
         assert_eq!(glow_bytes.len(), bytes.len() + colour);
         assert_eq!(decode(&glow_bytes), Ok((glowing, identity)));
+
+        // A leaf with its own light through: the same bytes, that light in the header.
+        let through = LightThrough::new([1.0, 1.6, 0.3], 1.0);
+        let leaf = filled(ImpostorDesc { light_through: through, ..desc });
+        let leaf_bytes = encode(&leaf, identity);
+        assert_eq!(leaf_bytes.len(), bytes.len());
+        assert_eq!(decode(&leaf_bytes), Ok((leaf, identity)));
+        assert_eq!(through.tint()[0], 1.0);
+        assert!((through.tint()[1] - 1.6).abs() < 0.02 && (through.tint()[2] - 0.3).abs() < 0.01);
+        assert_eq!(LightThrough::default().tint(), [1.0; 3]);
+        assert_ne!(LightThrough::new([0.0; 3], 0.0), LightThrough::default(), "no light is not the plain light");
     }
 }

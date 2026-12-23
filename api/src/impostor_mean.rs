@@ -23,7 +23,8 @@ pub struct ImpostorMeanRow {
     pub surface: [f32; 4],
     /// A slot's row: the first view row, the views a side (0: none), then in the low half the mapping (1:
     /// sphere, 0: upper hemisphere) and in the high half the atlas's radius (what the thumbs' depth is in), and
-    /// half the width and height of a view's frame (the width low), mesh units, half floats. Zero in a view row.
+    /// half the width and height of a view's frame (the width low), mesh units, half floats. A view's row: the
+    /// light its atlas's surfaces let through, packed (`impostor_light_through` of the snippet), then zeros.
     pub views: [u32; 4],
 }
 

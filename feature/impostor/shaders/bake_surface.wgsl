@@ -53,6 +53,11 @@ struct BakeResult {
     // The radiance it gives off: rg, then b, as half floats; beside b, the
     // material's own occlusion (`SurfaceData::ao`).
     emissive: vec2<u32>,
+    // What the light it lets through has over `albedo` times `transmission`: zero
+    // unless the material gives that light a colour of its own.
+    through_shift: vec3<f32>,
+    // `transmission` times the share of that light that follows its direction.
+    directional: f32,
 }
 
 @group(0) @binding(0) var<storage, read> bake_header: BakeHeader;
@@ -70,6 +75,8 @@ struct BakeResult {
 const BAKE_EYE_DISTANCE: f32 = 10000.0;
 // The largest finite half float.
 const MAX_HALF: f32 = 65504.0;
+// What the atlas can hold (`helio_impostor_format::TRANSMISSION_SCALE`).
+const MAX_TRANSMISSION: f32 = 8.0;
 
 @compute @workgroup_size(64)
 fn impostor_bake_surface(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
@@ -102,11 +109,23 @@ fn impostor_bake_surface(@builtin(workgroup_id) group: vec3<u32>, @builtin(local
     }
     // The raster's cut-out test.
     let opaque = surface.alpha > 0.001 && surface.alpha >= material_tex.params.z;
-    let transmission = select(0.0, material_transmission(material), (surface.flags & SURFACE_FLAG_TWO_SIDED) != 0u);
+    let thin = (surface.flags & SURFACE_FLAG_TWO_SIDED) != 0u;
+    var transmission = select(0.0, material_transmission(material), thin);
+    // A graph's own colour of the light through, point by point (a berry on a leaf's sheet lets
+    // little through): its brightness is the texel's transmission, what its hue has over the
+    // colour's goes into the atlas's tint (`Texel::through_shift`).
+    let of_colour = surface_transmission_bound(surface.albedo.rgb, material_transmitted(material, surface.albedo.rgb));
+    var through_shift = vec3<f32>(0.0);
+    if thin && any(abs(surface.subsurface_color - of_colour) > vec3<f32>(1e-5)) {
+        let luma = vec3<f32>(0.2126, 0.7152, 0.0722);
+        transmission = clamp(dot(surface.subsurface_color, luma) / max(dot(surface.albedo.rgb, luma), 1e-4), 0.0, MAX_TRANSMISSION);
+        through_shift = surface.subsurface_color - surface.albedo.rgb * transmission;
+    }
     let emissive = clamp(surface.emissive, vec3<f32>(0.0), vec3<f32>(MAX_HALF));
     bake_results[i] = BakeResult(
         surface.albedo.rgb, select(0u, 1u, opaque), normal, surface.roughness,
         surface.metallic, transmission,
         vec2<u32>(pack2x16float(emissive.rg), pack2x16float(vec2<f32>(emissive.b, clamp(surface.ao, 0.0, 1.0)))),
+        through_shift, transmission * surface_transmission_directional(surface),
     );
 }
