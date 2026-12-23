@@ -1485,7 +1485,7 @@ impl ResolveScratch {
 
     fn acquire(ctx: &PassContext<'_>, capacity: u32) -> Self {
         let rows = u64::from(capacity.max(1));
-        let of = |key: &'static str, label, bytes| {
+        let of = |key: &'static str, label, bytes: u64| {
             let size = (rows * bytes).max(16);
             let usage = helio_core::graph::LEASE_USAGE;
             let desc = helio_core::graph::TransientBufferDesc { label, size, usage };
