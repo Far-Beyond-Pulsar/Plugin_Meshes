@@ -81,6 +81,9 @@ const REFINE_BATCH: usize = 256;
 /// `1 / sqrt(3)`: a triangle's points lie within this fraction of its longest
 /// edge of one of its corners.
 const FRAC_1_SQRT_3: f32 = 0.577_350_3;
+/// Most triangles [`cover`] looks at for one. A triangle over more is halved
+/// first: where one part fails, not all of the others are looked at again.
+const COVER_MOST: usize = 1024;
 /// Midpoint subdivisions of one triangle at most when tightening its bound
 /// (4^depth pieces).
 const REFINE_DEPTH: u32 = 8;
@@ -405,7 +408,9 @@ fn cover(set: &TriSet, t: &[V3; 3], goal: f32, scratch: &mut Scratch) -> Option<
     let sides: [V3; 3] = std::array::from_fn(|k| normalize(cross(n, sub(t[(k + 1) % 3], t[k]))));
     let inside = |k: usize, p: V3| dot(sub(p, t[k]), sides[k]);
     let Scratch { stack, ids, edges, .. } = scratch;
-    set.around(t, goal, stack, ids);
+    if !set.around(t, goal, COVER_MOST, stack, ids) {
+        return None;
+    }
     edges.clear();
     let mut worst = 0.0f32;
     ids.retain(|&i| {

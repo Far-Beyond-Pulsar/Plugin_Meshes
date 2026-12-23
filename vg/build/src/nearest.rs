@@ -246,6 +246,9 @@ impl TriSet {
                 if d2 <= limit * limit {
                     let at = i as usize * LEAF;
                     limit = leaf(&self.sorted[at..(at + LEAF).min(self.sorted.len())]);
+                    if limit < 0.0 {
+                        return;
+                    }
                 }
             }
         }
@@ -315,15 +318,17 @@ impl TriSet {
     }
 
     /// Triangles that may be the nearest of some point of triangle `t`, none
-    /// of whose points is farther than `reach` from the set.
-    pub fn around(&self, t: &[V3; 3], reach: f32, stack: &mut Stack, out: &mut Vec<u32>) {
+    /// of whose points is farther than `reach` from the set; false when there
+    /// are more than `most`.
+    pub fn around(&self, t: &[V3; 3], reach: f32, most: usize, stack: &mut Stack, out: &mut Vec<u32>) -> bool {
         out.clear();
         let (lo, hi) = bounds(t);
         let limit = self.loose(reach);
         self.visit(lo, hi, limit, stack, |leaf| {
             out.extend(leaf.iter().filter(|(s, _)| apart2(s, lo, hi) <= limit * limit).map(|x| x.1));
-            limit
+            if out.len() > most { -1.0 } else { limit }
         });
+        out.len() <= most
     }
 }
 

@@ -728,6 +728,26 @@ more selected triangles at the same tau than with revisions 9 to 11, because the
 error ladder is steeper; the per-tile valve (`tile_density_limit`) bounds the
 overdraw.
 
+### Cook revision 18: small solid pieces are surfaces
+
+A mesh put together from small solid pieces (boxes, bolts, pebbles) was thinned
+like a canopy, so it kept every triangle until it was small on screen. A piece that
+simplifies within the error limit is now simplified as a surface, and only what does
+not is thinned. The error is still a proven bound; it is now proven from all the
+triangles a triangle lies over at once (`cover` in `vg/build/src/deviation.rs`).
+Cook time on 4 cores, and the triangles of the cut at an error of 0.0005 of the
+mesh's half length:
+
+| Mesh | Triangles | Revision 17 | Revision 18 | Cut, 17 | Cut, 18 |
+|---|---|---|---|---|---|
+| 256 boxes | 110.6k | 0.7 s | 1.9 s | 110,592 | 3,458 |
+| boxes, mixed sizes | 51.8k | 0.4 s | 1.1 s | 51,840 | 1,622 |
+| knot | 57.6k | 3.2 s | 1.5 s | 24,868 | 24,868 |
+| armadillo | 100k | 3.1 s | 2.3 s | 99,976 | 99,976 |
+| dragon | 250k | 7.1 s | 5.0 s | 249,882 | 249,882 |
+| smooth statue | 1.0M | 26.6 s | 22.8 s | 150,638 | 150,638 |
+| leaf cards on a trunk | 36.8k | 1.3 s | 1.5 s | 36,800 | 36,800 |
+
 ### Per-cluster cut and per-tile overdraw valve (replaces the screen-wide density solve)
 
 The computed screen-wide density multiplier (`cs_density`, `VisibleFraction`,
