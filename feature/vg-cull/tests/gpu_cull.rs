@@ -643,6 +643,65 @@ fn single_phase_matches_the_reference_over_taus_and_residencies() {
     }
 }
 
+/// Close to one end of a mesh, the finest pages of the other end are not asked for: the spheres
+/// their errors are projected from reach the eye, what they hold is outside the view.
+#[test]
+fn only_what_is_in_the_view_asks_for_its_finer_page() {
+    let Some(g) = gpu() else {
+        return;
+    };
+    let mut s = scene(false);
+    s.instances.truncate(1);
+    // All but the finest groups, those no cluster was simplified into.
+    let leaves = s.dag.leaf_count;
+    let finest: BTreeSet<u32> = s.dag.consumer_group[..leaves].iter().flatten().copied().collect();
+    for page in &finest {
+        s.resident[*page as usize] = false;
+    }
+    let r = upload(&g, &s);
+    let mut core = VgCullCore::new(
+        &g.device,
+        VgCullConfig {
+            two_phase_occlusion: false,
+            initial_bin_capacity: 4096,
+            tile_density_limit: 0.0,
+            prefetch_factor: 1.0,
+            tau_px: 0.01,
+            ..Default::default()
+        },
+    );
+    flush_history(&g, &mut core, &r);
+    let (eye, dist) = (-140.0f32, 12.0f32);
+    let v = set_camera(&g, &r, [eye, 0.0, dist]);
+    r.reset_feedback(&g);
+    begin(&g, &mut core, &r);
+    run_phase(&g, &mut core, &r, 0);
+    let got: BTreeSet<u32> = collect(&g, &core, &r, 0).1.into_iter().collect();
+    let (_, cut) = expected(&s, &v, 0.01, VgMode::Auto);
+    assert!(got.is_subset(&cut) && cut.is_subset(&finest), "{got:?} of {cut:?}");
+
+    let slope = (FOV * 0.5).tan() * W as f32 / H as f32;
+    let at = |c: u32| {
+        let c = &s.dag.clusters[c as usize];
+        ((c.sphere[0] - 150.0 - eye).abs(), c.sphere[3])
+    };
+    let inside = |c: u32| at(c).0 < slope * (dist - at(c).1);
+    let outside = |c: u32| at(c).0 - at(c).1 - s.dag.clusters[c as usize].self_error > 1.1 * slope * (dist + 8.0);
+    let mut left_out = 0;
+    for &page in &cut {
+        let askers = &s.dag.produced_by[page as usize];
+        let own: Vec<u32> = (0..leaves as u32).filter(|c| s.dag.consumer_group[*c as usize] == Some(page)).collect();
+        if askers.iter().any(|c| inside(*c)) {
+            assert!(got.contains(&page), "page {page} is in the view");
+        }
+        if askers.iter().chain(&own).all(|c| outside(*c)) {
+            left_out += 1;
+            assert!(!got.contains(&page), "page {page} is outside the view");
+        }
+    }
+    assert!(left_out > 0 && !got.is_empty(), "{left_out} outside, {got:?} asked for");
+}
+
 #[test]
 fn modes_and_tier_locks_route_to_the_right_bins() {
     let Some(g) = gpu() else {

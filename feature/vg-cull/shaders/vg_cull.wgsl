@@ -1119,6 +1119,12 @@ fn forced_level_draws(ic: InstCtx, row: u32, parent_error: f32, forced: u32) -> 
 
 // ── Cluster test (cut rule, cone, frustum, occlusion, binning) ─────────────
 
+// Whether the cluster's box, grown by its error `err`, is in the view.
+fn asks_in_view(cs: u32, ic: InstCtx, err: f32) -> bool {
+    let box = vg_load_cluster_bounds(cs >> VG_PAGE_CLUSTER_SHIFT, cs & VG_PAGE_CLUSTER_MASK);
+    return bound_in_frustum(bound_cluster(box, ic.m, err * ic.scale));
+}
+
 fn try_cluster(inst: u32, cs: u32, ic: InstCtx) {
     stat_add(VGC_STAT_CLUSTERS_TESTED);
     let c = vg_load_cluster(cs >> VG_PAGE_CLUSTER_SHIFT, cs & VG_PAGE_CLUSTER_MASK);
@@ -1151,8 +1157,12 @@ fn try_cluster(inst: u32, cs: u32, ic: InstCtx) {
         self_refined = group_refines(ic.key, c.sphere, c.self_error, s_px, tau_s);
         // Streaming demand: the children's page, worth the error shown without
         // them. Below the threshold but within `prefetch_k` of it that is a
-        // prefetch; inside the hysteresis band it is one the cut needs.
-        if s_px * params.prefetch_k > tau_s {
+        // prefetch; inside the hysteresis band it is one the cut needs. Only
+        // where this cluster is in the view: what replaces it is where it is, to
+        // within its error, and beside the near plane the spheres of the errors
+        // reach groups that lie wholly outside. (A composed cluster's box is not
+        // where its parts are drawn: it always asks.)
+        if s_px * params.prefetch_k > tau_s && ((ic.flags & VG_INST_COMPOSED) != 0u || asks_in_view(cs, ic, c.self_error)) {
             vg_want_page(child_page, select(min(s_px / tau_s, 1.0), max(s_px / tau_s, 1.001), self_refined));
         }
     }
