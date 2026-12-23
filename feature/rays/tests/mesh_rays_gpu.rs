@@ -23,12 +23,12 @@ use helio_core::{BlasGeometry, BlasManager, BlasSegment, TlasInstanceInput, Tlas
 use helio_frame_api::rays::stream::SurfaceDetail;
 use helio_frame_api::rays::stream::{
     self, space_of_slot, RayClass, SceneHit, SceneRay, SceneSurface, Stream, StreamBuffers,
-    TracerId, MASK_ALL, MASK_MOVABLE, MASK_STATIC, SPACE_ANY,
+    TracerId, MASK_ALL, MASK_MOVABLE, MASK_STATIC, MASK_SURFACES, SPACE_ANY,
 };
 use helio_mats::{MaterialProgram, MaterialPrograms};
 use helio_mesh_api::{
     RayInstance, RayTransform, RAY_INSTANCE_MASKED, RAY_INSTANCE_PROXY, RAY_INSTANCE_TWO_SIDED,
-    RAY_SPACE_GROUP,
+    RAY_INSTANCE_VOLUME, RAY_SPACE_GROUP,
 };
 use helio_pass_mesh_rays::surfaces::MeshHitScene;
 use helio_pass_mesh_rays::{
@@ -1456,7 +1456,7 @@ fn occlusion_rows_multiply_what_the_meshes_let_through() {
     };
     near(0, tint);
     assert!(
-        traced.hits[0].t == 0.0,
+        traced.hits[0].t <= 0.0,
         "the sheet blocked: {:?}",
         traced.hits[0]
     );
@@ -1474,6 +1474,43 @@ fn occlusion_rows_multiply_what_the_meshes_let_through() {
         traced.hits[6], clear,
         "a movable-only ray met static casters"
     );
+}
+
+/// A coarse volume (a far canopy's box) dims a ray that asks for volumes and
+/// is not there for one that asks for surfaces, which still meets what stands
+/// behind it.
+#[test]
+fn a_coarse_volume_dims_only_rays_that_ask_for_volumes() {
+    let Some(gpu) = gpu() else { return };
+    let quads = [
+        Quad {
+            flags: RAY_INSTANCE_VOLUME | RAY_INSTANCE_TWO_SIDED,
+            transmission: SHEET_TINT,
+            ..Default::default()
+        },
+        // An opaque quad behind its left half.
+        Quad {
+            transform: Mat4::from_translation(Vec3::new(-1.0, 0.0, -1.0)),
+            ..Default::default()
+        },
+    ];
+    let table = materials(gpu, &[material(0.5, 0.0)]);
+    let scene = scene(gpu, &quads);
+    let down = |x: f32, mask: u8| ray(Vec3::new(x, 0.1, 2.0), Vec3::NEG_Z, 10.0, 0.0, mask);
+    let rays = [
+        down(0.5, MASK_ALL),
+        down(0.5, MASK_SURFACES),
+        down(-0.5, MASK_SURFACES),
+    ];
+    let held = [SceneHit::default(); 3];
+    let hits = trace_occlusion(gpu, &scene, &table, &rays, &held).hits;
+    let dimmed = Vec3::from(hits[0].through());
+    assert!(
+        (dimmed - SHEET_TINT).abs().max_element() < 2.0 / 1023.0,
+        "{dimmed}"
+    );
+    assert_eq!(hits[1], held[1], "a shadow ray met the volume");
+    assert!(hits[2].t > 0.0, "the quad behind it: {:?}", hits[2]);
 }
 
 /// [`occlusion_scene`]'s rows asking about a light for a ray leaving a

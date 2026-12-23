@@ -14,13 +14,13 @@
 //!
 //! A half is an engine render runtime (`render_runtimes`, [`UpdateMode::WhenVisible`]) drawing into a surface of the
 //! editor's device. Its scene is level JSON (a ground plane, the default level's sun and sky, one object whose
-//! `StoredFoliageComponent` names a one-plant layer) built in an editor task: nothing here reads a file or makes a
+//! `FoliageVolume` names a one-plant layer) built in an editor task: nothing here reads a file or makes a
 //! renderer on the UI thread. A half is made when a compare mode first draws it and hidden while none does.
 
 use crate::drawn::{px_per_metre_at_one, side_yaw};
 use crate::look::Compare;
 use crate::model::SIDES;
-use crate::viewport_input::{self, Capture, Keys, Rig};
+use crate::viewport_input::{self, Capture, Change, Keys, Rig};
 use editor_task_queue::{TaskDescription, TaskDuration};
 use engine_backend::scene::{new_scene, RuntimeLevel, SharedScene};
 use engine_backend::services::gpu_renderer::{GpuRenderer, GpuRendererBuilder};
@@ -132,7 +132,7 @@ fn level_json(layer: &str, virtual_geometry: bool) -> String {
     let plants = json!({"id": "plants", "name": OBJECT_NAME, "object_type": "Empty",
         "transform": {"position": [0.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0], "scale": [1.0, 1.0, 1.0]},
         "visible": true, "locked": false, "parent": null, "children": [], "scene_path": OBJECT_NAME, "props": {},
-        "component_instances": [{"index": 0, "class_name": "StoredFoliageComponent", "enabled": true,
+        "component_instances": [{"index": 0, "class_name": "FoliageVolume", "enabled": true,
             "data": {"file": layer, "enabled": true, "virtual_geometry": virtual_geometry}}]});
     let sun = from_str::<serde_json::Value>(crate::preview_level::SUN).unwrap_or(serde_json::Value::Null);
     let sky = from_str::<serde_json::Value>(crate::preview_level::SKY).unwrap_or(serde_json::Value::Null);
@@ -165,13 +165,13 @@ struct Built {
 
 fn build(plant: &Plant, side: Side) -> Result<Built, String> {
     if !engine_fs::virtual_fs::is_file(&plant.project.join(&plant.mesh)) {
-        return Err(format!("There is no mesh at {}, so the plant can't be drawn here.", plant.mesh));
+        return Err(rust_i18n::t!("Clade.Preview.NoMesh", path = plant.mesh).to_string());
     }
-    let level = write_scene(plant, side).map_err(|e| format!("The view's files could not be written: {e}"))?;
+    let level = write_scene(plant, side).map_err(|e| rust_i18n::t!("Clade.Preview.NotWritten", error = e).to_string())?;
     let scene = Arc::new(parking_lot::RwLock::new(new_scene()));
     // Never waits for the assets: the frame pump binds them as they finish.
-    let prepared = RuntimeLevel::prepare_for_project(&level).map_err(|e| format!("The view did not load: {e}"))?;
-    RuntimeLevel::apply_prepared(prepared, &mut scene.write().world).map_err(|e| format!("The view did not load: {e}"))?;
+    let prepared = RuntimeLevel::prepare_for_project(&level).map_err(|e| rust_i18n::t!("Clade.Preview.NotLoaded", error = e).to_string())?;
+    RuntimeLevel::apply_prepared(prepared, &mut scene.write().world).map_err(|e| rust_i18n::t!("Clade.Preview.NotLoaded", error = e).to_string())?;
     let engine = GpuRendererBuilder::new(1, 1).scene_db(scene.clone()).build();
     let mailbox = engine.editor_mailbox();
     // A renderer draws nothing without a render pipeline. The level editor assigns the level's (World Settings);
@@ -209,7 +209,7 @@ pub struct Half {
 impl Half {
     fn new(built: Built, side: Side, origin: &'static str) -> Self {
         let runtime = render_runtimes::global().create(
-            RuntimeDescription { label: format!("Clade editor: {}", side.name()), origin, scene_label: "one plant".into(), priority: 0, mode: UpdateMode::WhenVisible },
+            RuntimeDescription { label: if side == Side::Original { rust_i18n::t!("Clade.Renderer.Original").to_string() } else { rust_i18n::t!("Clade.Renderer.Clade").to_string() }, origin, scene_label: rust_i18n::t!("Clade.Renderer.Scene").to_string(), priority: 0, mode: UpdateMode::WhenVisible },
             built.engine,
         );
         Self {
@@ -236,9 +236,15 @@ impl Half {
         }
     }
 
-    fn look(&self, rig: &Rig) {
+    fn look(&self, rig: &Rig, change: Change) {
         if let Some(mailbox) = &self.mailbox {
-            mailbox.queue_camera(EditorCameraState { position: rig.eye, yaw: rig.yaw, pitch: rig.pitch });
+            let camera = EditorCameraState { position: rig.eye, yaw: rig.yaw, pitch: rig.pitch };
+            // A cut every frame of a drag leaves the temporal resolve no history (grain).
+            if change.is_cut() {
+                mailbox.queue_camera(camera);
+            } else {
+                mailbox.move_camera(camera);
+            }
         }
     }
 
@@ -441,9 +447,9 @@ impl Viewport {
             if draws && matches!(self.slot(side), Slot::Unmade) {
                 let plant = self.plant.clone();
                 let task = cx.in_task(
-                    TaskDescription::new(format!("Clade editor: open the {} view", side.name()), "meshes.clade_editor", TaskDuration::Short),
+                    TaskDescription::new(if side == Side::Original { rust_i18n::t!("Clade.Task.OpenOriginalView").to_string() } else { rust_i18n::t!("Clade.Task.OpenCladeView").to_string() }, "meshes.clade_editor", TaskDuration::Short),
                     move |ctx| {
-                        ctx.set_phase("Making the scene and its renderer");
+                        ctx.set_phase(rust_i18n::t!("Clade.Phase.Renderer").to_string());
                         build(&plant, side)
                     },
                     move |this, built, cx| {
@@ -465,19 +471,19 @@ impl Viewport {
                 half.read(cx).runtime.set_visible(draws);
             }
         }
-        self.aim(cx);
+        self.aim(Change::Step, cx);
     }
 
-    /// Hands both halves the camera, and the Clade what it shows from there.
-    fn aim(&mut self, cx: &mut Context<Self>) {
+    /// Hands both halves the camera, as this kind of change, and the Clade what it shows from there.
+    fn aim(&mut self, change: Change, cx: &mut Context<Self>) {
         let rig = self.rig;
         let view = CladeView { only: self.shown.only, highlight: self.shown.highlight.filter(|_| self.shown.only.is_none()), coarser: self.coarser() };
         if let Slot::Ready(half) = &self.original {
-            half.read(cx).look(&rig);
+            half.read(cx).look(&rig, change);
         }
         if let Slot::Ready(half) = &self.clade {
             half.update(cx, |half, _| {
-                half.look(&rig);
+                half.look(&rig, change);
                 half.show(view);
             });
         }
@@ -506,7 +512,7 @@ impl Viewport {
         self.moved = false;
         self.rig.pitch = OPENING_PITCH;
         self.frame(self.pane_aspect());
-        self.aim(cx);
+        self.aim(Change::Cut, cx);
     }
 
     fn pane_aspect(&self) -> f32 {
@@ -518,7 +524,14 @@ impl Viewport {
     /// The camera moved by the user's hand.
     fn moved(&mut self, cx: &mut Context<Self>) {
         self.moved = true;
-        self.aim(cx);
+        self.aim(Change::Step, cx);
+    }
+
+    /// An arrow key: straight to the next of the eight sides, a cut.
+    fn turn_cut(&mut self, yaw: f32, cx: &mut Context<Self>) {
+        self.rig.turn(self.pivot(), yaw, 0.0);
+        self.moved = true;
+        self.aim(Change::Cut, cx);
     }
 
     pub fn turn(&mut self, yaw: f32, pitch: f32, cx: &mut Context<Self>) {
@@ -621,8 +634,8 @@ impl Viewport {
         (self.keys.shift, self.keys.ctrl) = (event.keystroke.modifiers.shift, event.keystroke.modifiers.control);
         match key {
             "escape" => self.release(),
-            "left" => self.turn(-viewport_input::EIGHTH, 0.0, cx),
-            "right" => self.turn(viewport_input::EIGHTH, 0.0, cx),
+            "left" => self.turn_cut(-viewport_input::EIGHTH, cx),
+            "right" => self.turn_cut(viewport_input::EIGHTH, cx),
             "f" => self.frame_again(cx),
             _ => {
                 self.keys.set(key, true);
@@ -698,7 +711,7 @@ impl Viewport {
         match if side == Side::Original { &self.original } else { &self.clade } {
             Slot::Ready(half) => half.clone().into_any_element(),
             Slot::Failed(why) => note(Icon::new(IconName::TriangleAlert).text_color(theme.warning).into_any_element(), why.clone()),
-            Slot::Unmade | Slot::Making { .. } => note(Spinner::new().small().into_any_element(), if side == Side::Original { "Opening the original mesh" } else { "Opening the Clade" }.into()),
+            Slot::Unmade | Slot::Making { .. } => note(Spinner::new().small().into_any_element(), if side == Side::Original { rust_i18n::t!("Clade.Preview.OpeningOriginal").to_string() } else { rust_i18n::t!("Clade.Preview.OpeningClade").to_string() }.into()),
         }
     }
 
@@ -775,7 +788,7 @@ impl Render for Viewport {
         let aspect = self.pane_aspect();
         if !self.moved && self.bounds.get().size.height > px(1.0) && (aspect / self.framed_for - 1.0).abs() > 0.01 {
             self.frame(aspect);
-            self.aim(cx);
+            self.aim(Change::Step, cx);
         }
         self.window_halves(cx);
         let split = self.split;
@@ -915,7 +928,7 @@ mod tests {
             let level: serde_json::Value = serde_json::from_str(&level_json("x.foliage", clade)).expect("valid JSON");
             let objects = level["objects"].as_array().unwrap();
             let has = |class: &str| objects.iter().any(|o| o["component_instances"][0]["class_name"] == class);
-            assert!(["StaticMeshComponent", "LightComponent", "AtmosphereComponent", "StoredFoliageComponent"].into_iter().all(has));
+            assert!(["StaticMeshComponent", "LightComponent", "AtmosphereComponent", "FoliageVolume"].into_iter().all(has));
             let plant = &objects.iter().find(|o| o["name"] == super::OBJECT_NAME).unwrap()["component_instances"][0]["data"];
             assert_eq!((&plant["file"], &plant["virtual_geometry"]), (&"x.foliage".into(), &clade.into()));
         }

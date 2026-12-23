@@ -254,9 +254,18 @@ impl EmitterTable {
     }
 
     fn shape(&mut self, key: EmitterShapeKey, row: RayEmitterShape) -> u32 {
-        if let Some(slot) = self.by_shape.get(&key) {
-            self.shape_users[*slot as usize] += 1;
-            return *slot;
+        if let Some(&slot) = self.by_shape.get(&key) {
+            self.shape_users[slot as usize] += 1;
+            // The projection renumbered its programs: the same shape under a
+            // new serial, so that its readers take the row again.
+            if self.shapes[slot as usize].program != row.program {
+                self.serial = self.serial.wrapping_add(1).max(1);
+                let held = &mut self.shapes[slot as usize];
+                held.program = row.program;
+                held.serial = self.serial;
+                self.shapes_dirty = true;
+            }
+            return slot;
         }
         self.serial = self.serial.wrapping_add(1).max(1);
         let slot = self.free_shapes.pop().unwrap_or_else(|| {
@@ -409,6 +418,22 @@ mod tests {
     }
 
     const ID: [f32; 12] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+
+    /// A shape set again after its program was renumbered names the new one,
+    /// under a new serial.
+    #[test]
+    fn a_renumbered_program_reaches_its_shape() {
+        let mut table = EmitterTable::default();
+        let with = |program| RayEmitterShape { program, ..row() };
+        let slot = table.set(1, 0, key(5), with(3), ID, 0, false);
+        let shape = table.instances[slot as usize].shape as usize;
+        let serial = table.shapes[shape].serial;
+        table.set(1, 0, key(5), with(1), ID, 0, false);
+        assert_eq!(table.instances[slot as usize].shape as usize, shape);
+        assert_eq!(table.shapes[shape].program, 1);
+        assert_ne!(table.shapes[shape].serial, serial);
+        assert_eq!(table.shape_users[shape], 1);
+    }
 
     /// A section keeps its slot while it lives; two instances of one shape
     /// share it; a new material is a new shape with a new serial; a freed

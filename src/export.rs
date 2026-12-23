@@ -212,6 +212,7 @@ fn imported_surface(slot: &MeshMaterialSlot) -> ReadSurface {
                 },
                 ..SourceFactors::default()
             }),
+            double_sided: false,
         },
         roughness_channel: 0,
         metallic_channel: 0,

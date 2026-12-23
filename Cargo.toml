@@ -8,6 +8,22 @@ description = "Meshes (`pulsar.meshes`): the plugin's root crate, the one place 
 autoexamples = false
 
 [features]
+default = ["gpu"]
+# What draws the plugin's meshes and imports models. A dedicated server builds
+# the plugin without it: the components and their geometry.
+gpu = [
+    "dep:helio",
+    "dep:helio-pass-mesh-rays",
+    "dep:helio-pass-impostor",
+    "dep:helio-pass-transparent",
+    "dep:image",
+    "dep:asset_import",
+    "dep:asset_export",
+    "meshes_component/gpu",
+    "helio-mesh-api/gpu",
+    "helio-mats/instances",
+    "engine_backend/render",
+]
 # The plugin as a library of its own, loaded by the editor from plugins/editor:
 # cargo build -p <this package> --release --features dll
 dll = ["editor", "plugin_editor_api/editor", "plugin_editor_api/shared-dylibs"]
@@ -16,24 +32,24 @@ dll = ["editor", "plugin_editor_api/editor", "plugin_editor_api/shared-dylibs"]
 # root without it, so it takes no editor dependency.
 # Preparing meshes (impostor atlases): the editor and packaging. A game is
 # built without it.
-prepare = ["meshes_component/prepare", "dep:asset_preparation"]
+prepare = ["gpu", "meshes_component/prepare", "dep:asset_preparation"]
 editor = ["prepare", "dep:meshes_editor", "dep:clade_editor", "dep:pulsar_mcp", "dep:engine_state", "dep:helio-clade-format", "dep:plugin_manager", "dep:ui_level_editor", "dep:ui_common", "dep:ui", "dep:pulsar_scene_model", "meshes_component/editor", "plugin_editor_api/editor"]
 
 [dependencies]
 # The meshes' api, re-exported for hosts and tests (`helio_mesh_api`).
-helio-mesh-api = { workspace = true }
+helio-mesh-api = { path = "api", default-features = false }
 # The ray-traced scene's settings group (`helio_pass_mesh_rays::RAY_TRACING`).
-helio-pass-mesh-rays = { workspace = true }
+helio-pass-mesh-rays = { workspace = true, optional = true }
 # The renderer config the meshes' features are configured into (`runtime::configure_renderer`).
-helio = { workspace = true }
+helio = { workspace = true, optional = true }
 # The impostors' settings group (`helio_pass_impostor::IMPOSTORS`).
-helio-pass-impostor = { workspace = true }
+helio-pass-impostor = { workspace = true, optional = true }
 # The transparent surfaces' settings group (`helio_pass_transparent::TRANSPARENCY`).
-helio-pass-transparent = { workspace = true }
+helio-pass-transparent = { workspace = true, optional = true }
 # The plugin gate and the registrations' collection.
 pulsar_plugins = { workspace = true }
 # The plugin's crates.
-meshes_component = { workspace = true }
+meshes_component = { path = "component", default-features = false }
 meshes_editor = { workspace = true, optional = true }
 # The Clade editor (`.plantsrc` and `.clade`), registered as an editor provider.
 clade_editor = { workspace = true, optional = true }
@@ -44,19 +60,19 @@ engine_state = { workspace = true, optional = true }
 helio-clade-format = { workspace = true, optional = true }
 # The engine seams the plugin registers into.
 asset_preparation = { workspace = true, optional = true }
-engine_backend = { path = "../../../crates/core/engine_backend", default-features = false, features = ["render"] }
+engine_backend = { path = "../../../crates/core/engine_backend", default-features = false }
 helio_component = { workspace = true }
-helio-mats = { workspace = true, features = ["instances"] }
+helio-mats = { path = "../materials/api", default-features = false }
 plugin_editor_api = { workspace = true }
 pulsar_scenedb = { workspace = true }
 pulsar_world_registry = { workspace = true }
 pulsar_settings = { workspace = true }
 pulsar_class = { workspace = true }
-asset_import = { workspace = true }
+asset_import = { workspace = true, optional = true }
 # The `.mesh` to glTF exporter (`src/export.rs`): the registration, and the
 # image reading and re-encoding of embedded textures.
-asset_export = { workspace = true }
-image = { workspace = true }
+asset_export = { workspace = true, optional = true }
+image = { workspace = true, optional = true }
 serde_json = { workspace = true }
 # The `examples/` folder it provides (`engine_fs::FileProvider`).
 engine_fs = { workspace = true }

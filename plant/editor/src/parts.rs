@@ -74,7 +74,7 @@ impl CladeEditor {
             }
         }
         if self.parts.list.rows.is_empty() {
-            div().p_3().text_color(cx.theme().muted_foreground).child(if model.blocks.is_empty() { "This plant has no parts yet." } else { "No part matches that name." }).into_any_element()
+            div().p_3().text_color(cx.theme().muted_foreground).child(if model.blocks.is_empty() { rust_i18n::t!("Clade.Parts.None").to_string() } else { rust_i18n::t!("Clade.Parts.NoMatch").to_string() }).into_any_element()
         } else {
             let rows = model.clone();
             div()
@@ -93,7 +93,7 @@ impl CladeEditor {
         v_flex()
             .size_full()
             .child(
-                h_flex().flex_none().px_3().pt_2p5().pb_2().gap_2().items_baseline().child(div().font_semibold().child("Parts")).child(div().min_w_0().truncate().text_color(theme.muted_foreground).child(words::parts(model))),
+                h_flex().flex_none().px_3().pt_2p5().pb_2().gap_2().items_baseline().child(div().font_semibold().child(rust_i18n::t!("Clade.Parts.Title").to_string())).child(div().min_w_0().truncate().text_color(theme.muted_foreground).child(words::parts(model))),
             )
             .child(
                 h_flex()
@@ -157,7 +157,7 @@ impl CladeEditor {
                         .min_w_0()
                         .child(div().truncate().font_semibold().child(b.name.clone()))
                         .child(div().truncate().text_xs().text_color(theme.muted_foreground).child(format!("{}, {}", words::copies(b.copies.into()), words::size(b.size))))
-                        .child(div().truncate().text_xs().text_color(theme.muted_foreground).child(if at.whole.is_some() { "Drawn as one whole tree".to_owned() } else { format!("{} triangles, {}", words::short(cost), words::percent(share)) }))
+                        .child(div().truncate().text_xs().text_color(theme.muted_foreground).child(if at.whole.is_some() { rust_i18n::t!("Clade.Parts.WholeTree").to_string() } else { rust_i18n::t!("Clade.Parts.Cost", triangles = words::short(cost), share = words::percent(share)).to_string() }))
                         .child(div().mt_1p5().w_full().h(px(4.0)).rounded_full().overflow_hidden().bg(theme.muted).child(div().h_full().w(relative(share)).bg(theme.foreground))),
                 )
                 .child(
@@ -166,7 +166,7 @@ impl CladeEditor {
                             .icon(if open { IconName::ChevronDown } else { IconName::ChevronRight })
                             .xsmall()
                             .ghost()
-                            .tooltip(if open { "Hide its pieces" } else { "Show its pieces" })
+                            .tooltip(if open { rust_i18n::t!("Clade.Parts.Hide").to_string() } else { rust_i18n::t!("Clade.Parts.Show").to_string() })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.act(cx, |look, _| {

@@ -1,5 +1,10 @@
 //! Static mesh component for mesh asset assignment.
 
+#[cfg(feature = "gpu")]
+mod gpu_lease;
+#[cfg(feature = "gpu")]
+pub use gpu_lease::{LoadedMeshGpuLease, acquire_mesh_asset_gpu_lease};
+
 use engine_class_derive::{engine_class, register_scene_props_applier, world_component};
 use helio_mesh_api::PackedVertex;
 use pulsar_reflection::{ReflectError, ScenePropsProjector};
@@ -10,8 +15,6 @@ use std::collections::HashMap;
 use crate::mesh_cache::{MeshAssetUpload, MeshMaterialSlot, MeshSection};
 use crate::mesh_files::load_mesh_asset_upload;
 use helio_component::subsystems::resolve_asset_path;
-use pulsar_scenedb::gpu::{BufferKey, GpuMirrorHandle, InternedGpuLease};
-use pulsar_scenedb::handle_ledger::HandleId;
 use pulsar_scenedb::{AssetId, AssetPayload, AssetView, Prefetch, Residency};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
@@ -260,31 +263,17 @@ pub struct LoadedMesh {
     pub fallback: Option<(Arc<MeshGeometry>, f32)>,
 }
 
-/// A view's lease on a streamed mesh's geometry in SceneDB's shared GPU
-/// pools. It shares ranges with ordinary StaticMeshComponents and releases
-/// them when this view stops selecting the asset.
-pub struct LoadedMeshGpuLease {
-    pub vertices: InternedGpuLease<PackedVertex>,
-    pub indices: InternedGpuLease<u32>,
-}
-
-impl LoadedMeshGpuLease {
-    pub fn vertex_range(&self) -> pulsar_scenedb::gpu::VarLenHandle {
-        self.vertices.range()
-    }
-
-    pub fn index_range(&self) -> pulsar_scenedb::gpu::VarLenHandle {
-        self.indices.range()
-    }
-}
-
 impl LoadedMesh {
     fn resident_size_bytes(&self) -> usize {
         let geometry = self
             .vertices
             .len()
             .saturating_mul(std::mem::size_of::<PackedVertex>())
-            .saturating_add(self.indices.len().saturating_mul(std::mem::size_of::<u32>()));
+            .saturating_add(
+                self.indices
+                    .len()
+                    .saturating_mul(std::mem::size_of::<u32>()),
+            );
         let sections = self
             .sections
             .len()
@@ -382,45 +371,6 @@ pub fn mesh_asset_content_version(asset: AssetId) -> Option<u128> {
 /// The caller keeps the returned prefetch while the view may soon need it.
 pub fn prefetch_mesh_asset(asset: AssetId) -> Option<Prefetch<LoadedMesh>> {
     Some(mesh_asset_residency(asset)?.prefetch())
-}
-
-/// Make a selected LOD's cooked geometry resident in the same content-addressed
-/// GPU pools ordinary mesh components use. The returned lease is view-owned;
-/// dropping it returns its references to SceneDB's shared pool allocator.
-pub fn acquire_mesh_asset_gpu_lease(
-    mirror: &GpuMirrorHandle,
-    asset: AssetId,
-    mesh: &LoadedMesh,
-) -> Result<LoadedMeshGpuLease, String> {
-    let identity = HandleId(if mesh.tiled_key != 0 {
-        mesh.tiled_key
-    } else if mesh.content_id != 0 {
-        mesh.content_id
-    } else {
-        asset.0
-    });
-    if identity.is_zero() {
-        return Err("mesh geometry has no stable content identity".into());
-    }
-    let store = mirror.store();
-    let vertex_pool = store
-        .interned_var_len_pool::<PackedVertex>(BufferKey::of("builtin_mesh_vertex"))
-        .ok_or_else(|| "SceneDB mesh vertex pool is not registered".to_owned())?;
-    let vertices = vertex_pool
-        .acquire_shared(mirror.queue(), identity, &mesh.vertices)
-        .map_err(|error| format!("could not allocate LOD vertices: {error}"))?;
-    store.sync_var_len_pool(
-        BufferKey::of("builtin_mesh_vertex"),
-        vertex_pool.underlying(),
-    );
-    let index_pool = store
-        .interned_var_len_pool::<u32>(BufferKey::of("builtin_mesh_index"))
-        .ok_or_else(|| "SceneDB mesh index pool is not registered".to_owned())?;
-    let indices = index_pool
-        .acquire_shared(mirror.queue(), identity, &mesh.indices)
-        .map_err(|error| format!("could not allocate LOD indices: {error}"))?;
-    store.sync_var_len_pool(BufferKey::of("builtin_mesh_index"), index_pool.underlying());
-    Ok(LoadedMeshGpuLease { vertices, indices })
 }
 
 /// The asset id of the mesh `mesh_asset` names, declared so the world can
@@ -556,13 +506,66 @@ fn load_mesh_asset_data(source: &str) -> Result<LoadedMesh, String> {
         bounds,
         settings,
     } = upload;
+    let cooked = CookedGeometry {
+        vertices: geometry.vertices,
+        indices: geometry.indices,
+        sections,
+        tiled_key: 0,
+        fallback: None,
+    };
+    #[cfg(feature = "gpu")]
+    let cooked = cook_to_draw(source, content_id, &settings, cooked);
+    #[cfg(not(feature = "gpu"))]
+    let _ = settings;
+    let CookedGeometry {
+        vertices,
+        indices,
+        sections,
+        tiled_key,
+        fallback,
+    } = cooked;
+    Ok(LoadedMesh {
+        fallback,
+        vertices: vertices.into(),
+        indices: indices.into(),
+        sections,
+        material_slots,
+        bounds_local: local_bounding_sphere_from_bounds(bounds),
+        content_id,
+        tiled_key,
+    })
+}
+
+/// A mesh file's geometry on its way into a [`LoadedMesh`].
+struct CookedGeometry {
+    vertices: Vec<PackedVertex>,
+    indices: Vec<u32>,
+    sections: Vec<MeshSection>,
+    tiled_key: u128,
+    fallback: Option<(Arc<MeshGeometry>, f32)>,
+}
+
+/// What drawing (and picking) the mesh wants of its geometry: the
+/// virtual-geometry fallback, the tiles, the ray index.
+#[cfg(feature = "gpu")]
+fn cook_to_draw(
+    source: &str,
+    content_id: u128,
+    settings: &crate::mesh_cache::MeshAssetSettings,
+    cooked: CookedGeometry,
+) -> CookedGeometry {
+    let CookedGeometry {
+        mut vertices,
+        mut indices,
+        mut sections,
+        ..
+    } = cooked;
     let fallback = crate::virtual_geometry_host::load_fallback(
-        path,
+        std::path::Path::new(source),
         content_id,
         &sections,
         settings.vg_fallback_error,
     );
-    let (mut vertices, mut indices, mut sections) = (geometry.vertices, geometry.indices, sections);
     // A large mesh is split into tiles that cull on their own (`mesh_tiles`). Not one that
     // culls another way (virtual geometry, impostors).
     let mut tiled_key = 0;
@@ -589,19 +592,20 @@ fn load_mesh_asset_data(source: &str) -> Result<LoadedMesh, String> {
     // spatial index before publishing the payload so the first viewport pick
     // never has to build a BVH on the render thread.
     if content_id != 0 {
-        let key = if tiled_key != 0 { tiled_key } else { content_id };
+        let key = if tiled_key != 0 {
+            tiled_key
+        } else {
+            content_id
+        };
         crate::mesh_spatial::prewarm_mesh_bvh(MeshGeometryKey(key), &vertices, &indices);
     }
-    Ok(LoadedMesh {
-        fallback,
-        vertices: vertices.into(),
-        indices: indices.into(),
+    CookedGeometry {
+        vertices,
+        indices,
         sections,
-        material_slots,
-        bounds_local: local_bounding_sphere_from_bounds(bounds),
-        content_id,
         tiled_key,
-    })
+        fallback,
+    }
 }
 
 /// How a [`StaticMeshComponent`] takes in its loaded (or failed) mesh.
@@ -650,13 +654,21 @@ fn bind_loaded_mesh(
         // No content id from the file: this load of this asset.
         (id.0 ^ u128::from(version).rotate_left(64)).max(1)
     });
+    #[cfg(feature = "gpu")]
+    show_loaded_fallback(component, &mesh);
+}
+
+/// Shows the virtual-geometry fallback cut with the mesh, if the instance
+/// draws virtual geometry.
+#[cfg(feature = "gpu")]
+fn show_loaded_fallback(component: &mut StaticMeshComponent, mesh: &Arc<LoadedMesh>) {
     // An instance that draws virtual geometry shows the fallback from the
     // start, so its full geometry is never uploaded. The virtual-geometry host
     // shows the full one again where a renderer cannot draw clusters.
     if let Some((fallback, _)) = &mesh.fallback {
         if crate::virtual_geometry_host::wanted_content(component) == Some(mesh.content_id) {
             let key = MeshGeometryKey(mesh.content_id);
-            let full = Arc::clone(&mesh);
+            let full = Arc::clone(mesh);
             component.show_fallback(fallback, |_| FullGeometry::Asset { key, mesh: full });
         }
     }
@@ -1446,8 +1458,10 @@ pub struct StaticMeshComponent {
     /// instead of one private allocation per entity -- ten components
     /// showing the same loaded mesh store the geometry ONCE, freed
     /// automatically when the last reference despawns/removes.
-    /// `..._gpu_handle` accessors resolve to the shared range.
-    #[gpu(buffer = "builtin_mesh_vertex", mirror = Once, content_id = "geometry_key")]
+    /// `..._gpu_handle` accessors resolve to the shared range. `shared`
+    /// (SceneDB#90): every scene on one device uses one pool, so scenes
+    /// showing one mesh hold one copy between them.
+    #[gpu(buffer = "builtin_mesh_vertex", mirror = Once, content_id = "geometry_key", shared)]
     #[serde(skip)]
     ///
     /// Held shared (`Arc<[T]>`): the CPU copy is the loaded asset's own
@@ -1460,7 +1474,7 @@ pub struct StaticMeshComponent {
     /// pool from `vertices`' own -- see `gpu::interned_pool`'s module doc
     /// on why sharing an id across two pools needs no coordination between
     /// them).
-    #[gpu(buffer = "builtin_mesh_index", mirror = Once, content_id = "geometry_key")]
+    #[gpu(buffer = "builtin_mesh_index", mirror = Once, content_id = "geometry_key", shared)]
     #[serde(skip)]
     pub indices: Arc<[u32]>,
 
@@ -1542,7 +1556,11 @@ impl StaticMeshComponent {
 
     /// Show `fallback` in place of the full geometry, keeping the full one in
     /// [`Self::full_geometry`] (`full` gives it the first time).
-    pub fn show_fallback(&mut self, fallback: &MeshGeometry, full: impl FnOnce(&mut Self) -> FullGeometry) {
+    pub fn show_fallback(
+        &mut self,
+        fallback: &MeshGeometry,
+        full: impl FnOnce(&mut Self) -> FullGeometry,
+    ) {
         if self.full_geometry.is_none() {
             let kept = full(self);
             self.full_geometry = Some(kept);

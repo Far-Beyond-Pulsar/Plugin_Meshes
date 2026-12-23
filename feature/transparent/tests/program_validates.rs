@@ -1,10 +1,11 @@
 //! The transparent drawer's programs as the pass compiles them (its program
 //! with the media composite, every built-in surface template and the demo's
 //! custom ones, with and without a material graph, both binding tiers, the
-//! shading and feedback roles, shadowed and not), and the composite and blur
+//! shading and feedback roles, unshadowed, with shadow maps and traced), and the composite and blur
 //! programs, validate with naga.
 
 use helio_mats::{ProgramRole, RadiantTemplateRegistry};
+use helio_pass_transparent::{program_snippets, shadowed_program, SurfaceShadows};
 
 fn validate(name: &str, source: &str) {
     let module = naga::front::wgsl::parse_str(source)
@@ -31,9 +32,12 @@ fn the_transparent_program_composes_with_every_template_and_validates() {
     ] {
         registry.register_str(name, source.to_string());
     }
-    let program = helio_pass_transparent::shading_program();
-    for shadowed in [false, true] {
-        let snippets = helio_pass_transparent::program_snippets(shadowed);
+    for shadows in [
+        SurfaceShadows::None,
+        SurfaceShadows::Maps,
+        SurfaceShadows::Rays,
+    ] {
+        let snippets = program_snippets(shadows);
         for role in [ProgramRole::Shading, ProgramRole::Feedback] {
             for class in registry.keys() {
                 let template = registry.get(class).unwrap();
@@ -45,20 +49,21 @@ fn the_transparent_program_composes_with_every_template_and_validates() {
                         helio_mats::MaterialBindingMode::BindingArray,
                         helio_mats::MaterialBindingMode::Expanded,
                     ] {
+                        let binding = helio_mats::MaterialBindingConfig {
+                            mode,
+                            max_textures: 4,
+                        };
                         let source = helio_mats::compose_program(
                             template,
-                            program,
+                            &shadowed_program(shadows, binding),
                             graph,
                             &snippets,
-                            helio_mats::MaterialBindingConfig {
-                                mode,
-                                max_textures: 4,
-                            },
+                            binding,
                             role,
                         );
                         validate(
                             &format!(
-                                "transparent {role:?} / {} shadowed {shadowed} graph {} {mode:?}",
+                                "transparent {role:?} / {} shadows {shadows:?} graph {} {mode:?}",
                                 template.name,
                                 !graph.is_empty()
                             ),

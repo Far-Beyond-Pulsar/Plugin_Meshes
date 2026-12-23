@@ -29,6 +29,8 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 # Wakes the window when a picture has arrived.
 smol = { workspace = true }
+# The editor's text (`locales/`).
+rust-i18n = { workspace = true }
 # The camera's settings: the renderer's field of view, the editor's fly speed.
 engine_state = { workspace = true }
 # The viewport (`src/preview.rs`): two render runtimes over private scenes of one stored plant, their surfaces, and

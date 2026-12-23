@@ -59,7 +59,7 @@ pub mod surfaces;
 pub use feature::MeshRays;
 pub use ground::{GroundBindings, MeshGround, MeshGroundPass};
 pub use settings::{CanopyReturn, RayTracingSettings, RAY_TRACING};
-pub use surfaces::{HitPrograms, MeshHitSurfacePass, MeshHitSurfaces};
+pub use surfaces::{HitPrograms, MeshHitSurfacePass, MeshHitSurfaces, Unevaluated};
 
 use std::sync::Arc;
 
@@ -122,6 +122,10 @@ pub fn tracer() -> Tracer {
         name: TRACER,
         supported: Arc::new(|env| helio_feature_api::ray_queries_supported(env)),
         trace: Arc::new(|build, stream, id| {
+            // Every mesh that casts draws a shadow map.
+            if stream.shadow_maps {
+                return Ok(());
+            }
             // One set of pipelines for every stream of the graph.
             let (device, queue) = (build.env.device.clone(), build.env.queue.clone());
             let pipelines = build
@@ -154,9 +158,13 @@ pub fn tracer() -> Tracer {
                 .get_or_insert_with(|| Arc::new(HitPrograms::new(&device, &queue, templates)))
                 .clone();
             let surfaces = MeshHitSurfaces::new(build.env.device, programs, stream.detail, id);
-            build
-                .graph
-                .add_pass(Box::new(MeshHitSurfacePass::new(*stream, surfaces)));
+            let mut pass = MeshHitSurfacePass::new(*stream, surfaces);
+            // A consumer that compares against what it finds takes no
+            // stand-in for a material (`rays::exact`).
+            if helio_frame_api::rays::exact::required(build.env, stream.header) {
+                pass = pass.exact(helio_frame_api::rays::stream::answers(build.env, stream));
+            }
+            build.graph.add_pass(Box::new(pass));
             Ok(())
         }),
     }
@@ -226,13 +234,14 @@ pub fn shader_source(binding: MaterialBindingConfig) -> String {
 }
 
 /// What the shader resolves (`//!use` markers).
-pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 6] = [
+pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 7] = [
     helio_frame_api::rays::stream::SNIPPET,
     helio_frame_api::sampling::HASH_SNIPPET,
     helio_mesh_api::RAY_ROWS_SNIPPET,
     helio_mesh_api::MESH_VERTEX_DECODE_SNIPPET,
     helio_mesh_api::RAY_SURFACE_SNIPPET,
     helio_mesh_api::RAY_CUT_OUT_SNIPPET,
+    helio_mesh_api::RAY_OCCLUSION_SNIPPET,
 ];
 
 pub(crate) fn storage(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {

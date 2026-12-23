@@ -98,20 +98,20 @@ impl CladeEditor {
     fn atlas_rows(&mut self, model: &Arc<Model>, range: Range<usize>, [tree, level, tile]: [f32; 3], window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let list = self.atlas.rows.list.clone();
         let border = cx.theme().border;
-        let title = |title: &'static str, detail: String, cx: &App| {
+        let title = |title: String, detail: String, cx: &App| {
             v_flex().h(px(TITLE)).px(px(MARGIN)).pb_2().justify_end().child(div().text_base().font_semibold().child(title)).child(div().text_color(cx.theme().muted_foreground).child(detail)).into_any_element()
         };
         let lane = || h_flex().w_full().px(px(MARGIN)).items_start().border_color(border);
         list.rows[range]
             .iter()
             .map(|row| match row {
-                AtlasRow::TreesTitle => title("Whole tree", if model.original.is_some() { "The original, then the Clade as it's drawn from each distance" } else { "The Clade as it's drawn from each distance" }.into(), cx),
+                AtlasRow::TreesTitle => title(rust_i18n::t!("Clade.Inspector.WholeTree").to_string(), if model.original.is_some() { rust_i18n::t!("Clade.Atlas.TreesBoth").to_string() } else { rust_i18n::t!("Clade.Atlas.Trees").to_string() }, cx),
                 AtlasRow::Trees => {
                     let original = model.original.is_some().then_some(None);
                     let cells: Vec<_> = original.into_iter().chain((0..DISTANCES.len()).map(Some)).map(|at| self.tree_cell(model, at, tree, window, cx)).collect();
                     h_flex().px(px(MARGIN)).gap_2().children(cells).into_any_element()
                 }
-                AtlasRow::BlocksTitle => title("Building blocks", "Every detail level, from full detail to simplest".into(), cx),
+                AtlasRow::BlocksTitle => title(rust_i18n::t!("Clade.Atlas.Blocks").to_string(), rust_i18n::t!("Clade.Atlas.BlocksDetail").to_string(), cx),
                 AtlasRow::Levels(block) => {
                     let b = &model.blocks[*block];
                     let cells: Vec<_> = (0..b.levels.len()).map(|n| self.level_cell("level", model, *block, n, level, window, cx)).collect();
@@ -124,13 +124,13 @@ impl CladeEditor {
                         .child(div().relative().flex_1().min_w_0().h_full().child(levels).child(div().absolute().inset_0().child(Scrollbar::horizontal(bar, handle))))
                         .into_any_element()
                 }
-                AtlasRow::PiecesTitle { count } => title("Every piece", format!("{}, largest first in each block", words::count(*count as u64, "shape", "shapes")), cx),
+                AtlasRow::PiecesTitle { count } => title(rust_i18n::t!("Clade.Atlas.Pieces").to_string(), rust_i18n::t!("Clade.Atlas.PiecesDetail", shapes = words::shapes(*count as u64)).to_string(), cx),
                 AtlasRow::Tiles { block, first, pieces } => {
                     let tiles: Vec<_> = list.pieces[pieces.clone()].iter().map(|&piece| self.atlas_tile(model, piece, tile, window, cx)).collect();
                     lane()
                         .when(first.is_some(), |lane| lane.border_t_1().pt(px(9.0)))
                         .child(match first {
-                            Some(count) => names(model.blocks[*block].name.clone(), words::count(*count as u64, "shape", "shapes"), cx),
+                            Some(count) => names(model.blocks[*block].name.clone(), words::shapes(*count as u64), cx),
                             None => div().flex_none().w(px(NAMES)),
                         })
                         .child(h_flex().gap(px(GAP)).children(tiles))
@@ -146,7 +146,7 @@ impl CladeEditor {
         let original = model.original.as_ref().map(|o| o.triangles);
         let (picture, title, triangles) = match at {
             Some(i) => (Picture::Plant { distance: i as u32 }, words::metres(DISTANCES[i]), model.at[i].total()),
-            None => (Picture::Original, "Original mesh".to_string(), original.unwrap_or(0)),
+            None => (Picture::Original, rust_i18n::t!("Clade.Centre.OriginalMesh").to_string(), original.unwrap_or(0)),
         };
         let heavier = at.is_some() && original.is_some_and(|o| words::factor(triangles, o).1);
         let selected = self.look.selection == Selection::Plant && at == Some(self.look.distance);
@@ -166,7 +166,7 @@ impl CladeEditor {
             }))
             .child(div().w_full().h(px(side * TREE_TALL)).child(self.thumb(picture, side * TREE_TALL, window, cx)))
             .child(div().font_semibold().child(title))
-            .child(div().text_xs().text_color(if heavier { theme.danger } else { theme.muted_foreground }).child(format!("{} triangles", words::short(triangles))))
+            .child(div().text_xs().text_color(if heavier { theme.danger } else { theme.muted_foreground }).child(rust_i18n::t!("Clade.Count.Triangles", n = words::short(triangles)).to_string()))
             .into_any_element()
     }
 
