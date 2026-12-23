@@ -96,6 +96,8 @@ use pulsar_scenedb::handle_ledger::HandleId;
 use pulsar_scenedb::{
     ChangeCursor, ChangeRead, ComponentChange, ComponentChangeKind, Entity, World,
 };
+#[cfg(feature = "prepare")]
+use pulsar_scenedb::SharedSlice;
 
 use crate::components::{
     FullGeometry, LoadedMesh, MeshAssetPath, MeshGeometry, MeshGeometryKey, StaticMeshComponent,
@@ -508,6 +510,7 @@ impl VirtualGeometryHost {
     pub fn apply(&mut self, world: &mut World, budget: Duration) {
         let started = Instant::now();
         let mut applied = 0u32;
+        let mut waiting = VecDeque::new();
         while !self.swaps.is_empty() {
             if applied > 0 && started.elapsed() >= budget {
                 break;
@@ -518,6 +521,15 @@ impl VirtualGeometryHost {
             applied += 1;
             match swap {
                 Swap::Full => {
+                    // Its file has to be read first: it keeps the fallback until then.
+                    let reading = world.get::<StaticMeshComponent>(entity).is_some_and(|mesh| {
+                        matches!(&mesh.full_geometry, Some(FullGeometry::Asset { mesh, .. })
+                            if !mesh.ready_to_upload())
+                    });
+                    if reading {
+                        waiting.push_back((entity, Swap::Full));
+                        continue;
+                    }
                     if let Some(mut mesh) = world.get_mut::<StaticMeshComponent>(entity) {
                         mesh.show_full_geometry();
                     }
@@ -564,6 +576,8 @@ impl VirtualGeometryHost {
                 }
             }
         }
+        // Behind the others, for the next call.
+        self.swaps.append(&mut waiting);
     }
 
     /// Start a fallback cut for `content` when it has none, or when its error
@@ -1149,8 +1163,8 @@ struct Build {
     content: u128,
     name: String,
     store: Store,
-    vertices: Arc<[PackedVertex]>,
-    indices: Arc<[u32]>,
+    vertices: SharedSlice<PackedVertex>,
+    indices: SharedSlice<u32>,
     sections: Vec<(u32, u32)>,
 }
 

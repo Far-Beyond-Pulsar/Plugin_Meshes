@@ -935,6 +935,9 @@ impl AuthoredLodSelection {
             let Ok(mesh) = residency.get() else {
                 continue;
             };
+            if !mesh.ready_to_upload() {
+                continue;
+            }
             match crate::components::acquire_mesh_asset_gpu_lease(mirror, asset, &mesh) {
                 Ok(gpu) => {
                     let sections = Arc::new(LevelSections::new(

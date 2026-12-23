@@ -366,7 +366,6 @@ fn file_name(path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
 
     use super::*;
     use crate::components::{MeshAssetPath, MeshGeometryKey};
@@ -380,8 +379,8 @@ mod tests {
         StaticMeshComponent {
             mesh_asset: MeshAssetPath::new(asset),
             geometry_key: MeshGeometryKey(7),
-            vertices: Arc::from(vec![PackedVertex::default(); 3]),
-            indices: Arc::from(vec![0u32, 1, 2]),
+            vertices: vec![PackedVertex::default(); 3].into(),
+            indices: vec![0u32, 1, 2].into(),
             bounds_local: [0.0, 0.0, 0.0, radius],
             virtual_geometry: true,
             ..Default::default()
