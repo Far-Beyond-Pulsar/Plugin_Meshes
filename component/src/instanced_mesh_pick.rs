@@ -8,7 +8,7 @@
 //! the record's index in its set.
 
 use engine_backend::scene::pick::{
-    InstanceInfo, PickHit, PickShape, SelectionVolume, SubObjectFns, VolumeHits, VolumeRelation,
+    InstanceInfo, PickHit, PickShape, RayTest, SelectionVolume, SubObjectFns, VolumeHits, VolumeRelation,
 };
 use glam::{EulerRot, Mat3, Vec3};
 use helio_mesh_api::{MeshInstanceCell, MeshInstanceRecord, OwnedGeometryWants};
@@ -176,13 +176,13 @@ pub fn pick_shape(world: &World, object: Entity) -> Option<PickShape> {
 }
 
 /// The nearest placement a local ray hits (`PickRegistration::hit`).
-pub fn hit(world: &World, object: Entity, origin: Vec3, direction: Vec3) -> Option<Option<f32>> {
+pub fn hit(world: &World, object: Entity, origin: Vec3, direction: Vec3) -> Option<RayTest> {
     let sets = sets(world, object);
     if sets.is_empty() {
         return None;
     }
     let hits = sets.iter().flat_map(|set| set.hits(world, origin, direction));
-    Some(hits.map(|(_, t)| t).min_by(f32::total_cmp))
+    Some(RayTest::Done(hits.map(|(_, t)| t).min_by(f32::total_cmp)))
 }
 
 fn pick_ray(world: &World, object: Entity, origin: Vec3, direction: Vec3, limit: usize, out: &mut Vec<PickHit>) {
