@@ -146,12 +146,13 @@ const WG: u32 = 64u;
 const STACK_CAP: u32 = 1024u;
 const STACK_MASK: u32 = 1023u;
 const NO_JOB: vec2<u32> = vec2<u32>(0xffffffffu, 0xffffffffu);
-// Bounds on spinning (`VGC_SLOT_SPIN_MAX`, `VGC_IDLE_SPIN_MAX`, generated from
+// Bounds on the traversal (`VGC_SLOT_SPIN_MAX`, `VGC_WAVE_MAX`, generated from
 // the Rust constants), so a broken invariant shows up as a counted cut
 // (`VGC_STATX_SPIN_CUT`) instead of a device loss (never reached when the
 // invariants hold): a taken slot is written by a running workgroup right after
 // it reserved it, and an idle group only waits while some running group holds
-// work.
+// work. They are budgets for the whole dispatch, not for one wait: what a
+// driver's watchdog sees is their sum.
 const INF_ERR: f32 = 1.0e30;
 const HUGE_PX: f32 = 3.0e38;
 const ROOT_ONLY_TAU: f32 = 1.0e30;
@@ -219,6 +220,15 @@ fn stat_add(i: u32) {
 
 // The second block of counters (`stats_ext`), kept the same way.
 var<private> p_statx: array<u32, VGC_STATX_COUNT>;
+
+// Reads of unwritten queue slots this thread has made (`queue_take`).
+var<private> p_slot_spins: u32;
+
+// A wait or a workgroup that was cut. Counted whether or not the statistics
+// are on: the CPU empties the queues after one.
+fn spin_cut() {
+    p_statx[VGC_STATX_SPIN_CUT] += 1u;
+}
 
 fn statx_add(i: u32) {
     if (params.flags & VGC_FLAG_STATS) != 0u {
@@ -698,11 +708,12 @@ fn queue_put(q: u32, slot: u32, job: vec2<u32>) {
 
 // The job in a slot this workgroup has taken. Its producer reserved the slot
 // and writes it without waiting on anything, so the spin is short; both words
-// are checked, so a half-written slot is never read.
+// are checked, so a half-written slot is never read. The spins of all of a
+// thread's takes share one budget; once it is spent, a take reads its slot once.
 fn queue_take(q: u32, slot: u32) -> vec2<u32> {
     if slot < queue_seeds(q) { return vec2<u32>(slot, 3u << 30u); }
     let w = queue_word(q, slot);
-    for (var spin = 0u; spin < VGC_SLOT_SPIN_MAX; spin++) {
+    loop {
         let x = atomicLoad(&queues[w]);
         let y = atomicLoad(&queues[w + 1u]);
         if x != 0u && y != 0u {
@@ -710,9 +721,11 @@ fn queue_take(q: u32, slot: u32) -> vec2<u32> {
             atomicStore(&queues[w + 1u], 0u);
             return vec2<u32>(~x, ~y);
         }
+        if p_slot_spins >= VGC_SLOT_SPIN_MAX { break; }
+        p_slot_spins += 1u;
     }
     stat_add(VGC_STAT_JOB_OVERFLOW);
-    statx_add(VGC_STATX_SPIN_CUT);
+    spin_cut();
     return NO_JOB;
 }
 
@@ -1761,14 +1774,22 @@ fn cs_phase_init() {
 const SHARE_STOCK: u32 = 8u;
 
 // Thread 0's plan for the next wave (see `Wave`). `holding` says this
-// workgroup is counted in `outstanding` (it holds work); `idle` counts the
-// waves it has waited.
-fn wave_plan(q: u32, holding: ptr<function, bool>, idle: ptr<function, u32>) -> Wave {
+// workgroup is counted in `outstanding` (it holds work); `idle` and `worked`
+// count the waves it has waited and worked in this dispatch.
+fn wave_plan(q: u32, holding: ptr<function, bool>, idle: ptr<function, u32>, worked: ptr<function, u32>) -> Wave {
     var w = Wave(3u, 0u, 0u, 0u, 0u, 0u);
+    // No scene comes near this many: jobs that lead back to themselves (a
+    // broken hierarchy) would never end. What it holds is lost, and stays in
+    // `outstanding` for `cs_finalize` to report.
+    if *worked >= VGC_WAVE_MAX {
+        w.mode = 0u;
+        spin_cut();
+        return w;
+    }
     let bot = wg_bot;
     let size = min(atomicLoad(&wg_top) - bot, STACK_CAP);
     if size > 0u {
-        *idle = 0u;
+        *worked += 1u;
         // Work sharing: while the queue is short of its stock (some workgroups
         // may be starving), give away half of what exceeds one wave, no more
         // than is missing, from the deque bottom: the oldest, coarsest jobs,
@@ -1801,9 +1822,9 @@ fn wave_plan(q: u32, holding: ptr<function, bool>, idle: ptr<function, u32>) -> 
             *idle += 1u;
             // Only a group holding nothing ever stops here, so giving up
             // loses parallelism, never work (a guard against a hang).
-            if *idle >= VGC_IDLE_SPIN_MAX {
+            if *idle >= VGC_WAVE_MAX {
                 w.mode = 0u;
-                statx_add(VGC_STATX_SPIN_CUT);
+                spin_cut();
             }
             return w;
         }
@@ -1816,7 +1837,7 @@ fn wave_plan(q: u32, holding: ptr<function, bool>, idle: ptr<function, u32>) -> 
     if backlog > 0u { c = queue_claim(q, backlog); }
     if c.y > 0u {
         atomicSub(&state[VGC_ST_OUTSTANDING], c.y);
-        *idle = 0u;
+        *worked += 1u;
         w.mode = 2u;
         w.n = c.y;
         w.base = c.x;
@@ -1858,8 +1879,9 @@ fn cs_traverse(@builtin(local_invocation_index) lid: u32) {
     let q = rp.phase;
     var holding = false;
     var idle = 0u;
+    var worked = 0u;
     loop {
-        if lid == 0u { wg_wave = wave_plan(q, &holding, &idle); }
+        if lid == 0u { wg_wave = wave_plan(q, &holding, &idle, &worked); }
         let w = workgroupUniformLoad(&wg_wave);
         if w.mode == 0u { break; }
         // The shared jobs leave the deque bottom before any push this wave

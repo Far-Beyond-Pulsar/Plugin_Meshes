@@ -832,6 +832,12 @@ pub struct VgCullCore {
     prepared: bool,
     /// An early phase deferred work that no late phase has taken yet.
     late_owed: bool,
+    /// The last read-back counted a cut ([`stats_ext::SPIN_CUT`]): the queues may hold jobs nobody
+    /// took, which must not be read as another frame's. (The read-back samples about every third
+    /// frame, so a single cut in between goes unseen; a cause that lasts does not.)
+    empty_queues: bool,
+    /// A cut was logged.
+    cut_logged: bool,
 }
 
 fn storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
@@ -1150,6 +1156,8 @@ impl VgCullCore {
             size: (1, 1),
             prepared: false,
             late_owed: false,
+            empty_queues: false,
+            cut_logged: false,
             active: VgCullScope::Full,
             fallback: None,
             plant_traverse: None,
@@ -1358,6 +1366,17 @@ impl VgCullCore {
         // And after an earlier one, by what the GPU saw.
         if let Some(words) = self.pending_capacity_stats.take() {
             let st = |i: u32| words[(state::STATS + i) as usize];
+            let cuts = words[(state::STATS_EXT + crate::stats_ext::SPIN_CUT) as usize];
+            if cuts > 0 {
+                self.empty_queues = true;
+                if !std::mem::replace(&mut self.cut_logged, true) {
+                    log::warn!(
+                        "virtual geometry: the cull's traversal was cut {cuts} time(s) in a frame, geometry may be \
+                         missing; the work left {} job(s) lost",
+                        st(stats::JOB_OVERFLOW)
+                    );
+                }
+            }
             let max_bin = (0..crate::BIN_COUNT)
                 .map(|i| words[i as usize])
                 .max()
@@ -1604,9 +1623,12 @@ impl VgCullCore {
             rec.copy_buffer_to_buffer(&b.state, marks_bytes, &b.history_ro, 0, hist_bytes);
             rec.clear_buffer(&b.state, 0, Some(marks_bytes + hist_bytes));
             // The queues are all zero between phases (every reserved slot is
-            // taken and zeroed), except the deferred queue when the early
-            // phase's deferrals were never taken by a late phase.
-            if self.late_owed {
+            // taken and zeroed), except after a traversal that was cut, and the
+            // deferred queue when the early phase's deferrals were never taken
+            // by a late phase.
+            if std::mem::take(&mut self.empty_queues) {
+                rec.clear_buffer(&b.queues, 0, None);
+            } else if self.late_owed {
                 let q = u64::from(b.queue_capacity) * 8;
                 rec.clear_buffer(&b.queues, q, Some(q));
             }
