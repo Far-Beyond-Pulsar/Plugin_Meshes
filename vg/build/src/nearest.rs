@@ -351,3 +351,53 @@ impl TriSet {
         out.sort_unstable();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A bumpy grid (flat with `height` 0) of `2 n n` triangles, whose
+    /// vertices tie exactly for many points.
+    fn grid(n: usize, height: f32) -> Vec<[V3; 3]> {
+        let p = |x: usize, y: usize| {
+            [x as f32, y as f32, height * ((x * 7 + y * 13) % 5) as f32]
+        };
+        (0..n * n)
+            .flat_map(|i| {
+                let (x, y) = (i % n, i / n);
+                let (a, b, c, d) = (p(x, y), p(x + 1, y), p(x + 1, y + 1), p(x, y + 1));
+                [[a, b, c], [a, c, d]]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_search_answers_what_comparing_with_every_triangle_does() {
+        for height in [0.0, 0.3] {
+            let set = TriSet::new(grid(23, height));
+            let mut stack = Stack::default();
+            let mut ids = Vec::new();
+            for i in 0..4000u32 {
+                // Half of the points lie on vertices, edges and cell borders.
+                let step = if i % 2 == 0 { 0.5 } else { 0.173 };
+                let p = [
+                    (i % 57) as f32 * step - 1.0,
+                    (i / 57) as f32 * step - 1.0,
+                    (i % 3) as f32 * 0.5 - 0.5,
+                ];
+                let all = set
+                    .tris
+                    .iter()
+                    .enumerate()
+                    .fold(Near::NONE, |best, (i, t)| set.nearer(p, t, i as u32, best));
+                for hint in [u32::MAX, i % 1058] {
+                    let found = set.nearest(p, hint, &mut stack);
+                    assert_eq!((found.dist, found.tri), (all.dist, all.tri), "{p:?} hint {hint}");
+                }
+                set.within(p, 1.5, &mut stack, &mut ids);
+                let near = |t: &[V3; 3]| point_tri_dist2(p, t[0], t[1], t[2]) <= 1.5 * 1.5;
+                assert!((0..set.tris.len() as u32).filter(|&i| near(&set.tris[i as usize])).eq(ids.iter().copied()));
+            }
+        }
+    }
+}

@@ -1175,3 +1175,74 @@ impl ShadingSamples<'_> {
             .collect()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const N: usize = 24;
+
+    /// A height field of `(N / step)^2 * 2` triangles over the same square,
+    /// its vertices added to `pos`.
+    fn field(step: usize, height: f32, pos: &mut Vec<V3>) -> Vec<[u32; 3]> {
+        let first = pos.len() as u32;
+        let n = N / step;
+        for i in 0..(n + 1) * (n + 1) {
+            let (x, y) = ((i % (n + 1) * step) as f32, (i / (n + 1) * step) as f32);
+            pos.push([x, y, height * ((x * 0.7).sin() + (y * 0.4).cos())]);
+        }
+        let at = |x: usize, y: usize| first + (y * (n + 1) + x) as u32;
+        (0..n * n)
+            .flat_map(|i| {
+                let (x, y) = (i % n, i / n);
+                [
+                    [at(x, y), at(x + 1, y), at(x + 1, y + 1)],
+                    [at(x, y), at(x + 1, y + 1), at(x, y + 1)],
+                ]
+            })
+            .collect()
+    }
+
+    /// What a group's error is at least decides how much is worked out, and
+    /// never the error.
+    #[test]
+    fn an_error_the_group_has_anyway_changes_no_result() {
+        for (height, slide) in [(0.0, 0.0), (0.0, 0.4), (0.05, 0.0), (0.6, 0.0), (0.6, 0.4)] {
+            let mut pos = Vec::new();
+            let original = field(1, height, &mut pos);
+            let fine = pos.len();
+            let result = field(4, height, &mut pos);
+            let attr = |v: u32| {
+                let p = pos[v as usize];
+                // Uvs the coarse surface holds at other places than the fine one.
+                let slid = if (v as usize) < fine { slide * (p[0] * 0.9).sin() } else { 0.0 };
+                Some(VertexAttr {
+                    normal: [0.0, 0.0, 1.0],
+                    uv0: [p[0] / N as f32 + slid / N as f32, p[1] / N as f32],
+                    uv1: [0.0; 2],
+                    ..VertexAttr::decode(&[0; helio_vg_format::ATTR_STRIDE as usize]).unwrap()
+                })
+            };
+            let seam = vec![false; pos.len()];
+            let surface = Surface { pos: &pos, attr: &attr, seam: &seam };
+            let owned: Vec<u32> = (0..original.len() as u32).collect();
+            let run = |enough: f32| {
+                let region = Region { owned: &owned, claimed: &[] };
+                measure(&original, region, &[&result], &[], &surface, enough)
+            };
+            let full = run(0.0);
+            let error = full.position.max(full.shading);
+            for part in [0.0, 0.3, 0.7, 0.999, 1.001, 1.5, 10.0, 1000.0] {
+                let enough = part * error.max(1e-3);
+                let m = run(enough);
+                assert_eq!(
+                    m.position.max(m.shading).max(enough),
+                    error.max(enough),
+                    "height {height} slide {slide} enough {enough}"
+                );
+                assert_eq!(m.piece_refs, full.piece_refs);
+                assert_eq!(m.piece_claimed, full.piece_claimed);
+            }
+        }
+    }
+}
