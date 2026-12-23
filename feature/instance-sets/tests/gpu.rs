@@ -311,6 +311,50 @@ fn a_lower_limit_draws_fewer() {
     assert!(less[word::DRAWN] < all[word::DRAWN], "{less:?} of {all:?}");
 }
 
+/// Past the triangle budget the largest on screen stay, and a still view keeps the same ones every
+/// frame: chosen by which lane came first, whole meshes flicker in and out.
+#[test]
+fn a_full_triangle_budget_keeps_the_largest_and_the_same_ones() {
+    let Some((device, queue)) = gpu() else { return };
+    let scene = scene(&device, scattered(200_000, 120.0), false, 0.0);
+    let budget = 5_000;
+    let limits = MeshSetLimits { classic_triangles: budget, ..Default::default() };
+    let mut cull = SetCull::new(&device);
+    cull.limit(&device, limits);
+    let mut kept = || {
+        let words = scene.run(&device, &queue, &mut cull, 6);
+        let bytes = u64::from(words[word::ROWS_ASKED]) * std::mem::size_of::<helio_mesh_api::GpuInstanceData>() as u64;
+        let rows: Vec<helio_mesh_api::GpuInstanceData> = read(&device, &queue, &cull.buffers.rows, bytes);
+        let mut kept: Vec<[u32; 16]> = rows.iter().map(|row| row.model.map(f32::to_bits)).collect();
+        kept.sort_unstable();
+        (words, kept)
+    };
+    let (words, first) = kept();
+    assert!(words[word::OVER_BUDGET] > 0, "{words:?}");
+    let drawn = words[word::CLASSIC_TRIANGLES];
+    assert!((budget * 9 / 10..=budget * 11 / 10).contains(&drawn), "{drawn} of {budget}");
+    for _ in 0..4 {
+        assert!(kept().1 == first, "a still view drew other instances");
+    }
+    // Widths fall with distance: nothing kept is much smaller on screen than anything left out.
+    let eye = Vec3::new(0.0, 12.0, 60.0);
+    let forward = (Vec3::new(10.0, 0.0, 0.0) - eye).normalize();
+    let (min, max) = (Vec3::from(scene.row.mesh_min), Vec3::from(scene.row.mesh_max));
+    let width = |m: Mat4| {
+        let axis = |i: usize| m.col(i).truncate() * ((max - min) * 0.5)[i];
+        let half = axis(0).abs() + axis(1).abs() + axis(2).abs();
+        let nearest = forward.dot(m.transform_point3((min + max) * 0.5) - eye) - forward.abs().dot(half);
+        half.length() / nearest.max(0.1)
+    };
+    // Each is there once a section.
+    let kept: Vec<f32> = first.iter().step_by(SECTIONS as usize).map(|m| width(Mat4::from_cols_array(&m.map(f32::from_bits)))).collect();
+    let smallest = kept.iter().copied().fold(f32::MAX, f32::min);
+    let larger = |widths: &mut dyn Iterator<Item = f32>, than: f32| widths.filter(|width| *width > than).count();
+    let seen = larger(&mut scene.records.iter().filter_map(|r| scene.seen(r, -0.01)).map(width), smallest * 1.25);
+    let drawn = larger(&mut kept.iter().copied(), smallest * 1.24);
+    assert!(seen > 100 && seen <= drawn, "{seen} are clearly larger than the smallest drawn, {drawn} of them drawn");
+}
+
 #[test]
 fn what_finds_no_room_is_counted_and_the_rest_is_drawn() {
     let Some((device, queue)) = gpu() else { return };
