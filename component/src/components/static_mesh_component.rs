@@ -1375,8 +1375,10 @@ pub struct StaticMeshComponent {
     /// instead of one private allocation per entity -- ten components
     /// showing the same loaded mesh store the geometry ONCE, freed
     /// automatically when the last reference despawns/removes.
-    /// `..._gpu_handle` accessors resolve to the shared range.
-    #[gpu(buffer = "builtin_mesh_vertex", mirror = Once, content_id = "geometry_key")]
+    /// `..._gpu_handle` accessors resolve to the shared range. `shared`
+    /// (SceneDB#90): every scene on one device uses one pool, so scenes
+    /// showing one mesh hold one copy between them.
+    #[gpu(buffer = "builtin_mesh_vertex", mirror = Once, content_id = "geometry_key", shared)]
     #[serde(skip)]
     ///
     /// Held shared (`Arc<[T]>`): the CPU copy is the loaded asset's own
@@ -1389,7 +1391,7 @@ pub struct StaticMeshComponent {
     /// pool from `vertices`' own -- see `gpu::interned_pool`'s module doc
     /// on why sharing an id across two pools needs no coordination between
     /// them).
-    #[gpu(buffer = "builtin_mesh_index", mirror = Once, content_id = "geometry_key")]
+    #[gpu(buffer = "builtin_mesh_index", mirror = Once, content_id = "geometry_key", shared)]
     #[serde(skip)]
     pub indices: Arc<[u32]>,
 
