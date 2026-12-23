@@ -42,6 +42,7 @@ use pulsar_scenedb::{ChangeCursor, ChangeRead, ComponentChange, Entity, World};
 
 use crate::components::{InstancedMeshComponent, StaticMeshComponent};
 use crate::instanced_mesh_rays::{RaySet, RaySets};
+use crate::instanced_mesh_settings::ray_standins;
 use crate::owned_geometry_host::OwnedGeometryHost;
 use crate::virtual_geometry_instances::Output;
 
@@ -64,6 +65,9 @@ pub struct Placements {
     /// How far a cell's records reach from their positions
     /// ([`MeshSetCell::reach`]), of the cells loaded so far.
     pub reach: RwLock<Vec<[f32; 3]>>,
+    /// Where the instances of the cells loaded so far are and how much they
+    /// cover, for the rays' stand-ins ([`crate::ray_standins`]).
+    pub(crate) clumps: RwLock<Vec<crate::ray_standins::Clump>>,
     /// The entity holding the mesh.
     pub mesh: RwLock<Option<Entity>>,
 }
@@ -143,6 +147,7 @@ struct Read {
     cell_count: u32,
     records: Result<(u32, Vec<MeshInstanceRecord>), String>,
     cells: (u32, Vec<MeshSetCell>),
+    clumps: Vec<crate::ray_standins::Clump>,
 }
 
 /// What the publisher has to write.
@@ -293,9 +298,17 @@ impl InstancedMeshHost {
         use crate::instanced_mesh_settings::{limits, ray_instances, MESH_INSTANCES};
         let settings = engine_backend::subsystems::render::helio_renderer::project_settings::resolved(&MESH_INSTANCES);
         self.link.set_limits(limits(&settings));
-        if self.rays.most != ray_instances(&settings) {
+        if self.rays.most != ray_instances(&settings)
+            || self.rays.standins != ray_standins(&settings)
+        {
             let rays = &self.rays;
-            self.rays = Arc::new(RaySets { revision: rays.revision + 1, most: ray_instances(&settings), sets: rays.sets.clone(), ..Default::default() });
+            self.rays = Arc::new(RaySets {
+                revision: rays.revision + 1,
+                most: ray_instances(&settings),
+                standins: ray_standins(&settings),
+                sets: rays.sets.clone(),
+                ..Default::default()
+            });
         }
         {
             let scene = scene.read();
@@ -546,6 +559,7 @@ impl InstancedMeshHost {
                 set: set.source.set as usize,
                 index,
                 reach: RwLock::default(),
+                clumps: RwLock::default(),
                 mesh: RwLock::default(),
             });
             writes.push((entity, Write::Placements(Arc::clone(&placements))));
@@ -639,6 +653,11 @@ impl InstancedMeshHost {
                         .write()
                         .unwrap_or_else(|p| p.into_inner())
                         .extend(piece.cells.1.iter().map(|cell| cell.reach));
+                    placements
+                        .clumps
+                        .write()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .extend(piece.clumps);
                     pending.records.push(records);
                     pending.cells.push(piece.cells);
                 }
@@ -708,19 +727,33 @@ impl InstancedMeshHost {
     }
 
     fn ray_sets_of(&self, world: &World) -> RaySets {
-        let sets = self.sets.values().filter(|set| set.shown && set.holds_records()).filter_map(|set| {
-            let Loading::Placed { placements, .. } = &set.state else { return None };
-            let mesh = (*placements.mesh.read().unwrap_or_else(|p| p.into_inner()))?;
-            let [x, y, z] = set.object;
-            Some(RaySet {
-                placements: Arc::clone(placements),
-                mesh,
-                object: glam::Mat4::from_cols_array_2d(&[x, y, z, [0.0, 0.0, 0.0, 1.0]]).transpose().as_dmat4(),
-                bounds: world.get::<StaticMeshComponent>(mesh)?.bounds_local,
-                draw_distance: set.authored.fade().1,
-            })
-        });
-        RaySets { revision: self.rays.revision + 1, most: self.rays.most, sets: sets.collect(), ..Default::default() }
+        let sets = self
+            .sets
+            .values()
+            .filter(|set| set.shown && set.holds_records())
+            .filter_map(|set| {
+                let Loading::Placed { placements, .. } = &set.state else {
+                    return None;
+                };
+                let mesh = (*placements.mesh.read().unwrap_or_else(|p| p.into_inner()))?;
+                let [x, y, z] = set.object;
+                Some(RaySet {
+                    placements: Arc::clone(placements),
+                    mesh,
+                    object: glam::Mat4::from_cols_array_2d(&[x, y, z, [0.0, 0.0, 0.0, 1.0]])
+                        .transpose()
+                        .as_dmat4(),
+                    bounds: world.get::<StaticMeshComponent>(mesh)?.bounds_local,
+                    draw_distance: set.authored.fade().1,
+                })
+            });
+        RaySets {
+            revision: self.rays.revision + 1,
+            most: self.rays.most,
+            standins: self.rays.standins,
+            sets: sets.collect(),
+            ..Default::default()
+        }
     }
 
     /// Writes the set rows, the draws and the table.
@@ -993,7 +1026,21 @@ fn read_pieces(pieces: &[Piece]) -> Vec<Read> {
                         .collect()
                 },
             );
+            let clumps = records.as_ref().map_or_else(
+                |_| Vec::new(),
+                |records| {
+                    cells
+                        .iter()
+                        .flat_map(|cell| {
+                            crate::ray_standins::clumps_of(
+                                &records[(cell.first - first) as usize..][..cell.count as usize],
+                            )
+                        })
+                        .collect()
+                },
+            );
             Read {
+                clumps,
                 load: piece.load,
                 cell_count: piece.cell_count,
                 records: records.map(|records| (piece.record_base + first, records)),
@@ -1113,7 +1160,8 @@ impl Findings {
                 "Some mesh instances are not ray traced",
                 format!(
                     "Reflections and other traced light see the {most} mesh instances that look largest. If one is missing, \
-                     raise Instances in Ray Tracing (now {most}) in the project's Mesh Instances settings."
+                     raise Instances in Ray Tracing (now {most}) in the project's Mesh Instances settings; Stand-ins for \
+                     Untraced Instances keeps the shade of the rest."
                 ),
                 String::new(),
             );

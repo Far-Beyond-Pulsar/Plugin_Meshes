@@ -306,7 +306,7 @@ mod tests {
         })));
         world.insert(entity, OwnedGeometryWants(vec![want]));
         let placements =
-            Placements { path, index: Arc::new(index), set: 0, reach: std::sync::RwLock::new(reach), mesh: Default::default() };
+            Placements { path, index: Arc::new(index), set: 0, reach: std::sync::RwLock::new(reach), clumps: Default::default(), mesh: Default::default() };
         world.insert(entity, InstancedMeshPlacements(Arc::new(placements)));
         (world, object, sorted)
     }

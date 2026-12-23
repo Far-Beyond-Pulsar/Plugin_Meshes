@@ -92,6 +92,7 @@ pub mod instanced_mesh_host;
 pub mod instanced_mesh_pick;
 #[cfg(feature = "gpu")]
 mod instanced_mesh_rays;
+mod ray_standins;
 #[cfg(feature = "gpu")]
 pub mod instanced_mesh_settings;
 #[cfg(feature = "gpu")]

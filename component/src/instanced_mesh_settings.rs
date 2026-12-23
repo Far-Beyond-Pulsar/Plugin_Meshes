@@ -51,6 +51,37 @@ pub static MESH_INSTANCES: Group = Group {
             4096,
             "How many mesh instances reflections and other traced light see: the ones that look largest. Higher costs more whenever the camera has moved a while",
         ))),
+        advanced(live(toggle(
+            "ray_standins",
+            "Stand-ins for Untraced Instances",
+            "Ray Tracing",
+            false,
+            "Instances past the traced number still stop sunlight, skylight and bounce light, as a coarse cloud of leaves in each occupied cell near the camera. On costs graphics time and lets the traced number be lower",
+        ))),
+        advanced(live(number(
+            "ray_standin_cell",
+            "Stand-in Cell Size (m)",
+            "Ray Tracing",
+            (2.0, 32.0, 1.0),
+            4.0,
+            "The side of a stand-in's cell near the camera; farther cells are 2, 4, 8 and 16 times as large. Smaller keeps gaps between plants better and takes more cells",
+        ))),
+        advanced(live(integer(
+            "ray_standin_cells",
+            "Most Stand-in Cells",
+            "Ray Tracing",
+            (0, 65_536),
+            16_384,
+            "The most occupied cells the ray tracer holds; past it those that hide least from the camera are left out. Each costs about as much as one traced instance",
+        ))),
+        advanced(live(number(
+            "ray_standin_leaf_coverage",
+            "Stand-in Leaf Coverage",
+            "Ray Tracing",
+            (0.0, 1.0, 0.05),
+            0.5,
+            "The share of a cut-out card (leaves, grass blades) that is leaf, as the stand-ins count it. Higher makes stand-in canopies darker",
+        ))),
     ],
 };
 
@@ -62,6 +93,18 @@ pub(crate) fn limits(settings: &helio_settings::Resolved) -> MeshSetLimits {
         share_shadows: settings.bool("share_shadows"),
         instances: settings.number("max_instances").clamp(65_536.0, 4_194_304.0) as u32,
         classic_triangles: units("classic_triangles", 512.0),
+    }
+}
+
+/// The stand-ins of the instances past that.
+pub(crate) fn ray_standins(
+    settings: &helio_settings::Resolved,
+) -> crate::ray_standins::StandinSettings {
+    crate::ray_standins::StandinSettings {
+        on: settings.bool("ray_standins"),
+        cell: settings.number("ray_standin_cell").clamp(2.0, 32.0) as f32,
+        most: settings.number("ray_standin_cells").clamp(0.0, 65_536.0) as usize,
+        coverage: settings.number("ray_standin_leaf_coverage").clamp(0.0, 1.0) as f32,
     }
 }
 
@@ -80,6 +123,11 @@ mod tests {
         let shipped = MESH_INSTANCES.resolve(|_| None);
         assert_eq!(limits(&shipped), MeshSetLimits::default());
         assert_eq!(ray_instances(&shipped), 4096);
+        let standins = ray_standins(&shipped);
+        assert_eq!(
+            (standins.on, standins.cell, standins.most, standins.coverage),
+            (false, 4.0, 16_384, 0.5)
+        );
     }
 
     #[test]
@@ -101,5 +149,17 @@ mod tests {
         assert_eq!(with("max_instances", Value::Number(100_000.0)).0, MeshSetLimits { instances: 100_000, ..shipped });
         assert_eq!(with("classic_triangles", Value::Number(1.0)).0, MeshSetLimits { classic_triangles: 15_625, ..shipped });
         assert_eq!(with("ray_instances", Value::Number(100.0)), (shipped, 100));
+        let standins = |key: &'static str, value: Value| {
+            ray_standins(
+                &MESH_INSTANCES.resolve(move |asked| (asked == key).then(|| value.clone())),
+            )
+        };
+        assert!(standins("ray_standins", Value::Bool(true)).on);
+        assert_eq!(standins("ray_standin_cell", Value::Number(8.0)).cell, 8.0);
+        assert_eq!(standins("ray_standin_cells", Value::Number(10.0)).most, 10);
+        assert_eq!(
+            standins("ray_standin_leaf_coverage", Value::Number(1.0)).coverage,
+            1.0
+        );
     }
 }

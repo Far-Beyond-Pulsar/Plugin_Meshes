@@ -15,6 +15,9 @@
 //! there. It is an instance of the holder's own BLAS, which holds the
 //! mesh's fallback triangles where the mesh has clusters. An emissive section
 //! shines on what a ray finds it from; it is no light that is sampled.
+//!
+//! What is left out can keep its shade as aggregate geometry
+//! ([`crate::ray_standins`]), which holds its slots after these.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -28,6 +31,7 @@ use pulsar_scenedb::Entity;
 
 use crate::canopy_scene::VOLUME_MASK;
 use crate::instanced_mesh_host::Placements;
+use crate::ray_standins::{Brick, Shades, Standin, StandinSet, StandinSettings, Standins};
 use crate::ray_table::RayTable;
 
 /// The sets as rays need them, made anew by the host when one changed.
@@ -41,6 +45,8 @@ pub(crate) struct RaySets {
     pub(crate) beyond: AtomicBool,
     /// How many it kept.
     pub(crate) traced: AtomicUsize,
+    /// What is kept of the instances past `most` (`crate::ray_standins`).
+    pub(crate) standins: StandinSettings,
     pub(crate) sets: Vec<RaySet>,
 }
 
@@ -83,6 +89,16 @@ const WAIT: Duration = Duration::from_secs(2);
 struct Asked {
     eye: DVec3,
     revision: u64,
+    shades: u64,
+}
+
+/// What the stand-ins are gathered with: the set meshes' covering areas, their
+/// revision and how far from the eye they reach.
+#[derive(Clone, Default)]
+pub(crate) struct StandinInput {
+    pub(crate) shades: Shades,
+    pub(crate) revision: u64,
+    pub(crate) radius: f64,
 }
 
 #[derive(Default)]
@@ -91,12 +107,13 @@ pub(crate) struct NearInstances {
     /// The sets' revision they are of.
     revision: u64,
     /// The ones to follow, their revision, and since when any have waited.
-    next: Option<(Vec<NearInstance>, u64)>,
+    next: Option<(Vec<NearInstance>, Standins, u64)>,
     waiting: Option<Instant>,
     /// The holders of the meshes in `near` and `next`.
     templates: HashSet<Entity>,
     asked: Option<Asked>,
-    reading: Option<mpsc::Receiver<Vec<NearInstance>>>,
+    reading: Option<mpsc::Receiver<(Vec<NearInstance>, Standins)>>,
+    standins: Standins,
     /// The slots held after the meshes': each one's first row and their count.
     rows: Vec<(u32, u32)>,
     stale: bool,
@@ -125,9 +142,20 @@ impl NearInstances {
         self.templates.contains(&entity)
     }
 
+    /// Stand-ins among the slots held, and the cells left out.
+    pub(crate) fn standins(&self) -> (usize, usize) {
+        let held = if self.rows.is_empty() {
+            0
+        } else {
+            self.standins.cells.len()
+        };
+        (held, self.standins.left_out)
+    }
+
     /// The slots have to be made again: a template, its BLAS or the origin changed.
     pub(crate) fn invalidate(&mut self) {
-        self.stale = !self.near.is_empty() || !self.rows.is_empty();
+        self.stale =
+            !self.near.is_empty() || !self.standins.cells.is_empty() || !self.rows.is_empty();
     }
 
     pub(crate) fn is_stale(&self) -> bool {
@@ -142,13 +170,21 @@ impl NearInstances {
     /// Takes what a worker gathered and sets the next one off when the sets changed
     /// or the eye went further than `far`. The holders whose meshes are newly wanted are
     /// returned; [`Self::advance`] traces them.
-    pub(crate) fn gather(&mut self, sets: &Arc<RaySets>, eye: DVec3, far: f64, traces: impl Traces) -> Vec<Entity> {
+    pub(crate) fn gather(
+        &mut self,
+        sets: &Arc<RaySets>,
+        standins: &StandinInput,
+        eye: DVec3,
+        far: f64,
+        traces: impl Traces,
+    ) -> Vec<Entity> {
         let mut changed = Vec::new();
         if let Some(reading) = &self.reading {
             let read = match reading.try_recv() {
                 Err(mpsc::TryRecvError::Empty) => return changed,
                 read => read.unwrap_or_default(),
             };
+            let (read, cells) = read;
             self.reading = None;
             let revision = self.asked.map_or(0, |asked| asked.revision);
             // Even one alike replaces what waited before it.
@@ -157,23 +193,33 @@ impl NearInstances {
                     changed.push(mesh);
                 }
             }
-            self.next = Some((read, revision));
+            self.next = Some((read, cells, revision));
         }
-        let now = Asked { eye, revision: sets.revision };
-        if self.asked.is_some_and(|was| was.revision == now.revision && was.eye.distance(eye) <= far) {
+        let now = Asked {
+            eye,
+            revision: sets.revision,
+            shades: standins.revision,
+        };
+        if self.asked.is_some_and(|was| {
+            (was.revision, was.shades) == (now.revision, now.shades) && was.eye.distance(eye) <= far
+        }) {
             return changed;
         }
         self.asked = Some(now);
-        if sets.sets.is_empty() && self.near.is_empty() {
+        if sets.sets.is_empty() && self.near.is_empty() && self.standins.cells.is_empty() {
             return changed;
         }
         let sets = Arc::clone(sets);
+        let standins = standins.clone();
         let (tx, rx) = mpsc::channel();
         helio_tasks::submit(
             helio_tasks::JobSpec::new("Find mesh instances near the eye for rays".to_owned()).owner("meshes"),
             move |task| {
                 task.set_phase("Reading instance records");
-                let _ = tx.send(nearest(&sets, eye, &traces));
+                let near = nearest(&sets, eye, &traces);
+                task.set_phase("Gathering stand-ins");
+                let cells = standins_of(&sets, &standins, &near, eye);
+                let _ = tx.send((near, cells));
             },
         );
         self.reading = Some(rx);
@@ -183,8 +229,14 @@ impl NearInstances {
     /// Traces what was gathered last, once `structure` waits for none of its meshes. At
     /// once where the sets themselves changed (an edit shows) or nothing was traced. The
     /// holders that are no longer wanted are returned.
-    pub(crate) fn advance(&mut self, now: Instant, structure: impl Fn(Entity) -> Structure) -> Vec<Entity> {
-        let Some((next, revision)) = &self.next else { return Vec::new() };
+    pub(crate) fn advance(
+        &mut self,
+        now: Instant,
+        structure: impl Fn(Entity) -> Structure,
+    ) -> Vec<Entity> {
+        let Some((next, _, revision)) = &self.next else {
+            return Vec::new();
+        };
         let wanted: HashSet<Entity> = next.iter().map(|near| near.mesh).collect();
         let since = *self.waiting.get_or_insert(now);
         let at_once = *revision != self.revision || self.near.is_empty();
@@ -195,10 +247,12 @@ impl NearInstances {
             return Vec::new();
         }
         self.waiting = None;
-        let Some((next, revision)) = self.next.take() else { return Vec::new() };
+        let Some((next, standins, revision)) = self.next.take() else {
+            return Vec::new();
+        };
         self.revision = revision;
-        if next != self.near {
-            self.near = next;
+        if next != self.near || standins != self.standins {
+            (self.near, self.standins) = (next, standins);
             self.stale = true;
         }
         let left = self.templates.difference(&wanted).copied().collect();
@@ -236,7 +290,9 @@ impl NearInstances {
     pub(crate) fn attach<'a>(
         &mut self,
         template: impl Fn(Entity) -> Option<(u64, &'a [RayInstance])>,
+        brick: impl Fn(u8) -> Option<(u64, Brick)>,
         transform: impl Fn(DMat4) -> [f32; 12],
+        standin_transform: impl Fn(&Standin) -> [f32; 12],
         slots: &mut Vec<Entity>,
         instances: &mut Vec<TlasInstanceInput>,
         masks: &mut Vec<u8>,
@@ -253,8 +309,62 @@ impl NearInstances {
             instances.push(TlasInstanceInput { geometry_id, transform: transform(near.world), custom_data: first });
             masks.push(VOLUME_MASK);
         }
+        for cell in &self.standins.cells {
+            let Some((geometry_id, brick)) = brick(cell.level) else {
+                continue;
+            };
+            let first = table.add(&[cell.row(&brick)], 0);
+            self.rows.push((first, 1));
+            moved_slots.push(slots.len());
+            slots.push(Entity::DANGLING);
+            instances.push(TlasInstanceInput {
+                geometry_id,
+                transform: standin_transform(cell),
+                custom_data: first,
+            });
+            masks.push(VOLUME_MASK);
+        }
         self.stale = false;
     }
+}
+
+/// The stand-ins of what `near` leaves of the sets.
+fn standins_of(
+    sets: &RaySets,
+    input: &StandinInput,
+    near: &[NearInstance],
+    eye: DVec3,
+) -> Standins {
+    if !sets.standins.on {
+        return Standins::default();
+    }
+    let clumps: Vec<_> = sets
+        .sets
+        .iter()
+        .map(|set| {
+            set.placements
+                .clumps
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+        })
+        .collect();
+    crate::ray_standins::gather(
+        sets.sets
+            .iter()
+            .zip(&clumps)
+            .map(|(set, clumps)| StandinSet {
+                clumps,
+                mesh: set.mesh,
+                object: set.object,
+                bounds: set.bounds,
+                draw_distance: set.draw_distance,
+            }),
+        &input.shades,
+        near.iter().map(|near| (near.mesh, near.world)),
+        eye,
+        input.radius,
+        sets.standins,
+    )
 }
 
 /// The instances that look largest from `eye`, of those `traces` keeps,
@@ -367,12 +477,20 @@ mod tests {
         write_mesh_instances(&mut std::fs::File::create(&path).unwrap(), &mut sets).unwrap();
         let index = MeshInstanceIndex::read(&mut std::fs::File::open(&path).unwrap()).unwrap();
         let reach = vec![[1.0, 2.0, 0.5]; index.sets[0].cells.len()];
-        let placements = Placements { path, index: Arc::new(index), set: 0, reach: reach.into(), mesh: Default::default() };
+        let placements = Placements {
+            path,
+            index: Arc::new(index),
+            set: 0,
+            reach: reach.into(),
+            clumps: Default::default(),
+            mesh: Default::default(),
+        };
         RaySets {
             revision: 1,
             most: 4096,
             beyond: AtomicBool::default(),
             traced: AtomicUsize::default(),
+            standins: Default::default(),
             sets: vec![RaySet {
                 placements: Arc::new(placements),
                 mesh: Entity::DANGLING,
@@ -426,6 +544,7 @@ mod tests {
                 index: index.clone(),
                 set,
                 reach: vec![[size; 3]; index.sets[set].cells.len()].into(),
+                clumps: Default::default(),
                 mesh: Default::default(),
             }),
             mesh: Entity::DANGLING,
@@ -440,6 +559,7 @@ mod tests {
             most: 256,
             beyond: AtomicBool::default(),
             traced: AtomicUsize::default(),
+            standins: Default::default(),
             sets: vec![of(0, sizes[0]), of(1, sizes[1])],
         };
         let eye = DVec3::new(402.0, 1.0, 402.0);
@@ -464,7 +584,7 @@ mod tests {
         let waiting = |revision| NearInstances {
             near: of(a),
             revision: 1,
-            next: Some((of(b), revision)),
+            next: Some((of(b), Standins::default(), revision)),
             templates: HashSet::from([a, b]),
             ..Default::default()
         };
@@ -495,8 +615,21 @@ mod tests {
             ..Default::default()
         };
         let rows = [RayInstance::default(); 2];
-        near.attach(|_| Some((7, &rows[..])), |_| [1.0; 12], &mut slots, &mut instances, &mut masks, &mut table, &mut moved);
-        assert_eq!((near.len(), slots.len(), masks.len(), near.is_stale()), (3, 4, 4, false));
+        near.attach(
+            |_| Some((7, &rows[..])),
+            |_| None,
+            |_| [1.0; 12],
+            |_| [0.0; 12],
+            &mut slots,
+            &mut instances,
+            &mut masks,
+            &mut table,
+            &mut moved,
+        );
+        assert_eq!(
+            (near.len(), slots.len(), masks.len(), near.is_stale()),
+            (3, 4, 4, false)
+        );
         assert!(instances[1..].iter().all(|i| i.geometry_id == 7));
         assert_eq!(table.live(), 7);
         assert!(near.detach(&mut slots, &mut instances, &mut masks, &mut table, &mut moved));

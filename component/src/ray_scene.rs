@@ -112,7 +112,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use glam::{DMat4, DVec3};
+use glam::{DMat4, DVec3, Vec3};
 use helio_core::{
     BlasCounters, BlasGeometry, BlasManager, BlasMemory, BlasSegment, LayeredBlas,
     TlasInstanceInput, TlasManager,
@@ -133,9 +133,10 @@ use pulsar_scenedb::{ChangeCursor, ChangeRead, ComponentChange, Entity, World};
 use crate::components::{
     MeshGeometryKey, MeshSectionDraw, SkeletalMeshComponent, StaticMeshComponent, StaticMeshDraw,
 };
-use crate::instanced_mesh_rays::{NearInstances, RaySets, Structure};
+use crate::instanced_mesh_rays::{NearInstances, RaySets, StandinInput, Structure};
 use crate::canopy_scene::{CanopyTail, TailKey, BOX_INDICES, BOX_VERTICES, VOLUME_MASK};
 use crate::mesh_materials::MeshMaterials;
+use crate::ray_standins::{Brick, MeshShade, Shades};
 use crate::ray_table::{runs, RayPrograms, RayTable};
 use crate::shared_blas::{SharedBlases, SharedKey, SharedState};
 use crate::skin_cache::{SkinCache, SkinCacheFrame};
@@ -493,6 +494,13 @@ pub struct WorldRayScene {
     /// (`crate::instanced_mesh_rays`), and the sets they are of.
     near: NearInstances,
     ray_sets: Arc<RaySets>,
+    /// The set meshes' covering areas for the stand-ins, those still to be
+    /// measured, and what they were measured for.
+    shades: Shades,
+    shades_wanted: Vec<Entity>,
+    shades_for: (u64, u32),
+    shades_revision: u64,
+    shades_waiting: u32,
     /// The tail is not what is wanted: gathered anew, or taken off for a mesh to join or leave.
     canopy_stale: bool,
     canopy_box: Option<VolumeBox>,
@@ -514,14 +522,21 @@ struct CanopyGathered {
     revisions: u64,
 }
 
-/// The shared unit box volumes are instances of: its buffers (published as the proxy pool while any
-/// volume is held) and its BLAS.
+/// The shared unit box volumes are instances of, and the stand-ins' bricks after it: their buffers
+/// (published as the proxy pool while either is held) and their BLASes.
 struct VolumeBox {
     id: u64,
     vertices: wgpu::Buffer,
     indices: wgpu::Buffer,
     built: bool,
+    /// Each depth's brick and its BLAS (none where it could not be built).
+    bricks: Vec<(Option<u64>, Brick)>,
 }
+
+/// Triangles of set meshes measured for the stand-ins a frame, at least one mesh's.
+const SHADE_TRIANGLES: usize = 1 << 20;
+/// Frames the stand-ins wait for the last meshes before they are gathered without them.
+const SHADE_WAIT: u32 = 60;
 
 /// The most volumes the TLAS holds (the nearest, when more are in range).
 const MAX_VOLUMES: usize = 4096;
@@ -594,6 +609,11 @@ impl WorldRayScene {
             canopy_gathered: None,
             near: NearInstances::default(),
             ray_sets: Arc::default(),
+            shades: Shades::default(),
+            shades_wanted: Vec::new(),
+            shades_for: (0, 0),
+            shades_revision: 0,
+            shades_waiting: 0,
             cover: None,
             cover_buffer: None,
             cover_built: None,
@@ -648,7 +668,22 @@ impl WorldRayScene {
         }
         dirty.extend(self.waiting.drain());
         let far = (settings.culling_radius * CULLING_RETEST).max(1.0);
-        dirty.extend(self.near.gather(&self.ray_sets, eye, far, move |distance, radius| settings.traces(distance, radius, 1.0)));
+        {
+            profiling::profile_scope!("ray_scene: stand-in meshes");
+            self.measure_shades(world, mirror);
+        }
+        let standins = StandinInput {
+            shades: self.shades.clone(),
+            revision: self.shades_revision,
+            radius: settings.culling_radius,
+        };
+        dirty.extend(self.near.gather(
+            &self.ray_sets,
+            &standins,
+            eye,
+            far,
+            move |distance, radius| settings.traces(distance, radius, 1.0),
+        ));
         // Skinned instances the cache moved or dropped: their rows follow.
         dirty.extend(skin_frame.moved.iter().copied());
         // Material rows or keys the mirror flushed (an instance bound its
@@ -722,6 +757,9 @@ impl WorldRayScene {
         self.report_late();
         {
             profiling::profile_scope!("ray_scene: mesh instance sets");
+            if self.ray_sets.standins.on {
+                self.ensure_volume_box(encoder);
+            }
             self.sync_near();
         }
         {
@@ -767,9 +805,15 @@ impl WorldRayScene {
         drop(shared);
         self.blas.report(stats);
         self.tlas.report(stats);
+        let (standins, standins_left_out) = self.near.standins();
         stats.add_named(
             helio_mesh_api::stats::RAY_INSTANCES,
-            (self.slots.len() - self.canopy.len()) as u64,
+            (self.slots.len() - self.canopy.len() - standins) as u64,
+        );
+        stats.add_named(helio_mesh_api::stats::RAY_STANDINS, standins as u64);
+        stats.add_named(
+            helio_mesh_api::stats::RAY_STANDINS_LEFT_OUT,
+            standins_left_out as u64,
         );
         stats.add_named(helio_mesh_api::stats::RAY_CANOPY_VOLUMES, self.canopy.len() as u64);
         stats.add_named(
@@ -1013,7 +1057,10 @@ impl WorldRayScene {
         if let Some(groups) = &self.space_groups_buffer {
             rays = rays.with(helio_mesh_api::RAY_SPACE_GROUPS, groups.clone());
         }
-        if let (Some(volume_box), true) = (&self.canopy_box, self.canopy.len() > 0) {
+        if let (Some(volume_box), true) = (
+            &self.canopy_box,
+            self.canopy.len() > 0 || self.near.standins().0 > 0,
+        ) {
             rays = rays
                 .with(helio_mesh_api::RAY_PROXY_VERTICES, volume_box.vertices.clone())
                 .with(helio_mesh_api::RAY_PROXY_INDICES, volume_box.indices.clone());
@@ -1033,7 +1080,7 @@ impl WorldRayScene {
 
     /// How many meshes the TLAS holds.
     pub fn instance_count(&self) -> usize {
-        self.slots.len() - self.canopy.len()
+        self.slots.len() - self.canopy.len() - self.near.standins().0
     }
 
     /// The journals' changes since last frame, as meshes to re-evaluate
@@ -2162,6 +2209,10 @@ impl WorldRayScene {
         }
         self.detach_tails();
         let (entries, blases, origin) = (&self.entries, &self.blases, self.origin);
+        let bricks = self
+            .canopy_box
+            .as_ref()
+            .map_or(&[][..], |volume_box| volume_box.bricks.as_slice());
         self.near.attach(
             |mesh| match &entries.get(&mesh)?.state {
                 Ok(traced) => {
@@ -2170,7 +2221,13 @@ impl WorldRayScene {
                 }
                 Err(_) => None,
             },
+            |level| {
+                bricks
+                    .get(level as usize)
+                    .and_then(|&(id, brick)| Some((id?, brick)))
+            },
             |world| tlas_transform(world, origin),
+            |cell| cell.transform(origin),
             &mut self.slots,
             &mut self.instances,
             &mut self.masks,
@@ -2178,6 +2235,140 @@ impl WorldRayScene {
             &mut self.moved_slots,
         );
         self.table_dirty = true;
+    }
+
+    /// Measures what the set meshes cover, for the stand-ins: a budget of
+    /// triangles a frame, each mesh once. Meshes that are not loaded yet are
+    /// tried again.
+    fn measure_shades(&mut self, world: &World, mirror: &GpuMirrorHandle) {
+        let settings = self.ray_sets.standins;
+        let wanted_for = (self.ray_sets.revision, settings.coverage.to_bits());
+        if !settings.on {
+            self.shades_wanted.clear();
+            self.shades_for = (0, 0);
+            if !self.shades.is_empty() {
+                self.shades = Shades::default();
+                self.shades_revision += 1;
+            }
+            return;
+        }
+        if self.shades_for != wanted_for {
+            if self.shades_for.1 != wanted_for.1 {
+                self.shades = Shades::default();
+                self.shades_revision += 1;
+            }
+            self.shades_for = wanted_for;
+            let mut seen = HashSet::new();
+            let held = self.shades.clone();
+            self.shades_wanted = self
+                .ray_sets
+                .sets
+                .iter()
+                .map(|set| set.mesh)
+                .filter(|mesh| !held.contains_key(mesh) && seen.insert(*mesh))
+                .collect();
+        }
+        if self.shades_wanted.is_empty() {
+            return;
+        }
+        let mut wanted = std::mem::take(&mut self.shades_wanted);
+        let mut triangles = 0;
+        let mut measured = Vec::new();
+        wanted.retain(|&mesh| {
+            if triangles >= SHADE_TRIANGLES {
+                return true;
+            }
+            match self.mesh_shade(world, mirror, mesh) {
+                Some((shade, counted)) => {
+                    triangles += counted;
+                    measured.push((mesh, shade));
+                    false
+                }
+                None => true,
+            }
+        });
+        self.shades_wanted = wanted;
+        if !measured.is_empty() {
+            Arc::make_mut(&mut self.shades).extend(measured);
+        }
+        // Gathered once all are measured, or with what there is after a wait.
+        let held = self.shades.len();
+        if self.shades_wanted.is_empty() {
+            self.shades_revision += 1;
+            self.shades_waiting = 0;
+        } else if held > 0 {
+            self.shades_waiting += 1;
+            if self.shades_waiting == SHADE_WAIT {
+                self.shades_revision += 1;
+                self.shades_waiting = 0;
+            }
+        }
+    }
+
+    /// What the mesh `entity` covers and the triangles read for it, or `None`
+    /// while it or its materials are not there.
+    fn mesh_shade(
+        &mut self,
+        world: &World,
+        mirror: &GpuMirrorHandle,
+        entity: Entity,
+    ) -> Option<(MeshShade, usize)> {
+        let mesh = world.get::<StaticMeshComponent>(entity)?;
+        if mesh.vertices.is_empty() || mesh.indices.is_empty() {
+            return None;
+        }
+        let sections = match self.traced_sections(
+            world,
+            mirror,
+            entity,
+            StaticMeshDraw::of(mesh).sections,
+            mesh.indices.len() as u32,
+        ) {
+            Ok(sections) => sections,
+            // Nothing of it stops a ray: it covers nothing.
+            Err(Skip::Glass) => {
+                return Some((
+                    MeshShade {
+                        area: 0.0,
+                        material: 0,
+                    },
+                    0,
+                ))
+            }
+            Err(_) => return None,
+        };
+        let coverage = self.ray_sets.standins.coverage;
+        let (mut area, mut most, mut material, mut triangles) = (0.0f32, 0.0f32, 0, 0);
+        for (section, instance, surface) in &sections {
+            if surface.sheet.is_some() {
+                continue;
+            }
+            let indices =
+                &mesh.indices[section.first_index as usize..][..section.index_count as usize];
+            let surface_area: f32 = indices
+                .chunks_exact(3)
+                .map(|t| {
+                    let [a, b, c] = [t[0], t[1], t[2]].map(|i| {
+                        mesh.vertices
+                            .get(i as usize)
+                            .map_or(Vec3::ZERO, |v| Vec3::from_array(v.position))
+                    });
+                    (b - a).cross(c - a).length() * 0.5
+                })
+                .sum();
+            triangles += indices.len() / 3;
+            let covers = crate::ray_standins::projected_area(
+                surface_area,
+                surface.flags & RAY_INSTANCE_TWO_SIDED != 0,
+                surface.flags & RAY_INSTANCE_MASKED != 0,
+                coverage,
+            );
+            area += covers;
+            if covers > most {
+                (most, material) = (covers, row_of(*instance));
+            }
+        }
+        Some((MeshShade { area, material }, triangles))
     }
 
     /// The shared unit box volumes are instances of: made on first use, its BLAS built once. `false`
@@ -2197,8 +2388,13 @@ impl WorldRayScene {
             self.queue.write_buffer(&buffer, 0, bytes);
             buffer
         };
-        let vertices = buffer("World RT volume box vertices", bytemuck::cast_slice(&BOX_VERTICES));
-        let indices = buffer("World RT volume box indices", bytemuck::cast_slice(&BOX_INDICES));
+        let (mut points, mut order) = (BOX_VERTICES.to_vec(), BOX_INDICES.to_vec());
+        let bricks = crate::ray_standins::bricks(&mut points, &mut order);
+        let vertices = buffer(
+            "World RT volume box vertices",
+            bytemuck::cast_slice(&points),
+        );
+        let indices = buffer("World RT volume box indices", bytemuck::cast_slice(&order));
         let id = self.next_id;
         self.next_id += 1;
         let built = match self.blas.build(
@@ -2226,7 +2422,46 @@ impl WorldRayScene {
                 false
             }
         };
-        self.canopy_box = Some(VolumeBox { id, vertices, indices, built });
+        let bricks = bricks
+            .into_iter()
+            .map(|brick| {
+                let id = self.next_id;
+                self.next_id += 1;
+                let segment = BlasSegment {
+                    geometry: BlasGeometry {
+                        positions_revision: 0,
+                        topology_revision: 0,
+                        vertices: &vertices,
+                        first_vertex: brick.base_vertex,
+                        vertex_count: brick.vertex_count,
+                        vertex_stride: helio_mesh_api::RAY_PROXY_VERTEX_BYTES,
+                        indices: Some(&indices),
+                        first_index: brick.first_index,
+                        index_count: brick.index_count,
+                    },
+                    opaque: true,
+                };
+                match self
+                    .blas
+                    .build(id, encoder, vec![segment], helio_core::Movability::Static)
+                {
+                    Ok(_) => (Some(id), brick),
+                    Err(error) => {
+                        tracing::warn!(
+                            "Meshes: a stand-in brick's BLAS could not be built ({error})"
+                        );
+                        (None, brick)
+                    }
+                }
+            })
+            .collect();
+        self.canopy_box = Some(VolumeBox {
+            id,
+            vertices,
+            indices,
+            built,
+            bricks,
+        });
         built
     }
 
@@ -2656,7 +2891,7 @@ impl WorldRayScene {
             emitting_sections,
             emitting_triangles,
             meshes: self.entries.len(),
-            traced: self.slots.len() - self.canopy.len(),
+            traced: self.slots.len() - self.canopy.len() - self.near.standins().0,
             rows: self.table.live(),
             blases: self.blases.len() - self.dropped,
             // Skinned BLASes of culled instances stay queued.
