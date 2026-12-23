@@ -58,7 +58,12 @@ impl VgeoSource for Lattice {
         self.0.header()
     }
     fn hierarchy(&self) -> Result<Vec<GpuHierarchyNode>, String> {
-        self.0.hierarchy()
+        // Every node says whose it is, in its last word too.
+        let mut nodes = self.0.hierarchy()?;
+        for (i, n) in nodes.iter_mut().enumerate() {
+            n.boxes = [GpuNodeBox { center: self.1.origin, half: [i as f32; 3] }; NODE_FANOUT];
+        }
+        Ok(nodes)
     }
     fn group_refs(&self) -> Result<Vec<GpuGroupRef>, String> {
         self.0.group_refs()
@@ -86,7 +91,7 @@ fn lattice(content: u64) -> Arc<Lattice> {
 }
 
 #[test]
-fn every_live_slot_keeps_its_own_lattice_across_reuse_and_growth() {
+fn every_live_slot_keeps_its_own_lattice_and_hierarchy_across_reuse_and_growth() {
     let Some((device, queue)) = device() else {
         eprintln!("no wgpu adapter; skipping");
         return;
@@ -106,6 +111,12 @@ fn every_live_slot_keeps_its_own_lattice_across_reuse_and_growth() {
                 "{step}: asset {content} in slot {} reads another lattice",
                 handle.slot()
             );
+            let bases = read_words(&device, &queue, store.buffer(VgBuffer::AssetBases), u64::from(handle.slot()) * 16, 16);
+            let nodes = lattice(content).hierarchy().unwrap();
+            let bytes = std::mem::size_of_val(nodes.as_slice()) as u64;
+            let stride = std::mem::size_of::<GpuHierarchyNode>() as u64;
+            let got = read_words(&device, &queue, store.buffer(VgBuffer::Hierarchy), u64::from(bases[0]) * stride, bytes);
+            assert_eq!(got, bytemuck::cast_slice::<_, u32>(&nodes), "{step}: asset {content} reads another hierarchy");
         }
     };
 
