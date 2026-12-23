@@ -31,6 +31,7 @@ fn transparent_programs_compile_under_fxc() {
             include_str!("../shaders/background_blur.wgsl").to_string(),
         ),
     ];
+    let lamps = helio_light_api::ForwardLampModel::Full;
     for shadows in [SurfaceShadows::None, SurfaceShadows::Maps] {
         for graph in ["", GRAPH] {
             // The expanded tier: the binding-array tier's texture array needs
@@ -38,6 +39,10 @@ fn transparent_programs_compile_under_fxc() {
             // register a binding) do not give (FXC X4610, overlapping ranges).
             {
                 let mode = helio_mats::MaterialBindingMode::Expanded;
+                let binding = helio_mats::MaterialBindingConfig {
+                    mode,
+                    max_textures: 4,
+                };
                 sources.push((
                     format!(
                         "transparent_{:?}_g{}_{mode:?}",
@@ -46,13 +51,10 @@ fn transparent_programs_compile_under_fxc() {
                     ),
                     helio_mats::compose_program(
                         template,
-                        helio_pass_transparent::shading_program(),
+                        &helio_pass_transparent::shadowed_program(shadows, lamps, binding),
                         graph,
-                        &helio_pass_transparent::program_snippets(shadows),
-                        helio_mats::MaterialBindingConfig {
-                            mode,
-                            max_textures: 4,
-                        },
+                        &helio_pass_transparent::program_snippets(shadows, lamps),
+                        binding,
                         helio_mats::ProgramRole::Shading,
                     ),
                 ));
