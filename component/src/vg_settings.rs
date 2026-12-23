@@ -152,10 +152,10 @@ pub static VIRTUAL_GEOMETRY: Group = Group {
         ))),
         advanced(live(toggle(
             "two_phase_occlusion",
-            "Two-Step Hidden Check",
+            "Leave Out What Is Hidden",
             PAGE,
             true,
-            "Check what is hidden against the last frame and again against this one, so nothing appears a frame late. Off: slightly less work, and things can flash in as the camera moves",
+            "Pieces that lie behind others are not drawn: checked against the last frame and again against this one, so nothing appears a frame late. Off: they are drawn too, in a dense scene about three times as many. The picture is the same; for finding a fault",
         ))),
         advanced(live(toggle(
             "fit_cut_outs",
