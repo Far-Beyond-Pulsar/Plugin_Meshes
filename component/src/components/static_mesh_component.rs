@@ -1631,6 +1631,9 @@ impl ScenePropsProjector for StaticMeshComponent {
     }
 }
 
+/// The slots of the mesh as loaded, each with what `existing` assigned to it: a
+/// slot is the same one by its source material, or else by its name. Doing it
+/// again changes nothing, for a mesh is bound to a component more than once.
 fn reconcile_material_slots(
     existing: &StaticMeshMaterialSlots,
     asset_slots: &[MeshMaterialSlot],
@@ -1639,6 +1642,11 @@ fn reconcile_material_slots(
         .iter()
         .enumerate()
         .map(|(index, source)| {
+            let name = if source.name.is_empty() {
+                format!("Material Slot {}", index + 1)
+            } else {
+                source.name.clone()
+            };
             let previous = existing
                 .slots
                 .iter()
@@ -1646,19 +1654,10 @@ fn reconcile_material_slots(
                     source.source_material.is_some()
                         && slot.source_material == source.source_material
                 })
-                .or_else(|| {
-                    existing
-                        .slots
-                        .iter()
-                        .find(|slot| slot.name == source.name && !source.name.is_empty())
-                });
+                .or_else(|| existing.slots.iter().find(|slot| slot.name == name));
             StaticMeshMaterialSlot {
                 source_material: source.source_material,
-                name: if source.name.is_empty() {
-                    format!("Material Slot {}", index + 1)
-                } else {
-                    source.name.clone()
-                },
+                name,
                 material_asset: previous
                     .map(|slot| slot.material_asset.clone())
                     .unwrap_or_default(),
@@ -1850,6 +1849,21 @@ impl StaticMeshComponent {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unnamed_slot_keeps_its_material_when_the_mesh_is_bound_again() {
+        // What a `.mesh` of version 1 or 2 has: one slot, no name, no source.
+        let of_mesh = [MeshMaterialSlot::default()];
+        let mut assigned = reconcile_material_slots(&Default::default(), &of_mesh);
+        assert_eq!(assigned.slots[0].name, "Material Slot 1");
+        let limestone = crate::mesh_cache::ImportedSurfaceMaterial {
+            roughness: 0.9,
+            ..Default::default()
+        };
+        assigned.slots[0].surface_override = Some(limestone);
+        assigned.slots[0].material_asset = "materials/limestone.mat".into();
+        assert_eq!(reconcile_material_slots(&assigned, &of_mesh), assigned);
+    }
 
     #[test]
     fn a_mesh_file_is_found_again_and_a_file_of_the_project_goes_first() {
