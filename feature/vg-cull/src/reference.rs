@@ -495,7 +495,9 @@ pub fn select_clusters_prefetch(
         if child & NODE_LEAF_BIT != 0 {
             let g = asset.group_refs[(child & !NODE_LEAF_BIT) as usize];
             let Some(pool) = asset.slot_of(g.page_id) else {
+                // The entry test passed: the cut has to go through this group.
                 out.requested_pages.insert(g.page_id);
+                out.urgent_pages.insert(g.page_id);
                 continue;
             };
             for i in 0..g.cluster_count() {
