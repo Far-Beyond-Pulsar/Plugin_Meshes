@@ -685,12 +685,14 @@ fn rewrite_metadata(path: &Path, edit: impl FnOnce(&mut MeshAssetUpload)) -> Res
 
 /// A reimport rewrites the `.mesh`; keep the default materials and asset
 /// settings authored on the previous version. Slots match by source material
-/// index, then by name.
+/// index, then by name. A first import starts with
+/// [`MeshAssetSettings::for_import`].
 fn carry_over_authored_metadata(native: &Path, upload: &mut MeshAssetUpload) {
     let Some((previous, _)) = engine_fs::virtual_fs::read_file(native)
         .ok()
         .and_then(|b| decode_asset(&b))
     else {
+        upload.settings = MeshAssetSettings::for_import(upload);
         return;
     };
     upload.settings = previous.settings;
@@ -1205,6 +1207,32 @@ mod tests {
             read_asset_settings(&dir.join("junk.mesh")),
             MeshAssetSettings::default()
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_first_import_turns_virtual_geometry_on_where_it_pays() {
+        let with = |triangles: usize, alpha: f32| {
+            let mut asset = triangle_asset();
+            asset.geometry.indices = [0, 1, 2].repeat(triangles);
+            asset.sections[0].index_count = asset.geometry.indices.len() as u32;
+            asset.material_slots[0].surface.alpha = alpha;
+            asset
+        };
+        let dir = std::env::temp_dir().join(format!("mesh-vg-import-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let imported = |name: &str, asset| {
+            let path = write_mesh_asset(asset, &dir.join(name)).unwrap();
+            read_asset_settings(&path).virtual_geometry
+        };
+        let dense = VG_IMPORT_MIN_TRIANGLES;
+        assert!(imported("dense.mesh", with(dense, 1.0)));
+        assert!(!imported("small.mesh", with(dense - 1, 1.0)));
+        assert!(!imported("glass.mesh", with(dense, 0.5)));
+
+        // A reimport keeps what the asset says, whatever the import would choose.
+        set_asset_settings(&dir.join("dense.mesh"), MeshAssetSettings::default()).unwrap();
+        assert!(!imported("dense.mesh", with(dense * 2, 1.0)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
