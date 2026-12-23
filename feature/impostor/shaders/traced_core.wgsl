@@ -176,9 +176,9 @@ fn traced_instance(index: u32, slot: u32, point: vec3<f32>, footprint: f32, seed
 // its draws.
 fn traced_placed(tree: TracedTree, index: u32, point: vec3<f32>, footprint: f32, seed: vec3<u32>, ray: ptr<function, TracedRay>) {
     impostor = traced_descs[tree.slot];
-    let back = transpose(mesh_traced_rotation(tree.turn));
-    let local = back * (point - tree.origin) * tree.inverse_scale;
-    let along = back * traced_frame.toward.xyz * tree.inverse_scale;
+    let home = mesh_traced_home(tree);
+    let local = home * (point - tree.origin);
+    let along = home * traced_frame.toward.xyz;
     traced_local(tree.slot, local, along, footprint, impostor_random(vec4<u32>(seed, index ^ 0x80000000u)), ray);
 }
 

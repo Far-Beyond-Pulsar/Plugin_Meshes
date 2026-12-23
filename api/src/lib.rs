@@ -48,6 +48,7 @@ mod impostor_sources;
 mod impostor_wants;
 #[cfg(feature = "gpu")]
 mod indirect_draw;
+pub mod instance_record;
 #[cfg(feature = "gpu")]
 mod mesh_outline;
 #[cfg(feature = "gpu")]
@@ -118,6 +119,9 @@ pub use impostor_sources::{
 pub use impostor_wants::{ImpostorWant, ImpostorWants};
 #[cfg(feature = "gpu")]
 pub use indirect_draw::{multi_draw_indexed_indirect, GpuDrawCount, DRAW_INDEXED_INDIRECT_STRIDE};
+#[cfg(feature = "gpu")]
+pub use instance_record::MESH_INSTANCE_RECORD_SNIPPET;
+pub use instance_record::{random_of, MeshInstanceRecord};
 #[cfg(feature = "gpu")]
 pub use mesh_outline::{MeshOutline, OUTLINE_BANDS};
 #[cfg(feature = "gpu")]
