@@ -25,7 +25,7 @@
 
 use crate::acceptance::Acceptance;
 use crate::fidelity::{Camera, Material, Placement, Plant, Proto, Vertex, V3};
-use crate::picture::Reference;
+use crate::picture::{Cut, Cutout, Reference};
 use crate::piece::{forms, Form};
 use crate::report::{CookReport, LevelReport, PieceKind, PieceReport, Verdict};
 use rayon::prelude::*;
@@ -138,26 +138,38 @@ fn needle_axis(p: &Proto) -> Option<V3> {
     (len >= 6.0 * width).then_some(axis)
 }
 
-/// A bark prototype's tube radius (0 when it is not a tube: not one connected piece, or not at
-/// least four times longer than wide).
 /// A tube's offset radius ([`PieceShape::offset_radius`]): L0's area over d(area)/d(offset) along
-/// its normals (a ring of radius R grows its perimeter by P / R per unit of offset); 0 for no tube.
+/// its normals (a ring of radius R grows its perimeter by P / R per unit of offset); 0 for no tube,
+/// infinite for a piece that does not grow.
 fn offset_radius(p: &Proto, tube: f32) -> f32 {
     if tube <= 0.0 {
         return 0.0;
     }
     let eps = tube * 1e-2;
     let (a0, a1) = (area(p, &p.tris), area(&widened(p, eps), &p.tris));
-    if a1 > a0 { a0 * eps / (a1 - a0) } else { tube }
+    if a1 > a0 {
+        a0 * eps / (a1 - a0)
+    } else if (a0 - a1) * tube * MAX_OFFSET_RATIO > a0 * eps {
+        tube // a tube whose normals point inward
+    } else {
+        f32::INFINITY
+    }
 }
 
+/// A piece whose offset radius would be more than this many times its area radius does not close around an
+/// axis: it is a strip of bark. Moved along its normals a strip gets no wider, only elsewhere, and a flat
+/// one's offset radius is a division by nothing (measured on a real tree: 147 000 times the area radius).
+const MAX_OFFSET_RATIO: f32 = 2.0;
+
+/// A bark prototype's tube radius (0 when it is not a tube: not one connected piece, not at least four
+/// times longer than wide, or open like a strip: [`MAX_OFFSET_RATIO`]).
 fn tube_radius(p: &Proto) -> f32 {
     if p.tris.is_empty() || components(p).len() != 1 {
         return 0.0;
     }
     let len = principal_length(p);
     let r = area(p, &p.tris) / (2.0 * std::f32::consts::PI * len.max(1e-9));
-    if len >= 8.0 * r {
+    if len >= 8.0 * r && offset_radius(p, r) <= MAX_OFFSET_RATIO * r {
         r
     } else {
         0.0
@@ -190,12 +202,13 @@ pub fn cook(plant: &Plant, foliage: &[bool]) -> Cooked {
 
 /// [`cook`] with explicit options.
 pub fn cook_with(plant: &Plant, foliage: &[bool], opts: &CookOptions) -> Cooked {
+    let masks = Cutout::of(&plant.materials);
     let results: Vec<(Vec<Rep>, PieceShape)> = plant
         .protos
         .par_iter()
         .map(|p| {
             let leaf = |m: &u32| foliage.get(*m as usize).copied().unwrap_or(false);
-            cook_piece(p, p.tri_material.iter().any(leaf), p.tri_material.iter().all(leaf), opts)
+            cook_piece(p, p.tri_material.iter().any(leaf), p.tri_material.iter().all(leaf), opts, &masks)
         })
         .collect();
     let (chains, shapes) = results.into_iter().unzip();
@@ -253,20 +266,31 @@ pub fn drawn_positions(p: &Proto, shape: &PieceShape, rep_grow: f32, rep_widen: 
 /// One piece's level chain and shape (`leafy`: it holds foliage, `sheet`: nothing else). With an
 /// acceptance, a level is kept where its drawn coverage passes, from the pixel size on that it does
 /// ([`crate::picture`]), when no coarser one passes from as near.
-fn cook_piece(p: &Proto, leafy: bool, sheet: bool, opts: &CookOptions) -> (Vec<Rep>, PieceShape) {
-    let (chain, shape, _) = cook_piece_reported(p, leafy, sheet, opts);
+fn cook_piece(p: &Proto, leafy: bool, sheet: bool, opts: &CookOptions, masks: &[Option<Cutout>]) -> (Vec<Rep>, PieceShape) {
+    let (chain, shape, _) = cook_piece_reported(p, leafy, sheet, opts, masks);
     (chain, shape)
 }
 
 /// [`cook_piece`], with every level built and the verdict on it ([`crate::report`]).
-fn cook_piece_reported(p: &Proto, leafy: bool, sheet: bool, opts: &CookOptions) -> (Vec<Rep>, PieceShape, Vec<LevelReport>) {
+fn cook_piece_reported(p: &Proto, leafy: bool, sheet: bool, opts: &CookOptions, masks: &[Option<Cutout>]) -> (Vec<Rep>, PieceShape, Vec<LevelReport>) {
     let (centre, radius) = bounds(p);
     let tube = if leafy { 0.0 } else { tube_radius(p) };
     let shape = PieceShape { centre, radius, tube_radius: tube, offset_radius: offset_radius(p, tube), needle_axis: if leafy { needle_axis(p) } else { None } };
     let mut chain = vec![Rep { proto: p.clone(), error: 0.0, grow: 1.0, widen: 1.0 }];
     let mut report = vec![LevelReport { triangles: p.tris.len() as u32, error: 0.0, grow: 1.0, widen: 1.0, verdict: Verdict::Authored }];
     let mut forms = forms(p, &shape, leafy, leafy && sheet);
-    let picture = opts.acceptance.and_then(|_| Reference::of_piece(p, thinnest(p, tube)));
+    if leafy && p.tri_material.iter().any(|&m| masks.get(m as usize).is_some_and(Option::is_some)) {
+        // A form was grown to the piece's area; what is seen is what the cut-out leaves of each.
+        let kept = Cut { form: p, masks }.kept();
+        for f in &mut forms {
+            let verts: Vec<Vertex> = p.verts.iter().chain(&f.own).copied().collect();
+            let own = Cut { form: &Proto { verts, tris: f.tris.clone(), tri_material: f.tri_material.clone() }, masks }.kept();
+            let by = (kept / own.max(1e-3)).sqrt().clamp(0.5, 2.0);
+            f.grow *= by;
+            f.moved = f.moved.max((f.grow - 1.0).abs() * radius);
+        }
+    }
+    let picture = opts.acceptance.and_then(|_| Reference::of_piece(p, thinnest(p, tube), masks));
     // Every form judged on its picture: its error, and the verdict.
     let judge = |f: &Form| -> (f32, Verdict) {
         match (opts.acceptance, &picture) {
@@ -275,10 +299,10 @@ fn cook_piece_reported(p: &Proto, leafy: bool, sheet: bool, opts: &CookOptions) 
             _ if f.moved <= 0.0 => (0.0, Verdict::Exact),
             (Some(a), Some(picture)) => {
                 let verts: Vec<Vertex> = p.verts.iter().chain(&f.own).copied().collect();
-                let form = Proto { verts, tris: f.tris.clone(), tri_material: Vec::new() };
+                let form = Proto { verts, tris: f.tris.clone(), tri_material: f.tri_material.clone() };
                 let drawn = drawn_positions(&form, &shape, f.grow, f.widen);
                 let drawn = Proto { verts: form.verts.iter().zip(drawn).map(|(v, p)| Vertex { p, ..*v }).collect(), ..form };
-                match picture.nearest(&drawn, |c| c.accepted(&a)) {
+                match picture.nearest(&Cut { form: &drawn, masks }, |c| c.accepted(&a)) {
                     // Passing at the smallest pixel measured, it passes nearer too as far as its surface moved
                     // by less than the pixel error there.
                     (Some(at), _) if Some(at.pixel) == picture.finest() => ((a.pixel_error * at.pixel).min(f.moved), Verdict::Accepted(at.coverage)),
@@ -353,7 +377,11 @@ fn piece_kind(p: &Proto, shape: &PieceShape, foliage: &[bool]) -> PieceKind {
 /// 8: the pieces' levels end where a prototype's merged ones begin.
 /// 9: bark of a merged level stays where it grows ([`crate::coarse::MAX_BARK_MOVE`]).
 /// 10: the plant's twig width chosen at cook where the setting's fails a 25% view.
-pub const COOK_REVISION: u32 = 10;
+/// 11: a strip of bark that does not close around an axis is no tube.
+/// 12: an exponent the tuning views cannot measure stays 1.
+/// 13: a leaf's levels are grown to and judged on what its cut-out leaves of it, where the source
+/// holds its opacity; a merged level and the proxy cover as the cut-out plant does.
+pub const COOK_REVISION: u32 = 13;
 
 /// The cook options' hash stored in a `.clade`: the stored file is always cooked with
 /// [`CookOptions::DEFAULT`] (a change of the defaults bumps [`COOK_REVISION`]); thinning and the
@@ -385,10 +413,13 @@ pub fn cook_asset_with(src: &helio_clade_format::source::PlantSource, source_has
 /// [`cook_asset_with`], and what it decided for each piece: every level built, the refused ones
 /// with the numbers that refused them ([`crate::report`]). The plant is the same.
 pub fn cook_asset_reported(src: &helio_clade_format::source::PlantSource, source_hash: u64, opts: &CookOptions) -> (helio_clade_format::cooked::Clade, CookReport) {
+    // Every level, the tuning included, is measured with what the leaves' cut-outs leave of them.
+    let materials = crate::source::from_mesh::gate_materials(&src.materials);
     use helio_clade_format::cooked::{CookedLevel, CookedMesh, Clade};
     use helio_clade_format::source::{MaterialRole, Piece, Prototype, SourceVertex};
     let foliage: Vec<bool> = src.materials.iter().map(|m| m.role == MaterialRole::Foliage).collect();
     let is_leafy = |p: &Proto| p.tri_material.iter().any(|&m| foliage.get(m as usize).copied().unwrap_or(false));
+    let masks = Cutout::of(&materials);
     // Source mesh -> the meshes it becomes.
     let mut pieces: Vec<Proto> = Vec::new();
     let mut map: Vec<Vec<u32>> = Vec::with_capacity(src.meshes.len());
@@ -416,7 +447,7 @@ pub fn cook_asset_reported(src: &helio_clade_format::source::PlantSource, source
             }).collect());
         }
     }
-    let cooked: Vec<(Vec<Rep>, PieceShape, Vec<LevelReport>)> = pieces.par_iter().map(|p| cook_piece_reported(p, is_leafy(p), p.tri_material.iter().all(|&m| foliage.get(m as usize).copied().unwrap_or(false)), opts)).collect();
+    let cooked: Vec<(Vec<Rep>, PieceShape, Vec<LevelReport>)> = pieces.par_iter().map(|p| cook_piece_reported(p, is_leafy(p), p.tri_material.iter().all(|&m| foliage.get(m as usize).copied().unwrap_or(false)), opts, &masks)).collect();
     let mut source_mesh = vec![0u32; pieces.len()];
     for (m, ids) in map.iter().enumerate() {
         for &id in ids {
@@ -447,9 +478,7 @@ pub fn cook_asset_reported(src: &helio_clade_format::source::PlantSource, source
         .collect();
     let mut plant = Clade { cook_revision: COOK_REVISION, source_hash, options_hash: OPTIONS_HASH, tuning: helio_clade_format::thinning::PlantTuning::NONE, materials: src.materials.clone(), meshes, prototypes, placements: src.placements.clone() };
     if opts.tune_plant {
-        // The source's base colours without textures: the cook reads none, and every comparison draws
-        // both sides alike.
-        let materials = src.materials.iter().map(|m| Material { tint: m.base_color, ..Material::default() }).collect();
+        // Every comparison draws both sides with the same materials.
         let (pieces, cooked) = from_asset(&plant, materials);
         plant.tuning = crate::plant_tuning::solve(&pieces, &cooked, &roles(&pieces, &foliage));
     }
@@ -819,6 +848,37 @@ pub fn triangles_by_role(plant: &Plant, foliage: &[bool]) -> (u64, u64) {
 mod tests {
     use super::*;
 
+    /// A round card whose texture keeps only a narrower disc: its levels are cut by the same texture, so what
+    /// they show is the disc, not the card.
+    #[test]
+    fn a_leaf_s_levels_show_what_its_cut_out_leaves() {
+        use crate::fidelity::Texture;
+        let side = 64u32;
+        let disc = |x: u32, y: u32| (x as f32 + 0.5 - 32.0).hypot(y as f32 + 0.5 - 32.0) < 22.0;
+        let texels = (0..side * side).map(|i| [0.2, 0.5, 0.1, f32::from(u8::from(disc(i % side, i / side)))]).collect();
+        let material = Material { albedo: Some(Texture { w: side, h: side, texels }), alpha_cutoff: Some(0.5), ..Material::default() };
+        let n = 24u32;
+        let mut card = Proto::default();
+        let vertex = |x: f32, y: f32| Vertex { p: [x, y, 0.0], n: [0.0, 0.0, 1.0], uv: [0.5 + 0.5 * x, 0.5 + 0.5 * y] };
+        card.verts.push(vertex(0.0, 0.0));
+        card.verts.extend((0..n).map(|i| { let a = i as f32 / n as f32 * std::f32::consts::TAU; vertex(a.cos(), a.sin()) }));
+        card.tris = (0..n).map(|i| [0, 1 + i, 1 + (i + 1) % n]).collect();
+        card.tri_material = vec![0; n as usize];
+        let masks = Cutout::of(&[material]);
+        let shown = |p: &Proto, grow: f32| Cut { form: p, masks: &masks }.kept() * area(p, &p.tris) * grow * grow;
+        let (chain, _) = cook_piece(&card, true, true, &CookOptions { acceptance: None, tune_plant: false }, &masks);
+        assert!(chain.len() > 1);
+        let full = shown(&chain[0].proto, 1.0);
+        assert!((full / (std::f32::consts::PI * (22.0f32 / 32.0).powi(2)) - 1.0).abs() < 0.05, "{full}");
+        for level in &chain[1..] {
+            let ratio = shown(&level.proto, level.grow) / full;
+            assert!((ratio - 1.0).abs() < 0.02, "{} triangles show {ratio}", level.proto.tris.len());
+        }
+        // Without the texture the same card is its whole area.
+        let (plain, _) = cook_piece(&card, true, true, &CookOptions { acceptance: None, tune_plant: false }, &[]);
+        assert!(plain[1..].iter().all(|l| (area(&l.proto, &l.proto.tris) * l.grow * l.grow / area(&card, &card.tris) - 1.0).abs() < 0.02));
+    }
+
     fn leaf() -> Proto {
         let v = |x: f32, y: f32| Vertex { p: [x, y, 0.0], n: [0.0, 0.0, 1.0], uv: [0.0; 2] };
         Proto { verts: vec![v(0.0, 0.0), v(0.05, 0.0), v(0.05, 0.05), v(0.0, 0.05)], tris: vec![[0, 1, 2], [0, 2, 3]], tri_material: vec![0, 0] }
@@ -847,6 +907,36 @@ mod tests {
 
     /// Far foliage below `min_part_px` is thinned by rank; the survivors grow so the expected
     /// area is kept, and near pieces are all drawn at scale 1.
+    #[test]
+    fn a_strip_of_bark_is_no_tube_and_a_ring_is() {
+        // Rings of `n` corners over `arc` of a turn, one metre long, 1 cm wide, normals outward.
+        let strip = |n: usize, arc: f32| {
+            let mut p = Proto::default();
+            for z in [0.0, 1.0] {
+                for k in 0..=n {
+                    let (s, c) = (arc * std::f32::consts::TAU * k as f32 / n as f32).sin_cos();
+                    p.verts.push(Vertex { p: [0.01 * c, 0.01 * s, z], n: [c, s, 0.0], uv: [0.0; 2] });
+                }
+            }
+            for k in 0..n as u32 {
+                let up = n as u32 + 1;
+                p.tris.extend([[k, k + 1, up + k + 1], [k, up + k + 1, up + k]]);
+            }
+            p.tri_material = vec![0; p.tris.len()];
+            p
+        };
+        let ring = strip(12, 1.0);
+        let r = tube_radius(&ring);
+        assert!((r - 0.01).abs() < 5e-4 && (offset_radius(&ring, r) - 0.01).abs() < 5e-4, "{r}");
+        // Flat: every normal points the same way, and its area does not grow at all.
+        let mut flat = strip(4, 0.02);
+        flat.verts.iter_mut().for_each(|v| {
+            v.p[0] = 0.0;
+            v.n = [1.0, 0.0, 0.0];
+        });
+        assert_eq!(tube_radius(&flat), 0.0);
+    }
+
     #[test]
     fn thinning_keeps_the_expected_area() {
         let at = |z: f32| [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, z]];
@@ -893,8 +983,8 @@ mod tests {
         let shift = |x: f32| [[1.0, 0.0, 0.0, x], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
         let src = PlantSource {
             materials: vec![
-                SourceMaterial { name: "bark".into(), role: MaterialRole::Solid, albedo: String::new(), base_color: [0.4; 3], alpha_cutoff: None, two_sided: false },
-                SourceMaterial { name: "leaf".into(), role: MaterialRole::Foliage, albedo: String::new(), base_color: [0.2, 0.5, 0.1], alpha_cutoff: None, two_sided: true },
+                SourceMaterial { name: "bark".into(), role: MaterialRole::Solid, albedo: String::new(), base_color: [0.4; 3], alpha_cutoff: None, two_sided: false, opacity: None },
+                SourceMaterial { name: "leaf".into(), role: MaterialRole::Foliage, albedo: String::new(), base_color: [0.2, 0.5, 0.1], alpha_cutoff: None, two_sided: true, opacity: None },
             ],
             meshes: vec![to_mesh(&leafy), to_mesh(&branch)],
             prototypes: vec![Prototype { pieces: vec![Piece { mesh: 0, transform: shift(0.3) }, Piece { mesh: 1, transform: IDENTITY }, Piece { mesh: 0, transform: shift(0.7) }] }],
@@ -953,8 +1043,8 @@ mod tests {
         fine.tri_material = vec![1; fine.tris.len()];
         let src = PlantSource {
             materials: vec![
-                SourceMaterial { name: "bark".into(), role: MaterialRole::Solid, albedo: String::new(), base_color: [0.4; 3], alpha_cutoff: None, two_sided: false },
-                SourceMaterial { name: "leaf".into(), role: MaterialRole::Foliage, albedo: String::new(), base_color: [0.2, 0.5, 0.1], alpha_cutoff: None, two_sided: true },
+                SourceMaterial { name: "bark".into(), role: MaterialRole::Solid, albedo: String::new(), base_color: [0.4; 3], alpha_cutoff: None, two_sided: false, opacity: None },
+                SourceMaterial { name: "leaf".into(), role: MaterialRole::Foliage, albedo: String::new(), base_color: [0.2, 0.5, 0.1], alpha_cutoff: None, two_sided: true, opacity: None },
             ],
             meshes: vec![to_mesh(&fine), to_mesh(&tube(6, 8, 0.01, 0.5))],
             prototypes: vec![Prototype { pieces: vec![Piece { mesh: 0, transform: IDENTITY }, Piece { mesh: 1, transform: IDENTITY }] }],
@@ -1065,7 +1155,7 @@ mod layered_tests {
     fn plant() -> PlantSource {
         let v = |x: f32, y: f32| SourceVertex { position: [x, y, 0.0], normal: [0.0, 0.0, 1.0], uv: [x, y] };
         let quad = SourceMesh { vertices: vec![v(0.0, 0.0), v(0.05, 0.0), v(0.05, 0.05), v(0.0, 0.05)], triangles: vec![[0, 1, 2], [0, 2, 3]], triangle_material: vec![1, 1] };
-        let mat = |name: &str, role| SourceMaterial { name: name.into(), role, albedo: String::new(), base_color: [0.4, 0.5, 0.3], alpha_cutoff: None, two_sided: false };
+        let mat = |name: &str, role| SourceMaterial { name: name.into(), role, albedo: String::new(), base_color: [0.4, 0.5, 0.3], alpha_cutoff: None, two_sided: false, opacity: None };
         PlantSource {
             meshes: vec![quad],
             materials: vec![mat("bark", MaterialRole::Solid), mat("leaf", MaterialRole::Foliage)],

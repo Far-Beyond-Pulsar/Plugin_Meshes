@@ -200,6 +200,26 @@ pub struct DerivedStamp {
     pub source_hash: u64,
     /// Why no derived source is stored: the derivation's error or the gate's numbers.
     pub failure: Option<String>,
+    /// The mesh's materials that sample its second uv set, which no Clade has: they draw wrong on it.
+    pub second_uv: Vec<String>,
+    /// The materials whose cut-out the cook could not read, and why: their leaves were taken as whole.
+    pub uncut: Vec<String>,
+    /// The material files the source was made from, as they were: another size or time makes it stale.
+    pub read: Vec<ReadFile>,
+}
+
+/// A file a derived source was made from besides its mesh.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadFile {
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub modified: u128,
+}
+
+impl ReadFile {
+    fn is_unchanged(&self) -> bool {
+        mesh_stat(&self.path) == Some((self.bytes, self.modified))
+    }
 }
 
 impl DerivedStamp {
@@ -208,10 +228,22 @@ impl DerivedStamp {
             "{STAMP_MAGIC}\nrevisions {} {}\nmesh {} {} {:016x}\nsource {:016x}\n",
             self.derive_revision, self.cook_revision, self.mesh_bytes, self.mesh_modified, self.mesh_hash, self.source_hash
         );
-        if let Some(failure) = &self.failure {
-            out.push_str("failed ");
-            out.extend(failure.chars().map(|c| if c.is_control() { ' ' } else { c }).take(MAX_FAILURE_CHARS));
+        let mut line = |what: &str, text: &str| {
+            out.push_str(what);
+            out.extend(text.chars().map(|c| if c.is_control() { ' ' } else { c }).take(MAX_FAILURE_CHARS));
             out.push('\n');
+        };
+        for material in &self.second_uv {
+            line("second-uv ", material);
+        }
+        for material in &self.uncut {
+            line("uncut ", material);
+        }
+        for file in &self.read {
+            line("read ", &format!("{} {} {}", file.bytes, file.modified, file.path.display()));
+        }
+        if let Some(failure) = &self.failure {
+            line("failed ", failure);
         }
         out
     }
@@ -227,11 +259,20 @@ impl DerivedStamp {
         let (mesh_bytes, mesh_modified) = (mesh.next()?.parse().ok()?, mesh.next()?.parse().ok()?);
         let mesh_hash = u64::from_str_radix(mesh.next()?, 16).ok()?;
         let source_hash = u64::from_str_radix(lines.next()?.strip_prefix("source ")?, 16).ok()?;
-        let failure = match lines.next() {
-            Some(line) => Some(line.strip_prefix("failed ")?.to_owned()),
-            None => None,
-        };
-        Some(Self { derive_revision, cook_revision, mesh_bytes, mesh_modified, mesh_hash, source_hash, failure })
+        let (mut failure, mut second_uv, mut uncut, mut read) = (None, Vec::new(), Vec::new(), Vec::new());
+        for line in lines {
+            match line.split_once(' ')? {
+                ("second-uv", material) => second_uv.push(material.to_owned()),
+                ("uncut", material) => uncut.push(material.to_owned()),
+                ("read", file) => {
+                    let mut file = file.splitn(3, ' ');
+                    read.push(ReadFile { bytes: file.next()?.parse().ok()?, modified: file.next()?.parse().ok()?, path: file.next()?.into() });
+                }
+                ("failed", reason) => failure = Some(reason.to_owned()),
+                _ => return None,
+            }
+        }
+        Some(Self { derive_revision, cook_revision, mesh_bytes, mesh_modified, mesh_hash, source_hash, failure, second_uv, uncut, read })
     }
 
     /// Whether this build's derivation and cook wrote it. A build that cannot derive (a game) takes what
@@ -314,7 +355,9 @@ pub fn derived_state(project: &Path, mesh: &Path) -> SourceState {
     let (Some(stamp), Some((bytes, modified))) = (read_stamp(&path), mesh_stat(mesh)) else {
         return SourceState::Missing;
     };
-    if !stamp.of_this_build() || stamp.mesh_bytes != bytes || stamp.mesh_modified != modified {
+    // A build that cannot derive (a game) takes what it is given.
+    let read_changed = cfg!(feature = "prepare") && !stamp.read.iter().all(ReadFile::is_unchanged);
+    if !stamp.of_this_build() || stamp.mesh_bytes != bytes || stamp.mesh_modified != modified || read_changed {
         return SourceState::Missing;
     }
     match stamp.failure {
@@ -331,9 +374,14 @@ pub fn source_in(project: &Path, mesh: &Path, name: &str) -> PlantSourceFor {
         return PlantSourceFor { path: beside, mesh: mesh.to_path_buf(), name: name.to_owned(), state: SourceState::Authored };
     }
     let state = derived_state(project, mesh);
-    if let SourceState::Failed(reason) = &state {
-        // A failure of an earlier session is said again in this one, without running it again.
-        report_derivation(name, Some(reason));
+    // What an earlier session found is said again in this one, without running it again.
+    match &state {
+        SourceState::Failed(reason) => report_derivation(name, Some(reason), &[], &[]),
+        SourceState::Ready => {
+            let (second_uv, uncut) = read_stamp(&derived_path(project, mesh)).map_or_else(Default::default, |s| (s.second_uv, s.uncut));
+            report_derivation(name, None, &second_uv, &uncut);
+        }
+        _ => {}
     }
     PlantSourceFor { path: derived_path(project, mesh), mesh: mesh.to_path_buf(), name: name.to_owned(), state }
 }
@@ -357,19 +405,36 @@ pub fn source_for(mesh_asset: &str) -> Option<PlantSourceFor> {
 /// The meshes whose derived cook failed, by name, for the Problems panel.
 static DERIVE_FAILURES: std::sync::Mutex<std::collections::BTreeMap<String, String>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+/// The materials of derived plants that sample the second uv set, by mesh name.
+static SECOND_UV: std::sync::Mutex<std::collections::BTreeMap<String, Vec<String>>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// The materials of derived plants whose cut-out the cook could not read, by mesh name.
+static UNCUT: std::sync::Mutex<std::collections::BTreeMap<String, Vec<String>>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
 /// The source name the findings are published under.
 pub const FINDINGS_SOURCE: &str = "Clade";
 
 /// Records how the derivation of the mesh named `name` ended and republishes the failures: an error a
-/// mesh, listed until that mesh derives.
-fn report_derivation(name: &str, failure: Option<&str>) {
+/// mesh, listed until that mesh derives. `second_uv`: the materials a derived plant draws wrong, a warning
+/// each mesh; `uncut`: the ones whose cut-out was not read, another.
+fn report_derivation(name: &str, failure: Option<&str>, second_uv: &[String], uncut: &[String]) {
     use pulsar_findings::{Category, Finding, Severity};
     let mut failed = DERIVE_FAILURES.lock().unwrap_or_else(|e| e.into_inner());
     let changed = match failure {
         Some(reason) => failed.insert(name.to_owned(), reason.to_owned()).as_deref() != Some(reason),
         None => failed.remove(name).is_some(),
     };
-    if !changed {
+    let mut sampled = SECOND_UV.lock().unwrap_or_else(|e| e.into_inner());
+    let was = sampled.remove(name).unwrap_or_default();
+    if !second_uv.is_empty() {
+        sampled.insert(name.to_owned(), second_uv.to_vec());
+    }
+    let mut whole = UNCUT.lock().unwrap_or_else(|e| e.into_inner());
+    let was_uncut = whole.remove(name).unwrap_or_default();
+    if !uncut.is_empty() {
+        whole.insert(name.to_owned(), uncut.to_vec());
+    }
+    if !changed && was == second_uv && was_uncut == uncut {
         return;
     }
     let findings = failed
@@ -381,6 +446,22 @@ fn report_derivation(name: &str, failure: Option<&str>) {
                 ))
                 .subject(name.clone())
         })
+        .chain(sampled.iter().map(|(name, materials)| {
+            Finding::new(format!("clade-second-uv:{name}"), Category::Project, Severity::Warning, format!("The Clade of {name} has no second uv set, and a material samples it"))
+                .detail(format!(
+                    "A Clade's vertices have one uv set. These materials read the mesh's second one and get (0, 0) wherever the plant is drawn as a Clade: {}. Sample the first uv set in them, or draw this mesh without a Clade.",
+                    materials.join(", ")
+                ))
+                .subject(name.clone())
+        }))
+        .chain(whole.iter().map(|(name, materials)| {
+            Finding::new(format!("clade-uncut:{name}"), Category::Project, Severity::Warning, format!("The Clade of {name} was made without the cut-out of a material"))
+                .detail(format!(
+                    "Its simpler levels are held to what the plant covers with its leaves whole, so it can look too thin or too dense from far. {}. Fix the material; the Clade is made again when its files change.",
+                    materials.join(". ")
+                ))
+                .subject(name.clone())
+        }))
         .collect();
     pulsar_findings::publish(FINDINGS_SOURCE, findings);
 }
@@ -400,8 +481,9 @@ mod deriving {
 
     use helio_clade_build::cook::{cook_asset_reported, CookOptions, COOK_REVISION};
     use helio_clade_build::report::ReportStamp;
+    use helio_clade_build::fidelity::Texture;
     use helio_clade_build::source::from_mesh::{self, FlatMesh, Gate, DERIVE_REVISION};
-    use helio_clade_format::source::{MaterialRole, SourceMaterial, SourceVertex};
+    use helio_clade_format::source::{MaterialRole, Opacity, SourceMaterial, SourceVertex};
     use helio_mesh_api::PackedVertex;
 
     use crate::mesh_cache::{MeshMaterialSlot, MeshSection};
@@ -427,8 +509,8 @@ mod deriving {
     /// The mesh as an instanced source: the builder's grouping (`helio_vg_build::group_parts`: connected
     /// pieces fitted onto prototypes) handed to `from_mesh::source_from_mesh`. One source material a mesh
     /// section, in order (a mesh without sections: one); a section is foliage when its imported surface is cut
-    /// out or seen from both sides.
-    fn instanced(data: &MeshData<'_>) -> Result<Instanced, String> {
+    /// out or seen from both sides. `surfaces`: each slot's ([`surfaces`]).
+    fn instanced(data: &MeshData<'_>, surfaces: &[Surface]) -> Result<Instanced, String> {
         let stride = helio_vg_format::ATTR_STRIDE as usize;
         let positions: Vec<[f32; 3]> = data.vertices.iter().map(|v| v.position).collect();
         // The builder's attribute records (`helio_vg_format::attr_record`), as the virtual-geometry build feeds it.
@@ -442,7 +524,7 @@ mod deriving {
         }
         let grouped = helio_vg_build::group_parts(
             &helio_vg_build::MeshInput { positions: &positions, attributes: &attributes, attribute_stride: stride, indices, tri_material: &triangle_material },
-            &helio_vg_build::PartsOptions::default(),
+            &helio_vg_build::PartsOptions::plant_source(),
         );
         let grouping = from_mesh::Grouping {
             instances: grouped.instances.iter().enumerate().map(|(i, instance)| (instance.proto, grouped.placement(i))).collect(),
@@ -456,26 +538,121 @@ mod deriving {
             .map(|(v, record)| SourceVertex { position: v.position, normal: helio_vg_format::VertexAttr::decode(record).map_or([0.0; 3], |a| a.normal), uv: v.tex_coords0 })
             .collect();
         let triangles: Vec<[u32; 3]> = indices.chunks_exact(3).map(|t| [t[0], t[1], t[2]]).collect();
-        let material = |section: usize, slot: Option<&MeshMaterialSlot>| {
+        let material = |section: usize, slot: usize| {
+            let (slot, drawn) = (data.slots.get(slot), surfaces.get(slot).cloned().unwrap_or_default());
             let surface = slot.map(|s| s.surface.clone()).unwrap_or_default();
-            let foliage = surface.alpha_cutoff.is_some() || surface.double_sided;
+            let alpha_cutoff = drawn.alpha_cutoff.or(surface.alpha_cutoff);
+            let foliage = alpha_cutoff.is_some() || surface.double_sided;
             SourceMaterial {
                 name: slot.map(|s| s.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| format!("section {section}")),
                 role: if foliage { MaterialRole::Foliage } else { MaterialRole::Solid },
                 albedo: String::new(),
-                base_color: [surface.base_color[0], surface.base_color[1], surface.base_color[2]],
-                alpha_cutoff: surface.alpha_cutoff,
+                base_color: drawn.base_color.unwrap_or([surface.base_color[0], surface.base_color[1], surface.base_color[2]]),
+                alpha_cutoff,
                 two_sided: surface.double_sided,
+                opacity: drawn.opacity,
             }
         };
         let materials: Vec<SourceMaterial> = if data.sections.is_empty() {
-            vec![material(0, data.slots.first())]
+            vec![material(0, 0)]
         } else {
-            data.sections.iter().enumerate().map(|(i, s)| material(i, data.slots.get(s.material_slot as usize))).collect()
+            data.sections.iter().enumerate().map(|(i, s)| material(i, s.material_slot as usize)).collect()
         };
         let flat = FlatMesh { vertices: &vertices, triangles: &triangles, triangle_material: &triangle_material };
         let (source, stats) = from_mesh::source_from_mesh(&flat, materials, &grouping).map_err(|e| e.to_string())?;
         Ok(Instanced { source, stats, vertices, triangles, triangle_material })
+    }
+
+    /// What a slot's material draws, as far as the cook reads it.
+    #[derive(Clone, Debug, Default)]
+    struct Surface {
+        /// Its base colour texture's mean where it is there; `None`: the slot's imported colour stands.
+        base_color: Option<[f32; 3]>,
+        alpha_cutoff: Option<f32>,
+        opacity: Option<Opacity>,
+    }
+
+    /// Each slot's material as it is drawn: the same on every run, for the mesh's own slots (a placed plant's
+    /// override may cut differently; its colour variants do not). Every file read goes to `stamp.read`, a cut-out
+    /// that could not be read to `stamp.uncut`.
+    fn surfaces(project: &Path, data: &MeshData<'_>, stamp: &mut DerivedStamp) -> Vec<Surface> {
+        use helio_mats::asset::{MaterialPayload, MATERIAL_ASSET_KIND};
+        let mut read = |path: &Path| {
+            if let Some((bytes, modified)) = mesh_stat(path).filter(|_| !stamp.read.iter().any(|f| f.path == path)) {
+                stamp.read.push(ReadFile { path: path.to_path_buf(), bytes, modified });
+            }
+        };
+        let mut textures: std::collections::HashMap<PathBuf, Result<Texture, String>> = std::collections::HashMap::new();
+        data.slots
+            .iter()
+            .map(|slot| {
+                if slot.material_asset.is_empty() {
+                    return Surface::default();
+                }
+                read(&project.join(&slot.material_asset).join(helio_mats::asset::SHADER_GRAPH_FILE));
+                let mut whole = |why: String| {
+                    let line = format!("{}: {why}", slot.material_asset);
+                    if !stamp.uncut.contains(&line) {
+                        stamp.uncut.push(line);
+                    }
+                };
+                let still = match helio_component::asset_component::load_asset_now(MATERIAL_ASSET_KIND, &slot.material_asset).map(|p| p.downcast::<MaterialPayload>()) {
+                    Ok(Ok(material)) => material.0.still(&slot.surface),
+                    Ok(Err(_)) => None,
+                    Err(error) => {
+                        whole(format!("it did not load ({error})"));
+                        None
+                    }
+                };
+                let Some(still) = still else { return Surface::default() };
+                let Some(path) = still.texture else {
+                    return Surface { base_color: Some(still.tint), ..Surface::default() };
+                };
+                read(&path);
+                let texture = textures.entry(path.clone()).or_insert_with(|| {
+                    let bytes = engine_fs::virtual_fs::read_file(&path).map_err(|e| e.to_string())?;
+                    let image = image::load_from_memory(&bytes).map_err(|e| e.to_string())?.to_rgba8();
+                    Ok(Texture::from_srgb8(image.as_raw(), image.width(), image.height(), helio_clade_format::source::MAX_OPACITY_SIDE))
+                });
+                let texture = match texture {
+                    Ok(texture) => texture,
+                    Err(error) => {
+                        if still.alpha_cutoff.is_some() {
+                            whole(format!("{} is not read ({error})", path.display()));
+                        }
+                        return Surface { alpha_cutoff: still.alpha_cutoff, ..Surface::default() };
+                    }
+                };
+                let (mean, mut opacity) = from_mesh::surface_of(texture, still.alpha_cutoff);
+                if opacity.is_some() && still.transform != helio_mats::TextureTransform::IDENTITY {
+                    whole("its cut-out is moved or tiled over the mesh's uvs".into());
+                    opacity = None;
+                }
+                Surface { base_color: Some(std::array::from_fn(|k| mean[k] * still.tint[k])), alpha_cutoff: still.alpha_cutoff, opacity }
+            })
+            .collect()
+    }
+
+    /// The materials assigned to the mesh's slots whose graph reads the second uv set (`frag_uv1`), when the
+    /// mesh has one: a set of one value holds nothing.
+    fn second_uv_materials(project: &Path, data: &MeshData<'_>) -> Vec<String> {
+        let first = data.vertices.first().map(PackedVertex::lightmap_uv);
+        if data.vertices.iter().all(|v| Some(v.lightmap_uv()) == first) {
+            return Vec::new();
+        }
+        let mut found: Vec<String> = data
+            .slots
+            .iter()
+            .filter(|slot| !slot.material_asset.is_empty())
+            .filter(|slot| {
+                let graph = project.join(&slot.material_asset).join(helio_mats::asset::SHADER_GRAPH_FILE);
+                engine_fs::virtual_fs::read_file(&graph).is_ok_and(|bytes| bytes.windows(10).any(|w| w == b"\"frag_uv1\""))
+            })
+            .map(|slot| slot.material_asset.clone())
+            .collect();
+        found.sort();
+        found.dedup();
+        found
     }
 
     fn stamp_path(derived: &Path) -> PathBuf {
@@ -511,7 +688,7 @@ mod deriving {
             tracing::warn!("clade: the failure of {name} is not recorded ({error}); it is derived again next session");
         }
         tracing::error!("clade: {name} has no derived Clade: {reason}");
-        report_derivation(name, Some(&reason));
+        report_derivation(name, Some(&reason), &[], &[]);
         reason
     }
 
@@ -528,10 +705,12 @@ mod deriving {
         };
         let derived = derived_path(project, mesh);
         let (mesh_bytes, mesh_modified) = mesh_stat(mesh).unwrap_or((0, 0));
-        let stamp = DerivedStamp { derive_revision: DERIVE_REVISION, cook_revision: COOK_REVISION, mesh_bytes, mesh_modified, mesh_hash, source_hash: 0, failure: None };
+        let mut stamp = DerivedStamp { derive_revision: DERIVE_REVISION, cook_revision: COOK_REVISION, mesh_bytes, mesh_modified, mesh_hash, source_hash: 0, failure: None, second_uv: second_uv_materials(project, data), uncut: Vec::new(), read: Vec::new() };
         let started = std::time::Instant::now();
+        phase("Reading the materials' cut-outs");
+        let surfaces = surfaces(project, data, &mut stamp);
         phase("Grouping the mesh into repeated pieces");
-        let Instanced { source, stats, vertices, triangles, triangle_material } = match instanced(data) {
+        let Instanced { source, stats, vertices, triangles, triangle_material } = match instanced(data, &surfaces) {
             Ok(made) => made,
             Err(reason) => return Err(refuse(&derived, name, stamp, format!("The mesh could not be made a plant source: {reason}"))),
         };
@@ -582,7 +761,7 @@ mod deriving {
         if let Some(folder) = derived.parent() {
             engine_fs::disk_budget::enforce(folder, &CACHE);
         }
-        report_derivation(name, None);
+        report_derivation(name, None, &stamp.second_uv, &stamp.uncut);
         tracing::info!(
             "clade: {name} derived in {:.1} s: {} triangles as {} prototypes and {} placements ({} stored), within the floor at all {} cameras -> {}",
             started.elapsed().as_secs_f32(),
@@ -603,12 +782,12 @@ mod deriving {
         let derived = derived_path(project, mesh);
         // The same mesh bytes under a new modification time: the stamp is brought up to date, nothing is made again.
         if let (Some(stamp), Some((mesh_bytes, mesh_modified))) = (read_stamp(&derived), mesh_stat(mesh)) {
-            if stamp.of_this_build() && stamp.mesh_hash == mesh_hash && (stamp.failure.is_some() || engine_fs::virtual_fs::exists(&derived).unwrap_or(false)) {
+            if stamp.of_this_build() && stamp.mesh_hash == mesh_hash && stamp.read.iter().all(ReadFile::is_unchanged) && (stamp.failure.is_some() || engine_fs::virtual_fs::exists(&derived).unwrap_or(false)) {
                 let stamp = DerivedStamp { mesh_bytes, mesh_modified, ..stamp };
                 write_stamp(&derived, &stamp)?;
                 return match stamp.failure {
                     Some(reason) => {
-                        report_derivation(name, Some(&reason));
+                        report_derivation(name, Some(&reason), &[], &[]);
                         Err(reason)
                     }
                     None => Ok(()),
@@ -720,7 +899,7 @@ mod tests {
     fn stamp_of(mesh: &Path, failure: Option<&str>) -> DerivedStamp {
         let (mesh_bytes, mesh_modified) = mesh_stat(mesh).unwrap();
         let (derive_revision, cook_revision) = revisions();
-        DerivedStamp { derive_revision, cook_revision, mesh_bytes, mesh_modified, mesh_hash: 7, source_hash: 9, failure: failure.map(str::to_owned) }
+        DerivedStamp { derive_revision, cook_revision, mesh_bytes, mesh_modified, mesh_hash: 7, source_hash: 9, failure: failure.map(str::to_owned), second_uv: Vec::new(), uncut: Vec::new(), read: Vec::new() }
     }
 
     fn write_stamp(derived: &Path, stamp: &DerivedStamp) {
@@ -748,14 +927,14 @@ mod tests {
 
     #[test]
     fn a_stamp_round_trips_and_anything_else_is_no_stamp() {
-        let ok = DerivedStamp { derive_revision: 3, cook_revision: 4, mesh_bytes: 1 << 40, mesh_modified: u128::from(u64::MAX) * 3, mesh_hash: 0xdead_beef_0000_0001, source_hash: 2, failure: None };
+        let ok = DerivedStamp { derive_revision: 3, cook_revision: 4, mesh_bytes: 1 << 40, mesh_modified: u128::from(u64::MAX) * 3, mesh_hash: 0xdead_beef_0000_0001, source_hash: 2, failure: None, second_uv: vec!["materials/leaf.material".into()], uncut: vec!["materials/leaf.material: it did not load (no such file)".into()], read: vec![ReadFile { path: "a folder/leaf.png".into(), bytes: 12, modified: 34 }] };
         assert_eq!(DerivedStamp::decode(&ok.encode()), Some(ok.clone()));
         let failed = DerivedStamp { source_hash: 0, failure: Some("outside the floor at 3 of 48 cameras; worst at yaw 45".into()), ..ok.clone() };
         assert_eq!(DerivedStamp::decode(&failed.encode()), Some(failed.clone()));
         // A reason is one line, and bounded.
         let long = DerivedStamp { failure: Some(format!("first\nsecond {}", "x".repeat(5000))), ..ok.clone() };
         let text = long.encode();
-        assert!(text.len() < MAX_STAMP_BYTES && text.lines().count() == 5);
+        assert!(text.len() < MAX_STAMP_BYTES && text.lines().count() == 8);
         assert!(DerivedStamp::decode(&text).unwrap().failure.unwrap().starts_with("first second x"));
         for damaged in ["", "clade-derived 2\n", "clade-derived 1\nrevisions 1\n", ok.encode().replace("mesh ", "mash ").as_str(), format!("{}more\n", ok.encode()).as_str()] {
             assert_eq!(DerivedStamp::decode(damaged), None, "{damaged:?}");
@@ -784,6 +963,15 @@ mod tests {
         write_stamp(&source.path, &stamp_of(&mesh, Some("outside the floor at 2 of 48 cameras")));
         assert_eq!(source_in(&dir, &mesh, name).state, SourceState::Failed("outside the floor at 2 of 48 cameras".into()));
         assert_eq!(derive_failure(name).as_deref(), Some("outside the floor at 2 of 48 cameras"));
+        // So does a changed file of its materials, in a build that can derive.
+        let leaf = dir.join("leaf.png");
+        std::fs::write(&leaf, b"leaf").unwrap();
+        let (bytes, modified) = mesh_stat(&leaf).unwrap();
+        write_stamp(&source.path, &DerivedStamp { read: vec![ReadFile { path: leaf.clone(), bytes, modified }], ..stamp_of(&mesh, None) });
+        assert_eq!(derived_state(&dir, &mesh), SourceState::Ready);
+        std::fs::write(&leaf, b"another leaf").unwrap();
+        assert_eq!(derived_state(&dir, &mesh), if cfg!(feature = "prepare") { SourceState::Missing } else { SourceState::Ready });
+        write_stamp(&source.path, &stamp_of(&mesh, None));
         // A changed mesh makes either stale.
         std::fs::write(&mesh, b"a larger mesh").unwrap();
         assert_eq!(derived_state(&dir, &mesh), SourceState::Missing);
@@ -881,8 +1069,8 @@ mod tests {
             assert_eq!(derived, derived_path(&dir, &mesh));
             let bytes = std::fs::read(&derived).unwrap();
             let source = PlantSource::decode(&bytes).unwrap();
-            // The tetrahedron once, the leaf prototype once a leaf; a material a section, by what its surface is.
-            assert_eq!((source.prototypes.len(), source.placements.len(), source.drawn_triangles(), source.stored_triangles()), (2, 6, 14, 6));
+            // One prototype: the tetrahedron, and the leaf kept once and placed five times in it; a material a section.
+            assert_eq!((source.prototypes.len(), source.placements.len(), source.drawn_triangles(), source.stored_triangles()), (1, 1, 14, 6));
             assert_eq!(source.materials.iter().map(|m| (m.name.as_str(), m.role)).collect::<Vec<_>>(), [("bark", MaterialRole::Solid), ("leaf", MaterialRole::Foliage)]);
             // The cooked plant is the preparer's own (its key), so the preparer does not cook it again.
             let store = Store::of(&derived, Some(&dir));
