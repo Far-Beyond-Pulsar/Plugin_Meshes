@@ -72,6 +72,7 @@ mod shadow_proxies;
 mod snippets;
 #[cfg(feature = "gpu")]
 pub mod stats;
+pub mod vg_cost;
 
 pub use asset_types::{MeshUpload, PackedVertex, SectionedMeshUpload, SkinVertex};
 #[cfg(feature = "gpu")]

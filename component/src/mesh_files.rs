@@ -106,6 +106,7 @@ fn convert_model(path: &Path) -> Option<crate::mesh_cache::MeshAssetUpload> {
         load_textures: false,
         repair_stretched_uvs: false,
         rig_node_animations: false,
+        ..Default::default()
     };
     let scene = helio_asset_compat::load_scene_file_with_config(path, cfg).ok()?;
     crate::mesh_cache::mesh_asset_from_converted_scene(scene)

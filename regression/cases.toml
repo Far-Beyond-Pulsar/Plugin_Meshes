@@ -285,3 +285,68 @@ frames = "f_*.png"
 [[case.metric]]
 type = "temporal"
 frames = "f_*.png"
+
+# Clade (instanced plant parts). The executable is the engine's own renderer over
+# one stored foliage layer (Pulsar `plugins/installed/examples/clade_regress.rs`).
+# The plant is a small tree generated and cooked in the run (no asset is stored:
+# `plugins/installed/tests/common/clade_plant.rs`; `clade_regress_fixture.rs` holds
+# that it cooks to the same bytes every time), there is no wind, the camera is not
+# jittered and the step is fixed.
+
+[[case]]
+name = "clade_stored_stand"
+guards = """
+A stored layer drawing its near tree as a Clade, at four cameras: just past the
+hand-over (the impostor alone), inside the hand-over's dissolve (real parts and
+impostor together), at a quarter of the hand-over (real parts), and straight up
+into the crown. Catches a near plant with no leaves or no trunk, parts placed or
+oriented wrongly, a material mapped onto the wrong section, a hand-over that
+pops, doubles or leaves a hole, and flicker in the parts. The run itself fails
+where the subject is not drawn as parts at a near camera, or is at the far one.
+It does not judge Clade against the full mesh (the CPU fidelity harness does),
+and its tree is not one of the scanned species."""
+exe = "clade_regress"
+package = "installed_plugins"
+example = true
+timeout_s = 900
+env = { HELIO_CLADE_PROJECT = "{out}/project", HELIO_CLADE_CAPTURE = "{out}" }
+
+[[case.metric]]
+type = "image"
+id = "far"
+frames = "far_*.png"
+
+[[case.metric]]
+type = "temporal"
+id = "far_temporal"
+frames = "far_*.png"
+
+[[case.metric]]
+type = "image"
+id = "band"
+frames = "band_*.png"
+
+[[case.metric]]
+type = "temporal"
+id = "band_temporal"
+frames = "band_*.png"
+
+[[case.metric]]
+type = "image"
+id = "near"
+frames = "near_*.png"
+
+[[case.metric]]
+type = "temporal"
+id = "near_temporal"
+frames = "near_*.png"
+
+[[case.metric]]
+type = "image"
+id = "under"
+frames = "under_*.png"
+
+[[case.metric]]
+type = "temporal"
+id = "under_temporal"
+frames = "under_*.png"

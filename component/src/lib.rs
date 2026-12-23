@@ -101,6 +101,8 @@ mod settings_findings;
 #[cfg(feature = "gpu")]
 mod shared_blas;
 #[cfg(feature = "gpu")]
+mod small_vg_findings;
+#[cfg(feature = "gpu")]
 pub mod skin_cache;
 #[cfg(feature = "gpu")]
 pub mod vg_settings;

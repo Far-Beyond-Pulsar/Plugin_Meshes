@@ -4,6 +4,7 @@
 //! service (`asset_import::ImporterRegistration`).
 
 pub mod gltf_extras;
+pub mod instances;
 pub mod rig;
 pub mod settings;
 pub mod spec_gloss;
@@ -52,7 +53,14 @@ impl Importer for ModelImporter {
         previous: &Previous,
     ) -> Result<Imported, String> {
         let settings = Settings::read(options);
-        let scene = mesh_cache::load_model_scene(source, options)?;
+        // A USD source says which meshes are instances of one another. Keeping
+        // that is opt-in, since no level can place the list yet.
+        let usd = source
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.to_ascii_lowercase().starts_with("usd"));
+        let keep = usd && settings.keep_instances && !settings.combine_meshes;
+        let scene = mesh_cache::load_import_scene(source, options, keep)?;
         // A rigged model becomes a linked skeleton, skeletal mesh and
         // animations; anything else is the static mesh it always was.
         if !scene.rigs.is_empty() {
@@ -68,7 +76,9 @@ impl Importer for ModelImporter {
                 );
             }
             let surfaces = surfaces_of(&scene, source, asset, settings);
-            if scene.parts.len() > 1 && !settings.combine_meshes {
+            if !scene.instances.is_empty()
+                || (scene.parts.len() > 1 && !settings.combine_meshes)
+            {
                 return import_parts(&scene, source, asset, previous, surfaces);
             }
             mesh_cache::write_static_mesh(scene, asset).map(|asset| Imported {
@@ -131,7 +141,8 @@ pub fn assign_default_materials(
 /// A source with several meshes becomes one `.mesh` per mesh, named
 /// `<model>_<mesh>.mesh` beside where the single mesh would have gone. The
 /// first is the import's primary asset and the rest are recorded as outputs
-/// named for the mesh they came from.
+/// named for the mesh they came from. A source with instances also gets the
+/// list of their placements ([`instances`]).
 fn import_parts(
     scene: &helio_asset_compat::ConvertedScene,
     source: &Path,
@@ -156,7 +167,7 @@ fn import_parts(
                 .collect(),
         })
         .collect();
-    let outputs = written
+    let mut outputs: Vec<ImportOutput> = written
         .iter()
         .skip(1)
         .map(|part| ImportOutput {
@@ -167,6 +178,17 @@ fn import_parts(
             source_skin: None,
         })
         .collect();
+    if !scene.instances.is_empty() {
+        let path = dir.join(format!("{stem}.{}", instances::EXTENSION));
+        instances::write(&path, &written, &scene.instances)?;
+        outputs.push(ImportOutput {
+            path: asset_import::db::relative_key(previous.project_root, &path),
+            kind: instances::OUTPUT_KIND.to_string(),
+            id: None,
+            source_name: None,
+            source_skin: None,
+        });
+    }
     Ok(Imported {
         asset: written[0].path.clone(),
         outputs,
@@ -260,6 +282,13 @@ fn surfaces_of(
         .and_then(|stem| stem.to_str())
         .unwrap_or_default();
     let only_surface = scene.material_sources.len() == 1;
+    // A USD says sidedness on the mesh, which the loader gives the material
+    // that mesh draws. FBX and OBJ cannot say it, and a glTF's is among its
+    // constants.
+    let states_sidedness = source
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.to_ascii_lowercase().starts_with("usd"));
     scene
         .material_sources
         .iter()
@@ -291,6 +320,10 @@ fn surfaces_of(
                     })
                     .collect(),
                 factors: None,
+                double_sided: states_sidedness
+                    && scene.materials.get(slot).is_some_and(|material| {
+                        material.gpu.flags & helio_mats::FLAG_DOUBLE_SIDED != 0
+                    }),
             };
             if complete {
                 let extras = document
@@ -530,6 +563,62 @@ mod tests {
             .find(|image| image.role == SourceImageRole::BaseColor)
             .expect("the embedded base colour image is wired");
         assert!(base.path.is_file(), "{}", base.path.display());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod sidedness_tests {
+    use super::*;
+
+    /// Two meshes bound to one material, one of them double sided.
+    const LEAVES: &str = r#"#usda 1.0
+def Material "Leaf" {}
+def Mesh "Front" {
+    point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+    int[] faceVertexCounts = [3]
+    int[] faceVertexIndices = [0, 1, 2]
+    uniform bool doubleSided = 1
+    rel material:binding = </Leaf>
+}
+def Mesh "Back" {
+    point3f[] points = [(0, 0, 1), (1, 0, 1), (0, 1, 1)]
+    int[] faceVertexCounts = [3]
+    int[] faceVertexIndices = [0, 1, 2]
+    rel material:binding = </Leaf>
+}
+"#;
+
+    #[test]
+    fn a_usd_meshs_sidedness_reaches_its_slot_and_surface() {
+        let dir = std::env::temp_dir().join(format!("pulsar_usd_sided_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("leaves.usda");
+        std::fs::write(&source, LEAVES).unwrap();
+        let previous = Previous {
+            project_root: &dir,
+            outputs: &[],
+        };
+        let imported = ModelImporter
+            .import(
+                &source,
+                &dir.join("leaves.mesh"),
+                &OptionValues::new(),
+                &previous,
+            )
+            .unwrap();
+
+        assert_eq!(imported.parts.len(), 2);
+        for part in &imported.parts {
+            let front = part.asset.to_string_lossy().contains("Front");
+            let bytes = std::fs::read(&part.asset).unwrap();
+            let (mesh, _) = mesh_cache::decode_asset(&bytes).unwrap();
+            assert_eq!(mesh.material_slots[0].surface.double_sided, front);
+            let slot = part.slots[0].expect("the mesh has a material");
+            let surface = imported.surfaces.iter().find(|s| s.slot == slot).unwrap();
+            assert_eq!(surface.double_sided, front, "{}", surface.name);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

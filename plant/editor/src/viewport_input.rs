@@ -56,6 +56,21 @@ const TIP: (f32, f32) = (-1.45, 0.25);
 const ZOOM_PER_WHEEL: f32 = 0.002;
 const NEAREST: f64 = 0.3;
 
+/// How the camera changed, which decides whether the renderers keep their temporal history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Change {
+    /// Continuous motion (orbit drag, zoom, fly, pan, a reframing as the pane resizes): the history is reprojected.
+    Step,
+    /// Straight to another view (an arrow key's eighth turn, F): the history starts over.
+    Cut,
+}
+
+impl Change {
+    pub fn is_cut(self) -> bool {
+        self == Self::Cut
+    }
+}
+
 /// The capture a button press starts. `None` for the left button, which turns the plant.
 pub fn capture_for(button: Button, shift: bool) -> Capture {
     match button {
@@ -335,6 +350,11 @@ mod tests {
             r.zoom(pivot, 100.0);
         }
         assert!(r.eye[2] >= NEAREST - 1e-6);
+    }
+
+    #[::core::prelude::v1::test]
+    fn only_a_jump_to_another_view_is_a_cut() {
+        assert!(Change::Cut.is_cut() && !Change::Step.is_cut());
     }
 
     #[::core::prelude::v1::test]

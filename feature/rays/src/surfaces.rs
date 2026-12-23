@@ -17,12 +17,20 @@
 //! stream the whole material (normal maps, ORM, specular anti-aliasing at
 //! the footprint). A program still runs at `Diffuse` (a graph's base colour
 //! is the graph's), its unread inputs compiled away.
+//!
+//! **Stand-ins.** While a program compiles, or where it never will, its hits
+//! take the table-driven evaluation (the row's factors and textures). A
+//! stream that is exact (`helio_frame_api::rays::exact`, the reference path
+//! tracer's) is answered short on such a frame instead
+//! ([`Unevaluated`]), and the pass reports why.
 
 use std::sync::Arc;
 
 use helio_core::{PassContext, PrepareContext, RenderPass, ResourceKey, Result as HelioResult};
-use helio_frame_api::rays::stream::{Stream, SurfaceDetail, TracerId};
-use helio_mats::compute::{MaterialDispatch, MaterialKernel, MaterialKernels, MaterialPoints};
+use helio_frame_api::rays::stream::{Answers, Stream, SurfaceDetail, TracerId};
+use helio_mats::compute::{
+    MaterialDispatch, MaterialKernel, MaterialKernels, MaterialPoints, MaterialPrograms,
+};
 use helio_mats::{MaterialTextureBindings, SharedTemplateRegistry};
 
 use crate::{storage, StreamBindings};
@@ -155,6 +163,37 @@ pub struct MeshHitScene<'a> {
     pub skinned: Option<&'a wgpu::Buffer>,
 }
 
+/// Why hits of an exact evaluation would not take their own material this
+/// frame ([`MeshHitSurfaces::set_programs`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unevaluated {
+    /// Programs not ready yet: `programs` of them, `waiting` of those for a
+    /// material graph whose source is not registered.
+    Pending { programs: usize, waiting: usize },
+    /// A program that will never be ready, and why.
+    Never(String),
+}
+
+impl Unevaluated {
+    /// The pass's line for a host ([`RenderPass::diagnostics`]): a warning
+    /// where waiting may not end it.
+    fn report(&self) -> String {
+        match self {
+            Self::Never(why) => format!(
+                "WARNING: The reference path tracer adds nothing to its image: a mesh material \
+                 cannot be evaluated at its ray hits ({why})."
+            ),
+            Self::Pending { waiting, .. } if *waiting > 0 => format!(
+                "WARNING: The reference path tracer adds nothing to its image while {waiting} \
+                 material graph(s) of the traced meshes are not registered."
+            ),
+            Self::Pending { programs, .. } => format!(
+                "The reference path tracer waits for {programs} material program(s) to compile."
+            ),
+        }
+    }
+}
+
 /// One stream's surface passes: its material evaluation and its bind groups,
 /// made when their inputs change.
 pub struct MeshHitSurfaces {
@@ -164,6 +203,8 @@ pub struct MeshHitSurfaces {
     /// x: the tracer's id, y: the frame.
     frame: wgpu::Buffer,
     inputs: Option<(Vec<wgpu::Buffer>, wgpu::BindGroup, wgpu::BindGroup)>,
+    /// [`Self::exact`].
+    exact: bool,
 }
 
 impl MeshHitSurfaces {
@@ -187,6 +228,43 @@ impl MeshHitSurfaces {
                 mapped_at_creation: false,
             }),
             inputs: None,
+            exact: false,
+        }
+    }
+
+    /// Exact surfaces (`helio_frame_api::rays::exact`): every ready program
+    /// takes a bin whatever hits it had last frame (the points differ from
+    /// frame to frame, so last frame's counts say nothing), and
+    /// [`Self::set_programs`] says what is not ready.
+    pub fn exact(mut self) -> Self {
+        self.exact = true;
+        self.dispatch.bin_every_program();
+        self
+    }
+
+    /// Takes this frame's programs
+    /// ([`MaterialDispatch::set_programs`]). Of an [`Self::exact`]
+    /// evaluation, returns what keeps a hit of one of them from its own
+    /// material this frame.
+    pub fn set_programs(
+        &mut self,
+        device: &wgpu::Device,
+        programs: Option<&MaterialPrograms>,
+        write: impl FnOnce(&wgpu::Buffer, u64, &[u8]),
+    ) -> Option<Unevaluated> {
+        // Asked before the bins are made: a program counted ready here has
+        // its bin below.
+        let outstanding = programs
+            .filter(|_| self.exact)
+            .map(|programs| self.programs.kernels.outstanding(device, programs));
+        self.dispatch.set_programs(device, programs, write);
+        match outstanding? {
+            Ok(0) => None,
+            Ok(programs) => Some(Unevaluated::Pending {
+                programs,
+                waiting: self.dispatch.programs_waiting(),
+            }),
+            Err(why) => Some(Unevaluated::Never(why)),
         }
     }
 
@@ -295,6 +373,10 @@ pub struct MeshHitSurfacePass {
     name: &'static str,
     reads: &'static [&'static str],
     writes: &'static [&'static str],
+    /// The stream's answers, where it is exact ([`Self::exact`]).
+    answers: Option<Arc<Answers>>,
+    /// This frame's [`Unevaluated`].
+    unevaluated: Option<Unevaluated>,
 }
 
 impl MeshHitSurfacePass {
@@ -316,7 +398,18 @@ impl MeshHitSurfacePass {
             writes: helio_frame_api::static_names(&stream.surfaces.into_iter().collect::<Vec<_>>()),
             stream,
             surfaces,
+            answers: None,
+            unevaluated: None,
         }
+    }
+
+    /// Of an exact stream (`helio_frame_api::rays::exact`): a frame on which
+    /// a program is not ready is marked short in `answers`
+    /// (`stream::answers`), and the pass reports why.
+    pub fn exact(mut self, answers: Arc<Answers>) -> Self {
+        self.surfaces = self.surfaces.exact();
+        self.answers = Some(answers);
+        self
     }
 }
 
@@ -342,16 +435,30 @@ impl RenderPass for MeshHitSurfacePass {
         LIST
     }
 
+    fn diagnostics(&self) -> Option<String> {
+        self.unevaluated.as_ref().map(Unevaluated::report)
+    }
+
+    fn on_leave(&mut self, _device: &wgpu::Device) {
+        self.unevaluated = None;
+    }
+
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
         self.surfaces.write_frame(ctx.frame_num, |buffer, bytes| {
             ctx.write_buffer(buffer, 0, bytes)
         });
         let programs = ctx.scene_buffers.payload(&helio_mesh_api::RAY_PROGRAMS);
-        self.surfaces.dispatch().set_programs(
-            ctx.device,
-            programs.as_deref(),
-            |buffer, offset, bytes| ctx.write_buffer(buffer, offset, bytes),
-        );
+        let unevaluated =
+            self.surfaces
+                .set_programs(ctx.device, programs.as_deref(), |buffer, offset, bytes| {
+                    ctx.write_buffer(buffer, offset, bytes)
+                });
+        if let Some(Unevaluated::Never(why)) = &unevaluated {
+            if self.unevaluated != unevaluated {
+                log::warn!("{}: {why}: the reference adds nothing", self.name);
+            }
+        }
+        self.unevaluated = unevaluated;
         Ok(())
     }
 
@@ -386,6 +493,11 @@ impl RenderPass for MeshHitSurfacePass {
             }
             _ => None,
         };
+        if scene.is_some() && self.unevaluated.is_some() {
+            if let Some(answers) = &self.answers {
+                answers.short();
+            }
+        }
         let materials = pool(helio_mats::MATERIALS.key()).zip(
             ctx.registry
                 .get::<MaterialTextureBindings<'_>>(helio_mats::material_textures()),
