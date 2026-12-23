@@ -82,8 +82,8 @@ struct Globals {
 @group(0) @binding(7) var sky_radiance: texture_3d<f32>;
 @group(0) @binding(8) var sky_radiance_sampler: sampler;
 // The opaque scene's depth (the frame's depth, attached read-only): how far
-// the scene behind a glass surface is.
-@group(0) @binding(9) var scene_depth: texture_depth_2d;
+// the scene behind a glass surface is, and behind a card that fades into it.
+@group(0) @binding(9) var scene_depth: texture_depth_2d; // RADIANT_SCENE_DEPTH: for graph depth_behind nodes
 // The nearest back face of the transparent surfaces at each pixel (the pass
 // draws their back faces first, `TransparentPass`): where light that entered
 // a glass body at a front face leaves it again, so a hollow vase is crossed

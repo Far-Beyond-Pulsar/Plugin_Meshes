@@ -22,6 +22,10 @@ fn validate(name: &str, source: &str) {
 /// module-scope declaration and a body over the template's locals.
 const GRAPH: &str = "/*RADIANT_GRAPH_DECLARATIONS*/\nfn graph_tint() -> vec3<f32> { return vec3<f32>(0.5, 0.7, 1.0); }\n/*RADIANT_GRAPH_BODY*/\nalbedo = vec4<f32>(graph_tint(), 0.4);\nalpha = 0.4;\nmaterial_graph_transmission = 0.5;\nroughness = 0.1;\n";
 
+/// A card that fades where it meets the scene, as the `depth_behind` node
+/// compiles: the graph function sees the pixel as `frag_coord`.
+const FADE: &str = "/*RADIANT_GRAPH_DECLARATIONS*/\nfn graph_fade(frag_coord: vec4<f32>) -> f32 { return clamp(material_depth_behind(frag_coord) / 2.0, 0.0, 1.0); }\n/*RADIANT_GRAPH_BODY*/\nalpha = graph_fade(input.clip_position);\n";
+
 #[test]
 fn the_transparent_program_composes_with_every_template_and_validates() {
     let mut registry = RadiantTemplateRegistry::new();
@@ -43,7 +47,11 @@ fn the_transparent_program_composes_with_every_template_and_validates() {
                 let template = registry.get(class).unwrap();
                 // A graph material's class is its own (custom), which shades
                 // with class 0, its graph composed in.
-                let graphs: &[&str] = if class == 0 { &["", GRAPH] } else { &[""] };
+                let graphs: &[&str] = if class == 0 {
+                    &["", GRAPH, FADE]
+                } else {
+                    &[""]
+                };
                 for graph in graphs.iter().copied() {
                     for mode in [
                         helio_mats::MaterialBindingMode::BindingArray,
@@ -61,11 +69,15 @@ fn the_transparent_program_composes_with_every_template_and_validates() {
                             binding,
                             role,
                         );
+                        assert_eq!(
+                            source.contains("fn material_depth_behind("),
+                            graph == FADE,
+                            "only a graph that reads it carries it"
+                        );
                         validate(
                             &format!(
-                                "transparent {role:?} / {} shadows {shadows:?} graph {} {mode:?}",
+                                "transparent {role:?} / {} shadows {shadows:?} {mode:?} graph {graph}",
                                 template.name,
-                                !graph.is_empty()
                             ),
                             &source,
                         );
