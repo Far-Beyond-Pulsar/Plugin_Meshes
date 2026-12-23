@@ -938,7 +938,7 @@ impl WorldRayScene {
                         let changed: HashSet<_> = materials.into_iter().collect();
                         for entity in &changed {
                             self.surfaces.remove(entity);
-                            *self.material_revisions.entry(*entity).or_default() += 1;
+                            revise(&mut self.material_revisions, world, *entity);
                         }
                         for (mesh, entry) in &self.entries {
                             if let Ok(traced) = &entry.state {
@@ -2261,7 +2261,7 @@ impl WorldRayScene {
             return;
         }
         for entity in &changed {
-            *self.material_revisions.entry(*entity).or_default() += 1;
+            revise(&mut self.material_revisions, world, *entity);
         }
         for (mesh, entry) in &self.entries {
             let users = match &entry.state {
@@ -2488,6 +2488,16 @@ fn segments_of(sections: &[(MeshSectionDraw, Entity, Surface)]) -> Vec<(u32, u32
             )
         })
         .collect()
+}
+
+/// A material changed: the emitting shapes made with it are baked again. One
+/// that left the world has no shapes to come, and no revision to keep.
+fn revise(revisions: &mut HashMap<Entity, u64>, world: &World, material: Entity) {
+    if world.is_alive(material) {
+        *revisions.entry(material).or_default() += 1;
+    } else {
+        revisions.remove(&material);
+    }
 }
 
 /// An entity as a key's bits (index and generation).
