@@ -61,7 +61,7 @@ fn all_modules_validate_with_all_capabilities() {
 #[test]
 fn entry_points_exist() {
     let expect = [
-        ("vg_hw_raster", vec!["vs_main", "fs_main"]),
+        ("vg_hw_raster", vec!["vs_main", "fs_main", "vs_solid", "fs_solid"]),
         ("vg_sw_raster", vec!["sw_raster_main"]),
         ("vg_sw_bin", vec!["sw_bin_main"]),
         ("vg_tile_raster", vec!["tile_raster_main"]),

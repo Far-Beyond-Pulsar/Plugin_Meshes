@@ -599,6 +599,7 @@ fn add_run(
             chain_clip: chained,
             impostor_switch: impostors,
             row_dissolve: between.as_ref().is_some_and(|between| between.fades),
+            composed: run.composed_parts().is_some(),
             ..VgRasterConfig::default()
         },
         run,

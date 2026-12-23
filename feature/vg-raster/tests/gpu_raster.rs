@@ -349,11 +349,18 @@ fn run_counting(
     force_fallback: bool,
     count_tiles: bool,
 ) -> Output {
-    let cfg = VgRasterConfig {
-        force_tile_fallback: force_fallback,
-        count_tiles,
-        ..Default::default()
-    };
+    run_with(
+        g,
+        s,
+        VgRasterConfig {
+            force_tile_fallback: force_fallback,
+            count_tiles,
+            ..Default::default()
+        },
+    )
+}
+
+fn run_with(g: &Gpu, s: &Scene, cfg: VgRasterConfig) -> Output {
     let raster = VgRaster::new(&g.device, cfg);
     let mut targets = VgTargets::new(&g.device, W, H, &raster);
     let r = resources(g, s);
@@ -592,6 +599,34 @@ fn the_two_sided_family_keeps_back_faces() {
         assert_eq!(two.depth, front.depth, "two-sided, behind {behind}");
     }
     assert!(covered(&run(&g, &scene_of(0, true), true)).iter().all(|c| !c));
+}
+
+/// A run that keeps every pixel is drawn without the pixel tests: the same ids and the same
+/// depth, bit for bit, as with them, in both surface families.
+#[test]
+fn the_solid_pipelines_draw_the_same_picture() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(g) = gpu() else {
+        eprintln!("skipping: no GPU adapter");
+        return;
+    };
+    let config = |composed| VgRasterConfig { force_tile_fallback: true, composed, ..Default::default() };
+    assert!(config(false).keeps_every_pixel() && !config(true).keeps_every_pixel());
+    for test in [
+        VgRasterConfig { clip: true, ..config(false) },
+        VgRasterConfig { chain_clip: true, ..config(false) },
+        VgRasterConfig { row_dissolve: true, ..config(false) },
+    ] {
+        assert!(!test.keeps_every_pixel(), "{test:?}");
+    }
+    for (family, behind) in [(0, false), (0, true), (1, false), (1, true)] {
+        let s = scene_of(family, behind);
+        let (tested, solid) = (run_with(&g, &s, config(true)), run_with(&g, &s, config(false)));
+        assert_eq!(tested.vis.iter().any(|&v| v != VIS_EMPTY), family == 1 || !behind);
+        assert_eq!(tested.vis, solid.vis, "ids, family {family}, behind {behind}");
+        let bits = |o: &Output| o.depth.iter().map(|d| d.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&tested), bits(&solid), "depth, family {family}, behind {behind}");
+    }
 }
 
 #[test]

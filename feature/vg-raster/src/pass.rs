@@ -72,6 +72,20 @@ pub struct VgRasterConfig {
     /// The run's object rows carry a dissolve level of their own
     /// (`helio_mesh_api::INSTANCE_FLAG_SET`).
     pub row_dissolve: bool,
+    /// The run's instances may be composed (`helio_vg_format::VgRun::composed_parts`): their
+    /// thinned parts can leave out pixels (`vg_part_keep`).
+    pub composed: bool,
+}
+
+impl VgRasterConfig {
+    /// No pixel test can leave out a pixel of an uncut surface: the hardware raster of
+    /// one-sided and two-sided surfaces then draws without the tests (`vs_solid`, `fs_solid`).
+    pub fn keeps_every_pixel(&self) -> bool {
+        !self.clip
+            && !self.chain_clip
+            && !self.composed
+            && dissolve_constants(self).iter().all(|(_, on)| *on == 0.0)
+    }
 }
 
 impl Default for VgRasterConfig {
@@ -79,6 +93,7 @@ impl Default for VgRasterConfig {
         Self {
             cull_back: true,
             row_dissolve: false,
+            composed: true,
             tile_bin_cap: 1024,
             force_tile_fallback: false,
             clip: false,
@@ -680,27 +695,35 @@ impl VgRaster {
         let hw_mod = module(device, "VG HW Raster", shaders::hw_raster_source(clip));
         let hw_layout =
             pipeline_layout_with_clip(device, "VG HW Raster PL", &[&bgl0_vertex], clip_render);
+        let solid = config.keeps_every_pixel();
+        let tests = [
+            (
+                helio_frame_api::view::CLIP_CONSTANT,
+                if config.clip { 1.0 } else { 0.0 },
+            ),
+            dissolve[0],
+            dissolve[1],
+        ];
+        // `fs_solid` reads none of the tests' constants.
+        let (vertex_entry, fragment_entry, fragment_constants) = if solid {
+            ("vs_solid", "fs_solid", &tests[..0])
+        } else {
+            ("vs_main", "fs_main", &tests[..])
+        };
         let hw_pipeline = |label, cull_mode| helio_core::shader::create_render_pipeline_deferred(device, wgpu::RenderPipelineDescriptor {
             label: Some(label),
             layout: Some(&hw_layout),
             vertex: wgpu::VertexState {
                 module: &hw_mod,
-                entry_point: Some("vs_main"),
+                entry_point: Some(vertex_entry),
                 compilation_options: Default::default(),
                 buffers: &[Some(BIN_FIRST_LAYOUT)],
             },
             fragment: Some(wgpu::FragmentState {
                 module: &hw_mod,
-                entry_point: Some("fs_main"),
+                entry_point: Some(fragment_entry),
                 compilation_options: wgpu::PipelineCompilationOptions {
-                    constants: &[
-                        (
-                            helio_frame_api::view::CLIP_CONSTANT,
-                            if config.clip { 1.0 } else { 0.0 },
-                        ),
-                        dissolve_constants(&config)[0],
-                        dissolve_constants(&config)[1],
-                    ],
+                    constants: fragment_constants,
                     ..Default::default()
                 },
                 targets: &[Some(wgpu::ColorTargetState {
@@ -999,6 +1022,10 @@ impl VgRaster {
                 Some((group(render), group(compute)))
             }
         };
+        debug_assert!(
+            self.config.composed || i.composed.is_none(),
+            "composed parts in a run built without them: their thinned pixels would be drawn"
+        );
         let slot = (phase & 1) as usize;
         let params = VgRasterParams {
             width: t.width,

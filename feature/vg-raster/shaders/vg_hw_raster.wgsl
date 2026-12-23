@@ -13,6 +13,11 @@
 // the cluster's real count collapse to a clipped point. No material
 // evaluation: the fragment stage writes the id word only.
 //
+// `vs_solid` and `fs_solid` draw a run that keeps every pixel it covers
+// (`VgRasterConfig::keeps_every_pixel`): the same positions and ids, without the
+// values the pixel tests read and without a `discard`, so a hidden fragment is
+// rejected before its shader and depth is written early.
+//
 // Requires vg_format.wgsl, vg_bindings.wgsl (+ decode bindings), vg_decode.wgsl.
 
 struct VsOut {
@@ -26,6 +31,11 @@ struct VsOut {
     @location(3) @interpolate(flat) keep: u32,
 }
 
+struct SolidVsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) @interpolate(flat) id: u32,
+}
+
 // Whether the pipeline draws a clipped view (`helio_frame_api::view::CLIP_CONSTANT`).
 override HELIO_VIEW_CLIP: bool = false;
 
@@ -35,7 +45,26 @@ fn vs_main(
     @builtin(instance_index) draw_instance: u32,
     @location(0) bin_first: u32,
 ) -> VsOut {
-    let ii = draw_instance + bin_first;
+    return vs_corner(vi, draw_instance + bin_first);
+}
+
+@vertex
+fn vs_solid(
+    @builtin(vertex_index) vi: u32,
+    @builtin(instance_index) draw_instance: u32,
+    @location(0) bin_first: u32,
+) -> SolidVsOut {
+    let v = vs_corner(vi, draw_instance + bin_first);
+    return SolidVsOut(v.pos, v.id);
+}
+
+@fragment
+fn fs_solid(in: SolidVsOut) -> @location(0) u32 {
+    return in.id;
+}
+
+// Vertex `vi` of visible cluster `ii`.
+fn vs_corner(vi: u32, ii: u32) -> VsOut {
     var out: VsOut;
     // Outside the clip volume and degenerate: discarded by clipping.
     out.pos = vec4<f32>(0.0, 0.0, 2.0, 1.0);
