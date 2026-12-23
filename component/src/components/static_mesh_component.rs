@@ -13,7 +13,7 @@ use helio_component::subsystems::resolve_asset_path;
 use pulsar_scenedb::gpu::{BufferKey, GpuMirrorHandle, InternedGpuLease};
 use pulsar_scenedb::handle_ledger::HandleId;
 use pulsar_scenedb::{AssetId, AssetPayload, AssetView, Prefetch, Residency};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 // Mat4/Quat/Vec3 used to build the transform passed to sync_mesh_object.
 
@@ -443,9 +443,80 @@ pub fn mesh_asset_id(mesh_asset: &MeshAssetPath) -> AssetId {
 
 /// The source string (absolute path) the mesh asset at the project-relative
 /// `path` is declared under. A file event's path maps to the same string.
+///
+/// Every object that comes into a world asks, on the thread that writes the
+/// world, and finding the file is a dozen questions to the disk (0.4 ms on
+/// Windows): one that was found is not looked for again.
 pub fn mesh_source(project_root: &str, path: &str) -> String {
-    let abs = resolve_asset_path(std::path::Path::new(project_root), path);
-    mesh_source_for_file(&abs)
+    static FOUND: Mutex<FoundSources> = Mutex::new(FoundSources::new());
+    let root = std::path::Path::new(project_root);
+    let known = {
+        let found = FOUND.lock().unwrap_or_else(PoisonError::into_inner);
+        found.get(project_root, path).cloned()
+    };
+    if let Some(known) = known {
+        let outranked = known
+            .outranked_by
+            .is_some_and(|file| engine_fs::virtual_fs::exists(&file).unwrap_or(false));
+        if !outranked {
+            return known.source.to_string();
+        }
+    }
+    let file = resolve_asset_path(root, path);
+    let Ok(canonical) = engine_fs::virtual_fs::canonicalize(&file) else {
+        return file.to_string_lossy().into_owned();
+    };
+    let source = canonical.to_string_lossy().into_owned();
+    let of_project = root.join(path.replace('\\', "/"));
+    let found = FoundSource {
+        source: source.as_str().into(),
+        outranked_by: (file != of_project).then_some(of_project),
+    };
+    FOUND
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(project_root, path, found);
+    source
+}
+
+/// The mesh files [`mesh_source`] found, for the project asked about last: one
+/// entry per mesh its levels name.
+struct FoundSources {
+    project_root: String,
+    by_path: Option<HashMap<String, FoundSource>>,
+}
+
+#[derive(Clone)]
+struct FoundSource {
+    source: Arc<str>,
+    /// The file of the project that goes before this one, once it is there.
+    outranked_by: Option<std::path::PathBuf>,
+}
+
+impl FoundSources {
+    const fn new() -> Self {
+        Self {
+            project_root: String::new(),
+            by_path: None,
+        }
+    }
+
+    fn get(&self, project_root: &str, path: &str) -> Option<&FoundSource> {
+        if self.project_root != project_root {
+            return None;
+        }
+        self.by_path.as_ref()?.get(path)
+    }
+
+    fn insert(&mut self, project_root: &str, path: &str, found: FoundSource) {
+        if self.project_root != project_root {
+            self.project_root = project_root.to_owned();
+            self.by_path = None;
+        }
+        self.by_path
+            .get_or_insert_default()
+            .insert(path.to_owned(), found);
+    }
 }
 
 /// The source string of the mesh file at `abs`.
@@ -1757,3 +1828,41 @@ fn local_bounding_sphere_from_bounds(bounds: crate::mesh_cache::MeshLocalBounds)
     property_written = static_mesh_property_written
 )]
 impl StaticMeshComponent {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_mesh_file_is_found_again_and_a_file_of_the_project_goes_first() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().to_str().unwrap();
+        let own = |path: &str| {
+            let file = project.path().join(path);
+            engine_fs::virtual_fs::create_dir_all(file.parent().unwrap()).unwrap();
+            engine_fs::virtual_fs::write_file(&file, b"mesh").unwrap();
+            mesh_source_for_file(&file)
+        };
+
+        // Not there yet: nothing is remembered.
+        assert!(mesh_source(root, "meshes/a.mesh").ends_with("a.mesh"));
+        let a = own("meshes/a.mesh");
+        for _ in 0..2 {
+            assert_eq!(mesh_source(root, "meshes/a.mesh"), a);
+        }
+
+        // The engine's own, until the project has one of that name.
+        let cube = "meshes/primitives/SM_Cube.fbx";
+        let engines = mesh_source(root, cube);
+        assert!(!engines.starts_with(&mesh_source_for_file(project.path())));
+        assert_eq!(mesh_source(root, cube), engines);
+        let projects = own(cube);
+        for _ in 0..2 {
+            assert_eq!(mesh_source(root, cube), projects);
+        }
+
+        // Another project, another file.
+        let other = tempfile::tempdir().unwrap();
+        assert_eq!(mesh_source(other.path().to_str().unwrap(), cube), engines);
+    }
+}

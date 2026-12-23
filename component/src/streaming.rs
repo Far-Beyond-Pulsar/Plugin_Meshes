@@ -5,6 +5,7 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use crate::StaticMeshComponent;
 use crate::mesh_cache::{MeshLocalBounds, read_local_bounds};
@@ -18,11 +19,8 @@ pub fn static_mesh_reach(component: &dyn Any) -> Option<f32> {
         return None;
     }
     let project = engine_state::get_project_path()?;
-    let path = helio_component::subsystems::resolve_asset_path(
-        Path::new(&project),
-        component.mesh_asset.as_str().trim(),
-    );
-    radius(&bounds_of(&path)?)
+    let file = crate::components::mesh_source(&project, component.mesh_asset.as_str().trim());
+    radius(&bounds_of(Path::new(&file), LOOKED_AT)?)
 }
 
 fn radius(bounds: &MeshLocalBounds) -> Option<f32> {
@@ -30,24 +28,40 @@ fn radius(bounds: &MeshLocalBounds) -> Option<f32> {
     (!bounds.is_empty).then(|| glam::Vec3::from([0, 1, 2].map(furthest)).length())
 }
 
+/// For how long a file is taken to be as it was: the objects of one level.
+const LOOKED_AT: Duration = Duration::from_secs(1);
+
 /// A file's bounds, as of its size and time.
-type Known = (Option<u128>, u64, Option<MeshLocalBounds>);
+struct Known {
+    version: (Option<u128>, u64),
+    bounds: Option<MeshLocalBounds>,
+    looked_at: Instant,
+}
 
 /// [`read_local_bounds`], once per version of a file: a level names the same
-/// few meshes thousands of times. One entry per mesh file looked at.
-fn bounds_of(path: &Path) -> Option<MeshLocalBounds> {
+/// few meshes thousands of times. A file looked at within `lasts` is not looked
+/// at again. One entry per mesh file.
+fn bounds_of(path: &Path, lasts: Duration) -> Option<MeshLocalBounds> {
     static READ: Mutex<Option<HashMap<PathBuf, Known>>> = Mutex::new(None);
-    let file = engine_fs::virtual_fs::metadata(path).ok()?;
-    let version = (file.modified_nanos(), file.size);
     let mut read = READ.lock().unwrap_or_else(PoisonError::into_inner);
     let read = read.get_or_insert_default();
-    if let Some((modified, size, bounds)) = read.get(path) {
-        if (*modified, *size) == version {
-            return *bounds;
+    if let Some(known) = read.get(path) {
+        if known.looked_at.elapsed() < lasts {
+            return known.bounds;
         }
     }
-    let bounds = read_local_bounds(path);
-    read.insert(path.to_path_buf(), (version.0, version.1, bounds));
+    let file = engine_fs::virtual_fs::metadata(path).ok()?;
+    let version = (file.modified_nanos(), file.size);
+    let bounds = match read.get(path) {
+        Some(known) if known.version == version => known.bounds,
+        _ => read_local_bounds(path),
+    };
+    let known = Known {
+        version,
+        bounds,
+        looked_at: Instant::now(),
+    };
+    read.insert(path.to_path_buf(), known);
     bounds
 }
 
@@ -74,7 +88,7 @@ mod tests {
             ..Default::default()
         };
         engine_fs::virtual_fs::write_file(&path, &encode_asset(&asset, 7)).unwrap();
-        let stated = bounds_of(&path).expect("the header states them");
+        let stated = bounds_of(&path, Duration::ZERO).expect("the header states them");
         assert_eq!(radius(&stated), Some(5.0));
 
         // v2, as older projects hold it: its vertices are read.
@@ -84,12 +98,12 @@ mod tests {
         geometry.vertices.push(corner(-3.0));
         let bytes = encode(&geometry, 7);
         engine_fs::virtual_fs::write_file(&old, &bytes).unwrap();
-        assert_eq!(bounds_of(&old), Some(stated));
+        assert_eq!(bounds_of(&old, Duration::ZERO), Some(stated));
         engine_fs::virtual_fs::write_file(&old, &bytes[..bytes.len() / 2]).unwrap();
-        assert_eq!(bounds_of(&old), None, "cut short");
+        assert_eq!(bounds_of(&old, Duration::ZERO), None, "cut short");
 
         engine_fs::virtual_fs::write_file(&path, &[b'.'; 256]).unwrap();
-        assert_eq!(bounds_of(&path), None, "the file changed");
+        assert_eq!(bounds_of(&path, Duration::ZERO), None, "the file changed");
         assert_eq!(radius(&MeshLocalBounds::EMPTY), None);
     }
 }
