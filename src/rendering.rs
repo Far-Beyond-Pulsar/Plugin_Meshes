@@ -3,6 +3,7 @@
 //! of models. A dedicated server is built without it.
 
 use engine_backend::scene::ObjectJoinRegistration;
+use engine_backend::scene::pick::PickRegistration;
 use engine_backend::services::memory_owners::MemoryOwnerRegistration;
 use engine_backend::services::vram::VramProviderRegistration;
 use engine_backend::subsystems::render::helio_renderer::RenderHostPartRegistration;
@@ -74,6 +75,17 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         install: |scene| scene.register_subsystem(MeshMaterialInstances::default()),
     });
 
+    // One placement of an instance set is picked, not only its object. Its
+    // files are read by the host above, so nothing is there without a renderer.
+    p.add(PickRegistration {
+        origin: p.origin(),
+        name: "meshes.instanced",
+        shape: meshes_component::instanced_mesh_pick::pick_shape,
+        hit: Some(meshes_component::instanced_mesh_pick::hit),
+        triangles: None,
+        sub_objects: Some(&meshes_component::instanced_mesh_pick::SUB_OBJECTS),
+    });
+
     // Each virtual-geometry asset's memory, for the Memory Explorer: its
     // classic geometry, its fallback and its resident pages.
     p.add(MemoryOwnerRegistration {
@@ -133,6 +145,12 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         pulsar_settings::project::rendering::SettingsGroupRegistration {
             origin: p.origin(),
             group: &meshes_component::mesh_tiling::MESH_TILES,
+        },
+    );
+    p.add(
+        pulsar_settings::project::rendering::SettingsGroupRegistration {
+            origin: p.origin(),
+            group: &meshes_component::instanced_mesh_settings::MESH_INSTANCES,
         },
     );
 

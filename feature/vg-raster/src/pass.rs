@@ -47,12 +47,16 @@ pub struct VgRasterConfig {
     /// The impostor switch the run dissolves its instances at
     /// (`vg_dissolved`); a zero `dissolve_band` dissolves nothing.
     pub impostor_switch: helio_mesh_api::ImpostorSwitch,
+    /// The run's object rows carry a dissolve level of their own
+    /// (`helio_mesh_api::INSTANCE_FLAG_SET`).
+    pub row_dissolve: bool,
 }
 
 impl Default for VgRasterConfig {
     fn default() -> Self {
         Self {
             cull_back: true,
+            row_dissolve: false,
             tile_bin_cap: 1024,
             force_tile_fallback: false,
             clip: false,
@@ -397,9 +401,12 @@ fn module(device: &wgpu::Device, label: &str, src: String) -> wgpu::ShaderModule
 /// `VG_DISSOLVE` (`vg_bindings.wgsl`) for a pipeline whose kernel tests
 /// `vg_dissolved`: on only when the switch has a dissolve band, so a run
 /// without one compiles the test away.
-fn dissolve_constants(config: &VgRasterConfig) -> [(&'static str, f64); 1] {
+fn dissolve_constants(config: &VgRasterConfig) -> [(&'static str, f64); 2] {
     let on = config.impostor_switch.pixels > 0.0 && config.impostor_switch.dissolve_band > 0.0;
-    [("VG_DISSOLVE", if on { 1.0 } else { 0.0 })]
+    [
+        ("VG_DISSOLVE", if on { 1.0 } else { 0.0 }),
+        ("VG_ROW_DISSOLVE", if config.row_dissolve { 1.0 } else { 0.0 }),
+    ]
 }
 
 /// A software raster kernel: built without the zero-initialisation of workgroup
@@ -534,6 +541,7 @@ fn build_masked(device: &wgpu::Device, spec: &MaskedSpec) -> MaskedPipelines {
                         if spec.config.clip { 1.0 } else { 0.0 },
                     ),
                     dissolve_constants(&spec.config)[0],
+                    dissolve_constants(&spec.config)[1],
                 ],
                 ..Default::default()
             },
@@ -652,6 +660,7 @@ impl VgRaster {
                             if config.clip { 1.0 } else { 0.0 },
                         ),
                         dissolve_constants(&config)[0],
+                        dissolve_constants(&config)[1],
                     ],
                     ..Default::default()
                 },

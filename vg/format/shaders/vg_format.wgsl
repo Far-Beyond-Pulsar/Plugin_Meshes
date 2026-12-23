@@ -24,6 +24,8 @@ const VG_INST_COMPOSED: u32 = 64u;
 // frame, so its name must not come from where it stands (the cull's
 // `inst_identity`).
 const VG_INST_SWAYS: u32 = 1024u;
+// `INST_REVERSED_FACES`.
+const VG_INST_REVERSED_FACES: u32 = 2048u;
 // `GpuCluster::PART_SHIFT`: the first part row in a cluster's `flags`.
 const VG_CLUSTER_PART_SHIFT: u32 = 8u;
 // `GpuCluster::FLAG_PARTS`: the cluster holds several parts, one byte a vertex

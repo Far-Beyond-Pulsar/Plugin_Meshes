@@ -17,6 +17,10 @@ pub struct VgCullFrameData<'a> {
     pub visible_clusters: &'a wgpu::Buffer,
     /// See [`crate::state`]: counts, stats, ranges, indirect args.
     pub state: &'a wgpu::Buffer,
+    /// The job queues, [`Self::queue_capacity`] slots each: the late phase's
+    /// is the second. A pass between the halves may add work to it.
+    pub queues: &'a wgpu::Buffer,
+    pub queue_capacity: u32,
     pub bin_capacity: u32,
     /// 0 after the early pass, 1 after the late pass: the args/ranges block
     /// to draw (the late block is the delta).
@@ -27,6 +31,8 @@ fn frame_data<'a>(buffers: &'a VgCullBuffers, phase: u32) -> VgCullFrameData<'a>
     VgCullFrameData {
         visible_clusters: &buffers.visible,
         state: &buffers.state,
+        queues: &buffers.queues,
+        queue_capacity: buffers.queue_capacity,
         bin_capacity: buffers.bin_capacity,
         phase,
     }
@@ -307,7 +313,8 @@ impl RenderPass for VgCullEarlyPass {
                 }
             }
         }
-        self.tests_depth.store(core.active_scope().tests_depth(), Ordering::Relaxed);
+        let tests_depth = core.config.two_phase_occlusion && core.active_scope().tests_depth();
+        self.tests_depth.store(tests_depth, Ordering::Relaxed);
         if let Some(sink) = &self.fallback_sink {
             sink(core.fell_back());
         }

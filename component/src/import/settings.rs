@@ -89,9 +89,9 @@ pub fn usd_fields() -> Vec<ImportField> {
     vec![mesh_cache::bool_field(
         KEEP_INSTANCES,
         "Keep instances",
-        "Write each repeated mesh once, in its own space, with a .meshinstances list of \
-         where it goes, instead of a copy per instance. Levels cannot place that list yet: \
-         the meshes have to be placed by your own tools. Has no effect with Combine meshes.",
+        "Write each repeated mesh once, in its own space, with a .meshinstances file of \
+         where it goes, instead of a copy per instance. An Instanced Mesh component for each set \
+         of the file draws them. Has no effect with Combine meshes.",
         false,
     )]
 }

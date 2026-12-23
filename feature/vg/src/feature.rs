@@ -6,7 +6,7 @@ use helio_frame_api::{FrameNode, Phase};
 use helio_vg_stream::{VgRuntime, VgSettings};
 
 use crate::{
-    add_foliage_virtual_geometry_passes, add_portal_virtual_geometry_passes, add_virtual_geometry_passes,
+    add_foliage_virtual_geometry_passes, add_mesh_set_virtual_geometry_passes, add_portal_virtual_geometry_passes, add_virtual_geometry_passes,
     run_cluster_capacity,
 };
 use helio_pass_vg_shade::VgShadeSources;
@@ -32,6 +32,10 @@ fn shade_sources(env: &mut BuildEnv<'_>) -> VgShadeSources {
 /// both hide its plants, and before the impostors, which its plants hide.
 const FOLIAGE_RUN_ORDER: i32 = helio_mesh_api::IMPOSTOR_DRAWER_ORDER - 5;
 const _: () = assert!(FOLIAGE_RUN_ORDER > 40 && helio_mesh_api::IMPOSTOR_LATE_DRAWER_ORDER < helio_portal_api::MASK_ORDER);
+
+/// The instance sets' run follows the direct run, whose streaming it reads: a level's sets are most of
+/// its static geometry, so what draws later is culled against them.
+const SET_RUN_ORDER: i32 = 32;
 
 /// Virtual geometry ([`crate`]). Its runtime is the [`VgSettings`] setting.
 pub struct VgFeature;
@@ -156,6 +160,39 @@ impl Feature for VgFeature {
                 },
             )
             .drawer(Phase::GBuffer, FOLIAGE_RUN_ORDER),
+        );
+        registrar.node(
+            pass_node(
+                "virtual_geometry_sets",
+                "Geometry: Virtual Geometry For Instance Sets",
+                "Passes: Geometry",
+                "Virtual geometry over the instances of the scene's mesh instance sets, after the direct run. Members only while the scene has a set whose clusters are resident.",
+                |build| {
+                    let Some(run) = build.env.shared_existing::<helio_mesh_api::MeshSetRun>().cloned() else {
+                        return Ok(());
+                    };
+                    let Some(late) = run.take_late() else {
+                        return Ok(());
+                    };
+                    let settings = build.env.setting::<VgSettings>().cloned().unwrap_or_default();
+                    let fades =
+                        build.env.setting::<helio_mesh_api::MeshSetLink>().is_some_and(|sets| sets.build_fading());
+                    let shade = shade_sources(build.env);
+                    let view = helio_frame_api::view::view_of(build.env);
+                    add_mesh_set_virtual_geometry_passes(
+                        build.graph,
+                        build.env.device,
+                        &settings,
+                        view,
+                        &run,
+                        late,
+                        fades,
+                        &shade,
+                    );
+                    Ok(())
+                },
+            )
+            .drawer(Phase::GBuffer, SET_RUN_ORDER),
         );
     }
 }
