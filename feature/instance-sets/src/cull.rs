@@ -72,10 +72,12 @@ pub mod word {
     /// Clusters and triangles the run drew the frame before (`SetCull::count_run`).
     pub const CLUSTERS: usize = 22;
     pub const TRIANGLES: usize = 23;
+    /// Of those clusters the ones the compute raster drew: one-sided, then the others.
+    pub const COMPUTE: usize = 24;
     /// The words read back.
-    pub const COUNT: u64 = 24;
+    pub const COUNT: u64 = 26;
     /// The words of the buffer: behind the counters what the triangle budget is cut by.
-    pub const ALL: u64 = 154;
+    pub const ALL: u64 = 156;
 }
 
 /// An instance under this many pixels draws nothing: the cluster cull's own rule
@@ -457,9 +459,14 @@ impl SetCull {
     /// Adds to this frame's counters what the run whose cull left `state` drew. Before that cull
     /// starts over, after [`Self::record`].
     fn count_run(&self, cmds: &mut CommandRecorder<'_>, state: &wgpu::Buffer) {
-        use helio_pass_vg_cull::{state::STATS, stats};
-        for (from, to) in [(stats::EMITTED, word::CLUSTERS), (stats::TRIANGLES, word::TRIANGLES)] {
-            cmds.copy_buffer_to_buffer(state, u64::from(STATS + from) * 4, &self.buffers.work, to as u64 * 4, 4);
+        use helio_pass_vg_cull::{state::{BINS, STATS}, stats, BIN_SW, BIN_SW_MASKED};
+        for (from, to) in [
+            (STATS + stats::EMITTED, word::CLUSTERS),
+            (STATS + stats::TRIANGLES, word::TRIANGLES),
+            (BINS + BIN_SW, word::COMPUTE),
+            (BINS + BIN_SW_MASKED, word::COMPUTE + 1),
+        ] {
+            cmds.copy_buffer_to_buffer(state, u64::from(from) * 4, &self.buffers.work, to as u64 * 4, 4);
         }
     }
 
@@ -649,6 +656,7 @@ impl RenderPass for MeshSetCullPass {
             view.link.edit_report(|report| {
                 report.drawn = drawn;
                 (report.clusters, report.triangles) = (read[word::CLUSTERS], read[word::TRIANGLES]);
+                report.compute_clusters = read[word::COMPUTE].saturating_add(read[word::COMPUTE + 1]);
                 report.lost = lost;
                 report.over_budget = over;
                 report.classic_triangles = read[word::CLASSIC_TRIANGLES].min(view.cull.classic_triangles);

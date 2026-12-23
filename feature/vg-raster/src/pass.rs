@@ -22,6 +22,28 @@ pub fn supports_int64_atomics(features: wgpu::Features) -> bool {
     features.contains(optional_features())
 }
 
+/// What of a phase is timed apart ([`VgRasterTimer`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VgRasterStage {
+    /// The hardware raster of one-sided surfaces.
+    Hardware,
+    /// Of two-sided ones without a cut-out.
+    HardwareTwoSided,
+    /// Of cut-outs.
+    HardwareCutOut,
+    /// The compute raster of one-sided surfaces (or the tiled fallback).
+    Compute,
+    /// Of two-sided surfaces and cut-outs.
+    ComputeCutOut,
+}
+
+impl VgRasterStage {
+    const HARDWARE: [Self; 3] = [Self::Hardware, Self::HardwareTwoSided, Self::HardwareCutOut];
+}
+
+/// Called outside any pass when a stage begins (`true`) and ends.
+pub type VgRasterTimer<'t> = &'t mut dyn FnMut(&mut CommandRecorder<'_>, VgRasterStage, bool);
+
 #[derive(Clone, Debug)]
 pub struct VgRasterConfig {
     /// Cull back faces in Tier 1 and Tier 2. Double-sided materials would need
@@ -931,7 +953,7 @@ impl VgRaster {
         i: &VgRasterInputs<'_>,
     ) {
         let mut rec = CommandRecorder::from_encoder(encoder);
-        self.encode_phase(device, queue, &mut rec, t, i, 0);
+        self.encode_phase(device, queue, &mut rec, t, i, 0, None);
     }
 
     /// Record one phase of a two-phase frame: Tier 1 draws then Tier 2.
@@ -939,6 +961,10 @@ impl VgRaster {
     /// Phase 0 clears the targets and counters; phase 1 loads them and adds to
     /// them (the late delta of the cull). `i` carries that phase's indirect
     /// arguments and software `{first, count}` range.
+    ///
+    /// With a `timer` each [`VgRasterStage`] is a pass of its own, so that it can be timed;
+    /// without one the hardware stages share a pass, and so do the compute ones.
+    #[allow(clippy::too_many_arguments)]
     pub fn encode_phase(
         &self,
         device: &wgpu::Device,
@@ -947,6 +973,7 @@ impl VgRaster {
         t: &mut VgTargets,
         i: &VgRasterInputs<'_>,
         phase: u32,
+        mut timer: Option<VgRasterTimer<'_>>,
     ) {
         // A chain-clipped run draws nothing it cannot clip.
         let clip_groups = match (&self.clip_bgl, &i.clip) {
@@ -1059,59 +1086,71 @@ impl VgRaster {
                 );
                 Some((m, alpha))
             }).flatten();
-            let (color_load, depth_load) = if phase == 0 {
-                (
-                    wgpu::LoadOp::Clear(wgpu::Color {
-                        r: abi::VIS_EMPTY as f64,
-                        g: 0.0,
-                        b: 0.0,
-                        a: 0.0,
-                    }),
-                    wgpu::LoadOp::Clear(helio_core::depth::CLEAR),
-                )
-            } else {
-                (wgpu::LoadOp::Load, wgpu::LoadOp::Load)
-            };
-            let mut pass = rec.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("VG HW Raster"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &t.vis_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: color_load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &t.depth_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: depth_load,
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            if let Some((render, _)) = &clip_groups {
-                pass.set_bind_group(CLIP_GROUP, render, &[]);
-            }
             // The surface families in the cull's order, each a draw per triangle class.
             let families = [Some((&self.hw, None)), Some((&self.hw_two_sided, None)), masked_hw.as_ref().map(|(m, alpha)| (&m.hw, Some(alpha)))];
             let classes = abi::HW_BIN_CAPS.len();
-            for (family, draws) in families.into_iter().enumerate() {
-                let Some((pipeline, alpha)) = draws else { continue };
-                pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, &g0v, &[]);
-                if let Some(alpha) = alpha {
-                    pass.set_bind_group(1, alpha, &[]);
+            let per_pass = if timer.is_some() { 1 } else { families.len() };
+            for (at, drawn) in families.chunks(per_pass).enumerate() {
+                if let Some(timer) = &mut timer {
+                    timer(rec, VgRasterStage::HARDWARE[at], true);
                 }
-                for b in family * classes..(family + 1) * classes {
-                    // Each draw's base: its bin's range word (`VgRasterInputs::hw_ranges`).
-                    pass.set_vertex_buffer(0, i.hw_ranges.slice(i.hw_ranges_offset + b as u64 * 8..));
-                    pass.draw_indirect(i.hw_indirect, i.hw_indirect_offset + b as u64 * 16);
+                let (color_load, depth_load) = if phase == 0 && at == 0 {
+                    (
+                        wgpu::LoadOp::Clear(wgpu::Color {
+                            r: abi::VIS_EMPTY as f64,
+                            g: 0.0,
+                            b: 0.0,
+                            a: 0.0,
+                        }),
+                        wgpu::LoadOp::Clear(helio_core::depth::CLEAR),
+                    )
+                } else {
+                    (wgpu::LoadOp::Load, wgpu::LoadOp::Load)
+                };
+                {
+                    let mut pass = rec.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("VG HW Raster"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &t.vis_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: color_load,
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: &t.depth_view,
+                            depth_ops: Some(wgpu::Operations {
+                                load: depth_load,
+                                store: wgpu::StoreOp::Store,
+                            }),
+                            stencil_ops: None,
+                        }),
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    if let Some((render, _)) = &clip_groups {
+                        pass.set_bind_group(CLIP_GROUP, render, &[]);
+                    }
+                    for (family, draws) in drawn.iter().enumerate() {
+                        let Some((pipeline, alpha)) = *draws else { continue };
+                        let family = at * per_pass + family;
+                        pass.set_pipeline(pipeline);
+                        pass.set_bind_group(0, &g0v, &[]);
+                        if let Some(alpha) = alpha {
+                            pass.set_bind_group(1, alpha, &[]);
+                        }
+                        for b in family * classes..(family + 1) * classes {
+                            // Each draw's base: its bin's range word (`VgRasterInputs::hw_ranges`).
+                            pass.set_vertex_buffer(0, i.hw_ranges.slice(i.hw_ranges_offset + b as u64 * 8..));
+                            pass.draw_indirect(i.hw_indirect, i.hw_indirect_offset + b as u64 * 16);
+                        }
+                    }
+                }
+                if let Some(timer) = &mut timer {
+                    timer(rec, VgRasterStage::HARDWARE[at], false);
                 }
             }
         }
@@ -1119,10 +1158,15 @@ impl VgRaster {
         // Tier 2.
         let g0c = g0(&self.bgl0_compute, &t.params[slot]);
         let depth_view = &t.depth_view;
-        let mut cpass = rec.begin_compute_pass(&wgpu::ComputePassDescriptor {
+        let compute = wgpu::ComputePassDescriptor {
             label: Some("VG SW Raster"),
             timestamp_writes: None,
-        });
+        };
+        let mut stage = VgRasterStage::Compute;
+        if let Some(timer) = &mut timer {
+            timer(rec, stage, true);
+        }
+        let mut cpass = rec.begin_compute_pass(&compute);
         if let Some((_, compute)) = &clip_groups {
             cpass.set_bind_group(CLIP_GROUP, compute, &[]);
         }
@@ -1175,6 +1219,16 @@ impl VgRaster {
                             ),
                         },
                     );
+                    if let Some(timer) = &mut timer {
+                        drop(cpass);
+                        timer(rec, stage, false);
+                        stage = VgRasterStage::ComputeCutOut;
+                        timer(rec, stage, true);
+                        cpass = rec.begin_compute_pass(&compute);
+                        if let Some((_, compute)) = &clip_groups {
+                            cpass.set_bind_group(CLIP_GROUP, compute, &[]);
+                        }
+                    }
                     cpass.set_pipeline(pipeline);
                     cpass.set_bind_group(0, &g0m, &[]);
                     cpass.set_bind_group(1, &g1m, &[]);
@@ -1217,6 +1271,10 @@ impl VgRaster {
             cpass.set_bind_group(0, &g0c, &[]);
             cpass.set_bind_group(1, &g1r, &[]);
             cpass.dispatch_workgroups(t.tiles_x, t.tiles_y, 1);
+        }
+        drop(cpass);
+        if let Some(timer) = &mut timer {
+            timer(rec, stage, false);
         }
     }
 }

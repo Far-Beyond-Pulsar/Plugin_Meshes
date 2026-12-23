@@ -95,6 +95,8 @@ pub const SET_INSTANCES_DRAWN: &str = "meshes.set_instances_drawn";
 /// The virtual-geometry clusters and triangles they were drawn as.
 pub const SET_CLUSTERS_DRAWN: &str = "meshes.set_clusters_drawn";
 pub const SET_TRIANGLES_DRAWN: &str = "meshes.set_triangles_drawn";
+/// How many of those clusters the compute raster drew; the hardware raster drew the rest.
+pub const SET_CLUSTERS_IN_COMPUTE: &str = "meshes.set_clusters_in_compute";
 /// Casters of the sets the shadow face that leaves most out leaves out to hold
 /// its triangle budget (`mesh_instances.shadow_triangles`), and the texels
 /// under which it draws only some, enlarged to stand for the rest.

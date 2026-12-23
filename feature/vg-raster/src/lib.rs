@@ -101,7 +101,7 @@ pub mod stream;
 
 pub use pass::{
     optional_features, supports_int64_atomics, VgChainClip, VgMaskedInputs, VgMaskedShare, VgRaster,
-    VgRasterConfig, VgRasterInputs, VgTargets, DEPTH_FORMAT, VIS_FORMAT,
+    VgRasterConfig, VgRasterInputs, VgRasterStage, VgRasterTimer, VgTargets, DEPTH_FORMAT, VIS_FORMAT,
 };
 
 pub use graph::{

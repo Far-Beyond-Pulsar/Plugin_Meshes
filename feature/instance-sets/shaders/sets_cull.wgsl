@@ -71,11 +71,11 @@ const W_OVER_BUDGET: u32 = 20u;
 const W_DRAWN: u32 = 21u;
 // The classic candidates' triangles by size on screen, two words (low, high) a class, exact: the
 // budget is cut by them, so they must not depend on the order of the lanes. Not read back.
-const W_SIZES: u32 = 24u;
+const W_SIZES: u32 = 26u;
 const SIZE_CLASSES: u32 = 64u;
 // What the budget holds: every class above `W_CUT`, and of that one the share `W_SHARE` (a float).
-const W_CUT: u32 = 152u;
-const W_SHARE: u32 = 153u;
+const W_CUT: u32 = 154u;
+const W_SHARE: u32 = 155u;
 
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var<storage, read> cameras: array<Camera, 2>;
