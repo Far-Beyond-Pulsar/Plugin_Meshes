@@ -4,6 +4,7 @@
 //! service (`asset_import::ImporterRegistration`).
 
 pub mod gltf_extras;
+pub mod instances;
 pub mod rig;
 pub mod settings;
 pub mod spec_gloss;
@@ -52,7 +53,14 @@ impl Importer for ModelImporter {
         previous: &Previous,
     ) -> Result<Imported, String> {
         let settings = Settings::read(options);
-        let scene = mesh_cache::load_model_scene(source, options)?;
+        // A USD source says which meshes are instances of one another. Keeping
+        // that is opt-in, since no level can place the list yet.
+        let usd = source
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.to_ascii_lowercase().starts_with("usd"));
+        let keep = usd && settings.keep_instances && !settings.combine_meshes;
+        let scene = mesh_cache::load_import_scene(source, options, keep)?;
         // A rigged model becomes a linked skeleton, skeletal mesh and
         // animations; anything else is the static mesh it always was.
         if !scene.rigs.is_empty() {
@@ -68,7 +76,9 @@ impl Importer for ModelImporter {
                 );
             }
             let surfaces = surfaces_of(&scene, source, asset, settings);
-            if scene.parts.len() > 1 && !settings.combine_meshes {
+            if !scene.instances.is_empty()
+                || (scene.parts.len() > 1 && !settings.combine_meshes)
+            {
                 return import_parts(&scene, source, asset, previous, surfaces);
             }
             mesh_cache::write_static_mesh(scene, asset).map(|asset| Imported {
@@ -131,7 +141,8 @@ pub fn assign_default_materials(
 /// A source with several meshes becomes one `.mesh` per mesh, named
 /// `<model>_<mesh>.mesh` beside where the single mesh would have gone. The
 /// first is the import's primary asset and the rest are recorded as outputs
-/// named for the mesh they came from.
+/// named for the mesh they came from. A source with instances also gets the
+/// list of their placements ([`instances`]).
 fn import_parts(
     scene: &helio_asset_compat::ConvertedScene,
     source: &Path,
@@ -156,7 +167,7 @@ fn import_parts(
                 .collect(),
         })
         .collect();
-    let outputs = written
+    let mut outputs: Vec<ImportOutput> = written
         .iter()
         .skip(1)
         .map(|part| ImportOutput {
@@ -167,6 +178,17 @@ fn import_parts(
             source_skin: None,
         })
         .collect();
+    if !scene.instances.is_empty() {
+        let path = dir.join(format!("{stem}.{}", instances::EXTENSION));
+        instances::write(&path, &written, &scene.instances)?;
+        outputs.push(ImportOutput {
+            path: asset_import::db::relative_key(previous.project_root, &path),
+            kind: instances::OUTPUT_KIND.to_string(),
+            id: None,
+            source_name: None,
+            source_skin: None,
+        });
+    }
     Ok(Imported {
         asset: written[0].path.clone(),
         outputs,
