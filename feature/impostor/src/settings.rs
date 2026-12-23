@@ -797,6 +797,7 @@ mod tests {
             ("trilinear", Value::Bool(false)),
             ("settle_magnified_coverage", Value::Bool(false)),
             ("skip_empty_tiles", Value::Bool(false)),
+            ("near_hull", Value::Bool(true)),
             ("bake_views", Value::Number(16.0)),
             ("bake_resolution", Value::Number(448.0)),
             ("bake_texel_cm", Value::Number(8.0)),
@@ -841,6 +842,7 @@ mod tests {
             assert_ne!(with(key, value.clone()), base, "{key} changes nothing");
         }
         assert_eq!(with("mip_bias", Value::Number(0.0)).march.mip_bias, 0.0);
+        assert!(with("near_hull", Value::Bool(true)).near_hull);
         assert_eq!(with("bake_resolution", Value::Number(448.0)).bake.options.resolution, 448);
         assert_eq!(
             with("bake_views_from", Value::Text("sphere".into())).bake.options.mapping,

@@ -123,7 +123,7 @@ use crate::components::{
 };
 use crate::canopy_scene::{CanopyTail, TailKey, BOX_INDICES, BOX_VERTICES, VOLUME_MASK};
 use crate::mesh_materials::MeshMaterials;
-use crate::ray_table::{runs, RayTable};
+use crate::ray_table::{runs, RayPrograms, RayTable};
 use crate::shared_blas::{SharedBlases, SharedKey, SharedState};
 use crate::skin_cache::{SkinCache, SkinCacheFrame};
 
@@ -241,9 +241,9 @@ struct Surface {
     /// `RAY_INSTANCE_MASKED`, `RAY_INSTANCE_TWO_SIDED` and
     /// `RAY_INSTANCE_EMITS` bits.
     flags: u32,
-    /// The program its material is evaluated by at a hit: an index of the
-    /// published programs.
-    program: u32,
+    /// The program its material is evaluated by at a hit (its row's index of
+    /// the published programs is given as its mesh is traced).
+    program: MaterialProgram,
     /// The texture a ray reads a cut-out's alpha from (its handle), if it
     /// is one.
     alpha: Option<u32>,
@@ -284,6 +284,8 @@ struct Traced {
     /// Its rows, a segment each, and the material instance of each.
     rows: Vec<RayInstance>,
     materials: Vec<Entity>,
+    /// Each row's program, which its `program` indexes.
+    programs: Vec<MaterialProgram>,
     world: DMat4,
     movable: bool,
     /// The coordinate space slot its owner is authored in.
@@ -413,10 +415,9 @@ pub struct WorldRayScene {
     /// What [`Self::stream`] asks for, rebuilt when a surface changes.
     alpha_demand: Vec<helio_component::texture_demand::DemandEntry>,
     alpha_stale: bool,
-    /// The programs rows name (`RAY_PROGRAMS`): every program a traced
-    /// material was evaluated by since the scene began (an index, once
-    /// given, stays that program's), published with the TLAS.
-    programs: Arc<MaterialPrograms>,
+    /// The programs rows name (`RAY_PROGRAMS`): those of the traced meshes'
+    /// materials, published with the TLAS.
+    programs: RayPrograms,
     /// Meshes to re-evaluate past last frame's budget.
     pending: HashSet<Entity>,
     /// The material rows' and keys' flush sequences the surfaces were last
@@ -524,7 +525,7 @@ impl WorldRayScene {
             surfaces: HashMap::new(),
             alpha_demand: Vec::new(),
             alpha_stale: false,
-            programs: Arc::new(MaterialPrograms::default()),
+            programs: RayPrograms::default(),
             pending: HashSet::new(),
             materials_seen: (0, 0),
             tlas_ok: false,
@@ -617,6 +618,7 @@ impl WorldRayScene {
                 self.evaluate(world, mirror, store, skins, entity);
             }
         }
+        self.release_unused_programs();
         {
             profiling::profile_scope!("ray_scene: place moved");
             for entity in moved {
@@ -715,7 +717,7 @@ impl WorldRayScene {
         );
         stats.add_named(
             helio_mesh_api::stats::RAY_PROGRAMS,
-            self.programs.programs().len() as u64,
+            self.programs.list().programs().len() as u64,
         );
         self.log_stats();
     }
@@ -805,7 +807,7 @@ impl WorldRayScene {
     /// The programs the rows name (`helio_mesh_api::RAY_PROGRAMS`), to
     /// publish with [`Self::scene_rays`].
     pub fn programs(&self) -> Arc<MaterialPrograms> {
-        self.programs.clone()
+        self.programs.list().clone()
     }
 
     /// The emitting sections (`helio_mesh_api::RAY_EMITTERS`), to publish
@@ -1009,6 +1011,9 @@ impl WorldRayScene {
             return;
         };
         if let Ok(traced) = &mut entry.state {
+            for (row, program) in traced.rows.iter_mut().zip(&traced.programs) {
+                row.program = self.programs.acquire(*program);
+            }
             traced.culled =
                 !self
                     .settings
@@ -1156,6 +1161,28 @@ impl WorldRayScene {
         }
     }
 
+    /// Releases the programs no traced mesh names any more (a material
+    /// repaired, replaced or gone), so none counts against what an evaluation
+    /// takes or keeps an exact stream waiting: the rest are renumbered, and
+    /// every row and emitting shape follows.
+    fn release_unused_programs(&mut self) {
+        let Some(remap) = self.programs.release_unused() else {
+            return;
+        };
+        let mut entries = std::mem::take(&mut self.entries);
+        for (entity, entry) in &mut entries {
+            if let Ok(traced) = &mut entry.state {
+                for row in &mut traced.rows {
+                    row.program = remap.get(row.program as usize).copied().unwrap_or(0);
+                }
+            }
+            self.set_emitters(*entity, entry);
+        }
+        self.entries = entries;
+        self.table.remap_programs(&remap);
+        self.table_dirty = true;
+    }
+
     /// Drop what `entity` traced.
     fn forget(&mut self, entity: Entity, old: Entry) {
         self.emitters.remove_owner(entity_bits(entity));
@@ -1173,6 +1200,9 @@ impl WorldRayScene {
         let Ok(traced) = old.state else {
             return;
         };
+        for row in &traced.rows {
+            self.programs.release(row.program);
+        }
         if traced.culled {
             self.culled -= 1;
         }
@@ -1376,12 +1406,13 @@ impl WorldRayScene {
                     transmission: surface.sheet.unwrap_or([0.0; 3]),
                     instance: 0,
                     skinned_vertex: skin.cache_vertex,
-                    program: surface.program,
+                    program: 0,
                     emitter: 0,
                     _pad: 0,
                 })
                 .collect(),
             materials: sections.iter().map(|(_, material, _)| *material).collect(),
+            programs: sections.iter().map(|(_, _, surface)| surface.program).collect(),
             world: world_matrix,
             movable: true,
             space: 0,
@@ -1453,7 +1484,7 @@ impl WorldRayScene {
                 transmission: surface.sheet.unwrap_or([0.0; 3]),
                 instance: 0,
                 skinned_vertex: 0,
-                program: surface.program,
+                program: 0,
                 emitter: 0,
                 _pad: 0,
             };
@@ -1506,6 +1537,7 @@ impl WorldRayScene {
             })
             .collect();
         let materials = sections.iter().map(|(_, material, _)| *material).collect();
+        let programs = sections.iter().map(|(_, _, surface)| surface.program).collect();
         let source_hint = (
             Source::Mesh {
                 vertices,
@@ -1522,6 +1554,7 @@ impl WorldRayScene {
             key,
             rows,
             materials,
+            programs,
             world: world_matrix,
             movable,
             space: 0,
@@ -2274,11 +2307,7 @@ impl WorldRayScene {
                 template: key.material_class,
                 graph_hash: key.graph_hash,
             });
-            let programs = &mut self.programs;
-            let index = match programs.programs().iter().position(|p| *p == program) {
-                Some(index) => index as u32,
-                None => Arc::make_mut(programs).index(program),
-            };
+
             // Glass is a sheet even where it is also cut out (a broken pane):
             // as a cut-out it would block the sun and probe rays like a solid.
             let glass = helio_mats::MaterialRow::from(row).glass();
@@ -2295,7 +2324,7 @@ impl WorldRayScene {
                 flags: if masked { RAY_INSTANCE_MASKED } else { 0 }
                     | if two_sided { RAY_INSTANCE_TWO_SIDED } else { 0 }
                     | if emits { RAY_INSTANCE_EMITS } else { 0 },
-                program: index,
+                program,
             }
         });
         self.surfaces.insert(entity, surface);
@@ -2644,6 +2673,7 @@ mod culling_tests {
                             1 + (i % 3) as usize
                         ],
                         materials: Vec::new(),
+                        programs: Vec::new(),
                         world: DMat4::from_translation(center),
                         movable: false,
                         space: 0,

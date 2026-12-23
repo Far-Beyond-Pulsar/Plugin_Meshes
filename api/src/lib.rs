@@ -47,6 +47,7 @@ mod representation;
 pub mod rows;
 mod shadow_proxies;
 pub mod stats;
+pub mod vg_cost;
 
 pub use asset_types::{MeshUpload, PackedVertex, SectionedMeshUpload};
 pub use canopy_volumes::{volume_within, CanopyVolume, CanopyVolumeSource, CanopyVolumes};

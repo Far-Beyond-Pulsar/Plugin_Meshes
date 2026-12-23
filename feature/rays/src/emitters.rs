@@ -47,6 +47,7 @@ use std::sync::Arc;
 use bytemuck::{Pod, Zeroable};
 use helio_core::{PassContext, PrepareContext, RenderPass, ResourceKey, Result as HelioResult};
 use helio_feature_api::NodeBuild;
+use helio_frame_api::rays::exact;
 use helio_frame_api::rays::light_samples::{
     self, BottomBuffers, BottomBuild, LightBatch, LightPdfBatch, LightRecord, LightRecords,
     LightSampler, LightTreeNode, RecordsFrame, SamplerId, BOTTOM_INFO_STRIDE, BOTTOM_NODE_ALIGN,
@@ -322,9 +323,14 @@ pub fn sampler() -> LightSampler {
                 let programs = hit_programs(build);
                 let pipelines = resolve_pipelines(build);
                 let device = build.env.device.clone();
-                build.graph.add_pass(Box::new(EmitterResolvePass::new(
-                    &device, pipelines, programs, *batch, id,
-                )));
+                let mut pass = EmitterResolvePass::new(&device, pipelines, programs, *batch, id);
+                // Bins every ready program, so no light sample takes a
+                // stand-in (`rays::exact`; a program not ready holds the
+                // consumer through its streams, which share these programs).
+                if exact::required(build.env, batch.header) {
+                    pass.surfaces = pass.surfaces.exact();
+                }
+                build.graph.add_pass(Box::new(pass));
                 Ok(())
             },
         )),
