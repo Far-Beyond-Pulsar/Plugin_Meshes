@@ -46,6 +46,7 @@ pub(crate) fn make_passes(
     run: &'static helio_vg_format::VgRun,
     share: &VgCullShare,
 ) -> (VgCullEarlyPass, VgCullLatePass) {
+    let reads_last_pyramid = config.current_hiz && config.two_pass_over_current_hiz;
     let core = VgCullCore::new_sharing(device, config, share);
     let buffers = core.buffers().clone();
     let core = Arc::new(Mutex::new(core));
@@ -58,6 +59,7 @@ pub(crate) fn make_passes(
             report_revision: 0,
             fallback_sink: None,
             tests_depth: Arc::new(AtomicBool::new(true)),
+            reads_last_pyramid,
             run,
             gate: None,
         },
@@ -228,6 +230,8 @@ pub struct VgCullEarlyPass {
     fallback_sink: Option<VgCullFallbackSink>,
     /// Whether the scope of the last frame tests depth, for the run's pyramid passes.
     tests_depth: Arc<AtomicBool>,
+    /// The run culls two-pass over this frame's depth: it reads last frame's pyramid beside it.
+    reads_last_pyramid: bool,
     run: &'static helio_vg_format::VgRun,
     gate: Option<helio_vg_format::VgRunGate>,
 }
@@ -269,6 +273,12 @@ impl RenderPass for VgCullEarlyPass {
     fn declare_resources(&self, builder: &mut helio_core::graph::ResourceBuilder) {
         // The integration publishes `VgCullInputs` before this pass.
         builder.read(self.run.inputs);
+        // Every pyramid `execute` takes: the graph gives a texture's memory to the next one of its
+        // shape after the last pass that says it reads it.
+        builder.read_optional(self.run.hiz_early);
+        if self.reads_last_pyramid {
+            builder.read_optional(crate::KEY_HIZ_EARLY);
+        }
         builder.write_buffer(self.run.cull_early);
         // The contexts of the instances this cull walks, for the run's later stages.
         builder.write_buffer(self.run.instance_context);
@@ -392,6 +402,7 @@ impl RenderPass for VgCullLatePass {
 
     fn declare_resources(&self, builder: &mut helio_core::graph::ResourceBuilder) {
         builder.read(self.run.cull_early);
+        builder.read_optional(self.run.hiz_late);
         builder.write_buffer(self.run.cull);
     }
 

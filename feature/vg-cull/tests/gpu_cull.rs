@@ -20,8 +20,8 @@ use helio_frame_api::depth::HIZ;
 use helio_pass_vg_bvh::gpu_types::{GpuBvhHeader, GpuBvhNode, NODE_LEAF_BIT};
 use helio_pass_vg_cull::reference::{choose_bin, select_clusters, RefBox, RefInstance, RefView};
 use helio_pass_vg_cull::{
-    state, stats, stats_ext, TileValve, TileValveSample, VgCullConfig, VgCullCore, VgCullDemand, VgCullFrame,
-    VgCullInputs, VgCullShare, BIN_COUNT, BIN_SW, BIN_SW_MASKED, MAX_BIN_CAPACITY, QUEUE_DEMAND_CEILING, TILE_WORDS,
+    state, stats, stats_ext, TileValve, TileValveSample, VgCullConfig, VgCullCore, VgCullDemand,
+    VgCullEarlyPass, VgCullFrame, VgCullInputs, VgCullShare, BIN_COUNT, BIN_SW, BIN_SW_MASKED, MAX_BIN_CAPACITY, QUEUE_DEMAND_CEILING, TILE_WORDS,
 };
 use helio_vg_format::*;
 use helio_vg_stream::feedback::{self, FeedbackLayout};
@@ -3362,6 +3362,45 @@ fn in_a_still_view_the_early_phase_hides_what_arrived_surfaces_cover() {
         }
         draw(wall);
     }
+}
+
+/// The graph gives a texture's memory to the next one of its shape once its last declared reader
+/// ran, and the pyramids all have one shape. So the cull declares every pyramid it takes: undeclared,
+/// last frame's was overwritten with this frame's before the early phase read it, and it hid next to
+/// nothing.
+#[test]
+fn no_other_pyramid_takes_the_memory_of_one_the_cull_still_reads() {
+    let Some(g) = gpu() else {
+        eprintln!("skipping vg-cull GPU test: no adapter");
+        return;
+    };
+    let run = &VgRun::SETS;
+    let (device, queue) = (Arc::new(g.device.clone()), Arc::new(g.queue.clone()));
+    let mid_frame =
+        |name, output| Box::new(helio_pass_hiz::HiZBuildPass::mid_frame(&device, &queue, W, H, name, output));
+    let (early, late) = VgCullEarlyPass::pair_for(&device, two_pass_config(), run);
+    let mut graph = RenderGraph::new(&device, &queue);
+    graph.add_pass(Box::new(helio_pass_hiz::HiZBuildPass::new(&device, &queue, W, H)));
+    // Another drawer's, between the frame's pyramid and the run.
+    graph.add_pass(mid_frame("OtherHiZ", "other_hiz"));
+    graph.add_pass(mid_frame(run.names.hiz_early, run.hiz_early));
+    graph.add_pass(Box::new(early));
+    graph.add_pass(mid_frame(run.names.hiz_late, run.hiz_late));
+    graph.add_pass(Box::new(late));
+    graph.lock(W, H);
+
+    let data = graph.collect_frame_debug_data();
+    let texture = |name: &str| data.resources.iter().find(|r| r.name == name).unwrap_or_else(|| panic!("no {name}"));
+    let last = texture(HIZ);
+    let early = texture(run.hiz_early);
+    let late = texture(run.hiz_late);
+    for other in [texture("other_hiz"), early] {
+        assert_ne!(other.alias, last.alias, "{} is written over last frame's pyramid", other.name);
+    }
+    // Their readers follow their writers: the early cull reads both, the late cull its own.
+    assert!(last.last_read_pass > early.first_write_pass);
+    assert!(early.last_read_pass > early.first_write_pass);
+    assert!(late.last_read_pass > late.first_write_pass);
 }
 
 /// A seeded run's rows are a query's result, in another order every frame: its visibility and
