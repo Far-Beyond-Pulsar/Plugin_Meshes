@@ -6,15 +6,24 @@
 // records. Composed behind the depth materials
 // (`helio_pass_gbuffer::depth_material`), which cut leaves and fences out.
 
-// `sets_shadow.wgsl`'s `Face`, as far as it is read here.
-struct Face {
+// `sets_shadow.wgsl`'s `Faces`.
+struct FaceJob {
+    face: u32,
+    gate: u32,
+    triangles: u32,
+    _pad: u32,
+}
+
+struct Faces {
     origin: vec3<f32>,
     cells: u32,
     eye: vec3<f32>,
-    face: u32,
+    faces: u32,
+    _lists: array<vec4<u32>, 2>,
+    each: array<FaceJob, 8>,
 }
 
-@group(0) @binding(0) var<uniform> params: Face;
+@group(0) @binding(0) var<uniform> params: Faces;
 @group(0) @binding(1) var<storage, read> shadow_matrices: array<LightMatrix>;
 @group(0) @binding(2) var<storage, read> sets: array<MeshSetRow>;
 @group(0) @binding(3) var<storage, read> records: array<MeshInstanceRecord>;
@@ -35,9 +44,9 @@ fn vs_main(
     @location(15) slot: u32,
 ) -> SetShadowVertex {
     let entry = entries[slot];
-    let s = sets[entry.y >> 8u];
+    let s = sets[entry.y >> 11u];
     let m = mesh_set_object(s.object, params.origin) * mesh_record_matrix(records[entry.x]);
-    return SetShadowVertex(shadow_matrices[params.face].mat * (m * vec4<f32>(position, 1.0)), uv,
+    return SetShadowVertex(shadow_matrices[params.each[(entry.y >> 8u) & 7u].face].mat * (m * vec4<f32>(position, 1.0)), uv,
         sections[s.section_first + (entry.y & 255u)].material_slot);
 }
 

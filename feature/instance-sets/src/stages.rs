@@ -80,7 +80,7 @@ pub(crate) fn pipeline(
 }
 
 pub(crate) enum Groups<'a> {
-    Direct(u32),
+    Direct(u32, u32),
     Indirect(&'a wgpu::Buffer, u64),
 }
 
@@ -97,7 +97,7 @@ pub(crate) fn dispatch(
         pass.set_bind_group(index as u32, *group, *offsets);
     }
     match count {
-        Groups::Direct(x) => pass.dispatch_workgroups(x, 1, 1),
+        Groups::Direct(x, y) => pass.dispatch_workgroups(x, y, 1),
         Groups::Indirect(buffer, offset) => pass.dispatch_workgroups_indirect(buffer, offset),
     }
 }

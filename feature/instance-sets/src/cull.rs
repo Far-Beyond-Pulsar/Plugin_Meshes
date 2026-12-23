@@ -387,16 +387,16 @@ impl SetCull {
         let group = self.group(device, &self.early_group, inputs, last, None);
         let bound: [(&wgpu::BindGroup, &[u32]); 1] = [(&group, &[])];
         let args = |cmds: &mut CommandRecorder<'_>| {
-            dispatch(cmds, "Mesh Sets Args", &self.args, &bound, Groups::Direct(1));
+            dispatch(cmds, "Mesh Sets Args", &self.args, &bound, Groups::Direct(1, 1));
             cmds.copy_buffer_to_buffer(&b.work, 0, &b.dispatch, 0, 48);
         };
         let groups = table.cells.div_ceil(64).min(65_535);
-        dispatch(cmds, "Mesh Sets Cells", &self.cells, &bound, Groups::Direct(groups));
+        dispatch(cmds, "Mesh Sets Cells", &self.cells, &bound, Groups::Direct(groups, 1));
         args(cmds);
         dispatch(cmds, "Mesh Sets Instances", &self.instances, &bound, Groups::Indirect(&b.dispatch, word::CELLS * 4));
         args(cmds);
         if table.classic {
-            dispatch(cmds, "Mesh Sets Classic Ranges", &self.ranges, &bound, Groups::Direct(1));
+            dispatch(cmds, "Mesh Sets Classic Ranges", &self.ranges, &bound, Groups::Direct(1, 1));
             dispatch(cmds, "Mesh Sets Classic Rows", &self.rows, &bound, Groups::Indirect(&b.dispatch, word::CLASSIC * 4));
         }
     }

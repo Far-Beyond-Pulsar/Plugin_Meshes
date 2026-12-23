@@ -35,7 +35,15 @@ fn the_view_stages_validate() {
 
 #[test]
 fn the_shadow_stages_validate() {
-    parse("sets_shadow", &resolve_with(shadow::SOURCE, &shadow::SNIPPETS));
+    let module = parse("sets_shadow", &resolve_with(shadow::SOURCE, &shadow::SNIPPETS));
+    let (size, members) = layout(&module, "Faces");
+    let at = |name: &str| members.iter().find(|(member, _)| member == name).expect("a member").1 as usize;
+    assert_eq!(size as usize, std::mem::size_of::<shadow::Faces>());
+    assert_eq!(at("faces"), std::mem::offset_of!(shadow::Faces, faces));
+    assert_eq!(at("draws"), std::mem::offset_of!(shadow::Faces, draws));
+    assert_eq!(at("entries"), std::mem::offset_of!(shadow::Faces, entries));
+    assert_eq!(at("min_texels_local"), std::mem::offset_of!(shadow::Faces, min_texels_local));
+    assert_eq!(at("each"), std::mem::offset_of!(shadow::Faces, each));
 }
 
 #[test]
