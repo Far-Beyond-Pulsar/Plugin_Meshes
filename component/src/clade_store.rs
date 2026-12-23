@@ -200,6 +200,8 @@ pub struct DerivedStamp {
     pub source_hash: u64,
     /// Why no derived source is stored: the derivation's error or the gate's numbers.
     pub failure: Option<String>,
+    /// The mesh's materials that sample its second uv set, which no Clade has: they draw wrong on it.
+    pub second_uv: Vec<String>,
 }
 
 impl DerivedStamp {
@@ -208,6 +210,11 @@ impl DerivedStamp {
             "{STAMP_MAGIC}\nrevisions {} {}\nmesh {} {} {:016x}\nsource {:016x}\n",
             self.derive_revision, self.cook_revision, self.mesh_bytes, self.mesh_modified, self.mesh_hash, self.source_hash
         );
+        for material in &self.second_uv {
+            out.push_str("second-uv ");
+            out.extend(material.chars().map(|c| if c.is_control() { ' ' } else { c }).take(MAX_FAILURE_CHARS));
+            out.push('\n');
+        }
         if let Some(failure) = &self.failure {
             out.push_str("failed ");
             out.extend(failure.chars().map(|c| if c.is_control() { ' ' } else { c }).take(MAX_FAILURE_CHARS));
@@ -227,11 +234,14 @@ impl DerivedStamp {
         let (mesh_bytes, mesh_modified) = (mesh.next()?.parse().ok()?, mesh.next()?.parse().ok()?);
         let mesh_hash = u64::from_str_radix(mesh.next()?, 16).ok()?;
         let source_hash = u64::from_str_radix(lines.next()?.strip_prefix("source ")?, 16).ok()?;
-        let failure = match lines.next() {
-            Some(line) => Some(line.strip_prefix("failed ")?.to_owned()),
-            None => None,
-        };
-        Some(Self { derive_revision, cook_revision, mesh_bytes, mesh_modified, mesh_hash, source_hash, failure })
+        let (mut failure, mut second_uv) = (None, Vec::new());
+        for line in lines {
+            match line.strip_prefix("second-uv ") {
+                Some(material) => second_uv.push(material.to_owned()),
+                None => failure = Some(line.strip_prefix("failed ")?.to_owned()),
+            }
+        }
+        Some(Self { derive_revision, cook_revision, mesh_bytes, mesh_modified, mesh_hash, source_hash, failure, second_uv })
     }
 
     /// Whether this build's derivation and cook wrote it. A build that cannot derive (a game) takes what
@@ -331,9 +341,11 @@ pub fn source_in(project: &Path, mesh: &Path, name: &str) -> PlantSourceFor {
         return PlantSourceFor { path: beside, mesh: mesh.to_path_buf(), name: name.to_owned(), state: SourceState::Authored };
     }
     let state = derived_state(project, mesh);
-    if let SourceState::Failed(reason) = &state {
-        // A failure of an earlier session is said again in this one, without running it again.
-        report_derivation(name, Some(reason));
+    // What an earlier session found is said again in this one, without running it again.
+    match &state {
+        SourceState::Failed(reason) => report_derivation(name, Some(reason), &[]),
+        SourceState::Ready => report_derivation(name, None, &read_stamp(&derived_path(project, mesh)).map_or_else(Vec::new, |s| s.second_uv)),
+        _ => {}
     }
     PlantSourceFor { path: derived_path(project, mesh), mesh: mesh.to_path_buf(), name: name.to_owned(), state }
 }
@@ -357,19 +369,28 @@ pub fn source_for(mesh_asset: &str) -> Option<PlantSourceFor> {
 /// The meshes whose derived cook failed, by name, for the Problems panel.
 static DERIVE_FAILURES: std::sync::Mutex<std::collections::BTreeMap<String, String>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+/// The materials of derived plants that sample the second uv set, by mesh name.
+static SECOND_UV: std::sync::Mutex<std::collections::BTreeMap<String, Vec<String>>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
 /// The source name the findings are published under.
 pub const FINDINGS_SOURCE: &str = "Clade";
 
 /// Records how the derivation of the mesh named `name` ended and republishes the failures: an error a
-/// mesh, listed until that mesh derives.
-fn report_derivation(name: &str, failure: Option<&str>) {
+/// mesh, listed until that mesh derives. `second_uv`: the materials a derived plant draws wrong, a warning
+/// each mesh.
+fn report_derivation(name: &str, failure: Option<&str>, second_uv: &[String]) {
     use pulsar_findings::{Category, Finding, Severity};
     let mut failed = DERIVE_FAILURES.lock().unwrap_or_else(|e| e.into_inner());
     let changed = match failure {
         Some(reason) => failed.insert(name.to_owned(), reason.to_owned()).as_deref() != Some(reason),
         None => failed.remove(name).is_some(),
     };
-    if !changed {
+    let mut sampled = SECOND_UV.lock().unwrap_or_else(|e| e.into_inner());
+    let was = sampled.remove(name).unwrap_or_default();
+    if !second_uv.is_empty() {
+        sampled.insert(name.to_owned(), second_uv.to_vec());
+    }
+    if !changed && was == second_uv {
         return;
     }
     let findings = failed
@@ -381,6 +402,14 @@ fn report_derivation(name: &str, failure: Option<&str>) {
                 ))
                 .subject(name.clone())
         })
+        .chain(sampled.iter().map(|(name, materials)| {
+            Finding::new(format!("clade-second-uv:{name}"), Category::Project, Severity::Warning, format!("The Clade of {name} has no second uv set, and a material samples it"))
+                .detail(format!(
+                    "A Clade's vertices have one uv set. These materials read the mesh's second one and get (0, 0) wherever the plant is drawn as a Clade: {}. Sample the first uv set in them, or draw this mesh without a Clade.",
+                    materials.join(", ")
+                ))
+                .subject(name.clone())
+        }))
         .collect();
     pulsar_findings::publish(FINDINGS_SOURCE, findings);
 }
@@ -478,6 +507,28 @@ mod deriving {
         Ok(Instanced { source, stats, vertices, triangles, triangle_material })
     }
 
+    /// The materials assigned to the mesh's slots whose graph reads the second uv set (`frag_uv1`), when the
+    /// mesh has one: a set of one value holds nothing.
+    fn second_uv_materials(project: &Path, data: &MeshData<'_>) -> Vec<String> {
+        let first = data.vertices.first().map(PackedVertex::lightmap_uv);
+        if data.vertices.iter().all(|v| Some(v.lightmap_uv()) == first) {
+            return Vec::new();
+        }
+        let mut found: Vec<String> = data
+            .slots
+            .iter()
+            .filter(|slot| !slot.material_asset.is_empty())
+            .filter(|slot| {
+                let graph = project.join(&slot.material_asset).join(helio_mats::asset::SHADER_GRAPH_FILE);
+                engine_fs::virtual_fs::read_file(&graph).is_ok_and(|bytes| bytes.windows(10).any(|w| w == b"\"frag_uv1\""))
+            })
+            .map(|slot| slot.material_asset.clone())
+            .collect();
+        found.sort();
+        found.dedup();
+        found
+    }
+
     fn stamp_path(derived: &Path) -> PathBuf {
         derived.with_extension(DERIVED_STAMP_EXTENSION)
     }
@@ -511,7 +562,7 @@ mod deriving {
             tracing::warn!("clade: the failure of {name} is not recorded ({error}); it is derived again next session");
         }
         tracing::error!("clade: {name} has no derived Clade: {reason}");
-        report_derivation(name, Some(&reason));
+        report_derivation(name, Some(&reason), &[]);
         reason
     }
 
@@ -528,7 +579,7 @@ mod deriving {
         };
         let derived = derived_path(project, mesh);
         let (mesh_bytes, mesh_modified) = mesh_stat(mesh).unwrap_or((0, 0));
-        let stamp = DerivedStamp { derive_revision: DERIVE_REVISION, cook_revision: COOK_REVISION, mesh_bytes, mesh_modified, mesh_hash, source_hash: 0, failure: None };
+        let stamp = DerivedStamp { derive_revision: DERIVE_REVISION, cook_revision: COOK_REVISION, mesh_bytes, mesh_modified, mesh_hash, source_hash: 0, failure: None, second_uv: second_uv_materials(project, data) };
         let started = std::time::Instant::now();
         phase("Grouping the mesh into repeated pieces");
         let Instanced { source, stats, vertices, triangles, triangle_material } = match instanced(data) {
@@ -582,7 +633,7 @@ mod deriving {
         if let Some(folder) = derived.parent() {
             engine_fs::disk_budget::enforce(folder, &CACHE);
         }
-        report_derivation(name, None);
+        report_derivation(name, None, &stamp.second_uv);
         tracing::info!(
             "clade: {name} derived in {:.1} s: {} triangles as {} prototypes and {} placements ({} stored), within the floor at all {} cameras -> {}",
             started.elapsed().as_secs_f32(),
@@ -608,7 +659,7 @@ mod deriving {
                 write_stamp(&derived, &stamp)?;
                 return match stamp.failure {
                     Some(reason) => {
-                        report_derivation(name, Some(&reason));
+                        report_derivation(name, Some(&reason), &[]);
                         Err(reason)
                     }
                     None => Ok(()),
@@ -720,7 +771,7 @@ mod tests {
     fn stamp_of(mesh: &Path, failure: Option<&str>) -> DerivedStamp {
         let (mesh_bytes, mesh_modified) = mesh_stat(mesh).unwrap();
         let (derive_revision, cook_revision) = revisions();
-        DerivedStamp { derive_revision, cook_revision, mesh_bytes, mesh_modified, mesh_hash: 7, source_hash: 9, failure: failure.map(str::to_owned) }
+        DerivedStamp { derive_revision, cook_revision, mesh_bytes, mesh_modified, mesh_hash: 7, source_hash: 9, failure: failure.map(str::to_owned), second_uv: Vec::new() }
     }
 
     fn write_stamp(derived: &Path, stamp: &DerivedStamp) {
@@ -748,14 +799,14 @@ mod tests {
 
     #[test]
     fn a_stamp_round_trips_and_anything_else_is_no_stamp() {
-        let ok = DerivedStamp { derive_revision: 3, cook_revision: 4, mesh_bytes: 1 << 40, mesh_modified: u128::from(u64::MAX) * 3, mesh_hash: 0xdead_beef_0000_0001, source_hash: 2, failure: None };
+        let ok = DerivedStamp { derive_revision: 3, cook_revision: 4, mesh_bytes: 1 << 40, mesh_modified: u128::from(u64::MAX) * 3, mesh_hash: 0xdead_beef_0000_0001, source_hash: 2, failure: None, second_uv: vec!["materials/leaf.material".into()] };
         assert_eq!(DerivedStamp::decode(&ok.encode()), Some(ok.clone()));
         let failed = DerivedStamp { source_hash: 0, failure: Some("outside the floor at 3 of 48 cameras; worst at yaw 45".into()), ..ok.clone() };
         assert_eq!(DerivedStamp::decode(&failed.encode()), Some(failed.clone()));
         // A reason is one line, and bounded.
         let long = DerivedStamp { failure: Some(format!("first\nsecond {}", "x".repeat(5000))), ..ok.clone() };
         let text = long.encode();
-        assert!(text.len() < MAX_STAMP_BYTES && text.lines().count() == 5);
+        assert!(text.len() < MAX_STAMP_BYTES && text.lines().count() == 6);
         assert!(DerivedStamp::decode(&text).unwrap().failure.unwrap().starts_with("first second x"));
         for damaged in ["", "clade-derived 2\n", "clade-derived 1\nrevisions 1\n", ok.encode().replace("mesh ", "mash ").as_str(), format!("{}more\n", ok.encode()).as_str()] {
             assert_eq!(DerivedStamp::decode(damaged), None, "{damaged:?}");

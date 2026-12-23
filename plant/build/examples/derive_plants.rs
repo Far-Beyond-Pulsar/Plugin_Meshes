@@ -9,6 +9,7 @@
 //!   --pictures      full | grouped | cooked, near, middle and far, as PNG
 //!   --gate          also the 48 cameras of the store's gate
 //!   --threads N     worker threads (default 12)
+//!   --vg            also the mesh as ordinary virtual geometry that keeps thin shapes, cut at one pixel
 //!   --whole         group nothing: the plant is one prototype placed once
 //!   --tolerance T   how far a piece's vertices may be from its prototype's, in piece sizes (default 0.06)
 //!   --only TEXT     plants whose name holds TEXT
@@ -21,7 +22,7 @@
 #![allow(clippy::disallowed_methods)]
 
 use helio_clade_build::cook::{apply, choose, components, cook_asset_reported, from_asset, roles, CookOptions, Thinning, DEFAULT_PIXEL_ERROR};
-use helio_clade_build::fidelity::{camera_for, compare, quarter_pixel_moved, within_floor, Fidelity, Image, Light, Material, Resolve, Texture};
+use helio_clade_build::fidelity::{camera_for, compare, quarter_pixel_moved, within_floor, Fidelity, Image, Light, Material, Plant, Resolve, Texture};
 use helio_clade_build::source::from_mesh::{check, flat_plant, source_from_mesh, FlatMesh, Gate, Grouping};
 use helio_clade_build::source::{plant, Shape};
 use helio_clade_format::source::{MaterialRole, SourceMaterial, SourceVertex};
@@ -52,6 +53,7 @@ struct Options {
     only: Option<String>,
     tolerance: Option<f32>,
     whole: bool,
+    vg: bool,
     jobs: PathBuf,
 }
 
@@ -66,6 +68,7 @@ fn options() -> Result<Options, String> {
             "--pictures" => o.pictures = true,
             "--gate" => o.gate = true,
             "--threads" => o.threads = value()?.parse().map_err(|_| "--threads: a number")?,
+            "--vg" => o.vg = true,
             "--whole" => o.whole = true,
             "--tolerance" => o.tolerance = Some(value()?.parse().map_err(|_| "--tolerance: a number")?),
             "--only" => o.only = Some(value()?),
@@ -133,6 +136,25 @@ fn save(path: &Path, images: &[Image], half: u32) -> Result<(), String> {
         image::Rgb(std::array::from_fn(|k| (img.rgb[i][k] + sky).min(255.0) as u8))
     });
     out.save(path).map_err(|e| e.to_string())
+}
+
+/// The clusters of `file` the renderer draws from `cam` at an error of one pixel.
+fn cut(file: &[u8], cam: &helio_clade_build::fidelity::Camera, height: u32, materials: &[Material]) -> Result<Plant, String> {
+    use helio_clade_build::fidelity::{Proto, Vertex};
+    let reader = helio_vg_build::VgeoReader::parse(file).map_err(|e| e.to_string())?;
+    let scale = height as f32 / (2.0 * (cam.fov_y * 0.5).tan());
+    let mut all = Proto::default();
+    for s in reader.select_clusters(1.0, &helio_vg_build::Projection { eye: cam.eye, scale }).map_err(|e| e.to_string())? {
+        let c = reader.decode(&s).map_err(|e| e.to_string())?;
+        let base = all.verts.len() as u32;
+        all.verts.extend(c.positions.iter().zip(c.attributes.chunks_exact(helio_vg_format::ATTR_STRIDE as usize)).map(|(&p, a)| {
+            let a = helio_vg_format::VertexAttr::decode(a).unwrap();
+            Vertex { p, n: a.normal, uv: a.uv0 }
+        }));
+        all.tris.extend(c.tris.iter().map(|t| t.map(|i| base + u32::from(i))));
+        all.tri_material.extend(std::iter::repeat_n(s.cluster.material_slot(), c.tris.len()));
+    }
+    Ok(Plant::single(all, materials.to_vec()))
 }
 
 /// The largest factor `m` lengthens any direction by.
@@ -235,6 +257,7 @@ fn one(job: &Value, o: &Options) -> Result<Value, String> {
     let (clade, report) = cook_asset_reported(&source, helio_clade_format::fnv1a64(&bytes), &CookOptions::DEFAULT);
     out["cook_s"] = json!(lap());
     out["cook_cpu_s"] = json!(process::cpu_seconds() - cpu);
+    out["tuning"] = json!(format!("{:?}", clade.tuning));
     out["levels"] = json!(report.counts());
     let encoded = clade.encode().map_err(|e| e.to_string())?;
     out["clade_kb"] = json!(encoded.len() >> 10);
@@ -255,6 +278,16 @@ fn one(job: &Value, o: &Options) -> Result<Value, String> {
     let light = Light::default();
     let res = Resolve { height: HEIGHT, ..Resolve::PLAN };
     out["placed_pieces"] = json!(pieces.placements.len());
+    let vgeo = match o.vg {
+        true => {
+            lap();
+            let cpu = process::cpu_seconds();
+            let file = helio_vg_build::build_vgeo_observed(&input, &helio_vg_build::BuildOptions::default(), true, &mut |_| {}).map_err(|e| format!("virtual geometry: {e}"))?;
+            out["vg"] = json!({"bytes": file.len(), "cook_s": lap(), "cook_cpu_s": process::cpu_seconds() - cpu});
+            Some(file)
+        }
+        false => None,
+    };
     let mut sizes = serde_json::Map::new();
     for (label, pixels) in SIZES {
         let cam = camera_for(centre, radius, pixels / HEIGHT as f32, 0.6, -0.45, res.fov_y);
@@ -280,8 +313,16 @@ fn one(job: &Value, o: &Options) -> Result<Value, String> {
             "within_floor": within_floor(&m, &floor), "triangles": drawn.into_inner() / u64::from(res.frames), "pieces_drawn": parts.into_inner() / u64::from(res.frames),
             "colour_full": mean_colour(&truth), "colour_cooked": mean_colour(&rep.resolved),
         }));
+        let mut shown = vec![truth, grouped, rep.resolved];
+        if let Some(file) = &vgeo {
+            let cut = cut(file, &cam, res.height, &full.materials)?;
+            let picture = res.render(&cut, &cam, &light);
+            let m = compare(&picture, &shown[0]);
+            sizes[label]["vg"] = json!({"measure": numbers(&m), "within_floor": within_floor(&m, &floor), "triangles": cut.triangles()});
+            shown.push(picture);
+        }
         if o.pictures {
-            save(&o.out.join(format!("{name}_{label}.png")), &[truth, grouped, rep.resolved], ((pixels * 0.52) as u32).min(HEIGHT / 2))?;
+            save(&o.out.join(format!("{name}_{label}.png")), &shown, ((pixels * 0.52) as u32).min(HEIGHT / 2))?;
         }
     }
     out["sizes"] = Value::Object(sizes);
