@@ -340,6 +340,8 @@ pub fn register_mesh_assets() {
     static REGISTER: std::sync::Once = std::sync::Once::new();
     REGISTER.call_once(|| {
         pulsar_scenedb::register_loader(MESH_ASSET_KIND, load_mesh_asset);
+        pulsar_scenedb::register_load_cost(MESH_ASSET_KIND, crate::load_cost::load_cost);
+        pulsar_scenedb::register_asset_extent(MESH_ASSET_KIND, crate::load_cost::extent);
         pulsar_scenedb::register_payload_size(MESH_ASSET_KIND, |payload| {
             payload
                 .downcast_ref::<LoadedMesh>()

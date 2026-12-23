@@ -82,6 +82,7 @@ pub mod impostor_status;
 pub mod impostor_store;
 #[cfg(feature = "gpu")]
 mod lod_findings;
+mod load_cost;
 pub mod mesh_cache;
 pub mod mesh_files;
 #[cfg(feature = "gpu")]

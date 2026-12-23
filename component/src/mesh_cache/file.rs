@@ -251,6 +251,21 @@ pub fn open_asset(path: &Path) -> Option<(MeshAssetFile, u128)> {
     Some((asset.into(), id))
 }
 
+/// The converted geometry of the `.mesh` at `path` in the derived-data cache.
+fn converted(path: &Path) -> pulsar_scenedb::DerivedRequest<'_> {
+    pulsar_scenedb::DerivedRequest {
+        kind: "mesh_geometry",
+        source: path,
+        settings: "",
+        version: 1,
+    }
+}
+
+/// Whether [`open_converted`] finds the `.mesh` at `path` converted already.
+pub(crate) fn is_converted(path: &Path) -> bool {
+    pulsar_scenedb::derived_ranges(&converted(path), &[]).is_some()
+}
+
 /// The `.mesh` at `path`, whose geometry is not in the file as it is used (an
 /// older version, or vertices without a UV), converted once into the project's
 /// derived-data cache and mapped from there (`stored_geometry`): the file stays
@@ -265,13 +280,7 @@ pub fn open_converted(path: &Path) -> Option<(MeshAssetFile, u128)> {
     if layout.metadata_start - layout.vertex_start < WORTH_A_FILE {
         return None;
     }
-    let request = pulsar_scenedb::DerivedRequest {
-        kind: "mesh_geometry",
-        source: path,
-        settings: "",
-        version: 1,
-    };
-    let stored = crate::stored_geometry::derive(&request, || {
+    let stored = crate::stored_geometry::derive(&converted(path), || {
         let (mut asset, ..) = read_asset_file(path)?;
         ensure_uv0(&mut asset.geometry);
         Some(crate::stored_geometry::Made {
@@ -337,11 +346,14 @@ pub(crate) fn is_old_file(path: &Path) -> bool {
 }
 
 /// What a `.mesh` header says of the geometry it holds.
-#[cfg(feature = "gpu")]
+#[cfg_attr(not(feature = "gpu"), allow(dead_code))]
 pub(crate) struct GeometryCounts {
     pub vertices: usize,
     pub indices: usize,
     pub content_id: u128,
+    pub bounds: Option<MeshLocalBounds>,
+    /// It is in the form it is used in.
+    pub mappable: bool,
     /// It stores virtual-geometry clusters.
     pub has_clusters: bool,
     pub settings: MeshAssetSettings,
@@ -349,7 +361,6 @@ pub(crate) struct GeometryCounts {
 
 /// The size of the geometry in the `.mesh` at `path`: its header and metadata
 /// are read. `None` for another file, or a v1 one, which has no id.
-#[cfg(feature = "gpu")]
 pub(crate) fn geometry_counts(path: &Path) -> Option<GeometryCounts> {
     let mut file = engine_fs::virtual_fs::open_read(path).ok()?;
     let layout = Layout::read(&mut *file)?;
@@ -358,6 +369,8 @@ pub(crate) fn geometry_counts(path: &Path) -> Option<GeometryCounts> {
         vertices: layout.vertices,
         indices: layout.indices,
         content_id: layout.content_id?,
+        bounds: layout.bounds,
+        mappable: layout.version == VERSION_MAPPABLE,
         has_clusters: layout.end > layout.vgeo_start,
         settings,
     })

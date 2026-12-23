@@ -17,6 +17,7 @@ use pulsar_scenedb::gpu::SceneGpuStore;
 use pulsar_scenedb::{AssetId, ChangeCursor, ChangeRead, ComponentChange, World};
 
 use crate::components::{MeshGeometryKey, StaticMeshComponent};
+use crate::mesh_cache::GeometryCounts;
 use crate::virtual_geometry_host::FallbackSize;
 
 /// Vertices and indices.
@@ -145,7 +146,14 @@ fn spawn_read(assets: Vec<AssetId>) -> mpsc::Receiver<Vec<(AssetId, Counts)>> {
                 let Some((_, source)) = asset.source() else {
                     continue;
                 };
-                if let Some(counts) = counts_of(Path::new(source.as_ref())) {
+                let path = Path::new(source.as_ref());
+                let Some(file) = crate::mesh_cache::geometry_counts(path) else {
+                    continue;
+                };
+                if let Some(bounds) = &file.bounds {
+                    crate::load_cost::note_extent(asset, bounds);
+                }
+                if let Some(counts) = counts_of(path, &file) {
                     read.push((asset, counts));
                 }
             }
@@ -156,10 +164,9 @@ fn spawn_read(assets: Vec<AssetId>) -> mpsc::Receiver<Vec<(AssetId, Counts)>> {
 }
 
 /// What loading the mesh file at `path` will put in the pools, from its header
-/// and that of its stored fallback cut. `None` when that is not known before it
-/// is loaded: a source model, or a fallback that was never cut.
-fn counts_of(path: &Path) -> Option<Counts> {
-    let file = crate::mesh_cache::geometry_counts(path)?;
+/// (`file`) and that of its stored fallback cut. `None` when the fallback was
+/// never cut, so its size is not known.
+pub(crate) fn counts_of(path: &Path, file: &GeometryCounts) -> Option<Counts> {
     let whole = [file.vertices as u64, file.indices as u64];
     if !file.has_clusters {
         return Some(whole);
@@ -215,8 +222,9 @@ mod tests {
         let path =
             std::env::temp_dir().join(format!("expected-geometry-{}.mesh", std::process::id()));
         std::fs::write(&path, crate::mesh_cache::encode(&upload, 7)).unwrap();
-        assert_eq!(counts_of(&path), Some([300, 300]));
+        let file = crate::mesh_cache::geometry_counts(&path).unwrap();
+        assert_eq!(counts_of(&path, &file), Some([300, 300]));
         let _ = std::fs::remove_file(&path);
-        assert_eq!(counts_of(&path), None);
+        assert!(crate::mesh_cache::geometry_counts(&path).is_none());
     }
 }
