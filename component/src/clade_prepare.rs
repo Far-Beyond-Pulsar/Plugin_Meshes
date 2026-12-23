@@ -162,6 +162,9 @@ fn cook_job(project: &Path, asset: &Path, bytes: Vec<u8>, again: bool) -> Result
                 if !notes.orphans.is_empty() || !notes.unknown_materials.is_empty() {
                     tracing::warn!("clade: {} edit layer: {} edits found no placement, {} material overrides name no material", path.display(), notes.orphans.len(), notes.unknown_materials.len());
                 }
+                if plant.tuning.twig_px > 0.0 {
+                    task.info(&format!("twigs are thinned under {} times the twig width setting", plant.tuning.twig_px));
+                }
                 if task.is_cancelled() {
                     return Ok(());
                 }
