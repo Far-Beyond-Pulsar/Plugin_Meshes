@@ -1643,7 +1643,7 @@ fn load_stored(store: &Store, content: u128) -> Option<VgeoBytes> {
 /// Whether the project has thin shapes keep what they cover.
 #[cfg(feature = "prepare")]
 fn keep_thin_shapes() -> bool {
-    VirtualGeometrySettings::from_config(engine_state::settings::global_config()).keep_thin_shapes
+    crate::vg_settings::VirtualGeometrySettings::from_config(engine_state::settings::global_config()).keep_thin_shapes
 }
 
 /// [`load_stored`], if it was also made as the project's settings ask. Only the
@@ -1651,7 +1651,7 @@ fn keep_thin_shapes() -> bool {
 #[cfg(feature = "prepare")]
 fn load_prepared(store: &Store, content: u128) -> Option<VgeoBytes> {
     load_stored(store, content)
-        .filter(|stored| helio_vg_build::keeps_cover(stored.header()) == keep_thin_shapes())
+        .filter(|stored| helio_vg_build::keeps_cover(&stored.header()) == keep_thin_shapes())
 }
 
 #[cfg(feature = "prepare")]
