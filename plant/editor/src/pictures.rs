@@ -270,7 +270,7 @@ impl Inner {
             return;
         }
         let name = this.doc.path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let (title, duration) = if lane == 0 { (format!("Draw parts of {name}"), TaskDuration::Short) } else { (format!("Draw pictures of {name}"), TaskDuration::Long) };
+        let (title, duration) = if lane == 0 { (rust_i18n::t!("Clade.Task.DrawParts", name = name).to_string(), TaskDuration::Short) } else { (rust_i18n::t!("Clade.Task.DrawPictures", name = name).to_string(), TaskDuration::Long) };
         let inner = this.clone();
         editor_task_queue::global().submit(TaskDescription::new(title, "Thumbnails", duration), move |ctx| {
             inner.work(lane, &ctx);
@@ -355,10 +355,10 @@ impl Inner {
         };
         let mut from_original = |side: u32| {
             let held = original.get_or_insert_with(|| {
-                ctx.set_phase("Reading the original mesh");
+                ctx.set_phase(rust_i18n::t!("Clade.Phase.ReadOriginal").to_string());
                 original::load(&self.doc)
             });
-            ctx.set_phase("Drawing");
+            ctx.set_phase(rust_i18n::t!("Clade.Phase.Draw").to_string());
             let held = held.as_ref()?;
             Some(tree(&held.plant, &held.materials(&self.doc, &source.materials), side))
         };

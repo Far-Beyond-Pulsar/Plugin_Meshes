@@ -24,16 +24,22 @@ pub fn percent(share: f32) -> String {
     format!("{:.0}%", share * 100.0)
 }
 
+/// `one` and `many` are translation keys; `many` takes `%{n}`.
 pub fn count(n: u64, one: &str, many: &str) -> String {
-    if n == 1 { format!("1 {one}") } else { format!("{} {many}", group(n)) }
+    let key = if n == 1 { one } else { many };
+    rust_i18n::t!(key, n = group(n)).to_string()
 }
 
 pub fn copies(n: u64) -> String {
-    count(n, "copy", "copies")
+    count(n, "Clade.Count.Copy", "Clade.Count.Copies")
+}
+
+pub fn shapes(n: u64) -> String {
+    count(n, "Clade.Count.Shape", "Clade.Count.Shapes")
 }
 
 pub fn triangles(n: u64) -> String {
-    format!("{} triangles", group(n))
+    rust_i18n::t!("Clade.Count.Triangles", n = group(n)).to_string()
 }
 
 /// A building block's size: `0.79 m`.
@@ -57,29 +63,35 @@ pub fn megabytes(bytes: u64) -> String {
 }
 
 pub fn used_from(m: f32) -> String {
-    if m < 1.0 { "Close up".into() } else { metres(m) }
+    if m < 1.0 { rust_i18n::t!("Clade.Words.CloseUp").to_string() } else { metres(m) }
 }
 
 /// "4 building blocks, 383 pieces".
 pub fn parts(model: &Model) -> String {
-    format!("{}, {}", count(model.blocks.len() as u64, "building block", "building blocks"), count(model.pieces.len() as u64, "piece", "pieces"))
+    let blocks = count(model.blocks.len() as u64, "Clade.Count.Block", "Clade.Count.Blocks");
+    format!("{blocks}, {}", pieces(model.pieces.len() as u64))
+}
+
+fn pieces(n: u64) -> String {
+    count(n, "Clade.Count.Piece", "Clade.Count.Pieces")
 }
 
 /// "236 pieces, 192 of them leaves".
 pub fn placed(block: &Block) -> String {
-    let pieces = count(block.placed.into(), "piece", "pieces");
+    let pieces = pieces(block.placed.into());
     match block.leaves {
-        0 => format!("{pieces}, no leaves"),
-        n => format!("{pieces}, {} of them leaves", group(n.into())),
+        0 => rust_i18n::t!("Clade.Words.NoLeaves", pieces = pieces).to_string(),
+        n => rust_i18n::t!("Clade.Words.OfThemLeaves", pieces = pieces, leaves = group(n.into())).to_string(),
     }
 }
 
 /// The heading over a block's leaves or its twigs.
 pub fn pieces_heading(leaf: bool, block: &Block, n: usize) -> String {
     match (leaf, block.leaves) {
-        (true, _) => format!("Leaves ({n} {})", if n == 1 { "shape" } else { "shapes" }),
-        (false, 0) => format!("Bark pieces ({n})"),
-        (false, _) => format!("Twigs ({n})"),
+        (true, _) if n == 1 => rust_i18n::t!("Clade.Words.LeavesOneShape").to_string(),
+        (true, _) => rust_i18n::t!("Clade.Words.LeavesShapes", n = n).to_string(),
+        (false, 0) => rust_i18n::t!("Clade.Words.BarkPieces", n = n).to_string(),
+        (false, _) => rust_i18n::t!("Clade.Words.Twigs", n = n).to_string(),
     }
 }
 
@@ -101,18 +113,18 @@ pub fn verdict(from: f32, clade: u64, original: Option<u64>) -> String {
         Some(original) => {
             let times = clade as f32 / original as f32;
             if times > HEAVIER {
-                format!("At {from} this Clade draws {times:.1} times as many triangles as the original")
+                rust_i18n::t!("Clade.Words.VerdictHeavier", from = from, times = format!("{times:.1}")).to_string()
             } else {
-                format!("At {from} this Clade draws {} of the original's triangles", percent(times))
+                rust_i18n::t!("Clade.Words.VerdictShare", from = from, share = percent(times)).to_string()
             }
         }
-        None => format!("At {from} this Clade draws {} triangles", short(clade)),
+        None => rust_i18n::t!("Clade.Words.VerdictAlone", from = from, triangles = short(clade)).to_string(),
     }
 }
 
 /// What the whole tree's numbers are measured against.
 pub fn compared(from: f32) -> String {
-    format!("Compared with the original mesh at {}, averaged over {SIDES} sides.", metres(from))
+    rust_i18n::t!("Clade.Words.Compared", from = metres(from), sides = SIDES).to_string()
 }
 
 /// "+5%", "0%", "-3%".
@@ -161,17 +173,20 @@ impl Build {
 
     pub fn text(&self) -> String {
         match self {
-            Self::Reading => "Reading the plant".into(),
-            Self::NoSource => "Its source is missing, so it can't be rebuilt".into(),
-            Self::Missing => "Not built yet".into(),
-            Self::OutOfDate => "Out of date".into(),
-            Self::Current { seconds: Some(s) } => format!("Up to date, built in {s:.0} s"),
-            Self::Current { seconds: None } => "Up to date".into(),
-            Self::Waiting { ahead: 0 } => "Rebuilding next. You can keep looking around".into(),
-            Self::Waiting { ahead } => format!("Rebuilding after {}. You can keep looking around", count(*ahead as u64, "other task", "other tasks")),
-            Self::Running { progress: Some(p) } => format!("Rebuilding, {}. You can keep looking around", percent(p.clamp(0.0, 1.0))),
-            Self::Running { progress: None } => "Rebuilding. You can keep looking around".into(),
-            Self::Failed(_) => "The last build failed".into(),
+            Self::Reading => rust_i18n::t!("Clade.Words.Reading").to_string(),
+            Self::NoSource => rust_i18n::t!("Clade.Build.NoSource").to_string(),
+            Self::Missing => rust_i18n::t!("Clade.Build.Missing").to_string(),
+            Self::OutOfDate => rust_i18n::t!("Clade.Build.OutOfDate").to_string(),
+            Self::Current { seconds: Some(s) } => rust_i18n::t!("Clade.Build.CurrentIn", seconds = format!("{s:.0}")).to_string(),
+            Self::Current { seconds: None } => rust_i18n::t!("Clade.Build.Current").to_string(),
+            Self::Waiting { ahead: 0 } => rust_i18n::t!("Clade.Build.Next").to_string(),
+            Self::Waiting { ahead } => {
+                let tasks = count(*ahead as u64, "Clade.Count.OtherTask", "Clade.Count.OtherTasks");
+                rust_i18n::t!("Clade.Build.After", tasks = tasks).to_string()
+            }
+            Self::Running { progress: Some(p) } => rust_i18n::t!("Clade.Build.Progress", percent = percent(p.clamp(0.0, 1.0))).to_string(),
+            Self::Running { progress: None } => rust_i18n::t!("Clade.Build.Running").to_string(),
+            Self::Failed(_) => rust_i18n::t!("Clade.Build.Failed").to_string(),
         }
     }
 }
