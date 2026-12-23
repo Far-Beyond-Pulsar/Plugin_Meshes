@@ -60,6 +60,12 @@ struct Globals {
     time: f32, // RADIANT_GLOBALS_TIME: seconds since start, for graph time nodes
 }
 
+// `VertexOutput::marks`: the instance moves by itself (its transform, skin or coordinate space changed since
+// last frame). 1, as `gbuffer_motion` takes it.
+const MESH_MARK_MOVING: u32 = 1u;
+// It takes no decals (`INSTANCE_FLAG_NO_DECALS`).
+const MESH_MARK_NO_DECALS: u32 = 2u;
+
 // Whether the graph requested baked lighting's lightmap UV as the G-buffer's
 // surface payload (`helio_frame_api::gbuffer::payload`): the drawer then
 // writes each lightmapped object's atlas UV there.
@@ -143,12 +149,6 @@ struct Vertex {
     @location(4) tangent:        u32,
     @location(5) lightmap_uv:    vec2<f32>,  // UV1 — dedicated lightmap channel, non-overlapping [0,1]
 }
-
-// `VertexOutput::marks`: the instance moves by itself (its transform, skin or coordinate space changed since
-// last frame). 1, as `gbuffer_motion` takes it.
-const MESH_MARK_MOVING: u32 = 1u;
-// It takes no decals (`INSTANCE_FLAG_NO_DECALS`).
-const MESH_MARK_NO_DECALS: u32 = 2u;
 
 struct VertexOutput {
     @invariant @builtin(position) clip_position: vec4<f32>,
