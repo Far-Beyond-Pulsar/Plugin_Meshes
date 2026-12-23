@@ -1,12 +1,15 @@
 //! The transparent drawer's programs as the pass compiles them (its program
 //! with the media composite, every built-in surface template and the demo's
 //! custom ones, with and without a material graph, both binding tiers, the
-//! shading and feedback roles, unshadowed, with shadow maps and traced, lit in full and as points), and
+//! shading and feedback roles, unshadowed, with shadow maps and traced, lit in full and as points,
+//! their indirect light the sky's or the probes'), and
 //! the composite and blur programs, validate with naga.
 
 use helio_light_api::ForwardLampModel;
 use helio_mats::{ProgramRole, RadiantTemplateRegistry};
-use helio_pass_transparent::{program_snippets, shadowed_program, SurfaceShadows};
+use helio_pass_transparent::{
+    program_snippets, shadowed_program, SurfaceShadows, SurroundingLight,
+};
 
 fn validate(name: &str, source: &str) {
     let module = naga::front::wgsl::parse_str(source)
@@ -37,12 +40,15 @@ fn the_transparent_program_composes_with_every_template_and_validates() {
     ] {
         registry.register_str(name, source.to_string());
     }
-    for (shadows, lamps) in [
-        (SurfaceShadows::None, ForwardLampModel::Point),
-        (SurfaceShadows::None, ForwardLampModel::Full),
-        (SurfaceShadows::Maps, ForwardLampModel::Point),
-        (SurfaceShadows::Maps, ForwardLampModel::Full),
-        (SurfaceShadows::Rays, ForwardLampModel::Full),
+    use SurroundingLight::{Probes, Sky};
+    for (shadows, lamps, surroundings) in [
+        (SurfaceShadows::None, ForwardLampModel::Point, Sky),
+        (SurfaceShadows::None, ForwardLampModel::Full, Sky),
+        (SurfaceShadows::Maps, ForwardLampModel::Point, Probes),
+        (SurfaceShadows::Maps, ForwardLampModel::Full, Sky),
+        (SurfaceShadows::Maps, ForwardLampModel::Full, Probes),
+        (SurfaceShadows::Rays, ForwardLampModel::Full, Sky),
+        (SurfaceShadows::Rays, ForwardLampModel::Full, Probes),
     ] {
         let snippets = program_snippets(shadows, lamps);
         for role in [ProgramRole::Shading, ProgramRole::Feedback] {
@@ -66,7 +72,7 @@ fn the_transparent_program_composes_with_every_template_and_validates() {
                         };
                         let source = helio_mats::compose_program(
                             template,
-                            &shadowed_program(shadows, lamps, binding),
+                            &shadowed_program(shadows, lamps, surroundings, binding),
                             graph,
                             &snippets,
                             binding,
@@ -79,7 +85,7 @@ fn the_transparent_program_composes_with_every_template_and_validates() {
                         );
                         validate(
                             &format!(
-                                "transparent {role:?} / {} shadows {shadows:?} lamps {lamps:?} {mode:?} graph {graph}",
+                                "transparent {role:?} / {} shadows {shadows:?} lamps {lamps:?} light {surroundings:?} {mode:?} graph {graph}",
                                 template.name,
                             ),
                             &source,
