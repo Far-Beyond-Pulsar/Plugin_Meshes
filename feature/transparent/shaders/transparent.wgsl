@@ -68,6 +68,8 @@ struct Globals {
     blur_levels:       f32,
     // Rays toward local lights a fragment traces (`TransparencySettings::shadow_rays`).
     shadow_rays:       u32,
+    // 1: the indirect light is the probes' where they reach (`TransparencySettings::bounced_light`).
+    bounced_light:     u32,
 }
 
 @group(0) @binding(0) var<storage, read> cameras: array<Camera, 2>;
@@ -174,6 +176,24 @@ fn vs_main(vertex: Vertex, @location(15) slot: u32, @builtin(vertex_index) verte
     out.world_scale    = (length(inst.transform[0].xyz) + length(inst.transform[1].xyz)
         + length(inst.transform[2].xyz)) / 3.0;
     return out;
+}
+
+// The indirect light round a point, on a surface facing one way
+// (`transparent_surroundings`, composed after this program:
+// `surroundings_probes.wgsl`, or `surroundings_sky.wgsl`).
+struct Surroundings {
+    // Irradiance / pi, in `surface_ambient`'s units.
+    light:  vec3<f32>,
+    // The share of the open sky's light that arrives, by colour: what a
+    // reflection of the sky keeps here.
+    share:  vec3<f32>,
+    // What arrives beyond the open sky's light (a sunlit wall's).
+    excess: vec3<f32>,
+}
+
+// Nothing between the point and the sky, whose light is `open`.
+fn transparent_open_sky(open: vec3<f32>) -> Surroundings {
+    return Surroundings(open, vec3<f32>(1.0), vec3<f32>(0.0));
 }
 
 // HELIO_TRANSPARENT_REACTIVITY: location 3 carries alpha coverage for TAA.
@@ -466,11 +486,12 @@ fn fs_main(input: VertexOutput) -> TransparentOutput {
         N, V, f0, s.albedo.rgb, roughness, metallic,
     );
     let from_camera = input.world_position - eye;
-    let ambient = surface_ambient(from_camera, N,
-        globals.ambient_color.rgb * globals.ambient_intensity, true) * s.ao;
+    let surroundings = transparent_surroundings(from_camera, N,
+        globals.ambient_color.rgb * globals.ambient_intensity);
+    let ambient = surroundings.light * s.ao;
     // The specular lobe's reflectance (energy kept by multiple scattering)
     // and the environment along the mirror direction: the sky's radiance, or
-    // the ambient hemisphere without a sky.
+    // the ambient hemisphere without a sky, as much of it as reaches this place.
     let lobe = bsdf_specular_reflectance(NoV, roughness * roughness, f0);
     let R = reflect(-V, N);
     var environment = surface_ambient(from_camera, R,
@@ -478,6 +499,7 @@ fn fs_main(input: VertexOutput) -> TransparentOutput {
     if sky_frame.planet.w > 0.5 {
         environment = sky_radiance_eval(from_camera * 0.001, R);
     }
+    environment = environment * surroundings.share + surroundings.excess;
     // The body: diffuse reflection of what does not pass through.
     let body = (1.0 - transmits) * (Lo.diffuse + s.albedo.rgb * (1.0 - metallic) * ambient);
     var radiance = body + Lo.specular + lobe * environment * s.ao + s.emissive;

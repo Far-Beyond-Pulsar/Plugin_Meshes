@@ -9,7 +9,7 @@
 #[path = "../../../test-support/fxc.rs"]
 mod fxc;
 
-use helio_pass_transparent::SurfaceShadows;
+use helio_pass_transparent::{SurfaceShadows, SurroundingLight};
 
 const GRAPH: &str = "/*RADIANT_GRAPH_DECLARATIONS*/\nfn graph_tint() -> vec3<f32> { return vec3<f32>(0.5, 0.7, 1.0); }\n/*RADIANT_GRAPH_BODY*/\nalbedo = vec4<f32>(graph_tint(), 0.4);\nalpha = 0.4;\nmaterial_graph_transmission = 0.5;\n";
 
@@ -51,7 +51,12 @@ fn transparent_programs_compile_under_fxc() {
                     ),
                     helio_mats::compose_program(
                         template,
-                        &helio_pass_transparent::shadowed_program(shadows, lamps, binding),
+                        &helio_pass_transparent::shadowed_program(
+                            shadows,
+                            lamps,
+                            SurroundingLight::Probes,
+                            binding,
+                        ),
                         graph,
                         &helio_pass_transparent::program_snippets(shadows, lamps),
                         binding,
