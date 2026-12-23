@@ -106,6 +106,13 @@ pub static VIRTUAL_GEOMETRY: Group = Group {
             0.01,
             "How far, as a share of the mesh's radius, its simple copy may be from the real shape. The copy is what shadows and rays see, and what shows until the detail has loaded. Lower is closer and takes more video memory. A mesh can set its own in the mesh viewer",
         ))),
+        advanced(after_restart(toggle(
+            "keep_thin_shapes",
+            "Keep Thin Shapes",
+            PAGE,
+            false,
+            "Simplified vines, roots and grass are widened so that they do not get thinner and fade out with distance; close to it their outline is a little less exact. Turning it on or off prepares every mesh with virtual geometry again. Meshes too intricate for the ordinary way always do this",
+        ))),
         advanced(live(toggle(
             "two_phase_occlusion",
             "Two-Step Hidden Check",
@@ -184,6 +191,9 @@ pub struct VirtualGeometrySettings {
     pub page_budget_mb: u32,
     /// Ceiling on visible clusters per frame (a ceiling, not an allocation).
     pub max_visible_clusters: u32,
+    /// Meshes are prepared so that thin things keep what they cover
+    /// (`helio_vg_build::build_vgeo_observed`).
+    pub keep_thin_shapes: bool,
     /// Two-phase (previous-frame then current-frame Hi-Z) occlusion culling.
     pub two_phase_occlusion: bool,
     /// Tier 3: dense tiles (ray-traced where proxies are resident, else the
@@ -228,6 +238,7 @@ impl VirtualGeometrySettings {
             dense_sensitivity: f("dense_sensitivity"),
             page_budget_mb: n("page_budget_mb"),
             max_visible_clusters: n("max_visible_clusters"),
+            keep_thin_shapes: settings.bool("keep_thin_shapes"),
             two_phase_occlusion: settings.bool("two_phase_occlusion"),
             tier3: settings.bool("tier3"),
             fallback_relative_error: f("fallback_relative_error"),
@@ -285,7 +296,7 @@ mod tests {
         assert_eq!(s.dense_sensitivity, 1.0);
         assert_eq!(s.page_budget_mb, 512);
         assert_eq!(s.max_visible_clusters, 4_194_304);
-        assert!(s.two_phase_occlusion && !s.tier3);
+        assert!(s.two_phase_occlusion && !s.tier3 && !s.keep_thin_shapes);
         assert_eq!(s.fallback_relative_error, helio_vg_stream::ProxyOptions::DEFAULT_RELATIVE_ERROR);
         assert_eq!(s.swap_budget_ms, 4);
         assert_eq!(s.sanitized(), s, "the defaults are inside their own ranges");

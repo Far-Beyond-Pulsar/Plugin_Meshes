@@ -135,3 +135,15 @@ fn a_surface_of_many_uv_charts_reaches_a_small_root() {
 fn an_outline_without_inner_vertices_reaches_a_small_root() {
     check(&fronds(), true);
 }
+
+#[test]
+fn a_build_says_whether_it_keeps_the_cover_of_thin_shapes() {
+    let mesh = fronds();
+    for keep in [false, true] {
+        let options = BuildOptions::default();
+        let bytes = build_vgeo_observed(&mesh.input(), &options, keep, &mut |_| {}).unwrap();
+        let r = VgeoReader::parse(&bytes).unwrap();
+        assert_eq!(keeps_cover(&r.header), keep);
+        assert!(is_current_cook(&r.header));
+    }
+}

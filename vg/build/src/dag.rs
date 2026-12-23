@@ -33,6 +33,8 @@
 //! A triangle can then reach across charts and show the wrong part of a texture
 //! all over, so the shading error of these levels may be as large as their
 //! triangles (`deviation::measure`): they are drawn where those are about a pixel.
+//! What is thin would fade out in them, so its cover is kept (`widen`), from the
+//! first level on that lost some.
 //!
 //! Terminology used across the crate:
 //! * *producer group*: the group whose simplification created a cluster.
@@ -93,6 +95,9 @@ const ACCEPT: (usize, usize) = (3, 4);
 /// Fraction of the mean input edge below which a level-0 group's reference
 /// error never falls (half the sampling interval, see the module docs).
 const SAMPLING_FRACTION: f32 = 0.5;
+/// A level that keeps less than this share of its area has lost cover (see
+/// `widen`), not only roughness.
+const KEEPS_COVER: f64 = 0.98;
 /// Roots are chunked into hierarchy leaves of at most this many clusters.
 const ROOT_CHUNK: usize = 8;
 /// Upper bound on clusters per simplification group (also bounded by the page).
@@ -212,7 +217,7 @@ fn split_into_clusters(vs: &VertexStore, tris: &[MatTri]) -> Vec<Piece> {
 
 /// The DAG [`crate::build_vgeo`] writes.
 pub fn build_dag(mesh: &MeshInput) -> Result<Dag, BuildError> {
-    build_dag_observed(mesh, &mut |_| {}, &mut |dag| {
+    build_dag_observed(mesh, false, &mut |_| {}, &mut |dag| {
         let file = write_vgeo(dag, mesh.attributes, mesh.attribute_stride, &BuildOptions::default());
         !matches!(file, Err(BuildError::RootTooLarge { .. }))
     })
@@ -220,9 +225,11 @@ pub fn build_dag(mesh: &MeshInput) -> Result<Dag, BuildError> {
 
 /// [`build_dag`], telling `done` each stage as it ends. `fits` is asked whether
 /// the DAG's roots are few enough; when not, simplification goes on with more
-/// freedom (see the module docs), and it is asked once more.
+/// freedom (see the module docs), and it is asked once more. `keep_cover` keeps
+/// thin things from fading out also in a mesh that needs none (`widen`).
 pub(crate) fn build_dag_observed(
     mesh: &MeshInput,
+    keep_cover: bool,
     done: &mut dyn FnMut(Stage),
     fits: &mut dyn FnMut(&Dag) -> bool,
 ) -> Result<Dag, BuildError> {
@@ -307,9 +314,12 @@ pub(crate) fn build_dag_observed(
         ((PAGE_BYTES as usize - 1024) * 9 / 10 / per_cluster).clamp(8, MAX_GROUP_CLUSTERS)
     };
     let mut level = 0u32;
-    let mut free = false;
     // The first level a group did not get through.
-    let mut stalled: Option<Before> = None;
+    let mut stalled: Option<u32> = None;
+    // The build before that level, or before an earlier one that lost area.
+    let mut before: Option<Before> = None;
+    // In the second attempt, the level from which on more is free to move.
+    let mut again: Option<u32> = None;
     loop {
     while cur.len() > 1 {
         let groups = partition(&dag.vs, &cur, &dag.clusters, group_cap);
@@ -356,6 +366,7 @@ pub(crate) fn build_dag_observed(
                 (child.max(SAMPLING_FRACTION * mean_edge), 2.0 * sphere[3])
             })
             .collect();
+        let free = again.is_some_and(|from| level >= from);
         let mut relax = 1.0f32;
         let (results, accepted) = loop {
             let attr = |v: u32| attr_of(&dag.vs, v);
@@ -372,6 +383,7 @@ pub(crate) fn build_dag_observed(
                         GROWTH * r * relax,
                         whole,
                         free,
+                        keep_cover || again.is_some(),
                         global.as_ref(),
                         attr_dyn,
                     )
@@ -390,6 +402,21 @@ pub(crate) fn build_dag_observed(
             }
             relax *= 2.0;
         };
+        // How much of the area of the groups that got through is left.
+        let kept = {
+            let mut areas = [0.0f64; 2];
+            let base = dag.vs.len() as u32;
+            for ((result, input), _) in results.iter().zip(&inputs).zip(&accepted).filter(|x| *x.1) {
+                let area = |p: [V3; 3]| 0.5 * f64::from(length(cross(sub(p[1], p[0]), sub(p[2], p[0]))));
+                let at = |v: u32| match v.checked_sub(base) {
+                    Some(new) => result.new_verts[new as usize].pos,
+                    None => dag.vs.pos[v as usize],
+                };
+                areas[0] += input.iter().map(|t| area(t.v.map(at))).sum::<f64>();
+                areas[1] += result.tris.iter().map(|t| area(t.0.map(at))).sum::<f64>();
+            }
+            areas[1] / areas[0].max(1e-30)
+        };
         if std::env::var("VG_DBG").is_ok() {
             let (l, v, fl) = results.iter().fold((0usize, 0usize, 0usize), |a, r| {
                 (a.0 + r.locked, a.1 + r.verts, a.2 + r.floating)
@@ -401,6 +428,7 @@ pub(crate) fn build_dag_observed(
                 .zip(&inputs)
                 .map(|((r, &a), i)| if a { r.tris.len() } else { i.len() })
                 .sum();
+            eprintln!("DBG area kept {:.4}", kept);
             eprintln!(
                 "DBG level {level} clusters {} groups {} accepted {} relax {relax} old {old} new {new} locked {:.1}% floating {:.1}%",
                 cur.len(),
@@ -410,8 +438,13 @@ pub(crate) fn build_dag_observed(
                 100.0 * fl as f64 / old.max(1) as f64
             );
         }
-        if !free && stalled.is_none() && accepted.contains(&false) {
-            stalled = Some(Before::of(&dag, &cur, level));
+        if again.is_none() {
+            if accepted.contains(&false) {
+                stalled.get_or_insert(level);
+            }
+            if before.is_none() && (stalled.is_some() || kept < KEEPS_COVER) {
+                before = Some(Before::of(&dag, &cur, level));
+            }
         }
         if !accepted.iter().any(|&a| a) {
             // Nothing simplifies at any error: the current clusters are the
@@ -720,14 +753,14 @@ pub(crate) fn build_dag_observed(
             produced: Vec::new(),
         });
     }
-    if fits(&dag) || free {
+    if fits(&dag) || again.is_some() {
         break;
     }
-    let Some(before) = stalled.take() else {
+    let Some(before) = before.take() else {
         break;
     };
     (cur, level) = before.restore(&mut dag);
-    free = true;
+    again = Some(stalled.unwrap_or(level));
     }
     for c in &cur {
         dag.clusters[*c as usize].refs = Vec::new();

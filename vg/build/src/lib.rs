@@ -32,7 +32,9 @@ mod parts;
 mod part_chains;
 mod partition;
 mod reader;
+mod explain;
 mod simplify;
+mod widen;
 // meshopt's C++ allocator on wasm32 (no C++ standard library there).
 #[cfg(target_arch = "wasm32")]
 mod wasm_cpp_alloc;
@@ -44,6 +46,7 @@ pub use file::{
 };
 pub use math::sphere_contains;
 pub use mesh::{BuildError, MeshInput, VertexStore};
+pub use explain::explain;
 pub use pack::{write_vgeo, BuildOptions, MAX_ROOT_PAGES};
 pub use part_chains::{build_part_chains, part_chain_dag, part_row, PartChain, PartChainsAsset, PartChainsInput, PartLevel, PartRow, BUNDLE_TRIANGLES};
 pub use parts::{build_parts, group_parts, Grouping, PartsOptions, PartsStats};
@@ -67,23 +70,44 @@ pub fn is_current_cook(header: &helio_vg_format::VgeoHeader) -> bool {
     header.asset.flags >> 16 == COOK_REVISION
 }
 
+/// Set in [`helio_vg_format::GpuAssetHeader::flags`] of a build asked to keep the cover of
+/// thin things ([`build_vgeo_observed`]).
+const KEEP_COVER: u32 = 1;
+
+/// Whether the build was asked to keep the cover of thin things.
+pub fn keeps_cover(header: &helio_vg_format::VgeoHeader) -> bool {
+    header.asset.flags & KEEP_COVER != 0
+}
+
 /// Build a `.vgeo` from a mesh. Same input and options give the same bytes
 /// regardless of thread count.
 pub fn build_vgeo(mesh: &MeshInput, opts: &BuildOptions) -> Result<Vec<u8>, BuildError> {
-    build_vgeo_observed(mesh, opts, &mut |_| {})
+    build_vgeo_observed(mesh, opts, false, &mut |_| {})
 }
 
 /// [`build_vgeo`], telling `done` each stage as it ends (a level's stages once a level).
+///
+/// `keep_cover`: simplified tubes and leaves are widened so that they cover what
+/// they did and do not fade out with distance, at the cost of a slightly
+/// different shape. A mesh that only becomes virtual geometry with more freedom
+/// (see `dag`) gets this either way.
 pub fn build_vgeo_observed(
     mesh: &MeshInput,
     opts: &BuildOptions,
+    keep_cover: bool,
     done: &mut dyn FnMut(Stage),
 ) -> Result<Vec<u8>, BuildError> {
     let mut file = Err(BuildError::EmptyMesh);
-    dag::build_dag_observed(mesh, done, &mut |dag| {
+    dag::build_dag_observed(mesh, keep_cover, done, &mut |dag| {
         file = write_vgeo(dag, mesh.attributes, mesh.attribute_stride, opts);
         !matches!(file, Err(BuildError::RootTooLarge { .. }))
     })?;
     done(Stage::Pack);
-    file
+    let mut file = file?;
+    if keep_cover {
+        use helio_vg_format::{GpuAssetHeader, VgeoHeader};
+        let at = std::mem::offset_of!(VgeoHeader, asset) + std::mem::offset_of!(GpuAssetHeader, flags);
+        file[at] |= KEEP_COVER as u8;
+    }
+    Ok(file)
 }

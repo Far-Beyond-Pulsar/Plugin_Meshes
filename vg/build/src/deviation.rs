@@ -326,7 +326,7 @@ struct Bound {
     near: [Near; 4],
 }
 
-fn centroid(t: &[V3; 3]) -> V3 {
+pub(crate) fn centroid(t: &[V3; 3]) -> V3 {
     scale(add(add(t[0], t[1]), t[2]), 1.0 / 3.0)
 }
 

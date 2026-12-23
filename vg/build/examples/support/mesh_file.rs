@@ -34,7 +34,7 @@ pub struct Mesh {
 impl Head {
     /// The header and metadata of the file, and whether its cluster data is
     /// what this builder makes.
-    pub fn read(path: &Path) -> Result<(Self, bool), String> {
+    pub fn read(path: &Path, keep_cover: bool) -> Result<(Self, bool), String> {
         let e = |e: std::io::Error| e.to_string();
         let mut file = File::open(path).map_err(e)?;
         let mut raw = [0u8; HEADER];
@@ -80,6 +80,7 @@ impl Head {
                 && h.version == helio_vg_format::FORMAT_VERSION
                 && h.content_id == head.content
                 && helio_vg_build::is_current_cook(&h)
+                && helio_vg_build::keeps_cover(&h) == keep_cover
         };
         Ok((head, current))
     }

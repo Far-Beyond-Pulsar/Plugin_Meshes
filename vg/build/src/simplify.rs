@@ -29,7 +29,8 @@
 //! existing vertices where they did not move and [`NewVertex`]es where the
 //! simplifier placed one.
 
-use crate::deviation::{uv_scale, Surface};
+use crate::deviation::{uv_scale, Surface as Shaded};
+use crate::widen::{widen, Surface};
 use crate::math::{add, cross, dist, dot, edge_key, length, scale, sub, V3};
 use crate::mesh::{Tri, VertexStore};
 use helio_vg_format::{VertexAttr, ATTR_STRIDE};
@@ -201,7 +202,7 @@ struct AttrWeights([f32; ATTR_FLOATS]);
 const ATTR_FLOATS: usize = 7;
 
 impl AttrWeights {
-    fn of(vs: &VertexStore, section: &[[u32; 3]], surf: &Surface) -> Self {
+    fn of(vs: &VertexStore, section: &[[u32; 3]], surf: &Shaded) -> Self {
         let mut sum = 0.0f64;
         for t in section {
             let p = t.map(|v| vs.pos[v as usize]);
@@ -384,6 +385,8 @@ fn segment_distance(p: V3, a: V3, b: V3) -> f32 {
 /// move, and so may edges of more than two triangles (what thin tubes fold
 /// into). What other groups or material sections share stays locked.
 ///
+/// `keep_cover` widens thin pieces so that they cover what they did (`widen`).
+///
 /// `attr` decodes a vertex's record when the mesh uses the format's attribute
 /// layout (`None` for opaque layouts: positions are then placed optimally and
 /// the record of the surviving vertex is kept).
@@ -394,6 +397,7 @@ pub fn simplify_group(
     limit: f32,
     whole: bool,
     free: bool,
+    keep_cover: bool,
     global: Option<&GlobalEdges>,
     attr: Option<&(dyn Fn(u32) -> Option<VertexAttr> + Sync)>,
 ) -> SimplifyResult {
@@ -504,6 +508,9 @@ pub fn simplify_group(
         n_verts += verts;
         output.extend(reduced.into_iter().map(|t| (t, material)));
     }
+    if keep_cover {
+        placed.widen(vs, tris, &mut output, &boundary, limit);
+    }
     // Dominance is by source pieces (small components of the input mesh), also when
     // some of them currently straddle a group border and stay anchored.
     let src_floating = tris.iter().filter(|t| vs.floating[t.v[0] as usize]).count();
@@ -564,6 +571,54 @@ impl Placed {
         }
     }
 
+    /// Gives the thin pieces of `output`, made of `input`, their area back;
+    /// `boundary` are the position ids that stay.
+    fn widen(
+        &mut self,
+        vs: &VertexStore,
+        input: &[Tri],
+        output: &mut [([u32; 3], u32)],
+        boundary: &[u32],
+        limit: f32,
+    ) {
+        let mut pos: HashMap<u32, V3> = HashMap::new();
+        for &v in input.iter().flat_map(|t| &t.v) {
+            pos.insert(vs.pid[v as usize], vs.pos[v as usize]);
+        }
+        let before: Vec<[u32; 3]> =
+            input.iter().map(|t| t.v.map(|v| vs.pid[v as usize])).collect();
+        for &v in output.iter().flat_map(|(t, _)| t) {
+            pos.insert(self.pid(vs, v), self.pos(vs, v));
+        }
+        let after: Vec<[u32; 3]> =
+            output.iter().map(|(t, _)| t.map(|v| self.pid(vs, v))).collect();
+        let fixed = |p: u32| boundary.binary_search(&p).is_ok();
+        let moved = widen(
+            &Surface { tris: &before, pos: &pos },
+            &Surface { tris: &after, pos: &pos },
+            &fixed,
+            limit,
+        );
+        let mut wedges: HashMap<u32, u32> = HashMap::new();
+        let mut copies: HashMap<u32, u32> = HashMap::new();
+        for (v, p) in output.iter_mut().flat_map(|(t, _)| t).zip(after.iter().flatten()) {
+            let Some(&to) = moved.get(p) else { continue };
+            *v = *copies.entry(*v).or_insert_with(|| {
+                // A place of its own, shared by the vertices that were at one.
+                let wedge = *wedges.entry(*p).or_insert_with(|| {
+                    self.wedges += 1;
+                    self.wedges - 1
+                });
+                let (attr, floating) = match self.verts.get((*v).wrapping_sub(self.base0) as usize) {
+                    Some(v) => (v.attr, v.floating),
+                    None => (NewAttr::Record(vs.attr[*v as usize]), vs.floating[*v as usize]),
+                };
+                self.verts.push(NewVertex { pos: to, attr, pid: NewPid::Wedge(wedge), floating });
+                self.base0 + self.verts.len() as u32 - 1
+            });
+        }
+    }
+
     /// Square root of the mean triangle area: the linear footprint of one
     /// output triangle (thin needles count as thin, not as long).
     fn mean_footprint(&self, vs: &VertexStore, tris: &[[u32; 3]]) -> f32 {
@@ -607,7 +662,7 @@ fn simplify_anchored(
             AttrWeights::of(
                 vs,
                 section,
-                &Surface {
+                &Shaded {
                     pos: &vs.pos,
                     attr,
                     seam: &vs.seam,

@@ -1087,37 +1087,51 @@ fn attribute_bytes(vertices: &[PackedVertex]) -> Vec<u8> {
         .collect()
 }
 
-/// The meshes whose virtual geometry could not be built, by name, for the
-/// Problems panel: such a mesh is drawn and casts shadows as its fallback.
+/// What a mesh is known by in reports: its asset, or its content where it has none.
+fn asset_name(mesh: &MeshAssetPath, content: u128) -> String {
+    if mesh.generated_content_id().is_some() || mesh.as_str().trim().is_empty() {
+        display_name(mesh, content)
+    } else {
+        mesh.as_str().to_owned()
+    }
+}
+
+/// The meshes whose virtual geometry could not be built, by [`asset_name`], for
+/// the Problems panel: such a mesh is drawn and casts shadows classically.
 static FAILED_BUILDS: std::sync::Mutex<std::collections::BTreeMap<String, String>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
-/// Records how a build of `name` ended and republishes the failures.
-fn report_build(name: &str, error: Option<&str>) {
+/// Records how a build of `asset` ended and republishes the failures.
+fn report_build(asset: &str, error: Option<&str>) {
     let mut failed = FAILED_BUILDS.lock().unwrap_or_else(|e| e.into_inner());
     let changed = match error {
-        Some(error) => failed.insert(name.to_owned(), error.to_owned()).as_deref() != Some(error),
-        None => failed.remove(name).is_some(),
+        Some(error) => failed.insert(asset.to_owned(), error.to_owned()).as_deref() != Some(error),
+        None => failed.remove(asset).is_some(),
     };
-    if !changed {
-        return;
+    if changed {
+        let findings = failed.iter().map(|(asset, error)| failed_build(asset, error)).collect();
+        pulsar_findings::publish("Virtual geometry", findings);
     }
-    let findings = failed
-        .iter()
-        .map(|(name, error)| {
-            Finding::new(
-                format!("vg-build:{name}"),
-                Category::Performance,
-                Severity::Warning,
-                format!("Virtual geometry for {name} could not be built"),
-            )
-            .detail(format!(
-                "{error}. The mesh is drawn and casts shadows without virtual geometry, which                  costs far more for a detailed mesh. Reduce or split the mesh and reimport it."
-            ))
-            .subject(name.clone())
-        })
-        .collect();
-    pulsar_findings::publish("Virtual geometry", findings);
+}
+
+/// The finding for a mesh at `asset` that could not be built for the reason `error`.
+fn failed_build(asset: &str, error: &str) -> Finding {
+    let finding = Finding::new(
+        format!("vg-build:{asset}"),
+        Category::Performance,
+        Severity::Warning,
+        format!("Virtual geometry for {asset} could not be built"),
+    )
+    .detail(format!(
+        "{}. Until then the mesh is drawn and casts shadows without virtual geometry, which costs far more for a detailed mesh.",
+        error.trim_end_matches('.')
+    ))
+    .subject(asset);
+    if asset.ends_with(".mesh") {
+        finding.location(pulsar_findings::Location::Asset(asset.into()))
+    } else {
+        finding
+    }
 }
 
 /// Read the mesh's stored `.vgeo` as a background task.
@@ -1128,13 +1142,14 @@ fn spawn_load(
     let (tx, rx) = mpsc::channel();
     let store = store_for(&mesh.mesh_asset, content);
     let name = display_name(&mesh.mesh_asset, content);
+    let asset = asset_name(&mesh.mesh_asset, content);
     helio_tasks::submit(
         helio_tasks::JobSpec::new(format!("Load virtual geometry: {name}")).owner("meshes"),
         move |task| {
             task.set_phase("Reading stored cluster data");
             let stored = load_stored(&store, content).map(Arc::new);
             if stored.is_some() {
-                report_build(&name, None);
+                report_build(&asset, None);
             }
             let _ = tx.send(stored);
         },
@@ -1148,6 +1163,7 @@ fn spawn_load(
 struct Build {
     content: u128,
     name: String,
+    asset: String,
     store: Store,
     vertices: Arc<[PackedVertex]>,
     indices: Arc<[u32]>,
@@ -1160,6 +1176,7 @@ impl Build {
         Self {
             content,
             name: display_name(&mesh.mesh_asset, content),
+            asset: asset_name(&mesh.mesh_asset, content),
             store: store_for(&mesh.mesh_asset, content),
             vertices: mesh.source_shared_vertices(),
             indices: mesh.source_shared_indices(),
@@ -1187,7 +1204,7 @@ impl Build {
                 let result = self.run(task);
                 // A cancelled build is not one that could not be made.
                 if !(result.is_err() && task.is_cancelled()) {
-                    report_build(&self.name, result.as_ref().err().map(String::as_str));
+                    report_build(&self.asset, result.as_ref().err().map(String::as_str));
                 }
                 let _ = built.set(result?);
                 Ok(())
@@ -1215,7 +1232,7 @@ fn prepare(content: u128, mesh: &StaticMeshComponent) -> HostAsset {
     let name = display_name(&mesh.mesh_asset, content);
     let reason = "no current cluster data came with this mesh; open it in the editor and package again";
     tracing::error!("virtual geometry for {name}: {reason}");
-    report_build(&name, Some(reason));
+    report_build(&asset_name(&mesh.mesh_asset, content), Some(reason));
     HostAsset::Failed
 }
 
@@ -1277,7 +1294,7 @@ fn mesh_jobs(
     let Some(content) = wanted_content(mesh) else {
         return Ok(Vec::new());
     };
-    if load_stored(&store_for(&mesh.mesh_asset, content), content).is_some() {
+    if load_prepared(&store_for(&mesh.mesh_asset, content), content).is_some() {
         return Ok(Vec::new());
     }
     Ok(vec![Build::of(content, mesh).job(Default::default())])
@@ -1309,6 +1326,20 @@ fn load_stored(store: &Store, content: u128) -> Option<VgeoBytes> {
     .then_some(loaded)
 }
 
+/// Whether the project has thin shapes keep what they cover.
+#[cfg(feature = "prepare")]
+fn keep_thin_shapes() -> bool {
+    VirtualGeometrySettings::from_config(engine_state::settings::global_config()).keep_thin_shapes
+}
+
+/// [`load_stored`], if it was also made as the project's settings ask. Only the
+/// preparation asks: what is stored draws until it is replaced.
+#[cfg(feature = "prepare")]
+fn load_prepared(store: &Store, content: u128) -> Option<VgeoBytes> {
+    load_stored(store, content)
+        .filter(|stored| helio_vg_build::keeps_cover(stored.header()) == keep_thin_shapes())
+}
+
 #[cfg(feature = "prepare")]
 impl Build {
     fn run(&self, task: &asset_preparation::TaskContext) -> Result<Arc<VgeoBytes>, String> {
@@ -1322,7 +1353,7 @@ impl Build {
         } = self;
         let content = *content;
         task.set_phase("Reading stored cluster data");
-        if let Some(loaded) = load_stored(store, content) {
+        if let Some(loaded) = load_prepared(store, content) {
             tracing::info!("virtual geometry: using the stored cluster data");
             return Ok(Arc::new(loaded));
         }
@@ -1359,7 +1390,8 @@ impl Build {
         content_id: content_words(content),
         resident_levels: 2,
     };
-    let bytes = helio_vg_build::build_vgeo(&input, &options).map_err(|e| e.to_string())?;
+    let bytes = helio_vg_build::build_vgeo_observed(&input, &options, keep_thin_shapes(), &mut |_| {})
+        .map_err(|e| helio_vg_build::explain(&e, &input))?;
     tracing::info!(
         "virtual geometry: built {} triangles into {} KiB in {:.1} s",
         indices.len() / 3,
@@ -1450,6 +1482,18 @@ impl SceneDerivation for VgAssetReadyPublisher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mesh_that_could_not_be_built_names_its_file_and_why() {
+        let finding = failed_build("assets/meshes/fern.mesh", "RootTooLarge: 40 pages. Split it");
+        assert!(finding.title.contains("assets/meshes/fern.mesh"));
+        assert!(finding.detail.starts_with("RootTooLarge: 40 pages. Split it. Until then"));
+        let file = pulsar_findings::Location::Asset("assets/meshes/fern.mesh".into());
+        assert_eq!(finding.location, file);
+        // A shape made in the editor has no file to show.
+        let made = failed_build("generated mesh 0000abcd", "EmptyMesh");
+        assert_eq!(made.location, pulsar_findings::Location::None);
+    }
 
     fn vg_mesh(content: u128, on: bool) -> StaticMeshComponent {
         StaticMeshComponent {
