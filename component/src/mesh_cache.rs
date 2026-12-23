@@ -414,6 +414,9 @@ pub fn options_schema(ext: &str) -> Option<OptionsSchema> {
     let helio_schema = helio_asset_compat::options_schema_for_extension(ext)?;
     let mut fields: Vec<ImportField> = helio_schema.fields.iter().map(convert_field).collect();
     fields.extend(crate::import::settings::fields());
+    if ext.to_ascii_lowercase().starts_with("usd") {
+        fields.extend(crate::import::settings::usd_fields());
+    }
     Some(OptionsSchema { fields })
 }
 
@@ -1443,11 +1446,27 @@ pub fn load_model_scene(
     source: &Path,
     values: &HashMap<String, Box<dyn Any + Send>>,
 ) -> Result<helio_asset_compat::ConvertedScene, String> {
+    load_import_scene(source, values, false)
+}
+
+/// [`load_model_scene`], keeping a mesh drawn several times as one part with a
+/// list of placements when `keep_instances`
+/// (`helio_asset_compat::LoadConfig::keep_instances`): such a scene has no
+/// sectioned mesh.
+pub fn load_import_scene(
+    source: &Path,
+    values: &HashMap<String, Box<dyn Any + Send>>,
+    keep_instances: bool,
+) -> Result<helio_asset_compat::ConvertedScene, String> {
     let mut ov = option_values_from_hashmap(values);
     // The loader normally returns one mesh per primitive; merged conversion
     // bakes node transforms and emits a section table grouped by source
     // material.
     ov.set("merge_meshes", helio_asset_compat::OptionValue::Bool(true));
+    ov.set(
+        helio_asset_compat::KEEP_INSTANCES,
+        helio_asset_compat::OptionValue::Bool(keep_instances),
+    );
     // A native mesh keeps no texels: the import hands the source's images on
     // as files (`material_sources`), so they are not decoded here.
     ov.set(
@@ -1477,6 +1496,8 @@ pub fn write_static_mesh(
 /// What [`write_mesh_parts`] wrote for one mesh of the source.
 #[derive(Debug)]
 pub struct WrittenPart {
+    /// Index of the [`helio_asset_compat::ConvertedScene::parts`] entry.
+    pub part: usize,
     /// The mesh's name in the source (`Name_2` for a second instance).
     pub name: String,
     pub path: PathBuf,
@@ -1494,7 +1515,7 @@ pub fn write_mesh_parts(
     stem: &str,
 ) -> Result<Vec<WrittenPart>, String> {
     let mut written: Vec<WrittenPart> = Vec::new();
-    for part in &scene.parts {
+    for (index, part) in scene.parts.iter().enumerate() {
         let Some((mut upload, source_materials)) = mesh_asset_from_part(&scene.materials, part)
         else {
             continue;
@@ -1512,6 +1533,7 @@ pub fn write_mesh_parts(
         }
         let path = write_mesh_asset(upload, &dir.join(format!("{file}.mesh")))?;
         written.push(WrittenPart {
+            part: index,
             name: part.name.clone(),
             path,
             source_materials,

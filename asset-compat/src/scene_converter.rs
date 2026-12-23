@@ -273,6 +273,159 @@ pub struct ConvertedScene {
     pub rigs: Vec<crate::ImportedRig>,
     /// The animations that move what a source without a rig draws.
     pub unrigged_animations: Vec<String>,
+    /// Where each of `parts` is drawn, when [`crate::LoadConfig::keep_instances`]
+    /// kept instances: the parts are then each mesh once, in its own space,
+    /// and `meshes` and `sectioned_mesh` are empty. Empty otherwise.
+    pub instances: Vec<MeshInstance>,
+}
+
+/// One placement of a mesh of [`ConvertedScene::parts`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MeshInstance {
+    /// Index into [`ConvertedScene::parts`].
+    pub part: usize,
+    /// Part space to scene space, in the import's units.
+    pub transform: glam::Mat4,
+}
+
+/// Most placements [`crate::LoadConfig::keep_instances`] returns.
+pub const MAX_INSTANCES: usize = 1_000_000;
+
+/// The world transform and skin of every node drawing each mesh. A node the
+/// source hides draws nothing, so a mesh only hidden nodes name has an entry
+/// with no placement.
+fn mesh_placements(scene: &Scene) -> HashMap<usize, Vec<(glam::Mat4, Option<usize>)>> {
+    let mut placements: HashMap<usize, Vec<(glam::Mat4, Option<usize>)>> = HashMap::new();
+    // Iterative DFS: (node_id, parent_world_mat, hidden by an ancestor)
+    let mut stack: Vec<(solid_rs::scene::NodeId, glam::Mat4, bool)> = scene
+        .roots
+        .iter()
+        .map(|&id| (id, glam::Mat4::IDENTITY, false))
+        .collect();
+    while let Some((node_id, parent_world, parent_hidden)) = stack.pop() {
+        let Some(node) = scene.node(node_id) else {
+            continue;
+        };
+        // solid_rs may link a different glam version than the workspace.
+        // Convert via the column array (same memory layout across versions).
+        let node_mat = node.transform.to_matrix();
+        let node_mat_ws = glam::Mat4::from_cols_array(&node_mat.to_cols_array());
+        let world = parent_world * node_mat_ws;
+        let hidden = parent_hidden || node.extensions.get::<solid_rs::scene::Hidden>().is_some();
+        if let Some(mesh_idx) = node.mesh {
+            let instances = placements.entry(mesh_idx).or_default();
+            if !hidden {
+                instances.push((world, node.skin));
+            }
+        }
+        for &child_id in &node.children {
+            stack.push((child_id, world, hidden));
+        }
+    }
+    placements
+}
+
+/// The name of mesh `mesh_idx`, without a primitive suffix.
+fn source_name(scene: &Scene, mesh_idx: usize) -> String {
+    let name = &scene.meshes[mesh_idx].name;
+    if name.is_empty() {
+        format!("Mesh_{mesh_idx}")
+    } else {
+        name.clone()
+    }
+}
+
+/// Each drawn mesh once, in its own space in the import's units, and every
+/// placement of it.
+fn instanced_parts(
+    scene: &Scene,
+    placements: &HashMap<usize, Vec<(glam::Mat4, Option<usize>)>>,
+    config: &crate::LoadConfig,
+) -> Result<(Vec<ConvertedSectionedMesh>, Vec<MeshInstance>)> {
+    let scale = config.import_scale;
+    if !scale.is_finite() || scale.to_array().contains(&0.0) {
+        return Err(crate::AssetError::InvalidData(format!(
+            "import scale {scale} cannot place instances"
+        )));
+    }
+    let scale = glam::Mat4::from_scale(scale);
+    let unscale = scale.inverse();
+    let mut parts = Vec::new();
+    let mut instances = Vec::new();
+    for (mesh_idx, mesh) in scene.meshes.iter().enumerate() {
+        let drawn = placements
+            .get(&mesh_idx)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[(glam::Mat4::IDENTITY, None)]);
+        if mesh.primitives.is_empty() || drawn.is_empty() {
+            continue;
+        }
+        let name = source_name(scene, mesh_idx);
+        let mut subs = Vec::with_capacity(mesh.primitives.len());
+        for primitive in &mesh.primitives {
+            let (vertices, indices) = mesh_converter::convert_primitive(mesh, primitive, config)?;
+            subs.push(ConvertedMesh {
+                skin: None,
+                name: name.clone(),
+                vertices,
+                indices,
+                material_index: primitive.material_index,
+                source_mesh: mesh_idx,
+                instance: 0,
+                source_name: name.clone(),
+                node_transform: scale,
+            });
+        }
+        let part = parts.len();
+        parts.push(merge_sectioned(name, &subs.iter().collect::<Vec<_>>()));
+        instances.extend(drawn.iter().map(|&(world, _)| MeshInstance {
+            part,
+            transform: scale * world * unscale,
+        }));
+    }
+    Ok((parts, instances))
+}
+
+/// Refuse a scene over its budgets before any of it is converted. Returns
+/// whether some mesh is drawn more than once.
+fn check_budgets(
+    scene: &Scene,
+    placements: &HashMap<usize, Vec<(glam::Mat4, Option<usize>)>>,
+    config: &crate::LoadConfig,
+    keeps: bool,
+) -> Result<bool> {
+    let mut expanded = 0u64;
+    let mut placed = 0usize;
+    let mut reused = false;
+    for (mesh_idx, mesh) in scene.meshes.iter().enumerate() {
+        let count = placements.get(&mesh_idx).map_or(1, Vec::len);
+        reused |= count > 1;
+        placed = placed.saturating_add(count);
+        expanded =
+            expanded.saturating_add((mesh.total_indices() as u64 / 3).saturating_mul(count as u64));
+    }
+    if let Some(budget) = config.triangle_budget {
+        if expanded > budget {
+            return Err(crate::AssetError::InvalidData(format!(
+                "the source draws {expanded} triangles, over the budget of {budget}: raise the \
+                 import's triangle budget"
+            )));
+        }
+    }
+    if reused && keeps && placed > MAX_INSTANCES {
+        return Err(crate::AssetError::InvalidData(format!(
+            "the source places meshes {placed} times, over the limit of {MAX_INSTANCES}"
+        )));
+    }
+    if let Some(budget) = config.baked_instance_budget {
+        if reused && !keeps && expanded > budget {
+            return Err(crate::AssetError::InvalidData(format!(
+                "baking a copy of each instance makes {expanded} triangles, over the limit of \
+                 {budget}: import with \"Combine meshes\" off to keep the instances"
+            )));
+        }
+    }
+    Ok(reused)
 }
 
 /// One material section of a sectioned (multi-material) merged mesh.
@@ -322,6 +475,12 @@ pub fn convert_scene(
     base_dir: &std::path::Path,
     config: &crate::LoadConfig,
 ) -> Result<ConvertedScene> {
+    // Walk the scene node DAG to compute per-mesh world-space transforms. A
+    // mesh may be referenced by multiple nodes (instancing).
+    let mesh_world_transforms = mesh_placements(scene);
+    // Rigged sources keep no instances, and have their own geometry path.
+    let may_keep = config.keep_instances && scene.skins.is_empty();
+    let reused = check_budgets(scene, &mesh_world_transforms, config, may_keep)?;
     let rigs = crate::extract_rigs(scene, config)?;
     let unrigged_animations = crate::unrigged_animations(scene, &rigs);
     log::info!(
@@ -411,41 +570,30 @@ pub fn convert_scene(
         }
     }
 
-    // Walk the scene node DAG to compute per-mesh world-space transforms.
-    // A mesh may be referenced by multiple nodes (instancing); we collect all
-    // transforms so each instance becomes its own ConvertedMesh entry. An
-    // instance the source hides is not part of the scene, so a mesh only
-    // hidden nodes place has no instance at all.
-    let mut mesh_world_transforms: HashMap<usize, Vec<(glam::Mat4, Option<usize>)>> =
-        HashMap::new();
-    {
-        // Iterative DFS: (node_id, parent_world_mat, hidden by an ancestor)
-        let mut stack: Vec<(solid_rs::scene::NodeId, glam::Mat4, bool)> = scene
-            .roots
-            .iter()
-            .map(|&id| (id, glam::Mat4::IDENTITY, false))
-            .collect();
-        while let Some((node_id, parent_world, parent_hidden)) = stack.pop() {
-            let Some(node) = scene.node(node_id) else {
-                continue;
-            };
-            // solid_rs may link a different glam version than the workspace.
-            // Convert via the column array (same memory layout across versions).
-            let node_mat = node.transform.to_matrix();
-            let node_mat_ws = glam::Mat4::from_cols_array(&node_mat.to_cols_array());
-            let world = parent_world * node_mat_ws;
-            let hidden =
-                parent_hidden || node.extensions.get::<solid_rs::scene::Hidden>().is_some();
-            if let Some(mesh_idx) = node.mesh {
-                let instances = mesh_world_transforms.entry(mesh_idx).or_default();
-                if !hidden {
-                    instances.push((world, node.skin));
-                }
-            }
-            for &child_id in &node.children {
-                stack.push((child_id, world, hidden));
-            }
-        }
+    if may_keep && reused && rigs.is_empty() {
+        let (parts, instances) = instanced_parts(scene, &mesh_world_transforms, config)?;
+        return Ok(ConvertedScene {
+            name: scene.name.clone(),
+            meshes: Vec::new(),
+            textures,
+            materials,
+            material_sources: collect_material_sources(scene, base_dir),
+            lights: scene
+                .lights
+                .iter()
+                .filter_map(light_converter::convert_light)
+                .collect(),
+            cameras: scene
+                .cameras
+                .iter()
+                .map(camera_converter::extract_camera_data)
+                .collect(),
+            sectioned_mesh: None,
+            parts,
+            rigs,
+            unrigged_animations,
+            instances,
+        });
     }
 
     let mut meshes = Vec::new();
@@ -484,11 +632,7 @@ pub fn convert_scene(
         // positions are expressed in the caller's chosen unit system.
         let scale_mat = glam::Mat4::from_scale(config.import_scale);
 
-        let source_name = if mesh.name.is_empty() {
-            format!("Mesh_{}", mesh_idx)
-        } else {
-            mesh.name.clone()
-        };
+        let source_name = source_name(scene, mesh_idx);
         for (instance, &(raw_node_transform, skin)) in world_transforms.iter().enumerate() {
             let node_transform = scale_mat * raw_node_transform;
             for (prim_idx, primitive) in mesh.primitives.iter().enumerate() {
@@ -525,17 +669,20 @@ pub fn convert_scene(
     let parts = if config.merge_meshes || !rigs.is_empty() {
         // The same geometry per source mesh and node instance, in the order
         // they first appear.
-        let mut groups: Vec<((usize, usize), Vec<&ConvertedMesh>)> = Vec::new();
+        let mut groups: Vec<Vec<&ConvertedMesh>> = Vec::new();
+        let mut group_of: HashMap<(usize, usize), usize> = HashMap::new();
         for sub in &meshes {
-            let key = (sub.source_mesh, sub.instance);
-            match groups.iter_mut().find(|(k, _)| *k == key) {
-                Some((_, subs)) => subs.push(sub),
-                None => groups.push((key, vec![sub])),
-            }
+            let group = *group_of
+                .entry((sub.source_mesh, sub.instance))
+                .or_insert_with(|| {
+                    groups.push(Vec::new());
+                    groups.len() - 1
+                });
+            groups[group].push(sub);
         }
         groups
             .iter()
-            .map(|(_, subs)| {
+            .map(|subs| {
                 let first = subs[0];
                 let name = if first.instance == 0 {
                     first.source_name.clone()
@@ -581,6 +728,7 @@ pub fn convert_scene(
             parts,
             rigs,
             unrigged_animations,
+            instances: Vec::new(),
         });
     }
 
@@ -607,6 +755,7 @@ pub fn convert_scene(
         parts,
         rigs,
         unrigged_animations,
+        instances: Vec::new(),
     })
 }
 

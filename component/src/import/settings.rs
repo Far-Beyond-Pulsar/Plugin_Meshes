@@ -79,6 +79,19 @@ pub fn fields() -> Vec<ImportField> {
     ]
 }
 
+/// The fields only a USD source has: it composes instances, so what it draws
+/// can be far more than what it holds.
+pub fn usd_fields() -> Vec<ImportField> {
+    vec![mesh_cache::number_field(
+        helio_asset_compat::TRIANGLE_BUDGET_MILLIONS,
+        "Triangle budget (millions)",
+        "The import is refused when the source draws more triangles than this, counting \
+         every instance.",
+        helio_asset_compat::DEFAULT_USD_TRIANGLE_BUDGET_MILLIONS,
+        (1.0, 4000.0),
+    )]
+}
+
 /// The engine options of an import.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {

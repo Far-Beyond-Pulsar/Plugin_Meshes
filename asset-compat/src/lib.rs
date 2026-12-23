@@ -33,7 +33,7 @@ pub use rig_converter::{
 };
 pub use scene_converter::{
     convert_scene, ConvertedMesh, ConvertedMeshSection, ConvertedScene, ConvertedSectionedMesh,
-    MaterialCoverage, MaterialFactors, MaterialImage, MaterialSource,
+    MaterialCoverage, MaterialFactors, MaterialImage, MaterialSource, MeshInstance,
 };
 pub use texture_loader::TextureSemantic;
 
@@ -43,6 +43,15 @@ use std::path::Path;
 pub const REPAIR_STRETCHED_UVS: &str = "repair_stretched_uvs";
 /// The option key for [`LoadConfig::rig_node_animations`].
 pub const RIG_NODE_ANIMATIONS: &str = "rig_node_animations";
+/// The option key for [`LoadConfig::keep_instances`].
+pub const KEEP_INSTANCES: &str = "keep_instances";
+/// The option key for [`LoadConfig::triangle_budget`], in millions.
+pub const TRIANGLE_BUDGET_MILLIONS: &str = "triangle_budget_millions";
+/// The [`LoadConfig::triangle_budget`] of a USD source that states none, in millions.
+pub const DEFAULT_USD_TRIANGLE_BUDGET_MILLIONS: f64 = 100.0;
+/// The [`LoadConfig::baked_instance_budget`] of a USD source that states none. A baked
+/// triangle costs about 100 bytes of vertices and indices here, so this is about 2 GB.
+pub const USD_BAKED_INSTANCE_BUDGET: u64 = 20_000_000;
 
 /// Configuration for asset loading
 /// Re-exports of the Solid3D configurator types, so hosts can build import
@@ -77,6 +86,19 @@ pub struct LoadConfig {
     /// rigidly to its node. Off, only skins make rigs, and
     /// [`ConvertedScene::unrigged_animations`] names what was left out.
     pub rig_node_animations: bool,
+    /// Keep a mesh that several nodes draw as one [`ConvertedScene::parts`]
+    /// entry in its own space, placed by [`ConvertedScene::instances`], instead
+    /// of baking a copy per node. A scene that draws no mesh twice, or has a
+    /// rig, converts as without this.
+    pub keep_instances: bool,
+    /// Refuse a source that draws more triangles than this, counting a mesh
+    /// once per node that draws it. Checked before anything is converted.
+    /// USD sources get [`DEFAULT_USD_TRIANGLE_BUDGET_MILLIONS`] when unset.
+    pub triangle_budget: Option<u64>,
+    /// Refuse to bake a copy per node when a source that draws a mesh twice
+    /// draws more triangles than this. USD sources get
+    /// [`USD_BAKED_INSTANCE_BUDGET`] when unset.
+    pub baked_instance_budget: Option<u64>,
 }
 
 impl Default for LoadConfig {
@@ -88,11 +110,27 @@ impl Default for LoadConfig {
             load_textures: true,
             repair_stretched_uvs: false,
             rig_node_animations: false,
+            keep_instances: false,
+            triangle_budget: None,
+            baked_instance_budget: None,
         }
     }
 }
 
 impl LoadConfig {
+    /// The limits of a source of `format` (an extension or a loader's format
+    /// id). USD composes instances, so a small file can draw far more than
+    /// memory holds; other formats have no limit here.
+    fn limited_for(mut self, format: &str) -> Self {
+        if format.to_ascii_lowercase().starts_with("usd") {
+            self.triangle_budget
+                .get_or_insert((DEFAULT_USD_TRIANGLE_BUDGET_MILLIONS * 1e6) as u64);
+            self.baked_instance_budget
+                .get_or_insert(USD_BAKED_INSTANCE_BUDGET);
+        }
+        self
+    }
+
     pub fn with_uv_flip(mut self, flip: bool) -> Self {
         self.flip_uv_y = flip;
         self
@@ -125,6 +163,13 @@ impl LoadConfig {
             load_textures: values.bool_or("load_textures", true),
             repair_stretched_uvs: values.bool_or(REPAIR_STRETCHED_UVS, false),
             rig_node_animations: values.bool_or(RIG_NODE_ANIMATIONS, false),
+            keep_instances: values.bool_or(KEEP_INSTANCES, false),
+            triangle_budget: values
+                .get(TRIANGLE_BUDGET_MILLIONS)
+                .and_then(|v| v.as_f64())
+                .filter(|millions| *millions > 0.0)
+                .map(|millions| (millions * 1e6) as u64),
+            baked_instance_budget: None,
         }
     }
 }
@@ -200,6 +245,7 @@ pub fn load_scene_file_with_config<P: AsRef<Path>>(
         .unwrap_or_else(|| PathBuf::from("."));
 
     // Convert to Helio structures
+    let config = config.limited_for(extension);
     convert_scene(&solid_scene, &base_dir, &config)
 }
 
@@ -273,7 +319,7 @@ pub fn load_scene_file_with_values<P: AsRef<Path>>(
 
     // Honour the conversion-layer keys (uv flip, scale) during conversion; the
     // loader has already honoured the ones it understands.
-    let config = LoadConfig::from_option_values(values);
+    let config = LoadConfig::from_option_values(values).limited_for(extension);
     convert_scene(&solid_scene, &base_dir, &config)
 }
 
@@ -328,6 +374,7 @@ pub fn load_scene_bytes_with_config(
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
 
+    let config = config.limited_for(format_id);
     convert_scene(&solid_scene, &conversion_base_dir, &config)
 }
 
