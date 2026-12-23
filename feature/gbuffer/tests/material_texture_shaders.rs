@@ -1,5 +1,5 @@
-//! The meshes' drawer programs compose with every material template (the
-//! materials' built-in classes and the demo's custom ones) and validate,
+//! The G-buffer's and the casters' programs compose with every material template
+//! (the materials' built-in classes and the demo's custom ones) and validate,
 //! natively and with WebGPU's expanded texture bindings.
 
 use helio_core::shader::ShaderSnippet;
@@ -62,25 +62,8 @@ fn validate_program(
 }
 
 #[test]
-fn every_material_class_composes_into_every_mesh_program() {
+fn every_material_class_composes_into_the_gbuffer_program() {
     let rows = helio_pass_gbuffer::GBUFFER_PROGRAM_SNIPPETS;
-    let lit = [
-        helio_mesh_api::DRAW_ROWS_SNIPPET,
-        helio_mesh_api::SKINNING_SNIPPET,
-        helio_frame_api::rays::stream::SNIPPET,
-        helio_light_api::LIGHT_LIST_SNIPPET,
-        helio_light_api::LIGHT_ZBINS_SNIPPET,
-        helio_light_api::SUN_OCCLUSION_SNIPPET,
-        helio_light_api::LIGHT_FORWARD_SNIPPET,
-        helio_light_api::LIGHT_UNSHADOWED_SNIPPET,
-        // The forward drawers light through the frame's BSDF (as
-        // `helio_pass_forward` and `helio_pass_transparent` compose them).
-        helio_frame_api::gbuffer::BSDF_SNIPPET,
-        helio_frame_api::media::SNIPPET,
-        helio_frame_api::lighting::sky::SKY_SNIPPET,
-        helio_frame_api::lighting::sky::SKY_TABLE_SNIPPET,
-        helio_frame_api::lighting::sky::SURFACE_AMBIENT_SNIPPET,
-    ];
     let opaque_custom = [
         ("opal", helio_mats::templates::OPAL),
         ("glass", helio_mats::templates::GLASS),
@@ -98,16 +81,9 @@ fn every_material_class_composes_into_every_mesh_program() {
         &opaque_custom,
         &[ProgramRole::Shading, ProgramRole::Feedback],
     );
-    validate_program(
-        "forward",
-        include_str!("../../forward/shaders/forward_lit.wgsl"),
-        &lit,
-        RadiantTemplateRegistry::new(),
-        &opaque_custom,
-        &[ProgramRole::Shading, ProgramRole::Feedback],
-    );
-    // The transparent drawer validates its own program
-    // (`helio_pass_transparent`'s `program_validates` test).
+    // The forward and transparent drawers validate their own programs
+    // (`helio_pass_forward_lit`'s `program_roles`, `helio_pass_transparent`'s
+    // `program_validates`).
 }
 
 #[test]
@@ -132,8 +108,11 @@ fn depth_cutouts_validate_for_native_and_expanded_texture_bindings() {
             helio_mats::MaterialBindingMode::BindingArray,
             helio_mats::MaterialBindingMode::Expanded,
         ] {
-            let source = helio_mats::MaterialBindingConfig { mode, max_textures: 4 }
-                .lower_scene_texture_table(&resolved);
+            let source = helio_mats::MaterialBindingConfig {
+                mode,
+                max_textures: 4,
+            }
+            .lower_scene_texture_table(&resolved);
             validate("shadow cut-outs", &source);
         }
     }
