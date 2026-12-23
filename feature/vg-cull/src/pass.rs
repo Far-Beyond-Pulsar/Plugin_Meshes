@@ -6,7 +6,9 @@ use std::sync::{Arc, Mutex};
 
 use helio_core::{PassContext, PrepareContext, RenderPass, ResourceKey, Result as HelioResult};
 
-use crate::core::{VgCullBuffers, VgCullConfig, VgCullCore, VgCullFrame, VgCullInputs};
+use crate::core::{
+    VgCullBuffers, VgCullConfig, VgCullCore, VgCullFrame, VgCullInputs, VgCullShare,
+};
 
 /// What the raster tiers and shading read. `Copy` so it can live in the frame
 /// registry.
@@ -42,8 +44,9 @@ pub(crate) fn make_passes(
     device: &wgpu::Device,
     config: VgCullConfig,
     run: &'static helio_vg_format::VgRun,
+    share: &VgCullShare,
 ) -> (VgCullEarlyPass, VgCullLatePass) {
-    let core = VgCullCore::new(device, config);
+    let core = VgCullCore::new_sharing(device, config, share);
     let buffers = core.buffers().clone();
     let core = Arc::new(Mutex::new(core));
     (
@@ -115,7 +118,12 @@ impl VgCullEarlyPass {
     /// ([`helio_vg_format::VgRun::DIRECT`]). Put the early pass before the
     /// early raster, the late pass after the Hi-Z rebuild.
     pub fn pair(device: &wgpu::Device, config: VgCullConfig) -> (VgCullEarlyPass, VgCullLatePass) {
-        make_passes(device, config, &helio_vg_format::VgRun::DIRECT)
+        make_passes(
+            device,
+            config,
+            &helio_vg_format::VgRun::DIRECT,
+            &VgCullShare::default(),
+        )
     }
 
     /// [`Self::pair`] for `run`'s instances, keys and Hi-Z.
@@ -124,7 +132,17 @@ impl VgCullEarlyPass {
         config: VgCullConfig,
         run: &'static helio_vg_format::VgRun,
     ) -> (VgCullEarlyPass, VgCullLatePass) {
-        make_passes(device, config, run)
+        make_passes(device, config, run, &VgCullShare::default())
+    }
+
+    /// [`Self::pair_for`] with the pipelines the graph build's other runs use.
+    pub fn pair_sharing(
+        device: &wgpu::Device,
+        config: VgCullConfig,
+        run: &'static helio_vg_format::VgRun,
+        share: &VgCullShare,
+    ) -> (VgCullEarlyPass, VgCullLatePass) {
+        make_passes(device, config, run, share)
     }
 
     /// Schedule this pass only while `gate` is open (a run whose content

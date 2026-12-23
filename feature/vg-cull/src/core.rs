@@ -3,7 +3,7 @@
 //! passes in `pass.rs` are thin wrappers.
 
 use std::num::NonZeroU64;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use bytemuck::{Pod, Zeroable};
 use helio_core::CommandRecorder;
@@ -789,89 +789,27 @@ struct Pipelines {
     seed_live: helio_core::shader::DeferredCompute,
 }
 
-/// The buffers, the phase's pyramid and the second pyramid a bind group was built for.
-type BindCache = Option<(
-    Vec<wgpu::Buffer>,
-    Option<wgpu::TextureView>,
-    Option<wgpu::TextureView>,
-    wgpu::BindGroup,
-)>;
-
-pub struct VgCullCore {
-    pub config: VgCullConfig,
-    pipelines: Pipelines,
+/// What every cull is built from: a function of the device and the crate's
+/// shaders alone, since no [`VgCullConfig`] changes a shader or a layout.
+struct CullKernels {
     bgl0: wgpu::BindGroupLayout,
-    bg1: wgpu::BindGroup,
-    params_buf: wgpu::Buffer,
-    round_buf: wgpu::Buffer,
-    dummy_view: wgpu::TextureView,
-    dummy_buf: wgpu::Buffer,
-    /// Bound as `vg_composed_objects` of a run without composed instances (one
-    /// `StaticObjectRow`, never read).
-    dummy_objects: wgpu::Buffer,
-    /// Bound as `vg_composed_parts` of a run without composed instances.
-    dummy_parts: wgpu::Buffer,
-    /// Bound as the tree of a run without one (the shader declares the
-    /// header's 128 bytes).
-    dummy_tree: wgpu::Buffer,
-    /// The seed block (`VgSeed`): the live instance rows. Written from the CPU every frame for the
-    /// buffer's rows, then by `cs_seed_live` from the producer's count when the run has one.
-    seed_buf: wgpu::Buffer,
-    /// What `cs_seed_live` clamps the count to (the instance rows of the frame).
-    seed_limits_buf: wgpu::Buffer,
+    bgl1: wgpu::BindGroupLayout,
     seed_bgl: wgpu::BindGroupLayout,
-    /// The bind group of `cs_seed_live` and the count buffer it was built for.
-    seed_bind: Option<(wgpu::Buffer, wgpu::BindGroup)>,
-    buffers: Arc<VgCullBuffers>,
-    bind_cache: [BindCache; 2],
-    frame: u64,
-    readback: Readback,
-    valve_readback: TileValveReadback,
-    last_stats: Option<Vec<u32>>,
-    pending_capacity_stats: Option<Vec<u32>>,
-    /// How far the error threshold is raised so the cut fits the bins (1 =
-    /// it fits as asked), see [`next_budget_scale`].
-    budget_scale: f32,
-    /// What the budget controller remembers between read-backs (its park).
-    budget_memory: BudgetMemory,
-    /// The scope this frame runs with (see [`active_scope`]).
-    active: VgCullScope,
-    /// The narrower scope that would have changed the picture: the full one is used until another is
-    /// asked for.
-    fallback: Option<VgCullScope>,
-    /// The traversal of [`VgCullScope::Plant`], compiled off the frame when first asked for.
-    plant_traverse: Option<Compiling<wgpu::ComputePipeline>>,
     module: wgpu::ShaderModule,
     traverse_layout: wgpu::PipelineLayout,
-    /// The next early phase drops the valve's tile block (the narrower scope's scales).
-    reset_valve: bool,
-    size: (u32, u32),
-    prepared: bool,
-    /// An early phase deferred work that no late phase has taken yet.
-    late_owed: bool,
-    /// The last read-back counted a cut ([`stats_ext::SPIN_CUT`]): the queues may hold jobs nobody
-    /// took, which must not be read as another frame's. (The read-back samples about every third
-    /// frame, so a single cut in between goes unseen; a cause that lasts does not.)
-    empty_queues: bool,
-    /// A cut was logged.
-    cut_logged: bool,
+    pipelines: Pipelines,
+    /// The traversal of [`VgCullScope::Plant`] (`VGC_PLANT_ONLY`, so never the
+    /// full one's), compiled off the frame when a cull first asks for it.
+    plant_traverse: OnceLock<Compiling<wgpu::ComputePipeline>>,
 }
 
-fn storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Storage { read_only },
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        },
-        count: None,
-    }
-}
+/// One [`CullKernels`] for the culls of a graph build: the first cull that
+/// takes it builds it ([`VgCullCore::new_sharing`]).
+#[derive(Clone, Default)]
+pub struct VgCullShare(Arc<OnceLock<Arc<CullKernels>>>);
 
-impl VgCullCore {
-    pub fn new(device: &wgpu::Device, config: VgCullConfig) -> Self {
+impl CullKernels {
+    fn new(device: &wgpu::Device) -> Self {
         let source = crate::shader_source();
         let module = helio_core::shader::module(device, "VgCull", source.as_str());
 
@@ -1024,6 +962,109 @@ impl VgCullCore {
             finalize: pipeline("VgCull Finalize", &pl2, "cs_finalize"),
         };
 
+        Self {
+            bgl0,
+            bgl1,
+            seed_bgl,
+            module,
+            traverse_layout: pl2,
+            pipelines,
+            plant_traverse: OnceLock::new(),
+        }
+    }
+}
+
+/// The buffers, the phase's pyramid and the second pyramid a bind group was built for.
+type BindCache = Option<(
+    Vec<wgpu::Buffer>,
+    Option<wgpu::TextureView>,
+    Option<wgpu::TextureView>,
+    wgpu::BindGroup,
+)>;
+
+pub struct VgCullCore {
+    pub config: VgCullConfig,
+    /// The pipelines and their layouts, one set for the culls of a graph build.
+    kernels: Arc<CullKernels>,
+    bg1: wgpu::BindGroup,
+    params_buf: wgpu::Buffer,
+    round_buf: wgpu::Buffer,
+    dummy_view: wgpu::TextureView,
+    dummy_buf: wgpu::Buffer,
+    /// Bound as `vg_composed_objects` of a run without composed instances (one
+    /// `StaticObjectRow`, never read).
+    dummy_objects: wgpu::Buffer,
+    /// Bound as `vg_composed_parts` of a run without composed instances.
+    dummy_parts: wgpu::Buffer,
+    /// Bound as the tree of a run without one (the shader declares the
+    /// header's 128 bytes).
+    dummy_tree: wgpu::Buffer,
+    /// The seed block (`VgSeed`): the live instance rows. Written from the CPU every frame for the
+    /// buffer's rows, then by `cs_seed_live` from the producer's count when the run has one.
+    seed_buf: wgpu::Buffer,
+    /// What `cs_seed_live` clamps the count to (the instance rows of the frame).
+    seed_limits_buf: wgpu::Buffer,
+    /// The bind group of `cs_seed_live` and the count buffer it was built for.
+    seed_bind: Option<(wgpu::Buffer, wgpu::BindGroup)>,
+    buffers: Arc<VgCullBuffers>,
+    bind_cache: [BindCache; 2],
+    frame: u64,
+    readback: Readback,
+    valve_readback: TileValveReadback,
+    last_stats: Option<Vec<u32>>,
+    pending_capacity_stats: Option<Vec<u32>>,
+    /// How far the error threshold is raised so the cut fits the bins (1 =
+    /// it fits as asked), see [`next_budget_scale`].
+    budget_scale: f32,
+    /// What the budget controller remembers between read-backs (its park).
+    budget_memory: BudgetMemory,
+    /// The scope this frame runs with (see [`active_scope`]).
+    active: VgCullScope,
+    /// The narrower scope that would have changed the picture: the full one is used until another is
+    /// asked for.
+    fallback: Option<VgCullScope>,
+    /// The next early phase drops the valve's tile block (the narrower scope's scales).
+    reset_valve: bool,
+    size: (u32, u32),
+    prepared: bool,
+    /// An early phase deferred work that no late phase has taken yet.
+    late_owed: bool,
+    /// The last read-back counted a cut ([`stats_ext::SPIN_CUT`]): the queues may hold jobs nobody
+    /// took, which must not be read as another frame's. (The read-back samples about every third
+    /// frame, so a single cut in between goes unseen; a cause that lasts does not.)
+    empty_queues: bool,
+    /// A cut was logged.
+    cut_logged: bool,
+}
+
+fn storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
+impl VgCullCore {
+    /// A cull with pipelines of its own (tests and tools; a graph build's runs
+    /// take one set, [`Self::new_sharing`]).
+    pub fn new(device: &wgpu::Device, config: VgCullConfig) -> Self {
+        Self::new_sharing(device, config, &VgCullShare::default())
+    }
+
+    /// [`Self::new`] with the pipelines of `share`, built by the first cull
+    /// that takes them.
+    pub fn new_sharing(device: &wgpu::Device, config: VgCullConfig, share: &VgCullShare) -> Self {
+        let kernels = share
+            .0
+            .get_or_init(|| Arc::new(CullKernels::new(device)))
+            .clone();
+        let bg1_layout = &kernels.bgl1;
         let params_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("VgCull Params"),
             size: std::mem::size_of::<GpuParams>() as u64,
@@ -1038,7 +1079,7 @@ impl VgCullCore {
         });
         let bg1 = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("VgCull BG1"),
-            layout: &bgl1,
+            layout: bg1_layout,
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,
                 resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
@@ -1113,8 +1154,6 @@ impl VgCullCore {
         });
         Self {
             config,
-            pipelines,
-            bgl0,
             bg1,
             params_buf,
             round_buf,
@@ -1134,7 +1173,6 @@ impl VgCullCore {
             },
             seed_buf,
             seed_limits_buf,
-            seed_bgl,
             seed_bind: None,
             buffers,
             bind_cache: [None, None],
@@ -1159,15 +1197,18 @@ impl VgCullCore {
             cut_logged: false,
             active: VgCullScope::Full,
             fallback: None,
-            plant_traverse: None,
-            module,
-            traverse_layout: pl2,
             reset_valve: false,
+            kernels,
         }
     }
 
     pub fn buffers(&self) -> &Arc<VgCullBuffers> {
         &self.buffers
+    }
+
+    /// Whether both culls run one set of pipelines ([`VgCullShare`]).
+    pub fn shares_pipelines_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.kernels, &other.kernels)
     }
 
     /// Whether the cull runs two phases: the setting, and for a run that tests this frame's
@@ -1201,9 +1242,10 @@ impl VgCullCore {
     }
 
     /// The plant scope's traversal pipeline, its compile started on the first call.
-    fn plant_pipeline(&mut self, device: &wgpu::Device) -> &Compiling<wgpu::ComputePipeline> {
-        let (module, layout) = (&self.module, &self.traverse_layout);
-        self.plant_traverse.get_or_insert_with(|| {
+    fn plant_pipeline(&self, device: &wgpu::Device) -> &Compiling<wgpu::ComputePipeline> {
+        let kernels = &self.kernels;
+        let (module, layout) = (&kernels.module, &kernels.traverse_layout);
+        kernels.plant_traverse.get_or_init(|| {
             let (module, layout) = (module.clone(), layout.clone());
             Compiling::start(device, "VgCull Traverse (plant)", move |device| {
                 helio_core::shader::create_compute_pipeline(
@@ -1673,7 +1715,7 @@ impl VgCullCore {
                 timestamp_writes: None,
             });
             pass.set_bind_group(0, &group, &[]);
-            pass.set_pipeline(&self.pipelines.seed_live);
+            pass.set_pipeline(&self.kernels.pipelines.seed_live);
             pass.dispatch_workgroups(1, 1, 1);
         }
         if phase == 0 {
@@ -1686,7 +1728,7 @@ impl VgCullCore {
             });
             pass.set_bind_group(0, &bg0, &[]);
             pass.set_bind_group(1, &self.bg1, &[0]);
-            pass.set_pipeline(&self.pipelines.tiles);
+            pass.set_pipeline(&self.kernels.pipelines.tiles);
             pass.dispatch_workgroups((b.tiles[0] * b.tiles[1]).div_ceil(64), 1, 1);
             drop(pass);
             rec.copy_buffer_to_buffer(
@@ -1710,20 +1752,20 @@ impl VgCullCore {
         // The phase's queued work: the root or the run's instances (early), the
         // early phase's deferrals (late).
         pass.set_pipeline(if seeds {
-            &self.pipelines.seed_instances
+            &self.kernels.pipelines.seed_instances
         } else if phase == 0 {
-            &self.pipelines.seed
+            &self.kernels.pipelines.seed
         } else {
-            &self.pipelines.phase_init
+            &self.kernels.pipelines.phase_init
         });
         pass.dispatch_workgroups(1, 1, 1);
         // The whole traversal, one persistent dispatch (see the crate docs).
         let plant = (self.active == VgCullScope::Plant)
-            .then(|| self.plant_traverse.as_ref().and_then(Compiling::ready))
+            .then(|| self.kernels.plant_traverse.get().and_then(Compiling::ready))
             .flatten();
-        pass.set_pipeline(plant.unwrap_or(&self.pipelines.traverse));
+        pass.set_pipeline(plant.unwrap_or(&self.kernels.pipelines.traverse));
         pass.dispatch_workgroups(self.config.max_groups.max(1), 1, 1);
-        pass.set_pipeline(&self.pipelines.finalize);
+        pass.set_pipeline(&self.kernels.pipelines.finalize);
         pass.dispatch_workgroups(1, 1, 1);
         drop(pass);
 
@@ -1754,7 +1796,7 @@ impl VgCullCore {
         }
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("VgCull Seed Live BG"),
-            layout: &self.seed_bgl,
+            layout: &self.kernels.seed_bgl,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -1840,7 +1882,7 @@ impl VgCullCore {
         });
         let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("VgCull BG0"),
-            layout: &self.bgl0,
+            layout: &self.kernels.bgl0,
             entries: &entries,
         });
         self.bind_cache[slot] = Some((key, hiz.cloned(), aux.cloned(), bg.clone()));

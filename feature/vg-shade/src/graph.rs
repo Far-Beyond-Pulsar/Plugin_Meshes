@@ -36,6 +36,8 @@ pub struct VgShadeSources {
     pub kernels: VgShadeKernels,
     /// The cut-out raster pipelines, one set as well.
     pub masked: VgMaskedShare,
+    /// The cull pipelines, one set as well.
+    pub cull: helio_pass_vg_cull::VgCullShare,
     pub owned: Option<helio_mesh_api::OwnedGeometryLink>,
 }
 
@@ -52,6 +54,7 @@ impl VgShadeSources {
             queue: queue.clone(),
             kernels: VgShadeKernels::new(device, queue, templates),
             masked: VgMaskedShare::default(),
+            cull: Default::default(),
             owned,
         }
     }

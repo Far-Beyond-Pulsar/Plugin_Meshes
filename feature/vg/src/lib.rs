@@ -625,7 +625,7 @@ fn add_run(
         impostor_switch: impostors,
         ..VgCullConfig::default()
     };
-    let (cull_early, cull_late) = VgCullEarlyPass::pair_for(device, cull_config, run);
+    let (cull_early, cull_late) = VgCullEarlyPass::pair_sharing(device, cull_config, run, &shade_sources.cull);
     let cull_early =
         cull_early.with_settings_source(Arc::new(move || cull_settings(&source_runtime, run, render_scale)));
     let cull_early = if *run == VgRun::FOLIAGE {

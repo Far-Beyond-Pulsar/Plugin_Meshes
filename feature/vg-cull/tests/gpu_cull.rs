@@ -14,7 +14,7 @@ use helio_pass_vg_bvh::gpu_types::{GpuBvhHeader, GpuBvhNode, NODE_LEAF_BIT};
 use helio_pass_vg_cull::reference::{choose_bin, select_clusters, RefBox, RefInstance, RefView};
 use helio_pass_vg_cull::{
     state, stats, stats_ext, TileValve, TileValveSample, VgCullConfig, VgCullCore, VgCullDemand, VgCullFrame,
-    VgCullInputs, BIN_COUNT, BIN_SW, BIN_SW_MASKED, MAX_BIN_CAPACITY, QUEUE_DEMAND_CEILING, TILE_WORDS,
+    VgCullInputs, VgCullShare, BIN_COUNT, BIN_SW, BIN_SW_MASKED, MAX_BIN_CAPACITY, QUEUE_DEMAND_CEILING, TILE_WORDS,
 };
 use helio_vg_format::*;
 use helio_vg_stream::feedback::{self, FeedbackLayout};
@@ -494,6 +494,27 @@ fn triangle_count(s: &Scene, items: &BTreeSet<Item>) -> u32 {
         .iter()
         .map(|&(_, slot, _)| s.dag.clusters[s.dag.index_of(slot)].counts_material & 0xff)
         .sum()
+}
+
+/// The runs of a graph build compile one set of cull pipelines, whatever each
+/// is configured for; a cull made alone has its own.
+#[test]
+fn culls_of_one_share_use_one_set_of_pipelines() {
+    let Some(g) = gpu() else { return };
+    let share = VgCullShare::default();
+    let first = VgCullCore::new_sharing(&g.device, VgCullConfig::default(), &share);
+    let second = VgCullCore::new_sharing(
+        &g.device,
+        VgCullConfig {
+            current_hiz: true,
+            seeds_instances: true,
+            ..VgCullConfig::default()
+        },
+        &share,
+    );
+    assert!(first.shares_pipelines_with(&second));
+    let alone = VgCullCore::new(&g.device, VgCullConfig::default());
+    assert!(!first.shares_pipelines_with(&alone));
 }
 
 #[test]
