@@ -9,7 +9,7 @@ use helio_mats::{
     MaterialBindingConfig, MaterialBindingMode, ProgramRole, RadiantTemplateRegistry,
 };
 use helio_pass_forward_lit::{
-    material_layout_entries, scene_layout_entries, FORWARD_PROGRAM, FORWARD_PROGRAM_SNIPPETS,
+    forward_program_snippets, material_layout_entries, scene_layout_entries, FORWARD_PROGRAM,
 };
 use wgpu::{BindingType, BufferBindingType, ShaderStages};
 
@@ -74,7 +74,7 @@ fn programs(config: MaterialBindingConfig, role: ProgramRole) -> Vec<(String, St
                 template,
                 FORWARD_PROGRAM,
                 "",
-                &FORWARD_PROGRAM_SNIPPETS,
+                &forward_program_snippets(),
                 config,
                 role,
             );
@@ -251,7 +251,7 @@ fn a_transmitting_graph_composes_into_the_default_template() {
                 template,
                 FORWARD_PROGRAM,
                 &graph,
-                &FORWARD_PROGRAM_SNIPPETS,
+                &forward_program_snippets(),
                 config,
                 role,
             );

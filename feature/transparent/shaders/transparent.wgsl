@@ -7,6 +7,11 @@
 //!use light_list
 //!use light_zbins
 //!use sun_occlusion
+//!use light_incidence
+//!use light_shapes
+//!use light_ltc
+//!use sun_transmittance
+//!use light_forward_lamp
 //!use light_forward
 //!use shadow_atlas
 //!use shadow_lookup
@@ -54,8 +59,6 @@ struct Globals {
     light_count:       u32,
     ambient_intensity: f32,
     ambient_color:     vec4<f32>,
-    num_tiles_x:       u32,
-    num_tiles_y:       u32,
     screen_width:      f32,
     screen_height:     f32,
     // 1: refract the scene behind glass (`TransparencySettings::refraction`).
@@ -458,8 +461,8 @@ fn fs_main(input: VertexOutput) -> TransparentOutput {
     let roughness = clamp(s.roughness, 0.045, 1.0);
 
     // ── What the surface reflects and emits ─────────────────────────────────
-    let Lo = light_forward_split(
-        input.clip_position.xy, globals.num_tiles_x, input.world_position,
+    let Lo = light_forward(
+        input.clip_position.xy, input.world_position,
         N, V, f0, s.albedo.rgb, roughness, metallic,
     );
     let from_camera = input.world_position - eye;

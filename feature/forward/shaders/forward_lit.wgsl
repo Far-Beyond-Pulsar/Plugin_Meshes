@@ -3,6 +3,12 @@
 //!use light_list
 //!use light_zbins
 //!use sun_occlusion
+//!use frame_sky
+//!use light_incidence
+//!use light_shapes
+//!use light_ltc
+//!use sun_transmittance
+//!use light_forward_lamp
 //!use light_forward
 //!use light_visibility
 //!use specular_aa
@@ -30,14 +36,10 @@ struct Globals {
     light_count:       u32,
     ambient_intensity: f32,
     ambient_color:     vec4<f32>,
-    num_tiles_x:       u32,
-    num_tiles_y:       u32,
     screen_width:      f32,
     screen_height:     f32,
-    _pad0: u32,
     time: f32, // RADIANT_GLOBALS_TIME: seconds since start, for graph time nodes
-    _pad1: u32,
-    _pad2: u32,
+    _pad: u32,
 }
 
 @group(0) @binding(0) var<storage, read> cameras: array<Camera, 2>;
@@ -56,6 +58,14 @@ struct Globals {
 // the vertex stage: the fragment stage has no storage buffer left at baseline
 // WebGPU's limit of 8.
 @group(0) @binding(11) var<storage, read> mesh_cut_away: array<MeshCutAway>;
+// The air a directional light crosses (zeroed without a sky), and what the
+// lights' forward evaluation reads (`helio_light_api::ForwardLamps`).
+@group(0) @binding(12) var<uniform> sky_frame: SkyFrame;
+@group(0) @binding(13) var ies_textures: texture_2d_array<f32>;
+@group(0) @binding(14) var ies_sampler: sampler;
+@group(0) @binding(15) var ltc_table: texture_2d<f32>;
+@group(0) @binding(16) var sun_transmittance_map: texture_2d<f32>;
+@group(0) @binding(17) var<uniform> sun_transmittance_frame: SunTransmittanceFrame;
 
 // The draw's instances can be cut away (`helio_mesh_api::RASTER_FLAG_CUT_AWAY`
 // of its segment).
@@ -196,16 +206,14 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let emissive = surface.emissive;
     let ao = surface.ao;
 
-    var Lo = vec3<f32>(0.0);
-
     // The lights of the pixel's tile (the lights' forward function).
-    Lo += light_forward(
-        input.clip_position.xy, globals.num_tiles_x, input.world_position,
+    let lit = light_forward(
+        input.clip_position.xy, input.world_position,
         N, V, F0, albedo, roughness, metallic,
     );
 
     let ambient = globals.ambient_color.rgb * globals.ambient_intensity * albedo * ao;
-    let color = Lo + ambient + emissive;
+    let color = lit.diffuse + lit.specular + ambient + emissive;
 
     return vec4<f32>(color, alpha);
 }
