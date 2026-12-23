@@ -241,6 +241,8 @@ impl InstancedMeshHost {
         }
         let report = self.link.report();
         stats.add_named(stats::SET_INSTANCES_DRAWN, u64::from(report.drawn));
+        stats.add_named(stats::SET_CLUSTERS_DRAWN, u64::from(report.clusters));
+        stats.add_named(stats::SET_TRIANGLES_DRAWN, u64::from(report.triangles));
         stats.add_named(stats::SET_CASTERS_LEFT_OUT, u64::from(report.shadow_left_out));
         stats.add_named(stats::SET_CASTER_TEXELS, u64::from(report.shadow_texels));
     }
@@ -335,7 +337,8 @@ impl InstancedMeshHost {
                 }
             }
         }
-        let report = self.link.report();
+        // What a frame drew is no finding, and changes with every step.
+        let report = MeshSetReport { drawn: 0, clusters: 0, triangles: 0, ..self.link.report() };
         if self.reported != Some(report) {
             self.reported = Some(report);
             self.findings.update(&report, self.sets.values());

@@ -84,6 +84,9 @@ pub const VG_RAY_PROXY_BUDGET_BYTES: &str = "meshes.vg_ray_proxy_budget_bytes";
 pub const VG_RAY_PROXIES_OVER_BUDGET: &str = "meshes.vg_ray_proxies_over_budget";
 /// Instances of the mesh instance sets the last frame read back drew.
 pub const SET_INSTANCES_DRAWN: &str = "meshes.set_instances_drawn";
+/// The virtual-geometry clusters and triangles they were drawn as.
+pub const SET_CLUSTERS_DRAWN: &str = "meshes.set_clusters_drawn";
+pub const SET_TRIANGLES_DRAWN: &str = "meshes.set_triangles_drawn";
 /// Casters of the sets the shadow face that leaves most out leaves out to hold
 /// its triangle budget (`mesh_instances.shadow_triangles`), and the texels
 /// under which it leaves them out.

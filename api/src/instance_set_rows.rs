@@ -149,6 +149,9 @@ pub struct MeshSetTable {
 pub struct MeshSetReport {
     /// Instances drawn by the last frame read back.
     pub drawn: u32,
+    /// The virtual-geometry clusters and triangles they were drawn as.
+    pub clusters: u32,
+    pub triangles: u32,
     /// Instances that found every row taken and were not drawn, with the rows
     /// at the most they may grow to.
     pub lost: u32,

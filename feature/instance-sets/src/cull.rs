@@ -68,6 +68,9 @@ pub mod word {
     pub const LOST: usize = 19;
     pub const OVER_BUDGET: usize = 20;
     pub const DRAWN: usize = 21;
+    /// Clusters and triangles the run drew the frame before (`SetCull::count_run`).
+    pub const CLUSTERS: usize = 22;
+    pub const TRIANGLES: usize = 23;
     pub const COUNT: u64 = 24;
 }
 
@@ -437,6 +440,15 @@ impl SetCull {
         self.counters.copy(device, cmds, &self.buffers.work, word::COUNT * 4, Vec::new());
     }
 
+    /// Adds to this frame's counters what the run whose cull left `state` drew. Before that cull
+    /// starts over, after [`Self::record`].
+    fn count_run(&self, cmds: &mut CommandRecorder<'_>, state: &wgpu::Buffer) {
+        use helio_pass_vg_cull::{state::STATS, stats};
+        for (from, to) in [(stats::EMITTED, word::CLUSTERS), (stats::TRIANGLES, word::TRIANGLES)] {
+            cmds.copy_buffer_to_buffer(state, u64::from(STATS + from) * 4, &self.buffers.work, to as u64 * 4, 4);
+        }
+    }
+
     /// Instances the last frame read back could not draw although the buffers
     /// are as large as they get.
     pub fn lost(&self) -> u32 {
@@ -504,6 +516,8 @@ struct View {
     run: MeshSetRun,
     /// The run draws this frame, its parameters without the queue.
     params: Option<Params>,
+    /// Where the run's cull counted the last frame.
+    state: Option<wgpu::Buffer>,
 }
 
 /// Culls the sets before the G-buffer.
@@ -530,7 +544,7 @@ pub fn passes(
     run.gate.set(false);
     let cull = SetCull::new(device);
     let buffers = cull.buffers.clone();
-    let view = Arc::new(Mutex::new(View { cull, link, table: Arc::default(), run, params: None }));
+    let view = Arc::new(Mutex::new(View { cull, link, table: Arc::default(), run, params: None, state: None }));
     let source = Arc::<SetSource>::default();
     let early = MeshSetCullPass { view: Arc::clone(&view), buffers, source: Arc::clone(&source), last_origin: None };
     (early, MeshSetLatePass { view }, source)
@@ -611,6 +625,7 @@ impl RenderPass for MeshSetCullPass {
             let (drawn, lost, over) = (read[word::DRAWN], view.cull.lost(), read[word::OVER_BUDGET]);
             view.link.edit_report(|report| {
                 report.drawn = drawn;
+                (report.clusters, report.triangles) = (read[word::CLUSTERS], read[word::TRIANGLES]);
                 report.lost = lost;
                 report.over_budget = over;
             });
@@ -652,6 +667,9 @@ impl RenderPass for MeshSetCullPass {
         ctx.write_buffer(view.cull.uniforms(), 0, bytemuck::bytes_of(&params));
         view.params = run.then_some(params);
         view.cull.record(ctx.device, &mut cmds, &inputs(ctx.camera, &rows), &view.table, pyramid.as_ref().filter(|_| last));
+        if let Some(state) = view.state.take() {
+            view.cull.count_run(&mut cmds, &state);
+        }
         if !run {
             view.cull.count(ctx.device, &mut cmds);
         }
@@ -710,6 +728,7 @@ impl RenderPass for MeshSetLatePass {
                 run.state,
                 run.queues,
             );
+            view.state = Some(run.state.clone());
         }
         view.cull.count(ctx.device, &mut cmds);
         Ok(())
