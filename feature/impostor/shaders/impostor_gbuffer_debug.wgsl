@@ -60,7 +60,7 @@ fn impostor_count(base: VertexOutput, pixel: ImpostorPixel) {
     atomicAdd(&stats[outcome], 16u);
     // The plant's width in pixels, as `impostor_trace_ray` takes it.
     let inst = instances[base.instance];
-    let ray = impostor_ray(inst, base.local, vec2<u32>(base.clip.xy), base.instance);
+    let ray = impostor_ray(inst, vec2<u32>(base.clip.xy), base.instance);
     let width = 2.0 * impostor.radius / max(ray.footprint, 1e-9);
     var bin = STAT_WIDTH_LARGE;
     if width < 8.0 {
@@ -85,23 +85,29 @@ const VIEW_TRANSMISSION: u32 = 157u;
 
 struct DebugVertexOutput {
     @builtin(position) clip: vec4<f32>,
-    @location(0) local: vec3<f32>,
-    @location(1) @interpolate(flat) instance: u32,
+    @location(0) @interpolate(flat) instance: u32,
     // The instance's place in the frame's list: the order it is drawn in.
-    @location(2) @interpolate(flat) order: u32,
+    @location(1) @interpolate(flat) order: u32,
 }
 
 @vertex
 fn vs_debug(@builtin(vertex_index) vertex: u32, @location(15) slot: u32) -> DebugVertexOutput {
     let base = impostor_vertex(vertex, slot);
-    return DebugVertexOutput(base.clip, base.local, base.instance, slot);
+    return DebugVertexOutput(base.clip, base.instance, slot);
+}
+
+// The near hull's outline with the debug outputs.
+@vertex
+fn vs_debug_hull(@builtin(vertex_index) vertex: u32, @location(15) slot: u32) -> DebugVertexOutput {
+    let base = impostor_hull_vertex(vertex, slot);
+    return DebugVertexOutput(base.clip, base.instance, slot);
 }
 
 // The far rectangle with the debug outputs: the drawer's far bands, counted like the near ones.
 @vertex
 fn vs_debug_far(@builtin(vertex_index) vertex: u32, @location(15) slot: u32) -> DebugVertexOutput {
     let base = impostor_far_vertex(vertex, slot);
-    return DebugVertexOutput(base.clip, base.local, base.instance, slot);
+    return DebugVertexOutput(base.clip, base.instance, slot);
 }
 
 fn impostor_view_colour(base: VertexOutput, order: u32, pixel: ImpostorPixel) -> vec3<f32> {
@@ -154,7 +160,7 @@ fn impostor_view_colour(base: VertexOutput, order: u32, pixel: ImpostorPixel) ->
 
 @fragment
 fn fs_debug(in: DebugVertexOutput) -> GBufferDepthOutput {
-    let base = VertexOutput(in.clip, in.local, in.instance);
+    let base = VertexOutput(in.clip, in.instance);
     if impostor_dissolved(base) {
         discard;
     }

@@ -49,9 +49,6 @@ fn impostor_content_range(frame: ImpostorFrame, range: vec2<f32>) -> vec2<f32> {
 // The most texels a ray takes through one view: past the longest slant between
 // neighbouring views (16 degrees across the depth of a 448 texel frame).
 const IMPOSTOR_MAX_TEXELS: u32 = 192u;
-// How deep a texel's surface is, in radii: the step of its 8-bit depth and a
-// leaf seen aslant.
-const IMPOSTOR_THICKNESS: f32 = 0.012;
 // How many of the three views around a ray it may go through.
 override IMPOSTOR_VIEWS: u32 = 3u;
 // Plants narrower on screen than this many pixels take the first view only
@@ -84,6 +81,8 @@ struct ImpostorHit {
     roughness: f32,
     metallic: f32,
     transmission: f32,
+    // The radiance it gives off.
+    emissive: vec3<f32>,
     // What the march did, for the debug views and counts: the atlas depth
     // samples it took, the view it picked and where a hit read the atlas.
     steps: u32,
@@ -219,6 +218,10 @@ fn impostor_read_hit(frame: ImpostorFrame, t: f32, lod: f32, xi: vec4<f32>, foun
     (*found).roughness = surface.g;
     (*found).metallic = surface.b;
     (*found).transmission = surface.a;
+    if impostor.emissive > 0.0 {
+        let glow = impostor_emissive_texel(at, lod).rgb;
+        (*found).emissive = glow * glow * impostor.emissive;
+    }
 }
 
 // One sample of the impostor along `origin + direction * t` (mesh space,

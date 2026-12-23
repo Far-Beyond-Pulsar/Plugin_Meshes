@@ -28,11 +28,11 @@ override IMPOSTOR_FAR_HEXAGON: bool = false;
 @group(0) @binding(4) var<storage, read> coordinate_spaces: array<mat4x4<f32>>;
 @group(0) @binding(5) var<storage, read> coordinate_spaces_prev: array<mat4x4<f32>>;
 
+// The proxy only says which pixels march: the ray is the pixel's own
+// (`impostor_ray`).
 struct VertexOutput {
     @builtin(position) clip: vec4<f32>,
-    // The box's point, in mesh space.
-    @location(0) local: vec3<f32>,
-    @location(1) @interpolate(flat) instance: u32,
+    @location(0) @interpolate(flat) instance: u32,
 }
 
 // Vertex `vertex` of the proxy box of the instance listed at `slot`.
@@ -40,8 +40,7 @@ fn impostor_vertex(vertex: u32, slot: u32) -> VertexOutput {
     let index = visible[slot];
     let inst = instances[index];
     var out: VertexOutput;
-    out.local = impostor_corner(inst, vertex);
-    let world = impostor_world(inst) * vec4<f32>(out.local, 1.0);
+    let world = impostor_world(inst) * vec4<f32>(impostor_corner(inst, vertex), 1.0);
     out.clip = cameras[0].proj * (cameras[0].view * world);
     out.instance = index;
     return out;
@@ -56,8 +55,8 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @location(15) slot: u32) -> Verte
 // Vertex `vertex` (0..6) of the far proxy of the instance listed at `slot`: a rectangle facing the
 // eye, on the box's side nearest the eye, as wide as the box's silhouette seen from there (its
 // support along the rectangle's two axes) and a pixel and a half more. Every point of the box is
-// behind the rectangle along the eye's ray, so what a fragment of it marches, and the depth it
-// declares conservative, are what the box's own fragments would have.
+// behind the rectangle along the eye's ray, so the depth a fragment of it declares conservative
+// holds as the box's own would.
 fn impostor_far_vertex(vertex: u32, slot: u32) -> VertexOutput {
     if IMPOSTOR_FAR_HEXAGON {
         return impostor_far_hexagon(vertex, slot);
@@ -86,8 +85,8 @@ fn impostor_far_vertex(vertex: u32, slot: u32) -> VertexOutput {
     );
     let corner = corners[min(vertex, 5u)];
     var out: VertexOutput;
-    out.local = center + v * dot(abs(v), half_size) + r * (corner.x * ext.x) + u * (corner.y * ext.y);
-    let world = impostor_world(inst) * vec4<f32>(out.local, 1.0);
+    let local = center + v * dot(abs(v), half_size) + r * (corner.x * ext.x) + u * (corner.y * ext.y);
+    let world = impostor_world(inst) * vec4<f32>(local, 1.0);
     out.clip = camera.proj * (camera.view * world);
     out.instance = index;
     return out;
@@ -167,8 +166,8 @@ fn impostor_far_hexagon(vertex: u32, slot: u32) -> VertexOutput {
         }
     }
     var out: VertexOutput;
-    out.local = mix(low, high, vec3<f32>(corner > vec3<f32>(0.0)));
-    let clip = camera.proj * (camera.view * (world * vec4<f32>(out.local, 1.0)));
+    let local = mix(low, high, vec3<f32>(corner > vec3<f32>(0.0)));
+    let clip = camera.proj * (camera.view * (world * vec4<f32>(local, 1.0)));
     out.clip = vec4<f32>(clip.xy, nearest * clip.w, clip.w);
     out.instance = index;
     return out;
@@ -188,7 +187,7 @@ struct ImpostorPixel {
 }
 
 fn impostor_pixel(in: VertexOutput) -> ImpostorPixel {
-    let ray = impostor_ray(instances[in.instance], in.local, vec2<u32>(in.clip.xy), in.instance);
+    let ray = impostor_ray(instances[in.instance], vec2<u32>(in.clip.xy), in.instance);
     return ImpostorPixel(ray.origin, ray.direction, ray.level, impostor_trace_ray(ray));
 }
 
@@ -223,7 +222,7 @@ fn impostor_shade(in: VertexOutput, pixel: ImpostorPixel) -> GBufferDepthOutput 
     let normal = normalize(rotation * (normal_mat * hit.normal));
 
     let albedo = impostor_tree_tint(select(0u, inst.mesh_id, (inst.flags & INSTANCE_FLAG_TINT_SEED) != 0u), hit.albedo);
-    var surface = surface_data(albedo, normal, clamp(hit.roughness, 0.045, 1.0), hit.metallic, vec3<f32>(0.0));
+    var surface = surface_data(albedo, normal, clamp(hit.roughness, 0.045, 1.0), hit.metallic, hit.emissive);
     surface.ao = hit.occlusion;
     surface = surface_with_transmission(surface, albedo * (hit.transmission * IMPOSTOR_TRANSMISSION_SCALE));
     // A texel stands for a crown of leaves facing every way: its light through

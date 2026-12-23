@@ -221,6 +221,11 @@ impl Owned {
             return;
         }
         let source = self.sources.remove(&key).expect("found above");
+        // Kept as a gone host's are (`retained_meshes`): an owner that lets go and asks again (a layer
+        // switched off and on) has its mesh at once, and its atlas with it, instead of loading both.
+        if matches!(source.resolved.get(), Some(Ok(_))) {
+            retained_meshes().insert(key.clone(), (source.resolved.clone(), std::time::Instant::now()));
+        }
         if !source.settled {
             self.unsettled -= 1;
         }
@@ -464,6 +469,19 @@ mod tests {
         assert!(retained_meshes().contains_key(&key), "not yet");
         release_idle_meshes(Duration::from_secs(60), now + Duration::from_secs(61));
         assert!(!retained_meshes().contains_key(&key), "let go");
+    }
+
+    #[test]
+    fn a_mesh_let_go_by_its_last_owner_is_kept_for_the_next() {
+        let (_world, e) = owners(1);
+        let (mut owned, started) = manual();
+        let path = "released_test/tree.mesh";
+        owned.set_owner(e[0], vec![ImpostorWant::new(path, "")]);
+        started.lock().unwrap()[0].1.set(Ok(mesh(13).into())).unwrap();
+        owned.poll();
+        assert!(owned.drop_owner(e[0]));
+        let key: SourceKey = (path.to_owned(), String::new());
+        assert!(retained_meshes().contains_key(&key), "kept loaded, for `load_in_background` to take back");
     }
 
     #[test]

@@ -33,6 +33,8 @@ const VG_TILE_BATCH: u32 = 64u;
 const VG_TILE_BIN_CAP_MAX: u32 = 4096u;
 
 var<workgroup> sh_setup: array<VgTriSetup, 64>;
+// What each set-up triangle's thinned part keeps of its pixels (`vg_part_keep`).
+var<workgroup> sh_keep: array<u32, 64>;
 var<workgroup> sh_count: u32;
 var<workgroup> sh_hits: atomic<u32>;
 
@@ -83,6 +85,7 @@ fn tile_raster_main(
     for (var b = 0u; b < batches; b++) {
         if (lid < VG_TILE_BATCH) {
             var s = VgTriSetup();
+            var keep = VG_COMPOSED_KEEP_ALL;
             let e = b * VG_TILE_BATCH + lid;
             if (e < n) {
                 let id = tile_bin_entries[tile * vg_params.tile_bin_cap + e];
@@ -93,6 +96,7 @@ fn tile_raster_main(
                 let m = vg_cluster_transform(ctx);
                 let h = vgd_pos_block(cs, cl, ctx.asset_slot);
                 let ix = vgd_tri(cs, cl, vg_vis_tri(id));
+                keep = vg_part_keep(ctx, cs, cl, m, ix.x);
                 s = vg_tri_setup(
                     vg_screen_vertex(vg_vertex_transform(ctx, cl, cs, m, ix.x), h, ix.x, size_f),
                     vg_screen_vertex(vg_vertex_transform(ctx, cl, cs, m, ix.y), h, ix.y, size_f),
@@ -103,6 +107,7 @@ fn tile_raster_main(
                 );
             }
             sh_setup[lid] = s;
+            sh_keep[lid] = keep;
             // The id is needed per setup in the pixel loop.
         }
         workgroupBarrier();
@@ -117,7 +122,7 @@ fn tile_raster_main(
                 local_hits++;                     // counted like the atomic kernel: every fragment passing Tier 1
                 if (db < best_db) { continue; }   // behind the current best
                 let id = tile_bin_entries[tile * vg_params.tile_bin_cap + b * VG_TILE_BATCH + i];
-                if (vg_dissolved(vg_visible[vg_vis_cluster(id)].instance, vec2<i32>(px, py)) || vg_chain_clipped(vg_visible[vg_vis_cluster(id)].instance, vg_pixel_world(px, py, d), vec2<i32>(px, py))) { continue; }
+                if (vg_dithered_out(sh_keep[i], vec2<i32>(px, py)) || vg_dissolved(vg_visible[vg_vis_cluster(id)].instance, vec2<i32>(px, py)) || vg_chain_clipped(vg_visible[vg_vis_cluster(id)].instance, vg_pixel_world(px, py, d), vec2<i32>(px, py))) { continue; }
                 if (db > best_db || !found || id > best_id) {
                     best_db = db;
                     best_id = id;

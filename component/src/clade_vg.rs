@@ -29,7 +29,9 @@
 //! count u32, part count u32, parts (48 B each), `.vgeo` length u64 and bytes; the proxy: present
 //! u32 (0 or 1), then when present its content id (2 u64), triangles u64, error f32, pixels f32,
 //! crown sky plane 4 f32, `.vgeo` length u64 and bytes; the mean look: 64 B in the layout of
-//! `helio_mesh_api::ImpostorMeanRow`, then [`MEAN_PROFILE_BANDS`] f32; FNV-1a 64 of everything
+//! `helio_mesh_api::ImpostorMeanRow`, then [`MEAN_PROFILE_BANDS`] f32; for a plant cooked with an
+//! edit layer, the layer block: per section override its material and section u32, the override
+//! count u32, the cook's options hash u64 and the tag `LAYR`; FNV-1a 64 of everything
 //! before. A game reads it; only the editor and packaging write it.
 //!
 //! What version 3 added (the hierarchy above a bundle, `.agents/CLADE_PERF_PLAN.md`): a
@@ -117,6 +119,11 @@ pub struct ComposedPlant {
     pub source_hash: u64,
     pub clade_cook: u32,
     pub vg_cook: u32,
+    /// The options hash of the cook it was composed from (`Clade::options_hash`): another edit layer
+    /// makes it stale. 0: cooked with no layer.
+    pub options_hash: u64,
+    /// The edit layer's `(material, section)` overrides: the mesh section a material draws with.
+    pub section_overrides: Vec<(u32, u32)>,
     /// Per plant material: whether it is foliage (`MaterialRole::Foliage`).
     pub material_foliage: Vec<bool>,
     pub prototypes: Vec<PrototypeAsset>,
@@ -127,15 +134,19 @@ pub struct ComposedPlant {
 }
 
 const MAGIC: [u8; 4] = *b"CLVG";
+/// Ends the layer block, which only a plant cooked with an edit layer has: a file without one is
+/// byte for byte what it was, so no stored plant is stale for it.
+const LAYER_TAG: [u8; 4] = *b"LAYR";
 /// 2: prototypes' clusters bundle several parts (`helio_vg_build::build_part_chains`,
 /// `GpuCluster::FLAG_PARTS`) and the part rows are in the asset's order. 3: prototype root counts,
 /// placement bounds and errors, the plant proxy and the mean look. 4: clusters are filled in the
 /// order of their parts' thinning ranks and have a part row of their own (`ComposedPart::cluster`),
 /// and a placement holds a rank offset, not its first rank. 5: the sky the crown hides, a placement
-/// and for the proxy. A file of another version is refused
+/// and for the proxy. 6: those hide the part occlusion too, not the sky alone.
+/// A file of another version is refused
 /// (`peek`, `decode`) and cooked again; the version is in every content id
 /// (`crate::clade_vg_cook::prototype_content`), so no older `.vgeo` is taken for a new one.
-pub(crate) const VERSION: u32 = 5;
+pub(crate) const VERSION: u32 = 6;
 /// The extension of the composed file.
 pub const EXTENSION: &str = "cladevg";
 
@@ -202,6 +213,15 @@ impl ComposedPlant {
         for &x in &self.mean_look.profile {
             f32_(&mut out, x);
         }
+        if self.options_hash != 0 || !self.section_overrides.is_empty() {
+            for &(material, section) in &self.section_overrides {
+                u32_(&mut out, material);
+                u32_(&mut out, section);
+            }
+            u32_(&mut out, self.section_overrides.len() as u32);
+            u64_(&mut out, self.options_hash);
+            out.extend_from_slice(&LAYER_TAG);
+        }
         let hash = helio_clade_format::fnv1a64(&out);
         u64_(&mut out, hash);
         out
@@ -214,6 +234,16 @@ impl ComposedPlant {
         }
         let u32_at = |i: usize| u32::from_le_bytes(bytes[i..i + 4].try_into().expect("4 bytes"));
         Some((u64::from_le_bytes(bytes[8..16].try_into().expect("8 bytes")), u32_at(16), u32_at(20)))
+    }
+
+    /// The options hash of a whole stored file, from its end, without decoding it; 0 without a layer
+    /// block.
+    pub fn peek_options_hash(bytes: &[u8]) -> u64 {
+        let body = &bytes[..bytes.len().saturating_sub(8)];
+        match body.strip_suffix(&LAYER_TAG[..]) {
+            Some(rest) => rest.last_chunk::<8>().map_or(0, |hash| u64::from_le_bytes(*hash)),
+            None => 0,
+        }
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, String> {
@@ -295,13 +325,28 @@ impl ComposedPlant {
         for x in &mut profile {
             *x = r.f32()?;
         }
+        let mut options_hash = 0;
+        let mut section_overrides = Vec::new();
         if r.at != r.bytes.len() {
-            return Err("composed plant: trailing bytes".into());
+            let rest = &r.bytes[r.at..];
+            // The count, the hash and the tag, after the overrides.
+            let pairs = rest.len().checked_sub(16).filter(|_| rest.ends_with(&LAYER_TAG)).ok_or("composed plant: trailing bytes")?;
+            let count = u32::from_le_bytes(rest[pairs..pairs + 4].try_into().expect("4 bytes")) as usize;
+            if count.checked_mul(8) != Some(pairs) {
+                return Err("composed plant: layer block".into());
+            }
+            for _ in 0..count {
+                section_overrides.push((r.u32()?, r.u32()?));
+            }
+            r.u32()?;
+            options_hash = r.u64()?;
         }
         Ok(Self {
             source_hash,
             clade_cook,
             vg_cook,
+            options_hash,
+            section_overrides,
             material_foliage,
             prototypes: prototype_rows,
             placements: placement_rows,
@@ -347,6 +392,8 @@ mod tests {
             source_hash: 7,
             clade_cook: 2,
             vg_cook: 14,
+            options_hash: 0,
+            section_overrides: Vec::new(),
             material_foliage: vec![false, true],
             prototypes: vec![PrototypeAsset {
                 content: 99 << 64 | 5,
@@ -383,6 +430,25 @@ mod tests {
         damaged[30] ^= 1;
         assert!(ComposedPlant::decode(&damaged).is_err());
         assert!(ComposedPlant::decode(&bytes[..bytes.len() - 1]).is_err());
+    }
+
+    /// The edit layer's key and section overrides travel in the stored file (a packaged game has
+    /// no layer to read); a plant without a layer is stored as before.
+    #[test]
+    fn a_layered_plant_keeps_its_key_and_section_overrides() {
+        let plain = plant();
+        let mut layered = plant();
+        layered.options_hash = 0x1234_5678_9abc_def0;
+        layered.section_overrides = vec![(0, 2), (1, 0)];
+        let bytes = layered.encode();
+        assert_eq!(ComposedPlant::decode(&bytes).unwrap(), layered);
+        assert_eq!(ComposedPlant::peek(&bytes), Some((7, 2, 14)));
+        assert_eq!(ComposedPlant::peek_options_hash(&bytes), layered.options_hash);
+        assert_eq!(ComposedPlant::peek_options_hash(&plain.encode()), 0);
+        assert_eq!(bytes.len(), plain.encode().len() + 2 * 8 + 16);
+        // A role-only layer: the key, no overrides.
+        layered.section_overrides.clear();
+        assert_eq!(ComposedPlant::decode(&layered.encode()).unwrap(), layered);
     }
 
     /// A plant whose cook made no proxy and no mean look (every cook before the hierarchy above a

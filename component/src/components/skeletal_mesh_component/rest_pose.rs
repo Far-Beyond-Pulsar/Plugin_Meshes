@@ -1,0 +1,189 @@
+//! The pose a skinned mesh shows where no animator covers a bone: its
+//! skeleton's rest pose (Pulsar-Native#2463). The mesh reads the Skeleton asset
+//! itself, so it does not depend on the animation plugin.
+//!
+//! The vertices are stored in mesh space, which need not be where the rest pose
+//! puts them: an armature root scaled or turned is part of the skeleton only.
+
+use std::collections::HashMap;
+
+use pulsar_reflection::{AssetKind as _, SkeletonAssetKind};
+use pulsar_scenedb::{Entity, World};
+use skeletal_assets::math::Mat4;
+use skeletal_assets::runtime::pose::RuntimeSkeleton;
+use skeletal_assets::skeleton::Skeleton;
+use skeletal_assets::skmesh::SkeletalMeshAsset;
+
+use super::{SkeletalMeshComponent, path_for_ref};
+
+/// Computed once when the mesh loads, and shared by the components that draw it.
+#[derive(Debug, Default)]
+pub(super) struct RestPose {
+    /// Mesh-space matrix of every skeleton bone at rest, by bone id. Empty when
+    /// the mesh names no readable skeleton.
+    pub(super) bones: HashMap<String, Mat4>,
+    /// The skeleton's hierarchy, in the bone order a physics rig indexes;
+    /// `None` with no bones.
+    pub(super) skeleton: Option<RuntimeSkeleton>,
+}
+
+impl RestPose {
+    pub(super) fn new(skeleton: &Skeleton) -> Result<Self, String> {
+        // The animator's own composition, so both give one size and orientation.
+        let runtime = RuntimeSkeleton::new("", skeleton)?;
+        let bones: HashMap<String, Mat4> = runtime
+            .ids
+            .iter()
+            .cloned()
+            .zip(
+                runtime
+                    .to_mesh_space(&runtime.bind)
+                    .iter()
+                    .map(|matrix| Mat4(matrix.to_cols_array())),
+            )
+            .collect();
+        Ok(Self {
+            bones,
+            skeleton: Some(runtime),
+        })
+    }
+
+    /// The rest pose of `mesh`'s skeleton, found through the file index. Reads
+    /// the skeleton file: for the loader's thread.
+    pub(super) fn load(mesh: &SkeletalMeshAsset) -> Self {
+        let Some(path) = mesh
+            .skeleton
+            .as_ref()
+            .and_then(|skeleton| path_for_ref(&skeleton.to_ref()))
+        else {
+            return Self::default();
+        };
+        skeletal_assets::assets::load_skeleton_asset(&path)
+            .map_err(|error| error.to_string())
+            .and_then(|asset| Self::new(&asset.skeleton()))
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, path = %path.display(), "could not read the mesh's rest pose");
+                Self::default()
+            })
+    }
+}
+
+/// The file at `path` changed: if it is a skeleton that skinned meshes rest on,
+/// load those meshes again, which reads it again.
+pub fn skeleton_file_changed(world: &mut World, path: &std::path::Path) -> usize {
+    let is_skeleton = path.extension().is_some_and(|extension| {
+        SkeletonAssetKind::EXTENSIONS
+            .iter()
+            .any(|known| extension.eq_ignore_ascii_case(known))
+    });
+    if !is_skeleton {
+        return 0;
+    }
+    let path = engine_fs::virtual_fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let resting: Vec<Entity> = world
+        .query::<&SkeletalMeshComponent>()
+        .filter(|(_, component)| component.skeleton_file.as_ref() == Some(&path))
+        .map(|(entity, _)| entity)
+        .collect();
+    reload_meshes(world, &resting)
+}
+
+/// Queue the meshes `entities` draw to load again. Returns how many assets.
+pub(super) fn reload_meshes(world: &mut World, entities: &[Entity]) -> usize {
+    let mut sources: Vec<_> = entities
+        .iter()
+        .filter_map(|&entity| world.get::<SkeletalMeshComponent>(entity))
+        .filter_map(|component| component.mesh_asset_id.source())
+        .map(|(_, source)| source)
+        .collect();
+    sources.sort();
+    sources.dedup();
+    sources
+        .iter()
+        .map(|source| world.asset_source_changed(source))
+        .sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::bounds::SkinBounds;
+    use super::*;
+    use skeletal_assets::math::{Transform, Vec3};
+    use skeletal_assets::skeleton::Bone;
+    use skeletal_assets::skmesh::{Joint, MeshLod, SkinnedVertex};
+    use std::sync::Arc;
+
+    /// An armature root scaled by 0.01 over one bone, as common exports are.
+    fn armature() -> Skeleton {
+        let bone = |id: &str, parent: Option<&str>, scale: f32| Bone {
+            id: id.into(),
+            name: id.into(),
+            parent: parent.map(str::to_string),
+            bind_transform: Transform {
+                scale: Vec3::new(scale, scale, scale),
+                ..Transform::IDENTITY
+            },
+        };
+        Skeleton {
+            bones: vec![
+                bone("armature", None, 0.01),
+                bone("hip", Some("armature"), 1.0),
+            ],
+        }
+    }
+
+    /// Vertices in the file's units, bound where they are stored.
+    fn mesh() -> SkeletalMeshAsset {
+        let vertex = |position: [f32; 3]| SkinnedVertex {
+            position,
+            joints: [0; 4],
+            weights: [1.0, 0.0, 0.0, 0.0],
+            ..Default::default()
+        };
+        let mut mesh = SkeletalMeshAsset::new(None);
+        mesh.joints = vec![Joint {
+            bone: "hip".into(),
+            inverse_bind: Mat4::IDENTITY.0,
+        }];
+        mesh.lods = vec![MeshLod {
+            screen_size_threshold: 1.0,
+            vertices: vec![vertex([0.0, 0.0, 0.0]), vertex([200.0, 0.0, 0.0])],
+            indices: Vec::new(),
+            sections: Vec::new(),
+        }];
+        mesh
+    }
+
+    #[test]
+    fn a_bone_the_pose_does_not_cover_rests_where_the_skeleton_puts_it() {
+        let asset = mesh();
+        let rest = RestPose::new(&armature()).unwrap();
+        let skin_bounds = Arc::new(SkinBounds::new(&asset));
+
+        let scaled = glam::Mat4::from_scale(glam::Vec3::splat(0.01)).to_cols_array_2d();
+        let mut component = SkeletalMeshComponent {
+            loaded_mesh: Some(Arc::new(asset)),
+            rest_pose: Arc::new(rest),
+            skin_bounds,
+            ..Default::default()
+        };
+        component.show_pose(Arc::from(Vec::<String>::new()), Vec::new());
+        let rests = |component: &SkeletalMeshComponent| {
+            glam::Mat4::from_cols_array_2d(&component.bone_palette[0])
+                .abs_diff_eq(glam::Mat4::from_cols_array_2d(&scaled), 1e-6)
+        };
+        assert!(rests(&component), "no animator");
+        let bounds = component.bounds_local;
+        assert!(
+            (bounds[0] - 1.0).abs() < 1e-3 && (bounds[3] - 1.0).abs() < 1e-3,
+            "{bounds:?}"
+        );
+
+        let posed = glam::Mat4::from_translation(glam::Vec3::X).to_cols_array_2d();
+        component.show_pose(Arc::from(vec!["hip".to_string()]), vec![posed]);
+        assert_eq!(component.bone_palette, [posed], "the pose covers the bone");
+
+        component.show_pose(Arc::from(Vec::<String>::new()), Vec::new());
+        assert!(rests(&component), "the animator gone");
+    }
+}

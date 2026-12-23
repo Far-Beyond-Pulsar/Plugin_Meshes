@@ -3,7 +3,7 @@
 // pass that reads every atlas at once, is `impostor_bindings_array.wgsl`.
 
 @group(1) @binding(0) var<uniform> impostor: ImpostorDesc;
-@group(1) @binding(1) var impostor_colour: texture_2d<f32>;
+@group(1) @binding(1) var impostor_colour: texture_2d_array<f32>;
 @group(1) @binding(2) var impostor_depth: texture_2d<f32>;
 @group(1) @binding(3) var impostor_normal: texture_2d<f32>;
 @group(1) @binding(4) var impostor_surface: texture_2d<f32>;
@@ -21,7 +21,12 @@ fn impostor_depth_texel(at: vec2<f32>, level: f32) -> vec2<f32> {
 }
 
 fn impostor_colour_texel(at: vec2<f32>, lod: f32) -> vec4<f32> {
-    return textureSampleLevel(impostor_colour, impostor_sampler, at, lod);
+    return textureSampleLevel(impostor_colour, impostor_sampler, at, 0, lod);
+}
+
+// Only for an atlas that has the layer (`ImpostorDesc.emissive` above 0).
+fn impostor_emissive_texel(at: vec2<f32>, lod: f32) -> vec4<f32> {
+    return textureSampleLevel(impostor_colour, impostor_sampler, at, 1, lod);
 }
 
 fn impostor_normal_texel(at: vec2<f32>, lod: f32) -> vec2<f32> {

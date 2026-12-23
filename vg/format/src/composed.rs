@@ -28,16 +28,44 @@
 //!   takes the largest density any part of the cluster can have, so it is conservative: a cluster
 //!   with a survivor is never dropped, and one kept in vain draws collapsed parts.
 //!
+//! - A dither ([`dither_flags`], off by default) trades whole pieces for pixels: the rasters draw
+//!   `factor` times a density's pieces, each keeping the matching share of its pixels
+//!   ([`part_keep`], the hand-over's mask: it moves with the frame under a jittered view and
+//!   stands still otherwise), so the expected covered area is unchanged.
+//!
 //! The part table is the registry buffer [`crate::VgRun::composed_parts`] names, published by the
 //! pass that publishes the run's instances; passes bind a stand-in while it is absent (no composed
 //! instance can read it then).
 
 use bytemuck::{Pod, Zeroable};
-use helio_clade_format::thinning::{rank_of, span_density, thin, PieceKind, PlantTuning, Tuning};
+use helio_clade_format::thinning::{rank_of, span_density, survives_at, thin, thin_density, PieceKind, PlantTuning, Tuning};
 pub use helio_clade_format::thinning::{part_rank, placement_offset, span_survives_at};
 
 /// [`ComposedHeader::flags`]: survivors rotate every frame.
 pub const TEMPORAL: u32 = 1;
+
+/// [`ComposedHeader::flags`]: the dither factor in sixteenths starts at this bit (8 bits; 0: off).
+pub const DITHER_SHIFT: u32 = 8;
+/// A keep word ([`part_keep`]) whose part keeps every pixel.
+pub const KEEP_ALL: u32 = u32::MAX;
+/// The whole of a pixel in a keep word's level (`helio_mesh_api::DISSOLVE_ONE`).
+pub const KEEP_ONE: u32 = 32768;
+
+/// The bits of [`ComposedHeader::flags`] for a dither factor: how many times the thinned set's
+/// pieces the rasters draw, each keeping the matching share of its pixels. 1 or less: off (0).
+pub fn dither_flags(factor: f32) -> u32 {
+    let sixteenths = (factor.clamp(1.0, 15.0) * 16.0).round() as u32;
+    if sixteenths <= 16 {
+        0
+    } else {
+        sixteenths << DITHER_SHIFT
+    }
+}
+
+/// The factor [`dither_flags`] put in `flags` (WGSL `vg_composed_dither`).
+pub fn dither_factor(flags: u32) -> f32 {
+    (((flags >> DITHER_SHIFT) & 0xff) as f32 / 16.0).max(1.0)
+}
 
 /// [`ComposedPart::kind`]: the row's level starts at this bit (WGSL `VG_COMPOSED_KIND_LEVEL_SHIFT`).
 pub const KIND_LEVEL_SHIFT: u32 = 8;
@@ -234,18 +262,48 @@ fn rotation_frame(header: &ComposedHeader) -> Option<u32> {
     (header.flags & TEMPORAL != 0).then_some(header.frame)
 }
 
-/// Whether `part` is drawn this frame in a placement of rank offset `offset`: the CPU twin of
-/// `vg_composed_survives`.
-pub fn part_survives(header: &ComposedHeader, offset: u32, part: &ComposedPart, m: &Columns, vp: &Columns, screen_height: f32) -> bool {
+/// Whether `part` is drawn this frame in a placement of rank offset `offset` when `dither` times
+/// its density of the pieces are: the CPU twin of `vg_composed_drawn`.
+fn drawn_at(header: &ComposedHeader, offset: u32, part: &ComposedPart, m: &Columns, vp: &Columns, screen_height: f32, dither: f32) -> bool {
     let tuning = Tuning::from_gpu(&header.tuning);
-    thin(&part.piece_kind(), part.level_widen, px_per_unit(m, part, vp, screen_height), part_rank(part.piece, offset), rotation_frame(header), &tuning).0 > 0.0
+    let ppu = px_per_unit(m, part, vp, screen_height);
+    let (kind, rank) = (part.piece_kind(), part_rank(part.piece, offset));
+    if dither <= 1.0 {
+        return thin(&kind, part.level_widen, ppu, rank, rotation_frame(header), &tuning).0 > 0.0;
+    }
+    survives_at(rank, (thin_density(&kind, part.level_widen, ppu, &tuning) * dither).min(1.0), rotation_frame(header))
+}
+
+/// Whether some drawer draws `part` this frame: the CPU twin of `vg_composed_survives`.
+pub fn part_survives(header: &ComposedHeader, offset: u32, part: &ComposedPart, m: &Columns, vp: &Columns, screen_height: f32) -> bool {
+    drawn_at(header, offset, part, m, vp, screen_height, dither_factor(header.flags))
+}
+
+/// What a raster keeps of `part`'s pixels: the CPU twin of `vg_composed_keep` (the share in the low
+/// 16 bits of [`KEEP_ONE`], the dither key above; [`KEEP_ALL`] for every pixel).
+pub fn part_keep(header: &ComposedHeader, offset: u32, part: &ComposedPart, m: &Columns, vp: &Columns, screen_height: f32) -> u32 {
+    let dither = dither_factor(header.flags);
+    if dither <= 1.0 {
+        return KEEP_ALL;
+    }
+    let ppu = px_per_unit(m, part, vp, screen_height);
+    let density = thin_density(&part.piece_kind(), part.level_widen, ppu, &Tuning::from_gpu(&header.tuning));
+    let drawn = (density * dither).min(1.0);
+    if density >= drawn {
+        return KEEP_ALL;
+    }
+    let level = (density / drawn * KEEP_ONE as f32 + 0.5) as u32;
+    if level >= KEEP_ONE {
+        return KEEP_ALL;
+    }
+    level | (rank_of(part_rank(part.piece, offset)) & 0xffff_0000)
 }
 
 /// Where `part` puts its vertices this frame in a placement of rank offset `offset`: the enlargement about its
 /// centre, in the asset's space (rows of a 3x4), or `None` when it is thinned out. The CPU twin of
-/// `vg_composed_place`.
+/// `vg_composed_place` (the undithered set).
 pub fn part_placed(header: &ComposedHeader, offset: u32, part: &ComposedPart, m: &Columns, vp: &Columns, screen_height: f32) -> Option<[[f32; 4]; 3]> {
-    if !part_survives(header, offset, part, m, vp, screen_height) {
+    if !drawn_at(header, offset, part, m, vp, screen_height, 1.0) {
         return None;
     }
     let tuning = Tuning::from_gpu(&header.tuning);
@@ -262,7 +320,11 @@ pub fn part_placed(header: &ComposedHeader, offset: u32, part: &ComposedPart, m:
 /// Whether any part of the cluster row `row` may be drawn this frame: the CPU twin of
 /// `vg_composed_cluster_survives`. Never false while [`part_survives`] holds for a part of it.
 pub fn cluster_survives(header: &ComposedHeader, offset: u32, row: &ComposedPart, m: &Columns, vp: &Columns, screen_height: f32) -> bool {
-    let density = span_density(&row.piece_kind(), cluster_px_per_unit(m, row, vp, screen_height), &Tuning::from_gpu(&header.tuning));
+    let mut density = span_density(&row.piece_kind(), cluster_px_per_unit(m, row, vp, screen_height), &Tuning::from_gpu(&header.tuning));
+    let dither = dither_factor(header.flags);
+    if dither > 1.0 {
+        density = (density * dither).min(1.0);
+    }
     let (from, extent) = row.rank_span();
     span_survives_at(from.wrapping_add(offset), extent, density, rotation_frame(header))
 }
@@ -309,7 +371,7 @@ mod tests {
                  let cam = Camera(mat4x4<f32>(), mat4x4<f32>(), vec4<f32>(0.0));\n\
                  let part = vg_composed_part(r, 0u);\n\
                  out[0] = select(0.0, 1.0, vg_composed_survives(r, part, mat4x4<f32>(), cam.proj * cam.view, 720.0) && obj_exists(inst, 0u));\n\
-                 out[1] = vg_composed_matrix(r, 0u, mat4x4<f32>(), cam.proj * cam.view, 720.0)[3].x;\n\
+                 out[1] = vg_composed_matrix(r, 0u, mat4x4<f32>(), cam.proj * cam.view, 720.0)[3].x + vg_composed_matrix_dithered(r, 0u, mat4x4<f32>(), cam.proj * cam.view, 720.0)[3].x + f32(vg_composed_keep(r, 0u, mat4x4<f32>(), cam.proj * cam.view, 720.0));\n\
                  out[2] = vg_composed_growth_px(r, 0u) + f32(VG_CLUSTER_FLAG_PARTS) + select(0.0, 1.0, vg_composed_cluster_survives(r, part, mat4x4<f32>(), cam.proj * cam.view, 720.0));\n\
              }}\n\
              fn crate_flags() -> u32 {{ return VG_INST_COMPOSED; }}\n",
@@ -402,7 +464,7 @@ mod tests {
         for case in 0..60_000u32 {
             let kind = [FOLIAGE, FOLIAGE | NEEDLE, SOLID, FOLIAGE][case as usize % 4];
             let tubes = case % 4 >= 2;
-            let exponents = PlantTuning { exponents: [1.0; 2], twig_cap: [0.0, 4.0, 16.0][case as usize % 3], part_px: [0.0, 1.5][case as usize / 4 % 2] }.word();
+            let exponents = PlantTuning { exponents: [1.0; 2], twig_cap: [0.0, 4.0, 16.0][case as usize % 3], part_px: [0.0, 1.5][case as usize / 4 % 2], twig_px: [0.0, 0.75, 0.5][case as usize / 8 % 3] }.word();
             // Neighbours of the rank order of a bundle of 256 pieces.
             let bundle = rng.bits() % 1000;
             let mut order: Vec<u32> = (0..256).map(|p| bundle * 256 + p).collect();
@@ -471,6 +533,49 @@ mod tests {
         }
         assert!(survivors > 5_000 && empty > 5_000 && wrapped > 200, "{survivors} with a drawn part ({wrapped} past 2^32), {empty} without");
         assert!(dropped * 2 > empty, "{dropped} dropped of {empty} without a drawn part");
+    }
+
+    /// The dither draws more pieces at a lower coverage each: the pieces drawn times the share of
+    /// pixels each keeps is the undithered density, the wider set holds the undithered one, the
+    /// cull's cluster test keeps it, and off it is exactly the rule without a dither.
+    #[test]
+    fn the_dither_keeps_the_expected_coverage() {
+        let m: Columns = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        // Looking down +z from 40 m: a leaf of 2 cm is under a pixel.
+        let vp: Columns = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.7, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.1, 40.0]];
+        let parts: Vec<ComposedPart> = (0..4000)
+            .map(|piece| ComposedPart { centre: [0.0; 3], radius: 0.02, axis: [0.0, 1.0, 0.0], tube_radius: 0.0, piece, kind: FOLIAGE, level_widen: 1.0, exponents: 0 })
+            .collect();
+        let row = ComposedPart::cluster(&parts);
+        let plain = ComposedHeader { tuning: Tuning::DEFAULT.to_gpu(), ..Default::default() };
+        let offset = placement_offset(7);
+        let ppu = px_per_unit(&m, &parts[0], &vp, 1080.0);
+        let density = thin_density(&parts[0].piece_kind(), 1.0, ppu, &Tuning::DEFAULT);
+        assert!(density > 0.05 && density < 0.3, "{density}");
+        for factor in [1.0f32, 2.0, 4.0, 15.0] {
+            let header = ComposedHeader { flags: dither_flags(factor), ..plain };
+            assert_eq!(dither_factor(header.flags), factor);
+            let (mut covered, mut drawn) = (0.0f64, 0u32);
+            for p in &parts {
+                let survives = part_survives(&header, offset, p, &m, &vp, 1080.0);
+                assert!(survives || part_placed(&header, offset, p, &m, &vp, 1080.0).is_none(), "the wider set holds the undithered one");
+                if survives {
+                    assert!(cluster_survives(&header, offset, &row, &m, &vp, 1080.0));
+                    let keep = part_keep(&header, offset, p, &m, &vp, 1080.0);
+                    covered += if keep == KEEP_ALL { 1.0 } else { f64::from(keep & 0xffff) / f64::from(KEEP_ONE) };
+                    drawn += 1;
+                }
+                if factor == 1.0 {
+                    assert_eq!(survives, part_placed(&header, offset, p, &m, &vp, 1080.0).is_some());
+                    assert_eq!(part_keep(&header, offset, p, &m, &vp, 1080.0), KEEP_ALL);
+                }
+            }
+            let share = covered / parts.len() as f64;
+            assert!((share - f64::from(density)).abs() < 0.02, "factor {factor}: {share} covered for {density}");
+            let want = f64::from((density * factor).min(1.0));
+            assert!((f64::from(drawn) / parts.len() as f64 - want).abs() < 0.02, "factor {factor}: {drawn} drawn");
+        }
+        assert_eq!((dither_flags(0.0), dither_flags(1.0), dither_factor(TEMPORAL)), (0, 0, 1.0));
     }
 
     /// A cluster row: the span holds every part's rank, the sphere every part's sphere, the sizes

@@ -1,0 +1,56 @@
+//! The cut's hysteresis on the CPU twin (`reference::cut_draws_held`): a camera that wavers about a
+//! level change does not change level back and forth. The GPU side of the same rule is
+//! `gpu_cull.rs` (`hysteresis_keeps_the_cut_still_under_jitter_and_releases_it_outside_the_band`).
+
+use bytemuck::Zeroable;
+use helio_pass_vg_cull::reference::{cut_draws_held, instance_project, RefInstance, RefView};
+use helio_pass_vg_cull::INF_ERROR;
+use helio_vg_format::{GpuCluster, GpuVgInstance};
+
+const TAU: f32 = 1.0;
+const SPHERE: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+/// The group's nearest point is this far from the eye where its error projects to exactly `TAU`.
+const AT: f32 = 99.0;
+
+fn view(away: f32) -> RefView {
+    RefView::looking_down_neg_z([0.0, 0.0, away + SPHERE[3]], 60f32.to_radians(), 0.1, 1080.0)
+}
+
+/// How often the level changes over `frames` as the distance alternates 5% either side of `AT`,
+/// starting `first` of it. `memory`: whether last frame's refinement is handed to the cut.
+fn level_changes(first: f32, frames: u32, memory: bool) -> u32 {
+    let mut inst = GpuVgInstance::zeroed();
+    inst.lod_error_scale = 1.0;
+    let inst = RefInstance::translated_scaled([0.0; 3], 1.0, inst);
+    let reference = view(AT);
+    let error = TAU * AT / (reference.proj_y * 0.5 * reference.screen_height);
+    assert!((instance_project(&reference, &inst, error, SPHERE) - TAU).abs() < 1.0e-3);
+    // One group of one fine cluster, and the coarse cluster made from it.
+    let mut fine = GpuCluster::zeroed();
+    (fine.sphere, fine.self_error, fine.parent_sphere, fine.parent_error) = (SPHERE, 0.0, SPHERE, error);
+    let mut coarse = GpuCluster::zeroed();
+    (coarse.sphere, coarse.self_error, coarse.parent_sphere, coarse.parent_error) = (SPHERE, error, SPHERE, INF_ERROR);
+
+    let (mut held, mut level, mut changes) = (false, None, 0);
+    for frame in 0..frames {
+        let v = view(AT * if frame % 2 == 0 { first } else { 2.0 - first });
+        let was = held;
+        let draws = |c: &GpuCluster| cut_draws_held(&v, TAU, &inst, c, true, &|_, _| memory && was);
+        let (near, far) = (draws(&fine), draws(&coarse));
+        assert!(near != far, "exactly one of the two levels is drawn");
+        if level.is_some_and(|last| last != near) {
+            changes += 1;
+        }
+        level = Some(near);
+        held = near;
+    }
+    changes
+}
+
+#[test]
+fn a_distance_wavering_about_a_level_change_changes_level_at_most_once() {
+    assert_eq!(level_changes(0.95, 32, true), 0, "refined first: held refined");
+    assert_eq!(level_changes(1.05, 32, true), 1, "coarse first: refines once and stays");
+    // Without the memory the same camera changes level every frame.
+    assert_eq!(level_changes(0.95, 32, false), 31);
+}

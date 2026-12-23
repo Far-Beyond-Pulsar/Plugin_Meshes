@@ -835,6 +835,7 @@ pub fn memory_rows() -> Vec<engine_backend::services::memory_owners::MemoryRow> 
 pub(crate) fn wanted_content(mesh: &StaticMeshComponent) -> Option<u128> {
     let content = mesh.source_key().0;
     (mesh.virtual_geometry
+        && !mesh.cut_away
         && content != 0
         && !mesh.source_vertices().is_empty()
         && mesh.source_indices().len() >= 3
@@ -1065,6 +1066,8 @@ fn display_name(mesh: &MeshAssetPath, content: u128) -> String {
 }
 
 /// The `.vgeo` attribute records of `vertices` (`helio_vg_format::attr_record`).
+/// Only the preparation builds them (`Build::run`); a game never does.
+#[cfg(feature = "prepare")]
 fn attribute_bytes(vertices: &[PackedVertex]) -> Vec<u8> {
     vertices
         .iter()
@@ -1419,6 +1422,7 @@ impl SceneDerivation for VgAssetReadyPublisher {
     ) -> SceneDerivationOutput {
         if self.runtime.settings().mode != helio_vg_format::VgMode::Off {
             // Creates the store on first use and registers requested assets.
+            helio_core::cpu_scope!("VgAssetReady: register assets");
             self.runtime.service(ctx.device, ctx.queue);
         }
         let (rows, version) = self.runtime.asset_ready_rows(1);

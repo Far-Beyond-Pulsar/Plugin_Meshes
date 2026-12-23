@@ -367,7 +367,7 @@ fn cs_march(
             continue;
         }
         let placed = impostor_world(inst);
-        var ray = impostor_ray(inst, impostor_pixel_through(inst, pixel), pixel, item.key);
+        var ray = impostor_ray(inst, pixel, item.key);
         ray.reach = ray_reach(ray, placed, best_z);
         let hit = impostor_trace_ray(ray);
         if !hit.hit {

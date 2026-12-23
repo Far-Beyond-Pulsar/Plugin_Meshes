@@ -224,6 +224,7 @@ struct OwnedWantState {
     composed: bool,
     info: Mutex<Option<Arc<OwnedGeometryInfo>>>,
     revision: std::sync::atomic::AtomicU64,
+    plant_ready: std::sync::atomic::AtomicBool,
 }
 
 /// One mesh an owner without a mesh entity draws as real geometry (stored foliage: plants in a
@@ -244,6 +245,7 @@ impl OwnedGeometryWant {
             composed: false,
             info: Mutex::new(None),
             revision: std::sync::atomic::AtomicU64::new(0),
+            plant_ready: std::sync::atomic::AtomicBool::new(false),
         }))
     }
 
@@ -257,6 +259,7 @@ impl OwnedGeometryWant {
             composed: true,
             info: Mutex::new(None),
             revision: std::sync::atomic::AtomicU64::new(0),
+            plant_ready: std::sync::atomic::AtomicBool::new(false),
         }))
     }
 
@@ -296,6 +299,17 @@ impl OwnedGeometryWant {
             *held = info;
             self.0.revision.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
+    }
+
+    /// Whether the host has this mesh's composed plant resident and in its rows: an owner that
+    /// switches to drawing Clades keeps drawing what it drew before until then.
+    pub fn plant_ready(&self) -> bool {
+        self.0.plant_ready.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The host's side: records whether the plant is drawn from its rows.
+    pub fn set_plant_ready(&self, ready: bool) {
+        self.0.plant_ready.store(ready, std::sync::atomic::Ordering::Release);
     }
 
     /// Whether `other` is this very want.

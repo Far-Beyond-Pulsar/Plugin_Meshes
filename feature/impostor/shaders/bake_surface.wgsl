@@ -50,7 +50,9 @@ struct BakeResult {
     roughness: f32,
     metallic: f32,
     transmission: f32,
-    _pad: vec2<f32>,
+    // The radiance it gives off: rg, then b, as half floats; beside b, the
+    // material's own occlusion (`SurfaceData::ao`).
+    emissive: vec2<u32>,
 }
 
 @group(0) @binding(0) var<storage, read> bake_header: BakeHeader;
@@ -66,6 +68,8 @@ struct BakeResult {
 // Far enough along the view that a material that looks at the eye sees the
 // orthographic view it is baked in.
 const BAKE_EYE_DISTANCE: f32 = 10000.0;
+// The largest finite half float.
+const MAX_HALF: f32 = 65504.0;
 
 @compute @workgroup_size(64)
 fn impostor_bake_surface(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
@@ -99,8 +103,10 @@ fn impostor_bake_surface(@builtin(workgroup_id) group: vec3<u32>, @builtin(local
     // The raster's cut-out test.
     let opaque = surface.alpha > 0.001 && surface.alpha >= material_tex.params.z;
     let transmission = select(0.0, material_transmission(material), (surface.flags & SURFACE_FLAG_TWO_SIDED) != 0u);
+    let emissive = clamp(surface.emissive, vec3<f32>(0.0), vec3<f32>(MAX_HALF));
     bake_results[i] = BakeResult(
         surface.albedo.rgb, select(0u, 1u, opaque), normal, surface.roughness,
-        surface.metallic, transmission, vec2<f32>(0.0),
+        surface.metallic, transmission,
+        vec2<u32>(pack2x16float(emissive.rg), pack2x16float(vec2<f32>(emissive.b, clamp(surface.ao, 0.0, 1.0)))),
     );
 }

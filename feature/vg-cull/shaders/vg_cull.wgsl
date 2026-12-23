@@ -131,6 +131,11 @@ struct VgSeed {
 
 @group(1) @binding(0) var<uniform> rp: PhaseParams;
 
+// `VgCullScope::Plant`, a constant of the traversal pipeline so the full one compiles to what it was:
+// a composed piece is tested as its whole plant (`job_instance`) and nothing below it is tested
+// against the frustum, its cone or depth. The cut (the error tests) and the thinning stay.
+override VGC_PLANT_ONLY: bool = false;
+
 const WG: u32 = 64u;
 const STACK_CAP: u32 = 1024u;
 const STACK_MASK: u32 = 1023u;
@@ -763,6 +768,8 @@ fn tile_scale(cw: vec3<f32>, rw: f32) -> f32 {
             g = max(g, tile_scale_of(t));
         }
     }
+    // The valve acts: a narrower scope would coarsen what the full one does not.
+    if g > 1.0 { statx_add(VGC_STATX_VALVE_ACTED); }
     return g;
 }
 
@@ -783,6 +790,7 @@ fn tile_scale_min(cw: vec3<f32>, rw: f32) -> f32 {
             g = min(g, tile_scale_of(t));
         }
     }
+    if g > 1.0 { statx_add(VGC_STATX_VALVE_ACTED); }
     return max(g, 1.0);
 }
 
@@ -1101,7 +1109,9 @@ fn try_cluster(inst: u32, cs: u32, ic: InstCtx) {
         edge += 2.0 * growth;
     }
 
-    if (ic.flags & VG_INST_CONE_CULL) != 0u {
+    // `VGC_PLANT_ONLY`: the plant was tested whole, its pieces are not.
+    let tested = !(VGC_PLANT_ONLY && composed);
+    if tested && (ic.flags & VG_INST_CONE_CULL) != 0u {
         let cone = unpack4x8snorm(c.cone);
         // cone.w = cos(half-angle of the normal cone); 1.0 disables.
         var two_sided = false;
@@ -1119,7 +1129,7 @@ fn try_cluster(inst: u32, cs: u32, ic: InstCtx) {
             }
         }
     }
-    if !bound_in_frustum(b) {
+    if tested && !bound_in_frustum(b) {
         stat_add(VGC_STAT_CULLED_FRUSTUM);
         return;
     }
@@ -1132,11 +1142,13 @@ fn try_cluster(inst: u32, cs: u32, ic: InstCtx) {
         return;
     }
     let job = vec2<u32>(inst, (2u << 30u) | cs);
-    let key = cluster_key(ic.key, job, c);
-    let pol = occlusion_policy(key, b);
-    if pol == POLICY_DEFER && defer_job(job) { return; }
-    if pol == POLICY_DROP { stat_add(VGC_STAT_CULLED_OCCLUSION); return; }
-    history_mark(key);
+    if tested {
+        let key = cluster_key(ic.key, job, c);
+        let pol = occlusion_policy(key, b);
+        if pol == POLICY_DEFER && defer_job(job) { return; }
+        if pol == POLICY_DROP { stat_add(VGC_STAT_CULLED_OCCLUSION); return; }
+        history_mark(key);
+    }
     let triangles = c.counts_material & 0xffu;
     if report_on() && composed {
         report_composed(ic, vg_cluster_part(c), first, triangles);
@@ -1321,6 +1333,12 @@ fn instance_bound(root: u32) -> vec4<f32> {
     return s;
 }
 
+// `VGC_PLANT_ONLY`: what a plant's sphere (`stored_sphere`: radius `max(radius, height / 2)`) is grown
+// by to hold the cylinder of that radius and half height, and the pixels past it that thinned and
+// enlarged parts may reach (the composer allows placements the same).
+const PLANT_REACH: f32 = 1.41422;
+const PLANT_GROWTH_PX: f32 = 8.0;
+
 // The instance job: everything decided once an instance. It reads the
 // instance's first object row (the only job that does), tests the instance's
 // whole bound, and writes the context its hierarchy and cluster jobs read.
@@ -1367,8 +1385,15 @@ fn job_instance(job: vec2<u32>) {
 
     let bound = instance_bound(root);
     if bound.w >= 0.0 {
-        let cw = (ic.m * vec4<f32>(bound.xyz, 1.0)).xyz;
-        let rw = bound.w * ic.scale;
+        var cw = (ic.m * vec4<f32>(bound.xyz, 1.0)).xyz;
+        var rw = bound.w * ic.scale;
+        if VGC_PLANT_ONLY && composed && b[3] > 0.0 {
+            // The plant's sphere (its row's bounds): grown to hold the plant's box (radius and half
+            // height both at the sphere's radius) and what the thinning may enlarge its parts by.
+            cw = vec3<f32>(b[0], b[1], b[2]);
+            rw = b[3] * PLANT_REACH;
+            rw = rw + PLANT_GROWTH_PX / max(proj_err(1.0, cw, rw), 1.0e-6);
+        }
         if !bound_in_frustum(bound_sphere(cw, rw)) {
             stat_add(VGC_STAT_CULLED_FRUSTUM);
             statx_add(VGC_STATX_INSTANCES_FRUSTUM);
@@ -1426,15 +1451,18 @@ fn job_asset_item(job: vec2<u32>) {
         stat_add(VGC_STAT_CULLED_SSE);
         return;
     }
-    if !bound_in_frustum(bound_sphere(cw, rw)) {
-        stat_add(VGC_STAT_CULLED_FRUSTUM);
-        return;
+    if !(VGC_PLANT_ONLY && (ic.flags & VG_INST_COMPOSED) != 0u) {
+        let bound = bound_sphere(cw, rw);
+        if !bound_in_frustum(bound) {
+            stat_add(VGC_STAT_CULLED_FRUSTUM);
+            return;
+        }
+        let key = job_key(ic.key, job);
+        let pol = occlusion_policy(key, bound);
+        if pol == POLICY_DEFER && defer_job(job) { return; }
+        if pol == POLICY_DROP { stat_add(VGC_STAT_CULLED_OCCLUSION); return; }
+        history_mark(key);
     }
-    let key = job_key(ic.key, job);
-    let pol = occlusion_policy(key, bound_sphere(cw, rw));
-    if pol == POLICY_DEFER && defer_job(job) { return; }
-    if pol == POLICY_DROP { stat_add(VGC_STAT_CULLED_OCCLUSION); return; }
-    history_mark(key);
     if (child & VG_NODE_LEAF_BIT) != 0u {
         do_group(job.x, child & ~VG_NODE_LEAF_BIT, ic, mpe_px > ic.tau || forced);
     } else {

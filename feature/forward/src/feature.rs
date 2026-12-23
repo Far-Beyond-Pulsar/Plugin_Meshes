@@ -30,6 +30,7 @@ impl Feature for ForwardDrawers {
         registrar.consumes(helio_light_api::SCENE_LIGHTS);
         registrar.consumes(helio_mesh_api::SKIN_CACHE_ROWS);
         registrar.consumes(helio_mesh_api::SKIN_CACHE);
+        registrar.consumes(helio_mesh_api::MESH_CUT_AWAY);
         registrar.node(
             pass_node(
                 "forward_lit",

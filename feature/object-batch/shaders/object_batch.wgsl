@@ -144,7 +144,7 @@ struct PrevRow {
 // The rows are ordered by two stable sorts (the least significant key first):
 //   1. `draw_key`, which brings the instances of a draw together;
 //   2. `range_key`, which brings the draws of a `(material_class, graph_hash,
-//      mirrors)` range together and keeps the order of the first within it.
+//      mirrors, cut away)` range together and keeps the order of the first within it.
 // Both are hashes. A collision never merges two draws or two ranges
 // (`same_draw_group` and the range scans compare the real fields); it only
 // splits one into more than one.
@@ -161,16 +161,18 @@ fn draw_key(row: StaticObjectRow) -> u32 {
     h = mix32(h ^ u32(row.vertex_offset));
     h = mix32(h ^ row.index_count);
     h = mix32(h ^ row.material_slot);
-    return mix32(h ^ select(0u, 1u, object_row_mirrors(row)));
+    return mix32(h ^ select(0u, 1u, object_row_mirrors(row)) ^ select(0u, 2u, object_row_cuts_away(row)));
 }
 
 // The class exactly (at most 256, as every `& 0xFFu` use of it assumes), then
-// 23 bits of the graph's hash, then whether the transform mirrors: mirrored
-// rows draw with the opposite front face, so they are a range of their own.
+// 22 bits of the graph's hash, then whether the instance can be cut away and
+// whether the transform mirrors: each draws with a pipeline of its own
+// (the box test; the opposite front face), so is a range of its own.
 fn range_key(row: StaticObjectRow) -> u32 {
     let graph = mix32(row.graph_hash_lo ^ (row.graph_hash_hi * 0x9E3779B1u));
     let mirrors = select(0u, 1u, object_row_mirrors(row));
-    return ((row.material_class & 0xFFu) << 24u) | ((graph >> 9u) << 1u) | mirrors;
+    let cut = select(0u, 2u, object_row_cuts_away(row));
+    return ((row.material_class & 0xFFu) << 24u) | ((graph >> 10u) << 2u) | cut | mirrors;
 }
 
 @compute @workgroup_size(WG)
@@ -264,7 +266,10 @@ struct GpuInstanceAabbOut {
 @group(0) @binding(5) var<storage, read_write> prev_rows_fg: array<PrevRow>;
 
 // Each row's slot in the sorted order, then one word raised when a gather
-// finds a row whose winding changed (`src/winding.rs` reads it back).
+// finds a row whose winding changed (`src/winding.rs` reads it back), then a
+// count of the gathers that found a static (not movable) row somewhere new,
+// which the pass copies to `SHADOW_CASTER_COUNTS` word 6: what a placement run
+// leaves stale that is built from where the static casters stand.
 @group(0) @binding(6) var<storage, read_write> sorted_position_fg: array<atomic<u32>>;
 // Per `static_objects` row, its representation (`REPRESENTATION_*`): another
 // renderer (virtual geometry) draws it in the main view, or a ready impostor may
@@ -272,6 +277,17 @@ struct GpuInstanceAabbOut {
 @group(0) @binding(7) var<storage, read> classic_suppressed_fg: array<u32>;
 const INSTANCE_FLAG_CLASSIC_SUPPRESSED: u32 = 1u << 4u; // mirrors helio_mesh_api
 const INSTANCE_FLAG_IMPOSTOR_READY: u32 = 1u << 7u; // mirrors helio_mesh_api
+
+// Whether two transforms are the same, bit for bit.
+fn same_transform(a: array<array<f32, 4>, 4>, b: array<array<f32, 4>, 4>) -> bool {
+    var same = true;
+    for (var c = 0u; c < 4u; c++) {
+        for (var r = 0u; r < 4u; r++) {
+            same = same && a[c][r] == b[c][r];
+        }
+    }
+    return same;
+}
 
 fn gather_one(i: u32, src: u32) {
     let row = static_objects_fg[src];
@@ -297,7 +313,10 @@ fn gather_one(i: u32, src: u32) {
         // Mirrored or unmirrored since the draws were grouped: they are
         // grouped again.
         if object_transform_mirrors(last.transform) != object_row_mirrors(row) {
-            atomicStore(&sorted_position_fg[arrayLength(&sorted_position_fg) - 1u], 1u);
+            atomicStore(&sorted_position_fg[arrayLength(&sorted_position_fg) - 2u], 1u);
+        }
+        if (row.flags & INSTANCE_FLAG_MOVABLE) == 0u && !same_transform(last.transform, row.transform) {
+            atomicAdd(&sorted_position_fg[arrayLength(&sorted_position_fg) - 1u], 1u);
         }
     }
     prev_rows_fg[src] = PrevRow(row.transform, identity);
@@ -355,7 +374,7 @@ fn cs_final_gather_moved(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let src = moved_list[2u + gid.x];
-    if src >= arrayLength(&sorted_position_fg) - 1u {
+    if src >= arrayLength(&sorted_position_fg) - 2u {
         return;
     }
     let i = atomicLoad(&sorted_position_fg[src]);
@@ -380,12 +399,14 @@ fn cs_final_gather_moved(@builtin(global_invocation_id) gid: vec3<u32>) {
 var<workgroup> group_scan_buf: array<u32, 256>;
 
 // Mirrored instances draw with the opposite front face, so never with
-// unmirrored ones in one draw; and a draw never spans two pipelines.
+// unmirrored ones in one draw (nor cut-away ones with whole ones); and a draw
+// never spans two pipelines.
 fn same_draw_group(a: StaticObjectRow, b: StaticObjectRow) -> bool {
     return a.first_index == b.first_index && a.vertex_offset == b.vertex_offset
         && a.index_count == b.index_count && a.material_slot == b.material_slot
         && a.material_class == b.material_class && a.graph_hash_lo == b.graph_hash_lo
-        && a.graph_hash_hi == b.graph_hash_hi && object_row_mirrors(a) == object_row_mirrors(b);
+        && a.graph_hash_hi == b.graph_hash_hi && object_row_mirrors(a) == object_row_mirrors(b)
+        && object_row_cuts_away(a) == object_row_cuts_away(b);
 }
 
 // Downstream frustum/occlusion kernels assign one workgroup to each draw.
@@ -591,6 +612,9 @@ fn cs_build_draw_calls(@builtin(global_invocation_id) gid: vec3<u32>) {
     var raster = (materials_bdc[row.material_slot].flags & (MATERIAL_FLAG_DOUBLE_SIDED | MATERIAL_FLAG_ALPHA_TEST)) << 16u;
     if object_row_mirrors(row) {
         raster |= SEGMENT_RASTER_REVERSED_WINDING;
+    }
+    if object_row_cuts_away(row) {
+        raster |= SEGMENT_RASTER_CUT_AWAY;
     }
     group_material_class[g] = row.material_class | raster;
     group_graph_hash_lo[g] = row.graph_hash_lo;
@@ -826,7 +850,10 @@ const INSTANCE_FLAG_MOVABLE: u32 = 1u << 3u; // mirrors libhelio::INSTANCE_FLAG_
 @group(0) @binding(2) var<storage, read> static_objects_sp: array<StaticObjectRow>;
 @group(0) @binding(3) var<storage, read_write> shadow_static_indirect: array<DrawIndexedIndirectArgsOut>;
 @group(0) @binding(4) var<storage, read_write> shadow_movable_indirect: array<DrawIndexedIndirectArgsOut>;
-@group(0) @binding(5) var<storage, read_write> shadow_counts: array<atomic<u32>>; // [static, movable, transmissive]
+// [static, movable, transmissive, membership, membership, static order]: the
+// counts, the static casters' membership fingerprint, and where in the sorted
+// instances each of them is.
+@group(0) @binding(5) var<storage, read_write> shadow_counts: array<atomic<u32>>;
 @group(0) @binding(6) var<storage, read> materials_sp: array<GpuMaterial>;
 @group(0) @binding(7) var<storage, read_write> shadow_transmissive_indirect: array<DrawIndexedIndirectArgsOut>;
 
@@ -880,6 +907,12 @@ fn cs_shadow_partition(@builtin(global_invocation_id) gid: vec3<u32>) {
         let identity = shadow_caster_identity(sorted_indices_sp[i], row);
         atomicXor(&shadow_counts[3], shadow_membership_hash(identity, 0x9e3779b9u));
         atomicXor(&shadow_counts[4], shadow_membership_hash(identity, 0x85ebca6bu));
+        // What the membership words leave out: a re-sort that moves a caster to
+        // another instance row, for a reader that keeps `first_instance` across
+        // frames (the impostors' traced grid). Written this frame, so it is
+        // never behind the rows it describes.
+        let placed = identity ^ shadow_membership_hash(i, 0x5bd1e995u);
+        atomicXor(&shadow_counts[5], shadow_membership_hash(placed, 0xc2b2ae35u));
         let slot = atomicAdd(&shadow_counts[0], 1u);
         shadow_static_indirect[slot] = entry;
     }

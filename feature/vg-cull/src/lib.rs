@@ -283,7 +283,8 @@ pub use crate::core::{
     QUEUE_DEMAND_CEILING,
 };
 pub use crate::pass::{
-    VgCullDynamic, VgCullEarlyPass, VgCullFrameData, VgCullLatePass, VgCullReportSink, VgCullSettingsSource,
+    VgCullDynamic, VgCullEarlyPass, VgCullFallbackSink, VgCullFrameData, VgCullLatePass, VgCullReportSink,
+    VgCullSettingsSource,
 };
 
 use helio_vg_format::{GpuCluster, VgMode};
@@ -628,6 +629,9 @@ pub mod stats_ext {
     /// Waits the traversal gave up ([`super::SLOT_SPIN_MAX`], [`super::IDLE_SPIN_MAX`]): 0 unless
     /// an invariant broke.
     pub const SPIN_CUT: u32 = 6;
+    /// Times the traversal read a tile whose overdraw valve coarsens (a scale above 1). Only used to
+    /// keep a narrower [`helio_vg_format::VgCullScope`] from drawing what the full one does not.
+    pub const VALVE_ACTED: u32 = 7;
     pub const COUNT: u32 = 8;
 }
 
@@ -835,6 +839,7 @@ pub fn wgsl_constants() -> String {
         ("CLUSTERS_THINNED", stats_ext::CLUSTERS_THINNED),
         ("SW_TOO_LARGE", stats_ext::SW_TOO_LARGE),
         ("SPIN_CUT", stats_ext::SPIN_CUT),
+        ("VALVE_ACTED", stats_ext::VALVE_ACTED),
         ("COUNT", stats_ext::COUNT),
     ] {
         u(&format!("VGC_STATX_{name}"), v);

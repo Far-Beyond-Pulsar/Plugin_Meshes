@@ -26,6 +26,21 @@
 //!   skinned instance (an instance deforms by itself, so its vertices are its
 //!   own). Compute: the vertices of the instances posed this frame. CPU: the
 //!   instances whose component changed.
+//! - **What is skinned.** What the camera frames or rays trace ([`SkinView`]),
+//!   and what only its shadow shows: while a skinned instance is out of view,
+//!   the meshes' shadow cull lists every movable skinned caster and marks the
+//!   ones whose bounds reach a live shadow face
+//!   ([`helio_mesh_api::SKIN_SHADOW_REACH`], the same per-face test that
+//!   dirties and culls cached faces), and the cache reads that back a few
+//!   frames later, so a shadow entering reach lags by those frames. A pose
+//!   posed for a shadow bumps the row's `pose`, which redraws the cached
+//!   faces it is on; an unchanged pose redraws nothing. Without skinned
+//!   meshes nothing is asked, copied or mapped.
+//! - **When it is full** (one storage binding's worth), what the camera frames
+//!   or rays trace wins: it takes the ranges of instances nothing wants, then
+//!   of shadow-only ones. A shadow-only instance takes only unwanted ranges.
+//!   An instance with no range draws, and casts the shadow of, its rest pose
+//!   until a range frees.
 //!
 //! How others do it: another engine's GPU skin cache (required by its ray tracing)
 //! writes each skinned primitive's positions and tangents once a frame in
@@ -33,15 +48,15 @@
 //! raster and the ray-tracing geometry both read it. Frostbite and Decima
 //! pre-skin in compute as well. another engine sizes its cache with a memory budget
 //! and falls back to vertex-shader skinning past it (a second skinning path);
-//! this cache holds every resident instance, so there is one path, and the
-//! lever on its memory is the skinned meshes' level of detail (open).
+//! this cache has one path, and the lever on its memory is the skinned meshes'
+//! level of detail (open).
 
 use std::collections::{HashMap, HashSet};
 use std::hash::Hasher;
 use std::sync::{Arc, Mutex};
 
 use helio_core::{BufferHandle, BufferKey};
-use helio_mesh_api::{SkinCacheRow, SkinnedVertex};
+use helio_mesh_api::{SkinCacheRow, SkinReachEntry, SkinReachHeader, SkinnedVertex};
 use pulsar_scenedb::gpu::SceneGpuStore;
 use pulsar_scenedb::{
     ChangeCursor, ChangeRead, ComponentChange, ComponentChangeKind, Entity, World,
@@ -56,12 +71,14 @@ const GROUPS_X: u32 = 65_535;
 /// Vertices the cache holds before its first growth, and the least it
 /// shrinks to.
 const INITIAL_VERTICES: u32 = 1 << 14;
-/// Frames an instance stays resident while nothing wants it (off-screen and
-/// outside the traced range): a character that turns out of view and back
+/// Frames an instance stays resident while nothing wants it (off-screen,
+/// outside the traced range and every shadow face): a character that turns out of view and back
 /// keeps its range; one left behind gives it back.
 const EVICT_FRAMES: u32 = 300;
 const VERTEX_BYTES: u64 = std::mem::size_of::<SkinnedVertex>() as u64;
 const ROW_BYTES: u64 = std::mem::size_of::<SkinCacheRow>() as u64;
+const REACH_HEADER_BYTES: u64 = std::mem::size_of::<SkinReachHeader>() as u64;
+const REACH_ENTRY_BYTES: u64 = std::mem::size_of::<SkinReachEntry>() as u64;
 
 /// A job of the skin pass (`SkinJob` in `skin_cache.wgsl`).
 #[repr(C)]
@@ -151,8 +168,9 @@ impl Ranges {
     }
 }
 
-/// What the frame sees: the cache skins only the instances it wants (in the
-/// camera's frustum, or within the ray-traced scene's culling criterion).
+/// What the frame sees: the cache skins the instances it wants (in the
+/// camera's frustum, or within the ray-traced scene's culling criterion),
+/// and those whose shadows it shows (the shadow cull's answer).
 #[derive(Clone, Copy, Debug)]
 pub struct SkinView {
     /// The eye, in world space.
@@ -168,7 +186,7 @@ impl SkinView {
     /// Whether a skinned instance whose world bounding sphere is `center`,
     /// `radius` is drawn or traced this frame: inside the frustum's four side
     /// planes (a sphere behind the eye fails one), or traced by the
-    /// ray-tracing culling (which covers the shadow casters near the eye).
+    /// ray-tracing culling. Its shadow is the shadow cull's to say.
     pub fn wants(&self, center: glam::DVec3, radius: f64) -> bool {
         let distance = center.distance(self.eye);
         if self.rays.traces(distance, radius, 1.0) {
@@ -198,6 +216,23 @@ struct Known {
     unwanted: u32,
     /// It has no mesh to skin (until its component changes).
     idle: bool,
+}
+
+/// Residents whose range another instance may take when the cache is full.
+#[derive(Default)]
+struct Victims {
+    /// Nothing wants them, the longest unwanted last (taken first).
+    idle: Vec<(u32, Entity)>,
+    /// Only their shadow shows: taken for a visible instance alone.
+    shadow: Vec<Entity>,
+}
+
+/// Where the reach buffer's readback is.
+enum ReachRead {
+    Idle,
+    /// The copy is recorded; mapped on the next update, once submitted.
+    Copied,
+    Mapping(Arc<Mutex<Option<bool>>>),
 }
 
 /// What the cache did this frame, for the ray-traced scene.
@@ -241,6 +276,19 @@ pub struct SkinCache {
     epoch: u64,
     generation: u64,
     published: Published,
+    /// The reach buffer ([`helio_mesh_api::SKIN_SHADOW_REACH`]), its
+    /// entries, and its readback.
+    reach: wgpu::Buffer,
+    reach_entries: u32,
+    reach_staging: Option<wgpu::Buffer>,
+    reach_read: ReachRead,
+    /// Whether the head asks the shadow cull.
+    reach_asked: bool,
+    /// Instance rows the last answer found on a shadow face.
+    reached: HashSet<u32>,
+    /// The most vertices the cache holds (under the device's binding limit).
+    vertex_limit: u32,
+    warned_full: bool,
     // This frame's counts.
     updated: u64,
     vertices: u64,
@@ -333,6 +381,7 @@ impl SkinCache {
             64 * std::mem::size_of::<SkinJob>() as u64,
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         );
+        let reach = reach_buffer(&device, 1);
         let this = Self {
             device,
             pipeline,
@@ -359,11 +408,37 @@ impl SkinCache {
             epoch: 0,
             generation: 0,
             published: Arc::new(Mutex::new(Vec::new())),
+            reach,
+            reach_entries: 1,
+            reach_staging: None,
+            reach_read: ReachRead::Idle,
+            reach_asked: false,
+            reached: HashSet::new(),
+            vertex_limit: u32::MAX,
+            warned_full: false,
             updated: 0,
             vertices: 0,
         };
         this.publish();
         this
+    }
+
+    /// Hold at most `vertices` (under the device's binding limit): what the
+    /// tests fill.
+    #[doc(hidden)]
+    pub fn set_vertex_limit(&mut self, vertices: u32) {
+        self.vertex_limit = vertices;
+        if self.entries.is_empty() {
+            self.capacity = INITIAL_VERTICES.min(vertices);
+            self.ranges = Ranges {
+                free: vec![(0, self.capacity)],
+            };
+        }
+    }
+
+    /// The reach buffer the shadow cull fills.
+    pub fn reach_buffer(&self) -> &wgpu::Buffer {
+        &self.reach
     }
 
     /// The derivation that publishes the cache's buffers into each frame's
@@ -405,8 +480,8 @@ impl SkinCache {
     /// Bring the cache up to date with `world` (after the GPU mirror's
     /// flush): skin the instances whose pose changed into `encoder`, settle
     /// those posed last frame and not this one. With a `view`, only the
-    /// instances it wants are skinned ([`SkinView::wants`]): one posed while
-    /// unwanted is skinned the frame it is wanted again (with no motion that
+    /// instances it wants ([`SkinView::wants`]) or whose shadow the last
+    /// reach answer found are skinned: one posed while unwanted is skinned the frame it is wanted again (with no motion that
     /// frame: its previous pose is stale), and one unwanted for
     /// [`EVICT_FRAMES`] gives its range back. Without one every instance is.
     pub fn update(
@@ -425,6 +500,7 @@ impl SkinCache {
             return out;
         };
         let store = mirror.store();
+        self.read_reach();
         let mut dirty = HashSet::new();
         let complete = match self.cursor.as_mut() {
             Some(cursor) => {
@@ -476,25 +552,48 @@ impl SkinCache {
         }
         // Which instances the frame wants: every one it knows, a sphere test
         // each (a skinned instance costs its animation's CPU a frame anyway).
-        let mut wanted = Vec::new();
+        let mut visible = Vec::new();
+        let mut shadowed = Vec::new();
         let mut evict = Vec::new();
+        let mut victims = Victims::default();
+        // Instances only a shadow could show, and the entries the shadow cull
+        // lists (one a section of every skinned instance).
+        let (mut out_of_view, mut listed) = (0u32, 0u32);
         for (entity, known) in &mut self.known {
-            let wants = view.is_none_or(|view| {
-                world_sphere(world, *entity).is_none_or(|(c, r)| view.wants(c, r))
+            let seen = view.is_none_or(|view| match bounds(world, *entity) {
+                Some((center, radius, sections)) => {
+                    listed += sections;
+                    view.wants(center, radius)
+                }
+                None => true,
             });
+            let casts = !seen && self.reached.contains(&entity.index());
+            out_of_view += u32::from(!seen && !known.idle);
             let resident = self.entries.contains_key(entity);
-            if wants {
+            if seen || casts {
                 known.unwanted = 0;
+                if casts && resident {
+                    victims.shadow.push(*entity);
+                }
                 if known.pending || (!known.idle && !resident) {
-                    wanted.push((*entity, known.missed && resident));
+                    let item = (*entity, known.missed && resident);
+                    if seen {
+                        visible.push(item);
+                    } else {
+                        shadowed.push(item);
+                    }
                     known.pending = false;
                     known.missed = false;
                 }
             } else {
                 known.missed |= known.pending;
                 known.unwanted = known.unwanted.saturating_add(1);
-                if known.unwanted > EVICT_FRAMES && self.entries.contains_key(entity) {
-                    evict.push(*entity);
+                if resident {
+                    if known.unwanted > EVICT_FRAMES {
+                        evict.push(*entity);
+                    } else {
+                        victims.idle.push((known.unwanted, *entity));
+                    }
                 }
             }
         }
@@ -503,11 +602,22 @@ impl SkinCache {
                 out.moved.push(entity);
             }
         }
+        victims.idle.sort_unstable_by_key(|&(unwanted, _)| unwanted);
         let mut posed = Vec::new();
-        for (entity, missed) in wanted {
+        // Visible instances first: they win a full cache.
+        let wanted = visible
+            .into_iter()
+            .map(|item| (item, true))
+            .chain(shadowed.into_iter().map(|item| (item, false)));
+        for ((entity, missed), seen) in wanted {
+            let claim = Claim {
+                seen,
+                victims: &mut victims,
+                moved: &mut out.moved,
+            };
             // A pose that changed while unwanted has no previous pose to move
             // from: it is posed fresh.
-            match self.pose(world, store, entity, encoder, queue, missed) {
+            match self.pose(world, store, entity, encoder, queue, missed, claim) {
                 Pose::Unchanged => {}
                 Pose::Posed { moved } => {
                     posed.push(entity);
@@ -530,6 +640,7 @@ impl SkinCache {
                 }
             }
         }
+        self.ask_reach(out_of_view > 0, listed, queue, encoder);
         // Posed last frame and not this one: settled (its row says the
         // previous position is the current one; no pass over its vertices).
         let posed_now: HashSet<Entity> = posed.iter().copied().collect();
@@ -555,7 +666,97 @@ impl SkinCache {
         out
     }
 
+    /// Take the shadow cull's answer, if its readback is in. Never waits.
+    fn read_reach(&mut self) {
+        match std::mem::replace(&mut self.reach_read, ReachRead::Idle) {
+            ReachRead::Idle => return,
+            ReachRead::Copied => {
+                let done = Arc::new(Mutex::new(None));
+                let Some(staging) = &self.reach_staging else {
+                    return;
+                };
+                let signal = done.clone();
+                staging
+                    .slice(..)
+                    .map_async(wgpu::MapMode::Read, move |result| {
+                        *signal.lock().expect("skin reach map") = Some(result.is_ok());
+                    });
+                self.reach_read = ReachRead::Mapping(done);
+            }
+            mapping => self.reach_read = mapping,
+        }
+        let _ = self.device.poll(wgpu::PollType::Poll);
+        let ReachRead::Mapping(done) = &self.reach_read else {
+            return;
+        };
+        let Some(ok) = *done.lock().expect("skin reach map") else {
+            return;
+        };
+        self.reach_read = ReachRead::Idle;
+        let Some(staging) = self.reach_staging.as_ref().filter(|_| ok) else {
+            return;
+        };
+        if let Ok(data) = staging.slice(..).get_mapped_range() {
+            let (head, entries) = data.split_at(REACH_HEADER_BYTES as usize);
+            let head: SkinReachHeader = bytemuck::pod_read_unaligned(head);
+            self.reached = entries
+                .chunks_exact(REACH_ENTRY_BYTES as usize)
+                .take(head.count as usize)
+                .map(bytemuck::pod_read_unaligned::<SkinReachEntry>)
+                .filter(|entry| entry.hit != 0)
+                .map(|entry| entry.mesh_id)
+                .collect();
+        }
+        staging.unmap();
+    }
+
+    /// Ask the shadow cull which skinned casters reach a shadow face while
+    /// `ask` (an instance is out of view), with room for `listed` of them,
+    /// and copy its last answer out. The copy is recorded before the frame's
+    /// cull overwrites it.
+    fn ask_reach(
+        &mut self,
+        ask: bool,
+        listed: u32,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+    ) {
+        if ask && listed > self.reach_entries {
+            self.reach_entries = listed.next_power_of_two();
+            self.reach = reach_buffer(&self.device, self.reach_entries);
+            self.reach_staging = None;
+            self.reach_read = ReachRead::Idle;
+            self.reach_asked = false;
+            self.epoch += 1;
+        }
+        if ask != self.reach_asked {
+            self.reach_asked = ask;
+            queue.write_buffer(&self.reach, 0, bytemuck::bytes_of(&u32::from(ask)));
+        }
+        if !ask {
+            self.reached.clear();
+            return;
+        }
+        if !matches!(self.reach_read, ReachRead::Idle) {
+            return;
+        }
+        let size = self.reach.size();
+        let staging = self.reach_staging.get_or_insert_with(|| {
+            self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Skin shadow reach readback"),
+                size,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        });
+        encoder.copy_buffer_to_buffer(&self.reach, 0, staging, 0, size);
+        // `count`: a frame without a shadow cull answers with none.
+        encoder.clear_buffer(&self.reach, 4, Some(4));
+        self.reach_read = ReachRead::Copied;
+    }
+
     /// Pose `entity` from its component, if its palette or mesh changed.
+    #[allow(clippy::too_many_arguments)] // The frame's state, passed down once.
     fn pose(
         &mut self,
         world: &World,
@@ -564,6 +765,7 @@ impl SkinCache {
         encoder: &mut wgpu::CommandEncoder,
         queue: &wgpu::Queue,
         fresh: bool,
+        claim: Claim<'_>,
     ) -> Pose {
         let Some(mesh) = world.get::<SkeletalMeshComponent>(entity) else {
             return Pose::Gone;
@@ -613,8 +815,7 @@ impl SkinCache {
             None => (true, FRESH),
         };
         if !self.entries.contains_key(&entity) {
-            let Some(cache) = self.allocate(count, encoder) else {
-                tracing::warn!("Meshes: the skin cache cannot hold {count} more vertices");
+            let Some(cache) = self.claim(count, claim, queue, encoder) else {
                 return Pose::Waiting;
             };
             self.entries.insert(
@@ -756,6 +957,48 @@ impl SkinCache {
         true
     }
 
+    /// A range of `count` vertices for an instance the camera frames or rays
+    /// trace (`claim.seen`), or for its shadow alone: a full cache gives up
+    /// unwanted ranges first, then, to a seen instance, shadow-only ones.
+    fn claim(
+        &mut self,
+        count: u32,
+        claim: Claim<'_>,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+    ) -> Option<u32> {
+        loop {
+            if let Some(at) = self.allocate(count, encoder) {
+                return Some(at);
+            }
+            let victim = (u64::from(count) <= self.limit())
+                .then(|| {
+                    let idle = claim.victims.idle.pop().map(|(_, entity)| entity);
+                    idle.or_else(|| claim.seen.then(|| claim.victims.shadow.pop()).flatten())
+                })
+                .flatten();
+            let Some(victim) = victim else {
+                // A shadow-only loser is expected under a full cache.
+                if claim.seen && !self.warned_full {
+                    self.warned_full = true;
+                    tracing::warn!(
+                        "Meshes: the skin cache cannot hold {count} more vertices; a skinned mesh in view draws its rest pose"
+                    );
+                }
+                return None;
+            };
+            if self.free(victim, queue) {
+                claim.moved.push(victim);
+            }
+        }
+    }
+
+    /// The most vertices the cache may hold.
+    fn limit(&self) -> u64 {
+        (self.device.limits().max_storage_buffer_binding_size / VERTEX_BYTES)
+            .min(u64::from(self.vertex_limit))
+    }
+
     /// A range of `count` vertices, growing the cache (its contents copied
     /// in `encoder`) when none is free.
     fn allocate(&mut self, count: u32, encoder: &mut wgpu::CommandEncoder) -> Option<u32> {
@@ -764,19 +1007,24 @@ impl SkinCache {
             return Some(at);
         }
         let needed = u64::from(self.used) + u64::from(count);
-        let limit = self.device.limits().max_storage_buffer_binding_size / VERTEX_BYTES;
+        let limit = self.limit();
         if needed > limit {
             return None;
         }
         let capacity =
             (needed.next_power_of_two().max(u64::from(self.capacity) * 2)).min(limit) as u32;
+        // At the limit and fragmented: no buffer to grow into.
+        if capacity <= self.capacity {
+            return None;
+        }
         let grown = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Skin cache"),
             size: u64::from(capacity) * VERTEX_BYTES,
             usage: self.cache_usage,
             mapped_at_creation: false,
         });
-        encoder.copy_buffer_to_buffer(&self.cache, 0, &grown, 0, self.cache.size());
+        let held = u64::from(self.capacity) * VERTEX_BYTES;
+        encoder.copy_buffer_to_buffer(&self.cache, 0, &grown, 0, held);
         self.ranges.give(self.capacity, capacity - self.capacity);
         self.capacity = capacity;
         self.cache = grown;
@@ -911,12 +1159,17 @@ impl SkinCache {
                 helio_mesh_api::SKIN_CACHE_ROWS.key(),
                 handle(&self.rows, ROW_BYTES),
             ),
+            (
+                helio_mesh_api::SKIN_SHADOW_REACH.key(),
+                handle(&self.reach, REACH_ENTRY_BYTES),
+            ),
         ];
     }
 
     /// Bytes of the cache's buffers.
     pub fn bytes(&self) -> u64 {
-        self.cache.size() + self.rows.size()
+        let staging = self.reach_staging.as_ref().map_or(0, |b| b.size());
+        self.cache.size() + self.rows.size() + self.reach.size() + staging
     }
 
     /// Add this frame's cache stats (`helio_mesh_api::stats`) to `stats`.
@@ -939,10 +1192,22 @@ impl SkinCache {
     }
 }
 
-/// `entity`'s world bounding sphere: its mesh's local sphere through its
-/// owner's world matrix (`None` without a mesh; its local sphere without an
-/// owner).
-fn world_sphere(world: &World, entity: Entity) -> Option<(glam::DVec3, f64)> {
+/// A reach buffer of `entries`, its head not asking.
+fn reach_buffer(device: &wgpu::Device, entries: u32) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("Skin shadow reach"),
+        size: REACH_HEADER_BYTES + u64::from(entries) * REACH_ENTRY_BYTES,
+        usage: wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_SRC
+            | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+/// `entity`'s world bounding sphere (its mesh's local sphere through its
+/// owner's world matrix; the local sphere without an owner) and its
+/// sections; `None` without a mesh.
+fn bounds(world: &World, entity: Entity) -> Option<(glam::DVec3, f64, u32)> {
     let mesh = world.get::<SkeletalMeshComponent>(entity)?;
     let [x, y, z, r] = mesh.bounds_local.map(f64::from);
     let matrix = world
@@ -960,7 +1225,17 @@ fn world_sphere(world: &World, entity: Entity) -> Option<(glam::DVec3, f64)> {
     Some((
         matrix.transform_point3(glam::DVec3::new(x, y, z)),
         r * scale,
+        mesh.mesh_sections.len() as u32,
     ))
+}
+
+/// What a range is claimed with when the cache is full.
+struct Claim<'a> {
+    /// The camera frames it or rays trace it (not its shadow alone).
+    seen: bool,
+    victims: &'a mut Victims,
+    /// The ray-traced scene's list of instances that left.
+    moved: &'a mut Vec<Entity>,
 }
 
 enum Pose {

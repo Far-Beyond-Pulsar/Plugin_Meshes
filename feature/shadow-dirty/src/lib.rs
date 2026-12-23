@@ -82,7 +82,7 @@ pub struct ShadowDirtyPass {
     /// Bind group (lazy; rebuilt whenever the `instances` or `shadow_mats` buffer
     /// pointer changes due to `GrowableBuffer` reallocation).
     bind_group: Option<wgpu::BindGroup>,
-    bind_group_key: Option<[wgpu::Buffer; 8]>,
+    bind_group_key: Option<[wgpu::Buffer; 9]>,
 
     /// Movable draws whose instances changed this frame (`Changed` in the
     /// shader), one entry each, and how many.
@@ -90,6 +90,8 @@ pub struct ShadowDirtyPass {
     changed_count_buf: wgpu::Buffer,
     /// The skin cache's table when no skinned mesh publishes one.
     no_skin_rows: wgpu::Buffer,
+    /// The reach buffer when no skin cache publishes one: never asks.
+    no_skin_reach: wgpu::Buffer,
 }
 
 impl ShadowDirtyPass {
@@ -110,6 +112,7 @@ impl ShadowDirtyPass {
                 helio_light_api::SHADOW_ATLAS_SNIPPET,
                 helio_mesh_api::DRAW_ROWS_SNIPPET,
                 helio_mesh_api::SKINNING_SNIPPET,
+                helio_mesh_api::SKIN_REACH_SNIPPET,
                 helio_mesh_api::FRUSTUM_SNIPPET,
                 helio_frame_api::rays::stream::SNIPPET,
             ],
@@ -272,6 +275,17 @@ impl ShadowDirtyPass {
                     },
                     count: None,
                 },
+                // 16: the skinned casters a shadow can reach
+                wgpu::BindGroupLayoutEntry {
+                    binding: 16,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
                 // 11: per-face dirty page masks
                 wgpu::BindGroupLayoutEntry {
                     binding: 11,
@@ -372,6 +386,14 @@ impl ShadowDirtyPass {
                 mapped_at_creation: false,
             }),
             changed_count_buf,
+            no_skin_reach: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ShadowDirty/NoSkinReach"),
+                size: (std::mem::size_of::<helio_mesh_api::SkinReachHeader>()
+                    + std::mem::size_of::<helio_mesh_api::SkinReachEntry>())
+                    as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
             bgl,
             uniform_buf,
             prev_positions_buf,
@@ -506,6 +528,12 @@ impl RenderPass for ShadowDirtyPass {
             .scene_buffers
             .get(helio_mesh_api::SKIN_CACHE_ROWS.key())
             .map_or(&self.no_skin_rows, |handle| &handle.buffer);
+        // The skin cache asks which skinned casters a shadow can reach.
+        let skin_reach = ctx
+            .scene_buffers
+            .get(helio_mesh_api::SKIN_SHADOW_REACH.key())
+            .map_or(&self.no_skin_reach, |handle| &handle.buffer)
+            .clone();
 
         // ── Lazy bind group rebuild on GrowableBuffer reallocation ─────────────
         let key = [
@@ -520,6 +548,7 @@ impl RenderPass for ShadowDirtyPass {
             batch.draw_counts_gpu.clone(),
             self.changed_buf.clone(),
             skin_rows.clone(),
+            skin_reach.clone(),
         ];
 
         if self.bind_group_key.as_ref() != Some(&key) {
@@ -536,6 +565,10 @@ impl RenderPass for ShadowDirtyPass {
                         wgpu::BindGroupEntry {
                             binding: 14,
                             resource: skin_rows.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 16,
+                            resource: skin_reach.as_entire_binding(),
                         },
                         wgpu::BindGroupEntry {
                             binding: 0,
@@ -616,6 +649,9 @@ impl RenderPass for ShadowDirtyPass {
 
         // The changed-draw list starts empty each frame.
         cmds.clear_buffer(&self.changed_count_buf, 0, None);
+        // The listed casters too (`SkinReachHeader::count`); the head's
+        // `enabled` is the skin cache's.
+        cmds.clear_buffer(&skin_reach, 4, Some(4));
         ctx.begin_gpu_scope(&mut cmds, "Shadow Dirty: detect");
         {
             let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -651,6 +687,7 @@ mod tests {
                 helio_light_api::SHADOW_ATLAS_SNIPPET,
                 helio_mesh_api::DRAW_ROWS_SNIPPET,
                 helio_mesh_api::SKINNING_SNIPPET,
+                helio_mesh_api::SKIN_REACH_SNIPPET,
                 helio_mesh_api::FRUSTUM_SNIPPET,
                 helio_frame_api::rays::stream::SNIPPET,
             ],
@@ -663,5 +700,31 @@ mod tests {
         )
         .validate(&module)
         .unwrap_or_else(|e| panic!("{e:?}"));
+        // The reach buffer's layout is the api's rows.
+        let size = |name: &str| {
+            module.types.iter().find_map(|(_, ty)| match ty.inner {
+                naga::TypeInner::Struct { span, .. } if ty.name.as_deref() == Some(name) => {
+                    Some(span as usize)
+                }
+                _ => None,
+            })
+        };
+        assert_eq!(
+            size("SkinReachEntry"),
+            Some(std::mem::size_of::<helio_mesh_api::SkinReachEntry>())
+        );
+        let entries_at = module.types.iter().find_map(|(_, ty)| match &ty.inner {
+            naga::TypeInner::Struct { members, .. } if ty.name.as_deref() == Some("SkinReach") => {
+                members
+                    .iter()
+                    .find(|m| m.name.as_deref() == Some("entries"))
+                    .map(|m| m.offset as usize)
+            }
+            _ => None,
+        });
+        assert_eq!(
+            entries_at,
+            Some(std::mem::size_of::<helio_mesh_api::SkinReachHeader>())
+        );
     }
 }

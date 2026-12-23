@@ -45,6 +45,16 @@ fn object_row_tinted(row: StaticObjectRow, seed: u32) -> StaticObjectRow {
 // instances mirror, and a pass draws them with the opposite front face.
 const SEGMENT_RASTER_REVERSED_WINDING: u32 = 1u << 31u;
 
+// `helio_mesh_api::INSTANCE_FLAG_CUT_AWAY` in a row's `flags`, and
+// `helio_mesh_api::RASTER_FLAG_CUT_AWAY` in a draw segment's material class:
+// the segment's instances can be cut away.
+const OBJECT_ROW_CUT_AWAY: u32 = 2097152u;
+const SEGMENT_RASTER_CUT_AWAY: u32 = 1u << 29u;
+
+fn object_row_cuts_away(row: StaticObjectRow) -> bool {
+    return (row.flags & OBJECT_ROW_CUT_AWAY) != 0u;
+}
+
 // Whether the row's transform mirrors (a negative determinant): its
 // triangles wind the other way in the world.
 fn object_row_mirrors(row: StaticObjectRow) -> bool {

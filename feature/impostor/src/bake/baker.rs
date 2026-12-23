@@ -467,7 +467,7 @@ fn read(slot: &Slot, texels: usize) -> Option<BakeAnswer> {
         let words: &[u32] = bytemuck::cast_slice(&view);
         (words[LEFT_OFFSET], words[DEEPEST_OFFSET])
     };
-    let (demand, tiled) = match &slot.demand {
+    let (demand, tiles) = match &slot.demand {
         Some((buffer, tile_words)) => {
             let view = buffer.slice(..).get_mapped_range().ok()?;
             demand_of(bytemuck::cast_slice(&view), *tile_words)
@@ -477,18 +477,19 @@ fn read(slot: &Slot, texels: usize) -> Option<BakeAnswer> {
     Some(BakeAnswer {
         texels,
         demand,
-        tiled,
+        tiles,
         unfinished,
         deepest,
     })
 }
 
-/// The textures a demand buffer's words name, and whether the tile request
-/// bitmap of its last `tile_words` words names a tile.
-fn demand_of(words: &[u32], tile_words: usize) -> (Vec<BakeDemand>, bool) {
+/// The textures a demand buffer's words name, and the tiles the tile request
+/// bitmap of its last `tile_words` words names tiles (their page-table words).
+fn demand_of(words: &[u32], tile_words: usize) -> (Vec<BakeDemand>, Vec<u32>) {
     let (words, tiles) = words.split_at(words.len().saturating_sub(tile_words));
     // A wanted tile clears its bit of the all-ones bitmap.
-    let tiled = tiles.iter().any(|&word| word != u32::MAX);
+    let mut wanted = Vec::new();
+    pulsar_scenedb::gpu::tile_pool::requested_words(tiles, &mut wanted);
     let demand = words
         .iter()
         .enumerate()
@@ -500,7 +501,7 @@ fn demand_of(words: &[u32], tile_words: usize) -> (Vec<BakeDemand>, bool) {
             }),
         })
         .collect();
-    (demand, tiled)
+    (demand, wanted)
 }
 
 /// Traces the batches of an [`ImpostorRuntime`]: [`Self::prepare`] once a
@@ -940,9 +941,10 @@ mod tests {
             u32::MAX,
             u32::MAX - 4,
         ];
-        assert!(!demand_of(&words[..5], 1).1);
-        let (demand, tiled) = demand_of(&words, 2);
-        assert!(tiled);
+        assert!(demand_of(&words[..5], 1).1.is_empty());
+        let (demand, tiles) = demand_of(&words, 2);
+        // The clear bit of the last word, as a table word.
+        assert_eq!(tiles, [34]);
         assert_eq!(
             demand,
             [

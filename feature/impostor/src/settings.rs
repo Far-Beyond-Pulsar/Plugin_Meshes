@@ -10,7 +10,7 @@
 //! as impostors), Drawing (the march), Baking (what an atlas holds: a change
 //! bakes every atlas again), Memory, Shadows and Debug.
 
-use helio_impostor_bake::BakeOptions;
+use helio_impostor_bake::{BakeOptions, REFERENCE_OCCLUSION_RANGE};
 use helio_impostor_format::ViewMapping;
 use helio_mesh_api::quality;
 use helio_settings::{
@@ -184,6 +184,13 @@ pub static IMPOSTORS: Group = Group {
             true,
             "Do no work for pixels that look past the plant. The picture is the same and faster; turn it off only to compare",
         )),
+        advanced(toggle(
+            "near_hull",
+            "Tight Near Outline",
+            DRAWING,
+            false,
+            "Try only the pixels inside the outline of what the stand-in's pictures hold, not inside the plant's box. The picture is the same; each plant costs more corner work and each atlas about 1 MB of video memory. Shadows keep the box",
+        )),
         advanced(pick(
             "march_range_clamp",
             "Search Only Filled Parts",
@@ -325,7 +332,7 @@ pub static IMPOSTORS: Group = Group {
             "Inner Shading Reach",
             BAKING,
             (0.05, 1.0, 0.05),
-            0.15,
+            REFERENCE_OCCLUSION_RANGE,
             "How far leaves darken each other, as a share of the mesh's radius. Larger makes darker crowns. Every stand-in is baked again",
         ))),
         advanced(live(integer(
@@ -366,7 +373,7 @@ pub static IMPOSTORS: Group = Group {
             MEMORY,
             (0, 65_536),
             0,
-            "The most video memory all stand-ins may take. Meshes past it are drawn in full, which is slower, and the Problems panel names them. 0: no limit",
+            "The most video memory all stand-ins may take. Past it, stand-ins keep only the resolution the view samples, and ones out of view a small version; the Problems panel names those kept softer than the view asks. 0: no limit",
         ))),
         // ── Shadows ──────────────────────────────────────────────────
         advanced(live(toggle(
@@ -509,6 +516,11 @@ impl Default for ImpostorCompute {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ImpostorShadowEarlyDepth(pub bool);
 
+/// Whether near proxies are the outline of the atlas's near hull
+/// (`impostors.near_hull`), a graph setting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ImpostorNearHull(pub bool);
+
 /// Whether far proxies are the silhouette hexagon (`impostors.far_proxy`), a
 /// graph setting.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -548,6 +560,8 @@ pub struct ImpostorSettings {
     pub march: ImpostorMarch,
     pub compute: ImpostorCompute,
     pub far_hexagon: bool,
+    /// Near proxies are the atlases' near hulls (G-buffer only).
+    pub near_hull: bool,
     pub shadow_early_depth: bool,
     pub bake: ImpostorBakeSettings,
     pub cast_shadows: bool,
@@ -604,6 +618,7 @@ impl ImpostorSettings {
                 max_per_tile: whole("compute_max_per_tile") as u32,
             },
             far_hexagon: settings.text("far_proxy") == "hexagon",
+            near_hull: settings.bool("near_hull"),
             shadow_early_depth: settings.bool("shadow_early_depth"),
             bake: ImpostorBakeSettings {
                 options: BakeOptions {
@@ -709,6 +724,7 @@ mod tests {
         );
         assert!(!s.compute.enabled);
         assert!(!s.far_hexagon);
+        assert!(!s.near_hull);
         assert!(!s.shadow_early_depth);
         // Texel-size atlases by default (5.5 cm) with the reference's occlusion
         // (6 rays), every other bake option the bake's own default (whose
@@ -887,7 +903,7 @@ mod tests {
         let rebuilds = |key: &str| IMPOSTORS.setting(key).unwrap().applies == Applies::Rebuild;
         // Pipeline constants and graph settings.
         for key in ["enabled", "switch_size", "dissolve_band", "draw_distance", "far_quad_distance", "depth_shell",
-            "views_per_ray", "mip_bias", "trilinear", "settle_magnified_coverage", "skip_empty_tiles", "march_range_clamp", "flat_below_size",
+            "views_per_ray", "mip_bias", "trilinear", "settle_magnified_coverage", "skip_empty_tiles", "near_hull", "march_range_clamp", "flat_below_size",
             "small_plant_size", "coherent_view_pick", "far_proxy", "march_path", "compute_max_instances", "compute_tile_refs", "compute_max_per_tile", "shadow_early_depth", "traced_shadows", "traced_shadows_in_reflections", "traced_shadow_first_cascade", "traced_cell_metres"] {
             assert!(rebuilds(key), "{key}");
         }

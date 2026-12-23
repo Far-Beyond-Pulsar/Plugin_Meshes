@@ -57,7 +57,8 @@ pub struct BakeResult {
     pub roughness: f32,
     pub metallic: f32,
     pub transmission: f32,
-    pub _pad: [f32; 2],
+    /// The radiance it gives off: rg, then b, as half floats.
+    pub emissive: [u32; 2],
 }
 
 const _: () = assert!(std::mem::size_of::<BakePoint>() == 96);

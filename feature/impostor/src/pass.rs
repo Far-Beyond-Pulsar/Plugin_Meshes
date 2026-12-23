@@ -6,9 +6,14 @@ use std::sync::{Arc, Mutex};
 use helio_core::shader::deferred::{DeferredCompute, DeferredRender};
 use helio_core::{PassContext, PrepareContext, RenderPass, Result as HelioResult};
 
+use crate::demand::{DemandList, DemandProbe};
 use crate::lazy::Lazy;
 use crate::views::{legend, painted_by_drawer, DrawDebug, DrawDebugKit, DRAWER_VIEWS};
-use crate::{frame_upload_budget, AtlasGpu, AtlasKey, ImpostorAtlas, ImpostorRuntime, TileBuilder, MARCH_WGSL, MAX_SLOTS, PROXY_WGSL, RAY_WGSL};
+use crate::{
+    frame_upload_budget, hull_layout, AtlasGpu, AtlasKey, HullBuilder, ImpostorAtlas,
+    ImpostorRuntime, SlotView, TileBuilder, HULL_PROXY_WGSL, MARCH_WGSL, MAX_SLOTS, PROXY_WGSL,
+    RAY_WGSL,
+};
 
 /// Resource the cull writes and the drawer reads.
 pub(crate) const DRAWS: &str = "impostor_draws";
@@ -20,6 +25,9 @@ const MIN_VISIBLE: u32 = 256;
 /// Atlases whose occupancy is built in one frame: a level's atlases arriving
 /// together are spread over frames.
 const TILE_BUILDS_A_FRAME: usize = 4;
+/// Atlases whose near hulls are built in one frame: a few hundred million
+/// operations each.
+const HULL_BUILDS_A_FRAME: usize = 1;
 
 /// What the two passes of a graph share.
 #[derive(Default)]
@@ -48,6 +56,9 @@ struct Held {
     atlas: ImpostorAtlas,
     /// Every texel is on the device.
     resident: bool,
+    /// Another resolution of the atlas coming up, drawn in this one's place
+    /// once it is whole.
+    incoming: Option<(u64, ImpostorAtlas)>,
 }
 
 impl Held {
@@ -88,6 +99,17 @@ impl Draws {
         }
     }
 
+    /// Records the near hulls of atlases that have none yet, one a frame.
+    fn build_hulls(&self, device: &wgpu::Device, pass: &mut helio_core::ComputeCmds<'_>, hulls: &HullBuilder) {
+        let mut built = 0;
+        for atlas in self.atlases.iter().flatten().filter_map(Held::drawn) {
+            if built == HULL_BUILDS_A_FRAME {
+                break;
+            }
+            built += usize::from(hulls.record(device, pass, atlas.gpu()));
+        }
+    }
+
     /// The slot's atlas's shape, once it is uploaded.
     pub(crate) fn desc(&self, slot: u32) -> Option<&helio_impostor_format::ImpostorDesc> {
         self.atlas(slot).map(|atlas| atlas.gpu().desc())
@@ -107,52 +129,57 @@ impl Draws {
         let names = runtime.names();
         self.atlases.resize_with(slots.len(), || None);
         for (slot, (held, wanted)) in self.atlases.iter_mut().zip(slots).enumerate() {
-            let same = match (&*held, &wanted) {
-                (Some(held), Some(wanted)) => {
-                    held.content == wanted.content && held.version == wanted.source.version
-                }
-                (None, None) => true,
-                _ => false,
-            };
-            if same {
+            let Some(wanted) = wanted else {
+                *held = None;
                 continue;
+            };
+            let version = wanted.source.version;
+            let name = names.get(slot).and_then(|n| n.as_deref()).unwrap_or("");
+            if let Some(held) = held.as_mut().filter(|h| h.content == wanted.content) {
+                if held.version == version {
+                    held.incoming = None;
+                    continue;
+                }
+                if held.incoming.as_ref().is_some_and(|(v, _)| *v == version) {
+                    continue;
+                }
+                if held.resident {
+                    // What is drawn stays until the new one is whole.
+                    held.incoming = bind_atlas(device, queue, layout, runtime, &wanted, name)
+                        .map(|atlas| (version, atlas));
+                    continue;
+                }
             }
-            *held = wanted.and_then(|wanted| {
-                let key = AtlasKey {
+            // A renderer built while a replacement was coming up draws the
+            // atlas it replaces meanwhile.
+            let replaced = wanted
+                .gpu
+                .clone()
+                .filter(|gpu| wanted.gpu_version != version && gpu.is_complete());
+            let new = bind_atlas(device, queue, layout, runtime, &wanted, name);
+            *held = match replaced {
+                Some(old) => Some(Held {
                     content: wanted.content,
-                    version: wanted.source.version,
-                };
-                let gpu = wanted
-                    .gpu
-                    .or_else(|| AtlasGpu::shared(device, key))
-                    .or_else(|| {
-                        let name = names.get(slot).and_then(|n| n.as_deref()).unwrap_or("");
-                        let texels = wanted.source.data?;
-                        if !AtlasGpu::can_take(device, &texels) {
-                            // Block-compressed for another device: drawn as
-                            // geometry here.
-                            log::error!(
-                                "impostor: {name} is block compressed and this device cannot sample BC"
-                            );
-                            return None;
-                        }
-                        Some(AtlasGpu::new(device, queue, texels, name, Some(key)))
-                    });
-                let Some(gpu) = gpu else {
-                    // Neither textures nor texels: the host loads it again.
-                    runtime.starve(key.content, key.version);
-                    return None;
-                };
-                runtime.attach(key.content, key.version, gpu.clone());
-                Some(Held {
-                    content: key.content,
-                    version: key.version,
-                    atlas: ImpostorAtlas::bind(device, layout, gpu),
+                    version: wanted.gpu_version,
+                    atlas: ImpostorAtlas::bind(device, layout, old),
+                    resident: true,
+                    incoming: new.map(|atlas| (version, atlas)),
+                }),
+                None => new.map(|atlas| Held {
+                    content: wanted.content,
+                    version,
+                    atlas,
                     resident: false,
-                })
-            });
+                    incoming: None,
+                }),
+            };
         }
-        self.uploading = self.atlases.iter().flatten().filter(|h| !h.resident).count() as u32;
+        self.uploading = self
+            .atlases
+            .iter()
+            .flatten()
+            .filter(|h| !h.resident || h.incoming.is_some())
+            .count() as u32;
     }
 
     /// Sends the next slices of the atlases coming up, as much as the
@@ -171,13 +198,26 @@ impl Draws {
         }
         let budget = frame_upload_budget(runtime.upload_budget(), delta_time.max(waited));
         let mut room = if budget == 0 { u64::MAX } else { budget };
-        for held in self.atlases.iter_mut().flatten().filter(|h| !h.resident) {
-            let gpu = held.atlas.gpu();
-            room = room.saturating_sub(gpu.advance(queue, room));
-            if gpu.is_complete() {
-                held.resident = true;
-                self.uploading -= 1;
-                runtime.mark_resident(held.content, held.version);
+        for held in self.atlases.iter_mut().flatten() {
+            if !held.resident {
+                let gpu = held.atlas.gpu();
+                room = room.saturating_sub(gpu.advance(queue, room));
+                if gpu.is_complete() {
+                    held.resident = true;
+                    self.uploading -= 1;
+                    runtime.mark_resident(held.content, held.version);
+                }
+            } else if let Some((version, atlas)) = held.incoming.take() {
+                room = room.saturating_sub(atlas.gpu().advance(queue, room));
+                if atlas.gpu().is_complete() {
+                    let old = std::mem::replace(&mut held.atlas, atlas);
+                    held.version = version;
+                    self.uploading -= 1;
+                    runtime.swapped(held.content, version, held.atlas.gpu().clone());
+                    crate::unretain(old.gpu());
+                } else {
+                    held.incoming = Some((version, atlas));
+                }
             }
             if room == 0 {
                 break;
@@ -189,6 +229,45 @@ impl Draws {
     pub(crate) fn revision(&self) -> Option<u64> {
         self.revision
     }
+}
+
+/// The atlas of `wanted` bound for this renderer: the textures a renderer on
+/// the device already made, or new ones for its texels.
+fn bind_atlas(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    layout: &wgpu::BindGroupLayout,
+    runtime: &ImpostorRuntime,
+    wanted: &SlotView,
+    name: &str,
+) -> Option<ImpostorAtlas> {
+    let key = AtlasKey {
+        content: wanted.content,
+        version: wanted.source.version,
+    };
+    let gpu = wanted
+        .gpu
+        .clone()
+        .filter(|_| wanted.gpu_version == key.version)
+        .or_else(|| AtlasGpu::shared(device, key))
+        .or_else(|| {
+            let texels = wanted.source.data.clone()?;
+            if !AtlasGpu::can_take(device, &texels) {
+                // Block-compressed for another device: drawn as geometry here.
+                log::error!(
+                    "impostor: {name} is block compressed and this device cannot sample BC"
+                );
+                return None;
+            }
+            Some(AtlasGpu::new(device, queue, texels, name, Some(key)))
+        });
+    let Some(gpu) = gpu else {
+        // Neither textures nor texels: the host loads it again.
+        runtime.starve(key.content, key.version);
+        return None;
+    };
+    runtime.attach(key.content, key.version, gpu.clone());
+    Some(ImpostorAtlas::bind(device, layout, gpu))
 }
 
 pub(crate) fn lock(shared: &SharedDraws) -> std::sync::MutexGuard<'_, Draws> {
@@ -321,6 +400,11 @@ const SNIPPETS: [helio_core::shader::ShaderSnippet; 7] = [
     helio_frame_api::gbuffer::SURFACE_SNIPPET,
 ];
 
+/// The demand shader as given to the shader loader.
+pub fn demand_source() -> &'static str {
+    crate::demand::source()
+}
+
 /// The cull shader as given to the shader loader.
 pub fn cull_source() -> &'static str {
     include_str!("../shaders/impostor_cull.wgsl")
@@ -346,7 +430,7 @@ pub fn conservative_draw_source() -> String {
 /// The drawer's shader as given to the shader loader.
 pub fn draw_source() -> String {
     format!(
-        "{}\n{MARCH_WGSL}\n{RAY_WGSL}\n{PROXY_WGSL}",
+        "{}\n{MARCH_WGSL}\n{RAY_WGSL}\n{PROXY_WGSL}\n{HULL_PROXY_WGSL}",
         include_str!("../shaders/impostor_gbuffer.wgsl")
     )
 }
@@ -390,8 +474,13 @@ pub struct ImpostorCullPass {
     pipelines: [DeferredCompute; 3],
     atlas_layout: wgpu::BindGroupLayout,
     tiles: TileBuilder,
+    /// Builds the near hulls, with `impostors.near_hull` on.
+    hulls: Option<HullBuilder>,
     uniforms: wgpu::Buffer,
     stats: helio_core::stats::FrameStats,
+    /// Instances other plugins offer, measured with the batch's.
+    sources: Vec<helio_mesh_api::ImpostorSources>,
+    demand: DemandProbe,
 }
 
 impl ImpostorCullPass {
@@ -448,7 +537,10 @@ impl ImpostorCullPass {
             pipelines,
             atlas_layout: atlas_layout(device),
             tiles: TileBuilder::new(device),
+            hulls: None,
             stats: stats.clone(),
+            sources: Vec::new(),
+            demand: DemandProbe::new(device),
             uniforms: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("Impostor Cull Uniforms"),
                 size: std::mem::size_of::<CullUniforms>() as u64,
@@ -456,6 +548,18 @@ impl ImpostorCullPass {
                 mapped_at_creation: false,
             }),
         }
+    }
+
+    /// Also builds the atlases' near hulls (`impostors.near_hull`).
+    pub fn with_near_hull(mut self, device: &wgpu::Device, on: bool) -> Self {
+        self.hulls = on.then(|| HullBuilder::new(device));
+        self
+    }
+
+    /// The offers whose instances the frames' demand also measures.
+    pub fn with_sources(mut self, sources: helio_mesh_api::ImpostorSources) -> Self {
+        self.sources.push(sources);
+        self
     }
 }
 
@@ -491,6 +595,7 @@ impl RenderPass for ImpostorCullPass {
             draws.revision = Some(revision);
             draws.sync_slots(ctx.device, ctx.queue, &self.atlas_layout, &self.runtime);
         }
+        self.demand.collect(&self.runtime, ctx.frame_num);
         // A few slices a frame, not a whole atlas in one write.
         draws.upload(ctx.queue, &self.runtime, ctx.delta_time);
         let batch = ctx
@@ -583,6 +688,33 @@ impl RenderPass for ImpostorCullPass {
             ],
         );
         let slot_bytes = u64::from(draws.slots) * ARGS_BYTES;
+        // What the views sample of each atlas, while the host asks: the
+        // batch's lists and every offer's.
+        let mut lists = Vec::new();
+        if self.runtime.demand_wanted() && self.demand.free() {
+            lists.push(DemandList {
+                instances: batch.instances.clone(),
+                visible: visible.clone(),
+                args: args.clone(),
+                slots: draws.slots,
+                bands: 1,
+            });
+            lists.extend(
+                self.sources
+                    .iter()
+                    .flat_map(|sources| sources.sources())
+                    .filter_map(|source| source.buffers())
+                    .filter(|offer| offer.slots > 0)
+                    .map(|offer| DemandList {
+                        slots: offer.slots.min(draws.slots),
+                        bands: offer.bands.clamp(1, helio_mesh_api::IMPOSTOR_MAX_BANDS),
+                        instances: offer.instances,
+                        visible: offer.visible,
+                        args: offer.args,
+                    }),
+            );
+        }
+        let measured = self.demand.prepare(ctx, &lists, coords.coordinate_spaces);
         let mut cmds = ctx.graphics_cmds();
         cmds.clear_buffer(&args, 0, Some(slot_bytes));
         let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -590,6 +722,9 @@ impl RenderPass for ImpostorCullPass {
             timestamp_writes: None,
         });
         draws.build_tiles(ctx.device, &mut pass, &self.tiles);
+        if let Some(hulls) = &self.hulls {
+            draws.build_hulls(ctx.device, &mut pass, hulls);
+        }
         pass.set_bind_group(0, &group, &[]);
         pass.set_pipeline(&self.pipelines[0]);
         pass.dispatch_workgroups_indirect(batch.group_dispatch.buffer, batch.group_dispatch.offset);
@@ -597,6 +732,9 @@ impl RenderPass for ImpostorCullPass {
         pass.dispatch_workgroups(1, 1, 1);
         pass.set_pipeline(&self.pipelines[2]);
         pass.dispatch_workgroups_indirect(batch.group_dispatch.buffer, batch.group_dispatch.offset);
+        self.demand.record(&mut pass, &measured);
+        drop(pass);
+        self.demand.copy(&mut cmds, &measured, ctx.frame_num);
         Ok(())
     }
 }
@@ -626,6 +764,9 @@ pub struct ImpostorGBufferPass {
     /// The far proxy as the box's silhouette hexagon, for sources that write
     /// its vertex count.
     hexagon_pipeline: DeferredRender,
+    /// The near proxy as the outline of the atlas's near hull, where
+    /// `impostors.near_hull` is on: its pipeline and the layout of group 2.
+    near_hull: Option<(DeferredRender, wgpu::BindGroupLayout)>,
     /// The other way to draw the same lists (`impostors.march_path`).
     compute: Option<crate::compute::ComputeMarch>,
     /// This frame draws by `compute`.
@@ -635,6 +776,8 @@ pub struct ImpostorGBufferPass {
 }
 
 impl ImpostorGBufferPass {
+    // What a graph sets this drawer up with, each from its own setting.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         device: &wgpu::Device,
         runtime: ImpostorRuntime,
@@ -643,6 +786,7 @@ impl ImpostorGBufferPass {
         switch: helio_mesh_api::ImpostorSwitch,
         march: crate::ImpostorMarch,
         stats: &helio_core::stats::FrameStats,
+        near_hull: bool,
     ) -> Self {
         let vf = wgpu::ShaderStages::VERTEX_FRAGMENT;
         let read = wgpu::BufferBindingType::Storage { read_only: true };
@@ -685,16 +829,16 @@ impl ImpostorGBufferPass {
         constants.push(("IMPOSTOR_CONSERVATIVE_DEPTH", f64::from(u8::from(conservative))));
         let targets = helio_frame_api::gbuffer::color_targets();
         let hexagon = [("IMPOSTOR_FAR_HEXAGON", 1.0)];
-        let make = |entry: &str, cull_mode: Option<wgpu::Face>, far_hexagon: bool| helio_core::shader::create_render_pipeline_deferred(
+        let make = |layout: &wgpu::PipelineLayout, entry: &str, cull_mode: Option<wgpu::Face>, vertex: &[(&str, f64)]| helio_core::shader::create_render_pipeline_deferred(
             device,
             wgpu::RenderPipelineDescriptor {
                 label: Some("Impostor GBuffer"),
-                layout: Some(&pipeline_layout),
+                layout: Some(layout),
                 vertex: wgpu::VertexState {
                     module: &module,
                     entry_point: Some(entry),
                     compilation_options: wgpu::PipelineCompilationOptions {
-                        constants: if far_hexagon { &hexagon } else { &[] },
+                        constants: vertex,
                         ..Default::default()
                     },
                     buffers: &[Some(helio_mesh_api::DRAW_SLOT_LAYOUT)],
@@ -725,9 +869,24 @@ impl ImpostorGBufferPass {
                 cache: None,
             },
         );
-        let pipeline = make("vs_main", Some(wgpu::Face::Back), false);
-        let far_pipeline = make("vs_far", None, false);
-        let hexagon_pipeline = make("vs_far", None, true);
+        let pipeline = make(&pipeline_layout, "vs_main", Some(wgpu::Face::Back), &[]);
+        let far_pipeline = make(&pipeline_layout, "vs_far", None, &[]);
+        let hexagon_pipeline = make(&pipeline_layout, "vs_far", None, &hexagon);
+        let near_hull = near_hull.then(|| {
+            let hulls = hull_layout(device);
+            let with_hulls = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("Impostor GBuffer Hull"),
+                bind_group_layouts: &[Some(&layout), Some(&atlas), Some(&hulls)],
+                immediate_size: 0,
+            });
+            // The vertex stage picks the level and the views with the march's constants.
+            let mut vertex = constants.clone();
+            vertex.push((
+                "IMPOSTOR_HULL_FRONT_CW",
+                f64::from(u8::from(view.front_face() == wgpu::FrontFace::Cw)),
+            ));
+            (make(&with_hulls, "vs_hull", Some(wgpu::Face::Back), &vertex), hulls)
+        });
         Self {
             runtime,
             shared,
@@ -749,6 +908,7 @@ impl ImpostorGBufferPass {
             debug: Lazy::new(),
             sources: Default::default(),
             hexagon_pipeline,
+            near_hull,
             compute: None,
             compute_frame: false,
             late: false,
@@ -898,6 +1058,7 @@ impl RenderPass for ImpostorGBufferPass {
             .write_buffer(&self.globals, 0, bytemuck::bytes_of(&globals));
         if self.wants_debug() {
             let (view, stats, march) = (self.view, self.stats.clone(), self.march);
+            let near_hull = self.near_hull.is_some();
             let params = DrawDebug {
                 view: self.mode,
                 switch_pixels: self.switch.pixels,
@@ -913,7 +1074,7 @@ impl RenderPass for ImpostorGBufferPass {
                 ctx.device,
                 "Compile impostor debug program",
                 "the impostor drawer's views and pixel counts are unavailable",
-                move |device| DrawDebugKit::new(device, view, march, &stats),
+                move |device| DrawDebugKit::new(device, view, march, &stats, near_hull),
             ) {
                 ctx.queue
                     .write_buffer(&kit.params, 0, bytemuck::bytes_of(&params));
@@ -1030,6 +1191,19 @@ impl RenderPass for ImpostorGBufferPass {
             .map(|offer| (offer.visible.size() / 4) as u32)
             .fold((visible.size() / 4) as u32, u32::max);
         let slots = self.draw_slots.buffer(ctx.device, rows);
+        // The near draws with hulls: their pipeline and layout of group 2. The debug
+        // program counts and paints what they launch.
+        let hull = match kit {
+            Some(kit) => kit.hull_pipeline.as_ref().zip(self.near_hull.as_ref().map(|h| &h.1)),
+            None => self.near_hull.as_ref().map(|(hull, layout)| (&**hull, layout)),
+        };
+        // Each slot's hulls, once built; the box draws until then.
+        let hull_groups: Vec<Option<&wgpu::BindGroup>> = (0..draws.slots)
+            .map(|slot| {
+                let (_, layout) = hull?;
+                draws.atlas(slot)?.hull_group(ctx.device, layout)
+            })
+            .collect();
         let Some(mut pass) = ctx.render_cmds() else {
             return Ok(());
         };
@@ -1041,6 +1215,13 @@ impl RenderPass for ImpostorGBufferPass {
                 break;
             }
             if let Some(atlas) = draws.atlas(slot) {
+                match (hull, hull_groups[slot as usize]) {
+                    (Some((hull, _)), Some(group)) => {
+                        pass.set_pipeline(hull);
+                        pass.set_bind_group(2, group, &[]);
+                    }
+                    _ => pass.set_pipeline(pipeline),
+                }
                 pass.set_bind_group(1, atlas.bind_group(), &[]);
                 pass.draw_indirect(args, u64::from(slot) * ARGS_BYTES);
             }
@@ -1062,6 +1243,15 @@ impl RenderPass for ImpostorGBufferPass {
                 });
                 for slot in 0..offer.slots.min(draws.slots) {
                     if let Some(atlas) = draws.atlas(slot) {
+                        if !far {
+                            match (hull, hull_groups[slot as usize]) {
+                                (Some((hull, _)), Some(group)) => {
+                                    pass.set_pipeline(hull);
+                                    pass.set_bind_group(2, group, &[]);
+                                }
+                                _ => pass.set_pipeline(pipeline),
+                            }
+                        }
                         pass.set_bind_group(1, atlas.bind_group(), &[]);
                         let draw = u64::from(band) * u64::from(helio_mesh_api::IMPOSTOR_MAX_SLOTS) + u64::from(slot);
                         pass.draw_indirect(&offer.args, draw * ARGS_BYTES);

@@ -19,6 +19,8 @@ struct VsOut {
     @location(1) world: vec3<f32>,
     // The instance (a run drawn through another space clips per instance).
     @location(2) @interpolate(flat) instance: u32,
+    // The share of pixels a thinned part keeps (`vg_part_keep`).
+    @location(3) @interpolate(flat) keep: u32,
 }
 
 // Whether the pipeline draws a clipped view (`helio_frame_api::view::CLIP_CONSTANT`).
@@ -37,6 +39,7 @@ fn vs_main(
     out.id = 0u;
     out.world = vec3<f32>(0.0);
     out.instance = 0u;
+    out.keep = VG_COMPOSED_KEEP_ALL;
 
     let vis = vg_visible[ii];
     let cs = vis.cluster_slot;
@@ -63,6 +66,7 @@ fn vs_main(
     out.world = world.xyz;
     out.id = vg_vis_pack(ii, tri);
     out.instance = vis.instance;
+    out.keep = vg_part_keep(ctx, cs, cl, m, idx.x);
     return out;
 }
 
@@ -71,7 +75,7 @@ fn fs_main(in: VsOut) -> @location(0) u32 {
     if HELIO_VIEW_CLIP && vg_view_clipped(in.world) {
         discard;
     }
-    if vg_dissolved(in.instance, vec2<i32>(in.pos.xy)) || vg_chain_clipped(in.instance, in.world, vec2<i32>(in.pos.xy)) {
+    if vg_dithered_out(in.keep, vec2<i32>(in.pos.xy)) || vg_dissolved(in.instance, vec2<i32>(in.pos.xy)) || vg_chain_clipped(in.instance, in.world, vec2<i32>(in.pos.xy)) {
         discard;
     }
     return in.id;

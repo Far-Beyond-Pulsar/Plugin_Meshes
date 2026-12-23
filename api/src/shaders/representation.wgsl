@@ -113,12 +113,20 @@ fn mesh_dissolve_mask(pixel: vec2<u32>, key: u32, frame: u32) -> u32 {
     return (((order << 7u) | (key >> 9u)) + (frame & 0x7fffu) * MESH_DISSOLVE_STEP) & (MESH_DISSOLVE_ONE - 1u);
 }
 
+// The frame the dither moves with in a view: `frame` while the view's
+// projection is jittered (a temporal resolve averages the moving pattern into
+// the blend), 0 without jitter, where a moving pattern would only shimmer: the
+// pattern then stands still.
+fn mesh_dissolve_frame(camera: Camera, frame: u32) -> u32 {
+    return select(0u, frame, any(camera.jitter_frame.xy != vec2<f32>(0.0)));
+}
+
 // Whether the geometry keeps this pixel (the impostor draws it otherwise).
-fn mesh_dissolve_keeps_geometry(pixel: vec2<u32>, key: u32, frame: u32, level: u32) -> bool {
-    return level >= MESH_DISSOLVE_ONE || mesh_dissolve_mask(pixel, key, frame) < level;
+fn mesh_dissolve_keeps_geometry(pixel: vec2<u32>, key: u32, camera: Camera, frame: u32, level: u32) -> bool {
+    return level >= MESH_DISSOLVE_ONE || mesh_dissolve_mask(pixel, key, mesh_dissolve_frame(camera, frame)) < level;
 }
 
 // Whether the impostor keeps this pixel.
-fn mesh_dissolve_keeps_impostor(pixel: vec2<u32>, key: u32, frame: u32, level: u32) -> bool {
-    return level == 0u || mesh_dissolve_mask(pixel, key, frame) >= level;
+fn mesh_dissolve_keeps_impostor(pixel: vec2<u32>, key: u32, camera: Camera, frame: u32, level: u32) -> bool {
+    return level == 0u || mesh_dissolve_mask(pixel, key, mesh_dissolve_frame(camera, frame)) >= level;
 }

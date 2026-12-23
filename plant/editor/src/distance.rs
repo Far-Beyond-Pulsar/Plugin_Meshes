@@ -201,7 +201,7 @@ pub fn why(doc: &Document, view: &View, t: &Tuning, placement: usize, piece: usi
         if kind.foliage {
             format!("size {:.1} px vs part size {:.2} px, rank {:#x}: {}", diameter, kind.plant.part_px(t), p.rank, if d.scale > 0.0 { "survives" } else { "thinned out" })
         } else if kind.tube_radius > 0.0 {
-            format!("width {:.2} px vs {:.2} px, rank {:#x}: {}", 2.0 * kind.tube_radius * lv.widen * ppu, t.min_twig_px, p.rank, if d.scale > 0.0 { "survives" } else { "thinned out" })
+            format!("width {:.2} px vs {:.2} px, rank {:#x}: {}", 2.0 * kind.tube_radius * lv.widen * ppu, kind.plant.twig_px(t), p.rank, if d.scale > 0.0 { "survives" } else { "thinned out" })
         } else {
             "bark that is not a tube: never thinned".to_string()
         },

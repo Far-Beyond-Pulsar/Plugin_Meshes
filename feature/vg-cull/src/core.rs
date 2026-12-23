@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex};
 
 use bytemuck::{Pod, Zeroable};
 use helio_core::CommandRecorder;
-use helio_vg_format::VgMode;
+use helio_core::compile::Compiling;
+use helio_vg_format::{VgCullScope, VgMode};
 
 use crate::{
     mode_bits, state, stats, FLAG_CURRENT_HIZ, FLAG_MASKED, FLAG_NO_ROOT_SHORTCUT,
@@ -119,6 +120,45 @@ fn next_budget_scale(mem: &mut BudgetMemory, scale: f32, asked: u32, capacity: u
 }
 
 #[cfg(test)]
+mod scope_tests {
+    use super::{active_scope, narrowed_scope_broke, MAX_QUEUE_CAPACITY};
+    use crate::{state, stats, stats_ext};
+    use helio_vg_format::VgCullScope::{self, Frustum, Full, Plant};
+
+    #[test]
+    fn a_narrower_scope_is_used_only_while_it_draws_the_same_picture() {
+        for asked in [Full, Frustum, Plant] {
+            assert_eq!(active_scope(asked, None, 1.0, true, true), asked);
+            // A cut coarsened to fit, or a valve nobody counts: everything is tested.
+            assert_eq!(active_scope(asked, None, 1.5, true, true), Full);
+            assert_eq!(active_scope(asked, None, 1.0, false, true), Full);
+            assert_eq!(active_scope(asked, Some(asked), 1.0, true, true), Full);
+        }
+        let other: VgCullScope = Plant;
+        assert_eq!(active_scope(Frustum, Some(other), 1.0, true, true), Frustum, "another scope's failure");
+        assert_eq!(active_scope(Plant, None, 1.0, true, false), Full, "its pipeline is still compiling");
+        assert_eq!(active_scope(Frustum, None, 1.0, true, false), Frustum);
+    }
+
+    #[test]
+    fn overflow_and_the_valve_end_a_narrower_scope() {
+        let words = |bin: u32, lost: u32, valve: u32| {
+            let mut w = vec![0u32; state::WORDS as usize];
+            w[3] = bin;
+            w[(state::STATS + stats::JOB_OVERFLOW) as usize] = lost;
+            w[(state::STATS_EXT + stats_ext::VALVE_ACTED) as usize] = valve;
+            w
+        };
+        assert!(!narrowed_scope_broke(&words(100, 0, 0), 100, 100, 64));
+        assert!(narrowed_scope_broke(&words(101, 0, 0), 100, 100, 64), "a full bin that cannot grow");
+        assert!(!narrowed_scope_broke(&words(101, 0, 0), 100, 200, 64), "it grows instead");
+        assert!(!narrowed_scope_broke(&words(0, 1, 0), 100, 100, 64), "the queue grows instead");
+        assert!(narrowed_scope_broke(&words(0, 1, 0), 100, 100, MAX_QUEUE_CAPACITY));
+        assert!(narrowed_scope_broke(&words(0, 0, 1), 100, 100, 64));
+    }
+}
+
+#[cfg(test)]
 mod budget_tests {
     use super::{next_budget_scale, BudgetMemory, MAX_BUDGET_SCALE};
 
@@ -182,6 +222,38 @@ mod budget_tests {
     }
 }
 
+/// The scope a frame runs with, given the one asked for. A narrower scope lets more through than the
+/// full one, so it is used only while nothing that depends on how much gets through can change the
+/// picture: it has not overflowed a bin or the queue or met the overdraw valve (`fallback`), the cut
+/// is not already coarsened to fit (`budget_scale`), and the counters that show the valve are on.
+/// [`VgCullScope::Plant`] also needs its traversal pipeline (`plant_ready`); the full one draws the
+/// same picture meanwhile.
+fn active_scope(
+    asked: VgCullScope,
+    fallback: Option<VgCullScope>,
+    budget_scale: f32,
+    stats: bool,
+    plant_ready: bool,
+) -> VgCullScope {
+    if asked == VgCullScope::Full || fallback == Some(asked) || budget_scale > 1.0 || !stats {
+        return VgCullScope::Full;
+    }
+    if asked == VgCullScope::Plant && !plant_ready {
+        return VgCullScope::Full;
+    }
+    asked
+}
+
+/// Whether a read-back of a narrower scope shows its picture differing from the full scope's: a bin or
+/// the queue that cannot grow lost work, or the overdraw valve coarsened (it counts what is emitted,
+/// hidden clusters included when there is no depth test).
+fn narrowed_scope_broke(words: &[u32], bin_capacity: u32, bin_ceiling: u32, queue_capacity: u32) -> bool {
+    let most = words[..crate::BIN_COUNT as usize].iter().copied().max().unwrap_or(0);
+    let jobs_lost = words[(state::STATS + stats::JOB_OVERFLOW) as usize] > 0 && queue_capacity >= MAX_QUEUE_CAPACITY;
+    let valve = words[(state::STATS_EXT + crate::stats_ext::VALVE_ACTED) as usize] > 0;
+    (most > bin_capacity && bin_capacity >= bin_ceiling) || jobs_lost || valve
+}
+
 /// `capacity` grown to hold `demand` entries, in powers of two, no further than
 /// `ceiling`. Never smaller than it was.
 fn grown_to(capacity: u32, demand: u64, ceiling: u32) -> u32 {
@@ -210,6 +282,9 @@ pub struct VgCullConfig {
     /// `tau / prefetch_factor` (1 = request only when the cut needs the page).
     pub prefetch_factor: f32,
     pub mode: VgMode,
+    /// What is tested below a whole plant (the project's `clade.cull`, the foliage run). The scope a
+    /// frame runs with is [`VgCullCore::active_scope`].
+    pub scope: VgCullScope,
     /// Last-frame-visible-first occlusion with a Hi-Z hook between phases.
     pub two_phase_occlusion: bool,
     /// Persistent workgroups of a phase's traversal dispatch. Any value is
@@ -277,6 +352,7 @@ impl Default for VgCullConfig {
             tile_density_limit: helio_vg_format::DEFAULT_TILE_DENSITY_LIMIT,
             prefetch_factor: 2.0,
             mode: VgMode::Auto,
+            scope: VgCullScope::Full,
             two_phase_occlusion: true,
             max_groups: 512,
             initial_bin_capacity: INITIAL_CAPACITY,
@@ -583,6 +659,8 @@ struct Readback {
     copied: bool,
     in_flight: bool,
     revision: u64,
+    /// The scope of the frame the copy is of.
+    scope: VgCullScope,
 }
 
 /// Staging buffers of the tile-valve readback: enough for the frames a host keeps
@@ -732,6 +810,17 @@ pub struct VgCullCore {
     budget_scale: f32,
     /// What the budget controller remembers between read-backs (its park).
     budget_memory: BudgetMemory,
+    /// The scope this frame runs with (see [`active_scope`]).
+    active: VgCullScope,
+    /// The narrower scope that would have changed the picture: the full one is used until another is
+    /// asked for.
+    fallback: Option<VgCullScope>,
+    /// The traversal of [`VgCullScope::Plant`], compiled off the frame when first asked for.
+    plant_traverse: Option<Compiling<wgpu::ComputePipeline>>,
+    module: wgpu::ShaderModule,
+    traverse_layout: wgpu::PipelineLayout,
+    /// The next early phase drops the valve's tile block (the narrower scope's scales).
+    reset_valve: bool,
     size: (u32, u32),
     prepared: bool,
     /// An early phase deferred work that no late phase has taken yet.
@@ -1026,6 +1115,7 @@ impl VgCullCore {
                 copied: false,
                 in_flight: false,
                 revision: 0,
+                scope: VgCullScope::Full,
             },
             valve_readback: TileValveReadback::default(),
             last_stats: None,
@@ -1035,6 +1125,12 @@ impl VgCullCore {
             size: (1, 1),
             prepared: false,
             late_owed: false,
+            active: VgCullScope::Full,
+            fallback: None,
+            plant_traverse: None,
+            module,
+            traverse_layout: pl2,
+            reset_valve: false,
         }
     }
 
@@ -1048,6 +1144,52 @@ impl VgCullCore {
     pub fn two_phase(&self) -> bool {
         self.config.two_phase_occlusion
             && (!self.config.current_hiz || self.config.two_pass_over_current_hiz)
+            && self.active.tests_depth()
+    }
+
+    /// The scope this frame runs with (decided by [`Self::begin_frame`]).
+    pub fn active_scope(&self) -> VgCullScope {
+        self.active
+    }
+
+    /// Whether [`VgCullConfig::scope`] asks for less than the frame tests because the narrower scope
+    /// would draw another picture. A pipeline still compiling is not a fallback.
+    pub fn fell_back(&self) -> bool {
+        self.config.scope != VgCullScope::Full
+            && (self.fallback.is_some() || self.budget_scale > 1.0 || !self.config.stats)
+    }
+
+    /// Blocks until the pipeline of [`VgCullScope::Plant`] is built (tests and offline tools; a frame
+    /// draws with the full scope meanwhile).
+    pub fn wait_for_plant_pipeline(&mut self, device: &wgpu::Device) {
+        let compiling = self.plant_pipeline(device);
+        if let Err(reason) = compiling.wait() {
+            panic!("plant cull pipeline: {reason}");
+        }
+    }
+
+    /// The plant scope's traversal pipeline, its compile started on the first call.
+    fn plant_pipeline(&mut self, device: &wgpu::Device) -> &Compiling<wgpu::ComputePipeline> {
+        let (module, layout) = (&self.module, &self.traverse_layout);
+        self.plant_traverse.get_or_insert_with(|| {
+            let (module, layout) = (module.clone(), layout.clone());
+            Compiling::start(device, "VgCull Traverse (plant)", move |device| {
+                helio_core::shader::create_compute_pipeline(
+                    device,
+                    wgpu::ComputePipelineDescriptor {
+                        label: Some("VgCull Traverse (plant)"),
+                        layout: Some(&layout),
+                        module: &module,
+                        entry_point: Some("cs_traverse"),
+                        compilation_options: wgpu::PipelineCompilationOptions {
+                            constants: &[("VGC_PLANT_ONLY", 1.0)],
+                            ..Default::default()
+                        },
+                        cache: None,
+                    },
+                )
+            })
+        })
     }
 
     /// The seed block: word 0 is the instance rows a run that seeds its instances covers this
@@ -1184,6 +1326,10 @@ impl VgCullCore {
         // Ahead of this frame, to the most it can emit.
         let mut bin_cap = grown_to(b.bin_capacity, inputs.demand.clusters, bin_ceiling);
         let mut queue_cap = grown_to(b.queue_capacity, inputs.demand.jobs, QUEUE_DEMAND_CEILING);
+        // Another scope asked for: it may be tried.
+        if self.fallback.is_some_and(|failed| failed != self.config.scope) {
+            self.fallback = None;
+        }
         // And after an earlier one, by what the GPU saw.
         if let Some(words) = self.pending_capacity_stats.take() {
             let st = |i: u32| words[(state::STATS + i) as usize];
@@ -1192,14 +1338,28 @@ impl VgCullCore {
                 .max()
                 .unwrap_or(0);
             // A bin that cannot grow and was asked for more than it holds
-            // dropped clusters: coarsen the cut until it fits.
-            self.budget_scale = next_budget_scale(
-                &mut self.budget_memory,
-                self.budget_scale,
-                max_bin,
-                b.bin_capacity,
-                b.bin_capacity >= bin_ceiling,
-            );
+            // dropped clusters: coarsen the cut until it fits. A narrower scope
+            // that overflows is replaced by the full one instead.
+            let sampled = self.readback.scope;
+            if sampled != VgCullScope::Full
+                && narrowed_scope_broke(&words, b.bin_capacity, bin_ceiling, b.queue_capacity)
+            {
+                if sampled == self.config.scope && self.fallback != Some(sampled) {
+                    log::warn!(
+                        "virtual geometry: the {sampled:?} cull would draw another picture here (a bin or the queue is \
+                         full, or the overdraw valve acts); culling in full until another mode is chosen"
+                    );
+                    self.fallback = Some(sampled);
+                }
+            } else {
+                self.budget_scale = next_budget_scale(
+                    &mut self.budget_memory,
+                    self.budget_scale,
+                    max_bin,
+                    b.bin_capacity,
+                    b.bin_capacity >= bin_ceiling,
+                );
+            }
             if st(stats::VISIBLE_OVERFLOW) > 0 || max_bin > bin_cap / 4 * 3 {
                 let seen = (max_bin.max(b.bin_capacity) * 2).next_power_of_two();
                 bin_cap = bin_cap.max(seen.min(bin_ceiling));
@@ -1228,6 +1388,7 @@ impl VgCullCore {
             self.last_stats = Some(words);
         }
         if bin_cap != b.bin_capacity || queue_cap != b.queue_capacity {
+            helio_core::cpu_scope!("VgCull: grow bins and queues");
             self.buffers = Arc::new(b.with_capacities(device, bin_cap, queue_cap));
             self.bind_cache = [None, None];
         }
@@ -1241,6 +1402,7 @@ impl VgCullCore {
         }
         // A context row for every instance row of the frame (powers of two, never smaller).
         if inputs.instance_count > self.buffers.context_rows {
+            helio_core::cpu_scope!("VgCull: grow instance contexts");
             let rows = inputs.instance_count.checked_next_power_of_two().unwrap_or(inputs.instance_count);
             self.buffers = Arc::new(self.buffers.with_contexts(device, rows));
             self.bind_cache = [None, None];
@@ -1259,6 +1421,17 @@ impl VgCullCore {
             0,
             bytemuck::cast_slice(&[inputs.instance_count, 0, 0, 0]),
         );
+        let plant_ready = self.config.scope == VgCullScope::Plant
+            && self.plant_pipeline(device).ready().is_some();
+        let active = active_scope(
+            self.config.scope,
+            self.fallback,
+            self.budget_scale,
+            self.config.stats,
+            plant_ready,
+        );
+        self.reset_valve |= self.active != VgCullScope::Full && active == VgCullScope::Full;
+        self.active = active;
         let two_phase = self.two_phase();
         let b = &self.buffers;
         self.frame += 1;
@@ -1388,6 +1561,8 @@ impl VgCullCore {
         phase: u32,
     ) {
         let two_phase = self.two_phase();
+        // A scope without depth tests reads no pyramid, whoever built one.
+        let (hiz, aux) = if self.active.tests_depth() { (hiz, aux) } else { (None, None) };
         let b = self.buffers.clone();
         let marks_bytes = u64::from(state::HISTORY) * 4;
         let hist_bytes = u64::from(b.history_words) * 4;
@@ -1405,6 +1580,13 @@ impl VgCullCore {
                 rec.clear_buffer(&b.queues, q, Some(q));
             }
             self.late_owed = two_phase;
+            if std::mem::take(&mut self.reset_valve) {
+                rec.clear_buffer(
+                    &b.state,
+                    u64::from(b.tile_base()) * 4,
+                    Some(VgCullBuffers::tile_block_words(b.tiles) * 4),
+                );
+            }
         } else {
             self.late_owed = false;
         }
@@ -1484,7 +1666,10 @@ impl VgCullCore {
         });
         pass.dispatch_workgroups(1, 1, 1);
         // The whole traversal, one persistent dispatch (see the crate docs).
-        pass.set_pipeline(&self.pipelines.traverse);
+        let plant = (self.active == VgCullScope::Plant)
+            .then(|| self.plant_traverse.as_ref().and_then(Compiling::ready))
+            .flatten();
+        pass.set_pipeline(plant.unwrap_or(&self.pipelines.traverse));
         pass.dispatch_workgroups(self.config.max_groups.max(1), 1, 1);
         pass.set_pipeline(&self.pipelines.finalize);
         pass.dispatch_workgroups(1, 1, 1);
@@ -1500,6 +1685,7 @@ impl VgCullCore {
                 state::WORDS as u64 * 4,
             );
             self.readback.copied = true;
+            self.readback.scope = self.active;
         }
         if phase == last {
             self.record_tile_valve_copy(rec, device);

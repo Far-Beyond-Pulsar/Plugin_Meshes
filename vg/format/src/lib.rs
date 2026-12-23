@@ -764,6 +764,30 @@ pub enum VgMode {
     Off,
 }
 
+/// Which visibility tests a run's cull makes of the pieces below a whole plant (the project's
+/// `clade.cull` setting; the foliage run). Every scope draws the same picture: a narrower one rejects
+/// less and so draws what is hidden or off screen, which changes no pixel. Where the buffers or the
+/// overdraw valve would change the picture under a narrower scope the cull uses [`Self::Full`] and
+/// says so (`helio_pass_vg_cull::VgCullCore::fell_back`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VgCullScope {
+    /// Frustum and depth-pyramid tests of instances, hierarchy nodes and clusters.
+    #[default]
+    Full,
+    /// Frustum tests only: no depth test, and no depth pyramid is built for the run.
+    Frustum,
+    /// A composed (Clade) piece is tested as its whole plant (frustum and depth) and its hierarchy
+    /// nodes and clusters are not tested. Everything else is as [`Self::Full`].
+    Plant,
+}
+
+impl VgCullScope {
+    /// Whether the run tests depth, and so builds its depth pyramids.
+    pub fn tests_depth(self) -> bool {
+        self != Self::Frustum
+    }
+}
+
 // ── Visibility buffer ──────────────────────────────────────────────────────
 
 /// Raster-time id word: `visible_cluster_index << 7 | triangle`.

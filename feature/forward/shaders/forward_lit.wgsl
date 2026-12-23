@@ -52,6 +52,14 @@ struct Globals {
 // The skin cache (`helio_mesh_api::SKIN_CACHE`, `mesh_skinning`).
 @group(0) @binding(9) var<storage, read> skin_cache: array<SkinnedVertex>;
 @group(0) @binding(10) var<storage, read> skin_cache_rows: array<SkinCacheRow>;
+// Per mesh instance, its cut-away box (`helio_mesh_api::MESH_CUT_AWAY`). Read by
+// the vertex stage: the fragment stage has no storage buffer left at baseline
+// WebGPU's limit of 8.
+@group(0) @binding(11) var<storage, read> mesh_cut_away: array<MeshCutAway>;
+
+// The draw's instances can be cut away (`helio_mesh_api::RASTER_FLAG_CUT_AWAY`
+// of its segment).
+override MESH_CUT_AWAY: bool = false;
 
 @group(1) @binding(0) var<storage, read>    materials:         array<GpuMaterial>;
 @group(1) @binding(1) var<storage, read>    material_textures: array<MaterialTextureData>;
@@ -80,6 +88,9 @@ struct VertexOutput {
     @location(4) bitangent_sign: f32,
     @location(5) @interpolate(flat) material_id: u32,
     @location(6) tex_coords1:    vec2<f32>,
+    // The point in the cut-away box's units: inside it where every component is
+    // under 1 in size.
+    @location(7) cut_coord:      vec3<f32>,
 }
 
 fn decode_snorm8x4(packed: u32) -> vec3<f32> {
@@ -120,6 +131,14 @@ fn vs_main(v: Vertex, @location(15) slot: u32, @builtin(vertex_index) vertex_ind
     out.tex_coords     = v.tex_coords;
     out.tex_coords1    = v.tex_coords1;
     out.material_id    = inst.material_id;
+    out.cut_coord      = vec3<f32>(2.0);
+    if MESH_CUT_AWAY {
+        let cut = mesh_cut_away[inst.mesh_id];
+        // A box with no size along an axis cuts nothing.
+        if all(cut.half_extent > vec3<f32>(0.0)) {
+            out.cut_coord = (local_position - cut.center) / cut.half_extent;
+        }
+    }
     return out;
 }
 
@@ -162,6 +181,7 @@ fn fs_feedback(input: VertexOutput) {
 
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
+    if MESH_CUT_AWAY && all(abs(input.cut_coord) < vec3<f32>(1.0)) { discard; }
     if HELIO_VIEW_CLIP && helio_view_clipped(cameras[0].view_info.y, cameras[0].clip_plane, input.world_position) { discard; }
     let surface = forward_surface(input);
 

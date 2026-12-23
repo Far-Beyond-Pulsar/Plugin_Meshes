@@ -129,8 +129,14 @@ impl RenderPass for VgStreamBeginPass {
     }
 
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
-        self.runtime.service(ctx.device, ctx.queue);
+        {
+            helio_core::cpu_scope!("VgStream: register assets");
+            self.runtime.service(ctx.device, ctx.queue);
+        }
+        let owns_device = ctx.owns_device;
         self.runtime.with_store(|store| {
+            helio_core::cpu_scope!("VgStream: stream pages");
+            store.set_device_polling(owns_device);
             // The previous frame's readback was recorded and submitted: map it,
             // then collect whatever finished and schedule uploads.
             store.after_submit();
@@ -401,7 +407,8 @@ impl RenderPass for VgStreamEndPass {
 
 /// The settings the cull re-reads every frame, for frames rendered at `scale`
 /// of the display's resolution.
-fn cull_settings(runtime: &VgRuntime, foliage: bool, scale: f32) -> VgCullDynamic {
+fn cull_settings(runtime: &VgRuntime, run: &VgRun, scale: f32) -> VgCullDynamic {
+    let (registry, foliage) = (run.registry(), *run == VgRun::FOLIAGE);
     let s = runtime.settings();
     VgCullDynamic {
         tau_px: s.tau_px * scale,
@@ -411,7 +418,9 @@ fn cull_settings(runtime: &VgRuntime, foliage: bool, scale: f32) -> VgCullDynami
         two_phase_occlusion: s.two_phase_occlusion,
         max_visible_clusters: s.max_visible_clusters,
         // Only the foliage run (Clade) has a report.
-        report: foliage && runtime.report_requested(),
+        report: registry && runtime.report_requested(),
+        // The project's `clade.cull` is the foliage run's; the others test everything.
+        scope: if foliage { s.foliage_cull } else { Default::default() },
     }
 }
 
@@ -578,7 +587,15 @@ fn add_run(
     };
     let (cull_early, cull_late) = VgCullEarlyPass::pair_for(device, cull_config, run);
     let cull_early =
-        cull_early.with_settings_source(Arc::new(move || cull_settings(&source_runtime, registry, render_scale)));
+        cull_early.with_settings_source(Arc::new(move || cull_settings(&source_runtime, run, render_scale)));
+    let cull_early = if *run == VgRun::FOLIAGE {
+        let sink_runtime = runtime.clone();
+        cull_early.with_fallback_sink(Arc::new(move |fell_back| sink_runtime.set_foliage_cull_fell_back(fell_back)))
+    } else {
+        cull_early
+    };
+    // The pyramid passes drop out while the scope tests no depth.
+    let tests_depth = cull_early.tests_depth();
     let cull_early = if registry {
         let sink_runtime = runtime.clone();
         cull_early.with_report_sink(Arc::new(move |report| sink_runtime.publish_report(report)))
@@ -634,13 +651,15 @@ fn add_run(
             graph.add_pass(Box::new(inputs));
             if run.builds_hiz_early {
                 graph.add_pass(Box::new(
-                    VgHizPass::new(device, run, VgHizSource::FrameDepth).with_gate(gate.clone()),
+                    VgHizPass::new(device, run, VgHizSource::FrameDepth)
+                        .with_gate(gate.clone())
+                        .while_wanted(tests_depth.clone()),
                 ));
             }
             graph.add_pass(Box::new(cull_early.with_gate(gate.clone())));
             graph.add_pass(Box::new(raster.early.with_gate(gate.clone())));
             if two_pass {
-                graph.add_pass(Box::new(raster.hiz_late.with_gate(gate.clone())));
+                graph.add_pass(Box::new(raster.hiz_late.with_gate(gate.clone()).while_wanted(tests_depth)));
             }
             graph.add_pass(Box::new(cull_late.with_gate(gate.clone())));
             graph.add_pass(Box::new(raster.late.with_gate(gate.clone())));

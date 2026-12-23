@@ -154,19 +154,10 @@ pub(crate) fn repair(vertices: &[Vertex], indices: &[u32], flip_uv_y: bool) -> O
     }
 
     // Drop the vertices nothing uses any more.
-    let mut remap = vec![u32::MAX; out.len()];
-    let mut compact = Vec::with_capacity(out.len());
-    for index in &mut new_indices {
-        let old = *index as usize;
-        if remap[old] == u32::MAX {
-            remap[old] = compact.len() as u32;
-            compact.push(out[old].clone());
-        }
-        *index = remap[old];
-    }
+    let (vertices, indices) = crate::mesh_converter::used_vertices(&out, &new_indices);
     Some(Repaired {
-        vertices: compact,
-        indices: new_indices,
+        vertices,
+        indices,
         triangles: stretched.len(),
     })
 }

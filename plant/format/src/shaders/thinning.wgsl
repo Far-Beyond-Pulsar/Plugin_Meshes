@@ -109,7 +109,7 @@ struct MpPieceKind {
     tube_radius: f32,
     flags: u32,
     // What the cook chose for the piece's plant (`thinning::PlantTuning::word`; 0: the settings
-    // alone). Read through `mp_exponents`, `mp_twig_cap` and `mp_part_px`.
+    // alone). Read through `mp_exponents`, `mp_twig_cap`, `mp_part_px` and `mp_twig_px`.
     plant: u32,
 }
 
@@ -133,6 +133,12 @@ fn mp_twig_cap(kind: MpPieceKind, t: MpTuning) -> f32 {
 fn mp_part_px(kind: MpPieceKind, t: MpTuning) -> f32 {
     let c = (kind.plant >> 20u) & 7u;
     return select(t.min_part_px, t.min_part_px * (2.25 - 0.25 * f32(c)) / 2.0, c != 0u);
+}
+
+// `PlantTuning::twig_px`: the setting, or it scaled by the plant's choice (code c: 1.25 - 0.25 c).
+fn mp_twig_px(kind: MpPieceKind, t: MpTuning) -> f32 {
+    let c = (kind.plant >> 23u) & 3u;
+    return select(t.min_twig_px, t.min_twig_px * (1.25 - 0.25 * f32(c)), c != 0u);
 }
 
 // What `mp_thin` decides: enlargement (0: thinned out), tube widening, `across` (1: the
@@ -165,7 +171,7 @@ fn mp_thin(kind: MpPieceKind, level_widen: f32, px_per_unit: f32, rank: u32, fra
     }
     if t.min_twig_px > 0.0 && kind.tube_radius > 0.0 && diameter_px <= t.max_twig_len_px {
         let width_px = 2.0 * kind.tube_radius * out.widen * px_per_unit;
-        let density = clamp(width_px / t.min_twig_px, 1.0 / max(mp_twig_cap(kind, t), 1.0), 1.0);
+        let density = clamp(width_px / mp_twig_px(kind, t), 1.0 / max(mp_twig_cap(kind, t), 1.0), 1.0);
         if mp_survives_at(rank, density, frame, temporal) {
             let e = mp_exponents(kind);
             out.widen = select(out.widen / density, out.widen * pow(1.0 / density, e.y), e.y != 1.0);
@@ -174,6 +180,21 @@ fn mp_thin(kind: MpPieceKind, level_widen: f32, px_per_unit: f32, rank: u32, fra
         }
     }
     return out;
+}
+
+// `thin_density`: the lower of a piece's foliage and tube densities, 1 where neither rule thins
+// it. `mp_thin` draws a piece exactly when `mp_survives_at(rank, this, ..)`.
+fn mp_thin_density(kind: MpPieceKind, level_widen: f32, px_per_unit: f32, t: MpTuning) -> f32 {
+    let diameter_px = 2.0 * kind.radius * px_per_unit;
+    var density = 1.0;
+    if t.min_part_px > 0.0 && (kind.flags & MP_KIND_FOLIAGE) != 0u {
+        density = mp_density_for(diameter_px, mp_part_px(kind, t), t.max_boost);
+    }
+    if t.min_twig_px > 0.0 && kind.tube_radius > 0.0 && diameter_px <= t.max_twig_len_px {
+        let width_px = 2.0 * kind.tube_radius * level_widen * px_per_unit;
+        density = min(density, clamp(width_px / mp_twig_px(kind, t), 1.0 / max(mp_twig_cap(kind, t), 1.0), 1.0));
+    }
+    return density;
 }
 
 // `SPAN_SLACK`: more than the rounding by which a piece's own evaluation may differ from a span's.
@@ -192,7 +213,7 @@ fn mp_span_density(kind: MpPieceKind, px_per_unit: f32, t: MpTuning) -> f32 {
     // Every piece is at most this long on screen, so where this holds the rule thins every one.
     if t.min_twig_px > 0.0 && kind.tube_radius > 0.0 && diameter_px <= t.max_twig_len_px {
         let width_px = 2.0 * kind.tube_radius * ppu;
-        density = min(density, clamp(width_px / t.min_twig_px, 1.0 / max(mp_twig_cap(kind, t), 1.0), 1.0));
+        density = min(density, clamp(width_px / mp_twig_px(kind, t), 1.0 / max(mp_twig_cap(kind, t), 1.0), 1.0));
     }
     return density * MP_SPAN_SLACK;
 }
