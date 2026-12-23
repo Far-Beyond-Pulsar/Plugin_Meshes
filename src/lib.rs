@@ -44,6 +44,7 @@ pub fn build(p: &mut pulsar_plugins::PluginBuilder) {
     // The plugin's `examples/` folder, read-only (`examples`).
     p.add(examples::provider(p.origin()));
     // A `.mesh` as binary glTF, from the file manager's "Export as".
+    #[cfg(feature = "gpu")]
     p.add(asset_export::ExporterRegistration {
         origin: p.origin(),
         exporter: &export::GlbExporter,
@@ -94,7 +95,10 @@ pub use meshes_editor;
 pub use clade_editor;
 
 mod examples;
+#[cfg(feature = "gpu")]
 pub mod export;
+#[cfg(feature = "gpu")]
+mod rendering;
 pub mod runtime;
 
 #[cfg(feature = "editor")]
