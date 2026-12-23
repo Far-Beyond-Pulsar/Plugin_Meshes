@@ -347,7 +347,8 @@ mod tests {
         // Along a row the nearest comes first.
         pick_ray(&world, object, Vec3::new(-5.0, 0.5, 100.5), Vec3::X, 3, &mut hits);
         assert_eq!(resolve(&world, object, hits[0].handle).unwrap().position, [0.0, 0.0, 100.0]);
-        assert_eq!(super::hit(&world, object, Vec3::new(-5.0, 0.5, 100.5), Vec3::X), Some(Some(5.0)));
+        let hit = super::hit(&world, object, Vec3::new(-5.0, 0.5, 100.5), Vec3::X);
+        assert_eq!(hit.map(RayTest::resolve), Some(Some(5.0)));
     }
 
     #[test]
