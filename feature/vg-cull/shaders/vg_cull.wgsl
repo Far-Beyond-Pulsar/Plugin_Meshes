@@ -528,6 +528,15 @@ fn occlusion_policy(key: u32, b: VgBound) -> u32 {
     return POLICY_PROCESS;
 }
 
+// Whether the early phase leaves a job to the late one whatever its bound: it
+// was not visible last frame, and the phase has no pyramid of this frame that
+// could drop it. Asked before the bound is read, so what stays hidden costs one
+// test a frame, in the late phase, and not one in each.
+fn unseen_last_frame(key: u32) -> bool {
+    return rp.phase == 0u && (params.flags & (VGC_FLAG_TWO_PHASE | VGC_FLAG_CURRENT_HIZ)) == VGC_FLAG_TWO_PHASE
+        && !hyst_test(key);
+}
+
 // ── Queues ──────────────────────────────────────────────────────────────────
 //
 // One persistent dispatch per phase traverses the whole tree (`cs_traverse`).
@@ -1092,10 +1101,13 @@ fn try_cluster(inst: u32, cs: u32, ic: InstCtx) {
         draw = forced_level_draws(ic, vg_cluster_part(c), c.parent_error, forced - 1u);
     }
     if !draw { return; }
+    let job = vec2<u32>(inst, (2u << 30u) | cs);
+    let composed = (ic.flags & VG_INST_COMPOSED) != 0u;
+    // (A composed cluster is first asked whether any of its parts is drawn.)
+    if !composed && unseen_last_frame(cluster_key(ic.key, job, c)) && defer_job(job) { return; }
     let extent = vg_load_cluster_bounds(cs >> VG_PAGE_CLUSTER_SHIFT, cs & VG_PAGE_CLUSTER_MASK);
     var b = bound_cluster(extent, ic.m, 0.0);
     var edge = extent.max_edge * ic.scale;
-    let composed = (ic.flags & VG_INST_COMPOSED) != 0u;
     var first: VgComposedPart;
     if composed {
         // A composed cluster holds parts of a bundle at one level, each thinned
@@ -1141,7 +1153,6 @@ fn try_cluster(inst: u32, cs: u32, ic: InstCtx) {
         if report_on() { report_add(VGC_RP_CLUSTERS_THINNED, 1u); }
         return;
     }
-    let job = vec2<u32>(inst, (2u << 30u) | cs);
     if tested {
         let key = cluster_key(ic.key, job, c);
         let pol = occlusion_policy(key, b);

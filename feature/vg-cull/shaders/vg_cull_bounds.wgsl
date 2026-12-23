@@ -55,9 +55,13 @@ fn bound_reach(b: VgBound, n: vec3<f32>) -> f32 {
 // The radius of the bound around its centre: a box's farthest corner.
 fn bound_radius(b: VgBound) -> f32 {
     if b.r >= 0.0 { return b.r; }
-    return max(
-        max(length(b.x + b.y + b.z), length(b.x + b.y - b.z)),
-        max(length(b.x - b.y + b.z), length(b.x - b.y - b.z)));
+    // |x +- y +- z|^2 is the three lengths squared and twice the products of the
+    // axes with those signs (all zero where the axes are orthogonal).
+    let across = 2.0 * vec3<f32>(dot(b.x, b.y), dot(b.y, b.z), dot(b.z, b.x));
+    let widest = max(
+        max(across.x + across.y + across.z, across.x - across.y - across.z),
+        max(across.y - across.z - across.x, across.z - across.x - across.y));
+    return sqrt(dot(b.x, b.x) + dot(b.y, b.y) + dot(b.z, b.z) + widest);
 }
 
 // Whether all of the bound is on the outer side of `plane` (inside when
@@ -79,6 +83,15 @@ struct VgRect {
     lo: vec2<f32>,
     hi: vec2<f32>,
     near_z: f32,
+}
+
+// One coordinate of a face's four corners, from its centre's and its half axes'.
+fn face_corners(c: f32, x: f32, y: f32) -> vec4<f32> {
+    return c + vec4<f32>(x + y, x - y, y - x, -x - y);
+}
+
+fn least(v: vec4<f32>) -> f32 {
+    return min(min(v.x, v.y), min(v.z, v.w));
 }
 
 fn bound_rect(b: VgBound, vp: mat4x4<f32>) -> VgRect {
@@ -118,14 +131,20 @@ fn bound_rect(b: VgBound, vp: mat4x4<f32>) -> VgRect {
         let x = vp * vec4<f32>(b.x, 0.0);
         let y = vp * vec4<f32>(b.y, 0.0);
         let z = vp * vec4<f32>(b.z, 0.0);
-        out.near_z = clip.z / clip.w;
-        for (var i = 0u; i < 8u; i++) {
-            let p = clip + select(-x, x, (i & 1u) != 0u) + select(-y, y, (i & 2u) != 0u)
-                + select(-z, z, (i & 4u) != 0u);
-            let q = p.xyz / p.w;
-            lo = min(lo, q.xy);
-            hi = max(hi, q.xy);
-            out.near_z = helio_depth_nearest(out.near_z, q.z);
+        // The four corners of the face at -z, then those of the face at +z.
+        let wa = 1.0 / face_corners(clip.w - z.w, x.w, y.w);
+        let wb = 1.0 / face_corners(clip.w + z.w, x.w, y.w);
+        let xa = face_corners(clip.x - z.x, x.x, y.x) * wa;
+        let xb = face_corners(clip.x + z.x, x.x, y.x) * wb;
+        let ya = face_corners(clip.y - z.y, x.y, y.y) * wa;
+        let yb = face_corners(clip.y + z.y, x.y, y.y) * wb;
+        lo = vec2<f32>(least(min(xa, xb)), least(min(ya, yb)));
+        hi = vec2<f32>(-least(min(-xa, -xb)), -least(min(-ya, -yb)));
+        let za = face_corners(clip.z - z.z, x.z, y.z) * wa;
+        let zb = face_corners(clip.z + z.z, x.z, y.z) * wb;
+        out.near_z = za.x;
+        for (var i = 0u; i < 4u; i++) {
+            out.near_z = helio_depth_nearest(out.near_z, helio_depth_nearest(za[i], zb[i]));
         }
     }
     out.near_z = clamp(out.near_z, 0.0, 1.0);
