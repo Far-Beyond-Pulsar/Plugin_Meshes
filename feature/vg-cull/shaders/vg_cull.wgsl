@@ -389,7 +389,7 @@ fn cone_cull_allowed(m: mat4x4<f32>) -> bool {
     let l2 = length(c2);
     let low = min(l0, min(l1, l2));
     let high = max(l0, max(l1, l2));
-    if !(low > 0.0) || !(high <= 3.4028235e38) {
+    if !(low > 0.0) || !(high <= 3.4028234e38) {
         return false;
     }
     if high - low > UNIFORM_SCALE_TOLERANCE * high {
