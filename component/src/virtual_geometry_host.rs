@@ -1107,7 +1107,8 @@ fn derived<'a>(
 }
 
 const CUT: &str = "vg_fallback";
-const CUT_TABLE: &str = "vg_cuts";
+/// Renamed when what a table holds changes.
+const CUT_TABLE: &str = "vg_cut_cover";
 
 fn cut_settings(content: u128, error: f32) -> String {
     format!("{content:032x} {:08x}", error.to_bits())
