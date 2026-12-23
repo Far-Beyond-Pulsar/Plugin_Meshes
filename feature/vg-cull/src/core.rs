@@ -276,6 +276,11 @@ pub struct VgCullConfig {
     /// Measured at 1920x1080 on an RTX 3060 over seven views: 4 draws them fastest, 0 (hardware only)
     /// is 9% slower, 8 is 12%, 16 is 52% and 32 takes over twice as long (means over the views).
     pub sw_edge_px: f32,
+    /// What the stored errors of an instance with a two-sided or cut-out section count, 0 to 1:
+    /// 1 as stored; 0.5 draws it as if they were half as large. A plant's stored error is that of
+    /// the worst leaf of each group: 99 % of the surface is within about 0.3 of it (measured on two
+    /// plants). Needs the materials ([`VgCullInputs::materials`]); composed plants have their own.
+    pub leaf_error: f32,
     /// Overdraw valve: triangles per covered pixel one 16x16 tile may hold before
     /// the groups covering it are coarsened (0 turns the valve off). Per tile, never
     /// screen-wide; see the crate docs.
@@ -355,6 +360,7 @@ impl Default for VgCullConfig {
             impostor_switch: Default::default(),
             tau_px: 1.0,
             sw_edge_px: 4.0,
+            leaf_error: 1.0,
             tile_density_limit: helio_vg_format::DEFAULT_TILE_DENSITY_LIMIT,
             prefetch_factor: 2.0,
             mode: VgMode::Auto,
@@ -648,6 +654,7 @@ struct GpuParams {
     impostor_switch: f32,
     budget_scale: f32,
     min_instance_px: f32,
+    leaf_error: f32,
 }
 
 #[repr(C)]
@@ -1516,6 +1523,7 @@ impl VgCullCore {
             } else {
                 0.0
             },
+            leaf_error: self.config.leaf_error,
         };
         helio_core::upload::write_buffer(queue, &self.params_buf, 0, bytemuck::bytes_of(&params));
         self.prepared = true;

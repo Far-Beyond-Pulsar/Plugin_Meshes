@@ -176,6 +176,10 @@ pub struct VgCullDynamic {
     pub two_phase_occlusion: bool,
     /// See [`crate::VgCullConfig::fit_surface_bins`].
     pub fit_surface_bins: bool,
+    /// See [`crate::VgCullConfig::leaf_error`].
+    pub leaf_error: f32,
+    /// See [`crate::VgCullConfig::sw_edge_px`].
+    pub sw_edge_px: f32,
     /// Ceiling on visible clusters per frame.
     pub max_visible_clusters: u32,
     /// Count the Clade frame report ([`crate::VgCullConfig::report`]).
@@ -291,6 +295,12 @@ impl RenderPass for VgCullEarlyPass {
             core.config.report = s.report;
             core.config.two_phase_occlusion = s.two_phase_occlusion;
             core.config.fit_surface_bins = s.fit_surface_bins;
+            core.config.leaf_error = if s.leaf_error.is_finite() { s.leaf_error.clamp(0.01, 1.0) } else { 1.0 };
+            core.config.sw_edge_px = if s.sw_edge_px.is_finite() {
+                s.sw_edge_px.clamp(0.0, crate::SW_MAX_EDGE_PX)
+            } else {
+                4.0
+            };
             // One bin may hold a quarter of the visible-cluster budget (distant crowds put
             // nearly everything in the smallest hardware class; an even 1/8 split
             // dropped 475k clusters of a 100k-instance view). Clamped to MAX_BIN_CAPACITY

@@ -81,6 +81,14 @@ pub static VIRTUAL_GEOMETRY: Group = Group {
             "How far a simplified mesh may be from its real shape on the display. Higher draws fewer triangles and looks coarser; half the value draws up to four times as many",
         ))))),
         advanced(live(number(
+            "plant_detail",
+            "Plant Detail",
+            PAGE,
+            (0.1, 1.0, 0.05),
+            1.0,
+            "How fine meshes with leaves are drawn (any with a two-sided or cut-out material), trunk and branches included. At 1 the worst leaf of a group keeps to Shape Error; at 0.5 nearly all still do, single ones may show, and plants take fewer triangles and less memory. Shadows and reflections stay as they are",
+        ))),
+        advanced(live(number(
             "prefetch_factor",
             "Load Ahead",
             PAGE,
@@ -140,6 +148,14 @@ pub static VIRTUAL_GEOMETRY: Group = Group {
             PAGE,
             true,
             "Pieces of leaves, grass and two-sided surfaces cost only the triangles they hold. Off: each costs as much as a full piece. The picture is the same; for finding a fault",
+        ))),
+        advanced(live(number(
+            "compute_edge",
+            "Small Triangles Up To (pixels)",
+            PAGE,
+            (0.0, 32.0, 1.0),
+            4.0,
+            "Pieces whose triangles are all shorter than this on screen are drawn by a compute shader, which is faster for tiny ones and slower for larger ones. The picture is the same. 0: never. Which value is fastest depends on the card",
         ))),
         advanced(live(number(
             "tile_density_limit",
@@ -231,6 +247,10 @@ pub struct VirtualGeometrySettings {
     pub two_phase_occlusion: bool,
     /// Cut-out and two-sided clusters are drawn with the vertices their triangles need.
     pub fit_cut_outs: bool,
+    /// What the stored errors of meshes with leaves count (`VgCullConfig::leaf_error`).
+    pub plant_detail: f32,
+    /// Longest triangle edge the compute raster draws, in pixels.
+    pub compute_edge: f32,
     /// Error bound of a mesh's fallback, as a fraction of its bounding
     /// radius: the classic stand-in an instance keeps on the GPU while its
     /// full classic geometry is released (drawn until its virtual geometry
@@ -284,6 +304,8 @@ impl VirtualGeometrySettings {
             keep_thin_shapes: settings.bool("keep_thin_shapes"),
             two_phase_occlusion: settings.bool("two_phase_occlusion"),
             fit_cut_outs: settings.bool("fit_cut_outs"),
+            plant_detail: f("plant_detail"),
+            compute_edge: f("compute_edge"),
             fallback_relative_error: f("fallback_relative_error"),
             fallback_largest_error: f("fallback_largest_error"),
             coarsest_copy_error: f("coarsest_copy_error"),
@@ -323,6 +345,8 @@ impl VirtualGeometrySettings {
         };
         self.tau_pixels = held("shape_error", self.tau_pixels);
         self.prefetch_factor = held("prefetch_factor", self.prefetch_factor);
+        self.plant_detail = held("plant_detail", self.plant_detail);
+        self.compute_edge = held("compute_edge", self.compute_edge);
         self.tile_density_limit = held("tile_density_limit", self.tile_density_limit);
         self.fallback_relative_error = held("fallback_relative_error", self.fallback_relative_error);
         self.fallback_largest_error = held("fallback_largest_error", self.fallback_largest_error);
@@ -363,6 +387,7 @@ mod tests {
         assert_eq!((s.coarser_when_full, s.coarser_limit), (false, 16.0));
         assert_eq!(s.max_visible_clusters, 4_194_304);
         assert!(s.two_phase_occlusion && s.fit_cut_outs && !s.keep_thin_shapes);
+        assert_eq!((s.plant_detail, s.compute_edge), (1.0, 4.0), "the look before the settings");
         assert_eq!(s.fallback_relative_error, helio_vg_stream::ProxyOptions::DEFAULT_RELATIVE_ERROR);
         assert_eq!(s.fallback_largest_error, helio_vg_stream::ProxyOptions::DEFAULT_LARGEST_ERROR);
         assert_eq!((s.coarsest_copy_error, s.fallback_budget_mb), (0.0, 0));
