@@ -261,6 +261,14 @@ pub fn gate_materials(materials: &[SourceMaterial]) -> Vec<Material> {
         .collect()
 }
 
+/// Whether the mesh has leaves: a triangle whose material is foliage (cut out, or seen from both sides). One
+/// without (a root, a bare vine) has nothing to repeat or to thin and is not made a Clade: it stays ordinary
+/// geometry. A material no triangle has does not count; bark seen from both sides does.
+pub fn has_leaves(triangle_material: &[u32], materials: &[SourceMaterial]) -> bool {
+    let leaf: Vec<bool> = materials.iter().map(|m| m.role == MaterialRole::Foliage).collect();
+    leaf.contains(&true) && triangle_material.iter().any(|&m| leaf.get(m as usize) == Some(&true))
+}
+
 /// What a source material holds of its base colour `texture`, at most [`MAX_OPACITY_SIDE`] a side: its mean colour
 /// where it is there, and its opacity when `cutoff` cuts any of it.
 pub fn surface_of(texture: &Texture, cutoff: Option<f32>) -> (V3, Option<Opacity>) {
@@ -492,6 +500,15 @@ mod tests {
 
     fn cook(source: &PlantSource) -> Clade {
         cook_asset_with(source, 1, &CookOptions { tune_plant: false, ..CookOptions::DEFAULT })
+    }
+
+    /// Leaves are what a triangle draws, not what the mesh lists.
+    #[test]
+    fn a_mesh_has_leaves_when_a_triangle_draws_one() {
+        let materials = materials();
+        assert!(has_leaves(&[0, 0, 1], &materials));
+        assert!(!has_leaves(&[0, 0, 0], &materials), "the leaf material is on no triangle");
+        assert!(!has_leaves(&[0, 1], &materials[..1]) && !has_leaves(&[], &materials));
     }
 
     #[test]
