@@ -569,4 +569,23 @@ mod tests {
         s.request(1, 1, 1);
         assert!(s.plan(100, 8, 8, ready).is_empty());
     }
+
+    /// A rock beside the camera against a small mesh placed a thousand times far away,
+    /// with a pool that holds a part of what both want.
+    #[test]
+    fn a_near_mesh_is_not_starved_by_a_thousand_far_ones() {
+        const POOL: u32 = 512;
+        // Far: 1,000 pages, wanted since long ago. Near: 300 pages, wanted from frame 100.
+        let (far, near) = (0u32..1000, 1000u32..1300);
+        let mut s = sched(POOL);
+        for frame in 1..400u64 {
+            for p in far.clone().chain(near.clone().filter(|_| frame >= 100)) {
+                s.request(p, 1024, frame);
+            }
+            s.plan(frame, 16, 64, ready);
+        }
+        let held = |r: std::ops::Range<u32>| r.filter(|&p| s.is_resident(p)).count();
+        println!("STARVE wanted near 300 far 1000; held near {} far {}; uploads {} evictions {}", held(near.clone()), held(far.clone()), s.stats().uploads, s.stats().evictions);
+        assert_eq!(held(near), 300);
+    }
 }
