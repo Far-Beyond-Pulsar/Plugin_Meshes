@@ -5,7 +5,8 @@
 //! ```text
 //! derive_plants [options] <jobs.json>
 //!   --out DIR       results (`results.jsonl`, one line a plant, appended), `.plantsrc`, `.clade`, pictures
-//!   --cook          cook the plant and measure it (else only the grouping)
+//!   --cook          cook the plant and measure it (else only the grouping); a mesh without leaves is not
+//!                   cooked, as in the store (`"leaves": false`)
 //!   --pictures      full | grouped | cooked, near, middle and far, as PNG
 //!   --gate          also the 48 cameras of the store's gate
 //!   --threads N     worker threads (default 12)
@@ -24,7 +25,7 @@
 
 use helio_clade_build::cook::{apply, choose, components, cook_asset_reported, from_asset, roles, CookOptions, Thinning, DEFAULT_PIXEL_ERROR};
 use helio_clade_build::fidelity::{camera_for, compare, quarter_pixel_moved, within_floor, Fidelity, Image, Light, Material, Plant, Resolve, Texture};
-use helio_clade_build::source::from_mesh::{check, flat_plant, source_from_mesh, surface_of, FlatMesh, Gate, Grouping};
+use helio_clade_build::source::from_mesh::{check, flat_plant, has_leaves, source_from_mesh, surface_of, FlatMesh, Gate, Grouping};
 use helio_clade_build::source::{plant, Shape};
 use helio_clade_format::source::{MaterialRole, SourceMaterial, SourceVertex};
 use serde_json::{json, Value};
@@ -217,18 +218,23 @@ fn one(job: &Value, o: &Options) -> Result<Value, String> {
         });
         drawn_with.push(Material { albedo, tint, alpha_cutoff: cutoff, hashed_alpha: false });
     }
+    let leaves = has_leaves(&mesh.materials, &materials);
     let (source, stats) = source_from_mesh(&flat, materials, &grouping).map_err(|e| e.to_string())?;
     let mut out = json!({
         "name": name, "triangles": triangles.len(), "vertices": vertices.len(),
         "connected_pieces": s.components, "leaf_like": s.leaf_like, "placed_parts": s.instanced, "prototypes": s.prototypes,
         "instanced_triangles": s.instanced_tris, "stored_triangles": stats.stored_triangles, "remainder_triangles": s.remainder_tris,
         "trunk_triangles": s.trunk_tris, "loose_triangles": s.loose_tris, "grouping_s": grouping_s,
-        "tolerance": parts.tolerance, "affine_placements": s.affine,
+        "tolerance": parts.tolerance, "affine_placements": s.affine, "leaves": leaves,
     });
     // How much further the placements reach than their longest axis says (shear), as counts past 1%, 5%, 10%, 20%.
     let past = |by: f32| grouping.instances.iter().filter(|(_, m)| largest_stretch(m) > by * helio_clade_build::cook::largest_scale(m)).count();
     out["sheared_past"] = json!([past(1.01), past(1.05), past(1.1), past(1.2)]);
-    if !o.cook {
+    if o.cook && !leaves {
+        // The store's own rule (`meshes_component::clade_store`): no source and no cooked plant is written.
+        eprintln!("{name} has no leaves, so it is not made a Clade: it stays ordinary geometry");
+    }
+    if !o.cook || !leaves {
         return Ok(out);
     }
     let bytes = source.encode().map_err(|e| e.to_string())?;

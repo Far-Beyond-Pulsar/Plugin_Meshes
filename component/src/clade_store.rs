@@ -22,7 +22,9 @@
 //!   .pulsar/cache/clade/<id>.plantsrc    Ready    stamped for the mesh as it is now
 //!                                        Missing  derive(): the preparation thread
 //!                                        Failed   stamped; listed in the Problems panel
+//!                                        Leafless stamped; listed as a warning: no Clade is made of it
 //! derive (helio_vg_build::group_parts -> helio_clade_build::source::from_mesh)
+//!   leaves   a mesh none of whose triangles is cut out or seen from both sides is no plant: only the stamp
 //!   group    connected pieces fitted onto prototypes; the rest is one prototype
 //!   cook     as an authored source (the same function and key)
 //!   gate     the cooked plant against the mesh at the harness's cameras, the floor rule
@@ -30,7 +32,7 @@
 //!   fail     every derived file of the mesh removed; the stamp keeps the reason; a finding
 //! ```
 //!
-//! There is no third outcome: a derived cook that does not pass is not kept, and nothing is written
+//! A derived cook that does not pass is not kept, and nothing is written
 //! that could be drawn in its place. The derived files live in `.pulsar/cache/clade/` (they are made
 //! from the mesh and can be made again), one name a mesh, each rewritten in place, the folder held to
 //! [`CACHE`] after every save: at most five files a mesh (source, stamp, cooked plant, composed plant,
@@ -200,6 +202,8 @@ pub struct DerivedStamp {
     pub source_hash: u64,
     /// Why no derived source is stored: the derivation's error or the gate's numbers.
     pub failure: Option<String>,
+    /// The mesh has no leaves, so no source is derived from it ([`SourceState::Leafless`]).
+    pub leafless: bool,
     /// The mesh's materials that sample its second uv set, which no Clade has: they draw wrong on it.
     pub second_uv: Vec<String>,
     /// The materials whose cut-out the cook could not read, and why: their leaves were taken as whole.
@@ -242,6 +246,9 @@ impl DerivedStamp {
         for file in &self.read {
             line("read ", &format!("{} {} {}", file.bytes, file.modified, file.path.display()));
         }
+        if self.leafless {
+            line("leafless ", "yes");
+        }
         if let Some(failure) = &self.failure {
             line("failed ", failure);
         }
@@ -259,7 +266,7 @@ impl DerivedStamp {
         let (mesh_bytes, mesh_modified) = (mesh.next()?.parse().ok()?, mesh.next()?.parse().ok()?);
         let mesh_hash = u64::from_str_radix(mesh.next()?, 16).ok()?;
         let source_hash = u64::from_str_radix(lines.next()?.strip_prefix("source ")?, 16).ok()?;
-        let (mut failure, mut second_uv, mut uncut, mut read) = (None, Vec::new(), Vec::new(), Vec::new());
+        let (mut failure, mut leafless, mut second_uv, mut uncut, mut read) = (None, false, Vec::new(), Vec::new(), Vec::new());
         for line in lines {
             match line.split_once(' ')? {
                 ("second-uv", material) => second_uv.push(material.to_owned()),
@@ -268,11 +275,12 @@ impl DerivedStamp {
                     let mut file = file.splitn(3, ' ');
                     read.push(ReadFile { bytes: file.next()?.parse().ok()?, modified: file.next()?.parse().ok()?, path: file.next()?.into() });
                 }
+                ("leafless", "yes") => leafless = true,
                 ("failed", reason) => failure = Some(reason.to_owned()),
                 _ => return None,
             }
         }
-        Some(Self { derive_revision, cook_revision, mesh_bytes, mesh_modified, mesh_hash, source_hash, failure, second_uv, uncut, read })
+        Some(Self { derive_revision, cook_revision, mesh_bytes, mesh_modified, mesh_hash, source_hash, failure, leafless, second_uv, uncut, read })
     }
 
     /// Whether this build's derivation and cook wrote it. A build that cannot derive (a game) takes what
@@ -301,6 +309,9 @@ pub enum SourceState {
     /// Deriving it failed, for the mesh, derivation and cook as they are now: the reason. Nothing is stored,
     /// and the Problems panel says so; it is tried again when the mesh or a revision changes.
     Failed(String),
+    /// The mesh has no leaves (nothing it draws is cut out or seen from both sides: a root, a bare vine), so it
+    /// is not made a Clade and stays ordinary geometry. Decided again when the mesh or its materials change.
+    Leafless,
 }
 
 /// The plant source of a mesh ([`source_for`]).
@@ -362,6 +373,7 @@ pub fn derived_state(project: &Path, mesh: &Path) -> SourceState {
     }
     match stamp.failure {
         Some(reason) => SourceState::Failed(reason),
+        None if stamp.leafless => SourceState::Leafless,
         None if engine_fs::virtual_fs::exists(&path).unwrap_or(false) => SourceState::Ready,
         None => SourceState::Missing,
     }
@@ -376,10 +388,11 @@ pub fn source_in(project: &Path, mesh: &Path, name: &str) -> PlantSourceFor {
     let state = derived_state(project, mesh);
     // What an earlier session found is said again in this one, without running it again.
     match &state {
-        SourceState::Failed(reason) => report_derivation(name, Some(reason), &[], &[]),
+        SourceState::Failed(reason) => report_derivation(name, Derivation { failure: Some(reason), ..Derivation::default() }),
+        SourceState::Leafless => report_derivation(name, Derivation { leafless: true, ..Derivation::default() }),
         SourceState::Ready => {
             let (second_uv, uncut) = read_stamp(&derived_path(project, mesh)).map_or_else(Default::default, |s| (s.second_uv, s.uncut));
-            report_derivation(name, None, &second_uv, &uncut);
+            report_derivation(name, Derivation { second_uv: &second_uv, uncut: &uncut, ..Derivation::default() });
         }
         _ => {}
     }
@@ -390,12 +403,12 @@ pub fn source_in(project: &Path, mesh: &Path, name: &str) -> PlantSourceFor {
 /// derived from the mesh (`.agents/CLADE_PERF_PLAN.md`, R4a). `None` without an open project.
 ///
 /// Cheap enough for the thread that makes a holder: it reads a stamp and the mesh's metadata. Every mesh
-/// has a source this way, so every plant has a Clade or a failure the Problems panel lists; there is no
-/// third outcome in which the mesh is quietly drawn in a Clade's place.
+/// has a source this way, a failure the Problems panel lists, or no leaves (listed there too); the mesh is
+/// never quietly drawn in a Clade's place.
 ///
 /// What a host does with each state: [`SourceState::Authored`] and [`SourceState::Ready`] load and prepare
 /// `path` as before; [`SourceState::Missing`] waits for [`derive`], then asks again; [`SourceState::Failed`]
-/// has no Clade (the finding is published here).
+/// and [`SourceState::Leafless`] have no Clade (the finding is published here).
 pub fn source_for(mesh_asset: &str) -> Option<PlantSourceFor> {
     let root = engine_state::get_project_path()?;
     let mesh = PathBuf::from(crate::components::mesh_source(&root, mesh_asset));
@@ -411,13 +424,28 @@ static SECOND_UV: std::sync::Mutex<std::collections::BTreeMap<String, Vec<String
 /// The materials of derived plants whose cut-out the cook could not read, by mesh name.
 static UNCUT: std::sync::Mutex<std::collections::BTreeMap<String, Vec<String>>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+/// The meshes without leaves a Clade was asked of, by name.
+static LEAFLESS: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
 /// The source name the findings are published under.
 pub const FINDINGS_SOURCE: &str = "Clade";
 
-/// Records how the derivation of the mesh named `name` ended and republishes the failures: an error a
-/// mesh, listed until that mesh derives. `second_uv`: the materials a derived plant draws wrong, a warning
-/// each mesh; `uncut`: the ones whose cut-out was not read, another.
-fn report_derivation(name: &str, failure: Option<&str>, second_uv: &[String], uncut: &[String]) {
+/// How the derivation of a mesh ended.
+#[derive(Clone, Copy, Default)]
+struct Derivation<'a> {
+    /// Why it has no Clade: an error, listed until that mesh derives.
+    failure: Option<&'a str>,
+    /// It has no leaves: a warning, as whoever asked for its Clade gets none.
+    leafless: bool,
+    /// The materials a derived plant draws wrong: a warning.
+    second_uv: &'a [String],
+    /// The materials whose cut-out was not read: a warning.
+    uncut: &'a [String],
+}
+
+/// Records how the derivation of the mesh named `name` ended and republishes the findings of every mesh.
+fn report_derivation(name: &str, ended: Derivation<'_>) {
+    let Derivation { failure, leafless, second_uv, uncut } = ended;
     use pulsar_findings::{Category, Finding, Severity};
     let mut failed = DERIVE_FAILURES.lock().unwrap_or_else(|e| e.into_inner());
     let changed = match failure {
@@ -434,7 +462,9 @@ fn report_derivation(name: &str, failure: Option<&str>, second_uv: &[String], un
     if !uncut.is_empty() {
         whole.insert(name.to_owned(), uncut.to_vec());
     }
-    if !changed && was == second_uv && was_uncut == uncut {
+    let mut bare = LEAFLESS.lock().unwrap_or_else(|e| e.into_inner());
+    let bare_changed = if leafless { bare.insert(name.to_owned()) } else { bare.remove(name) };
+    if !changed && !bare_changed && was == second_uv && was_uncut == uncut {
         return;
     }
     let findings = failed
@@ -460,6 +490,13 @@ fn report_derivation(name: &str, failure: Option<&str>, second_uv: &[String], un
                     "Its simpler levels are held to what the plant covers with its leaves whole, so it can look too thin or too dense from far. {}. Fix the material; the Clade is made again when its files change.",
                     materials.join(". ")
                 ))
+                .subject(name.clone())
+        }))
+        .chain(bare.iter().map(|name| {
+            Finding::new(format!("clade-leafless:{name}"), Category::Project, Severity::Warning, format!("{name} has no leaves, so it is not made a Clade: it stays ordinary geometry"))
+                .detail(
+                    "Nothing this mesh draws is cut out or seen from both sides, so there are no leaves to repeat or to thin. Place it as a mesh or in a mesh instance set, where it is drawn as ordinary geometry (with virtual geometry where that is on). In a foliage volume drawn with virtual geometry it is drawn by its impostor only, near ones too. If it does have leaves, give their material a cut-out, or make their material slot two-sided; to make a Clade of it as it is, put an authored plant source (.plantsrc) beside the mesh.",
+                )
                 .subject(name.clone())
         }))
         .collect();
@@ -506,38 +543,16 @@ mod deriving {
         triangle_material: Vec<u32>,
     }
 
-    /// The mesh as an instanced source: the builder's grouping (`helio_vg_build::group_parts`: connected
-    /// pieces fitted onto prototypes) handed to `from_mesh::source_from_mesh`. One source material a mesh
-    /// section, in order (a mesh without sections: one); a section is foliage when its imported surface is cut
-    /// out or seen from both sides. `surfaces`: each slot's ([`surfaces`]).
-    fn instanced(data: &MeshData<'_>, surfaces: &[Surface]) -> Result<Instanced, String> {
-        let stride = helio_vg_format::ATTR_STRIDE as usize;
-        let positions: Vec<[f32; 3]> = data.vertices.iter().map(|v| v.position).collect();
-        // The builder's attribute records (`helio_vg_format::attr_record`), as the virtual-geometry build feeds it.
-        let attributes: Vec<u8> = data.vertices.iter().flat_map(|v| helio_vg_format::attr_record(v.normal, v.tangent, v.bitangent_sign(), v.tex_coords0, v.lightmap_uv())).collect();
-        let indices = &data.indices[..data.indices.len() / 3 * 3];
-        let mut triangle_material = vec![0u32; indices.len() / 3];
+    /// Which source material each triangle of the mesh has, and the materials: one a mesh section, in order (a
+    /// mesh without sections: one); a section is foliage when its imported surface is cut out or seen from both
+    /// sides. `surfaces`: each slot's ([`surfaces`]).
+    fn materials_of(data: &MeshData<'_>, surfaces: &[Surface]) -> (Vec<u32>, Vec<SourceMaterial>) {
+        let mut triangle_material = vec![0u32; data.indices.len() / 3];
         for (section, s) in data.sections.iter().enumerate() {
             for material in triangle_material.iter_mut().skip((s.first_index / 3) as usize).take((s.index_count / 3) as usize) {
                 *material = section as u32;
             }
         }
-        let grouped = helio_vg_build::group_parts(
-            &helio_vg_build::MeshInput { positions: &positions, attributes: &attributes, attribute_stride: stride, indices, tri_material: &triangle_material },
-            &helio_vg_build::PartsOptions::plant_source(),
-        );
-        let grouping = from_mesh::Grouping {
-            instances: grouped.instances.iter().enumerate().map(|(i, instance)| (instance.proto, grouped.placement(i))).collect(),
-            prototypes: grouped.protos,
-            remainder: grouped.remainder,
-        };
-        let vertices: Vec<SourceVertex> = data
-            .vertices
-            .iter()
-            .zip(attributes.chunks_exact(stride))
-            .map(|(v, record)| SourceVertex { position: v.position, normal: helio_vg_format::VertexAttr::decode(record).map_or([0.0; 3], |a| a.normal), uv: v.tex_coords0 })
-            .collect();
-        let triangles: Vec<[u32; 3]> = indices.chunks_exact(3).map(|t| [t[0], t[1], t[2]]).collect();
         let material = |section: usize, slot: usize| {
             let (slot, drawn) = (data.slots.get(slot), surfaces.get(slot).cloned().unwrap_or_default());
             let surface = slot.map(|s| s.surface.clone()).unwrap_or_default();
@@ -558,6 +573,33 @@ mod deriving {
         } else {
             data.sections.iter().enumerate().map(|(i, s)| material(i, s.material_slot as usize)).collect()
         };
+        (triangle_material, materials)
+    }
+
+    /// The mesh as an instanced source: the builder's grouping (`helio_vg_build::group_parts`: connected
+    /// pieces fitted onto prototypes) handed to `from_mesh::source_from_mesh`, with [`materials_of`] the mesh.
+    fn instanced(data: &MeshData<'_>, triangle_material: Vec<u32>, materials: Vec<SourceMaterial>) -> Result<Instanced, String> {
+        let stride = helio_vg_format::ATTR_STRIDE as usize;
+        let positions: Vec<[f32; 3]> = data.vertices.iter().map(|v| v.position).collect();
+        // The builder's attribute records (`helio_vg_format::attr_record`), as the virtual-geometry build feeds it.
+        let attributes: Vec<u8> = data.vertices.iter().flat_map(|v| helio_vg_format::attr_record(v.normal, v.tangent, v.bitangent_sign(), v.tex_coords0, v.lightmap_uv())).collect();
+        let indices = &data.indices[..data.indices.len() / 3 * 3];
+        let grouped = helio_vg_build::group_parts(
+            &helio_vg_build::MeshInput { positions: &positions, attributes: &attributes, attribute_stride: stride, indices, tri_material: &triangle_material },
+            &helio_vg_build::PartsOptions::plant_source(),
+        );
+        let grouping = from_mesh::Grouping {
+            instances: grouped.instances.iter().enumerate().map(|(i, instance)| (instance.proto, grouped.placement(i))).collect(),
+            prototypes: grouped.protos,
+            remainder: grouped.remainder,
+        };
+        let vertices: Vec<SourceVertex> = data
+            .vertices
+            .iter()
+            .zip(attributes.chunks_exact(stride))
+            .map(|(v, record)| SourceVertex { position: v.position, normal: helio_vg_format::VertexAttr::decode(record).map_or([0.0; 3], |a| a.normal), uv: v.tex_coords0 })
+            .collect();
+        let triangles: Vec<[u32; 3]> = indices.chunks_exact(3).map(|t| [t[0], t[1], t[2]]).collect();
         let flat = FlatMesh { vertices: &vertices, triangles: &triangles, triangle_material: &triangle_material };
         let (source, stats) = from_mesh::source_from_mesh(&flat, materials, &grouping).map_err(|e| e.to_string())?;
         Ok(Instanced { source, stats, vertices, triangles, triangle_material })
@@ -688,16 +730,17 @@ mod deriving {
             tracing::warn!("clade: the failure of {name} is not recorded ({error}); it is derived again next session");
         }
         tracing::error!("clade: {name} has no derived Clade: {reason}");
-        report_derivation(name, Some(&reason), &[], &[]);
+        report_derivation(name, Derivation { failure: Some(&reason), ..Derivation::default() });
         reason
     }
 
     /// Derives the source of the mesh `data` (the file `mesh` of `project`, `mesh_hash` its bytes' hash), cooks
     /// it, measures the cook against the mesh with `gate`, and only if every camera is within the floor stores
     /// the source, its cooked plant (so the preparer does not cook it again), the cook's report and the
-    /// stamp. Anything else is [`SourceState::Failed`]: nothing stored, the reason in the stamp and in the
-    /// Problems panel, and returned.
-    pub fn derive_and_store(task: Option<&asset_preparation::TaskContext>, project: &Path, mesh: &Path, name: &str, data: &MeshData<'_>, mesh_hash: u64, gate: &Gate) -> Result<PathBuf, String> {
+    /// stamp. `None`: the mesh has no leaves ([`SourceState::Leafless`]), nothing but the stamp is stored.
+    /// Anything else is [`SourceState::Failed`]: nothing stored, the reason in the stamp and in the Problems
+    /// panel, and returned.
+    pub fn derive_and_store(task: Option<&asset_preparation::TaskContext>, project: &Path, mesh: &Path, name: &str, data: &MeshData<'_>, mesh_hash: u64, gate: &Gate) -> Result<Option<PathBuf>, String> {
         let phase = |text: &str| {
             if let Some(task) = task {
                 task.set_phase(text);
@@ -705,12 +748,23 @@ mod deriving {
         };
         let derived = derived_path(project, mesh);
         let (mesh_bytes, mesh_modified) = mesh_stat(mesh).unwrap_or((0, 0));
-        let mut stamp = DerivedStamp { derive_revision: DERIVE_REVISION, cook_revision: COOK_REVISION, mesh_bytes, mesh_modified, mesh_hash, source_hash: 0, failure: None, second_uv: second_uv_materials(project, data), uncut: Vec::new(), read: Vec::new() };
+        let mut stamp = DerivedStamp { derive_revision: DERIVE_REVISION, cook_revision: COOK_REVISION, mesh_bytes, mesh_modified, mesh_hash, source_hash: 0, failure: None, leafless: false, second_uv: second_uv_materials(project, data), uncut: Vec::new(), read: Vec::new() };
         let started = std::time::Instant::now();
         phase("Reading the materials' cut-outs");
         let surfaces = surfaces(project, data, &mut stamp);
+        let (triangle_material, materials) = materials_of(data, &surfaces);
+        // A cut-out that could not be read may be the leaves': such a mesh is derived as before, with its warning.
+        if stamp.uncut.is_empty() && !from_mesh::has_leaves(&triangle_material, &materials) {
+            stamp.leafless = true;
+            stamp.second_uv.clear();
+            remove_derived(&derived);
+            write_stamp(&derived, &stamp).map_err(|error| format!("{name}: that it has no leaves is not recorded ({error})"))?;
+            report_derivation(name, Derivation { leafless: true, ..Derivation::default() });
+            tracing::info!("clade: {name} has no leaves; it is not made a Clade and stays ordinary geometry");
+            return Ok(None);
+        }
         phase("Grouping the mesh into repeated pieces");
-        let Instanced { source, stats, vertices, triangles, triangle_material } = match instanced(data, &surfaces) {
+        let Instanced { source, stats, vertices, triangles, triangle_material } = match instanced(data, triangle_material, materials) {
             Ok(made) => made,
             Err(reason) => return Err(refuse(&derived, name, stamp, format!("The mesh could not be made a plant source: {reason}"))),
         };
@@ -761,7 +815,7 @@ mod deriving {
         if let Some(folder) = derived.parent() {
             engine_fs::disk_budget::enforce(folder, &CACHE);
         }
-        report_derivation(name, None, &stamp.second_uv, &stamp.uncut);
+        report_derivation(name, Derivation { second_uv: &stamp.second_uv, uncut: &stamp.uncut, ..Derivation::default() });
         tracing::info!(
             "clade: {name} derived in {:.1} s: {} triangles as {} prototypes and {} placements ({} stored), within the floor at all {} cameras -> {}",
             started.elapsed().as_secs_f32(),
@@ -772,7 +826,7 @@ mod deriving {
             measured.views.len(),
             derived.display()
         );
-        Ok(derived)
+        Ok(Some(derived))
     }
 
     fn run(task: &asset_preparation::TaskContext, project: &Path, mesh: &Path, name: &str) -> Result<(), String> {
@@ -782,12 +836,12 @@ mod deriving {
         let derived = derived_path(project, mesh);
         // The same mesh bytes under a new modification time: the stamp is brought up to date, nothing is made again.
         if let (Some(stamp), Some((mesh_bytes, mesh_modified))) = (read_stamp(&derived), mesh_stat(mesh)) {
-            if stamp.of_this_build() && stamp.mesh_hash == mesh_hash && stamp.read.iter().all(ReadFile::is_unchanged) && (stamp.failure.is_some() || engine_fs::virtual_fs::exists(&derived).unwrap_or(false)) {
+            if stamp.of_this_build() && stamp.mesh_hash == mesh_hash && stamp.read.iter().all(ReadFile::is_unchanged) && (stamp.failure.is_some() || stamp.leafless || engine_fs::virtual_fs::exists(&derived).unwrap_or(false)) {
                 let stamp = DerivedStamp { mesh_bytes, mesh_modified, ..stamp };
                 write_stamp(&derived, &stamp)?;
                 return match stamp.failure {
                     Some(reason) => {
-                        report_derivation(name, Some(&reason), &[], &[]);
+                        report_derivation(name, Derivation { failure: Some(&reason), ..Derivation::default() });
                         Err(reason)
                     }
                     None => Ok(()),
@@ -818,7 +872,7 @@ mod deriving {
     /// the mesh grouped into an instanced source, cooked, and held to the fidelity gate
     /// ([`derive_and_store`]). `None` for any other state. When the ticket answers, ask [`source_for`]
     /// again: [`SourceState::Ready`] is prepared and loaded like an authored source, and its cooked plant
-    /// is already stored.
+    /// is already stored; [`SourceState::Leafless`] has no Clade.
     ///
     /// A failed derivation is not queued again this session (the queue remembers the key) nor in the next
     /// (the stamp); it is tried again when the mesh, the derivation or the cook changes.
@@ -899,7 +953,7 @@ mod tests {
     fn stamp_of(mesh: &Path, failure: Option<&str>) -> DerivedStamp {
         let (mesh_bytes, mesh_modified) = mesh_stat(mesh).unwrap();
         let (derive_revision, cook_revision) = revisions();
-        DerivedStamp { derive_revision, cook_revision, mesh_bytes, mesh_modified, mesh_hash: 7, source_hash: 9, failure: failure.map(str::to_owned), second_uv: Vec::new(), uncut: Vec::new(), read: Vec::new() }
+        DerivedStamp { derive_revision, cook_revision, mesh_bytes, mesh_modified, mesh_hash: 7, source_hash: 9, failure: failure.map(str::to_owned), leafless: false, second_uv: Vec::new(), uncut: Vec::new(), read: Vec::new() }
     }
 
     fn write_stamp(derived: &Path, stamp: &DerivedStamp) {
@@ -927,10 +981,12 @@ mod tests {
 
     #[test]
     fn a_stamp_round_trips_and_anything_else_is_no_stamp() {
-        let ok = DerivedStamp { derive_revision: 3, cook_revision: 4, mesh_bytes: 1 << 40, mesh_modified: u128::from(u64::MAX) * 3, mesh_hash: 0xdead_beef_0000_0001, source_hash: 2, failure: None, second_uv: vec!["materials/leaf.material".into()], uncut: vec!["materials/leaf.material: it did not load (no such file)".into()], read: vec![ReadFile { path: "a folder/leaf.png".into(), bytes: 12, modified: 34 }] };
+        let ok = DerivedStamp { derive_revision: 3, cook_revision: 4, mesh_bytes: 1 << 40, mesh_modified: u128::from(u64::MAX) * 3, mesh_hash: 0xdead_beef_0000_0001, source_hash: 2, failure: None, leafless: false, second_uv: vec!["materials/leaf.material".into()], uncut: vec!["materials/leaf.material: it did not load (no such file)".into()], read: vec![ReadFile { path: "a folder/leaf.png".into(), bytes: 12, modified: 34 }] };
         assert_eq!(DerivedStamp::decode(&ok.encode()), Some(ok.clone()));
         let failed = DerivedStamp { source_hash: 0, failure: Some("outside the floor at 3 of 48 cameras; worst at yaw 45".into()), ..ok.clone() };
         assert_eq!(DerivedStamp::decode(&failed.encode()), Some(failed.clone()));
+        let bare = DerivedStamp { source_hash: 0, leafless: true, ..ok.clone() };
+        assert_eq!(DerivedStamp::decode(&bare.encode()), Some(bare));
         // A reason is one line, and bounded.
         let long = DerivedStamp { failure: Some(format!("first\nsecond {}", "x".repeat(5000))), ..ok.clone() };
         let text = long.encode();
@@ -1065,7 +1121,7 @@ mod tests {
             std::fs::write(&mesh, b"the mesh file").unwrap();
             let name = "trees/hazel.mesh (derive test)";
             let made = plant(5);
-            let derived = derive_and_store(None, &dir, &mesh, name, &made.data(), 11, &gate()).unwrap();
+            let derived = derive_and_store(None, &dir, &mesh, name, &made.data(), 11, &gate()).unwrap().expect("it has leaves");
             assert_eq!(derived, derived_path(&dir, &mesh));
             let bytes = std::fs::read(&derived).unwrap();
             let source = PlantSource::decode(&bytes).unwrap();
@@ -1083,6 +1139,43 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
         }
 
+        /// Bark only: no Clade, no failure, and it is said. A leaf material no triangle has does not make leaves.
+        #[test]
+        fn a_mesh_without_leaves_is_not_made_a_clade_until_it_has_some() {
+            let dir = scratch("leafless");
+            let mesh = dir.join("trees").join("root.mesh");
+            std::fs::write(&mesh, b"the mesh file").unwrap();
+            let name = "trees/root.mesh (leafless test)";
+            let listed = || LEAFLESS.lock().unwrap_or_else(|e| e.into_inner()).contains(name);
+            let leafy = plant(4);
+            let mut bare = plant(4);
+            bare.slots[1].surface = ImportedSurfaceMaterial::default();
+            bare.sections.push(MeshSection { first_index: bare.indices.len() as u32, index_count: 0, material_slot: 2 });
+            bare.slots.push(leafy.slots[1].clone());
+            // An earlier derivation's files go with it.
+            let derived = derive_and_store(None, &dir, &mesh, name, &leafy.data(), 11, &gate()).unwrap().expect("it has leaves");
+            let store = Store::of(&derived, Some(&dir));
+            assert!(derived.is_file() && store.beside.is_file() && !listed());
+            assert_eq!(derive_and_store(None, &dir, &mesh, name, &bare.data(), 12, &gate()), Ok(None));
+            assert!(!derived.exists() && !store.beside.exists());
+            let source = source_in(&dir, &mesh, name);
+            assert_eq!(source.state, SourceState::Leafless);
+            assert!(source.is_derived() && !source.is_stored());
+            assert!(listed() && derive_failure(name).is_none(), "said, and not as a failure");
+            assert!(derive(&dir, &source).is_none(), "not asked again while nothing changed");
+            // Seen from both sides is enough to be a leaf.
+            bare.slots[1].surface.double_sided = true;
+            derive_and_store(None, &dir, &mesh, name, &bare.data(), 13, &gate()).unwrap().expect("it has leaves");
+            assert_eq!(source_in(&dir, &mesh, name).state, SourceState::Ready);
+            assert!(!listed());
+            // An authored source is cooked whatever the mesh is.
+            write_stamp(&derived, &DerivedStamp { leafless: true, ..stamp_of(&mesh, None) });
+            assert_eq!(source_in(&dir, &mesh, name).state, SourceState::Leafless);
+            std::fs::write(mesh.with_extension(helio_clade_format::source::EXTENSION), b"authored").unwrap();
+            assert_eq!(source_in(&dir, &mesh, name).state, SourceState::Authored);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
         #[test]
         fn a_derived_cook_the_gate_refuses_is_not_stored_and_is_reported() {
             let dir = scratch("refuse");
@@ -1091,7 +1184,7 @@ mod tests {
             let name = "trees/alder.mesh (refuse test)";
             let made = plant(4);
             // An earlier derivation's files, of another mesh content.
-            let derived = derive_and_store(None, &dir, &mesh, name, &made.data(), 11, &gate()).unwrap();
+            let derived = derive_and_store(None, &dir, &mesh, name, &made.data(), 11, &gate()).unwrap().expect("it has leaves");
             let store = Store::of(&derived, Some(&dir));
             std::fs::write(&store.composed().beside, b"composed").unwrap();
             assert!(derived.is_file() && store.beside.is_file());
