@@ -85,8 +85,8 @@ fn mesh_impostor_draws_at(camera: Camera, radius: f32, distance_: f32, view_heig
 // neighbouring instances do not dissolve in step.
 fn mesh_dissolve_key(center: vec3<f32>) -> u32 {
     var h = bitcast<u32>(center.x) * 0x9e3779b1u;
-    h = (h ^ (h >> 15u)) * 0x85ebca6bu ^ bitcast<u32>(center.y);
-    h = (h ^ (h >> 13u)) * 0xc2b2ae35u ^ bitcast<u32>(center.z);
+    h = ((h ^ (h >> 15u)) * 0x85ebca6bu) ^ bitcast<u32>(center.y);
+    h = ((h ^ (h >> 13u)) * 0xc2b2ae35u) ^ bitcast<u32>(center.z);
     h = h * 0x9e3779b1u;
     return (h ^ (h >> 16u)) & 0xffffu;
 }
