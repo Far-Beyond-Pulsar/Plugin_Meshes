@@ -7,9 +7,16 @@
 mod common;
 
 use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
 
 use common::{bounds_of, build, SynthDag};
-use helio_core::{CommandRecorder, GpuCameraUniforms};
+use helio_core::graph::ResourceBuilder;
+use helio_core::resource_keys::DEPTH_TEXTURE;
+use helio_core::{
+    CommandRecorder, GpuCameraUniforms, PassContext, RenderGraph, RenderPass, ResourceKey, ResourceRegistry,
+    SceneBufferProjection, SceneInput,
+};
+use helio_frame_api::depth::HIZ;
 use helio_pass_vg_bvh::gpu_types::{GpuBvhHeader, GpuBvhNode, NODE_LEAF_BIT};
 use helio_pass_vg_cull::reference::{choose_bin, select_clusters, RefBox, RefInstance, RefView};
 use helio_pass_vg_cull::{
@@ -3202,6 +3209,159 @@ fn a_two_pass_run_over_current_depth_defers_replays_and_drops_what_a_pyramid_hid
     seeded_begin(&g, &mut one, &inputs);
     let p0 = seeded_phase(&g, &mut one, &r, &inputs, Some(&hides_nothing), None, 0);
     assert_eq!(p0.items, want, "one phase: everything not hidden is drawn at once");
+}
+
+/// Takes the frame's depth pyramid out of the graph.
+struct PyramidProbe(Arc<Mutex<Option<wgpu::TextureView>>>);
+
+impl RenderPass for PyramidProbe {
+    fn name(&self) -> &'static str {
+        "PyramidProbe"
+    }
+    fn declare_resources(&self, builder: &mut ResourceBuilder) {
+        builder.read(HIZ);
+    }
+    fn render_pass_descriptor<'a>(
+        &'a self,
+        _: &'a wgpu::TextureView,
+        _: &'a wgpu::TextureView,
+        _: &'a ResourceRegistry<'a>,
+    ) -> Option<wgpu::RenderPassDescriptor<'a>> {
+        None
+    }
+    fn execute(&mut self, ctx: &mut PassContext) -> helio_core::Result<()> {
+        *self.0.lock().unwrap() = ctx.resource_pool.get_texture(HIZ).map(|t| t.create_view(&Default::default()));
+        Ok(())
+    }
+}
+
+/// The same camera and the same scene rows every frame.
+struct StillView {
+    device: Arc<wgpu::Device>,
+    queue: Arc<wgpu::Queue>,
+    camera_buffer: wgpu::Buffer,
+    camera: GpuCameraUniforms,
+    buffers: SceneBufferProjection,
+    frame: u64,
+}
+
+impl SceneInput for StillView {
+    fn device(&self) -> &Arc<wgpu::Device> {
+        &self.device
+    }
+    fn queue(&self) -> &Arc<wgpu::Queue> {
+        &self.queue
+    }
+    fn frame_count(&self) -> u64 {
+        self.frame
+    }
+    fn camera(&self) -> &wgpu::Buffer {
+        &self.camera_buffer
+    }
+    fn camera_data(&self) -> &GpuCameraUniforms {
+        &self.camera
+    }
+    fn camera_generation(&self) -> u64 {
+        1
+    }
+    fn scene_buffers(&self) -> &SceneBufferProjection {
+        &self.buffers
+    }
+    fn world_origin(&self) -> glam::DVec3 {
+        glam::DVec3::ZERO
+    }
+}
+
+/// A wall in front of the scene is drawn once its pages arrive, while neither the camera nor the
+/// scene's rows change: from the next frame on the early phase puts off what the wall covers. (A
+/// pyramid kept from before drew all of it, for as long as the view stood still.)
+#[test]
+fn in_a_still_view_the_early_phase_hides_what_arrived_surfaces_cover() {
+    let Some(g) = gpu() else {
+        eprintln!("skipping vg-cull GPU test: no adapter");
+        return;
+    };
+    let s = two_instances(false);
+    let r = upload(&g, &s);
+    let v = set_camera(&g, &r, [31.0, 0.0, 400.0]);
+    let (want, _) = expected(&s, &v, 2.0, VgMode::Auto);
+    assert!(!want.is_empty());
+
+    let target = |format, usage| {
+        g.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("still view"),
+            size: wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: usage | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        })
+    };
+    let color = target(wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureUsages::empty());
+    let depth = target(wgpu::TextureFormat::Depth32Float, wgpu::TextureUsages::COPY_SRC);
+    let (color_view, depth_view) = (color.create_view(&Default::default()), depth.create_view(&Default::default()));
+    // What the frame's raster leaves in the depth: the sky, or the wall over all of it.
+    let draw = |wall: bool| {
+        let mut encoder = g.device.create_command_encoder(&Default::default());
+        drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("still view depth"),
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(if wall { 1.0 } else { 0.0 }),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        }));
+        g.queue.submit([encoder.finish()]);
+    };
+
+    let (device, queue) = (Arc::new(g.device.clone()), Arc::new(g.queue.clone()));
+    let pyramid = Arc::new(Mutex::new(None));
+    let mut graph = RenderGraph::new(&device, &queue);
+    graph.add_pass(Box::new(helio_pass_hiz::HiZBuildPass::new(&device, &queue, W, H)));
+    graph.add_pass(Box::new(PyramidProbe(Arc::clone(&pyramid))));
+    graph.lock(W, H);
+    let mut view = StillView {
+        device,
+        queue,
+        camera_buffer: r.camera.clone(),
+        camera: bytemuck::Zeroable::zeroed(),
+        buffers: SceneBufferProjection::default(),
+        frame: 0,
+    };
+
+    let inputs = seeded_inputs(&r, None);
+    let mut core = VgCullCore::new(&g.device, two_pass_config());
+    let (before_run, with_wall) = (hiz_texture(&g, 0.0), hiz_texture(&g, 1.0));
+    draw(false);
+    // The wall's pages arrive in frame 5: that frame draws it.
+    for frame in 0..8u64 {
+        let wall = frame >= 5;
+        view.frame = frame;
+        let mut registry = ResourceRegistry::empty();
+        registry.write(ResourceKey::<&wgpu::Texture>::new(DEPTH_TEXTURE), &depth, "test");
+        graph.execute_with_registry(&view, &color_view, &depth_view, &mut registry).expect("frame");
+        let last = pyramid.lock().unwrap().clone().expect("the frame's pyramid");
+
+        seeded_begin(&g, &mut core, &inputs);
+        let early = seeded_phase(&g, &mut core, &r, &inputs, Some(&before_run), Some(&last), 0);
+        let now = if wall { &with_wall } else { &before_run };
+        seeded_phase(&g, &mut core, &r, &inputs, Some(now), None, 1);
+        match frame {
+            0 => {}
+            1..=5 => assert_eq!(early.items, want, "frame {frame}: nothing in front in the last frame"),
+            _ => assert!(early.items.is_empty(), "frame {frame}: {} clusters behind the wall drawn early", early.items.len()),
+        }
+        if frame == 6 {
+            assert!(early.state[stats_index(stats::DEFERRED)] > 0, "put off, not dropped");
+        }
+        draw(wall);
+    }
 }
 
 /// A seeded run's rows are a query's result, in another order every frame: its visibility and
