@@ -25,7 +25,7 @@
 
 use crate::acceptance::Acceptance;
 use crate::fidelity::{Camera, Material, Placement, Plant, Proto, Vertex, V3};
-use crate::picture::Reference;
+use crate::picture::{Cut, Cutout, Reference};
 use crate::piece::{forms, Form};
 use crate::report::{CookReport, LevelReport, PieceKind, PieceReport, Verdict};
 use rayon::prelude::*;
@@ -202,12 +202,13 @@ pub fn cook(plant: &Plant, foliage: &[bool]) -> Cooked {
 
 /// [`cook`] with explicit options.
 pub fn cook_with(plant: &Plant, foliage: &[bool], opts: &CookOptions) -> Cooked {
+    let masks = Cutout::of(&plant.materials);
     let results: Vec<(Vec<Rep>, PieceShape)> = plant
         .protos
         .par_iter()
         .map(|p| {
             let leaf = |m: &u32| foliage.get(*m as usize).copied().unwrap_or(false);
-            cook_piece(p, p.tri_material.iter().any(leaf), p.tri_material.iter().all(leaf), opts)
+            cook_piece(p, p.tri_material.iter().any(leaf), p.tri_material.iter().all(leaf), opts, &masks)
         })
         .collect();
     let (chains, shapes) = results.into_iter().unzip();
@@ -265,20 +266,31 @@ pub fn drawn_positions(p: &Proto, shape: &PieceShape, rep_grow: f32, rep_widen: 
 /// One piece's level chain and shape (`leafy`: it holds foliage, `sheet`: nothing else). With an
 /// acceptance, a level is kept where its drawn coverage passes, from the pixel size on that it does
 /// ([`crate::picture`]), when no coarser one passes from as near.
-fn cook_piece(p: &Proto, leafy: bool, sheet: bool, opts: &CookOptions) -> (Vec<Rep>, PieceShape) {
-    let (chain, shape, _) = cook_piece_reported(p, leafy, sheet, opts);
+fn cook_piece(p: &Proto, leafy: bool, sheet: bool, opts: &CookOptions, masks: &[Option<Cutout>]) -> (Vec<Rep>, PieceShape) {
+    let (chain, shape, _) = cook_piece_reported(p, leafy, sheet, opts, masks);
     (chain, shape)
 }
 
 /// [`cook_piece`], with every level built and the verdict on it ([`crate::report`]).
-fn cook_piece_reported(p: &Proto, leafy: bool, sheet: bool, opts: &CookOptions) -> (Vec<Rep>, PieceShape, Vec<LevelReport>) {
+fn cook_piece_reported(p: &Proto, leafy: bool, sheet: bool, opts: &CookOptions, masks: &[Option<Cutout>]) -> (Vec<Rep>, PieceShape, Vec<LevelReport>) {
     let (centre, radius) = bounds(p);
     let tube = if leafy { 0.0 } else { tube_radius(p) };
     let shape = PieceShape { centre, radius, tube_radius: tube, offset_radius: offset_radius(p, tube), needle_axis: if leafy { needle_axis(p) } else { None } };
     let mut chain = vec![Rep { proto: p.clone(), error: 0.0, grow: 1.0, widen: 1.0 }];
     let mut report = vec![LevelReport { triangles: p.tris.len() as u32, error: 0.0, grow: 1.0, widen: 1.0, verdict: Verdict::Authored }];
     let mut forms = forms(p, &shape, leafy, leafy && sheet);
-    let picture = opts.acceptance.and_then(|_| Reference::of_piece(p, thinnest(p, tube)));
+    if leafy && p.tri_material.iter().any(|&m| masks.get(m as usize).is_some_and(Option::is_some)) {
+        // A form was grown to the piece's area; what is seen is what the cut-out leaves of each.
+        let kept = Cut { form: p, masks }.kept();
+        for f in &mut forms {
+            let verts: Vec<Vertex> = p.verts.iter().chain(&f.own).copied().collect();
+            let own = Cut { form: &Proto { verts, tris: f.tris.clone(), tri_material: f.tri_material.clone() }, masks }.kept();
+            let by = (kept / own.max(1e-3)).sqrt().clamp(0.5, 2.0);
+            f.grow *= by;
+            f.moved = f.moved.max((f.grow - 1.0).abs() * radius);
+        }
+    }
+    let picture = opts.acceptance.and_then(|_| Reference::of_piece(p, thinnest(p, tube), masks));
     // Every form judged on its picture: its error, and the verdict.
     let judge = |f: &Form| -> (f32, Verdict) {
         match (opts.acceptance, &picture) {
@@ -287,10 +299,10 @@ fn cook_piece_reported(p: &Proto, leafy: bool, sheet: bool, opts: &CookOptions) 
             _ if f.moved <= 0.0 => (0.0, Verdict::Exact),
             (Some(a), Some(picture)) => {
                 let verts: Vec<Vertex> = p.verts.iter().chain(&f.own).copied().collect();
-                let form = Proto { verts, tris: f.tris.clone(), tri_material: Vec::new() };
+                let form = Proto { verts, tris: f.tris.clone(), tri_material: f.tri_material.clone() };
                 let drawn = drawn_positions(&form, &shape, f.grow, f.widen);
                 let drawn = Proto { verts: form.verts.iter().zip(drawn).map(|(v, p)| Vertex { p, ..*v }).collect(), ..form };
-                match picture.nearest(&drawn, |c| c.accepted(&a)) {
+                match picture.nearest(&Cut { form: &drawn, masks }, |c| c.accepted(&a)) {
                     // Passing at the smallest pixel measured, it passes nearer too as far as its surface moved
                     // by less than the pixel error there.
                     (Some(at), _) if Some(at.pixel) == picture.finest() => ((a.pixel_error * at.pixel).min(f.moved), Verdict::Accepted(at.coverage)),
@@ -367,7 +379,8 @@ fn piece_kind(p: &Proto, shape: &PieceShape, foliage: &[bool]) -> PieceKind {
 /// 10: the plant's twig width chosen at cook where the setting's fails a 25% view.
 /// 11: a strip of bark that does not close around an axis is no tube.
 /// 12: an exponent the tuning views cannot measure stays 1.
-pub const COOK_REVISION: u32 = 12;
+/// 13: a leaf's levels are grown to and judged on what its cut-out leaves of it, where the host has the textures.
+pub const COOK_REVISION: u32 = 13;
 
 /// The cook options' hash stored in a `.clade`: the stored file is always cooked with
 /// [`CookOptions::DEFAULT`] (a change of the defaults bumps [`COOK_REVISION`]); thinning and the
@@ -405,13 +418,14 @@ pub fn cook_asset_reported(src: &helio_clade_format::source::PlantSource, source
 }
 
 /// [`cook_asset_reported`] for a host that has the plant's textures: `materials` (by the source's material
-/// index) are what the plant's tuning is measured with, cut-outs included, so what a leaf's mask hides counts
-/// for nothing.
+/// index) are what the leaves' levels and the plant's tuning are measured with, cut-outs included, so what a
+/// leaf's mask hides counts for nothing.
 pub fn cook_asset_drawn(src: &helio_clade_format::source::PlantSource, source_hash: u64, opts: &CookOptions, materials: Vec<Material>) -> (helio_clade_format::cooked::Clade, CookReport) {
     use helio_clade_format::cooked::{CookedLevel, CookedMesh, Clade};
     use helio_clade_format::source::{MaterialRole, Piece, Prototype, SourceVertex};
     let foliage: Vec<bool> = src.materials.iter().map(|m| m.role == MaterialRole::Foliage).collect();
     let is_leafy = |p: &Proto| p.tri_material.iter().any(|&m| foliage.get(m as usize).copied().unwrap_or(false));
+    let masks = Cutout::of(&materials);
     // Source mesh -> the meshes it becomes.
     let mut pieces: Vec<Proto> = Vec::new();
     let mut map: Vec<Vec<u32>> = Vec::with_capacity(src.meshes.len());
@@ -439,7 +453,7 @@ pub fn cook_asset_drawn(src: &helio_clade_format::source::PlantSource, source_ha
             }).collect());
         }
     }
-    let cooked: Vec<(Vec<Rep>, PieceShape, Vec<LevelReport>)> = pieces.par_iter().map(|p| cook_piece_reported(p, is_leafy(p), p.tri_material.iter().all(|&m| foliage.get(m as usize).copied().unwrap_or(false)), opts)).collect();
+    let cooked: Vec<(Vec<Rep>, PieceShape, Vec<LevelReport>)> = pieces.par_iter().map(|p| cook_piece_reported(p, is_leafy(p), p.tri_material.iter().all(|&m| foliage.get(m as usize).copied().unwrap_or(false)), opts, &masks)).collect();
     let mut source_mesh = vec![0u32; pieces.len()];
     for (m, ids) in map.iter().enumerate() {
         for &id in ids {
@@ -839,6 +853,37 @@ pub fn triangles_by_role(plant: &Plant, foliage: &[bool]) -> (u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A round card whose texture keeps only a narrower disc: its levels are cut by the same texture, so what
+    /// they show is the disc, not the card.
+    #[test]
+    fn a_leaf_s_levels_show_what_its_cut_out_leaves() {
+        use crate::fidelity::Texture;
+        let side = 64u32;
+        let disc = |x: u32, y: u32| (x as f32 + 0.5 - 32.0).hypot(y as f32 + 0.5 - 32.0) < 22.0;
+        let texels = (0..side * side).map(|i| [0.2, 0.5, 0.1, f32::from(u8::from(disc(i % side, i / side)))]).collect();
+        let material = Material { albedo: Some(Texture { w: side, h: side, texels }), alpha_cutoff: Some(0.5), ..Material::default() };
+        let n = 24u32;
+        let mut card = Proto::default();
+        let vertex = |x: f32, y: f32| Vertex { p: [x, y, 0.0], n: [0.0, 0.0, 1.0], uv: [0.5 + 0.5 * x, 0.5 + 0.5 * y] };
+        card.verts.push(vertex(0.0, 0.0));
+        card.verts.extend((0..n).map(|i| { let a = i as f32 / n as f32 * std::f32::consts::TAU; vertex(a.cos(), a.sin()) }));
+        card.tris = (0..n).map(|i| [0, 1 + i, 1 + (i + 1) % n]).collect();
+        card.tri_material = vec![0; n as usize];
+        let masks = Cutout::of(&[material]);
+        let shown = |p: &Proto, grow: f32| Cut { form: p, masks: &masks }.kept() * area(p, &p.tris) * grow * grow;
+        let (chain, _) = cook_piece(&card, true, true, &CookOptions { acceptance: None, tune_plant: false }, &masks);
+        assert!(chain.len() > 1);
+        let full = shown(&chain[0].proto, 1.0);
+        assert!((full / (std::f32::consts::PI * (22.0f32 / 32.0).powi(2)) - 1.0).abs() < 0.05, "{full}");
+        for level in &chain[1..] {
+            let ratio = shown(&level.proto, level.grow) / full;
+            assert!((ratio - 1.0).abs() < 0.02, "{} triangles show {ratio}", level.proto.tris.len());
+        }
+        // Without the texture the same card is its whole area.
+        let (plain, _) = cook_piece(&card, true, true, &CookOptions { acceptance: None, tune_plant: false }, &[]);
+        assert!(plain[1..].iter().all(|l| (area(&l.proto, &l.proto.tris) * l.grow * l.grow / area(&card, &card.tris) - 1.0).abs() < 0.02));
+    }
 
     fn leaf() -> Proto {
         let v = |x: f32, y: f32| Vertex { p: [x, y, 0.0], n: [0.0, 0.0, 1.0], uv: [0.0; 2] };
