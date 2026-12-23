@@ -322,8 +322,12 @@ impl InstancedMeshHost {
                     continue;
                 }
                 match write {
-                    Write::Want(want) => drop(scene.world.insert(entity, OwnedGeometryWants(vec![want]))),
-                    Write::Placements(placements) => drop(scene.world.insert(entity, InstancedMeshPlacements(placements))),
+                    Write::Want(want) => {
+                        scene.world.insert(entity, OwnedGeometryWants(vec![want]));
+                    }
+                    Write::Placements(placements) => {
+                        scene.world.insert(entity, InstancedMeshPlacements(placements));
+                    }
                     Write::Nothing => {
                         scene.world.remove::<OwnedGeometryWants>(entity);
                         scene.world.remove::<InstancedMeshPlacements>(entity);

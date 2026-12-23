@@ -79,6 +79,7 @@ pub(crate) struct NearInstances {
 
 impl NearInstances {
     /// Slots held.
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.rows.len()
     }

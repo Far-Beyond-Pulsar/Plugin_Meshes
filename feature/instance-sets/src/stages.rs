@@ -115,7 +115,7 @@ pub(crate) fn grown(held: u32, asked: u32, limit: u32) -> u32 {
 /// The most rows of `bytes` each one binding holds.
 pub(crate) fn rows_bound(device: &wgpu::Device, bytes: u64) -> u32 {
     let limits = device.limits();
-    let most = limits.max_buffer_size.min(limits.max_storage_buffer_binding_size as u64);
+    let most = limits.max_buffer_size.min(limits.max_storage_buffer_binding_size);
     u32::try_from(most / bytes).unwrap_or(u32::MAX)
 }
 

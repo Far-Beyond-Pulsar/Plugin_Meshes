@@ -9,7 +9,12 @@
 // frustum reaches, laid out as one indexed draw a section. Everything here is
 // written anew for each face.
 //
-//   cs_cells -> cs_args -> cs_instances -> cs_args -> cs_layout -> cs_entries
+//   cs_cells -> cs_args -> cs_measure -> cs_cut -> cs_instances -> cs_args -> cs_layout -> cs_entries
+//
+// A face draws `triangles` at most. `cs_measure` adds its casters' triangles up by
+// how wide they are on it, `cs_cut` finds the width from which on they fit, and
+// `cs_instances` leaves out what is narrower: the smallest go, in one pass, and
+// the same ones whenever the same face is drawn.
 
 struct Face {
     origin: vec3<f32>,
@@ -29,8 +34,7 @@ struct Face {
     min_texels_local: f32,
     // The most triangles, in units of `TRIANGLE_UNIT`.
     triangles: u32,
-    // 1: over its budget, `min_texels` is raised.
-    thinned: u32,
+    _pad: u32,
 }
 
 const TRIANGLE_UNIT: u32 = 64u;
@@ -46,6 +50,13 @@ const W_ENTRIES_ASKED: u32 = 11u;
 const W_LOST: u32 = 12u;
 const W_OVER_BUDGET: u32 = 13u;
 const W_LEFT_OUT: u32 = 14u;
+// The first class of widths that is drawn; 0: all are.
+const W_CUT: u32 = 15u;
+// The triangles of each class of widths, in units of `TRIANGLE_UNIT`, start here.
+const W_CLASSES: u32 = 16u;
+
+// Classes of widths, eight an octave from 1/16 texel up.
+const CLASSES: u32 = 128u;
 
 @group(0) @binding(0) var<uniform> params: Face;
 @group(0) @binding(1) var<storage, read> shadow_matrices: array<LightMatrix>;
@@ -85,15 +96,22 @@ fn in_face(m: mat4x4<f32>, b: MeshSetBox) -> bool {
     return true;
 }
 
-// Whether something `width` wide around `at` is too small to leave a mark on the face.
-fn too_small(width: f32, at: vec3<f32>, radius: f32) -> bool {
+// The texels of the face something `width` wide around `at` spans.
+fn texels_of(width: f32, at: vec3<f32>, radius: f32) -> f32 {
     let m = shadow_matrices[params.face].mat;
     let along = vec3<f32>(m[0][3], m[1][3], m[2][3]);
     if dot(along, along) <= 1e-12 {
-        return width < params.min_texels * shadow_texel_world(params.face, vec3<f32>(0.0));
+        return width / max(shadow_texel_world(params.face, vec3<f32>(0.0)), 1e-9);
     }
     // A local light's texel grows with the distance: taken at the nearest point.
-    return width < params.min_texels_local * shadow_texel_world(params.face, at - normalize(along) * radius);
+    return width / max(shadow_texel_world(params.face, at - normalize(along) * radius), 1e-9);
+}
+
+// Whether something that wide is too small to leave a mark on the face.
+fn too_small(texels: f32) -> bool {
+    let m = shadow_matrices[params.face].mat;
+    let along = vec3<f32>(m[0][3], m[1][3], m[2][3]);
+    return texels < select(params.min_texels_local, params.min_texels, dot(along, along) <= 1e-12);
 }
 
 fn casts(s: MeshSetRow) -> bool {
@@ -120,10 +138,7 @@ fn cs_cells(@builtin(global_invocation_id) gid: vec3<u32>) {
     let world = mesh_set_box_under(m, local);
     if s.draw_distance > 0.0 && mesh_set_box_distance(world, params.eye) > s.draw_distance { return; }
     let widest = 2.0 * length(cell.reach) * length(max(abs(s.mesh_min), abs(s.mesh_max))) * mesh_set_stretch(m);
-    if too_small(widest, world.middle, length(world.half_size)) {
-        if params.thinned != 0u { atomicAdd(&work[W_LEFT_OUT], cell.count); }
-        return;
-    }
+    if too_small(texels_of(widest, world.middle, length(world.half_size))) { return; }
     let slot = atomicAdd(&work[W_KEPT_CELLS], 1u);
     if slot < arrayLength(&kept_cells) { kept_cells[slot] = id; }
 }
@@ -140,32 +155,76 @@ fn cs_args() {
     dispatch_over(W_ENTRIES, (min(atomicLoad(&work[W_KEPT]), params.instances) + GROUP - 1u) / GROUP);
 }
 
-@compute @workgroup_size(64)
-fn cs_instances(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
+struct Caster {
+    // Whether it reaches the face at all.
+    held: bool,
+    record: u32,
+    owner: u32,
+    group: u32,
+    // In units of `TRIANGLE_UNIT`.
+    triangles: u32,
+    // Its class of widths. It counts for a quarter to all of its width, by its own
+    // random value: of pieces of one size some are left out, not all or none.
+    class_at: u32,
+}
+
+fn caster(group: vec3<u32>, lane: u32) -> Caster {
+    var out: Caster;
     let at = group.y * MAX_GROUPS + group.x;
-    if at >= atomicLoad(&work[W_KEPT_CELLS]) || at >= arrayLength(&kept_cells) { return; }
+    if at >= atomicLoad(&work[W_KEPT_CELLS]) || at >= arrayLength(&kept_cells) { return out; }
     let cell = cells[kept_cells[at]];
     let record = cell.first + lane;
-    if lane >= cell.count || record >= arrayLength(&records) { return; }
+    if lane >= cell.count || record >= arrayLength(&records) { return out; }
     let s = sets[cell.owner];
     let placed = records[record];
     let m = mesh_set_object(s.object, params.origin) * mesh_record_matrix(placed);
     let mesh = mesh_set_mesh_box(s);
-    if !in_face(m, mesh) { return; }
+    if !in_face(m, mesh) { return out; }
     let world = mesh_set_box_under(m, mesh);
     let radius = length(world.half_size);
-    if s.draw_distance > 0.0 && distance(world.middle, params.eye) >= s.draw_distance { return; }
-    // Over the budget a caster counts for a quarter to all of its width, by its own random value:
-    // among pieces of one size some go at a time, not all at once.
-    var width = 2.0 * radius;
-    if params.thinned != 0u { width *= 0.25 + 0.75 * f32(mesh_record_random(placed)) / 255.0; }
-    if too_small(width, world.middle, radius) {
-        if params.thinned != 0u { atomicAdd(&work[W_LEFT_OUT], 1u); }
+    if s.draw_distance > 0.0 && distance(world.middle, params.eye) >= s.draw_distance { return out; }
+    let texels = texels_of(2.0 * radius, world.middle, radius);
+    if too_small(texels) { return out; }
+    let counted = texels * (0.25 + 0.75 * f32(mesh_record_random(placed)) / 255.0);
+    let octave = log2(clamp(counted, 0.0625, 4096.0)) + 4.0;
+    return Caster(true, record, cell.owner, s.group, min(s.triangles / TRIANGLE_UNIT + 1u, 1u << 17u),
+        min(u32(octave * 8.0), CLASSES - 1u));
+}
+
+@compute @workgroup_size(64)
+fn cs_measure(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
+    let c = caster(group, lane);
+    if c.held { atomicAdd(&work[W_CLASSES + c.class_at], c.triangles); }
+}
+
+@compute @workgroup_size(1)
+fn cs_cut() {
+    let most = params.triangles;
+    var held = 0u;
+    var cut = 0u;
+    for (var i = CLASSES; i > 0u; i--) {
+        let own = atomicLoad(&work[W_CLASSES + i - 1u]);
+        // The widest class is drawn whatever it holds: `cs_instances` stops at the budget.
+        if held > 0u && own > most - min(held, most) {
+            cut = i;
+            break;
+        }
+        held += min(own, most);
+    }
+    atomicStore(&work[W_CUT], cut);
+}
+
+@compute @workgroup_size(64)
+fn cs_instances(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
+    let c = caster(group, lane);
+    if !c.held { return; }
+    if c.class_at < atomicLoad(&work[W_CUT]) {
+        atomicAdd(&work[W_LEFT_OUT], 1u);
         return;
     }
-    let triangles = min(s.triangles / TRIANGLE_UNIT + 1u, 1u << 17u);
+    // Counted before it is held against the budget: the sum of a face that fits is exact.
     if atomicLoad(&work[W_TRIANGLES]) >= params.triangles
-        || atomicAdd(&work[W_TRIANGLES], triangles) >= params.triangles {
+        || atomicAdd(&work[W_TRIANGLES], c.triangles) >= params.triangles {
         atomicAdd(&work[W_OVER_BUDGET], 1u);
         return;
     }
@@ -174,9 +233,9 @@ fn cs_instances(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocati
         atomicAdd(&work[W_LOST], 1u);
         return;
     }
-    kept[slot] = vec2<u32>(record, cell.owner);
-    atomicAdd(&lists[s.group][0], 1u);
-    atomicStore(&lists[s.group][3], cell.owner);
+    kept[slot] = vec2<u32>(c.record, c.owner);
+    atomicAdd(&lists[c.group][0], 1u);
+    atomicStore(&lists[c.group][3], c.owner);
 }
 
 var<workgroup> scan: array<u32, 256>;

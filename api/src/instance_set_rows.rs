@@ -154,11 +154,12 @@ pub struct MeshSetReport {
     pub lost: u32,
     /// Classic instances past the triangle budget.
     pub over_budget: u32,
-    /// Shadow casters past theirs, with the smallest caster at its largest.
+    /// Shadow casters past theirs though only the widest were left.
     pub shadow_lost: u32,
-    /// Shadow-map texels under which a caster is left out to hold that budget; 0: it holds without.
+    /// Shadow-map texels under which the face that leaves most casters out leaves them out to
+    /// hold that budget; 0: every face holds without.
     pub shadow_texels: u32,
-    /// Casters that leaves out of the face it leaves most out of.
+    /// How many that face leaves out.
     pub shadow_left_out: u32,
 }
 

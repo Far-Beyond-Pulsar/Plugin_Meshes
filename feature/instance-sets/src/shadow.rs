@@ -19,7 +19,6 @@ use helio_mesh_api::{
     MESH_SET_DRAWS, MESH_SET_RECORDS, MESH_VERTICES, OWNED_GEOMETRY_SECTIONS,
 };
 use helio_pass_gbuffer::depth_material::DepthMaterialBindings;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::stages::{self, dispatch, grown, layout, numbered, storage, Counters, Groups, Slot};
@@ -51,8 +50,7 @@ struct Face {
     min_texels: f32,
     min_texels_local: f32,
     triangles: u32,
-    /// Whether the face is over its budget ([`MeshSetShadowPass::coarser`]).
-    thinned: u32,
+    _pad: u32,
 }
 
 const _: () = assert!(std::mem::size_of::<Face>() == 64);
@@ -67,6 +65,9 @@ mod word {
     pub const LOST: usize = 12;
     pub const OVER_BUDGET: usize = 13;
     pub const LEFT_OUT: usize = 14;
+    pub const CUT: usize = 15;
+    /// Classes of widths after the counters (`CLASSES` of the shader).
+    pub const CLASSES: usize = 128;
     pub const COUNT: usize = 16;
 }
 
@@ -78,16 +79,13 @@ const MAX_FACES: usize = 32;
 const STATIC_BIT: u32 = 2;
 /// The kinds a caster leaves out ([`helio_light_api::ShadowResident::flags`]): static ones.
 const SKIPS_STATIC: u32 = 16;
-/// The most triangles the faces of one frame draw together, by the most of one face
-/// ([`MeshSetLink::shadow_triangles`]). They are one submission: past some length of
-/// it the device is lost.
-const FACES_AT_MOST: u32 = 4;
-/// Texels of a local light's face a caster has to span. A sun face over its
-/// budget starts from the same width: its own setting may be 0.
+/// Texels a side from which on a face may draw all the triangles one may
+/// ([`MeshSetLink::shadow_triangles`]). A smaller one draws less by its area, and no
+/// less than a quarter: so the lights' budget of texels a frame bounds the
+/// triangles of a submission too. Past some length of it the device is lost.
+const FULL_TILE: f32 = 1024.0;
+/// Texels of a local light's face a caster has to span.
 const LOCAL_MIN_TEXELS: f32 = 0.5;
-/// How much a face over its budget raises its smallest caster at a time, and at most.
-const COARSER_STEP: f32 = 1.5;
-const MOST_COARSER: f32 = 64.0;
 /// The most casters and draws of them a face lists (8 bytes each).
 const MAX_ENTRIES: u32 = 1 << 22;
 
@@ -116,7 +114,7 @@ impl Buffers {
             cells,
             groups,
             draws,
-            work: made("Mesh Set Casters Work", word::COUNT as u32, 4),
+            work: made("Mesh Set Casters Work", (word::COUNT + word::CLASSES) as u32, 4),
             dispatch: made("Mesh Set Casters Dispatch", 8, 4),
             kept_cells: made("Mesh Set Casters Cells", cells, 4),
             kept: made("Mesh Set Casters Kept", instances, 8),
@@ -152,6 +150,8 @@ pub struct MeshSetShadowPass {
     control: ShadowAtlasControl,
     cells: wgpu::ComputePipeline,
     args: wgpu::ComputePipeline,
+    measure: wgpu::ComputePipeline,
+    cut: wgpu::ComputePipeline,
     instances: wgpu::ComputePipeline,
     ranges: wgpu::ComputePipeline,
     entries: wgpu::ComputePipeline,
@@ -170,9 +170,6 @@ pub struct MeshSetShadowPass {
     revision: Option<u64>,
     /// The most triangles one face draws, in units of 64.
     triangles: u32,
-    /// By face: what raises its smallest caster to hold its budget. A face not here holds
-    /// without. Each has its own: a far cascade over dense ground costs the near ones nothing.
-    coarser: HashMap<usize, f32>,
 }
 
 impl MeshSetShadowPass {
@@ -257,6 +254,8 @@ impl MeshSetShadowPass {
             control,
             cells: stage("cs_cells"),
             args: stage("cs_args"),
+            measure: stage("cs_measure"),
+            cut: stage("cs_cut"),
             instances: stage("cs_instances"),
             ranges: stage("cs_layout"),
             entries: stage("cs_entries"),
@@ -278,15 +277,27 @@ impl MeshSetShadowPass {
             table: Arc::default(),
             revision: None,
             triangles: 0,
-            coarser: HashMap::new(),
         }
     }
 
-    /// Texels of `face` a caster has to span: of a sun's (its `setting`), of a local light's.
-    fn texels(&self, face: usize, setting: f32) -> [f32; 2] {
-        match self.coarser.get(&face) {
-            Some(coarser) => [setting.max(LOCAL_MIN_TEXELS) * coarser, LOCAL_MIN_TEXELS * coarser],
-            None => [setting, LOCAL_MIN_TEXELS],
+    /// What the faces left out. They are drawn once and then kept, so a later frame's 0 is of
+    /// other faces: the most stands until all are drawn anew.
+    fn report(&self, words: &[u32], faces: &[usize]) {
+        for (face, words) in faces.iter().zip(words.chunks_exact(word::COUNT)) {
+            let (left_out, texels) = (words[word::LEFT_OUT], cut_texels(words[word::CUT]));
+            self.link.edit_report(|report| {
+                report.shadow_lost = report.shadow_lost.max(words[word::LOST]).max(words[word::OVER_BUDGET]);
+                if left_out > report.shadow_left_out {
+                    (report.shadow_left_out, report.shadow_texels) = (left_out, texels.ceil() as u32);
+                }
+            });
+            if left_out > 0 {
+                log::debug!(
+                    "mesh instance casters left out: face {face}, under {texels:.2} texels, {} drawn, {left_out} left out, {} triangles",
+                    words[word::KEPT],
+                    u64::from(words[word::TRIANGLES]) * 64,
+                );
+            }
         }
     }
 
@@ -294,60 +305,32 @@ impl MeshSetShadowPass {
     fn redraw(&mut self) {
         self.control.invalidate_static();
         self.counters.forget();
-        let texels = self.coarser.values().fold(0.0f32, |most, coarser| most.max(LOCAL_MIN_TEXELS * coarser)).ceil() as u32;
-        self.link.edit_report(|report| (report.shadow_lost, report.shadow_left_out, report.shadow_texels) = (0, 0, texels));
+        self.link.edit_report(|report| (report.shadow_lost, report.shadow_left_out, report.shadow_texels) = (0, 0, 0));
     }
 
-    /// Follows the counters of an earlier frame. A face that came out short is
-    /// drawn again, with room or without the smallest casters.
+    /// Follows the counters of an earlier frame. Faces that came out short of room are drawn again.
     fn follow(&mut self, device: &wgpu::Device) {
         let (mut instances, mut entries) = (self.buffers.instances, self.buffers.entries);
         if let Some((words, faces)) = self.counters.take() {
             let most = |at: usize| words.chunks_exact(word::COUNT).map(|face| face[at]).max().unwrap_or(0);
             let limit = stages::rows_bound(device, 8).min(MAX_ENTRIES);
-            let (kept, asked) = (most(word::KEPT), most(word::ENTRIES_ASKED));
-            let short = kept > instances || asked > entries;
-            instances = grown(instances, kept, limit);
-            entries = grown(entries, asked, limit);
-            let grew = instances != self.buffers.instances || entries != self.buffers.entries;
-            let (lost, over) = (most(word::LOST), most(word::OVER_BUDGET));
-            let mut raised = false;
-            for (&face, words) in faces.iter().zip(words.chunks_exact(word::COUNT)) {
-                let short = words[word::KEPT] > self.buffers.instances || words[word::ENTRIES_ASKED] > self.buffers.entries;
-                let held = self.coarser.get(&face).copied().unwrap_or(1.0);
-                if (words[word::OVER_BUDGET] > 0 || short && !grew) && held < MOST_COARSER {
-                    self.coarser.insert(face, held * COARSER_STEP);
-                    raised = true;
-                } else if words[word::KEPT] > 0 && words[word::TRIANGLES] < self.triangles / 8 && held > 1.0 {
-                    // The face looks elsewhere now. Taken up when it is next drawn, so nothing goes back and forth.
-                    let less = held / COARSER_STEP;
-                    if less > 1.01 { self.coarser.insert(face, less) } else { self.coarser.remove(&face) };
-                }
-            }
-            if raised || grew {
+            instances = grown(instances, most(word::KEPT), limit);
+            entries = grown(entries, most(word::ENTRIES_ASKED), limit);
+            if instances != self.buffers.instances || entries != self.buffers.entries {
                 self.redraw();
             } else {
-                // The faces are drawn once and then kept: a later frame's 0 is of other faces.
-                let left_out = most(word::LEFT_OUT);
-                self.link.edit_report(|report| {
-                    report.shadow_lost = report.shadow_lost.max(lost).max(over);
-                    report.shadow_left_out = report.shadow_left_out.max(left_out);
-                });
-                for (face, words) in faces.iter().zip(words.chunks_exact(word::COUNT)).filter(|(_, words)| words[word::LEFT_OUT] > 0) {
-                    log::debug!(
-                        "mesh instance casters thinned: face {face}, under {:.2} texels, {} drawn, {} left out, {} triangles",
-                        LOCAL_MIN_TEXELS * self.coarser.get(face).copied().unwrap_or(1.0),
-                        words[word::KEPT],
-                        words[word::LEFT_OUT],
-                        u64::from(words[word::TRIANGLES]) * 64,
-                    );
-                }
+                self.report(&words, &faces);
             }
         }
         if !self.buffers.holds(instances, entries, &self.table) {
             self.buffers = Buffers::new(device, instances, entries, &self.table);
         }
     }
+}
+
+/// The texels the first class of widths that is drawn starts at.
+fn cut_texels(class_at: u32) -> f32 {
+    (class_at as f32 / 8.0 - 4.0).exp2()
 }
 
 const SCENE: [&str; 7] = [
@@ -372,7 +355,6 @@ impl RenderPass for MeshSetShadowPass {
         let triangles = self.link.shadow_triangles();
         if (self.revision, self.triangles) != (revision, triangles) {
             (self.revision, self.triangles) = (revision, triangles);
-            self.coarser.clear();
             self.redraw();
         }
         self.table.casts && self.table.cells > 0
@@ -452,10 +434,9 @@ impl RenderPass for MeshSetShadowPass {
         let desired = views.desired_matrices.unwrap_or(views.shadow_matrices);
         let origin = ctx.world_origin.as_vec3().to_array();
         let [x, y, z, _] = ctx.camera_data.position_near;
-        let triangles = (self.triangles / (jobs.len() as u32).div_ceil(FACES_AT_MOST)).max(1);
         let mut faces = vec![0u8; jobs.len() * STRIDE as usize];
         for (job, bytes) in jobs.iter().zip(faces.chunks_exact_mut(STRIDE as usize)) {
-            let [min_texels, min_texels_local] = self.texels(job.face, views.budget.min_caster_texels);
+            let share = (job.tile[2] as f32 / FULL_TILE).powi(2).clamp(0.25, 1.0);
             let face = Face {
                 origin,
                 cells: table.cells,
@@ -465,10 +446,10 @@ impl RenderPass for MeshSetShadowPass {
                 groups: table.groups,
                 instances: b.instances,
                 entries: b.entries,
-                min_texels,
-                min_texels_local,
-                triangles,
-                thinned: u32::from(self.coarser.contains_key(&job.face)),
+                min_texels: views.budget.min_caster_texels,
+                min_texels_local: LOCAL_MIN_TEXELS,
+                triangles: (self.triangles as f32 * share) as u32,
+                _pad: 0,
             };
             bytes[..64].copy_from_slice(bytemuck::bytes_of(&face));
         }
@@ -525,6 +506,8 @@ impl RenderPass for MeshSetShadowPass {
             let direct = table.cells.div_ceil(64).min(65_535);
             dispatch(&mut cmds, "Mesh Set Casters Cells", &self.cells, &bound, Groups::Direct(direct));
             args(&mut cmds);
+            dispatch(&mut cmds, "Mesh Set Casters Measure", &self.measure, &bound, Groups::Indirect(&b.dispatch, word::CELLS * 4));
+            dispatch(&mut cmds, "Mesh Set Casters Cut", &self.cut, &bound, Groups::Direct(1));
             dispatch(&mut cmds, "Mesh Set Casters", &self.instances, &bound, Groups::Indirect(&b.dispatch, word::CELLS * 4));
             args(&mut cmds);
             dispatch(&mut cmds, "Mesh Set Casters Ranges", &self.ranges, &bound, Groups::Direct(1));
