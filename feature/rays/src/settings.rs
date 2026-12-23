@@ -10,7 +10,7 @@
 //! hosts' `helio_mesh_host::ray_tracing`) already link this crate.
 
 use helio_settings::{
-    choice, color, integer, live, number, pick, Group, Resolved,
+    choice, color, integer, live, number, pick, toggle, Group, Resolved,
 };
 
 /// The meshes' ray-traced scene's host settings: a host lists it with its
@@ -35,6 +35,13 @@ pub static RAY_TRACING: Group = Group {
             (0.0, 90.0, 0.1),
             1.0,
             "Degrees a mesh past the culling radius must span, seen from the eye, to stay traced (0 traces every mesh)",
+        )),
+        live(toggle(
+            "stream_structures",
+            "Stream Ray Structures",
+            "Ray Tracing",
+            false,
+            "Saves video memory in large levels: meshes that the culling radius and angle leave out keep no ray structure, and get it back just before they are traced again. Moving very fast, distant meshes may appear in rays a moment late. Off: every loaded mesh keeps its structure",
         )),
         live(integer(
             "skinned_refit_triangles",
@@ -199,6 +206,8 @@ pub struct RayTracingSettings {
     /// Radians an instance past `culling_radius` must span to stay traced
     /// (its bounding sphere's angular diameter); 0 traces every instance.
     pub culling_angle: f64,
+    /// Only meshes traced, or about to be, hold a BLAS.
+    pub stream_structures: bool,
     /// Triangles of skinned BLASes refit (or rebuilt) a frame, at least one
     /// BLAS's.
     pub skinned_refit_triangles: u64,
@@ -239,6 +248,7 @@ impl RayTracingSettings {
                 .number("culling_angle")
                 .clamp(0.0, 90.0)
                 .to_radians(),
+            stream_structures: settings.bool("stream_structures"),
             skinned_refit_triangles: settings.number("skinned_refit_triangles").max(1.0) as u64,
             build_triangles: settings.number("build_triangles").max(1.0) as u64,
             mesh_updates: settings.number("mesh_updates").max(1.0) as usize,
@@ -389,6 +399,7 @@ mod budget_tests {
                     ),
                     _ => panic!("`{}` is text", setting.key),
                 },
+                Value::Bool(on) => Value::Bool(!on),
                 other => panic!("`{}` is {other:?}", setting.key),
             };
             let changed =

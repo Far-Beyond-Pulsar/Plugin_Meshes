@@ -74,6 +74,12 @@ pub const RAY_INSTANCES: &str = "meshes.ray_instances";
 /// Instances the ray-tracing culling left out this frame (past the culling
 /// radius and smaller than the culling angle).
 pub const RAY_INSTANCES_CULLED: &str = "meshes.ray_instances_culled";
+/// Meshes whose ray structure the scene holds or is about to build, those it
+/// dropped because every instance is culled (the project's Stream Ray
+/// Structures), and instances that will be traced once theirs is built.
+pub const RAY_STRUCTURES: &str = "meshes.ray_structures";
+pub const RAY_STRUCTURES_DROPPED: &str = "meshes.ray_structures_dropped";
+pub const RAY_INSTANCES_WAITING: &str = "meshes.ray_instances_waiting";
 /// Coarse volumes (`CanopyVolumes`: a forest's canopy, one box a cell) the traced scene holds as the last
 /// TLAS slots; `meshes.ray_instances` counts the meshes alone.
 pub const RAY_CANOPY_VOLUMES: &str = "meshes.ray_canopy_volumes";
