@@ -388,9 +388,9 @@ const TRACED_READER: &str = "//!use mesh_draw_rows
 @group(0) @binding(1) var<storage, read> frame: TracedFrame;
 @compute @workgroup_size(1)
 fn main() {
-    let r = mesh_traced_rotation(mesh_traced_turn(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0)));
     let cells = mesh_traced_cells(frame, vec2<f32>(0.0), vec2<f32>(1.0));
-    trees[0] = TracedTree(r[2], 1.0, MESH_TRACED_PLACED, 0u, cells.x, cells.y, vec3<f32>(0.0), 1.0, vec4<u32>(0u));
+    let home = mesh_traced_home(trees[1]);
+    trees[0] = mesh_traced_placed(vec4<f32>(home[2], 1.0), 0u, cells, vec3<f32>(0.0), home);
 }
 ";
 

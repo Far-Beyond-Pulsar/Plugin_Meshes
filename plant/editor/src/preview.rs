@@ -145,7 +145,7 @@ fn write_scene(plant: &Plant, side: Side) -> Result<PathBuf, String> {
     let folder = plant.project.join(".pulsar").join("cache").join(CACHE_FOLDER);
     engine_fs::virtual_fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
     let stem = format!("{:016x}-{}", helio_clade_format::fnv1a64(plant.mesh.as_bytes()), side.name());
-    let placed = std::iter::once(PlacedInstance { kind: 0, position: [0.0; 3], yaw_degrees: 0.0, tilt_degrees: [0.0; 2], scale: 1.0, variant: 0 });
+    let placed = std::iter::once(PlacedInstance::upright(0, [0.0; 3], 0.0, 1.0));
     let types = vec![StoredType { mesh: plant.mesh.clone(), materials: String::new(), radius: plant.radius, height: plant.height }];
     let layer = StoredFoliage::build(64.0, types, placed);
     let write = |name: &str, bytes: &[u8]| engine_fs::virtual_fs::write_file_atomically(&folder.join(name), bytes).map_err(|e| e.to_string());
