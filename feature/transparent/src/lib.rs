@@ -19,6 +19,10 @@ pub use settings::{TransparencySettings, TRANSPARENCY};
 
 use std::sync::OnceLock;
 
+mod light_grid;
+use light_grid::LightGrid;
+pub use light_grid::LIGHT_GRID_PROGRAM;
+
 use bytemuck::{Pod, Zeroable};
 use helio_core::graph::{ResourceBuilder, ResourceSize};
 use helio_core::{PassContext, PrepareContext, RenderPass, Result as HelioResult};
@@ -153,7 +157,11 @@ impl SurroundingLight {
     fn wgsl(self) -> &'static str {
         match self {
             Self::Sky => include_str!("../shaders/surroundings_sky.wgsl"),
-            Self::Probes => include_str!("../shaders/surroundings_probes.wgsl"),
+            Self::Probes => concat!(
+                include_str!("../shaders/light_grid.wgsl"),
+                "\n",
+                include_str!("../shaders/surroundings_probes.wgsl")
+            ),
         }
     }
 }
@@ -248,14 +256,6 @@ fn lamp_model(lamps: &Option<ForwardLamps>) -> ForwardLampModel {
     }
 }
 
-/// Where a pass holding `no_probes` finds its layers' indirect light.
-fn surrounding_light(no_probes: &Option<[wgpu::Buffer; 2]>) -> SurroundingLight {
-    match no_probes {
-        Some(_) => SurroundingLight::Probes,
-        None => SurroundingLight::Sky,
-    }
-}
-
 /// Whether a material row (`helio_mats::MaterialRow`'s bytes) is glass.
 fn row_is_glass(row: &[u8]) -> bool {
     // `flags` is the row's 19th word (`MATERIAL_FLAGS_WORD`).
@@ -283,7 +283,8 @@ struct TransparentGlobals {
     blur_levels: f32,
     /// Rays toward local lights a fragment traces ([`TransparencySettings::shadow_rays`]).
     shadow_rays: u32,
-    /// 1: indirect light from the probes ([`TransparencySettings::bounced_light`]).
+    /// Where the indirect light comes from ([`TransparencySettings::bounced_light`]):
+    /// 0 the open sky, 1 the probes at the fragment, 2 the light grid but for glass.
     bounced_light: u32,
     _pad: u32,
 }
@@ -332,7 +333,7 @@ fn texture_entry(
 const LAMPS_FIRST_BINDING: u32 = 13;
 
 /// Where the probes' bindings are in group 0 (`shaders/surroundings_probes.wgsl`):
-/// their frame, then their records.
+/// their frame, their records, then the light grid.
 const PROBES_FIRST_BINDING: u32 = 18;
 
 /// A uniform of the frame's (its sky, its probes), `size` bytes, at `binding` of group 0.
@@ -353,7 +354,7 @@ type TransparentBindGroup0Key = (
     [wgpu::Buffer; 7],
     [wgpu::TextureView; 4],
     Option<BoundLamps>,
-    Option<[wgpu::Buffer; 2]>,
+    Option<([wgpu::Buffer; 2], wgpu::TextureView)>,
 );
 
 type TransparentBindGroup1Key = (
@@ -399,6 +400,9 @@ pub struct TransparentPass {
     /// without GI, on a device with room for the probes beside the shadows;
     /// without, the layers' indirect light is the open sky's.
     no_probes: Option<[wgpu::Buffer; 2]>,
+    /// The probes' light through the view, for the layers that are no glass
+    /// ([`Self::with_light_grid`]).
+    light_grid: Option<LightGrid>,
     /// The back faces' depth pipelines (by reversed winding), compiled off
     /// the frame, and their layout (the scene group only).
     /// By (reversed winding, second layer).
@@ -481,9 +485,15 @@ impl TransparentPass {
         self
     }
 
-    /// Refract and blur through glass as `settings` say.
+    /// Refract, blur through glass and take the indirect light as `settings` say.
     pub fn with_settings(mut self, settings: TransparencySettings) -> Self {
         self.settings = settings;
+        self.program = shadowed_program(
+            self.surface_shadows(),
+            self.lamp_model(),
+            self.surrounding_light(),
+            self.material_binding,
+        );
         self
     }
 
@@ -618,7 +628,6 @@ impl TransparentPass {
                     })
                 })
             });
-        let surroundings = surrounding_light(&no_probes);
         if no_probes.is_some() {
             scene_entries.extend([
                 sky_entry(PROBES_FIRST_BINDING, helio_gi_api::FRAME_BYTES),
@@ -629,6 +638,16 @@ impl TransparentPass {
                         ty: wgpu::BufferBindingType::Storage { read_only: true },
                         has_dynamic_offset: false,
                         min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: PROBES_FIRST_BINDING + 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                        multisampled: false,
                     },
                     count: None,
                 },
@@ -856,6 +875,7 @@ impl TransparentPass {
             shadows,
             lamps,
             no_probes,
+            light_grid: None,
             media: None,
             medium_layout,
             medium_group: None,
@@ -870,7 +890,8 @@ impl TransparentPass {
             program: shadowed_program(
                 SurfaceShadows::Maps,
                 lamp_model,
-                surroundings,
+                // The default settings'; `with_settings` composes it again.
+                SurroundingLight::Sky,
                 material_binding,
             ),
             local_templates: helio_mats::RadiantTemplateRegistry::new(),
@@ -938,8 +959,9 @@ impl TransparentPass {
                 + ForwardLamps::SAMPLED_TEXTURES
     }
 
-    /// Whether `device` has room for the probes' records beside the pass's
-    /// own storage buffers and its shadows' (a ray's, where it can trace them).
+    /// Whether `device` has room for the probes' records and the light grid
+    /// beside the pass's own bindings, its shadows' (a ray's, where it can
+    /// trace them) and its lamps', which come first.
     fn probes_fit(device: &wgpu::Device) -> bool {
         let shadows = if helio_mesh_api::ray_queries_supported(device) {
             helio_mesh_api::RayOccluders::STORAGE_BUFFERS
@@ -948,6 +970,11 @@ impl TransparentPass {
         };
         device.limits().max_storage_buffers_per_shader_stage
             >= Self::FRAGMENT_STORAGE_BUFFERS + shadows + 1
+            && device.limits().max_sampled_textures_per_shader_stage
+                >= Self::sampled_textures(device)
+                    + helio_light_api::ForwardShadows::SAMPLED_TEXTURES
+                    + ForwardLamps::SAMPLED_TEXTURES
+                    + 1
     }
 
     fn pipeline_layout(
@@ -1027,7 +1054,20 @@ impl TransparentPass {
 
     /// Where its layers' indirect light comes from.
     pub fn surrounding_light(&self) -> SurroundingLight {
-        surrounding_light(&self.no_probes)
+        if self.settings.bounced_light && self.no_probes.is_some() {
+            SurroundingLight::Probes
+        } else {
+            SurroundingLight::Sky
+        }
+    }
+
+    /// Reads the probes for all layers but glass once a cell of a grid of the
+    /// view, not at every fragment, where its layers take the probes' light at
+    /// all ([`Self::with_settings`], which comes first).
+    pub fn with_light_grid(mut self, device: &wgpu::Device) -> Self {
+        self.light_grid =
+            (self.surrounding_light() == SurroundingLight::Probes).then(|| LightGrid::new(device));
+        self
     }
 
     /// How its layers are shadowed.
@@ -1615,7 +1655,7 @@ impl RenderPass for TransparentPass {
         if let Some(lamps) = &self.lamps {
             lamps.declare(builder);
         }
-        if self.no_probes.is_some() {
+        if self.surrounding_light() == SurroundingLight::Probes {
             builder.read_optional(helio_gi_api::GI_FRAME);
             builder.read_optional(helio_gi_api::GI_PROBES);
         }
@@ -1661,7 +1701,11 @@ impl RenderPass for TransparentPass {
                 time: ctx.time,
                 blur_levels: self.settings.blur_levels as f32,
                 shadow_rays: self.settings.shadow_rays,
-                bounced_light: u32::from(self.settings.bounced_light),
+                bounced_light: match (self.surrounding_light(), &self.light_grid) {
+                    (SurroundingLight::Sky, _) => 0,
+                    (SurroundingLight::Probes, None) => 1,
+                    (SurroundingLight::Probes, Some(_)) => 2,
+                },
                 _pad: 0,
             }),
         );
@@ -2170,19 +2214,28 @@ impl TransparentPass {
             || self.no_glass_back.clone(),
             |back| back.first_depth.clone(),
         );
+        // The probes of the frame's GI, both or neither.
+        let probes = (self.surrounding_light() == SurroundingLight::Probes)
+            .then(|| {
+                ctx.registry
+                    .buffer_binding(helio_gi_api::GI_FRAME)
+                    .zip(ctx.registry.buffer_binding(helio_gi_api::GI_PROBES))
+            })
+            .flatten()
+            .map(|(frame, probes)| [frame.clone(), probes.clone()]);
         let bg0_key = (
             bg0_key,
             [sky_radiance, ctx.depth.clone(), glass_back, glass_normals],
             self.lamps.as_mut().map(|lamps| lamps.bound(ctx)),
-            // The probes of the frame's GI, both or neither.
             self.no_probes.as_ref().map(|none| {
-                ctx.registry
-                    .buffer_binding(helio_gi_api::GI_FRAME)
-                    .zip(ctx.registry.buffer_binding(helio_gi_api::GI_PROBES))
-                    .map_or_else(
-                        || none.clone(),
-                        |(frame, probes)| [frame.clone(), probes.clone()],
-                    )
+                (
+                    probes.as_ref().unwrap_or(none).clone(),
+                    self.light_grid.as_ref().map_or_else(
+                        // Any 3D texture: nothing reads it without a grid.
+                        || self.no_sky_radiance.clone(),
+                        |grid| grid.view().clone(),
+                    ),
+                )
             }),
         );
         if self.bind_group_key.as_ref() != Some(&bg0_key) {
@@ -2244,13 +2297,17 @@ impl TransparentPass {
                 if let Some(lamps) = &bg0_key.2 {
                     entries.extend(lamps.entries(LAMPS_FIRST_BINDING));
                 }
-                if let Some(probes) = &bg0_key.3 {
+                if let Some((probes, grid)) = &bg0_key.3 {
                     entries.extend((PROBES_FIRST_BINDING..).zip(probes).map(
                         |(binding, buffer)| wgpu::BindGroupEntry {
                             binding,
                             resource: buffer.as_entire_binding(),
                         },
                     ));
+                    entries.push(wgpu::BindGroupEntry {
+                        binding: PROBES_FIRST_BINDING + 2,
+                        resource: wgpu::BindingResource::TextureView(grid),
+                    });
                 }
                 ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("Transparent BG 0"),
@@ -2318,6 +2375,10 @@ impl TransparentPass {
             .shadows
             .as_mut()
             .map(|shadows| shadows.bind_group(ctx).clone());
+        // Before the layers' own passes, in the same encoder.
+        if let (Some(grid), Some(probes)) = (&mut self.light_grid, &probes) {
+            grid.fill(ctx, probes);
+        }
         // What the draws read of the frame while a pass holds it.
         let device = ctx.device.clone();
         let registry = ctx.registry;

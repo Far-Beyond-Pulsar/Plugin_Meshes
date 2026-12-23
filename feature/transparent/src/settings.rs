@@ -41,8 +41,8 @@ pub static TRANSPARENCY: Group = Group {
             "bounced_light",
             "Bounced Light on Transparent Surfaces",
             QUALITY,
-            true,
-            "With global illumination on, glass, mist cards and other see-through surfaces take the indirect light that reaches their place (one read of the light probes a covered pixel and layer), so they stay dark under a roof or a canopy; past the probes' reach they take the open sky. Off, or without global illumination: the open sky's light everywhere. Changing it rebuilds the renderer",
+            false,
+            "With global illumination on, glass, mist cards and other see-through surfaces take the indirect light that reaches their place, so they stay dark under a roof or a canopy; past the light probes' reach they take the open sky. Glass reads the probes at each covered pixel and layer, everything else a coarse grid of the view (64 x 36 x 48 cells, 3.5 MB) filled once a frame while transparent surfaces are drawn. Off, or without global illumination: the open sky's light everywhere. Changing it rebuilds the renderer",
         ),
         integer(
             "shadow_rays",
@@ -110,7 +110,7 @@ mod tests {
         let settings = TransparencySettings::default();
         assert!(settings.refraction);
         assert_eq!(settings.blur_levels, 6);
-        assert!(settings.bounced_light);
+        assert!(!settings.bounced_light, "the open sky's light unless asked");
         assert!(
             !settings.opaque_shadows,
             "glass lets the sun through unless asked"

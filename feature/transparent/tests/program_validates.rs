@@ -98,6 +98,18 @@ fn the_transparent_program_composes_with_every_template_and_validates() {
 }
 
 #[test]
+fn the_light_grid_program_validates() {
+    let source = helio_core::shader::resolve_with(
+        helio_pass_transparent::LIGHT_GRID_PROGRAM,
+        &[
+            helio_gi_api::GI_COMMON_SNIPPET,
+            helio_gi_api::GI_SAMPLE_SNIPPET,
+        ],
+    );
+    validate("light grid", &source);
+}
+
+#[test]
 fn the_composite_and_blur_programs_validate() {
     validate("composite", include_str!("../shaders/oit_composite.wgsl"));
     validate("blur", include_str!("../shaders/background_blur.wgsl"));
