@@ -1,4 +1,5 @@
 //!use shadow_atlas
+//!use shadow_lookup
 //!use mesh_frustum
 //!use mesh_shadow_proxy_rule
 //!use mesh_traced_shadows
@@ -15,8 +16,6 @@ struct BoxParams {
     view_height: f32,
     switch_pixels: f32,
     slots: u32,
-    // The nearest distance a receiver reads each sun cascade at.
-    receivers: vec4<f32>,
     // 1 while casters are traced against the sun.
     traced: u32,
     _pad0: u32,
@@ -76,7 +75,7 @@ fn shadow_use(index: u32) -> u32 {
             continue;
         }
         if slot != MESH_NO_PROXY && mesh_proxy_face_takes(cameras[0], m, shadow_texel_world(face, vec3<f32>(0.0)),
-            radius, box_params.receivers[cascade], box_params.view_height, box_params.switch_pixels,
+            radius, shadow_csm_nearest_receiver(face), box_params.view_height, box_params.switch_pixels,
             proxy_texels[slot]) {
             proxy += 1u;
             first_proxy = min(first_proxy, cascade);

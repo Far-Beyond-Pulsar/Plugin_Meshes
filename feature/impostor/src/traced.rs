@@ -152,12 +152,15 @@ pub fn resolve_source() -> &'static str {
 }
 
 /// The snippets the traced shaders opt into.
-pub fn traced_snippets() -> [helio_core::shader::ShaderSnippet; 4] {
+pub fn traced_snippets() -> [helio_core::shader::ShaderSnippet; 7] {
     [
         helio_mesh_api::DRAW_ROWS_SNIPPET,
         helio_mesh_api::REPRESENTATION_ROWS_SNIPPET,
         helio_mesh_api::TRACED_SHADOWS_SNIPPET,
         history::SNIPPET,
+        helio_light_api::LIGHT_LIST_SNIPPET,
+        helio_light_api::SHADOW_ATLAS_SNIPPET,
+        helio_light_api::SHADOW_LOOKUP_SNIPPET,
     ]
 }
 
@@ -406,17 +409,6 @@ struct GridParams {
     cascades: [u32; 4],
 }
 
-/// Receivers nearer than this read sun cascades that keep the traced casters
-/// (`first_cascade` of them do): the tracer leaves them to the maps. Half
-/// way through the lookup's blend zone, so the two halves of the blend err by
-/// half the band each.
-pub fn traced_near(first_cascade: u32) -> f32 {
-    match first_cascade {
-        0 => 0.0,
-        k => helio_light_api::default_pssm_splits()[(k as usize - 1).min(3)],
-    }
-}
-
 /// Receivers farther than this read no traced shadow: the grid's window less the half snap the eye may be off
 /// its centre (`GRID_SNAP` cells of `cell` metres), whether or not a cull left the instances' casters out of the
 /// faces. (It was the cascades' end while one did: receivers from 1400 m to the window then read neither the
@@ -435,6 +427,8 @@ pub struct GridInputs<'a> {
     pub camera: &'a wgpu::Buffer,
     /// The lights' directional lights (`helio_light_api::DIRECTIONAL_LIGHTS`): the primary sun first.
     pub sun: &'a wgpu::Buffer,
+    /// The light list the sun is a row of (`helio_light_api::LIGHT_LIST`).
+    pub lights: &'a wgpu::Buffer,
     pub casters: &'a wgpu::Buffer,
     /// The object batch's `helio_light_api::SHADOW_CASTER_COUNTS`, of this frame.
     pub caster_counts: &'a wgpu::Buffer,
@@ -460,7 +454,7 @@ pub struct GridBuilder {
     dispatches: wgpu::Buffer,
     indirect: wgpu::Buffer,
     buffers: Option<GridBuffers>,
-    held: Option<([wgpu::Buffer; 8], wgpu::BindGroup)>,
+    held: Option<([wgpu::Buffer; 9], wgpu::BindGroup)>,
 }
 
 impl GridBuilder {
@@ -471,17 +465,15 @@ impl GridBuilder {
             "Impostor Trace Grid",
             &[
                 Uniform, Read, Read, Read, Read, Read, Read, Read, Read, Write, Write, Write,
-                Write, Write, Write, Write,
+                Write, Write, Write, Write, Read,
             ],
         );
         let source = grid_source();
-        let mut snippets = traced_snippets().to_vec();
-        snippets.truncate(3);
         let module = helio_core::shader::module_with(
             device,
             "Impostor Trace Grid",
             source.as_str(),
-            &snippets,
+            &traced_snippets(),
         );
         let pipelines = ["decide", "clear", "gather", "allot", "fill"]
             .map(|entry| compute(device, &module, &[&layout], entry));
@@ -595,6 +587,7 @@ impl GridBuilder {
             inputs.coordinate_spaces,
             inputs.representation,
             inputs.stats,
+            inputs.lights,
         ]
         .map(wgpu::Buffer::clone);
         if self.held.as_ref().is_none_or(|(held, _)| *held != key) {
@@ -615,6 +608,7 @@ impl GridBuilder {
                 &buffers.refs,
                 &self.dispatches,
                 &key[7],
+                &key[8],
             ];
             let bound = group(
                 device,
@@ -734,6 +728,7 @@ impl RenderPass for TraceGridPass {
         const LIST: &[&str] = &[
             helio_mesh_api::CLASSIC_SUPPRESSED.name(),
             helio_light_api::DIRECTIONAL_LIGHTS,
+            helio_light_api::LIGHT_LIST,
         ];
         LIST
     }
@@ -785,13 +780,22 @@ impl RenderPass for TraceGridPass {
         let sun = ctx
             .scene_buffers
             .get(helio_light_api::DIRECTIONAL_LIGHTS_ROW.key());
+        let lights = ctx
+            .scene_buffers
+            .get(helio_core::BufferKey::of(helio_light_api::LIGHT_LIST));
         let caster_counts = ctx
             .registry
             .get::<&wgpu::Buffer>(helio_core::ResourceKey::new(
                 helio_light_api::SHADOW_CASTER_COUNTS,
             ));
-        let (Some(batch), Some(coords), Some(representation), Some(sun), Some(caster_counts)) =
-            (batch, coords, representation, sun, caster_counts)
+        let (
+            Some(batch),
+            Some(coords),
+            Some(representation),
+            Some(sun),
+            Some(lights),
+            Some(caster_counts),
+        ) = (batch, coords, representation, sun, lights, caster_counts)
         else {
             return Ok(());
         };
@@ -881,6 +885,7 @@ impl RenderPass for TraceGridPass {
         let inputs = GridInputs {
             camera: ctx.camera,
             sun: &sun.buffer,
+            lights: &lights.buffer,
             casters: batch.shadow_static_indirect,
             caster_counts,
             instances: batch.instances,
@@ -923,7 +928,7 @@ struct ScreenParams {
     reach: f32,
     history: f32,
     debug: u32,
-    near: f32,
+    kept_cascades: u32,
     cut_stat: u32,
     steps_stat: u32,
     _pad: u32,
@@ -1023,6 +1028,8 @@ struct TraceKit {
     sampler: wgpu::Sampler,
     no_atlas: wgpu::TextureView,
     no_prior: wgpu::TextureView,
+    /// Stands in for the shadow matrices where there are none.
+    no_matrices: wgpu::Buffer,
     screen_params: wgpu::Buffer,
     resolve_params: wgpu::Buffer,
     /// The counters the tracer adds to with no frame statistics to add to.
@@ -1053,6 +1060,8 @@ impl TraceKit {
                 Storage(HISTORY_FORMAT),
                 Storage(DEBUG_FORMAT),
                 Write,
+                Read,
+                Read,
             ],
         );
         let resolve_layout = layout(
@@ -1115,6 +1124,12 @@ impl TraceKit {
                 ..Default::default()
             }),
             no_atlas: stand_in("Impostor Trace No Atlas", wgpu::TextureFormat::Rgba8Unorm),
+            no_matrices: buffer(
+                device,
+                "Impostor Trace No Shadow Matrices",
+                std::mem::size_of::<helio_light_api::GpuShadowMatrix>() as u64,
+                wgpu::BufferUsages::STORAGE,
+            ),
             no_prior: image_as(
                 device,
                 "Impostor Trace No Prior",
@@ -1215,6 +1230,10 @@ impl RenderPass for TracePass {
         self.mode = mode;
     }
 
+    fn scene_buffers(&self) -> &'static [&'static str] {
+        &[helio_light_api::LIGHT_LIST]
+    }
+
     fn writes(&self) -> &'static [&'static str] {
         &[DIRECTIONAL_VISIBILITY, DIRECTIONAL_VISIBILITY_LIGHTS]
     }
@@ -1238,6 +1257,8 @@ impl RenderPass for TracePass {
         } else {
             builder.read_optional(history::PIXELS);
         }
+        // Where the maps' cascades end this frame.
+        builder.read_optional(helio_light_api::SHADOW_MATRICES);
         // An earlier occluder's term, which this one multiplies.
         builder.read_optional(DIRECTIONAL_VISIBILITY);
     }
@@ -1304,8 +1325,15 @@ impl RenderPass for TracePass {
         } else {
             ctx.registry.texture_binding(history::PIXELS)
         };
-        let (Some(batch), Some(coords), Some(gbuffer), Some(pixels)) =
-            (batch, coords, gbuffer, pixels)
+        let lights = ctx
+            .scene_buffers
+            .get(helio_core::BufferKey::of(helio_light_api::LIGHT_LIST));
+        let matrices = ctx
+            .registry
+            .get::<helio_light_api::ShadowMatricesFrameData<'_>>(helio_light_api::shadow_matrices())
+            .map_or(&kit.no_matrices, |data| data.shadow_matrices);
+        let (Some(batch), Some(coords), Some(gbuffer), Some(pixels), Some(lights)) =
+            (batch, coords, gbuffer, pixels, lights)
         else {
             return Ok(());
         };
@@ -1386,10 +1414,10 @@ impl RenderPass for TracePass {
             debug: u32::from(debugging),
             // Receivers nearer read the cascades that keep the instances' casters, and trace the sources'
             // alone (they cast into no face); with no cull leaving casters out of the faces, nothing is kept.
-            near: if culled {
-                traced_near(self.runtime.traced_first_cascade())
+            kept_cascades: if culled {
+                self.runtime.traced_first_cascade()
             } else {
-                0.0
+                0
             },
             cut_stat,
             steps_stat,
@@ -1428,6 +1456,8 @@ impl RenderPass for TracePass {
                 TextureView(current),
                 TextureView(&images.debug),
                 stats.as_entire_binding(),
+                matrices.as_entire_binding(),
+                lights.buffer.as_entire_binding(),
             ],
         );
         let resolve = group(
@@ -1739,25 +1769,6 @@ impl RenderPass for TraceDebugPass {
         pass.set_bind_group(0, &bound, &[]);
         pass.draw(0..3, 0..1);
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod near_tests {
-    use super::traced_near;
-
-    #[test]
-    fn receivers_nearer_than_the_first_traced_cascade_s_split_are_left_to_the_maps() {
-        let splits = helio_light_api::default_pssm_splits();
-        assert_eq!(traced_near(0), 0.0, "every cascade traced: every receiver");
-        assert_eq!(traced_near(1), splits[0]);
-        assert_eq!(traced_near(2), splits[1]);
-        assert_eq!(
-            traced_near(4),
-            splits[3],
-            "no cascade traced: the tracer's reach"
-        );
-        assert_eq!(traced_near(9), splits[3]);
     }
 }
 

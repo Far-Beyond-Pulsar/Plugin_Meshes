@@ -41,8 +41,6 @@ pub(crate) struct CullFace {
     pub face: usize,
     /// The face-dirty bit its list is gated on; 0: rebuilt regardless.
     pub gate: u32,
-    /// The nearest distance from the eye at which a receiver reads the face.
-    pub nearest_receiver: f32,
     /// The slice of the casters to list and how many there are (`spread`);
     /// `(0, 1)`: all of them.
     pub slice: (u32, u32),
@@ -146,6 +144,7 @@ impl CasterCull {
             helio_core::include_wgsl!("../shaders/caster_cull.wgsl"),
             &[
                 helio_light_api::SHADOW_ATLAS_SNIPPET,
+                helio_light_api::SHADOW_LOOKUP_SNIPPET,
                 helio_mesh_api::DRAW_ROWS_SNIPPET,
                 helio_mesh_api::FRUSTUM_SNIPPET,
                 helio_mesh_api::REPRESENTATION_ROWS_SNIPPET,
@@ -325,12 +324,8 @@ impl CasterCull {
             ..Default::default()
         };
         for face in faces.take(regions as usize) {
-            jobs.faces[self.faces.len()] = [
-                face.face as u32,
-                face.gate,
-                face.nearest_receiver.to_bits(),
-                face.slice.0 | (face.slice.1 << 16),
-            ];
+            jobs.faces[self.faces.len()] =
+                [face.face as u32, face.gate, face.slice.0, face.slice.1];
             self.faces.push(face.face);
             self.ungated.push(face.gate == 0);
         }

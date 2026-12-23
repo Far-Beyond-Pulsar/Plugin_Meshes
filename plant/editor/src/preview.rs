@@ -165,13 +165,13 @@ struct Built {
 
 fn build(plant: &Plant, side: Side) -> Result<Built, String> {
     if !engine_fs::virtual_fs::is_file(&plant.project.join(&plant.mesh)) {
-        return Err(format!("There is no mesh at {}, so the plant can't be drawn here.", plant.mesh));
+        return Err(rust_i18n::t!("Clade.Preview.NoMesh", path = plant.mesh).to_string());
     }
-    let level = write_scene(plant, side).map_err(|e| format!("The view's files could not be written: {e}"))?;
+    let level = write_scene(plant, side).map_err(|e| rust_i18n::t!("Clade.Preview.NotWritten", error = e).to_string())?;
     let scene = Arc::new(parking_lot::RwLock::new(new_scene()));
     // Never waits for the assets: the frame pump binds them as they finish.
-    let prepared = RuntimeLevel::prepare_for_project(&level).map_err(|e| format!("The view did not load: {e}"))?;
-    RuntimeLevel::apply_prepared(prepared, &mut scene.write().world).map_err(|e| format!("The view did not load: {e}"))?;
+    let prepared = RuntimeLevel::prepare_for_project(&level).map_err(|e| rust_i18n::t!("Clade.Preview.NotLoaded", error = e).to_string())?;
+    RuntimeLevel::apply_prepared(prepared, &mut scene.write().world).map_err(|e| rust_i18n::t!("Clade.Preview.NotLoaded", error = e).to_string())?;
     let engine = GpuRendererBuilder::new(1, 1).scene_db(scene.clone()).build();
     let mailbox = engine.editor_mailbox();
     // A renderer draws nothing without a render pipeline. The level editor assigns the level's (World Settings);
@@ -209,7 +209,7 @@ pub struct Half {
 impl Half {
     fn new(built: Built, side: Side, origin: &'static str) -> Self {
         let runtime = render_runtimes::global().create(
-            RuntimeDescription { label: format!("Clade editor: {}", side.name()), origin, scene_label: "one plant".into(), priority: 0, mode: UpdateMode::WhenVisible },
+            RuntimeDescription { label: if side == Side::Original { rust_i18n::t!("Clade.Renderer.Original").to_string() } else { rust_i18n::t!("Clade.Renderer.Clade").to_string() }, origin, scene_label: rust_i18n::t!("Clade.Renderer.Scene").to_string(), priority: 0, mode: UpdateMode::WhenVisible },
             built.engine,
         );
         Self {
@@ -447,9 +447,9 @@ impl Viewport {
             if draws && matches!(self.slot(side), Slot::Unmade) {
                 let plant = self.plant.clone();
                 let task = cx.in_task(
-                    TaskDescription::new(format!("Clade editor: open the {} view", side.name()), "meshes.clade_editor", TaskDuration::Short),
+                    TaskDescription::new(if side == Side::Original { rust_i18n::t!("Clade.Task.OpenOriginalView").to_string() } else { rust_i18n::t!("Clade.Task.OpenCladeView").to_string() }, "meshes.clade_editor", TaskDuration::Short),
                     move |ctx| {
-                        ctx.set_phase("Making the scene and its renderer");
+                        ctx.set_phase(rust_i18n::t!("Clade.Phase.Renderer").to_string());
                         build(&plant, side)
                     },
                     move |this, built, cx| {
@@ -711,7 +711,7 @@ impl Viewport {
         match if side == Side::Original { &self.original } else { &self.clade } {
             Slot::Ready(half) => half.clone().into_any_element(),
             Slot::Failed(why) => note(Icon::new(IconName::TriangleAlert).text_color(theme.warning).into_any_element(), why.clone()),
-            Slot::Unmade | Slot::Making { .. } => note(Spinner::new().small().into_any_element(), if side == Side::Original { "Opening the original mesh" } else { "Opening the Clade" }.into()),
+            Slot::Unmade | Slot::Making { .. } => note(Spinner::new().small().into_any_element(), if side == Side::Original { rust_i18n::t!("Clade.Preview.OpeningOriginal").to_string() } else { rust_i18n::t!("Clade.Preview.OpeningClade").to_string() }.into()),
         }
     }
 

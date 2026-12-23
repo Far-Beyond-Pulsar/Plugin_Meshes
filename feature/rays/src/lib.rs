@@ -122,6 +122,10 @@ pub fn tracer() -> Tracer {
         name: TRACER,
         supported: Arc::new(|env| helio_feature_api::ray_queries_supported(env)),
         trace: Arc::new(|build, stream, id| {
+            // Every mesh that casts draws a shadow map.
+            if stream.shadow_maps {
+                return Ok(());
+            }
             // One set of pipelines for every stream of the graph.
             let (device, queue) = (build.env.device.clone(), build.env.queue.clone());
             let pipelines = build
@@ -230,13 +234,14 @@ pub fn shader_source(binding: MaterialBindingConfig) -> String {
 }
 
 /// What the shader resolves (`//!use` markers).
-pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 6] = [
+pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 7] = [
     helio_frame_api::rays::stream::SNIPPET,
     helio_frame_api::sampling::HASH_SNIPPET,
     helio_mesh_api::RAY_ROWS_SNIPPET,
     helio_mesh_api::MESH_VERTEX_DECODE_SNIPPET,
     helio_mesh_api::RAY_SURFACE_SNIPPET,
     helio_mesh_api::RAY_CUT_OUT_SNIPPET,
+    helio_mesh_api::RAY_OCCLUSION_SNIPPET,
 ];
 
 pub(crate) fn storage(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {

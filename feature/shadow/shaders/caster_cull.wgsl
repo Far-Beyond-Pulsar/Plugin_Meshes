@@ -1,5 +1,6 @@
 //!use helio_prelude
 //!use shadow_atlas
+//!use shadow_lookup
 //!use mesh_draw_rows
 //!use mesh_frustum
 //!use mesh_representation_rows
@@ -40,9 +41,8 @@ struct Jobs {
     min_texels: f32,
     _pad: u32,
     /// A region's face; the face-dirty bit its list is gated on (0: the face
-    /// is rebuilt whatever the bits say); the nearest distance from the eye at
-    /// which a receiver reads the face (bits of an f32); the slice of the
-    /// casters to list (low half) of how many (high half; 0: all).
+    /// is rebuilt whatever the bits say); the slice of the casters to list; of
+    /// how many (0 and 1: all).
     faces: array<vec4u, REGIONS>,
 }
 
@@ -133,7 +133,7 @@ fn casts_proxy(region: u32, inst: GpuInstanceData, radius: f32) -> u32 {
     let job = jobs.faces[region];
     // The face's texel in the world: `shadow_texel_world` of an orthographic face.
     if !mesh_proxy_face_takes(cameras[0], shadow_matrices[job.x].mat, shadow_texel_world(job.x, vec3f(0.0)),
-        radius, bitcast<f32>(job.z), jobs.view_height, jobs.switch_pixels, proxy_texels[slot]) {
+        radius, shadow_csm_nearest_receiver(job.x), jobs.view_height, jobs.switch_pixels, proxy_texels[slot]) {
         return MESH_NO_PROXY;
     }
     return slot;
@@ -144,13 +144,12 @@ fn casts_proxy(region: u32, inst: GpuInstanceData, radius: f32) -> u32 {
 /// slices partition the casters.
 fn in_slice(region: u32, inst: GpuInstanceData) -> bool {
     let job = jobs.faces[region];
-    let slices = job.w >> 16u;
-    if slices < 2u { return true; }
+    if job.w < 2u { return true; }
     let at = bitcast<vec3u>(inst.transform[3].xyz);
     var h = inst.object_row ^ (inst.mesh_id * 0x9e3779b9u) ^ (at.x * 0x85ebca6bu) ^ (at.y * 0xc2b2ae35u) ^ (at.z * 0x27d4eb2fu);
     h = (h ^ (h >> 16u)) * 0x7feb352du;
     h ^= h >> 15u;
-    return h % slices == (job.w & 0xffffu);
+    return h % job.w == job.z;
 }
 
 fn proxy_draws(slot: u32, region: u32) -> u32 {

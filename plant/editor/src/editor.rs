@@ -40,7 +40,6 @@ const JOB_TICK: Duration = Duration::from_secs(1);
 /// The narrowest the middle gets before the sides give way.
 const CENTRE_MIN: f32 = 500.0;
 const TASKS: &str = "meshes.clade_editor";
-const PICK_FIRST: &str = "Pick a part on the left first";
 
 /// A list's scroll position and its scrollbar.
 pub(crate) type Scroll<H> = (H, ScrollbarState);
@@ -84,6 +83,8 @@ pub struct CladeEditor {
     pub(crate) details_open: bool,
     pub(crate) regions: Regions,
     /// The pictures each view drew last: on screen, though a replayed view asks for nothing.
+    /// The language the window's kept text was written in.
+    locale: String,
     pub(crate) held: RefCell<HashMap<EntityId, Vec<Arc<RenderImage>>>>,
     _subs: Vec<Subscription>,
 }
@@ -109,7 +110,7 @@ impl DropdownItem for Sort {
 
 impl CladeEditor {
     pub fn new(path: PathBuf, project: Option<PathBuf>, origin: &'static str, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let find = cx.new(|cx| InputState::new(window, cx).placeholder("Find a part"));
+        let find = cx.new(|cx| InputState::new(window, cx).placeholder(rust_i18n::t!("Clade.Editor.FindPart").to_string()));
         let sort = cx.new(|cx| DropdownState::new(Sort::ALL.to_vec(), Some(IndexPath::new(0)), window, cx));
         let tile_size = cx.new(|_| SliderState::new().min(TILE.start).max(TILE.end).step(2.0).default_value(Look::default().tile));
         let columns = ResizableState::new(cx);
@@ -137,6 +138,7 @@ impl CladeEditor {
             // The rows are laid out for the columns' widths.
             cx.observe(&columns, |_, _, cx| cx.notify()),
             cx.on_release(|this: &mut Self, cx| this.drop_pictures(cx)),
+            cx.observe_global_in::<ui::Theme>(window, Self::language_changed),
         ];
         let regions = Regions {
             parts: Region::new(Self::parts_list, cx),
@@ -173,12 +175,26 @@ impl CladeEditor {
             inspector_scroll: Default::default(),
             details_open: false,
             regions,
+            locale: ui::locale().to_string(),
             held: RefCell::default(),
             _subs: subs,
         };
         this.read(window, cx);
         this.watch_build(window, cx);
         this
+    }
+
+    /// The plant's names and concerns are written when it is read, and the search field's hint when the window is
+    /// made: a language switch writes them again.
+    fn language_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if *ui::locale() == *self.locale {
+            return;
+        }
+        self.locale = ui::locale().to_string();
+        let hint = rust_i18n::t!("Clade.Editor.FindPart").to_string();
+        self.find.update(cx, |input, cx| input.set_placeholder(hint, window, cx));
+        self.read(window, cx);
+        cx.notify();
     }
 
     // ── The plant ──
@@ -190,14 +206,14 @@ impl CladeEditor {
         let remembered = self.saved.is_none().then(|| self.saved_file.clone());
         let handle = window.window_handle();
         self.loading = Some(cx.in_task(
-            TaskDescription::new(format!("Open Clade: {}", self.name()), TASKS, TaskDuration::Short),
+            TaskDescription::new(rust_i18n::t!("Clade.Task.Open", name = self.name()).to_string(), TASKS, TaskDuration::Short),
             move |ctx| {
-                ctx.set_phase("Reading the plant's files");
+                ctx.set_phase(rust_i18n::t!("Clade.Phase.ReadFiles").to_string());
                 let doc = Arc::new(Document::open(&path, project.as_deref()));
                 for problem in &doc.problems {
                     tracing::warn!("clade editor: {problem}");
                 }
-                ctx.set_phase("Describing its parts");
+                ctx.set_phase(rust_i18n::t!("Clade.Phase.Describe").to_string());
                 let model = build(&doc).map(Arc::new);
                 (doc, model, remembered.as_deref().map(Saved::read))
             },
@@ -258,9 +274,9 @@ impl CladeEditor {
         }
         let of = model.clone();
         self.measuring = Some(cx.in_task(
-            TaskDescription::new(format!("Compare Clade with its original: {}", self.name()), TASKS, TaskDuration::Long),
+            TaskDescription::new(rust_i18n::t!("Clade.Task.Compare", name = self.name()).to_string(), TASKS, TaskDuration::Long),
             move |ctx| {
-                ctx.set_phase("Comparing the plant's pictures from every side");
+                ctx.set_phase(rust_i18n::t!("Clade.Phase.Compare").to_string());
                 measure(&model, &doc)
             },
             move |this, measured, cx| {
@@ -336,9 +352,9 @@ impl CladeEditor {
     fn rebuild(&mut self, cx: &mut Context<Self>) {
         let Some((project, source)) = self.doc.as_ref().and_then(|d| Some((d.root.clone()?, d.source.as_ref()?.info.path.clone()))) else { return };
         self.rebuilding = Some(cx.in_task(
-            TaskDescription::new(format!("Rebuild Clade: {}", self.name()), TASKS, TaskDuration::Short),
+            TaskDescription::new(rust_i18n::t!("Clade.Task.Rebuild", name = self.name()).to_string(), TASKS, TaskDuration::Short),
             move |ctx| {
-                ctx.set_phase("Reading the source and queueing its build");
+                ctx.set_phase(rust_i18n::t!("Clade.Phase.Queue").to_string());
                 meshes_component::clade_prepare::rebuild(&project, &source).map(drop)
             },
             |this, queued, cx| {
@@ -436,7 +452,7 @@ impl CladeEditor {
                 }
                 this.saved = Some(now.clone());
                 let file = this.saved_file.clone();
-                let write = TaskDescription::new("Save the Clade editor's layout", TASKS, TaskDuration::Short);
+                let write = TaskDescription::new(rust_i18n::t!("Clade.Task.SaveLayout").to_string(), TASKS, TaskDuration::Short);
                 cx.in_task(
                     write,
                     move |_| now.write(&file),
@@ -461,8 +477,8 @@ impl CladeEditor {
         let compare = self.model.as_ref().map_or(self.look.compare, |m| self.look.compared(m));
         let comparing = self.model.is_some() && self.look.tab == Tab::Viewport;
         let modes = ButtonGroup::new("clade-compare").outline().small().children(Compare::ALL.map(|mode| {
-            let button = Button::new(mode.label()).label(mode.label()).selected(mode == compare);
-            if has_original || mode == Compare::Clade { button } else { button.disabled(true).tooltip("This plant has no original mesh beside it") }
+            let button = Button::new(mode.key()).label(mode.label()).selected(mode == compare);
+            if has_original || mode == Compare::Clade { button } else { button.disabled(true).tooltip(rust_i18n::t!("Clade.Editor.NoOriginal").to_string()) }
         }));
         h_flex()
             .flex_none()
@@ -481,8 +497,8 @@ impl CladeEditor {
                         this.act(cx, |look, _| look.compare_by(*mode));
                     }
                 }))))
-                .child(div().flex_none().debug_selector(|| "highlight".into()).child(toggle("clade-highlight", "Highlight part", self.look.highlight && !self.look.only).on_click(cx.listener(|this, _, window, cx| this.press(window, cx, Look::toggle_highlight)))))
-                .child(div().flex_none().debug_selector(|| "only".into()).child(toggle("clade-only", "Only this part", self.look.only).on_click(cx.listener(|this, _, window, cx| this.press(window, cx, Look::toggle_only)))))
+                .child(div().flex_none().debug_selector(|| "highlight".into()).child(toggle("clade-highlight", rust_i18n::t!("Clade.Editor.Highlight").to_string(), self.look.highlight && !self.look.only).on_click(cx.listener(|this, _, window, cx| this.press(window, cx, Look::toggle_highlight)))))
+                .child(div().flex_none().debug_selector(|| "only".into()).child(toggle("clade-only", rust_i18n::t!("Clade.Editor.OnlyThis").to_string(), self.look.only).on_click(cx.listener(|this, _, window, cx| this.press(window, cx, Look::toggle_only)))))
             })
             .child(div().flex_1())
             .child(
@@ -495,10 +511,10 @@ impl CladeEditor {
                     .text_color(if failed { theme.danger } else { theme.muted_foreground })
                     .when(state.working(), |line| line.child(Spinner::new().xsmall()))
                     .child(div().min_w_0().truncate().child(state.text()))
-                    .when(failed, |line| line.tooltip(|window, cx| ui::tooltip::Tooltip::new("The Problems panel says why").build(window, cx))),
+                    .when(failed, |line| line.tooltip(|window, cx| ui::tooltip::Tooltip::new(rust_i18n::t!("Clade.Editor.SeeProblems").to_string()).build(window, cx))),
             )
             .child(
-                div().flex_none().child(Button::new("clade-rebuild").label("Rebuild").small().primary().disabled(!self.can_rebuild()).tooltip("Build this plant again from its source").on_click(cx.listener(|this, _, _, cx| this.rebuild(cx)))),
+                div().flex_none().child(Button::new("clade-rebuild").label(rust_i18n::t!("Clade.Editor.Rebuild").to_string()).small().primary().disabled(!self.can_rebuild()).tooltip(rust_i18n::t!("Clade.Editor.RebuildTip").to_string()).on_click(cx.listener(|this, _, _, cx| this.rebuild(cx)))),
             )
     }
 
@@ -507,7 +523,7 @@ impl CladeEditor {
         let mut took = true;
         self.act(cx, |look, _| took = toggle(look));
         if !took {
-            window.push_notification(Notification::info(PICK_FIRST), cx);
+            window.push_notification(Notification::info(rust_i18n::t!("Clade.Editor.PickFirst").to_string()), cx);
         }
     }
 
@@ -516,18 +532,18 @@ impl CladeEditor {
         let theme = cx.theme();
         let page = v_flex().flex_1().size_full().items_center().justify_center().gap_2().px_6().text_center().text_color(theme.muted_foreground);
         let Some(doc) = &self.doc else {
-            return page.child(Spinner::new()).child("Reading the plant").into_any_element();
+            return page.child(Spinner::new()).child(rust_i18n::t!("Clade.Words.Reading").to_string()).into_any_element();
         };
         let unread: Vec<String> = doc.problems.iter().filter_map(|p| Path::new(p.split_once(": ")?.0).file_name().map(|n| n.to_string_lossy().into_owned())).collect();
         page.child(Icon::new(IconName::TriangleAlert).large().text_color(theme.warning))
-            .child(div().text_color(theme.foreground).font_semibold().child("This plant can't be shown"))
-            .child(if unread.is_empty() { "Its files have nothing in them to show.".to_string() } else { format!("These files are damaged or from another version: {}.", unread.join(", ")) })
+            .child(div().text_color(theme.foreground).font_semibold().child(rust_i18n::t!("Clade.Editor.CantShow").to_string()))
+            .child(if unread.is_empty() { rust_i18n::t!("Clade.Editor.NothingToShow").to_string() } else { rust_i18n::t!("Clade.Editor.Damaged", files = unread.join(", ")).to_string() })
             .into_any_element()
     }
 }
 
 /// A toolbar toggle.
-fn toggle(id: &'static str, label: &'static str, on: bool) -> Button {
+fn toggle(id: &'static str, label: String, on: bool) -> Button {
     Button::new(id).label(label).small().outline().selected(on)
 }
 

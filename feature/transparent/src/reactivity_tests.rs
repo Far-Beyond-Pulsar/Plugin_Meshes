@@ -157,7 +157,7 @@ fn production_pipelines_accept_coverage_and_legacy_templates() {
                         "the legacy program still writes coverage: the transparent \
                          program's output changed, update this test's edit"
                     );
-                    pass.program = Box::leak(source.into_boxed_str());
+                    pass.program = source.into();
                 }
                 let key = RadiantShaderKey {
                     template_id: 0,
@@ -182,8 +182,16 @@ fn the_suns_shadow_maps_are_asked_for_only_after_a_frame_that_drew() {
     pollster::block_on(async {
         let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env());
         let adapter = instance.request_adapter(&Default::default()).await.unwrap();
-        let (device, queue) = adapter.request_device(&Default::default()).await.unwrap();
+        let (device, queue) = adapter
+            .request_device(&wgpu::DeviceDescriptor {
+                // Room for the maps: a device without has no use for them.
+                required_limits: adapter.limits(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
         let mut pass = TransparentPass::new(&device, wgpu::TextureFormat::Rgba16Float);
+        assert_eq!(pass.surface_shadows(), SurfaceShadows::Maps);
         assert!(!pass.drew_layers, "nothing was drawn yet");
         let camera = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,

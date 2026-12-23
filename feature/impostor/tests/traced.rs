@@ -64,7 +64,6 @@ fn brute(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 ";
 
-
 fn random(state: &mut u32) -> f32 {
     *state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
     (*state >> 8) as f32 / (1u32 << 24) as f32
@@ -76,7 +75,13 @@ fn crown(device: &wgpu::Device, queue: &wgpu::Queue, seed: u32, tall: f32) -> Im
 }
 
 /// A crown of `count` small triangles above a ground point.
-fn leaves(device: &wgpu::Device, queue: &wgpu::Queue, seed: u32, tall: f32, count: usize) -> Impostor {
+fn leaves(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    seed: u32,
+    tall: f32,
+    count: usize,
+) -> Impostor {
     let mut state = seed;
     let mut next = move || random(&mut state) * 2.0 - 1.0;
     let mut positions = Vec::new();
@@ -224,13 +229,13 @@ fn sun(toward: Vec3) -> DirectionalLights {
     let mut row = DirectionalLights::default();
     row.lights[0] = DirectionalLight {
         toward: [toward.x, toward.y, toward.z, 1.0],
-        radiance: [10.0, 10.0, 10.0, 0.0],
+        // The first row of the light list.
+        radiance: [10.0, 10.0, 10.0, f32::from_bits(1)],
         disk: [0.0; 4],
     };
     row.count = [1, 0, 0, 0];
     row
 }
-
 
 /// A scene's casters in a grid the GPU builds, and the traversal's two entry points over receivers.
 struct Rig {
@@ -246,6 +251,7 @@ struct Rig {
     caster_counts: wgpu::Buffer,
     stats: wgpu::Buffer,
     lights: wgpu::Buffer,
+    light_list: wgpu::Buffer,
     core_layout: wgpu::BindGroupLayout,
     io_layout: wgpu::BindGroupLayout,
     pipelines: [wgpu::ComputePipeline; 2],
@@ -278,7 +284,10 @@ impl Lookup {
 
 impl Rig {
     /// `None` without a GPU that binds texture arrays.
-    fn new(impostors: impl FnOnce(&wgpu::Device, &wgpu::Queue) -> Vec<Impostor>, scene: impl FnOnce(&[Impostor]) -> Scene) -> Option<(Self, Scene)> {
+    fn new(
+        impostors: impl FnOnce(&wgpu::Device, &wgpu::Queue) -> Vec<Impostor>,
+        scene: impl FnOnce(&[Impostor]) -> Scene,
+    ) -> Option<(Self, Scene)> {
         let Some((device, queue)) = device() else {
             eprintln!("no GPU adapter: skipped");
             return None;
@@ -312,17 +321,32 @@ impl Rig {
         );
         let casters: Vec<u32> = (0..rows).flat_map(|i| [3, 1, 0, 0, i]).collect();
         let casters = init(&device, bytemuck::cast_slice(&casters), storage);
-        let caster_counts = init(&device, bytemuck::cast_slice(&[rows, 0, 0, 0, 0, 0, 0]), storage);
+        let caster_counts = init(
+            &device,
+            bytemuck::cast_slice(&[rows, 0, 0, 0, 0, 0, 0]),
+            storage,
+        );
         let stats = init(
             &device,
             &vec![0u8; helio_core::stats::CAPACITY as usize * 4],
             storage,
         );
-        let lights = init(&device, bytemuck::bytes_of(&DirectionalLights::default()), storage);
+        let lights = init(
+            &device,
+            bytemuck::bytes_of(&DirectionalLights::default()),
+            storage,
+        );
+        // The sun's row: it casts shadows.
+        let light_list = init(
+            &device,
+            bytemuck::bytes_of(&helio_light_api::GpuLight::default()),
+            storage,
+        );
 
         let mut builder = GridBuilder::new(&device);
         let grid = builder.buffers(&device, rows);
-        let mut descs = vec![<GpuImpostorDesc as bytemuck::Zeroable>::zeroed(); TRACED_SLOTS as usize];
+        let mut descs =
+            vec![<GpuImpostorDesc as bytemuck::Zeroable>::zeroed(); TRACED_SLOTS as usize];
         for (slot, impostor) in impostors.iter().enumerate() {
             descs[slot] = GpuImpostorDesc::from(&impostor.desc);
         }
@@ -412,6 +436,7 @@ impl Rig {
             caster_counts,
             stats,
             lights,
+            light_list,
             core_layout,
             io_layout,
             pipelines,
@@ -436,6 +461,7 @@ impl Rig {
                 GridInputs {
                     camera: &self.camera,
                     sun: &self.lights,
+                    lights: &self.light_list,
                     casters: &self.casters,
                     caster_counts: &self.caster_counts,
                     instances: &self.instances,
@@ -649,17 +675,45 @@ fn stack(impostors: &[Impostor]) -> Scene {
         data.bounds = [centre.x, centre.y, centre.z, desc.radius];
         data.flags = CASTS_SHADOW | IMPOSTOR | IMPOSTOR_READY;
         data.object_row = i;
-        scene.representation.push(REPRESENTATION_IMPOSTOR | REPRESENTATION_IMPOSTOR_FIRST);
+        scene
+            .representation
+            .push(REPRESENTATION_IMPOSTOR | REPRESENTATION_IMPOSTOR_FIRST);
         scene.expected[0] += 1;
         scene.instances.push(data);
     }
     scene
 }
 
+/// A sun whose shadows are turned off throws none, traced ones included: no grid is built for it.
+#[test]
+fn a_sun_that_casts_no_shadows_builds_no_grid() {
+    let Some((mut rig, _)) = Rig::new(
+        |device, queue| vec![crown(device, queue, 21, 1.0), crown(device, queue, 77, 2.5)],
+        scene,
+    ) else {
+        return;
+    };
+    let toward = Vec3::new(0.4, 0.8, 0.3).normalize();
+    let traces = |rig: &mut Rig, casts: bool| {
+        let mut row = helio_light_api::GpuLight::default();
+        row.set_ray_traced_shadows(casts);
+        rig.queue
+            .write_buffer(&rig.light_list, 0, bytemuck::bytes_of(&row));
+        rig.build(toward);
+        let frame = read(&rig.device, &rig.queue, &rig.grid.frame);
+        f32::from_bits(frame[3]) > 0.5
+    };
+    assert!(traces(&mut rig, true));
+    assert!(!traces(&mut rig, false));
+    assert!(traces(&mut rig, true));
+}
+
 #[test]
 fn a_lookup_in_a_crowded_cell_does_bounded_work_and_counts_the_cut() {
-    let Some((mut rig, scene)) = Rig::new(|device, queue| vec![leaves(device, queue, 21, 1.0, 24)], stack)
-    else {
+    let Some((mut rig, scene)) = Rig::new(
+        |device, queue| vec![leaves(device, queue, 21, 1.0, 24)],
+        stack,
+    ) else {
         return;
     };
     let toward = Vec3::new(0.05, 1.0, 0.03).normalize();
@@ -686,15 +740,37 @@ fn a_lookup_in_a_crowded_cell_does_bounded_work_and_counts_the_cut() {
     let unbounded = brute.iter().map(|l| l.steps).max().unwrap_or(0);
     let cut = grid.iter().filter(|l| l.cut).count();
     let listed = grid.iter().map(|l| l.references).max().unwrap_or(0);
-    println!("{cut} of {} cut, cells list {listed}, most steps {most} (every caster: {unbounded})", grid.len());
-    assert!(listed > traced::TRACED_MAX_REFS, "the receivers' cells list {listed}");
-    assert!(most <= bound, "a lookup took {most} steps, past its bound {bound}");
-    assert!(unbounded > bound, "every caster costs only {unbounded} steps: the stack does not test the bound");
+    println!(
+        "{cut} of {} cut, cells list {listed}, most steps {most} (every caster: {unbounded})",
+        grid.len()
+    );
+    assert!(
+        listed > traced::TRACED_MAX_REFS,
+        "the receivers' cells list {listed}"
+    );
+    assert!(
+        most <= bound,
+        "a lookup took {most} steps, past its bound {bound}"
+    );
+    assert!(
+        unbounded > bound,
+        "every caster costs only {unbounded} steps: the stack does not test the bound"
+    );
     assert!(cut > 0, "no lookup was cut");
-    let spent = grid.iter().zip(&points).filter(|(l, p)| p[1] < 0.0 && l.steps >= traced::TRACED_PIXEL_STEPS && l.cut).count();
-    assert!(spent > 0, "no receiver under the stack reached the step budget (most {most})");
+    let spent = grid
+        .iter()
+        .zip(&points)
+        .filter(|(l, p)| p[1] < 0.0 && l.steps >= traced::TRACED_PIXEL_STEPS && l.cut)
+        .count();
+    assert!(
+        spent > 0,
+        "no receiver under the stack reached the step budget (most {most})"
+    );
     for (lookup, point) in grid.iter().zip(&points).filter(|(_, p)| p[1] > 0.0) {
-        assert!(lookup.cut && lookup.mask == 0, "a receiver above every caster at {point:?}");
+        assert!(
+            lookup.cut && lookup.mask == 0,
+            "a receiver above every caster at {point:?}"
+        );
     }
     for (lookup, every) in grid.iter().zip(&brute) {
         // A cut lookup still stops nothing the full walk would not.

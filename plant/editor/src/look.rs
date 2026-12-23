@@ -30,14 +30,19 @@ pub enum Compare {
 impl Compare {
     pub const ALL: [Self; 5] = [Self::SideBySide, Self::Wipe, Self::Difference, Self::Original, Self::Clade];
 
-    pub fn label(self) -> &'static str {
+    /// The translation key of the name; also the button's id.
+    pub fn key(self) -> &'static str {
         match self {
-            Self::SideBySide => "Side by side",
-            Self::Wipe => "Wipe",
-            Self::Difference => "Difference",
-            Self::Original => "Original",
-            Self::Clade => "Clade",
+            Self::SideBySide => "Clade.Mode.SideBySide",
+            Self::Wipe => "Clade.Mode.Wipe",
+            Self::Difference => "Clade.Mode.Difference",
+            Self::Original => "Clade.Mode.Original",
+            Self::Clade => "Clade.Mode.Clade",
         }
+    }
+
+    pub fn label(self) -> String {
+        rust_i18n::t!(self.key()).to_string()
     }
 
     /// Whether the original mesh is drawn.
@@ -73,12 +78,17 @@ pub enum Sort {
 impl Sort {
     pub const ALL: [Self; 3] = [Self::Costliest, Self::MostCopies, Self::Name];
 
-    pub fn label(self) -> &'static str {
+    /// The translation key of the name; also the button's id.
+    pub fn key(self) -> &'static str {
         match self {
-            Self::Costliest => "Costliest",
-            Self::MostCopies => "Most copies",
-            Self::Name => "Name",
+            Self::Costliest => "Clade.Sort.Costliest",
+            Self::MostCopies => "Clade.Sort.MostCopies",
+            Self::Name => "Clade.Sort.Name",
         }
+    }
+
+    pub fn label(self) -> String {
+        rust_i18n::t!(self.key()).to_string()
     }
 }
 
@@ -94,12 +104,17 @@ pub enum Pieces {
 impl Pieces {
     pub const ALL: [Self; 3] = [Self::All, Self::Leaves, Self::Bark];
 
-    pub fn label(self) -> &'static str {
+    /// The translation key of the name; also the button's id.
+    pub fn key(self) -> &'static str {
         match self {
-            Self::All => "All",
-            Self::Leaves => "Leaves",
-            Self::Bark => "Bark",
+            Self::All => "Clade.Pieces.All",
+            Self::Leaves => "Clade.Pieces.Leaves",
+            Self::Bark => "Clade.Pieces.Bark",
         }
+    }
+
+    pub fn label(self) -> String {
+        rust_i18n::t!(self.key()).to_string()
     }
 
     fn takes(self, leaf: bool) -> bool {
@@ -267,7 +282,7 @@ impl Look {
 /// Whether `piece` (an index in [`Model::pieces`]) is one a search for `query` (lower case) names.
 fn piece_matches(query: &str, model: &Model, piece: usize) -> bool {
     let p = &model.pieces[piece];
-    p.name.to_lowercase().contains(query) || (if p.leaf { "leaves" } else { "bark twigs" }).split(' ').any(|word| word.starts_with(query))
+    p.name.to_lowercase().contains(query) || (if p.leaf { rust_i18n::t!("Clade.Search.Leaves").to_string() } else { rust_i18n::t!("Clade.Search.Bark").to_string() }).split(' ').any(|word| word.starts_with(query))
 }
 
 /// The blocks the parts list shows for `query`, in `sort` order: those it names, and those with a piece it names.

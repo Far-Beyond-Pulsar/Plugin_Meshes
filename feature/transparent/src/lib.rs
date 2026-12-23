@@ -126,10 +126,51 @@ pub fn shading_program() -> &'static str {
         .as_str()
 }
 
-/// The snippets [`shading_program`] composes with: the meshes' rows, the
-/// lights' forward function (with the forward shadows where the device has
-/// room for them, `shadowed`), the frame's BSDF, media and sky.
-pub fn program_snippets(shadowed: bool) -> Vec<helio_core::shader::ShaderSnippet> {
+/// How the lights' visibility at a layer's fragment is found
+/// (`light_visibility`, bind group 3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SurfaceShadows {
+    /// It is not: every light is unoccluded, and there is no group 3.
+    None,
+    /// From the shadow maps ([`helio_light_api::ForwardShadows`]).
+    Maps,
+    /// With a ray a light against the frame's meshes
+    /// ([`helio_mesh_api::RayOccluders`]).
+    Rays,
+}
+
+/// [`shading_program`] for layers shadowed as `shadows` says, on a device
+/// whose texture table is bound as `binding`: traced shadows declare the
+/// scene they are traced against.
+pub fn shadowed_program(
+    shadows: SurfaceShadows,
+    binding: helio_mats::MaterialBindingConfig,
+) -> std::borrow::Cow<'static, str> {
+    match shadows {
+        SurfaceShadows::None | SurfaceShadows::Maps => shading_program().into(),
+        SurfaceShadows::Rays => format!(
+            "enable wgpu_ray_query;\n//!use light_rays\n{}\n{}",
+            shading_program(),
+            helio_mesh_api::RayOccluders::bindings_wgsl(
+                binding,
+                helio_mesh_api::OccluderAlpha::ReadersTable,
+                helio_light_api::FORWARD_SHADOWS_GROUP,
+            ),
+        )
+        .into(),
+    }
+}
+
+/// `light_visibility` traced (`//!use light_visibility`).
+const TRACED_VISIBILITY_SNIPPET: helio_core::shader::ShaderSnippet = helio_core::wgsl_snippet!(
+    "//!use light_visibility",
+    "../shaders/traced_visibility.wgsl"
+);
+
+/// The snippets [`shadowed_program`] composes with: the meshes' rows, the
+/// lights' forward function and its visibility as `shadows` says, the
+/// frame's BSDF, media and sky.
+pub fn program_snippets(shadows: SurfaceShadows) -> Vec<helio_core::shader::ShaderSnippet> {
     let mut snippets = vec![
         helio_mesh_api::DRAW_ROWS_SNIPPET,
         helio_mesh_api::SKINNING_SNIPPET,
@@ -147,15 +188,21 @@ pub fn program_snippets(shadowed: bool) -> Vec<helio_core::shader::ShaderSnippet
         // The octahedral normal map the back faces' normals are stored in.
         helio_frame_api::lighting::indirect_occlusion::SNIPPET,
     ];
-    if shadowed {
-        snippets.extend([
+    match shadows {
+        SurfaceShadows::None => snippets.push(helio_light_api::LIGHT_UNSHADOWED_SNIPPET),
+        SurfaceShadows::Maps => snippets.extend([
             helio_light_api::SHADOW_ATLAS_SNIPPET,
             helio_light_api::SHADOW_LOOKUP_SNIPPET,
             helio_light_api::SHADOW_FILTER_SNIPPET,
             helio_light_api::FORWARD_SHADOWS_SNIPPET,
-        ]);
-    } else {
-        snippets.push(helio_light_api::LIGHT_UNSHADOWED_SNIPPET);
+        ]),
+        SurfaceShadows::Rays => {
+            snippets.extend(helio_mesh_api::RAY_OCCLUDER_SNIPPETS);
+            snippets.extend([
+                helio_light_api::LIGHT_RAY_SNIPPET,
+                TRACED_VISIBILITY_SNIPPET,
+            ]);
+        }
     }
     snippets
 }
@@ -187,7 +234,30 @@ struct TransparentGlobals {
     time: f32,
     /// The most blur levels the composite has.
     blur_levels: f32,
-    _pad2: u32,
+    /// Rays toward local lights a fragment traces ([`TransparencySettings::shadow_rays`]).
+    shadow_rays: u32,
+}
+
+/// The bind group of the layers' shadows, by [`SurfaceShadows`].
+enum ShadowSource {
+    Maps(helio_light_api::ForwardShadows),
+    Rays(Box<helio_mesh_api::RayOccluders>),
+}
+
+impl ShadowSource {
+    fn layout(&self) -> &wgpu::BindGroupLayout {
+        match self {
+            Self::Maps(maps) => maps.layout(),
+            Self::Rays(rays) => rays.layout(),
+        }
+    }
+
+    fn bind_group(&mut self, ctx: &PassContext) -> wgpu::BindGroup {
+        match self {
+            Self::Maps(maps) => maps.bind_group(ctx).clone(),
+            Self::Rays(rays) => rays.bind_group(ctx),
+        }
+    }
 }
 
 /// A texture binding of `sample_type` and `dimension`, fragment stage.
@@ -257,7 +327,7 @@ pub struct TransparentPass {
     /// The shadows of the surfaces it lights, on a device whose limits have
     /// room for them beside the pass's own bindings; without, they are lit
     /// unshadowed.
-    shadows: Option<helio_light_api::ForwardShadows>,
+    shadows: Option<ShadowSource>,
     /// The back faces' depth pipelines (by reversed winding), compiled off
     /// the frame, and their layout (the scene group only).
     /// By (reversed winding, second layer).
@@ -271,10 +341,11 @@ pub struct TransparentPass {
     /// 1x1, one layer, depth 0 (sky), which reads as "no back face".
     no_glass_back: wgpu::TextureView,
     no_glass_normals: wgpu::TextureView,
+    /// [`shadowed_program`] as its layers are shadowed.
+    program: std::borrow::Cow<'static, str>,
     /// The material variants' pipelines, compiled off the frame.
     pipelines: helio_core::compile::Variants<RadiantShaderKey, helio_core::shader::DeferredRender>,
     /// [`TRANSPARENT_PROGRAM`] with the media composite.
-    program: &'static str,
     /// The built-in surface templates (classes 0 to 5), as the G-buffer has
     /// them, while no shared registry is given.
     local_templates: helio_mats::RadiantTemplateRegistry,
@@ -646,10 +717,10 @@ impl TransparentPass {
             ..Default::default()
         });
         let shadows = (!feedback && Self::shadows_fit(device)).then(|| {
-            helio_light_api::ForwardShadows::new(
+            ShadowSource::Maps(helio_light_api::ForwardShadows::new(
                 device,
                 helio_light_api::ShadowSettings::default().quality,
-            )
+            ))
         });
         let pipeline_layout = Self::pipeline_layout(
             device,
@@ -658,10 +729,6 @@ impl TransparentPass {
             (!feedback).then_some(&medium_layout),
             shadows.as_ref(),
         );
-
-        // The program with each fragment composited through the frame's
-        // media at its own depth.
-        let program = shading_program();
 
         let no_zbins = helio_light_api::zbin_stand_in(device);
         let (no_sun_maps, no_sun_pages, no_sun_frame) =
@@ -690,7 +757,7 @@ impl TransparentPass {
             specular_aa: Default::default(),
             feedback_layout: Default::default(),
             pipelines: Default::default(),
-            program,
+            program: shading_program().into(),
             local_templates: helio_mats::RadiantTemplateRegistry::new(),
             shared_registry: None,
             pipeline_layout,
@@ -746,7 +813,7 @@ impl TransparentPass {
         scene: &wgpu::BindGroupLayout,
         materials: &wgpu::BindGroupLayout,
         medium: Option<&wgpu::BindGroupLayout>,
-        shadows: Option<&helio_light_api::ForwardShadows>,
+        shadows: Option<&ShadowSource>,
     ) -> wgpu::PipelineLayout {
         let mut groups = vec![Some(scene), Some(materials), medium];
         groups.extend(shadows.map(|shadows| Some(shadows.layout())));
@@ -765,17 +832,45 @@ impl TransparentPass {
         quality: helio_light_api::ShadowQuality,
     ) -> Self {
         if self.shadows.is_some() {
-            let shadows = helio_light_api::ForwardShadows::new(device, quality);
-            self.pipeline_layout = Self::pipeline_layout(
-                device,
-                &self.bind_group_layout_0,
-                &self.bind_group_layout_1,
-                Some(&self.medium_layout),
-                Some(&shadows),
-            );
-            self.shadows = Some(shadows);
+            let maps = helio_light_api::ForwardShadows::new(device, quality);
+            self.set_shadows(device, ShadowSource::Maps(maps));
         }
         self
+    }
+
+    /// Trace the surfaces' shadows, a ray a light, instead of reading shadow
+    /// maps: for a graph that draws none (`helio_light_api::shadows_traced`).
+    /// The device has ray queries.
+    pub fn with_traced_shadows(mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+        let rays = helio_mesh_api::RayOccluders::new(
+            device,
+            queue,
+            wgpu::ShaderStages::FRAGMENT,
+            helio_mesh_api::OccluderAlpha::ReadersTable,
+        );
+        self.set_shadows(device, ShadowSource::Rays(Box::new(rays)));
+        self
+    }
+
+    fn set_shadows(&mut self, device: &wgpu::Device, shadows: ShadowSource) {
+        self.pipeline_layout = Self::pipeline_layout(
+            device,
+            &self.bind_group_layout_0,
+            &self.bind_group_layout_1,
+            Some(&self.medium_layout),
+            Some(&shadows),
+        );
+        self.shadows = Some(shadows);
+        self.program = shadowed_program(self.surface_shadows(), self.material_binding);
+    }
+
+    /// How its layers are shadowed.
+    pub fn surface_shadows(&self) -> SurfaceShadows {
+        match &self.shadows {
+            None => SurfaceShadows::None,
+            Some(ShadowSource::Maps(_)) => SurfaceShadows::Maps,
+            Some(ShadowSource::Rays(_)) => SurfaceShadows::Rays,
+        }
     }
 
     /// Composite each fragment through `media` at its own depth (over a
@@ -1244,8 +1339,8 @@ impl RenderPass for TransparentPass {
         _ctx: &helio_core::PrepareContext,
         demands: &mut helio_core::FrameDemands,
     ) {
-        // Transparent surfaces are shadowed by the maps.
-        if self.drew_layers {
+        // Transparent surfaces are shadowed by the maps, unless traced.
+        if self.drew_layers && self.surface_shadows() == SurfaceShadows::Maps {
             demands.demand(helio_light_api::SUN_SHADOW_MAPS);
         }
     }
@@ -1353,8 +1448,10 @@ impl RenderPass for TransparentPass {
         builder.read_optional(helio_frame_api::lighting::sky::SKY_FRAME);
         builder.read_optional(helio_frame_api::lighting::sky::SKY_TABLE);
         builder.read_optional(helio_frame_api::lighting::sky::SKY_RADIANCE);
-        if self.shadows.is_some() {
-            helio_light_api::ForwardShadows::declare(builder);
+        match self.surface_shadows() {
+            SurfaceShadows::None => {}
+            SurfaceShadows::Maps => helio_light_api::ForwardShadows::declare(builder),
+            SurfaceShadows::Rays => helio_mesh_api::RayOccluders::declare(builder),
         }
         builder.read("object_batch");
         builder.read("culled_batch");
@@ -1396,7 +1493,7 @@ impl RenderPass for TransparentPass {
                 refraction: u32::from(self.settings.refraction),
                 time: ctx.time,
                 blur_levels: self.settings.blur_levels as f32,
-                _pad2: 0,
+                shadow_rays: self.settings.shadow_rays,
             }),
         );
         Ok(())
@@ -1582,9 +1679,7 @@ impl TransparentPass {
                 continue;
             }
             let layout = self.back_layout.clone();
-            let program = self.program;
             let material_binding = helio_mats::MaterialBindingConfig::for_device(device);
-            let shadowed = self.shadows.is_some();
             let template = self
                 .local_templates
                 .get(0)
@@ -1597,9 +1692,10 @@ impl TransparentPass {
                 move |device| {
                     let source = helio_mats::radiant::compose_program(
                         &template,
-                        program,
+                        shading_program(),
                         "",
-                        &program_snippets(shadowed),
+                        // No fragment stage: nothing is lit.
+                        &program_snippets(SurfaceShadows::None),
                         material_binding,
                         helio_mats::ProgramRole::Shading,
                     );
@@ -2186,14 +2282,14 @@ impl TransparentPass {
         } else {
             String::new()
         };
-        let program = self.program;
+        let program = self.program.clone();
         let supports_reactivity = program.contains("HELIO_TRANSPARENT_REACTIVITY");
         let reactive_mask = self.reactive_mask;
         let layout = self.pipeline_layout.clone();
         let material_binding = helio_mats::MaterialBindingConfig::for_device(device);
         let role = self.role;
         let feedback = role == helio_mats::ProgramRole::Feedback;
-        let shadowed = self.shadows.is_some();
+        let shadows = self.surface_shadows();
         let specular_aa = self.specular_aa.constants();
         let feedback_layout = self.feedback_layout;
         let label = format!(
@@ -2212,10 +2308,10 @@ impl TransparentPass {
                         feedback_layout,
                     ));
                 }
-                let snippets = program_snippets(shadowed);
+                let snippets = program_snippets(shadows);
                 let source = helio_mats::radiant::compose_program(
                     &template,
-                    program,
+                    &program,
                     &graph_wgsl,
                     &snippets,
                     material_binding,
