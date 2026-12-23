@@ -19,9 +19,12 @@
 //! corners of T of d(corner, s)`. The candidates are the nearest triangles to
 //! `T`'s corners and centroid; the smallest such corner maximum bounds `T`.
 //! Where the bound is loose (`T` straddles several candidates) and could
-//! decide the group's error, `T` is split at its edge midpoints and the halves
-//! bounded again (branch and bound). The bound is exact on smooth regions,
-//! where one candidate covers the whole triangle, and never underestimates.
+//! decide the group's error, `T` is cut along all the triangles it lies over
+//! ([`cover`]): the part over each is convex, so its own corners bound it. That
+//! needs the other surface to be whole there; where it is not (an open edge, a
+//! fold), or a part genuinely exceeds what is asked, `T` is split at its edge
+//! midpoints and the halves bounded again (branch and bound). The bound is
+//! exact where the two surfaces face each other, and never underestimates.
 //!
 //! Because `O` is the original surface (not the previous level), the measured
 //! value already contains everything earlier levels changed: the parent error
@@ -58,10 +61,8 @@ use helio_vg_format::VertexAttr;
 use rayon::prelude::*;
 
 use crate::math::*;
-use crate::nearest::{bounds, Near, Stack, TriSet};
-use std::f32::consts::{PI, TAU};
+use crate::nearest::{Near, Stack, TriSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::OnceLock;
 
 /// A triangle's distance bound is refined only while it exceeds the group's
 /// sampled maximum by more than this fraction. The result is a rigorous bound
@@ -83,10 +84,6 @@ const FRAC_1_SQRT_3: f32 = 0.577_350_3;
 /// Midpoint subdivisions of one triangle at most when tightening its bound
 /// (4^depth pieces).
 const REFINE_DEPTH: u32 = 8;
-/// More triangles than this are searched through their hierarchy.
-const MANY: usize = 48;
-/// More triangles than this are looked through again for each piece.
-const FEW: usize = 8;
 
 /// Closest point of triangle `abc` to `p` (Ericson, RTCD 5.1.5): squared
 /// distance and the barycentric weights of `a`, `b` and `c` at that point.
@@ -228,53 +225,6 @@ pub struct Measured {
 /// Triangles handled together; they share a [`Scratch`].
 const BATCH: usize = 256;
 
-/// The fan around a vertex, when its triangles allow one.
-type FanAt = (V3, Option<Fan>);
-
-/// A surface distances are bounded to.
-struct Target {
-    set: TriSet,
-    /// Fans already worked out, by a hash of their vertex. A slot keeps the
-    /// first fan it gets; which one that is changes no result.
-    fans: Vec<OnceLock<Box<FanAt>>>,
-}
-
-impl std::ops::Deref for Target {
-    type Target = TriSet;
-    fn deref(&self) -> &TriSet {
-        &self.set
-    }
-}
-
-impl Target {
-    /// Most fans kept (about 1 KiB each).
-    const FANS: usize = 1 << 15;
-
-    fn new(tris: Vec<[V3; 3]>) -> Self {
-        let slots = (tris.len() * 2).next_power_of_two().min(Self::FANS);
-        let set = TriSet::new(tris);
-        Self { set, fans: std::iter::repeat_with(OnceLock::new).take(slots).collect() }
-    }
-
-    /// The fan around the corner `v`.
-    fn fan<'a>(&'a self, v: V3, scratch: &'a mut Scratch) -> Option<&'a Fan> {
-        let bits = v.map(f32::to_bits);
-        let mut make = || {
-            self.set.fan(v, &mut scratch.stack, &mut scratch.ids);
-            let tris: Vec<[V3; 3]> = scratch.ids.iter().map(|&i| self.set.tris[i as usize]).collect();
-            (v, Fan::new(v, &tris))
-        };
-        let slot = &self.fans[hash(bits) as usize & (self.fans.len() - 1)];
-        let kept = slot.get_or_init(|| Box::new(make()));
-        if kept.0.map(f32::to_bits) == bits {
-            return kept.1.as_ref();
-        }
-        let fan = make();
-        scratch.fan = Some(fan);
-        scratch.fan.as_ref()?.1.as_ref()
-    }
-}
-
 /// A hash of a position's bits.
 fn hash(bits: [u32; 3]) -> u32 {
     let h = bits.iter().fold(0u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x9E37_79B9_7F4A_7C15));
@@ -290,16 +240,14 @@ struct Scratch {
     /// Nearest triangles of points asked before (most triangles share their
     /// corners with their neighbours), by a hash of the point.
     known: Vec<Option<(V3, Near)>>,
-    around: Vec<u32>,
     ids: Vec<u32>,
-    /// A fan its [`Target`] had no room for.
-    fan: Option<FanAt>,
-    arc: Vec<(f32, f32)>,
+    /// Edges [`cover`] found, each with which way round a triangle has it.
+    edges: Vec<([u32; 3], [u32; 3], i32)>,
 }
 
 impl Scratch {
     /// [`TriSet::nearest`] of a point several triangles ask about.
-    fn nearest(&mut self, set: &Target, p: V3, hint: u32) -> Near {
+    fn nearest(&mut self, set: &TriSet, p: V3, hint: u32) -> Near {
         const KNOWN: usize = 512;
         if self.known.is_empty() {
             self.known.resize(KNOWN, None);
@@ -334,12 +282,10 @@ fn centroid(t: &[V3; 3]) -> V3 {
 /// `set`; `near` are the nearest triangles of its corners and centroid.
 ///
 /// The bound is the smallest of: for one candidate `s`, the largest corner
-/// distance to `s` (convexity, see the module docs); for two candidates, the
-/// same over the two parts of `t` on either side of a plane separating them
-/// ([`split_bound`]); and the corners' distances plus `t`'s covering radius.
-/// Any plane gives a valid bound; the one between the
-/// candidates' regions makes it tight where `t` straddles their shared edge.
-fn tri_bound(set: &Target, t: [V3; 3], near: [Near; 4], enough: f32, scratch: &mut Scratch) -> Bound {
+/// distance to `s` (convexity, see the module docs); the corners' distances plus
+/// `t`'s covering radius; and, while those exceed `enough` and what the samples
+/// already show, the bound of [`cover`].
+fn tri_bound(set: &TriSet, t: [V3; 3], near: [Near; 4], enough: f32, scratch: &mut Scratch) -> Bound {
     let lower = near.iter().fold(0.0f32, |m, x| m.max(x.dist));
     // Distance is 1-Lipschitz and every point of a triangle lies within
     // longest edge / sqrt(3) of a corner, so the corners' distances bound it
@@ -362,289 +308,34 @@ fn tri_bound(set: &Target, t: [V3; 3], near: [Near; 4], enough: f32, scratch: &m
         }
     }
     let cand = &cand[..n];
-    // Squared distance of every corner to every candidate.
-    let mut far = [[0.0f32; 3]; 4];
-    for (far, &a) in far.iter_mut().zip(cand) {
-        let s = &set.tris[a as usize];
-        *far = t.map(|p| point_tri_dist2(p, s[0], s[1], s[2]));
-    }
     let mut upper = f32::INFINITY;
-    for i in 0..n {
-        upper = upper.min(far[i].iter().copied().fold(0.0f32, f32::max));
-        for j in i + 1..n {
-            // Every corner is measured against one of the two.
-            let least = (0..3).map(|k| far[i][k].min(far[j][k])).fold(0.0f32, f32::max);
-            if least < upper {
-                let [a, b] = [cand[i], cand[j]].map(|x| &set.tris[x as usize]);
-                upper = upper.min(split_bound(t, (a, far[i]), (b, far[j]), upper));
-            }
-        }
+    for &a in cand {
+        let s = &set.tris[a as usize];
+        upper = upper.min(t.iter().fold(0.0f32, |m, &p| m.max(point_tri_dist2(p, s[0], s[1], s[2]))));
     }
-    // Fans around the candidates' vertices near `t`, while still loose.
-    let loose = |u: f32| u.sqrt() > (lower * (1.0 + REFINE_SLACK)).max(enough);
-    if loose(upper) {
-        let mut tried = [[0u32; 3]; 12];
-        let mut n = 0;
-        for &a in cand {
-            for v in set.tris[a as usize] {
-                let key = v.map(f32::to_bits);
-                if tried[..n].contains(&key) || t.iter().all(|&p| dist(p, v) > longest) {
-                    continue;
-                }
-                tried[n] = key;
-                n += 1;
-                let mut arc = std::mem::take(&mut scratch.arc);
-                if let Some(fan) = set.fan(v, scratch) {
-                    if let Some(b) = fan.bound(&t, upper, &mut arc) {
-                        upper = upper.min(b);
-                    }
-                }
-                scratch.arc = arc;
-                if !loose(upper) {
-                    break;
-                }
+    let goal = (lower * (1.0 + REFINE_SLACK)).max(enough);
+    if upper.sqrt().min(lipschitz) > goal {
+        let covered = match along_edge(&t, &set.tris[near[3].tri as usize]) {
+            Some((beside, height)) if 2.0 * height <= goal => {
+                cover(set, &beside, goal - height, scratch).map(|x| x + height)
             }
+            _ => cover(set, &t, goal, scratch),
+        };
+        if let Some(x) = covered {
+            return Bound { lower, upper: x.max(lower), near };
         }
     }
     Bound { lower, upper: upper.sqrt().min(lipschitz).max(lower), near }
 }
 
-/// Squared distance bound of `t` against `s1` on one side of a plane
-/// separating `s1` and `s2`, and against `s2` on the other. Each part of `t` is
-/// convex, so its maximum distance to its triangle is at the part's corners:
-/// `t`'s own corners on that side and the points where `t`'s edges cross the
-/// plane (which belong to both parts). Anything from `enough` up when the bound
-/// is not below it. `far1` and `far2` are the squared distances of `t`'s corners
-/// to `s1` and `s2`.
-fn split_bound(
-    t: [V3; 3],
-    (s1, far1): (&[V3; 3], [f32; 3]),
-    (s2, far2): (&[V3; 3], [f32; 3]),
-    enough: f32,
-) -> f32 {
-    let (n, d) = separating_plane(s1, s2);
-    let side = t.map(|p| dot(n, p) - d);
-    let d1 = |p: V3| point_tri_dist2(p, s1[0], s1[1], s1[2]);
-    let d2 = |p: V3| point_tri_dist2(p, s2[0], s2[1], s2[2]);
-    let mut worst = 0.0f32;
-    for k in 0..3 {
-        if worst >= enough {
-            break;
-        }
-        worst = worst.max(if side[k] >= 0.0 { far1[k] } else { far2[k] });
-        let j = (k + 1) % 3;
-        if (side[k] < 0.0) != (side[j] < 0.0) {
-            let s = side[k] / (side[k] - side[j]);
-            let x = add(t[k], scale(sub(t[j], t[k]), s));
-            worst = worst.max(d1(x)).max(d2(x));
-        }
-    }
-    worst
-}
+/// Most corners of a polygon [`clip`] cuts; each cut adds at most one.
+const CORNERS: usize = 15;
+/// A convex polygon: its corners, and how many there are.
+type Polygon = ([V3; CORNERS + 1], usize);
 
-/// A plane (unit normal `n`, offset `d`; `s1` on the positive side) between
-/// two triangles: through their shared edge, perpendicular to their mean
-/// surface, when they share one; else the bisector of their centroids.
-fn separating_plane(s1: &[V3; 3], s2: &[V3; 3]) -> (V3, f32) {
-    let c1 = scale(add(add(s1[0], s1[1]), s1[2]), 1.0 / 3.0);
-    let c2 = scale(add(add(s2[0], s2[1]), s2[2]), 1.0 / 3.0);
-    let mut shared = s1.iter().copied().filter(|p| s2.contains(p));
-    if let (Some(e0), Some(e1), None) = (shared.next(), shared.next(), shared.next()) {
-        let n1 = cross(sub(s1[1], s1[0]), sub(s1[2], s1[0]));
-        let n2 = cross(sub(s2[1], s2[0]), sub(s2[2], s2[0]));
-        let m = add(normalize(n1), normalize(n2));
-        let n = normalize(cross(sub(e1, e0), if length(m) > 1e-6 { m } else { n1 }));
-        if length(n) > 0.5 {
-            let n = if dot(n, sub(c1, e0)) < 0.0 {
-                scale(n, -1.0)
-            } else {
-                n
-            };
-            return (n, dot(n, e0));
-        }
-    }
-    let n = normalize(sub(c1, c2));
-    (n, dot(n, scale(add(c1, c2), 0.5)))
-}
-
-/// Squared distance bound of `t` against the fan of triangles `fan` around
-/// the vertex `v` they share. Seen along the fan's mean normal `n`, every
-/// fan triangle covers an angular wedge around `v`; when the wedges cover the
-/// full circle, every point of `t` lies in the wedge (a prism along `n`) of
-/// some fan triangle, and its distance to the surface is at most its distance
-/// to that triangle. Each wedge cuts a convex part out of `t`, whose maximum
-/// distance to its triangle is at the part's corners (convexity). Exact on a
-/// flat fan, where one candidate (or two, [`split_bound`]) leaves the points
-/// beside it in-plane distances that only deep subdivision would remove.
-/// `None` when the wedges leave a gap (an open fan, or a folded one).
-struct Fan {
-    v: V3,
-    /// Mean normal, and the two directions across it angles are measured in.
-    n: V3,
-    u: V3,
-    w: V3,
-    /// Box of its triangles.
-    lo: V3,
-    hi: V3,
-    wedges: Vec<Wedge>,
-}
-
-/// The directions around a fan's vertex one of its triangles covers.
-struct Wedge {
-    start: f32,
-    span: f32,
-    tri: [V3; 3],
-    /// Inward normals of the two planes along the fan's normal that bound it.
-    sides: [V3; 2],
-}
-
-impl Fan {
-    fn new(v: V3, fan: &[[V3; 3]]) -> Option<Self> {
-    let mut n = [0.0f32; 3];
-    for s in fan {
-        n = add(n, cross(sub(s[1], s[0]), sub(s[2], s[0])));
-    }
-    let n = normalize(n);
-    if length(n) < 0.5 {
-        return None;
-    }
-    let u = {
-        let a = if n[0].abs() < 0.9 {
-            [1.0, 0.0, 0.0]
-        } else {
-            [0.0, 1.0, 0.0]
-        };
-        normalize(sub(a, scale(n, dot(a, n))))
-    };
-    let w = cross(n, u);
-    let (lo, hi) = bounds(fan.as_flattened());
-    let mut out = Self { v, n, u, w, lo, hi, wedges: Vec::with_capacity(fan.len()) };
-    for s in fan {
-        let mut others = s.iter().copied().filter(|p| *p != v);
-        let (Some(a), Some(b), None) = (others.next(), others.next(), others.next()) else {
-            return None;
-        };
-        let (ta, tb) = (out.angle(a), out.angle(b));
-        let mut span = (tb - ta).rem_euclid(TAU);
-        let start = if span <= PI {
-            ta
-        } else {
-            span = TAU - span;
-            tb
-        };
-        if span > 0.0 {
-            let start = start.rem_euclid(TAU);
-            let dir = |a: f32| add(scale(u, a.cos()), scale(w, a.sin()));
-            // Counter-clockwise of the start edge, clockwise of the end edge.
-            let sides = [cross(n, dir(start)), scale(cross(n, dir(start + span)), -1.0)];
-            out.wedges.push(Wedge { start, span, tri: *s, sides });
-        }
-    }
-    Some(out)
-    }
-
-    fn angle(&self, p: V3) -> f32 {
-        let d = sub(p, self.v);
-        dot(d, self.w).atan2(dot(d, self.u))
-    }
-
-    /// The squared distance bound of `t`, or anything from `enough` up when it
-    /// is not below that, which `None` stands for too; `None` when the fan does
-    /// not cover `t`.
-    fn bound(&self, t: &[V3; 3], enough: f32, order: &mut Vec<(f32, f32)>) -> Option<f32> {
-    // A corner is measured against one triangle of the fan. A little room, for
-    // a corner that rounding leaves between two wedges.
-    let out = enough * (1.0 + 1e-3) + 1e-30;
-    for p in t {
-        let d2 = (0..3).map(|k| (self.lo[k] - p[k]).max(p[k] - self.hi[k]).max(0.0).powi(2));
-        if d2.sum::<f32>() > out {
-            return None;
-        }
-    }
-    for &p in t {
-        let far = |w: &Wedge| point_tri_dist2(p, w.tri[0], w.tri[1], w.tri[2]) > out;
-        if self.wedges.iter().all(far) {
-            return None;
-        }
-    }
-    let (v, n) = (self.v, self.n);
-    // The wedges must cover every direction from `v` that `t` reaches: the
-    // arc of `t`'s corners when `v` lies outside `t` (seen along `n`), else
-    // the full circle. An open fan (the mesh border) can still cover a
-    // triangle that lies inside the mesh.
-    let mut rel = [0.0f32; 3];
-    let mut count = 0;
-    for &p in t {
-        if length(sub(sub(p, v), scale(n, dot(sub(p, v), n)))) > 0.0 {
-            rel[count] = self.angle(p);
-            count += 1;
-        }
-    }
-    let (arc_start, arc_span) = {
-        let a = &mut rel[..count];
-        a.sort_unstable_by(f32::total_cmp);
-        // Largest gap between consecutive corner directions: the arc is its
-        // complement, when that is less than half a turn.
-        let mut best = (0.0f32, 0.0f32);
-        for k in 0..a.len() {
-            let next = if k + 1 < a.len() {
-                a[k + 1]
-            } else {
-                a[0] + TAU
-            };
-            if next - a[k] > best.0 {
-                best = (next - a[k], next);
-            }
-        }
-        if a.is_empty() || TAU - best.0 >= PI {
-            (0.0, TAU)
-        } else {
-            (best.1.rem_euclid(TAU), TAU - best.0)
-        }
-    };
-    order.clear();
-    for &Wedge { start, span, .. } in &self.wedges {
-        let s = (start - arc_start).rem_euclid(TAU);
-        order.push((s, span));
-        if s + span > TAU {
-            order.push((s - TAU, span));
-        }
-    }
-    order.sort_by(|x, y| x.0.total_cmp(&y.0));
-    let tol = 1e-4;
-    let mut reach = 0.0f32;
-    for &(start, span) in order.iter() {
-        if reach >= arc_span - tol {
-            break;
-        }
-        if start > reach + tol {
-            return None;
-        }
-        reach = reach.max(start + span);
-    }
-    if reach < arc_span - tol {
-        return None;
-    }
-    let mut worst = 0.0f32;
-    for wedge in &self.wedges {
-        if worst >= enough {
-            break;
-        }
-        let (part, corners) = clip(t, v, wedge.sides[0]);
-        let (part, corners) = clip(&part[..corners], v, wedge.sides[1]);
-        let s = &wedge.tri;
-        for &p in &part[..corners] {
-            worst = worst.max(point_tri_dist2(p, s[0], s[1], s[2]));
-        }
-    }
-    Some(worst)
-    }
-}
-
-/// The part of the convex polygon `poly` (at most a triangle cut once) where
-/// `dot(p - o, m) >= 0`, and its number of corners.
-fn clip(poly: &[V3], o: V3, m: V3) -> ([V3; 8], usize) {
-    let mut out = [[0.0f32; 3]; 8];
+/// The part of the convex polygon `poly` where `dot(p - o, m) >= 0`.
+fn clip(poly: &[V3], o: V3, m: V3) -> Polygon {
+    let mut out = [[0.0f32; 3]; CORNERS + 1];
     let mut n = 0;
     let mut push = |p: V3| {
         out[n] = p;
@@ -663,56 +354,159 @@ fn clip(poly: &[V3], o: V3, m: V3) -> ([V3; 8], usize) {
     (out, n)
 }
 
-/// Tighten the bound of `t` by midpoint subdivision until it is below `goal`
-/// or the depth runs out; always an upper bound. The goal rises to what `t`
-/// is already known to reach (its sampled distance, then each finished
+/// Squared distance from `p` to the segment `ab`.
+fn segment_dist2(p: V3, a: V3, b: V3) -> f32 {
+    let ab = sub(b, a);
+    let u = (dot(sub(p, a), ab) / dot(ab, ab).max(f32::MIN_POSITIVE)).clamp(0.0, 1.0);
+    let d = sub(p, add(a, scale(ab, u)));
+    dot(d, d)
+}
+
+/// A triangle on the longest edge of `t` that faces as `s` does, on the side
+/// `s` is, and the height of `t` over that edge: no point of `t` is farther
+/// from the triangle than that. A sliver faces anywhere; this is how to look at
+/// it from the surface it lies on.
+fn along_edge(t: &[V3; 3], s: &[V3; 3]) -> Option<([V3; 3], f32)> {
+    let length2 = |k: usize| {
+        let e = sub(t[(k + 1) % 3], t[k]);
+        dot(e, e)
+    };
+    let k = (1..3).fold(0, |k, j| if length2(j) > length2(k) { j } else { k });
+    let (a, b, c) = (t[k], t[(k + 1) % 3], t[(k + 2) % 3]);
+    let across = scale(cross(normalize(cross(sub(s[1], s[0]), sub(s[2], s[0]))), sub(b, a)), 0.5);
+    let middle = scale(add(a, b), 0.5);
+    let ([a, b], across) = if dot(across, sub(centroid(s), middle)) < 0.0 {
+        ([b, a], scale(across, -1.0))
+    } else {
+        ([a, b], across)
+    };
+    let height = segment_dist2(c, a, b).sqrt();
+    (dot(across, across) > 0.0).then(|| ([a, b, add(middle, across)], height))
+}
+
+/// A bound of `t` of at most `goal` (`t`'s distance to the surface of `set`), from
+/// the triangles it lies over, seen along its normal: the part of `t` over a
+/// triangle is convex, so its corners' distances to that triangle bound it.
+/// `None` when they do not show that every point of `t` is that close.
+///
+/// How many of the triangles that close, and facing as `t` does, lie over a
+/// point changes only across an open edge (one that no other of them has the
+/// other way round). So where one of them lies over some point of `t` and no
+/// open edge crosses it, they cover it. An open edge near a side of `t` (a
+/// surface often ends where `t` does, give or take the simplifier's
+/// placement) takes only a strip away: each point of the strip is close to the
+/// rest of `t`, and so are its distances.
+fn cover(set: &TriSet, t: &[V3; 3], goal: f32, scratch: &mut Scratch) -> Option<f32> {
+    let n = normalize(cross(sub(t[1], t[0]), sub(t[2], t[0])));
+    if length(n) < 0.5 {
+        return None;
+    }
+    // Of side `k`, from corner `k` to the next: the direction into `t`.
+    let sides: [V3; 3] = std::array::from_fn(|k| normalize(cross(n, sub(t[(k + 1) % 3], t[k]))));
+    let inside = |k: usize, p: V3| dot(sub(p, t[k]), sides[k]);
+    let Scratch { stack, ids, edges, .. } = scratch;
+    set.around(t, goal, stack, ids);
+    edges.clear();
+    let mut worst = 0.0f32;
+    ids.retain(|&i| {
+        let s = &set.tris[i as usize];
+        // What lies beyond one side of `t` is not over it, and crosses it nowhere.
+        let beyond: [[bool; 3]; 3] = std::array::from_fn(|side| s.map(|p| inside(side, p) <= 0.0));
+        let up = dot(cross(sub(s[1], s[0]), sub(s[2], s[0])), n);
+        if up <= 0.0 || beyond.iter().any(|b| b.iter().all(|&x| x))
+        {
+            return false;
+        }
+        let mut over = clip(t, s[0], cross(n, sub(s[1], s[0])));
+        for k in 1..3 {
+            over = clip(&over.0[..over.1], s[k], cross(n, sub(s[(k + 1) % 3], s[k])));
+        }
+        let over = &over.0[..over.1];
+        let mut d = over.iter().fold(0.0, |m: f32, &p| m.max(point_tri_dist2(p, s[0], s[1], s[2])));
+        if d > goal * goal {
+            // On a sliver rounding decides where the closest point is; one on
+            // its edges is no nearer than that.
+            let edges = |p: V3| (0..3).map(|k| segment_dist2(p, s[k], s[(k + 1) % 3])).fold(f32::INFINITY, f32::min);
+            d = over.iter().fold(0.0, |m, &p| m.max(edges(p).min(point_tri_dist2(p, s[0], s[1], s[2]))));
+        }
+        let d = d.sqrt();
+        if d > goal {
+            return false;
+        }
+        worst = worst.max(d);
+        for k in 0..3 {
+            if beyond.iter().any(|b| b[k] && b[(k + 1) % 3]) {
+                continue;
+            }
+            let (a, b) = (s[k].map(f32::to_bits), s[(k + 1) % 3].map(f32::to_bits));
+            edges.push(if a < b { (a, b, 1) } else { (b, a, -1) });
+        }
+        true
+    });
+    // How wide a strip the open edges take from each side.
+    let mut strip = [0.0f32; 3];
+    edges.sort_unstable();
+    for same in edges.chunk_by(|x, y| (x.0, x.1) == (y.0, y.1)) {
+        if same.iter().map(|x| x.2).sum::<i32>() == 0 {
+            continue;
+        }
+        let (a, b) = (same[0].0.map(f32::from_bits), same[0].1.map(f32::from_bits));
+        // What of the edge is inside `t`.
+        let (mut from, mut to) = (0.0f32, 1.0f32);
+        let ends: [(f32, f32); 3] = std::array::from_fn(|k| (inside(k, a), inside(k, b)));
+        for (da, db) in ends {
+            if da < 0.0 {
+                from = from.max(da / (da - db));
+            } else if db < 0.0 {
+                to = to.min(da / (da - db));
+            }
+        }
+        if from < to {
+            let reach = ends.map(|(da, db)| (da + (db - da) * from).max(da + (db - da) * to));
+            let k = (1..3).fold(0, |k, j| if reach[j] < reach[k] { j } else { k });
+            strip[k] = strip[k].max(reach[k]);
+        }
+    }
+    // What the strips leave is `t` made smaller. While it is at least half as
+    // large, a point of a strip gets out of it along one of the other two
+    // sides, which meet the strip's at angles of these sines.
+    let share: [f32; 3] = std::array::from_fn(|k| strip[k] / inside(k, t[(k + 2) % 3]));
+    let away = (0..3).fold(0.0, |sum, k| {
+        let sine = |j: usize| length(cross(sides[k], sides[j]));
+        sum + strip[k] / sine((k + 1) % 3).min(sine((k + 2) % 3))
+    });
+    let bound = worst + away;
+    let left = 1.0 - share.iter().sum::<f32>();
+    // (A sliver's shares can be anything; they fail this.)
+    if !(left >= 0.5 && bound <= goal) {
+        return None;
+    }
+    // Some triangle must lie over the middle of what is left. Side `k` is
+    // opposite corner `k + 2`.
+    let middle = (0..3).fold([0.0; 3], |m, k| add(m, scale(t[(k + 2) % 3], share[k] + left / 3.0)));
+    let over = |&i: &u32| {
+        let s = &set.tris[i as usize];
+        (0..3).all(|k| dot(cross(n, sub(s[(k + 1) % 3], s[k])), sub(middle, s[k])) >= 0.0)
+    };
+    ids.iter().any(over).then_some(bound)
+}
+
+/// Tighten the bound `b` of `t` by midpoint subdivision until it is below
+/// `goal` or the depth runs out; always an upper bound. The goal rises to what
+/// `t` is already known to reach (its sampled distance, then each finished
 /// piece's bound): the maximum over `t` is at least that, so proving any
 /// piece tighter is wasted, and a triangle that genuinely exceeds the goal
 /// does not subdivide all the way down.
-///
-/// `b` is the bound of `t` for this goal. No point of `t` is farther from the
-/// surface than it says, so only the triangles that close to `t` can be nearest
-/// to one: the pieces look among those.
-fn refine(set: &Target, t: [V3; 3], b: Bound, depth: u32, goal: f32, scratch: &mut Scratch) -> f32 {
-    let mut around = std::mem::take(&mut scratch.around);
-    set.around(&t, b.upper, &mut scratch.stack, &mut around);
-    let r = refine_among(set, t, b, depth, goal, &around, scratch);
-    scratch.around = around;
-    r
-}
-
-fn refine_among(
-    set: &Target,
-    t: [V3; 3],
-    b: Bound,
-    depth: u32,
-    goal: f32,
-    around: &[u32],
-    scratch: &mut Scratch,
-) -> f32 {
+fn refine(set: &TriSet, t: [V3; 3], b: Bound, depth: u32, goal: f32, scratch: &mut Scratch) -> f32 {
     let mut goal = goal.max(b.lower * (1.0 + REFINE_SLACK));
     if b.upper <= goal || depth == 0 {
         return b.upper;
     }
-    // Fewer triangles are near a piece.
-    let mut fewer = Vec::new();
-    let around = if around.len() > FEW {
-        set.keep_around(&t, b.upper, around, &mut fewer);
-        &fewer[..]
-    } else {
-        around
-    };
-    let nearest = |p: V3, hint: u32, stack: &mut Stack| {
-        if around.is_empty() || around.len() > MANY {
-            return set.nearest(p, hint, stack);
-        }
-        around.iter().fold(Near::NONE, |best, &i| set.nearer(p, &set.tris[i as usize], i, best))
-    };
     let m = |a: usize, b: usize| scale(add(t[a], t[b]), 0.5);
     let mid = [m(0, 1), m(1, 2), m(2, 0)];
     let [ab, bc, ca] = mid;
     let [na, nb, nc, _] = b.near;
-    let [nab, nbc, nca] = [0, 1, 2].map(|k| nearest(mid[k], b.near[k].tri, &mut scratch.stack));
+    let [nab, nbc, nca] = [0, 1, 2].map(|k| set.nearest(mid[k], b.near[k].tri, &mut scratch.stack));
     let mut worst = 0.0f32;
     for (c, n) in [
         ([t[0], ab, ca], [na, nab, nca]),
@@ -720,9 +514,9 @@ fn refine_among(
         ([ca, bc, t[2]], [nca, nbc, nc]),
         ([ab, bc, ca], [nab, nbc, nca]),
     ] {
-        let near = [n[0], n[1], n[2], nearest(centroid(&c), n[0].tri, &mut scratch.stack)];
+        let near = [n[0], n[1], n[2], set.nearest(centroid(&c), n[0].tri, &mut scratch.stack)];
         let b = tri_bound(set, c, near, goal, scratch);
-        let r = refine_among(set, c, b, depth - 1, goal, around, scratch);
+        let r = refine(set, c, b, depth - 1, goal, scratch);
         worst = worst.max(r);
         goal = goal.max(r);
     }
@@ -732,7 +526,7 @@ fn refine_among(
 /// The sampled distance and the cheap (Lipschitz) bound of every triangle of
 /// `tris` to the surface of `set`, with the nearest triangles of its corners
 /// and centroid.
-fn sample(tris: &[[V3; 3]], set: &Target) -> Vec<Bound> {
+fn sample(tris: &[[V3; 3]], set: &TriSet) -> Vec<Bound> {
     tris.par_chunks(BATCH)
         .flat_map_iter(|tris| {
             let mut scratch = Scratch::default();
@@ -758,8 +552,8 @@ fn sample(tris: &[[V3; 3]], set: &Target) -> Vec<Bound> {
 /// [`sample`] found. `lower` is the largest sampled distance and `edge` the
 /// mean edge of `b`. A bound up to `enough` is not tightened.
 fn prove(
-    (a, b_set, fwd): (&[[V3; 3]], &Target, &[Bound]),
-    (b, a_set, back): (&[[V3; 3]], &Target, &[Bound]),
+    (a, b_set, fwd): (&[[V3; 3]], &TriSet, &[Bound]),
+    (b, a_set, back): (&[[V3; 3]], &TriSet, &[Bound]),
     lower: f32,
     edge: f32,
     enough: f32,
@@ -769,7 +563,7 @@ fn prove(
     let goal0 = (lower * (1.0 + REFINE_SLACK)).max(REFINE_FLOOR * edge).max(enough);
     // ... then the exact candidate bounds only where the cheap one does not
     // already stay under it.
-    let exact = |tris: &[[V3; 3]], bounds: &[Bound], set: &Target| -> Vec<f32> {
+    let exact = |tris: &[[V3; 3]], bounds: &[Bound], set: &TriSet| -> Vec<f32> {
         bounds
             .par_chunks(BATCH)
             .zip(tris.par_chunks(BATCH))
@@ -950,9 +744,9 @@ pub fn measure(
     let targets: Vec<u32> = region.owned.iter().chain(region.claimed).copied().collect();
     let (mut s_set, mut sn_set, mut t_set) = (None, None, None);
     rayon::scope(|s| {
-        s.spawn(|_| t_set = Some(Target::new(targets.iter().map(|&i| tri_of(i)).collect())));
-        s_set = Some(Target::new(s_tris.clone()));
-        sn_set = Some(Target::new(s_tris.iter().chain(neighbours).copied().collect()));
+        s.spawn(|_| t_set = Some(TriSet::new(targets.iter().map(|&i| tri_of(i)).collect())));
+        s_set = Some(TriSet::new(s_tris.clone()));
+        sn_set = Some(TriSet::new(s_tris.iter().chain(neighbours).copied().collect()));
     });
     let (Some(s_set), Some(sn_set), Some(t_set)) = (s_set, sn_set, t_set) else {
         unreachable!("the scope waits for all three");
@@ -1246,6 +1040,49 @@ mod tests {
                 assert_eq!(m.piece_refs, full.piece_refs);
                 assert_eq!(m.piece_claimed, full.piece_claimed);
             }
+        }
+    }
+
+    /// What `cover` proves holds at every point of the triangle, and it proves
+    /// it wherever the surface is whole, but not across a hole.
+    #[test]
+    fn a_cover_holds_everywhere_and_sees_holes() {
+        for height in [0.0, 0.2] {
+            let mut pos = Vec::new();
+            let corners = |t: &[u32; 3], pos: &[V3]| t.map(|v| pos[v as usize]);
+            let fine: Vec<_> = field(1, height, &mut pos).iter().map(|t| corners(t, &pos)).collect();
+            let coarse: Vec<_> = field(6, height, &mut pos).iter().map(|t| corners(t, &pos)).collect();
+            let hole = 2 * (N * 7 + 9);
+            let mut holed = fine.clone();
+            holed.swap_remove(hole);
+            let gap = centroid(&fine[hole]);
+            let (whole, holed) = (TriSet::new(fine), TriSet::new(holed));
+            let mut scratch = Scratch::default();
+            let mut proven = 0;
+            for t in &coarse {
+                let far = |set: &TriSet, stack: &mut Stack| {
+                    (0..=40).flat_map(|i| (0..=40 - i).map(move |j| (i, j))).fold(0.0f32, |m, (i, j)| {
+                        let (u, v) = (i as f32 / 40.0, j as f32 / 40.0);
+                        let p = add(add(scale(t[0], u), scale(t[1], v)), scale(t[2], 1.0 - u - v));
+                        m.max(set.nearest(p, u32::MAX, stack).dist)
+                    })
+                };
+                let sampled = far(&whole, &mut scratch.stack);
+                for goal in [0.5, 0.9, 1.1, 1.5].map(|x| x * sampled + 1e-3 * (x - 0.6)) {
+                    let bound = (goal > 0.0).then(|| cover(&whole, t, goal, &mut scratch)).flatten();
+                    if let Some(bound) = bound {
+                        assert!((sampled - 1e-5..=goal).contains(&bound), "{sampled} {bound} {goal}");
+                    }
+                    proven += usize::from(bound.is_some());
+                }
+                let n = cross(sub(t[1], t[0]), sub(t[2], t[0]));
+                let over = (0..3).all(|k| dot(cross(n, sub(t[(k + 1) % 3], t[k])), sub(gap, t[k])) > 0.0);
+                let goal = 1.5 * sampled + 1e-3;
+                let expected = cover(&whole, t, goal, &mut scratch).filter(|_| !over);
+                assert_eq!(cover(&holed, t, goal, &mut scratch), expected);
+            }
+            // Two or three of the four are true.
+            assert!(2 * proven >= 3 * coarse.len(), "{proven} of {}", coarse.len());
         }
     }
 }

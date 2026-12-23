@@ -29,6 +29,7 @@
 //! existing vertices where they did not move and [`NewVertex`]es where the
 //! simplifier placed one.
 
+use crate::dag::ACCEPT;
 use crate::deviation::{uv_scale, Surface};
 use crate::math::{add, cross, dist, edge_key, length, scale, sub, V3};
 use crate::mesh::{Tri, VertexStore};
@@ -365,7 +366,7 @@ pub fn simplify_group(
         wedges: 0,
     };
     let mut output = Vec::new();
-    let mut merged_cards = false;
+    let (mut merged_cards, mut thinned) = (false, false);
     let (mut n_locked, mut n_verts) = (0usize, 0usize);
     for ((material, is_floating), section) in sections {
         let want = (target * section.len() / tris.len()).max(1);
@@ -398,8 +399,23 @@ pub fn simplify_group(
             }
             pinned.sort_unstable();
             pinned.dedup();
-            let (reduced, nv, merged) = simplify_floating(vs, &section, want, &pinned, &mut placed);
-            merged_cards |= merged;
+            // Pieces that are surfaces of their own (a bolt, a box, a twig) keep
+            // their shape while that is within the limit, like any other
+            // surface; only what does not fit it is thinned.
+            let surface = |rest: &[[u32; 3]], want: usize, placed: &mut Placed| {
+                let mark = (placed.verts.len(), placed.wedges);
+                let (tris, _, verts) =
+                    simplify_anchored(vs, rest, &edges, want, &boundary, whole, limit, attr, placed);
+                if tris.len() * ACCEPT.1 <= rest.len() * ACCEPT.0 {
+                    return Some((tris, verts));
+                }
+                placed.verts.truncate(mark.0);
+                placed.wedges = mark.1;
+                None
+            };
+            let (reduced, nv, fate) = simplify_floating(vs, &section, want, &pinned, surface, &mut placed);
+            merged_cards |= fate == Fate::Merged;
+            thinned |= fate == Fate::Thinned;
             n_verts += nv;
             output.extend(reduced.into_iter().map(|t| (t, material)));
             continue;
@@ -422,9 +438,10 @@ pub fn simplify_group(
     // Dominance is by source pieces (small components of the input mesh), also when
     // some of them currently straddle a group border and stay anchored.
     let src_floating = tris.iter().filter(|t| vs.floating[t.v[0] as usize]).count();
-    // Merged cards keep the measured deviation (their error is a real distance,
-    // not the spacing proxy used for pieces that could only be thinned).
-    let coverage = (!merged_cards && src_floating * 10 >= tris.len() * 9).then(|| {
+    // Merged cards and simplified surfaces keep the measured deviation (their
+    // error is a real distance, not the spacing proxy used for pieces that
+    // could only be thinned).
+    let coverage = (thinned && !merged_cards && src_floating * 10 >= tris.len() * 9).then(|| {
         let float_out: Vec<[u32; 3]> = output
             .iter()
             .filter(|(t, _)| placed.floating(vs, t[0]))
@@ -715,17 +732,30 @@ fn simplify_anchored(
     (section.to_vec(), n_locked, ids.len())
 }
 
+/// What became of a section's floating pieces.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fate {
+    /// Every piece is still there, simplified as a surface.
+    Kept,
+    /// Pieces were collapsed or dropped ([`collapse_floating`]).
+    Thinned,
+    /// Cards were merged ([`merge_cards`]).
+    Merged,
+}
+
 /// Floating pieces of one material section, reduced to about `want` triangles.
 /// Card-like pieces (needles, leaf quads) are merged into area-preserving
-/// quads; larger pieces are thinned by [`collapse_floating`]. Returns
-/// (triangles, vertex count, whether cards were merged).
+/// quads. Larger pieces are simplified by `surface` (triangles, how many are
+/// wanted), or, when it cannot within its limit (`None`), thinned by
+/// [`collapse_floating`]. Returns (triangles, vertex count, what was done).
 fn simplify_floating(
     vs: &VertexStore,
     section: &[[u32; 3]],
     want: usize,
     pinned: &[u32],
+    surface: impl Fn(&[[u32; 3]], usize, &mut Placed) -> Option<(Vec<[u32; 3]>, usize)>,
     placed: &mut Placed,
-) -> (Vec<[u32; 3]>, usize, bool) {
+) -> (Vec<[u32; 3]>, usize, Fate) {
     // Connected pieces (by canonical position id).
     let mut pids: Vec<u32> = section
         .iter()
@@ -767,6 +797,11 @@ fn simplify_floating(
             rest.extend(p);
         }
     }
+    if cards.is_empty() {
+        if let Some((t, n)) = surface(section, want, placed) {
+            return (t, n, Fate::Kept);
+        }
+    }
     let card_tris: usize = cards.iter().map(Vec::len).sum();
     let mean_card = (card_tris as f32 / cards.len().max(1) as f32).max(1.0);
     let want_cards = (((want * card_tris / section.len().max(1)) as f32 / mean_card) as usize).max(1);
@@ -774,21 +809,22 @@ fn simplify_floating(
         // Nothing to merge: the section is thinned as a whole.
         return {
             let (t, n) = collapse_floating(vs, section, want, pinned);
-            (t, n, false)
+            (t, n, Fate::Thinned)
         };
     }
     let mut out = Vec::new();
     let mut verts = 0;
     if !rest.is_empty() {
         let want_rest = (want * rest.len() / section.len()).max(1);
-        let (t, n) = collapse_floating(vs, &rest, want_rest, pinned);
+        let (t, n) = surface(&rest, want_rest, placed)
+            .unwrap_or_else(|| collapse_floating(vs, &rest, want_rest, pinned));
         verts += n;
         out.extend(t);
     }
     let merged = merge_cards(vs, &cards, want_cards, placed);
     verts += merged.len() * 2;
     out.extend(merged);
-    (out, verts, true)
+    (out, verts, Fate::Merged)
 }
 
 

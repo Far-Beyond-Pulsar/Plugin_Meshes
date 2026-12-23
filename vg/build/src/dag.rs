@@ -77,7 +77,7 @@ const GROWTH: f32 = 2.0;
 /// its triangles: half of the intended reduction. Accepting less would at
 /// least double the levels (and the per-level selection and streaming cost)
 /// needed to reach the root.
-const ACCEPT: (usize, usize) = (3, 4);
+pub(crate) const ACCEPT: (usize, usize) = (3, 4);
 /// Fraction of the mean input edge below which a level-0 group's reference
 /// error never falls (half the sampling interval, see the module docs).
 const SAMPLING_FRACTION: f32 = 0.5;

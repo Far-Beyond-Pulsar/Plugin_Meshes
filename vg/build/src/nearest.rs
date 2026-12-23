@@ -325,31 +325,6 @@ impl TriSet {
             limit
         });
     }
-
-    /// Those of `ids` that [`Self::around`] finds around `t`.
-    pub fn keep_around(&self, t: &[V3; 3], reach: f32, ids: &[u32], out: &mut Vec<u32>) {
-        let (lo, hi) = bounds(t);
-        let limit = self.loose(reach);
-        let near = |i: &u32| apart2(&self.tris[*i as usize], lo, hi) <= limit * limit;
-        out.extend(ids.iter().copied().filter(near));
-    }
-
-    /// The triangles with a corner exactly at `v`, ascending.
-    pub fn fan(&self, v: V3, stack: &mut Stack, out: &mut Vec<u32>) {
-        out.clear();
-        let bits = v.map(f32::to_bits);
-        self.visit(v, v, 0.0, stack, |leaf| {
-            for (t, i) in leaf {
-                for p in t {
-                    if p.map(f32::to_bits) == bits {
-                        out.push(*i);
-                    }
-                }
-            }
-            0.0
-        });
-        out.sort_unstable();
-    }
 }
 
 #[cfg(test)]

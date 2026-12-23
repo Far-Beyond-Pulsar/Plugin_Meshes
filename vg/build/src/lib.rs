@@ -63,7 +63,9 @@ pub use reader::{PageView, ParseError, VgeoReader};
 /// rigorous two-sided deviation from the original surface.
 /// Revision 16 stores each cluster's own box and longest edge (`GpuClusterBounds`).
 /// Revision 17 builds the hierarchy a level at a time and stores a box of what is below each child.
-pub const COOK_REVISION: u32 = 17;
+/// Revision 18 simplifies small solid pieces as surfaces and bounds the deviation from the
+/// triangles each one lies over.
+pub const COOK_REVISION: u32 = 18;
 
 pub fn is_current_cook(header: &helio_vg_format::VgeoHeader) -> bool {
     header.asset.flags >> 16 == COOK_REVISION
