@@ -55,7 +55,13 @@
 
 use helio_vg_format::VertexAttr;
 
+use rayon::prelude::*;
+
 use crate::math::*;
+use crate::nearest::{bounds, Near, Stack, TriSet};
+use std::f32::consts::{PI, TAU};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
 
 /// A triangle's distance bound is refined only while it exceeds the group's
 /// sampled maximum by more than this fraction. The result is a rigorous bound
@@ -77,6 +83,10 @@ const FRAC_1_SQRT_3: f32 = 0.577_350_3;
 /// Midpoint subdivisions of one triangle at most when tightening its bound
 /// (4^depth pieces).
 const REFINE_DEPTH: u32 = 8;
+/// More triangles than this are searched through their hierarchy.
+const MANY: usize = 48;
+/// More triangles than this are looked through again for each piece.
+const FEW: usize = 8;
 
 /// Closest point of triangle `abc` to `p` (Ericson, RTCD 5.1.5): squared
 /// distance and the barycentric weights of `a`, `b` and `c` at that point.
@@ -162,170 +172,6 @@ impl Shading {
     }
 }
 
-/// Small uniform grid over a set of triangles.
-struct TriGrid {
-    tris: Vec<[V3; 3]>,
-    /// Triangles around each vertex position (the fan, see [`fan_bound`]).
-    fans: std::collections::HashMap<[u32; 3], Vec<u32>>,
-    lo: V3,
-    cell: f32,
-    dims: [i32; 3],
-    start: Vec<u32>,
-    items: Vec<u32>,
-}
-
-impl TriGrid {
-    fn new(tris: Vec<[V3; 3]>) -> Self {
-        let mut lo = [f32::INFINITY; 3];
-        let mut hi = [f32::NEG_INFINITY; 3];
-        let mut area = 0.0f64;
-        for t in &tris {
-            for v in t {
-                for k in 0..3 {
-                    lo[k] = lo[k].min(v[k]);
-                    hi[k] = hi[k].max(v[k]);
-                }
-            }
-            area += 0.5 * length(cross(sub(t[1], t[0]), sub(t[2], t[0]))) as f64;
-        }
-        // Cells about the size of a triangle (so a query scans few), but never
-        // more cells than a small multiple of the triangles (memory).
-        let by_area = (2.0 * area / tris.len().max(1) as f64).sqrt() as f32;
-        let span: Vec<f32> = (0..3).map(|k| (hi[k] - lo[k]).max(by_area)).collect();
-        let by_count =
-            ((span[0] * span[1] * span[2]) as f64 / (8 * tris.len().max(1)) as f64).cbrt() as f32;
-        let cell = by_area.max(by_count).max(1e-12);
-        let dims: [i32; 3] = std::array::from_fn(|k| (((hi[k] - lo[k]) / cell) as i32 + 1).max(1));
-        let ncell = (dims[0] * dims[1] * dims[2]) as usize;
-        let mut fans: std::collections::HashMap<[u32; 3], Vec<u32>> =
-            std::collections::HashMap::new();
-        for (i, t) in tris.iter().enumerate() {
-            for p in t {
-                fans.entry(p.map(f32::to_bits)).or_default().push(i as u32);
-            }
-        }
-        let mut g = Self {
-            tris,
-            fans,
-            lo,
-            cell,
-            dims,
-            start: vec![0; ncell + 1],
-            items: Vec::new(),
-        };
-        let ranges: Vec<([i32; 3], [i32; 3])> = g
-            .tris
-            .iter()
-            .map(|t| {
-                let mut a = [f32::INFINITY; 3];
-                let mut b = [f32::NEG_INFINITY; 3];
-                for v in t {
-                    for k in 0..3 {
-                        a[k] = a[k].min(v[k]);
-                        b[k] = b[k].max(v[k]);
-                    }
-                }
-                (g.key(a), g.key(b))
-            })
-            .collect();
-        for (a, b) in &ranges {
-            for x in a[0]..=b[0] {
-                for y in a[1]..=b[1] {
-                    for z in a[2]..=b[2] {
-                        let ci = g.cell_index(x, y, z);
-                        g.start[ci + 1] += 1;
-                    }
-                }
-            }
-        }
-        for i in 0..ncell {
-            g.start[i + 1] += g.start[i];
-        }
-        g.items = vec![0; g.start[ncell] as usize];
-        let mut fill = g.start.clone();
-        for (i, (a, b)) in ranges.iter().enumerate() {
-            for x in a[0]..=b[0] {
-                for y in a[1]..=b[1] {
-                    for z in a[2]..=b[2] {
-                        let c = g.cell_index(x, y, z);
-                        g.items[fill[c] as usize] = i as u32;
-                        fill[c] += 1;
-                    }
-                }
-            }
-        }
-        g
-    }
-
-    fn cell_index(&self, x: i32, y: i32, z: i32) -> usize {
-        ((z * self.dims[1] + y) * self.dims[0] + x) as usize
-    }
-
-    fn key(&self, p: V3) -> [i32; 3] {
-        std::array::from_fn(|k| {
-            (((p[k] - self.lo[k]) / self.cell).floor() as i32).clamp(0, self.dims[k] - 1)
-        })
-    }
-
-    /// Nearest triangle to `p`: (distance, index).
-    /// Every triangle within `r` of `p`.
-    fn within(&self, p: V3, r: f32) -> Vec<u32> {
-        let lo = self.key(sub(p, [r; 3]));
-        let hi = self.key(add(p, [r; 3]));
-        let mut out = Vec::new();
-        for z in lo[2]..=hi[2] {
-            for y in lo[1]..=hi[1] {
-                for x in lo[0]..=hi[0] {
-                    let cell = self.cell_index(x, y, z);
-                    for &i in &self.items[self.start[cell] as usize..self.start[cell + 1] as usize]
-                    {
-                        let t = &self.tris[i as usize];
-                        if point_tri_dist2(p, t[0], t[1], t[2]) <= r * r {
-                            out.push(i);
-                        }
-                    }
-                }
-            }
-        }
-        out.sort_unstable();
-        out.dedup();
-        out
-    }
-
-    fn nearest(&self, p: V3) -> (f32, u32) {
-        let c = self.key(p);
-        let max_r = self.dims[0].max(self.dims[1]).max(self.dims[2]);
-        let mut best = (f32::INFINITY, u32::MAX);
-        for r in 0..=max_r {
-            if r > 0 && best.0 <= (r - 1) as f32 * self.cell {
-                break;
-            }
-            for z in (c[2] - r).max(0)..=(c[2] + r).min(self.dims[2] - 1) {
-                for y in (c[1] - r).max(0)..=(c[1] + r).min(self.dims[1] - 1) {
-                    let shell = (z - c[2]).abs() == r || (y - c[1]).abs() == r;
-                    let step = if shell { 1 } else { (2 * r).max(1) };
-                    let mut x = c[0] - r;
-                    while x <= c[0] + r {
-                        if x >= 0 && x < self.dims[0] {
-                            let cell = self.cell_index(x, y, z);
-                            for &i in &self.items
-                                [self.start[cell] as usize..self.start[cell + 1] as usize]
-                            {
-                                let t = &self.tris[i as usize];
-                                let d = point_tri_dist2(p, t[0], t[1], t[2]).sqrt();
-                                if d < best.0 {
-                                    best = (d, i);
-                                }
-                            }
-                        }
-                        x += step;
-                    }
-                }
-            }
-        }
-        best
-    }
-}
 /// Object-space length per uv unit of the triangles `ids`, per uv channel:
 /// `sqrt(surface area / uv area)`, 0 when the channel has no area.
 pub(crate) fn uv_scale(ids: &[[u32; 3]], surf: &Surface) -> [f32; 2] {
@@ -379,8 +225,113 @@ pub struct Measured {
     pub piece_claimed: Vec<Vec<u32>>,
 }
 
+/// Triangles handled together; they share a [`Scratch`].
+const BATCH: usize = 256;
+
+/// The fan around a vertex, when its triangles allow one.
+type FanAt = (V3, Option<Fan>);
+
+/// A surface distances are bounded to.
+struct Target {
+    set: TriSet,
+    /// Fans already worked out, by a hash of their vertex. A slot keeps the
+    /// first fan it gets; which one that is changes no result.
+    fans: Vec<OnceLock<Box<FanAt>>>,
+}
+
+impl std::ops::Deref for Target {
+    type Target = TriSet;
+    fn deref(&self) -> &TriSet {
+        &self.set
+    }
+}
+
+impl Target {
+    /// Most fans kept (about 1 KiB each).
+    const FANS: usize = 1 << 15;
+
+    fn new(tris: Vec<[V3; 3]>) -> Self {
+        let slots = (tris.len() * 2).next_power_of_two().min(Self::FANS);
+        let set = TriSet::new(tris);
+        Self { set, fans: std::iter::repeat_with(OnceLock::new).take(slots).collect() }
+    }
+
+    /// The fan around the corner `v`.
+    fn fan<'a>(&'a self, v: V3, scratch: &'a mut Scratch) -> Option<&'a Fan> {
+        let bits = v.map(f32::to_bits);
+        let mut make = || {
+            self.set.fan(v, &mut scratch.stack, &mut scratch.ids);
+            let tris: Vec<[V3; 3]> = scratch.ids.iter().map(|&i| self.set.tris[i as usize]).collect();
+            (v, Fan::new(v, &tris))
+        };
+        let slot = &self.fans[hash(bits) as usize & (self.fans.len() - 1)];
+        let kept = slot.get_or_init(|| Box::new(make()));
+        if kept.0.map(f32::to_bits) == bits {
+            return kept.1.as_ref();
+        }
+        let fan = make();
+        scratch.fan = Some(fan);
+        scratch.fan.as_ref()?.1.as_ref()
+    }
+}
+
+/// A hash of a position's bits.
+fn hash(bits: [u32; 3]) -> u32 {
+    let h = bits.iter().fold(0u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    (h >> 32) as u32
+}
+
+/// What the bounds of one batch of triangles against one surface reuse. It
+/// holds only what is a function of that surface, never a result that depends
+/// on what came before.
+#[derive(Default)]
+struct Scratch {
+    stack: Stack,
+    /// Nearest triangles of points asked before (most triangles share their
+    /// corners with their neighbours), by a hash of the point.
+    known: Vec<Option<(V3, Near)>>,
+    around: Vec<u32>,
+    ids: Vec<u32>,
+    /// A fan its [`Target`] had no room for.
+    fan: Option<FanAt>,
+    arc: Vec<(f32, f32)>,
+}
+
+impl Scratch {
+    /// [`TriSet::nearest`] of a point several triangles ask about.
+    fn nearest(&mut self, set: &Target, p: V3, hint: u32) -> Near {
+        const KNOWN: usize = 512;
+        if self.known.is_empty() {
+            self.known.resize(KNOWN, None);
+        }
+        let bits = p.map(f32::to_bits);
+        let slot = hash(bits) as usize % KNOWN;
+        if let Some((q, near)) = self.known[slot] {
+            if q.map(f32::to_bits) == bits {
+                return near;
+            }
+        }
+        let near = set.nearest(p, hint, &mut self.stack);
+        self.known[slot] = Some((p, near));
+        near
+    }
+}
+
+/// A triangle's sampled distance and proven distance bound to a surface, with
+/// the nearest triangles of its corners and its centroid (last).
+#[derive(Clone, Copy)]
+struct Bound {
+    lower: f32,
+    upper: f32,
+    near: [Near; 4],
+}
+
+fn centroid(t: &[V3; 3]) -> V3 {
+    scale(add(add(t[0], t[1]), t[2]), 1.0 / 3.0)
+}
+
 /// Sampled and rigorous distance bound of triangle `t` to the surface of
-/// `grid`, plus the nearest triangles of its corners and centroid (last).
+/// `set`; `near` are the nearest triangles of its corners and centroid.
 ///
 /// The bound is the smallest of: for one candidate `s`, the largest corner
 /// distance to `s` (convexity, see the module docs); for two candidates, the
@@ -388,80 +339,99 @@ pub struct Measured {
 /// ([`split_bound`]); and the corners' distances plus `t`'s covering radius.
 /// Any plane gives a valid bound; the one between the
 /// candidates' regions makes it tight where `t` straddles their shared edge.
-fn tri_bound(grid: &TriGrid, t: [V3; 3], enough: f32) -> (f32, f32, [u32; 4]) {
-    let c = scale(add(add(t[0], t[1]), t[2]), 1.0 / 3.0);
-    let q = [t[0], t[1], t[2], c].map(|p| grid.nearest(p));
-    let lower = q.iter().fold(0.0f32, |m, x| m.max(x.0));
+fn tri_bound(set: &Target, t: [V3; 3], near: [Near; 4], enough: f32, scratch: &mut Scratch) -> Bound {
+    let lower = near.iter().fold(0.0f32, |m, x| m.max(x.dist));
     // Distance is 1-Lipschitz and every point of a triangle lies within
     // longest edge / sqrt(3) of a corner, so the corners' distances bound it
     // too. On a triangle small against the error this already suffices; it
     // also closes small pieces around the other surface's vertices, where
     // several candidates meet.
     let longest = dist(t[0], t[1]).max(dist(t[1], t[2])).max(dist(t[2], t[0]));
-    let corners = q[..3].iter().fold(0.0f32, |m, x| m.max(x.0));
+    let corners = near[..3].iter().fold(0.0f32, |m, x| m.max(x.dist));
     let lipschitz = (corners + longest * FRAC_1_SQRT_3).max(lower);
     if lipschitz <= enough {
-        return (lower, lipschitz, q.map(|x| x.1));
+        return Bound { lower, upper: lipschitz, near };
     }
-    let mut cand: Vec<u32> = q.iter().map(|x| x.1).collect();
+    let mut cand = near.map(|x| x.tri);
     cand.sort_unstable();
-    cand.dedup();
+    let mut n = 1;
+    for i in 1..4 {
+        if cand[i] != cand[n - 1] {
+            cand[n] = cand[i];
+            n += 1;
+        }
+    }
+    let cand = &cand[..n];
+    // Squared distance of every corner to every candidate.
+    let mut far = [[0.0f32; 3]; 4];
+    for (far, &a) in far.iter_mut().zip(cand) {
+        let s = &set.tris[a as usize];
+        *far = t.map(|p| point_tri_dist2(p, s[0], s[1], s[2]));
+    }
     let mut upper = f32::INFINITY;
-    for (i, &a) in cand.iter().enumerate() {
-        let sa = &grid.tris[a as usize];
-        let single = t
-            .iter()
-            .map(|&p| point_tri_dist2(p, sa[0], sa[1], sa[2]))
-            .fold(0.0f32, f32::max);
-        upper = upper.min(single);
-        for &b in &cand[i + 1..] {
-            upper = upper.min(split_bound(t, sa, &grid.tris[b as usize]));
+    for i in 0..n {
+        upper = upper.min(far[i].iter().copied().fold(0.0f32, f32::max));
+        for j in i + 1..n {
+            // Every corner is measured against one of the two.
+            let least = (0..3).map(|k| far[i][k].min(far[j][k])).fold(0.0f32, f32::max);
+            if least < upper {
+                let [a, b] = [cand[i], cand[j]].map(|x| &set.tris[x as usize]);
+                upper = upper.min(split_bound(t, (a, far[i]), (b, far[j]), upper));
+            }
         }
     }
     // Fans around the candidates' vertices near `t`, while still loose.
     let loose = |u: f32| u.sqrt() > (lower * (1.0 + REFINE_SLACK)).max(enough);
     if loose(upper) {
-        let mut tried: Vec<[u32; 3]> = Vec::new();
-        for &a in &cand {
-            for v in grid.tris[a as usize] {
+        let mut tried = [[0u32; 3]; 12];
+        let mut n = 0;
+        for &a in cand {
+            for v in set.tris[a as usize] {
                 let key = v.map(f32::to_bits);
-                if tried.contains(&key) || t.iter().all(|&p| dist(p, v) > longest) {
+                if tried[..n].contains(&key) || t.iter().all(|&p| dist(p, v) > longest) {
                     continue;
                 }
-                tried.push(key);
-                let fan: Vec<[V3; 3]> = grid.fans[&key]
-                    .iter()
-                    .map(|&f| grid.tris[f as usize])
-                    .collect();
-                if let Some(b) = fan_bound(t, v, &fan) {
-                    upper = upper.min(b);
+                tried[n] = key;
+                n += 1;
+                let mut arc = std::mem::take(&mut scratch.arc);
+                if let Some(fan) = set.fan(v, scratch) {
+                    if let Some(b) = fan.bound(&t, upper, &mut arc) {
+                        upper = upper.min(b);
+                    }
                 }
+                scratch.arc = arc;
                 if !loose(upper) {
                     break;
                 }
             }
         }
     }
-    (
-        lower,
-        upper.sqrt().min(lipschitz).max(lower),
-        q.map(|x| x.1),
-    )
+    Bound { lower, upper: upper.sqrt().min(lipschitz).max(lower), near }
 }
 
 /// Squared distance bound of `t` against `s1` on one side of a plane
 /// separating `s1` and `s2`, and against `s2` on the other. Each part of `t` is
 /// convex, so its maximum distance to its triangle is at the part's corners:
 /// `t`'s own corners on that side and the points where `t`'s edges cross the
-/// plane (which belong to both parts).
-fn split_bound(t: [V3; 3], s1: &[V3; 3], s2: &[V3; 3]) -> f32 {
+/// plane (which belong to both parts). Anything from `enough` up when the bound
+/// is not below it. `far1` and `far2` are the squared distances of `t`'s corners
+/// to `s1` and `s2`.
+fn split_bound(
+    t: [V3; 3],
+    (s1, far1): (&[V3; 3], [f32; 3]),
+    (s2, far2): (&[V3; 3], [f32; 3]),
+    enough: f32,
+) -> f32 {
     let (n, d) = separating_plane(s1, s2);
     let side = t.map(|p| dot(n, p) - d);
     let d1 = |p: V3| point_tri_dist2(p, s1[0], s1[1], s1[2]);
     let d2 = |p: V3| point_tri_dist2(p, s2[0], s2[1], s2[2]);
     let mut worst = 0.0f32;
     for k in 0..3 {
-        worst = worst.max(if side[k] >= 0.0 { d1(t[k]) } else { d2(t[k]) });
+        if worst >= enough {
+            break;
+        }
+        worst = worst.max(if side[k] >= 0.0 { far1[k] } else { far2[k] });
         let j = (k + 1) % 3;
         if (side[k] < 0.0) != (side[j] < 0.0) {
             let s = side[k] / (side[k] - side[j]);
@@ -478,8 +448,8 @@ fn split_bound(t: [V3; 3], s1: &[V3; 3], s2: &[V3; 3]) -> f32 {
 fn separating_plane(s1: &[V3; 3], s2: &[V3; 3]) -> (V3, f32) {
     let c1 = scale(add(add(s1[0], s1[1]), s1[2]), 1.0 / 3.0);
     let c2 = scale(add(add(s2[0], s2[1]), s2[2]), 1.0 / 3.0);
-    let shared: Vec<V3> = s1.iter().copied().filter(|p| s2.contains(p)).collect();
-    if let [e0, e1] = shared[..] {
+    let mut shared = s1.iter().copied().filter(|p| s2.contains(p));
+    if let (Some(e0), Some(e1), None) = (shared.next(), shared.next(), shared.next()) {
         let n1 = cross(sub(s1[1], s1[0]), sub(s1[2], s1[0]));
         let n2 = cross(sub(s2[1], s2[0]), sub(s2[2], s2[0]));
         let m = add(normalize(n1), normalize(n2));
@@ -507,7 +477,29 @@ fn separating_plane(s1: &[V3; 3], s2: &[V3; 3]) -> (V3, f32) {
 /// flat fan, where one candidate (or two, [`split_bound`]) leaves the points
 /// beside it in-plane distances that only deep subdivision would remove.
 /// `None` when the wedges leave a gap (an open fan, or a folded one).
-fn fan_bound(t: [V3; 3], v: V3, fan: &[[V3; 3]]) -> Option<f32> {
+struct Fan {
+    v: V3,
+    /// Mean normal, and the two directions across it angles are measured in.
+    n: V3,
+    u: V3,
+    w: V3,
+    /// Box of its triangles.
+    lo: V3,
+    hi: V3,
+    wedges: Vec<Wedge>,
+}
+
+/// The directions around a fan's vertex one of its triangles covers.
+struct Wedge {
+    start: f32,
+    span: f32,
+    tri: [V3; 3],
+    /// Inward normals of the two planes along the fan's normal that bound it.
+    sides: [V3; 2],
+}
+
+impl Fan {
+    fn new(v: V3, fan: &[[V3; 3]]) -> Option<Self> {
     let mut n = [0.0f32; 3];
     for s in fan {
         n = add(n, cross(sub(s[1], s[0]), sub(s[2], s[0])));
@@ -525,17 +517,14 @@ fn fan_bound(t: [V3; 3], v: V3, fan: &[[V3; 3]]) -> Option<f32> {
         normalize(sub(a, scale(n, dot(a, n))))
     };
     let w = cross(n, u);
-    let angle = |p: V3| {
-        let d = sub(p, v);
-        dot(d, w).atan2(dot(d, u))
-    };
-    use std::f32::consts::{PI, TAU};
-    // (start, span) of each fan triangle's wedge.
-    let mut wedges: Vec<(f32, f32, usize)> = Vec::with_capacity(fan.len());
-    for (i, s) in fan.iter().enumerate() {
-        let others: Vec<V3> = s.iter().copied().filter(|p| *p != v).collect();
-        let [a, b] = others[..] else { return None };
-        let (ta, tb) = (angle(a), angle(b));
+    let (lo, hi) = bounds(fan.as_flattened());
+    let mut out = Self { v, n, u, w, lo, hi, wedges: Vec::with_capacity(fan.len()) };
+    for s in fan {
+        let mut others = s.iter().copied().filter(|p| *p != v);
+        let (Some(a), Some(b), None) = (others.next(), others.next(), others.next()) else {
+            return None;
+        };
+        let (ta, tb) = (out.angle(a), out.angle(b));
         let mut span = (tb - ta).rem_euclid(TAU);
         let start = if span <= PI {
             ta
@@ -544,21 +533,56 @@ fn fan_bound(t: [V3; 3], v: V3, fan: &[[V3; 3]]) -> Option<f32> {
             tb
         };
         if span > 0.0 {
-            wedges.push((start.rem_euclid(TAU), span, i));
+            let start = start.rem_euclid(TAU);
+            let dir = |a: f32| add(scale(u, a.cos()), scale(w, a.sin()));
+            // Counter-clockwise of the start edge, clockwise of the end edge.
+            let sides = [cross(n, dir(start)), scale(cross(n, dir(start + span)), -1.0)];
+            out.wedges.push(Wedge { start, span, tri: *s, sides });
         }
     }
+    Some(out)
+    }
+
+    fn angle(&self, p: V3) -> f32 {
+        let d = sub(p, self.v);
+        dot(d, self.w).atan2(dot(d, self.u))
+    }
+
+    /// The squared distance bound of `t`, or anything from `enough` up when it
+    /// is not below that, which `None` stands for too; `None` when the fan does
+    /// not cover `t`.
+    fn bound(&self, t: &[V3; 3], enough: f32, order: &mut Vec<(f32, f32)>) -> Option<f32> {
+    // A corner is measured against one triangle of the fan. A little room, for
+    // a corner that rounding leaves between two wedges.
+    let out = enough * (1.0 + 1e-3) + 1e-30;
+    for p in t {
+        let d2 = (0..3).map(|k| (self.lo[k] - p[k]).max(p[k] - self.hi[k]).max(0.0).powi(2));
+        if d2.sum::<f32>() > out {
+            return None;
+        }
+    }
+    for &p in t {
+        let far = |w: &Wedge| point_tri_dist2(p, w.tri[0], w.tri[1], w.tri[2]) > out;
+        if self.wedges.iter().all(far) {
+            return None;
+        }
+    }
+    let (v, n) = (self.v, self.n);
     // The wedges must cover every direction from `v` that `t` reaches: the
     // arc of `t`'s corners when `v` lies outside `t` (seen along `n`), else
     // the full circle. An open fan (the mesh border) can still cover a
     // triangle that lies inside the mesh.
-    let rel: Vec<f32> = t
-        .iter()
-        .filter(|&&p| length(sub(sub(p, v), scale(n, dot(sub(p, v), n)))) > 0.0)
-        .map(|&p| angle(p))
-        .collect();
+    let mut rel = [0.0f32; 3];
+    let mut count = 0;
+    for &p in t {
+        if length(sub(sub(p, v), scale(n, dot(sub(p, v), n)))) > 0.0 {
+            rel[count] = self.angle(p);
+            count += 1;
+        }
+    }
     let (arc_start, arc_span) = {
-        let mut a = rel.clone();
-        a.sort_by(f32::total_cmp);
+        let a = &mut rel[..count];
+        a.sort_unstable_by(f32::total_cmp);
         // Largest gap between consecutive corner directions: the arc is its
         // complement, when that is less than half a turn.
         let mut best = (0.0f32, 0.0f32);
@@ -578,8 +602,8 @@ fn fan_bound(t: [V3; 3], v: V3, fan: &[[V3; 3]]) -> Option<f32> {
             (best.1.rem_euclid(TAU), TAU - best.0)
         }
     };
-    let mut order: Vec<(f32, f32)> = Vec::with_capacity(wedges.len() * 2);
-    for &(start, span, _) in &wedges {
+    order.clear();
+    for &Wedge { start, span, .. } in &self.wedges {
         let s = (start - arc_start).rem_euclid(TAU);
         order.push((s, span));
         if s + span > TAU {
@@ -589,7 +613,7 @@ fn fan_bound(t: [V3; 3], v: V3, fan: &[[V3; 3]]) -> Option<f32> {
     order.sort_by(|x, y| x.0.total_cmp(&y.0));
     let tol = 1e-4;
     let mut reach = 0.0f32;
-    for &(start, span) in &order {
+    for &(start, span) in order.iter() {
         if reach >= arc_span - tol {
             break;
         }
@@ -602,34 +626,41 @@ fn fan_bound(t: [V3; 3], v: V3, fan: &[[V3; 3]]) -> Option<f32> {
         return None;
     }
     let mut worst = 0.0f32;
-    for &(start, span, i) in &wedges {
-        let dir = |a: f32| add(scale(u, a.cos()), scale(w, a.sin()));
-        // Counter-clockwise of the start edge, clockwise of the end edge.
-        let lo = cross(n, dir(start));
-        let hi = scale(cross(n, dir(start + span)), -1.0);
-        let part = clip(&clip(&t, v, lo), v, hi);
-        let s = &fan[i];
-        for p in part {
+    for wedge in &self.wedges {
+        if worst >= enough {
+            break;
+        }
+        let (part, corners) = clip(t, v, wedge.sides[0]);
+        let (part, corners) = clip(&part[..corners], v, wedge.sides[1]);
+        let s = &wedge.tri;
+        for &p in &part[..corners] {
             worst = worst.max(point_tri_dist2(p, s[0], s[1], s[2]));
         }
     }
     Some(worst)
+    }
 }
 
-/// The part of the convex polygon `poly` where `dot(p - o, m) >= 0`.
-fn clip(poly: &[V3], o: V3, m: V3) -> Vec<V3> {
-    let mut out = Vec::with_capacity(poly.len() + 1);
+/// The part of the convex polygon `poly` (at most a triangle cut once) where
+/// `dot(p - o, m) >= 0`, and its number of corners.
+fn clip(poly: &[V3], o: V3, m: V3) -> ([V3; 8], usize) {
+    let mut out = [[0.0f32; 3]; 8];
+    let mut n = 0;
+    let mut push = |p: V3| {
+        out[n] = p;
+        n += 1;
+    };
     for (k, &p) in poly.iter().enumerate() {
-        let q = poly[(k + 1) % poly.len()];
+        let q = poly[if k + 1 == poly.len() { 0 } else { k + 1 }];
         let (dp, dq) = (dot(sub(p, o), m), dot(sub(q, o), m));
         if dp >= 0.0 {
-            out.push(p);
+            push(p);
         }
         if (dp >= 0.0) != (dq >= 0.0) {
-            out.push(add(p, scale(sub(q, p), dp / (dp - dq))));
+            push(add(p, scale(sub(q, p), dp / (dp - dq))));
         }
     }
-    out
+    (out, n)
 }
 
 /// Tighten the bound of `t` by midpoint subdivision until it is below `goal`
@@ -638,115 +669,181 @@ fn clip(poly: &[V3], o: V3, m: V3) -> Vec<V3> {
 /// piece's bound): the maximum over `t` is at least that, so proving any
 /// piece tighter is wasted, and a triangle that genuinely exceeds the goal
 /// does not subdivide all the way down.
-fn refine(grid: &TriGrid, t: [V3; 3], depth: u32, goal: f32) -> f32 {
-    let (lower, upper, _) = tri_bound(grid, t, goal);
-    let mut goal = goal.max(lower * (1.0 + REFINE_SLACK));
-    if upper <= goal || depth == 0 {
-        return upper;
+///
+/// `b` is the bound of `t` for this goal. No point of `t` is farther from the
+/// surface than it says, so only the triangles that close to `t` can be nearest
+/// to one: the pieces look among those.
+fn refine(set: &Target, t: [V3; 3], b: Bound, depth: u32, goal: f32, scratch: &mut Scratch) -> f32 {
+    let mut around = std::mem::take(&mut scratch.around);
+    set.around(&t, b.upper, &mut scratch.stack, &mut around);
+    let r = refine_among(set, t, b, depth, goal, &around, scratch);
+    scratch.around = around;
+    r
+}
+
+fn refine_among(
+    set: &Target,
+    t: [V3; 3],
+    b: Bound,
+    depth: u32,
+    goal: f32,
+    around: &[u32],
+    scratch: &mut Scratch,
+) -> f32 {
+    let mut goal = goal.max(b.lower * (1.0 + REFINE_SLACK));
+    if b.upper <= goal || depth == 0 {
+        return b.upper;
     }
-    let m = |a: V3, b: V3| scale(add(a, b), 0.5);
-    let (ab, bc, ca) = (m(t[0], t[1]), m(t[1], t[2]), m(t[2], t[0]));
+    // Fewer triangles are near a piece.
+    let mut fewer = Vec::new();
+    let around = if around.len() > FEW {
+        set.keep_around(&t, b.upper, around, &mut fewer);
+        &fewer[..]
+    } else {
+        around
+    };
+    let nearest = |p: V3, hint: u32, stack: &mut Stack| {
+        if around.is_empty() || around.len() > MANY {
+            return set.nearest(p, hint, stack);
+        }
+        around.iter().fold(Near::NONE, |best, &i| set.nearer(p, &set.tris[i as usize], i, best))
+    };
+    let m = |a: usize, b: usize| scale(add(t[a], t[b]), 0.5);
+    let mid = [m(0, 1), m(1, 2), m(2, 0)];
+    let [ab, bc, ca] = mid;
+    let [na, nb, nc, _] = b.near;
+    let [nab, nbc, nca] = [0, 1, 2].map(|k| nearest(mid[k], b.near[k].tri, &mut scratch.stack));
     let mut worst = 0.0f32;
-    for c in [[t[0], ab, ca], [ab, t[1], bc], [ca, bc, t[2]], [ab, bc, ca]] {
-        let r = refine(grid, c, depth - 1, goal);
+    for (c, n) in [
+        ([t[0], ab, ca], [na, nab, nca]),
+        ([ab, t[1], bc], [nab, nb, nbc]),
+        ([ca, bc, t[2]], [nca, nbc, nc]),
+        ([ab, bc, ca], [nab, nbc, nca]),
+    ] {
+        let near = [n[0], n[1], n[2], nearest(centroid(&c), n[0].tri, &mut scratch.stack)];
+        let b = tri_bound(set, c, near, goal, scratch);
+        let r = refine_among(set, c, b, depth - 1, goal, around, scratch);
         worst = worst.max(r);
         goal = goal.max(r);
     }
     worst
 }
 
+/// The sampled distance and the cheap (Lipschitz) bound of every triangle of
+/// `tris` to the surface of `set`, with the nearest triangles of its corners
+/// and centroid.
+fn sample(tris: &[[V3; 3]], set: &Target) -> Vec<Bound> {
+    tris.par_chunks(BATCH)
+        .flat_map_iter(|tris| {
+            let mut scratch = Scratch::default();
+            let mut hint = u32::MAX;
+            tris.iter()
+                .map(|t| {
+                    let mut near = [Near::NONE; 4];
+                    for k in 0..3 {
+                        near[k] = scratch.nearest(set, t[k], hint);
+                        hint = near[k].tri;
+                    }
+                    near[3] = set.nearest(centroid(t), hint, &mut scratch.stack);
+                    hint = near[3].tri;
+                    tri_bound(set, *t, near, f32::INFINITY, &mut scratch)
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
 /// Two-sided distance bound: from the triangles `a` to the surface of
-/// `b_grid` and from the triangles `b` to the surface of `a_grid`, with the
-/// nearest triangles (indices into each grid) of every triangle's corners and
-/// centroid.
-#[allow(clippy::type_complexity)]
-fn hausdorff(
-    a: &[[V3; 3]],
-    b_grid: &TriGrid,
-    b: &[[V3; 3]],
-    a_grid: &TriGrid,
-) -> (f32, Vec<[u32; 4]>, Vec<[u32; 4]>) {
-    use rayon::prelude::*;
-    // First the samples and the cheap (Lipschitz) bound of every triangle,
-    // which give the group's sampled maximum ...
-    let mut fwd: Vec<(f32, f32, [u32; 4])> = a
-        .par_iter()
-        .map(|&t| tri_bound(b_grid, t, f32::INFINITY))
-        .collect();
-    let mut back: Vec<(f32, f32, [u32; 4])> = b
-        .par_iter()
-        .map(|&t| tri_bound(a_grid, t, f32::INFINITY))
-        .collect();
-    let lower = fwd.iter().chain(&back).fold(0.0f32, |m, x| m.max(x.0));
+/// `b_set` and from the triangles `b` to the surface of `a_set`, given what
+/// [`sample`] found. `lower` is the largest sampled distance and `edge` the
+/// mean edge of `b`. A bound up to `enough` is not tightened.
+fn prove(
+    (a, b_set, fwd): (&[[V3; 3]], &Target, &[Bound]),
+    (b, a_set, back): (&[[V3; 3]], &Target, &[Bound]),
+    lower: f32,
+    edge: f32,
+    enough: f32,
+) -> f32 {
     // A bound tighter than a small fraction of the simplified triangles' own
     // size is never worth proving (see `REFINE_FLOOR`).
-    let mean_edge = {
-        let sum: f64 = b
-            .iter()
-            .map(|t| f64::from(dist(t[0], t[1]) + dist(t[1], t[2]) + dist(t[2], t[0])))
-            .sum();
-        (sum / (3 * b.len().max(1)) as f64) as f32
-    };
-    let noise = REFINE_FLOOR * mean_edge;
+    let goal0 = (lower * (1.0 + REFINE_SLACK)).max(REFINE_FLOOR * edge).max(enough);
     // ... then the exact candidate bounds only where the cheap one does not
     // already stay under it.
-    let goal0 = (lower * (1.0 + REFINE_SLACK)).max(noise);
-    for (tris, bounds, grid) in [(a, &mut fwd, b_grid), (b, &mut back, a_grid)] {
+    let exact = |tris: &[[V3; 3]], bounds: &[Bound], set: &Target| -> Vec<f32> {
         bounds
-            .par_iter_mut()
-            .zip(tris.par_iter())
-            .for_each(|(x, &t)| {
-                if x.1 > goal0 {
-                    *x = tri_bound(grid, t, goal0);
-                }
-            });
-    }
+            .par_chunks(BATCH)
+            .zip(tris.par_chunks(BATCH))
+            .flat_map_iter(|(bounds, tris)| {
+                let mut scratch = Scratch::default();
+                let bound = |(x, &t): (&Bound, &[V3; 3])| {
+                    if x.upper > goal0 {
+                        tri_bound(set, t, x.near, goal0, &mut scratch).upper
+                    } else {
+                        x.upper
+                    }
+                };
+                bounds.iter().zip(tris).map(bound).collect::<Vec<_>>()
+            })
+            .collect()
+    };
+    let (upper, upper_back) = rayon::join(|| exact(a, fwd, b_set), || exact(b, back, a_set));
     // Branch and bound: refine the loosest triangles first. Whatever they
     // prove becomes the bound every later triangle only has to stay under, so
     // most never need refining. Triangles are refined in fixed batches, each
     // in parallel against the bound proven before it, so the result does not
     // depend on thread scheduling.
-    let mut open: Vec<(f32, bool, u32)> = fwd
-        .iter()
-        .enumerate()
-        .map(|(i, x)| (x.1, false, i as u32))
-        .chain(back.iter().enumerate().map(|(i, x)| (x.1, true, i as u32)))
-        .collect();
-    open.sort_by(|x, y| y.0.total_cmp(&x.0).then(x.1.cmp(&y.1)).then(x.2.cmp(&y.2)));
-    let mut bound = (lower * (1.0 + REFINE_SLACK)).max(noise);
+    // Only those above the first goal can be refined; the largest of the others
+    // is what they all stay under.
+    let mut open: Vec<(f32, bool, u32)> = Vec::new();
+    let mut rest = 0.0f32;
+    for (bounds, is_back) in [(&upper, false), (&upper_back, true)] {
+        for (i, &x) in bounds.iter().enumerate() {
+            if x > goal0 {
+                open.push((x, is_back, i as u32));
+            } else {
+                rest = rest.max(x);
+            }
+        }
+    }
+    open.par_sort_unstable_by(|x, y| y.0.total_cmp(&x.0).then(x.1.cmp(&y.1)).then(x.2.cmp(&y.2)));
+    let mut bound = goal0;
     // Every triangle's bound counts: refined ones by what refinement proved,
     // the rest by their own (smaller) initial bound.
     let mut proven = lower;
     let mut done = 0;
     for batch in open.chunks(REFINE_BATCH) {
         let goal = bound;
-        let todo: Vec<&(f32, bool, u32)> = batch.iter().take_while(|x| x.0 > goal).collect();
+        let mut todo: Vec<(bool, u32)> =
+            batch.iter().take_while(|x| x.0 > goal).map(|x| (x.1, x.2)).collect();
         if todo.is_empty() {
             break;
         }
         done += todo.len();
+        // Neighbours together: they look at the same surface.
+        todo.sort_unstable();
         let r = todo
-            .par_iter()
-            .map(|&&(_, is_back, i)| {
-                let (t, grid) = if is_back {
-                    (b[i as usize], a_grid)
-                } else {
-                    (a[i as usize], b_grid)
-                };
-                refine(grid, t, REFINE_DEPTH, goal)
+            .par_chunks(8)
+            .map(|todo| {
+                let mut scratch = [Scratch::default(), Scratch::default()];
+                todo.iter()
+                    .map(|&(is_back, i)| {
+                        let (t, set, x) = if is_back {
+                            (b[i as usize], a_set, back[i as usize])
+                        } else {
+                            (a[i as usize], b_set, fwd[i as usize])
+                        };
+                        // The bound at this goal, which may have risen since.
+                        let scratch = &mut scratch[usize::from(is_back)];
+                        let x = tri_bound(set, t, x.near, goal, scratch);
+                        refine(set, t, x, REFINE_DEPTH, goal, scratch)
+                    })
+                    .fold(0.0f32, f32::max)
             })
             .reduce(|| 0.0f32, f32::max);
         proven = proven.max(r);
         bound = bound.max(r);
     }
-    if let Some(rest) = open.get(done) {
-        proven = proven.max(rest.0);
-    }
-    (
-        proven,
-        fwd.iter().map(|x| x.2).collect(),
-        back.iter().map(|x| x.2).collect(),
-    )
+    proven.max(open.get(done).map_or(rest, |x| x.0))
 }
 
 /// The original surface a group stands for, as indices into the build's
@@ -789,6 +886,24 @@ fn uv_jacobian(p: [V3; 3], s: [&Shading; 3], ch: usize) -> Option<[V3; 2]> {
     ])
 }
 
+/// Percentile of the per-sample shading errors that becomes the group's shading error.
+const SHADING_PERCENTILE_PERCENT: usize = 99;
+/// Shading error is at most this many times the position error (plus a quarter mean edge).
+const SHADING_GAIN: f32 = 4.0;
+
+/// Corners whose matches a batch remembers.
+const MATCHES: usize = 257;
+
+/// The simplified surface's attributes around one point.
+#[derive(Default)]
+struct Matches {
+    vertex: Option<u32>,
+    /// The triangles near enough, those before `next` already in `found`.
+    tris: Vec<u32>,
+    next: usize,
+    found: Vec<Shading>,
+}
+
 /// Measure the simplified `pieces` (triangles per produced cluster) against
 /// the original surface `region` the group's input stands for, and hand that
 /// surface on to the pieces. `neighbours` are the triangles of the level's other
@@ -798,17 +913,17 @@ fn uv_jacobian(p: [V3; 3], s: [&Shading; 3], ch: usize) -> Option<[V3; 2]> {
 /// the border is rendered by the neighbour, which shares the border exactly
 /// and accounts for its own changes, so originals are measured against the
 /// result together with the neighbours' surface.
-/// Percentile of the per-sample shading errors that becomes the group's shading error.
-const SHADING_PERCENTILE_PERCENT: usize = 99;
-/// Shading error is at most this many times the position error (plus a quarter mean edge).
-const SHADING_GAIN: f32 = 4.0;
-
+///
+/// `enough` is an error the group has anyway: when neither term exceeds it,
+/// both are only reported not to; and a shading term that does not exceed the
+/// position term, only that.
 pub fn measure(
     original: &[[u32; 3]],
     region: Region,
     pieces: &[&[[u32; 3]]],
     neighbours: &[[V3; 3]],
     surf: &Surface,
+    enough: f32,
 ) -> Measured {
     let pos = surf.pos;
     let mut s_ids = Vec::new();
@@ -833,10 +948,17 @@ pub fn measure(
     let s_tris: Vec<[V3; 3]> = s_ids.iter().map(|t| t.map(|v| pos[v as usize])).collect();
     let o_tris: Vec<[V3; 3]> = region.owned.iter().map(|&i| tri_of(i)).collect();
     let targets: Vec<u32> = region.owned.iter().chain(region.claimed).copied().collect();
-    let s_grid = TriGrid::new(s_tris.clone());
-    let sn_grid = TriGrid::new(s_tris.iter().chain(neighbours).copied().collect());
-    let t_grid = TriGrid::new(targets.iter().map(|&i| tri_of(i)).collect());
-    let (position, o_near, s_near) = hausdorff(&o_tris, &sn_grid, &s_tris, &t_grid);
+    let (mut s_set, mut sn_set, mut t_set) = (None, None, None);
+    rayon::scope(|s| {
+        s.spawn(|_| t_set = Some(Target::new(targets.iter().map(|&i| tri_of(i)).collect())));
+        s_set = Some(Target::new(s_tris.clone()));
+        sn_set = Some(Target::new(s_tris.iter().chain(neighbours).copied().collect()));
+    });
+    let (Some(s_set), Some(sn_set), Some(t_set)) = (s_set, sn_set, t_set) else {
+        unreachable!("the scope waits for all three");
+    };
+    let (o_near, s_near) = rayon::join(|| sample(&o_tris, &sn_set), || sample(&s_tris, &t_set));
+    let lower = o_near.iter().chain(&s_near).fold(0.0f32, |m, x| m.max(x.lower));
     // Every owned original goes to the piece of the simplified triangle
     // nearest its centroid. Every simplified triangle also claims the
     // originals nearest its corners and centroid: a small simplified triangle
@@ -844,19 +966,19 @@ pub fn measure(
     // replaced near it, or the next level would measure it against an
     // original surface that does not reach it.
     let s_count = s_tris.len() as u32;
-    for ((&i, n), t) in region.owned.iter().zip(&o_near).zip(&o_tris) {
-        let s = if n[3] < s_count {
-            n[3]
+    let mut stack = Stack::default();
+    for ((&i, b), t) in region.owned.iter().zip(&o_near).zip(&o_tris) {
+        let n = b.near[3].tri;
+        let s = if n < s_count {
+            n
         } else {
-            s_grid
-                .nearest(scale(add(add(t[0], t[1]), t[2]), 1.0 / 3.0))
-                .1
+            s_set.nearest(centroid(t), u32::MAX, &mut stack).tri
         };
         piece_refs[owner[s as usize] as usize].push(i);
     }
-    for (s, n) in s_near.iter().enumerate() {
-        for &o in n {
-            piece_claimed[owner[s] as usize].push(targets[o as usize]);
+    for (s, b) in s_near.iter().enumerate() {
+        for o in b.near {
+            piece_claimed[owner[s] as usize].push(targets[o.tri as usize]);
         }
     }
     for (owned, claimed) in piece_refs.iter_mut().zip(&mut piece_claimed) {
@@ -874,80 +996,256 @@ pub fn measure(
             .sum();
         (sum / (3 * s_tris.len()) as f64) as f32
     };
+    let prove = |enough: f32| {
+        prove((&o_tris, &sn_set, &o_near), (&s_tris, &t_set, &s_near), lower, mean_edge, enough)
+    };
     let shade = |a: Option<VertexAttr>| a.as_ref().and_then(Shading::of);
-    let mut samples_err: Vec<f32> = Vec::new();
-    for &i in region.owned {
-        let t = original[i as usize];
-        let corners = t.map(|v| shade((surf.attr)(v)));
-        let p = t.map(|v| pos[v as usize]);
-        let jacobian: [Option<[V3; 2]>; 2] = match (&corners[0], &corners[1], &corners[2]) {
-            (Some(a), Some(b), Some(c)) => [0, 1].map(|ch| uv_jacobian(p, [a, b, c], ch)),
-            _ => [None, None],
-        };
-        let mut samples: [(V3, Option<Shading>); 4] = [(p[0], None); 4];
-        for k in 0..3 {
-            samples[k] = (p[k], corners[k].filter(|_| !surf.seam[t[k] as usize]));
+    let samples = ShadingSamples {
+        original,
+        owned: region.owned,
+        surf,
+        // `None` when one of the corners has no attributes.
+        result: s_ids
+            .par_iter()
+            .map(|t| {
+                let [a, b, c] = t.map(|v| shade((surf.attr)(v)));
+                Some([a?, b?, c?])
+            })
+            .collect(),
+        result_tris: &s_tris,
+        set: &s_set,
+        mean_edge,
+    };
+    let done = |position: f32, shading: f32| Measured { position, shading, piece_refs, piece_claimed };
+    // When neither term can exceed `enough`, their values do not matter: the
+    // position is then only proven to stay under it. Samples compared within
+    // the sampled distance alone find no better matches than within the proven
+    // one, so what they show to be small enough is.
+    if lower <= enough
+        && (SHADING_GAIN * enough + 0.25 * mean_edge <= enough || samples.stay_under(enough, lower))
+    {
+        let position = prove(enough);
+        if position <= enough {
+            return done(position, 0.0);
         }
-        samples[3] = (
-            scale(add(add(p[0], p[1]), p[2]), 1.0 / 3.0),
-            match (&corners[0], &corners[1], &corners[2]) {
-                (Some(a), Some(b), Some(c)) => Shading::blend([a, b, c], [1.0 / 3.0; 3]),
-                _ => None,
-            },
-        );
-        for (q, want) in samples {
-            let Some(want) = want else { continue };
-            // The point of the result that stands for this sample lies within
-            // the group's proven position bound of it, not necessarily at the
-            // nearest point: beside an attribute seam that simplification
-            // straightened, the nearest point can be on the seam's other side,
-            // where the uvs legitimately differ. The sample is compared with the
-            // best match within that bound.
-            let (d, _) = s_grid.nearest(q);
-            let mut best = f32::INFINITY;
-            for s in s_grid.within(q, d.max(position) * (1.0 + 1e-5) + 1e-5 * mean_edge) {
-                let sv = s_ids[s as usize];
-                let got = sv.map(|v| shade((surf.attr)(v)));
-                let (Some(c0), Some(c1), Some(c2)) = (&got[0], &got[1], &got[2]) else {
-                    continue;
-                };
-                let st = &s_tris[s as usize];
-                let (_, w) = closest_on_tri(q, st[0], st[1], st[2]);
-                let Some(got) = Shading::blend([c0, c1, c2], w) else {
-                    continue;
-                };
-                let tilt = length(sub(want.normal, got.normal));
-                let mut len = 0.5 * tilt * mean_edge;
-                for (ch, j) in jacobian.iter().enumerate() {
-                    let Some([ju, jv]) = j else { continue };
-                    let slide = add(
-                        scale(*ju, want.uv[ch][0] - got.uv[ch][0]),
-                        scale(*jv, want.uv[ch][1] - got.uv[ch][1]),
-                    );
-                    len = len.max(length(slide));
-                }
-                best = best.min(len);
-            }
-            if best.is_finite() {
-                samples_err.push(best);
-            }
-        }
+    }
+    let position = prove(0.0);
+    let cap = SHADING_GAIN * position + 0.25 * mean_edge;
+    // The error is the largest of these terms: what stays under another of them
+    // is not worked out.
+    let enough = enough.max(position);
+    if cap <= enough {
+        return done(position, 0.0);
     }
     // A robust statistic, bounded by the geometry: the 99th percentile of the samples (a few
     // uv-seam or flipped-normal outliers must not set the group error), and never more than
     // SHADING_GAIN times the measured position error plus a quarter of a mean edge, so appearance
     // can refine the geometric bound but cannot disable the level of detail.
-    samples_err.sort_by(f32::total_cmp);
-    let robust = samples_err
-        .get((samples_err.len() * SHADING_PERCENTILE_PERCENT) / 100)
-        .or(samples_err.last())
-        .copied()
-        .unwrap_or(0.0);
-    let shading = robust.min(SHADING_GAIN * position + 0.25 * mean_edge);
-    Measured {
-        position,
-        shading,
-        piece_refs,
-        piece_claimed,
+    let mut errors = samples.errors(enough, position, None);
+    let robust = match errors.len() {
+        0 => 0.0,
+        n => *errors.select_nth_unstable_by(n * SHADING_PERCENTILE_PERCENT / 100, f32::total_cmp).1,
+    };
+    done(position, robust.min(cap))
+}
+
+/// The attributes at the corners and centroid of every original triangle a
+/// group owns, compared with the simplified surface's.
+struct ShadingSamples<'a> {
+    original: &'a [[u32; 3]],
+    owned: &'a [u32],
+    surf: &'a Surface<'a>,
+    /// Attributes at the corners of the simplified triangles.
+    result: Vec<Option<[Shading; 3]>>,
+    result_tris: &'a [[V3; 3]],
+    set: &'a TriSet,
+    mean_edge: f32,
+}
+
+impl ShadingSamples<'_> {
+    /// Whether the percentile of [`Self::errors`] is at most `enough`.
+    fn stay_under(&self, enough: f32, within: f32) -> bool {
+        // More than these above it, and the percentile is, whatever the
+        // number of samples (at most four a triangle).
+        let most = self.owned.len() * 4 * (100 - SHADING_PERCENTILE_PERCENT) / 100 + 1;
+        let above = AtomicUsize::new(0);
+        let errors = self.errors(enough, within, Some((&above, most)));
+        let above = above.into_inner();
+        above <= most && {
+            let n = errors.len();
+            n == 0 || above < n - n * SHADING_PERCENTILE_PERCENT / 100
+        }
+    }
+
+    /// The error of every sample as an object-space length (see the module
+    /// docs); one that is at most `enough` as some value that is.
+    ///
+    /// The point of the result that stands for a sample lies within the
+    /// group's position bound `within` of it, not necessarily at the nearest
+    /// point: beside an attribute seam that simplification straightened, the
+    /// nearest point can be on the seam's other side, where the uvs
+    /// legitimately differ. The sample is compared with the best match within
+    /// that bound.
+    ///
+    /// With `above`, counts the samples above `enough` there, those without a
+    /// match included, and stops once there are more than it says.
+    fn errors(&self, enough: f32, within: f32, above: Option<(&AtomicUsize, usize)>) -> Vec<f32> {
+        let Self { original, owned, surf, result, result_tris, set, mean_edge } = self;
+        let (pos, mean_edge) = (surf.pos, *mean_edge);
+        let shade = |a: Option<VertexAttr>| a.as_ref().and_then(Shading::of);
+        let reach = |d: f32| d.max(within) * (1.0 + 1e-5) + 1e-5 * mean_edge;
+        owned
+            .par_chunks(BATCH)
+            .flat_map_iter(|owned| {
+                let mut stack = Stack::default();
+                let mut hint = u32::MAX;
+                // Most samples are corners several triangles share.
+                let mut matches: Vec<Matches> = (0..MATCHES).map(|_| Matches::default()).collect();
+                let mut out = Vec::with_capacity(owned.len() * 4);
+                for &i in owned {
+                    if above.is_some_and(|(n, most)| n.load(Ordering::Relaxed) > most) {
+                        break;
+                    }
+                    let t = original[i as usize];
+                    let corners = t.map(|v| shade((surf.attr)(v)));
+                    let p = t.map(|v| pos[v as usize]);
+                    let middle = match &corners {
+                        [Some(a), Some(b), Some(c)] => Shading::blend([a, b, c], [1.0 / 3.0; 3]),
+                        _ => None,
+                    };
+                    let jacobian: [Option<[V3; 2]>; 2] = match &corners {
+                        [Some(a), Some(b), Some(c)] => [0, 1].map(|ch| uv_jacobian(p, [a, b, c], ch)),
+                        _ => [None, None],
+                    };
+                    for k in 0..4 {
+                        // (slot, vertex, point, what is wanted there)
+                        let (slot, vertex, q, want) = if k < 3 {
+                            let want = corners[k].filter(|_| !surf.seam[t[k] as usize]);
+                            (t[k] as usize % (MATCHES - 1), t[k], p[k], want)
+                        } else {
+                            (MATCHES - 1, u32::MAX, centroid(&p), middle)
+                        };
+                        let Some(want) = want else { continue };
+                        let known = &mut matches[slot];
+                        if k == 3 || known.vertex != Some(vertex) {
+                            let near = set.nearest(q, hint, &mut stack);
+                            hint = near.tri;
+                            known.vertex = Some(vertex);
+                            known.found.clear();
+                            known.next = 0;
+                            set.within(q, reach(near.dist), &mut stack, &mut known.tris);
+                            // The nearest is the likeliest match.
+                            if let Some(at) = known.tris.iter().position(|&s| s == near.tri) {
+                                known.tris.swap(0, at);
+                            }
+                        }
+                        let mut best = f32::INFINITY;
+                        let mut at = 0;
+                        while best > enough {
+                            if at == known.found.len() {
+                                let Some(&s) = known.tris.get(known.next) else { break };
+                                known.next += 1;
+                                let Some([c0, c1, c2]) = &result[s as usize] else { continue };
+                                let st = &result_tris[s as usize];
+                                let (_, w) = closest_on_tri(q, st[0], st[1], st[2]);
+                                let Some(got) = Shading::blend([c0, c1, c2], w) else { continue };
+                                known.found.push(got);
+                            }
+                            let got = &known.found[at];
+                            at += 1;
+                            let tilt = length(sub(want.normal, got.normal));
+                            let mut len = 0.5 * tilt * mean_edge;
+                            for (ch, j) in jacobian.iter().enumerate() {
+                                let Some([ju, jv]) = j else { continue };
+                                let slide = add(
+                                    scale(*ju, want.uv[ch][0] - got.uv[ch][0]),
+                                    scale(*jv, want.uv[ch][1] - got.uv[ch][1]),
+                                );
+                                len = len.max(length(slide));
+                            }
+                            best = best.min(len);
+                        }
+                        if let Some((n, _)) = above.filter(|_| best > enough) {
+                            n.fetch_add(1, Ordering::Relaxed);
+                        }
+                        if best.is_finite() || above.is_some() {
+                            out.push(best);
+                        }
+                    }
+                }
+                out
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const N: usize = 24;
+
+    /// A height field of `(N / step)^2 * 2` triangles over the same square,
+    /// its vertices added to `pos`.
+    fn field(step: usize, height: f32, pos: &mut Vec<V3>) -> Vec<[u32; 3]> {
+        let first = pos.len() as u32;
+        let n = N / step;
+        for i in 0..(n + 1) * (n + 1) {
+            let (x, y) = ((i % (n + 1) * step) as f32, (i / (n + 1) * step) as f32);
+            pos.push([x, y, height * ((x * 0.7).sin() + (y * 0.4).cos())]);
+        }
+        let at = |x: usize, y: usize| first + (y * (n + 1) + x) as u32;
+        (0..n * n)
+            .flat_map(|i| {
+                let (x, y) = (i % n, i / n);
+                [
+                    [at(x, y), at(x + 1, y), at(x + 1, y + 1)],
+                    [at(x, y), at(x + 1, y + 1), at(x, y + 1)],
+                ]
+            })
+            .collect()
+    }
+
+    /// What a group's error is at least decides how much is worked out, and
+    /// never the error.
+    #[test]
+    fn an_error_the_group_has_anyway_changes_no_result() {
+        for (height, slide) in [(0.0, 0.0), (0.0, 0.4), (0.05, 0.0), (0.6, 0.0), (0.6, 0.4)] {
+            let mut pos = Vec::new();
+            let original = field(1, height, &mut pos);
+            let fine = pos.len();
+            let result = field(4, height, &mut pos);
+            let attr = |v: u32| {
+                let p = pos[v as usize];
+                // Uvs the coarse surface holds at other places than the fine one.
+                let slid = if (v as usize) < fine { slide * (p[0] * 0.9).sin() } else { 0.0 };
+                Some(VertexAttr {
+                    normal: [0.0, 0.0, 1.0],
+                    uv0: [p[0] / N as f32 + slid / N as f32, p[1] / N as f32],
+                    uv1: [0.0; 2],
+                    ..VertexAttr::decode(&[0; helio_vg_format::ATTR_STRIDE as usize]).unwrap()
+                })
+            };
+            let seam = vec![false; pos.len()];
+            let surface = Surface { pos: &pos, attr: &attr, seam: &seam };
+            let owned: Vec<u32> = (0..original.len() as u32).collect();
+            let run = |enough: f32| {
+                let region = Region { owned: &owned, claimed: &[] };
+                measure(&original, region, &[&result], &[], &surface, enough)
+            };
+            let full = run(0.0);
+            let error = full.position.max(full.shading);
+            for part in [0.0, 0.3, 0.7, 0.999, 1.001, 1.5, 10.0, 1000.0] {
+                let enough = part * error.max(1e-3);
+                let m = run(enough);
+                assert_eq!(
+                    m.position.max(m.shading).max(enough),
+                    error.max(enough),
+                    "height {height} slide {slide} enough {enough}"
+                );
+                assert_eq!(m.piece_refs, full.piece_refs);
+                assert_eq!(m.piece_claimed, full.piece_claimed);
+            }
+        }
     }
 }
