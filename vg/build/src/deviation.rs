@@ -55,9 +55,12 @@
 
 use helio_vg_format::VertexAttr;
 
+use rayon::prelude::*;
+
 use crate::math::*;
 use crate::nearest::{Near, Stack, TriSet};
 use std::f32::consts::{PI, TAU};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// A triangle's distance bound is refined only while it exceeds the group's
 /// sampled maximum by more than this fraction. The result is a rigorous bound
@@ -645,75 +648,84 @@ fn refine_among(
     worst
 }
 
+/// The sampled distance and the cheap (Lipschitz) bound of every triangle of
+/// `tris` to the surface of `set`, with the nearest triangles of its corners
+/// and centroid.
+fn sample(tris: &[[V3; 3]], set: &TriSet) -> Vec<Bound> {
+    tris.par_chunks(BATCH)
+        .flat_map_iter(|tris| {
+            let mut scratch = Scratch::default();
+            let mut hint = u32::MAX;
+            tris.iter()
+                .map(|t| {
+                    let mut near = [Near::NONE; 4];
+                    for k in 0..3 {
+                        near[k] = scratch.nearest(set, t[k], hint);
+                        hint = near[k].tri;
+                    }
+                    near[3] = set.nearest(centroid(t), hint, &mut scratch.stack);
+                    hint = near[3].tri;
+                    tri_bound(set, *t, near, f32::INFINITY, &mut scratch)
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
 /// Two-sided distance bound: from the triangles `a` to the surface of
-/// `b_set` and from the triangles `b` to the surface of `a_set`, with the
-/// nearest triangles (indices into each grid) of every triangle's corners and
-/// centroid.
-fn hausdorff(a: &[[V3; 3]], b_set: &TriSet, b: &[[V3; 3]], a_set: &TriSet) -> (f32, Vec<Bound>, Vec<Bound>) {
-    use rayon::prelude::*;
-    // First the samples and the cheap (Lipschitz) bound of every triangle,
-    // which give the group's sampled maximum ...
-    let sample = |tris: &[[V3; 3]], set: &TriSet| -> Vec<Bound> {
-        tris.par_chunks(BATCH)
-            .flat_map_iter(|tris| {
+/// `b_set` and from the triangles `b` to the surface of `a_set`, given what
+/// [`sample`] found. `lower` is the largest sampled distance and `edge` the
+/// mean edge of `b`. A bound up to `enough` is not tightened.
+fn prove(
+    (a, b_set, fwd): (&[[V3; 3]], &TriSet, &[Bound]),
+    (b, a_set, back): (&[[V3; 3]], &TriSet, &[Bound]),
+    lower: f32,
+    edge: f32,
+    enough: f32,
+) -> f32 {
+    // A bound tighter than a small fraction of the simplified triangles' own
+    // size is never worth proving (see `REFINE_FLOOR`).
+    let goal0 = (lower * (1.0 + REFINE_SLACK)).max(REFINE_FLOOR * edge).max(enough);
+    // ... then the exact candidate bounds only where the cheap one does not
+    // already stay under it.
+    let exact = |tris: &[[V3; 3]], bounds: &[Bound], set: &TriSet| -> Vec<f32> {
+        bounds
+            .par_chunks(BATCH)
+            .zip(tris.par_chunks(BATCH))
+            .flat_map_iter(|(bounds, tris)| {
                 let mut scratch = Scratch::default();
-                let mut hint = u32::MAX;
-                tris.iter()
-                    .map(|t| {
-                        let mut near = [Near::NONE; 4];
-                        for k in 0..3 {
-                            near[k] = scratch.nearest(set, t[k], hint);
-                            hint = near[k].tri;
-                        }
-                        near[3] = set.nearest(centroid(t), hint, &mut scratch.stack);
-                        hint = near[3].tri;
-                        tri_bound(set, *t, near, f32::INFINITY, &mut scratch)
-                    })
-                    .collect::<Vec<_>>()
+                let bound = |(x, &t): (&Bound, &[V3; 3])| {
+                    if x.upper > goal0 {
+                        tri_bound(set, t, x.near, goal0, &mut scratch).upper
+                    } else {
+                        x.upper
+                    }
+                };
+                bounds.iter().zip(tris).map(bound).collect::<Vec<_>>()
             })
             .collect()
     };
-    let (mut fwd, mut back) = rayon::join(|| sample(a, b_set), || sample(b, a_set));
-    let lower = fwd.iter().chain(&back).fold(0.0f32, |m, x| m.max(x.lower));
-    // A bound tighter than a small fraction of the simplified triangles' own
-    // size is never worth proving (see `REFINE_FLOOR`).
-    let mean_edge = {
-        let sum: f64 = b
-            .iter()
-            .map(|t| f64::from(dist(t[0], t[1]) + dist(t[1], t[2]) + dist(t[2], t[0])))
-            .sum();
-        (sum / (3 * b.len().max(1)) as f64) as f32
-    };
-    let noise = REFINE_FLOOR * mean_edge;
-    // ... then the exact candidate bounds only where the cheap one does not
-    // already stay under it.
-    let goal0 = (lower * (1.0 + REFINE_SLACK)).max(noise);
-    for (tris, bounds, set) in [(a, &mut fwd, b_set), (b, &mut back, a_set)] {
-        bounds
-            .par_chunks_mut(BATCH)
-            .zip(tris.par_chunks(BATCH))
-            .for_each(|(bounds, tris)| {
-                let mut scratch = Scratch::default();
-                for (x, &t) in bounds.iter_mut().zip(tris) {
-                    if x.upper > goal0 {
-                        *x = tri_bound(set, t, x.near, goal0, &mut scratch);
-                    }
-                }
-            });
-    }
+    let (upper, upper_back) = rayon::join(|| exact(a, fwd, b_set), || exact(b, back, a_set));
     // Branch and bound: refine the loosest triangles first. Whatever they
     // prove becomes the bound every later triangle only has to stay under, so
     // most never need refining. Triangles are refined in fixed batches, each
     // in parallel against the bound proven before it, so the result does not
     // depend on thread scheduling.
-    let mut open: Vec<(f32, bool, u32)> = fwd
-        .iter()
-        .enumerate()
-        .map(|(i, x)| (x.upper, false, i as u32))
-        .chain(back.iter().enumerate().map(|(i, x)| (x.upper, true, i as u32)))
-        .collect();
-    open.sort_by(|x, y| y.0.total_cmp(&x.0).then(x.1.cmp(&y.1)).then(x.2.cmp(&y.2)));
-    let mut bound = (lower * (1.0 + REFINE_SLACK)).max(noise);
+    // Only those above the first goal can be refined; the largest of the others
+    // is what they all stay under.
+    let mut open: Vec<(f32, bool, u32)> = Vec::new();
+    let mut rest = 0.0f32;
+    for (bounds, is_back) in [(&upper, false), (&upper_back, true)] {
+        for (i, &x) in bounds.iter().enumerate() {
+            if x > goal0 {
+                open.push((x, is_back, i as u32));
+            } else {
+                rest = rest.max(x);
+            }
+        }
+    }
+    open.par_sort_unstable_by(|x, y| y.0.total_cmp(&x.0).then(x.1.cmp(&y.1)).then(x.2.cmp(&y.2)));
+    let mut bound = goal0;
     // Every triangle's bound counts: refined ones by what refinement proved,
     // the rest by their own (smaller) initial bound.
     let mut proven = lower;
@@ -747,10 +759,7 @@ fn hausdorff(a: &[[V3; 3]], b_set: &TriSet, b: &[[V3; 3]], a_set: &TriSet) -> (f
         proven = proven.max(r);
         bound = bound.max(r);
     }
-    if let Some(rest) = open.get(done) {
-        proven = proven.max(rest.0);
-    }
-    (proven, fwd, back)
+    proven.max(open.get(done).map_or(rest, |x| x.0))
 }
 
 /// The original surface a group stands for, as indices into the build's
@@ -821,8 +830,9 @@ struct Matches {
 /// and accounts for its own changes, so originals are measured against the
 /// result together with the neighbours' surface.
 ///
-/// `enough` is an error the group has anyway: a shading term that is no larger
-/// than it (or than the position term) is reported as some value that is not.
+/// `enough` is an error the group has anyway: when neither term exceeds it,
+/// both are only reported not to; and a shading term that does not exceed the
+/// position term, only that.
 pub fn measure(
     original: &[[u32; 3]],
     region: Region,
@@ -831,7 +841,6 @@ pub fn measure(
     surf: &Surface,
     enough: f32,
 ) -> Measured {
-    use rayon::prelude::*;
     let pos = surf.pos;
     let mut s_ids = Vec::new();
     let mut owner = Vec::new();
@@ -864,7 +873,8 @@ pub fn measure(
     let (Some(s_set), Some(sn_set), Some(t_set)) = (s_set, sn_set, t_set) else {
         unreachable!("the scope waits for all three");
     };
-    let (position, o_near, s_near) = hausdorff(&o_tris, &sn_set, &s_tris, &t_set);
+    let (o_near, s_near) = rayon::join(|| sample(&o_tris, &sn_set), || sample(&s_tris, &t_set));
+    let lower = o_near.iter().chain(&s_near).fold(0.0f32, |m, x| m.max(x.lower));
     // Every owned original goes to the piece of the simplified triangle
     // nearest its centroid. Every simplified triangle also claims the
     // originals nearest its corners and centroid: a small simplified triangle
@@ -902,120 +912,185 @@ pub fn measure(
             .sum();
         (sum / (3 * s_tris.len()) as f64) as f32
     };
+    let prove = |enough: f32| {
+        prove((&o_tris, &sn_set, &o_near), (&s_tris, &t_set, &s_near), lower, mean_edge, enough)
+    };
+    let shade = |a: Option<VertexAttr>| a.as_ref().and_then(Shading::of);
+    let samples = ShadingSamples {
+        original,
+        owned: region.owned,
+        surf,
+        // `None` when one of the corners has no attributes.
+        result: s_ids
+            .par_iter()
+            .map(|t| {
+                let [a, b, c] = t.map(|v| shade((surf.attr)(v)));
+                Some([a?, b?, c?])
+            })
+            .collect(),
+        result_tris: &s_tris,
+        set: &s_set,
+        mean_edge,
+    };
+    let done = |position: f32, shading: f32| Measured { position, shading, piece_refs, piece_claimed };
+    // When neither term can exceed `enough`, their values do not matter: the
+    // position is then only proven to stay under it. Samples compared within
+    // the sampled distance alone find no better matches than within the proven
+    // one, so what they show to be small enough is.
+    if lower <= enough
+        && (SHADING_GAIN * enough + 0.25 * mean_edge <= enough || samples.stay_under(enough, lower))
+    {
+        let position = prove(enough);
+        if position <= enough {
+            return done(position, 0.0);
+        }
+    }
+    let position = prove(0.0);
     let cap = SHADING_GAIN * position + 0.25 * mean_edge;
     // The error is the largest of these terms: what stays under another of them
     // is not worked out.
     let enough = enough.max(position);
     if cap <= enough {
-        return Measured { position, shading: 0.0, piece_refs, piece_claimed };
+        return done(position, 0.0);
     }
-    let shade = |a: Option<VertexAttr>| a.as_ref().and_then(Shading::of);
-    // Attributes of the corners of the simplified triangles; `None` when one
-    // has none.
-    let s_shade: Vec<Option<[Shading; 3]>> = s_ids
-        .par_iter()
-        .map(|t| {
-            let [a, b, c] = t.map(|v| shade((surf.attr)(v)));
-            Some([a?, b?, c?])
-        })
-        .collect();
-    // The point of the result that stands for a sample lies within the
-    // group's proven position bound of it, not necessarily at the nearest
-    // point: beside an attribute seam that simplification straightened, the
-    // nearest point can be on the seam's other side, where the uvs
-    // legitimately differ. The sample is compared with the best match within
-    // that bound.
-    let reach = |d: f32| d.max(position) * (1.0 + 1e-5) + 1e-5 * mean_edge;
-    let mut samples_err: Vec<f32> = region
-        .owned
-        .par_chunks(BATCH)
-        .flat_map_iter(|owned| {
-            let mut stack = Stack::default();
-            let mut hint = u32::MAX;
-            // Most samples are corners several triangles share.
-            let mut matches: Vec<Matches> = (0..MATCHES).map(|_| Matches::default()).collect();
-            let mut out = Vec::with_capacity(owned.len() * 4);
-            for &i in owned {
-                let t = original[i as usize];
-                let corners = t.map(|v| shade((surf.attr)(v)));
-                let p = t.map(|v| pos[v as usize]);
-                let middle = match &corners {
-                    [Some(a), Some(b), Some(c)] => Shading::blend([a, b, c], [1.0 / 3.0; 3]),
-                    _ => None,
-                };
-                let jacobian: [Option<[V3; 2]>; 2] = match &corners {
-                    [Some(a), Some(b), Some(c)] => [0, 1].map(|ch| uv_jacobian(p, [a, b, c], ch)),
-                    _ => [None, None],
-                };
-                for k in 0..4 {
-                    // (slot, vertex, point, what is wanted there)
-                    let (slot, vertex, q, want) = if k < 3 {
-                        let want = corners[k].filter(|_| !surf.seam[t[k] as usize]);
-                        (t[k] as usize % (MATCHES - 1), t[k], p[k], want)
-                    } else {
-                        (MATCHES - 1, u32::MAX, centroid(&p), middle)
-                    };
-                    let Some(want) = want else { continue };
-                    let known = &mut matches[slot];
-                    if k == 3 || known.vertex != Some(vertex) {
-                        let near = s_set.nearest(q, hint, &mut stack);
-                        hint = near.tri;
-                        known.vertex = Some(vertex);
-                        known.found.clear();
-                        known.next = 0;
-                        s_set.within(q, reach(near.dist), &mut stack, &mut known.tris);
-                        // The nearest is the likeliest match.
-                        if let Some(at) = known.tris.iter().position(|&s| s == near.tri) {
-                            known.tris.swap(0, at);
-                        }
-                    }
-                    let mut best = f32::INFINITY;
-                    let mut at = 0;
-                    while best > enough {
-                        if at == known.found.len() {
-                            let Some(&s) = known.tris.get(known.next) else { break };
-                            known.next += 1;
-                            let Some([c0, c1, c2]) = &s_shade[s as usize] else { continue };
-                            let st = &s_tris[s as usize];
-                            let (_, w) = closest_on_tri(q, st[0], st[1], st[2]);
-                            let Some(got) = Shading::blend([c0, c1, c2], w) else { continue };
-                            known.found.push(got);
-                        }
-                        let got = &known.found[at];
-                        at += 1;
-                        let tilt = length(sub(want.normal, got.normal));
-                        let mut len = 0.5 * tilt * mean_edge;
-                        for (ch, j) in jacobian.iter().enumerate() {
-                            let Some([ju, jv]) = j else { continue };
-                            let slide = add(
-                                scale(*ju, want.uv[ch][0] - got.uv[ch][0]),
-                                scale(*jv, want.uv[ch][1] - got.uv[ch][1]),
-                            );
-                            len = len.max(length(slide));
-                        }
-                        best = best.min(len);
-                    }
-                    if best.is_finite() {
-                        out.push(best);
-                    }
-                }
-            }
-            out
-        })
-        .collect();
     // A robust statistic, bounded by the geometry: the 99th percentile of the samples (a few
     // uv-seam or flipped-normal outliers must not set the group error), and never more than
     // SHADING_GAIN times the measured position error plus a quarter of a mean edge, so appearance
     // can refine the geometric bound but cannot disable the level of detail.
-    let robust = match samples_err.len() {
+    let mut errors = samples.errors(enough, position, None);
+    let robust = match errors.len() {
         0 => 0.0,
-        n => *samples_err.select_nth_unstable_by(n * SHADING_PERCENTILE_PERCENT / 100, f32::total_cmp).1,
+        n => *errors.select_nth_unstable_by(n * SHADING_PERCENTILE_PERCENT / 100, f32::total_cmp).1,
     };
-    let shading = robust.min(cap);
-    Measured {
-        position,
-        shading,
-        piece_refs,
-        piece_claimed,
+    done(position, robust.min(cap))
+}
+
+/// The attributes at the corners and centroid of every original triangle a
+/// group owns, compared with the simplified surface's.
+struct ShadingSamples<'a> {
+    original: &'a [[u32; 3]],
+    owned: &'a [u32],
+    surf: &'a Surface<'a>,
+    /// Attributes at the corners of the simplified triangles.
+    result: Vec<Option<[Shading; 3]>>,
+    result_tris: &'a [[V3; 3]],
+    set: &'a TriSet,
+    mean_edge: f32,
+}
+
+impl ShadingSamples<'_> {
+    /// Whether the percentile of [`Self::errors`] is at most `enough`.
+    fn stay_under(&self, enough: f32, within: f32) -> bool {
+        // More than these above it, and the percentile is, whatever the
+        // number of samples (at most four a triangle).
+        let most = self.owned.len() * 4 * (100 - SHADING_PERCENTILE_PERCENT) / 100 + 1;
+        let above = AtomicUsize::new(0);
+        let errors = self.errors(enough, within, Some((&above, most)));
+        let above = above.into_inner();
+        above <= most && {
+            let n = errors.len();
+            n == 0 || above < n - n * SHADING_PERCENTILE_PERCENT / 100
+        }
+    }
+
+    /// The error of every sample as an object-space length (see the module
+    /// docs); one that is at most `enough` as some value that is.
+    ///
+    /// The point of the result that stands for a sample lies within the
+    /// group's position bound `within` of it, not necessarily at the nearest
+    /// point: beside an attribute seam that simplification straightened, the
+    /// nearest point can be on the seam's other side, where the uvs
+    /// legitimately differ. The sample is compared with the best match within
+    /// that bound.
+    ///
+    /// With `above`, counts the samples above `enough` there, those without a
+    /// match included, and stops once there are more than it says.
+    fn errors(&self, enough: f32, within: f32, above: Option<(&AtomicUsize, usize)>) -> Vec<f32> {
+        let Self { original, owned, surf, result, result_tris, set, mean_edge } = self;
+        let (pos, mean_edge) = (surf.pos, *mean_edge);
+        let shade = |a: Option<VertexAttr>| a.as_ref().and_then(Shading::of);
+        let reach = |d: f32| d.max(within) * (1.0 + 1e-5) + 1e-5 * mean_edge;
+        owned
+            .par_chunks(BATCH)
+            .flat_map_iter(|owned| {
+                let mut stack = Stack::default();
+                let mut hint = u32::MAX;
+                // Most samples are corners several triangles share.
+                let mut matches: Vec<Matches> = (0..MATCHES).map(|_| Matches::default()).collect();
+                let mut out = Vec::with_capacity(owned.len() * 4);
+                for &i in owned {
+                    if above.is_some_and(|(n, most)| n.load(Ordering::Relaxed) > most) {
+                        break;
+                    }
+                    let t = original[i as usize];
+                    let corners = t.map(|v| shade((surf.attr)(v)));
+                    let p = t.map(|v| pos[v as usize]);
+                    let middle = match &corners {
+                        [Some(a), Some(b), Some(c)] => Shading::blend([a, b, c], [1.0 / 3.0; 3]),
+                        _ => None,
+                    };
+                    let jacobian: [Option<[V3; 2]>; 2] = match &corners {
+                        [Some(a), Some(b), Some(c)] => [0, 1].map(|ch| uv_jacobian(p, [a, b, c], ch)),
+                        _ => [None, None],
+                    };
+                    for k in 0..4 {
+                        // (slot, vertex, point, what is wanted there)
+                        let (slot, vertex, q, want) = if k < 3 {
+                            let want = corners[k].filter(|_| !surf.seam[t[k] as usize]);
+                            (t[k] as usize % (MATCHES - 1), t[k], p[k], want)
+                        } else {
+                            (MATCHES - 1, u32::MAX, centroid(&p), middle)
+                        };
+                        let Some(want) = want else { continue };
+                        let known = &mut matches[slot];
+                        if k == 3 || known.vertex != Some(vertex) {
+                            let near = set.nearest(q, hint, &mut stack);
+                            hint = near.tri;
+                            known.vertex = Some(vertex);
+                            known.found.clear();
+                            known.next = 0;
+                            set.within(q, reach(near.dist), &mut stack, &mut known.tris);
+                            // The nearest is the likeliest match.
+                            if let Some(at) = known.tris.iter().position(|&s| s == near.tri) {
+                                known.tris.swap(0, at);
+                            }
+                        }
+                        let mut best = f32::INFINITY;
+                        let mut at = 0;
+                        while best > enough {
+                            if at == known.found.len() {
+                                let Some(&s) = known.tris.get(known.next) else { break };
+                                known.next += 1;
+                                let Some([c0, c1, c2]) = &result[s as usize] else { continue };
+                                let st = &result_tris[s as usize];
+                                let (_, w) = closest_on_tri(q, st[0], st[1], st[2]);
+                                let Some(got) = Shading::blend([c0, c1, c2], w) else { continue };
+                                known.found.push(got);
+                            }
+                            let got = &known.found[at];
+                            at += 1;
+                            let tilt = length(sub(want.normal, got.normal));
+                            let mut len = 0.5 * tilt * mean_edge;
+                            for (ch, j) in jacobian.iter().enumerate() {
+                                let Some([ju, jv]) = j else { continue };
+                                let slide = add(
+                                    scale(*ju, want.uv[ch][0] - got.uv[ch][0]),
+                                    scale(*jv, want.uv[ch][1] - got.uv[ch][1]),
+                                );
+                                len = len.max(length(slide));
+                            }
+                            best = best.min(len);
+                        }
+                        if let Some((n, _)) = above.filter(|_| best > enough) {
+                            n.fetch_add(1, Ordering::Relaxed);
+                        }
+                        if best.is_finite() || above.is_some() {
+                            out.push(best);
+                        }
+                    }
+                }
+                out
+            })
+            .collect()
     }
 }
