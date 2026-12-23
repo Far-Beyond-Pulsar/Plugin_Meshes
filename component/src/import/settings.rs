@@ -15,6 +15,10 @@ pub const SPECULAR_TEXTURE: &str = "specular_texture";
 pub const NORMAL_GREEN: &str = "normal_map_convention";
 /// What emissive textures are multiplied by.
 pub const EMISSIVE_STRENGTH: &str = "emissive_strength";
+/// Whether a USD source's repeated meshes are written once, with a list of
+/// their placements. The model conversion reads it
+/// (`helio_asset_compat::LoadConfig`).
+pub use helio_asset_compat::KEEP_INSTANCES;
 
 const SPECULAR_CHOICES: [&str; 2] = ["ignore", "occlusion_roughness_metallic"];
 const NORMAL_CHOICES: [&str; 2] = ["opengl", "directx"];
@@ -82,13 +86,13 @@ pub fn fields() -> Vec<ImportField> {
 /// The fields only a USD source has: it composes instances, so what it draws
 /// can be far more than what it holds.
 pub fn usd_fields() -> Vec<ImportField> {
-    vec![mesh_cache::number_field(
-        helio_asset_compat::TRIANGLE_BUDGET_MILLIONS,
-        "Triangle budget (millions)",
-        "The import is refused when the source draws more triangles than this, counting \
-         every instance.",
-        helio_asset_compat::DEFAULT_USD_TRIANGLE_BUDGET_MILLIONS,
-        (1.0, 4000.0),
+    vec![mesh_cache::bool_field(
+        KEEP_INSTANCES,
+        "Keep instances",
+        "Write each repeated mesh once, in its own space, with a .meshinstances list of \
+         where it goes, instead of a copy per instance. Levels cannot place that list yet: \
+         the meshes have to be placed by your own tools. Has no effect with Combine meshes.",
+        false,
     )]
 }
 
@@ -99,6 +103,7 @@ pub struct Settings {
     pub specular_is_orm: bool,
     pub normals_green_down: bool,
     pub emissive_strength: f32,
+    pub keep_instances: bool,
 }
 
 impl Default for Settings {
@@ -108,6 +113,7 @@ impl Default for Settings {
             specular_is_orm: false,
             normals_green_down: false,
             emissive_strength: 1.0,
+            keep_instances: false,
         }
     }
 }
@@ -124,6 +130,11 @@ impl Settings {
             normals_green_down: choice(options, NORMAL_GREEN, &NORMAL_CHOICES) == 1,
             emissive_strength: number(options, EMISSIVE_STRENGTH)
                 .map_or(1.0, |value| value.max(0.0) as f32),
+            keep_instances: options
+                .get(KEEP_INSTANCES)
+                .and_then(|value| value.downcast_ref::<bool>())
+                .copied()
+                .unwrap_or(false),
         }
     }
 }
@@ -172,6 +183,7 @@ mod tests {
         );
         options.insert(NORMAL_GREEN.into(), Box::new(1u64));
         options.insert(EMISSIVE_STRENGTH.into(), Box::new(4i64));
+        options.insert(KEEP_INSTANCES.into(), Box::new(true));
         assert_eq!(
             Settings::read(&options),
             Settings {
@@ -179,6 +191,7 @@ mod tests {
                 specular_is_orm: true,
                 normals_green_down: true,
                 emissive_strength: 4.0,
+                keep_instances: true,
             }
         );
     }

@@ -53,14 +53,14 @@ impl Importer for ModelImporter {
         previous: &Previous,
     ) -> Result<Imported, String> {
         let settings = Settings::read(options);
-        // A USD source says which meshes are instances of one another: keep
-        // that, unless one mesh was asked for.
+        // A USD source says which meshes are instances of one another. Keeping
+        // that is opt-in, since no level can place the list yet.
         let usd = source
             .extension()
             .and_then(|ext| ext.to_str())
             .is_some_and(|ext| ext.to_ascii_lowercase().starts_with("usd"));
-        let scene =
-            mesh_cache::load_import_scene(source, options, usd && !settings.combine_meshes)?;
+        let keep = usd && settings.keep_instances && !settings.combine_meshes;
+        let scene = mesh_cache::load_import_scene(source, options, keep)?;
         // A rigged model becomes a linked skeleton, skeletal mesh and
         // animations; anything else is the static mesh it always was.
         if !scene.rigs.is_empty() {

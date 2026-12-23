@@ -1,5 +1,5 @@
-//! A USD that draws a mesh several times: kept as one part with placements,
-//! or baked, and held to a triangle budget counting every placement.
+//! A USD that draws a mesh several times: baked, held to a limit counting
+//! every placement, or kept as one part with placements.
 
 use std::fs;
 
@@ -118,21 +118,20 @@ fn without_keeping_instances_each_placement_is_baked() {
 }
 
 #[test]
-fn budgets_count_every_placement() {
-    let over = |config| load("budget", config).err().map(|e| e.to_string());
+fn the_bake_limit_counts_every_placement_and_spares_kept_instances() {
     // Four triangles held, five drawn.
-    let budget = |triangle_budget| LoadConfig {
-        triangle_budget: Some(triangle_budget),
-        ..keeping()
+    let limited = |keep_instances, limit| {
+        let config = LoadConfig {
+            keep_instances,
+            baked_instance_budget: Some(limit),
+            ..keeping()
+        };
+        load("limit", config).err().map(|e| e.to_string())
     };
-    assert!(over(budget(4)).unwrap().contains("budget"));
-    assert!(over(budget(5)).is_none());
-
-    let baked = |keep_instances| LoadConfig {
-        keep_instances,
-        baked_instance_budget: Some(4),
-        ..keeping()
-    };
-    assert!(over(baked(false)).unwrap().contains("baking"));
-    assert!(over(baked(true)).is_none());
+    let error = limited(false, 4).expect("five triangles are over four");
+    for part in ["5 triangles", "limit of 4", "Keep instances"] {
+        assert!(error.contains(part), "{part}: {error}");
+    }
+    assert!(limited(false, 5).is_none());
+    assert!(limited(true, 4).is_none());
 }

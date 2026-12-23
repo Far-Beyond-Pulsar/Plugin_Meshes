@@ -45,12 +45,9 @@ pub const REPAIR_STRETCHED_UVS: &str = "repair_stretched_uvs";
 pub const RIG_NODE_ANIMATIONS: &str = "rig_node_animations";
 /// The option key for [`LoadConfig::keep_instances`].
 pub const KEEP_INSTANCES: &str = "keep_instances";
-/// The option key for [`LoadConfig::triangle_budget`], in millions.
-pub const TRIANGLE_BUDGET_MILLIONS: &str = "triangle_budget_millions";
-/// The [`LoadConfig::triangle_budget`] of a USD source that states none, in millions.
-pub const DEFAULT_USD_TRIANGLE_BUDGET_MILLIONS: f64 = 100.0;
-/// The [`LoadConfig::baked_instance_budget`] of a USD source that states none. A baked
-/// triangle costs about 100 bytes of vertices and indices here, so this is about 2 GB.
+/// The [`LoadConfig::baked_instance_budget`] of a USD source that states none. A
+/// baked triangle is about 100 bytes of vertices and indices, and the conversion
+/// holds several copies, so this is already several gigabytes.
 pub const USD_BAKED_INSTANCE_BUDGET: u64 = 20_000_000;
 
 /// Configuration for asset loading
@@ -91,12 +88,10 @@ pub struct LoadConfig {
     /// of baking a copy per node. A scene that draws no mesh twice, or has a
     /// rig, converts as without this.
     pub keep_instances: bool,
-    /// Refuse a source that draws more triangles than this, counting a mesh
-    /// once per node that draws it. Checked before anything is converted.
-    /// USD sources get [`DEFAULT_USD_TRIANGLE_BUDGET_MILLIONS`] when unset.
-    pub triangle_budget: Option<u64>,
-    /// Refuse to bake a copy per node when a source that draws a mesh twice
-    /// draws more triangles than this. USD sources get
+    /// Refuse, before converting anything, to bake a copy per node when a
+    /// source that draws a mesh twice draws more triangles than this, counting
+    /// a mesh once per node that draws it. A source that draws no mesh twice,
+    /// or keeps its instances, has no limit here. USD sources get
     /// [`USD_BAKED_INSTANCE_BUDGET`] when unset.
     pub baked_instance_budget: Option<u64>,
 }
@@ -111,20 +106,17 @@ impl Default for LoadConfig {
             repair_stretched_uvs: false,
             rig_node_animations: false,
             keep_instances: false,
-            triangle_budget: None,
             baked_instance_budget: None,
         }
     }
 }
 
 impl LoadConfig {
-    /// The limits of a source of `format` (an extension or a loader's format
+    /// The limit of a source of `format` (an extension or a loader's format
     /// id). USD composes instances, so a small file can draw far more than
     /// memory holds; other formats have no limit here.
     fn limited_for(mut self, format: &str) -> Self {
         if format.to_ascii_lowercase().starts_with("usd") {
-            self.triangle_budget
-                .get_or_insert((DEFAULT_USD_TRIANGLE_BUDGET_MILLIONS * 1e6) as u64);
             self.baked_instance_budget
                 .get_or_insert(USD_BAKED_INSTANCE_BUDGET);
         }
@@ -164,11 +156,6 @@ impl LoadConfig {
             repair_stretched_uvs: values.bool_or(REPAIR_STRETCHED_UVS, false),
             rig_node_animations: values.bool_or(RIG_NODE_ANIMATIONS, false),
             keep_instances: values.bool_or(KEEP_INSTANCES, false),
-            triangle_budget: values
-                .get(TRIANGLE_BUDGET_MILLIONS)
-                .and_then(|v| v.as_f64())
-                .filter(|millions| *millions > 0.0)
-                .map(|millions| (millions * 1e6) as u64),
             baked_instance_budget: None,
         }
     }

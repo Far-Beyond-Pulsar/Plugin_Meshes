@@ -1,7 +1,7 @@
 //! Where the meshes of an instanced source are drawn: the `.meshinstances`
-//! file an import writes beside its `.mesh` files, one per mesh the source
-//! holds. It is data for whatever places the model; nothing in the engine
-//! places it yet.
+//! file an import with "Keep instances" on writes beside its `.mesh` files,
+//! one per mesh the source holds. It is data for whatever places the model;
+//! nothing in the engine places it yet.
 //!
 //! The file is JSON: the mesh files, named relative to its folder, and one
 //! entry per placement with the mesh's index and its transform from mesh space
@@ -105,49 +105,72 @@ pub fn read(path: &Path) -> Result<InstanceList, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::import::settings::KEEP_INSTANCES as KEEP;
     use asset_import::{Importer, OptionValues, Previous};
     use glam::Vec3;
 
-    /// A trunk once, and a leaf drawn three times under nested transforms.
-    const PLANT: &str = r#"#usda 1.0
-def Xform "Plant" {
-    class "Leaf" {
-        def Mesh "Blade" {
-            point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
-            int[] faceVertexCounts = [3]
-            int[] faceVertexIndices = [0, 1, 2]
-        }
+    /// A leaf drawn three times under nested transforms by reference, and a
+    /// trunk once.
+    fn referenced() -> String {
+        plant(
+            &format!("class \"Leaf\" {{ {BLADE} }}"),
+            "(references = </Plant/Leaf>)",
+            "",
+        )
     }
-    def Mesh "Trunk" {
+
+    /// The same drawing with every leaf its own mesh, which no composition
+    /// makes instances of: what imported before instancing was composed.
+    fn copied() -> String {
+        plant("", "", BLADE)
+    }
+
+    const BLADE: &str = r#"def Mesh "Blade" {
+        point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+        int[] faceVertexCounts = [3]
+        int[] faceVertexIndices = [0, 1, 2]
+    }"#;
+
+    fn plant(prototype: &str, arc: &str, body: &str) -> String {
+        format!(
+            r#"#usda 1.0
+def Xform "Plant" {{
+    {prototype}
+    def Mesh "Trunk" {{
         point3f[] points = [(0, 0, 0), (1, 0, 0), (1, 4, 0), (0, 4, 0)]
         int[] faceVertexCounts = [4]
         int[] faceVertexIndices = [0, 1, 2, 3]
-    }
-    def Xform "Branch" {
+    }}
+    def Xform "Branch" {{
         double3 xformOp:translate = (10, 0, 0)
         uniform token[] xformOpOrder = ["xformOp:translate"]
-        def Xform "Twig" {
+        def Xform "Twig" {{
             float3 xformOp:scale = (2, 2, 2)
             uniform token[] xformOpOrder = ["xformOp:scale"]
-            def "A" (references = </Plant/Leaf>) {}
-            def "B" (references = </Plant/Leaf>) {
+            def Xform "A" {arc} {{ {body} }}
+            def Xform "B" {arc} {{
                 double3 xformOp:translate = (0, 1, 0)
                 uniform token[] xformOpOrder = ["xformOp:translate"]
-            }
-        }
+                {body}
+            }}
+        }}
+    }}
+    def Xform "C" {arc} {{ {body} }}
+}}
+"#
+        )
     }
-    def "C" (references = </Plant/Leaf>) {}
-}
-"#;
 
-    fn import(dir: &Path, options: &OptionValues) -> Result<asset_import::Imported, String> {
+    fn import(dir: &Path, usda: &str, options: &OptionValues) -> asset_import::Imported {
         let source = dir.join("plant.usda");
-        std::fs::write(&source, PLANT).unwrap();
+        std::fs::write(&source, usda).unwrap();
         let previous = Previous {
             project_root: dir,
             outputs: &[],
         };
-        crate::import::ModelImporter.import(&source, &dir.join("plant.mesh"), options, &previous)
+        crate::import::ModelImporter
+            .import(&source, &dir.join("plant.mesh"), options, &previous)
+            .unwrap()
     }
 
     fn folder(name: &str) -> std::path::PathBuf {
@@ -157,10 +180,76 @@ def Xform "Plant" {
         dir
     }
 
+    fn options(on: &[&str]) -> OptionValues {
+        let mut options = OptionValues::new();
+        for key in on {
+            options.insert(key.to_string(), Box::new(true));
+        }
+        options
+    }
+
+    /// The names of the files an import wrote, and their contents, each sorted:
+    /// which copy of a mesh gets which suffix is not part of the result.
+    fn written(dir: &Path) -> (Vec<String>, Vec<Vec<u8>>) {
+        let mut names = Vec::new();
+        let mut contents = Vec::new();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|e| e == "usda") {
+                continue;
+            }
+            names.push(path.file_name().unwrap().to_string_lossy().into_owned());
+            contents.push(std::fs::read(path).unwrap());
+        }
+        names.sort();
+        contents.sort();
+        (names, contents)
+    }
+
+    /// The triangles of a `.mesh`, as sorted corner positions.
+    fn triangles(path: &Path) -> Vec<[[u32; 3]; 3]> {
+        let bytes = std::fs::read(path).unwrap();
+        let (mesh, _) = crate::mesh_cache::decode_asset(&bytes).unwrap();
+        let mut triangles: Vec<_> = mesh
+            .geometry
+            .indices
+            .chunks_exact(3)
+            .map(|t| {
+                [0, 1, 2].map(|k| {
+                    mesh.geometry.vertices[t[k] as usize]
+                        .position
+                        .map(f32::to_bits)
+                })
+            })
+            .collect();
+        triangles.sort();
+        triangles
+    }
+
     #[test]
-    fn an_instanced_usd_writes_each_mesh_once_and_its_placements() {
+    fn by_default_a_repeated_mesh_imports_as_a_copy_per_placement() {
+        let (by_reference, by_copy) = (folder("usd_referenced"), folder("usd_copied"));
+        let first = import(&by_reference, &referenced(), &OptionValues::new());
+        let second = import(&by_copy, &copied(), &OptionValues::new());
+        assert_eq!(first.parts.len(), 4);
+        assert_eq!(second.parts.len(), 4);
+        assert_eq!(written(&by_reference), written(&by_copy));
+
+        let combined = options(&[crate::import::settings::COMBINE_MESHES]);
+        let first = import(&by_reference, &referenced(), &combined);
+        let second = import(&by_copy, &copied(), &combined);
+        assert!(first.outputs.is_empty());
+        assert_eq!(triangles(&first.asset), triangles(&second.asset));
+        assert_eq!(triangles(&first.asset).len(), 5);
+        let _ = std::fs::remove_dir_all(&by_reference);
+        let _ = std::fs::remove_dir_all(&by_copy);
+    }
+
+    #[test]
+    fn keeping_instances_writes_each_mesh_once_and_its_placements() {
         let dir = folder("usd_instances");
-        let imported = import(&dir, &OptionValues::new()).unwrap();
+        let keep = options(&[KEEP]);
+        let imported = import(&dir, &referenced(), &keep);
         assert_eq!(imported.parts.len(), 2);
         let list_output = imported
             .outputs
@@ -204,35 +293,9 @@ def Xform "Plant" {
         assert_eq!(mesh.bounds.max, [1.0, 1.0, 0.0]);
 
         // Importing again writes the same files.
-        let again = import(&dir, &OptionValues::new()).unwrap();
+        let again = import(&dir, &referenced(), &keep);
         assert_eq!(again.asset, imported.asset);
         assert_eq!(again.outputs, imported.outputs);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn combined_and_over_budget_imports() {
-        let dir = folder("usd_instances_options");
-        let mut options = OptionValues::new();
-        options.insert(
-            crate::import::settings::COMBINE_MESHES.into(),
-            Box::new(true),
-        );
-        let imported = import(&dir, &options).unwrap();
-        assert!(imported.outputs.is_empty());
-        let bytes = std::fs::read(&imported.asset).unwrap();
-        let (mesh, _) = crate::mesh_cache::decode_asset(&bytes).unwrap();
-        // The trunk's two triangles and three leaves.
-        assert_eq!(mesh.geometry.indices.len(), 5 * 3);
-
-        // Four triangles, five drawn.
-        let mut options = OptionValues::new();
-        options.insert(
-            helio_asset_compat::TRIANGLE_BUDGET_MILLIONS.into(),
-            Box::new(0.000004f64),
-        );
-        let error = import(&dir, &options).unwrap_err();
-        assert!(error.contains("budget"), "{error}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

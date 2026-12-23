@@ -1515,6 +1515,8 @@ pub fn write_mesh_parts(
     stem: &str,
 ) -> Result<Vec<WrittenPart>, String> {
     let mut written: Vec<WrittenPart> = Vec::new();
+    // A scene with instances baked has a part per placement, so thousands.
+    let mut taken = std::collections::HashSet::new();
     for (index, part) in scene.parts.iter().enumerate() {
         let Some((mut upload, source_materials)) = mesh_asset_from_part(&scene.materials, part)
         else {
@@ -1524,10 +1526,7 @@ pub fn write_mesh_parts(
         let mut file = format!("{stem}_{}", sanitize_file_name(&part.name));
         // Distinct meshes can share a name; the file must not.
         let mut suffix = 1;
-        while written
-            .iter()
-            .any(|w| w.path == dir.join(format!("{file}.mesh")))
-        {
+        while !taken.insert(file.clone()) {
             suffix += 1;
             file = format!("{stem}_{}_{suffix}", sanitize_file_name(&part.name));
         }

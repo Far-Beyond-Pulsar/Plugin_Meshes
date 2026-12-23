@@ -386,7 +386,7 @@ fn instanced_parts(
     Ok((parts, instances))
 }
 
-/// Refuse a scene over its budgets before any of it is converted. Returns
+/// Refuse a scene over its limits before any of it is converted. Returns
 /// whether some mesh is drawn more than once.
 fn check_budgets(
     scene: &Scene,
@@ -404,14 +404,6 @@ fn check_budgets(
         expanded =
             expanded.saturating_add((mesh.total_indices() as u64 / 3).saturating_mul(count as u64));
     }
-    if let Some(budget) = config.triangle_budget {
-        if expanded > budget {
-            return Err(crate::AssetError::InvalidData(format!(
-                "the source draws {expanded} triangles, over the budget of {budget}: raise the \
-                 import's triangle budget"
-            )));
-        }
-    }
     if reused && keeps && placed > MAX_INSTANCES {
         return Err(crate::AssetError::InvalidData(format!(
             "the source places meshes {placed} times, over the limit of {MAX_INSTANCES}"
@@ -421,7 +413,7 @@ fn check_budgets(
         if reused && !keeps && expanded > budget {
             return Err(crate::AssetError::InvalidData(format!(
                 "baking a copy of each instance makes {expanded} triangles, over the limit of \
-                 {budget}: import with \"Combine meshes\" off to keep the instances"
+                 {budget}: import with \"Keep instances\" on and \"Combine meshes\" off"
             )));
         }
     }
@@ -479,7 +471,9 @@ pub fn convert_scene(
     // mesh may be referenced by multiple nodes (instancing).
     let mesh_world_transforms = mesh_placements(scene);
     // Rigged sources keep no instances, and have their own geometry path.
-    let may_keep = config.keep_instances && scene.skins.is_empty();
+    let rigged = !scene.skins.is_empty()
+        || (config.rig_node_animations && !scene.animations.is_empty());
+    let may_keep = config.keep_instances && !rigged;
     let reused = check_budgets(scene, &mesh_world_transforms, config, may_keep)?;
     let rigs = crate::extract_rigs(scene, config)?;
     let unrigged_animations = crate::unrigged_animations(scene, &rigs);
