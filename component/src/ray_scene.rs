@@ -300,7 +300,7 @@ struct Surface {
 
 /// Why a mesh is not traced. The first four are retried every frame (they
 /// clear without a journaled change of the mesh); the others wait for one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Skip {
     Unloaded,
     Unmirrored,
@@ -323,6 +323,19 @@ impl Skip {
             Self::Disabled => "disabled",
             Self::Hidden => "hidden",
             Self::Glass => "only glass",
+        }
+    }
+
+    /// The frame statistic that counts it.
+    fn stat(self) -> &'static str {
+        use helio_mesh_api::stats;
+        match self {
+            Self::Unloaded => stats::RAY_SKIPPED_UNLOADED,
+            Self::Unmirrored => stats::RAY_SKIPPED_UNMIRRORED,
+            Self::NoMaterials => stats::RAY_SKIPPED_NO_MATERIALS,
+            Self::Disabled => stats::RAY_SKIPPED_DISABLED,
+            Self::Hidden => stats::RAY_SKIPPED_HIDDEN,
+            Self::Glass => stats::RAY_SKIPPED_GLASS,
         }
     }
 }
@@ -418,7 +431,7 @@ struct Stats {
     /// Traced sections whose material may emit, and their triangles.
     emitting_sections: usize,
     emitting_triangles: u64,
-    skipped: Vec<(&'static str, usize)>,
+    skipped: Vec<(Skip, usize)>,
 }
 
 /// The ray-traced scene of an engine world's meshes; see the module doc.
@@ -851,6 +864,16 @@ impl WorldRayScene {
             self.programs.list().programs().len() as u64,
         );
         self.log_stats();
+        stats.add_named(
+            helio_mesh_api::stats::RAY_BUILDS_QUEUED,
+            self.build_queue.len() as u64,
+        );
+        if let Some(settled) = &self.logged {
+            stats.add_named(helio_mesh_api::stats::RAY_BUILDS_FAILED, settled.failed as u64);
+            for (skip, meshes) in &settled.skipped {
+                stats.add_named(skip.stat(), *meshes as u64);
+            }
+        }
     }
 
     /// The culling's re-test: begun when the eye has moved far enough,
@@ -2949,11 +2972,8 @@ impl WorldRayScene {
                 *skipped.entry(skip).or_default() += 1;
             }
         }
-        let mut skipped: Vec<_> = skipped
-            .into_iter()
-            .map(|(skip, n)| (skip.label(), n))
-            .collect();
-        skipped.sort();
+        let mut skipped: Vec<_> = skipped.into_iter().collect();
+        skipped.sort_unstable();
         let (mut emitting_sections, mut emitting_triangles) = (0, 0);
         for entity in &self.slots {
             let Some(Ok(traced)) = self.entries.get(entity).map(|e| &e.state) else {
@@ -3021,7 +3041,7 @@ impl WorldRayScene {
         let skipped = stats
             .skipped
             .iter()
-            .map(|(label, n)| format!("{n} {label}"))
+            .map(|(skip, n)| format!("{n} {}", skip.label()))
             .collect::<Vec<_>>()
             .join(", ");
         tracing::info!(

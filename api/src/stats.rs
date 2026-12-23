@@ -84,6 +84,17 @@ pub const RAY_INSTANCES_WAITING: &str = "meshes.ray_instances_waiting";
 /// project's limit (`mesh_instances.ray_standins`).
 pub const RAY_STANDINS: &str = "meshes.ray_standins";
 pub const RAY_STANDINS_LEFT_OUT: &str = "meshes.ray_standins_left_out";
+/// Acceleration structure builds of the traced scene that wait for a later frame, and those that failed (their
+/// meshes are not traced).
+pub const RAY_BUILDS_QUEUED: &str = "meshes.ray_builds_queued";
+pub const RAY_BUILDS_FAILED: &str = "meshes.ray_builds_failed";
+/// Meshes the traced scene leaves out, by why, as counted when it last settled.
+pub const RAY_SKIPPED_UNLOADED: &str = "meshes.ray_skipped.not_loaded";
+pub const RAY_SKIPPED_UNMIRRORED: &str = "meshes.ray_skipped.not_on_gpu_yet";
+pub const RAY_SKIPPED_NO_MATERIALS: &str = "meshes.ray_skipped.without_materials";
+pub const RAY_SKIPPED_DISABLED: &str = "meshes.ray_skipped.disabled";
+pub const RAY_SKIPPED_HIDDEN: &str = "meshes.ray_skipped.hidden";
+pub const RAY_SKIPPED_GLASS: &str = "meshes.ray_skipped.only_glass";
 /// Groups of plants that are no entities (`RayPlants`: stored foliage, a cell each) the traced scene holds as
 /// the last TLAS slots, the plants in them and the bytes of their corners and pictures;
 /// `meshes.ray_instances` counts the meshes alone.
