@@ -41,6 +41,7 @@ const MESH_SET_ENABLED: u32 = 2u;
 const MESH_SET_CASTS_SHADOW: u32 = 4u;
 const MESH_SET_MOVING: u32 = 8u;
 const MESH_SET_REVERSED_FACES: u32 = 16u;
+const MESH_SET_NO_DECALS: u32 = 32u;
 const MESH_SET_MAX_SECTIONS: u32 = 256u;
 
 // A set's object matrix (its rows), with the frame's origin taken off.

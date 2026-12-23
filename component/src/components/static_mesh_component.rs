@@ -1341,7 +1341,6 @@ type RegisteredStaticMeshMaterialSlots = StaticMeshMaterialSlots;
 /// `Pod` rows.
 #[engine_class(
     category = "Rendering",
-    default,
     clone,
     debug,
     serialize,
@@ -1409,6 +1408,12 @@ pub struct StaticMeshComponent {
     #[property]
     #[serde(default)]
     pub foliage_ground: bool,
+
+    /// Decals paint this object. Off: a decal whose box reaches it leaves it as it is, for a
+    /// surface with a look of its own (moss, a plant, glass) among surfaces that take them.
+    #[property]
+    #[serde(default = "yes")]
+    pub receives_decals: bool,
 
     /// Cut away: this mesh's surface inside the box [`Self::cut_away_center`],
     /// [`Self::cut_away_size`] is not drawn, so a camera above sees into a
@@ -1514,6 +1519,37 @@ pub struct StaticMeshComponent {
     /// [`Self::surface_error`].
     #[serde(skip)]
     pub fallback_error: f32,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Default for StaticMeshComponent {
+    fn default() -> Self {
+        Self {
+            mesh_asset: Default::default(),
+            material_slots: Default::default(),
+            legacy_material_override: None,
+            movability: Default::default(),
+            virtual_geometry: false,
+            impostor: false,
+            foliage_ground: false,
+            receives_decals: true,
+            cut_away: false,
+            cut_away_center: [0.0; 3],
+            cut_away_size: [0.0; 3],
+            mesh: Default::default(),
+            geometry_key: Default::default(),
+            vertices: Default::default(),
+            indices: Default::default(),
+            material_slot_metadata: Vec::new(),
+            mesh_sections: Vec::new(),
+            bounds_local: [0.0; 4],
+            full_geometry: None,
+            fallback_error: 0.0,
+        }
+    }
 }
 
 impl StaticMeshComponent {

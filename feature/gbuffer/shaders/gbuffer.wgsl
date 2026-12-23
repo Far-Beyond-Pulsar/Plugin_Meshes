@@ -144,6 +144,12 @@ struct Vertex {
     @location(5) lightmap_uv:    vec2<f32>,  // UV1 — dedicated lightmap channel, non-overlapping [0,1]
 }
 
+// `VertexOutput::marks`: the instance moves by itself (its transform, skin or coordinate space changed since
+// last frame). 1, as `gbuffer_motion` takes it.
+const MESH_MARK_MOVING: u32 = 1u;
+// It takes no decals (`INSTANCE_FLAG_NO_DECALS`).
+const MESH_MARK_NO_DECALS: u32 = 2u;
+
 struct VertexOutput {
     @invariant @builtin(position) clip_position: vec4<f32>,
     @location(0) world_position:     vec3<f32>,
@@ -154,9 +160,8 @@ struct VertexOutput {
     @location(5) @interpolate(flat) material_id:    u32,
     @location(6) lightmap_uv:        vec2<f32>,  // Lightmap atlas UV (or (0,0) if no lightmap)
     @location(7) prev_clip_position: vec4<f32>,  // Previous frame clip-space position (velocity)
-    // 1 when the instance moves by itself (its transform, skin or coordinate
-    // space changed since last frame), else 0.
-    @location(8) @interpolate(flat) moving: u32,
+    // What the instance's row says of its pixels (`MESH_MARK_*`).
+    @location(8) @interpolate(flat) marks: u32,
     // An occurrence's chain (`portal_chains` row), and its point in its own
     // world (before the chain's map) for the clip. `vs_main` draws no chain: in
     // the switch band debug view it holds the instance's switch ratio's bits.
@@ -209,7 +214,7 @@ fn vs_occurrence(v: Vertex, @location(15) slot: u32, @builtin(vertex_index) vert
         v, instance_data[compacted_indices[slot]], vertex_index,
         chain.content_to_drawn, chain.prev_content_to_drawn);
     out.chain = chain_index;
-    out.moving = select(out.moving, 1u, portal_chain_moved(chain));
+    out.marks |= select(0u, MESH_MARK_MOVING, portal_chain_moved(chain));
     // The surface's tag: drawn through the chain's remap.
     out.lightmap_uv = gbuffer_remap_tag(chain.remap, GBUFFER_TAG_PLAIN);
     return out;
@@ -306,7 +311,8 @@ fn mesh_vertex(
         || any(prev_model[2] != inst.transform[2]) || any(prev_model[3] != inst.transform[3])
         || any(space_prev[0] != space[0]) || any(space_prev[1] != space[1])
         || any(space_prev[2] != space[2]) || any(space_prev[3] != space[3]);
-    out.moving = select(0u, 1u, moved || (inst.flags & INSTANCE_FLAG_SKINNED) != 0u);
+    out.marks = select(0u, MESH_MARK_MOVING, moved || (inst.flags & INSTANCE_FLAG_SKINNED) != 0u)
+        | select(0u, MESH_MARK_NO_DECALS, (inst.flags & INSTANCE_FLAG_NO_DECALS) != 0u);
     
     // The object's lightmap atlas UV, as the surface payload, when the graph
     // requested it (baked lighting's `LIGHTMAP_UV`); otherwise the plain tag.
@@ -334,7 +340,7 @@ fn compute_velocity(input: VertexOutput) -> vec4<f32> {
     return gbuffer_motion(
         cameras[0].proj, cameras[0].view, input.clip_position.xy, input.clip_position.z, input.world_position,
         input.prev_clip_position, vec2<f32>(globals.screen_width, globals.screen_height),
-        input.moving);
+        input.marks & MESH_MARK_MOVING);
 }
 
 @fragment
@@ -562,7 +568,8 @@ fn mesh_fragment(vertex: VertexOutput, front: bool, content_to_drawn: mat3x3<f32
         );
     }
 
-    let surface = mesh_tinted(mesh_surface(input, material, material_tex, content_to_drawn, eye), input.tint);
+    var surface = mesh_tinted(mesh_surface(input, material, material_tex, content_to_drawn, eye), input.tint);
+    surface.flags |= select(0u, SURFACE_FLAG_NO_DECALS, (input.marks & MESH_MARK_NO_DECALS) != 0u);
     return gbuffer_output(surface, input.lightmap_uv, compute_velocity(input));
 }
 

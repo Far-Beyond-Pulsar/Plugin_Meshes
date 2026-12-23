@@ -27,6 +27,8 @@ const VGS_OBJ_FLAGS: u32 = 58u;
 const VGS_OBJ_SET: u32 = 4194304u;
 // `helio_mesh_api::INSTANCE_FLAG_REVERSED_FACES` in them.
 const VGS_OBJ_REVERSED: u32 = 8388608u;
+// `helio_mesh_api::INSTANCE_FLAG_NO_DECALS` in them.
+const VGS_OBJ_NO_DECALS: u32 = 16777216u;
 // `helio_mesh_api::INSTANCE_FLAG_TINT_SEED` in the row's flags: `vertex_offset` is a plant's tint seed.
 const VGS_ROW_TINT_SEED: u32 = 131072u;
 const VGS_INVALID: u32 = 0xffffffffu;

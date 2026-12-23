@@ -12,6 +12,8 @@ pub const MESH_SET_CASTS_SHADOW: u32 = 4;
 pub const MESH_SET_MOVING: u32 = 8;
 /// The set draws the sides that face away from the camera, not the ones that face it.
 pub const MESH_SET_REVERSED_FACES: u32 = 16;
+/// The set takes no decals ([`crate::INSTANCE_FLAG_NO_DECALS`] on each of its rows).
+pub const MESH_SET_NO_DECALS: u32 = 32;
 
 /// The most sections of a mesh an instance draws.
 pub const MESH_SET_MAX_SECTIONS: u32 = 256;

@@ -60,7 +60,6 @@ pub struct LoadedSkeletalMesh(
 /// loaded data and GPU-ready geometry are derived and never serialized.
 #[engine_class(
     category = "Rendering",
-    default,
     clone,
     debug,
     serialize,
@@ -70,6 +69,12 @@ pub struct LoadedSkeletalMesh(
 pub struct SkeletalMeshComponent {
     #[property]
     pub mesh: Option<AssetRef<SkeletalMeshAssetKind>>,
+
+    /// Decals paint this object. Off: a decal whose box reaches it leaves it as it is, for a
+    /// surface with a look of its own (moss, a plant, glass) among surfaces that take them.
+    #[property]
+    #[serde(default = "yes")]
+    pub receives_decals: bool,
 
     /// The resolved [`Self::mesh`]. SceneDB counts an `AssetId` field as a
     /// reference by itself, on both sides of every write: a field read, so a
@@ -151,6 +156,39 @@ pub struct SkeletalMeshComponent {
     #[gpu(buffer = "skeletal_bone_palette")]
     #[serde(skip)]
     pub gpu_bone_palettes: Vec<[[f32; 4]; 4]>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Default for SkeletalMeshComponent {
+    fn default() -> Self {
+        Self {
+            receives_decals: true,
+            mesh: Default::default(),
+            mesh_asset_id: Default::default(),
+            mesh_skeleton: Default::default(),
+            skeleton_file: Default::default(),
+            rest_pose: Default::default(),
+            skin_bounds: Default::default(),
+            diagnostics: Default::default(),
+            legacy_skeleton: Default::default(),
+            loaded_mesh: Default::default(),
+            slot_materials: Default::default(),
+            pose_bones: Default::default(),
+            pose: Default::default(),
+            under_rig: Default::default(),
+            bounds_local: Default::default(),
+            mesh_sections: Default::default(),
+            geometry_key: Default::default(),
+            vertices: Default::default(),
+            indices: Default::default(),
+            skin_vertices: Default::default(),
+            bone_palette: Default::default(),
+            gpu_bone_palettes: Default::default(),
+        }
+    }
 }
 
 #[register_scene_props_applier]

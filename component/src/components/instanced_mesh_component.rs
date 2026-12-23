@@ -40,6 +40,12 @@ pub struct InstancedMeshComponent {
     #[serde(default = "yes")]
     pub cast_shadows: bool,
 
+    /// Decals paint every placement. Off: a decal whose box reaches one leaves it as it is, for a
+    /// surface with a look of its own (moss, a plant, glass) among surfaces that take them.
+    #[property]
+    #[serde(default = "yes")]
+    pub receives_decals: bool,
+
     /// Show the faces that point away from the camera and hide the ones that
     /// point at it, as a mirror does; a mirrored placement then shows its own.
     #[property]
@@ -72,6 +78,7 @@ impl Default for InstancedMeshComponent {
             set: 0,
             virtual_geometry: true,
             cast_shadows: true,
+            receives_decals: true,
             reverse_culling: false,
             fade_start: 0.0,
             draw_distance: 0.0,
@@ -101,7 +108,7 @@ mod tests {
             "mesh_asset": "rock.mesh", "instances": "level.meshinstances", "set": 3, "draw_distance": 200.0
         }))
         .unwrap();
-        assert!(read.virtual_geometry && read.cast_shadows);
+        assert!(read.virtual_geometry && read.cast_shadows && read.receives_decals);
         assert_eq!((read.set, read.mesh_asset.as_str()), (3, "rock.mesh"));
     }
 
