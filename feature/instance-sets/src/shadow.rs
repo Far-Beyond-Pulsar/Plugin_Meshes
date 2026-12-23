@@ -577,7 +577,7 @@ impl RenderPass for MeshSetShadowPass {
             for (at, job) in jobs.iter().enumerate() {
                 let [x, y, size] = job.tile.map(|v| v as f32);
                 pass.set_viewport(x, y, size, size, 0.0, 1.0);
-                let first = u64::from(table.draws) * at as u64 * DRAW_INDEXED_INDIRECT_STRIDE;
+                let first = table.draws * at as u32;
                 helio_mesh_api::multi_draw_indexed_indirect(&mut pass, &b.out_draws, first, table.draws, None);
             }
         }
