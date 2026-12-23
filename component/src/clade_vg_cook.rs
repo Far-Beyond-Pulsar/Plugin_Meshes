@@ -93,9 +93,24 @@ fn orthogonal(n: [f32; 3]) -> [f32; 3] {
     normalized([a[1] * n[2] - a[2] * n[1], a[2] * n[0] - a[0] * n[2], a[0] * n[1] - a[1] * n[0]])
 }
 
-/// A vertex's attribute record (`helio_vg_format::VertexAttr`): its unit normal, a tangent, its uv.
-fn record(normal: [f32; 3], uv: [f32; 2]) -> [u8; helio_vg_format::ATTR_STRIDE as usize] {
-    helio_vg_format::VertexAttr { normal, tangent: orthogonal(normal), bitangent_sign: 1.0, uv0: uv, uv1: [0.0; 2] }.encode()
+/// Appends one level's vertices to an asset's, with their attribute records
+/// (`helio_vg_format::VertexAttr`), and returns its triangles' indices into them. The tangents are
+/// the ones the importer gives the mesh a plant is drawn as (MikkTSpace over the uvs:
+/// `helio_asset_compat::corner_tangents`), so a normal map lies the same way on both; a vertex two
+/// of its triangles need different tangents for is split. Any perpendicular where it has no answer.
+fn append_level(positions: &mut Vec<[f32; 3]>, attributes: &mut Vec<u8>, verts: &[Vertex], tris: &[[u32; 3]]) -> Vec<u32> {
+    let mut indices: Vec<u32> = tris.iter().flatten().copied().collect();
+    let corner = |i: usize| helio_asset_compat::Corner { position: verts[i].p, normal: normalized(verts[i].n), uv: verts[i].uv };
+    let split = helio_asset_compat::corner_tangents(verts.len(), corner, &mut indices);
+    let first = positions.len() as u32;
+    for made in split {
+        let v = &verts[made.source as usize];
+        let normal = normalized(v.n);
+        let (tangent, bitangent_sign) = made.tangent.unwrap_or((orthogonal(normal), 1.0));
+        positions.push(v.p);
+        attributes.extend_from_slice(&helio_vg_format::VertexAttr { normal, tangent, bitangent_sign, uv0: v.uv, uv1: [0.0; 2] }.encode());
+    }
+    indices.iter().map(|&i| first + i).collect()
 }
 
 /// The centre and radius of the box around `proto`'s vertices (zeros for none).
@@ -267,12 +282,8 @@ pub fn cook(plant: &Clade) -> Result<(ComposedPlant, HierarchyReport), String> {
             // Pieces that thin and enlarge alike bundle together: the same kind, tube or not.
             chain_lengths.push((kept, piece.kind | u32::from(shape.tube_radius > 0.0) << 8));
             for (level, rep) in piece.chain[..kept].iter().enumerate() {
-                let first = positions.len() as u32;
-                for v in piece.vertices(rep).map_err(|e| format!("prototype {index}: piece {piece_index}: {e}"))? {
-                    positions.push(v.p);
-                    attributes.extend_from_slice(&record(v.n, v.uv));
-                }
-                indices.push(rep.proto.tris.iter().flat_map(|tri| tri.map(|i| first + i)).collect());
+                let verts = piece.vertices(rep).map_err(|e| format!("prototype {index}: piece {piece_index}: {e}"))?;
+                indices.push(append_level(&mut positions, &mut attributes, &verts, &rep.proto.tris));
                 level_materials.push(&rep.proto.tri_material);
                 errors.push(of_piece[level]);
                 if level + 1 == kept {
@@ -294,12 +305,7 @@ pub fn cook(plant: &Clade) -> Result<(ComposedPlant, HierarchyReport), String> {
         // The merged levels, on vertices of their own after the pieces'.
         let mut merged_indices: Vec<Vec<u32>> = Vec::with_capacity(merged.len());
         for level in &merged {
-            let first = positions.len() as u32;
-            for v in &level.proto.verts {
-                positions.push(v.p);
-                attributes.extend_from_slice(&record(normalized(v.n), v.uv));
-            }
-            merged_indices.push(level.proto.tris.iter().flat_map(|tri| tri.map(|i| first + i)).collect());
+            merged_indices.push(append_level(&mut positions, &mut attributes, &level.proto.verts, &level.proto.tris));
         }
         // A merged level's part row: the whole prototype as one part that no rule thins or
         // enlarges (bark that is not a tube), its level after the pieces' deepest.
@@ -408,9 +414,8 @@ pub fn cook(plant: &Clade) -> Result<(ComposedPlant, HierarchyReport), String> {
     report.proxy.tries = own.gates;
     let built = own.levels.into_iter().next().ok_or_else(|| format!("none of the {} levels tried is within the gate at any width", own.tried.len())).and_then(|level| {
         let proto = &level.proto;
-        let positions: Vec<[f32; 3]> = proto.verts.iter().map(|v| v.p).collect();
-        let attributes: Vec<u8> = proto.verts.iter().flat_map(|v| record(normalized(v.n), v.uv)).collect();
-        let indices: Vec<u32> = proto.tris.iter().flatten().copied().collect();
+        let (mut positions, mut attributes) = (Vec::new(), Vec::new());
+        let indices = append_level(&mut positions, &mut attributes, &proto.verts, &proto.tris);
         let content = proxy_content(plant.source_hash, plant.cook_revision);
         let mesh = helio_vg_build::MeshInput { positions: &positions, attributes: &attributes, attribute_stride: helio_vg_format::ATTR_STRIDE as usize, indices: &indices, tri_material: &proto.tri_material };
         let options = helio_vg_build::BuildOptions { content_id: [content as u64, (content >> 64) as u64], resident_levels: 1 };
