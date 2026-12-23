@@ -102,6 +102,8 @@ mod settings_findings;
 mod shared_blas;
 #[cfg(feature = "gpu")]
 mod small_vg_findings;
+#[cfg(feature = "prepare")]
+mod old_mesh_files;
 #[cfg(feature = "gpu")]
 pub mod skin_cache;
 #[cfg(feature = "gpu")]

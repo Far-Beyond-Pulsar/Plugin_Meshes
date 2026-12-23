@@ -249,6 +249,13 @@ pub fn open_asset(path: &Path) -> Option<(MeshAssetFile, u128)> {
     }
     let (asset, id, version) = read_asset_file(path)?;
     let asset = MeshAssetFile::from(asset);
+    // Not one of a game's packs, which is no file to rewrite.
+    #[cfg(feature = "prepare")]
+    if version < VERSION_MAPPABLE && engine_fs::virtual_fs::open_disk_file(path).is_some() {
+        let bytes = asset.vertices.heap_bytes() + asset.indices.heap_bytes();
+        crate::old_mesh_files::read_into_memory(path, bytes as u64);
+    }
+    #[cfg(not(feature = "prepare"))]
     let _ = version;
     Some((asset, id))
 }
