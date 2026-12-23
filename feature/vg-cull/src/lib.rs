@@ -79,7 +79,8 @@
 //! itself, so it uses the cluster's own box ([`helio_vg_format::GpuClusterBounds`],
 //! loaded only for a cluster the cut keeps): the normal cone, the frustum, the
 //! depth pyramid (the rectangle that holds the box's eight corners, looked up
-//! by pixel at a level where it is two texels wide at most), the overdraw
+//! by pixel at a level where it is two texels wide at most, then two levels
+//! finer if that does not hide it), the overdraw
 //! estimate, and the choice of rasterizer, by the length on screen of the
 //! cluster's longest triangle edge. All of it is conservative: a box, a
 //! rectangle and an edge never end inside what they stand for
