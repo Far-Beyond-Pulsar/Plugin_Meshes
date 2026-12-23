@@ -15,15 +15,12 @@
 //!   keeps all wedges of a vertex at one position. Simplification stops at the
 //!   group's error limit (see `dag`), so a hard region keeps its triangles
 //!   instead of being forced to the target.
-//! * **floating** pieces (small connected components that lie entirely inside
-//!   the group, e.g. needle/leaf cards, branch fragments): nothing outside the
-//!   group references them, so nothing is locked. Card-like pieces merge into
-//!   area-preserving quads, so canopies coarsen into fewer, larger cards;
-//!   larger pieces are reduced by edge collapse with island pruning. (Island
-//!   pruning under an unbounded error always reaches the target, so a
-//!   proximity-merging fallback never ran on any fixture and was removed;
-//!   permissive simplification only relaxes attribute seams, which pruning
-//!   does not stall on either.)
+//! * **small** pieces (connected components that lie entirely inside the group:
+//!   leaves, needles, stems): nothing outside the group references them, so
+//!   only their outline holds them, within the group's error limit. Each is
+//!   simplified by itself, none is lost to it. Where that is not enough some are
+//!   left out, once they are about a pixel at that error, and others stand for
+//!   them (`thin`).
 //!
 //! Material sections are always simplified independently. Output references
 //! existing vertices where they did not move and [`NewVertex`]es where the
@@ -31,37 +28,22 @@
 
 use crate::deviation::{uv_scale, Surface as Shaded};
 use crate::widen::{widen, Surface};
-use crate::math::{add, cross, dist, dot, edge_key, length, scale, sub, V3};
+use crate::math::{add, dist, dot, edge_key, scale, sub, V3};
 use crate::mesh::{Tri, VertexStore};
 use helio_vg_format::{VertexAttr, ATTR_STRIDE};
 use meshopt::SimplifyVertex;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-/// A connected component with at most this many triangles that touches no
-/// other group is "floating": the triangles of the smallest group the
-/// partitioner typically forms (a third under its target), so a floating
-/// piece usually lies inside one group.
-pub const FLOATING_MAX_TRIS: usize =
+use crate::dag::ACCEPT;
+use crate::nearest::{Stack, TriSet};
+use crate::thin::{regain, thin, Candidate};
+use crate::widen::Piece;
+
+/// A connected piece of the source with at most this many triangles is small:
+/// the triangles of the smallest group the partitioner typically forms (a third
+/// under its target), so it usually lies inside one group.
+pub const SMALL_MAX_TRIS: usize =
     crate::partition::TARGET_GROUP * 3 / 4 * helio_vg_format::CLUSTER_MAX_TRIS as usize;
-/// Appearance error of a floating-dominated group (see
-/// [`SimplifyResult::coverage_tris`]): `COVERAGE_FACTOR` x the spacing of its
-/// output triangles, `r * cbrt(4pi/3 / n)` for `n` triangles in a group sphere
-/// of radius `r`. Below that scale the extra triangles of a canopy add detail
-/// the viewer cannot resolve (a node smaller than ~1/COVERAGE_FACTOR spacings
-/// per pixel).
-pub const COVERAGE_FACTOR: f32 = 0.05;
-/// ... and never below this many linear footprints (sqrt of mean triangle area)
-/// of the output: two samples per feature (Nyquist), so the group is swapped in
-/// only once its triangles are at most half a pixel at the error threshold.
-pub const COVERAGE_FOOTPRINT: f32 = 2.0;
-/// A floating piece with at most this many triangles is a "card" (needle, leaf
-/// quad, small polygon): it is merged with its neighbours into area-preserving
-/// quads instead of being collapsed or pruned (see [`merge_cards`]).
-const CARD_MAX_TRIS: usize = 6;
-/// A merge cell whose members spread over more than this multiple of the median
-/// cell radius is split further.
-const CELL_RADIUS_SPREAD: f32 = 2.0;
-
 /// Attribute record of a [`NewVertex`].
 #[derive(Clone, Copy, Debug)]
 pub enum NewAttr {
@@ -87,7 +69,8 @@ pub struct NewVertex {
     pub pos: V3,
     pub attr: NewAttr,
     pub pid: NewPid,
-    pub floating: bool,
+    /// See [`VertexStore::piece`].
+    pub piece: u32,
 }
 
 pub struct SimplifyResult {
@@ -100,15 +83,11 @@ pub struct SimplifyResult {
     /// Diagnostics: locked / total vertices of the input group.
     pub locked: usize,
     pub verts: usize,
-    /// Diagnostics: input triangles in floating pieces.
-    pub floating: usize,
-    /// Floating output triangles when the group is (>= 90%) floating pieces
-    /// (needle/leaf cards, branch fragments); `None` for all other groups.
-    /// For those the DAG builder replaces the Hausdorff distance (a vanished
-    /// card leaves a hole its own size while its neighbours are further away
-    /// than that, so the distance says little about a canopy) by the spacing
-    /// error above.
-    pub coverage_tris: Option<(usize, f32)>,
+    /// Diagnostics: input triangles in small pieces.
+    pub small: usize,
+    /// The error of leaving pieces out, 0 when none was (`thin`), and which.
+    pub thinned: f32,
+    pub left_out: Vec<u32>,
 }
 
 /// Edges of one DAG level whose global use count is not 2 (open, non-manifold),
@@ -227,17 +206,9 @@ fn attr_floats(a: &VertexAttr) -> [f32; ATTR_FLOATS] {
     ]
 }
 
-fn find(p: &mut [u32], mut x: u32) -> u32 {
-    while p[x as usize] != x {
-        p[x as usize] = p[p[x as usize] as usize];
-        x = p[x as usize];
-    }
-    x
-}
-
-/// Per triangle: does it belong to a floating piece? `edges` = sorted edge
-/// keys of the group (one entry per use).
-fn floating_flags(
+/// Per triangle: does it belong to a small piece that lies in this group alone?
+/// `edges` = sorted edge keys of the group (one entry per use).
+fn whole_pieces(
     vs: &VertexStore,
     tris: &[Tri],
     edges: &[u64],
@@ -249,41 +220,22 @@ fn floating_flags(
         let hi = edges.partition_point(|&e| e <= key);
         (hi - lo) as u32 != global.count(key)
     };
-    let mut pids: Vec<u32> = tris
-        .iter()
-        .filter(|t| vs.floating[t.v[0] as usize])
-        .flat_map(|t| t.v.map(|v| vs.pid[v as usize]))
-        .collect();
-    pids.sort_unstable();
-    pids.dedup();
-    let local = |v: u32| pids.binary_search(&vs.pid[v as usize]).unwrap() as u32;
-    let mut parent: Vec<u32> = (0..pids.len() as u32).collect();
-    for t in tris.iter().filter(|t| vs.floating[t.v[0] as usize]) {
-        for k in 1..3 {
-            let a = find(&mut parent, local(t.v[0]));
-            let b = find(&mut parent, local(t.v[k]));
-            if a != b {
-                parent[b as usize] = a;
-            }
-        }
-    }
-    let mut touches = vec![false; pids.len()];
-    let roots: Vec<Option<u32>> = tris
-        .iter()
-        .map(|t| vs.floating[t.v[0] as usize].then(|| find(&mut parent, local(t.v[0]))))
-        .collect();
-    for (t, r) in tris.iter().zip(&roots) {
-        let Some(r) = r else { continue };
+    let mut elsewhere: Vec<u32> = Vec::new();
+    for t in tris.iter().filter(|t| vs.kind(t.v[0]).small) {
         for e in 0..3 {
             let key = edge_key(vs.pid[t.v[e] as usize], vs.pid[t.v[(e + 1) % 3] as usize]);
             if cross(key) {
-                touches[*r as usize] = true;
+                elsewhere.push(vs.piece[t.v[0] as usize]);
             }
         }
     }
-    roots
-        .iter()
-        .map(|r| r.is_some_and(|r| !touches[r as usize]))
+    elsewhere.sort_unstable();
+    elsewhere.dedup();
+    tris.iter()
+        .map(|t| {
+            let piece = &vs.piece[t.v[0] as usize];
+            vs.kind(t.v[0]).small && elsewhere.binary_search(piece).is_err()
+        })
         .collect()
 }
 
@@ -376,14 +328,15 @@ fn segment_distance(p: V3, a: V3, b: V3) -> f32 {
 /// and non-manifold edges may simplify like any other.
 ///
 /// `global` gives the level's open/non-manifold edge counts (needed to tell
-/// floating pieces from group-boundary geometry); `None` when the group is
+/// small pieces from group-boundary geometry); `None` when the group is
 /// the whole level.
 ///
 /// `free` lets go of what keeps a level from getting smaller at any error (see
 /// `dag`): vertices where several attribute seams meet or a seam ends may
 /// collapse, all their wedges to one place, the mesh's own open border may
 /// move, and so may edges of more than two triangles (what thin tubes fold
-/// into). What other groups or material sections share stays locked.
+/// into). What other groups or material sections share stays locked. The open
+/// border of a leaf or frond (`PieceKind::outlined`) may move from the start.
 ///
 /// `keep_cover` widens thin pieces so that they cover what they did (`widen`).
 ///
@@ -414,7 +367,15 @@ pub fn simplify_group(
     // Edges another group also uses (or non-manifold ones) lock their
     // vertices: the neighbour must meet this group exactly. The mesh's own
     // open border is locked too, so separate meshes placed edge to edge (a
-    // modular kit) keep meeting at every level of detail.
+    // modular kit) keep meeting at every level of detail; not that of a leaf.
+    let mut outlined: Vec<u32> = tris
+        .iter()
+        .filter(|t| vs.kind(t.v[0]).outlined)
+        .flat_map(|t| t.v.map(|v| vs.pid[v as usize]))
+        .collect();
+    outlined.sort_unstable();
+    outlined.dedup();
+    let rim = |key: u64| free || outlined.binary_search(&(key as u32)).is_ok();
     let mut boundary = Vec::new();
     let mut i = 0;
     while i < edges.len() {
@@ -425,7 +386,7 @@ pub fn simplify_group(
         let n = end - i;
         let shared = global.is_some_and(|g| g.count(edges[i]) != n as u32);
         let ends = [(edges[i] >> 32) as u32, edges[i] as u32];
-        if shared || (!free && (n == 1 || (!whole && n > 2))) {
+        if shared || (n == 1 && !rim(edges[i])) || (!free && !whole && n > 2) {
             boundary.extend(ends);
         }
         i = end;
@@ -434,16 +395,16 @@ pub fn simplify_group(
     boundary.dedup();
 
     // Without level-wide edge counts nothing can be proven isolated.
-    let floating = if global.is_some() || whole {
-        floating_flags(vs, tris, &edges, global)
+    let small = if global.is_some() || whole {
+        whole_pieces(vs, tris, &edges, global)
     } else {
         vec![false; tris.len()]
     };
-    let n_floating = floating.iter().filter(|&&f| f).count();
+    let n_small = small.iter().filter(|&&f| f).count();
 
-    // (material, floating) sections.
+    // (material, small) sections.
     let mut sections: BTreeMap<(u32, bool), Vec<[u32; 3]>> = BTreeMap::new();
-    for (t, &f) in tris.iter().zip(&floating) {
+    for (t, &f) in tris.iter().zip(&small) {
         sections.entry((t.mat, f)).or_default().push(t.v);
     }
     let base0 = vs.len() as u32;
@@ -453,45 +414,9 @@ pub fn simplify_group(
         wedges: 0,
     };
     let mut output = Vec::new();
-    let mut merged_cards = false;
     let (mut n_locked, mut n_verts) = (0usize, 0usize);
-    for ((material, is_floating), section) in sections {
+    for ((material, is_small), section) in sections {
         let want = (target * section.len() / tris.len()).max(1);
-        if is_floating {
-            // Vertices on an edge shared with another material section stay put
-            // (the sections are simplified independently and must still meet).
-            let mut sec_edges: Vec<u64> = section
-                .iter()
-                .flat_map(|t| {
-                    (0..3).map(move |e| {
-                        edge_key(vs.pid[t[e] as usize], vs.pid[t[(e + 1) % 3] as usize])
-                    })
-                })
-                .collect();
-            sec_edges.sort_unstable();
-            let mut pinned: Vec<u32> = Vec::new();
-            let mut k = 0;
-            while k < sec_edges.len() {
-                let mut j = k + 1;
-                while j < sec_edges.len() && sec_edges[j] == sec_edges[k] {
-                    j += 1;
-                }
-                let all = edges.partition_point(|&e| e <= sec_edges[k])
-                    - edges.partition_point(|&e| e < sec_edges[k]);
-                if all != j - k {
-                    pinned.push((sec_edges[k] >> 32) as u32);
-                    pinned.push(sec_edges[k] as u32);
-                }
-                k = j;
-            }
-            pinned.sort_unstable();
-            pinned.dedup();
-            let (reduced, nv, merged) = simplify_floating(vs, &section, want, &pinned, &mut placed);
-            merged_cards |= merged;
-            n_verts += nv;
-            output.extend(reduced.into_iter().map(|t| (t, material)));
-            continue;
-        }
         let (reduced, locked, verts) = simplify_anchored(
             vs,
             &section,
@@ -500,6 +425,8 @@ pub fn simplify_group(
             &boundary,
             whole,
             free,
+            is_small,
+            &rim,
             limit,
             attr,
             &mut placed,
@@ -508,30 +435,43 @@ pub fn simplify_group(
         n_verts += verts;
         output.extend(reduced.into_iter().map(|t| (t, material)));
     }
-    if keep_cover {
-        placed.widen(vs, tris, &mut output, &boundary, limit);
+    if whole && !free {
+        // At a coarse limit two sections can fold onto the same surface between
+        // the edges they share. Each is sound by itself, the mesh is not.
+        let input: Vec<[u32; 3]> = tris.iter().map(|t| t.v).collect();
+        let folded: Vec<[u32; 3]> = output.iter().map(|t: &([u32; 3], u32)| t.0).collect();
+        if nonmanifold(&folded, &|v| placed.pid(vs, v)) > nonmanifold(&input, &|v| vs.pid[v as usize]) {
+            output = tris.iter().map(|t| (t.v, t.mat)).collect();
+            placed.verts.clear();
+            placed.wedges = 0;
+        }
     }
-    // Dominance is by source pieces (small components of the input mesh), also when
-    // some of them currently straddle a group border and stay anchored.
-    let src_floating = tris.iter().filter(|t| vs.floating[t.v[0] as usize]).count();
-    // Merged cards keep the measured deviation (their error is a real distance,
-    // not the spacing proxy used for pieces that could only be thinned).
-    let coverage = (!merged_cards && src_floating * 10 >= tris.len() * 9).then(|| {
-        let float_out: Vec<[u32; 3]> = output
+    if n_small > 0 {
+        placed.regain(vs, tris, &small, &mut output);
+    }
+    let (thinned, left_out) = if n_small > 0 && output.len() * ACCEPT.1 > tris.len() * ACCEPT.0 {
+        placed.thin(vs, tris, &small, &mut output, target, limit)
+    } else {
+        (0.0, Vec::new())
+    };
+    if keep_cover {
+        // What stands for a piece left out has its cover already.
+        let input: Vec<Tri> = tris
             .iter()
-            .filter(|(t, _)| placed.floating(vs, t[0]))
-            .map(|(t, _)| *t)
+            .filter(|t| left_out.binary_search(&vs.piece[t.v[0] as usize]).is_err())
+            .copied()
             .collect();
-        (!float_out.is_empty()).then(|| (float_out.len(), placed.mean_footprint(vs, &float_out)))
-    });
+        placed.widen(vs, &input, &mut output, &boundary, limit);
+    }
     SimplifyResult {
         tris: output,
         new_verts: placed.verts,
         wedges: placed.wedges,
         locked: n_locked,
         verts: n_verts,
-        floating: n_floating,
-        coverage_tris: coverage.flatten(),
+        small: n_small,
+        thinned,
+        left_out,
     }
 }
 
@@ -551,11 +491,11 @@ impl Placed {
         }
     }
 
-    fn floating(&self, vs: &VertexStore, v: u32) -> bool {
+    fn piece(&self, vs: &VertexStore, v: u32) -> u32 {
         if v >= self.base0 {
-            self.verts[(v - self.base0) as usize].floating
+            self.verts[(v - self.base0) as usize].piece
         } else {
-            vs.floating[v as usize]
+            vs.piece[v as usize]
         }
     }
 
@@ -599,9 +539,21 @@ impl Placed {
             &fixed,
             limit,
         );
+        let moved: HashMap<u32, V3> = moved.into_iter().map(|(p, to)| (p, vs.inside(to))).collect();
+        self.move_to(vs, output, &moved);
+    }
+
+    /// Moves the vertices of `output` at the position ids in `moved`, to places of their own.
+    fn move_to(
+        &mut self,
+        vs: &VertexStore,
+        output: &mut [([u32; 3], u32)],
+        moved: &HashMap<u32, V3>,
+    ) {
         let mut wedges: HashMap<u32, u32> = HashMap::new();
         let mut copies: HashMap<u32, u32> = HashMap::new();
-        for (v, p) in output.iter_mut().flat_map(|(t, _)| t).zip(after.iter().flatten()) {
+        for v in output.iter_mut().flat_map(|(t, _)| t) {
+            let p = &self.pid(vs, *v);
             let Some(&to) = moved.get(p) else { continue };
             *v = *copies.entry(*v).or_insert_with(|| {
                 // A place of its own, shared by the vertices that were at one.
@@ -609,26 +561,144 @@ impl Placed {
                     self.wedges += 1;
                     self.wedges - 1
                 });
-                let (attr, floating) = match self.verts.get((*v).wrapping_sub(self.base0) as usize) {
-                    Some(v) => (v.attr, v.floating),
-                    None => (NewAttr::Record(vs.attr[*v as usize]), vs.floating[*v as usize]),
+                let (attr, piece) = match self.verts.get((*v).wrapping_sub(self.base0) as usize) {
+                    Some(v) => (v.attr, v.piece),
+                    None => (NewAttr::Record(vs.attr[*v as usize]), vs.piece[*v as usize]),
                 };
-                self.verts.push(NewVertex { pos: to, attr, pid: NewPid::Wedge(wedge), floating });
+                self.verts.push(NewVertex { pos: to, attr, pid: NewPid::Wedge(wedge), piece });
                 self.base0 + self.verts.len() as u32 - 1
             });
         }
     }
 
-    /// Square root of the mean triangle area: the linear footprint of one
-    /// output triangle (thin needles count as thin, not as long).
-    fn mean_footprint(&self, vs: &VertexStore, tris: &[[u32; 3]]) -> f32 {
-        let mut s = 0.0f64;
-        for t in tris {
-            let p = t.map(|v| self.pos(vs, v));
-            s += 0.5 * f64::from(length(cross(sub(p[1], p[0]), sub(p[2], p[0]))));
+    /// The pieces of `output` that lie in this group alone (`small` says which
+    /// triangles of `input` do): their triangles there, and what they look like.
+    fn pieces(
+        &self,
+        vs: &VertexStore,
+        input: &[Tri],
+        small: &[bool],
+        output: &[([u32; 3], u32)],
+    ) -> (BTreeMap<u32, Vec<usize>>, Vec<Candidate>) {
+        let mut whole: Vec<u32> =
+            input.iter().zip(small).filter(|x| *x.1).map(|(t, _)| vs.piece[t.v[0] as usize]).collect();
+        whole.sort_unstable();
+        whole.dedup();
+        // Triangles of `output` by piece.
+        let mut by_piece: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+        for (i, (t, _)) in output.iter().enumerate() {
+            by_piece.entry(self.piece(vs, t[0])).or_default().push(i);
         }
-        (s / tris.len().max(1) as f64).sqrt() as f32
+        by_piece.retain(|p, _| whole.binary_search(p).is_ok());
+        let pieces: Vec<Candidate> = by_piece
+            .values()
+            .map(|ids| {
+                let tris: Vec<[V3; 3]> = ids.iter().map(|&i| output[i].0.map(|v| self.pos(vs, v))).collect();
+                let pids: Vec<[u32; 3]> = ids.iter().map(|&i| output[i].0.map(|v| self.pid(vs, v))).collect();
+                let pos: HashMap<u32, V3> =
+                    pids.iter().flatten().copied().zip(tris.iter().flatten().copied()).collect();
+                Candidate {
+                    shape: Piece::of(pids, &pos, &|_| false),
+                    pos,
+                    tris,
+                    mat: output[ids[0]].1,
+                }
+            })
+            .collect();
+        (by_piece, pieces)
     }
+
+    /// Gives the small pieces of `output` the cover back that simplifying took.
+    fn regain(&mut self, vs: &VertexStore, input: &[Tri], small: &[bool], output: &mut [([u32; 3], u32)]) {
+        let mut before: HashMap<u32, Vec<[V3; 3]>> = HashMap::new();
+        for (t, _) in input.iter().zip(small).filter(|x| *x.1) {
+            before.entry(vs.piece[t.v[0] as usize]).or_default().push(t.v.map(|v| vs.pos[v as usize]));
+        }
+        let (by_piece, pieces) = self.pieces(vs, input, small, output);
+        let mut moved: HashMap<u32, V3> = HashMap::new();
+        for ((piece, ids), shape) in by_piece.iter().zip(&pieces) {
+            let before = &before[piece];
+            if before.len() == ids.len() {
+                continue;
+            }
+            let grown = regain(shape, before, vs.bounds).unwrap_or_default();
+            moved.extend(grown.into_iter().map(|(p, to)| (p, vs.inside(to))));
+        }
+        self.move_to(vs, output, &moved);
+    }
+
+    /// Leaves out small pieces of `output`, made of `input`, until about `want`
+    /// triangles are left or `limit` lets no more go (`thin`). `small` says which
+    /// input triangles are of pieces that lie in this group alone. The error that
+    /// makes, and the pieces left out, sorted.
+    fn thin(
+        &mut self,
+        vs: &VertexStore,
+        input: &[Tri],
+        small: &[bool],
+        output: &mut Vec<([u32; 3], u32)>,
+        want: usize,
+        limit: f32,
+    ) -> (f32, Vec<u32>) {
+        let (by_piece, pieces) = self.pieces(vs, input, small, output);
+        let others = output.len() - pieces.iter().map(|p| p.tris.len()).sum::<usize>();
+        let before: Vec<[V3; 3]> = input
+            .iter()
+            .zip(small)
+            .filter(|x| *x.1)
+            .map(|(t, _)| t.v.map(|v| vs.pos[v as usize]))
+            .collect();
+        let Some(thinned) = thin(&pieces, &before, want.saturating_sub(others).max(1), limit, vs.bounds) else {
+            return (0.0, Vec::new());
+        };
+        let mut moved: HashMap<u32, V3> = HashMap::new();
+        let mut left_out = Vec::new();
+        let mut gone = vec![false; output.len()];
+        for ((&piece, ids), stays) in by_piece.iter().zip(&thinned.pieces) {
+            match stays {
+                None => {
+                    left_out.push(piece);
+                    for &i in ids {
+                        gone[i] = true;
+                    }
+                }
+                Some(Some(grown)) => moved.extend(grown.iter().map(|&(p, to)| (p, vs.inside(to)))),
+                Some(None) => {}
+            }
+        }
+        self.move_to(vs, output, &moved);
+        let mut gone = gone.into_iter();
+        output.retain(|_| !gone.next().unwrap_or(false));
+        (thinned.error, left_out)
+    }
+}
+
+/// Attempts made to hold the tips a section would lose.
+const HOLDS: usize = 8;
+
+/// Of the vertices `of` one piece, at `from`, that are farther than `limit` from what is
+/// left of it, `tris`, the farthest of each place; another piece may well lie nearer, as
+/// a leaf does to its stalk. The simplifier sees no error in pulling the end of a thin tube back
+/// along it: its surface says nothing about where it ends.
+fn lost_tips(from: &[V3], of: &[usize], tris: Vec<[V3; 3]>, limit: f32) -> Vec<usize> {
+    let set = TriSet::new(tris);
+    let (mut stack, mut hint) = (Stack::default(), u32::MAX);
+    let mut lost: Vec<(f32, usize)> = Vec::new();
+    for &i in of {
+        let near = set.nearest(from[i], hint, &mut stack);
+        hint = near.tri;
+        if near.dist > limit {
+            lost.push((near.dist, i));
+        }
+    }
+    lost.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    let mut tips: Vec<usize> = Vec::new();
+    for (d, i) in lost {
+        if tips.iter().all(|&t| dist(from[t], from[i]) > d) {
+            tips.push(i);
+        }
+    }
+    tips
 }
 
 /// One anchored section: attribute-aware simplification with optimal vertex
@@ -645,6 +715,8 @@ fn simplify_anchored(
     boundary: &[u32],
     whole: bool,
     free: bool,
+    small: bool,
+    rim: &dyn Fn(u64) -> bool,
     limit: f32,
     attr: Option<&(dyn Fn(u32) -> Option<VertexAttr> + Sync)>,
     placed: &mut Placed,
@@ -682,7 +754,7 @@ fn simplify_anchored(
     // The section's open border, where it is not locked: its edges.
     let mut rim_edges: Vec<[u32; 2]> = Vec::new();
     for (&key, &n) in &edge_counts(section, &orig_pid) {
-        if free && n == 1 {
+        if n == 1 && rim(key) {
             rim_edges.push([(key >> 32) as u32, key as u32]);
         }
         let all =
@@ -704,6 +776,8 @@ fn simplify_anchored(
             ids.iter().zip(&positions).map(|(&g, &p)| (vs.pid[g as usize], p)).collect();
         outline(&rim_edges, &|p| at[&p], &is_fixed, limit)
     };
+    // With a border that may move, what is locked is checked more loosely.
+    let loose = free || !rim_edges.is_empty();
     let mut rim: Vec<u32> = rim_edges.iter().flatten().copied().collect();
     rim.sort_unstable();
     let mut locks: Vec<SimplifyVertex> = ids
@@ -743,15 +817,17 @@ fn simplify_anchored(
         .map(|(p, &g)| (p.map(f32::to_bits), vs.pid[g as usize]))
         .collect();
     let (mark_verts, mark_wedges) = (placed.verts.len(), placed.wedges);
-    let mut options = if free {
-        meshopt::SimplifyOptions::ErrorAbsolute
-            | meshopt::SimplifyOptions::Permissive
-            | meshopt::SimplifyOptions::Prune
-    } else {
-        meshopt::SimplifyOptions::ErrorAbsolute
-    };
+    let mut options = meshopt::SimplifyOptions::ErrorAbsolute;
+    if free {
+        options |= meshopt::SimplifyOptions::Permissive;
+        if !small {
+            options |= meshopt::SimplifyOptions::Prune;
+        }
+    }
     // Locking less at a time takes more attempts.
-    let attempts = if free { 48 } else { 16 };
+    let attempts = if loose { 48 } else { 16 } + HOLDS;
+    let mut held = 0;
+    let mut tried: BTreeSet<u32> = BTreeSet::new();
     for _ in 0..attempts {
         let mut idx = indices.clone();
         let mut pos = positions.clone();
@@ -769,6 +845,9 @@ fn simplify_anchored(
             None,
         );
         idx.truncate(n);
+        for p in &mut pos {
+            *p = vs.inside(*p);
+        }
         // Vertices whose position or attributes changed become new vertices;
         // the rest keep their ids (and locked ones are bit-exact by contract).
         let mut remap: HashMap<u32, u32> = HashMap::new();
@@ -818,7 +897,7 @@ fn simplify_anchored(
                         pos: pos[li],
                         attr: rec,
                         pid,
-                        floating: vs.floating[g as usize],
+                        piece: vs.piece[g as usize],
                     });
                     placed.base0 + placed.verts.len() as u32 - 1
                 });
@@ -846,7 +925,7 @@ fn simplify_anchored(
             }
         }
         let holes = !hole_pids.is_empty();
-        let kept = if free {
+        let kept = if loose {
             // The neighbour still meets every locked edge. A piece folded onto
             // one uses it more often, and the open border may have come to run
             // between two locked vertices on it; neither is a crack.
@@ -863,6 +942,56 @@ fn simplify_anchored(
             && !out.is_empty()
             && (!whole || free || nonmanifold(&out, &pid) <= nm_in)
         {
+            let mut pieces: BTreeMap<u32, (Vec<usize>, Vec<[V3; 3]>)> = BTreeMap::new();
+            for (i, &g) in ids.iter().enumerate() {
+                pieces.entry(vs.piece[g as usize]).or_default().0.push(i);
+            }
+            for t in &out {
+                let tris = &mut pieces.entry(placed.piece(vs, t[0])).or_default().1;
+                tris.push(t.map(|v| placed.pos(vs, v)));
+            }
+            // The pieces that lost a tip or are gone, and the tips.
+            let (mut short, mut tips) = (Vec::new(), Vec::new());
+            for (piece, (of, tris)) in pieces {
+                let gone = tris.is_empty();
+                let leaf = vs.pieces[piece as usize].outlined;
+                let lost = if gone || !leaf { Vec::new() } else { lost_tips(&positions, &of, tris, limit) };
+                if gone || !lost.is_empty() {
+                    short.push(piece);
+                }
+                tips.extend(lost.iter().map(|&i| vs.pid[ids[i] as usize]));
+            }
+            tips.sort_unstable();
+            if held < HOLDS && !tips.is_empty() {
+                held += 1;
+                // A tip that is held and still lost is the end of a tube thinner than
+                // the limit, whose sides fell together: it needs its triangles.
+                let mut hold: Vec<u32> = tips.clone();
+                for t in section.iter().map(|t| t.map(orig_pid)) {
+                    if t.iter().any(|p| tried.contains(p) && tips.binary_search(p).is_ok()) {
+                        hold.extend(t);
+                    }
+                }
+                hold.sort_unstable();
+                tried.extend(tips);
+                let mut changed = false;
+                for (lock, &g) in locks.iter_mut().zip(&ids) {
+                    if !lock.contains(SimplifyVertex::Lock) && hold.binary_search(&vs.pid[g as usize]).is_ok() {
+                        *lock = SimplifyVertex::Lock;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    placed.verts.truncate(mark_verts);
+                    placed.wedges = mark_wedges;
+                    continue;
+                }
+            }
+            if small {
+                // They stay as they were; which pieces go is for `thin` to say.
+                out.retain(|t| short.binary_search(&placed.piece(vs, t[0])).is_err());
+                out.extend(section.iter().filter(|t| short.binary_search(&vs.piece[t[0] as usize]).is_ok()));
+            }
             return (out, n_locked, ids.len());
         }
         // Pruning also takes pieces that end at a locked border.
@@ -873,7 +1002,7 @@ fn simplify_anchored(
             continue;
         }
         let mut frozen = false;
-        if free {
+        if loose {
             // Most of a coarse group is near its border, so only what took an
             // edge away is frozen: the corners of the triangles on it.
             let mut affected = hole_pids.clone();
@@ -906,7 +1035,7 @@ fn simplify_anchored(
         // Freeze the one-ring around changed topology (around a hole, the
         // one-ring of every triangle the hole touches), then retry the original
         // section. Preserve as much safe reduction as possible.
-        let mut affected = std::collections::BTreeSet::new();
+        let mut affected = BTreeSet::new();
         for edge in expected.keys().chain(actual.keys()) {
             if expected.get(edge) != actual.get(edge) {
                 affected.insert((edge >> 32) as u32);
@@ -931,308 +1060,4 @@ fn simplify_anchored(
     // Malformed/non-manifold input must retain its geometry instead of
     // opening a crack between independently selected groups.
     (section.to_vec(), n_locked, ids.len())
-}
-
-/// Floating pieces of one material section, reduced to about `want` triangles.
-/// Card-like pieces (needles, leaf quads) are merged into area-preserving
-/// quads; larger pieces are thinned by [`collapse_floating`]. Returns
-/// (triangles, vertex count, whether cards were merged).
-fn simplify_floating(
-    vs: &VertexStore,
-    section: &[[u32; 3]],
-    want: usize,
-    pinned: &[u32],
-    placed: &mut Placed,
-) -> (Vec<[u32; 3]>, usize, bool) {
-    // Connected pieces (by canonical position id).
-    let mut pids: Vec<u32> = section
-        .iter()
-        .flatten()
-        .map(|&v| vs.pid[v as usize])
-        .collect();
-    pids.sort_unstable();
-    pids.dedup();
-    let local = |v: u32| pids.binary_search(&vs.pid[v as usize]).unwrap() as u32;
-    let mut parent: Vec<u32> = (0..pids.len() as u32).collect();
-    for t in section {
-        for k in 1..3 {
-            let (a, b) = (
-                find(&mut parent, local(t[0])),
-                find(&mut parent, local(t[k])),
-            );
-            if a != b {
-                parent[a.max(b) as usize] = a.min(b);
-            }
-        }
-    }
-    let mut pieces: BTreeMap<u32, Vec<[u32; 3]>> = BTreeMap::new();
-    for t in section {
-        pieces
-            .entry(find(&mut parent, local(t[0])))
-            .or_default()
-            .push(*t);
-    }
-    let mut cards: Vec<Vec<[u32; 3]>> = Vec::new();
-    let mut rest: Vec<[u32; 3]> = Vec::new();
-    for (_, p) in pieces {
-        let pinned_piece = p
-            .iter()
-            .flatten()
-            .any(|&v| pinned.binary_search(&vs.pid[v as usize]).is_ok());
-        if p.len() <= CARD_MAX_TRIS && !pinned_piece {
-            cards.push(p);
-        } else {
-            rest.extend(p);
-        }
-    }
-    let card_tris: usize = cards.iter().map(Vec::len).sum();
-    let mean_card = (card_tris as f32 / cards.len().max(1) as f32).max(1.0);
-    let want_cards = (((want * card_tris / section.len().max(1)) as f32 / mean_card) as usize).max(1);
-    if cards.len() <= want_cards.max(1) {
-        // Nothing to merge: the section is thinned as a whole.
-        return {
-            let (t, n) = collapse_floating(vs, section, want, pinned);
-            (t, n, false)
-        };
-    }
-    let mut out = Vec::new();
-    let mut verts = 0;
-    if !rest.is_empty() {
-        let want_rest = (want * rest.len() / section.len()).max(1);
-        let (t, n) = collapse_floating(vs, &rest, want_rest, pinned);
-        verts += n;
-        out.extend(t);
-    }
-    let merged = merge_cards(vs, &cards, want_cards, placed);
-    verts += merged.len() * 2;
-    out.extend(merged);
-    (out, verts, true)
-}
-
-
-fn to_f32(v: [f64; 3]) -> V3 {
-    [v[0] as f32, v[1] as f32, v[2] as f32]
-}
-
-/// One card-like piece: its area-weighted centre, area and triangles.
-struct Card {
-    centre: V3,
-    area: f32,
-    tris: Vec<[u32; 3]>,
-}
-
-fn describe_card(vs: &VertexStore, tris: &[[u32; 3]]) -> Option<Card> {
-    let mut area = 0.0f64;
-    let mut centre = [0.0f64; 3];
-    for t in tris {
-        let p = t.map(|v| vs.pos[v as usize]);
-        let a = 0.5 * length(cross(sub(p[1], p[0]), sub(p[2], p[0]))) as f64;
-        area += a;
-        for k in 0..3 {
-            centre[k] += a * ((p[0][k] + p[1][k] + p[2][k]) / 3.0) as f64;
-        }
-    }
-    if area <= 0.0 {
-        return None;
-    }
-    for c in &mut centre {
-        *c /= area;
-    }
-    Some(Card { centre: to_f32(centre), area: area as f32, tris: tris.to_vec() })
-}
-
-/// Merge card-like pieces into `want_cards` quads (two triangles each).
-///
-/// Pieces are split by recursive median bisection along the widest spatial
-/// axis into `want_cards` equally populated cells; each cell becomes one
-/// quad whose area is the summed area of its members (coverage is preserved)
-/// and whose length is the members' mean length (scale is preserved) until
-/// the quad would be wider than it is long, after which it grows evenly. The
-/// quad's width is the only thing that changes: the deviation that
-/// introduces, and the spread of the members inside the cell, are what the
-/// DAG builder measures as this group's error, so a level is only selected at
-/// distances where that error is below a pixel.
-fn merge_cards(
-    vs: &VertexStore,
-    pieces: &[Vec<[u32; 3]>],
-    want_cards: usize,
-    placed: &mut Placed,
-) -> Vec<[u32; 3]> {
-    let cards: Vec<Card> = pieces.iter().filter_map(|p| describe_card(vs, p)).collect();
-    let mut cells: Vec<Vec<usize>> = Vec::new();
-    fn split(cards: &[Card], idx: Vec<usize>, k: usize, out: &mut Vec<Vec<usize>>) {
-        if k <= 1 || idx.len() <= 1 {
-            out.push(idx);
-            return;
-        }
-        let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
-        for &i in &idx {
-            for a in 0..3 {
-                lo[a] = lo[a].min(cards[i].centre[a]);
-                hi[a] = hi[a].max(cards[i].centre[a]);
-            }
-        }
-        let axis = (0..3)
-            .max_by(|&a, &b| (hi[a] - lo[a]).total_cmp(&(hi[b] - lo[b])))
-            .unwrap();
-        let mut idx = idx;
-        idx.sort_by(|&a, &b| {
-            cards[a].centre[axis]
-                .total_cmp(&cards[b].centre[axis])
-                .then(a.cmp(&b))
-        });
-        let k1 = k / 2;
-        let cut = (idx.len() * k1 / k).clamp(1, idx.len() - 1);
-        let right = idx.split_off(cut);
-        split(cards, idx, k1, out);
-        split(cards, right, k - k1, out);
-    }
-    split(
-        &cards,
-        (0..cards.len()).collect(),
-        want_cards.max(1),
-        &mut cells,
-    );
-    // A cell that straddles a gap (stray pieces left at the edge of a group)
-    // would put its card where no piece is: split such cells until compact, at
-    // the price of fewer merges there.
-    let radius_of = |cell: &[usize]| -> f32 {
-        let mut c = [0.0f32; 3];
-        for &i in cell {
-            for a in 0..3 {
-                c[a] += cards[i].centre[a];
-            }
-        }
-        let c = scale(c, 1.0 / cell.len() as f32);
-        cell.iter()
-            .map(|&i| dist(cards[i].centre, c))
-            .fold(0.0f32, f32::max)
-    };
-    let mut radii: Vec<f32> = cells
-        .iter()
-        .filter(|c| c.len() > 1)
-        .map(|c| radius_of(c))
-        .collect();
-    if !radii.is_empty() {
-        radii.sort_by(f32::total_cmp);
-        let limit = CELL_RADIUS_SPREAD * radii[radii.len() / 2];
-        fn compact(
-            cards: &[Card],
-            cell: Vec<usize>,
-            limit: f32,
-            radius_of: &dyn Fn(&[usize]) -> f32,
-            out: &mut Vec<Vec<usize>>,
-        ) {
-            if cell.len() <= 1 || radius_of(&cell) <= limit {
-                out.push(cell);
-                return;
-            }
-            let mut halves = Vec::new();
-            split(cards, cell, 2, &mut halves);
-            for h in halves {
-                compact(cards, h, limit, radius_of, out);
-            }
-        }
-        let mut refined = Vec::with_capacity(cells.len());
-        for cell in std::mem::take(&mut cells) {
-            compact(&cards, cell, limit, &radius_of, &mut refined);
-        }
-        cells = refined;
-    }
-
-    let mut out = Vec::with_capacity(cells.len() * 2);
-    for cell in cells {
-        let members: Vec<&Card> = cell.iter().map(|&i| &cards[i]).collect();
-        let area: f32 = members.iter().map(|c| c.area).sum();
-        let mut centroid = [0.0f32; 3];
-        for c in &members {
-            centroid = add(centroid, scale(c.centre, c.area / area.max(1e-30)));
-        }
-        // The member nearest the centroid stays, enlarged about its own centre so the cell keeps
-        // its area (its coverage), and moved to the centroid. It is still one of the pieces of the
-        // source: its own vertices, uv and normals, so a leaf stays a leaf, only larger.
-        let keep = members
-            .iter()
-            .min_by(|a, b| {
-                dist(a.centre, centroid)
-                    .total_cmp(&dist(b.centre, centroid))
-                    .then(b.area.total_cmp(&a.area))
-            })
-            .unwrap();
-        let grow = (area / keep.area.max(1e-30)).sqrt().max(1.0);
-        let mut slot: BTreeMap<u32, u32> = BTreeMap::new();
-        let mut wedge: BTreeMap<u32, u32> = BTreeMap::new();
-        for t in &keep.tris {
-            let mut tri = [0u32; 3];
-            for (k, &v) in t.iter().enumerate() {
-                tri[k] = *slot.entry(v).or_insert_with(|| {
-                    let pid = vs.pid[v as usize];
-                    let w = *wedge.entry(pid).or_insert_with(|| {
-                        placed.wedges += 1;
-                        placed.wedges - 1
-                    });
-                    let p = add(centroid, scale(sub(vs.pos[v as usize], keep.centre), grow));
-                    placed.verts.push(NewVertex {
-                        pos: p,
-                        attr: NewAttr::Record(vs.attr[v as usize]),
-                        pid: NewPid::Wedge(w),
-                        floating: true,
-                    });
-                    placed.base0 + placed.verts.len() as u32 - 1
-                });
-            }
-            out.push(tri);
-        }
-    }
-    out
-}
-
-/// Reduce floating pieces of one material section to about `want` triangles:
-/// unlocked edge collapse with island pruning. Returns (triangles, vertex
-/// count).
-fn collapse_floating(
-    vs: &VertexStore,
-    section: &[[u32; 3]],
-    want: usize,
-    pinned: &[u32],
-) -> (Vec<[u32; 3]>, usize) {
-    let mut ids: Vec<u32> = section.iter().flatten().copied().collect();
-    ids.sort_unstable();
-    ids.dedup();
-    let positions: Vec<_> = ids.iter().map(|&g| vs.pos[g as usize]).collect();
-    let locks: Vec<bool> = ids
-        .iter()
-        .map(|&g| pinned.binary_search(&vs.pid[g as usize]).is_ok())
-        .collect();
-    let indices: Vec<u32> = section
-        .iter()
-        .flatten()
-        .map(|g| ids.binary_search(g).unwrap() as u32)
-        .collect();
-    let vertices = meshopt::VertexDataAdapter::new(bytemuck::cast_slice(&positions), 12, 0)
-        .expect("packed float3 positions");
-    let result = meshopt::simplify_with_locks(
-        &indices,
-        &vertices,
-        &locks,
-        want * 3,
-        f32::MAX,
-        meshopt::SimplifyOptions::ErrorAbsolute | meshopt::SimplifyOptions::Prune,
-        None,
-    );
-    let out: Vec<[u32; 3]> = result
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .map(|t| [ids[t[0] as usize], ids[t[1] as usize], ids[t[2] as usize]])
-        .filter(|t| {
-            let p = t.map(|v| vs.pid[v as usize]);
-            p[0] != p[1] && p[1] != p[2] && p[0] != p[2]
-        })
-        .collect();
-    if out.is_empty() {
-        // Never drop a whole section: keep it (cannot happen with a sane target).
-        return (section.to_vec(), ids.len());
-    }
-    (out, ids.len())
 }

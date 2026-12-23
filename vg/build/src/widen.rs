@@ -33,7 +33,7 @@ const SAMPLES: f32 = 512.0;
 
 /// The area `tris` cover, the mean over [`SIDES`], sampled every `step`. Folds,
 /// grooves and back sides count once, which a surface's area does not tell.
-fn covered(tris: &[[V3; 3]], step: f32, hit: &mut Vec<u64>) -> f32 {
+pub(crate) fn covered(tris: &[[V3; 3]], step: f32, hit: &mut Vec<u64>) -> f32 {
     let mut sum = 0.0;
     for side in SIDES {
         let n = normalize(side);
@@ -96,9 +96,9 @@ pub(crate) struct Surface<'a> {
 
 /// One connected piece of a surface.
 #[derive(Default)]
-struct Piece {
-    tris: Vec<[u32; 3]>,
-    area: f32,
+pub(crate) struct Piece {
+    pub tris: Vec<[u32; 3]>,
+    pub area: f32,
     /// Its open edges and their length.
     open: Vec<(u32, u32)>,
     rim: f32,
@@ -106,7 +106,7 @@ struct Piece {
     volume: f32,
     /// Its area vectors added: near zero where every side has an opposite one.
     facing: V3,
-    middle: V3,
+    pub middle: V3,
 }
 
 impl Surface<'_> {
@@ -126,7 +126,6 @@ impl Surface<'_> {
             }
             p
         }
-        let mut edges: HashMap<u64, u32> = HashMap::new();
         for t in self.tris {
             for &p in t {
                 parent.entry(p).or_insert(p);
@@ -134,14 +133,28 @@ impl Surface<'_> {
             for e in 0..3 {
                 let (a, b) = (root(&mut parent, t[e]), root(&mut parent, t[(e + 1) % 3]));
                 parent.insert(a.max(b), a.min(b));
+            }
+        }
+        let mut pieces: BTreeMap<u32, Vec<[u32; 3]>> = BTreeMap::new();
+        for &t in self.tris {
+            pieces.entry(root(&mut parent, t[0])).or_default().push(t);
+        }
+        pieces.into_values().map(|tris| Piece::of(tris, self.pos, fixed)).collect()
+    }
+}
+
+impl Piece {
+    /// The piece of `tris`; edges between two `fixed` vertices are no rim.
+    pub fn of(tris: Vec<[u32; 3]>, pos: &HashMap<u32, V3>, fixed: &dyn Fn(u32) -> bool) -> Self {
+        let mut edges: HashMap<u64, u32> = HashMap::with_capacity(tris.len() * 2);
+        for t in &tris {
+            for e in 0..3 {
                 *edges.entry(edge_key(t[e], t[(e + 1) % 3])).or_default() += 1;
             }
         }
-        let mut pieces: BTreeMap<u32, Piece> = BTreeMap::new();
-        for &t in self.tris {
-            let piece = pieces.entry(root(&mut parent, t[0])).or_default();
-            piece.tris.push(t);
-            let [a, b, c] = self.at(t);
+        let mut piece = Self::default();
+        for &t in &tris {
+            let [a, b, c] = t.map(|p| pos[&p]);
             let n = scale(cross(sub(b, a), sub(c, a)), 0.5);
             let area = length(n);
             piece.area += area;
@@ -151,23 +164,79 @@ impl Surface<'_> {
                 let open = edges[&edge_key(t[e], t[(e + 1) % 3])] == 1;
                 if open && !(fixed(t[e]) && fixed(t[(e + 1) % 3])) {
                     piece.open.push((t[e], t[(e + 1) % 3]));
-                    piece.rim += dist(self.pos[&t[e]], self.pos[&t[(e + 1) % 3]]);
+                    piece.rim += dist(pos[&t[e]], pos[&t[(e + 1) % 3]]);
                 }
             }
         }
-        let mut pieces: Vec<Piece> = pieces.into_values().collect();
-        for piece in &mut pieces {
-            piece.middle = scale(piece.middle, 1.0 / piece.area.max(1e-30));
-            for &t in &piece.tris {
-                let [a, b, c] = self.at(t).map(|p| sub(p, piece.middle));
-                piece.volume += dot(a, cross(b, c)) / 6.0;
+        piece.middle = scale(piece.middle, 1.0 / piece.area.max(1e-30));
+        for t in &tris {
+            let [a, b, c] = t.map(|p| sub(pos[&p], piece.middle));
+            piece.volume += dot(a, cross(b, c)) / 6.0;
+        }
+        piece.tris = tris;
+        piece
+    }
+
+    /// New positions of its vertices that make it cover `grow` times what it does,
+    /// none farther than `most` from where it was.
+    pub fn offset(
+        &self,
+        pos: &HashMap<u32, V3>,
+        fixed: &dyn Fn(u32) -> bool,
+        grow: f32,
+        most: f32,
+    ) -> Vec<(u32, V3)> {
+        let want = cover(self.area, self.rim) * grow;
+        // The way each vertex moves to gain area: outwards from a tube's axis,
+        // away from a sheet; nowhere inside a flat surface.
+        let mut pull: BTreeMap<u32, (V3, f32)> = BTreeMap::new();
+        for &t in &self.tris {
+            let p = t.map(|p| pos[&p]);
+            let n = cross(sub(p[1], p[0]), sub(p[2], p[0]));
+            let len = length(n);
+            if len <= 1e-30 {
+                continue;
+            }
+            for k in 0..3 {
+                let across = sub(p[(k + 2) % 3], p[(k + 1) % 3]);
+                let g = scale(cross(n, across), 0.5 / len);
+                let sum = pull.entry(t[k]).or_default();
+                sum.0 = add(sum.0, g);
+                sum.1 += 0.5 * length(across);
             }
         }
-        pieces
+        pull.retain(|&p, sum| !fixed(p) && sum.1 > 0.0);
+        let along = |p: u32| pull.get(&p).map_or([0.0; 3], |(g, whole)| scale(*g, 1.0 / whole));
+        let at = |p: u32, by: f32| add(pos[&p], scale(along(p), by));
+        let covers = |by: f32| {
+            let area = |t: &[u32; 3]| {
+                let [a, b, c] = t.map(|p| at(p, by));
+                0.5 * length(cross(sub(b, a), sub(c, a)))
+            };
+            let rim = self.open.iter().map(|&(a, b)| dist(at(a, by), at(b, by))).sum();
+            cover(self.tris.iter().map(area).sum(), rim)
+        };
+        let mut by = most;
+        if covers(most) > want {
+            let (mut lo, mut hi) = (0.0, most);
+            for _ in 0..12 {
+                by = 0.5 * (lo + hi);
+                if covers(by) < want {
+                    lo = by;
+                } else {
+                    hi = by;
+                }
+            }
+        }
+        pull.keys().map(|&p| (p, at(p, by))).collect()
     }
-}
 
-impl Piece {
+    /// How large it looks at most across: the side of a square, twice the width of
+    /// a strip or tube.
+    pub fn size(&self) -> f32 {
+        2.0 * self.width()
+    }
+
     /// About how wide it is: a tube by what it encloses, a sheet by its rim.
     fn width(&self) -> f32 {
         if length(self.facing) < 0.25 * self.area {
@@ -239,52 +308,8 @@ pub(crate) fn widen(
         if thin[i] <= 0.0 || now[i] <= 0.0 || share * (want[i] - now[i]) <= 1e-3 * now[i] {
             continue;
         }
-        let want = cover(piece.area, piece.rim) * (1.0 + share * (want[i] / now[i] - 1.0));
-        // The way each vertex moves to gain area: outwards from a tube's axis,
-        // away from a sheet; nowhere inside a flat surface.
-        let mut pull: BTreeMap<u32, (V3, f32)> = BTreeMap::new();
-        for &t in &piece.tris {
-            let p = after.at(t);
-            let n = cross(sub(p[1], p[0]), sub(p[2], p[0]));
-            let len = length(n);
-            if len <= 1e-30 {
-                continue;
-            }
-            for k in 0..3 {
-                let across = sub(p[(k + 2) % 3], p[(k + 1) % 3]);
-                let g = scale(cross(n, across), 0.5 / len);
-                let sum = pull.entry(t[k]).or_default();
-                sum.0 = add(sum.0, g);
-                sum.1 += 0.5 * length(across);
-            }
-        }
-        pull.retain(|&p, sum| !fixed(p) && sum.1 > 0.0);
-        let along = |p: u32| pull.get(&p).map_or([0.0; 3], |(g, whole)| scale(*g, 1.0 / whole));
-        let at = |p: u32, by: f32| add(after.pos[&p], scale(along(p), by));
-        let covers = |by: f32| {
-            let area = |t: &[u32; 3]| {
-                let [a, b, c] = t.map(|p| at(p, by));
-                0.5 * length(cross(sub(b, a), sub(c, a)))
-            };
-            let rim = piece.open.iter().map(|&(a, b)| dist(at(a, by), at(b, by))).sum();
-            cover(piece.tris.iter().map(area).sum(), rim)
-        };
-        let most = REACH * limit;
-        let mut by = most;
-        if covers(most) > want {
-            let (mut lo, mut hi) = (0.0, most);
-            for _ in 0..12 {
-                by = 0.5 * (lo + hi);
-                if covers(by) < want {
-                    lo = by;
-                } else {
-                    hi = by;
-                }
-            }
-        }
-        for &p in pull.keys() {
-            moved.insert(p, add(after.pos[&p], scale(along(p), by)));
-        }
+        let grow = 1.0 + share * (want[i] / now[i] - 1.0);
+        moved.extend(piece.offset(after.pos, fixed, grow, REACH * limit));
     }
     moved
 }

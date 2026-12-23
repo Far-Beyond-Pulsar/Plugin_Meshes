@@ -914,6 +914,10 @@ struct Matches {
 /// and accounts for its own changes, so originals are measured against the
 /// result together with the neighbours' surface.
 ///
+/// `piece` is the small separate piece a vertex belongs to, if any, and how large
+/// it is: what such an original stands for is what is left of the same piece, not a
+/// leaf nearer by, and a wrong texture on it changes no more than another leaf would.
+///
 /// `crosses` says that triangles of the result can reach across uv charts.
 ///
 /// `enough` is an error the group has anyway: when neither term exceeds it,
@@ -925,6 +929,7 @@ pub fn measure(
     pieces: &[&[[u32; 3]]],
     neighbours: &[[V3; 3]],
     surf: &Surface,
+    piece: &(dyn Fn(u32) -> Option<(u32, f32)> + Sync),
     crosses: bool,
     enough: f32,
 ) -> Measured {
@@ -970,12 +975,30 @@ pub fn measure(
     // original surface that does not reach it.
     let s_count = s_tris.len() as u32;
     let mut stack = Stack::default();
+    let mut of_piece: std::collections::HashMap<u32, Vec<u32>> = Default::default();
+    for (s, t) in s_ids.iter().enumerate() {
+        if let Some((p, _)) = piece(t[0]) {
+            of_piece.entry(p).or_default().push(s as u32);
+        }
+    }
     for ((&i, b), t) in region.owned.iter().zip(&o_near).zip(&o_tris) {
         let n = b.near[3].tri;
         let s = if n < s_count {
             n
         } else {
             s_set.nearest(centroid(t), u32::MAX, &mut stack).tri
+        };
+        let own = piece(original[i as usize][0]);
+        let s = match own.and_then(|(p, _)| of_piece.get(&p)) {
+            Some(own_tris) if piece(s_ids[s as usize][0]) != own => {
+                let c = centroid(t);
+                let off = |s: u32| {
+                    let [a, b, d] = s_tris[s as usize];
+                    point_tri_dist2(c, a, b, d)
+                };
+                *own_tris.iter().min_by(|&&a, &&b| off(a).total_cmp(&off(b)).then(a.cmp(&b))).unwrap_or(&s)
+            }
+            _ => s,
         };
         piece_refs[owner[s as usize] as usize].push(i);
     }
@@ -1018,6 +1041,7 @@ pub fn measure(
         result_tris: &s_tris,
         set: &s_set,
         mean_edge,
+        piece,
     };
     let done = |position: f32, shading: f32| Measured { position, shading, piece_refs, piece_claimed };
     // Appearance can refine the geometric bound but cannot disable the level of
@@ -1069,6 +1093,7 @@ struct ShadingSamples<'a> {
     result_tris: &'a [[V3; 3]],
     set: &'a TriSet,
     mean_edge: f32,
+    piece: &'a (dyn Fn(u32) -> Option<(u32, f32)> + Sync),
 }
 
 impl ShadingSamples<'_> {
@@ -1099,7 +1124,7 @@ impl ShadingSamples<'_> {
     /// With `above`, counts the samples above `enough` there, those without a
     /// match included, and stops once there are more than it says.
     fn errors(&self, enough: f32, within: f32, above: Option<(&AtomicUsize, usize)>) -> Vec<f32> {
-        let Self { original, owned, surf, result, result_tris, set, mean_edge } = self;
+        let Self { original, owned, surf, result, result_tris, set, mean_edge, piece } = self;
         let (pos, mean_edge) = (surf.pos, *mean_edge);
         let shade = |a: Option<VertexAttr>| a.as_ref().and_then(Shading::of);
         let reach = |d: f32| d.max(within) * (1.0 + 1e-5) + 1e-5 * mean_edge;
@@ -1117,6 +1142,7 @@ impl ShadingSamples<'_> {
                     }
                     let t = original[i as usize];
                     let corners = t.map(|v| shade((surf.attr)(v)));
+                    let most = piece(t[0]).map_or(f32::INFINITY, |(_, size)| size);
                     let p = t.map(|v| pos[v as usize]);
                     let middle = match &corners {
                         [Some(a), Some(b), Some(c)] => Shading::blend([a, b, c], [1.0 / 3.0; 3]),
@@ -1173,6 +1199,9 @@ impl ShadingSamples<'_> {
                                 len = len.max(length(slide));
                             }
                             best = best.min(len);
+                        }
+                        if best.is_finite() {
+                            best = best.min(most);
                         }
                         if let Some((n, _)) = above.filter(|_| best > enough) {
                             n.fetch_add(1, Ordering::Relaxed);
@@ -1240,7 +1269,7 @@ mod tests {
             let owned: Vec<u32> = (0..original.len() as u32).collect();
             let run = |enough: f32| {
                 let region = Region { owned: &owned, claimed: &[] };
-                measure(&original, region, &[&result], &[], &surface, false, enough)
+                measure(&original, region, &[&result], &[], &surface, &|_| None, false, enough)
             };
             let full = run(0.0);
             let error = full.position.max(full.shading);

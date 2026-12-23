@@ -52,12 +52,11 @@ use helio_vg_format::{VertexAttr, PAGE_BYTES};
 use crate::cluster::cluster_tris;
 use crate::deviation::{measure, Measured, Region, Surface};
 use crate::math::*;
-use crate::mesh::{mark_floating, weld, BuildError, MeshInput, Tri, VertexStore};
+use crate::mesh::{mark_pieces, weld, BuildError, MeshInput, Tri, VertexStore};
 use crate::pack::{write_vgeo, BuildOptions};
 use crate::partition::partition;
 use crate::simplify::{
-    simplify_group, GlobalEdges, NewAttr, NewPid, SimplifyResult, COVERAGE_FACTOR,
-    COVERAGE_FOOTPRINT,
+    simplify_group, GlobalEdges, NewAttr, NewPid, SimplifyResult,
 };
 
 /// A stage of a build, as [`crate::build_vgeo_observed`] reports its end.
@@ -92,7 +91,10 @@ const GROWTH: f32 = 2.0;
 /// its triangles: half of the intended reduction. Accepting less would at
 /// least double the levels (and the per-level selection and streaming cost)
 /// needed to reach the root.
-const ACCEPT: (usize, usize) = (3, 4);
+pub(crate) const ACCEPT: (usize, usize) = (3, 4);
+/// A group whose measured error is more than this many times the limit it was
+/// simplified to keeps its triangles for now.
+const BEYOND: f32 = 2.0;
 /// Fraction of the mean input edge below which a level-0 group's reference
 /// error never falls (half the sampling interval, see the module docs).
 const SAMPLING_FRACTION: f32 = 0.5;
@@ -237,7 +239,7 @@ pub(crate) fn build_dag_observed(
     mesh.validate()?;
     let (mut vs, tris) = weld(mesh);
     vs.release_lookup();
-    mark_floating(&mut vs, &tris, crate::simplify::FLOATING_MAX_TRIS);
+    mark_pieces(&mut vs, &tris, crate::simplify::SMALL_MAX_TRIS);
     if tris.is_empty() {
         return Err(BuildError::EmptyMesh);
     }
@@ -422,7 +424,7 @@ pub(crate) fn build_dag_observed(
         };
         if std::env::var("VG_DBG").is_ok() {
             let (l, v, fl) = results.iter().fold((0usize, 0usize, 0usize), |a, r| {
-                (a.0 + r.locked, a.1 + r.verts, a.2 + r.floating)
+                (a.0 + r.locked, a.1 + r.verts, a.2 + r.small)
             });
             let old: usize = inputs.iter().map(Vec::len).sum();
             let new: usize = results
@@ -433,7 +435,7 @@ pub(crate) fn build_dag_observed(
                 .sum();
             eprintln!("DBG area kept {:.4}", kept);
             eprintln!(
-                "DBG level {level} clusters {} groups {} accepted {} relax {relax} old {old} new {new} locked {:.1}% floating {:.1}%",
+                "DBG level {level} clusters {} groups {} accepted {} relax {relax} old {old} new {new} locked {:.1}% small pieces {:.1}%",
                 cur.len(),
                 groups.len(),
                 accepted.iter().filter(|&&a| a).count(),
@@ -461,9 +463,10 @@ pub(crate) fn build_dag_observed(
         // scheduling) and translate output corners to global ids.
         let base0 = dag.vs.len() as u32;
         let mut staged: Vec<Option<Vec<MatTri>>> = Vec::with_capacity(results.len());
-        let mut coverage: Vec<Option<(usize, f32)>> = Vec::with_capacity(results.len());
+        // Of each group, the error of leaving pieces out and which.
+        let mut thinned: Vec<(f32, Vec<u32>)> = Vec::with_capacity(results.len());
         for (res, &ok) in results.iter().zip(&accepted) {
-            coverage.push(res.coverage_tris);
+            thinned.push((res.thinned, res.left_out.clone()));
             if !ok {
                 staged.push(None);
                 continue;
@@ -496,7 +499,7 @@ pub(crate) fn build_dag_observed(
                         NewAttr::Bytes(b) => dag.vs.add_record(&b),
                     };
                     dag.vs
-                        .push_placed(nv.pos, record, pid, per_pid[&pid] > 1, nv.floating)
+                        .push_placed(nv.pos, record, pid, per_pid[&pid] > 1, nv.piece)
                 })
                 .collect();
             staged.push(Some(
@@ -547,9 +550,9 @@ pub(crate) fn build_dag_observed(
                         let i = *v as usize;
                         let vs = &mut dag.vs;
                         vs.seam[i] = true;
-                        let (pos, pid, floating) = (vs.pos[i], vs.pid[i], vs.floating[i]);
+                        let (pos, pid, piece) = (vs.pos[i], vs.pid[i], vs.piece[i]);
                         let record = vs.add_record(&record);
-                        *v = vs.push_placed(pos, record, pid, true, floating);
+                        *v = vs.push_placed(pos, record, pid, true, piece);
                     }
                 }
             }
@@ -608,7 +611,7 @@ pub(crate) fn build_dag_observed(
                 v.dedup();
                 v
             };
-        let measured: Vec<Option<Measured>> = groups
+        let mut measured: Vec<Option<Measured>> = groups
             .par_iter()
             .zip(parts.par_iter())
             .zip(inputs.par_iter())
@@ -619,6 +622,15 @@ pub(crate) fn build_dag_observed(
                     .iter()
                     .flat_map(|&c| dag.clusters[c as usize].refs.iter().copied())
                     .collect();
+                // A piece left out is no longer what the group is measured against: its
+                // error says what that changed.
+                let (error, left_out) = &thinned[group];
+                if !left_out.is_empty() {
+                    owned.retain(|&i| {
+                        let v = original[i as usize][0];
+                        left_out.binary_search(&dag.vs.piece[v as usize]).is_err()
+                    });
+                }
                 owned.sort_unstable();
                 let mut claimed: Vec<u32> = members
                     .iter()
@@ -667,12 +679,10 @@ pub(crate) fn build_dag_observed(
                     })
                     .collect();
                 let piece_tris: Vec<&[[u32; 3]]> = pieces.iter().map(|p| p.0.as_slice()).collect();
-                // What the group's error is at least; anything for a coverage
-                // error, which measures nothing.
-                let enough = match coverage[group] {
-                    Some(_) => f32::INFINITY,
-                    None => spheres[group].map_or(0.0, |(sphere, child)| child.max(floor_of(sphere))),
-                };
+                // What the group's error is at least.
+                let enough = spheres[group]
+                    .map_or(0.0, |(sphere, child)| child.max(floor_of(sphere)))
+                    .max(*error);
                 Some(measure(
                     &original,
                     Region {
@@ -682,19 +692,40 @@ pub(crate) fn build_dag_observed(
                     &piece_tris,
                     &neighbours,
                     &surface,
+                    &|v| {
+                        let kind = dag.vs.kind(v);
+                        kind.small.then(|| (dag.vs.piece[v as usize], kind.size))
+                    },
                     free,
                     enough,
                 ))
             })
             .collect();
 
+        // The parents of a group have at least its error, so one far beyond what it
+        // was simplified to spoils all above it. It waits for the next level, among
+        // other neighbours; but not when no group is better. Only of leaves and stems:
+        // a solid has no part that can go missing, and waiting costs it triangles.
+        let beyond: Vec<bool> = measured
+            .iter()
+            .zip(&reference)
+            .zip(&inputs)
+            .map(|((m, &(r, _)), input)| {
+                input.iter().any(|t| dag.vs.kind(t.v[0]).outlined) && m.as_ref().is_some_and(|m| m.position.max(m.shading) > BEYOND * GROWTH * r * relax)
+            })
+            .collect();
+        if measured.iter().zip(&beyond).any(|(m, &beyond)| m.is_some() && !beyond) {
+            for (m, _) in measured.iter_mut().zip(&beyond).filter(|x| *x.1) {
+                *m = None;
+            }
+        }
         done(Stage::Measure);
         let mut next: Vec<u32> = Vec::with_capacity(cur.len());
-        for ((((members, pieces), meas), cov), sphere) in groups
+        for ((((members, pieces), meas), (thinned, _)), sphere) in groups
             .into_iter()
             .zip(parts)
             .zip(measured)
-            .zip(coverage)
+            .zip(thinned)
             .zip(spheres)
         {
             let (Some(pieces), Some(meas)) = (pieces, meas) else {
@@ -704,23 +735,15 @@ pub(crate) fn build_dag_observed(
             };
             let (sphere, child_err) = sphere.expect("a group with pieces has a sphere");
             let floor = floor_of(sphere);
-            let mut error = match cov {
-                Some((n, foot)) => {
-                    let spacing = sphere[3] * (4.18879 / n.max(1) as f32).cbrt();
-                    child_err
-                        .max(COVERAGE_FOOTPRINT * foot)
-                        .max(COVERAGE_FACTOR * spacing)
-                        .max(floor)
-                }
-                // The measured two-sided deviation from the original surface
-                // (position, and normal/uv in the same unit) is the stored
-                // error: a bound on what swapping this group in changes, with
-                // nothing relaxed for density (the runtime controls overdraw
-                // per tile instead). It already contains everything earlier
-                // levels changed, so it is combined with the children's error
-                // by max, only to keep the DAG monotone.
-                None => child_err.max(meas.position).max(meas.shading).max(floor),
-            };
+            // The measured two-sided deviation from the original surface
+            // (position, and normal/uv in the same unit) is the stored
+            // error: a bound on what swapping this group in changes, with
+            // nothing relaxed for density (the runtime controls overdraw
+            // per tile instead). It already contains everything earlier
+            // levels changed, so it is combined with the children's error
+            // by max, only to keep the DAG monotone. Pieces that were left out
+            // are not measured but count with their size (`thin`).
+            let mut error = child_err.max(meas.position).max(meas.shading).max(thinned).max(floor);
             if error <= child_err {
                 error = f32::from_bits(child_err.to_bits() + 1);
             }

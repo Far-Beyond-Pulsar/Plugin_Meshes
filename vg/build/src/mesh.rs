@@ -12,7 +12,8 @@ use std::fmt;
 
 use rayon::prelude::*;
 
-use crate::math::{pos_key, V3};
+use crate::math::{edge_key, pos_key, V3};
+use crate::widen::Piece;
 
 /// Indexed triangle mesh handed to the builder.
 pub struct MeshInput<'a> {
@@ -94,6 +95,22 @@ pub struct Tri {
     pub mat: u32,
 }
 
+/// What a connected piece of the source mesh may do in coarser levels.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PieceKind {
+    /// So small that it usually lies inside one group (a leaf, a stem).
+    pub small: bool,
+    /// Its open border is an outline of its own, not one another mesh may meet.
+    pub outlined: bool,
+    /// Of a small one, how large it looks across (`widen::Piece::size`).
+    pub size: f32,
+}
+
+/// A piece with a larger share of open edges than this is a leaf or frond cut
+/// out along its outline. Of a surface that merely ends somewhere (a wall, a
+/// piece of terrain) few edges are open.
+const OUTLINED: f32 = 0.1;
+
 /// Growing vertex table. Simplification appends the vertices it places; ids
 /// of existing vertices never change, so child clusters keep referring to the
 /// geometry they were built from.
@@ -113,9 +130,12 @@ pub struct VertexStore {
     pub pid: Vec<u32>,
     /// True if another vertex shares this position (attribute seam).
     pub seam: Vec<bool>,
-    /// Vertex belongs to a small connected piece of the source mesh (see
-    /// [`mark_floating`]); the flag follows the vertex up the DAG.
-    pub floating: Vec<bool>,
+    /// The connected piece of the source mesh the vertex belongs to, an index
+    /// into [`Self::pieces`] (see [`mark_pieces`]); follows it up the DAG.
+    pub piece: Vec<u32>,
+    pub pieces: Vec<PieceKind>,
+    /// Bounds of the source: nothing a coarser level places lies outside.
+    pub bounds: [V3; 2],
     pid_map: HashMap<[u32; 3], u32>,
     pid_first: Vec<u32>,
 }
@@ -130,7 +150,9 @@ impl VertexStore {
             stride,
             pid: Vec::new(),
             seam: Vec::new(),
-            floating: Vec::new(),
+            piece: Vec::new(),
+            pieces: Vec::new(),
+            bounds: [[f32::MIN; 3], [f32::MAX; 3]],
             pid_map: HashMap::new(),
             pid_first: Vec::new(),
         }
@@ -138,6 +160,15 @@ impl VertexStore {
 
     pub fn len(&self) -> usize {
         self.pos.len()
+    }
+
+    pub fn kind(&self, v: u32) -> PieceKind {
+        self.pieces.get(self.piece[v as usize] as usize).copied().unwrap_or_default()
+    }
+
+    /// `p`, or the nearest point to it inside the source's bounds.
+    pub fn inside(&self, p: V3) -> V3 {
+        std::array::from_fn(|k| p[k].max(self.bounds[0][k]).min(self.bounds[1][k]))
     }
     pub fn is_empty(&self) -> bool {
         self.pos.is_empty()
@@ -181,13 +212,13 @@ impl VertexStore {
 
     /// Append a vertex the builder placed, at position id `pid` (from
     /// [`Self::new_pid`]); `seam` when the position has several wedges.
-    pub fn push_placed(&mut self, pos: V3, attr: u32, pid: u32, seam: bool, floating: bool) -> u32 {
+    pub fn push_placed(&mut self, pos: V3, attr: u32, pid: u32, seam: bool, piece: u32) -> u32 {
         let id = self.pos.len() as u32;
         self.pos.push(pos);
         self.attr.push(attr);
         self.pid.push(pid);
         self.seam.push(seam);
-        self.floating.push(floating);
+        self.piece.push(piece);
         id
     }
 
@@ -202,7 +233,7 @@ impl VertexStore {
         self.attr.truncate(vertices);
         self.pid.truncate(vertices);
         self.seam.truncate(vertices);
-        self.floating.truncate(vertices);
+        self.piece.truncate(vertices);
         self.built.truncate(built);
         self.pid_first.truncate(pids);
     }
@@ -234,7 +265,7 @@ impl VertexStore {
         self.attr.push(attr);
         self.pid.push(pid);
         self.seam.push(seam);
-        self.floating.push(false);
+        self.piece.push(0);
         id
     }
 }
@@ -306,11 +337,11 @@ pub fn weld(mesh: &MeshInput) -> (VertexStore, Vec<Tri>) {
     (store, tris)
 }
 
-/// Source connected components (by position id) with at most
-/// `max_tris` triangles are "floating pieces" (needle/leaf cards, branch
-/// fragments): flag their vertices. Decided once on the source mesh so that a
-/// coarse level's small remainder of a big surface is never mistaken for one.
-pub fn mark_floating(vs: &mut VertexStore, tris: &[Tri], max_tris: usize) {
+/// Finds the source's connected pieces (by position id) and what kind they are;
+/// those with at most `max_tris` triangles are small. Decided once on the source
+/// mesh so that a coarse level's small remainder of a big surface is never
+/// mistaken for a small piece.
+pub fn mark_pieces(vs: &mut VertexStore, tris: &[Tri], max_tris: usize) {
     let np = vs.pid.iter().copied().max().map_or(0, |m| m as usize + 1);
     let mut parent: Vec<u32> = (0..np as u32).collect();
     fn find(p: &mut [u32], mut x: u32) -> u32 {
@@ -320,23 +351,70 @@ pub fn mark_floating(vs: &mut VertexStore, tris: &[Tri], max_tris: usize) {
         }
         x
     }
+    let mut edges: Vec<u64> = Vec::with_capacity(tris.len() * 3);
+    let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
     for t in tris {
-        let a = find(&mut parent, vs.pid[t.v[0] as usize]);
+        let p = t.v.map(|v| vs.pid[v as usize]);
+        let a = find(&mut parent, p[0]);
         for k in 1..3 {
             let a = find(&mut parent, a);
-            let b = find(&mut parent, vs.pid[t.v[k] as usize]);
+            let b = find(&mut parent, p[k]);
             if a != b {
                 parent[b as usize] = a;
             }
         }
+        for k in 0..3 {
+            edges.push(edge_key(p[k], p[(k + 1) % 3]));
+            let at = vs.pos[t.v[k] as usize];
+            for x in 0..3 {
+                lo[x] = lo[x].min(at[x]);
+                hi[x] = hi[x].max(at[x]);
+            }
+        }
     }
-    let mut size = vec![0u32; np];
-    for t in tris {
-        let r = find(&mut parent, vs.pid[t.v[0] as usize]);
-        size[r as usize] += 1;
-    }
+    vs.bounds = [lo, hi];
+    edges.par_sort_unstable();
+    let mut index = vec![u32::MAX; np];
+    let mut count: Vec<[u32; 3]> = Vec::new();
+    let mut of = |parent: &mut [u32], pid: u32, count: &mut Vec<[u32; 3]>| {
+        let at = &mut index[find(parent, pid) as usize];
+        if *at == u32::MAX {
+            *at = count.len() as u32;
+            count.push([0; 3]);
+        }
+        *at
+    };
     for i in 0..vs.len() {
-        let r = find(&mut parent, vs.pid[i]);
-        vs.floating[i] = size[r as usize] as usize <= max_tris && size[r as usize] > 0;
+        vs.piece[i] = of(&mut parent, vs.pid[i], &mut count);
     }
+    for t in tris {
+        count[vs.piece[t.v[0] as usize] as usize][0] += 1;
+    }
+    for uses in edges.chunk_by(|a, b| a == b) {
+        let c = &mut count[of(&mut parent, uses[0] as u32, &mut Vec::new()) as usize];
+        c[1] += 1;
+        c[2] += u32::from(uses.len() == 1);
+    }
+    let mut small: Vec<Vec<[u32; 3]>> = vec![Vec::new(); count.len()];
+    for t in tris {
+        let piece = vs.piece[t.v[0] as usize] as usize;
+        if count[piece][0] as usize <= max_tris {
+            small[piece].push(t.v);
+        }
+    }
+    vs.pieces = count
+        .par_iter()
+        .zip(&small)
+        .map(|(&[tris, edges, open], own)| {
+            let small = tris > 0 && tris as usize <= max_tris;
+            let size = if small {
+                let pos = own.iter().flatten().map(|&v| (vs.pid[v as usize], vs.pos[v as usize])).collect();
+                let own = own.iter().map(|t| t.map(|v| vs.pid[v as usize])).collect();
+                Piece::of(own, &pos, &|_| false).size()
+            } else {
+                0.0
+            };
+            PieceKind { small, outlined: small || open as f32 > OUTLINED * edges as f32, size }
+        })
+        .collect();
 }

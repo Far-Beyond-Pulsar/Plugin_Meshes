@@ -575,3 +575,84 @@ fn floating_twigs_collapse_with_distance() {
     }
     assert!(s[2] * 20 < s[0], "twigs must coarsen with distance: {s:?}");
 }
+
+/// A low patch of clover: bent leaves of about a centimetre, one in three with a thin
+/// upright stem beside it, on a patch a hundred times as wide as a leaf.
+fn clover(leaves: usize) -> TestMesh {
+    let mut r = Rng(23);
+    let (mut p, mut idx): (Vec<[f32; 3]>, Vec<u32>) = (Vec::new(), Vec::new());
+    for leaf in 0..leaves {
+        let at = [r.f() * 1.2, 0.08 + 0.05 * r.f(), r.f() * 1.2];
+        let turn = r.f() * std::f32::consts::TAU;
+        let b = p.len() as u32;
+        p.push(at);
+        for k in 0..8 {
+            let a = turn + k as f32 * std::f32::consts::TAU / 8.0;
+            let reach = 0.006 * (1.0 + 0.3 * (2.0 * a).cos());
+            p.push([at[0] + reach * a.cos(), at[1] - 0.002 * (k % 2) as f32, at[2] + reach * a.sin()]);
+        }
+        for k in 0..8 {
+            idx.extend([b, b + 1 + k, b + 1 + (k + 1) % 8]);
+        }
+        if leaf % 3 == 0 {
+            // A three-sided tube from the ground.
+            let b = p.len() as u32;
+            for ring in 0..4 {
+                for k in 0..3 {
+                    let a = k as f32 * std::f32::consts::TAU / 3.0;
+                    let y = 0.02 * ring as f32;
+                    p.push([at[0] + 0.0004 * a.cos() + 0.1 * y, y, at[2] + 0.0004 * a.sin()]);
+                }
+            }
+            for ring in 0..3 {
+                for k in 0..3 {
+                    let (c, d) = (b + 3 * ring + k, b + 3 * ring + (k + 1) % 3);
+                    idx.extend([c, d, d + 3, c, d + 3, c + 3]);
+                }
+            }
+        }
+    }
+    let n = idx.len() / 3;
+    let attributes = attrs(&p);
+    TestMesh { positions: p, attributes, stride: 12, indices: idx, mats: vec![0; n] }
+}
+
+/// Leaves that stand for others grow, stems first across; neither may leave the box of
+/// the mesh, whatever its shape: a stem that did stood out of the plants as a pole.
+#[test]
+fn every_level_stays_inside_the_mesh() {
+    for mesh in [clover(6_000), twigs(3_000, 1.0, 0.06, 5)] {
+        let dag = build_dag(&mesh.input()).unwrap();
+        let span: [(f32, f32); 3] = std::array::from_fn(|k| {
+            let all = mesh.positions.iter().map(|p| p[k]);
+            (all.clone().fold(f32::MAX, f32::min), all.fold(f32::MIN, f32::max))
+        });
+        for c in &dag.clusters {
+            for v in c.tris.iter().flatten() {
+                let p = dag.vs.pos[*v as usize];
+                for k in 0..3 {
+                    let (lo, hi) = span[k];
+                    let give = 1e-5 * (hi - lo);
+                    assert!((lo - give..=hi + give).contains(&p[k]), "level {}: {p:?}", c.level);
+                }
+            }
+        }
+    }
+}
+
+/// Once a leaf is under a pixel, twice the distance needs about a quarter of the
+/// triangles: over three doublings, far less than the eighth that halving gives.
+#[test]
+fn small_leaves_have_middle_levels() {
+    let mesh = clover(12_000);
+    let bytes = build_vgeo(&mesh.input(), &BuildOptions::default()).unwrap();
+    let r = VgeoReader::parse(&bytes).unwrap();
+    let scale = 1080.0 / (2.0 * (60f32.to_radians() * 0.5).tan());
+    // Leaves are 1.2 cm: 2, 1, 0.5, 0.25 and 0.125 px across.
+    let s: Vec<usize> = [2.0f32, 1.0, 0.5, 0.25, 0.125]
+        .iter()
+        .map(|px| selected(&r, 0.012 * scale / px, 0.85))
+        .collect();
+    println!("selected {s:?} of {}", mesh.tri_count());
+    assert!(s[4] * 30 < s[1], "{s:?}");
+}

@@ -35,6 +35,7 @@ mod reader;
 mod charts;
 mod explain;
 mod simplify;
+mod thin;
 mod widen;
 // meshopt's C++ allocator on wasm32 (no C++ standard library there).
 #[cfg(target_arch = "wasm32")]
