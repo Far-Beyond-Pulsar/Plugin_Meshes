@@ -1005,7 +1005,9 @@ impl WorldRayScene {
         entity: Entity,
     ) {
         let entry = self.entry(world, mirror, store, skins, entity);
-        if let Some(Entry { state: Ok(next), .. }) = &entry
+        if let Some(Entry {
+            state: Ok(next), ..
+        }) = &entry
             && matches!(next.key, BlasKey::Posed { .. })
         {
             let built = self.want_posed(next);
@@ -1198,11 +1200,12 @@ impl WorldRayScene {
                 blas.state = BlasState::Failed;
                 continue;
             };
-            let segments = skinned_segments(&skin, skins.buffer(), index_pool, first_index, sections);
+            let segments =
+                skinned_segments(&skin, skins.buffer(), index_pool, first_index, sections);
             // It never changes, so it is compacted as a static mesh's is.
-            let result = self
-                .blas
-                .build(blas.id, encoder, segments, helio_core::Movability::Static);
+            let result =
+                self.blas
+                    .build(blas.id, encoder, segments, helio_core::Movability::Static);
             blas.state = match result {
                 Ok(_) => BlasState::Built,
                 Err(error) => {
@@ -2532,7 +2535,8 @@ impl WorldRayScene {
                 .blases
                 .iter()
                 .filter(|(key, b)| {
-                    b.state == BlasState::Queued && !matches!(key, BlasKey::Skinned { .. } | BlasKey::Posed { .. })
+                    b.state == BlasState::Queued
+                        && !matches!(key, BlasKey::Skinned { .. } | BlasKey::Posed { .. })
                 })
                 .count(),
             failed: self
