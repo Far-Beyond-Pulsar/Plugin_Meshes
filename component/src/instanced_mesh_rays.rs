@@ -258,42 +258,68 @@ impl NearInstances {
 }
 
 /// The instances that look largest from `eye`, of those `traces` keeps,
-/// at most [`RaySets::most`]. Whole
-/// cells are taken, the largest-looking first, so only their records are read: twice as
-/// many as are kept, for a cell can be wide and near with most of its records far off.
+/// at most [`RaySets::most`]. Whole cells are read, those first that may hold the
+/// largest-looking, until no cell left can hold one larger than the last one kept: a
+/// cell around the eye promises more than its small pieces hold, and thousands of those
+/// come before the cell of a cliff that shades everything.
 fn nearest(sets: &RaySets, eye: DVec3, traces: &impl Fn(f64, f64) -> bool) -> Vec<NearInstance> {
     let mut cells: Vec<(f64, usize, usize)> = Vec::new();
     for (at, set) in sets.sets.iter().enumerate() {
-        let farthest = Vec3::from_slice(&set.bounds).length() + set.bounds[3];
+        let offset = Vec3::from_slice(&set.bounds).length();
         let stretch = stretch_of(set.object);
         let reaches = set.placements.reach.read().unwrap_or_else(|p| p.into_inner()).clone();
         for (cell_at, (cell, reach)) in set.placements.cells().iter().zip(&reaches).enumerate() {
             let (min, max) = (Vec3::from(cell.min).as_dvec3(), Vec3::from(cell.max).as_dvec3());
-            // The largest piece a cell may hold, as near as its box is.
-            let radius = f64::from(Vec3::from(*reach).length() * farthest) * stretch;
+            // The largest piece a cell may hold, and how near its middle may be: a piece's
+            // middle lies off its position, and the cell's box holds the positions.
+            let reach = f64::from(Vec3::from(*reach).length()) * stretch;
+            let radius = f64::from(set.bounds[3]) * reach;
             let center = set.object.transform_point3((min + max) * 0.5);
-            let distance = (center.distance(eye) - (max - min).length() * 0.5 * stretch).max(0.0);
+            let around = (max - min).length() * 0.5 * stretch + f64::from(offset) * reach;
+            let distance = (center.distance(eye) - around).max(0.0);
             if traces(distance, radius) && (set.draw_distance <= 0.0 || distance < f64::from(set.draw_distance)) {
                 cells.push((radius / distance.max(1.0), at, cell_at));
             }
         }
     }
     cells.sort_by(|a, b| b.0.total_cmp(&a.0).then((a.1, a.2).cmp(&(b.1, b.2))));
-    let all = cells.len();
-    let (mut held, mut taken) = (0, 0);
-    for (_, set, cell) in &cells {
-        if held >= 2 * sets.most {
+    let mut found: Vec<(f64, NearInstance)> = Vec::new();
+    let (mut taken, mut dropped) = (0, false);
+    while taken < cells.len() {
+        let full = found.len() >= sets.most;
+        if full && found.last().is_none_or(|smallest| cells[taken].0 <= smallest.0) {
             break;
         }
-        held += sets.sets[*set].placements.cells()[*cell].count as usize;
-        taken += 1;
+        let (first, mut held) = (taken, 0);
+        while taken < cells.len() && held < 2 * sets.most {
+            let (_, set, cell) = cells[taken];
+            held += sets.sets[set].placements.cells()[cell].count as usize;
+            taken += 1;
+        }
+        // By set and place in the file: one open file, read forwards.
+        cells[first..taken].sort_by_key(|(_, set, cell)| (*set, *cell));
+        read_cells(sets, &cells[first..taken], eye, traces, &mut found);
+        // Stable: the same eye gives the same list.
+        found.sort_by(|a, b| b.0.total_cmp(&a.0));
+        dropped |= found.len() > sets.most;
+        found.truncate(sets.most);
     }
-    cells.truncate(taken);
-    // By set and place in the file: one open file, read forwards.
-    cells.sort_by_key(|(_, set, cell)| (*set, *cell));
-    let mut found = Vec::with_capacity(held);
+    sets.beyond.store(dropped || taken < cells.len(), Ordering::Relaxed);
+    sets.traced.store(found.len(), Ordering::Relaxed);
+    found.into_iter().map(|(_, near)| near).collect()
+}
+
+/// Adds the instances of `cells` (bound, set, cell) that `traces` keeps to `found`, each
+/// with how large it looks from `eye`.
+fn read_cells(
+    sets: &RaySets,
+    cells: &[(f64, usize, usize)],
+    eye: DVec3,
+    traces: &impl Fn(f64, f64) -> bool,
+    found: &mut Vec<(f64, NearInstance)>,
+) {
     let mut open = None;
-    for (_, at, cell) in cells {
+    for &(_, at, cell) in cells {
         let set = &sets.sets[at];
         let placements = &set.placements;
         if open.as_ref().is_none_or(|(path, _)| *path != &placements.path) {
@@ -317,12 +343,6 @@ fn nearest(sets: &RaySets, eye: DVec3, traces: &impl Fn(f64, f64) -> bool) -> Ve
             }
         }
     }
-    // Stable: the same eye gives the same list.
-    found.sort_by(|a, b| b.0.total_cmp(&a.0));
-    sets.beyond.store(all > taken || found.len() > sets.most, Ordering::Relaxed);
-    found.truncate(sets.most);
-    sets.traced.store(found.len(), Ordering::Relaxed);
-    found.into_iter().map(|(_, near)| near).collect()
 }
 
 /// A bound on how much `m` lengthens a vector.
@@ -382,6 +402,54 @@ mod tests {
         assert!(farthest < 200.0, "the ones around the eye: {farthest}");
         sets.most = 100;
         assert_eq!(nearest(&sets, eye, &|_, _| true).len(), 100);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Thousands of small pieces around the eye, in cells tens of metres wide, and one large
+    /// piece far behind them: it looks larger than any of them, though each cell around the
+    /// eye might hold a piece right at it.
+    #[test]
+    fn a_large_instance_far_off_is_traced_before_small_ones_around_the_eye() {
+        let dir = std::env::temp_dir().join(format!("pulsar_ray_sets_large_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("large.meshinstances");
+        let at = |position, size: f32| {
+            MeshInstanceRecord::new(position, [[size, 0.0, 0.0], [0.0, size, 0.0], [0.0, 0.0, size]], 0).unwrap()
+        };
+        let pebbles = (0..40_000).map(|i| at([(i % 200) as f32 * 4.0, 0.0, (i / 200) as f32 * 4.0], 0.5)).collect();
+        let mut file = [("pebble".to_owned(), pebbles), ("cliff".to_owned(), vec![at([402.0, 0.0, 582.0], 60.0)])];
+        write_mesh_instances(&mut std::fs::File::create(&path).unwrap(), &mut file).unwrap();
+        let index = Arc::new(MeshInstanceIndex::read(&mut std::fs::File::open(&path).unwrap()).unwrap());
+        let of = |set: usize, size: f32| RaySet {
+            placements: Arc::new(Placements {
+                path: path.clone(),
+                index: index.clone(),
+                set,
+                reach: vec![[size; 3]; index.sets[set].cells.len()].into(),
+                mesh: Default::default(),
+            }),
+            mesh: Entity::DANGLING,
+            object: DMat4::IDENTITY,
+            bounds: [0.0, 0.0, 0.0, 1.0],
+            draw_distance: 0.0,
+        };
+        let pebbles_first = index.sets[0].name == "pebble";
+        let sizes = if pebbles_first { [0.5, 60.0] } else { [60.0, 0.5] };
+        let sets = RaySets {
+            revision: 1,
+            most: 256,
+            beyond: AtomicBool::default(),
+            traced: AtomicUsize::default(),
+            sets: vec![of(0, sizes[0]), of(1, sizes[1])],
+        };
+        let eye = DVec3::new(402.0, 1.0, 402.0);
+        let near = nearest(&sets, eye, &|_, _| true);
+        assert_eq!(near.len(), 256);
+        assert!(near[0].world.w_axis.z == 582.0, "the cliff looks largest");
+        // And the pebbles kept are the nearest ones: 255 of a 4 m grid lie within 36 m.
+        let farthest = near[1..].iter().map(|n| n.world.w_axis.truncate().distance(eye)).fold(0.0, f64::max);
+        assert!(farthest < 40.0, "{farthest}");
+        assert!(sets.beyond.load(Ordering::Relaxed));
         let _ = std::fs::remove_dir_all(dir);
     }
 
