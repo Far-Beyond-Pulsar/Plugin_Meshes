@@ -14,7 +14,7 @@ use crate::look::{Compare, Pieces, Tab};
 use crate::model::{Model, Picture, DISTANCES};
 use crate::words;
 
-const TABS: [(Tab, &str); 2] = [(Tab::Viewport, "Viewport"), (Tab::Atlas, "Atlas")];
+const TABS: [(Tab, &str); 2] = [(Tab::Viewport, "Clade.Tab.Viewport"), (Tab::Atlas, "Clade.Tab.Atlas")];
 
 impl CladeEditor {
     pub(crate) fn centre(&mut self, model: &Arc<Model>, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -30,7 +30,7 @@ impl CladeEditor {
 
     fn tabs(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let atlas = self.look.tab == Tab::Atlas;
-        let labels = TABS.map(|(_, label)| (Some(label.into()), false)).to_vec();
+        let labels = TABS.map(|(_, label)| (Some(rust_i18n::t!(label).to_string().into()), false)).to_vec();
         TabBar::new("clade-tabs")
             .mini()
             .flex_none()
@@ -39,7 +39,7 @@ impl CladeEditor {
                 let tab = TABS[*picked].0;
                 this.act(cx, |look, _| look.tab = tab);
             }))
-            .build_tabs(TABS.len(), labels, |i, _, _| TabButton::new(TABS[i].1))
+            .build_tabs(TABS.len(), labels, |i, _, _| TabButton::new(rust_i18n::t!(TABS[i].1).to_string()))
             .when(atlas, |bar| bar.suffix(self.atlas_tools(cx)))
     }
 
@@ -52,7 +52,7 @@ impl CladeEditor {
             .gap_3()
             .items_center()
             .child(
-                ButtonGroup::new("clade-pieces").outline().xsmall().children(Pieces::ALL.map(|pieces| Button::new(pieces.label()).label(pieces.label()).selected(pieces == shown))).on_click(cx.listener(
+                ButtonGroup::new("clade-pieces").outline().xsmall().children(Pieces::ALL.map(|pieces| Button::new(pieces.key()).label(pieces.label()).selected(pieces == shown))).on_click(cx.listener(
                     |this, picked: &Vec<usize>, _, cx| {
                         if let Some(pieces) = picked.first().and_then(|&i| Pieces::ALL.get(i)) {
                             this.act(cx, |look, _| look.pieces = *pieces);
@@ -60,7 +60,7 @@ impl CladeEditor {
                     },
                 )),
             )
-            .child(h_flex().gap_2().items_center().text_xs().text_color(cx.theme().muted_foreground).child("Size").child(div().w(px(110.0)).child(Slider::new(&self.tile_size))))
+            .child(h_flex().gap_2().items_center().text_xs().text_color(cx.theme().muted_foreground).child(rust_i18n::t!("Clade.Centre.TileSize").to_string()).child(div().w(px(110.0)).child(Slider::new(&self.tile_size))))
     }
 
     fn viewport_page(&mut self, model: &Arc<Model>, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -75,7 +75,7 @@ impl CladeEditor {
         });
         let (original, clade) = self.labels(model, compare);
         let second_left = if compare == Compare::SideBySide { Some(relative(0.5)) } else { None };
-        let key = |color: Hsla, text: &'static str| h_flex().gap_1p5().items_center().child(div().size_2p5().rounded_sm().bg(color)).child(text);
+        let key = |color: Hsla, text: String| h_flex().gap_1p5().items_center().child(div().size_2p5().rounded_sm().bg(color)).child(text);
         div()
             .relative()
             .size_full()
@@ -84,7 +84,7 @@ impl CladeEditor {
             .children(viewport)
             .children(difference)
             .when(!drawn && compare != Compare::Difference, |page| {
-                page.child(v_flex().size_full().items_center().justify_center().px_6().text_center().text_color(theme.muted_foreground).child("Open the project this plant is in to see it drawn here."))
+                page.child(v_flex().size_full().items_center().justify_center().px_6().text_center().text_color(theme.muted_foreground).child(rust_i18n::t!("Clade.Centre.NoProject").to_string()))
             })
             .children(original.map(|(title, detail)| div().absolute().top_3().left_3().child(label("label-original", title, detail, cx))))
             .children(clade.map(|(title, detail)| {
@@ -94,7 +94,7 @@ impl CladeEditor {
                     None => at.right_3(),
                 }
             }))
-            .when(drawn, |page| page.child(div().absolute().bottom_2().left_3().text_xs().text_color(theme.muted_foreground).child(if compare.draws_original() && compare.draws_clade() { "Drag to turn both trees" } else { "Drag to turn the tree" })))
+            .when(drawn, |page| page.child(div().absolute().bottom_2().left_3().text_xs().text_color(theme.muted_foreground).child(if compare.draws_original() && compare.draws_clade() { rust_i18n::t!("Clade.Centre.TurnBoth").to_string() } else { rust_i18n::t!("Clade.Centre.TurnOne").to_string() })))
             .when(compare == Compare::Difference, |page| {
                 page.child(
                     h_flex()
@@ -109,8 +109,8 @@ impl CladeEditor {
                         .border_color(theme.border)
                         .bg(theme.background.opacity(0.88))
                         .text_xs()
-                        .child(key(theme.red, "Missing in Clade"))
-                        .child(key(theme.blue, "Added by Clade")),
+                        .child(key(theme.red, rust_i18n::t!("Clade.Centre.Missing").to_string()))
+                        .child(key(theme.blue, rust_i18n::t!("Clade.Centre.Added").to_string())),
                 )
             })
     }
@@ -118,14 +118,14 @@ impl CladeEditor {
     /// The titles over the original's pane and the Clade's, with what each draws.
     pub(crate) fn labels(&self, model: &Model, compare: Compare) -> (Option<(String, String)>, Option<(String, String)>) {
         let at = &model.at[self.look.distance];
-        let original = model.original.as_ref().filter(|_| compare.draws_original()).map(|o| ("Original mesh".to_string(), words::triangles(o.triangles)));
+        let original = model.original.as_ref().filter(|_| compare.draws_original()).map(|o| (rust_i18n::t!("Clade.Centre.OriginalMesh").to_string(), words::triangles(o.triangles)));
         let only = self.look.block(model).filter(|_| self.look.only);
         let clade = if compare == Compare::Difference {
-            Some(("Difference".to_string(), model.matches[self.look.distance].map_or_else(|| "Comparing the outlines".to_string(), |m| format!("{} of the outline matches", words::percent(m.outline)))))
+            Some((rust_i18n::t!("Clade.Mode.Difference").to_string(), model.matches[self.look.distance].map_or_else(|| rust_i18n::t!("Clade.Centre.Comparing").to_string(), |m| rust_i18n::t!("Clade.Centre.OutlineMatches", share = words::percent(m.outline)).to_string())))
         } else {
             compare.draws_clade().then(|| match only {
                 Some(block) => (model.blocks[block].name.clone(), words::triangles(at.triangles[block])),
-                None => (format!("Clade at {}", words::metres(self.look.metres())), words::triangles(at.total())),
+                None => (rust_i18n::t!("Clade.Centre.CladeAt", at = words::metres(self.look.metres())).to_string(), words::triangles(at.total())),
             })
         };
         (original, clade)
@@ -160,13 +160,13 @@ impl CladeEditor {
                     h_flex()
                         .justify_between()
                         .gap_1()
-                        .child(div().min_w_0().truncate().child(format!("{} away", words::metres(metres))))
+                        .child(div().min_w_0().truncate().child(rust_i18n::t!("Clade.Centre.Away", distance = words::metres(metres)).to_string()))
                         .children(factor.map(|(text, heavier)| div().flex_none().font_semibold().text_color(if heavier { theme.danger } else { theme.success }).child(text))),
                 )
                 .child(v_flex().gap(px(3.0)).children(original.map(|o| bar(o, theme.muted_foreground.opacity(0.6)))).child(bar(clade, if heavier { theme.danger } else { theme.foreground })))
                 .child(div().truncate().text_xs().text_color(theme.muted_foreground).child(match original {
-                    Some(o) => format!("{} of {}", words::short(clade), words::short(o)),
-                    None => format!("{} triangles", words::short(clade)),
+                    Some(o) => rust_i18n::t!("Clade.Words.Of", part = words::short(clade), whole = words::short(o)).to_string(),
+                    None => rust_i18n::t!("Clade.Count.Triangles", n = words::short(clade)).to_string(),
                 }))
         });
         v_flex()
@@ -178,7 +178,7 @@ impl CladeEditor {
             .border_t_1()
             .border_color(theme.border)
             .child(div().font_semibold().child(words::verdict(self.look.metres(), model.at[self.look.distance].total(), original)))
-            .child(div().text_xs().text_color(theme.muted_foreground).child(if original.is_some() { "Grey is the original mesh, the bar below it is the Clade. Pick a distance to look from there." } else { "Pick a distance to look from there." }))
+            .child(div().text_xs().text_color(theme.muted_foreground).child(if original.is_some() { rust_i18n::t!("Clade.Centre.BarsHint").to_string() } else { rust_i18n::t!("Clade.Centre.PickHint").to_string() }))
             .child(h_flex().w_full().mt_2().gap_2().children(cards))
     }
 }

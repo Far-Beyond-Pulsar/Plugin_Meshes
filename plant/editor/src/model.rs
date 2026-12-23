@@ -209,7 +209,7 @@ pub fn build(doc: &Document) -> Option<Model> {
                     mesh,
                     block: b,
                     leaf,
-                    name: format!("{} {number}", if leaf { "Leaf" } else { "Twig" }),
+                    name: if leaf { rust_i18n::t!("Clade.Name.Leaf", number = number).to_string() } else { rust_i18n::t!("Clade.Name.Twig", number = number).to_string() },
                     copies,
                     size: size(mesh),
                     levels: chain.iter().enumerate().map(|(n, l)| Level { triangles: l.proto.tris.len() as u64, used_from: used_from(Some(l), n, scale) }).collect(),
@@ -334,10 +334,11 @@ fn name_blocks(blocks: &mut [Block], height: f32) {
     let mut seen = [0; 2];
     for b in blocks {
         b.name = match kind(b) {
-            2 => "Trunk and limbs".into(),
+            2 => rust_i18n::t!("Clade.Name.Trunk").to_string(),
             k => {
                 seen[k as usize] += 1;
-                format!("{} {}", if k == 0 { "Leafy branch" } else { "Bare branch" }, letter(seen[k as usize] - 1))
+                let letter = letter(seen[k as usize] - 1);
+                if k == 0 { rust_i18n::t!("Clade.Name.LeafyBranch", letter = letter).to_string() } else { rust_i18n::t!("Clade.Name.BareBranch", letter = letter).to_string() }
             }
         };
     }
@@ -390,40 +391,52 @@ pub fn measure(model: &Model, doc: &Document) -> Model {
 fn concerns(model: &Model, doc: &Document, covered: &[f32]) -> Vec<Concern> {
     let last = DISTANCES.len() - 1;
     let mut out: Vec<(f32, Concern)> = Vec::new();
-    let mut add = |weight: f32, serious: bool, title: &str, detail: String, show: Show| out.push((weight, Concern { serious, title: title.into(), detail, show }));
+    let mut add = |weight: f32, serious: bool, title: String, detail: String, show: Show| out.push((weight, Concern { serious, title, detail, show }));
 
     let Some(cooked) = &doc.cooked else {
-        add(1.0, true, "Not built yet", "The tree is drawn at full detail at every distance until it is built.".into(), Show::Distance(0));
+        add(1.0, true, rust_i18n::t!("Clade.Build.Missing").to_string(), rust_i18n::t!("Clade.Concern.NotBuilt").to_string(), Show::Distance(0));
         return out.into_iter().map(|(_, c)| c).collect();
     };
     let stale = cooked.freshness == Freshness::Stale || doc.composed.as_ref().is_some_and(|c| c.freshness == Freshness::Stale);
     if stale {
-        add(f32::MAX, true, "Out of date", "The tree or the way it is built changed since. Rebuild to see the current one.".into(), Show::Distance(0));
+        add(f32::MAX, true, rust_i18n::t!("Clade.Build.OutOfDate").to_string(), rust_i18n::t!("Clade.Concern.Changed").to_string(), Show::Distance(0));
     }
     if let Some(original) = &model.original {
         let times = |d: usize| model.at[d].total() as f32 / original.triangles.max(1) as f32;
         let worst = (0..=last).max_by(|&a, &b| times(a).total_cmp(&times(b))).unwrap_or(0);
         if times(worst) > 1.05 {
             let far = times(last);
-            let tail = if far > 0.95 { format!(", and no lighter even at {:.0} m", DISTANCES[last]) } else { format!("; {far:.1} times at {:.0} m", DISTANCES[last]) };
-            add(times(worst), times(worst) >= 1.5 || far > 0.95, "Heavier than the original", format!("Up to {:.1} times the triangles{tail}.", times(worst)), Show::Distance(worst));
+            let up_to = format!("{:.1}", times(worst));
+            let at = format!("{:.0}", DISTANCES[last]);
+            let detail = if far > 0.95 {
+                rust_i18n::t!("Clade.Concern.HeavierNoLighter", times = up_to, at = at).to_string()
+            } else {
+                rust_i18n::t!("Clade.Concern.HeavierFar", times = up_to, far = format!("{far:.1}"), at = at).to_string()
+            };
+            add(times(worst), times(worst) >= 1.5 || far > 0.95, rust_i18n::t!("Clade.Concern.Heavier").to_string(), detail, Show::Distance(worst));
         }
         if let Some((d, m)) = model.matches.iter().enumerate().filter_map(|(d, m)| Some((d, (*m)?))).min_by(|a, b| a.1.outline.total_cmp(&b.1.outline))
             && m.outline < LOW_OUTLINE
         {
-            add(1.0 - m.outline, m.outline < 0.65, "Shape differs from the original", format!("Only {:.0}% of the outline is the same at {:.0} m.", m.outline * 100.0, DISTANCES[d]), Show::Distance(d));
+            add(1.0 - m.outline, m.outline < 0.65, rust_i18n::t!("Clade.Concern.Shape").to_string(), rust_i18n::t!("Clade.Concern.ShapeDetail", share = format!("{:.0}", m.outline * 100.0), at = format!("{:.0}", DISTANCES[d])).to_string(), Show::Distance(d));
         }
         if let Some((d, m)) = model.matches.iter().enumerate().filter_map(|(d, m)| Some((d, (*m)?))).max_by(|a, b| (a.1.area - 1.0).abs().total_cmp(&(b.1.area - 1.0).abs()))
             && (m.area - 1.0).abs() > 0.1
         {
-            let (title, word) = if m.area > 1.0 { ("Fuller than the original", "more") } else { ("Thinner than the original", "less") };
-            add((m.area - 1.0).abs(), (m.area - 1.0).abs() > 0.25, title, format!("It covers {:.0}% {word} area at {:.0} m.", (m.area - 1.0).abs() * 100.0, DISTANCES[d]), Show::Distance(d));
+            let share = format!("{:.0}", (m.area - 1.0).abs() * 100.0);
+            let at = format!("{:.0}", DISTANCES[d]);
+            let (title, detail) = if m.area > 1.0 {
+                (rust_i18n::t!("Clade.Concern.Fuller").to_string(), rust_i18n::t!("Clade.Concern.MoreArea", share = share, at = at).to_string())
+            } else {
+                (rust_i18n::t!("Clade.Concern.Thinner").to_string(), rust_i18n::t!("Clade.Concern.LessArea", share = share, at = at).to_string())
+            };
+            add((m.area - 1.0).abs(), (m.area - 1.0).abs() > 0.25, title, detail, Show::Distance(d));
         }
     }
     if let Some(composed) = &doc.composed
         && composed.plant.proxy.is_none()
     {
-        add(0.5, false, "No far-away version", "There is no cheap version of the whole tree yet.".into(), Show::Distance(last));
+        add(0.5, false, rust_i18n::t!("Clade.Concern.NoFar").to_string(), rust_i18n::t!("Clade.Concern.NoFarDetail").to_string(), Show::Distance(last));
     }
     let far = model.at[last].total().max(1) as f32;
     for (b, (block, &pixels)) in model.blocks.iter().zip(covered).enumerate() {
@@ -432,17 +445,17 @@ fn concerns(model: &Model, doc: &Document, covered: &[f32]) -> Vec<Concern> {
         // seen), in a block that is much of what the plant draws there.
         let share = model.at[last].triangles[b] as f32 / far;
         if simplest.triangles as f32 > 2.0 * pixels.max(1.0) && share >= HEAVY_SHARE {
-            let detail = format!("Its simplest form still has {} triangles, and it is {:.0}% of what the tree draws at {:.0} m.", group(simplest.triangles), share * 100.0, DISTANCES[last]);
-            add(0.4 * share, false, &format!("{} stops simplifying early", block.name), detail, Show::Block(b));
+            let detail = rust_i18n::t!("Clade.Concern.SimplestDetail", triangles = group(simplest.triangles), share = format!("{:.0}", share * 100.0), at = format!("{:.0}", DISTANCES[last])).to_string();
+            add(0.4 * share, false, rust_i18n::t!("Clade.Concern.StopsEarly", name = block.name).to_string(), detail, Show::Block(b));
         }
     }
     for problem in &doc.problems {
         // "file: reason". Whatever is built from the source is written again by a rebuild, which "Out of date" asks for.
         let file = problem.split_once(": ").map_or(problem.as_str(), |(file, _)| file);
         if file.ends_with(helio_clade_format::source::EXTENSION) {
-            add(3.0, true, "The source does not read", problem.clone(), Show::Distance(0));
+            add(3.0, true, rust_i18n::t!("Clade.Concern.SourceUnread").to_string(), problem.clone(), Show::Distance(0));
         } else if !stale {
-            add(1.9, true, "A built file does not read", format!("{file} is damaged or from another version. Rebuild to write it again."), Show::Distance(0));
+            add(1.9, true, rust_i18n::t!("Clade.Concern.BuiltUnread").to_string(), rust_i18n::t!("Clade.Concern.BuiltUnreadDetail", file = file).to_string(), Show::Distance(0));
         }
     }
     out.sort_by(|a, b| b.1.serious.cmp(&a.1.serious).then(b.0.total_cmp(&a.0)));
