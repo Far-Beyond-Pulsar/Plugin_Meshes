@@ -28,7 +28,7 @@ use helio_vg_format::testing::dequantize;
 use helio_vg_format::*;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{Arc, mpsc};
 
 /// What each proxy vertex carries besides its position.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,12 +74,19 @@ impl ProxyOptions {
     pub const DEFAULT_LARGEST_ERROR: f32 = 0.02;
 
     fn within(relative_error: f32, vertices: ProxyVertexData) -> Self {
-        Self { relative_error, largest_error: f32::INFINITY, vertices }
+        Self {
+            relative_error,
+            largest_error: f32::INFINITY,
+            vertices,
+        }
     }
 
     /// The same cut, never more than `error` (the asset's units) off.
     pub fn at_most(self, error: f32) -> Self {
-        Self { largest_error: error.max(f32::MIN_POSITIVE), ..self }
+        Self {
+            largest_error: error.max(f32::MIN_POSITIVE),
+            ..self
+        }
     }
 
     /// One proxy per asset for a scene's TLAS, at most `relative_error` of
@@ -165,10 +172,10 @@ fn largest_finite_parent_error(nodes: &[GpuHierarchyNode]) -> f32 {
     m
 }
 
-/// Bounding radius of an asset: of its root cut's vertices (the root cut
+/// Bounding sphere of an asset: of its root cut's vertices (the root cut
 /// covers the whole asset and lives in the small, always-resident root
 /// pages; the hierarchy's spheres nest loosely, several times too big).
-fn root_cut_radius(source: &dyn VgeoSource, quant: &GpuAssetQuant) -> Result<f32, String> {
+fn root_cut_sphere(source: &dyn VgeoSource, quant: &GpuAssetQuant) -> Result<[f32; 4], String> {
     let mut points = Vec::new();
     for page_id in source.root_pages() {
         let bytes = source.read_page(page_id)?;
@@ -184,11 +191,13 @@ fn root_cut_radius(source: &dyn VgeoSource, quant: &GpuAssetQuant) -> Result<f32
                 .map(bytemuck::pod_read_unaligned)
                 .ok_or_else(|| format!("proxy: page {page_id} cluster {local} out of range"))?;
             if c.flags & GpuCluster::FLAG_ROOT != 0 {
-                points.extend(decode_cluster(&bytes, &c, quant, ProxyVertexData::Positions)?.positions);
+                points.extend(
+                    decode_cluster(&bytes, &c, quant, ProxyVertexData::Positions)?.positions,
+                );
             }
         }
     }
-    Ok(bounding_sphere(&points)[3])
+    Ok(bounding_sphere(&points))
 }
 
 /// Build the proxy of one asset. Reads every page once; run it on a worker
@@ -201,7 +210,7 @@ pub fn build_proxy(
     let header = source.header();
     let quant = source.quant();
     let nodes = source.hierarchy()?;
-    let radius = root_cut_radius(source, &quant)?;
+    let radius = root_cut_sphere(source, &quant)?[3];
     // Just above the root's error at most: the root cut (roots' parents are
     // infinite), which is the one cut of an asset with a single level.
     let top = largest_finite_parent_error(&nodes) * 1.0001;
@@ -312,6 +321,8 @@ const COARSER_STEPS: usize = 6;
 /// All steps of a [`CutTable`]: the finest is under 0.1 mm on an asset of
 /// 500 m radius.
 const CUT_STEPS: usize = 30;
+/// The steps whose [`CutStep::cover`] is measured: down to about 0.1 % of the radius.
+const COVERED_STEPS: usize = COARSER_STEPS + 5;
 
 /// One counted cut of a [`CutTable`].
 #[repr(C)]
@@ -322,6 +333,9 @@ struct CutStep {
     surface_error: f32,
     /// Its surface area; zero where not measured ([`CutTable::area_at`]).
     area: f32,
+    /// What its silhouettes cover, as a share of the original's ([`Silhouettes`]); zero past
+    /// [`COVERED_STEPS`].
+    cover: f32,
 }
 
 /// What the cuts of an asset hold, by their error, so which one to keep can
@@ -414,21 +428,116 @@ impl CutTable {
             })
             .map_or(reference, |step| self.step_error(step))
     }
+
+    /// `error`, or where its cut (the counted one next finer) covers less than
+    /// `share` of what the original does, the coarsest finer step that covers
+    /// it; the finest measured one where none does. Thin stems simplified
+    /// within the error can still be gone. Area does not tell them from a
+    /// rock whose fine roughness was smoothed, which covers all it did.
+    pub fn error_covering(&self, error: f32, share: f32) -> f32 {
+        let Some(first) = self.step_within(error).filter(|&step| step < COVERED_STEPS) else {
+            return error;
+        };
+        let step = (first..COVERED_STEPS)
+            .find(|&step| self.steps[step].cover >= share)
+            .unwrap_or(COVERED_STEPS - 1);
+        if step == first {
+            error
+        } else {
+            self.step_error(step)
+        }
+    }
+}
+
+/// What several cuts of an asset cover, seen from three sides: per pixel of
+/// each view, a bit for every cut that has something there.
+struct Silhouettes {
+    origin: [f32; 3],
+    pixels_per_unit: f32,
+    views: [Vec<u16>; 3],
+}
+
+impl Silhouettes {
+    /// Pixels along a side: one is half the reference error, so what the
+    /// error allows to move does not matter and what is lost does.
+    const SIDE: usize = 512;
+
+    /// Views of what `sphere` holds, with a margin for coarse cuts.
+    fn new(sphere: [f32; 4]) -> Self {
+        let half = 1.2 * sphere[3].max(f32::MIN_POSITIVE);
+        Self {
+            origin: std::array::from_fn(|a| sphere[a] - half),
+            pixels_per_unit: Self::SIDE as f32 / (2.0 * half),
+            views: std::array::from_fn(|_| vec![0; Self::SIDE * Self::SIDE]),
+        }
+    }
+
+    /// Draw a triangle for the cuts of `bits`.
+    fn add(&mut self, corners: [[f32; 3]; 3], bits: u16) {
+        let at = corners.map(|p| -> [f32; 3] {
+            // Pixel centres are at whole numbers.
+            std::array::from_fn(|a| (p[a] - self.origin[a]) * self.pixels_per_unit - 0.5)
+        });
+        for (axis, view) in self.views.iter_mut().enumerate() {
+            let [a, b, c] = at.map(|p| [p[(axis + 1) % 3], p[(axis + 2) % 3]]);
+            let range = |k: usize| {
+                let first = a[k].min(b[k]).min(c[k]).ceil().max(0.0);
+                let last = a[k]
+                    .max(b[k])
+                    .max(c[k])
+                    .floor()
+                    .min((Self::SIDE - 1) as f32);
+                (first <= last).then_some(first as usize..=last as usize)
+            };
+            let (Some(columns), Some(rows)) = (range(0), range(1)) else {
+                continue;
+            };
+            let side = |p: [f32; 2], q: [f32; 2], x: f32, y: f32| {
+                (q[0] - p[0]) * (y - p[1]) - (q[1] - p[1]) * (x - p[0])
+            };
+            if side(a, b, c[0], c[1]) == 0.0 {
+                continue;
+            }
+            for row in rows {
+                for column in columns.clone() {
+                    let (x, y) = (column as f32, row as f32);
+                    let sides = [side(a, b, x, y), side(b, c, x, y), side(c, a, x, y)];
+                    if sides.iter().all(|&s| s >= 0.0) || sides.iter().all(|&s| s <= 0.0) {
+                        view[row * Self::SIDE + column] |= bits;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Pixels the cut of `bit` covers, all views together.
+    fn covered(&self, bit: u16) -> usize {
+        self.views
+            .iter()
+            .flatten()
+            .filter(|&&pixel| pixel & bit != 0)
+            .count()
+    }
 }
 
 /// Measure the cuts of one asset ([`CutTable`]). Reads every page once and
-/// decodes only the clusters of cuts near [`CutTable::REFERENCE`] or coarser;
-/// run it on a worker thread and keep the result.
+/// decodes the original's clusters and those of cuts near
+/// [`CutTable::REFERENCE`] or coarser; run it on a worker thread and keep the
+/// result.
 pub fn measure_cuts(
     source: &dyn VgeoSource,
     cancel: Option<&AtomicBool>,
 ) -> Result<CutTable, String> {
     let header = source.header();
     let quant = source.quant();
+    let sphere = root_cut_sphere(source, &quant)?;
     let mut table = CutTable {
-        radius: root_cut_radius(source, &quant)?,
+        radius: sphere[3],
         ..CutTable::default()
     };
+    let mut silhouettes = Silhouettes::new(sphere);
+    // The bit of the original in them; the steps have theirs below it.
+    const ORIGINAL: u16 = 1 << COVERED_STEPS;
     // The coarser steps, the reference and two finer ones.
     let measured = COARSER_STEPS + 3;
     // As `build_proxy`: no cut is coarser than the root's.
@@ -454,10 +563,12 @@ pub fn measure_cuts(
                 .get(co..co + std::mem::size_of::<GpuCluster>())
                 .map(bytemuck::pod_read_unaligned)
                 .ok_or_else(|| format!("proxy: page {page_id} cluster {local} out of range"))?;
+            let mut covers = 0;
             if c.flags & GpuCluster::FLAG_LEAF != 0 {
                 table.source_triangles += c.tri_count();
+                covers |= ORIGINAL;
             }
-            let mut area = None;
+            let mut in_area = false;
             for (step, &error) in errors.iter().enumerate() {
                 if !(c.self_error <= error && error < c.parent_error) {
                     continue;
@@ -465,18 +576,37 @@ pub fn measure_cuts(
                 let counted = &mut table.steps[step];
                 counted.triangles += c.tri_count();
                 counted.surface_error = counted.surface_error.max(c.self_error);
-                if step < measured {
-                    if area.is_none() {
-                        let d = decode_cluster(&bytes, &c, &quant, ProxyVertexData::Positions)?;
-                        area = Some(surface_area(&d));
+                in_area |= step < measured;
+                if step < COVERED_STEPS {
+                    covers |= 1 << step;
+                }
+            }
+            if covers == 0 {
+                continue;
+            }
+            let d = decode_cluster(&bytes, &c, &quant, ProxyVertexData::Positions)?;
+            for t in &d.tris {
+                silhouettes.add(t.map(|i| d.positions[i as usize]), covers);
+            }
+            if in_area {
+                let area = surface_area(&d);
+                for (step, total) in areas.iter_mut().enumerate().take(measured) {
+                    if covers & 1 << step != 0 {
+                        *total += area;
                     }
-                    areas[step] += area.unwrap_or_default();
                 }
             }
         }
     }
     for (step, area) in table.steps.iter_mut().zip(areas) {
         step.area = area as f32;
+    }
+    let original = silhouettes.covered(ORIGINAL);
+    for (bit, step) in table.steps.iter_mut().enumerate().take(COVERED_STEPS) {
+        step.cover = match original {
+            0 => 1.0,
+            all => silhouettes.covered(1 << bit) as f32 / all as f32,
+        };
     }
     Ok(table)
 }
@@ -840,4 +970,71 @@ pub fn proxy_key(content: [u64; 2]) -> u64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^ (z >> 31)
+}
+
+#[cfg(test)]
+mod cover_tests {
+    use super::*;
+
+    fn quad(view: &mut Silhouettes, min: [f32; 2], max: [f32; 2], bits: u16) {
+        let p = |x: f32, y: f32| [x, y, 0.0];
+        let [a, b, c, d] = [
+            p(min[0], min[1]),
+            p(max[0], min[1]),
+            p(max[0], max[1]),
+            p(min[0], max[1]),
+        ];
+        view.add([a, b, c], bits);
+        // Facing the other way counts as well.
+        view.add([a, d, c], bits);
+    }
+
+    /// Each cut covers its own part, whichever way its triangles face.
+    #[test]
+    fn silhouettes_tell_the_cuts_apart() {
+        let mut view = Silhouettes::new([0.0, 0.0, 0.0, 1.0]);
+        quad(&mut view, [-0.6, -0.6], [0.6, 0.6], 1);
+        quad(&mut view, [-0.6, -0.6], [0.6, 0.0], 2);
+        quad(&mut view, [-0.6, -0.6], [0.6, 0.0], 2);
+        let whole = (Silhouettes::SIDE * Silhouettes::SIDE) as f32;
+        assert!((view.covered(1) as f32 / whole - 0.25).abs() < 0.005);
+        assert!((view.covered(2) as f32 / whole - 0.125).abs() < 0.005);
+        assert_eq!(view.covered(4), 0);
+        // Outside the views, and edge on in all of them.
+        view.add([[9.0; 3], [9.0, 8.0, 9.0], [8.0, 9.0, 9.0]], 4);
+        view.add([[0.0; 3], [0.5; 3], [0.2; 3]], 4);
+        assert_eq!(view.covered(4), 0);
+    }
+
+    fn table(covers: [f32; 5]) -> CutTable {
+        let mut table = CutTable {
+            radius: 10.0,
+            ..CutTable::default()
+        };
+        for (step, cover) in table.steps[COARSER_STEPS..].iter_mut().zip(covers) {
+            step.cover = cover;
+        }
+        table
+    }
+
+    /// A copy gets finer only where it lost cover, and only as far as it needs.
+    #[test]
+    fn a_cut_that_lost_cover_is_made_finer() {
+        let steps = |table: &CutTable, error: f32| {
+            let got = table.error_covering(error, 0.9);
+            ((error / got).ln() / CutTable::RATIO.ln()).round() as i32
+        };
+        assert_eq!(
+            table([0.95, 0.97, 1.0, 1.0, 1.0]).error_covering(0.1, 0.9),
+            0.1
+        );
+        assert_eq!(steps(&table([0.8, 0.88, 0.93, 1.0, 1.0]), 0.1), 2);
+        assert_eq!(
+            steps(&table([0.1, 0.2, 0.3, 0.4, 0.5]), 0.1),
+            4,
+            "the finest measured"
+        );
+        // Finer than anything measured: what was asked for.
+        assert_eq!(table([0.0; 5]).error_covering(0.001, 0.9), 0.001);
+    }
 }

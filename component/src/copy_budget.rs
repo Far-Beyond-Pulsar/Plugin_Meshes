@@ -1,8 +1,10 @@
 //! How exact each virtual-geometry mesh's simple copy is (its fallback, what shadows and rays see:
 //! `crate::virtual_geometry_host`), decided for all of them under one amount of memory.
 //!
-//! **Floor.** No copy is coarser than its share of the mesh's radius says, whatever the memory. A mesh
-//! asset may set its own share, which then stands. [`CopySettings::coarsest`] lowers the floor of the
+//! **Floor.** No copy is coarser than its share of the mesh's radius says, whatever the memory, nor so
+//! coarse that it covers less than [`KEPT_COVER`] of what the mesh does: vines and roots can lose stems
+//! within the error, and their shadows with them. A mesh asset may set its own share, which then
+//! stands. [`CopySettings::coarsest`] lowers the floor of the
 //! others, as far as the copy keeps its surface ([`KEPT_AREA`]): the error does not see leaves and
 //! slats that simplifying has dropped.
 //!
@@ -24,6 +26,10 @@ use helio_vg_stream::CutTable;
 
 /// The share of the ordinary copy's surface a coarser one must keep.
 const KEPT_AREA: f32 = 0.8;
+
+/// The share of the mesh's silhouettes the ordinary copy must cover. Of 644 meshes of a forest level
+/// 9 did not at 1 % of their radius, and take 28 MiB more so that they do (calculated).
+const KEPT_COVER: f32 = 0.9;
 
 /// What copies may take over their floors where the project names no limit.
 pub const AUTOMATIC_EXTRA: u64 = 256 << 20;
@@ -67,7 +73,7 @@ pub fn floor_error(table: &CutTable, own: Option<f32>, relative: f32, coarsest: 
     if let Some(own) = own {
         return own * table.radius;
     }
-    let ordinary = relative * table.radius;
+    let ordinary = table.error_covering(relative * table.radius, KEPT_COVER);
     if coarsest > relative {
         table.coarsest_keeping(ordinary, coarsest * table.radius, KEPT_AREA)
     } else {
@@ -397,6 +403,51 @@ mod tests {
         assert_eq!(ladder(&own, 0.02, 1.0).len(), 1);
         assert_eq!([0.9, 1.0, 1.1, 300.0].map(scale_step), [1.0, 1.0, 2.0, 512.0]);
         assert_eq!([0.0, f32::NAN].map(scale_step), [1.0, 1.0]);
+    }
+
+    /// Loose twigs that got wider and fewer still cover what they did, so their copy is no finer for
+    /// it. (`helio_vg_stream` tests what happens to one that lost cover.)
+    #[test]
+    fn twigs_that_keep_their_cover_cost_nothing_more() {
+        // Curved ribbons 8 mm wide and 0.3 m long, in a cube of 4 m.
+        let (mut positions, mut indices) = (Vec::new(), Vec::new());
+        let mut seed = 7u32;
+        let mut random = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / (1 << 24) as f32
+        };
+        for _ in 0..400 {
+            let at: [f32; 3] = std::array::from_fn(|_| 4.0 * random());
+            let turn = std::f32::consts::TAU * random();
+            let first = positions.len() as u32;
+            for i in 0..=12u32 {
+                let t = i as f32 / 12.0;
+                let bend = 0.04 * (std::f32::consts::PI * t).sin();
+                for side in [-0.004, 0.004] {
+                    let (x, z) = (0.3 * t, bend + side);
+                    positions.push([
+                        at[0] + x * turn.cos() - z * turn.sin(),
+                        at[1] + 0.1 * t,
+                        at[2] + x * turn.sin() + z * turn.cos(),
+                    ]);
+                }
+            }
+            for a in (0..12).map(|i| first + 2 * i) {
+                indices.extend_from_slice(&[a, a + 1, a + 2, a + 2, a + 1, a + 3]);
+            }
+        }
+        let input = MeshInput {
+            positions: &positions,
+            attributes: &[],
+            attribute_stride: 0,
+            indices: &indices,
+            tri_material: &[],
+        };
+        let source = VgeoBytes::new(build_vgeo(&input, &BuildOptions::default()).expect("build"))
+            .expect("a vgeo");
+        let cuts = known(&source, None, 0.0);
+        assert!(cuts.table.triangles_at(cuts.floor) * 2 < cuts.table.source_triangles);
+        assert_eq!(cuts.floor, 0.01 * cuts.table.radius);
     }
 
     /// A coarser floor is taken only as far as allowed, and never finer than the ordinary one.
