@@ -245,6 +245,7 @@ fn generate_tangents(
             ));
             convert_vertex(&v, flip_uv_y)
         },
+        |v| (v.tangent, v.bitangent_sign().to_bits()),
     );
 }
 

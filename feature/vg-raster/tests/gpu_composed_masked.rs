@@ -106,10 +106,22 @@ fn quad() -> (Vec<[f32; 3]>, Vec<[f32; 2]>, Vec<[u8; 3]>) {
     (pos, uv, tris)
 }
 
-/// Covered pixels of the quad drawn through the masked hardware raster: a two-sided, not
-/// alpha-tested material (a leaf), its base colour an opaque white texture, read through the
+/// How the quad's material and triangles face.
+#[derive(Clone, Copy, Debug)]
+struct Sides {
+    two_sided: bool,
+    /// The triangles wind clockwise from the camera: their back faces.
+    back: bool,
+    /// The object's transform mirrors x, so the raster turns the winding round again.
+    mirrored: bool,
+}
+
+const TWO_SIDED: Sides = Sides { two_sided: true, back: false, mirrored: false };
+
+/// Covered pixels of the quad drawn through the masked hardware raster: a not alpha-tested
+/// material (a leaf), its base colour an opaque white texture, read through the
 /// texture data (`texture_data`) or the row's own slot.
-fn covered(g: &Gpu, composed: bool, texture_data: bool, masked: bool, first: u32) -> usize {
+fn covered(g: &Gpu, composed: bool, texture_data: bool, masked: bool, first: u32, sides: Sides) -> usize {
     let binding = MaterialBindingConfig::for_device(&g.device);
     let white = g.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("white"),
@@ -138,7 +150,7 @@ fn covered(g: &Gpu, composed: bool, texture_data: bool, masked: bool, first: u32
     }
     material[12] = 0;
     material[13..17].copy_from_slice(&[u32::MAX; 4]);
-    material[18] = helio_mats::FLAG_DOUBLE_SIDED | if texture_data { helio_mats::FLAG_TEXTURE_DATA } else { 0 };
+    material[18] = if sides.two_sided { helio_mats::FLAG_DOUBLE_SIDED } else { 0 } | if texture_data { helio_mats::FLAG_TEXTURE_DATA } else { 0 };
     // The texture data row: base colour slot 0, identity transform, the derived cutoff.
     let mut tex_data = [0u32; 88];
     tex_data[4..8].copy_from_slice(&[0.0f32.to_bits(), 0.0f32.to_bits(), 1.0f32.to_bits(), 1.0f32.to_bits()]);
@@ -149,7 +161,12 @@ fn covered(g: &Gpu, composed: bool, texture_data: bool, masked: bool, first: u32
     }
 
     let mut pool = PagePool::default();
-    let (p, uv, t) = quad();
+    let (p, uv, mut t) = quad();
+    if sides.back {
+        for tri in &mut t {
+            tri.swap(1, 2);
+        }
+    }
     let index = if composed {
         pool.push_with_parts(&p, &t, 0, 0, 0, &vec![0u8; p.len()])
     } else {
@@ -171,7 +188,8 @@ fn covered(g: &Gpu, composed: bool, texture_data: bool, masked: bool, first: u32
     // The object row: identity transform, material slot 0 (word 2); a composed one also names its
     // part rows and ranks.
     let mut row = [0u32; 60];
-    for (k, v) in Mat4::IDENTITY.to_cols_array().iter().enumerate() {
+    let mirror = glam::Vec3::new(if sides.mirrored { -1.0 } else { 1.0 }, 1.0, 1.0);
+    for (k, v) in Mat4::from_scale(mirror).to_cols_array().iter().enumerate() {
         row[4 + k] = v.to_bits();
     }
     row[ROW_PARTS_WORD as usize] = 0;
@@ -274,10 +292,41 @@ fn a_full_cluster_of_a_composed_instance_draws_through_the_masked_and_opaque_ras
     for masked in [true, false] {
         for composed in [false, true] {
             for (texture_data, first) in [(false, 0), (true, 0), (true, 3 << 20), (true, 6 << 20)] {
-                let n = covered(&g, composed, texture_data, masked, first);
+                let n = covered(&g, composed, texture_data, masked, first, TWO_SIDED);
                 let case = format!("masked {masked}, composed {composed}, texture data {texture_data}, first row {first}");
                 eprintln!("{case}: {n} of {full} pixels");
                 assert!(n > full * 9 / 10, "{case}: only {n} of {full} pixels drawn");
+            }
+        }
+    }
+}
+
+/// Sidedness is the material's, plain and composed, through both hardware rasters: one-sided draws
+/// its front faces and none of its back faces (a mirrored object's front is still its front),
+/// two-sided draws both. The opaque pipelines take one-sided surfaces only (the cull sends
+/// two-sided ones to the masked bins).
+#[test]
+fn a_one_sided_leaf_is_drawn_from_its_front_only_plain_and_composed() {
+    let Some(g) = gpu() else { return };
+    let full = (W * H) as usize;
+    for composed in [false, true] {
+        for masked in [true, false] {
+            for two_sided in [false, true] {
+                if two_sided && !masked {
+                    continue;
+                }
+                for mirrored in [false, true] {
+                    for back in [false, true] {
+                        let sides = Sides { two_sided, back, mirrored };
+                        let n = covered(&g, composed, false, masked, 0, sides);
+                        let case = format!("masked {masked}, composed {composed}, {sides:?}");
+                        if back && !two_sided {
+                            assert_eq!(n, 0, "{case}: a back face is drawn");
+                        } else {
+                            assert!(n > full * 9 / 10, "{case}: only {n} of {full} pixels drawn");
+                        }
+                    }
+                }
             }
         }
     }
