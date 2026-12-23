@@ -1373,6 +1373,47 @@ fn cut_outs_stop_rays_only_where_their_alpha_passes() {
     assert!((second - 0.5).abs() < 0.1, "{second}");
 }
 
+/// A ray that crossed more cut-outs than it tests is not blocked by that: 18 cards, a quarter of each
+/// leaves, crossed through their holes let three quarters past each of the last two. An occlusion ray
+/// is dimmed by that much, a nearest ray stops that often and else reaches the floor.
+#[test]
+fn a_ray_past_many_holes_is_dimmed_by_what_the_rest_cover() {
+    let Some(gpu) = gpu() else { return };
+    const CARDS: usize = 18;
+    let mut quads: Vec<Quad> = (0..CARDS)
+        .map(|k| Quad {
+            flags: RAY_INSTANCE_MASKED | RAY_INSTANCE_TWO_SIDED,
+            transform: Mat4::from_translation(Vec3::new(0.0, 0.0, 0.05 * k as f32)),
+            ..Default::default()
+        })
+        .collect();
+    let texture = alpha_texture(gpu, 64, |x, _| if x < 16 { 255 } else { 0 });
+    let through = 0.75_f32.powi(2);
+    let rays: Vec<SceneRay> = (0..4096)
+        .map(|k| ray(Vec3::new(0.2 + (k % 64) as f32 * 0.01, (k / 64) as f32 * 0.01, 3.0), Vec3::NEG_Z, 10.0, 0.0, MASK_ALL))
+        .collect();
+    let table = cut_out_materials(gpu, &quads, &texture);
+    let cards = scene(gpu, &quads);
+    let count = rays.len() as u32;
+    let dimmed = trace(gpu, RayClass::Occlusion, &rays, count, None, None, Some(&cards), Some(&table), 1);
+    for (k, hit) in dimmed.hits.iter().enumerate() {
+        assert!(hit.t <= 0.0, "ray {k} is blocked: {hit:?}");
+        let stopped = (hit.b & 1023) as f32 / 1023.0;
+        assert!((stopped - (1.0 - through)).abs() < 0.01, "ray {k}: {stopped} stopped");
+    }
+    quads.push(Quad {
+        material: 1,
+        transform: Mat4::from_translation(Vec3::new(0.0, 0.0, -1.0)),
+        ..Default::default()
+    });
+    let table = cut_out_materials(gpu, &quads, &texture);
+    let floored = scene(gpu, &quads);
+    let met = trace(gpu, RayClass::Nearest, &rays, count, None, None, Some(&floored), Some(&table), 1);
+    let floor = met.hits.iter().filter(|hit| (hit.t - 4.0).abs() < 1e-3).count() as f32 / count as f32;
+    eprintln!("{floor} of the rays reach the floor, {through} expected");
+    assert!((floor - through).abs() < 0.05, "{floor}");
+}
+
 /// The sheet's tint in [`occlusion_scene`].
 const SHEET_TINT: Vec3 = Vec3::new(0.5, 0.25, 1.0);
 

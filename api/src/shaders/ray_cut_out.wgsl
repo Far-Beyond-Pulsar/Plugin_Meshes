@@ -10,8 +10,10 @@
 // reader declares `mesh_ray_surface`'s storage under its names (`instances`
 // and the pools).
 
-// Cut-out candidates a ray tests at most (the cost bound in dense canopies);
-// any further one stops it, as a surface.
+// Cut-out candidates a ray tests at their hit at most (the cost bound in dense
+// canopies); of any further one it takes the material's mean coverage
+// (`cut_out_mean`): a leaf card is mostly holes, so a ray that crossed many has
+// not met a surface by that.
 const MAX_CUT_OUTS: u32 = 16u;
 
 // A hit's row of `instances`: its instance's first row (custom data) plus its
@@ -47,6 +49,17 @@ fn cut_out_shadow(c: RayIntersection, dir: vec3<f32>, width: f32, seed: u32) -> 
     return cut_out_test(c, dir, width, seed, true);
 }
 
+// The share of row `i`'s material that is there, on average: its alpha at the
+// coarsest mip. One material read and one texel, no triangle.
+fn cut_out_mean(i: u32) -> f32 {
+    return saturate(vga_alpha_level(vga_load(instances[i].material), vec2<f32>(0.5), 16.0));
+}
+
+// Candidate `c`'s own draw in [0, 1), from the ray's `seed`.
+fn cut_out_draw(c: RayIntersection, seed: u32) -> f32 {
+    return (f32(helio_pcg(seed ^ (c.primitive_index * 0x9e3779b9u) ^ (c.instance_index * 0x85ebca6bu)) >> 8u) + 0.5) / 16777216.0;
+}
+
 fn cut_out_test(c: RayIntersection, dir: vec3<f32>, width: f32, seed: u32, both_sides: bool) -> bool {
     let instance = instances[ray_row(c)];
     let t = ray_triangle(instance, c.primitive_index);
@@ -71,6 +84,6 @@ fn cut_out_test(c: RayIntersection, dir: vec3<f32>, width: f32, seed: u32, both_
     let footprint = max(width * width / slant, 1e-12);
     let lod = vga_lod_for_area(a, uv_area, area / footprint);
     let alpha = vga_alpha_level(a, uv[0] * b.x + uv[1] * b.y + uv[2] * b.z, lod);
-    let u = (f32(helio_pcg(seed ^ (c.primitive_index * 0x9e3779b9u) ^ (c.instance_index * 0x85ebca6bu)) >> 8u) + 0.5) / 16777216.0;
+    let u = cut_out_draw(c, seed);
     return alpha > 0.001 && alpha >= mix(a.cutoff, u, saturate(lod));
 }

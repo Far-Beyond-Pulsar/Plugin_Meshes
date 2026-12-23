@@ -20,6 +20,9 @@ const MESH_RAY_FIRST_HIT: u32 = 0x04u;
 // the device on a dispatch that runs too long. A ray that meets more is
 // stopped there and says so (`MeshRayThrough::cut`).
 const MESH_RAY_CANDIDATES: u32 = 1024u;
+// Light below this share of what a ray set out with is none: half a step of the
+// 10 bits an occlusion row holds (`scene_occlusion_at`).
+const MESH_RAY_NONE: f32 = 1.0 / 2048.0;
 const_assert MESH_RAY_CANDIDATES > MAX_CUT_OUTS;
 
 // Times a ray starts again past its own surface's copy, at most: a copy crosses
@@ -77,7 +80,7 @@ fn mesh_ray_other_space(ray: SceneRay, i: u32) -> bool {
 
 // The share of light that gets along a ray past the meshes, and how far along
 // it was stopped (the ray's length where it was not); `cut`: a bound stopped
-// it (`MESH_RAY_CANDIDATES`, `MAX_CUT_OUTS`), not a surface.
+// it (`MESH_RAY_CANDIDATES`), not a surface.
 struct MeshRayThrough {
     through: vec3<f32>,
     t: f32,
@@ -85,7 +88,8 @@ struct MeshRayThrough {
 }
 
 // None past an opaque mesh or a cut-out's surface (from either side:
-// `cut_out_shadow`), tinted by each sheet it crosses (its candidates;
+// `cut_out_shadow`; past MAX_CUT_OUTS of them, dimmed by what each covers on
+// average), tinted by each sheet it crosses (its candidates;
 // traversal order does not matter for a product). A ray tested by space
 // passes rows of another space, and its forced opaque triangles (no
 // transmission) stop it. Coarse volumes dim only a ray that asks for them
@@ -120,9 +124,14 @@ fn mesh_ray_through_from(ray: SceneRay, seed: u32, cull: vec2<u32>, drawn: f32) 
             if mesh_ray_own_copy(ray, sheet, drawn) { continue; }
             if is_cut_out(row) {
                 cut_outs++;
-                if cut_outs <= MAX_CUT_OUTS && !cut_out_shadow(sheet, ray.dir, scene_ray_footprint(ray, sheet.t), seed) { continue; }
+                if cut_outs <= MAX_CUT_OUTS {
+                    if !cut_out_shadow(sheet, ray.dir, scene_ray_footprint(ray, sheet.t), seed) { continue; }
+                } else {
+                    through *= 1.0 - cut_out_mean(row);
+                    if any(through > vec3<f32>(MESH_RAY_NONE)) { continue; }
+                }
                 rayQueryTerminate(&q);
-                return MeshRayThrough(vec3<f32>(0.0), sheet.t, cut_outs > MAX_CUT_OUTS);
+                return MeshRayThrough(vec3<f32>(0.0), sheet.t, false);
             }
             let known = row < arrayLength(&instances);
             if !volumes && known && (instances[row].flags & RAY_INSTANCE_VOLUME) != 0u { continue; }

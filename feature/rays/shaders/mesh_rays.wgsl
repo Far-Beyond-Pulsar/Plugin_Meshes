@@ -89,8 +89,10 @@ fn nearest_from(ray: SceneRay, cull: vec2<u32>, start: f32, reach: f32, seed: u3
     var q: ray_query;
     rayQueryInitialize(&q, acc_struct, RayDesc(select(0u, MESH_RAY_FORCE_NON_OPAQUE, by_space), cull.x, start, reach, ray.origin, ray.dir));
     var cut_outs = 0u;
+    var candidates = 0u;
     while rayQueryProceed(&q) {
         let candidate = rayQueryGetCandidateIntersection(&q);
+        candidates++;
         let row = ray_row(candidate);
         if by_space && mesh_ray_other_space(ray, row) { continue; }
         if mesh_ray_own_copy(ray, candidate, drawn) { continue; }
@@ -99,9 +101,14 @@ fn nearest_from(ray: SceneRay, cull: vec2<u32>, start: f32, reach: f32, seed: u3
             continue;
         }
         cut_outs++;
-        if cut_outs > MAX_CUT_OUTS || cut_out_surface(candidate, ray.dir, scene_ray_footprint(ray, candidate.t), seed) {
-            rayQueryConfirmIntersection(&q);
+        // Past the bound a card is there as often as it covers on average.
+        var there = false;
+        if cut_outs <= MAX_CUT_OUTS {
+            there = cut_out_surface(candidate, ray.dir, scene_ray_footprint(ray, candidate.t), seed);
+        } else {
+            there = candidates > MESH_RAY_CANDIDATES || cut_out_draw(candidate, seed) < cut_out_mean(row);
         }
+        if there { rayQueryConfirmIntersection(&q); }
     }
     return rayQueryGetCommittedIntersection(&q);
 }
