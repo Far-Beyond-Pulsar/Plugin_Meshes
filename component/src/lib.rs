@@ -85,6 +85,8 @@ pub mod instanced_mesh_pick;
 #[cfg(feature = "gpu")]
 mod instanced_mesh_rays;
 #[cfg(feature = "gpu")]
+pub mod instanced_mesh_settings;
+#[cfg(feature = "gpu")]
 mod lod_findings;
 pub mod mesh_cache;
 pub mod mesh_files;

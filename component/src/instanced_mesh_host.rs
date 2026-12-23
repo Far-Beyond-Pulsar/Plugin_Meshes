@@ -233,6 +233,18 @@ impl InstancedMeshHost {
         Box::new(InstancedMeshPublisher::new(device, Arc::clone(&self.pending)))
     }
 
+    /// Adds what the passes counted to the frame's statistics.
+    pub(crate) fn report(&self, stats: &helio_core::FrameStats) {
+        use helio_mesh_api::stats;
+        if self.sets.is_empty() {
+            return;
+        }
+        let report = self.link.report();
+        stats.add_named(stats::SET_INSTANCES_DRAWN, u64::from(report.drawn));
+        stats.add_named(stats::SET_CASTERS_LEFT_OUT, u64::from(report.shadow_left_out));
+        stats.add_named(stats::SET_CASTER_TEXELS, u64::from(report.shadow_texels));
+    }
+
     /// The sets as the ray-traced scene needs them.
     pub(crate) fn ray_sets(&self) -> Arc<RaySets> {
         Arc::clone(&self.rays)
@@ -263,6 +275,11 @@ impl InstancedMeshHost {
     pub(crate) fn sync(&mut self, scene: &SharedScene, owned: &OwnedGeometryHost, runtime: &VgRuntime) {
         let mut writes: Vec<(Entity, Write)> = Vec::new();
         let mut changed = false;
+        self.link.set_shadow_triangles(crate::instanced_mesh_settings::shadow_triangles(
+            &engine_backend::subsystems::render::helio_renderer::project_settings::resolved(
+                &crate::instanced_mesh_settings::MESH_INSTANCES,
+            ),
+        ));
         {
             let scene = scene.read();
             let world = &scene.world;
@@ -1012,8 +1029,11 @@ impl Findings {
                 "Small mesh instances cast no shadow: too many triangles",
                 format!(
                     "A shadow map would draw more triangles than its budget, so instances under {} of its texels, and \
-                     some up to four times as wide, are left out, the same ones every frame. Give the sets a draw distance or turn off their shadows.",
-                    report.shadow_texels
+                     some up to four times as wide, are left out, the same ones every frame: about {} in the fullest shadow \
+                     map. Give the sets a draw distance, turn off their shadows, or raise Shadow Triangles in the \
+                     project's Mesh Instances settings.",
+                    report.shadow_texels,
+                    report.shadow_left_out.next_power_of_two()
                 ),
                 String::new(),
             );

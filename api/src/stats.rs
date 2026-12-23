@@ -82,6 +82,13 @@ pub const VG_RAY_PROXY_BUDGET_BYTES: &str = "meshes.vg_ray_proxy_budget_bytes";
 /// Virtual-geometry ray proxies built at their error bound that the scene
 /// budget could not admit (their instances are not traced).
 pub const VG_RAY_PROXIES_OVER_BUDGET: &str = "meshes.vg_ray_proxies_over_budget";
+/// Instances of the mesh instance sets the last frame read back drew.
+pub const SET_INSTANCES_DRAWN: &str = "meshes.set_instances_drawn";
+/// Casters of the sets the shadow face that leaves most out leaves out to hold
+/// its triangle budget (`mesh_instances.shadow_triangles`), and the texels
+/// under which it leaves them out.
+pub const SET_CASTERS_LEFT_OUT: &str = "meshes.set_casters_left_out";
+pub const SET_CASTER_TEXELS: &str = "meshes.set_caster_texels";
 /// Bytes of the virtual-geometry fallbacks the engine world's meshes hold on
 /// the GPU (their classic stand-ins: drawn while virtual geometry is not,
 /// and by shadows and rays), and of the full classic geometry they replaced

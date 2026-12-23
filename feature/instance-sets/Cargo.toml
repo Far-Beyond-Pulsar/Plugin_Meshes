@@ -16,6 +16,7 @@ helio-mats = { workspace = true }
 helio-mesh-api = { workspace = true }
 helio-pass-gbuffer = { workspace = true }
 helio-pass-vg-cull = { workspace = true }
+log = { workspace = true }
 wgpu = { workspace = true }
 
 [dev-dependencies]

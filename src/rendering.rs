@@ -147,6 +147,12 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
             group: &meshes_component::mesh_tiling::MESH_TILES,
         },
     );
+    p.add(
+        pulsar_settings::project::rendering::SettingsGroupRegistration {
+            origin: p.origin(),
+            group: &meshes_component::instanced_mesh_settings::MESH_INSTANCES,
+        },
+    );
 
     // The project's `impostors` settings group.
     p.add(

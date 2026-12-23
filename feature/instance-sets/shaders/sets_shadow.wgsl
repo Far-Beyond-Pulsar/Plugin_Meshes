@@ -45,6 +45,7 @@ const W_TRIANGLES: u32 = 10u;
 const W_ENTRIES_ASKED: u32 = 11u;
 const W_LOST: u32 = 12u;
 const W_OVER_BUDGET: u32 = 13u;
+const W_LEFT_OUT: u32 = 14u;
 
 @group(0) @binding(0) var<uniform> params: Face;
 @group(0) @binding(1) var<storage, read> shadow_matrices: array<LightMatrix>;
@@ -119,7 +120,10 @@ fn cs_cells(@builtin(global_invocation_id) gid: vec3<u32>) {
     let world = mesh_set_box_under(m, local);
     if s.draw_distance > 0.0 && mesh_set_box_distance(world, params.eye) > s.draw_distance { return; }
     let widest = 2.0 * length(cell.reach) * length(max(abs(s.mesh_min), abs(s.mesh_max))) * mesh_set_stretch(m);
-    if too_small(widest, world.middle, length(world.half_size)) { return; }
+    if too_small(widest, world.middle, length(world.half_size)) {
+        if params.thinned != 0u { atomicAdd(&work[W_LEFT_OUT], cell.count); }
+        return;
+    }
     let slot = atomicAdd(&work[W_KEPT_CELLS], 1u);
     if slot < arrayLength(&kept_cells) { kept_cells[slot] = id; }
 }
@@ -155,7 +159,10 @@ fn cs_instances(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocati
     // among pieces of one size some go at a time, not all at once.
     var width = 2.0 * radius;
     if params.thinned != 0u { width *= 0.25 + 0.75 * f32(mesh_record_random(placed)) / 255.0; }
-    if too_small(width, world.middle, radius) { return; }
+    if too_small(width, world.middle, radius) {
+        if params.thinned != 0u { atomicAdd(&work[W_LEFT_OUT], 1u); }
+        return;
+    }
     let triangles = min(s.triangles / TRIANGLE_UNIT + 1u, 1u << 17u);
     if atomicLoad(&work[W_TRIANGLES]) >= params.triangles
         || atomicAdd(&work[W_TRIANGLES], triangles) >= params.triangles {

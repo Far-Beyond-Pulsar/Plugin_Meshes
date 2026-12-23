@@ -434,6 +434,7 @@ impl RenderHostPart for MeshesHostPart {
         let stats = renderer.frame_stats().clone();
         skins.report(&stats);
         self.impostors.report(&stats);
+        self.instanced.report(&stats);
         let geometry = self.virtual_geometry.geometry_bytes();
         stats.add_named(helio_mesh_api::stats::VG_FALLBACK_BYTES, geometry.fallback);
         stats.add_named(helio_mesh_api::stats::VG_CLASSIC_BYTES, geometry.classic);

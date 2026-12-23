@@ -158,6 +158,8 @@ pub struct MeshSetReport {
     pub shadow_lost: u32,
     /// Shadow-map texels under which a caster is left out to hold that budget; 0: it holds without.
     pub shadow_texels: u32,
+    /// Casters that leaves out of the face it leaves most out of.
+    pub shadow_left_out: u32,
 }
 
 #[derive(Default)]
@@ -165,6 +167,7 @@ struct Link {
     table: std::sync::Mutex<std::sync::Arc<MeshSetTable>>,
     report: std::sync::Mutex<MeshSetReport>,
     built_fading: std::sync::atomic::AtomicBool,
+    shadow_triangles: std::sync::atomic::AtomicU32,
 }
 
 /// Between the host that publishes the sets and the passes that draw them: a
@@ -179,6 +182,15 @@ impl MeshSetLink {
 
     pub fn table(&self) -> std::sync::Arc<MeshSetTable> {
         self.0.table.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// The most triangles the sets draw into one shadow face, in units of 64.
+    pub fn set_shadow_triangles(&self, units: u32) {
+        self.0.shadow_triangles.store(units, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn shadow_triangles(&self) -> u32 {
+        self.0.shadow_triangles.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// A graph is being built: whether its drawers have to be able to dissolve
