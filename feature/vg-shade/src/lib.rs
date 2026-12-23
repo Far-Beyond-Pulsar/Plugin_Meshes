@@ -943,6 +943,7 @@ impl VgShade {
                     format,
                     usage: wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 })
                 .create_view(&wgpu::TextureViewDescriptor::default())
         };
@@ -1109,6 +1110,7 @@ impl VgShade {
                     | wgpu::TextureUsages::TEXTURE_BINDING
                     | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         };
         self.pixel_program = Some(buf("VgShade pixel program"));

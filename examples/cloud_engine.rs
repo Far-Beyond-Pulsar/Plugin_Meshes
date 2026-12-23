@@ -11,9 +11,10 @@ use std::{
     time::Instant,
 };
 
-use egui_wgpu::{
-    Renderer as EguiRenderer, RendererOptions as EguiRendererOptions, ScreenDescriptor,
-};
+#[path = "egui_paint.rs"]
+mod egui_paint;
+
+use egui_paint::EguiPainter;
 use egui_winit::State as EguiState;
 use glam::Vec3;
 use helio::{Camera, Renderer, RendererBuilder, RendererConfig};
@@ -372,6 +373,7 @@ impl PerfOverlay {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = texture.create_view(&Default::default());
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -692,7 +694,7 @@ struct State {
     perf_overlay: PerfOverlay,
     egui_ctx: egui::Context,
     egui_state: EguiState,
-    egui_renderer: EguiRenderer,
+    egui_painter: EguiPainter,
     egui_wants_pointer: bool,
     // Kept alive (rather than dropped at the end of setup, its previous
     // behavior) specifically so there's a live World for the inspector
@@ -810,6 +812,7 @@ impl State {
             format: config.format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = texture.create_view(&Default::default());
         (texture, view)
@@ -838,6 +841,7 @@ impl State {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
@@ -999,7 +1003,7 @@ impl App {
             .formats
             .iter()
             .copied()
-            .find(wgpu::TextureFormat::is_srgb)
+            .find(wgpu::TextureFormat::has_srgb_suffix)
             .unwrap_or(caps.formats[0]);
         let size = window.inner_size();
         let config = wgpu::SurfaceConfiguration {
@@ -1341,6 +1345,7 @@ impl App {
                 format: wgpu::TextureFormat::Rgba16Float,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         };
         let volumes = [make_volume("Cloud volume A"), make_volume("Cloud volume B")];
@@ -1439,8 +1444,7 @@ impl App {
             window.theme(),
             None,
         );
-        let egui_renderer =
-            EguiRenderer::new(&device, config.format, EguiRendererOptions::default());
+        let egui_painter = EguiPainter::new(&device, config.format);
         State {
             window,
             surface,
@@ -1500,7 +1504,7 @@ impl App {
             perf_overlay,
             egui_ctx,
             egui_state,
-            egui_renderer,
+            egui_painter,
             egui_wants_pointer: false,
             inspector_agent: scenedb_inspector_agent::InlineAgent::maybe_start(),
             scene_db,
@@ -1509,10 +1513,7 @@ impl App {
 }
 
 impl State {
-    fn prepare_egui(
-        &mut self,
-        encoder: &mut wgpu::CommandEncoder,
-    ) -> (Vec<egui::ClippedPrimitive>, ScreenDescriptor) {
+    fn prepare_egui(&mut self) -> (Vec<egui::ClippedPrimitive>, f32) {
         let raw_input = self.egui_state.take_egui_input(&self.window);
         self.egui_ctx.begin_pass(raw_input);
         egui::Window::new("Cloud Engine Tools")
@@ -1555,34 +1556,16 @@ impl State {
         self.egui_wants_pointer = self.egui_ctx.egui_wants_pointer_input();
         self.egui_state
             .handle_platform_output(&self.window, full_output.platform_output);
-        for (id, deltas) in &full_output.textures_delta.set {
-            for delta in deltas {
-                self.egui_renderer
-                    .update_texture(&self.device, &self.queue, *id, delta);
-            }
-        }
-        for id in &full_output.textures_delta.free {
-            self.egui_renderer.free_texture(id);
-        }
+        self.egui_painter
+            .update_textures(&self.device, &self.queue, &full_output.textures_delta);
         let pixels_per_point = self.window.scale_factor() as f32;
-        let screen_descriptor = ScreenDescriptor {
-            size_in_pixels: [self.config.width, self.config.height],
-            pixels_per_point,
-        };
         let paint_jobs = self
             .egui_ctx
             .tessellate(full_output.shapes, pixels_per_point);
-        self.egui_renderer.update_buffers(
-            &self.device,
-            &self.queue,
-            encoder,
-            &paint_jobs,
-            &screen_descriptor,
-        );
         // The renderer has consumed all texture deltas; clear the container
         // before FullOutput is dropped (egui asserts otherwise).
         full_output.textures_delta.clear();
-        (paint_jobs, screen_descriptor)
+        (paint_jobs, pixels_per_point)
     }
 
     fn camera_basis(&self) -> (Vec3, Vec3, Vec3) {
@@ -1894,7 +1877,7 @@ impl State {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("Cloud frame"),
             });
-        let (egui_paint_jobs, egui_screen) = self.prepare_egui(&mut encoder);
+        let (egui_paint_jobs, egui_pixels_per_point) = self.prepare_egui();
         let mut render_volume = self.current_volume;
         let view = output.texture.create_view(&Default::default());
         if run_simulation {
@@ -1970,7 +1953,7 @@ impl State {
         );
 
         {
-            let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Cloud Engine egui"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
@@ -1986,9 +1969,14 @@ impl State {
                 timestamp_writes: None,
                 multiview_mask: None,
             });
-            let mut pass = pass.forget_lifetime();
-            self.egui_renderer
-                .render(&mut pass, &egui_paint_jobs, &egui_screen);
+            self.egui_painter.draw(
+                &self.device,
+                &self.queue,
+                &mut pass,
+                &egui_paint_jobs,
+                [self.config.width, self.config.height],
+                egui_pixels_per_point,
+            );
         }
 
         self.queue.submit(Some(encoder.finish()));

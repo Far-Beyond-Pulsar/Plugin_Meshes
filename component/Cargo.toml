@@ -106,7 +106,7 @@ profiling = { workspace = true }
 [dev-dependencies]
 # The unit tests: headless devices and WGSL validation.
 pollster = "=0.4.0"
-naga = { version = "30.0.0", features = ["wgsl-in"] }
+naga = { version = "31", features = ["wgsl-in"] }
 tempfile = { workspace = true }
 
 [lints]

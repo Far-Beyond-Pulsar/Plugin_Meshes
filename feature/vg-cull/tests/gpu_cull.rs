@@ -794,6 +794,7 @@ fn hiz_texture(g: &Gpu, value: f32) -> wgpu::TextureView {
         format: wgpu::TextureFormat::R32Float,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     for m in 0..mips {
         let (w, h) = ((W >> m).max(1), (H >> m).max(1));

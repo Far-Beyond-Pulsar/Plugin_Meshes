@@ -75,7 +75,7 @@ pollster = "=0.4.0"
 editor_task_queue = { workspace = true }
 parking_lot = { workspace = true }
 pulsar_game = { path = "../../../crates/core/pulsar_game" }
-naga = { version = "30.0.0", features = ["wgsl-in"] }
+naga = { version = "31", features = ["wgsl-in"] }
 tempfile = { workspace = true }
 glam = { workspace = true, features = ["serde"] }
 serde_json = { workspace = true }

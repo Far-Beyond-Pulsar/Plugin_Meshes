@@ -71,6 +71,7 @@ impl GlassBack {
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                     | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         };
         let depth = texture(
@@ -477,6 +478,7 @@ impl TransparentPass {
                     format,
                     usage: wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 });
                 array_view(&texture, 0, 1)
             });
@@ -628,6 +630,7 @@ impl TransparentPass {
                 format: wgpu::TextureFormat::Rgba16Float,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
             .create_view(&Default::default());
         let medium_fallback_parameters = device.create_buffer(&wgpu::BufferDescriptor {
@@ -964,6 +967,7 @@ impl TransparentCompositePass {
                 format: BLUR_FORMAT,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
             .create_view(&Default::default());
         Self {
@@ -1017,6 +1021,7 @@ impl TransparentCompositePass {
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                     | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             let levels: Vec<_> = (0..count)
                 .map(|level| {

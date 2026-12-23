@@ -189,6 +189,7 @@ async fn run_default_graph(
         format: config.surface_format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let target_view = target.create_view(&Default::default());
     let camera = Camera::perspective_look_at(
@@ -256,6 +257,7 @@ async fn run_default_graph(
         format: config.surface_format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     renderer.set_render_size(48, 24);
     renderer

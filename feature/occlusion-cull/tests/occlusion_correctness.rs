@@ -362,6 +362,7 @@ fn front_object_survives_behind_object_culled_always_visible_overrides() {
                 | wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         }));
         let depth_view = depth_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let wall_depth = ndc_depth_at_distance(view_proj, WALL_DIST);
