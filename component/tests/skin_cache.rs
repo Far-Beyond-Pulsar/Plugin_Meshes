@@ -17,7 +17,7 @@ use meshes_component::skin_cache::{SkinCache, SkinView};
 use pulsar_scenedb::gpu::{
     EngineGpuContext, GpuMirrorHandle, RegionClassConfig, SceneGpuConfig, SceneGpuStore,
 };
-use pulsar_scenedb::{Entity, World};
+use pulsar_scenedb::{Entity, SharedSlice, World};
 
 /// A world mirrored to the GPU with the skinned mesh's columns, as the
 /// meshes' columns registration makes them.
@@ -65,8 +65,8 @@ fn skinned_mesh(palette: [Mat4; 2]) -> SkeletalMeshComponent {
         )
     };
     let mut mesh = SkeletalMeshComponent::default();
-    mesh.vertices = vec![vertex(0.0), vertex(1.0), vertex(2.0)];
-    mesh.indices = vec![0, 1, 2];
+    mesh.vertices = vec![vertex(0.0), vertex(1.0), vertex(2.0)].into();
+    mesh.indices = vec![0, 1, 2].into();
     mesh.skin_vertices = vec![
         SkinVertex {
             joints: [0, 0, 0, 0],
@@ -80,7 +80,8 @@ fn skinned_mesh(palette: [Mat4; 2]) -> SkeletalMeshComponent {
             joints: [0, 1, 0, 0],
             weights: [0.5, 0.5, 0.0, 0.0],
         },
-    ];
+    ]
+    .into();
     mesh.set_palette(palette.map(|m| m.to_cols_array_2d()).to_vec());
     mesh.mesh_sections = vec![MeshSection {
         first_index: 0,
@@ -239,6 +240,95 @@ fn the_skin_cache_poses_settles_and_skips_unchanged_poses() {
     assert!(cache.instance(instance).is_none());
     let rows: Vec<SkinCacheRow> = frame.read(cache.rows());
     assert_eq!(rows[instance.index() as usize], SkinCacheRow::default());
+}
+
+/// Instances of one mesh share its rest geometry and nothing else: each keeps
+/// its own pose, and giving one another mesh or removing it leaves the other
+/// as it was.
+#[test]
+fn instances_sharing_a_mesh_are_posed_changed_and_removed_apart() {
+    let Some((device, queue)) = device() else {
+        eprintln!("skipping: no GPU adapter available");
+        return;
+    };
+    let frame = Frame {
+        device: device.clone(),
+        queue: queue.clone(),
+    };
+    let mut world = mirrored_world(&device, &queue);
+    let still = Mat4::IDENTITY;
+    let up = Mat4::from_translation(Vec3::Z);
+    let first = skinned_mesh([still; 2]);
+    let mut second = first.clone();
+    second.set_palette(vec![up.to_cols_array_2d(); 2]);
+    assert!(SharedSlice::ptr_eq(&first.vertices, &second.vertices));
+    assert!(SharedSlice::ptr_eq(&first.indices, &second.indices));
+    assert!(SharedSlice::ptr_eq(
+        &first.skin_vertices,
+        &second.skin_vertices
+    ));
+    let (a, b) = (world.spawn(), world.spawn());
+    world.insert(a, first);
+    world.insert(b, second);
+    let mut cache = SkinCache::new(device.clone());
+    frame.update(&world, &mut cache);
+
+    let at = |cache: &SkinCache, instance| -> Vec<[f32; 3]> {
+        let vertices = frame.vertices(cache, instance);
+        vertices.iter().map(|v| v.position).collect()
+    };
+    let rest = [Vec3::ZERO, Vec3::X, Vec3::X * 2.0];
+    let is = |got: Vec<[f32; 3]>, offset: Vec3| {
+        assert_eq!(got.len(), rest.len());
+        for (got, rest) in got.iter().zip(rest) {
+            assert!(close(*got, rest + offset), "{got:?} want {}", rest + offset);
+        }
+    };
+    is(at(&cache, a), Vec3::ZERO);
+    is(at(&cache, b), Vec3::Z);
+
+    // One is posed again: the other does not follow.
+    let higher = Mat4::from_translation(Vec3::Z * 3.0);
+    world
+        .get_mut::<SkeletalMeshComponent>(b)
+        .unwrap()
+        .set_palette(vec![higher.to_cols_array_2d(); 2]);
+    frame.update(&world, &mut cache);
+    is(at(&cache, a), Vec3::ZERO);
+    is(at(&cache, b), Vec3::Z * 3.0);
+
+    // One shows another mesh.
+    {
+        let mut mesh = world.get_mut::<SkeletalMeshComponent>(b).unwrap();
+        mesh.vertices = mesh
+            .vertices
+            .iter()
+            .map(|v| {
+                let mut v = *v;
+                v.position[1] += 5.0;
+                v
+            })
+            .collect();
+        mesh.geometry_key = MeshGeometryKey(8);
+    }
+    frame.update(&world, &mut cache);
+    is(at(&cache, b), Vec3::new(0.0, 5.0, 3.0));
+    is(at(&cache, a), Vec3::ZERO);
+    let own = world.get::<SkeletalMeshComponent>(a).unwrap();
+    assert_eq!(
+        own.vertices[0].position, [0.0; 3],
+        "the shared copy is as it was"
+    );
+
+    // One is unloaded: the other still skins, from the mesh pools too.
+    world.remove::<SkeletalMeshComponent>(b);
+    world
+        .get_mut::<SkeletalMeshComponent>(a)
+        .unwrap()
+        .set_palette(vec![up.to_cols_array_2d(); 2]);
+    frame.update(&world, &mut cache);
+    assert!(cache.instance(b).is_none());
+    is(at(&cache, a), Vec3::Z);
 }
 
 /// With a view, an instance off-screen and past the traced range is not
@@ -464,20 +554,18 @@ fn a_full_skin_cache_keeps_what_is_in_view() {
 fn grid_mesh(side: u32) -> SkeletalMeshComponent {
     let mut mesh = skinned_mesh([Mat4::IDENTITY; 2]);
     let n = side as f32 - 1.0;
-    mesh.vertices.clear();
-    mesh.skin_vertices.clear();
-    mesh.indices.clear();
+    let (mut vertices, mut skin_vertices, mut indices) = (Vec::new(), Vec::new(), Vec::new());
     for y in 0..side {
         for x in 0..side {
             let (u, v) = (x as f32 / n, y as f32 / n);
-            mesh.vertices.push(PackedVertex::from_components(
+            vertices.push(PackedVertex::from_components(
                 [u, v, 0.0],
                 [0.0, 0.0, 1.0],
                 [u, v],
                 [1.0, 0.0, 0.0],
                 1.0,
             ));
-            mesh.skin_vertices.push(SkinVertex {
+            skin_vertices.push(SkinVertex {
                 joints: [0, 1, 0, 0],
                 weights: [1.0 - u, u, 0.0, 0.0],
             });
@@ -486,11 +574,13 @@ fn grid_mesh(side: u32) -> SkeletalMeshComponent {
     for y in 0..side - 1 {
         for x in 0..side - 1 {
             let i = y * side + x;
-            mesh.indices
-                .extend_from_slice(&[i, i + 1, i + side, i + 1, i + side + 1, i + side]);
+            indices.extend_from_slice(&[i, i + 1, i + side, i + 1, i + side + 1, i + side]);
         }
     }
-    mesh.mesh_sections[0].index_count = mesh.indices.len() as u32;
+    mesh.mesh_sections[0].index_count = indices.len() as u32;
+    mesh.vertices = vertices.into();
+    mesh.skin_vertices = skin_vertices.into();
+    mesh.indices = indices.into();
     mesh.bounds_local = [0.5, 0.5, 0.0, 0.8];
     mesh
 }

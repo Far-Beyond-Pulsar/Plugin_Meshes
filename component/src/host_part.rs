@@ -86,6 +86,8 @@ pub struct MeshesHostPart {
     /// The ray-traced scene, made on the first frame (the renderer's
     /// device says whether it has ray queries).
     ray_scene: RayScene,
+    /// What the meshes still loading will upload, told to the pools.
+    expected_geometry: crate::expected_geometry::ExpectedGeometry,
     /// The skin cache, made with the renderer (its pipeline compiles then).
     skin_cache: Option<crate::skin_cache::SkinCache>,
     /// Microseconds the last frame's impostor sync and virtual-geometry sync
@@ -112,6 +114,7 @@ impl MeshesHostPart {
             findings: Default::default(),
             lod_findings: Default::default(),
             ray_scene: RayScene::Pending,
+            expected_geometry: Default::default(),
             skin_cache: None,
             sync_micros: [0; 2],
         }
@@ -319,6 +322,7 @@ impl RenderHostPart for MeshesHostPart {
                 self.owned_geometry.wants_plants(),
                 self.virtual_geometry.runtime().foliage_cull_fell_back(),
             );
+            self.expected_geometry.update(&scene.world, mirror.store());
             {
                 profiling::profile_scope!("lod.findings");
                 self.lod_findings.update(&scene.world);

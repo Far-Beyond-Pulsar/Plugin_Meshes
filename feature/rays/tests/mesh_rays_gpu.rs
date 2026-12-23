@@ -5155,3 +5155,69 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         }
     }
 }
+
+/// A scene pool grows while a level loads, and each growth finds the stream
+/// idle: neither the trace nor the surfaces draw again, and still only the
+/// pool's own buffer is left.
+#[test]
+fn an_idle_stream_keeps_no_pool_that_grew() {
+    let Some(gpu) = gpu() else {
+        return;
+    };
+    const LABEL: &str = "an_idle_stream_keeps_no_pool_that_grew";
+    pulsar_scenedb::gpu::on_buffer_replaced(helio_core::gpu_cache::release_replaced_buffer);
+    let pool = pulsar_scenedb::gpu::VarLenGpuPool::<u32>::new(gpu.device.clone(), LABEL, 1 << 12);
+    let pool_buffer = || {
+        let mut buffer = None;
+        pool.with_buffer(&mut |b| buffer = Some(b.clone()));
+        buffer.unwrap()
+    };
+    let mut scene = scene(gpu, &[Quad::default()]);
+    let stand_in = scene.vertices.clone();
+    let stream = Stream::new("mesh_rays_test_idle", RayClass::Nearest, 1);
+    let buffers = StreamBuffers::new(&gpu.device, &stream);
+    let down = ray(Vec3::new(0.3, 0.2, 2.0), Vec3::NEG_Z, 10.0, 0.0, MASK_ALL);
+    gpu.queue
+        .write_buffer(&buffers.rays, 0, bytemuck::bytes_of(&down));
+    buffers.set_count(&gpu.queue, 1);
+    let mut tracer =
+        MeshRayTracer::new(&gpu.device, &gpu.queue, RayClass::Nearest, MESHES).unwrap();
+    let mut surfaces =
+        MeshHitSurfaces::new(&gpu.device, hit_programs(gpu), SurfaceDetail::Full, MESHES);
+    let live = || {
+        gpu.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        gpu.device.generate_allocator_report().map(|report| {
+            let named = |a: &&wgpu::AllocationReport| a.name.contains(LABEL);
+            report.allocations.iter().filter(named).count()
+        })
+    };
+    let epoch = pool.epoch();
+    for step in 0..5u32 {
+        scene.vertices = pool_buffer();
+        let bindings = StreamBindings {
+            header: &buffers.header,
+            rays: &buffers.rays,
+            hits: &buffers.hits,
+            surfaces: buffers.surfaces.as_ref(),
+        };
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        {
+            let mut cmds = helio_core::CommandRecorder::from_encoder(&mut encoder);
+            buffers.clear(&mut cmds);
+            tracer.record(&gpu.device, &mut cmds, bindings, Some(scene.rays()), None);
+            surfaces.record(&gpu.device, &mut cmds, bindings, Some(scene.hits()), None);
+        }
+        gpu.queue.submit([encoder.finish()]);
+        scene.vertices = stand_in.clone();
+        // More than the pool has left: it grows.
+        let words = vec![0u32; 1 << (12 + step)];
+        for _ in 0..2 {
+            pool.write_var_row(&gpu.queue, Default::default(), &words)
+                .unwrap();
+        }
+        assert!(live().is_none_or(|live| live == 1), "after growth {step}");
+    }
+    assert!(pool.epoch() >= epoch + 5, "it grew each time");
+}

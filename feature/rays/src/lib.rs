@@ -64,6 +64,7 @@ pub use surfaces::{HitPrograms, MeshHitSurfacePass, MeshHitSurfaces, Unevaluated
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
+use helio_core::gpu_cache::BindGroupSlot;
 use helio_core::{PassContext, PrepareContext, RenderPass, ResourceKey, Result as HelioResult};
 use helio_frame_api::rays::stream::{RayClass, Stream, Tracer, TracerId};
 use helio_mats::{MaterialBindingConfig, MaterialStandIn, MaterialTextureBindings};
@@ -391,20 +392,6 @@ fn materials_group(
     })
 }
 
-/// Group 0's inputs, by identity: header, rays, hits, instances, vertices,
-/// indices, proxy vertices, proxy indices, skinned vertices, space groups;
-/// the TLAS.
-struct Inputs {
-    buffers: [wgpu::Buffer; 10],
-    tlas: wgpu::Tlas,
-}
-
-impl Inputs {
-    fn matches(&self, buffers: &[&wgpu::Buffer; 10], tlas: &wgpu::Tlas) -> bool {
-        self.tlas == *tlas && self.buffers.iter().zip(buffers).all(|(a, b)| a == *b)
-    }
-}
-
 /// The meshes' trace of one stream: its class's pipeline, its uniform (seed
 /// and tracer id) and its bind groups, made when their inputs change.
 pub struct MeshRayTracer {
@@ -412,7 +399,7 @@ pub struct MeshRayTracer {
     class: RayClass,
     tracer: TracerId,
     frame: wgpu::Buffer,
-    inputs: Option<(Inputs, wgpu::BindGroup)>,
+    inputs: BindGroupSlot,
     /// The scene's material table, by what it was made of.
     materials: Option<((wgpu::Buffer, wgpu::Buffer, u64), wgpu::BindGroup)>,
 }
@@ -453,7 +440,7 @@ impl MeshRayTracer {
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }),
-            inputs: None,
+            inputs: Default::default(),
             materials: None,
         }
     }
@@ -504,38 +491,30 @@ impl MeshRayTracer {
             skinned,
             space_groups,
         ];
-        if !self
-            .inputs
-            .as_ref()
-            .is_some_and(|(inputs, _)| inputs.matches(&buffers, scene.tlas))
-        {
-            let mut entries: Vec<wgpu::BindGroupEntry<'_>> = [0, 1, 2, 5, 6, 7, 8, 9, 11, 12]
-                .into_iter()
-                .zip(buffers)
-                .map(|(binding, buffer)| wgpu::BindGroupEntry {
-                    binding,
-                    resource: buffer.as_entire_binding(),
-                })
-                .collect();
-            entries.push(wgpu::BindGroupEntry {
-                binding: 3,
-                resource: self.frame.as_entire_binding(),
-            });
-            entries.push(wgpu::BindGroupEntry {
-                binding: 4,
-                resource: wgpu::BindingResource::AccelerationStructure(scene.tlas),
-            });
-            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let mut entries: Vec<wgpu::BindGroupEntry<'_>> = [0, 1, 2, 5, 6, 7, 8, 9, 11, 12]
+            .into_iter()
+            .zip(buffers)
+            .map(|(binding, buffer)| wgpu::BindGroupEntry {
+                binding,
+                resource: buffer.as_entire_binding(),
+            })
+            .collect();
+        entries.push(wgpu::BindGroupEntry {
+            binding: 3,
+            resource: self.frame.as_entire_binding(),
+        });
+        entries.push(wgpu::BindGroupEntry {
+            binding: 4,
+            resource: wgpu::BindingResource::AccelerationStructure(scene.tlas),
+        });
+        let group = self.inputs.get(
+            device,
+            &wgpu::BindGroupDescriptor {
                 label: Some("Mesh rays"),
                 layout: &self.pipelines.layout,
                 entries: &entries,
-            });
-            let inputs = Inputs {
-                buffers: buffers.map(Clone::clone),
-                tlas: scene.tlas.clone(),
-            };
-            self.inputs = Some((inputs, group));
-        }
+            },
+        );
         match materials {
             Some((rows, textures)) => {
                 let same = self.materials.as_ref().is_some_and(|((r, t, v), _)| {
@@ -563,9 +542,6 @@ impl MeshRayTracer {
             .materials
             .as_ref()
             .map_or(&self.pipelines.no_materials, |(_, group)| group);
-        let Some((_, group)) = &self.inputs else {
-            return;
-        };
         let pipeline = match self.class {
             RayClass::Nearest => &self.pipelines.nearest,
             RayClass::Occlusion => &self.pipelines.occlusion,
@@ -575,7 +551,7 @@ impl MeshRayTracer {
             timestamp_writes: None,
         });
         pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, Some(group), &[]);
+        pass.set_bind_group(0, Some(&group), &[]);
         pass.set_bind_group(1, Some(materials), &[]);
         pass.dispatch_workgroups_indirect(stream.header, 0);
     }

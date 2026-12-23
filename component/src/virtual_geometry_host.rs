@@ -96,6 +96,8 @@ use pulsar_scenedb::handle_ledger::HandleId;
 use pulsar_scenedb::{
     ChangeCursor, ChangeRead, ComponentChange, ComponentChangeKind, Entity, World,
 };
+#[cfg(feature = "prepare")]
+use pulsar_scenedb::SharedSlice;
 
 use crate::components::{
     FullGeometry, LoadedMesh, MeshAssetPath, MeshGeometry, MeshGeometryKey, StaticMeshComponent,
@@ -508,6 +510,7 @@ impl VirtualGeometryHost {
     pub fn apply(&mut self, world: &mut World, budget: Duration) {
         let started = Instant::now();
         let mut applied = 0u32;
+        let mut waiting = VecDeque::new();
         while !self.swaps.is_empty() {
             if applied > 0 && started.elapsed() >= budget {
                 break;
@@ -518,6 +521,15 @@ impl VirtualGeometryHost {
             applied += 1;
             match swap {
                 Swap::Full => {
+                    // Its file has to be read first: it keeps the fallback until then.
+                    let reading = world.get::<StaticMeshComponent>(entity).is_some_and(|mesh| {
+                        matches!(&mesh.full_geometry, Some(FullGeometry::Asset { mesh, .. })
+                            if !mesh.ready_to_upload())
+                    });
+                    if reading {
+                        waiting.push_back((entity, Swap::Full));
+                        continue;
+                    }
                     if let Some(mut mesh) = world.get_mut::<StaticMeshComponent>(entity) {
                         mesh.show_full_geometry();
                     }
@@ -564,6 +576,8 @@ impl VirtualGeometryHost {
                 }
             }
         }
+        // Behind the others, for the next call.
+        self.swaps.append(&mut waiting);
     }
 
     /// Start a fallback cut for `content` when it has none, or when its error
@@ -891,6 +905,35 @@ fn fallback_geometry(
     proxy: &helio_vg_stream::ProxyBuild,
     full_sections: &[MeshSection],
 ) -> MeshGeometry {
+    let (vertices, indices, ranges) = cut_geometry(proxy, full_sections.len());
+    MeshGeometry {
+        key: MeshGeometryKey(key),
+        vertices: vertices.into(),
+        indices: indices.into(),
+        sections: with_ranges(full_sections, &ranges),
+    }
+}
+
+/// `sections` with the first index and index count of each replaced.
+fn with_ranges(sections: &[MeshSection], ranges: &[[u32; 2]]) -> Vec<MeshSection> {
+    let empty = std::iter::repeat(&[0, 0]);
+    sections
+        .iter()
+        .zip(ranges.iter().chain(empty))
+        .map(|(section, &[first_index, index_count])| MeshSection {
+            first_index,
+            index_count,
+            material_slot: section.material_slot,
+        })
+        .collect()
+}
+
+/// The cut's vertices and indices, and the first index and index count of each
+/// of the mesh's `sections`.
+fn cut_geometry(
+    proxy: &helio_vg_stream::ProxyBuild,
+    sections: usize,
+) -> (Vec<PackedVertex>, Vec<u32>, Vec<[u32; 2]>) {
     let vertices: Vec<PackedVertex> = proxy
         .positions
         .iter()
@@ -918,24 +961,68 @@ fn fallback_geometry(
         .collect();
     // Cluster material slots are section ordinals (the build's
     // `tri_material`); a mesh without sections has one implicit section.
-    let sections = full_sections
-        .iter()
-        .enumerate()
-        .map(|(ordinal, section)| {
-            let part = proxy.sections.iter().find(|p| p.material == ordinal as u32);
-            MeshSection {
-                first_index: part.map_or(0, |p| p.first_index),
-                index_count: part.map_or(0, |p| p.index_count),
-                material_slot: section.material_slot,
-            }
+    let ranges = (0..sections as u32)
+        .map(|ordinal| {
+            let part = proxy.sections.iter().find(|p| p.material == ordinal);
+            part.map_or([0, 0], |p| [p.first_index, p.index_count])
         })
         .collect();
-    MeshGeometry {
-        key: MeshGeometryKey(key),
-        vertices: vertices.into(),
-        indices: proxy.indices.as_slice().into(),
-        sections,
+    (vertices, proxy.indices.clone(), ranges)
+}
+
+/// The error bound a mesh's fallback is cut at when its file is loaded; `None`
+/// where virtual geometry is off, a renderer declined it, or the mesh has no
+/// content id.
+fn load_error(content: u128, asset_error: Option<f32>) -> Option<f32> {
+    use crate::vg_settings::{VirtualGeometryMode, VirtualGeometrySettings};
+    if content == 0 || world_renderers().any_declines() {
+        return None;
     }
+    let settings =
+        VirtualGeometrySettings::from_config(engine_state::settings::global_config()).sanitized();
+    if settings.mode == VirtualGeometryMode::Off {
+        return None;
+    }
+    let (lo, hi) = VirtualGeometrySettings::FALLBACK_RELATIVE_ERROR_RANGE;
+    let error = asset_error
+        .filter(|e| e.is_finite())
+        .unwrap_or(settings.fallback_relative_error);
+    Some(error.clamp(lo, hi))
+}
+
+fn cut_settings(content: u128, error: f32) -> String {
+    format!("{content:032x} {:08x}", error.to_bits())
+}
+
+/// The fallback cut of the mesh file at `path` in the derived-data cache.
+fn stored_cut<'a>(path: &'a Path, settings: &'a str) -> pulsar_scenedb::DerivedRequest<'a> {
+    pulsar_scenedb::DerivedRequest {
+        kind: "vg_fallback",
+        source: path,
+        settings,
+        // The cut follows the cluster format; the low byte counts changes of the cut itself.
+        version: FORMAT_VERSION << 8 | 1,
+    }
+}
+
+/// How large the fallback [`load_fallback`] gives is, before it is cut.
+pub(crate) enum FallbackSize {
+    /// There will be none.
+    None,
+    /// It was not cut yet.
+    Unknown,
+    /// Vertices and indices.
+    Known([u64; 2]),
+}
+
+/// The size of the fallback of the mesh file at `path`, which stores cluster
+/// data: from its stored cut.
+pub(crate) fn fallback_size(path: &Path, content: u128, asset_error: Option<f32>) -> FallbackSize {
+    let Some(error) = load_error(content, asset_error) else {
+        return FallbackSize::None;
+    };
+    crate::stored_geometry::stored_counts(&stored_cut(path, &cut_settings(content, error)))
+        .map_or(FallbackSize::Unknown, FallbackSize::Known)
 }
 
 /// The fallback of the mesh file at `path`, cut as the asset is loaded (on a
@@ -950,23 +1037,24 @@ pub(crate) fn load_fallback(
     sections: &[MeshSection],
     asset_error: Option<f32>,
 ) -> Option<(Arc<MeshGeometry>, f32)> {
-    use crate::vg_settings::{VirtualGeometryMode, VirtualGeometrySettings};
-    if content == 0 || world_renderers().any_declines() {
-        return None;
-    }
-    let settings =
-        VirtualGeometrySettings::from_config(engine_state::settings::global_config()).sanitized();
-    if settings.mode == VirtualGeometryMode::Off {
-        return None;
-    }
-    let (lo, hi) = VirtualGeometrySettings::FALLBACK_RELATIVE_ERROR_RANGE;
-    let error = asset_error
-        .filter(|e| e.is_finite())
-        .unwrap_or(settings.fallback_relative_error)
-        .clamp(lo, hi);
-    let source = load_stored(&Store::Embedded(path.to_path_buf()), content)?;
-    let proxy = helio_vg_stream::build_proxy(&source, &ProxyOptions::fallback(error), None).ok()?;
-    let geometry = fallback_geometry(fallback_key(content, error), &proxy, sections);
+    let error = load_error(content, asset_error)?;
+    let settings = cut_settings(content, error);
+    let stored = crate::stored_geometry::derive(&stored_cut(path, &settings), || {
+        let source = load_stored(&Store::Embedded(path.to_path_buf()), content)?;
+        let proxy =
+            helio_vg_stream::build_proxy(&source, &ProxyOptions::fallback(error), None).ok()?;
+        let (vertices, indices, ranges) = cut_geometry(&proxy, sections.len());
+        Some(crate::stored_geometry::Made { vertices, indices, ranges })
+    })?;
+    // It is uploaded next, by a thread that must not wait for the disk.
+    stored.vertices.touch();
+    stored.indices.touch();
+    let geometry = MeshGeometry {
+        key: MeshGeometryKey(fallback_key(content, error)),
+        vertices: stored.vertices,
+        indices: stored.indices,
+        sections: with_ranges(sections, &stored.ranges),
+    };
     Some((Arc::new(geometry), error))
 }
 
@@ -1161,8 +1249,8 @@ struct Build {
     name: String,
     asset: String,
     store: Store,
-    vertices: Arc<[PackedVertex]>,
-    indices: Arc<[u32]>,
+    vertices: SharedSlice<PackedVertex>,
+    indices: SharedSlice<u32>,
     sections: Vec<(u32, u32)>,
 }
 
