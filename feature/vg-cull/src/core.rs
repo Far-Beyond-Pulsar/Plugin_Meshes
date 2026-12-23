@@ -273,6 +273,8 @@ pub struct VgCullConfig {
     pub tau_px: f32,
     /// A cluster none of whose triangle edges is longer than this on screen, in pixels, takes the
     /// software raster (at most [`crate::SW_MAX_EDGE_PX`]).
+    /// Measured at 1920x1080 on an RTX 3060 over seven views: 4 draws them fastest, 0 (hardware only)
+    /// is 9% slower, 8 is 12%, 16 is 52% and 32 takes over twice as long (means over the views).
     pub sw_edge_px: f32,
     /// Overdraw valve: triangles per covered pixel one 16x16 tile may hold before
     /// the groups covering it are coarsened (0 turns the valve off). Per tile, never
@@ -348,7 +350,7 @@ impl Default for VgCullConfig {
         Self {
             impostor_switch: Default::default(),
             tau_px: 1.0,
-            sw_edge_px: 16.0,
+            sw_edge_px: 4.0,
             tile_density_limit: helio_vg_format::DEFAULT_TILE_DENSITY_LIMIT,
             prefetch_factor: 2.0,
             mode: VgMode::Auto,

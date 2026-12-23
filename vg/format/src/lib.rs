@@ -339,7 +339,9 @@ pub const PAGE_MAGIC: [u8; 4] = *b"VGPG";
 /// 2: measured (not estimated) cluster errors, 0.6 group reduction ratio.
 /// 3: groups of up to `GROUP_MAX_CLUSTERS_LARGE` clusters at coarse levels.
 /// 5: the asset header lost the never-read `LodTable`.
-pub const FORMAT_VERSION: u32 = 6;
+/// 6: each cluster's own box and longest edge ([`GpuClusterBounds`]).
+/// 7: a box of what is below each child of a hierarchy node ([`GpuNodeBox`]).
+pub const FORMAT_VERSION: u32 = 7;
 
 // ── Cluster ─────────────────────────────────────────────────────────────────
 
@@ -504,11 +506,52 @@ pub fn cone_culled(
 
 // ── Hierarchy ───────────────────────────────────────────────────────────────
 
-/// 4-wide hierarchy node over cluster groups. 96 bytes. Always resident.
+/// An axis-aligned box in asset space that holds every cluster below a child of
+/// a hierarchy node. 24 bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct GpuNodeBox {
+    pub center: [f32; 3],
+    /// Half the box's size on each axis.
+    pub half: [f32; 3],
+}
+
+impl GpuNodeBox {
+    /// The smallest box holding all of `boxes`, rounded outwards.
+    pub fn holding(boxes: impl IntoIterator<Item = Self>) -> Self {
+        let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+        for b in boxes {
+            for a in 0..3 {
+                lo[a] = lo[a].min(f64::from(b.center[a]) - f64::from(b.half[a]));
+                hi[a] = hi[a].max(f64::from(b.center[a]) + f64::from(b.half[a]));
+            }
+        }
+        let mut out = Self::default();
+        if lo[0] > hi[0] {
+            return out;
+        }
+        for a in 0..3 {
+            let c = ((lo[a] + hi[a]) * 0.5) as f32;
+            out.center[a] = c;
+            out.half[a] = ((hi[a] - f64::from(c)).max(f64::from(c) - lo[a]) as f32).next_up();
+        }
+        out
+    }
+}
+
+impl From<GpuClusterBounds> for GpuNodeBox {
+    fn from(b: GpuClusterBounds) -> Self {
+        Self { center: b.center, half: b.half }
+    }
+}
+
+/// 4-wide hierarchy node over cluster groups. 192 bytes. Always resident.
 ///
 /// A child subtree is entered iff `project(max_parent_error[i]) > tau`
-/// (something below it may still need drawing) and its sphere passes
-/// frustum/occlusion tests.
+/// (something below it may still need drawing) and its box passes the
+/// frustum/occlusion tests. The error is projected at the sphere, which holds
+/// the spheres of every group below and is several times larger than what they
+/// draw, so it answers nothing else.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct GpuHierarchyNode {
@@ -516,6 +559,7 @@ pub struct GpuHierarchyNode {
     pub max_parent_error: [f32; NODE_FANOUT],
     /// Node index, or `NODE_LEAF_BIT | group_ref_index`, or `NODE_INVALID`.
     pub children: [u32; NODE_FANOUT],
+    pub boxes: [GpuNodeBox; NODE_FANOUT],
 }
 
 impl Default for GpuHierarchyNode {
@@ -524,6 +568,7 @@ impl Default for GpuHierarchyNode {
             spheres: [[0.0; 4]; NODE_FANOUT],
             max_parent_error: [0.0; NODE_FANOUT],
             children: [NODE_INVALID; NODE_FANOUT],
+            boxes: [GpuNodeBox::default(); NODE_FANOUT],
         }
     }
 }
@@ -940,7 +985,7 @@ mod tests {
     fn layouts_are_stable() {
         assert_eq!(size_of::<GpuCluster>(), 64);
         assert_eq!(size_of::<GpuClusterBounds>(), 28);
-        assert_eq!(size_of::<GpuHierarchyNode>(), 96);
+        assert_eq!(size_of::<GpuHierarchyNode>(), 192);
         assert_eq!(size_of::<GpuGroupRef>(), 8);
         assert_eq!(size_of::<GpuAssetHeader>(), 48);
         assert_eq!(size_of::<GpuVgInstance>(), 16);

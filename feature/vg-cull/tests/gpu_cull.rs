@@ -2722,6 +2722,46 @@ fn a_forced_level_draws_exactly_that_level_and_the_shorter_chains_ends() {
     }
 }
 
+/// The walk tests a subtree by its box, not by the much larger sphere its error is projected at:
+/// with the boxes of a group's node outside the view, none of its clusters becomes a job.
+#[test]
+fn a_subtree_whose_box_is_outside_the_view_costs_no_cluster_test() {
+    let Some(g) = gpu() else {
+        eprintln!("skipping vg-cull GPU test: no adapter");
+        return;
+    };
+    let run = |s: &Scene| {
+        let r = upload(&g, s);
+        let mut core = VgCullCore::new(
+            &g.device,
+            VgCullConfig { two_phase_occlusion: false, initial_bin_capacity: 4096, ..Default::default() },
+        );
+        core.config.root_shortcut = false;
+        let (out, _) = frame_at(&g, &mut core, &r, [-87.0, 0.0, 60.0]);
+        let stat = |i: u32| out.state[(state::STATS + i) as usize];
+        (out.items.len(), stat(stats::CLUSTERS_TESTED), stat(stats::CULLED_FRUSTUM))
+    };
+    let mut s = one_instance_scene(false);
+    let (drawn, tested, _) = run(&s);
+    assert!(drawn > 0 && tested as usize >= drawn, "the scene shows nothing: {drawn} of {tested}");
+
+    // The leaves' boxes behind the eye; the instance's own (its root node's) stay.
+    let root = s.dag.root_node as usize;
+    let mut moved = 0;
+    for (_, node) in s.dag.nodes.iter_mut().enumerate().filter(|(n, _)| *n != root) {
+        for k in 0..4 {
+            if node.children[k] != helio_vg_format::NODE_INVALID && node.children[k] & helio_vg_format::NODE_LEAF_BIT != 0 {
+                node.boxes[k].center[2] += 1.0e4;
+                moved += 1;
+            }
+        }
+    }
+    assert!(moved > 0);
+    let (drawn, tested, outside) = run(&s);
+    assert_eq!((drawn, tested), (0, 0), "a group outside the view was opened");
+    assert!(outside > 0);
+}
+
 // ── The instance stage, counted seeding, bounded work and the two-pass run ──
 
 fn statx(out: &PhaseOut, i: u32) -> u32 {

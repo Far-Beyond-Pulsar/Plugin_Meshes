@@ -1319,10 +1319,9 @@ fn sphere_union(a: vec4<f32>, b: vec4<f32>) -> vec4<f32> {
     return vec4<f32>(a.xyz + (b.xyz - a.xyz) * ((r - a.w) / d), r * VGC_SPHERE_UNION_SLACK + centre_slack);
 }
 
-// The bound of a whole instance, in its asset's space: the sphere holding the
-// spheres of its root node's children (`root` a global node index), which are
-// what the walk below tests one by one. A negative radius: the node has no
-// child.
+// The sphere of a whole instance, in its asset's space: it holds the spheres of
+// its root node's children (`root` a global node index). A negative radius: the
+// node has no child.
 fn instance_bound(root: u32) -> vec4<f32> {
     var s = vec4<f32>(0.0, 0.0, 0.0, -1.0);
     for (var i = 0u; i < 4u; i++) {
@@ -1331,6 +1330,30 @@ fn instance_bound(root: u32) -> vec4<f32> {
         }
     }
     return s;
+}
+
+// The box of child `slot` of node `node`, placed by `m`: it holds what every
+// cluster below draws, where the clusters are drawn as `m` places them (not
+// the enlarged parts of a composed instance).
+fn node_box(node: u32, slot: u32, m: mat4x4<f32>) -> VgBound {
+    let b = vg_nodes[node].boxes[slot];
+    return bound_cluster(VgClusterBounds(vec3<f32>(b[0], b[1], b[2]), 0.0, vec3<f32>(b[3], b[4], b[5])), m, 0.0);
+}
+
+// The box of a whole instance placed by `m`: of its root node's children.
+fn instance_box(root: u32, m: mat4x4<f32>) -> VgBound {
+    var lo = vec3<f32>(3.0e38);
+    var hi = vec3<f32>(-3.0e38);
+    for (var i = 0u; i < 4u; i++) {
+        if vg_nodes[root].children[i] != VG_NODE_INVALID {
+            let b = vg_nodes[root].boxes[i];
+            let c = vec3<f32>(b[0], b[1], b[2]);
+            let h = vec3<f32>(b[3], b[4], b[5]);
+            lo = min(lo, c - h);
+            hi = max(hi, c + h);
+        }
+    }
+    return bound_cluster(VgClusterBounds((lo + hi) * 0.5, 0.0, (hi - lo) * 0.5), m, 0.0);
 }
 
 // `VGC_PLANT_ONLY`: what a plant's sphere (`stored_sphere`: radius `max(radius, height / 2)`) is grown
@@ -1344,8 +1367,7 @@ const PLANT_GROWTH_PX: f32 = 8.0;
 // whole bound, and writes the context its hierarchy and cluster jobs read.
 //
 // The whole-instance tests reject before any node or root cluster is loaded:
-// * frustum: the bound holds every sphere the walk tests, so an instance
-//   rejected here has no node inside the frustum and the cut is the walk's;
+// * frustum: the bound holds everything the instance draws;
 // * size: an instance that is not composed and narrower on screen than
 //   `min_instance_px` at its nearest point draws nothing (what it could add to
 //   the image is under that many pixels). A composed instance is one piece of
@@ -1394,7 +1416,13 @@ fn job_instance(job: vec2<u32>) {
             rw = b[3] * PLANT_REACH;
             rw = rw + PLANT_GROWTH_PX / max(proj_err(1.0, cw, rw), 1.0e-6);
         }
-        if !bound_in_frustum(bound_sphere(cw, rw)) {
+        var whole: VgBound;
+        if composed {
+            whole = bound_sphere(cw, rw);
+        } else {
+            whole = instance_box(root, ic.m);
+        }
+        if !bound_in_frustum(whole) {
             stat_add(VGC_STAT_CULLED_FRUSTUM);
             statx_add(VGC_STATX_INSTANCES_FRUSTUM);
             return;
@@ -1405,7 +1433,7 @@ fn job_instance(job: vec2<u32>) {
             return;
         }
         let key = job_key(ic.key, job);
-        let pol = occlusion_policy(key, bound_sphere(cw, rw));
+        let pol = occlusion_policy(key, whole);
         if pol == POLICY_DEFER && defer_job(job) { return; }
         if pol == POLICY_DROP {
             stat_add(VGC_STAT_CULLED_OCCLUSION);
@@ -1452,7 +1480,14 @@ fn job_asset_item(job: vec2<u32>) {
         return;
     }
     if !(VGC_PLANT_ONLY && (ic.flags & VG_INST_COMPOSED) != 0u) {
-        let bound = bound_sphere(cw, rw);
+        // The parts of a composed instance are enlarged by an amount only its
+        // clusters know, so there the sphere, much the larger, stands in.
+        var bound: VgBound;
+        if (ic.flags & VG_INST_COMPOSED) != 0u {
+            bound = bound_sphere(cw, rw);
+        } else {
+            bound = node_box(parent, slot, ic.m);
+        }
         if !bound_in_frustum(bound) {
             stat_add(VGC_STAT_CULLED_FRUSTUM);
             return;

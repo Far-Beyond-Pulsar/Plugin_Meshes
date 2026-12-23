@@ -382,8 +382,8 @@ pub fn sphere_union(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
     [a[0] + delta[0] * t, a[1] + delta[1] * t, a[2] + delta[2] * t, r * SPHERE_UNION_SLACK + centre_slack]
 }
 
-/// The bound of a whole instance of `asset`, in the asset's space: the sphere holding the spheres
-/// of its root node's children, which the walk tests one by one (`instance_bound` in the shader).
+/// The sphere of a whole instance of `asset`, in the asset's space: it holds the spheres of its
+/// root node's children (`instance_bound` in the shader), and is what the size test measures.
 /// `None`: the root has no child.
 pub fn instance_bound(asset: &RefAsset<'_>) -> Option<[f32; 4]> {
     let node = asset.nodes.get(asset.root_node as usize)?;
@@ -414,8 +414,8 @@ pub fn instance_too_small(v: &RefView, inst: &RefInstance, bound: [f32; 4], min_
 
 /// [`select_clusters`] behind the instance stage's size test: nothing for an instance the
 /// instance job drops as narrower than `min_instance_px`, the same cut for any other. (The
-/// frustum test of the instance's bound leaves the cut unchanged: the bound holds every sphere
-/// the walk tests.)
+/// frustum test of the instance's box leaves out only what no view shows: the box holds everything
+/// the instance draws.)
 pub fn select_visible_clusters(
     asset: &RefAsset<'_>,
     v: &RefView,

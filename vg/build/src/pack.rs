@@ -213,38 +213,71 @@ fn encode_cluster(dag: &Dag, ci: usize, attrs: &[u8], stride: usize, lat: &Latti
     }
 }
 
+/// What a child of a hierarchy node stands for: a group or a subtree.
+#[derive(Clone, Copy)]
 struct Item {
-    id: u32,
+    /// As in [`GpuHierarchyNode::children`].
+    child: u32,
     sphere: [f32; 4],
     err: f32,
+    bounds: GpuNodeBox,
 }
 
-fn build_node(items: &[Item], nodes: &mut Vec<GpuHierarchyNode>) -> (u32, [f32; 4], f32) {
-    let idx = nodes.len() as u32;
+/// Fills node `idx` with `items` (at most [`NODE_FANOUT`]); the item that stands for it.
+fn fill_node(idx: usize, items: &[Item], nodes: &mut [GpuHierarchyNode]) -> Item {
+    let node = &mut nodes[idx];
+    for (p, it) in items.iter().enumerate() {
+        node.children[p] = it.child;
+        node.spheres[p] = it.sphere;
+        node.max_parent_error[p] = it.err;
+        node.boxes[p] = it.bounds;
+    }
+    Item {
+        child: idx as u32,
+        sphere: items[1..].iter().fold(items[0].sphere, |s, it| sphere_union(s, it.sphere)),
+        err: items.iter().fold(0.0, |e, it| e.max(it.err)),
+        bounds: GpuNodeBox::holding(items.iter().map(|it| it.bounds)),
+    }
+}
+
+/// The subtree over `items`, in their order; the item itself when there is one.
+fn build_subtree(items: &[Item], nodes: &mut Vec<GpuHierarchyNode>) -> Item {
+    if let [item] = items {
+        return *item;
+    }
+    let idx = nodes.len();
     nodes.push(GpuHierarchyNode::default());
-    let mut node = GpuHierarchyNode::default();
     let n = items.len();
     let parts = n.min(NODE_FANOUT);
-    let mut sphere: Option<[f32; 4]> = None;
-    let mut max_err = 0.0f32;
-    for p in 0..parts {
-        let chunk = &items[p * n / parts..(p + 1) * n / parts];
-        let (child, s, e) = if chunk.len() == 1 {
-            (NODE_LEAF_BIT | chunk[0].id, chunk[0].sphere, chunk[0].err)
-        } else {
-            build_node(chunk, nodes)
-        };
-        node.children[p] = child;
-        node.spheres[p] = s;
-        node.max_parent_error[p] = e;
-        sphere = Some(match sphere {
-            Some(a) => sphere_union(a, s),
-            None => s,
-        });
-        max_err = max_err.max(e);
+    let children: Vec<Item> = (0..parts)
+        .map(|p| build_subtree(&items[p * n / parts..(p + 1) * n / parts], nodes))
+        .collect();
+    fill_node(idx, &children, nodes)
+}
+
+/// The hierarchy over an asset's groups, `levels` from the finest to the
+/// coarsest; the root is node 0.
+///
+/// Every level has a subtree of its own. Groups of different levels overlap in
+/// space, so a subtree of mixed levels would hold a coarse group's box and a
+/// fine group's together: too large to be hidden or outside the view, and with
+/// the coarse group's error, too large for the fine groups to be left out by.
+/// The finest levels hang nearest the root: they hold the most groups.
+fn build_hierarchy(levels: &[Vec<Item>]) -> Vec<GpuHierarchyNode> {
+    let mut nodes = vec![GpuHierarchyNode::default()];
+    let mut roots: Vec<Item> = levels
+        .iter()
+        .filter(|l| !l.is_empty())
+        .map(|l| build_subtree(l, &mut nodes))
+        .collect();
+    while roots.len() > NODE_FANOUT {
+        let idx = nodes.len();
+        nodes.push(GpuHierarchyNode::default());
+        let tail = roots.split_off(roots.len() - NODE_FANOUT);
+        roots.push(fill_node(idx, &tail, &mut nodes));
     }
-    nodes[idx as usize] = node;
-    (idx, sphere.unwrap(), max_err)
+    fill_node(0, &roots, &mut nodes);
+    nodes
 }
 
 fn align(v: usize, a: usize) -> usize {
@@ -368,26 +401,34 @@ pub fn write_vgeo(
     }
 
     // ── hierarchy over groups ──────────────────────────────────────────────
-    let mut items: Vec<(u64, Item)> = dag
+    // Along a Morton curve through the boxes of each level's groups.
+    let boxes: Vec<GpuNodeBox> = dag
         .groups
         .iter()
-        .enumerate()
-        .map(|(g, grp)| {
-            let s = grp.sphere;
-            (
-                morton3([s[0], s[1], s[2]], frame),
-                Item {
-                    id: group_id[g],
-                    sphere: s,
-                    err: grp.error,
-                },
-            )
+        .map(|g| GpuNodeBox::holding(g.clusters.iter().map(|&c| enc[c as usize].bounds.into())))
+        .collect();
+    let box_frame = morton_frame(boxes.iter().map(|b| b.center));
+    let level_total = dag.groups.iter().map(|g| g.level + 1).max().unwrap_or(0);
+    let mut levels: Vec<Vec<(u64, Item)>> = vec![Vec::new(); level_total as usize];
+    for (g, grp) in dag.groups.iter().enumerate() {
+        levels[grp.level as usize].push((
+            morton3(boxes[g].center, box_frame),
+            Item {
+                child: NODE_LEAF_BIT | group_id[g],
+                sphere: grp.sphere,
+                err: grp.error,
+                bounds: boxes[g],
+            },
+        ));
+    }
+    let levels: Vec<Vec<Item>> = levels
+        .into_iter()
+        .map(|mut l| {
+            l.sort_by_key(|(m, it)| (*m, it.child));
+            l.into_iter().map(|x| x.1).collect()
         })
         .collect();
-    items.sort_by_key(|(m, it)| (*m, it.id));
-    let items: Vec<Item> = items.into_iter().map(|x| x.1).collect();
-    let mut nodes = Vec::new();
-    build_node(&items, &mut nodes);
+    let nodes = build_hierarchy(&levels);
 
     // Pages that must be resident: everything in the top `resident_levels`.
     // Bounded by a page budget: take as many top levels as fit in

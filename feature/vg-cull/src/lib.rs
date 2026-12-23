@@ -262,7 +262,9 @@
 //!   share one `parent_error`/`parent_sphere`; a node's sphere contains the
 //!   `parent_sphere` of every cluster below it and `max_parent_error[i]` is
 //!   the max `parent_error` below (builder invariants; the monotonicity of the
-//!   cut depends on them).
+//!   cut depends on them). Its box holds what those clusters draw, and is what
+//!   the frustum and occlusion tests use: a hidden group is one job, not one
+//!   for each of its clusters.
 //! * Cone: `cutoff = cos(half-angle)` of the normal cone; a cluster is culled
 //!   when `dot(c - cam, axis) >= sqrt(1 - cutoff^2) * |c - cam| + r`
 //!   ([`helio_vg_format::cone_culled`]). `1.0` disables it.

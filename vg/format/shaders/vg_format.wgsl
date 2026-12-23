@@ -60,6 +60,8 @@ struct VgHierarchyNode {
     spheres: array<vec4<f32>, 4>,
     max_parent_error: vec4<f32>,
     children: vec4<u32>,
+    // `GpuNodeBox` of each child: centre, then half size.
+    boxes: array<array<f32, 6>, 4>,
 }
 
 struct VgGroupRef {

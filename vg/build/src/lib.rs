@@ -60,7 +60,8 @@ pub use reader::{PageView, ParseError, VgeoReader};
 /// placement under an error limit, partitions with meshoptimizer and stores a
 /// rigorous two-sided deviation from the original surface.
 /// Revision 16 stores each cluster's own box and longest edge (`GpuClusterBounds`).
-pub const COOK_REVISION: u32 = 16;
+/// Revision 17 builds the hierarchy a level at a time and stores a box of what is below each child.
+pub const COOK_REVISION: u32 = 17;
 
 pub fn is_current_cook(header: &helio_vg_format::VgeoHeader) -> bool {
     header.asset.flags >> 16 == COOK_REVISION
