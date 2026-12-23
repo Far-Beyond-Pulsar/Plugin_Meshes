@@ -126,15 +126,15 @@ pub struct SkeletalMeshComponent {
     /// with the skin influences and the palette below into the instance's
     /// posed vertices (`crate::skin_cache`), which every drawer and the
     /// ray-traced scene read.
-    #[gpu(buffer = "builtin_mesh_vertex", mirror = Once, content_id = "geometry_key")]
+    #[gpu(buffer = "builtin_mesh_vertex", mirror = Once, content_id = "geometry_key", shared)]
     #[serde(skip)]
     pub vertices: Vec<PackedVertex>,
-    #[gpu(buffer = "builtin_mesh_index", mirror = Once, content_id = "geometry_key")]
+    #[gpu(buffer = "builtin_mesh_index", mirror = Once, content_id = "geometry_key", shared)]
     #[serde(skip)]
     pub indices: Vec<u32>,
     // `helio_mesh_api::SKIN_VERTICES` (an attribute takes no const;
     // `skin_buffers_are_the_mesh_api_keys` pins it).
-    #[gpu(buffer = "skeletal_skin_vertices", mirror = Once, content_id = "geometry_key")]
+    #[gpu(buffer = "skeletal_skin_vertices", mirror = Once, content_id = "geometry_key", shared)]
     #[serde(skip)]
     pub skin_vertices: Vec<SkinVertex>,
     /// The joint palette the pose gives: one matrix a joint, the joint's

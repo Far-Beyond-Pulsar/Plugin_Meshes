@@ -181,18 +181,14 @@ fn vg_composed_keep(r: VgComposedRef, row: u32, m: mat4x4<f32>, vp: mat4x4<f32>,
 // At least the pixels one asset unit covers at the nearest point of any part of
 // the cluster row `row` (`vg_composed_px_per_unit` of each): taken at the nearest
 // point of the sphere that holds them all. The sphere is placed by a bound of
-// the matrix's largest stretch (Gershgorin's, of m^T m: the longest column when
-// they are orthogonal, more for a sheared one), and the depth gives way by the
+// the matrix's largest stretch (`vg_stretch_bound`), and the depth gives way by the
 // rounding of its terms.
 fn vg_composed_cluster_px_per_unit(m: mat4x4<f32>, row: VgComposedPart, vp: mat4x4<f32>, screen_height: f32) -> f32 {
     let xx = dot(m[0].xyz, m[0].xyz);
     let yy = dot(m[1].xyz, m[1].xyz);
     let zz = dot(m[2].xyz, m[2].xyz);
-    let xy = abs(dot(m[0].xyz, m[1].xyz));
-    let yz = abs(dot(m[1].xyz, m[2].xyz));
-    let zx = abs(dot(m[2].xyz, m[0].xyz));
     let scale = sqrt(max(xx, max(yy, zz)));
-    let stretch = sqrt(max(xx + xy + zx, max(yy + xy + yz, zz + yz + zx)));
+    let stretch = vg_stretch_bound(m);
     let reach = row.axis.x * stretch;
     let c = (m * vec4<f32>(row.centre, 1.0)).xyz;
     let depth = (vp * vec4<f32>(c, 1.0)).w;

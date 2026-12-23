@@ -186,13 +186,15 @@ pub enum Role {
     Foliage,
 }
 
+/// Keys a material override once had: stored and never changing the picture (a composed plant draws with the mesh
+/// section's material). A file that has them still loads; they are read over and not written again.
+const RETIRED_MATERIAL_KEYS: [&str; 2] = ["alpha_cutoff", "two_sided"];
+
 /// One material's cook and host overrides (all `None`: none).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct MaterialOverride {
     pub material: u32,
     pub role: Option<Role>,
-    pub alpha_cutoff: Option<f32>,
-    pub two_sided: Option<bool>,
     /// The `.mesh` section the material draws with.
     pub section: Option<u32>,
 }
@@ -203,12 +205,6 @@ impl MaterialOverride {
         m.insert("material".into(), json!(self.material));
         if let Some(r) = self.role {
             m.insert("role".into(), json!(if r == Role::Solid { "solid" } else { "foliage" }));
-        }
-        if let Some(a) = self.alpha_cutoff {
-            m.insert("alpha_cutoff".into(), json!(a));
-        }
-        if let Some(t) = self.two_sided {
-            m.insert("two_sided".into(), json!(t));
         }
         if let Some(s) = self.section {
             m.insert("section".into(), json!(s));
@@ -225,14 +221,12 @@ impl MaterialOverride {
             Some(Some("foliage")) => Some(Role::Foliage),
             Some(_) => return Err("role must be \"solid\" or \"foliage\"".into()),
         };
-        let alpha_cutoff = m.get("alpha_cutoff").map(|a| a.as_f64().map(|a| a as f32).filter(|a| (0.0..=1.0).contains(a)).ok_or("alpha_cutoff must be 0..1")).transpose()?;
-        let two_sided = m.get("two_sided").map(|t| t.as_bool().ok_or("two_sided must be true or false")).transpose()?;
         for k in m.keys() {
-            if !["material", "role", "alpha_cutoff", "two_sided", "section"].contains(&k.as_str()) {
+            if !["material", "role", "section"].contains(&k.as_str()) && !RETIRED_MATERIAL_KEYS.contains(&k.as_str()) {
                 return Err(format!("unknown material override {k}"));
             }
         }
-        Ok(Self { material: u("material")?.ok_or("a material override needs a material")?, role, alpha_cutoff, two_sided, section: u("section")? })
+        Ok(Self { material: u("material")?.ok_or("a material override needs a material")?, role, section: u("section")? })
     }
 }
 
@@ -396,12 +390,10 @@ impl Layer {
                 Some(Role::Solid) => 1,
                 Some(Role::Foliage) => 2,
             });
-            f(&mut b, b'a', m.alpha_cutoff.map_or(-1.0, |a| a));
-            b.push(match m.two_sided {
-                None => 0,
-                Some(false) => 1,
-                Some(true) => 2,
-            });
+            // What the retired alpha cutoff and two-sided overrides hashed when unset, so a layer that never had
+            // them keeps the key it was cooked under.
+            f(&mut b, b'a', -1.0);
+            b.push(0);
             // Only when set, so a layer without one keeps the key it was cooked under.
             if let Some(s) = m.section {
                 b.push(b's');
@@ -435,8 +427,8 @@ impl Layer {
         self.materials.iter().filter_map(|m| m.section.map(|s| (m.material, s))).collect()
     }
 
-    /// The source the cook builds from: the placement edits applied, then the material overrides (role, alpha
-    /// cutoff, two-sided) over the source's materials. A `section` override changes nothing of the source (see
+    /// The source the cook builds from: the placement edits applied, then the material overrides' roles over the
+    /// source's materials. A `section` override changes nothing of the source (see
     /// [`Layer::section_overrides`]). With nothing to apply the source comes back unchanged.
     pub fn apply_to_source(&self, source: &PlantSource) -> Applied {
         let (mut plant, orphans) = if self.edits.is_empty() { (source.clone(), Vec::new()) } else { apply(source, &self.edits) };
@@ -448,12 +440,6 @@ impl Layer {
             };
             if let Some(r) = m.role {
                 target.role = if r == Role::Solid { MaterialRole::Solid } else { MaterialRole::Foliage };
-            }
-            if let Some(a) = m.alpha_cutoff {
-                target.alpha_cutoff = Some(a);
-            }
-            if let Some(t) = m.two_sided {
-                target.two_sided = t;
             }
         }
         Applied { source: plant, orphans, unknown_materials }
@@ -477,7 +463,7 @@ fn transform_bytes(t: &Affine) -> Vec<u8> {
 impl MaterialOverride {
     /// Whether the override sets nothing.
     fn is_empty(&self) -> bool {
-        self.role.is_none() && self.alpha_cutoff.is_none() && self.two_sided.is_none() && self.section.is_none()
+        self.role.is_none() && self.section.is_none()
     }
 }
 
@@ -600,9 +586,9 @@ mod overrides_tests {
         for bad in [json!({"level_bias": 9.0}), json!({"twig_cap": 3.0}), json!({"twig_px": 0.6}), json!({"colour": 1}), json!([1]), json!({"exponents": [1.0]})] {
             assert!(Overrides::from_json(&bad).is_err(), "{bad}");
         }
-        let m = MaterialOverride { material: 2, role: Some(Role::Foliage), alpha_cutoff: Some(0.4), two_sided: Some(true), section: Some(1) };
+        let m = MaterialOverride { material: 2, role: Some(Role::Foliage), section: Some(1) };
         assert_eq!(MaterialOverride::from_json(&m.to_json()).unwrap(), m);
-        assert!(MaterialOverride::from_json(&json!({"material": 0, "alpha_cutoff": 2.0})).is_err());
+        assert!(MaterialOverride::from_json(&json!({"material": 0, "colour": 2.0})).is_err());
         assert!(MaterialOverride::from_json(&json!({"role": "solid"})).is_err());
     }
 }
@@ -647,7 +633,7 @@ mod cook_tests {
             Layer { overrides: Overrides { twig_px: Some(0.75), ..Overrides::NONE }, ..base.clone() },
             Layer { overrides: Overrides { twig_px: Some(0.5), ..Overrides::NONE }, ..base.clone() },
             Layer { materials: vec![MaterialOverride { material: 1, role: Some(Role::Solid), ..Default::default() }], ..base.clone() },
-            Layer { materials: vec![MaterialOverride { material: 1, two_sided: Some(true), ..Default::default() }], ..base.clone() },
+            Layer { materials: vec![MaterialOverride { material: 1, role: Some(Role::Foliage), ..Default::default() }], ..base.clone() },
             Layer { materials: vec![MaterialOverride { material: 1, section: Some(0), ..Default::default() }], ..base.clone() },
             Layer { materials: vec![MaterialOverride { material: 1, section: Some(1), ..Default::default() }], ..base.clone() },
             Layer { edits: vec![Edit::Delete { key }], ..base.clone() },
@@ -666,6 +652,30 @@ mod cook_tests {
         }
     }
 
+    /// A file written with the retired overrides loads, drops them, and writes without them. An override that
+    /// only had those changes nothing; one that never had them keeps the key it was cooked under.
+    #[test]
+    fn retired_material_keys_still_load_and_change_nothing() {
+        let old = br#"{"version":1,"materials":[{"material":1,"alpha_cutoff":0.3,"two_sided":true}]}"#;
+        let layer = decode(old).unwrap();
+        assert_eq!(layer.materials, vec![MaterialOverride { material: 1, ..Default::default() }]);
+        assert_eq!(layer.cook_hash(), 0, "nothing left to cook differently");
+        assert_eq!(layer.apply_to_source(&plant()).source, plant());
+        assert!(!String::from_utf8(encode(&layer).unwrap()).unwrap().contains("two_sided"));
+
+        let with_role = br#"{"version":1,"materials":[{"material":1,"role":"solid","alpha_cutoff":0.3}]}"#;
+        let layer = decode(with_role).unwrap();
+        assert_eq!(layer.apply_to_source(&plant()).source.materials[1].alpha_cutoff, None);
+        // `m`, the material, the role, then the bytes the two retired overrides hashed when unset.
+        let mut key = vec![b'm'];
+        key.extend_from_slice(&1u32.to_le_bytes());
+        key.push(1);
+        key.push(b'a');
+        key.extend_from_slice(&(-1.0f32).to_le_bytes());
+        key.push(0);
+        assert_eq!(layer.cook_hash(), fnv1a64(&key));
+    }
+
     #[test]
     fn the_cooks_source_has_the_editors_edits_and_the_material_overrides() {
         let p = plant();
@@ -674,7 +684,7 @@ mod cook_tests {
         let layer = Layer {
             edits: edits.clone(),
             materials: vec![
-                MaterialOverride { material: 0, role: Some(Role::Foliage), alpha_cutoff: Some(0.4), two_sided: Some(true), ..Default::default() },
+                MaterialOverride { material: 0, role: Some(Role::Foliage), ..Default::default() },
                 MaterialOverride { material: 9, role: Some(Role::Solid), ..Default::default() },
             ],
             ..Layer::default()
@@ -685,8 +695,7 @@ mod cook_tests {
         assert_eq!(a.orphans, editor_orphans);
         assert_eq!(a.orphans.len(), 1);
         assert_eq!(a.unknown_materials, vec![9]);
-        let m = &a.source.materials[0];
-        assert_eq!((m.role, m.alpha_cutoff, m.two_sided), (MaterialRole::Foliage, Some(0.4), true));
+        assert_eq!(a.source.materials[0].role, MaterialRole::Foliage);
         assert_eq!(a.source.materials[1], p.materials[1], "an untouched material stays");
     }
 }
