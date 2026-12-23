@@ -22,8 +22,8 @@ use glam::{Mat3, Mat4, Quat, Vec2, Vec3};
 use helio_core::{BlasGeometry, BlasManager, BlasSegment, TlasInstanceInput, TlasManager};
 use helio_frame_api::rays::stream::SurfaceDetail;
 use helio_frame_api::rays::stream::{
-    self, space_of_slot, RayClass, SceneHit, SceneRay, SceneSurface, Stream, StreamBuffers,
-    TracerId, MASK_ALL, MASK_MOVABLE, MASK_STATIC, MASK_SURFACES, SPACE_ANY,
+    self, space_of_slot, way_through, RayClass, SceneHit, SceneRay, SceneSurface, Stream,
+    StreamBuffers, TracerId, MASK_ALL, MASK_MOVABLE, MASK_STATIC, MASK_SURFACES, SPACE_ANY,
 };
 use helio_mats::{MaterialProgram, MaterialPrograms};
 use helio_mesh_api::{
@@ -695,6 +695,9 @@ fn trace(
             scene.map(|s| &s.programs),
             SurfaceDetail::Full,
         );
+        if let Some(surfaces) = &buffers.surfaces {
+            tracer.record_way(&gpu.device, &mut cmds, surfaces);
+        }
     }
     gpu.queue.submit([encoder.finish()]);
     Traced {
@@ -1128,6 +1131,7 @@ fn the_nearer_of_the_row_s_hit_and_the_meshes_stands() {
         specular: 6,
         subsurface: 7,
         anisotropy: 8,
+        way: 9,
     };
     let traced = trace(
         gpu,
@@ -1474,6 +1478,130 @@ fn occlusion_rows_multiply_what_the_meshes_let_through() {
         traced.hits[6], clear,
         "a movable-only ray met static casters"
     );
+}
+
+/// Nearest-hit rays pass sheets and their rows say what those let through
+/// of the light coming back: the sheets before the ray's hit alone, whichever
+/// tracer found it (another's tint kept), along the whole ray where it hit
+/// nothing (the sky through a window); a coarse volume tints none.
+#[test]
+fn nearest_rows_say_what_the_glass_on_their_way_lets_through() {
+    let Some(gpu) = gpu() else { return };
+    let at = |x: f32, z: f32| Mat4::from_translation(Vec3::new(x, 0.0, z));
+    let quads = [
+        // A pane at x 0, two at x 3, a coarse volume at x 6; opaque quads
+        // one metre behind the panes' and the volume's left halves.
+        Quad {
+            transmission: SHEET_TINT,
+            transform: at(0.0, 0.0),
+            ..Default::default()
+        },
+        Quad {
+            transmission: SHEET_TINT,
+            transform: at(3.0, 0.0),
+            ..Default::default()
+        },
+        Quad {
+            transmission: SHEET_TINT,
+            transform: at(3.0, -0.5),
+            ..Default::default()
+        },
+        Quad {
+            flags: RAY_INSTANCE_VOLUME | RAY_INSTANCE_TWO_SIDED,
+            transmission: SHEET_TINT,
+            transform: at(6.0, 0.0),
+            ..Default::default()
+        },
+        Quad {
+            transform: at(-1.0, -1.0),
+            ..Default::default()
+        },
+        Quad {
+            transform: at(2.0, -1.0),
+            ..Default::default()
+        },
+        Quad {
+            transform: at(5.0, -1.0),
+            ..Default::default()
+        },
+    ];
+    let table = materials(gpu, &[material(0.5, 0.0)]);
+    let scene = scene(gpu, &quads);
+    let from = |x: f32, z: f32, mask: u8| ray(Vec3::new(x, 0.1, z), Vec3::NEG_Z, 10.0, 0.0, mask);
+    let clear = SceneHit::default();
+    let other = |t: f32| SceneHit {
+        t,
+        a: 1 << 28,
+        b: 7,
+        c: 9,
+    };
+    let half = 512 | (512 << 10) | (512 << 20);
+    let one = Vec3::ONE;
+    let left = 1.0 - 512.0 / 1023.0;
+    // The ray, its row before the meshes trace it, what its way lets
+    // through, and where it ends (0: nowhere).
+    let cases = [
+        (from(-0.5, 2.0, MASK_ALL), clear, SHEET_TINT, 3.0),
+        (from(0.5, 2.0, MASK_ALL), clear, SHEET_TINT, 0.0),
+        (
+            from(2.5, 2.0, MASK_ALL),
+            clear,
+            SHEET_TINT * SHEET_TINT,
+            3.0,
+        ),
+        (
+            from(3.5, 2.0, MASK_ALL),
+            clear,
+            SHEET_TINT * SHEET_TINT,
+            0.0,
+        ),
+        // It starts behind the pane.
+        (from(-0.5, -0.25, MASK_ALL), clear, one, 0.75),
+        // Another tracer's hit before the pane, and between it and the quad
+        // (that kind's own glass let half through).
+        (from(-0.5, 2.0, MASK_ALL), other(1.5), one * left, 1.5),
+        (
+            from(-0.5, 2.0, MASK_ALL),
+            other(2.5),
+            SHEET_TINT * left,
+            2.5,
+        ),
+        // It sees no static caster; the volume.
+        (from(-0.5, 2.0, MASK_MOVABLE), clear, one, 0.0),
+        (from(5.5, 2.0, MASK_ALL), clear, one, 3.0),
+        (from(6.5, 2.0, MASK_ALL), clear, one, 0.0),
+    ];
+    let rays = cases.map(|case| case.0);
+    let held = cases.map(|case| case.1);
+    let kept = SceneSurface {
+        base_color: 0x0102_0304,
+        way: half,
+        ..Default::default()
+    };
+    let traced = trace(
+        gpu,
+        RayClass::Nearest,
+        &rays,
+        rays.len() as u32,
+        Some(&held),
+        Some(&[kept; 10]),
+        Some(&scene),
+        Some(&table),
+        1,
+    );
+    for (k, (_, held, want, end)) in cases.into_iter().enumerate() {
+        let (hit, surface) = (&traced.hits[k], &traced.surfaces[k]);
+        assert!((hit.t - end).abs() < 1e-3, "ray {k} ends at {}", hit.t);
+        let way = Vec3::from(way_through(hit, surface));
+        assert!(
+            (way - want).abs().max_element() < 2.0 / 1023.0,
+            "ray {k}: {way} want {want}"
+        );
+        if held.t > 0.0 {
+            assert_eq!(*hit, held, "ray {k}: the other tracer's hit");
+            assert_eq!(surface.base_color, kept.base_color, "ray {k}");
+        }
+    }
 }
 
 /// A coarse volume (a far canopy's box) dims a ray that asks for volumes and
@@ -3844,7 +3972,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                         });
                         let surfaces = device.create_buffer(&wgpu::BufferDescriptor {
                             label: Some("gbuffer surfaces at pixels"),
-                            size: u64::from(count) * 32,
+                            size: u64::from(count) * SceneSurface::BYTES,
                             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
                             mapped_at_creation: false,
                         });
