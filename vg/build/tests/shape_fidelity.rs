@@ -585,7 +585,10 @@ pub fn cam_for(center: V3, radius: f32, frac: f32, yaw: f32, pitch: f32) -> Cam 
 /// Builds `mesh`, then for every camera compares the cut (tau 1 px at `height`) with the full mesh.
 pub fn cpu_ab(name: &str, mesh: &RawMesh, height: u32, out: Option<&Path>) -> Vec<(String, usize, ShotDiff)> {
     let started = std::time::Instant::now();
-    let bytes = build_vgeo(&mesh.input(), &BuildOptions { content_id: [1, 2], resident_levels: 2 }).unwrap();
+    // VGFIX_KEEP_COVER: as with the project setting Keep Thin Shapes.
+    let keep = std::env::var_os("VGFIX_KEEP_COVER").is_some();
+    let options = BuildOptions { content_id: [1, 2], resident_levels: 2 };
+    let bytes = build_vgeo_observed(&mesh.input(), &options, keep, &mut |_| {}).unwrap();
     let r = VgeoReader::parse(&bytes).unwrap();
     let (c, rad) = mesh.bounds();
     let full = full_tris(mesh);
