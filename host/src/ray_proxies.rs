@@ -507,7 +507,7 @@ impl VgRayProxies {
                     range,
                     sections: build.sections.clone(),
                     source_triangles: build.source_triangles,
-                    surface_error: lod.surface_error,
+                    surface_error: build.surface_error,
                 },
             );
         }
