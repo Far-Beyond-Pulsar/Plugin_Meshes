@@ -48,13 +48,21 @@ enable wgpu_ray_query;
 @group(0) @binding(11) var<storage, read> skinned_vertices: array<u32>;
 // The coordinate spaces' mask groups (`helio_mesh_api::RAY_SPACE_GROUPS`).
 @group(0) @binding(12) var<storage, read> space_groups: array<u32>;
+// The frame's statistics (a stand-in where none are kept).
+@group(0) @binding(10) var<storage, read_write> stats: array<atomic<u32>>;
 // Group 1: the material rows and the texture table for cut-outs' alpha
 // (`helio_mats::vg_alpha`, spliced in before this file, from binding 1).
 
 struct MeshRayFrame {
     // x: this frame's seed, y: this tracer's id in the stream's hits, z: how
-    // many pixels a drawn cut may be off its mesh (`RAY_DRAWN_ERROR`, f32).
+    // many pixels a drawn cut may be off its mesh (`RAY_DRAWN_ERROR`, f32), w:
+    // the statistic of rays ended by MESH_RAY_CANDIDATES (`CUT_STAT`).
     info: vec4<u32>,
+}
+
+// Counts a ray that MESH_RAY_CANDIDATES ended. Rare, so an atomic each.
+fn count_cut() {
+    atomicAdd(&stats[trace.info.w], 1u);
 }
 
 // Whether row `i` lets light through (a sheet) rather than stopping it.
@@ -106,7 +114,13 @@ fn nearest_from(ray: SceneRay, cull: vec2<u32>, start: f32, reach: f32, seed: u3
         if cut_outs <= MAX_CUT_OUTS {
             there = cut_out_surface(candidate, ray.dir, scene_ray_footprint(ray, candidate.t), seed);
         } else {
-            there = candidates > MESH_RAY_CANDIDATES || cut_out_draw(candidate, seed) < cut_out_mean(row);
+            if candidates > MESH_RAY_CANDIDATES {
+                count_cut();
+                rayQueryConfirmIntersection(&q);
+                rayQueryTerminate(&q);
+                break;
+            }
+            there = cut_out_draw(candidate, seed) < cut_out_mean(row);
         }
         if there { rayQueryConfirmIntersection(&q); }
     }
@@ -172,6 +186,7 @@ fn mesh_rays_occlusion(@builtin(global_invocation_id) id: vec3<u32>) {
     let cull = mesh_ray_cull(ray);
     if cull.x == 0u { return; }
     let res = mesh_ray_through_from(ray, ray_seed(row), cull, drawn_error_of(held));
+    if res.cut { count_cut(); }
     // Nothing of the meshes on the way: the row stays as it is.
     if all(res.through >= vec3<f32>(1.0)) { return; }
     hits[row] = scene_occlusion_at(held, res.through, res.t);

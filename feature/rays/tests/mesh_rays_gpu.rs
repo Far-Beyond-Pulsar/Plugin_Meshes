@@ -643,7 +643,9 @@ fn trace(
     materials: Option<&Materials>,
     frame: u64,
 ) -> Traced {
-    trace_drawn(gpu, class, rays, count, hits, surfaces, scene, materials, frame, 0.0)
+    trace_drawn(
+        gpu, class, rays, count, hits, surfaces, scene, materials, frame, 0.0,
+    )
 }
 
 /// [`trace`] with drawn cuts `drawn` pixels off their meshes.
@@ -1390,16 +1392,37 @@ fn a_ray_past_many_holes_is_dimmed_by_what_the_rest_cover() {
     let texture = alpha_texture(gpu, 64, |x, _| if x < 16 { 255 } else { 0 });
     let through = 0.75_f32.powi(2);
     let rays: Vec<SceneRay> = (0..4096)
-        .map(|k| ray(Vec3::new(0.2 + (k % 64) as f32 * 0.01, (k / 64) as f32 * 0.01, 3.0), Vec3::NEG_Z, 10.0, 0.0, MASK_ALL))
+        .map(|k| {
+            ray(
+                Vec3::new(0.2 + (k % 64) as f32 * 0.01, (k / 64) as f32 * 0.01, 3.0),
+                Vec3::NEG_Z,
+                10.0,
+                0.0,
+                MASK_ALL,
+            )
+        })
         .collect();
     let table = cut_out_materials(gpu, &quads, &texture);
     let cards = scene(gpu, &quads);
     let count = rays.len() as u32;
-    let dimmed = trace(gpu, RayClass::Occlusion, &rays, count, None, None, Some(&cards), Some(&table), 1);
+    let dimmed = trace(
+        gpu,
+        RayClass::Occlusion,
+        &rays,
+        count,
+        None,
+        None,
+        Some(&cards),
+        Some(&table),
+        1,
+    );
     for (k, hit) in dimmed.hits.iter().enumerate() {
         assert!(hit.t <= 0.0, "ray {k} is blocked: {hit:?}");
         let stopped = (hit.b & 1023) as f32 / 1023.0;
-        assert!((stopped - (1.0 - through)).abs() < 0.01, "ray {k}: {stopped} stopped");
+        assert!(
+            (stopped - (1.0 - through)).abs() < 0.01,
+            "ray {k}: {stopped} stopped"
+        );
     }
     quads.push(Quad {
         material: 1,
@@ -1408,8 +1431,23 @@ fn a_ray_past_many_holes_is_dimmed_by_what_the_rest_cover() {
     });
     let table = cut_out_materials(gpu, &quads, &texture);
     let floored = scene(gpu, &quads);
-    let met = trace(gpu, RayClass::Nearest, &rays, count, None, None, Some(&floored), Some(&table), 1);
-    let floor = met.hits.iter().filter(|hit| (hit.t - 4.0).abs() < 1e-3).count() as f32 / count as f32;
+    let met = trace(
+        gpu,
+        RayClass::Nearest,
+        &rays,
+        count,
+        None,
+        None,
+        Some(&floored),
+        Some(&table),
+        1,
+    );
+    let floor = met
+        .hits
+        .iter()
+        .filter(|hit| (hit.t - 4.0).abs() < 1e-3)
+        .count() as f32
+        / count as f32;
     eprintln!("{floor} of the rays reach the floor, {through} expected");
     assert!((floor - through).abs() < 0.05, "{floor}");
 }
@@ -1693,7 +1731,14 @@ fn a_ray_does_not_meet_the_copy_of_the_surface_it_leaves() {
         // Exact: a surface under it is in its shadow.
         copy(200.0, 1.0, 0.0),
         // Something in the way, 1 m over the second.
-        Quad { transform: Mat4::from_scale_rotation_translation(Vec3::splat(20.0), Quat::IDENTITY, Vec3::new(100.0, 0.0, 1.0)), ..Default::default() },
+        Quad {
+            transform: Mat4::from_scale_rotation_translation(
+                Vec3::splat(20.0),
+                Quat::IDENTITY,
+                Vec3::new(100.0, 0.0, 1.0),
+            ),
+            ..Default::default()
+        },
     ];
     let scene = scene(gpu, &quads);
     let rows = [material(0.4, 0.0)];
@@ -1712,7 +1757,17 @@ fn a_ray_does_not_meet_the_copy_of_the_surface_it_leaves() {
     ];
     let rays: Vec<SceneRay> = cases.iter().map(|(ray, _)| *ray).collect();
     for class in [RayClass::Nearest, RayClass::Occlusion] {
-        let traced = trace(gpu, class, &rays, rays.len() as u32, None, None, Some(&scene), Some(&table), 1);
+        let traced = trace(
+            gpu,
+            class,
+            &rays,
+            rays.len() as u32,
+            None,
+            None,
+            Some(&scene),
+            Some(&table),
+            1,
+        );
         for (k, (_, stop)) in cases.iter().enumerate() {
             let t = traced.hits[k].t;
             match stop {
@@ -1732,7 +1787,11 @@ fn a_pixel_s_ray_does_not_meet_the_mesh_its_cut_was_drawn_from() {
     let Some(gpu) = gpu() else { return };
     let at = |x: f32, scale: f32, flags: u32| Quad {
         flags,
-        transform: Mat4::from_scale_rotation_translation(Vec3::splat(scale), Quat::IDENTITY, Vec3::new(x, 0.0, 0.0)),
+        transform: Mat4::from_scale_rotation_translation(
+            Vec3::splat(scale),
+            Quat::IDENTITY,
+            Vec3::new(x, 0.0, 0.0),
+        ),
         ..Default::default()
     };
     let cut = helio_mesh_api::RAY_INSTANCE_CUT;
@@ -1756,17 +1815,45 @@ fn a_pixel_s_ray_does_not_meet_the_mesh_its_cut_was_drawn_from() {
         (from(0.0, 0.08, 0.08), hit, Some(0.08)),
     ];
     let rays: Vec<SceneRay> = cases.iter().map(|(ray, ..)| *ray).collect();
-    let asked: Vec<SceneHit> = cases.iter().map(|(_, origin, _)| SceneHit { t: 0.0, a: *origin, b: 0, c: 0 }).collect();
+    let asked: Vec<SceneHit> = cases
+        .iter()
+        .map(|(_, origin, _)| SceneHit {
+            t: 0.0,
+            a: *origin,
+            b: 0,
+            c: 0,
+        })
+        .collect();
     for class in [RayClass::Nearest, RayClass::Occlusion] {
         let asked = (class == RayClass::Occlusion).then_some(asked.as_slice());
-        let traced = trace_drawn(gpu, class, &rays, rays.len() as u32, asked, None, Some(&scene), Some(&table), 1, 1.33);
+        let traced = trace_drawn(
+            gpu,
+            class,
+            &rays,
+            rays.len() as u32,
+            asked,
+            None,
+            Some(&scene),
+            Some(&table),
+            1,
+            1.33,
+        );
         for (k, (_, origin, stop)) in cases.iter().enumerate() {
             // A nearest-hit row does not say what its ray leaves.
-            if class == RayClass::Nearest && *origin == hit { continue; }
+            if class == RayClass::Nearest && *origin == hit {
+                continue;
+            }
             let t = traced.hits[k].t;
             match stop {
-                None => assert!(t <= 0.0, "ray {k} met the mesh its surface was drawn from at {t}"),
-                Some(depth) => assert!((t - depth / up.z).abs() < 1e-3, "ray {k} stopped at {t}, not {}", depth / up.z),
+                None => assert!(
+                    t <= 0.0,
+                    "ray {k} met the mesh its surface was drawn from at {t}"
+                ),
+                Some(depth) => assert!(
+                    (t - depth / up.z).abs() < 1e-3,
+                    "ray {k} stopped at {t}, not {}",
+                    depth / up.z
+                ),
             }
         }
     }
