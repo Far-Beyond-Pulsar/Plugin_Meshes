@@ -1,6 +1,7 @@
 //! The sets of a view: `shaders/sets_cull.wgsl` and the passes that record it.
 
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use helio_core::graph::ResourceBuilder;
 use helio_core::gpu_cache::BindGroupSlot;
@@ -529,6 +530,8 @@ struct View {
     run: MeshSetRun,
     /// The run draws this frame, its parameters without the queue.
     params: Option<Params>,
+    /// Since when the sets are drawn classic for the run's pipelines alone.
+    compiling: Option<Instant>,
     /// Where the run's cull counted the last frame.
     state: Option<wgpu::Buffer>,
 }
@@ -557,7 +560,7 @@ pub fn passes(
     run.gate.set(false);
     let cull = SetCull::new(device);
     let buffers = cull.buffers.clone();
-    let view = Arc::new(Mutex::new(View { cull, link, table: Arc::default(), run, params: None, state: None }));
+    let view = Arc::new(Mutex::new(View { cull, link, table: Arc::default(), run, params: None, compiling: None, state: None }));
     let source = Arc::<SetSource>::default();
     let early = MeshSetCullPass { view: Arc::clone(&view), buffers, source: Arc::clone(&source), last_origin: None };
     (early, MeshSetLatePass { view }, source)
@@ -579,7 +582,13 @@ impl RenderPass for MeshSetCullPass {
         // While its pipelines compile the sets are drawn classic.
         let run = member && view.run.tests_depth().is_some() && view.table.virtual_geometry;
         view.run.gate.set(run);
-        if member && !view.table.classic && !(run && view.run.gate.pipelines_ready()) {
+        let ready = view.run.gate.pipelines_ready();
+        if run && !ready {
+            view.compiling.get_or_insert_with(Instant::now);
+        } else if let Some(since) = view.compiling.take() {
+            log::info!("mesh instances: drawn without virtual geometry for {} ms, until its pipelines had compiled", since.elapsed().as_millis());
+        }
+        if member && !view.table.classic && !(run && ready) {
             view.table = Arc::new(MeshSetTable { classic: true, ..(*view.table).clone() });
         }
         if !member {

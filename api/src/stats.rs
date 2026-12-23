@@ -110,6 +110,8 @@ pub const SET_INSTANCES_LIMIT: &str = "meshes.set_instances_limit";
 /// frame draws (`mesh_instances.classic_triangles`).
 pub const SET_CLASSIC_TRIANGLES: &str = "meshes.set_classic_triangles";
 pub const SET_CLASSIC_TRIANGLES_LIMIT: &str = "meshes.set_classic_triangles_limit";
+/// The meshes the sets draw without virtual geometry until their clusters are there.
+pub const SET_MESHES_WAITING: &str = "meshes.set_meshes_waiting";
 /// The instances of the sets traced light sees, and the most
 /// (`mesh_instances.ray_instances`).
 pub const SET_RAY_INSTANCES: &str = "meshes.set_ray_instances";

@@ -23,6 +23,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use engine_backend::scene::SharedScene;
 use helio_core::{SceneDerivation, SceneDerivationContext, SceneDerivationOutput};
@@ -184,6 +185,7 @@ pub(crate) struct InstancedMeshHost {
     /// above them.
     places: Option<Places>,
     watched: HashSet<Entity>,
+    arrivals: Arrivals,
 }
 
 struct Places {
@@ -216,6 +218,7 @@ impl InstancedMeshHost {
             rays: Arc::default(),
             places: None,
             watched: HashSet::new(),
+            arrivals: Arrivals::default(),
         }
     }
 
@@ -251,6 +254,7 @@ impl InstancedMeshHost {
         stats.add_named(stats::SET_INSTANCES_LIMIT, u64::from(limits.instances));
         stats.add_named(stats::SET_CLASSIC_TRIANGLES, u64::from(report.classic_triangles) * 64);
         stats.add_named(stats::SET_CLASSIC_TRIANGLES_LIMIT, u64::from(limits.classic_triangles) * 64);
+        stats.add_named(stats::SET_MESHES_WAITING, self.arrivals.waiting.len() as u64);
         stats.add_named(stats::SET_RAY_INSTANCES, self.rays.traced.load(std::sync::atomic::Ordering::Relaxed) as u64);
         stats.add_named(stats::SET_RAY_INSTANCES_LIMIT, self.rays.most as u64);
     }
@@ -732,6 +736,7 @@ impl InstancedMeshHost {
             table.cells = 0;
         }
         let mut groups: HashMap<u128, Group> = HashMap::new();
+        let mut shown: HashMap<u128, (&str, bool)> = HashMap::new();
         for (at, row) in rows.iter_mut().enumerate() {
             let Some(set) = self.rows[at].and_then(|entity| self.sets.get(&entity)) else { continue };
             if let Loading::Placed { placements, .. } = &set.state {
@@ -804,11 +809,16 @@ impl InstancedMeshHost {
                 Loading::Placed { placements, .. } => placements.count(),
                 _ => 0,
             };
+            if set.authored.virtual_geometry {
+                let mesh = shown.entry(set.want.key()).or_insert((set.authored.mesh_asset.as_str(), slot.is_some()));
+                mesh.1 |= slot.is_some();
+            }
             table.classic |= slot.is_none();
             table.virtual_geometry |= slot.is_some();
             table.casts |= set.authored.cast_shadows;
             table.fades |= fade_start < draw_distance;
         }
+        self.arrivals.follow(&shown, Instant::now());
         table.groups = groups.len() as u32;
         let (draws, segments) = grouped(draws);
         table.draws = draws.len() as u32;
@@ -819,6 +829,46 @@ impl InstancedMeshHost {
         let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
         pending.sets = Some(rows);
         pending.draws = Some(draws);
+    }
+}
+
+/// How long the meshes of the sets draw without virtual geometry until their clusters are there.
+#[derive(Default)]
+struct Arrivals {
+    waiting: HashMap<u128, Instant>,
+    /// The meshes that waited since the last report.
+    took: Vec<(Duration, String)>,
+}
+
+impl Arrivals {
+    /// `shown`: the meshes with a set that is shown and wants virtual geometry: their file, and
+    /// whether their clusters are there. One line in the log once none waits any more.
+    fn follow(&mut self, shown: &HashMap<u128, (&str, bool)>, now: Instant) {
+        self.waiting.retain(|key, _| shown.contains_key(key));
+        for (key, (mesh, there)) in shown {
+            if !there {
+                self.waiting.entry(*key).or_insert(now);
+            } else if let Some(since) = self.waiting.remove(key) {
+                self.took.push((now - since, file_name(std::path::Path::new(mesh))));
+            }
+        }
+        if let Some((median, longest, mesh)) = self.report() {
+            tracing::info!(
+                "mesh instances: {} meshes drew without virtual geometry until their clusters arrived, half of them for up \
+                 to {median} ms, the longest {longest} ms ({mesh})",
+                self.took.len()
+            );
+            self.took.clear();
+        }
+    }
+
+    fn report(&mut self) -> Option<(u128, u128, String)> {
+        if !self.waiting.is_empty() || self.took.is_empty() {
+            return None;
+        }
+        self.took.sort();
+        let (longest, mesh) = self.took.last()?;
+        Some((self.took[self.took.len() / 2].0.as_millis(), longest.as_millis(), mesh.clone()))
     }
 }
 
@@ -1175,5 +1225,30 @@ impl SceneDerivation for InstancedMeshPublisher {
             flushed: Vec::new(),
             recorded,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_wait_for_clusters_is_reported_once_none_waits() {
+        let mut arrivals = Arrivals::default();
+        let start = Instant::now();
+        let mut at = |ms: u64, a: bool, b: bool| {
+            let shown = HashMap::from([(1, ("meshes/a.mesh", a)), (2, ("meshes/b.mesh", b)), (3, ("meshes/c.mesh", true))]);
+            arrivals.follow(&shown, start + Duration::from_millis(ms));
+            (arrivals.waiting.len(), arrivals.took.len())
+        };
+        assert_eq!(at(0, false, false), (2, 0), "one that has its clusters at once does not wait");
+        assert_eq!(at(40, true, false), (1, 1));
+        assert_eq!(at(90, true, true), (0, 0), "reported and forgotten");
+        arrivals.took = vec![(Duration::from_millis(90), "b".into()), (Duration::from_millis(40), "a".into())];
+        assert_eq!(arrivals.report(), Some((90, 90, "b".into())));
+        // A mesh that is hidden before its clusters come is not waited for.
+        arrivals.follow(&HashMap::from([(1, ("meshes/a.mesh", false))]), start);
+        arrivals.follow(&HashMap::new(), start);
+        assert!(arrivals.waiting.is_empty());
     }
 }
