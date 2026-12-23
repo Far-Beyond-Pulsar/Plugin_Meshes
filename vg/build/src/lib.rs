@@ -32,6 +32,7 @@ mod parts;
 mod part_chains;
 mod partition;
 mod reader;
+mod charts;
 mod explain;
 mod simplify;
 mod widen;

@@ -30,9 +30,10 @@
 //! the first level a group did not get through and goes on from there with
 //! those free to move (`simplify_group`'s `free`), so the finer levels keep
 //! every seam, and every mesh that never gets there is as without it.
-//! A triangle can then reach across charts and show the wrong part of a texture
-//! all over, so the shading error of these levels may be as large as their
-//! triangles (`deviation::measure`): they are drawn where those are about a pixel.
+//! A triangle that then reaches across charts gets the coordinates of the one it
+//! lies on (`charts`), stretched over its corners, so the shading error of these
+//! levels may be as large as their triangles (`deviation::measure`): they are
+//! drawn where those are about a pixel.
 //! What is thin would fade out in them, so its cover is kept (`widen`), from the
 //! first level on that lost some.
 //!
@@ -318,6 +319,8 @@ pub(crate) fn build_dag_observed(
     let mut stalled: Option<u32> = None;
     // The build before that level, or before an earlier one that lost area.
     let mut before: Option<Before> = None;
+    // The uv chart of each original triangle, once a level needs it.
+    let mut chart: Option<Vec<u32>> = None;
     // In the second attempt, the level from which on more is free to move.
     let mut again: Option<u32> = None;
     loop {
@@ -513,6 +516,44 @@ pub(crate) fn build_dag_observed(
             ));
         }
         drop(results);
+        // Triangles that now reach across charts get corners on one of them.
+        if free && format_layout {
+            let attr = |v: u32| attr_of(&dag.vs, v);
+            if chart.is_none() {
+                chart = Some(crate::charts::charts(&dag.vs, &original, &attr).unwrap_or_default());
+            }
+            let chart = chart.as_deref().filter(|c| !c.is_empty()).unwrap_or_default();
+            let torn: Vec<_> = groups
+                .par_iter()
+                .zip(&staged)
+                .map(|(members, tris)| {
+                    let clusters = members.iter().map(|&c| &dag.clusters[c as usize]);
+                    let mut region: Vec<u32> =
+                        clusters.flat_map(|c| c.refs.iter().chain(&c.claimed).copied()).collect();
+                    region.sort_unstable();
+                    region.dedup();
+                    match tris {
+                        Some(tris) if !chart.is_empty() => {
+                            crate::charts::torn(&dag.vs, &original, chart, &region, tris, &attr)
+                        }
+                        _ => Vec::new(),
+                    }
+                })
+                .collect();
+            for (tris, torn) in staged.iter_mut().zip(torn) {
+                for (t, records) in torn {
+                    let corners = &mut tris.as_mut().expect("a torn triangle")[t as usize].0;
+                    for (v, record) in corners.iter_mut().zip(records) {
+                        let i = *v as usize;
+                        let vs = &mut dag.vs;
+                        vs.seam[i] = true;
+                        let (pos, pid, floating) = (vs.pos[i], vs.pid[i], vs.floating[i]);
+                        let record = vs.add_record(&record);
+                        *v = vs.push_placed(pos, record, pid, true, floating);
+                    }
+                }
+            }
+        }
         let parts: Vec<Option<Vec<Piece>>> = staged
             .par_iter()
             .map(|s| s.as_ref().map(|t| split_into_clusters(&dag.vs, t)))

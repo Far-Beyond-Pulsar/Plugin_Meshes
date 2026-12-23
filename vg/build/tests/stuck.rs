@@ -136,6 +136,31 @@ fn an_outline_without_inner_vertices_reaches_a_small_root() {
     check(&fronds(), true);
 }
 
+/// Where many charts meet in one triangle it would show all of the texture between them.
+#[test]
+fn every_triangle_keeps_to_one_chart() {
+    let mesh = quilt();
+    let dag = build_dag(&mesh.input()).unwrap();
+    let uv = |v: u32| {
+        let record = dag.vs.record(v, &mesh.attributes);
+        helio_vg_format::VertexAttr::decode(record).unwrap().uv0
+    };
+    // A chart of the quilt is this large at most.
+    let mut chart = 0.0f32;
+    let mut most = 0.0f32;
+    for (i, t) in dag.clusters.iter().flat_map(|c| c.tris.iter().map(move |t| (c.level, t))) {
+        let [a, b, c] = t.map(uv);
+        let edge = [(a, b), (b, c), (c, a)].map(|(a, b)| (a[0] - b[0]).hypot(a[1] - b[1]));
+        let edge = edge.into_iter().fold(0.0, f32::max);
+        if i == 0 {
+            chart = chart.max(edge);
+        }
+        most = most.max(edge);
+    }
+    println!("{chart} in a chart, {most} at most");
+    assert!(most < 4.0 * chart + 0.002, "{most} across, {chart} in one chart");
+}
+
 #[test]
 fn a_build_says_whether_it_keeps_the_cover_of_thin_shapes() {
     let mesh = fronds();
