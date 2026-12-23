@@ -38,9 +38,9 @@ struct VertexOutput {
     material_id:       u32,
     lightmap_uv:       vec2<f32>,
     prev_clip_position: vec4<f32>,
-    // Moves by itself this frame (`compute_velocity`: the classic stage's
-    // rule, its transform or its coordinate space changed).
-    moving:            u32,
+    // `MESH_MARK_*`: moves by itself this frame (`compute_velocity`: the classic
+    // stage's rule, its transform or its coordinate space changed), takes no decals.
+    marks:             u32,
 }
 
 @group(0) @binding(0) var<storage, read> cameras: array<Camera, 2>;
@@ -206,7 +206,8 @@ fn vg_shade(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
         || any(prev_model[2] != transform[2]) || any(prev_model[3] != transform[3])
         || any(space_prev[0] != space[0]) || any(space_prev[1] != space[1])
         || any(space_prev[2] != space[2]) || any(space_prev[3] != space[3]);
-    input.moving = select(0u, 1u, moved);
+    input.marks = select(0u, MESH_MARK_MOVING, moved)
+        | select(0u, MESH_MARK_NO_DECALS, (vgs_row_read(row_word + VGS_OBJ_FLAGS) & VGS_OBJ_NO_DECALS) != 0u);
 
     let material = material_at(input.material_id);
     let material_tex = material_texture_data(material, input.material_id);
@@ -264,8 +265,7 @@ fn vg_shade(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
     // The material shades in its content's space; the G-buffer holds the
     // drawn space's normal.
     surface.normal = content_to_drawn * surface.normal;
-    let no_decals = (vgs_row_read(row_word + VGS_OBJ_FLAGS) & VGS_OBJ_NO_DECALS) != 0u;
-    surface.flags |= select(0u, SURFACE_FLAG_NO_DECALS, no_decals);
+    surface.flags |= select(0u, SURFACE_FLAG_NO_DECALS, (input.marks & MESH_MARK_NO_DECALS) != 0u);
 
     // Debug views (cluster/triangle ids included) are written by `vg_debug.wgsl`
     // after this pass, only while one is selected. The frame's G-buffer
