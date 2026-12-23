@@ -76,6 +76,9 @@ override MESH_SWITCH_PIXELS: f32 = 0.0;
 // pixel by pixel (`mesh_dissolve_level`). 0: no instance dissolves, and the
 // program is the one without the test.
 override MESH_DISSOLVE_BAND: f32 = 0.0;
+// Whether instances carry a dissolve level of their own (`mesh_id` of a row with
+// `INSTANCE_FLAG_SET`): some mesh instance set fades out over a distance.
+override MESH_ROW_DISSOLVE: bool = false;
 // 1: a cut-out is tested against a threshold hashed from the surface's texture coordinates, scaled
 // to their derivative (`helio_mesh_api::RASTER_FLAG_HASHED_ALPHA` of the draw's segment), instead of
 // the material's fixed one: a leaf keeps its coverage when minified, the temporal pass settles the
@@ -183,6 +186,10 @@ fn vs_main(v: Vertex, @location(15) slot: u32, @builtin(vertex_index) vertex_ind
     var out = mesh_vertex(v, instance_data[compacted_indices[slot]], vertex_index, identity, identity);
     if globals.debug_mode == MESH_DEBUG_SWITCH_BAND {
         out.chain = bitcast<u32>(mesh_switch_ratio_of(instance_data[compacted_indices[slot]]));
+    } else if MESH_ROW_DISSOLVE {
+        let inst = instance_data[compacted_indices[slot]];
+        let level = select(MESH_DISSOLVE_ONE, inst.mesh_id, (inst.flags & INSTANCE_FLAG_SET) != 0u);
+        out.chain = (level << 16u) | mesh_dissolve_key(inst.bounds.xyz);
     } else if MESH_DISSOLVE_BAND > 0.0 {
         // The geometry's level and the instance key, for the fragment's dither.
         let inst = instance_data[compacted_indices[slot]];
@@ -332,7 +339,7 @@ fn compute_velocity(input: VertexOutput) -> vec4<f32> {
 
 @fragment
 fn fs_main(vertex: VertexOutput, @builtin(front_facing) front: bool) -> GBufferOutput {
-    if MESH_DISSOLVE_BAND > 0.0 && globals.debug_mode != MESH_DEBUG_SWITCH_BAND
+    if (MESH_DISSOLVE_BAND > 0.0 || MESH_ROW_DISSOLVE) && globals.debug_mode != MESH_DEBUG_SWITCH_BAND
         && !mesh_dissolve_keeps_geometry(vec2<u32>(vertex.clip_position.xy), vertex.chain & 0xffffu, cameras[0], globals.frame, vertex.chain >> 16u) {
         discard;
     }

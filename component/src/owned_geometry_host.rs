@@ -401,7 +401,11 @@ impl OwnedGeometryHost {
                     }
                     None => {
                         let entity = world.spawn();
-                        world.insert(entity, StaticMeshComponent::unplaced(&mesh_asset, &materials));
+                        let mut mesh = StaticMeshComponent::unplaced(&mesh_asset, &materials);
+                        // The virtual-geometry host follows every mesh of the world: this one's
+                        // clusters are built, streamed and stood in for like an object's.
+                        mesh.virtual_geometry = wants.iter().any(OwnedGeometryWant::wants_virtual_geometry);
+                        world.insert(entity, mesh);
                         // Its plant, where an owner draws it as one, is made below with every other holder's.
                         self.holders.insert(key, Holder { entity, mesh_asset, materials, wants, resolved: None, extents: None, composed: None });
                     }
@@ -422,6 +426,9 @@ impl OwnedGeometryHost {
             if resolved != holder.resolved {
                 holder.resolved = resolved;
                 changed = true;
+            }
+            for want in holder.wants.iter().filter(|want| want.wants_virtual_geometry()) {
+                want.set_content(scene.world.get::<StaticMeshComponent>(holder.entity).map_or(0, |mesh| mesh.source_key().0));
             }
             // A plant for the mesh, once an owner draws it as one (`OwnedGeometryWant::composed`: a layer that
             // draws Clades) and Clade is on: no other mesh is given a source, derived or cooked.
@@ -567,6 +574,17 @@ impl OwnedGeometryHost {
         table.revision += 1;
         drop(table);
         self.write_header();
+    }
+
+    /// The entity that holds the mesh of the want with `key`.
+    pub(crate) fn holder(&self, key: u128) -> Option<Entity> {
+        self.holders.get(&key).map(|holder| holder.entity)
+    }
+
+    /// The section rows of a resolved mesh, in order: what an owner lists its own draws from.
+    pub(crate) fn section_rows(&self, key: u128) -> impl Iterator<Item = &StaticObjectRow> {
+        let resolved = self.holders.get(&key).and_then(|holder| holder.resolved.as_ref());
+        resolved.into_iter().flat_map(|mesh| mesh.sections.iter().map(|section| &section.template))
     }
 
     /// How many distinct meshes owners hold (resident or not).

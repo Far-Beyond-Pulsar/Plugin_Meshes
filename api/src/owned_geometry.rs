@@ -222,6 +222,9 @@ struct OwnedWantState {
     mesh_asset: String,
     materials: String,
     composed: bool,
+    virtual_geometry: bool,
+    /// The content id of the mesh's clusters, once it is loaded (0: not yet).
+    content: Mutex<u128>,
     info: Mutex<Option<Arc<OwnedGeometryInfo>>>,
     revision: std::sync::atomic::AtomicU64,
     plant_ready: std::sync::atomic::AtomicBool,
@@ -239,28 +242,54 @@ impl OwnedGeometryWant {
     /// A want of the mesh asset at the project-relative `mesh_asset` drawn with `materials`
     /// (the JSON of the mesh component's `material_slots`; empty for the mesh's own).
     pub fn new(mesh_asset: impl Into<String>, materials: impl Into<String>) -> Self {
+        Self::of(mesh_asset.into(), materials.into(), false, false)
+    }
+
+    fn of(mesh_asset: String, materials: String, composed: bool, virtual_geometry: bool) -> Self {
         Self(Arc::new(OwnedWantState {
-            mesh_asset: mesh_asset.into(),
-            materials: materials.into(),
-            composed: false,
+            mesh_asset,
+            materials,
+            composed,
+            virtual_geometry,
+            content: Mutex::new(0),
             info: Mutex::new(None),
             revision: std::sync::atomic::AtomicU64::new(0),
             plant_ready: std::sync::atomic::AtomicBool::new(false),
         }))
     }
 
+    /// [`Self::new`], for an owner that draws the mesh's own clusters (a mesh instance set): the
+    /// host builds and streams them as for an object with virtual geometry on, and holds the
+    /// mesh's fallback in the pools once they are resident. [`Self::content`] finds them. Such a
+    /// mesh has its own key: another owner of the same mesh keeps the full geometry.
+    pub fn virtual_geometry(mesh_asset: impl Into<String>, materials: impl Into<String>) -> Self {
+        Self::of(mesh_asset.into(), materials.into(), false, true)
+    }
+
+    /// Whether this is a [`Self::virtual_geometry`] want.
+    pub fn wants_virtual_geometry(&self) -> bool {
+        self.0.virtual_geometry
+    }
+
+    /// The content id the mesh's clusters are streamed under, once it is loaded.
+    pub fn content(&self) -> Option<u128> {
+        Some(*self.0.content.lock().unwrap_or_else(|p| p.into_inner())).filter(|content| *content != 0)
+    }
+
+    /// The host's side: records [`Self::content`].
+    pub fn set_content(&self, content: u128) {
+        let mut held = self.0.content.lock().unwrap_or_else(|p| p.into_inner());
+        if *held != content {
+            *held = content;
+            self.0.revision.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+    }
+
     /// [`Self::new`], for an owner that draws the mesh as a composed plant (a Clade) where it is near: the
     /// host then gives the mesh a plant source (the one beside it, else one derived from the mesh), cooks it
     /// and publishes its rows ([`crate::OWNED_COMPOSED`]). Without it the host makes no plant of the mesh.
     pub fn composed(mesh_asset: impl Into<String>, materials: impl Into<String>) -> Self {
-        Self(Arc::new(OwnedWantState {
-            mesh_asset: mesh_asset.into(),
-            materials: materials.into(),
-            composed: true,
-            info: Mutex::new(None),
-            revision: std::sync::atomic::AtomicU64::new(0),
-            plant_ready: std::sync::atomic::AtomicBool::new(false),
-        }))
+        Self::of(mesh_asset.into(), materials.into(), true, false)
     }
 
     /// Whether the owner draws the mesh as a composed plant ([`Self::composed`]). Not part of the key: a
@@ -279,7 +308,9 @@ impl OwnedGeometryWant {
 
     /// The key the host's rows are found by ([`owned_geometry_key`]).
     pub fn key(&self) -> u128 {
-        owned_geometry_key(self.0.mesh_asset.trim(), self.0.materials.trim())
+        let key = owned_geometry_key(self.0.mesh_asset.trim(), self.0.materials.trim());
+        // One bit apart from the plain want's.
+        if self.0.virtual_geometry { (key ^ 1).max(1) } else { key }
     }
 
     /// What the host resolved, once the mesh and its materials are resident; `None` before.
@@ -287,7 +318,7 @@ impl OwnedGeometryWant {
         self.0.info.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
-    /// Moves whenever [`Self::info`] changes.
+    /// Moves whenever [`Self::info`] or [`Self::content`] changes.
     pub fn revision(&self) -> u64 {
         self.0.revision.load(std::sync::atomic::Ordering::Acquire)
     }
@@ -358,6 +389,18 @@ mod tests {
         assert_ne!(a, owned_geometry_key("assets/oak.mesh{}", ""));
         assert_ne!(a, owned_geometry_key("assets/pine.mesh", "{}"));
         assert_ne!(owned_geometry_key("", ""), 0);
+    }
+
+    #[test]
+    fn a_want_of_clusters_has_a_holder_of_its_own() {
+        let plain = OwnedGeometryWant::new("rock.mesh", "");
+        let clusters = OwnedGeometryWant::virtual_geometry("rock.mesh", "");
+        assert_ne!(plain.key(), clusters.key());
+        assert_eq!(clusters.key(), OwnedGeometryWant::virtual_geometry(" rock.mesh ", "").key());
+        let before = clusters.revision();
+        assert_eq!(clusters.content(), None);
+        clusters.set_content(7);
+        assert_eq!((clusters.content(), clusters.revision()), (Some(7), before + 1));
     }
 
     #[test]

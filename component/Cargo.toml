@@ -28,6 +28,7 @@ gpu = [
     "dep:helio-impostor-bake",
     "dep:helio-impostor-format",
     "dep:helio-pass-impostor",
+    "dep:helio-pass-instance-sets",
     "dep:helio-pass-object-batch",
     "dep:helio-pass-occlusion-cull",
     "dep:helio-pass-mesh-rays",
@@ -78,6 +79,7 @@ helio-pass-gbuffer = { workspace = true, optional = true }
 helio-impostor-bake = { workspace = true, optional = true }
 helio-impostor-format = { workspace = true, optional = true }
 helio-pass-impostor = { workspace = true, optional = true }
+helio-pass-instance-sets = { workspace = true, optional = true }
 helio-pass-object-batch = { workspace = true, optional = true }
 helio-pass-occlusion-cull = { workspace = true, optional = true }
 helio-pass-mesh-rays = { workspace = true, optional = true }

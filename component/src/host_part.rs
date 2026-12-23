@@ -28,6 +28,7 @@ use pulsar_scenedb::gpu::{BufferKey, GpuMirrorHandle};
 
 use crate::authored_lod::{AuthoredLodKeys, AuthoredLodSelection};
 use crate::impostor_host::ImpostorHost;
+use crate::instanced_mesh_host::InstancedMeshHost;
 use crate::owned_geometry_host::OwnedGeometryHost;
 use crate::vg_settings::{VirtualGeometryMode, VirtualGeometrySettings};
 use crate::virtual_geometry_host::VirtualGeometryHost;
@@ -71,6 +72,8 @@ pub struct MeshesHostPart {
     impostors: ImpostorHost,
     /// The geometry of owners without mesh objects (stored foliage), held resident for them.
     owned_geometry: OwnedGeometryHost,
+    /// The meshes placed from instance files.
+    instanced: InstancedMeshHost,
     /// Replaces the project's virtual-geometry settings (tests, tools).
     settings_override: Option<VirtualGeometrySettings>,
     /// The share of the display's resolution the renderer's frames have, as it was last seen:
@@ -103,6 +106,7 @@ impl MeshesHostPart {
             virtual_geometry: VirtualGeometryHost::new(),
             impostors: ImpostorHost::new(),
             owned_geometry: OwnedGeometryHost::new(),
+            instanced: InstancedMeshHost::new(),
             settings_override: None,
             render_scale: 1.0,
             findings: Default::default(),
@@ -221,6 +225,7 @@ impl RenderHostPart for MeshesHostPart {
             helio_pass_impostor::with_impostors(config, self.impostors.runtime(), impostor_settings());
         config.features.insert(transparency_settings());
         config.features.insert(self.owned_geometry.link());
+        config.features.insert(self.instanced.link());
         config
     }
 
@@ -270,6 +275,7 @@ impl RenderHostPart for MeshesHostPart {
             self.impostors.ready_derivation(device),
             self.impostors.mean_derivation(device),
             self.owned_geometry.derivation(device),
+            self.instanced.derivation(device),
             self.virtual_geometry.instances_derivation(device),
             Box::new(lod),
         ]
@@ -346,6 +352,10 @@ impl RenderHostPart for MeshesHostPart {
             profiling::profile_scope!("owned_geometry.sync");
             self.owned_geometry.sync(scene, &mirror, self.virtual_geometry.runtime(), clade);
         }
+        {
+            profiling::profile_scope!("instanced_meshes.sync");
+            self.instanced.sync(scene, &self.owned_geometry, self.virtual_geometry.runtime());
+        }
         if let RayScene::Ready(rays) = &mut self.ray_scene {
             profiling::profile_scope!("ray_scene.stream");
             rays.stream(&mirror);
@@ -376,6 +386,9 @@ impl RenderHostPart for MeshesHostPart {
         camera: Option<&helio::Camera>,
     ) {
         self.render_scale = renderer.render_scale();
+        if self.instanced.takes_rebuild() {
+            renderer.request_graph_rebuild();
+        }
         if matches!(self.ray_scene, RayScene::Pending) {
             self.ray_scene = match crate::ray_scene::WorldRayScene::new(
                 renderer.device().clone(),
@@ -432,6 +445,7 @@ impl RenderHostPart for MeshesHostPart {
         if let RayScene::Ready(rays) = &mut self.ray_scene {
             profiling::profile_scope!("ray_scene.prepare");
             let started = std::time::Instant::now();
+            rays.set_instance_sets(self.instanced.ray_sets());
             rays.set_opaque_glass_shadows(transparency_settings().opaque_shadows);
             rays.prepare(
                 &scene.world,

@@ -18,6 +18,7 @@ pub fn render_features() -> helio_feature_api::FeatureSet {
         .with(helio_pass_transparent::TransparentDrawers)
         .with(helio_pass_vg::VgFeature)
         .with(helio_pass_impostor::ImpostorFeature)
+        .with(helio_pass_instance_sets::InstanceSetsFeature)
         .with(helio_pass_mesh_rays::MeshRays)
 }
 

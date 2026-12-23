@@ -116,6 +116,16 @@ pub const INSTANCE_FLAG_IMPOSTOR_ALONE: u32 = 1 << 20;
 /// which do not test the box).
 pub const INSTANCE_FLAG_CUT_AWAY: u32 = 1 << 21;
 
+/// The row is an instance set's ([`crate::instance_sets`]): no object owns it,
+/// and it is at another place in the buffer each frame. An object row's
+/// `vertex_offset` is then what a material's per-instance variation is keyed by
+/// and its `first_index` (an instance row's `mesh_id`) the instance's dissolve
+/// level (`mesh_dissolve_level`).
+pub const INSTANCE_FLAG_SET: u32 = 1 << 22;
+
+/// The row's triangles show the side a mirror would: its faces are culled the other way round.
+pub const INSTANCE_FLAG_REVERSED_FACES: u32 = 1 << 23;
+
 /// Raster flag (in [`crate::DrawSegment::raster_flags`]) of a segment whose
 /// instances can be cut away ([`INSTANCE_FLAG_CUT_AWAY`]): only its pipelines
 /// hold the box test, so every other draw keeps early depth. The object batch

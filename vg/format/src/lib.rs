@@ -655,6 +655,8 @@ pub const INST_COMPOSED: u32 = 64;
 /// names instances by where they stand (a run of explicit instances) names this one by what the lean
 /// leaves alone, so its visibility and level history hold while it sways.
 pub const INST_SWAYS: u32 = 1 << 10;
+/// The instance's faces are culled the other way round, as a mirror's are (`VG_INST_REVERSED_FACES`).
+pub const INST_REVERSED_FACES: u32 = 1 << 11;
 pub const INST_TIER_SHIFT: u32 = 8;
 /// The instance's material sections (`static_objects` rows from `object_row`,
 /// one per section), in `flags >> INST_SECTION_SHIFT & INST_SECTION_MASK`:
@@ -1095,6 +1097,7 @@ mod tests {
     #[test]
     fn the_swaying_bit_is_its_own() {
         assert!(WGSL.contains(&format!("const VG_INST_SWAYS: u32 = {INST_SWAYS}u;")));
+        assert!(WGSL.contains(&format!("const VG_INST_REVERSED_FACES: u32 = {INST_REVERSED_FACES}u;")));
         let used = INST_ENABLED
             | INST_SHADOW_CASTER
             | INST_FORCE_ROOT_ONLY

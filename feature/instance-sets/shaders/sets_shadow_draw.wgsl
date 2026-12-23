@@ -1,0 +1,47 @@
+//!use shadow_atlas
+//!use mesh_object_row
+//!use mesh_instance_record
+//!use mesh_instance_sets
+// Draws the casters `sets_shadow.wgsl` listed for a face, straight from their
+// records. Composed behind the depth materials
+// (`helio_pass_gbuffer::depth_material`), which cut leaves and fences out.
+
+// `sets_shadow.wgsl`'s `Face`, as far as it is read here.
+struct Face {
+    origin: vec3<f32>,
+    cells: u32,
+    eye: vec3<f32>,
+    face: u32,
+}
+
+@group(0) @binding(0) var<uniform> params: Face;
+@group(0) @binding(1) var<storage, read> shadow_matrices: array<LightMatrix>;
+@group(0) @binding(2) var<storage, read> sets: array<MeshSetRow>;
+@group(0) @binding(3) var<storage, read> records: array<MeshInstanceRecord>;
+@group(0) @binding(4) var<storage, read> entries: array<vec2<u32>>;
+@group(0) @binding(5) var<storage, read> sections: array<StaticObjectRow>;
+
+struct SetShadowVertex {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) @interpolate(flat) material_id: u32,
+}
+
+@vertex
+fn vs_main(
+    @location(0) position: vec3<f32>,
+    @location(1) uv: vec2<f32>,
+    // Per-instance vertex data, offset by the draw's `first_instance` (`helio_mesh_api::draw_slots`).
+    @location(15) slot: u32,
+) -> SetShadowVertex {
+    let entry = entries[slot];
+    let s = sets[entry.y >> 8u];
+    let m = mesh_set_object(s.object, params.origin) * mesh_record_matrix(records[entry.x]);
+    return SetShadowVertex(shadow_matrices[params.face].mat * (m * vec4<f32>(position, 1.0)), uv,
+        sections[s.section_first + (entry.y & 255u)].material_slot);
+}
+
+@fragment
+fn fs_main(input: SetShadowVertex) {
+    reject_cutout(input.material_id, input.uv);
+}

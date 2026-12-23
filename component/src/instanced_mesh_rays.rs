@@ -1,0 +1,335 @@
+//! Mesh instance sets in the ray-traced scene: the instances that matter most
+//! at the eye, at most [`MOST`] of all the sets together.
+//!
+//! ```text
+//! InstancedMeshHost    RaySets          what is placed where, made when a set changes
+//! a worker             gather           cells by size over distance, their records read from the file
+//! WorldRayScene        a template       the mesh's holder: its BLAS, its rows; no slot of its own
+//!                      NearInstances    the TLAS slots after the meshes, before the coarse volumes
+//! ```
+//!
+//! An instance has no entity: its slot's is [`Entity::DANGLING`], as a volume's
+//! (`crate::canopy_scene`), and it comes off the end of the lists before a mesh
+//! joins or leaves. It is an instance of the holder's own BLAS, which holds the
+//! mesh's fallback triangles where the mesh has clusters. An emissive section
+//! shines on what a ray finds it from; it is no light that is sampled.
+
+use std::collections::HashSet;
+use std::sync::{mpsc, Arc};
+
+use glam::{DMat4, DVec3, Mat3, Mat4, Vec3};
+use helio_core::TlasInstanceInput;
+use helio_mesh_api::RayInstance;
+use pulsar_scenedb::Entity;
+
+use crate::canopy_scene::VOLUME_MASK;
+use crate::instanced_mesh_host::Placements;
+use crate::ray_table::RayTable;
+
+/// The most instances traced. Each is a TLAS instance and a row a section, and
+/// the TLAS is built from all of them when one of them changes.
+pub const MOST: usize = 4096;
+
+/// The sets as rays need them, made anew by the host when one changed.
+#[derive(Default)]
+pub(crate) struct RaySets {
+    pub(crate) revision: u64,
+    pub(crate) sets: Vec<RaySet>,
+}
+
+pub(crate) struct RaySet {
+    pub(crate) placements: Arc<Placements>,
+    /// The entity that holds its mesh.
+    pub(crate) mesh: Entity,
+    pub(crate) object: DMat4,
+    /// The mesh's bounding sphere, in its own space.
+    pub(crate) bounds: [f32; 4],
+    /// Its draw distance, 0 for none.
+    pub(crate) draw_distance: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct NearInstance {
+    pub(crate) mesh: Entity,
+    pub(crate) world: DMat4,
+}
+
+/// Whether a sphere so far away and so large is traced (the settings' criterion).
+pub(crate) trait Traces: Fn(f64, f64) -> bool + Send + 'static {}
+impl<F: Fn(f64, f64) -> bool + Send + 'static> Traces for F {}
+
+/// What a gathering was made for.
+#[derive(Clone, Copy, PartialEq)]
+struct Asked {
+    eye: DVec3,
+    revision: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct NearInstances {
+    near: Vec<NearInstance>,
+    /// The holders of the meshes in `near`.
+    templates: HashSet<Entity>,
+    asked: Option<Asked>,
+    reading: Option<mpsc::Receiver<Vec<NearInstance>>>,
+    /// The slots held after the meshes': each one's first row and their count.
+    rows: Vec<(u32, u32)>,
+    stale: bool,
+}
+
+impl NearInstances {
+    /// Slots held.
+    pub(crate) fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// Whether `entity` holds a mesh that is traced where the sets place it.
+    pub(crate) fn is_template(&self, entity: Entity) -> bool {
+        self.templates.contains(&entity)
+    }
+
+    /// The slots have to be made again: a template, its BLAS or the origin changed.
+    pub(crate) fn invalidate(&mut self) {
+        self.stale = !self.near.is_empty() || !self.rows.is_empty();
+    }
+
+    pub(crate) fn is_stale(&self) -> bool {
+        self.stale
+    }
+
+    /// Forgets where the eye was, so the next [`Self::gather`] looks again.
+    pub(crate) fn retest(&mut self) {
+        self.asked = None;
+    }
+
+    /// Takes what a worker gathered and sets the next one off when the sets changed
+    /// or the eye went further than `far`. The holders that joined or left the traced
+    /// ones are returned.
+    pub(crate) fn gather(&mut self, sets: &Arc<RaySets>, eye: DVec3, far: f64, traces: impl Traces) -> Vec<Entity> {
+        let mut changed = Vec::new();
+        if let Some(reading) = &self.reading {
+            let read = match reading.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => return changed,
+                read => read.unwrap_or_default(),
+            };
+            self.reading = None;
+            if read != self.near {
+                let templates: HashSet<Entity> = read.iter().map(|near| near.mesh).collect();
+                changed.extend(templates.symmetric_difference(&self.templates).copied());
+                self.templates = templates;
+                self.near = read;
+                self.stale = true;
+            }
+        }
+        let now = Asked { eye, revision: sets.revision };
+        if self.asked.is_some_and(|was| was.revision == now.revision && was.eye.distance(eye) <= far) {
+            return changed;
+        }
+        self.asked = Some(now);
+        if sets.sets.is_empty() && self.near.is_empty() {
+            return changed;
+        }
+        let sets = Arc::clone(sets);
+        let (tx, rx) = mpsc::channel();
+        helio_tasks::submit(
+            helio_tasks::JobSpec::new("Find mesh instances near the eye for rays".to_owned()).owner("meshes"),
+            move |task| {
+                task.set_phase("Reading instance records");
+                let _ = tx.send(nearest(&sets, eye, &traces));
+            },
+        );
+        self.reading = Some(rx);
+        changed
+    }
+
+    /// Takes the slots off the ends of the lists; the last goes first, so no other changes place.
+    pub(crate) fn detach(
+        &mut self,
+        slots: &mut Vec<Entity>,
+        instances: &mut Vec<TlasInstanceInput>,
+        masks: &mut Vec<u8>,
+        table: &mut RayTable,
+        moved_slots: &mut Vec<usize>,
+    ) -> bool {
+        if self.rows.is_empty() {
+            return false;
+        }
+        let base = slots.len() - self.rows.len();
+        while let Some((first, count)) = self.rows.pop() {
+            table.remove(base + self.rows.len(), first, count as usize, 0);
+        }
+        slots.truncate(base);
+        instances.truncate(base);
+        masks.truncate(base);
+        moved_slots.retain(|&slot| slot < base);
+        self.stale = true;
+        true
+    }
+
+    /// Puts the instances on the ends of the lists. `template` answers a holder's BLAS
+    /// and rows once its BLAS is built.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn attach<'a>(
+        &mut self,
+        template: impl Fn(Entity) -> Option<(u64, &'a [RayInstance])>,
+        transform: impl Fn(DMat4) -> [f32; 12],
+        slots: &mut Vec<Entity>,
+        instances: &mut Vec<TlasInstanceInput>,
+        masks: &mut Vec<u8>,
+        table: &mut RayTable,
+        moved_slots: &mut Vec<usize>,
+    ) {
+        debug_assert!(self.rows.is_empty(), "attached twice");
+        for near in &self.near {
+            let Some((geometry_id, rows)) = template(near.mesh) else { continue };
+            let first = table.add(rows, 0);
+            self.rows.push((first, rows.len() as u32));
+            moved_slots.push(slots.len());
+            slots.push(Entity::DANGLING);
+            instances.push(TlasInstanceInput { geometry_id, transform: transform(near.world), custom_data: first });
+            masks.push(VOLUME_MASK);
+        }
+        self.stale = false;
+    }
+}
+
+/// The [`MOST`] instances that look largest from `eye`, of those `traces` keeps. Whole
+/// cells are taken, the largest-looking first, so only their records are read: twice as
+/// many as are kept, for a cell can be wide and near with most of its records far off.
+fn nearest(sets: &RaySets, eye: DVec3, traces: &impl Fn(f64, f64) -> bool) -> Vec<NearInstance> {
+    let mut cells: Vec<(f64, usize, usize)> = Vec::new();
+    for (at, set) in sets.sets.iter().enumerate() {
+        let farthest = Vec3::from_slice(&set.bounds).length() + set.bounds[3];
+        let stretch = stretch_of(set.object);
+        let reaches = set.placements.reach.read().unwrap_or_else(|p| p.into_inner()).clone();
+        for (cell_at, (cell, reach)) in set.placements.cells().iter().zip(&reaches).enumerate() {
+            let (min, max) = (Vec3::from(cell.min).as_dvec3(), Vec3::from(cell.max).as_dvec3());
+            // The largest piece a cell may hold, as near as its box is.
+            let radius = f64::from(Vec3::from(*reach).length() * farthest) * stretch;
+            let center = set.object.transform_point3((min + max) * 0.5);
+            let distance = (center.distance(eye) - (max - min).length() * 0.5 * stretch).max(0.0);
+            if traces(distance, radius) && (set.draw_distance <= 0.0 || distance < f64::from(set.draw_distance)) {
+                cells.push((radius / distance.max(1.0), at, cell_at));
+            }
+        }
+    }
+    cells.sort_by(|a, b| b.0.total_cmp(&a.0).then((a.1, a.2).cmp(&(b.1, b.2))));
+    let (mut held, mut taken) = (0, 0);
+    for (_, set, cell) in &cells {
+        if held >= 2 * MOST {
+            break;
+        }
+        held += sets.sets[*set].placements.cells()[*cell].count as usize;
+        taken += 1;
+    }
+    cells.truncate(taken);
+    // By set and place in the file: one open file, read forwards.
+    cells.sort_by_key(|(_, set, cell)| (*set, *cell));
+    let mut found = Vec::with_capacity(held);
+    let mut open = None;
+    for (_, at, cell) in cells {
+        let set = &sets.sets[at];
+        let placements = &set.placements;
+        if open.as_ref().is_none_or(|(path, _)| *path != &placements.path) {
+            // A file that cannot be read is a finding of the host's.
+            let Ok(file) = engine_fs::virtual_fs::open_read(&placements.path) else { continue };
+            open = Some((&placements.path, file));
+        }
+        let Some((_, file)) = &mut open else { continue };
+        let cell = &placements.cells()[cell];
+        let Ok(records) = placements.index.records(file, placements.set, cell.first, cell.count) else { continue };
+        for record in records {
+            let local = Mat4::from_mat3_translation(Mat3::from_cols_array_2d(&record.columns()), record.position.into());
+            let world = set.object * local.as_dmat4();
+            let center = world.transform_point3(Vec3::from_slice(&set.bounds).as_dvec3());
+            let distance = center.distance(eye);
+            let radius = f64::from(set.bounds[3]) * stretch_of(world);
+            if traces(distance, radius)
+                && (set.draw_distance <= 0.0 || distance < f64::from(set.draw_distance))
+            {
+                found.push((radius / distance.max(1.0), NearInstance { mesh: set.mesh, world }));
+            }
+        }
+    }
+    // Stable: the same eye gives the same list.
+    found.sort_by(|a, b| b.0.total_cmp(&a.0));
+    found.truncate(MOST);
+    found.into_iter().map(|(_, near)| near).collect()
+}
+
+/// A bound on how much `m` lengthens a vector.
+fn stretch_of(m: DMat4) -> f64 {
+    (m.x_axis.truncate().length_squared() + m.y_axis.truncate().length_squared() + m.z_axis.truncate().length_squared()).sqrt()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use helio_mesh_api::{write_mesh_instances, MeshInstanceIndex, MeshInstanceRecord};
+
+    fn sets(path: std::path::PathBuf, count: usize) -> RaySets {
+        let records: Vec<MeshInstanceRecord> = (0..count)
+            .map(|i| {
+                let mirror = if i % 2 == 0 { -1.0 } else { 1.0 };
+                let axes = [[mirror, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 0.5]];
+                MeshInstanceRecord::new([(i % 200) as f32 * 4.0, 0.0, (i / 200) as f32 * 4.0], axes, 0).unwrap()
+            })
+            .collect();
+        let mut sets = [("piece".to_owned(), records)];
+        write_mesh_instances(&mut std::fs::File::create(&path).unwrap(), &mut sets).unwrap();
+        let index = MeshInstanceIndex::read(&mut std::fs::File::open(&path).unwrap()).unwrap();
+        let reach = vec![[1.0, 2.0, 0.5]; index.sets[0].cells.len()];
+        let placements = Placements { path, index: Arc::new(index), set: 0, reach: reach.into(), mesh: Default::default() };
+        RaySets {
+            revision: 1,
+            sets: vec![RaySet {
+                placements: Arc::new(placements),
+                mesh: Entity::DANGLING,
+                object: DMat4::from_translation(DVec3::new(0.0, 5.0, 0.0)),
+                bounds: [0.0, 0.0, 0.0, 1.0],
+                draw_distance: 0.0,
+            }],
+        }
+    }
+
+    #[test]
+    fn the_nearest_instances_are_traced_and_no_more_than_the_bound() {
+        let dir = std::env::temp_dir().join(format!("pulsar_ray_sets_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sets = sets(dir.join("near.meshinstances"), 40_000);
+        let eye = DVec3::new(400.0, 5.0, 400.0);
+        let near = nearest(&sets, eye, &|distance, _| distance < 40.0);
+        // A disc of 40 m on a grid of 4 m.
+        let expected = std::f64::consts::PI * 100.0;
+        assert!((near.len() as f64 - expected).abs() < 20.0, "{}", near.len());
+        assert!(near.iter().all(|n| n.world.w_axis.truncate().distance(eye) < 40.0));
+        assert!(near.iter().any(|n| n.world.determinant() < 0.0), "mirrors stay mirrors");
+        let all = nearest(&sets, eye, &|_, _| true);
+        assert_eq!(all.len(), MOST);
+        let farthest = all.iter().map(|n| n.world.w_axis.truncate().distance(eye)).fold(0.0, f64::max);
+        assert!(farthest < 200.0, "the ones around the eye: {farthest}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn slots_go_on_the_end_and_come_off_again() {
+        let mut table = RayTable::default();
+        let first = table.add(&[RayInstance::default()], 0);
+        let mut slots = vec![Entity::DANGLING];
+        let mut instances = vec![TlasInstanceInput { geometry_id: 1, transform: [0.0; 12], custom_data: first }];
+        let (mut masks, mut moved) = (vec![1u8], Vec::new());
+        let mut near = NearInstances {
+            near: vec![NearInstance { mesh: Entity::DANGLING, world: DMat4::IDENTITY }; 3],
+            stale: true,
+            ..Default::default()
+        };
+        let rows = [RayInstance::default(); 2];
+        near.attach(|_| Some((7, &rows[..])), |_| [1.0; 12], &mut slots, &mut instances, &mut masks, &mut table, &mut moved);
+        assert_eq!((near.len(), slots.len(), masks.len(), near.is_stale()), (3, 4, 4, false));
+        assert!(instances[1..].iter().all(|i| i.geometry_id == 7));
+        assert_eq!(table.live(), 7);
+        assert!(near.detach(&mut slots, &mut instances, &mut masks, &mut table, &mut moved));
+        assert_eq!((slots.len(), instances.len(), masks.len(), table.live(), moved.len()), (1, 1, 1, 1, 0));
+        assert!(near.is_stale(), "they come back");
+    }
+}

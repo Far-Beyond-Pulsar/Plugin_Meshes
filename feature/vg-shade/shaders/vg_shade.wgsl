@@ -221,7 +221,8 @@ fn vg_shade(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
     // turns its normal (and the tangent frame's handedness) toward the viewer,
     // with the gradients of the normal.
     if (material.flags & MATERIAL_FLAG_DOUBLE_SIDED) != 0u
-        && !vgs_front_facing(c0, c1, c2, vgs_transform_mirrored(transform, cam.view_info.y)) {
+        && !vgs_front_facing(c0, c1, c2, vgs_transform_mirrored(transform, cam.view_info.y)
+            != ((vgs_row_read(row_word + VGS_OBJ_FLAGS) & VGS_OBJ_REVERSED) != 0u)) {
         input.world_normal = -input.world_normal;
         input.bitangent_sign = -input.bitangent_sign;
         material_dn_dx = -material_dn_dx;
@@ -250,6 +251,10 @@ fn vg_shade(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
     // The instance's key for a graph's per-instance variation (the scene row,
     // plus one: 0 is no instance).
     material_instance_key = inst.object_row + 1u;
+    // A set's instance has no scene row: its record's own value.
+    if (vgs_row_read(row_word + VGS_OBJ_FLAGS) & VGS_OBJ_SET) != 0u {
+        material_instance_key = vgs_row_read(row_word + VGS_OBJ_VERTEX_OFFSET) + 1u;
+    }
     texture_demand_take_turn(point.index, globals.frame);
     var surface = radiant_eval_surface(material, material_tex, material_input);
     // A thin surface lets light through as its row says

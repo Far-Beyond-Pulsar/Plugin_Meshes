@@ -49,6 +49,10 @@ mod impostor_wants;
 #[cfg(feature = "gpu")]
 mod indirect_draw;
 #[cfg(feature = "gpu")]
+pub mod instance_set_rows;
+pub mod instance_record;
+pub mod instance_sets;
+#[cfg(feature = "gpu")]
 mod mesh_outline;
 #[cfg(feature = "gpu")]
 mod object_batch_frame_data;
@@ -118,6 +122,19 @@ pub use impostor_sources::{
 pub use impostor_wants::{ImpostorWant, ImpostorWants};
 #[cfg(feature = "gpu")]
 pub use indirect_draw::{multi_draw_indexed_indirect, GpuDrawCount, DRAW_INDEXED_INDIRECT_STRIDE};
+#[cfg(feature = "gpu")]
+pub use instance_set_rows::{
+    MeshSetCell, MeshSetDraw, MeshSetLink, MeshSetReport, MeshSetRow, MeshSetRun, MeshSetTable,
+    MESH_INSTANCE_SETS_SNIPPET, MESH_SETS, MESH_SET_CASTS_SHADOW, MESH_SET_CELLS, MESH_SET_DRAWS,
+    MESH_SET_ENABLED, MESH_SET_MAX_SECTIONS, MESH_SET_MOVING, MESH_SET_RECORDS, MESH_SET_REVERSED_FACES,
+    MESH_SET_VIRTUAL_GEOMETRY,
+};
+#[cfg(feature = "gpu")]
+pub use instance_record::MESH_INSTANCE_RECORD_SNIPPET;
+pub use instance_record::{random_of, MeshInstanceRecord};
+pub use instance_sets::{
+    sort_into_cells, write_mesh_instances, MeshInstanceCell, MeshInstanceIndex, MESH_INSTANCES_EXTENSION,
+};
 #[cfg(feature = "gpu")]
 pub use mesh_outline::{MeshOutline, OUTLINE_BANDS};
 #[cfg(feature = "gpu")]

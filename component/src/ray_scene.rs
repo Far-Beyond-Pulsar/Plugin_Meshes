@@ -121,6 +121,7 @@ use pulsar_scenedb::{ChangeCursor, ChangeRead, ComponentChange, Entity, World};
 use crate::components::{
     MeshGeometryKey, MeshSectionDraw, SkeletalMeshComponent, StaticMeshComponent, StaticMeshDraw,
 };
+use crate::instanced_mesh_rays::{NearInstances, RaySets};
 use crate::canopy_scene::{CanopyTail, TailKey, BOX_INDICES, BOX_VERTICES, VOLUME_MASK};
 use crate::mesh_materials::MeshMaterials;
 use crate::ray_table::{runs, RayPrograms, RayTable};
@@ -304,6 +305,9 @@ struct Traced {
     /// Left out by the culling.
     culled: bool,
     skinned: bool,
+    /// Holds the mesh of an instance set (`crate::instanced_mesh_rays`): its BLAS and rows are
+    /// used by the set's instances, itself it is nowhere and stays culled.
+    template: bool,
 }
 
 /// A mesh the projection knows: its owner's ancestor chain (owner first),
@@ -450,6 +454,10 @@ pub struct WorldRayScene {
     canopy: CanopyTail,
     canopy_volumes: Vec<CanopyVolume>,
     canopy_gathered: Option<CanopyGathered>,
+    /// The nearest instances of the mesh instance sets, in the slots before the volumes'
+    /// (`crate::instanced_mesh_rays`), and the sets they are of.
+    near: NearInstances,
+    ray_sets: Arc<RaySets>,
     /// The tail is not what is wanted: gathered anew, or taken off for a mesh to join or leave.
     canopy_stale: bool,
     canopy_box: Option<VolumeBox>,
@@ -544,6 +552,8 @@ impl WorldRayScene {
             canopy: CanopyTail::default(),
             canopy_volumes: Vec::new(),
             canopy_gathered: None,
+            near: NearInstances::default(),
+            ray_sets: Arc::default(),
             cover: None,
             cover_buffer: None,
             cover_built: None,
@@ -585,6 +595,7 @@ impl WorldRayScene {
             self.tested_at = None;
             self.sweep.clear();
             self.flips.clear();
+            self.near.retest();
         }
         self.eye = eye;
         self.skinned_vertices = Some(skins.buffer().clone());
@@ -595,6 +606,8 @@ impl WorldRayScene {
             self.read_changes(world, &mut dirty, &mut moved);
         }
         dirty.extend(self.waiting.drain());
+        let far = (settings.culling_radius * CULLING_RETEST).max(1.0);
+        dirty.extend(self.near.gather(&self.ray_sets, eye, far, move |distance, radius| settings.traces(distance, radius, 1.0)));
         // Skinned instances the cache moved or dropped: their rows follow.
         dirty.extend(skin_frame.moved.iter().copied());
         // Material rows or keys the mirror flushed (an instance bound its
@@ -637,6 +650,7 @@ impl WorldRayScene {
                 }
             }
             self.all_moved = true;
+            self.near.invalidate();
             // Every emitter, culled ones too, in the new frame.
             for (entity, entry) in &self.entries {
                 if let Ok(traced) = &entry.state {
@@ -662,6 +676,10 @@ impl WorldRayScene {
         {
             profiling::profile_scope!("ray_scene: admit built");
             self.admit_built();
+        }
+        {
+            profiling::profile_scope!("ray_scene: mesh instance sets");
+            self.sync_near();
         }
         {
             profiling::profile_scope!("ray_scene: canopy volumes");
@@ -765,9 +783,10 @@ impl WorldRayScene {
     /// Whether the criterion leaves `traced` out at this frame's eye.
     fn culls(&self, traced: &Traced) -> bool {
         let slack = if traced.culled { 1.0 } else { CULLING_SLACK };
-        !self
-            .settings
-            .traces(traced.center.distance(self.eye), traced.radius, slack)
+        traced.template
+            || !self
+                .settings
+                .traces(traced.center.distance(self.eye), traced.radius, slack)
     }
 
     /// The counters (builds, refits, compactions) of the BLASes this scene traces: its own and
@@ -983,6 +1002,9 @@ impl WorldRayScene {
         skins: &SkinCache,
         entity: Entity,
     ) {
+        if self.near.is_template(entity) {
+            self.near.invalidate();
+        }
         let old = self.entries.remove(&entity);
         let entry = self.entry(world, mirror, store, skins, entity);
         // A deforming mesh traced again under the same key keeps its BLAS
@@ -1014,8 +1036,8 @@ impl WorldRayScene {
             for (row, program) in traced.rows.iter_mut().zip(&traced.programs) {
                 row.program = self.programs.acquire(*program);
             }
-            traced.culled =
-                !self
+            traced.culled = traced.template
+                || !self
                     .settings
                     .traces(traced.center.distance(self.eye), traced.radius, 1.0);
             if traced.culled {
@@ -1116,6 +1138,10 @@ impl WorldRayScene {
             self.emitters.remove_owner(owner);
             return;
         };
+        if traced.template {
+            self.emitters.remove_owner(owner);
+            return;
+        }
         let transform = tlas_transform(traced.world, self.origin);
         let mut emitting = Vec::new();
         for (index, (row, (first, count, _))) in traced.rows.iter().zip(sections).enumerate() {
@@ -1288,10 +1314,19 @@ impl WorldRayScene {
         skins: &SkinCache,
         entity: Entity,
     ) -> Option<Entry> {
+        if self.near.is_template(entity) {
+            let mesh = world.get::<StaticMeshComponent>(entity)?;
+            let mut state = self.trace(world, mirror, store, entity, mesh, DMat4::IDENTITY);
+            if let Ok(traced) = &mut state {
+                traced.template = true;
+            }
+            return Some(Entry { chain: Vec::new(), state });
+        }
         let link = world.get::<ComponentOwner>(entity)?;
         let owner = link.entity();
         let mut state = if let Some(mesh) = world.get::<StaticMeshComponent>(entity) {
-            self.trace(world, mirror, store, entity, mesh, link, owner)
+            Self::placed(world, link, owner)
+                .and_then(|placed| self.trace(world, mirror, store, entity, mesh, placed))
         } else {
             let mesh = world.get::<SkeletalMeshComponent>(entity)?;
             self.trace_skinned(world, mirror, store, skins, entity, mesh, link, owner)
@@ -1432,6 +1467,7 @@ impl WorldRayScene {
             bounds_local: mesh.bounds_local,
             culled: false,
             skinned: true,
+            template: false,
         })
     }
 
@@ -1443,10 +1479,8 @@ impl WorldRayScene {
         store: &SceneGpuStore,
         entity: Entity,
         mesh: &StaticMeshComponent,
-        link: &ComponentOwner,
-        owner: Entity,
+        world_matrix: DMat4,
     ) -> Result<Traced, Skip> {
-        let world_matrix = Self::placed(world, link, owner)?;
         let movability = helio::Movability::from(mesh.movability);
         // A deforming mesh may hold geometry with no content key (written in
         // place, a private GPU range); any other needs its loaded geometry.
@@ -1566,6 +1600,7 @@ impl WorldRayScene {
             bounds_local: mesh.bounds_local,
             culled: false,
             skinned: false,
+            template: false,
         })
     }
 
@@ -1618,6 +1653,10 @@ impl WorldRayScene {
         let index_pool = store.resolve_buffer_handle(helio_mesh_api::MESH_INDICES.key());
         let mut budget = self.settings.build_triangles;
         let mut built_any = false;
+        if !self.build_queue.is_empty() {
+            // One of them may be a mesh the instance sets wait for.
+            self.near.invalidate();
+        }
         // Held until the static builds are submitted, so no scene sees one before.
         let shared_blases = Arc::clone(&self.shared);
         let mut shared = shared_blases.lock();
@@ -1902,6 +1941,46 @@ impl WorldRayScene {
             self.table_dirty = true;
             self.canopy_stale = true;
         }
+        if self.near.detach(
+            &mut self.slots,
+            &mut self.instances,
+            &mut self.masks,
+            &mut self.table,
+            &mut self.moved_slots,
+        ) {
+            self.table_dirty = true;
+        }
+    }
+
+    /// The mesh instance sets the nearest instances are of, for the frames from now on.
+    pub(crate) fn set_instance_sets(&mut self, sets: Arc<RaySets>) {
+        self.ray_sets = sets;
+    }
+
+    /// Puts the sets' nearest instances back after the meshes' slots when they changed or a mesh
+    /// took them off. The volumes come off with them and follow ([`Self::sync_canopy`]).
+    fn sync_near(&mut self) {
+        if !self.near.is_stale() {
+            return;
+        }
+        self.detach_canopy();
+        let (entries, blases, origin) = (&self.entries, &self.blases, self.origin);
+        self.near.attach(
+            |mesh| match &entries.get(&mesh)?.state {
+                Ok(traced) => {
+                    let blas = blases.get(&traced.key).filter(|blas| blas.state == BlasState::Built)?;
+                    Some((blas.id, traced.rows.as_slice()))
+                }
+                Err(_) => None,
+            },
+            |world| tlas_transform(world, origin),
+            &mut self.slots,
+            &mut self.instances,
+            &mut self.masks,
+            &mut self.table,
+            &mut self.moved_slots,
+        );
+        self.table_dirty = true;
     }
 
     /// The shared unit box volumes are instances of: made on first use, its BLAS built once. `false`
@@ -2685,6 +2764,7 @@ mod culling_tests {
                         bounds_local: [0.0; 4],
                         culled: false,
                         skinned: false,
+                        template: false,
                     }),
                 },
             );
