@@ -1,6 +1,6 @@
 //! What the cook chooses for one plant (`.agents/CLADE_PLAN.md`, "As built", M8): the twig cap, the
-//! foliage thinning size and the survivors' enlargement exponents ([`PlantTuning`]), stored in the
-//! `.clade` header and read by the decision ([`PieceKind::plant`]).
+//! foliage thinning size, the survivors' enlargement exponents and the twig width ([`PlantTuning`]),
+//! stored in the `.clade` header and read by the decision ([`PieceKind::plant`]).
 //!
 //! Thinning keeps a thinned set's expected area by enlarging its survivors. That holds while pieces
 //! do not share pixels; where they do (beech's twigs crossing within a pixel) the plant reads too
@@ -18,6 +18,10 @@
 //!    gate's floor (IoU, colour mean, p99 no worse than the full plant moved a quarter pixel; area
 //!    within 1.5%) and the hand-over triangles fit [`BUDGET`]; when none is, the one with the most
 //!    views within the floor (the largest of equals). The leaf exponent is solved again at it.
+//! 4. **Twig width:** when a 25% view is outside the floor at the setting's width, the largest
+//!    narrower one of [`TWIG_PX`] at which every 25% view is within it, no fewer of the other views
+//!    are, and the hand-over triangles fit [`BUDGET`]; when none is, the setting alone. The exponents
+//!    are not solved again, as for a width set in the edit layer.
 //!
 //! # Views and cost
 //!
@@ -31,8 +35,8 @@
 //! - Deterministic: fixed views, fixed steps, sums in view order.
 
 use crate::cook::{apply, choose_at, Cooked, Role, Thinning, DEFAULT_PIXEL_ERROR};
-use crate::fidelity::{camera_for, compare, quarter_pixel_moved, render_resolved, render_temporal, within_floor, Camera, Image, Light, Plant};
-use helio_clade_format::thinning::{quantize_exponent, PlantTuning, EXPONENT_RANGE, PART_PX, TWIG_CAPS};
+use crate::fidelity::{camera_for, compare, quarter_pixel_moved, render_resolved, render_temporal, within_floor, Camera, Fidelity, Image, Light, Plant};
+use helio_clade_format::thinning::{quantize_exponent, PlantTuning, EXPONENT_RANGE, PART_PX, TWIG_CAPS, TWIG_PX};
 use rayon::prelude::*;
 
 /// The hand-over: the plant's diameter as a share of the gate's image height (the plan's 200 of 720).
@@ -136,28 +140,114 @@ pub fn solve(pieces: &Plant, cooked: &Cooked, roles: &[Role]) -> PlantTuning {
     plant.exponents[0] = leaf_at(plant);
 
     // 3. Thinning size: views within the floor at the hand-over.
-    let truth: Vec<Image> = hand_over.par_iter().map(|v| render_temporal(&|_| pieces.clone(), &v.cam, v.h, v.h, SS, v.frames, &light).resolved).collect();
-    let floors: Vec<_> = hand_over
-        .par_iter()
-        .zip(&truth)
-        .map(|(v, t)| compare(&render_resolved(pieces, &quarter_pixel_moved(&v.cam, pieces.sphere().0, v.h), v.h, v.h, SS, v.frames, &light), t))
-        .collect();
-    let within = |plant: PlantTuning| -> usize {
-        hand_over.par_iter().zip(&truth).zip(&floors).filter(|((v, t), floor)| within_floor(&compare(&thinned(v, &thin, plant), t), floor)).count()
+    // Each view's full plant and its quarter-pixel floor.
+    let references = |views: &[View]| -> (Vec<Image>, Vec<Fidelity>) {
+        let truth: Vec<Image> = views.par_iter().map(|v| render_temporal(&|_| pieces.clone(), &v.cam, v.h, v.h, SS, v.frames, &light).resolved).collect();
+        let floors = views
+            .par_iter()
+            .zip(&truth)
+            .map(|(v, t)| compare(&render_resolved(pieces, &quarter_pixel_moved(&v.cam, pieces.sphere().0, v.h), v.h, v.h, SS, v.frames, &light), t))
+            .collect();
+        (truth, floors)
     };
-    let mut best: Option<(usize, PlantTuning)> = None;
-    for &part in PART_PX.iter() {
-        let mut p = PlantTuning { part_px: part, ..plant };
-        if part != PART_PX[0] {
-            p.exponents[0] = leaf_at(p);
+    let within = |views: &[View], of: &(Vec<Image>, Vec<Fidelity>), plant: PlantTuning| -> usize {
+        views.par_iter().zip(&of.0).zip(&of.1).filter(|((v, t), floor)| within_floor(&compare(&thinned(v, &thin, plant), t), floor)).count()
+    };
+    let at_hand_over = references(&hand_over);
+    let plant = 'part: {
+        let mut best: Option<(usize, PlantTuning)> = None;
+        for &part in PART_PX.iter() {
+            let mut p = PlantTuning { part_px: part, ..plant };
+            if part != PART_PX[0] {
+                p.exponents[0] = leaf_at(p);
+            }
+            let n = within(&hand_over, &at_hand_over, p);
+            if n == hand_over.len() && triangles(&thin, p) <= BUDGET {
+                break 'part p;
+            }
+            if best.is_none_or(|(b, _)| n > b) {
+                best = Some((n, p));
+            }
         }
-        let n = within(p);
-        if n == hand_over.len() && triangles(&thin, p) <= BUDGET {
-            return p;
+        best.map_or(plant, |(_, p)| p)
+    };
+
+    // 4. Twig width: the 50% views, then the 25% ones.
+    let (half, quarter) = near.split_at(near.len() / 2);
+    let at_quarter = references(quarter);
+    let mut others: Option<(Vec<Image>, Vec<Fidelity>)> = None;
+    let twig_px = choose_twig_px(quarter.len(), |width| {
+        let p = PlantTuning { twig_px: width, ..plant };
+        let nearest = within(quarter, &at_quarter, p);
+        // A width that cannot be chosen is not measured further.
+        if nearest < quarter.len() && width > 0.0 {
+            return TwigTrial { nearest, others: 0, triangles: f64::INFINITY };
         }
-        if best.is_none_or(|(b, _)| n > b) {
-            best = Some((n, p));
+        // The setting's width passing them all ends the choice: nothing else is needed.
+        if nearest == quarter.len() && width == 0.0 {
+            return TwigTrial { nearest, others: 0, triangles: 0.0 };
         }
+        let at_half = others.get_or_insert_with(|| references(half));
+        TwigTrial { nearest, others: within(&hand_over, &at_hand_over, p) + within(half, at_half, p), triangles: triangles(&thin, p) }
+    });
+    PlantTuning { twig_px, ..plant }
+}
+
+/// One twig width tried on a plant.
+#[derive(Clone, Copy)]
+struct TwigTrial {
+    /// 25% views within the floor.
+    nearest: usize,
+    /// Hand-over and 50% views within the floor.
+    others: usize,
+    /// Triangles drawn at the hand-over.
+    triangles: f64,
+}
+
+/// Step 4's choice. `trial(0.0)` is the setting's own width: 0 (the setting alone) when all of the
+/// `nearest_views` pass at it; otherwise the largest narrower width of [`TWIG_PX`] that passes them
+/// all, loses no other view and fits [`BUDGET`]; 0 when none does.
+fn choose_twig_px(nearest_views: usize, mut trial: impl FnMut(f32) -> TwigTrial) -> f32 {
+    let setting = trial(0.0);
+    if setting.nearest == nearest_views {
+        return 0.0;
     }
-    best.map_or(plant, |(_, p)| p)
+    TWIG_PX[1..]
+        .iter()
+        .copied()
+        .find(|&width| {
+            let t = trial(width);
+            t.nearest == nearest_views && t.others >= setting.others && t.triangles <= BUDGET
+        })
+        .unwrap_or(0.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The choice over made-up measurements, one per width: the setting's, then 0.75, then 0.5.
+    fn chosen(trials: [(usize, usize, f64); 3]) -> f32 {
+        choose_twig_px(4, |width| {
+            let (nearest, others, triangles) = trials[if width == 0.0 { 0 } else if width == 0.75 { 1 } else { 2 }];
+            TwigTrial { nearest, others, triangles }
+        })
+    }
+
+    #[test]
+    fn a_plant_that_passes_at_the_setting_keeps_it() {
+        assert_eq!(chosen([(4, 10, 1.0), (4, 12, 1.0), (4, 12, 1.0)]), 0.0);
+    }
+
+    #[test]
+    fn a_failing_plant_takes_the_largest_width_that_passes() {
+        assert_eq!(chosen([(3, 10, 1.0), (4, 10, BUDGET), (4, 12, 1.0)]), 0.75);
+        assert_eq!(chosen([(3, 10, 1.0), (3, 12, 1.0), (4, 10, 1.0)]), 0.5);
+    }
+
+    #[test]
+    fn a_width_that_loses_views_or_breaks_the_budget_is_not_taken() {
+        assert_eq!(chosen([(3, 10, 1.0), (4, 9, 1.0), (4, 10, BUDGET + 1.0)]), 0.0);
+        assert_eq!(chosen([(3, 10, 1.0), (3, 12, 1.0), (3, 12, 1.0)]), 0.0);
+    }
 }
