@@ -10,7 +10,8 @@
 //! buffers, and uniforms and tables go through the shared upload pool only
 //! when their bytes change.
 
-use engine_backend::gpu::{BindGroupCache, ReadbackRing, Uploads};
+use engine_backend::gpu::{ReadbackRing, Uploads};
+use helio_core::gpu_cache::BindGroupSlot;
 use helio_core::{
     BufferHandle, BufferKey, SceneDerivation, SceneDerivationContext, SceneDerivationOutput,
 };
@@ -241,8 +242,8 @@ pub struct AuthoredLodSelection {
     last_signature: Option<u64>,
     /// The selection rows read back for asset demand.
     demand: ReadbackRing,
-    select_group: BindGroupCache<Vec<wgpu::Buffer>>,
-    apply_group: BindGroupCache<Vec<wgpu::Buffer>>,
+    select_group: BindGroupSlot,
+    apply_group: BindGroupSlot,
     uploads: Uploads,
     /// The uniform bytes last uploaded (rewritten only when they change).
     written_uniforms: Option<SelectionUniforms>,
@@ -392,8 +393,8 @@ impl AuthoredLodSelection {
             output_generation: 0,
             last_signature: None,
             demand: ReadbackRing::new("Authored LOD Demand Readback", DEMAND_RING),
-            select_group: BindGroupCache::default(),
-            apply_group: BindGroupCache::default(),
+            select_group: BindGroupSlot::default(),
+            apply_group: BindGroupSlot::default(),
             uploads,
             written_uniforms: None,
             written_apply_uniforms: None,
@@ -655,7 +656,7 @@ impl AuthoredLodSelection {
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.apply_pipeline);
-            pass.set_bind_group(0, bind_group, &[]);
+            pass.set_bind_group(0, &bind_group, &[]);
             pass.dispatch_workgroups(rows.div_ceil(WORKGROUP), 1, 1);
         }
         Some((
@@ -817,7 +818,7 @@ impl SceneDerivation for AuthoredLodSelection {
                         timestamp_writes: None,
                     });
                     pass.set_pipeline(&self.pipeline);
-                    pass.set_bind_group(0, bind_group, &[]);
+                    pass.set_bind_group(0, &bind_group, &[]);
                     pass.dispatch_workgroups(component_rows.div_ceil(WORKGROUP), 1, 1);
                     drop(pass);
                     recorded = true;

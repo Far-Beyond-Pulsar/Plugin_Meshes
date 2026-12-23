@@ -26,6 +26,7 @@
 
 use std::sync::Arc;
 
+use helio_core::gpu_cache::BindGroupSlot;
 use helio_core::{PassContext, PrepareContext, RenderPass, ResourceKey, Result as HelioResult};
 use helio_frame_api::rays::stream::{Answers, Stream, SurfaceDetail, TracerId};
 use helio_mats::compute::{
@@ -202,7 +203,8 @@ pub struct MeshHitSurfaces {
     tracer: TracerId,
     /// x: the tracer's id, y: the frame.
     frame: wgpu::Buffer,
-    inputs: Option<(Vec<wgpu::Buffer>, wgpu::BindGroup, wgpu::BindGroup)>,
+    surface_group: BindGroupSlot,
+    points_group: BindGroupSlot,
     /// [`Self::exact`].
     exact: bool,
 }
@@ -227,7 +229,8 @@ impl MeshHitSurfaces {
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }),
-            inputs: None,
+            surface_group: Default::default(),
+            points_group: Default::default(),
             exact: false,
         }
     }
@@ -312,52 +315,27 @@ impl MeshHitSurfaces {
             proxy_indices,
             skinned,
         ];
-        if !self.inputs.as_ref().is_some_and(|(key, _, _)| {
-            key.len() == buffers.len() && key.iter().zip(&buffers).all(|(a, b)| a == *b)
-        }) {
-            fn entry(binding: usize, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
-                wgpu::BindGroupEntry {
-                    binding: binding as u32,
-                    resource: buffer.as_entire_binding(),
-                }
-            }
-            let mut entries: Vec<_> = buffers
-                .iter()
-                .enumerate()
-                .map(|(binding, buffer)| entry(binding, buffer))
-                .collect();
-            entries.push(entry(buffers.len(), &self.frame));
-            let surface_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("Mesh hit surfaces"),
-                layout: &programs.surface_layout,
-                entries: &entries,
-            });
-            let points_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("Mesh hit points"),
-                layout: &programs.points_layout,
-                entries: &[
-                    entry(0, stream.header),
-                    entry(1, stream.hits),
-                    entry(2, scene.instances),
-                    entry(3, &self.frame),
-                ],
-            });
-            self.inputs = Some((
-                buffers.iter().map(|b| (*b).clone()).collect(),
-                surface_group,
-                points_group,
-            ));
-        }
-        let Some((_, surface_group, points_group)) = &self.inputs else {
-            return;
-        };
+        let mut surface_inputs = buffers.to_vec();
+        surface_inputs.push(&self.frame);
+        let surface_group = self.surface_group.buffers(
+            device,
+            &programs.surface_layout,
+            "Mesh hit surfaces",
+            &surface_inputs,
+        );
+        let points_group = self.points_group.buffers(
+            device,
+            &programs.points_layout,
+            "Mesh hit points",
+            &[stream.header, stream.hits, scene.instances, &self.frame],
+        );
         self.dispatch.record(
             device,
             cmds,
             MaterialPoints {
                 capacity: stream.rays.size() / 32,
-                kernel: surface_group,
-                binning: points_group,
+                kernel: &surface_group,
+                binning: &points_group,
                 dispatch: stream.header,
             },
             materials,

@@ -25,6 +25,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use glam::DVec3;
+use helio_core::gpu_cache::BindGroupSlot;
 use helio_core::{PassContext, PrepareContext, RenderPass, ResourceKey, Result as HelioResult};
 use helio_foliage_api::{GroundChart, GroundGeometry, GroundLink, TileFrame};
 
@@ -88,14 +89,6 @@ pub const GROUND_SNIPPETS: [helio_core::shader::ShaderSnippet; 6] = [
     helio_foliage_api::GROUND_SNIPPET,
 ];
 
-/// Group 0's inputs, by identity: queries, hits, args, instances,
-/// vertices, indices, proxy vertices, proxy indices, skinned vertices; the
-/// TLAS.
-struct Inputs {
-    buffers: [wgpu::Buffer; 9],
-    tlas: wgpu::Tlas,
-}
-
 /// The meshes' answer to foliage placement's ground queries.
 pub struct MeshGroundPass {
     ground: Arc<MeshGround>,
@@ -104,7 +97,7 @@ pub struct MeshGroundPass {
     pipeline: wgpu::ComputePipeline,
     /// No proxy pool or skin cache: a binding for each.
     empty: wgpu::Buffer,
-    inputs: Option<(Inputs, wgpu::BindGroup)>,
+    inputs: BindGroupSlot,
     /// What the last asked batch met (`RenderPass::diagnostics`), logged
     /// when it changes.
     state: &'static str,
@@ -169,7 +162,7 @@ impl MeshGroundPass {
             layout,
             pipeline,
             empty,
-            inputs: None,
+            inputs: Default::default(),
             state: "not run yet",
             stats: None,
         })
@@ -196,42 +189,32 @@ impl MeshGroundPass {
             proxy_indices,
             scene.skinned.unwrap_or(&self.empty),
         ];
-        let same = self.inputs.as_ref().is_some_and(|(inputs, _)| {
-            inputs.tlas == *scene.tlas && inputs.buffers.iter().zip(&buffers).all(|(a, b)| a == *b)
+        let mut entries: Vec<wgpu::BindGroupEntry<'_>> = [0, 1, 2, 4, 5, 6, 7, 8, 9]
+            .into_iter()
+            .zip(buffers)
+            .map(|(binding, buffer)| wgpu::BindGroupEntry {
+                binding,
+                resource: buffer.as_entire_binding(),
+            })
+            .collect();
+        entries.push(wgpu::BindGroupEntry {
+            binding: 3,
+            resource: wgpu::BindingResource::AccelerationStructure(scene.tlas),
         });
-        if !same {
-            let mut entries: Vec<wgpu::BindGroupEntry<'_>> = [0, 1, 2, 4, 5, 6, 7, 8, 9]
-                .into_iter()
-                .zip(buffers)
-                .map(|(binding, buffer)| wgpu::BindGroupEntry {
-                    binding,
-                    resource: buffer.as_entire_binding(),
-                })
-                .collect();
-            entries.push(wgpu::BindGroupEntry {
-                binding: 3,
-                resource: wgpu::BindingResource::AccelerationStructure(scene.tlas),
-            });
-            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let group = self.inputs.get(
+            device,
+            &wgpu::BindGroupDescriptor {
                 label: Some("Mesh ground"),
                 layout: &self.layout,
                 entries: &entries,
-            });
-            let inputs = Inputs {
-                buffers: buffers.map(Clone::clone),
-                tlas: scene.tlas.clone(),
-            };
-            self.inputs = Some((inputs, group));
-        }
-        let Some((_, group)) = &self.inputs else {
-            return;
-        };
+            },
+        );
         let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("Mesh ground"),
             timestamp_writes: None,
         });
         pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, Some(group), &[]);
+        pass.set_bind_group(0, Some(&group), &[]);
         pass.dispatch_workgroups_indirect(ground.args, 0);
     }
 
