@@ -9,6 +9,7 @@
 //!   --pictures      full | grouped | cooked, near, middle and far, as PNG
 //!   --gate          also the 48 cameras of the store's gate
 //!   --threads N     worker threads (default 12)
+//!   --whole         group nothing: the plant is one prototype placed once
 //!   --tolerance T   how far a piece's vertices may be from its prototype's, in piece sizes (default 0.06)
 //!   --only TEXT     plants whose name holds TEXT
 //! ```
@@ -50,6 +51,7 @@ struct Options {
     threads: usize,
     only: Option<String>,
     tolerance: Option<f32>,
+    whole: bool,
     jobs: PathBuf,
 }
 
@@ -64,6 +66,7 @@ fn options() -> Result<Options, String> {
             "--pictures" => o.pictures = true,
             "--gate" => o.gate = true,
             "--threads" => o.threads = value()?.parse().map_err(|_| "--threads: a number")?,
+            "--whole" => o.whole = true,
             "--tolerance" => o.tolerance = Some(value()?.parse().map_err(|_| "--tolerance: a number")?),
             "--only" => o.only = Some(value()?),
             _ if a.starts_with("--") => return Err(format!("unknown option {a}")),
@@ -132,6 +135,19 @@ fn save(path: &Path, images: &[Image], half: u32) -> Result<(), String> {
     out.save(path).map_err(|e| e.to_string())
 }
 
+/// The largest factor `m` lengthens any direction by.
+fn largest_stretch(m: &[[f32; 4]; 3]) -> f32 {
+    let mut v = [0.577f32, 0.578, 0.576];
+    let mut l = 0.0;
+    for _ in 0..60 {
+        let w: [f32; 3] = std::array::from_fn(|r| (0..3).map(|k| m[r][k] * v[k]).sum());
+        let u: [f32; 3] = std::array::from_fn(|k| (0..3).map(|r| m[r][k] * w[r]).sum());
+        l = u.iter().map(|x| x * x).sum::<f32>().sqrt();
+        v = u.map(|x| x / l.max(1e-30));
+    }
+    l.sqrt()
+}
+
 fn one(job: &Value, o: &Options) -> Result<Value, String> {
     let name = job["name"].as_str().ok_or("a job without a name")?;
     let path = Path::new(job["mesh"].as_str().ok_or("a job without a mesh")?);
@@ -148,6 +164,9 @@ fn one(job: &Value, o: &Options) -> Result<Value, String> {
     };
     let mut parts = helio_vg_build::PartsOptions::plant_source();
     parts.tolerance = o.tolerance.unwrap_or(parts.tolerance);
+    if o.whole {
+        parts.min_instances = usize::MAX;
+    }
     let grouped = helio_vg_build::group_parts(&input, &parts);
     let grouping_s = lap();
     let s = &grouped.stats;
@@ -203,6 +222,9 @@ fn one(job: &Value, o: &Options) -> Result<Value, String> {
         "trunk_triangles": s.trunk_tris, "loose_triangles": s.loose_tris, "grouping_s": grouping_s,
         "tolerance": parts.tolerance, "affine_placements": s.affine,
     });
+    // How much further the placements reach than their longest axis says (shear), as counts past 1%, 5%, 10%, 20%.
+    let past = |by: f32| grouping.instances.iter().filter(|(_, m)| largest_stretch(m) > by * helio_clade_build::cook::largest_scale(m)).count();
+    out["sheared_past"] = json!([past(1.01), past(1.05), past(1.1), past(1.2)]);
     if !o.cook {
         return Ok(out);
     }

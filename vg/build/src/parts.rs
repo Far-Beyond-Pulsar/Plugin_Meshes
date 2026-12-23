@@ -83,6 +83,9 @@ pub struct PartsOptions {
 /// The most an affine fit may stretch a prototype more one way than another: a level's error and a
 /// piece's thinning are judged by the largest scale, which says less the further the others are.
 const MAX_STRETCH: f64 = 4.0;
+/// The most an affine fit may lengthen any direction over its longest axis: bounds, level errors and
+/// thinning read the axes only, and a shear reaches further than those say.
+const MAX_SHEAR: f64 = 1.1;
 
 impl PartsOptions {
     /// What an instanced plant source is grouped with: its vertices have one uv set and each
@@ -566,7 +569,8 @@ fn affine(p: &Parts, member: &Part, leader: &Part, from: &Placement) -> Option<[
     // Its squared stretches are the eigenvalues of m^T m.
     let (stretch, _) = eigen(std::array::from_fn(|r| std::array::from_fn(|c| (0..3).map(|k| m[k][r] * m[k][c]).sum())));
     let det = (0..3).map(|k| m[0][k] * cofactors(&m)[0][k]).sum::<f64>();
-    if det <= 0.0 || stretch[0] > stretch[2] * MAX_STRETCH * MAX_STRETCH {
+    let longest = (0..3).map(|c| (0..3).map(|k| m[k][c] * m[k][c]).sum::<f64>()).fold(0.0, f64::max);
+    if det <= 0.0 || stretch[0] > stretch[2] * MAX_STRETCH * MAX_STRETCH || stretch[0] > longest * MAX_SHEAR * MAX_SHEAR {
         return None;
     }
     Some(std::array::from_fn(|r| {

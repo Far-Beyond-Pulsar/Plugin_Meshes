@@ -138,26 +138,38 @@ fn needle_axis(p: &Proto) -> Option<V3> {
     (len >= 6.0 * width).then_some(axis)
 }
 
-/// A bark prototype's tube radius (0 when it is not a tube: not one connected piece, or not at
-/// least four times longer than wide).
 /// A tube's offset radius ([`PieceShape::offset_radius`]): L0's area over d(area)/d(offset) along
-/// its normals (a ring of radius R grows its perimeter by P / R per unit of offset); 0 for no tube.
+/// its normals (a ring of radius R grows its perimeter by P / R per unit of offset); 0 for no tube,
+/// infinite for a piece that does not grow.
 fn offset_radius(p: &Proto, tube: f32) -> f32 {
     if tube <= 0.0 {
         return 0.0;
     }
     let eps = tube * 1e-2;
     let (a0, a1) = (area(p, &p.tris), area(&widened(p, eps), &p.tris));
-    if a1 > a0 { a0 * eps / (a1 - a0) } else { tube }
+    if a1 > a0 {
+        a0 * eps / (a1 - a0)
+    } else if (a0 - a1) * tube * MAX_OFFSET_RATIO > a0 * eps {
+        tube // a tube whose normals point inward
+    } else {
+        f32::INFINITY
+    }
 }
 
+/// A piece whose offset radius would be more than this many times its area radius does not close around an
+/// axis: it is a strip of bark. Moved along its normals a strip gets no wider, only elsewhere, and a flat
+/// one's offset radius is a division by nothing (measured on a real tree: 147 000 times the area radius).
+const MAX_OFFSET_RATIO: f32 = 2.0;
+
+/// A bark prototype's tube radius (0 when it is not a tube: not one connected piece, not at least four
+/// times longer than wide, or open like a strip: [`MAX_OFFSET_RATIO`]).
 fn tube_radius(p: &Proto) -> f32 {
     if p.tris.is_empty() || components(p).len() != 1 {
         return 0.0;
     }
     let len = principal_length(p);
     let r = area(p, &p.tris) / (2.0 * std::f32::consts::PI * len.max(1e-9));
-    if len >= 8.0 * r {
+    if len >= 8.0 * r && offset_radius(p, r) <= MAX_OFFSET_RATIO * r {
         r
     } else {
         0.0
@@ -353,7 +365,8 @@ fn piece_kind(p: &Proto, shape: &PieceShape, foliage: &[bool]) -> PieceKind {
 /// 8: the pieces' levels end where a prototype's merged ones begin.
 /// 9: bark of a merged level stays where it grows ([`crate::coarse::MAX_BARK_MOVE`]).
 /// 10: the plant's twig width chosen at cook where the setting's fails a 25% view.
-pub const COOK_REVISION: u32 = 10;
+/// 11: a strip of bark that does not close around an axis is no tube.
+pub const COOK_REVISION: u32 = 11;
 
 /// The cook options' hash stored in a `.clade`: the stored file is always cooked with
 /// [`CookOptions::DEFAULT`] (a change of the defaults bumps [`COOK_REVISION`]); thinning and the
@@ -847,6 +860,36 @@ mod tests {
 
     /// Far foliage below `min_part_px` is thinned by rank; the survivors grow so the expected
     /// area is kept, and near pieces are all drawn at scale 1.
+    #[test]
+    fn a_strip_of_bark_is_no_tube_and_a_ring_is() {
+        // Rings of `n` corners over `arc` of a turn, one metre long, 1 cm wide, normals outward.
+        let strip = |n: usize, arc: f32| {
+            let mut p = Proto::default();
+            for z in [0.0, 1.0] {
+                for k in 0..=n {
+                    let (s, c) = (arc * std::f32::consts::TAU * k as f32 / n as f32).sin_cos();
+                    p.verts.push(Vertex { p: [0.01 * c, 0.01 * s, z], n: [c, s, 0.0], uv: [0.0; 2] });
+                }
+            }
+            for k in 0..n as u32 {
+                let up = n as u32 + 1;
+                p.tris.extend([[k, k + 1, up + k + 1], [k, up + k + 1, up + k]]);
+            }
+            p.tri_material = vec![0; p.tris.len()];
+            p
+        };
+        let ring = strip(12, 1.0);
+        let r = tube_radius(&ring);
+        assert!((r - 0.01).abs() < 5e-4 && (offset_radius(&ring, r) - 0.01).abs() < 5e-4, "{r}");
+        // Flat: every normal points the same way, and its area does not grow at all.
+        let mut flat = strip(4, 0.02);
+        flat.verts.iter_mut().for_each(|v| {
+            v.p[0] = 0.0;
+            v.n = [1.0, 0.0, 0.0];
+        });
+        assert_eq!(tube_radius(&flat), 0.0);
+    }
+
     #[test]
     fn thinning_keeps_the_expected_area() {
         let at = |z: f32| [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, z]];

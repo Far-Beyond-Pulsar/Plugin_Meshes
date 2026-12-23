@@ -881,8 +881,8 @@ mod tests {
             assert_eq!(derived, derived_path(&dir, &mesh));
             let bytes = std::fs::read(&derived).unwrap();
             let source = PlantSource::decode(&bytes).unwrap();
-            // The tetrahedron once, the leaf prototype once a leaf; a material a section, by what its surface is.
-            assert_eq!((source.prototypes.len(), source.placements.len(), source.drawn_triangles(), source.stored_triangles()), (2, 6, 14, 6));
+            // One prototype: the tetrahedron, and the leaf kept once and placed five times in it; a material a section.
+            assert_eq!((source.prototypes.len(), source.placements.len(), source.drawn_triangles(), source.stored_triangles()), (1, 1, 14, 6));
             assert_eq!(source.materials.iter().map(|m| (m.name.as_str(), m.role)).collect::<Vec<_>>(), [("bark", MaterialRole::Solid), ("leaf", MaterialRole::Foliage)]);
             // The cooked plant is the preparer's own (its key), so the preparer does not cook it again.
             let store = Store::of(&derived, Some(&dir));
