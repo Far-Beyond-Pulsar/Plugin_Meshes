@@ -5209,6 +5209,58 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             assert!(error.is_none(), "{error:?}");
         }
 
+        /// The points a batch's samples are evaluated at take a row a query,
+        /// tens of MiB of each: only a scene with an emitting mesh holds them.
+        #[test]
+        fn only_a_scene_with_an_emitter_holds_its_points() {
+            let Some((device, queue)) = device() else {
+                return;
+            };
+            let mut scene = scene_db(&device, &queue);
+            spawn_box(
+                &mut scene.world,
+                Vec3::new(0.0, -1.0, 0.0),
+                Vec3::splat(0.5),
+                [0.5; 3],
+            );
+            let rows = Arc::new(Mutex::new(Rows::default()));
+            let mut renderer = renderer(&device, &queue, &scene, &rows, false);
+            let mut rays = SceneDbRayTracing::partial(device.clone(), queue.clone());
+            let frames = Frames::new(&device);
+            let held = || {
+                device
+                    .poll(wgpu::PollType::wait_indefinitely())
+                    .expect("poll");
+                let report = device.generate_allocator_report()?;
+                let points = |name: &str| name.contains("Mesh emitter point");
+                Some(
+                    report
+                        .allocations
+                        .iter()
+                        .filter(|a| points(&a.name))
+                        .count(),
+                )
+            };
+            if held().is_none() {
+                return; // This backend reports no allocations.
+            }
+            frames.run(4, &queue, &mut scene, &mut rays, &mut renderer);
+            assert_eq!(held(), Some(0), "no mesh emits");
+            let panel = spawn_square(
+                &mut scene.world,
+                Vec3::new(0.0, 2.0, 0.0),
+                -Vec3::Y,
+                Vec3::X,
+                1.0,
+                glowing(20.0, None),
+            );
+            frames.run(12, &queue, &mut scene, &mut rays, &mut renderer);
+            assert!(held() > Some(0), "a mesh emits");
+            scene.world.despawn(panel);
+            frames.run(12, &queue, &mut scene, &mut rays, &mut renderer);
+            assert_eq!(held(), Some(0), "it is gone, and what was held for it");
+        }
+
         #[test]
         fn an_emitter_keeps_its_light_culled_and_laid_out_again() {
             let Some((device, queue)) = device() else {
