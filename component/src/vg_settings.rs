@@ -7,7 +7,7 @@
 //! The allowed error is in display pixels; each graph converts it (`helio_vg_stream::VgSettings`).
 
 use helio_settings::{
-    advanced, after_restart, choice, display_pixels, integer, live, number, pick, replaces, toggle, Group,
+    advanced, after_restart, choice, display_pixels, integer, live, number, only_when, pick, replaces, toggle, Group,
     Resolved, WasUnit,
 };
 use pulsar_config::ConfigManager;
@@ -157,6 +157,21 @@ pub static VIRTUAL_GEOMETRY: Group = Group {
             0,
             "The most video memory loaded detail may take; only what the view needs is used. Too little and meshes stay coarse, evenly over the picture. 0: automatic, what the card has free, but at least 512. At most about 2,000 on any card",
         ))),
+        advanced(live(toggle(
+            "coarser_when_full",
+            "Coarser When Memory Is Full",
+            MEMORY,
+            false,
+            "When the view needs more than Detail Memory, all meshes get a little coarser together until it fits. Off: Shape Error stays, and the pieces that show least wait. Shadows and reflections keep their own copies",
+        ))),
+        advanced(display_pixels(only_when("coarser_when_full", "true", live(number(
+            "coarser_limit",
+            "Coarsest Shape Error When Full",
+            MEMORY,
+            (1.0, 64.0, 0.5),
+            16.0,
+            "How far Shape Error may rise while Detail Memory is full. Never below Shape Error itself",
+        ))))),
         advanced(live(integer(
             "page_uploads",
             "Detail Loaded per Frame (pages)",
@@ -201,6 +216,10 @@ pub struct VirtualGeometrySettings {
     /// The most resident cluster pages may take, in MiB; 0: automatic
     /// (`helio_vg_stream::pool_size`).
     pub page_budget_mb: u32,
+    /// Raise the error of everything drawn while the views need more than the pool holds
+    /// (`helio_vg_stream::pressure`), up to `coarser_limit` display pixels.
+    pub coarser_when_full: bool,
+    pub coarser_limit: f32,
     /// Cluster pages uploaded a frame at the most.
     pub page_uploads: u32,
     /// Ceiling on visible clusters per frame (a ceiling, not an allocation).
@@ -259,6 +278,8 @@ impl VirtualGeometrySettings {
             tile_density_limit: f("tile_density_limit"),
             page_budget_mb: n("page_budget_mb"),
             page_uploads: n("page_uploads"),
+            coarser_when_full: settings.bool("coarser_when_full"),
+            coarser_limit: f("coarser_limit"),
             max_visible_clusters: n("max_visible_clusters"),
             keep_thin_shapes: settings.bool("keep_thin_shapes"),
             two_phase_occlusion: settings.bool("two_phase_occlusion"),
@@ -311,6 +332,7 @@ impl VirtualGeometrySettings {
             0 => 0,
             mb => mb.max(Self::LEAST_PAGE_BUDGET_MB),
         };
+        self.coarser_limit = held("coarser_limit", self.coarser_limit).max(self.tau_pixels);
         self.page_uploads = held("page_uploads", self.page_uploads as f32) as u32;
         self.swap_budget_ms = held("swap_budget_ms", self.swap_budget_ms as f32) as u32;
         self.max_visible_clusters = self
@@ -338,6 +360,7 @@ mod tests {
         assert_eq!(s.prefetch_factor, 2.0);
         assert_eq!(s.tile_density_limit, helio_vg_format::DEFAULT_TILE_DENSITY_LIMIT);
         assert_eq!((s.page_budget_mb, s.page_uploads), (0, 16), "automatic");
+        assert_eq!((s.coarser_when_full, s.coarser_limit), (false, 16.0));
         assert_eq!(s.max_visible_clusters, 4_194_304);
         assert!(s.two_phase_occlusion && s.fit_cut_outs && !s.keep_thin_shapes);
         assert_eq!(s.fallback_relative_error, helio_vg_stream::ProxyOptions::DEFAULT_RELATIVE_ERROR);
@@ -382,6 +405,7 @@ mod tests {
             max_visible_clusters: 1 << 30,
             page_budget_mb: 5,
             page_uploads: 0,
+            coarser_limit: 0.5,
             ..Default::default()
         }
         .sanitized();
@@ -390,6 +414,7 @@ mod tests {
         assert_eq!(s.tile_density_limit, 0.0, "0 turns the valve off and stays");
         assert_eq!(s.max_visible_clusters, MAX_VISIBLE_CLUSTERS_LIMIT);
         assert_eq!((s.page_budget_mb, s.page_uploads), (64, 1));
+        assert_eq!(s.coarser_limit, s.tau_pixels, "no finer than Shape Error");
         let (lo, hi) = VirtualGeometrySettings::FALLBACK_RELATIVE_ERROR_RANGE;
         assert_eq!(with("fallback_relative_error", Value::Number(0.0)).fallback_relative_error, lo);
         assert_eq!(with("fallback_relative_error", Value::Number(4.0)).fallback_relative_error, hi);

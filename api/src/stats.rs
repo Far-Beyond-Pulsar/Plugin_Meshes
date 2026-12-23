@@ -128,10 +128,13 @@ pub const VG_COPIES_EXTRA_BYTES: &str = "meshes.vg_copies_extra_bytes";
 pub const VG_COPIES_LIMIT_BYTES: &str = "meshes.vg_copies_limit_bytes";
 pub const VG_COPIES_COARSER: &str = "meshes.vg_copies_coarser";
 /// Virtual geometry's loaded detail (Detail Memory): bytes held, the most it may hold now, and what
-/// the views need at their shape error, loaded or not.
+/// the views need, loaded or not.
 pub const VG_DETAIL_BYTES: &str = "meshes.vg_detail_bytes";
 pub const VG_DETAIL_LIMIT_BYTES: &str = "meshes.vg_detail_limit_bytes";
 pub const VG_DETAIL_WANTED_BYTES: &str = "meshes.vg_detail_wanted_bytes";
+/// The shape error in force, in hundredths of a display pixel: Shape Error, or more under Coarser When
+/// Memory Is Full. The wanted bytes are what the views need at this one.
+pub const VG_DETAIL_SHAPE_ERROR: &str = "meshes.vg_detail_shape_error_px100";
 /// The largest shape error on screen that still waits for its detail, in hundredths of a display
 /// pixel (0: none waits).
 pub const VG_DETAIL_WAITING_ERROR: &str = "meshes.vg_detail_waiting_error_px100";

@@ -4,6 +4,7 @@
 //! (ranges, table writes, uploads), so this is testable without a device.
 
 use crate::feedback::Feedback;
+use crate::pressure::{Demand, Pressure};
 use crate::ranges::{Range, RangeAlloc};
 use crate::feedback::CLASS_NEEDED;
 use crate::scheduler::{Fetch, PageScheduler, PoolShrink, SchedulerConfig, SchedulerStats, Upload};
@@ -143,6 +144,9 @@ pub struct StoreCore {
     registered: u32,
     /// Pages the last readback needed, root pages left out.
     needed: u32,
+    /// The same readback's pages by error class, prefetches among them.
+    demand: Demand,
+    pressure: Pressure,
 }
 
 fn validate_page(bytes: &[u8], local: u32) -> Result<(), String> {
@@ -181,6 +185,8 @@ impl StoreCore {
             table_version: 1,
             registered: 0,
             needed: 0,
+            demand: Demand::default(),
+            pressure: Pressure::default(),
         }
     }
 
@@ -305,6 +311,14 @@ impl StoreCore {
     /// the pool that would show the asked-for error everywhere.
     pub fn wanted_pages(&self) -> u32 {
         self.sched.pinned_roots() + self.needed
+    }
+
+    /// One step of "Coarser When Memory Is Full" ([`crate::pressure`]), the error raised at most
+    /// `most` times (1: off). Returns the factor on the asked-for error.
+    pub fn step_pressure(&mut self, most: f32) -> f32 {
+        let (roots, limit) = (self.sched.pinned_roots(), self.sched.slot_limit());
+        self.pressure.step(&self.demand, roots, limit, most);
+        self.pressure.raise()
     }
 
     /// Let the pool hold at most `slots` pages ([`PageScheduler::set_limit`]). Returns what to copy
@@ -481,10 +495,12 @@ impl StoreCore {
     pub fn ingest(&mut self, fb: &Feedback) {
         let frame = self.frame;
         self.needed = 0;
+        self.demand = Demand::default();
         for &(page, class) in &fb.wanted {
             if self.locate(page).is_some() {
                 let root = self.sched.want(page, class, frame);
                 self.needed += u32::from(!root && class >= CLASS_NEEDED);
+                self.demand[usize::from(class)] += u32::from(!root);
             }
         }
     }
@@ -674,6 +690,32 @@ mod tests {
             }
         }
         assert!(c.scheduler_stats().evictions > 0);
+    }
+
+    #[test]
+    fn the_error_rises_until_what_is_wanted_fits_the_pool() {
+        let mut c = StoreCore::new(cfg(8), 8);
+        let r = c.register(Arc::new(FakeSource::new(9, 40, 1))).unwrap();
+        // 30 pages at 1.5 times the threshold, 4 at 6 times it.
+        let mut raise = 1.0;
+        for _ in 0..100 {
+            let wanted = (1..35).map(|p| (r.page_base + p, if p < 31 { 1.5 } else { 6.0 } / raise));
+            c.ingest(&Feedback {
+                wanted: wanted
+                    .filter(|&(_, ratio)| ratio > 1.0)
+                    .map(|(p, ratio)| (p, crate::feedback::error_class(ratio)))
+                    .collect(),
+            });
+            c.update();
+            raise = c.step_pressure(16.0);
+        }
+        assert!(raise > 1.5 && raise < 6.0, "{raise}");
+        assert_eq!(c.wanted_pages(), 5, "the root and the four worst");
+        for _ in 0..200 {
+            c.update();
+            raise = c.step_pressure(1.0);
+        }
+        assert_eq!(raise, 1.0, "off");
     }
 
     #[test]

@@ -409,7 +409,7 @@ fn cull_settings(runtime: &VgRuntime, run: &VgRun, scale: f32) -> VgCullDynamic 
     let foliage = *run == VgRun::FOLIAGE;
     let s = runtime.settings();
     VgCullDynamic {
-        tau_px: s.tau_px * scale,
+        tau_px: runtime.drawn_tau_px() * scale,
         prefetch_factor: s.prefetch_factor,
         tile_density_limit: s.tile_density_limit,
         mode: s.mode,
@@ -656,7 +656,7 @@ fn add_run(
     };
     let tau_runtime = runtime.clone();
     let mut shade = VgShadePass::for_run(device, run, shade_sources)
-        .with_tau_source(Arc::new(move || tau_runtime.settings().tau_px * render_scale))
+        .with_tau_source(Arc::new(move || tau_runtime.drawn_tau_px() * render_scale))
         .with_impostor_switch(impostors);
     // The run's long pipelines compile on workers from here on. An owner of
     // instances draws them classic until they land (it reads the
