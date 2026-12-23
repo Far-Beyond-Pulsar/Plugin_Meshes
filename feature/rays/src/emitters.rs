@@ -1462,12 +1462,31 @@ pub struct EmitterResolvePass {
     params: wgpu::Buffer,
     sampler: SamplerId,
     surfaces: MeshHitSurfaces,
-    rays: wgpu::Buffer,
-    hits: wgpu::Buffer,
-    resolved: wgpu::Buffer,
+    /// Held while the pass runs: a row for every query of the batch, tens of
+    /// MiB of each, and most scenes have no emitting mesh.
+    scratch: Option<ResolveScratch>,
     cache: helio_core::gpu_cache::GpuCache,
     reads: &'static [&'static str],
     writes: &'static [&'static str],
+}
+
+/// The points an [`EmitterResolvePass`] has evaluated, a row a query.
+struct ResolveScratch {
+    rays: wgpu::Buffer,
+    hits: wgpu::Buffer,
+    resolved: wgpu::Buffer,
+}
+
+impl ResolveScratch {
+    fn new(device: &wgpu::Device, capacity: u32) -> Self {
+        let rows = u64::from(capacity.max(1));
+        let of = |label, bytes| buffer(device, label, rows * bytes, STORAGE);
+        Self {
+            rays: of("Mesh emitter points", SceneRay::BYTES),
+            hits: of("Mesh emitter point hits", SceneHit::BYTES),
+            resolved: of("Mesh emitter point surfaces", SceneSurface::BYTES),
+        }
+    }
 }
 
 impl EmitterResolvePass {
@@ -1478,7 +1497,6 @@ impl EmitterResolvePass {
         batch: LightBatch,
         sampler: SamplerId,
     ) -> Self {
-        let rows = u64::from(batch.capacity.max(1));
         Self {
             params: buffer(
                 device,
@@ -1487,24 +1505,7 @@ impl EmitterResolvePass {
                 wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             ),
             surfaces: MeshHitSurfaces::new(device, programs, SurfaceDetail::Diffuse, RESOLVE),
-            rays: buffer(
-                device,
-                "Mesh emitter points",
-                rows * SceneRay::BYTES,
-                STORAGE,
-            ),
-            hits: buffer(
-                device,
-                "Mesh emitter point hits",
-                rows * SceneHit::BYTES,
-                STORAGE,
-            ),
-            resolved: buffer(
-                device,
-                "Mesh emitter point surfaces",
-                rows * SceneSurface::BYTES,
-                STORAGE,
-            ),
+            scratch: None,
             cache: helio_core::gpu_cache::GpuCache::new(),
             reads: helio_frame_api::static_names(&[
                 batch.header,
@@ -1551,7 +1552,19 @@ impl RenderPass for EmitterResolvePass {
         has_emitters(scene)
     }
 
+    fn on_leave(&mut self, _device: &wgpu::Device) {
+        let Some(scratch) = self.scratch.take() else {
+            return;
+        };
+        for buffer in [&scratch.rays, &scratch.hits, &scratch.resolved] {
+            helio_core::gpu_cache::release_replaced_buffer(buffer);
+        }
+    }
+
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
+        let capacity = self.batch.capacity;
+        self.scratch
+            .get_or_insert_with(|| ResolveScratch::new(ctx.device, capacity));
         let params = EvaluateParams {
             info: [self.sampler.0, 0, 0, 0],
         };
@@ -1570,7 +1583,7 @@ impl RenderPass for EmitterResolvePass {
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
         self.cache.end_frame();
-        let Some(common) = common(ctx) else {
+        let (Some(common), Some(scratch)) = (common(ctx), &self.scratch) else {
             return Ok(());
         };
         let binding = |name: &str| ctx.registry.buffer_binding(name).cloned();
@@ -1590,9 +1603,9 @@ impl RenderPass for EmitterResolvePass {
                 9 => &header,
                 10 => &queries,
                 11 => &samples,
-                12 => &self.rays,
-                13 => &self.hits,
-                14 => &self.resolved,
+                12 => &scratch.rays,
+                13 => &scratch.hits,
+                14 => &scratch.resolved,
                 15 => &common.tri_records,
                 _ => unused,
             })
@@ -1627,9 +1640,9 @@ impl RenderPass for EmitterResolvePass {
             &mut cmds,
             StreamBindings {
                 header: &header,
-                rays: &self.rays,
-                hits: &self.hits,
-                surfaces: Some(&self.resolved),
+                rays: &scratch.rays,
+                hits: &scratch.hits,
+                surfaces: Some(&scratch.resolved),
             },
             Some(MeshHitScene {
                 instances: &rows,
