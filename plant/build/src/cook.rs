@@ -170,7 +170,7 @@ pub struct CookOptions {
     /// Keep only levels whose drawn coverage clears these bounds ([`crate::acceptance`]); `None`:
     /// every simplified level is kept (the cook before revision 2, for studies).
     pub acceptance: Option<Acceptance>,
-    /// Choose the plant's twig cap, thinning size and exponents ([`crate::plant_tuning::solve`]); off:
+    /// Choose the plant's twig cap, thinning size, exponents and twig width ([`crate::plant_tuning::solve`]); off:
     /// [`PlantTuning::NONE`](helio_clade_format::thinning::PlantTuning::NONE).
     pub tune_plant: bool,
 }
@@ -352,7 +352,8 @@ fn piece_kind(p: &Proto, shape: &PieceShape, foliage: &[bool]) -> PieceKind {
 /// their own after the piece's), merged levels gathered from the full prototype ([`crate::anatomy`]).
 /// 8: the pieces' levels end where a prototype's merged ones begin.
 /// 9: bark of a merged level stays where it grows ([`crate::coarse::MAX_BARK_MOVE`]).
-pub const COOK_REVISION: u32 = 9;
+/// 10: the plant's twig width chosen at cook where the setting's fails a 25% view.
+pub const COOK_REVISION: u32 = 10;
 
 /// The cook options' hash stored in a `.clade`: the stored file is always cooked with
 /// [`CookOptions::DEFAULT`] (a change of the defaults bumps [`COOK_REVISION`]); thinning and the
