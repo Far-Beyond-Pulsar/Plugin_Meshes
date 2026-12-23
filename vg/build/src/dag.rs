@@ -23,6 +23,17 @@
 //! limit exceeds its group's diameter, past which no error limit constrains
 //! anything and the remaining clusters become roots.
 //!
+//! Roots stay in video memory, so there is a limit to them
+//! ([`crate::MAX_ROOT_PAGES`]). A scan with thousands of uv charts or a plant cut
+//! from outlines ends above it: no vertex is left that is not where charts
+//! meet or on the open border, which are kept. Only then the build goes back to
+//! the first level a group did not get through and goes on from there with
+//! those free to move (`simplify_group`'s `free`), so the finer levels keep
+//! every seam, and every mesh that never gets there is as without it.
+//! A triangle can then reach across charts and show the wrong part of a texture
+//! all over, so the shading error of these levels may be as large as their
+//! triangles (`deviation::measure`): they are drawn where those are about a pixel.
+//!
 //! Terminology used across the crate:
 //! * *producer group*: the group whose simplification created a cluster.
 //! * *consumer group* ("hgroup"): the group that consumed a cluster as input.
@@ -39,6 +50,7 @@ use crate::cluster::cluster_tris;
 use crate::deviation::{measure, Measured, Region, Surface};
 use crate::math::*;
 use crate::mesh::{mark_floating, weld, BuildError, MeshInput, Tri, VertexStore};
+use crate::pack::{write_vgeo, BuildOptions};
 use crate::partition::partition;
 use crate::simplify::{
     simplify_group, GlobalEdges, NewAttr, NewPid, SimplifyResult, COVERAGE_FACTOR,
@@ -143,6 +155,47 @@ pub struct Dag {
     pub vertex_part: Vec<u8>,
 }
 
+/// The build as it was before a level.
+struct Before {
+    level: u32,
+    cur: Vec<u32>,
+    /// `refs` and `claimed` of the clusters in `cur`.
+    stands_for: Vec<(Vec<u32>, Vec<u32>)>,
+    clusters: usize,
+    groups: usize,
+    vertices: [usize; 3],
+}
+
+impl Before {
+    fn of(dag: &Dag, cur: &[u32], level: u32) -> Self {
+        let stands_for = |&c: &u32| {
+            let c = &dag.clusters[c as usize];
+            (c.refs.clone(), c.claimed.clone())
+        };
+        Self {
+            level,
+            cur: cur.to_vec(),
+            stands_for: cur.iter().map(stands_for).collect(),
+            clusters: dag.clusters.len(),
+            groups: dag.groups.len(),
+            vertices: dag.vs.mark(),
+        }
+    }
+
+    /// Takes `dag` back; the clusters and level to go on from.
+    fn restore(self, dag: &mut Dag) -> (Vec<u32>, u32) {
+        dag.clusters.truncate(self.clusters);
+        dag.groups.truncate(self.groups);
+        dag.vs.rewind(self.vertices);
+        for (&c, (refs, claimed)) in self.cur.iter().zip(self.stands_for) {
+            let c = &mut dag.clusters[c as usize];
+            c.refs = refs;
+            c.claimed = claimed;
+        }
+        (self.cur, self.level)
+    }
+}
+
 fn split_into_clusters(vs: &VertexStore, tris: &[MatTri]) -> Vec<Piece> {
     let mut by_mat: BTreeMap<u32, Vec<[u32; 3]>> = BTreeMap::new();
     for (t, m) in tris {
@@ -157,14 +210,21 @@ fn split_into_clusters(vs: &VertexStore, tris: &[MatTri]) -> Vec<Piece> {
     out
 }
 
+/// The DAG [`crate::build_vgeo`] writes.
 pub fn build_dag(mesh: &MeshInput) -> Result<Dag, BuildError> {
-    build_dag_observed(mesh, &mut |_| {})
+    build_dag_observed(mesh, &mut |_| {}, &mut |dag| {
+        let file = write_vgeo(dag, mesh.attributes, mesh.attribute_stride, &BuildOptions::default());
+        !matches!(file, Err(BuildError::RootTooLarge { .. }))
+    })
 }
 
-/// [`build_dag`], telling `done` each stage as it ends.
+/// [`build_dag`], telling `done` each stage as it ends. `fits` is asked whether
+/// the DAG's roots are few enough; when not, simplification goes on with more
+/// freedom (see the module docs), and it is asked once more.
 pub(crate) fn build_dag_observed(
     mesh: &MeshInput,
     done: &mut dyn FnMut(Stage),
+    fits: &mut dyn FnMut(&Dag) -> bool,
 ) -> Result<Dag, BuildError> {
     mesh.validate()?;
     let (mut vs, tris) = weld(mesh);
@@ -247,6 +307,10 @@ pub(crate) fn build_dag_observed(
         ((PAGE_BYTES as usize - 1024) * 9 / 10 / per_cluster).clamp(8, MAX_GROUP_CLUSTERS)
     };
     let mut level = 0u32;
+    let mut free = false;
+    // The first level a group did not get through.
+    let mut stalled: Option<Before> = None;
+    loop {
     while cur.len() > 1 {
         let groups = partition(&dag.vs, &cur, &dag.clusters, group_cap);
         // A group that covers everything left has no interior boundary to
@@ -307,6 +371,7 @@ pub(crate) fn build_dag_observed(
                         tris.len() * RATIO.0 / RATIO.1,
                         GROWTH * r * relax,
                         whole,
+                        free,
                         global.as_ref(),
                         attr_dyn,
                     )
@@ -344,6 +409,9 @@ pub(crate) fn build_dag_observed(
                 100.0 * l as f64 / v.max(1) as f64,
                 100.0 * fl as f64 / old.max(1) as f64
             );
+        }
+        if !free && stalled.is_none() && accepted.contains(&false) {
+            stalled = Some(Before::of(&dag, &cur, level));
         }
         if !accepted.iter().any(|&a| a) {
             // Nothing simplifies at any error: the current clusters are the
@@ -540,6 +608,7 @@ pub(crate) fn build_dag_observed(
                     &piece_tris,
                     &neighbours,
                     &surface,
+                    free,
                     enough,
                 ))
             })
@@ -630,10 +699,6 @@ pub(crate) fn build_dag_observed(
     }
 
     // ── roots ──────────────────────────────────────────────────────────────
-    for c in &cur {
-        dag.clusters[*c as usize].refs = Vec::new();
-        dag.clusters[*c as usize].claimed = Vec::new();
-    }
     for chunk in cur.chunks(ROOT_CHUNK) {
         let gid = dag.groups.len() as u32;
         let mut sphere = dag.clusters[chunk[0] as usize].sphere;
@@ -654,6 +719,19 @@ pub(crate) fn build_dag_observed(
             is_root: true,
             produced: Vec::new(),
         });
+    }
+    if fits(&dag) || free {
+        break;
+    }
+    let Some(before) = stalled.take() else {
+        break;
+    };
+    (cur, level) = before.restore(&mut dag);
+    free = true;
+    }
+    for c in &cur {
+        dag.clusters[*c as usize].refs = Vec::new();
+        dag.clusters[*c as usize].claimed = Vec::new();
     }
     Ok(dag)
 }

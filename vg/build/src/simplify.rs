@@ -30,7 +30,7 @@
 //! simplifier placed one.
 
 use crate::deviation::{uv_scale, Surface};
-use crate::math::{add, cross, dist, edge_key, length, scale, sub, V3};
+use crate::math::{add, cross, dist, dot, edge_key, length, scale, sub, V3};
 use crate::mesh::{Tri, VertexStore};
 use helio_vg_format::{VertexAttr, ATTR_STRIDE};
 use meshopt::SimplifyVertex;
@@ -286,6 +286,83 @@ fn floating_flags(
         .collect()
 }
 
+/// The vertices of an open border that keep every other one within `limit` of
+/// the polyline through them, sorted. `edges` are the border's edges; a vertex
+/// that is `fixed`, or where not exactly two of them meet, is kept.
+fn outline(
+    edges: &[[u32; 2]],
+    at: &dyn Fn(u32) -> V3,
+    fixed: &dyn Fn(u32) -> bool,
+    limit: f32,
+) -> Vec<u32> {
+    let mut around: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for &[a, b] in edges {
+        around.entry(a).or_default().push(b);
+        around.entry(b).or_default().push(a);
+    }
+    let ends = |p: u32| fixed(p) || around[&p].len() != 2;
+    let mut kept: Vec<u32> = around.keys().copied().filter(|&p| ends(p)).collect();
+    let mut seen: std::collections::BTreeSet<u32> = kept.iter().copied().collect();
+    // The chain from `a` through `b` to the next end, or back to `a`.
+    let chain = |a: u32, b: u32| {
+        let mut chain = vec![a, b];
+        let (mut last, mut p) = (a, b);
+        while p != a && !ends(p) {
+            let n = &around[&p];
+            let next = if n[0] == last { n[1] } else { n[0] };
+            (last, p) = (p, next);
+            chain.push(p);
+        }
+        chain
+    };
+    let keep_between = |chain: &[u32], kept: &mut Vec<u32>| {
+        let mut open = vec![(0, chain.len() - 1)];
+        while let Some((i, j)) = open.pop() {
+            let (a, b) = (at(chain[i]), at(chain[j]));
+            let far = (i + 1..j)
+                .map(|k| (segment_distance(at(chain[k]), a, b), k))
+                .fold((limit, i), |m, x| if x.0 > m.0 { x } else { m });
+            if far.1 > i {
+                kept.push(chain[far.1]);
+                open.extend([(i, far.1), (far.1, j)]);
+            }
+        }
+    };
+    for a in kept.clone() {
+        for &b in &around[&a] {
+            if !ends(b) && !seen.contains(&b) {
+                let chain = chain(a, b);
+                seen.extend(&chain);
+                keep_between(&chain, &mut kept);
+            }
+        }
+    }
+    // Closed loops, from the vertex with the lowest id; one that stays within
+    // the limit of it keeps nothing and may vanish.
+    for &a in around.keys() {
+        if !seen.contains(&a) {
+            let chain = chain(a, around[&a][0]);
+            seen.extend(&chain);
+            let before = kept.len();
+            keep_between(&chain, &mut kept);
+            if kept.len() > before {
+                kept.push(a);
+            }
+        }
+    }
+    kept.sort_unstable();
+    kept.dedup();
+    kept
+}
+
+/// Distance of `p` to the segment from `a` to `b`.
+fn segment_distance(p: V3, a: V3, b: V3) -> f32 {
+    let ab = sub(b, a);
+    let len2 = dot(ab, ab);
+    let t = if len2 > 0.0 { (dot(sub(p, a), ab) / len2).clamp(0.0, 1.0) } else { 0.0 };
+    dist(p, add(a, scale(ab, t)))
+}
+
 /// Simplify a group toward `target` triangles with its boundary locked.
 ///
 /// `limit` is the largest object-space error (position, and attributes in
@@ -301,6 +378,12 @@ fn floating_flags(
 /// floating pieces from group-boundary geometry); `None` when the group is
 /// the whole level.
 ///
+/// `free` lets go of what keeps a level from getting smaller at any error (see
+/// `dag`): vertices where several attribute seams meet or a seam ends may
+/// collapse, all their wedges to one place, the mesh's own open border may
+/// move, and so may edges of more than two triangles (what thin tubes fold
+/// into). What other groups or material sections share stays locked.
+///
 /// `attr` decodes a vertex's record when the mesh uses the format's attribute
 /// layout (`None` for opaque layouts: positions are then placed optimally and
 /// the record of the surviving vertex is kept).
@@ -310,6 +393,7 @@ pub fn simplify_group(
     target: usize,
     limit: f32,
     whole: bool,
+    free: bool,
     global: Option<&GlobalEdges>,
     attr: Option<&(dyn Fn(u32) -> Option<VertexAttr> + Sync)>,
 ) -> SimplifyResult {
@@ -337,7 +421,7 @@ pub fn simplify_group(
         let n = end - i;
         let shared = global.is_some_and(|g| g.count(edges[i]) != n as u32);
         let ends = [(edges[i] >> 32) as u32, edges[i] as u32];
-        if shared || n == 1 || (!whole && n > 2) {
+        if shared || (!free && (n == 1 || (!whole && n > 2))) {
             boundary.extend(ends);
         }
         i = end;
@@ -411,6 +495,7 @@ pub fn simplify_group(
             want,
             &boundary,
             whole,
+            free,
             limit,
             attr,
             &mut placed,
@@ -504,6 +589,7 @@ fn simplify_anchored(
     want: usize,
     boundary: &[u32],
     whole: bool,
+    free: bool,
     limit: f32,
     attr: Option<&(dyn Fn(u32) -> Option<VertexAttr> + Sync)>,
     placed: &mut Placed,
@@ -538,7 +624,12 @@ fn simplify_anchored(
     // still meet).
     let orig_pid = |v: u32| vs.pid[v as usize];
     let mut fixed: Vec<u32> = boundary.to_vec();
+    // The section's open border, where it is not locked: its edges.
+    let mut rim_edges: Vec<[u32; 2]> = Vec::new();
     for (&key, &n) in &edge_counts(section, &orig_pid) {
+        if free && n == 1 {
+            rim_edges.push([(key >> 32) as u32, key as u32]);
+        }
         let all =
             group_edges.partition_point(|&e| e <= key) - group_edges.partition_point(|&e| e < key);
         if all > n {
@@ -549,10 +640,22 @@ fn simplify_anchored(
     fixed.sort_unstable();
     fixed.dedup();
     let is_fixed = |p: u32| fixed.binary_search(&p).is_ok();
+    // What the outline needs to stay within the limit does not move: the
+    // simplifier sees no error in pulling the tip of a thin leaf back along it.
+    let corners = if rim_edges.is_empty() {
+        Vec::new()
+    } else {
+        let at: HashMap<u32, V3> =
+            ids.iter().zip(&positions).map(|(&g, &p)| (vs.pid[g as usize], p)).collect();
+        outline(&rim_edges, &|p| at[&p], &is_fixed, limit)
+    };
+    let mut rim: Vec<u32> = rim_edges.iter().flatten().copied().collect();
+    rim.sort_unstable();
     let mut locks: Vec<SimplifyVertex> = ids
         .iter()
         .map(|&g| {
-            if is_fixed(vs.pid[g as usize]) {
+            let p = vs.pid[g as usize];
+            if is_fixed(p) || corners.binary_search(&p).is_ok() {
                 SimplifyVertex::Lock
             } else {
                 SimplifyVertex::None
@@ -567,7 +670,7 @@ fn simplify_anchored(
     // The locked edges must survive exactly: open (or non-manifold) edges
     // between two locked vertices.
     let protected = |tris: &[[u32; 3]], pid: &dyn Fn(u32) -> u32| {
-        let mut e = boundary_signature(tris, pid, !whole);
+        let mut e = boundary_signature(tris, pid, !whole && !free);
         e.retain(|&k, _| is_fixed((k >> 32) as u32) && is_fixed(k as u32));
         e
     };
@@ -585,7 +688,16 @@ fn simplify_anchored(
         .map(|(p, &g)| (p.map(f32::to_bits), vs.pid[g as usize]))
         .collect();
     let (mark_verts, mark_wedges) = (placed.verts.len(), placed.wedges);
-    for _ in 0..16 {
+    let mut options = if free {
+        meshopt::SimplifyOptions::ErrorAbsolute
+            | meshopt::SimplifyOptions::Permissive
+            | meshopt::SimplifyOptions::Prune
+    } else {
+        meshopt::SimplifyOptions::ErrorAbsolute
+    };
+    // Locking less at a time takes more attempts.
+    let attempts = if free { 48 } else { 16 };
+    for _ in 0..attempts {
         let mut idx = indices.clone();
         let mut pos = positions.clone();
         let mut att = floats.clone();
@@ -598,7 +710,7 @@ fn simplify_anchored(
             Some(&locks),
             want * 3,
             limit,
-            meshopt::SimplifyOptions::ErrorAbsolute,
+            options,
             None,
         );
         idx.truncate(n);
@@ -661,11 +773,14 @@ fn simplify_anchored(
         let pid = |v: u32| placed.pid(vs, v);
         let actual = protected(&out, &pid);
         // Any other open edge is a hole.
-        let border_ok = |v: u32| v < placed.base0 && is_fixed(vs.pid[v as usize]);
         let open_edges = edge_counts(&out, &pid);
         // Source vertex of every output vertex (placed ones: the slot they
         // came from).
         let source: HashMap<u32, u32> = remap.iter().map(|(&l, &o)| (o, ids[l as usize])).collect();
+        let border_ok = |v: u32| {
+            (v < placed.base0 && is_fixed(vs.pid[v as usize]))
+                || rim.binary_search(&vs.pid[source[&v] as usize]).is_ok()
+        };
         let mut hole_pids: Vec<u32> = Vec::new();
         for t in &out {
             for e in 0..3 {
@@ -676,15 +791,63 @@ fn simplify_anchored(
             }
         }
         let holes = !hole_pids.is_empty();
-        if expected == actual
+        let kept = if free {
+            // The neighbour still meets every locked edge. A piece folded onto
+            // one uses it more often, and the open border may have come to run
+            // between two locked vertices on it; neither is a crack.
+            let on_rim = |p: u32| rim.binary_search(&p).is_ok();
+            expected.keys().all(|k| actual.contains_key(k))
+                && actual.keys().all(|&k| {
+                    expected.contains_key(&k) || (on_rim((k >> 32) as u32) && on_rim(k as u32))
+                })
+        } else {
+            expected == actual
+        };
+        if kept
             && !holes
             && !out.is_empty()
-            && (!whole || nonmanifold(&out, &pid) <= nm_in)
+            && (!whole || free || nonmanifold(&out, &pid) <= nm_in)
         {
             return (out, n_locked, ids.len());
         }
+        // Pruning also takes pieces that end at a locked border.
+        if !kept && options.contains(meshopt::SimplifyOptions::Prune) {
+            options.remove(meshopt::SimplifyOptions::Prune);
+            placed.verts.truncate(mark_verts);
+            placed.wedges = mark_wedges;
+            continue;
+        }
+        let mut frozen = false;
+        if free {
+            // Most of a coarse group is near its border, so only what took an
+            // edge away is frozen: the corners of the triangles on it.
+            let mut affected = hole_pids.clone();
+            let changed_edge = |key: u64| expected.contains_key(&key) != actual.contains_key(&key);
+            for t in section {
+                let p = t.map(orig_pid);
+                if (0..3).any(|e| changed_edge(edge_key(p[e], p[(e + 1) % 3]))) {
+                    affected.extend(p);
+                }
+            }
+            for t in &out {
+                let p = t.map(&pid);
+                if (0..3).any(|e| changed_edge(edge_key(p[e], p[(e + 1) % 3]))) {
+                    affected.extend(t.map(|v| vs.pid[source[&v] as usize]));
+                }
+            }
+            affected.sort_unstable();
+            for (lock, &g) in locks.iter_mut().zip(&ids) {
+                if !lock.contains(SimplifyVertex::Lock) && affected.binary_search(&vs.pid[g as usize]).is_ok() {
+                    *lock = SimplifyVertex::Lock;
+                    frozen = true;
+                }
+            }
+        }
         placed.verts.truncate(mark_verts);
         placed.wedges = mark_wedges;
+        if frozen {
+            continue;
+        }
         // Freeze the one-ring around changed topology (around a hole, the
         // one-ring of every triangle the hole touches), then retry the original
         // section. Preserve as much safe reduction as possible.

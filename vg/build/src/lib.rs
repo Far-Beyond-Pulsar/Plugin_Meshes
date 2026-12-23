@@ -79,8 +79,11 @@ pub fn build_vgeo_observed(
     opts: &BuildOptions,
     done: &mut dyn FnMut(Stage),
 ) -> Result<Vec<u8>, BuildError> {
-    let dag = dag::build_dag_observed(mesh, done)?;
-    let file = write_vgeo(&dag, mesh.attributes, mesh.attribute_stride, opts);
+    let mut file = Err(BuildError::EmptyMesh);
+    dag::build_dag_observed(mesh, done, &mut |dag| {
+        file = write_vgeo(dag, mesh.attributes, mesh.attribute_stride, opts);
+        !matches!(file, Err(BuildError::RootTooLarge { .. }))
+    })?;
     done(Stage::Pack);
     file
 }

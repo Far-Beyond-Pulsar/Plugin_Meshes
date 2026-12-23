@@ -914,6 +914,8 @@ struct Matches {
 /// and accounts for its own changes, so originals are measured against the
 /// result together with the neighbours' surface.
 ///
+/// `crosses` says that triangles of the result can reach across uv charts.
+///
 /// `enough` is an error the group has anyway: when neither term exceeds it,
 /// both are only reported not to; and a shading term that does not exceed the
 /// position term, only that.
@@ -923,6 +925,7 @@ pub fn measure(
     pieces: &[&[[u32; 3]]],
     neighbours: &[[V3; 3]],
     surf: &Surface,
+    crosses: bool,
     enough: f32,
 ) -> Measured {
     let pos = surf.pos;
@@ -1017,12 +1020,20 @@ pub fn measure(
         mean_edge,
     };
     let done = |position: f32, shading: f32| Measured { position, shading, piece_refs, piece_claimed };
+    // Appearance can refine the geometric bound but cannot disable the level of
+    // detail: at most SHADING_GAIN times the measured position error plus a
+    // quarter of a mean edge. Where uvs jump within a triangle, what is wrong is
+    // as large as the triangle.
+    let cap = |position: f32| {
+        let bound = SHADING_GAIN * position + 0.25 * mean_edge;
+        if crosses { bound.max(mean_edge) } else { bound }
+    };
     // When neither term can exceed `enough`, their values do not matter: the
     // position is then only proven to stay under it. Samples compared within
     // the sampled distance alone find no better matches than within the proven
     // one, so what they show to be small enough is.
     if lower <= enough
-        && (SHADING_GAIN * enough + 0.25 * mean_edge <= enough || samples.stay_under(enough, lower))
+        && (cap(enough) <= enough || samples.stay_under(enough, lower))
     {
         let position = prove(enough);
         if position <= enough {
@@ -1030,7 +1041,7 @@ pub fn measure(
         }
     }
     let position = prove(0.0);
-    let cap = SHADING_GAIN * position + 0.25 * mean_edge;
+    let cap = cap(position);
     // The error is the largest of these terms: what stays under another of them
     // is not worked out.
     let enough = enough.max(position);
@@ -1038,9 +1049,7 @@ pub fn measure(
         return done(position, 0.0);
     }
     // A robust statistic, bounded by the geometry: the 99th percentile of the samples (a few
-    // uv-seam or flipped-normal outliers must not set the group error), and never more than
-    // SHADING_GAIN times the measured position error plus a quarter of a mean edge, so appearance
-    // can refine the geometric bound but cannot disable the level of detail.
+    // uv-seam or flipped-normal outliers must not set the group error), and never more than `cap`.
     let mut errors = samples.errors(enough, position, None);
     let robust = match errors.len() {
         0 => 0.0,
@@ -1231,7 +1240,7 @@ mod tests {
             let owned: Vec<u32> = (0..original.len() as u32).collect();
             let run = |enough: f32| {
                 let region = Region { owned: &owned, claimed: &[] };
-                measure(&original, region, &[&result], &[], &surface, enough)
+                measure(&original, region, &[&result], &[], &surface, false, enough)
             };
             let full = run(0.0);
             let error = full.position.max(full.shading);

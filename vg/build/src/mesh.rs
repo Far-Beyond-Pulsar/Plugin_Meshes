@@ -191,6 +191,22 @@ impl VertexStore {
         id
     }
 
+    /// How much the table holds, for [`Self::rewind`].
+    pub(crate) fn mark(&self) -> [usize; 3] {
+        [self.pos.len(), self.built.len(), self.pid_first.len()]
+    }
+
+    /// Drops what was added since `mark`.
+    pub(crate) fn rewind(&mut self, [vertices, built, pids]: [usize; 3]) {
+        self.pos.truncate(vertices);
+        self.attr.truncate(vertices);
+        self.pid.truncate(vertices);
+        self.seam.truncate(vertices);
+        self.floating.truncate(vertices);
+        self.built.truncate(built);
+        self.pid_first.truncate(pids);
+    }
+
     /// Number of position ids handed out so far.
     pub fn pid_count(&self) -> u32 {
         self.pid_first.len() as u32
