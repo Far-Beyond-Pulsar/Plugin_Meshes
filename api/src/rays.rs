@@ -4,7 +4,10 @@
 /// Whether `device` can run a ray query against the meshes' traced scene: what every reader of the TLAS checks
 /// before it builds a pipeline that queries it.
 pub fn ray_queries_supported(device: &wgpu::Device) -> bool {
-    device.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) && device.limits().max_tlas_instance_count > 0
+    device
+        .features()
+        .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
+        && device.limits().max_tlas_instance_count > 0
 }
 
 /// Graph key of the rows that follow the frame's TLAS instance order: a

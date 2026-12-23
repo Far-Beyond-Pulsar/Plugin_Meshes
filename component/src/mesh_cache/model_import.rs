@@ -7,7 +7,7 @@ use std::any::{Any, TypeId};
 use std::sync::{Mutex, OnceLock};
 
 pub use asset_import::options::{FieldConstraints, ImportField, OptionsSchema};
-use pulsar_reflection::{RuntimeTypeInfo, TypeStructure, RUNTIME_TYPE_REGISTRY};
+use pulsar_reflection::{RUNTIME_TYPE_REGISTRY, RuntimeTypeInfo, TypeStructure};
 
 /// Leak a value into a `&'static` reference (tiny allocation, modal lifetime).
 #[allow(dead_code)]

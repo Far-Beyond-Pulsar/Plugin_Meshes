@@ -3,7 +3,7 @@
 #[cfg(feature = "gpu")]
 mod gpu_lease;
 #[cfg(feature = "gpu")]
-pub use gpu_lease::{acquire_mesh_asset_gpu_lease, LoadedMeshGpuLease};
+pub use gpu_lease::{LoadedMeshGpuLease, acquire_mesh_asset_gpu_lease};
 
 use engine_class_derive::{engine_class, register_scene_props_applier, world_component};
 use helio_mesh_api::PackedVertex;
@@ -841,7 +841,7 @@ impl gpui::Render for MeshAssetEditor {
     ) -> impl gpui::IntoElement {
         use gpui::prelude::*;
         use ui::button::{Button, ButtonVariants as _};
-        use ui::{h_flex, ActiveTheme, Sizable};
+        use ui::{ActiveTheme, Sizable, h_flex};
 
         let display = if self.path.is_empty() {
             "No mesh selected".to_string()
@@ -1114,8 +1114,8 @@ impl StaticMeshMaterialSlotsEditor {
         cx: &mut gpui::Context<Self>,
     ) -> gpui::AnyElement {
         use gpui::prelude::*;
-        use ui::button::{Button, ButtonVariants as _};
         use ui::Sizable as _;
+        use ui::button::{Button, ButtonVariants as _};
         use ui_common::asset_picker::AssetPicker;
 
         let Some(slot) = self.value.slots.get(index) else {

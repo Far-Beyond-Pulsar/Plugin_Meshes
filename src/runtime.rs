@@ -4,8 +4,8 @@
 use engine_backend::scene::game_hooks::{
     AssetChangedRegistration, AssetLinksChangedRegistration, ContentReportRegistration,
 };
-use engine_backend::scene::{ClassSpec, ComponentsBuilder};
 use engine_backend::scene::pick::PickRegistration;
+use engine_backend::scene::{ClassSpec, ComponentsBuilder};
 use helio_component::asset_component::{AssetComponentRegistration, AssetReloadRegistration};
 use helio_component::components::MovabilityRegistration;
 use helio_component::skinning::{SkeletalPoseAccess, SkinnedMeshAccess};

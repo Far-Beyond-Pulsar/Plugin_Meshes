@@ -53,13 +53,7 @@ pub enum VgTierLock {
 pub const LOD_ERROR_SCALE_RANGE: (f32, f32) = (1.0 / 64.0, 64.0);
 
 /// Reflected per-instance tuning for virtual geometry. See the module doc.
-#[engine_class(
-    category = "Rendering",
-    clone,
-    debug,
-    serialize,
-    deserialize
-)]
+#[engine_class(category = "Rendering", clone, debug, serialize, deserialize)]
 pub struct VirtualGeometryComponent {
     /// Pin the instance to one raster tier instead of choosing per cluster.
     #[property]
