@@ -25,6 +25,7 @@ mod deviation;
 mod file;
 mod math;
 mod mesh;
+mod nearest;
 mod pack;
 mod parts;
 mod part_chains;

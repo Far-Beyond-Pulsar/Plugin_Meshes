@@ -501,6 +501,11 @@ pub(crate) fn build_dag_observed(
                     })
                     .collect();
                 let piece_tris: Vec<&[[u32; 3]]> = pieces.iter().map(|p| p.0.as_slice()).collect();
+                // What the group's error is at least (see below).
+                let child = members
+                    .iter()
+                    .map(|&c| dag.clusters[c as usize].self_error)
+                    .fold(0.0f32, f32::max);
                 Some(measure(
                     &original,
                     Region {
@@ -510,6 +515,7 @@ pub(crate) fn build_dag_observed(
                     &piece_tris,
                     &neighbours,
                     &surface,
+                    child,
                 ))
             })
             .collect();
