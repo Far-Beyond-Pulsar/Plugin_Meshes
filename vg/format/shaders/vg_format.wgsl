@@ -47,10 +47,25 @@ struct VgCluster {
     flags: u32,
 }
 
+// `GpuClusterBounds` (28 bytes): what the cluster occupies. The bounds of a
+// page's clusters are a stream right after its records
+// (`PageHeader::bounds_offset`): `vg_load_cluster_bounds`,
+// `vgd_load_cluster_bounds`. `VgCluster::sphere` is where the error is projected.
+struct VgClusterBounds {
+    center: vec3<f32>,
+    // The longest triangle edge.
+    max_edge: f32,
+    half: vec3<f32>,
+}
+const VG_CLUSTER_WORDS: u32 = 16u;
+const VG_CLUSTER_BOUNDS_WORDS: u32 = 7u;
+
 struct VgHierarchyNode {
     spheres: array<vec4<f32>, 4>,
     max_parent_error: vec4<f32>,
     children: vec4<u32>,
+    // `GpuNodeBox` of each child: centre, then half size.
+    boxes: array<array<f32, 6>, 4>,
 }
 
 struct VgGroupRef {
@@ -103,7 +118,7 @@ fn vg_vis_cluster(id: u32) -> u32 { return id >> VG_VIS_TRI_BITS; }
 fn vg_vis_tri(id: u32) -> u32 { return id & VG_VIS_TRI_MASK; }
 // `raster_key` (Rust) as two words: the 64-bit key `depth_bits << 32 | id`
 // stored little-endian, so `.x` is the id and `.y` the depth bits (a zero
-// depth word is "empty"). Every per-pixel key buffer (software, dense) uses it.
+// depth word is "empty"). The software raster's per-pixel key buffer uses it.
 fn vg_raster_key(depth: f32, id: u32) -> vec2<u32> { return vec2<u32>(id, bitcast<u32>(depth)); }
 fn vg_raster_key_depth(key: vec2<u32>) -> f32 { return bitcast<f32>(key.y); }
 fn vg_raster_key_id(key: vec2<u32>) -> u32 { return key.x; }

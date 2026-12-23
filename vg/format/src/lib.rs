@@ -196,22 +196,16 @@ pub fn f16_to_f32(h: u16) -> f32 {
 /// A visible-cluster `cluster_slot` is `pool_slot << PAGE_CLUSTER_SHIFT | local_cluster`.
 pub const PAGE_CLUSTER_SHIFT: u32 = 11;
 pub const PAGE_CLUSTER_MASK: u32 = (1 << PAGE_CLUSTER_SHIFT) - 1;
-/// Unified visible index (`bin * bin_capacity + k`) must stay below this
-/// (3-RT ids start at `1 << 24`).
-pub const VISIBLE_INDEX_LIMIT: u32 = 1 << 24;
 /// Workgroups per row of the 2D indirect dispatches that process one
-/// workgroup per cluster (software raster, dense): workgroup `(x, y)` is
+/// workgroup per cluster (the software raster): workgroup `(x, y)` is
 /// cluster `first + y * SW_GROUP_WIDTH + x`, guarded by `< first + n`.
 pub const SW_GROUP_WIDTH: u32 = 32768;
 /// Word offset of the per-phase `{first, count}` bin ranges inside the cull's
 /// `state` buffer, and the layout of that table: `phase * CULL_RANGES_PER_PHASE
 /// + bin * 2` (phase 0 = early draw set, phase 1 = the late delta; bins 0..=3
-/// HW, 4 SW, 5 dense, 6 HW alpha-masked, 7 SW alpha-masked).
+/// HW, 4 SW, 5 HW alpha-masked, 6 SW alpha-masked).
 pub const CULL_STATE_RANGES: u32 = 40;
-pub const CULL_BIN_COUNT: u32 = 8;
-/// Bins `>= CULL_FIRST_MASKED_BIN` hold clusters whose material is alpha
-/// tested (6 = hardware masked, 7 = software masked).
-pub const CULL_FIRST_MASKED_BIN: u32 = 6;
+pub const CULL_BIN_COUNT: u32 = 7;
 pub const CULL_RANGES_PER_PHASE: u32 = CULL_BIN_COUNT * 2;
 
 pub fn cluster_slot(pool_slot: u32, local: u32) -> u32 {
@@ -345,7 +339,9 @@ pub const PAGE_MAGIC: [u8; 4] = *b"VGPG";
 /// 2: measured (not estimated) cluster errors, 0.6 group reduction ratio.
 /// 3: groups of up to `GROUP_MAX_CLUSTERS_LARGE` clusters at coarse levels.
 /// 5: the asset header lost the never-read `LodTable`.
-pub const FORMAT_VERSION: u32 = 5;
+/// 6: each cluster's own box and longest edge ([`GpuClusterBounds`]).
+/// 7: a box of what is below each child of a hierarchy node ([`GpuNodeBox`]).
+pub const FORMAT_VERSION: u32 = 7;
 
 // ── Cluster ─────────────────────────────────────────────────────────────────
 
@@ -358,7 +354,10 @@ pub const FORMAT_VERSION: u32 = 5;
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
 pub struct GpuCluster {
-    /// Tight culling and self-error sphere, asset space (xyz, radius).
+    /// Sphere `self_error` is projected at, asset space (xyz, radius). Every
+    /// cluster a group produced shares the group's, so all of them switch
+    /// together; it is several times larger than the cluster, whose own extent
+    /// is its [`GpuClusterBounds`].
     pub sphere: [f32; 4],
     /// Sphere of the group that consumed this cluster (parent error space).
     pub parent_sphere: [f32; 4],
@@ -425,6 +424,49 @@ impl GpuCluster {
     }
 }
 
+/// What one cluster occupies, for culling it and choosing its rasterizer.
+/// 28 bytes, in the page's bounds stream ([`PageHeader::bounds_offset`]), apart
+/// from the cluster records: the cut reads a record of every cluster it
+/// considers, and only the few it keeps need these.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct GpuClusterBounds {
+    /// Centre of the axis-aligned box of the cluster's vertices, asset space.
+    pub center: [f32; 3],
+    /// The longest triangle edge of the cluster, asset units.
+    pub max_edge: f32,
+    /// Half the box's size on each axis.
+    pub half: [f32; 3],
+}
+
+impl GpuClusterBounds {
+    /// The bounds of a cluster from its vertices as they decode (on the
+    /// lattice, not as the source had them), rounded outwards.
+    pub fn of(positions: &[[f32; 3]], tris: impl IntoIterator<Item = [u8; 3]>) -> Self {
+        let up = |v: f64| (v as f32).next_up();
+        let mut b = Self::default();
+        for a in 0..3 {
+            let lo = positions.iter().map(|p| p[a]).fold(f32::INFINITY, f32::min);
+            let hi = positions.iter().map(|p| p[a]).fold(f32::NEG_INFINITY, f32::max);
+            if lo > hi {
+                return Self::default();
+            }
+            let c = ((f64::from(lo) + f64::from(hi)) * 0.5) as f32;
+            b.center[a] = c;
+            b.half[a] = up((f64::from(hi) - f64::from(c)).max(f64::from(c) - f64::from(lo)));
+        }
+        let mut longest = 0.0f64;
+        for t in tris {
+            let p = t.map(|i| positions[i as usize].map(f64::from));
+            for (a, b) in [(0, 1), (1, 2), (2, 0)] {
+                longest = longest.max((0..3).map(|k| (p[a][k] - p[b][k]).powi(2)).sum::<f64>());
+            }
+        }
+        b.max_edge = up(longest.sqrt());
+        b
+    }
+}
+
 fn snorm8(v: f32) -> u32 {
     ((v.clamp(-1.0, 1.0) * 127.0).round() as i32 as i8 as u8) as u32
 }
@@ -464,11 +506,52 @@ pub fn cone_culled(
 
 // ── Hierarchy ───────────────────────────────────────────────────────────────
 
-/// 4-wide hierarchy node over cluster groups. 96 bytes. Always resident.
+/// An axis-aligned box in asset space that holds every cluster below a child of
+/// a hierarchy node. 24 bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct GpuNodeBox {
+    pub center: [f32; 3],
+    /// Half the box's size on each axis.
+    pub half: [f32; 3],
+}
+
+impl GpuNodeBox {
+    /// The smallest box holding all of `boxes`, rounded outwards.
+    pub fn holding(boxes: impl IntoIterator<Item = Self>) -> Self {
+        let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+        for b in boxes {
+            for a in 0..3 {
+                lo[a] = lo[a].min(f64::from(b.center[a]) - f64::from(b.half[a]));
+                hi[a] = hi[a].max(f64::from(b.center[a]) + f64::from(b.half[a]));
+            }
+        }
+        let mut out = Self::default();
+        if lo[0] > hi[0] {
+            return out;
+        }
+        for a in 0..3 {
+            let c = ((lo[a] + hi[a]) * 0.5) as f32;
+            out.center[a] = c;
+            out.half[a] = ((hi[a] - f64::from(c)).max(f64::from(c) - lo[a]) as f32).next_up();
+        }
+        out
+    }
+}
+
+impl From<GpuClusterBounds> for GpuNodeBox {
+    fn from(b: GpuClusterBounds) -> Self {
+        Self { center: b.center, half: b.half }
+    }
+}
+
+/// 4-wide hierarchy node over cluster groups. 192 bytes. Always resident.
 ///
 /// A child subtree is entered iff `project(max_parent_error[i]) > tau`
-/// (something below it may still need drawing) and its sphere passes
-/// frustum/occlusion tests.
+/// (something below it may still need drawing) and its box passes the
+/// frustum/occlusion tests. The error is projected at the sphere, which holds
+/// the spheres of every group below and is several times larger than what they
+/// draw, so it answers nothing else.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct GpuHierarchyNode {
@@ -476,6 +559,7 @@ pub struct GpuHierarchyNode {
     pub max_parent_error: [f32; NODE_FANOUT],
     /// Node index, or `NODE_LEAF_BIT | group_ref_index`, or `NODE_INVALID`.
     pub children: [u32; NODE_FANOUT],
+    pub boxes: [GpuNodeBox; NODE_FANOUT],
 }
 
 impl Default for GpuHierarchyNode {
@@ -484,6 +568,7 @@ impl Default for GpuHierarchyNode {
             spheres: [[0.0; 4]; NODE_FANOUT],
             max_parent_error: [0.0; NODE_FANOUT],
             children: [NODE_INVALID; NODE_FANOUT],
+            boxes: [GpuNodeBox::default(); NODE_FANOUT],
         }
     }
 }
@@ -598,7 +683,6 @@ pub enum TierLock {
     Auto = 0,
     HwRaster = 1,
     SwRaster = 2,
-    Dense = 3,
 }
 
 impl TierLock {
@@ -606,7 +690,6 @@ impl TierLock {
         match v & INST_TIER_MASK {
             1 => Self::HwRaster,
             2 => Self::SwRaster,
-            3 => Self::Dense,
             _ => Self::Auto,
         }
     }
@@ -726,7 +809,6 @@ impl GpuVgInstanceContext {
 pub enum VgMode {
     #[default]
     Auto,
-    ForceNonRtFallback,
     ForceHwRaster,
     Off,
 }
@@ -782,16 +864,6 @@ pub fn raster_key_id(key: u64) -> u32 {
     key as u32
 }
 
-/// Resolved unified payload word 1: barycentrics (v1, v2; v0 = 1 - u - v)
-/// as two unorm16.
-pub fn bary_pack(u: f32, v: f32) -> u32 {
-    let q = |x: f32| (x.clamp(0.0, 1.0) * 65535.0).round() as u32;
-    q(u) | (q(v) << 16)
-}
-pub fn bary_unpack(w: u32) -> (f32, f32) {
-    ((w & 0xffff) as f32 / 65535.0, (w >> 16) as f32 / 65535.0)
-}
-
 // ── Files ──────────────────────────────────────────────────────────────────
 
 /// `.vgeo` header. 88 bytes. Section byte offsets are from the start of the
@@ -823,6 +895,18 @@ pub struct PageHeader {
     pub position_stream_offset: u32,
     pub attribute_stream_offset: u32,
     pub index_stream_offset: u32,
+}
+
+impl PageHeader {
+    /// Page-relative byte offset of cluster record `i` ([`GpuCluster`]).
+    pub fn cluster_offset(&self, i: u32) -> usize {
+        self.clusters_offset as usize + i as usize * std::mem::size_of::<GpuCluster>()
+    }
+    /// Page-relative byte offset of the bounds of cluster `i`
+    /// ([`GpuClusterBounds`]): a stream of its own right after the records.
+    pub fn bounds_offset(&self, i: u32) -> usize {
+        self.cluster_offset(self.cluster_count) + i as usize * std::mem::size_of::<GpuClusterBounds>()
+    }
 }
 
 #[cfg(test)]
@@ -904,7 +988,8 @@ mod tests {
     #[test]
     fn layouts_are_stable() {
         assert_eq!(size_of::<GpuCluster>(), 64);
-        assert_eq!(size_of::<GpuHierarchyNode>(), 96);
+        assert_eq!(size_of::<GpuClusterBounds>(), 28);
+        assert_eq!(size_of::<GpuHierarchyNode>(), 192);
         assert_eq!(size_of::<GpuGroupRef>(), 8);
         assert_eq!(size_of::<GpuAssetHeader>(), 48);
         assert_eq!(size_of::<GpuVgInstance>(), 16);
@@ -921,11 +1006,12 @@ mod tests {
             "{WGSL}\n{}\n{DECODE_WGSL}
 {DECODE_ATTR_WGSL}\n@compute @workgroup_size(1) fn main() {{
                 let c = vgd_load_cluster(5u);
+                let e = vgd_load_cluster_bounds(5u);
                 let b = vgd_pos_block(5u, c, 0u);
                 let p = vgd_pos(b, 0u);
                 let t = vgd_tri(5u, c, 0u);
                 let a = vgd_attr(5u, b, t.x);
-                vg_page_pool[0] = u32(p.x + a.uv0.x);
+                vg_page_pool[0] = u32(p.x + a.uv0.x + e.max_edge);
             }}",
             decode_bindings_wgsl(0, 0, 1).replace(
                 "var<storage, read> vg_page_pool",
@@ -981,8 +1067,27 @@ mod tests {
         assert_eq!((raster_key_depth(key), raster_key_id(key)), (0.25, id));
         // Reversed-Z: nearer (larger) depth wins an unsigned compare.
         assert!(raster_key(0.5, 1) > raster_key(0.25, u32::MAX));
-        let (u, v) = bary_unpack(bary_pack(0.25, 0.5));
-        assert!((u - 0.25).abs() < 1e-4 && (v - 0.5).abs() < 1e-4);
+    }
+
+    /// The box holds every vertex, whatever rounding its centre took, and is no
+    /// wider than they are; the edge is the longest of any triangle's.
+    #[test]
+    fn cluster_bounds_hold_the_cluster_and_no_more() {
+        let p = [[1.0e6, -3.1, 0.3], [1.0e6 + 0.0625, 7.7, 0.1], [1.0e6, 7.7, 0.2]];
+        let b = GpuClusterBounds::of(&p, [[0, 1, 2]]);
+        for v in p {
+            for a in 0..3 {
+                assert!((f64::from(v[a]) - f64::from(b.center[a])).abs() <= f64::from(b.half[a]), "{v:?} outside {b:?}");
+            }
+        }
+        for (a, size) in [0.0625f32, 10.8, 0.2].into_iter().enumerate() {
+            assert!(b.half[a] * 2.0 <= size + 0.13, "axis {a}: {b:?}");
+        }
+        assert!(b.max_edge >= 10.8 && b.max_edge < 10.81, "{b:?}");
+        assert_eq!(GpuClusterBounds::of(&[], []), GpuClusterBounds::default());
+        // The stream sits right behind the records.
+        let h = PageHeader { cluster_count: 3, clusters_offset: 32, ..Default::default() };
+        assert_eq!((h.cluster_offset(2), h.bounds_offset(0), h.bounds_offset(2)), (160, 224, 280));
     }
 
     #[test]

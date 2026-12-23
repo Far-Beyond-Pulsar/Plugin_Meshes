@@ -6,7 +6,7 @@
 
 mod common;
 
-use common::{build, SynthDag};
+use common::{bounds_of, build, SynthDag};
 use helio_pass_vg_cull::reference::{
     choose_bin, cut_draws, project_error, select_clusters, RefInstance, RefView,
 };
@@ -37,8 +37,8 @@ fn independent(
     inst: &RefInstance,
 ) -> Vec<u32> {
     let slots = dag.slots(resident);
-    let lookup = dag.lookup();
-    let asset = dag.asset(&slots, &lookup);
+    let (lookup, bounds) = (dag.lookup(), dag.bounds());
+    let asset = dag.asset(&slots, &lookup, &bounds);
     let pages = page_of_slot(dag);
     (0..dag.clusters.len() as u32)
         .filter(|&s| resident[pages[s as usize]])
@@ -123,8 +123,8 @@ fn every_leaf_to_root_path_draws_exactly_one_cluster() {
                 for tau in [0.05, 0.5, 1.0, 3.0, 12.0, 100.0, 5.0e5] {
                     for (scale, lod) in [(1.0, 1.0), (0.5, 1.0), (3.0, 0.25), (1.0, 8.0)] {
                         let inst = instance(scale, lod, 0);
-                        let (slots, lookup) = (dag.slots(resident), dag.lookup());
-                        let asset = dag.asset(&slots, &lookup);
+                        let (slots, lookup, bounds) = (dag.slots(resident), dag.lookup(), dag.bounds());
+                        let asset = dag.asset(&slots, &lookup, &bounds);
 
                         let sel = select_clusters(&asset, &v, tau, &inst);
                         let what = format!(
@@ -158,8 +158,8 @@ fn every_leaf_to_root_path_draws_exactly_one_cluster() {
 fn threshold_extremes_pick_roots_and_leaves() {
     let dag = build(32, true);
     let all = vec![true; dag.page_count()];
-    let (slots, lookup) = (dag.slots(&all), dag.lookup());
-    let asset = dag.asset(&slots, &lookup);
+    let (slots, lookup, bounds) = (dag.slots(&all), dag.lookup(), dag.bounds());
+    let asset = dag.asset(&slots, &lookup, &bounds);
     let top = dag.level.iter().copied().max().unwrap();
     // Huge tau: only the (infinite-parent) roots.
     let sel = select_clusters(&asset, &view(100.0), 1.0e12, &instance(1.0, 1.0, 0));
@@ -175,8 +175,8 @@ fn threshold_extremes_pick_roots_and_leaves() {
 fn force_root_only_draws_only_roots_whatever_the_distance() {
     let dag = build(32, false);
     let all = vec![true; dag.page_count()];
-    let (slots, lookup) = (dag.slots(&all), dag.lookup());
-    let asset = dag.asset(&slots, &lookup);
+    let (slots, lookup, bounds) = (dag.slots(&all), dag.lookup(), dag.bounds());
+    let asset = dag.asset(&slots, &lookup, &bounds);
     let top = dag.level.iter().copied().max().unwrap();
     for dist in [1.0, 50.0, 5000.0] {
         let sel = select_clusters(
@@ -199,8 +199,8 @@ fn missing_child_page_is_replaced_by_the_resident_parent_and_requested() {
     let resident: Vec<bool> = (0..dag.page_count())
         .map(|g| g == dag.root_group())
         .collect();
-    let (slots, lookup) = (dag.slots(&resident), dag.lookup());
-    let asset = dag.asset(&slots, &lookup);
+    let (slots, lookup, bounds) = (dag.slots(&resident), dag.lookup(), dag.bounds());
+    let asset = dag.asset(&slots, &lookup, &bounds);
     let sel = select_clusters(&asset, &view(2.0), 1.0e-4, &instance(1.0, 1.0, 0));
     let top = dag.level.iter().copied().max().unwrap();
     assert!(sel.drawn.iter().all(|&s| dag.level[dag.index_of(s)] == top));
@@ -236,42 +236,23 @@ fn tier_binning_rules() {
     let auto = instance(1.0, 1.0, 0);
     // Far away the average triangle is sub-pixel: software.
     assert_eq!(
-        choose_bin(&view(5000.0), &auto, &c, VgMode::Auto, 2.0, false),
+        choose_bin(&view(5000.0), &auto, &c, &bounds_of(&c), VgMode::Auto, 2.0),
         BIN_SW
-    );
-    // Dense mask promotes SW clusters only.
-    assert_eq!(
-        choose_bin(&view(5000.0), &auto, &c, VgMode::Auto, 2.0, true),
-        helio_pass_vg_cull::BIN_DENSE
     );
     // Close up: hardware, binned by triangle count.
     assert_eq!(
-        choose_bin(&view(3.0), &auto, &c, VgMode::Auto, 2.0, true),
+        choose_bin(&view(3.0), &auto, &c, &bounds_of(&c), VgMode::Auto, 2.0),
         helio_pass_vg_cull::hw_bin_for_tris(c.tri_count())
     );
     let big = dag.clusters.iter().find(|c| c.tri_count() == 128).unwrap();
     assert_eq!(
-        choose_bin(&view(3.0), &auto, big, VgMode::Auto, 2.0, false),
+        choose_bin(&view(3.0), &auto, big, &bounds_of(big), VgMode::Auto, 2.0),
         3
     );
     // Mode and lock overrides.
     assert_eq!(
-        choose_bin(&view(5000.0), &auto, &c, VgMode::ForceHwRaster, 2.0, true),
+        choose_bin(&view(5000.0), &auto, &c, &bounds_of(&c), VgMode::ForceHwRaster, 2.0),
         helio_pass_vg_cull::hw_bin_for_tris(c.tri_count())
-    );
-    let locked = RefInstance {
-        inst: GpuVgInstance {
-            asset_slot: 0,
-            flags: INST_ENABLED,
-            lod_error_scale: 1.0,
-            object_row: 0,
-        }
-        .with_tier_lock(TierLock::Dense),
-        ..auto
-    };
-    assert_eq!(
-        choose_bin(&v, &locked, &c, VgMode::Auto, 2.0, false),
-        helio_pass_vg_cull::BIN_DENSE
     );
     let sw = RefInstance {
         inst: GpuVgInstance {
@@ -283,15 +264,15 @@ fn tier_binning_rules() {
         .with_tier_lock(TierLock::SwRaster),
         ..auto
     };
-    // A software lock is honoured only while the cluster fits the software loops' bound
-    // (`SW_MAX_CLUSTER_PX` at its nearest point): far away it does, close up the hardware raster
+    // A software lock is honoured only while the cluster's edges fit the software loops' bound
+    // (`SW_MAX_EDGE_PX`): far away it does, close up the hardware raster
     // takes it whatever asked for the software one.
     assert_eq!(
-        choose_bin(&view(300.0), &sw, &c, VgMode::Auto, 2.0, false),
+        choose_bin(&view(300.0), &sw, &c, &bounds_of(&c), VgMode::Auto, 2.0),
         BIN_SW
     );
     assert_eq!(
-        choose_bin(&view(3.0), &sw, &c, VgMode::Auto, 2.0, false),
+        choose_bin(&view(3.0), &sw, &c, &bounds_of(&c), VgMode::Auto, 2.0),
         helio_pass_vg_cull::hw_bin_for_tris(c.tri_count())
     );
 }
@@ -310,8 +291,8 @@ fn a_still_camera_accepts_the_same_clusters_every_frame() {
             for tau in [0.5, 1.0, 3.0, 12.0] {
                 let v = view(dist);
                 let inst = instance(1.0, 1.0, 0);
-                let (slots, lookup) = (dag.slots(&all), dag.lookup());
-                let asset = dag.asset(&slots, &lookup);
+                let (slots, lookup, bounds) = (dag.slots(&all), dag.lookup(), dag.bounds());
+                let asset = dag.asset(&slots, &lookup, &bounds);
                 let first = select_clusters(&asset, &v, tau, &inst).drawn;
                 for frame in 1..8 {
                     let again = select_clusters(&asset, &v, tau, &inst).drawn;

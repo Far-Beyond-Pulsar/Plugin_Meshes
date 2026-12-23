@@ -8,9 +8,20 @@
 #![allow(dead_code)]
 
 use helio_pass_vg_cull::reference::RefAsset;
-use helio_vg_format::{GpuCluster, GpuGroupRef, GpuHierarchyNode, NODE_INVALID, NODE_LEAF_BIT};
+use helio_vg_format::{GpuCluster, GpuClusterBounds, GpuGroupRef, GpuHierarchyNode, GpuNodeBox, NODE_INVALID, NODE_LEAF_BIT};
 
 pub const INF: f32 = f32::INFINITY;
+
+/// What a synthetic cluster occupies: the cube around its sphere, with triangles
+/// whose longest edge is that of equilateral ones covering the sphere's disc.
+pub fn bounds_of(c: &GpuCluster) -> GpuClusterBounds {
+    let [x, y, z, r] = c.sphere;
+    GpuClusterBounds {
+        center: [x, y, z],
+        max_edge: 2.7 * r / (c.tri_count() as f32).sqrt(),
+        half: [r; 3],
+    }
+}
 
 pub struct SynthDag {
     pub clusters: Vec<GpuCluster>,
@@ -46,6 +57,12 @@ impl SynthDag {
         move |slot, local| self.clusters[(self.page_first_slot[slot as usize] + local) as usize]
     }
 
+    /// What the cluster at `(pool slot, local index)` occupies.
+    pub fn bounds(&self) -> impl Fn(u32, u32) -> GpuClusterBounds + '_ {
+        let lookup = self.lookup();
+        move |slot, local| bounds_of(&lookup(slot, local))
+    }
+
     /// Index into `clusters` of a `cluster_slot`.
     pub fn index_of(&self, cs: u32) -> usize {
         (self.page_first_slot[helio_vg_format::cluster_slot_page(cs) as usize]
@@ -64,7 +81,8 @@ impl SynthDag {
     pub fn asset<'a>(
         &'a self,
         slots: &'a [Option<u32>],
-        lookup: &'a dyn Fn(u32, u32) -> GpuCluster,
+        lookup: &'a (dyn Fn(u32, u32) -> GpuCluster + 'a),
+        bounds: &'a (dyn Fn(u32, u32) -> GpuClusterBounds + 'a),
     ) -> RefAsset<'a> {
         RefAsset {
             root_node: self.root_node,
@@ -72,6 +90,7 @@ impl SynthDag {
             group_refs: &self.group_refs,
             page_slot: slots,
             cluster: lookup,
+            bounds,
         }
     }
 
@@ -264,6 +283,7 @@ pub fn build(leaves: usize, interleave: bool) -> SynthDag {
         sphere: [f32; 4],
         mpe: f32,
         child: u32,
+        bounds: GpuNodeBox,
     }
     let mut items: Vec<Item> = groups
         .iter()
@@ -272,6 +292,7 @@ pub fn build(leaves: usize, interleave: bool) -> SynthDag {
             sphere: g.sphere,
             mpe: g.error,
             child: NODE_LEAF_BIT | gi as u32,
+            bounds: GpuNodeBox::holding(g.inputs.iter().map(|&c| bounds_of(&clusters[c as usize]).into())),
         })
         .collect();
     items.sort_by(|a, b| a.sphere[0].partial_cmp(&b.sphere[0]).unwrap());
@@ -294,6 +315,7 @@ pub fn build(leaves: usize, interleave: bool) -> SynthDag {
                 node.spheres[s] = it.sphere;
                 node.max_parent_error[s] = it.mpe;
                 node.children[s] = it.child;
+                node.boxes[s] = it.bounds;
             }
             let idx = nodes.len() as u32;
             nodes.push(node);
@@ -301,6 +323,7 @@ pub fn build(leaves: usize, interleave: bool) -> SynthDag {
                 sphere: sphere_of(lo, hi),
                 mpe: chunk.iter().map(|i| i.mpe).fold(0.0, f32::max),
                 child: idx,
+                bounds: GpuNodeBox::holding(chunk.iter().map(|i| i.bounds)),
             });
         }
         if next_layer.len() == 1 {

@@ -24,7 +24,7 @@
 @group(1) @binding(0) var<storage, read_write> sw_keys: array<atomic<u64>>;
 @group(1) @binding(1) var hw_depth: texture_depth_2d;
 // Per tile: [2t] = triangles overlapping the tile, [2t+1] = pixel hits that
-// passed the depth test (the overlap/contention signal for `tile_classify`).
+// passed the depth test (the debug views' per-tile density).
 @group(1) @binding(2) var<storage, read_write> tile_counters: array<atomic<u32>>;
 @group(1) @binding(3) var<storage, read_write> stats: array<atomic<u32>>;
 // [off] = index of the first SW cluster in `vg_visible`, [off + 1] = SW cluster count

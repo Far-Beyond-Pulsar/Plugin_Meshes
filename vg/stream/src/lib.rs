@@ -76,12 +76,11 @@ impl VgSettings {
 pub use crate::core::{PageBytes, StoreCore, VgStreamConfig, VgStreamError, PAGE_NOT_RESIDENT};
 pub use feedback::{Feedback, FeedbackLayout};
 pub use proxy::{
-    build_proxy, error_ladder, proxy_key, ProxyBuild, ProxyCache, ProxyCacheStats, ProxyLodCpu,
-    ProxyOptions, ProxySection, ProxyState, ProxyVertexData,
+    build_proxy, proxy_key, ProxyBuild, ProxyCache, ProxyCacheStats, ProxyOptions,
+    ProxySection, ProxyState, ProxyVertexData,
 };
 pub use runtime::{
     content_words, VgAssetInfo, VgAssetMemory, VgAssetReport, VgRuntime, VgRuntimeSettings,
-    VgTier3Stats,
 };
 pub use scheduler::{Fetch, PageScheduler, SchedulerConfig, SchedulerStats};
 pub use source::{testing, VgeoBytes, VgeoSource};

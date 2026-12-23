@@ -7,7 +7,7 @@
 //! The allowed error is in display pixels; each graph converts it (`helio_vg_stream::VgSettings`).
 
 use helio_settings::{
-    advanced, after_restart, choice, display_pixels, integer, live, number, only_when, pick, replaces, toggle, Group,
+    advanced, after_restart, choice, display_pixels, integer, live, number, pick, replaces, toggle, Group,
     Resolved, WasUnit,
 };
 use pulsar_config::ConfigManager;
@@ -20,13 +20,9 @@ const MIN_VISIBLE_CLUSTERS: u32 = 4096;
 /// Which virtual-geometry pipeline runs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum VirtualGeometryMode {
-    /// Best path the device supports (never ray tracing for dense tiles
-    /// unless the hardware is available).
+    /// Each cluster takes the raster its size on screen suits.
     #[default]
     Auto,
-    /// Dense tiles use the non-ray-traced fallback even where ray tracing
-    /// exists.
-    ForceNonRtFallback,
     /// Everything through hardware raster (a debugging and comparison mode).
     ForceHwRaster,
     /// Virtual geometry off: every mesh draws through the classic path.
@@ -34,17 +30,11 @@ pub enum VirtualGeometryMode {
 }
 
 impl VirtualGeometryMode {
-    pub const ALL: [Self; 4] = [
-        Self::Auto,
-        Self::ForceNonRtFallback,
-        Self::ForceHwRaster,
-        Self::Off,
-    ];
+    pub const ALL: [Self; 3] = [Self::Auto, Self::ForceHwRaster, Self::Off];
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Auto => "auto",
-            Self::ForceNonRtFallback => "force_non_rt_fallback",
             Self::ForceHwRaster => "force_hw_raster",
             Self::Off => "off",
         }
@@ -75,12 +65,11 @@ pub static VIRTUAL_GEOMETRY: Group = Group {
             PAGE,
             &[
                 choice("auto", "On"),
-                choice("force_non_rt_fallback", "On, Without Ray Tracing"),
                 choice("force_hw_raster", "On, Plain Drawing (for comparing)"),
                 choice("off", "Off"),
             ],
             "auto",
-            "Off draws every mesh in full, whatever its own Virtual Geometry switch says. Near trees of foliage layers are not affected: Clade is their switch. The other two choices are for finding a fault",
+            "Off draws every mesh in full, whatever its own Virtual Geometry switch says. Near trees of foliage layers are not affected: Clade is their switch. Plain Drawing is for finding a fault",
         ))),
         advanced(display_pixels(replaces("tau_pixels", WasUnit::RenderPixels, live(number(
             "shape_error",
@@ -152,21 +141,6 @@ pub static VIRTUAL_GEOMETRY: Group = Group {
             4_194_304,
             "The most pieces of 128 triangles one frame may draw. Memory grows only as a scene needs it; too low and pieces of meshes are missing",
         ))),
-        advanced(live(toggle(
-            "tier3",
-            "Rays for Crowded Spots (experimental)",
-            LIMITS,
-            false,
-            "Draw the spots where very many meshes overlap with rays. No gain was measured where it was tested",
-        ))),
-        advanced(only_when("tier3", "true", live(number(
-            "dense_sensitivity",
-            "Crowded Spot Sensitivity",
-            LIMITS,
-            (0.125, 8.0, 0.125),
-            1.0,
-            "How easily a spot counts as crowded for Rays for Crowded Spots. Higher is sooner",
-        )))),
     ],
 };
 
@@ -182,11 +156,8 @@ pub struct VirtualGeometrySettings {
     pub prefetch_factor: f32,
     /// Overdraw valve: triangles per covered pixel one 16x16 screen tile may hold
     /// before the clusters over it are coarsened (0 = off). Only engages on
-    /// pathological overdraw; dense tiles get the same limit.
+    /// pathological overdraw.
     pub tile_density_limit: f32,
-    /// Dense-tile classifier sensitivity: higher classifies a tile dense with
-    /// less overlap (thresholds are divided by it). Only matters with `tier3`.
-    pub dense_sensitivity: f32,
     /// Budget for resident cluster pages, in MB.
     pub page_budget_mb: u32,
     /// Ceiling on visible clusters per frame (a ceiling, not an allocation).
@@ -196,12 +167,6 @@ pub struct VirtualGeometrySettings {
     pub keep_thin_shapes: bool,
     /// Two-phase (previous-frame then current-frame Hi-Z) occlusion culling.
     pub two_phase_occlusion: bool,
-    /// Tier 3: dense tiles (ray-traced where proxies are resident, else the
-    /// depth peel only on the no-int64 Tier 2 fallback). Off by default: on an
-    /// RTX 4090 Tier 2 handles up to ~9 triangles/pixel in ~1 ms, so Tier 3 does
-    /// not pay there (see VG_STRESS.md, "Tier 3 measurements"). Enabled but idle
-    /// it costs under 0.02 ms.
-    pub tier3: bool,
     /// Error bound of a mesh's fallback, as a fraction of its bounding
     /// radius: the classic stand-in an instance keeps on the GPU while its
     /// full classic geometry is released (drawn until its virtual geometry
@@ -235,12 +200,10 @@ impl VirtualGeometrySettings {
             tau_pixels: f("shape_error"),
             prefetch_factor: f("prefetch_factor"),
             tile_density_limit: f("tile_density_limit"),
-            dense_sensitivity: f("dense_sensitivity"),
             page_budget_mb: n("page_budget_mb"),
             max_visible_clusters: n("max_visible_clusters"),
             keep_thin_shapes: settings.bool("keep_thin_shapes"),
             two_phase_occlusion: settings.bool("two_phase_occlusion"),
-            tier3: settings.bool("tier3"),
             fallback_relative_error: f("fallback_relative_error"),
             swap_budget_ms: n("swap_budget_ms"),
         }
@@ -265,7 +228,6 @@ impl VirtualGeometrySettings {
         self.tau_pixels = held("shape_error", self.tau_pixels);
         self.prefetch_factor = held("prefetch_factor", self.prefetch_factor);
         self.tile_density_limit = held("tile_density_limit", self.tile_density_limit);
-        self.dense_sensitivity = held("dense_sensitivity", self.dense_sensitivity);
         self.fallback_relative_error = held("fallback_relative_error", self.fallback_relative_error);
         self.page_budget_mb = held("page_budget_mb", self.page_budget_mb as f32) as u32;
         self.swap_budget_ms = held("swap_budget_ms", self.swap_budget_ms as f32) as u32;
@@ -293,10 +255,9 @@ mod tests {
         assert_eq!(s.tau_pixels, 1.33);
         assert_eq!(s.prefetch_factor, 2.0);
         assert_eq!(s.tile_density_limit, helio_vg_format::DEFAULT_TILE_DENSITY_LIMIT);
-        assert_eq!(s.dense_sensitivity, 1.0);
         assert_eq!(s.page_budget_mb, 512);
         assert_eq!(s.max_visible_clusters, 4_194_304);
-        assert!(s.two_phase_occlusion && !s.tier3 && !s.keep_thin_shapes);
+        assert!(s.two_phase_occlusion && !s.keep_thin_shapes);
         assert_eq!(s.fallback_relative_error, helio_vg_stream::ProxyOptions::DEFAULT_RELATIVE_ERROR);
         assert_eq!(s.swap_budget_ms, 4);
         assert_eq!(s.sanitized(), s, "the defaults are inside their own ranges");
