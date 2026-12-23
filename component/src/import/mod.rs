@@ -7,6 +7,7 @@ pub mod gltf_extras;
 pub mod instances;
 pub mod rig;
 pub mod settings;
+mod simpler;
 pub mod spec_gloss;
 
 use std::path::{Path, PathBuf};

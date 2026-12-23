@@ -48,6 +48,7 @@ impl Feature for TransparentDrawers {
         registrar.consumes(helio_light_api::SCENE_LIGHTS);
         registrar.consumes(helio_mesh_api::SKIN_CACHE_ROWS);
         registrar.consumes(helio_mesh_api::SKIN_CACHE);
+        registrar.consumes(helio_mesh_api::MESH_POOL_VERTICES);
         registrar.node(
             pass_node(
                 "transparent",

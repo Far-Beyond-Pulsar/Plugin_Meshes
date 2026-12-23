@@ -49,6 +49,7 @@ impl Feature for GBufferDrawers {
         registrar.consumes(helio_light_api::SCENE_LIGHTS);
         registrar.consumes(helio_mesh_api::SKIN_CACHE_ROWS);
         registrar.consumes(helio_mesh_api::SKIN_CACHE);
+        registrar.consumes(helio_mesh_api::MESH_POOL_VERTICES);
         registrar.consumes(helio_mesh_api::MESH_CUT_AWAY);
         registrar.node(
             pass_node(
@@ -226,6 +227,7 @@ impl Feature for SelectionDrawers {
         registrar.consumes(helio_mesh_api::MESH_VERTICES);
         registrar.consumes(helio_mesh_api::SKIN_CACHE_ROWS);
         registrar.consumes(helio_mesh_api::SKIN_CACHE);
+        registrar.consumes(helio_mesh_api::MESH_POOL_VERTICES);
         {
             use helio_core::graph::type_name_of as name;
             registrar.swap_group(&[

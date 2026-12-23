@@ -80,8 +80,14 @@ play or scrub it with the animation component beside a `SkeletalMeshComponent`.
   reach a live shadow face (`SKIN_SHADOW_REACH`) and the cache reads that
   back a few frames later. When the cache is full, instances in view win and a
   shadow-only one casts its rest pose.
+- **Crowds**: skinned meshes that show one pose together (`ShownShared`, from
+  the animation's `SharedPose`) share one range of the cache, skinned once,
+  and one BLAS, so a crowd costs a row and a ray instance each. A mesh also
+  shows the level of detail for its size on the screen
+  (`skeletal_mesh_component/geometry.rs`); an import makes simpler levels for
+  a skinned model that has one (`import/simpler.rs`).
 - **The ray-traced scene**: the engine world's (`meshes_component::ray_scene`,
-  static and skinned meshes; a skinned instance has its own deforming BLAS,
+  static and skinned meshes; a skinned instance with its own pose has its own deforming BLAS,
   refit from the cache under a triangle budget a frame) and the standalone
   hosts' (`helio_mesh_host::ray_tracing`, `StaticObjectComponent` rows). Both
   cull instances by distance and angle and report the acceleration

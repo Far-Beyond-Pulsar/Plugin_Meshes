@@ -1,4 +1,5 @@
-//! The draw slot a GPU-driven vertex shader reads, the same on every backend.
+//! The draw slot and the pool vertex a GPU-driven vertex shader reads, the same
+//! on every backend.
 //!
 //! A GPU-driven draw puts the slot of its first instance in the indirect
 //! args' `first_instance`, and its vertex shader used `@builtin(instance_index)`
@@ -23,6 +24,14 @@
 //! instance-rate attribute (as `helio-pass-vg-raster` does with each bin's
 //! range word). A test of such a draw creates its instance with
 //! `InstanceFlags::empty()`; the default flags hide the bug.
+//!
+//! `@builtin(vertex_index)` has the same trap with the args' `base_vertex`:
+//! DX12's `SV_VertexID` leaves it out, so a skinned body read the skin cache
+//! before its own vertices and lost its legs or took another's. A shader that
+//! needs its mesh-pool vertex takes it as a per-vertex attribute at
+//! [`DRAW_VERTEX_LOCATION`], which every backend offsets by `base_vertex`, from
+//! the identity buffer the skin cache publishes ([`crate::MESH_POOL_VERTICES`],
+//! bound with [`draw_vertices`]).
 
 /// Bytes per `GpuInstanceData` (helio-pass-object-batch), for passes whose
 /// slot indexes the instance buffer itself.
@@ -44,6 +53,46 @@ pub const DRAW_SLOT_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBuff
     attributes: &DRAW_SLOT_ATTRIBUTES,
 };
 
+/// The vertex location a skinning vertex shader reads its mesh-pool vertex from.
+pub const DRAW_VERTEX_LOCATION: u32 = 14;
+
+const DRAW_VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 1] = [wgpu::VertexAttribute {
+    format: wgpu::VertexFormat::Uint32,
+    offset: 0,
+    shader_location: DRAW_VERTEX_LOCATION,
+}];
+
+/// The per-vertex buffer layout of [`draw_vertices`].
+pub const DRAW_VERTEX_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
+    array_stride: 4,
+    step_mode: wgpu::VertexStepMode::Vertex,
+    attributes: &DRAW_VERTEX_ATTRIBUTES,
+};
+
+/// The buffer a drawer binds as [`DRAW_VERTEX_LAYOUT`]. With no skin cache no
+/// vertex is looked up, and `slots`, an identity buffer as well, stands in.
+pub fn draw_vertices<'a>(
+    buffers: &'a helio_core::SceneBufferProjection,
+    slots: &'a wgpu::Buffer,
+) -> &'a wgpu::Buffer {
+    buffers
+        .get(crate::MESH_POOL_VERTICES.key())
+        .map_or(slots, |handle| &handle.buffer)
+}
+
+/// An identity buffer of `len` numbers, `[0, 1, 2, …]`, for vertex attributes.
+pub fn identity_buffer(device: &wgpu::Device, label: &str, len: u32) -> wgpu::Buffer {
+    let numbers: Vec<u32> = (0..len).collect();
+    wgpu::util::DeviceExt::create_buffer_init(
+        device,
+        &wgpu::util::BufferInitDescriptor {
+            label: Some(label),
+            contents: bytemuck::cast_slice(&numbers),
+            usage: wgpu::BufferUsages::VERTEX,
+        },
+    )
+}
+
 /// An identity `u32` buffer, `[0, 1, 2, …]`, bound as [`DRAW_SLOT_LAYOUT`].
 #[derive(Default)]
 pub struct DrawSlots {
@@ -58,15 +107,7 @@ impl DrawSlots {
         let current = self.buffer.as_ref().map_or(0, |b| (b.size() / 4) as u32);
         if current < len {
             let len = len.next_power_of_two().max(64);
-            let slots: Vec<u32> = (0..len).collect();
-            self.buffer = Some(wgpu::util::DeviceExt::create_buffer_init(
-                device,
-                &wgpu::util::BufferInitDescriptor {
-                    label: Some("Draw slots"),
-                    contents: bytemuck::cast_slice(&slots),
-                    usage: wgpu::BufferUsages::VERTEX,
-                },
-            ));
+            self.buffer = Some(identity_buffer(device, "Draw slots", len));
         }
         self.buffer.as_ref().expect("allocated above")
     }

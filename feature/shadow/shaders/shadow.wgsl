@@ -100,7 +100,7 @@ struct ShadowVertex {
 fn vs_main(
     @location(0)             position: vec3<f32>,
     @location(1)             uv: vec2<f32>,
-    @builtin(vertex_index)    vertex_index: u32,
+    @location(14)    pool_vertex: u32,
     // Per-instance vertex data, offset by the indirect draw's `first_instance`
     // on every backend (`helio_mesh_api::draw_slots`).
     @location(15)            slot:     u32,
@@ -108,7 +108,7 @@ fn vs_main(
     // `_pad0` is the dirty bit this layer is gated on (1 dynamic, 2 static); 0 draws unconditionally.
     if face._pad0 != 0u && (face_dirty[face.value] & face._pad0) == 0u { return ShadowVertex(vec4f(2,2,2,1), uv, 0u); }
     let inst  = instances[slot];
-    let local_position = mesh_skinned_position(inst, position, vertex_index);
+    let local_position = mesh_skinned_position(inst, position, pool_vertex);
     let space = coordinate_spaces[(inst.flags >> 8u) & 0xFFu];
     if face._pad0 == 1u {
         // Redrawing only the dirty pages of the dynamic layer: a caster whose

@@ -179,6 +179,7 @@ impl MeshShadowDrawer {
                             ],
                         }),
                         Some(helio_mesh_api::DRAW_SLOT_LAYOUT),
+                        Some(helio_mesh_api::DRAW_VERTEX_LAYOUT),
                     ],
                 },
                 fragment: Some(wgpu::FragmentState {
@@ -270,6 +271,7 @@ impl RenderPass for MeshShadowDrawer {
             helio_mesh_api::CLASSIC_SUPPRESSED.name(),
             helio_mesh_api::SKIN_CACHE_ROWS.name(),
             helio_mesh_api::SKIN_CACHE.name(),
+            helio_mesh_api::MESH_POOL_VERTICES.name(),
         ];
         LIST
     }
@@ -475,6 +477,7 @@ impl RenderPass for MeshShadowDrawer {
                 ),
             )
             .clone();
+        let numbers = helio_mesh_api::draw_vertices(ctx.scene_buffers, &slots).clone();
         let bg = self.bg_0.as_ref().unwrap();
         // With the static layer closed, a face the GPU has just moved keeps its
         // published matrix (`retire.wgsl`, `STATIC_UNDRAWN`): draw with it.
@@ -675,6 +678,7 @@ impl RenderPass for MeshShadowDrawer {
                 pass.set_bind_group(1, self.depth_materials.group.as_ref().unwrap(), &[]);
                 pass.set_vertex_buffer(0, vertices.buffer.slice(..));
                 pass.set_vertex_buffer(1, slots.slice(..));
+                pass.set_vertex_buffer(2, numbers.slice(..));
                 pass.set_index_buffer(indices.buffer.slice(..), wgpu::IndexFormat::Uint32);
                 match spread_cull.list(face) {
                     Some(list) => helio_mesh_api::multi_draw_indexed_indirect(
@@ -795,6 +799,7 @@ impl RenderPass for MeshShadowDrawer {
                 pass.set_bind_group(1, self.depth_materials.group.as_ref().unwrap(), &[]);
                 pass.set_vertex_buffer(0, vertices.buffer.slice(..));
                 pass.set_vertex_buffer(1, slots.slice(..));
+                pass.set_vertex_buffer(2, numbers.slice(..));
                 pass.set_index_buffer(indices.buffer.slice(..), wgpu::IndexFormat::Uint32);
                 for svc in selected {
                     let r = &residency.residents[svc.face / 6];
@@ -986,6 +991,7 @@ impl RenderPass for MeshShadowDrawer {
                     },
                     &vertices.buffer,
                     &slots,
+                    &numbers,
                     &indices.buffer,
                     [tile.x, tile.y, tile.size],
                 );
