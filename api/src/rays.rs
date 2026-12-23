@@ -174,12 +174,13 @@ pub struct RayInstance {
     /// slot of a section whose material may emit, which a hit on it names
     /// its light by); 0: not an emitter.
     pub emitter: u32,
-    /// How far, in object space, the traced triangles may be off the surface
-    /// that is drawn (a virtual-geometry mesh is traced through a simplified
+    /// How far, in object space, the traced triangles may be off the mesh's
+    /// surface (a virtual-geometry mesh is traced through a simplified
     /// copy); 0: they are that surface. A ray leaves the drawn surface, so a
     /// hit whose triangle passes this near its origin is that surface's own
     /// copy and not something in the way: tracers pass it
-    /// (`mesh_ray_own_copy`).
+    /// (`mesh_ray_own_copy`; the drawn surface's own error comes on top,
+    /// [`RAY_INSTANCE_CUT`]).
     pub copy_error: f32,
 }
 
@@ -226,6 +227,15 @@ pub const RAY_INSTANCE_GROUND: u32 = 32;
 /// hit asking what light reaches it): a box holds air above the crowns, so in a pixel's own shadow it would be a
 /// large straight-edged one. There the canopy's cover grid ([`RAY_CANOPY_COVER`]) stands in for far crowns.
 pub const RAY_INSTANCE_VOLUME: u32 = 64;
+
+/// [`RayInstance::flags`]: what is drawn of the instance is a cut of its geometry chosen by size on screen (virtual
+/// geometry), up to [`RAY_DRAWN_ERROR`] off the full geometry, on top of the row's `copy_error`.
+pub const RAY_INSTANCE_CUT: u32 = 128;
+
+/// How far a drawn cut ([`RAY_INSTANCE_CUT`]) may be off its full geometry, in pixels at its distance: a pixel's ray
+/// starts on the drawn surface, so the traced one may stand that much over it, however exact it is. None published: 0.
+pub const RAY_DRAWN_ERROR: helio_core::PayloadContract<f32> =
+    helio_core::PayloadContract::new("ray_drawn_error");
 
 /// Rows flagged [`RAY_INSTANCE_GROUND`] in the frame's traced scene,
 /// published with the TLAS: whether the meshes offer foliage a ground this

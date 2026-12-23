@@ -1477,11 +1477,13 @@ impl WorldRayScene {
             StaticMeshDraw::of(mesh).sections,
             indices.count,
         )?;
+        // Virtual geometry draws it: its classic geometry is the fallback.
+        let cut = if mesh.full_geometry.is_some() { helio_mesh_api::RAY_INSTANCE_CUT } else { 0 };
         let row =
             |first_index, base_vertex, flags, material: Entity, surface: &Surface| RayInstance {
                 first_index,
                 base_vertex,
-                flags: flags | surface.flags,
+                flags: flags | surface.flags | cut,
                 material: row_of(material),
                 transmission: surface.sheet.unwrap_or([0.0; 3]),
                 instance: 0,

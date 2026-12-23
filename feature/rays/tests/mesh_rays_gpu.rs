@@ -643,6 +643,23 @@ fn trace(
     materials: Option<&Materials>,
     frame: u64,
 ) -> Traced {
+    trace_drawn(gpu, class, rays, count, hits, surfaces, scene, materials, frame, 0.0)
+}
+
+/// [`trace`] with drawn cuts `drawn` pixels off their meshes.
+#[allow(clippy::too_many_arguments)]
+fn trace_drawn(
+    gpu: &Gpu,
+    class: RayClass,
+    rays: &[SceneRay],
+    count: u32,
+    hits: Option<&[SceneHit]>,
+    surfaces: Option<&[SceneSurface]>,
+    scene: Option<&Scene>,
+    materials: Option<&Materials>,
+    frame: u64,
+    drawn: f32,
+) -> Traced {
     let name = match class {
         RayClass::Nearest => "mesh_rays_test_nearest",
         RayClass::Occlusion => "mesh_rays_test_occlusion",
@@ -661,6 +678,7 @@ fn trace(
             .write_buffer(buffer, 0, bytemuck::cast_slice(rows));
     }
     let mut tracer = MeshRayTracer::new(&gpu.device, &gpu.queue, class, MESHES).unwrap();
+    tracer.set_drawn_error(drawn);
     tracer.write_frame(frame, |buffer, bytes| {
         gpu.queue.write_buffer(buffer, 0, bytes)
     });
@@ -1659,6 +1677,55 @@ fn a_ray_does_not_meet_the_copy_of_the_surface_it_leaves() {
             match stop {
                 None => assert!(t <= 0.0, "ray {k} met its own surface's copy at {t}"),
                 Some(at) => assert!((t - at).abs() < 1e-3, "ray {k} stopped at {t}, not {at}"),
+            }
+        }
+    }
+}
+
+/// The drawn surface of a virtual-geometry mesh is a cut of its own, off the mesh by up to
+/// `RAY_DRAWN_ERROR` pixels, so an exact copy too stands over the pixels it is drawn under: a pixel's
+/// ray passes it there within that many of its footprints, whatever the scale. A ray from a hit
+/// (which lies on the copy), a mesh drawn exactly, and a ray without a footprint do not.
+#[test]
+fn a_pixel_s_ray_does_not_meet_the_mesh_its_cut_was_drawn_from() {
+    let Some(gpu) = gpu() else { return };
+    let at = |x: f32, scale: f32, flags: u32| Quad {
+        flags,
+        transform: Mat4::from_scale_rotation_translation(Vec3::splat(scale), Quat::IDENTITY, Vec3::new(x, 0.0, 0.0)),
+        ..Default::default()
+    };
+    let cut = helio_mesh_api::RAY_INSTANCE_CUT;
+    let quads = [at(0.0, 1.0, cut), at(100.0, 20.0, cut), at(200.0, 1.0, 0)];
+    let scene = scene(gpu, &quads);
+    let table = materials(gpu, &quad_rows(&quads, &[material(0.4, 0.0)]));
+    let up = Vec3::new(0.7, 0.1, 0.5).normalize();
+    // 8 cm wide footprints (a pixel at 100 m), 1.33 of them allowed: 10.6 cm.
+    let from = |x: f32, depth: f32, width: f32| {
+        let mut ray = ray(Vec3::new(x, 0.1, -depth), up, 50.0, 0.0, MASK_ALL);
+        ray.cone = SceneRay::cone(width, 0.0, MASK_ALL);
+        ray
+    };
+    let (pixel, hit) = (SceneHit::ORIGIN_SURFACE, 0u32);
+    let cases = [
+        (from(0.0, 0.08, 0.08), pixel, None),
+        (from(100.0, 0.08, 0.08), pixel, None),
+        (from(0.0, 0.2, 0.08), pixel, Some(0.2)),
+        (from(0.0, 0.08, 0.0), pixel, Some(0.08)),
+        (from(200.0, 0.08, 0.08), pixel, Some(0.08)),
+        (from(0.0, 0.08, 0.08), hit, Some(0.08)),
+    ];
+    let rays: Vec<SceneRay> = cases.iter().map(|(ray, ..)| *ray).collect();
+    let asked: Vec<SceneHit> = cases.iter().map(|(_, origin, _)| SceneHit { t: 0.0, a: *origin, b: 0, c: 0 }).collect();
+    for class in [RayClass::Nearest, RayClass::Occlusion] {
+        let asked = (class == RayClass::Occlusion).then_some(asked.as_slice());
+        let traced = trace_drawn(gpu, class, &rays, rays.len() as u32, asked, None, Some(&scene), Some(&table), 1, 1.33);
+        for (k, (_, origin, stop)) in cases.iter().enumerate() {
+            // A nearest-hit row does not say what its ray leaves.
+            if class == RayClass::Nearest && *origin == hit { continue; }
+            let t = traced.hits[k].t;
+            match stop {
+                None => assert!(t <= 0.0, "ray {k} met the mesh its surface was drawn from at {t}"),
+                Some(depth) => assert!((t - depth / up.z).abs() < 1e-3, "ray {k} stopped at {t}, not {}", depth / up.z),
             }
         }
     }

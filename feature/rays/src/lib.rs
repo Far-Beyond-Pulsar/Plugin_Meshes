@@ -99,7 +99,7 @@ pub mod payload {
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct GpuFrame {
-    /// x: the frame's seed, y: the tracer's id.
+    /// x: the frame's seed, y: the tracer's id, z: the drawn cuts' error in pixels (`f32` bits).
     info: [u32; 4],
 }
 
@@ -411,6 +411,8 @@ pub struct MeshRayTracer {
     pipelines: Arc<Pipelines>,
     class: RayClass,
     tracer: TracerId,
+    /// [`helio_mesh_api::RAY_DRAWN_ERROR`].
+    drawn_error: f32,
     frame: wgpu::Buffer,
     inputs: Option<(Inputs, wgpu::BindGroup)>,
     /// The scene's material table, by what it was made of.
@@ -447,6 +449,7 @@ impl MeshRayTracer {
             pipelines,
             class,
             tracer,
+            drawn_error: 0.0,
             frame: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("Mesh rays frame"),
                 size: FRAME_BYTES,
@@ -458,12 +461,17 @@ impl MeshRayTracer {
         }
     }
 
+    /// How many pixels a drawn cut may be off its mesh this frame ([`helio_mesh_api::RAY_DRAWN_ERROR`]).
+    pub fn set_drawn_error(&mut self, pixels: f32) {
+        self.drawn_error = if pixels.is_finite() { pixels.max(0.0) } else { 0.0 };
+    }
+
     /// Writes frame `frame`'s uniform through `write` (buffer, bytes): its
-    /// seed (cut-outs' stochastic test) and the tracer's id.
+    /// seed (cut-outs' stochastic test), the tracer's id and the drawn error.
     pub fn write_frame(&self, frame: u64, write: impl FnOnce(&wgpu::Buffer, &[u8])) {
         let seed = (frame as u32).wrapping_mul(0x9e37_79b9) ^ ((frame >> 32) as u32);
         let uniform = GpuFrame {
-            info: [seed, self.tracer.0, 0, 0],
+            info: [seed, self.tracer.0, self.drawn_error.to_bits(), 0],
         };
         write(&self.frame, bytemuck::bytes_of(&uniform));
     }
@@ -642,6 +650,8 @@ impl RenderPass for MeshRayPass {
     }
 
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
+        let drawn = ctx.scene_buffers.payload(&helio_mesh_api::RAY_DRAWN_ERROR);
+        self.tracer.set_drawn_error(drawn.map_or(0.0, |pixels| *pixels));
         self.tracer.write_frame(ctx.frame_num, |buffer, bytes| {
             ctx.write_buffer(buffer, 0, bytes)
         });

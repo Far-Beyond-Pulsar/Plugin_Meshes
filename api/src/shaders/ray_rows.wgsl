@@ -13,7 +13,7 @@
 // the frame's `RayPrograms` entry its material is evaluated by (0: the
 // table-driven evaluation); `emitter` its emitter slot plus one
 // (`RAY_EMITTERS`; 0: not an emitter); `copy_error` how far, in object space,
-// its triangles may be off the surface that is drawn (0: they are it).
+// its triangles may be off the mesh's surface (0: they are it).
 struct RayInstance {
     first_index: u32,
     base_vertex: u32,
@@ -41,6 +41,8 @@ const RAY_INSTANCE_SKINNED: u32 = 8u;
 const RAY_INSTANCE_GROUND: u32 = 32u;
 // `helio_mesh_api::RAY_INSTANCE_VOLUME`: a coarse volume, met only by rays of `RAY_MASK_VOLUMES`.
 const RAY_INSTANCE_VOLUME: u32 = 64u;
+// `helio_mesh_api::RAY_INSTANCE_CUT`: the drawn surface is a cut chosen by size on screen.
+const RAY_INSTANCE_CUT: u32 = 128u;
 // `helio_mesh_api::RAY_INSTANCE_SPACE_SHIFT`: the row's coordinate space slot.
 const RAY_INSTANCE_SPACE_SHIFT: u32 = 8u;
 

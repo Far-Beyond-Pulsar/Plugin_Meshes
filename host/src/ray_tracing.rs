@@ -572,6 +572,9 @@ impl SceneDbRayTracing {
                 std::sync::Arc::new(rays),
             );
             renderer.set_scene_payload(&helio_mesh_api::RAY_PROGRAMS, self.programs());
+            if let Some(vg) = &self.vg {
+                renderer.set_scene_payload(&helio_mesh_api::RAY_DRAWN_ERROR, std::sync::Arc::new(vg.drawn_error()));
+            }
             match self.emitters() {
                 Some(emitters) => {
                     renderer.set_scene_payload(&helio_mesh_api::RAY_EMITTERS, emitters)
@@ -880,10 +883,12 @@ impl SceneDbRayTracing {
                 Some(vg) => vg.lookup(world.get::<VirtualGeometryMesh>(*entity).copied()),
                 None => Lookup::Classic,
             };
-            // How far what is traced may be off what is drawn.
-            let copy_error = match lookup {
-                Lookup::Proxy(key, _) => self.vg.as_ref().map_or(0.0, |vg| vg.surface_error(key)),
-                _ => 0.0,
+            // How far what is traced may be off the mesh, and whether what is drawn is a cut too.
+            let (copy_error, cut) = match lookup {
+                Lookup::Proxy(key, _) => {
+                    (self.vg.as_ref().map_or(0.0, |vg| vg.surface_error(key)), helio_mesh_api::RAY_INSTANCE_CUT)
+                }
+                _ => (0.0, 0),
             };
             let (id, first_index, base_vertex, flags) = match lookup {
                 Lookup::Pending => unsupported!("virtual geometry whose proxy is not built yet"),
@@ -1070,7 +1075,7 @@ impl SceneDbRayTracing {
             instance_rows.push(RayInstance {
                 first_index,
                 base_vertex,
-                flags: flags | row.flags | emits,
+                flags: flags | row.flags | emits | cut,
                 material: object.material_slot,
                 transmission: rgb,
                 instance: instances.len() as u32,

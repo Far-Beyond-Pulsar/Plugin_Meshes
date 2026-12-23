@@ -32,18 +32,23 @@ const MESH_RAY_RESTARTS: u32 = 3u;
 // something in the way whatever plane it lies in, and costs no vertex reads.
 const MESH_RAY_COPY_REACH: f32 = 32.0;
 
-// Whether `hit` is on the simplified copy of the very surface `ray` leaves: its
-// instance is traced through a copy (`RayInstance::copy_error`) and the hit's
-// triangle, extended, passes within the copy's error of the ray's origin. The
-// copy cannot say more about that place than that a surface is there, which the
-// ray's origin already says. In object space, where the error holds however the
-// instance is scaled.
-fn mesh_ray_own_copy(ray: SceneRay, hit: RayIntersection) -> bool {
+// Whether `hit` is on the simplified copy of the very surface `ray` leaves: the
+// hit's triangle, extended, passes within the error between the two of the
+// ray's origin. That error is the copy's own (`RayInstance::copy_error`) and,
+// where the ray leaves a drawn surface that is a cut (`RAY_INSTANCE_CUT`), the
+// cut's: `drawn` times the ray's footprint there (what the tracer publishes, `RAY_DRAWN_ERROR`). Neither
+// surface can say more about that place than that a surface is there, which the
+// ray's origin already says. In object space, where the copy's error holds
+// however the instance is scaled.
+fn mesh_ray_own_copy(ray: SceneRay, hit: RayIntersection, drawn: f32) -> bool {
     let row = ray_row(hit);
     if row >= arrayLength(&instances) { return false; }
-    let error = instances[row].copy_error;
-    if error <= 0.0 { return false; }
     let way = hit.world_to_object * vec4<f32>(ray.dir * hit.t, 0.0);
+    var error = instances[row].copy_error;
+    if (instances[row].flags & RAY_INSTANCE_CUT) != 0u {
+        error += drawn * scene_ray_width(ray) * length(way) / max(hit.t, 1e-6);
+    }
+    if error <= 0.0 { return false; }
     let reach = MESH_RAY_COPY_REACH * error;
     if dot(way, way) > reach * reach { return false; }
     let corners = ray_triangle(instances[row], hit.primitive_index).corners;
@@ -87,6 +92,12 @@ struct MeshRayThrough {
 // (`RAY_MASK_VOLUMES`): the TLAS mask has no bit left for them, and they are
 // candidates (sheets) anyway. `cull` is `mesh_ray_cull(ray)`.
 fn mesh_ray_through(ray: SceneRay, seed: u32, cull: vec2<u32>) -> MeshRayThrough {
+    return mesh_ray_through_from(ray, seed, cull, 0.0);
+}
+
+// The same for a ray that leaves a drawn surface, which may be `drawn` of the
+// ray's footprints off its mesh (`mesh_ray_own_copy`).
+fn mesh_ray_through_from(ray: SceneRay, seed: u32, cull: vec2<u32>, drawn: f32) -> MeshRayThrough {
     let by_space = cull.y != 0u;
     let volumes = (scene_ray_mask(ray) & RAY_MASK_VOLUMES) != 0u;
     var candidates = 0u;
@@ -106,7 +117,7 @@ fn mesh_ray_through(ray: SceneRay, seed: u32, cull: vec2<u32>) -> MeshRayThrough
             }
             let row = ray_row(sheet);
             if by_space && mesh_ray_other_space(ray, row) { continue; }
-            if mesh_ray_own_copy(ray, sheet) { continue; }
+            if mesh_ray_own_copy(ray, sheet, drawn) { continue; }
             if is_cut_out(row) {
                 cut_outs++;
                 if cut_outs <= MAX_CUT_OUTS && !cut_out_shadow(sheet, ray.dir, scene_ray_footprint(ray, sheet.t), seed) { continue; }
@@ -126,7 +137,7 @@ fn mesh_ray_through(ray: SceneRay, seed: u32, cull: vec2<u32>) -> MeshRayThrough
             return MeshRayThrough(through, ray.t_max, false);
         }
         stopped = committed.t;
-        if !mesh_ray_own_copy(ray, committed) { break; }
+        if !mesh_ray_own_copy(ray, committed, drawn) { break; }
         // Opaque triangles commit without asking, so the ray goes on past it.
         // What it met before is met again or lies within the copy's error.
         start = mesh_ray_past(committed.t);

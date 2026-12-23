@@ -344,6 +344,11 @@ impl VgRayProxies {
             .map_or(&[], |p| p.sections.as_slice())
     }
 
+    /// How many pixels what is drawn of an asset may be off it (`helio_mesh_api::RAY_DRAWN_ERROR`).
+    pub fn drawn_error(&self) -> f32 {
+        self.runtime.settings().tau_px
+    }
+
     /// How far proxy `key`'s triangles may be off its asset's surface.
     pub fn surface_error(&self, key: u64) -> f32 {
         self.proxies.get(&key).map_or(0.0, |p| p.surface_error)
