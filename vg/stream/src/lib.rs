@@ -6,13 +6,12 @@
 //!   GPU arrays with stable `asset_slot`s, and streams their 128 KiB pages
 //!   into one lazily grown page pool.
 //! * A GPU residency table maps global page id -> pool slot (or
-//!   [`PAGE_NOT_RESIDENT`]). Cull appends deduplicated page requests and
-//!   "used" marks via `shaders/vg_stream.wgsl`; a non-blocking readback feeds
-//!   the [`PageScheduler`] (priority, per-frame budget, LRU eviction that
-//!   never evicts root pages).
-//!   Feedback bits accumulate until an ordered readback/reset. Shader helpers
-//!   first read the bit and avoid redundant atomic writes for shared pages;
-//!   racing request writers still elect one append with atomic OR.
+//!   [`PAGE_NOT_RESIDENT`]). The cull records for every page it wants how large
+//!   an error shows without it (`shaders/vg_stream_feedback.wgsl`); a
+//!   non-blocking readback feeds the [`PageScheduler`]: largest error first,
+//!   the page wanted least gives way, root pages never do.
+//! * The pool's limit is a setting or follows the card's free memory
+//!   ([`pool_size`]) and may change while it runs.
 //! * CPU page bytes are held in SceneDB `Residency<PageBytes>` so they are
 //!   budgeted and visible in the Memory Explorer; the GPU pool is named
 //!   `vg-stream page pool` in the GPU allocator report.
@@ -27,6 +26,7 @@
 
 pub mod core;
 pub mod feedback;
+pub mod pool_size;
 pub mod proxy;
 pub mod ranges;
 pub mod runtime;
@@ -75,6 +75,7 @@ impl VgSettings {
 
 pub use crate::core::{PageBytes, StoreCore, VgStreamConfig, VgStreamError, PAGE_NOT_RESIDENT};
 pub use feedback::{Feedback, FeedbackLayout};
+pub use pool_size::CardMemory;
 pub use proxy::{
     build_proxy, measure_cuts, proxy_key, CutTable, ProxyBuild, ProxyCache, ProxyCacheStats, ProxyOptions,
     ProxySection, ProxyState, ProxyVertexData,
@@ -82,7 +83,7 @@ pub use proxy::{
 pub use runtime::{
     content_words, VgAssetInfo, VgAssetMemory, VgAssetReport, VgRuntime, VgRuntimeSettings,
 };
-pub use scheduler::{Fetch, PageScheduler, SchedulerConfig, SchedulerStats};
+pub use scheduler::{Fetch, PageScheduler, PoolShrink, SchedulerConfig, SchedulerStats};
 pub use source::{testing, VgeoBytes, VgeoSource};
 pub use store::{
     FeedbackReadbackPlan, VgAssetHandle, VgAssetStore, VgBindKind, VgBuffer, VgPoolStats,

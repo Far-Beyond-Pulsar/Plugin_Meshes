@@ -52,6 +52,7 @@ impl VirtualGeometryMode {
 
 const PAGE: &str = "Detail";
 const LIMITS: &str = "Limits";
+const MEMORY: &str = "Detail Memory";
 
 /// A host lists this with its other settings groups.
 pub static VIRTUAL_GEOMETRY: Group = Group {
@@ -148,18 +149,26 @@ pub static VIRTUAL_GEOMETRY: Group = Group {
             helio_vg_format::DEFAULT_TILE_DENSITY_LIMIT as f64,
             "The most triangles per pixel in one spot of the screen before the meshes there get coarser. It only acts where very many overlap and keeps such spots from stalling the frame. 0: no limit",
         ))),
-        advanced(after_restart(integer(
+        advanced(live(integer(
             "page_budget_mb",
             "Detail Memory (MiB)",
-            LIMITS,
-            (64, 65_536),
-            512,
-            "Video memory for loaded detail. Too little and meshes stay coarse or keep reloading",
+            MEMORY,
+            (0, 65_536),
+            0,
+            "The most video memory loaded detail may take; only what the view needs is used. Too little and meshes stay coarse, evenly over the picture. 0: automatic, what the card has free, but at least 512. At most about 2,000 on any card",
+        ))),
+        advanced(live(integer(
+            "page_uploads",
+            "Detail Loaded per Frame (pages)",
+            MEMORY,
+            (1, 256),
+            16,
+            "How many pieces of 128 KiB one frame loads. Higher shows full detail sooner after a move or a cut, and can cost frame time while it loads",
         ))),
         advanced(live(integer(
             "swap_budget_ms",
             "Loading Budget (ms a frame)",
-            LIMITS,
+            MEMORY,
             (0, 1000),
             4,
             "The most time a frame spends switching meshes over to their loaded detail. Lower avoids hitches while a level loads, higher finishes sooner. 0: all at once",
@@ -189,8 +198,11 @@ pub struct VirtualGeometrySettings {
     /// before the clusters over it are coarsened (0 = off). Only engages on
     /// pathological overdraw.
     pub tile_density_limit: f32,
-    /// Budget for resident cluster pages, in MB.
+    /// The most resident cluster pages may take, in MiB; 0: automatic
+    /// (`helio_vg_stream::pool_size`).
     pub page_budget_mb: u32,
+    /// Cluster pages uploaded a frame at the most.
+    pub page_uploads: u32,
     /// Ceiling on visible clusters per frame (a ceiling, not an allocation).
     pub max_visible_clusters: u32,
     /// Meshes are prepared so that thin things keep what they cover
@@ -232,6 +244,9 @@ impl VirtualGeometrySettings {
     /// from 0.01 % (close to the source) to 25 % (a rough silhouette).
     pub const FALLBACK_RELATIVE_ERROR_RANGE: (f32, f32) = (0.0001, 0.25);
 
+    /// A fixed Detail Memory under this keeps little more than the meshes' coarsest levels.
+    pub const LEAST_PAGE_BUDGET_MB: u32 = 64;
+
     /// The values `settings` (of [`VIRTUAL_GEOMETRY`]) hold.
     pub fn from_settings(settings: &Resolved) -> Self {
         debug_assert!(std::ptr::eq(settings.group(), &VIRTUAL_GEOMETRY));
@@ -243,6 +258,7 @@ impl VirtualGeometrySettings {
             prefetch_factor: f("prefetch_factor"),
             tile_density_limit: f("tile_density_limit"),
             page_budget_mb: n("page_budget_mb"),
+            page_uploads: n("page_uploads"),
             max_visible_clusters: n("max_visible_clusters"),
             keep_thin_shapes: settings.bool("keep_thin_shapes"),
             two_phase_occlusion: settings.bool("two_phase_occlusion"),
@@ -291,7 +307,11 @@ impl VirtualGeometrySettings {
         self.fallback_largest_error = held("fallback_largest_error", self.fallback_largest_error);
         self.coarsest_copy_error = held("coarsest_copy_error", self.coarsest_copy_error);
         self.fallback_budget_mb = held("fallback_budget_mb", self.fallback_budget_mb as f32) as u32;
-        self.page_budget_mb = held("page_budget_mb", self.page_budget_mb as f32) as u32;
+        self.page_budget_mb = match held("page_budget_mb", self.page_budget_mb as f32) as u32 {
+            0 => 0,
+            mb => mb.max(Self::LEAST_PAGE_BUDGET_MB),
+        };
+        self.page_uploads = held("page_uploads", self.page_uploads as f32) as u32;
         self.swap_budget_ms = held("swap_budget_ms", self.swap_budget_ms as f32) as u32;
         self.max_visible_clusters = self
             .max_visible_clusters
@@ -317,7 +337,7 @@ mod tests {
         assert_eq!(s.tau_pixels, 1.33);
         assert_eq!(s.prefetch_factor, 2.0);
         assert_eq!(s.tile_density_limit, helio_vg_format::DEFAULT_TILE_DENSITY_LIMIT);
-        assert_eq!(s.page_budget_mb, 512);
+        assert_eq!((s.page_budget_mb, s.page_uploads), (0, 16), "automatic");
         assert_eq!(s.max_visible_clusters, 4_194_304);
         assert!(s.two_phase_occlusion && s.fit_cut_outs && !s.keep_thin_shapes);
         assert_eq!(s.fallback_relative_error, helio_vg_stream::ProxyOptions::DEFAULT_RELATIVE_ERROR);
@@ -360,6 +380,8 @@ mod tests {
             prefetch_factor: 1000.0,
             tile_density_limit: 0.0,
             max_visible_clusters: 1 << 30,
+            page_budget_mb: 5,
+            page_uploads: 0,
             ..Default::default()
         }
         .sanitized();
@@ -367,6 +389,7 @@ mod tests {
         assert_eq!(s.prefetch_factor, 8.0);
         assert_eq!(s.tile_density_limit, 0.0, "0 turns the valve off and stays");
         assert_eq!(s.max_visible_clusters, MAX_VISIBLE_CLUSTERS_LIMIT);
+        assert_eq!((s.page_budget_mb, s.page_uploads), (64, 1));
         let (lo, hi) = VirtualGeometrySettings::FALLBACK_RELATIVE_ERROR_RANGE;
         assert_eq!(with("fallback_relative_error", Value::Number(0.0)).fallback_relative_error, lo);
         assert_eq!(with("fallback_relative_error", Value::Number(4.0)).fallback_relative_error, hi);
