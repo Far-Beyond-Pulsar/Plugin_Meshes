@@ -1409,7 +1409,7 @@ impl WorldRayScene {
     /// Take TLAS slot `slot`'s instance out (the last slot's moves in): its
     /// `rows` rows of the table from `first_row`, in space `space`.
     fn leave_slot(&mut self, slot: usize, first_row: u32, rows: usize, space: u32) {
-        self.detach_canopy();
+        self.detach_tails();
         self.table.remove(slot, first_row, rows, space);
         self.slots.swap_remove(slot);
         self.instances.swap_remove(slot);
@@ -2080,7 +2080,7 @@ impl WorldRayScene {
             })
             .collect();
         if !ready.is_empty() {
-            self.detach_canopy();
+            self.detach_tails();
         }
         for entity in ready {
             self.awaiting_blas.remove(&entity);
@@ -2106,9 +2106,9 @@ impl WorldRayScene {
         }
     }
 
-    /// Takes the volumes off the end of the TLAS's slots (before a mesh joins or leaves them); they come
-    /// back the same frame, in [`Self::sync_canopy`].
-    fn detach_canopy(&mut self) {
+    /// Takes the volumes off the end of the TLAS's slots; they come back the same frame, in
+    /// [`Self::sync_canopy`]. The sets' instances before them stay.
+    fn detach_volumes(&mut self) {
         if self.canopy.detach(
             &mut self.slots,
             &mut self.instances,
@@ -2119,6 +2119,12 @@ impl WorldRayScene {
             self.table_dirty = true;
             self.canopy_stale = true;
         }
+    }
+
+    /// Takes the volumes and the sets' instances off the end of the TLAS's slots (before a mesh joins
+    /// or leaves them). Only before [`Self::sync_near`], which puts the instances back.
+    fn detach_tails(&mut self) {
+        self.detach_volumes();
         if self.near.detach(
             &mut self.slots,
             &mut self.instances,
@@ -2154,7 +2160,7 @@ impl WorldRayScene {
         if !self.near.is_stale() {
             return;
         }
-        self.detach_canopy();
+        self.detach_tails();
         let (entries, blases, origin) = (&self.entries, &self.blases, self.origin);
         self.near.attach(
             |mesh| match &entries.get(&mesh)?.state {
@@ -2231,7 +2237,7 @@ impl WorldRayScene {
     fn sync_canopy(&mut self, world: &World, encoder: &mut wgpu::CommandEncoder) {
         let scale = self.settings.volume_density_scale;
         if scale <= 0.0 {
-            self.detach_canopy();
+            self.detach_volumes();
             self.canopy_volumes.clear();
             self.canopy_gathered = None;
             self.canopy_stale = false;
@@ -2274,7 +2280,7 @@ impl WorldRayScene {
             self.canopy_stale = false;
             return;
         }
-        self.detach_canopy();
+        self.detach_volumes();
         self.canopy_stale = false;
         if wanted.volumes.is_empty() || !self.ensure_volume_box(encoder) {
             self.canopy_volumes = wanted.volumes;
@@ -2960,6 +2966,77 @@ mod culling_tests {
                     blas.state = BlasState::Built;
                 }
             }
+        }
+    }
+
+    /// A source of as many volumes as it says, side by side.
+    struct Boxes(std::sync::atomic::AtomicU64);
+
+    impl helio_mesh_api::CanopyVolumeSource for Boxes {
+        fn revision(&self) -> u64 {
+            self.0.load(std::sync::atomic::Ordering::Relaxed)
+        }
+        fn volumes_near(&self, _: [f64; 3], _: f32, out: &mut Vec<CanopyVolume>) {
+            out.extend((0..self.revision()).map(|i| CanopyVolume {
+                center: [i as f64 * 10.0, 0.0, 0.0],
+                half_extents: [4.0; 3],
+                density: 0.5,
+                crowns: 0.5,
+            }));
+        }
+    }
+
+    /// The instances of the mesh sets and the canopy's volumes are traced side by side, whichever
+    /// comes first and whichever changes: volumes that come, change or go leave the instances in
+    /// their slots.
+    #[test]
+    fn volumes_leave_the_sets_instances_traced() {
+        let Some((device, queue)) = ray_device() else {
+            return;
+        };
+        for volumes_first in [false, true] {
+            let mut rays = WorldRayScene::new(device.clone(), queue.clone()).unwrap();
+            let mut world = World::new();
+            let holder = world.spawn();
+            let key = BlasKey::Mesh { geometry: 1, sections: vec![(0, 3, true)] };
+            rays.blases.insert(key.clone(), blas(7, 1, BlasState::Built));
+            let mut template = traced(key, vec![RayInstance::default(); 2], DVec3::ZERO, 1.0);
+            (template.template, template.culled) = (true, true);
+            rays.entries.insert(holder, Entry { chain: Vec::new(), state: Ok(template) });
+            let source = Arc::new(Boxes(3.into()));
+            let owner = world.spawn();
+            let mut encoder = device.create_command_encoder(&Default::default());
+            // A frame's order, as in `prepare`.
+            let mut frame = |rays: &mut WorldRayScene, world: &World, instances: usize, volumes: usize| {
+                rays.sync_near();
+                rays.sync_canopy(world, &mut encoder);
+                let of_mesh = rays.instances.iter().filter(|i| i.geometry_id == 7).count();
+                assert_eq!((of_mesh, rays.canopy.len()), (instances, volumes), "volumes first: {volumes_first}");
+                assert_eq!(rays.slots.len(), instances + volumes);
+                assert_eq!((rays.instances.len(), rays.masks.len()), (instances + volumes, instances + volumes));
+                for (slot, instance) in rays.instances.iter().enumerate() {
+                    assert_eq!(rays.table.rows()[instance.custom_data as usize].instance as usize, slot);
+                }
+            };
+            if volumes_first {
+                world.insert(owner, CanopyVolumes(source.clone()));
+                frame(&mut rays, &world, 0, 3);
+            }
+            rays.near = NearInstances::of(holder, 5);
+            if !volumes_first {
+                frame(&mut rays, &world, 5, 0);
+                world.insert(owner, CanopyVolumes(source.clone()));
+            }
+            for _ in 0..3 {
+                frame(&mut rays, &world, 5, 3);
+            }
+            source.0.store(2, std::sync::atomic::Ordering::Relaxed);
+            frame(&mut rays, &world, 5, 2);
+            rays.near.invalidate();
+            frame(&mut rays, &world, 5, 2);
+            rays.settings.volume_density_scale = 0.0;
+            frame(&mut rays, &world, 5, 0);
+            frame(&mut rays, &world, 5, 0);
         }
     }
 

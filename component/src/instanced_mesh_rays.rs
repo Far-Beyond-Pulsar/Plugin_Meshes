@@ -5,7 +5,7 @@
 //! InstancedMeshHost    RaySets          what is placed where, made when a set changes
 //! a worker             gather           cells by size over distance, their records read from the file
 //! WorldRayScene        a template       the mesh's holder: its BLAS, its rows; no slot of its own
-//!                      NearInstances    the TLAS slots after the meshes, before the coarse volumes
+//!                      NearInstances    the TLAS slots after the meshes, before the coarse volumes, which come and go without them
 //! ```
 //!
 //! An instance has no entity: its slot's is [`Entity::DANGLING`], as a volume's
@@ -103,6 +103,17 @@ pub(crate) struct NearInstances {
 }
 
 impl NearInstances {
+    /// `count` instances of the mesh `holder` holds, about to be traced.
+    #[cfg(test)]
+    pub(crate) fn of(holder: Entity, count: usize) -> Self {
+        Self {
+            near: vec![NearInstance { mesh: holder, world: DMat4::IDENTITY }; count],
+            templates: HashSet::from([holder]),
+            stale: true,
+            ..Default::default()
+        }
+    }
+
     /// Slots held.
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
