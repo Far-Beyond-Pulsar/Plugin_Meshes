@@ -276,6 +276,9 @@ pub struct VgCullConfig {
     /// Measured at 1920x1080 on an RTX 3060 over seven views: 4 draws them fastest, 0 (hardware only)
     /// is 9% slower, 8 is 12%, 16 is 52% and 32 takes over twice as long (means over the views).
     pub sw_edge_px: f32,
+    /// The same of cut-out and two-sided surfaces, whose software kernel reads the material for
+    /// every pixel it covers. Their measured share of the means above is not known.
+    pub sw_edge_masked_px: f32,
     /// What the stored errors of an instance with a two-sided or cut-out section count, 0 to 1:
     /// 1 as stored; 0.5 draws it as if they were half as large. A plant's stored error is that of
     /// the worst leaf of each group: 99 % of the surface is within about 0.3 of it (measured on two
@@ -363,6 +366,7 @@ impl Default for VgCullConfig {
             impostor_switch: Default::default(),
             tau_px: 1.0,
             sw_edge_px: 4.0,
+            sw_edge_masked_px: 4.0,
             leaf_error: 1.0,
             ask_in_view: None,
             tile_density_limit: helio_vg_format::DEFAULT_TILE_DENSITY_LIMIT,
@@ -660,6 +664,7 @@ struct GpuParams {
     min_instance_px: f32,
     leaf_error: f32,
     ask_margin: f32,
+    sw_edge_masked_px: f32,
 }
 
 #[repr(C)]
@@ -1530,6 +1535,7 @@ impl VgCullCore {
             },
             leaf_error: self.config.leaf_error,
             ask_margin: self.config.ask_in_view.unwrap_or(-1.0),
+            sw_edge_masked_px: self.config.sw_edge_masked_px,
         };
         helio_core::upload::write_buffer(queue, &self.params_buf, 0, bytemuck::bytes_of(&params));
         self.prepared = true;

@@ -68,6 +68,9 @@ struct CullParams {
     // A finer page is asked for only by a cluster in the view widened by this
     // share of its size on every side; below 0: by every cluster of the cut.
     ask_margin: f32,
+    // `sw_edge_px` of cut-out and two-sided surfaces: their software kernel
+    // reads the material for every pixel.
+    sw_edge_masked_px: f32,
 }
 
 struct PhaseParams {
@@ -942,9 +945,9 @@ fn tri_class(tris: u32) -> u32 {
 
 // The raster of a cluster in `b` whose longest triangle edge is `edge`, both in
 // the world and with what a composed part may grow by. Software while no
-// triangle is wider on screen than `sw_edge_px`: the software raster's cost is
+// triangle is wider on screen than `limit` (`sw_edge_px` of its surface): the software raster's cost is
 // the pixels of its triangles' boxes, the hardware one's the triangles.
-fn choose_bin(tris: u32, ic: InstCtx, b: VgBound, edge: f32, key: u32) -> u32 {
+fn choose_bin(tris: u32, ic: InstCtx, b: VgBound, edge: f32, limit: f32, key: u32) -> u32 {
     let hw_bin = tri_class(tris);
     if params.mode == VGC_MODE_FORCE_HW { return hw_bin; }
     let lock = (ic.flags >> VG_INST_TIER_SHIFT) & VG_INST_TIER_MASK;
@@ -956,13 +959,13 @@ fn choose_bin(tris: u32, ic: InstCtx, b: VgBound, edge: f32, key: u32) -> u32 {
         cameras[0].proj[1][1] * f32(params.screen_height));
     let edge_px = edge * bound_px_per_unit(b, cameras[0].view_proj, cameras[0].position_near.xyz,
         cameras[0].position_near.w, slope_px);
-    // Hysteresis: a cluster becomes software at `sw_edge_px` (the stateless
+    // Hysteresis: a cluster becomes software at `limit` (the stateless
     // rule) and one that was software last frame stays so until its edge
     // exceeds the threshold by `VGC_EDGE_HYST`.
     let sw_key = vg_hash(key, SALT_SW);
     if lock != 2u {
-        if edge_px > params.sw_edge_px * (1.0 + VGC_EDGE_HYST) { return hw_bin; }
-        if edge_px > params.sw_edge_px && !hyst_test(sw_key) { return hw_bin; }
+        if edge_px > limit * (1.0 + VGC_EDGE_HYST) { return hw_bin; }
+        if edge_px > limit && !hyst_test(sw_key) { return hw_bin; }
     }
     // A software kernel's thread walks one triangle's pixel box, so whatever
     // asked for it (a tier lock, a large edge setting) the edge is bounded.
@@ -1249,10 +1252,14 @@ fn try_cluster(inst: u32, cs: u32, ic: InstCtx) {
     if report_on() && composed {
         report_composed(ic, vg_cluster_part(c), first, triangles);
     }
-    var bin = choose_bin(triangles, ic, b, edge, job_key(ic.key, job));
+    // 0 without the materials: every cluster is one-sided, and `surface_bin` leaves its bin.
+    var surface = 0u;
     if (params.flags & VGC_FLAG_MASKED) != 0u {
-        bin = surface_bin(bin, triangles, section_material_flags(ic, c.counts_material >> 16u));
+        surface = section_material_flags(ic, c.counts_material >> 16u);
     }
+    let one_sided = (surface & (MATERIAL_FLAG_ALPHA_TEST | MATERIAL_FLAG_DOUBLE_SIDED)) == 0u;
+    let limit = select(params.sw_edge_masked_px, params.sw_edge_px, one_sided);
+    let bin = surface_bin(choose_bin(triangles, ic, b, edge, limit, job_key(ic.key, job)), triangles, surface);
     emit_cluster(inst, cs, bin, triangles, bound_px(b));
 }
 

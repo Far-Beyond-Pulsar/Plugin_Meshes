@@ -1351,6 +1351,46 @@ fn each_surface_family_bins_the_same_clusters_by_their_triangle_count() {
     }
 }
 
+/// `sw_edge_px` moves one-sided clusters alone, `sw_edge_masked_px` cut-out and two-sided ones alone,
+/// and what is drawn stays the same.
+#[test]
+fn each_kind_of_surface_has_its_own_limit_for_the_software_raster() {
+    let Some(g) = gpu() else {
+        return;
+    };
+    let s = scene(false);
+    let run = |flags: u32, solid: f32, masked: f32| {
+        let mut r = upload(&g, &s);
+        r.materials = Some(material_table(&g, flags));
+        set_camera(&g, &r, [31.0, 0.0, 400.0]);
+        let mut core = VgCullCore::new(
+            &g.device,
+            VgCullConfig {
+                two_phase_occlusion: false,
+                initial_bin_capacity: 4096,
+                tau_px: 2.0,
+                sw_masked: true,
+                sw_edge_px: solid,
+                sw_edge_masked_px: masked,
+                ..Default::default()
+            },
+        );
+        begin(&g, &mut core, &r);
+        run_phase(&g, &mut core, &r, 0);
+        let (out, _) = collect(&g, &core, &r, 0);
+        let drawn: BTreeSet<(u32, u32)> = out.items.iter().map(|i| (i.0, i.1)).collect();
+        (drawn, out.items.iter().filter(|i| i.2 == BIN_SW || i.2 == BIN_SW_MASKED).count())
+    };
+    for (flags, solid) in [(0, true), (helio_mats::FLAG_DOUBLE_SIDED, false), (helio_mats::FLAG_ALPHA_TEST, false)] {
+        let (all, own) = run(flags, 4.0, 4.0);
+        assert!(own > 0, "flags {flags}: some are small enough");
+        let (without_solid, a) = run(flags, 0.0, 4.0);
+        let (without_masked, b) = run(flags, 4.0, 0.0);
+        assert_eq!((a, b), if solid { (0, own) } else { (own, 0) }, "flags {flags}");
+        assert!(without_solid == all && without_masked == all, "flags {flags}: the same clusters");
+    }
+}
+
 /// `leaf_error`: an instance with a two-sided or cut-out section is cut as if its errors were that
 /// much smaller (the whole cut, so it stays closed), any other as before; the pages asked for are
 /// those of the coarser cut.

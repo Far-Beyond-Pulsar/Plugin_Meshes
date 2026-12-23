@@ -220,6 +220,7 @@ pub fn virtual_geometry_runtime_settings(
         leaf_error: settings.plant_detail,
         ask_in_view: settings.ask_in_view.then_some(settings.ask_margin / 100.0),
         sw_edge_px: settings.compute_edge,
+        sw_edge_masked_px: settings.compute_edge_leaves,
         prefetch_factor: settings.prefetch_factor,
         tile_density_limit: settings.tile_density_limit,
         ..helio_vg_stream::VgRuntimeSettings::default()
@@ -548,6 +549,7 @@ mod tests {
             ask_in_view: true,
             ask_margin: 25.0,
             compute_edge: 7.0,
+            compute_edge_leaves: 9.0,
             ..VirtualGeometrySettings::default()
         };
         let runtime = virtual_geometry_runtime_settings(settings, false);
@@ -565,7 +567,7 @@ mod tests {
         assert_eq!(runtime.max_visible_clusters, 123_456);
         assert!(!runtime.two_phase_occlusion);
         assert!(!runtime.fit_surface_bins);
-        assert_eq!((runtime.leaf_error, runtime.sw_edge_px), (0.5, 7.0));
+        assert_eq!((runtime.leaf_error, runtime.sw_edge_px, runtime.sw_edge_masked_px), (0.5, 7.0, 9.0));
         assert_eq!(runtime.ask_in_view, Some(0.25));
         assert_eq!(virtual_geometry_runtime_settings(VirtualGeometrySettings::default(), false).ask_in_view, None);
     }

@@ -170,7 +170,15 @@ pub static VIRTUAL_GEOMETRY: Group = Group {
             PAGE,
             (0.0, 32.0, 1.0),
             4.0,
-            "Pieces whose triangles are all shorter than this on screen are drawn by a compute shader, which is faster for tiny ones and slower for larger ones. The picture is the same. 0: never. Which value is fastest depends on the card",
+            "Pieces of solid surfaces whose triangles are all shorter than this on screen are drawn by a compute shader, which is faster for tiny ones and slower for larger ones. The picture is the same. 0: never. Which value is fastest depends on the card",
+        ))),
+        advanced(live(number(
+            "compute_edge_leaves",
+            "Small Triangles of Leaves Up To (pixels)",
+            PAGE,
+            (0.0, 32.0, 1.0),
+            4.0,
+            "The same for leaves, grass and other cut-out or two-sided surfaces, which cost the compute shader more for each pixel. The picture is the same. 0: never",
         ))),
         advanced(live(number(
             "tile_density_limit",
@@ -270,6 +278,8 @@ pub struct VirtualGeometrySettings {
     pub ask_margin: f32,
     /// Longest triangle edge the compute raster draws, in pixels.
     pub compute_edge: f32,
+    /// The same of cut-out and two-sided surfaces.
+    pub compute_edge_leaves: f32,
     /// Error bound of a mesh's fallback, as a fraction of its bounding
     /// radius: the classic stand-in an instance keeps on the GPU while its
     /// full classic geometry is released (drawn until its virtual geometry
@@ -327,6 +337,7 @@ impl VirtualGeometrySettings {
             ask_in_view: settings.bool("ask_in_view"),
             ask_margin: f("ask_margin"),
             compute_edge: f("compute_edge"),
+            compute_edge_leaves: f("compute_edge_leaves"),
             fallback_relative_error: f("fallback_relative_error"),
             fallback_largest_error: f("fallback_largest_error"),
             coarsest_copy_error: f("coarsest_copy_error"),
@@ -369,6 +380,7 @@ impl VirtualGeometrySettings {
         self.plant_detail = held("plant_detail", self.plant_detail);
         self.ask_margin = held("ask_margin", self.ask_margin);
         self.compute_edge = held("compute_edge", self.compute_edge);
+        self.compute_edge_leaves = held("compute_edge_leaves", self.compute_edge_leaves);
         self.tile_density_limit = held("tile_density_limit", self.tile_density_limit);
         self.fallback_relative_error = held("fallback_relative_error", self.fallback_relative_error);
         self.fallback_largest_error = held("fallback_largest_error", self.fallback_largest_error);
@@ -409,7 +421,7 @@ mod tests {
         assert_eq!((s.coarser_when_full, s.coarser_limit), (false, 16.0));
         assert_eq!(s.max_visible_clusters, 4_194_304);
         assert!(s.two_phase_occlusion && s.fit_cut_outs && !s.keep_thin_shapes);
-        assert_eq!((s.plant_detail, s.compute_edge), (1.0, 4.0), "the look before the settings");
+        assert_eq!((s.plant_detail, s.compute_edge, s.compute_edge_leaves), (1.0, 4.0, 4.0), "the look before the settings");
         assert_eq!((s.ask_in_view, s.ask_margin), (false, 10.0));
         assert_eq!(s.fallback_relative_error, helio_vg_stream::ProxyOptions::DEFAULT_RELATIVE_ERROR);
         assert_eq!(s.fallback_largest_error, helio_vg_stream::ProxyOptions::DEFAULT_LARGEST_ERROR);

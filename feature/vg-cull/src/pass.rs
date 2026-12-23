@@ -182,6 +182,8 @@ pub struct VgCullDynamic {
     pub ask_in_view: Option<f32>,
     /// See [`crate::VgCullConfig::sw_edge_px`].
     pub sw_edge_px: f32,
+    /// See [`crate::VgCullConfig::sw_edge_masked_px`].
+    pub sw_edge_masked_px: f32,
     /// Ceiling on visible clusters per frame.
     pub max_visible_clusters: u32,
     /// Count the Clade frame report ([`crate::VgCullConfig::report`]).
@@ -299,11 +301,9 @@ impl RenderPass for VgCullEarlyPass {
             core.config.fit_surface_bins = s.fit_surface_bins;
             core.config.leaf_error = if s.leaf_error.is_finite() { s.leaf_error.clamp(0.01, 1.0) } else { 1.0 };
             core.config.ask_in_view = s.ask_in_view.map(|margin| if margin.is_finite() { margin.clamp(0.0, 1.0) } else { 0.0 });
-            core.config.sw_edge_px = if s.sw_edge_px.is_finite() {
-                s.sw_edge_px.clamp(0.0, crate::SW_MAX_EDGE_PX)
-            } else {
-                4.0
-            };
+            let edge = |px: f32| if px.is_finite() { px.clamp(0.0, crate::SW_MAX_EDGE_PX) } else { 4.0 };
+            core.config.sw_edge_px = edge(s.sw_edge_px);
+            core.config.sw_edge_masked_px = edge(s.sw_edge_masked_px);
             // One bin may hold a quarter of the visible-cluster budget (distant crowds put
             // nearly everything in the smallest hardware class; an even 1/8 split
             // dropped 475k clusters of a 100k-instance view). Clamped to MAX_BIN_CAPACITY

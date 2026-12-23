@@ -182,7 +182,8 @@
 //! ones without a cut-out, the same raster without back-face culling; `8..=11`
 //! ([`BIN_HW_CUT_OUT`]) alpha-tested ones (`FLAG_ALPHA_TEST`), whose fragment stage
 //! samples the material's alpha and discards. `12` = software micro-raster (no
-//! triangle edge of the cluster longer than `sw_edge_px` on screen, with
+//! triangle edge of the cluster longer than `sw_edge_px` on screen, for the surfaces of
+//! bin 13 `sw_edge_masked_px`, with
 //! hysteresis); `13` = software raster of cut-out and two-sided clusters, which asks
 //! the material for both (only with [`VgCullConfig::sw_masked`], i.e. the 64-bit
 //! atomic kernel; without it they take the hardware bins).
