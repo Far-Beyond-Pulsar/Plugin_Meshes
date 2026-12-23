@@ -64,12 +64,14 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
                 .get::<SkeletalMeshComponent>(instance)
                 .map(|mesh| mesh.binding())
         },
-        show_pose: |world, instance, bones, pose| {
+        bound: |world, instance| {
             world
-                .get_mut::<SkeletalMeshComponent>(instance)
-                .map(|mut mesh| mesh.show_pose(bones, pose))
-                .is_some()
+                .get::<SkeletalMeshComponent>(instance)
+                .map(SkeletalMeshComponent::bound)
         },
+        span: |world, instance| world.get::<SkeletalMeshComponent>(instance)?.span(),
+        show_shared: components::show_shared_pose,
+        show_pose: components::show_own_pose,
         set_animated: components::set_animated_meshes,
     });
 

@@ -8,16 +8,20 @@
 use std::sync::Arc;
 
 use glam::{Mat4, Vec3};
+use helio_component::skinning::SharedPose;
 use helio_mesh_api::{
     PackedVertex, SkinCacheRow, SkinReachEntry, SkinReachHeader, SkinVertex, SkinnedVertex,
 };
-use meshes_component::components::{MeshGeometryKey, SkeletalMeshComponent};
+use meshes_component::components::{
+    MeshGeometryKey, SkeletalMeshComponent, show_own_pose, show_shared_pose,
+};
 use meshes_component::mesh_cache::MeshSection;
 use meshes_component::skin_cache::{SkinCache, SkinView};
 use pulsar_scenedb::gpu::{
     EngineGpuContext, GpuMirrorHandle, RegionClassConfig, SceneGpuConfig, SceneGpuStore,
 };
 use pulsar_scenedb::{Entity, World};
+use skeletal_assets::skmesh::SkeletalMeshAsset;
 
 /// A world mirrored to the GPU with the skinned mesh's columns, as the
 /// meshes' columns registration makes them.
@@ -65,9 +69,9 @@ fn skinned_mesh(palette: [Mat4; 2]) -> SkeletalMeshComponent {
         )
     };
     let mut mesh = SkeletalMeshComponent::default();
-    mesh.vertices = vec![vertex(0.0), vertex(1.0), vertex(2.0)];
-    mesh.indices = vec![0, 1, 2];
-    mesh.skin_vertices = vec![
+    mesh.vertices = [vertex(0.0), vertex(1.0), vertex(2.0)].into();
+    mesh.indices = [0, 1, 2].into();
+    mesh.skin_vertices = [
         SkinVertex {
             joints: [0, 0, 0, 0],
             weights: [1.0, 0.0, 0.0, 0.0],
@@ -80,7 +84,8 @@ fn skinned_mesh(palette: [Mat4; 2]) -> SkeletalMeshComponent {
             joints: [0, 1, 0, 0],
             weights: [0.5, 0.5, 0.0, 0.0],
         },
-    ];
+    ]
+    .into();
     mesh.set_palette(palette.map(|m| m.to_cols_array_2d()).to_vec());
     mesh.mesh_sections = vec![MeshSection {
         first_index: 0,
@@ -457,6 +462,175 @@ fn a_full_skin_cache_keeps_what_is_in_view() {
     assert_eq!(frame.row(&cache, caster).resident, 0, "its rest pose");
 }
 
+// ── Shared poses ────────────────────────────────────────────────────────────
+
+/// [`skinned_mesh`] as loaded from an asset, whose joints follow the bones
+/// `a` and `b`.
+fn loaded_mesh(asset: &Arc<SkeletalMeshAsset>) -> SkeletalMeshComponent {
+    let mut mesh = skinned_mesh([Mat4::IDENTITY; 2]);
+    mesh.loaded_mesh = Some(asset.clone());
+    mesh.bounds_local = [0.0, 0.0, -10.0, 2.0];
+    mesh
+}
+
+fn two_joints() -> Arc<SkeletalMeshAsset> {
+    let mut asset = SkeletalMeshAsset::new(None);
+    asset.joints = ["a", "b"]
+        .map(|bone| skeletal_assets::skmesh::Joint {
+            bone: bone.into(),
+            inverse_bind: skeletal_assets::math::Mat4::IDENTITY.0,
+        })
+        .to_vec();
+    Arc::new(asset)
+}
+
+/// Both bones moved by `by`.
+fn shared_pose(by: Vec3) -> Arc<SharedPose> {
+    let bone = Mat4::from_translation(by).to_cols_array_2d();
+    let bones = ["a".to_string(), "b".to_string()];
+    Arc::new(SharedPose::new(bones.into(), vec![bone; 2]))
+}
+
+/// Instances that show one shared pose draw one range, skinned once; one that
+/// goes back to its own pose starts there without motion; a pose nobody shows
+/// gives its range back after a while.
+#[test]
+fn a_shared_pose_is_skinned_once_for_all_that_show_it() {
+    let Some((device, queue)) = device() else {
+        eprintln!("skipping: no GPU adapter available");
+        return;
+    };
+    let frame = Frame {
+        device: device.clone(),
+        queue: queue.clone(),
+    };
+    let mut world = mirrored_world(&device, &queue);
+    let asset = two_joints();
+    let crowd: Vec<Entity> = (0..5)
+        .map(|_| {
+            let instance = world.spawn();
+            world.insert(instance, loaded_mesh(&asset));
+            instance
+        })
+        .collect();
+    let mut cache = SkinCache::new(device.clone());
+    // Each its own first.
+    frame.update(&world, &mut cache);
+    assert_eq!((cache.len(), cache.frame_counts()), (5, (5, 15)));
+
+    let (low, high) = (shared_pose(Vec3::Z), shared_pose(Vec3::Z * 4.0));
+    for (i, instance) in crowd.iter().enumerate() {
+        let pose = if i < 3 { &low } else { &high };
+        assert!(show_shared_pose(&mut world, *instance, pose));
+    }
+    frame.update(&world, &mut cache);
+    assert_eq!((cache.len(), cache.frame_counts()), (2, (2, 6)));
+    let of = |cache: &SkinCache, i: usize| cache.instance(crowd[i]).expect("resident");
+    assert_eq!(of(&cache, 0), of(&cache, 2));
+    assert_eq!(of(&cache, 3), of(&cache, 4));
+    assert_ne!(of(&cache, 0).shared, of(&cache, 3).shared);
+    for (i, up) in [(0, 1.0), (2, 1.0), (4, 4.0)] {
+        for (v, x) in frame.vertices(&cache, crowd[i]).iter().zip([0.0, 1.0, 2.0]) {
+            assert!(close(v.position, Vec3::new(x, 0.0, up)), "{v:?}");
+        }
+        let range = of(&cache, i);
+        let row = frame.row(&cache, crowd[i]);
+        assert_eq!(
+            row.offset,
+            range.cache_vertex.wrapping_sub(range.mesh_vertex)
+        );
+        assert_eq!((row.resident, row.settled), (1, 1));
+    }
+    assert_ne!(
+        frame.row(&cache, crowd[0]).pose,
+        frame.row(&cache, crowd[4]).pose
+    );
+
+    // The same poses again cost nothing.
+    frame.update(&world, &mut cache);
+    assert_eq!(cache.frame_counts(), (0, 0));
+
+    // Moving on to a pose the cache holds skins nothing either.
+    show_shared_pose(&mut world, crowd[0], &high);
+    frame.update(&world, &mut cache);
+    assert_eq!(cache.frame_counts(), (0, 0));
+    assert_eq!(
+        frame.row(&cache, crowd[0]),
+        frame.row(&cache, crowd[4]),
+        "it draws the other pose"
+    );
+
+    // Its own pose again: skinned for itself, with no motion.
+    let own = Mat4::from_translation(Vec3::X * 5.0).to_cols_array_2d();
+    show_own_pose(&mut world, crowd[4], high.bones.clone(), vec![own; 2]);
+    frame.update(&world, &mut cache);
+    assert_eq!((cache.len(), cache.frame_counts()), (3, (1, 3)));
+    assert_eq!(of(&cache, 4).shared, None);
+    for (v, x) in frame.vertices(&cache, crowd[4]).iter().zip([5.0, 6.0, 7.0]) {
+        assert!(close(v.position, Vec3::new(x, 0.0, 0.0)), "{v:?}");
+        assert_eq!(v.previous, v.position);
+    }
+
+    // Nobody shows the first pose any more.
+    for instance in &crowd[1..3] {
+        show_shared_pose(&mut world, *instance, &high);
+    }
+    for _ in 0..302 {
+        frame.update(&world, &mut cache);
+    }
+    assert_eq!(cache.len(), 2, "one shared pose and one of its own");
+
+    // Gone with their instances.
+    for instance in &crowd {
+        world.remove::<SkeletalMeshComponent>(*instance);
+    }
+    for _ in 0..302 {
+        frame.update(&world, &mut cache);
+    }
+    assert!(cache.is_empty());
+    for instance in &crowd {
+        assert_eq!(frame.row(&cache, *instance), SkinCacheRow::default());
+    }
+}
+
+/// The skin cache knows how large each mesh is drawn, and the mesh hears it.
+#[test]
+fn a_mesh_knows_how_large_it_is_drawn() {
+    let Some((device, queue)) = device() else {
+        eprintln!("skipping: no GPU adapter available");
+        return;
+    };
+    let frame = Frame {
+        device: device.clone(),
+        queue: queue.clone(),
+    };
+    let mut world = mirrored_world(&device, &queue);
+    let asset = two_joints();
+    let mut at = |z: f32| {
+        let instance = world.spawn();
+        let mut mesh = loaded_mesh(&asset);
+        mesh.bounds_local = [0.0, 0.0, z, 1.0];
+        world.insert(instance, mesh);
+        instance
+    };
+    let (near, far, behind) = (at(-10.0), at(-100.0), at(10.0));
+    let mut cache = SkinCache::new(device.clone());
+    frame.update_in(&world, Some(&down_z()), &mut cache);
+    let span = |instance| {
+        world
+            .get::<SkeletalMeshComponent>(instance)
+            .unwrap()
+            .span()
+            .unwrap()
+    };
+    // Twice the sphere's radius over the height a view of one radian has
+    // there.
+    let height = 2.0 * (0.5f32).tan();
+    assert!((span(near) - 2.0 / (10.0 * height)).abs() < 1e-3);
+    assert!((span(far) - 2.0 / (100.0 * height)).abs() < 1e-3);
+    assert!(span(behind) < span(near), "out of view counts for less");
+}
+
 // ── Cost ────────────────────────────────────────────────────────────────────
 
 /// A grid mesh of `side`² vertices on two joints (weights across x), for the
@@ -464,20 +638,18 @@ fn a_full_skin_cache_keeps_what_is_in_view() {
 fn grid_mesh(side: u32) -> SkeletalMeshComponent {
     let mut mesh = skinned_mesh([Mat4::IDENTITY; 2]);
     let n = side as f32 - 1.0;
-    mesh.vertices.clear();
-    mesh.skin_vertices.clear();
-    mesh.indices.clear();
+    let (mut vertices, mut skin, mut indices) = (Vec::new(), Vec::new(), Vec::new());
     for y in 0..side {
         for x in 0..side {
             let (u, v) = (x as f32 / n, y as f32 / n);
-            mesh.vertices.push(PackedVertex::from_components(
+            vertices.push(PackedVertex::from_components(
                 [u, v, 0.0],
                 [0.0, 0.0, 1.0],
                 [u, v],
                 [1.0, 0.0, 0.0],
                 1.0,
             ));
-            mesh.skin_vertices.push(SkinVertex {
+            skin.push(SkinVertex {
                 joints: [0, 1, 0, 0],
                 weights: [1.0 - u, u, 0.0, 0.0],
             });
@@ -486,13 +658,73 @@ fn grid_mesh(side: u32) -> SkeletalMeshComponent {
     for y in 0..side - 1 {
         for x in 0..side - 1 {
             let i = y * side + x;
-            mesh.indices
-                .extend_from_slice(&[i, i + 1, i + side, i + 1, i + side + 1, i + side]);
+            indices.extend([i, i + 1, i + side, i + 1, i + side + 1, i + side]);
         }
     }
-    mesh.mesh_sections[0].index_count = mesh.indices.len() as u32;
+    mesh.mesh_sections[0].index_count = indices.len() as u32;
+    mesh.vertices = vertices.into();
+    mesh.skin_vertices = skin.into();
+    mesh.indices = indices.into();
     mesh.bounds_local = [0.5, 0.5, 0.0, 0.8];
     mesh
+}
+
+/// What a crowd costs the CPU a frame: 10,000 characters on objects of their
+/// own, of which each moves on to the next of 60 shared poses every other
+/// frame.
+#[test]
+#[ignore = "a measurement: cargo test --release -- --ignored --nocapture"]
+fn crowd_cost() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    const HEADS: usize = 10_000;
+    let mut world = mirrored_world(&device, &queue);
+    let mut mesh = grid_mesh(16);
+    mesh.loaded_mesh = Some(two_joints());
+    mesh.bounds_local = [0.5, 0.5, 0.0, 0.8];
+    let crowd: Vec<Entity> = (0..HEADS)
+        .map(|i| {
+            let owner = world.spawn();
+            let at = pulsar_scene_model::TransformValue {
+                position: [(i % 100) as f64, 0.0, -10.0 - (i / 100) as f64],
+                ..Default::default()
+            };
+            world.insert(owner, pulsar_scene_model::Transform::new(at));
+            let instance = world.spawn();
+            let link = pulsar_scene_model::attachments::ComponentOwner::new(owner, true);
+            world.insert(instance, link);
+            world.insert(instance, mesh.clone());
+            instance
+        })
+        .collect();
+    let poses: Vec<_> = (0..60).map(|i| shared_pose(Vec3::X * i as f32)).collect();
+    let view = SkinView {
+        eye: glam::DVec3::new(50.0, 20.0, 20.0),
+        ..down_z()
+    };
+    let mut cache = SkinCache::new(device.clone());
+    let mut took = Vec::new();
+    for frame in 0..90 {
+        for (i, instance) in crowd.iter().enumerate() {
+            show_shared_pose(&mut world, *instance, &poses[(i + frame / 2) % poses.len()]);
+        }
+        world.flush_gpu_mirror(&queue);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let started = std::time::Instant::now();
+        cache.update(&world, Some(&view), &queue, &mut encoder);
+        took.push(started.elapsed().as_secs_f32() * 1e3);
+        queue.submit([encoder.finish()]);
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    }
+    let took = &mut took[30..];
+    took.sort_by(f32::total_cmp);
+    println!(
+        "{HEADS} characters, {} ranges: {:.2} ms median, {:.2} ms at most",
+        cache.len(),
+        took[took.len() / 2],
+        took[took.len() - 1]
+    );
 }
 
 /// The skin pass, the deforming BLASes' refits and the TLAS build a frame,

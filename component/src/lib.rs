@@ -198,7 +198,12 @@ pub fn mesh_hit(
             .chain(
                 skinned
                     .into_iter()
-                    .filter_map(|(_, mesh)| mesh.raycast_posed(origin, direction)),
+                    .filter_map(|(instance, mesh)| {
+                        let shared = world
+                            .get::<components::ShownShared>(instance)
+                            .and_then(|shown| components::shared_palette(world, mesh, &shown.0));
+                        mesh.raycast_posed(shared.as_deref(), origin, direction)
+                    }),
             )
             .min_by(f32::total_cmp),
     )
