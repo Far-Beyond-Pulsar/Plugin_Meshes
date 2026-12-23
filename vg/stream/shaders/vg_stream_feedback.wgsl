@@ -15,10 +15,10 @@ fn vg_error_class(ratio: f32) -> u32 {
 // clears the buffer, so a page already wanted this much costs one load.
 fn vg_want_page(global_page: u32, ratio: f32) {
     let shift = (global_page & 1u) * 16u;
-    let class = vg_error_class(ratio);
+    let error_class = vg_error_class(ratio);
     let word = global_page >> 1u;
-    if (((atomicLoad(&vg_feedback[word]) >> shift) & 0xffffu) >> class) != 0u { return; }
-    atomicOr(&vg_feedback[word], 1u << (shift + class));
+    if (((atomicLoad(&vg_feedback[word]) >> shift) & 0xffffu) >> error_class) != 0u { return; }
+    atomicOr(&vg_feedback[word], 1u << (shift + error_class));
 }
 
 // Resolve a page for drawing: records that it is wanted and returns its slot, or
