@@ -11,7 +11,8 @@
 //!   non-blocking readback feeds the [`PageScheduler`]: largest error first,
 //!   the page wanted least gives way, root pages never do.
 //! * The pool's limit is a setting or follows the card's free memory
-//!   ([`pool_size`]) and may change while it runs.
+//!   ([`pool_size`]) and may change while it runs. Past 2 GiB it needs a device
+//!   made for such buffers, and grows without a copy beside it where the card is short.
 //! * CPU page bytes are held in SceneDB `Residency<PageBytes>` so they are
 //!   budgeted and visible in the Memory Explorer; the GPU pool is named
 //!   `vg-stream page pool` in the GPU allocator report.

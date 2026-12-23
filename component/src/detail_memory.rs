@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use engine_backend::services::card_memory;
 use helio_vg_format::PAGE_BYTES;
+use helio_vg_stream::pool_size::USUAL_MOST;
 use helio_vg_stream::{VgPoolStats, VgRuntime};
 use pulsar_findings::{Action, Category, Finding, Location, SettingsWindow, Severity};
 
@@ -35,13 +36,18 @@ struct Short {
     automatic: bool,
     /// Automatic, but the card's free memory cannot be read: the limit stays at its smallest.
     unread: bool,
-    /// The limit is the largest one buffer of the device holds.
+    /// The limit is the largest one buffer of the device holds, and that is what every card holds.
     at_most: bool,
+    /// That is what every card holds, so a device made for larger buffers may hold more.
+    usual: bool,
+    /// The limit is the most the project lets it take on automatic, in MiB.
+    allowed_mib: Option<u32>,
 }
 
 /// `stats` as a shortage: something visible waits for a full pool, or everything was made visibly
-/// coarser so that it fits (`drawn`, the error in force, is well over the `asked` one).
-fn short(stats: &VgPoolStats, asked: f32, drawn: f32, automatic: bool, unread: bool) -> Option<Short> {
+/// coarser so that it fits (`drawn`, the error in force, is well over the `asked` one). `automatic`:
+/// the most it may take in MiB, while the project sets no size.
+fn short(stats: &VgPoolStats, asked: f32, drawn: f32, automatic: Option<u32>, unread: bool) -> Option<Short> {
     let waits = stats.resident_pages >= stats.slot_limit && stats.waiting_error >= NOTABLE;
     let raised = drawn >= asked * NOTABLE;
     if !waits && !raised {
@@ -54,17 +60,22 @@ fn short(stats: &VgPoolStats, asked: f32, drawn: f32, automatic: bool, unread: b
         error: if waits { stats.waiting_error * drawn } else { drawn },
         asked,
         raised,
-        automatic,
-        unread: automatic && unread,
+        automatic: automatic.is_some(),
+        unread: automatic.is_some() && unread,
         at_most: stats.slot_limit >= stats.slot_ceiling,
+        usual: u64::from(stats.slot_ceiling) * u64::from(PAGE_BYTES) <= USUAL_MOST,
+        allowed_mib: automatic.filter(|&most| mib(stats.slot_limit) >= most),
     })
 }
 
 fn finding(short: &Short) -> Finding {
     let group = VIRTUAL_GEOMETRY.title;
     let setting = VIRTUAL_GEOMETRY.setting("page_budget_mb").map_or("Detail Memory", |s| s.label);
+    let most = VIRTUAL_GEOMETRY.setting("page_budget_most_mb").map_or("Most Automatic Detail Memory", |s| s.label);
     let what = match (short.at_most, short.automatic) {
+        (true, _) if short.usual => "more than one buffer on this device can hold; raise Shape Error, which asks for less. On a recent card Large Buffers in the Renderer Device settings allows more".to_owned(),
         (true, _) => "more than one buffer on this card can hold; raise Shape Error, which asks for less".to_owned(),
+        (_, true) if short.allowed_mib.is_some() => format!("what {most} allows. Raise it, or raise Shape Error, which asks for less"),
         (_, true) if short.unread => format!("the least it takes on automatic, because this card does not say how much memory is free. Set {setting} yourself, or raise Shape Error, which asks for less"),
         (_, true) => format!("all the card has free (it is on automatic). Free video memory elsewhere, set {setting} yourself, or raise Shape Error, which asks for less"),
         _ => format!("what {setting} is set to. Raise it, set it to 0 so that it follows the card's free memory, or raise Shape Error, which asks for less"),
@@ -155,8 +166,8 @@ impl DetailMemory {
         use helio_mesh_api::stats;
         let now = Instant::now();
         let settings = runtime.settings();
-        let automatic = settings.page_budget_mb == 0;
-        if automatic && self.read.is_none_or(|at| now.duration_since(at) >= READ_EVERY) {
+        let automatic = (settings.page_budget_mb == 0).then_some(settings.page_budget_most_mb);
+        if settings.follows_card() && self.read.is_none_or(|at| now.duration_since(at) >= READ_EVERY) {
             self.read = Some(now);
             let card = card_memory::read(device);
             self.unread = card.is_none();
@@ -169,6 +180,7 @@ impl DetailMemory {
         let drawn = runtime.drawn_tau_px();
         let bytes = |pages: u32| u64::from(pages) * u64::from(PAGE_BYTES);
         frame.add_named(stats::VG_DETAIL_BYTES, pool.resident_bytes);
+        frame.add_named(stats::VG_DETAIL_BUFFER_BYTES, pool.pool_buffer_bytes);
         frame.add_named(stats::VG_DETAIL_LIMIT_BYTES, bytes(pool.slot_limit));
         frame.add_named(stats::VG_DETAIL_WANTED_BYTES, bytes(pool.wanted_pages));
         frame.add_named(stats::VG_DETAIL_PAGES_ASKED, u64::from(pool.asked_pages));
@@ -202,16 +214,16 @@ mod tests {
 
     #[test]
     fn only_a_full_pool_with_a_visible_error_is_short() {
-        assert!(short(&VgPoolStats::default(), 1.33, 1.33, true, false).is_none());
-        assert!(short(&VgPoolStats { resident_pages: 10, ..full() }, 1.33, 1.33, true, false).is_none(), "still loading");
-        assert!(short(&VgPoolStats { waiting_error: 1.4, ..full() }, 1.33, 1.33, true, false).is_none(), "nobody sees it");
-        let short = short(&full(), 1.5, 1.5, false, false).unwrap();
+        assert!(short(&VgPoolStats::default(), 1.33, 1.33, Some(2048), false).is_none());
+        assert!(short(&VgPoolStats { resident_pages: 10, ..full() }, 1.33, 1.33, Some(2048), false).is_none(), "still loading");
+        assert!(short(&VgPoolStats { waiting_error: 1.4, ..full() }, 1.33, 1.33, Some(2048), false).is_none(), "nobody sees it");
+        let short = short(&full(), 1.5, 1.5, None, false).unwrap();
         assert_eq!((short.limit_mib, short.wanted_mib, short.error), (512, 2048, 12.0));
     }
 
     #[test]
     fn the_finding_names_the_setting_its_value_and_what_helps() {
-        let fixed = short(&full(), 1.5, 1.5, false, false).unwrap();
+        let fixed = short(&full(), 1.5, 1.5, None, false).unwrap();
         let said = finding(&fixed);
         for part in ["2048 MiB", "512 MiB", "Detail Memory (MiB)", "12 pixels", "set it to 0"] {
             assert!(said.detail.contains(part), "{part}: {}", said.detail);
@@ -221,23 +233,28 @@ mod tests {
         assert!(automatic.detail.contains("automatic") && !automatic.detail.contains("set it to 0"));
         let unread = finding(&Short { automatic: true, unread: true, ..fixed });
         assert!(unread.detail.contains("does not say") && !unread.detail.contains("all the card has free"));
-        let raised = finding(&short(&VgPoolStats { waiting_error: 0.0, ..full() }, 1.5, 6.0, false, false).unwrap());
+        let raised = finding(&short(&VgPoolStats { waiting_error: 0.0, ..full() }, 1.5, 6.0, None, false).unwrap());
         assert!(raised.detail.contains("made coarser") && raised.detail.contains("6 pixels"), "{}", raised.detail);
         let most = finding(&Short { at_most: true, ..fixed });
         assert!(most.detail.contains("one buffer") && most.detail.contains("Shape Error"));
+        assert!(most.detail.contains("Large Buffers"));
+        let larger = finding(&Short { at_most: true, usual: false, ..fixed });
+        assert!(larger.detail.contains("one buffer") && !larger.detail.contains("Large Buffers"));
+        let allowed = short(&full(), 1.5, 1.5, Some(512), false).unwrap();
+        assert!(finding(&allowed).detail.contains("Most Automatic Detail Memory"));
     }
 
     #[test]
     fn a_shortage_is_said_once_when_it_lasts_and_taken_back_when_it_is_over() {
         let start = Instant::now();
         let at = |seconds| start + Duration::from_secs(seconds);
-        let lack = short(&full(), 1.5, 1.5, false, false);
+        let lack = short(&full(), 1.5, 1.5, None, false);
         let mut watch = Watch::default();
         assert!(!watch.step(lack, at(0)) && !watch.step(None, at(2)), "a cut");
         assert!(!watch.step(lack, at(3)) && !watch.step(lack, at(6)));
         assert!(watch.step(lack, at(7)));
         assert!(!watch.step(lack, at(8)), "said once");
-        let larger = short(&VgPoolStats { wanted_pages: 40_000, ..full() }, 1.5, 1.5, false, false);
+        let larger = short(&VgPoolStats { wanted_pages: 40_000, ..full() }, 1.5, 1.5, None, false);
         assert!(watch.step(larger, at(9)), "the need grew by more than a quarter");
         assert!(!watch.step(None, at(10)) && !watch.step(larger, at(15)) && !watch.step(None, at(16)));
         assert!(watch.step(None, at(26)) && watch.said.is_none());

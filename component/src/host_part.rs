@@ -212,6 +212,7 @@ pub fn virtual_geometry_runtime_settings(
         meshes,
         tau_px: settings.tau_pixels,
         page_budget_mb: settings.page_budget_mb,
+        page_budget_most_mb: settings.page_budget_most_mb,
         page_uploads: settings.page_uploads,
         coarsest_tau_px: settings.coarser_when_full.then_some(settings.coarser_limit),
         max_visible_clusters: settings.max_visible_clusters,
@@ -538,6 +539,7 @@ mod tests {
             prefetch_factor: 4.5,
             tile_density_limit: 0.0,
             page_budget_mb: 777,
+            page_budget_most_mb: 3000,
             page_uploads: 33,
             coarser_when_full: true,
             coarser_limit: 9.0,
@@ -559,6 +561,7 @@ mod tests {
             "0 (valve off) is forwarded"
         );
         assert_eq!((runtime.page_budget_mb, runtime.page_uploads), (777, 33));
+        assert_eq!(runtime.page_budget_most_mb, 3000);
         assert_eq!(runtime.coarsest_tau_px, Some(9.0));
         let off = VirtualGeometrySettings { coarser_when_full: false, ..settings };
         assert_eq!(virtual_geometry_runtime_settings(off, false).coarsest_tau_px, None);

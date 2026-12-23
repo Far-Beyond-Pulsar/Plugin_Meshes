@@ -436,6 +436,42 @@ fn the_page_pool_follows_its_settings_without_a_restart() {
     check();
 }
 
+/// A pool given a larger buffer ahead of need keeps every page's bytes and slot, and says that its
+/// buffer is another one; its limit stays what was set.
+#[test]
+fn a_reserved_pool_keeps_its_pages() {
+    let Some((device, queue)) = device() else {
+        eprintln!("no wgpu adapter; skipping");
+        return;
+    };
+    const PAGES: u32 = 40;
+    let mut store = VgAssetStore::new(
+        &device,
+        &queue,
+        VgStreamConfig { budget_mb: 8, async_loads: false, ..Default::default() },
+    );
+    let source = Arc::new(FakeSource::new(3, PAGES, PAGES));
+    store.register(source.clone()).unwrap();
+    store.update();
+    assert_eq!(store.stats().resident_pages, PAGES);
+    let slots: Vec<_> = (0..PAGES).map(|p| store.page_slot(page_of(&store, p)).unwrap()).collect();
+    let (version, limit) = (store.buffer_version(VgBuffer::PagePool), store.stats().slot_limit);
+
+    assert!(store.reserve_pool(24 << 20));
+    assert_eq!(store.pool_bytes(), 24 << 20);
+    assert_eq!(store.buffer_version(VgBuffer::PagePool), version + 1);
+    assert_eq!(store.stats().slot_limit, limit);
+    assert!(store.reserve_pool(4 << 20), "it has that already");
+    assert_eq!(store.pool_bytes(), 24 << 20);
+    for (local, &slot) in slots.iter().enumerate() {
+        let local = local as u32;
+        assert_eq!(store.page_slot(page_of(&store, local)), Some(slot));
+        let at = u64::from(slot) * u64::from(PAGE_BYTES);
+        let bytes = read_buffer(&device, &queue, store.buffer(VgBuffer::PagePool), at, 4096);
+        assert_eq!(bytes, source.read_page(local).unwrap()[..4096], "page {local}");
+    }
+}
+
 /// The global id of page `local` of the only asset.
 fn page_of(store: &VgAssetStore, local: u32) -> u32 {
     store.core().assets().next().expect("the asset").1.pages.start + local

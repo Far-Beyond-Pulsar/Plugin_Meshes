@@ -136,6 +136,9 @@ pub const VG_COPIES_COARSER: &str = "meshes.vg_copies_coarser";
 pub const VG_DETAIL_BYTES: &str = "meshes.vg_detail_bytes";
 pub const VG_DETAIL_LIMIT_BYTES: &str = "meshes.vg_detail_limit_bytes";
 pub const VG_DETAIL_WANTED_BYTES: &str = "meshes.vg_detail_wanted_bytes";
+/// Bytes of the buffer that detail is held in: it takes steps as it grows, and falls for a few seconds
+/// when it has to make room for a larger one.
+pub const VG_DETAIL_BUFFER_BYTES: &str = "meshes.vg_detail_buffer_bytes";
 /// Pages of detail (128 KiB each) the views ask for, loading ahead included, and those left out
 /// because only parts outside the view want them (Load Only What Is in View; 0 while it is off).
 pub const VG_DETAIL_PAGES_ASKED: &str = "meshes.vg_detail_pages_asked";

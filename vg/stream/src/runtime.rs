@@ -23,7 +23,7 @@
 //! GPU.
 
 use crate::core::{VgStreamConfig, VgStreamError};
-use crate::pool_size::CardMemory;
+use crate::pool_size::{CardMemory, Reading, Sizing, FLOOR, USUAL_MOST};
 use crate::source::VgeoSource;
 use crate::store::{VgAssetHandle, VgAssetStore};
 use helio_vg_format::{VgAssetReadyRow, VgMode};
@@ -48,8 +48,12 @@ pub struct VgRuntimeSettings {
     /// pathological overdraw.
     pub tile_density_limit: f32,
     /// The most the page pool may take, in MiB; 0: as much as the card has free
-    /// ([`crate::pool_size`], from [`VgRuntime::set_card_memory`]).
+    /// ([`crate::pool_size`], from [`VgRuntime::set_card_memory`]). A size past
+    /// [`USUAL_MOST`] is a limit under what the card has free too.
     pub page_budget_mb: u32,
+    /// The most the page pool may take in MiB while `page_budget_mb` is 0. One buffer
+    /// holds [`USUAL_MOST`] on every card, more only on a device made for it.
+    pub page_budget_most_mb: u32,
     /// Pages of 128 KiB uploaded a frame at the most (root pages come on top).
     pub page_uploads: u32,
     /// While the views need more pages than the pool may hold, `tau_px` rises for all meshes alike
@@ -87,6 +91,7 @@ impl Default for VgRuntimeSettings {
             prefetch_factor: 2.0,
             tile_density_limit: helio_vg_format::DEFAULT_TILE_DENSITY_LIMIT,
             page_budget_mb: 0,
+            page_budget_most_mb: (USUAL_MOST >> 20) as u32,
             page_uploads: 16,
             coarsest_tau_px: None,
             max_visible_clusters: 4_194_304,
@@ -98,6 +103,23 @@ impl Default for VgRuntimeSettings {
             meshes: true,
             foliage_cull: helio_vg_format::VgCullScope::Full,
         }
+    }
+}
+
+impl VgRuntimeSettings {
+    /// The most the page pool may take, in bytes, whatever the card has free.
+    fn pool_most(&self) -> u64 {
+        match self.page_budget_mb {
+            0 => (u64::from(self.page_budget_most_mb) << 20).max(FLOOR),
+            mb => u64::from(mb) << 20,
+        }
+    }
+
+    /// Whether the pool's limit follows the card's free memory
+    /// ([`VgRuntime::set_card_memory`]): it is automatic, or larger than what
+    /// every card holds.
+    pub fn follows_card(&self) -> bool {
+        self.page_budget_mb == 0 || self.pool_most() > USUAL_MOST
     }
 }
 
@@ -145,17 +167,19 @@ struct State {
     store: Option<VgAssetStore>,
     assets: Vec<AssetEntry>,
     reports: HashMap<[u64; 2], VgAssetReport>,
-    /// The pool's limit in bytes while no size is set, once the card's memory was read.
-    automatic: Option<u64>,
+    /// The pool's limit while it follows the card.
+    sizing: Sizing,
 }
 
 impl State {
     /// The pool's limit under `settings`, in bytes.
     fn pool_limit(&self, settings: &VgRuntimeSettings) -> u64 {
-        match settings.page_budget_mb {
-            0 => self.automatic.unwrap_or(crate::pool_size::FLOOR),
-            mb => u64::from(mb) << 20,
+        let most = settings.pool_most();
+        if !settings.follows_card() {
+            return most;
         }
+        let unread = if settings.page_budget_mb == 0 { FLOOR } else { most };
+        self.sizing.limit().unwrap_or(unread).min(most)
     }
 }
 
@@ -472,14 +496,24 @@ impl VgRuntime {
 
     /// The card's memory as the system accounts it now (`None`: it cannot be
     /// read). A host reads it about once a second; it decides the pool's limit
-    /// while the settings name none.
+    /// while the settings follow the card ([`VgRuntimeSettings::follows_card`]).
+    /// Call it between frames: a pool past [`USUAL_MOST`] grows here.
     pub fn set_card_memory(&self, card: Option<CardMemory>) {
+        let settings = self.settings();
         let mut state = lock(&self.0.state);
-        let Some((pool, most)) = state.store.as_ref().map(|s| (s.pool_bytes(), s.pool_ceiling_bytes())) else {
+        let State { store: Some(store), sizing, .. } = &mut *state else {
             return;
         };
-        let now = state.automatic.unwrap_or(crate::pool_size::FLOOR);
-        state.automatic = Some(crate::pool_size::automatic(now, card, pool, most));
+        let grow = sizing.step(Reading {
+            card,
+            pool: store.pool_bytes(),
+            wanted: u64::from(store.core().wanted_pages()) * u64::from(helio_vg_format::PAGE_BYTES),
+            most: settings.pool_most().min(store.pool_ceiling_bytes()),
+            fixed: settings.page_budget_mb != 0,
+        });
+        if let Some(bytes) = grow {
+            store.reserve_pool(bytes);
+        }
     }
 
     /// Run `f` over the store, if it exists.

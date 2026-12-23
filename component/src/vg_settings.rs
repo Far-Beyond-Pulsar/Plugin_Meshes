@@ -186,7 +186,15 @@ pub static VIRTUAL_GEOMETRY: Group = Group {
             MEMORY,
             (0, 65_536),
             0,
-            "The most video memory loaded detail may take; only what the view needs is used. Too little and meshes stay coarse, evenly over the picture. 0: automatic, what the card has free, but at least 512. At most about 2,000 on any card",
+            "The most video memory loaded detail may take; only what the view needs is used. Too little and meshes stay coarse, evenly over the picture. 0: automatic, what the card has free, but at least 512 and at most Most Automatic Detail Memory. More than 2,048 needs Large Buffers in the Renderer Device settings, and is only taken while the card has it free",
+        ))),
+        advanced(live(integer(
+            "page_budget_most_mb",
+            "Most Automatic Detail Memory (MiB)",
+            MEMORY,
+            (512, 4096),
+            2048,
+            "How far Detail Memory may grow on automatic. It always leaves part of the card's memory free, 512 to 2,048. More than 2,048 needs Large Buffers in the Renderer Device settings and a card that has them; growing that far on a nearly full card shows coarser meshes for some seconds",
         ))),
         advanced(live(toggle(
             "coarser_when_full",
@@ -247,6 +255,8 @@ pub struct VirtualGeometrySettings {
     /// The most resident cluster pages may take, in MiB; 0: automatic
     /// (`helio_vg_stream::pool_size`).
     pub page_budget_mb: u32,
+    /// The most it takes on automatic, in MiB.
+    pub page_budget_most_mb: u32,
     /// Raise the error of everything drawn while the views need more than the pool holds
     /// (`helio_vg_stream::pressure`), up to `coarser_limit` display pixels.
     pub coarser_when_full: bool,
@@ -316,6 +326,7 @@ impl VirtualGeometrySettings {
             prefetch_factor: f("prefetch_factor"),
             tile_density_limit: f("tile_density_limit"),
             page_budget_mb: n("page_budget_mb"),
+            page_budget_most_mb: n("page_budget_most_mb"),
             page_uploads: n("page_uploads"),
             coarser_when_full: settings.bool("coarser_when_full"),
             coarser_limit: f("coarser_limit"),
@@ -378,6 +389,7 @@ impl VirtualGeometrySettings {
             0 => 0,
             mb => mb.max(Self::LEAST_PAGE_BUDGET_MB),
         };
+        self.page_budget_most_mb = held("page_budget_most_mb", self.page_budget_most_mb as f32) as u32;
         self.coarser_limit = held("coarser_limit", self.coarser_limit).max(self.tau_pixels);
         self.page_uploads = held("page_uploads", self.page_uploads as f32) as u32;
         self.swap_budget_ms = held("swap_budget_ms", self.swap_budget_ms as f32) as u32;
@@ -406,6 +418,7 @@ mod tests {
         assert_eq!(s.prefetch_factor, 2.0);
         assert_eq!(s.tile_density_limit, helio_vg_format::DEFAULT_TILE_DENSITY_LIMIT);
         assert_eq!((s.page_budget_mb, s.page_uploads), (0, 16), "automatic");
+        assert_eq!(u64::from(s.page_budget_most_mb) << 20, helio_vg_stream::pool_size::USUAL_MOST);
         assert_eq!((s.coarser_when_full, s.coarser_limit), (false, 16.0));
         assert_eq!(s.max_visible_clusters, 4_194_304);
         assert!(s.two_phase_occlusion && s.fit_cut_outs && !s.keep_thin_shapes);
@@ -452,6 +465,7 @@ mod tests {
             tile_density_limit: 0.0,
             max_visible_clusters: 1 << 30,
             page_budget_mb: 5,
+            page_budget_most_mb: 1 << 20,
             page_uploads: 0,
             coarser_limit: 0.5,
             ..Default::default()
@@ -462,6 +476,7 @@ mod tests {
         assert_eq!(s.tile_density_limit, 0.0, "0 turns the valve off and stays");
         assert_eq!(s.max_visible_clusters, MAX_VISIBLE_CLUSTERS_LIMIT);
         assert_eq!((s.page_budget_mb, s.page_uploads), (64, 1));
+        assert_eq!(s.page_budget_most_mb, 4096);
         assert_eq!(s.coarser_limit, s.tau_pixels, "no finer than Shape Error");
         let (lo, hi) = VirtualGeometrySettings::FALLBACK_RELATIVE_ERROR_RANGE;
         assert_eq!(with("fallback_relative_error", Value::Number(0.0)).fallback_relative_error, lo);

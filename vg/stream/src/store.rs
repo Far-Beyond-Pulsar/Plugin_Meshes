@@ -7,6 +7,7 @@ const NODE_BYTES: u64 = std::mem::size_of::<helio_vg_format::GpuHierarchyNode>()
 
 use crate::core::*;
 use crate::feedback::{self, FeedbackLayout};
+use crate::pool_size::USUAL_MOST;
 use crate::source::VgeoSource;
 use helio_vg_format::*;
 use std::sync::mpsc;
@@ -103,6 +104,19 @@ impl GrowBuf {
     }
 }
 
+/// A buffer of `size` bytes, or `None` where the card has no memory for it.
+fn try_make(device: &wgpu::Device, label: &'static str, size: u64) -> Option<wgpu::Buffer> {
+    let scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let buffer = GrowBuf::make(device, label, size);
+    let refused = std::pin::pin!(scope.pop());
+    // Answered at once on every native device; a browser's answer comes later and is not waited for.
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    match std::future::Future::poll(refused, &mut context) {
+        std::task::Poll::Ready(Some(_)) => None,
+        _ => Some(buffer),
+    }
+}
+
 /// Opaque id of a registered asset. `slot()` is the `asset_slot` instances use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct VgAssetHandle(u32);
@@ -170,7 +184,7 @@ pub struct VgAssetStore {
     polls_device: bool,
     /// The most slots one buffer of the device holds.
     slot_ceiling: u32,
-    /// The limit last asked for ([`Self::set_pool_limit`]), in slots.
+    /// The limit last put in force ([`Self::set_pool_limit`]), in slots.
     asked_slots: u32,
 }
 
@@ -188,6 +202,8 @@ impl VgAssetStore {
         let limits = device.limits();
         let device_bytes =
             u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
+        // `vgd_byte` (vg_decode.wgsl) reaches a page's last byte with a 32-bit address.
+        let device_bytes = device_bytes.min(u64::from(u32::MAX));
         let device_slots = (device_bytes / u64::from(PAGE_BYTES)).min(u64::from(u32::MAX)) as u32;
         let budget_slots =
             (u64::from(cfg.budget_mb) * 1024 * 1024 / u64::from(PAGE_BYTES)).max(1) as u32;
@@ -376,7 +392,11 @@ impl VgAssetStore {
     /// at least its root pages). A larger limit costs nothing until the pages
     /// are asked for. A smaller one gives up the pages wanted least and copies
     /// the rest into a smaller buffer. Cheap while unchanged.
+    ///
+    /// Past [`USUAL_MOST`] the limit is what the buffer already holds: there
+    /// only [`Self::reserve_pool`] makes a larger one.
     pub fn set_pool_limit(&mut self, bytes: u64) {
+        let bytes = bytes.min(USUAL_MOST.max(self.pool.size));
         let slots = (bytes / u64::from(PAGE_BYTES)).clamp(1, u64::from(self.slot_ceiling)) as u32;
         if slots == self.asked_slots {
             return;
@@ -410,6 +430,40 @@ impl VgAssetStore {
             debug_assert!(shrink.moved.is_empty(), "slots past the limit in a buffer within it");
         }
         self.write_table(&writes);
+    }
+
+    /// Give the page pool a buffer of `bytes` now (at most what the device
+    /// binds), its pages copied over on the GPU; until that copy ran, the card
+    /// holds both. Returns whether it has one; where the card has no memory
+    /// for it the pool stays as it is and [`Self::pool_ceiling_bytes`] falls to
+    /// the usual size.
+    pub fn reserve_pool(&mut self, bytes: u64) -> bool {
+        let page = u64::from(PAGE_BYTES);
+        let size = (bytes / page * page).min(self.pool_ceiling_bytes());
+        if size <= self.pool.size {
+            return true;
+        }
+        let Some(larger) = try_make(&self.device, self.pool.label, size) else {
+            log::warn!(
+                "virtual geometry: the card has no memory for {} MiB of loaded detail; it stays at {} MiB",
+                size >> 20,
+                self.pool.size >> 20
+            );
+            let holds = (USUAL_MOST.max(self.pool.size) / page) as u32;
+            self.slot_ceiling = self.slot_ceiling.min(holds);
+            return false;
+        };
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("vg-stream reserve"),
+            });
+        encoder.copy_buffer_to_buffer(&self.pool.buffer, 0, &larger, 0, self.pool.size);
+        self.queue.submit(Some(encoder.finish()));
+        self.pool.buffer = larger;
+        self.pool.size = size;
+        self.pool.version += 1;
+        true
     }
 
     fn write_table(&self, writes: &[(u32, u32)]) {
