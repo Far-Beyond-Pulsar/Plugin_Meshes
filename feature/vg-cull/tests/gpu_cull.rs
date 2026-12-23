@@ -1296,6 +1296,45 @@ fn each_surface_family_bins_the_same_clusters_by_their_triangle_count() {
     }
 }
 
+/// `leaf_error`: an instance with a two-sided or cut-out section is cut as if its errors were that
+/// much smaller (the whole cut, so it stays closed), any other as before; the pages asked for are
+/// those of the coarser cut.
+#[test]
+fn leaves_are_cut_by_their_share_of_the_stored_error() {
+    let Some(g) = gpu() else {
+        return;
+    };
+    let s = scene(false);
+    let run = |flags: u32, leaf_error: f32| {
+        let mut r = upload(&g, &s);
+        r.materials = Some(material_table(&g, flags));
+        let v = set_camera(&g, &r, [31.0, 0.0, 400.0]);
+        let mut core = VgCullCore::new(
+            &g.device,
+            VgCullConfig {
+                two_phase_occlusion: false,
+                initial_bin_capacity: 4096,
+                tau_px: 1.0,
+                leaf_error,
+                ..Default::default()
+            },
+        );
+        begin(&g, &mut core, &r);
+        run_phase(&g, &mut core, &r, 0);
+        let (out, _) = collect(&g, &core, &r, 0);
+        (out.items.iter().map(|i| (i.0, i.1)).collect::<BTreeSet<_>>(), v)
+    };
+    let cut = |v: &_, tau: f32| -> BTreeSet<(u32, u32)> { expected(&s, v, tau, VgMode::Auto).0.into_iter().map(|i| (i.0, i.1)).collect() };
+    for flags in [helio_mats::FLAG_DOUBLE_SIDED, helio_mats::FLAG_ALPHA_TEST] {
+        let (got, v) = run(flags, 0.5);
+        assert_eq!(got, cut(&v, 2.0), "half the error is twice the threshold");
+        assert_ne!(got, cut(&v, 1.0), "the scene tells the two apart");
+        assert_eq!(run(flags, 1.0).0, cut(&v, 1.0));
+    }
+    let (got, v) = run(0, 0.5);
+    assert_eq!(got, cut(&v, 1.0), "no leaves");
+}
+
 #[test]
 fn two_sided_masked_clusters_skip_the_normal_cone_test() {
     let Some(g) = gpu() else {
