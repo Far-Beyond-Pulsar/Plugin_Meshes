@@ -21,6 +21,7 @@ use helio_clade_build::coarse::{self, MergeOptions};
 use helio_clade_build::cook::{drawn_positions, from_asset, principal_axis, PieceShape, Rep};
 use helio_clade_build::fidelity::{Material, Placement as Placed, Proto, Vertex};
 use helio_clade_build::report::{HierarchyReport, PrototypeHierarchy};
+use helio_clade_build::source::det3;
 use helio_clade_format::cooked::Clade;
 use helio_clade_format::source::{Affine, MaterialRole};
 use helio_clade_format::thinning::{decide, density_for, placement_offset, rank_of, PieceKind, PieceLevel, Tuning};
@@ -162,6 +163,13 @@ struct PlacedPiece<'a> {
 }
 
 impl PlacedPiece<'_> {
+    /// `rep`'s triangles as the piece's placement draws them: a mirror image turns the winding
+    /// round, so the front face stays the side the source's is (as `merged_prototype` does).
+    fn triangles(&self, rep: &Rep) -> Vec<[u32; 3]> {
+        let mirrored = det3(self.transform) < 0.0;
+        rep.proto.tris.iter().map(|&[a, b, c]| if mirrored { [a, c, b] } else { [a, b, c] }).collect()
+    }
+
     /// The vertices of `rep` as drawn, in the prototype's space.
     fn vertices(&self, rep: &Rep) -> Result<Vec<Vertex>, String> {
         let drawn = drawn_positions(&rep.proto, self.shape, rep.grow, rep.widen);
@@ -169,12 +177,14 @@ impl PlacedPiece<'_> {
             return Err("drawn vertices differ from the level's".to_string());
         }
         let nm = normal_matrix(self.transform);
+        // The cofactors turn a mirrored piece's normals inward.
+        let side = det3(self.transform).signum();
         Ok(drawn
             .iter()
             .zip(&rep.proto.verts)
             .map(|(p, v)| Vertex {
                 p: apply(self.transform, *p),
-                n: normalized(std::array::from_fn(|r| nm[r][0] * v.n[0] + nm[r][1] * v.n[1] + nm[r][2] * v.n[2])),
+                n: normalized(std::array::from_fn(|r| (nm[r][0] * v.n[0] + nm[r][1] * v.n[1] + nm[r][2] * v.n[2]) * side)),
                 uv: v.uv,
             })
             .collect())
@@ -253,7 +263,7 @@ pub fn cook(plant: &Clade) -> Result<(ComposedPlant, HierarchyReport), String> {
             if let Some(finest) = chain.first() {
                 let at = full.verts.len() as u32;
                 full.verts.extend(placed.vertices(finest).map_err(|e| format!("prototype {index}: piece {piece_index}: {e}"))?);
-                full.tris.extend(finest.proto.tris.iter().map(|tri| tri.map(|i| at + i)));
+                full.tris.extend(placed.triangles(finest).into_iter().map(|tri| tri.map(|i| at + i)));
                 full.tri_material.extend_from_slice(&finest.proto.tri_material);
             }
             placed_pieces.push(placed);
@@ -283,7 +293,7 @@ pub fn cook(plant: &Clade) -> Result<(ComposedPlant, HierarchyReport), String> {
             chain_lengths.push((kept, piece.kind | u32::from(shape.tube_radius > 0.0) << 8));
             for (level, rep) in piece.chain[..kept].iter().enumerate() {
                 let verts = piece.vertices(rep).map_err(|e| format!("prototype {index}: piece {piece_index}: {e}"))?;
-                indices.push(append_level(&mut positions, &mut attributes, &verts, &rep.proto.tris));
+                indices.push(append_level(&mut positions, &mut attributes, &verts, &piece.triangles(rep)));
                 level_materials.push(&rep.proto.tri_material);
                 errors.push(of_piece[level]);
                 if level + 1 == kept {
@@ -752,6 +762,72 @@ mod tests {
         let limb = kind(false, 0.0);
         assert_eq!((drawn_by_piece(&levels, &limb, 0.0), drawn_by_piece(&levels, &limb, f32::INFINITY)), (8.0, 40.0));
         assert_eq!(drawn_by_piece(&[], &limb, 1.0), 0.0);
+    }
+
+    /// A mirrored piece of a prototype draws the side its source does, and every vertex's tangent
+    /// frame follows its uvs, in every cluster of every level of the leaves. The plant is a leaf facing +z,
+    /// u along +x and v along +y (so the engine's bitangent is -y), placed once as it is and once
+    /// mirrored in x. Failed before: the mirrored leaf faced -z, and every tangent ran along y.
+    #[test]
+    fn a_mirrored_piece_keeps_its_front_face_and_tangents_follow_the_uvs() {
+        let mirrored: Affine = [[-1.0, 0.0, 0.0, -0.2], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+        let src = PlantSource {
+            materials: materials(),
+            meshes: vec![leaf(0.1)],
+            prototypes: vec![Prototype { pieces: vec![Piece { mesh: 0, transform: IDENTITY }, Piece { mesh: 0, transform: mirrored }] }],
+            placements: vec![Placement { prototype: 0, transform: IDENTITY }],
+        };
+        let (composed, _) = cook(&helio_clade_build::cook::cook_asset(&src, 1)).expect("cooks");
+        let asset = &composed.prototypes[0];
+        let reader = helio_vg_build::VgeoReader::parse(&asset.vgeo).expect("parses");
+        let sub = |a: [f32; 3], b: [f32; 3]| -> [f32; 3] { std::array::from_fn(|k| a[k] - b[k]) };
+        let dot = |a: [f32; 3], b: [f32; 3]| (0..3).map(|k| a[k] * b[k]).sum::<f32>();
+        let (mut seen, mut left) = (0u32, 0u32);
+        for page_id in 0..reader.page_dir.len() as u32 {
+            let page = reader.page(page_id).expect("page");
+            for cluster in 0..page.header.cluster_count {
+                let decoded = page.decode_cluster(cluster).expect("decodes");
+                let first = page.cluster(cluster).expect("cluster").part_index() as usize;
+                let named = page.vertex_parts(cluster).expect("parts");
+                let attribute = |i: usize| {
+                    let at = i * helio_vg_format::ATTR_STRIDE as usize;
+                    helio_vg_format::VertexAttr::decode(&decoded.attributes[at..]).expect("a record")
+                };
+                for tri in &decoded.tris {
+                    let [a, b, c] = tri.map(usize::from);
+                    // A merged level's stand-ins are not the leaves' own triangles.
+                    if asset.parts[first + usize::from(named[a])].kind & KIND_FOLIAGE == 0 {
+                        continue;
+                    }
+                    let (p, uv) = ([a, b, c].map(|i| decoded.positions[i]), [a, b, c].map(|i| attribute(i).uv0));
+                    let (e1, e2) = (sub(p[1], p[0]), sub(p[2], p[0]));
+                    let face = e1[0] * e2[1] - e1[1] * e2[0];
+                    if face.abs() < 1e-8 {
+                        continue;
+                    }
+                    assert!(face > 0.0, "a triangle faces away from its leaf's front: {p:?}");
+                    let (d1, d2) = ([uv[1][0] - uv[0][0], uv[1][1] - uv[0][1]], [uv[2][0] - uv[0][0], uv[2][1] - uv[0][1]]);
+                    let det = d1[0] * d2[1] - d1[1] * d2[0];
+                    // A triangle of no uv area has no direction of u to hold a tangent against.
+                    if det.abs() < 1e-6 {
+                        continue;
+                    }
+                    let along_u = normalized(std::array::from_fn(|k| (e1[k] * d2[1] - e2[k] * d1[1]) / det));
+                    let along_v = normalized(std::array::from_fn(|k| (e2[k] * d1[0] - e1[k] * d2[0]) / det));
+                    for i in [a, b, c] {
+                        let at = attribute(i);
+                        let (n, t) = (at.normal, at.tangent);
+                        assert!(n[2] > 0.99, "{n:?}");
+                        assert!(dot(t, along_u) > 0.95, "the tangent {t:?} is not along u {along_u:?}");
+                        let bitangent: [f32; 3] = std::array::from_fn(|k| (n[(k + 1) % 3] * t[(k + 2) % 3] - n[(k + 2) % 3] * t[(k + 1) % 3]) * at.bitangent_sign);
+                        assert!(dot(bitangent, along_v) < -0.95, "the bitangent {bitangent:?} does not point up the image");
+                    }
+                    seen += 1;
+                    left += u32::from(p[0][0] < -0.05);
+                }
+            }
+        }
+        assert!(left > 0 && seen > left, "both the leaf and its mirror image are in the asset: {left} of {seen}");
     }
 
     /// The inverse of an affine transform (rows of 3x4).

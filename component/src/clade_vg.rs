@@ -142,7 +142,8 @@ const LAYER_TAG: [u8; 4] = *b"LAYR";
 /// placement bounds and errors, the plant proxy and the mean look. 4: clusters are filled in the
 /// order of their parts' thinning ranks and have a part row of their own (`ComposedPart::cluster`),
 /// and a placement holds a rank offset, not its first rank. 5: the sky the crown hides, a placement
-/// and for the proxy. 6: those hide the part occlusion too, not the sky alone. 7: vertices have the tangents of their uvs (MikkTSpace), not any
+/// and for the proxy. 6: those hide the part occlusion too, not the sky alone. 7: a mirrored piece
+/// keeps its front face, and vertices have the tangents of their uvs (MikkTSpace), not any
 /// perpendicular of the normal.
 /// A file of another version is refused
 /// (`peek`, `decode`) and cooked again; the version is in every content id
