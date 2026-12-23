@@ -436,6 +436,23 @@ fn inst_identity(id: u32, m: mat4x4<f32>, asset: u32) -> u32 {
     return vg_hash(h, asset);
 }
 
+// The name of a swaying instance (`VG_INST_SWAYS`) of a run of explicit instances: its matrix and
+// translation change every frame, so from what a horizontal lean leaves alone: the upright bounding
+// sphere of its row (the plant), the y component of its matrix (where in the plant it stands), its
+// composed words and its asset.
+fn sway_identity(ic: InstCtx) -> u32 {
+    let b = vgc_object(ctx_instance(ic), 0u).bounds;
+    var h = vg_hash(bitcast<u32>(b[0]), bitcast<u32>(b[1]));
+    h = vg_hash(h, bitcast<u32>(b[2]));
+    h = vg_hash(h, bitcast<u32>(ic.m[0].y));
+    h = vg_hash(h, bitcast<u32>(ic.m[1].y));
+    h = vg_hash(h, bitcast<u32>(ic.m[2].y));
+    h = vg_hash(h, bitcast<u32>(ic.m[3].y));
+    h = vg_hash(h, ic.cref.parts);
+    h = vg_hash(h, ic.cref.rank);
+    return vg_hash(h, ic.asset);
+}
+
 fn ctx_unpack(id: u32, c: VgInstanceContext) -> InstCtx {
     var ic: InstCtx;
     ic.m = vg_context_matrix(c);
@@ -447,6 +464,9 @@ fn ctx_unpack(id: u32, c: VgInstanceContext) -> InstCtx {
     ic.object_row = c.object_row;
     ic.cref = VgComposedRef(c.parts_base, c.rank_base);
     ic.key = inst_identity(id, ic.m, c.asset_slot);
+    if (c.flags & VG_INST_SWAYS) != 0u && (params.flags & VGC_FLAG_EXPLICIT_INSTANCES) != 0u {
+        ic.key = sway_identity(ic);
+    }
     return ic;
 }
 
@@ -1474,6 +1494,9 @@ fn instance_bound(root: u32) -> vec4<f32> {
 // enlarged parts may reach (the composer allows placements the same).
 const PLANT_REACH: f32 = 1.41422;
 const PLANT_GROWTH_PX: f32 = 8.0;
+// What a lean adds to that, over the sphere's radius: a plant leans at most 0.08 m a metre
+// (`STORED_SWAY_MAX_LEAN`) and is at most two radii high.
+const PLANT_LEAN_REACH: f32 = 0.16;
 
 // The instance job: everything decided once an instance. It reads the
 // instance's first object row (the only job that does), tests the instance's
@@ -1527,7 +1550,7 @@ fn job_instance(job: vec2<u32>) {
             // The plant's sphere (its row's bounds): grown to hold the plant's box (radius and half
             // height both at the sphere's radius) and what the thinning may enlarge its parts by.
             cw = vec3<f32>(b[0], b[1], b[2]);
-            rw = b[3] * PLANT_REACH;
+            rw = b[3] * (PLANT_REACH + select(0.0, PLANT_LEAN_REACH, (inst.flags & VG_INST_SWAYS) != 0u));
             rw = rw + PLANT_GROWTH_PX / max(proj_err(1.0, cw, rw), 1.0e-6);
         }
         if !sphere_in_frustum(cw, rw) {

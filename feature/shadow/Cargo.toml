@@ -29,3 +29,4 @@ helio-components = { workspace = true }
 helio-mats = { workspace = true, features = ["host-rows"] }
 pollster = { version = "0.4" }
 glam = { workspace = true }
+naga = { version = "30", features = ["wgsl-in"] }

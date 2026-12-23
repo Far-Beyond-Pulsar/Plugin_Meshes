@@ -20,6 +20,10 @@ const VG_INST_IMPOSTOR: u32 = 32u;
 // A composed instance: `object_row` indexes `vg_composed_objects`, and its
 // clusters carry their part index (`helio_vg_format::INST_COMPOSED`).
 const VG_INST_COMPOSED: u32 = 64u;
+// `INST_SWAYS`: the instance's matrix is leaned in the wind and changes every
+// frame, so its name must not come from where it stands (the cull's
+// `inst_identity`).
+const VG_INST_SWAYS: u32 = 1024u;
 // `GpuCluster::PART_SHIFT`: the first part row in a cluster's `flags`.
 const VG_CLUSTER_PART_SHIFT: u32 = 8u;
 // `GpuCluster::FLAG_PARTS`: the cluster holds several parts, one byte a vertex
@@ -153,6 +157,34 @@ fn vg_context_matrix(c: VgInstanceContext) -> mat4x4<f32> {
     );
 }
 
+// Columns this far from orthogonal (the largest of their dot products over the
+// longest column's squared length) make the model a shear.
+const VG_SKEW_TOLERANCE: f32 = 0.001;
+
+// A bound of the most the model stretches a length, sheared or not
+// (Gershgorin's, of m^T m): the longest column when they are orthogonal.
+fn vg_stretch_bound(m: mat4x4<f32>) -> f32 {
+    let xy = abs(dot(m[0].xyz, m[1].xyz));
+    let yz = abs(dot(m[1].xyz, m[2].xyz));
+    let zx = abs(dot(m[2].xyz, m[0].xyz));
+    let rows = vec3<f32>(dot(m[0].xyz, m[0].xyz) + xy + zx, dot(m[1].xyz, m[1].xyz) + xy + yz, dot(m[2].xyz, m[2].xyz) + yz + zx);
+    return sqrt(max(rows.x, max(rows.y, rows.z)));
+}
+
+// What the culls scale an instance's spheres by: its longest column where the
+// columns are orthogonal (to the tolerance), the bound above for a sheared model
+// (a plant leaning in the wind), so that spheres stay bounds.
+fn vg_model_stretch(m: mat4x4<f32>) -> f32 {
+    let longest = max(length(m[0].xyz), max(length(m[1].xyz), length(m[2].xyz)));
+    let xy = abs(dot(m[0].xyz, m[1].xyz));
+    let yz = abs(dot(m[1].xyz, m[2].xyz));
+    let zx = abs(dot(m[2].xyz, m[0].xyz));
+    if !(max(xy, max(yz, zx)) > VG_SKEW_TOLERANCE * longest * longest) {
+        return longest;
+    }
+    return vg_stretch_bound(m);
+}
+
 // The context of `inst` placed by the affine `m`, with its composed words (0, 0
 // for an instance that is not composed): what a cull writes before it sets
 // `tau` and resolves the flags, and what a reader builds while none is written.
@@ -163,7 +195,7 @@ fn vg_context_of(inst: VgInstance, m: mat4x4<f32>, parts_base: u32, rank_base: u
         vec4<f32>(m[0].y, m[1].y, m[2].y, m[3].y),
         vec4<f32>(m[0].z, m[1].z, m[2].z, m[3].z),
     );
-    c.scale = max(length(m[0].xyz), max(length(m[1].xyz), length(m[2].xyz)));
+    c.scale = vg_model_stretch(m);
     c.err_scale = max(inst.lod_error_scale, 1.0e-4);
     c.tau = 0.0;
     c.flags = inst.flags;
