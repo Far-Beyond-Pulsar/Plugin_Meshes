@@ -251,6 +251,94 @@ fn a_single_cut_is_made_at_its_error_bound_whatever_it_costs() {
     }
 }
 
+/// What the table says of a cut is what making it gives: never fewer
+/// triangles or less error than real, exact at the steps it counts, and the
+/// surface of a sphere kept by every cut near 1 %.
+#[test]
+fn the_cut_table_foresees_the_cuts() {
+    let (bytes, source_tris) = asset(6);
+    let source = VgeoBytes::new(bytes).unwrap();
+    let table = measure_cuts(&source, None).unwrap();
+    assert_eq!(table.source_triangles as usize, source_tris);
+    for relative in [0.0005f32, 0.002, 0.007, 0.01, 0.03, 0.05, 0.2] {
+        let proxy = build_proxy(&source, &untextured_trace_at(relative), None).unwrap();
+        assert_eq!(proxy.radius, table.radius);
+        let foreseen = table.triangles_at(relative * table.radius) as usize;
+        assert!(foreseen >= proxy.triangle_count(), "{relative}: {foreseen} foreseen");
+        if [0.01, 0.05].contains(&relative) {
+            assert_eq!(foreseen, proxy.triangle_count(), "{relative} is a counted step");
+        }
+        // Its vertices are no further off the unit sphere than foreseen, but
+        // for the error metric's own slack.
+        let off = proxy
+            .positions
+            .iter()
+            .map(|p| ((p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt() - 1.0).abs())
+            .fold(0.0, f32::max);
+        let error = table.surface_error_at(relative * table.radius);
+        assert!(error <= relative * table.radius);
+        assert!(off <= 2.0 * error + 1e-3, "{relative}: {off} off, {error} foreseen");
+    }
+    let area = table.area_at(0.01 * table.radius).unwrap();
+    let sphere = 4.0 * std::f32::consts::PI;
+    assert!((area / sphere - 1.0).abs() < 0.05, "{area} of {sphere}");
+    assert_eq!(table.area_at(1e-6 * table.radius), None, "too fine to be measured");
+}
+
+/// Loose cards vanish as they are simplified, which their error does not
+/// show: the coarsest cut allowed keeps the share of the surface asked for,
+/// or is the reference.
+#[test]
+fn the_coarsest_cut_keeps_its_surface() {
+    // Cards of 1 cm on a unit cube's diagonal planes: thousands, unconnected.
+    let mut positions = Vec::new();
+    let mut indices = Vec::new();
+    for i in 0..60u32 {
+        for j in 0..60u32 {
+            let (x, z) = (i as f32 / 60.0, j as f32 / 60.0);
+            let y = ((i * 7 + j * 13) % 60) as f32 / 60.0;
+            let base = positions.len() as u32;
+            positions.extend([
+                [x, y, z],
+                [x + 0.01, y, z],
+                [x + 0.01, y, z + 0.01],
+                [x, y, z + 0.01],
+            ]);
+            indices.extend([base, base + 2, base + 1, base, base + 3, base + 2]);
+        }
+    }
+    let input = helio_vg_build::MeshInput {
+        positions: &positions,
+        attributes: &[],
+        attribute_stride: 0,
+        indices: &indices,
+        tri_material: &[],
+    };
+    let source = VgeoBytes::new(build_vgeo(&input, &BuildOptions::default()).unwrap()).unwrap();
+    let table = measure_cuts(&source, None).unwrap();
+    let (reference, most) = (0.01 * table.radius, 0.25 * table.radius);
+    let kept = table.area_at(reference).unwrap();
+    for share in [0.5, 0.8, 0.95, 2.0] {
+        let error = table.coarsest_keeping(reference, most, share);
+        assert!((reference..=most * 1.001).contains(&error));
+        assert!(
+            error == reference || table.area_at(error).unwrap() >= share * kept,
+            "share {share}: {:?} of {kept} at {error}",
+            table.area_at(error)
+        );
+    }
+    assert_eq!(
+        table.coarsest_keeping(reference, most, 2.0),
+        reference,
+        "nothing coarser keeps twice the surface"
+    );
+    // With no area asked for, the coarsest step allowed.
+    let (coarse, _) = asset(6);
+    let sphere = measure_cuts(&VgeoBytes::new(coarse).unwrap(), None).unwrap();
+    let error = sphere.coarsest_keeping(0.01 * sphere.radius, 0.05 * sphere.radius, 0.8);
+    assert!((error / sphere.radius - 0.05).abs() < 1e-4, "{error}");
+}
+
 /// A mesh's fallback cut carries each vertex's attribute record as the asset
 /// stores it: normals of a sphere stay radial, uv0 matches the record.
 #[test]
