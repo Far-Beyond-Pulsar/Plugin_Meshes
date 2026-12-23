@@ -643,6 +643,61 @@ fn single_phase_matches_the_reference_over_taus_and_residencies() {
     }
 }
 
+/// Close to one end of a mesh, `ask_in_view` leaves out the finest pages of what lies outside the
+/// view and says how many; a margin brings back those beside it; the default asks for all.
+#[test]
+fn only_what_is_in_the_view_asks_for_its_finer_page() {
+    let Some(g) = gpu() else {
+        return;
+    };
+    let mut s = scene(false);
+    s.instances.truncate(1);
+    let leaves = s.dag.leaf_count;
+    let finest: BTreeSet<u32> = s.dag.consumer_group[..leaves].iter().flatten().copied().collect();
+    for page in &finest {
+        s.resident[*page as usize] = false;
+    }
+    let r = upload(&g, &s);
+    // The mesh's groups lie side by side, 8 wide; the first ends at the eye's x + 8.
+    let (eye, dist) = (-150.0f32, 12.0f32);
+    let run = |ask_in_view: Option<f32>| {
+        let mut core = VgCullCore::new(
+            &g.device,
+            VgCullConfig {
+                two_phase_occlusion: false,
+                initial_bin_capacity: 4096,
+                tile_density_limit: 0.0,
+                prefetch_factor: 1.0,
+                tau_px: 0.01,
+                ask_in_view,
+                ..Default::default()
+            },
+        );
+        flush_history(&g, &mut core, &r);
+        set_camera(&g, &r, [eye, 0.0, dist]);
+        r.reset_feedback(&g);
+        begin(&g, &mut core, &r);
+        run_phase(&g, &mut core, &r, 0);
+        let words = read_words(&g, &r.feedback, u64::from(r.layout.words));
+        let asked = feedback::decode(&words, r.page_count);
+        (asked.wanted.iter().map(|w| w.0).collect::<BTreeSet<u32>>(), asked.left_out as usize)
+    };
+    let ((all, none_out), (view, view_out), (wide, wide_out)) = (run(None), run(Some(0.0)), run(Some(0.25)));
+    assert!(!all.is_disjoint(&finest) && none_out == 0, "{all:?}, {none_out} left out by default");
+    assert!(view.is_subset(&wide) && wide.is_subset(&all), "{view:?} {wide:?} {all:?}");
+    assert!(view.len() < wide.len(), "the margin asks for more: {view:?} {wide:?}");
+    assert_eq!((view.len() + view_out, wide.len() + wide_out), (all.len(), all.len()), "every page is asked for or counted");
+    // What is wholly inside the picture is asked for.
+    let slope = (FOV * 0.5).tan() * W as f32 / H as f32;
+    for &page in all.intersection(&finest) {
+        let [x, _, _, radius] = s.dag.clusters[s.dag.produced_by[page as usize][0] as usize].sphere;
+        if (x - 150.0 - eye).abs() + radius < slope * (dist - radius) {
+            assert!(view.contains(&page), "page {page} is in the view");
+        }
+    }
+    assert!(!view.is_disjoint(&finest));
+}
+
 #[test]
 fn modes_and_tier_locks_route_to_the_right_bins() {
     let Some(g) = gpu() else {
@@ -1293,6 +1348,46 @@ fn each_surface_family_bins_the_same_clusters_by_their_triangle_count() {
         if flags != 0 {
             assert!(out.items.iter().all(|i| i.2 == BIN_HW_CUT_OUT + 3), "flags {flags}");
         }
+    }
+}
+
+/// `sw_edge_px` moves one-sided clusters alone, `sw_edge_masked_px` cut-out and two-sided ones alone,
+/// and what is drawn stays the same.
+#[test]
+fn each_kind_of_surface_has_its_own_limit_for_the_software_raster() {
+    let Some(g) = gpu() else {
+        return;
+    };
+    let s = scene(false);
+    let run = |flags: u32, solid: f32, masked: f32| {
+        let mut r = upload(&g, &s);
+        r.materials = Some(material_table(&g, flags));
+        set_camera(&g, &r, [31.0, 0.0, 400.0]);
+        let mut core = VgCullCore::new(
+            &g.device,
+            VgCullConfig {
+                two_phase_occlusion: false,
+                initial_bin_capacity: 4096,
+                tau_px: 2.0,
+                sw_masked: true,
+                sw_edge_px: solid,
+                sw_edge_masked_px: masked,
+                ..Default::default()
+            },
+        );
+        begin(&g, &mut core, &r);
+        run_phase(&g, &mut core, &r, 0);
+        let (out, _) = collect(&g, &core, &r, 0);
+        let drawn: BTreeSet<(u32, u32)> = out.items.iter().map(|i| (i.0, i.1)).collect();
+        (drawn, out.items.iter().filter(|i| i.2 == BIN_SW || i.2 == BIN_SW_MASKED).count())
+    };
+    for (flags, solid) in [(0, true), (helio_mats::FLAG_DOUBLE_SIDED, false), (helio_mats::FLAG_ALPHA_TEST, false)] {
+        let (all, own) = run(flags, 4.0, 4.0);
+        assert!(own > 0, "flags {flags}: some are small enough");
+        let (without_solid, a) = run(flags, 0.0, 4.0);
+        let (without_masked, b) = run(flags, 4.0, 0.0);
+        assert_eq!((a, b), if solid { (0, own) } else { (own, 0) }, "flags {flags}");
+        assert!(without_solid == all && without_masked == all, "flags {flags}: the same clusters");
     }
 }
 

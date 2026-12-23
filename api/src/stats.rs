@@ -95,6 +95,8 @@ pub const SET_INSTANCES_DRAWN: &str = "meshes.set_instances_drawn";
 /// The virtual-geometry clusters and triangles they were drawn as.
 pub const SET_CLUSTERS_DRAWN: &str = "meshes.set_clusters_drawn";
 pub const SET_TRIANGLES_DRAWN: &str = "meshes.set_triangles_drawn";
+/// How many of those clusters the compute raster drew; the hardware raster drew the rest.
+pub const SET_CLUSTERS_IN_COMPUTE: &str = "meshes.set_clusters_in_compute";
 /// Casters of the sets the shadow face that leaves most out leaves out to hold
 /// its triangle budget (`mesh_instances.shadow_triangles`), and the texels
 /// under which it draws only some, enlarged to stand for the rest.
@@ -134,6 +136,10 @@ pub const VG_COPIES_COARSER: &str = "meshes.vg_copies_coarser";
 pub const VG_DETAIL_BYTES: &str = "meshes.vg_detail_bytes";
 pub const VG_DETAIL_LIMIT_BYTES: &str = "meshes.vg_detail_limit_bytes";
 pub const VG_DETAIL_WANTED_BYTES: &str = "meshes.vg_detail_wanted_bytes";
+/// Pages of detail (128 KiB each) the views ask for, loading ahead included, and those left out
+/// because only parts outside the view want them (Load Only What Is in View; 0 while it is off).
+pub const VG_DETAIL_PAGES_ASKED: &str = "meshes.vg_detail_pages_asked";
+pub const VG_DETAIL_PAGES_LEFT_OUT: &str = "meshes.vg_detail_pages_left_out";
 /// The shape error in force, in hundredths of a display pixel: Shape Error, or more under Coarser When
 /// Memory Is Full. The wanted bytes are what the views need at this one.
 pub const VG_DETAIL_SHAPE_ERROR: &str = "meshes.vg_detail_shape_error_px100";

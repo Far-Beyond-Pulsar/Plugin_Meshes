@@ -24,7 +24,7 @@ use helio_pass_vg_cull::{
 use helio_vg_format::VgRun;
 use wgpu::util::DeviceExt;
 
-use crate::{VgChainClip, VgMaskedInputs, VgMaskedShare, VgRaster, VgRasterConfig, VgRasterInputs, VgTargets};
+use crate::{VgChainClip, VgMaskedInputs, VgMaskedShare, VgRaster, VgRasterConfig, VgRasterInputs, VgRasterStage, VgTargets};
 
 /// [`VgRasterFrameData`] after phase 0, of the frame's own run
 /// ([`VgRun::DIRECT`]`.raster_early`; every run names its own).
@@ -198,6 +198,33 @@ fn cull_inputs<'a>(
     registry.get::<VgCullInputs<'a>>(ResourceKey::new(run.inputs))
 }
 
+/// What a stage's GPU time is listed as: the pass it is part of, then the stage.
+fn stage_name(run: &VgRun, phase: u32, stage: VgRasterStage) -> &'static str {
+    macro_rules! stages {
+        ($pass:literal) => {
+            match stage {
+                VgRasterStage::Hardware => concat!($pass, ": hardware, one-sided"),
+                VgRasterStage::HardwareTwoSided => concat!($pass, ": hardware, two-sided"),
+                VgRasterStage::HardwareCutOut => concat!($pass, ": hardware, cut-out"),
+                VgRasterStage::Compute => concat!($pass, ": compute, one-sided"),
+                VgRasterStage::ComputeCutOut => concat!($pass, ": compute, two-sided and cut-out"),
+            }
+        };
+    }
+    match (if phase == 0 { run.names.raster_early } else { run.names.raster_late }, phase) {
+        ("VgRasterEarly", _) => stages!("VgRasterEarly"),
+        ("VgRasterLate", _) => stages!("VgRasterLate"),
+        ("VgRasterEarlySecondary", _) => stages!("VgRasterEarlySecondary"),
+        ("VgRasterLateSecondary", _) => stages!("VgRasterLateSecondary"),
+        ("VgRasterEarlyFoliage", _) => stages!("VgRasterEarlyFoliage"),
+        ("VgRasterLateFoliage", _) => stages!("VgRasterLateFoliage"),
+        ("VgRasterEarlySets", _) => stages!("VgRasterEarlySets"),
+        ("VgRasterLateSets", _) => stages!("VgRasterLateSets"),
+        (_, 0) => stages!("Other run, early raster"),
+        _ => stages!("Other run, late raster"),
+    }
+}
+
 fn record_phase(
     shared: &VgRasterShared,
     ctx: &mut PassContext,
@@ -281,14 +308,19 @@ fn record_phase(
         clip,
     };
     let mut rec = ctx.graphics_cmds();
-    raster.encode_phase(
-        ctx.device,
-        ctx.queue,
-        &mut rec,
-        targets,
-        &raster_inputs,
-        phase,
-    );
+    let (device, queue) = (ctx.device, ctx.queue);
+    // While the renderer times its passes, each stage apart (`stage_name`).
+    let timed = ctx.gpu_scopes_enabled();
+    let mut time = |cmds: &mut helio_core::CommandRecorder<'_>, stage: VgRasterStage, begins: bool| {
+        let name = stage_name(run, phase, stage);
+        if begins {
+            ctx.begin_gpu_scope(cmds, name);
+        } else {
+            ctx.end_gpu_scope(cmds, name);
+        }
+    };
+    let timer: Option<crate::VgRasterTimer<'_>> = if timed { Some(&mut time) } else { None };
+    raster.encode_phase(device, queue, &mut rec, targets, &raster_inputs, phase, timer);
     if phase == 1 && crate::probe::enabled(run.names.raster_early) {
         crate::probe::record(ctx.device, &mut rec, run.names.raster_early, cull.state, cull.visible_clusters, inputs.instances, inputs.composed_objects.zip(inputs.composed_parts), inputs.stream.asset_quant, cull.bin_capacity);
     }

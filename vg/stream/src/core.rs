@@ -144,6 +144,8 @@ pub struct StoreCore {
     registered: u32,
     /// Pages the last readback needed, root pages left out.
     needed: u32,
+    /// Pages it asked for, loading ahead included, and those only something outside the view would have.
+    asked: (u32, u32),
     /// The same readback's pages by error class, prefetches among them.
     demand: Demand,
     pressure: Pressure,
@@ -185,6 +187,7 @@ impl StoreCore {
             table_version: 1,
             registered: 0,
             needed: 0,
+            asked: (0, 0),
             demand: Demand::default(),
             pressure: Pressure::default(),
         }
@@ -311,6 +314,12 @@ impl StoreCore {
     /// the pool that would show the asked-for error everywhere.
     pub fn wanted_pages(&self) -> u32 {
         self.sched.pinned_roots() + self.needed
+    }
+
+    /// Pages the last readback asked for, loading ahead included, and the pages it left out because
+    /// only something outside the view wants them (`VgCullConfig::ask_in_view`).
+    pub fn asked_pages(&self) -> (u32, u32) {
+        self.asked
     }
 
     /// One step of "Coarser When Memory Is Full" ([`crate::pressure`]), the error raised at most
@@ -495,6 +504,7 @@ impl StoreCore {
     pub fn ingest(&mut self, fb: &Feedback) {
         let frame = self.frame;
         self.needed = 0;
+        self.asked = (fb.wanted.len() as u32, fb.left_out);
         self.demand = Demand::default();
         for &(page, class) in &fb.wanted {
             if self.locate(page).is_some() {
@@ -675,6 +685,7 @@ mod tests {
             let want = r.page_base + 1 + (round % 8);
             c.ingest(&Feedback {
                 wanted: vec![(want, 1)],
+                ..Default::default()
             });
             let ops = c.update();
             for _ in 0..6 {
@@ -705,6 +716,7 @@ mod tests {
                     .filter(|&(_, ratio)| ratio > 1.0)
                     .map(|(p, ratio)| (p, crate::feedback::error_class(ratio)))
                     .collect(),
+                ..Default::default()
             });
             c.update();
             raise = c.step_pressure(16.0);
@@ -725,6 +737,7 @@ mod tests {
         c.update();
         c.ingest(&Feedback {
             wanted: (1..8).map(|p| (r.page_base + p, u8::from(p < 6))).collect(),
+            ..Default::default()
         });
         c.update();
         assert_eq!(c.scheduler_stats().resident_pages, 8);
@@ -752,6 +765,7 @@ mod tests {
         c.update();
         c.ingest(&Feedback {
             wanted: vec![(r.page_base + 2, 1), (900, 1), (901, 1)],
+            ..Default::default()
         });
         let ops = c.update();
         assert!(ops.uploads.is_empty());

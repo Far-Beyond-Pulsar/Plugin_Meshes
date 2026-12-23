@@ -246,6 +246,7 @@ impl InstancedMeshHost {
         stats.add_named(stats::SET_INSTANCES_DRAWN, u64::from(report.drawn));
         stats.add_named(stats::SET_CLUSTERS_DRAWN, u64::from(report.clusters));
         stats.add_named(stats::SET_TRIANGLES_DRAWN, u64::from(report.triangles));
+        stats.add_named(stats::SET_CLUSTERS_IN_COMPUTE, u64::from(report.compute_clusters));
         stats.add_named(stats::SET_CASTERS_LEFT_OUT, u64::from(report.shadow_left_out));
         stats.add_named(stats::SET_CASTER_TEXELS, u64::from(report.shadow_texels));
         let limits = self.link.limits();
@@ -353,7 +354,7 @@ impl InstancedMeshHost {
         }
         // What a frame drew is no finding, and changes with every step.
         let untraced = self.rays.beyond.load(std::sync::atomic::Ordering::Relaxed);
-        let report = MeshSetReport { shadow_triangles: 0, classic_triangles: 0, drawn: 0, clusters: 0, triangles: 0, ..self.link.report() };
+        let report = MeshSetReport { shadow_triangles: 0, classic_triangles: 0, drawn: 0, clusters: 0, triangles: 0, compute_clusters: 0, ..self.link.report() };
         let now = (report, self.link.limits(), untraced.then_some(self.rays.most));
         if self.reported != Some(now) {
             self.reported = Some(now);

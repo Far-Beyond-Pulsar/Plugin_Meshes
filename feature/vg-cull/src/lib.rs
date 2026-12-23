@@ -55,7 +55,8 @@
 //! * **Prefetch** ([`VgCullDynamic::prefetch_factor`]). Child pages are
 //!   requested (and resident ones touched) while `error * k > tau`, so fine pages
 //!   are resident before the cut needs them; a page the cut needs now is
-//!   *urgent* and is scheduled before every prefetch.
+//!   *urgent* and is scheduled before every prefetch. With [`VgCullDynamic::ask_in_view`] only
+//!   clusters in the view (or a margin around it) ask.
 //! * **Overdraw valve** ([`VgCullDynamic::tile_density_limit`]). Every emitted
 //!   cluster adds its triangles and covered area to the 16x16 tiles it covers
 //!   (`tile estimate`, in `state`); next frame `cs_tiles` turns that into triangles per
@@ -78,7 +79,8 @@
 //! itself, so it uses the cluster's own box ([`helio_vg_format::GpuClusterBounds`],
 //! loaded only for a cluster the cut keeps): the normal cone, the frustum, the
 //! depth pyramid (the rectangle that holds the box's eight corners, looked up
-//! by pixel at a level where it is two texels wide at most), the overdraw
+//! by pixel at a level where it is two texels wide at most, then two levels
+//! finer if that does not hide it), the overdraw
 //! estimate, and the choice of rasterizer, by the length on screen of the
 //! cluster's longest triangle edge. All of it is conservative: a box, a
 //! rectangle and an edge never end inside what they stand for
@@ -180,7 +182,8 @@
 //! ones without a cut-out, the same raster without back-face culling; `8..=11`
 //! ([`BIN_HW_CUT_OUT`]) alpha-tested ones (`FLAG_ALPHA_TEST`), whose fragment stage
 //! samples the material's alpha and discards. `12` = software micro-raster (no
-//! triangle edge of the cluster longer than `sw_edge_px` on screen, with
+//! triangle edge of the cluster longer than `sw_edge_px` on screen, for the surfaces of
+//! bin 13 `sw_edge_masked_px`, with
 //! hysteresis); `13` = software raster of cut-out and two-sided clusters, which asks
 //! the material for both (only with [`VgCullConfig::sw_masked`], i.e. the 64-bit
 //! atomic kernel; without it they take the hardware bins).

@@ -276,11 +276,17 @@ pub struct VgCullConfig {
     /// Measured at 1920x1080 on an RTX 3060 over seven views: 4 draws them fastest, 0 (hardware only)
     /// is 9% slower, 8 is 12%, 16 is 52% and 32 takes over twice as long (means over the views).
     pub sw_edge_px: f32,
+    /// The same of cut-out and two-sided surfaces, whose software kernel reads the material for
+    /// every pixel it covers. Their measured share of the means above is not known.
+    pub sw_edge_masked_px: f32,
     /// What the stored errors of an instance with a two-sided or cut-out section count, 0 to 1:
     /// 1 as stored; 0.5 draws it as if they were half as large. A plant's stored error is that of
     /// the worst leaf of each group: 99 % of the surface is within about 0.3 of it (measured on two
     /// plants). Needs the materials ([`VgCullInputs::materials`]); composed plants have their own.
     pub leaf_error: f32,
+    /// Ask for finer pages only where the asking cluster is in the view, widened on every side by
+    /// this share of its size; `None`: every cluster of the cut asks, also those outside.
+    pub ask_in_view: Option<f32>,
     /// Overdraw valve: triangles per covered pixel one 16x16 tile may hold before
     /// the groups covering it are coarsened (0 turns the valve off). Per tile, never
     /// screen-wide; see the crate docs.
@@ -360,7 +366,9 @@ impl Default for VgCullConfig {
             impostor_switch: Default::default(),
             tau_px: 1.0,
             sw_edge_px: 4.0,
+            sw_edge_masked_px: 4.0,
             leaf_error: 1.0,
+            ask_in_view: None,
             tile_density_limit: helio_vg_format::DEFAULT_TILE_DENSITY_LIMIT,
             prefetch_factor: 2.0,
             mode: VgMode::Auto,
@@ -655,6 +663,8 @@ struct GpuParams {
     budget_scale: f32,
     min_instance_px: f32,
     leaf_error: f32,
+    ask_margin: f32,
+    sw_edge_masked_px: f32,
 }
 
 #[repr(C)]
@@ -1524,6 +1534,8 @@ impl VgCullCore {
                 0.0
             },
             leaf_error: self.config.leaf_error,
+            ask_margin: self.config.ask_in_view.unwrap_or(-1.0),
+            sw_edge_masked_px: self.config.sw_edge_masked_px,
         };
         helio_core::upload::write_buffer(queue, &self.params_buf, 0, bytemuck::bytes_of(&params));
         self.prepared = true;

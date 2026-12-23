@@ -154,6 +154,8 @@ pub struct MeshSetReport {
     /// The virtual-geometry clusters and triangles they were drawn as.
     pub clusters: u32,
     pub triangles: u32,
+    /// How many of those clusters the compute raster drew.
+    pub compute_clusters: u32,
     /// Instances that found every row taken and were not drawn, with the rows
     /// at the most they may grow to.
     pub lost: u32,
