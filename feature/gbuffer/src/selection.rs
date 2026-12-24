@@ -25,7 +25,7 @@ use helio_core::{PassContext, PrepareContext, RenderPass, ResourceKey, Result as
 use helio_frame_api::selection::{MASK_DEPTH, MASK_OWNER, OBJECT_REMOTE_SELECTED, OBJECT_SELECTED};
 use helio_mesh_api::{
     multi_draw_indexed_indirect, CulledBatchFrameData, DrawSlots, GpuDrawCount,
-    ObjectBatchFrameData, DRAW_SLOT_LAYOUT, STATIC_OBJECT_OWNERS,
+    ObjectBatchFrameData, DRAW_SLOT_LAYOUT, DRAW_VERTEX_LAYOUT, STATIC_OBJECT_OWNERS,
 };
 
 /// Bytes of one indirect draw (`DrawIndexedIndirectArgs`).
@@ -357,6 +357,7 @@ impl SelectionMaskPass {
                             attributes: &[helio_mesh_api::PackedVertex::POSITION],
                         }),
                         Some(DRAW_SLOT_LAYOUT),
+                        Some(DRAW_VERTEX_LAYOUT),
                     ],
                 },
                 fragment: Some(wgpu::FragmentState {
@@ -417,6 +418,7 @@ impl RenderPass for SelectionMaskPass {
             helio_mesh_api::MESH_VERTICES.name(),
             helio_mesh_api::MESH_INDICES.name(),
             helio_mesh_api::SKIN_CACHE.name(),
+            helio_mesh_api::MESH_POOL_VERTICES.name(),
             helio_mesh_api::SKIN_CACHE_ROWS.name(),
         ];
         KEYS
@@ -553,6 +555,7 @@ impl RenderPass for SelectionMaskPass {
         }
         // The slot indexes the selected rows.
         let slots = self.draw_slots.buffer(&ctx.device, capacity).clone();
+        let numbers = helio_mesh_api::draw_vertices(ctx.scene_buffers, &slots).clone();
         let gpu_count = ctx
             .device
             .features()
@@ -568,6 +571,7 @@ impl RenderPass for SelectionMaskPass {
         pass.set_bind_group(0, &self.bind.as_ref().expect("bound above").1, &[]);
         pass.set_vertex_buffer(0, vertices.buffer.slice(..));
         pass.set_vertex_buffer(1, slots.slice(..));
+        pass.set_vertex_buffer(2, numbers.slice(..));
         pass.set_index_buffer(indices.buffer.slice(..), wgpu::IndexFormat::Uint32);
         multi_draw_indexed_indirect(&mut pass, &draws, 0, capacity, gpu_count);
         Ok(())

@@ -984,7 +984,7 @@ fn is_vg_eligible(mesh: &StaticMeshComponent) -> bool {
                 .surface_override
                 .as_ref()
                 .unwrap_or(&slot.imported_surface);
-            surface.alpha >= 0.999
+            crate::mesh_cache::vg_can_draw(surface)
         })
 }
 

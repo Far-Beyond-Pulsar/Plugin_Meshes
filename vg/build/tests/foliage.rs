@@ -656,3 +656,52 @@ fn small_leaves_have_middle_levels() {
     println!("selected {s:?} of {}", mesh.tri_count());
     assert!(s[4] * 30 < s[1], "{s:?}");
 }
+
+/// Small solid pieces are not foliage: a mesh put together from boxes (6 faces
+/// of 6 x 6 quads each) loses every flat triangle at no error, instead of being
+/// thinned like a canopy, whose error is its spacing.
+#[test]
+fn small_solid_pieces_simplify_as_surfaces() {
+    const N: u32 = 6;
+    const BOXES: usize = 8 * 8;
+    let mut mesh = TestMesh {
+        positions: Vec::new(),
+        attributes: Vec::new(),
+        stride: 12,
+        indices: Vec::new(),
+        mats: Vec::new(),
+    };
+    for piece in 0..BOXES {
+        let at = [(piece % 8) as f32 * 1.5, (piece / 8) as f32 * 1.5, 0.0];
+        for face in 0..6 {
+            let (axis, side) = (face / 2, face % 2);
+            let base = mesh.positions.len() as u32;
+            for i in 0..=N {
+                for j in 0..=N {
+                    let mut p = at;
+                    p[axis] += side as f32;
+                    p[(axis + 1) % 3] += i as f32 / N as f32;
+                    p[(axis + 2) % 3] += j as f32 / N as f32;
+                    mesh.positions.push(p);
+                }
+            }
+            for i in 0..N {
+                for j in 0..N {
+                    let a = base + i * (N + 1) + j;
+                    let (b, c, d) = (a + N + 1, a + N + 2, a + 1);
+                    mesh.indices.extend(if side == 1 { [a, b, c, a, c, d] } else { [a, c, b, a, d, c] });
+                }
+            }
+        }
+    }
+    mesh.attributes = attrs(&mesh.positions);
+    let dag = build_dag(&mesh.input()).unwrap();
+    let cut: usize = dag
+        .clusters
+        .iter()
+        .filter(|c| c.self_error <= 1e-3 && c.parent_error > 1e-3)
+        .map(|c| c.tris.len())
+        .sum();
+    println!("{cut} of {} triangles at a thousandth of a box", mesh.tri_count());
+    assert!(cut <= BOXES * 12 * 5 / 4, "{cut} triangles for {BOXES} boxes");
+}

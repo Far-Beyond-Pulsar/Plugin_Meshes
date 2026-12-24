@@ -619,6 +619,11 @@ fn build_mesh(rig: &ImportedRig, bone_ids: &[String], skeleton: SkeletonId) -> S
         })
         .collect();
     mesh.lods = lods;
+    // A source with levels of its own keeps those.
+    if let [finest] = &mesh.lods[..] {
+        let simpler = super::simpler::levels(finest, &mesh.joints);
+        mesh.lods.extend(simpler);
+    }
     mesh
 }
 

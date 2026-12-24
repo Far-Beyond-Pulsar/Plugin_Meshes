@@ -4,6 +4,7 @@
 //! and Helio's GPU-driven rendering pipeline. It handles conversion of CPU-side
 //! scene data to GPU buffers while maintaining performance standards.
 
+mod bvh;
 mod camera_converter;
 mod ies;
 mod light_converter;
@@ -28,8 +29,8 @@ pub use material_converter::{
 };
 pub use mesh_converter::{convert_primitive, convert_vertex};
 pub use rig_converter::{
-    extract_rigs, unrigged_animations, ImportedBone, ImportedClip, ImportedInterpolation, ImportedJoint, ImportedKey,
-    ImportedLod, ImportedRig, ImportedTrack, RigSection, RigVertex,
+    extract_rigs, unrigged_animations, ImportedBone, ImportedClip, ImportedInterpolation,
+    ImportedJoint, ImportedKey, ImportedLod, ImportedRig, ImportedTrack, RigSection, RigVertex,
 };
 pub use scene_converter::{
     convert_scene, ConvertedMesh, ConvertedMeshSection, ConvertedScene, ConvertedSectionedMesh,
@@ -200,13 +201,7 @@ pub fn load_scene_file_with_config<P: AsRef<Path>>(
     );
     log::info!("Detected extension: {}", extension);
 
-    // Create SolidRS registry and register loaders
-    let mut registry = solid_rs::registry::Registry::new();
-    registry.register_loader(solid_fbx::FbxLoader);
-    registry.register_loader(solid_gltf::GltfLoader);
-    registry.register_loader(solid_obj::ObjLoader);
-    registry.register_loader(solid_usd::UsdLoader); // supports usda/usdc/usdz
-    registry.register_loader(solid_unreal::UnrealLoader); // supports uasset/umap
+    let registry = import_registry();
 
     // Load the scene
     // A glTF names its `.bin` and textures relative to the file. `load_file`
@@ -237,8 +232,7 @@ pub fn load_scene_file_with_config<P: AsRef<Path>>(
     convert_scene(&solid_scene, &base_dir, &config)
 }
 
-/// Build the loader registry used for asset import (shared by the configured and
-/// unconfigured load paths).
+/// The formats a source can have, whichever way it is loaded.
 fn import_registry() -> solid_rs::registry::Registry {
     let mut registry = solid_rs::registry::Registry::new();
     registry.register_loader(solid_fbx::FbxLoader);
@@ -246,6 +240,7 @@ fn import_registry() -> solid_rs::registry::Registry {
     registry.register_loader(solid_obj::ObjLoader);
     registry.register_loader(solid_usd::UsdLoader); // supports usda/usdc/usdz
     registry.register_loader(solid_unreal::UnrealLoader); // supports uasset/umap
+    registry.register_loader(bvh::BvhLoader);
     registry
 }
 
@@ -280,10 +275,7 @@ pub fn load_scene_file_with_values<P: AsRef<Path>>(
     // A glTF names its `.bin` and textures relative to the file, and
     // configured loading passes no base directory. The engine-package loader reads
     // options of its own, which only configured loading hands it.
-    let solid_scene = if matches!(
-        extension.to_ascii_lowercase().as_str(),
-        "uasset" | "umap"
-    ) {
+    let solid_scene = if matches!(extension.to_ascii_lowercase().as_str(), "uasset" | "umap") {
         registry.load_file_configured(path, values)
     } else {
         let mut options = values.to_load_options();
@@ -336,13 +328,7 @@ pub fn load_scene_bytes_with_config(
         config.flip_uv_y
     );
 
-    let mut registry = solid_rs::registry::Registry::new();
-    registry.register_loader(solid_fbx::FbxLoader);
-    registry.register_loader(solid_gltf::GltfLoader);
-    registry.register_loader(solid_obj::ObjLoader);
-    registry.register_loader(solid_usd::UsdLoader);
-    registry.register_loader(solid_unreal::UnrealLoader);
-
+    let registry = import_registry();
     let mut options = solid_rs::traits::LoadOptions::default();
     options.base_dir = base_dir.map(Path::to_path_buf);
 

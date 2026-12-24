@@ -1,9 +1,11 @@
-//! Every drawer's WGSL reads its draw slot at `helio_mesh_api::DRAW_SLOT_LOCATION`.
+//! Every drawer's WGSL reads its draw slot at `helio_mesh_api::DRAW_SLOT_LOCATION`
+//! and its pool vertex at `helio_mesh_api::DRAW_VERTEX_LOCATION`.
 
 mod tests {
     /// Every GPU-driven vertex shader takes its slot from the vertex buffer,
-    /// not `@builtin(instance_index)`, which ignores `first_instance` in
-    /// DX12 indirect draws. Drawers outside this repo check their own
+    /// and its pool vertex too: `@builtin(instance_index)` ignores
+    /// `first_instance` in DX12 indirect draws, `@builtin(vertex_index)`
+    /// ignores `base_vertex`. Drawers outside this repo check their own
     /// shaders against [`helio_mesh_api::draw_slots::DRAW_SLOT_LOCATION`].
     #[test]
     fn gpu_driven_vertex_shaders_read_the_slot_attribute() {
@@ -27,10 +29,10 @@ mod tests {
                 include_str!("../../transparent/shaders/transparent.wgsl"),
             ),
         ];
-        let attribute = format!(
-            "@location({})",
-            helio_mesh_api::draw_slots::DRAW_SLOT_LOCATION
-        );
+        let slot = helio_mesh_api::draw_slots::DRAW_SLOT_LOCATION;
+        let vertex = helio_mesh_api::draw_slots::DRAW_VERTEX_LOCATION;
+        let slot = format!("@location({slot})");
+        let vertex = format!("@location({vertex})");
         for (name, source) in sources {
             let code: String = source
                 .lines()
@@ -42,9 +44,12 @@ mod tests {
                 "{name}: reads @builtin(instance_index)"
             );
             assert!(
-                code.contains(&attribute),
-                "{name}: has no {attribute} slot input"
+                !code.contains("builtin(vertex_index)"),
+                "{name}: reads @builtin(vertex_index)"
             );
+            for attribute in [&slot, &vertex] {
+                assert!(code.contains(attribute), "{name}: has no {attribute} input");
+            }
         }
     }
 }

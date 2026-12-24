@@ -162,6 +162,7 @@ fn leaf_opacity_casts_identical_cutout_shadows_from_both_sides() {
                         ],
                     }),
                     Some(helio_mesh_api::DRAW_SLOT_LAYOUT),
+                    Some(helio_mesh_api::DRAW_VERTEX_LAYOUT),
                 ],
             },
             fragment: Some(wgpu::FragmentState {
@@ -208,6 +209,7 @@ fn leaf_opacity_casts_identical_cutout_shadows_from_both_sides() {
             contents: &[0; 4],
             usage: wgpu::BufferUsages::VERTEX,
         });
+        let numbers = helio_mesh_api::identity_buffer(&device, "numbers", 4);
         for indices in [[0u32, 1, 2, 0, 2, 3], [2u32, 1, 0, 3, 2, 0]] {
             let indices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: None,
@@ -253,6 +255,7 @@ fn leaf_opacity_casts_identical_cutout_shadows_from_both_sides() {
                 pass.set_bind_group(1, &group1, &[]);
                 pass.set_vertex_buffer(0, vertices.slice(..));
                 pass.set_vertex_buffer(1, slots.slice(..));
+                pass.set_vertex_buffer(2, numbers.slice(..));
                 pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..6, 0, 0..1);
             }

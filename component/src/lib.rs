@@ -213,7 +213,12 @@ pub fn mesh_hit(
     }
     let posed = skinned
         .into_iter()
-        .filter_map(|(_, mesh)| mesh.raycast_posed(origin, direction))
+        .filter_map(|(instance, mesh)| {
+            let shared = world
+                .get::<components::ShownShared>(instance)
+                .and_then(|shown| components::shared_palette(world, mesh, &shown.0));
+            mesh.raycast_posed(shared.as_deref(), origin, direction)
+        })
         .min_by(f32::total_cmp);
     let in_memory = meshes.iter().all(mesh_spatial::RayMesh::in_memory);
     let test = move || {

@@ -9,7 +9,7 @@
 #[path = "../../../test-support/fxc.rs"]
 mod fxc;
 
-use helio_pass_transparent::{SurfaceShadows, SurroundingLight};
+use helio_pass_transparent::{MediumDetail, SurfaceShadows, SurroundingLight};
 
 const GRAPH: &str = "/*RADIANT_GRAPH_DECLARATIONS*/\nfn graph_tint() -> vec3<f32> { return vec3<f32>(0.5, 0.7, 1.0); }\n/*RADIANT_GRAPH_BODY*/\nalbedo = vec4<f32>(graph_tint(), 0.4);\nalpha = 0.4;\nmaterial_graph_transmission = 0.5;\n";
 
@@ -32,7 +32,10 @@ fn transparent_programs_compile_under_fxc() {
         ),
     ];
     let lamps = helio_light_api::ForwardLampModel::Full;
-    for shadows in [SurfaceShadows::None, SurfaceShadows::Maps] {
+    for (shadows, medium) in [
+        (SurfaceShadows::None, MediumDetail::Grid),
+        (SurfaceShadows::Maps, MediumDetail::Front),
+    ] {
         for graph in ["", GRAPH] {
             // The expanded tier: the binding-array tier's texture array needs
             // wgpu's register assignment, which naga's fake bindings (one
@@ -55,6 +58,7 @@ fn transparent_programs_compile_under_fxc() {
                             shadows,
                             lamps,
                             SurroundingLight::Probes,
+                            medium,
                             binding,
                         ),
                         graph,

@@ -8,7 +8,7 @@
 use helio_light_api::ForwardLampModel;
 use helio_mats::{ProgramRole, RadiantTemplateRegistry};
 use helio_pass_transparent::{
-    program_snippets, shadowed_program, SurfaceShadows, SurroundingLight,
+    program_snippets, shadowed_program, MediumDetail, SurfaceShadows, SurroundingLight,
 };
 
 fn validate(name: &str, source: &str) {
@@ -40,15 +40,16 @@ fn the_transparent_program_composes_with_every_template_and_validates() {
     ] {
         registry.register_str(name, source.to_string());
     }
+    use MediumDetail::{Front, Grid};
     use SurroundingLight::{Probes, Sky};
-    for (shadows, lamps, surroundings) in [
-        (SurfaceShadows::None, ForwardLampModel::Point, Sky),
-        (SurfaceShadows::None, ForwardLampModel::Full, Sky),
-        (SurfaceShadows::Maps, ForwardLampModel::Point, Probes),
-        (SurfaceShadows::Maps, ForwardLampModel::Full, Sky),
-        (SurfaceShadows::Maps, ForwardLampModel::Full, Probes),
-        (SurfaceShadows::Rays, ForwardLampModel::Full, Sky),
-        (SurfaceShadows::Rays, ForwardLampModel::Full, Probes),
+    for (shadows, lamps, surroundings, medium) in [
+        (SurfaceShadows::None, ForwardLampModel::Point, Sky, Grid),
+        (SurfaceShadows::None, ForwardLampModel::Full, Sky, Grid),
+        (SurfaceShadows::Maps, ForwardLampModel::Point, Probes, Front),
+        (SurfaceShadows::Maps, ForwardLampModel::Full, Sky, Grid),
+        (SurfaceShadows::Maps, ForwardLampModel::Full, Probes, Front),
+        (SurfaceShadows::Rays, ForwardLampModel::Full, Sky, Front),
+        (SurfaceShadows::Rays, ForwardLampModel::Full, Probes, Front),
     ] {
         let snippets = program_snippets(shadows, lamps);
         for role in [ProgramRole::Shading, ProgramRole::Feedback] {
@@ -72,7 +73,7 @@ fn the_transparent_program_composes_with_every_template_and_validates() {
                         };
                         let source = helio_mats::compose_program(
                             template,
-                            &shadowed_program(shadows, lamps, surroundings, binding),
+                            &shadowed_program(shadows, lamps, surroundings, medium, binding),
                             graph,
                             &snippets,
                             binding,
@@ -85,7 +86,7 @@ fn the_transparent_program_composes_with_every_template_and_validates() {
                         );
                         validate(
                             &format!(
-                                "transparent {role:?} / {} shadows {shadows:?} lamps {lamps:?} light {surroundings:?} {mode:?} graph {graph}",
+                                "transparent {role:?} / {} shadows {shadows:?} lamps {lamps:?} light {surroundings:?} medium {medium:?} {mode:?} graph {graph}",
                                 template.name,
                             ),
                             &source,

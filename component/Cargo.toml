@@ -15,7 +15,6 @@ default = ["gpu"]
 # geometry, impostors, plants). A dedicated server builds the components and the
 # mesh files' geometry without it: colliders are made from them.
 gpu = [
-    "dep:rayon",
     "dep:bcdec_rs",
     "dep:helio",
     "dep:helio-core",
@@ -38,6 +37,7 @@ gpu = [
     "dep:helio-vg-format",
     "dep:helio-vg-stream",
     "dep:helio-vg-build",
+    "dep:meshopt",
     "dep:helio-clade-format",
     "dep:asset_import",
     "dep:image",
@@ -66,8 +66,10 @@ required-features = ["gpu"]
 engine_backend = { path = "../../../../crates/core/engine_backend", default-features = false }
 # The engine's shared pieces: the asset seams, images, movability.
 helio_component = { workspace = true }
-# Block compression of impostor atlases, a strip of rows a worker.
-rayon = { version = "1", optional = true }
+# A crowd's poses and the strips of an impostor atlas, shared among workers.
+rayon = "1"
+# Tables of entities that a crowd reads by the ten thousand a frame.
+rustc-hash = "2"
 # Decoding the one coarse level of a block-compressed atlas for its mean look (impostor_mean_reduce).
 bcdec_rs = { version = "0.2", optional = true }
 helio = { workspace = true, optional = true }
@@ -94,6 +96,8 @@ helio-pass-vg = { workspace = true, optional = true }
 helio-vg-format = { workspace = true, optional = true }
 helio-vg-stream = { workspace = true, optional = true }
 helio-vg-build = { workspace = true, optional = true }
+# The simpler levels of an imported skinned mesh (`import::simpler`).
+meshopt = { version = "=0.7.0", optional = true }
 # Clade: the cooked file (read by the store) and, preparing, the cook (`clade_prepare`).
 helio-clade-format = { workspace = true, optional = true }
 helio-clade-build = { workspace = true, optional = true }

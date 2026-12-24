@@ -46,7 +46,7 @@ pub mod depth_material;
 use helio_mats::radiant::RadiantShaderKey;
 use helio_mesh_api::{
     multi_draw_indexed_indirect, CulledBatchFrameData, DrawSlots, ObjectBatchFrameData,
-    DRAW_SLOT_LAYOUT,
+    DRAW_SLOT_LAYOUT, DRAW_VERTEX_LAYOUT,
 };
 
 /// Debug mode id of the wireframe view (needs `POLYGON_MODE_LINE`).
@@ -539,6 +539,7 @@ impl RenderPass for GBufferPass {
             helio_light_api::SCENE_LIGHTS.name(),
             helio_mesh_api::SKIN_CACHE_ROWS.name(),
             helio_mesh_api::SKIN_CACHE.name(),
+            helio_mesh_api::MESH_POOL_VERTICES.name(),
             helio_mesh_api::MESH_CUT_AWAY.name(),
         ];
         LIST
@@ -1235,6 +1236,7 @@ impl RenderPass for GBufferPass {
                 .draw_slots
                 .buffer(&ctx.device, DrawSlots::len_of(compacted_indices.size(), 4))
                 .clone();
+            let numbers = helio_mesh_api::draw_vertices(ctx.scene_buffers, &slots).clone();
 
             let mut pass = ctx.render_cmds().unwrap();
             pass.set_bind_group(0, self.bind_group_0.as_ref().unwrap(), &[]);
@@ -1257,6 +1259,7 @@ impl RenderPass for GBufferPass {
             }
             pass.set_vertex_buffer(0, vertices.slice(..));
             pass.set_vertex_buffer(1, slots.slice(..));
+            pass.set_vertex_buffer(2, numbers.slice(..));
             pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
 
             // One draw per material segment, at its fixed offset with this
@@ -1535,14 +1538,7 @@ impl GBufferPass {
                     material_binding,
                     role,
                 );
-                // Runtime-generated WGSL (template + material graph + webgpu
-                // fixups): there is no source file to watch, so it cannot go
-                // through `helio_core::shader::module`'s registered path.
-                #[allow(clippy::disallowed_methods)]
-                let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("GBuffer Shader"),
-                    source: wgpu::ShaderSource::Wgsl(source.into()),
-                });
+                let module = helio_core::shader::module(device, "GBuffer Shader", &source);
                 helio_core::shader::create_render_pipeline_deferred(
                     device,
                     wgpu::RenderPipelineDescriptor {
@@ -1568,6 +1564,7 @@ impl GBufferPass {
                                     attributes: &helio_mesh_api::PackedVertex::ATTRIBUTES,
                                 }),
                                 Some(crate::DRAW_SLOT_LAYOUT),
+                                Some(crate::DRAW_VERTEX_LAYOUT),
                             ],
                         },
                         fragment: Some(wgpu::FragmentState {

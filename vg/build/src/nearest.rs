@@ -246,6 +246,9 @@ impl TriSet {
                 if d2 <= limit * limit {
                     let at = i as usize * LEAF;
                     limit = leaf(&self.sorted[at..(at + LEAF).min(self.sorted.len())]);
+                    if limit < 0.0 {
+                        return;
+                    }
                 }
             }
         }
@@ -315,40 +318,17 @@ impl TriSet {
     }
 
     /// Triangles that may be the nearest of some point of triangle `t`, none
-    /// of whose points is farther than `reach` from the set.
-    pub fn around(&self, t: &[V3; 3], reach: f32, stack: &mut Stack, out: &mut Vec<u32>) {
+    /// of whose points is farther than `reach` from the set; false when there
+    /// are more than `most`.
+    pub fn around(&self, t: &[V3; 3], reach: f32, most: usize, stack: &mut Stack, out: &mut Vec<u32>) -> bool {
         out.clear();
         let (lo, hi) = bounds(t);
         let limit = self.loose(reach);
         self.visit(lo, hi, limit, stack, |leaf| {
             out.extend(leaf.iter().filter(|(s, _)| apart2(s, lo, hi) <= limit * limit).map(|x| x.1));
-            limit
+            if out.len() > most { -1.0 } else { limit }
         });
-    }
-
-    /// Those of `ids` that [`Self::around`] finds around `t`.
-    pub fn keep_around(&self, t: &[V3; 3], reach: f32, ids: &[u32], out: &mut Vec<u32>) {
-        let (lo, hi) = bounds(t);
-        let limit = self.loose(reach);
-        let near = |i: &u32| apart2(&self.tris[*i as usize], lo, hi) <= limit * limit;
-        out.extend(ids.iter().copied().filter(near));
-    }
-
-    /// The triangles with a corner exactly at `v`, ascending.
-    pub fn fan(&self, v: V3, stack: &mut Stack, out: &mut Vec<u32>) {
-        out.clear();
-        let bits = v.map(f32::to_bits);
-        self.visit(v, v, 0.0, stack, |leaf| {
-            for (t, i) in leaf {
-                for p in t {
-                    if p.map(f32::to_bits) == bits {
-                        out.push(*i);
-                    }
-                }
-            }
-            0.0
-        });
-        out.sort_unstable();
+        out.len() <= most
     }
 }
 

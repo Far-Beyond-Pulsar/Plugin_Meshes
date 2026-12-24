@@ -179,6 +179,13 @@ pub const SKIN_CACHE: helio_core::BufferContract<SkinnedVertex> =
 pub const SKIN_CACHE_ROWS: helio_core::BufferContract<SkinCacheRow> =
     helio_core::BufferContract::new("skin_cache_rows");
 
+/// The numbers of the mesh pool's vertices, `[0, 1, 2, …]` up to the end of the
+/// last mesh the skin cache holds: what tells a drawer which vertex of the pool
+/// it shades (`draw_slots`, [`crate::draw_vertices`]). A vertex past the end
+/// belongs to no skinned mesh, and what is read for it is not used.
+pub const MESH_POOL_VERTICES: helio_core::BufferContract<u32> =
+    helio_core::BufferContract::new("mesh_pool_vertices");
+
 /// The head of [`SKIN_SHADOW_REACH`], one row long (WGSL `SkinReach`,
 /// `//!use mesh_skin_reach`).
 #[repr(C)]

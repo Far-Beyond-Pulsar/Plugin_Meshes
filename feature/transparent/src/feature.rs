@@ -48,6 +48,7 @@ impl Feature for TransparentDrawers {
         registrar.consumes(helio_light_api::SCENE_LIGHTS);
         registrar.consumes(helio_mesh_api::SKIN_CACHE_ROWS);
         registrar.consumes(helio_mesh_api::SKIN_CACHE);
+        registrar.consumes(helio_mesh_api::MESH_POOL_VERTICES);
         registrar.node(
             pass_node(
                 "transparent",
@@ -55,7 +56,8 @@ impl Feature for TransparentDrawers {
                 "Passes: Post",
                 "Accumulates transparent meshes with weighted blended order-independent transparency: their radiance, the coloured share of the scene behind they let through, and where glass refracts it.",
                 |build| {
-                    let media = media::current(build.env);
+                    let medium = media::current(build.env);
+                    let front = media::front(build.env);
                     let pass = TransparentPass::new(build.env.device, build.env.scene_format())
                         .with_specular_aa(specular_aa(build.env))
                         .with_settings(transparency(build.env))
@@ -72,7 +74,7 @@ impl Feature for TransparentDrawers {
                         .copied()
                         .unwrap_or_default();
                     let pass = pass
-                        .with_media(media)
+                        .with_media(build.env.device, medium, front)
                         .with_lamps(helio_light_api::ForwardLamps::of(build.env));
                     let pass = if helio_light_api::shadows_traced(build.env) {
                         pass.with_traced_shadows(build.env.device, build.env.queue)

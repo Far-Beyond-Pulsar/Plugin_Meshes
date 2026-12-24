@@ -66,13 +66,13 @@ struct VsOut {
 @vertex
 fn vs_main(
     @location(0)             position: vec3<f32>,
-    @builtin(vertex_index)    vertex_index: u32,
+    @location(14)    pool_vertex: u32,
     // Per-instance vertex data, offset by the indirect draw's `first_instance`
     // on every backend (`helio_mesh_api::draw_slots`).
     @location(15)            slot:     u32,
 ) -> VsOut {
     let inst  = instances[slot];
-    let local_position = mesh_skinned_position(inst, position, vertex_index);
+    let local_position = mesh_skinned_position(inst, position, pool_vertex);
     let space = coordinate_spaces[(inst.flags >> 8u) & 0xFFu];
     let world = space * (inst.transform * vec4<f32>(local_position, 1.0));
     var out: VsOut;
@@ -123,11 +123,11 @@ fn depth_mapping(m: mat4x4<f32>) -> vec3<f32> {
 @vertex
 fn vs_thickness(
     @location(0)             position: vec3<f32>,
-    @builtin(vertex_index)    vertex_index: u32,
+    @location(14)    pool_vertex: u32,
     @location(15)            slot:     u32,
 ) -> ThicknessOut {
     let inst  = instances[slot];
-    let local_position = mesh_skinned_position(inst, position, vertex_index);
+    let local_position = mesh_skinned_position(inst, position, pool_vertex);
     let to_world = coordinate_spaces[(inst.flags >> 8u) & 0xFFu] * inst.transform;
     let world = to_world * vec4<f32>(local_position, 1.0);
     let m = shadow_matrices[face.value].mat;

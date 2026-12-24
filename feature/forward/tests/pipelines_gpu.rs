@@ -73,6 +73,7 @@ fn both_roles_create_their_pipelines_at_baseline_limits() {
                         attributes: &helio_mesh_api::PackedVertex::ATTRIBUTES,
                     }),
                     Some(helio_mesh_api::DRAW_SLOT_LAYOUT),
+                    Some(helio_mesh_api::DRAW_VERTEX_LAYOUT),
                 ],
             },
             fragment: Some(wgpu::FragmentState {
