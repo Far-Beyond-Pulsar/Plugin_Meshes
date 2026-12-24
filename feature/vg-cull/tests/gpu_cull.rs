@@ -3298,6 +3298,7 @@ fn in_a_still_view_the_early_phase_hides_what_arrived_surfaces_cover() {
             format,
             usage: usage | wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         })
     };
     let color = target(wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureUsages::empty());
