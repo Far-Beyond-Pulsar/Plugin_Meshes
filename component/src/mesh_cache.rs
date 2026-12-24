@@ -180,9 +180,13 @@ impl MeshLocalBounds {
     }
 
     pub fn from_vertices(vertices: &[PackedVertex]) -> Option<Self> {
-        let mut bounds = Self::EMPTY;
-        for vertex in vertices {
-            let p = vertex.position;
+        Self::EMPTY.with(vertices.iter().map(|vertex| vertex.position))
+    }
+
+    /// These bounds grown to hold `positions`; `None` when one is not finite.
+    fn with(self, positions: impl Iterator<Item = [f32; 3]>) -> Option<Self> {
+        let mut bounds = self;
+        for p in positions {
             if !p.iter().all(|v| v.is_finite()) {
                 return None;
             }
@@ -504,6 +508,35 @@ pub fn read_asset_settings(path: &Path) -> MeshAssetSettings {
 
 fn read_asset_settings_inner(path: &Path) -> Option<MeshAssetSettings> {
     read_metadata(path).map(|(_, _, settings)| settings)
+}
+
+/// The local bounds of a native `.mesh` file, without loading it: v5 and later
+/// state them in the header, and an older file's vertices are read through once.
+/// `None` for another format or a broken file.
+pub fn read_local_bounds(path: &Path) -> Option<MeshLocalBounds> {
+    use std::io::{Read, Seek};
+    let mut file = engine_fs::virtual_fs::open_read(path).ok()?;
+    let layout = file::Layout::read(&mut *file)?;
+    if let Some(bounds) = layout.bounds {
+        return Some(bounds);
+    }
+    file.seek(std::io::SeekFrom::Start(layout.vertex_start))
+        .ok()?;
+    let mut left = layout.vertices;
+    let mut chunk = vec![0u8; left.min(VERTEX_CHUNK) * DISK_VERTEX_BYTES];
+    let mut bounds = MeshLocalBounds::EMPTY;
+    while left > 0 {
+        let now = left.min(VERTEX_CHUNK);
+        let bytes = &mut chunk[..now * DISK_VERTEX_BYTES];
+        file.read_exact(bytes).ok()?;
+        bounds = bounds.with(
+            bytes
+                .chunks_exact(DISK_VERTEX_BYTES)
+                .map(|vertex| bytemuck::pod_read_unaligned::<DiskVertex>(vertex).position),
+        )?;
+        left -= now;
+    }
+    Some(bounds)
 }
 
 fn unpack_snorm4x8(packed: u32) -> [f32; 3] {
