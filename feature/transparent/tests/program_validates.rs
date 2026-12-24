@@ -6,7 +6,7 @@
 
 use helio_light_api::ForwardLampModel;
 use helio_mats::{ProgramRole, RadiantTemplateRegistry};
-use helio_pass_transparent::{program_snippets, shadowed_program, SurfaceShadows};
+use helio_pass_transparent::{program_snippets, shadowed_program, MediumDetail, SurfaceShadows};
 
 fn validate(name: &str, source: &str) {
     let module = naga::front::wgsl::parse_str(source)
@@ -33,12 +33,14 @@ fn the_transparent_program_composes_with_every_template_and_validates() {
     ] {
         registry.register_str(name, source.to_string());
     }
-    for (shadows, lamps) in [
-        (SurfaceShadows::None, ForwardLampModel::Point),
-        (SurfaceShadows::None, ForwardLampModel::Full),
-        (SurfaceShadows::Maps, ForwardLampModel::Point),
-        (SurfaceShadows::Maps, ForwardLampModel::Full),
-        (SurfaceShadows::Rays, ForwardLampModel::Full),
+    use MediumDetail::{Front, Grid};
+    for (shadows, lamps, medium) in [
+        (SurfaceShadows::None, ForwardLampModel::Point, Grid),
+        (SurfaceShadows::None, ForwardLampModel::Full, Grid),
+        (SurfaceShadows::Maps, ForwardLampModel::Point, Front),
+        (SurfaceShadows::Maps, ForwardLampModel::Full, Grid),
+        (SurfaceShadows::Maps, ForwardLampModel::Full, Front),
+        (SurfaceShadows::Rays, ForwardLampModel::Full, Front),
     ] {
         let snippets = program_snippets(shadows, lamps);
         for role in [ProgramRole::Shading, ProgramRole::Feedback] {
@@ -58,7 +60,7 @@ fn the_transparent_program_composes_with_every_template_and_validates() {
                         };
                         let source = helio_mats::compose_program(
                             template,
-                            &shadowed_program(shadows, lamps, binding),
+                            &shadowed_program(shadows, lamps, medium, binding),
                             graph,
                             &snippets,
                             binding,
@@ -66,7 +68,7 @@ fn the_transparent_program_composes_with_every_template_and_validates() {
                         );
                         validate(
                             &format!(
-                                "transparent {role:?} / {} shadows {shadows:?} lamps {lamps:?} graph {} {mode:?}",
+                                "transparent {role:?} / {} shadows {shadows:?} lamps {lamps:?} medium {medium:?} graph {} {mode:?}",
                                 template.name,
                                 !graph.is_empty()
                             ),
