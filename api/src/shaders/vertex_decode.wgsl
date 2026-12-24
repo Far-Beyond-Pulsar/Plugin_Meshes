@@ -3,7 +3,7 @@
 // `vertices: array<u32>` (`helio_mesh_api::MESH_VERTICES`).
 
 // `helio_mesh_api::PackedVertex` in `u32` words: position (words 0-2), UV0
-// (3-4), UV1 (5, unorm16x2), the snorm8x4 normal (6) and tangent (7), whose
+// (3-4), UV1 (5, float16x2), the snorm8x4 normal (6) and tangent (7), whose
 // w is the bitangent's sign.
 const MESH_VERTEX_WORDS: u32 = 8u;
 

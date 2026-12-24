@@ -161,9 +161,12 @@ fn bound_rect(b: VgBound, vp: mat4x4<f32>) -> VgRect {
 
 // Whether the depth pyramid `hiz` (farthest depth; the last texel of a level
 // covers the odd rest of the one below) hides everything behind `r`: the
-// farthest depth of the pixels the rectangle touches is nearer than it. Read at
-// the finest level where those pixels are two texels a side at most, addressed
-// by pixel, so it holds at any size of screen.
+// farthest depth of the pixels the rectangle touches is nearer than it. Read
+// first at the finest level where those pixels are two texels a side at most,
+// and where that does not hide it, two levels finer: at most eight texels a side,
+// up to the first that shows it. A coarse texel holds the farthest depth of all it
+// covers, so one gap beside the rectangle keeps what is behind a trunk or a crown.
+// Addressed by pixel, so it holds at any size of screen.
 fn hiz_hides(hiz: texture_2d<f32>, r: VgRect) -> bool {
     if !r.ok { return false; }
     let size = vec2<i32>(textureDimensions(hiz, 0));
@@ -181,14 +184,26 @@ fn hiz_hides(hiz: texture_2d<f32>, r: VgRect) -> bool {
         if all((hi >> finer) - (lo >> finer) <= vec2<i32>(1)) { mip -= 1u; }
     }
     if mip >= textureNumLevels(hiz) { return false; }
-    let last = max(size >> vec2<u32>(mip), vec2<i32>(1)) - 1;
-    let a = min(lo >> vec2<u32>(mip), last);
-    let b = min(hi >> vec2<u32>(mip), last);
-    let level = i32(mip);
-    let farthest = helio_depth_farthest(
-        helio_depth_farthest(textureLoad(hiz, a, level).r, textureLoad(hiz, vec2<i32>(b.x, a.y), level).r),
-        helio_depth_farthest(textureLoad(hiz, vec2<i32>(a.x, b.y), level).r, textureLoad(hiz, b, level).r));
-    return helio_hiz_occludes(farthest, r.near_z);
+    if hiz_level_hides(hiz, lo, hi, mip, r.near_z) { return true; }
+    return mip > 0u && hiz_level_hides(hiz, lo, hi, mip - min(mip, HIZ_FINER_LEVELS), r.near_z);
+}
+
+// How many levels finer than its first look `hiz_hides` looks again: 2, so four
+// times as many texels a side.
+const HIZ_FINER_LEVELS: u32 = 2u;
+
+// Whether every texel of `level` that the pixels `lo ..= hi` touch is nearer
+// than `near_z`. `hiz_hides` picks the level, so there are eight a side at most.
+fn hiz_level_hides(hiz: texture_2d<f32>, lo: vec2<i32>, hi: vec2<i32>, level: u32, near_z: f32) -> bool {
+    let last = max(vec2<i32>(textureDimensions(hiz, 0)) >> vec2<u32>(level), vec2<i32>(1)) - 1;
+    let a = min(lo >> vec2<u32>(level), last);
+    let b = min(hi >> vec2<u32>(level), last);
+    for (var y = a.y; y <= b.y; y++) {
+        for (var x = a.x; x <= b.x; x++) {
+            if !helio_hiz_occludes(textureLoad(hiz, vec2<i32>(x, y), i32(level)).r, near_z) { return false; }
+        }
+    }
+    return true;
 }
 
 // The most pixels a world unit inside the bound covers on the screen, whatever

@@ -22,6 +22,28 @@ pub fn supports_int64_atomics(features: wgpu::Features) -> bool {
     features.contains(optional_features())
 }
 
+/// What of a phase is timed apart ([`VgRasterTimer`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VgRasterStage {
+    /// The hardware raster of one-sided surfaces.
+    Hardware,
+    /// Of two-sided ones without a cut-out.
+    HardwareTwoSided,
+    /// Of cut-outs.
+    HardwareCutOut,
+    /// The compute raster of one-sided surfaces (or the tiled fallback).
+    Compute,
+    /// Of two-sided surfaces and cut-outs.
+    ComputeCutOut,
+}
+
+impl VgRasterStage {
+    const HARDWARE: [Self; 3] = [Self::Hardware, Self::HardwareTwoSided, Self::HardwareCutOut];
+}
+
+/// Called outside any pass when a stage begins (`true`) and ends.
+pub type VgRasterTimer<'t> = &'t mut dyn FnMut(&mut CommandRecorder<'_>, VgRasterStage, bool);
+
 #[derive(Clone, Debug)]
 pub struct VgRasterConfig {
     /// Cull back faces in Tier 1 and Tier 2. Double-sided materials would need
@@ -47,12 +69,16 @@ pub struct VgRasterConfig {
     /// The impostor switch the run dissolves its instances at
     /// (`vg_dissolved`); a zero `dissolve_band` dissolves nothing.
     pub impostor_switch: helio_mesh_api::ImpostorSwitch,
+    /// The run's object rows carry a dissolve level of their own
+    /// (`helio_mesh_api::INSTANCE_FLAG_SET`).
+    pub row_dissolve: bool,
 }
 
 impl Default for VgRasterConfig {
     fn default() -> Self {
         Self {
             cull_back: true,
+            row_dissolve: false,
             tile_bin_cap: 1024,
             force_tile_fallback: false,
             clip: false,
@@ -101,8 +127,8 @@ pub struct VgRasterInputs<'a> {
     /// build the same context from the object rows
     /// (`helio_vg_format::instance_context_wgsl`).
     pub contexts: Option<&'a wgpu::Buffer>,
-    /// 4 x `DrawIndirectArgs` (one per `abi::HW_BIN_CAPS`), at this byte offset,
-    /// each with `first_instance` 0.
+    /// `abi::HW_DRAWS` x `DrawIndirectArgs`, at this byte offset, each with
+    /// `first_instance` 0.
     pub hw_indirect: &'a wgpu::Buffer,
     pub hw_indirect_offset: u64,
     /// The hardware bins' `{first, count}` (bin `b`'s at `hw_ranges_offset + b * 8`; the
@@ -121,8 +147,8 @@ pub struct VgRasterInputs<'a> {
     /// `DispatchIndirect` args for the software clusters `{min(n, 32768), ceil(n / 32768), 1}` (`abi::sw_dispatch_args`).
     pub sw_dispatch: &'a wgpu::Buffer,
     pub sw_dispatch_offset: u64,
-    /// Alpha-masked clusters (bins 5 and 6 of the cull). `None` records nothing
-    /// for them; the opaque tiers are identical either way.
+    /// What cut-out clusters need (and the software raster of two-sided ones).
+    /// `None` records nothing for them; the other draws are identical either way.
     pub masked: Option<VgMaskedInputs<'a>>,
     /// The chains a run drawn through another space clips to
     /// ([`VgRasterConfig::chain_clip`]); such a run records nothing without it.
@@ -149,12 +175,6 @@ pub struct VgMaskedInputs<'a> {
     pub materials: &'a wgpu::Buffer,
     /// Material texture metadata and the texture table.
     pub material_textures: helio_mats::MaterialTextureBindings<'a>,
-    /// Byte offset in `hw_indirect` of the masked hardware `DrawIndirectArgs`
-    /// (vertex count `3 * 128`, `first_instance` 0).
-    pub hw_indirect_offset: u64,
-    /// Byte offset in [`VgRasterInputs::hw_ranges`] of the masked hardware bin's
-    /// `{first, count}` (its draw's base, as for the opaque bins).
-    pub hw_ranges_offset: u64,
     /// Word offset in `sw_meta` of the masked software bin's `{first, count}`.
     pub sw_meta_offset_words: u32,
     /// Byte offset in `sw_dispatch` of the masked software `DispatchIndirect`.
@@ -397,9 +417,12 @@ fn module(device: &wgpu::Device, label: &str, src: String) -> wgpu::ShaderModule
 /// `VG_DISSOLVE` (`vg_bindings.wgsl`) for a pipeline whose kernel tests
 /// `vg_dissolved`: on only when the switch has a dissolve band, so a run
 /// without one compiles the test away.
-fn dissolve_constants(config: &VgRasterConfig) -> [(&'static str, f64); 1] {
+fn dissolve_constants(config: &VgRasterConfig) -> [(&'static str, f64); 2] {
     let on = config.impostor_switch.pixels > 0.0 && config.impostor_switch.dissolve_band > 0.0;
-    [("VG_DISSOLVE", if on { 1.0 } else { 0.0 })]
+    [
+        ("VG_DISSOLVE", if on { 1.0 } else { 0.0 }),
+        ("VG_ROW_DISSOLVE", if config.row_dissolve { 1.0 } else { 0.0 }),
+    ]
 }
 
 /// A software raster kernel: built without the zero-initialisation of workgroup
@@ -448,20 +471,19 @@ struct TileFallback {
 pub struct VgRaster {
     pub config: VgRasterConfig,
     hw: helio_core::shader::DeferredRender,
+    /// [`Self::hw`] without back-face culling.
+    hw_two_sided: helio_core::shader::DeferredRender,
     bgl0_vertex: wgpu::BindGroupLayout,
     bgl0_compute: wgpu::BindGroupLayout,
     sw64: Option<Sw64>,
     tile: Option<TileFallback>,
     binding: helio_mats::MaterialBindingConfig,
-    /// Built by a task started with the raster ([`Self::start_masked_compile`]);
-    /// empty until it lands.
-    /// `None` inside: the compile failed (reported), nothing masked draws.
-    masked: std::sync::Arc<std::sync::OnceLock<Option<MaskedPipelines>>>,
+    /// Built by a task ([`Self::start_masked_compile`]), one for every raster
+    /// that shares it ([`Self::share_masked`]).
+    masked: std::sync::Arc<MaskedSlot>,
     /// The run's owner draws classic until `masked` landed; without one the
     /// first masked draw waits for it.
     pub classic_while_compiling: bool,
-    /// Whether the masked compile was started ([`Self::start_masked_compile`]).
-    masked_started: std::sync::atomic::AtomicBool,
     /// What the masked pipelines' worker compile builds them on.
     device: wgpu::Device,
     /// The masked tiers' material groups (hardware, software): they hold the
@@ -484,6 +506,30 @@ struct MaskedPipelines {
     sw: Option<(helio_core::shader::DeferredCompute, wgpu::BindGroupLayout)>,
 }
 
+
+/// The masked pipelines of the runs of one renderer. They are long, and most runs
+/// need the same: built once a run, the instance sets waited seconds for a copy of
+/// what the frame's own run had.
+#[derive(Clone, Default)]
+pub struct VgMaskedShare(std::sync::Arc<std::sync::Mutex<Vec<(MaskedKey, std::sync::Arc<MaskedSlot>)>>>);
+
+/// What the masked pipelines of two rasters differ by.
+#[derive(Clone, Copy, PartialEq)]
+struct MaskedKey {
+    binding: helio_mats::MaterialBindingConfig,
+    clip: bool,
+    chain_clip: bool,
+    dissolve: [bool; 2],
+    software: bool,
+}
+
+#[derive(Default)]
+struct MaskedSlot {
+    started: std::sync::atomic::AtomicBool,
+    /// Empty until the compile lands; `None` inside: it failed (reported),
+    /// nothing masked draws.
+    built: std::sync::OnceLock<Option<MaskedPipelines>>,
+}
 
 /// What the masked pipelines are built from, owned by the task that builds them.
 struct MaskedSpec {
@@ -534,6 +580,7 @@ fn build_masked(device: &wgpu::Device, spec: &MaskedSpec) -> MaskedPipelines {
                         if spec.config.clip { 1.0 } else { 0.0 },
                     ),
                     dissolve_constants(&spec.config)[0],
+                    dissolve_constants(&spec.config)[1],
                 ],
                 ..Default::default()
             },
@@ -543,8 +590,8 @@ fn build_masked(device: &wgpu::Device, spec: &MaskedSpec) -> MaskedPipelines {
                 write_mask: wgpu::ColorWrites::RED,
             })],
         }),
-        // Two-sided foliage must keep its back faces: the fragment stage
-        // discards them for single-sided materials instead.
+        // One draw holds one-sided and two-sided cut-outs: the fragment stage
+        // discards the back faces of the one-sided.
         primitive: wgpu::PrimitiveState {
             topology: wgpu::PrimitiveTopology::TriangleList,
             cull_mode: None,
@@ -633,8 +680,8 @@ impl VgRaster {
         let hw_mod = module(device, "VG HW Raster", shaders::hw_raster_source(clip));
         let hw_layout =
             pipeline_layout_with_clip(device, "VG HW Raster PL", &[&bgl0_vertex], clip_render);
-        let hw = helio_core::shader::create_render_pipeline_deferred(device, wgpu::RenderPipelineDescriptor {
-            label: Some("VG HW Raster"),
+        let hw_pipeline = |label, cull_mode| helio_core::shader::create_render_pipeline_deferred(device, wgpu::RenderPipelineDescriptor {
+            label: Some(label),
             layout: Some(&hw_layout),
             vertex: wgpu::VertexState {
                 module: &hw_mod,
@@ -652,6 +699,7 @@ impl VgRaster {
                             if config.clip { 1.0 } else { 0.0 },
                         ),
                         dissolve_constants(&config)[0],
+                        dissolve_constants(&config)[1],
                     ],
                     ..Default::default()
                 },
@@ -663,7 +711,7 @@ impl VgRaster {
             }),
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: config.cull_back.then_some(wgpu::Face::Back),
+                cull_mode,
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
@@ -677,6 +725,8 @@ impl VgRaster {
             multiview_mask: None,
             cache: None,
         });
+        let hw = hw_pipeline("VG HW Raster", config.cull_back.then_some(wgpu::Face::Back));
+        let hw_two_sided = hw_pipeline("VG HW Raster Two-sided", None);
 
         // Tier 2.
         let (sw64, tile) = if int64 {
@@ -750,6 +800,7 @@ impl VgRaster {
         Self {
             config,
             hw,
+            hw_two_sided,
             bgl0_vertex,
             bgl0_compute,
             sw64,
@@ -757,7 +808,6 @@ impl VgRaster {
             binding: helio_mats::MaterialBindingConfig::for_device(device),
             masked: Default::default(),
             classic_while_compiling: false,
-            masked_started: Default::default(),
             device: device.clone(),
             hw_alpha: Default::default(),
             sw_alpha: Default::default(),
@@ -803,6 +853,23 @@ impl VgRaster {
         self.sw64.is_some()
     }
 
+    /// Takes the masked pipelines of `share` a raster like this one uses, or
+    /// offers its own. Before the first compile.
+    pub fn share_masked(&mut self, share: &VgMaskedShare) {
+        let key = MaskedKey {
+            binding: self.binding,
+            clip: self.config.clip,
+            chain_clip: self.config.chain_clip,
+            dissolve: dissolve_constants(&self.config).map(|(_, value)| value != 0.0),
+            software: self.sw64.is_some(),
+        };
+        let mut held = share.0.lock().unwrap_or_else(|p| p.into_inner());
+        match held.iter().find(|(other, _)| *other == key) {
+            Some((_, slot)) => self.masked = std::sync::Arc::clone(slot),
+            None => held.push((key, std::sync::Arc::clone(&self.masked))),
+        }
+    }
+
     /// The masked pipelines, once the worker that builds them landed them.
     fn masked_pipelines(&self) -> Option<&MaskedPipelines> {
         if self.classic_while_compiling {
@@ -810,7 +877,7 @@ impl VgRaster {
         } else {
             self.wait_for_pipelines();
         }
-        self.masked.get().and_then(Option::as_ref)
+        self.masked.built.get().and_then(Option::as_ref)
     }
 
     /// Whether the masked pipelines landed: what a run's gate watches
@@ -818,13 +885,13 @@ impl VgRaster {
     /// then.
     pub fn masked_probe(&self) -> impl Fn() -> bool + Send + Sync + 'static {
         let masked = std::sync::Arc::clone(&self.masked);
-        move || masked.get().is_some()
+        move || masked.built.get().is_some()
     }
 
     /// Starts the masked compile if it was not, and blocks until it landed.
     fn wait_for_pipelines(&self) {
         self.start_masked_compile();
-        while self.masked.get().is_none() {
+        while self.masked.built.get().is_none() {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
     }
@@ -837,7 +904,8 @@ impl VgRaster {
     /// waits at its first masked draw.
     pub fn start_masked_compile(&self) {
         if self
-            .masked_started
+            .masked
+            .started
             .swap(true, std::sync::atomic::Ordering::AcqRel)
         {
             return;
@@ -865,7 +933,7 @@ impl VgRaster {
                 }))
                 .ok();
                 if let Some(slot) = slot.upgrade() {
-                    let _ = slot.set(built);
+                    let _ = slot.built.set(built);
                 }
             },
         );
@@ -885,7 +953,7 @@ impl VgRaster {
         i: &VgRasterInputs<'_>,
     ) {
         let mut rec = CommandRecorder::from_encoder(encoder);
-        self.encode_phase(device, queue, &mut rec, t, i, 0);
+        self.encode_phase(device, queue, &mut rec, t, i, 0, None);
     }
 
     /// Record one phase of a two-phase frame: Tier 1 draws then Tier 2.
@@ -893,6 +961,10 @@ impl VgRaster {
     /// Phase 0 clears the targets and counters; phase 1 loads them and adds to
     /// them (the late delta of the cull). `i` carries that phase's indirect
     /// arguments and software `{first, count}` range.
+    ///
+    /// With a `timer` each [`VgRasterStage`] is a pass of its own, so that it can be timed;
+    /// without one the hardware stages share a pass, and so do the compute ones.
+    #[allow(clippy::too_many_arguments)]
     pub fn encode_phase(
         &self,
         device: &wgpu::Device,
@@ -901,6 +973,7 @@ impl VgRaster {
         t: &mut VgTargets,
         i: &VgRasterInputs<'_>,
         phase: u32,
+        mut timer: Option<VgRasterTimer<'_>>,
     ) {
         // A chain-clipped run draws nothing it cannot clip.
         let clip_groups = match (&self.clip_bgl, &i.clip) {
@@ -1011,70 +1084,89 @@ impl VgRaster {
                         ),
                     },
                 );
-                Some((m, alpha, mi.hw_indirect_offset, mi.hw_ranges_offset))
+                Some((m, alpha))
             }).flatten();
-            let (color_load, depth_load) = if phase == 0 {
-                (
-                    wgpu::LoadOp::Clear(wgpu::Color {
-                        r: abi::VIS_EMPTY as f64,
-                        g: 0.0,
-                        b: 0.0,
-                        a: 0.0,
-                    }),
-                    wgpu::LoadOp::Clear(helio_core::depth::CLEAR),
-                )
-            } else {
-                (wgpu::LoadOp::Load, wgpu::LoadOp::Load)
-            };
-            let mut pass = rec.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("VG HW Raster"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &t.vis_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: color_load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &t.depth_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: depth_load,
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&self.hw);
-            pass.set_bind_group(0, &g0v, &[]);
-            if let Some((render, _)) = &clip_groups {
-                pass.set_bind_group(CLIP_GROUP, render, &[]);
-            }
-            // Each draw's base: its bin's range word (`VgRasterInputs::hw_ranges`).
-            for b in 0..abi::HW_BIN_CAPS.len() as u64 {
-                pass.set_vertex_buffer(0, i.hw_ranges.slice(i.hw_ranges_offset + b * 8..));
-                pass.draw_indirect(i.hw_indirect, i.hw_indirect_offset + b * 16);
-            }
-            if let Some((m, alpha, offset, ranges)) = &masked_hw {
-                pass.set_pipeline(&m.hw);
-                pass.set_bind_group(0, &g0v, &[]);
-                pass.set_bind_group(1, alpha, &[]);
-                pass.set_vertex_buffer(0, i.hw_ranges.slice(*ranges..));
-                pass.draw_indirect(i.hw_indirect, *offset);
+            // The surface families in the cull's order, each a draw per triangle class.
+            let families = [Some((&self.hw, None)), Some((&self.hw_two_sided, None)), masked_hw.as_ref().map(|(m, alpha)| (&m.hw, Some(alpha)))];
+            let classes = abi::HW_BIN_CAPS.len();
+            let per_pass = if timer.is_some() { 1 } else { families.len() };
+            for (at, drawn) in families.chunks(per_pass).enumerate() {
+                if let Some(timer) = &mut timer {
+                    timer(rec, VgRasterStage::HARDWARE[at], true);
+                }
+                let (color_load, depth_load) = if phase == 0 && at == 0 {
+                    (
+                        wgpu::LoadOp::Clear(wgpu::Color {
+                            r: abi::VIS_EMPTY as f64,
+                            g: 0.0,
+                            b: 0.0,
+                            a: 0.0,
+                        }),
+                        wgpu::LoadOp::Clear(helio_core::depth::CLEAR),
+                    )
+                } else {
+                    (wgpu::LoadOp::Load, wgpu::LoadOp::Load)
+                };
+                {
+                    let mut pass = rec.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("VG HW Raster"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &t.vis_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: color_load,
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: &t.depth_view,
+                            depth_ops: Some(wgpu::Operations {
+                                load: depth_load,
+                                store: wgpu::StoreOp::Store,
+                            }),
+                            stencil_ops: None,
+                        }),
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    if let Some((render, _)) = &clip_groups {
+                        pass.set_bind_group(CLIP_GROUP, render, &[]);
+                    }
+                    for (family, draws) in drawn.iter().enumerate() {
+                        let Some((pipeline, alpha)) = *draws else { continue };
+                        let family = at * per_pass + family;
+                        pass.set_pipeline(pipeline);
+                        pass.set_bind_group(0, &g0v, &[]);
+                        if let Some(alpha) = alpha {
+                            pass.set_bind_group(1, alpha, &[]);
+                        }
+                        for b in family * classes..(family + 1) * classes {
+                            // Each draw's base: its bin's range word (`VgRasterInputs::hw_ranges`).
+                            pass.set_vertex_buffer(0, i.hw_ranges.slice(i.hw_ranges_offset + b as u64 * 8..));
+                            pass.draw_indirect(i.hw_indirect, i.hw_indirect_offset + b as u64 * 16);
+                        }
+                    }
+                }
+                if let Some(timer) = &mut timer {
+                    timer(rec, VgRasterStage::HARDWARE[at], false);
+                }
             }
         }
 
         // Tier 2.
         let g0c = g0(&self.bgl0_compute, &t.params[slot]);
         let depth_view = &t.depth_view;
-        let mut cpass = rec.begin_compute_pass(&wgpu::ComputePassDescriptor {
+        let compute = wgpu::ComputePassDescriptor {
             label: Some("VG SW Raster"),
             timestamp_writes: None,
-        });
+        };
+        let mut stage = VgRasterStage::Compute;
+        if let Some(timer) = &mut timer {
+            timer(rec, stage, true);
+        }
+        let mut cpass = rec.begin_compute_pass(&compute);
         if let Some((_, compute)) = &clip_groups {
             cpass.set_bind_group(CLIP_GROUP, compute, &[]);
         }
@@ -1127,6 +1219,16 @@ impl VgRaster {
                             ),
                         },
                     );
+                    if let Some(timer) = &mut timer {
+                        drop(cpass);
+                        timer(rec, stage, false);
+                        stage = VgRasterStage::ComputeCutOut;
+                        timer(rec, stage, true);
+                        cpass = rec.begin_compute_pass(&compute);
+                        if let Some((_, compute)) = &clip_groups {
+                            cpass.set_bind_group(CLIP_GROUP, compute, &[]);
+                        }
+                    }
                     cpass.set_pipeline(pipeline);
                     cpass.set_bind_group(0, &g0m, &[]);
                     cpass.set_bind_group(1, &g1m, &[]);
@@ -1169,6 +1271,10 @@ impl VgRaster {
             cpass.set_bind_group(0, &g0c, &[]);
             cpass.set_bind_group(1, &g1r, &[]);
             cpass.dispatch_workgroups(t.tiles_x, t.tiles_y, 1);
+        }
+        drop(cpass);
+        if let Some(timer) = &mut timer {
+            timer(rec, stage, false);
         }
     }
 }

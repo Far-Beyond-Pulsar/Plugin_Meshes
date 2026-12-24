@@ -14,4 +14,7 @@ helio-clade-format = { path = "../format" }
 
 
 [dev-dependencies]
+# The grouping of a flat mesh into repeated pieces (`examples/derive_plants.rs`).
+helio-vg-build = { workspace = true }
+helio-vg-format = { workspace = true }
 image = { workspace = true }

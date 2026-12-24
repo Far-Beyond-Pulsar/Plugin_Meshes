@@ -373,3 +373,33 @@ fn a_bound_never_ends_inside_what_it_stands_for() {
     // The pyramid is coarser than the pixels; most of what is hidden is still found.
     assert!(hidden * 2 > hideable, "{hidden} of {hideable}");
 }
+
+/// A far strip two pixels wide beside the rectangle, inside the coarse texel that also holds the
+/// rectangle's end: the first look cannot hide the box, the finer one does. A strip across it does show it.
+#[test]
+fn a_gap_beside_the_rectangle_does_not_show_what_is_behind_it() {
+    let Some((device, queue)) = gpu() else {
+        eprintln!("skipping: no adapter");
+        return;
+    };
+    let [w, h] = SCREEN;
+    // Orthographic: a unit is a pixel, depth is z.
+    let vp = Mat4::from_cols(
+        glam::vec4(2.0 / w as f32, 0.0, 0.0, 0.0),
+        glam::vec4(0.0, -2.0 / h as f32, 0.0, 0.0),
+        glam::vec4(0.0, 0.0, 1.0, 0.0),
+        glam::vec4(-1.0, 1.0, 0.0, 1.0),
+    );
+    // Pixels 130 ..= 180 across and 10 ..= 60 down: two texels of 32 pixels each way, 128 ..= 191 across.
+    let mut c = case(&mut Random(1), 0);
+    (c.vp, c.m, c.growth, c.radius) = (vp, Mat4::IDENTITY, 0.0, -1.0);
+    (c.center, c.half) = (Vec3::new(155.5, 35.5, 0.2), Vec3::new(25.4, 25.4, 0.01));
+    let hidden = |strip: u32| {
+        let pixels: Vec<f32> = (0..w * h).map(|p| if (strip..strip + 2).contains(&(p % w)) { 0.05 } else { 0.5 }).collect();
+        run(&device, &queue, &[c], &pixels)[0].hidden != 0
+    };
+    assert!(hidden(200), "nothing near it is far");
+    assert!(hidden(189), "the gap is beside it");
+    assert!(!hidden(155), "the gap is across it");
+    assert!(!hidden(180), "the gap is at its last pixel");
+}

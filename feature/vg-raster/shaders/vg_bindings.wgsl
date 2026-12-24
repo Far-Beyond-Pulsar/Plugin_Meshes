@@ -101,10 +101,15 @@ fn vg_material_of(c: VgInstanceContext, cl: VgCluster) -> u32 {
     return vg_object(vg_ctx_instance(c), vgd_material(cl)).head[2];
 }
 
+// Whether the instance of the last `vg_cluster_transform` shows its other faces
+// (`VG_INST_REVERSED_FACES`): `vg_is_mirrored` answers for that cluster.
+var<private> vg_reversed: bool = false;
+
 // The transform of the cluster's object: what places its vertices, except a
 // composed instance's, whose parts are placed each by its own rule
 // (`vg_part_transform`).
 fn vg_cluster_transform(c: VgInstanceContext) -> mat4x4<f32> {
+    vg_reversed = (c.flags & VG_INST_REVERSED_FACES) != 0u;
     return vg_context_matrix(c);
 }
 
@@ -173,10 +178,11 @@ fn vg_placed_clip(world: vec4<f32>) -> vec4<f32> {
 }
 
 // Winding flips under a negative-determinant (mirrored) transform, and in a
-// mirrored view (a planar reflection, `helio_core::view`); both flip it back.
+// mirrored view (a planar reflection, `helio_core::view`), and for an instance
+// that shows its other faces; two of them flip it back.
 fn vg_is_mirrored(m: mat4x4<f32>) -> bool {
     let view_mirrored = (vg_cameras[vg_params.view_index].view_info.y & HELIO_VIEW_MIRRORED) != 0u;
-    return (dot(cross(m[0].xyz, m[1].xyz), m[2].xyz) < 0.0) != view_mirrored;
+    return (dot(cross(m[0].xyz, m[1].xyz), m[2].xyz) < 0.0) != (view_mirrored != vg_reversed);
 }
 
 // Whether the view clips `world_pos` (frame space) at its plane. Only the
@@ -201,12 +207,22 @@ fn vg_pixel_world(x: i32, y: i32, depth: f32) -> vec3<f32> {
 // Whether the pipeline tests the dissolve (`dissolve_constants`): only a switch
 // with a band does, so the default raster is the one without the test.
 override VG_DISSOLVE: bool = false;
+// The same for a level each object row carries (`first_index` of a row with
+// `INSTANCE_FLAG_SET`): a run of sets that fade out over a distance.
+override VG_ROW_DISSOLVE: bool = false;
 
 // Whether the impostor owns this pixel of `instance` in the switch's dissolve
 // band (`mesh_dissolve_level`), so the clusters draw nothing there. A ready
 // impostor draws the complementary pixels (`impostor_gbuffer.wgsl` asks
 // `mesh_dissolve_keeps_impostor` of the same instance key).
 fn vg_dissolved(instance: u32, pixel: vec2<i32>) -> bool {
+    if VG_ROW_DISSOLVE {
+        // `bounds` and `first_index` (words 48..51 and 53 of the row).
+        let rest = vg_object(vg_instances[instance], 0u).rest;
+        let center = vec3<f32>(bitcast<f32>(rest[28]), bitcast<f32>(rest[29]), bitcast<f32>(rest[30]));
+        return !mesh_dissolve_keeps_geometry(vec2<u32>(pixel), mesh_dissolve_key(center),
+            vg_cameras[vg_params.view_index], vg_params.frame, rest[33]);
+    }
     if !VG_DISSOLVE {
         return false;
     }

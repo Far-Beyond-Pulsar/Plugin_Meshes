@@ -39,7 +39,7 @@ pub const MAGIC: [u8; 4] = *b"MPLT";
 /// 3: the header's fourth word holds what the cook chose for the plant ([`Clade::tuning`]: exponents,
 /// twig cap, thinning size, twig width in bits 23-24, zero in files cooked without one). Another version (1 had no such word, 2 had exponents alone, as half
 /// floats) is refused ([`Clade::decode`]) and reads as stale ([`Clade::peek`]), so it is cooked again.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 /// The file extension (`beech_B.clade`).
 pub const EXTENSION: &str = "clade";
 /// The largest cooked file written or read (plan section 1.3, `max_asset_mb` 256).
@@ -327,8 +327,8 @@ mod tests {
             options_hash: 0xfeed_beef_0000_0001,
             tuning: crate::thinning::PlantTuning { exponents: [0.90234375, 1.0], twig_cap: 8.0, part_px: 1.5, twig_px: 0.75 },
             materials: vec![
-                SourceMaterial { name: "bark".into(), role: MaterialRole::Solid, albedo: "bark.png".into(), base_color: [1.0; 3], alpha_cutoff: None, two_sided: false },
-                SourceMaterial { name: "leaf".into(), role: MaterialRole::Foliage, albedo: String::new(), base_color: [0.2, 0.4, 0.1], alpha_cutoff: Some(0.5), two_sided: true },
+                SourceMaterial { name: "bark".into(), role: MaterialRole::Solid, albedo: "bark.png".into(), base_color: [1.0; 3], alpha_cutoff: None, two_sided: false, opacity: None },
+                SourceMaterial { name: "leaf".into(), role: MaterialRole::Foliage, albedo: String::new(), base_color: [0.2, 0.4, 0.1], alpha_cutoff: Some(0.5), two_sided: true, opacity: None },
             ],
             meshes: vec![twig, leaf],
             prototypes: vec![Prototype { pieces: vec![Piece { mesh: 0, transform: IDENTITY }, Piece { mesh: 1, transform: IDENTITY }] }],
@@ -355,9 +355,9 @@ mod tests {
         assert_eq!(Clade::decode(&flipped), Err(SourceError::Checksum));
         assert_eq!(Clade::decode(&a[..a.len() - 5]), Err(SourceError::Checksum));
         assert_eq!(Clade::decode(&[0u8; 64]), Err(SourceError::NotASource));
-        // Another version (1 and 2, before this plant word, or a later one) is refused, not
+        // Another version (before the plant word, before the opacities, or a later one) is refused, not
         // misread, and reads as stale.
-        for v in [1u8, 2, 4] {
+        for v in [1u8, 2, 3, VERSION as u8 + 1] {
             let mut other = a.clone();
             other[4] = v;
             assert_eq!(Clade::decode(&other), Err(SourceError::Version(v as u32)));

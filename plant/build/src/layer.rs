@@ -603,7 +603,7 @@ mod cook_tests {
     }
 
     fn plant() -> PlantSource {
-        let mat = |name: &str, role| SourceMaterial { name: name.into(), role, albedo: String::new(), base_color: [1.0; 3], alpha_cutoff: None, two_sided: false };
+        let mat = |name: &str, role| SourceMaterial { name: name.into(), role, albedo: String::new(), base_color: [1.0; 3], alpha_cutoff: None, two_sided: false, opacity: None };
         PlantSource { prototypes: vec![Prototype { pieces: vec![Piece { mesh: 0, transform: at(0.0) }] }], materials: vec![mat("bark", MaterialRole::Solid), mat("leaf", MaterialRole::Foliage)], placements: (0..3).map(|i| Placement { prototype: 0, transform: at(i as f32) }).collect(), ..PlantSource::default() }
     }
 

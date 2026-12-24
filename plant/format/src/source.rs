@@ -1,4 +1,4 @@
-//! The instanced plant source, `.plantsrc` version 1 (`.agents/CLADE_PLAN.md`, "As built",
+//! The instanced plant source, `.plantsrc` version 1, or 2 when a material holds its opacity (`.agents/CLADE_PLAN.md`, "As built",
 //! M1 "The instanced source format").
 //!
 //! Three levels, the structure plant libraries and generators author:
@@ -18,7 +18,7 @@
 //! | Bytes | Content |
 //! |---|---|
 //! | 32 | magic `MPSR`, version u32, flags u32 (0), counts u32 x 4 (materials, meshes, prototypes, placements), reserved u32 |
-//! | per material | role u32, flags u32 (`ALPHA_TESTED` 1, `TWO_SIDED` 2), alpha cutoff f32, base colour 3 f32 (linear), name (u32 length, UTF-8), albedo (u32 length, UTF-8: a path relative to the file's folder, may be empty) |
+//! | per material | role u32, flags u32 (`ALPHA_TESTED` 1, `TWO_SIDED` 2, `OPACITY` 4), alpha cutoff f32, base colour 3 f32 (linear), name (u32 length, UTF-8), albedo (u32 length, UTF-8: a path relative to the file's folder, may be empty); with `OPACITY`: width u32, height u32, that many bytes |
 //! | per mesh | vertex count u32, triangle count u32, vertices (position, normal, uv: 8 f32), triangles (3 indices and a material: 4 u32) |
 //! | per prototype | piece count u32, pieces (mesh u32, transform 12 f32) |
 //! | per placement | prototype u32, transform 12 f32 |
@@ -37,6 +37,8 @@ use crate::fnv1a64;
 
 pub const MAGIC: [u8; 4] = *b"MPSR";
 pub const VERSION: u32 = 1;
+/// The version of a source one of whose materials holds its [`Opacity`]; any other keeps [`VERSION`], byte for byte.
+pub const VERSION_OPACITY: u32 = 2;
 /// The file extension (`beech_B.plantsrc`).
 pub const EXTENSION: &str = "plantsrc";
 /// The largest source file written or read (`.agents/DISK_USAGE.md`): 512 MiB. The largest
@@ -72,6 +74,33 @@ pub struct SourceMaterial {
     /// Samples whose albedo alpha is below this are not drawn.
     pub alpha_cutoff: Option<f32>,
     pub two_sided: bool,
+    /// The albedo's alpha, which `alpha_cutoff` tests; `None`: not held, and the cook takes the whole surface as there.
+    pub opacity: Option<Opacity>,
+}
+
+/// The longest side of an [`Opacity`].
+pub const MAX_OPACITY_SIDE: u32 = 1024;
+
+/// A texture's alpha, 0 to 255, row by row from uv (0, 0), repeating: what the cook needs of a cut-out's texture
+/// to know how much of a leaf's surface is there.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Opacity {
+    pub width: u32,
+    pub height: u32,
+    pub alpha: Vec<u8>,
+}
+
+impl std::fmt::Debug for Opacity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Opacity({} x {})", self.width, self.height)
+    }
+}
+
+impl Opacity {
+    fn is_valid(&self) -> bool {
+        let sides = 1..=MAX_OPACITY_SIDE;
+        sides.contains(&self.width) && sides.contains(&self.height) && self.alpha.len() == self.width as usize * self.height as usize
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -144,6 +173,7 @@ impl std::error::Error for SourceError {}
 
 const FLAG_ALPHA_TESTED: u32 = 1;
 const FLAG_TWO_SIDED: u32 = 2;
+const FLAG_OPACITY: u32 = 4;
 
 impl PlantSource {
     /// Triangles drawn when every placement and piece is expanded.
@@ -165,6 +195,9 @@ impl PlantSource {
     pub fn validate(&self) -> Result<(), SourceError> {
         let bad = |why: String| Err(SourceError::Invalid(why));
         let finite = |m: &Affine| m.iter().flatten().all(|v| v.is_finite());
+        if let Some(i) = self.materials.iter().position(|m| m.opacity.as_ref().is_some_and(|o| !o.is_valid())) {
+            return bad(format!("material {i}: an opacity of the wrong size"));
+        }
         for (i, m) in self.meshes.iter().enumerate() {
             if m.triangle_material.len() != m.triangles.len() {
                 return bad(format!("mesh {i}: {} materials for {} triangles", m.triangle_material.len(), m.triangles.len()));
@@ -199,7 +232,7 @@ impl PlantSource {
         self.validate()?;
         let mut w = Writer(Vec::with_capacity(self.encoded_len_estimate()));
         w.0.extend_from_slice(&MAGIC);
-        w.u32(VERSION);
+        w.u32(if self.materials.iter().any(|m| m.opacity.is_some()) { VERSION_OPACITY } else { VERSION });
         w.u32(0);
         for n in [self.materials.len(), self.meshes.len(), self.prototypes.len(), self.placements.len()] {
             w.u32(n as u32);
@@ -262,7 +295,7 @@ impl PlantSource {
         let (body, foot) = bytes.split_at(bytes.len() - FOOTER);
         let mut r = Reader { b: body, o: 4 };
         let version = r.u32()?;
-        if version != VERSION {
+        if version != VERSION && version != VERSION_OPACITY {
             return Err(SourceError::Version(version));
         }
         if fnv1a64(body) != u64::from_le_bytes(foot.try_into().unwrap()) {
@@ -310,13 +343,18 @@ impl PlantSource {
 /// A material as both Clade files write it.
 pub(crate) fn write_material(w: &mut Writer, m: &SourceMaterial) {
     w.u32(m.role as u32);
-    w.u32(if m.alpha_cutoff.is_some() { FLAG_ALPHA_TESTED } else { 0 } | if m.two_sided { FLAG_TWO_SIDED } else { 0 });
+    w.u32(if m.alpha_cutoff.is_some() { FLAG_ALPHA_TESTED } else { 0 } | if m.two_sided { FLAG_TWO_SIDED } else { 0 } | if m.opacity.is_some() { FLAG_OPACITY } else { 0 });
     w.f32(m.alpha_cutoff.unwrap_or(0.0));
     for c in m.base_color {
         w.f32(c);
     }
     w.str(&m.name);
     w.str(&m.albedo);
+    if let Some(o) = &m.opacity {
+        w.u32(o.width);
+        w.u32(o.height);
+        w.0.extend_from_slice(&o.alpha);
+    }
 }
 
 pub(crate) fn read_material(r: &mut Reader) -> Result<SourceMaterial, SourceError> {
@@ -330,7 +368,20 @@ pub(crate) fn read_material(r: &mut Reader) -> Result<SourceMaterial, SourceErro
     let base_color = [r.f32()?, r.f32()?, r.f32()?];
     let name = r.str()?;
     let albedo = r.str()?;
-    Ok(SourceMaterial { name, role, albedo, base_color, alpha_cutoff: (flags & FLAG_ALPHA_TESTED != 0).then_some(cutoff), two_sided: flags & FLAG_TWO_SIDED != 0 })
+    let opacity = if flags & FLAG_OPACITY != 0 {
+        let (width, height) = (r.u32()?, r.u32()?);
+        if width.max(height) > MAX_OPACITY_SIDE {
+            return Err(SourceError::Invalid(format!("an opacity of {width} x {height}")));
+        }
+        let n = width as usize * height as usize;
+        r.need(n)?;
+        let alpha = r.b[r.o..r.o + n].to_vec();
+        r.o += n;
+        Some(Opacity { width, height, alpha })
+    } else {
+        None
+    };
+    Ok(SourceMaterial { name, role, albedo, base_color, alpha_cutoff: (flags & FLAG_ALPHA_TESTED != 0).then_some(cutoff), two_sided: flags & FLAG_TWO_SIDED != 0, opacity })
 }
 
 pub(crate) struct Writer(pub(crate) Vec<u8>);
@@ -409,8 +460,8 @@ mod tests {
         let mirror = [[-1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
         PlantSource {
             materials: vec![
-                SourceMaterial { name: "bark".into(), role: MaterialRole::Solid, albedo: "bark.png".into(), base_color: [1.0; 3], alpha_cutoff: None, two_sided: false },
-                SourceMaterial { name: "leaf".into(), role: MaterialRole::Foliage, albedo: "leaf.png".into(), base_color: [0.2, 0.4, 0.1], alpha_cutoff: Some(0.5), two_sided: true },
+                SourceMaterial { name: "bark".into(), role: MaterialRole::Solid, albedo: "bark.png".into(), base_color: [1.0; 3], alpha_cutoff: None, two_sided: false, opacity: None },
+                SourceMaterial { name: "leaf".into(), role: MaterialRole::Foliage, albedo: "leaf.png".into(), base_color: [0.2, 0.4, 0.1], alpha_cutoff: Some(0.5), two_sided: true, opacity: None },
             ],
             meshes: vec![stem, quad],
             prototypes: vec![
@@ -431,6 +482,20 @@ mod tests {
         assert_eq!(s.drawn_triangles(), 1 + 2 * 5);
     }
 
+    /// A material's opacity is kept; a source without one is written as before there were any.
+    #[test]
+    fn an_opacity_round_trips_and_one_of_the_wrong_size_is_refused() {
+        let plain = sample().encode().unwrap();
+        assert_eq!(plain[4..8], VERSION.to_le_bytes());
+        let mut s = sample();
+        s.materials[1].opacity = Some(Opacity { width: 3, height: 2, alpha: vec![0, 1, 127, 128, 254, 255] });
+        let bytes = s.encode().unwrap();
+        assert_eq!(bytes[4..8], VERSION_OPACITY.to_le_bytes());
+        assert_eq!(PlantSource::decode(&bytes).unwrap(), s);
+        s.materials[1].opacity = Some(Opacity { width: 3, height: 2, alpha: vec![0; 5] });
+        assert!(matches!(s.encode(), Err(SourceError::Invalid(_))));
+    }
+
     #[test]
     fn damage_is_refused() {
         let a = sample().encode().unwrap();
@@ -441,8 +506,8 @@ mod tests {
         assert_eq!(PlantSource::decode(b"MPSR"), Err(SourceError::Truncated));
         assert_eq!(PlantSource::decode(&[0u8; 64]), Err(SourceError::NotASource));
         let mut v2 = a.clone();
-        v2[4] = 2;
-        assert_eq!(PlantSource::decode(&v2), Err(SourceError::Version(2)));
+        v2[4] = 3;
+        assert_eq!(PlantSource::decode(&v2), Err(SourceError::Version(3)));
     }
 
     #[test]

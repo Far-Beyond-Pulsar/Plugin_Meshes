@@ -159,9 +159,9 @@ pub const TRACED_DISPATCH_WORDS: u32 = 12;
 pub const TRACED_PLACED: u32 = u32::MAX;
 
 /// A caster in the sun tracer's grid (`TracedTree` of `mesh_traced_shadows`): its box's sphere in frame space,
-/// its proxy slot, the cells it covers, and, for a [`TRACED_PLACED`] caster, its placement: mesh space is frame
-/// space moved to `origin`, turned by the rotation whose first two columns `turn` packs (`mesh_traced_turn`)
-/// and scaled by `1 / inverse_scale`.
+/// its proxy slot, the cells it covers, and, for a [`TRACED_PLACED`] caster, its placement: an
+/// offset from `origin` in frame space goes to mesh space by the 3x3 matrix `size` and `home` pack
+/// (`mesh_traced_placed`), which may turn, stretch and mirror.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct TracedTree {
@@ -172,8 +172,8 @@ pub struct TracedTree {
     pub lo: u32,
     pub hi: u32,
     pub origin: [f32; 3],
-    pub inverse_scale: f32,
-    pub turn: [u32; 4],
+    pub size: u32,
+    pub home: [u32; 4],
 }
 
 /// Bytes of a [`TracedTree`].

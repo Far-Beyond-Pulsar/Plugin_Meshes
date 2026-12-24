@@ -24,7 +24,7 @@ struct DebugParams {
 
 @group(0) @binding(0) var<storage, read> cameras: array<Camera, 2>;
 @group(0) @binding(1) var<uniform> dp: DebugParams;
-@group(0) @binding(2) var<storage, read> static_objects: array<u32>;
+@group(0) @binding(2) var<storage, read> static_objects: array<vec4<u32>>;
 @group(0) @binding(3) var<storage, read> coordinate_spaces: array<mat4x4<f32>>;
 @group(0) @binding(4) var<storage, read> visible: array<VgVisibleCluster>;
 @group(0) @binding(6) var<storage, read> vg_instances: array<VgInstance>;
@@ -35,7 +35,7 @@ struct DebugParams {
 // Per tile: [software triangles overlapping it, software pixel hits].
 @group(0) @binding(16) var<storage, read> tile_counters: array<u32>;
 // Composed instances' rows (`static_objects`' layout) and part table.
-@group(0) @binding(17) var<storage, read> vg_composed_words: array<u32>;
+@group(0) @binding(17) var<storage, read> vg_composed_words: array<vec4<u32>>;
 @group(0) @binding(18) var<storage, read> vg_composed_parts: VgComposedTable;
 
 @group(1) @binding(0) var payload_tex: texture_2d<u32>;

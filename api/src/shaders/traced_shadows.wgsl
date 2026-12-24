@@ -31,8 +31,8 @@ const MESH_TRACED_COUNT_TREES: u32 = 2u;
 // The builder's dispatch words (`helio_mesh_api::TracedGather::dispatches`): word 0 is not 0 on a frame that
 // builds the grid, the only frames a source lists its casters on.
 const MESH_TRACED_DISPATCH_WORDS: u32 = 12u;
-// `TracedTree::instance` of a caster with no instance row: placed by its own `origin`, `turn` and
-// `inverse_scale` (`helio_mesh_api::TRACED_PLACED`).
+// `TracedTree::instance` of a caster with no instance row: placed by its own `origin` and `home`
+// (`helio_mesh_api::TRACED_PLACED`).
 const MESH_TRACED_PLACED: u32 = 0xffffffffu;
 
 struct TracedFrame {
@@ -52,8 +52,8 @@ struct TracedFrame {
 
 // A caster in the grid (`helio_mesh_api::TracedTree`, 64 bytes): its box's sphere in frame space, and where it
 // lies. An instance row's caster (`instance` its row) is placed by the row; a placed one (`MESH_TRACED_PLACED`)
-// by its own fields: mesh space is frame space moved to `origin`, turned by the rotation whose first two
-// columns `turn` holds (snorm16 pairs: x | y, z | x, y | z) and scaled by `1 / inverse_scale`.
+// by its own fields: a frame-space point goes to mesh space by moving it from `origin` and applying the 3x3
+// matrix `home` and `size` hold (`mesh_traced_home`), which may turn, stretch and mirror.
 struct TracedTree {
     center: vec3<f32>,
     radius: f32,
@@ -63,23 +63,32 @@ struct TracedTree {
     lo: u32,
     hi: u32,
     origin: vec3<f32>,
-    inverse_scale: f32,
-    turn: vec4<u32>,
+    // The largest component of the matrix (a half float) | its last component, over that, as a snorm16 << 16.
+    size: u32,
+    // Its first eight components, column by column, over the largest: snorm16 pairs.
+    home: vec4<u32>,
 }
 
-// `turn` of a rotation whose first two columns (unit, at right angles) are `x` and `y`.
-fn mesh_traced_turn(x: vec3<f32>, y: vec3<f32>) -> vec4<u32> {
-    return vec4<u32>(pack2x16snorm(x.xy), pack2x16snorm(vec2<f32>(x.z, y.x)), pack2x16snorm(y.yz), 0u);
+// A placed caster: its box's sphere, its proxy slot, the cells it covers (`mesh_traced_cells`), and the matrix
+// `home` that takes an offset from `origin` in frame space to mesh space.
+fn mesh_traced_placed(sphere: vec4<f32>, slot: u32, cells: vec2<u32>, origin: vec3<f32>, home: mat3x3<f32>) -> TracedTree {
+    let largest = max(max(abs(home[0]), abs(home[1])), abs(home[2]));
+    // Rounded up, so that no component is over it as a half float.
+    let half_float = pack2x16float(vec2<f32>(clamp(max(largest.x, max(largest.y, largest.z)) * 1.001, 1e-4, 65000.0), 0.0));
+    let m = home * (1.0 / unpack2x16float(half_float).x);
+    return TracedTree(sphere.xyz, sphere.w, MESH_TRACED_PLACED, slot, cells.x, cells.y, origin,
+        half_float | (pack2x16snorm(vec2<f32>(0.0, m[2].z)) & 0xffff0000u),
+        vec4<u32>(pack2x16snorm(m[0].xy), pack2x16snorm(vec2<f32>(m[0].z, m[1].x)), pack2x16snorm(m[1].yz), pack2x16snorm(m[2].xy)));
 }
 
-// The rotation `turn` holds (mesh to frame).
-fn mesh_traced_rotation(turn: vec4<u32>) -> mat3x3<f32> {
-    let a = unpack2x16snorm(turn.x);
-    let b = unpack2x16snorm(turn.y);
-    let c = unpack2x16snorm(turn.z);
-    let x = normalize(vec3<f32>(a, b.x));
-    let y = normalize(vec3<f32>(b.y, c) - x * dot(x, vec3<f32>(b.y, c)));
-    return mat3x3<f32>(x, y, cross(x, y));
+// The matrix a placed caster holds (frame to mesh space).
+fn mesh_traced_home(tree: TracedTree) -> mat3x3<f32> {
+    let a = unpack2x16snorm(tree.home.x);
+    let b = unpack2x16snorm(tree.home.y);
+    let c = unpack2x16snorm(tree.home.z);
+    let d = unpack2x16snorm(tree.home.w);
+    return mat3x3<f32>(vec3<f32>(a, b.x), vec3<f32>(b.y, c), vec3<f32>(d, unpack2x16snorm(tree.size).y))
+        * unpack2x16float(tree.size).x;
 }
 
 // The cells (x | y << 16 of the first and of the last, both inside) a box covers whose extent across the sun

@@ -23,6 +23,7 @@
 //! GPU.
 
 use crate::core::{VgStreamConfig, VgStreamError};
+use crate::pool_size::CardMemory;
 use crate::source::VgeoSource;
 use crate::store::{VgAssetHandle, VgAssetStore};
 use helio_vg_format::{VgAssetReadyRow, VgMode};
@@ -47,11 +48,31 @@ pub struct VgRuntimeSettings {
     /// (by at most `helio_pass_vg_cull::TILE_SCALE_MAX`); it only engages on
     /// pathological overdraw.
     pub tile_density_limit: f32,
-    /// Page pool budget in MiB (applied when the store is created).
+    /// The most the page pool may take, in MiB; 0: as much as the card has free
+    /// ([`crate::pool_size`], from [`VgRuntime::set_card_memory`]).
     pub page_budget_mb: u32,
+    /// Pages of 128 KiB uploaded a frame at the most (root pages come on top).
+    pub page_uploads: u32,
+    /// While the views need more pages than the pool may hold, `tau_px` rises for all meshes alike
+    /// until they fit ([`crate::pressure`]), to this at the most. `None`: never.
+    pub coarsest_tau_px: Option<f32>,
     /// Ceiling on visible clusters per frame (a ceiling, not an allocation).
     pub max_visible_clusters: u32,
     pub two_phase_occlusion: bool,
+    /// Cut-out and two-sided clusters are drawn with the vertices their triangles need
+    /// (`helio_pass_vg_cull::VgCullConfig::fit_surface_bins`).
+    pub fit_surface_bins: bool,
+    /// What the stored errors of a mesh with leaves count (`helio_pass_vg_cull::VgCullConfig::leaf_error`).
+    pub leaf_error: f32,
+    /// Ask for finer pages only where the asking cluster is in the view, widened on every side by
+    /// this share of its size; `None`: every cluster of the cut asks, also those outside. See
+    /// `helio_pass_vg_cull::VgCullConfig::ask_in_view`.
+    pub ask_in_view: Option<f32>,
+    /// The longest triangle edge on screen, in rendered pixels, the compute raster draws
+    /// (`helio_pass_vg_cull::VgCullConfig::sw_edge_px`).
+    pub sw_edge_px: f32,
+    /// The same of cut-out and two-sided surfaces (`VgCullConfig::sw_edge_masked_px`).
+    pub sw_edge_masked_px: f32,
     /// Whether the scene's ordinary meshes draw with virtual geometry. False while the machinery
     /// runs only for owners that draw their own instances (Clade foliage with the project's mode
     /// off): the meshes keep their classic geometry and the renderer's decision for them is no.
@@ -68,9 +89,16 @@ impl Default for VgRuntimeSettings {
             tau_px: 1.0,
             prefetch_factor: 2.0,
             tile_density_limit: helio_vg_format::DEFAULT_TILE_DENSITY_LIMIT,
-            page_budget_mb: 512,
+            page_budget_mb: 0,
+            page_uploads: 16,
+            coarsest_tau_px: None,
             max_visible_clusters: 4_194_304,
             two_phase_occlusion: true,
+            fit_surface_bins: true,
+            leaf_error: 1.0,
+            ask_in_view: None,
+            sw_edge_px: 4.0,
+            sw_edge_masked_px: 4.0,
             meshes: true,
             foliage_cull: helio_vg_format::VgCullScope::Full,
         }
@@ -83,6 +111,8 @@ struct AssetEntry {
     source: Option<Arc<dyn VgeoSource>>,
     handle: Option<VgAssetHandle>,
     failed: bool,
+    /// Its root pages did not fit the pool's limit: tried again under another.
+    over_budget: bool,
     /// What its host last reported ([`VgRuntime::report_asset`]).
     report: VgAssetReport,
 }
@@ -123,6 +153,18 @@ struct State {
     assets: BTreeMap<[u64; 2], AssetEntry>,
     /// Assets the store does not have yet.
     unregistered: Vec<[u64; 2]>,
+    /// The pool's limit in bytes while no size is set, once the card's memory was read.
+    automatic: Option<u64>,
+}
+
+impl State {
+    /// The pool's limit under `settings`, in bytes.
+    fn pool_limit(&self, settings: &VgRuntimeSettings) -> u64 {
+        match settings.page_budget_mb {
+            0 => self.automatic.unwrap_or(crate::pool_size::FLOOR),
+            mb => u64::from(mb) << 20,
+        }
+    }
 }
 
 /// Whether the renderer a runtime's passes are built for draws virtual
@@ -138,6 +180,8 @@ struct Inner {
     host_version: AtomicU64,
     /// Bumped whenever [`VgRuntime::assets`] may change.
     assets_version: AtomicU64,
+    /// What `tau_px` is multiplied by now (`f32` bits).
+    raise: std::sync::atomic::AtomicU32,
     support: AtomicU8,
     /// A graph's virtual-geometry node said its support since the last
     /// [`VgRuntime::graph_installed`].
@@ -184,6 +228,7 @@ impl VgRuntime {
             state: Mutex::new(State::default()),
             host_version: AtomicU64::new(1),
             assets_version: AtomicU64::new(1),
+            raise: std::sync::atomic::AtomicU32::new(1f32.to_bits()),
             support: AtomicU8::new(SUPPORT_UNKNOWN),
             reported: Default::default(),
             report_requested: std::sync::atomic::AtomicBool::new(false),
@@ -230,6 +275,13 @@ impl VgRuntime {
         *lock(&self.0.settings)
     }
 
+    /// The error threshold in force, in display pixels: `tau_px`, or more while memory is short
+    /// ([`VgRuntimeSettings::coarsest_tau_px`]). What is drawn goes by this one; the copies shadows
+    /// and rays see have their own error and never do.
+    pub fn drawn_tau_px(&self) -> f32 {
+        self.settings().tau_px * f32::from_bits(self.0.raise.load(Ordering::Relaxed))
+    }
+
     pub fn set_settings(&self, settings: VgRuntimeSettings) {
         let mut current = lock(&self.0.settings);
         if *current != settings {
@@ -257,6 +309,7 @@ impl VgRuntime {
                 source: Some(source),
                 handle: None,
                 failed: false,
+                over_budget: false,
                 report: VgAssetReport::default(),
             },
         );
@@ -362,11 +415,12 @@ impl VgRuntime {
     /// the next [`VgAssetStore::update`]). Cheap when idle. Call from the
     /// renderer side (derivation or pass `prepare`).
     pub fn service(&self, device: &wgpu::Device, queue: &wgpu::Queue) {
-        let budget = self.settings().page_budget_mb;
+        let settings = self.settings();
         let mut state = lock(&self.0.state);
         if state.store.is_none() {
             let cfg = VgStreamConfig {
-                budget_mb: budget,
+                budget_mb: (state.pool_limit(&settings) >> 20) as u32,
+                uploads_per_frame: settings.page_uploads.max(1),
                 ..VgStreamConfig::default()
             };
             state.store = Some(VgAssetStore::new(device, queue, cfg));
@@ -401,18 +455,59 @@ impl VgRuntime {
                 Err(error) => {
                     log::warn!("virtual geometry: asset not registered: {error}");
                     entry.failed = true;
+                    entry.over_budget = matches!(error, VgStreamError::Budget { .. });
                     self.0.assets_version.fetch_add(1, Ordering::Relaxed);
                 }
             }
         }
     }
 
-    /// The per-frame streaming step (`VgAssetStore::update`). No-op before
-    /// the store exists.
-    pub fn update(&self) {
-        if let Some(store) = lock(&self.0.state).store.as_mut() {
-            store.update();
+    /// The per-frame streaming step, before any pass records: last frame's
+    /// readback is mapped, what finished is collected, and pages are uploaded
+    /// under the pool size, uploads and error the settings ask for now. The one
+    /// way a renderer steps the store: `VgAssetStore::update` alone knows no
+    /// settings. `owns_device`: see [`VgAssetStore::set_device_polling`]. No-op
+    /// before the store exists.
+    pub fn update(&self, owns_device: bool) {
+        let settings = self.settings();
+        let mut state = lock(&self.0.state);
+        let limit = state.pool_limit(&settings);
+        let State {
+            store: Some(store),
+            assets,
+            unregistered,
+            ..
+        } = &mut *state
+        else {
+            return;
+        };
+        let before = store.core().slot_limit();
+        store.set_pool_limit(limit);
+        if store.core().slot_limit() > before {
+            for (content, entry) in assets.iter_mut().filter(|(_, e)| e.over_budget) {
+                (entry.failed, entry.over_budget) = (false, false);
+                unregistered.push(*content);
+            }
         }
+        store.set_uploads_per_frame(settings.page_uploads);
+        store.set_device_polling(owns_device);
+        store.after_submit();
+        store.update();
+        let most = settings.coarsest_tau_px.map_or(1.0, |px| px / settings.tau_px);
+        let raise = store.core_mut().step_pressure(most);
+        self.0.raise.store(raise.to_bits(), Ordering::Relaxed);
+    }
+
+    /// The card's memory as the system accounts it now (`None`: it cannot be
+    /// read). A host reads it about once a second; it decides the pool's limit
+    /// while the settings name none.
+    pub fn set_card_memory(&self, card: Option<CardMemory>) {
+        let mut state = lock(&self.0.state);
+        let Some((pool, most)) = state.store.as_ref().map(|s| (s.pool_bytes(), s.pool_ceiling_bytes())) else {
+            return;
+        };
+        let now = state.automatic.unwrap_or(crate::pool_size::FLOOR);
+        state.automatic = Some(crate::pool_size::automatic(now, card, pool, most));
     }
 
     /// Run `f` over the store, if it exists.

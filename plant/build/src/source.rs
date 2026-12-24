@@ -112,7 +112,7 @@ mod tests {
         };
         let mirror_up = [[-1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.4], [0.0, 0.0, 1.0, 0.0]];
         let src = PlantSource {
-            materials: vec![SourceMaterial { name: "leaf".into(), role: MaterialRole::Foliage, albedo: String::new(), base_color: [1.0; 3], alpha_cutoff: None, two_sided: true }],
+            materials: vec![SourceMaterial { name: "leaf".into(), role: MaterialRole::Foliage, albedo: String::new(), base_color: [1.0; 3], alpha_cutoff: None, two_sided: true, opacity: None }],
             meshes: vec![quad],
             prototypes: vec![Prototype { pieces: vec![Piece { mesh: 0, transform: IDENTITY }, Piece { mesh: 0, transform: mirror_up }] }],
             placements: vec![Placement { prototype: 0, transform: [[0.0, -1.0, 0.0, 0.2], [1.0, 0.0, 0.0, -0.3], [0.0, 0.0, 1.0, 0.1]] }, Placement { prototype: 0, transform: IDENTITY }],

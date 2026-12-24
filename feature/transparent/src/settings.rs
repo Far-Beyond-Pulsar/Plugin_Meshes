@@ -37,6 +37,13 @@ pub static TRANSPARENCY: Group = Group {
             false,
             "Glass bodies that light enters and leaves more than once along a view (a coiled figure, a hollow vase's far wall) absorb over each crossing: a second pass over the transparent meshes' back faces (depth only) and a second layer of back-face depth and normals (8 bytes a pixel, only while the scene has glass). Off: only the first crossing absorbs; the faces behind it are thin. Changing it rebuilds the renderer",
         ),
+        toggle(
+            "bounced_light",
+            "Bounced Light on Transparent Surfaces",
+            QUALITY,
+            false,
+            "With global illumination on, glass, mist cards and other see-through surfaces take the indirect light that reaches their place, so they stay dark under a roof or a canopy; past the light probes' reach they take the open sky. Glass reads the probes at each covered pixel and layer, everything else a coarse grid of the view (64 x 36 x 48 cells, 3.5 MB) filled once a frame while transparent surfaces are drawn. Off, or without global illumination: the open sky's light everywhere. Changing it rebuilds the renderer",
+        ),
         integer(
             "shadow_rays",
             "Lamp Shadow Rays",
@@ -68,6 +75,8 @@ pub struct TransparencySettings {
     pub shadow_rays: u32,
     /// Glass stops the ray-traced sun like a solid (offline references).
     pub opaque_shadows: bool,
+    /// Take the indirect light from GI's probes where they reach.
+    pub bounced_light: bool,
     /// A second back-face layer: concave glass absorbs past its first exit.
     pub concave_glass: bool,
 }
@@ -86,6 +95,7 @@ impl TransparencySettings {
             blur_levels: settings.number("blur_levels").clamp(0.0, 8.0) as u32,
             shadow_rays: settings.number("shadow_rays").clamp(1.0, 8.0) as u32,
             opaque_shadows: settings.bool("opaque_shadows"),
+            bounced_light: settings.bool("bounced_light"),
             concave_glass: settings.bool("concave_glass"),
         }
     }
@@ -100,6 +110,7 @@ mod tests {
         let settings = TransparencySettings::default();
         assert!(settings.refraction);
         assert_eq!(settings.blur_levels, 6);
+        assert!(!settings.bounced_light, "the open sky's light unless asked");
         assert!(
             !settings.opaque_shadows,
             "glass lets the sun through unless asked"

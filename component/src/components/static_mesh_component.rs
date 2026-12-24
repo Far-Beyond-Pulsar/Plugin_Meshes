@@ -12,10 +12,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 
-use crate::mesh_cache::{MeshAssetUpload, MeshMaterialSlot, MeshSection};
-use crate::mesh_files::load_mesh_asset_upload;
+use crate::mesh_cache::{MeshAssetFile, MeshMaterialSlot, MeshSection};
+use crate::mesh_files::open_mesh_asset;
 use helio_component::subsystems::resolve_asset_path;
-use pulsar_scenedb::{AssetId, AssetPayload, AssetView, Prefetch, Residency};
+use pulsar_scenedb::{AssetId, AssetPayload, AssetView, Prefetch, Residency, SharedSlice};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 // Mat4/Quat/Vec3 used to build the transform passed to sync_mesh_object.
@@ -144,9 +145,24 @@ impl pulsar_scenedb::handle_ledger::ContentAddressed for MeshGeometryKey {
 #[derive(Debug, Default)]
 pub struct MeshGeometry {
     pub key: MeshGeometryKey,
-    pub vertices: Arc<[PackedVertex]>,
-    pub indices: Arc<[u32]>,
+    pub vertices: SharedSlice<PackedVertex>,
+    pub indices: SharedSlice<u32>,
     pub sections: Vec<MeshSection>,
+    /// How far its surface may be off the mesh's, in the mesh's units: a
+    /// virtual-geometry fallback is a simplified copy. 0: it is the mesh.
+    pub surface_error: f32,
+}
+
+/// A virtual-geometry fallback as it was cut.
+#[derive(Clone)]
+pub struct FallbackCut {
+    pub geometry: Arc<MeshGeometry>,
+    /// The error it was cut at, in the mesh's units (its surface may be
+    /// nearer: [`MeshGeometry::surface_error`]).
+    pub error: f32,
+    /// What the mesh's other cuts would cost.
+    #[cfg(feature = "gpu")]
+    pub cuts: crate::copy_budget::CopyCuts,
 }
 
 impl MeshGeometry {
@@ -196,18 +212,18 @@ impl FullGeometry {
     }
 
     /// The vertices as the instance holds them: shared, not copied.
-    pub fn shared_vertices(&self) -> Arc<[PackedVertex]> {
+    pub fn shared_vertices(&self) -> SharedSlice<PackedVertex> {
         match self {
-            Self::Asset { mesh, .. } => Arc::clone(&mesh.vertices),
-            Self::Owned(geometry) => Arc::clone(&geometry.vertices),
+            Self::Asset { mesh, .. } => mesh.vertices.clone(),
+            Self::Owned(geometry) => geometry.vertices.clone(),
         }
     }
 
     /// The indices as the instance holds them: shared, not copied.
-    pub fn shared_indices(&self) -> Arc<[u32]> {
+    pub fn shared_indices(&self) -> SharedSlice<u32> {
         match self {
-            Self::Asset { mesh, .. } => Arc::clone(&mesh.indices),
-            Self::Owned(geometry) => Arc::clone(&geometry.indices),
+            Self::Asset { mesh, .. } => mesh.indices.clone(),
+            Self::Owned(geometry) => geometry.indices.clone(),
         }
     }
 
@@ -242,12 +258,14 @@ pub const MESH_ASSET_KIND: &str = "mesh";
 /// A loaded mesh asset: what every component showing it is bound to.
 ///
 /// The geometry is held once, here, and the components showing it hold clones
-/// of these `Arc`s (their GPU copy is one interned range per content id, so
+/// of these slices (their GPU copy is one interned range per content id, so
 /// the CPU side is one allocation per asset the same way): binding an asset to
-/// thousands of instances copies no vertex.
+/// thousands of instances copies no vertex. A native mesh's geometry is its
+/// file, mapped: with a virtual-geometry fallback shown, nothing reads it, and
+/// it takes no memory.
 pub struct LoadedMesh {
-    pub vertices: Arc<[PackedVertex]>,
-    pub indices: Arc<[u32]>,
+    pub vertices: SharedSlice<PackedVertex>,
+    pub indices: SharedSlice<u32>,
     /// Index ranges that route the geometry to material slots.
     pub sections: Vec<MeshSection>,
     pub material_slots: Vec<MeshMaterialSlot>,
@@ -259,21 +277,57 @@ pub struct LoadedMesh {
     /// (tiled, [`crate::mesh_tiling`]); 0 otherwise.
     pub tiled_key: u128,
     /// The virtual-geometry fallback cut as the file was loaded, with its
-    /// error bound: what an instance that draws virtual geometry is bound to.
-    pub fallback: Option<(Arc<MeshGeometry>, f32)>,
+    /// error: what an instance that draws virtual geometry is bound to.
+    pub fallback: Option<FallbackCut>,
+    /// Whether the geometry has been read in for an upload.
+    pub warmth: Warmth,
+}
+
+/// Whether a mapped geometry's pages have been read ([`LoadedMesh::ready_to_upload`]).
+#[derive(Default)]
+pub struct Warmth(AtomicU8);
+
+impl Warmth {
+    const COLD: u8 = 0;
+    const READING: u8 = 1;
+    const READY: u8 = 2;
 }
 
 impl LoadedMesh {
-    fn resident_size_bytes(&self) -> usize {
-        let geometry = self
-            .vertices
-            .len()
-            .saturating_mul(std::mem::size_of::<PackedVertex>())
-            .saturating_add(
-                self.indices
-                    .len()
-                    .saturating_mul(std::mem::size_of::<u32>()),
+    /// Whether the full geometry can go to the GPU without the calling thread
+    /// waiting for the disk. The first time it cannot, a background task starts
+    /// reading it: ask again in a later frame.
+    pub fn ready_to_upload(self: &Arc<Self>) -> bool {
+        if !self.vertices.is_mapped() && !self.indices.is_mapped() {
+            return true;
+        }
+        let state = &self.warmth.0;
+        let was = state.compare_exchange(
+            Warmth::COLD,
+            Warmth::READING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        if was.is_ok() {
+            let mesh = Arc::clone(self);
+            helio_tasks::submit(
+                helio_tasks::JobSpec::new("Read mesh geometry").owner("meshes"),
+                move |_| mesh.read_geometry(),
             );
+        }
+        was == Err(Warmth::READY)
+    }
+
+    /// Reads the full geometry in, on a thread that may wait.
+    fn read_geometry(&self) {
+        self.vertices.touch();
+        self.indices.touch();
+        self.warmth.0.store(Warmth::READY, Ordering::Release);
+    }
+
+
+    fn resident_size_bytes(&self) -> usize {
+        let geometry = self.vertices.heap_bytes() + self.indices.heap_bytes();
         let sections = self
             .sections
             .len()
@@ -283,8 +337,8 @@ impl LoadedMesh {
             .iter()
             .map(|slot| slot.name.len())
             .sum::<usize>();
-        let fallback = self.fallback.as_ref().map_or(0, |(geometry, _)| {
-            std::mem::size_of_val(&*geometry.vertices) + std::mem::size_of_val(&*geometry.indices)
+        let fallback = self.fallback.as_ref().map_or(0, |cut| {
+            cut.geometry.vertices.heap_bytes() + cut.geometry.indices.heap_bytes()
         });
         geometry
             .saturating_add(fallback)
@@ -301,6 +355,8 @@ pub fn register_mesh_assets() {
     static REGISTER: std::sync::Once = std::sync::Once::new();
     REGISTER.call_once(|| {
         pulsar_scenedb::register_loader(MESH_ASSET_KIND, load_mesh_asset);
+        pulsar_scenedb::register_load_cost(MESH_ASSET_KIND, crate::load_cost::load_cost);
+        pulsar_scenedb::register_asset_extent(MESH_ASSET_KIND, crate::load_cost::extent);
         pulsar_scenedb::register_payload_size(MESH_ASSET_KIND, |payload| {
             payload
                 .downcast_ref::<LoadedMesh>()
@@ -488,35 +544,33 @@ fn load_mesh_asset(source: &str) -> Result<AssetPayload, String> {
 
 fn load_mesh_asset_data(source: &str) -> Result<LoadedMesh, String> {
     let path = std::path::Path::new(source);
-    let upload =
-        load_mesh_asset_upload(path).ok_or_else(|| format!("could not load mesh '{source}'"))?;
-    let content_id = crate::mesh_cache::content_id_for_path(path).unwrap_or(0);
+    let (file, content_id) =
+        open_mesh_asset(path).ok_or_else(|| format!("could not load mesh '{source}'"))?;
     tracing::info!(
         "StaticMeshComponent: loaded '{}' ({} vertices, {} indices, {} material sections)",
         source,
-        upload.geometry.vertices.len(),
-        upload.geometry.indices.len(),
-        upload.sections.len()
+        file.vertices.len(),
+        file.indices.len(),
+        file.sections.len()
     );
     // The one copy of the geometry: from here on instances share it.
-    let MeshAssetUpload {
-        geometry,
+    let MeshAssetFile {
+        vertices,
+        indices,
         sections,
         material_slots,
         bounds,
         settings,
-    } = upload;
+    } = file;
     let cooked = CookedGeometry {
-        vertices: geometry.vertices,
-        indices: geometry.indices,
+        vertices,
+        indices,
         sections,
         tiled_key: 0,
         fallback: None,
     };
     #[cfg(feature = "gpu")]
     let cooked = cook_to_draw(source, content_id, &settings, cooked);
-    #[cfg(not(feature = "gpu"))]
-    let _ = settings;
     let CookedGeometry {
         vertices,
         indices,
@@ -524,25 +578,34 @@ fn load_mesh_asset_data(source: &str) -> Result<LoadedMesh, String> {
         tiled_key,
         fallback,
     } = cooked;
-    Ok(LoadedMesh {
+    // Instances take the asset's default when they are placed. Virtual geometry
+    // shows the fallback, so the full geometry stays on the disk; one that turns
+    // it off asks for it (`LoadedMesh::ready_to_upload`).
+    let shows_full = fallback.is_none() || !settings.virtual_geometry;
+    let loaded = LoadedMesh {
         fallback,
-        vertices: vertices.into(),
-        indices: indices.into(),
+        vertices,
+        indices,
         sections,
         material_slots,
         bounds_local: local_bounding_sphere_from_bounds(bounds),
         content_id,
         tiled_key,
-    })
+        warmth: Warmth::default(),
+    };
+    if shows_full {
+        loaded.read_geometry();
+    }
+    Ok(loaded)
 }
 
 /// A mesh file's geometry on its way into a [`LoadedMesh`].
 struct CookedGeometry {
-    vertices: Vec<PackedVertex>,
-    indices: Vec<u32>,
+    vertices: SharedSlice<PackedVertex>,
+    indices: SharedSlice<u32>,
     sections: Vec<MeshSection>,
     tiled_key: u128,
-    fallback: Option<(Arc<MeshGeometry>, f32)>,
+    fallback: Option<FallbackCut>,
 }
 
 /// What drawing (and picking) the mesh wants of its geometry: the
@@ -585,19 +648,25 @@ fn cook_to_draw(
                     occlusion_test: tiling.occlusion_test,
                 },
             );
-            (vertices, indices, sections) = (tiled.vertices, tiled.indices, tiled.sections);
+            vertices = tiled.vertices.into();
+            indices = tiled.indices.into();
+            sections = tiled.sections;
         }
     }
-    // The SceneDB asset loader runs this on an asset worker. Build the CPU
-    // spatial index before publishing the payload so the first viewport pick
-    // never has to build a BVH on the render thread.
+    // The SceneDB asset loader runs this on an asset worker: make the ray index
+    // here, so that the first viewport pick does not wait for it.
     if content_id != 0 {
         let key = if tiled_key != 0 {
             tiled_key
         } else {
             content_id
         };
-        crate::mesh_spatial::prewarm_mesh_bvh(MeshGeometryKey(key), &vertices, &indices);
+        crate::mesh_spatial::prepare_mesh_bvh(
+            std::path::Path::new(source),
+            MeshGeometryKey(key),
+            &vertices,
+            &indices,
+        );
     }
     CookedGeometry {
         vertices,
@@ -639,8 +708,8 @@ fn bind_loaded_mesh(
     // fallback included); the virtual-geometry host cuts a new one.
     component.full_geometry = None;
     // Shared with every other instance of the asset: no vertex is copied.
-    component.vertices = Arc::clone(&mesh.vertices);
-    component.indices = Arc::clone(&mesh.indices);
+    component.vertices = mesh.vertices.clone();
+    component.indices = mesh.indices.clone();
     component.material_slots =
         reconcile_material_slots(&component.material_slots, &mesh.material_slots);
     apply_legacy_material_override(component);
@@ -665,11 +734,15 @@ fn show_loaded_fallback(component: &mut StaticMeshComponent, mesh: &Arc<LoadedMe
     // An instance that draws virtual geometry shows the fallback from the
     // start, so its full geometry is never uploaded. The virtual-geometry host
     // shows the full one again where a renderer cannot draw clusters.
-    if let Some((fallback, _)) = &mesh.fallback {
-        if crate::virtual_geometry_host::wanted_content(component) == Some(mesh.content_id) {
+    if let Some(cut) = &mesh.fallback {
+        // One that draws the full geometry shows the fallback for the frames its
+        // file takes to read; the host then shows the full one.
+        if crate::virtual_geometry_host::wanted_content(component) == Some(mesh.content_id)
+            || !mesh.ready_to_upload()
+        {
             let key = MeshGeometryKey(mesh.content_id);
             let full = Arc::clone(mesh);
-            component.show_fallback(fallback, |_| FullGeometry::Asset { key, mesh: full });
+            component.show_fallback(&cut.geometry, |_| FullGeometry::Asset { key, mesh: full });
         }
     }
 }
@@ -677,8 +750,8 @@ fn show_loaded_fallback(component: &mut StaticMeshComponent, mesh: &Arc<LoadedMe
 /// The "no mesh" geometry: what a component without a loadable mesh shows.
 fn clear_mesh_geometry(component: &mut StaticMeshComponent) {
     component.bounds_local = [0.0, 0.0, 0.0, 0.5];
-    component.vertices = Arc::default();
-    component.indices = Arc::default();
+    component.vertices = SharedSlice::default();
+    component.indices = SharedSlice::default();
     component.mesh_sections.clear();
     component.material_slot_metadata.clear();
     component.geometry_key = MeshGeometryKey::NONE;
@@ -1339,7 +1412,6 @@ type RegisteredStaticMeshMaterialSlots = StaticMeshMaterialSlots;
 /// `Pod` rows.
 #[engine_class(
     category = "Rendering",
-    default,
     clone,
     debug,
     serialize,
@@ -1408,6 +1480,12 @@ pub struct StaticMeshComponent {
     #[serde(default)]
     pub foliage_ground: bool,
 
+    /// Decals paint this object. Off: a decal whose box reaches it leaves it as it is, for a
+    /// surface with a look of its own (moss, a plant, glass) among surfaces that take them.
+    #[property]
+    #[serde(default = "yes")]
+    pub receives_decals: bool,
+
     /// Cut away: this mesh's surface inside the box [`Self::cut_away_center`],
     /// [`Self::cut_away_size`] is not drawn, so a camera above sees into a
     /// ship or a house (Pulsar-Native#2464). Tick it on the meshes that can
@@ -1468,7 +1546,7 @@ pub struct StaticMeshComponent {
     /// ([`LoadedMesh`]), an `Arc` clone per instance, as the GPU copy is one
     /// interned range per content id. SceneDB's derive reads the elements
     /// only when a content id first reaches the pool.
-    pub vertices: Arc<[PackedVertex]>,
+    pub vertices: SharedSlice<PackedVertex>,
     /// See [`Self::vertices`] -- same rules, the index half of the same
     /// upload, interned under the SAME `geometry_key` content id (a separate
     /// pool from `vertices`' own -- see `gpu::interned_pool`'s module doc
@@ -1476,7 +1554,7 @@ pub struct StaticMeshComponent {
     /// them).
     #[gpu(buffer = "builtin_mesh_index", mirror = Once, content_id = "geometry_key", shared)]
     #[serde(skip)]
-    pub indices: Arc<[u32]>,
+    pub indices: SharedSlice<u32>,
 
     /// Names and source material indices discovered while loading the mesh.
     /// These are asset metadata, not authored per-instance overrides.
@@ -1507,9 +1585,51 @@ pub struct StaticMeshComponent {
     /// cluster build read the full geometry ([`Self::source_vertices`]).
     #[serde(skip)]
     pub full_geometry: Option<FullGeometry>,
+
+    /// The shown fallback's [`MeshGeometry::surface_error`]; read it with
+    /// [`Self::surface_error`].
+    #[serde(skip)]
+    pub fallback_error: f32,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Default for StaticMeshComponent {
+    fn default() -> Self {
+        Self {
+            mesh_asset: Default::default(),
+            material_slots: Default::default(),
+            legacy_material_override: None,
+            movability: Default::default(),
+            virtual_geometry: false,
+            impostor: false,
+            foliage_ground: false,
+            receives_decals: true,
+            cut_away: false,
+            cut_away_center: [0.0; 3],
+            cut_away_size: [0.0; 3],
+            mesh: Default::default(),
+            geometry_key: Default::default(),
+            vertices: Default::default(),
+            indices: Default::default(),
+            material_slot_metadata: Vec::new(),
+            mesh_sections: Vec::new(),
+            bounds_local: [0.0; 4],
+            full_geometry: None,
+            fallback_error: 0.0,
+        }
+    }
 }
 
 impl StaticMeshComponent {
+    /// How far the geometry `vertices`/`indices` hold may be off the mesh's
+    /// surface, in the mesh's units: 0 unless the instance shows its fallback.
+    pub fn surface_error(&self) -> f32 {
+        if self.full_geometry.is_some() { self.fallback_error } else { 0.0 }
+    }
+
     /// The content key of the mesh's full geometry: [`Self::geometry_key`],
     /// or while the instance shows its fallback, the full geometry's. The
     /// identity of the mesh's virtual-geometry asset.
@@ -1541,17 +1661,17 @@ impl StaticMeshComponent {
     }
 
     /// [`Self::source_vertices`], shared rather than copied.
-    pub fn source_shared_vertices(&self) -> Arc<[PackedVertex]> {
+    pub fn source_shared_vertices(&self) -> SharedSlice<PackedVertex> {
         self.full_geometry
             .as_ref()
-            .map_or_else(|| Arc::clone(&self.vertices), FullGeometry::shared_vertices)
+            .map_or_else(|| self.vertices.clone(), FullGeometry::shared_vertices)
     }
 
     /// [`Self::source_indices`], shared rather than copied.
-    pub fn source_shared_indices(&self) -> Arc<[u32]> {
+    pub fn source_shared_indices(&self) -> SharedSlice<u32> {
         self.full_geometry
             .as_ref()
-            .map_or_else(|| Arc::clone(&self.indices), FullGeometry::shared_indices)
+            .map_or_else(|| self.indices.clone(), FullGeometry::shared_indices)
     }
 
     /// Show `fallback` in place of the full geometry, keeping the full one in
@@ -1565,10 +1685,11 @@ impl StaticMeshComponent {
             let kept = full(self);
             self.full_geometry = Some(kept);
         }
-        self.vertices = Arc::clone(&fallback.vertices);
-        self.indices = Arc::clone(&fallback.indices);
+        self.vertices = fallback.vertices.clone();
+        self.indices = fallback.indices.clone();
         self.mesh_sections = fallback.sections.clone();
         self.geometry_key = fallback.key;
+        self.fallback_error = fallback.surface_error;
     }
 
     /// Show the full geometry again (a no-op unless the fallback shows).

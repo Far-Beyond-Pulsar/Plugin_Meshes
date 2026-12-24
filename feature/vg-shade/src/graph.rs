@@ -17,7 +17,7 @@ use helio_core::{
     PassContext, PrepareContext, RenderPass, ResourceKey, Result as HelioResult, ViewGroup,
 };
 use helio_pass_vg_cull::{VgCullFrameData, VgCullInputs};
-use helio_pass_vg_raster::VgRasterFrameData;
+use helio_pass_vg_raster::{VgMaskedShare, VgRasterFrameData};
 use helio_vg_format::VgRun;
 
 use std::sync::Arc;
@@ -34,6 +34,10 @@ use crate::{VgShade, VgShadeDebug, VgShadeGlobals, VgShadeInputs, VgShadeKernels
 pub struct VgShadeSources {
     pub queue: wgpu::Queue,
     pub kernels: VgShadeKernels,
+    /// The cut-out raster pipelines, one set as well.
+    pub masked: VgMaskedShare,
+    /// The cull pipelines, one set as well.
+    pub cull: helio_pass_vg_cull::VgCullShare,
     pub owned: Option<helio_mesh_api::OwnedGeometryLink>,
 }
 
@@ -49,6 +53,8 @@ impl VgShadeSources {
         Self {
             queue: queue.clone(),
             kernels: VgShadeKernels::new(device, queue, templates),
+            masked: VgMaskedShare::default(),
+            cull: Default::default(),
             owned,
         }
     }

@@ -34,7 +34,7 @@ pub struct Mesh {
 impl Head {
     /// The header and metadata of the file, and whether its cluster data is
     /// what this builder makes.
-    pub fn read(path: &Path) -> Result<(Self, bool), String> {
+    pub fn read(path: &Path, keep_cover: bool) -> Result<(Self, bool), String> {
         let e = |e: std::io::Error| e.to_string();
         let mut file = File::open(path).map_err(e)?;
         let mut raw = [0u8; HEADER];
@@ -80,6 +80,7 @@ impl Head {
                 && h.version == helio_vg_format::FORMAT_VERSION
                 && h.content_id == head.content
                 && helio_vg_build::is_current_cook(&h)
+                && helio_vg_build::keeps_cover(&h) == keep_cover
         };
         Ok((head, current))
     }
@@ -110,8 +111,6 @@ impl Head {
             file.read_exact(&mut v).map_err(e)?;
             let f = |o: usize| f32::from_le_bytes(v[o..o + 4].try_into().unwrap());
             let w = |o: usize| u32::from_le_bytes(v[o..o + 4].try_into().unwrap());
-            // The vertex keeps its second uv as unorm16.
-            let q = |x: f32| f32::from((x.clamp(0.0, 1.0) * 65535.0).round() as u16) / 65535.0;
             positions.push([f(0), f(4), f(8)]);
             let uv = [f(16), f(20)];
             mapped |= uv != [0.0; 2];
@@ -120,7 +119,7 @@ impl Head {
                 w(36),
                 f(12),
                 uv,
-                [q(f(24)), q(f(28))],
+                [f(24), f(28)],
             ));
         }
         if !mapped {

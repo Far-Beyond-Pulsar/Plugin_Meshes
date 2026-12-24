@@ -50,7 +50,13 @@ pub mod clade_vg;
 pub mod clade_vg_cook;
 #[cfg(feature = "gpu")]
 pub mod clade_view;
+#[cfg(feature = "gpu")]
+pub mod copy_budget;
 pub mod components;
+#[cfg(feature = "gpu")]
+mod detail_memory;
+#[cfg(feature = "gpu")]
+mod expected_geometry;
 #[cfg(feature = "gpu")]
 pub mod host_part;
 #[cfg(feature = "gpu")]
@@ -71,6 +77,8 @@ mod impostor_owned;
 pub mod impostor_prepare;
 #[cfg(feature = "prepare")]
 mod impostor_progress;
+#[cfg(feature = "prepare")]
+mod loading_status;
 #[cfg(feature = "gpu")]
 mod impostor_residency;
 /// The bake state of a mesh's impostor, for the details panel.
@@ -79,7 +87,17 @@ pub mod impostor_status;
 #[cfg(feature = "gpu")]
 pub mod impostor_store;
 #[cfg(feature = "gpu")]
+pub mod instanced_mesh_host;
+#[cfg(feature = "gpu")]
+pub mod instanced_mesh_pick;
+#[cfg(feature = "gpu")]
+mod instanced_mesh_rays;
+mod ray_standins;
+#[cfg(feature = "gpu")]
+pub mod instanced_mesh_settings;
+#[cfg(feature = "gpu")]
 mod lod_findings;
+mod load_cost;
 pub mod mesh_cache;
 pub mod mesh_files;
 #[cfg(feature = "gpu")]
@@ -102,8 +120,11 @@ mod settings_findings;
 mod shared_blas;
 #[cfg(feature = "gpu")]
 mod small_vg_findings;
+#[cfg(feature = "prepare")]
+mod old_mesh_files;
 #[cfg(feature = "gpu")]
 pub mod skin_cache;
+mod stored_geometry;
 /// How far a mesh matters, for a level that streams.
 pub mod streaming;
 #[cfg(feature = "gpu")]
@@ -160,59 +181,74 @@ pub fn mesh_pick_shape(
 
 /// A local ray against `object`'s enabled meshes' triangles: their full
 /// geometry, also while an instance shows its virtual-geometry fallback.
+/// Deferred when that geometry is a mapped file, which may have to be read, or
+/// when its ray index is still to be made.
 pub fn mesh_hit(
     world: &World,
     object: Entity,
     origin: glam::Vec3,
     direction: glam::Vec3,
-) -> Option<Option<f32>> {
-    let meshes = pulsar_scene_model::attachments::enabled_components_of::<StaticMeshComponent>(
-        world, object,
-    );
-    let has_geometry = meshes.iter().any(|(_, mesh)| {
+) -> Option<engine_backend::scene::pick::RayTest> {
+    use engine_backend::scene::pick::RayTest;
+    let meshes: Vec<_> = pulsar_scene_model::attachments::enabled_components_of::<
+        StaticMeshComponent,
+    >(world, object)
+    .into_iter()
+    .filter(|(_, mesh)| {
         let (vertices, indices) = (mesh.source_vertices(), mesh.source_indices());
         vertices.len() >= 3 && (indices.is_empty() || indices.len() >= 3)
-    });
+    })
+    .map(|(_, mesh)| mesh_spatial::RayMesh {
+        key: mesh.source_key(),
+        vertices: mesh.source_shared_vertices(),
+        indices: mesh.source_shared_indices(),
+    })
+    .collect();
     // Skinned meshes are hit as posed now.
     let skinned = pulsar_scene_model::attachments::enabled_components_of::<SkeletalMeshComponent>(
         world, object,
     );
-    let has_geometry = has_geometry || skinned.iter().any(|(_, mesh)| mesh.loaded_mesh.is_some());
-    if !has_geometry {
+    if meshes.is_empty() && !skinned.iter().any(|(_, mesh)| mesh.loaded_mesh.is_some()) {
         return None;
     }
-    Some(
+    let posed = skinned
+        .into_iter()
+        .filter_map(|(instance, mesh)| {
+            let shared = world
+                .get::<components::ShownShared>(instance)
+                .and_then(|shown| components::shared_palette(world, mesh, &shown.0));
+            mesh.raycast_posed(shared.as_deref(), origin, direction)
+        })
+        .min_by(f32::total_cmp);
+    let in_memory = meshes.iter().all(mesh_spatial::RayMesh::in_memory);
+    let test = move || {
         meshes
-            .into_iter()
-            .filter_map(|(_, mesh)| {
-                if mesh.source_vertices().len() < 3 {
-                    return None;
-                }
-                mesh_spatial::raycast_mesh(
-                    mesh.source_key(),
-                    mesh.source_vertices(),
-                    mesh.source_indices(),
-                    origin,
-                    direction,
-                )
-            })
+            .iter()
+            .filter_map(|mesh| mesh.raycast(origin, direction))
+            .chain(posed)
             .filter(|t| *t >= 0.0 && t.is_finite())
-            .chain(skinned.into_iter().filter_map(|(instance, mesh)| {
-                let shared = world
-                    .get::<components::ShownShared>(instance)
-                    .and_then(|shown| components::shared_palette(world, mesh, &shown.0));
-                mesh.raycast_posed(shared.as_deref(), origin, direction)
-            }))
-            .min_by(f32::total_cmp),
-    )
+            .min_by(f32::total_cmp)
+    };
+    Some(if in_memory {
+        RayTest::Done(test())
+    } else {
+        RayTest::Deferred(Box::new(test))
+    })
 }
 
-/// Every enabled mesh triangle in `world`, in its owner's local space (each
-/// mesh's full geometry).
-pub fn mesh_triangles(world: &World, visit: &mut dyn FnMut(Entity, [glam::Vec3; 3]) -> bool) {
+/// Every enabled mesh triangle of the objects `wanted` accepts, in its owner's
+/// local space (each mesh's full geometry, which may be read from its file).
+pub fn mesh_triangles(
+    world: &World,
+    wanted: &dyn Fn(Entity) -> bool,
+    visit: &mut dyn FnMut(Entity, [glam::Vec3; 3]) -> bool,
+) {
     for (_, owner, mesh) in
         pulsar_scene_model::attachments::enabled_components::<StaticMeshComponent>(world)
     {
+        if !wanted(owner) {
+            continue;
+        }
         let vertices = mesh.source_vertices();
         for triangle in mesh.source_indices().chunks_exact(3) {
             let corner = |index: u32| {

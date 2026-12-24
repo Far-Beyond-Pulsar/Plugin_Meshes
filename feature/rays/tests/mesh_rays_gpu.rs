@@ -102,6 +102,8 @@ struct Quad {
     transform: Mat4,
     mask: u8,
     space: u32,
+    /// Its row's `RayInstance::copy_error`.
+    copy_error: f32,
 }
 
 impl Default for Quad {
@@ -121,6 +123,7 @@ impl Default for Quad {
             transform: Mat4::IDENTITY,
             mask: MASK_STATIC,
             space: 0,
+            copy_error: 0.0,
         }
     }
 }
@@ -255,7 +258,7 @@ fn scene(gpu: &Gpu, quads: &[Quad]) -> Scene {
                 skinned_vertex: 0,
                 program: programs.index(q.program),
                 emitter: 0,
-                _pad: 0,
+                copy_error: q.copy_error,
             }
             .in_space(q.space),
         );
@@ -640,6 +643,25 @@ fn trace(
     materials: Option<&Materials>,
     frame: u64,
 ) -> Traced {
+    trace_drawn(
+        gpu, class, rays, count, hits, surfaces, scene, materials, frame, 0.0,
+    )
+}
+
+/// [`trace`] with drawn cuts `drawn` pixels off their meshes.
+#[allow(clippy::too_many_arguments)]
+fn trace_drawn(
+    gpu: &Gpu,
+    class: RayClass,
+    rays: &[SceneRay],
+    count: u32,
+    hits: Option<&[SceneHit]>,
+    surfaces: Option<&[SceneSurface]>,
+    scene: Option<&Scene>,
+    materials: Option<&Materials>,
+    frame: u64,
+    drawn: f32,
+) -> Traced {
     let name = match class {
         RayClass::Nearest => "mesh_rays_test_nearest",
         RayClass::Occlusion => "mesh_rays_test_occlusion",
@@ -658,6 +680,7 @@ fn trace(
             .write_buffer(buffer, 0, bytemuck::cast_slice(rows));
     }
     let mut tracer = MeshRayTracer::new(&gpu.device, &gpu.queue, class, MESHES).unwrap();
+    tracer.set_drawn_error(drawn);
     tracer.write_frame(frame, |buffer, bytes| {
         gpu.queue.write_buffer(buffer, 0, bytes)
     });
@@ -1352,6 +1375,83 @@ fn cut_outs_stop_rays_only_where_their_alpha_passes() {
     assert!((second - 0.5).abs() < 0.1, "{second}");
 }
 
+/// A ray that crossed more cut-outs than it tests is not blocked by that: 18 cards, a quarter of each
+/// leaves, crossed through their holes let three quarters past each of the last two. An occlusion ray
+/// is dimmed by that much, a nearest ray stops that often and else reaches the floor.
+#[test]
+fn a_ray_past_many_holes_is_dimmed_by_what_the_rest_cover() {
+    let Some(gpu) = gpu() else { return };
+    const CARDS: usize = 18;
+    let mut quads: Vec<Quad> = (0..CARDS)
+        .map(|k| Quad {
+            flags: RAY_INSTANCE_MASKED | RAY_INSTANCE_TWO_SIDED,
+            transform: Mat4::from_translation(Vec3::new(0.0, 0.0, 0.05 * k as f32)),
+            ..Default::default()
+        })
+        .collect();
+    let texture = alpha_texture(gpu, 64, |x, _| if x < 16 { 255 } else { 0 });
+    let through = 0.75_f32.powi(2);
+    let rays: Vec<SceneRay> = (0..4096)
+        .map(|k| {
+            ray(
+                Vec3::new(0.2 + (k % 64) as f32 * 0.01, (k / 64) as f32 * 0.01, 3.0),
+                Vec3::NEG_Z,
+                10.0,
+                0.0,
+                MASK_ALL,
+            )
+        })
+        .collect();
+    let table = cut_out_materials(gpu, &quads, &texture);
+    let cards = scene(gpu, &quads);
+    let count = rays.len() as u32;
+    let dimmed = trace(
+        gpu,
+        RayClass::Occlusion,
+        &rays,
+        count,
+        None,
+        None,
+        Some(&cards),
+        Some(&table),
+        1,
+    );
+    for (k, hit) in dimmed.hits.iter().enumerate() {
+        assert!(hit.t <= 0.0, "ray {k} is blocked: {hit:?}");
+        let stopped = (hit.b & 1023) as f32 / 1023.0;
+        assert!(
+            (stopped - (1.0 - through)).abs() < 0.01,
+            "ray {k}: {stopped} stopped"
+        );
+    }
+    quads.push(Quad {
+        material: 1,
+        transform: Mat4::from_translation(Vec3::new(0.0, 0.0, -1.0)),
+        ..Default::default()
+    });
+    let table = cut_out_materials(gpu, &quads, &texture);
+    let floored = scene(gpu, &quads);
+    let met = trace(
+        gpu,
+        RayClass::Nearest,
+        &rays,
+        count,
+        None,
+        None,
+        Some(&floored),
+        Some(&table),
+        1,
+    );
+    let floor = met
+        .hits
+        .iter()
+        .filter(|hit| (hit.t - 4.0).abs() < 1e-3)
+        .count() as f32
+        / count as f32;
+    eprintln!("{floor} of the rays reach the floor, {through} expected");
+    assert!((floor - through).abs() < 0.05, "{floor}");
+}
+
 /// The sheet's tint in [`occlusion_scene`].
 const SHEET_TINT: Vec3 = Vec3::new(0.5, 0.25, 1.0);
 
@@ -1608,6 +1708,157 @@ fn a_proxy_instance_is_traced_by_its_face() {
     assert!(proxy_hits[0] > 30 && proxy_hits[1] > 30, "{proxy_hits:?}");
 }
 
+/// A mesh traced through a simplified copy (`RayInstance::copy_error`): a ray
+/// from the drawn surface, which lies up to the error under the copy or over
+/// it, does not meet the copy there, whatever the instance's scale; it meets
+/// what stands further on, and the copy itself from further away than its
+/// error.
+#[test]
+fn a_ray_does_not_meet_the_copy_of_the_surface_it_leaves() {
+    let Some(gpu) = gpu() else { return };
+    let copy = |x: f32, scale: f32, error: f32| Quad {
+        copy_error: error / scale,
+        transform: Mat4::from_scale_rotation_translation(
+            Vec3::splat(scale),
+            Quat::IDENTITY,
+            Vec3::new(x, 0.0, 0.0),
+        ),
+        ..Default::default()
+    };
+    let quads = [
+        copy(0.0, 1.0, 0.02),
+        copy(100.0, 20.0, 0.02),
+        // Exact: a surface under it is in its shadow.
+        copy(200.0, 1.0, 0.0),
+        // Something in the way, 1 m over the second.
+        Quad {
+            transform: Mat4::from_scale_rotation_translation(
+                Vec3::splat(20.0),
+                Quat::IDENTITY,
+                Vec3::new(100.0, 0.0, 1.0),
+            ),
+            ..Default::default()
+        },
+    ];
+    let scene = scene(gpu, &quads);
+    let rows = [material(0.4, 0.0)];
+    let table = materials(gpu, &quad_rows(&quads, &rows));
+    let up = Vec3::new(0.7, 0.1, 0.5).normalize();
+    let from = |x: f32, z: f32, dir: Vec3| ray(Vec3::new(x, 0.1, z), dir, 50.0, 0.0, MASK_ALL);
+    let down = Vec3::new(up.x, up.y, -up.z);
+    // Each ray and how far it gets (none: past everything).
+    let way = |height: f32| Some(height / up.z);
+    let cases = [
+        (from(0.0, -0.01, up), None),
+        (from(0.0, 0.01, down), None),
+        (from(0.0, -0.05, up), way(0.05)),
+        (from(100.0, -0.01, up), way(1.01)),
+        (from(200.0, -0.01, up), way(0.01)),
+    ];
+    let rays: Vec<SceneRay> = cases.iter().map(|(ray, _)| *ray).collect();
+    for class in [RayClass::Nearest, RayClass::Occlusion] {
+        let traced = trace(
+            gpu,
+            class,
+            &rays,
+            rays.len() as u32,
+            None,
+            None,
+            Some(&scene),
+            Some(&table),
+            1,
+        );
+        for (k, (_, stop)) in cases.iter().enumerate() {
+            let t = traced.hits[k].t;
+            match stop {
+                None => assert!(t <= 0.0, "ray {k} met its own surface's copy at {t}"),
+                Some(at) => assert!((t - at).abs() < 1e-3, "ray {k} stopped at {t}, not {at}"),
+            }
+        }
+    }
+}
+
+/// The drawn surface of a virtual-geometry mesh is a cut of its own, off the mesh by up to
+/// `RAY_DRAWN_ERROR` pixels, so an exact copy too stands over the pixels it is drawn under: a pixel's
+/// ray passes it there within that many of its footprints, whatever the scale. A ray from a hit
+/// (which lies on the copy), a mesh drawn exactly, and a ray without a footprint do not.
+#[test]
+fn a_pixel_s_ray_does_not_meet_the_mesh_its_cut_was_drawn_from() {
+    let Some(gpu) = gpu() else { return };
+    let at = |x: f32, scale: f32, flags: u32| Quad {
+        flags,
+        transform: Mat4::from_scale_rotation_translation(
+            Vec3::splat(scale),
+            Quat::IDENTITY,
+            Vec3::new(x, 0.0, 0.0),
+        ),
+        ..Default::default()
+    };
+    let cut = helio_mesh_api::RAY_INSTANCE_CUT;
+    let quads = [at(0.0, 1.0, cut), at(100.0, 20.0, cut), at(200.0, 1.0, 0)];
+    let scene = scene(gpu, &quads);
+    let table = materials(gpu, &quad_rows(&quads, &[material(0.4, 0.0)]));
+    let up = Vec3::new(0.7, 0.1, 0.5).normalize();
+    // 8 cm wide footprints (a pixel at 100 m), 1.33 of them allowed: 10.6 cm.
+    let from = |x: f32, depth: f32, width: f32| {
+        let mut ray = ray(Vec3::new(x, 0.1, -depth), up, 50.0, 0.0, MASK_ALL);
+        ray.cone = SceneRay::cone(width, 0.0, MASK_ALL);
+        ray
+    };
+    let (pixel, hit) = (SceneHit::ORIGIN_SURFACE, 0u32);
+    let cases = [
+        (from(0.0, 0.08, 0.08), pixel, None),
+        (from(100.0, 0.08, 0.08), pixel, None),
+        (from(0.0, 0.2, 0.08), pixel, Some(0.2)),
+        (from(0.0, 0.08, 0.0), pixel, Some(0.08)),
+        (from(200.0, 0.08, 0.08), pixel, Some(0.08)),
+        (from(0.0, 0.08, 0.08), hit, Some(0.08)),
+    ];
+    let rays: Vec<SceneRay> = cases.iter().map(|(ray, ..)| *ray).collect();
+    let asked: Vec<SceneHit> = cases
+        .iter()
+        .map(|(_, origin, _)| SceneHit {
+            t: 0.0,
+            a: *origin,
+            b: 0,
+            c: 0,
+        })
+        .collect();
+    for class in [RayClass::Nearest, RayClass::Occlusion] {
+        let asked = (class == RayClass::Occlusion).then_some(asked.as_slice());
+        let traced = trace_drawn(
+            gpu,
+            class,
+            &rays,
+            rays.len() as u32,
+            asked,
+            None,
+            Some(&scene),
+            Some(&table),
+            1,
+            1.33,
+        );
+        for (k, (_, origin, stop)) in cases.iter().enumerate() {
+            // A nearest-hit row does not say what its ray leaves.
+            if class == RayClass::Nearest && *origin == hit {
+                continue;
+            }
+            let t = traced.hits[k].t;
+            match stop {
+                None => assert!(
+                    t <= 0.0,
+                    "ray {k} met the mesh its surface was drawn from at {t}"
+                ),
+                Some(depth) => assert!(
+                    (t - depth / up.z).abs() < 1e-3,
+                    "ray {k} stopped at {t}, not {}",
+                    depth / up.z
+                ),
+            }
+        }
+    }
+}
+
 /// A skinned instance is traced from the skin cache (`RAY_INSTANCE_SKINNED`):
 /// its hit is where its pose put it and its surface's normal the skinned
 /// one, not the rest mesh's; a new pose refits its deforming BLAS
@@ -1672,7 +1923,7 @@ fn a_skinned_instance_is_traced_where_its_pose_puts_it() {
         skinned_vertex: 0,
         program: 0,
         emitter: 0,
-        _pad: 0,
+        copy_error: 0.0,
     }];
     let instances = init(
         "ray instances",
@@ -4958,6 +5209,61 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             assert!(error.is_none(), "{error:?}");
         }
 
+        /// The points a batch's samples are evaluated at take a row a query,
+        /// tens of MiB of each: only a scene with an emitting mesh holds them.
+        #[test]
+        fn only_a_scene_with_an_emitter_holds_its_points() {
+            let Some((device, queue)) = device() else {
+                return;
+            };
+            let mut scene = scene_db(&device, &queue);
+            spawn_box(
+                &mut scene.world,
+                Vec3::new(0.0, -1.0, 0.0),
+                Vec3::splat(0.5),
+                [0.5; 3],
+            );
+            let rows = Arc::new(Mutex::new(Rows::default()));
+            let mut renderer = renderer(&device, &queue, &scene, &rows, false);
+            let mut rays = SceneDbRayTracing::partial(device.clone(), queue.clone());
+            let frames = Frames::new(&device);
+            let held = || {
+                device
+                    .poll(wgpu::PollType::wait_indefinitely())
+                    .expect("poll");
+                let report = device.generate_allocator_report()?;
+                let points = |name: &str| name.contains("Mesh emitter point");
+                Some(
+                    report
+                        .allocations
+                        .iter()
+                        .filter(|a| points(&a.name))
+                        .count(),
+                )
+            };
+            if held().is_none() {
+                return; // This backend reports no allocations.
+            }
+            frames.run(4, &queue, &mut scene, &mut rays, &mut renderer);
+            assert_eq!(held(), Some(0), "no mesh emits");
+            let panel = spawn_square(
+                &mut scene.world,
+                Vec3::new(0.0, 2.0, 0.0),
+                -Vec3::Y,
+                Vec3::X,
+                1.0,
+                glowing(20.0, None),
+            );
+            frames.run(12, &queue, &mut scene, &mut rays, &mut renderer);
+            // One set at most, however many batches the graph resolves (or
+            // buffers another stage was done with).
+            assert!(held() <= Some(3), "a mesh emits");
+            scene.world.despawn(panel);
+            // The graph's pool gives back what no pass took for 120 frames.
+            frames.run(140, &queue, &mut scene, &mut rays, &mut renderer);
+            assert_eq!(held(), Some(0), "it is gone, and what was held for it");
+        }
+
         #[test]
         fn an_emitter_keeps_its_light_culled_and_laid_out_again() {
             let Some((device, queue)) = device() else {
@@ -5154,4 +5460,70 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             assert!(error.is_none(), "{error:?}");
         }
     }
+}
+
+/// A scene pool grows while a level loads, and each growth finds the stream
+/// idle: neither the trace nor the surfaces draw again, and still only the
+/// pool's own buffer is left.
+#[test]
+fn an_idle_stream_keeps_no_pool_that_grew() {
+    let Some(gpu) = gpu() else {
+        return;
+    };
+    const LABEL: &str = "an_idle_stream_keeps_no_pool_that_grew";
+    pulsar_scenedb::gpu::on_buffer_replaced(helio_core::gpu_cache::release_replaced_buffer);
+    let pool = pulsar_scenedb::gpu::VarLenGpuPool::<u32>::new(gpu.device.clone(), LABEL, 1 << 12);
+    let pool_buffer = || {
+        let mut buffer = None;
+        pool.with_buffer(&mut |b| buffer = Some(b.clone()));
+        buffer.unwrap()
+    };
+    let mut scene = scene(gpu, &[Quad::default()]);
+    let stand_in = scene.vertices.clone();
+    let stream = Stream::new("mesh_rays_test_idle", RayClass::Nearest, 1);
+    let buffers = StreamBuffers::new(&gpu.device, &stream);
+    let down = ray(Vec3::new(0.3, 0.2, 2.0), Vec3::NEG_Z, 10.0, 0.0, MASK_ALL);
+    gpu.queue
+        .write_buffer(&buffers.rays, 0, bytemuck::bytes_of(&down));
+    buffers.set_count(&gpu.queue, 1);
+    let mut tracer =
+        MeshRayTracer::new(&gpu.device, &gpu.queue, RayClass::Nearest, MESHES).unwrap();
+    let mut surfaces =
+        MeshHitSurfaces::new(&gpu.device, hit_programs(gpu), SurfaceDetail::Full, MESHES);
+    let live = || {
+        gpu.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        gpu.device.generate_allocator_report().map(|report| {
+            let named = |a: &&wgpu::wgt::AllocationReport| a.name.contains(LABEL);
+            report.allocations.iter().filter(named).count()
+        })
+    };
+    let epoch = pool.epoch();
+    for step in 0..5u32 {
+        scene.vertices = pool_buffer();
+        let bindings = StreamBindings {
+            header: &buffers.header,
+            rays: &buffers.rays,
+            hits: &buffers.hits,
+            surfaces: buffers.surfaces.as_ref(),
+        };
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        {
+            let mut cmds = helio_core::CommandRecorder::from_encoder(&mut encoder);
+            buffers.clear(&mut cmds);
+            tracer.record(&gpu.device, &mut cmds, bindings, Some(scene.rays()), None);
+            surfaces.record(&gpu.device, &mut cmds, bindings, Some(scene.hits()), None);
+        }
+        gpu.queue.submit([encoder.finish()]);
+        scene.vertices = stand_in.clone();
+        // More than the pool has left: it grows.
+        let words = vec![0u32; 1 << (12 + step)];
+        for _ in 0..2 {
+            pool.write_var_row(&gpu.queue, Default::default(), &words)
+                .unwrap();
+        }
+        assert!(live().is_none_or(|live| live == 1), "after growth {step}");
+    }
+    assert!(pool.epoch() >= epoch + 5, "it grew each time");
 }

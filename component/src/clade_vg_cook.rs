@@ -213,9 +213,9 @@ fn part_table(rows: &[helio_vg_build::PartRow], parts: &[ComposedPart]) -> Vec<C
 
 /// The plant's composed form (module doc), and what its hierarchy above the pieces came to.
 pub fn cook(plant: &Clade) -> Result<(ComposedPlant, HierarchyReport), String> {
-    // The source's base colours without textures: the cook reads none, and every comparison
-    // draws both sides alike.
-    let materials: Vec<Material> = plant.materials.iter().map(|m| Material { tint: m.base_color, ..Material::default() }).collect();
+    // The source's base colours and cut-outs: every comparison draws both sides alike.
+    let materials: Vec<Material> = helio_clade_build::source::from_mesh::gate_materials(&plant.materials);
+    let masks = helio_clade_build::picture::Cutout::of(&materials);
     let foliage: Vec<bool> = plant.materials.iter().map(|m| m.role == MaterialRole::Foliage).collect();
     let (pieces, cooked) = from_asset(plant, materials.clone());
     let mut report = HierarchyReport::default();
@@ -272,7 +272,7 @@ pub fn cook(plant: &Clade) -> Result<(ComposedPlant, HierarchyReport), String> {
         // as far as the first of them: its coarser ones would never be the better choice, and would
         // raise the merged levels' errors past their own.
         let drawn_by_pieces = |px: f32| -> f64 { rules.iter().map(|(levels, kind, scale)| drawn_by_piece(levels, kind, px * scale)).sum() };
-        let (merged, tried) = coarse::prototype_levels(&full, &drawn_by_pieces, &foliage, &MergeOptions::DEFAULT);
+        let (merged, tried) = coarse::prototype_levels(&full, &drawn_by_pieces, &foliage, &masks, &MergeOptions::DEFAULT);
         let first_merged = merged.first().map(|level| level.error);
 
         let mut positions: Vec<[f32; 3]> = Vec::new();
@@ -491,8 +491,8 @@ mod tests {
 
     fn materials() -> Vec<SourceMaterial> {
         vec![
-            SourceMaterial { name: "bark".into(), role: MaterialRole::Solid, albedo: String::new(), base_color: [0.4; 3], alpha_cutoff: None, two_sided: false },
-            SourceMaterial { name: "leaf".into(), role: MaterialRole::Foliage, albedo: String::new(), base_color: [0.2, 0.5, 0.1], alpha_cutoff: Some(0.5), two_sided: true },
+            SourceMaterial { name: "bark".into(), role: MaterialRole::Solid, albedo: String::new(), base_color: [0.4; 3], alpha_cutoff: None, two_sided: false, opacity: None },
+            SourceMaterial { name: "leaf".into(), role: MaterialRole::Foliage, albedo: String::new(), base_color: [0.2, 0.5, 0.1], alpha_cutoff: Some(0.5), two_sided: true, opacity: None },
         ]
     }
 

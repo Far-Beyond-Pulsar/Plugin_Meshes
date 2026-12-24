@@ -22,7 +22,7 @@ const FLAG_SW: u32 = 1u;
 
 @group(0) @binding(0) var<storage, read> cameras: array<Camera, 2>;
 @group(0) @binding(1) var<uniform> params: Params;
-@group(0) @binding(2) var<storage, read> static_objects: array<u32>;
+@group(0) @binding(2) var<storage, read> static_objects: array<vec4<u32>>;
 @group(0) @binding(3) var<storage, read> coordinate_spaces: array<mat4x4<f32>>;
 @group(0) @binding(4) var<storage, read> visible: array<VgVisibleCluster>;
 // Shared decode inputs (helio_vg_format::DECODE_WGSL).
@@ -36,7 +36,7 @@ const FLAG_SW: u32 = 1u;
 // (`vg_shade_points.wgsl`); VGS_INVALID where no virtual geometry won.
 @group(0) @binding(10) var<storage, read_write> pixel_program: array<u32>;
 // Composed instances' rows (`static_objects`' layout) and part table.
-@group(0) @binding(13) var<storage, read> vg_composed_words: array<u32>;
+@group(0) @binding(13) var<storage, read> vg_composed_words: array<vec4<u32>>;
 @group(0) @binding(14) var<storage, read> vg_composed_parts: VgComposedTable;
 // The frame's material programs by key (`VgShade::set_programs`): an
 // open-addressed table of a power-of-two count of rows {material class, graph

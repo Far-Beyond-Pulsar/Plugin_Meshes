@@ -1439,8 +1439,8 @@ impl SkinCache {
                 continue;
             }
             let pools = [&vertices, &skin, palette, &self.cache];
-            let groups = state.prepare(device, queue, &self.layout, jobs, pools);
-            pass.set_bind_group(0, state.group(), &[]);
+            let (groups, group) = state.prepare(device, queue, &self.layout, jobs, pools);
+            pass.set_bind_group(0, &group, &[]);
             pass.dispatch_workgroups(groups.min(GROUPS_X), groups.div_ceil(GROUPS_X), 1);
         }
         drop(pass);
@@ -1542,7 +1542,7 @@ impl Shared {
 struct SkinPass {
     frame: wgpu::Buffer,
     jobs: wgpu::Buffer,
-    group: Option<([wgpu::Buffer; 5], wgpu::BindGroup)>,
+    group: helio_core::gpu_cache::BindGroupSlot,
 }
 
 impl SkinPass {
@@ -1566,12 +1566,12 @@ impl SkinPass {
                 64 * JOB_BYTES,
                 wgpu::BufferUsages::STORAGE,
             ),
-            group: None,
+            group: Default::default(),
         }
     }
 
     /// Upload `jobs` over `pools` (the rest vertices, the influences, the
-    /// palettes and the cache). The workgroups they take.
+    /// palettes and the cache). The workgroups they take and what they bind.
     fn prepare(
         &mut self,
         device: &wgpu::Device,
@@ -1579,7 +1579,7 @@ impl SkinPass {
         layout: &wgpu::BindGroupLayout,
         jobs: &mut [SkinJob],
         pools: [&wgpu::Buffer; 4],
-    ) -> u32 {
+    ) -> (u32, wgpu::BindGroup) {
         let mut groups = 0u32;
         for job in jobs.iter_mut() {
             job.first_group = groups;
@@ -1602,29 +1602,14 @@ impl SkinPass {
             _pad: 0,
         };
         queue.write_buffer(&self.frame, 0, bytemuck::bytes_of(&frame));
-        let [vertices, skin, palette, cache] = pools.map(Clone::clone);
-        let key = [self.jobs.clone(), vertices, skin, palette, cache];
-        if self.group.as_ref().is_none_or(|(k, _)| *k != key) {
-            let entries: Vec<_> = std::iter::once(&self.frame)
-                .chain(key.iter())
-                .enumerate()
-                .map(|(binding, buffer)| wgpu::BindGroupEntry {
-                    binding: binding as u32,
-                    resource: buffer.as_entire_binding(),
-                })
-                .collect();
-            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("Skin cache"),
-                layout,
-                entries: &entries,
-            });
-            self.group = Some((key, group));
-        }
-        groups
-    }
-
-    fn group(&self) -> &wgpu::BindGroup {
-        &self.group.as_ref().expect("prepared").1
+        let [vertices, skin, palette, cache] = pools;
+        let group = self.group.buffers(
+            device,
+            layout,
+            "Skin cache",
+            &[&self.frame, &self.jobs, vertices, skin, palette, cache],
+        );
+        (groups, group)
     }
 }
 

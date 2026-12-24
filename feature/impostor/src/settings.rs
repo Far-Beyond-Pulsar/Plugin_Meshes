@@ -369,7 +369,7 @@ pub static IMPOSTORS: Group = Group {
         ))),
         advanced(live(integer(
             "atlas_budget_mb",
-            "Memory Limit (MiB)",
+            "Stand-In Memory (MiB)",
             MEMORY,
             (0, 65_536),
             0,

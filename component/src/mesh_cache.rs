@@ -15,7 +15,9 @@
 //!
 //! v4 adds an optional length-delimited VG chunk after the metadata. v5 adds
 //! validated local-space bounds in the header before geometry; neither changes
-//! the source-geometry content id or discards the classic mesh.
+//! the source-geometry content id or discards the classic mesh. v6 stores the
+//! geometry as the engine reads it ([`PackedVertex`], aligned), so a loaded
+//! mesh can be the file mapped rather than a copy in memory ([`file`]).
 //!
 //! # v2: content-id provenance (Pulsar-Native#632/#658)
 //!
@@ -30,15 +32,25 @@
 //!
 //! v1 files (no id in the header) decode fine — [`decode`] computes the
 //! same hash on the fly and [`crate::mesh_files::load_mesh_upload`]
-//! opportunistically rewrites the file as the current format (v5) so the NEXT
+//! opportunistically rewrites the file as the current format (v6) so the NEXT
 //! load reads the content id and local bounds directly. A failed rewrite (read-only project
 //! dir, etc.) never fails the load itself; the in-memory id from that one
 //! call is still correct, just not persisted.
 
+mod file;
 #[cfg(feature = "gpu")]
 mod model_import;
 #[cfg(feature = "gpu")]
 pub use model_import::*;
+
+use file::Layout;
+#[cfg(feature = "prepare")]
+pub(crate) use file::is_old_file;
+pub(crate) use file::{geometry_counts, is_converted, GeometryCounts};
+pub use file::{
+    MeshAssetFile, map_asset, open_asset, open_converted, read_asset_file, read_metadata,
+    upgrade_asset,
+};
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -58,6 +70,10 @@ const VERSION_WITH_SECTIONS: u32 = 3;
 const VERSION_WITH_VGEO: u32 = 4;
 /// Version 5 adds the authoritative local-space AABB after the v4 lengths.
 const VERSION_WITH_BOUNDS: u32 = 5;
+/// Version 6 is version 5 with the vertices stored as [`PackedVertex`] and the
+/// geometry starting at [`HEADER_V6`]: what a mapping of the file reads. The
+/// content id is still the one the mesh was imported with.
+const VERSION_MAPPABLE: u32 = 6;
 const HEADER: usize = 4 + 4 + 8 + 8; // magic + version + vertex_count + index_count
 /// v2 only: `HEADER` bytes plus a trailing 16-byte `content_id: u128`,
 /// BEFORE the vertex/index payload (so a v1 reader that somehow ignored the
@@ -68,6 +84,8 @@ const HEADER_V3: usize = HEADER_V2 + 8; // metadata byte length
 const HEADER_V4: usize = HEADER_V3 + 8; // embedded vgeo byte length
 const BOUNDS_BYTES: usize = 1 + 6 * 4; // empty flag, min xyz, max xyz
 const HEADER_V5: usize = HEADER_V4 + BOUNDS_BYTES;
+/// The v5 header, padded with zeros so that the geometry is aligned.
+const HEADER_V6: usize = 128;
 
 /// One imported material slot on a static mesh asset. `source_material` is
 /// the material index assigned by the source format (for example FBX); the
@@ -181,7 +199,11 @@ impl MeshLocalBounds {
     };
 
     pub fn from_geometry(geometry: &MeshUpload) -> Option<Self> {
-        Self::EMPTY.with(geometry.vertices.iter().map(|vertex| vertex.position))
+        Self::from_vertices(&geometry.vertices)
+    }
+
+    pub fn from_vertices(vertices: &[PackedVertex]) -> Option<Self> {
+        Self::EMPTY.with(vertices.iter().map(|vertex| vertex.position))
     }
 
     /// These bounds grown to hold `positions`; `None` when one is not finite.
@@ -278,20 +300,9 @@ fn content_id_cache() -> &'static std::sync::Mutex<HashMap<PathBuf, (u128, u64, 
 /// `HandleId::ZERO`-on-failure convention at its call site.
 pub fn content_id_for_path(abs_path: &Path) -> Option<u128> {
     if abs_path.extension().and_then(|e| e.to_str()) == Some("mesh") {
-        if let Ok(bytes) = engine_fs::virtual_fs::read_file(abs_path) {
-            if bytes.len() >= HEADER_V2 && &bytes[0..4] == MAGIC {
-                if let Ok(version) = bytes[4..8].try_into().map(u32::from_le_bytes) {
-                    if version == VERSION
-                        || version == VERSION_WITH_SECTIONS
-                        || version == VERSION_WITH_VGEO
-                        || version == VERSION_WITH_BOUNDS
-                    {
-                        if let Ok(id_bytes) = bytes[HEADER..HEADER_V2].try_into() {
-                            return Some(u128::from_le_bytes(id_bytes));
-                        }
-                    }
-                }
-            }
+        let header = engine_fs::virtual_fs::read_file_prefix(abs_path, HEADER_V6);
+        if let Some(id) = header.ok().and_then(|bytes| Layout::parse(&bytes)?.content_id) {
+            return Some(id);
         }
     }
 
@@ -366,16 +377,20 @@ pub fn prime_content_id_cache(abs_path: &Path, id: u128) {
 /// always produce the same id; this crate never claims anything stronger
 /// (e.g. semantic equivalence of differently-tessellated meshes).
 pub fn content_id_for_bytes(mesh: &MeshUpload) -> u128 {
-    let mut buf =
-        Vec::with_capacity(mesh.vertices.len() * DISK_VERTEX_BYTES + mesh.indices.len() * 4);
-    buf.extend_from_slice(&disk_vertex_bytes(&mesh.vertices));
-    buf.extend_from_slice(bytemuck::cast_slice(&mesh.indices));
-    twox_hash::XxHash3_128::oneshot(&buf)
+    let mut hash = twox_hash::XxHash3_128::new();
+    for vertices in mesh.vertices.chunks(VERTEX_CHUNK) {
+        let disk: Vec<DiskVertex> = vertices.iter().map(DiskVertex::from).collect();
+        hash.write(bytemuck::cast_slice(&disk));
+    }
+    hash.write(bytemuck::cast_slice(&mesh.indices));
+    hash.finish_128()
 }
 
-/// A vertex as every `.mesh` version stores it. A native asset may be a
-/// mesh's only copy, so the file keeps this layout whatever the GPU's
-/// [`PackedVertex`] becomes, and content ids are hashes of these bytes.
+/// Vertices converted at a time, so that no second copy of a mesh is made.
+const VERTEX_CHUNK: usize = 16 * 1024;
+
+/// A vertex as `.mesh` versions up to 5 store it, and as content ids hash it
+/// whatever the GPU's [`PackedVertex`] becomes.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct DiskVertex {
@@ -424,15 +439,7 @@ fn disk_vertex_bytes(vertices: &[PackedVertex]) -> Vec<u8> {
     bytemuck::cast_slice(&disk).to_vec()
 }
 
-/// `bytes` holds whole [`DiskVertex`]es, at any alignment.
-fn read_disk_vertices(bytes: &[u8]) -> Vec<PackedVertex> {
-    bytes
-        .chunks_exact(DISK_VERTEX_BYTES)
-        .map(|chunk| PackedVertex::from(bytemuck::pod_read_unaligned::<DiskVertex>(chunk)))
-        .collect()
-}
-
-fn write_bounds(out: &mut Vec<u8>, bounds: MeshLocalBounds) {
+fn put_bounds(out: &mut Vec<u8>, bounds: MeshLocalBounds) {
     out.push(u8::from(bounds.is_empty));
     for value in bounds.min.into_iter().chain(bounds.max) {
         out.extend_from_slice(&value.to_le_bytes());
@@ -480,37 +487,7 @@ pub fn encode(mesh: &MeshUpload, content_id: u128) -> Vec<u8> {
 /// Serialize a full mesh asset with section and imported material-slot
 /// metadata. Older `.mesh` files remain readable through [`decode_asset`].
 pub fn encode_asset(asset: &MeshAssetUpload, content_id: u128) -> Vec<u8> {
-    let metadata = serde_json::to_vec(&(
-        asset.sections.as_slice(),
-        asset.material_slots.as_slice(),
-        asset.settings,
-    ))
-    .expect("mesh section metadata is serializable");
-    let mesh = &asset.geometry;
-    let geometry_is_empty = asset.geometry.vertices.is_empty();
-    let bounds = if asset.bounds.is_valid() && asset.bounds.is_empty == geometry_is_empty {
-        asset.bounds
-    } else {
-        MeshLocalBounds::from_geometry(&asset.geometry).unwrap_or(MeshLocalBounds::EMPTY)
-    };
-    let mut out = Vec::with_capacity(
-        HEADER_V5
-            + mesh.vertices.len() * DISK_VERTEX_BYTES
-            + mesh.indices.len() * 4
-            + metadata.len(),
-    );
-    out.extend_from_slice(MAGIC);
-    out.extend_from_slice(&VERSION_WITH_BOUNDS.to_le_bytes());
-    out.extend_from_slice(&(mesh.vertices.len() as u64).to_le_bytes());
-    out.extend_from_slice(&(mesh.indices.len() as u64).to_le_bytes());
-    out.extend_from_slice(&content_id.to_le_bytes());
-    out.extend_from_slice(&(metadata.len() as u64).to_le_bytes());
-    out.extend_from_slice(&0u64.to_le_bytes()); // optional vgeo length, populated by vgeo writer
-    write_bounds(&mut out, bounds);
-    out.extend_from_slice(&disk_vertex_bytes(&mesh.vertices));
-    out.extend_from_slice(bytemuck::cast_slice(&mesh.indices));
-    out.extend_from_slice(&metadata);
-    out
+    file::encode(&asset.into(), content_id, &[])
 }
 
 /// Parse a [`MeshUpload`] plus its content id from native `.mesh` bytes, or
@@ -524,141 +501,13 @@ pub fn decode(bytes: &[u8]) -> Option<(MeshUpload, u128)> {
     Some((asset.geometry, id))
 }
 
-/// Decode legacy geometry-only assets (v1/v2), sectioned v3 assets, v4 assets
-/// with an optional trailing VG chunk, and v5 assets with bounds. Legacy assets become a single
+/// Decode a `.mesh` of any version. Geometry-only assets (v1/v2) become a single
 /// section and one unnamed material slot so downstream has one representation.
 pub fn decode_asset(bytes: &[u8]) -> Option<(MeshAssetUpload, u128)> {
-    if bytes.len() < HEADER || &bytes[0..4] != MAGIC {
-        return None;
-    }
-    let version = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
-    if version != 1
-        && version != VERSION
-        && version != VERSION_WITH_SECTIONS
-        && version != VERSION_WITH_VGEO
-        && version != VERSION_WITH_BOUNDS
-    {
-        return None;
-    }
-    let vcount = usize::try_from(u64::from_le_bytes(bytes[8..16].try_into().ok()?)).ok()?;
-    let icount = usize::try_from(u64::from_le_bytes(bytes[16..24].try_into().ok()?)).ok()?;
-    let vbytes = vcount.checked_mul(DISK_VERTEX_BYTES)?;
-    let ibytes = icount.checked_mul(4)?;
-    let (vstart, stored_id, metadata_len) = match version {
-        1 => (HEADER, None, 0usize),
-        VERSION => (
-            HEADER_V2,
-            Some(u128::from_le_bytes(
-                bytes[HEADER..HEADER_V2].try_into().ok()?,
-            )),
-            0,
-        ),
-        VERSION_WITH_SECTIONS => {
-            if bytes.len() < HEADER_V3 {
-                return None;
-            }
-            (
-                HEADER_V3,
-                Some(u128::from_le_bytes(
-                    bytes[HEADER..HEADER_V2].try_into().ok()?,
-                )),
-                usize::try_from(u64::from_le_bytes(
-                    bytes[HEADER_V2..HEADER_V3].try_into().ok()?,
-                ))
-                .ok()?,
-            )
-        }
-        VERSION_WITH_VGEO | VERSION_WITH_BOUNDS => {
-            if bytes.len() < HEADER_V4 {
-                return None;
-            }
-            (
-                if version == VERSION_WITH_BOUNDS {
-                    HEADER_V5
-                } else {
-                    HEADER_V4
-                },
-                Some(u128::from_le_bytes(
-                    bytes[HEADER..HEADER_V2].try_into().ok()?,
-                )),
-                usize::try_from(u64::from_le_bytes(
-                    bytes[HEADER_V2..HEADER_V3].try_into().ok()?,
-                ))
-                .ok()?,
-            )
-        }
-        _ => return None,
-    };
-    let istart = vstart.checked_add(vbytes)?;
-    let geometry_end = istart.checked_add(ibytes)?;
-    let end = geometry_end.checked_add(metadata_len)?;
-    let end = if version == VERSION_WITH_VGEO || version == VERSION_WITH_BOUNDS {
-        end.checked_add(
-            usize::try_from(u64::from_le_bytes(
-                bytes[HEADER_V3..HEADER_V4].try_into().ok()?,
-            ))
-            .ok()?,
-        )?
-    } else {
-        end
-    };
-    if bytes.len() != end {
-        return None;
-    }
-
-    // Read into properly-aligned Vecs: the source byte slice may be at any
-    // alignment.
-    let vertices = read_disk_vertices(&bytes[vstart..istart]);
-    let mut indices = vec![0u32; icount];
-    bytemuck::cast_slice_mut(&mut indices).copy_from_slice(&bytes[istart..geometry_end]);
-
-    let geometry = MeshUpload { vertices, indices };
-    let id = match stored_id {
-        Some(id) => id,
-        // The file's own bytes: what `content_id_for_bytes` hashed.
-        None => twox_hash::XxHash3_128::oneshot(&bytes[vstart..geometry_end]),
-    };
-    let metadata_end = geometry_end.checked_add(metadata_len)?;
-    let (sections, material_slots, settings) = if version == VERSION_WITH_SECTIONS
-        || version == VERSION_WITH_VGEO
-        || version == VERSION_WITH_BOUNDS
-    {
-        decode_metadata(&bytes[geometry_end..metadata_end])?
-    } else if geometry.indices.is_empty() {
-        (Vec::new(), Vec::new(), MeshAssetSettings::default())
-    } else {
-        (
-            vec![MeshSection {
-                first_index: 0,
-                index_count: geometry.indices.len() as u32,
-                material_slot: 0,
-            }],
-            vec![MeshMaterialSlot::default()],
-            MeshAssetSettings::default(),
-        )
-    };
-    let bounds = if version == VERSION_WITH_BOUNDS {
-        let bounds = read_bounds(bytes.get(HEADER_V4..HEADER_V5)?)?;
-        if !bounds.is_valid() || bounds.is_empty != geometry.vertices.is_empty() {
-            return None;
-        }
-        bounds
-    } else {
-        MeshLocalBounds::from_geometry(&geometry)?
-    };
-    Some((
-        MeshAssetUpload {
-            geometry,
-            sections,
-            material_slots,
-            bounds,
-            settings,
-        },
-        id,
-    ))
+    file::read_asset(&mut std::io::Cursor::new(bytes)).map(|(asset, id, _)| (asset, id))
 }
 
-type MeshMetadata = (Vec<MeshSection>, Vec<MeshMaterialSlot>, MeshAssetSettings);
+pub type MeshMetadata = (Vec<MeshSection>, Vec<MeshMaterialSlot>, MeshAssetSettings);
 
 /// The v3+ metadata block: `[sections, material_slots, settings]`, or the
 /// two-element form written before [`MeshAssetSettings`] existed.
@@ -681,71 +530,28 @@ pub fn read_asset_settings(path: &Path) -> MeshAssetSettings {
 }
 
 fn read_asset_settings_inner(path: &Path) -> Option<MeshAssetSettings> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file = engine_fs::virtual_fs::open_read(path).ok()?;
-    let mut header = [0u8; HEADER_V5];
-    let read = read_up_to(&mut file, &mut header)?;
-    if read < HEADER_V3 || &header[0..4] != MAGIC {
-        return None;
-    }
-    let version = u32::from_le_bytes(header[4..8].try_into().ok()?);
-    let vstart = match version {
-        VERSION_WITH_SECTIONS => HEADER_V3,
-        VERSION_WITH_VGEO => HEADER_V4,
-        VERSION_WITH_BOUNDS => HEADER_V5,
-        _ => return None,
-    };
-    if read < vstart {
-        return None;
-    }
-    let vcount = u64::from_le_bytes(header[8..16].try_into().ok()?);
-    let icount = u64::from_le_bytes(header[16..24].try_into().ok()?);
-    let metadata_len = u64::from_le_bytes(header[HEADER_V2..HEADER_V3].try_into().ok()?);
-    let geometry_end = (vstart as u64)
-        .checked_add(vcount.checked_mul(DISK_VERTEX_BYTES as u64)?)?
-        .checked_add(icount.checked_mul(4)?)?;
-    // Metadata is a few KB of JSON; anything far larger is a corrupt header.
-    if metadata_len > 64 << 20 {
-        return None;
-    }
-    file.seek(SeekFrom::Start(geometry_end)).ok()?;
-    let mut metadata = vec![0u8; usize::try_from(metadata_len).ok()?];
-    file.read_exact(&mut metadata).ok()?;
-    decode_metadata(&metadata).map(|(_, _, settings)| settings)
+    read_metadata(path).map(|(_, _, settings)| settings)
 }
 
-/// The local bounds of a native `.mesh` file, without loading it: v5 states them
-/// in its header, and an older file's vertices are read through once. `None` for
-/// another format or a broken file.
+/// The local bounds of a native `.mesh` file, without loading it: v5 and later
+/// state them in the header, and an older file's vertices are read through once.
+/// `None` for another format or a broken file.
 pub fn read_local_bounds(path: &Path) -> Option<MeshLocalBounds> {
+    use std::io::{Read, Seek};
     let mut file = engine_fs::virtual_fs::open_read(path).ok()?;
-    let mut header = [0u8; HEADER_V5];
-    let read = read_up_to(&mut file, &mut header)?;
-    if read < HEADER || &header[0..4] != MAGIC {
-        return None;
+    let layout = file::Layout::read(&mut *file)?;
+    if let Some(bounds) = layout.bounds {
+        return Some(bounds);
     }
-    let vertices_start = match u32::from_le_bytes(header[4..8].try_into().ok()?) {
-        1 => HEADER,
-        VERSION => HEADER_V2,
-        VERSION_WITH_SECTIONS => HEADER_V3,
-        VERSION_WITH_VGEO => HEADER_V4,
-        VERSION_WITH_BOUNDS if read == HEADER_V5 => {
-            return read_bounds(&header[HEADER_V4..]).filter(|bounds| bounds.is_valid());
-        }
-        _ => return None,
-    };
-    let vertices = u64::from_le_bytes(header[8..16].try_into().ok()?);
-    file.seek(std::io::SeekFrom::Start(vertices_start as u64))
+    file.seek(std::io::SeekFrom::Start(layout.vertex_start))
         .ok()?;
-    let mut left = usize::try_from(vertices).ok()?;
-    let mut chunk = vec![0u8; left.min(VERTICES_AT_ONCE) * DISK_VERTEX_BYTES];
+    let mut left = layout.vertices;
+    let mut chunk = vec![0u8; left.min(VERTEX_CHUNK) * DISK_VERTEX_BYTES];
     let mut bounds = MeshLocalBounds::EMPTY;
     while left > 0 {
-        let now = left.min(VERTICES_AT_ONCE);
+        let now = left.min(VERTEX_CHUNK);
         let bytes = &mut chunk[..now * DISK_VERTEX_BYTES];
-        if read_up_to(&mut file, bytes)? < bytes.len() {
-            return None;
-        }
+        file.read_exact(bytes).ok()?;
         bounds = bounds.with(
             bytes
                 .chunks_exact(DISK_VERTEX_BYTES)
@@ -754,22 +560,6 @@ pub fn read_local_bounds(path: &Path) -> Option<MeshLocalBounds> {
         left -= now;
     }
     Some(bounds)
-}
-
-/// How many vertices [`read_local_bounds`] holds in memory while it reads.
-const VERTICES_AT_ONCE: usize = 16 * 1024;
-
-fn read_up_to(reader: &mut impl std::io::Read, buf: &mut [u8]) -> Option<usize> {
-    let mut filled = 0;
-    while filled < buf.len() {
-        match reader.read(&mut buf[filled..]) {
-            Ok(0) => break,
-            Ok(n) => filled += n,
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(_) => return None,
-        }
-    }
-    Some(filled)
 }
 
 fn unpack_snorm4x8(packed: u32) -> [f32; 3] {
@@ -786,7 +576,7 @@ fn unpack_snorm4x8(packed: u32) -> [f32; 3] {
 /// units, so such meshes still show their materials (tiling once per unit).
 /// Meshes with real UVs are untouched. Idempotent.
 pub fn ensure_uv0(mesh: &mut MeshUpload) {
-    if mesh.vertices.is_empty() || mesh.vertices.iter().any(|v| v.tex_coords0 != [0.0, 0.0]) {
+    if !lacks_uv0(&mesh.vertices) {
         return;
     }
     for vertex in &mut mesh.vertices {
@@ -801,4 +591,10 @@ pub fn ensure_uv0(mesh: &mut MeshUpload) {
             [p[0], p[1]]
         };
     }
+}
+
+/// Whether no vertex has a UV ([`ensure_uv0`] gives such a mesh some). Stops at
+/// the first that has one.
+pub(crate) fn lacks_uv0(vertices: &[PackedVertex]) -> bool {
+    !vertices.is_empty() && vertices.iter().all(|v| v.tex_coords0 == [0.0, 0.0])
 }

@@ -64,6 +64,7 @@ pub use surfaces::{HitPrograms, MeshHitSurfacePass, MeshHitSurfaces, Unevaluated
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
+use helio_core::gpu_cache::BindGroupSlot;
 use helio_core::{PassContext, PrepareContext, RenderPass, ResourceKey, Result as HelioResult};
 use helio_frame_api::rays::stream::{RayClass, Stream, Tracer, TracerId};
 use helio_mats::{MaterialBindingConfig, MaterialStandIn, MaterialTextureBindings};
@@ -99,7 +100,7 @@ pub mod payload {
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct GpuFrame {
-    /// x: the frame's seed, y: the tracer's id.
+    /// x: the frame's seed, y: the tracer's id, z: the drawn cuts' error in pixels (`f32` bits).
     info: [u32; 4],
 }
 
@@ -128,6 +129,7 @@ pub fn tracer() -> Tracer {
             }
             // One set of pipelines for every stream of the graph.
             let (device, queue) = (build.env.device.clone(), build.env.queue.clone());
+            let stats = build.env.stats.clone();
             let pipelines = build
                 .env
                 .shared(|| SharedPipelines(None))
@@ -135,7 +137,8 @@ pub fn tracer() -> Tracer {
                 .get_or_insert_with(|| Arc::new(Pipelines::new(&device, &queue)))
                 .clone();
             let tracer =
-                MeshRayTracer::with_pipelines(build.env.device, pipelines, stream.class, id);
+                MeshRayTracer::with_pipelines(build.env.device, pipelines, stream.class, id)
+                    .counting(stats.buffer(), stats.slot(CUT_STAT).index());
             build
                 .graph
                 .add_pass(Box::new(MeshRayPass::new(*stream, tracer)));
@@ -169,6 +172,10 @@ pub fn tracer() -> Tracer {
         }),
     }
 }
+
+/// The rays a frame that met more candidates than one looks at
+/// (`MESH_RAY_CANDIDATES`), of every stream.
+pub const CUT_STAT: &str = "mesh_rays.cut";
 
 /// The graph's [`Pipelines`], made by the first stream's pass.
 struct SharedPipelines(Option<Arc<Pipelines>>);
@@ -293,6 +300,7 @@ impl Pipelines {
             storage(7, true),
             storage(8, true),
             storage(9, true),
+            storage(10, false),
             storage(11, true),
             storage(12, true),
         ];
@@ -391,28 +399,18 @@ fn materials_group(
     })
 }
 
-/// Group 0's inputs, by identity: header, rays, hits, instances, vertices,
-/// indices, proxy vertices, proxy indices, skinned vertices, space groups;
-/// the TLAS.
-struct Inputs {
-    buffers: [wgpu::Buffer; 10],
-    tlas: wgpu::Tlas,
-}
-
-impl Inputs {
-    fn matches(&self, buffers: &[&wgpu::Buffer; 10], tlas: &wgpu::Tlas) -> bool {
-        self.tlas == *tlas && self.buffers.iter().zip(buffers).all(|(a, b)| a == *b)
-    }
-}
-
 /// The meshes' trace of one stream: its class's pipeline, its uniform (seed
 /// and tracer id) and its bind groups, made when their inputs change.
 pub struct MeshRayTracer {
     pipelines: Arc<Pipelines>,
     class: RayClass,
     tracer: TracerId,
+    /// [`helio_mesh_api::RAY_DRAWN_ERROR`].
+    drawn_error: f32,
+    /// The frame's statistics and [`CUT_STAT`]'s slot (a stand-in's first).
+    stats: (wgpu::Buffer, u32),
     frame: wgpu::Buffer,
-    inputs: Option<(Inputs, wgpu::BindGroup)>,
+    inputs: BindGroupSlot,
     /// The scene's material table, by what it was made of.
     materials: Option<((wgpu::Buffer, wgpu::Buffer, u64), wgpu::BindGroup)>,
 }
@@ -447,23 +445,53 @@ impl MeshRayTracer {
             pipelines,
             class,
             tracer,
+            drawn_error: 0.0,
+            stats: (
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("Mesh rays no statistics"),
+                    size: 16,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                    mapped_at_creation: false,
+                }),
+                0,
+            ),
             frame: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("Mesh rays frame"),
                 size: FRAME_BYTES,
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }),
-            inputs: None,
+            inputs: Default::default(),
             materials: None,
         }
     }
 
+    /// Counts the rays the candidates' bound ended in word `slot` of `stats`.
+    pub fn counting(mut self, stats: &wgpu::Buffer, slot: u32) -> Self {
+        self.stats = (stats.clone(), slot);
+        self
+    }
+
+    /// How many pixels a drawn cut may be off its mesh this frame ([`helio_mesh_api::RAY_DRAWN_ERROR`]).
+    pub fn set_drawn_error(&mut self, pixels: f32) {
+        self.drawn_error = if pixels.is_finite() {
+            pixels.max(0.0)
+        } else {
+            0.0
+        };
+    }
+
     /// Writes frame `frame`'s uniform through `write` (buffer, bytes): its
-    /// seed (cut-outs' stochastic test) and the tracer's id.
+    /// seed (cut-outs' stochastic test), the tracer's id and the drawn error.
     pub fn write_frame(&self, frame: u64, write: impl FnOnce(&wgpu::Buffer, &[u8])) {
         let seed = (frame as u32).wrapping_mul(0x9e37_79b9) ^ ((frame >> 32) as u32);
         let uniform = GpuFrame {
-            info: [seed, self.tracer.0, 0, 0],
+            info: [
+                seed,
+                self.tracer.0,
+                self.drawn_error.to_bits(),
+                self.stats.1,
+            ],
         };
         write(&self.frame, bytemuck::bytes_of(&uniform));
     }
@@ -503,39 +531,32 @@ impl MeshRayTracer {
             proxy_indices,
             skinned,
             space_groups,
+            &self.stats.0,
         ];
-        if !self
-            .inputs
-            .as_ref()
-            .is_some_and(|(inputs, _)| inputs.matches(&buffers, scene.tlas))
-        {
-            let mut entries: Vec<wgpu::BindGroupEntry<'_>> = [0, 1, 2, 5, 6, 7, 8, 9, 11, 12]
-                .into_iter()
-                .zip(buffers)
-                .map(|(binding, buffer)| wgpu::BindGroupEntry {
-                    binding,
-                    resource: buffer.as_entire_binding(),
-                })
-                .collect();
-            entries.push(wgpu::BindGroupEntry {
-                binding: 3,
-                resource: self.frame.as_entire_binding(),
-            });
-            entries.push(wgpu::BindGroupEntry {
-                binding: 4,
-                resource: wgpu::BindingResource::AccelerationStructure(scene.tlas),
-            });
-            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let mut entries: Vec<wgpu::BindGroupEntry<'_>> = [0, 1, 2, 5, 6, 7, 8, 9, 11, 12, 10]
+            .into_iter()
+            .zip(buffers)
+            .map(|(binding, buffer)| wgpu::BindGroupEntry {
+                binding,
+                resource: buffer.as_entire_binding(),
+            })
+            .collect();
+        entries.push(wgpu::BindGroupEntry {
+            binding: 3,
+            resource: self.frame.as_entire_binding(),
+        });
+        entries.push(wgpu::BindGroupEntry {
+            binding: 4,
+            resource: wgpu::BindingResource::AccelerationStructure(scene.tlas),
+        });
+        let group = self.inputs.get(
+            device,
+            &wgpu::BindGroupDescriptor {
                 label: Some("Mesh rays"),
                 layout: &self.pipelines.layout,
                 entries: &entries,
-            });
-            let inputs = Inputs {
-                buffers: buffers.map(Clone::clone),
-                tlas: scene.tlas.clone(),
-            };
-            self.inputs = Some((inputs, group));
-        }
+            },
+        );
         match materials {
             Some((rows, textures)) => {
                 let same = self.materials.as_ref().is_some_and(|((r, t, v), _)| {
@@ -563,9 +584,6 @@ impl MeshRayTracer {
             .materials
             .as_ref()
             .map_or(&self.pipelines.no_materials, |(_, group)| group);
-        let Some((_, group)) = &self.inputs else {
-            return;
-        };
         let pipeline = match self.class {
             RayClass::Nearest => &self.pipelines.nearest,
             RayClass::Occlusion => &self.pipelines.occlusion,
@@ -575,7 +593,7 @@ impl MeshRayTracer {
             timestamp_writes: None,
         });
         pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, Some(group), &[]);
+        pass.set_bind_group(0, Some(&group), &[]);
         pass.set_bind_group(1, Some(materials), &[]);
         pass.dispatch_workgroups_indirect(stream.header, 0);
     }
@@ -642,6 +660,9 @@ impl RenderPass for MeshRayPass {
     }
 
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
+        let drawn = ctx.scene_buffers.payload(&helio_mesh_api::RAY_DRAWN_ERROR);
+        self.tracer
+            .set_drawn_error(drawn.map_or(0.0, |pixels| *pixels));
         self.tracer.write_frame(ctx.frame_num, |buffer, bytes| {
             ctx.write_buffer(buffer, 0, bytes)
         });

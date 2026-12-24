@@ -4,8 +4,10 @@
 //! (ranges, table writes, uploads), so this is testable without a device.
 
 use crate::feedback::Feedback;
+use crate::pressure::{Demand, Pressure};
 use crate::ranges::{Range, RangeAlloc};
-use crate::scheduler::{Fetch, PageScheduler, SchedulerConfig, SchedulerStats, Shrink, Upload};
+use crate::feedback::CLASS_NEEDED;
+use crate::scheduler::{Fetch, PageScheduler, PoolShrink, SchedulerConfig, SchedulerStats, Upload};
 use crate::source::VgeoSource;
 use helio_vg_format::*;
 use pulsar_scenedb::{Prefetch, Residency};
@@ -14,10 +16,6 @@ use std::sync::Arc;
 
 /// Residency-table value for a page that is not in the pool.
 pub const PAGE_NOT_RESIDENT: u32 = 0xffff_ffff;
-
-/// Request weight of a page the cut needs now (a prefetch counts 1): urgent
-/// pages are scheduled before any prefetch.
-pub const URGENT_REQUEST_WEIGHT: u32 = 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VgStreamError {
@@ -51,8 +49,6 @@ pub struct VgStreamConfig {
     pub uploads_per_frame: u32,
     /// Root pages uploaded per `update` (eager, so larger than the above).
     pub root_uploads_per_frame: u32,
-    /// Capacity of the GPU request list (distinct pages per readback).
-    pub request_capacity: u32,
     /// Slots allocated up front.
     pub initial_slots: u32,
     /// The fewest slots added each time the pool grows (it grows by half).
@@ -69,7 +65,6 @@ impl Default for VgStreamConfig {
             budget_mb: 512,
             uploads_per_frame: 16,
             root_uploads_per_frame: 64,
-            request_capacity: 4096,
             initial_slots: 64,
             grow_chunk_slots: 256,
             async_loads: true,
@@ -84,6 +79,8 @@ pub struct PageBytes(pub Vec<u8>);
 struct CacheEntry {
     residency: Residency<PageBytes>,
     prefetch: Option<Prefetch<PageBytes>>,
+    /// Frame the scheduler last asked for it.
+    asked: u64,
 }
 
 pub struct AssetEntry {
@@ -122,7 +119,7 @@ pub struct Released {
 /// Work for the GPU half after an update, in this order.
 pub struct UpdateOps {
     /// The pool gave slots back: its pages move before anything is uploaded.
-    pub shrink: Option<Shrink>,
+    pub shrink: Option<PoolShrink>,
     pub uploads: Vec<Upload<Arc<PageBytes>>>,
     /// `(global page, slot or PAGE_NOT_RESIDENT)`.
     pub table_writes: Vec<(u32, u32)>,
@@ -147,6 +144,13 @@ pub struct StoreCore {
     table_version: u64,
     /// New assets registered since the last [`Self::update`] ([`Self::registration_room`]).
     registered: u32,
+    /// Pages the last readback needed, root pages left out.
+    needed: u32,
+    /// Pages it asked for, loading ahead included, and those only something outside the view would have.
+    asked: (u32, u32),
+    /// The same readback's pages by error class, prefetches among them.
+    demand: Demand,
+    pressure: Pressure,
     /// Slots of the assets whose root pages are not all resident yet.
     unready: Vec<u32>,
     /// An asset was released since the last [`Self::update`].
@@ -188,6 +192,10 @@ impl StoreCore {
             asset_slot_capacity: 16,
             table_version: 1,
             registered: 0,
+            needed: 0,
+            asked: (0, 0),
+            demand: Demand::default(),
+            pressure: Pressure::default(),
             unready: Vec::new(),
             released: false,
         }
@@ -281,9 +289,8 @@ impl StoreCore {
         self.sched.slot_of(a.pages.start + local)
     }
 
-    /// Ask for (or keep resident) asset-local pages: each call is a request for
-    /// non-resident pages and a recency touch for resident ones, so calling it
-    /// every frame while the pages are wanted keeps them from being evicted.
+    /// Ask for asset-local pages, or keep them resident, at the smallest error
+    /// the cut acts on: call it every frame while they are needed.
     pub fn request_local_pages(&mut self, asset_slot: u32, locals: &[u32]) {
         let frame = self.frame;
         let Some(base) = self.asset(asset_slot).map(|a| (a.pages.start, a.pages.len)) else {
@@ -291,7 +298,7 @@ impl StoreCore {
         };
         for &l in locals {
             if l < base.1 {
-                self.sched.request(base.0 + l, 1, frame);
+                self.sched.hold(base.0 + l, frame);
             }
         }
     }
@@ -311,6 +318,53 @@ impl StoreCore {
     pub fn slot_capacity(&self) -> u32 {
         self.sched.slot_capacity()
     }
+    pub fn slot_limit(&self) -> u32 {
+        self.sched.slot_limit()
+    }
+
+    /// Pages the views' cuts need as of the last readback, in the pool or not, and every root page:
+    /// the pool that would show the asked-for error everywhere.
+    pub fn wanted_pages(&self) -> u32 {
+        self.sched.pinned_roots() + self.needed
+    }
+
+    /// Pages the last readback asked for, loading ahead included, and the pages it left out because
+    /// only something outside the view wants them (`VgCullConfig::ask_in_view`).
+    pub fn asked_pages(&self) -> (u32, u32) {
+        self.asked
+    }
+
+    /// One step of "Coarser When Memory Is Full" ([`crate::pressure`]), the error raised at most
+    /// `most` times (1: off). Returns the factor on the asked-for error.
+    pub fn step_pressure(&mut self, most: f32) -> f32 {
+        let (roots, limit) = (self.sched.pinned_roots(), self.sched.slot_limit());
+        self.pressure.step(&self.demand, roots, limit, most);
+        self.pressure.raise()
+    }
+
+    /// Let the pool hold at most `slots` pages ([`PageScheduler::set_limit`]). Returns what to copy
+    /// and the residency-table entries that changed.
+    pub fn set_slot_limit(&mut self, slots: u32) -> (PoolShrink, Vec<(u32, u32)>) {
+        let shrink = self.sched.set_limit(slots, self.frame + 1);
+        let writes = self.follow(&shrink);
+        (shrink, writes)
+    }
+
+    /// The residency-table entries a smaller pool changes, written to the shadow.
+    fn follow(&mut self, shrink: &PoolShrink) -> Vec<(u32, u32)> {
+        let evicted = shrink.evicted.iter().map(|&page| (page, PAGE_NOT_RESIDENT));
+        let writes: Vec<(u32, u32)> = evicted
+            .chain(shrink.moved.iter().map(|&(page, _, to)| (page, to)))
+            .collect();
+        for &(page, value) in &writes {
+            self.table[page as usize] = value;
+        }
+        if !writes.is_empty() {
+            self.table_version += 1;
+        }
+        writes
+    }
+
     pub fn cached_pages(&self) -> usize {
         self.caches.len()
     }
@@ -470,19 +524,14 @@ impl StoreCore {
     /// Feed one decoded readback to the scheduler.
     pub fn ingest(&mut self, fb: &Feedback) {
         let frame = self.frame;
-        for &p in &fb.used {
-            self.sched.touch(p, frame);
-        }
-        for &p in &fb.requests {
-            if self.locate(p).is_some() {
-                // The cut needs an urgent page now; a prefetch only ranks by how
-                // often the GPU wants it, below every urgent page.
-                let weight = if fb.urgent.binary_search(&p).is_ok() {
-                    URGENT_REQUEST_WEIGHT
-                } else {
-                    1
-                };
-                self.sched.request(p, weight, frame);
+        self.needed = 0;
+        self.asked = (fb.wanted.len() as u32, fb.left_out);
+        self.demand = Demand::default();
+        for &(page, class) in &fb.wanted {
+            if self.locate(page).is_some() {
+                let root = self.sched.want(page, class, frame);
+                self.needed += u32::from(!root && class >= CLASS_NEEDED);
+                self.demand[usize::from(class)] += u32::from(!root);
             }
         }
     }
@@ -493,14 +542,10 @@ impl StoreCore {
         self.frame += 1;
         self.registered = 0;
         let frame = self.frame;
-        let mut table_writes = Vec::new();
         let shrink = std::mem::take(&mut self.released)
-            .then(|| self.sched.shrink())
+            .then(|| self.sched.give_back())
             .flatten();
-        for &(page, _, slot) in shrink.iter().flat_map(|s| &s.moves) {
-            self.table[page as usize] = slot;
-            table_writes.push((page, slot));
-        }
+        let mut table_writes = shrink.as_ref().map(|s| self.follow(s)).unwrap_or_default();
         let async_loads = self.cfg.async_loads;
         let (max_up, max_root) = (self.cfg.uploads_per_frame, self.cfg.root_uploads_per_frame);
 
@@ -531,8 +576,10 @@ impl StoreCore {
                         },
                     ),
                     prefetch: None,
+                    asked: frame,
                 }
             });
+            entry.asked = frame;
             if !async_loads || entry.residency.is_resident() {
                 return match entry.residency.get() {
                     Ok(b) => Fetch::Ready(b),
@@ -571,6 +618,9 @@ impl StoreCore {
             // a resident page stays in memory.
             self.caches.remove(&u.page);
         }
+        // Nor do the bytes of a page that was read but is no longer next in line.
+        let keep = self.cfg.scheduler.request_ttl_frames;
+        self.caches.retain(|_, entry| frame - entry.asked <= keep);
 
         let mut ready_changed = Vec::new();
         let (assets, sched) = (&mut self.assets, &self.sched);
@@ -660,8 +710,8 @@ mod tests {
         for round in 0..30u32 {
             let want = r.page_base + 1 + (round % 8);
             c.ingest(&Feedback {
-                requests: vec![want],
-                ..Feedback::default()
+                wanted: vec![(want, 1)],
+                ..Default::default()
             });
             let ops = c.update();
             for _ in 0..6 {
@@ -680,6 +730,59 @@ mod tests {
     }
 
     #[test]
+    fn the_error_rises_until_what_is_wanted_fits_the_pool() {
+        let mut c = StoreCore::new(cfg(8), 8);
+        let r = c.register(Arc::new(FakeSource::new(9, 40, 1))).unwrap();
+        // 30 pages at 1.5 times the threshold, 4 at 6 times it.
+        let mut raise = 1.0;
+        for _ in 0..100 {
+            let wanted = (1..35).map(|p| (r.page_base + p, if p < 31 { 1.5 } else { 6.0 } / raise));
+            c.ingest(&Feedback {
+                wanted: wanted
+                    .filter(|&(_, ratio)| ratio > 1.0)
+                    .map(|(p, ratio)| (p, crate::feedback::error_class(ratio)))
+                    .collect(),
+                ..Default::default()
+            });
+            c.update();
+            raise = c.step_pressure(16.0);
+        }
+        assert!(raise > 1.5 && raise < 6.0, "{raise}");
+        assert_eq!(c.wanted_pages(), 5, "the root and the four worst");
+        for _ in 0..200 {
+            c.update();
+            raise = c.step_pressure(1.0);
+        }
+        assert_eq!(raise, 1.0, "off");
+    }
+
+    #[test]
+    fn a_smaller_limit_keeps_the_table_true_and_counts_what_is_wanted() {
+        let mut c = StoreCore::new(cfg(8), 8);
+        let r = c.register(Arc::new(FakeSource::new(9, 8, 1))).unwrap();
+        c.update();
+        c.ingest(&Feedback {
+            wanted: (1..8).map(|p| (r.page_base + p, u8::from(p < 6))).collect(),
+            ..Default::default()
+        });
+        c.update();
+        assert_eq!(c.scheduler_stats().resident_pages, 8);
+        assert_eq!(c.wanted_pages(), 6, "the root and five; two are only loaded ahead");
+        let version = c.table_version();
+        let (shrink, writes) = c.set_slot_limit(3);
+        assert_eq!(shrink.evicted.len(), 5);
+        assert_eq!(writes.len(), 5 + shrink.moved.len());
+        assert_ne!(c.table_version(), version);
+        for page in 0..8 {
+            let global = r.page_base + page;
+            let slot = c.slot_of_page(global).unwrap_or(PAGE_NOT_RESIDENT);
+            assert_eq!(c.table()[global as usize], slot);
+            assert!(slot == PAGE_NOT_RESIDENT || slot < 3);
+        }
+        assert_eq!(c.set_slot_limit(8).1, vec![]);
+    }
+
+    #[test]
     fn feedback_for_foreign_pages_is_ignored_and_bad_pages_fail() {
         let mut c = StoreCore::new(cfg(4), 4);
         let mut bad = FakeSource::new(2, 4, 1);
@@ -687,9 +790,8 @@ mod tests {
         let r = c.register(Arc::new(bad)).unwrap();
         c.update();
         c.ingest(&Feedback {
-            requests: vec![900, r.page_base + 2],
-            used: vec![901],
-            ..Feedback::default()
+            wanted: vec![(r.page_base + 2, 1), (900, 1), (901, 1)],
+            ..Default::default()
         });
         let ops = c.update();
         assert!(ops.uploads.is_empty());
