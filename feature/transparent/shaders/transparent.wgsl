@@ -3,6 +3,7 @@
 //!use sky_table
 //!use sky_radiance
 //!use surface_ambient
+//!use surface_environment
 //!use frame_bsdf
 //!use light_list
 //!use light_zbins
@@ -469,15 +470,12 @@ fn fs_main(input: VertexOutput) -> TransparentOutput {
     let ambient = surface_ambient(from_camera, N,
         globals.ambient_color.rgb * globals.ambient_intensity, true) * s.ao;
     // The specular lobe's reflectance (energy kept by multiple scattering)
-    // and the environment along the mirror direction: the sky's radiance, or
-    // the ambient hemisphere without a sky.
+    // and the environment about the mirror direction: the sky through the
+    // lobe, or the ambient hemisphere without a sky.
     let lobe = bsdf_specular_reflectance(NoV, roughness * roughness, f0);
     let R = reflect(-V, N);
-    var environment = surface_ambient(from_camera, R,
+    let environment = surface_sky(from_camera, R, specular_lobe_bands(roughness),
         globals.ambient_color.rgb * globals.ambient_intensity, true);
-    if sky_frame.planet.w > 0.5 {
-        environment = sky_radiance_eval(from_camera * 0.001, R);
-    }
     // The body: diffuse reflection of what does not pass through.
     let body = (1.0 - transmits) * (Lo.diffuse + s.albedo.rgb * (1.0 - metallic) * ambient);
     var radiance = body + Lo.specular + lobe * environment * s.ao + s.emissive;

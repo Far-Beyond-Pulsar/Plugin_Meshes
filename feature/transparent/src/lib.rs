@@ -196,6 +196,7 @@ pub fn program_snippets(
         helio_frame_api::lighting::sky::SKY_TABLE_SNIPPET,
         helio_frame_api::lighting::sky::SURFACE_AMBIENT_SNIPPET,
         helio_frame_api::lighting::sky::SKY_RADIANCE_SNIPPET,
+        helio_frame_api::lighting::sky::SURFACE_ENVIRONMENT_SNIPPET,
         // The octahedral normal map the back faces' normals are stored in.
         helio_frame_api::lighting::indirect_occlusion::SNIPPET,
     ];
