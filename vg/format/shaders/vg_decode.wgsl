@@ -42,7 +42,7 @@ fn vgd_page_word(cluster_slot: u32) -> u32 {
 fn vgd_load_cluster(cluster_slot: u32) -> VgCluster {
     let base = vgd_page_word(cluster_slot);
     // PageHeader.clusters_offset is word 4.
-    let w = base + (vg_page_pool[base + 4u] >> 2u) + (cluster_slot & VGD_SLOT_MASK) * 16u;
+    let w = base + (vg_page_pool[base + 4u] >> 2u) + (cluster_slot & VGD_SLOT_MASK) * VG_CLUSTER_WORDS;
     var c: VgCluster;
     c.sphere = vec4<f32>(
         bitcast<f32>(vg_page_pool[w]), bitcast<f32>(vg_page_pool[w + 1u]),
@@ -59,6 +59,23 @@ fn vgd_load_cluster(cluster_slot: u32) -> VgCluster {
     c.group_id = vg_page_pool[w + 14u];
     c.flags = vg_page_pool[w + 15u];
     return c;
+}
+
+/// What cluster `cluster_slot` occupies, in asset space.
+fn vgd_load_cluster_bounds(cluster_slot: u32) -> VgClusterBounds {
+    let base = vgd_page_word(cluster_slot);
+    // PageHeader: cluster_count is word 3, clusters_offset word 4.
+    let w = base + (vg_page_pool[base + 4u] >> 2u) + vg_page_pool[base + 3u] * VG_CLUSTER_WORDS
+        + (cluster_slot & VGD_SLOT_MASK) * VG_CLUSTER_BOUNDS_WORDS;
+    var b: VgClusterBounds;
+    b.center = vec3<f32>(
+        bitcast<f32>(vg_page_pool[w]), bitcast<f32>(vg_page_pool[w + 1u]),
+        bitcast<f32>(vg_page_pool[w + 2u]));
+    b.max_edge = bitcast<f32>(vg_page_pool[w + 3u]);
+    b.half = vec3<f32>(
+        bitcast<f32>(vg_page_pool[w + 4u]), bitcast<f32>(vg_page_pool[w + 5u]),
+        bitcast<f32>(vg_page_pool[w + 6u]));
+    return b;
 }
 
 fn vgd_tri_count(cl: VgCluster) -> u32 { return cl.counts_material & 0xffu; }

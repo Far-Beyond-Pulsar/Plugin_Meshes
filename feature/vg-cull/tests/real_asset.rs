@@ -67,12 +67,14 @@ fn built_mesh_distance_lod_reduces_triangles_without_holes() {
     let parents = parents_map(&r);
     let slots: Vec<_> = (0..r.header.asset.page_count).map(Some).collect();
     let lookup = |p: u32, local: u32| r.page(p).unwrap().cluster(local).unwrap();
+    let bounds = |p: u32, local: u32| r.page(p).unwrap().cluster_bounds(local).unwrap();
     let asset = RefAsset {
         root_node: r.header.asset.root_node,
         nodes: &r.nodes,
         group_refs: &r.group_refs,
         page_slot: &slots,
         cluster: &lookup,
+        bounds: &bounds,
     };
     let mut counts = Vec::new();
     for distance in [2.5, 6.0, 12.0, 24.0, 48.0, 96.0] {
@@ -195,6 +197,9 @@ struct Pool<'a> {
 }
 
 impl Pool<'_> {
+    fn bounds(&self, slot: u32, local: u32) -> GpuClusterBounds {
+        self.r.page(self.slot_page[&slot]).unwrap().cluster_bounds(local).unwrap()
+    }
     fn cluster(&self, slot: u32, local: u32) -> GpuCluster {
         self.r
             .page(self.slot_page[&slot])
@@ -220,12 +225,14 @@ fn run_cuts(
             .collect(),
     };
     let lookup = |s: u32, l: u32| pool.cluster(s, l);
+    let bounds = |s: u32, l: u32| pool.bounds(s, l);
     let asset = RefAsset {
         root_node: r.header.asset.root_node,
         nodes: &r.nodes,
         group_refs: &r.group_refs,
         page_slot,
         cluster: &lookup,
+        bounds: &bounds,
     };
     let (mut checked, mut requested) = (0, 0);
     for dist in [2.5f32, 6.0, 20.0, 80.0, 400.0] {
@@ -339,12 +346,14 @@ fn cut_is_exact_on_a_real_asset_fully_resident_and_under_streaming_churn() {
                 slot_page: pool_slot_page,
             };
             let lookup = |s: u32, l: u32| pool.cluster(s, l);
+    let bounds = |s: u32, l: u32| pool.bounds(s, l);
             let asset = RefAsset {
                 root_node: r.header.asset.root_node,
                 nodes: &r.nodes,
                 group_refs: &r.group_refs,
                 page_slot: &page_slot,
                 cluster: &lookup,
+        bounds: &bounds,
             };
             let mut want = select_clusters(&asset, &v, 0.25, &instance(1.0, 0)).requested_pages;
             want.insert((lcg(&mut rng) % pages as u64) as u32);
@@ -405,7 +414,7 @@ fn builder_cone_never_culls_front_faces_and_culls_back_faces_end_to_end() {
                     any_front |= f > 1e-9;
                     all_back &= f < 0.0;
                 }
-                let is_culled = cluster_cone_culled(&v, &inst, c);
+                let is_culled = cluster_cone_culled(&v, &inst, c, &page.cluster_bounds(i as u32).unwrap());
                 if is_culled {
                     culled += 1;
                     assert!(
@@ -428,12 +437,14 @@ fn builder_cone_never_culls_front_faces_and_culls_back_faces_end_to_end() {
     // The same decision through the selection API (instance flag honoured).
     let all: Vec<Option<u32>> = (0..r.header.asset.page_count).map(Some).collect();
     let lookup = |s: u32, l: u32| r.page(s).unwrap().cluster(l).unwrap();
+    let bounds = |s: u32, l: u32| r.page(s).unwrap().cluster_bounds(l).unwrap();
     let asset = RefAsset {
         root_node: r.header.asset.root_node,
         nodes: &r.nodes,
         group_refs: &r.group_refs,
         page_slot: &all,
         cluster: &lookup,
+        bounds: &bounds,
     };
     let v = view(6.0);
     let with = select_clusters_ex(&asset, &v, 0.5, &instance(1.0, INST_CONE_CULL), true)

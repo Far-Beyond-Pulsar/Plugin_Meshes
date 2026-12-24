@@ -193,7 +193,6 @@ pub fn virtual_geometry_runtime_settings(
     let settings = settings.sanitized();
     let (mode, meshes) = match settings.mode {
         VirtualGeometryMode::Auto => (helio_vg_format::VgMode::Auto, true),
-        VirtualGeometryMode::ForceNonRtFallback => (helio_vg_format::VgMode::ForceNonRtFallback, true),
         VirtualGeometryMode::ForceHwRaster => (helio_vg_format::VgMode::ForceHwRaster, true),
         VirtualGeometryMode::Off if clade => (helio_vg_format::VgMode::Auto, false),
         VirtualGeometryMode::Off => (helio_vg_format::VgMode::Off, false),
@@ -205,10 +204,8 @@ pub fn virtual_geometry_runtime_settings(
         page_budget_mb: settings.page_budget_mb,
         max_visible_clusters: settings.max_visible_clusters,
         two_phase_occlusion: settings.two_phase_occlusion,
-        tier3: settings.tier3,
         prefetch_factor: settings.prefetch_factor,
         tile_density_limit: settings.tile_density_limit,
-        dense_sensitivity: settings.dense_sensitivity,
         ..helio_vg_stream::VgRuntimeSettings::default()
     }
 }
@@ -494,9 +491,8 @@ mod tests {
 
     /// Every project setting reaches the runtime settings the cull and raster
     /// passes read (`feature/vg`'s `cull_settings` copies `tau_px`,
-    /// `prefetch_factor` and `tile_density_limit` into `VgCullDynamic`; the
-    /// raster reads `dense_sensitivity` and `tier3`). Distinct non-default
-    /// values, so a field mapped from the wrong source or left at its default
+    /// `prefetch_factor` and `tile_density_limit` into `VgCullDynamic`).
+    /// Distinct non-default values, so a field mapped from the wrong source or left at its default
     /// fails here.
     #[test]
     fn project_settings_are_forwarded_into_the_runtime_settings() {
@@ -505,11 +501,9 @@ mod tests {
             tau_pixels: 3.5,
             prefetch_factor: 4.5,
             tile_density_limit: 0.0,
-            dense_sensitivity: 2.5,
             page_budget_mb: 777,
             max_visible_clusters: 123_456,
             two_phase_occlusion: false,
-            tier3: true,
             ..VirtualGeometrySettings::default()
         };
         let runtime = virtual_geometry_runtime_settings(settings, false);
@@ -520,11 +514,9 @@ mod tests {
             runtime.tile_density_limit, 0.0,
             "0 (valve off) is forwarded"
         );
-        assert_eq!(runtime.dense_sensitivity, 2.5);
         assert_eq!(runtime.page_budget_mb, 777);
         assert_eq!(runtime.max_visible_clusters, 123_456);
         assert!(!runtime.two_phase_occlusion);
-        assert!(runtime.tier3);
     }
 
     /// Clade has its own switch (the user's decision, 2026-12-10): with the project's mode off and
@@ -556,13 +548,11 @@ mod tests {
             VirtualGeometrySettings {
                 prefetch_factor: 1000.0,
                 tile_density_limit: -4.0,
-                dense_sensitivity: 0.0,
                 ..VirtualGeometrySettings::default()
             },
             false,
         );
         assert_eq!(runtime.prefetch_factor, 8.0);
         assert_eq!(runtime.tile_density_limit, 0.0);
-        assert_eq!(runtime.dense_sensitivity, 0.125);
     }
 }

@@ -7,7 +7,7 @@
 // fragment stage for single-sided materials (the pipeline culls nothing, so
 // two-sided foliage keeps both faces).
 //
-// One `draw_indirect` of `3 * 128` vertices per cluster (bin 6 of the cull),
+// One `draw_indirect` of `3 * 128` vertices per cluster (bin 5 of the cull),
 // first_instance 0: the bin's base is `bin_first`, as in `vg_hw_raster.wgsl`.
 // Separate pipeline: the opaque pipeline has no texture bindings and no
 // branches.

@@ -14,6 +14,8 @@
 use helio_vg_format::*;
 use std::sync::Arc;
 
+const NODE_BYTES: usize = std::mem::size_of::<GpuHierarchyNode>();
+
 pub trait VgeoSource: Send + Sync + 'static {
     fn header(&self) -> VgeoHeader;
     /// The always-resident hierarchy, `header().asset.node_count` nodes.
@@ -139,7 +141,7 @@ impl VgeoBytes {
         check(
             "hierarchy",
             header.hierarchy_offset,
-            u64::from(a.node_count) * 96,
+            u64::from(a.node_count) * NODE_BYTES as u64,
         )?;
         check(
             "group refs",
@@ -185,7 +187,7 @@ impl VgeoSource for VgeoBytes {
     fn hierarchy(&self) -> Result<Vec<GpuHierarchyNode>, String> {
         let off = self.header.hierarchy_offset as usize;
         let n = self.header.asset.node_count as usize;
-        Ok(bytemuck::pod_collect_to_vec(&self.slice(off, n * 96)?))
+        Ok(bytemuck::pod_collect_to_vec(&self.slice(off, n * NODE_BYTES)?))
     }
     fn group_refs(&self) -> Result<Vec<GpuGroupRef>, String> {
         let off = self.header.group_refs_offset as usize;
@@ -352,7 +354,7 @@ mod tests {
         let mut hdr = f.header();
         let hs = std::mem::size_of::<VgeoHeader>() as u32;
         hdr.hierarchy_offset = hs;
-        hdr.group_refs_offset = hs + nodes.len() as u32 * 96;
+        hdr.group_refs_offset = hs + nodes.len() as u32 * NODE_BYTES as u32;
         hdr.pages_offset = hdr.group_refs_offset + refs.len() as u32 * 8;
         let mut img = bytemuck::bytes_of(&hdr).to_vec();
         img.extend_from_slice(bytemuck::cast_slice(&nodes));

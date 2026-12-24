@@ -66,10 +66,6 @@ fn entry_points_exist() {
         ("vg_sw_bin", vec!["sw_bin_main"]),
         ("vg_tile_raster", vec!["tile_raster_main"]),
         (
-            "vg_tile_classify",
-            vec!["classify_kept_main", "classify_new_main", "dense_args_main"],
-        ),
-        (
             "vg_hw_raster_masked (bindless)",
             vec!["vs_masked", "fs_masked"],
         ),
@@ -192,9 +188,6 @@ fn the_64_bit_software_kernels_aggregate_their_tile_counters() {
 #[test]
 fn every_scene_kernel_binds_the_instance_contexts() {
     for (label, src) in shaders::all_sources() {
-        if label.starts_with("vg_tile_classify") {
-            continue;
-        }
         let module = validate(label, &src, Capabilities::all()).unwrap_or_else(|e| panic!("{e}"));
         let contexts = module
             .global_variables

@@ -402,17 +402,14 @@ impl VgRayProxies {
         let mut free = self.settings.budget_bytes.saturating_sub(self.live_bytes());
         let mut admitted = Vec::new();
         for (key, build) in ready {
-            let Some(lod) = build.lods.first() else {
-                continue;
-            };
-            let bytes = lod.positions.len() as u64 * VERTEX_BYTES + lod.indices.len() as u64 * 4;
+            let bytes = build.positions.len() as u64 * VERTEX_BYTES + build.indices.len() as u64 * 4;
             if bytes > free {
                 log::warn!(
                     "VG ray proxy {key:#018x}: {} triangles at error {:.4} ({:.2} % of its bounding radius {:.3}) need {} KiB; \
                      the scene's proxy budget ({} MiB, {} KiB free) cannot hold them, so its instances are not traced. \
                      Raise the budget or the proxies' error bound.",
-                    lod.triangle_count(),
-                    lod.error,
+                    build.triangle_count(),
+                    build.error,
                     self.settings.relative_error * 100.0,
                     build.radius,
                     bytes / 1024,
@@ -430,8 +427,8 @@ impl VgRayProxies {
         }
         let (new_vertices, new_indices) = admitted.iter().fold((0u32, 0u32), |(v, i), (_, b)| {
             (
-                v + b.lods[0].positions.len() as u32,
-                i + b.lods[0].indices.len() as u32,
+                v + b.positions.len() as u32,
+                i + b.indices.len() as u32,
             )
         });
         let fits = self.pool.as_ref().is_some_and(|p| {
@@ -443,19 +440,18 @@ impl VgRayProxies {
         }
         let pool = self.pool.as_mut().expect("pool allocated above");
         for (key, build) in admitted {
-            let lod = &build.lods[0];
             let range = ProxyRange {
                 first_vertex: pool.vertex_end,
-                vertex_count: lod.positions.len() as u32,
+                vertex_count: build.positions.len() as u32,
                 first_index: pool.index_end,
-                index_count: lod.indices.len() as u32,
+                index_count: build.indices.len() as u32,
             };
-            let vertices: Vec<[f32; 5]> = lod
+            let vertices: Vec<[f32; 5]> = build
                 .positions
                 .iter()
                 .enumerate()
                 .map(|(v, p)| {
-                    let uv = lod.uvs.get(v).copied().unwrap_or([0.0; 2]);
+                    let uv = build.uvs.get(v).copied().unwrap_or([0.0; 2]);
                     [p[0], p[1], p[2], uv[0], uv[1]]
                 })
                 .collect();
@@ -467,15 +463,15 @@ impl VgRayProxies {
             queue.write_buffer(
                 &pool.indices,
                 u64::from(range.first_index) * 4,
-                bytemuck::cast_slice(&lod.indices),
+                bytemuck::cast_slice(&build.indices),
             );
             pool.vertex_end += range.vertex_count;
             pool.index_end += range.index_count;
             log::info!(
                 "VG ray proxy {key:#018x}: {} triangles of {} (error {:.4}, bounding radius {:.3}), {} KiB of vertices and indices",
-                lod.triangle_count(),
+                build.triangle_count(),
                 build.source_triangles,
-                lod.error,
+                build.error,
                 build.radius,
                 range.bytes() / 1024,
             );
@@ -483,7 +479,7 @@ impl VgRayProxies {
                 key,
                 Proxy {
                     range,
-                    sections: lod.sections.clone(),
+                    sections: build.sections.clone(),
                     source_triangles: build.source_triangles,
                 },
             );

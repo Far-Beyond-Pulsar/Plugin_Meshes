@@ -38,10 +38,8 @@ pub enum VgDebugView {
     RasterTier = 103,
     /// Software-raster overdraw per 16x16 tile.
     SwOverdraw = 104,
-    /// Software triangles overlapping each tile (the dense-tile trigger).
-    DenseOverlap = 105,
-    /// The dense-tile mask.
-    DenseMask = 106,
+    /// Software triangles overlapping each 16x16 tile.
+    SwTileTriangles = 105,
     /// Page residency / streaming pressure.
     PageResidency = 107,
     /// Which cull stage the cluster just survived (phase, frustum, cone, error margins).
@@ -98,14 +96,10 @@ pub mod pixel_source {
     pub const HW: u32 = 1;
     /// Tier 2 compute micro-raster (64-bit atomic or tiled).
     pub const SW: u32 = 2;
-    /// Tier 3 dense-tile depth peel.
-    pub const DENSE: u32 = 3;
-    /// Tier 3 ray query.
-    pub const RT: u32 = 4;
 }
 
 /// Every view in menu order.
-pub const ALL: [VgDebugView; 22] = [
+pub const ALL: [VgDebugView; 21] = [
     VgDebugView::TriangleId,
     VgDebugView::ClusterId,
     VgDebugView::LodLevel,
@@ -113,8 +107,7 @@ pub const ALL: [VgDebugView; 22] = [
     VgDebugView::TriangleSize,
     VgDebugView::RasterTier,
     VgDebugView::SwOverdraw,
-    VgDebugView::DenseOverlap,
-    VgDebugView::DenseMask,
+    VgDebugView::SwTileTriangles,
     VgDebugView::PageResidency,
     VgDebugView::CullSurvival,
     VgDebugView::ErrorVsTau,
@@ -162,8 +155,7 @@ impl VgDebugView {
             Self::TriangleSize => "Triangle Size",
             Self::RasterTier => "Raster Tier",
             Self::SwOverdraw => "SW Overdraw",
-            Self::DenseOverlap => "Dense Tile Overlap",
-            Self::DenseMask => "Dense Tile Mask",
+            Self::SwTileTriangles => "SW Triangles per Tile",
             Self::PageResidency => "Page Residency",
             Self::CullSurvival => "Culling Survival",
             Self::ErrorVsTau => "Error vs Tau",
@@ -192,8 +184,7 @@ impl VgDebugView {
             Self::TriangleSize => "tri_size",
             Self::RasterTier => "tier",
             Self::SwOverdraw => "sw_overdraw",
-            Self::DenseOverlap => "dense_overlap",
-            Self::DenseMask => "dense_mask",
+            Self::SwTileTriangles => "sw_triangles",
             Self::PageResidency => "residency",
             Self::CullSurvival => "cull",
             Self::ErrorVsTau => "error",
@@ -227,15 +218,12 @@ impl VgDebugView {
                 "Projected triangle area in pixels: red sub-pixel, green a few pixels, blue large"
             }
             Self::RasterTier => {
-                "Raster tier: blue hardware (shade by cluster size), green micro-triangle software, orange dense, magenta ray traced"
+                "Raster tier: blue hardware (shade by cluster size), green micro-triangle software"
             }
             Self::SwOverdraw => {
-                "Software-raster depth complexity per 16x16 tile (pixel hits / 256); drives dense-tile selection"
+                "Software-raster depth complexity per 16x16 tile (pixel hits / 256)"
             }
-            Self::DenseOverlap => {
-                "Software triangles overlapping each 16x16 tile; drives dense-tile selection"
-            }
-            Self::DenseMask => "Tiles classified dense this frame (orange) over the software-tile coverage (grey)",
+            Self::SwTileTriangles => "Software triangles overlapping each 16x16 tile",
             Self::PageResidency => {
                 "Streaming: green refined, teal leaf, red fallback parent awaiting its child page (brighter = more urgent)"
             }
@@ -345,14 +333,7 @@ mod tests {
             Some(VgDebugView::PlantHighlight)
         );
         assert!(!(FIRST_ID..END_ID).contains(&PLANT_HIGHLIGHT_MODE));
-        // The five pixel sources are distinct, stable codes.
-        let codes = [
-            pixel_source::NONE,
-            pixel_source::HW,
-            pixel_source::SW,
-            pixel_source::DENSE,
-            pixel_source::RT,
-        ];
-        assert_eq!(codes, [0, 1, 2, 3, 4]);
+        // The pixel sources are distinct, stable codes.
+        assert_eq!([pixel_source::NONE, pixel_source::HW, pixel_source::SW], [0, 1, 2]);
     }
 }

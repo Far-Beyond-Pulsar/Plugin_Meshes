@@ -237,13 +237,8 @@ fn an_enlarged_part_keeps_exact_motion_and_normals() {
             hw_depth: &hw_depth_v,
             scene_depth: &scene_depth_v,
             sw_keys: None,
-            dense_keys: None,
-            rt: None,
-            rt_visible: None,
             remaps: None,
             view_remaps: None,
-            dense_mask: None,
-            dense_merge: false,
             debug: None,
         },
         &VgShadeTargets {
