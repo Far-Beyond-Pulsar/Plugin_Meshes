@@ -80,6 +80,10 @@ pub const RAY_INSTANCES_CULLED: &str = "meshes.ray_instances_culled";
 pub const RAY_STRUCTURES: &str = "meshes.ray_structures";
 pub const RAY_STRUCTURES_DROPPED: &str = "meshes.ray_structures_dropped";
 pub const RAY_INSTANCES_WAITING: &str = "meshes.ray_instances_waiting";
+/// Ray structures built with the opacity micromaps of their cut-outs, and
+/// those whose micromaps are being made (the project's Cut-out Micromaps).
+pub const RAY_MICROMAPS: &str = "meshes.ray_micromaps";
+pub const RAY_MICROMAPS_MAKING: &str = "meshes.ray_micromaps_making";
 /// Coarse volumes (`CanopyVolumes`: a forest's canopy, one box a cell) the traced scene holds as the last
 /// TLAS slots; `meshes.ray_instances` counts the meshes alone.
 pub const RAY_CANOPY_VOLUMES: &str = "meshes.ray_canopy_volumes";
