@@ -111,8 +111,6 @@ impl Head {
             file.read_exact(&mut v).map_err(e)?;
             let f = |o: usize| f32::from_le_bytes(v[o..o + 4].try_into().unwrap());
             let w = |o: usize| u32::from_le_bytes(v[o..o + 4].try_into().unwrap());
-            // The vertex keeps its second uv as unorm16.
-            let q = |x: f32| f32::from((x.clamp(0.0, 1.0) * 65535.0).round() as u16) / 65535.0;
             positions.push([f(0), f(4), f(8)]);
             let uv = [f(16), f(20)];
             mapped |= uv != [0.0; 2];
@@ -121,7 +119,7 @@ impl Head {
                 w(36),
                 f(12),
                 uv,
-                [q(f(24)), q(f(28))],
+                [f(24), f(28)],
             ));
         }
         if !mapped {

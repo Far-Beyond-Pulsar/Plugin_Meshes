@@ -22,7 +22,7 @@ pub struct PackedVertex {
     pub position: [f32; 3],
     /// UV0: materials. It may tile far from zero, so it stays `f32`.
     pub tex_coords0: [f32; 2],
-    /// UV1: the lightmap channel, unorm16 over `0..=1`
+    /// UV1: the second uv set (lightmaps, tiled layers), two half floats
     /// ([`Self::lightmap_uv`]).
     pub tex_coords1: [u16; 2],
     /// snorm8x4: xyz; w unused.
@@ -85,13 +85,13 @@ impl PackedVertex {
     }
 
     pub fn lightmap_uv(&self) -> [f32; 2] {
-        self.tex_coords1.map(|c| f32::from(c) / f32::from(u16::MAX))
+        self.tex_coords1.map(|c| half::f16::from_bits(c).to_f32())
     }
 
-    /// A coordinate outside `0..=1` is clamped to it: the channel is a
-    /// lightmap unwrap.
+    /// Kept as half floats, as cluster data keeps it: a set that tiles leaves
+    /// `0..=1`, and one a material tiles must not be clamped.
     pub fn set_lightmap_uv(&mut self, uv: [f32; 2]) {
-        self.tex_coords1 = uv.map(|c| (c.clamp(0.0, 1.0) * f32::from(u16::MAX)).round() as u16);
+        self.tex_coords1 = uv.map(|c| half::f16::from_f32(c).to_bits());
     }
 }
 
@@ -112,7 +112,7 @@ impl PackedVertex {
     );
     /// Shader location 5: `vec2<f32>`.
     pub const UV1: wgpu::VertexAttribute = attribute(
-        wgpu::VertexFormat::Unorm16x2,
+        wgpu::VertexFormat::Float16x2,
         std::mem::offset_of!(Self, tex_coords1),
         5,
     );
@@ -212,18 +212,14 @@ mod tests {
     }
 
     #[test]
-    fn a_lightmap_uv_stays_within_half_a_step() {
+    fn a_second_uv_keeps_its_repeat() {
         let mut v = PackedVertex::default();
-        for uv in [[0.0, 1.0], [0.5, 0.125], [0.999_9, 0.000_3]] {
+        for uv in [[0.0, 1.0], [0.5, 0.125], [-14.5, 5.9], [-1.0, 2.0]] {
             v.set_lightmap_uv(uv);
             for (got, want) in v.lightmap_uv().into_iter().zip(uv) {
-                assert!(
-                    (got - want).abs() <= 0.5 / 65535.0 + f32::EPSILON,
-                    "{got} {want}"
-                );
+                // Half floats: 11 bits of the value's own size.
+                assert!((got - want).abs() <= want.abs() / 2048.0, "{got} {want}");
             }
         }
-        v.set_lightmap_uv([-1.0, 2.0]);
-        assert_eq!(v.lightmap_uv(), [0.0, 1.0]);
     }
 }
