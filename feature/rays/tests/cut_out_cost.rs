@@ -1,27 +1,26 @@
-//! What cut-out materials (leaves) cost the meshes' tracer, and how much of it
-//! knowing their alpha ahead of the ray could save.
+//! What cut-out materials (leaves) cost the meshes' tracer, and what knowing
+//! their alpha ahead of the ray saves.
 //!
 //! A leaf's triangle is a candidate the shader decides by its alpha
-//! (`mesh_ray_cut_out`), for every ray that meets it. An opacity micromap
-//! (`VK_EXT_opacity_micromap`, DXR 1.2) tells the traversal which parts of the
+//! (`mesh_ray_cut_out`), for every ray that meets it. Opacity micromaps
+//! (`helio_mats::cut_out_opacity`) tell the traversal which parts of the
 //! triangle are there and which are not, so only the parts on the leaf's edge
-//! are still candidates. [`cut`] makes the same division in triangles: it
-//! splits each one until its parts are wholly there (opaque geometry), wholly
-//! absent (left out) or as small as asked (still candidates). Tracing that is
-//! what a micromap of the same level would leave to the shader, on any
-//! hardware, plus the cost of the extra triangles.
+//! are still candidates.
 //!
-//! `a_cut_leaf_stops_the_rays_its_alpha_does` checks the division: rays answer
-//! the same against the cut mesh and the whole one. `cut_out_cost` measures.
+//! `leaves_with_micromaps_stop_the_rays_their_alpha_does` checks them: rays
+//! answer the same with and without. `cut_out_cost` measures.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use glam::{Mat4, Vec2, Vec3};
-use helio_core::{BlasGeometry, BlasManager, BlasSegment, TlasInstanceInput, TlasManager};
+use helio_core::{
+    BlasGeometry, BlasManager, BlasSegment, OpacityMicromaps, TlasInstanceInput, TlasManager,
+};
 use helio_frame_api::rays::stream::{
     RayClass, SceneHit, SceneRay, Stream, StreamBuffers, TracerId, MASK_ALL,
 };
+use helio_mats::{cut_out_opacity, CutOutAlpha, CutOutDetail, CutOutOpacity};
 use helio_mesh_api::{
     RayInstance, RAY_INSTANCE_MASKED, RAY_INSTANCE_PROXY, RAY_INSTANCE_TWO_SIDED,
 };
@@ -40,77 +39,6 @@ struct Alpha {
     texels: Vec<u8>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum There {
-    /// Every sample passes the cutoff.
-    All,
-    /// None does.
-    None,
-    Some,
-}
-
-impl Alpha {
-    /// The cells between four texel centres that hold only samples that pass,
-    /// only ones that do not, or either: a bilinear sample lies between its
-    /// four texels. Cell (x, y) runs from the centre of texel (x, y) to that
-    /// of texel (x + 1, y + 1).
-    fn cells(&self) -> Vec<There> {
-        let n = self.size;
-        let at = |x: u32, y: u32| {
-            f32::from(self.texels[((y % n) * n + x % n) as usize]) / 255.0 >= CUTOFF
-        };
-        (0..n * n)
-            .map(|i| {
-                let (x, y) = (i % n, i / n);
-                let corners = [at(x, y), at(x + 1, y), at(x, y + 1), at(x + 1, y + 1)];
-                match corners.iter().filter(|&&there| there).count() {
-                    4 => There::All,
-                    0 => There::None,
-                    _ => There::Some,
-                }
-            })
-            .collect()
-    }
-}
-
-/// Whether the triangle `uv` (texture coordinates) is all there, not there at
-/// all, or neither. Never wrong about the first two: every cell the triangle
-/// touches is looked at.
-fn there(uv: [Vec2; 3], cells: &[There], size: u32) -> There {
-    // In cells: a texel's centre is at half a texel.
-    let p = uv.map(|c| c * size as f32 - 0.5);
-    let low = (p[0].min(p[1]).min(p[2]) - 1e-3).floor();
-    let high = (p[0].max(p[1]).max(p[2]) + 1e-3).floor();
-    let edges = [(p[0], p[1]), (p[1], p[2]), (p[2], p[0])];
-    let turn = (p[1] - p[0]).perp_dot(p[2] - p[0]).signum();
-    let mut found = None;
-    let mut y = low.y;
-    while y <= high.y {
-        let mut x = low.x;
-        while x <= high.x {
-            // Outside an edge with its whole square: not touched.
-            let centre = Vec2::new(x + 0.5, y + 0.5);
-            let touched = turn == 0.0
-                || edges.iter().all(|&(a, b)| {
-                    let e = (b - a) * turn;
-                    let reach = 0.5 * (e.x.abs() + e.y.abs()) + 1e-3 * (1.0 + e.length());
-                    e.perp_dot(centre - a) >= -reach
-                });
-            if touched {
-                let wrap = |v: f32| (v as i64).rem_euclid(i64::from(size)) as usize;
-                let cell = cells[wrap(y) * size as usize + wrap(x)];
-                if cell == There::Some || found.is_some_and(|f| f != cell) {
-                    return There::Some;
-                }
-                found = Some(cell);
-            }
-            x += 1.0;
-        }
-        y += 1.0;
-    }
-    found.unwrap_or(There::Some)
-}
-
 /// A position and its texture coordinates.
 type Corner = [f32; 5];
 
@@ -125,8 +53,14 @@ impl Triangles {
         self.indices.len() / 3
     }
 
-    fn triangle(&self, t: usize) -> [Corner; 3] {
-        std::array::from_fn(|k| self.corners[self.indices[3 * t + k] as usize])
+    /// The texture coordinates of each triangle.
+    fn uvs(&self) -> impl Iterator<Item = [[f32; 2]; 3]> + '_ {
+        self.indices.chunks_exact(3).map(|t| {
+            std::array::from_fn(|k| {
+                let corner = self.corners[t[k] as usize];
+                [corner[3], corner[4]]
+            })
+        })
     }
 
     /// The triangles of `soup`, each distinct corner once.
@@ -144,74 +78,6 @@ impl Triangles {
     }
 }
 
-/// The parts of a leaf mesh that are wholly there, and those that may be.
-#[derive(Clone, Default)]
-struct Cut {
-    solid: Triangles,
-    mixed: Triangles,
-}
-
-/// `leaves` divided by their alpha, each triangle halved along its edges up to
-/// `levels` times. Parts that come out alike are one triangle.
-fn cut(leaves: &Triangles, alpha: &Alpha, levels: u32) -> Cut {
-    #[derive(Default)]
-    struct Parts {
-        solid: Vec<[Corner; 3]>,
-        mixed: Vec<[Corner; 3]>,
-    }
-    fn split(t: [Corner; 3], levels: u32, cells: &[There], size: u32, out: &mut Parts) -> There {
-        let uv = t.map(|c| Vec2::new(c[3], c[4]));
-        let whole = there(uv, cells, size);
-        if whole != There::Some {
-            if whole == There::All {
-                out.solid.push(t);
-            }
-            return whole;
-        }
-        if levels > 0 {
-            let half =
-                |a: Corner, b: Corner| -> Corner { std::array::from_fn(|k| (a[k] + b[k]) * 0.5) };
-            let [a, b, c] = t;
-            let (ab, bc, ca) = (half(a, b), half(b, c), half(c, a));
-            let before = out.mixed.len();
-            let parts = [[a, ab, ca], [ab, b, bc], [ca, bc, c], [ab, bc, ca]]
-                .map(|part| split(part, levels - 1, cells, size, out));
-            // Four parts that each stayed whole and undecided: the split
-            // decided nothing.
-            if parts == [There::Some; 4] && out.mixed.len() == before + 4 {
-                out.mixed.truncate(before);
-                out.mixed.push(t);
-            }
-        } else {
-            out.mixed.push(t);
-        }
-        There::Some
-    }
-    let cells = alpha.cells();
-    let threads = std::thread::available_parallelism().map_or(4, usize::from);
-    let share = leaves.count().div_ceil(threads).max(1);
-    let parts: Vec<Parts> = std::thread::scope(|scope| {
-        let runs: Vec<_> = (0..leaves.count())
-            .step_by(share)
-            .map(|first| {
-                let cells = &cells;
-                scope.spawn(move || {
-                    let mut out = Parts::default();
-                    for t in first..(first + share).min(leaves.count()) {
-                        split(leaves.triangle(t), levels, cells, alpha.size, &mut out);
-                    }
-                    out
-                })
-            })
-            .collect();
-        runs.into_iter().map(|run| run.join().unwrap()).collect()
-    });
-    Cut {
-        solid: Triangles::of(parts.iter().flat_map(|p| p.solid.iter().copied())),
-        mixed: Triangles::of(parts.iter().flat_map(|p| p.mixed.iter().copied())),
-    }
-}
-
 // ── Trees ───────────────────────────────────────────────────────────────────
 
 struct Tree {
@@ -219,6 +85,20 @@ struct Tree {
     wood: Triangles,
     leaves: Triangles,
     alpha: Alpha,
+}
+
+impl Tree {
+    /// The micromaps of its leaves.
+    fn opacity(&self, detail: CutOutDetail) -> Option<CutOutOpacity> {
+        let alpha = CutOutAlpha::new(
+            self.alpha.size,
+            self.alpha.size,
+            &self.alpha.texels,
+            1.0,
+            CUTOFF,
+        );
+        cut_out_opacity(&alpha, self.leaves.uvs(), true, detail)
+    }
 }
 
 struct Lcg(u64);
@@ -358,9 +238,10 @@ struct Gpu {
     queue: wgpu::Queue,
 }
 
-/// A device with ray queries and `more`; none without them.
+/// A device with ray queries and `more`, and micromaps where it has them; none
+/// without them.
 fn gpu(more: wgpu::Features) -> Option<Gpu> {
-    let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
+    let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env());
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
         ..Default::default()
@@ -375,7 +256,10 @@ fn gpu(more: wgpu::Features) -> Option<Gpu> {
     eprintln!("{} ({:?}, {})", info.name, info.backend, info.driver_info);
     let limits = adapter.limits();
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        required_features: wanted | (adapter.features() & helio_mats::BINDLESS_MATERIAL_FEATURES),
+        required_features: wanted
+            | (adapter.features()
+                & (helio_mats::BINDLESS_MATERIAL_FEATURES
+                    | wgpu::Features::EXPERIMENTAL_OPACITY_MICROMAP)),
         required_limits: wgpu::Limits {
             max_buffer_size: limits.max_buffer_size.min(u64::from(u32::MAX)),
             ..limits
@@ -556,6 +440,10 @@ fn alpha_texture(gpu: &Gpu, alpha: &Alpha) -> wgpu::Texture {
 
 // ── The traced scene ────────────────────────────────────────────────────────
 
+/// Triangles of a mesh, whether a ray decides them by their alpha, and the
+/// micromaps that decide some of them first.
+type Part<'a> = (&'a Triangles, bool, Option<&'a OpacityMicromaps>);
+
 /// Meshes of a tree, a ground and the instances, traced as a projection
 /// publishes them.
 struct Scene {
@@ -571,9 +459,8 @@ struct Scene {
 }
 
 impl Scene {
-    /// `parts` (triangles, whether a ray decides them by their alpha) as one
-    /// mesh placed by `transforms`, over a level ground `ground` metres wide.
-    fn new(gpu: &Gpu, parts: &[(&Triangles, bool)], transforms: &[Mat4], ground: f32) -> Self {
+    /// `parts` as one mesh placed by `transforms`, over a level ground `ground` metres wide.
+    fn new(gpu: &Gpu, parts: &[Part], transforms: &[Mat4], ground: f32) -> Self {
         let g = ground * 0.5;
         let floor = Triangles {
             corners: [[-g, -g], [g, -g], [g, g], [-g, g]]
@@ -581,18 +468,17 @@ impl Scene {
                 .to_vec(),
             indices: vec![0, 2, 1, 0, 3, 2],
         };
-        let parts: Vec<(&Triangles, bool)> =
-            parts.iter().copied().filter(|p| p.0.count() > 0).collect();
-        let meshes = [parts, vec![(&floor, false)]];
+        let parts: Vec<Part> = parts.iter().copied().filter(|p| p.0.count() > 0).collect();
+        let meshes = [parts, vec![(&floor, false, None)]];
         let (mut corners, mut indices) = (Vec::<Corner>::new(), Vec::<u32>::new());
         // A segment's first index, first corner and the triangles it is of.
-        let mut placed: Vec<Vec<(u32, u32, &Triangles, bool)>> = Vec::new();
+        let mut placed: Vec<Vec<(u32, u32, Part)>> = Vec::new();
         for mesh in &meshes {
             let mut segments = Vec::new();
-            for &(part, masked) in mesh {
-                segments.push((indices.len() as u32, corners.len() as u32, part, masked));
-                corners.extend_from_slice(&part.corners);
-                indices.extend_from_slice(&part.indices);
+            for &part in mesh {
+                segments.push((indices.len() as u32, corners.len() as u32, part));
+                corners.extend_from_slice(&part.0.corners);
+                indices.extend_from_slice(&part.0.indices);
             }
             placed.push(segments);
         }
@@ -612,9 +498,10 @@ impl Scene {
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         let mut triangles = 0;
         for (id, segments) in placed.iter().enumerate() {
+            let opacity: Vec<_> = segments.iter().map(|&(_, _, part)| part.2).collect();
             let segments = segments
                 .iter()
-                .map(|&(first_index, first_vertex, part, masked)| {
+                .map(|&(first_index, first_vertex, (part, masked, _))| {
                     triangles += part.count();
                     BlasSegment {
                         geometry: BlasGeometry {
@@ -632,10 +519,11 @@ impl Scene {
                     }
                 })
                 .collect();
-            blas.build(
+            blas.build_with_opacity(
                 id as u64,
                 &mut encoder,
                 segments,
+                &opacity,
                 helio_core::Movability::Static,
             )
             .unwrap();
@@ -661,7 +549,7 @@ impl Scene {
                 custom_data: rows.len() as u32,
                 transform: std::array::from_fn(|i| r[i]),
             });
-            for &(first_index, base_vertex, _, masked) in &placed[mesh] {
+            for &(first_index, base_vertex, (_, masked, _)) in &placed[mesh] {
                 rows.push(RayInstance {
                     first_index,
                     base_vertex,
@@ -790,82 +678,14 @@ fn alike(class: RayClass, a: &[SceneHit], b: &[SceneHit]) -> f64 {
     same as f64 / a.len() as f64
 }
 
-// ── The division ────────────────────────────────────────────────────────────
+// ── The micromaps ──────────────────────────────────────────────────────────
 
+/// Rays with no width (the finest mip, no draw) meet leaves with micromaps where
+/// they meet the same without. Few cards, so that few rays pass more of them than a ray
+/// tests (`MAX_CUT_OUTS`), where the answer without them is a draw.
 #[test]
-fn a_part_said_to_be_there_or_not_is() {
-    let tree = card_tree(400);
-    let n = tree.alpha.size;
-    let sample = |uv: Vec2| {
-        let p = uv * n as f32 - 0.5;
-        let (at, f) = (p.floor(), p - p.floor());
-        let texel = |dx: f32, dy: f32| {
-            let wrap = |v: f32| (v as i64).rem_euclid(i64::from(n)) as usize;
-            f32::from(tree.alpha.texels[wrap(at.y + dy) * n as usize + wrap(at.x + dx)]) / 255.0
-        };
-        let row = |dy| texel(0.0, dy) * (1.0 - f.x) + texel(1.0, dy) * f.x;
-        row(0.0) * (1.0 - f.y) + row(1.0) * f.y >= CUTOFF
-    };
-    let cells = tree.alpha.cells();
-    let mut lcg = Lcg(11);
-    let mut seen = [0; 3];
-    for k in 0..4000 {
-        let reach = [0.6, 0.1, 0.02, 0.004][k % 4];
-        let at = Vec2::new(3.0 * lcg.next() - 1.0, 3.0 * lcg.next() - 1.0);
-        let uv: [Vec2; 3] = std::array::from_fn(|_| {
-            at + Vec2::new(lcg.next() - 0.5, lcg.next() - 0.5) * 2.0 * reach
-        });
-        let said = there(uv, &cells, n);
-        seen[said as usize] += 1;
-        if said == There::Some {
-            continue;
-        }
-        for _ in 0..200 {
-            let (mut a, mut b) = (lcg.next(), lcg.next());
-            if a + b > 1.0 {
-                (a, b) = (1.0 - a, 1.0 - b);
-            }
-            let p = uv[0] + (uv[1] - uv[0]) * a + (uv[2] - uv[0]) * b;
-            assert_eq!(sample(p), said == There::All, "{uv:?} at {p}");
-        }
-    }
-    assert!(seen.iter().all(|&s| s > 100), "{seen:?}");
-}
-
-#[test]
-fn a_cut_mesh_has_less_to_decide_and_no_less_leaf() {
-    let tree = card_tree(400);
-    let area = |t: &Triangles| -> f64 {
-        (0..t.count())
-            .map(|k| {
-                let p = t
-                    .triangle(k)
-                    .map(|c| Vec3::new(c[0], c[1], c[2]).as_dvec3());
-                (p[1] - p[0]).cross(p[2] - p[0]).length() * 0.5
-            })
-            .sum()
-    };
-    let whole = area(&tree.leaves);
-    let n = f64::from(tree.alpha.size);
-    let leaf = tree.alpha.texels.iter().filter(|&&a| a >= 128).count() as f64 / (n * n);
-    let mut undecided = whole;
-    for levels in 1..=4 {
-        let cut = cut(&tree.leaves, &tree.alpha, levels);
-        let (solid, mixed) = (area(&cut.solid), area(&cut.mixed));
-        // One halving may leave every part of a large card undecided.
-        assert!(mixed <= undecided * 1.001, "level {levels}: {mixed}");
-        assert!(solid <= leaf * whole * 1.001 && solid + mixed >= leaf * whole * 0.999);
-        undecided = mixed;
-    }
-    assert!(undecided < whole * 0.5, "{undecided} of {whole}");
-}
-
-/// Rays with no width (the finest mip, no draw) meet the cut mesh where they
-/// meet the whole one. Few cards, so that few rays pass more of them than a ray
-/// tests (`MAX_CUT_OUTS`), where the whole mesh's answer is a draw.
-#[test]
-fn a_cut_leaf_stops_the_rays_its_alpha_does() {
-    let Some(gpu) = gpu(wgpu::Features::empty()) else {
+fn leaves_with_micromaps_stop_the_rays_their_alpha_does() {
+    let Some(gpu) = gpu(wgpu::Features::EXPERIMENTAL_OPACITY_MICROMAP) else {
         return;
     };
     let tree = card_tree(400);
@@ -883,30 +703,28 @@ fn a_cut_leaf_stops_the_rays_its_alpha_does() {
             )
         })
         .collect();
-    let whole = Scene::new(
-        &gpu,
-        &[(&tree.wood, false), (&tree.leaves, true)],
-        &[Mat4::IDENTITY],
-        40.0,
-    );
-    let parts = cut(&tree.leaves, &tree.alpha, 3);
-    let divided = Scene::new(
-        &gpu,
-        &[
-            (&tree.wood, false),
-            (&parts.solid, false),
-            (&parts.mixed, true),
-        ],
-        &[Mat4::IDENTITY],
-        40.0,
-    );
+    let opacity = tree
+        .opacity(CutOutDetail {
+            most_levels: 5,
+            part_texels: 4.0,
+        })
+        .unwrap();
+    assert!(opacity.decided > 0.5, "{}", opacity.decided);
+    let scene = |opacity| {
+        Scene::new(
+            &gpu,
+            &[(&tree.wood, false, None), (&tree.leaves, true, opacity)],
+            &[Mat4::IDENTITY],
+            40.0,
+        )
+    };
+    let (without, with) = (scene(None), scene(Some(&opacity.micromaps)));
     for class in [RayClass::Nearest, RayClass::Occlusion] {
         let mut stream = Rays::new(&gpu, "cut_out_same", class, &rays);
-        stream.trace(&gpu, &whole, &materials, None);
+        stream.trace(&gpu, &without, &materials, None);
         let a = stream.hits(&gpu);
-        stream.trace(&gpu, &divided, &materials, None);
+        stream.trace(&gpu, &with, &materials, None);
         let same = alike(class, &a, &stream.hits(&gpu));
-        // A ray on the very edge of two parts may fall between them.
         assert!(same > 0.9995, "{class:?}: {same}");
         eprintln!("{class:?}: {:.3}% alike", 100.0 * same);
     }
@@ -914,15 +732,16 @@ fn a_cut_leaf_stops_the_rays_its_alpha_does() {
 
 // ── The measurement ─────────────────────────────────────────────────────────
 
-/// GPU milliseconds of a million rays of each kind in a forest: as traced
-/// today, with every leaf's card taken as solid (the wrong picture, the least
-/// a leaf can cost) and with the leaves cut ([`cut`]) to several levels, at
-/// each count of trees in the acceleration structure.
+/// GPU milliseconds of a million rays of each kind in a forest: with every leaf
+/// decided by the shader, with micromaps of several details, and with every
+/// leaf's card taken as solid (the wrong picture, the least a leaf can cost),
+/// at each count of trees in the acceleration structure.
 ///
 /// Run by hand on a quiet GPU: `cut_out_cost --release -- --ignored
 /// --nocapture`. `CUT_OUT_TREES`: files ([`tree_file`]) separated by `;`,
-/// besides the card tree. `CUT_OUT_INSTANCES`, `CUT_OUT_LEVELS`: the counts
-/// and levels, separated by commas.
+/// besides the card tree. `CUT_OUT_INSTANCES`, `CUT_OUT_LEVELS`,
+/// `CUT_OUT_TEXELS`: the counts and the micromaps' details ([`CutOutDetail`]),
+/// separated by commas; no counts prints what the micromaps decide and take.
 #[test]
 #[ignore = "a measurement; run by hand"]
 fn cut_out_cost() {
@@ -930,8 +749,8 @@ fn cut_out_cost() {
     const HEIGHT: u32 = 800;
     const ROUNDS: usize = 3;
     const RUNS: u32 = 8;
-    // A mesh of more triangles than this is not tried (the pools' size).
-    const MOST_TRIANGLES: usize = 12 << 20;
+    // Micromaps of more bytes than this are not tried.
+    const MOST_BYTES: u64 = 512 << 20;
     let Some(gpu) =
         gpu(wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS)
     else {
@@ -942,11 +761,13 @@ fn cut_out_cost() {
         std::env::var(name)
             .unwrap_or_else(|_| otherwise.into())
             .split(',')
+            .filter(|n| !n.trim().is_empty())
             .map(|n| n.trim().parse().unwrap())
             .collect()
     };
-    let counts = list("CUT_OUT_INSTANCES", "4096,16384");
-    let levels = list("CUT_OUT_LEVELS", "0,1,2,3,4,5");
+    let counts = list("CUT_OUT_INSTANCES", "4096");
+    let levels = list("CUT_OUT_LEVELS", "0,2,3,4,5,6");
+    let texels = list("CUT_OUT_TEXELS", "4,16");
     let mut trees = vec![card_tree(5000)];
     if let Ok(files) = std::env::var("CUT_OUT_TREES") {
         trees.extend(files.split(';').map(tree_file));
@@ -964,15 +785,38 @@ fn cut_out_cost() {
     });
     let period = f64::from(gpu.queue.get_timestamp_period());
 
-    println!("| Tree | Trees | Leaves | Triangles | BLAS MB | Camera ms | Sun ms | Bounce ms | Same camera | Same sun | Same bounce | Sunlit |");
-    println!("|---|---|---|---|---|---|---|---|---|---|---|---|");
+    println!("| Tree | Trees | Leaves | Decided | Bake ms | Triangles | BLAS MB | Camera ms | Sun ms | Bounce ms | Same camera | Same sun | Same bounce | Sunlit |");
+    println!("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|");
     for tree in &trees {
         let materials = Materials::new(gpu, &tree.alpha);
-        let cuts: Vec<(u32, Cut)> = levels
-            .iter()
-            .map(|&l| (l, cut(&tree.leaves, &tree.alpha, l)))
-            .take_while(|(_, c)| c.solid.count() + c.mixed.count() <= MOST_TRIANGLES)
-            .collect();
+        let mut bakes = Vec::<(String, CutOutOpacity, f64)>::new();
+        for &part_texels in &texels {
+            for &level in &levels {
+                let detail = CutOutDetail {
+                    most_levels: level as u16,
+                    part_texels: part_texels as f32,
+                };
+                let start = std::time::Instant::now();
+                let Some(opacity) = tree.opacity(detail) else {
+                    continue;
+                };
+                let ms = start.elapsed().as_secs_f64() * 1e3;
+                let known = |(_, other, _): &(String, CutOutOpacity, f64)| {
+                    other.micromaps == opacity.micromaps
+                };
+                if opacity.micromaps.bytes() > MOST_BYTES || bakes.iter().any(known) {
+                    continue;
+                }
+                let name = format!("micromaps, level {level}, {part_texels} texels");
+                eprintln!(
+                    "{}, {name}: {:.1}% decided, {:.1} MB, {ms:.0} ms",
+                    tree.name,
+                    100.0 * opacity.decided,
+                    opacity.micromaps.bytes() as f64 / f64::from(1 << 20),
+                );
+                bakes.push((name, opacity, ms));
+            }
+        }
         // Its size: a tree about eight metres high, a bush about six wide.
         let bounds = tree.leaves.corners.iter().chain(&tree.wood.corners).fold(
             (Vec3::MAX, Vec3::MIN),
@@ -1012,36 +856,30 @@ fn cut_out_cost() {
             let transforms: Vec<Mat4> = places.iter().map(|p| p.1).collect();
             let ground = places.last().unwrap().0 * 3.0;
 
+            let scene = |masked, opacity| {
+                Scene::new(
+                    gpu,
+                    &[(&tree.wood, false, None), (&tree.leaves, masked, opacity)],
+                    &transforms,
+                    ground,
+                )
+            };
             let mut cases = vec![
-                (
-                    "today".to_string(),
-                    Scene::new(
-                        gpu,
-                        &[(&tree.wood, false), (&tree.leaves, true)],
-                        &transforms,
-                        ground,
-                    ),
-                ),
-                (
-                    "solid cards".to_string(),
-                    Scene::new(
-                        gpu,
-                        &[(&tree.wood, false), (&tree.leaves, false)],
-                        &transforms,
-                        ground,
-                    ),
-                ),
+                ("shader".to_string(), String::new(), scene(true, None)),
+                ("solid cards".to_string(), String::new(), scene(false, None)),
             ];
-            for (level, cut) in &cuts {
-                cases.push((
-                    format!("cut, level {level}"),
-                    Scene::new(
-                        gpu,
-                        &[(&tree.wood, false), (&cut.solid, false), (&cut.mixed, true)],
-                        &transforms,
-                        ground,
-                    ),
-                ));
+            if gpu
+                .device
+                .features()
+                .contains(wgpu::Features::EXPERIMENTAL_OPACITY_MICROMAP)
+            {
+                cases.extend(bakes.iter().map(|(name, opacity, ms)| {
+                    (
+                        name.clone(),
+                        format!("{:.0}% | {ms:.0}", 100.0 * opacity.decided),
+                        scene(true, Some(&opacity.micromaps)),
+                    )
+                }));
             }
 
             // What the camera sees, then the sun and a bounce from there.
@@ -1061,7 +899,7 @@ fn cut_out_cost() {
                 })
                 .collect();
             let mut first = Rays::new(gpu, "cut_out_camera", RayClass::Nearest, &camera);
-            first.trace(gpu, &cases[0].1, &materials, None);
+            first.trace(gpu, &cases[0].2, &materials, None);
             let seen = first.hits(gpu);
             let sun = Vec3::new(0.45, 0.8, 0.3).normalize();
             let leaving = |lcg: &mut Lcg, spread: f32, bounce: bool| -> Vec<SceneRay> {
@@ -1103,7 +941,7 @@ fn cut_out_cost() {
 
             let mut ms = vec![[const { Vec::<f64>::new() }; 3]; cases.len()];
             for _ in 0..ROUNDS {
-                for (case, (_, scene)) in cases.iter().enumerate() {
+                for (case, (_, _, scene)) in cases.iter().enumerate() {
                     for (s, stream) in streams.iter_mut().enumerate() {
                         for run in 0..RUNS {
                             stream.trace(gpu, scene, &materials, Some((&queries, 2 * run)));
@@ -1122,7 +960,7 @@ fn cut_out_cost() {
                 }
             }
             let mut today: Vec<Vec<SceneHit>> = Vec::new();
-            for (case, (name, scene)) in cases.iter().enumerate() {
+            for (case, (name, baked, scene)) in cases.iter().enumerate() {
                 let answers: Vec<Vec<SceneHit>> = streams
                     .iter_mut()
                     .map(|stream| {
@@ -1152,8 +990,9 @@ fn cut_out_cost() {
                     .sum::<f64>()
                     / seen.iter().filter(|hit| hit.t > 0.0).count().max(1) as f64;
                 println!(
-                    "| {} | {count} | {name} | {} | {:.0} | {} | {} | {} | {:.1}% | {:.1}% | {:.1}% | {:.1}% |",
+                    "| {} | {count} | {name} | {} | {} | {:.0} | {} | {} | {} | {:.1}% | {:.1}% | {:.1}% | {:.1}% |",
                     tree.name,
+                    if baked.is_empty() { " | " } else { baked },
                     scene.triangles,
                     scene.blas_bytes as f64 / f64::from(1 << 20),
                     time(0),
