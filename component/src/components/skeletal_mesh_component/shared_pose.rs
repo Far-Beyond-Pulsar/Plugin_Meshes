@@ -8,10 +8,11 @@
 //! vertices in the skin cache (`crate::skin_cache`).
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, PoisonError, RwLock, Weak};
 
-use helio_component::skinning::SharedPose;
+use helio_component::skinning::{OwnPose, SharedPose};
 use pulsar_scenedb::{Entity, World};
+use rayon::prelude::*;
 use skeletal_assets::skmesh::SkeletalMeshAsset;
 
 use super::SkeletalMeshComponent;
@@ -31,7 +32,7 @@ pub struct SharedPalette {
 
 /// The palettes of a world's shared poses, by mesh asset and pose.
 #[derive(Default)]
-struct Palettes(Mutex<HashMap<(usize, u64), Kept>>);
+struct Palettes(RwLock<HashMap<(usize, u64), Kept>>);
 
 struct Kept {
     palette: Arc<SharedPalette>,
@@ -52,53 +53,104 @@ pub fn shared_palette(
 ) -> Option<Arc<SharedPalette>> {
     let asset = mesh.loaded_mesh.as_ref()?;
     let palettes = world.extension::<Palettes>();
-    let mut palettes = palettes.0.lock().unwrap_or_else(PoisonError::into_inner);
     let key = (Arc::as_ptr(asset) as usize, pose.id());
-    if let Some(kept) = palettes.get(&key) {
-        return Some(kept.palette.clone());
-    }
-    if palettes.len() >= SWEEP_FROM && palettes.len().is_power_of_two() {
-        palettes.retain(|_, kept| kept.pose.strong_count() > 0);
+    {
+        let palettes = palettes.0.read().unwrap_or_else(PoisonError::into_inner);
+        if let Some(kept) = palettes.get(&key) {
+            return Some(kept.palette.clone());
+        }
     }
     let joints = mesh.palette_of(&mesh.joint_bones(&pose.bones), &pose.pose);
     let palette = Arc::new(SharedPalette {
         bounds: mesh.skin_bounds.posed(&joints),
         joints,
     });
-    palettes.insert(
-        key,
-        Kept {
-            palette: palette.clone(),
-            pose: Arc::downgrade(pose),
-            _mesh: asset.clone(),
-        },
-    );
-    Some(palette)
+    let mut palettes = palettes.0.write().unwrap_or_else(PoisonError::into_inner);
+    if palettes.len() >= SWEEP_FROM && palettes.len().is_power_of_two() {
+        palettes.retain(|_, kept| kept.pose.strong_count() > 0);
+    }
+    // Another core may have made it meanwhile: theirs is the one shown.
+    let kept = palettes.entry(key).or_insert_with(|| Kept {
+        palette,
+        pose: Arc::downgrade(pose),
+        _mesh: asset.clone(),
+    });
+    Some(kept.palette.clone())
 }
 
-/// Show `pose` on `instance` until it is shown one of its own. False when it
-/// is not a skinned mesh.
-pub fn show_shared_pose(world: &mut World, instance: Entity, pose: &Arc<SharedPose>) -> bool {
-    let Some(mesh) = world.get::<SkeletalMeshComponent>(instance) else {
-        return false;
-    };
-    // Its bounds hold every pose it has shown with others: they grow a few
-    // times and then stay, where a sphere for each pose would be a write to
-    // the mesh every time.
-    let grown = shared_palette(world, mesh, pose)
-        .and_then(|palette| palette.bounds)
-        .and_then(|bounds| around(mesh.bounds_local, bounds));
-    if let Some(bounds) = grown
-        && let Some(mut mesh) = world.get_mut::<SkeletalMeshComponent>(instance)
-    {
-        mesh.bounds_local = bounds;
+/// Show `pose` on `instance` until it is shown one of its own.
+pub fn show_shared_pose(world: &mut World, instance: Entity, pose: &Arc<SharedPose>) {
+    show_shared_poses(world, &[(instance, pose.clone())]);
+}
+
+/// Show each pose on its instance until the instance is shown one of its own:
+/// what a frame's crowd shows, looked up on every core and written on one.
+/// What is not a skinned mesh is passed over.
+pub fn show_shared_poses(world: &mut World, shown: &[(Entity, Arc<SharedPose>)]) {
+    let reader: &World = world;
+    let steps: Vec<Step> = shown
+        .par_iter()
+        .with_min_len(64)
+        .map(|(instance, pose)| Step::look(reader, *instance, pose))
+        .collect();
+    for ((instance, pose), step) in shown.iter().zip(steps) {
+        if let Some(bounds) = step.grown
+            && let Some(mut mesh) = world.get_mut::<SkeletalMeshComponent>(*instance)
+        {
+            mesh.bounds_local = bounds;
+        }
+        match step.shown {
+            Shown::This | Shown::Nothing => {}
+            Shown::Another => {
+                if let Some(mut shown) = world.get_mut::<ShownShared>(*instance) {
+                    shown.0 = pose.clone();
+                }
+            }
+            Shown::Own => {
+                world.insert(*instance, ShownShared(pose.clone()));
+            }
+        }
     }
-    if let Some(mut shown) = world.get_mut::<ShownShared>(instance) {
-        shown.0 = pose.clone();
-    } else {
-        world.insert(instance, ShownShared(pose.clone()));
+}
+
+/// What showing a shared pose on an instance takes.
+struct Step {
+    /// Its bounds hold every pose it has shown with others: they grow a few
+    /// times and then stay, where a sphere for each pose would be a write to
+    /// the mesh every time.
+    grown: Option<[f32; 4]>,
+    shown: Shown,
+}
+
+/// What an instance shows now.
+enum Shown {
+    /// The pose it is to show.
+    This,
+    Another,
+    Own,
+    /// It is not a skinned mesh.
+    Nothing,
+}
+
+impl Step {
+    fn look(world: &World, instance: Entity, pose: &Arc<SharedPose>) -> Self {
+        let Some(mesh) = world.get::<SkeletalMeshComponent>(instance) else {
+            return Self {
+                grown: None,
+                shown: Shown::Nothing,
+            };
+        };
+        Self {
+            grown: shared_palette(world, mesh, pose)
+                .and_then(|palette| palette.bounds)
+                .and_then(|bounds| around(mesh.bounds_local, bounds)),
+            shown: match world.get::<ShownShared>(instance) {
+                Some(shown) if Arc::ptr_eq(&shown.0, pose) => Shown::This,
+                Some(_) => Shown::Another,
+                None => Shown::Own,
+            },
+        }
     }
-    true
 }
 
 /// Show a pose of the mesh's own.
@@ -107,19 +159,43 @@ pub fn show_own_pose(
     instance: Entity,
     bones: Arc<[String]>,
     pose: Vec<[[f32; 4]; 4]>,
-) -> bool {
-    let shared = world.get::<ShownShared>(instance).is_some();
-    if shared {
-        world.remove::<ShownShared>(instance);
+) {
+    show_own_poses(
+        world,
+        vec![OwnPose {
+            instance,
+            bones,
+            pose,
+        }],
+    );
+}
+
+/// Show each instance a pose of its own: what a frame's cast shows, posed on
+/// every core and written on one. What is not a skinned mesh is passed over.
+pub fn show_own_poses(world: &mut World, shown: Vec<OwnPose>) {
+    let reader: &World = world;
+    let posed: Vec<_> = shown
+        .par_iter()
+        .with_min_len(8)
+        .map(|own| {
+            let mesh = reader.get::<SkeletalMeshComponent>(own.instance)?;
+            Some(mesh.posed(&own.bones, &own.pose))
+        })
+        .collect();
+    for (own, posed) in shown.into_iter().zip(posed) {
+        let Some(posed) = posed else { continue };
+        let shared = world.get::<ShownShared>(own.instance).is_some();
+        if shared {
+            world.remove::<ShownShared>(own.instance);
+        }
+        let Some(mut mesh) = world.get_mut::<SkeletalMeshComponent>(own.instance) else {
+            continue;
+        };
+        mesh.place(own.bones, own.pose, posed);
+        if shared {
+            mesh.begin_anew();
+        }
     }
-    let Some(mut mesh) = world.get_mut::<SkeletalMeshComponent>(instance) else {
-        return false;
-    };
-    mesh.show_pose(bones, pose);
-    if shared {
-        mesh.begin_anew();
-    }
-    true
 }
 
 /// Nobody shows `instance` shared poses any more: the last one is its own.

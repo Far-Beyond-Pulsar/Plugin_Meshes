@@ -175,7 +175,7 @@ fn a_crowd_traces_one_blas_for_each_pose() {
 
     let show = |stage: &mut Stage, who: &[Entity], pose: &Arc<SharedPose>| {
         for entity in who {
-            assert!(show_shared_pose(&mut stage.world, *entity, pose));
+            show_shared_pose(&mut stage.world, *entity, pose);
         }
     };
     let (low, high) = (pose(0.0), pose(2.0));

@@ -100,7 +100,7 @@
 //! budgeted and compacted, and virtualized meshes traced through fallback
 //! meshes; Lumen's hit lighting uses a surface cache instead of the material.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use glam::{DMat4, DVec3};
@@ -120,6 +120,10 @@ use pulsar_scene_model::attachments::ComponentOwner;
 use pulsar_scene_model::{Parent, SpaceSlot, Transform, Visibility};
 use pulsar_scenedb::gpu::{GpuMirrorHandle, SceneGpuStore, VarLenHandle};
 use pulsar_scenedb::{ChangeCursor, ChangeRead, ComponentChange, Entity, World};
+use rayon::prelude::*;
+// A crowd looks its entities up by the ten thousand a frame, and nobody
+// outside chooses the keys.
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use crate::components::{
     MeshGeometryKey, MeshSectionDraw, SkeletalMeshComponent, StaticMeshComponent, StaticMeshDraw,
@@ -155,6 +159,9 @@ const CULLING_RETEST: f64 = 0.05;
 /// of the criterion change together once it has looked at all, so the TLAS is
 /// built once a re-test, not once a frame of it.
 const CULLING_SWEEP: usize = 16 * 1024;
+
+/// Frames between two counts of what is traced, for the log line.
+const STATS_EVERY: u32 = 64;
 
 /// Frames between two looks for BLASes of shared poses nobody shows.
 const POSED_SWEEP: u32 = 64;
@@ -326,6 +333,15 @@ struct Entry {
     state: Result<Traced, Skip>,
 }
 
+/// Where a mesh that moved is now.
+struct Placed {
+    matrix: DMat4,
+    center: DVec3,
+    radius: f64,
+    /// The culling traces it and did not before, or the other way round.
+    changes_sides: bool,
+}
+
 /// The journals the projection follows.
 struct Cursors {
     meshes: ChangeCursor,
@@ -445,6 +461,8 @@ pub struct WorldRayScene {
     /// Something [`Self::stats`] counts may have changed since it was last
     /// counted: counting walks every mesh, so a still scene does not.
     stats_stale: bool,
+    /// Frames until it is counted again.
+    stats_wait: u32,
     warned: bool,
     /// Traced skinned instances the culling keeps.
     skinned: HashSet<Entity>,
@@ -513,15 +531,15 @@ impl WorldRayScene {
             tlas,
             device,
             queue,
-            blases: HashMap::new(),
+            blases: HashMap::default(),
             build_queue: VecDeque::new(),
             posed_queue: VecDeque::new(),
             posed_swept: 0,
             next_id: 0,
-            entries: HashMap::new(),
-            below: HashMap::new(),
-            waiting: HashSet::new(),
-            awaiting_blas: HashSet::new(),
+            entries: HashMap::default(),
+            below: HashMap::default(),
+            waiting: HashSet::default(),
+            awaiting_blas: HashSet::default(),
             slots: Vec::new(),
             instances: Vec::new(),
             masks: Vec::new(),
@@ -541,17 +559,18 @@ impl WorldRayScene {
             origin: DVec3::ZERO,
             cursors: None,
             changes: Vec::new(),
-            surfaces: HashMap::new(),
+            surfaces: HashMap::default(),
             alpha_demand: Vec::new(),
             alpha_stale: false,
             programs: RayPrograms::default(),
-            pending: HashSet::new(),
+            pending: HashSet::default(),
             materials_seen: (0, 0),
             tlas_ok: false,
             logged: None,
             stats_stale: true,
+            stats_wait: 0,
             warned: false,
-            skinned: HashSet::new(),
+            skinned: HashSet::default(),
             skinned_vertices: None,
             settings: RayTracingSettings::default(),
             eye: DVec3::ZERO,
@@ -559,7 +578,7 @@ impl WorldRayScene {
             culled: 0,
             emitters: EmitterTable::default(),
             emitters_payload: None,
-            material_revisions: HashMap::new(),
+            material_revisions: HashMap::default(),
             canopy: CanopyTail::default(),
             canopy_volumes: Vec::new(),
             canopy_gathered: None,
@@ -608,7 +627,7 @@ impl WorldRayScene {
         self.eye = eye;
         self.skinned_vertices = Some(skins.buffer().clone());
         let mut dirty = std::mem::take(&mut self.pending);
-        let mut moved = HashSet::new();
+        let mut moved = HashSet::default();
         {
             profiling::profile_scope!("ray_scene: read changes");
             self.read_changes(world, &mut dirty, &mut moved);
@@ -640,11 +659,8 @@ impl WorldRayScene {
         self.release_unused_programs();
         {
             profiling::profile_scope!("ray_scene: place moved");
-            for entity in moved {
-                if !self.pending.contains(&entity) {
-                    self.place(world, entity);
-                }
-            }
+            moved.retain(|entity| !self.pending.contains(entity));
+            self.place(world, moved);
         }
         self.retest();
         if origin != self.origin {
@@ -783,10 +799,13 @@ impl WorldRayScene {
 
     /// Whether the criterion leaves `traced` out at this frame's eye.
     fn culls(&self, traced: &Traced) -> bool {
-        let slack = if traced.culled { 1.0 } else { CULLING_SLACK };
-        !self
-            .settings
-            .traces(traced.center.distance(self.eye), traced.radius, slack)
+        leaves_out(
+            &self.settings,
+            self.eye,
+            traced.center,
+            traced.radius,
+            traced.culled,
+        )
     }
 
     /// The counters (builds, refits, compactions) of the BLASes this scene traces: its own and
@@ -1731,33 +1750,56 @@ impl WorldRayScene {
         self.cull(entity);
     }
 
-    /// Re-place the traced mesh `entity` after a transform change above it.
-    fn place(&mut self, world: &World, entity: Entity) {
-        let Some(Entry {
-            chain,
-            state: Ok(traced),
-        }) = self.entries.get_mut(&entity)
-        else {
-            return;
-        };
-        let Some(matrix) = chain.first().and_then(|owner| {
-            pulsar_scene_model::hierarchy_transform::world_matrix_of(world, *owner)
-        }) else {
-            return;
-        };
-        traced.world = matrix;
-        (traced.center, traced.radius) = world_sphere(matrix, traced.bounds_local);
-        if let Some(slot) = traced.slot {
-            self.instances[slot].transform = tlas_transform(matrix, self.origin);
-            self.moved_slots.push(slot);
+    /// Re-place the traced meshes of `moved` after a transform change above
+    /// them: where each is now on every core (a crowd is thousands, and its
+    /// chains are read from the world), then written in turn.
+    fn place(&mut self, world: &World, moved: HashSet<Entity>) {
+        let (entries, settings, eye) = (&self.entries, &self.settings, self.eye);
+        let moved: Vec<Entity> = moved.into_iter().collect();
+        let placed: Vec<Option<Placed>> = moved
+            .par_iter()
+            .map(|entity| {
+                let entry = entries.get(entity)?;
+                let traced = entry.state.as_ref().ok()?;
+                let matrix = pulsar_scene_model::hierarchy_transform::world_matrix_of(
+                    world,
+                    *entry.chain.first()?,
+                )?;
+                let (center, radius) = world_sphere(matrix, traced.bounds_local);
+                let culled = leaves_out(settings, eye, center, radius, traced.culled);
+                Some(Placed {
+                    matrix,
+                    center,
+                    radius,
+                    changes_sides: culled != traced.culled,
+                })
+            })
+            .collect();
+        for (entity, placed) in moved.into_iter().zip(placed) {
+            let Some(placed) = placed else {
+                continue;
+            };
+            let Some(Ok(traced)) = self.entries.get_mut(&entity).map(|e| &mut e.state) else {
+                continue;
+            };
+            traced.world = placed.matrix;
+            (traced.center, traced.radius) = (placed.center, placed.radius);
+            let transform = tlas_transform(placed.matrix, self.origin);
+            if let Some(slot) = traced.slot {
+                self.instances[slot].transform = transform;
+                self.moved_slots.push(slot);
+            }
+            // Its emitters move with it, culled or not.
+            for (section, row) in traced.rows.iter().enumerate() {
+                if row.emitter != 0 {
+                    self.emitters
+                        .set_transform(entity_bits(entity), section as u32, transform);
+                }
+            }
+            if placed.changes_sides {
+                self.cull(entity);
+            }
         }
-        // Its emitters move with it, culled or not.
-        let owner = entity_bits(entity);
-        let transform = tlas_transform(matrix, self.origin);
-        for section in 0..traced.rows.len() as u32 {
-            self.emitters.set_transform(owner, section, transform);
-        }
-        self.cull(entity);
     }
 
     /// Build queued BLASes, up to the frame's triangle budget.
@@ -2395,7 +2437,7 @@ impl WorldRayScene {
         self.materials_seen = seen;
         let cached: Vec<(Entity, Option<Surface>)> =
             self.surfaces.iter().map(|(e, s)| (*e, *s)).collect();
-        let mut changed = HashSet::new();
+        let mut changed = HashSet::default();
         for (entity, before) in cached {
             self.surfaces.remove(&entity);
             if self.surface(world, mirror, entity) != before {
@@ -2493,7 +2535,7 @@ impl WorldRayScene {
     }
 
     fn stats(&self) -> Stats {
-        let mut skipped: HashMap<Skip, usize> = HashMap::new();
+        let mut skipped: HashMap<Skip, usize> = HashMap::default();
         for entry in self.entries.values() {
             if let Err(skip) = entry.state {
                 *skipped.entry(skip).or_default() += 1;
@@ -2528,9 +2570,13 @@ impl WorldRayScene {
             meshes: self.entries.len(),
             traced: self.slots.len() - self.canopy.len(),
             rows: self.table.live(),
-            blases: self.blases.len(),
-            // Skinned BLASes of culled instances stay queued, and a crowd's
-            // poses come and go.
+            // A crowd's poses come and go.
+            blases: self
+                .blases
+                .keys()
+                .filter(|key| !matches!(key, BlasKey::Posed { .. }))
+                .count(),
+            // Skinned BLASes of culled instances stay queued.
             queued: self
                 .blases
                 .iter()
@@ -2550,11 +2596,14 @@ impl WorldRayScene {
 
     /// One line when what the scene traces settles on something new.
     fn log_stats(&mut self) {
-        // Builds still queued: nothing has settled to report.
-        if !self.stats_stale || !self.build_queue.is_empty() {
+        self.stats_wait = self.stats_wait.saturating_sub(1);
+        // Builds still queued: nothing has settled to report. In a crowd
+        // something always changed: it is counted now and then.
+        if !self.stats_stale || self.stats_wait > 0 || !self.build_queue.is_empty() {
             return;
         }
         self.stats_stale = false;
+        self.stats_wait = STATS_EVERY;
         let stats = self.stats();
         if stats.queued > 0 || self.logged.as_ref() == Some(&stats) {
             return;
@@ -2621,6 +2670,19 @@ fn world_sphere(matrix: DMat4, local: [f32; 4]) -> (DVec3, f64) {
         .max(matrix.y_axis.truncate().length())
         .max(matrix.z_axis.truncate().length());
     (center, r.max(0.0) * scale)
+}
+
+/// Whether the culling leaves out a mesh of this world sphere for an eye at
+/// `eye`; one it traces (`culled` is false) it keeps a little longer.
+fn leaves_out(
+    settings: &RayTracingSettings,
+    eye: DVec3,
+    center: DVec3,
+    radius: f64,
+    culled: bool,
+) -> bool {
+    let slack = if culled { 1.0 } else { CULLING_SLACK };
+    !settings.traces(center.distance(eye), radius, slack)
 }
 
 /// The segments `sections` of a mesh posed in the skin cache's `vertices` at
