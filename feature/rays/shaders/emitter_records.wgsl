@@ -224,9 +224,6 @@ fn emitter_records(@builtin(global_invocation_id) id: vec3<u32>) {
         && held.range == fresh.range && held.axis == fresh.axis && held.cones == fresh.cones
         && held.light == fresh.light && held.info == fresh.info;
     if same { return; }
-    if (held.power > 0.0) != (fresh.power > 0.0) {
-        atomicStore(&changes[1], 1u);
-    }
     let at = atomicAdd(&changes[0], 1u);
     atomicStore(&changes[4u + at], e);
 }
