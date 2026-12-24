@@ -55,7 +55,10 @@
 //!   first and the longest-waiting ahead of nearer ones; an instance over the
 //!   budget keeps last frame's BLAS (a frame stale, not wrong). Their rows
 //!   (`RAY_INSTANCE_SKINNED`) point the tracer at the cache, so a hit shades
-//!   from the skinned normal.
+//!   from the skinned normal. Characters that show a shared pose
+//!   (`helio_component::skinning::SharedPose`) share its BLAS too, built once
+//!   and kept while the skin cache holds the pose, so a crowd costs rays an
+//!   instance each. One whose pose has no BLAS yet is traced as it was.
 //! - **Coordinate spaces.** Each row carries the space slot its owner is
 //!   authored in (`pulsar_scene_model::frames::space_of`), and each TLAS
 //!   instance's mask is its caster class in its space's group
@@ -125,7 +128,7 @@ use crate::canopy_scene::{CanopyTail, TailKey, BOX_INDICES, BOX_VERTICES, VOLUME
 use crate::mesh_materials::MeshMaterials;
 use crate::ray_table::{runs, RayPrograms, RayTable};
 use crate::shared_blas::{SharedBlases, SharedKey, SharedState};
-use crate::skin_cache::{SkinCache, SkinCacheFrame};
+use crate::skin_cache::{SkinCache, SkinCacheFrame, SkinnedInstance};
 
 /// Ancestors followed from a mesh's owner (as the transform hierarchy).
 const MAX_DEPTH: usize = 64;
@@ -153,6 +156,9 @@ const CULLING_RETEST: f64 = 0.05;
 /// built once a re-test, not once a frame of it.
 const CULLING_SWEEP: usize = 16 * 1024;
 
+/// Frames between two looks for BLASes of shared poses nobody shows.
+const POSED_SWEEP: u32 = 64;
+
 /// A BLAS: what geometry, and each segment's opacity.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum BlasKey {
@@ -169,6 +175,13 @@ enum BlasKey {
         geometry: u128,
         sections: Vec<(u32, u32, bool)>,
     },
+    /// A shared pose on a mesh (its number in the skin cache), traced by
+    /// every instance that shows it; its mesh and sections as a skinned one's.
+    Posed {
+        pose: u64,
+        geometry: u128,
+        sections: Vec<(u32, u32, bool)>,
+    },
     /// A deforming static mesh's own BLAS (its entity's bits; `Dynamic`
     /// movability): its vertices may change in place, so it is shared with
     /// no other instance, and its traced sections as a mesh's.
@@ -180,11 +193,11 @@ enum BlasKey {
 
 impl BlasKey {
     /// What this BLAS is to every scene of the device, when it depends on its geometry alone
-    /// (`crate::shared_blas`). A deforming or skinned one is its scene's own.
+    /// (`crate::shared_blas`). A deforming, skinned or posed one is its scene's own.
     fn shared(&self) -> Option<SharedKey> {
         match self {
             Self::Mesh { geometry, sections } => Some((*geometry, sections.clone())),
-            Self::Skinned { .. } | Self::Deforming { .. } => None,
+            Self::Skinned { .. } | Self::Posed { .. } | Self::Deforming { .. } => None,
         }
     }
 }
@@ -368,6 +381,10 @@ pub struct WorldRayScene {
     tlas: TlasManager,
     blases: HashMap<BlasKey, Blas>,
     build_queue: VecDeque<BlasKey>,
+    /// Shared poses waiting for their BLAS, and the frames since those
+    /// nobody shows were dropped.
+    posed_queue: VecDeque<BlasKey>,
+    posed_swept: u32,
     next_id: u64,
     entries: HashMap<Entity, Entry>,
     /// Each entity's meshes: the meshes whose chain holds it.
@@ -498,6 +515,8 @@ impl WorldRayScene {
             queue,
             blases: HashMap::new(),
             build_queue: VecDeque::new(),
+            posed_queue: VecDeque::new(),
+            posed_swept: 0,
             next_id: 0,
             entries: HashMap::new(),
             below: HashMap::new(),
@@ -855,7 +874,7 @@ impl WorldRayScene {
         if let Some(skinned) = self
             .skinned_vertices
             .as_ref()
-            .filter(|_| !self.skinned.is_empty())
+            .filter(|_| !self.skinned.is_empty() || self.follows_poses())
         {
             rays = rays.with(helio_mesh_api::RAY_SKINNED_VERTICES, skinned.clone());
         }
@@ -917,7 +936,9 @@ impl WorldRayScene {
                             .map(|mesh| mesh.geometry_key.0);
                         let traced = match self.entries.get(&entity).map(|e| &e.state) {
                             Some(Ok(Traced {
-                                key: BlasKey::Skinned { geometry: g, .. },
+                                key:
+                                    BlasKey::Skinned { geometry: g, .. }
+                                    | BlasKey::Posed { geometry: g, .. },
                                 ..
                             })) => Some(*g),
                             _ => None,
@@ -983,8 +1004,26 @@ impl WorldRayScene {
         skins: &SkinCache,
         entity: Entity,
     ) {
-        let old = self.entries.remove(&entity);
         let entry = self.entry(world, mirror, store, skins, entity);
+        if let Some(Entry {
+            state: Ok(next), ..
+        }) = &entry
+            && matches!(next.key, BlasKey::Posed { .. })
+        {
+            let built = self.want_posed(next);
+            // It is traced in the pose before until the new one is built.
+            let before = self.entries.get(&entity).map(|e| &e.state);
+            if !built
+                && let Some(Ok(before)) = before
+                && before.slot.is_some()
+                && before.rows.first().map(|r| (r.base_vertex, r.first_index))
+                    == next.rows.first().map(|r| (r.base_vertex, r.first_index))
+            {
+                self.waiting.insert(entity);
+                return;
+            }
+        }
+        let old = self.entries.remove(&entity);
         // A deforming mesh traced again under the same key keeps its BLAS
         // (its new vertices refit it): it is held across the forget.
         let kept = match (&old, &entry) {
@@ -1074,7 +1113,8 @@ impl WorldRayScene {
                                 self.next_id - 1
                             }
                         };
-                        // Skinned BLASes are built by the refit budget.
+                        // Skinned BLASes are built by the refit budget (a
+                        // posed one is there already).
                         if !skinned {
                             self.build_queue.push_back(traced.key.clone());
                         }
@@ -1101,6 +1141,104 @@ impl WorldRayScene {
         }
         self.set_emitters(entity, &mut entry);
         self.entries.insert(entity, entry);
+    }
+
+    /// Whether a traced instance may show a shared pose.
+    fn follows_poses(&self) -> bool {
+        self.blases
+            .keys()
+            .any(|key| matches!(key, BlasKey::Posed { .. }))
+    }
+
+    /// Whether the BLAS of the shared pose `traced` shows can be traced (or
+    /// never will be); it is queued the first time.
+    fn want_posed(&mut self, traced: &Traced) -> bool {
+        if let Some(blas) = self.blases.get(&traced.key) {
+            return blas.state != BlasState::Queued;
+        }
+        self.next_id += 1;
+        self.posed_queue.push_back(traced.key.clone());
+        let (source, triangles) = traced.source_hint;
+        self.blases.insert(
+            traced.key.clone(),
+            Blas {
+                id: self.next_id - 1,
+                users: 0,
+                state: BlasState::Queued,
+                source,
+                triangles,
+                revision: 0,
+                waited: 0,
+                refit_due: false,
+            },
+        );
+        false
+    }
+
+    /// Build the queued BLASes of shared poses, within `budget` triangles (one
+    /// at least). The triangles built.
+    fn build_posed(
+        &mut self,
+        index_pool: &wgpu::Buffer,
+        skins: &SkinCache,
+        budget: u64,
+        encoder: &mut wgpu::CommandEncoder,
+    ) -> u64 {
+        let mut built = 0;
+        while built < budget
+            && let Some(key) = self.posed_queue.pop_front()
+        {
+            let (Some(blas), BlasKey::Posed { pose, sections, .. }) =
+                (self.blases.get_mut(&key), &key)
+            else {
+                continue;
+            };
+            let (Some(skin), Source::Skinned { first_index }) =
+                (skins.shared_pose(*pose), blas.source)
+            else {
+                // Nobody shows it any more.
+                blas.state = BlasState::Failed;
+                continue;
+            };
+            let segments =
+                skinned_segments(&skin, skins.buffer(), index_pool, first_index, sections);
+            // It never changes, so it is compacted as a static mesh's is.
+            let result =
+                self.blas
+                    .build(blas.id, encoder, segments, helio_core::Movability::Static);
+            blas.state = match result {
+                Ok(_) => BlasState::Built,
+                Err(error) => {
+                    tracing::warn!(
+                        "Meshes: a shared pose's BLAS could not be built ({error}); it is not traced"
+                    );
+                    BlasState::Failed
+                }
+            };
+            built += blas.triangles;
+        }
+        built
+    }
+
+    /// Every [`POSED_SWEEP`] frames: drop the BLASes of shared poses that
+    /// the skin cache let go of and nothing traces.
+    fn sweep_posed(&mut self, skins: &SkinCache) {
+        self.posed_swept += 1;
+        if self.posed_swept < POSED_SWEEP {
+            return;
+        }
+        self.posed_swept = 0;
+        let own = &mut self.blas;
+        self.blases.retain(|key, blas| {
+            let BlasKey::Posed { pose, .. } = key else {
+                return true;
+            };
+            let keep = blas.users > 0 || skins.shared_pose(*pose).is_some();
+            if !keep {
+                own.remove_blas(blas.id);
+            }
+            keep
+        });
     }
 
     /// The emitting sections of mesh `entity` as `entry` traces it: a slot
@@ -1211,7 +1349,8 @@ impl WorldRayScene {
         }
         if let Some(blas) = self.blases.get_mut(&traced.key) {
             blas.users -= 1;
-            if blas.users == 0 {
+            // A shared pose's stays for whoever shows it next (`sweep_posed`).
+            if blas.users == 0 && !matches!(traced.key, BlasKey::Posed { .. }) {
                 match traced.key.shared() {
                     Some(key) => self.shared.lock().release(&key),
                     None => self.blas.remove_blas(blas.id),
@@ -1390,11 +1529,20 @@ impl WorldRayScene {
             indices.count,
         )?;
         let (center, radius) = world_sphere(world_matrix, mesh.bounds_local);
+        let geometry = mesh.geometry_key.0;
+        let segments = segments_of(&sections);
         Ok(Traced {
-            key: BlasKey::Skinned {
-                entity: entity_bits(entity),
-                geometry: mesh.geometry_key.0,
-                sections: segments_of(&sections),
+            key: match skin.shared {
+                Some(pose) => BlasKey::Posed {
+                    pose,
+                    geometry,
+                    sections: segments,
+                },
+                None => BlasKey::Skinned {
+                    entity: entity_bits(entity),
+                    geometry,
+                    sections: segments,
+                },
             },
             rows: sections
                 .iter()
@@ -1431,7 +1579,7 @@ impl WorldRayScene {
             radius,
             bounds_local: mesh.bounds_local,
             culled: false,
-            skinned: true,
+            skinned: skin.shared.is_none(),
         })
     }
 
@@ -1656,7 +1804,9 @@ impl WorldRayScene {
             let (sections, movability) = match &key {
                 BlasKey::Mesh { sections, .. } => (sections, helio_core::Movability::Static),
                 BlasKey::Deforming { sections, .. } => (sections, helio_core::Movability::Dynamic),
-                BlasKey::Skinned { sections, .. } => (sections, helio_core::Movability::Dynamic),
+                BlasKey::Skinned { sections, .. } | BlasKey::Posed { sections, .. } => {
+                    (sections, helio_core::Movability::Dynamic)
+                }
             };
             let result = match (&key, blas.source) {
                 (
@@ -1768,7 +1918,8 @@ impl WorldRayScene {
         skins: &SkinCache,
         encoder: &mut wgpu::CommandEncoder,
     ) {
-        if self.skinned.is_empty() {
+        self.sweep_posed(skins);
+        if self.skinned.is_empty() && self.posed_queue.is_empty() {
             return;
         }
         let Some(index_pool) = store.resolve_buffer_handle(helio_mesh_api::MESH_INDICES.key())
@@ -1795,7 +1946,11 @@ impl WorldRayScene {
             due.push((priority, *entity, traced.key.clone()));
         }
         due.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // Shared poses first: one serves many. The nearest characters, posed
+        // on their own, keep half at least.
         let mut budget = self.settings.skinned_refit_triangles;
+        let posed = self.build_posed(&index_pool.buffer, skins, budget.div_ceil(2), encoder);
+        budget = budget.saturating_sub(posed).max(budget / 2);
         let mut built_any = false;
         for (_, entity, key) in due {
             let skin = skins.instance(entity).expect("held above");
@@ -1811,23 +1966,13 @@ impl WorldRayScene {
             else {
                 continue;
             };
-            let segments = sections
-                .iter()
-                .map(|&(first, count, opaque)| BlasSegment {
-                    geometry: BlasGeometry {
-                        positions_revision: skin.revision,
-                        topology_revision: 0,
-                        vertices: skins.buffer(),
-                        first_vertex: skin.cache_vertex,
-                        vertex_count: skin.vertex_count,
-                        vertex_stride: std::mem::size_of::<helio_mesh_api::SkinnedVertex>() as u64,
-                        indices: Some(&index_pool.buffer),
-                        first_index: first_index + first,
-                        index_count: count,
-                    },
-                    opaque,
-                })
-                .collect();
+            let segments = skinned_segments(
+                &skin,
+                skins.buffer(),
+                &index_pool.buffer,
+                first_index,
+                sections,
+            );
             match self
                 .blas
                 .build(blas.id, encoder, segments, helio_core::Movability::Dynamic)
@@ -2367,7 +2512,8 @@ impl WorldRayScene {
             let sections = match &traced.key {
                 BlasKey::Mesh { sections, .. }
                 | BlasKey::Deforming { sections, .. }
-                | BlasKey::Skinned { sections, .. } => sections,
+                | BlasKey::Skinned { sections, .. }
+                | BlasKey::Posed { sections, .. } => sections,
             };
             for (row, (_, index_count, _)) in traced.rows.iter().zip(sections) {
                 if row.flags & RAY_INSTANCE_EMITS != 0 {
@@ -2383,12 +2529,14 @@ impl WorldRayScene {
             traced: self.slots.len() - self.canopy.len(),
             rows: self.table.live(),
             blases: self.blases.len(),
-            // Skinned BLASes of culled instances stay queued.
+            // Skinned BLASes of culled instances stay queued, and a crowd's
+            // poses come and go.
             queued: self
                 .blases
                 .iter()
                 .filter(|(key, b)| {
-                    b.state == BlasState::Queued && !matches!(key, BlasKey::Skinned { .. })
+                    b.state == BlasState::Queued
+                        && !matches!(key, BlasKey::Skinned { .. } | BlasKey::Posed { .. })
                 })
                 .count(),
             failed: self
@@ -2475,6 +2623,34 @@ fn world_sphere(matrix: DMat4, local: [f32; 4]) -> (DVec3, f64) {
     (center, r.max(0.0) * scale)
 }
 
+/// The segments `sections` of a mesh posed in the skin cache's `vertices` at
+/// `skin`, its indices in `indices` from `first_index`.
+fn skinned_segments<'a>(
+    skin: &SkinnedInstance,
+    vertices: &'a wgpu::Buffer,
+    indices: &'a wgpu::Buffer,
+    first_index: u32,
+    sections: &[(u32, u32, bool)],
+) -> Vec<BlasSegment<'a>> {
+    sections
+        .iter()
+        .map(|&(first, count, opaque)| BlasSegment {
+            geometry: BlasGeometry {
+                positions_revision: skin.revision,
+                topology_revision: 0,
+                vertices,
+                first_vertex: skin.cache_vertex,
+                vertex_count: skin.vertex_count,
+                vertex_stride: std::mem::size_of::<helio_mesh_api::SkinnedVertex>() as u64,
+                indices: Some(indices),
+                first_index: first_index + first,
+                index_count: count,
+            },
+            opaque,
+        })
+        .collect()
+}
+
 /// The BLAS segments of traced `sections` ([`BlasKey`]): first index
 /// (mesh-relative), index count and opacity each.
 fn segments_of(sections: &[(MeshSectionDraw, Entity, Surface)]) -> Vec<(u32, u32, bool)> {
@@ -2514,6 +2690,9 @@ fn tlas_transform(matrix: DMat4, origin: DVec3) -> [f32; 12] {
         m[0], m[4], m[8], m[12], m[1], m[5], m[9], m[13], m[2], m[6], m[10], m[14],
     ]
 }
+
+#[cfg(test)]
+mod crowd_tests;
 
 #[cfg(test)]
 mod tests {

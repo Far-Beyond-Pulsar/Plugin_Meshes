@@ -389,6 +389,7 @@ impl ForwardLitPass {
                                     attributes: &helio_mesh_api::PackedVertex::ATTRIBUTES,
                                 }),
                                 Some(helio_mesh_api::DRAW_SLOT_LAYOUT),
+                                Some(helio_mesh_api::DRAW_VERTEX_LAYOUT),
                             ],
                         },
                         fragment: Some(wgpu::FragmentState {
@@ -441,6 +442,7 @@ impl RenderPass for ForwardLitPass {
             helio_light_api::SCENE_LIGHTS.name(),
             helio_mesh_api::SKIN_CACHE_ROWS.name(),
             helio_mesh_api::SKIN_CACHE.name(),
+            helio_mesh_api::MESH_POOL_VERTICES.name(),
             helio_mesh_api::MESH_CUT_AWAY.name(),
         ];
         LIST
@@ -866,6 +868,7 @@ impl RenderPass for ForwardLitPass {
                 helio_mesh_api::DrawSlots::len_of(culled.compacted_indices.size(), 4),
             )
             .clone();
+        let numbers = helio_mesh_api::draw_vertices(ctx.scene_buffers, &slots).clone();
         let mut pass = ctx.render_cmds().unwrap();
         pass.set_bind_group(0, self.bind_group_0.as_ref().unwrap(), &[]);
         pass.set_bind_group(1, self.bind_group_1.as_ref().unwrap(), &[]);
@@ -882,6 +885,7 @@ impl RenderPass for ForwardLitPass {
         }
         pass.set_vertex_buffer(0, vertices.slice(..));
         pass.set_vertex_buffer(1, slots.slice(..));
+        pass.set_vertex_buffer(2, numbers.slice(..));
         pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
 
         // One draw per material segment of the bucket this pass renders (see

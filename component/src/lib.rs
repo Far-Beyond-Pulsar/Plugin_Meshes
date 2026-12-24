@@ -104,6 +104,8 @@ mod shared_blas;
 mod small_vg_findings;
 #[cfg(feature = "gpu")]
 pub mod skin_cache;
+/// How far a mesh matters, for a level that streams.
+pub mod streaming;
 #[cfg(feature = "gpu")]
 pub mod vg_settings;
 #[cfg(feature = "gpu")]
@@ -195,11 +197,12 @@ pub fn mesh_hit(
                 )
             })
             .filter(|t| *t >= 0.0 && t.is_finite())
-            .chain(
-                skinned
-                    .into_iter()
-                    .filter_map(|(_, mesh)| mesh.raycast_posed(origin, direction)),
-            )
+            .chain(skinned.into_iter().filter_map(|(instance, mesh)| {
+                let shared = world
+                    .get::<components::ShownShared>(instance)
+                    .and_then(|shown| components::shared_palette(world, mesh, &shown.0));
+                mesh.raycast_posed(shared.as_deref(), origin, direction)
+            }))
             .min_by(f32::total_cmp),
     )
 }

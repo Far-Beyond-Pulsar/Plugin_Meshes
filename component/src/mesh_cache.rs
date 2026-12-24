@@ -158,9 +158,13 @@ impl MeshLocalBounds {
     };
 
     pub fn from_geometry(geometry: &MeshUpload) -> Option<Self> {
-        let mut bounds = Self::EMPTY;
-        for vertex in &geometry.vertices {
-            let p = vertex.position;
+        Self::EMPTY.with(geometry.vertices.iter().map(|vertex| vertex.position))
+    }
+
+    /// These bounds grown to hold `positions`; `None` when one is not finite.
+    fn with(self, positions: impl Iterator<Item = [f32; 3]>) -> Option<Self> {
+        let mut bounds = self;
+        for p in positions {
             if !p.iter().all(|v| v.is_finite()) {
                 return None;
             }
@@ -686,6 +690,51 @@ fn read_asset_settings_inner(path: &Path) -> Option<MeshAssetSettings> {
     file.read_exact(&mut metadata).ok()?;
     decode_metadata(&metadata).map(|(_, _, settings)| settings)
 }
+
+/// The local bounds of a native `.mesh` file, without loading it: v5 states them
+/// in its header, and an older file's vertices are read through once. `None` for
+/// another format or a broken file.
+pub fn read_local_bounds(path: &Path) -> Option<MeshLocalBounds> {
+    let mut file = engine_fs::virtual_fs::open_read(path).ok()?;
+    let mut header = [0u8; HEADER_V5];
+    let read = read_up_to(&mut file, &mut header)?;
+    if read < HEADER || &header[0..4] != MAGIC {
+        return None;
+    }
+    let vertices_start = match u32::from_le_bytes(header[4..8].try_into().ok()?) {
+        1 => HEADER,
+        VERSION => HEADER_V2,
+        VERSION_WITH_SECTIONS => HEADER_V3,
+        VERSION_WITH_VGEO => HEADER_V4,
+        VERSION_WITH_BOUNDS if read == HEADER_V5 => {
+            return read_bounds(&header[HEADER_V4..]).filter(|bounds| bounds.is_valid());
+        }
+        _ => return None,
+    };
+    let vertices = u64::from_le_bytes(header[8..16].try_into().ok()?);
+    file.seek(std::io::SeekFrom::Start(vertices_start as u64))
+        .ok()?;
+    let mut left = usize::try_from(vertices).ok()?;
+    let mut chunk = vec![0u8; left.min(VERTICES_AT_ONCE) * DISK_VERTEX_BYTES];
+    let mut bounds = MeshLocalBounds::EMPTY;
+    while left > 0 {
+        let now = left.min(VERTICES_AT_ONCE);
+        let bytes = &mut chunk[..now * DISK_VERTEX_BYTES];
+        if read_up_to(&mut file, bytes)? < bytes.len() {
+            return None;
+        }
+        bounds = bounds.with(
+            bytes
+                .chunks_exact(DISK_VERTEX_BYTES)
+                .map(|vertex| bytemuck::pod_read_unaligned::<DiskVertex>(vertex).position),
+        )?;
+        left -= now;
+    }
+    Some(bounds)
+}
+
+/// How many vertices [`read_local_bounds`] holds in memory while it reads.
+const VERTICES_AT_ONCE: usize = 16 * 1024;
 
 fn read_up_to(reader: &mut impl std::io::Read, buf: &mut [u8]) -> Option<usize> {
     let mut filled = 0;

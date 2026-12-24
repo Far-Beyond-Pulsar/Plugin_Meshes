@@ -22,10 +22,21 @@
 //!   stopped pose stops moving in the velocity buffer). A frame with no
 //!   change records nothing; no buffer or bind group is made unless the
 //!   cache or a pool grows.
+//! - **Shared poses.** Characters too small to tell apart show one pose
+//!   together ([`ShownShared`]). Its vertices on a mesh are one range, skinned
+//!   the first time an instance the frame wants shows it, from a palette
+//!   uploaded for it alone; every instance that shows it points its row there,
+//!   so a crowd costs a row a head and moving on to a pose the cache holds
+//!   costs no pass. The range stays for a while when nobody shows it. It has
+//!   no previous positions: at that size a pose's own motion is under a pixel,
+//!   and the instance's comes from its transform. Rays follow a crowd's poses
+//!   in turn ([`TRACED_CHANGES`]), and may be some frames behind what is drawn.
 //! - **What it scales with.** Memory: 32 bytes a vertex of every resident
-//!   skinned instance (an instance deforms by itself, so its vertices are its
-//!   own). Compute: the vertices of the instances posed this frame. CPU: the
-//!   instances whose component changed.
+//!   skinned instance with a pose of its own, and of every shared pose; the
+//!   vertices are those of the level of detail the mesh shows. Compute: the
+//!   vertices of what is posed this frame. CPU: the skinned instances (whether
+//!   the frame sees each, and how large, which the mesh is told:
+//!   [`SkeletalMeshComponent::drawn_as`]).
 //! - **What is skinned.** What the camera frames or rays trace ([`SkinView`]),
 //!   and what only its shadow shows: while a skinned instance is out of view,
 //!   the meshes' shadow cull lists every movable skinned caster and marks the
@@ -37,8 +48,9 @@
 //!   faces it is on; an unchanged pose redraws nothing. Without skinned
 //!   meshes nothing is asked, copied or mapped.
 //! - **When it is full** (one storage binding's worth), what the camera frames
-//!   or rays trace wins: it takes the ranges of instances nothing wants, then
-//!   of shadow-only ones. A shadow-only instance takes only unwanted ranges.
+//!   or rays trace wins: it takes the ranges of shared poses nobody shows,
+//!   then of instances nothing wants, then of shadow-only ones. A shadow-only
+//!   instance takes only unwanted ranges.
 //!   An instance with no range draws, and casts the shadow of, its rest pose
 //!   until a range frees.
 //!
@@ -48,21 +60,23 @@
 //! raster and the ray-tracing geometry both read it. Frostbite and Decima
 //! pre-skin in compute as well. another engine sizes its cache with a memory budget
 //! and falls back to vertex-shader skinning past it (a second skinning path);
-//! this cache has one path, and the lever on its memory is the skinned meshes'
-//! level of detail (open).
+//! this cache has one path, and what bounds its memory is the skinned meshes'
+//! level of detail and the poses a crowd shares.
 
 use std::collections::{HashMap, HashSet};
 use std::hash::Hasher;
 use std::sync::{Arc, Mutex};
 
+use helio_component::skinning::SharedPose;
 use helio_core::{BufferHandle, BufferKey};
 use helio_mesh_api::{SkinCacheRow, SkinReachEntry, SkinReachHeader, SkinnedVertex};
 use pulsar_scenedb::gpu::SceneGpuStore;
 use pulsar_scenedb::{
     ChangeCursor, ChangeRead, ComponentChange, ComponentChangeKind, Entity, World,
 };
+use rayon::prelude::*;
 
-use crate::components::SkeletalMeshComponent;
+use crate::components::{ShownShared, SkeletalMeshComponent, shared_palette};
 
 /// Lanes of a workgroup of the skin pass (`LANES` in `skin_cache.wgsl`).
 const LANES: u32 = 64;
@@ -75,6 +89,14 @@ const INITIAL_VERTICES: u32 = 1 << 14;
 /// outside the traced range and every shadow face): a character that turns out of view and back
 /// keeps its range; one left behind gives it back.
 const EVICT_FRAMES: u32 = 300;
+/// Frames the range of a shared pose is kept while nobody shows it.
+const SHARED_KEPT: u64 = 300;
+/// Instances whose shared pose changes for rays in a frame, about.
+const TRACED_CHANGES: u64 = 100;
+/// Marks a job whose range [`SkinCache::shrink`] has moved already.
+const MOVED: u32 = 1 << 31;
+const JOB_BYTES: u64 = std::mem::size_of::<SkinJob>() as u64;
+const JOINT_BYTES: u64 = std::mem::size_of::<[[f32; 4]; 4]>() as u64;
 const VERTEX_BYTES: u64 = std::mem::size_of::<SkinnedVertex>() as u64;
 const ROW_BYTES: u64 = std::mem::size_of::<SkinCacheRow>() as u64;
 const REACH_HEADER_BYTES: u64 = std::mem::size_of::<SkinReachHeader>() as u64;
@@ -118,6 +140,9 @@ pub struct SkinnedInstance {
     pub mesh_vertex: u32,
     /// Changes whenever the skin pass wrote new positions (a BLAS refits).
     pub revision: u64,
+    /// The number of the shared pose range it is in, with every other
+    /// instance that shows the same.
+    pub shared: Option<u64>,
 }
 
 struct Entry {
@@ -132,6 +157,27 @@ struct Entry {
     posed: u64,
     /// Its pose stopped: its row says previous = current.
     settled: bool,
+}
+
+/// The range of one shared pose on one mesh, written once.
+struct Shared {
+    /// Never another range's.
+    serial: u64,
+    cache: u32,
+    count: u32,
+    mesh_vertex: u32,
+    /// The frame it was last shown or traced in.
+    used: u64,
+}
+
+/// A mesh's geometry and a shared pose.
+type SharedKey = (u128, u64);
+
+/// An instance that shows a shared pose.
+struct Follow {
+    key: SharedKey,
+    /// The one rays see: it follows `key` a little later.
+    traced: SharedKey,
 }
 
 /// First-fit ranges of the cache's vertices.
@@ -183,15 +229,14 @@ pub struct SkinView {
 }
 
 impl SkinView {
-    /// Whether a skinned instance whose world bounding sphere is `center`,
-    /// `radius` is drawn or traced this frame: inside the frustum's four side
-    /// planes (a sphere behind the eye fails one), or traced by the
-    /// ray-tracing culling. Its shadow is the shadow cull's to say.
-    pub fn wants(&self, center: glam::DVec3, radius: f64) -> bool {
-        let distance = center.distance(self.eye);
-        if self.rays.traces(distance, radius, 1.0) {
-            return true;
-        }
+    /// Whether the ray-tracing culling keeps the sphere.
+    fn traces(&self, center: glam::DVec3, radius: f64) -> bool {
+        self.rays.traces(center.distance(self.eye), radius, 1.0)
+    }
+
+    /// Whether the sphere is inside the frustum's four side planes (one behind
+    /// the eye fails one).
+    fn frames(&self, center: glam::DVec3, radius: f64) -> bool {
         let c = (center - self.eye).as_vec3().extend(1.0);
         let m = self.view_proj;
         let row = |i: usize| glam::Vec4::new(m.x_axis[i], m.y_axis[i], m.z_axis[i], m.w_axis[i]);
@@ -200,6 +245,18 @@ impl SkinView {
             let n = plane.truncate().length();
             plane.dot(c) >= -(radius as f32) * n
         })
+    }
+
+    /// How much of the view's height the sphere spans, wherever it is.
+    fn span(&self, center: glam::DVec3, radius: f64) -> f32 {
+        let row = |i: usize| {
+            let m = self.view_proj;
+            glam::Vec3::new(m.x_axis[i], m.y_axis[i], m.z_axis[i]).length()
+        };
+        let distance = center.distance(self.eye).max(radius).max(1e-6) as f32;
+        // An orthographic view divides by nothing.
+        let depth = if row(3) > 0.0 { distance } else { 1.0 };
+        radius as f32 * row(1) / depth
     }
 }
 
@@ -243,8 +300,13 @@ pub struct SkinCacheFrame {
     pub moved: Vec<Entity>,
 }
 
+fn pool_vertices(device: &wgpu::Device, len: u32) -> wgpu::Buffer {
+    helio_mesh_api::identity_buffer(device, "Mesh pool vertices", len)
+}
+
 /// The cache's buffers as the frame's scene buffers
-/// ([`helio_mesh_api::SKIN_CACHE`], [`helio_mesh_api::SKIN_CACHE_ROWS`]),
+/// ([`helio_mesh_api::SKIN_CACHE`], [`helio_mesh_api::SKIN_CACHE_ROWS`],
+/// [`helio_mesh_api::MESH_POOL_VERTICES`]),
 /// shared with the derivation that publishes them ([`SkinCacheBuffers`]).
 type Published = Arc<Mutex<Vec<(BufferKey, BufferHandle)>>>;
 
@@ -253,15 +315,17 @@ pub struct SkinCache {
     device: Arc<wgpu::Device>,
     pipeline: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
-    frame_uniform: wgpu::Buffer,
-    jobs_buffer: wgpu::Buffer,
     cache: wgpu::Buffer,
     capacity: u32,
     used: u32,
     ranges: Ranges,
     rows: wgpu::Buffer,
-    rows_capacity: u32,
+    /// What `rows` holds, and the part of it not uploaded yet.
+    row_values: Vec<SkinCacheRow>,
+    rows_stale: Option<(u32, u32)>,
     cache_usage: wgpu::BufferUsages,
+    /// [`helio_mesh_api::MESH_POOL_VERTICES`].
+    pool_vertices: wgpu::Buffer,
     entries: HashMap<Entity, Entry>,
     cursor: Option<ChangeCursor>,
     changes: Vec<ComponentChange>,
@@ -269,9 +333,19 @@ pub struct SkinCache {
     posed_last: Vec<Entity>,
     /// Every skinned instance the journal has shown, resident or not.
     known: HashMap<Entity, Known>,
-    /// Instances skinned this frame and not wanted (zero with a view).
+    /// The shared poses it holds, and who shows them.
+    shared: HashMap<SharedKey, Shared>,
+    serials: HashMap<u64, SharedKey>,
+    follows: HashMap<Entity, Follow>,
+    serial: u64,
+    /// What this frame skins: instances from the palettes the world mirrors,
+    /// and shared poses from their own.
     jobs: Vec<SkinJob>,
-    bind_group: Option<([wgpu::Buffer; 5], wgpu::BindGroup)>,
+    shared_jobs: Vec<SkinJob>,
+    shared_joints: Vec<[[f32; 4]; 4]>,
+    shared_palette: wgpu::Buffer,
+    own_pass: SkinPass,
+    shared_pass: SkinPass,
     frame: u64,
     epoch: u64,
     generation: u64,
@@ -371,23 +445,19 @@ impl SkinCache {
                 | wgpu::BufferUsages::COPY_DST
                 | wgpu::BufferUsages::COPY_SRC,
         );
-        let frame_uniform = buffer(
-            "Skin cache frame",
-            std::mem::size_of::<SkinFrame>() as u64,
-            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        );
-        let jobs_buffer = buffer(
-            "Skin cache jobs",
-            64 * std::mem::size_of::<SkinJob>() as u64,
+        let shared_palette = buffer(
+            "Skin cache shared palettes",
+            JOINT_BYTES * 64,
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         );
+        let passes = [(); 2].map(|()| SkinPass::new(&device));
+        let [own_pass, shared_pass] = passes;
         let reach = reach_buffer(&device, 1);
+        let pool_vertices = pool_vertices(&device, INITIAL_VERTICES);
         let this = Self {
             device,
             pipeline,
             layout,
-            frame_uniform,
-            jobs_buffer,
             cache,
             capacity: INITIAL_VERTICES,
             used: 0,
@@ -395,15 +465,25 @@ impl SkinCache {
                 free: vec![(0, INITIAL_VERTICES)],
             },
             rows,
-            rows_capacity: 64,
+            row_values: vec![SkinCacheRow::default(); 64],
+            rows_stale: None,
             cache_usage,
+            pool_vertices,
             entries: HashMap::new(),
             cursor: None,
             changes: Vec::new(),
             posed_last: Vec::new(),
             known: HashMap::new(),
+            shared: HashMap::new(),
+            serials: HashMap::new(),
+            follows: HashMap::new(),
+            serial: 0,
             jobs: Vec::new(),
-            bind_group: None,
+            shared_jobs: Vec::new(),
+            shared_joints: Vec::new(),
+            shared_palette,
+            own_pass,
+            shared_pass,
             frame: 0,
             epoch: 0,
             generation: 0,
@@ -453,6 +533,12 @@ impl SkinCache {
         &self.cache
     }
 
+    /// The numbers of the mesh pool's vertices the drawers read
+    /// ([`helio_mesh_api::MESH_POOL_VERTICES`]).
+    pub fn pool_vertices(&self) -> &wgpu::Buffer {
+        &self.pool_vertices
+    }
+
     /// The instance table ([`SkinCacheRow`] by entity row).
     pub fn rows(&self) -> &wgpu::Buffer {
         &self.rows
@@ -460,27 +546,37 @@ impl SkinCache {
 
     /// `entity`'s range, if the cache holds it.
     pub fn instance(&self, entity: Entity) -> Option<SkinnedInstance> {
+        if let Some(follow) = self.follows.get(&entity) {
+            return self.shared.get(&follow.traced).map(Shared::instance);
+        }
         self.entries.get(&entity).map(|e| SkinnedInstance {
             cache_vertex: e.cache,
             vertex_count: e.count,
             mesh_vertex: e.mesh_vertex,
             revision: e.revision,
+            shared: None,
         })
     }
 
-    /// The instances the cache holds.
+    /// Where the shared pose numbered `serial` is; `None` once it was let go.
+    pub fn shared_pose(&self, serial: u64) -> Option<SkinnedInstance> {
+        let key = self.serials.get(&serial)?;
+        self.shared.get(key).map(Shared::instance)
+    }
+
+    /// The ranges the cache holds: an instance's own, and shared poses.
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.entries.len() + self.shared.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.len() == 0
     }
 
     /// Bring the cache up to date with `world` (after the GPU mirror's
     /// flush): skin the instances whose pose changed into `encoder`, settle
     /// those posed last frame and not this one. With a `view`, only the
-    /// instances it wants ([`SkinView::wants`]) or whose shadow the last
+    /// instances it frames or traces, or whose shadow the last
     /// reach answer found are skinned: one posed while unwanted is skinned the frame it is wanted again (with no motion that
     /// frame: its previous pose is stale), and one unwanted for
     /// [`EVICT_FRAMES`] gives its range back. Without one every instance is.
@@ -495,6 +591,8 @@ impl SkinCache {
         self.updated = 0;
         self.vertices = 0;
         self.jobs.clear();
+        self.shared_jobs.clear();
+        self.shared_joints.clear();
         let mut out = SkinCacheFrame::default();
         let Some(mirror) = world.gpu_mirror() else {
             return out;
@@ -515,7 +613,7 @@ impl SkinCache {
                 match change.kind {
                     ComponentChangeKind::Removed => {
                         self.known.remove(&change.entity);
-                        if self.free(change.entity, queue) {
+                        if self.free(change.entity) | self.unfollow(change.entity) {
                             out.moved.push(change.entity);
                         }
                     }
@@ -535,11 +633,13 @@ impl SkinCache {
             let gone: Vec<Entity> = self
                 .entries
                 .keys()
+                .chain(self.follows.keys())
                 .copied()
                 .filter(|e| !alive.contains(e))
                 .collect();
             for entity in gone {
-                self.free(entity, queue);
+                self.free(entity);
+                self.unfollow(entity);
                 out.moved.push(entity);
             }
             self.known.retain(|entity, _| alive.contains(entity));
@@ -559,16 +659,33 @@ impl SkinCache {
         // Instances only a shadow could show, and the entries the shadow cull
         // lists (one a section of every skinned instance).
         let (mut out_of_view, mut listed) = (0u32, 0u32);
-        for (entity, known) in &mut self.known {
-            let seen = view.is_none_or(|view| match bounds(world, *entity) {
-                Some((center, radius, sections)) => {
-                    listed += sections;
-                    view.wants(center, radius)
-                }
-                None => true,
-            });
+        let mut sharing = Vec::new();
+        let mut ended = Vec::new();
+        // Where each is and how large, on every core: a crowd is thousands.
+        let instances: Vec<Entity> = self.known.keys().copied().collect();
+        let looks: Vec<Look<'_>> = instances
+            .par_iter()
+            .map(|entity| look(world, view, *entity))
+            .collect();
+        for ((entity, known), look) in self.known.iter_mut().zip(looks) {
+            let seen = look.seen;
+            listed += look.sections;
             let casts = !seen && self.reached.contains(&entity.index());
             out_of_view += u32::from(!seen && !known.idle);
+            if let Some(shown) = look.shown {
+                if seen || casts {
+                    sharing.push((*entity, seen, shown));
+                }
+                // One of its own again starts where it is.
+                known.pending = true;
+                known.missed = true;
+                known.idle = false;
+                known.unwanted = 0;
+                continue;
+            }
+            if self.follows.contains_key(entity) {
+                ended.push(*entity);
+            }
             let resident = self.entries.contains_key(entity);
             if seen || casts {
                 known.unwanted = 0;
@@ -597,12 +714,27 @@ impl SkinCache {
                 }
             }
         }
-        for entity in evict {
-            if self.free(entity, queue) {
+        for entity in evict.into_iter().chain(sharing.iter().map(|s| s.0)) {
+            if self.free(entity) {
                 out.moved.push(entity);
             }
         }
+        for entity in ended {
+            self.unfollow(entity);
+            out.moved.push(entity);
+        }
         victims.idle.sort_unstable_by_key(|&(unwanted, _)| unwanted);
+        // Those that show a shared pose are many and small: they go first,
+        // since all of them together take the room of a few.
+        sharing.sort_unstable_by_key(|&(_, seen, _)| !seen);
+        self.show_shared(
+            world,
+            store,
+            &sharing,
+            &mut victims,
+            &mut out.moved,
+            encoder,
+        );
         let mut posed = Vec::new();
         // Visible instances first: they win a full cache.
         let wanted = visible
@@ -617,7 +749,7 @@ impl SkinCache {
             };
             // A pose that changed while unwanted has no previous pose to move
             // from: it is posed fresh.
-            match self.pose(world, store, entity, encoder, queue, missed, claim) {
+            match self.pose(world, store, entity, encoder, missed, claim) {
                 Pose::Unchanged => {}
                 Pose::Posed { moved } => {
                     posed.push(entity);
@@ -634,7 +766,7 @@ impl SkinCache {
                     if let Some(known) = self.known.get_mut(&entity) {
                         known.idle = true;
                     }
-                    if self.free(entity, queue) {
+                    if self.free(entity) {
                         out.moved.push(entity);
                     }
                 }
@@ -656,11 +788,13 @@ impl SkinCache {
                     pose: e.revision as u32,
                     settled: 1,
                 };
-                self.write_row(queue, encoder, entity.index(), row);
+                self.write_row(entity.index(), row);
             }
         }
         self.posed_last = posed;
-        self.shrink(queue, encoder, &mut out);
+        self.shrink(encoder, &mut out);
+        self.upload_rows(queue);
+        self.number_pool_vertices();
         self.dispatch(store, queue, encoder);
         self.publish();
         out
@@ -763,7 +897,6 @@ impl SkinCache {
         store: &SceneGpuStore,
         entity: Entity,
         encoder: &mut wgpu::CommandEncoder,
-        queue: &wgpu::Queue,
         fresh: bool,
         claim: Claim<'_>,
     ) -> Pose {
@@ -809,13 +942,13 @@ impl SkinCache {
                 if fresh { FRESH } else { POSE },
             ),
             Some(_) => {
-                self.free(entity, queue);
+                self.free(entity);
                 (true, FRESH)
             }
             None => (true, FRESH),
         };
         if !self.entries.contains_key(&entity) {
-            let Some(cache) = self.claim(count, claim, queue, encoder) else {
+            let Some(cache) = self.claim(count, claim, encoder) else {
                 return Pose::Waiting;
             };
             self.entries.insert(
@@ -859,8 +992,6 @@ impl SkinCache {
         // results (shadow pages) key a skinned caster on.
         let pose = self.entries[&entity].revision as u32;
         self.write_row(
-            queue,
-            encoder,
             row,
             SkinCacheRow {
                 offset: cache.wrapping_sub(mesh_vertex),
@@ -875,12 +1006,7 @@ impl SkinCache {
     /// Repack the cache into a smaller buffer once a quarter of it is used
     /// (never below [`INITIAL_VERTICES`]): every resident range moves (its
     /// rows are rewritten and the ray-traced scene follows, `out.moved`).
-    fn shrink(
-        &mut self,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        out: &mut SkinCacheFrame,
-    ) {
+    fn shrink(&mut self, encoder: &mut wgpu::CommandEncoder, out: &mut SkinCacheFrame) {
         if self.capacity <= INITIAL_VERTICES || self.used.saturating_mul(4) >= self.capacity {
             return;
         }
@@ -896,35 +1022,51 @@ impl SkinCache {
             usage: self.cache_usage,
             mapped_at_creation: false,
         });
-        let mut order: Vec<Entity> = self.entries.keys().copied().collect();
-        order.sort_by_key(|e| self.entries[e].cache);
+        let own = self.entries.values_mut().map(|e| (&mut e.cache, e.count));
+        let shared = self.shared.values_mut().map(|s| (&mut s.cache, s.count));
+        let mut held: Vec<(&mut u32, u32)> = own.chain(shared).collect();
+        held.sort_unstable_by_key(|(cache, _)| **cache);
         let mut at = 0u32;
-        let mut rows = Vec::new();
-        for entity in order {
-            let e = self.entries.get_mut(&entity).expect("listed");
+        for (cache, count) in held {
             encoder.copy_buffer_to_buffer(
                 &self.cache,
-                u64::from(e.cache) * VERTEX_BYTES,
+                u64::from(*cache) * VERTEX_BYTES,
                 &packed,
                 u64::from(at) * VERTEX_BYTES,
-                u64::from(e.count) * VERTEX_BYTES,
+                u64::from(count) * VERTEX_BYTES,
             );
-            e.cache = at;
+            // This frame's jobs were for where it was.
+            let jobs = self.jobs.iter_mut().chain(&mut self.shared_jobs);
+            jobs.filter(|job| job.cache == *cache && job.count & MOVED == 0)
+                .for_each(|job| (job.cache, job.count) = (at, job.count | MOVED));
+            *cache = at;
+            at += count;
+        }
+        for job in self.jobs.iter_mut().chain(&mut self.shared_jobs) {
+            job.count &= !MOVED;
+        }
+        let mut rows = Vec::new();
+        for (entity, e) in &mut self.entries {
             e.revision += 1;
             rows.push((
                 entity.index(),
                 SkinCacheRow {
-                    offset: at.wrapping_sub(e.mesh_vertex),
+                    offset: e.cache.wrapping_sub(e.mesh_vertex),
                     resident: 1,
                     pose: e.revision as u32,
                     settled: u32::from(e.settled),
                 },
             ));
-            at += e.count;
-            out.moved.push(entity);
+            out.moved.push(*entity);
+        }
+        for (entity, follow) in &self.follows {
+            if let Some(shared) = self.shared.get(&follow.key) {
+                rows.push((entity.index(), shared.row()));
+            }
+            out.moved.push(*entity);
         }
         for (row, value) in rows {
-            self.write_row(queue, encoder, row, value);
+            self.write_row(row, value);
         }
         self.cache = packed;
         self.capacity = capacity;
@@ -937,23 +1079,177 @@ impl SkinCache {
         self.epoch += 1;
     }
 
-    /// Drop `entity`'s range; whether it held one. Its row is cleared now
-    /// (queue writes land in call order: a later instance at the same row
-    /// writes over it).
-    fn free(&mut self, entity: Entity, queue: &wgpu::Queue) -> bool {
+    /// Drop `entity`'s range; whether it held one.
+    fn free(&mut self, entity: Entity) -> bool {
         let Some(e) = self.entries.remove(&entity) else {
             return false;
         };
         self.ranges.give(e.cache, e.count);
         self.used -= e.count;
-        let row = entity.index();
-        if row < self.rows_capacity {
-            queue.write_buffer(
-                &self.rows,
-                u64::from(row) * ROW_BYTES,
-                bytemuck::bytes_of(&SkinCacheRow::default()),
-            );
+        self.write_row(entity.index(), SkinCacheRow::default());
+        true
+    }
+
+    /// `entity` shows no shared pose any more; whether it did.
+    fn unfollow(&mut self, entity: Entity) -> bool {
+        let followed = self.follows.remove(&entity).is_some();
+        if followed {
+            self.write_row(entity.index(), SkinCacheRow::default());
         }
+        followed
+    }
+
+    /// Point each of `sharing` (`(instance, the camera or rays see it, its
+    /// pose)`) at the range of the pose it shows, skinning the poses nobody
+    /// has shown yet. A pose nobody has shown for a while gives its range
+    /// back.
+    fn show_shared(
+        &mut self,
+        world: &World,
+        store: &SceneGpuStore,
+        sharing: &[(Entity, bool, &Arc<SharedPose>)],
+        victims: &mut Victims,
+        moved: &mut Vec<Entity>,
+        encoder: &mut wgpu::CommandEncoder,
+    ) {
+        // Rays see a crowd's poses change in turn: each change is a mesh of
+        // theirs to look at again.
+        let turns = (sharing.len() as u64).div_ceil(TRACED_CHANGES);
+        for &(entity, seen, pose) in sharing {
+            let Some(mesh) = world.get::<SkeletalMeshComponent>(entity) else {
+                continue;
+            };
+            let key = (mesh.geometry_key.0, pose.id());
+            if !self.shared.contains_key(&key) {
+                let claim = Claim {
+                    seen,
+                    victims,
+                    moved,
+                };
+                if !self.skin_shared(world, store, entity, mesh, pose, claim, encoder) {
+                    // It shows the one before for as long as that is held.
+                    if let Some(before) = self.follows.get(&entity)
+                        && let Some(shared) = self.shared.get_mut(&before.key)
+                    {
+                        shared.used = self.frame;
+                    }
+                    continue;
+                }
+            }
+            let shared = self.shared.get_mut(&key).expect("held or made above");
+            shared.used = self.frame;
+            let row = shared.row();
+            let turn = (self.frame + u64::from(entity.index())).is_multiple_of(turns.max(1));
+            let (changed, traced) = match self.follows.get(&entity) {
+                None => (true, None),
+                Some(f) => (f.key != key, Some(f.traced)),
+            };
+            let kept = traced.filter(|t| !turn && t.0 == key.0 && self.shared.contains_key(t));
+            let traced_now = kept.unwrap_or(key);
+            if let Some(shared) = self.shared.get_mut(&traced_now) {
+                shared.used = self.frame;
+            }
+            if traced != Some(traced_now) {
+                moved.push(entity);
+            }
+            if changed || traced != Some(traced_now) {
+                let traced = traced_now;
+                self.follows.insert(entity, Follow { key, traced });
+            }
+            if changed {
+                self.write_row(entity.index(), row);
+            }
+        }
+        self.drop_shared(SHARED_KEPT);
+    }
+
+    /// Give back the ranges of shared poses not shown for `frames`; whether
+    /// there were any. Who still points at one (out of view since) draws its
+    /// rest pose until it is seen again.
+    fn drop_shared(&mut self, frames: u64) -> bool {
+        let (frame, ranges, used) = (self.frame, &mut self.ranges, &mut self.used);
+        let serials = &mut self.serials;
+        let before = self.shared.len();
+        self.shared.retain(|_, shared| {
+            let keep = shared.used + frames >= frame;
+            if !keep {
+                ranges.give(shared.cache, shared.count);
+                *used -= shared.count;
+                serials.remove(&shared.serial);
+            }
+            keep
+        });
+        if self.shared.len() == before {
+            return false;
+        }
+        let gone: Vec<Entity> = self
+            .follows
+            .iter()
+            .filter(|(_, follow)| !self.shared.contains_key(&follow.key))
+            .map(|(entity, _)| *entity)
+            .collect();
+        for entity in gone {
+            self.unfollow(entity);
+        }
+        true
+    }
+
+    /// Skin `pose` on `mesh`, for every instance that shows it. False while
+    /// the mesh is not mirrored yet, or there is no room.
+    #[allow(clippy::too_many_arguments)] // The frame's state, passed down once.
+    fn skin_shared(
+        &mut self,
+        world: &World,
+        store: &SceneGpuStore,
+        entity: Entity,
+        mesh: &SkeletalMeshComponent,
+        pose: &Arc<SharedPose>,
+        claim: Claim<'_>,
+        encoder: &mut wgpu::CommandEncoder,
+    ) -> bool {
+        let row = entity.index();
+        let (Some(vertices), Some(skin)) = (
+            SkeletalMeshComponent::vertices_gpu_handle(store, row),
+            SkeletalMeshComponent::skin_vertices_gpu_handle(store, row),
+        ) else {
+            return false;
+        };
+        let count = mesh.vertices.len() as u32;
+        if count == 0 || vertices.count != count || skin.count != count {
+            return false;
+        }
+        let Some(palette) = shared_palette(world, mesh, pose) else {
+            return false;
+        };
+        let Some(cache) = self.claim(count, claim, encoder) else {
+            return false;
+        };
+        self.serial += 1;
+        let key = (mesh.geometry_key.0, pose.id());
+        self.serials.insert(self.serial, key);
+        self.shared.insert(
+            key,
+            Shared {
+                serial: self.serial,
+                cache,
+                count,
+                mesh_vertex: vertices.offset,
+                used: self.frame,
+            },
+        );
+        self.shared_jobs.push(SkinJob {
+            mesh_vertex: vertices.offset,
+            skin_vertex: skin.offset,
+            palette: self.shared_joints.len() as u32,
+            joints: palette.joints.len() as u32,
+            cache,
+            count,
+            mode: FRESH,
+            first_group: 0,
+        });
+        self.shared_joints.extend_from_slice(&palette.joints);
+        self.updated += 1;
+        self.vertices += u64::from(count);
         true
     }
 
@@ -964,12 +1260,15 @@ impl SkinCache {
         &mut self,
         count: u32,
         claim: Claim<'_>,
-        queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
     ) -> Option<u32> {
         loop {
             if let Some(at) = self.allocate(count, encoder) {
                 return Some(at);
+            }
+            // Shared poses are kept for whoever comes by: not when full.
+            if self.drop_shared(1) {
+                continue;
             }
             let victim = (u64::from(count) <= self.limit())
                 .then(|| {
@@ -987,7 +1286,7 @@ impl SkinCache {
                 }
                 return None;
             };
-            if self.free(victim, queue) {
+            if self.free(victim) {
                 claim.moved.push(victim);
             }
         }
@@ -1034,34 +1333,50 @@ impl SkinCache {
         Some(at)
     }
 
-    /// Write instance table row `row`, growing the table (its rows copied in
-    /// `encoder`) to hold it.
-    fn write_row(
-        &mut self,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        row: u32,
-        value: SkinCacheRow,
-    ) {
-        if row >= self.rows_capacity {
-            let capacity = (row + 1).next_power_of_two().max(self.rows_capacity * 2);
-            let grown = self.device.create_buffer(&wgpu::BufferDescriptor {
+    /// Number the mesh pool's vertices up to the end of what this frame skins.
+    fn number_pool_vertices(&mut self) {
+        let jobs = self.jobs.iter().chain(&self.shared_jobs);
+        let end = jobs.map(|job| job.mesh_vertex + job.count).max();
+        let end = end.unwrap_or(0);
+        if u64::from(end) * 4 > self.pool_vertices.size() {
+            self.pool_vertices = pool_vertices(&self.device, end.next_power_of_two());
+            self.epoch += 1;
+        }
+    }
+
+    /// Set instance table row `row`; [`Self::upload_rows`] brings it to the
+    /// GPU.
+    fn write_row(&mut self, row: u32, value: SkinCacheRow) {
+        let at = row as usize;
+        if at >= self.row_values.len() {
+            let capacity = (at + 1).next_power_of_two();
+            self.row_values.resize(capacity, SkinCacheRow::default());
+        }
+        self.row_values[at] = value;
+        let (first, last) = self.rows_stale.unwrap_or((row, row));
+        self.rows_stale = Some((first.min(row), last.max(row)));
+    }
+
+    /// Upload the rows written this frame, as one range.
+    fn upload_rows(&mut self, queue: &wgpu::Queue) {
+        let Some((mut first, mut last)) = self.rows_stale.take() else {
+            return;
+        };
+        let bytes = self.row_values.len() as u64 * ROW_BYTES;
+        if self.rows.size() < bytes {
+            self.rows = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("Skin cache rows"),
-                size: u64::from(capacity) * ROW_BYTES,
-                usage: wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_DST
-                    | wgpu::BufferUsages::COPY_SRC,
+                size: bytes,
+                usage: self.rows.usage(),
                 mapped_at_creation: false,
             });
-            encoder.copy_buffer_to_buffer(&self.rows, 0, &grown, 0, self.rows.size());
-            self.rows = grown;
-            self.rows_capacity = capacity;
             self.epoch += 1;
+            (first, last) = (0, self.row_values.len() as u32 - 1);
         }
         queue.write_buffer(
             &self.rows,
-            u64::from(row) * ROW_BYTES,
-            bytemuck::bytes_of(&value),
+            u64::from(first) * ROW_BYTES,
+            bytemuck::cast_slice(&self.row_values[first as usize..=last as usize]),
         );
     }
 
@@ -1072,7 +1387,7 @@ impl SkinCache {
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
     ) {
-        if self.jobs.is_empty() {
+        if self.jobs.is_empty() && self.shared_jobs.is_empty() {
             return;
         }
         let pool = |key: BufferKey| store.resolve_buffer_handle(key).map(|h| h.buffer);
@@ -1083,62 +1398,40 @@ impl SkinCache {
         ) else {
             return;
         };
-        let mut groups = 0u32;
-        for job in &mut self.jobs {
-            job.first_group = groups;
-            groups += job.count.div_ceil(LANES);
-        }
-        let jobs_bytes = (self.jobs.len() * std::mem::size_of::<SkinJob>()) as u64;
-        if self.jobs_buffer.size() < jobs_bytes {
-            self.jobs_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("Skin cache jobs"),
-                size: jobs_bytes.next_power_of_two(),
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        let joints_bytes = self.shared_joints.len() as u64 * JOINT_BYTES;
+        if self.shared_palette.size() < joints_bytes {
+            self.shared_palette = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Skin cache shared palettes"),
+                size: joints_bytes.next_power_of_two(),
+                usage: self.shared_palette.usage(),
                 mapped_at_creation: false,
             });
         }
-        queue.write_buffer(&self.jobs_buffer, 0, bytemuck::cast_slice(&self.jobs));
-        let groups_x = groups.min(GROUPS_X);
-        queue.write_buffer(
-            &self.frame_uniform,
-            0,
-            bytemuck::bytes_of(&SkinFrame {
-                jobs: self.jobs.len() as u32,
-                groups,
-                groups_x,
-                _pad: 0,
-            }),
-        );
-        let key = [
-            self.jobs_buffer.clone(),
-            vertices,
-            skin,
-            palette,
-            self.cache.clone(),
-        ];
-        if self.bind_group.as_ref().is_none_or(|(k, _)| *k != key) {
-            let entries: Vec<_> = std::iter::once(&self.frame_uniform)
-                .chain(key.iter())
-                .enumerate()
-                .map(|(binding, buffer)| wgpu::BindGroupEntry {
-                    binding: binding as u32,
-                    resource: buffer.as_entire_binding(),
-                })
-                .collect();
-            let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("Skin cache"),
-                layout: &self.layout,
-                entries: &entries,
-            });
-            self.bind_group = Some((key, group));
+        if joints_bytes > 0 {
+            let joints = bytemuck::cast_slice(&self.shared_joints);
+            queue.write_buffer(&self.shared_palette, 0, joints);
         }
+        let device = &self.device;
+        let own = (&mut self.own_pass, &mut self.jobs, &palette);
+        let shared = (
+            &mut self.shared_pass,
+            &mut self.shared_jobs,
+            &self.shared_palette,
+        );
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("SkinCache"),
             timestamp_writes: None,
         });
         pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &self.bind_group.as_ref().expect("made above").1, &[]);
-        pass.dispatch_workgroups(groups_x, groups.div_ceil(GROUPS_X), 1);
+        for (state, jobs, palette) in [own, shared] {
+            if jobs.is_empty() {
+                continue;
+            }
+            let pools = [&vertices, &skin, palette, &self.cache];
+            let groups = state.prepare(device, queue, &self.layout, jobs, pools);
+            pass.set_bind_group(0, state.group(), &[]);
+            pass.dispatch_workgroups(groups.min(GROUPS_X), groups.div_ceil(GROUPS_X), 1);
+        }
         drop(pass);
         self.generation += 1;
     }
@@ -1160,6 +1453,10 @@ impl SkinCache {
                 handle(&self.rows, ROW_BYTES),
             ),
             (
+                helio_mesh_api::MESH_POOL_VERTICES.key(),
+                handle(&self.pool_vertices, 4),
+            ),
+            (
                 helio_mesh_api::SKIN_SHADOW_REACH.key(),
                 handle(&self.reach, REACH_ENTRY_BYTES),
             ),
@@ -1169,14 +1466,16 @@ impl SkinCache {
     /// Bytes of the cache's buffers.
     pub fn bytes(&self) -> u64 {
         let staging = self.reach_staging.as_ref().map_or(0, |b| b.size());
-        self.cache.size() + self.rows.size() + self.reach.size() + staging
+        let shared = self.shared_palette.size();
+        let numbers = self.pool_vertices.size();
+        self.cache.size() + self.rows.size() + self.reach.size() + staging + shared + numbers
     }
 
     /// Add this frame's cache stats (`helio_mesh_api::stats`) to `stats`.
     pub fn report(&self, stats: &helio_core::FrameStats) {
         use helio_mesh_api::stats;
         stats.add_named(stats::SKIN_CACHE_BYTES, self.bytes());
-        stats.add_named(stats::SKIN_CACHE_INSTANCES, self.entries.len() as u64);
+        stats.add_named(stats::SKIN_CACHE_INSTANCES, self.len() as u64);
         stats.add_named(stats::SKIN_CACHE_UPDATED, self.updated);
         stats.add_named(stats::SKIN_CACHE_VERTICES, self.vertices);
     }
@@ -1204,10 +1503,153 @@ fn reach_buffer(device: &wgpu::Device, entries: u32) -> wgpu::Buffer {
     })
 }
 
-/// `entity`'s world bounding sphere (its mesh's local sphere through its
-/// owner's world matrix; the local sphere without an owner) and its
-/// sections; `None` without a mesh.
-fn bounds(world: &World, entity: Entity) -> Option<(glam::DVec3, f64, u32)> {
+impl Shared {
+    fn instance(&self) -> SkinnedInstance {
+        SkinnedInstance {
+            cache_vertex: self.cache,
+            vertex_count: self.count,
+            mesh_vertex: self.mesh_vertex,
+            revision: self.serial,
+            shared: Some(self.serial),
+        }
+    }
+
+    /// The row of an instance that shows it: it does not move by itself, so
+    /// the previous position is the current one.
+    fn row(&self) -> SkinCacheRow {
+        SkinCacheRow {
+            offset: self.cache.wrapping_sub(self.mesh_vertex),
+            resident: 1,
+            // No instance's own pose counts this high.
+            pose: self.serial as u32 | 1 << 31,
+            settled: 1,
+        }
+    }
+}
+
+/// The buffers of one dispatch of the skin pass.
+struct SkinPass {
+    frame: wgpu::Buffer,
+    jobs: wgpu::Buffer,
+    group: Option<([wgpu::Buffer; 5], wgpu::BindGroup)>,
+}
+
+impl SkinPass {
+    fn new(device: &wgpu::Device) -> Self {
+        let buffer = |label, size, usage| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size,
+                usage: usage | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        Self {
+            frame: buffer(
+                "Skin cache frame",
+                std::mem::size_of::<SkinFrame>() as u64,
+                wgpu::BufferUsages::UNIFORM,
+            ),
+            jobs: buffer(
+                "Skin cache jobs",
+                64 * JOB_BYTES,
+                wgpu::BufferUsages::STORAGE,
+            ),
+            group: None,
+        }
+    }
+
+    /// Upload `jobs` over `pools` (the rest vertices, the influences, the
+    /// palettes and the cache). The workgroups they take.
+    fn prepare(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layout: &wgpu::BindGroupLayout,
+        jobs: &mut [SkinJob],
+        pools: [&wgpu::Buffer; 4],
+    ) -> u32 {
+        let mut groups = 0u32;
+        for job in jobs.iter_mut() {
+            job.first_group = groups;
+            groups += job.count.div_ceil(LANES);
+        }
+        let bytes = jobs.len() as u64 * JOB_BYTES;
+        if self.jobs.size() < bytes {
+            self.jobs = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Skin cache jobs"),
+                size: bytes.next_power_of_two(),
+                usage: self.jobs.usage(),
+                mapped_at_creation: false,
+            });
+        }
+        queue.write_buffer(&self.jobs, 0, bytemuck::cast_slice(jobs));
+        let frame = SkinFrame {
+            jobs: jobs.len() as u32,
+            groups,
+            groups_x: groups.min(GROUPS_X),
+            _pad: 0,
+        };
+        queue.write_buffer(&self.frame, 0, bytemuck::bytes_of(&frame));
+        let [vertices, skin, palette, cache] = pools.map(Clone::clone);
+        let key = [self.jobs.clone(), vertices, skin, palette, cache];
+        if self.group.as_ref().is_none_or(|(k, _)| *k != key) {
+            let entries: Vec<_> = std::iter::once(&self.frame)
+                .chain(key.iter())
+                .enumerate()
+                .map(|(binding, buffer)| wgpu::BindGroupEntry {
+                    binding: binding as u32,
+                    resource: buffer.as_entire_binding(),
+                })
+                .collect();
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("Skin cache"),
+                layout,
+                entries: &entries,
+            });
+            self.group = Some((key, group));
+        }
+        groups
+    }
+
+    fn group(&self) -> &wgpu::BindGroup {
+        &self.group.as_ref().expect("prepared").1
+    }
+}
+
+/// What a frame wants of an instance.
+struct Look<'a> {
+    /// The camera frames it, or rays trace it. Its shadow is the shadow
+    /// cull's to say.
+    seen: bool,
+    /// The shared pose it shows.
+    shown: Option<&'a Arc<SharedPose>>,
+    /// Its mesh's sections, with a view.
+    sections: u32,
+}
+
+/// Look at `entity` through `view`, and tell its mesh how large it is there.
+fn look<'a>(world: &'a World, view: Option<&SkinView>, entity: Entity) -> Look<'a> {
+    let mut look = Look {
+        seen: true,
+        shown: world.get::<ShownShared>(entity).map(|shown| &shown.0),
+        sections: 0,
+    };
+    if let Some(view) = view
+        && let Some((mesh, center, radius)) = bounds(world, entity)
+    {
+        let framed = view.frames(center, radius);
+        mesh.drawn_as(view.span(center, radius), framed);
+        look.sections = mesh.mesh_sections.len() as u32;
+        look.seen = framed || view.traces(center, radius);
+    }
+    look
+}
+
+/// The mesh of `entity` and its world bounding sphere (its local sphere
+/// through its owner's world matrix; the local sphere without an owner);
+/// `None` without a mesh.
+fn bounds(world: &World, entity: Entity) -> Option<(&SkeletalMeshComponent, glam::DVec3, f64)> {
     let mesh = world.get::<SkeletalMeshComponent>(entity)?;
     let [x, y, z, r] = mesh.bounds_local.map(f64::from);
     let matrix = world
@@ -1223,9 +1665,9 @@ fn bounds(world: &World, entity: Entity) -> Option<(glam::DVec3, f64, u32)> {
         .max(matrix.y_axis.truncate().length())
         .max(matrix.z_axis.truncate().length());
     Some((
+        mesh,
         matrix.transform_point3(glam::DVec3::new(x, y, z)),
         r * scale,
-        mesh.mesh_sections.len() as u32,
     ))
 }
 

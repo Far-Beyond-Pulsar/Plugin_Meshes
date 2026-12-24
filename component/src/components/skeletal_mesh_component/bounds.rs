@@ -176,7 +176,12 @@ impl SkeletalMeshComponent {
     /// The nearest parameter of the ray (mesh space) against the triangles as
     /// posed now. Skins the vertices on the CPU: for picking, after the bounds
     /// have let the ray through.
-    pub(crate) fn raycast_posed(&self, origin: Vec3, direction: Vec3) -> Option<f32> {
+    pub(crate) fn raycast_posed(
+        &self,
+        shared: Option<&super::SharedPalette>,
+        origin: Vec3,
+        direction: Vec3,
+    ) -> Option<f32> {
         let [x, y, z, radius] = self.bounds_local;
         let unit = direction.normalize_or_zero();
         let to_center = Vec3::new(x, y, z) - origin;
@@ -185,8 +190,8 @@ impl SkeletalMeshComponent {
             return None;
         }
         let lod = self.loaded_mesh.as_ref()?.lod0()?;
-        let palette: Vec<AssetMat4> = self
-            .bone_palette
+        let palette: Vec<AssetMat4> = shared
+            .map_or(&self.bone_palette, |shared| &shared.joints)
             .iter()
             .map(|m| AssetMat4(Mat4::from_cols_array_2d(m).to_cols_array()))
             .collect();
@@ -198,7 +203,8 @@ impl SkeletalMeshComponent {
                 Vec3::new(p.x, p.y, p.z)
             })
             .collect();
-        self.indices
+        // The finest level's, whichever it shows.
+        lod.indices
             .chunks_exact(3)
             .filter_map(|triangle| {
                 let corner = |k: usize| posed.get(triangle[k] as usize).copied();
@@ -309,7 +315,7 @@ mod tests {
         let mut component = SkeletalMeshComponent {
             rest_pose: Arc::new(RestPose::new(&skeleton(scale)).unwrap()),
             skin_bounds: Arc::new(SkinBounds::new(&asset)),
-            indices: asset.lods[0].indices.clone(),
+            indices: asset.lods[0].indices.clone().into(),
             loaded_mesh: Some(Arc::new(asset)),
             ..Default::default()
         };
@@ -429,7 +435,7 @@ mod tests {
             // Picked where it lies, not where it stood.
             assert!(
                 component
-                    .raycast_posed(Vec3::new(0.5, 0.0, 10.0), -Vec3::Z)
+                    .raycast_posed(None, Vec3::new(0.5, 0.0, 10.0), -Vec3::Z)
                     .is_none()
             );
         }
@@ -439,7 +445,7 @@ mod tests {
     fn a_ray_hits_the_posed_triangles() {
         let mut component = component(1.0, false);
         component.show_pose(names(), pose(Vec3::new(0.0, 5.0, 0.0), 0.0, Vec3::ONE));
-        let hit = component.raycast_posed(Vec3::new(0.3, 5.0, 10.0), -Vec3::Z);
+        let hit = component.raycast_posed(None, Vec3::new(0.3, 5.0, 10.0), -Vec3::Z);
         assert!(hit.is_some_and(|t| (t - 9.8).abs() < 0.2), "{hit:?}");
     }
 }

@@ -94,6 +94,7 @@ fn create_pipeline(
                         attributes: &[helio_mesh_api::PackedVertex::POSITION],
                     }),
                     Some(helio_mesh_api::DRAW_SLOT_LAYOUT),
+                    Some(helio_mesh_api::DRAW_VERTEX_LAYOUT),
                 ],
             },
             fragment: Some(wgpu::FragmentState {
@@ -231,6 +232,7 @@ impl TransmittanceDrawer {
         gpu_count: Option<helio_mesh_api::GpuDrawCount<'_>>,
         vertices: &wgpu::Buffer,
         slots: &wgpu::Buffer,
+        numbers: &wgpu::Buffer,
         indices: &wgpu::Buffer,
         tile: [u32; 3],
     ) {
@@ -301,6 +303,7 @@ impl TransmittanceDrawer {
             pass.set_bind_group(1, self.bg_1.as_ref().unwrap(), &[]);
             pass.set_vertex_buffer(0, vertices.slice(..));
             pass.set_vertex_buffer(1, slots.slice(..));
+            pass.set_vertex_buffer(2, numbers.slice(..));
             pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
             helio_mesh_api::multi_draw_indexed_indirect(
                 &mut pass, indirect, 0, draw_count, gpu_count,

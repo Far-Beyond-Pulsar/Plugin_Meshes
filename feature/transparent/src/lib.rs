@@ -1422,6 +1422,7 @@ impl RenderPass for TransparentPass {
             helio_light_api::SCENE_LIGHTS.name(),
             helio_mesh_api::SKIN_CACHE_ROWS.name(),
             helio_mesh_api::SKIN_CACHE.name(),
+            helio_mesh_api::MESH_POOL_VERTICES.name(),
         ];
         LIST
     }
@@ -1790,6 +1791,7 @@ impl TransparentPass {
                                         attributes: &helio_mesh_api::PackedVertex::ATTRIBUTES,
                                     }),
                                     Some(helio_mesh_api::DRAW_SLOT_LAYOUT),
+                                    Some(helio_mesh_api::DRAW_VERTEX_LAYOUT),
                                 ],
                             },
                             // The second layer keeps only back faces behind the first.
@@ -2196,6 +2198,7 @@ impl TransparentPass {
                 ),
             )
             .clone();
+        let numbers = helio_mesh_api::draw_vertices(ctx.scene_buffers, &slots).clone();
         let shadow_group = self
             .shadows
             .as_mut()
@@ -2239,6 +2242,7 @@ impl TransparentPass {
                 rp.set_bind_group(0, group.as_ref().unwrap(), &[]);
                 rp.set_vertex_buffer(0, vertices.slice(..));
                 rp.set_vertex_buffer(1, slots.slice(..));
+                rp.set_vertex_buffer(2, numbers.slice(..));
                 rp.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
                 for (index, segment) in
                     segments.in_bucket(helio_mesh_api::ShadingBucket::Transparent)
@@ -2284,6 +2288,7 @@ impl TransparentPass {
         }
         rp.set_vertex_buffer(0, vertices.slice(..));
         rp.set_vertex_buffer(1, slots.slice(..));
+        rp.set_vertex_buffer(2, numbers.slice(..));
         rp.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
 
         // One draw per transparent material segment (see `DrawSegments`).
@@ -2479,6 +2484,7 @@ impl TransparentPass {
                                     attributes: &helio_mesh_api::PackedVertex::ATTRIBUTES,
                                 }),
                                 Some(helio_mesh_api::DRAW_SLOT_LAYOUT),
+                                Some(helio_mesh_api::DRAW_VERTEX_LAYOUT),
                             ],
                         },
                         fragment: Some(wgpu::FragmentState {

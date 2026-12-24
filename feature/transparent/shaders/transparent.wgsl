@@ -148,11 +148,11 @@ fn decode_snorm8x4(packed: u32) -> vec3<f32> {
 // `slot` is per-instance vertex data, which every backend offsets by the
 // indirect draw's `first_instance` (`helio_pass_gbuffer::draw_slots`).
 @vertex
-fn vs_main(vertex: Vertex, @location(15) slot: u32, @builtin(vertex_index) vertex_index: u32) -> VertexOutput {
+fn vs_main(vertex: Vertex, @location(15) slot: u32, @location(14) pool_vertex: u32) -> VertexOutput {
     let inst      = instance_data[slot];
     // A skinned instance's vertex from the skin cache; a rigid one's as it is.
     let skinned = mesh_skinned_vertex(
-        inst, vertex_index, vertex.position, decode_snorm8x4(vertex.normal), decode_snorm8x4(vertex.tangent));
+        inst, pool_vertex, vertex.position, decode_snorm8x4(vertex.normal), decode_snorm8x4(vertex.tangent));
     let local_position = skinned.position;
     let local_normal = skinned.normal;
     let local_tangent = skinned.tangent;
