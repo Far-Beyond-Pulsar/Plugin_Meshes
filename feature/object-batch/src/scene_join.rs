@@ -268,12 +268,11 @@ struct MovedJoin {
 
 impl MovedJoin {
     fn new(device: &wgpu::Device) -> Self {
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Scene Join Moved"),
-            source: wgpu::ShaderSource::Wgsl(
-                join_wgsl(include_str!("../shaders/scene_join_moved.wgsl")).into(),
-            ),
-        });
+        let module = helio_core::shader::module(
+            device,
+            "Scene Join Moved",
+            &join_wgsl(include_str!("../shaders/scene_join_moved.wgsl")),
+        );
         let storage = |binding: u32, read_only: bool| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::COMPUTE,
@@ -441,10 +440,7 @@ impl MovedJoin {
 impl SceneJoin {
     pub fn new(device: &wgpu::Device, keys: SceneJoinKeys) -> Self {
         let pipeline = |label: &str, source: &str, entry: &str| {
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(label),
-                source: wgpu::ShaderSource::Wgsl(join_wgsl(source).into()),
-            });
+            let module = helio_core::shader::module(device, label, &join_wgsl(source));
             helio_core::shader::create_compute_pipeline_deferred(
                 &device,
                 wgpu::ComputePipelineDescriptor {

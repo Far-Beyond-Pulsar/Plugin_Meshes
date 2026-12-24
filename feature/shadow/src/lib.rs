@@ -114,10 +114,7 @@ impl MeshShadowDrawer {
         let depth_materials =
             helio_pass_gbuffer::depth_material::DepthMaterialBindings::new(device);
         let source = depth_materials.shader_source(&caster_geometry());
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("MeshShadow cutout"),
-            source: wgpu::ShaderSource::Wgsl(source.into()),
-        });
+        let shader = helio_core::shader::module(device, "MeshShadow cutout", &source);
 
         let ro_storage = |binding: u32| wgpu::BindGroupLayoutEntry {
             binding,
