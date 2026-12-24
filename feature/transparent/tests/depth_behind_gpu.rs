@@ -86,6 +86,7 @@ fn the_distance_behind_is_in_metres_and_the_sky_is_nothing() {
             format: wgpu::TextureFormat::Depth32Float,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = depth.create_view(&Default::default());
         let own = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {

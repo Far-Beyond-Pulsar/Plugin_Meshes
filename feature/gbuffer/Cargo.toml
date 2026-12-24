@@ -31,4 +31,4 @@ image = { workspace = true }
 
 [dev-dependencies]
 pollster = { version = "0.4" }
-naga = { version = "30", features = ["wgsl-in"] }
+naga = { version = "31", features = ["wgsl-in"] }

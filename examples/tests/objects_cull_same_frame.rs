@@ -100,6 +100,7 @@ fn spawned_and_despawned_objects_show_in_the_next_frame() {
         format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let view = target.create_view(&Default::default());
     let staging = device.create_buffer(&wgpu::BufferDescriptor {

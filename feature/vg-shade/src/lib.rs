@@ -1063,6 +1063,7 @@ impl VgShade {
                     | wgpu::TextureUsages::TEXTURE_BINDING
                     | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         };
         self.pixel_program = Some(buf("VgShade pixel program"));
