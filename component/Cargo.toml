@@ -62,6 +62,8 @@ engine_backend = { path = "../../../../crates/core/engine_backend", default-feat
 helio_component = { workspace = true }
 # A crowd's poses and the strips of an impostor atlas, shared among workers.
 rayon = "1"
+# Tables of entities that a crowd reads by the ten thousand a frame.
+rustc-hash = "2"
 # Decoding the one coarse level of a block-compressed atlas for its mean look (impostor_mean_reduce).
 bcdec_rs = { version = "0.2", optional = true }
 helio = { workspace = true, optional = true }
