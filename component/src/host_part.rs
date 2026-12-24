@@ -200,7 +200,7 @@ pub fn impostor_runtime(
 }
 
 /// The project's `project.virtual_geometry` settings as the runtime's. `clade`: Clade is on
-/// (`clade.enabled`), which keeps the machinery running for its foliage runs when the project's
+/// (`clade.enabled`), which keeps the machinery running for its plants when the project's
 /// mode is off; the ordinary meshes then stay classic ([`helio_vg_stream::VgRuntimeSettings::meshes`]).
 pub fn virtual_geometry_runtime_settings(
     settings: VirtualGeometrySettings,
@@ -581,7 +581,7 @@ mod tests {
     }
 
     /// Clade has its own switch (the user's decision, 2026-12-10): with the project's mode off and
-    /// Clade on, the machinery runs (mode `Auto`) for the Clade foliage runs, but the ordinary meshes
+    /// Clade on, the machinery runs (mode `Auto`) for the Clades, but the ordinary meshes
     /// stay classic (`meshes` false: their instances off, the renderer's decision for them no). With
     /// Clade off and the mode off nothing runs; with the mode on, Clade changes nothing.
     #[test]

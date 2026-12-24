@@ -301,32 +301,32 @@ pub fn decode_bindings_wgsl(group: u32, pool_binding: u32, quant_binding: u32) -
 
 /// The object-row accessor of a pass whose objects are typed rows: `fn
 /// {name}(inst: VgInstance, section: u32) -> {row}` reads row `object_row +
-/// section` of `{objects}` (the scene join's `static_objects`, or a registry
-/// run's objects), or of `{composed}` (`vg_composed_objects`) when the
-/// instance is composed (`vg_inst_composed`); `fn {name}_exists(inst, section)
+/// section` of `{objects}` (the scene join's `static_objects`, or a chained
+/// run's objects), or of `{published}` (`vg_published_objects`) when an owner
+/// published the instance (`vg_inst_published`); `fn {name}_exists(inst, section)
 /// -> bool` is the bounds test of the same table. The pass declares both
 /// tables with element type `{row}` before this text. One definition of the
-/// choice for every pass ([`INST_COMPOSED`]).
-pub fn object_row_wgsl(name: &str, row: &str, objects: &str, composed: &str) -> String {
+/// choice for every pass ([`INST_PUBLISHED`]).
+pub fn object_row_wgsl(name: &str, row: &str, objects: &str, published: &str) -> String {
     format!(
-        "fn {name}(inst: VgInstance, section: u32) -> {row} {{\n    if vg_inst_composed(inst) {{ return {composed}[inst.object_row + section]; }}\n    return {objects}[inst.object_row + section];\n}}\nfn {name}_exists(inst: VgInstance, section: u32) -> bool {{\n    if vg_inst_composed(inst) {{ return inst.object_row + section < arrayLength(&{composed}); }}\n    return inst.object_row + section < arrayLength(&{objects});\n}}\n"
+        "fn {name}(inst: VgInstance, section: u32) -> {row} {{\n    if vg_inst_published(inst) {{ return {published}[inst.object_row + section]; }}\n    return {objects}[inst.object_row + section];\n}}\nfn {name}_exists(inst: VgInstance, section: u32) -> bool {{\n    if vg_inst_published(inst) {{ return inst.object_row + section < arrayLength(&{published}); }}\n    return inst.object_row + section < arrayLength(&{objects});\n}}\n"
     )
 }
 
 /// The object-row accessor of a pass that reads the rows as words
 /// (`words_per_row` a row, whole `vec4<u32>`s): `fn {name}(inst: VgInstance,
 /// section: u32) -> u32` is the row's first word, tagged with bit 31 when the
-/// row is in `{composed}` (so a table needs fewer than 2^31 words);
+/// row is in `{published}` (so a table needs fewer than 2^31 words);
 /// `fn {name}_read4(word: u32) -> vec4<u32>` reads the four words around a
 /// tagged word (a row's first word plus an offset) from its table, and
 /// `fn {name}_read(word: u32) -> u32` that word alone: a reader of several
 /// words takes them by fours, one load and one choice of table each. The pass
 /// declares both tables as `array<vec4<u32>>`. Same choice as
 /// [`object_row_wgsl`].
-pub fn object_words_wgsl(name: &str, words_per_row: u32, objects: &str, composed: &str) -> String {
+pub fn object_words_wgsl(name: &str, words_per_row: u32, objects: &str, published: &str) -> String {
     assert!(words_per_row.is_multiple_of(4), "a row is whole vec4s");
     format!(
-        "fn {name}(inst: VgInstance, section: u32) -> u32 {{\n    let word = (inst.object_row + section) * {words_per_row}u;\n    return select(word, word | 0x80000000u, vg_inst_composed(inst));\n}}\nfn {name}_read4(word: u32) -> vec4<u32> {{\n    if (word & 0x80000000u) != 0u {{ return {composed}[(word & 0x7fffffffu) >> 2u]; }}\n    return {objects}[word >> 2u];\n}}\nfn {name}_read(word: u32) -> u32 {{\n    let four = {name}_read4(word);\n    return four[word & 3u];\n}}\n"
+        "fn {name}(inst: VgInstance, section: u32) -> u32 {{\n    let word = (inst.object_row + section) * {words_per_row}u;\n    return select(word, word | 0x80000000u, vg_inst_published(inst));\n}}\nfn {name}_read4(word: u32) -> vec4<u32> {{\n    if (word & 0x80000000u) != 0u {{ return {published}[(word & 0x7fffffffu) >> 2u]; }}\n    return {objects}[word >> 2u];\n}}\nfn {name}_read(word: u32) -> u32 {{\n    let four = {name}_read4(word);\n    return four[word & 3u];\n}}\n"
     )
 }
 
@@ -335,7 +335,7 @@ pub mod debug_view;
 pub mod parts;
 pub mod report;
 pub mod run;
-pub use run::{VgInstanceSource, VgRun, VgRunGate, VgRunNames, VgRunTree, INSTANCE_COUNT_WORD, INSTANCE_COUNT_WORDS, NO_REMAP};
+pub use run::{VgInstanceSource, VgPublished, VgRun, VgRunGate, VgRunNames, VgRunTree, INSTANCE_COUNT_WORD, INSTANCE_COUNT_WORDS, NO_REMAP};
 pub mod testing;
 
 /// `.vgeo` / page identification.
@@ -732,13 +732,9 @@ pub const INST_LOD_SUPPRESS: u32 = 8;
 pub const INST_CONE_CULL: u32 = 16;
 /// A baked impostor of the mesh is ready (`VG_INST_IMPOSTOR`).
 pub const INST_IMPOSTOR: u32 = 32;
-/// A composed instance (`VG_INST_COMPOSED`): `object_row` indexes the composed
-/// objects table (`vg_composed_objects`, the `StaticObjectRow` layout) instead
-/// of the scene join's `static_objects`, and its clusters carry their part
-/// index ([`GpuCluster::PART_SHIFT`]) for the composed part rows. Every read of
-/// an instance's object row goes through the accessors of [`object_row_wgsl`]
-/// and [`object_words_wgsl`]; with the flag clear they read exactly what a
-/// direct `objects[object_row]` read does.
+/// A composed instance (`VG_INST_COMPOSED`), always a published one
+/// ([`INST_PUBLISHED`]): its clusters carry their part index
+/// ([`GpuCluster::PART_SHIFT`]) for the composed part rows.
 pub const INST_COMPOSED: u32 = 64;
 /// The instance's matrix is leaned in the wind and changes every frame (`VG_INST_SWAYS`): a cull that
 /// names instances by where they stand (a run of explicit instances) names this one by what the lean
@@ -746,6 +742,13 @@ pub const INST_COMPOSED: u32 = 64;
 pub const INST_SWAYS: u32 = 1 << 10;
 /// The instance's faces are culled the other way round, as a mirror's are (`VG_INST_REVERSED_FACES`).
 pub const INST_REVERSED_FACES: u32 = 1 << 11;
+/// An instance an owner published ([`VgPublished`], `VG_INST_PUBLISHED`):
+/// `object_row` indexes the owner's objects table (`vg_published_objects`, the
+/// `StaticObjectRow` layout) instead of the scene join's `static_objects`.
+/// Every read of an instance's object row goes through the accessors of
+/// [`object_row_wgsl`] and [`object_words_wgsl`]; with the flag clear they read
+/// exactly what a direct `objects[object_row]` read does.
+pub const INST_PUBLISHED: u32 = 128;
 pub const INST_TIER_SHIFT: u32 = 8;
 /// The instance's material sections (`static_objects` rows from `object_row`,
 /// one per section), in `flags >> INST_SECTION_SHIFT & INST_SECTION_MASK`:
@@ -821,28 +824,22 @@ pub enum VgMode {
     Off,
 }
 
-/// Which visibility tests a run's cull makes of the pieces below a whole plant (the project's
-/// `clade.cull` setting; the foliage run). Every scope draws the same picture: a narrower one rejects
-/// less and so draws what is hidden or off screen, which changes no pixel. Where the buffers or the
-/// overdraw valve would change the picture under a narrower scope the cull uses [`Self::Full`] and
-/// says so (`helio_pass_vg_cull::VgCullCore::fell_back`).
+/// Which visibility tests a run's cull makes of its composed (Clade) instances and their pieces (the
+/// project's `clade.cull` setting); every other instance of the run is always tested in full. Every
+/// scope draws the same picture: a narrower one rejects less and so draws what is hidden or off
+/// screen, which changes no pixel. Where the buffers or the overdraw valve would change the picture
+/// under a narrower scope the cull uses [`Self::Full`] and says so
+/// (`helio_pass_vg_cull::VgCullCore::fell_back`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum VgCullScope {
     /// Frustum and depth-pyramid tests of instances, hierarchy nodes and clusters.
     #[default]
     Full,
-    /// Frustum tests only: no depth test, and no depth pyramid is built for the run.
+    /// Frustum tests only: a composed piece is not tested against depth.
     Frustum,
-    /// A composed (Clade) piece is tested as its whole plant (frustum and depth) and its hierarchy
-    /// nodes and clusters are not tested. Everything else is as [`Self::Full`].
+    /// A composed piece is tested as its whole plant (frustum and depth) and its hierarchy nodes and
+    /// clusters are not tested.
     Plant,
-}
-
-impl VgCullScope {
-    /// Whether the run tests depth, and so builds its depth pyramids.
-    pub fn tests_depth(self) -> bool {
-        self != Self::Frustum
-    }
 }
 
 // ── Visibility buffer ──────────────────────────────────────────────────────
@@ -1162,7 +1159,7 @@ mod tests {
             "{WGSL}\n\
              struct Row {{ transform: mat4x4<f32>, words: array<u32, 44> }}\n\
              @group(0) @binding(0) var<storage, read> objects: array<Row>;\n\
-             @group(0) @binding(1) var<storage, read> vg_composed_objects: array<Row>;\n\
+             @group(0) @binding(1) var<storage, read> vg_published_objects: array<Row>;\n\
              @group(0) @binding(2) var<storage, read> vg_instances: array<VgInstance>;\n\
              @group(0) @binding(3) var<storage, read> vg_contexts: array<VgInstanceContext>;\n\
              @group(0) @binding(4) var<storage, read> vg_count: array<u32>;\n\
@@ -1174,7 +1171,7 @@ mod tests {
                  out[0] = (vg_context_matrix(c) * vec4<f32>(c.scale, c.err_scale, c.tau, 1.0)).x\n\
                      + f32(c.flags + c.asset_slot + c.object_row + c.parts_base + c.rank_base);\n\
              }}\n",
-            object_row_wgsl("obj", "Row", "objects", "vg_composed_objects"),
+            object_row_wgsl("obj", "Row", "objects", "vg_published_objects"),
             instance_context_wgsl("ctx", "vg_instances", "vg_contexts", "obj", "row.transform", "row.words[33]", "row.words[32]"),
         );
         let module = naga::front::wgsl::parse_str(&src).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));
@@ -1216,6 +1213,7 @@ mod tests {
             | INST_CONE_CULL
             | INST_IMPOSTOR
             | INST_COMPOSED
+            | INST_PUBLISHED
             | (INST_TIER_MASK << INST_TIER_SHIFT)
             | (INST_SECTION_MASK << INST_SECTION_SHIFT);
         assert_eq!(used & INST_SWAYS, 0);

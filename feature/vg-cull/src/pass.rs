@@ -161,7 +161,7 @@ impl VgCullEarlyPass {
         self
     }
 
-    /// Whether the run's depth pyramids are wanted (false under a scope without depth tests), as of
+    /// Whether the run's depth pyramids are wanted (false while `two_phase_occlusion` is off), as of
     /// the last prepared frame. For [`helio_vg_format::VgRun`]'s pyramid passes.
     pub fn tests_depth(&self) -> Arc<AtomicBool> {
         self.tests_depth.clone()
@@ -228,7 +228,7 @@ pub struct VgCullEarlyPass {
     /// The read-back revision whose report was last handed to the sink.
     report_revision: u64,
     fallback_sink: Option<VgCullFallbackSink>,
-    /// Whether the scope of the last frame tests depth, for the run's pyramid passes.
+    /// Whether the last frame's cull tests depth, for the run's pyramid passes.
     tests_depth: Arc<AtomicBool>,
     /// The run culls two-pass over this frame's depth: it reads last frame's pyramid beside it.
     reads_last_pyramid: bool,
@@ -357,8 +357,7 @@ impl RenderPass for VgCullEarlyPass {
                 }
             }
         }
-        let tests_depth = core.config.two_phase_occlusion && core.active_scope().tests_depth();
-        self.tests_depth.store(tests_depth, Ordering::Relaxed);
+        self.tests_depth.store(core.config.two_phase_occlusion, Ordering::Relaxed);
         if let Some(sink) = &self.fallback_sink {
             sink(core.fell_back());
         }

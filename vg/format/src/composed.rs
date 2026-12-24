@@ -1,6 +1,6 @@
 //! Composed instances ([`crate::INST_COMPOSED`]): what a virtual-geometry pass reads for an
-//! instance whose object row is a composed row (a row of a run's own objects, for a run with a
-//! composed part table: [`crate::VgRun::composed_parts`]) and whose
+//! instance whose object row is a composed row (one an owner published, beside a
+//! composed part table: [`crate::VgPublished::composed_parts`]) and whose
 //! asset was cooked from parts with their own level chains (`helio_vg_build::build_part_chains`).
 //!
 //! - Each cluster of such an asset holds parts of one bundle at one level
@@ -33,7 +33,7 @@
 //!   ([`part_keep`], the hand-over's mask: it moves with the frame under a jittered view and
 //!   stands still otherwise), so the expected covered area is unchanged.
 //!
-//! The part table is the registry buffer [`crate::VgRun::composed_parts`] names, published by the
+//! The part table is the registry buffer [`crate::VgPublished::composed_parts`] names, published by the
 //! pass that publishes the run's instances; passes bind a stand-in while it is absent (no composed
 //! instance can read it then).
 
@@ -358,7 +358,7 @@ mod tests {
              struct Row {{ words: array<u32, 60> }}\n\
              struct Camera {{ view: mat4x4<f32>, proj: mat4x4<f32>, position_near: vec4<f32> }}\n\
              @group(0) @binding(0) var<storage, read> objects: array<Row>;\n\
-             @group(0) @binding(1) var<storage, read> vg_composed_objects: array<Row>;\n\
+             @group(0) @binding(1) var<storage, read> vg_published_objects: array<Row>;\n\
              @group(0) @binding(2) var<storage, read> words: array<vec4<u32>>;\n\
              @group(0) @binding(3) var<storage, read> composed_words: array<vec4<u32>>;\n\
              @group(0) @binding(4) var<storage, read> vg_composed_parts: VgComposedTable;\n\
@@ -377,7 +377,7 @@ mod tests {
              fn crate_flags() -> u32 {{ return VG_INST_COMPOSED; }}\n",
             crate::WGSL,
             wgsl(),
-            crate::object_row_wgsl("obj", "Row", "objects", "vg_composed_objects"),
+            crate::object_row_wgsl("obj", "Row", "objects", "vg_published_objects"),
             crate::object_words_wgsl("obj_words", 60, "words", "composed_words"),
             "",
         );

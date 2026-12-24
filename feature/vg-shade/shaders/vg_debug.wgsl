@@ -35,7 +35,7 @@ struct DebugParams {
 // Per tile: [software triangles overlapping it, software pixel hits].
 @group(0) @binding(16) var<storage, read> tile_counters: array<u32>;
 // Composed instances' rows (`static_objects`' layout) and part table.
-@group(0) @binding(17) var<storage, read> vg_composed_words: array<vec4<u32>>;
+@group(0) @binding(17) var<storage, read> vg_published_words: array<vec4<u32>>;
 @group(0) @binding(18) var<storage, read> vg_composed_parts: VgComposedTable;
 
 @group(1) @binding(0) var payload_tex: texture_2d<u32>;

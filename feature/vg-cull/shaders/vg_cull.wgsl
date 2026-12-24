@@ -5,7 +5,7 @@
 // Composed in Rust (see `shader_source()`): helio prelude, generated `VGC_*`
 // constants, vg_format.wgsl, helio-vg-stream bindings + helpers (binding 4..11),
 // helio-pass-vg-bvh `NODES_WGSL`, then this
-// vg_cull_bounds.wgsl and this file. Entry points: cs_tiles, cs_seed, cs_seed_instances, cs_phase_init,
+// vg_cull_bounds.wgsl and this file. Entry points: cs_tiles, cs_seed, cs_phase_init,
 // cs_traverse, cs_finalize. (`vg_cull_seed_live.wgsl` is a module of its own:
 // it sizes the seeding dispatch from the instances' producer's count.)
 //
@@ -81,12 +81,13 @@ struct PhaseParams {
     pad1: u32,
 }
 
-// `VgCullCore`'s seed block: the instance rows that are live this frame (the
-// producer's count clamped to the buffer, or the buffer's rows when the run has
-// no count).
+// `VgCullCore`'s seed block: the instance rows the traversal starts from beside
+// the instance tree's root (`cs_seed`), `live` of them from row `first`. The
+// rows before `first` are the tree's. `live` is their producer's count clamped
+// to the buffer, or the buffer's rows when it counts none.
 struct VgSeed {
     live: u32,
-    _p0: u32,
+    first: u32,
     _p1: u32,
     _p2: u32,
 }
@@ -122,9 +123,9 @@ struct VgSeed {
 @group(0) @binding(21) var<storage, read> hist_ro: array<u32>;
 // GpuMaterial rows (24 words each); read only when VGC_FLAG_MASKED is set.
 @group(0) @binding(22) var<storage, read> vgc_materials: array<u32>;
-// `vg_composed_objects`: the object rows of composed instances
-// (`VG_INST_COMPOSED`), read only through `vgc_object`.
-@group(0) @binding(23) var<storage, read> vg_composed_objects: array<StaticObjectRow>;
+// `vg_published_objects`: the object rows of the instances an owner published
+// (`VG_INST_PUBLISHED`), read only through `vgc_object`.
+@group(0) @binding(23) var<storage, read> vg_published_objects: array<StaticObjectRow>;
 // `vg_composed_parts`: the part rows and this frame's thinning of composed
 // instances (`helio_vg_format::composed`), read only for them.
 @group(0) @binding(24) var<storage, read> vg_composed_parts: VgComposedTable;
@@ -420,22 +421,22 @@ fn cone_cull_allowed(m: mat4x4<f32>) -> bool {
     return dot(cross(n0, n1), n2) > 0.0;
 }
 
-// What names instance `id` from one frame to the next. A run over an instance
-// tree keeps its rows (the row is the name). The rows of a run that seeds its
-// instances (`VGC_FLAG_EXPLICIT_INSTANCES`) are a query's result, written in
+// What names instance `id` from one frame to the next. The instance tree's
+// rows keep their places (the row is the name). The seeded ones
+// (`vg_seed.first` on) are a query's result, written in
 // another order every frame, so there the name is where the instance stands and
 // what it draws: its translation, one rotation term and its asset. Two
 // instances of one asset at one place share a name and so a decision, which
 // they would reach alike anyway.
 fn inst_identity(id: u32, m: mat4x4<f32>, asset: u32) -> u32 {
-    if (params.flags & VGC_FLAG_EXPLICIT_INSTANCES) == 0u { return id; }
+    if id < vg_seed.first { return id; }
     var h = vg_hash(bitcast<u32>(m[3].x), bitcast<u32>(m[3].y));
     h = vg_hash(h, bitcast<u32>(m[3].z));
     h = vg_hash(h, bitcast<u32>(m[0].x));
     return vg_hash(h, asset);
 }
 
-// The name of a swaying instance (`VG_INST_SWAYS`) of a run of explicit instances: its matrix and
+// The name of a swaying instance (`VG_INST_SWAYS`) of the seeded ones: its matrix and
 // translation change every frame, so from what a horizontal lean leaves alone: the upright bounding
 // sphere of its row (the plant), the y component of its matrix (where in the plant it stands), its
 // composed words and its asset.
@@ -463,7 +464,7 @@ fn ctx_unpack(id: u32, c: VgInstanceContext) -> InstCtx {
     ic.object_row = c.object_row;
     ic.cref = VgComposedRef(c.parts_base, c.rank_base);
     ic.key = inst_identity(id, ic.m, c.asset_slot);
-    if (c.flags & VG_INST_SWAYS) != 0u && (params.flags & VGC_FLAG_EXPLICIT_INSTANCES) != 0u {
+    if (c.flags & VG_INST_SWAYS) != 0u && id >= vg_seed.first {
         ic.key = sway_identity(ic);
     }
     return ic;
@@ -555,7 +556,12 @@ const POLICY_DROP: u32 = 2u;
 //            pyramid (`hiz_aux_tex`, old view-projection) does not hide, and
 //            defers the rest to phase 1. So nothing that this frame's depth
 //            leaves visible is missing.
-fn occlusion_policy(key: u32, b: VgBound) -> u32 {
+// `inst_flags`: the job's instance's (0 for a job above the instances).
+fn occlusion_policy(key: u32, b: VgBound, inst_flags: u32) -> u32 {
+    // `VgCullScope::Frustum`: plants are drawn whatever hides them.
+    if (params.flags & VGC_FLAG_COMPOSED_NO_DEPTH) != 0u && (inst_flags & VG_INST_COMPOSED) != 0u {
+        return POLICY_PROCESS;
+    }
     let current = (params.flags & VGC_FLAG_CURRENT_HIZ) != 0u;
     let two_phase = (params.flags & VGC_FLAG_TWO_PHASE) != 0u;
     if rp.phase == 0u {
@@ -572,9 +578,7 @@ fn occlusion_policy(key: u32, b: VgBound) -> u32 {
         }
         return POLICY_PROCESS;
     }
-    if !current && !two_phase { return POLICY_PROCESS; }
-    let rect = bound_rect(b, cameras[0].view_proj);
-    if rp.hiz_valid != 0u && hiz_hides(hiz_tex, rect) { return POLICY_DROP; }
+    if rp.hiz_valid != 0u && hiz_hides(hiz_tex, bound_rect(b, cameras[0].view_proj)) { return POLICY_DROP; }
     return POLICY_PROCESS;
 }
 
@@ -607,13 +611,14 @@ fn unseen_last_frame(key: u32) -> bool {
 //           passes the tail.
 // Mirrored step by step by `reference::queue_model`.
 
-// The first slots of a phase's queue that are not stored: in the early phase of
-// a run that seeds its instances, slot `i` below this is the job of instance
-// row `i` (`cs_seed_instances`). They take no room in the queue, so no instance
-// is ever lost to a full one.
+// The first slots of a phase's queue that are not stored: in the early phase,
+// slot `i` below this is the job of instance row `vg_seed.first + i`
+// (`cs_seed`). They take no room in the queue, so no instance is ever lost to a
+// full one.
 fn queue_seeds(q: u32) -> u32 {
-    if q != 0u || (params.flags & VGC_FLAG_EXPLICIT_INSTANCES) == 0u { return 0u; }
-    return min(min(vg_seed.live, params.instance_count), arrayLength(&vg_instances));
+    if q != 0u { return 0u; }
+    let rows = min(params.instance_count, arrayLength(&vg_instances));
+    return min(vg_seed.live, rows - min(vg_seed.first, rows));
 }
 
 // The slot past the last one queue `q` can hold.
@@ -636,7 +641,7 @@ fn queue_put(q: u32, slot: u32, job: vec2<u32>) {
 // not written it: the caller asks again in its next wave. Both words are
 // checked, so a half-written slot is never read.
 fn queue_take(q: u32, slot: u32) -> vec2<u32> {
-    if slot < queue_seeds(q) { return vec2<u32>(slot, 3u << 30u); }
+    if slot < queue_seeds(q) { return vec2<u32>(vg_seed.first + slot, 3u << 30u); }
     let w = queue_word(q, slot);
     let x = atomicLoad(&queues[w]);
     let y = atomicLoad(&queues[w + 1u]);
@@ -1242,7 +1247,7 @@ fn try_cluster(inst: u32, cs: u32, ic: InstCtx) {
     }
     if tested {
         let key = cluster_key(ic.key, job, c);
-        let pol = occlusion_policy(key, b);
+        let pol = occlusion_policy(key, b, ic.flags);
         if pol == POLICY_DEFER && defer_job(job) { return; }
         if pol == POLICY_DROP { stat_add(VGC_STAT_CULLED_OCCLUSION); return; }
         history_mark(key);
@@ -1332,7 +1337,7 @@ fn job_gcbvh(job: vec2<u32>) {
         return;
     }
     let key = job_key(job.x, job);
-    let pol = occlusion_policy(key, b);
+    let pol = occlusion_policy(key, b, 0u);
     if pol == POLICY_DEFER && defer_job(job) { return; }
     if pol == POLICY_DROP { stat_add(VGC_STAT_CULLED_OCCLUSION); return; }
     history_mark(key);
@@ -1483,7 +1488,7 @@ fn job_instance(job: vec2<u32>) {
     let inst = vg_instances[id];
     if (inst.flags & VG_INST_ENABLED) == 0u { return; }
     let row = vgc_object(inst, 0u);
-    if (params.flags & VGC_FLAG_EXPLICIT_INSTANCES) == 0u &&
+    if id < vg_seed.first &&
         !helio_camera_sees_space(cameras[0], instance_coordinate_space(row.flags)) {
         return;
     }
@@ -1535,7 +1540,7 @@ fn job_instance(job: vec2<u32>) {
             return;
         }
         let key = job_key(ic.key, job);
-        let pol = occlusion_policy(key, whole);
+        let pol = occlusion_policy(key, whole, ic.flags);
         if pol == POLICY_DEFER && defer_job(job) { return; }
         if pol == POLICY_DROP {
             stat_add(VGC_STAT_CULLED_OCCLUSION);
@@ -1595,7 +1600,7 @@ fn job_asset_item(job: vec2<u32>) {
             return;
         }
         let key = job_key(ic.key, job);
-        let pol = occlusion_policy(key, bound);
+        let pol = occlusion_policy(key, bound, ic.flags);
         if pol == POLICY_DEFER && defer_job(job) { return; }
         if pol == POLICY_DROP { stat_add(VGC_STAT_CULLED_OCCLUSION); return; }
         history_mark(key);
@@ -1686,20 +1691,9 @@ fn cs_tiles(@builtin(global_invocation_id) gid: vec3<u32>) {
     atomicStore(&state[tile_word(t, VGC_TW_STEP)], step);
 }
 
-// One thread, frame start: seed the traversal with the GCBVH root.
-@compute @workgroup_size(1)
-fn cs_seed() {
-    if params.mode == VGC_MODE_OFF { return; }
-    if vg_gcbvh_header.node_count == 0u || vg_gcbvh_header.root_node == VG_BVH_INVALID || params.instance_count == 0u { return; }
-    queue_put(0u, 0u, vec2<u32>(0u, vg_gcbvh_header.root_node));
-    atomicStore(&state[VGC_ST_Q_TAIL], 1u);
-    atomicStore(&state[VGC_ST_Q_AVAIL], 1u);
-    atomicStore(&state[VGC_ST_OUTSTANDING], 1u);
-}
-
-// Frame start of a run whose instances are a spatial query's result
-// (`VgCullConfig::seeds_instances`, no instance tree): every live row of the
-// instance buffer is a job, already in place. The queue starts with that many
+// One thread, frame start: the traversal starts from the instance tree's root,
+// if the run has a tree, and from every live seeded instance (a spatial query's
+// result). The seeded ones are already in place: the queue starts with that many
 // slots taken, which stand for the rows themselves (`queue_seeds`), so nothing
 // is written or reserved an instance and its first read is its own job's. A
 // disabled row's job ends at its flags.
@@ -1708,9 +1702,13 @@ fn cs_seed() {
 // producer wrote, never the buffer's capacity). A row past them is not read: it
 // may hold another frame's instance.
 @compute @workgroup_size(1)
-fn cs_seed_instances() {
+fn cs_seed() {
     if params.mode == VGC_MODE_OFF { return; }
-    let n = queue_seeds(0u);
+    var n = queue_seeds(0u);
+    if vg_gcbvh_header.node_count != 0u && vg_gcbvh_header.root_node != VG_BVH_INVALID && vg_seed.first != 0u {
+        queue_put(0u, n, vec2<u32>(0u, vg_gcbvh_header.root_node));
+        n += 1u;
+    }
     atomicStore(&state[VGC_ST_Q_TAIL], n);
     atomicStore(&state[VGC_ST_Q_AVAIL], n);
     atomicStore(&state[VGC_ST_OUTSTANDING], n);

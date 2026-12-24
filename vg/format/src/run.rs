@@ -2,42 +2,64 @@
 //! its passes and every graph key they share, and where its instances come
 //! from.
 //!
-//! A frame can run the pipeline more than once over different instance sets,
-//! each run at its own place in the frame: the frame's own instances
-//! ([`VgRun::DIRECT`]), and a second set another pass publishes
-//! ([`VgRun::SECONDARY`], for instances drawn after other drawers). Every VG
-//! pass takes the run it belongs to, so two runs never share a key, a target
-//! or a Hi-Z.
+//! A frame draws every instance that stands where it is in one run
+//! ([`VgRun::DIRECT`]): the scene's, and those an owner without a level object
+//! per instance publishes ([`VgPublished`]). A second run draws the scene's
+//! again through portal chains ([`VgRun::SECONDARY`]), after other drawers, and
+//! a third the mesh instance sets ([`VgRun::SETS`]). Every VG pass takes the run
+//! it belongs to, so two runs never share a key, a target or a Hi-Z.
 
 /// Where a run's instances come from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VgInstanceSource {
     /// The scene's: the VG derivation's `vg_instances` rows and the scene
-    /// join's `static_objects` rows (scene buffers).
-    Scene,
+    /// join's `static_objects` rows (scene buffers), then the rows of
+    /// `published`, where a pass of the graph publishes them.
+    Scene { published: VgPublished },
     /// Buffers a pass of the graph publishes (registry buffers): `instances`
     /// (`array<GpuVgInstance>`), `objects` (`array<StaticObjectRow>`, the rows
-    /// the instances' `object_row` index) and, for a run drawn through another
+    /// the instances' `object_row` index); for a run drawn through another
     /// space ([`VgRun::chained`]), `remaps` (`array<u32>` per instance row: the
     /// surface remap its pixels carry,
-    /// `helio_frame_api::lighting::VIEW_REMAPS`; `NO_REMAP` for none). A
-    /// registry run without `remaps` is drawn where its instances are.
+    /// `helio_frame_api::lighting::VIEW_REMAPS`); and, where the producer counts
+    /// what it wrote, `count` (as [`VgPublished::count`]; without it every row
+    /// the buffer holds is read).
     Registry {
         instances: &'static str,
         objects: &'static str,
         remaps: Option<&'static str>,
-        /// The run's composed part table (`crate::composed`), a registry buffer of the pass that
-        /// publishes the instances; `None` for a run whose instances are never composed. A
-        /// composed instance of the run indexes the run's own `objects` (they are its composed
-        /// rows).
-        composed: Option<&'static str>,
+        count: Option<&'static str>,
     },
+}
+
+/// Instances an owner without a level object per instance publishes into the
+/// frame's own run (stored foliage: plants in a packed file), as registry
+/// buffers of one pass of the graph. The run walks them after the scene's
+/// rows, seeding each: they are what the owner's own cull kept, so there is no
+/// tree over them.
+///
+/// All four are published, or none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VgPublished {
+    /// `array<GpuVgInstance>`, copyable (`COPY_SRC`). Every row has
+    /// [`crate::INST_PUBLISHED`] set, so its `object_row` indexes `objects`.
+    pub instances: &'static str,
+    /// `array<StaticObjectRow>`.
+    pub objects: &'static str,
+    /// The part table of the composed rows ([`crate::composed`];
+    /// [`crate::composed::stand_in`] while none is composed).
+    pub composed_parts: &'static str,
+    /// How many instance rows the owner wrote this frame:
+    /// [`INSTANCE_COUNT_WORDS`] `u32` words (word [`INSTANCE_COUNT_WORD`] the
+    /// rows written; the others are the owner's to define and no reader of
+    /// this contract reads them).
+    pub count: &'static str,
 }
 
 /// A per-instance remap meaning "drawn where it is" (no remap).
 pub const NO_REMAP: u32 = u32::MAX;
 
-/// Words of a run's instance count buffer ([`VgRun::instance_count`]): 16 bytes.
+/// Words of an owner's instance count buffer ([`VgPublished::count`]): 16 bytes.
 pub const INSTANCE_COUNT_WORDS: u32 = 4;
 /// The word of the count buffer holding the instance rows written this frame (WGSL
 /// `VG_INSTANCE_COUNT_WORD`). A reader clamps it to the instance buffer's length.
@@ -87,7 +109,8 @@ pub struct VgRun {
     pub raster: &'static str,
     /// The run's instance BVH, which its cull walks from the root; `None`
     /// for a run whose instances are already the result of a spatial query
-    /// (few, every one a candidate): its cull seeds each instance.
+    /// (few, every one a candidate): its cull seeds each instance, as it does
+    /// the published rows of a run that has one.
     pub tree: Option<VgRunTree>,
     pub instances: VgInstanceSource,
     /// The run's per-instance contexts (`array<VgInstanceContext>`, [`crate::GpuVgInstanceContext`],
@@ -96,16 +119,11 @@ pub struct VgRun {
     /// ([`crate::instance_context_wgsl`]). While the cull publishes none, readers bind
     /// [`crate::instance_context_stand_in`] and the accessor builds the context from the object row.
     pub instance_context: &'static str,
-    /// How many instance rows the producer wrote this frame: a registry buffer of the pass that
-    /// publishes the instances, [`INSTANCE_COUNT_WORDS`] `u32` words (word
-    /// [`INSTANCE_COUNT_WORD`] the rows written; the others are the producer's to define and no
-    /// reader of this contract reads them). `None`, or the buffer absent: the cull seeds by the
-    /// instance buffer's capacity.
-    pub instance_count: Option<&'static str>,
 }
 
 impl VgRun {
-    /// The frame's own instances, drawn where the classic geometry is.
+    /// The frame's own instances, drawn where they stand: the scene's and the
+    /// published ones, in one cut, one visibility buffer and one resolve.
     pub const DIRECT: VgRun = VgRun {
         names: VgRunNames {
             inputs: "VgInputs",
@@ -130,13 +148,20 @@ impl VgRun {
             header: "vg_gcbvh_header",
             items: "vg_gcbvh_items",
         }),
-        instances: VgInstanceSource::Scene,
+        instances: VgInstanceSource::Scene {
+            published: VgPublished {
+                instances: "vg_published_instances",
+                objects: "vg_published_objects",
+                composed_parts: "vg_published_composed_parts",
+                count: "vg_published_count",
+            },
+        },
         instance_context: "vg_instance_context",
-        instance_count: None,
     };
 
-    /// A second instance set another pass publishes, drawn later in the
-    /// frame (after the drawers before it, against the depth they left). Its
+    /// The scene's instances again, placed through the frame's portal chains,
+    /// drawn later in the frame (after the drawers before it, against the depth
+    /// they left). Its
     /// instances are what a spatial query found (no tree: the cull seeds
     /// each).
     pub const SECONDARY: VgRun = VgRun {
@@ -163,51 +188,17 @@ impl VgRun {
             instances: "vg_secondary_instances",
             objects: "vg_secondary_objects",
             remaps: Some("vg_secondary_remaps"),
-            composed: None,
+            count: None,
         },
         instance_context: "vg_secondary_instance_context",
-        instance_count: None,
-    };
-
-    /// Instances an owner without a level object per instance publishes (stored
-    /// foliage: plants in a packed file), drawn after the drawers before it,
-    /// against the depth they left, where they stand: no tree (the producer
-    /// lists only what its own cull kept visible), no remaps, no chain clip, and
-    /// no streaming of its own (it reads what the frame's run streamed).
-    pub const FOLIAGE: VgRun = VgRun {
-        names: VgRunNames {
-            inputs: "VgInputsFoliage",
-            hiz_early: "VgHizEarlyFoliage",
-            cull_early: "VgCullEarlyFoliage",
-            raster_early: "VgRasterEarlyFoliage",
-            hiz_late: "VgHizLateFoliage",
-            cull_late: "VgCullLateFoliage",
-            raster_late: "VgRasterLateFoliage",
-            shade: "VgShadeFoliage",
-        },
-        inputs: "vg_foliage_cull_inputs",
-        hiz_early: "vg_foliage_hiz_early",
-        builds_hiz_early: true,
-        hiz_late: "vg_foliage_hiz_late",
-        cull_early: "vg_foliage_cull_early",
-        cull: "vg_foliage_cull",
-        raster_early: "vg_foliage_raster_early",
-        raster: "vg_foliage_raster",
-        tree: None,
-        instances: VgInstanceSource::Registry {
-            instances: "vg_foliage_instances",
-            objects: "vg_foliage_objects",
-            remaps: None,
-            composed: Some("vg_foliage_composed_parts"),
-        },
-        instance_context: "vg_foliage_instance_context",
-        instance_count: Some("vg_foliage_instance_count"),
     };
 
     /// The instances of mesh instance sets (`helio_mesh_api::instance_sets`):
-    /// many placements of a mesh without an object each. As the foliage's, but
-    /// the producer lists in two halves, the second between the run's own two:
-    /// what the last frame's depth hid is tested again against this run's.
+    /// many placements of a mesh without an object each, drawn where they stand
+    /// after the frame's run, against the depth it left. The producer lists only
+    /// what its own cull kept (no tree), in two halves, the second between the
+    /// run's own two: what the last frame's depth hid is tested again against
+    /// this run's.
     pub const SETS: VgRun = VgRun {
         names: VgRunNames {
             inputs: "VgInputsSets",
@@ -232,10 +223,9 @@ impl VgRun {
             instances: "vg_sets_instances",
             objects: "vg_sets_objects",
             remaps: None,
-            composed: None,
+            count: Some("vg_sets_instance_count"),
         },
         instance_context: "vg_sets_instance_context",
-        instance_count: Some("vg_sets_instance_count"),
     };
 
     /// Whether the run's instances are published by a pass of the graph
@@ -249,35 +239,23 @@ impl VgRun {
     /// chains): they carry remaps, their surfaces are tagged and every pixel
     /// is clipped to its chain.
     pub const fn chained(&self) -> bool {
-        matches!(
-            self.instances,
-            VgInstanceSource::Registry {
-                remaps: Some(_),
-                ..
-            }
-        )
+        matches!(self.instances, VgInstanceSource::Registry { remaps: Some(_), .. })
     }
 
-    /// The registry keys of a run over published instances: `(instances,
-    /// objects, remaps)`; `None` for the scene's.
+    /// The keys of a registry run's instances, their object rows and their count.
     pub const fn registry_keys(&self) -> Option<(&'static str, &'static str, Option<&'static str>)> {
         match self.instances {
-            VgInstanceSource::Registry {
-                instances,
-                objects,
-                remaps,
-                ..
-            } => Some((instances, objects, remaps)),
-            VgInstanceSource::Scene => None,
+            VgInstanceSource::Registry { instances, objects, count, .. } => Some((instances, objects, count)),
+            VgInstanceSource::Scene { .. } => None,
         }
     }
 
-    /// The registry key of the run's composed part table ([`VgInstanceSource::Registry`]'s
-    /// `composed`), if its instances may be composed.
-    pub const fn composed_parts(&self) -> Option<&'static str> {
+    /// The keys an owner publishes its instances under, for a run that draws
+    /// them.
+    pub const fn published(&self) -> Option<VgPublished> {
         match self.instances {
-            VgInstanceSource::Registry { composed, .. } => composed,
-            VgInstanceSource::Scene => None,
+            VgInstanceSource::Scene { published } => Some(published),
+            VgInstanceSource::Registry { .. } => None,
         }
     }
 
@@ -399,18 +377,19 @@ mod tests {
         if let Some(tree) = r.tree {
             keys.extend([tree.nodes, tree.header, tree.items]);
         }
-        if let Some((instances, objects, remaps)) = r.registry_keys() {
-            keys.extend([instances, objects]);
-            keys.extend(remaps);
+        match r.instances {
+            VgInstanceSource::Scene { published: p } => keys.extend([p.instances, p.objects, p.composed_parts, p.count]),
+            VgInstanceSource::Registry { instances, objects, remaps, count } => {
+                keys.extend([instances, objects].into_iter().chain(remaps).chain(count));
+            }
         }
-        keys.extend(r.instance_count);
         keys
     }
 
     #[test]
     fn runs_share_no_key_or_pass_name() {
         // The direct run's `hiz_early` is the frame's own Hi-Z, which no other run names.
-        let runs = [VgRun::DIRECT, VgRun::SECONDARY, VgRun::FOLIAGE, VgRun::SETS];
+        let runs = [VgRun::DIRECT, VgRun::SECONDARY, VgRun::SETS];
         for (a, run) in runs.iter().enumerate() {
             for other in &runs[a + 1..] {
                 for key in keys(run) {
@@ -418,24 +397,17 @@ mod tests {
                 }
             }
         }
-        assert!(VgRun::SECONDARY.tree.is_none() && VgRun::FOLIAGE.tree.is_none());
     }
 
     #[test]
-    fn a_run_is_chained_only_when_it_carries_remaps() {
-        assert!(!VgRun::DIRECT.registry() && !VgRun::DIRECT.chained());
+    fn only_the_frame_s_run_draws_the_published_rows() {
+        assert!(!VgRun::DIRECT.registry() && !VgRun::DIRECT.chained() && VgRun::DIRECT.published().is_some());
+        assert!(VgRun::DIRECT.tree.is_some() && !VgRun::DIRECT.builds_hiz_early);
         assert!(VgRun::SECONDARY.registry() && VgRun::SECONDARY.chained());
-        // The foliage run is published like the secondary one but drawn where it stands.
-        assert!(VgRun::FOLIAGE.registry() && !VgRun::FOLIAGE.chained());
-        assert!(VgRun::FOLIAGE.builds_hiz_early);
-        assert!(VgRun::SETS.registry() && !VgRun::SETS.chained() && VgRun::SETS.builds_hiz_early);
-    }
-
-    #[test]
-    fn only_the_runs_of_an_owners_list_count_their_instances() {
-        assert!(VgRun::DIRECT.instance_count.is_none() && VgRun::SECONDARY.instance_count.is_none());
-        assert_eq!(VgRun::FOLIAGE.instance_count, Some("vg_foliage_instance_count"));
-        assert_eq!(VgRun::SETS.instance_count, Some("vg_sets_instance_count"));
+        assert!(VgRun::SETS.registry() && !VgRun::SETS.chained());
+        for run in [VgRun::SECONDARY, VgRun::SETS] {
+            assert!(run.published().is_none() && run.tree.is_none() && run.builds_hiz_early);
+        }
         assert!(INSTANCE_COUNT_WORD < INSTANCE_COUNT_WORDS);
     }
 }

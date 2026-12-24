@@ -341,10 +341,6 @@ pub struct VgCullConfig {
     /// after other drawers, `helio_vg_format::VgRun::builds_hiz_early`): one
     /// exact occlusion phase, no deferral, no late phase ([`crate::FLAG_CURRENT_HIZ`]).
     pub current_hiz: bool,
-    /// The run's instances are the result of a spatial query (few, every one
-    /// a candidate, `helio_vg_format::VgRun::tree` `None`): the traversal
-    /// starts from every live instance row instead of an instance BVH's root.
-    pub seeds_instances: bool,
     /// Count the Clade frame report ([`crate::FLAG_REPORT`]); off by default, set while an editor tab or the
     /// MCP asks for it.
     pub report: bool,
@@ -384,7 +380,6 @@ impl Default for VgCullConfig {
             fit_surface_bins: true,
             root_shortcut: std::env::var_os("HELIO_VG_NO_ROOT_SHORTCUT").is_none(),
             current_hiz: false,
-            seeds_instances: false,
             report: false,
             min_instance_px: crate::INSTANCE_MIN_PX,
             two_pass_over_current_hiz: false,
@@ -401,7 +396,7 @@ impl Default for VgCullConfig {
 /// | `instances` (`"vg_instances"`) | [`helio_vg_format::GpuVgInstance`] |
 /// | `objects` (`"static_objects"`) | 240-byte (60-word) scene-join row; `transform` is read via `GpuVgInstance::object_row` |
 /// | `stream` | the eight `helio-vg-stream` buffers (pool, residency, nodes, group refs, headers, bases, quant, feedback); the cull records the pages it wants straight into `feedback` |
-/// | `tree` | `helio-pass-vg-bvh` outputs (`vg_gcbvh_*`); `None` for a run that seeds its instances ([`VgCullConfig::seeds_instances`]) |
+/// | `tree` | `helio-pass-vg-bvh` outputs (`vg_gcbvh_*`); `None` when every instance is seeded ([`VgCullInputs::first_seeded`]) |
 #[derive(Clone, Copy)]
 pub struct VgCullInputs<'a> {
     pub instances: &'a wgpu::Buffer,
@@ -413,6 +408,10 @@ pub struct VgCullInputs<'a> {
     pub materials: Option<&'a wgpu::Buffer>,
     /// Rows of `instances` (the traversal ignores BVH leaves beyond it).
     pub instance_count: u32,
+    /// The first row of `instances` that is a spatial query's result, few and every one a
+    /// candidate: the traversal starts from each of the live ones, beside the root of `tree`,
+    /// which holds the rows before it. [`Self::instance_count`] when there are none.
+    pub first_seeded: u32,
     /// The most this frame can ask of the bins and queues.
     pub demand: VgCullDemand,
     /// Per `instances` row, the surface remap its pixels carry
@@ -420,18 +419,24 @@ pub struct VgCullInputs<'a> {
     /// through another space. The raster clips to it and the shading tags
     /// it; `None` for a run drawn where its instances are.
     pub remaps: Option<&'a wgpu::Buffer>,
-    /// `vg_composed_objects`: the object rows `INST_COMPOSED` instances index
-    /// (`StaticObjectRow` layout); `None` when the run has none (a one-row
-    /// stand-in is bound, never read).
-    pub composed_objects: Option<&'a wgpu::Buffer>,
+    /// `vg_published_objects`: the object rows `INST_PUBLISHED` instances
+    /// index (`StaticObjectRow` layout); `None` when the run has none (a
+    /// one-row stand-in is bound, never read).
+    pub published_objects: Option<&'a wgpu::Buffer>,
     /// `vg_composed_parts` (`helio_vg_format::composed`): the composed
     /// instances' part rows and this frame's thinning; `None` with
-    /// `composed_objects` (a header-only stand-in is bound, never read).
+    /// `published_objects` (a header-only stand-in is bound, never read).
     pub composed_parts: Option<&'a wgpu::Buffer>,
-    /// The run's instance count buffer (`helio_vg_format::VgRun::instance_count`:
+    /// The run holds only an owner's instances, which the owner draws classic
+    /// until the run's long pipelines landed: a stage whose pipelines did not
+    /// starts them and draws nothing. Otherwise nothing else would draw these
+    /// instances, and the stage waits for what is left of the compile.
+    pub classic_while_compiling: bool,
+    /// The seeded instances' count buffer (`helio_vg_format::VgPublished::count` and the `count`
+    /// of a registry run:
     /// `INSTANCE_COUNT_WORDS` words, word `INSTANCE_COUNT_WORD` the rows the producer wrote
-    /// this frame). A run that seeds its instances then seeds only those rows; `None`: every
-    /// row of `instances` ([`Self::instance_count`]).
+    /// this frame): only those rows are seeded. `None`: every row from
+    /// [`Self::first_seeded`] on.
     pub instance_count_words: Option<&'a wgpu::Buffer>,
 }
 
@@ -781,7 +786,6 @@ impl TileValveReadback {
 struct Pipelines {
     tiles: helio_core::shader::DeferredCompute,
     seed: helio_core::shader::DeferredCompute,
-    seed_instances: helio_core::shader::DeferredCompute,
     phase_init: helio_core::shader::DeferredCompute,
     traverse: helio_core::shader::DeferredCompute,
     finalize: helio_core::shader::DeferredCompute,
@@ -956,7 +960,6 @@ impl CullKernels {
             seed_live,
             tiles: pipeline("VgCull Tiles", &pl2, "cs_tiles"),
             seed: pipeline("VgCull Seed", &pl2, "cs_seed"),
-            seed_instances: pipeline("VgCull Seed Instances", &pl2, "cs_seed_instances"),
             phase_init: pipeline("VgCull PhaseInit", &pl2, "cs_phase_init"),
             traverse: pipeline("VgCull Traverse", &pl2, "cs_traverse"),
             finalize: pipeline("VgCull Finalize", &pl2, "cs_finalize"),
@@ -991,7 +994,7 @@ pub struct VgCullCore {
     round_buf: wgpu::Buffer,
     dummy_view: wgpu::TextureView,
     dummy_buf: wgpu::Buffer,
-    /// Bound as `vg_composed_objects` of a run without composed instances (one
+    /// Bound as `vg_published_objects` of a run without composed instances (one
     /// `StaticObjectRow`, never read).
     dummy_objects: wgpu::Buffer,
     /// Bound as `vg_composed_parts` of a run without composed instances.
@@ -1218,7 +1221,6 @@ impl VgCullCore {
     pub fn two_phase(&self) -> bool {
         self.config.two_phase_occlusion
             && (!self.config.current_hiz || self.config.two_pass_over_current_hiz)
-            && self.active.tests_depth()
     }
 
     /// The scope this frame runs with (decided by [`Self::begin_frame`]).
@@ -1267,8 +1269,8 @@ impl VgCullCore {
         })
     }
 
-    /// The seed block: word 0 is the instance rows a run that seeds its instances covers this
-    /// frame (tests and diagnostics read it back).
+    /// The seed block: word 0 is the instance rows seeded this frame (tests and diagnostics
+    /// read it back).
     pub fn seed_block_buffer(&self) -> &wgpu::Buffer {
         &self.seed_buf
     }
@@ -1493,19 +1495,21 @@ impl VgCullCore {
             self.buffers = Arc::new(self.buffers.with_contexts(device, rows));
             self.bind_cache = [None, None];
         }
-        // The seed block for every row of the buffer; `cs_seed_live` narrows it to the rows the
-        // producer wrote when the run counts them (`record_phase`).
+        // The seed block for every seeded row of the buffer; `cs_seed_live` narrows it to the
+        // rows the producer wrote when it counts them (`record_phase`).
+        let first_seeded = inputs.first_seeded.min(inputs.instance_count);
+        let seeded = inputs.instance_count - first_seeded;
         helio_core::upload::write_buffer(
             queue,
             &self.seed_buf,
             0,
-            bytemuck::cast_slice(&[inputs.instance_count, 0, 0, 0]),
+            bytemuck::cast_slice(&[seeded, first_seeded, 0, 0]),
         );
         helio_core::upload::write_buffer(
             queue,
             &self.seed_limits_buf,
             0,
-            bytemuck::cast_slice(&[inputs.instance_count, 0, 0, 0]),
+            bytemuck::cast_slice(&[seeded, 0, 0, 0]),
         );
         let plant_ready = self.config.scope == VgCullScope::Plant
             && self.plant_pipeline(device).ready().is_some();
@@ -1532,14 +1536,14 @@ impl VgCullCore {
         if !self.config.root_shortcut {
             flags |= FLAG_NO_ROOT_SHORTCUT;
         }
-        if self.config.seeds_instances {
-            flags |= crate::FLAG_EXPLICIT_INSTANCES;
-        }
         if self.config.current_hiz {
             flags |= FLAG_CURRENT_HIZ;
         }
         if self.config.report {
             flags |= crate::FLAG_REPORT;
+        }
+        if self.active == VgCullScope::Frustum {
+            flags |= crate::FLAG_COMPOSED_NO_DEPTH;
         }
         if inputs.materials.is_some() {
             flags |= FLAG_MASKED;
@@ -1653,8 +1657,6 @@ impl VgCullCore {
         phase: u32,
     ) {
         let two_phase = self.two_phase();
-        // A scope without depth tests reads no pyramid, whoever built one.
-        let (hiz, aux) = if self.active.tests_depth() { (hiz, aux) } else { (None, None) };
         let b = self.buffers.clone();
         let marks_bytes = u64::from(state::HISTORY) * 4;
         let hist_bytes = u64::from(b.history_words) * 4;
@@ -1708,8 +1710,7 @@ impl VgCullCore {
 
         let bg0 = self.bind_group0(device, camera, inputs, hiz, aux, phase as usize, &b);
         // The rows the producer wrote this frame are all the seeding covers.
-        let seeds = phase == 0 && self.config.seeds_instances;
-        if let (true, Some(counts)) = (seeds, inputs.instance_count_words) {
+        if let (0, Some(counts)) = (phase, inputs.instance_count_words) {
             let group = self.seed_bind_group(device, counts);
             let mut pass = rec.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("VgCull Seed Live"),
@@ -1750,11 +1751,9 @@ impl VgCullCore {
         });
         pass.set_bind_group(0, &bg0, &[]);
         pass.set_bind_group(1, &self.bg1, &[block as u32]);
-        // The phase's queued work: the root or the run's instances (early), the
-        // early phase's deferrals (late).
-        pass.set_pipeline(if seeds {
-            &self.kernels.pipelines.seed_instances
-        } else if phase == 0 {
+        // The phase's queued work: the instance tree's root and the seeded
+        // instances (early), the early phase's deferrals (late).
+        pass.set_pipeline(if phase == 0 {
             &self.kernels.pipelines.seed
         } else {
             &self.kernels.pipelines.phase_init
@@ -1846,7 +1845,7 @@ impl VgCullCore {
             &b.history_ro,
         ]);
         bufs.push(materials);
-        bufs.push(i.composed_objects.unwrap_or(&self.dummy_objects));
+        bufs.push(i.published_objects.unwrap_or(&self.dummy_objects));
         bufs.push(i.composed_parts.unwrap_or(&self.dummy_parts));
         bufs.push(&b.contexts);
         bufs.push(&self.seed_buf);

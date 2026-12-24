@@ -150,8 +150,8 @@ pub use owned_composed::{
 #[cfg(feature = "gpu")]
 pub use owned_geometry::{
     owned_geometry_key, GpuVgInstance, OwnedGeometryInfo, OwnedGeometryLink, OwnedGeometryRow,
-    OwnedGeometryWant, OwnedGeometryWants, OwnedMesh, OwnedSection, VgRun, VgRunGate, VgRunOffers,
-    INST_COMPOSED, INST_CONE_CULL, INST_ENABLED, INST_IMPOSTOR, INST_SECTION_MASK,
+    OwnedGeometryWant, OwnedGeometryWants, OwnedMesh, OwnedSection, VgPublished, VgRun, VgRunGate, VgRunOffers,
+    INST_COMPOSED, INST_CONE_CULL, INST_ENABLED, INST_IMPOSTOR, INST_PUBLISHED, INST_SECTION_MASK,
     INST_SECTION_SHIFT, OWNED_GEOMETRY, OWNED_GEOMETRY_NOT_READY, OWNED_GEOMETRY_ROW_BYTES,
     OWNED_GEOMETRY_SECTIONS, OWNED_GEOMETRY_SNIPPET, RASTER_FLAG_HASHED_ALPHA, VG_FORMAT_SNIPPET,
 };

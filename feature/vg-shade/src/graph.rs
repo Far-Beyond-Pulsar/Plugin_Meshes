@@ -203,9 +203,6 @@ pub struct VgShadePass {
     globals: VgShadeGlobals,
     run: &'static VgRun,
     gate: Option<helio_vg_format::VgRunGate>,
-    /// The run's owner draws classic while the shade pipelines compile, so the
-    /// compile starts when the gate first opens ([`Self::with_classic_while_compiling`]).
-    classic_while_compiling: bool,
     owned: Option<helio_mesh_api::OwnedGeometryLink>,
     /// The programs listed last frame, by key, and the list made of them.
     keys: std::collections::BTreeSet<helio_mats::MaterialProgram>,
@@ -259,7 +256,6 @@ impl VgShadePass {
             globals: VgShadeGlobals::default(),
             run,
             gate: None,
-            classic_while_compiling: false,
             owned: sources.owned.clone(),
             keys: Default::default(),
             programs: Default::default(),
@@ -314,14 +310,6 @@ impl VgShadePass {
         self
     }
 
-    /// The run's owner draws classic while the shade pipelines compile
-    /// ([`VgShade::set_classic_while_compiling`]).
-    pub fn with_classic_while_compiling(mut self) -> Self {
-        self.shade.set_classic_while_compiling(true);
-        self.classic_while_compiling = true;
-        self
-    }
-
     /// Whether the run's shade pipelines landed ([`VgShade::pipelines_probe`]).
     pub fn pipelines_probe(&self) -> impl Fn() -> bool + Send + Sync + 'static {
         self.shade.pipelines_probe()
@@ -334,15 +322,9 @@ impl VgShadePass {
 }
 
 impl RenderPass for VgShadePass {
-    /// A gated run's pass is a member only while its gate is open. The first
-    /// time it opens, a run whose owner draws classic meanwhile starts its
-    /// shade compile, so it is ready before the owner hands plants over.
+    /// A gated run's pass is a member only while its gate is open.
     fn is_member(&mut self, _scene: &mut helio_core::SceneContent<'_>) -> bool {
-        let member = self.gate.as_ref().is_none_or(|gate| gate.is_open());
-        if member && self.classic_while_compiling {
-            self.shade.start_pipelines();
-        }
-        member
+        self.gate.as_ref().is_none_or(|gate| gate.is_open())
     }
 
     fn scene_buffers(&self) -> &'static [&'static str] {
@@ -391,10 +373,10 @@ impl RenderPass for VgShadePass {
     }
 
     /// The views are the pipeline's, registered once by the frame's own run;
-    /// a later run (`VgRun::registry`) draws them too through
+    /// a later run (`VgRun::chained`) draws them too through
     /// [`Self::set_debug_mode`].
     fn debug_views(&self) -> &'static [DebugViewDescriptor] {
-        if self.run.registry() {
+        if self.run.chained() {
             return &[];
         }
         &VIEWS
@@ -502,7 +484,7 @@ impl RenderPass for VgShadePass {
         let inputs = VgShadeInputs {
             camera: ctx.camera,
             static_objects: cull_inputs.objects,
-            composed: cull_inputs.composed_objects.zip(cull_inputs.composed_parts),
+            published: cull_inputs.published_objects.zip(cull_inputs.composed_parts),
             coordinate_spaces: spaces,
             coordinate_spaces_prev: spaces_prev,
             materials: &materials.buffer,
@@ -544,6 +526,7 @@ impl RenderPass for VgShadePass {
             .get::<helio_mesh_api::CulledBatchFrameData<'_>>(ResourceKey::new("culled_batch"))
             .map(|culled| culled.segments.segments);
         self.list_programs(segments);
+        self.shade.set_classic_while_compiling(cull_inputs.classic_while_compiling);
         let mut rec = ctx.graphics_cmds();
         self.shade.encode_rec(
             ctx.device,

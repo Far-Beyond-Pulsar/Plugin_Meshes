@@ -264,7 +264,7 @@ fn resolve_bin_shade_and_final_depth() {
             VgShadeInputs {
                 camera: &camera,
                 static_objects: &static_objects,
-                composed: None,
+                published: None,
                 coordinate_spaces: &coordinate_spaces,
                 coordinate_spaces_prev: &coordinate_spaces,
                 materials: &materials,

@@ -47,14 +47,8 @@ const INSTANCE_BYTES: u64 = std::mem::size_of::<GpuVgInstance>() as u64;
 /// The registry keys the run reads its instances from.
 const fn secondary_keys() -> (&'static str, &'static str, &'static str) {
     match VgRun::SECONDARY.instances {
-        VgInstanceSource::Registry {
-            instances,
-            objects,
-            remaps: Some(remaps),
-            ..
-        } => (instances, objects, remaps),
-        VgInstanceSource::Registry { remaps: None, .. } => panic!("the secondary run has remaps"),
-        VgInstanceSource::Scene => panic!("the secondary run reads published instances"),
+        VgInstanceSource::Registry { instances, objects, remaps: Some(remaps), .. } => (instances, objects, remaps),
+        _ => panic!("the secondary run reads instances published with their remaps"),
     }
 }
 

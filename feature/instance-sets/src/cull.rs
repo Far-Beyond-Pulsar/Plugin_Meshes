@@ -503,9 +503,8 @@ impl ClassicInstanceSource for SetSource {
 }
 
 fn keys() -> (&'static str, &'static str, &'static str) {
-    let run = VgRun::SETS.registry_keys().map(|(instances, objects, _)| (instances, objects));
-    match (run, VgRun::SETS.instance_count) {
-        (Some((instances, objects)), Some(count)) => (instances, objects, count),
+    match VgRun::SETS.registry_keys() {
+        Some((instances, objects, Some(count))) => (instances, objects, count),
         _ => unreachable!("the sets' run is published and counted"),
     }
 }

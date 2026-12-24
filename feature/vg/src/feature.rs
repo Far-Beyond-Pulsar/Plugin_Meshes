@@ -3,17 +3,14 @@
 
 use helio_feature_api::{pass_node, BuildEnv, Feature, FeatureRegistrar};
 use helio_frame_api::{FrameNode, Phase};
-use helio_vg_stream::{VgRuntime, VgSettings};
+use helio_vg_stream::VgSettings;
 
-use crate::{
-    add_foliage_virtual_geometry_passes, add_mesh_set_virtual_geometry_passes, add_portal_virtual_geometry_passes, add_virtual_geometry_passes,
-    run_cluster_capacity,
-};
+use crate::{add_mesh_set_virtual_geometry_passes, add_portal_virtual_geometry_passes, add_virtual_geometry_passes};
 use helio_pass_vg_shade::VgShadeSources;
 
 /// What every run of one graph build shades with ([`VgShadeSources`]), made
 /// by whichever run is built first: one set of material kernels, so each
-/// program compiles once for the three runs.
+/// program compiles once for both runs.
 struct SharedShadeSources(Option<VgShadeSources>);
 
 fn shade_sources(env: &mut BuildEnv<'_>) -> VgShadeSources {
@@ -28,10 +25,10 @@ fn shade_sources(env: &mut BuildEnv<'_>) -> VgShadeSources {
         .clone()
 }
 
-/// The foliage run draws after the direct run (30, whose streaming it reads) and the terrain (40), so
-/// both hide its plants, and before the impostors, which its plants hide.
-const FOLIAGE_RUN_ORDER: i32 = helio_mesh_api::IMPOSTOR_DRAWER_ORDER - 5;
-const _: () = assert!(FOLIAGE_RUN_ORDER > 40 && helio_mesh_api::IMPOSTOR_LATE_DRAWER_ORDER < helio_portal_api::MASK_ORDER);
+/// Virtual geometry draws after the terrain (40), so its depth hides meshes and an owner's plants, and
+/// before the impostors, which they hide.
+const RUN_ORDER: i32 = helio_mesh_api::IMPOSTOR_DRAWER_ORDER - 5;
+const _: () = assert!(RUN_ORDER > 40 && helio_mesh_api::IMPOSTOR_LATE_DRAWER_ORDER < helio_portal_api::MASK_ORDER);
 
 /// The instance sets' run follows the direct run, whose streaming it reads: a level's sets are most of
 /// its static geometry, so what draws later is culled against them.
@@ -62,7 +59,7 @@ impl Feature for VgFeature {
                 "virtual_geometry",
                 "Geometry: Virtual Geometry",
                 "Passes: Geometry",
-                "Streams, culls, rasterises and shades virtual-geometry clusters into the GBuffer.",
+                "Streams, culls, rasterises and shades virtual-geometry clusters into the GBuffer: the scene's meshes and the instances an owner without a level object per instance publishes (stored foliage), in one run.",
                 |build| {
                     let settings = build
                         .env
@@ -70,6 +67,7 @@ impl Feature for VgFeature {
                         .cloned()
                         .unwrap_or_default();
                     let shade = shade_sources(build.env);
+                    let offers = build.env.shared_existing::<helio_mesh_api::VgRunOffers>().cloned();
                     add_virtual_geometry_passes(
                         build.graph,
                         build.env.device,
@@ -80,13 +78,14 @@ impl Feature for VgFeature {
                             .setting::<helio_mesh_api::ImpostorSwitch>()
                             .copied()
                             .unwrap_or_default(),
+                        offers.as_ref(),
                         &shade,
                     );
                     Ok(())
                 },
             )
             .with_marker_after()
-            .drawer(Phase::GBuffer, 30),
+            .drawer(Phase::GBuffer, RUN_ORDER),
         );
         // The same geometry through the frame's portal chains: a second run
         // over the instances each chain shows, culled against the depth the
@@ -115,51 +114,6 @@ impl Feature for VgFeature {
                 },
             )
             .drawer(Phase::GBuffer, helio_portal_api::OCCLUDED_OCCURRENCE_ORDER),
-        );
-        // The same geometry for owners that publish instances of their own
-        // (stored foliage): a third run over what they list, culled against the
-        // depth the direct run, the terrain and the classic foliage left. Built
-        // only for an owner's offered gate, so it is free without one.
-        registrar.node(
-            pass_node(
-                "virtual_geometry_foliage",
-                "Geometry: Virtual Geometry For Stored Plants",
-                "Passes: Geometry",
-                "Virtual geometry over the instances an owner without a level object per instance publishes (stored foliage), culled against the frame's depth after the direct run, before the impostors. Members only while the owner publishes instances.",
-                |build| {
-                    let Some(offers) = build.env.shared_existing::<helio_mesh_api::VgRunOffers>().cloned() else {
-                        return Ok(());
-                    };
-                    let Some(gate) = offers.gates().into_iter().next() else {
-                        return Ok(());
-                    };
-                    let settings = build
-                        .env
-                        .setting::<VgSettings>()
-                        .cloned()
-                        .unwrap_or_default();
-                    let shade = shade_sources(build.env);
-                    let added = add_foliage_virtual_geometry_passes(
-                        build.graph,
-                        build.env.device,
-                        &settings,
-                        helio_frame_api::view::view_of(build.env),
-                        build
-                            .env
-                            .setting::<helio_mesh_api::ImpostorSwitch>()
-                            .copied()
-                            .unwrap_or_default(),
-                        gate,
-                        &shade,
-                    );
-                    // The owner keeps its instances under what one bin of the run holds.
-                    if let Some(runtime) = settings.runtime.and_then(VgRuntime::from_handle_id).filter(|_| added) {
-                        offers.set_cluster_capacity(move || run_cluster_capacity(&runtime.settings()));
-                    }
-                    Ok(())
-                },
-            )
-            .drawer(Phase::GBuffer, FOLIAGE_RUN_ORDER),
         );
         registrar.node(
             pass_node(

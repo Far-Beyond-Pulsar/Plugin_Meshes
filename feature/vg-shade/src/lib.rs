@@ -104,7 +104,7 @@ fn shader_text(_rel: &str, embedded: &'static str) -> Cow<'static, str> {
 }
 
 /// [`COMMON_WGSL`] with what it needs composed before it: the row accessor
-/// `vgs_row` / `vgs_row_read4` / `vgs_row_read` (`static_objects` or `vg_composed_words`,
+/// `vgs_row` / `vgs_row_read4` / `vgs_row_read` (`static_objects` or `vg_published_words`,
 /// `helio_vg_format::object_words_wgsl`) and the composed parts' rules
 /// (`helio_vg_format::composed`).
 pub fn common_wgsl() -> String {
@@ -114,7 +114,7 @@ pub fn common_wgsl() -> String {
             "vgs_row",
             OBJECT_ROW_WORDS,
             "static_objects",
-            "vg_composed_words"
+            "vg_published_words"
         ),
         helio_vg_format::composed::wgsl(),
         shader_texts().common
@@ -519,9 +519,10 @@ pub struct VgShadeInputs<'a> {
     pub camera: &'a wgpu::Buffer,
     pub static_objects: &'a wgpu::Buffer,
     pub coordinate_spaces: &'a wgpu::Buffer,
-    /// `vg_composed_objects` and `vg_composed_parts` (`helio_vg_format::composed`): what
-    /// `INST_COMPOSED` instances read; `None` binds stand-ins (never read).
-    pub composed: Option<(&'a wgpu::Buffer, &'a wgpu::Buffer)>,
+    /// `vg_published_objects` and `vg_composed_parts` (`helio_vg_format::composed`): what
+    /// the instances an owner published read (`INST_PUBLISHED`, `INST_COMPOSED`); `None` binds
+    /// stand-ins (never read).
+    pub published: Option<(&'a wgpu::Buffer, &'a wgpu::Buffer)>,
     pub coordinate_spaces_prev: &'a wgpu::Buffer,
     pub materials: &'a wgpu::Buffer,
     pub material_textures: helio_mats::MaterialTextureBindings<'a>,
@@ -583,9 +584,9 @@ pub struct VgShade {
     programs_uploaded: bool,
     /// The shade's dispatch over every pixel (64 a workgroup).
     point_args: wgpu::Buffer,
-    /// The run's owner draws classic until the kernels are built
-    /// ([`Self::set_classic_while_compiling`]); without one the first shade
-    /// waits for them, as nothing else would draw those pixels.
+    /// This frame's pixels are all an owner's that draws classic until the
+    /// kernels are built ([`Self::set_classic_while_compiling`]); otherwise the
+    /// first shade waits for them, as nothing else would draw those pixels.
     classic_while_compiling: bool,
     depth_bgl: wgpu::BindGroupLayout,
     depth_pipeline: helio_core::shader::DeferredRender,
@@ -977,19 +978,19 @@ impl VgShade {
         }
     }
 
-    /// The run's owner draws its instances classic while the shade pipelines
-    /// compile (it watches [`Self::pipelines_probe`]), so a frame never waits
-    /// for them.
+    /// Whether every instance of this frame's run is an owner's that draws it
+    /// classic while the shade pipelines compile (it watches
+    /// [`Self::pipelines_probe`]): the frame then never waits for them.
     pub fn set_classic_while_compiling(&mut self, on: bool) {
         self.classic_while_compiling = on;
     }
 
-    fn composed_words<'a>(&'a self, inputs: &VgShadeInputs<'a>) -> &'a wgpu::Buffer {
-        inputs.composed.map_or(&self.dummy_composed.0, |c| c.0)
+    fn published_words<'a>(&'a self, inputs: &VgShadeInputs<'a>) -> &'a wgpu::Buffer {
+        inputs.published.map_or(&self.dummy_composed.0, |c| c.0)
     }
 
     fn composed_parts<'a>(&'a self, inputs: &VgShadeInputs<'a>) -> &'a wgpu::Buffer {
-        inputs.composed.map_or(&self.dummy_composed.1, |c| c.1)
+        inputs.published.map_or(&self.dummy_composed.1, |c| c.1)
     }
 
     /// The winning vis id of each pixel of the last encode (`R32Uint`,
@@ -1127,11 +1128,6 @@ impl VgShade {
         }
     }
 
-    /// Starts building the kernels ([`VgShadeKernels::start`]).
-    pub fn start_pipelines(&mut self) {
-        self.kernels.start();
-    }
-
     /// Record resolve, shading (binned by material program) and the final
     /// depth pass.
     ///
@@ -1253,7 +1249,7 @@ impl VgShade {
                 },
                 wgpu::BindGroupEntry {
                     binding: 13,
-                    resource: buf(self.composed_words(&inputs)),
+                    resource: buf(self.published_words(&inputs)),
                 },
                 wgpu::BindGroupEntry {
                     binding: 15,
@@ -1369,11 +1365,11 @@ impl VgShade {
                     },
                     wgpu::BindGroupEntry {
                         binding: 15,
-                        resource: buf(inputs.composed.map_or(&self.dummy_composed.0, |c| c.0)),
+                        resource: buf(inputs.published.map_or(&self.dummy_composed.0, |c| c.0)),
                     },
                     wgpu::BindGroupEntry {
                         binding: 16,
-                        resource: buf(inputs.composed.map_or(&self.dummy_composed.1, |c| c.1)),
+                        resource: buf(inputs.published.map_or(&self.dummy_composed.1, |c| c.1)),
                     },
                     wgpu::BindGroupEntry {
                         binding: 17,

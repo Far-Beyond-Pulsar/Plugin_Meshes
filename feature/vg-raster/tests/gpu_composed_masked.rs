@@ -10,7 +10,7 @@ use helio_pass_vg_raster::abi::*;
 use helio_pass_vg_raster::stream::PagePool;
 use helio_pass_vg_raster::*;
 use helio_vg_format::composed::{ComposedHeader, ComposedPart, ROW_PARTS_WORD, ROW_RANK_WORD};
-use helio_vg_format::{GpuVgInstance, INST_COMPOSED, INST_ENABLED};
+use helio_vg_format::{GpuVgInstance, INST_COMPOSED, INST_ENABLED, INST_PUBLISHED};
 use wgpu::util::DeviceExt;
 
 const W: u32 = 64;
@@ -184,7 +184,7 @@ fn covered(g: &Gpu, composed: bool, texture_data: bool, masked: bool, first: u32
     let view = Mat4::IDENTITY;
     let proj = helio_core::depth::perspective(std::f32::consts::FRAC_PI_2, 1.0, 0.1);
     let camera = GpuCameraUniforms::new(view, proj, Vec3::ZERO, 0.1, 1000.0, 0, [0.0, 0.0], proj * view);
-    let flags = if composed { INST_ENABLED | INST_COMPOSED } else { INST_ENABLED };
+    let flags = if composed { INST_ENABLED | INST_COMPOSED | INST_PUBLISHED } else { INST_ENABLED };
     let inst = GpuVgInstance { asset_slot: 0, flags, lod_error_scale: 1.0, object_row: 0 };
     // The object row: identity transform, material slot 0 (word 2); a composed one also names its
     // part rows and ranks.
@@ -218,7 +218,7 @@ fn covered(g: &Gpu, composed: bool, texture_data: bool, masked: bool, first: u32
     let visible = buffer_init(g, "visible", &rows, st);
     let instances = buffer_init(g, "instances", &[inst], st);
     let objects = buffer_init(g, "objects", &row, st);
-    let composed_objects = buffer_init(g, "composed objects", &row, st);
+    let published_objects = buffer_init(g, "composed objects", &row, st);
     let composed_parts = buffer_init(g, "composed parts", &table, st);
     let hw_indirect = buffer_init(g, "hw indirect", &hw, wgpu::BufferUsages::INDIRECT);
     let hw_ranges = buffer_init(g, "hw ranges", &ranges, wgpu::BufferUsages::VERTEX);
@@ -245,7 +245,7 @@ fn covered(g: &Gpu, composed: bool, texture_data: bool, masked: bool, first: u32
         visible: &visible,
         vg_instances: &instances,
         objects: &objects,
-        composed: composed.then_some((&composed_objects, &composed_parts)),
+        published: composed.then_some((&published_objects, &composed_parts)),
         contexts: None,
         hw_indirect: &hw_indirect,
         hw_indirect_offset: 0,
