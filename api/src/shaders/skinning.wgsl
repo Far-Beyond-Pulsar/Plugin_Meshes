@@ -42,25 +42,27 @@ struct MeshSkinnedVertex {
     tangent: vec3<f32>,
 }
 
-// The cache vertex of `inst`'s mesh-pool vertex `vertex_index`, if the
+// The cache vertex of `inst`'s mesh-pool vertex `pool_vertex`, if the
 // instance is skinned and resident (the high bit: its pose has settled).
-fn mesh_skin_cache_index(inst: GpuInstanceData, vertex_index: u32) -> u32 {
+fn mesh_skin_cache_index(inst: GpuInstanceData, pool_vertex: u32) -> u32 {
     if (inst.flags & INSTANCE_FLAG_SKINNED) == 0u || inst.mesh_id >= arrayLength(&skin_cache_rows) {
         return 0xFFFFFFFFu;
     }
     let row = skin_cache_rows[inst.mesh_id];
-    let index = vertex_index + row.offset;
+    let index = pool_vertex + row.offset;
     if row.resident == 0u || index >= arrayLength(&skin_cache) {
         return 0xFFFFFFFFu;
     }
     return index | select(0u, 0x80000000u, row.settled != 0u);
 }
 
-// `inst`'s vertex `vertex_index` (its mesh-pool index) whose rest values are
+// `inst`'s vertex `pool_vertex` (its mesh-pool index, from the attribute of
+// `helio_mesh_api::draw_slots`: `@builtin(vertex_index)` leaves out an indirect
+// draw's base vertex on DX12) whose rest values are
 // `position`, `normal` and `tangent`: skinned from the cache, or the rest
 // values for a rigid (or not yet resident) instance.
-fn mesh_skinned_vertex(inst: GpuInstanceData, vertex_index: u32, position: vec3<f32>, normal: vec3<f32>, tangent: vec3<f32>) -> MeshSkinnedVertex {
-    let index = mesh_skin_cache_index(inst, vertex_index);
+fn mesh_skinned_vertex(inst: GpuInstanceData, pool_vertex: u32, position: vec3<f32>, normal: vec3<f32>, tangent: vec3<f32>) -> MeshSkinnedVertex {
+    let index = mesh_skin_cache_index(inst, pool_vertex);
     if index == 0xFFFFFFFFu {
         return MeshSkinnedVertex(position, position, normal, tangent);
     }
@@ -69,10 +71,10 @@ fn mesh_skinned_vertex(inst: GpuInstanceData, vertex_index: u32, position: vec3<
     return MeshSkinnedVertex(v.position, previous, scene_unpack_unit(v.normal), scene_unpack_unit(v.tangent));
 }
 
-// `inst`'s vertex `vertex_index` position this frame (`position` its rest
+// `inst`'s vertex `pool_vertex` position this frame (`position` its rest
 // position), for drawers that need no normal.
-fn mesh_skinned_position(inst: GpuInstanceData, position: vec3<f32>, vertex_index: u32) -> vec3<f32> {
-    let index = mesh_skin_cache_index(inst, vertex_index);
+fn mesh_skinned_position(inst: GpuInstanceData, position: vec3<f32>, pool_vertex: u32) -> vec3<f32> {
+    let index = mesh_skin_cache_index(inst, pool_vertex);
     if index == 0xFFFFFFFFu {
         return position;
     }

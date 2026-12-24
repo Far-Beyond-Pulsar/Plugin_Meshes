@@ -21,6 +21,13 @@ use plugin_editor_api::{
 
 struct Stub;
 
+pulsar_plugins::inventory::submit! {
+    asset_import::ImportCompanionRegistration {
+        origin: pulsar_plugins::engine_origin!(),
+        companion: &Stub,
+    }
+}
+
 impl ImportCompanion for Stub {
     fn id(&self) -> &'static str {
         "test.stub"
@@ -62,7 +69,6 @@ fn wait(id: editor_task_queue::TaskId) -> TaskStatus {
 
 #[test]
 fn accepted_companions_run_record_outputs_and_fill_only_empty_slots() {
-    asset_import::register_companion(Arc::new(Stub));
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let source = root.join("cube.fbx");

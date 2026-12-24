@@ -44,14 +44,22 @@ pub use links::relink_skeletal_meshes;
 mod pose_holder;
 pub use pose_holder::{drive_held_bones, held_pose, release_held_bones, set_animated_meshes};
 mod bounds;
+mod geometry;
+pub use geometry::{SkinnedLevels, choose_skinned_levels};
 mod rest_pose;
+mod seen;
+mod shared_pose;
 pub use rest_pose::skeleton_file_changed;
+pub use shared_pose::{
+    SharedPalette, ShownShared, shared_palette, show_own_pose, show_shared_pose,
+};
 
 #[derive(Clone)]
 pub struct LoadedSkeletalMesh(
     pub Arc<skeletal_assets::skmesh::SkeletalMeshAsset>,
     Arc<rest_pose::RestPose>,
     Arc<bounds::SkinBounds>,
+    Arc<[geometry::Level]>,
 );
 
 /// A skinned mesh placed in the scene. The authored link is a typed UUID;
@@ -88,6 +96,17 @@ pub struct SkeletalMeshComponent {
     /// What bounds the loaded mesh in any pose.
     #[serde(skip)]
     skin_bounds: Arc<bounds::SkinBounds>,
+    /// The loaded mesh's levels of detail, and the one it shows.
+    #[serde(skip)]
+    levels: Arc<[geometry::Level]>,
+    #[serde(skip)]
+    level: usize,
+    /// How large its renderers last had it.
+    #[serde(skip)]
+    seen: seen::Seen,
+    /// Which bone of [`Self::pose`] moves each joint, for the pose's bones.
+    #[serde(skip)]
+    joint_bones: Option<Arc<[Option<u32>]>>,
     /// Repairable problems with the component's asset links, recomputed whenever
     /// they change. Never serialized.
     #[serde(skip)]
@@ -125,18 +144,18 @@ pub struct SkeletalMeshComponent {
     /// into object rows by the scene join. The skin cache's pass blends them
     /// with the skin influences and the palette below into the instance's
     /// posed vertices (`crate::skin_cache`), which every drawer and the
-    /// ray-traced scene read.
+    /// ray-traced scene read. Shared by every component that shows the mesh.
     #[gpu(buffer = "builtin_mesh_vertex", mirror = Once, content_id = "geometry_key", shared)]
     #[serde(skip)]
-    pub vertices: Vec<PackedVertex>,
+    pub vertices: Arc<[PackedVertex]>,
     #[gpu(buffer = "builtin_mesh_index", mirror = Once, content_id = "geometry_key", shared)]
     #[serde(skip)]
-    pub indices: Vec<u32>,
+    pub indices: Arc<[u32]>,
     // `helio_mesh_api::SKIN_VERTICES` (an attribute takes no const;
     // `skin_buffers_are_the_mesh_api_keys` pins it).
     #[gpu(buffer = "skeletal_skin_vertices", mirror = Once, content_id = "geometry_key", shared)]
     #[serde(skip)]
-    pub skin_vertices: Vec<SkinVertex>,
+    pub skin_vertices: Arc<[SkinVertex]>,
     /// The joint palette the pose gives: one matrix a joint, the joint's
     /// bone in the pose times its inverse bind.
     #[serde(skip)]
@@ -187,6 +206,28 @@ impl SkeletalMeshComponent {
         }
     }
 
+    /// A number for [`Self::binding`], without making it.
+    pub fn bound(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hash = std::hash::DefaultHasher::new();
+        self.mesh.as_ref().map(|m| m.as_str()).hash(&mut hash);
+        let skeleton = self.mesh_skeleton.as_ref();
+        skeleton.map(|s| s.as_str()).hash(&mut hash);
+        hash.finish()
+    }
+
+    /// A renderer has it `span` of its view's height large, or would were it
+    /// `in_view`.
+    pub fn drawn_as(&self, span: f32, in_view: bool) {
+        self.seen.note(span, in_view);
+    }
+
+    /// How much of the view's height its renderers last had it span, less for
+    /// one out of view. `None` before it was drawn.
+    pub fn span(&self) -> Option<f32> {
+        self.seen.attention()
+    }
+
     /// What each material slot of the mesh draws: the material the mesh asset
     /// assigns it, or the default surface.
     #[cfg(feature = "gpu")]
@@ -205,42 +246,58 @@ impl SkeletalMeshComponent {
     /// joint's inverse bind matrix. A bone the pose does not name is at the
     /// skeleton's rest pose.
     pub fn show_pose(&mut self, bones: Arc<[String]>, pose: Vec<[[f32; 4]; 4]>) {
+        if !Arc::ptr_eq(&self.pose_bones, &bones) {
+            self.joint_bones = None;
+        }
         self.pose_bones = bones;
         self.pose = pose;
         self.refresh_palette();
     }
 
     fn refresh_palette(&mut self) {
-        let Some(mesh) = &self.loaded_mesh else {
+        if self.loaded_mesh.is_none() {
             self.bone_palette.clear();
             self.gpu_bone_palettes.clear();
             return;
+        }
+        let bones = match self.joint_bones.take() {
+            Some(bones) => bones,
+            None => self.joint_bones(&self.pose_bones),
         };
-        let world: HashMap<_, _> = self
-            .pose_bones
-            .iter()
-            .zip(&self.pose)
-            .map(|(id, m)| {
-                (
-                    id.clone(),
-                    skeletal_assets::math::Mat4(glam::Mat4::from_cols_array_2d(m).to_cols_array()),
-                )
-            })
-            .collect();
-        let palette = mesh
-            .joints
-            .iter()
-            .map(|joint| {
-                let bones = if world.contains_key(&joint.bone) {
-                    &world
-                } else {
-                    &self.rest_pose.bones
+        self.set_palette(self.palette_of(&bones, &self.pose));
+        self.joint_bones = Some(bones);
+    }
+
+    /// Which of `bones` moves each joint of the loaded mesh; `None` for one
+    /// that is not among them.
+    fn joint_bones(&self, bones: &[String]) -> Arc<[Option<u32>]> {
+        let at: HashMap<&str, u32> = bones.iter().map(String::as_str).zip(0..).collect();
+        let joints = self.loaded_mesh.iter().flat_map(|mesh| &mesh.joints);
+        joints
+            .map(|joint| at.get(joint.bone.as_str()).copied())
+            .collect()
+    }
+
+    /// The joint palette of `pose`: each joint's bone (`bones`, by joint) in
+    /// it times the joint's inverse bind matrix. A joint whose bone the pose
+    /// does not have is at the skeleton's rest pose.
+    fn palette_of(&self, bones: &[Option<u32>], pose: &[[[f32; 4]; 4]]) -> Vec<[[f32; 4]; 4]> {
+        let joints = self.loaded_mesh.iter().flat_map(|mesh| &mesh.joints);
+        joints
+            .zip(bones)
+            .map(|(joint, bone)| {
+                let m = match bone.and_then(|bone| pose.get(bone as usize)) {
+                    Some(m) => {
+                        glam::Mat4::from_cols_array_2d(m)
+                            * glam::Mat4::from_cols_array(&joint.inverse_bind)
+                    }
+                    None => glam::Mat4::from_cols_array(
+                        &skeletal_assets::skinning::joint_matrix(joint, &self.rest_pose.bones).0,
+                    ),
                 };
-                let m = skeletal_assets::skinning::joint_matrix(joint, bones);
-                glam::Mat4::from_cols_array(&m.0).to_cols_array_2d()
+                m.to_cols_array_2d()
             })
-            .collect();
-        self.set_palette(palette);
+            .collect()
     }
 
     /// Show `current` (one matrix a joint) after whatever palette was shown
@@ -264,9 +321,12 @@ impl SkeletalMeshComponent {
     }
 
     fn clear_mesh(&mut self) {
-        self.vertices.clear();
-        self.indices.clear();
-        self.skin_vertices.clear();
+        self.vertices = Arc::default();
+        self.indices = Arc::default();
+        self.skin_vertices = Arc::default();
+        self.levels = Arc::default();
+        self.level = 0;
+        self.joint_bones = None;
         self.bone_palette.clear();
         self.gpu_bone_palettes.clear();
         self.mesh_sections.clear();
@@ -277,55 +337,12 @@ impl SkeletalMeshComponent {
         self.geometry_key = MeshGeometryKey::NONE;
     }
 
-    fn load_mesh(&mut self, asset: &skeletal_assets::skmesh::SkeletalMeshAsset) {
+    /// Show `levels` of detail of a mesh, the finest first.
+    fn load_mesh(&mut self, levels: Arc<[geometry::Level]>) {
         self.clear_mesh();
-        let Some(lod) = asset.lod0() else {
-            return;
-        };
-        self.vertices = lod
-            .vertices
-            .iter()
-            .map(|v| {
-                let normal = glam::Vec3::from_array(v.normal).normalize_or_zero();
-                PackedVertex::from_components(
-                    v.position,
-                    normal.to_array(),
-                    v.uv,
-                    [1.0, 0.0, 0.0],
-                    1.0,
-                )
-            })
-            .collect();
-        self.indices = lod.indices.clone();
-        self.skin_vertices = lod
-            .vertices
-            .iter()
-            .map(|v| SkinVertex {
-                joints: v.joints.map(u32::from),
-                weights: v.weights,
-            })
-            .collect();
-        self.mesh_sections = lod
-            .sections
-            .iter()
-            .map(|s| MeshSection {
-                first_index: s.first_index,
-                index_count: s.index_count,
-                material_slot: s.material_slot,
-            })
-            .collect();
-        self.bounds_local = bounding_sphere(lod.vertices.iter().map(|v| v.position));
-        // SceneDB's keyed mesh pools use this identity to make the geometry
-        // resident exactly once per source mesh while poses change separately.
-        let key = asset
-            .id
-            .to_string()
-            .bytes()
-            .fold(0xcbf29ce484222325u128, |h, b| {
-                (h ^ u128::from(b)).wrapping_mul(0x100000001b3)
-            })
-            .max(1);
-        self.geometry_key = MeshGeometryKey(key);
+        self.levels = levels;
+        self.show_level(0);
+        self.bounds_local = bounding_sphere(self.vertices.iter().map(|v| v.position));
     }
 
     /// Recompute [`Self::diagnostics`] from the resolved links.
@@ -473,10 +490,12 @@ fn load_skeletal_mesh(source: &str) -> Result<AssetPayload, String> {
         .map_err(|e| format!("could not decode skeletal mesh '{source}': {e}"))?;
     let rest = rest_pose::RestPose::load(&mesh);
     let bounds = bounds::SkinBounds::new(&mesh);
+    let levels = geometry::levels(&mesh);
     Ok(Arc::new(LoadedSkeletalMesh(
         Arc::new(mesh),
         Arc::new(rest),
         Arc::new(bounds),
+        levels.into(),
     )))
 }
 
@@ -485,7 +504,7 @@ fn bind_skeletal_mesh(component: &mut SkeletalMeshComponent, view: &AssetView) {
         return;
     }
     if let Some(loaded) = view.payload::<LoadedSkeletalMesh>() {
-        component.load_mesh(&loaded.0);
+        component.load_mesh(loaded.3.clone());
         component.rest_pose = loaded.1.clone();
         component.skin_bounds = loaded.2.clone();
         #[cfg(feature = "gpu")]

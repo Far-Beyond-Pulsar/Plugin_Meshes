@@ -48,6 +48,7 @@ impl Feature for TransparentDrawers {
         registrar.consumes(helio_light_api::SCENE_LIGHTS);
         registrar.consumes(helio_mesh_api::SKIN_CACHE_ROWS);
         registrar.consumes(helio_mesh_api::SKIN_CACHE);
+        registrar.consumes(helio_mesh_api::MESH_POOL_VERTICES);
         registrar.node(
             pass_node(
                 "transparent",
@@ -70,7 +71,9 @@ impl Feature for TransparentDrawers {
                         .setting::<ShadowSettings>()
                         .copied()
                         .unwrap_or_default();
-                    let pass = pass.with_media(media);
+                    let pass = pass
+                        .with_media(media)
+                        .with_lamps(helio_light_api::ForwardLamps::of(build.env));
                     let pass = if helio_light_api::shadows_traced(build.env) {
                         pass.with_traced_shadows(build.env.device, build.env.queue)
                     } else {

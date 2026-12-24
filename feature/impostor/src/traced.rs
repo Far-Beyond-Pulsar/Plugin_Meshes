@@ -8,8 +8,7 @@
 //! ([`helio_mesh_api::ShadowProxyDrawer::traced_sun`]). [`TracePass`] sends a
 //! ray from every surface of the G-buffer towards the sun and writes the
 //! occluders' [`DIRECTIONAL_VISIBILITY`] (one layer, the sun's, named in
-//! [`DIRECTIONAL_VISIBILITY_LIGHTS`] unless an earlier occluder names it),
-//! which the lighting multiplies into the shadow maps' term (terrain, grass
+//! [`DIRECTIONAL_VISIBILITY_LIGHTS`]), which the lighting multiplies into the shadow maps' term (terrain, grass
 //! and everything else still cast into them). [`TraceDebugPass`] draws the
 //! debug views.
 //!
@@ -152,8 +151,11 @@ pub fn resolve_source() -> &'static str {
 }
 
 /// The snippets the traced shaders opt into.
-pub fn traced_snippets() -> [helio_core::shader::ShaderSnippet; 7] {
+pub fn traced_snippets() -> [helio_core::shader::ShaderSnippet; 10] {
     [
+        helio_frame_api::sampling::HASH_SNIPPET,
+        helio_frame_api::rays::stream::SNIPPET,
+        helio_frame_api::rays::light_samples::SNIPPET,
         helio_mesh_api::DRAW_ROWS_SNIPPET,
         helio_mesh_api::REPRESENTATION_ROWS_SNIPPET,
         helio_mesh_api::TRACED_SHADOWS_SNIPPET,
@@ -938,8 +940,8 @@ struct ScreenParams {
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct ResolveParams {
     size: [u32; 2],
-    prior: u32,
     settled: f32,
+    _pad: u32,
 }
 
 /// The per-pixel images.
@@ -1028,6 +1030,8 @@ struct TraceKit {
     sampler: wgpu::Sampler,
     no_atlas: wgpu::TextureView,
     no_prior: wgpu::TextureView,
+    /// The light list of no earlier occluder: none listed.
+    no_prior_list: wgpu::Buffer,
     /// Stands in for the shadow matrices where there are none.
     no_matrices: wgpu::Buffer,
     screen_params: wgpu::Buffer,
@@ -1077,6 +1081,7 @@ impl TraceKit {
                 FloatArray,
                 StorageArray(VISIBILITY_FORMAT),
                 Write,
+                Read,
             ],
         );
         let snippets = traced_snippets();
@@ -1137,6 +1142,12 @@ impl TraceKit {
                 VISIBILITY_FORMAT,
                 wgpu::TextureViewDimension::D2Array,
             ),
+            no_prior_list: buffer(
+                device,
+                "Impostor Trace No Prior List",
+                DIRECTIONAL_VISIBILITY_LIGHTS_BYTES,
+                wgpu::BufferUsages::STORAGE,
+            ),
             screen_params: buffer(
                 device,
                 "Impostor Trace Params",
@@ -1174,8 +1185,6 @@ pub struct TracePass {
     sun_list: Option<wgpu::Buffer>,
     mode: u32,
     published: bool,
-    /// No earlier occluder published: the light list is this pass's too.
-    lists_sun: bool,
     /// The tracer of a capture's graph ([`Self::for_capture`]).
     capture: bool,
 }
@@ -1216,7 +1225,6 @@ impl TracePass {
             sun_list: None,
             mode: 0,
             published: false,
-            lists_sun: false,
         }
     }
 }
@@ -1261,6 +1269,7 @@ impl RenderPass for TracePass {
         builder.read_optional(helio_light_api::SHADOW_MATRICES);
         // An earlier occluder's term, which this one multiplies.
         builder.read_optional(DIRECTIONAL_VISIBILITY);
+        builder.read_optional(DIRECTIONAL_VISIBILITY_LIGHTS);
     }
 
     fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
@@ -1268,7 +1277,7 @@ impl RenderPass for TracePass {
         // view alone changes no lighting.
         if let Some(images) = self.images.as_ref().filter(|_| self.published) {
             frame.write_texture_binding(DIRECTIONAL_VISIBILITY, &images.visibility, self.name());
-            if let Some(list) = self.sun_list.as_ref().filter(|_| self.lists_sun) {
+            if let Some(list) = self.sun_list.as_ref() {
                 frame.write_buffer_binding(DIRECTIONAL_VISIBILITY_LIGHTS, list, self.name());
             }
         }
@@ -1427,11 +1436,10 @@ impl RenderPass for TracePass {
         let prior = ctx.registry.texture_binding(DIRECTIONAL_VISIBILITY);
         let params = ResolveParams {
             size,
-            prior: u32::from(prior.is_some()),
             settled: SETTLED_FRAMES,
+            _pad: 0,
         };
         ctx.write_buffer(&kit.resolve_params, 0, bytemuck::bytes_of(&params));
-        self.lists_sun = prior.is_none();
         let sun_list = self.sun_list.get_or_insert_with(|| {
             buffer(
                 ctx.device,
@@ -1473,6 +1481,10 @@ impl RenderPass for TracePass {
                 TextureView(prior.unwrap_or(&kit.no_prior)),
                 TextureView(&images.visibility),
                 sun_list.as_entire_binding(),
+                ctx.registry
+                    .buffer_binding(DIRECTIONAL_VISIBILITY_LIGHTS)
+                    .unwrap_or(&kit.no_prior_list)
+                    .as_entire_binding(),
             ],
         );
         let Some((_, _, core)) = self.core.as_ref() else {

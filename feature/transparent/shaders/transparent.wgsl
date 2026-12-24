@@ -7,6 +7,11 @@
 //!use light_list
 //!use light_zbins
 //!use sun_occlusion
+//!use light_incidence
+//!use light_shapes
+//!use light_ltc
+//!use sun_transmittance
+//!use light_forward_lamp
 //!use light_forward
 //!use shadow_atlas
 //!use shadow_lookup
@@ -54,8 +59,6 @@ struct Globals {
     light_count:       u32,
     ambient_intensity: f32,
     ambient_color:     vec4<f32>,
-    num_tiles_x:       u32,
-    num_tiles_y:       u32,
     screen_width:      f32,
     screen_height:     f32,
     // 1: refract the scene behind glass (`TransparencySettings::refraction`).
@@ -145,11 +148,11 @@ fn decode_snorm8x4(packed: u32) -> vec3<f32> {
 // `slot` is per-instance vertex data, which every backend offsets by the
 // indirect draw's `first_instance` (`helio_pass_gbuffer::draw_slots`).
 @vertex
-fn vs_main(vertex: Vertex, @location(15) slot: u32, @builtin(vertex_index) vertex_index: u32) -> VertexOutput {
+fn vs_main(vertex: Vertex, @location(15) slot: u32, @location(14) pool_vertex: u32) -> VertexOutput {
     let inst      = instance_data[slot];
     // A skinned instance's vertex from the skin cache; a rigid one's as it is.
     let skinned = mesh_skinned_vertex(
-        inst, vertex_index, vertex.position, decode_snorm8x4(vertex.normal), decode_snorm8x4(vertex.tangent));
+        inst, pool_vertex, vertex.position, decode_snorm8x4(vertex.normal), decode_snorm8x4(vertex.tangent));
     let local_position = skinned.position;
     let local_normal = skinned.normal;
     let local_tangent = skinned.tangent;
@@ -458,8 +461,8 @@ fn fs_main(input: VertexOutput) -> TransparentOutput {
     let roughness = clamp(s.roughness, 0.045, 1.0);
 
     // ── What the surface reflects and emits ─────────────────────────────────
-    let Lo = light_forward_split(
-        input.clip_position.xy, globals.num_tiles_x, input.world_position,
+    let Lo = light_forward(
+        input.clip_position.xy, input.world_position,
         N, V, f0, s.albedo.rgb, roughness, metallic,
     );
     let from_camera = input.world_position - eye;

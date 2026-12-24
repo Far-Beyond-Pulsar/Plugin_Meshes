@@ -7,6 +7,7 @@ use engine_backend::services::memory_owners::MemoryOwnerRegistration;
 use engine_backend::services::vram::VramProviderRegistration;
 use engine_backend::subsystems::render::helio_renderer::RenderHostPartRegistration;
 use engine_backend::subsystems::render::{AnimatedContentRegistration, RenderFeatureRegistration};
+use meshes_component::components::SkinnedLevels;
 use meshes_component::mesh_materials::MeshMaterialInstances;
 use meshes_component::{MESH_BOUNDS_BUFFER, StaticMeshComponent};
 use pulsar_scenedb::gpu::BufferKey;
@@ -72,6 +73,13 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         origin: p.origin(),
         name: MeshMaterialInstances::NAME,
         install: |scene| scene.register_subsystem(MeshMaterialInstances::default()),
+    });
+
+    // The level of detail each skinned mesh shows.
+    p.add(pulsar_world_registry::SceneSubsystemRegistration {
+        origin: p.origin(),
+        name: SkinnedLevels::NAME,
+        install: |scene| scene.register_subsystem(SkinnedLevels),
     });
 
     // Each virtual-geometry asset's memory, for the Memory Explorer: its

@@ -170,6 +170,7 @@ pub fn set_animated_meshes(world: &mut World, animated: &HashSet<Entity>) {
         .collect();
     for entity in released {
         world.remove::<AnimatorDriven>(entity);
+        super::shared_pose::keep_shared_pose(world, entity);
         changed_side(world, entity);
     }
     for entity in taken {
