@@ -296,10 +296,7 @@ pub struct VirtualGeometryInstances {
 
 impl VirtualGeometryInstances {
     pub fn new(device: &wgpu::Device, keys: VgInstanceKeys) -> Self {
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("VG Instances"),
-            source: wgpu::ShaderSource::Wgsl(shader_source().into()),
-        });
+        let module = helio_core::shader::module(device, "VG Instances", &shader_source());
         let pipeline = |entry: &str| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(entry),

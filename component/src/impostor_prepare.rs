@@ -230,7 +230,6 @@ impl Stage {
             let mut scene = self.scene.write();
             scene.step();
             scene.world.flush_gpu_mirror(&self.queue);
-            engine_backend::scene::end_change_window(&scene.world);
         }
         let registry = self.mirror.store().buffer_registry();
         let rows = registry.resolve(helio_mats::MATERIAL_TEXTURE_DATA.key());

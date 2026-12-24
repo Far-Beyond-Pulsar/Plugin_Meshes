@@ -267,7 +267,7 @@ pub(crate) fn choice_field(key: &str, label: &str, doc: &str, choices: &[&str]) 
 pub fn is_importable_model(ext: &str) -> bool {
     matches!(
         ext.to_ascii_lowercase().as_str(),
-        "fbx" | "obj" | "gltf" | "glb" | "usd" | "usda" | "usdc" | "usdz"
+        "fbx" | "obj" | "gltf" | "glb" | "usd" | "usda" | "usdc" | "usdz" | "bvh"
     )
 }
 

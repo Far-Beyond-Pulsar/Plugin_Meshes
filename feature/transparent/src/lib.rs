@@ -114,14 +114,15 @@ const TRANSMITTANCE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unor
 const REFRACTION_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 /// [`TRANSPARENT_PROGRAM`] as the pass compiles it: each layer seen through
-/// the frame's medium at its own depth (`shaders/medium.wgsl`).
-pub fn shading_program() -> &'static str {
+/// the frame's medium at its own depth (`shaders/medium.wgsl`), which
+/// [`MediumDetail`]'s program finds.
+fn shading_program() -> &'static str {
     static PROGRAM: OnceLock<String> = OnceLock::new();
     PROGRAM
         .get_or_init(|| {
             TRANSPARENT_PROGRAM.replace(
                 "// HELIO_VIEW_SURFACE_EFFECT",
-                "layer_radiance = apply_medium(layer_radiance, in_scatter_share, input.world_position);",
+                "layer_radiance = apply_medium(layer_radiance, in_scatter_share, input.world_position, vec2<i32>(input.clip_position.xy));",
             ) + include_str!("../shaders/medium.wgsl")
         })
         .as_str()
@@ -140,21 +141,41 @@ pub enum SurfaceShadows {
     Rays,
 }
 
-/// [`shading_program`] for layers shadowed as `shadows` says and lit as
-/// `lamps` says, on a device whose texture table is bound as `binding`: the
-/// full lamp model declares what it reads, traced shadows the scene they are
-/// traced against.
+/// How a layer finds the medium between the eye and itself (`medium_before`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediumDetail {
+    /// From the frame's grid alone, every medium in froxels.
+    Grid,
+    /// The detailed media (smoke, clouds) from their pictures in front of the
+    /// pixel ([`helio_frame_api::media::MediaFront`]).
+    Front,
+}
+
+impl MediumDetail {
+    /// Sampled textures [`Self::Front`] binds beside the grid.
+    const FRONT_TEXTURES: u32 = 3;
+
+    fn wgsl(self) -> &'static str {
+        match self {
+            Self::Grid => include_str!("../shaders/medium_grid.wgsl"),
+            Self::Front => include_str!("../shaders/medium_front.wgsl"),
+        }
+    }
+}
+
+/// [`shading_program`] for layers shadowed as `shadows` says, lit as `lamps`
+/// says and seen through the medium as `medium` says, on a device whose
+/// texture table is bound as `binding`: each declares what it reads.
 pub fn shadowed_program(
     shadows: SurfaceShadows,
     lamps: ForwardLampModel,
+    medium: MediumDetail,
     binding: helio_mats::MaterialBindingConfig,
-) -> std::borrow::Cow<'static, str> {
-    let program: std::borrow::Cow<'static, str> = match lamps {
-        ForwardLampModel::Point => shading_program().into(),
-        ForwardLampModel::Full => [shading_program(), include_str!("../shaders/lamps.wgsl")]
-            .concat()
-            .into(),
-    };
+) -> String {
+    let mut program = [shading_program(), medium.wgsl()].concat();
+    if lamps == ForwardLampModel::Full {
+        program.push_str(include_str!("../shaders/lamps.wgsl"));
+    }
     match shadows {
         SurfaceShadows::None | SurfaceShadows::Maps => program,
         SurfaceShadows::Rays => format!(
@@ -165,8 +186,7 @@ pub fn shadowed_program(
                 helio_mesh_api::OccluderAlpha::ReadersTable,
                 helio_light_api::FORWARD_SHADOWS_GROUP,
             ),
-        )
-        .into(),
+        ),
     }
 }
 
@@ -340,10 +360,15 @@ pub struct TransparentPass {
     /// The frame's integrated medium (`helio_frame_api::media`), when a
     /// media feature published one.
     media: Option<helio_frame_api::media::MediaResources>,
+    /// The detailed media in front of each pixel, when a composite published
+    /// them and the device has room for them ([`MediumDetail::Front`]).
+    front: Option<helio_frame_api::media::MediaFront>,
     medium_layout: wgpu::BindGroupLayout,
     medium_group: Option<wgpu::BindGroup>,
-    medium_key: Option<(wgpu::TextureView, wgpu::Buffer)>,
+    medium_key: Option<([wgpu::TextureView; 4], wgpu::Buffer)>,
     medium_fallback: wgpu::TextureView,
+    /// No media in front of any pixel: 1x1 of zeros.
+    no_front: wgpu::TextureView,
     medium_fallback_parameters: wgpu::Buffer,
     medium_sampler: wgpu::Sampler,
     /// A zeroed sky frame and table, bound without a sky: no atmosphere.
@@ -374,7 +399,7 @@ pub struct TransparentPass {
     no_glass_back: wgpu::TextureView,
     no_glass_normals: wgpu::TextureView,
     /// [`shadowed_program`] as its layers are shadowed.
-    program: std::borrow::Cow<'static, str>,
+    program: String,
     /// The material variants' pipelines, compiled off the frame.
     pipelines: helio_core::compile::Variants<RadiantShaderKey, helio_core::shader::DeferredRender>,
     /// [`TRANSPARENT_PROGRAM`] with the media composite.
@@ -695,37 +720,7 @@ impl TransparentPass {
             entries: &material_entries,
         });
 
-        let medium_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("Transparent medium BGL"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D3,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-            ],
-        });
+        let medium_layout = Self::medium_layout(device, MediumDetail::Grid);
         let medium_fallback = device
             .create_texture(&wgpu::TextureDescriptor {
                 label: Some("Transparent neutral medium"),
@@ -741,6 +736,18 @@ impl TransparentPass {
                 usage: wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
                 texture_binding_view_dimension: None,
+            })
+            .create_view(&Default::default());
+        let no_front = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("Transparent no media in front"),
+                size: wgpu::Extent3d::default(),
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba16Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
             })
             .create_view(&Default::default());
         let medium_fallback_parameters = device.create_buffer(&wgpu::BufferDescriptor {
@@ -788,17 +795,24 @@ impl TransparentPass {
             shadows,
             lamps,
             media: None,
+            front: None,
             medium_layout,
             medium_group: None,
             medium_key: None,
             medium_fallback,
+            no_front,
             medium_fallback_parameters,
             medium_sampler,
             specular_aa: Default::default(),
             feedback_layout: Default::default(),
             pipelines: Default::default(),
             // Traced shadows recompose it (`Self::set_shadows`).
-            program: shadowed_program(SurfaceShadows::Maps, lamp_model, material_binding),
+            program: shadowed_program(
+                SurfaceShadows::Maps,
+                lamp_model,
+                MediumDetail::Grid,
+                material_binding,
+            ),
             local_templates: helio_mats::RadiantTemplateRegistry::new(),
             shared_registry: None,
             pipeline_layout,
@@ -864,6 +878,54 @@ impl TransparentPass {
                 + ForwardLamps::SAMPLED_TEXTURES
     }
 
+    /// Whether `device` has room for the media in front of each pixel beside
+    /// all of that.
+    fn front_fits(device: &wgpu::Device) -> bool {
+        device.limits().max_sampled_textures_per_shader_stage
+            >= Self::sampled_textures(device)
+                + helio_light_api::ForwardShadows::SAMPLED_TEXTURES
+                + ForwardLamps::SAMPLED_TEXTURES
+                + MediumDetail::FRONT_TEXTURES
+    }
+
+    fn medium_layout(device: &wgpu::Device, medium: MediumDetail) -> wgpu::BindGroupLayout {
+        use wgpu::TextureViewDimension::{D2, D3};
+        let filtered = wgpu::TextureSampleType::Float { filterable: true };
+        let texel = wgpu::TextureSampleType::Float { filterable: false };
+        let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty,
+            count: None,
+        };
+        let mut entries = vec![
+            texture_entry(0, filtered, D3),
+            entry(
+                1,
+                wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            ),
+            entry(
+                2,
+                wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+            ),
+        ];
+        if medium == MediumDetail::Front {
+            entries.extend([
+                texture_entry(3, filtered, D3),
+                texture_entry(4, texel, D2),
+                texture_entry(5, texel, D2),
+            ]);
+        }
+        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Transparent medium BGL"),
+            entries: &entries,
+        })
+    }
+
     fn pipeline_layout(
         device: &wgpu::Device,
         scene: &wgpu::BindGroupLayout,
@@ -909,17 +971,24 @@ impl TransparentPass {
     }
 
     fn set_shadows(&mut self, device: &wgpu::Device, shadows: ShadowSource) {
+        self.shadows = Some(shadows);
+        self.compose(device);
+    }
+
+    /// The program and its layout, by how its layers are lit, shadowed and
+    /// seen through the medium.
+    fn compose(&mut self, device: &wgpu::Device) {
         self.pipeline_layout = Self::pipeline_layout(
             device,
             &self.bind_group_layout_0,
             &self.bind_group_layout_1,
             Some(&self.medium_layout),
-            Some(&shadows),
+            self.shadows.as_ref(),
         );
-        self.shadows = Some(shadows);
         self.program = shadowed_program(
             self.surface_shadows(),
             self.lamp_model(),
+            self.medium_detail(),
             self.material_binding,
         );
     }
@@ -947,10 +1016,27 @@ impl TransparentPass {
         }
     }
 
+    /// How its layers find the medium in front of them.
+    pub fn medium_detail(&self) -> MediumDetail {
+        match self.front {
+            Some(_) => MediumDetail::Front,
+            None => MediumDetail::Grid,
+        }
+    }
+
     /// Composite each fragment through `media` at its own depth (over a
-    /// scene colour the media were already composited into).
-    pub fn with_media(mut self, media: Option<helio_frame_api::media::MediaResources>) -> Self {
+    /// scene colour the media were already composited into), the detailed ones
+    /// as `front` holds them where the device has room for it.
+    pub fn with_media(
+        mut self,
+        device: &wgpu::Device,
+        media: Option<helio_frame_api::media::MediaResources>,
+        front: Option<helio_frame_api::media::MediaFront>,
+    ) -> Self {
         self.media = media;
+        self.front = front.filter(|_| media.is_some() && Self::front_fits(device));
+        self.medium_layout = Self::medium_layout(device, self.medium_detail());
+        self.compose(device);
         self
     }
 
@@ -1455,6 +1541,10 @@ impl RenderPass for TransparentPass {
         if let Some(media) = self.media {
             reads.extend([media.grid, media.parameters]);
         }
+        if let Some(front) = self.front {
+            reads.extend([front.light, front.reach]);
+            reads.extend(front.soft);
+        }
         reads.extend([
             helio_frame_api::gbuffer::DEPTH,
             helio_light_api::LIGHT_ZBINS,
@@ -1513,6 +1603,12 @@ impl RenderPass for TransparentPass {
         if let Some(media) = self.media {
             builder.read(media.grid);
             builder.read(media.parameters);
+        }
+        if let Some(front) = self.front {
+            for name in [Some(front.light), Some(front.reach), front.soft] {
+                name.into_iter()
+                    .for_each(|name| builder.read_optional(name));
+            }
         }
         builder.read(helio_frame_api::gbuffer::DEPTH);
         builder.read(helio_light_api::LIGHT_ZBINS);
@@ -1765,21 +1861,18 @@ impl TransparentPass {
                 &(reversed, second),
                 || format!("Transparent back faces (reversed {reversed}, second {second})"),
                 move |device| {
+                    // No layer is shaded: nothing is lit.
+                    let (shadows, lamps) = (SurfaceShadows::None, ForwardLampModel::Point);
                     let source = helio_mats::radiant::compose_program(
                         &template,
-                        shading_program(),
+                        &shadowed_program(shadows, lamps, MediumDetail::Grid, material_binding),
                         "",
-                        // No fragment stage: nothing is lit.
-                        &program_snippets(SurfaceShadows::None, ForwardLampModel::Point),
+                        &program_snippets(shadows, lamps),
                         material_binding,
                         helio_mats::ProgramRole::Shading,
                     );
-                    // Runtime-generated WGSL: no source file to watch.
-                    #[allow(clippy::disallowed_methods)]
-                    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                        label: Some("Transparent back faces"),
-                        source: wgpu::ShaderSource::Wgsl(source.into()),
-                    });
+                    let module =
+                        helio_core::shader::module(device, "Transparent back faces", &source);
                     helio_core::shader::create_render_pipeline_deferred(
                         device,
                         wgpu::RenderPipelineDescriptor {
@@ -2157,13 +2250,21 @@ impl TransparentPass {
 
         // The medium belongs to its producer; retain only borrowed GPU handles
         // in this derived binding cache. Without one, a zero-range bypass.
-        let medium_view = self
-            .media
-            .and_then(|media| {
+        let view = |name: Option<&'static str>, stand_in| {
+            name.and_then(|name| {
                 ctx.registry
-                    .get::<&wgpu::TextureView>(helio_core::ResourceKey::new(media.grid))
+                    .get::<&wgpu::TextureView>(helio_core::ResourceKey::new(name))
             })
-            .unwrap_or(&self.medium_fallback);
+            .unwrap_or(stand_in)
+            .clone()
+        };
+        let front = self.front;
+        let medium_views = [
+            view(self.media.map(|media| media.grid), &self.medium_fallback),
+            view(front.and_then(|front| front.soft), &self.medium_fallback),
+            view(front.map(|front| front.light), &self.no_front),
+            view(front.map(|front| front.reach), &self.no_front),
+        ];
         let medium_parameters = self
             .media
             .and_then(|media| {
@@ -2171,25 +2272,26 @@ impl TransparentPass {
                     .get::<&wgpu::Buffer>(helio_core::ResourceKey::new(media.parameters))
             })
             .unwrap_or(&self.medium_fallback_parameters);
-        let medium_key = (medium_view.clone(), medium_parameters.clone());
+        let medium_key = (medium_views, medium_parameters.clone());
         if self.medium_key.as_ref() != Some(&medium_key) {
+            let bind = |binding, resource| wgpu::BindGroupEntry { binding, resource };
+            let [grid, in_front @ ..] = &medium_key.0;
+            let mut entries = vec![
+                bind(0, wgpu::BindingResource::TextureView(grid)),
+                bind(1, wgpu::BindingResource::Sampler(&self.medium_sampler)),
+                bind(2, medium_parameters.as_entire_binding()),
+            ];
+            if front.is_some() {
+                entries.extend(
+                    (3..)
+                        .zip(in_front)
+                        .map(|(b, view)| bind(b, wgpu::BindingResource::TextureView(view))),
+                );
+            }
             self.medium_group = Some(ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("Transparent medium"),
                 layout: &self.medium_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(medium_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(&self.medium_sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: medium_parameters.as_entire_binding(),
-                    },
-                ],
+                entries: &entries,
             }));
             self.medium_key = Some(medium_key);
         }
@@ -2401,14 +2503,7 @@ impl TransparentPass {
                     material_binding,
                     role,
                 );
-                // Runtime-generated WGSL (template + material graph + webgpu
-                // fixups): there is no source file to watch, so it cannot go
-                // through `helio_core::shader::module`'s registered path.
-                #[allow(clippy::disallowed_methods)]
-                let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("Transparent Shader"),
-                    source: wgpu::ShaderSource::Wgsl(source.into()),
-                });
+                let module = helio_core::shader::module(device, "Transparent Shader", &source);
                 let additive = wgpu::BlendState {
                     color: wgpu::BlendComponent {
                         src_factor: wgpu::BlendFactor::One,
