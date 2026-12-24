@@ -217,9 +217,8 @@ mod tests {
     /// turns its texture over, and an opaque section between them.
     #[test]
     fn each_cut_out_section_gets_the_micromaps_of_its_own_texture() {
-        let dir = std::env::temp_dir().join(format!("cut_out_micromaps_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("half_leaf.png");
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("half_leaf.png");
         // Leaf on the left.
         image::RgbaImage::from_fn(64, 64, |x, _| {
             image::Rgba([40, 160, 40, if x < 32 { 255 } else { 0 }])
@@ -277,6 +276,5 @@ mod tests {
             indices,
             [Some(vec![leaf, hole]), None, Some(vec![hole, leaf])]
         );
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

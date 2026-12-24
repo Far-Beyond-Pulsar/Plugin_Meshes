@@ -55,7 +55,7 @@ impl Triangles {
 
     /// The texture coordinates of each triangle.
     fn uvs(&self) -> impl Iterator<Item = [[f32; 2]; 3]> + '_ {
-        self.indices.chunks_exact(3).map(|t| {
+        self.indices.as_chunks::<3>().0.iter().map(|t| {
             std::array::from_fn(|k| {
                 let corner = self.corners[t[k] as usize];
                 [corner[3], corner[4]]
@@ -196,8 +196,10 @@ fn tree_file(path: &str) -> Tree {
     let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("{path}: {e}"));
     let words = |at: usize, n: usize| -> Vec<u32> {
         bytes[at..at + 4 * n]
-            .chunks_exact(4)
-            .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+            .as_chunks()
+            .0
+            .iter()
+            .map(|w| u32::from_le_bytes(*w))
             .collect()
     };
     let head: Vec<usize> = words(0, 5).into_iter().map(|w| w as usize).collect();
@@ -209,7 +211,9 @@ fn tree_file(path: &str) -> Tree {
         at += 4 * indices;
         Triangles {
             corners: c
-                .chunks_exact(5)
+                .as_chunks::<5>()
+                .0
+                .iter()
                 .map(|c| std::array::from_fn(|k| f32::from_bits(c[k])))
                 .collect(),
             indices: i,
