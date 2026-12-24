@@ -94,6 +94,12 @@ fn least(v: vec4<f32>) -> f32 {
     return min(min(v.x, v.y), min(v.z, v.w));
 }
 
+fn nearest(z: vec4<f32>) -> f32 {
+    return helio_depth_nearest(helio_depth_nearest(z.x, z.y), helio_depth_nearest(z.z, z.w));
+}
+
+// (Both axes at once: the DirectX compiler FXC rejects a loop that writes a
+// vector by index.)
 fn bound_rect(b: VgBound, vp: mat4x4<f32>) -> VgRect {
     var out: VgRect;
     out.ok = false;
@@ -108,22 +114,21 @@ fn bound_rect(b: VgBound, vp: mat4x4<f32>) -> VgRect {
         // off-centre projection adds a multiple of w to clip.xy: it only
         // shifts the result.
         let f = length(forward);
-        for (var i = 0; i < 2; i++) {
-            let row = vec3<f32>(vp[0][i], vp[1][i], vp[2][i]);
-            if f <= 1.0e-6 {
-                let k = b.r * length(row);
-                lo[i] = (clip[i] - k) / clip.w;
-                hi[i] = (clip[i] + k) / clip.w;
-                continue;
-            }
-            let shift = dot(row, forward) / (f * f);
-            let k = max(length(row - forward * shift), 1.0e-20);
+        let across = vec3<f32>(vp[0][0], vp[1][0], vp[2][0]);
+        let up = vec3<f32>(vp[0][1], vp[1][1], vp[2][1]);
+        if f <= 1.0e-6 {
+            let k = b.r * vec2<f32>(length(across), length(up));
+            lo = (clip.xy - k) / clip.w;
+            hi = (clip.xy + k) / clip.w;
+        } else {
+            let shift = vec2<f32>(dot(across, forward), dot(up, forward)) / (f * f);
+            let k = max(vec2<f32>(length(across - forward * shift.x), length(up - forward * shift.y)), vec2<f32>(1.0e-20));
             let d = clip.w / f;
-            let s = (clip[i] - shift * clip.w) / k;
+            let s = (clip.xy - shift * clip.w) / k;
             let den = d * d - b.r * b.r;
-            let root = b.r * sqrt(max(s * s + den, 0.0));
-            lo[i] = (s * d - root) / den * (k / f) + shift;
-            hi[i] = (s * d + root) / den * (k / f) + shift;
+            let root = b.r * sqrt(max(s * s + den, vec2<f32>(0.0)));
+            lo = (s * d - root) / den * (k / f) + shift;
+            hi = (s * d + root) / den * (k / f) + shift;
         }
         let near = clip - vp * vec4<f32>(forward * (b.r / max(f, 1.0e-20)), 0.0);
         out.near_z = near.z / near.w;
@@ -142,10 +147,7 @@ fn bound_rect(b: VgBound, vp: mat4x4<f32>) -> VgRect {
         hi = vec2<f32>(-least(min(-xa, -xb)), -least(min(-ya, -yb)));
         let za = face_corners(clip.z - z.z, x.z, y.z) * wa;
         let zb = face_corners(clip.z + z.z, x.z, y.z) * wb;
-        out.near_z = za.x;
-        for (var i = 0u; i < 4u; i++) {
-            out.near_z = helio_depth_nearest(out.near_z, helio_depth_nearest(za[i], zb[i]));
-        }
+        out.near_z = helio_depth_nearest(nearest(za), nearest(zb));
     }
     out.near_z = clamp(out.near_z, 0.0, 1.0);
     if any(hi < vec2<f32>(-1.0)) || any(lo > vec2<f32>(1.0)) { return out; }
