@@ -1854,10 +1854,11 @@ fn a_proxy_instance_is_traced_by_its_face() {
 }
 
 /// A mesh traced through a simplified copy (`RayInstance::copy_error`): a ray
-/// from the drawn surface, which lies up to the error under the copy or over
-/// it, does not meet the copy there, whatever the instance's scale; it meets
-/// what stands further on, and the copy itself from further away than its
-/// error.
+/// from the drawn surface, which lies up to the error under the copy, does not
+/// meet the copy there, whatever the instance's scale; it meets what stands
+/// further on, and the copy itself from further away than its error. A ray that
+/// goes down onto the copy meets it however near it starts: the foot of a wall
+/// is that near the floor, and its light does not come from under it.
 #[test]
 fn a_ray_does_not_meet_the_copy_of_the_surface_it_leaves() {
     let Some(gpu) = gpu() else { return };
@@ -1895,7 +1896,8 @@ fn a_ray_does_not_meet_the_copy_of_the_surface_it_leaves() {
     let way = |height: f32| Some(height / up.z);
     let cases = [
         (from(0.0, -0.01, up), None),
-        (from(0.0, 0.01, down), None),
+        (from(0.0, 0.01, down), way(0.01)),
+        (from(100.0, 0.01, down), way(0.01)),
         (from(0.0, -0.05, up), way(0.05)),
         (from(100.0, -0.01, up), way(1.01)),
         (from(200.0, -0.01, up), way(0.01)),

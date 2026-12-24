@@ -498,9 +498,11 @@ fn fs_main(input: VertexOutput) -> TransparentOutput {
     // this place.
     let lobe = bsdf_specular_reflectance(NoV, roughness * roughness, f0);
     let R = reflect(-V, N);
-    var environment = surface_sky(from_camera, R, specular_lobe_bands(roughness),
-        globals.ambient_color.rgb * globals.ambient_intensity, true);
-    environment = environment * surroundings.share + surroundings.excess;
+    var environment = surroundings.excess;
+    if any(surroundings.share > vec3<f32>(0.0)) {
+        environment += surroundings.share * surface_sky(from_camera, R, specular_lobe_bands(roughness),
+            globals.ambient_color.rgb * globals.ambient_intensity, true);
+    }
     // The body: diffuse reflection of what does not pass through.
     let body = (1.0 - transmits) * (Lo.diffuse + s.albedo.rgb * (1.0 - metallic) * ambient);
     var radiance = body + Lo.specular + lobe * environment * s.ao + s.emissive;
