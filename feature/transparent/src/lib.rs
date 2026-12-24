@@ -528,6 +528,7 @@ impl TransparentPass {
             self.surface_shadows(),
             self.lamp_model(),
             self.surrounding_light(),
+            self.medium_detail(),
             self.material_binding,
         );
         self

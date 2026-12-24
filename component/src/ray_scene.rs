@@ -2446,7 +2446,7 @@ impl WorldRayScene {
                 self.shades_revision += 1;
             }
             self.shades_for = wanted_for;
-            let mut seen = HashSet::new();
+            let mut seen = HashSet::default();
             let held = self.shades.clone();
             self.shades_wanted = self
                 .ray_sets
