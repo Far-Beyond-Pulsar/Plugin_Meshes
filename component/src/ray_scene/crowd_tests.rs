@@ -66,7 +66,7 @@ impl Stage {
         }];
         let mut stage = Self {
             skins: SkinCache::new(device.clone()),
-            rays: WorldRayScene::new(device.clone(), queue.clone())?,
+            rays: WorldRayScene::new(device.clone(), queue.clone(), PlantCards::default())?,
             material: world.spawn(),
             asset: Arc::new(asset),
             stats: helio_core::FrameStats::new(&device),
