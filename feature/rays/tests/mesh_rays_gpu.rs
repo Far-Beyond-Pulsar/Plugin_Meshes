@@ -383,7 +383,8 @@ fn scene(gpu: &Gpu, quads: &[Quad]) -> Scene {
 /// texture table.
 struct Materials {
     rows: wgpu::Buffer,
-    textures: Option<(wgpu::Buffer, wgpu::TextureView, wgpu::Sampler)>,
+    /// The rows' texture words, the table's entries, the texture at every slot, its sampler.
+    textures: Option<(wgpu::Buffer, wgpu::Buffer, wgpu::TextureView, wgpu::Sampler)>,
     stand_in: helio_mats::MaterialStandIn,
 }
 
@@ -392,7 +393,7 @@ impl Materials {
     fn views(&self, gpu: &Gpu) -> Vec<&wgpu::TextureView> {
         let binding = helio_mats::MaterialBindingConfig::for_device(&gpu.device);
         match &self.textures {
-            Some((_, view, _)) => vec![view; binding.max_textures],
+            Some((_, _, view, _)) => vec![view; binding.max_textures],
             None => Vec::new(),
         }
     }
@@ -402,13 +403,11 @@ impl Materials {
         views: &'a [&'a wgpu::TextureView],
     ) -> (&'a wgpu::Buffer, helio_mats::MaterialTextureBindings<'a>) {
         let textures = match &self.textures {
-            Some((metadata, _, sampler)) => helio_mats::MaterialTextureBindings {
+            Some((metadata, entries, _, sampler)) => helio_mats::MaterialTextureBindings {
                 material_textures: metadata,
                 texture_views: views,
                 sampler,
-                // Every slot of the test's table is the same texture, so the stand-in's entries
-                // (every handle the fallback, slot 0) read what the identity would.
-                entries: self.stand_in.textures().entries,
+                entries,
                 graph_textures: self.stand_in.textures().graph_textures,
                 // The shaders under test do not read it back: the stand-in's.
                 demand: self.stand_in.textures().demand,
@@ -571,6 +570,14 @@ fn textured_materials(
             contents: bytemuck::cast_slice(&metadata),
             usage: wgpu::BufferUsages::STORAGE,
         });
+    // Handle 0 is the texture at slot 1: slot 0 stands for a texture whose texels are not here.
+    let entries = gpu
+        .device
+        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("texture entries"),
+            contents: bytemuck::cast_slice(&[1u32, 0]),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
     let sampler = gpu.device.create_sampler(&wgpu::SamplerDescriptor {
         address_mode_u: wgpu::AddressMode::Repeat,
         address_mode_v: wgpu::AddressMode::Repeat,
@@ -579,7 +586,7 @@ fn textured_materials(
         mipmap_filter: wgpu::MipmapFilterMode::Linear,
         ..Default::default()
     });
-    table.textures = Some((metadata, texture.create_view(&Default::default()), sampler));
+    table.textures = Some((metadata, entries, texture.create_view(&Default::default()), sampler));
     table
 }
 
