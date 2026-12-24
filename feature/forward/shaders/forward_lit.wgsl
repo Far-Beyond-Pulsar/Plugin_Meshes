@@ -3,6 +3,12 @@
 //!use light_list
 //!use light_zbins
 //!use sun_occlusion
+//!use frame_sky
+//!use light_incidence
+//!use light_shapes
+//!use light_ltc
+//!use sun_transmittance
+//!use light_forward_lamp
 //!use light_forward
 //!use light_visibility
 //!use specular_aa
@@ -30,14 +36,10 @@ struct Globals {
     light_count:       u32,
     ambient_intensity: f32,
     ambient_color:     vec4<f32>,
-    num_tiles_x:       u32,
-    num_tiles_y:       u32,
     screen_width:      f32,
     screen_height:     f32,
-    _pad0: u32,
     time: f32, // RADIANT_GLOBALS_TIME: seconds since start, for graph time nodes
-    _pad1: u32,
-    _pad2: u32,
+    _pad: u32,
 }
 
 @group(0) @binding(0) var<storage, read> cameras: array<Camera, 2>;
@@ -56,6 +58,14 @@ struct Globals {
 // the vertex stage: the fragment stage has no storage buffer left at baseline
 // WebGPU's limit of 8.
 @group(0) @binding(11) var<storage, read> mesh_cut_away: array<MeshCutAway>;
+// The air a directional light crosses (zeroed without a sky), and what the
+// lights' forward evaluation reads (`helio_light_api::ForwardLamps`).
+@group(0) @binding(12) var<uniform> sky_frame: SkyFrame;
+@group(0) @binding(13) var ies_textures: texture_2d_array<f32>;
+@group(0) @binding(14) var ies_sampler: sampler;
+@group(0) @binding(15) var ltc_table: texture_2d<f32>;
+@group(0) @binding(16) var sun_transmittance_map: texture_2d<f32>;
+@group(0) @binding(17) var<uniform> sun_transmittance_frame: SunTransmittanceFrame;
 
 // The draw's instances can be cut away (`helio_mesh_api::RASTER_FLAG_CUT_AWAY`
 // of its segment).
@@ -100,11 +110,11 @@ fn decode_snorm8x4(packed: u32) -> vec3<f32> {
 // `slot` is per-instance vertex data, which every backend offsets by the
 // indirect draw's `first_instance` (`helio_mesh_api::draw_slots`).
 @vertex
-fn vs_main(v: Vertex, @location(15) slot: u32, @builtin(vertex_index) vertex_index: u32) -> VertexOutput {
+fn vs_main(v: Vertex, @location(15) slot: u32, @location(14) pool_vertex: u32) -> VertexOutput {
     let inst       = instance_data[compacted_indices[slot]];
     // A skinned instance's vertex from the skin cache; a rigid one's as it is.
     let skinned = mesh_skinned_vertex(
-        inst, vertex_index, v.position, decode_snorm8x4(v.normal), decode_snorm8x4(v.tangent));
+        inst, pool_vertex, v.position, decode_snorm8x4(v.normal), decode_snorm8x4(v.tangent));
     let local_position = skinned.position;
     let local_normal = skinned.normal;
     let local_tangent = skinned.tangent;
@@ -196,16 +206,14 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let emissive = surface.emissive;
     let ao = surface.ao;
 
-    var Lo = vec3<f32>(0.0);
-
     // The lights of the pixel's tile (the lights' forward function).
-    Lo += light_forward(
-        input.clip_position.xy, globals.num_tiles_x, input.world_position,
+    let lit = light_forward(
+        input.clip_position.xy, input.world_position,
         N, V, F0, albedo, roughness, metallic,
     );
 
     let ambient = globals.ambient_color.rgb * globals.ambient_intensity * albedo * ao;
-    let color = Lo + ambient + emissive;
+    let color = lit.diffuse + lit.specular + ambient + emissive;
 
     return vec4<f32>(color, alpha);
 }

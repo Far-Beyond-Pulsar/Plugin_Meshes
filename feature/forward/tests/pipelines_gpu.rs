@@ -6,7 +6,7 @@
 
 use helio_mats::{MaterialBindingConfig, MaterialBindingMode, ProgramRole, RadiantTemplateRegistry};
 use helio_pass_forward_lit::{
-    material_layout_entries, scene_layout_entries, FORWARD_PROGRAM, FORWARD_PROGRAM_SNIPPETS,
+    forward_program_snippets, material_layout_entries, scene_layout_entries, FORWARD_PROGRAM,
 };
 
 fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
@@ -44,7 +44,7 @@ fn both_roles_create_their_pipelines_at_baseline_limits() {
             template,
             FORWARD_PROGRAM,
             "",
-            &FORWARD_PROGRAM_SNIPPETS,
+            &forward_program_snippets(),
             config,
             role,
         );
@@ -73,6 +73,7 @@ fn both_roles_create_their_pipelines_at_baseline_limits() {
                         attributes: &helio_mesh_api::PackedVertex::ATTRIBUTES,
                     }),
                     Some(helio_mesh_api::DRAW_SLOT_LAYOUT),
+                    Some(helio_mesh_api::DRAW_VERTEX_LAYOUT),
                 ],
             },
             fragment: Some(wgpu::FragmentState {

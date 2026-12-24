@@ -37,6 +37,7 @@ gpu = [
     "dep:helio-vg-format",
     "dep:helio-vg-stream",
     "dep:helio-vg-build",
+    "dep:meshopt",
     "dep:helio-clade-format",
     "dep:asset_import",
     "dep:image",
@@ -87,6 +88,8 @@ helio-pass-vg = { workspace = true, optional = true }
 helio-vg-format = { workspace = true, optional = true }
 helio-vg-stream = { workspace = true, optional = true }
 helio-vg-build = { workspace = true, optional = true }
+# The simpler levels of an imported skinned mesh (`import::simpler`).
+meshopt = { version = "=0.7.0", optional = true }
 # Clade: the cooked file (read by the store) and, preparing, the cook (`clade_prepare`).
 helio-clade-format = { workspace = true, optional = true }
 helio-clade-build = { workspace = true, optional = true }

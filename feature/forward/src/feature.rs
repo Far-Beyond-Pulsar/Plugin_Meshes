@@ -30,6 +30,7 @@ impl Feature for ForwardDrawers {
         registrar.consumes(helio_light_api::SCENE_LIGHTS);
         registrar.consumes(helio_mesh_api::SKIN_CACHE_ROWS);
         registrar.consumes(helio_mesh_api::SKIN_CACHE);
+        registrar.consumes(helio_mesh_api::MESH_POOL_VERTICES);
         registrar.consumes(helio_mesh_api::MESH_CUT_AWAY);
         registrar.node(
             pass_node(
@@ -42,7 +43,8 @@ impl Feature for ForwardDrawers {
                         return Ok(());
                     }
                     let mut pass = ForwardLitPass::new(build.env.device, build.env.scene_format())
-                        .with_specular_aa(specular_aa(build.env));
+                        .with_specular_aa(specular_aa(build.env))
+                        .with_lamps(helio_light_api::ForwardLamps::of(build.env));
                     pass.render_all_opaque = true;
                     pass.view = helio_frame_api::view::view_of(build.env);
                     build.graph.add_pass(Box::new(pass));

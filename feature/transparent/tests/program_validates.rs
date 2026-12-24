@@ -1,9 +1,10 @@
 //! The transparent drawer's programs as the pass compiles them (its program
 //! with the media composite, every built-in surface template and the demo's
 //! custom ones, with and without a material graph, both binding tiers, the
-//! shading and feedback roles, unshadowed, with shadow maps and traced), and the composite and blur
-//! programs, validate with naga.
+//! shading and feedback roles, unshadowed, with shadow maps and traced, lit in full and as points), and
+//! the composite and blur programs, validate with naga.
 
+use helio_light_api::ForwardLampModel;
 use helio_mats::{ProgramRole, RadiantTemplateRegistry};
 use helio_pass_transparent::{program_snippets, shadowed_program, SurfaceShadows};
 
@@ -32,12 +33,14 @@ fn the_transparent_program_composes_with_every_template_and_validates() {
     ] {
         registry.register_str(name, source.to_string());
     }
-    for shadows in [
-        SurfaceShadows::None,
-        SurfaceShadows::Maps,
-        SurfaceShadows::Rays,
+    for (shadows, lamps) in [
+        (SurfaceShadows::None, ForwardLampModel::Point),
+        (SurfaceShadows::None, ForwardLampModel::Full),
+        (SurfaceShadows::Maps, ForwardLampModel::Point),
+        (SurfaceShadows::Maps, ForwardLampModel::Full),
+        (SurfaceShadows::Rays, ForwardLampModel::Full),
     ] {
-        let snippets = program_snippets(shadows);
+        let snippets = program_snippets(shadows, lamps);
         for role in [ProgramRole::Shading, ProgramRole::Feedback] {
             for class in registry.keys() {
                 let template = registry.get(class).unwrap();
@@ -55,7 +58,7 @@ fn the_transparent_program_composes_with_every_template_and_validates() {
                         };
                         let source = helio_mats::compose_program(
                             template,
-                            &shadowed_program(shadows, binding),
+                            &shadowed_program(shadows, lamps, binding),
                             graph,
                             &snippets,
                             binding,
@@ -63,7 +66,7 @@ fn the_transparent_program_composes_with_every_template_and_validates() {
                         );
                         validate(
                             &format!(
-                                "transparent {role:?} / {} shadows {shadows:?} graph {} {mode:?}",
+                                "transparent {role:?} / {} shadows {shadows:?} lamps {lamps:?} graph {} {mode:?}",
                                 template.name,
                                 !graph.is_empty()
                             ),

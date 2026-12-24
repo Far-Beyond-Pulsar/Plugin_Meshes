@@ -4,6 +4,8 @@ pub use feature::ForwardDrawers;
 use bytemuck::{Pod, Zeroable};
 use helio_core::graph::{ResourceBuilder, ResourceSize};
 use helio_core::{PassContext, PrepareContext, RenderPass, Result as HelioResult};
+use helio_frame_api::lighting::sky::{SKY_FRAME, SKY_FRAME_BYTES};
+use helio_light_api::{BoundLamps, ForwardLampModel, ForwardLamps};
 use helio_mats::radiant::RadiantShaderKey;
 
 /// The meshes' forward program (`shaders/forward_lit.wgsl`): the vertex
@@ -12,20 +14,28 @@ use helio_mats::radiant::RadiantShaderKey;
 pub const FORWARD_PROGRAM: &str = include_str!("../shaders/forward_lit.wgsl");
 
 /// The snippets [`FORWARD_PROGRAM`] composes with: the meshes' draw rows and
-/// skin cache, the lights' list and forward function, and the frame's BSDF.
-pub const FORWARD_PROGRAM_SNIPPETS: [helio_core::shader::ShaderSnippet; 9] = [
-    helio_mesh_api::DRAW_ROWS_SNIPPET,
-    helio_mesh_api::SKINNING_SNIPPET,
-    helio_frame_api::rays::stream::SNIPPET,
-    helio_light_api::LIGHT_LIST_SNIPPET,
-    helio_light_api::LIGHT_ZBINS_SNIPPET,
-    helio_light_api::SUN_OCCLUSION_SNIPPET,
-    helio_light_api::LIGHT_FORWARD_SNIPPET,
-    helio_light_api::LIGHT_UNSHADOWED_SNIPPET,
-    helio_frame_api::gbuffer::BSDF_SNIPPET,
-];
+/// skin cache, the lights' list and forward function, and the frame's BSDF and
+/// sky.
+pub fn forward_program_snippets() -> Vec<helio_core::shader::ShaderSnippet> {
+    let mut snippets = vec![
+        helio_mesh_api::DRAW_ROWS_SNIPPET,
+        helio_mesh_api::SKINNING_SNIPPET,
+        helio_frame_api::rays::stream::SNIPPET,
+        helio_light_api::LIGHT_LIST_SNIPPET,
+        helio_light_api::LIGHT_ZBINS_SNIPPET,
+        helio_light_api::SUN_OCCLUSION_SNIPPET,
+        helio_light_api::LIGHT_FORWARD_SNIPPET,
+        helio_light_api::LIGHT_UNSHADOWED_SNIPPET,
+        helio_frame_api::gbuffer::BSDF_SNIPPET,
+        helio_frame_api::lighting::sky::SKY_SNIPPET,
+    ];
+    snippets.extend(ForwardLampModel::Full.snippets());
+    snippets
+}
 
-const TILE_SIZE: u32 = 16;
+/// Where the lamps' bindings begin in the scene group: [`ForwardLamps`]'s,
+/// after the sky's frame.
+const LAMPS_FIRST_BINDING: u32 = 13;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -35,16 +45,12 @@ struct ForwardLitGlobals {
     light_count: u32,
     ambient_intensity: f32,
     ambient_color: [f32; 4],
-    num_tiles_x: u32,
-    num_tiles_y: u32,
     screen_width: f32,
     screen_height: f32,
-    _pad0: u32,
     /// The host-driven frame clock (`PrepareContext::time`): the
     /// shader-graph `time` node.
     time: f32,
-    _pad1: u32,
-    _pad2: u32,
+    _pad: u32,
 }
 
 type ForwardBindGroup0Key = (
@@ -59,6 +65,7 @@ type ForwardBindGroup0Key = (
     wgpu::Buffer,
     wgpu::Buffer,
     wgpu::Buffer,
+    Option<(wgpu::Buffer, BoundLamps)>,
 );
 
 pub struct ForwardLitPass {
@@ -96,6 +103,10 @@ pub struct ForwardLitPass {
     no_sun_maps: wgpu::TextureView,
     no_sun_pages: wgpu::Buffer,
     no_sun_frame: wgpu::Buffer,
+    /// Zeroed: no atmosphere.
+    no_sky: wgpu::Buffer,
+    /// What its lamps' evaluation reads (the shading pass).
+    lamps: ForwardLamps,
     bind_group_1: Option<wgpu::BindGroup>,
     /// What bind group 1 was made from: the texture table's version, the
     /// material rows' epoch and, for the feedback pass, the frame depth it
@@ -115,6 +126,12 @@ impl ForwardLitPass {
     /// Build the material pipelines with the host's specular anti-aliasing.
     pub fn with_specular_aa(mut self, specular_aa: helio_mats::SpecularAa) -> Self {
         self.specular_aa = specular_aa;
+        self
+    }
+
+    /// Light its surfaces with the graph's profiles and media.
+    pub fn with_lamps(mut self, lamps: ForwardLamps) -> Self {
+        self.lamps = lamps;
         self
     }
 
@@ -167,6 +184,12 @@ impl ForwardLitPass {
         let (no_sun_maps, no_sun_pages, no_sun_frame) =
             helio_light_api::sun_occlusion_stand_in(device);
         let no_zbins = helio_light_api::zbin_stand_in(device);
+        let no_sky = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ForwardLit: no sky"),
+            size: SKY_FRAME_BYTES,
+            usage: wgpu::BufferUsages::UNIFORM,
+            mapped_at_creation: false,
+        });
         // Zeroed: a box with no size.
         let no_cut_away = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("No cut-away boxes"),
@@ -198,6 +221,8 @@ impl ForwardLitPass {
             no_sun_maps,
             no_sun_pages,
             no_sun_frame,
+            no_sky,
+            lamps: Default::default(),
             surface_format,
             render_all_opaque: false,
             view: helio_core::ViewDescription::PRIMARY,
@@ -333,7 +358,7 @@ impl ForwardLitPass {
                     &template,
                     FORWARD_PROGRAM,
                     &graph_wgsl,
-                    &FORWARD_PROGRAM_SNIPPETS,
+                    &forward_program_snippets(),
                     material_binding,
                     role,
                 );
@@ -364,6 +389,7 @@ impl ForwardLitPass {
                                     attributes: &helio_mesh_api::PackedVertex::ATTRIBUTES,
                                 }),
                                 Some(helio_mesh_api::DRAW_SLOT_LAYOUT),
+                                Some(helio_mesh_api::DRAW_VERTEX_LAYOUT),
                             ],
                         },
                         fragment: Some(wgpu::FragmentState {
@@ -416,6 +442,7 @@ impl RenderPass for ForwardLitPass {
             helio_light_api::SCENE_LIGHTS.name(),
             helio_mesh_api::SKIN_CACHE_ROWS.name(),
             helio_mesh_api::SKIN_CACHE.name(),
+            helio_mesh_api::MESH_POOL_VERTICES.name(),
             helio_mesh_api::MESH_CUT_AWAY.name(),
         ];
         LIST
@@ -468,6 +495,8 @@ impl RenderPass for ForwardLitPass {
         builder.read_optional(helio_light_api::SUN_OCCLUSION_MAPS);
         builder.read_optional(helio_light_api::SUN_OCCLUSION_PAGES);
         builder.read_optional(helio_light_api::SUN_OCCLUSION_FRAME);
+        builder.read_optional(SKY_FRAME);
+        self.lamps.declare(builder);
         builder.read("object_batch");
         builder.read("culled_batch");
         builder.write_color_raw(
@@ -548,9 +577,6 @@ impl RenderPass for ForwardLitPass {
             ([0.1, 0.1, 0.15], 0.1)
         };
 
-        let num_tiles_x = ctx.width.div_ceil(TILE_SIZE);
-        let num_tiles_y = ctx.height.div_ceil(TILE_SIZE);
-
         // The lights' light list (its live rows).
         let scene_lights = ctx.scene_buffers.get(helio_light_api::SCENE_LIGHTS.key());
         let light_count = scene_lights.map_or(0, |lights| lights.row_capacity());
@@ -561,14 +587,10 @@ impl RenderPass for ForwardLitPass {
             light_count,
             ambient_intensity,
             ambient_color: [ambient_color[0], ambient_color[1], ambient_color[2], 1.0],
-            num_tiles_x,
-            num_tiles_y,
             screen_width: ctx.width as f32,
             screen_height: ctx.height as f32,
-            _pad0: 0,
             time: ctx.time,
-            _pad1: 0,
-            _pad2: 0,
+            _pad: 0,
         };
         ctx.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
         Ok(())
@@ -701,6 +723,14 @@ impl RenderPass for ForwardLitPass {
             skin_buffer.clone(),
             palette_buffer.clone(),
             cut_away_buffer.clone(),
+            (!feedback).then(|| {
+                let sky = ctx
+                    .registry
+                    .buffer_binding(SKY_FRAME)
+                    .unwrap_or(&self.no_sky)
+                    .clone();
+                (sky, self.lamps.bound(ctx))
+            }),
         );
         if self.bind_group_0_key.as_ref() != Some(&bg0_key) {
             // Without the lights' binning (no lights installed) every tile
@@ -764,6 +794,13 @@ impl RenderPass for ForwardLitPass {
                     resource: cut_away_buffer.as_entire_binding(),
                 },
             ]);
+            if let Some((sky, lamps)) = &bg0_key.11 {
+                entries.push(wgpu::BindGroupEntry {
+                    binding: 12,
+                    resource: sky.as_entire_binding(),
+                });
+                entries.extend(lamps.entries(LAMPS_FIRST_BINDING));
+            }
             self.bind_group_0 = Some(ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("ForwardLit BG 0"),
                 layout: &self.bind_group_layout_0,
@@ -831,6 +868,7 @@ impl RenderPass for ForwardLitPass {
                 helio_mesh_api::DrawSlots::len_of(culled.compacted_indices.size(), 4),
             )
             .clone();
+        let numbers = helio_mesh_api::draw_vertices(ctx.scene_buffers, &slots).clone();
         let mut pass = ctx.render_cmds().unwrap();
         pass.set_bind_group(0, self.bind_group_0.as_ref().unwrap(), &[]);
         pass.set_bind_group(1, self.bind_group_1.as_ref().unwrap(), &[]);
@@ -847,6 +885,7 @@ impl RenderPass for ForwardLitPass {
         }
         pass.set_vertex_buffer(0, vertices.slice(..));
         pass.set_vertex_buffer(1, slots.slice(..));
+        pass.set_vertex_buffer(2, numbers.slice(..));
         pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
 
         // One draw per material segment of the bucket this pass renders (see
@@ -971,6 +1010,19 @@ pub fn scene_layout_entries(role: helio_mats::ProgramRole) -> Vec<wgpu::BindGrou
         storage_entry(10, Stage::VERTEX),
         storage_entry(11, Stage::VERTEX),
     ]);
+    if role == helio_mats::ProgramRole::Shading {
+        entries.push(wgpu::BindGroupLayoutEntry {
+            binding: 12,
+            visibility: Stage::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: wgpu::BufferSize::new(SKY_FRAME_BYTES),
+            },
+            count: None,
+        });
+        entries.extend(ForwardLamps::layout_entries(LAMPS_FIRST_BINDING));
+    }
     entries
 }
 

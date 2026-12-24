@@ -14,7 +14,8 @@ use helio_core::{
     ResourceKey, SceneBufferProjection, SceneInput, TlasInstanceInput, TlasManager,
 };
 use helio_light_api::{
-    GpuLight, LightType, LIGHT_ZBINS_COUNT, LIGHT_ZBIN_BINS_OFFSET, LIGHT_ZBIN_PREFIX_WORDS,
+    ForwardLampModel, GpuLight, LightType, LIGHT_ZBINS_COUNT, LIGHT_ZBIN_BINS_OFFSET,
+    LIGHT_ZBIN_PREFIX_WORDS,
 };
 use helio_mesh_api::{
     OccluderAlpha, RayInstance, RayOccluders, MESH_INDICES, MESH_VERTICES, RAY_INSTANCES,
@@ -39,6 +40,7 @@ fn program(binding: helio_mats::MaterialBindingConfig) -> String {
 //!use light_list
 //!use light_zbins
 //!use sun_occlusion
+//!use light_forward_lamp
 //!use light_forward
 //!use light_visibility
 //!use light_rays
@@ -53,7 +55,7 @@ struct Globals {{ shadow_rays: u32 }}
 @group(0) @binding(6) var<storage, read> sun_occlusion_pages: array<u32>;
 @group(0) @binding(7) var<storage, read_write> result: array<vec4<f32>>;
 @compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
-    let lit = light_forward_split(vec2<f32>(id.xy) + 0.5, 1u, vec3<f32>({x:?}, {y:?}, {z:?}),
+    let lit = light_forward(vec2<f32>(id.xy) + 0.5, vec3<f32>({x:?}, {y:?}, {z:?}),
         vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(0.04), vec3<f32>(0.5), 0.6, 0.0);
     let at = 2u * (id.y * {SIDE}u + id.x);
     result[at] = vec4<f32>(lit.diffuse, 0.0);
@@ -319,7 +321,7 @@ fn light(
         "traced lights",
         &*program(binding),
         &[
-            program_snippets(SurfaceShadows::Rays),
+            program_snippets(SurfaceShadows::Rays, ForwardLampModel::Point),
             vec![helio_frame_api::gbuffer::SURFACE_SNIPPET],
         ]
         .concat(),

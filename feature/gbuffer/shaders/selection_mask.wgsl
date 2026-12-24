@@ -29,11 +29,11 @@ struct VsOut {
 @vertex
 fn vs_main(
     @location(0) position: vec3<f32>,
-    @builtin(vertex_index) vertex_index: u32,
+    @location(14) pool_vertex: u32,
     @location(15) slot: u32,
 ) -> VsOut {
     let inst = instance_data[selected[slot].x];
-    let local_position = mesh_skinned_position(inst, position, vertex_index);
+    let local_position = mesh_skinned_position(inst, position, pool_vertex);
     let space = coordinate_spaces[instance_coordinate_space(inst.flags)];
     let world = space * (inst.transform * vec4<f32>(local_position, 1.0));
     let clip = cameras[0].proj * (cameras[0].view * world);
