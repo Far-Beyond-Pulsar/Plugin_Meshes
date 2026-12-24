@@ -510,8 +510,8 @@ pub struct MeshRayTracer {
     frame: wgpu::Buffer,
     inputs: BindGroupSlot,
     way: Option<Way>,
-    /// This frame's group 0 ([`Self::record`]; none: nothing was traced).
-    traced: Option<wgpu::BindGroup>,
+    /// Whether [`Self::record`] traced this frame (with `inputs`).
+    traced: bool,
     /// The scene's material table, by what it was made of.
     materials: Option<((wgpu::Buffer, wgpu::Buffer, u64), wgpu::BindGroup)>,
 }
@@ -564,7 +564,7 @@ impl MeshRayTracer {
             }),
             inputs: Default::default(),
             way: None,
-            traced: None,
+            traced: false,
             materials: None,
         }
     }
@@ -611,7 +611,7 @@ impl MeshRayTracer {
         scene: Option<MeshRayScene<'_>>,
         materials: Option<(&wgpu::Buffer, MaterialTextureBindings<'_>)>,
     ) {
-        self.traced = None;
+        self.traced = false;
         let Some(scene) = scene else {
             return;
         };
@@ -719,7 +719,7 @@ impl MeshRayTracer {
         pass.set_bind_group(1, Some(materials), &[]);
         pass.dispatch_workgroups_indirect(stream.header, 0);
         drop(pass);
-        self.traced = Some(group);
+        self.traced = true;
     }
 
     /// Records what the sheets on the way of this frame's nearest-hit rays
@@ -732,8 +732,10 @@ impl MeshRayTracer {
         cmds: &mut helio_core::CommandRecorder<'_>,
         surfaces: &wgpu::Buffer,
     ) {
-        let (RayClass::Nearest, Some(group), Some(way)) = (self.class, &self.traced, &self.way)
-        else {
+        if self.class != RayClass::Nearest || !self.traced {
+            return;
+        }
+        let (Some(group), Some(way)) = (self.inputs.held(), &self.way) else {
             return;
         };
         let (pipeline, layout) = &self.pipelines.way;
@@ -752,7 +754,7 @@ impl MeshRayTracer {
             label: Some("Mesh rays way"),
             timestamp_writes: None,
         });
-        pass.set_bind_group(0, Some(group), &[]);
+        pass.set_bind_group(0, Some(&group), &[]);
         pass.set_pipeline(&self.pipelines.way_groups.0);
         pass.set_bind_group(2, Some(&way.groups_group), &[]);
         pass.dispatch_workgroups(1, 1, 1);
