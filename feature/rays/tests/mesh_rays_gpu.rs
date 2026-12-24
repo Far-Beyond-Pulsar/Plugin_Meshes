@@ -1858,7 +1858,8 @@ fn a_proxy_instance_is_traced_by_its_face() {
 /// meet the copy there, whatever the instance's scale; it meets what stands
 /// further on, and the copy itself from further away than its error. A ray that
 /// goes down onto the copy meets it however near it starts: the foot of a wall
-/// is that near the floor, and its light does not come from under it.
+/// is that near the floor, and its light does not come from under it. A sheet
+/// is left from either side, so its copy is passed going down too.
 #[test]
 fn a_ray_does_not_meet_the_copy_of_the_surface_it_leaves() {
     let Some(gpu) = gpu() else { return };
@@ -1885,6 +1886,11 @@ fn a_ray_does_not_meet_the_copy_of_the_surface_it_leaves() {
             ),
             ..Default::default()
         },
+        // A leaf: a cut-out, there all over.
+        Quad {
+            flags: RAY_INSTANCE_MASKED | RAY_INSTANCE_TWO_SIDED,
+            ..copy(300.0, 1.0, 0.02)
+        },
     ];
     let scene = scene(gpu, &quads);
     let rows = [material(0.4, 0.0)];
@@ -1901,6 +1907,9 @@ fn a_ray_does_not_meet_the_copy_of_the_surface_it_leaves() {
         (from(0.0, -0.05, up), way(0.05)),
         (from(100.0, -0.01, up), way(1.01)),
         (from(200.0, -0.01, up), way(0.01)),
+        (from(300.0, -0.01, up), None),
+        (from(300.0, 0.01, down), None),
+        (from(300.0, 0.05, down), way(0.05)),
     ];
     let rays: Vec<SceneRay> = cases.iter().map(|(ray, _)| *ray).collect();
     for class in [RayClass::Nearest, RayClass::Occlusion] {
