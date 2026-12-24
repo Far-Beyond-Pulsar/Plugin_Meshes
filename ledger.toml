@@ -341,7 +341,7 @@ status = "verified"
 [[buffer]]
 key = "builtin_mesh_index"
 producers = ["MeshComponent", "SkeletalMeshComponent", "StaticMeshComponent"]
-consumers = ["helio-mesh-host", "helio-pass-cables", "helio-pass-forward-lit", "helio-pass-gbuffer", "helio-pass-mesh-rays", "helio-pass-ray-fog", "helio-pass-shadow", "helio-pass-shadow-matrix", "helio-pass-transparent", "meshes_component"]
+consumers = ["helio-mesh-api", "helio-mesh-host", "helio-pass-cables", "helio-pass-forward-lit", "helio-pass-gbuffer", "helio-pass-mesh-rays", "helio-pass-shadow", "helio-pass-transparent", "meshes_component"]
 owner = "helio_component (StaticMeshComponent pools); also declared by gbuffer's MeshComponent"
 disposition = "keep: same as builtin_mesh_vertex"
 target_contract = "Phase 2; 03-gpu-reflection-and-rendering.md"
@@ -351,7 +351,7 @@ status = "verified"
 [[buffer]]
 key = "builtin_mesh_vertex"
 producers = ["MeshComponent", "SkeletalMeshComponent", "StaticMeshComponent"]
-consumers = ["helio-mesh-host", "helio-pass-cables", "helio-pass-forward-lit", "helio-pass-gbuffer", "helio-pass-mesh-rays", "helio-pass-ray-fog", "helio-pass-shadow", "helio-pass-shadow-matrix", "helio-pass-transparent", "meshes_component"]
+consumers = ["helio-mesh-api", "helio-mesh-host", "helio-pass-cables", "helio-pass-forward-lit", "helio-pass-gbuffer", "helio-pass-mesh-rays", "helio-pass-shadow", "helio-pass-transparent", "meshes_component"]
 owner = "helio_component (StaticMeshComponent pools); also declared by gbuffer's MeshComponent"
 disposition = "keep: authored StaticMeshComponent pools are the canonical geometry; retire or merge the second, pass-owned producer"
 target_contract = "Phase 2; 03-gpu-reflection-and-rendering.md"
@@ -483,7 +483,7 @@ status = "verified"
 [[pass]]
 crate = "helio-pass-impostor"
 in_default_graph = false
-reads = ["classic_suppressed", "directional_lights"]
+reads = ["classic_suppressed", "directional_lights", "scene_lights"]
 owner = "helio-pass-impostor (the feature registers its own nodes)"
 disposition = "keep: draws far meshes from their atlases into the G-buffer, and bakes those atlases on the GPU for the assets being cooked (.agents/MESH_IMPOSTOR_PLAN.md)"
 target_contract = ".agents/MESH_IMPOSTOR_PLAN.md"
