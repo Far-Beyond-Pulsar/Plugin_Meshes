@@ -1381,6 +1381,7 @@ impl ImpostorHost {
         stats.add_named(named::IMPOSTOR_ATLASES_PENDING, pending);
         stats.add_named(named::IMPOSTOR_ATLASES_FAILED, failed);
         stats.add_named(named::IMPOSTOR_ATLAS_BYTES, bytes);
+        stats.add_named(named::IMPOSTOR_ATLAS_LIMIT_BYTES, self.bake.budget_bytes);
         stats.add_named(named::IMPOSTOR_ATLAS_LOAD_MS, took.as_millis() as u64);
     }
 
@@ -1840,6 +1841,7 @@ mod tests {
             bounds_min: -Vec3::ONE,
             bounds_max: Vec3::ONE,
             emissive: 0.0,
+            light_through: Default::default(),
         };
         Impostor {
             desc,
@@ -2107,6 +2109,7 @@ mod tests {
                     bounds_min: -Vec3::ONE,
                     bounds_max: Vec3::ONE,
                     emissive: 0.0,
+                    light_through: Default::default(),
                 },
                 levels: vec![std::array::from_fn(|_| vec![[1, 2, 3, 4]; 16])],
             })),

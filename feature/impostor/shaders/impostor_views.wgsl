@@ -26,8 +26,9 @@ struct ImpostorDesc {
     // The radiance the colour map's second layer is stored over; 0: the atlas
     // has no such layer, and the mesh gives off nothing.
     emissive: f32,
+    // `impostor_light_through`: 0, the light through is the colour's.
+    light_through: u32,
     _pad0: u32,
-    _pad1: u32,
 };
 
 // The material map's level for an atlas level `lod`.

@@ -39,6 +39,45 @@ pub const MAP_SURFACE: usize = 3;
 /// (the materials' largest share), so the stored 0 to 1 spans 0 to this.
 pub const TRANSMISSION_SCALE: f32 = 8.0;
 
+/// What the light an atlas's surfaces let through has beyond each texel's colour times its transmission, for an
+/// atlas whose materials give that light a colour of its own or a direction: a tint, and the share that follows the
+/// light's direction. One for the atlas; the amount is each texel's. Packed as the shaders read it
+/// (`impostor_light_through` of `//!use mesh_impostor_mean`): 0 is the plain light through, white and even.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LightThrough(u32);
+
+/// The largest tint a channel holds.
+const TINT_MAX: f32 = 4.0;
+
+impl LightThrough {
+    /// `tint` to [`TINT_MAX`] a channel, `directional` 0 to 1, each to the nearest step it is stored in.
+    pub fn new(tint: [f32; 3], directional: f32) -> Self {
+        let step = |v: f32, most: f32, least: f32| (v * most + 0.5).clamp(least, most) as u32;
+        // Never 0 in a channel, so that no value packs to the plain one; a tint of 1 is exact.
+        let [r, g, b] = tint.map(|c| step((c.max(0.0) / TINT_MAX).sqrt(), 254.0, 1.0));
+        Self(step(directional, 127.0, 0.0) | r << 7 | g << 15 | b << 23)
+    }
+
+    pub fn bits(self) -> u32 {
+        self.0
+    }
+
+    pub fn from_bits(bits: u32) -> Self {
+        Self(bits)
+    }
+
+    pub fn tint(self) -> [f32; 3] {
+        if self.0 == 0 {
+            return [1.0; 3];
+        }
+        [7, 15, 23].map(|at| (((self.0 >> at) & 255) as f32 / 254.0).powi(2) * TINT_MAX)
+    }
+
+    pub fn directional(self) -> f32 {
+        (self.0 & 127) as f32 / 127.0
+    }
+}
+
 /// The shape of an atlas.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ImpostorDesc {
@@ -60,6 +99,8 @@ pub struct ImpostorDesc {
     /// emission layer is stored over; 0 for a mesh that gives off none, whose
     /// atlas has no such layer.
     pub emissive: f32,
+    /// The hue and the direction of the light its surfaces let through.
+    pub light_through: LightThrough,
 }
 
 impl ImpostorDesc {
@@ -219,6 +260,7 @@ mod bounds_tests {
             bounds_min: Vec3::splat(-1.0),
             bounds_max: Vec3::splat(1.0),
             emissive: 0.0,
+            light_through: Default::default(),
         };
         let mut depth = vec![[128u8, 0, 0, 0]; desc.level_texels(0)];
         // View (1, 0): texels (2..4, 5) covered at depths 0 and 255.

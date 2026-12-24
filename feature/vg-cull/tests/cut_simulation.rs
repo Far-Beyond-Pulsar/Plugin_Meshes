@@ -242,7 +242,7 @@ fn tier_binning_rules() {
     // Close up: hardware, binned by triangle count.
     assert_eq!(
         choose_bin(&view(3.0), &auto, &c, &bounds_of(&c), VgMode::Auto, 2.0),
-        helio_pass_vg_cull::hw_bin_for_tris(c.tri_count())
+        helio_pass_vg_cull::hw_class(c.tri_count())
     );
     let big = dag.clusters.iter().find(|c| c.tri_count() == 128).unwrap();
     assert_eq!(
@@ -252,7 +252,7 @@ fn tier_binning_rules() {
     // Mode and lock overrides.
     assert_eq!(
         choose_bin(&view(5000.0), &auto, &c, &bounds_of(&c), VgMode::ForceHwRaster, 2.0),
-        helio_pass_vg_cull::hw_bin_for_tris(c.tri_count())
+        helio_pass_vg_cull::hw_class(c.tri_count())
     );
     let sw = RefInstance {
         inst: GpuVgInstance {
@@ -273,7 +273,7 @@ fn tier_binning_rules() {
     );
     assert_eq!(
         choose_bin(&view(3.0), &sw, &c, &bounds_of(&c), VgMode::Auto, 2.0),
-        helio_pass_vg_cull::hw_bin_for_tris(c.tri_count())
+        helio_pass_vg_cull::hw_class(c.tri_count())
     );
 }
 

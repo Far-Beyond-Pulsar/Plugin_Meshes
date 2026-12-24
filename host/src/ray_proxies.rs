@@ -8,8 +8,9 @@
 //! rays should see, and the asset's full geometry is far too big for a
 //! BLAS. So each asset is traced through ONE cut of its cluster DAG at an
 //! explicit error bound ([`ProxyOptions::trace`]: at most
-//! [`VgRayProxySettings::relative_error`] of its bounding radius off the
-//! surface), built on worker threads from the asset's bytes ([`ProxyCache`])
+//! [`VgRayProxySettings::relative_error`] of its bounding radius and at most
+//! [`VgRayProxySettings::largest_error`] off the surface; what is left is in
+//! its rows' `RayInstance::copy_error`), built on worker threads from the asset's bytes ([`ProxyCache`])
 //! the first time an object uses it, shared by all its instances. Its
 //! triangles are grouped by the asset's material sections
 //! ([`VgRayProxies::sections`], `helio_vg_stream::ProxySection`), so a
@@ -62,14 +63,24 @@ pub struct VgRayProxySettings {
     /// Error bound of every proxy, a fraction of its asset's bounding radius
     /// (`ProxyOptions::DEFAULT_RELATIVE_ERROR` by default).
     pub relative_error: f32,
+    /// The most a proxy may be off, in its asset's units, whatever the
+    /// asset's radius (`ProxyOptions::DEFAULT_LARGEST_ERROR` by default).
+    pub largest_error: f32,
     /// Bytes of proxy vertices and indices the scene may hold.
     pub budget_bytes: u64,
+}
+
+impl VgRayProxySettings {
+    fn cut(&self) -> ProxyOptions {
+        ProxyOptions::trace(self.relative_error).at_most(self.largest_error)
+    }
 }
 
 impl Default for VgRayProxySettings {
     fn default() -> Self {
         Self {
             relative_error: ProxyOptions::DEFAULT_RELATIVE_ERROR,
+            largest_error: ProxyOptions::DEFAULT_LARGEST_ERROR,
             budget_bytes: 256 << 20,
         }
     }
@@ -169,6 +180,8 @@ struct Proxy {
     /// Its material sections, their ranges relative to `range.first_index`.
     sections: Vec<helio_vg_stream::ProxySection>,
     source_triangles: u32,
+    /// How far its triangles may be off the asset's surface.
+    surface_error: f32,
 }
 
 /// The scene projection's VG proxies (module docs).
@@ -196,7 +209,7 @@ impl VgRayProxies {
             settings,
             // The scene budget is this projection's (`upload`); the cache
             // only builds and hands over.
-            cache: ProxyCache::new(usize::MAX, ProxyOptions::trace(settings.relative_error)),
+            cache: ProxyCache::new(usize::MAX, settings.cut()),
             assets: HashMap::new(),
             assets_version: None,
             proxies: HashMap::new(),
@@ -219,8 +232,10 @@ impl VgRayProxies {
         if settings == self.settings {
             return;
         }
-        if settings.relative_error != self.settings.relative_error {
-            self.cache = ProxyCache::new(usize::MAX, ProxyOptions::trace(settings.relative_error));
+        if (settings.relative_error, settings.largest_error)
+            != (self.settings.relative_error, self.settings.largest_error)
+        {
+            self.cache = ProxyCache::new(usize::MAX, settings.cut());
             self.proxies.clear();
             self.over_budget.clear();
             self.compact_pool = true;
@@ -329,6 +344,16 @@ impl VgRayProxies {
             .map_or(&[], |p| p.sections.as_slice())
     }
 
+    /// How many pixels what is drawn of an asset may be off it (`helio_mesh_api::RAY_DRAWN_ERROR`).
+    pub fn drawn_error(&self) -> f32 {
+        self.runtime.drawn_tau_px()
+    }
+
+    /// How far proxy `key`'s triangles may be off its asset's surface.
+    pub fn surface_error(&self, key: u64) -> f32 {
+        self.proxies.get(&key).map_or(0.0, |p| p.surface_error)
+    }
+
     /// After a build: the proxies its objects use. The others are dropped.
     pub fn retain(&mut self, used: &HashSet<u64>) {
         self.live = used.iter().copied().collect();
@@ -405,13 +430,14 @@ impl VgRayProxies {
             let bytes = build.positions.len() as u64 * VERTEX_BYTES + build.indices.len() as u64 * 4;
             if bytes > free {
                 log::warn!(
-                    "VG ray proxy {key:#018x}: {} triangles at error {:.4} ({:.2} % of its bounding radius {:.3}) need {} KiB; \
+                    "VG ray proxy {key:#018x}: {} triangles at error {:.4} (bounds: {:.2} % of its bounding radius {:.3}, {} at most) need {} KiB; \
                      the scene's proxy budget ({} MiB, {} KiB free) cannot hold them, so its instances are not traced. \
                      Raise the budget or the proxies' error bound.",
                     build.triangle_count(),
                     build.error,
                     self.settings.relative_error * 100.0,
                     build.radius,
+                    self.settings.largest_error,
                     bytes / 1024,
                     self.settings.budget_bytes >> 20,
                     free / 1024,
@@ -481,6 +507,7 @@ impl VgRayProxies {
                     range,
                     sections: build.sections.clone(),
                     source_triangles: build.source_triangles,
+                    surface_error: build.surface_error,
                 },
             );
         }

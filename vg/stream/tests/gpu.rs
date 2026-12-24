@@ -65,13 +65,12 @@ const PAGES: u32 = 12;
 const ROOTS: u32 = 2;
 
 #[test]
-fn contended_feedback_preserves_requests_touches_and_urgency_after_reset() {
+fn contended_feedback_keeps_the_largest_error_of_every_page() {
     let Some((device, queue)) = device() else {
         eprintln!("no wgpu adapter; skipping");
         return;
     };
-    let layout = FeedbackLayout::new(128, 128);
-    let initial = layout.initial_words();
+    let layout = FeedbackLayout::new(128);
     let feedback = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("contended page feedback"),
         size: layout.total_bytes(),
@@ -97,9 +96,9 @@ fn contended_feedback_preserves_requests_touches_and_urgency_after_reset() {
          {}
          @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
              let page = id.x % 128u;
-             vg_demand_page(page, false);
-             vg_demand_page(page, true);
-             vg_use_or_request_page(page);
+             vg_want_page(page, 0.5);
+             vg_want_page(page, f32(1u + (id.x / 128u) % (page + 1u)) * 0.51);
+             if id.x < 128u {{ vg_use_page(page, 0.0); }}
          }}",
         WGSL_FEEDBACK
     );
@@ -129,10 +128,10 @@ fn contended_feedback_preserves_requests_touches_and_urgency_after_reset() {
             },
         ],
     });
-    // Repeated dispatches exercise both first-writer races and already-set bits;
-    // a new epoch must record the same pages again, including urgent upgrades.
+    // Page p is wanted at every error up to (p + 1) * 0.51 thresholds at once, in
+    // no order; repeated dispatches meet bits already set, a new epoch none.
     for _ in 0..2 {
-        queue.write_buffer(&feedback, 0, bytemuck::cast_slice(&initial));
+        queue.write_buffer(&feedback, 0, &vec![0; layout.total_bytes() as usize]);
         let mut enc = device.create_command_encoder(&Default::default());
         {
             let mut pass = enc.begin_compute_pass(&Default::default());
@@ -145,15 +144,10 @@ fn contended_feedback_preserves_requests_touches_and_urgency_after_reset() {
         queue.submit([enc.finish()]);
         let bytes = read_buffer(&device, &queue, &feedback, 0, layout.total_bytes());
         let words: Vec<u32> = bytemuck::pod_collect_to_vec(&bytes);
-        assert_eq!(
-            words[0], 96,
-            "one append per missing page despite contention"
-        );
-        let decoded = feedback::decode(&words, layout, 128);
-        assert_eq!(decoded.requests, (32..128).collect::<Vec<_>>());
-        assert_eq!(decoded.urgent, decoded.requests);
-        assert_eq!(decoded.used, (0..32).collect::<Vec<_>>());
-        assert!(!decoded.overflowed);
+        let want: Vec<(u32, u8)> = (0..128)
+            .map(|p| (p, feedback::error_class((p + 1) as f32 * 0.51)))
+            .collect();
+        assert_eq!(feedback::decode(&words, 128).wanted, want);
     }
 }
 
@@ -161,7 +155,7 @@ fn shader() -> String {
     format!(
         "{}\n@group(1) @binding(0) var<storage, read_write> out_slots: array<u32>;\n\
          @compute @workgroup_size(16) fn main(@builtin(global_invocation_id) id: vec3<u32>) {{\n\
-            if (id.x < {PAGES}u) {{ out_slots[id.x] = vg_use_or_request_page(vg_page_base(0u) + id.x); }}\n\
+            if (id.x < {PAGES}u) {{ out_slots[id.x] = vg_use_page(vg_page_base(0u) + id.x, 2.0); }}\n\
          }}",
         prelude_wgsl(0, 0)
     )
@@ -363,7 +357,86 @@ fn requested_assets_register_a_bounded_number_a_streaming_step() {
     // A second service before the streaming step (the derivation and the pass both call it).
     runtime.service(&device, &queue);
     assert_eq!(registered(), limit);
-    runtime.update();
+    runtime.update(true);
     runtime.service(&device, &queue);
     assert_eq!(registered(), limit + 6);
+}
+
+/// The pool's size and its uploads a frame follow the settings while it runs: a smaller pool keeps
+/// its pages' bytes and the residency table true and frees the memory, a larger one fills again.
+#[test]
+fn the_page_pool_follows_its_settings_without_a_restart() {
+    let Some((device, queue)) = device() else {
+        eprintln!("no wgpu adapter; skipping");
+        return;
+    };
+    const PAGES: u32 = 60;
+    let settings = |page_budget_mb, page_uploads| VgRuntimeSettings {
+        page_budget_mb,
+        page_uploads,
+        ..Default::default()
+    };
+    let runtime = VgRuntime::new(settings(8, 2));
+    let source = Arc::new(FakeSource::new(7, PAGES, 2));
+    runtime.request_asset(7, source.clone());
+    runtime.service(&device, &queue);
+    let wanted: Vec<u32> = (0..PAGES).collect();
+    let stats = || runtime.with_store(|s| s.stats()).unwrap();
+    let step = |frames: usize| {
+        let mut most = 0;
+        for _ in 0..frames {
+            let before = runtime.with_store(|s| s.stats().uploads).unwrap();
+            runtime.with_store(|s| s.core_mut().request_local_pages(0, &wanted));
+            runtime.update(true);
+            most = most.max(runtime.with_store(|s| s.stats().uploads).unwrap() - before);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        most
+    };
+    for _ in 0..2000 {
+        if stats().root_pages_resident == 2 {
+            break;
+        }
+        step(1);
+    }
+    assert_eq!(step(200), 2, "the uploads of one frame");
+    assert_eq!((stats().slot_limit, stats().resident_pages), (64, PAGES));
+    assert!(stats().pool_buffer_bytes <= 8 << 20);
+
+    let check = || {
+        for local in 0..PAGES {
+            let slot = runtime.with_store(|s| s.page_slot(page_of(s, local))).unwrap();
+            let Some(slot) = slot else { continue };
+            let bytes = runtime
+                .with_store(|s| {
+                    let pool = s.buffer(VgBuffer::PagePool);
+                    read_buffer(&device, &queue, pool, u64::from(slot) * u64::from(PAGE_BYTES), 4096)
+                })
+                .unwrap();
+            assert_eq!(bytes, source.read_page(local).unwrap()[..4096], "page {local} in slot {slot}");
+            let row = runtime
+                .with_store(|s| {
+                    let row = u64::from(page_of(s, local)) * 4;
+                    read_buffer(&device, &queue, s.buffer(VgBuffer::Residency), row, 4)
+                })
+                .unwrap();
+            assert_eq!(row, slot.to_le_bytes());
+        }
+    };
+    runtime.set_settings(settings(2, 16));
+    runtime.update(true);
+    assert_eq!((stats().slot_limit, stats().resident_pages), (16, 16));
+    assert_eq!(stats().pool_buffer_bytes, 2 << 20, "the memory is given back");
+    check();
+
+    runtime.set_settings(settings(0, 16));
+    assert!(step(200) > 2);
+    assert_eq!(stats().resident_pages, PAGES);
+    assert_eq!(stats().slot_limit, (helio_vg_stream::pool_size::FLOOR / u64::from(PAGE_BYTES)) as u32);
+    check();
+}
+
+/// The global id of page `local` of the only asset.
+fn page_of(store: &VgAssetStore, local: u32) -> u32 {
+    store.core().assets().next().expect("the asset").1.pages.start + local
 }

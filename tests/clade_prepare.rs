@@ -33,7 +33,7 @@ fn plant() -> PlantSource {
     let mut aside = IDENTITY;
     aside[0][3] = 1.0;
     PlantSource {
-        materials: vec![SourceMaterial { name: "leaf".into(), role: MaterialRole::Foliage, albedo: "leaf.png".into(), base_color: [0.2, 0.5, 0.1], alpha_cutoff: Some(0.5), two_sided: true }],
+        materials: vec![SourceMaterial { name: "leaf".into(), role: MaterialRole::Foliage, albedo: "leaf.png".into(), base_color: [0.2, 0.5, 0.1], alpha_cutoff: Some(0.5), two_sided: true, opacity: None }],
         meshes: vec![leaf],
         prototypes: vec![Prototype { pieces: vec![Piece { mesh: 0, transform: IDENTITY }] }],
         placements: vec![Placement { prototype: 0, transform: IDENTITY }, Placement { prototype: 0, transform: aside }],

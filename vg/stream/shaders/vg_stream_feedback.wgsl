@@ -1,70 +1,37 @@
 // Virtual geometry streaming: GPU->CPU page feedback (compute stages only; needs
-// the read-write vg_feedback binding). Include after vg_stream.wgsl.
+// the read-write vg_feedback binding). Include after vg_stream.wgsl. The layout
+// and the classes are `feedback.rs`.
 
-const VG_FB_COUNT: u32 = 0u;
-const VG_FB_CAPACITY: u32 = 1u;
-const VG_FB_BITS_WORDS: u32 = 2u;
-const VG_FB_HEADER_WORDS: u32 = 4u;
+// The class of an error `ratio` times the threshold it may reach: 0 below it (a
+// prefetch), then one every half octave.
+fn vg_error_class(ratio: f32) -> u32 {
+    if !(ratio > 1.0) { return 0u; }
+    return min(u32(2.0 * log2(min(ratio, 1.0e6))) + 1u, 15u);
+}
 
-/// Record that a non-resident page is wanted. Deduplicated by a bitset: the
-/// first caller per page per readback appends it to the request list.
-fn vg_request_page(global_page: u32) {
-    let bits_base = VG_FB_HEADER_WORDS + atomicLoad(&vg_feedback[VG_FB_CAPACITY]);
+// Record that a page is wanted, and the error on screen without it as a multiple
+// of the threshold: the streamer loads the largest first, and keeps by the same
+// measure what is in the pool. Bits only accumulate until the host copies and
+// clears the buffer, so a page already wanted this much costs one load.
+fn vg_want_page(global_page: u32, ratio: f32) {
+    let shift = (global_page & 1u) * 16u;
+    let error_class = vg_error_class(ratio);
+    let word = (global_page >> 5u) * 17u + ((global_page & 31u) >> 1u);
+    if (((atomicLoad(&vg_feedback[word]) >> shift) & 0xffffu) >> error_class) != 0u { return; }
+    atomicOr(&vg_feedback[word], 1u << (shift + error_class));
+}
+
+// Record that something would want the page but is outside the view: a page nothing else wants is
+// counted as left out.
+fn vg_leave_page_out(global_page: u32) {
+    let word = (global_page >> 5u) * 17u + 16u;
     let bit = 1u << (global_page & 31u);
-    let word = bits_base + (global_page >> 5u);
-    // Bits only accumulate until the ordered readback/reset. Avoid an RMW
-    // for every instance of a shared page. Racing first readers still use
-    // atomicOr's old value to elect exactly one request-list writer.
-    if (atomicLoad(&vg_feedback[word]) & bit) != 0u { return; }
-    let old = atomicOr(&vg_feedback[word], bit);
-    if ((old & bit) == 0u) {
-        let i = atomicAdd(&vg_feedback[VG_FB_COUNT], 1u);
-        if (i < atomicLoad(&vg_feedback[VG_FB_CAPACITY])) {
-            atomicStore(&vg_feedback[VG_FB_HEADER_WORDS + i], global_page);
-        }
-    }
+    if (atomicLoad(&vg_feedback[word]) & bit) == 0u { atomicOr(&vg_feedback[word], bit); }
 }
 
-/// Record that a resident page was needed (keeps it young in the LRU).
-fn vg_touch_page(global_page: u32) {
-    let cap = atomicLoad(&vg_feedback[VG_FB_CAPACITY]);
-    let words = atomicLoad(&vg_feedback[VG_FB_BITS_WORDS]);
-    let bit = 1u << (global_page & 31u);
-    let word = VG_FB_HEADER_WORDS + cap + words + (global_page >> 5u);
-    if (atomicLoad(&vg_feedback[word]) & bit) == 0u {
-        atomicOr(&vg_feedback[word], bit);
-    }
-}
-
-/// Record that `global_page` is wanted by the cut: resident pages are touched,
-/// non-resident ones requested. `urgent` = the cut needs it now (it would
-/// refine into it); otherwise it is a prefetch, scheduled after every urgent
-/// request.
-fn vg_demand_page(global_page: u32, urgent: bool) {
-    if (vg_residency[global_page] != VG_PAGE_NOT_RESIDENT) {
-        vg_touch_page(global_page);
-        return;
-    }
-    if (urgent) {
-        let cap = atomicLoad(&vg_feedback[VG_FB_CAPACITY]);
-        let words = atomicLoad(&vg_feedback[VG_FB_BITS_WORDS]);
-        let bit = 1u << (global_page & 31u);
-        let word = VG_FB_HEADER_WORDS + cap + 2u * words + (global_page >> 5u);
-        if (atomicLoad(&vg_feedback[word]) & bit) == 0u {
-            atomicOr(&vg_feedback[word], bit);
-        }
-    }
-    vg_request_page(global_page);
-}
-
-/// Resolve a page for drawing: returns its slot and touches it, or requests
-/// it and returns VG_PAGE_NOT_RESIDENT (draw the resident parent instead).
-fn vg_use_or_request_page(global_page: u32) -> u32 {
-    let slot = vg_residency[global_page];
-    if (slot == VG_PAGE_NOT_RESIDENT) {
-        vg_request_page(global_page);
-    } else {
-        vg_touch_page(global_page);
-    }
-    return slot;
+// Resolve a page for drawing: records that it is wanted and returns its slot, or
+// VG_PAGE_NOT_RESIDENT (draw the resident parent instead).
+fn vg_use_page(global_page: u32, ratio: f32) -> u32 {
+    vg_want_page(global_page, ratio);
+    return vg_residency[global_page];
 }

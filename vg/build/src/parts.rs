@@ -9,7 +9,8 @@
 //!
 //! Grouping: pieces are connected components (by exact vertex position). A piece is leaf-like when
 //! it is small against the mesh, has few triangles and is thin (flat card or needle). Leaf-like
-//! pieces with the same topology (triangle/vertex count, connectivity, materials) are compared in a
+//! pieces with the same topology (uvs, connectivity, materials, in whatever order the mesh lists
+//! them) are compared in a
 //! canonical frame (area centroid, principal axes of the area covariance, size `sqrt(area)`; the
 //! four proper axis-sign choices are tried): positions must agree within `tolerance` of the piece
 //! size, uvs must be identical and normals within 25 degrees after the relative rotation. The first
@@ -42,6 +43,13 @@ pub struct PartsOptions {
     pub tolerance: f32,
     /// Largest uv difference.
     pub uv_tolerance: f32,
+    /// The second uv set must agree too. Off for a drawer that has none: many plants keep a value
+    /// of their own per leaf there (a pivot, a lightmap place), and then no two leaves are alike.
+    pub match_uv1: bool,
+    /// A piece no rotation and uniform scale takes its prototype onto may be fitted by an affine
+    /// map (leaves scaled apart in length and width, or sheared as they were bent). Only
+    /// [`Grouping::placement`] holds such a map: the parts blob has no room for it.
+    pub affine: bool,
     /// Largest angle between an instance's normals and its prototype's rotated normals (radians).
     pub normal_tolerance: f32,
     /// A leaf-like piece has at most this many triangles.
@@ -72,11 +80,29 @@ pub struct PartsOptions {
     pub max_boost: f32,
 }
 
+/// The most an affine fit may stretch a prototype more one way than another: a level's error and a
+/// piece's thinning are judged by the largest scale, which says less the further the others are.
+const MAX_STRETCH: f64 = 4.0;
+/// The most an affine fit may lengthen any direction over its longest axis: bounds, level errors and
+/// thinning read the axes only, and a shear reaches further than those say.
+const MAX_SHEAR: f64 = 1.1;
+
+impl PartsOptions {
+    /// What an instanced plant source is grouped with: its vertices have one uv set and each
+    /// placement is a 3x4 matrix.
+    pub fn plant_source() -> Self {
+        // A leaf seen from close by shows a looser fit than this; on real trees 2% finds as many copies as 6%.
+        Self { match_uv1: false, affine: true, tolerance: 0.02, ..Self::default() }
+    }
+}
+
 impl Default for PartsOptions {
     fn default() -> Self {
         Self {
             tolerance: 0.06,
             uv_tolerance: 1e-3,
+            match_uv1: true,
+            affine: false,
             normal_tolerance: 25f32.to_radians(),
             max_leaf_tris: 512,
             max_leaf_size_frac: 0.25,
@@ -100,6 +126,8 @@ pub struct PartsStats {
     pub components: usize,
     pub leaf_like: usize,
     pub instanced: usize,
+    /// Of those, the ones only an affine map takes their prototype onto.
+    pub affine: usize,
     pub prototypes: usize,
     pub source_tris: usize,
     pub instanced_tris: usize,
@@ -116,7 +144,11 @@ pub struct PartsStats {
 
 struct Part {
     tris: Vec<u32>,
+    /// One vertex a corner of the surface (position and uv), in the order the piece itself gives them
+    /// ([`canonical`]): the `i`-th of two pieces with the same key are the same corner of the same shape.
     verts: Vec<u32>,
+    /// Per vertex: the mean normal of the mesh's vertices there (zero: none).
+    normals: Vec<V3>,
     size: f32,
     key: u64,
     /// Mean of the vertices and their RMS distance from it.
@@ -290,22 +322,94 @@ fn split_patches(p: &Parts, tris: &[u32], o: &PartsOptions) -> Vec<Vec<u32>> {
     out
 }
 
-fn describe(p: &Parts, tris: Vec<u32>, mesh_diameter: f32, o: &PartsOptions, flat_only: bool) -> (Part, bool) {
-    // Unique vertices in first-appearance order, and the connectivity/material key.
-    let mut slot: HashMap<u32, u32> = HashMap::new();
-    let mut verts = Vec::new();
-    let mut key = splitmix(tris.len() as u64);
-    for &t in &tris {
-        for v in p.tri(t) {
-            let s = *slot.entry(v).or_insert_with(|| {
-                verts.push(v);
-                verts.len() as u32 - 1
-            });
-            key = splitmix(key ^ s as u64);
+/// The corners of a piece's surface in an order that only its uvs and connectivity decide, and a key
+/// of both: a copy whose triangles are listed from another start, or in another order, gets the
+/// same order and key. Corners alike in uv are told apart by their neighbours', then by those'
+/// neighbours'; where the piece is alike to itself (a tube around its axis) the first listed is
+/// taken, and the fit decides whether that was the right one.
+fn canonical(p: &Parts, tris: &[u32], o: &PartsOptions) -> (Vec<u32>, Vec<V3>, u64) {
+    let grid = |x: f32| (f64::from(x) * 4096.0).round() as i64 as u64;
+    let mut slot: HashMap<([u32; 3], [u64; 4]), u32> = HashMap::new();
+    let (mut verts, mut normals, mut colour): (Vec<u32>, Vec<V3>, Vec<u64>) = Default::default();
+    let mut met: std::collections::HashSet<u32> = Default::default();
+    let corners: Vec<[u32; 3]> = tris
+        .iter()
+        .map(|&t| {
+            p.tri(t).map(|v| {
+                let a = helio_vg_format::VertexAttr::decode(p.attr(v));
+                let uv = a.as_ref().map_or([0; 4], |a| {
+                    let second = if o.match_uv1 { a.uv1 } else { [0.0; 2] };
+                    [grid(a.uv0[0]), grid(a.uv0[1]), grid(second[0]), grid(second[1])]
+                });
+                let s = *slot.entry((pos_key(p.pos(v)), uv)).or_insert_with(|| {
+                    verts.push(v);
+                    normals.push([0.0; 3]);
+                    colour.push(uv.iter().fold(0, |h, &x| splitmix(h ^ x)));
+                    verts.len() as u32 - 1
+                });
+                if let Some(a) = a.filter(|_| met.insert(v)) {
+                    normals[s as usize] = add(normals[s as usize], a.normal);
+                }
+                s
+            })
+        })
+        .collect();
+    let distinct = |c: &[u64]| {
+        let mut c = c.to_vec();
+        c.sort_unstable();
+        c.dedup();
+        c.len()
+    };
+    let mut kinds = distinct(&colour);
+    // Told apart by what is around them until nothing changes, then one of the alike is singled out.
+    'pick: for _ in 0..8 {
+        while kinds < verts.len() {
+            let mut next: Vec<u64> = colour.iter().map(|&c| splitmix(c)).collect();
+            for (c, &t) in corners.iter().zip(tris) {
+                for k in 0..3 {
+                    let (b, d) = (colour[c[(k + 1) % 3] as usize], colour[c[(k + 2) % 3] as usize]);
+                    let around = splitmix(splitmix(b ^ u64::from(p.material(t))) ^ d.rotate_left(17));
+                    next[c[k] as usize] = next[c[k] as usize].wrapping_add(around);
+                }
+            }
+            let now = distinct(&next);
+            if now <= kinds {
+                break;
+            }
+            (colour, kinds) = (next, now);
         }
-        key = splitmix(key ^ (p.material(t) as u64) << 32);
+        if kinds >= verts.len() {
+            break;
+        }
+        let mut count: HashMap<u64, u32> = HashMap::new();
+        colour.iter().for_each(|&c| *count.entry(c).or_default() += 1);
+        let Some(alike) = colour.iter().copied().filter(|c| count[c] > 1).min() else { break 'pick };
+        let first = colour.iter().position(|&c| c == alike).unwrap();
+        colour[first] = splitmix(alike ^ 0x5157);
+        kinds = distinct(&colour);
     }
-    key = splitmix(key ^ verts.len() as u64);
+    let mut order: Vec<u32> = (0..verts.len() as u32).collect();
+    order.sort_by_key(|&i| (colour[i as usize], i));
+    let mut rank = vec![0u32; verts.len()];
+    for (at, &i) in order.iter().enumerate() {
+        rank[i as usize] = at as u32;
+    }
+    let mut shape: Vec<[u32; 4]> = corners
+        .iter()
+        .zip(tris)
+        .map(|(c, &t)| {
+            let c = c.map(|i| rank[i as usize]);
+            let least = (0..3).min_by_key(|&k| c[k]).unwrap();
+            [c[least], c[(least + 1) % 3], c[(least + 2) % 3], p.material(t)]
+        })
+        .collect();
+    shape.sort_unstable();
+    let key = shape.iter().flatten().fold(splitmix(verts.len() as u64), |h, &x| splitmix(h ^ u64::from(x)));
+    (order.iter().map(|&i| verts[i as usize]).collect(), order.iter().map(|&i| normals[i as usize]).collect(), key)
+}
+
+fn describe(p: &Parts, tris: Vec<u32>, mesh_diameter: f32, o: &PartsOptions, flat_only: bool) -> (Part, bool) {
+    let (verts, normals, key) = canonical(p, &tris, o);
     // Area, centre and covariance (exact for flat triangles).
     let mut area = 0.0f64;
     let mut c = [0.0f64; 3];
@@ -350,7 +454,7 @@ fn describe(p: &Parts, tris: Vec<u32>, mesh_diameter: f32, o: &PartsOptions, fla
         && size > 0.0;
     let vcentre = scale(verts.iter().fold([0.0; 3], |a, &v| add(a, p.pos(v))), 1.0 / verts.len() as f32);
     let rms = (verts.iter().map(|&v| dot(sub(p.pos(v), vcentre), sub(p.pos(v), vcentre))).sum::<f32>() / verts.len() as f32).sqrt();
-    (Part { tris, verts, size, key, vcentre, rms }, leafish)
+    (Part { tris, verts, normals, size, key, vcentre, rms }, leafish)
 }
 
 /// Jacobi eigenvectors of a symmetric 4x4: the one of the largest eigenvalue.
@@ -407,15 +511,99 @@ struct Placement {
     quat: [f32; 4],
     scale: f32,
     translation: V3,
+    /// The affine map in their place, where only one fits.
+    affine: Option<[[f32; 4]; 3]>,
+}
+
+impl Placement {
+    const IDENTITY: Self = Self { quat: [0.0, 0.0, 0.0, 1.0], scale: 1.0, translation: [0.0; 3], affine: None };
+
+    fn rows(&self) -> [[f32; 4]; 3] {
+        self.affine.unwrap_or_else(|| {
+            let axes = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]].map(|e| scale(quat_rotate(self.quat, e), self.scale));
+            std::array::from_fn(|r| [axes[0][r], axes[1][r], axes[2][r], self.translation[r]])
+        })
+    }
+}
+
+/// The inverse of a 3x3 matrix.
+fn inverse(m: &[[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
+    let c = cofactors(m);
+    let det = (0..3).map(|k| m[0][k] * c[0][k]).sum::<f64>();
+    (det.abs() > 1e-300).then(|| std::array::from_fn(|r| std::array::from_fn(|k| c[k][r] / det)))
+}
+
+fn cofactors(m: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    std::array::from_fn(|r| {
+        std::array::from_fn(|k| {
+            let ((r1, r2), (k1, k2)) = (((r + 1) % 3, (r + 2) % 3), ((k + 1) % 3, (k + 2) % 3));
+            m[r1][k1] * m[r2][k2] - m[r1][k2] * m[r2][k1]
+        })
+    })
+}
+
+/// The affine map that takes the leader's vertices closest to the member's, starting from the
+/// similarity `from`: along directions the piece has no extent in (across a flat leaf) nothing says
+/// where it goes, and it stays the similarity's.
+fn affine(p: &Parts, member: &Part, leader: &Part, from: &Placement) -> Option<[[f32; 4]; 3]> {
+    let start = from.rows();
+    let (mut aa, mut ba) = ([[0.0f64; 3]; 3], [[0.0f64; 3]; 3]);
+    for (&vm, &vl) in member.verts.iter().zip(&leader.verts) {
+        let (a, b) = (sub(p.pos(vl), leader.vcentre), sub(p.pos(vm), member.vcentre));
+        for r in 0..3 {
+            for c in 0..3 {
+                aa[r][c] += f64::from(a[r]) * f64::from(a[c]);
+                ba[r][c] += f64::from(b[r]) * f64::from(a[c]);
+            }
+        }
+    }
+    let hold = 1e-3 * (aa[0][0] + aa[1][1] + aa[2][2]) / 3.0;
+    for r in 0..3 {
+        aa[r][r] += hold;
+        for c in 0..3 {
+            ba[r][c] += hold * f64::from(start[r][c]);
+        }
+    }
+    let inv = inverse(&aa)?;
+    let m: [[f64; 3]; 3] = std::array::from_fn(|r| std::array::from_fn(|c| (0..3).map(|k| ba[r][k] * inv[k][c]).sum()));
+    // Its squared stretches are the eigenvalues of m^T m.
+    let (stretch, _) = eigen(std::array::from_fn(|r| std::array::from_fn(|c| (0..3).map(|k| m[k][r] * m[k][c]).sum())));
+    let det = (0..3).map(|k| m[0][k] * cofactors(&m)[0][k]).sum::<f64>();
+    let longest = (0..3).map(|c| (0..3).map(|k| m[k][c] * m[k][c]).sum::<f64>()).fold(0.0, f64::max);
+    if det <= 0.0 || stretch[0] > stretch[2] * MAX_STRETCH * MAX_STRETCH || stretch[0] > longest * MAX_SHEAR * MAX_SHEAR {
+        return None;
+    }
+    Some(std::array::from_fn(|r| {
+        let moved: f64 = (0..3).map(|k| m[r][k] * f64::from(leader.vcentre[k])).sum();
+        [m[r][0] as f32, m[r][1] as f32, m[r][2] as f32, (f64::from(member.vcentre[r]) - moved) as f32]
+    }))
+}
+
+/// Whether `m` takes every vertex of the leader onto the member's, normals too, within the tolerances.
+fn lands(p: &Parts, member: &Part, leader: &Part, m: &[[f32; 4]; 3], o: &PartsOptions) -> bool {
+    let normals = cofactors(&std::array::from_fn(|r| std::array::from_fn(|c| f64::from(m[r][c]))));
+    (0..member.verts.len()).all(|i| {
+        let (vm, vl) = (member.verts[i], leader.verts[i]);
+        let a = p.pos(vl);
+        let predicted: V3 = std::array::from_fn(|r| m[r][0] * a[0] + m[r][1] * a[1] + m[r][2] * a[2] + m[r][3]);
+        if dist(predicted, p.pos(vm)) / member.size > o.tolerance {
+            return false;
+        }
+        let (a, b) = (member.normals[i], leader.normals[i]);
+        let n: [f64; 3] = std::array::from_fn(|r| (0..3).map(|k| normals[r][k] * f64::from(b[k])).sum());
+        let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-300);
+        length(a) <= 0.5 || length(b) <= 0.5 || dot(n.map(|x| (x / l) as f32), normalize(a)) >= o.normal_tolerance.cos()
+    })
 }
 
 /// Best similarity (proper rotation, uniform scale, translation) taking the leader onto the member
-/// by vertex correspondence (Horn), if every vertex lands within the tolerances.
+/// by vertex correspondence (Horn), if every vertex lands within the tolerances; else, where
+/// [`PartsOptions::affine`] allows it, the best affine map.
 fn fit(p: &Parts, member: &Part, leader: &Part, o: &PartsOptions) -> Option<Placement> {
     let uv_ok = |a: &[u8], b: &[u8]| -> bool {
         match (helio_vg_format::VertexAttr::decode(a), helio_vg_format::VertexAttr::decode(b)) {
             (Some(x), Some(y)) => {
-                (0..2).all(|k| (x.uv0[k] - y.uv0[k]).abs() <= o.uv_tolerance && (x.uv1[k] - y.uv1[k]).abs() <= o.uv_tolerance)
+                (0..2).all(|k| (x.uv0[k] - y.uv0[k]).abs() <= o.uv_tolerance && (!o.match_uv1 || (x.uv1[k] - y.uv1[k]).abs() <= o.uv_tolerance))
             }
             _ => a == b,
         }
@@ -448,24 +636,12 @@ fn fit(p: &Parts, member: &Part, leader: &Part, o: &PartsOptions) -> Option<Plac
     let len = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt().max(1e-20);
     q = q.map(|x| x / len);
     let translation = sub(member.vcentre, scale(quat_rotate(q, leader.vcentre), k));
-    for (&vm, &vl) in member.verts.iter().zip(&leader.verts) {
-        let predicted = add(scale(quat_rotate(q, p.pos(vl)), k), translation);
-        if dist(predicted, p.pos(vm)) / member.size > o.tolerance {
-            return None;
-        }
-        if let (Some(a), Some(b)) = (
-            helio_vg_format::VertexAttr::decode(p.attr(vm)),
-            helio_vg_format::VertexAttr::decode(p.attr(vl)),
-        ) {
-            if length(a.normal) > 0.5
-                && length(b.normal) > 0.5
-                && dot(normalize(quat_rotate(q, b.normal)), normalize(a.normal)) < o.normal_tolerance.cos()
-            {
-                return None;
-            }
-        }
+    let similar = Placement { quat: q, scale: k, translation, affine: None };
+    if lands(p, member, leader, &similar.rows(), o) {
+        return Some(similar);
     }
-    Some(Placement { quat: q, scale: k, translation })
+    let free = o.affine.then(|| affine(p, member, leader, &similar)).flatten()?;
+    lands(p, member, leader, &free, o).then_some(Placement { affine: Some(free), ..similar })
 }
 
 /// The grouping: prototypes (each the triangles of the piece that leads it, where the mesh has them), instances
@@ -473,19 +649,18 @@ fn fit(p: &Parts, member: &Part, leader: &Part, o: &PartsOptions) -> Option<Plac
 pub struct Grouping {
     pub protos: Vec<Vec<u32>>,
     pub instances: Vec<Instance>,
+    placements: Vec<[[f32; 4]; 3]>,
     pub remainder: Vec<u32>,
     pub stats: PartsStats,
 }
 
 impl Grouping {
     /// Instance `instance`'s transform as the rows of a 3x4 matrix on column vectors: its prototype's triangles,
-    /// where the mesh has them, onto the member (`scale * rotate(quat, p) + translation`). The leading piece's
-    /// is the identity. What an instanced plant source places a prototype with (`helio_clade_build`'s derived
+    /// where the mesh has them, onto the member (`scale * rotate(quat, p) + translation`, or the affine map where
+    /// only that fits: [`PartsOptions::affine`]). The leading piece's is the identity. What an instanced plant source places a prototype with (`helio_clade_build`'s derived
     /// sources).
     pub fn placement(&self, instance: usize) -> [[f32; 4]; 3] {
-        let i = &self.instances[instance];
-        let axes = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]].map(|e| scale(quat_rotate(i.quat, e), i.scale));
-        std::array::from_fn(|r| [axes[0][r], axes[1][r], axes[2][r], i.translation[r]])
+        self.placements[instance]
     }
 }
 
@@ -552,7 +727,7 @@ pub fn group_parts(mesh: &MeshInput, o: &PartsOptions) -> Grouping {
                 }
             }
             if !placed {
-                leaders.push((m, vec![(m, Placement { quat: [0.0, 0.0, 0.0, 1.0], scale: 1.0, translation: [0.0; 3] })]));
+                leaders.push((m, vec![(m, Placement::IDENTITY)]));
             }
         }
         for (l, list) in leaders {
@@ -572,6 +747,7 @@ pub fn group_parts(mesh: &MeshInput, o: &PartsOptions) -> Grouping {
     proto_members.sort_by_key(|x| x.0);
     let mut protos = Vec::new();
     let mut instances = Vec::new();
+    let mut placements = Vec::new();
     let mut sizes: Vec<f32> = Vec::new();
     let mut centres: Vec<V3> = Vec::new();
     for (pi, (l, list)) in proto_members.iter().enumerate() {
@@ -581,6 +757,8 @@ pub fn group_parts(mesh: &MeshInput, o: &PartsOptions) -> Grouping {
         for (m, pl) in list {
             let member = &leaves[*m];
             let idx = instances.len() as u32;
+            placements.push(pl.rows());
+            stats.affine += usize::from(pl.affine.is_some());
             instances.push(Instance {
                 proto: pi as u32,
                 quat: pl.quat,
@@ -605,7 +783,7 @@ pub fn group_parts(mesh: &MeshInput, o: &PartsOptions) -> Grouping {
     let remainder: Vec<u32> = (0..n_tris).filter(|&t| keep[t as usize]).collect();
     stats.remainder_tris = remainder.len();
     let _ = unique_tris;
-    Grouping { protos, instances, remainder, stats }
+    Grouping { protos, instances, placements, remainder, stats }
 }
 
 /// Gives the instances their thinning ranks: the same set of stable hash ranks as before, handed
@@ -675,7 +853,7 @@ fn compact(p: &Parts, tris: &[u32]) -> (Vec<[f32; 3]>, Vec<u8>, Vec<u32>, Vec<u3
 /// The parts blob (header, prototypes, instances, the remainder's `.vgeo`), `None` when nothing
 /// groups.
 pub fn build_parts(mesh: &MeshInput, opts: &BuildOptions, o: &PartsOptions) -> Result<Option<(Vec<u8>, PartsStats)>, BuildError> {
-    let g = group_parts(mesh, o);
+    let g = group_parts(mesh, &PartsOptions { affine: false, ..o.clone() });
     if g.instances.is_empty() {
         return Ok(None);
     }
@@ -786,6 +964,31 @@ mod tests {
             indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
         }
         (positions, indices)
+    }
+
+    #[test]
+    fn a_stretched_leaf_and_one_with_its_own_second_uv_are_copies_for_a_plant_source_only() {
+        let (mut positions, indices) = leaves(5);
+        // The third leaf twice as wide along x as it is long.
+        let x = positions[12][0];
+        for p in &mut positions[12..16] {
+            p[0] = x + (p[0] - x) * 2.0;
+        }
+        let attributes: Vec<u8> = (0..positions.len())
+            .flat_map(|v| helio_vg_format::VertexAttr { normal: [0.0; 3], tangent: [1.0, 0.0, 0.0], bitangent_sign: 1.0, uv0: [0.25; 2], uv1: [(v / 4) as f32 / 16.0; 2] }.encode())
+            .collect();
+        let mesh = MeshInput { positions: &positions, attributes: &attributes, attribute_stride: helio_vg_format::ATTR_STRIDE as usize, indices: &indices, tri_material: &[] };
+        assert_eq!(group_parts(&mesh, &PartsOptions::default()).instances.len(), 0);
+        let g = group_parts(&mesh, &PartsOptions::plant_source());
+        assert_eq!((g.protos.len(), g.instances.len(), g.stats.affine), (1, 5, 1), "{:?}", g.stats);
+        for k in 0..5 {
+            let m = g.placement(k);
+            for corner in 0..4 {
+                let (leader, member) = (positions[4 + corner], positions[4 + 4 * k + corner]);
+                let placed: V3 = std::array::from_fn(|r| m[r][0] * leader[0] + m[r][1] * leader[1] + m[r][2] * leader[2] + m[r][3]);
+                assert!(dist(placed, member) < 2e-3, "leaf {k} corner {corner}: {placed:?} for {member:?}");
+            }
+        }
     }
 
     #[test]

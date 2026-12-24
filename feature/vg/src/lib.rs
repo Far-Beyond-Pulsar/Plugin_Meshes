@@ -133,15 +133,8 @@ impl RenderPass for VgStreamBeginPass {
             helio_core::cpu_scope!("VgStream: register assets");
             self.runtime.service(ctx.device, ctx.queue);
         }
-        let owns_device = ctx.owns_device;
-        self.runtime.with_store(|store| {
-            helio_core::cpu_scope!("VgStream: stream pages");
-            store.set_device_polling(owns_device);
-            // The previous frame's readback was recorded and submitted: map it,
-            // then collect whatever finished and schedule uploads.
-            store.after_submit();
-            store.update();
-        });
+        helio_core::cpu_scope!("VgStream: stream pages");
+        self.runtime.update(ctx.owns_device);
         Ok(())
     }
 
@@ -398,9 +391,7 @@ impl RenderPass for VgStreamEndPass {
         };
         let mut rec = ctx.graphics_cmds();
         rec.copy_buffer_to_buffer(&plan.src, 0, &plan.staging, 0, plan.bytes);
-        for (offset, size) in plan.clears {
-            rec.clear_buffer(&plan.src, offset, Some(size));
-        }
+        rec.clear_buffer(&plan.src, 0, Some(plan.bytes));
         Ok(())
     }
 }
@@ -408,17 +399,22 @@ impl RenderPass for VgStreamEndPass {
 /// The settings the cull re-reads every frame, for frames rendered at `scale`
 /// of the display's resolution.
 fn cull_settings(runtime: &VgRuntime, run: &VgRun, scale: f32) -> VgCullDynamic {
-    let (registry, foliage) = (run.registry(), *run == VgRun::FOLIAGE);
+    let foliage = *run == VgRun::FOLIAGE;
     let s = runtime.settings();
     VgCullDynamic {
-        tau_px: s.tau_px * scale,
+        tau_px: runtime.drawn_tau_px() * scale,
         prefetch_factor: s.prefetch_factor,
         tile_density_limit: s.tile_density_limit,
         mode: s.mode,
         two_phase_occlusion: s.two_phase_occlusion,
+        fit_surface_bins: s.fit_surface_bins,
+        leaf_error: s.leaf_error,
+        ask_in_view: s.ask_in_view,
+        sw_edge_px: s.sw_edge_px,
+        sw_edge_masked_px: s.sw_edge_masked_px,
         max_visible_clusters: s.max_visible_clusters,
         // Only the foliage run (Clade) has a report.
-        report: registry && runtime.report_requested(),
+        report: foliage && runtime.report_requested(),
         // The project's `clade.cull` is the foliage run's; the others test everything.
         scope: if foliage { s.foliage_cull } else { Default::default() },
     }
@@ -471,7 +467,7 @@ pub fn add_virtual_geometry_passes(
         return false;
     }
 
-    add_run(graph, device, runtime, settings.render_scale, view, &VgRun::DIRECT, None, impostors, shade);
+    add_run(graph, device, runtime, settings.render_scale, view, &VgRun::DIRECT, None, impostors, shade, None);
     true
 }
 
@@ -508,6 +504,7 @@ pub fn add_portal_virtual_geometry_passes(
         // Impostors draw no portal occurrences: those stay clusters.
         Default::default(),
         shade,
+        None,
     );
     true
 }
@@ -538,8 +535,41 @@ pub fn add_foliage_virtual_geometry_passes(
     if !virtual_geometry_supported(device) {
         return false;
     }
-    add_run(graph, device, runtime, settings.render_scale, view, &VgRun::FOLIAGE, Some(gate), impostors, shade);
+    add_run(graph, device, runtime, settings.render_scale, view, &VgRun::FOLIAGE, Some(gate), impostors, shade, None);
     true
+}
+
+/// Adds the run of the mesh instance sets ([`VgRun::SETS`]) for the producer that offered `sets`: its
+/// `late` pass, which lists what the last frame's depth hid, goes between the run's halves. `fades`: some
+/// set dissolves over a distance. Returns whether it was added (as [`add_virtual_geometry_passes`]).
+#[allow(clippy::too_many_arguments)] // As `add_run`.
+pub fn add_mesh_set_virtual_geometry_passes(
+    graph: &mut RenderGraph,
+    device: &Arc<wgpu::Device>,
+    settings: &helio_vg_stream::VgSettings,
+    view: helio_core::ViewDescription,
+    sets: &helio_mesh_api::MeshSetRun,
+    late: Box<dyn RenderPass>,
+    fades: bool,
+    shade: &VgShadeSources,
+) -> bool {
+    let Some(runtime) = settings.runtime.and_then(VgRuntime::from_handle_id) else {
+        return false;
+    };
+    if !view.is_primary() || !virtual_geometry_supported(device) {
+        return false;
+    }
+    let between = Between { sets, late, fades };
+    let (gate, scale) = (sets.gate.clone(), settings.render_scale);
+    add_run(graph, device, runtime, scale, view, &VgRun::SETS, Some(gate), Default::default(), shade, Some(between));
+    true
+}
+
+/// What the producer of [`VgRun::SETS`] has the run built with.
+struct Between<'a> {
+    sets: &'a helio_mesh_api::MeshSetRun,
+    late: Box<dyn RenderPass>,
+    fades: bool,
 }
 
 /// The passes of `run`: the frame's own run streams (on the frame's view);
@@ -558,6 +588,7 @@ fn add_run(
     gate: Option<VgRunGate>,
     impostors: helio_mesh_api::ImpostorSwitch,
     shade_sources: &VgShadeSources,
+    between: Option<Between<'_>>,
 ) {
     let registry = run.registry();
     let chained = run.chained();
@@ -567,16 +598,25 @@ fn add_run(
             clip: view.clipped,
             chain_clip: chained,
             impostor_switch: impostors,
+            row_dissolve: between.as_ref().is_some_and(|between| between.fades),
             ..VgRasterConfig::default()
         },
         run,
     );
     let raster_shared = raster.shared.clone();
+    raster_shared.share_masked(&shade_sources.masked);
+    // From the build on, ahead of the scene's material programs: queued behind them at the first
+    // frame, it held that frame, and the instances of a gated run, for seconds. A chained run's are
+    // its own, and few levels have portals: they wait for its gate.
+    if !chained {
+        raster_shared.start_pipelines();
+        shade_sources.kernels.start();
+    }
 
     let source_runtime = runtime.clone();
-    // The foliage run culls against itself as well as against the depth it is drawn over
+    // An owner's run culls against itself as well as against the depth it is drawn over
     // (two-pass); the portal run keeps its one exact phase.
-    let two_pass = *run == VgRun::FOLIAGE;
+    let two_pass = registry && !chained;
     let cull_config = VgCullConfig {
         sw_masked: !raster.shared.uses_tile_fallback(),
         current_hiz: run.builds_hiz_early,
@@ -585,7 +625,7 @@ fn add_run(
         impostor_switch: impostors,
         ..VgCullConfig::default()
     };
-    let (cull_early, cull_late) = VgCullEarlyPass::pair_for(device, cull_config, run);
+    let (cull_early, cull_late) = VgCullEarlyPass::pair_sharing(device, cull_config, run, &shade_sources.cull);
     let cull_early =
         cull_early.with_settings_source(Arc::new(move || cull_settings(&source_runtime, run, render_scale)));
     let cull_early = if *run == VgRun::FOLIAGE {
@@ -596,7 +636,10 @@ fn add_run(
     };
     // The pyramid passes drop out while the scope tests no depth.
     let tests_depth = cull_early.tests_depth();
-    let cull_early = if registry {
+    if let Some(between) = &between {
+        between.sets.set_built(tests_depth.clone());
+    }
+    let cull_early = if *run == VgRun::FOLIAGE {
         let sink_runtime = runtime.clone();
         cull_early.with_report_sink(Arc::new(move |report| sink_runtime.publish_report(report)))
     } else {
@@ -618,12 +661,11 @@ fn add_run(
     };
     let tau_runtime = runtime.clone();
     let mut shade = VgShadePass::for_run(device, run, shade_sources)
-        .with_tau_source(Arc::new(move || tau_runtime.settings().tau_px * render_scale))
+        .with_tau_source(Arc::new(move || tau_runtime.drawn_tau_px() * render_scale))
         .with_impostor_switch(impostors);
-    // The run's long pipelines compile on workers from here on. The stored
-    // plants' owner draws its instances classic until they land (it reads the
-    // gate); any other run's first draw waits for what is left of the compile.
-    if let Some(gate) = gate.as_ref().filter(|_| std::ptr::eq(run, &VgRun::FOLIAGE)) {
+    // An owner of instances draws them classic until the run's long pipelines
+    // land (it reads the gate); any other run's first draw waits for what is left of the compile.
+    if let Some(gate) = gate.as_ref().filter(|_| two_pass) {
         shade = shade.with_classic_while_compiling();
         raster.shared.set_classic_while_compiling(true);
         gate.watch(shade.pipelines_probe());
@@ -660,6 +702,9 @@ fn add_run(
             graph.add_pass(Box::new(raster.early.with_gate(gate.clone())));
             if two_pass {
                 graph.add_pass(Box::new(raster.hiz_late.with_gate(gate.clone()).while_wanted(tests_depth)));
+            }
+            if let Some(between) = between {
+                graph.add_pass(between.late);
             }
             graph.add_pass(Box::new(cull_late.with_gate(gate.clone())));
             graph.add_pass(Box::new(raster.late.with_gate(gate.clone())));

@@ -51,6 +51,31 @@ pub struct Texture {
 }
 
 impl Texture {
+    /// An sRGB picture (RGBA, 8 bits) as linear texels, its longest side at most `most` (each texel the mean
+    /// of what it covers).
+    pub fn from_srgb8(rgba: &[u8], w: u32, h: u32, most: u32) -> Self {
+        let k = w.max(h).div_ceil(most.max(1)).max(1);
+        let (tw, th) = ((w / k).max(1), (h / k).max(1));
+        let linear: Vec<f32> = (0..256).map(|v| srgb_to_linear(v as f32 / 255.0)).collect();
+        let n = (k * k) as f32;
+        let texels = (0..tw * th)
+            .map(|i| {
+                let mut sum = [0f32; 4];
+                for y in 0..k {
+                    for x in 0..k {
+                        let at = 4 * ((i / tw * k + y).min(h - 1) as usize * w as usize + (i % tw * k + x).min(w - 1) as usize);
+                        for c in 0..3 {
+                            sum[c] += linear[rgba[at + c] as usize];
+                        }
+                        sum[3] += f32::from(rgba[at + 3]) / 255.0;
+                    }
+                }
+                sum.map(|v| v / n)
+            })
+            .collect();
+        Self { w: tw, h: th, texels }
+    }
+
     /// Bilinear, wrapping.
     pub fn sample(&self, uv: [f32; 2]) -> [f32; 4] {
         let x = uv[0] * self.w as f32 - 0.5;

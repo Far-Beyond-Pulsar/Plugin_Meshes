@@ -233,6 +233,7 @@ mod tests {
             bounds_min: Vec3::splat(-1.0),
             bounds_max: Vec3::splat(1.0),
             emissive: 0.0,
+            light_through: Default::default(),
         };
         Impostor {
             desc,

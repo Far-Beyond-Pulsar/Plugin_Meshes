@@ -3,10 +3,11 @@
 //!
 //! A plant with no authored source (`.plantsrc`) is one flat mesh: every leaf written out. The
 //! meshes' builder groups such a mesh into pieces that repeat (connected pieces fitted onto a
-//! few prototypes by a rotation, a uniform scale and a translation) and what is left over (trunk,
+//! few prototypes by a rotation and a uniform scale, or by an affine map where only that
+//! fits) and what is left over (trunk,
 //! limbs, pieces that matched nothing). [`source_from_mesh`] writes that grouping as a
-//! [`PlantSource`]: the left-over as one prototype placed once, each fitted prototype placed once
-//! per member. The cook then treats it as it treats an authored source.
+//! [`PlantSource`]: the left-over and the small repeated parts as the pieces of one prototype placed
+//! once, each larger fitted prototype placed once per member. The cook then treats it as it treats an authored source.
 //!
 //! A fitted member is not its prototype exactly (the fit has a tolerance), and a flat mesh may
 //! fuse what an authored source keeps apart, so a derived cook is accepted only by measurement:
@@ -22,18 +23,26 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use helio_clade_format::cooked::Clade;
-use helio_clade_format::source::{Affine, MaterialRole, Piece, Placement, PlantSource, Prototype, SourceError, SourceMaterial, SourceMesh, SourceVertex, IDENTITY};
+use helio_clade_format::source::{Affine, MaterialRole, Opacity, Piece, Placement, PlantSource, Prototype, SourceError, SourceMaterial, SourceMesh, SourceVertex, IDENTITY};
 use rayon::prelude::*;
 
 use super::{plant, Shape};
 use crate::cook::{apply, choose, from_asset, roles, Thinning, DEFAULT_PIXEL_ERROR};
-use crate::fidelity::{camera_for, compare, quarter_pixel_moved, within_floor, Fidelity, Light, Material, Plant, Proto, Resolve, Vertex, View};
+use crate::fidelity::{camera_for, compare, quarter_pixel_moved, within_floor, Fidelity, Light, Material, Plant, Proto, Resolve, Texture, Vertex, View, V3};
 
 /// What a derived source must be made again for: a change of [`source_from_mesh`], of the gate's
 /// defaults ([`Gate::plan`]) or of the grouping it is given (`helio_vg_build::group_parts` and its
-/// default options) raises it, and every stored derived source, and every recorded failure, is then
+/// `PartsOptions::plant_source`) raises it, and every stored derived source, and every recorded failure, is then
 /// stale. A change of the cook raises `crate::cook::COOK_REVISION`, which a stored one also carries.
-pub const DERIVE_REVISION: u32 = 1;
+/// 3: a material holds its opacity and its texture's mean colour.
+pub const DERIVE_REVISION: u32 = 3;
+
+/// The fewest triangles a repeated part needs to be a prototype of its own, placed once a member: a
+/// cluster's worth. A placement in view takes rows of its own and at least one cluster of the cull whatever
+/// it holds, so a leaf of twenty triangles placed alone costs what a full cluster does (a tree of 65 000
+/// such leaves: 65 000 clusters at its coarsest). Smaller parts are pieces of the plant's own prototype:
+/// each kind is still cooked once, and the plant's clusters hold many of them.
+pub const MIN_PLACED_TRIANGLES: usize = 128;
 
 /// The flat mesh a source is derived from: one material index a triangle.
 #[derive(Clone, Copy, Debug)]
@@ -117,12 +126,13 @@ fn compact(mesh: &FlatMesh<'_>, tris: &[u32]) -> SourceMesh {
     out
 }
 
-/// The instanced source of `mesh` under `grouping`: the remainder (when there is one) as the first
-/// prototype, placed once where the mesh has it, then each prototype of the grouping, placed once
-/// per member. Material `m` of the source is `materials[m]`, the mesh's own index.
+/// The instanced source of `mesh` under `grouping`: the remainder and every member of a part too small to
+/// be placed ([`MIN_PLACED_TRIANGLES`]) as the pieces of the first prototype, placed once where the mesh
+/// has it (when there are any), then each larger prototype of the grouping, placed once per member. Material `m` of the source is `materials[m]`, the mesh's own index.
 ///
 /// The source draws the mesh's triangle count exactly, or the grouping is refused: every triangle
-/// is in the remainder or stands behind one member, none twice. Deterministic.
+/// is in the remainder or stands behind one member, none twice. A remainder of leaves only becomes one
+/// piece per connected piece. Deterministic.
 pub fn source_from_mesh(mesh: &FlatMesh<'_>, materials: Vec<SourceMaterial>, grouping: &Grouping) -> Result<(PlantSource, DeriveStats), DeriveError> {
     let n = mesh.triangles.len();
     if n == 0 {
@@ -179,23 +189,49 @@ pub fn source_from_mesh(mesh: &FlatMesh<'_>, materials: Vec<SourceMaterial>, gro
     }
 
     let mut source = PlantSource { materials, ..PlantSource::default() };
-    let place = |source: &mut PlantSource, piece: SourceMesh| -> u32 {
-        source.meshes.push(piece);
-        let id = source.meshes.len() as u32 - 1;
-        source.prototypes.push(Prototype { pieces: vec![Piece { mesh: id, transform: IDENTITY }] });
-        id
+    let foliage: Vec<bool> = source.materials.iter().map(|m| m.role == MaterialRole::Foliage).collect();
+    let leaf = |t: &u32| foliage[mesh.triangle_material[*t as usize] as usize];
+    let mesh_of = |source: &mut PlantSource, tris: &[u32]| -> u32 {
+        source.meshes.push(compact(mesh, tris));
+        source.meshes.len() as u32 - 1
     };
-    let first = if grouping.remainder.is_empty() {
-        0
-    } else {
-        let id = place(&mut source, compact(mesh, &grouping.remainder));
-        source.placements.push(Placement { prototype: id, transform: IDENTITY });
-        1
-    };
-    for tris in &grouping.prototypes {
-        place(&mut source, compact(mesh, tris));
+    // The plant's own prototype: what is left over, and every repeated part too small to be placed.
+    let mut own: Vec<Piece> = Vec::new();
+    if !grouping.remainder.is_empty() {
+        if grouping.remainder.iter().all(leaf) {
+            // The cook keeps a mesh of leaves only as one piece, for authored leaves of several parts. What is
+            // left of a whole plant is no such leaf: each connected piece of it is one of its own, with its own
+            // levels and its own place in the thinning. (Beside bark the cook does this itself.)
+            let whole = compact(mesh, &grouping.remainder);
+            let proto = Proto {
+                verts: whole.vertices.iter().map(|v| Vertex { p: v.position, n: v.normal, uv: v.uv }).collect(),
+                tris: whole.triangles,
+                tri_material: whole.triangle_material,
+            };
+            for part in crate::cook::components(&proto) {
+                let tris: Vec<u32> = part.iter().map(|&t| grouping.remainder[t]).collect();
+                own.push(Piece { mesh: mesh_of(&mut source, &tris), transform: IDENTITY });
+            }
+        } else {
+            own.push(Piece { mesh: mesh_of(&mut source, &grouping.remainder), transform: IDENTITY });
+        }
     }
-    source.placements.extend(grouping.instances.iter().map(|(p, m)| Placement { prototype: first + p, transform: *m }));
+    let small: Vec<bool> = grouping.prototypes.iter().map(|tris| tris.len() < MIN_PLACED_TRIANGLES).collect();
+    let mut shared = vec![0u32; grouping.prototypes.len()];
+    for (p, tris) in grouping.prototypes.iter().enumerate().filter(|(p, _)| small[*p]) {
+        shared[p] = mesh_of(&mut source, tris);
+    }
+    own.extend(grouping.instances.iter().filter(|(p, _)| small[*p as usize]).map(|(p, m)| Piece { mesh: shared[*p as usize], transform: *m }));
+    if !own.is_empty() {
+        source.prototypes.push(Prototype { pieces: own });
+        source.placements.push(Placement { prototype: 0, transform: IDENTITY });
+    }
+    for (p, tris) in grouping.prototypes.iter().enumerate().filter(|(p, _)| !small[*p]) {
+        let id = mesh_of(&mut source, tris);
+        source.prototypes.push(Prototype { pieces: vec![Piece { mesh: id, transform: IDENTITY }] });
+        shared[p] = source.prototypes.len() as u32 - 1;
+    }
+    source.placements.extend(grouping.instances.iter().filter(|(p, _)| !small[*p as usize]).map(|(p, m)| Placement { prototype: shared[*p as usize], transform: *m }));
     source.validate().map_err(DeriveError::Source)?;
     let stats = DeriveStats {
         triangles: n as u64,
@@ -208,10 +244,39 @@ pub fn source_from_mesh(mesh: &FlatMesh<'_>, materials: Vec<SourceMaterial>, gro
     Ok((source, stats))
 }
 
-/// The materials both sides of the gate are drawn with: each source material's base colour, no
-/// texture (the cook reads none; a cut-out leaf is drawn whole on both sides alike).
+/// The materials the cook and its gates draw every form of a plant with: each source material's base colour, cut
+/// out by its opacity where the source holds it (a source without: the leaf is drawn whole on both sides alike).
 pub fn gate_materials(materials: &[SourceMaterial]) -> Vec<Material> {
-    materials.iter().map(|m| Material { tint: m.base_color, ..Material::default() }).collect()
+    materials
+        .iter()
+        .map(|m| {
+            let cut = m.alpha_cutoff.and(m.opacity.as_ref());
+            Material {
+                tint: m.base_color,
+                albedo: cut.map(|o| Texture { w: o.width, h: o.height, texels: o.alpha.iter().map(|&a| [1.0, 1.0, 1.0, f32::from(a) / 255.0]).collect() }),
+                alpha_cutoff: cut.and(m.alpha_cutoff),
+                ..Material::default()
+            }
+        })
+        .collect()
+}
+
+/// Whether the mesh has leaves: a triangle whose material is foliage (cut out, or seen from both sides). One
+/// without (a root, a bare vine) has nothing to repeat or to thin and is not made a Clade: it stays ordinary
+/// geometry. A material no triangle has does not count; bark seen from both sides does.
+pub fn has_leaves(triangle_material: &[u32], materials: &[SourceMaterial]) -> bool {
+    let leaf: Vec<bool> = materials.iter().map(|m| m.role == MaterialRole::Foliage).collect();
+    leaf.contains(&true) && triangle_material.iter().any(|&m| leaf.get(m as usize) == Some(&true))
+}
+
+/// What a source material holds of its base colour `texture`, at most [`MAX_OPACITY_SIDE`] a side: its mean colour
+/// where it is there, and its opacity when `cutoff` cuts any of it.
+pub fn surface_of(texture: &Texture, cutoff: Option<f32>) -> (V3, Option<Opacity>) {
+    let kept = |x: &&[f32; 4]| cutoff.is_none_or(|c| x[3] >= c);
+    let n = texture.texels.iter().filter(kept).count();
+    let mean = std::array::from_fn(|k| (texture.texels.iter().filter(kept).map(|x| f64::from(x[k])).sum::<f64>() / n.max(1) as f64) as f32);
+    let opacity = (n < texture.texels.len()).then(|| Opacity { width: texture.w, height: texture.h, alpha: texture.texels.iter().map(|x| (x[3] * 255.0).round() as u8).collect() });
+    (mean, opacity)
 }
 
 /// `mesh` as the measure's plant of one placement.
@@ -371,8 +436,8 @@ mod tests {
 
     fn materials() -> Vec<SourceMaterial> {
         vec![
-            SourceMaterial { name: "bark".into(), role: MaterialRole::Solid, albedo: String::new(), base_color: [0.3, 0.2, 0.1], alpha_cutoff: None, two_sided: false },
-            SourceMaterial { name: "leaf".into(), role: MaterialRole::Foliage, albedo: String::new(), base_color: [0.2, 0.5, 0.1], alpha_cutoff: Some(0.5), two_sided: true },
+            SourceMaterial { name: "bark".into(), role: MaterialRole::Solid, albedo: String::new(), base_color: [0.3, 0.2, 0.1], alpha_cutoff: None, two_sided: false, opacity: None },
+            SourceMaterial { name: "leaf".into(), role: MaterialRole::Foliage, albedo: String::new(), base_color: [0.2, 0.5, 0.1], alpha_cutoff: Some(0.5), two_sided: true, opacity: None },
         ]
     }
 
@@ -437,15 +502,24 @@ mod tests {
         cook_asset_with(source, 1, &CookOptions { tune_plant: false, ..CookOptions::DEFAULT })
     }
 
+    /// Leaves are what a triangle draws, not what the mesh lists.
+    #[test]
+    fn a_mesh_has_leaves_when_a_triangle_draws_one() {
+        let materials = materials();
+        assert!(has_leaves(&[0, 0, 1], &materials));
+        assert!(!has_leaves(&[0, 0, 0], &materials), "the leaf material is on no triangle");
+        assert!(!has_leaves(&[0, 1], &materials[..1]) && !has_leaves(&[], &materials));
+    }
+
     #[test]
     fn a_grouped_mesh_becomes_a_source_that_draws_the_same_triangles() {
         let t = tree(6);
         let (source, stats) = source_from_mesh(&t.flat(), materials(), &grouping(6)).unwrap();
-        assert_eq!(stats, DeriveStats { triangles: 16, instanced_triangles: 12, stored_triangles: 6, prototypes: 2, placements: 7 });
+        assert_eq!(stats, DeriveStats { triangles: 16, instanced_triangles: 12, stored_triangles: 6, prototypes: 1, placements: 1 });
         assert_eq!(source.drawn_triangles(), 16);
-        // The remainder is the first prototype, placed once; the leaf prototype follows.
-        assert_eq!(source.placements[0], Placement { prototype: 0, transform: IDENTITY });
-        assert!(source.placements[1..].iter().all(|p| p.prototype == 1));
+        // The trunk, then six pieces that share one leaf: too small to be placed one by one.
+        assert_eq!(source.placements, [Placement { prototype: 0, transform: IDENTITY }]);
+        assert_eq!(source.prototypes[0].pieces.iter().map(|p| p.mesh).collect::<Vec<_>>(), [0, 1, 1, 1, 1, 1, 1]);
         assert_eq!(source.meshes[0].triangle_material, vec![0; 4]);
         assert_eq!(source.meshes[1].triangle_material, vec![1; 2]);
         assert_eq!(source.meshes[1].vertices.len(), 4, "a prototype keeps only its own vertices");
@@ -461,6 +535,36 @@ mod tests {
         let res = Resolve { height: 128, ss: 2, frames: 1, fov_y: std::f32::consts::FRAC_PI_4 };
         let f = compare(&res.render(&inst, &cam, &Light::default()), &res.render(&full, &cam, &Light::default()));
         assert!(f.iou > 0.9999 && f.mean_abs < 1e-2, "{f:?}");
+    }
+
+    #[test]
+    fn a_repeated_part_that_fills_a_cluster_is_placed_and_leaves_alone_become_pieces() {
+        // Six fans of a cluster's triangles, and one leaf of two parts that repeats nowhere.
+        let fan = MIN_PLACED_TRIANGLES as u32;
+        let (mut vertices, mut triangles) = (Vec::new(), Vec::new());
+        for k in 0..6 {
+            let base = vertices.len() as u32;
+            for i in 0..fan + 2 {
+                let (s, c) = (i as f32 * 0.01).sin_cos();
+                let p = if i == 0 { [0.0; 3] } else { [c, s, 0.0] };
+                vertices.push(SourceVertex { position: [p[0] + 3.0 * k as f32, p[1], 0.0], normal: [0.0, 0.0, 1.0], uv: [0.0; 2] });
+            }
+            triangles.extend((1..=fan).map(|i| [base, base + i, base + i + 1]));
+        }
+        for x in [40.0, 50.0] {
+            let base = vertices.len() as u32;
+            vertices.extend([[x, 0.0, 0.0], [x + 1.0, 0.0, 0.0], [x, 1.0, 0.0]].map(|position| SourceVertex { position, normal: [0.0, 0.0, 1.0], uv: [0.0; 2] }));
+            triangles.push([base, base + 1, base + 2]);
+        }
+        let triangle_material = vec![1; triangles.len()];
+        let flat = FlatMesh { vertices: &vertices, triangles: &triangles, triangle_material: &triangle_material };
+        let mut to = [IDENTITY; 6];
+        to.iter_mut().enumerate().for_each(|(k, m)| m[0][3] = 3.0 * k as f32);
+        let grouping = Grouping { prototypes: vec![(0..fan).collect()], instances: to.map(|m| (0, m)).to_vec(), remainder: vec![6 * fan, 6 * fan + 1] };
+        let (source, stats) = source_from_mesh(&flat, materials(), &grouping).unwrap();
+        assert_eq!((stats.prototypes, stats.placements), (2, 7));
+        assert_eq!(source.prototypes[0].pieces.len(), 2, "each connected piece of what is left is its own");
+        assert!(source.placements[1..].iter().all(|p| p.prototype == 1));
     }
 
     #[test]

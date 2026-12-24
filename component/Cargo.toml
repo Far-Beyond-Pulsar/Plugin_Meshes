@@ -27,6 +27,7 @@ gpu = [
     "dep:helio-impostor-bake",
     "dep:helio-impostor-format",
     "dep:helio-pass-impostor",
+    "dep:helio-pass-instance-sets",
     "dep:helio-pass-object-batch",
     "dep:helio-pass-occlusion-cull",
     "dep:helio-pass-mesh-rays",
@@ -49,9 +50,14 @@ gpu = [
 ]
 # Preparing assets (impostor atlases, virtual geometry) on the preparation
 # thread. The editor's and the packager's: a game is built without it.
-prepare = ["gpu", "dep:asset_preparation", "dep:helio-clade-build", "dep:editor_task_queue"]
+prepare = ["gpu", "dep:asset_preparation", "dep:helio-clade-build", "dep:editor_task_queue", "dep:futures"]
 # Scene editing widgets are needed only when the editor links this component.
 editor = ["prepare", "dep:gpui-ce", "dep:ui", "dep:ui_common", "pulsar_reflection/prims-gpui", "plugin_editor_api/editor"]
+
+# What meshes' simple copies cost and how far they are off, from their files.
+[[example]]
+name = "copy_costs"
+required-features = ["gpu"]
 
 [dependencies]
 # The game's slim feature set (as pulsar_game): linking the plugin must not
@@ -80,6 +86,7 @@ helio-pass-gbuffer = { workspace = true, optional = true }
 helio-impostor-bake = { workspace = true, optional = true }
 helio-impostor-format = { workspace = true, optional = true }
 helio-pass-impostor = { workspace = true, optional = true }
+helio-pass-instance-sets = { workspace = true, optional = true }
 helio-pass-object-batch = { workspace = true, optional = true }
 helio-pass-occlusion-cull = { workspace = true, optional = true }
 helio-pass-mesh-rays = { workspace = true, optional = true }
@@ -98,6 +105,7 @@ helio-clade-build = { workspace = true, optional = true }
 helio-tasks = { workspace = true }
 asset_preparation = { workspace = true, optional = true }
 editor_task_queue = { workspace = true, optional = true }
+futures = { workspace = true, optional = true }
 parking_lot = { workspace = true }
 # The animation runtime and skeletal formats the skeletal mesh decodes and
 # drives (the animation plugin's crate; see the plan doc's step 1 audit).
@@ -144,6 +152,10 @@ profiling = { workspace = true }
 pollster = "=0.4.0"
 naga = { version = "31", features = ["wgsl-in"] }
 tempfile = { workspace = true }
+
+[[example]]
+name = "composed_plants"
+required-features = ["prepare"]
 
 [lints]
 workspace = true

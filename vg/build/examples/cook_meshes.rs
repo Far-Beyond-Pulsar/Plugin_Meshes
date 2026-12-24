@@ -7,6 +7,7 @@
 //!   --list         only say what each file needs
 //!   --force        also files whose cluster data is current
 //!   --every        also meshes whose settings do not ask for virtual geometry
+//!   --keep-cover   as the project setting Keep Thin Shapes: thin things do not fade with distance
 //!   --threads N    worker threads (default: all but two)
 //!   --memory-gib G most memory the builds may take together (default: half of what is free)
 //!   --profile      one at a time, with the time, processor time and memory of each stage
@@ -38,6 +39,7 @@ struct Options {
     list: bool,
     force: bool,
     every: bool,
+    keep_cover: bool,
     profile: bool,
     threads: Option<usize>,
     memory: Option<f64>,
@@ -54,6 +56,7 @@ fn options() -> Result<Options, String> {
             "--list" => o.list = true,
             "--force" => o.force = true,
             "--every" => o.every = true,
+            "--keep-cover" => o.keep_cover = true,
             "--profile" => o.profile = true,
             "--threads" => o.threads = Some(value()?.parse().map_err(|_| "--threads: a number")?),
             "--memory-gib" => o.memory = Some(value()?.parse().map_err(|_| "--memory-gib: a number")?),
@@ -103,7 +106,7 @@ fn cook(path: &Path, head: &Head, o: &Options) -> Result<String, String> {
     let mut stages: BTreeMap<Stage, (f64, f64)> = BTreeMap::new();
     let begin = (Instant::now(), process::cpu_seconds());
     let mut last = begin;
-    let built = build_vgeo_observed(&input, &options, &mut |stage| {
+    let built = build_vgeo_observed(&input, &options, o.keep_cover, &mut |stage| {
         let now = (Instant::now(), process::cpu_seconds());
         let sum = stages.entry(stage).or_default();
         sum.0 += (now.0 - last.0).as_secs_f64();
@@ -125,7 +128,7 @@ fn cook(path: &Path, head: &Head, o: &Options) -> Result<String, String> {
             said += &format!("\n    {:9}{w:8.2} s {:5.1} cores", format!("{stage:?}"), c / w.max(1e-9));
         }
     }
-    let bytes = built.map_err(|e| format!("{e} ({said})"))?;
+    let bytes = built.map_err(|e| format!("{} ({said})", explain(&e, &input)))?;
     drop(mesh);
     match &o.out {
         Some(folder) => {
@@ -169,7 +172,7 @@ fn main() -> std::process::ExitCode {
     let mut work: Vec<(PathBuf, Head)> = Vec::new();
     let (mut current, mut unasked) = (0, 0);
     for path in files {
-        match Head::read(&path) {
+        match Head::read(&path, o.keep_cover) {
             Err(e) => fail(&path, &e),
             Ok((_, true)) if !o.force => current += 1,
             Ok((head, _)) if head.translucent => println!("left {}: translucent surfaces stay classic", name(&path)),

@@ -84,6 +84,8 @@ struct BakeResult {
     // The radiance it gives off: rg, then b, as half floats; beside b, the
     // material's own occlusion.
     emissive: vec2<u32>,
+    through_shift: vec3<f32>,
+    directional: f32,
 }
 
 struct Sample {
@@ -103,6 +105,8 @@ struct Sample {
     metallic: f32,
     transmission: f32,
     emissive: array<f32, 3>,
+    through_shift: vec3<f32>,
+    directional: f32,
 }
 
 // `helio_impostor_bake::Texel`.
@@ -117,6 +121,8 @@ struct Texel {
     metallic: f32,
     transmission: f32,
     emissive: array<f32, 3>,
+    through_shift: vec3<f32>,
+    directional: f32,
 }
 
 @group(0) @binding(0) var<uniform> params: BakeParams;
@@ -616,6 +622,8 @@ fn bake_resolve(@builtin(global_invocation_id) id: vec3<u32>) {
     sample.transmission = result.transmission;
     let glow = unpack2x16float(result.emissive.x);
     sample.emissive = array<f32, 3>(glow.x, glow.y, unpack2x16float(result.emissive.y).x);
+    sample.through_shift = result.through_shift;
+    sample.directional = result.directional;
     samples[point.ray] = sample;
 }
 
@@ -720,6 +728,8 @@ fn bake_texels(@builtin(global_invocation_id) id: vec3<u32>) {
         sum.roughness += sample.roughness;
         sum.metallic += sample.metallic;
         sum.transmission += sample.transmission;
+        sum.through_shift += sample.through_shift;
+        sum.directional += sample.directional;
         emissive += vec3<f32>(sample.emissive[0], sample.emissive[1], sample.emissive[2]);
     }
     // A texel nothing covers has no coverage; the atlas gives it its values.
@@ -739,6 +749,8 @@ fn bake_texels(@builtin(global_invocation_id) id: vec3<u32>) {
         sum.roughness /= hits;
         sum.metallic /= hits;
         sum.transmission /= hits;
+        sum.through_shift /= hits;
+        sum.directional /= hits;
         emissive /= hits;
         sum.emissive = array<f32, 3>(emissive.x, emissive.y, emissive.z);
     }

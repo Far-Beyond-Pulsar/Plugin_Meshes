@@ -28,6 +28,7 @@ use pulsar_scenedb::gpu::{BufferKey, GpuMirrorHandle};
 
 use crate::authored_lod::{AuthoredLodKeys, AuthoredLodSelection};
 use crate::impostor_host::ImpostorHost;
+use crate::instanced_mesh_host::InstancedMeshHost;
 use crate::owned_geometry_host::OwnedGeometryHost;
 use crate::vg_settings::{VirtualGeometryMode, VirtualGeometrySettings};
 use crate::virtual_geometry_host::VirtualGeometryHost;
@@ -68,9 +69,14 @@ fn transparency_settings() -> helio_pass_transparent::TransparencySettings {
 /// One renderer's meshes part.
 pub struct MeshesHostPart {
     virtual_geometry: VirtualGeometryHost,
+    /// Says in the editor's tasks how many meshes are still loading.
+    #[cfg(feature = "prepare")]
+    loading: crate::loading_status::LoadingStatus,
     impostors: ImpostorHost,
     /// The geometry of owners without mesh objects (stored foliage), held resident for them.
     owned_geometry: OwnedGeometryHost,
+    /// The meshes placed from instance files.
+    instanced: InstancedMeshHost,
     /// Replaces the project's virtual-geometry settings (tests, tools).
     settings_override: Option<VirtualGeometrySettings>,
     /// The share of the display's resolution the renderer's frames have, as it was last seen:
@@ -78,11 +84,15 @@ pub struct MeshesHostPart {
     render_scale: f32,
     /// What the Problems panel says about the settings.
     findings: crate::settings_findings::SettingsFindings,
+    /// Virtual geometry's loaded detail beside its limit.
+    detail: crate::detail_memory::DetailMemory,
     /// What the Problems panel says about LOD levels that cannot be drawn.
     lod_findings: crate::lod_findings::LodFindings,
     /// The ray-traced scene, made on the first frame (the renderer's
     /// device says whether it has ray queries).
     ray_scene: RayScene,
+    /// What the meshes still loading will upload, told to the pools.
+    expected_geometry: crate::expected_geometry::ExpectedGeometry,
     /// The skin cache, made with the renderer (its pipeline compiles then).
     skin_cache: Option<crate::skin_cache::SkinCache>,
     /// Microseconds the last frame's impostor sync and virtual-geometry sync
@@ -101,13 +111,18 @@ impl MeshesHostPart {
     pub fn new() -> Self {
         Self {
             virtual_geometry: VirtualGeometryHost::new(),
+            #[cfg(feature = "prepare")]
+            loading: Default::default(),
             impostors: ImpostorHost::new(),
             owned_geometry: OwnedGeometryHost::new(),
+            instanced: InstancedMeshHost::new(),
             settings_override: None,
             render_scale: 1.0,
             findings: Default::default(),
+            detail: Default::default(),
             lod_findings: Default::default(),
             ray_scene: RayScene::Pending,
+            expected_geometry: Default::default(),
             skin_cache: None,
             sync_micros: [0; 2],
         }
@@ -202,8 +217,15 @@ pub fn virtual_geometry_runtime_settings(
         meshes,
         tau_px: settings.tau_pixels,
         page_budget_mb: settings.page_budget_mb,
+        page_uploads: settings.page_uploads,
+        coarsest_tau_px: settings.coarser_when_full.then_some(settings.coarser_limit),
         max_visible_clusters: settings.max_visible_clusters,
         two_phase_occlusion: settings.two_phase_occlusion,
+        fit_surface_bins: settings.fit_cut_outs,
+        leaf_error: settings.plant_detail,
+        ask_in_view: settings.ask_in_view.then_some(settings.ask_margin / 100.0),
+        sw_edge_px: settings.compute_edge,
+        sw_edge_masked_px: settings.compute_edge_leaves,
         prefetch_factor: settings.prefetch_factor,
         tile_density_limit: settings.tile_density_limit,
         ..helio_vg_stream::VgRuntimeSettings::default()
@@ -218,6 +240,7 @@ impl RenderHostPart for MeshesHostPart {
             helio_pass_impostor::with_impostors(config, self.impostors.runtime(), impostor_settings());
         config.features.insert(transparency_settings());
         config.features.insert(self.owned_geometry.link());
+        config.features.insert(self.instanced.link());
         config
     }
 
@@ -267,6 +290,7 @@ impl RenderHostPart for MeshesHostPart {
             self.impostors.ready_derivation(device),
             self.impostors.mean_derivation(device),
             self.owned_geometry.derivation(device),
+            self.instanced.derivation(device),
             self.virtual_geometry.instances_derivation(device),
             Box::new(lod),
         ]
@@ -313,6 +337,7 @@ impl RenderHostPart for MeshesHostPart {
                 self.owned_geometry.wants_plants(),
                 self.virtual_geometry.runtime().foliage_cull_fell_back(),
             );
+            self.expected_geometry.update(&scene.world, mirror.store());
             {
                 profiling::profile_scope!("lod.findings");
                 self.lod_findings.update(&scene.world);
@@ -333,7 +358,7 @@ impl RenderHostPart for MeshesHostPart {
                         foliage_cull: clade.cull,
                         ..virtual_geometry_runtime_settings(settings, clade.enabled)
                     },
-                    settings.fallback_relative_error,
+                    settings.copies(),
                 );
                 self.sync_micros[1] = started.elapsed().as_micros() as u64;
             }
@@ -342,6 +367,10 @@ impl RenderHostPart for MeshesHostPart {
         {
             profiling::profile_scope!("owned_geometry.sync");
             self.owned_geometry.sync(scene, &mirror, self.virtual_geometry.runtime(), clade);
+        }
+        {
+            profiling::profile_scope!("instanced_meshes.sync");
+            self.instanced.sync(scene, &self.owned_geometry, self.virtual_geometry.runtime());
         }
         if let RayScene::Ready(rays) = &mut self.ray_scene {
             profiling::profile_scope!("ray_scene.stream");
@@ -373,6 +402,9 @@ impl RenderHostPart for MeshesHostPart {
         camera: Option<&helio::Camera>,
     ) {
         self.render_scale = renderer.render_scale();
+        if self.instanced.takes_rebuild() {
+            renderer.request_graph_rebuild();
+        }
         if matches!(self.ray_scene, RayScene::Pending) {
             self.ray_scene = match crate::ray_scene::WorldRayScene::new(
                 renderer.device().clone(),
@@ -418,9 +450,18 @@ impl RenderHostPart for MeshesHostPart {
         let stats = renderer.frame_stats().clone();
         skins.report(&stats);
         self.impostors.report(&stats);
+        self.instanced.report(&stats);
+        #[cfg(feature = "prepare")]
+        self.loading.follow(self.virtual_geometry.loading_meshes(), std::time::Instant::now());
+        self.detail.update(self.virtual_geometry.runtime(), &device, &stats);
         let geometry = self.virtual_geometry.geometry_bytes();
         stats.add_named(helio_mesh_api::stats::VG_FALLBACK_BYTES, geometry.fallback);
         stats.add_named(helio_mesh_api::stats::VG_CLASSIC_BYTES, geometry.classic);
+        let copies = self.virtual_geometry.copy_memory();
+        stats.add_named(helio_mesh_api::stats::VG_COPIES_FLOOR_BYTES, copies.floor);
+        stats.add_named(helio_mesh_api::stats::VG_COPIES_EXTRA_BYTES, copies.extra);
+        stats.add_named(helio_mesh_api::stats::VG_COPIES_LIMIT_BYTES, copies.limit);
+        stats.add_named(helio_mesh_api::stats::VG_COPIES_COARSER, u64::from(copies.coarser));
         stats.add_named(helio_mesh_api::stats::CPU_IMPOSTORS_SYNC_US, self.sync_micros[0]);
         stats.add_named(
             helio_mesh_api::stats::CPU_VIRTUAL_GEOMETRY_SYNC_US,
@@ -429,6 +470,7 @@ impl RenderHostPart for MeshesHostPart {
         if let RayScene::Ready(rays) = &mut self.ray_scene {
             profiling::profile_scope!("ray_scene.prepare");
             let started = std::time::Instant::now();
+            rays.set_instance_sets(self.instanced.ray_sets());
             rays.set_opaque_glass_shadows(transparency_settings().opaque_shadows);
             rays.prepare(
                 &scene.world,
@@ -457,6 +499,8 @@ impl RenderHostPart for MeshesHostPart {
                 renderer.set_scene_payload(&helio_mesh_api::RAY_PROGRAMS, rays.programs());
                 renderer
                     .set_scene_payload(&helio_mesh_api::RAY_GROUND_ROWS, Arc::new(rays.ground_rows()));
+                // In display pixels: never fewer than the rendered ones a ray's footprint counts in.
+                renderer.set_scene_payload(&helio_mesh_api::RAY_DRAWN_ERROR, Arc::new(self.virtual_geometry.runtime().drawn_tau_px()));
             }
             match rays.emitters() {
                 Some(emitters) => {
@@ -502,8 +546,17 @@ mod tests {
             prefetch_factor: 4.5,
             tile_density_limit: 0.0,
             page_budget_mb: 777,
+            page_uploads: 33,
+            coarser_when_full: true,
+            coarser_limit: 9.0,
             max_visible_clusters: 123_456,
             two_phase_occlusion: false,
+            fit_cut_outs: false,
+            plant_detail: 0.5,
+            ask_in_view: true,
+            ask_margin: 25.0,
+            compute_edge: 7.0,
+            compute_edge_leaves: 9.0,
             ..VirtualGeometrySettings::default()
         };
         let runtime = virtual_geometry_runtime_settings(settings, false);
@@ -514,9 +567,16 @@ mod tests {
             runtime.tile_density_limit, 0.0,
             "0 (valve off) is forwarded"
         );
-        assert_eq!(runtime.page_budget_mb, 777);
+        assert_eq!((runtime.page_budget_mb, runtime.page_uploads), (777, 33));
+        assert_eq!(runtime.coarsest_tau_px, Some(9.0));
+        let off = VirtualGeometrySettings { coarser_when_full: false, ..settings };
+        assert_eq!(virtual_geometry_runtime_settings(off, false).coarsest_tau_px, None);
         assert_eq!(runtime.max_visible_clusters, 123_456);
         assert!(!runtime.two_phase_occlusion);
+        assert!(!runtime.fit_surface_bins);
+        assert_eq!((runtime.leaf_error, runtime.sw_edge_px, runtime.sw_edge_masked_px), (0.5, 7.0, 9.0));
+        assert_eq!(runtime.ask_in_view, Some(0.25));
+        assert_eq!(virtual_geometry_runtime_settings(VirtualGeometrySettings::default(), false).ask_in_view, None);
     }
 
     /// Clade has its own switch (the user's decision, 2026-12-10): with the project's mode off and

@@ -22,3 +22,6 @@ naga = { version = "31", features = ["wgsl-in", "hlsl-out"] }
 pollster = { version = "0.4" }
 glam = { workspace = true }
 helio-vg-build = { workspace = true }
+# The frame's depth pyramid in front of the cull, as a frame has it.
+helio-frame-api = { workspace = true }
+helio-pass-hiz = { workspace = true }

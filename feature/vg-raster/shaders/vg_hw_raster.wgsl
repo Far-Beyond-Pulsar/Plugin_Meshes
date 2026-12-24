@@ -1,5 +1,8 @@
 // Tier 1: hardware visibility-buffer raster by vertex pulling.
 //
+// Drawn by two pipelines: one culls back faces, the other, for two-sided
+// surfaces that cut nothing out, does not.
+//
 // One `draw_indirect` per triangle-count bin (32/64/96/128): vertex_count =
 // 3 * bin cap, instance_count = clusters in the bin, first_instance = 0. The
 // bin's first cluster in `vg_visible` arrives as `bin_first` (its range word,

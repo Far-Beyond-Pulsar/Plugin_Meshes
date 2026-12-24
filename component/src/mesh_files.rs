@@ -44,41 +44,83 @@ pub fn load_mesh_upload(path: &Path) -> Option<MeshUpload> {
 /// source formats are converted with section merging enabled, so assigning an
 /// FBX path directly to `StaticMeshComponent` preserves its material groups.
 pub fn load_mesh_asset_upload(path: &Path) -> Option<crate::mesh_cache::MeshAssetUpload> {
-    // Engine-native baked mesh asset (`.mesh`), produced at import time from the
-    // source model. Load it directly — no conversion or options (issues #391/#409).
-    if path.extension().and_then(|e| e.to_str()) == Some("mesh") {
-        let bytes = engine_fs::virtual_fs::read_file(path).ok()?;
-        let (mut asset, id) = crate::mesh_cache::decode_asset(&bytes)?;
-
-        // Content-id provenance (Pulsar-Native#658): prime the memoization
-        // cache now, from the id `decode` just produced (read directly for
-        // v2-v5, computed on the fly for v1) — so `MeshAssetPath::content_id`'s
-        // later resolve, driven by SceneDB's GPU-mirror write dispatch, is
-        // a warm hit instead of a second cold hash of this same file.
-        crate::mesh_cache::prime_content_id_cache(path, id);
-
-        // v1 backfill: a file with no header id gets upgraded to v5 in
-        // place, atomically (write to a sibling temp file, then rename —
-        // never a partial/torn write visible to a concurrent reader) so
-        // the NEXT load reads the id straight from the header instead of
-        // re-hashing. Best-effort: any failure here (read-only project
-        // dir, concurrent access, etc.) is silently ignored -- the load
-        // itself already succeeded with a correct in-memory id, and the
-        // upgrade is a pure optimization, never load-bearing.
-        if bytes.len() >= 8 && u32::from_le_bytes(bytes[4..8].try_into().unwrap_or_default()) == 1 {
-            let upgraded = crate::mesh_cache::encode_asset(&asset, id);
-            let tmp = path.with_extension("mesh.tmp");
-            if engine_fs::virtual_fs::write_file(&tmp, &upgraded).is_ok() {
-                let _ = engine_fs::virtual_fs::rename(&tmp, path);
-            }
-        }
-
-        // Meshes baked before UV fallback existed still show UV materials
-        // (applied after the backfill so the file's stored bytes stay as baked).
-        crate::mesh_cache::ensure_uv0(&mut asset.geometry);
-        return Some(asset);
+    if !is_native(path) {
+        return load_source(path);
     }
+    read_native(path).map(|(asset, ..)| asset)
+}
 
+/// The native mesh at `path` in memory, its content id and its version.
+fn read_native(path: &Path) -> Option<(crate::mesh_cache::MeshAssetUpload, u128, u32)> {
+    let (mut asset, id, version) = crate::mesh_cache::read_asset_file(path)?;
+    note_native(path, id, version);
+    // Meshes baked before UV fallback existed still show UV materials
+    // (the file's stored bytes stay as baked).
+    crate::mesh_cache::ensure_uv0(&mut asset.geometry);
+    Some((asset, id, version))
+}
+
+/// [`load_mesh_asset_upload`] for a reader that shares the geometry rather than
+/// changes it, and the content id of a native mesh (0 for others): a native
+/// mesh is mapped (an older version from its converted geometry in the project's
+/// cache), and takes no memory until it is read.
+pub fn open_mesh_asset(path: &Path) -> Option<(crate::mesh_cache::MeshAssetFile, u128)> {
+    if is_native(path) {
+        // Reads the vertices up to the first with a UV: the first, in nearly every mesh.
+        if let Some((asset, id)) = crate::mesh_cache::map_asset(path)
+            .filter(|(asset, _)| !crate::mesh_cache::lacks_uv0(&asset.vertices))
+            .or_else(|| crate::mesh_cache::open_converted(path))
+        {
+            crate::mesh_cache::prime_content_id_cache(path, id);
+            note_memory(path, &asset);
+            return Some((asset, id));
+        }
+        let (asset, id, _) = read_native(path)?;
+        let asset = asset.into();
+        note_memory(path, &asset);
+        return Some((asset, id));
+    }
+    let asset = load_mesh_asset_upload(path)?;
+    let id = crate::mesh_cache::content_id_for_path(path).unwrap_or(0);
+    Some((asset.into(), id))
+}
+
+/// A native mesh was opened: one held in memory only because of its file's
+/// format is told of (`old_mesh_files`), not one of a game's packs.
+fn note_memory(path: &Path, asset: &crate::mesh_cache::MeshAssetFile) {
+    #[cfg(feature = "prepare")]
+    {
+        let bytes = asset.vertices.heap_bytes() + asset.indices.heap_bytes();
+        if bytes > 0 && crate::mesh_cache::is_old_file(path) {
+            crate::old_mesh_files::read_into_memory(path, bytes as u64);
+        }
+    }
+    #[cfg(not(feature = "prepare"))]
+    let _ = (path, asset);
+}
+
+/// Whether `path` names an engine-native baked mesh (`.mesh`), produced at
+/// import time: loaded directly, no conversion or options (issues #391/#409).
+fn is_native(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()) == Some("mesh")
+}
+
+/// After a load of the native mesh at `path`: its content id is known, so
+/// `MeshAssetPath::content_id`'s later resolve, driven by SceneDB's GPU-mirror
+/// write dispatch, is a warm hit (Pulsar-Native#658). A v1 file, whose id had to
+/// be hashed, is rewritten as the current version, which stores it. That is an
+/// optimization: a failure (a read-only project) changes nothing for the load.
+fn note_native(path: &Path, id: u128, version: u32) {
+    if version == 1 {
+        if let Err(error) = crate::mesh_cache::upgrade_asset(path) {
+            tracing::debug!("[meshes] {}: not upgraded: {error}", path.display());
+        }
+    }
+    crate::mesh_cache::prime_content_id_cache(path, id);
+}
+
+/// A source model converted, or an embedded primitive.
+fn load_source(path: &Path) -> Option<crate::mesh_cache::MeshAssetUpload> {
     #[cfg(feature = "gpu")]
     if engine_fs::virtual_fs::exists(path).unwrap_or(false) {
         return convert_model(path);

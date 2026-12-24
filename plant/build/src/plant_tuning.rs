@@ -13,7 +13,7 @@
 //!    [`BUDGET`] or come within 5% of the largest cap's (quality first, the budget bounding it).
 //! 2. **Exponents:** twigs bisected with leaves unthinned, then leaves, so the thinned plant covers
 //!    what the full plant covers, the mean of each view's ratio over the hand-over, 50% and 25% views ([`STEPS`] halvings
-//!    each over [`EXPONENT_RANGE`], ending on the 1/256 grid; 1 when coverage does not move).
+//!    each over [`EXPONENT_RANGE`], ending on the 1/256 grid; 1 when it moves the cover under [`MIN_EFFECT`]).
 //! 3. **Thinning size:** the largest of [`PART_PX`] at which every hand-over view is within the
 //!    gate's floor (IoU, colour mean, p99 no worse than the full plant moved a quarter pixel; area
 //!    within 1.5%) and the hand-over triangles fit [`BUDGET`]; when none is, the one with the most
@@ -48,6 +48,11 @@ pub const SS: u32 = 2;
 pub const FRAMES: u32 = 8;
 pub const NEAR_FRAMES: u32 = 4;
 pub const STEPS: u32 = 8;
+/// The least change of cover over the whole exponent range that says anything about the exponent. Below it the
+/// views hardly thin the pieces (a plant of few large leaves), so what decides is the other pieces' error; the
+/// exponent then lands on an end of its range and is wrong where the thinning does begin: a young hornbeam's
+/// leaves moved the cover by 0.0011, got 0.5, and the tree covered 0.83 of itself at 50 pixels.
+pub const MIN_EFFECT: f64 = 0.005;
 /// Triangles a canopy plant may draw at its hand-over (plan: 8 M over about 22 plants).
 pub const BUDGET: f64 = 364_000.0;
 
@@ -112,31 +117,9 @@ pub fn solve(pieces: &Plant, cooked: &Cooked, roles: &[Role]) -> PlantTuning {
         let c: Vec<f64> = all.par_iter().map(|v| covered(&thinned(v, thin, plant))).collect();
         c.iter().zip(&full).map(|(c, f)| c / f.max(1e-12)).sum::<f64>() / c.len().max(1) as f64
     };
-    let bisect = |f: &dyn Fn(f32) -> f64| -> f32 {
-        let (mut lo, mut hi) = EXPONENT_RANGE;
-        let (f_lo, f_hi) = (f(lo), f(hi));
-        if (f_hi - f_lo).abs() < 1e-4 {
-            return 1.0;
-        }
-        if f_lo >= 1.0 {
-            return lo;
-        }
-        if f_hi <= 1.0 {
-            return hi;
-        }
-        for _ in 0..STEPS {
-            let mid = 0.5 * (lo + hi);
-            if f(mid) > 1.0 {
-                hi = mid;
-            } else {
-                lo = mid;
-            }
-        }
-        quantize_exponent(0.5 * (lo + hi))
-    };
     let twigs_only = Thinning { min_part_px: 0.0, ..thin };
-    plant.exponents[1] = bisect(&|e| ratio(&twigs_only, PlantTuning { exponents: [1.0, e], ..plant }));
-    let leaf_at = |plant: PlantTuning| bisect(&|e| ratio(&thin, PlantTuning { exponents: [e, plant.exponents[1]], ..plant }));
+    plant.exponents[1] = solve_exponent(&|e| ratio(&twigs_only, PlantTuning { exponents: [1.0, e], ..plant }));
+    let leaf_at = |plant: PlantTuning| solve_exponent(&|e| ratio(&thin, PlantTuning { exponents: [e, plant.exponents[1]], ..plant }));
     plant.exponents[0] = leaf_at(plant);
 
     // 3. Thinning size: views within the floor at the hand-over.
@@ -193,6 +176,32 @@ pub fn solve(pieces: &Plant, cooked: &Cooked, roles: &[Role]) -> PlantTuning {
     PlantTuning { twig_px, ..plant }
 }
 
+/// The exponent at which `ratio`, the thinned plant's cover over the full plant's, is 1: [`STEPS`] halvings
+/// of [`EXPONENT_RANGE`], its nearer end when neither end reaches 1. Exactly 1 when the whole range moves
+/// the cover by less than [`MIN_EFFECT`].
+fn solve_exponent(ratio: &dyn Fn(f32) -> f64) -> f32 {
+    let (mut lo, mut hi) = EXPONENT_RANGE;
+    let (at_lo, at_hi) = (ratio(lo), ratio(hi));
+    if (at_hi - at_lo).abs() < MIN_EFFECT {
+        return 1.0;
+    }
+    if at_lo >= 1.0 {
+        return lo;
+    }
+    if at_hi <= 1.0 {
+        return hi;
+    }
+    for _ in 0..STEPS {
+        let mid = 0.5 * (lo + hi);
+        if ratio(mid) > 1.0 {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    quantize_exponent(0.5 * (lo + hi))
+}
+
 /// One twig width tried on a plant.
 #[derive(Clone, Copy)]
 struct TwigTrial {
@@ -225,6 +234,15 @@ fn choose_twig_px(nearest_views: usize, mut trial: impl FnMut(f32) -> TwigTrial)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_exponent_the_views_cannot_see_stays_one() {
+        // The hornbeam's: slightly over 1 all along, for a reason that is not the leaves.
+        assert_eq!(solve_exponent(&|e| 1.0001 + 0.0011 * f64::from(e - 0.5)), 1.0);
+        let solved = solve_exponent(&|e| 1.0 + 0.04 * f64::from(e - 0.8));
+        assert!((solved - 0.8).abs() <= 1.0 / 128.0, "{solved}");
+        assert_eq!(solve_exponent(&|e| 1.01 + 0.04 * f64::from(e - 0.5)), 0.5);
+    }
 
     /// The choice over made-up measurements, one per width: the setting's, then 0.75, then 0.5.
     fn chosen(trials: [(usize, usize, f64); 3]) -> f32 {

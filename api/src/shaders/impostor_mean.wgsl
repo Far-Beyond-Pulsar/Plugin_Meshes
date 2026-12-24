@@ -13,12 +13,24 @@ struct ImpostorMean {
     surface: vec4<f32>,
     // A slot's row: the first view row, the grid (views a side; 0: no view rows), the mapping
     // (`IMPOSTOR_SPHERE` or the upper hemisphere) in the low half and the atlas's radius in the high half, and
-    // half the width and height of a view's frame (`unpack2x16float`), mesh units. Zero in a view row.
+    // half the width and height of a view's frame (`unpack2x16float`), mesh units.
+    // A view's row: the atlas's light through (`impostor_light_through`), then zeros.
     views: vec4<u32>,
 }
 
 // What an atlas's surface map alpha is the transmission over (`helio_impostor_format::TRANSMISSION_SCALE`).
 const IMPOSTOR_TRANSMISSION_SCALE: f32 = 8.0;
+
+// What the light an atlas's texels let through has beyond their colour times their transmission
+// (`helio_impostor_format::LightThrough`): a tint, and in w the share that follows the light's direction.
+// 0 is the plain one, white and even.
+fn impostor_light_through(packed: u32) -> vec4<f32> {
+    if packed == 0u {
+        return vec4<f32>(1.0, 1.0, 1.0, 0.0);
+    }
+    let tint = vec3<f32>(vec3<u32>(packed >> 7u, packed >> 15u, packed >> 23u) & vec3<u32>(255u)) / 254.0;
+    return vec4<f32>(tint * tint * 4.0, f32(packed & 127u) / 127.0);
+}
 
 // A view's frame boxed down to `IMPOSTOR_THUMB_TEXELS` a side (`helio_mesh_api::ImpostorThumbTexel`, 8 bytes a texel;
 // `IMPOSTOR_THUMBS`): what a plant a few pixels wide is drawn from in place of its atlas.

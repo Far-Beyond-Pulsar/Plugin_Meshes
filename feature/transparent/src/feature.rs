@@ -60,7 +60,8 @@ impl Feature for TransparentDrawers {
                     let front = media::front(build.env);
                     let pass = TransparentPass::new(build.env.device, build.env.scene_format())
                         .with_specular_aa(specular_aa(build.env))
-                        .with_settings(transparency(build.env));
+                        .with_settings(transparency(build.env))
+                        .with_light_grid(build.env.device);
                     let pass = with_templates(pass, build.env);
                     let pass = if build.env.setting::<color::ReactiveMask>().is_some() {
                         pass.with_reactive_mask()

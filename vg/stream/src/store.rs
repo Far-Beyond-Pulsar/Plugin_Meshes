@@ -65,18 +65,20 @@ impl GrowBuf {
     }
     /// Grow to at least `needed` bytes (geometric), recording the copy of the
     /// old contents into `copies` when `keep` (the caller submits it before it
-    /// writes the new buffer). Returns whether the buffer was replaced.
+    /// writes the new buffer). It doubles, up to `most` bytes while those are
+    /// enough. Returns whether the buffer was replaced.
     fn ensure(
         &mut self,
         device: &wgpu::Device,
         copies: &mut Option<wgpu::CommandEncoder>,
         needed: u64,
+        most: u64,
         keep: bool,
     ) -> bool {
         if needed <= self.size {
             return false;
         }
-        let new_size = needed.max(self.size * 2).next_multiple_of(4);
+        let new_size = needed.max((self.size * 2).min(most)).next_multiple_of(4);
         let new = Self::make(device, self.label, new_size);
         if keep {
             copies
@@ -111,12 +113,21 @@ impl VgAssetHandle {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct VgPoolStats {
     pub resident_pages: u32,
     pub root_pages_resident: u32,
     pub slot_capacity: u32,
     pub slot_limit: u32,
+    /// The most slots the device can bind in one buffer, whatever the limit.
+    pub slot_ceiling: u32,
+    /// Pages the views need as of the last readback, in the pool or not, and
+    /// every root page.
+    pub wanted_pages: u32,
+    /// Pages the last readback asked for, loading ahead included, and those left out as only
+    /// something outside the view wants them.
+    pub asked_pages: u32,
+    pub left_out_pages: u32,
     pub resident_bytes: u64,
     /// Bytes of the allocated page pool buffer.
     pub pool_buffer_bytes: u64,
@@ -125,7 +136,11 @@ pub struct VgPoolStats {
     pub failures: u64,
     /// Pages whose CPU bytes are tracked by SceneDB `Residency`.
     pub cpu_tracked_pages: u32,
-    pub feedback_overflows: u64,
+    /// Pages the cut needs that are not in the pool, after the last update.
+    pub waiting_pages: u32,
+    /// The largest error on screen still waiting for its page, as a multiple of
+    /// the threshold it may reach (0 when none waits).
+    pub waiting_error: f32,
 }
 
 struct Pending {
@@ -150,10 +165,13 @@ pub struct VgAssetStore {
     staging: wgpu::Buffer,
     pending: Option<Pending>,
     content_version: u64,
-    feedback_overflows: u64,
     largest: GpuAssetHeader,
     /// Whether [`Self::poll_feedback`] polls the device itself.
     polls_device: bool,
+    /// The most slots one buffer of the device holds.
+    slot_ceiling: u32,
+    /// The limit last asked for ([`Self::set_pool_limit`]), in slots.
+    asked_slots: u32,
 }
 
 fn make_staging(device: &wgpu::Device, bytes: u64) -> wgpu::Buffer {
@@ -173,7 +191,8 @@ impl VgAssetStore {
         let device_slots = (device_bytes / u64::from(PAGE_BYTES)).min(u64::from(u32::MAX)) as u32;
         let budget_slots =
             (u64::from(cfg.budget_mb) * 1024 * 1024 / u64::from(PAGE_BYTES)).max(1) as u32;
-        let slot_limit = budget_slots.min(device_slots).max(1);
+        let slot_ceiling = device_slots.max(1);
+        let slot_limit = budget_slots.min(slot_ceiling);
         let core = StoreCore::new(cfg.clone(), slot_limit);
 
         let pool = GrowBuf::new(
@@ -214,13 +233,8 @@ impl VgAssetStore {
             0,
             &vec![0u8; (quant.size as usize).min(1 << 20)],
         );
-        let fb_layout = FeedbackLayout::new(cfg.request_capacity.max(1), page_cap);
+        let fb_layout = FeedbackLayout::new(page_cap);
         let feedback = GrowBuf::new(device, "vg-stream feedback", fb_layout.total_bytes());
-        queue.write_buffer(
-            &feedback.buffer,
-            0,
-            bytemuck::cast_slice(&fb_layout.initial_words()),
-        );
         let staging = make_staging(device, fb_layout.total_bytes());
         Self {
             device: device.clone(),
@@ -238,9 +252,10 @@ impl VgAssetStore {
             staging,
             pending: None,
             content_version: 1,
-            feedback_overflows: 0,
             largest: GpuAssetHeader::default(),
             polls_device: true,
+            slot_ceiling,
+            asked_slots: slot_limit,
         }
     }
 
@@ -302,13 +317,7 @@ impl VgAssetStore {
         if !rel.freed {
             return;
         }
-        for (page, value) in rel.table_writes {
-            self.queue.write_buffer(
-                &self.residency.buffer,
-                u64::from(page) * 4,
-                bytemuck::bytes_of(&value),
-            );
-        }
+        self.write_table(&rel.table_writes);
         self.queue.write_buffer(
             &self.headers.buffer,
             u64::from(rel.slot) * HEADER_BYTES,
@@ -348,6 +357,71 @@ impl VgAssetStore {
         self.core.asset(handle.0).map(|a| a.header)
     }
 
+    /// Bytes of the page pool's buffer.
+    pub fn pool_bytes(&self) -> u64 {
+        self.pool.size
+    }
+
+    /// The largest page pool the device can bind, in bytes.
+    pub fn pool_ceiling_bytes(&self) -> u64 {
+        u64::from(self.slot_ceiling) * u64::from(PAGE_BYTES)
+    }
+
+    /// Non-root pages uploaded per [`Self::update`].
+    pub fn set_uploads_per_frame(&mut self, pages: u32) {
+        self.core.cfg.uploads_per_frame = pages.max(1);
+    }
+
+    /// Let the page pool take at most `bytes` (at most what the device binds,
+    /// at least its root pages). A larger limit costs nothing until the pages
+    /// are asked for. A smaller one gives up the pages wanted least and copies
+    /// the rest into a smaller buffer. Cheap while unchanged.
+    pub fn set_pool_limit(&mut self, bytes: u64) {
+        let slots = (bytes / u64::from(PAGE_BYTES)).clamp(1, u64::from(self.slot_ceiling)) as u32;
+        if slots == self.asked_slots {
+            return;
+        }
+        self.asked_slots = slots;
+        let (shrink, writes) = self.core.set_slot_limit(slots);
+        let page = u64::from(PAGE_BYTES);
+        if self.pool.size > u64::from(self.core.slot_limit()) * page {
+            let size = u64::from(self.core.slot_capacity()) * page;
+            let smaller = GrowBuf::make(&self.device, self.pool.label, size);
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("vg-stream shrink"),
+                });
+            encoder.copy_buffer_to_buffer(&self.pool.buffer, 0, &smaller, 0, size.min(self.pool.size));
+            for &(_, from, to) in &shrink.moved {
+                encoder.copy_buffer_to_buffer(
+                    &self.pool.buffer,
+                    u64::from(from) * page,
+                    &smaller,
+                    u64::from(to) * page,
+                    page,
+                );
+            }
+            self.queue.submit(Some(encoder.finish()));
+            self.pool.buffer = smaller;
+            self.pool.size = size;
+            self.pool.version += 1;
+        } else {
+            debug_assert!(shrink.moved.is_empty(), "slots past the limit in a buffer within it");
+        }
+        self.write_table(&writes);
+    }
+
+    fn write_table(&self, writes: &[(u32, u32)]) {
+        for &(page, value) in writes {
+            self.queue.write_buffer(
+                &self.residency.buffer,
+                u64::from(page) * 4,
+                bytemuck::bytes_of(&value),
+            );
+        }
+    }
+
     // ── per-frame ───────────────────────────────────────────────────────────
 
     /// Append the feedback copy + clear to `encoder`. Call after the passes
@@ -359,12 +433,7 @@ impl VgAssetStore {
         }
         let l = self.fb_layout;
         encoder.copy_buffer_to_buffer(&self.feedback.buffer, 0, &self.staging, 0, l.total_bytes());
-        encoder.clear_buffer(&self.feedback.buffer, 0, Some(4));
-        encoder.clear_buffer(
-            &self.feedback.buffer,
-            u64::from(l.request_bits_offset_words()) * 4,
-            Some(u64::from(l.bits_words) * 12),
-        );
+        encoder.clear_buffer(&self.feedback.buffer, 0, Some(l.total_bytes()));
         let (tx, rx) = mpsc::channel();
         self.pending = Some(Pending {
             rx,
@@ -428,10 +497,7 @@ impl VgAssetStore {
                 };
                 self.staging.unmap();
                 self.pending = None;
-                let fb = feedback::decode(&words, layout, self.core.page_alloc.capacity());
-                if fb.overflowed {
-                    self.feedback_overflows += 1;
-                }
+                let fb = feedback::decode(&words, self.core.page_alloc.capacity());
                 self.core.ingest(&fb);
                 true
             }
@@ -449,13 +515,7 @@ impl VgAssetStore {
             self.queue
                 .write_buffer(&self.pool.buffer, off, &u.payload.0);
         }
-        for &(page, value) in &ops.table_writes {
-            self.queue.write_buffer(
-                &self.residency.buffer,
-                u64::from(page) * 4,
-                bytemuck::bytes_of(&value),
-            );
-        }
+        self.write_table(&ops.table_writes);
         for &(slot, ready) in &ops.ready_changed {
             let w = u32::from(ready);
             self.queue.write_buffer(
@@ -477,24 +537,26 @@ impl VgAssetStore {
             d,
             c,
             u64::from(self.core.slot_capacity()) * u64::from(PAGE_BYTES),
+            u64::from(self.core.slot_limit()) * u64::from(PAGE_BYTES),
             true,
         );
         self.nodes
-            .ensure(d, c, u64::from(self.core.node_alloc.capacity()) * NODE_BYTES, true);
+            .ensure(d, c, u64::from(self.core.node_alloc.capacity()) * NODE_BYTES, u64::MAX, true);
         self.group_refs
-            .ensure(d, c, u64::from(self.core.ref_alloc.capacity()) * 8, true);
+            .ensure(d, c, u64::from(self.core.ref_alloc.capacity()) * 8, u64::MAX, true);
         self.headers.ensure(
             d,
             c,
             u64::from(self.core.asset_slot_capacity) * HEADER_BYTES,
+            u64::MAX,
             true,
         );
         self.bases
-            .ensure(d, c, u64::from(self.core.asset_slot_capacity) * 16, true);
+            .ensure(d, c, u64::from(self.core.asset_slot_capacity) * 16, u64::MAX, true);
         self.quant
-            .ensure(d, c, u64::from(self.core.asset_slot_capacity) * 16, true);
+            .ensure(d, c, u64::from(self.core.asset_slot_capacity) * 16, u64::MAX, true);
         let page_cap = self.core.page_alloc.capacity();
-        let residency_grew = self.residency.ensure(d, c, u64::from(page_cap) * 4, false);
+        let residency_grew = self.residency.ensure(d, c, u64::from(page_cap) * 4, u64::MAX, false);
         if let Some(copies) = copies {
             q.submit(Some(copies.finish()));
         }
@@ -505,15 +567,10 @@ impl VgAssetStore {
                 bytemuck::cast_slice(self.core.table()),
             );
         }
-        let want = FeedbackLayout::new(self.fb_layout.list_capacity, page_cap);
-        if want.bits_words > self.fb_layout.bits_words {
+        let want = FeedbackLayout::new(page_cap);
+        if want.words > self.fb_layout.words {
             self.fb_layout = want;
             self.feedback.recreate(d, want.total_bytes());
-            q.write_buffer(
-                &self.feedback.buffer,
-                0,
-                bytemuck::cast_slice(&want.initial_words()),
-            );
             self.staging = make_staging(d, want.total_bytes());
             self.pending = None; // layout changed under it
         }
@@ -635,19 +692,25 @@ impl VgAssetStore {
     }
 
     pub fn stats(&self) -> VgPoolStats {
+        let (asked_pages, left_out_pages) = self.core.asked_pages();
         let s = self.core.scheduler_stats();
         VgPoolStats {
             resident_pages: s.resident_pages,
             root_pages_resident: s.root_pages_resident,
             slot_capacity: s.slot_capacity,
             slot_limit: s.slot_limit,
+            slot_ceiling: self.slot_ceiling,
+            wanted_pages: self.core.wanted_pages(),
+            asked_pages,
+            left_out_pages,
             resident_bytes: u64::from(s.resident_pages) * u64::from(PAGE_BYTES),
             pool_buffer_bytes: self.pool.size,
             uploads: s.uploads,
             evictions: s.evictions,
             failures: s.failures,
             cpu_tracked_pages: self.core.cached_pages() as u32,
-            feedback_overflows: self.feedback_overflows,
+            waiting_pages: s.waiting_pages,
+            waiting_error: s.waiting_class.map_or(0.0, feedback::class_error),
         }
     }
 
@@ -719,15 +782,13 @@ impl VgAssetStore {
 }
 
 /// What to record to read the feedback buffer back: a copy of the whole
-/// buffer into `staging`, then clearing the counter word and the request
-/// bits (`clears` are `(byte offset, byte size)`). Returned by
+/// buffer (its first `bytes`) into `staging`, then clearing it. Returned by
 /// [`VgAssetStore::begin_feedback_readback`] for callers that record into
 /// something other than a bare `wgpu::CommandEncoder` (the render graph).
 pub struct FeedbackReadbackPlan {
     pub src: wgpu::Buffer,
     pub staging: wgpu::Buffer,
     pub bytes: u64,
-    pub clears: [(u64, u64); 2],
 }
 
 impl VgAssetStore {
@@ -744,13 +805,6 @@ impl VgAssetStore {
             src: self.feedback.buffer.clone(),
             staging: self.staging.clone(),
             bytes: l.total_bytes(),
-            clears: [
-                (0, 4),
-                (
-                    u64::from(l.request_bits_offset_words()) * 4,
-                    u64::from(l.bits_words) * 12,
-                ),
-            ],
         };
         let (tx, rx) = mpsc::channel();
         self.pending = Some(Pending {

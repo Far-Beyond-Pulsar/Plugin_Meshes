@@ -144,6 +144,8 @@ pub struct GBufferPass {
     lightmap_payload: bool,
     /// [`Self::with_impostor_switch`].
     impostor_switch: helio_mesh_api::ImpostorSwitch,
+    /// Offered instances may carry a dissolve level ([`Self::classic_sources`]).
+    row_dissolve: bool,
     /// Zeroed sentinel storage for scenes without skeletal assets.
     fallback_skeletal_storage: wgpu::Buffer,
     /// What the material bind group holds without the materials plugin's
@@ -267,6 +269,13 @@ impl GBufferPass {
     /// with the same program and pipelines as the batch, after it, into the open G-buffer.
     pub fn classic_sources(mut self, sources: helio_mesh_api::ClassicSources) -> Self {
         self.classic = Some(sources);
+        self
+    }
+
+    /// Dissolves the offered instances whose row carries a level (a mesh instance
+    /// set that fades out).
+    pub fn with_row_dissolve(mut self, on: bool) -> Self {
+        self.row_dissolve = on;
         self
     }
 
@@ -497,6 +506,7 @@ impl GBufferPass {
             no_lightmap_regions,
             lightmap_payload: false,
             impostor_switch: Default::default(),
+            row_dissolve: false,
             fallback_skeletal_storage,
             stand_in: None,
         }
@@ -1474,6 +1484,7 @@ impl GBufferPass {
         let clipped = self.view.clipped;
         let switch_pixels = self.impostor_switch.pixels;
         let dissolve_band = self.impostor_switch.dissolve_band;
+        let row_dissolve = if self.row_dissolve { 1.0 } else { 0.0 };
         let front_face = helio_mesh_api::front_face(self.view.front_face(), key.feature_flags);
         let double_sided = key.feature_flags & helio_mats::FLAG_DOUBLE_SIDED != 0;
         let hashed_alpha = key.feature_flags & helio_mesh_api::RASTER_FLAG_HASHED_ALPHA != 0;
@@ -1505,6 +1516,7 @@ impl GBufferPass {
                     specular_aa[0],
                     specular_aa[1],
                     ("MESH_DISSOLVE_BAND", f64::from(dissolve_band)),
+                    ("MESH_ROW_DISSOLVE", row_dissolve),
                     ("MESH_HASHED_ALPHA", if hashed_alpha { 1.0 } else { 0.0 }),
                     (
                         helio_mesh_api::CUT_AWAY_CONSTANT,
@@ -1540,6 +1552,7 @@ impl GBufferPass {
                                     ("LIGHTMAP_PAYLOAD", if lightmap_payload { 1.0 } else { 0.0 }),
                                     ("MESH_SWITCH_PIXELS", f64::from(switch_pixels)),
                                     ("MESH_DISSOLVE_BAND", f64::from(dissolve_band)),
+                                    ("MESH_ROW_DISSOLVE", row_dissolve),
                                 ],
                                 ..Default::default()
                             },

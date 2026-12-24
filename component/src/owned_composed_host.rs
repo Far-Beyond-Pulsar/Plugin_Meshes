@@ -253,7 +253,7 @@ impl ComposedHolder {
     }
 
     /// The stage a source in `source.state` starts at. A stored source is loaded; a missing one is
-    /// derived, once; a refused one has no Clade (the store published why).
+    /// derived, once; a refused one and a mesh without leaves have no Clade (the store published why).
     fn begin(&mut self, source: &PlantSourceFor) -> Stage {
         match &source.state {
             SourceState::Authored | SourceState::Ready => Stage::Loading((self.hooks.load)(source.path.clone())),
@@ -267,7 +267,7 @@ impl ComposedHolder {
                     Stage::Off
                 }
             },
-            SourceState::Failed(_) => Stage::Off,
+            SourceState::Failed(_) | SourceState::Leafless => Stage::Off,
         }
     }
 
@@ -676,6 +676,8 @@ mod tests {
         };
         let failed = with(|mesh| Some(source_of(mesh, SourceState::Failed("refused".into()))), never).expect("a project");
         assert!(failed.is_off() && failed.derived);
+        let leafless = with(|mesh| Some(source_of(mesh, SourceState::Leafless)), never).expect("a project");
+        assert!(leafless.is_off() && leafless.rows().is_none());
         let game = with(|mesh| Some(source_of(mesh, SourceState::Missing)), none).expect("a project");
         assert!(game.is_off(), "nothing derives here: no Clade, not the mesh");
         let ready = with(|mesh| Some(source_of(mesh, SourceState::Ready)), never).expect("a project");

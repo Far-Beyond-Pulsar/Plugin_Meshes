@@ -68,6 +68,9 @@ struct Globals {
     blur_levels:       f32,
     // Rays toward local lights a fragment traces (`TransparencySettings::shadow_rays`).
     shadow_rays:       u32,
+    // Where the indirect light comes from (`TransparencySettings::bounced_light`): 0 the open sky, 1 the
+    // probes at the fragment, 2 the light grid for all but glass.
+    bounced_light:     u32,
 }
 
 @group(0) @binding(0) var<storage, read> cameras: array<Camera, 2>;
@@ -85,8 +88,8 @@ struct Globals {
 @group(0) @binding(7) var sky_radiance: texture_3d<f32>;
 @group(0) @binding(8) var sky_radiance_sampler: sampler;
 // The opaque scene's depth (the frame's depth, attached read-only): how far
-// the scene behind a glass surface is.
-@group(0) @binding(9) var scene_depth: texture_depth_2d;
+// the scene behind a glass surface is, and behind a card that fades into it.
+@group(0) @binding(9) var scene_depth: texture_depth_2d; // RADIANT_SCENE_DEPTH: for graph depth_behind nodes
 // The nearest back face of the transparent surfaces at each pixel (the pass
 // draws their back faces first, `TransparentPass`): where light that entered
 // a glass body at a front face leaves it again, so a hollow vase is crossed
@@ -174,6 +177,24 @@ fn vs_main(vertex: Vertex, @location(15) slot: u32, @location(14) pool_vertex: u
     out.world_scale    = (length(inst.transform[0].xyz) + length(inst.transform[1].xyz)
         + length(inst.transform[2].xyz)) / 3.0;
     return out;
+}
+
+// The indirect light round a point, on a surface facing one way
+// (`transparent_surroundings`, composed after this program:
+// `surroundings_probes.wgsl`, or `surroundings_sky.wgsl`).
+struct Surroundings {
+    // Irradiance / pi, in `surface_ambient`'s units.
+    light:  vec3<f32>,
+    // The share of the open sky's light that arrives, by colour: what a
+    // reflection of the sky keeps here.
+    share:  vec3<f32>,
+    // What arrives beyond the open sky's light (a sunlit wall's).
+    excess: vec3<f32>,
+}
+
+// Nothing between the point and the sky, whose light is `open`.
+fn transparent_open_sky(open: vec3<f32>) -> Surroundings {
+    return Surroundings(open, vec3<f32>(1.0), vec3<f32>(0.0));
 }
 
 // HELIO_TRANSPARENT_REACTIVITY: location 3 carries alpha coverage for TAA.
@@ -466,11 +487,13 @@ fn fs_main(input: VertexOutput) -> TransparentOutput {
         N, V, f0, s.albedo.rgb, roughness, metallic,
     );
     let from_camera = input.world_position - eye;
-    let ambient = surface_ambient(from_camera, N,
-        globals.ambient_color.rgb * globals.ambient_intensity, true) * s.ao;
+    let surroundings = transparent_surroundings(from_camera, N,
+        globals.ambient_color.rgb * globals.ambient_intensity,
+        input.clip_position.xy / vec2<f32>(textureDimensions(scene_depth)), transmits > 0.0);
+    let ambient = surroundings.light * s.ao;
     // The specular lobe's reflectance (energy kept by multiple scattering)
     // and the environment along the mirror direction: the sky's radiance, or
-    // the ambient hemisphere without a sky.
+    // the ambient hemisphere without a sky, as much of it as reaches this place.
     let lobe = bsdf_specular_reflectance(NoV, roughness * roughness, f0);
     let R = reflect(-V, N);
     var environment = surface_ambient(from_camera, R,
@@ -478,6 +501,7 @@ fn fs_main(input: VertexOutput) -> TransparentOutput {
     if sky_frame.planet.w > 0.5 {
         environment = sky_radiance_eval(from_camera * 0.001, R);
     }
+    environment = environment * surroundings.share + surroundings.excess;
     // The body: diffuse reflection of what does not pass through.
     let body = (1.0 - transmits) * (Lo.diffuse + s.albedo.rgb * (1.0 - metallic) * ambient);
     var radiance = body + Lo.specular + lobe * environment * s.ao + s.emissive;
