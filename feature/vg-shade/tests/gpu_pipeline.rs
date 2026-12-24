@@ -287,13 +287,8 @@ fn resolve_bin_shade_and_final_depth() {
                 hw_depth: &hw_depth_v,
                 scene_depth: &scene_depth_v,
                 sw_keys: Some(&sw_buffer),
-                dense_keys: None,
-                rt: None,
-                rt_visible: None,
                 remaps: None,
                 view_remaps: None,
-                dense_mask: None,
-                dense_merge: false,
                 debug: $debug,
             }
         };
@@ -335,7 +330,7 @@ fn resolve_bin_shade_and_final_depth() {
     let payload = read_texture(
         &gpu,
         pass.payload_texture().unwrap(),
-        8,
+        4,
         wgpu::TextureAspect::All,
     );
     let resolved = read_texture(
@@ -345,8 +340,7 @@ fn resolve_bin_shade_and_final_depth() {
         wgpu::TextureAspect::All,
     );
     for i in 0..(N * N) as usize {
-        let id = u32::from_le_bytes(payload[i * 8..i * 8 + 4].try_into().unwrap());
-        let bary_word = u32::from_le_bytes(payload[i * 8 + 4..i * 8 + 8].try_into().unwrap());
+        let id = u32::from_le_bytes(payload[i * 4..i * 4 + 4].try_into().unwrap());
         let depth = f32::from_le_bytes(resolved[i * 4..i * 4 + 4].try_into().unwrap());
         match &expect[i] {
             Some(e) => {
@@ -355,7 +349,6 @@ fn resolve_bin_shade_and_final_depth() {
                     depth, e.depth,
                     "pixel {i} resolved depth (merged raster depth)"
                 );
-                assert_eq!(bary_word, cpu_ref::BARY_NONE, "pixel {i}: the shade solves the barycentrics");
             }
             None => {
                 assert_eq!(id, u32::MAX, "pixel {i} must be left to classic geometry");
@@ -497,13 +490,10 @@ fn resolve_bin_shade_and_final_depth() {
     let cull_state = zeros("cull state", 128 * 4);
     let tiles = N / 16;
     let mut counters = Vec::new();
-    let mut mask = Vec::new();
     for t in 0..tiles * tiles {
         counters.extend_from_slice(&[1 + (t % 7) * 9, (t % 5) * 300]);
-        mask.push(u32::from(t % 3 == 0));
     }
     let tile_counters = init("tile counters", bytemuck::cast_slice(&counters), storage);
-    let dense_mask = init("dense mask", bytemuck::cast_slice(&mask), storage);
     let targets = VgShadeTargets {
         albedo: &albedo_v,
         normal: &normal_v,
@@ -522,7 +512,7 @@ fn resolve_bin_shade_and_final_depth() {
     let expected_distinct = |view: D| match view {
         D::TriangleId | D::ClusterId | D::RasterTier | D::MaterialBin => 2,
         D::Barycentrics => 8,
-        D::SwOverdraw | D::DenseOverlap | D::DenseMask | D::VgMask => 2,
+        D::SwOverdraw | D::SwTileTriangles | D::VgMask => 2,
         _ => 1,
     };
     for view in helio_vg_format::debug_view::ALL {
@@ -550,8 +540,6 @@ fn resolve_bin_shade_and_final_depth() {
                 cull_state: &cull_state,
                 bin_capacity: 1,
                 tile_counters: &tile_counters,
-                dense_mask: &dense_mask,
-                resolved_mask: None,
                 tiles: [tiles, tiles],
                 tau_px: 1.0,
             })),
@@ -568,7 +556,7 @@ fn resolve_bin_shade_and_final_depth() {
         let px = read_texture(&gpu, &albedo, 4, wgpu::TextureAspect::All);
         let whole_frame = matches!(
             view,
-            D::SwOverdraw | D::DenseOverlap | D::DenseMask | D::VgMask
+            D::SwOverdraw | D::SwTileTriangles | D::VgMask
         );
         let colours: std::collections::HashSet<[u8; 4]> = (0..(N * N) as usize)
             .filter(|&i| whole_frame || expect[i].is_some())
@@ -616,8 +604,6 @@ fn resolve_bin_shade_and_final_depth() {
             cull_state: &cull_state,
             bin_capacity: 1,
             tile_counters: &tile_counters,
-            dense_mask: &dense_mask,
-            resolved_mask: None,
             tiles: [tiles, tiles],
             tau_px: 1.0,
         })),
@@ -667,8 +653,6 @@ fn resolve_bin_shade_and_final_depth() {
             cull_state: &cull_state,
             bin_capacity: 1,
             tile_counters: &tile_counters,
-            dense_mask: &dense_mask,
-            resolved_mask: None,
             tiles: [tiles, tiles],
             tau_px: 1.0,
         })),

@@ -274,18 +274,16 @@ pub struct Shot {
     pub name: String,
     pub camera: CameraSpec,
     /// `normal` (beauty), a VG key (`tri_size`, `cluster`, `tier`, `error`, `residency`,
-    /// `cull`, `mask`, `dense_overlap`, `dense_mask`, `sw_overdraw`, `material`, `bary`,
+    /// `cull`, `mask`, `sw_triangles`, `sw_overdraw`, `material`, `bary`,
     /// `instance`, `lod`, `detail`, `triangle`, `vis_normal`) or a classic view
     /// (`albedo`, `lighting-only`, `wireframe`, or any registered view's name).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub debug_view: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tau_px: Option<f32>,
-    /// `auto` (Tier 3 RT when it can), `nonrt` (depth-peel Tier 3), `hw` (no Tier 3), `off`.
+    /// `auto`, `hw` (every cluster through the hardware raster), `off` (classic meshes).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
-    /// Skip the shot unless the GPU supports ray queries (Tier 3 RT).
-    pub requires_rt: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fog: Option<FogSpec>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -378,7 +376,7 @@ const OVERVIEW: ([f32; 3], [f32; 3], f32) = ([-34.0, 11.0, 78.0], [6.0, 3.0, 22.
 const LUCY: [f32; 3] = [13.1, 1.2, 25.8];
 /// The courtyard Lucy faces (sin 316 deg, 0, cos 316 deg).
 const LUCY_DIR: [f32; 3] = [-0.69, 0.06, 0.72];
-/// A dense stretch of forest for the Tier 3 comparison.
+/// A dense stretch of forest for the raster comparison.
 const FOREST: ([f32; 3], [f32; 3], f32) = ([-22.0, 2.0, 30.0], [-70.0, 8.0, 8.0], 58.0);
 
 fn golden_sun() -> SunSpec {
@@ -645,8 +643,7 @@ pub fn default_shots() -> Vec<Shot> {
         ("dbg-triangle-size", "tri_size"),
         ("dbg-raster-tier", "tier"),
         ("dbg-sw-overdraw", "sw_overdraw"),
-        ("dbg-dense-overlap", "dense_overlap"),
-        ("dbg-dense-mask", "dense_mask"),
+        ("dbg-sw-triangles", "sw_triangles"),
         ("dbg-page-residency", "residency"),
         ("dbg-culling-survival", "cull"),
         ("dbg-error-vs-tau", "error"),
@@ -698,20 +695,14 @@ pub fn default_shots() -> Vec<Shot> {
         }
     }
 
-    // Tier 3 comparison on a dense forest view.
-    for (label, mode, rt) in [
-        ("off", "hw", false),
-        ("tier2", "tier2", false),
-        ("on-peel", "nonrt", false),
-        ("on-rt", "auto", true),
-    ] {
-        for (suffix, view) in [("", None), ("-dense-overlap", Some("dense_overlap"))] {
+    // The two rasters against the hardware one alone, on a dense forest view.
+    for mode in ["hw", "auto"] {
+        for (suffix, view) in [("", None), ("-sw-triangles", Some("sw_triangles"))] {
             shots.push(Shot {
-                name: format!("tier3-{label}{suffix}"),
+                name: format!("raster-{mode}{suffix}"),
                 camera: fixed(FOREST.0, FOREST.1, FOREST.2),
                 debug_view: view.map(String::from),
                 mode: Some(mode.into()),
-                requires_rt: rt,
                 settle_frames: Some(300),
                 ..Default::default()
             });
@@ -930,7 +921,6 @@ pub struct Capture {
     index: Vec<serde_json::Value>,
     post: Option<PostStack>,
     last_lens: Option<(f32, f32, f32, bool)>,
-    rt_hardware: bool,
     bytes_written: u64,
     default_ambient: AmbientSpec,
     default_clear: [f32; 4],
@@ -978,7 +968,6 @@ impl Capture {
             index: Vec::new(),
             post: None,
             last_lens: None,
-            rt_hardware: false,
             bytes_written: 0,
             default_ambient: AmbientSpec::default(),
             default_clear: [0.018, 0.022, 0.035, 1.0],
@@ -1089,7 +1078,6 @@ impl Capture {
                     );
                 }
                 if settled || (loader_done && timed_out) {
-                    self.rt_hardware = s.runtime.tier3_stats().rt_hardware;
                     println!(
                         "[Capture] scene ready ({} VG assets, {} VG instances, {} loading errors); starting shots",
                         s.vg_meshes.len(),
@@ -1110,14 +1098,6 @@ impl Capture {
         let mut index = index;
         while index < self.shots.len() {
             let shot = &self.shots[index];
-            if shot.requires_rt && !self.rt_hardware {
-                eprintln!("[Capture] skip {}: no ray-query hardware", shot.name);
-                self.index.push(
-                    serde_json::json!({"name": shot.name, "skipped": "no ray-query hardware"}),
-                );
-                index += 1;
-                continue;
-            }
             if let Some(v) = &shot.debug_view {
                 if resolve_view(v, &s.debug_views).is_none() {
                     eprintln!(
@@ -1183,7 +1163,6 @@ impl Capture {
         let current = s.runtime.settings();
         let vg_mode = match shot.mode.as_deref() {
             Some("hw") => helio_vg_format::VgMode::ForceHwRaster,
-            Some("nonrt") => helio_vg_format::VgMode::ForceNonRtFallback,
             Some("off") => helio_vg_format::VgMode::Off,
             _ => helio_vg_format::VgMode::Auto,
         };
@@ -1191,7 +1170,6 @@ impl Capture {
         s.runtime.set_settings(VgRuntimeSettings {
             mode: vg_mode,
             tau_px: s.tau,
-            tier3: matches!(shot.mode.as_deref(), Some("nonrt") | Some("auto")),
             ..current
         });
         // Lighting.
@@ -1475,9 +1453,8 @@ impl Capture {
             .renderer
             .find_pass::<helio_pass_vg_cull::VgCullEarlyPass>();
         let stats = cull.and_then(|p| p.stats_snapshot());
-        let (hw, sw, dense) = stats.map_or((0, 0, 0), |st| st.tier_split());
+        let (hw, sw) = stats.map_or((0, 0), |st| st.tier_split());
         let pool = s.runtime.with_store(|store| store.stats());
-        let tier3 = s.runtime.tier3_stats();
         let settings = s.runtime.settings();
         let tile_density = tile_density_json(s);
         serde_json::json!({
@@ -1498,7 +1475,6 @@ impl Capture {
             "sun": shot.sun,
             "lens": self.last_lens.map(|(f, n, d, on)| serde_json::json!({"enabled": on, "focal_length_mm": f, "f_number": n, "focus_distance_m": d})),
             "post": shot.post,
-            "tier3_on": settings.tier3,
             "ray_tracing_requested": shot.ray_tracing,
             "ray_tracing_rendered": false,
             "scene": {
@@ -1513,7 +1489,7 @@ impl Capture {
                 "jobs": stats.map(|st| st.jobs),
                 "root_shortcuts": stats.map(|st| st.root_shortcuts),
                 "clusters_emitted": stats.map(|st| st.emitted),
-                "tier_clusters": {"hw": hw, "sw": sw, "dense": dense},
+                "tier_clusters": {"hw": hw, "sw": sw},
                 "tier_bins": stats.map(|st| st.tier_clusters.to_vec()),
                 "culled": stats.map(|st| serde_json::json!({
                     "frustum": st.culled_frustum, "occlusion": st.culled_occlusion,
@@ -1528,20 +1504,6 @@ impl Capture {
                     "resident_bytes": p.resident_bytes, "uploads": p.uploads, "evictions": p.evictions,
                     "failures": p.failures, "feedback_overflows": p.feedback_overflows,
                 })),
-                "tier3": {
-                    "frames_nonrt": tier3.frames_nonrt, "frames_rt": tier3.frames_rt,
-                    "rt_hardware": tier3.rt_hardware, "dense_tiles": tier3.dense_tiles,
-                    "dense_tiles_processed": tier3.dense_tiles_processed, "peel_layers": tier3.peel_layers,
-                    "list_total": tier3.list_total, "list_max": tier3.list_max, "tris_total": tier3.tris_total, "tris_max": tier3.tris_max,
-                    "masked_tiles": tier3.masked_tiles, "masked_tris": tier3.masked_tris, "masked_tris_max": tier3.masked_tris_max,
-                    "bin_overflow": tier3.bin_overflow, "slot_overflow": tier3.slot_overflow,
-                    "clamped_tiles": tier3.clamped_tiles, "clamped_tris": tier3.clamped_tris,
-                    "tlas_rebuilds": tier3.tlas_rebuilds, "tlas_reuses": tier3.tlas_reuses, "blas_builds": tier3.blas_builds,
-                    "tlas_instances": tier3.tlas_instances, "candidates": tier3.candidates,
-                    "rt_incomplete_frames": tier3.rt_incomplete_frames, "uncovered_readbacks": tier3.uncovered_readbacks,
-                    "proxy_assets": tier3.proxy_assets, "proxy_bytes": tier3.proxy_bytes,
-                    "rt_prepare_cpu_us": tier3.rt_prepare_cpu_us,
-                },
             },
             "tile_density": tile_density,
             "valve": self.valve,
@@ -1776,8 +1738,7 @@ mod tests {
             "dbg-triangle-size",
             "dbg-raster-tier",
             "dbg-sw-overdraw",
-            "dbg-dense-overlap",
-            "dbg-dense-mask",
+            "dbg-sw-triangles",
             "dbg-page-residency",
             "dbg-culling-survival",
             "dbg-error-vs-tau",
@@ -1805,9 +1766,8 @@ mod tests {
             "tau-64",
             "tau-4-triangles",
             "tau-64-triangles",
-            "tier3-off",
-            "tier3-on-peel",
-            "tier3-on-rt",
+            "raster-hw",
+            "raster-auto",
             "flythrough",
             "flythrough-debug",
         ] {
@@ -2126,7 +2086,6 @@ fn scan_stats(dir: &Path) -> Vec<serde_json::Value> {
             "frames": frames,
             "selected_triangles": stats["vg"]["selected_triangles"],
             "gpu_ms": stats["gpu_ms"]["TOTAL"],
-            "tier3_on": stats["tier3_on"],
         }));
     }
     out.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
@@ -2219,8 +2178,6 @@ const DIFF_METRICS: &[(&str, &str)] = &[
     ("selected tris", "/vg/selected_triangles"),
     ("HW clusters", "/vg/tier_clusters/hw"),
     ("SW clusters", "/vg/tier_clusters/sw"),
-    ("dense clusters", "/vg/tier_clusters/dense"),
-    ("dense tiles", "/vg/tier3/dense_tiles"),
     ("resident MB", "/vg/pool/resident_bytes"),
     ("GPU ms", "/gpu_ms/TOTAL"),
 ];
@@ -2281,7 +2238,7 @@ mod diff_tests {
     #[test]
     fn diff_lists_every_metric_with_its_change_and_unmatched_shots() {
         let shot = |tris: u64, ms: f64| {
-            serde_json::json!({"vg": {"selected_triangles": tris, "tier_clusters": {"hw": 10, "sw": 0, "dense": 0}}, "gpu_ms": {"TOTAL": ms}})
+            serde_json::json!({"vg": {"selected_triangles": tris, "tier_clusters": {"hw": 10, "sw": 0}}, "gpu_ms": {"TOTAL": ms}})
         };
         let before = BTreeMap::from([
             ("hero".to_string(), shot(200, 4.0)),
@@ -2292,7 +2249,7 @@ mod diff_tests {
         assert!(table.contains("hero") && table.contains("-50.0%"), "{table}");
         assert!(table.contains("+25.0%"), "{table}");
         assert!(table.contains("gone") && table.contains("only in the before capture"), "{table}");
-        assert!(!table.contains("dense tiles"), "absent metrics are skipped: {table}");
+        assert!(!table.contains("resident MB"), "absent metrics are skipped: {table}");
     }
 
     #[test]

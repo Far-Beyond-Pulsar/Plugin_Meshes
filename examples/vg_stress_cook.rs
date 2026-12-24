@@ -422,9 +422,9 @@ pub fn pack_vgeo_attributes(vertices: &[PackedVertex]) -> Vec<u8> {
             helio_vg_format::attr_record(
                 v.normal,
                 v.tangent,
-                v.bitangent_sign,
+                v.bitangent_sign(),
                 v.tex_coords0,
-                v.tex_coords1,
+                v.lightmap_uv(),
             )
         })
         .collect()

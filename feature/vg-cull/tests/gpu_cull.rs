@@ -8,13 +8,13 @@ mod common;
 
 use std::collections::BTreeSet;
 
-use common::{build, SynthDag};
+use common::{bounds_of, build, SynthDag};
 use helio_core::{CommandRecorder, GpuCameraUniforms};
 use helio_pass_vg_bvh::gpu_types::{GpuBvhHeader, GpuBvhNode, NODE_LEAF_BIT};
-use helio_pass_vg_cull::reference::{choose_bin, select_clusters, RefInstance, RefView};
+use helio_pass_vg_cull::reference::{choose_bin, select_clusters, RefBox, RefInstance, RefView};
 use helio_pass_vg_cull::{
     state, stats, stats_ext, TileValve, TileValveSample, VgCullConfig, VgCullCore, VgCullDemand, VgCullFrame,
-    VgCullInputs, BIN_COUNT, MAX_BIN_CAPACITY, QUEUE_DEMAND_CEILING, TILE_WORDS,
+    VgCullInputs, BIN_COUNT, BIN_SW, BIN_SW_MASKED, MAX_BIN_CAPACITY, QUEUE_DEMAND_CEILING, TILE_WORDS,
 };
 use helio_vg_format::*;
 use helio_vg_stream::feedback::{self, FeedbackLayout};
@@ -167,11 +167,9 @@ impl Resources {
                 header: &self.bvh_header,
                 items: &self.bvh_items,
             }),
-            dense_mask: None,
             materials: self.materials.as_ref(),
             instance_count: self.instance_count,
             demand: VgCullDemand::default(),
-            dense_tiles: [1, 1],
             remaps: None,
             composed_objects: None,
             composed_parts: None,
@@ -206,8 +204,10 @@ fn pool_bytes(dag: &SynthDag) -> Vec<u8> {
         pool[base..base + 32].copy_from_slice(bytemuck::bytes_of(&hdr));
         for i in 0..r.cluster_count() {
             let c = dag.clusters[(dag.page_first_slot[p] + i) as usize];
-            let at = base + 32 + i as usize * 64;
+            let at = base + hdr.cluster_offset(i);
             pool[at..at + 64].copy_from_slice(bytemuck::bytes_of(&c));
+            let at = base + hdr.bounds_offset(i);
+            pool[at..at + 28].copy_from_slice(bytemuck::bytes_of(&common::bounds_of(&c)));
         }
     }
     pool
@@ -362,22 +362,17 @@ fn expected(s: &Scene, v: &RefView, tau: f32, mode: VgMode) -> (BTreeSet<Item>, 
     let mut items = BTreeSet::new();
     let mut pages = BTreeSet::new();
     let slots = s.dag.slots(&s.resident);
-    let lookup = s.dag.lookup();
-    let asset = s.dag.asset(&slots, &lookup);
+    let (lookup, bounds) = (s.dag.lookup(), s.dag.bounds());
+    let asset = s.dag.asset(&slots, &lookup, &bounds);
     for (i, inst) in s.instances.iter().enumerate() {
         if inst.matrix[12].abs() > 5000.0 {
             continue; // outside the frustum: culled on the GPU
         }
         let sel = select_clusters(&asset, v, tau, inst);
         for slot in sel.drawn {
-            let bin = choose_bin(
-                v,
-                inst,
-                &s.dag.clusters[s.dag.index_of(slot)],
-                mode,
-                2.0,
-                false,
-            );
+            let c = &s.dag.clusters[s.dag.index_of(slot)];
+            let edge = VgCullConfig::default().sw_edge_px;
+            let bin = choose_bin(v, inst, c, &common::bounds_of(c), mode, edge);
             items.insert((i as u32, slot, bin));
         }
         pages.extend(sel.requested_pages);
@@ -485,7 +480,7 @@ fn check_args(out: &PhaseOut, phase: usize, bin_capacity: u32) {
             "bin {b} range lies in its region"
         );
     }
-    for (b, o) in [(4usize, a + 16), (5usize, a + 20)] {
+    for (b, o) in [(BIN_SW as usize, a + 16), (BIN_SW_MASKED as usize, a + 24)] {
         let n = out.ranges[b].1;
         let w = helio_pass_vg_cull::SW_GROUP_WIDTH;
         assert_eq!(
@@ -668,7 +663,6 @@ fn modes_and_tier_locks_route_to_the_right_bins() {
     let v = set_camera(&g, &r, [31.0, 0.0, 400.0]);
     for mode in [
         VgMode::Auto,
-        VgMode::ForceNonRtFallback,
         VgMode::ForceHwRaster,
     ] {
         core.config.mode = mode;
@@ -1260,14 +1254,14 @@ fn masked_cull(
 
 #[test]
 fn alpha_tested_material_routes_clusters_to_the_masked_bins() {
-    use helio_pass_vg_cull::{BIN_HW_MASKED, BIN_SW_MASKED, HW_MASKED_VERTICES};
+    use helio_pass_vg_cull::{BIN_HW_MASKED, HW_MASKED_VERTICES};
     let Some(g) = gpu() else {
         return;
     };
     let s = scene(false);
     let flags = helio_mats::FLAG_ALPHA_TEST;
 
-    // Hardware masked only: every cluster, whatever its class, lands in bin 6.
+    // Hardware masked only: every cluster, whatever its class, lands in the hardware masked bin.
     let (out, want, st) = masked_cull(&g, &s, flags, false, false);
     assert!(!want.is_empty());
     let got: BTreeSet<(u32, u32)> = out.items.iter().map(|i| (i.0, i.1)).collect();
@@ -1286,16 +1280,16 @@ fn alpha_tested_material_routes_clusters_to_the_masked_bins() {
     let (_, count) = out.ranges[BIN_HW_MASKED as usize];
     // The draw's base is the range word, not the args' first_instance (0).
     assert_eq!(
-        &st[a + 24..a + 28],
+        &st[a + 20..a + 24],
         &[HW_MASKED_VERTICES, count, 0, 0],
         "masked draw args"
     );
     assert_eq!(
         helio_pass_vg_cull::hw_masked_draw_args_offset(0),
-        (a as u64 + 24) * 4
+        (a as u64 + 20) * 4
     );
 
-    // With the software masked kernel available, SW-class clusters go to bin 7.
+    // With the software masked kernel available, software-class clusters go to its bin.
     let (out, want_sw, st) = masked_cull(&g, &s, flags, true, false);
     let got: BTreeSet<(u32, u32)> = out.items.iter().map(|i| (i.0, i.1)).collect();
     assert_eq!(got, want_sw);
@@ -1308,21 +1302,21 @@ fn alpha_tested_material_routes_clusters_to_the_masked_bins() {
         );
     }
     assert_eq!(
-        &st[a + 28..a + 31],
+        &st[a + 24..a + 27],
         &[
             sw_n.min(helio_pass_vg_cull::SW_GROUP_WIDTH),
             sw_n.div_ceil(helio_pass_vg_cull::SW_GROUP_WIDTH),
             1
         ]
     );
-    for b in 0..6usize {
+    for b in 0..BIN_HW_MASKED as usize {
         assert_eq!(out.ranges[b].1, 0, "opaque bin {b} stays empty");
     }
 }
 
 #[test]
 fn opaque_materials_leave_the_opaque_bins_untouched() {
-    use helio_pass_vg_cull::{BIN_HW_MASKED, BIN_SW_MASKED};
+    use helio_pass_vg_cull::BIN_HW_MASKED;
     let Some(g) = gpu() else {
         return;
     };
@@ -1340,7 +1334,7 @@ fn opaque_materials_leave_the_opaque_bins_untouched() {
 
 #[test]
 fn two_sided_opaque_materials_take_the_masked_bins_that_keep_their_back_faces() {
-    use helio_pass_vg_cull::{BIN_HW_MASKED, BIN_SW_MASKED};
+    use helio_pass_vg_cull::BIN_HW_MASKED;
     let Some(g) = gpu() else {
         return;
     };
@@ -1356,7 +1350,7 @@ fn two_sided_opaque_materials_take_the_masked_bins_that_keep_their_back_faces() 
             "{item:?}"
         );
     }
-    for b in 0..6usize {
+    for b in 0..BIN_HW_MASKED as usize {
         assert_eq!(out.ranges[b].1, 0, "opaque bin {b} stays empty");
     }
 }
@@ -1584,7 +1578,7 @@ fn the_sw_hw_edge_test_has_hysteresis() {
         let (out, _) = frame_at(g, core, &r, [-87.0, 0.0, d]);
         out.items
             .iter()
-            .filter(|i| i.2 == helio_pass_vg_cull::BIN_SW)
+            .filter(|i| i.2 == BIN_SW)
             .count()
     };
     let mut d = 100.0f32;
@@ -1614,7 +1608,7 @@ fn the_sw_hw_edge_test_has_hysteresis() {
         seen.push(
             out.items
                 .iter()
-                .filter(|i| i.2 == helio_pass_vg_cull::BIN_SW)
+                .filter(|i| i.2 == BIN_SW)
                 .count(),
         );
     }
@@ -1657,8 +1651,8 @@ fn prefetch_requests_children_while_the_error_is_within_the_band() {
     let s = one_instance_scene(true);
     let r = upload(&g, &s);
     let slots = s.dag.slots(&s.resident);
-    let lookup = s.dag.lookup();
-    let asset = s.dag.asset(&slots, &lookup);
+    let (lookup, bounds) = (s.dag.lookup(), s.dag.bounds());
+    let asset = s.dag.asset(&slots, &lookup, &bounds);
     let reference = |d: f32, k: f32| {
         let v = set_camera(&g, &r, [-87.0, 0.0, d]);
         let sel = select_clusters_prefetch(&asset, &v, 1.0, &s.instances[0], false, k);
@@ -2037,8 +2031,8 @@ fn the_valve_parks_at_a_cliff_in_the_cut_and_settles() {
 
 fn tile_grid(w: u32, h: u32) -> [u32; 2] {
     [
-        w.max(1).div_ceil(helio_pass_vg_cull::DENSE_TILE),
-        h.max(1).div_ceil(helio_pass_vg_cull::DENSE_TILE),
+        w.max(1).div_ceil(helio_pass_vg_cull::TILE_SIZE),
+        h.max(1).div_ceil(helio_pass_vg_cull::TILE_SIZE),
     ]
 }
 
@@ -2170,104 +2164,36 @@ fn viewport_resizes_keep_the_tile_block_in_step_with_the_screen() {
     assert!(covered_frames >= 4, "the scene was never visible");
 }
 
-/// A tile in the dense mask gets the valve's law like any other (#1642). Exempt,
-/// the 512 dense tiles of the forest relaxed to full detail: 145 M triangles and
-/// 590 k clusters dropped from full bins. The mask comes from a larger raster grid
-/// than the cull's (the frame after a resize, #1645), so it is laid out by tile
-/// coordinate, and it marks exactly the hot tiles: the stack must be coarsened to
-/// the same cut, with the same scales, as without a mask.
-#[test]
-fn dense_tiles_are_coarsened_like_any_other() {
-    let Some(g) = gpu() else {
-        return;
-    };
-    const STACK: usize = 48;
-    let mut s = scene(false);
-    let make = |row: u32| {
-        RefInstance::translated_scaled(
-            [-150.0, 0.0, 0.0],
-            1.0,
-            GpuVgInstance {
-                asset_slot: 0,
-                flags: INST_ENABLED,
-                lod_error_scale: 1.0,
-                object_row: row,
-            },
-        )
-    };
-    s.instances = (0..STACK).map(|i| make(i as u32)).collect();
-    let r = upload(&g, &s);
-    let eye = [-87.0, 0.0, 1500.0];
-    let screen = (640, 360);
-    let (cull_grid, mask_grid) = (tile_grid(screen.0, screen.1), tile_grid(1920, 1080));
-    let config = |limit: f32| VgCullConfig {
-        initial_bin_capacity: 1 << 16,
-        tile_density_limit: limit,
-        ..stability_config()
-    };
-    let triangles = |items: &BTreeSet<Item>| {
-        let plain: BTreeSet<_> = items.iter().map(|&(i, c, _)| (i, c, 0)).collect();
-        triangle_count(&s, &plain)
-    };
-
-    // The hot tiles of the cull grid, from an unvalved frame.
-    let mut open = VgCullCore::new(&g.device, config(0.0));
-    let (open_out, _) = sized_frame(&g, &mut open, &r, &r.inputs(), screen, eye);
-    let hot: Vec<u32> = tile_block(&g, &open)
-        .iter()
-        .enumerate()
-        .filter(|(_, t)| t.density() > 25.0)
-        .map(|(i, _)| i as u32)
-        .collect();
-    assert!(!hot.is_empty(), "the stack is not hot");
-    let mut mask = vec![0u32; (mask_grid[0] * mask_grid[1]) as usize];
-    for &t in &hot {
-        let (x, y) = (t % cull_grid[0], t / cull_grid[0]);
-        mask[(y * mask_grid[0] + x) as usize] = 1;
-    }
-    let mask_buf = buf(&g, "dense mask", &mask);
-    let mut inputs = r.inputs();
-    inputs.dense_mask = Some(&mask_buf);
-    inputs.dense_tiles = mask_grid;
-
-    let settle = |inputs: &VgCullInputs<'_>| {
-        let mut core = VgCullCore::new(&g.device, config(16.0));
-        let mut last = BTreeSet::new();
-        for _ in 0..40 {
-            last = sized_frame(&g, &mut core, &r, inputs, screen, eye).0.items;
-        }
-        let scales: Vec<f32> = tile_block(&g, &core).iter().map(|t| t.scale).collect();
-        (triangles(&last), scales)
-    };
-    let (dense, dense_scales) = settle(&inputs);
-    let (plain, plain_scales) = settle(&r.inputs());
-    assert!(
-        plain * 10 < triangles(&open_out.items) * 9,
-        "the stack was not coarsened, so the test proves nothing"
-    );
-    assert_eq!(
-        dense, plain,
-        "the dense tiles were not coarsened like the others"
-    );
-    assert_eq!(dense_scales, plain_scales);
-    assert!(hot.iter().all(|&t| dense_scales[t as usize] > 1.0));
-}
-
 // ── The estimate's limit on cluster size ───────────────────────────────────
 
-/// `TILE_EST_MAX_R` in the shader.
-const TILE_EST_MAX_R: f32 = 32.0;
+/// `TILE_MAX_PX` in the shader.
+const TILE_MAX_PX: f32 = 64.0;
 
-/// Projected sphere radius in pixels, as `tile_footprint` computes it.
-fn projected_radius_px(v: &RefView, inst: &RefInstance, c: &GpuCluster) -> f32 {
-    let center = inst.to_world([c.sphere[0], c.sphere[1], c.sphere[2]]);
-    let d = v.view_depth(center).max(v.near);
-    c.sphere[3] * inst.scale() * v.proj_y * 0.5 * v.screen_height / d
+/// The longer side in pixels of the rectangle a cluster's box covers on screen
+/// (`bound_rect` over its corners); infinite when it reaches the near plane.
+fn projected_side_px(v: &RefView, inst: &RefInstance, c: &GpuCluster) -> f32 {
+    let b = RefBox::new(inst, &bounds_of(c));
+    let focal = v.proj_y * 0.5 * v.screen_height;
+    let (mut lo, mut hi) = ([f32::INFINITY; 2], [f32::NEG_INFINITY; 2]);
+    for corner in 0..8 {
+        let sign = |i: usize| if corner >> i & 1 == 0 { -1.0 } else { 1.0 };
+        let p: [f32; 3] = std::array::from_fn(|k| b.center[k] + (0..3).map(|i| sign(i) * b.axes[i][k]).sum::<f32>());
+        let d = v.view_depth(p);
+        if d <= v.near {
+            return f32::INFINITY;
+        }
+        for a in 0..2 {
+            let side = v.view[a] * p[0] + v.view[4 + a] * p[1] + v.view[8 + a] * p[2] + v.view[12 + a];
+            lo[a] = lo[a].min(side * focal / d);
+            hi[a] = hi[a].max(side * focal / d);
+        }
+    }
+    (hi[0] - lo[0]).max(hi[1] - lo[1])
 }
 
-/// A cluster whose bounding sphere projects wider than `TILE_EST_MAX_R` pixels is
-/// left out of the tile estimate (it cannot make a tile dense: at most
-/// `CLUSTER_MAX_TRIS` triangles over a 3200+ pixel disc), and every smaller one
+/// A cluster whose box covers a rectangle wider than `TILE_MAX_PX` pixels is
+/// left out of the tile estimate (it cannot make a tile hot: at most
+/// `CLUSTER_MAX_TRIS` triangles along four tiles or more), and every smaller one
 /// is counted. So the estimate is the triangles of the emitted clusters within
 /// the limit, however many large clusters there are (#1646).
 #[test]
@@ -2285,7 +2211,7 @@ fn the_tile_estimate_leaves_out_clusters_wider_than_the_limit() {
         let (mut small, mut large, mut large_clusters) = (0, 0, 0);
         for &(i, slot, _) in items {
             let c = &s.dag.clusters[s.dag.index_of(slot)];
-            if projected_radius_px(v, &s.instances[i as usize], c) > TILE_EST_MAX_R {
+            if projected_side_px(v, &s.instances[i as usize], c) > TILE_MAX_PX {
                 large += c.tri_count();
                 large_clusters += 1;
             } else {
@@ -2324,7 +2250,7 @@ fn the_tile_estimate_leaves_out_clusters_wider_than_the_limit() {
                 mixed += 1;
             }
             println!(
-                "mixed z {z:.0}: {small} triangles in clusters within {TILE_EST_MAX_R} px, {large} in {large_clusters} larger ones, estimated {estimated:.1}"
+                "mixed z {z:.0}: {small} triangles in clusters within {TILE_MAX_PX} px, {large} in {large_clusters} larger ones, estimated {estimated:.1}"
             );
             assert!(
                 estimated >= small as f32 * 0.5,
@@ -2796,6 +2722,46 @@ fn a_forced_level_draws_exactly_that_level_and_the_shorter_chains_ends() {
     }
 }
 
+/// The walk tests a subtree by its box, not by the much larger sphere its error is projected at:
+/// with the boxes of a group's node outside the view, none of its clusters becomes a job.
+#[test]
+fn a_subtree_whose_box_is_outside_the_view_costs_no_cluster_test() {
+    let Some(g) = gpu() else {
+        eprintln!("skipping vg-cull GPU test: no adapter");
+        return;
+    };
+    let run = |s: &Scene| {
+        let r = upload(&g, s);
+        let mut core = VgCullCore::new(
+            &g.device,
+            VgCullConfig { two_phase_occlusion: false, initial_bin_capacity: 4096, ..Default::default() },
+        );
+        core.config.root_shortcut = false;
+        let (out, _) = frame_at(&g, &mut core, &r, [-87.0, 0.0, 60.0]);
+        let stat = |i: u32| out.state[(state::STATS + i) as usize];
+        (out.items.len(), stat(stats::CLUSTERS_TESTED), stat(stats::CULLED_FRUSTUM))
+    };
+    let mut s = one_instance_scene(false);
+    let (drawn, tested, _) = run(&s);
+    assert!(drawn > 0 && tested as usize >= drawn, "the scene shows nothing: {drawn} of {tested}");
+
+    // The leaves' boxes behind the eye; the instance's own (its root node's) stay.
+    let root = s.dag.root_node as usize;
+    let mut moved = 0;
+    for (_, node) in s.dag.nodes.iter_mut().enumerate().filter(|(n, _)| *n != root) {
+        for k in 0..4 {
+            if node.children[k] != helio_vg_format::NODE_INVALID && node.children[k] & helio_vg_format::NODE_LEAF_BIT != 0 {
+                node.boxes[k].center[2] += 1.0e4;
+                moved += 1;
+            }
+        }
+    }
+    assert!(moved > 0);
+    let (drawn, tested, outside) = run(&s);
+    assert_eq!((drawn, tested), (0, 0), "a group outside the view was opened");
+    assert!(outside > 0);
+}
+
 // ── The instance stage, counted seeding, bounded work and the two-pass run ──
 
 fn statx(out: &PhaseOut, i: u32) -> u32 {
@@ -2904,8 +2870,8 @@ fn an_instance_narrower_than_a_pixel_draws_nothing() {
     let eye = [-87.0, 0.0, 1.0e6];
     let v = set_camera(&g, &r, eye);
     let slots = s.dag.slots(&s.resident);
-    let lookup = s.dag.lookup();
-    let asset = s.dag.asset(&slots, &lookup);
+    let (lookup, bounds) = (s.dag.lookup(), s.dag.bounds());
+    let asset = s.dag.asset(&slots, &lookup, &bounds);
     let bound = instance_bound(&asset).expect("the root has children");
     let width = instance_width_px(&v, &s.instances[0], bound);
     assert!(width > 0.0 && width < 1.0, "the test needs a sub-pixel instance: {width} px");
@@ -3092,14 +3058,14 @@ fn a_two_pass_run_over_current_depth_defers_replays_and_drops_what_a_pyramid_hid
     let p0 = seeded_phase(&g, &mut core, &r, &inputs, Some(&hides_nothing), None, 0);
     assert!(p0.items.is_empty(), "a cold early phase draws nothing");
     assert_eq!(deferred(&p0), 2, "each instance is deferred whole");
-    let p1 = seeded_phase(&g, &mut core, &r, &inputs, Some(&hides_nothing), Some(&hides_nothing), 1);
+    let p1 = seeded_phase(&g, &mut core, &r, &inputs, Some(&hides_nothing), None, 1);
     assert_eq!(p1.items, want, "the late phase draws what was deferred: nothing is missing");
 
     // Frame 2: last frame's visible set is drawn early; the late phase has nothing left.
     seeded_begin(&g, &mut core, &inputs);
     let p0 = seeded_phase(&g, &mut core, &r, &inputs, Some(&hides_nothing), Some(&hides_nothing), 0);
     assert_eq!(p0.items, want, "the early phase replays last frame's visible set");
-    let p1 = seeded_phase(&g, &mut core, &r, &inputs, Some(&hides_nothing), Some(&hides_nothing), 1);
+    let p1 = seeded_phase(&g, &mut core, &r, &inputs, Some(&hides_nothing), None, 1);
     assert!(p1.items.is_empty());
 
     // Frame 3: last frame's pyramid hides everything (the early phase's second pyramid), this
@@ -3108,7 +3074,7 @@ fn a_two_pass_run_over_current_depth_defers_replays_and_drops_what_a_pyramid_hid
     let p0 = seeded_phase(&g, &mut core, &r, &inputs, Some(&hides_nothing), Some(&hides_all), 0);
     assert!(p0.items.is_empty(), "what last frame's pyramid hides waits for this frame's depth");
     assert_eq!(p0.state[stats_index(stats::CULLED_OCCLUSION)], 0, "the early phase drops nothing on last frame's depth");
-    let p1 = seeded_phase(&g, &mut core, &r, &inputs, Some(&hides_nothing), Some(&hides_nothing), 1);
+    let p1 = seeded_phase(&g, &mut core, &r, &inputs, Some(&hides_nothing), None, 1);
     assert_eq!(p1.items, want);
 
     // Frame 4: the depth the drawers before the run left hides everything: dropped early, whole
@@ -3117,16 +3083,16 @@ fn a_two_pass_run_over_current_depth_defers_replays_and_drops_what_a_pyramid_hid
     let p0 = seeded_phase(&g, &mut core, &r, &inputs, Some(&hides_all), Some(&hides_nothing), 0);
     assert!(p0.items.is_empty());
     assert_eq!(statx(&p0, stats_ext::INSTANCES_OCCLUDED), 2);
-    let p1 = seeded_phase(&g, &mut core, &r, &inputs, Some(&hides_nothing), Some(&hides_nothing), 1);
+    let p1 = seeded_phase(&g, &mut core, &r, &inputs, Some(&hides_nothing), None, 1);
     assert!(p1.items.is_empty(), "nothing was deferred");
 
-    // Frame 5: nothing was visible in frame 4, so all is deferred; the late phase drops it on
-    // the depth before the run (its second pyramid), though the run's own depth hides nothing.
+    // Frame 5: nothing was visible in frame 4, so all is deferred; the late phase drops what this
+    // frame's depth hides.
     seeded_begin(&g, &mut core, &inputs);
     let p0 = seeded_phase(&g, &mut core, &r, &inputs, Some(&hides_nothing), Some(&hides_nothing), 0);
     assert!(p0.items.is_empty());
-    let p1 = seeded_phase(&g, &mut core, &r, &inputs, Some(&hides_nothing), Some(&hides_all), 1);
-    assert!(p1.items.is_empty(), "hidden by the depth the run is drawn over");
+    let p1 = seeded_phase(&g, &mut core, &r, &inputs, Some(&hides_all), None, 1);
+    assert!(p1.items.is_empty(), "hidden by this frame's depth");
     assert!(p1.state[stats_index(stats::CULLED_OCCLUSION)] > 0);
 
     // Without the second pass the same run is one exact phase, as before.
@@ -3181,7 +3147,7 @@ fn a_cluster_wider_than_the_software_bound_takes_the_hardware_raster() {
     }
     let r = upload(&g, &s);
     let v = set_camera(&g, &r, [31.0, 0.0, 400.0]);
-    // (tau, whether the cut's clusters are wide): the roots at a huge tau, the leaves at a tiny one.
+    // (tau, whether some of the cut's clusters are wide): the roots at a huge tau, the leaves at a tiny one.
     for (tau, wide) in [(1.0e5f32, true), (0.01, false)] {
         let mut core = VgCullCore::new(
             &g.device,
@@ -3192,13 +3158,13 @@ fn a_cluster_wider_than_the_software_bound_takes_the_hardware_raster() {
         let (out, _) = collect(&g, &core, &r, 0);
         let (want, _) = expected(&s, &v, tau, VgMode::Auto);
         assert_eq!(out.items, want, "tau {tau}: the reference's bins");
-        let hardware = out.items.iter().filter(|i| i.2 < helio_pass_vg_cull::BIN_SW).count();
+        let hardware = out.items.iter().filter(|i| i.2 < BIN_SW).count();
         assert_eq!(statx(&out, stats_ext::SW_TOO_LARGE) as usize, hardware, "tau {tau}: each one counted");
         if wide {
-            assert!(hardware > 0 && hardware == out.items.len(), "tau {tau}: every root is over the bound");
+            assert!(hardware > 0, "tau {tau}: the larger roots are over the bound");
         } else {
             assert_eq!(hardware, 0, "tau {tau}: a leaf is a few pixels wide");
-            assert!(out.items.iter().all(|i| i.2 == helio_pass_vg_cull::BIN_SW));
+            assert!(out.items.iter().all(|i| i.2 == BIN_SW));
         }
     }
 }

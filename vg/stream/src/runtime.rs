@@ -43,21 +43,14 @@ pub struct VgRuntimeSettings {
     pub prefetch_factor: f32,
     /// Overdraw valve: triangles per covered pixel one 16x16 screen tile may hold
     /// before the groups covering it are coarsened (0 = off). Per tile, bounded
-    /// (by at most `helio_pass_vg_cull::TILE_SCALE_MAX`), dense tiles included;
-    /// it only engages on pathological overdraw.
+    /// (by at most `helio_pass_vg_cull::TILE_SCALE_MAX`); it only engages on
+    /// pathological overdraw.
     pub tile_density_limit: f32,
-    /// Divides the dense-tile classifier's thresholds (64 triangles or 64 pixel
-    /// hits per 16x16 tile): higher classifies a tile dense sooner.
-    pub dense_sensitivity: f32,
     /// Page pool budget in MiB (applied when the store is created).
     pub page_budget_mb: u32,
     /// Ceiling on visible clusters per frame (a ceiling, not an allocation).
     pub max_visible_clusters: u32,
     pub two_phase_occlusion: bool,
-    /// Tier 3 (dense tiles: ray tracing where ready, depth peel on the no-int64
-    /// Tier 2 fallback). Off by default: enabled but idle it costs under 0.02 ms,
-    /// but on an RTX 4090 it measured no gain over Tier 2 (VG_STRESS.md).
-    pub tier3: bool,
     /// Whether the scene's ordinary meshes draw with virtual geometry. False while the machinery
     /// runs only for owners that draw their own instances (Clade foliage with the project's mode
     /// off): the meshes keep their classic geometry and the renderer's decision for them is no.
@@ -74,11 +67,9 @@ impl Default for VgRuntimeSettings {
             tau_px: 1.0,
             prefetch_factor: 2.0,
             tile_density_limit: helio_vg_format::DEFAULT_TILE_DENSITY_LIMIT,
-            dense_sensitivity: 1.0,
             page_budget_mb: 512,
             max_visible_clusters: 4_194_304,
             two_phase_occlusion: true,
-            tier3: false,
             meshes: true,
             foliage_cull: helio_vg_format::VgCullScope::Full,
         }
@@ -146,7 +137,6 @@ struct Inner {
     /// A graph's virtual-geometry node said its support since the last
     /// [`VgRuntime::graph_installed`].
     reported: std::sync::atomic::AtomicBool,
-    tier3: Mutex<VgTier3Stats>,
     /// Whether something wants the Clade frame report counted ([`VgRuntime::set_report_requested`]).
     report_requested: std::sync::atomic::AtomicBool,
     /// The foliage run's cull asked for a narrower scope and uses the full one.
@@ -191,7 +181,6 @@ impl VgRuntime {
             assets_version: AtomicU64::new(1),
             support: AtomicU8::new(SUPPORT_UNKNOWN),
             reported: Default::default(),
-            tier3: Mutex::new(VgTier3Stats::default()),
             report_requested: std::sync::atomic::AtomicBool::new(false),
             foliage_cull_fell_back: std::sync::atomic::AtomicBool::new(false),
             report_lease_until: AtomicU64::new(0),
@@ -506,78 +495,7 @@ impl VgRuntime {
     }
 }
 
-// ── Tier 3 statistics ───────────────────────────────────────────────────────
-
-/// Counters of the Tier-3 (dense overlap) backend selection, written by the
-/// `VgDense` pass and read by tools and tests. Cheap to copy.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct VgTier3Stats {
-    /// Frames Tier 3 ran with the depth-peel backend.
-    pub frames_nonrt: u64,
-    /// Frames Tier 3 ran with the ray-traced backend.
-    pub frames_rt: u64,
-    /// Frames the candidate/proxy machinery of the RT tier was active
-    /// (zero under `ForceNonRtFallback` or without hardware support).
-    pub rt_tier_frames: u64,
-    /// The device supports ray queries (`rt_available`).
-    pub rt_hardware: bool,
-    /// Dense tiles of the most recent frame the CPU learned about (lagged).
-    pub dense_tiles: u32,
-    /// Distinct dense instances seen by the latest completed readback.
-    pub candidates: u32,
-    /// Instances in the current TLAS.
-    pub tlas_instances: u32,
-    /// TLAS builds recorded / skipped because nothing changed.
-    pub tlas_rebuilds: u64,
-    pub tlas_reuses: u64,
-    /// BLAS builds recorded (one per (asset, proxy level) first use).
-    pub blas_builds: u64,
-    /// Frames the selector wanted RT but proxies/instances were incomplete.
-    pub rt_incomplete_frames: u64,
-    /// Readbacks that reported dense instances missing from the TLAS.
-    pub uncovered_readbacks: u64,
-    /// Assets with GPU-resident proxies and the bytes they hold.
-    pub proxy_assets: u32,
-    pub proxy_bytes: u64,
-    pub proxy_jobs_started: u64,
-    pub proxy_jobs_failed: u64,
-    pub proxy_evictions: u64,
-    /// Over-tau instances in the latest RT frame (proxy coarser than tau).
-    pub over_tau_instances: u32,
-    /// Candidate list overflowed (more dense instances than the readback holds).
-    pub candidate_overflows: u64,
-    /// Latest Tier-3 counters (read back a few frames late): tiles resolved,
-    /// cluster-list entries and dense tiles dropped by the caps, clamped peels.
-    pub dense_tiles_processed: u32,
-    pub bin_overflow: u32,
-    pub slot_overflow: u32,
-    pub clamped_tiles: u32,
-    pub clamped_tris: u32,
-    /// Peel layers summed over the tiles of the latest counters readback.
-    pub peel_layers: u32,
-    /// Tier 3 decided to take clusters from Tier 2 next frame (the cull diverts
-    /// them to the dense bin only while this holds; set by the `VgDense` pass).
-    pub engaged: bool,
-    /// Tier 2 runs the tiled no-int64 fallback (its per-tile lists can overflow):
-    /// the depth peel is then useful on its own. Set when the graph is built.
-    pub tier2_tile_fallback: bool,
-    pub list_total: u32,
-    pub list_max: u32,
-    pub tris_total: u32,
-    pub tris_max: u32,
-    pub masked_tiles: u32,
-    pub masked_tris: u32,
-    pub masked_tris_max: u32,
-    /// CPU microseconds `RtTier::prepare` took on the latest frame.
-    pub rt_prepare_cpu_us: u32,
-}
-
 impl VgRuntime {
-    /// The latest Tier-3 counters.
-    pub fn tier3_stats(&self) -> VgTier3Stats {
-        *lock(&self.0.tier3)
-    }
-
     /// Ask for the Clade frame report to be counted (an editor tab or the MCP is looking at it); with no one
     /// asking, the cull counts nothing for it.
     pub fn set_foliage_cull_fell_back(&self, fell_back: bool) {
@@ -615,10 +533,5 @@ impl VgRuntime {
     pub fn clade_report(&self) -> Option<(u64, helio_vg_format::report::CladeFrameReport)> {
         let slot = lock(&self.0.clade_report);
         slot.1.map(|r| (slot.0, r))
-    }
-
-    /// Update the Tier-3 counters (the `VgDense` pass).
-    pub fn update_tier3_stats(&self, f: impl FnOnce(&mut VgTier3Stats)) {
-        f(&mut lock(&self.0.tier3));
     }
 }

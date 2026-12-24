@@ -3,6 +3,7 @@
 
 /// Bytes of one asset header row (the cull reads `array<VgAssetHeader>`).
 const HEADER_BYTES: u64 = std::mem::size_of::<helio_vg_format::GpuAssetHeader>() as u64;
+const NODE_BYTES: u64 = std::mem::size_of::<helio_vg_format::GpuHierarchyNode>() as u64;
 
 use crate::core::*;
 use crate::feedback::{self, FeedbackLayout};
@@ -186,7 +187,7 @@ impl VgAssetStore {
         let nodes = GrowBuf::new(
             device,
             "vg-stream hierarchy",
-            u64::from(core.node_alloc.capacity()) * 96,
+            u64::from(core.node_alloc.capacity()) * NODE_BYTES,
         );
         let group_refs = GrowBuf::new(
             device,
@@ -262,7 +263,7 @@ impl VgAssetStore {
             largest.group_count = largest.group_count.max(a.header.group_count);
             self.queue.write_buffer(
                 &self.nodes.buffer,
-                u64::from(reg.nodes.start) * 96,
+                u64::from(reg.nodes.start) * NODE_BYTES,
                 bytemuck::cast_slice(nodes),
             );
             self.queue.write_buffer(
@@ -479,7 +480,7 @@ impl VgAssetStore {
             true,
         );
         self.nodes
-            .ensure(d, c, u64::from(self.core.node_alloc.capacity()) * 96, true);
+            .ensure(d, c, u64::from(self.core.node_alloc.capacity()) * NODE_BYTES, true);
         self.group_refs
             .ensure(d, c, u64::from(self.core.ref_alloc.capacity()) * 8, true);
         self.headers.ensure(

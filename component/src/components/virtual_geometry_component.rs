@@ -35,16 +35,16 @@ use serde::{Deserialize, Serialize};
 /// Which raster tier an instance is locked to.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Reflectable)]
 pub enum VgTierLock {
-    /// Each cluster picks its tier from its projected triangle size.
+    /// Each cluster picks its tier from its projected triangle size. A level
+    /// saved with the removed dense-overlap tier loads as this.
     #[default]
+    #[serde(alias = "Dense")]
     Auto,
     /// Every cluster of the instance is rasterised by the hardware tier.
     HwRaster,
     /// Every cluster of the instance is rasterised by the software
     /// micro-polygon tier.
     SwRaster,
-    /// Every cluster of the instance goes through the dense-overlap tier.
-    Dense,
 }
 
 /// Smallest and largest per-instance multiplier of the screen-space error
