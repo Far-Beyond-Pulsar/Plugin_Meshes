@@ -23,6 +23,6 @@ bytemuck        = { workspace = true, features = ["derive"] }
 log             = { workspace = true }
 
 [dev-dependencies]
-naga     = { version = "30.0.0", features = ["wgsl-in", "hlsl-out"] }
+naga     = { version = "31", features = ["wgsl-in", "hlsl-out"] }
 pollster = { version = "0.4" }
 glam     = { workspace = true }

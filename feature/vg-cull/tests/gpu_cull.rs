@@ -869,6 +869,7 @@ fn hiz_texture(g: &Gpu, value: f32) -> wgpu::TextureView {
         format: wgpu::TextureFormat::R32Float,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     for m in 0..mips {
         let (w, h) = ((W >> m).max(1), (H >> m).max(1));
@@ -3297,6 +3298,7 @@ fn in_a_still_view_the_early_phase_hides_what_arrived_surfaces_cover() {
             format,
             usage: usage | wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         })
     };
     let color = target(wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureUsages::empty());

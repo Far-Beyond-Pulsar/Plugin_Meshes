@@ -1566,6 +1566,7 @@ impl AppState {
                         },
                         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                         view_formats: &[],
+                        texture_binding_view_dimension: None,
                     };
                     let levels: Vec<&[u8]> = mips.iter().map(Vec::as_slice).collect();
                     match textures.write().expect("texture store").register_mips(

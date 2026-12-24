@@ -1102,6 +1102,7 @@ impl VgCullCore {
             format: wgpu::TextureFormat::R32Float,
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let dummy_view = dummy_tex.create_view(&Default::default());
         let dummy_buf = device.create_buffer(&wgpu::BufferDescriptor {

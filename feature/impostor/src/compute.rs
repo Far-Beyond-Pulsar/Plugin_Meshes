@@ -527,6 +527,7 @@ impl ComputeMarch {
                     format: wgpu::TextureFormat::Rgba8Unorm,
                     usage: wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 });
             std::array::from_fn(|map| crate::map_view(&none, map))
         });

@@ -484,6 +484,7 @@ fn alpha_texture(gpu: &Gpu, size: u32, alpha: impl Fn(u32, u32) -> u8) -> wgpu::
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let mut level: Vec<f32> = (0..size * size)
         .map(|i| f32::from(alpha(i % size, i / size)) / 255.0)
@@ -2145,6 +2146,7 @@ fn mip_texture(gpu: &Gpu, size: u32, colour: impl Fn(u32) -> [u8; 4]) -> wgpu::T
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     for mip in 0..levels {
         let side = (size >> mip).max(1);
@@ -3489,6 +3491,7 @@ mod graph {
             format: config.surface_format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = target.create_view(&Default::default());
         let camera = helio::Camera::perspective_look_at(
@@ -4282,6 +4285,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         };
         let levels: Vec<&[u8]> = mips.iter().map(Vec::as_slice).collect();
         world
@@ -4395,6 +4399,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             format: config.surface_format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = target.create_view(&Default::default());
         let camera = helio::Camera::perspective_look_at(
@@ -4812,6 +4817,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                     format: wgpu::TextureFormat::Rgba8Unorm,
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 });
                 Self {
                     view: target.create_view(&Default::default()),
