@@ -128,6 +128,7 @@ fn culling_covers_grown_light_buffers_and_follows_moving_lights() {
         format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let view = target.create_view(&Default::default());
     let camera = Camera::perspective_look_at(

@@ -520,6 +520,7 @@ async fn render_snapshot_async<P: AsRef<Path>>(
         format: FORMAT,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let target_view = target_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
@@ -973,6 +974,7 @@ impl SnapshotBatch {
             format: FORMAT,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let target_view = target_texture.create_view(&wgpu::TextureViewDescriptor::default());
 

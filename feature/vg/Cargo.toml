@@ -29,7 +29,7 @@ helio-portal-api = { workspace = true }
 bytemuck = { workspace = true, features = ["derive"] }
 
 [dev-dependencies]
-naga = { version = "30.0.0", features = ["wgsl-in"] }
+naga = { version = "31", features = ["wgsl-in"] }
 helio-mats = { workspace = true, features = ["host-rows"] }
 helio-light-host = { workspace = true }
 pulsar_scenedb = { workspace = true }

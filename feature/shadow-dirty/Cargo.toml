@@ -13,4 +13,4 @@ bytemuck = { workspace = true, features = ["derive"] }
 
 [dev-dependencies]
 # The shader validation test.
-naga = { version = "30.0.0", features = ["wgsl-in"] }
+naga = { version = "31", features = ["wgsl-in"] }

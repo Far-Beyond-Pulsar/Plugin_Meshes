@@ -95,6 +95,7 @@ fn recording_a_draw_per_band_and_slot_costs_more_than_one_per_slot() {
                             format: wgpu::TextureFormat::Rgba8Unorm,
                             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                             view_formats: &[],
+                            texture_binding_view_dimension: None,
                         })
                         .create_view(&Default::default())
                 })
@@ -175,6 +176,7 @@ fn recording_a_draw_per_band_and_slot_costs_more_than_one_per_slot() {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         })
         .create_view(&Default::default());
 

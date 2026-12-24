@@ -81,7 +81,8 @@ fn leaf_opacity_casts_identical_cutout_shadows_from_both_sides() {
             [1.0; 4], 0.8, 0.0, [0.0; 3], 0.0,
         ));
         material.flags = 5; // double-sided + alpha-test
-        material.tex_base_color = 0;
+        // Not id 0: the table keeps it for the fallback, which reads as a texture not here yet.
+        material.tex_base_color = 1;
         let material_buffer = buffer(bytemuck::bytes_of(&material));
         let mut metadata = [0u32; 88];
         metadata[87] = (-1.0f32).to_bits();
@@ -99,6 +100,7 @@ fn leaf_opacity_casts_identical_cutout_shadows_from_both_sides() {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let pixels: Vec<u8> = (0..64)
             .flat_map(|i| [40, 120, 30, if i % 8 < 4 { 255 } else { 0 }])
@@ -225,6 +227,7 @@ fn leaf_opacity_casts_identical_cutout_shadows_from_both_sides() {
                 format: wgpu::TextureFormat::Depth32Float,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             let depth_view = depth.create_view(&Default::default());
             let readback = device.create_buffer(&wgpu::BufferDescriptor {

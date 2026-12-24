@@ -76,6 +76,7 @@ impl GlassBack {
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                     | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         };
         let depth = texture(
@@ -714,6 +715,7 @@ impl TransparentPass {
                     format,
                     usage: wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 });
                 array_view(&texture, 0, 1)
             });
@@ -835,6 +837,7 @@ impl TransparentPass {
                 format: wgpu::TextureFormat::Rgba16Float,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
             .create_view(&Default::default());
         let no_front = device
@@ -847,6 +850,7 @@ impl TransparentPass {
                 format: wgpu::TextureFormat::Rgba16Float,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
             .create_view(&Default::default());
         let medium_fallback_parameters = device.create_buffer(&wgpu::BufferDescriptor {
@@ -1364,6 +1368,7 @@ impl TransparentCompositePass {
                 format: BLUR_FORMAT,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
             .create_view(&Default::default());
         Self {
@@ -1417,6 +1422,7 @@ impl TransparentCompositePass {
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                     | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             let levels: Vec<_> = (0..count)
                 .map(|level| {
@@ -1656,6 +1662,23 @@ impl RenderPass for TransparentPass {
             helio_mesh_api::MESH_POOL_VERTICES.name(),
         ];
         LIST
+    }
+
+    /// The material variants on the screen, before the graph is.
+    fn prewarm(&mut self, device: &wgpu::Device, drawing: &dyn RenderPass) {
+        let Some(drawing) = drawing.as_any().downcast_ref::<Self>() else {
+            return;
+        };
+        for key in drawing.pipelines.in_use() {
+            self.request_pipeline(device, key);
+        }
+        if !drawing.back_pipelines.in_use().is_empty() {
+            self.request_back_face_pipelines(device);
+        }
+    }
+
+    fn prewarmed(&self, wait: bool) -> Result<bool, String> {
+        Ok(self.pipelines.settled(wait)? && self.back_pipelines.settled(wait)?)
     }
 
     fn name(&self) -> &'static str {

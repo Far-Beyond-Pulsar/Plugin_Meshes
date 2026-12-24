@@ -195,6 +195,7 @@ fn pyramid(device: &wgpu::Device, queue: &wgpu::Queue, pixels: &[f32]) -> wgpu::
         format: wgpu::TextureFormat::R32Float,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     for level in 0..texture.mip_level_count() {
         let (lw, lh) = ((w >> level).max(1), (h >> level).max(1));
