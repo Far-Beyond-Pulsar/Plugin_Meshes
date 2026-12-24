@@ -81,7 +81,8 @@ fn leaf_opacity_casts_identical_cutout_shadows_from_both_sides() {
             [1.0; 4], 0.8, 0.0, [0.0; 3], 0.0,
         ));
         material.flags = 5; // double-sided + alpha-test
-        material.tex_base_color = 0;
+        // Not id 0: the table keeps it for the fallback, which reads as a texture not here yet.
+        material.tex_base_color = 1;
         let material_buffer = buffer(bytemuck::bytes_of(&material));
         let mut metadata = [0u32; 88];
         metadata[87] = (-1.0f32).to_bits();
