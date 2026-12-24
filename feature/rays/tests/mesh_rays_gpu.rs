@@ -375,11 +375,24 @@ fn scene(gpu: &Gpu, quads: &[Quad]) -> Scene {
     }
 }
 
+/// The test texture's handle. Every physical slot shows it, but an entry on
+/// slot 0 says its texels are not here (`scene_texture_here`).
+const TEXTURE: u32 = 1;
+
+/// A test's one texture as the table binds it.
+struct TestTexture {
+    metadata: wgpu::Buffer,
+    view: wgpu::TextureView,
+    sampler: wgpu::Sampler,
+    /// Each handle on the physical slot of its number.
+    entries: wgpu::Buffer,
+}
+
 /// A material table: `rows` (`GpuMaterial`s), the materials' stand-in
 /// texture table.
 struct Materials {
     rows: wgpu::Buffer,
-    textures: Option<(wgpu::Buffer, wgpu::TextureView, wgpu::Sampler)>,
+    textures: Option<TestTexture>,
     stand_in: helio_mats::MaterialStandIn,
 }
 
@@ -388,7 +401,7 @@ impl Materials {
     fn views(&self, gpu: &Gpu) -> Vec<&wgpu::TextureView> {
         let binding = helio_mats::MaterialBindingConfig::for_device(&gpu.device);
         match &self.textures {
-            Some((_, view, _)) => vec![view; binding.max_textures],
+            Some(texture) => vec![&texture.view; binding.max_textures],
             None => Vec::new(),
         }
     }
@@ -398,13 +411,11 @@ impl Materials {
         views: &'a [&'a wgpu::TextureView],
     ) -> (&'a wgpu::Buffer, helio_mats::MaterialTextureBindings<'a>) {
         let textures = match &self.textures {
-            Some((metadata, _, sampler)) => helio_mats::MaterialTextureBindings {
-                material_textures: metadata,
+            Some(texture) => helio_mats::MaterialTextureBindings {
+                material_textures: &texture.metadata,
                 texture_views: views,
-                sampler,
-                // Every slot of the test's table is the same texture, so the stand-in's entries
-                // (every handle the fallback, slot 0) read what the identity would.
-                entries: self.stand_in.textures().entries,
+                sampler: &texture.sampler,
+                entries: &texture.entries,
                 graph_textures: self.stand_in.textures().graph_textures,
                 // The shaders under test do not read it back: the stand-in's.
                 demand: self.stand_in.textures().demand,
@@ -535,13 +546,13 @@ fn alpha_texture(gpu: &Gpu, size: u32, alpha: impl Fn(u32, u32) -> u8) -> wgpu::
 fn cut_out_rows() -> [helio_mats::GpuMaterial; 2] {
     let mut cut_out = material(0.75, 0.0);
     cut_out.base_color = [0.0, 0.0, 0.0, 1.0];
-    cut_out.tex_base_color = 0;
+    cut_out.tex_base_color = TEXTURE;
     cut_out.flags = helio_mats::FLAG_ALPHA_TEST | helio_mats::FLAG_DOUBLE_SIDED;
     [cut_out, material(0.25, 1.0)]
 }
 
 /// A material table of `quads` over [`cut_out_rows`], the base colour
-/// texture `texture` (slot 0, repeating, linear), with the single-row
+/// texture `texture` ([`TEXTURE`], repeating, linear), with the single-row
 /// texture metadata whose `params.w = -1` takes the row's texture ids and
 /// cutoff 0.5.
 fn cut_out_materials(gpu: &Gpu, quads: &[Quad], texture: &wgpu::Texture) -> Materials {
@@ -574,7 +585,12 @@ fn textured_materials(
         mipmap_filter: wgpu::MipmapFilterMode::Linear,
         ..Default::default()
     });
-    table.textures = Some((metadata, texture.create_view(&Default::default()), sampler));
+    table.textures = Some(TestTexture {
+        metadata,
+        view: texture.create_view(&Default::default()),
+        sampler,
+        entries: helio_mats::create_identity_entries(&gpu.device, TEXTURE as usize + 1),
+    });
     table
 }
 
@@ -2236,7 +2252,7 @@ fn textures_are_read_at_the_ray_cone_s_footprint() {
     ];
     let texture = mip_texture(gpu, 64, |mip| colours[mip as usize]);
     let mut row = material(0.5, 0.0);
-    row.tex_base_color = 0;
+    row.tex_base_color = TEXTURE;
     let quads = [Quad {
         base_color: Vec3::ONE,
         ..Default::default()
@@ -2285,18 +2301,20 @@ fn textures_are_read_at_the_ray_cone_s_footprint() {
     }
 }
 
-/// `Full` evaluates the normal map; `Diffuse` keeps the vertex normal and
-/// the material's constant roughness (no ORM texture read).
+/// `Full` evaluates the normal map; `Diffuse` keeps the vertex normal. Both
+/// read the packed roughness and metalness: a glTF material with that map
+/// leaves its factors at 1, and a bounce lit by those alone would take
+/// painted stone for bare metal.
 #[test]
 fn diffuse_streams_skip_what_a_diffuse_consumer_does_not_read() {
     let Some(gpu) = gpu() else { return };
-    // One texture for base colour, normal map and ORM: rgb (0.75, 0.5, 1.0),
-    // a normal tilted toward +u; as ORM, roughness x0.5.
-    let texture = mip_texture(gpu, 4, |_| [191, 128, 255, 255]);
-    let mut row = material(0.8, 0.0);
-    row.tex_base_color = 0;
-    row.tex_normal = 0;
-    row.tex_roughness = 0;
+    // One texture for base colour, normal map and ORM: rgb (0.75, 0.5, 0.75),
+    // a normal tilted toward +u; as ORM, roughness x0.5 and metalness x0.75.
+    let texture = mip_texture(gpu, 4, |_| [191, 128, 191, 255]);
+    let mut row = material(0.8, 1.0);
+    row.tex_base_color = TEXTURE;
+    row.tex_normal = TEXTURE;
+    row.tex_roughness = TEXTURE;
     row.flags = helio_mats::FLAG_HAS_NORMAL_MAP;
     let quads = [Quad {
         base_color: Vec3::ONE,
@@ -2319,16 +2337,24 @@ fn diffuse_streams_skip_what_a_diffuse_consumer_does_not_read() {
             angle(n_full, Vec3::Z) > 0.3,
             "ray {k}: the full surface's normal map unread: {n_full}"
         );
+        // (The full surface's roughness is widened by the normal map's.)
         assert!(
-            (diffuse.surfaces[k].roughness() - 0.8).abs() < 0.01,
+            (diffuse.surfaces[k].roughness() - 0.4).abs() < 0.01,
             "ray {k}: diffuse roughness {}",
             diffuse.surfaces[k].roughness()
         );
         assert!(
-            full.surfaces[k].roughness() < 0.75,
+            (0.39..0.75).contains(&full.surfaces[k].roughness()),
             "ray {k}: the full surface's ORM unread: {}",
             full.surfaces[k].roughness()
         );
+        for (detail, traced) in [("full", &full), ("diffuse", &diffuse)] {
+            let metallic = traced.surfaces[k].base_color()[3];
+            assert!(
+                (metallic - 0.75).abs() < 0.01,
+                "ray {k}: {detail} metalness {metallic}"
+            );
+        }
     }
 }
 
@@ -2425,9 +2451,9 @@ fn hit_surface_cost() {
         [255 - (mip * 30) as u8, 128, (mip * 30) as u8, 255]
     });
     let mut row = material(0.6, 0.0);
-    row.tex_base_color = 0;
-    row.tex_normal = 0;
-    row.tex_roughness = 0;
+    row.tex_base_color = TEXTURE;
+    row.tex_normal = TEXTURE;
+    row.tex_roughness = TEXTURE;
     row.flags = helio_mats::FLAG_HAS_NORMAL_MAP;
     // Graph programs: each sets its own colour (registered sources).
     let graph = |k: u32| MaterialProgram {
