@@ -235,7 +235,7 @@ fn impostor_shade(in: VertexOutput, pixel: ImpostorPixel) -> GBufferDepthOutput 
     if globals.drawn_normals == 0u {
         surface = surface_with_crown_spread(surface, hit.spread);
     }
-    surface.flags |= select(0u, SURFACE_FLAG_NO_DECALS, (inst.flags & INSTANCE_FLAG_NO_DECALS) != 0u);
+    surface.flags |= select(0u, SURFACE_FLAG_NO_OVERLAYS, (inst.flags & INSTANCE_FLAG_NO_DECALS) != 0u);
 
     let space_prev = coordinate_spaces_prev[space_id];
     let prev = camera.prev_view_proj * (space_prev * (inst.prev_model * vec4<f32>(local, 1.0)));

@@ -127,7 +127,7 @@ pub const INSTANCE_FLAG_SET: u32 = 1 << 22;
 pub const INSTANCE_FLAG_REVERSED_FACES: u32 = 1 << 23;
 
 /// The object takes no decals. Every G-buffer drawer hands it on as the
-/// surface's `SURFACE_FLAG_NO_DECALS`, which the decal pass reads.
+/// surface's `SURFACE_FLAG_NO_OVERLAYS`, which the decal pass reads.
 pub const INSTANCE_FLAG_NO_DECALS: u32 = 1 << 24;
 
 /// Raster flag (in [`crate::DrawSegment::raster_flags`]) of a segment whose

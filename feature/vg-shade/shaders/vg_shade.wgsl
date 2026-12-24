@@ -270,7 +270,7 @@ fn vg_shade(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
     // The material shades in its content's space; the G-buffer holds the
     // drawn space's normal.
     surface.normal = content_to_drawn * surface.normal;
-    surface.flags |= select(0u, SURFACE_FLAG_NO_DECALS, (input.marks & MESH_MARK_NO_DECALS) != 0u);
+    surface.flags |= select(0u, SURFACE_FLAG_NO_OVERLAYS, (input.marks & MESH_MARK_NO_DECALS) != 0u);
 
     // Debug views (cluster/triangle ids included) are written by `vg_debug.wgsl`
     // after this pass, only while one is selected. The frame's G-buffer

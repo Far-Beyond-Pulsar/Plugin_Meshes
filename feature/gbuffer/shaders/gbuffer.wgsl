@@ -569,7 +569,7 @@ fn mesh_fragment(vertex: VertexOutput, front: bool, content_to_drawn: mat3x3<f32
     }
 
     var surface = mesh_tinted(mesh_surface(input, material, material_tex, content_to_drawn, eye), input.tint);
-    surface.flags |= select(0u, SURFACE_FLAG_NO_DECALS, (input.marks & MESH_MARK_NO_DECALS) != 0u);
+    surface.flags |= select(0u, SURFACE_FLAG_NO_OVERLAYS, (input.marks & MESH_MARK_NO_DECALS) != 0u);
     return gbuffer_output(surface, input.lightmap_uv, compute_velocity(input));
 }
 
