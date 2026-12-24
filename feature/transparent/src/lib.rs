@@ -1658,6 +1658,23 @@ impl RenderPass for TransparentPass {
         LIST
     }
 
+    /// The material variants on the screen, before the graph is.
+    fn prewarm(&mut self, device: &wgpu::Device, drawing: &dyn RenderPass) {
+        let Some(drawing) = drawing.as_any().downcast_ref::<Self>() else {
+            return;
+        };
+        for key in drawing.pipelines.in_use() {
+            self.request_pipeline(device, key);
+        }
+        if !drawing.back_pipelines.in_use().is_empty() {
+            self.request_back_face_pipelines(device);
+        }
+    }
+
+    fn prewarmed(&self, wait: bool) -> Result<bool, String> {
+        Ok(self.pipelines.settled(wait)? && self.back_pipelines.settled(wait)?)
+    }
+
     fn name(&self) -> &'static str {
         match self.role {
             helio_mats::ProgramRole::Shading => "TransparentPass",
