@@ -174,7 +174,13 @@ pub struct RayInstance {
     /// slot of a section whose material may emit, which a hit on it names
     /// its light by); 0: not an emitter.
     pub emitter: u32,
-    pub _pad: u32,
+    /// How far its traced triangles may lie from the ones drawn, in the
+    /// mesh's own units: a simplified stand-in's bound (virtual geometry's
+    /// fallback); 0 when rays trace what is drawn. A ray leaving a drawn
+    /// surface starts behind the stand-in's face where that lies in front, so
+    /// the tracers pass that face's back within this distance of the origin
+    /// (`mesh_ray_occlusion`'s `mesh_ray_leaves`).
+    pub error: f32,
 }
 
 /// The frame's programs ([`helio_mats::MaterialPrograms`]) a traced

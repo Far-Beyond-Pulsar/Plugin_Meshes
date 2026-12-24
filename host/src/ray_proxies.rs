@@ -82,6 +82,9 @@ pub struct ProxyRange {
     pub vertex_count: u32,
     pub first_index: u32,
     pub index_count: u32,
+    /// How far its triangles may lie from the asset's surface
+    /// ([`ProxyBuild::deviation`]), in the mesh's own units.
+    pub error: f32,
 }
 
 impl ProxyRange {
@@ -445,6 +448,7 @@ impl VgRayProxies {
                 vertex_count: build.positions.len() as u32,
                 first_index: pool.index_end,
                 index_count: build.indices.len() as u32,
+                error: build.deviation,
             };
             let vertices: Vec<[f32; 5]> = build
                 .positions

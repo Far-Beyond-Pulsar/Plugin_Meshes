@@ -205,6 +205,9 @@ pub struct StreamBindings<'a> {
     /// A nearest-hit stream's (what the surface passes write); none for an
     /// occlusion stream.
     pub surfaces: Option<&'a wgpu::Buffer>,
+    /// What each ray of a nearest-hit stream leaves (`Stream::origins`), if
+    /// the stream says.
+    pub origins: Option<&'a wgpu::Buffer>,
 }
 
 /// The meshes as rays see them this frame: the TLAS, its instance rows
@@ -241,7 +244,7 @@ pub struct Pipelines {
     /// Without the materials plugin: the materials' stand-in (one grey
     /// opaque row, a white texture table), as every drawer binds.
     no_materials: wgpu::BindGroup,
-    /// No proxy pool: a binding for each of its buffers.
+    /// No proxy pool, skin cache or ray origins: a binding for each (zeros).
     no_proxies: wgpu::Buffer,
     /// No space groups published: the world's (slot 0, group 0) alone.
     world_only: wgpu::Buffer,
@@ -322,6 +325,7 @@ impl Pipelines {
             storage(7, true),
             storage(8, true),
             storage(9, true),
+            storage(10, true),
             storage(11, true),
             storage(12, true),
             storage(13, false),
@@ -435,10 +439,10 @@ fn materials_group(
 }
 
 /// Group 0's inputs, by identity: header, rays, hits, instances, vertices,
-/// indices, proxy vertices, proxy indices, skinned vertices, space groups;
-/// the TLAS.
+/// indices, proxy vertices, proxy indices, ray origins, skinned vertices,
+/// space groups; the TLAS.
 struct Inputs {
-    buffers: [wgpu::Buffer; 10],
+    buffers: [wgpu::Buffer; 11],
     tlas: wgpu::Tlas,
 }
 
@@ -503,7 +507,7 @@ fn way_group(
 }
 
 impl Inputs {
-    fn matches(&self, buffers: &[&wgpu::Buffer; 10], tlas: &wgpu::Tlas) -> bool {
+    fn matches(&self, buffers: &[&wgpu::Buffer; 11], tlas: &wgpu::Tlas) -> bool {
         self.tlas == *tlas && self.buffers.iter().zip(buffers).all(|(a, b)| a == *b)
     }
 }
@@ -598,6 +602,7 @@ impl MeshRayTracer {
             .proxies
             .unwrap_or((&self.pipelines.no_proxies, &self.pipelines.no_proxies));
         let skinned = scene.skinned.unwrap_or(&self.pipelines.no_proxies);
+        let origins = stream.origins.unwrap_or(&self.pipelines.no_proxies);
         let space_groups = scene.space_groups.unwrap_or(&self.pipelines.world_only);
         let buffers = [
             stream.header,
@@ -608,6 +613,7 @@ impl MeshRayTracer {
             scene.indices,
             proxy_vertices,
             proxy_indices,
+            origins,
             skinned,
             space_groups,
         ];
@@ -621,7 +627,7 @@ impl MeshRayTracer {
                 RayClass::Occlusion => 0,
             };
             let way = Way::new(device, &self.pipelines, rays);
-            let mut entries: Vec<wgpu::BindGroupEntry<'_>> = [0, 1, 2, 5, 6, 7, 8, 9, 11, 12]
+            let mut entries: Vec<wgpu::BindGroupEntry<'_>> = [0, 1, 2, 5, 6, 7, 8, 9, 10, 11, 12]
                 .into_iter()
                 .zip(buffers)
                 .map(|(binding, buffer)| wgpu::BindGroupEntry {
@@ -761,7 +767,7 @@ pub struct MeshRayPass {
 
 impl MeshRayPass {
     pub fn new(stream: Stream, tracer: Arc<Mutex<MeshRayTracer>>, step: Step) -> Self {
-        let reads = helio_frame_api::static_names(&[
+        let mut reads = vec![
             stream.header,
             stream.rays,
             stream.hits,
@@ -771,7 +777,8 @@ impl MeshRayPass {
             helio_mesh_api::RAY_PROXY_VERTICES,
             helio_mesh_api::RAY_PROXY_INDICES,
             helio_mesh_api::RAY_SKINNED_VERTICES,
-        ]);
+        ];
+        reads.extend(stream.origins);
         let (name, writes) = match step {
             Step::Trace => ("MeshRays", vec![stream.hits]),
             Step::Way => (
@@ -781,7 +788,7 @@ impl MeshRayPass {
         };
         Self {
             name: helio_frame_api::static_name(&format!("{name} {}", stream.name)),
-            reads,
+            reads: helio_frame_api::static_names(&reads),
             writes: helio_frame_api::static_names(&writes),
             stream,
             tracer,
@@ -885,6 +892,7 @@ impl RenderPass for MeshRayPass {
                 rays,
                 hits,
                 surfaces,
+                origins: self.stream.origins.and_then(binding),
             },
             scene,
             materials,

@@ -83,6 +83,10 @@ impl ProxyOptions {
 pub struct ProxyBuild {
     /// Object-space error the cut was made at (units of `GpuCluster::self_error`).
     pub error: f32,
+    /// How far its surface may lie from the asset's: the largest error of a
+    /// cluster it was cut from (at most [`Self::error`]; 0 when they are all
+    /// the finest).
+    pub deviation: f32,
     pub positions: Vec<[f32; 3]>,
     /// Per vertex, uv0 ([`ProxyVertexData::Uv0`] or
     /// [`ProxyVertexData::Records`]; else empty).
@@ -181,6 +185,7 @@ pub fn build_proxy(
     // infinite), which is the one cut of an asset with a single level.
     let top = largest_finite_parent_error(&nodes) * 1.0001;
     let error = (opts.relative_error.max(f32::MIN_POSITIVE) * radius).min(top);
+    let mut deviation = 0f32;
 
     let mut positions = Vec::new();
     let mut uvs = Vec::new();
@@ -218,6 +223,7 @@ pub fn build_proxy(
             if !(c.self_error <= error && error < c.parent_error) {
                 continue;
             }
+            deviation = deviation.max(c.self_error);
             let d = decode_cluster(&bytes, &c, &quant, opts.vertices)?;
             // Shared vertices decode bit-identically across clusters
             // (asset-global lattice); a seam's two sides differ in what they
@@ -265,6 +271,7 @@ pub fn build_proxy(
     }
     Ok(ProxyBuild {
         error,
+        deviation,
         positions,
         uvs,
         records,

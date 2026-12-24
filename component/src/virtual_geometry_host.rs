@@ -552,6 +552,7 @@ impl VirtualGeometryHost {
                                     vertices: std::mem::take(&mut mesh.vertices),
                                     indices: std::mem::take(&mut mesh.indices),
                                     sections: std::mem::take(&mut mesh.mesh_sections),
+                                    error: 0.0,
                                 })
                             });
                             kept = Some(owned.clone());
@@ -935,6 +936,7 @@ fn fallback_geometry(
         vertices: vertices.into(),
         indices: proxy.indices.as_slice().into(),
         sections,
+        error: proxy.deviation,
     }
 }
 
@@ -1477,6 +1479,7 @@ mod tests {
                 index_count: 3,
                 material_slot: 0,
             }],
+            error: 0.25,
         })
     }
 
@@ -1652,6 +1655,7 @@ mod tests {
         .encode();
         let proxy = helio_vg_stream::ProxyBuild {
             error: 0.1,
+            deviation: 0.1,
             positions: vec![[0.0; 3], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
             uvs: vec![[0.25, 0.5]; 3],
             records: vec![record; 3],
