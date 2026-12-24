@@ -29,8 +29,8 @@ pub use material_converter::{
 };
 pub use mesh_converter::{convert_primitive, convert_vertex};
 pub use rig_converter::{
-    extract_rigs, unrigged_animations, ImportedBone, ImportedClip, ImportedInterpolation, ImportedJoint, ImportedKey,
-    ImportedLod, ImportedRig, ImportedTrack, RigSection, RigVertex,
+    extract_rigs, unrigged_animations, ImportedBone, ImportedClip, ImportedInterpolation,
+    ImportedJoint, ImportedKey, ImportedLod, ImportedRig, ImportedTrack, RigSection, RigVertex,
 };
 pub use scene_converter::{
     convert_scene, ConvertedMesh, ConvertedMeshSection, ConvertedScene, ConvertedSectionedMesh,
@@ -275,10 +275,7 @@ pub fn load_scene_file_with_values<P: AsRef<Path>>(
     // A glTF names its `.bin` and textures relative to the file, and
     // configured loading passes no base directory. The engine-package loader reads
     // options of its own, which only configured loading hands it.
-    let solid_scene = if matches!(
-        extension.to_ascii_lowercase().as_str(),
-        "uasset" | "umap"
-    ) {
+    let solid_scene = if matches!(extension.to_ascii_lowercase().as_str(), "uasset" | "umap") {
         registry.load_file_configured(path, values)
     } else {
         let mut options = values.to_load_options();

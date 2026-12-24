@@ -15,9 +15,9 @@
 //! - **Body.** A spike from each joint to the next, to see the motion by until
 //!   it is on a character.
 
-use solid_rs::glam::{EulerRot, Mat4, Quat, Vec3};
 use solid_rs::builder::SceneBuilder;
 use solid_rs::geometry::{Primitive, SkinWeights, Transform, Vertex};
+use solid_rs::glam::{EulerRot, Mat4, Quat, Vec3};
 use solid_rs::scene::{
     Animation, AnimationChannel, AnimationTarget, Interpolation, Mesh, NodeId, Scene, Skin,
 };
@@ -557,7 +557,10 @@ mod tests {
         let take = Take::parse(&take(&lines)).unwrap();
         let scene = take.scene();
         let first = world(&scene, "root", 0.0);
-        assert!(first.abs_diff_eq(Mat4::IDENTITY, 1e-4), "it begins at the origin");
+        assert!(
+            first.abs_diff_eq(Mat4::IDENTITY, 1e-4),
+            "it begins at the origin"
+        );
         // Where in the room that is.
         let turn = Quat::from_rotation_y(90f32.to_radians());
         let room = Mat4::from_rotation_translation(turn, Vec3::new(0.0, 0.0, 0.02));
