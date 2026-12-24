@@ -84,8 +84,8 @@ fn gpu() -> Option<&'static Gpu> {
 /// gives each quad a material row of its own, its test row `material` with
 /// these colours), UVs from 0 to `uv` across it, its row's `RAY_INSTANCE_*`
 /// flags and program, its transmission (a sheet), its object-to-frame
-/// transform, caster class (`MASK_STATIC` or `MASK_MOVABLE`), coordinate
-/// space slot and how far it may lie from what is drawn. A proxy's triangles go in the proxy pool.
+/// transform, caster class (`MASK_STATIC` or `MASK_MOVABLE`) and coordinate
+/// space slot. A proxy's triangles go in the proxy pool.
 #[derive(Clone)]
 struct Quad {
     corner: Vec3,
@@ -102,7 +102,6 @@ struct Quad {
     transform: Mat4,
     mask: u8,
     space: u32,
-    error: f32,
 }
 
 impl Default for Quad {
@@ -122,7 +121,6 @@ impl Default for Quad {
             transform: Mat4::IDENTITY,
             mask: MASK_STATIC,
             space: 0,
-            error: 0.0,
         }
     }
 }
@@ -257,7 +255,7 @@ fn scene(gpu: &Gpu, quads: &[Quad]) -> Scene {
                 skinned_vertex: 0,
                 program: programs.index(q.program),
                 emitter: 0,
-                error: q.error,
+                _pad: 0,
             }
             .in_space(q.space),
         );
@@ -658,39 +656,12 @@ fn trace(
     materials: Option<&Materials>,
     frame: u64,
 ) -> Traced {
-    trace_from(
-        gpu, class, rays, None, count, hits, surfaces, scene, materials, frame,
-    )
-}
-
-/// [`trace`] of a nearest-hit stream that also says what each ray leaves
-/// (`Stream::origins`).
-#[allow(clippy::too_many_arguments)]
-fn trace_from(
-    gpu: &Gpu,
-    class: RayClass,
-    rays: &[SceneRay],
-    origins: Option<&[u32]>,
-    count: u32,
-    hits: Option<&[SceneHit]>,
-    surfaces: Option<&[SceneSurface]>,
-    scene: Option<&Scene>,
-    materials: Option<&Materials>,
-    frame: u64,
-) -> Traced {
     let name = match class {
         RayClass::Nearest => "mesh_rays_test_nearest",
         RayClass::Occlusion => "mesh_rays_test_occlusion",
     };
-    let mut stream = Stream::new(name, class, rays.len() as u32);
-    if origins.is_some() {
-        stream = stream.with_origins();
-    }
+    let stream = Stream::new(name, class, rays.len() as u32);
     let buffers = StreamBuffers::new(&gpu.device, &stream);
-    if let (Some(rows), Some(buffer)) = (origins, &buffers.origins) {
-        gpu.queue
-            .write_buffer(buffer, 0, bytemuck::cast_slice(rows));
-    }
     gpu.queue
         .write_buffer(&buffers.rays, 0, bytemuck::cast_slice(rays));
     buffers.set_count(&gpu.queue, count);
@@ -709,9 +680,7 @@ fn trace_from(
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
     {
         let mut cmds = helio_core::CommandRecorder::from_encoder(&mut encoder);
-        // (A cleared stream's origins are cleared too: its producer writes
-        // them after.)
-        if hits.is_none() && origins.is_none() {
+        if hits.is_none() {
             buffers.clear(&mut cmds);
         }
         let views = materials.map(|m| m.views(gpu)).unwrap_or_default();
@@ -721,7 +690,6 @@ fn trace_from(
             rays: &buffers.rays,
             hits: &buffers.hits,
             surfaces: buffers.surfaces.as_ref(),
-            origins: buffers.origins.as_ref(),
         };
         tracer.record(
             &gpu.device,
@@ -1727,121 +1695,6 @@ fn occlusion_rows_keep_the_light_and_origin_they_ask_about() {
     }
 }
 
-/// Rays trace a simplified stand-in of what the raster draws, here at z = 0
-/// for a surface drawn a little behind it. A ray that says it leaves a drawn
-/// surface passes the stand-in's back within the distance the row says it may
-/// be off (its error in the mesh's units, scaled as the instance is), and
-/// meets what is past it. Everything else stops there as before: a ray that
-/// does not say so, one that starts deeper than the error, one that meets a
-/// front or a two-sided surface, and any ray on a row without an error.
-#[test]
-fn a_ray_passes_the_stand_in_of_the_surface_it_leaves() {
-    let Some(gpu) = gpu() else { return };
-    // 0.05 in the mesh's units, scaled by 2: off by 0.1 at most.
-    const OFF: f32 = 0.1;
-    let stand_in = |x: f32, error: f32, flags: u32| Quad {
-        error,
-        flags,
-        transform: Mat4::from_translation(Vec3::new(x, 0.0, 0.0))
-            * Mat4::from_scale(Vec3::splat(2.0)),
-        ..Default::default()
-    };
-    let ceiling = Quad {
-        corner: Vec3::new(-50.0, -2.0, 3.0),
-        u: Vec3::Y * 4.0,
-        v: Vec3::X * 100.0,
-        normal: Some(Vec3::NEG_Z),
-        ..Default::default()
-    };
-    let quads = [
-        stand_in(0.0, OFF * 0.5, 0),
-        stand_in(10.0, 0.0, 0),
-        stand_in(20.0, OFF * 0.5, RAY_INSTANCE_TWO_SIDED),
-        // As the first, for the rays that meet its front.
-        stand_in(30.0, OFF * 0.5, 0),
-        ceiling,
-    ];
-    let scene = scene(gpu, &quads);
-    let table = materials(gpu, &vec![material(0.5, 0.0); quads.len()]);
-    let up = |x: f32, z: f32| ray(Vec3::new(x, 0.3, z), Vec3::Z, 10.0, 0.0, MASK_ALL);
-    // Aslant: the distance is to the stand-in's plane, not along the ray.
-    let slant = Vec3::new(3.0, 0.0, 1.0);
-    let leaves = SceneHit::ORIGIN_SURFACE;
-    let cases = [
-        ("within the error", up(0.0, -0.06), leaves, 4),
-        (
-            "within it, aslant",
-            ray(Vec3::new(0.0, 0.3, -0.06), slant, 20.0, 0.0, MASK_ALL),
-            leaves,
-            4,
-        ),
-        ("without the word", up(0.0, -0.06), 0, 0),
-        ("deeper than the error", up(0.0, -0.2), leaves, 0),
-        ("a row without an error", up(10.0, -0.06), leaves, 1),
-        ("a two-sided surface", up(20.0, -0.06), leaves, 2),
-        (
-            "its front",
-            ray(Vec3::new(30.0, 0.3, 0.06), Vec3::NEG_Z, 10.0, 0.0, MASK_ALL),
-            leaves,
-            3,
-        ),
-    ];
-    let rays: Vec<SceneRay> = cases.iter().map(|c| c.1).collect();
-    let words: Vec<u32> = cases.iter().map(|c| c.2).collect();
-    let nearest = trace_from(
-        gpu,
-        RayClass::Nearest,
-        &rays,
-        Some(&words),
-        rays.len() as u32,
-        None,
-        None,
-        Some(&scene),
-        Some(&table),
-        1,
-    );
-    // A stream that says nothing of its origins: every ray stops.
-    let silent = trace(
-        gpu,
-        RayClass::Nearest,
-        &rays,
-        rays.len() as u32,
-        None,
-        None,
-        Some(&scene),
-        Some(&table),
-        1,
-    );
-    let held: Vec<SceneHit> = words.iter().map(|&w| SceneHit::ask(7, w)).collect();
-    let occlusion = trace_occlusion(gpu, &scene, &table, &rays, &held);
-    // Short of the ceiling, nothing is in the way of what passes.
-    let short: Vec<SceneRay> = rays.iter().map(|r| SceneRay { t_max: 2.0, ..*r }).collect();
-    let open = trace_occlusion(gpu, &scene, &table, &short, &held);
-    for (k, &(what, ray, _, row)) in cases.iter().enumerate() {
-        let plane = if row == 4 { 3.0 } else { 0.0 };
-        let t = (plane - ray.origin[2]) / ray.dir[2];
-        let hit = nearest.hits[k];
-        assert_eq!(
-            (payload::row(&hit), (hit.t - t).abs() < 1e-3),
-            (row, true),
-            "{what}: {hit:?}"
-        );
-        // Met from behind: what passes meets the ceiling's front.
-        assert_eq!(hit.inside(), row < 2, "{what}: the side it met");
-        assert_eq!(
-            payload::row(&silent.hits[k]),
-            if row == 4 { 0 } else { row },
-            "{what}: a stream without origins"
-        );
-        assert!(occlusion.hits[k].t > 0.0, "{what}: something stops it");
-        assert_eq!(
-            open.hits[k].t > 0.0,
-            row != 4,
-            "{what}: short of the ceiling"
-        );
-    }
-}
-
 /// A virtual-geometry instance traced through its proxy (the proxy pool's
 /// triangles, no vertex normals): its hits' normals are its face's, on the
 /// side the ray met, and its back is an inside.
@@ -1963,7 +1816,7 @@ fn a_skinned_instance_is_traced_where_its_pose_puts_it() {
         skinned_vertex: 0,
         program: 0,
         emitter: 0,
-        error: 0.0,
+        _pad: 0,
     }];
     let instances = init(
         "ray instances",
@@ -2135,7 +1988,6 @@ fn trace_scene_as(
             rays: &buffers.rays,
             hits: &buffers.hits,
             surfaces: buffers.surfaces.as_ref(),
-            origins: buffers.origins.as_ref(),
         };
         tracer.record(
             &gpu.device,
@@ -2245,7 +2097,6 @@ fn trace_detail(
             rays: &buffers.rays,
             hits: &buffers.hits,
             surfaces: buffers.surfaces.as_ref(),
-            origins: buffers.origins.as_ref(),
         };
         tracer.record(
             &gpu.device,
@@ -2685,7 +2536,6 @@ fn hit_surface_cost() {
         rays: &buffers.rays,
         hits: &buffers.hits,
         surfaces: buffers.surfaces.as_ref(),
-        origins: buffers.origins.as_ref(),
     };
     let programs_shared = Arc::new(HitPrograms::new(&gpu.device, &gpu.queue, None));
     println!("| Programs present | Bins | Count | Prefix | Scatter | Binning | Shading, Diffuse | Shading, Full |");

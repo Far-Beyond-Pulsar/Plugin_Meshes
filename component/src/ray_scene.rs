@@ -18,9 +18,7 @@
 //!   other, from the classic geometry its component holds: once its
 //!   virtual geometry is drawn that is its fallback, an error-bounded cut of
 //!   its cluster DAG (`crate::virtual_geometry_host`; the mesh asset's or the
-//!   project's error bound), so rays see at most that error (its row says how
-//!   far it is off, `RayInstance::error`, and a ray leaving the drawn surface
-//!   passes the fallback's face there), and its BLAS
+//!   project's error bound), so rays see at most that error, and its BLAS
 //!   reads the fallback's vertices already on the GPU (the full geometry is
 //!   no longer there). Until then, and where virtual geometry is not drawn,
 //!   it is the full geometry, exact.
@@ -1577,7 +1575,7 @@ impl WorldRayScene {
                     skinned_vertex: skin.cache_vertex,
                     program: 0,
                     emitter: 0,
-                    error: 0.0,
+                    _pad: 0,
                 })
                 .collect(),
             materials: sections.iter().map(|(_, material, _)| *material).collect(),
@@ -1655,7 +1653,7 @@ impl WorldRayScene {
                 skinned_vertex: 0,
                 program: 0,
                 emitter: 0,
-                error: mesh.geometry_error,
+                _pad: 0,
             };
         let movable = movability.can_move();
         let traced_sections = segments_of(&sections);

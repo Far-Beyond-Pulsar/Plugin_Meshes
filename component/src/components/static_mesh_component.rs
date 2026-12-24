@@ -147,9 +147,6 @@ pub struct MeshGeometry {
     pub vertices: Arc<[PackedVertex]>,
     pub indices: Arc<[u32]>,
     pub sections: Vec<MeshSection>,
-    /// How far its surface may lie from the full mesh's, in the mesh's own
-    /// units: a fallback's deviation, 0 for the full geometry.
-    pub error: f32,
 }
 
 impl MeshGeometry {
@@ -641,7 +638,6 @@ fn bind_loaded_mesh(
     // The asset's geometry replaces whatever the instance showed (its
     // fallback included); the virtual-geometry host cuts a new one.
     component.full_geometry = None;
-    component.geometry_error = 0.0;
     // Shared with every other instance of the asset: no vertex is copied.
     component.vertices = Arc::clone(&mesh.vertices);
     component.indices = Arc::clone(&mesh.indices);
@@ -687,7 +683,6 @@ fn clear_mesh_geometry(component: &mut StaticMeshComponent) {
     component.material_slot_metadata.clear();
     component.geometry_key = MeshGeometryKey::NONE;
     component.full_geometry = None;
-    component.geometry_error = 0.0;
 }
 
 /// Points `component` at the mesh asset its `mesh_asset` names. The world
@@ -1512,12 +1507,6 @@ pub struct StaticMeshComponent {
     /// cluster build read the full geometry ([`Self::source_vertices`]).
     #[serde(skip)]
     pub full_geometry: Option<FullGeometry>,
-
-    /// How far the geometry shown may lie from the mesh's own surface
-    /// ([`MeshGeometry::error`]; 0 for the full geometry): what rays leaving a
-    /// surface drawn as clusters must allow for.
-    #[serde(skip)]
-    pub geometry_error: f32,
 }
 
 impl StaticMeshComponent {
@@ -1580,7 +1569,6 @@ impl StaticMeshComponent {
         self.indices = Arc::clone(&fallback.indices);
         self.mesh_sections = fallback.sections.clone();
         self.geometry_key = fallback.key;
-        self.geometry_error = fallback.error;
     }
 
     /// Show the full geometry again (a no-op unless the fallback shows).
@@ -1592,7 +1580,6 @@ impl StaticMeshComponent {
         self.indices = full.shared_indices();
         self.mesh_sections = full.sections().to_vec();
         self.geometry_key = full.key();
-        self.geometry_error = 0.0;
     }
 }
 

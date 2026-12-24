@@ -527,7 +527,6 @@ impl RenderPass for MeshHitSurfacePass {
                 rays,
                 hits,
                 surfaces,
-                origins: None,
             },
             scene,
             materials,

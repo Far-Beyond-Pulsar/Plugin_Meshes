@@ -880,7 +880,6 @@ impl SceneDbRayTracing {
                 Some(vg) => vg.lookup(world.get::<VirtualGeometryMesh>(*entity).copied()),
                 None => Lookup::Classic,
             };
-            let mut traced_error = 0.0;
             let (id, first_index, base_vertex, flags) = match lookup {
                 Lookup::Pending => unsupported!("virtual geometry whose proxy is not built yet"),
                 Lookup::OverBudget => {
@@ -890,7 +889,6 @@ impl SceneDbRayTracing {
                 }
                 Lookup::Proxy(..) if transmits => unsupported!("transmitting virtual geometry"),
                 Lookup::Proxy(key, range) => {
-                    traced_error = range.error;
                     // The object draws one section of its asset (its row's
                     // `section_index`): it traces that section of the proxy.
                     let section = object.section_index;
@@ -1074,7 +1072,7 @@ impl SceneDbRayTracing {
                 skinned_vertex: 0,
                 program,
                 emitter,
-                error: traced_error,
+                _pad: 0,
             });
             self.caster_slots.insert(object_entity, self.casters.len());
             self.casters.push((object_entity, CasterKey::of(object)));

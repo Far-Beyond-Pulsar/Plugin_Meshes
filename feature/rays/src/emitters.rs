@@ -1287,7 +1287,6 @@ impl RenderPass for EmitterRecordsPass {
                     rays: &bake.rays,
                     hits: &bake.hits,
                     surfaces: Some(&bake.surfaces),
-                    origins: None,
                 },
                 Some(MeshHitScene {
                     instances: &state.bake_rows,
@@ -1631,7 +1630,6 @@ impl RenderPass for EmitterResolvePass {
                 rays: &self.rays,
                 hits: &self.hits,
                 surfaces: Some(&self.resolved),
-                origins: None,
             },
             Some(MeshHitScene {
                 instances: &rows,

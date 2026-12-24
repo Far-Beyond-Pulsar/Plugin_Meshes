@@ -23,9 +23,7 @@ struct RayInstance {
     skinned_vertex: u32,
     program: u32,
     emitter: u32,
-    // How far its traced triangles may lie from the ones drawn, in its own
-    // space (0: they are the same).
-    error: f32,
+    _pad: u32,
 }
 
 // `helio_mesh_api::RAY_INSTANCE_PROXY`: the instance's triangles are in the
