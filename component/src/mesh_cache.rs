@@ -150,6 +150,29 @@ pub struct MeshLocalBounds {
     pub is_empty: bool,
 }
 
+/// The fewest triangles an import turns virtual geometry on for: one full
+/// simplification group. A mesh within one group has its detail chosen as a
+/// whole, so clusters would add their cost and choose nothing.
+const VG_IMPORT_MIN_TRIANGLES: usize =
+    (helio_vg_format::CLUSTER_MAX_TRIS * helio_vg_format::GROUP_MAX_CLUSTERS_LARGE) as usize;
+
+/// Whether virtual geometry may draw `surface`: a blended one never can.
+pub(crate) fn vg_can_draw(surface: &ImportedSurfaceMaterial) -> bool {
+    surface.alpha >= 0.999
+}
+
+impl MeshAssetSettings {
+    /// What a mesh imported for the first time starts with: virtual geometry
+    /// on where it can draw every slot and has detail to choose from.
+    fn for_import(asset: &MeshAssetUpload) -> Self {
+        Self {
+            virtual_geometry: asset.geometry.indices.len() / 3 >= VG_IMPORT_MIN_TRIANGLES
+                && asset.material_slots.iter().all(|slot| vg_can_draw(&slot.surface)),
+            ..Self::default()
+        }
+    }
+}
+
 impl MeshLocalBounds {
     pub const EMPTY: Self = Self {
         min: [0.0; 3],
