@@ -2358,6 +2358,47 @@ fn diffuse_streams_skip_what_a_diffuse_consumer_does_not_read() {
     }
 }
 
+/// A metalness map whose texels are not here (streamed out, or on their way)
+/// is no metal: its row's factor is 1, and white times that would send no
+/// diffuse light back from any such surface.
+#[test]
+fn a_metalness_map_on_its_way_is_not_bare_metal() {
+    let Some(gpu) = gpu() else { return };
+    let texture = mip_texture(gpu, 4, |_| [191, 128, 191, 255]);
+    let mut row = material(1.0, 1.0);
+    // Handle 0's entry is on slot 0: not here.
+    row.tex_roughness = 0;
+    // What a graph's own read of the missing map gives: white.
+    let graph = MaterialProgram {
+        template: 0,
+        graph_hash: 0x6a5e_0001_0000_0001,
+    };
+    helio_mats::register_graph_source(
+        graph.graph_hash,
+        "/*RADIANT_GRAPH_DECLARATIONS*/\n\n/*RADIANT_GRAPH_BODY*/\nroughness = 1.0;\nmetallic = 1.0;\nspecular_f0 = albedo.rgb;\n".into(),
+    );
+    let rays = rays_onto(1, 8, 0.0);
+    for program in [MaterialProgram::TABLE, graph] {
+        let quads = [Quad {
+            base_color: Vec3::ONE,
+            program,
+            ..Default::default()
+        }];
+        let scene = scene(gpu, &quads);
+        let table = textured_materials(gpu, &quad_rows(&quads, &[row]), &texture);
+        for detail in [SurfaceDetail::Full, SurfaceDetail::Diffuse] {
+            let (traced, _) = trace_detail(gpu, &rays, &scene, &table, detail);
+            for (k, surface) in traced.surfaces.iter().enumerate().take(rays.len()) {
+                let metallic = surface.base_color()[3];
+                let roughness = surface.roughness();
+                let what = format!("{program:?}, {detail:?}, ray {k}");
+                assert!(metallic < 0.01, "{what}: metalness {metallic}");
+                assert!(roughness > 0.99, "{what}: roughness {roughness}");
+            }
+        }
+    }
+}
+
 /// A surface that glows without lighting the scene (`FLAG_GLOW_ONLY`) emits
 /// nothing to a diffuse consumer's hit (no bounce light) and still shows its
 /// glow at full detail (a reflection).
