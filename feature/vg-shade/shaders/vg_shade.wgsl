@@ -58,7 +58,6 @@ struct VertexOutput {
 // and depth.
 @group(0) @binding(10) var payload_tex: texture_2d<u32>;
 @group(0) @binding(11) var resolved_depth: texture_2d<f32>;
-@group(0) @binding(12) var<storage, read> rt_visible: array<VgVisibleCluster>;
 @group(0) @binding(13) var<storage, read> instance_remaps: array<u32>;
 @group(0) @binding(14) var<uniform> view_remaps: HelioViewRemaps;
 // Composed instances' rows (`static_objects`' layout) and part table.
@@ -118,25 +117,19 @@ fn vg_shade(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
     let px = vgs_point_pixel(point.index, vec2<u32>(params.width, params.height));
     let ipx = vec2<i32>(px);
 
-    let payload = textureLoad(payload_tex, ipx, 0).xy;
-    if payload.x == VGS_INVALID {
+    let vis_id = textureLoad(payload_tex, ipx, 0).x;
+    if vis_id == VGS_INVALID {
         return;
     }
 
-    let vis_index = vg_vis_cluster(payload.x);
-    var vis: VgVisibleCluster;
-    if vis_index >= VGS_RT_VISIBLE_BASE {
-        vis = rt_visible[vis_index - VGS_RT_VISIBLE_BASE];
-    } else {
-        vis = visible[vis_index];
-    }
+    let vis = visible[vg_vis_cluster(vis_id)];
     let cs = vis.cluster_slot;
     let cluster = vgd_load_cluster(cs);
     let inst = vg_instances[vis.instance];
     let row_word = vgs_row(inst, cluster.counts_material >> 16u);
 
     let blk = vgd_pos_block(cs, cluster, inst.asset_slot);
-    let tri = vgd_tri(cs, cluster, vg_vis_tri(payload.x));
+    let tri = vgd_tri(cs, cluster, vg_vis_tri(vis_id));
     let p0 = vgd_pos(blk, tri.x);
     let p1 = vgd_pos(blk, tri.y);
     let p2 = vgd_pos(blk, tri.z);
@@ -179,7 +172,7 @@ fn vg_shade(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
     let size = vec2<f32>(f32(params.width), f32(params.height));
     let centre = vec2<f32>(px) + vec2<f32>(0.5);
     let bc = vgs_bary(c0, c1, c2, vgs_pixel_ndc(centre, size));
-    let b = vgs_payload_bary(payload.y, bc);
+    let b = vgs_covered_bary(bc);
     let bx = vgs_bary(c0, c1, c2, vgs_pixel_ndc(centre + vec2<f32>(1.0, 0.0), size));
     let by = vgs_bary(c0, c1, c2, vgs_pixel_ndc(centre + vec2<f32>(0.0, 1.0), size));
     let uv_c = a0.uv0 * bc.x + a1.uv0 * bc.y + a2.uv0 * bc.z;

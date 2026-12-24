@@ -21,23 +21,6 @@ pub struct VgCullFrameData<'a> {
     /// 0 after the early pass, 1 after the late pass: the args/ranges block
     /// to draw (the late block is the delta).
     pub phase: u32,
-    /// The per-tile triangle estimate of this frame's clusters (complete after
-    /// the late phase): what the dense-tile classifier reads.
-    pub tile_estimate: VgTileEstimate<'a>,
-}
-
-/// The cull's per-tile estimate of the triangles its emitted clusters put in each
-/// 16x16 screen tile, hardware-class clusters included (a cheap projection of
-/// their bounding spheres; the software raster's counters are exact but only see
-/// the software class). `buffer[base_words + tile * TILE_WORDS + tile_word::TRIANGLES]`
-/// is the tile's estimated triangles times [`crate::TILE_FIXED`]
-/// ([`crate::TileValve`] decodes every word of a tile); tiles are row-major over
-/// `tiles` = `[tiles_x, tiles_y]`.
-#[derive(Clone, Copy)]
-pub struct VgTileEstimate<'a> {
-    pub buffer: &'a wgpu::Buffer,
-    pub base_words: u32,
-    pub tiles: [u32; 2],
 }
 
 fn frame_data<'a>(buffers: &'a VgCullBuffers, phase: u32) -> VgCullFrameData<'a> {
@@ -46,11 +29,6 @@ fn frame_data<'a>(buffers: &'a VgCullBuffers, phase: u32) -> VgCullFrameData<'a>
         state: &buffers.state,
         bin_capacity: buffers.bin_capacity,
         phase,
-        tile_estimate: VgTileEstimate {
-            buffer: &buffers.state,
-            base_words: buffers.tile_base(),
-            tiles: buffers.tiles,
-        },
     }
 }
 
@@ -220,7 +198,7 @@ pub struct VgCullEarlyPass {
     gate: Option<helio_vg_format::VgRunGate>,
 }
 
-/// Phase 1: retest deferred work against the Hi-Z of the phase-0 depth.
+/// Phase 1: retest deferred work against the Hi-Z of the frame's depth with phase 0 drawn over it.
 pub struct VgCullLatePass {
     core: Arc<Mutex<VgCullCore>>,
     buffers: Arc<VgCullBuffers>,
@@ -401,15 +379,8 @@ impl RenderPass for VgCullLatePass {
         let hiz = ctx
             .registry
             .texture_view(ResourceKey::new(self.run.hiz_late));
-        // The late phase of a run drawn after other drawers also retests against the depth they
-        // left (the run's early Hi-Z): its own phase-0 pyramid holds only what the run drew.
-        let aux = if core.config.current_hiz {
-            ctx.registry.texture_view(ResourceKey::new(self.run.hiz_early))
-        } else {
-            None
-        };
         let mut rec = ctx.graphics_cmds();
-        core.record_phase_over(&mut rec, ctx.device, ctx.queue, ctx.camera, &inputs, hiz, aux, 1);
+        core.record_phase_over(&mut rec, ctx.device, ctx.queue, ctx.camera, &inputs, hiz, None, 1);
         Ok(())
     }
 }

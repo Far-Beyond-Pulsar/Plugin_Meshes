@@ -8,8 +8,8 @@
 //! composed plants), whose rows are copies of those sections.
 //!
 //! It is the last pass of the virtual-geometry chain and reads what the
-//! earlier ones published: `vg_cull_inputs`, `vg_cull`, `vg_raster` and
-//! (optionally) `vg_dense`. A frame without published cull inputs (virtual
+//! earlier ones published: `vg_cull_inputs`, `vg_cull` and
+//! `vg_raster`. A frame without published cull inputs (virtual
 //! geometry idle) records nothing.
 
 use helio_core::graph::ResourceBuilder;
@@ -17,7 +17,6 @@ use helio_core::{
     PassContext, PrepareContext, RenderPass, ResourceKey, Result as HelioResult, ViewGroup,
 };
 use helio_pass_vg_cull::{VgCullFrameData, VgCullInputs};
-use helio_pass_vg_dense::VgDenseFrameData;
 use helio_pass_vg_raster::VgRasterFrameData;
 use helio_vg_format::VgRun;
 
@@ -110,12 +109,10 @@ macro_rules! heat_stops {
 
 /// The color scale of the views that have one.
 fn legend(view: VgDebugView) -> Option<DebugViewLegend> {
-    static TIER: [DebugViewLegendStop; 5] = [
+    static TIER: [DebugViewLegendStop; 3] = [
         stop("HW 32", [77, 140, 255]),
         stop("HW 96-128", [13, 31, 153]),
         stop("Micro SW", [26, 230, 51]),
-        stop("Dense", [255, 140, 13]),
-        stop("Ray traced", [255, 26, 230]),
     ];
     static RESIDENCY: [DebugViewLegendStop; 4] = [
         stop("Leaf", [26, 179, 179]),
@@ -133,11 +130,6 @@ fn legend(view: VgDebugView) -> Option<DebugViewLegend> {
     static PLANT_TIER: [DebugViewLegendStop; 2] = [
         stop("Composed plant", [38, 217, 77]),
         stop("Other virtual geometry", [38, 89, 242]),
-    ];
-    static MASK: [DebugViewLegendStop; 3] = [
-        stop("Empty", [10, 10, 10]),
-        stop("SW tris", [64, 64, 64]),
-        stop("Dense", [255, 128, 13]),
     ];
     let (title, unit, stops): (&'static str, &'static str, &'static [DebugViewLegendStop]) =
         match view {
@@ -161,7 +153,7 @@ fn legend(view: VgDebugView) -> Option<DebugViewLegend> {
                 "hits / pixel",
                 heat_stops!("0", "2", "4", "6", "8+"),
             ),
-            VgDebugView::DenseOverlap => (
+            VgDebugView::SwTileTriangles => (
                 "SW triangles per tile",
                 "triangles",
                 heat_stops!("0", "16", "32", "48", "64+"),
@@ -174,7 +166,6 @@ fn legend(view: VgDebugView) -> Option<DebugViewLegend> {
             VgDebugView::RasterTier => ("Raster tier", "", &TIER),
             VgDebugView::PageResidency => ("Page residency", "", &RESIDENCY),
             VgDebugView::CullSurvival => ("Cull survival", "", &CULL),
-            VgDebugView::DenseMask => ("Dense tile mask", "", &MASK),
             VgDebugView::PlantLevel => (
                 "Plant piece level",
                 "cooked level",
@@ -196,10 +187,9 @@ fn legend(view: VgDebugView) -> Option<DebugViewLegend> {
     Some(DebugViewLegend { title, unit, stops })
 }
 
-/// Tier-3-aware shading as a graph pass.
+/// The shading as a graph pass.
 pub struct VgShadePass {
     shade: VgShade,
-    has_dense: bool,
     debug_mode: u32,
     tau: Option<VgTauSource>,
     /// The impostor switch the switch band view compares against.
@@ -234,11 +224,9 @@ fn painted_mode(debug_mode: u32) -> Option<u32> {
 }
 
 impl VgShadePass {
-    /// `has_dense`: a `VgDensePass` precedes this one (declares the ordering).
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, has_dense: bool) -> Self {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
         Self::for_run(
             device,
-            has_dense,
             &VgRun::DIRECT,
             &VgShadeSources::new(device, queue, None, None),
         )
@@ -248,7 +236,6 @@ impl VgShadePass {
     /// pixels with their instances' remaps, [`VgShade::with_remaps`]).
     pub fn for_run(
         device: &wgpu::Device,
-        has_dense: bool,
         run: &'static VgRun,
         sources: &VgShadeSources,
     ) -> Self {
@@ -260,7 +247,6 @@ impl VgShadePass {
             } else {
                 shade
             },
-            has_dense,
             debug_mode: 0,
             tau: None,
             impostor_switch: Default::default(),
@@ -382,9 +368,6 @@ impl RenderPass for VgShadePass {
         builder.read(self.run.inputs);
         builder.read(self.run.cull);
         builder.read(self.run.raster);
-        if self.has_dense {
-            builder.read(self.run.dense);
-        }
         if self.run.chained() {
             builder.read_optional(helio_frame_api::lighting::VIEW_REMAPS);
         }
@@ -477,9 +460,6 @@ impl RenderPass for VgShadePass {
         else {
             return Ok(());
         };
-        let dense = ctx
-            .registry
-            .get::<VgDenseFrameData<'_>>(ResourceKey::new(self.run.dense));
         let Some(material_textures) = ctx
             .registry
             .get::<helio_mats::MaterialTextureBindings<'_>>(helio_mats::material_textures())
@@ -529,13 +509,8 @@ impl RenderPass for VgShadePass {
             hw_depth: raster.depth,
             scene_depth: ctx.depth,
             sw_keys: Some(raster.sw_keys),
-            dense_keys: dense.map(|d| d.dense_key),
-            rt: None,
-            rt_visible: dense.and_then(|d| d.rt_visible),
             remaps: cull_inputs.remaps,
             view_remaps: reg.buffer_binding(helio_frame_api::lighting::VIEW_REMAPS),
-            dense_mask: dense.map(|d| d.tile_mask),
-            dense_merge: dense.is_some_and(|d| d.merge),
             debug: painted_mode(self.debug_mode).map(|mode| VgShadeDebug {
                 mode,
                 switch_pixels: self.impostor_switch.pixels,
@@ -543,8 +518,6 @@ impl RenderPass for VgShadePass {
                 cull_state: cull.state,
                 bin_capacity: cull.bin_capacity,
                 tile_counters: raster.tile_counters,
-                dense_mask: raster.dense_mask,
-                resolved_mask: dense.map(|d| d.tile_mask),
                 tiles: raster.tiles,
                 tau_px: self.tau.as_ref().map_or(1.0, |tau| tau()),
             }),

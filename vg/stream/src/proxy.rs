@@ -1,52 +1,32 @@
-//! Proxy triangle meshes for the ray-traced Tier 3 (plan section 5.4 "3-RT").
-//!
-//! Hardware ray tracing intersects a fixed BLAS and cannot evaluate a
-//! per-pixel DAG cut, so each virtual-geometry asset is also offered as a
-//! small ladder of *proxy LODs*: uniform cuts of its cluster DAG expanded to
-//! plain triangles (`Float32x3` positions + `u32` indices, ready for a BLAS).
+//! Proxy triangle meshes: one uniform cut of an asset's cluster DAG, expanded
+//! to plain triangles, for what cannot read clusters (a BLAS of the scene's
+//! TLAS, a mesh's classic stand-in).
 //!
 //! * [`build_proxy`] is pure CPU. It reads the asset through [`VgeoSource`]
-//!   (the always-resident hierarchy for the error ladder, then every page once)
-//!   and selects, per error level `E`, the clusters with
-//!   `self_error <= E < parent_error`. Builder invariants (`parent >= self`,
-//!   strict order along a path) make this a consistent DAG cut: every
-//!   leaf-to-root path contributes exactly one cluster, so there are no
-//!   cracks or double coverage between clusters of different depth.
-//!   Positions are expanded with the same lattice decode the GPU uses
-//!   (`origin + q * step`, [`helio_vg_format::testing::dequantize`]), so a hit
-//!   triangle's barycentrics apply to exactly the vertices the material shade
-//!   later decodes from the page pool.
+//!   (the root pages for the bounding radius, then every page once) and selects
+//!   the clusters with `self_error <= E < parent_error` for its error bound `E`.
+//!   Builder invariants (`parent >= self`, strict order along a path) make this
+//!   a consistent DAG cut: every leaf-to-root path contributes exactly one
+//!   cluster, so there are no cracks or double coverage between clusters of
+//!   different depth. Positions are expanded with the same lattice decode the
+//!   GPU uses (`origin + q * step`, [`helio_vg_format::testing::dequantize`]).
 //! * [`ProxyCache`] runs builds on background threads (never the render
 //!   thread), keeps finished builds under a byte budget, and evicts the least
 //!   recently used entries that are not in active use.
 //!
-//! Each proxy triangle remembers the real cluster triangle it came from
-//! (`prim_map`: `proxy cluster ordinal << VIS_TRI_BITS | triangle`), and each
-//! proxy cluster its page (`cluster_pages`) and local index, because the pool
-//! slot a page lives in is only known at frame time.
-//!
-//! Limitations (documented, not hidden): a proxy is a *uniform* cut, so error
-//! is bounded by the level's `error` in object space, not per pixel; one level
-//! per asset per frame (large instances spanning a wide distance range use the
-//! level for their nearest point). [`ProxyOptions::vertices`] says what each
-//! vertex carries besides its position: nothing, its uv0 (the attribute
-//! stream's, decoded from f16, so alpha-tested materials can be tested at a
-//! hit), or its whole attribute record (normal, tangent, both uvs: what a
-//! classic draw of the cut needs). Vertices weld on lattice coordinate and on
-//! what they carry, so UV and normal seams stay apart.
-//!
-//! Two kinds of ladder use this: the dense tier's ([`ProxyOptions::default`]:
-//! the leaves, then cuts up to the root, one picked per instance and frame
-//! from its projected error) and single cuts made to an explicit error bound
-//! ([`ProxyOptions::trace`] for a scene TLAS, [`ProxyOptions::fallback`] for a
-//! mesh's classic stand-in). A single cut's bound is authoritative: no
-//! triangle cap coarsens it. What it costs is the caller's to budget and to
-//! report.
+//! The cut is *uniform*, so its error is bounded in object space, not per
+//! pixel, and the bound is authoritative: no triangle cap coarsens it. What it
+//! costs is the caller's to budget and to report. [`ProxyOptions::vertices`]
+//! says what each vertex carries besides its position: nothing, its uv0 (the
+//! attribute stream's, decoded from f16, so alpha-tested materials can be
+//! tested at a hit), or its whole attribute record (normal, tangent, both uvs:
+//! what a classic draw of the cut needs). Vertices weld on lattice coordinate
+//! and on what they carry, so UV and normal seams stay apart.
 
 use crate::source::VgeoSource;
 use helio_vg_format::testing::dequantize;
 use helio_vg_format::*;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 
@@ -55,51 +35,23 @@ use std::sync::{mpsc, Arc};
 pub enum ProxyVertexData {
     /// Positions only.
     Positions,
-    /// Its uv0, in [`ProxyLodCpu::uvs`].
+    /// Its uv0, in [`ProxyBuild::uvs`].
     Uv0,
-    /// Its uv0, and its whole attribute record in [`ProxyLodCpu::records`].
+    /// Its uv0, and its whole attribute record in [`ProxyBuild::records`].
     Records,
 }
 
 /// Controls of [`build_proxy`].
 #[derive(Clone, Copy, Debug)]
 pub struct ProxyOptions {
-    /// Number of error levels including the finest (leaf) one.
-    pub levels: usize,
-    /// Error ratio between neighbouring levels (levels are
-    /// `0, Emax/ratio^(n-2), ..., Emax/ratio, Emax`).
-    pub ratio: f32,
-    /// Levels with more triangles than this are skipped (the finest *kept*
-    /// level then exceeds tau closer in, which the RT path reports). Only
-    /// the dense tier's ladder has one: a single cut to an error bound has
-    /// none.
-    pub max_triangles_per_lod: u32,
-    /// Error of the finest level as a fraction of the asset's bounding
-    /// radius. Zero: the finest level is the leaves (the original geometry)
-    /// and the others divide the root's error by `ratio`; above zero, the
-    /// levels are `finest, finest * ratio, ...` up to the root's error.
-    pub finest_relative_error: f32,
-    /// Keep at most this many levels: the finest that fit the triangle cap.
-    pub max_lods: usize,
+    /// Error bound of the cut, as a fraction of the asset's bounding radius.
+    pub relative_error: f32,
     /// What each vertex carries besides its position.
     pub vertices: ProxyVertexData,
 }
 
-impl Default for ProxyOptions {
-    fn default() -> Self {
-        Self {
-            levels: 5,
-            ratio: 4.0,
-            max_triangles_per_lod: 8 << 20,
-            finest_relative_error: 0.0,
-            max_lods: usize::MAX,
-            vertices: ProxyVertexData::Positions,
-        }
-    }
-}
-
 impl ProxyOptions {
-    /// The default error bound of a single cut, as a fraction of the asset's
+    /// The default error bound, as a fraction of the asset's
     /// bounding radius: 1 cm on a statue 2 m across, 10 cm on a building
     /// 20 m across. GI probes are 0.5 m apart at the finest and integrate
     /// whole hemispheres; a ray-traced shadow of a surface displaced this
@@ -109,41 +61,27 @@ impl ProxyOptions {
     /// settings).
     pub const DEFAULT_RELATIVE_ERROR: f32 = 0.01;
 
-    /// One cut at `relative_error` of the asset's bounding radius and
-    /// nothing coarser: the clusters with `self_error <= bound <
-    /// parent_error`.
-    fn single_cut(relative_error: f32, vertices: ProxyVertexData) -> Self {
-        Self {
-            levels: 1,
-            ratio: 2.0,
-            max_triangles_per_lod: u32::MAX,
-            finest_relative_error: relative_error.max(f32::MIN_POSITIVE),
-            max_lods: 1,
-            vertices,
-        }
-    }
-
     /// One proxy per asset for a scene's TLAS, at most `relative_error` of
     /// the asset's bounding radius off its surface, each vertex with its uv0
     /// (rays alpha-test cut-out materials on it). Its size is what the bound
     /// costs: a tracer budgets proxies scene-wide and reports what does not
     /// fit; it never coarsens one.
     pub fn trace(relative_error: f32) -> Self {
-        Self::single_cut(relative_error, ProxyVertexData::Uv0)
+        Self { relative_error, vertices: ProxyVertexData::Uv0 }
     }
 
     /// A mesh's classic stand-in for its virtual geometry: one cut at most
     /// `relative_error` of the asset's bounding radius off its surface, each
     /// vertex with its attribute record (what a classic draw shades with).
     pub fn fallback(relative_error: f32) -> Self {
-        Self::single_cut(relative_error, ProxyVertexData::Records)
+        Self { relative_error, vertices: ProxyVertexData::Records }
     }
 }
 
-/// One proxy LOD in CPU memory.
+/// A proxy in CPU memory.
 #[derive(Clone, Debug)]
-pub struct ProxyLodCpu {
-    /// Object-space error bound of this cut (units of `GpuCluster::self_error`).
+pub struct ProxyBuild {
+    /// Object-space error the cut was made at (units of `GpuCluster::self_error`).
     pub error: f32,
     pub positions: Vec<[f32; 3]>,
     /// Per vertex, uv0 ([`ProxyVertexData::Uv0`] or
@@ -154,24 +92,21 @@ pub struct ProxyLodCpu {
     /// `helio_vg_format::VertexAttr::decode`.
     pub records: Vec<[u8; ATTR_STRIDE as usize]>,
     pub indices: Vec<u32>,
-    /// Per triangle: `proxy cluster ordinal << VIS_TRI_BITS | triangle in cluster`.
-    pub prim_map: Vec<u32>,
-    /// Per proxy cluster: local cluster index inside its page.
-    pub clusters: Vec<u32>,
-    /// Per proxy cluster: asset-local page id.
-    pub cluster_pages: Vec<u32>,
-    /// Distinct asset-local pages the clusters live in (sorted).
-    pub pages: Vec<u32>,
     /// The triangles by material section, in order: `indices` holds each
     /// section's triangles together (`GpuCluster::material_slot` of their
     /// clusters), so a tracer gives each section its material as a BLAS
     /// segment.
     pub sections: Vec<ProxySection>,
+    /// Triangles of the original asset (finest cut in the file).
+    pub source_triangles: u32,
+    /// The bounding radius the relative error bound is taken of (the root
+    /// cut's).
+    pub radius: f32,
 }
 
-/// A material section of a proxy LOD: the asset's material slot (its mesh's
+/// A material section of a proxy: the asset's material slot (its mesh's
 /// section ordinal, `GpuCluster::material_slot`) and its triangles' range of
-/// [`ProxyLodCpu::indices`] (first index, index count).
+/// [`ProxyBuild::indices`] (first index, index count).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProxySection {
     pub material: u32,
@@ -179,41 +114,17 @@ pub struct ProxySection {
     pub index_count: u32,
 }
 
-impl ProxyLodCpu {
+impl ProxyBuild {
     pub fn triangle_count(&self) -> usize {
         self.indices.len() / 3
     }
 
-    /// Bytes of GPU + CPU-side tables this level costs (vertex + uv + index
-    /// + prim_map + per-cluster rows).
+    /// Bytes of its vertices, what they carry and its indices.
     pub fn bytes(&self) -> usize {
         self.positions.len() * 12
             + self.uvs.len() * 8
             + self.records.len() * ATTR_STRIDE as usize
             + self.indices.len() * 4
-            + self.prim_map.len() * 4
-            + self.clusters.len() * 8
-    }
-}
-
-/// All proxy LODs of an asset, finest first, `error` strictly increasing.
-#[derive(Clone, Debug)]
-pub struct ProxyBuild {
-    pub lods: Vec<ProxyLodCpu>,
-    /// Asset-space bounding sphere (xyz, radius) of the finest kept cut.
-    pub bounds: [f32; 4],
-    /// Triangles of the original asset (finest cut in the file).
-    pub source_triangles: u32,
-    /// Levels dropped because they exceeded `max_triangles_per_lod`.
-    pub skipped_levels: u32,
-    /// The bounding radius a relative error bound is taken of (the root
-    /// cut's); zero when the levels were not relative to it.
-    pub radius: f32,
-}
-
-impl ProxyBuild {
-    pub fn bytes(&self) -> usize {
-        self.lods.iter().map(ProxyLodCpu::bytes).sum()
     }
 }
 
@@ -255,57 +166,8 @@ fn root_cut_radius(source: &dyn VgeoSource, quant: &GpuAssetQuant) -> Result<f32
     Ok(bounding_sphere(&points)[3])
 }
 
-/// The error thresholds `build_proxy` cuts at, finest first, for an asset
-/// whose root error is `root_error` and bounding radius `radius`.
-pub fn error_ladder(root_error: f32, radius: f32, opts: &ProxyOptions) -> Vec<f32> {
-    let n = opts.levels.max(1);
-    let ratio = opts.ratio.max(1.5);
-    if !(root_error > 0.0) {
-        // One level: every cluster is both a leaf and a root.
-        return vec![0.0];
-    }
-    // Just above the root's error: the root cut (roots' parents are infinite).
-    let top = root_error * 1.0001;
-    let mut out = Vec::with_capacity(n);
-    if opts.finest_relative_error > 0.0 {
-        let mut e = opts.finest_relative_error * radius;
-        while out.len() < n {
-            out.push(e.min(top));
-            if e >= top {
-                break;
-            }
-            e *= ratio;
-        }
-        return out;
-    }
-    // Leaf clusters have self_error 0; a tiny positive threshold also takes
-    // leaves whose measured error is a rounding residue.
-    out.push(0.0);
-    for k in 1..n {
-        out.push(top / ratio.powi((n - 1 - k) as i32));
-    }
-    out
-}
-
-struct LodBuild {
-    error: f32,
-    positions: Vec<[f32; 3]>,
-    uvs: Vec<[f32; 2]>,
-    records: Vec<[u8; ATTR_STRIDE as usize]>,
-    indices: Vec<u32>,
-    prim_map: Vec<u32>,
-    clusters: Vec<u32>,
-    cluster_pages: Vec<u32>,
-    /// Per proxy cluster: its material slot.
-    cluster_materials: Vec<u32>,
-    /// Lattice coordinate and what the vertex carries (zero without it) to
-    /// vertex.
-    weld: HashMap<([u32; 3], [u8; ATTR_STRIDE as usize]), u32>,
-    over_cap: bool,
-}
-
-/// Build the proxy ladder of one asset. Reads every page once; run it on a
-/// worker thread. `cancel` (when set) aborts early with an error.
+/// Build the proxy of one asset. Reads every page once; run it on a worker
+/// thread. `cancel` (when set) aborts early with an error.
 pub fn build_proxy(
     source: &dyn VgeoSource,
     opts: &ProxyOptions,
@@ -314,33 +176,20 @@ pub fn build_proxy(
     let header = source.header();
     let quant = source.quant();
     let nodes = source.hierarchy()?;
-    let root_error = largest_finite_parent_error(&nodes);
-    if !(root_error > 0.0) && opts.finest_relative_error <= 0.0 {
-        return Err("proxy: asset has no finite hierarchy error (single level)".into());
-    }
-    // The radius only matters to a relative finest error (reads the root pages).
-    let radius = if opts.finest_relative_error > 0.0 {
-        root_cut_radius(source, &quant)?
-    } else {
-        0.0
-    };
-    let ladder = error_ladder(root_error, radius, opts);
-    let mut lods: Vec<LodBuild> = ladder
-        .iter()
-        .map(|&error| LodBuild {
-            error,
-            positions: Vec::new(),
-            uvs: Vec::new(),
-            records: Vec::new(),
-            indices: Vec::new(),
-            prim_map: Vec::new(),
-            clusters: Vec::new(),
-            cluster_pages: Vec::new(),
-            cluster_materials: Vec::new(),
-            weld: HashMap::new(),
-            over_cap: false,
-        })
-        .collect();
+    let radius = root_cut_radius(source, &quant)?;
+    // Just above the root's error at most: the root cut (roots' parents are
+    // infinite), which is the one cut of an asset with a single level.
+    let top = largest_finite_parent_error(&nodes) * 1.0001;
+    let error = (opts.relative_error.max(f32::MIN_POSITIVE) * radius).min(top);
+
+    let mut positions = Vec::new();
+    let mut uvs = Vec::new();
+    let mut records = Vec::new();
+    // Triangles by material section.
+    let mut by_material: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    // Lattice coordinate and what the vertex carries (zero without it) to
+    // vertex.
+    let mut weld: HashMap<([u32; 3], [u8; ATTR_STRIDE as usize]), u32> = HashMap::new();
     let mut source_triangles = 0u32;
 
     for page_id in 0..header.asset.page_count {
@@ -366,149 +215,64 @@ pub fn build_proxy(
             if c.flags & GpuCluster::FLAG_LEAF != 0 {
                 source_triangles += c.tri_count();
             }
-            // Which levels select this cluster: self <= E < parent.
-            let mut decoded: Option<Decoded> = None;
-            for lod in lods.iter_mut() {
-                if lod.over_cap || !(c.self_error <= lod.error && lod.error < c.parent_error) {
-                    continue;
-                }
-                if decoded.is_none() {
-                    decoded = Some(decode_cluster(&bytes, &c, &quant, opts.vertices)?);
-                }
-                let d = decoded.as_ref().unwrap();
-                let ordinal = lod.clusters.len() as u32;
-                lod.clusters.push(local);
-                lod.cluster_pages.push(page_id);
-                lod.cluster_materials.push(c.material_slot());
-                // Weld on the lattice coordinate: shared vertices decode
-                // bit-identically across clusters (asset-global lattice).
-                // And on what the vertex carries: a seam's two sides stay
-                // apart.
-                let mut map = [0u32; 128];
-                for (v, (p, q)) in d.positions.iter().zip(&d.lattice).enumerate() {
-                    let record = d.records.get(v).copied().unwrap_or_default();
-                    let next = lod.positions.len() as u32;
-                    let id = *lod.weld.entry((*q, record)).or_insert(next);
-                    if id == next {
-                        lod.positions.push(*p);
-                        match opts.vertices {
-                            ProxyVertexData::Positions => {}
-                            ProxyVertexData::Uv0 => lod.uvs.push(uv0(&record)),
-                            ProxyVertexData::Records => {
-                                lod.uvs.push(uv0(&record));
-                                lod.records.push(record);
-                            }
+            if !(c.self_error <= error && error < c.parent_error) {
+                continue;
+            }
+            let d = decode_cluster(&bytes, &c, &quant, opts.vertices)?;
+            // Shared vertices decode bit-identically across clusters
+            // (asset-global lattice); a seam's two sides differ in what they
+            // carry and stay apart.
+            let mut map = [0u32; 128];
+            for (v, (p, q)) in d.positions.iter().zip(&d.lattice).enumerate() {
+                let record = d.records.get(v).copied().unwrap_or_default();
+                let next = positions.len() as u32;
+                let id = *weld.entry((*q, record)).or_insert(next);
+                if id == next {
+                    positions.push(*p);
+                    match opts.vertices {
+                        ProxyVertexData::Positions => {}
+                        ProxyVertexData::Uv0 => uvs.push(uv0(&record)),
+                        ProxyVertexData::Records => {
+                            uvs.push(uv0(&record));
+                            records.push(record);
                         }
                     }
-                    map[v] = id;
                 }
-                let tris = &d.tris;
-                for (t, tri) in tris.iter().enumerate() {
-                    lod.indices.extend_from_slice(&[
-                        map[tri[0] as usize],
-                        map[tri[1] as usize],
-                        map[tri[2] as usize],
-                    ]);
-                    lod.prim_map.push((ordinal << VIS_TRI_BITS) | t as u32);
-                }
-                if lod.prim_map.len() as u32 > opts.max_triangles_per_lod {
-                    // Too big to be useful: drop its data now so it does not
-                    // dominate memory while the other levels finish.
-                    lod.over_cap = true;
-                    lod.positions = Vec::new();
-                    lod.uvs = Vec::new();
-                    lod.records = Vec::new();
-                    lod.indices = Vec::new();
-                    lod.prim_map = Vec::new();
-                    lod.clusters = Vec::new();
-                    lod.cluster_pages = Vec::new();
-                    lod.cluster_materials = Vec::new();
-                    lod.weld = HashMap::new();
-                }
+                map[v] = id;
             }
+            by_material
+                .entry(c.material_slot())
+                .or_default()
+                .extend(d.tris.iter().flatten().map(|&i| map[i as usize]));
         }
     }
 
-    let mut out = Vec::new();
-    let mut skipped = 0;
-    let mut last_tris = usize::MAX;
-    for lod in lods {
-        if lod.over_cap {
-            skipped += 1;
+    let mut indices = Vec::with_capacity(by_material.values().map(Vec::len).sum());
+    let mut sections = Vec::with_capacity(by_material.len());
+    for (material, triangles) in by_material {
+        if triangles.is_empty() {
             continue;
         }
-        if out.len() >= opts.max_lods {
-            break;
-        }
-        if lod.indices.is_empty() {
-            continue;
-        }
-        let tris = lod.prim_map.len();
-        // A level that does not reduce anything is not a different proxy.
-        if tris >= last_tris {
-            continue;
-        }
-        last_tris = tris;
-        let mut pages = lod.cluster_pages.clone();
-        pages.sort_unstable();
-        pages.dedup();
-        let (indices, prim_map, sections) =
-            by_section(&lod.indices, &lod.prim_map, &lod.cluster_materials);
-        out.push(ProxyLodCpu {
-            error: lod.error,
-            positions: lod.positions,
-            uvs: lod.uvs,
-            records: lod.records,
-            indices,
-            prim_map,
-            clusters: lod.clusters,
-            cluster_pages: lod.cluster_pages,
-            pages,
-            sections,
+        sections.push(ProxySection {
+            material,
+            first_index: indices.len() as u32,
+            index_count: triangles.len() as u32,
         });
+        indices.extend(triangles);
     }
-    if out.is_empty() {
-        return Err("proxy: no usable level (all empty or over the triangle cap)".into());
+    if indices.is_empty() {
+        return Err("proxy: the cut is empty".into());
     }
-    // Strictly increasing error (the ladder is, but dedup above can only drop).
-    let bounds = bounding_sphere(&out[0].positions);
     Ok(ProxyBuild {
-        lods: out,
-        bounds,
+        error,
+        positions,
+        uvs,
+        records,
+        indices,
+        sections,
         source_triangles,
-        skipped_levels: skipped,
         radius,
     })
-}
-
-/// `indices` and `prim_map` with each material section's triangles
-/// together (in the order of their sections' slots, stable within one), and
-/// the sections.
-fn by_section(
-    indices: &[u32],
-    prim_map: &[u32],
-    cluster_materials: &[u32],
-) -> (Vec<u32>, Vec<u32>, Vec<ProxySection>) {
-    let material = |t: usize| cluster_materials[(prim_map[t] >> VIS_TRI_BITS) as usize];
-    let mut order: Vec<usize> = (0..prim_map.len()).collect();
-    order.sort_by_key(|&t| material(t));
-    let mut sorted = Vec::with_capacity(indices.len());
-    let mut map = Vec::with_capacity(prim_map.len());
-    let mut sections: Vec<ProxySection> = Vec::new();
-    for t in order {
-        let m = material(t);
-        match sections.last_mut() {
-            Some(section) if section.material == m => section.index_count += 3,
-            _ => sections.push(ProxySection {
-                material: m,
-                first_index: sorted.len() as u32,
-                index_count: 3,
-            }),
-        }
-        sorted.extend_from_slice(&indices[3 * t..3 * t + 3]);
-        map.push(prim_map[t]);
-    }
-    (sorted, map, sections)
 }
 
 fn bounding_sphere(points: &[[f32; 3]]) -> [f32; 4] {

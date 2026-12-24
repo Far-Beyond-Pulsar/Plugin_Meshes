@@ -13,6 +13,89 @@ fn opts() -> BuildOptions {
     }
 }
 
+/// Every cluster's stored box holds its vertices as they decode and is their own
+/// (no wider than a rounding), inside the sphere its error is projected at, and
+/// its edge is the longest of its triangles'.
+#[test]
+fn stored_cluster_bounds_are_the_clusters_own() {
+    let mesh = icosphere(4);
+    let bytes = build_vgeo(&mesh.input(), &opts()).unwrap();
+    let r = VgeoReader::parse(&bytes).unwrap();
+    let mut smaller = 0;
+    for p in 0..r.header.asset.page_count {
+        let page = r.page(p).unwrap();
+        for (i, c) in page.clusters().unwrap().iter().enumerate() {
+            let (d, b) = (page.decode_cluster(i as u32).unwrap(), page.cluster_bounds(i as u32).unwrap());
+            for a in 0..3 {
+                let far = d.positions.iter().map(|v| (f64::from(v[a]) - f64::from(b.center[a])).abs()).fold(0.0, f64::max);
+                assert!(far <= f64::from(b.half[a]) && f64::from(b.half[a]) <= far * 1.001 + 1.0e-6, "page {p} cluster {i} axis {a}: {far} {b:?}");
+            }
+            let edge = |a: u8, b: u8| {
+                let (a, b) = (d.positions[a as usize], d.positions[b as usize]);
+                (0..3).map(|k| (a[k] - b[k]).powi(2)).sum::<f32>().sqrt()
+            };
+            let longest = d.tris.iter().map(|&[a, b, c]| edge(a, b).max(edge(b, c)).max(edge(c, a))).fold(0.0, f32::max);
+            assert!(b.max_edge >= longest * 0.999_999 && b.max_edge <= longest * 1.000_01);
+            let radius = b.half.iter().map(|h| h * h).sum::<f32>().sqrt();
+            smaller += u32::from(radius < c.sphere[3] * 0.8);
+        }
+    }
+    assert!(smaller > 0, "no cluster is smaller than its group");
+}
+
+/// What is below each child of the hierarchy: its box holds every vertex the
+/// clusters there draw, its sphere and error are at least theirs, each group is
+/// below exactly one child, and a leaf's box is its group's own, smaller than the
+/// sphere.
+#[test]
+fn hierarchy_boxes_hold_what_is_below_them() {
+    fn walk(r: &VgeoReader, node: u32, groups: &mut Vec<u32>, smaller: &mut u32) -> Vec<([f32; 3], [f32; 4], f32)> {
+        let n = &r.nodes[node as usize];
+        let mut all = Vec::new();
+        for k in 0..NODE_FANOUT {
+            let child = n.children[k];
+            if child == NODE_INVALID {
+                continue;
+            }
+            let below = if child & NODE_LEAF_BIT == 0 {
+                walk(r, child, groups, smaller)
+            } else {
+                let g = child & !NODE_LEAF_BIT;
+                groups.push(g);
+                let (g, b) = (r.group_refs[g as usize], n.boxes[k]);
+                let page = r.page(g.page_id).unwrap();
+                *smaller += u32::from(b.half.iter().map(|h| h * h).sum::<f32>().sqrt() < n.spheres[k][3] * 0.9);
+                (g.first_cluster()..g.first_cluster() + g.cluster_count())
+                    .flat_map(|i| {
+                        let c = page.cluster(i).unwrap();
+                        page.decode_cluster(i).unwrap().positions.into_iter().map(move |p| (p, c.parent_sphere, c.parent_error))
+                    })
+                    .collect()
+            };
+            let (b, s) = (n.boxes[k], n.spheres[k]);
+            for &(p, sphere, error) in &below {
+                for a in 0..3 {
+                    assert!((f64::from(p[a]) - f64::from(b.center[a])).abs() <= f64::from(b.half[a]), "node {node} child {k}: {p:?} outside {b:?}");
+                }
+                let d = (0..3).map(|a| (sphere[a] - s[a]).powi(2)).sum::<f32>().sqrt();
+                assert!(sphere[3] > 1.0e20 || d + sphere[3] <= s[3] * 1.001, "node {node} child {k}: {sphere:?} outside {s:?}");
+                assert!(error <= n.max_parent_error[k]);
+            }
+            all.extend(below);
+        }
+        all
+    }
+    for mesh in [icosphere(5), torus(80, 40)] {
+        let bytes = build_vgeo(&mesh.input(), &opts()).unwrap();
+        let r = VgeoReader::parse(&bytes).unwrap();
+        let (mut groups, mut smaller) = (Vec::new(), 0);
+        walk(&r, r.header.asset.root_node, &mut groups, &mut smaller);
+        groups.sort_unstable();
+        assert_eq!(groups, (0..r.header.asset.group_count).collect::<Vec<_>>());
+        assert!(smaller > 0, "no group is smaller than its sphere");
+    }
+}
+
 #[test]
 fn cook_revision_invalidates_old_derived_data() {
     let mesh = icosphere(1);

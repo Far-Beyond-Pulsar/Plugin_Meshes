@@ -1,10 +1,8 @@
 //! Pipelines, targets and the per-frame encode of the virtual-geometry raster.
 
-use crate::abi::{self, ClassifyParams, VgRasterParams, TILE_SIZE};
+use crate::abi::{self, VgRasterParams, TILE_SIZE};
 use crate::shaders;
 use helio_core::CommandRecorder;
-use helio_pass_vg_cull::VgTileEstimate;
-use wgpu::util::DeviceExt;
 
 /// Format of the visibility target: `vis_pack(visible_cluster, tri)` per pixel.
 pub const VIS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;
@@ -31,21 +29,6 @@ pub struct VgRasterConfig {
     pub cull_back: bool,
     /// Capacity of each 16x16 tile's triangle list in the no-int64 fallback.
     pub tile_bin_cap: u32,
-    /// A tile with at least this many overlapping triangles is dense.
-    pub dense_tri_threshold: u32,
-    /// A tile with at least this many depth-test-passing pixel hits is dense
-    /// (256 pixels per tile, so `256 * K` = average depth complexity K).
-    pub dense_hit_threshold: u32,
-    /// Divides both thresholds: higher lowers the overlap a tile needs to be
-    /// classified dense. Set per frame from `VirtualGeometrySettings`.
-    pub dense_sensitivity: f32,
-    /// A previously dense tile stays dense above this fraction of the thresholds.
-    pub dense_hysteresis: f32,
-    /// Frames a tile stays dense after its counters last qualified (latch with
-    /// decay; 1 = no latch).
-    pub dense_latch_frames: u32,
-    /// Most dense tiles per frame; the excess stays on Tier 2.
-    pub dense_max_tiles: u32,
     /// Use the tiled fallback even when 64-bit atomics are available.
     pub force_tile_fallback: bool,
     /// The view the raster draws has a clip plane (`helio_core::view`): the
@@ -58,8 +41,7 @@ pub struct VgRasterConfig {
     /// [`VgChainClip`]).
     pub chain_clip: bool,
     /// The software kernels count each tile's triangles and pixel hits, which only
-    /// the dense-tile classification reads. Turn it off while nothing consumes that
-    /// classification (Tier 3 off, no debug view): the counters are contended
+    /// the debug views and tools read. Off while none does: the counters are contended
     /// atomics on a few thousand words and the pixels do not depend on them.
     pub count_tiles: bool,
     /// The impostor switch the run dissolves its instances at
@@ -67,26 +49,15 @@ pub struct VgRasterConfig {
     pub impostor_switch: helio_mesh_api::ImpostorSwitch,
 }
 
-/// Calibration override (measurement runs only): a `u32` from the environment.
-fn env_u32(name: &str) -> Option<u32> {
-    std::env::var(name).ok().and_then(|v| v.trim().parse().ok())
-}
-
 impl Default for VgRasterConfig {
     fn default() -> Self {
         Self {
             cull_back: true,
             tile_bin_cap: 1024,
-            dense_tri_threshold: env_u32("HELIO_VG_DENSE_TRI").unwrap_or(64).max(1),
-            dense_hit_threshold: env_u32("HELIO_VG_DENSE_HIT").unwrap_or(64).max(1),
-            dense_sensitivity: 1.0,
-            dense_hysteresis: 0.5,
-            dense_latch_frames: env_u32("HELIO_VG_DENSE_LATCH").unwrap_or(8),
-            dense_max_tiles: env_u32("HELIO_VG_DENSE_MAX_TILES").unwrap_or(512),
             force_tile_fallback: false,
             clip: false,
             chain_clip: false,
-            count_tiles: true,
+            count_tiles: false,
             impostor_switch: helio_mesh_api::ImpostorSwitch::default(),
         }
     }
@@ -144,13 +115,13 @@ pub struct VgRasterInputs<'a> {
     pub hw_ranges_offset: u64,
     /// `{first, count}` of the software bin at word `sw_meta_offset_words`: a
     /// standalone [`abi::SwMeta`] (offset 0) or the cull's `state` buffer
-    /// (offset `helio_pass_vg_cull::state::RANGES + phase * 12 + 4 * 2`).
+    /// (offset `helio_pass_vg_cull::state::RANGES + phase * CULL_RANGES_PER_PHASE + BIN_SW * 2`).
     pub sw_meta: &'a wgpu::Buffer,
     pub sw_meta_offset_words: u32,
     /// `DispatchIndirect` args for the software clusters `{min(n, 32768), ceil(n / 32768), 1}` (`abi::sw_dispatch_args`).
     pub sw_dispatch: &'a wgpu::Buffer,
     pub sw_dispatch_offset: u64,
-    /// Alpha-masked clusters (bins 6 and 7 of the cull). `None` records nothing
+    /// Alpha-masked clusters (bins 5 and 6 of the cull). `None` records nothing
     /// for them; the opaque tiers are identical either way.
     pub masked: Option<VgMaskedInputs<'a>>,
     /// The chains a run drawn through another space clips to
@@ -210,23 +181,10 @@ pub struct VgTargets {
     pub tile_counters: wgpu::Buffer,
     /// `abi::stat` counters (`u32`).
     pub stats: wgpu::Buffer,
-    /// Dense masks (one `u32` per tile), double-buffered.
-    pub dense_masks: [wgpu::Buffer; 2],
-    /// Compact list of dense tile indices (`u32`, `tile_count` capacity).
-    pub dense_list: wgpu::Buffer,
-    /// `[x, y, z, count]`: DispatchIndirect args for one workgroup per dense tile + count.
-    pub dense_args: wgpu::Buffer,
-    /// Persistent per-tile latch age of the dense classification.
-    pub dense_age: wgpu::Buffer,
-    /// Bound as the estimate when no cull estimate is given (a buffer the
-    /// classifier layout needs, distinct from `dense_age`, which it also writes).
-    pub(crate) no_estimate: wgpu::Buffer,
     pub(crate) tile_bin_counts: wgpu::Buffer,
     pub(crate) tile_bin_entries: wgpu::Buffer,
     pub(crate) params: [wgpu::Buffer; 2],
     pub(crate) params_masked: [wgpu::Buffer; 2],
-    pub(crate) classify_params: wgpu::Buffer,
-    parity: usize,
 }
 
 impl VgTargets {
@@ -290,20 +248,6 @@ impl VgTargets {
         };
         let params = [make_params(), make_params()];
         let params_masked = [make_params(), make_params()];
-        let classify_params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("VG Classify Params"),
-            contents: bytemuck::bytes_of(&ClassifyParams {
-                tile_count: tiles as u32,
-                tri_thresh: raster.config.dense_tri_threshold,
-                hit_thresh: raster.config.dense_hit_threshold,
-                hysteresis: raster.config.dense_hysteresis,
-                max_dense: raster.config.dense_max_tiles,
-                latch: raster.config.dense_latch_frames,
-                est_base: ClassifyParams::NO_ESTIMATE,
-                sensitivity: raster.config.dense_sensitivity,
-            }),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
         Self {
             width,
             height,
@@ -316,14 +260,6 @@ impl VgTargets {
             sw_keys: buf("VG SW Keys", width as u64 * height as u64 * 8, st),
             tile_counters: buf("VG Tile Counters", tiles * 8, st),
             stats: buf("VG Raster Stats", abi::stat::COUNT as u64 * 4, st),
-            dense_masks: [
-                buf("VG Dense Mask A", tiles * 4, st),
-                buf("VG Dense Mask B", tiles * 4, st),
-            ],
-            dense_list: buf("VG Dense List", tiles * 4, st),
-            dense_args: buf("VG Dense Args", 16, st | wgpu::BufferUsages::INDIRECT),
-            dense_age: buf("VG Dense Age", tiles * 4, st),
-            no_estimate: buf("VG No Estimate", 16, st),
             tile_bin_counts: buf(
                 "VG Tile Bin Counts",
                 if fallback { tiles * 4 } else { 16 },
@@ -336,16 +272,7 @@ impl VgTargets {
             ),
             params,
             params_masked,
-            classify_params,
-            parity: 0,
         }
-    }
-
-    /// The dense mask classified in the previous `encode`: use it to route
-    /// *this* frame's clusters (one-frame-late detection, plan 5.3). All zero
-    /// before the first encode.
-    pub fn dense_mask_last_frame(&self) -> &wgpu::Buffer {
-        &self.dense_masks[self.parity ^ 1]
     }
 }
 
@@ -476,17 +403,6 @@ fn dissolve_constants(config: &VgRasterConfig) -> [(&'static str, f64); 1] {
     [("VG_DISSOLVE", if on { 1.0 } else { 0.0 })]
 }
 
-fn compute(
-    device: &wgpu::Device,
-    label: &str,
-    layout: &wgpu::PipelineLayout,
-    module: &wgpu::ShaderModule,
-    entry: &str,
-    constants: &[(&str, f64)],
-) -> helio_core::shader::DeferredCompute {
-    compute_with(device, label, layout, module, entry, constants, true)
-}
-
 /// A software raster kernel: built without the zero-initialisation of workgroup
 /// memory. That clear is one thread writing every shared word before any other
 /// starts, once a workgroup (a cluster, or a tile), and these kernels hold
@@ -504,18 +420,6 @@ fn raster_kernel(
     entry: &str,
     constants: &[(&str, f64)],
 ) -> helio_core::shader::DeferredCompute {
-    compute_with(device, label, layout, module, entry, constants, false)
-}
-
-fn compute_with(
-    device: &wgpu::Device,
-    label: &str,
-    layout: &wgpu::PipelineLayout,
-    module: &wgpu::ShaderModule,
-    entry: &str,
-    constants: &[(&str, f64)],
-    zero_initialize_workgroup_memory: bool,
-) -> helio_core::shader::DeferredCompute {
     helio_core::shader::create_compute_pipeline_deferred(device, wgpu::ComputePipelineDescriptor {
         label: Some(label),
         layout: Some(layout),
@@ -523,7 +427,7 @@ fn compute_with(
         entry_point: Some(entry),
         compilation_options: wgpu::PipelineCompilationOptions {
             constants,
-            zero_initialize_workgroup_memory,
+            zero_initialize_workgroup_memory: false,
         },
         cache: None,
     })
@@ -541,7 +445,7 @@ struct TileFallback {
 }
 
 /// The raster pass: Tier 1 pipeline, Tier 2 kernels (64-bit atomic or tiled
-/// fallback, chosen at construction), and tile classification.
+/// fallback, chosen at construction).
 pub struct VgRaster {
     pub config: VgRasterConfig,
     hw: helio_core::shader::DeferredRender,
@@ -549,11 +453,6 @@ pub struct VgRaster {
     bgl0_compute: wgpu::BindGroupLayout,
     sw64: Option<Sw64>,
     tile: Option<TileFallback>,
-    /// Tiles dense last frame first, then the others (they share the slots).
-    classify_kept: helio_core::shader::DeferredCompute,
-    classify_new: helio_core::shader::DeferredCompute,
-    classify_args: helio_core::shader::DeferredCompute,
-    classify_bgl: wgpu::BindGroupLayout,
     binding: helio_mats::MaterialBindingConfig,
     /// Built by a task started with the raster ([`Self::start_masked_compile`]);
     /// empty until it lands.
@@ -849,40 +748,6 @@ impl VgRaster {
             )
         };
 
-        // Classification.
-        let cm = module(device, "VG Tile Classify", shaders::tile_classify_source());
-        let classify_bgl = bgl(
-            device,
-            "VG Classify G0",
-            &[
-                uniform_entry(0, c),
-                storage_entry(1, c, true),
-                storage_entry(2, c, true),
-                storage_entry(3, c, false),
-                storage_entry(4, c, false),
-                storage_entry(5, c, false),
-                storage_entry(6, c, true),
-                storage_entry(7, c, false),
-            ],
-        );
-        let cpl = pipeline_layout(device, "VG Classify PL", &[&classify_bgl]);
-        let classify_kept = compute(
-            device,
-            "VG Tile Classify Kept",
-            &cpl,
-            &cm,
-            "classify_kept_main",
-            &[],
-        );
-        let classify_new = compute(
-            device,
-            "VG Tile Classify New",
-            &cpl,
-            &cm,
-            "classify_new_main",
-            &[],
-        );
-        let classify_args = compute(device, "VG Dense Args", &cpl, &cm, "dense_args_main", &[]);
         Self {
             config,
             hw,
@@ -890,10 +755,6 @@ impl VgRaster {
             bgl0_compute,
             sw64,
             tile,
-            classify_kept,
-            classify_new,
-            classify_args,
-            classify_bgl,
             binding: helio_mats::MaterialBindingConfig::for_device(device),
             masked: Default::default(),
             classic_while_compiling: false,
@@ -1012,8 +873,7 @@ impl VgRaster {
     }
 
     /// Record the whole raster for a single-phase frame: clears, Tier 1 draws,
-    /// Tier 2, tile classify. Equivalent to [`Self::encode_phase`] for phase 0
-    /// followed by [`Self::encode_classify`].
+    /// Tier 2 ([`Self::encode_phase`] for phase 0).
     ///
     /// `queue.write_buffer` is used for the small uniform block, so call this
     /// once per submission per `VgTargets`.
@@ -1027,15 +887,13 @@ impl VgRaster {
     ) {
         let mut rec = CommandRecorder::from_encoder(encoder);
         self.encode_phase(device, queue, &mut rec, t, i, 0);
-        self.encode_classify(device, queue, &mut rec, t, None);
     }
 
     /// Record one phase of a two-phase frame: Tier 1 draws then Tier 2.
     ///
     /// Phase 0 clears the targets and counters; phase 1 loads them and adds to
     /// them (the late delta of the cull). `i` carries that phase's indirect
-    /// arguments and software `{first, count}` range. Call
-    /// [`Self::encode_classify`] once after the last phase.
+    /// arguments and software `{first, count}` range.
     pub fn encode_phase(
         &self,
         device: &wgpu::Device,
@@ -1106,7 +964,7 @@ impl VgRaster {
         }
 
         if phase == 0 {
-            for b in [&t.sw_keys, &t.tile_counters, &t.stats, &t.dense_args] {
+            for b in [&t.sw_keys, &t.tile_counters, &t.stats] {
                 rec.clear_buffer(b, 0, None);
             }
         }
@@ -1313,67 +1171,6 @@ impl VgRaster {
             cpass.set_bind_group(1, &g1r, &[]);
             cpass.dispatch_workgroups(t.tiles_x, t.tiles_y, 1);
         }
-    }
-
-    /// Record tile classification over the counters of every phase recorded so
-    /// far, and flip the double-buffered dense mask. Afterwards
-    /// [`VgTargets::dense_mask_last_frame`] is the mask just classified.
-    ///
-    /// `estimate` is the cull's per-tile triangle estimate (hardware-class
-    /// clusters included); `None` classifies from the software counters alone.
-    pub fn encode_classify(
-        &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        rec: &mut CommandRecorder<'_>,
-        t: &mut VgTargets,
-        estimate: Option<VgTileEstimate<'_>>,
-    ) {
-        // The cull's tile grid is the raster's when both were sized for the same
-        // screen; a mismatch (one resize behind) falls back to the counters.
-        let estimate = estimate.filter(|e| e.tiles == [t.tiles_x, t.tiles_y]);
-        let params = ClassifyParams {
-            tile_count: t.tiles_x * t.tiles_y,
-            tri_thresh: self.config.dense_tri_threshold,
-            hit_thresh: self.config.dense_hit_threshold,
-            hysteresis: self.config.dense_hysteresis,
-            max_dense: self.config.dense_max_tiles,
-            latch: self.config.dense_latch_frames,
-            est_base: estimate.map_or(ClassifyParams::NO_ESTIMATE, |e| e.base_words),
-            sensitivity: self.config.dense_sensitivity.max(1.0e-3),
-        };
-        queue.write_buffer(&t.classify_params, 0, bytemuck::bytes_of(&params));
-        // Bound even without an estimate (the layout needs a buffer there).
-        let est_buffer = estimate.map_or(&t.no_estimate, |e| e.buffer);
-        let write = t.parity;
-        let read = t.parity ^ 1;
-        let gc = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("VG Classify G0"),
-            layout: &self.classify_bgl,
-            entries: &[
-                bind(0, &t.classify_params),
-                bind(1, &t.tile_counters),
-                bind(2, &t.dense_masks[read]),
-                bind(3, &t.dense_masks[write]),
-                bind(4, &t.dense_list),
-                bind(5, &t.dense_args),
-                bind(6, est_buffer),
-                bind(7, &t.dense_age),
-            ],
-        });
-        let mut cpass = rec.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("VG Tile Classify"),
-            timestamp_writes: None,
-        });
-        cpass.set_bind_group(0, &gc, &[]);
-        for pipeline in [&self.classify_kept, &self.classify_new] {
-            cpass.set_pipeline(pipeline);
-            cpass.dispatch_workgroups((t.tiles_x * t.tiles_y).div_ceil(64), 1, 1);
-        }
-        cpass.set_pipeline(&self.classify_args);
-        cpass.dispatch_workgroups(1, 1, 1);
-        drop(cpass);
-        t.parity ^= 1;
     }
 }
 

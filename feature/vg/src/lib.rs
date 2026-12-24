@@ -15,12 +15,11 @@
 //!  VgBvh           instance BVH over `vg_instances`
 //!  VgInputs        publishes `VgCullInputs` as `vg_cull_inputs`
 //!  VgCullEarly     phase 0 against last frame's Hi-Z; each instance tested whole, its context written
-//!  VgRasterEarly   Tier 1 HW + Tier 2 SW of phase 0
-//!  VgHizLate       Hi-Z of the phase-0 depth -> `vg_hiz_late`
+//!  VgRasterEarly   hardware and software raster of phase 0
+//!  VgHizLate       Hi-Z of the frame's depth with phase 0 over it -> `vg_hiz_late`
 //!  VgCullLate      phase 1 against that Hi-Z
-//!  VgRasterLate    delta of phase 1, tile classification
+//!  VgRasterLate    delta of phase 1
 //!  VgStreamEnd     records the page-request readback
-//!  VgDense         Tier 3 over dense tiles (3-NonRT depth peel, or 3-RT ray queries when ready)
 //!  VgShade         vis resolve, material bin, shade -> G-buffer, final depth
 //! portal mask, classic occurrences (`helio_portal_api`)
 //!  VgPortalInstances  per live chain, the instances it may show, placed
@@ -68,9 +67,8 @@ use helio_core::{
 };
 use helio_pass_vg_bvh::{keys as bvh_keys, VgBvhPass};
 use helio_pass_vg_cull::{
-    VgCullConfig, VgCullDemand, VgCullDynamic, VgCullEarlyPass, VgCullInputs, KEY_CULL, KEY_INPUTS,
+    VgCullConfig, VgCullDemand, VgCullDynamic, VgCullEarlyPass, VgCullInputs, KEY_CULL,
 };
-use helio_pass_vg_dense::VgDensePass;
 use helio_pass_vg_raster::{
     VgHizPass, VgHizSource, VgRasterConfig, VgRasterPasses, VgRasterShared, KEY_RASTER,
 };
@@ -165,11 +163,9 @@ struct InputsSnapshot {
     stream: StreamSnapshot,
     /// The run's instance BVH (nodes, header, items), if it has one.
     tree: Option<[wgpu::Buffer; 3]>,
-    dense_mask: Option<wgpu::Buffer>,
     materials: Option<wgpu::Buffer>,
     instance_count: u32,
     demand: VgCullDemand,
-    dense_tiles: [u32; 2],
 }
 
 /// Publishes [`VgCullInputs`] (`vg_cull_inputs`) when virtual geometry has
@@ -177,7 +173,6 @@ struct InputsSnapshot {
 pub struct VgInputsPass {
     runtime: VgRuntime,
     raster: VgRasterShared,
-    dense_enabled: bool,
     snapshot: Option<InputsSnapshot>,
     run: &'static VgRun,
     gate: Option<helio_vg_format::VgRunGate>,
@@ -299,21 +294,6 @@ impl RenderPass for VgInputsPass {
         };
         self.raster
             .ensure_targets(ctx.device, ctx.width, ctx.height);
-        self.raster
-            .set_dense_sensitivity(settings.dense_sensitivity);
-        // The tile counters feed only the dense classification: with Tier 3 off
-        // (and no debug view) the software kernels skip them.
-        self.raster
-            .set_tier3(self.dense_enabled && settings.tier3);
-        let (dense_mask, dense_tiles) = match self.raster.dense_mask_last_frame() {
-            Some((mask, tiles))
-                if self.dense_enabled && settings.tier3 && self.runtime.tier3_stats().engaged =>
-            {
-                (Some(mask), tiles)
-            }
-            Some((_, tiles)) => (None, tiles),
-            None => (None, [1, 1]),
-        };
         if debug {
             eprintln!(
                 "{}: ACTIVE, instance rows {}",
@@ -340,12 +320,10 @@ impl RenderPass for VgInputsPass {
                 .cloned(),
             stream,
             tree,
-            dense_mask,
             materials: ctx
                 .scene_buffers
                 .get(helio_mats::MATERIALS.key())
                 .map(|m| m.buffer.clone()),
-            dense_tiles,
         });
         Ok(())
     }
@@ -371,11 +349,9 @@ impl RenderPass for VgInputsPass {
                         items,
                     }
                 }),
-                dense_mask: s.dense_mask.as_ref(),
                 materials: s.materials.as_ref(),
                 instance_count: s.instance_count,
                 demand: s.demand,
-                dense_tiles: s.dense_tiles,
                 remaps: s.remaps.as_ref(),
                 composed_objects: s.composed_objects.as_ref(),
                 composed_parts: s.composed_parts.as_ref(),
@@ -568,8 +544,8 @@ pub fn add_foliage_virtual_geometry_passes(
 
 /// The passes of `run`: the frame's own run streams (on the frame's view);
 /// a run over published instances ([`VgRun::registry`]) culls one exact phase
-/// against the depth it is drawn over, has no Tier 3, and is scheduled only
-/// while `gate` is open; one drawn through portal chains ([`VgRun::chained`])
+/// against the depth it is drawn over and is scheduled only while `gate` is
+/// open; one drawn through portal chains ([`VgRun::chained`])
 /// also clips every pixel to its chain.
 #[allow(clippy::too_many_arguments)] // One caller a run; each argument is the run's.
 fn add_run(
@@ -596,10 +572,6 @@ fn add_run(
         run,
     );
     let raster_shared = raster.shared.clone();
-    let tile_fallback = raster.shared.uses_tile_fallback();
-    if !registry {
-        runtime.update_tier3_stats(|s| s.tier2_tile_fallback = tile_fallback);
-    }
 
     let source_runtime = runtime.clone();
     // The foliage run culls against itself as well as against the depth it is drawn over
@@ -631,36 +603,6 @@ fn add_run(
         cull_early
     };
 
-    let mode_runtime = runtime.clone();
-    // Tier 3 is opt-in (`VgRuntimeSettings::tier3`): with it off the dense pass
-    // sees `Off` and records nothing, and the cull never routes clusters to it.
-    // A later run leaves dense tiles to Tier 1/2.
-    let dense = if registry {
-        None
-    } else {
-        match VgDensePass::new(
-            device,
-            Box::new(move || {
-                let settings = mode_runtime.settings();
-                if settings.tier3 {
-                    settings.mode
-                } else {
-                    VgMode::Off
-                }
-            }),
-        ) {
-            // The runtime gives Tier 3 the stream store (proxy sources, page
-            // residency) so it can use the ray-traced backend where supported.
-            Ok(dense) => Some(dense.with_runtime(runtime.clone(), render_scale)),
-            Err(error) => {
-                log::warn!(
-                    "virtual geometry: Tier 3 unavailable ({error}); dense tiles stay on Tier 1/2"
-                );
-                None
-            }
-        }
-    };
-
     let streams = !registry && view.is_primary();
     if streams {
         graph.add_pass(Box::new(VgStreamBeginPass {
@@ -670,13 +612,12 @@ fn add_run(
     let inputs = VgInputsPass {
         runtime: runtime.clone(),
         raster: raster_shared,
-        dense_enabled: dense.is_some(),
         snapshot: None,
         run,
         gate: gate.clone(),
     };
     let tau_runtime = runtime.clone();
-    let mut shade = VgShadePass::for_run(device, dense.is_some(), run, shade_sources)
+    let mut shade = VgShadePass::for_run(device, run, shade_sources)
         .with_tau_source(Arc::new(move || tau_runtime.settings().tau_px * render_scale))
         .with_impostor_switch(impostors);
     // The run's long pipelines compile on workers from here on. The stored
@@ -699,9 +640,6 @@ fn add_run(
             graph.add_pass(Box::new(raster.late));
             if streams {
                 graph.add_pass(Box::new(VgStreamEndPass { runtime }));
-            }
-            if let Some(dense) = dense {
-                graph.add_pass(Box::new(dense));
             }
             graph.add_pass(Box::new(shade));
         }

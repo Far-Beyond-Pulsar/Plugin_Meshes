@@ -263,13 +263,8 @@ fn a_back_face_of_a_two_sided_material_turns_its_normal_as_the_classic_fragment_
             hw_depth: &hw_depth_v,
             scene_depth: &scene_depth_v,
             sw_keys: Some(&sw_buffer),
-            dense_keys: None,
-            rt: None,
-            rt_visible: None,
             remaps: None,
             view_remaps: None,
-            dense_mask: None,
-            dense_merge: false,
             debug: None,
         },
         &VgShadeTargets {

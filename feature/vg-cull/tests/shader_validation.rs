@@ -54,7 +54,7 @@ fn shader_struct_sizes_match_the_uploads() {
             .unwrap_or_else(|| panic!("missing {name}"));
         layouter[h].size
     };
-    assert_eq!(size("CullParams"), 96);
+    assert_eq!(size("CullParams"), 84);
     // The seed block: the live rows and padding.
     assert_eq!(size("VgSeed"), 16);
     assert_eq!(size("VgInstanceContext"), std::mem::size_of::<helio_vg_format::GpuVgInstanceContext>() as u32);

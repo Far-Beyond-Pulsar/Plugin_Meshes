@@ -23,7 +23,6 @@ helio-vg-stream = { workspace = true }
 helio-pass-vg-bvh = { workspace = true }
 helio-pass-vg-cull = { workspace = true }
 helio-pass-vg-raster = { workspace = true }
-helio-pass-vg-dense = { workspace = true }
 helio-pass-vg-shade = { workspace = true }
 # Virtual geometry through portal chains: the chains, their volumes and clip.
 helio-portal-api = { workspace = true }

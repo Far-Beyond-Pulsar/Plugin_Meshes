@@ -10,9 +10,8 @@ pub const RASTER_COMMON: &str = include_str!("../shaders/vg_raster_common.wgsl")
 pub const HW_RASTER: &str = include_str!("../shaders/vg_hw_raster.wgsl");
 pub const SW_RASTER: &str = include_str!("../shaders/vg_sw_raster.wgsl");
 pub const SW_BIN: &str = include_str!("../shaders/vg_sw_bin.wgsl");
-/// Reusable tiled shared-memory raster kernel (Tier 2 fallback, Tier 3 base).
+/// Tiled shared-memory raster kernel (the software raster without 64-bit atomics).
 pub const TILE_RASTER: &str = include_str!("../shaders/vg_tile_raster.wgsl");
-pub const TILE_CLASSIFY: &str = include_str!("../shaders/vg_tile_classify.wgsl");
 /// Alpha-masked Tier 1 (`vs_masked`, `fs_masked`).
 pub const HW_RASTER_MASKED: &str = include_str!("../shaders/vg_hw_raster_masked.wgsl");
 /// Alpha-masked Tier 2, 64-bit atomic kernel (`sw_raster_masked_main`).
@@ -150,12 +149,6 @@ pub fn sw_masked_source(binding: helio_mats::MaterialBindingConfig, clip: bool) 
         ])
     )
 }
-/// `classify_kept_main`, `classify_new_main` and `dense_args_main` (standalone,
-/// no scene bindings; the cull's tile-block constants are prepended).
-pub fn tile_classify_source() -> String {
-    format!("{}{}", helio_pass_vg_cull::tile_block_wgsl(), TILE_CLASSIFY)
-}
-
 /// Every module with a label, for validation.
 pub fn all_sources() -> Vec<(&'static str, String)> {
     let bindless = helio_mats::MaterialBindingConfig {
@@ -168,7 +161,6 @@ pub fn all_sources() -> Vec<(&'static str, String)> {
     };
     let mut sources = vec![
         ("vg_sw_bin", sw_bin_source()),
-        ("vg_tile_classify", tile_classify_source()),
     ];
     for (clip, suffix) in [(false, ""), (true, " (chain clip)")] {
         let label =

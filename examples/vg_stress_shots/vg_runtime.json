@@ -261,51 +261,6 @@
       "mode": "hw"
     },
     {
-      "name": "crowd-forest-dense-peel",
-      "camera": {
-        "position": [
-          -22,
-          2,
-          30
-        ],
-        "look_at": [
-          -70,
-          8,
-          8
-        ],
-        "fov_deg": 50
-      },
-      "resolution": [
-        1280,
-        720
-      ],
-      "settle_frames": 300,
-      "mode": "nonrt"
-    },
-    {
-      "name": "crowd-forest-dense-mask",
-      "camera": {
-        "position": [
-          -22,
-          2,
-          30
-        ],
-        "look_at": [
-          -70,
-          8,
-          8
-        ],
-        "fov_deg": 50
-      },
-      "resolution": [
-        1280,
-        720
-      ],
-      "settle_frames": 300,
-      "debug_view": "dense_mask",
-      "mode": "nonrt"
-    },
-    {
       "name": "normal-overview",
       "camera": {
         "position": [

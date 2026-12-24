@@ -67,5 +67,21 @@ fn vg_load_cluster(slot: u32, index: u32) -> VgCluster {
     return c;
 }
 
+/// What cluster `index` of the page in `slot` occupies, in asset space
+/// (PageHeader.cluster_count is word 3).
+fn vg_load_cluster_bounds(slot: u32, index: u32) -> VgClusterBounds {
+    let w = vg_page_word(slot, vg_page_u32(slot, 16u))
+        + vg_page_u32(slot, 12u) * VG_CLUSTER_WORDS + index * VG_CLUSTER_BOUNDS_WORDS;
+    var b: VgClusterBounds;
+    b.center = vec3<f32>(
+        bitcast<f32>(vg_page_pool[w]), bitcast<f32>(vg_page_pool[w + 1u]),
+        bitcast<f32>(vg_page_pool[w + 2u]));
+    b.max_edge = bitcast<f32>(vg_page_pool[w + 3u]);
+    b.half = vec3<f32>(
+        bitcast<f32>(vg_page_pool[w + 4u]), bitcast<f32>(vg_page_pool[w + 5u]),
+        bitcast<f32>(vg_page_pool[w + 6u]));
+    return b;
+}
+
 /// Lattice (xyz origin, w step) of an asset's quantized positions.
 fn vg_asset_quant_of(asset_slot: u32) -> vec4<f32> { return vg_asset_quant[asset_slot]; }

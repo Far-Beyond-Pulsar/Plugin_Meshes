@@ -88,18 +88,3 @@ pub fn point_pixel(point: u32, size: [u32; 2]) -> [u32; 2] {
     let in_tile = in_band - column * POINT_TILE * rows;
     [column * POINT_TILE + in_tile % cols, band * POINT_TILE + in_tile / cols]
 }
-
-/// The payload word `G` of a pixel the raster drew: the shade solves its
-/// barycentrics (WGSL `VGS_BARY_NONE`).
-pub const BARY_NONE: u32 = u32::MAX;
-
-/// The unified payload word `G` for barycentrics `b` (vertex 0 implied).
-pub fn payload_bary(b: [f32; 3]) -> u32 {
-    helio_vg_format::bary_pack(b[1], b[2])
-}
-
-/// Barycentrics recovered from a payload word `G`.
-pub fn payload_unbary(word: u32) -> [f32; 3] {
-    let (u, v) = helio_vg_format::bary_unpack(word);
-    [1.0 - u - v, u, v]
-}

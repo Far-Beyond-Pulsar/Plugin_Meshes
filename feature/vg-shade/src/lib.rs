@@ -3,11 +3,9 @@
 //! Turns the visibility results of the raster tiers into the classic G-buffer:
 //!
 //! 1. `vis_resolve` (compute): merges the hardware R32Uint vis target + depth
-//!    with the software / dense 64-bit-key buffers (nearest wins, reversed-Z)
-//!    and the optional ray-traced payload, depth-tests the winner against the
-//!    classic scene depth, and writes the unified payload `RG32Uint` (`R` = vis
-//!    id, `G` = a ray-traced hit's `bary_pack(u, v)`, [`cpu_ref::BARY_NONE`] for
-//!    a pixel the raster drew) plus the resolved depth `R32Float`, and each
+//!    with the software raster's 64-bit keys (nearest wins, reversed-Z),
+//!    depth-tests the winner against the classic scene depth, and writes the
+//!    winning vis id (`R32Uint`), the resolved depth (`R32Float`) and each
 //!    pixel's material program: the row's material class and graph, looked up
 //!    in the frame's program table ([`VgShade::set_programs`]). It decodes no
 //!    vertex: only step 2 places the triangle.
@@ -155,10 +153,6 @@ struct VgShadeParams {
 }
 
 const FLAG_SW: u32 = 1;
-const FLAG_DENSE: u32 = 2;
-const FLAG_DENSE_MASK: u32 = 8;
-const FLAG_RT: u32 = 4;
-const FLAG_DENSE_MERGE: u32 = 16;
 const FLAG_CONTENT_REMAPS: u32 = 32;
 
 /// The per-frame `Globals` uniform the classic G-buffer shader (and so every
@@ -394,7 +388,6 @@ impl VgShadeKernels {
         s0.push(uniform_entry(9));
         s0.push(texture_entry(10, CS, UINT));
         s0.push(texture_entry(11, CS, UNFILTERABLE));
-        s0.push(storage_entry(12, true));
         s0.push(storage_entry(13, true));
         s0.push(uniform_entry(14));
         // 15, 16: composed rows and part table.
@@ -513,11 +506,9 @@ impl VgShadeKernels {
 ///   [`INVALID`] where the HW raster drew nothing. `hw_depth`: the depth it
 ///   was tested against (`Depth32Float`). May be the same texture as
 ///   `scene_depth` (a shared depth buffer): equal depth keeps VG.
-/// - `sw_keys` / `dense_keys`: one 64-bit key per pixel,
+/// - `sw_keys`: one 64-bit key per pixel,
 ///   `raster_key(depth, id)` = `depth_bits << 32 | id`, i.e. little-endian
 ///   words `[id, depth_bits]`; a zero depth word is "empty".
-/// - `rt`: ray-traced payload (`Rg32Uint`: id, `bary_pack`) and its depth
-///   (`R32Float`); optional.
 /// - `visible`: [`VgVisibleCluster`] rows (the cull's `visible_clusters`); `asset_quant`: `vg_asset_quant`;
 ///   `instances`: `GpuVgInstance` rows; `pages`: the page pool as `u32`s.
 /// - `static_objects`: the scene join's 240-byte rows. A cluster's material
@@ -543,23 +534,11 @@ pub struct VgShadeInputs<'a> {
     pub hw_depth: &'a wgpu::TextureView,
     pub scene_depth: &'a wgpu::TextureView,
     pub sw_keys: Option<&'a wgpu::Buffer>,
-    pub dense_keys: Option<&'a wgpu::Buffer>,
-    pub rt: Option<(&'a wgpu::TextureView, &'a wgpu::TextureView)>,
-    /// Visible rows of the ray-traced backend (ids `>= DENSE_RT_VISIBLE_BASE`
-    /// index it, not the cull's list). `None` binds an empty buffer.
-    pub rt_visible: Option<&'a wgpu::Buffer>,
     /// Per instance row, the remap its pixels carry (a run drawn through
     /// another space, [`VgShade::with_remaps`]); `None` tags them plain.
     pub remaps: Option<&'a wgpu::Buffer>,
     /// The frame's drawn-to-content transform table for `remaps`.
     pub view_remaps: Option<&'a wgpu::Buffer>,
-    /// The dense-tile mask `dense_keys` is valid under (one `u32` per 16x16 tile,
-    /// nonzero = resolved by Tier 3). With it, a dense tile takes only the dense
-    /// result and other tiles ignore `dense_keys`; `None` merges per pixel.
-    pub dense_mask: Option<&'a wgpu::Buffer>,
-    /// `dense_keys` holds only the clusters Tier 3 was given: inside dense tiles take
-    /// the nearest of it and the Tier 1/2 pixel (instead of replacing the latter).
-    pub dense_merge: bool,
     /// A virtual-geometry debug view to overlay on the G-buffer albedo after
     /// shading (see [`debug_views`]); `None` records nothing extra.
     pub debug: Option<VgShadeDebug<'a>>,
@@ -622,8 +601,6 @@ pub struct VgShade {
     dummy_view_remaps: wgpu::Buffer,
     /// Bound as the composed rows and part table while none are published.
     dummy_composed: (wgpu::Buffer, wgpu::Buffer),
-    dummy_rt_payload: wgpu::TextureView,
-    dummy_rt_depth: wgpu::TextureView,
 
     size: Option<Size>,
     pixel_program: Option<wgpu::Buffer>,
@@ -791,7 +768,7 @@ impl VgShade {
         // the coordinate spaces, the assets' lattices and the part table (0, 3, 5, 14), which only
         // placing a vertex reads.
         let mut e0 = vec![uniform_entry(1), storage_entry(10, false)];
-        e0.extend([2, 4, 6, 7, 8, 9, 11, 12, 13, 15].map(|b| storage_entry(b, true)));
+        e0.extend([2, 4, 6, 7, 8, 13, 15].map(|b| storage_entry(b, true)));
         let resolve_bgl0 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("VgShade resolve 0"),
             entries: &e0,
@@ -802,11 +779,9 @@ impl VgShade {
                 texture_entry(0, CS, UINT),
                 texture_entry(1, CS, DEPTH),
                 texture_entry(2, CS, DEPTH),
-                texture_entry(3, CS, UINT),
-                texture_entry(4, CS, UNFILTERABLE),
-                storage_texture_entry(5, wgpu::TextureFormat::Rg32Uint),
-                storage_texture_entry(6, wgpu::TextureFormat::R32Float),
-                storage_texture_entry(7, wgpu::TextureFormat::R32Uint),
+                storage_texture_entry(3, wgpu::TextureFormat::R32Uint),
+                storage_texture_entry(4, wgpu::TextureFormat::R32Float),
+                storage_texture_entry(5, wgpu::TextureFormat::R32Uint),
             ],
         });
         let resolve_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -928,26 +903,6 @@ impl VgShade {
             helio_frame_api::lighting::VIEW_REMAPS_BYTES,
             wgpu::BufferUsages::UNIFORM,
         );
-        let dummy = |label: &str, format: wgpu::TextureFormat| {
-            device
-                .create_texture(&wgpu::TextureDescriptor {
-                    label: Some(label),
-                    size: wgpu::Extent3d {
-                        width: 1,
-                        height: 1,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                    texture_binding_view_dimension: None,
-                })
-                .create_view(&wgpu::TextureViewDescriptor::default())
-        };
-
         Self {
             queue: queue.clone(),
             resolve_bgl0,
@@ -979,8 +934,6 @@ impl VgShade {
                     storage,
                 ),
             ),
-            dummy_rt_payload: dummy("VgShade no rt payload", wgpu::TextureFormat::Rg32Uint),
-            dummy_rt_depth: dummy("VgShade no rt depth", wgpu::TextureFormat::R32Float),
             debug: None,
             size: None,
             pixel_program: None,
@@ -1039,8 +992,8 @@ impl VgShade {
         inputs.composed.map_or(&self.dummy_composed.1, |c| c.1)
     }
 
-    /// The unified payload (`Rg32Uint`: id, a ray-traced hit's `bary_pack` or
-    /// [`cpu_ref::BARY_NONE`]) of the last encode.
+    /// The winning vis id of each pixel of the last encode (`R32Uint`,
+    /// [`INVALID`] where virtual geometry has none).
     pub fn payload_view(&self) -> Option<&wgpu::TextureView> {
         self.payload_view.as_ref()
     }
@@ -1050,8 +1003,8 @@ impl VgShade {
         self.source_tex.as_ref()
     }
 
-    /// The unified payload (`Rg32Uint`: id, a ray-traced hit's `bary_pack` or
-    /// [`cpu_ref::BARY_NONE`]) of the last encode.
+    /// The winning vis id of each pixel of the last encode (`R32Uint`,
+    /// [`INVALID`] where virtual geometry has none).
     pub fn payload_texture(&self) -> Option<&wgpu::Texture> {
         self.payload_tex.as_ref()
     }
@@ -1123,7 +1076,7 @@ impl VgShade {
         ];
         self.queue
             .write_buffer(&self.point_args, 0, bytemuck::cast_slice(&args));
-        let payload = tex("VgShade payload", wgpu::TextureFormat::Rg32Uint);
+        let payload = tex("VgShade payload", wgpu::TextureFormat::R32Uint);
         let depth = tex("VgShade resolved depth", wgpu::TextureFormat::R32Float);
         let source = tex("VgShade pixel source", wgpu::TextureFormat::R32Uint);
         self.payload_view = Some(payload.create_view(&Default::default()));
@@ -1228,18 +1181,6 @@ impl VgShade {
         if inputs.sw_keys.is_some() {
             flags |= FLAG_SW;
         }
-        if inputs.dense_keys.is_some() {
-            flags |= FLAG_DENSE;
-        }
-        if inputs.rt.is_some() {
-            flags |= FLAG_RT;
-        }
-        if inputs.dense_keys.is_some() && inputs.dense_mask.is_some() {
-            flags |= FLAG_DENSE_MASK;
-            if inputs.dense_merge {
-                flags |= FLAG_DENSE_MERGE;
-            }
-        }
         queue.write_buffer(
             &self.params,
             0,
@@ -1307,20 +1248,8 @@ impl VgShade {
                     resource: buf(inputs.sw_keys.unwrap_or(&self.dummy_keys)),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 9,
-                    resource: buf(inputs.dense_keys.unwrap_or(&self.dummy_keys)),
-                },
-                wgpu::BindGroupEntry {
                     binding: 10,
                     resource: buf(pixel_program),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 11,
-                    resource: buf(inputs.rt_visible.unwrap_or(&self.dummy_keys)),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 12,
-                    resource: buf(inputs.dense_mask.unwrap_or(&self.dummy_keys)),
                 },
                 wgpu::BindGroupEntry {
                     binding: 13,
@@ -1332,9 +1261,6 @@ impl VgShade {
                 },
             ],
         });
-        let (rt_payload, rt_depth) = inputs
-            .rt
-            .unwrap_or((&self.dummy_rt_payload, &self.dummy_rt_depth));
         let resolve1 = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("VgShade resolve 1"),
             layout: &self.resolve_bgl1,
@@ -1353,22 +1279,14 @@ impl VgShade {
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
-                    resource: res(rt_payload),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: res(rt_depth),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
                     resource: res(payload_view),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 6,
+                    binding: 4,
                     resource: res(depth_view),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 7,
+                    binding: 5,
                     resource: res(source_view),
                 },
             ],
@@ -1440,10 +1358,6 @@ impl VgShade {
                     wgpu::BindGroupEntry {
                         binding: 11,
                         resource: res(depth_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 12,
-                        resource: buf(inputs.rt_visible.unwrap_or(&self.dummy_keys)),
                     },
                     wgpu::BindGroupEntry {
                         binding: 13,
@@ -1660,8 +1574,7 @@ mod tests {
             let tile = matches!(
                 view,
                 helio_vg_format::debug_view::VgDebugView::SwOverdraw
-                    | helio_vg_format::debug_view::VgDebugView::DenseOverlap
-                    | helio_vg_format::debug_view::VgDebugView::DenseMask
+                    | helio_vg_format::debug_view::VgDebugView::SwTileTriangles
                     | helio_vg_format::debug_view::VgDebugView::VgMask
             );
             assert!(tile || source.contains(&case), "{case}");
@@ -1965,44 +1878,10 @@ mod tests {
         }
     }
 
-    /// The shader's constants are the twins', and no hit packs to the word that
-    /// says a pixel has none.
+    /// The shader's constants are the twins'.
     #[test]
     fn shared_constants_match_the_twins() {
-        for constant in [
-            format!("const VGS_POINT_TILE: u32 = {}u;", cpu_ref::POINT_TILE),
-            format!("const VGS_BARY_NONE: u32 = {:#x}u;", cpu_ref::BARY_NONE),
-        ] {
-            assert!(COMMON_WGSL.contains(&constant), "{constant}");
-        }
-        for b in [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.5, 0.5]] {
-            assert_ne!(cpu_ref::payload_bary(b), cpu_ref::BARY_NONE);
-        }
-    }
-
-    /// Payload precision: unorm16 packing round-trips within half a step, and
-    /// the world-space error that implies is far below a texel at any
-    /// realistic triangle size.
-    #[test]
-    fn bary_pack_precision() {
-        let half_step = 0.5 / 65535.0 + 1e-7;
-        let mut worst = 0.0f32;
-        for i in 0..=400u32 {
-            for j in 0..=(400 - i) {
-                let (u, v) = (i as f32 / 400.0, j as f32 / 400.0);
-                let b = cpu_ref::payload_unbary(cpu_ref::payload_bary([1.0 - u - v, u, v]));
-                worst = worst.max((b[1] - u).abs()).max((b[2] - v).abs());
-            }
-        }
-        assert!(worst <= half_step, "worst error {worst} > {half_step}");
-        // Edge cases the packing must keep exactly.
-        assert_eq!(cpu_ref::payload_bary([1.0, 0.0, 0.0]), 0);
-        assert_eq!(
-            cpu_ref::payload_unbary(helio_vg_format::bary_pack(1.0, 0.0))[1],
-            1.0
-        );
-        // 128-pixel-wide triangle, UV spanning 1.0: error in texels.
-        let texel_error = half_step * 128.0;
-        assert!(texel_error < 0.002, "{texel_error}");
+        let constant = format!("const VGS_POINT_TILE: u32 = {}u;", cpu_ref::POINT_TILE);
+        assert!(COMMON_WGSL.contains(&constant), "{constant}");
     }
 }

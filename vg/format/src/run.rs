@@ -53,7 +53,6 @@ pub struct VgRunNames {
     pub hiz_late: &'static str,
     pub cull_late: &'static str,
     pub raster_late: &'static str,
-    pub dense: &'static str,
     pub shade: &'static str,
 }
 
@@ -90,8 +89,6 @@ pub struct VgRun {
     /// for a run whose instances are already the result of a spatial query
     /// (few, every one a candidate): its cull seeds each instance.
     pub tree: Option<VgRunTree>,
-    /// Tier 3's frame data.
-    pub dense: &'static str,
     pub instances: VgInstanceSource,
     /// The run's per-instance contexts (`array<VgInstanceContext>`, [`crate::GpuVgInstanceContext`],
     /// indexed like the run's instances): a registry buffer the run's cull writes, one row an
@@ -118,7 +115,6 @@ impl VgRun {
             hiz_late: "VgHizLate",
             cull_late: "VgCullLate",
             raster_late: "VgRasterLate",
-            dense: "VgDense",
             shade: "VgShade",
         },
         inputs: "vg_cull_inputs",
@@ -134,7 +130,6 @@ impl VgRun {
             header: "vg_gcbvh_header",
             items: "vg_gcbvh_items",
         }),
-        dense: "vg_dense",
         instances: VgInstanceSource::Scene,
         instance_context: "vg_instance_context",
         instance_count: None,
@@ -153,7 +148,6 @@ impl VgRun {
             hiz_late: "VgHizLateSecondary",
             cull_late: "VgCullLateSecondary",
             raster_late: "VgRasterLateSecondary",
-            dense: "VgDenseSecondary",
             shade: "VgShadeSecondary",
         },
         inputs: "vg_secondary_cull_inputs",
@@ -165,7 +159,6 @@ impl VgRun {
         raster_early: "vg_secondary_raster_early",
         raster: "vg_secondary_raster",
         tree: None,
-        dense: "vg_secondary_dense",
         instances: VgInstanceSource::Registry {
             instances: "vg_secondary_instances",
             objects: "vg_secondary_objects",
@@ -179,9 +172,8 @@ impl VgRun {
     /// Instances an owner without a level object per instance publishes (stored
     /// foliage: plants in a packed file), drawn after the drawers before it,
     /// against the depth they left, where they stand: no tree (the producer
-    /// lists only what its own cull kept visible), no remaps, no chain clip, no
-    /// Tier 3, and no streaming of its own (it reads what the frame's run
-    /// streamed).
+    /// lists only what its own cull kept visible), no remaps, no chain clip, and
+    /// no streaming of its own (it reads what the frame's run streamed).
     pub const FOLIAGE: VgRun = VgRun {
         names: VgRunNames {
             inputs: "VgInputsFoliage",
@@ -191,7 +183,6 @@ impl VgRun {
             hiz_late: "VgHizLateFoliage",
             cull_late: "VgCullLateFoliage",
             raster_late: "VgRasterLateFoliage",
-            dense: "VgDenseFoliage",
             shade: "VgShadeFoliage",
         },
         inputs: "vg_foliage_cull_inputs",
@@ -203,7 +194,6 @@ impl VgRun {
         raster_early: "vg_foliage_raster_early",
         raster: "vg_foliage_raster",
         tree: None,
-        dense: "vg_foliage_dense",
         instances: VgInstanceSource::Registry {
             instances: "vg_foliage_instances",
             objects: "vg_foliage_objects",
@@ -216,7 +206,7 @@ impl VgRun {
 
     /// Whether the run's instances are published by a pass of the graph
     /// (registry buffers) rather than the scene's: such a run is a later run
-    /// (it streams nothing, has no Tier 3, registers no debug views of its own).
+    /// (it streams nothing, registers no debug views of its own).
     pub const fn registry(&self) -> bool {
         matches!(self.instances, VgInstanceSource::Registry { .. })
     }
@@ -362,7 +352,6 @@ mod tests {
             r.cull,
             r.raster_early,
             r.raster,
-            r.dense,
             r.instance_context,
             r.names.inputs,
             r.names.hiz_early,
@@ -371,7 +360,6 @@ mod tests {
             r.names.hiz_late,
             r.names.cull_late,
             r.names.raster_late,
-            r.names.dense,
             r.names.shade,
         ];
         if let Some(tree) = r.tree {

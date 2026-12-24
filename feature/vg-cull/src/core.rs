@@ -11,7 +11,7 @@ use helio_core::compile::Compiling;
 use helio_vg_format::{VgCullScope, VgMode};
 
 use crate::{
-    mode_bits, state, stats, FLAG_CURRENT_HIZ, FLAG_DENSE_MASK, FLAG_MASKED, FLAG_NO_ROOT_SHORTCUT,
+    mode_bits, state, stats, FLAG_CURRENT_HIZ, FLAG_MASKED, FLAG_NO_ROOT_SHORTCUT,
     FLAG_STATS, FLAG_SW_MASKED, FLAG_TWO_PHASE, MAX_BIN_CAPACITY,
 };
 
@@ -271,7 +271,10 @@ pub struct VgCullConfig {
     pub impostor_switch: helio_mesh_api::ImpostorSwitch,
     /// Screen-space error threshold in pixels.
     pub tau_px: f32,
-    /// Projected average triangle edge at or below which a cluster is SW.
+    /// A cluster none of whose triangle edges is longer than this on screen, in pixels, takes the
+    /// software raster (at most [`crate::SW_MAX_EDGE_PX`]).
+    /// Measured at 1920x1080 on an RTX 3060 over seven views: 4 draws them fastest, 0 (hardware only)
+    /// is 9% slower, 8 is 12%, 16 is 52% and 32 takes over twice as long (means over the views).
     pub sw_edge_px: f32,
     /// Overdraw valve: triangles per covered pixel one 16x16 tile may hold before
     /// the groups covering it are coarsened (0 turns the valve off). Per tile, never
@@ -347,7 +350,7 @@ impl Default for VgCullConfig {
         Self {
             impostor_switch: Default::default(),
             tau_px: 1.0,
-            sw_edge_px: 2.0,
+            sw_edge_px: 4.0,
             tile_density_limit: helio_vg_format::DEFAULT_TILE_DENSITY_LIMIT,
             prefetch_factor: 2.0,
             mode: VgMode::Auto,
@@ -380,21 +383,17 @@ impl Default for VgCullConfig {
 /// | `objects` (`"static_objects"`) | 240-byte (60-word) scene-join row; `transform` is read via `GpuVgInstance::object_row` |
 /// | `stream` | the eight `helio-vg-stream` buffers (pool, residency, nodes, group refs, headers, bases, quant, feedback); the cull appends page requests / touches straight into `feedback` |
 /// | `tree` | `helio-pass-vg-bvh` outputs (`vg_gcbvh_*`); `None` for a run that seeds its instances ([`VgCullConfig::seeds_instances`]) |
-/// | `dense_mask` | one `u32` per 16x16 tile, row-major, nonzero = dense last frame |
 #[derive(Clone, Copy)]
 pub struct VgCullInputs<'a> {
     pub instances: &'a wgpu::Buffer,
     pub objects: &'a wgpu::Buffer,
     pub stream: helio_vg_stream::VgStreamBuffers<'a>,
     pub tree: Option<VgCullTree<'a>>,
-    pub dense_mask: Option<&'a wgpu::Buffer>,
     /// The scene's `materials` table (`GpuMaterial` rows, 24 words). `Some` turns on
     /// alpha-mask routing; `None` is the opaque-only path with no material loads.
     pub materials: Option<&'a wgpu::Buffer>,
     /// Rows of `instances` (the traversal ignores BVH leaves beyond it).
     pub instance_count: u32,
-    /// Dense-mask grid `[tiles_x, tiles_y]`.
-    pub dense_tiles: [u32; 2],
     /// The most this frame can ask of the bins and queues.
     pub demand: VgCullDemand,
     /// Per `instances` row, the surface remap its pixels carry
@@ -625,7 +624,6 @@ impl VgCullBuffers {
 struct GpuParams {
     screen_width: u32,
     screen_height: u32,
-    hiz_mip_count: u32,
     mode: u32,
     tau_px: f32,
     sw_edge_px: f32,
@@ -636,8 +634,6 @@ struct GpuParams {
     hist_base: u32,
     ro_tile_base: u32,
     flags: u32,
-    dense_tiles_x: u32,
-    dense_tiles_y: u32,
     max_groups: u32,
     tile_limit: f32,
     prefetch_k: f32,
@@ -786,7 +782,6 @@ pub struct VgCullCore {
     bg1: wgpu::BindGroup,
     params_buf: wgpu::Buffer,
     round_buf: wgpu::Buffer,
-    sampler: wgpu::Sampler,
     dummy_view: wgpu::TextureView,
     dummy_buf: wgpu::Buffer,
     /// Bound as `vg_composed_objects` of a run without composed instances (one
@@ -847,10 +842,6 @@ fn storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
-pub fn mip_levels(w: u32, h: u32) -> u32 {
-    (u32::BITS - w.max(h).max(1).leading_zeros()).max(1)
-}
-
 impl VgCullCore {
     pub fn new(device: &wgpu::Device, config: VgCullConfig) -> Self {
         let source = crate::shader_source();
@@ -874,8 +865,8 @@ impl VgCullCore {
             entries0.push(storage_entry(b, true));
         }
         entries0.push(storage_entry(11, false));
-        // 12..=15 gcbvh nodes/header/items, dense mask.
-        for b in 12..=15 {
+        // 12..=14 gcbvh nodes/header/items.
+        for b in 12..=14 {
             entries0.push(storage_entry(b, true));
         }
         entries0.push(wgpu::BindGroupLayoutEntry {
@@ -886,12 +877,6 @@ impl VgCullCore {
                 view_dimension: wgpu::TextureViewDimension::D2,
                 multisampled: false,
             },
-            count: None,
-        });
-        entries0.push(wgpu::BindGroupLayoutEntry {
-            binding: 17,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
             count: None,
         });
         // 18..=20 state, queues, visible; 21 the read-only history copy; 22
@@ -1035,13 +1020,6 @@ impl VgCullCore {
                 }),
             }],
         });
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("VgCull HiZ Sampler"),
-            mag_filter: wgpu::FilterMode::Nearest,
-            min_filter: wgpu::FilterMode::Nearest,
-            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
-            ..Default::default()
-        });
         let dummy_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("VgCull Dummy HiZ"),
             size: wgpu::Extent3d {
@@ -1113,7 +1091,6 @@ impl VgCullCore {
             bg1,
             params_buf,
             round_buf,
-            sampler,
             dummy_view,
             dummy_buf,
             dummy_objects,
@@ -1419,8 +1396,8 @@ impl VgCullCore {
             self.bind_cache = [None, None];
         }
         let tiles = [
-            frame.width.max(1).div_ceil(crate::DENSE_TILE),
-            frame.height.max(1).div_ceil(crate::DENSE_TILE),
+            frame.width.max(1).div_ceil(crate::TILE_SIZE),
+            frame.height.max(1).div_ceil(crate::TILE_SIZE),
         ];
         if tiles != self.buffers.tiles {
             self.buffers = Arc::new(self.buffers.with_tiles(device, tiles));
@@ -1466,9 +1443,6 @@ impl VgCullCore {
         if two_phase {
             flags |= FLAG_TWO_PHASE;
         }
-        if inputs.dense_mask.is_some() {
-            flags |= FLAG_DENSE_MASK;
-        }
         if self.config.stats {
             flags |= FLAG_STATS;
         }
@@ -1493,7 +1467,6 @@ impl VgCullCore {
         let params = GpuParams {
             screen_width: self.size.0,
             screen_height: self.size.1,
-            hiz_mip_count: mip_levels(self.size.0, self.size.1),
             mode: mode_bits(self.config.mode),
             tau_px: self.config.tau_px,
             sw_edge_px: self.config.sw_edge_px,
@@ -1504,8 +1477,6 @@ impl VgCullCore {
             hist_base: state::HISTORY,
             ro_tile_base: b.history_words,
             flags,
-            dense_tiles_x: inputs.dense_tiles[0].max(1),
-            dense_tiles_y: inputs.dense_tiles[1].max(1),
             max_groups: self.config.max_groups.max(1),
             tile_limit: self.config.tile_density_limit.max(0.0),
             prefetch_k: self.config.prefetch_factor.max(1.0),
@@ -1577,9 +1548,9 @@ impl VgCullCore {
 
     /// [`Self::record_phase`] with the second pyramid of a run that culls two-pass over this
     /// frame's depth ([`VgCullConfig::two_pass_over_current_hiz`]). For such a run `hiz` is the
-    /// depth the drawers before it left (phase 0) and the pyramid of its own phase-0 depth
-    /// (phase 1); `aux` is last frame's pyramid (phase 0) and the depth the drawers before it
-    /// left (phase 1). `aux` is ignored by any other run.
+    /// depth the drawers before it left (phase 0) and that depth with its own phase 0 over it
+    /// (phase 1); `aux` is last frame's pyramid, read in phase 0. `aux` is ignored by any other
+    /// run.
     #[allow(clippy::too_many_arguments)] // One more than `record_phase`, which the tests call.
     pub fn record_phase_over(
         &mut self,
@@ -1627,10 +1598,9 @@ impl VgCullCore {
         // This frame's Hi-Z (`current_hiz`) is valid whenever it is there.
         let hiz_valid = hiz.is_some()
             && (self.config.current_hiz || (two_phase && (phase == 1 || self.frame >= 2)));
-        // The second pyramid: last frame's in the early phase (none on the first frame), this
-        // frame's depth before the run in the late one.
-        let aux = aux.filter(|_| self.config.current_hiz && two_phase);
-        let aux_valid = aux.is_some() && (phase == 1 || self.frame >= 2);
+        // The second pyramid: last frame's in the early phase (none on the first frame).
+        let aux = aux.filter(|_| self.config.current_hiz && two_phase && phase == 0);
+        let aux_valid = aux.is_some() && self.frame >= 2;
 
         let block = u64::from(phase) * ROUND_STRIDE;
         queue.write_buffer(
@@ -1766,7 +1736,6 @@ impl VgCullCore {
         slot: usize,
         b: &VgCullBuffers,
     ) -> wgpu::BindGroup {
-        let dense = i.dense_mask.unwrap_or(&self.dummy_buf);
         let materials = i.materials.unwrap_or(&self.dummy_buf);
         let mut bufs: Vec<&wgpu::Buffer> = vec![camera, &self.params_buf, i.instances, i.objects];
         bufs.extend(i.stream.as_array());
@@ -1779,7 +1748,6 @@ impl VgCullCore {
             tree.nodes,
             tree.header,
             tree.items,
-            dense,
             &b.state,
             &b.queues,
             &b.visible,
@@ -1799,9 +1767,9 @@ impl VgCullCore {
         let view = hiz.unwrap_or(&self.dummy_view);
         let aux_view = aux.unwrap_or(&self.dummy_view);
         let mut entries: Vec<wgpu::BindGroupEntry<'_>> = Vec::new();
-        // bufs[0..12] = bindings 0..=11, bufs[12..16] = 12..=15, then texture (16),
-        // sampler (17), then bufs[16..20] = 18..=21.
-        for (n, buf) in bufs.iter().enumerate().take(16) {
+        // bufs[0..15] = bindings 0..=14, then the pyramid (16), then
+        // bufs[15..] = 18..=26.
+        for (n, buf) in bufs.iter().enumerate().take(15) {
             entries.push(wgpu::BindGroupEntry {
                 binding: n as u32,
                 resource: buf.as_entire_binding(),
@@ -1811,36 +1779,12 @@ impl VgCullCore {
             binding: 16,
             resource: wgpu::BindingResource::TextureView(view),
         });
-        entries.push(wgpu::BindGroupEntry {
-            binding: 17,
-            resource: wgpu::BindingResource::Sampler(&self.sampler),
-        });
-        for (n, buf) in bufs.iter().enumerate().skip(16).take(4) {
+        for (n, buf) in bufs.iter().enumerate().skip(15) {
             entries.push(wgpu::BindGroupEntry {
-                binding: n as u32 + 2,
+                binding: n as u32 + 3,
                 resource: buf.as_entire_binding(),
             });
         }
-        entries.push(wgpu::BindGroupEntry {
-            binding: 22,
-            resource: bufs[20].as_entire_binding(),
-        });
-        entries.push(wgpu::BindGroupEntry {
-            binding: 23,
-            resource: bufs[21].as_entire_binding(),
-        });
-        entries.push(wgpu::BindGroupEntry {
-            binding: 24,
-            resource: bufs[22].as_entire_binding(),
-        });
-        entries.push(wgpu::BindGroupEntry {
-            binding: 25,
-            resource: bufs[23].as_entire_binding(),
-        });
-        entries.push(wgpu::BindGroupEntry {
-            binding: 26,
-            resource: bufs[24].as_entire_binding(),
-        });
         entries.push(wgpu::BindGroupEntry {
             binding: 27,
             resource: wgpu::BindingResource::TextureView(aux_view),
