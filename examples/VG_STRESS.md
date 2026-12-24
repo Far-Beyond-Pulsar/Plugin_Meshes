@@ -238,7 +238,7 @@ Escape releases it (or exits when already released).
 | `F4` | VG cluster ID |
 | `F5` | VG LOD level (cluster coarseness heat ramp) |
 | `F6` | VG projected triangle size (pixels per triangle) |
-| `F7` | VG raster tier (HW / micro-SW / dense / ray traced) |
+| `F7` | VG raster tier (HW / micro-SW) |
 | `F8` | VG page residency and streaming pressure |
 | `F9` | VG projected error versus tau |
 | `1`–`9` | Albedo, normals, roughness, metallic, AO, emissive, shadows, direct lighting, indirect lighting |
@@ -249,7 +249,7 @@ Escape releases it (or exits when already released).
 Pressing the active view's shortcut again returns to normal rendering. The
 catalogue comes from the active render graph, including device-dependent
 passes. The remaining Virtual Geometry views (detail vs root, software overdraw,
-dense-tile overlap and mask, culling survival, instance ID, barycentrics, vis
+software triangles per tile, culling survival, instance ID, barycentrics, vis
 normal, material bin, classic-vs-VG mask) are reached with `[` / `]`; the whole
 category is registered by `helio-pass-vg-shade` under "Virtual Geometry".
 VG views colour VG surfaces (the tile views cover the whole frame); classic
@@ -265,7 +265,7 @@ sample of emitted triangles across both culling phases. It excludes classic
 architecture/preview triangles and shadow work; it is not a whole-frame count.
 
 The title also carries the cull's stats line (selected triangles, emitted/tested
-clusters, HW/SW/dense split, frustum/occlusion/backface/error culls and overflow
+clusters, HW/SW split, frustum/occlusion/backface/error culls and overflow
 counters), read from the same asynchronous readback, so it adds no GPU stall.
 
 Selection is per cluster: a group is refined when its projected error exceeds
@@ -281,8 +281,7 @@ Three bounded mechanisms sit around that one rule, all in `VirtualGeometrySettin
 - `tile_density_limit` (default 16 triangles per covered pixel,
   `helio_vg_format::DEFAULT_TILE_DENSITY_LIMIT`; 0 = off): an overdraw safety
   valve that coarsens only the 16x16 tiles above the limit, at most 32x
-  (`TILE_SCALE_MAX`), with a dead band; a tile resolved as dense gets the same
-  law, and a tile whose density jumps across the whole band when one group
+  (`TILE_SCALE_MAX`), with a dead band; a tile whose density jumps across the whole band when one group
   swaps (a cliff in the cut) parks at the coarse side until its content
   changes. It also gates the hierarchy walk: a node stops the descent under
   `tau * tile_scale_min` (the smallest scale over its tiles), so a distant
@@ -453,17 +452,17 @@ stats file, frame count, `selected_triangles` and total `gpu_ms`. A shot
 list entry that is a camera path writes a numbered sequence in `<name>/`.
 
 Comparing two captures (no window or GPU) prints, per shot, the selected
-triangles, tier cluster counts, dense tiles, resident pool MB and total GPU ms
+triangles, tier cluster counts, resident pool MB and total GPU ms
 with the change in percent, and lists shots present in only one of them:
 
 ```powershell
 cargo run -p meshes-examples --features vg-stress --bin vg_stress --release -- --capture-diff before after
 ```
 
-`vg_stress_shots/vg_runtime.json` is the fixed list of the VG runtime work: 23
+`vg_stress_shots/vg_runtime.json` is the fixed list of the VG runtime work: 21
 shots (hero close-ups with triangle views, among them the green dragon close-up
-reported as blotchy in Pulsar-Native#1651, the forest crowd with tier and
-dense views, a normal overview, and the page residency (107) and error vs tau
+reported as blotchy in Pulsar-Native#1651, the forest crowd with tier
+views, a normal overview, and the page residency (107) and error vs tau
 (109) views of the overview and the forest at tau 1.0 and 0.25). Run it before
 and after a change that touches the cut or the cooked errors and diff the
 stats JSON and the images.
@@ -531,7 +530,6 @@ edge), and no cluster is dropped.
 | Shot | Selected tris | Tiles covered / at cap / parked | Density p99, max (tris/px) | GPU ms |
 |---|---|---|---|---|
 | `crowd-forest` | 35.2 M | 1724 / 1077 / 0 | 317, 415 | 11.8 |
-| `crowd-forest-dense-peel` | 40.5 M | 1724 / 1077 / 0 | 484, 791 | 168 |
 | `error-forest-tau1p0` | 35.3 M | 1724 / 1077 / 0 | 317, 416 | 11.8 |
 | `error-forest-tau0p25` | 62.2 M | 1733 / 1125 / 0 | 965, 1402 | 17.3 |
 | `forest-ground` | 15.6 M | 1322 / 689 / 66 | 249, 349 | 8.0 |
@@ -539,126 +537,36 @@ edge), and no cluster is dropped.
 | `forest-peaks` | 7.5 M | 1733 / 666 / 702 | 138, 302 | 6.2 |
 | `forest-valley` | 14.2 M | 2278 / 889 / 472 | 163, 320 | 8.2 |
 
-The check found two regressions, both fixed (#1642). The dense-tile
-classifier gave its 512 slots to whichever tiles reached its counter first, a
-different set every frame, and the valve exempted dense tiles, so 645 to 737
-tiles of the dense shots flapped; with the mask held still the 512 exempt
-tiles relaxed to full detail (145 M triangles, 590 k clusters dropped), so
-dense tiles now get the valve's law (96 M to 40.5 M triangles, 240 to 168 ms on
-`crowd-forest-dense-peel`). And on the forest scene 17 to 303 tiles per shot
-cycled across cliffs in the cut, where one group swapping moves a tile's
+The check found a regression, since fixed (#1642): on the forest scene 17 to 303
+tiles per shot cycled across cliffs in the cut, where one group swapping moves a tile's
 density across the whole band; those tiles now park. What the check also
 shows: on about 60 % of the covered forest tiles the valve sits at its 32x
 cap with 140 to 960 triangles per covered pixel (p99), so the cap, not the
 limit, bounds aggregate foliage there.
 
-## Tier 3 measurements (dense tiles)
+## Raster measurements on dense tiles
 
-Per-kernel GPU timestamps: with `HELIO_VG_PROFILE=1` (or capture mode) every
-`VgDense` kernel is its own GPU scope (`vg_dense compact`, `make_args`,
-`bin (count|scan|fill)`, `peel`, `peel masked`, `collect`, `mask_union`,
-`footprint_args`, `footprint`, `vg_dense_rt compact|args|trace`). They appear in
-`gpu_ms` of every capture stats JSON; with profiling off nothing is recorded. The
-stats JSON also carries `vg.tier3` (frames per backend, dense tiles, list sizes,
-TLAS rebuilds/reuses, CPU microseconds of the RT preparation) and
-`tile_density` (distribution of the Tier 2 per-tile triangle / hit counters, read
-back once per shot).
-
-Shots: `tier3-off` (ForceHwRaster), `tier3-tier2` (Auto, Tier 3 disabled: the
-baseline for Tier 3), `tier3-on-peel` (ForceNonRtFallback), `tier3-on-rt` (Auto
-with ray queries), plus `-dense-overlap` views. Run one density at a time:
+`tile_density` in every stats JSON is the distribution of the software raster's
+per-tile triangle and hit counters, read back once per shot. The `raster-hw`
+(every cluster through the hardware raster) and `raster-auto` shots are the same
+forest view, with a `-sw-triangles` view each. Run one density at a time:
 
 ```powershell
 $env:VG_STRESS_DENSITY = '3'; $env:VG_STRESS_PAGE_MB = '2048'
-$env:VG_STRESS_CAPTURE = 'out'; $env:VG_STRESS_CAPTURE_ONLY = 'tier3-tier2,tier3-on-rt'
+$env:VG_STRESS_CAPTURE = 'out'; $env:VG_STRESS_CAPTURE_ONLY = 'raster-hw,raster-auto'
 $env:HELIO_VG_PROFILE = '1'; cargo run -p meshes-examples --features vg-stress --bin vg_stress --release
 ```
 
-The fixed shot list and its use are described under "Capture mode" above.
-
-Tier 3 is opt-in for this demo: set `VG_STRESS_TIER3=1` to run its ray-traced
-dense-tile backend when hardware and proxy residency allow it. The “Ray Trace vs
-Raster” debug view only shows which path produced each pixel; it does not enable
-Tier 3.
-
-In RT mode, the resolved dense-tile mask replaces raster visibility for those
-tiles. Culling diverts clusters wholly contained by the mask out of the raster
-bins; clusters crossing tile boundaries remain rasterized outside the mask.
-Candidate collection includes HW, SW, and dense bins so the TLAS covers all
-visible opaque VG geometry touching the tiles. Candidate readback and TLAS
-limits are currently 16,384 instances; overflow or incomplete proxy coverage
-falls back to the non-RT dense path. Alpha-masked materials are not represented
-by RT proxies yet; replacement mode currently resolves the proxy's geometric
-surface without its alpha texture.
-
-Dense-tile sensitivity is the `dense_sensitivity` setting (default 1, 0.125 to 8):
-it divides both dense thresholds, so tiles qualify sooner; `2` uses 32 triangles
-and 32 hits. The classifier also reads the cull's per-tile triangle estimate,
-which includes hardware-class clusters, so a tile can go dense without the
-software raster having counted it. Calibration overrides (read when the raster is
-created): `HELIO_VG_DENSE_TRI` (base triangles per tile, default 64),
-`HELIO_VG_DENSE_HIT` (base depth-passing hits per tile, default 64),
-`HELIO_VG_DENSE_LATCH` (frames a tile stays dense, default 8) and
-`HELIO_VG_DENSE_MAX_TILES` (qualifying tiles per frame, default 512; the
-thresholds are scaled by sensitivity too). When more tiles qualify than fit,
-the tiles dense last frame keep their slots and only free slots go to new ones,
-so a still camera keeps one mask (#1642).
 `VG_STRESS_PAGE_MB` sets the page-pool budget. `VG_STRESS_TILE_DENSITY=<n>` sets the
 overdraw valve's limit (triangles per covered pixel per 16x16 tile, 0 = off).
 
-```powershell
-$env:VG_STRESS_TIER3 = '1'
-cargo run -p meshes-examples --features vg-stress --bin vg_stress --release
-```
-
-### What the 93 ms was (forest shot, RTX 4090, 1600x900, density 1)
-
-| VgDense kernel (ms) | before | after, depth peel | after, ray traced |
-|---|---|---|---|
-| `peel` (opaque) | 31.64 | 0.79 | - |
-| `peel masked` | 62.80 | - (masked clusters stay on Tier 2) | - |
-| `bin` count / scan / fill | 0.14 / 0.06 / 0.31 | 0.012 / 0.045 / 0.015 | - |
-| `compact`, `make_args` | ~0.01 | 0.025, 0.007 | 0.008, 0.007 |
-| `mask_union`, `footprint(_args)` | ~0.03 | 0.007, 0.031, 0.007 | 0.006, 0.010, 0.006 |
-| `collect` | 0.054 | - | 0.012 |
-| `vg_dense_rt compact/args/trace` | - | - | 0.008 / 0.006 / 0.043 |
-| **VgDense total** | **95.0** | **0.96** | **0.15** |
-
-Root cause: not the binning, not atomics, not the readback. Tier 3 *replaced*
-every Tier 1/2 pixel inside a dense tile, so each tile's list held every cluster
-whose bounding sphere touched it (about 2,500 per tile, 8,265 at most; 478k list
-entries over 193 tiles) although only about 41 triangles per tile (opaque) and
-3,200 (masked) were real. A tile is one workgroup that re-streams its whole
-cluster list once per peel layer, so the pass lasted as long as the slowest
-tile (about 30 ms opaque, 60 ms for the masked pipeline, which also re-scanned
-the list serially). The fix is structural: Tier 3 now *adds* only the clusters
-the cull diverted to the dense bin (about 8 per tile) and `vis_resolve` takes the
-nearest of that and the Tier 1/2 pixel (`FLAG_DENSE_MERGE`), so alpha-masked
-leaves never enter Tier 3.
-
-### Does Tier 3 beat Tier 2? (measured)
-
-Tier 2 only (`tier3-tier2`), contended GPU (another process was using the card
-during these runs, so absolute times are about 2x the quiet ones; compare within a
-row): density 1: 12.6 ms for 6.2 M selected triangles, density 3: 26.7 ms for
-23.6 M, density 8: 40.3 ms for 40.2 M. The Tier 2 per-tile counters never exceed
-2,386 triangles (9.3 per pixel) or 429 depth-passing hits (1.7 per pixel) per tile,
-p99 1,257 triangles. Tier 2 resolves that at about 3 G triangles/s: a 2,386-triangle
-tile costs about 0.75 us of whole-GPU time. The depth peel costs about 4 us per
-tile on the diverted clusters alone (0.79 ms for 193 tiles on a quiet GPU), the ray
-trace about 0.2 us per tile plus 0.1 ms fixed. There is no crossover for the peel at
-any measured density on this GPU (Tier 2 uses 64-bit atomics, so overlap costs it
-nothing extra); the ray trace only breaks even above roughly 2.5 triangles per pixel
-across 100+ tiles, and at density 3 or more it never became ready with the default
-512 MiB pool because the cull's own demand holds every page slot (proxy pages are
-the lowest priority and the pool will not evict recently used pages). With a 2 GiB
-pool it did, and was not faster than Tier 2 (28.9 vs 25.9 ms contended). Hence the
-policy: Tier 3 stays opt-in; in `Auto` the peel runs only where Tier 2 is the tiled
-no-int64 fallback (its lists overflow), and the ray trace only when it is ready.
-Enabled but with nothing dense, `VgDense` costs 0.016 ms (a probe every 4th frame).
-
-`tier3-on-rt` reports `frames_rt` in the hundreds; RT and depth-peel images were
-bit-identical on the forest shot and differ from Tier 2 only on 0.0135% of pixels.
+There used to be a third tier for tiles many triangles deep (a depth peel, or ray
+queries against proxies). It never beat the software raster at any density measured
+on an RTX 4090 (up to 2,386 triangles a tile, 9.3 per pixel, about 0.75 us of GPU
+time a tile; the peel took about 4 us a tile, and the ray trace was 28.9 ms against
+25.9 ms at density 3), so it was off by default and has been deleted. 64-bit atomics
+make overlap cost the software raster nothing extra; the overdraw valve bounds the
+rest.
 
 ## Instance-scale benchmark (`VG_STRESS_INSTANCES`)
 
@@ -666,8 +574,8 @@ N instances of ONE asset (default the Thai statue, `VG_STRESS_BENCH_ASSET=thai|l
 in a seeded jittered grid with varied yaw and scale (spacing `VG_STRESS_BENCH_SPACING`,
 default 3.2 m) over a classic ground plane, nothing else. The scene is built by the normal
 loader from the cooked caches (run `cargo run -p meshes-examples --features vg-stress --bin vg_stress --release -- --prepare` once); textures are skipped.
-One process per N; it renders six fixed camera cases offscreen (no window) and exits. Tier 3
-stays off. A private-memory guard stops the process at `VG_STRESS_BENCH_MEM_GB` (default 14).
+One process per N; it renders six fixed camera cases offscreen (no window) and exits.
+A private-memory guard stops the process at `VG_STRESS_BENCH_MEM_GB` (default 14).
 
 ```powershell
 cd D:\GitHub\Pulsar-Native\crates\renderer\helio
@@ -700,7 +608,7 @@ interest: `gpu_ms` (per pass, mean of the last 30 frames, `TOTAL`), `vg` (`selec
 skip / refit / rebuild during the shot), `derivation` (calls, rebuilds), `memory`, `gpu_bytes`
 (`static_objects` rows x 252 B, derivation buffers, BVH scratch, per instance).
 
-### Results (RTX 4090, 1600x900, Thai statue, Tier 3 off; GPU CONTENDED)
+### Results (RTX 4090, 1600x900, Thai statue; GPU CONTENDED)
 
 Another vg_stress process (the user's own interactive window) held the GPU at 97-99% for the
 whole session, so `TOTAL` swings by several ms between runs (Atmosphere, VolumetricFog and Lens
@@ -819,6 +727,26 @@ shading, forward))`, nothing else:
 more selected triangles at the same tau than with revisions 9 to 11, because the
 error ladder is steeper; the per-tile valve (`tile_density_limit`) bounds the
 overdraw.
+
+### Cook revision 18: small solid pieces are surfaces
+
+A mesh put together from small solid pieces (boxes, bolts, pebbles) was thinned
+like a canopy, so it kept every triangle until it was small on screen. A piece that
+simplifies within the error limit is now simplified as a surface, and only what does
+not is thinned. The error is still a proven bound; it is now proven from all the
+triangles a triangle lies over at once (`cover` in `vg/build/src/deviation.rs`).
+Cook time on 4 cores, and the triangles of the cut at an error of 0.0005 of the
+mesh's half length:
+
+| Mesh | Triangles | Revision 17 | Revision 18 | Cut, 17 | Cut, 18 |
+|---|---|---|---|---|---|
+| 256 boxes | 110.6k | 0.7 s | 1.9 s | 110,592 | 3,458 |
+| boxes, mixed sizes | 51.8k | 0.4 s | 1.1 s | 51,840 | 1,622 |
+| knot | 57.6k | 3.2 s | 1.5 s | 24,868 | 24,868 |
+| armadillo | 100k | 3.1 s | 2.3 s | 99,976 | 99,976 |
+| dragon | 250k | 7.1 s | 5.0 s | 249,882 | 249,882 |
+| smooth statue | 1.0M | 26.6 s | 22.8 s | 150,638 | 150,638 |
+| leaf cards on a trunk | 36.8k | 1.3 s | 1.5 s | 36,800 | 36,800 |
 
 ### Per-cluster cut and per-tile overdraw valve (replaces the screen-wide density solve)
 

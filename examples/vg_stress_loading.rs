@@ -958,12 +958,14 @@ fn lod_report(cache: &Path, asset: &str, parts: &[VgPart], tau: f32) -> Vec<Stri
         let Some(pages) = pages else { continue };
         let slots: Vec<_> = (0..reader.header.asset.page_count).map(Some).collect();
         let lookup = |p: u32, l: u32| pages[p as usize][l as usize];
+        let bounds = |p: u32, l: u32| reader.page(p).and_then(|page| page.cluster_bounds(l)).expect("parsed above");
         let ref_asset = RefAsset {
             root_node: reader.header.asset.root_node,
             nodes: &reader.nodes,
             group_refs: &reader.group_refs,
             page_slot: &slots,
             cluster: &lookup,
+            bounds: &bounds,
         };
         let inst = RefInstance {
             matrix: part.meta.transform,
@@ -1566,12 +1568,14 @@ mod tests {
                     .collect();
                 let slots: Vec<_> = (0..reader.header.asset.page_count).map(Some).collect();
                 let lookup = |p: u32, l: u32| pages[p as usize][l as usize];
+        let bounds = |p: u32, l: u32| reader.page(p).and_then(|page| page.cluster_bounds(l)).expect("parsed above");
                 let ref_asset = RefAsset {
                     root_node: reader.header.asset.root_node,
                     nodes: &reader.nodes,
                     group_refs: &reader.group_refs,
                     page_slot: &slots,
                     cluster: &lookup,
+            bounds: &bounds,
                 };
                 let mut lo = glam::Vec3::splat(f32::INFINITY);
                 let mut hi = glam::Vec3::splat(f32::NEG_INFINITY);

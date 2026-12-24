@@ -1,6 +1,6 @@
 //! Headless GPU test of the whole raster: Tier 1 vis buffer, Tier 2 (64-bit
 //! atomic kernel when the device has it, and the tiled fallback), tile
-//! counters and classification, against the CPU reference. Skips (passes)
+//! counters, against the CPU reference. Skips (passes)
 //! when no adapter/device can be created.
 
 use glam::{Mat4, Vec3};
@@ -318,26 +318,27 @@ struct Output {
     keys: Vec<u64>,
     tile_counters: Vec<u32>,
     stats: Vec<u32>,
-    mask: Vec<u32>,
-    dense_args: Vec<u32>,
     fallback: bool,
+    /// The late cull's pyramid over [`FRAME_DEPTH`]: its base and its one-texel top.
+    hiz: Vec<f32>,
+    hiz_top: f32,
 }
 
-fn run(g: &Gpu, s: &Scene, force_fallback: bool, thresholds: (u32, u32)) -> Output {
-    run_counting(g, s, force_fallback, thresholds, true)
+/// The depth the frame's other drawers left everywhere: behind the clusters.
+const FRAME_DEPTH: f32 = 0.04;
+
+fn run(g: &Gpu, s: &Scene, force_fallback: bool) -> Output {
+    run_counting(g, s, force_fallback, true)
 }
 
 fn run_counting(
     g: &Gpu,
     s: &Scene,
     force_fallback: bool,
-    thresholds: (u32, u32),
     count_tiles: bool,
 ) -> Output {
     let cfg = VgRasterConfig {
         force_tile_fallback: force_fallback,
-        dense_tri_threshold: thresholds.0,
-        dense_hit_threshold: thresholds.1,
         count_tiles,
         ..Default::default()
     };
@@ -368,6 +369,63 @@ fn run_counting(
     };
     let mut enc = g.device.create_command_encoder(&Default::default());
     raster.encode(&g.device, &g.queue, &mut enc, &mut targets, &inputs);
+
+    let texture = |format, mips, usage| {
+        g.device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+            mip_level_count: mips,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: usage | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        })
+    };
+    let frame_depth = texture(wgpu::TextureFormat::Depth32Float, 1, wgpu::TextureUsages::RENDER_ATTACHMENT);
+    let frame_depth = frame_depth.create_view(&Default::default());
+    enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+            view: &frame_depth,
+            depth_ops: Some(wgpu::Operations {
+                load: wgpu::LoadOp::Clear(FRAME_DEPTH),
+                store: wgpu::StoreOp::Store,
+            }),
+            stencil_ops: None,
+        }),
+        ..Default::default()
+    });
+    let hiz = texture(
+        wgpu::TextureFormat::R32Float,
+        W.ilog2() + 1,
+        wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
+    );
+    VgHizPass::late(&g.device, &helio_vg_format::VgRun::DIRECT).record(
+        &g.device,
+        &mut helio_core::CommandRecorder::from_encoder(&mut enc),
+        &hiz,
+        &frame_depth,
+        Some((&targets.depth_view, &targets.sw_keys)),
+        W,
+        H,
+    );
+    let top = g.device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 4,
+        usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    enc.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            mip_level: W.ilog2(),
+            ..hiz.as_image_copy()
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &top,
+            layout: Default::default(),
+        },
+        wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+    );
     g.queue.submit([enc.finish()]);
 
     let tiles = (targets.tiles_x * targets.tiles_y) as u64;
@@ -383,11 +441,29 @@ fn run_counting(
         keys: bytemuck::cast_slice(&read_buffer(g, &targets.sw_keys, (W * H * 8) as u64)).to_vec(),
         tile_counters: u32s(&targets.tile_counters, tiles * 2),
         stats: u32s(&targets.stats, stat::COUNT as u64),
-        // This frame's mask is "last frame" after the encode swap.
-        mask: u32s(targets.dense_mask_last_frame(), tiles),
-        dense_args: u32s(&targets.dense_args, 4),
         fallback: raster.uses_tile_fallback(),
+        hiz: read_texture(g, &hiz, wgpu::TextureAspect::All)
+            .into_iter()
+            .map(f32::from_bits)
+            .collect(),
+        hiz_top: f32::from_bits(u32s(&top, 1)[0]),
     }
+}
+
+/// The late cull hides what is behind anything drawn so far: the frame's other drawers, the
+/// hardware raster and the compute raster, whichever is nearest at a pixel.
+fn check_hiz(o: &Output) {
+    let mut nearest_is = [0u32; 3];
+    for i in 0..(W * H) as usize {
+        let sw = f32::from_bits((o.keys[i] >> 32) as u32);
+        let from = [FRAME_DEPTH, o.depth[i], sw];
+        let nearest = from.into_iter().fold(0.0, f32::max);
+        assert_eq!(o.hiz[i], nearest, "pixel {i}: {from:?}");
+        nearest_is[from.iter().position(|d| *d == nearest).unwrap()] += 1;
+    }
+    assert!(nearest_is.iter().all(|n| *n > 0), "{nearest_is:?}");
+    let farthest = o.hiz.iter().copied().fold(f32::INFINITY, f32::min);
+    assert_eq!(o.hiz_top, farthest, "a level holds the farthest of the texels under it");
 }
 
 fn check_tier1(s: &Scene, o: &Output) {
@@ -485,26 +561,6 @@ fn check_tier2(s: &Scene, o: &Output) {
     assert!(gh.abs_diff(rh) * 50 <= rh.max(1), "hits {gh} vs {rh}");
 }
 
-fn check_classify(o: &Output, thresholds: (u32, u32)) {
-    let want = reference::classify(
-        &o.tile_counters,
-        &vec![0; o.mask.len()],
-        thresholds.0,
-        thresholds.1,
-        0.5,
-    );
-    assert_eq!(o.mask, want, "dense mask");
-    let count = want.iter().sum::<u32>();
-    assert!(
-        count > 0 && (count as usize) < want.len(),
-        "test thresholds should split the tiles: {count}"
-    );
-    assert_eq!(o.dense_args[3], count);
-    assert_eq!(o.dense_args[0], count.min(65535));
-    assert_eq!(o.dense_args[1], 1);
-    assert_eq!(o.dense_args[2], 1);
-}
-
 #[test]
 fn raster_matches_reference() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -513,21 +569,19 @@ fn raster_matches_reference() {
         return;
     };
     let s = scene();
-    // Hits per tile where B and C overlap are ~2x256; A-only tiles ~256.
-    let thr = (u32::MAX, 300);
 
-    let fallback = run(&g, &s, true, thr);
+    let fallback = run(&g, &s, true);
     assert!(fallback.fallback);
     check_tier1(&s, &fallback);
     check_tier2(&s, &fallback);
-    check_classify(&fallback, thr);
+    check_hiz(&fallback);
 
     if g.int64 {
-        let atomic = run(&g, &s, false, thr);
+        let atomic = run(&g, &s, false);
         assert!(!atomic.fallback);
         check_tier1(&s, &atomic);
         check_tier2(&s, &atomic);
-        check_classify(&atomic, thr);
+        check_hiz(&atomic);
         // Both kernels draw the same triangle at every pixel, its depth to a few roundings (an adapter
         // may fuse or reorder either kernel's sums).
         let diff = atomic
@@ -545,7 +599,7 @@ fn raster_matches_reference() {
     }
 }
 
-/// The tile counters feed only the dense classification: turning them off leaves
+/// The tile counters feed only the debug views and tools: turning them off leaves
 /// every pixel of the visibility target, the depth and the software keys as they
 /// were, and the software kernel then writes no counter at all.
 #[test]
@@ -560,9 +614,8 @@ fn skipping_the_tile_counters_leaves_the_pixels_unchanged() {
         return;
     }
     let s = scene();
-    let thr = (u32::MAX, 300);
-    let counted = run_counting(&g, &s, false, thr, true);
-    let skipped = run_counting(&g, &s, false, thr, false);
+    let counted = run_counting(&g, &s, false, true);
+    let skipped = run_counting(&g, &s, false, false);
     assert!(!skipped.fallback);
     assert!(
         counted.tile_counters.iter().any(|&c| c != 0),
@@ -577,242 +630,4 @@ fn skipping_the_tile_counters_leaves_the_pixels_unchanged() {
     let depth_bits = |o: &Output| o.depth.iter().map(|d| d.to_bits()).collect::<Vec<_>>();
     assert_eq!(depth_bits(&counted), depth_bits(&skipped), "depth differs");
     assert_eq!(counted.stats, skipped.stats);
-}
-
-#[test]
-fn dense_mask_has_hysteresis_across_frames() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(g) = gpu() else { return };
-    let s = scene();
-    // Threshold just above the A-only hit level: only the overlap tiles are dense.
-    let raster = VgRaster::new(
-        &g.device,
-        VgRasterConfig {
-            force_tile_fallback: true,
-            dense_tri_threshold: u32::MAX,
-            dense_hit_threshold: 300,
-            ..Default::default()
-        },
-    );
-    let mut targets = VgTargets::new(&g.device, W, H, &raster);
-    let r = resources(&g, &s);
-    let inputs = VgRasterInputs {
-        frame: 0,
-        camera: &r.camera,
-        view_index: 0,
-        pages: &r.pages,
-        asset_quant: &r.quant,
-        visible: &r.visible,
-        vg_instances: &r.instances,
-        objects: &r.objects,
-        composed: None,
-        contexts: None,
-        hw_indirect: &r.hw_indirect,
-        hw_indirect_offset: 0,
-        hw_ranges: &r.hw_ranges,
-        hw_ranges_offset: 0,
-        sw_meta: &r.sw_meta,
-        sw_meta_offset_words: 0,
-        sw_dispatch: &r.sw_dispatch,
-        sw_dispatch_offset: 0,
-        masked: None,
-        clip: None,
-    };
-    let tiles = (targets.tiles_x * targets.tiles_y) as u64;
-    let mut dense = Vec::new();
-    for _ in 0..3 {
-        let mut enc = g.device.create_command_encoder(&Default::default());
-        raster.encode(&g.device, &g.queue, &mut enc, &mut targets, &inputs);
-        g.queue.submit([enc.finish()]);
-        let m: Vec<u32> =
-            bytemuck::cast_slice(&read_buffer(&g, targets.dense_mask_last_frame(), tiles * 4))
-                .to_vec();
-        dense.push(m.iter().sum::<u32>());
-    }
-    // Static scene: the classification is stable frame to frame.
-    assert!(dense[0] > 0);
-    assert_eq!(dense[0], dense[1]);
-    assert_eq!(dense[1], dense[2]);
-}
-
-/// A cull-shaped estimate buffer for a `tiles_x` x `tiles_y` grid: some words of
-/// unrelated data, then `TILE_WORDS` per tile with `hot(tile)` tiles holding 500
-/// estimated triangles (the rest 1).
-fn estimate_buffer(
-    g: &Gpu,
-    tiles: [u32; 2],
-    base_words: u32,
-    hot: impl Fn(u32) -> bool,
-) -> wgpu::Buffer {
-    use helio_pass_vg_cull::{tile_word, TILE_FIXED, TILE_WORDS};
-    let mut words = vec![0xdead_beefu32; base_words as usize];
-    for t in 0..tiles[0] * tiles[1] {
-        let tris = if hot(t) { 500.0 } else { 1.0 };
-        let mut tile = [0u32; TILE_WORDS as usize];
-        tile[tile_word::TRIANGLES as usize] = (tris * TILE_FIXED) as u32;
-        words.extend_from_slice(&tile);
-    }
-    buffer_init(g, "estimate", &words, wgpu::BufferUsages::STORAGE)
-}
-
-/// More tiles qualify than `dense_max_tiles`: the tiles already dense keep their
-/// slots and only the free ones go to newcomers, so a still scene keeps one mask
-/// (#1642). With one dispatch the slots went to whichever tiles reached the
-/// counter first: the mask changed from frame to frame, and the cull's overdraw
-/// valve (relaxing dense tiles, coarsening the others) flapped with it on the
-/// forest shots.
-#[test]
-fn dense_tiles_keep_their_slots_when_more_qualify_than_fit() {
-    use helio_pass_vg_cull::VgTileEstimate;
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(g) = gpu() else { return };
-    const MAX: u32 = 40;
-    let raster = VgRaster::new(
-        &g.device,
-        VgRasterConfig {
-            force_tile_fallback: true,
-            dense_tri_threshold: 64,
-            dense_hit_threshold: u32::MAX,
-            dense_max_tiles: MAX,
-            ..Default::default()
-        },
-    );
-    let mut targets = VgTargets::new(&g.device, 256, 256, &raster);
-    let grid = [targets.tiles_x, targets.tiles_y];
-    let n = grid[0] * grid[1];
-    let mut classify = |est: &wgpu::Buffer| -> Vec<u32> {
-        let mut enc = g.device.create_command_encoder(&Default::default());
-        // The frame's first raster phase clears the dense count.
-        enc.clear_buffer(&targets.dense_args, 0, None);
-        {
-            let mut rec = helio_core::CommandRecorder::from_encoder(&mut enc);
-            raster.encode_classify(
-                &g.device,
-                &g.queue,
-                &mut rec,
-                &mut targets,
-                Some(VgTileEstimate {
-                    buffer: est,
-                    base_words: 0,
-                    tiles: grid,
-                }),
-            );
-        }
-        g.queue.submit([enc.finish()]);
-        bytemuck::cast_slice(&read_buffer(
-            &g,
-            targets.dense_mask_last_frame(),
-            u64::from(n) * 4,
-        ))
-        .to_vec()
-    };
-    // Frame 1: the last 30 tiles (the ones a dispatch reaches last) qualify, all fit.
-    let first = classify(&estimate_buffer(&g, grid, 0, |t| t >= n - 30));
-    assert_eq!(first.iter().sum::<u32>(), 30);
-    // Then every tile qualifies, more than fit: the 30 keep their slots, the 10
-    // free ones are taken, and the mask holds while nothing changes.
-    let all = estimate_buffer(&g, grid, 0, |_| true);
-    let second = classify(&all);
-    assert_eq!(
-        second.iter().sum::<u32>(),
-        MAX,
-        "the slots are not all used"
-    );
-    for t in 0..n as usize {
-        assert!(
-            first[t] == 0 || second[t] == 1,
-            "tile {t} was dense and lost its slot to a newcomer"
-        );
-    }
-    for frame in 3..10 {
-        assert_eq!(
-            classify(&all),
-            second,
-            "frame {frame}: the dense mask changed on a still scene"
-        );
-    }
-}
-
-/// Resizing the viewport: the cull's tile grid and the raster's are rebuilt at
-/// different moments, so for a frame the classifier can be handed an estimate for
-/// the previous grid. That frame must classify from the counters alone (no
-/// validation error, no garbage from a stale estimate) and the next frame, with
-/// matching grids, must produce exactly the mask the estimate implies (#1645).
-#[test]
-fn dense_mask_survives_viewport_resizes() {
-    use helio_pass_vg_cull::VgTileEstimate;
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(g) = gpu() else { return };
-    let raster = VgRaster::new(
-        &g.device,
-        VgRasterConfig {
-            force_tile_fallback: true,
-            dense_tri_threshold: 64,
-            dense_hit_threshold: u32::MAX,
-            dense_hysteresis: 0.5,
-            dense_latch_frames: 8,
-            dense_max_tiles: 1 << 20,
-            ..Default::default()
-        },
-    );
-    // Shrink to tiny, grow, odd sizes, back: a stale estimate for the old grid
-    // is the wrong shape every time.
-    let sizes = [
-        (64, 64),
-        (16, 16),
-        (1, 1),
-        (3, 70),
-        (300, 200),
-        (64, 64),
-        (1281, 721),
-        (17, 17),
-    ];
-    const BASE: u32 = 7;
-    let hot = |t: u32| t % 3 == 0;
-    let mut previous: Option<([u32; 2], wgpu::Buffer)> = None;
-    for (w, h) in sizes {
-        let mut targets = VgTargets::new(&g.device, w, h, &raster);
-        let grid = [targets.tiles_x, targets.tiles_y];
-        let tiles = u64::from(grid[0] * grid[1]);
-        let classify = |targets: &mut VgTargets, est: &wgpu::Buffer, est_tiles: [u32; 2]| {
-            let mut enc = g.device.create_command_encoder(&Default::default());
-            {
-                let mut rec = helio_core::CommandRecorder::from_encoder(&mut enc);
-                raster.encode_classify(
-                    &g.device,
-                    &g.queue,
-                    &mut rec,
-                    targets,
-                    Some(VgTileEstimate {
-                        buffer: est,
-                        base_words: BASE,
-                        tiles: est_tiles,
-                    }),
-                );
-            }
-            g.queue.submit([enc.finish()]);
-            let mask: Vec<u32> =
-                bytemuck::cast_slice(&read_buffer(&g, targets.dense_mask_last_frame(), tiles * 4))
-                    .to_vec();
-            mask
-        };
-        // The frame right after the resize: the estimate is still the old grid's
-        // (when the grids differ), so nothing may be classified from it.
-        if let Some((old_tiles, old_est)) = &previous {
-            if *old_tiles != grid {
-                let mask = classify(&mut targets, old_est, *old_tiles);
-                assert!(
-                    mask.iter().all(|&m| m == 0),
-                    "{w}x{h}: a stale estimate for grid {old_tiles:?} classified tiles of grid {grid:?}"
-                );
-                // Fresh targets again: the next frame is the second one.
-                targets = VgTargets::new(&g.device, w, h, &raster);
-            }
-        }
-        let est = estimate_buffer(&g, grid, BASE, hot);
-        let mask = classify(&mut targets, &est, grid);
-        let want: Vec<u32> = (0..grid[0] * grid[1]).map(|t| u32::from(hot(t))).collect();
-        assert_eq!(mask, want, "{w}x{h}: dense mask from the matching estimate");
-        previous = Some((grid, est));
-    }
 }

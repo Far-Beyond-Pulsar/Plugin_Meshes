@@ -15,11 +15,10 @@
 //!   triangles through `vg_sw_bin.wgsl` (per-tile lists) and
 //!   `vg_tile_raster.wgsl` (one workgroup per 16x16 tile, shared-memory
 //!   triangle batches, no atomics) and writes a byte-identical `sw_keys`.
-//! * **Overlap detection**: per-tile counters (triangles, depth-passing hits)
-//!   feed `tile_classify`, which writes a double-buffered dense-tile mask, a
-//!   compact dense-tile list and indirect dispatch args.
+//! * Per-tile counters (triangles, depth-passing hits) are written only while a
+//!   debug view or a tool reads them ([`VgRasterConfig::count_tiles`]).
 //!
-//! # Contract for T8 (dense) and T9 (shade)
+//! # Contract for the shade
 //!
 //! * `VgTargets::vis` (`R32Uint`): Tier 1 id word `vis_pack(visible_cluster,
 //!   tri)` = `cluster << 7 | tri`; cleared to [`abi::VIS_EMPTY`]
@@ -32,10 +31,6 @@
 //!   already tested against Tier 1 depth, so `vis_resolve` picks per pixel:
 //!   SW key present => nearer of `bitcast<f32>(key.y)` and the Tier 1 depth
 //!   (SW wins ties it passed). All depths are reversed-Z, larger = nearer.
-//! * `VgTargets::tile_counters`, `dense_masks` ([`VgTargets::dense_mask_last_frame`]
-//!   is the mask to route this frame's clusters with), `dense_list`,
-//!   `dense_args` ([x, y, z, count]; one workgroup per dense TILE, workgroup index `y * 65535 + x`).
-//! * `shaders/vg_tile_raster.wgsl` is the reusable tile kernel for Tier 3.
 //!
 //! # Inputs (reconciled in T10a)
 //!
@@ -76,8 +71,8 @@
 //!   [`abi::SW_MAX_EXTENT_PX`] a side (after the viewport clamp). A triangle
 //!   over it is counted in `stats[stat::OVERSIZE_TRIS]` and not drawn by the
 //!   software tiers; the cull's edge rule keeps software clusters far under it
-//!   ([`abi::sw_cluster_extent_px`]), so the count is zero unless a cluster is
-//!   locked to the software tier or misrouted. The tile loops are bounded by
+//!   ([`helio_pass_vg_cull::SW_MAX_EDGE_PX`]), so the count is zero unless a cluster is
+//!   misrouted. The tile loops are bounded by
 //!   [`abi::SW_MAX_TILE_SPAN`], the tiled kernel's list walk by
 //!   [`abi::TILE_BIN_CAP_MAX`].
 //! * The software kernels are built without the zero-initialisation of

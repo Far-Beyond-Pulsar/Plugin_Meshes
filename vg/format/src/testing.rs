@@ -93,7 +93,7 @@ impl TestPage {
         let mut pos_blocks: Vec<Vec<u32>> = Vec::new();
         let mut attr_blocks: Vec<Vec<u8>> = Vec::new();
         let mut idx_blocks: Vec<Vec<u8>> = Vec::new();
-        let mut decoded = Vec::new();
+        let mut decoded: Vec<Vec<[f32; 3]>> = Vec::new();
         let parts_of = |i: usize| parts.get(i).and_then(Option::as_ref);
         for (ci, c) in clusters.iter().enumerate() {
             let q: Vec<[u32; 3]> = c
@@ -158,7 +158,7 @@ impl TestPage {
             }
             attr_blocks.push(a);
         }
-        let pos_off = clusters_off + n * std::mem::size_of::<GpuCluster>();
+        let pos_off = clusters_off + n * (std::mem::size_of::<GpuCluster>() + std::mem::size_of::<GpuClusterBounds>());
         let attr_off = pos_off + pos_blocks.iter().map(|b| b.len() * 4).sum::<usize>();
         let idx_off = attr_off + attr_blocks.iter().map(|b| b.len()).sum::<usize>();
         let end = idx_off + idx_blocks.iter().map(|b| b.len()).sum::<usize>();
@@ -206,8 +206,11 @@ impl TestPage {
                     | GpuCluster::FLAG_ROOT
                     | parts_of(i).map_or(0, |(first, _)| GpuCluster::FLAG_PARTS | first << GpuCluster::PART_SHIFT),
             };
-            let at = clusters_off + i * std::mem::size_of::<GpuCluster>();
+            let at = hdr.cluster_offset(i as u32);
             page[at..at + 64].copy_from_slice(bytemuck::bytes_of(&rec));
+            let bounds = GpuClusterBounds::of(&decoded[i], c.tris.iter().copied());
+            let at = hdr.bounds_offset(i as u32);
+            page[at..at + 28].copy_from_slice(bytemuck::bytes_of(&bounds));
             po += pb.len();
             ao += attr_blocks[i].len();
             io += idx_blocks[i].len();

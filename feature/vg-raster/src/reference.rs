@@ -295,23 +295,6 @@ pub fn raster(
     out
 }
 
-/// CPU mirror of `vg_tile_classify.wgsl`: dense flags per tile.
-pub fn classify(
-    counters: &[u32],
-    prev: &[u32],
-    tri_thresh: u32,
-    hit_thresh: u32,
-    hysteresis: f32,
-) -> Vec<u32> {
-    (0..counters.len() / 2)
-        .map(|t| {
-            let (tris, hits) = (counters[t * 2] as f32, counters[t * 2 + 1] as f32);
-            let k = if prev[t] != 0 { hysteresis } else { 1.0 };
-            (tris >= tri_thresh as f32 * k || hits >= hit_thresh as f32 * k) as u32
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -576,18 +559,5 @@ mod tests {
         assert_eq!(r.tile_counters[2], 1); // tile 1 tris
         let hits: u32 = r.tile_counters.iter().skip(1).step_by(2).sum();
         assert_eq!(hits as usize, r.keys.iter().filter(|&&k| k != 0).count());
-    }
-
-    #[test]
-    fn classify_uses_thresholds_and_hysteresis() {
-        // tile 0: below, tile 1: above tri thresh, tile 2: above hit thresh,
-        // tile 3: below threshold but above hysteresis band.
-        let counters = [10, 10, 100, 0, 0, 5000, 70, 0];
-        let prev = [0, 0, 0, 1];
-        let d = classify(&counters, &prev, 100, 1000, 0.5);
-        assert_eq!(d, vec![0, 1, 1, 1]);
-        let prev = [0, 0, 0, 0];
-        let d = classify(&counters, &prev, 100, 1000, 0.5);
-        assert_eq!(d, vec![0, 1, 1, 0]);
     }
 }

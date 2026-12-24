@@ -18,12 +18,8 @@ struct DebugParams {
     tiles_x: u32,
     tiles_y: u32,
     tau_px: f32,
-    dense_resolved: u32,
     // `helio_mesh_api::ImpostorSwitch`, for the switch band view.
     switch_pixels: f32,
-    _pad0: u32,
-    _pad1: u32,
-    _pad2: u32,
 }
 
 @group(0) @binding(0) var<storage, read> cameras: array<Camera, 2>;
@@ -31,7 +27,6 @@ struct DebugParams {
 @group(0) @binding(2) var<storage, read> static_objects: array<u32>;
 @group(0) @binding(3) var<storage, read> coordinate_spaces: array<mat4x4<f32>>;
 @group(0) @binding(4) var<storage, read> visible: array<VgVisibleCluster>;
-@group(0) @binding(5) var<storage, read> rt_visible: array<VgVisibleCluster>;
 @group(0) @binding(6) var<storage, read> vg_instances: array<VgInstance>;
 // 7..=13: vg_page_pool, vg_residency, vg_nodes, vg_group_refs, vg_asset_headers,
 // vg_asset_bases, vg_asset_quant (`helio_vg_stream::bindings_wgsl`).
@@ -39,12 +34,9 @@ struct DebugParams {
 @group(0) @binding(15) var<storage, read> cull_state: array<u32>;
 // Per tile: [software triangles overlapping it, software pixel hits].
 @group(0) @binding(16) var<storage, read> tile_counters: array<u32>;
-@group(0) @binding(17) var<storage, read> dense_mask: array<u32>;
-// Tiles Tier 3 resolved (union mask); only valid when `dp.dense_resolved != 0`.
-@group(0) @binding(18) var<storage, read> resolved_mask: array<u32>;
 // Composed instances' rows (`static_objects`' layout) and part table.
-@group(0) @binding(19) var<storage, read> vg_composed_words: array<u32>;
-@group(0) @binding(20) var<storage, read> vg_composed_parts: VgComposedTable;
+@group(0) @binding(17) var<storage, read> vg_composed_words: array<u32>;
+@group(0) @binding(18) var<storage, read> vg_composed_parts: VgComposedTable;
 
 @group(1) @binding(0) var payload_tex: texture_2d<u32>;
 @group(1) @binding(1) var out_albedo: texture_storage_2d<rgba8unorm, write>;
@@ -57,8 +49,6 @@ struct DebugParams {
 // lighting pass (orange / cyan); the shade pass paints only virtual geometry.
 const DBG_RVR_HW: vec3<f32> = vec3<f32>(1.0, 0.36, 0.08);    // hardware raster
 const DBG_RVR_SW: vec3<f32> = vec3<f32>(1.0, 0.85, 0.10);    // compute micro-raster
-const DBG_RVR_DENSE: vec3<f32> = vec3<f32>(0.90, 0.10, 0.10); // dense-tile depth peel
-const DBG_RVR_RT: vec3<f32> = vec3<f32>(0.30, 0.40, 1.00);    // ray query
 
 const DBG_TILE: u32 = 16u;
 const DBG_BIN_COUNT: u32 = 16u;
@@ -101,12 +91,12 @@ fn dbg_clip(row_word: u32, model: mat4x4<f32>, p: vec3<f32>) -> vec4<f32> {
     return cameras[0].proj * (cameras[0].view * vec4<f32>(vgs_world_pos(row_word, model, p), 1.0));
 }
 
-/// The barycentrics pixel `px` is shaded at, from the payload's word `word`
-/// (`vgs_payload_bary`), of the triangle with asset-space vertices p0..p2.
-fn dbg_bary(px: vec2<u32>, word: u32, row_word: u32, model: mat4x4<f32>, p0: vec3<f32>, p1: vec3<f32>, p2: vec3<f32>) -> vec3<f32> {
+/// The barycentrics pixel `px` is shaded at (`vgs_covered_bary`) in the triangle
+/// with asset-space vertices p0..p2.
+fn dbg_bary(px: vec2<u32>, row_word: u32, model: mat4x4<f32>, p0: vec3<f32>, p1: vec3<f32>, p2: vec3<f32>) -> vec3<f32> {
     let ndc = vgs_pixel_ndc(vec2<f32>(px) + vec2<f32>(0.5), vec2<f32>(f32(dp.width), f32(dp.height)));
     let exact = vgs_bary(dbg_clip(row_word, model, p0), dbg_clip(row_word, model, p1), dbg_clip(row_word, model, p2), ndc);
-    return vgs_payload_bary(word, exact);
+    return vgs_covered_bary(exact);
 }
 
 fn dbg_heat(t: f32) -> vec3<f32> {
@@ -165,14 +155,9 @@ fn dbg_tile_colour(px: vec2<u32>) -> vec3<f32> {
         // Average depth complexity, 8 hits per pixel is the hot end.
         return dbg_heat(hits / f32(DBG_TILE * DBG_TILE) / 8.0);
     }
-    if dp.mode == VGDBG_DENSE_OVERLAP {
-        if tris == 0.0 { return vec3<f32>(0.03); }
-        return dbg_heat(tris / 64.0);
-    }
-    // Dense mask.
-    if tile < arrayLength(&dense_mask) && dense_mask[tile] != 0u { return vec3<f32>(1.0, 0.5, 0.05); }
-    if tris > 0.0 { return vec3<f32>(0.25); }
-    return vec3<f32>(0.04);
+    // VGDBG_SW_TRIANGLES.
+    if tris == 0.0 { return vec3<f32>(0.03); }
+    return dbg_heat(tris / 64.0);
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -188,8 +173,6 @@ fn vg_debug(@builtin(global_invocation_id) gid: vec3<u32>) {
         switch source {
             case VGS_SRC_HW: { rvr = DBG_RVR_HW; }
             case VGS_SRC_SW: { rvr = DBG_RVR_SW; }
-            case VGS_SRC_DENSE: { rvr = DBG_RVR_DENSE; }
-            case VGS_SRC_RT: { rvr = DBG_RVR_RT; }
             default: { return; } // not virtual geometry: the lighting pass colours it
         }
         // Alpha 0 is the "painted by the shade pass" marker the lighting pass looks
@@ -201,13 +184,13 @@ fn vg_debug(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     // Tile views describe the software raster's tiles, VG pixel or not.
-    if mode == VGDBG_SW_OVERDRAW || mode == VGDBG_DENSE_OVERLAP || mode == VGDBG_DENSE_MASK {
+    if mode == VGDBG_SW_OVERDRAW || mode == VGDBG_SW_TRIANGLES {
         textureStore(out_albedo, px, vec4<f32>(dbg_tile_colour(px), 1.0));
         return;
     }
 
-    let payload = textureLoad(payload_tex, vec2<i32>(px), 0).xy;
-    if payload.x == VGS_INVALID {
+    let vis_id = textureLoad(payload_tex, vec2<i32>(px), 0).x;
+    if vis_id == VGS_INVALID {
         // Classic pixel: untouched (shown by its albedo) except in the mask view.
         if mode == VGDBG_MASK { textureStore(out_albedo, px, vec4<f32>(vec3<f32>(0.18), 1.0)); }
         return;
@@ -217,21 +200,13 @@ fn vg_debug(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    let vis_index = vg_vis_cluster(payload.x);
-    let is_rt = vis_index >= VGS_RT_VISIBLE_BASE;
-    var vis: VgVisibleCluster;
-    if is_rt {
-        let i = vis_index - VGS_RT_VISIBLE_BASE;
-        if i >= arrayLength(&rt_visible) { return; }
-        vis = rt_visible[i];
-    } else {
-        if vis_index >= arrayLength(&visible) { return; }
-        vis = visible[vis_index];
-    }
+    let vis_index = vg_vis_cluster(vis_id);
+    if vis_index >= arrayLength(&visible) { return; }
+    let vis = visible[vis_index];
     let cs = vis.cluster_slot;
     let cluster = vgd_load_cluster(cs);
     let inst = vg_instances[vis.instance];
-    let tri_id = vg_vis_tri(payload.x);
+    let tri_id = vg_vis_tri(vis_id);
     if mode == MESH_DEBUG_REPRESENTATION {
         textureStore(out_albedo, px, vec4<f32>(MESH_COLOUR_VIRTUAL_GEOMETRY, 1.0));
         return;
@@ -266,7 +241,7 @@ fn vg_debug(@builtin(global_invocation_id) gid: vec3<u32>) {
     let s_err = dbg_proj_err(cluster.self_error * err_k, cw, rw);
     let tau = max(dp.tau_px, 1.0e-4);
     let is_leaf = (cluster.flags & DBG_CLUSTER_FLAG_LEAF) != 0u;
-    let bin = select(vis_index / max(dp.bin_capacity, 1u), 99u, is_rt);
+    let bin = vis_index / max(dp.bin_capacity, 1u);
 
     var col = vec3<f32>(0.5);
     switch mode {
@@ -319,15 +294,9 @@ fn vg_debug(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         case VGDBG_TIER: {
             // The tier is what `vis_resolve` recorded for the pixel (the candidate
-            // that won it), not inferred from the cull bin of its cluster or from
-            // a tile mask: a dense tile can still show Tier 1/2 pixels (nearest
-            // wins) and a dense-bin cluster can be won by the hardware raster.
+            // that won it), not inferred from the cull bin of its cluster.
             let tier_source = textureLoad(source_tex, vec2<i32>(px), 0).x;
-            if tier_source == VGS_SRC_RT {
-                col = vec3<f32>(1.0, 0.1, 0.9);
-            } else if tier_source == VGS_SRC_DENSE {
-                col = vec3<f32>(1.0, 0.55, 0.05);
-            } else if tier_source == VGS_SRC_SW {
+            if tier_source == VGS_SRC_SW {
                 col = vec3<f32>(0.1, 0.9, 0.2);
             } else if bin == 0u {
                 col = vec3<f32>(0.3, 0.55, 1.0);
@@ -354,23 +323,23 @@ fn vg_debug(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
         }
         case VGDBG_CULL: {
-            var phase1 = false;
-            if !is_rt && bin < 8u {
-                let k = vis_index - bin * max(dp.bin_capacity, 1u);
-                phase1 = k >= cull_state[VGDBG_ST_PHASE0 + bin];
-            }
+            let phase1 = vis_index - bin * max(dp.bin_capacity, 1u) >= cull_state[VGDBG_ST_PHASE0 + bin];
             col = select(vec3<f32>(0.1, 0.7, 0.2), vec3<f32>(0.95, 0.8, 0.1), phase1);
-            if dbg_frustum_margin(cw) < rw {
+            // The cluster's own box, as the cull tests it (its circumscribed radius here).
+            let extent = vgd_load_cluster_bounds(cs);
+            let bc = (model * vec4<f32>(extent.center, 1.0)).xyz;
+            let br = length(extent.half) * scale;
+            if dbg_frustum_margin(bc) < br {
                 col = mix(col, vec3<f32>(0.0, 1.0, 1.0), 0.55);
             }
             let cone = unpack4x8snorm(cluster.cone);
             if cone.w < 0.9999 {
                 let axis = normalize((model * vec4<f32>(cone.xyz, 0.0)).xyz);
-                let dv = cw - cameras[0].position_near.xyz;
+                let dv = bc - cameras[0].position_near.xyz;
                 let len = max(length(dv), 1.0e-6);
                 let sin_a = sqrt(max(1.0 - cone.w * cone.w, 0.0));
                 // Distance (in view-length units) to the back-face cull test.
-                if (sin_a * len + rw - dot(dv, axis)) / len < 0.15 {
+                if (sin_a * len + br - dot(dv, axis)) / len < 0.15 {
                     col = mix(col, vec3<f32>(1.0, 0.0, 1.0), 0.55);
                 }
             }
@@ -388,7 +357,7 @@ fn vg_debug(@builtin(global_invocation_id) gid: vec3<u32>) {
         case VGDBG_BARY: {
             let blk = vgd_pos_block(cs, cluster, inst.asset_slot);
             let tri = vgd_tri(cs, cluster, tri_id);
-            col = dbg_bary(px, payload.y, row_word, model, vgd_pos(blk, tri.x), vgd_pos(blk, tri.y), vgd_pos(blk, tri.z));
+            col = dbg_bary(px, row_word, model, vgd_pos(blk, tri.x), vgd_pos(blk, tri.y), vgd_pos(blk, tri.z));
         }
         case VGDBG_NORMAL: {
             let blk = vgd_pos_block(cs, cluster, inst.asset_slot);
@@ -396,7 +365,7 @@ fn vg_debug(@builtin(global_invocation_id) gid: vec3<u32>) {
             let a0 = vgd_attr(cs, blk, tri.x);
             let a1 = vgd_attr(cs, blk, tri.y);
             let a2 = vgd_attr(cs, blk, tri.z);
-            let b = dbg_bary(px, payload.y, row_word, model, vgd_pos(blk, tri.x), vgd_pos(blk, tri.y), vgd_pos(blk, tri.z));
+            let b = dbg_bary(px, row_word, model, vgd_pos(blk, tri.x), vgd_pos(blk, tri.y), vgd_pos(blk, tri.z));
             let space = coordinate_spaces[vgs_space_id(row_word)];
             let space_rot = mat3x3<f32>(space[0].xyz, space[1].xyz, space[2].xyz);
             let nm0 = vgs_obj_vec4(row_word + VGS_OBJ_NORMAL_MAT);

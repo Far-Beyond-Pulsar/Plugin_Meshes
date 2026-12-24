@@ -218,10 +218,15 @@ impl<'a> PageView<'a> {
         if i >= self.header.cluster_count {
             return Err(ParseError::BadCluster);
         }
-        read_pod(
-            self.bytes,
-            self.header.clusters_offset as usize + i as usize * std::mem::size_of::<GpuCluster>(),
-        )
+        read_pod(self.bytes, self.header.cluster_offset(i))
+    }
+
+    /// What cluster `i` occupies.
+    pub fn cluster_bounds(&self, i: u32) -> Result<GpuClusterBounds, ParseError> {
+        if i >= self.header.cluster_count {
+            return Err(ParseError::BadCluster);
+        }
+        read_pod(self.bytes, self.header.bounds_offset(i))
     }
 
     pub fn clusters(&self) -> Result<Vec<GpuCluster>, ParseError> {
