@@ -16,9 +16,8 @@
 //! has no sky and no GI probes; the background colour and the ambient
 //! light stand in.
 
-use meshes_examples::architectural_mesh;
-mod cathedral_detail;
 use meshes_examples::architectural_materials;
+use meshes_examples::cathedral_detail::{self, CANDLES, CHANDELIER_Z};
 use meshes_examples::v3_demo_common;
 
 use helio::{Camera, HelioAction, HelioCommandBridge, Renderer, RendererBuilder, RendererConfig};
@@ -44,9 +43,6 @@ use std::collections::HashSet;
 
 // ── Scene data ────────────────────────────────────────────────────────────────
 
-// Column positions along the nave (Z axis), symmetric at x = ±5.5
-const COLUMN_Z: &[f32] = &[-22.0, -14.0, -6.0, 2.0, 10.0, 18.0];
-
 // Stained glass window lights: (x_wall_side, y, z, r, g, b)
 // Positive x = right-side windows, negative = left-side; placed just inside the wall
 const GLASS_LIGHTS: &[(f32, f32, f32, f32, f32, f32)] = &[
@@ -62,18 +58,6 @@ const GLASS_LIGHTS: &[(f32, f32, f32, f32, f32, f32)] = &[
     (10.3, 9.0, 18.0, 0.9, 0.1, 0.7),  // magenta
     // Rose window above entrance (back wall, z ≈ +28)
     (0.0, 13.0, 27.0, 1.0, 0.75, 0.3), // warm gold
-];
-
-// Chandelier positions (x=0, hanging from y≈19.5, at z intervals)
-const CHANDELIER_Z: &[f32] = &[-16.0, 0.0, 16.0];
-
-// Candle cluster positions near the altar (z ≈ -24)
-const CANDLES: &[(f32, f32, f32)] = &[
-    (-3.0, 1.6, -23.5),
-    (-1.5, 1.6, -23.0),
-    (0.0, 1.6, -23.5),
-    (1.5, 1.6, -23.0),
-    (3.0, 1.6, -23.5),
 ];
 
 fn main() {
