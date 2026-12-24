@@ -80,8 +80,8 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
                 .map(SkeletalMeshComponent::bound)
         },
         span: |world, instance| world.get::<SkeletalMeshComponent>(instance)?.span(),
-        show_shared: components::show_shared_pose,
-        show_pose: components::show_own_pose,
+        show_shared: components::show_shared_poses,
+        show_poses: components::show_own_poses,
         set_animated: components::set_animated_meshes,
     });
 

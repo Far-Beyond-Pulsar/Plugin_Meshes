@@ -1526,14 +1526,7 @@ impl GBufferPass {
                     material_binding,
                     role,
                 );
-                // Runtime-generated WGSL (template + material graph + webgpu
-                // fixups): there is no source file to watch, so it cannot go
-                // through `helio_core::shader::module`'s registered path.
-                #[allow(clippy::disallowed_methods)]
-                let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("GBuffer Shader"),
-                    source: wgpu::ShaderSource::Wgsl(source.into()),
-                });
+                let module = helio_core::shader::module(device, "GBuffer Shader", &source);
                 helio_core::shader::create_render_pipeline_deferred(
                     device,
                     wgpu::RenderPipelineDescriptor {
