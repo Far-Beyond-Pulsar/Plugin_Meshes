@@ -17,14 +17,14 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use helio_core::graph::{ResourceBuilder, ResourceFormat, ResourceSize};
 use helio_core::{PassContext, PrepareContext, RenderPass, ResourceKey, Result as HelioResult};
 use helio_pass_vg_cull::{
-    hw_masked_draw_args_offset, range_offset, state, sw_dispatch_args_offset,
+    range_offset, state, sw_dispatch_args_offset,
     sw_masked_dispatch_args_offset, VgCullFrameData, VgCullInputs, ARGS_BYTE_OFFSET,
-    ARGS_PHASE_BYTES, BIN_COUNT, BIN_HW_MASKED, BIN_SW, BIN_SW_MASKED,
+    ARGS_PHASE_BYTES, BIN_COUNT, BIN_SW, BIN_SW_MASKED,
 };
 use helio_vg_format::VgRun;
 use wgpu::util::DeviceExt;
 
-use crate::{VgChainClip, VgMaskedInputs, VgRaster, VgRasterConfig, VgRasterInputs, VgTargets};
+use crate::{VgChainClip, VgMaskedInputs, VgMaskedShare, VgRaster, VgRasterConfig, VgRasterInputs, VgRasterStage, VgTargets};
 
 /// [`VgRasterFrameData`] after phase 0, of the frame's own run
 /// ([`VgRun::DIRECT`]`.raster_early`; every run names its own).
@@ -75,6 +75,11 @@ impl VgRasterShared {
     /// The run's owner draws classic while the masked pipelines compile.
     pub fn set_classic_while_compiling(&self, on: bool) {
         lock(&self.0).raster.classic_while_compiling = on;
+    }
+
+    /// Shares the masked pipelines ([`VgRaster::share_masked`]).
+    pub fn share_masked(&self, share: &VgMaskedShare) {
+        lock(&self.0).raster.share_masked(share);
     }
 
     /// Starts the masked pipelines' compile ([`VgRaster::start_masked_compile`]).
@@ -193,6 +198,33 @@ fn cull_inputs<'a>(
     registry.get::<VgCullInputs<'a>>(ResourceKey::new(run.inputs))
 }
 
+/// What a stage's GPU time is listed as: the pass it is part of, then the stage.
+fn stage_name(run: &VgRun, phase: u32, stage: VgRasterStage) -> &'static str {
+    macro_rules! stages {
+        ($pass:literal) => {
+            match stage {
+                VgRasterStage::Hardware => concat!($pass, ": hardware, one-sided"),
+                VgRasterStage::HardwareTwoSided => concat!($pass, ": hardware, two-sided"),
+                VgRasterStage::HardwareCutOut => concat!($pass, ": hardware, cut-out"),
+                VgRasterStage::Compute => concat!($pass, ": compute, one-sided"),
+                VgRasterStage::ComputeCutOut => concat!($pass, ": compute, two-sided and cut-out"),
+            }
+        };
+    }
+    match (if phase == 0 { run.names.raster_early } else { run.names.raster_late }, phase) {
+        ("VgRasterEarly", _) => stages!("VgRasterEarly"),
+        ("VgRasterLate", _) => stages!("VgRasterLate"),
+        ("VgRasterEarlySecondary", _) => stages!("VgRasterEarlySecondary"),
+        ("VgRasterLateSecondary", _) => stages!("VgRasterLateSecondary"),
+        ("VgRasterEarlyFoliage", _) => stages!("VgRasterEarlyFoliage"),
+        ("VgRasterLateFoliage", _) => stages!("VgRasterLateFoliage"),
+        ("VgRasterEarlySets", _) => stages!("VgRasterEarlySets"),
+        ("VgRasterLateSets", _) => stages!("VgRasterLateSets"),
+        (_, 0) => stages!("Other run, early raster"),
+        _ => stages!("Other run, late raster"),
+    }
+}
+
 fn record_phase(
     shared: &VgRasterShared,
     ctx: &mut PassContext,
@@ -210,8 +242,8 @@ fn record_phase(
     } = &mut *guard;
     let targets = targets.as_mut()?;
     let hw_offset = ARGS_BYTE_OFFSET + u64::from(phase) * ARGS_PHASE_BYTES;
-    // Alpha-masked clusters need the material table; without it the cull emits
-    // no masked bins either (it gets the same `materials` buffer).
+    // Cut-out clusters need the material table; without it the cull emits none
+    // either (it gets the same `materials` buffer).
     let masked = match (
         ctx.scene_buffers.get(helio_mats::MATERIALS.key()),
         ctx.registry
@@ -220,14 +252,12 @@ fn record_phase(
         (Some(materials), Some(material_textures)) => Some(VgMaskedInputs {
             materials: &materials.buffer,
             material_textures,
-            hw_indirect_offset: hw_masked_draw_args_offset(phase),
-            hw_ranges_offset: range_offset(phase, BIN_HW_MASKED),
             sw_meta_offset_words: state::RANGES + phase * BIN_COUNT * 2 + BIN_SW_MASKED * 2,
             sw_dispatch_offset: sw_masked_dispatch_args_offset(phase),
         }),
         (materials, textures) => {
-            // The cull bins two-sided and alpha-tested clusters as masked whenever the scene has a
-            // material table; drawn with no masked inputs, those clusters would vanish unreported.
+            // The cull bins cut-out clusters (and software-class two-sided ones) apart whenever the
+            // scene has a material table; with no masked inputs they would vanish unreported.
             static WARNED: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
             let mut warned = WARNED.lock().unwrap_or_else(|p| p.into_inner());
             if !warned.contains(&run.names.raster_early) {
@@ -278,14 +308,19 @@ fn record_phase(
         clip,
     };
     let mut rec = ctx.graphics_cmds();
-    raster.encode_phase(
-        ctx.device,
-        ctx.queue,
-        &mut rec,
-        targets,
-        &raster_inputs,
-        phase,
-    );
+    let (device, queue) = (ctx.device, ctx.queue);
+    // While the renderer times its passes, each stage apart (`stage_name`).
+    let timed = ctx.gpu_scopes_enabled();
+    let mut time = |cmds: &mut helio_core::CommandRecorder<'_>, stage: VgRasterStage, begins: bool| {
+        let name = stage_name(run, phase, stage);
+        if begins {
+            ctx.begin_gpu_scope(cmds, name);
+        } else {
+            ctx.end_gpu_scope(cmds, name);
+        }
+    };
+    let timer: Option<crate::VgRasterTimer<'_>> = if timed { Some(&mut time) } else { None };
+    raster.encode_phase(device, queue, &mut rec, targets, &raster_inputs, phase, timer);
     if phase == 1 && crate::probe::enabled(run.names.raster_early) {
         crate::probe::record(ctx.device, &mut rec, run.names.raster_early, cull.state, cull.visible_clusters, inputs.instances, inputs.composed_objects.zip(inputs.composed_parts), inputs.stream.asset_quant, cull.bin_capacity);
     }

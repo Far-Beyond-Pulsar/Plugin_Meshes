@@ -198,7 +198,7 @@ fn gather(@builtin(global_invocation_id) id: vec3<u32>) {
     if any(last < first) { return; }
     let tree = atomicAdd(&counts[COUNT_TREES], 1u);
     if tree >= arrayLength(&trees) { return; }
-    trees[tree] = TracedTree(center, reach * 1.0001 + 0.001, index, slot, covered.x, covered.y, vec3<f32>(0.0), 0.0, vec4<u32>(0u));
+    trees[tree] = TracedTree(center, reach * 1.0001 + 0.001, index, slot, covered.x, covered.y, vec3<f32>(0.0), 0u, vec4<u32>(0u));
     for (var y = first.y; y <= last.y; y++) {
         for (var x = first.x; x <= last.x; x++) {
             atomicAdd(&cells[y * GRID_SIDE + x].count, 1u);

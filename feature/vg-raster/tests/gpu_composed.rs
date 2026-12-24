@@ -241,7 +241,7 @@ fn draw(g: &Gpu, setup: Setup) -> Drawn {
     }
     table.extend_from_slice(bytemuck::bytes_of(&part([0.55, 0.0, -2.0], 1, setup.kind1)));
     let hw_tris = 64;
-    let mut hw = [DrawIndirectArgs::default(); 4];
+    let mut hw = [DrawIndirectArgs::default(); HW_DRAWS];
     hw[hw_bin_for_tris(hw_tris)] = DrawIndirectArgs { vertex_count: 3 * HW_BIN_CAPS[hw_bin_for_tris(hw_tris)], instance_count: 1, first_vertex: 0, first_instance: 0 };
     let buffers = (
         buffer_init(g, "camera", &[camera], st),
@@ -257,7 +257,7 @@ fn draw(g: &Gpu, setup: Setup) -> Drawn {
         buffer_init(g, "sw dispatch", &sw_dispatch_args(1), wgpu::BufferUsages::INDIRECT),
     );
     let contexts = context.map(|c| buffer_init(g, "contexts", &[c], st));
-    let hw_ranges = buffer_init(g, "hw ranges", &[0u32; 8], wgpu::BufferUsages::VERTEX);
+    let hw_ranges = buffer_init(g, "hw ranges", &[0u32; 2 * HW_DRAWS], wgpu::BufferUsages::VERTEX);
     let raster = VgRaster::new(&g.device, VgRasterConfig { force_tile_fallback: setup.fallback, ..Default::default() });
     assert_eq!(raster.uses_tile_fallback(), setup.fallback || !g.int64);
     let mut targets = VgTargets::new(&g.device, W, H, &raster);

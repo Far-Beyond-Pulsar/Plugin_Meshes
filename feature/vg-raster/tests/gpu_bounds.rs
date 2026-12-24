@@ -124,7 +124,7 @@ fn run(g: &Gpu, force_fallback: bool) -> Output {
     let mut object = [0f32; 60];
     object[4..20].copy_from_slice(&Mat4::IDENTITY.to_cols_array());
     // No hardware cluster: every bin draws nothing.
-    let hw = [DrawIndirectArgs::default(); 4];
+    let hw = [DrawIndirectArgs::default(); HW_DRAWS];
     let buffers = (
         buffer_init(g, "camera", &[camera], st),
         buffer_init(g, "pages", &pages, st),
@@ -136,7 +136,7 @@ fn run(g: &Gpu, force_fallback: bool) -> Output {
         buffer_init(g, "sw meta", &[SwMeta { first: 0, count: 1, _pad: [0; 2] }], st),
         buffer_init(g, "sw dispatch", &sw_dispatch_args(1), wgpu::BufferUsages::INDIRECT),
     );
-    let hw_ranges = buffer_init(g, "hw ranges", &[0u32; 8], wgpu::BufferUsages::VERTEX);
+    let hw_ranges = buffer_init(g, "hw ranges", &[0u32; 2 * HW_DRAWS], wgpu::BufferUsages::VERTEX);
     let raster = VgRaster::new(&g.device, VgRasterConfig { force_tile_fallback: force_fallback, ..Default::default() });
     assert_eq!(raster.uses_tile_fallback(), force_fallback || !g.int64);
     let mut targets = VgTargets::new(&g.device, W, H, &raster);

@@ -37,7 +37,9 @@ pulsar_scenedb::pulsar_reflection::inventory::submit! {
 pub(super) fn skinned_draw(mesh: &SkeletalMeshComponent) -> StaticMeshDraw {
     StaticMeshDraw {
         bounds_local: mesh.bounds_local,
-        flags: helio_mesh_api::INSTANCE_FLAG_MOVABLE | helio_mesh_api::INSTANCE_FLAG_SKINNED,
+        flags: helio_mesh_api::INSTANCE_FLAG_MOVABLE
+            | helio_mesh_api::INSTANCE_FLAG_SKINNED
+            | if mesh.receives_decals { 0 } else { helio_mesh_api::INSTANCE_FLAG_NO_DECALS },
         // Skinned meshes are never virtual geometry.
         vg_asset: [0; 4],
         // Nor do they have impostors.

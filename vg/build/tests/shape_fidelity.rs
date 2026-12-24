@@ -585,7 +585,10 @@ pub fn cam_for(center: V3, radius: f32, frac: f32, yaw: f32, pitch: f32) -> Cam 
 /// Builds `mesh`, then for every camera compares the cut (tau 1 px at `height`) with the full mesh.
 pub fn cpu_ab(name: &str, mesh: &RawMesh, height: u32, out: Option<&Path>) -> Vec<(String, usize, ShotDiff)> {
     let started = std::time::Instant::now();
-    let bytes = build_vgeo(&mesh.input(), &BuildOptions { content_id: [1, 2], resident_levels: 2 }).unwrap();
+    // VGFIX_KEEP_COVER: as with the project setting Keep Thin Shapes.
+    let keep = std::env::var_os("VGFIX_KEEP_COVER").is_some();
+    let options = BuildOptions { content_id: [1, 2], resident_levels: 2 };
+    let bytes = build_vgeo_observed(&mesh.input(), &options, keep, &mut |_| {}).unwrap();
     let r = VgeoReader::parse(&bytes).unwrap();
     let (c, rad) = mesh.bounds();
     let full = full_tris(mesh);
@@ -1082,4 +1085,260 @@ fn parts_ab_synthetic() {
         std::fs::create_dir_all(o).unwrap();
     }
     parts_ab("canopy", &leaf_fan_with(6000, 1.0, 0.07, 11, true), &PartsOptions::default(), 768, out.as_deref());
+}
+
+// ── textures ─────────────────────────────────────────────────────────────────────────────────
+
+/// A picture and its halvings.
+struct Texture {
+    mips: Vec<image::Rgb32FImage>,
+    /// Its cut-out, where it has one.
+    alpha: Option<image::GrayImage>,
+}
+
+impl Texture {
+    fn open(path: &Path) -> Self {
+        let picture = image::open(path).unwrap();
+        let alpha = picture.color().has_alpha().then(|| {
+            let p = picture.to_rgba8();
+            image::GrayImage::from_fn(p.width(), p.height(), |x, y| image::Luma([p.get_pixel(x, y).0[3]]))
+        });
+        let mut mips = vec![picture.to_rgb32f()];
+        while mips.last().unwrap().width().min(mips.last().unwrap().height()) > 1 {
+            let m = mips.last().unwrap();
+            let half = image::Rgb32FImage::from_fn(m.width() / 2, m.height() / 2, |x, y| {
+                let p = |dx, dy| m.get_pixel(2 * x + dx, 2 * y + dy).0;
+                let q = [p(0, 0), p(1, 0), p(0, 1), p(1, 1)];
+                image::Rgb([0, 1, 2].map(|c| q.iter().map(|p| p[c]).sum::<f32>() / 4.0))
+            });
+            mips.push(half);
+        }
+        Self { mips, alpha }
+    }
+
+    /// Whether the cut-out leaves something there.
+    fn solid(&self, uv: [f32; 2]) -> bool {
+        self.alpha.as_ref().is_none_or(|a| {
+            let at = |u: f32, n: u32| ((u.rem_euclid(1.0) * n as f32) as u32).min(n - 1);
+            a.get_pixel(at(uv[0], a.width()), at(uv[1], a.height())).0[0] >= 85
+        })
+    }
+
+    fn texel(&self, uv: [f32; 2], mip: f32) -> V3 {
+        let m = &self.mips[(mip.max(0.0).round() as usize).min(self.mips.len() - 1)];
+        let at = |u: f32, n: u32| ((u.rem_euclid(1.0) * n as f32) as u32).min(n - 1);
+        m.get_pixel(at(uv[0], m.width()), at(uv[1], m.height())).0
+    }
+}
+
+type UvTri = [(V3, [f32; 2]); 3];
+
+/// Coverage and colour of every pixel, 4 x 4 samples each. A triangle reads the mip its own
+/// texture density asks for, as a GPU does: one reaching across charts reads a very coarse one.
+fn textured(tris: &[UvTri], tex: &Texture, cam: &Cam, w: u32, h: u32) -> Vec<(f32, V3)> {
+    const SS: u32 = 4;
+    let (sw, sh) = (w * SS, h * SS);
+    let f = cam.forward();
+    let right = norm3(cross3(f, [0.0, 1.0, 0.0]));
+    let up = cross3(right, f);
+    let scale = cam.scale(sh);
+    let size = (tex.mips[0].width() as f32, tex.mips[0].height() as f32);
+    let mut hits = vec![(f32::INFINITY, [0f32; 3]); (sw * sh) as usize];
+    for t in tris {
+        let s = t.map(|(p, _)| {
+            let d = sub3(p, cam.p);
+            let z = dot3(d, f);
+            [sw as f32 * 0.5 + dot3(d, right) / z * scale, sh as f32 * 0.5 - dot3(d, up) / z * scale, z]
+        });
+        let cross = |a: [f32; 2], b: [f32; 2], c: [f32; 2]| (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+        let q = s.map(|s| [s[0], s[1]]);
+        let area = cross(q[0], q[1], q[2]);
+        if area.abs() < 1e-9 || s.iter().any(|s| s[2] < 0.05) {
+            continue;
+        }
+        let texels = cross(t[0].1, t[1].1, t[2].1).abs() * size.0 * size.1;
+        let mip = 0.5 * (texels * (SS * SS) as f32 / area.abs()).max(1e-9).log2();
+        let range = |k: usize, n: u32| {
+            let (a, b) = (q[0][k].min(q[1][k]).min(q[2][k]), q[0][k].max(q[1][k]).max(q[2][k]));
+            (a.floor().max(0.0) as u32, b.ceil().clamp(0.0, n as f32) as u32)
+        };
+        let ((x0, x1), (y0, y1)) = (range(0, sw), range(1, sh));
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let p = [x as f32 + 0.5, y as f32 + 0.5];
+                let b = [cross(q[1], q[2], p) / area, cross(q[2], q[0], p) / area, cross(q[0], q[1], p) / area];
+                if b.iter().any(|&b| b < 0.0) {
+                    continue;
+                }
+                let z = 1.0 / (b[0] / s[0][2] + b[1] / s[1][2] + b[2] / s[2][2]);
+                let hit = &mut hits[(y * sw + x) as usize];
+                if z < hit.0 {
+                    let uv = [0, 1].map(|c| (0..3).map(|k| t[k].1[c] * b[k] / s[k][2]).sum::<f32>() * z);
+                    if tex.solid(uv) {
+                        *hit = (z, tex.texel(uv, mip));
+                    }
+                }
+            }
+        }
+    }
+    let pixel = |i: u32| {
+        let (x, y) = (i % w, i / w);
+        let (mut n, mut c) = (0f32, [0f32; 3]);
+        for s in 0..SS * SS {
+            let hit = hits[((y * SS + s / SS) * sw + x * SS + s % SS) as usize];
+            if hit.0.is_finite() {
+                n += 1.0;
+                c = [0, 1, 2].map(|k| c[k] + hit.1[k]);
+            }
+        }
+        (n / (SS * SS) as f32, c.map(|c| c / n.max(1.0)))
+    };
+    (0..w * h).map(pixel).collect()
+}
+
+/// Mean, 95th and 99th percentile of the colour difference (0..255, the largest channel) of the
+/// pixels both cover fully.
+fn colour_off(a: &[(f32, V3)], b: &[(f32, V3)]) -> [f32; 3] {
+    let mut off: Vec<f32> = a
+        .iter()
+        .zip(b)
+        .filter(|(a, b)| a.0 > 0.99 && b.0 > 0.99)
+        .map(|(a, b)| (0..3).map(|k| (a.1[k] - b.1[k]).abs() * 255.0).fold(0.0, f32::max))
+        .collect();
+    off.sort_unstable_by(f32::total_cmp);
+    let at = |s: f32| off.get(((off.len().max(1) - 1) as f32 * s) as usize).copied().unwrap_or(0.0);
+    [off.iter().sum::<f32>() / off.len().max(1) as f32, at(0.95), at(0.99)]
+}
+
+/// Whether the cuts show other texels than the full mesh: `VGFIX_MESHES` as for
+/// [`cpu_ab_real_meshes`] with `VGFIX_TEXTURES` (name=picture;...), at 1080 px high and an error
+/// of 1.33 px. Beside it what moving the camera by half a pixel changes in the full mesh.
+#[test]
+#[ignore = "real assets: VGFIX_MESHES and VGFIX_TEXTURES"]
+fn cpu_textures_real_meshes() {
+    let list = |v: &str| -> Vec<(String, String)> {
+        let v = std::env::var(v).unwrap();
+        v.split(';').filter_map(|s| s.split_once('=')).map(|(a, b)| (a.into(), b.into())).collect()
+    };
+    let out = std::env::var_os("VGFIX_CPU_OUT").map(PathBuf::from);
+    let textures = list("VGFIX_TEXTURES");
+    for (name, path) in list("VGFIX_MESHES") {
+        let tex = Texture::open(Path::new(&textures.iter().find(|t| t.0 == name).unwrap().1));
+        let mesh = read_mesh(Path::new(&path));
+        let bytes = build_vgeo(&mesh.input(), &BuildOptions { content_id: [1, 2], resident_levels: 2 }).unwrap();
+        let r = VgeoReader::parse(&bytes).unwrap();
+        let (c, rad) = mesh.bounds();
+        let stride = helio_vg_format::ATTR_STRIDE as usize;
+        let uv = |a: &[u8], i: usize| VertexAttr::decode(&a[i * stride..]).unwrap().uv0;
+        let full: Vec<UvTri> = mesh
+            .indices
+            .chunks_exact(3)
+            .map(|t| [t[0], t[1], t[2]].map(|i| (mesh.positions[i as usize], uv(&mesh.attributes, i as usize))))
+            .collect();
+        let (w, h) = (1440, 1080);
+        for (cam_name, frac, yaw, pitch) in CAMS {
+            let cam = cam_for(c, rad, frac, yaw, pitch);
+            let sel = r.select_clusters(1.33, &Projection { eye: cam.p, scale: cam.scale(h) }).unwrap();
+            let mut cut: Vec<UvTri> = Vec::new();
+            for s in &sel {
+                let d = r.decode(s).unwrap();
+                cut.extend(d.tris.iter().map(|t| t.map(|i| (d.positions[i as usize], uv(&d.attributes, i as usize)))));
+            }
+            let moved = Cam { p: cam.p, yaw: cam.yaw + 0.5 / cam.scale(h), pitch };
+            let ((a, b), shifted) = rayon::join(
+                || rayon::join(|| textured(&cut, &tex, &cam, w, h), || textured(&full, &tex, &cam, w, h)),
+                || textured(&full, &tex, &moved, w, h),
+            );
+            let (off, floor) = (colour_off(&a, &b), colour_off(&shifted, &b));
+            println!(
+                "CPUAB {name} {cam_name}: {} of {} tris | colour off mean {:.2} p95 {:.1} p99 {:.1} | half a pixel moved {:.2} {:.1} {:.1}",
+                cut.len(), full.len(), off[0], off[1], off[2], floor[0], floor[1], floor[2]
+            );
+            if let Some(out) = &out {
+                std::fs::create_dir_all(out).unwrap();
+                let half = ((frac * h as f32 * 0.55) as u32).clamp(24, h / 2);
+                let picture = |s: &[(f32, V3)]| {
+                    RgbImage::from_fn(2 * half, 2 * half, |x, y| {
+                        let (cover, c) = s[((y + h / 2 - half) * w + x + w / 2 - half) as usize];
+                        image::Rgb(c.map(|c| ((c * cover + 0.55 * (1.0 - cover)) * 255.0) as u8))
+                    })
+                };
+                let sheet = hstack(&[picture(&a), picture(&b)]);
+                let grow = (512 / (2 * half)).max(1);
+                let sheet = image::imageops::resize(&sheet, sheet.width() * grow, sheet.height() * grow, image::imageops::FilterType::Nearest);
+                sheet.save(out.join(format!("{name}_{cam_name}_textured_cut-left_full-right.png"))).unwrap();
+            }
+        }
+    }
+}
+
+/// What the levels are worth from afar: `VGFIX_MESHES` and `VGFIX_TEXTURES` as for
+/// [`cpu_textures_real_meshes`], one view of the mesh 2048 px across and then half of that five
+/// times, at an error of 1.33 px. Triangles, the area covered and its mean colour against the full mesh.
+#[test]
+#[ignore = "real assets: VGFIX_MESHES and VGFIX_TEXTURES"]
+fn cpu_ladder_real_meshes() {
+    let list = |v: &str| -> Vec<(String, String)> {
+        let v = std::env::var(v).unwrap();
+        v.split(';').filter_map(|s| s.split_once('=')).map(|(a, b)| (a.into(), b.into())).collect()
+    };
+    let out = std::env::var_os("VGFIX_CPU_OUT").map(PathBuf::from);
+    let textures = list("VGFIX_TEXTURES");
+    let keep = std::env::var_os("VGFIX_KEEP_COVER").is_some();
+    for (name, path) in list("VGFIX_MESHES") {
+        let tex = textures.iter().find(|t| t.0 == name).map(|t| Texture::open(Path::new(&t.1)));
+        let tex = tex.unwrap_or_else(|| Texture { mips: vec![image::Rgb32FImage::from_pixel(1, 1, image::Rgb([0.5; 3]))], alpha: None });
+        let mesh = read_mesh(Path::new(&path));
+        let options = BuildOptions { content_id: [1, 2], resident_levels: 2 };
+        let started = std::time::Instant::now();
+        let bytes = build_vgeo_observed(&mesh.input(), &options, keep, &mut |_| {}).unwrap();
+        let took = started.elapsed().as_secs_f32();
+        let r = VgeoReader::parse(&bytes).unwrap();
+        let (c, rad) = mesh.bounds();
+        let stride = helio_vg_format::ATTR_STRIDE as usize;
+        let uv = |a: &[u8], i: usize| VertexAttr::decode(&a[i * stride..]).unwrap().uv0;
+        let full: Vec<UvTri> = mesh
+            .indices
+            .chunks_exact(3)
+            .map(|t| [t[0], t[1], t[2]].map(|i| (mesh.positions[i as usize], uv(&mesh.attributes, i as usize))))
+            .collect();
+        println!("LADDER {name}: {} tris, radius {rad:.2} m, {} pages, {took:.1} s", full.len(), r.header.asset.page_count);
+        for size in [2048u32, 1024, 512, 256, 128, 64] {
+            let h = (size as f32 / 0.9) as u32;
+            let cam = cam_for(c, rad, 0.9, 0.6, -0.35);
+            let sel = r.select_clusters(1.33, &Projection { eye: cam.p, scale: cam.scale(h) }).unwrap();
+            let mut cut: Vec<UvTri> = Vec::new();
+            let mut error = 0.0f32;
+            for s in &sel {
+                error = error.max(s.cluster.self_error);
+                let d = r.decode(s).unwrap();
+                cut.extend(d.tris.iter().map(|t| t.map(|i| (d.positions[i as usize], uv(&d.attributes, i as usize)))));
+            }
+            let (a, b) = rayon::join(|| textured(&cut, &tex, &cam, h, h), || textured(&full, &tex, &cam, h, h));
+            let total = |s: &[(f32, V3)]| {
+                let n: f32 = s.iter().map(|s| s.0).sum();
+                (n, [0, 1, 2].map(|k| s.iter().map(|s| s.0 * s.1[k]).sum::<f32>() / n.max(1e-9) * 255.0))
+            };
+            let ((ca, ma), (cb, mb)) = (total(&a), total(&b));
+            let both: f32 = a.iter().zip(&b).map(|(a, b)| a.0.min(b.0)).sum();
+            let any: f32 = a.iter().zip(&b).map(|(a, b)| a.0.max(b.0)).sum();
+            println!(
+                "LADDER {name} {size:5} px: {:8} tris ({:.2} a covered px), largest error {error:.4} m | area {:.3} overlap {:.3} | colour {:.0} {:.0} {:.0} for {:.0} {:.0} {:.0}",
+                cut.len(), cut.len() as f32 / cb, ca / cb, both / any, ma[0], ma[1], ma[2], mb[0], mb[1], mb[2]
+            );
+            if let Some(out) = &out {
+                std::fs::create_dir_all(out).unwrap();
+                let picture = |s: &[(f32, V3)]| {
+                    RgbImage::from_fn(h, h, |x, y| {
+                        let (cover, c) = s[(y * h + x) as usize];
+                        image::Rgb(c.map(|c| ((c * cover + 0.75 * (1.0 - cover)) * 255.0) as u8))
+                    })
+                };
+                let sheet = hstack(&[picture(&a), picture(&b)]);
+                let grow = (1100 / h).max(1);
+                let sheet = image::imageops::resize(&sheet, sheet.width() * grow, sheet.height() * grow, image::imageops::FilterType::Nearest);
+                sheet.save(out.join(format!("{name}_{size:04}_cut-left_full-right.png"))).unwrap();
+            }
+        }
+    }
 }

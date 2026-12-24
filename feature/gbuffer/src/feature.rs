@@ -104,9 +104,11 @@ impl Feature for GBufferDrawers {
                 "Instances other plugins offer (helio_mesh_api::ClassicSources: stored foliage near plants, no entity each) drawn after the batch with the same program and material pipelines, into the open G-buffer. A member only while an offered source is live.",
                 |build| {
                     let sources = build.env.shared(helio_mesh_api::ClassicSources::default).clone();
+                    let fades = build.env.setting::<helio_mesh_api::MeshSetLink>().is_some_and(|sets| sets.build_fading());
                     let mut pass = GBufferPass::new(build.env.device)
                         .with_specular_aa(specular_aa(build.env))
                         .with_view(helio_frame_api::view::view_of(build.env))
+                        .with_row_dissolve(fades)
                         .classic_sources(sources);
                     if let Some(templates) = build.env.setting::<helio_mats::MaterialTemplates>() {
                         pass = pass.with_template_registry(templates.opaque.clone());

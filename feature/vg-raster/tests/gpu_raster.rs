@@ -173,13 +173,23 @@ struct Scene {
     sw_first: u32,
     sw_count: u32,
     hw_tris: u32,
+    /// The surface family (0 one-sided, 1 two-sided) cluster A is drawn in.
+    hw_family: usize,
 }
 
 fn scene() -> Scene {
+    scene_of(0, false)
+}
+
+/// Cluster A in surface family `hw_family`, seen from behind when `behind`.
+fn scene_of(hw_family: usize, behind: bool) -> Scene {
     let mut pool = PagePool::default();
     // A: HW cluster, 4x4 grid (32 tris) at z = -2, nonzero offsets keep pixel
     // centers off triangle edges. At z=-2 with a 90 deg fov, ndc = x / 2.
-    let (p, t) = grid(-1.013, -0.987, 2.0, -2.0, 4);
+    let (p, mut t) = grid(-1.013, -0.987, 2.0, -2.0, 4);
+    if behind {
+        t.iter_mut().for_each(|t| t.swap(1, 2));
+    }
     pool.push(&p, &t, 0, 0);
     // B: SW cluster, 8x8 grid (128 tris) of ~1.5 px triangles at z = -1.
     let (p, t) = grid(-0.4017, -0.3983, 0.8, -1.0, 8);
@@ -208,6 +218,7 @@ fn scene() -> Scene {
         sw_first: PAD + 1,
         sw_count: 2,
         hw_tris: 32,
+        hw_family,
     }
 }
 
@@ -239,16 +250,17 @@ fn resources(g: &Gpu, s: &Scene) -> Resources {
     };
     let mut object = [0f32; 60];
     object[4..20].copy_from_slice(&Mat4::IDENTITY.to_cols_array());
-    let mut hw = [DrawIndirectArgs::default(); 4];
-    hw[hw_bin_for_tris(s.hw_tris)] = DrawIndirectArgs {
+    let mut hw = [DrawIndirectArgs::default(); HW_DRAWS];
+    let draw = s.hw_family * HW_BIN_CAPS.len() + hw_bin_for_tris(s.hw_tris);
+    hw[draw] = DrawIndirectArgs {
         vertex_count: 3 * HW_BIN_CAPS[hw_bin_for_tris(s.hw_tris)],
         instance_count: 1,
         first_vertex: 0,
         first_instance: 0,
     };
     // The HW bins' `{first, count}`: the HW cluster's row is at `PAD`.
-    let mut ranges = [[0u32; 2]; 4];
-    ranges[hw_bin_for_tris(s.hw_tris)] = [PAD, 1];
+    let mut ranges = [[0u32; 2]; HW_DRAWS];
+    ranges[draw] = [PAD, 1];
     // Pad rows repeat cluster A: a draw that loses its base draws A under a pad's id.
     let mut visible = vec![s.built.visible[0]; PAD as usize];
     visible.extend_from_slice(&s.built.visible);
@@ -559,6 +571,27 @@ fn check_tier2(s: &Scene, o: &Output) {
         r.tile_counters.iter().skip(1).step_by(2).sum(),
     );
     assert!(gh.abs_diff(rh) * 50 <= rh.max(1), "hits {gh} vs {rh}");
+}
+
+/// The two-sided family draws a surface from behind exactly where the one-sided one draws it from
+/// the front; the one-sided one draws nothing of it from behind.
+#[test]
+fn the_two_sided_family_keeps_back_faces() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(g) = gpu() else {
+        eprintln!("skipping: no GPU adapter");
+        return;
+    };
+    let front = run(&g, &scene(), true);
+    let covered = |o: &Output| -> Vec<bool> { o.vis.iter().map(|&v| v != VIS_EMPTY).collect() };
+    let want = covered(&front);
+    assert!(want.iter().any(|&c| c));
+    for behind in [false, true] {
+        let two = run(&g, &scene_of(1, behind), true);
+        assert!(covered(&two) == want, "two-sided, behind {behind}");
+        assert_eq!(two.depth, front.depth, "two-sided, behind {behind}");
+    }
+    assert!(covered(&run(&g, &scene_of(0, true), true)).iter().all(|c| !c));
 }
 
 #[test]

@@ -17,7 +17,7 @@
 use rayon::prelude::*;
 
 use crate::acceptance::{basis, directions, Coverage};
-use crate::fidelity::{Proto, V3};
+use crate::fidelity::{Material, Proto, V3};
 
 /// Fine cells along the longest side of a direction's image, and in the image, at most.
 const MAX_SIDE: f32 = 4096.0;
@@ -77,11 +77,11 @@ pub struct At {
 }
 
 /// Every triangle of `forms` projected on (`u`, `v`) and filled (a cell is hit when its middle is
-/// inside a triangle).
+/// inside a triangle, on what its cut-out leaves of it).
 pub(crate) fn fill(form: &dyn Triangles, d: (V3, V3, [f32; 2]), cell: f32, columns: usize, rows: usize) -> Cells {
     let mut hit = vec![0u8; columns * rows];
     let (u, v, origin) = d;
-    form.each(&mut |t: [V3; 3]| {
+    form.each_cut(&mut |t: [V3; 3], cut: Option<([[f32; 2]; 3], &Cutout)>| {
         let p: [[f32; 2]; 3] = t.map(|q| {
             let on = |a: V3| q[0] * a[0] + q[1] * a[1] + q[2] * a[2];
             [(on(u) - origin[0]) / cell - 0.5, (on(v) - origin[1]) / cell - 0.5]
@@ -103,7 +103,21 @@ pub(crate) fn fill(form: &dyn Triangles, d: (V3, V3, [f32; 2]), cell: f32, colum
             let (x0, x1) = (from.ceil().max(0.0), to.floor().min(columns as f32 - 1.0));
             if x0 <= x1 {
                 let row = y as usize * columns;
-                hit[row + x0 as usize..=row + x1 as usize].fill(1);
+                let cells = &mut hit[row + x0 as usize..=row + x1 as usize];
+                match cut {
+                    None => cells.fill(1),
+                    Some((uv, mask)) => {
+                        let det = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[2][0] - p[0][0]) * (p[1][1] - p[0][1]);
+                        // On edge it covers nothing a cell wide.
+                        let by = if det.abs() < 1e-12 { 0.0 } else { 1.0 / det };
+                        for (x, cell) in (x0 as usize..).zip(cells) {
+                            let (dx, dy) = (x as f32 - p[0][0], y - p[0][1]);
+                            let b = (dx * (p[2][1] - p[0][1]) - dy * (p[2][0] - p[0][0])) * by;
+                            let c = (dy * (p[1][0] - p[0][0]) - dx * (p[1][1] - p[0][1])) * by;
+                            *cell |= u8::from(mask.keeps(std::array::from_fn(|k| uv[0][k] + b * (uv[1][k] - uv[0][k]) + c * (uv[2][k] - uv[0][k]))));
+                        }
+                    }
+                }
             }
             y += 1.0;
         }
@@ -175,6 +189,93 @@ fn summed(of: impl Iterator<Item = (f64, f64)>) -> (f64, f64) {
 /// A form as its triangles.
 pub trait Triangles: Sync {
     fn each(&self, to: &mut dyn FnMut([V3; 3]));
+
+    /// The same, each with its corners' uvs and what cuts it out, if anything does.
+    fn each_cut<'a>(&'a self, to: &mut dyn FnMut([V3; 3], Option<([[f32; 2]; 3], &'a Cutout)>)) {
+        self.each(&mut |t| to(t, None));
+    }
+}
+
+/// What a material's alpha test leaves of a surface.
+#[derive(Clone, Debug)]
+pub struct Cutout {
+    w: usize,
+    h: usize,
+    alpha: Vec<f32>,
+    cutoff: f32,
+}
+
+impl Cutout {
+    /// Per material: its cut-out, when it has a texture and tests it.
+    pub fn of(materials: &[Material]) -> Vec<Option<Self>> {
+        materials
+            .iter()
+            .map(|m| {
+                let (t, cutoff) = (m.albedo.as_ref()?, m.alpha_cutoff?);
+                Some(Self { w: t.w as usize, h: t.h as usize, alpha: t.texels.iter().map(|x| x[3]).collect(), cutoff })
+            })
+            .collect()
+    }
+
+    /// Whether the surface at `uv` is there (bilinear, wrapping, as [`crate::fidelity::Texture::sample`]).
+    pub fn keeps(&self, uv: [f32; 2]) -> bool {
+        let (x, y) = (uv[0] * self.w as f32 - 0.5, uv[1] * self.h as f32 - 0.5);
+        let (fx, fy) = (x - x.floor(), y - y.floor());
+        let at = |i: i64, j: i64| self.alpha[(y.floor() as i64 + j).rem_euclid(self.h as i64) as usize * self.w + (x.floor() as i64 + i).rem_euclid(self.w as i64) as usize];
+        let row = |j| at(0, j) + (at(1, j) - at(0, j)) * fx;
+        row(0) + (row(1) - row(0)) * fy >= self.cutoff
+    }
+}
+
+/// A form with its materials' cut-outs ([`Cutout::of`]; empty: none).
+pub struct Cut<'a> {
+    pub form: &'a Proto,
+    pub masks: &'a [Option<Cutout>],
+}
+
+impl Cut<'_> {
+    fn mask(&self, triangle: usize) -> Option<&Cutout> {
+        self.masks.get(*self.form.tri_material.get(triangle)? as usize)?.as_ref()
+    }
+
+    /// The share of the form's area its cut-outs leave (1 for a form without any).
+    pub fn kept(&self) -> f32 {
+        /// Samples along a triangle's side.
+        const N: usize = 12;
+        let (mut all, mut kept) = (0.0f64, 0.0f64);
+        for (i, t) in self.form.tris.iter().enumerate() {
+            let [a, b, c] = t.map(|i| &self.form.verts[i as usize]);
+            let (ab, ac) = (crate::skeleton::sub(b.p, a.p), crate::skeleton::sub(c.p, a.p));
+            let area = f64::from(crate::skeleton::length(crate::skeleton::cross(ab, ac)));
+            all += area;
+            let Some(mask) = self.mask(i) else {
+                kept += area;
+                continue;
+            };
+            let (mut hit, mut of) = (0u32, 0u32);
+            for y in 0..N {
+                for x in 0..N - y {
+                    let (s, r) = ((x as f32 + 1.0 / 3.0) / N as f32, (y as f32 + 1.0 / 3.0) / N as f32);
+                    hit += u32::from(mask.keeps(std::array::from_fn(|k| a.uv[k] + s * (b.uv[k] - a.uv[k]) + r * (c.uv[k] - a.uv[k]))));
+                    of += 1;
+                }
+            }
+            kept += area * f64::from(hit) / f64::from(of);
+        }
+        if all > 0.0 { (kept / all) as f32 } else { 1.0 }
+    }
+}
+
+impl Triangles for Cut<'_> {
+    fn each(&self, to: &mut dyn FnMut([V3; 3])) {
+        self.form.each(to);
+    }
+
+    fn each_cut<'a>(&'a self, to: &mut dyn FnMut([V3; 3], Option<([[f32; 2]; 3], &'a Cutout)>)) {
+        for (i, t) in self.form.tris.iter().enumerate() {
+            to(t.map(|i| self.form.verts[i as usize].p), self.mask(i).map(|m| (t.map(|i| self.form.verts[i as usize].uv), m)));
+        }
+    }
 }
 
 impl Triangles for Proto {
@@ -186,7 +287,7 @@ impl Triangles for Proto {
 }
 
 impl Reference {
-    pub fn of(full: &Proto) -> Option<Self> {
+    pub fn of(full: &dyn Triangles) -> Option<Self> {
         Self::new(full, &directions())
     }
 
@@ -196,11 +297,11 @@ impl Reference {
     }
 
     /// The reference of one piece whose thinnest part is `thin`: no finer than that part needs (a
-    /// plant has hundreds of pieces, most of them a leaf).
-    pub fn of_piece(full: &Proto, thin: f32) -> Option<Self> {
+    /// plant has hundreds of pieces, most of them a leaf). `masks`: its materials' cut-outs.
+    pub fn of_piece(full: &Proto, thin: f32, masks: &[Option<Cutout>]) -> Option<Self> {
         let across = full.verts.iter().fold(([f32::MAX; 3], [f32::MIN; 3]), |(lo, hi), v| (std::array::from_fn(|k| lo[k].min(v.p[k])), std::array::from_fn(|k| hi[k].max(v.p[k]))));
         let extent = (0..3).map(|k| across.1[k] - across.0[k]).fold(0.0f32, f32::max);
-        Self::sampled(full, &directions(), (CELLS_IN_THIN * extent / thin.max(1e-9)).clamp(MIN_SIDE, MAX_PIECE_SIDE))
+        Self::sampled(&Cut { form: full, masks }, &directions(), (CELLS_IN_THIN * extent / thin.max(1e-9)).clamp(MIN_SIDE, MAX_PIECE_SIDE))
     }
 
     fn sampled(full: &dyn Triangles, along: &[V3], side: f32) -> Option<Self> {
@@ -267,7 +368,7 @@ impl Reference {
 
     /// The covered area of `form` over the full prototype's, over the directions, and from each of
     /// them alone ([`Self::along`]).
-    pub fn areas(&self, form: &Proto) -> (f64, Vec<f64>) {
+    pub fn areas(&self, form: &dyn Triangles) -> (f64, Vec<f64>) {
         let covered: Vec<u64> = self.directions.par_iter().map(|d| fill(form, (d.u, d.v, d.origin), self.cell, d.columns, d.rows).covered()).collect();
         let all = covered.iter().sum::<u64>() as f64 / (self.directions.iter().map(|d| d.covered).sum::<u64>() as f64).max(1.0);
         (all, covered.iter().zip(&self.directions).map(|(&c, d)| c as f64 / (d.covered as f64).max(1.0)).collect())
@@ -288,7 +389,7 @@ impl Reference {
     /// The smallest size from which `accepted` holds at every larger one (`None` when it fails at the
     /// largest), and how `form` covers at the largest: [`from_size`] of [`Self::curve`], measured
     /// no finer than the first failure.
-    pub fn nearest(&self, form: &Proto, accepted: impl Fn(&Coverage) -> bool) -> (Option<At>, Option<At>) {
+    pub fn nearest(&self, form: &dyn Triangles, accepted: impl Fn(&Coverage) -> bool) -> (Option<At>, Option<At>) {
         let (mut nearest, mut largest) = (None, None);
         for at in self.coarsest_first(form, &accepted) {
             largest = largest.or(Some(at));
@@ -300,7 +401,7 @@ impl Reference {
     }
 
     /// `form` at each size, coarsest first, until one is not worth going `on` from.
-    fn coarsest_first<'a>(&'a self, form: &Proto, on: impl Fn(&Coverage) -> bool + 'a) -> impl Iterator<Item = At> + 'a {
+    fn coarsest_first<'a>(&'a self, form: &dyn Triangles, on: impl Fn(&Coverage) -> bool + 'a) -> impl Iterator<Item = At> + 'a {
         let cells: Vec<Cells> = self.directions.par_iter().map(|d| fill(form, (d.u, d.v, d.origin), self.cell, d.columns, d.rows)).collect();
         let area = cells.iter().map(Cells::covered).sum::<u64>() as f64 / (self.directions.iter().map(|d| d.covered).sum::<u64>() as f64).max(1.0);
         let mut going = true;

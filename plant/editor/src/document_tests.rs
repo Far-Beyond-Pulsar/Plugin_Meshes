@@ -42,8 +42,8 @@ pub(crate) fn sample() -> PlantSource {
     let mirror = [[-1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 2.0], [0.0, 0.0, 1.0, 0.0]];
     PlantSource {
         materials: vec![
-            SourceMaterial { name: "bark".into(), role: MaterialRole::Solid, albedo: "bark.png".into(), base_color: [0.4; 3], alpha_cutoff: None, two_sided: false },
-            SourceMaterial { name: "leaf".into(), role: MaterialRole::Foliage, albedo: "leaf.png".into(), base_color: [0.2, 0.5, 0.1], alpha_cutoff: Some(0.5), two_sided: true },
+            SourceMaterial { name: "bark".into(), role: MaterialRole::Solid, albedo: "bark.png".into(), base_color: [0.4; 3], alpha_cutoff: None, two_sided: false, opacity: None },
+            SourceMaterial { name: "leaf".into(), role: MaterialRole::Foliage, albedo: "leaf.png".into(), base_color: [0.2, 0.5, 0.1], alpha_cutoff: Some(0.5), two_sided: true, opacity: None },
         ],
         meshes: vec![tube, leaf],
         prototypes: vec![Prototype { pieces: vec![Piece { mesh: 0, transform: IDENTITY }, Piece { mesh: 1, transform: shift(0.2) }, Piece { mesh: 1, transform: shift(0.4) }] }],

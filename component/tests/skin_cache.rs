@@ -246,6 +246,95 @@ fn the_skin_cache_poses_settles_and_skips_unchanged_poses() {
     assert_eq!(rows[instance.index() as usize], SkinCacheRow::default());
 }
 
+/// Instances of one mesh share its rest geometry and nothing else: each keeps
+/// its own pose, and giving one another mesh or removing it leaves the other
+/// as it was.
+#[test]
+fn instances_sharing_a_mesh_are_posed_changed_and_removed_apart() {
+    let Some((device, queue)) = device() else {
+        eprintln!("skipping: no GPU adapter available");
+        return;
+    };
+    let frame = Frame {
+        device: device.clone(),
+        queue: queue.clone(),
+    };
+    let mut world = mirrored_world(&device, &queue);
+    let still = Mat4::IDENTITY;
+    let up = Mat4::from_translation(Vec3::Z);
+    let first = skinned_mesh([still; 2]);
+    let mut second = first.clone();
+    second.set_palette(vec![up.to_cols_array_2d(); 2]);
+    assert!(Arc::ptr_eq(&first.vertices, &second.vertices));
+    assert!(Arc::ptr_eq(&first.indices, &second.indices));
+    assert!(Arc::ptr_eq(
+        &first.skin_vertices,
+        &second.skin_vertices
+    ));
+    let (a, b) = (world.spawn(), world.spawn());
+    world.insert(a, first);
+    world.insert(b, second);
+    let mut cache = SkinCache::new(device.clone());
+    frame.update(&world, &mut cache);
+
+    let at = |cache: &SkinCache, instance| -> Vec<[f32; 3]> {
+        let vertices = frame.vertices(cache, instance);
+        vertices.iter().map(|v| v.position).collect()
+    };
+    let rest = [Vec3::ZERO, Vec3::X, Vec3::X * 2.0];
+    let is = |got: Vec<[f32; 3]>, offset: Vec3| {
+        assert_eq!(got.len(), rest.len());
+        for (got, rest) in got.iter().zip(rest) {
+            assert!(close(*got, rest + offset), "{got:?} want {}", rest + offset);
+        }
+    };
+    is(at(&cache, a), Vec3::ZERO);
+    is(at(&cache, b), Vec3::Z);
+
+    // One is posed again: the other does not follow.
+    let higher = Mat4::from_translation(Vec3::Z * 3.0);
+    world
+        .get_mut::<SkeletalMeshComponent>(b)
+        .unwrap()
+        .set_palette(vec![higher.to_cols_array_2d(); 2]);
+    frame.update(&world, &mut cache);
+    is(at(&cache, a), Vec3::ZERO);
+    is(at(&cache, b), Vec3::Z * 3.0);
+
+    // One shows another mesh.
+    {
+        let mut mesh = world.get_mut::<SkeletalMeshComponent>(b).unwrap();
+        mesh.vertices = mesh
+            .vertices
+            .iter()
+            .map(|v| {
+                let mut v = *v;
+                v.position[1] += 5.0;
+                v
+            })
+            .collect();
+        mesh.geometry_key = MeshGeometryKey(8);
+    }
+    frame.update(&world, &mut cache);
+    is(at(&cache, b), Vec3::new(0.0, 5.0, 3.0));
+    is(at(&cache, a), Vec3::ZERO);
+    let own = world.get::<SkeletalMeshComponent>(a).unwrap();
+    assert_eq!(
+        own.vertices[0].position, [0.0; 3],
+        "the shared copy is as it was"
+    );
+
+    // One is unloaded: the other still skins, from the mesh pools too.
+    world.remove::<SkeletalMeshComponent>(b);
+    world
+        .get_mut::<SkeletalMeshComponent>(a)
+        .unwrap()
+        .set_palette(vec![up.to_cols_array_2d(); 2]);
+    frame.update(&world, &mut cache);
+    assert!(cache.instance(b).is_none());
+    is(at(&cache, a), Vec3::Z);
+}
+
 /// The drawers find a posed vertex by its number in the mesh pool, wherever in
 /// the pool its mesh is.
 #[test]

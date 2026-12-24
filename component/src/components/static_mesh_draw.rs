@@ -185,6 +185,9 @@ impl StaticMeshDraw {
         if tiles.is_some_and(|tiles| !tiles.occlusion_test) {
             flags |= helio_mesh_api::INSTANCE_FLAG_NO_OCCLUSION;
         }
+        if !mesh.receives_decals {
+            flags |= helio_mesh_api::INSTANCE_FLAG_NO_DECALS;
+        }
         if mesh.cut_away {
             flags |= helio_mesh_api::INSTANCE_FLAG_CUT_AWAY;
             // The drawers that cut test no virtual geometry cluster or
@@ -278,6 +281,22 @@ mod tests {
         assert_eq!(slot.effective_material_asset(), "materials/Mine.mat");
         slot.material_asset = "  ".into();
         assert_eq!(slot.effective_material_asset(), "materials/Default.mat");
+    }
+
+    /// A mesh takes decals unless it says otherwise, a saved level's that never says it included.
+    #[test]
+    fn a_mesh_that_takes_no_decals_says_so_on_its_rows() {
+        use super::StaticMeshDraw;
+        use crate::components::StaticMeshComponent;
+
+        let no_decals = helio_mesh_api::INSTANCE_FLAG_NO_DECALS;
+        let mut mesh = StaticMeshComponent::default();
+        assert_eq!(StaticMeshDraw::of(&mesh).flags & no_decals, 0);
+        let saved: StaticMeshComponent =
+            serde_json::from_value(serde_json::json!({ "mesh_asset": "rock.mesh" })).unwrap();
+        assert!(saved.receives_decals);
+        mesh.receives_decals = false;
+        assert_eq!(StaticMeshDraw::of(&mesh).flags & no_decals, no_decals);
     }
 
     /// A cut-away mesh (Pulsar-Native#2464) draws classically with the flag the

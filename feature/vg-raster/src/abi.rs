@@ -6,6 +6,9 @@ use bytemuck::{Pod, Zeroable};
 /// Triangle-count capacity of the four Tier 1 draw bins. A cluster with `n`
 /// triangles belongs to the first bin whose cap is `>= n`.
 pub const HW_BIN_CAPS: [u32; 4] = [32, 64, 96, 128];
+/// Hardware draws of a phase: [`HW_BIN_CAPS`] for each surface family, in the cull's
+/// order (one-sided, two-sided, cut-out).
+pub const HW_DRAWS: usize = 3 * HW_BIN_CAPS.len();
 
 /// Index of the Tier 1 bin a cluster with `tris` triangles belongs to.
 pub fn hw_bin_for_tris(tris: u32) -> usize {

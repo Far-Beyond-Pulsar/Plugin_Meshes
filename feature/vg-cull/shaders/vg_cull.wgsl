@@ -62,6 +62,15 @@ struct CullParams {
     // An instance that is not composed and whose whole bound is narrower on
     // screen than this many pixels draws nothing (0 = every instance draws).
     min_instance_px: f32,
+    // What the stored errors of an instance with leaves count (`has_leaves`):
+    // 1 as they are, less draws it coarser.
+    leaf_error: f32,
+    // A finer page is asked for only by a cluster in the view widened by this
+    // share of its size on every side; below 0: by every cluster of the cut.
+    ask_margin: f32,
+    // `sw_edge_px` of cut-out and two-sided surfaces: their software kernel
+    // reads the material for every pixel.
+    sw_edge_masked_px: f32,
 }
 
 struct PhaseParams {
@@ -140,12 +149,13 @@ const WG: u32 = 64u;
 const STACK_CAP: u32 = 1024u;
 const STACK_MASK: u32 = 1023u;
 const NO_JOB: vec2<u32> = vec2<u32>(0xffffffffu, 0xffffffffu);
-// Bounds on spinning (`VGC_SLOT_SPIN_MAX`, `VGC_IDLE_SPIN_MAX`, generated from
+// Bounds on the traversal (`VGC_SLOT_SPIN_MAX`, `VGC_WAVE_MAX`, generated from
 // the Rust constants), so a broken invariant shows up as a counted cut
 // (`VGC_STATX_SPIN_CUT`) instead of a device loss (never reached when the
 // invariants hold): a taken slot is written by a running workgroup right after
 // it reserved it, and an idle group only waits while some running group holds
-// work.
+// work. They are budgets for the whole dispatch, not for one wait: what a
+// driver's watchdog sees is their sum.
 const INF_ERR: f32 = 1.0e30;
 const HUGE_PX: f32 = 3.0e38;
 const ROOT_ONLY_TAU: f32 = 1.0e30;
@@ -173,6 +183,8 @@ struct Wave {
 }
 var<workgroup> wg_wave: Wave;
 var<workgroup> wg_planes: array<vec4<f32>, 5>;
+// The same planes with the sides moved out by `params.ask_margin`.
+var<workgroup> wg_ask_planes: array<vec4<f32>, 5>;
 
 // Emission staging (`emit_cluster`): the clusters a wave emits are collected
 // here and their bin slots reserved with one global atomic per bin per wave
@@ -213,6 +225,15 @@ fn stat_add(i: u32) {
 
 // The second block of counters (`stats_ext`), kept the same way.
 var<private> p_statx: array<u32, VGC_STATX_COUNT>;
+
+// Reads of unwritten queue slots this thread has made (`queue_take`).
+var<private> p_slot_spins: u32;
+
+// A wait or a workgroup that was cut. Counted whether or not the statistics
+// are on: the CPU empties the queues after one.
+fn spin_cut() {
+    p_statx[VGC_STATX_SPIN_CUT] += 1u;
+}
 
 fn statx_add(i: u32) {
     if (params.flags & VGC_FLAG_STATS) != 0u {
@@ -296,8 +317,9 @@ fn vp_row(r: u32) -> vec4<f32> {
 
 // Normalised frustum planes, inside when dot(n, p) + d >= 0. No far plane
 // (infinite reversed-Z projection); mirrors helio_core::depth::frustum_planes.
-fn frustum_plane(i: u32) -> vec4<f32> {
-    let r3 = vp_row(3u);
+// `reach`: how far out the sides are, 1 for the view's own.
+fn frustum_plane(i: u32, reach: f32) -> vec4<f32> {
+    let r3 = vp_row(3u) * select(1.0, reach, i < 4u);
     var p: vec4<f32>;
     switch i {
         case 0u: { p = r3 + vp_row(0u); }
@@ -379,7 +401,7 @@ fn cone_cull_allowed(m: mat4x4<f32>) -> bool {
     let l2 = length(c2);
     let low = min(l0, min(l1, l2));
     let high = max(l0, max(l1, l2));
-    if !(low > 0.0) || !(high <= 3.4028235e38) {
+    if !(low > 0.0) || !(high <= 3.4028234e38) {
         return false;
     }
     if high - low > UNIFORM_SCALE_TOLERANCE * high {
@@ -471,6 +493,12 @@ fn ctx_resolve(inst: VgInstance, row: StaticObjectRow) -> VgInstanceContext {
     var c = vg_context_of(inst, m, row.first_index, row.index_count);
     if !cone_cull_allowed(m) {
         c.flags = c.flags & ~VG_INST_CONE_CULL;
+    }
+    // One factor for the whole instance, in its context: the refine decisions on
+    // both sides of a group, the pages asked for and the nodes skipped all read
+    // it, so the cut stays closed. (A composed plant has its own error, below.)
+    if params.leaf_error != 1.0 && (inst.flags & VG_INST_COMPOSED) == 0u && has_leaves(inst) {
+        c.err_scale = max(c.err_scale * params.leaf_error, 1.0e-4);
     }
     // A composed plant's levels are chosen under the plant's own pixel error
     // (the `clade` group's `pixel_error`, measured against the full plant),
@@ -604,11 +632,12 @@ fn queue_put(q: u32, slot: u32, job: vec2<u32>) {
 
 // The job in a slot this workgroup has taken. Its producer reserved the slot
 // and writes it without waiting on anything, so the spin is short; both words
-// are checked, so a half-written slot is never read.
+// are checked, so a half-written slot is never read. The spins of all of a
+// thread's takes share one budget; once it is spent, a take reads its slot once.
 fn queue_take(q: u32, slot: u32) -> vec2<u32> {
     if slot < queue_seeds(q) { return vec2<u32>(slot, 3u << 30u); }
     let w = queue_word(q, slot);
-    for (var spin = 0u; spin < VGC_SLOT_SPIN_MAX; spin++) {
+    loop {
         let x = atomicLoad(&queues[w]);
         let y = atomicLoad(&queues[w + 1u]);
         if x != 0u && y != 0u {
@@ -616,9 +645,11 @@ fn queue_take(q: u32, slot: u32) -> vec2<u32> {
             atomicStore(&queues[w + 1u], 0u);
             return vec2<u32>(~x, ~y);
         }
+        if p_slot_spins >= VGC_SLOT_SPIN_MAX { break; }
+        p_slot_spins += 1u;
     }
     stat_add(VGC_STAT_JOB_OVERFLOW);
-    statx_add(VGC_STATX_SPIN_CUT);
+    spin_cut();
     return NO_JOB;
 }
 
@@ -914,9 +945,9 @@ fn tri_class(tris: u32) -> u32 {
 
 // The raster of a cluster in `b` whose longest triangle edge is `edge`, both in
 // the world and with what a composed part may grow by. Software while no
-// triangle is wider on screen than `sw_edge_px`: the software raster's cost is
+// triangle is wider on screen than `limit` (`sw_edge_px` of its surface): the software raster's cost is
 // the pixels of its triangles' boxes, the hardware one's the triangles.
-fn choose_bin(tris: u32, ic: InstCtx, b: VgBound, edge: f32, key: u32) -> u32 {
+fn choose_bin(tris: u32, ic: InstCtx, b: VgBound, edge: f32, limit: f32, key: u32) -> u32 {
     let hw_bin = tri_class(tris);
     if params.mode == VGC_MODE_FORCE_HW { return hw_bin; }
     let lock = (ic.flags >> VG_INST_TIER_SHIFT) & VG_INST_TIER_MASK;
@@ -928,13 +959,13 @@ fn choose_bin(tris: u32, ic: InstCtx, b: VgBound, edge: f32, key: u32) -> u32 {
         cameras[0].proj[1][1] * f32(params.screen_height));
     let edge_px = edge * bound_px_per_unit(b, cameras[0].view_proj, cameras[0].position_near.xyz,
         cameras[0].position_near.w, slope_px);
-    // Hysteresis: a cluster becomes software at `sw_edge_px` (the stateless
+    // Hysteresis: a cluster becomes software at `limit` (the stateless
     // rule) and one that was software last frame stays so until its edge
     // exceeds the threshold by `VGC_EDGE_HYST`.
     let sw_key = vg_hash(key, SALT_SW);
     if lock != 2u {
-        if edge_px > params.sw_edge_px * (1.0 + VGC_EDGE_HYST) { return hw_bin; }
-        if edge_px > params.sw_edge_px && !hyst_test(sw_key) { return hw_bin; }
+        if edge_px > limit * (1.0 + VGC_EDGE_HYST) { return hw_bin; }
+        if edge_px > limit && !hyst_test(sw_key) { return hw_bin; }
     }
     // A software kernel's thread walks one triangle's pixel box, so whatever
     // asked for it (a tier lock, a large edge setting) the edge is bounded.
@@ -950,7 +981,23 @@ fn choose_bin(tris: u32, ic: InstCtx, b: VgBound, edge: f32, key: u32) -> u32 {
 // `GpuMaterial::flags` of section `section` of the instance (0 when out of
 // range), read from the materials' table as words (`//!use material_row`).
 fn section_material_flags(ic: InstCtx, section: u32) -> u32 {
-    let instance = ctx_instance(ic);
+    return instance_material_flags(ctx_instance(ic), section);
+}
+
+// Whether a section of the instance is two-sided or cut out: what leaves, fronds
+// and grass are, and rocks, trunks and buildings are not.
+fn has_leaves(instance: VgInstance) -> bool {
+    if (params.flags & VGC_FLAG_MASKED) == 0u { return false; }
+    let sections = max((instance.flags >> VG_INST_SECTION_SHIFT) & VG_INST_SECTION_MASK, 1u);
+    for (var section = 0u; section < sections; section++) {
+        if (instance_material_flags(instance, section) & (MATERIAL_FLAG_ALPHA_TEST | MATERIAL_FLAG_DOUBLE_SIDED)) != 0u {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn instance_material_flags(instance: VgInstance, section: u32) -> u32 {
     if !vgc_object_exists(instance, section) { return 0u; }
     let mslot = vgc_object(instance, section).material_slot;
     let w = mslot * MATERIAL_WORDS + MATERIAL_FLAGS_WORD;
@@ -958,12 +1005,16 @@ fn section_material_flags(ic: InstCtx, section: u32) -> u32 {
     return vgc_materials[w];
 }
 
-// Alpha-tested clusters leave the opaque bins: they are raster-ed by the masked
-// pipelines, which sample the alpha texture. The opaque bins (and their
-// pipelines) are untouched.
-fn masked_bin(bin: u32) -> u32 {
+// The bin of a cluster of `triangles` that `choose_bin` put in `bin`, by its
+// material's flags. A cut-out samples its alpha texture per pixel; a two-sided
+// surface without one only keeps its back faces, which the one-sided pipelines
+// cull. The software kernel of both reads the material itself.
+fn surface_bin(bin: u32, triangles: u32, mflags: u32) -> u32 {
+    if (mflags & (MATERIAL_FLAG_ALPHA_TEST | MATERIAL_FLAG_DOUBLE_SIDED)) == 0u { return bin; }
     if bin == VGC_BIN_SW && (params.flags & VGC_FLAG_SW_MASKED) != 0u { return VGC_BIN_SW_MASKED; }
-    return VGC_BIN_HW_MASKED;
+    if (params.flags & VGC_FLAG_ONE_CUT_OUT_BIN) != 0u { return VGC_BIN_HW_CUT_OUT + VGC_HW_CLASSES - 1u; }
+    let family = select(VGC_BIN_HW_TWO_SIDED, VGC_BIN_HW_CUT_OUT, (mflags & MATERIAL_FLAG_ALPHA_TEST) != 0u);
+    return family + tri_class(triangles);
 }
 
 // Stages an emitted cluster for the wave's bin reservation (`emit_reserve`,
@@ -973,7 +1024,7 @@ fn emit_cluster(inst: u32, slot: u32, bin: u32, triangles: u32, rect: vec4<f32>)
     let e = atomicAdd(&wg_emit_n, 1u);
     if e < EMIT_CAP {
         let rank = atomicAdd(&wg_bin_n[bin], 1u);
-        wg_emit[e] = vec4<u32>(inst, slot, bin | (rank << 3u), triangles);
+        wg_emit[e] = vec4<u32>(inst, slot, bin | (rank << 4u), triangles);
         wg_emit_rect[e] = rect;
         return;
     }
@@ -1008,8 +1059,8 @@ fn emit_commit(lid: u32) {
     let staged = min(atomicLoad(&wg_emit_n), EMIT_CAP);
     for (var e = lid; e < staged; e += WG) {
         let s = wg_emit[e];
-        let bin = s.z & 7u;
-        emit_store(bin, wg_bin_base[bin] + (s.z >> 3u), s.x, s.y, s.w, wg_emit_rect[e]);
+        let bin = s.z & 15u;
+        emit_store(bin, wg_bin_base[bin] + (s.z >> 4u), s.x, s.y, s.w, wg_emit_rect[e]);
     }
 }
 
@@ -1077,6 +1128,20 @@ fn forced_level_draws(ic: InstCtx, row: u32, parent_error: f32, forced: u32) -> 
 
 // ── Cluster test (cut rule, cone, frustum, occlusion, binning) ─────────────
 
+// Whether a cluster of error `err` may ask for the finer page that replaces it (`ask_margin`).
+// What replaces it is where it is, to within its error; beside the near plane the spheres the
+// errors are projected from reach groups that lie wholly outside the view. A composed cluster's
+// box is not where its parts are drawn: it always asks.
+fn may_ask(cs: u32, ic: InstCtx, err: f32) -> bool {
+    if params.ask_margin < 0.0 || (ic.flags & VG_INST_COMPOSED) != 0u { return true; }
+    let extent = vg_load_cluster_bounds(cs >> VG_PAGE_CLUSTER_SHIFT, cs & VG_PAGE_CLUSTER_MASK);
+    let b = bound_cluster(extent, ic.m, err * ic.scale);
+    for (var i = 0u; i < 5u; i++) {
+        if bound_outside(b, wg_ask_planes[i]) { return false; }
+    }
+    return !(view_clips() && bound_outside(b, view_clip()));
+}
+
 fn try_cluster(inst: u32, cs: u32, ic: InstCtx) {
     stat_add(VGC_STAT_CLUSTERS_TESTED);
     let c = vg_load_cluster(cs >> VG_PAGE_CLUSTER_SHIFT, cs & VG_PAGE_CLUSTER_MASK);
@@ -1107,12 +1172,15 @@ fn try_cluster(inst: u32, cs: u32, ic: InstCtx) {
         }
         let tau_s = ic.tau * scale_s;
         self_refined = group_refines(ic.key, c.sphere, c.self_error, s_px, tau_s);
-        // Streaming demand: urgent while the children are wanted now, a
-        // prefetch while the error is within `prefetch_k` of the threshold
-        // (resident pages in the band are touched, so they are not evicted
-        // before the cut needs them).
+        // Streaming demand: the children's page, worth the error shown without
+        // them. Below the threshold but within `prefetch_k` of it that is a
+        // prefetch; inside the hysteresis band it is one the cut needs.
         if s_px * params.prefetch_k > tau_s {
-            vg_demand_page(child_page, self_refined);
+            if may_ask(cs, ic, c.self_error) {
+                vg_want_page(child_page, select(min(s_px / tau_s, 1.0), max(s_px / tau_s, 1.001), self_refined));
+            } else {
+                vg_leave_page_out(child_page);
+            }
         }
     }
     var draw = !self_refined || !kids_resident;
@@ -1184,14 +1252,14 @@ fn try_cluster(inst: u32, cs: u32, ic: InstCtx) {
     if report_on() && composed {
         report_composed(ic, vg_cluster_part(c), first, triangles);
     }
-    var bin = choose_bin(triangles, ic, b, edge, job_key(ic.key, job));
+    // 0 without the materials: every cluster is one-sided, and `surface_bin` leaves its bin.
+    var surface = 0u;
     if (params.flags & VGC_FLAG_MASKED) != 0u {
-        let mflags = section_material_flags(ic, c.counts_material >> 16u);
-        // A two-sided surface is also drawn from behind (the opaque pipelines
-        // cull back faces), so it takes the masked raster, which keeps them
-        // and cuts the material's own empty pixels as the classic one does.
-        if (mflags & (MATERIAL_FLAG_ALPHA_TEST | MATERIAL_FLAG_DOUBLE_SIDED)) != 0u { bin = masked_bin(bin); }
+        surface = section_material_flags(ic, c.counts_material >> 16u);
     }
+    let one_sided = (surface & (MATERIAL_FLAG_ALPHA_TEST | MATERIAL_FLAG_DOUBLE_SIDED)) == 0u;
+    let limit = select(params.sw_edge_masked_px, params.sw_edge_px, one_sided);
+    let bin = surface_bin(choose_bin(triangles, ic, b, edge, limit, job_key(ic.key, job)), triangles, surface);
     emit_cluster(inst, cs, bin, triangles, bound_px(b));
 }
 
@@ -1207,14 +1275,15 @@ fn parent_refines(c: VgCluster, ic: InstCtx) -> bool {
 }
 
 // `gidx` is an asset-local group-ref index.
-// `demanded`: the group's own error is above tau, so the cut needs its page. A
-// group reached only through the hysteresis band of the entry test is drawn when
-// its page is resident but never requested (that is the prefetch band's job).
-fn do_group(inst: u32, gidx: u32, ic: InstCtx, demanded: bool) {
+// `ratio`: the error on screen without the group, over tau; what its page is
+// worth. A group reached only through the hysteresis band of the entry test (at
+// most 1) is drawn when its page is resident but never requested (that is the
+// prefetch band's job).
+fn do_group(inst: u32, gidx: u32, ic: InstCtx, ratio: f32) {
     let g = vg_group_refs[vg_group_ref_base(ic.asset) + gidx];
     let page = vg_global_page(ic.asset, g);
-    if !demanded && !vg_page_resident(page) { return; }
-    let slot = vg_use_or_request_page(page);
+    if ratio <= 1.0 && !vg_page_resident(page) { return; }
+    let slot = vg_use_page(page, ratio);
     if slot == VG_PAGE_NOT_RESIDENT { return; }
     let first = g.first_cluster_count & 0xffffu;
     let count = g.first_cluster_count >> 16u;
@@ -1318,9 +1387,9 @@ fn try_root_shortcut(inst: u32, hdr: VgAssetHeader, ic: InstCtx) -> bool {
     if forced_level_of(ic.flags) != 0u { return false; }
     if !root_leaf_ok(ic, l0) || !root_leaf_ok(ic, l1) || !root_leaf_ok(ic, l2) { return false; }
     stat_add(VGC_STAT_ROOT_SHORTCUT);
-    do_group(inst, l0 - 1u, ic, true);
-    if l1 != 0u { do_group(inst, l1 - 1u, ic, true); }
-    if l2 != 0u { do_group(inst, l2 - 1u, ic, true); }
+    do_group(inst, l0 - 1u, ic, HUGE_PX);
+    if l1 != 0u { do_group(inst, l1 - 1u, ic, HUGE_PX); }
+    if l2 != 0u { do_group(inst, l2 - 1u, ic, HUGE_PX); }
     return true;
 }
 
@@ -1533,7 +1602,7 @@ fn job_asset_item(job: vec2<u32>) {
         history_mark(key);
     }
     if (child & VG_NODE_LEAF_BIT) != 0u {
-        do_group(job.x, child & ~VG_NODE_LEAF_BIT, ic, mpe_px > ic.tau || forced);
+        do_group(job.x, child & ~VG_NODE_LEAF_BIT, ic, select(mpe_px / ic.tau, HUGE_PX, forced));
     } else {
         let gchild = vg_node_base(ic.asset) + child;
         let kids = vg_nodes[gchild].children;
@@ -1670,14 +1739,22 @@ fn cs_phase_init() {
 const SHARE_STOCK: u32 = 8u;
 
 // Thread 0's plan for the next wave (see `Wave`). `holding` says this
-// workgroup is counted in `outstanding` (it holds work); `idle` counts the
-// waves it has waited.
-fn wave_plan(q: u32, holding: ptr<function, bool>, idle: ptr<function, u32>) -> Wave {
+// workgroup is counted in `outstanding` (it holds work); `idle` and `worked`
+// count the waves it has waited and worked in this dispatch.
+fn wave_plan(q: u32, holding: ptr<function, bool>, idle: ptr<function, u32>, worked: ptr<function, u32>) -> Wave {
     var w = Wave(3u, 0u, 0u, 0u, 0u, 0u);
+    // No scene comes near this many: jobs that lead back to themselves (a
+    // broken hierarchy) would never end. What it holds is lost, and stays in
+    // `outstanding` for `cs_finalize` to report.
+    if *worked >= VGC_WAVE_MAX {
+        w.mode = 0u;
+        spin_cut();
+        return w;
+    }
     let bot = wg_bot;
     let size = min(atomicLoad(&wg_top) - bot, STACK_CAP);
     if size > 0u {
-        *idle = 0u;
+        *worked += 1u;
         // Work sharing: while the queue is short of its stock (some workgroups
         // may be starving), give away half of what exceeds one wave, no more
         // than is missing, from the deque bottom: the oldest, coarsest jobs,
@@ -1710,9 +1787,9 @@ fn wave_plan(q: u32, holding: ptr<function, bool>, idle: ptr<function, u32>) -> 
             *idle += 1u;
             // Only a group holding nothing ever stops here, so giving up
             // loses parallelism, never work (a guard against a hang).
-            if *idle >= VGC_IDLE_SPIN_MAX {
+            if *idle >= VGC_WAVE_MAX {
                 w.mode = 0u;
-                statx_add(VGC_STATX_SPIN_CUT);
+                spin_cut();
             }
             return w;
         }
@@ -1725,7 +1802,7 @@ fn wave_plan(q: u32, holding: ptr<function, bool>, idle: ptr<function, u32>) -> 
     if backlog > 0u { c = queue_claim(q, backlog); }
     if c.y > 0u {
         atomicSub(&state[VGC_ST_OUTSTANDING], c.y);
-        *idle = 0u;
+        *worked += 1u;
         w.mode = 2u;
         w.n = c.y;
         w.base = c.x;
@@ -1752,7 +1829,10 @@ fn wave_plan(q: u32, holding: ptr<function, bool>, idle: ptr<function, u32>) -> 
 // before the next wave can emit.
 @compute @workgroup_size(64)
 fn cs_traverse(@builtin(local_invocation_index) lid: u32) {
-    if lid < 5u { wg_planes[lid] = frustum_plane(lid); }
+    if lid < 5u {
+        wg_planes[lid] = frustum_plane(lid, 1.0);
+        wg_ask_planes[lid] = frustum_plane(lid, 1.0 + 2.0 * max(params.ask_margin, 0.0));
+    }
     if lid == 0u {
         atomicStore(&wg_top, 0u);
         wg_bot = 0u;
@@ -1767,8 +1847,9 @@ fn cs_traverse(@builtin(local_invocation_index) lid: u32) {
     let q = rp.phase;
     var holding = false;
     var idle = 0u;
+    var worked = 0u;
     loop {
-        if lid == 0u { wg_wave = wave_plan(q, &holding, &idle); }
+        if lid == 0u { wg_wave = wave_plan(q, &holding, &idle, &worked); }
         let w = workgroupUniformLoad(&wg_wave);
         if w.mode == 0u { break; }
         // The shared jobs leave the deque bottom before any push this wave
@@ -1827,8 +1908,8 @@ fn cs_finalize() {
         let first = b * cap + skip;
         atomicStore(&state[rng + b * 2u], first);
         atomicStore(&state[rng + b * 2u + 1u], c);
-        if b < 4u || b == VGC_BIN_HW_MASKED {
-            atomicStore(&state[args + b * 4u], select(VGC_HW_MASKED_VERTS, 96u * (b + 1u), b < 4u));
+        if b < VGC_BIN_SW {
+            atomicStore(&state[args + b * 4u], 96u * (b % VGC_HW_CLASSES + 1u));
             atomicStore(&state[args + b * 4u + 1u], c);
             atomicStore(&state[args + b * 4u + 2u], 0u);
             // first_instance 0: the raster reads the base from the range word (`range_offset`).

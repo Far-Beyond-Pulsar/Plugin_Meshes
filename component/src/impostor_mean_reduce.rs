@@ -244,6 +244,9 @@ pub fn reduce_mean(texels: &AtlasTexels) -> AtlasMean {
     if out.whole.albedo[3] <= 0.0 {
         return none;
     }
+    for view in &mut out.views {
+        view.views[0] = texels.desc.light_through.bits();
+    }
     let [half_width, half_height] = texels.desc.half_extent().map(half_bits);
     let mapping = u32::from(texels.desc.mapping == ViewMapping::Sphere);
     out.whole.views = [0, grid, mapping | (half_bits(texels.desc.radius) << 16), half_width | (half_height << 16)];
@@ -380,6 +383,7 @@ mod tests {
             bounds_min: -Vec3::ONE,
             bounds_max: Vec3::ONE,
             emissive: 0.0,
+            light_through: Default::default(),
         }
     }
 
@@ -412,6 +416,15 @@ mod tests {
         assert!((len - 1.0).abs() < 1e-3, "one direction everywhere: {len}");
         // A whole frame of a mesh of radius 1 reaches 1 either way: 0x3c00 is one as a half float.
         assert_eq!(row.views, [0, 2, 0x3c00_0001, 0x3c00_3c00], "grid 2, sphere and radius, the frame's half extent");
+    }
+
+    #[test]
+    fn a_view_carries_the_atlas_s_light_through() {
+        let mut leaf = atlas();
+        leaf.desc.light_through = helio_impostor_format::LightThrough::new([1.0, 1.5, 0.25], 1.0);
+        let mean = reduce_mean(&AtlasTexels::raw(&leaf));
+        assert!(mean.views.iter().all(|v| v.views == [leaf.desc.light_through.bits(), 0, 0, 0]));
+        assert_eq!(mean.whole.views, reduce_mean(&AtlasTexels::raw(&atlas())).whole.views);
     }
 
     #[test]

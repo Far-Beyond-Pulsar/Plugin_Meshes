@@ -7,14 +7,21 @@
 mod common;
 
 use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
 
 use common::{bounds_of, build, SynthDag};
-use helio_core::{CommandRecorder, GpuCameraUniforms};
+use helio_core::graph::ResourceBuilder;
+use helio_core::resource_keys::DEPTH_TEXTURE;
+use helio_core::{
+    CommandRecorder, GpuCameraUniforms, PassContext, RenderGraph, RenderPass, ResourceKey, ResourceRegistry,
+    SceneBufferProjection, SceneInput,
+};
+use helio_frame_api::depth::HIZ;
 use helio_pass_vg_bvh::gpu_types::{GpuBvhHeader, GpuBvhNode, NODE_LEAF_BIT};
 use helio_pass_vg_cull::reference::{choose_bin, select_clusters, RefBox, RefInstance, RefView};
 use helio_pass_vg_cull::{
-    state, stats, stats_ext, TileValve, TileValveSample, VgCullConfig, VgCullCore, VgCullDemand, VgCullFrame,
-    VgCullInputs, BIN_COUNT, BIN_SW, BIN_SW_MASKED, MAX_BIN_CAPACITY, QUEUE_DEMAND_CEILING, TILE_WORDS,
+    state, stats, stats_ext, TileValve, TileValveSample, VgCullConfig, VgCullCore, VgCullDemand,
+    VgCullEarlyPass, VgCullFrame, VgCullInputs, VgCullShare, BIN_COUNT, BIN_SW, BIN_SW_MASKED, MAX_BIN_CAPACITY, QUEUE_DEMAND_CEILING, TILE_WORDS,
 };
 use helio_vg_format::*;
 use helio_vg_stream::feedback::{self, FeedbackLayout};
@@ -142,6 +149,7 @@ struct Resources {
     bvh_items: wgpu::Buffer,
     camera: wgpu::Buffer,
     page_count: u32,
+    resident: Vec<bool>,
     instance_count: u32,
     /// The scene's `materials` table; `Some` turns on alpha-mask routing.
     materials: Option<wgpu::Buffer>,
@@ -182,7 +190,7 @@ impl Resources {
         g.queue.write_buffer(
             &self.feedback,
             0,
-            bytemuck::cast_slice(&self.layout.initial_words()),
+            &vec![0; self.layout.total_bytes() as usize],
         );
     }
 }
@@ -260,8 +268,8 @@ fn upload(g: &Gpu, s: &Scene) -> Resources {
         ..GpuBvhHeader::empty()
     };
     let items: Vec<u32> = (0..n).collect();
-    let layout = FeedbackLayout::new(4096, s.dag.page_count() as u32);
-    let feedback = buf(g, "feedback", &layout.initial_words());
+    let layout = FeedbackLayout::new(s.dag.page_count() as u32);
+    let feedback = buf(g, "feedback", &vec![0u32; layout.words as usize]);
     Resources {
         instances: buf(g, "instances", &inst),
         objects: buf(g, "objects", &rows),
@@ -291,6 +299,7 @@ fn upload(g: &Gpu, s: &Scene) -> Resources {
             mapped_at_creation: false,
         }),
         page_count: s.dag.page_count() as u32,
+        resident: s.resident.clone(),
         instance_count: n,
         materials: None,
     }
@@ -342,12 +351,7 @@ fn collect(g: &Gpu, core: &VgCullCore, res: &Resources, phase: usize) -> (PhaseO
             );
         }
     }
-    let fb = feedback::decode(
-        &read_words(g, &res.feedback, res.layout.total_words() as u64),
-        res.layout,
-        res.page_count,
-    );
-    let req: Vec<u32> = fb.requests;
+    let req = requests(g, res).into_iter().map(|(page, _)| page).collect();
     (
         PhaseOut {
             items,
@@ -467,11 +471,11 @@ fn flush_history(g: &Gpu, core: &mut VgCullCore, r: &Resources) {
 
 fn check_args(out: &PhaseOut, phase: usize, bin_capacity: u32) {
     let a = state::ARGS as usize + phase * state::ARGS_PHASE_WORDS as usize;
-    for b in 0..4usize {
+    for b in 0..BIN_SW as usize {
         let (first, count) = out.ranges[b];
         assert_eq!(
             &out.state[a + b * 4..a + b * 4 + 4],
-            &[96 * (b as u32 + 1), count, 0, 0],
+            &[helio_pass_vg_cull::hw_bin_vertex_count(b as u32), count, 0, 0],
             "hw draw args bin {b} (the base is the range word, not first_instance)"
         );
         assert_eq!(
@@ -480,7 +484,8 @@ fn check_args(out: &PhaseOut, phase: usize, bin_capacity: u32) {
             "bin {b} range lies in its region"
         );
     }
-    for (b, o) in [(BIN_SW as usize, a + 16), (BIN_SW_MASKED as usize, a + 24)] {
+    for b in [BIN_SW as usize, BIN_SW_MASKED as usize] {
+        let o = a + b * 4;
         let n = out.ranges[b].1;
         let w = helio_pass_vg_cull::SW_GROUP_WIDTH;
         assert_eq!(
@@ -496,6 +501,27 @@ fn triangle_count(s: &Scene, items: &BTreeSet<Item>) -> u32 {
         .iter()
         .map(|&(_, slot, _)| s.dag.clusters[s.dag.index_of(slot)].counts_material & 0xff)
         .sum()
+}
+
+/// The runs of a graph build compile one set of cull pipelines, whatever each
+/// is configured for; a cull made alone has its own.
+#[test]
+fn culls_of_one_share_use_one_set_of_pipelines() {
+    let Some(g) = gpu() else { return };
+    let share = VgCullShare::default();
+    let first = VgCullCore::new_sharing(&g.device, VgCullConfig::default(), &share);
+    let second = VgCullCore::new_sharing(
+        &g.device,
+        VgCullConfig {
+            current_hiz: true,
+            seeds_instances: true,
+            ..VgCullConfig::default()
+        },
+        &share,
+    );
+    assert!(first.shares_pipelines_with(&second));
+    let alone = VgCullCore::new(&g.device, VgCullConfig::default());
+    assert!(!first.shares_pipelines_with(&alone));
 }
 
 #[test]
@@ -643,6 +669,61 @@ fn single_phase_matches_the_reference_over_taus_and_residencies() {
             }
         }
     }
+}
+
+/// Close to one end of a mesh, `ask_in_view` leaves out the finest pages of what lies outside the
+/// view and says how many; a margin brings back those beside it; the default asks for all.
+#[test]
+fn only_what_is_in_the_view_asks_for_its_finer_page() {
+    let Some(g) = gpu() else {
+        return;
+    };
+    let mut s = scene(false);
+    s.instances.truncate(1);
+    let leaves = s.dag.leaf_count;
+    let finest: BTreeSet<u32> = s.dag.consumer_group[..leaves].iter().flatten().copied().collect();
+    for page in &finest {
+        s.resident[*page as usize] = false;
+    }
+    let r = upload(&g, &s);
+    // The mesh's groups lie side by side, 8 wide; the first ends at the eye's x + 8.
+    let (eye, dist) = (-150.0f32, 12.0f32);
+    let run = |ask_in_view: Option<f32>| {
+        let mut core = VgCullCore::new(
+            &g.device,
+            VgCullConfig {
+                two_phase_occlusion: false,
+                initial_bin_capacity: 4096,
+                tile_density_limit: 0.0,
+                prefetch_factor: 1.0,
+                tau_px: 0.01,
+                ask_in_view,
+                ..Default::default()
+            },
+        );
+        flush_history(&g, &mut core, &r);
+        set_camera(&g, &r, [eye, 0.0, dist]);
+        r.reset_feedback(&g);
+        begin(&g, &mut core, &r);
+        run_phase(&g, &mut core, &r, 0);
+        let words = read_words(&g, &r.feedback, u64::from(r.layout.words));
+        let asked = feedback::decode(&words, r.page_count);
+        (asked.wanted.iter().map(|w| w.0).collect::<BTreeSet<u32>>(), asked.left_out as usize)
+    };
+    let ((all, none_out), (view, view_out), (wide, wide_out)) = (run(None), run(Some(0.0)), run(Some(0.25)));
+    assert!(!all.is_disjoint(&finest) && none_out == 0, "{all:?}, {none_out} left out by default");
+    assert!(view.is_subset(&wide) && wide.is_subset(&all), "{view:?} {wide:?} {all:?}");
+    assert!(view.len() < wide.len(), "the margin asks for more: {view:?} {wide:?}");
+    assert_eq!((view.len() + view_out, wide.len() + wide_out), (all.len(), all.len()), "every page is asked for or counted");
+    // What is wholly inside the picture is asked for.
+    let slope = (FOV * 0.5).tan() * W as f32 / H as f32;
+    for &page in all.intersection(&finest) {
+        let [x, _, _, radius] = s.dag.clusters[s.dag.produced_by[page as usize][0] as usize].sphere;
+        if (x - 150.0 - eye).abs() + radius < slope * (dist - radius) {
+            assert!(view.contains(&page), "page {page} is in the view");
+        }
+    }
+    assert!(!view.is_disjoint(&finest));
 }
 
 #[test]
@@ -1225,6 +1306,7 @@ fn masked_cull(
     flags: u32,
     sw_masked: bool,
     cone: bool,
+    fit_surface_bins: bool,
 ) -> (PhaseOut, BTreeSet<(u32, u32)>, Vec<u32>) {
     let mut r = upload(g, s);
     r.materials = Some(material_table(g, flags));
@@ -1236,6 +1318,7 @@ fn masked_cull(
             initial_bin_capacity: 4096,
             tau_px: 2.0,
             sw_masked,
+            fit_surface_bins,
             ..Default::default()
         },
     );
@@ -1252,107 +1335,127 @@ fn masked_cull(
     (out, want, args)
 }
 
+/// Each surface family gets the clusters of the one-sided cut, in the class its triangle
+/// count asks for, and nothing lands in another family's bins.
 #[test]
-fn alpha_tested_material_routes_clusters_to_the_masked_bins() {
-    use helio_pass_vg_cull::{BIN_HW_MASKED, HW_MASKED_VERTICES};
+fn each_surface_family_bins_the_same_clusters_by_their_triangle_count() {
+    use helio_pass_vg_cull::{hw_class, BIN_HW, BIN_HW_CUT_OUT, BIN_HW_TWO_SIDED};
     let Some(g) = gpu() else {
         return;
     };
     let s = scene(false);
-    let flags = helio_mats::FLAG_ALPHA_TEST;
-
-    // Hardware masked only: every cluster, whatever its class, lands in the hardware masked bin.
-    let (out, want, st) = masked_cull(&g, &s, flags, false, false);
-    assert!(!want.is_empty());
-    let got: BTreeSet<(u32, u32)> = out.items.iter().map(|i| (i.0, i.1)).collect();
-    assert_eq!(
-        got, want,
-        "masked routing selects the same clusters, only the bin differs"
-    );
-    for item in &out.items {
-        assert_eq!(item.2, BIN_HW_MASKED, "{item:?}");
-    }
-    for b in 0..BIN_COUNT as usize {
-        let n = out.ranges[b].1;
-        assert_eq!(n == 0, b != BIN_HW_MASKED as usize, "bin {b} holds {n}");
-    }
-    let a = state::ARGS as usize;
-    let (_, count) = out.ranges[BIN_HW_MASKED as usize];
-    // The draw's base is the range word, not the args' first_instance (0).
-    assert_eq!(
-        &st[a + 20..a + 24],
-        &[HW_MASKED_VERTICES, count, 0, 0],
-        "masked draw args"
-    );
-    assert_eq!(
-        helio_pass_vg_cull::hw_masked_draw_args_offset(0),
-        (a as u64 + 20) * 4
-    );
-
-    // With the software masked kernel available, software-class clusters go to its bin.
-    let (out, want_sw, st) = masked_cull(&g, &s, flags, true, false);
-    let got: BTreeSet<(u32, u32)> = out.items.iter().map(|i| (i.0, i.1)).collect();
-    assert_eq!(got, want_sw);
-    let sw_n = out.ranges[BIN_SW_MASKED as usize].1;
-    assert!(sw_n > 0, "the scene has software-class clusters");
-    for item in &out.items {
-        assert!(
-            item.2 == BIN_HW_MASKED || item.2 == BIN_SW_MASKED,
-            "{item:?}"
-        );
-    }
-    assert_eq!(
-        &st[a + 24..a + 27],
-        &[
-            sw_n.min(helio_pass_vg_cull::SW_GROUP_WIDTH),
-            sw_n.div_ceil(helio_pass_vg_cull::SW_GROUP_WIDTH),
-            1
-        ]
-    );
-    for b in 0..BIN_HW_MASKED as usize {
-        assert_eq!(out.ranges[b].1, 0, "opaque bin {b} stays empty");
+    let (cut, two) = (helio_mats::FLAG_ALPHA_TEST, helio_mats::FLAG_DOUBLE_SIDED);
+    for (flags, first) in [(0, BIN_HW), (two, BIN_HW_TWO_SIDED), (cut, BIN_HW_CUT_OUT), (cut | two, BIN_HW_CUT_OUT)] {
+        for sw_masked in [false, true] {
+            let (out, want, _) = masked_cull(&g, &s, flags, sw_masked, false, true);
+            assert!(!want.is_empty());
+            let got: BTreeSet<(u32, u32)> = out.items.iter().map(|i| (i.0, i.1)).collect();
+            assert_eq!(got, want, "flags {flags}: the same clusters, only the bin differs");
+            let software = match (flags, sw_masked) {
+                (0, _) => Some(BIN_SW),
+                (_, true) => Some(BIN_SW_MASKED),
+                _ => None,
+            };
+            let mut classes = BTreeSet::new();
+            for &(_, slot, bin) in &out.items {
+                if Some(bin) == software {
+                    continue;
+                }
+                let class = hw_class(s.dag.clusters[s.dag.index_of(slot)].tri_count());
+                assert_eq!(bin, first + class, "flags {flags}, sw_masked {sw_masked}");
+                classes.insert(class);
+            }
+            if let Some(bin) = software {
+                assert!(out.ranges[bin as usize].1 > 0, "the scene has software-class clusters");
+            }
+            check_args(&out, 0, 4096);
+        }
+        // Off (`fit_surface_bins`): the same clusters, every cut-out and two-sided one in one bin.
+        let (out, want, _) = masked_cull(&g, &s, flags, false, false, false);
+        assert_eq!(out.items.iter().map(|i| (i.0, i.1)).collect::<BTreeSet<_>>(), want);
+        if flags != 0 {
+            assert!(out.items.iter().all(|i| i.2 == BIN_HW_CUT_OUT + 3), "flags {flags}");
+        }
     }
 }
 
+/// `sw_edge_px` moves one-sided clusters alone, `sw_edge_masked_px` cut-out and two-sided ones alone,
+/// and what is drawn stays the same.
 #[test]
-fn opaque_materials_leave_the_opaque_bins_untouched() {
-    use helio_pass_vg_cull::BIN_HW_MASKED;
+fn each_kind_of_surface_has_its_own_limit_for_the_software_raster() {
     let Some(g) = gpu() else {
         return;
     };
     let s = scene(false);
-    // The material table is bound, but the material is neither alpha tested
-    // nor two-sided.
-    let (out, want, _) = masked_cull(&g, &s, 0, true, false);
-    let got: BTreeSet<(u32, u32)> = out.items.iter().map(|i| (i.0, i.1)).collect();
-    assert_eq!(got, want);
-    assert_eq!(
-        out.ranges[BIN_HW_MASKED as usize].1 + out.ranges[BIN_SW_MASKED as usize].1,
-        0
-    );
+    let run = |flags: u32, solid: f32, masked: f32| {
+        let mut r = upload(&g, &s);
+        r.materials = Some(material_table(&g, flags));
+        set_camera(&g, &r, [31.0, 0.0, 400.0]);
+        let mut core = VgCullCore::new(
+            &g.device,
+            VgCullConfig {
+                two_phase_occlusion: false,
+                initial_bin_capacity: 4096,
+                tau_px: 2.0,
+                sw_masked: true,
+                sw_edge_px: solid,
+                sw_edge_masked_px: masked,
+                ..Default::default()
+            },
+        );
+        begin(&g, &mut core, &r);
+        run_phase(&g, &mut core, &r, 0);
+        let (out, _) = collect(&g, &core, &r, 0);
+        let drawn: BTreeSet<(u32, u32)> = out.items.iter().map(|i| (i.0, i.1)).collect();
+        (drawn, out.items.iter().filter(|i| i.2 == BIN_SW || i.2 == BIN_SW_MASKED).count())
+    };
+    for (flags, solid) in [(0, true), (helio_mats::FLAG_DOUBLE_SIDED, false), (helio_mats::FLAG_ALPHA_TEST, false)] {
+        let (all, own) = run(flags, 4.0, 4.0);
+        assert!(own > 0, "flags {flags}: some are small enough");
+        let (without_solid, a) = run(flags, 0.0, 4.0);
+        let (without_masked, b) = run(flags, 4.0, 0.0);
+        assert_eq!((a, b), if solid { (0, own) } else { (own, 0) }, "flags {flags}");
+        assert!(without_solid == all && without_masked == all, "flags {flags}: the same clusters");
+    }
 }
 
+/// `leaf_error`: an instance with a two-sided or cut-out section is cut as if its errors were that
+/// much smaller (the whole cut, so it stays closed), any other as before; the pages asked for are
+/// those of the coarser cut.
 #[test]
-fn two_sided_opaque_materials_take_the_masked_bins_that_keep_their_back_faces() {
-    use helio_pass_vg_cull::BIN_HW_MASKED;
+fn leaves_are_cut_by_their_share_of_the_stored_error() {
     let Some(g) = gpu() else {
         return;
     };
     let s = scene(false);
-    // Not alpha tested: the opaque pipelines would cull the back faces.
-    let (out, want, _) = masked_cull(&g, &s, helio_mats::FLAG_DOUBLE_SIDED, true, false);
-    let got: BTreeSet<(u32, u32)> = out.items.iter().map(|i| (i.0, i.1)).collect();
-    assert_eq!(got, want, "the same clusters, only the bin differs");
-    assert!(!got.is_empty());
-    for item in &out.items {
-        assert!(
-            item.2 == BIN_HW_MASKED || item.2 == BIN_SW_MASKED,
-            "{item:?}"
+    let run = |flags: u32, leaf_error: f32| {
+        let mut r = upload(&g, &s);
+        r.materials = Some(material_table(&g, flags));
+        let v = set_camera(&g, &r, [31.0, 0.0, 400.0]);
+        let mut core = VgCullCore::new(
+            &g.device,
+            VgCullConfig {
+                two_phase_occlusion: false,
+                initial_bin_capacity: 4096,
+                tau_px: 1.0,
+                leaf_error,
+                ..Default::default()
+            },
         );
+        begin(&g, &mut core, &r);
+        run_phase(&g, &mut core, &r, 0);
+        let (out, _) = collect(&g, &core, &r, 0);
+        (out.items.iter().map(|i| (i.0, i.1)).collect::<BTreeSet<_>>(), v)
+    };
+    let cut = |v: &_, tau: f32| -> BTreeSet<(u32, u32)> { expected(&s, v, tau, VgMode::Auto).0.into_iter().map(|i| (i.0, i.1)).collect() };
+    for flags in [helio_mats::FLAG_DOUBLE_SIDED, helio_mats::FLAG_ALPHA_TEST] {
+        let (got, v) = run(flags, 0.5);
+        assert_eq!(got, cut(&v, 2.0), "half the error is twice the threshold");
+        assert_ne!(got, cut(&v, 1.0), "the scene tells the two apart");
+        assert_eq!(run(flags, 1.0).0, cut(&v, 1.0));
     }
-    for b in 0..BIN_HW_MASKED as usize {
-        assert_eq!(out.ranges[b].1, 0, "opaque bin {b} stays empty");
-    }
+    let (got, v) = run(0, 0.5);
+    assert_eq!(got, cut(&v, 1.0), "no leaves");
 }
 
 #[test]
@@ -1367,7 +1470,7 @@ fn two_sided_masked_clusters_skip_the_normal_cone_test() {
     }
     s.instances[0].inst.flags |= helio_vg_format::INST_CONE_CULL;
     // Single-sided masked: instance 0 faces away and is cone culled.
-    let (out, want, _) = masked_cull(&g, &s, helio_mats::FLAG_ALPHA_TEST, false, true);
+    let (out, want, _) = masked_cull(&g, &s, helio_mats::FLAG_ALPHA_TEST, false, true, true);
     let got: BTreeSet<(u32, u32)> = out.items.iter().map(|i| (i.0, i.1)).collect();
     assert_eq!(got, want);
     assert!(out.state[(state::STATS + stats::CULLED_CONE) as usize] > 0);
@@ -1378,6 +1481,7 @@ fn two_sided_masked_clusters_skip_the_normal_cone_test() {
         helio_mats::FLAG_ALPHA_TEST | helio_mats::FLAG_DOUBLE_SIDED,
         false,
         false,
+        true,
     );
     assert_eq!(out.state[(state::STATS + stats::CULLED_CONE) as usize], 0);
     assert!(
@@ -1618,6 +1722,14 @@ fn the_sw_hw_edge_test_has_hysteresis() {
     );
 }
 
+/// The absent pages the feedback buffer asks for, with their error classes.
+fn requests(g: &Gpu, r: &Resources) -> Vec<(u32, u8)> {
+    let words = read_words(g, &r.feedback, u64::from(r.layout.words));
+    let mut wanted = feedback::decode(&words, r.page_count).wanted;
+    wanted.retain(|&(page, _)| !r.resident[page as usize]);
+    wanted
+}
+
 /// Page requests and the urgent subset of one frame at distance `d`.
 fn requests_at(
     g: &Gpu,
@@ -1630,14 +1742,10 @@ fn requests_at(
     r.reset_feedback(g);
     begin(g, core, r);
     run_phase(g, core, r, 0);
-    let fb = feedback::decode(
-        &read_words(g, &r.feedback, r.layout.total_words() as u64),
-        r.layout,
-        r.page_count,
-    );
+    let requests = requests(g, r);
     (
-        fb.requests.into_iter().collect(),
-        fb.urgent.into_iter().collect(),
+        requests.iter().map(|r| r.0).collect(),
+        requests.iter().filter(|r| r.1 >= feedback::CLASS_NEEDED).map(|r| r.0).collect(),
     )
 }
 
@@ -3101,6 +3209,198 @@ fn a_two_pass_run_over_current_depth_defers_replays_and_drops_what_a_pyramid_hid
     seeded_begin(&g, &mut one, &inputs);
     let p0 = seeded_phase(&g, &mut one, &r, &inputs, Some(&hides_nothing), None, 0);
     assert_eq!(p0.items, want, "one phase: everything not hidden is drawn at once");
+}
+
+/// Takes the frame's depth pyramid out of the graph.
+struct PyramidProbe(Arc<Mutex<Option<wgpu::TextureView>>>);
+
+impl RenderPass for PyramidProbe {
+    fn name(&self) -> &'static str {
+        "PyramidProbe"
+    }
+    fn declare_resources(&self, builder: &mut ResourceBuilder) {
+        builder.read(HIZ);
+    }
+    fn render_pass_descriptor<'a>(
+        &'a self,
+        _: &'a wgpu::TextureView,
+        _: &'a wgpu::TextureView,
+        _: &'a ResourceRegistry<'a>,
+    ) -> Option<wgpu::RenderPassDescriptor<'a>> {
+        None
+    }
+    fn execute(&mut self, ctx: &mut PassContext) -> helio_core::Result<()> {
+        *self.0.lock().unwrap() = ctx.resource_pool.get_texture(HIZ).map(|t| t.create_view(&Default::default()));
+        Ok(())
+    }
+}
+
+/// The same camera and the same scene rows every frame.
+struct StillView {
+    device: Arc<wgpu::Device>,
+    queue: Arc<wgpu::Queue>,
+    camera_buffer: wgpu::Buffer,
+    camera: GpuCameraUniforms,
+    buffers: SceneBufferProjection,
+    frame: u64,
+}
+
+impl SceneInput for StillView {
+    fn device(&self) -> &Arc<wgpu::Device> {
+        &self.device
+    }
+    fn queue(&self) -> &Arc<wgpu::Queue> {
+        &self.queue
+    }
+    fn frame_count(&self) -> u64 {
+        self.frame
+    }
+    fn camera(&self) -> &wgpu::Buffer {
+        &self.camera_buffer
+    }
+    fn camera_data(&self) -> &GpuCameraUniforms {
+        &self.camera
+    }
+    fn camera_generation(&self) -> u64 {
+        1
+    }
+    fn scene_buffers(&self) -> &SceneBufferProjection {
+        &self.buffers
+    }
+    fn world_origin(&self) -> glam::DVec3 {
+        glam::DVec3::ZERO
+    }
+}
+
+/// A wall in front of the scene is drawn once its pages arrive, while neither the camera nor the
+/// scene's rows change: from the next frame on the early phase puts off what the wall covers. (A
+/// pyramid kept from before drew all of it, for as long as the view stood still.)
+#[test]
+fn in_a_still_view_the_early_phase_hides_what_arrived_surfaces_cover() {
+    let Some(g) = gpu() else {
+        eprintln!("skipping vg-cull GPU test: no adapter");
+        return;
+    };
+    let s = two_instances(false);
+    let r = upload(&g, &s);
+    let v = set_camera(&g, &r, [31.0, 0.0, 400.0]);
+    let (want, _) = expected(&s, &v, 2.0, VgMode::Auto);
+    assert!(!want.is_empty());
+
+    let target = |format, usage| {
+        g.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("still view"),
+            size: wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: usage | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        })
+    };
+    let color = target(wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureUsages::empty());
+    let depth = target(wgpu::TextureFormat::Depth32Float, wgpu::TextureUsages::COPY_SRC);
+    let (color_view, depth_view) = (color.create_view(&Default::default()), depth.create_view(&Default::default()));
+    // What the frame's raster leaves in the depth: the sky, or the wall over all of it.
+    let draw = |wall: bool| {
+        let mut encoder = g.device.create_command_encoder(&Default::default());
+        drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("still view depth"),
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(if wall { 1.0 } else { 0.0 }),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        }));
+        g.queue.submit([encoder.finish()]);
+    };
+
+    let (device, queue) = (Arc::new(g.device.clone()), Arc::new(g.queue.clone()));
+    let pyramid = Arc::new(Mutex::new(None));
+    let mut graph = RenderGraph::new(&device, &queue);
+    graph.add_pass(Box::new(helio_pass_hiz::HiZBuildPass::new(&device, &queue, W, H)));
+    graph.add_pass(Box::new(PyramidProbe(Arc::clone(&pyramid))));
+    graph.lock(W, H);
+    let mut view = StillView {
+        device,
+        queue,
+        camera_buffer: r.camera.clone(),
+        camera: bytemuck::Zeroable::zeroed(),
+        buffers: SceneBufferProjection::default(),
+        frame: 0,
+    };
+
+    let inputs = seeded_inputs(&r, None);
+    let mut core = VgCullCore::new(&g.device, two_pass_config());
+    let (before_run, with_wall) = (hiz_texture(&g, 0.0), hiz_texture(&g, 1.0));
+    draw(false);
+    // The wall's pages arrive in frame 5: that frame draws it.
+    for frame in 0..8u64 {
+        let wall = frame >= 5;
+        view.frame = frame;
+        let mut registry = ResourceRegistry::empty();
+        registry.write(ResourceKey::<&wgpu::Texture>::new(DEPTH_TEXTURE), &depth, "test");
+        graph.execute_with_registry(&view, &color_view, &depth_view, &mut registry).expect("frame");
+        let last = pyramid.lock().unwrap().clone().expect("the frame's pyramid");
+
+        seeded_begin(&g, &mut core, &inputs);
+        let early = seeded_phase(&g, &mut core, &r, &inputs, Some(&before_run), Some(&last), 0);
+        let now = if wall { &with_wall } else { &before_run };
+        seeded_phase(&g, &mut core, &r, &inputs, Some(now), None, 1);
+        match frame {
+            0 => {}
+            1..=5 => assert_eq!(early.items, want, "frame {frame}: nothing in front in the last frame"),
+            _ => assert!(early.items.is_empty(), "frame {frame}: {} clusters behind the wall drawn early", early.items.len()),
+        }
+        if frame == 6 {
+            assert!(early.state[stats_index(stats::DEFERRED)] > 0, "put off, not dropped");
+        }
+        draw(wall);
+    }
+}
+
+/// The graph gives a texture's memory to the next one of its shape once its last declared reader
+/// ran, and the pyramids all have one shape. So the cull declares every pyramid it takes: undeclared,
+/// last frame's was overwritten with this frame's before the early phase read it, and it hid next to
+/// nothing.
+#[test]
+fn no_other_pyramid_takes_the_memory_of_one_the_cull_still_reads() {
+    let Some(g) = gpu() else {
+        eprintln!("skipping vg-cull GPU test: no adapter");
+        return;
+    };
+    let run = &VgRun::SETS;
+    let (device, queue) = (Arc::new(g.device.clone()), Arc::new(g.queue.clone()));
+    let mid_frame =
+        |name, output| Box::new(helio_pass_hiz::HiZBuildPass::mid_frame(&device, &queue, W, H, name, output));
+    let (early, late) = VgCullEarlyPass::pair_for(&device, two_pass_config(), run);
+    let mut graph = RenderGraph::new(&device, &queue);
+    graph.add_pass(Box::new(helio_pass_hiz::HiZBuildPass::new(&device, &queue, W, H)));
+    // Another drawer's, between the frame's pyramid and the run.
+    graph.add_pass(mid_frame("OtherHiZ", "other_hiz"));
+    graph.add_pass(mid_frame(run.names.hiz_early, run.hiz_early));
+    graph.add_pass(Box::new(early));
+    graph.add_pass(mid_frame(run.names.hiz_late, run.hiz_late));
+    graph.add_pass(Box::new(late));
+    graph.lock(W, H);
+
+    let data = graph.collect_frame_debug_data();
+    let texture = |name: &str| data.resources.iter().find(|r| r.name == name).unwrap_or_else(|| panic!("no {name}"));
+    let last = texture(HIZ);
+    let early = texture(run.hiz_early);
+    let late = texture(run.hiz_late);
+    for other in [texture("other_hiz"), early] {
+        assert_ne!(other.alias, last.alias, "{} is written over last frame's pyramid", other.name);
+    }
+    // Their readers follow their writers: the early cull reads both, the late cull its own.
+    assert!(last.last_read_pass > early.first_write_pass);
+    assert!(early.last_read_pass > early.first_write_pass);
+    assert!(late.last_read_pass > late.first_write_pass);
 }
 
 /// A seeded run's rows are a query's result, in another order every frame: its visibility and

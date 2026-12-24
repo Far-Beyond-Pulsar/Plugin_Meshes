@@ -54,6 +54,8 @@ pub const IMPOSTOR_ATLASES_PENDING: &str = "meshes.impostor.atlases_pending";
 pub const IMPOSTOR_ATLASES_FAILED: &str = "meshes.impostor.atlases_failed";
 /// Bytes of the resident atlases' textures.
 pub const IMPOSTOR_ATLAS_BYTES: &str = "meshes.impostor.atlas_bytes";
+/// Bytes they may take (the project's Stand-In Memory); 0 is no limit.
+pub const IMPOSTOR_ATLAS_LIMIT_BYTES: &str = "meshes.impostor.atlas_limit_bytes";
 /// Milliseconds the longest atlas of the level took from its request until it
 /// was ready.
 pub const IMPOSTOR_ATLAS_LOAD_MS: &str = "meshes.impostor.atlas_load_ms";
@@ -72,9 +74,19 @@ pub const RAY_INSTANCES: &str = "meshes.ray_instances";
 /// Instances the ray-tracing culling left out this frame (past the culling
 /// radius and smaller than the culling angle).
 pub const RAY_INSTANCES_CULLED: &str = "meshes.ray_instances_culled";
+/// Meshes whose ray structure the scene holds or is about to build, those it
+/// dropped because every instance is culled (the project's Stream Ray
+/// Structures), and instances that will be traced once theirs is built.
+pub const RAY_STRUCTURES: &str = "meshes.ray_structures";
+pub const RAY_STRUCTURES_DROPPED: &str = "meshes.ray_structures_dropped";
+pub const RAY_INSTANCES_WAITING: &str = "meshes.ray_instances_waiting";
 /// Coarse volumes (`CanopyVolumes`: a forest's canopy, one box a cell) the traced scene holds as the last
 /// TLAS slots; `meshes.ray_instances` counts the meshes alone.
 pub const RAY_CANOPY_VOLUMES: &str = "meshes.ray_canopy_volumes";
+/// Cells of untraced mesh instances the traced scene holds as stand-ins, and those left out for the
+/// project's limit (`mesh_instances.ray_standins`).
+pub const RAY_STANDINS: &str = "meshes.ray_standins";
+pub const RAY_STANDINS_LEFT_OUT: &str = "meshes.ray_standins_left_out";
 /// Bytes of the virtual-geometry ray proxies a standalone projection holds
 /// (vertices and indices), and the scene budget they live in.
 pub const VG_RAY_PROXY_BYTES: &str = "meshes.vg_ray_proxy_bytes";
@@ -82,12 +94,62 @@ pub const VG_RAY_PROXY_BUDGET_BYTES: &str = "meshes.vg_ray_proxy_budget_bytes";
 /// Virtual-geometry ray proxies built at their error bound that the scene
 /// budget could not admit (their instances are not traced).
 pub const VG_RAY_PROXIES_OVER_BUDGET: &str = "meshes.vg_ray_proxies_over_budget";
+/// Instances of the mesh instance sets the last frame read back drew.
+pub const SET_INSTANCES_DRAWN: &str = "meshes.set_instances_drawn";
+/// The virtual-geometry clusters and triangles they were drawn as.
+pub const SET_CLUSTERS_DRAWN: &str = "meshes.set_clusters_drawn";
+pub const SET_TRIANGLES_DRAWN: &str = "meshes.set_triangles_drawn";
+/// How many of those clusters the compute raster drew; the hardware raster drew the rest.
+pub const SET_CLUSTERS_IN_COMPUTE: &str = "meshes.set_clusters_in_compute";
+/// Casters of the sets the shadow face that leaves most out leaves out to hold
+/// its triangle budget (`mesh_instances.shadow_triangles`), and the texels
+/// under which it draws only some, enlarged to stand for the rest.
+pub const SET_CASTERS_LEFT_OUT: &str = "meshes.set_casters_left_out";
+pub const SET_CASTER_TEXELS: &str = "meshes.set_caster_texels";
+/// The most triangles of the sets in one shadow face, and what one may hold
+/// (`mesh_instances.shadow_triangles`).
+pub const SET_SHADOW_TRIANGLES: &str = "meshes.set_shadow_triangles";
+pub const SET_SHADOW_TRIANGLES_LIMIT: &str = "meshes.set_shadow_triangles_limit";
+/// The most instances of the sets a frame draws (`mesh_instances.max_instances`).
+pub const SET_INSTANCES_LIMIT: &str = "meshes.set_instances_limit";
+/// The triangles of the sets drawn without virtual geometry, and the most a
+/// frame draws (`mesh_instances.classic_triangles`).
+pub const SET_CLASSIC_TRIANGLES: &str = "meshes.set_classic_triangles";
+pub const SET_CLASSIC_TRIANGLES_LIMIT: &str = "meshes.set_classic_triangles_limit";
+/// The meshes the sets draw without virtual geometry until their clusters are there.
+pub const SET_MESHES_WAITING: &str = "meshes.set_meshes_waiting";
+/// The instances of the sets traced light sees, and the most
+/// (`mesh_instances.ray_instances`).
+pub const SET_RAY_INSTANCES: &str = "meshes.set_ray_instances";
+pub const SET_RAY_INSTANCES_LIMIT: &str = "meshes.set_ray_instances_limit";
 /// Bytes of the virtual-geometry fallbacks the engine world's meshes hold on
 /// the GPU (their classic stand-ins: drawn while virtual geometry is not,
 /// and by shadows and rays), and of the full classic geometry they replaced
 /// that is still resident.
 pub const VG_FALLBACK_BYTES: &str = "meshes.vg_fallback_bytes";
 pub const VG_CLASSIC_BYTES: &str = "meshes.vg_classic_bytes";
+/// Bytes of the fallbacks at their coarsest (always loaded), what the finer
+/// ones take on top, and what they may take together (the project's Simple
+/// Copies Memory); how many are coarser than their settings ask for.
+pub const VG_COPIES_FLOOR_BYTES: &str = "meshes.vg_copies_floor_bytes";
+pub const VG_COPIES_EXTRA_BYTES: &str = "meshes.vg_copies_extra_bytes";
+pub const VG_COPIES_LIMIT_BYTES: &str = "meshes.vg_copies_limit_bytes";
+pub const VG_COPIES_COARSER: &str = "meshes.vg_copies_coarser";
+/// Virtual geometry's loaded detail (Detail Memory): bytes held, the most it may hold now, and what
+/// the views need, loaded or not.
+pub const VG_DETAIL_BYTES: &str = "meshes.vg_detail_bytes";
+pub const VG_DETAIL_LIMIT_BYTES: &str = "meshes.vg_detail_limit_bytes";
+pub const VG_DETAIL_WANTED_BYTES: &str = "meshes.vg_detail_wanted_bytes";
+/// Pages of detail (128 KiB each) the views ask for, loading ahead included, and those left out
+/// because only parts outside the view want them (Load Only What Is in View; 0 while it is off).
+pub const VG_DETAIL_PAGES_ASKED: &str = "meshes.vg_detail_pages_asked";
+pub const VG_DETAIL_PAGES_LEFT_OUT: &str = "meshes.vg_detail_pages_left_out";
+/// The shape error in force, in hundredths of a display pixel: Shape Error, or more under Coarser When
+/// Memory Is Full. The wanted bytes are what the views need at this one.
+pub const VG_DETAIL_SHAPE_ERROR: &str = "meshes.vg_detail_shape_error_px100";
+/// The largest shape error on screen that still waits for its detail, in hundredths of a display
+/// pixel (0: none waits).
+pub const VG_DETAIL_WAITING_ERROR: &str = "meshes.vg_detail_waiting_error_px100";
 /// CPU microseconds of the last frame's impostor sync, virtual-geometry sync
 /// and ray-traced scene preparation (the profiler's scopes `impostors.sync`,
 /// `virtual_geometry.sync`, `ray_scene.prepare`, as numbers any view of the

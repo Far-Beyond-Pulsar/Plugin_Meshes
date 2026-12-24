@@ -85,7 +85,7 @@ fn read_vis(g: &Gpu, tex: &wgpu::Texture) -> Vec<u32> {
 }
 
 /// A 4 x 4 grid across the view on plane z = -2, counter-clockwise from the camera, with uv.
-/// 128 triangles: a full cluster, drawn with the most vertices a draw has (384).
+/// 128 triangles: a full cluster, of the last class (384 vertices).
 fn quad() -> (Vec<[f32; 3]>, Vec<[f32; 2]>, Vec<[u8; 3]>) {
     let n = 8;
     let (mut pos, mut uv, mut tris) = (Vec::new(), Vec::new(), Vec::new());
@@ -200,13 +200,13 @@ fn covered(g: &Gpu, composed: bool, texture_data: bool, masked: bool, first: u32
     let mut table: Vec<u8> = bytemuck::bytes_of(&header).to_vec();
     table.extend_from_slice(bytemuck::bytes_of(&part));
 
-    // The masked draw at byte 64, or the opaque draw of a full cluster (bin 3).
-    let mut hw = [DrawIndirectArgs::default(); 5];
-    hw[if masked { 4 } else { 3 }] = DrawIndirectArgs { vertex_count: 384, instance_count: 1, first_vertex: 0, first_instance: 0 };
-    // The draws' bases (the cull's range words): opaque bin 3 at byte 24, the masked bin at 32.
-    let mut ranges = [0u32; 10];
-    ranges[6] = first;
-    ranges[8] = first;
+    // The last class of the cut-out family, or of the one-sided one.
+    let mut hw = [DrawIndirectArgs::default(); HW_DRAWS];
+    let bin = if masked { 11 } else { 3 };
+    hw[bin] = DrawIndirectArgs { vertex_count: 384, instance_count: 1, first_vertex: 0, first_instance: 0 };
+    // The draws' bases (the cull's range words).
+    let mut ranges = [[0u32; 2]; HW_DRAWS];
+    ranges[bin][0] = first;
     let st = wgpu::BufferUsages::STORAGE;
     let camera = buffer_init(g, "camera", &[camera], st);
     let pages = buffer_init(g, "pages", &pages, st);
@@ -267,8 +267,6 @@ fn covered(g: &Gpu, composed: bool, texture_data: bool, masked: bool, first: u32
                 feedback_origin: [0, 0],
                 version: 0,
             },
-            hw_indirect_offset: 64,
-            hw_ranges_offset: 32,
             sw_meta_offset_words: 2,
             sw_dispatch_offset: 16,
         }),

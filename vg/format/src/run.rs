@@ -204,6 +204,40 @@ impl VgRun {
         instance_count: Some("vg_foliage_instance_count"),
     };
 
+    /// The instances of mesh instance sets (`helio_mesh_api::instance_sets`):
+    /// many placements of a mesh without an object each. As the foliage's, but
+    /// the producer lists in two halves, the second between the run's own two:
+    /// what the last frame's depth hid is tested again against this run's.
+    pub const SETS: VgRun = VgRun {
+        names: VgRunNames {
+            inputs: "VgInputsSets",
+            hiz_early: "VgHizEarlySets",
+            cull_early: "VgCullEarlySets",
+            raster_early: "VgRasterEarlySets",
+            hiz_late: "VgHizLateSets",
+            cull_late: "VgCullLateSets",
+            raster_late: "VgRasterLateSets",
+            shade: "VgShadeSets",
+        },
+        inputs: "vg_sets_cull_inputs",
+        hiz_early: "vg_sets_hiz_early",
+        builds_hiz_early: true,
+        hiz_late: "vg_sets_hiz_late",
+        cull_early: "vg_sets_cull_early",
+        cull: "vg_sets_cull",
+        raster_early: "vg_sets_raster_early",
+        raster: "vg_sets_raster",
+        tree: None,
+        instances: VgInstanceSource::Registry {
+            instances: "vg_sets_instances",
+            objects: "vg_sets_objects",
+            remaps: None,
+            composed: None,
+        },
+        instance_context: "vg_sets_instance_context",
+        instance_count: Some("vg_sets_instance_count"),
+    };
+
     /// Whether the run's instances are published by a pass of the graph
     /// (registry buffers) rather than the scene's: such a run is a later run
     /// (it streams nothing, registers no debug views of its own).
@@ -376,7 +410,7 @@ mod tests {
     #[test]
     fn runs_share_no_key_or_pass_name() {
         // The direct run's `hiz_early` is the frame's own Hi-Z, which no other run names.
-        let runs = [VgRun::DIRECT, VgRun::SECONDARY, VgRun::FOLIAGE];
+        let runs = [VgRun::DIRECT, VgRun::SECONDARY, VgRun::FOLIAGE, VgRun::SETS];
         for (a, run) in runs.iter().enumerate() {
             for other in &runs[a + 1..] {
                 for key in keys(run) {
@@ -394,12 +428,14 @@ mod tests {
         // The foliage run is published like the secondary one but drawn where it stands.
         assert!(VgRun::FOLIAGE.registry() && !VgRun::FOLIAGE.chained());
         assert!(VgRun::FOLIAGE.builds_hiz_early);
+        assert!(VgRun::SETS.registry() && !VgRun::SETS.chained() && VgRun::SETS.builds_hiz_early);
     }
 
     #[test]
-    fn only_the_foliage_run_counts_its_instances() {
+    fn only_the_runs_of_an_owners_list_count_their_instances() {
         assert!(VgRun::DIRECT.instance_count.is_none() && VgRun::SECONDARY.instance_count.is_none());
         assert_eq!(VgRun::FOLIAGE.instance_count, Some("vg_foliage_instance_count"));
+        assert_eq!(VgRun::SETS.instance_count, Some("vg_sets_instance_count"));
         assert!(INSTANCE_COUNT_WORD < INSTANCE_COUNT_WORDS);
     }
 }

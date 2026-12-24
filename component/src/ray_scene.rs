@@ -18,7 +18,9 @@
 //!   other, from the classic geometry its component holds: once its
 //!   virtual geometry is drawn that is its fallback, an error-bounded cut of
 //!   its cluster DAG (`crate::virtual_geometry_host`; the mesh asset's or the
-//!   project's error bound), so rays see at most that error, and its BLAS
+//!   project's error bound), so rays see at most that error, which its rows
+//!   carry (`RayInstance::copy_error`): a ray does not meet the copy of the
+//!   very surface it leaves. Its BLAS
 //!   reads the fallback's vertices already on the GPU (the full geometry is
 //!   no longer there). Until then, and where virtual geometry is not drawn,
 //!   it is the full geometry, exact.
@@ -74,6 +76,15 @@
 //!   has moved a twentieth of the radius, over several frames, and applies
 //!   what changed at once.
 //!
+//! - **Ray structures of traced meshes only** (`stream_structures`, off by
+//!   default). A loaded mesh whose every instance is culled keeps no BLAS: it
+//!   is dropped once none was near for [`STRUCTURE_GRACE`], and built again,
+//!   under the build budget, while an instance is still [`PREFETCH`] short of
+//!   the criterion. A structure is only ever dropped when no instance in the
+//!   TLAS uses it, so what is traced is what a scene holding all of them
+//!   traces, unless the eye outruns the build budget: then an instance joins
+//!   late (`helio_mesh_api::stats::RAY_INSTANCES_WAITING`).
+//!
 //! What it traces: every enabled, visible static or skinned mesh section
 //! whose material is opaque or a cut-out, within the culling criterion.
 //! Cut-outs are non-opaque segments flagged `RAY_INSTANCE_MASKED`, so a ray
@@ -102,8 +113,9 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use glam::{DMat4, DVec3};
+use glam::{DMat4, DVec3, Vec3};
 use helio_core::{
     BlasCounters, BlasGeometry, BlasManager, BlasMemory, BlasSegment, LayeredBlas,
     TlasInstanceInput, TlasManager,
@@ -128,8 +140,10 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use crate::components::{
     MeshGeometryKey, MeshSectionDraw, SkeletalMeshComponent, StaticMeshComponent, StaticMeshDraw,
 };
+use crate::instanced_mesh_rays::{NearInstances, RaySets, StandinInput, Structure};
 use crate::canopy_scene::{CanopyTail, TailKey, BOX_INDICES, BOX_VERTICES, VOLUME_MASK};
 use crate::mesh_materials::MeshMaterials;
+use crate::ray_standins::{Brick, MeshShade, Shades};
 use crate::ray_table::{runs, RayPrograms, RayTable};
 use crate::shared_blas::{SharedBlases, SharedKey, SharedState};
 use crate::skin_cache::{SkinCache, SkinCacheFrame, SkinnedInstance};
@@ -159,6 +173,13 @@ const CULLING_RETEST: f64 = 0.05;
 /// of the criterion change together once it has looked at all, so the TLAS is
 /// built once a re-test, not once a frame of it.
 const CULLING_SWEEP: usize = 16 * 1024;
+
+/// How far past the culling thresholds a mesh's BLAS is held or built ahead.
+const PREFETCH: f64 = 1.25;
+/// How long a BLAS no near instance uses is kept.
+const STRUCTURE_GRACE: Duration = Duration::from_secs(10);
+/// How long BLASes wanted again may wait for the build budget unreported.
+const LATE: Duration = Duration::from_secs(2);
 
 /// Frames between two counts of what is traced, for the log line.
 const STATS_EVERY: u32 = 64;
@@ -227,8 +248,12 @@ enum Source {
 
 struct Blas {
     id: u64,
-    /// Meshes tracing it.
+    /// Meshes tracing it, culled ones too, and those of them that want it built
+    /// ([`WorldRayScene::wants_structure`]).
     users: u32,
+    near: u32,
+    /// When the last of the latter left, until one comes back.
+    idle_since: Option<Instant>,
     state: BlasState,
     source: Source,
     triangles: u64,
@@ -243,6 +268,8 @@ struct Blas {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BlasState {
+    /// A shared one no near mesh uses: this scene holds nothing.
+    Dropped,
     Queued,
     Built,
     Failed,
@@ -323,7 +350,12 @@ struct Traced {
     bounds_local: [f32; 4],
     /// Left out by the culling.
     culled: bool,
+    /// Counted in its BLAS's `near`.
+    near: bool,
     skinned: bool,
+    /// Holds the mesh of an instance set (`crate::instanced_mesh_rays`): its BLAS and rows are
+    /// used by the set's instances, itself it is nowhere and stays culled.
+    template: bool,
 }
 
 /// A mesh the projection knows: its owner's ancestor chain (owner first),
@@ -338,7 +370,8 @@ struct Placed {
     matrix: DMat4,
     center: DVec3,
     radius: f64,
-    /// The culling traces it and did not before, or the other way round.
+    /// The culling traces it and did not before, or its BLAS is wanted and
+    /// was not, or the other way round.
     changes_sides: bool,
 }
 
@@ -397,6 +430,14 @@ pub struct WorldRayScene {
     tlas: TlasManager,
     blases: HashMap<BlasKey, Blas>,
     build_queue: VecDeque<BlasKey>,
+    /// BLASes without a near mesh, by when that began, and this frame's time.
+    idle: VecDeque<(Instant, BlasKey)>,
+    now: Instant,
+    /// How many of `blases` are [`BlasState::Dropped`].
+    dropped: usize,
+    /// Since when BLASes wanted again wait to be built, and the finding on it.
+    late_since: Option<Instant>,
+    late: LateFinding,
     /// Shared poses waiting for their BLAS, and the frames since those
     /// nobody shows were dropped.
     posed_queue: VecDeque<BlasKey>,
@@ -485,6 +526,17 @@ pub struct WorldRayScene {
     canopy: CanopyTail,
     canopy_volumes: Vec<CanopyVolume>,
     canopy_gathered: Option<CanopyGathered>,
+    /// The nearest instances of the mesh instance sets, in the slots before the volumes'
+    /// (`crate::instanced_mesh_rays`), and the sets they are of.
+    near: NearInstances,
+    ray_sets: Arc<RaySets>,
+    /// The set meshes' covering areas for the stand-ins, those still to be
+    /// measured, and what they were measured for.
+    shades: Shades,
+    shades_wanted: Vec<Entity>,
+    shades_for: (u64, u32),
+    shades_revision: u64,
+    shades_waiting: u32,
     /// The tail is not what is wanted: gathered anew, or taken off for a mesh to join or leave.
     canopy_stale: bool,
     canopy_box: Option<VolumeBox>,
@@ -506,14 +558,21 @@ struct CanopyGathered {
     revisions: u64,
 }
 
-/// The shared unit box volumes are instances of: its buffers (published as the proxy pool while any
-/// volume is held) and its BLAS.
+/// The shared unit box volumes are instances of, and the stand-ins' bricks after it: their buffers
+/// (published as the proxy pool while either is held) and their BLASes.
 struct VolumeBox {
     id: u64,
     vertices: wgpu::Buffer,
     indices: wgpu::Buffer,
     built: bool,
+    /// Each depth's brick and its BLAS (none where it could not be built).
+    bricks: Vec<(Option<u64>, Brick)>,
 }
+
+/// Triangles of set meshes measured for the stand-ins a frame, at least one mesh's.
+const SHADE_TRIANGLES: usize = 1 << 20;
+/// Frames the stand-ins wait for the last meshes before they are gathered without them.
+const SHADE_WAIT: u32 = 60;
 
 /// The most volumes the TLAS holds (the nearest, when more are in range).
 const MAX_VOLUMES: usize = 4096;
@@ -533,6 +592,11 @@ impl WorldRayScene {
             queue,
             blases: HashMap::default(),
             build_queue: VecDeque::new(),
+            idle: VecDeque::new(),
+            now: Instant::now(),
+            dropped: 0,
+            late_since: None,
+            late: LateFinding::default(),
             posed_queue: VecDeque::new(),
             posed_swept: 0,
             next_id: 0,
@@ -582,6 +646,13 @@ impl WorldRayScene {
             canopy: CanopyTail::default(),
             canopy_volumes: Vec::new(),
             canopy_gathered: None,
+            near: NearInstances::default(),
+            ray_sets: Arc::default(),
+            shades: Shades::default(),
+            shades_wanted: Vec::new(),
+            shades_for: (0, 0),
+            shades_revision: 0,
+            shades_waiting: 0,
             cover: None,
             cover_buffer: None,
             cover_built: None,
@@ -623,8 +694,10 @@ impl WorldRayScene {
             self.tested_at = None;
             self.sweep.clear();
             self.flips.clear();
+            self.near.retest();
         }
         self.eye = eye;
+        self.now = Instant::now();
         self.skinned_vertices = Some(skins.buffer().clone());
         let mut dirty = std::mem::take(&mut self.pending);
         let mut moved = HashSet::default();
@@ -633,6 +706,23 @@ impl WorldRayScene {
             self.read_changes(world, &mut dirty, &mut moved);
         }
         dirty.extend(self.waiting.drain());
+        let far = (settings.culling_radius * CULLING_RETEST).max(1.0);
+        {
+            profiling::profile_scope!("ray_scene: stand-in meshes");
+            self.measure_shades(world, mirror);
+        }
+        let standins = StandinInput {
+            shades: self.shades.clone(),
+            revision: self.shades_revision,
+            radius: settings.culling_radius,
+        };
+        dirty.extend(self.near.gather(
+            &self.ray_sets,
+            &standins,
+            eye,
+            far,
+            move |distance, radius| settings.traces(distance, radius, 1.0),
+        ));
         // Skinned instances the cache moved or dropped: their rows follow.
         dirty.extend(skin_frame.moved.iter().copied());
         // Material rows or keys the mirror flushed (an instance bound its
@@ -663,6 +753,7 @@ impl WorldRayScene {
             self.place(world, moved);
         }
         self.retest();
+        self.drop_idle();
         if origin != self.origin {
             profiling::profile_scope!("ray_scene: rebase to the new origin");
             self.origin = origin;
@@ -672,6 +763,7 @@ impl WorldRayScene {
                 }
             }
             self.all_moved = true;
+            self.near.invalidate();
             // Every emitter, culled ones too, in the new frame.
             for (entity, entry) in &self.entries {
                 if let Ok(traced) = &entry.state {
@@ -697,6 +789,14 @@ impl WorldRayScene {
         {
             profiling::profile_scope!("ray_scene: admit built");
             self.admit_built();
+        }
+        self.report_late();
+        {
+            profiling::profile_scope!("ray_scene: mesh instance sets");
+            if self.ray_sets.standins.on {
+                self.ensure_volume_box(encoder);
+            }
+            self.sync_near();
         }
         {
             profiling::profile_scope!("ray_scene: canopy volumes");
@@ -741,14 +841,29 @@ impl WorldRayScene {
         drop(shared);
         self.blas.report(stats);
         self.tlas.report(stats);
+        let (standins, standins_left_out) = self.near.standins();
         stats.add_named(
             helio_mesh_api::stats::RAY_INSTANCES,
-            (self.slots.len() - self.canopy.len()) as u64,
+            (self.slots.len() - self.canopy.len() - standins) as u64,
+        );
+        stats.add_named(helio_mesh_api::stats::RAY_STANDINS, standins as u64);
+        stats.add_named(
+            helio_mesh_api::stats::RAY_STANDINS_LEFT_OUT,
+            standins_left_out as u64,
         );
         stats.add_named(helio_mesh_api::stats::RAY_CANOPY_VOLUMES, self.canopy.len() as u64);
         stats.add_named(
             helio_mesh_api::stats::RAY_INSTANCES_CULLED,
             self.culled as u64,
+        );
+        stats.add_named(
+            helio_mesh_api::stats::RAY_STRUCTURES,
+            (self.blases.len() - self.dropped) as u64,
+        );
+        stats.add_named(helio_mesh_api::stats::RAY_STRUCTURES_DROPPED, self.dropped as u64);
+        stats.add_named(
+            helio_mesh_api::stats::RAY_INSTANCES_WAITING,
+            self.awaiting_blas.len() as u64,
         );
         stats.add_named(
             helio_mesh_api::stats::RAY_PROGRAMS,
@@ -784,7 +899,9 @@ impl WorldRayScene {
         for at in rest..self.sweep.len() {
             let entity = self.sweep[at];
             if let Some(Ok(traced)) = self.entries.get(&entity).map(|e| &e.state) {
-                if self.culls(traced) != traced.culled {
+                if self.culls(traced) != traced.culled
+                    || self.wants_structure(traced) != traced.near
+                {
                     self.flips.push(entity);
                 }
             }
@@ -797,15 +914,105 @@ impl WorldRayScene {
         }
     }
 
+    /// Says so while BLASes wanted again have waited longer than [`LATE`].
+    fn report_late(&mut self) {
+        if self.build_queue.is_empty() {
+            self.late_since = None;
+        }
+        let late = self
+            .late_since
+            .is_some_and(|since| self.now.saturating_duration_since(since) > LATE);
+        self.late
+            .set(late.then_some(self.settings.build_triangles));
+    }
+
     /// Whether the criterion leaves `traced` out at this frame's eye.
     fn culls(&self, traced: &Traced) -> bool {
-        leaves_out(
-            &self.settings,
-            self.eye,
-            traced.center,
-            traced.radius,
-            traced.culled,
-        )
+        traced.template
+            || leaves_out(
+                &self.settings,
+                self.eye,
+                traced.center,
+                traced.radius,
+                traced.culled,
+            )
+    }
+
+    /// Whether `traced` wants its BLAS built at this frame's eye ([`wants_built`]).
+    fn wants_structure(&self, traced: &Traced) -> bool {
+        wants_built(&self.settings, self.eye, traced, traced.center, traced.radius)
+    }
+
+    /// One near mesh more for the BLAS `key`, whose triangles are at `source`: it
+    /// is built if this scene holds none.
+    fn want(&mut self, key: &BlasKey, source: (Source, u64)) {
+        let Some(blas) = self.blases.get_mut(key) else {
+            return;
+        };
+        blas.near += 1;
+        blas.idle_since = None;
+        if let (BlasState::Dropped, Some(shared)) = (blas.state, key.shared()) {
+            blas.id = self.shared.acquire(&shared);
+            blas.state = BlasState::Queued;
+            // Where its triangles are now.
+            (blas.source, blas.triangles) = source;
+            self.dropped -= 1;
+            self.build_queue.push_back(key.clone());
+        }
+    }
+
+    /// One near mesh less for the BLAS `key`.
+    fn unwant(&mut self, key: &BlasKey) {
+        let Some(blas) = self.blases.get_mut(key) else {
+            return;
+        };
+        blas.near -= 1;
+        if blas.near == 0 {
+            blas.idle_since = Some(self.now);
+            self.idle.push_back((self.now, key.clone()));
+        }
+    }
+
+    /// Drops the BLASes no near mesh has used for [`STRUCTURE_GRACE`].
+    fn drop_idle(&mut self) {
+        while let Some((since, _)) = self.idle.front() {
+            if self.now.saturating_duration_since(*since) < STRUCTURE_GRACE {
+                return;
+            }
+            let Some((since, key)) = self.idle.pop_front() else {
+                return;
+            };
+            let Some(blas) = self.blases.get_mut(&key) else {
+                continue;
+            };
+            // Wanted again since, or gone idle once more; a shared pose's is
+            // `sweep_posed`'s to drop.
+            if blas.idle_since != Some(since) || matches!(key, BlasKey::Posed { .. }) {
+                continue;
+            }
+            if blas.users == 0 {
+                self.remove_structure(&key);
+            } else if blas.state != BlasState::Failed {
+                if let Some(shared) = key.shared() {
+                    blas.state = BlasState::Dropped;
+                    blas.idle_since = None;
+                    self.dropped += 1;
+                    self.shared.lock().release(&shared);
+                }
+            }
+        }
+    }
+
+    /// Forgets the BLAS `key`, freeing what this scene holds of it.
+    fn remove_structure(&mut self, key: &BlasKey) {
+        let Some(blas) = self.blases.remove(key) else {
+            return;
+        };
+        match key.shared() {
+            Some(_) if blas.state == BlasState::Dropped => self.dropped -= 1,
+            Some(shared) => self.shared.lock().release(&shared),
+            None => self.blas.remove_blas(blas.id),
+        }
     }
 
     /// The counters (builds, refits, compactions) of the BLASes this scene traces: its own and
@@ -882,7 +1089,10 @@ impl WorldRayScene {
         if let Some(groups) = &self.space_groups_buffer {
             rays = rays.with(helio_mesh_api::RAY_SPACE_GROUPS, groups.clone());
         }
-        if let (Some(volume_box), true) = (&self.canopy_box, self.canopy.len() > 0) {
+        if let (Some(volume_box), true) = (
+            &self.canopy_box,
+            self.canopy.len() > 0 || self.near.standins().0 > 0,
+        ) {
             rays = rays
                 .with(helio_mesh_api::RAY_PROXY_VERTICES, volume_box.vertices.clone())
                 .with(helio_mesh_api::RAY_PROXY_INDICES, volume_box.indices.clone());
@@ -902,7 +1112,7 @@ impl WorldRayScene {
 
     /// How many meshes the TLAS holds.
     pub fn instance_count(&self) -> usize {
-        self.slots.len() - self.canopy.len()
+        self.slots.len() - self.canopy.len() - self.near.standins().0
     }
 
     /// The journals' changes since last frame, as meshes to re-evaluate
@@ -1042,6 +1252,9 @@ impl WorldRayScene {
                 return;
             }
         }
+        if self.near.is_template(entity) {
+            self.near.invalidate();
+        }
         let old = self.entries.remove(&entity);
         // A deforming mesh traced again under the same key keeps its BLAS
         // (its new vertices refit it): it is held across the forget.
@@ -1062,7 +1275,9 @@ impl WorldRayScene {
             blas.users += 1;
         }
         if let Some(old) = old {
-            self.forget(entity, old);
+            // A set's mesh that left the nearest instances comes back often.
+            let left = entry.is_none() && self.settings.stream_structures;
+            self.forget(entity, old, left);
         }
         let Some(mut entry) = entry else {
             self.emitters.remove_owner(entity_bits(entity));
@@ -1072,10 +1287,11 @@ impl WorldRayScene {
             for (row, program) in traced.rows.iter_mut().zip(&traced.programs) {
                 row.program = self.programs.acquire(*program);
             }
-            traced.culled =
-                !self
+            traced.culled = traced.template
+                || !self
                     .settings
                     .traces(traced.center.distance(self.eye), traced.radius, 1.0);
+            traced.near = self.wants_structure(traced);
             if traced.culled {
                 self.culled += 1;
             }
@@ -1125,22 +1341,26 @@ impl WorldRayScene {
                         blas
                     }
                     std::collections::hash_map::Entry::Vacant(slot) => {
-                        let id = match traced.key.shared() {
-                            Some(key) => self.shared.acquire(&key),
-                            None => {
-                                self.next_id += 1;
-                                self.next_id - 1
-                            }
+                        // A shared one is asked for by a mesh that wants it, below.
+                        let shared = matches!(traced.key, BlasKey::Mesh { .. });
+                        let id = if shared {
+                            self.dropped += 1;
+                            0
+                        } else {
+                            self.next_id += 1;
+                            self.next_id - 1
                         };
                         // Skinned BLASes are built by the refit budget (a
                         // posed one is there already).
-                        if !skinned {
+                        if !skinned && !shared {
                             self.build_queue.push_back(traced.key.clone());
                         }
                         slot.insert(Blas {
                             id,
                             users: 0,
-                            state: BlasState::Queued,
+                            near: 0,
+                            idle_since: None,
+                            state: if shared { BlasState::Dropped } else { BlasState::Queued },
                             source: source.0,
                             triangles: source.1,
                             revision: 0,
@@ -1150,6 +1370,9 @@ impl WorldRayScene {
                     }
                 };
                 blas.users += 1;
+                if traced.near {
+                    self.want(&traced.key, source);
+                }
                 if !traced.culled {
                     self.awaiting_blas.insert(entity);
                     if skinned {
@@ -1183,6 +1406,8 @@ impl WorldRayScene {
             Blas {
                 id: self.next_id - 1,
                 users: 0,
+                near: 0,
+                idle_since: None,
                 state: BlasState::Queued,
                 source,
                 triangles,
@@ -1273,6 +1498,10 @@ impl WorldRayScene {
             self.emitters.remove_owner(owner);
             return;
         };
+        if traced.template {
+            self.emitters.remove_owner(owner);
+            return;
+        }
         let transform = tlas_transform(traced.world, self.origin);
         let mut emitting = Vec::new();
         for (index, (row, (first, count, _))) in traced.rows.iter().zip(sections).enumerate() {
@@ -1340,8 +1569,8 @@ impl WorldRayScene {
         self.table_dirty = true;
     }
 
-    /// Drop what `entity` traced.
-    fn forget(&mut self, entity: Entity, old: Entry) {
+    /// Drop what `entity` traced; `keep`: its BLAS no sooner than any idle one.
+    fn forget(&mut self, entity: Entity, old: Entry, keep: bool) {
         self.emitters.remove_owner(entity_bits(entity));
         for ancestor in &old.chain {
             if let Some(meshes) = self.below.get_mut(ancestor) {
@@ -1366,15 +1595,17 @@ impl WorldRayScene {
         if let Some(slot) = traced.slot {
             self.leave_slot(slot, traced.first_row, traced.rows.len(), traced.space);
         }
+        if traced.near {
+            self.unwant(&traced.key);
+        }
         if let Some(blas) = self.blases.get_mut(&traced.key) {
             blas.users -= 1;
             // A shared pose's stays for whoever shows it next (`sweep_posed`).
-            if blas.users == 0 && !matches!(traced.key, BlasKey::Posed { .. }) {
-                match traced.key.shared() {
-                    Some(key) => self.shared.lock().release(&key),
-                    None => self.blas.remove_blas(blas.id),
-                }
-                self.blases.remove(&traced.key);
+            if blas.users == 0
+                && !matches!(traced.key, BlasKey::Posed { .. })
+                && !(keep && traced.template && blas.state != BlasState::Failed)
+            {
+                self.remove_structure(&traced.key);
             }
         }
     }
@@ -1382,7 +1613,7 @@ impl WorldRayScene {
     /// Take TLAS slot `slot`'s instance out (the last slot's moves in): its
     /// `rows` rows of the table from `first_row`, in space `space`.
     fn leave_slot(&mut self, slot: usize, first_row: u32, rows: usize, space: u32) {
-        self.detach_canopy();
+        self.detach_tails();
         self.table.remove(slot, first_row, rows, space);
         self.slots.swap_remove(slot);
         self.instances.swap_remove(slot);
@@ -1400,19 +1631,34 @@ impl WorldRayScene {
 
     /// Test the traced instance `entity` against the culling criterion at
     /// this frame's eye: it leaves the TLAS when culled (a skinned one's own
-    /// BLAS is dropped), and waits for its BLAS to join again when not.
+    /// BLAS is dropped), and waits for its BLAS to join again when not. Its
+    /// BLAS is wanted from a little before it joins ([`Self::wants_structure`]).
     fn cull(&mut self, entity: Entity) {
         let Some(Ok(traced)) = self.entries.get(&entity).map(|e| &e.state) else {
             return;
         };
         let culled = self.culls(traced);
+        let near = self.wants_structure(traced);
         let Some(Ok(traced)) = self.entries.get_mut(&entity).map(|e| &mut e.state) else {
             return;
         };
-        if culled == traced.culled {
+        let turned = near != std::mem::replace(&mut traced.near, near);
+        let changed = culled != std::mem::replace(&mut traced.culled, culled);
+        if turned {
+            let (key, source) = (traced.key.clone(), traced.source_hint);
+            if near {
+                self.want(&key, source);
+                self.late_since.get_or_insert(self.now);
+            } else {
+                self.unwant(&key);
+            }
+        }
+        if !changed {
             return;
         }
-        traced.culled = culled;
+        let Some(Ok(traced)) = self.entries.get_mut(&entity).map(|e| &mut e.state) else {
+            return;
+        };
         let (slot, skinned, key) = (traced.slot.take(), traced.skinned, traced.key.clone());
         let (first_row, rows, space) = (traced.first_row, traced.rows.len(), traced.space);
         if culled {
@@ -1446,10 +1692,19 @@ impl WorldRayScene {
         skins: &SkinCache,
         entity: Entity,
     ) -> Option<Entry> {
+        if self.near.is_template(entity) {
+            let mesh = world.get::<StaticMeshComponent>(entity)?;
+            let mut state = self.trace(world, mirror, store, entity, mesh, DMat4::IDENTITY);
+            if let Ok(traced) = &mut state {
+                traced.template = true;
+            }
+            return Some(Entry { chain: Vec::new(), state });
+        }
         let link = world.get::<ComponentOwner>(entity)?;
         let owner = link.entity();
         let mut state = if let Some(mesh) = world.get::<StaticMeshComponent>(entity) {
-            self.trace(world, mirror, store, entity, mesh, link, owner)
+            Self::placed(world, link, owner)
+                .and_then(|placed| self.trace(world, mirror, store, entity, mesh, placed))
         } else {
             let mesh = world.get::<SkeletalMeshComponent>(entity)?;
             self.trace_skinned(world, mirror, store, skins, entity, mesh, link, owner)
@@ -1575,7 +1830,7 @@ impl WorldRayScene {
                     skinned_vertex: skin.cache_vertex,
                     program: 0,
                     emitter: 0,
-                    _pad: 0,
+                    copy_error: 0.0,
                 })
                 .collect(),
             materials: sections.iter().map(|(_, material, _)| *material).collect(),
@@ -1598,7 +1853,9 @@ impl WorldRayScene {
             radius,
             bounds_local: mesh.bounds_local,
             culled: false,
+            near: false,
             skinned: skin.shared.is_none(),
+            template: false,
         })
     }
 
@@ -1610,10 +1867,8 @@ impl WorldRayScene {
         store: &SceneGpuStore,
         entity: Entity,
         mesh: &StaticMeshComponent,
-        link: &ComponentOwner,
-        owner: Entity,
+        world_matrix: DMat4,
     ) -> Result<Traced, Skip> {
-        let world_matrix = Self::placed(world, link, owner)?;
         let movability = helio::Movability::from(mesh.movability);
         // A deforming mesh may hold geometry with no content key (written in
         // place, a private GPU range); any other needs its loaded geometry.
@@ -1642,18 +1897,20 @@ impl WorldRayScene {
             StaticMeshDraw::of(mesh).sections,
             indices.count,
         )?;
+        // Virtual geometry draws it: its classic geometry is the fallback.
+        let cut = if mesh.full_geometry.is_some() { helio_mesh_api::RAY_INSTANCE_CUT } else { 0 };
         let row =
             |first_index, base_vertex, flags, material: Entity, surface: &Surface| RayInstance {
                 first_index,
                 base_vertex,
-                flags: flags | surface.flags,
+                flags: flags | surface.flags | cut,
                 material: row_of(material),
                 transmission: surface.sheet.unwrap_or([0.0; 3]),
                 instance: 0,
                 skinned_vertex: 0,
                 program: 0,
                 emitter: 0,
-                _pad: 0,
+                copy_error: mesh.surface_error(),
             };
         let movable = movability.can_move();
         let traced_sections = segments_of(&sections);
@@ -1732,7 +1989,9 @@ impl WorldRayScene {
             radius,
             bounds_local: mesh.bounds_local,
             culled: false,
+            near: false,
             skinned: false,
+            template: false,
         })
     }
 
@@ -1766,12 +2025,14 @@ impl WorldRayScene {
                     *entry.chain.first()?,
                 )?;
                 let (center, radius) = world_sphere(matrix, traced.bounds_local);
-                let culled = leaves_out(settings, eye, center, radius, traced.culled);
+                let culled =
+                    traced.template || leaves_out(settings, eye, center, radius, traced.culled);
+                let near = wants_built(settings, eye, traced, center, radius);
                 Some(Placed {
                     matrix,
                     center,
                     radius,
-                    changes_sides: culled != traced.culled,
+                    changes_sides: culled != traced.culled || near != traced.near,
                 })
             })
             .collect();
@@ -1808,6 +2069,10 @@ impl WorldRayScene {
         let index_pool = store.resolve_buffer_handle(helio_mesh_api::MESH_INDICES.key());
         let mut budget = self.settings.build_triangles;
         let mut built_any = false;
+        if !self.build_queue.is_empty() {
+            // One of them may be a mesh the instance sets wait for.
+            self.near.invalidate();
+        }
         // Held until the static builds are submitted, so no scene sees one before.
         let shared_blases = Arc::clone(&self.shared);
         let mut shared = shared_blases.lock();
@@ -2050,7 +2315,7 @@ impl WorldRayScene {
             })
             .collect();
         if !ready.is_empty() {
-            self.detach_canopy();
+            self.detach_tails();
         }
         for entity in ready {
             self.awaiting_blas.remove(&entity);
@@ -2076,9 +2341,9 @@ impl WorldRayScene {
         }
     }
 
-    /// Takes the volumes off the end of the TLAS's slots (before a mesh joins or leaves them); they come
-    /// back the same frame, in [`Self::sync_canopy`].
-    fn detach_canopy(&mut self) {
+    /// Takes the volumes off the end of the TLAS's slots; they come back the same frame, in
+    /// [`Self::sync_canopy`]. The sets' instances before them stay.
+    fn detach_volumes(&mut self) {
         if self.canopy.detach(
             &mut self.slots,
             &mut self.instances,
@@ -2089,6 +2354,209 @@ impl WorldRayScene {
             self.table_dirty = true;
             self.canopy_stale = true;
         }
+    }
+
+    /// Takes the volumes and the sets' instances off the end of the TLAS's slots (before a mesh joins
+    /// or leaves them). Only before [`Self::sync_near`], which puts the instances back.
+    fn detach_tails(&mut self) {
+        self.detach_volumes();
+        if self.near.detach(
+            &mut self.slots,
+            &mut self.instances,
+            &mut self.masks,
+            &mut self.table,
+            &mut self.moved_slots,
+        ) {
+            self.table_dirty = true;
+        }
+    }
+
+    /// The mesh instance sets the nearest instances are of, for the frames from now on.
+    pub(crate) fn set_instance_sets(&mut self, sets: Arc<RaySets>) {
+        self.ray_sets = sets;
+    }
+
+    /// Puts the sets' nearest instances back after the meshes' slots when they changed or a mesh
+    /// took them off. The volumes come off with them and follow ([`Self::sync_canopy`]).
+    fn sync_near(&mut self) {
+        // The instances gathered last take over once their meshes can be traced.
+        let (entries, blases, pending) = (&self.entries, &self.blases, &self.pending);
+        let left = self.near.advance(self.now, |mesh| match entries.get(&mesh).map(|e| &e.state) {
+            _ if pending.contains(&mesh) => Structure::Coming,
+            Some(Ok(traced)) => match blases.get(&traced.key).map(|blas| blas.state) {
+                Some(BlasState::Built) => Structure::Built,
+                Some(BlasState::Queued) => Structure::Coming,
+                _ => Structure::Never,
+            },
+            Some(Err(skip)) if skip.retried() => Structure::Coming,
+            _ => Structure::Never,
+        });
+        self.pending.extend(left);
+        if !self.near.is_stale() {
+            return;
+        }
+        self.detach_tails();
+        let (entries, blases, origin) = (&self.entries, &self.blases, self.origin);
+        let bricks = self
+            .canopy_box
+            .as_ref()
+            .map_or(&[][..], |volume_box| volume_box.bricks.as_slice());
+        self.near.attach(
+            |mesh| match &entries.get(&mesh)?.state {
+                Ok(traced) => {
+                    let blas = blases.get(&traced.key).filter(|blas| blas.state == BlasState::Built)?;
+                    Some((blas.id, traced.rows.as_slice()))
+                }
+                Err(_) => None,
+            },
+            |level| {
+                bricks
+                    .get(level as usize)
+                    .and_then(|&(id, brick)| Some((id?, brick)))
+            },
+            |world| tlas_transform(world, origin),
+            |cell| cell.transform(origin),
+            &mut self.slots,
+            &mut self.instances,
+            &mut self.masks,
+            &mut self.table,
+            &mut self.moved_slots,
+        );
+        self.table_dirty = true;
+    }
+
+    /// Measures what the set meshes cover, for the stand-ins: a budget of
+    /// triangles a frame, each mesh once. Meshes that are not loaded yet are
+    /// tried again.
+    fn measure_shades(&mut self, world: &World, mirror: &GpuMirrorHandle) {
+        let settings = self.ray_sets.standins;
+        let wanted_for = (self.ray_sets.revision, settings.coverage.to_bits());
+        if !settings.on {
+            self.shades_wanted.clear();
+            self.shades_for = (0, 0);
+            if !self.shades.is_empty() {
+                self.shades = Shades::default();
+                self.shades_revision += 1;
+            }
+            return;
+        }
+        if self.shades_for != wanted_for {
+            if self.shades_for.1 != wanted_for.1 {
+                self.shades = Shades::default();
+                self.shades_revision += 1;
+            }
+            self.shades_for = wanted_for;
+            let mut seen = HashSet::default();
+            let held = self.shades.clone();
+            self.shades_wanted = self
+                .ray_sets
+                .sets
+                .iter()
+                .map(|set| set.mesh)
+                .filter(|mesh| !held.contains_key(mesh) && seen.insert(*mesh))
+                .collect();
+        }
+        if self.shades_wanted.is_empty() {
+            return;
+        }
+        let mut wanted = std::mem::take(&mut self.shades_wanted);
+        let mut triangles = 0;
+        let mut measured = Vec::new();
+        wanted.retain(|&mesh| {
+            if triangles >= SHADE_TRIANGLES {
+                return true;
+            }
+            match self.mesh_shade(world, mirror, mesh) {
+                Some((shade, counted)) => {
+                    triangles += counted;
+                    measured.push((mesh, shade));
+                    false
+                }
+                None => true,
+            }
+        });
+        self.shades_wanted = wanted;
+        if !measured.is_empty() {
+            Arc::make_mut(&mut self.shades).extend(measured);
+        }
+        // Gathered once all are measured, or with what there is after a wait.
+        let held = self.shades.len();
+        if self.shades_wanted.is_empty() {
+            self.shades_revision += 1;
+            self.shades_waiting = 0;
+        } else if held > 0 {
+            self.shades_waiting += 1;
+            if self.shades_waiting == SHADE_WAIT {
+                self.shades_revision += 1;
+                self.shades_waiting = 0;
+            }
+        }
+    }
+
+    /// What the mesh `entity` covers and the triangles read for it, or `None`
+    /// while it or its materials are not there.
+    fn mesh_shade(
+        &mut self,
+        world: &World,
+        mirror: &GpuMirrorHandle,
+        entity: Entity,
+    ) -> Option<(MeshShade, usize)> {
+        let mesh = world.get::<StaticMeshComponent>(entity)?;
+        if mesh.vertices.is_empty() || mesh.indices.is_empty() {
+            return None;
+        }
+        let sections = match self.traced_sections(
+            world,
+            mirror,
+            entity,
+            StaticMeshDraw::of(mesh).sections,
+            mesh.indices.len() as u32,
+        ) {
+            Ok(sections) => sections,
+            // Nothing of it stops a ray: it covers nothing.
+            Err(Skip::Glass) => {
+                return Some((
+                    MeshShade {
+                        area: 0.0,
+                        material: 0,
+                    },
+                    0,
+                ))
+            }
+            Err(_) => return None,
+        };
+        let coverage = self.ray_sets.standins.coverage;
+        let (mut area, mut most, mut material, mut triangles) = (0.0f32, 0.0f32, 0, 0);
+        for (section, instance, surface) in &sections {
+            if surface.sheet.is_some() {
+                continue;
+            }
+            let indices =
+                &mesh.indices[section.first_index as usize..][..section.index_count as usize];
+            let surface_area: f32 = indices
+                .chunks_exact(3)
+                .map(|t| {
+                    let [a, b, c] = [t[0], t[1], t[2]].map(|i| {
+                        mesh.vertices
+                            .get(i as usize)
+                            .map_or(Vec3::ZERO, |v| Vec3::from_array(v.position))
+                    });
+                    (b - a).cross(c - a).length() * 0.5
+                })
+                .sum();
+            triangles += indices.len() / 3;
+            let covers = crate::ray_standins::projected_area(
+                surface_area,
+                surface.flags & RAY_INSTANCE_TWO_SIDED != 0,
+                surface.flags & RAY_INSTANCE_MASKED != 0,
+                coverage,
+            );
+            area += covers;
+            if covers > most {
+                (most, material) = (covers, row_of(*instance));
+            }
+        }
+        Some((MeshShade { area, material }, triangles))
     }
 
     /// The shared unit box volumes are instances of: made on first use, its BLAS built once. `false`
@@ -2108,8 +2576,13 @@ impl WorldRayScene {
             self.queue.write_buffer(&buffer, 0, bytes);
             buffer
         };
-        let vertices = buffer("World RT volume box vertices", bytemuck::cast_slice(&BOX_VERTICES));
-        let indices = buffer("World RT volume box indices", bytemuck::cast_slice(&BOX_INDICES));
+        let (mut points, mut order) = (BOX_VERTICES.to_vec(), BOX_INDICES.to_vec());
+        let bricks = crate::ray_standins::bricks(&mut points, &mut order);
+        let vertices = buffer(
+            "World RT volume box vertices",
+            bytemuck::cast_slice(&points),
+        );
+        let indices = buffer("World RT volume box indices", bytemuck::cast_slice(&order));
         let id = self.next_id;
         self.next_id += 1;
         let built = match self.blas.build(
@@ -2137,7 +2610,46 @@ impl WorldRayScene {
                 false
             }
         };
-        self.canopy_box = Some(VolumeBox { id, vertices, indices, built });
+        let bricks = bricks
+            .into_iter()
+            .map(|brick| {
+                let id = self.next_id;
+                self.next_id += 1;
+                let segment = BlasSegment {
+                    geometry: BlasGeometry {
+                        positions_revision: 0,
+                        topology_revision: 0,
+                        vertices: &vertices,
+                        first_vertex: brick.base_vertex,
+                        vertex_count: brick.vertex_count,
+                        vertex_stride: helio_mesh_api::RAY_PROXY_VERTEX_BYTES,
+                        indices: Some(&indices),
+                        first_index: brick.first_index,
+                        index_count: brick.index_count,
+                    },
+                    opaque: true,
+                };
+                match self
+                    .blas
+                    .build(id, encoder, vec![segment], helio_core::Movability::Static)
+                {
+                    Ok(_) => (Some(id), brick),
+                    Err(error) => {
+                        tracing::warn!(
+                            "Meshes: a stand-in brick's BLAS could not be built ({error})"
+                        );
+                        (None, brick)
+                    }
+                }
+            })
+            .collect();
+        self.canopy_box = Some(VolumeBox {
+            id,
+            vertices,
+            indices,
+            built,
+            bricks,
+        });
         built
     }
 
@@ -2148,7 +2660,7 @@ impl WorldRayScene {
     fn sync_canopy(&mut self, world: &World, encoder: &mut wgpu::CommandEncoder) {
         let scale = self.settings.volume_density_scale;
         if scale <= 0.0 {
-            self.detach_canopy();
+            self.detach_volumes();
             self.canopy_volumes.clear();
             self.canopy_gathered = None;
             self.canopy_stale = false;
@@ -2191,7 +2703,7 @@ impl WorldRayScene {
             self.canopy_stale = false;
             return;
         }
-        self.detach_canopy();
+        self.detach_volumes();
         self.canopy_stale = false;
         if wanted.volumes.is_empty() || !self.ensure_volume_box(encoder) {
             self.canopy_volumes = wanted.volumes;
@@ -2568,13 +3080,15 @@ impl WorldRayScene {
             emitting_sections,
             emitting_triangles,
             meshes: self.entries.len(),
-            traced: self.slots.len() - self.canopy.len(),
+            traced: self.slots.len() - self.canopy.len() - self.near.standins().0,
             rows: self.table.live(),
             // A crowd's poses come and go.
             blases: self
                 .blases
-                .keys()
-                .filter(|key| !matches!(key, BlasKey::Posed { .. }))
+                .iter()
+                .filter(|(key, blas)| {
+                    blas.state != BlasState::Dropped && !matches!(key, BlasKey::Posed { .. })
+                })
                 .count(),
             // Skinned BLASes of culled instances stay queued.
             queued: self
@@ -2633,12 +3147,61 @@ impl WorldRayScene {
     }
 }
 
+/// One scene's finding that streamed BLASes come late, withdrawn with it.
+struct LateFinding {
+    source: String,
+    /// The build budget it was published for.
+    published: Option<u64>,
+}
+
+impl Default for LateFinding {
+    fn default() -> Self {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        Self {
+            source: format!("Ray structures#{}", NEXT.fetch_add(1, Ordering::Relaxed)),
+            published: None,
+        }
+    }
+}
+
+impl LateFinding {
+    fn set(&mut self, budget: Option<u64>) {
+        use pulsar_findings::{Category, Finding, Severity};
+        if budget == self.published {
+            return;
+        }
+        self.published = budget;
+        let finding = budget.map(|triangles| {
+            Finding::new(
+                "ray-structures-late",
+                Category::Performance,
+                Severity::Info,
+                "Meshes appear late in reflections and ray-traced shadows",
+            )
+            .detail(format!(
+                "Their ray structures are built as the camera comes near, and {triangles} triangles a \
+                 frame is not enough at this speed. Raise Build Budget, or turn Stream Ray Structures \
+                 off to keep all of them (Project Settings, Ray Tracing)."
+            ))
+        });
+        pulsar_findings::publish(&self.source, finding.into_iter().collect());
+    }
+}
+
+impl Drop for LateFinding {
+    fn drop(&mut self) {
+        self.set(None);
+    }
+}
+
 /// A scene going (its view closed, its renderer replaced, its device lost) releases what it
 /// held of the device's shared BLASes.
 impl Drop for WorldRayScene {
     fn drop(&mut self) {
         let mut shared = self.shared.lock();
-        for key in self.blases.keys().filter_map(BlasKey::shared) {
+        let held = self.blases.iter().filter(|(_, blas)| blas.state != BlasState::Dropped);
+        for key in held.filter_map(|(key, _)| key.shared()) {
             shared.release(&key);
         }
     }
@@ -2683,6 +3246,23 @@ fn leaves_out(
 ) -> bool {
     let slack = if culled { 1.0 } else { CULLING_SLACK };
     !settings.traces(center.distance(eye), radius, slack)
+}
+
+/// Whether `traced`, at this world sphere, wants its BLAS built for an eye at
+/// `eye`: it is traced or will be soon. Always, where structures are not
+/// streamed or its BLAS is its own.
+fn wants_built(
+    settings: &RayTracingSettings,
+    eye: DVec3,
+    traced: &Traced,
+    center: DVec3,
+    radius: f64,
+) -> bool {
+    let slack = if traced.near { PREFETCH * CULLING_SLACK } else { PREFETCH };
+    !settings.stream_structures
+        || traced.template
+        || !matches!(traced.key, BlasKey::Mesh { .. })
+        || settings.traces(center.distance(eye), radius, slack)
 }
 
 /// The segments `sections` of a mesh posed in the skin cache's `vertices` at
@@ -2812,12 +3392,46 @@ mod culling_tests {
     use super::*;
     use wgpu::util::DeviceExt;
 
-    /// Meshes join and leave as the eye travels, over more of them than a frame
-    /// of the re-test looks at: every slot's custom data still names rows that
-    /// name the slot, and what is traced is what the criterion keeps. Skipped on
-    /// a device without ray queries.
-    #[test]
-    fn rows_follow_their_instances_as_the_eye_travels() {
+    fn blas(id: u64, users: u32, state: BlasState) -> Blas {
+        Blas {
+            id,
+            users,
+            near: users,
+            idle_since: None,
+            state,
+            source: Source::Skinned { first_index: 0 },
+            triangles: 1,
+            revision: 0,
+            waited: 0,
+            refit_due: false,
+        }
+    }
+
+    /// A mesh at `center`, traced once its BLAS is built.
+    fn traced(key: BlasKey, rows: Vec<RayInstance>, center: DVec3, radius: f64) -> Traced {
+        Traced {
+            key,
+            rows,
+            materials: Vec::new(),
+            programs: Vec::new(),
+            world: DMat4::from_translation(center),
+            movable: false,
+            space: 0,
+            slot: None,
+            first_row: 0,
+            source_hint: (Source::Skinned { first_index: 0 }, 1),
+            center,
+            radius,
+            bounds_local: [0.0; 4],
+            culled: false,
+            near: true,
+            skinned: false,
+            template: false,
+        }
+    }
+
+    /// A device with ray queries, if there is one.
+    fn ray_device() -> Option<(Arc<wgpu::Device>, Arc<wgpu::Queue>)> {
         let device = pollster::block_on(async {
             let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
                 backends: wgpu::Backends::VULKAN,
@@ -2834,11 +3448,196 @@ mod culling_tests {
                 .await
                 .ok()
         });
-        let Some((device, queue)) = device else {
+        if device.is_none() {
             eprintln!("skipping: no ray-query device");
+        }
+        device.map(|(device, queue)| (Arc::new(device), Arc::new(queue)))
+    }
+
+    /// Builds what is queued, as far as the bookkeeping goes.
+    fn build_queued(rays: &mut WorldRayScene) {
+        while let Some(key) = rays.build_queue.pop_front() {
+            if let Some(blas) = rays.blases.get_mut(&key) {
+                if blas.state == BlasState::Queued {
+                    blas.state = BlasState::Built;
+                }
+            }
+        }
+    }
+
+    /// A source of as many volumes as it says, side by side.
+    struct Boxes(std::sync::atomic::AtomicU64);
+
+    impl helio_mesh_api::CanopyVolumeSource for Boxes {
+        fn revision(&self) -> u64 {
+            self.0.load(std::sync::atomic::Ordering::Relaxed)
+        }
+        fn volumes_near(&self, _: [f64; 3], _: f32, out: &mut Vec<CanopyVolume>) {
+            out.extend((0..self.revision()).map(|i| CanopyVolume {
+                center: [i as f64 * 10.0, 0.0, 0.0],
+                half_extents: [4.0; 3],
+                density: 0.5,
+                crowns: 0.5,
+            }));
+        }
+    }
+
+    /// The instances of the mesh sets and the canopy's volumes are traced side by side, whichever
+    /// comes first and whichever changes: volumes that come, change or go leave the instances in
+    /// their slots.
+    #[test]
+    fn volumes_leave_the_sets_instances_traced() {
+        let Some((device, queue)) = ray_device() else {
             return;
         };
-        let (device, queue) = (Arc::new(device), Arc::new(queue));
+        for volumes_first in [false, true] {
+            let mut rays = WorldRayScene::new(device.clone(), queue.clone()).unwrap();
+            let mut world = World::new();
+            let holder = world.spawn();
+            let key = BlasKey::Mesh { geometry: 1, sections: vec![(0, 3, true)] };
+            rays.blases.insert(key.clone(), blas(7, 1, BlasState::Built));
+            let mut template = traced(key, vec![RayInstance::default(); 2], DVec3::ZERO, 1.0);
+            (template.template, template.culled) = (true, true);
+            rays.entries.insert(holder, Entry { chain: Vec::new(), state: Ok(template) });
+            let source = Arc::new(Boxes(3.into()));
+            let owner = world.spawn();
+            let mut encoder = device.create_command_encoder(&Default::default());
+            // A frame's order, as in `prepare`.
+            let mut frame = |rays: &mut WorldRayScene, world: &World, instances: usize, volumes: usize| {
+                rays.sync_near();
+                rays.sync_canopy(world, &mut encoder);
+                let of_mesh = rays.instances.iter().filter(|i| i.geometry_id == 7).count();
+                assert_eq!((of_mesh, rays.canopy.len()), (instances, volumes), "volumes first: {volumes_first}");
+                assert_eq!(rays.slots.len(), instances + volumes);
+                assert_eq!((rays.instances.len(), rays.masks.len()), (instances + volumes, instances + volumes));
+                for (slot, instance) in rays.instances.iter().enumerate() {
+                    assert_eq!(rays.table.rows()[instance.custom_data as usize].instance as usize, slot);
+                }
+            };
+            if volumes_first {
+                world.insert(owner, CanopyVolumes(source.clone()));
+                frame(&mut rays, &world, 0, 3);
+            }
+            rays.near = NearInstances::of(holder, 5);
+            if !volumes_first {
+                frame(&mut rays, &world, 5, 0);
+                world.insert(owner, CanopyVolumes(source.clone()));
+            }
+            for _ in 0..3 {
+                frame(&mut rays, &world, 5, 3);
+            }
+            source.0.store(2, std::sync::atomic::Ordering::Relaxed);
+            frame(&mut rays, &world, 5, 2);
+            rays.near.invalidate();
+            frame(&mut rays, &world, 5, 2);
+            rays.settings.volume_density_scale = 0.0;
+            frame(&mut rays, &world, 5, 0);
+            frame(&mut rays, &world, 5, 0);
+        }
+    }
+
+    /// A walk through 60 meshes in 6 km, with their structures streamed and with all of them
+    /// held: both trace the same instances at every step, each with a structure its scene
+    /// holds, and streaming holds a part of them. Turned off, it holds all again.
+    #[test]
+    fn a_walk_traces_what_a_scene_with_every_structure_does() {
+        let Some((device, queue)) = ray_device() else {
+            return;
+        };
+        let scene = |stream| {
+            let mut rays = WorldRayScene::new(device.clone(), queue.clone()).unwrap();
+            rays.settings.culling_radius = 300.0;
+            rays.settings.culling_angle = 1f64.to_radians();
+            rays.settings.stream_structures = stream;
+            rays
+        };
+        let mut scenes = [scene(false), scene(true)];
+        let mut world = World::new();
+        for i in 0..600u32 {
+            let entity = world.spawn();
+            // Ten of each mesh side by side.
+            let center = DVec3::new(f64::from(i) * 10.0, 0.0, f64::from(i % 7) * 5.0);
+            for rays in &mut scenes {
+                let key = BlasKey::Mesh {
+                    // The two scenes share no structure, so each has to hold its own.
+                    geometry: u128::from(i / 10) + if rays.settings.stream_structures { 1000 } else { 0 },
+                    sections: vec![(0, 3, true)],
+                };
+                let source = (Source::Skinned { first_index: 0 }, 1);
+                let mut traced = traced(key.clone(), vec![bytemuck::Zeroable::zeroed()], center, 0.5);
+                traced.culled = !rays.settings.traces(center.distance(rays.eye), 0.5, 1.0);
+                traced.near = rays.wants_structure(&traced);
+                rays.culled += usize::from(traced.culled);
+                if !traced.culled {
+                    rays.awaiting_blas.insert(entity);
+                }
+                if !rays.blases.contains_key(&key) {
+                    rays.dropped += 1;
+                    rays.blases.insert(key.clone(), blas(0, 0, BlasState::Dropped));
+                }
+                rays.blases.get_mut(&key).unwrap().users += 1;
+                if traced.near {
+                    rays.want(&key, source);
+                }
+                rays.entries.insert(entity, Entry { chain: vec![entity], state: Ok(traced) });
+            }
+        }
+        let start = Instant::now();
+        let step = |rays: &mut WorldRayScene, x: f64, second: u64| {
+            rays.eye.x = x;
+            rays.now = start + Duration::from_secs(second);
+            rays.retest();
+            rays.drop_idle();
+            build_queued(rays);
+            rays.admit_built();
+            let mut traced: Vec<_> = rays.slots.clone();
+            traced.sort_by_key(|entity| entity_bits(*entity));
+            for (slot, entity) in rays.slots.iter().enumerate() {
+                let Some(Ok(traced)) = rays.entries.get(entity).map(|e| &e.state) else {
+                    panic!("slot {slot} traces no mesh");
+                };
+                let held = &rays.blases[&traced.key];
+                assert!(held.state == BlasState::Built);
+                assert_eq!(rays.instances[slot].geometry_id, held.id);
+                let shared = rays.shared.lock();
+                assert!(shared.ledger.state(&traced.key.shared().unwrap()).is_some(), "it was freed");
+            }
+            traced
+        };
+        // Out and back, with a jump, at 20 m a second.
+        let path = (0..300).map(|i| f64::from(i) * 20.0).chain([0.0]).chain((0..100).map(|i| 2000.0 - f64::from(i) * 20.0));
+        let mut most = 0;
+        let mut second = 0;
+        for x in path {
+            second += 1;
+            let [all, streamed] = &mut scenes;
+            assert_eq!(step(all, x, second), step(streamed, x, second), "at {x} m");
+            assert_eq!(all.dropped, 0);
+            if x > 1000.0 {
+                most = most.max(streamed.blases.len() - streamed.dropped);
+            }
+        }
+        assert!(most > 0 && most <= 30, "{most} of 60 held at once");
+        let streamed = &mut scenes[1];
+        let dropped = streamed.blases.values().filter(|b| b.state == BlasState::Dropped).count();
+        assert_eq!(dropped, streamed.dropped);
+
+        streamed.settings.stream_structures = false;
+        streamed.tested_at = None;
+        step(streamed, 20.0, second + 1);
+        assert_eq!(streamed.dropped, 0);
+        assert!(streamed.blases.values().all(|b| b.state == BlasState::Built));
+    }
+
+    /// Meshes join and leave as the eye travels, over more of them than a frame
+    /// of the re-test looks at: every slot's custom data still names rows that
+    /// name the slot, and what is traced is what the criterion keeps. Skipped on
+    /// a device without ray queries.
+    #[test]
+    fn rows_follow_their_instances_as_the_eye_travels() {
+        let Some((device, queue)) = ray_device() else {
+            return;
+        };
         let mut rays = WorldRayScene::new(device.clone(), queue.clone()).unwrap();
         let vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: None,
@@ -2877,16 +3676,7 @@ mod culling_tests {
         for id in 0..48u64 {
             rays.blases.insert(
                 key(id),
-                Blas {
-                    id,
-                    users: 1,
-                    state: BlasState::Built,
-                    source: Source::Skinned { first_index: 0 },
-                    triangles: 1,
-                    revision: 0,
-                    waited: 0,
-                    refit_due: false,
-                },
+                blas(id, 1, BlasState::Built),
             );
         }
         let mut world = World::new();
@@ -2903,30 +3693,19 @@ mod culling_tests {
                 entity,
                 Entry {
                     chain: vec![entity],
-                    state: Ok(Traced {
-                        key: key(i % 48),
+                    state: Ok(traced(
+                        key(i % 48),
                         // Told apart by their first index.
-                        rows: vec![
+                        vec![
                             RayInstance {
                                 first_index: i as u32,
                                 ..bytemuck::Zeroable::zeroed()
                             };
                             1 + (i % 3) as usize
                         ],
-                        materials: Vec::new(),
-                        programs: Vec::new(),
-                        world: DMat4::from_translation(center),
-                        movable: false,
-                        space: 0,
-                        slot: None,
-                        first_row: 0,
-                        source_hint: (Source::Skinned { first_index: 0 }, 1),
                         center,
                         radius,
-                        bounds_local: [0.0; 4],
-                        culled: false,
-                        skinned: false,
-                    }),
+                    )),
                 },
             );
             rays.awaiting_blas.insert(entity);

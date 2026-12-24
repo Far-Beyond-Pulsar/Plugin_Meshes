@@ -15,7 +15,7 @@ use helio_vg_format::{
 };
 
 use crate::{
-    hw_bin_for_tris, BIN_SW, INF_ERROR, MIN_LOD_ERROR_SCALE, ROOT_ONLY_TAU,
+    hw_class, BIN_SW, INF_ERROR, MIN_LOD_ERROR_SCALE, ROOT_ONLY_TAU,
     SPHERE_UNION_CENTRE_SLACK, SPHERE_UNION_SLACK, SW_MAX_EDGE_PX,
 };
 
@@ -233,7 +233,7 @@ pub fn choose_bin(
     mode: VgMode,
     sw_edge_px: f32,
 ) -> u32 {
-    let hw = hw_bin_for_tris(c.tri_count());
+    let hw = hw_class(c.tri_count());
     if mode == VgMode::ForceHwRaster {
         return hw;
     }
@@ -495,7 +495,9 @@ pub fn select_clusters_prefetch(
         if child & NODE_LEAF_BIT != 0 {
             let g = asset.group_refs[(child & !NODE_LEAF_BIT) as usize];
             let Some(pool) = asset.slot_of(g.page_id) else {
+                // The entry test passed: the cut has to go through this group.
                 out.requested_pages.insert(g.page_id);
+                out.urgent_pages.insert(g.page_id);
                 continue;
             };
             for i in 0..g.cluster_count() {
@@ -589,6 +591,14 @@ mod instance_tests {
     }
 }
 
+/// The longest one traversal dispatch can hold the GPU when every bound is reached, in
+/// microseconds: a workgroup that spends its idle waves, its working ones and one thread's slot
+/// reads, at `idle_us`, `work_us` and `read_us` each. Workgroups wait side by side, so their number
+/// does not enter.
+pub fn traversal_ceiling_us(idle_us: f64, work_us: f64, read_us: f64) -> f64 {
+    f64::from(crate::WAVE_MAX) * (idle_us + work_us) + f64::from(crate::SLOT_SPIN_MAX) * read_us
+}
+
 /// The phase queue's cursors (`queue_reserve`, `queue_claim`, `queue_take` in the shader), one
 /// atomic a step, so a test can interleave workgroups in any order between any two of them.
 pub mod queue_model {
@@ -626,6 +636,32 @@ pub mod queue_model {
         /// Move the head by what was granted.
         Head { got: u32 },
         Done { first: u32, got: u32 },
+    }
+
+    /// A workgroup's waves (`wave_plan`): whether it goes on, and what it has spent.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct Waves {
+        pub idle: u32,
+        pub worked: u32,
+        pub left: bool,
+        /// It left on a bound, not because the work was done.
+        pub cut: bool,
+    }
+
+    impl Waves {
+        /// The next wave of a group that has `work` for it, while `outstanding` jobs are counted.
+        pub fn step(&mut self, work: bool, outstanding: u32) {
+            if self.worked >= crate::WAVE_MAX {
+                (self.left, self.cut) = (true, true);
+            } else if work {
+                self.worked += 1;
+            } else if outstanding == 0 {
+                self.left = true;
+            } else {
+                self.idle += 1;
+                (self.left, self.cut) = (self.idle >= crate::WAVE_MAX, self.idle >= crate::WAVE_MAX);
+            }
+        }
     }
 
     impl Queue {
@@ -689,6 +725,38 @@ pub mod queue_model {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        fn waves(mut work: impl FnMut(u32) -> (bool, u32)) -> (Waves, u32) {
+            let mut w = Waves::default();
+            let mut n = 0;
+            while !w.left {
+                let (has, outstanding) = work(n);
+                w.step(has, outstanding);
+                n += 1;
+                assert!(n <= 2 * crate::WAVE_MAX + 1, "a workgroup that never leaves");
+            }
+            (w, n)
+        }
+
+        /// Whatever breaks, a workgroup leaves: a job counted and never run (idle for ever), jobs
+        /// that lead back to themselves (work for ever), and a little work now and then, which
+        /// must not buy the waiting more time. Done work ends without a cut.
+        #[test]
+        fn a_workgroup_leaves_whatever_breaks() {
+            assert!(waves(|_| (false, 1)).0.cut, "a lost job");
+            assert!(waves(|_| (true, 1)).0.cut, "jobs without an end");
+            let (w, n) = waves(|i| (i % 1000 == 0, 1));
+            assert!(w.cut && n < crate::WAVE_MAX + crate::WAVE_MAX / 500, "{n} waves");
+            assert!(!waves(|i| (i < 100, u32::from(i < 200))).0.cut, "an ordinary frame");
+        }
+
+        /// The driver resets the GPU when a dispatch holds it for two seconds. The latencies are
+        /// assumed, on the slow side: every workgroup of the dispatch reading the same words.
+        #[test]
+        fn a_cut_traversal_ends_before_the_driver_s_watchdog() {
+            let worst = crate::reference::traversal_ceiling_us(5.0, 20.0, 2.0);
+            assert!(worst < 1.0e6, "{worst} us");
+        }
 
         #[derive(Clone, Copy)]
         enum Op {
