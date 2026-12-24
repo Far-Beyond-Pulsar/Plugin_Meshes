@@ -1,8 +1,8 @@
 //! A skinned mesh that shows one pose together with others
 //! (`helio_component::skinning::SharedPose`).
 //!
-//! The mesh component is not written while it does: it would upload a palette
-//! of its own for every character. What it shows is a small component beside
+//! The mesh component is not written while it does: every character would hold
+//! a palette of its own. What it shows is a small component beside
 //! it, [`ShownShared`], and what a mesh makes of a shared pose is made once
 //! for all that show it: the joint palette and its bounds here, the skinned
 //! vertices in the skin cache (`crate::skin_cache`).
@@ -256,7 +256,7 @@ impl SkeletalMeshComponent {
     /// The pose it shows now is its first: it did not move here from the one
     /// before, and its bounds are this pose's alone.
     fn begin_anew(&mut self) {
-        self.gpu_bone_palettes = [&self.bone_palette[..], &self.bone_palette[..]].concat();
+        self.previous_palette.clear();
         if let Some(bounds) = self.skin_bounds.posed(&self.bone_palette) {
             self.bounds_local = bounds;
         }
