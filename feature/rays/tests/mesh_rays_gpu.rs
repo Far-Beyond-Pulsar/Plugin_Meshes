@@ -5292,12 +5292,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                 let dir = Vec3::from(stream::unpack_unit(s.dir));
                 assert!(Vec3::from(stream::unpack_unit(a.dir)).dot(dir) > 1.0 - 1e-6);
                 assert!((a.distance - s.distance).abs() <= 1e-4 * s.distance);
-                assert!(
-                    (a.pdf - s.pdf).abs() <= 1e-4 * s.pdf,
-                    "density {} against the draw's {}",
-                    a.pdf,
-                    s.pdf
-                );
+                assert_eq!(a.pdf, 0.0, "a density is a question of its own");
                 let measure = normal.dot(-dir) / (s.distance * s.distance);
                 let expected = luminance(s.radiance) * f64::from(s.pdf * measure);
                 assert!(
