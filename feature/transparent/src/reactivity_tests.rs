@@ -24,6 +24,7 @@ fn graph_routed_coverage_is_attached_and_cleared_without_draws() {
                     format,
                     usage,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 })
             };
             let accumulation = texture(

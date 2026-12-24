@@ -26,4 +26,4 @@ glam = { workspace = true }
 [dev-dependencies]
 half = "2"
 pollster = "0.4"
-naga = { version = "30", features = ["wgsl-in"] }
+naga = { version = "31", features = ["wgsl-in"] }

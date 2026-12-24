@@ -597,6 +597,7 @@ impl Stage {
                 format,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         };
         let colours: Vec<wgpu::Texture> = formats.iter().map(|&format| make(format)).collect();
