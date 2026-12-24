@@ -119,9 +119,10 @@
 //!   longest edge may be over [`SW_MAX_EDGE_PX`] on screen takes the hardware
 //!   raster whatever asked for the software one
 //!   ([`stats_ext::SW_TOO_LARGE`]).
-//! * The traversal's two waits are capped ([`SLOT_SPIN_MAX`],
-//!   [`IDLE_SPIN_MAX`]) and count what they cut ([`stats_ext::SPIN_CUT`]); an
-//!   ordinary frame cuts nothing.
+//! * The traversal's waits (for work, and for a taken slot to be written) are
+//!   capped ([`IDLE_SPIN_MAX`]) and count what they cut
+//!   ([`stats_ext::SPIN_CUT`]); an ordinary frame cuts nothing. Each is a whole
+//!   wave with its barriers, never a loop on a memory read.
 //! * A composed cluster none of whose parts is drawn this frame is not emitted
 //!   ([`stats_ext::CLUSTERS_THINNED`]): every stage would place its vertices at
 //!   points. The cook fills clusters in the order of the parts' ranks, so the
@@ -236,7 +237,10 @@
 //!   work, raised before work appears and lowered after; every workgroup exits
 //!   when it reads 0. A waiting workgroup only waits on running ones (a taken
 //!   slot is written by the workgroup that reserved it, without waiting), so the
-//!   dispatch may be larger than what fits on the GPU at once.
+//!   dispatch may be larger than what fits on the GPU at once. Shared jobs are
+//!   offered after they are written, and a workgroup that still meets an
+//!   unwritten slot (the head may stand at another share) goes on with its other
+//!   jobs and asks again a wave later.
 //! * Nothing is dropped at a capacity: a share that does not fit the queue stays
 //!   in the deque, a deferral that does not fit the late queue is processed in
 //!   the early phase, and a job is lost (`stats::JOB_OVERFLOW`, the queue grows)
@@ -492,13 +496,10 @@ pub const INSTANCE_MIN_PX: f32 = 1.0;
 /// a triangle's box is above this by more than an instance's shear can add (the edge is scaled by
 /// the transform's longest axis, which a shear may exceed by a factor of `sqrt(3)`).
 pub const SW_MAX_EDGE_PX: f32 = 128.0;
-/// Most reads of a queue slot a taking thread makes before it gives the job up as lost
-/// (`queue_take`; counted in [`stats::JOB_OVERFLOW`] and [`stats_ext::SPIN_CUT`]). The slot's
-/// producer writes it right after reserving it, so an ordinary frame reads it once or twice.
-pub const SLOT_SPIN_MAX: u32 = 1 << 20;
-/// Most waves an idle workgroup waits for work before it leaves the traversal (`wave_plan`;
-/// counted in [`stats_ext::SPIN_CUT`]). Only a group that holds nothing waits, so leaving loses
-/// parallelism, never work.
+/// Most waves a workgroup waits in a row before it leaves the traversal (`wave_plan`; counted in
+/// [`stats_ext::SPIN_CUT`]): for work, where it holds nothing, so leaving loses parallelism and
+/// never work; or for the jobs of slots it took to be written, which the workgroup that reserved
+/// them does in the same wave. Leaving then loses those jobs ([`stats::JOB_OVERFLOW`]).
 pub const IDLE_SPIN_MAX: u32 = 1 << 20;
 /// What the union of two spheres' radius is multiplied by (`sphere_union` in the shader and in
 /// [`reference`]): rounding slack, so an instance's bound never ends inside a sphere it holds.
@@ -628,7 +629,7 @@ pub mod stats_ext {
     /// Clusters sent to the hardware raster because an edge of theirs may be longer than
     /// [`super::SW_MAX_EDGE_PX`] (a tier lock or the edge rule asked for the software one).
     pub const SW_TOO_LARGE: u32 = 5;
-    /// Waits the traversal gave up ([`super::SLOT_SPIN_MAX`], [`super::IDLE_SPIN_MAX`]): 0 unless
+    /// Waits the traversal gave up ([`super::IDLE_SPIN_MAX`]): 0 unless
     /// an invariant broke.
     pub const SPIN_CUT: u32 = 6;
     /// Times the traversal read a tile whose overdraw valve coarsens (a scale above 1). Only used to
@@ -831,7 +832,6 @@ pub fn wgsl_constants() -> String {
     u("VGC_FLAG_REPORT", FLAG_REPORT);
     u("VGC_ST_REPORT", state::REPORT);
     u("VGC_ST_STATX", state::STATS_EXT);
-    u("VGC_SLOT_SPIN_MAX", SLOT_SPIN_MAX);
     u("VGC_IDLE_SPIN_MAX", IDLE_SPIN_MAX);
     for (name, v) in [
         ("INSTANCES_FRUSTUM", stats_ext::INSTANCES_FRUSTUM),
@@ -1015,18 +1015,17 @@ mod tests {
     fn the_shader_s_bounds_are_the_rust_constants() {
         let constants = wgsl_constants();
         for line in [
-            format!("const VGC_SLOT_SPIN_MAX: u32 = {SLOT_SPIN_MAX}u;"),
             format!("const VGC_IDLE_SPIN_MAX: u32 = {IDLE_SPIN_MAX}u;"),
             format!("const VGC_SW_MAX_EDGE_PX: f32 = {SW_MAX_EDGE_PX:?};"),
         ] {
             assert!(constants.contains(&line), "missing: {line}");
         }
-        assert!(VG_CULL_WGSL.contains("spin < VGC_SLOT_SPIN_MAX"));
-        assert!(VG_CULL_WGSL.contains("*idle >= VGC_IDLE_SPIN_MAX"));
+        // The wait for work and the wait for a taken slot.
+        assert_eq!(VG_CULL_WGSL.matches("*idle >= VGC_IDLE_SPIN_MAX").count(), 2);
         assert!(VG_CULL_WGSL.contains("edge_px <= VGC_SW_MAX_EDGE_PX"));
         // No literal bound is left beside them.
         assert!(!VG_CULL_WGSL.contains("1048576u"));
-        assert!(SLOT_SPIN_MAX > 0 && IDLE_SPIN_MAX > 0);
+        assert!(IDLE_SPIN_MAX > 0);
     }
 
     /// The queue's cursors move by fetch-add alone (the crate docs, "Traversal"): the only

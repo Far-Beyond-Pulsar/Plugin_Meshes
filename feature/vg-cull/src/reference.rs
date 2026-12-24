@@ -611,7 +611,7 @@ pub mod queue_model {
         Look { n: u32 },
         /// Move it.
         Move { n: u32 },
-        /// Raise `avail` by what fitted, `[first, first + got)`.
+        /// The jobs are written; raise `avail` by what fitted, `[first, first + got)` (`queue_offer`).
         Publish { first: u32, got: u32 },
         Done { first: u32, got: u32 },
     }
