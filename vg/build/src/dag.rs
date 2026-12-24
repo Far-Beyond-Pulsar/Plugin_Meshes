@@ -23,13 +23,22 @@
 //! limit exceeds its group's diameter, past which no error limit constrains
 //! anything and the remaining clusters become roots.
 //!
+//! Seams. A group whose shape would allow fewer triangles can still have no
+//! vertex left to remove: the leaves of a plant and the charts of a scan are
+//! soon nothing but places where seams meet or end. Such a group is simplified
+//! again, at the same limit, with those free ([`Freedom::Seams`]); the groups
+//! beside it keep theirs. From the first level that needs this on, thin things
+//! keep their cover (`widen`), which the levels it makes possible would lose.
+//! When still nothing progresses and more than [`FEW_ROOTS`] clusters are left,
+//! the mesh's open border is free as well ([`Freedom::Border`]).
+//!
 //! Roots stay in video memory, so there is a limit to them
 //! ([`crate::MAX_ROOT_PAGES`]). A scan with thousands of uv charts or a plant cut
 //! from outlines ends above it: no vertex is left that is not where charts
 //! meet or on the open border, which are kept. Only then the build goes back to
 //! the first level a group did not get through and goes on from there with
-//! those free to move (`simplify_group`'s `free`), so the finer levels keep
-//! every seam, and every mesh that never gets there is as without it.
+//! everything free to move ([`Freedom::Border`]), so the finer levels keep
+//! every border.
 //! A triangle that then reaches across charts gets the coordinates of the one it
 //! lies on (`charts`), stretched over its corners, so the shading error of these
 //! levels may be as large as their triangles (`deviation::measure`): they are
@@ -56,7 +65,7 @@ use crate::mesh::{mark_pieces, weld, BuildError, MeshInput, Tri, VertexStore};
 use crate::pack::{write_vgeo, BuildOptions};
 use crate::partition::partition;
 use crate::simplify::{
-    simplify_group, GlobalEdges, NewAttr, NewPid, SimplifyResult,
+    simplify_group, Freedom, GlobalEdges, NewAttr, NewPid, SimplifyResult,
 };
 
 /// A stage of a build, as [`crate::build_vgeo_observed`] reports its end.
@@ -101,6 +110,10 @@ const SAMPLING_FRACTION: f32 = 0.5;
 /// A level that keeps less than this share of its area has lost cover (see
 /// `widen`), not only roughness.
 const KEEPS_COVER: f64 = 0.98;
+/// Where nothing gets smaller any more, up to this many clusters stay the
+/// roots with the mesh's open border as it is, so that meshes placed edge to
+/// edge go on meeting; of more, the border may move too.
+const FEW_ROOTS: usize = 16;
 /// Roots are chunked into hierarchy leaves of at most this many clusters.
 const ROOT_CHUNK: usize = 8;
 /// Upper bound on clusters per simplification group (also bounded by the page).
@@ -325,6 +338,11 @@ pub(crate) fn build_dag_observed(
     let mut chart: Option<Vec<u32>> = None;
     // In the second attempt, the level from which on more is free to move.
     let mut again: Option<u32> = None;
+    // A group got through by its seams alone: thin things would fade out in the
+    // levels this makes possible, so their cover is kept from there on (`widen`).
+    let mut freed = false;
+    // Nothing got smaller any more: the open border is free from here on.
+    let mut open_end = false;
     loop {
     while cur.len() > 1 {
         let groups = partition(&dag.vs, &cur, &dag.clusters, group_cap);
@@ -371,39 +389,56 @@ pub(crate) fn build_dag_observed(
                 (child.max(SAMPLING_FRACTION * mean_edge), 2.0 * sphere[3])
             })
             .collect();
-        let free = again.is_some_and(|from| level >= from);
+        let freedom = match again.is_some_and(|from| level >= from) || open_end {
+            true => Freedom::Border,
+            false => Freedom::Surface,
+        };
         let mut relax = 1.0f32;
-        let (results, accepted) = loop {
+        // `crossed`: the groups whose triangles may reach across seams.
+        let (results, accepted, crossed) = loop {
             let attr = |v: u32| attr_of(&dag.vs, v);
             let attr_dyn: Option<&(dyn Fn(u32) -> Option<VertexAttr> + Sync)> =
                 format_layout.then_some(&attr as _);
-            let results: Vec<SimplifyResult> = inputs
+            let simplify = |tris: &Vec<Tri>, r: f32, freedom: Freedom| {
+                simplify_group(
+                    &dag.vs,
+                    tris,
+                    tris.len() * RATIO.0 / RATIO.1,
+                    GROWTH * r * relax,
+                    whole,
+                    freedom,
+                    keep_cover || freed || freedom > Freedom::Surface,
+                    global.as_ref(),
+                    attr_dyn,
+                )
+            };
+            let gets_through =
+                |r: &SimplifyResult, i: &Vec<Tri>| r.tris.len() * ACCEPT.1 <= i.len() * ACCEPT.0;
+            let results: Vec<(SimplifyResult, Freedom)> = inputs
                 .par_iter()
                 .zip(reference.par_iter())
                 .map(|(tris, &(r, _))| {
-                    simplify_group(
-                        &dag.vs,
-                        tris,
-                        tris.len() * RATIO.0 / RATIO.1,
-                        GROWTH * r * relax,
-                        whole,
-                        free,
-                        keep_cover || again.is_some(),
-                        global.as_ref(),
-                        attr_dyn,
-                    )
+                    let result = simplify(tris, r, freedom);
+                    if freedom > Freedom::Surface || gets_through(&result, tris) {
+                        return (result, freedom);
+                    }
+                    // Its seams keep it from getting smaller, not its shape.
+                    let freer = simplify(tris, r, Freedom::Seams);
+                    match gets_through(&freer, tris) {
+                        true => (freer, Freedom::Seams),
+                        false => (result, freedom),
+                    }
                 })
                 .collect();
-            let accepted: Vec<bool> = results
-                .iter()
-                .zip(&inputs)
-                .map(|(r, i)| r.tris.len() * ACCEPT.1 <= i.len() * ACCEPT.0)
-                .collect();
+            let crossed: Vec<bool> = results.iter().map(|r| r.1 > Freedom::Surface).collect();
+            let results: Vec<SimplifyResult> = results.into_iter().map(|r| r.0).collect();
+            let accepted: Vec<bool> =
+                results.iter().zip(&inputs).map(|(r, i)| gets_through(r, i)).collect();
             let exhausted = reference
                 .iter()
                 .all(|&(r, diameter)| GROWTH * r * relax >= diameter);
             if accepted.iter().any(|&a| a) || exhausted {
-                break (results, accepted);
+                break (results, accepted, crossed);
             }
             relax *= 2.0;
         };
@@ -453,11 +488,23 @@ pub(crate) fn build_dag_observed(
         }
         if !accepted.iter().any(|&a| a) {
             // Nothing simplifies at any error: the current clusters are the
-            // roots.
-            break;
+            // roots, unless there are too many for something this far away.
+            if freedom == Freedom::Border || cur.len() <= FEW_ROOTS {
+                break;
+            }
+            open_end = true;
+            continue;
         }
 
         done(Stage::Simplify);
+        if !freed && crossed.contains(&true) {
+            freed = true;
+            // What was lost before the level that shows it is needed comes back too.
+            if let Some(before) = before.take().filter(|_| !keep_cover) {
+                (cur, level) = before.restore(&mut dag);
+                continue;
+            }
+        }
 
         // Serial: allocate the placed vertices (ids must not depend on thread
         // scheduling) and translate output corners to global ids.
@@ -520,7 +567,7 @@ pub(crate) fn build_dag_observed(
         }
         drop(results);
         // Triangles that now reach across charts get corners on one of them.
-        if free && format_layout {
+        if crossed.contains(&true) && format_layout {
             let attr = |v: u32| attr_of(&dag.vs, v);
             if chart.is_none() {
                 chart = Some(crate::charts::charts(&dag.vs, &original, &attr).unwrap_or_default());
@@ -529,7 +576,11 @@ pub(crate) fn build_dag_observed(
             let torn: Vec<_> = groups
                 .par_iter()
                 .zip(&staged)
-                .map(|(members, tris)| {
+                .zip(&crossed)
+                .map(|((members, tris), &crossed)| {
+                    if !crossed {
+                        return Vec::new();
+                    }
                     let clusters = members.iter().map(|&c| &dag.clusters[c as usize]);
                     let mut region: Vec<u32> =
                         clusters.flat_map(|c| c.refs.iter().chain(&c.claimed).copied()).collect();
@@ -696,7 +747,7 @@ pub(crate) fn build_dag_observed(
                         let kind = dag.vs.kind(v);
                         kind.small.then(|| (dag.vs.piece[v as usize], kind.size))
                     },
-                    free,
+                    crossed[group],
                     enough,
                 ))
             })
@@ -710,8 +761,9 @@ pub(crate) fn build_dag_observed(
             .iter()
             .zip(&reference)
             .zip(&inputs)
-            .map(|((m, &(r, _)), input)| {
-                input.iter().any(|t| dag.vs.kind(t.v[0]).outlined) && m.as_ref().is_some_and(|m| m.position.max(m.shading) > BEYOND * GROWTH * r * relax)
+            .zip(&crossed)
+            .map(|(((m, &(r, _)), input), &crossed)| {
+                (crossed || input.iter().any(|t| dag.vs.kind(t.v[0]).outlined)) && m.as_ref().is_some_and(|m| m.position.max(m.shading) > BEYOND * GROWTH * r * relax)
             })
             .collect();
         if measured.iter().zip(&beyond).any(|(m, &beyond)| m.is_some() && !beyond) {
@@ -825,6 +877,8 @@ pub(crate) fn build_dag_observed(
     };
     (cur, level) = before.restore(&mut dag);
     again = Some(stalled.unwrap_or(level));
+    freed = true;
+    open_end = false;
     }
     for c in &cur {
         dag.clusters[*c as usize].refs = Vec::new();

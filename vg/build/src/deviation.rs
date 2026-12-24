@@ -891,6 +891,11 @@ const SHADING_PERCENTILE_PERCENT: usize = 99;
 /// Shading error is at most this many times the position error (plus a quarter mean edge).
 const SHADING_GAIN: f32 = 4.0;
 
+/// Most original triangles whose shading is compared. A coarse group stands for
+/// millions, each with every triangle of the result within its error to look
+/// at; evenly picked, this many place the percentile as well.
+const SHADED: usize = 1 << 14;
+
 /// Corners whose matches a batch remembers.
 const MATCHES: usize = 257;
 
@@ -1026,9 +1031,11 @@ pub fn measure(
         prove((&o_tris, &sn_set, &o_near), (&s_tris, &t_set, &s_near), lower, mean_edge, enough)
     };
     let shade = |a: Option<VertexAttr>| a.as_ref().and_then(Shading::of);
+    let step = region.owned.len().div_ceil(SHADED).max(1);
+    let shaded: Vec<u32> = region.owned.iter().copied().step_by(step).collect();
     let samples = ShadingSamples {
         original,
-        owned: region.owned,
+        owned: &shaded,
         surf,
         // `None` when one of the corners has no attributes.
         result: s_ids

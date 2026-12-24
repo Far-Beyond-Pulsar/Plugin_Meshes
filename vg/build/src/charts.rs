@@ -1,7 +1,7 @@
 //! Keeps triangles on one uv chart.
 //!
 //! Where vertices are free to move over the seams of a mesh with many charts
-//! (`simplify_group`'s `free`), a triangle can end up with corners on several and
+//! (`simplify::Freedom`), a triangle can end up with corners on several and
 //! would show everything the texture holds between them. Such a triangle gets
 //! corners of its own, with the coordinates the original surface has there on
 //! the one chart its middle lies on. No position changes.

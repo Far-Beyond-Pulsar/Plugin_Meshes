@@ -73,6 +73,18 @@ pub struct NewVertex {
     pub piece: u32,
 }
 
+/// What a group's simplification may move besides its surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Freedom {
+    /// Attribute seams only along themselves.
+    Surface,
+    /// Vertices where seams meet or end, across the seams, and edges of more
+    /// than two triangles (what thin tubes fold into).
+    Seams,
+    /// The mesh's own open border too.
+    Border,
+}
+
 pub struct SimplifyResult {
     pub tris: Vec<([u32; 3], u32)>,
     /// Vertices placed by this simplification; output corners reference them
@@ -331,11 +343,8 @@ fn segment_distance(p: V3, a: V3, b: V3) -> f32 {
 /// small pieces from group-boundary geometry); `None` when the group is
 /// the whole level.
 ///
-/// `free` lets go of what keeps a level from getting smaller at any error (see
-/// `dag`): vertices where several attribute seams meet or a seam ends may
-/// collapse, all their wedges to one place, the mesh's own open border may
-/// move, and so may edges of more than two triangles (what thin tubes fold
-/// into). What other groups or material sections share stays locked. The open
+/// `freedom` lets go of what keeps a group from getting smaller at any error (see
+/// `dag`). What other groups or material sections share stays locked. The open
 /// border of a leaf or frond (`PieceKind::outlined`) may move from the start.
 ///
 /// `keep_cover` widens thin pieces so that they cover what they did (`widen`).
@@ -349,11 +358,12 @@ pub fn simplify_group(
     target: usize,
     limit: f32,
     whole: bool,
-    free: bool,
+    freedom: Freedom,
     keep_cover: bool,
     global: Option<&GlobalEdges>,
     attr: Option<&(dyn Fn(u32) -> Option<VertexAttr> + Sync)>,
 ) -> SimplifyResult {
+    let free = freedom >= Freedom::Seams;
     let mut edges = Vec::with_capacity(tris.len() * 3);
     for t in tris {
         for e in 0..3 {
@@ -375,7 +385,7 @@ pub fn simplify_group(
         .collect();
     outlined.sort_unstable();
     outlined.dedup();
-    let rim = |key: u64| free || outlined.binary_search(&(key as u32)).is_ok();
+    let rim = |key: u64| freedom == Freedom::Border || outlined.binary_search(&(key as u32)).is_ok();
     let mut boundary = Vec::new();
     let mut i = 0;
     while i < edges.len() {
@@ -424,7 +434,7 @@ pub fn simplify_group(
             want,
             &boundary,
             whole,
-            free,
+            freedom,
             is_small,
             &rim,
             limit,
@@ -714,13 +724,14 @@ fn simplify_anchored(
     want: usize,
     boundary: &[u32],
     whole: bool,
-    free: bool,
+    freedom: Freedom,
     small: bool,
     rim: &dyn Fn(u64) -> bool,
     limit: f32,
     attr: Option<&(dyn Fn(u32) -> Option<VertexAttr> + Sync)>,
     placed: &mut Placed,
 ) -> (Vec<[u32; 3]>, usize, usize) {
+    let free = freedom >= Freedom::Seams;
     let mut ids: Vec<u32> = section.iter().flatten().copied().collect();
     ids.sort_unstable();
     ids.dedup();
@@ -820,7 +831,7 @@ fn simplify_anchored(
     let mut options = meshopt::SimplifyOptions::ErrorAbsolute;
     if free {
         options |= meshopt::SimplifyOptions::Permissive;
-        if !small {
+        if !small && freedom == Freedom::Border {
             options |= meshopt::SimplifyOptions::Prune;
         }
     }
