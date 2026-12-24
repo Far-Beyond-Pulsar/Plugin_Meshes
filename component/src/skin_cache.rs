@@ -14,7 +14,7 @@
 //!   which instances changed; one whose palette is bitwise the one it was
 //!   posed with costs nothing (an animator showing the same pose each frame).
 //!   A posed instance is skinned once: its current palette and the palette
-//!   shown before it (both mirrored by the component) are blended in the same
+//!   shown before it (both uploaded for this pass alone) are blended in the same
 //!   pass, so previous positions for motion vectors cost no read of the cache
 //!   (that read was a third of the pass, which is memory-bound), and
 //!   on the frame after its last pose its row is marked settled (previous =
@@ -151,7 +151,6 @@ struct Entry {
     count: u32,
     mesh_vertex: u32,
     skin_vertex: u32,
-    palette: (u32, u32),
     palette_hash: u64,
     revision: u64,
     /// The frame it was last posed in.
@@ -339,14 +338,12 @@ pub struct SkinCache {
     serials: HashMap<u64, SharedKey>,
     follows: HashMap<Entity, Follow>,
     serial: u64,
-    /// What this frame skins: instances from the palettes the world mirrors,
-    /// and shared poses from their own.
+    /// What this frame skins, and the palettes it does it from: uploaded
+    /// together, so an instance's pose costs its matrices and no write of its
+    /// own.
     jobs: Vec<SkinJob>,
-    shared_jobs: Vec<SkinJob>,
-    shared_joints: Vec<[[f32; 4]; 4]>,
-    shared_palette: wgpu::Buffer,
-    own_pass: SkinPass,
-    shared_pass: SkinPass,
+    joints: Vec<[[f32; 4]; 4]>,
+    pass: SkinPass,
     frame: u64,
     epoch: u64,
     generation: u64,
@@ -446,13 +443,7 @@ impl SkinCache {
                 | wgpu::BufferUsages::COPY_DST
                 | wgpu::BufferUsages::COPY_SRC,
         );
-        let shared_palette = buffer(
-            "Skin cache shared palettes",
-            JOINT_BYTES * 64,
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        );
-        let passes = [(); 2].map(|()| SkinPass::new(&device));
-        let [own_pass, shared_pass] = passes;
+        let pass = SkinPass::new(&device);
         let reach = reach_buffer(&device, 1);
         let pool_vertices = pool_vertices(&device, INITIAL_VERTICES);
         let this = Self {
@@ -480,11 +471,8 @@ impl SkinCache {
             follows: HashMap::default(),
             serial: 0,
             jobs: Vec::new(),
-            shared_jobs: Vec::new(),
-            shared_joints: Vec::new(),
-            shared_palette,
-            own_pass,
-            shared_pass,
+            joints: Vec::new(),
+            pass,
             frame: 0,
             epoch: 0,
             generation: 0,
@@ -592,8 +580,7 @@ impl SkinCache {
         self.updated = 0;
         self.vertices = 0;
         self.jobs.clear();
-        self.shared_jobs.clear();
-        self.shared_joints.clear();
+        self.joints.clear();
         let mut out = SkinCacheFrame::default();
         let Some(mirror) = world.gpu_mirror() else {
             return out;
@@ -913,19 +900,14 @@ impl SkinCache {
             return Pose::Gone;
         }
         let row = entity.index();
-        let (Some(vertices), Some(skin), Some(palette)) = (
+        let (Some(vertices), Some(skin)) = (
             SkeletalMeshComponent::vertices_gpu_handle(store, row),
             SkeletalMeshComponent::skin_vertices_gpu_handle(store, row),
-            SkeletalMeshComponent::gpu_bone_palettes_gpu_handle(store, row),
         ) else {
             return Pose::Waiting;
         };
         let count = mesh.vertices.len() as u32;
-        if vertices.count != count
-            || skin.count != count
-            // The current palette then the previous one.
-            || palette.count as usize != 2 * mesh.bone_palette.len()
-        {
+        if vertices.count != count || skin.count != count {
             return Pose::Waiting;
         }
         let hash = {
@@ -938,14 +920,18 @@ impl SkinCache {
                 if e.count == count
                     && e.mesh_vertex == vertices.offset
                     && e.skin_vertex == skin.offset
-                    && e.palette == (palette.offset, palette.count)
                     && e.palette_hash == hash =>
             {
                 return Pose::Unchanged;
             }
             Some(e) if e.count == count => (
                 e.mesh_vertex != vertices.offset,
-                if fresh { FRESH } else { POSE },
+                // A pose it did not move to from another has no motion.
+                if fresh || mesh.previous_palette.is_empty() {
+                    FRESH
+                } else {
+                    POSE
+                },
             ),
             Some(_) => {
                 self.free(entity);
@@ -964,7 +950,6 @@ impl SkinCache {
                     count,
                     mesh_vertex: vertices.offset,
                     skin_vertex: skin.offset,
-                    palette: (palette.offset, palette.count),
                     palette_hash: hash,
                     revision: 0,
                     posed: 0,
@@ -976,7 +961,6 @@ impl SkinCache {
         let e = self.entries.get_mut(&entity).expect("held");
         e.mesh_vertex = vertices.offset;
         e.skin_vertex = skin.offset;
-        e.palette = (palette.offset, palette.count);
         e.palette_hash = hash;
         e.revision += 1;
         e.posed = frame;
@@ -985,13 +969,17 @@ impl SkinCache {
         self.jobs.push(SkinJob {
             mesh_vertex,
             skin_vertex: skin.offset,
-            palette: palette.offset,
-            joints: palette.count / 2,
+            palette: self.joints.len() as u32,
+            joints: mesh.bone_palette.len() as u32,
             cache,
             count,
             mode,
             first_group: 0,
         });
+        self.joints.extend_from_slice(&mesh.bone_palette);
+        if mode == POSE {
+            self.joints.extend_from_slice(&mesh.previous_palette);
+        }
         self.updated += 1;
         self.vertices += u64::from(count);
         // The row on every pose: its `pose` is what caches of rendered
@@ -1042,13 +1030,13 @@ impl SkinCache {
                 u64::from(count) * VERTEX_BYTES,
             );
             // This frame's jobs were for where it was.
-            let jobs = self.jobs.iter_mut().chain(&mut self.shared_jobs);
-            jobs.filter(|job| job.cache == *cache && job.count & MOVED == 0)
+            (self.jobs.iter_mut())
+                .filter(|job| job.cache == *cache && job.count & MOVED == 0)
                 .for_each(|job| (job.cache, job.count) = (at, job.count | MOVED));
             *cache = at;
             at += count;
         }
-        for job in self.jobs.iter_mut().chain(&mut self.shared_jobs) {
+        for job in &mut self.jobs {
             job.count &= !MOVED;
         }
         let mut rows = Vec::new();
@@ -1248,17 +1236,17 @@ impl SkinCache {
                 used: self.frame,
             },
         );
-        self.shared_jobs.push(SkinJob {
+        self.jobs.push(SkinJob {
             mesh_vertex: vertices.offset,
             skin_vertex: skin.offset,
-            palette: self.shared_joints.len() as u32,
+            palette: self.joints.len() as u32,
             joints: palette.joints.len() as u32,
             cache,
             count,
             mode: FRESH,
             first_group: 0,
         });
-        self.shared_joints.extend_from_slice(&palette.joints);
+        self.joints.extend_from_slice(&palette.joints);
         self.updated += 1;
         self.vertices += u64::from(count);
         true
@@ -1346,7 +1334,7 @@ impl SkinCache {
 
     /// Number the mesh pool's vertices up to the end of what this frame skins.
     fn number_pool_vertices(&mut self) {
-        let jobs = self.jobs.iter().chain(&self.shared_jobs);
+        let jobs = self.jobs.iter();
         let end = jobs.map(|job| job.mesh_vertex + job.count).max();
         let end = end.unwrap_or(0);
         if u64::from(end) * 4 > self.pool_vertices.size() {
@@ -1398,51 +1386,27 @@ impl SkinCache {
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
     ) {
-        if self.jobs.is_empty() && self.shared_jobs.is_empty() {
+        if self.jobs.is_empty() {
             return;
         }
         let pool = |key: BufferKey| store.resolve_buffer_handle(key).map(|h| h.buffer);
-        let (Some(vertices), Some(skin), Some(palette)) = (
+        let (Some(vertices), Some(skin)) = (
             pool(helio_mesh_api::MESH_VERTICES.key()),
             pool(helio_mesh_api::SKIN_VERTICES.key()),
-            pool(helio_mesh_api::BONE_PALETTE.key()),
         ) else {
             return;
         };
-        let joints_bytes = self.shared_joints.len() as u64 * JOINT_BYTES;
-        if self.shared_palette.size() < joints_bytes {
-            self.shared_palette = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("Skin cache shared palettes"),
-                size: joints_bytes.next_power_of_two(),
-                usage: self.shared_palette.usage(),
-                mapped_at_creation: false,
-            });
-        }
-        if joints_bytes > 0 {
-            let joints = bytemuck::cast_slice(&self.shared_joints);
-            queue.write_buffer(&self.shared_palette, 0, joints);
-        }
-        let device = &self.device;
-        let own = (&mut self.own_pass, &mut self.jobs, &palette);
-        let shared = (
-            &mut self.shared_pass,
-            &mut self.shared_jobs,
-            &self.shared_palette,
-        );
+        let pools = [&vertices, &skin, &self.cache];
+        let (jobs, joints) = (&mut self.jobs, &self.joints);
+        let (groups, group) =
+            (self.pass).prepare(&self.device, queue, &self.layout, jobs, joints, pools);
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("SkinCache"),
             timestamp_writes: None,
         });
         pass.set_pipeline(&self.pipeline);
-        for (state, jobs, palette) in [own, shared] {
-            if jobs.is_empty() {
-                continue;
-            }
-            let pools = [&vertices, &skin, palette, &self.cache];
-            let (groups, group) = state.prepare(device, queue, &self.layout, jobs, pools);
-            pass.set_bind_group(0, &group, &[]);
-            pass.dispatch_workgroups(groups.min(GROUPS_X), groups.div_ceil(GROUPS_X), 1);
-        }
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups(groups.min(GROUPS_X), groups.div_ceil(GROUPS_X), 1);
         drop(pass);
         self.generation += 1;
     }
@@ -1477,9 +1441,9 @@ impl SkinCache {
     /// Bytes of the cache's buffers.
     pub fn bytes(&self) -> u64 {
         let staging = self.reach_staging.as_ref().map_or(0, |b| b.size());
-        let shared = self.shared_palette.size();
+        let joints = self.pass.joints.size();
         let numbers = self.pool_vertices.size();
-        self.cache.size() + self.rows.size() + self.reach.size() + staging + shared + numbers
+        self.cache.size() + self.rows.size() + self.reach.size() + staging + joints + numbers
     }
 
     /// Add this frame's cache stats (`helio_mesh_api::stats`) to `stats`.
@@ -1538,10 +1502,11 @@ impl Shared {
     }
 }
 
-/// The buffers of one dispatch of the skin pass.
+/// The buffers a frame's dispatch of the skin pass reads.
 struct SkinPass {
     frame: wgpu::Buffer,
     jobs: wgpu::Buffer,
+    joints: wgpu::Buffer,
     group: helio_core::gpu_cache::BindGroupSlot,
 }
 
@@ -1566,35 +1531,53 @@ impl SkinPass {
                 64 * JOB_BYTES,
                 wgpu::BufferUsages::STORAGE,
             ),
+            joints: buffer(
+                "Skin cache palettes",
+                64 * JOINT_BYTES,
+                wgpu::BufferUsages::STORAGE,
+            ),
             group: Default::default(),
         }
     }
 
-    /// Upload `jobs` over `pools` (the rest vertices, the influences, the
-    /// palettes and the cache). The workgroups they take and what they bind.
+    /// Upload `jobs` and their palettes' `joints` over `pools` (the rest
+    /// vertices, the influences and the cache). The workgroups they take and
+    /// what they bind.
     fn prepare(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         layout: &wgpu::BindGroupLayout,
         jobs: &mut [SkinJob],
-        pools: [&wgpu::Buffer; 4],
+        joints: &[[[f32; 4]; 4]],
+        pools: [&wgpu::Buffer; 3],
     ) -> (u32, wgpu::BindGroup) {
         let mut groups = 0u32;
         for job in jobs.iter_mut() {
             job.first_group = groups;
             groups += job.count.div_ceil(LANES);
         }
-        let bytes = jobs.len() as u64 * JOB_BYTES;
-        if self.jobs.size() < bytes {
-            self.jobs = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("Skin cache jobs"),
-                size: bytes.next_power_of_two(),
-                usage: self.jobs.usage(),
-                mapped_at_creation: false,
-            });
-        }
-        queue.write_buffer(&self.jobs, 0, bytemuck::cast_slice(jobs));
+        let upload = |buffer: &mut wgpu::Buffer, label, bytes: &[u8]| {
+            if buffer.size() < bytes.len() as u64 {
+                *buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(label),
+                    size: (bytes.len() as u64).next_power_of_two(),
+                    usage: buffer.usage(),
+                    mapped_at_creation: false,
+                });
+            }
+            queue.write_buffer(buffer, 0, bytes);
+        };
+        upload(
+            &mut self.jobs,
+            "Skin cache jobs",
+            bytemuck::cast_slice(jobs),
+        );
+        upload(
+            &mut self.joints,
+            "Skin cache palettes",
+            bytemuck::cast_slice(joints),
+        );
         let frame = SkinFrame {
             jobs: jobs.len() as u32,
             groups,
@@ -1602,12 +1585,12 @@ impl SkinPass {
             _pad: 0,
         };
         queue.write_buffer(&self.frame, 0, bytemuck::bytes_of(&frame));
-        let [vertices, skin, palette, cache] = pools;
+        let [vertices, skin, cache] = pools;
         let group = self.group.buffers(
             device,
             layout,
             "Skin cache",
-            &[&self.frame, &self.jobs, vertices, skin, palette, cache],
+            &[&self.frame, &self.jobs, vertices, skin, &self.joints, cache],
         );
         (groups, group)
     }
