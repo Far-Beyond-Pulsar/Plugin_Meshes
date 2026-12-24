@@ -15,7 +15,6 @@ default = ["gpu"]
 # geometry, impostors, plants). A dedicated server builds the components and the
 # mesh files' geometry without it: colliders are made from them.
 gpu = [
-    "dep:rayon",
     "dep:bcdec_rs",
     "dep:helio",
     "dep:helio-core",
@@ -61,8 +60,8 @@ editor = ["prepare", "dep:gpui-ce", "dep:ui", "dep:ui_common", "pulsar_reflectio
 engine_backend = { path = "../../../../crates/core/engine_backend", default-features = false }
 # The engine's shared pieces: the asset seams, images, movability.
 helio_component = { workspace = true }
-# Block compression of impostor atlases, a strip of rows a worker.
-rayon = { version = "1", optional = true }
+# A crowd's poses and the strips of an impostor atlas, shared among workers.
+rayon = "1"
 # Decoding the one coarse level of a block-compressed atlas for its mean look (impostor_mean_reduce).
 bcdec_rs = { version = "0.2", optional = true }
 helio = { workspace = true, optional = true }

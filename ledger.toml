@@ -453,7 +453,7 @@ status = "unverified"
 [[pass]]
 crate = "helio-pass-forward-lit"
 in_default_graph = false
-reads = ["builtin_mesh_index", "builtin_mesh_vertex", "materials", "scene_lights", "skin_cache", "skin_cache_rows", "static_mesh_draw_cut_away"]
+reads = ["builtin_mesh_index", "builtin_mesh_vertex", "materials", "mesh_pool_vertices", "scene_lights", "skin_cache", "skin_cache_rows", "static_mesh_draw_cut_away"]
 owner = "helio-presets (mapping); helio-pass-forward-lit (algorithm)"
 disposition = "not in the engine's graph: part of Helio's forward graph, not the engine's deferred graph"
 target_contract = "Phase 6; 03-gpu-reflection-and-rendering.md"
@@ -463,7 +463,7 @@ status = "out-of-scope"
 [[pass]]
 crate = "helio-pass-gbuffer"
 in_default_graph = false
-reads = ["builtin_mesh_index", "builtin_mesh_vertex", "materials", "object_remote_selected", "object_selected", "scene_lights", "skin_cache", "skin_cache_rows", "static_mesh_draw_cut_away", "static_object_owners"]
+reads = ["builtin_mesh_index", "builtin_mesh_vertex", "materials", "mesh_pool_vertices", "object_remote_selected", "object_selected", "scene_lights", "skin_cache", "skin_cache_rows", "static_mesh_draw_cut_away", "static_object_owners"]
 owner = "helio-presets (mapping); helio-pass-gbuffer (algorithm)"
 disposition = "keep: draws the joined mesh rows and the authored mesh pools (Phase 2); skinned instances are drawn from the skin cache. Its selection drawers draw the selected instances into the editor's selection mask, reading object_selected and static_object_owners"
 target_contract = "Phase 6; 03-gpu-reflection-and-rendering.md"
@@ -523,7 +523,7 @@ status = "verified"
 [[pass]]
 crate = "helio-pass-shadow"
 in_default_graph = false
-reads = ["builtin_mesh_index", "builtin_mesh_vertex", "classic_suppressed", "materials", "skin_cache", "skin_cache_rows"]
+reads = ["builtin_mesh_index", "builtin_mesh_vertex", "classic_suppressed", "materials", "mesh_pool_vertices", "skin_cache", "skin_cache_rows"]
 owner = "helio-presets (mapping); helio-pass-shadow (algorithm)"
 disposition = "keep: draws the authored mesh pools into shadow maps for the joined lights"
 target_contract = "Phase 6; 03-gpu-reflection-and-rendering.md"
@@ -543,7 +543,7 @@ status = "verified"
 [[pass]]
 crate = "helio-pass-transparent"
 in_default_graph = false
-reads = ["builtin_mesh_index", "builtin_mesh_vertex", "materials", "scene_lights", "skin_cache", "skin_cache_rows"]
+reads = ["builtin_mesh_index", "builtin_mesh_vertex", "materials", "mesh_pool_vertices", "scene_lights", "skin_cache", "skin_cache_rows"]
 owner = "helio-presets (mapping); helio-pass-transparent (algorithm)"
 disposition = "keep: reads the authored mesh pools, materials and joined lights, all verified upstream; the pass runs in the editor graph"
 target_contract = "Phase 6; 03-gpu-reflection-and-rendering.md"
@@ -786,6 +786,16 @@ owner = "helio_mesh_api (contract SKIN_CACHE); written by meshes_component::skin
 disposition = "keep: every resident skinned instance's posed vertices, written by one compute pass for the instances whose pose changed; every drawer and the ray-traced scene read it. Execution data, not a second scene owner"
 target_contract = "SceneDB#84; 03-gpu-reflection-and-rendering.md"
 test = "plugins/vendor/meshes/component/tests/skin_cache.rs (the_skin_cache_poses_settles_and_skips_unchanged_poses)"
+status = "verified"
+
+[[buffer]]
+key = "mesh_pool_vertices"
+producers = []
+consumers = ["helio-pass-forward-lit", "helio-pass-gbuffer", "helio-pass-shadow", "helio-pass-transparent"]
+owner = "helio_mesh_api (contract MESH_POOL_VERTICES); written by meshes_component::skin_cache"
+disposition = "keep: the numbers of the pool's vertices, read as an instance-free vertex buffer: a drawer cannot take them from the vertex index, which leaves out an indirect draw's base vertex on DirectX 12"
+target_contract = "SceneDB#84; 03-gpu-reflection-and-rendering.md"
+test = "plugins/installed/tests/skinned_materials.rs"
 status = "verified"
 
 [[buffer]]

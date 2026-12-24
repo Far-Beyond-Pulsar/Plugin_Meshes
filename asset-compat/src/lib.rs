@@ -4,6 +4,7 @@
 //! and Helio's GPU-driven rendering pipeline. It handles conversion of CPU-side
 //! scene data to GPU buffers while maintaining performance standards.
 
+mod bvh;
 mod camera_converter;
 mod ies;
 mod light_converter;
@@ -200,13 +201,7 @@ pub fn load_scene_file_with_config<P: AsRef<Path>>(
     );
     log::info!("Detected extension: {}", extension);
 
-    // Create SolidRS registry and register loaders
-    let mut registry = solid_rs::registry::Registry::new();
-    registry.register_loader(solid_fbx::FbxLoader);
-    registry.register_loader(solid_gltf::GltfLoader);
-    registry.register_loader(solid_obj::ObjLoader);
-    registry.register_loader(solid_usd::UsdLoader); // supports usda/usdc/usdz
-    registry.register_loader(solid_unreal::UnrealLoader); // supports uasset/umap
+    let registry = import_registry();
 
     // Load the scene
     // A glTF names its `.bin` and textures relative to the file. `load_file`
@@ -237,8 +232,7 @@ pub fn load_scene_file_with_config<P: AsRef<Path>>(
     convert_scene(&solid_scene, &base_dir, &config)
 }
 
-/// Build the loader registry used for asset import (shared by the configured and
-/// unconfigured load paths).
+/// The formats a source can have, whichever way it is loaded.
 fn import_registry() -> solid_rs::registry::Registry {
     let mut registry = solid_rs::registry::Registry::new();
     registry.register_loader(solid_fbx::FbxLoader);
@@ -246,6 +240,7 @@ fn import_registry() -> solid_rs::registry::Registry {
     registry.register_loader(solid_obj::ObjLoader);
     registry.register_loader(solid_usd::UsdLoader); // supports usda/usdc/usdz
     registry.register_loader(solid_unreal::UnrealLoader); // supports uasset/umap
+    registry.register_loader(bvh::BvhLoader);
     registry
 }
 
@@ -336,13 +331,7 @@ pub fn load_scene_bytes_with_config(
         config.flip_uv_y
     );
 
-    let mut registry = solid_rs::registry::Registry::new();
-    registry.register_loader(solid_fbx::FbxLoader);
-    registry.register_loader(solid_gltf::GltfLoader);
-    registry.register_loader(solid_obj::ObjLoader);
-    registry.register_loader(solid_usd::UsdLoader);
-    registry.register_loader(solid_unreal::UnrealLoader);
-
+    let registry = import_registry();
     let mut options = solid_rs::traits::LoadOptions::default();
     options.base_dir = base_dir.map(Path::to_path_buf);
 
