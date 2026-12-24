@@ -63,7 +63,6 @@
 //! this cache has one path, and what bounds its memory is the skinned meshes'
 //! level of detail and the poses a crowd shares.
 
-use std::collections::{HashMap, HashSet};
 use std::hash::Hasher;
 use std::sync::{Arc, Mutex};
 
@@ -75,6 +74,8 @@ use pulsar_scenedb::{
     ChangeCursor, ChangeRead, ComponentChange, ComponentChangeKind, Entity, World,
 };
 use rayon::prelude::*;
+// As the ray-traced scene's: entities by the ten thousand a frame.
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use crate::components::{ShownShared, SkeletalMeshComponent, shared_palette};
 
@@ -469,14 +470,14 @@ impl SkinCache {
             rows_stale: None,
             cache_usage,
             pool_vertices,
-            entries: HashMap::new(),
+            entries: HashMap::default(),
             cursor: None,
             changes: Vec::new(),
             posed_last: Vec::new(),
-            known: HashMap::new(),
-            shared: HashMap::new(),
-            serials: HashMap::new(),
-            follows: HashMap::new(),
+            known: HashMap::default(),
+            shared: HashMap::default(),
+            serials: HashMap::default(),
+            follows: HashMap::default(),
             serial: 0,
             jobs: Vec::new(),
             shared_jobs: Vec::new(),
@@ -493,7 +494,7 @@ impl SkinCache {
             reach_staging: None,
             reach_read: ReachRead::Idle,
             reach_asked: false,
-            reached: HashSet::new(),
+            reached: HashSet::default(),
             vertex_limit: u32::MAX,
             warned_full: false,
             updated: 0,
@@ -599,7 +600,7 @@ impl SkinCache {
         };
         let store = mirror.store();
         self.read_reach();
-        let mut dirty = HashSet::new();
+        let mut dirty = Vec::new();
         let complete = match self.cursor.as_mut() {
             Some(cursor) => {
                 self.changes.clear();
@@ -618,7 +619,7 @@ impl SkinCache {
                         }
                     }
                     _ => {
-                        dirty.insert(change.entity);
+                        dirty.push(change.entity);
                     }
                 }
             }
@@ -674,7 +675,12 @@ impl SkinCache {
             out_of_view += u32::from(!seen && !known.idle);
             if let Some(shown) = look.shown {
                 if seen || casts {
-                    sharing.push((*entity, seen, shown));
+                    sharing.push(Sharing {
+                        entity: *entity,
+                        seen,
+                        geometry: look.geometry,
+                        pose: shown,
+                    });
                 }
                 // One of its own again starts where it is.
                 known.pending = true;
@@ -714,7 +720,7 @@ impl SkinCache {
                 }
             }
         }
-        for entity in evict.into_iter().chain(sharing.iter().map(|s| s.0)) {
+        for entity in evict.into_iter().chain(sharing.iter().map(|s| s.entity)) {
             if self.free(entity) {
                 out.moved.push(entity);
             }
@@ -726,7 +732,7 @@ impl SkinCache {
         victims.idle.sort_unstable_by_key(|&(unwanted, _)| unwanted);
         // Those that show a shared pose are many and small: they go first,
         // since all of them together take the room of a few.
-        sharing.sort_unstable_by_key(|&(_, seen, _)| !seen);
+        sharing.sort_unstable_by_key(|s| !s.seen);
         self.show_shared(
             world,
             store,
@@ -1099,15 +1105,14 @@ impl SkinCache {
         followed
     }
 
-    /// Point each of `sharing` (`(instance, the camera or rays see it, its
-    /// pose)`) at the range of the pose it shows, skinning the poses nobody
-    /// has shown yet. A pose nobody has shown for a while gives its range
-    /// back.
+    /// Point each of `sharing` at the range of the pose it shows, skinning the
+    /// poses nobody has shown yet. A pose nobody has shown for a while gives
+    /// its range back.
     fn show_shared(
         &mut self,
         world: &World,
         store: &SceneGpuStore,
-        sharing: &[(Entity, bool, &Arc<SharedPose>)],
+        sharing: &[Sharing<'_>],
         victims: &mut Victims,
         moved: &mut Vec<Entity>,
         encoder: &mut wgpu::CommandEncoder,
@@ -1115,12 +1120,18 @@ impl SkinCache {
         // Rays see a crowd's poses change in turn: each change is a mesh of
         // theirs to look at again.
         let turns = (sharing.len() as u64).div_ceil(TRACED_CHANGES);
-        for &(entity, seen, pose) in sharing {
-            let Some(mesh) = world.get::<SkeletalMeshComponent>(entity) else {
-                continue;
-            };
-            let key = (mesh.geometry_key.0, pose.id());
+        for &Sharing {
+            entity,
+            seen,
+            geometry,
+            pose,
+        } in sharing
+        {
+            let key = (geometry, pose.id());
             if !self.shared.contains_key(&key) {
+                let Some(mesh) = world.get::<SkeletalMeshComponent>(entity) else {
+                    continue;
+                };
                 let claim = Claim {
                     seen,
                     victims,
@@ -1626,18 +1637,33 @@ struct Look<'a> {
     shown: Option<&'a Arc<SharedPose>>,
     /// Its mesh's sections, with a view.
     sections: u32,
+    /// Its mesh's geometry.
+    geometry: u128,
+}
+
+/// An instance that shows a shared pose.
+struct Sharing<'a> {
+    entity: Entity,
+    /// The camera or rays see it.
+    seen: bool,
+    geometry: u128,
+    pose: &'a Arc<SharedPose>,
 }
 
 /// Look at `entity` through `view`, and tell its mesh how large it is there.
 fn look<'a>(world: &'a World, view: Option<&SkinView>, entity: Entity) -> Look<'a> {
+    let mesh = world.get::<SkeletalMeshComponent>(entity);
     let mut look = Look {
         seen: true,
-        shown: world.get::<ShownShared>(entity).map(|shown| &shown.0),
+        // Without a mesh there is nothing to pose.
+        shown: mesh.and_then(|_| Some(&world.get::<ShownShared>(entity)?.0)),
         sections: 0,
+        geometry: mesh.map_or(0, |mesh| mesh.geometry_key.0),
     };
     if let Some(view) = view
-        && let Some((mesh, center, radius)) = bounds(world, entity)
+        && let Some(mesh) = mesh
     {
+        let (center, radius) = bounds(world, entity, mesh);
         let framed = view.frames(center, radius);
         mesh.drawn_as(view.span(center, radius), framed);
         look.sections = mesh.mesh_sections.len() as u32;
@@ -1646,11 +1672,9 @@ fn look<'a>(world: &'a World, view: Option<&SkinView>, entity: Entity) -> Look<'
     look
 }
 
-/// The mesh of `entity` and its world bounding sphere (its local sphere
-/// through its owner's world matrix; the local sphere without an owner);
-/// `None` without a mesh.
-fn bounds(world: &World, entity: Entity) -> Option<(&SkeletalMeshComponent, glam::DVec3, f64)> {
-    let mesh = world.get::<SkeletalMeshComponent>(entity)?;
+/// The world bounding sphere of `mesh`, which `entity` shows: its local
+/// sphere through its owner's world matrix, or as it is without an owner.
+fn bounds(world: &World, entity: Entity, mesh: &SkeletalMeshComponent) -> (glam::DVec3, f64) {
     let [x, y, z, r] = mesh.bounds_local.map(f64::from);
     let matrix = world
         .get::<pulsar_scene_model::attachments::ComponentOwner>(entity)
@@ -1664,11 +1688,10 @@ fn bounds(world: &World, entity: Entity) -> Option<(&SkeletalMeshComponent, glam
         .length()
         .max(matrix.y_axis.truncate().length())
         .max(matrix.z_axis.truncate().length());
-    Some((
-        mesh,
+    (
         matrix.transform_point3(glam::DVec3::new(x, y, z)),
         r * scale,
-    ))
+    )
 }
 
 /// What a range is claimed with when the cache is full.

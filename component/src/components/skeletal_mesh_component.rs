@@ -51,7 +51,8 @@ mod seen;
 mod shared_pose;
 pub use rest_pose::skeleton_file_changed;
 pub use shared_pose::{
-    SharedPalette, ShownShared, shared_palette, show_own_pose, show_shared_pose,
+    SharedPalette, ShownShared, shared_palette, show_own_pose, show_own_poses, show_shared_pose,
+    show_shared_poses,
 };
 
 #[derive(Clone)]
@@ -178,6 +179,15 @@ impl ScenePropsProjector for SkeletalMeshComponent {
     }
 }
 
+/// A pose on a mesh ([`SkeletalMeshComponent::posed`]).
+struct Posed {
+    /// The bone of the pose that moves each joint.
+    joint_bones: Arc<[Option<u32>]>,
+    palette: Vec<[[f32; 4]; 4]>,
+    /// Where it is, if it moved.
+    bounds: Option<[f32; 4]>,
+}
+
 #[world_component(
     decode = decode_skeletal_mesh_component,
     property_written = skeletal_mesh_property_written
@@ -246,26 +256,43 @@ impl SkeletalMeshComponent {
     /// joint's inverse bind matrix. A bone the pose does not name is at the
     /// skeleton's rest pose.
     pub fn show_pose(&mut self, bones: Arc<[String]>, pose: Vec<[[f32; 4]; 4]>) {
-        if !Arc::ptr_eq(&self.pose_bones, &bones) {
-            self.joint_bones = None;
-        }
+        let posed = self.posed(&bones, &pose);
+        self.place(bones, pose, posed);
+    }
+
+    /// What showing `pose` (`bones` naming each) makes of the mesh; `None`
+    /// while it has not loaded.
+    fn posed(&self, bones: &Arc<[String]>, pose: &[[[f32; 4]; 4]]) -> Option<Posed> {
+        self.loaded_mesh.as_ref()?;
+        let known = self.joint_bones.as_ref();
+        let joint_bones = known
+            .filter(|_| Arc::ptr_eq(&self.pose_bones, bones))
+            .map_or_else(|| self.joint_bones(bones), Arc::clone);
+        let palette = self.palette_of(&joint_bones, pose);
+        Some(Posed {
+            bounds: self.moved_bounds(&palette),
+            joint_bones,
+            palette,
+        })
+    }
+
+    /// Show `pose`, `posed` being what [`Self::posed`] made of it.
+    fn place(&mut self, bones: Arc<[String]>, pose: Vec<[[f32; 4]; 4]>, posed: Option<Posed>) {
         self.pose_bones = bones;
         self.pose = pose;
-        self.refresh_palette();
+        self.joint_bones = None;
+        if let Some(posed) = posed {
+            self.joint_bones = Some(posed.joint_bones);
+            self.place_palette(posed.palette, posed.bounds);
+        } else {
+            self.bone_palette.clear();
+            self.gpu_bone_palettes.clear();
+        }
     }
 
     fn refresh_palette(&mut self) {
-        if self.loaded_mesh.is_none() {
-            self.bone_palette.clear();
-            self.gpu_bone_palettes.clear();
-            return;
-        }
-        let bones = match self.joint_bones.take() {
-            Some(bones) => bones,
-            None => self.joint_bones(&self.pose_bones),
-        };
-        self.set_palette(self.palette_of(&bones, &self.pose));
-        self.joint_bones = Some(bones);
+        let pose = std::mem::take(&mut self.pose);
+        self.show_pose(self.pose_bones.clone(), pose);
     }
 
     /// Which of `bones` moves each joint of the loaded mesh; `None` for one
@@ -304,10 +331,19 @@ impl SkeletalMeshComponent {
     /// before it (none, or another joint count: no motion). A changed palette
     /// moves [`Self::bounds_local`] with it.
     pub fn set_palette(&mut self, current: Vec<[[f32; 4]; 4]>) {
-        if current != self.bone_palette {
-            if let Some(bounds) = self.skin_bounds.posed(&current) {
-                self.bounds_local = bounds;
-            }
+        let bounds = self.moved_bounds(&current);
+        self.place_palette(current, bounds);
+    }
+
+    /// Where `palette` puts the mesh, if it is not the one shown now.
+    fn moved_bounds(&self, palette: &[[[f32; 4]; 4]]) -> Option<[f32; 4]> {
+        let changed = palette != self.bone_palette;
+        changed.then(|| self.skin_bounds.posed(palette)).flatten()
+    }
+
+    fn place_palette(&mut self, current: Vec<[[f32; 4]; 4]>, bounds: Option<[f32; 4]>) {
+        if let Some(bounds) = bounds {
+            self.bounds_local = bounds;
         }
         let previous = if self.bone_palette.len() == current.len() {
             std::mem::take(&mut self.bone_palette)

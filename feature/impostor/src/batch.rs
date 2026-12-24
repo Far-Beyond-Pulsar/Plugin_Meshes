@@ -48,10 +48,7 @@ impl BatchTracer {
     }
 
     pub fn new(device: &wgpu::Device) -> Self {
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Impostor Batch"),
-            source: wgpu::ShaderSource::Wgsl(Self::shader_source().into()),
-        });
+        let module = helio_core::shader::module(device, "Impostor Batch", &Self::shader_source());
         let storage = |binding, read_only| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::COMPUTE,

@@ -553,7 +553,7 @@ fn a_shared_pose_is_skinned_once_for_all_that_show_it() {
     let (low, high) = (shared_pose(Vec3::Z), shared_pose(Vec3::Z * 4.0));
     for (i, instance) in crowd.iter().enumerate() {
         let pose = if i < 3 { &low } else { &high };
-        assert!(show_shared_pose(&mut world, *instance, pose));
+        show_shared_pose(&mut world, *instance, pose);
     }
     frame.update(&world, &mut cache);
     assert_eq!((cache.len(), cache.frame_counts()), (2, (2, 6)));
