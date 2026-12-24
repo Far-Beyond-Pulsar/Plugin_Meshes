@@ -545,6 +545,21 @@ impl RenderPass for GBufferPass {
         LIST
     }
 
+    /// The material variants on the screen, before the graph is.
+    fn prewarm(&mut self, device: &wgpu::Device, drawing: &dyn RenderPass) {
+        let Some(drawing) = drawing.as_any().downcast_ref::<Self>() else {
+            return;
+        };
+        self.set_debug_mode(drawing.debug_mode);
+        for key in drawing.pipelines.in_use() {
+            self.request_pipeline(device, key);
+        }
+    }
+
+    fn prewarmed(&self, wait: bool) -> Result<bool, String> {
+        self.pipelines.settled(wait)
+    }
+
     fn name(&self) -> &'static str {
         match (self.role, self.occurrences.is_some()) {
             (helio_mats::ProgramRole::Shading, false) if self.classic.is_some() => {
