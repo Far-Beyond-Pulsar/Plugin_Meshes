@@ -60,6 +60,35 @@ enum Stream {
 
 const STREAMS: usize = Stream::Count as usize;
 
+/// The streams that hold a byte of every vertex the page has not met before:
+/// they are read together, a row a vertex.
+const FRESH: std::ops::Range<usize> = Stream::Position as usize..Stream::Part as usize;
+/// Where `stream` is in such a row.
+const fn column(stream: Stream) -> usize {
+    stream as usize - FRESH.start
+}
+const POSITION: usize = column(Stream::Position);
+const NORMAL: usize = column(Stream::Normal);
+const SPARE: usize = column(Stream::Spare);
+const TURN: usize = column(Stream::Turn);
+const TANGENT: usize = column(Stream::Tangent);
+const UV: usize = column(Stream::Uv);
+
+/// The vertices a page holds, each as its bytes in the [`FRESH`] streams.
+fn rows(streams: &[&[u8]; STREAMS]) -> Result<Vec<[u8; FRESH.end - FRESH.start]>, String> {
+    let count = streams[FRESH.start].len();
+    let mut rows = vec![[0; FRESH.end - FRESH.start]; count];
+    for (k, stream) in streams[FRESH].iter().enumerate() {
+        if stream.len() != count {
+            return Err(ended());
+        }
+        for (row, byte) in rows.iter_mut().zip(*stream) {
+            row[k] = *byte;
+        }
+    }
+    Ok(rows)
+}
+
 /// A joint its predictor does not have.
 const OTHER_JOINT: u8 = INFLUENCES as u8;
 /// No further joint.
@@ -82,6 +111,16 @@ struct Vertex {
     moved: Influences,
 }
 
+/// What the first vertex of a cluster is predicted from.
+const NO_VERTEX: Vertex = Vertex {
+    lattice: [0; 3],
+    attributes: [0; STRIDE],
+    moved: Influences {
+        joints: [0; INFLUENCES],
+        weights: [0; INFLUENCES],
+    },
+};
+
 impl Vertex {
     fn uv(&self, k: usize) -> u16 {
         u16::from_le_bytes([self.attributes[8 + 2 * k], self.attributes[9 + 2 * k]])
@@ -90,14 +129,14 @@ impl Vertex {
 
 /// What a new vertex is predicted from.
 #[derive(Clone, Copy)]
-enum From {
+enum From<'a> {
     /// The ends of the edge its triangle shares, and the vertex across it.
-    Edge([Vertex; 3]),
+    Edge([&'a Vertex; 3]),
     /// A vertex near it.
-    Near(Vertex),
+    Near(&'a Vertex),
 }
 
-impl From {
+impl From<'_> {
     fn position(&self, axis: usize) -> i32 {
         match self {
             Self::Edge([a, b, c]) => a.lattice[axis]
@@ -129,9 +168,19 @@ impl From {
     }
 }
 
+/// `v` to the nearest whole number, halves away from zero: `f32::round` for the small
+/// numbers of this file, without the library call it is where the target has no
+/// instruction for it.
+#[inline]
+fn nearest(v: f32) -> i32 {
+    let whole = v as i32;
+    let rest = v - whole as f32;
+    whole + i32::from(rest >= 0.5) - i32::from(rest <= -0.5)
+}
+
 /// The magnitude a unit normal's z has beside `x` and `y` (snorm8).
 fn normal_z(x: i32, y: i32) -> i32 {
-    ((127 * 127 - x * x - y * y).max(0) as f32).sqrt().round() as i32
+    nearest(((127 * 127 - x * x - y * y).max(0) as f32).sqrt())
 }
 
 /// A tangent frame around `normal`, its first axis `near`'s tangent turned
@@ -175,7 +224,7 @@ fn turned(frame: &[[f32; 3]; 2], turn: i32) -> [i32; 3] {
     };
     let l = (x * x + y * y).sqrt();
     let (x, y) = (x / l * 127.0, y / l * 127.0);
-    [0, 1, 2].map(|k| (frame[0][k] * x + frame[1][k] * y).round() as i32)
+    [0, 1, 2].map(|k| nearest(frame[0][k] * x + frame[1][k] * y))
 }
 
 /// The turn nearest to `tangent` (snorm8).
@@ -196,7 +245,7 @@ fn turn_of(frame: &[[f32; 3]; 2], tangent: [i32; 3]) -> i32 {
     } else {
         -2.0 - y
     };
-    (d * (TURN_STEPS / 4.0)).round() as i32
+    nearest(d * (TURN_STEPS / 4.0))
 }
 
 fn zigzag(v: i32) -> u32 {
@@ -396,25 +445,25 @@ fn split_cluster(
 
 /// What the vertex at corner `k` of `t` is predicted from, `made` of the
 /// cluster's `vertices` known.
-fn predictor(
-    vertices: &[Vertex],
+fn predictor<'a>(
+    vertices: &'a [Vertex],
     made: usize,
     shared: Option<[u8; 3]>,
     t: [u8; 3],
     k: usize,
-) -> From {
+) -> From<'a> {
     if let Some(edge) = shared {
-        return From::Edge(edge.map(|v| vertices[v as usize]));
+        return From::Edge(edge.map(|v| &vertices[v as usize]));
     }
     // Its own triangle's earlier corners, else the last vertex made.
     let near = (0..k)
         .map(|j| t[j] as usize)
         .find(|&v| v < made)
         .or(made.checked_sub(1));
-    From::Near(near.map_or_else(Vertex::default, |v| vertices[v]))
+    From::Near(near.map_or(&NO_VERTEX, |v| &vertices[v]))
 }
 
-fn split_vertex(v: &Vertex, from: From, seen: &mut Seen, out: &mut [Vec<u8>; STREAMS]) {
+fn split_vertex(v: &Vertex, from: From<'_>, seen: &mut Seen, out: &mut [Vec<u8>; STREAMS]) {
     let mut push = |stream: usize, byte: u8| out[stream].push(byte);
     if let Some(&at) = seen.index.get(v) {
         push(Stream::Known as usize, 1);
@@ -555,6 +604,8 @@ fn planes(rows: &[u8], width: usize) -> Vec<u8> {
 /// The streams of a page, read from their starts.
 struct Reader<'a> {
     streams: [&'a [u8]; STREAMS],
+    /// The [`FRESH`] ones, by vertex.
+    fresh: std::slice::Iter<'a, [u8; FRESH.end - FRESH.start]>,
 }
 
 impl Reader<'_> {
@@ -581,10 +632,8 @@ pub fn join(stored: &[u8], skinned: bool, page_bytes: usize) -> Result<Vec<u8>, 
     let (version, page_id, cluster_count) = (head(0)?, head(1)?, head(2)?);
     let clusters = cluster_count as usize;
     let mut at = (3 + streams(skinned)) * 4;
-    let mut reader = Reader {
-        streams: [&[]; STREAMS],
-    };
-    for (k, stream) in reader.streams.iter_mut().enumerate().take(streams(skinned)) {
+    let mut read: [&[u8]; STREAMS] = [&[]; STREAMS];
+    for (k, stream) in read.iter_mut().enumerate().take(streams(skinned)) {
         let len = head(3 + k)? as usize;
         *stream = at
             .checked_add(len)
@@ -598,12 +647,18 @@ pub fn join(stored: &[u8], skinned: bool, page_bytes: usize) -> Result<Vec<u8>, 
         .filter(|n| *n <= page_bytes)
         .ok_or_else(ended)?;
     let (records, bounds) = (
-        reader.streams[Stream::Records as usize],
-        reader.streams[Stream::Bounds as usize],
+        read[Stream::Records as usize],
+        read[Stream::Bounds as usize],
     );
     if records.len() != clusters * RECORD || bounds.len() != clusters * BOUNDS {
         return Err(ended());
     }
+
+    let fresh = rows(&read)?;
+    let mut reader = Reader {
+        streams: read,
+        fresh: fresh.iter(),
+    };
 
     let mut page = vec![0u8; page_bytes];
     for row in 0..clusters {
@@ -740,7 +795,7 @@ fn join_triangles(
 
 fn join_vertex(
     reader: &mut Reader<'_>,
-    from: From,
+    from: From<'_>,
     skinned: bool,
     all: &mut Vec<Vertex>,
 ) -> Result<Vertex, String> {
@@ -753,36 +808,33 @@ fn join_vertex(
             .copied()
             .ok_or_else(|| "vgeo: stored page refers to a vertex it does not hold".to_string());
     }
+    let row = reader.fresh.next().ok_or_else(ended)?;
+    let two = |at: usize| u32::from(row[at]) | u32::from(row[at + 1]) << 8;
     let mut v = Vertex::default();
     for axis in 0..3 {
-        let mut left = 0u32;
-        for byte in 0..3 {
-            left |=
-                u32::from(reader.next(Stream::Position as usize + axis * 3 + byte)?) << (8 * byte);
-        }
+        let at = POSITION + axis * 3;
+        let left = two(at) | u32::from(row[at + 2]) << 16;
         v.lattice[axis] = from.position(axis).wrapping_add(unzigzag(left));
     }
     let mut normal = [0i32; 3];
     for (k, n) in normal.iter_mut().enumerate().take(2) {
-        let byte = (from.normal(k) as u8).wrapping_add(reader.next(Stream::Normal as usize + k)?);
+        let byte = (from.normal(k) as u8).wrapping_add(row[NORMAL + k]);
         v.attributes[k] = byte;
         *n = i32::from(byte as i8);
     }
-    let z = i32::from(reader.next(Stream::Normal as usize + 2)? as i8);
+    let z = i32::from(row[NORMAL + 2] as i8);
     let size = normal_z(normal[0], normal[1]) + (z >> 1);
     normal[2] = if z & 1 != 0 { -size } else { size };
     v.attributes[2] = normal[2] as u8;
-    let near = *from.near();
-    v.attributes[3] = near.attributes[3].wrapping_add(reader.next(Stream::Spare as usize)?);
-    v.attributes[7] = near.attributes[7].wrapping_add(reader.next(Stream::Spare as usize + 1)?);
-    let turn = unzigzag(reader.next2(Stream::Turn as usize)?);
-    let guess = turned(&turn_frame(normal, &near), turn);
+    let near = from.near();
+    v.attributes[3] = near.attributes[3].wrapping_add(row[SPARE]);
+    v.attributes[7] = near.attributes[7].wrapping_add(row[SPARE + 1]);
+    let guess = turned(&turn_frame(normal, near), unzigzag(two(TURN)));
     for (k, g) in guess.iter().enumerate() {
-        v.attributes[4 + k] = (*g as u8).wrapping_add(reader.next(Stream::Tangent as usize + k)?);
+        v.attributes[4 + k] = (*g as u8).wrapping_add(row[TANGENT + k]);
     }
     for k in 0..4 {
-        let left = unzigzag(reader.next2(Stream::Uv as usize + k * 2)?);
-        let uv = from.uv(k).wrapping_add(left as u16);
+        let uv = from.uv(k).wrapping_add(unzigzag(two(UV + k * 2)) as u16);
         v.attributes[8 + 2 * k..10 + 2 * k].copy_from_slice(&uv.to_le_bytes());
     }
     if skinned {
