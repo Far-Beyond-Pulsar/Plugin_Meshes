@@ -728,7 +728,7 @@ impl RenderPass for MeshShadowDrawer {
                     camera: ctx.camera,
                     // What moves casts its geometry, however small.
                     representation: None,
-                    view_height: ctx.height,
+                    display_height: ctx.display[1],
                     min_texels: 0.0,
                     live: LIVE_MOVABLE,
                     cluster_rows: cluster_object_rows,
