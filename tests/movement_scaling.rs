@@ -296,6 +296,7 @@ impl Bench {
                 resize: false,
                 width: 64,
                 height: 64,
+                display: [64, 64],
                 delta_time: 0.016,
                 time: 0.0,
                 time_delta: 0.016,

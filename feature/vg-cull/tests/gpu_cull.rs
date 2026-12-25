@@ -2831,7 +2831,7 @@ fn the_clade_report_counts_the_instances_it_does_not_walk() {
         i.inst.flags |= INST_IMPOSTOR;
     }
     let eye = [31.0, 0.0, 2000.0];
-    let switch = helio_mesh_api::ImpostorSwitch { pixels: 512.0, dissolve_band: 0.0 };
+    let switch = helio_mesh_api::ImpostorSwitch { size: helio_core::DisplayPixels(512.0), dissolve_band: 0.0 };
     let c = composed_parts_scene(&g, &s, &parts, whole, 0);
     let mut core = VgCullCore::new(
         &g.device,

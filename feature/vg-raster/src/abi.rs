@@ -79,7 +79,7 @@ pub struct VgRasterParams {
     /// buffer: 0 for a standalone [`SwMeta`], or the cull's
     /// `state::RANGES + phase * CULL_RANGES_PER_PHASE + BIN_SW * 2` when binding its `state`.
     pub sw_meta_word: u32,
-    /// `ImpostorSwitch::pixels` (the switch the dissolve band is measured from).
+    /// `ImpostorSwitch::size` in the frame's pixels (the switch the dissolve band is measured from).
     pub switch_pixels: f32,
     /// `ImpostorSwitch::dissolve_band`: 0 = no instance dissolves.
     pub dissolve_band: f32,

@@ -419,6 +419,9 @@ fn a_re_sort_of_the_same_static_casters_changes_their_order_word() {
         row.mesh_slot = i as u32;
         row.first_index = i as u32 * 100;
         row.material_slot = i as u32;
+        // One class and graph: a range, inside which the material sorts.
+        row.material_class = 0;
+        row.graph_hash_lo = 0;
     }
     let materials: Vec<TestMaterial> = (0..32)
         .map(|_| TestMaterial {
