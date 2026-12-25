@@ -7,7 +7,8 @@ use helio_vg_stream::VgSettings;
 
 use crate::portal_instances::VgPortalInstancesPorts;
 use crate::{
-    add_mesh_set_virtual_geometry_passes, add_portal_virtual_geometry_passes, add_virtual_geometry_passes, RunNode,
+    add_mesh_set_virtual_geometry_passes, add_portal_virtual_geometry_passes,
+    add_virtual_geometry_passes, RunNode,
 };
 use helio_pass_vg_shade::VgShadeSources;
 use helio_vg_format::VgRun;
@@ -32,7 +33,9 @@ fn shade_sources(env: &mut BuildEnv<'_>) -> VgShadeSources {
 /// Virtual geometry draws after the terrain (40), so its depth hides meshes and an owner's plants, and
 /// before the impostors, which they hide.
 const RUN_ORDER: i32 = helio_mesh_api::IMPOSTOR_DRAWER_ORDER - 5;
-const _: () = assert!(RUN_ORDER > 40 && helio_mesh_api::IMPOSTOR_LATE_DRAWER_ORDER < helio_portal_api::MASK_ORDER);
+const _: () = assert!(
+    RUN_ORDER > 40 && helio_mesh_api::IMPOSTOR_LATE_DRAWER_ORDER < helio_portal_api::MASK_ORDER
+);
 
 /// The instance sets' run follows the direct run, whose streaming it reads: a level's sets are most of
 /// its static geometry, so what draws later is culled against them.

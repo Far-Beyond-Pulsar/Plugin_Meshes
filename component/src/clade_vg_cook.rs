@@ -18,18 +18,22 @@
 //! in the [`HierarchyReport`] the cook returns, and the preparer reports it as findings.
 
 use helio_clade_build::coarse::{self, MergeOptions};
-use helio_clade_build::cook::{drawn_positions, from_asset, principal_axis, PieceShape, Rep};
+use helio_clade_build::cook::{PieceShape, Rep, drawn_positions, from_asset, principal_axis};
 use helio_clade_build::fidelity::{Material, Placement as Placed, Proto, Vertex};
 use helio_clade_build::report::{HierarchyReport, PrototypeHierarchy};
 use helio_clade_build::source::det3;
 use helio_clade_format::cooked::Clade;
 use helio_clade_format::source::{Affine, MaterialRole};
-use helio_clade_format::thinning::{decide, density_for, placement_offset, rank_of, PieceKind, PieceLevel, Tuning};
+use helio_clade_format::thinning::{
+    PieceKind, PieceLevel, Tuning, decide, density_for, placement_offset, rank_of,
+};
 use helio_mesh_api::ImpostorMeanRow;
 use helio_vg_format::composed::ComposedPart;
 
-use crate::clade_sky::{plant_sky, SkyPrototype};
-use crate::clade_vg::{ComposedPlacement, ComposedPlant, MeanLook, PlantProxy, PrototypeAsset, MEAN_PROFILE_BANDS};
+use crate::clade_sky::{SkyPrototype, plant_sky};
+use crate::clade_vg::{
+    ComposedPlacement, ComposedPlant, MEAN_PROFILE_BANDS, MeanLook, PlantProxy, PrototypeAsset,
+};
 
 /// `MP_KIND_*` of the part rules (`helio_clade_format::thinning`, `thinning.wgsl`).
 const KIND_NEEDLE: u32 = 1;
@@ -42,7 +46,13 @@ const _: () = assert!(coarse::PROFILE_BANDS == MEAN_PROFILE_BANDS);
 /// `source_hash` (stable: the VG runtime's asset identity and the cache key; a new composed format
 /// is a new identity).
 pub fn prototype_content(source_hash: u64, cook_revision: u32, prototype: usize) -> u128 {
-    let words = [source_hash, u64::from(cook_revision), prototype as u64, u64::from(helio_vg_build::COOK_REVISION), u64::from(crate::clade_vg::VERSION)];
+    let words = [
+        source_hash,
+        u64::from(cook_revision),
+        prototype as u64,
+        u64::from(helio_vg_build::COOK_REVISION),
+        u64::from(crate::clade_vg::VERSION),
+    ];
     let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
     let lo = helio_clade_format::fnv1a64(&bytes);
     let hi = helio_clade_format::fnv1a64(&[&bytes[..], b"composed"].concat());
@@ -85,13 +95,23 @@ fn normal_matrix(m: &Affine) -> [[f32; 3]; 3] {
 }
 
 fn largest_scale(m: &Affine) -> f32 {
-    (0..3).map(|c| (m[0][c] * m[0][c] + m[1][c] * m[1][c] + m[2][c] * m[2][c]).sqrt()).fold(0.0, f32::max)
+    (0..3)
+        .map(|c| (m[0][c] * m[0][c] + m[1][c] * m[1][c] + m[2][c] * m[2][c]).sqrt())
+        .fold(0.0, f32::max)
 }
 
 /// Any unit vector orthogonal to `n` (a tangent where the source has none).
 fn orthogonal(n: [f32; 3]) -> [f32; 3] {
-    let a = if n[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
-    normalized([a[1] * n[2] - a[2] * n[1], a[2] * n[0] - a[0] * n[2], a[0] * n[1] - a[1] * n[0]])
+    let a = if n[0].abs() < 0.9 {
+        [1.0, 0.0, 0.0]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    normalized([
+        a[1] * n[2] - a[2] * n[1],
+        a[2] * n[0] - a[0] * n[2],
+        a[0] * n[1] - a[1] * n[0],
+    ])
 }
 
 /// Appends one level's vertices to an asset's, with their attribute records
@@ -99,9 +119,18 @@ fn orthogonal(n: [f32; 3]) -> [f32; 3] {
 /// the ones the importer gives the mesh a plant is drawn as (MikkTSpace over the uvs:
 /// `helio_asset_compat::corner_tangents`), so a normal map lies the same way on both; a vertex two
 /// of its triangles need different tangents for is split. Any perpendicular where it has no answer.
-fn append_level(positions: &mut Vec<[f32; 3]>, attributes: &mut Vec<u8>, verts: &[Vertex], tris: &[[u32; 3]]) -> Vec<u32> {
+fn append_level(
+    positions: &mut Vec<[f32; 3]>,
+    attributes: &mut Vec<u8>,
+    verts: &[Vertex],
+    tris: &[[u32; 3]],
+) -> Vec<u32> {
     let mut indices: Vec<u32> = tris.iter().flatten().copied().collect();
-    let corner = |i: usize| helio_asset_compat::Corner { position: verts[i].p, normal: normalized(verts[i].n), uv: verts[i].uv };
+    let corner = |i: usize| helio_asset_compat::Corner {
+        position: verts[i].p,
+        normal: normalized(verts[i].n),
+        uv: verts[i].uv,
+    };
     let split = helio_asset_compat::corner_tangents(verts.len(), corner, &mut indices);
     let first = positions.len() as u32;
     for made in split {
@@ -109,7 +138,16 @@ fn append_level(positions: &mut Vec<[f32; 3]>, attributes: &mut Vec<u8>, verts: 
         let normal = normalized(v.n);
         let (tangent, bitangent_sign) = made.tangent.unwrap_or((orthogonal(normal), 1.0));
         positions.push(v.p);
-        attributes.extend_from_slice(&helio_vg_format::VertexAttr { normal, tangent, bitangent_sign, uv0: v.uv, uv1: [0.0; 2] }.encode());
+        attributes.extend_from_slice(
+            &helio_vg_format::VertexAttr {
+                normal,
+                tangent,
+                bitangent_sign,
+                uv0: v.uv,
+                uv1: [0.0; 2],
+            }
+            .encode(),
+        );
     }
     indices.iter().map(|&i| first + i).collect()
 }
@@ -127,7 +165,16 @@ fn bounds_of(proto: &Proto) -> ([f32; 3], f32) {
         return ([0.0; 3], 0.0);
     }
     let c: [f32; 3] = std::array::from_fn(|k| (lo[k] + hi[k]) * 0.5);
-    (c, proto.verts.iter().map(|v| ((v.p[0] - c[0]).powi(2) + (v.p[1] - c[1]).powi(2) + (v.p[2] - c[2]).powi(2)).sqrt()).fold(0.0, f32::max))
+    (
+        c,
+        proto
+            .verts
+            .iter()
+            .map(|v| {
+                ((v.p[0] - c[0]).powi(2) + (v.p[1] - c[1]).powi(2) + (v.p[2] - c[2]).powi(2)).sqrt()
+            })
+            .fold(0.0, f32::max),
+    )
 }
 
 /// The triangles one piece draws where one of its units covers `px` pixels, under the default
@@ -137,14 +184,23 @@ fn bounds_of(proto: &Proto) -> ([f32; 3], f32) {
 /// merged level is compared with: it is drawn whole, so it is kept only where it holds no more.
 fn drawn_by_piece(levels: &[PieceLevel], kind: &PieceKind, px: f32) -> f64 {
     let t = Tuning::DEFAULT;
-    let Some(level) = levels.get(decide(levels, kind, px, 0, None, &t).level as usize) else { return 0.0 };
+    let Some(level) = levels.get(decide(levels, kind, px, 0, None, &t).level as usize) else {
+        return 0.0;
+    };
     let diameter_px = 2.0 * kind.radius * px;
     let mut density = 1.0f64;
     if t.min_part_px > 0.0 && kind.foliage {
-        density *= f64::from(density_for(diameter_px, kind.plant.part_px(&t), kind.plant.max_boost(&t)));
+        density *= f64::from(density_for(
+            diameter_px,
+            kind.plant.part_px(&t),
+            kind.plant.max_boost(&t),
+        ));
     }
     if t.min_twig_px > 0.0 && kind.tube_radius > 0.0 && diameter_px <= t.max_twig_len_px {
-        density *= f64::from((2.0 * kind.tube_radius * level.widen * px / kind.plant.twig_px(&t)).clamp(1.0 / kind.plant.twig_cap(&t).max(1.0), 1.0));
+        density *= f64::from(
+            (2.0 * kind.tube_radius * level.widen * px / kind.plant.twig_px(&t))
+                .clamp(1.0 / kind.plant.twig_cap(&t).max(1.0), 1.0),
+        );
     }
     f64::from(level.triangles) * density
 }
@@ -167,7 +223,11 @@ impl PlacedPiece<'_> {
     /// round, so the front face stays the side the source's is (as `merged_prototype` does).
     fn triangles(&self, rep: &Rep) -> Vec<[u32; 3]> {
         let mirrored = det3(self.transform) < 0.0;
-        rep.proto.tris.iter().map(|&[a, b, c]| if mirrored { [a, c, b] } else { [a, b, c] }).collect()
+        rep.proto
+            .tris
+            .iter()
+            .map(|&[a, b, c]| if mirrored { [a, c, b] } else { [a, b, c] })
+            .collect()
     }
 
     /// The vertices of `rep` as drawn, in the prototype's space.
@@ -184,7 +244,9 @@ impl PlacedPiece<'_> {
             .zip(&rep.proto.verts)
             .map(|(p, v)| Vertex {
                 p: apply(self.transform, *p),
-                n: normalized(std::array::from_fn(|r| (nm[r][0] * v.n[0] + nm[r][1] * v.n[1] + nm[r][2] * v.n[2]) * side)),
+                n: normalized(std::array::from_fn(|r| {
+                    (nm[r][0] * v.n[0] + nm[r][1] * v.n[1] + nm[r][2] * v.n[2]) * side
+                })),
                 uv: v.uv,
             })
             .collect())
@@ -204,7 +266,11 @@ fn part_table(rows: &[helio_vg_build::PartRow], parts: &[ComposedPart]) -> Vec<C
         .map(|(at, row)| match *row {
             PartRow::Part(row) => parts[row as usize],
             PartRow::Cluster { parts: count } => {
-                let members: Vec<ComposedPart> = rows[at + 1..].iter().take(count as usize).filter_map(part).collect();
+                let members: Vec<ComposedPart> = rows[at + 1..]
+                    .iter()
+                    .take(count as usize)
+                    .filter_map(part)
+                    .collect();
                 ComposedPart::cluster(&members)
             }
         })
@@ -214,9 +280,14 @@ fn part_table(rows: &[helio_vg_build::PartRow], parts: &[ComposedPart]) -> Vec<C
 /// The plant's composed form (module doc), and what its hierarchy above the pieces came to.
 pub fn cook(plant: &Clade) -> Result<(ComposedPlant, HierarchyReport), String> {
     // The source's base colours and cut-outs: every comparison draws both sides alike.
-    let materials: Vec<Material> = helio_clade_build::source::from_mesh::gate_materials(&plant.materials);
+    let materials: Vec<Material> =
+        helio_clade_build::source::from_mesh::gate_materials(&plant.materials);
     let masks = helio_clade_build::picture::Cutout::of(&materials);
-    let foliage: Vec<bool> = plant.materials.iter().map(|m| m.role == MaterialRole::Foliage).collect();
+    let foliage: Vec<bool> = plant
+        .materials
+        .iter()
+        .map(|m| m.role == MaterialRole::Foliage)
+        .collect();
     let (pieces, cooked) = from_asset(plant, materials.clone());
     let mut report = HierarchyReport::default();
     let mut prototypes = Vec::with_capacity(plant.prototypes.len());
@@ -229,18 +300,27 @@ pub fn cook(plant: &Clade) -> Result<(ComposedPlant, HierarchyReport), String> {
         let mut full = Proto::default();
         let mut placed_pieces: Vec<PlacedPiece<'_>> = Vec::with_capacity(prototype.pieces.len());
         // Per piece: its levels and kind as its rules read them, and its scale in the prototype.
-        let mut rules: Vec<(Vec<PieceLevel>, PieceKind, f32)> = Vec::with_capacity(prototype.pieces.len());
+        let mut rules: Vec<(Vec<PieceLevel>, PieceKind, f32)> =
+            Vec::with_capacity(prototype.pieces.len());
         for (piece_index, piece) in prototype.pieces.iter().enumerate() {
             let mesh = piece.mesh as usize;
-            let (Some(chain), Some(shape)) = (cooked.chains.get(mesh), cooked.shapes.get(mesh)) else {
-                return Err(format!("prototype {index}: piece {piece_index} names mesh {mesh}, which the plant does not hold"));
+            let (Some(chain), Some(shape)) = (cooked.chains.get(mesh), cooked.shapes.get(mesh))
+            else {
+                return Err(format!(
+                    "prototype {index}: piece {piece_index} names mesh {mesh}, which the plant does not hold"
+                ));
             };
             let t = &piece.transform;
             let scale = largest_scale(t);
             let leafy = plant.meshes[mesh].levels[0]
                 .triangle_material
                 .iter()
-                .any(|&k| plant.materials.get(k as usize).is_some_and(|m| m.role == MaterialRole::Foliage));
+                .any(|&k| {
+                    plant
+                        .materials
+                        .get(k as usize)
+                        .is_some_and(|m| m.role == MaterialRole::Foliage)
+                });
             let solid = !leafy;
             let axis = match (shape.needle_axis, shape.tube_radius > 0.0) {
                 (Some(axis), _) => normalized(apply_dir(t, axis)),
@@ -251,28 +331,83 @@ pub fn cook(plant: &Clade) -> Result<(ComposedPlant, HierarchyReport), String> {
                 _ => [0.0; 3],
             };
             let all_foliage = leafy
-                && !plant.meshes[mesh].levels[0].triangle_material.iter().any(|&k| plant.materials.get(k as usize).is_some_and(|m| m.role != MaterialRole::Foliage));
-            let kind = if shape.needle_axis.is_some() { KIND_NEEDLE } else { 0 } | if solid { KIND_SOLID } else { 0 } | if all_foliage { KIND_FOLIAGE } else { 0 };
+                && !plant.meshes[mesh].levels[0]
+                    .triangle_material
+                    .iter()
+                    .any(|&k| {
+                        plant
+                            .materials
+                            .get(k as usize)
+                            .is_some_and(|m| m.role != MaterialRole::Foliage)
+                    });
+            let kind = if shape.needle_axis.is_some() {
+                KIND_NEEDLE
+            } else {
+                0
+            } | if solid { KIND_SOLID } else { 0 }
+                | if all_foliage { KIND_FOLIAGE } else { 0 };
             // What the piece's own rules read of it (`drawn_by_pieces` below).
             rules.push((
-                chain.iter().map(|r| PieceLevel { error: r.error, triangles: r.proto.tris.len() as u32, widen: r.widen }).collect(),
-                PieceKind { radius: shape.radius, tube_radius: shape.tube_radius, needle: shape.needle_axis.is_some(), solid, foliage: all_foliage, plant: plant.tuning },
+                chain
+                    .iter()
+                    .map(|r| PieceLevel {
+                        error: r.error,
+                        triangles: r.proto.tris.len() as u32,
+                        widen: r.widen,
+                    })
+                    .collect(),
+                PieceKind {
+                    radius: shape.radius,
+                    tube_radius: shape.tube_radius,
+                    needle: shape.needle_axis.is_some(),
+                    solid,
+                    foliage: all_foliage,
+                    plant: plant.tuning,
+                },
                 scale,
             ));
-            let placed = PlacedPiece { chain, shape, transform: t, scale, axis, kind };
+            let placed = PlacedPiece {
+                chain,
+                shape,
+                transform: t,
+                scale,
+                axis,
+                kind,
+            };
             if let Some(finest) = chain.first() {
                 let at = full.verts.len() as u32;
-                full.verts.extend(placed.vertices(finest).map_err(|e| format!("prototype {index}: piece {piece_index}: {e}"))?);
-                full.tris.extend(placed.triangles(finest).into_iter().map(|tri| tri.map(|i| at + i)));
-                full.tri_material.extend_from_slice(&finest.proto.tri_material);
+                full.verts.extend(
+                    placed
+                        .vertices(finest)
+                        .map_err(|e| format!("prototype {index}: piece {piece_index}: {e}"))?,
+                );
+                full.tris.extend(
+                    placed
+                        .triangles(finest)
+                        .into_iter()
+                        .map(|tri| tri.map(|i| at + i)),
+                );
+                full.tri_material
+                    .extend_from_slice(&finest.proto.tri_material);
             }
             placed_pieces.push(placed);
         }
         // The levels above the bundles, made from the full prototype. A piece's own levels reach only
         // as far as the first of them: its coarser ones would never be the better choice, and would
         // raise the merged levels' errors past their own.
-        let drawn_by_pieces = |px: f32| -> f64 { rules.iter().map(|(levels, kind, scale)| drawn_by_piece(levels, kind, px * scale)).sum() };
-        let (merged, tried) = coarse::prototype_levels(&full, &drawn_by_pieces, &foliage, &masks, &MergeOptions::DEFAULT);
+        let drawn_by_pieces = |px: f32| -> f64 {
+            rules
+                .iter()
+                .map(|(levels, kind, scale)| drawn_by_piece(levels, kind, px * scale))
+                .sum()
+        };
+        let (merged, tried) = coarse::prototype_levels(
+            &full,
+            &drawn_by_pieces,
+            &foliage,
+            &masks,
+            &MergeOptions::DEFAULT,
+        );
         let first_merged = merged.first().map(|level| level.error);
 
         let mut positions: Vec<[f32; 3]> = Vec::new();
@@ -292,8 +427,15 @@ pub fn cook(plant: &Clade) -> Result<(ComposedPlant, HierarchyReport), String> {
             // Pieces that thin and enlarge alike bundle together: the same kind, tube or not.
             chain_lengths.push((kept, piece.kind | u32::from(shape.tube_radius > 0.0) << 8));
             for (level, rep) in piece.chain[..kept].iter().enumerate() {
-                let verts = piece.vertices(rep).map_err(|e| format!("prototype {index}: piece {piece_index}: {e}"))?;
-                indices.push(append_level(&mut positions, &mut attributes, &verts, &piece.triangles(rep)));
+                let verts = piece
+                    .vertices(rep)
+                    .map_err(|e| format!("prototype {index}: piece {piece_index}: {e}"))?;
+                indices.push(append_level(
+                    &mut positions,
+                    &mut attributes,
+                    &verts,
+                    &piece.triangles(rep),
+                ));
                 level_materials.push(&rep.proto.tri_material);
                 errors.push(of_piece[level]);
                 if level + 1 == kept {
@@ -306,7 +448,8 @@ pub fn cook(plant: &Clade) -> Result<(ComposedPlant, HierarchyReport), String> {
                     axis: piece.axis,
                     tube_radius: shape.tube_radius * scale,
                     piece: piece_index as u32,
-                    kind: piece.kind | (level as u32) << helio_vg_format::composed::KIND_LEVEL_SHIFT,
+                    kind: piece.kind
+                        | (level as u32) << helio_vg_format::composed::KIND_LEVEL_SHIFT,
                     level_widen: rep.widen,
                     exponents: plant.kind_word(),
                 });
@@ -315,7 +458,12 @@ pub fn cook(plant: &Clade) -> Result<(ComposedPlant, HierarchyReport), String> {
         // The merged levels, on vertices of their own after the pieces'.
         let mut merged_indices: Vec<Vec<u32>> = Vec::with_capacity(merged.len());
         for level in &merged {
-            merged_indices.push(append_level(&mut positions, &mut attributes, &level.proto.verts, &level.proto.tris));
+            merged_indices.push(append_level(
+                &mut positions,
+                &mut attributes,
+                &level.proto.verts,
+                &level.proto.tris,
+            ));
         }
         // A merged level's part row: the whole prototype as one part that no rule thins or
         // enlarges (bark that is not a tube), its level after the pieces' deepest.
@@ -339,16 +487,28 @@ pub fn cook(plant: &Clade) -> Result<(ComposedPlant, HierarchyReport), String> {
             .enumerate()
             .map(|(piece, &(n, class))| {
                 let levels = (level..level + n)
-                    .map(|l| helio_vg_build::PartLevel { indices: &indices[l], tri_material: level_materials[l], error: errors[l] })
+                    .map(|l| helio_vg_build::PartLevel {
+                        indices: &indices[l],
+                        tri_material: level_materials[l],
+                        error: errors[l],
+                    })
                     .collect();
                 level += n;
-                helio_vg_build::PartChain { levels, class, rank: rank_of(piece as u32) }
+                helio_vg_build::PartChain {
+                    levels,
+                    class,
+                    rank: rank_of(piece as u32),
+                }
             })
             .collect();
         let merged_levels: Vec<helio_vg_build::PartLevel<'_>> = merged
             .iter()
             .zip(&merged_indices)
-            .map(|(level, indices)| helio_vg_build::PartLevel { indices, tri_material: &level.proto.tri_material, error: level.error })
+            .map(|(level, indices)| helio_vg_build::PartLevel {
+                indices,
+                tri_material: &level.proto.tri_material,
+                error: level.error,
+            })
             .collect();
         let content = prototype_content(plant.source_hash, plant.cook_revision, index);
         let input = helio_vg_build::PartChainsInput {
@@ -361,15 +521,39 @@ pub fn cook(plant: &Clade) -> Result<(ComposedPlant, HierarchyReport), String> {
         // Resident from the start: the merged levels and, as before them, every bundle's coarsest
         // level (a prototype first seen from near is drawn as its pieces, never as a merged level
         // while its pages arrive), as far as the root page bound allows.
-        let options = helio_vg_build::BuildOptions { content_id: [content as u64, (content >> 64) as u64], resident_levels: 1 + merged_levels.len() as u32 };
-        let asset = helio_vg_build::build_part_chains(&input, &options).map_err(|e| format!("prototype {index}: {e}"))?;
-        let triangles = indices.iter().chain(&merged_indices).map(|i| i.len() as u64 / 3).sum();
+        let options = helio_vg_build::BuildOptions {
+            content_id: [content as u64, (content >> 64) as u64],
+            resident_levels: 1 + merged_levels.len() as u32,
+        };
+        let asset = helio_vg_build::build_part_chains(&input, &options)
+            .map_err(|e| format!("prototype {index}: {e}"))?;
+        let triangles = indices
+            .iter()
+            .chain(&merged_indices)
+            .map(|i| i.len() as u64 / 3)
+            .sum();
         let parts = part_table(&asset.rows, &parts);
-        let sphere = helio_vg_build::VgeoReader::parse(&asset.vgeo).map_err(|e| format!("prototype {index}: {e}"))?.header.asset.bounds;
-        report.prototypes.push(PrototypeHierarchy { base_triangles, base_error, levels: tried, root_clusters: asset.root_clusters, root_error: asset.root_error });
+        let sphere = helio_vg_build::VgeoReader::parse(&asset.vgeo)
+            .map_err(|e| format!("prototype {index}: {e}"))?
+            .header
+            .asset
+            .bounds;
+        report.prototypes.push(PrototypeHierarchy {
+            base_triangles,
+            base_error,
+            levels: tried,
+            root_clusters: asset.root_clusters,
+            root_error: asset.root_error,
+        });
         bounds.push((sphere, asset.root_error));
         skies.push(SkyPrototype::new(&full));
-        prototypes.push(PrototypeAsset { content, vgeo: asset.vgeo, parts, triangles, root_clusters: asset.root_clusters });
+        prototypes.push(PrototypeAsset {
+            content,
+            vgeo: asset.vgeo,
+            parts,
+            triangles,
+            root_clusters: asset.root_clusters,
+        });
         fulls.push(full);
     }
     let mut placements = Vec::with_capacity(plant.placements.len());
@@ -378,7 +562,10 @@ pub fn cook(plant: &Clade) -> Result<(ComposedPlant, HierarchyReport), String> {
         // The prototype's bounds placed, and its coarsest level's error at the placement's scale.
         // The sphere bounds the geometry as cooked; a thinned piece's survivors are enlarged past
         // it by what `vg_composed_growth_px` bounds, which a reader adds.
-        let (sphere, root_error) = bounds.get(placement.prototype as usize).copied().unwrap_or(([0.0; 4], 0.0));
+        let (sphere, root_error) = bounds
+            .get(placement.prototype as usize)
+            .copied()
+            .unwrap_or(([0.0; 4], 0.0));
         let scale = largest_scale(&placement.transform);
         let centre = apply(&placement.transform, [sphere[0], sphere[1], sphere[2]]);
         placements.push(ComposedPlacement {
@@ -389,7 +576,10 @@ pub fn cook(plant: &Clade) -> Result<(ComposedPlant, HierarchyReport), String> {
             max_error: root_error * scale,
             sky: 0,
         });
-        first_piece += plant.prototypes.get(placement.prototype as usize).map_or(0, |p| p.pieces.len() as u32);
+        first_piece += plant
+            .prototypes
+            .get(placement.prototype as usize)
+            .map_or(0, |p| p.pieces.len() as u32);
     }
 
     let sky = plant_sky(&skies, &placements, pieces.sphere());
@@ -401,11 +591,18 @@ pub fn cook(plant: &Clade) -> Result<(ComposedPlant, HierarchyReport), String> {
     let look = coarse::mean_look(&pieces);
     report.mean_look = look.is_some();
     let mean_look = look.map_or_else(MeanLook::default, |l| {
-        let coherence = (l.normal[0] * l.normal[0] + l.normal[1] * l.normal[1] + l.normal[2] * l.normal[2]).sqrt();
+        let coherence =
+            (l.normal[0] * l.normal[0] + l.normal[1] * l.normal[1] + l.normal[2] * l.normal[2])
+                .sqrt();
         MeanLook {
             mean: ImpostorMeanRow {
                 // w marks a row with a mean: never 0 for a plant that covers a pixel.
-                albedo: [l.albedo[0], l.albedo[1], l.albedo[2], l.coverage.max(f32::MIN_POSITIVE)],
+                albedo: [
+                    l.albedo[0],
+                    l.albedo[1],
+                    l.albedo[2],
+                    l.coverage.max(f32::MIN_POSITIVE),
+                ],
                 normal: [l.normal[0], l.normal[1], l.normal[2], l.visibility],
                 // Normal spread from the mean normal's length. A plant source holds no roughness,
                 // metallic or transmission: written rough, non-metal and opaque (the host that
@@ -419,20 +616,60 @@ pub fn cook(plant: &Clade) -> Result<(ComposedPlant, HierarchyReport), String> {
 
     // The proxy: the finest level of the whole plant that is within the gate from some width down.
     // Its `.vgeo` simplifies it further for narrower ones.
-    let placed: Vec<Placed> = plant.placements.iter().map(|p| Placed { proto: p.prototype, m: p.transform }).collect();
-    let own = coarse::proxy_levels(&fulls, &placed, &foliage, &materials, &MergeOptions::DEFAULT);
+    let placed: Vec<Placed> = plant
+        .placements
+        .iter()
+        .map(|p| Placed {
+            proto: p.prototype,
+            m: p.transform,
+        })
+        .collect();
+    let own = coarse::proxy_levels(
+        &fulls,
+        &placed,
+        &foliage,
+        &materials,
+        &MergeOptions::DEFAULT,
+    );
     report.proxy.tries = own.gates;
-    let built = own.levels.into_iter().next().ok_or_else(|| format!("none of the {} levels tried is within the gate at any width", own.tried.len())).and_then(|level| {
-        let proto = &level.proto;
-        let (mut positions, mut attributes) = (Vec::new(), Vec::new());
-        let indices = append_level(&mut positions, &mut attributes, &proto.verts, &proto.tris);
-        let content = proxy_content(plant.source_hash, plant.cook_revision);
-        let mesh = helio_vg_build::MeshInput { positions: &positions, attributes: &attributes, attribute_stride: helio_vg_format::ATTR_STRIDE as usize, indices: &indices, tri_material: &proto.tri_material };
-        let options = helio_vg_build::BuildOptions { content_id: [content as u64, (content >> 64) as u64], resident_levels: 1 };
-        let vgeo = helio_vg_build::build_vgeo(&mesh, &options).map_err(|e| format!("its virtual geometry could not be built ({e})"))?;
-        let pixels = coarse::pixels_within_error(pieces.sphere().1, level.error);
-        Ok(PlantProxy { content, vgeo, triangles: proto.tris.len() as u64, error: level.error, pixels, sky: sky.plant })
-    });
+    let built = own
+        .levels
+        .into_iter()
+        .next()
+        .ok_or_else(|| {
+            format!(
+                "none of the {} levels tried is within the gate at any width",
+                own.tried.len()
+            )
+        })
+        .and_then(|level| {
+            let proto = &level.proto;
+            let (mut positions, mut attributes) = (Vec::new(), Vec::new());
+            let indices = append_level(&mut positions, &mut attributes, &proto.verts, &proto.tris);
+            let content = proxy_content(plant.source_hash, plant.cook_revision);
+            let mesh = helio_vg_build::MeshInput {
+                positions: &positions,
+                attributes: &attributes,
+                attribute_stride: helio_vg_format::ATTR_STRIDE as usize,
+                indices: &indices,
+                tri_material: &proto.tri_material,
+            };
+            let options = helio_vg_build::BuildOptions {
+                content_id: [content as u64, (content >> 64) as u64],
+                resident_levels: 1,
+            };
+            let vgeo = helio_vg_build::build_vgeo(&mesh, &options)
+                .map_err(|e| format!("its virtual geometry could not be built ({e})"))?;
+            let pixels = coarse::pixels_within_error(pieces.sphere().1, level.error);
+            Ok(PlantProxy {
+                content,
+                vgeo,
+                triangles: proto.tris.len() as u64,
+                error: level.error,
+                pixels,
+                sky: sky.plant,
+            })
+        });
     let proxy = match built {
         Ok(proxy) => {
             report.proxy.triangles = proxy.triangles;
@@ -467,7 +704,10 @@ pub fn cook(plant: &Clade) -> Result<(ComposedPlant, HierarchyReport), String> {
 mod tests {
     use super::*;
     use helio_clade_build::report::MergedVerdict;
-    use helio_clade_format::source::{Piece, PlantSource, Placement, Prototype, SourceMaterial, SourceMesh, SourceVertex, IDENTITY};
+    use helio_clade_format::source::{
+        IDENTITY, Piece, Placement, PlantSource, Prototype, SourceMaterial, SourceMesh,
+        SourceVertex,
+    };
     use helio_clade_format::thinning::PlantTuning;
 
     /// A bark tube along y: `sides` around, `rings` along, of `radius` and `height`.
@@ -477,14 +717,19 @@ mod tests {
             for s in 0..sides {
                 let a = s as f32 / sides as f32 * std::f32::consts::TAU;
                 let (x, z) = (a.cos(), a.sin());
-                mesh.vertices.push(SourceVertex { position: [x * radius, height * r as f32 / rings as f32, z * radius], normal: [x, 0.0, z], uv: [s as f32 / sides as f32, r as f32 / rings as f32] });
+                mesh.vertices.push(SourceVertex {
+                    position: [x * radius, height * r as f32 / rings as f32, z * radius],
+                    normal: [x, 0.0, z],
+                    uv: [s as f32 / sides as f32, r as f32 / rings as f32],
+                });
             }
         }
         for r in 0..rings {
             for s in 0..sides {
                 let at = |rr: u32, ss: u32| rr * sides + ss % sides;
                 mesh.triangles.push([at(r, s), at(r + 1, s), at(r, s + 1)]);
-                mesh.triangles.push([at(r, s + 1), at(r + 1, s), at(r + 1, s + 1)]);
+                mesh.triangles
+                    .push([at(r, s + 1), at(r + 1, s), at(r + 1, s + 1)]);
             }
         }
         mesh.triangle_material = vec![0; mesh.triangles.len()];
@@ -493,15 +738,37 @@ mod tests {
 
     fn materials() -> Vec<SourceMaterial> {
         vec![
-            SourceMaterial { name: "bark".into(), role: MaterialRole::Solid, albedo: String::new(), base_color: [0.4; 3], alpha_cutoff: None, two_sided: false, opacity: None },
-            SourceMaterial { name: "leaf".into(), role: MaterialRole::Foliage, albedo: String::new(), base_color: [0.2, 0.5, 0.1], alpha_cutoff: Some(0.5), two_sided: true, opacity: None },
+            SourceMaterial {
+                name: "bark".into(),
+                role: MaterialRole::Solid,
+                albedo: String::new(),
+                base_color: [0.4; 3],
+                alpha_cutoff: None,
+                two_sided: false,
+                opacity: None,
+            },
+            SourceMaterial {
+                name: "leaf".into(),
+                role: MaterialRole::Foliage,
+                albedo: String::new(),
+                base_color: [0.2, 0.5, 0.1],
+                alpha_cutoff: Some(0.5),
+                two_sided: true,
+                opacity: None,
+            },
         ]
     }
 
     /// A leaf quad of side `size` in the xy plane, its corner at the origin.
     fn leaf(size: f32) -> SourceMesh {
         SourceMesh {
-            vertices: (0..4).map(|i| SourceVertex { position: [(i & 1) as f32 * size, (i >> 1) as f32 * size, 0.0], normal: [0.0, 0.0, 1.0], uv: [(i & 1) as f32, (i >> 1) as f32] }).collect(),
+            vertices: (0..4)
+                .map(|i| SourceVertex {
+                    position: [(i & 1) as f32 * size, (i >> 1) as f32 * size, 0.0],
+                    normal: [0.0, 0.0, 1.0],
+                    uv: [(i & 1) as f32, (i >> 1) as f32],
+                })
+                .collect(),
             triangles: vec![[0, 1, 3], [0, 3, 2]],
             triangle_material: vec![1, 1],
         }
@@ -517,30 +784,80 @@ mod tests {
         PlantSource {
             materials: materials(),
             meshes: vec![tube(16, 24, 0.3, 10.0), top],
-            prototypes: vec![Prototype { pieces: vec![Piece { mesh: 0, transform: IDENTITY }] }, Prototype { pieces: vec![Piece { mesh: 1, transform: IDENTITY }] }],
-            placements: vec![Placement { prototype: 0, transform: IDENTITY }, Placement { prototype: 1, transform: IDENTITY }],
+            prototypes: vec![
+                Prototype {
+                    pieces: vec![Piece {
+                        mesh: 0,
+                        transform: IDENTITY,
+                    }],
+                },
+                Prototype {
+                    pieces: vec![Piece {
+                        mesh: 1,
+                        transform: IDENTITY,
+                    }],
+                },
+            ],
+            placements: vec![
+                Placement {
+                    prototype: 0,
+                    transform: IDENTITY,
+                },
+                Placement {
+                    prototype: 1,
+                    transform: IDENTITY,
+                },
+            ],
         }
     }
 
     /// A small tree: a trunk prototype placed once, and a branch prototype (a twig with 24 leaves
     /// along it) placed 12 times around and up the trunk, at two sizes.
     fn bush() -> PlantSource {
-        let mut branch = vec![Piece { mesh: 1, transform: IDENTITY }];
+        let mut branch = vec![Piece {
+            mesh: 1,
+            transform: IDENTITY,
+        }];
         for i in 0..24 {
             let (y, side) = (0.05 + i as f32 * 0.04, if i % 2 == 0 { 1.0 } else { -1.0 });
-            branch.push(Piece { mesh: 2, transform: [[side, 0.0, 0.0, side * 0.01], [0.0, 1.0, 0.0, y], [0.0, 0.0, 1.0, 0.002 * (i % 3) as f32]] });
+            branch.push(Piece {
+                mesh: 2,
+                transform: [
+                    [side, 0.0, 0.0, side * 0.01],
+                    [0.0, 1.0, 0.0, y],
+                    [0.0, 0.0, 1.0, 0.002 * (i % 3) as f32],
+                ],
+            });
         }
-        let mut placements = vec![Placement { prototype: 0, transform: IDENTITY }];
+        let mut placements = vec![Placement {
+            prototype: 0,
+            transform: IDENTITY,
+        }];
         for k in 0..12 {
             // Lying outward from the trunk: the branch's y axis turned to a horizontal direction.
             let a = k as f32 / 12.0 * std::f32::consts::TAU;
             let (c, s, size) = (a.cos(), a.sin(), if k % 2 == 0 { 1.0 } else { 0.7 });
-            placements.push(Placement { prototype: 1, transform: [[-s * size, c * size, 0.0, c * 0.1], [0.0, 0.0, size, 1.0 + k as f32 * 0.15], [c * size, s * size, 0.0, s * 0.1]] });
+            placements.push(Placement {
+                prototype: 1,
+                transform: [
+                    [-s * size, c * size, 0.0, c * 0.1],
+                    [0.0, 0.0, size, 1.0 + k as f32 * 0.15],
+                    [c * size, s * size, 0.0, s * 0.1],
+                ],
+            });
         }
         PlantSource {
             materials: materials(),
             meshes: vec![tube(12, 16, 0.1, 3.0), tube(6, 8, 0.008, 1.0), leaf(0.06)],
-            prototypes: vec![Prototype { pieces: vec![Piece { mesh: 0, transform: IDENTITY }] }, Prototype { pieces: branch }],
+            prototypes: vec![
+                Prototype {
+                    pieces: vec![Piece {
+                        mesh: 0,
+                        transform: IDENTITY,
+                    }],
+                },
+                Prototype { pieces: branch },
+            ],
             placements,
         }
     }
@@ -554,24 +871,48 @@ mod tests {
         let src = tree();
         let plant = helio_clade_build::cook::cook_asset(&src, 1);
         let (composed, _) = cook(&plant).expect("cooks");
-        let trunk = composed.placements.iter().find(|p| p.transform == IDENTITY && p.prototype == 0).map(|p| p.prototype).expect("the trunk is placed");
+        let trunk = composed
+            .placements
+            .iter()
+            .find(|p| p.transform == IDENTITY && p.prototype == 0)
+            .map(|p| p.prototype)
+            .expect("the trunk is placed");
         let asset = &composed.prototypes[trunk as usize];
-        assert!(asset.parts.iter().all(|p| p.kind & KIND_SOLID != 0), "the trunk's part rows are solid");
+        assert!(
+            asset.parts.iter().all(|p| p.kind & KIND_SOLID != 0),
+            "the trunk's part rows are solid"
+        );
         let reader = helio_vg_build::VgeoReader::parse(&asset.vgeo).expect("parses");
         let scale = 1440.0 / (2.0 * 30f32.to_radians().tan());
         for distance in [7.0f32, 30.0] {
-            let selected = reader.select_clusters(1.0, &helio_vg_build::Projection { eye: [distance, 5.0, 0.0], scale }).expect("selects");
+            let selected = reader
+                .select_clusters(
+                    1.0,
+                    &helio_vg_build::Projection {
+                        eye: [distance, 5.0, 0.0],
+                        scale,
+                    },
+                )
+                .expect("selects");
             assert!(!selected.is_empty(), "the trunk draws at {distance} m");
             let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
             let mut drawn = vec![false; asset.parts.len()];
             for s in &selected {
-                assert_eq!(s.cluster.counts_material >> 16, 0, "a trunk cluster is bark");
+                assert_eq!(
+                    s.cluster.counts_material >> 16,
+                    0,
+                    "a trunk cluster is bark"
+                );
                 let page = reader.page(s.page_id).expect("page");
                 let first = s.cluster.flags >> 8;
                 for v in page.vertex_parts(s.cluster_index).expect("parts") {
                     drawn[(first + u32::from(v)) as usize] = true;
                 }
-                for p in page.decode_cluster(s.cluster_index).expect("decodes").positions {
+                for p in page
+                    .decode_cluster(s.cluster_index)
+                    .expect("decodes")
+                    .positions
+                {
                     for k in 0..3 {
                         lo[k] = lo[k].min(p[k]);
                         hi[k] = hi[k].max(p[k]);
@@ -579,12 +920,27 @@ mod tests {
                 }
             }
             // Every piece draws at one level: each piece has a drawn row.
-            let pieces: std::collections::BTreeSet<u32> = asset.parts.iter().filter(|p| !p.is_cluster()).map(|p| p.piece).collect();
+            let pieces: std::collections::BTreeSet<u32> = asset
+                .parts
+                .iter()
+                .filter(|p| !p.is_cluster())
+                .map(|p| p.piece)
+                .collect();
             for piece in pieces {
-                assert!(asset.parts.iter().zip(&drawn).any(|(p, &d)| d && !p.is_cluster() && p.piece == piece), "bark piece {piece} draws at {distance} m");
+                assert!(
+                    asset
+                        .parts
+                        .iter()
+                        .zip(&drawn)
+                        .any(|(p, &d)| d && !p.is_cluster() && p.piece == piece),
+                    "bark piece {piece} draws at {distance} m"
+                );
             }
             let (width, depth, tall) = (hi[0] - lo[0], hi[2] - lo[2], hi[1] - lo[1]);
-            assert!(width > 0.5 && depth > 0.5 && tall > 9.5, "the trunk is drawn whole at {distance} m: {width} x {depth} x {tall}");
+            assert!(
+                width > 0.5 && depth > 0.5 && tall > 9.5,
+                "the trunk is drawn whole at {distance} m: {width} x {depth} x {tall}"
+            );
         }
     }
 
@@ -597,16 +953,38 @@ mod tests {
     fn the_composed_plant_holds_its_hierarchy_and_the_report_agrees() {
         let plant = helio_clade_build::cook::cook_asset(&bush(), 7);
         let (composed, report) = cook(&plant).expect("cooks");
-        assert_eq!((composed.clade_cook, composed.vg_cook), (helio_clade_build::cook::COOK_REVISION, helio_vg_build::COOK_REVISION));
+        assert_eq!(
+            (composed.clade_cook, composed.vg_cook),
+            (
+                helio_clade_build::cook::COOK_REVISION,
+                helio_vg_build::COOK_REVISION
+            )
+        );
         assert_eq!(report.prototypes.len(), composed.prototypes.len());
         for (asset, said) in composed.prototypes.iter().zip(&report.prototypes) {
-            assert!(asset.root_clusters >= 1 && asset.root_clusters == said.root_clusters, "{said:?}");
-            assert!(said.root_error >= said.base_error, "a merged level's error is over every piece level kept: {said:?}");
+            assert!(
+                asset.root_clusters >= 1 && asset.root_clusters == said.root_clusters,
+                "{said:?}"
+            );
+            assert!(
+                said.root_error >= said.base_error,
+                "a merged level's error is over every piece level kept: {said:?}"
+            );
             // The accepted merged levels' rows are the asset's last: one part, never thinned.
-            let accepted = said.levels.iter().filter(|l| matches!(l.verdict, MergedVerdict::Accepted(_))).count();
+            let accepted = said
+                .levels
+                .iter()
+                .filter(|l| matches!(l.verdict, MergedVerdict::Accepted(_)))
+                .count();
             let reader = helio_vg_build::VgeoReader::parse(&asset.vgeo).expect("parses");
             let merged_rows = &asset.parts[asset.parts.len() - accepted..];
-            assert!(merged_rows.iter().all(|p| p.kind & 0xff == KIND_SOLID && p.tube_radius == 0.0 && p.level_widen == 1.0 && p.radius > 0.0), "{merged_rows:?}");
+            assert!(
+                merged_rows.iter().all(|p| p.kind & 0xff == KIND_SOLID
+                    && p.tube_radius == 0.0
+                    && p.level_widen == 1.0
+                    && p.radius > 0.0),
+                "{merged_rows:?}"
+            );
             // Every root is one of them when there is one; its vertices name the row itself.
             let mut roots = 0;
             for page in 0..reader.page_dir.len() as u32 {
@@ -617,7 +995,11 @@ mod tests {
                     if c.flags & helio_vg_format::GpuCluster::FLAG_ROOT != 0 {
                         roots += 1;
                         if accepted > 0 {
-                            assert_eq!(c.part_index() as usize, asset.parts.len() - 1, "a root is of the last merged level");
+                            assert_eq!(
+                                c.part_index() as usize,
+                                asset.parts.len() - 1,
+                                "a root is of the last merged level"
+                            );
                             assert!(view.vertex_parts(i).expect("parts").iter().all(|&v| v == 0));
                         }
                     }
@@ -633,36 +1015,115 @@ mod tests {
             first_piece += plant.prototypes[placement.prototype as usize].pieces.len() as u32;
             let asset = &composed.prototypes[placement.prototype as usize];
             let said = &report.prototypes[placement.prototype as usize];
-            let bounds = helio_vg_build::VgeoReader::parse(&asset.vgeo).expect("parses").header.asset.bounds;
+            let bounds = helio_vg_build::VgeoReader::parse(&asset.vgeo)
+                .expect("parses")
+                .header
+                .asset
+                .bounds;
             let scale = largest_scale(&placement.transform);
             let centre = apply(&placement.transform, [bounds[0], bounds[1], bounds[2]]);
-            assert_eq!(placement.sphere, [centre[0], centre[1], centre[2], bounds[3] * scale]);
+            assert_eq!(
+                placement.sphere,
+                [centre[0], centre[1], centre[2], bounds[3] * scale]
+            );
             assert!(placement.sphere[3] > 0.0);
             assert_eq!(placement.max_error, said.root_error * scale);
         }
         // The trunk and the branches hide sky from each other.
-        assert!(composed.placements[1..].iter().all(|p| p.sky != 0), "{:?}", composed.placements.iter().map(|p| p.sky).collect::<Vec<_>>());
+        assert!(
+            composed.placements[1..].iter().all(|p| p.sky != 0),
+            "{:?}",
+            composed
+                .placements
+                .iter()
+                .map(|p| p.sky)
+                .collect::<Vec<_>>()
+        );
         let look = &composed.mean_look;
-        assert!(report.mean_look && look.mean.albedo[3] > 0.0 && look.mean.albedo[3] < 1.0, "{look:?}");
-        assert!(look.mean.albedo[1] > 0.0 && look.mean.normal[3] > 0.0 && look.mean.normal[3] <= 1.0 && look.mean.views == [0; 4], "{look:?}");
-        assert!(look.profile.iter().all(|&p| (0.0..=1.0).contains(&p)) && look.profile.iter().any(|&p| p > 0.0), "{look:?}");
+        assert!(
+            report.mean_look && look.mean.albedo[3] > 0.0 && look.mean.albedo[3] < 1.0,
+            "{look:?}"
+        );
+        assert!(
+            look.mean.albedo[1] > 0.0
+                && look.mean.normal[3] > 0.0
+                && look.mean.normal[3] <= 1.0
+                && look.mean.views == [0; 4],
+            "{look:?}"
+        );
+        assert!(
+            look.profile.iter().all(|&p| (0.0..=1.0).contains(&p))
+                && look.profile.iter().any(|&p| p > 0.0),
+            "{look:?}"
+        );
         // A proxy exactly when the gate passed; nothing that failed is written.
-        assert_eq!(composed.proxy.is_some(), report.proxy.refused.is_none(), "{:?}", report.proxy);
+        assert_eq!(
+            composed.proxy.is_some(),
+            report.proxy.refused.is_none(),
+            "{:?}",
+            report.proxy
+        );
         assert!(!report.proxy.tries.is_empty() || report.proxy.refused.is_some());
         if let Some(proxy) = &composed.proxy {
-            assert!(report.proxy.tries.iter().any(|t| t.passed() && (t.pixels / proxy.pixels - 1.0).abs() < 1e-3), "{:?} at {} px", report.proxy, proxy.pixels);
-            assert_eq!((proxy.triangles, proxy.error, proxy.pixels), (report.proxy.triangles, report.proxy.error, report.proxy.pixels));
-            assert!(proxy.pixels > 0.0 && proxy.pixels <= coarse::GATE_MAX_PIXELS && proxy.triangles > 0 && proxy.triangles <= coarse::PROXY_TRIANGLES as u64);
+            assert!(
+                report
+                    .proxy
+                    .tries
+                    .iter()
+                    .any(|t| t.passed() && (t.pixels / proxy.pixels - 1.0).abs() < 1e-3),
+                "{:?} at {} px",
+                report.proxy,
+                proxy.pixels
+            );
+            assert_eq!(
+                (proxy.triangles, proxy.error, proxy.pixels),
+                (
+                    report.proxy.triangles,
+                    report.proxy.error,
+                    report.proxy.pixels
+                )
+            );
+            assert!(
+                proxy.pixels > 0.0
+                    && proxy.pixels <= coarse::GATE_MAX_PIXELS
+                    && proxy.triangles > 0
+                    && proxy.triangles <= coarse::PROXY_TRIANGLES as u64
+            );
             // Its error projects under half a pixel at the width it takes over at.
-            let radius = helio_clade_build::cook::from_asset(&plant, Vec::new()).0.sphere().1;
-            assert!(proxy.error * proxy.pixels / (2.0 * radius) <= coarse::PROXY_PIXEL_ERROR * 1.0001, "{} at {} px", proxy.error, proxy.pixels);
+            let radius = helio_clade_build::cook::from_asset(&plant, Vec::new())
+                .0
+                .sphere()
+                .1;
+            assert!(
+                proxy.error * proxy.pixels / (2.0 * radius) <= coarse::PROXY_PIXEL_ERROR * 1.0001,
+                "{} at {} px",
+                proxy.error,
+                proxy.pixels
+            );
             assert!(proxy.sky.iter().any(|&x| x != 0.0));
-            assert_eq!(proxy.content, proxy_content(plant.source_hash, plant.cook_revision));
-            assert!(composed.prototypes.iter().all(|p| p.content != proxy.content));
+            assert_eq!(
+                proxy.content,
+                proxy_content(plant.source_hash, plant.cook_revision)
+            );
+            assert!(
+                composed
+                    .prototypes
+                    .iter()
+                    .all(|p| p.content != proxy.content)
+            );
             let reader = helio_vg_build::VgeoReader::parse(&proxy.vgeo).expect("parses");
             for page in 0..reader.page_dir.len() as u32 {
-                for c in reader.page(page).expect("page").clusters().expect("clusters") {
-                    assert_eq!(c.flags & helio_vg_format::GpuCluster::FLAG_PARTS, 0, "a proxy's clusters carry no parts");
+                for c in reader
+                    .page(page)
+                    .expect("page")
+                    .clusters()
+                    .expect("clusters")
+                {
+                    assert_eq!(
+                        c.flags & helio_vg_format::GpuCluster::FLAG_PARTS,
+                        0,
+                        "a proxy's clusters carry no parts"
+                    );
                     assert!((c.counts_material >> 16) < plant.materials.len() as u32);
                 }
             }
@@ -672,7 +1133,11 @@ mod tests {
         assert_eq!(report.passed(), report.failures().is_empty());
         let bytes = composed.encode();
         assert_eq!(ComposedPlant::decode(&bytes).expect("reads back"), composed);
-        assert_eq!(cook(&plant).expect("cooks again").0.encode(), bytes, "deterministic");
+        assert_eq!(
+            cook(&plant).expect("cooks again").0.encode(),
+            bytes,
+            "deterministic"
+        );
     }
 
     /// A prototype of 1,200 leaves under 64 placements' rank offsets. Every cluster has a row of its
@@ -681,16 +1146,28 @@ mod tests {
     /// nearly every one of them holds a drawn leaf.
     #[test]
     fn at_one_leaf_in_nine_few_clusters_are_kept_and_none_with_a_drawn_leaf_is_lost() {
-        use helio_vg_format::composed::{cluster_survives, part_survives, ComposedHeader, TEMPORAL};
+        use helio_vg_format::composed::{
+            ComposedHeader, TEMPORAL, cluster_survives, part_survives,
+        };
         let mut src = bush();
         let pieces = (0..1200)
             .map(|i| {
-                let (x, y, z) = ((i % 12) as f32 * 0.08, (i / 12 % 10) as f32 * 0.08, (i / 120) as f32 * 0.08);
-                Piece { mesh: 2, transform: [[1.0, 0.0, 0.0, x], [0.0, 1.0, 0.0, y], [0.0, 0.0, 1.0, z]] }
+                let (x, y, z) = (
+                    (i % 12) as f32 * 0.08,
+                    (i / 12 % 10) as f32 * 0.08,
+                    (i / 120) as f32 * 0.08,
+                );
+                Piece {
+                    mesh: 2,
+                    transform: [[1.0, 0.0, 0.0, x], [0.0, 1.0, 0.0, y], [0.0, 0.0, 1.0, z]],
+                }
             })
             .collect();
         src.prototypes = vec![Prototype { pieces }];
-        src.placements = vec![Placement { prototype: 0, transform: IDENTITY }];
+        src.placements = vec![Placement {
+            prototype: 0,
+            transform: IDENTITY,
+        }];
         let plant = helio_clade_build::cook::cook_asset(&src, 3);
         let (composed, _) = cook(&plant).expect("cooks");
         let asset = &composed.prototypes[0];
@@ -702,10 +1179,18 @@ mod tests {
             for i in 0..view.header.cluster_count {
                 let cluster = view.cluster(i).expect("cluster");
                 let first = cluster.part_index() as usize;
-                let named: std::collections::BTreeSet<u8> = view.vertex_parts(i).expect("parts").into_iter().collect();
+                let named: std::collections::BTreeSet<u8> =
+                    view.vertex_parts(i).expect("parts").into_iter().collect();
                 if asset.parts[first].is_cluster() {
                     assert!(!named.contains(&0), "no vertex names the cluster's own row");
-                    clusters.push((cluster.self_error, asset.parts[first], named.iter().map(|&k| asset.parts[first + usize::from(k)]).collect()));
+                    clusters.push((
+                        cluster.self_error,
+                        asset.parts[first],
+                        named
+                            .iter()
+                            .map(|&k| asset.parts[first + usize::from(k)])
+                            .collect(),
+                    ));
                 }
             }
         }
@@ -718,16 +1203,36 @@ mod tests {
         let cot = 1.0 / 30f32.to_radians().tan();
         for distance in [5.0f32, 40.0, 80.0, 2000.0] {
             let (mut kept, mut wanted, mut all) = (0usize, 0usize, 0usize);
-            let m = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+            let m = [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ];
             for frame in 0..64u32 {
-                let header = ComposedHeader { tuning: Tuning::DEFAULT.to_gpu(), frame, flags: TEMPORAL, ..Default::default() };
+                let header = ComposedHeader {
+                    tuning: Tuning::DEFAULT.to_gpu(),
+                    frame,
+                    flags: TEMPORAL,
+                    ..Default::default()
+                };
                 let offset = placement_offset(frame * 1200);
                 // Looking along -z from `distance` in front of the leaves.
-                let vp = [[cot, 0.0, 0.0, 0.0], [0.0, cot, 0.0, 0.0], [0.0, 0.0, 0.0, -1.0], [0.0, 0.0, 0.1, distance]];
+                let vp = [
+                    [cot, 0.0, 0.0, 0.0],
+                    [0.0, cot, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, -1.0],
+                    [0.0, 0.0, 0.1, distance],
+                ];
                 for (_, row, parts) in &coarsest {
-                    let any = parts.iter().any(|p| part_survives(&header, offset, p, &m, &vp, height));
+                    let any = parts
+                        .iter()
+                        .any(|p| part_survives(&header, offset, p, &m, &vp, height));
                     let keeps = cluster_survives(&header, offset, row, &m, &vp, height);
-                    assert!(keeps || !any, "a cluster with a drawn leaf is dropped at {distance} m: {row:?}");
+                    assert!(
+                        keeps || !any,
+                        "a cluster with a drawn leaf is dropped at {distance} m: {row:?}"
+                    );
                     kept += usize::from(keeps);
                     wanted += usize::from(any);
                     all += 1;
@@ -735,8 +1240,14 @@ mod tests {
             }
             println!("{distance} m: {kept} of {all} clusters kept, {wanted} hold a drawn leaf");
             if distance > 1000.0 {
-                assert!(kept * 100 <= all * 30, "{kept} of {all} clusters kept at one leaf in nine");
-                assert!(kept * 100 <= wanted * 115, "{kept} kept, {wanted} hold a drawn leaf");
+                assert!(
+                    kept * 100 <= all * 30,
+                    "{kept} of {all} clusters kept at one leaf in nine"
+                );
+                assert!(
+                    kept * 100 <= wanted * 115,
+                    "{kept} kept, {wanted} hold a drawn leaf"
+                );
             }
         }
     }
@@ -747,11 +1258,33 @@ mod tests {
     #[test]
     fn the_pieces_draw_fewer_triangles_as_they_shrink_down_to_their_floor() {
         let t = Tuning::DEFAULT;
-        let levels = [PieceLevel { error: 0.0, triangles: 40, widen: 1.0 }, PieceLevel { error: 0.004, triangles: 8, widen: 1.0 }];
-        let kind = |foliage: bool, tube_radius: f32| PieceKind { radius: 0.05, tube_radius, needle: false, solid: !foliage, foliage, plant: PlantTuning::NONE };
+        let levels = [
+            PieceLevel {
+                error: 0.0,
+                triangles: 40,
+                widen: 1.0,
+            },
+            PieceLevel {
+                error: 0.004,
+                triangles: 8,
+                widen: 1.0,
+            },
+        ];
+        let kind = |foliage: bool, tube_radius: f32| PieceKind {
+            radius: 0.05,
+            tube_radius,
+            needle: false,
+            solid: !foliage,
+            foliage,
+            plant: PlantTuning::NONE,
+        };
         let leaf = kind(true, 0.0);
         assert_eq!(drawn_by_piece(&levels, &leaf, f32::INFINITY), 40.0);
-        assert!((drawn_by_piece(&levels, &leaf, 0.0) - 8.0 / f64::from(t.max_boost * t.max_boost)).abs() < 1e-6);
+        assert!(
+            (drawn_by_piece(&levels, &leaf, 0.0) - 8.0 / f64::from(t.max_boost * t.max_boost))
+                .abs()
+                < 1e-6
+        );
         let mut last = f64::MAX;
         for px in [4000.0f32, 400.0, 100.0, 40.0, 15.0, 5.0, 1.0, 0.1] {
             let drawn = drawn_by_piece(&levels, &leaf, px);
@@ -759,10 +1292,18 @@ mod tests {
             last = drawn;
         }
         let twig = kind(false, 0.004);
-        assert!((drawn_by_piece(&levels, &twig, 0.0) - 8.0 / f64::from(t.max_twig_widen)).abs() < 1e-6);
+        assert!(
+            (drawn_by_piece(&levels, &twig, 0.0) - 8.0 / f64::from(t.max_twig_widen)).abs() < 1e-6
+        );
         assert_eq!(drawn_by_piece(&levels, &twig, f32::INFINITY), 40.0);
         let limb = kind(false, 0.0);
-        assert_eq!((drawn_by_piece(&levels, &limb, 0.0), drawn_by_piece(&levels, &limb, f32::INFINITY)), (8.0, 40.0));
+        assert_eq!(
+            (
+                drawn_by_piece(&levels, &limb, 0.0),
+                drawn_by_piece(&levels, &limb, f32::INFINITY)
+            ),
+            (8.0, 40.0)
+        );
         assert_eq!(drawn_by_piece(&[], &limb, 1.0), 0.0);
     }
 
@@ -772,12 +1313,30 @@ mod tests {
     /// mirrored in x. Failed before: the mirrored leaf faced -z, and every tangent ran along y.
     #[test]
     fn a_mirrored_piece_keeps_its_front_face_and_tangents_follow_the_uvs() {
-        let mirrored: Affine = [[-1.0, 0.0, 0.0, -0.2], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+        let mirrored: Affine = [
+            [-1.0, 0.0, 0.0, -0.2],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ];
         let src = PlantSource {
             materials: materials(),
             meshes: vec![leaf(0.1)],
-            prototypes: vec![Prototype { pieces: vec![Piece { mesh: 0, transform: IDENTITY }, Piece { mesh: 0, transform: mirrored }] }],
-            placements: vec![Placement { prototype: 0, transform: IDENTITY }],
+            prototypes: vec![Prototype {
+                pieces: vec![
+                    Piece {
+                        mesh: 0,
+                        transform: IDENTITY,
+                    },
+                    Piece {
+                        mesh: 0,
+                        transform: mirrored,
+                    },
+                ],
+            }],
+            placements: vec![Placement {
+                prototype: 0,
+                transform: IDENTITY,
+            }],
         };
         let (composed, _) = cook(&helio_clade_build::cook::cook_asset(&src, 1)).expect("cooks");
         let asset = &composed.prototypes[0];
@@ -793,7 +1352,8 @@ mod tests {
                 let named = page.vertex_parts(cluster).expect("parts");
                 let attribute = |i: usize| {
                     let at = i * helio_vg_format::ATTR_STRIDE as usize;
-                    helio_vg_format::VertexAttr::decode(&decoded.attributes[at..]).expect("a record")
+                    helio_vg_format::VertexAttr::decode(&decoded.attributes[at..])
+                        .expect("a record")
                 };
                 for tri in &decoded.tris {
                     let [a, b, c] = tri.map(usize::from);
@@ -801,35 +1361,60 @@ mod tests {
                     if asset.parts[first + usize::from(named[a])].kind & KIND_FOLIAGE == 0 {
                         continue;
                     }
-                    let (p, uv) = ([a, b, c].map(|i| decoded.positions[i]), [a, b, c].map(|i| attribute(i).uv0));
+                    let (p, uv) = (
+                        [a, b, c].map(|i| decoded.positions[i]),
+                        [a, b, c].map(|i| attribute(i).uv0),
+                    );
                     let (e1, e2) = (sub(p[1], p[0]), sub(p[2], p[0]));
                     let face = e1[0] * e2[1] - e1[1] * e2[0];
                     if face.abs() < 1e-8 {
                         continue;
                     }
-                    assert!(face > 0.0, "a triangle faces away from its leaf's front: {p:?}");
-                    let (d1, d2) = ([uv[1][0] - uv[0][0], uv[1][1] - uv[0][1]], [uv[2][0] - uv[0][0], uv[2][1] - uv[0][1]]);
+                    assert!(
+                        face > 0.0,
+                        "a triangle faces away from its leaf's front: {p:?}"
+                    );
+                    let (d1, d2) = (
+                        [uv[1][0] - uv[0][0], uv[1][1] - uv[0][1]],
+                        [uv[2][0] - uv[0][0], uv[2][1] - uv[0][1]],
+                    );
                     let det = d1[0] * d2[1] - d1[1] * d2[0];
                     // A triangle of no uv area has no direction of u to hold a tangent against.
                     if det.abs() < 1e-6 {
                         continue;
                     }
-                    let along_u = normalized(std::array::from_fn(|k| (e1[k] * d2[1] - e2[k] * d1[1]) / det));
-                    let along_v = normalized(std::array::from_fn(|k| (e2[k] * d1[0] - e1[k] * d2[0]) / det));
+                    let along_u = normalized(std::array::from_fn(|k| {
+                        (e1[k] * d2[1] - e2[k] * d1[1]) / det
+                    }));
+                    let along_v = normalized(std::array::from_fn(|k| {
+                        (e2[k] * d1[0] - e1[k] * d2[0]) / det
+                    }));
                     for i in [a, b, c] {
                         let at = attribute(i);
                         let (n, t) = (at.normal, at.tangent);
                         assert!(n[2] > 0.99, "{n:?}");
-                        assert!(dot(t, along_u) > 0.95, "the tangent {t:?} is not along u {along_u:?}");
-                        let bitangent: [f32; 3] = std::array::from_fn(|k| (n[(k + 1) % 3] * t[(k + 2) % 3] - n[(k + 2) % 3] * t[(k + 1) % 3]) * at.bitangent_sign);
-                        assert!(dot(bitangent, along_v) < -0.95, "the bitangent {bitangent:?} does not point up the image");
+                        assert!(
+                            dot(t, along_u) > 0.95,
+                            "the tangent {t:?} is not along u {along_u:?}"
+                        );
+                        let bitangent: [f32; 3] = std::array::from_fn(|k| {
+                            (n[(k + 1) % 3] * t[(k + 2) % 3] - n[(k + 2) % 3] * t[(k + 1) % 3])
+                                * at.bitangent_sign
+                        });
+                        assert!(
+                            dot(bitangent, along_v) < -0.95,
+                            "the bitangent {bitangent:?} does not point up the image"
+                        );
                     }
                     seen += 1;
                     left += u32::from(p[0][0] < -0.05);
                 }
             }
         }
-        assert!(left > 0 && seen > left, "both the leaf and its mirror image are in the asset: {left} of {seen}");
+        assert!(
+            left > 0 && seen > left,
+            "both the leaf and its mirror image are in the asset: {left} of {seen}"
+        );
     }
 
     /// The inverse of an affine transform (rows of 3x4).
@@ -846,7 +1431,11 @@ mod tests {
 
     #[test]
     fn the_inverse_undoes_a_placement() {
-        let m: Affine = [[0.0, -2.0, 0.0, 3.0], [2.0, 0.0, 0.0, -1.0], [0.0, 0.0, 2.0, 0.5]];
+        let m: Affine = [
+            [0.0, -2.0, 0.0, 3.0],
+            [2.0, 0.0, 0.0, -1.0],
+            [0.0, 0.0, 2.0, 0.5],
+        ];
         let p = [0.3, -0.7, 1.1];
         let back = apply(&inverse(&m), apply(&m, p));
         assert!((0..3).all(|k| (back[k] - p[k]).abs() < 1e-5), "{back:?}");
@@ -856,20 +1445,45 @@ mod tests {
     /// 60 degrees) at four distances and two pixel errors.
     fn print_cut(name: &str, composed: &ComposedPlant) {
         let scale = 1440.0 / (2.0 * 30f32.to_radians().tan());
-        let readers: Vec<helio_vg_build::VgeoReader<'_>> = composed.prototypes.iter().map(|p| helio_vg_build::VgeoReader::parse(&p.vgeo).expect("parses")).collect();
-        println!("{name}: root clusters {:?}", composed.prototypes.iter().map(|p| p.root_clusters).collect::<Vec<_>>());
-        let centre: [f32; 3] = std::array::from_fn(|k| composed.placements.iter().map(|p| p.sphere[k]).sum::<f32>() / composed.placements.len().max(1) as f32);
+        let readers: Vec<helio_vg_build::VgeoReader<'_>> = composed
+            .prototypes
+            .iter()
+            .map(|p| helio_vg_build::VgeoReader::parse(&p.vgeo).expect("parses"))
+            .collect();
+        println!(
+            "{name}: root clusters {:?}",
+            composed
+                .prototypes
+                .iter()
+                .map(|p| p.root_clusters)
+                .collect::<Vec<_>>()
+        );
+        let centre: [f32; 3] = std::array::from_fn(|k| {
+            composed.placements.iter().map(|p| p.sphere[k]).sum::<f32>()
+                / composed.placements.len().max(1) as f32
+        });
         for tau in [0.5f32, 8.0] {
             for distance in [15.0f32, 30.0, 60.0, 120.0] {
                 let eye = [centre[0] + distance, centre[1], centre[2]];
                 let (mut clusters, mut triangles) = (0u64, 0u64);
                 for placement in &composed.placements {
-                    let projection = helio_vg_build::Projection { eye: apply(&inverse(&placement.transform), eye), scale };
-                    let selected = readers[placement.prototype as usize].select_clusters(tau, &projection).expect("selects");
+                    let projection = helio_vg_build::Projection {
+                        eye: apply(&inverse(&placement.transform), eye),
+                        scale,
+                    };
+                    let selected = readers[placement.prototype as usize]
+                        .select_clusters(tau, &projection)
+                        .expect("selects");
                     clusters += selected.len() as u64;
-                    triangles += selected.iter().map(|s| u64::from(s.cluster.tri_count())).sum::<u64>();
+                    triangles += selected
+                        .iter()
+                        .map(|s| u64::from(s.cluster.tri_count()))
+                        .sum::<u64>();
                 }
-                println!("  {tau} px at {distance:>3} m: {clusters:>7} clusters, {triangles:>8} triangles, {:.0} a cluster", triangles as f64 / clusters.max(1) as f64);
+                println!(
+                    "  {tau} px at {distance:>3} m: {clusters:>7} clusters, {triangles:>8} triangles, {:.0} a cluster",
+                    triangles as f64 / clusters.max(1) as f64
+                );
             }
         }
     }
@@ -884,9 +1498,13 @@ mod tests {
             eprintln!("CLADE_COOKED is not set");
             return;
         };
-        let before = ComposedPlant::decode(&std::fs::read(path.with_extension("cladevg")).expect("reads the composed file")).expect("decodes it");
+        let before = ComposedPlant::decode(
+            &std::fs::read(path.with_extension("cladevg")).expect("reads the composed file"),
+        )
+        .expect("decodes it");
         print_cut("on disk", &before);
-        let plant = Clade::decode(&std::fs::read(&path).expect("reads the plant")).expect("decodes it");
+        let plant =
+            Clade::decode(&std::fs::read(&path).expect("reads the plant")).expect("decodes it");
         let (after, report) = cook(&plant).expect("cooks");
         print_cut("now", &after);
         for line in report.lines(64) {
@@ -908,7 +1526,8 @@ mod tests {
         let bytes = std::fs::read(&path).expect("reads the source");
         let source = helio_clade_format::source::PlantSource::decode(&bytes).expect("decodes");
         let started = std::time::Instant::now();
-        let plant = helio_clade_build::cook::cook_asset(&source, helio_clade_format::fnv1a64(&bytes));
+        let plant =
+            helio_clade_build::cook::cook_asset(&source, helio_clade_format::fnv1a64(&bytes));
         let cooked = started.elapsed();
         let started = std::time::Instant::now();
         let (composed, report) = cook(&plant).expect("cooks");
@@ -919,37 +1538,76 @@ mod tests {
             started.elapsed().as_secs_f32(),
             composed.prototypes.len(),
             composed.placements.len(),
-            composed.prototypes.iter().map(|p| p.parts.len()).sum::<usize>(),
+            composed
+                .prototypes
+                .iter()
+                .map(|p| p.parts.len())
+                .sum::<usize>(),
             composed.prototypes.iter().map(|p| p.triangles).sum::<u64>(),
             encoded.len() as f64 / 1e6
         );
         for (i, p) in composed.prototypes.iter().enumerate() {
-            println!("  prototype {i}: {} part rows, {} triangles, {} root clusters, vgeo {:.2} MB", p.parts.len(), p.triangles, p.root_clusters, p.vgeo.len() as f64 / 1e6);
+            println!(
+                "  prototype {i}: {} part rows, {} triangles, {} root clusters, vgeo {:.2} MB",
+                p.parts.len(),
+                p.triangles,
+                p.root_clusters,
+                p.vgeo.len() as f64 / 1e6
+            );
         }
         for line in report.lines(64) {
             println!("{line}");
         }
-        let radius = helio_clade_build::cook::from_asset(&plant, Vec::new()).0.sphere();
+        let radius = helio_clade_build::cook::from_asset(&plant, Vec::new())
+            .0
+            .sphere();
         let scale = 1440.0 / (2.0 * 30f32.to_radians().tan());
-        let readers: Vec<helio_vg_build::VgeoReader<'_>> = composed.prototypes.iter().map(|p| helio_vg_build::VgeoReader::parse(&p.vgeo).expect("parses")).collect();
-        let proxy = composed.proxy.as_ref().map(|p| helio_vg_build::VgeoReader::parse(&p.vgeo).expect("parses"));
+        let readers: Vec<helio_vg_build::VgeoReader<'_>> = composed
+            .prototypes
+            .iter()
+            .map(|p| helio_vg_build::VgeoReader::parse(&p.vgeo).expect("parses"))
+            .collect();
+        let proxy = composed
+            .proxy
+            .as_ref()
+            .map(|p| helio_vg_build::VgeoReader::parse(&p.vgeo).expect("parses"));
         for distance in [15.0f32, 30.0, 60.0, 120.0] {
             let eye = [radius.0[0] + distance, radius.0[1], radius.0[2]];
             let (mut clusters, mut triangles) = (0u64, 0u64);
             for placement in &composed.placements {
                 let local = apply(&inverse(&placement.transform), eye);
-                let selected = readers[placement.prototype as usize].select_clusters(1.0, &helio_vg_build::Projection { eye: local, scale }).expect("selects");
+                let selected = readers[placement.prototype as usize]
+                    .select_clusters(1.0, &helio_vg_build::Projection { eye: local, scale })
+                    .expect("selects");
                 clusters += selected.len() as u64;
-                triangles += selected.iter().map(|s| u64::from(s.cluster.tri_count())).sum::<u64>();
+                triangles += selected
+                    .iter()
+                    .map(|s| u64::from(s.cluster.tri_count()))
+                    .sum::<u64>();
             }
             let as_proxy = proxy.as_ref().map(|reader| {
-                let selected = reader.select_clusters(1.0, &helio_vg_build::Projection { eye, scale }).expect("selects");
-                (selected.len(), selected.iter().map(|s| u64::from(s.cluster.tri_count())).sum::<u64>())
+                let selected = reader
+                    .select_clusters(1.0, &helio_vg_build::Projection { eye, scale })
+                    .expect("selects");
+                (
+                    selected.len(),
+                    selected
+                        .iter()
+                        .map(|s| u64::from(s.cluster.tri_count()))
+                        .sum::<u64>(),
+                )
             });
             let width = 2.0 * radius.1 * scale / distance;
-            println!("  cut at {distance} m ({width:.0} px wide): placements {clusters} clusters, {triangles} triangles; proxy {as_proxy:?}");
+            println!(
+                "  cut at {distance} m ({width:.0} px wide): placements {clusters} clusters, {triangles} triangles; proxy {as_proxy:?}"
+            );
         }
-        assert_eq!(ComposedPlant::decode(&encoded).expect("reads back").encode(), encoded);
+        assert_eq!(
+            ComposedPlant::decode(&encoded)
+                .expect("reads back")
+                .encode(),
+            encoded
+        );
         if let Some(out) = std::env::var_os("CLADE_OUT") {
             std::fs::write(out, &encoded).expect("writes");
         }

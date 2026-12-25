@@ -400,7 +400,10 @@ impl PageScheduler {
             self.evict(page, frame, &mut victims);
             out.evicted.push(page);
         }
-        debug_assert!(self.resident <= limit, "only roots and their dependents are kept");
+        debug_assert!(
+            self.resident <= limit,
+            "only roots and their dependents are kept"
+        );
         self.close_gaps(limit, &mut out);
         out
     }
@@ -697,9 +700,15 @@ mod tests {
         s.want(7, 3, 11);
         let pages = |up: Vec<Upload<()>>| up.iter().map(|u| u.page).collect::<Vec<_>>();
         assert_eq!(pages(s.plan(12, 2, 2, ready)), vec![6, 7]);
-        assert_eq!((s.stats().waiting_pages, s.stats().waiting_class), (1, Some(1)));
+        assert_eq!(
+            (s.stats().waiting_pages, s.stats().waiting_class),
+            (1, Some(1))
+        );
         assert_eq!(pages(s.plan(13, 2, 2, ready)), vec![5]);
-        assert_eq!((s.stats().waiting_pages, s.stats().waiting_class), (0, None));
+        assert_eq!(
+            (s.stats().waiting_pages, s.stats().waiting_class),
+            (0, None)
+        );
     }
 
     /// A pool made smaller keeps its roots and what is wanted most, every page it keeps with its
@@ -719,11 +728,17 @@ mod tests {
         let before: HashMap<u32, u32> = (0..16).map(|p| (p, s.slot_of(p).unwrap())).collect();
         let shrink = s.set_limit(9, 2);
         assert_eq!(shrink.evicted.len(), 7);
-        assert!(shrink.evicted.iter().all(|&p| p >= 8), "{:?}", shrink.evicted);
+        assert!(
+            shrink.evicted.iter().all(|&p| p >= 8),
+            "{:?}",
+            shrink.evicted
+        );
         assert_eq!((s.stats().resident_pages, s.slot_capacity()), (9, 9));
         let mut used = HashSet::new();
         for page in 0..16 {
-            let Some(slot) = s.slot_of(page) else { continue };
+            let Some(slot) = s.slot_of(page) else {
+                continue;
+            };
             assert!(slot < 9 && used.insert(slot), "page {page} in slot {slot}");
             match shrink.moved.iter().find(|m| m.0 == page) {
                 Some(&(_, from, to)) => assert_eq!((from, to), (before[&page], slot)),
@@ -732,7 +747,10 @@ mod tests {
         }
         assert!((0..8).all(|p| s.is_resident(p)));
         let larger = s.set_limit(12, 3);
-        assert_eq!((larger.capacity, larger.evicted.len(), larger.moved.len()), (9, 0, 0));
+        assert_eq!(
+            (larger.capacity, larger.evicted.len(), larger.moved.len()),
+            (9, 0, 0)
+        );
         for page in 1..16 {
             s.want(page, if page < 8 { 9 } else { 2 }, 3);
         }
@@ -768,7 +786,10 @@ mod tests {
         assert_eq!(up[0].evicted, Some(1));
         // Both in use and no worse than what is asked: the request waits.
         s.want(4, 1, 6);
-        assert!(s.plan(6, 8, 8, |_| -> Fetch<()> { panic!("read a page with no place to go") })
+        assert!(s
+            .plan(6, 8, 8, |_| -> Fetch<()> {
+                panic!("read a page with no place to go")
+            })
             .is_empty());
         s.want(4, 1, 20);
         assert_eq!(s.plan(20, 8, 8, ready).len(), 1);
@@ -900,7 +921,10 @@ mod tests {
         }
         let before: Vec<u32> = (37..40).map(|p| s.slot_of(p).unwrap()).collect();
         let shrink = s.give_back().expect("most slots are empty");
-        assert_eq!((shrink.capacity, s.slot_capacity(), s.slot_limit()), (5, 5, 64));
+        assert_eq!(
+            (shrink.capacity, s.slot_capacity(), s.slot_limit()),
+            (5, 5, 64)
+        );
         for (page, old) in (37..40).zip(before) {
             let now = s.slot_of(page).unwrap();
             assert!(now < 5);
@@ -910,7 +934,11 @@ mod tests {
             let slots: HashSet<u32> = pages.iter().map(|&p| s.slot_of(p).unwrap()).collect();
             slots.len()
         };
-        assert_eq!(slots(&s, (37..40).collect()), 3, "no two pages share a slot");
+        assert_eq!(
+            slots(&s, (37..40).collect()),
+            3,
+            "no two pages share a slot"
+        );
         // The slots left are handed out once each, then the pool grows again.
         for p in 50..60 {
             s.want(p, 1, 2);
@@ -977,7 +1005,11 @@ mod tests {
         );
         assert_eq!((held(&s, &near), held(&s, &far)), (300, 212));
         assert_eq!(done, Some(18), "300 pages at 16 a frame");
-        assert_eq!(s.stats().evictions, 300, "each near page took one far page's place, once");
+        assert_eq!(
+            s.stats().evictions,
+            300,
+            "each near page took one far page's place, once"
+        );
         assert_eq!(s.stats().waiting_class, Some(2));
     }
 }

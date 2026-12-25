@@ -10,8 +10,12 @@ mod common;
 
 use common::*;
 use glam::{Mat3, Mat4, Quat, Vec2, Vec3, Vec4};
-use helio_pass_vg_shade::{cpu_ref, VgShade, VgShadeGlobals, VgShadeInputs, VgShadeTargets, VgVisibleCluster};
-use helio_vg_format::composed::{part_placed, part_rank, ComposedHeader, ComposedPart, ROW_PARTS_WORD, ROW_RANK_WORD};
+use helio_pass_vg_shade::{
+    cpu_ref, VgShade, VgShadeGlobals, VgShadeInputs, VgShadeTargets, VgVisibleCluster,
+};
+use helio_vg_format::composed::{
+    part_placed, part_rank, ComposedHeader, ComposedPart, ROW_PARTS_WORD, ROW_RANK_WORD,
+};
 use helio_vg_format::{vis_pack, GpuVgInstance, INST_COMPOSED, INST_PUBLISHED};
 use wgpu::util::DeviceExt;
 
@@ -25,7 +29,11 @@ fn an_enlarged_part_keeps_exact_motion_and_normals() {
     let Some(gpu) = gpu() else { return };
     let device = &gpu.device;
     let init = |label: &str, data: &[u8], usage: wgpu::BufferUsages| {
-        device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents: data, usage })
+        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some(label),
+            contents: data,
+            usage,
+        })
     };
     let storage = wgpu::BufferUsages::STORAGE;
     let (w, h) = (N as f32, N as f32);
@@ -36,11 +44,28 @@ fn an_enlarged_part_keeps_exact_motion_and_normals() {
     let proj = helio_core::depth::perspective(60f32.to_radians(), 1.0, 0.1);
     let vp = proj * view;
     let prev_vp = proj * Mat4::from_translation(Vec3::new(0.03, -0.02, 0.0));
-    let cam = helio_core::GpuCameraUniforms::new(view, proj, Vec3::ZERO, 0.1, 100.0, 0, [0.0; 2], prev_vp);
+    let cam = helio_core::GpuCameraUniforms::new(
+        view,
+        proj,
+        Vec3::ZERO,
+        0.1,
+        100.0,
+        0,
+        [0.0; 2],
+        prev_vp,
+    );
     let camera = init("camera", bytemuck::cast_slice(&[cam, cam]), storage);
     let rotation = Quat::from_euler(glam::EulerRot::XYZ, 0.2, -0.3, 0.4);
-    let transform = Mat4::from_scale_rotation_translation(Vec3::splat(1.2), rotation, Vec3::new(0.1, -0.05, -3.0));
-    let prev_transform = Mat4::from_scale_rotation_translation(Vec3::splat(1.2), rotation, Vec3::new(0.17, -0.11, -3.05));
+    let transform = Mat4::from_scale_rotation_translation(
+        Vec3::splat(1.2),
+        rotation,
+        Vec3::new(0.1, -0.05, -3.0),
+    );
+    let prev_transform = Mat4::from_scale_rotation_translation(
+        Vec3::splat(1.2),
+        rotation,
+        Vec3::new(0.17, -0.11, -3.05),
+    );
 
     // ── the part: small enough on screen to be thinned, and kept by its rank ──
     let axis = Vec3::new(0.6, 0.0, 0.8);
@@ -61,8 +86,15 @@ fn an_enlarged_part_keeps_exact_motion_and_normals() {
     };
     // Rank 0: drawn at any density.
     let offset = part_rank(part.piece, 0).wrapping_neg();
-    let placed = part_placed(&header, offset, &part, &transform.to_cols_array_2d(), &vp.to_cols_array_2d(), h)
-        .expect("a part of rank 0 is drawn");
+    let placed = part_placed(
+        &header,
+        offset,
+        &part,
+        &transform.to_cols_array_2d(),
+        &vp.to_cols_array_2d(),
+        h,
+    )
+    .expect("a part of rank 0 is drawn");
     let enlarge = Mat4::from_cols_array_2d(&[
         [placed[0][0], placed[1][0], placed[2][0], 0.0],
         [placed[0][1], placed[1][1], placed[2][1], 0.0],
@@ -71,7 +103,10 @@ fn an_enlarged_part_keeps_exact_motion_and_normals() {
     ]);
     let across = enlarge.transform_vector3(Vec3::Y).length();
     let along = enlarge.transform_vector3(axis).length();
-    assert!(across > 1.2 && (along - 1.0).abs() < 1e-3, "the part must be enlarged across its axis: {across} / {along}");
+    assert!(
+        across > 1.2 && (along - 1.0).abs() < 1e-3,
+        "the part must be enlarged across its axis: {across} / {along}"
+    );
 
     // ── one cluster holding the part (its rows: the cluster's own, the part's) ──
     let positions = [[-0.45, -0.45, 0.1], [0.5, -0.4, -0.1], [0.0, 0.55, 0.05]];
@@ -86,7 +121,10 @@ fn an_enlarged_part_keeps_exact_motion_and_normals() {
         }],
         &[Some((0, vec![1, 1, 1]))],
     );
-    let vertices: Vec<Vec3> = page.decoded[0].iter().map(|p| Vec3::from_array(*p)).collect();
+    let vertices: Vec<Vec3> = page.decoded[0]
+        .iter()
+        .map(|p| Vec3::from_array(*p))
+        .collect();
     let mut table = bytemuck::bytes_of(&header).to_vec();
     table.extend_from_slice(bytemuck::bytes_of(&ComposedPart::cluster(&[part])));
     table.extend_from_slice(bytemuck::bytes_of(&part));
@@ -105,11 +143,27 @@ fn an_enlarged_part_keeps_exact_motion_and_normals() {
     let asset_quant = init("asset_quant", bytemuck::bytes_of(&page.quant), storage);
     let instances = init(
         "instances",
-        bytemuck::bytes_of(&GpuVgInstance { asset_slot: 0, flags: 1 | INST_COMPOSED | INST_PUBLISHED, lod_error_scale: 1.0, object_row: 0 }),
+        bytemuck::bytes_of(&GpuVgInstance {
+            asset_slot: 0,
+            flags: 1 | INST_COMPOSED | INST_PUBLISHED,
+            lod_error_scale: 1.0,
+            object_row: 0,
+        }),
         storage,
     );
-    let visible = init("visible", bytemuck::bytes_of(&VgVisibleCluster { instance: 0, cluster_slot: page.slots[0] }), storage);
-    let materials = init("materials", bytemuck::cast_slice(&material([0.8, 0.4, 0.2, 1.0], 0)), storage);
+    let visible = init(
+        "visible",
+        bytemuck::bytes_of(&VgVisibleCluster {
+            instance: 0,
+            cluster_slot: page.slots[0],
+        }),
+        storage,
+    );
+    let materials = init(
+        "materials",
+        bytemuck::cast_slice(&material([0.8, 0.4, 0.2, 1.0], 0)),
+        storage,
+    );
     let mut spaces = vec![0f32; 256 * 16];
     spaces[..16].copy_from_slice(&Mat4::IDENTITY.to_cols_array());
     let coordinate_spaces = init("spaces", bytemuck::cast_slice(&spaces), storage);
@@ -117,7 +171,11 @@ fn an_enlarged_part_keeps_exact_motion_and_normals() {
     let binding = helio_mats::MaterialBindingConfig::for_device(device);
     let mut fallback = [0u32; 88];
     fallback[87] = (-1.0f32).to_bits();
-    let material_textures = init("material textures", bytemuck::cast_slice(&fallback), storage);
+    let material_textures = init(
+        "material textures",
+        bytemuck::cast_slice(&fallback),
+        storage,
+    );
     let white = texture(
         device,
         "white",
@@ -150,7 +208,11 @@ fn an_enlarged_part_keeps_exact_motion_and_normals() {
             let pixel = Vec2::new(x as f32 + 0.5, y as f32 + 0.5);
             let ndc = cpu_ref::pixel_ndc(pixel, size);
             let p = inv * Vec4::new(ndc.x, ndc.y, 0.5, 1.0);
-            let Some(b) = cpu_ref::bary_from_ray(world, Vec3::ZERO, (p.truncate() / p.w).normalize()) else { continue };
+            let Some(b) =
+                cpu_ref::bary_from_ray(world, Vec3::ZERO, (p.truncate() / p.w).normalize())
+            else {
+                continue;
+            };
             if b.iter().any(|v| *v < 1e-3) {
                 continue;
             }
@@ -165,7 +227,10 @@ fn an_enlarged_part_keeps_exact_motion_and_normals() {
     }
     let covered = motion.iter().flatten().count();
     assert!(covered > 100, "the part covers only {covered} pixels");
-    assert!(motion.iter().flatten().all(|m| m.length() > 0.5), "the part must move on screen");
+    assert!(
+        motion.iter().flatten().all(|m| m.length() > 0.5),
+        "the part must move on screen"
+    );
 
     let hw_vis_tex = texture(
         device,
@@ -179,7 +244,12 @@ fn an_enlarged_part_keeps_exact_motion_and_normals() {
 
     use wgpu::TextureFormat as F;
     let target = |label: &str, format| {
-        texture(device, label, format, wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC)
+        texture(
+            device,
+            label,
+            format,
+            wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
+        )
     };
     let albedo = target("albedo", F::Rgba8Unorm);
     let normal_tex = target("normal", F::Rgba16Float);
@@ -195,11 +265,22 @@ fn an_enlarged_part_keeps_exact_motion_and_normals() {
     let extra = target("extra", F::Rgba16Float);
     let velocity = target("velocity", F::Rgba16Float);
     let v = |t: &wgpu::Texture| t.create_view(&Default::default());
-    let (albedo_v, normal_v, orm_v, emissive_v, surface_v, sss_v, extra_v, velocity_v) =
-        (v(&albedo), v(&normal_tex), v(&orm), v(&emissive), v(&surface_tag), v(&sss), v(&extra), v(&velocity));
+    let (albedo_v, normal_v, orm_v, emissive_v, surface_v, sss_v, extra_v, velocity_v) = (
+        v(&albedo),
+        v(&normal_tex),
+        v(&orm),
+        v(&emissive),
+        v(&surface_tag),
+        v(&sss),
+        v(&extra),
+        v(&velocity),
+    );
     let hw_vis_v = v(&hw_vis_tex);
     let depth_view = |t: &wgpu::Texture| {
-        t.create_view(&wgpu::TextureViewDescriptor { aspect: wgpu::TextureAspect::DepthOnly, ..Default::default() })
+        t.create_view(&wgpu::TextureViewDescriptor {
+            aspect: wgpu::TextureAspect::DepthOnly,
+            ..Default::default()
+        })
     };
     let (hw_depth_v, scene_depth_v) = (depth_view(&hw_depth_tex), depth_view(&scene_depth_tex));
 
@@ -252,7 +333,11 @@ fn an_enlarged_part_keeps_exact_motion_and_normals() {
             velocity: &velocity_v,
             depth: &scene_depth_v,
         },
-        &VgShadeGlobals { screen_width: w, screen_height: h, ..Default::default() },
+        &VgShadeGlobals {
+            screen_width: w,
+            screen_height: h,
+            ..Default::default()
+        },
     );
     gpu.queue.submit([encoder.finish()]);
 
@@ -272,6 +357,9 @@ fn an_enlarged_part_keeps_exact_motion_and_normals() {
         worst_normal = worst_normal.max((Vec3::new(n[0], n[1], n[2]) - normal).length());
     }
     eprintln!("{covered} pixels, across {across:.3}: worst motion error {worst_motion} px, worst normal error {worst_normal}");
-    assert!(worst_motion < 0.01, "a motion vector is off by {worst_motion} px");
+    assert!(
+        worst_motion < 0.01,
+        "a motion vector is off by {worst_motion} px"
+    );
     assert!(worst_normal < 0.01, "a normal is off by {worst_normal}");
 }

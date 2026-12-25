@@ -22,7 +22,8 @@ fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
     let limits = adapter.limits();
     pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         required_limits: wgpu::Limits {
-            max_storage_buffers_per_shader_stage: limits.max_storage_buffers_per_shader_stage.min(16),
+            max_storage_buffers_per_shader_stage:
+                limits.max_storage_buffers_per_shader_stage.min(16),
             max_storage_buffer_binding_size: limits.max_storage_buffer_binding_size,
             max_buffer_size: limits.max_buffer_size,
             ..wgpu::Limits::default()
@@ -32,7 +33,13 @@ fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
     .ok()
 }
 
-fn read_words(device: &wgpu::Device, queue: &wgpu::Queue, src: &wgpu::Buffer, offset: u64, len: u64) -> Vec<u32> {
+fn read_words(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    src: &wgpu::Buffer,
+    offset: u64,
+    len: u64,
+) -> Vec<u32> {
     let staging = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
         size: len,
@@ -42,8 +49,12 @@ fn read_words(device: &wgpu::Device, queue: &wgpu::Queue, src: &wgpu::Buffer, of
     let mut enc = device.create_command_encoder(&Default::default());
     enc.copy_buffer_to_buffer(src, offset, &staging, 0, len);
     queue.submit(Some(enc.finish()));
-    staging.slice(..).map_async(wgpu::MapMode::Read, |r| r.expect("map"));
-    device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+    staging
+        .slice(..)
+        .map_async(wgpu::MapMode::Read, |r| r.expect("map"));
+    device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .expect("poll");
     let out = bytemuck::cast_slice(&staging.slice(..).get_mapped_range().expect("range")).to_vec();
     staging.unmap();
     out
@@ -61,7 +72,10 @@ impl VgeoSource for Lattice {
         // Every node says whose it is, in its last word too.
         let mut nodes = self.0.hierarchy()?;
         for (i, n) in nodes.iter_mut().enumerate() {
-            n.boxes = [GpuNodeBox { center: self.1.origin, half: [i as f32; 3] }; NODE_FANOUT];
+            n.boxes = [GpuNodeBox {
+                center: self.1.origin,
+                half: [i as f32; 3],
+            }; NODE_FANOUT];
         }
         Ok(nodes)
     }
@@ -86,7 +100,10 @@ fn lattice(content: u64) -> Arc<Lattice> {
     let c = content as f32;
     Arc::new(Lattice(
         FakeSource::new(content, 4, 1),
-        GpuAssetQuant { origin: [c, -2.0 * c, 0.5 * c], step: 1.0e-4 * (1.0 + c) },
+        GpuAssetQuant {
+            origin: [c, -2.0 * c, 0.5 * c],
+            step: 1.0e-4 * (1.0 + c),
+        },
     ))
 }
 
@@ -96,27 +113,65 @@ fn every_live_slot_keeps_its_own_lattice_and_hierarchy_across_reuse_and_growth()
         eprintln!("no wgpu adapter; skipping");
         return;
     };
-    let mut store = VgAssetStore::new(&device, &queue, VgStreamConfig { budget_mb: 64, ..Default::default() });
+    let mut store = VgAssetStore::new(
+        &device,
+        &queue,
+        VgStreamConfig {
+            budget_mb: 64,
+            ..Default::default()
+        },
+    );
     let mut live: Vec<(u64, VgAssetHandle)> = Vec::new();
     let check = |store: &VgAssetStore, live: &[(u64, VgAssetHandle)], step: &str| {
-        let slots = live.iter().map(|(_, h)| h.slot()).max().map_or(0, |s| s + 1);
-        let quant = read_words(&device, &queue, store.buffer(VgBuffer::AssetQuant), 0, u64::from(slots) * 16);
+        let slots = live
+            .iter()
+            .map(|(_, h)| h.slot())
+            .max()
+            .map_or(0, |s| s + 1);
+        let quant = read_words(
+            &device,
+            &queue,
+            store.buffer(VgBuffer::AssetQuant),
+            0,
+            u64::from(slots) * 16,
+        );
         for &(content, handle) in live {
             let want = lattice(content).1;
             let row = &quant[handle.slot() as usize * 4..handle.slot() as usize * 4 + 4];
-            let got = [f32::from_bits(row[0]), f32::from_bits(row[1]), f32::from_bits(row[2]), f32::from_bits(row[3])];
+            let got = [
+                f32::from_bits(row[0]),
+                f32::from_bits(row[1]),
+                f32::from_bits(row[2]),
+                f32::from_bits(row[3]),
+            ];
             assert_eq!(
                 got,
                 [want.origin[0], want.origin[1], want.origin[2], want.step],
                 "{step}: asset {content} in slot {} reads another lattice",
                 handle.slot()
             );
-            let bases = read_words(&device, &queue, store.buffer(VgBuffer::AssetBases), u64::from(handle.slot()) * 16, 16);
+            let bases = read_words(
+                &device,
+                &queue,
+                store.buffer(VgBuffer::AssetBases),
+                u64::from(handle.slot()) * 16,
+                16,
+            );
             let nodes = lattice(content).hierarchy().unwrap();
             let bytes = std::mem::size_of_val(nodes.as_slice()) as u64;
             let stride = std::mem::size_of::<GpuHierarchyNode>() as u64;
-            let got = read_words(&device, &queue, store.buffer(VgBuffer::Hierarchy), u64::from(bases[0]) * stride, bytes);
-            assert_eq!(got, bytemuck::cast_slice::<_, u32>(&nodes), "{step}: asset {content} reads another hierarchy");
+            let got = read_words(
+                &device,
+                &queue,
+                store.buffer(VgBuffer::Hierarchy),
+                u64::from(bases[0]) * stride,
+                bytes,
+            );
+            assert_eq!(
+                got,
+                bytemuck::cast_slice::<_, u32>(&nodes),
+                "{step}: asset {content} reads another hierarchy"
+            );
         }
     };
 
@@ -143,7 +198,10 @@ fn every_live_slot_keeps_its_own_lattice_and_hierarchy_across_reuse_and_growth()
     check(&store, &live, "after growth");
     // Released assets registered again (the layer toggled off and on) land on whatever is free.
     for content in [7u64, 2, 11] {
-        live.push((content, store.register(lattice(content)).expect("register again")));
+        live.push((
+            content,
+            store.register(lattice(content)).expect("register again"),
+        ));
     }
     check(&store, &live, "registered again");
 }
@@ -166,12 +224,17 @@ fn the_page_pool_shrinks_when_its_assets_are_released() {
     };
     let mut store = VgAssetStore::new(&device, &queue, config);
     let source = |i: u32| FakeSource::new(u64::from(i) + 1, PAGES, PAGES);
-    let handles: Vec<_> = (0..10).map(|i| store.register(Arc::new(source(i))).expect("register")).collect();
+    let handles: Vec<_> = (0..10)
+        .map(|i| store.register(Arc::new(source(i))).expect("register"))
+        .collect();
     while !handles.iter().all(|&h| store.is_ready(h)) {
         store.update();
     }
     let full = store.stats().pool_buffer_bytes;
-    assert!(full >= 60 * u64::from(PAGE_BYTES) && full <= 64 * u64::from(PAGE_BYTES), "{full} within the budget");
+    assert!(
+        full >= 60 * u64::from(PAGE_BYTES) && full <= 64 * u64::from(PAGE_BYTES),
+        "{full} within the budget"
+    );
 
     // The last asset's pages are in the last slots: they have to move.
     for &handle in &handles[..9] {
@@ -180,15 +243,35 @@ fn the_page_pool_shrinks_when_its_assets_are_released() {
     store.update();
     let kept = handles[9];
     let small = store.stats().pool_buffer_bytes;
-    assert_eq!(small, u64::from(PAGES + 4) * u64::from(PAGE_BYTES), "its pages and a chunk, from {full}");
+    assert_eq!(
+        small,
+        u64::from(PAGES + 4) * u64::from(PAGE_BYTES),
+        "its pages and a chunk, from {full}"
+    );
     let base = store.global_page(kept, 0).expect("registered");
     for local in 0..PAGES {
         let slot = store.page_slot(base + local).expect("resident");
-        let table = read_words(&device, &queue, store.buffer(VgBuffer::Residency), u64::from(base + local) * 4, 4);
+        let table = read_words(
+            &device,
+            &queue,
+            store.buffer(VgBuffer::Residency),
+            u64::from(base + local) * 4,
+            4,
+        );
         assert_eq!(table, [slot]);
         let at = u64::from(slot) * u64::from(PAGE_BYTES);
-        let words = read_words(&device, &queue, store.buffer(VgBuffer::PagePool), at, u64::from(PAGE_BYTES));
-        assert_eq!(bytemuck::cast_slice::<u32, u8>(&words), source(9).read_page(local).unwrap(), "page {local}");
+        let words = read_words(
+            &device,
+            &queue,
+            store.buffer(VgBuffer::PagePool),
+            at,
+            u64::from(PAGE_BYTES),
+        );
+        assert_eq!(
+            bytemuck::cast_slice::<u32, u8>(&words),
+            source(9).read_page(local).unwrap(),
+            "page {local}"
+        );
     }
 }
 
@@ -203,7 +286,11 @@ fn an_asset_streams_until_its_last_request_is_released() {
     let version = runtime.asset_ready_version();
     runtime.release_asset(content);
     assert!(runtime.has_asset(content));
-    assert_eq!(runtime.asset_ready_version(), version, "nothing changed for the frame");
+    assert_eq!(
+        runtime.asset_ready_version(),
+        version,
+        "nothing changed for the frame"
+    );
     runtime.release_asset(content);
     assert!(!runtime.has_asset(content));
     assert_ne!(runtime.asset_ready_version(), version);

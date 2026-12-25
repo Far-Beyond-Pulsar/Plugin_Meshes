@@ -9,9 +9,7 @@
 //! projections (the engine's `meshes_component::ray_scene` and the standalone
 //! hosts' `helio_mesh_host::ray_tracing`) already link this crate.
 
-use helio_settings::{
-    choice, color, integer, live, number, pick, toggle, Group, Resolved,
-};
+use helio_settings::{choice, color, integer, live, number, pick, toggle, Group, Resolved};
 
 /// The meshes' ray-traced scene's host settings: a host lists it with its
 /// other settings groups.

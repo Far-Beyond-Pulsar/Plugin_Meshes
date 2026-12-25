@@ -55,12 +55,20 @@ pub struct ReportStamp {
 
 impl ReportStamp {
     pub fn of(clade: &Clade) -> Self {
-        Self { cook_revision: clade.cook_revision, source_hash: clade.source_hash, options_hash: clade.options_hash }
+        Self {
+            cook_revision: clade.cook_revision,
+            source_hash: clade.source_hash,
+            options_hash: clade.options_hash,
+        }
     }
 
     /// The stamp of a `.clade` file's bytes, without decoding it; `None` if it is not a current-version `.clade`.
     pub fn peek(clade_bytes: &[u8]) -> Option<Self> {
-        Clade::peek(clade_bytes).map(|(cook_revision, source_hash, options_hash)| Self { cook_revision, source_hash, options_hash })
+        Clade::peek(clade_bytes).map(|(cook_revision, source_hash, options_hash)| Self {
+            cook_revision,
+            source_hash,
+            options_hash,
+        })
     }
 }
 
@@ -119,8 +127,14 @@ impl Verdict {
             Self::Authored => "authored".into(),
             Self::Exact => "exact (no error)".into(),
             Self::Unmeasured => "kept (not measured)".into(),
-            Self::Accepted(c) => format!("accepted: IoU {:.3} >= floor {:.3}, area {:.3}", c.iou, c.floor, c.area),
-            Self::Refused(c) => format!("refused: IoU {:.3} < floor {:.3}, area {:.3}", c.iou, c.floor, c.area),
+            Self::Accepted(c) => format!(
+                "accepted: IoU {:.3} >= floor {:.3}, area {:.3}",
+                c.iou, c.floor, c.area
+            ),
+            Self::Refused(c) => format!(
+                "refused: IoU {:.3} < floor {:.3}, area {:.3}",
+                c.iou, c.floor, c.area
+            ),
             Self::RefusedGrow { max } => format!("refused: growth over {max}"),
         }
     }
@@ -159,7 +173,12 @@ impl CookReport {
     /// Levels built over every piece, and how many of them were refused.
     pub fn counts(&self) -> (usize, usize) {
         let all = self.pieces.iter().map(|p| p.levels.len()).sum();
-        let refused = self.pieces.iter().flat_map(|p| &p.levels).filter(|l| !l.verdict.kept()).count();
+        let refused = self
+            .pieces
+            .iter()
+            .flat_map(|p| &p.levels)
+            .filter(|l| !l.verdict.kept())
+            .count();
         (all, refused)
     }
 
@@ -168,19 +187,45 @@ impl CookReport {
     /// fills with one plant's pieces.
     pub fn lines(&self, max_pieces: usize) -> Vec<String> {
         let (all, refused) = self.counts();
-        let mut out = vec![format!("cook report: {} pieces, {all} levels built, {refused} refused", self.pieces.len())];
-        let with_refusals: Vec<(usize, &PieceReport)> = self.pieces.iter().enumerate().filter(|(_, p)| p.levels.iter().any(|l| !l.verdict.kept())).collect();
+        let mut out = vec![format!(
+            "cook report: {} pieces, {all} levels built, {refused} refused",
+            self.pieces.len()
+        )];
+        let with_refusals: Vec<(usize, &PieceReport)> = self
+            .pieces
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.levels.iter().any(|l| !l.verdict.kept()))
+            .collect();
         for (i, p) in with_refusals.iter().take(max_pieces) {
             let levels: Vec<String> = p
                 .levels
                 .iter()
                 .enumerate()
-                .map(|(k, l)| format!("L{k} {} {}", l.triangles, if l.verdict.kept() { "kept".to_string() } else { format!("({})", l.verdict.describe()) }))
+                .map(|(k, l)| {
+                    format!(
+                        "L{k} {} {}",
+                        l.triangles,
+                        if l.verdict.kept() {
+                            "kept".to_string()
+                        } else {
+                            format!("({})", l.verdict.describe())
+                        }
+                    )
+                })
                 .collect();
-            out.push(format!("  piece {i} ({}, source mesh {}): {}", p.kind.label(), p.source_mesh, levels.join(", ")));
+            out.push(format!(
+                "  piece {i} ({}, source mesh {}): {}",
+                p.kind.label(),
+                p.source_mesh,
+                levels.join(", ")
+            ));
         }
         if with_refusals.len() > max_pieces {
-            out.push(format!("  ... {} more pieces with refused levels", with_refusals.len() - max_pieces));
+            out.push(format!(
+                "  ... {} more pieces with refused levels",
+                with_refusals.len() - max_pieces
+            ));
         }
         out
     }
@@ -218,7 +263,10 @@ impl CookReport {
     /// Reads a sidecar: magic, version, size limit, checksum, then every field.
     pub fn decode(bytes: &[u8]) -> Result<(ReportStamp, CookReport), String> {
         if bytes.len() > MAX_REPORT_BYTES {
-            return Err(format!("cook report is {} bytes, over the {MAX_REPORT_BYTES} byte limit", bytes.len()));
+            return Err(format!(
+                "cook report is {} bytes, over the {MAX_REPORT_BYTES} byte limit",
+                bytes.len()
+            ));
         }
         if bytes.len() < REPORT_HEADER + REPORT_FOOTER || bytes[0..4] != REPORT_MAGIC {
             return Err("not a cook report".into());
@@ -230,14 +278,22 @@ impl CookReport {
         let mut r = Cursor { bytes: body, at: 4 };
         let version = r.u32()?;
         if version != REPORT_VERSION {
-            return Err(format!("cook report version {version}, expected {REPORT_VERSION}"));
+            return Err(format!(
+                "cook report version {version}, expected {REPORT_VERSION}"
+            ));
         }
         let flags = r.u32()?;
-        let stamp = ReportStamp { cook_revision: r.u32()?, source_hash: r.u64()?, options_hash: r.u64()? };
+        let stamp = ReportStamp {
+            cook_revision: r.u32()?,
+            source_hash: r.u64()?,
+            options_hash: r.u64()?,
+        };
         let count = r.u32()? as usize;
         // Each piece is at least 7 bytes: a count larger than the body can hold is damage.
         if count > (body.len() - REPORT_HEADER) / 7 {
-            return Err(format!("cook report claims {count} pieces, more than its size holds"));
+            return Err(format!(
+                "cook report claims {count} pieces, more than its size holds"
+            ));
         }
         let mut pieces = Vec::with_capacity(count);
         for _ in 0..count {
@@ -264,14 +320,30 @@ impl CookReport {
                     5 => Verdict::RefusedGrow { max: r.f32()? },
                     t => return Err(format!("cook report: unknown verdict {t}")),
                 };
-                levels.push(LevelReport { triangles, error, grow, widen, verdict });
+                levels.push(LevelReport {
+                    triangles,
+                    error,
+                    grow,
+                    widen,
+                    verdict,
+                });
             }
-            pieces.push(PieceReport { source_mesh, kind, levels });
+            pieces.push(PieceReport {
+                source_mesh,
+                kind,
+                levels,
+            });
         }
         if r.at != body.len() {
             return Err("cook report has bytes after its last piece".into());
         }
-        Ok((stamp, CookReport { pieces, truncated: flags & FLAG_TRUNCATED != 0 }))
+        Ok((
+            stamp,
+            CookReport {
+                pieces,
+                truncated: flags & FLAG_TRUNCATED != 0,
+            },
+        ))
     }
 }
 
@@ -293,9 +365,18 @@ pub enum MergedVerdict {
 impl MergedVerdict {
     pub fn describe(&self) -> String {
         match self {
-            Self::Accepted(c) => format!("accepted: IoU {:.3} >= floor {:.3}, area {:.3}", c.iou, c.floor, c.area),
-            Self::RefusedCoverage(c) => format!("refused: IoU {:.3} < floor {:.3}, area {:.3}", c.iou, c.floor, c.area),
-            Self::RefusedArea(c) => format!("refused: area {:.3} (IoU {:.3} >= floor {:.3})", c.area, c.iou, c.floor),
+            Self::Accepted(c) => format!(
+                "accepted: IoU {:.3} >= floor {:.3}, area {:.3}",
+                c.iou, c.floor, c.area
+            ),
+            Self::RefusedCoverage(c) => format!(
+                "refused: IoU {:.3} < floor {:.3}, area {:.3}",
+                c.iou, c.floor, c.area
+            ),
+            Self::RefusedArea(c) => format!(
+                "refused: area {:.3} (IoU {:.3} >= floor {:.3})",
+                c.area, c.iou, c.floor
+            ),
             Self::NotCheaper(_) => "left out: the pieces draw fewer triangles there".into(),
             Self::Redundant(_) => "left out: a coarser level passes from no farther".into(),
         }
@@ -402,8 +483,22 @@ impl HierarchyReport {
             if p.root_clusters <= MAX_ROOT_CLUSTERS {
                 continue;
             }
-            let last = p.levels.iter().rev().find(|l| !matches!(l.verdict, MergedVerdict::Accepted(_)));
-            let why = last.map_or_else(|| "no coarser level could be made".to_string(), |l| format!("the next level ({} triangles, error {:.4}) was {}", l.triangles, l.error, l.verdict.describe()));
+            let last = p
+                .levels
+                .iter()
+                .rev()
+                .find(|l| !matches!(l.verdict, MergedVerdict::Accepted(_)));
+            let why = last.map_or_else(
+                || "no coarser level could be made".to_string(),
+                |l| {
+                    format!(
+                        "the next level ({} triangles, error {:.4}) was {}",
+                        l.triangles,
+                        l.error,
+                        l.verdict.describe()
+                    )
+                },
+            );
             out.push(GateFailure {
                 key: format!("prototype-roots:{i}"),
                 title: format!("Prototype {i} ends in {} root clusters (at most {MAX_ROOT_CLUSTERS})", p.root_clusters),
@@ -444,21 +539,69 @@ impl HierarchyReport {
     /// The report as log lines: one a prototype, the proxy, the mean look, then each failure.
     /// Bounded: at most `max_prototypes` prototype lines, then a count of the rest.
     pub fn lines(&self, max_prototypes: usize) -> Vec<String> {
-        let mut out = vec![format!("hierarchy: {} prototypes, gate {}", self.prototypes.len(), if self.passed() { "passed" } else { "FAILED" })];
+        let mut out = vec![format!(
+            "hierarchy: {} prototypes, gate {}",
+            self.prototypes.len(),
+            if self.passed() { "passed" } else { "FAILED" }
+        )];
         for (i, p) in self.prototypes.iter().enumerate().take(max_prototypes) {
-            let levels: Vec<String> = p.levels.iter().map(|l| format!("{}@{:.4}{}", l.triangles, l.error, if matches!(l.verdict, MergedVerdict::Accepted(_)) { String::new() } else { format!(" ({})", l.verdict.describe()) })).collect();
-            out.push(format!("  prototype {i}: base {} triangles @{:.4}, {} root clusters @{:.4}: {}", p.base_triangles, p.base_error, p.root_clusters, p.root_error, if levels.is_empty() { "no merged level".to_string() } else { levels.join(", ") }));
+            let levels: Vec<String> = p
+                .levels
+                .iter()
+                .map(|l| {
+                    format!(
+                        "{}@{:.4}{}",
+                        l.triangles,
+                        l.error,
+                        if matches!(l.verdict, MergedVerdict::Accepted(_)) {
+                            String::new()
+                        } else {
+                            format!(" ({})", l.verdict.describe())
+                        }
+                    )
+                })
+                .collect();
+            out.push(format!(
+                "  prototype {i}: base {} triangles @{:.4}, {} root clusters @{:.4}: {}",
+                p.base_triangles,
+                p.base_error,
+                p.root_clusters,
+                p.root_error,
+                if levels.is_empty() {
+                    "no merged level".to_string()
+                } else {
+                    levels.join(", ")
+                }
+            ));
         }
         if self.prototypes.len() > max_prototypes {
-            out.push(format!("  ... {} more prototypes", self.prototypes.len() - max_prototypes));
+            out.push(format!(
+                "  ... {} more prototypes",
+                self.prototypes.len() - max_prototypes
+            ));
         }
         match &self.proxy.refused {
-            None => out.push(format!("  proxy: {} triangles, error {:.4}, draws under {:.0} px", self.proxy.triangles, self.proxy.error, self.proxy.pixels)),
+            None => out.push(format!(
+                "  proxy: {} triangles, error {:.4}, draws under {:.0} px",
+                self.proxy.triangles, self.proxy.error, self.proxy.pixels
+            )),
             Some(reason) => out.push(format!("  proxy: none ({reason})")),
         }
-        out.extend(self.proxy.tries.iter().map(|t| format!("    gate {}", t.describe())));
-        out.push(format!("  mean look: {}", if self.mean_look { "written" } else { "none" }));
-        out.extend(self.failures().into_iter().map(|f| format!("  FAILED {}: {}", f.key, f.title)));
+        out.extend(
+            self.proxy
+                .tries
+                .iter()
+                .map(|t| format!("    gate {}", t.describe())),
+        );
+        out.push(format!(
+            "  mean look: {}",
+            if self.mean_look { "written" } else { "none" }
+        ));
+        out.extend(
+            self.failures()
+                .into_iter()
+                .map(|f| format!("  FAILED {}: {}", f.key, f.title)),
+        );
         out
     }
 }
@@ -505,7 +648,11 @@ struct Cursor<'a> {
 
 impl Cursor<'_> {
     fn take<const N: usize>(&mut self) -> Result<[u8; N], String> {
-        let end = self.at.checked_add(N).filter(|&e| e <= self.bytes.len()).ok_or("cook report ends early")?;
+        let end = self
+            .at
+            .checked_add(N)
+            .filter(|&e| e <= self.bytes.len())
+            .ok_or("cook report ends early")?;
         let out = self.bytes[self.at..end].try_into().unwrap();
         self.at = end;
         Ok(out)
@@ -529,7 +676,11 @@ impl Cursor<'_> {
         Ok(f64::from_le_bytes(self.take()?))
     }
     fn coverage(&mut self) -> Result<Coverage, String> {
-        Ok(Coverage { iou: self.f64()?, floor: self.f64()?, area: self.f64()? })
+        Ok(Coverage {
+            iou: self.f64()?,
+            floor: self.f64()?,
+            area: self.f64()?,
+        })
     }
 }
 
@@ -538,18 +689,49 @@ mod tests {
     use super::*;
 
     fn sample() -> CookReport {
-        let c = Coverage { iou: 0.91, floor: 0.87, area: 1.02 };
-        let l = |t, v| LevelReport { triangles: t, error: 0.01 * t as f32, grow: 1.1, widen: 1.0, verdict: v };
+        let c = Coverage {
+            iou: 0.91,
+            floor: 0.87,
+            area: 1.02,
+        };
+        let l = |t, v| LevelReport {
+            triangles: t,
+            error: 0.01 * t as f32,
+            grow: 1.1,
+            widen: 1.0,
+            verdict: v,
+        };
         CookReport {
             pieces: vec![
-                PieceReport { source_mesh: 0, kind: PieceKind::Tube, levels: vec![l(100, Verdict::Authored), l(50, Verdict::Accepted(c)), l(10, Verdict::Refused(c))] },
-                PieceReport { source_mesh: 3, kind: PieceKind::Leaf, levels: vec![l(4, Verdict::Authored), l(2, Verdict::Exact), l(1, Verdict::RefusedGrow { max: 1.8 }), l(1, Verdict::Unmeasured)] },
+                PieceReport {
+                    source_mesh: 0,
+                    kind: PieceKind::Tube,
+                    levels: vec![
+                        l(100, Verdict::Authored),
+                        l(50, Verdict::Accepted(c)),
+                        l(10, Verdict::Refused(c)),
+                    ],
+                },
+                PieceReport {
+                    source_mesh: 3,
+                    kind: PieceKind::Leaf,
+                    levels: vec![
+                        l(4, Verdict::Authored),
+                        l(2, Verdict::Exact),
+                        l(1, Verdict::RefusedGrow { max: 1.8 }),
+                        l(1, Verdict::Unmeasured),
+                    ],
+                },
             ],
             truncated: false,
         }
     }
 
-    const STAMP: ReportStamp = ReportStamp { cook_revision: 4, source_hash: 0xdead_beef_0123, options_hash: 7 };
+    const STAMP: ReportStamp = ReportStamp {
+        cook_revision: 4,
+        source_hash: 0xdead_beef_0123,
+        options_hash: 7,
+    };
 
     #[test]
     fn a_report_round_trips_exactly() {
@@ -564,7 +746,10 @@ mod tests {
         for at in [0, 5, 20, bytes.len() / 2, bytes.len() - 1] {
             let mut bad = bytes.clone();
             bad[at] ^= 0x40;
-            assert!(CookReport::decode(&bad).is_err(), "a flipped byte at {at} is refused");
+            assert!(
+                CookReport::decode(&bad).is_err(),
+                "a flipped byte at {at} is refused"
+            );
         }
         assert!(CookReport::decode(&bytes[..bytes.len() - 3]).is_err());
         assert!(CookReport::decode(&[]).is_err());
@@ -574,31 +759,120 @@ mod tests {
     /// missing mean look are each a failure with a stable key; without them the cook passed.
     #[test]
     fn the_hierarchy_report_names_each_way_the_gate_failed() {
-        let c = Coverage { iou: 0.9, floor: 0.8, area: 0.8 };
-        let level = |triangles, verdict| MergedReport { cell: 0.1, triangles, error: 0.05, verdict };
-        let good = PrototypeHierarchy { base_triangles: 900, base_error: 0.02, levels: vec![level(700, MergedVerdict::Accepted(c)), level(300, MergedVerdict::Accepted(c))], root_clusters: 4, root_error: 0.05 };
-        let stuck = PrototypeHierarchy { base_triangles: 9000, base_error: 0.02, levels: vec![level(4500, MergedVerdict::RefusedArea(c))], root_clusters: 138, root_error: 0.02 };
-        let pass = HierarchyReport { prototypes: vec![good.clone()], proxy: ProxyReport { triangles: 5000, error: 0.2, pixels: 40.0, tries: vec![GateTry { pixels: 40.0, height: 60, views: 16, within: 16, ..GateTry::default() }], refused: None }, mean_look: true };
+        let c = Coverage {
+            iou: 0.9,
+            floor: 0.8,
+            area: 0.8,
+        };
+        let level = |triangles, verdict| MergedReport {
+            cell: 0.1,
+            triangles,
+            error: 0.05,
+            verdict,
+        };
+        let good = PrototypeHierarchy {
+            base_triangles: 900,
+            base_error: 0.02,
+            levels: vec![
+                level(700, MergedVerdict::Accepted(c)),
+                level(300, MergedVerdict::Accepted(c)),
+            ],
+            root_clusters: 4,
+            root_error: 0.05,
+        };
+        let stuck = PrototypeHierarchy {
+            base_triangles: 9000,
+            base_error: 0.02,
+            levels: vec![level(4500, MergedVerdict::RefusedArea(c))],
+            root_clusters: 138,
+            root_error: 0.02,
+        };
+        let pass = HierarchyReport {
+            prototypes: vec![good.clone()],
+            proxy: ProxyReport {
+                triangles: 5000,
+                error: 0.2,
+                pixels: 40.0,
+                tries: vec![GateTry {
+                    pixels: 40.0,
+                    height: 60,
+                    views: 16,
+                    within: 16,
+                    ..GateTry::default()
+                }],
+                refused: None,
+            },
+            mean_look: true,
+        };
         assert!(pass.passed() && pass.failures().is_empty());
         assert!(pass.proxy.tries[0].passed() && !GateTry::default().passed());
-        assert!(pass.lines(8)[0].ends_with("gate passed"), "{:?}", pass.lines(8));
+        assert!(
+            pass.lines(8)[0].ends_with("gate passed"),
+            "{:?}",
+            pass.lines(8)
+        );
         let fail = HierarchyReport {
             prototypes: vec![good, stuck],
-            proxy: ProxyReport { tries: vec![GateTry { pixels: 40.0, height: 60, views: 16, within: 9, ..GateTry::default() }], refused: Some("no size passed the gate".into()), ..ProxyReport::default() },
+            proxy: ProxyReport {
+                tries: vec![GateTry {
+                    pixels: 40.0,
+                    height: 60,
+                    views: 16,
+                    within: 9,
+                    ..GateTry::default()
+                }],
+                refused: Some("no size passed the gate".into()),
+                ..ProxyReport::default()
+            },
             mean_look: false,
         };
         let failures = fail.failures();
-        assert_eq!(failures.iter().map(|f| f.key.as_str()).collect::<Vec<_>>(), ["prototype-roots:1", "proxy", "mean-look"]);
-        assert!(failures[0].title.contains("138 root clusters") && failures[0].detail.contains("refused: area 0.800"), "{:?}", failures[0]);
-        assert!(failures[1].detail.contains("9/16 views") && failures[1].detail.contains("no fallback"), "{:?}", failures[1]);
+        assert_eq!(
+            failures.iter().map(|f| f.key.as_str()).collect::<Vec<_>>(),
+            ["prototype-roots:1", "proxy", "mean-look"]
+        );
+        assert!(
+            failures[0].title.contains("138 root clusters")
+                && failures[0].detail.contains("refused: area 0.800"),
+            "{:?}",
+            failures[0]
+        );
+        assert!(
+            failures[1].detail.contains("9/16 views") && failures[1].detail.contains("no fallback"),
+            "{:?}",
+            failures[1]
+        );
         let lines = fail.lines(1);
-        assert!(lines[0].ends_with("gate FAILED") && lines.iter().any(|l| l.contains("1 more prototypes")) && lines.iter().filter(|l| l.contains("FAILED ")).count() == 3, "{lines:?}");
+        assert!(
+            lines[0].ends_with("gate FAILED")
+                && lines.iter().any(|l| l.contains("1 more prototypes"))
+                && lines.iter().filter(|l| l.contains("FAILED ")).count() == 3,
+            "{lines:?}"
+        );
     }
 
     #[test]
     fn a_report_past_the_limit_keeps_its_first_pieces_and_says_so() {
-        let levels = vec![LevelReport { triangles: 1, error: 0.0, grow: 1.0, widen: 1.0, verdict: Verdict::Refused(Coverage::default()) }; 60_000];
-        let big = CookReport { pieces: (0..10).map(|i| PieceReport { source_mesh: i, kind: PieceKind::Leaf, levels: levels.clone() }).collect(), truncated: false };
+        let levels = vec![
+            LevelReport {
+                triangles: 1,
+                error: 0.0,
+                grow: 1.0,
+                widen: 1.0,
+                verdict: Verdict::Refused(Coverage::default())
+            };
+            60_000
+        ];
+        let big = CookReport {
+            pieces: (0..10)
+                .map(|i| PieceReport {
+                    source_mesh: i,
+                    kind: PieceKind::Leaf,
+                    levels: levels.clone(),
+                })
+                .collect(),
+            truncated: false,
+        };
         let bytes = big.encode(STAMP);
         assert!(bytes.len() <= MAX_REPORT_BYTES);
         let (_, back) = CookReport::decode(&bytes).unwrap();

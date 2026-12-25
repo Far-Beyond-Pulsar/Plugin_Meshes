@@ -20,8 +20,14 @@ const MAX_TEXTURES: usize = 4;
 
 fn configs() -> [MaterialBindingConfig; 2] {
     [
-        MaterialBindingConfig { mode: MaterialBindingMode::BindingArray, max_textures: MAX_TEXTURES },
-        MaterialBindingConfig { mode: MaterialBindingMode::Expanded, max_textures: MAX_TEXTURES },
+        MaterialBindingConfig {
+            mode: MaterialBindingMode::BindingArray,
+            max_textures: MAX_TEXTURES,
+        },
+        MaterialBindingConfig {
+            mode: MaterialBindingMode::Expanded,
+            max_textures: MAX_TEXTURES,
+        },
     ]
 }
 
@@ -33,7 +39,11 @@ fn layout(
     scene_layout_entries(role)
         .into_iter()
         .map(|entry| (0, entry))
-        .chain(material_layout_entries(config, role).into_iter().map(|entry| (1, entry)))
+        .chain(
+            material_layout_entries(config, role)
+                .into_iter()
+                .map(|entry| (1, entry)),
+        )
         .collect()
 }
 
@@ -44,7 +54,10 @@ fn storage_buffers(layout: &[(u32, wgpu::BindGroupLayoutEntry)], stage: ShaderSt
             entry.visibility.contains(stage)
                 && matches!(
                     entry.ty,
-                    BindingType::Buffer { ty: BufferBindingType::Storage { .. }, .. }
+                    BindingType::Buffer {
+                        ty: BufferBindingType::Storage { .. },
+                        ..
+                    }
                 )
         })
         .count()
@@ -124,8 +137,14 @@ fn every_entry_point_reaches_only_what_its_layout_binds() {
         for role in [ProgramRole::Shading, ProgramRole::Feedback] {
             let layout = layout(config, role);
             let entries = match role {
-                ProgramRole::Shading => [("vs_main", ShaderStages::VERTEX), ("fs_main", ShaderStages::FRAGMENT)],
-                ProgramRole::Feedback => [("vs_main", ShaderStages::VERTEX), ("fs_feedback", ShaderStages::FRAGMENT)],
+                ProgramRole::Shading => [
+                    ("vs_main", ShaderStages::VERTEX),
+                    ("fs_main", ShaderStages::FRAGMENT),
+                ],
+                ProgramRole::Feedback => [
+                    ("vs_main", ShaderStages::VERTEX),
+                    ("fs_feedback", ShaderStages::FRAGMENT),
+                ],
             };
             for (class, source) in programs(config, role) {
                 let name = format!("forward {role:?} / {class} / {:?}", config.mode);
@@ -153,7 +172,9 @@ fn every_entry_point_reaches_only_what_its_layout_binds() {
                         ("texture_feedback_depth", config.feedback_depth_binding(2)),
                         ("texture_feedback", config.feedback_params_binding(2)),
                     ] {
-                        if let Some((group, binding, _)) = globals.iter().find(|(_, _, n)| n == global) {
+                        if let Some((group, binding, _)) =
+                            globals.iter().find(|(_, _, n)| n == global)
+                        {
                             assert_eq!((*group, *binding), (1, at), "{name}: {global}");
                         }
                     }
@@ -191,10 +212,18 @@ fn the_feedback_pass_binds_far_fewer_storage_buffers() {
         let shading = layout(config, ProgramRole::Shading);
         let feedback = layout(config, ProgramRole::Feedback);
         for stage in [ShaderStages::VERTEX, ShaderStages::FRAGMENT] {
-            let (shading_count, feedback_count) =
-                (storage_buffers(&shading, stage), storage_buffers(&feedback, stage));
-            assert!(shading_count <= BASELINE_STORAGE_BUFFERS_PER_STAGE, "shading {stage:?}");
-            assert!(feedback_count <= BASELINE_STORAGE_BUFFERS_PER_STAGE, "feedback {stage:?}");
+            let (shading_count, feedback_count) = (
+                storage_buffers(&shading, stage),
+                storage_buffers(&feedback, stage),
+            );
+            assert!(
+                shading_count <= BASELINE_STORAGE_BUFFERS_PER_STAGE,
+                "shading {stage:?}"
+            );
+            assert!(
+                feedback_count <= BASELINE_STORAGE_BUFFERS_PER_STAGE,
+                "feedback {stage:?}"
+            );
             if stage == ShaderStages::FRAGMENT {
                 // The lights' list and binning are the shading pass's alone (the feedback pass binds the
                 // material rows and metadata, the demand buffer and the guard's parameters). The table's entry
@@ -240,7 +269,9 @@ fn the_shading_group_binds_no_recording() {
 #[test]
 fn a_transmitting_graph_composes_into_the_default_template() {
     let registry = RadiantTemplateRegistry::new();
-    let template = registry.get(helio_mats::MATERIAL_CLASS_DEFAULT).expect("the default template");
+    let template = registry
+        .get(helio_mats::MATERIAL_CLASS_DEFAULT)
+        .expect("the default template");
     let graph = format!(
         "/*RADIANT_GRAPH_DECLARATIONS*/\n\n/*RADIANT_GRAPH_BODY*/\nalbedo = vec4<f32>(0.2, 0.5, 0.1, 1.0);{}",
         helio_mats::radiant::GRAPH_TRANSMISSION_BODY
@@ -255,7 +286,10 @@ fn a_transmitting_graph_composes_into_the_default_template() {
                 config,
                 role,
             );
-            assert!(source.contains("SURFACE_FLAG_TWO_SIDED"), "the override body is composed in");
+            assert!(
+                source.contains("SURFACE_FLAG_TWO_SIDED"),
+                "the override body is composed in"
+            );
             reached(&source, "a transmitting graph");
         }
     }

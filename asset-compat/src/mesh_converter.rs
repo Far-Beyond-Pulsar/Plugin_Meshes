@@ -400,7 +400,10 @@ mod tests {
             assert_eq!(vertices.len(), 4, "one tangent a vertex: nothing splits");
             for &i in &indices {
                 let v = &vertices[i as usize];
-                assert!(near(tangent_of(v), glam::Vec3::X * u_axis), "tangent along U");
+                assert!(
+                    near(tangent_of(v), glam::Vec3::X * u_axis),
+                    "tangent along U"
+                );
                 // Up the image is against V, whichever way U runs.
                 assert!(near(bitangent_of(v), -glam::Vec3::Z), "{u_axis}");
             }

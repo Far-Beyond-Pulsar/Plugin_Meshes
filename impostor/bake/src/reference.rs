@@ -11,9 +11,8 @@
 use crate::{Bvh, Hit, Mesh};
 use glam::{Vec2, Vec3};
 use helio_impostor_format::{
-    frame_basis, frame_bounds, frame_dir, oct_decode, pick_frames, FrameBounds, Impostor, ViewMapping,
-    MAP_COLOUR, MAP_DEPTH,
-    MAP_NORMAL, MAP_SURFACE,
+    frame_basis, frame_bounds, frame_dir, oct_decode, pick_frames, FrameBounds, Impostor,
+    ViewMapping, MAP_COLOUR, MAP_DEPTH, MAP_NORMAL, MAP_SURFACE,
 };
 use rayon::prelude::*;
 
@@ -110,7 +109,6 @@ fn surface_hit(mesh: &Mesh, hit: &Hit, direction: Vec3, spacing: f32) -> Surface
         uv_footprint,
     }
 }
-
 
 /// The first surface each ray meets that its material calls opaque.
 fn trace(
@@ -236,15 +234,22 @@ fn walk(
         let leave = z0 + dz * at;
         if texel.cmpge(Vec2::ZERO).all() && texel.cmplt(size).all() {
             let (x, y) = (texel.x as usize, texel.y as usize);
-            let stored = impostor.levels[level as usize][MAP_DEPTH]
-                [(cell[1] * frame[1]) as usize * width + y * width + (cell[0] * frame[0]) as usize + x];
+            let stored = impostor.levels[level as usize][MAP_DEPTH][(cell[1] * frame[1]) as usize
+                * width
+                + y * width
+                + (cell[0] * frame[0]) as usize
+                + x];
             let depth = stored[0] as f32 / 255.0 * 2.0 - 1.0;
             let covered = stored[1] as f32 / 255.0;
             let near = enter.max(leave);
             if covered > threshold && enter.min(leave) <= depth && near >= depth - SHELL {
                 if near >= depth - THICKNESS {
                     let met = depth.clamp(enter.min(leave), near);
-                    let share = if dz.abs() < 1e-9 { at } else { ((met - z0) / dz).clamp(0.0, at) };
+                    let share = if dz.abs() < 1e-9 {
+                        at
+                    } else {
+                        ((met - z0) / dz).clamp(0.0, at)
+                    };
                     let t = t0 + (t1 - t0) * share;
                     return Walk::Hit(t, (a + b * t).truncate());
                 }
@@ -283,9 +288,18 @@ fn content_range(
 ) -> Option<(f32, f32)> {
     let d = &impostor.desc;
     let fb = bounds.get((cell[1] * d.grid + cell[0]) as usize)?;
-    let pad = Vec2::new(d.frame[0] as f32, d.frame[1] as f32).recip() * (2.0 * (1u32 << level) as f32);
-    let lo = Vec3::new(fb.uv_min[0] - pad.x, fb.uv_min[1] - pad.y, fb.depth_min - SHELL - 0.03);
-    let hi = Vec3::new(fb.uv_max[0] + pad.x, fb.uv_max[1] + pad.y, fb.depth_max + 0.03);
+    let pad =
+        Vec2::new(d.frame[0] as f32, d.frame[1] as f32).recip() * (2.0 * (1u32 << level) as f32);
+    let lo = Vec3::new(
+        fb.uv_min[0] - pad.x,
+        fb.uv_min[1] - pad.y,
+        fb.depth_min - SHELL - 0.03,
+    );
+    let hi = Vec3::new(
+        fb.uv_max[0] + pad.x,
+        fb.uv_max[1] + pad.y,
+        fb.depth_max + 0.03,
+    );
     let step = Vec3::select(b.abs().cmplt(Vec3::splat(1e-20)), Vec3::splat(1e-20), b);
     let inverse = step.recip();
     let (p, q) = ((lo - a) * inverse, (hi - a) * inverse);
@@ -386,8 +400,12 @@ pub fn sample(
     let threshold = 0.03 + 0.94 * random[1];
     for k in [first, second, 3 - first - second] {
         let cell = picked[k].0;
-        match walk(impostor, bounds, level, cell, origin, direction, range, threshold) {
-            Walk::Hit(t, uv) => return Some(shade(impostor, level, cell, uv, t, [random[2], random[3]])),
+        match walk(
+            impostor, bounds, level, cell, origin, direction, range, threshold,
+        ) {
+            Walk::Hit(t, uv) => {
+                return Some(shade(impostor, level, cell, uv, t, [random[2], random[3]]))
+            }
             Walk::Hidden => {}
             Walk::Missed => return None,
         }
@@ -481,8 +499,16 @@ pub fn render_impostor(
                     let jitter = Vec2::new(random(&mut state), random(&mut state));
                     let (origin, direction) = view_ray(view, impostor, p, jitter);
                     let xi = std::array::from_fn(|_| random(&mut state));
-                    sample(impostor, &bounds, level, reconstruction, origin, direction, xi)
-                        .map(|s| (s.albedo, s.normal, s.occlusion))
+                    sample(
+                        impostor,
+                        &bounds,
+                        level,
+                        reconstruction,
+                        origin,
+                        direction,
+                        xi,
+                    )
+                    .map(|s| (s.albedo, s.normal, s.occlusion))
                 }),
                 samples,
                 sun,
@@ -563,4 +589,3 @@ pub fn difference(mesh: &[Pixel], impostor: &[Pixel]) -> Difference {
         luminance_ratio: (il / ml.max(1e-9)) as f32,
     }
 }
-

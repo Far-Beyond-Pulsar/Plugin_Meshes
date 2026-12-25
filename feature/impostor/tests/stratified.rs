@@ -36,8 +36,13 @@ fn software() -> Option<(wgpu::Device, wgpu::Queue)> {
 
 /// `impostor_stratified` as the shader file has it, with the steps it takes.
 fn the_function() -> &'static str {
-    let from = SOURCE.find("const IMPOSTOR_DRAW_STEP").expect("the steps exist");
-    assert!(SOURCE[from..].contains("fn impostor_stratified"), "the function follows its steps");
+    let from = SOURCE
+        .find("const IMPOSTOR_DRAW_STEP")
+        .expect("the steps exist");
+    assert!(
+        SOURCE[from..].contains("fn impostor_stratified"),
+        "the function follows its steps"
+    );
     let rest = &SOURCE[from..];
     let end = rest.find("\n}").expect("it ends") + 2;
     &rest[..end]
@@ -83,7 +88,10 @@ fn draws(device: &wgpu::Device, queue: &wgpu::Queue, frames: u32) -> Vec<[f32; 2
     let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: None,
         layout: &pipeline.get_bind_group_layout(0),
-        entries: &[wgpu::BindGroupEntry { binding: 0, resource: out.as_entire_binding() }],
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: out.as_entire_binding(),
+        }],
     });
     let mut encoder = device.create_command_encoder(&Default::default());
     {
@@ -94,8 +102,12 @@ fn draws(device: &wgpu::Device, queue: &wgpu::Queue, frames: u32) -> Vec<[f32; 2
     }
     encoder.copy_buffer_to_buffer(&out, 0, &staging, 0, bytes);
     queue.submit([encoder.finish()]);
-    staging.slice(..).map_async(wgpu::MapMode::Read, |r| r.expect("maps"));
-    device.poll(wgpu::PollType::wait_indefinitely()).expect("polls");
+    staging
+        .slice(..)
+        .map_async(wgpu::MapMode::Read, |r| r.expect("maps"));
+    device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .expect("polls");
     let data = staging.slice(..).get_mapped_range().expect("range");
     let floats: &[f32] = bytemuck::cast_slice(&data);
     floats.chunks(2).map(|c| [c[0], c[1]]).collect()
@@ -116,11 +128,20 @@ fn a_pixels_draws_cover_the_range_evenly_over_a_few_frames() {
             mean[channel] += pixel.iter().map(|d| d[channel]).sum::<f32>();
         }
     }
-    assert!(all.iter().all(|d| d.iter().all(|v| (0.0..1.0).contains(v))), "draws stay in 0..1");
+    assert!(
+        all.iter().all(|d| d.iter().all(|v| (0.0..1.0).contains(v))),
+        "draws stay in 0..1"
+    );
     // Sixteen steps of a golden-ratio sequence leave at most a few draws' error on a half.
-    assert!(worst <= 0.125 + 1e-3, "a pixel's draws are lopsided: {worst}");
+    assert!(
+        worst <= 0.125 + 1e-3,
+        "a pixel's draws are lopsided: {worst}"
+    );
     let n = all.len() as f32;
-    assert!((mean[0] / n - 0.5).abs() < 0.02 && (mean[1] / n - 0.5).abs() < 0.02, "{mean:?}");
+    assert!(
+        (mean[0] / n - 0.5).abs() < 0.02 && (mean[1] / n - 0.5).abs() < 0.02,
+        "{mean:?}"
+    );
 }
 
 /// A temporal upscaler builds an output pixel from the frames whose jitter puts a sample near it. Draws that step
@@ -139,7 +160,8 @@ fn a_pixels_draws_stay_even_over_the_frames_whose_jitter_lands_in_one_place() {
         let (mut error, mut chance) = (0.0f32, 0.0f32);
         for (i, pixel) in all.chunks(LONG as usize).enumerate() {
             // Each pixel of the patch stands for another place an output pixel can have within a render pixel.
-            let place = [i as u32 % SIZE, i as u32 / SIZE].map(|v| (v as f32 + 0.5) / SIZE as f32 - 0.5);
+            let place =
+                [i as u32 % SIZE, i as u32 / SIZE].map(|v| (v as f32 + 0.5) / SIZE as f32 - 0.5);
             let (mut sum, mut squares, mut below) = (0.0f32, 0.0f32, [0.0f32; 2]);
             for (frame, draw) in pixel.iter().enumerate() {
                 let jitter = helio_core::temporal::r1_r2_jitter(frame as u64);
@@ -156,7 +178,12 @@ fn a_pixels_draws_stay_even_over_the_frames_whose_jitter_lands_in_one_place() {
             // The variance of the same weighted share for independent draws.
             chance += 0.25 * squares / (sum * sum);
         }
-        assert!(error < chance, "render scale {scale}: error {} where chance gives {}", error.sqrt() / SIZE as f32, chance.sqrt() / SIZE as f32);
+        assert!(
+            error < chance,
+            "render scale {scale}: error {} where chance gives {}",
+            error.sqrt() / SIZE as f32,
+            chance.sqrt() / SIZE as f32
+        );
     }
 }
 
@@ -177,12 +204,19 @@ fn the_two_draws_and_neighbouring_pixels_differ() {
             if (d[0] - d[1]).abs() < 0.01 {
                 same_channels += 1;
             }
-            if (d[0] - at(x + 1, y, 0)[0]).abs() < 0.01 || (d[0] - at(x, y + 1, 0)[0]).abs() < 0.01 {
+            if (d[0] - at(x + 1, y, 0)[0]).abs() < 0.01 || (d[0] - at(x, y + 1, 0)[0]).abs() < 0.01
+            {
                 same_neighbours += 1;
             }
         }
     }
     let total = (SIZE - 1) * (SIZE - 1);
-    assert!(same_channels * 10 < total, "the two draws agree at {same_channels} of {total} pixels");
-    assert!(same_neighbours * 5 < total, "neighbours agree at {same_neighbours} of {total} pixels");
+    assert!(
+        same_channels * 10 < total,
+        "the two draws agree at {same_channels} of {total} pixels"
+    );
+    assert!(
+        same_neighbours * 5 < total,
+        "neighbours agree at {same_neighbours} of {total} pixels"
+    );
 }

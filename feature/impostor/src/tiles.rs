@@ -35,7 +35,10 @@ pub struct TileBuilder {
 
 impl TileBuilder {
     pub fn source() -> String {
-        format!("{VIEWS_WGSL}\n{}", include_str!("../shaders/impostor_tiles.wgsl"))
+        format!(
+            "{VIEWS_WGSL}\n{}",
+            include_str!("../shaders/impostor_tiles.wgsl")
+        )
     }
 
     pub fn new(device: &wgpu::Device) -> Self {
@@ -76,7 +79,8 @@ impl TileBuilder {
             ],
         });
         let source = Self::source();
-        let module = helio_core::shader::module_with(device, "Impostor Tiles", source.as_str(), &[]);
+        let module =
+            helio_core::shader::module_with(device, "Impostor Tiles", source.as_str(), &[]);
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Impostor Tiles"),
             bind_group_layouts: &[Some(&layout)],
@@ -100,11 +104,17 @@ impl TileBuilder {
     /// renderer on the device). `gpu`'s texels must all be up
     /// ([`AtlasGpu::is_complete`]); they reach the device with the queue's next
     /// submission, before this recording runs. True when it recorded.
-    pub fn record(&self, device: &wgpu::Device, pass: &mut ComputeCmds<'_>, gpu: &AtlasGpu) -> bool {
+    pub fn record(
+        &self,
+        device: &wgpu::Device,
+        pass: &mut ComputeCmds<'_>,
+        gpu: &AtlasGpu,
+    ) -> bool {
         if !gpu.claim_tiles() {
             return false;
         }
-        let depth = gpu.textures()[helio_impostor_format::MAP_DEPTH].create_view(&Default::default());
+        let depth =
+            gpu.textures()[helio_impostor_format::MAP_DEPTH].create_view(&Default::default());
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Impostor Tiles"),
             layout: &self.layout,

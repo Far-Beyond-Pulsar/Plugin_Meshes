@@ -267,10 +267,7 @@ fn instances_sharing_a_mesh_are_posed_changed_and_removed_apart() {
     second.set_palette(vec![up.to_cols_array_2d(); 2]);
     assert!(Arc::ptr_eq(&first.vertices, &second.vertices));
     assert!(Arc::ptr_eq(&first.indices, &second.indices));
-    assert!(Arc::ptr_eq(
-        &first.skin_vertices,
-        &second.skin_vertices
-    ));
+    assert!(Arc::ptr_eq(&first.skin_vertices, &second.skin_vertices));
     let (a, b) = (world.spawn(), world.spawn());
     world.insert(a, first);
     world.insert(b, second);

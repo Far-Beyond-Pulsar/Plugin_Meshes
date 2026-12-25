@@ -48,7 +48,11 @@ fn the_view_shaders_compile_under_fxc() {
         .iter()
         .flat_map(|(name, source)| fxc::fxc_failures(&fxc_exe, name, &resolved(source)))
         .collect();
-    assert!(failures.is_empty(), "FXC rejected:\n{}", failures.join("\n"));
+    assert!(
+        failures.is_empty(),
+        "FXC rejected:\n{}",
+        failures.join("\n")
+    );
 }
 
 #[cfg(windows)]

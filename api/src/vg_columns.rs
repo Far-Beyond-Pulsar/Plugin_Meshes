@@ -79,15 +79,27 @@ pub const fn vg_published_instances(run: &VgRun) -> Option<VgPublishedInstances>
 }
 
 const fn instance_rows(name: &'static str) -> Contract<Buffer> {
-    rows(name, "helio.meshes.vg_instance", std::mem::size_of::<GpuVgInstance>() as u64)
+    rows(
+        name,
+        "helio.meshes.vg_instance",
+        std::mem::size_of::<GpuVgInstance>() as u64,
+    )
 }
 
 const fn object_rows(name: &'static str) -> Contract<Buffer> {
-    rows(name, "helio.meshes.static_object", std::mem::size_of::<StaticObjectRow>() as u64)
+    rows(
+        name,
+        "helio.meshes.static_object",
+        std::mem::size_of::<StaticObjectRow>() as u64,
+    )
 }
 
 const fn count(name: &'static str) -> Contract<Buffer> {
-    rows(name, "helio.meshes.vg_instance_count", helio_vg_format::INSTANCE_COUNT_WORDS as u64 * 4)
+    rows(
+        name,
+        "helio.meshes.vg_instance_count",
+        helio_vg_format::INSTANCE_COUNT_WORDS as u64 * 4,
+    )
 }
 
 const fn rows(name: &'static str, id: &'static str, stride: u64) -> Contract<Buffer> {

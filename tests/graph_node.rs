@@ -141,8 +141,8 @@ fn pass_types(asset: &GraphAsset) -> Option<Vec<String>> {
         .unwrap_or_else(|errors| panic!("the graph builds: {errors:?}"));
     Some(
         graph
-        .pass_identities()
-        .into_iter()
+            .pass_identities()
+            .into_iter()
             .map(|pass| pass.type_name.to_string())
             .collect(),
     )
@@ -203,10 +203,7 @@ fn the_default_graph_keeps_the_pass_order() {
     ));
     assert!(before("helio.pass.object_batch", "helio.pass.shadow_dirty"));
     assert!(before("helio.pass.shadow_dirty", "helio.pass.shadow"));
-    assert!(before(
-        "helio.pass.occlusion_cull",
-        "helio.pass.gbuffer"
-    ));
+    assert!(before("helio.pass.occlusion_cull", "helio.pass.gbuffer"));
     assert!(before("helio.pass.shadow", "helio.pass.gbuffer"));
     assert!(before("helio.pass.gbuffer", "helio.pass.virtual_geometry"));
     assert!(before(
@@ -273,7 +270,9 @@ fn a_disabled_plugin_has_no_nodes_and_a_graph_naming_one_says_so() {
     pulsar_plugins::deactivate();
     let with_plugin = registry();
     let mut asset = asset_of(&with_plugin);
-    asset.nodes.push(NodeInstance::new("batches", "helio.pass.object_batch"));
+    asset
+        .nodes
+        .push(NodeInstance::new("batches", "helio.pass.object_batch"));
 
     pulsar_plugins::activate(&pulsar_plugins::resolve(
         pulsar_plugins::installed(),

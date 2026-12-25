@@ -65,7 +65,11 @@ impl ImpostorWant {
     /// impostor); the key [`crate::ImpostorReadyRow`] lists the atlas under while it is
     /// resident. `None` until then, and for a mesh that gets none.
     pub fn key(&self) -> Option<u128> {
-        *self.0.key.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        *self
+            .0
+            .key
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Moves whenever [`Self::key`] changes: an owner that publishes keys writes them
@@ -77,7 +81,11 @@ impl ImpostorWant {
     /// The host's side: records the atlas's key (or that there is none). Does nothing
     /// when it is the key already held.
     pub fn publish(&self, key: Option<u128>) {
-        let mut held = self.0.key.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut held = self
+            .0
+            .key
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if *held != key {
             *held = key;
             self.0.revision.fetch_add(1, Ordering::Release);
@@ -87,12 +95,20 @@ impl ImpostorWant {
     /// The mesh's coarse shape, once the host has loaded it; `None` until then. It stands
     /// whether or not the mesh gets an impostor.
     pub fn outline(&self) -> Option<Arc<MeshOutline>> {
-        self.0.outline.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
+        self.0
+            .outline
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// The host's side: records the mesh's outline.
     pub fn publish_outline(&self, outline: Option<Arc<MeshOutline>>) {
-        *self.0.outline.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = outline;
+        *self
+            .0
+            .outline
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = outline;
     }
 
     /// Whether `other` is this very want (not only the same mesh).

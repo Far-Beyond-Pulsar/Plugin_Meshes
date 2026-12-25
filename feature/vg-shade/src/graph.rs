@@ -13,9 +13,7 @@
 //! [`helio_pass_vg_raster::raster_columns`]). A frame without published cull
 //! inputs (virtual geometry idle) records nothing.
 
-use helio_core::graph::ports::{
-    Access, Buffer, Io, Opt, Port, PortDecl, Texture, Value,
-};
+use helio_core::graph::ports::{Access, Buffer, Io, Opt, Port, PortDecl, Texture, Value};
 use helio_core::{
     PassContext, PortReads, PrepareContext, RenderEnvironment, RenderPass, Result as HelioResult,
 };
@@ -246,7 +244,10 @@ impl VgShadePorts {
             material_table: io.maybe("material_table", helio_mats::MATERIAL_TABLE),
             lights: io.scene(helio_light_api::SCENE_LIGHTS),
             environment: io.host_maybe("environment", helio_core::render_environment::ENVIRONMENT),
-            spaces: io.host_maybe("coordinate_spaces", helio_core::frame_values::COORDINATE_SPACES),
+            spaces: io.host_maybe(
+                "coordinate_spaces",
+                helio_core::frame_values::COORDINATE_SPACES,
+            ),
             spaces_prev: io.host_maybe(
                 "coordinate_spaces_prev",
                 helio_core::frame_values::COORDINATE_SPACES_PREV,
@@ -319,11 +320,7 @@ impl VgShadePass {
 
     /// The shading of `run` (a run drawn through another space tags its
     /// pixels with their instances' remaps, [`VgShade::with_remaps`]).
-    pub fn for_run(
-        device: &wgpu::Device,
-        run: &'static VgRun,
-        sources: &VgShadeSources,
-    ) -> Self {
+    pub fn for_run(device: &wgpu::Device, run: &'static VgRun, sources: &VgShadeSources) -> Self {
         let mut io = Io::default();
         let ports = VgShadePorts::declare(&mut io, run);
         let mut shade = VgShade::new(device, &sources.queue);
@@ -525,7 +522,9 @@ impl RenderPass for VgShadePass {
         let inputs = VgShadeInputs {
             camera: ctx.camera,
             static_objects: cull_inputs.objects,
-            published: cull_inputs.published_objects.zip(cull_inputs.composed_parts),
+            published: cull_inputs
+                .published_objects
+                .zip(cull_inputs.composed_parts),
             coordinate_spaces: spaces.as_ref().unwrap_or(ctx.camera),
             coordinate_spaces_prev: spaces_prev.as_ref().unwrap_or(ctx.camera),
             materials: &materials.buffer,
@@ -548,7 +547,10 @@ impl RenderPass for VgShadePass {
                 bin_capacity: cull.bin_capacity,
                 tile_counters: &raster.tile_counters,
                 tiles: raster.tiles,
-                tau_px: self.tau.as_ref().map_or(1.0, |tau| tau().at(ctx.render_scale())),
+                tau_px: self
+                    .tau
+                    .as_ref()
+                    .map_or(1.0, |tau| tau().at(ctx.render_scale())),
             }),
         };
         let targets = VgShadeTargets {
@@ -564,7 +566,8 @@ impl RenderPass for VgShadePass {
         };
         let culled = ctx.try_value(self.ports.culled);
         self.list_programs(culled.as_ref().map(|c| &*c.segments.segments));
-        self.shade.set_classic_while_compiling(cull_inputs.classic_while_compiling);
+        self.shade
+            .set_classic_while_compiling(cull_inputs.classic_while_compiling);
         let mut rec = ctx.graphics_cmds();
         self.shade.encode_rec(
             ctx.device,

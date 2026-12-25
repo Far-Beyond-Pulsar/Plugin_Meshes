@@ -152,7 +152,8 @@ impl PagePool {
                 attrs: a.as_deref(),
             })
             .collect();
-        let parts: Vec<Option<(u32, Vec<u8>)>> = self.entries.iter().map(|e| e.parts.clone()).collect();
+        let parts: Vec<Option<(u32, Vec<u8>)>> =
+            self.entries.iter().map(|e| e.parts.clone()).collect();
         let page = TestPage::build_with_parts(0, &clusters, &parts);
         let visible = self
             .entries

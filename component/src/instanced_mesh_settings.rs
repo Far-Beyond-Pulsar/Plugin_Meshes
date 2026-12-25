@@ -1,7 +1,7 @@
 //! The project's `mesh_instances` settings group: what the sets of `crate::instanced_mesh_host` may cost.
 
 use helio_mesh_api::MeshSetLimits;
-use helio_settings::{advanced, integer, live, number, toggle, Group};
+use helio_settings::{Group, advanced, integer, live, number, toggle};
 
 /// Triangles in one unit of the passes' budgets.
 const UNIT: f64 = 64.0;
@@ -91,7 +91,9 @@ pub(crate) fn limits(settings: &helio_settings::Resolved) -> MeshSetLimits {
     MeshSetLimits {
         shadow_triangles: units("shadow_triangles", 200.0),
         share_shadows: settings.bool("share_shadows"),
-        instances: settings.number("max_instances").clamp(65_536.0, 4_194_304.0) as u32,
+        instances: settings
+            .number("max_instances")
+            .clamp(65_536.0, 4_194_304.0) as u32,
         classic_triangles: units("classic_triangles", 512.0),
     }
 }
@@ -133,7 +135,11 @@ mod tests {
     #[test]
     fn budgets_are_millions_of_triangles() {
         let of = |millions: f64| {
-            limits(&MESH_INSTANCES.resolve(|key| (key == "shadow_triangles").then_some(Value::Number(millions)))).shadow_triangles
+            limits(
+                &MESH_INSTANCES
+                    .resolve(|key| (key == "shadow_triangles").then_some(Value::Number(millions))),
+            )
+            .shadow_triangles
         };
         assert_eq!((of(64.0), of(0.0)), (1_000_000, 15_625));
     }
@@ -141,13 +147,32 @@ mod tests {
     #[test]
     fn every_setting_reaches_the_passes() {
         let with = |key: &'static str, value: Value| {
-            let settings = MESH_INSTANCES.resolve(move |asked| (asked == key).then(|| value.clone()));
+            let settings =
+                MESH_INSTANCES.resolve(move |asked| (asked == key).then(|| value.clone()));
             (limits(&settings), ray_instances(&settings))
         };
         let shipped = MeshSetLimits::default();
-        assert_eq!(with("share_shadows", Value::Bool(false)).0, MeshSetLimits { share_shadows: false, ..shipped });
-        assert_eq!(with("max_instances", Value::Number(100_000.0)).0, MeshSetLimits { instances: 100_000, ..shipped });
-        assert_eq!(with("classic_triangles", Value::Number(1.0)).0, MeshSetLimits { classic_triangles: 15_625, ..shipped });
+        assert_eq!(
+            with("share_shadows", Value::Bool(false)).0,
+            MeshSetLimits {
+                share_shadows: false,
+                ..shipped
+            }
+        );
+        assert_eq!(
+            with("max_instances", Value::Number(100_000.0)).0,
+            MeshSetLimits {
+                instances: 100_000,
+                ..shipped
+            }
+        );
+        assert_eq!(
+            with("classic_triangles", Value::Number(1.0)).0,
+            MeshSetLimits {
+                classic_triangles: 15_625,
+                ..shipped
+            }
+        );
         assert_eq!(with("ray_instances", Value::Number(100.0)), (shipped, 100));
         let standins = |key: &'static str, value: Value| {
             ray_standins(

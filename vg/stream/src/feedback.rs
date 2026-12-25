@@ -113,12 +113,25 @@ mod tests {
         // The second block starts at page 32.
         let mut words = vec![0u32; 34];
         (words[17], words[33]) = (1 << 18, 0b10 | 1 << 31);
-        assert_eq!(decode(&words, 64), Feedback { wanted: vec![(33, 2)], left_out: 1 });
+        assert_eq!(
+            decode(&words, 64),
+            Feedback {
+                wanted: vec![(33, 2)],
+                left_out: 1
+            }
+        );
     }
 
     #[test]
     fn classes_are_half_octaves_of_the_threshold() {
-        for (ratio, class) in [(0.0, 0), (1.0, 0), (1.01, 1), (1.42, 2), (2.01, 3), (1e30, 15)] {
+        for (ratio, class) in [
+            (0.0, 0),
+            (1.0, 0),
+            (1.01, 1),
+            (1.42, 2),
+            (2.01, 3),
+            (1e30, 15),
+        ] {
             assert_eq!(error_class(ratio), class, "{ratio}");
         }
         for class in 1..CLASSES as u8 {
