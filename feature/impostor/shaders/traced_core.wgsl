@@ -195,27 +195,40 @@ fn traced_local(slot: u32, local: vec3<f32>, along: vec3<f32>, footprint: f32, x
     traced_march(slot, level, local, along / scale, skip, xi.xy, ray);
 }
 
+// The grid's cell the sun line through `point` crosses: where its casters
+// start in the reference list and how many there are (none outside the window
+// or without a grid).
+fn traced_cell_of(point: vec3<f32>) -> TracedCell {
+    if traced_frame.toward.w < 0.5 {
+        return TracedCell(0u, 0u);
+    }
+    let side = u32(traced_frame.window.z);
+    let at = vec2<f32>(dot(point, traced_frame.u.xyz), dot(point, traced_frame.v.xyz));
+    let cell = floor((at - traced_frame.window.xy) / traced_frame.u.w);
+    if any(cell < vec2<f32>(0.0)) || any(cell >= vec2<f32>(f32(side))) {
+        return TracedCell(0u, 0u);
+    }
+    let held = traced_cells[u32(cell.y) * side + u32(cell.x)];
+    let capacity = u32(traced_frame.window.w);
+    return TracedCell(held.offset, min(held.count, capacity - min(held.offset, capacity)));
+}
+
+// Whether the sun line through `point` can meet `tree` on the sun's side of it.
+fn traced_covers(tree: TracedTree, point: vec3<f32>) -> bool {
+    let off = vec2<f32>(dot(tree.center - point, traced_frame.u.xyz), dot(tree.center - point, traced_frame.v.xyz));
+    return dot(off, off) <= tree.radius * tree.radius
+        && dot(tree.center, traced_frame.toward.xyz) + tree.radius >= dot(point, traced_frame.toward.xyz);
+}
+
 // The share of the sun the grid's casters let through to `point`, as the mask
 // of stopped rays. `instances`: the instance rows' casters count (false for a
 // receiver whose cascades keep them); placed casters always do (they cast into
 // no face).
 fn traced_lookup(point: vec3<f32>, footprint: f32, seed: vec3<u32>, instances: bool) -> TracedRay {
     var ray: TracedRay;
-    if traced_frame.toward.w < 0.5 {
-        return ray;
-    }
-    let side = u32(traced_frame.window.z);
-    let at = vec2<f32>(dot(point, traced_frame.u.xyz), dot(point, traced_frame.v.xyz));
-    let cell = floor((at - traced_frame.window.xy) / traced_frame.u.w);
-    if any(cell < vec2<f32>(0.0)) || any(cell >= vec2<f32>(f32(side))) {
-        return ray;
-    }
-    let held = traced_cells[u32(cell.y) * side + u32(cell.x)];
-    let capacity = u32(traced_frame.window.w);
-    let count = min(held.count, capacity - min(held.offset, capacity));
-    ray.references = count;
-    let depth = dot(point, traced_frame.toward.xyz);
-    let walked = min(count, TRACED_MAX_REFS);
+    let held = traced_cell_of(point);
+    ray.references = held.count;
+    let walked = min(held.count, TRACED_MAX_REFS);
     var i = 0u;
     for (; i < walked; i++) {
         if ray.steps >= TRACED_PIXEL_STEPS {
@@ -225,8 +238,7 @@ fn traced_lookup(point: vec3<f32>, footprint: f32, seed: vec3<u32>, instances: b
         if !instances && tree.instance != MESH_TRACED_PLACED {
             continue;
         }
-        let off = vec2<f32>(dot(tree.center, traced_frame.u.xyz), dot(tree.center, traced_frame.v.xyz)) - at;
-        if dot(off, off) > tree.radius * tree.radius || dot(tree.center, traced_frame.toward.xyz) + tree.radius < depth {
+        if !traced_covers(tree, point) {
             continue;
         }
         if tree.instance == MESH_TRACED_PLACED {
@@ -240,6 +252,6 @@ fn traced_lookup(point: vec3<f32>, footprint: f32, seed: vec3<u32>, instances: b
     }
     // Casters left unwalked, unless the ray is already stopped for every
     // threshold (nothing further can change it).
-    ray.cut = select(0u, 1u, i < count && ray.mask != TRACED_ALL);
+    ray.cut = select(0u, 1u, i < held.count && ray.mask != TRACED_ALL);
     return ray;
 }
