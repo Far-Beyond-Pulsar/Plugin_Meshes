@@ -331,6 +331,11 @@ fn tri_bound(set: &TriSet, t: [V3; 3], near: [Near; 4], enough: f32, scratch: &m
     Bound { lower, upper: upper.sqrt().min(lipschitz).max(lower), near }
 }
 
+/// The normal of `t`, as long as twice its area.
+fn face(t: &[V3; 3]) -> V3 {
+    cross(sub(t[1], t[0]), sub(t[2], t[0]))
+}
+
 /// Most corners of a polygon [`clip`] cuts; each cut adds at most one.
 const CORNERS: usize = 15;
 /// A convex polygon: its corners, and how many there are.
@@ -376,7 +381,7 @@ fn along_edge(t: &[V3; 3], s: &[V3; 3]) -> Option<([V3; 3], f32)> {
     };
     let k = (1..3).fold(0, |k, j| if length2(j) > length2(k) { j } else { k });
     let (a, b, c) = (t[k], t[(k + 1) % 3], t[(k + 2) % 3]);
-    let across = scale(cross(normalize(cross(sub(s[1], s[0]), sub(s[2], s[0]))), sub(b, a)), 0.5);
+    let across = scale(cross(normalize(face(s)), sub(b, a)), 0.5);
     let middle = scale(add(a, b), 0.5);
     let ([a, b], across) = if dot(across, sub(centroid(s), middle)) < 0.0 {
         ([b, a], scale(across, -1.0))
@@ -399,8 +404,21 @@ fn along_edge(t: &[V3; 3], s: &[V3; 3]) -> Option<([V3; 3], f32)> {
 /// surface often ends where `t` does, give or take the simplifier's
 /// placement) takes only a strip away: each point of the strip is close to the
 /// rest of `t`, and so are its distances.
+///
+/// Simplifying a flat surface can fold it: `t`, or some of what it lies over, then faces the
+/// other way. So where that shows nothing, those that face away count too, against the
+/// others: how many more lie over a point one way than the other also changes only across an
+/// open edge. (Not at once: the two sides of a sheet thinner than `goal` count to nothing.)
 fn cover(set: &TriSet, t: &[V3; 3], goal: f32, scratch: &mut Scratch) -> Option<f32> {
-    let n = normalize(cross(sub(t[1], t[0]), sub(t[2], t[0])));
+    let mut away = false;
+    cover_by(set, t, goal, &mut away, scratch)
+        .or_else(|| if away { cover_by(set, t, goal, &mut away, scratch) } else { None })
+}
+
+/// [`cover`] by the triangles that face as `t` does; with `away`, by those that face away
+/// too. Leaves in `away` whether there are any.
+fn cover_by(set: &TriSet, t: &[V3; 3], goal: f32, away: &mut bool, scratch: &mut Scratch) -> Option<f32> {
+    let n = normalize(face(t));
     if length(n) < 0.5 {
         return None;
     }
@@ -413,26 +431,35 @@ fn cover(set: &TriSet, t: &[V3; 3], goal: f32, scratch: &mut Scratch) -> Option<
     }
     edges.clear();
     let mut worst = 0.0f32;
+    let both = std::mem::take(away);
     ids.retain(|&i| {
         let s = &set.tris[i as usize];
         // What lies beyond one side of `t` is not over it, and crosses it nowhere.
         let beyond: [[bool; 3]; 3] = std::array::from_fn(|side| s.map(|p| inside(side, p) <= 0.0));
-        let up = dot(cross(sub(s[1], s[0]), sub(s[2], s[0])), n);
-        if up <= 0.0 || beyond.iter().any(|b| b.iter().all(|&x| x))
-        {
+        let up = dot(face(s), n);
+        if beyond.iter().any(|b| b.iter().all(|&x| x)) {
             return false;
         }
-        let mut over = clip(t, s[0], cross(n, sub(s[1], s[0])));
+        *away |= up < 0.0;
+        if up == 0.0 || (up < 0.0 && !both) {
+            return false;
+        }
+        let round = scale(n, up.signum());
+        let mut over = clip(t, s[0], cross(round, sub(s[1], s[0])));
         for k in 1..3 {
-            over = clip(&over.0[..over.1], s[k], cross(n, sub(s[(k + 1) % 3], s[k])));
+            over = clip(&over.0[..over.1], s[k], cross(round, sub(s[(k + 1) % 3], s[k])));
         }
         let over = &over.0[..over.1];
         let mut d = over.iter().fold(0.0, |m: f32, &p| m.max(point_tri_dist2(p, s[0], s[1], s[2])));
         if d > goal * goal {
-            // On a sliver rounding decides where the closest point is; one on
-            // its edges is no nearer than that.
+            // On a sliver rounding decides where the closest point is, and by how much the
+            // corners miss it. One on its edges is no nearer than the closest, nor is the one
+            // each corner lies over.
             let edges = |p: V3| (0..3).map(|k| segment_dist2(p, s[k], s[(k + 1) % 3])).fold(f32::INFINITY, f32::min);
-            d = over.iter().fold(0.0, |m, &p| m.max(edges(p).min(point_tri_dist2(p, s[0], s[1], s[2]))));
+            let below = |p: V3| dot(sub(p, s[0]), face(s)) / up;
+            d = over.iter().fold(0.0, |m, &p| {
+                m.max(edges(p).min(point_tri_dist2(p, s[0], s[1], s[2])).min(below(p) * below(p)))
+            });
         }
         let d = d.sqrt();
         if d > goal {
@@ -476,24 +503,27 @@ fn cover(set: &TriSet, t: &[V3; 3], goal: f32, scratch: &mut Scratch) -> Option<
     // large, a point of a strip gets out of it along one of the other two
     // sides, which meet the strip's at angles of these sines.
     let share: [f32; 3] = std::array::from_fn(|k| strip[k] / inside(k, t[(k + 2) % 3]));
-    let away = (0..3).fold(0.0, |sum, k| {
+    let out = (0..3).fold(0.0, |sum, k| {
         let sine = |j: usize| length(cross(sides[k], sides[j]));
         sum + strip[k] / sine((k + 1) % 3).min(sine((k + 2) % 3))
     });
-    let bound = worst + away;
+    let bound = worst + out;
     let left = 1.0 - share.iter().sum::<f32>();
     // (A sliver's shares can be anything; they fail this.)
     if !(left >= 0.5 && bound <= goal) {
         return None;
     }
-    // Some triangle must lie over the middle of what is left. Side `k` is
-    // opposite corner `k + 2`.
+    // Some triangle must lie over the middle of what is left, more of them one way than the
+    // other. Side `k` is opposite corner `k + 2`.
     let middle = (0..3).fold([0.0; 3], |m, k| add(m, scale(t[(k + 2) % 3], share[k] + left / 3.0)));
     let over = |&i: &u32| {
         let s = &set.tris[i as usize];
-        (0..3).all(|k| dot(cross(n, sub(s[(k + 1) % 3], s[k])), sub(middle, s[k])) >= 0.0)
+        let way = dot(face(s), n).signum();
+        let round = scale(n, way);
+        let over = (0..3).all(|k| dot(cross(round, sub(s[(k + 1) % 3], s[k])), sub(middle, s[k])) >= 0.0);
+        if over { way as i32 } else { 0 }
     };
-    ids.iter().any(over).then_some(bound)
+    (ids.iter().map(over).sum::<i32>() != 0).then_some(bound)
 }
 
 /// Tighten the bound `b` of `t` by midpoint subdivision until it is below
@@ -1041,6 +1071,34 @@ mod tests {
                 ]
             })
             .collect()
+    }
+
+    /// A triangle lies as close to a flat surface when it faces away, and a surface with a fold
+    /// in it covers what it did.
+    #[test]
+    fn a_fold_of_a_flat_surface_covers_it() {
+        let mut pos = Vec::new();
+        let flat = field(4, 0.0, &mut pos).into_iter().map(|t| t.map(|v| pos[v as usize]));
+        let flat: Vec<[V3; 3]> = flat.collect();
+        let t = [[3.0, 2.0, 0.0], [17.0, 5.0, 0.0], [9.0, 21.0, 0.0]];
+        let turned = [t[0], t[2], t[1]];
+        let cover = |tris: &[[V3; 3]], t: &[V3; 3]| {
+            cover(&TriSet::new(tris.to_vec()), t, 0.01, &mut Scratch::default())
+        };
+        assert!(cover(&flat, &t).is_some_and(|x| x < 1e-5));
+        assert!(cover(&flat, &turned).is_some_and(|x| x < 1e-5));
+        // One of its triangles goes too far and comes back: `[a, b, c]` as `[a, b, d]`,
+        // `[b, c, d]` and `[c, a, d]` with `d` past the side from `b` to `c`.
+        let mut folded = flat.clone();
+        let [a, b, c] = folded.swap_remove(30);
+        let d = sub(scale(add(b, c), 0.65), scale(a, 0.3));
+        folded.extend([[a, b, d], [b, c, d], [c, a, d]]);
+        assert!(dot(face(&[b, c, d]), face(&[a, b, c])) < 0.0);
+        assert!(cover(&folded, &t).is_some_and(|x| x < 1e-5));
+        // A hole is still one.
+        let mut open = flat.clone();
+        open.swap_remove(30);
+        assert_eq!(cover(&open, &t), None);
     }
 
     /// What a group's error is at least decides how much is worked out, and
