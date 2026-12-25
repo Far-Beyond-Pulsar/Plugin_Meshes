@@ -515,10 +515,10 @@ impl RenderPass for MeshShadowDrawer {
         }
         if let Some(cull) = self.caster_cull.as_mut() {
             let state = cull.proxies(proxy_drawer.as_deref().filter(|_| representation.is_some()));
-            self.sources_cast = state.switch_pixels > 0.0;
+            self.sources_cast = state.switch_size.0 > 0.0;
             let camera = &ctx.camera_data.proj;
-            let view = if state.switch_pixels > 0.0 {
-                [camera[5].to_bits(), camera[15].to_bits(), ctx.height]
+            let view = if state.switch_size.0 > 0.0 {
+                [camera[5].to_bits(), camera[15].to_bits(), ctx.display[1]]
             } else {
                 [0; 3]
             };
@@ -674,7 +674,7 @@ impl RenderPass for MeshShadowDrawer {
                     face_pages: &self.dirty_buffers.face_pages,
                     camera: ctx.camera,
                     representation: representation.as_ref().map(|rows| &rows.buffer),
-                    view_height: ctx.height,
+                    display_height: ctx.display[1],
                     min_texels: data.budget.min_caster_texels,
                     live: LIVE_STATIC,
                     cluster_rows: cluster_object_rows,
@@ -776,7 +776,7 @@ impl RenderPass for MeshShadowDrawer {
                     face_pages: &self.dirty_buffers.face_pages,
                     camera: ctx.camera,
                     representation: representation.as_ref().map(|rows| &rows.buffer),
-                    view_height: ctx.height,
+                    display_height: ctx.display[1],
                     min_texels: data.budget.min_caster_texels,
                     live: LIVE_STATIC,
                     cluster_rows: cluster_object_rows,

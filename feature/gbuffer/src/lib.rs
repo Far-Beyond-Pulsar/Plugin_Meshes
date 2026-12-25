@@ -77,6 +77,9 @@ pub struct GBufferGlobals {
     /// The host-driven frame clock (`PrepareContext::time`): the
     /// shader-graph `time` node.
     pub time: f32,
+    /// The share of the display's resolution the frame renders at.
+    pub render_scale: f32,
+    pub _pad: [u32; 3],
 }
 
 // ── Pass struct ───────────────────────────────────────────────────────────────
@@ -719,6 +722,8 @@ impl RenderPass for GBufferPass {
             screen_width: ctx.width as f32,
             screen_height: ctx.height as f32,
             time: ctx.time,
+            render_scale: ctx.render_scale(),
+            _pad: [0; 3],
         };
         ctx.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
         Ok(())
@@ -1239,7 +1244,7 @@ impl GBufferPass {
         let specular_aa = self.specular_aa.constants();
         let feedback_layout = self.feedback_layout;
         let clipped = self.view.clipped;
-        let switch_pixels = self.impostor_switch.pixels;
+        let switch_size = self.impostor_switch.size.0;
         let dissolve_band = self.impostor_switch.dissolve_band;
         let row_dissolve = if self.row_dissolve { 1.0 } else { 0.0 };
         let front_face = helio_mesh_api::front_face(self.view.front_face(), key.feature_flags);
@@ -1307,7 +1312,7 @@ impl GBufferPass {
                             compilation_options: wgpu::PipelineCompilationOptions {
                                 constants: &[
                                     ("LIGHTMAP_PAYLOAD", if lightmap_payload { 1.0 } else { 0.0 }),
-                                    ("MESH_SWITCH_PIXELS", f64::from(switch_pixels)),
+                                    ("MESH_SWITCH_SIZE", f64::from(switch_size)),
                                     ("MESH_DISSOLVE_BAND", f64::from(dissolve_band)),
                                     ("MESH_ROW_DISSOLVE", row_dissolve),
                                 ],

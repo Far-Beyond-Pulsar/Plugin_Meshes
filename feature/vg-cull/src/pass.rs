@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use helio_core::graph::ports::{Buffer, Io, Opt, Port, PortDecl, Texture, Value};
 use helio_core::{
-    PassContext, PassIo, PortReads, PrepareContext, RenderPass, Result as HelioResult,
+    DisplayPixels, PassContext, PassIo, PortReads, PrepareContext, RenderPass, Result as HelioResult,
 };
 use helio_vg_format::VgRun;
 
@@ -261,7 +261,8 @@ impl VgCullEarlyPass {
 /// Settings that change at runtime (project settings), re-read every frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VgCullDynamic {
-    pub tau_px: f32,
+    /// The error threshold: [`crate::VgCullConfig::tau_px`] is this one in the frame's pixels.
+    pub tau: DisplayPixels,
     /// Prefetch band: see [`crate::VgCullConfig::prefetch_factor`].
     pub prefetch_factor: f32,
     /// Overdraw valve limit: see [`crate::VgCullConfig::tile_density_limit`].
@@ -364,13 +365,11 @@ impl RenderPass for VgCullEarlyPass {
         };
         let inputs = data.as_inputs();
         let mut core = self.core.lock().unwrap();
+        core.config.render_scale = ctx.render_scale();
         if let Some(source) = &self.settings {
             let s = source();
-            core.config.tau_px = if s.tau_px.is_finite() {
-                s.tau_px.clamp(0.01, 1.0e6)
-            } else {
-                1.0
-            };
+            let tau_px = s.tau.at(core.config.render_scale);
+            core.config.tau_px = if tau_px.is_finite() { tau_px.clamp(0.01, 1.0e6) } else { 1.0 };
             core.config.prefetch_factor = if s.prefetch_factor.is_finite() {
                 s.prefetch_factor.clamp(1.0, 16.0)
             } else {

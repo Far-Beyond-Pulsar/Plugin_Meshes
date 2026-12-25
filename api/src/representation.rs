@@ -10,6 +10,8 @@
 //! ([`REPRESENTATION_SNIPPET`]) that the geometry cull and the impostor cull
 //! both call, so exactly one of them draws it.
 
+use helio_core::DisplayPixels;
+
 /// The classic geometry is not drawn in main views.
 pub const REPRESENTATION_SUPPRESSED: u32 = 1;
 /// A baked impostor of the instance's mesh is ready.
@@ -24,8 +26,8 @@ pub const REPRESENTATION_SLOT_SHIFT: u32 = 8;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ImpostorSwitch {
     /// The impostor draws an instance whose bounding sphere is no wider than
-    /// this many pixels. 0: never (no impostor drawer in the graph).
-    pub pixels: f32,
+    /// this on the display. 0: never (no impostor drawer in the graph).
+    pub size: DisplayPixels,
     /// A band outside the switch, as a fraction of the switch width, in which
     /// the geometry and the impostor both draw and dissolve into each other
     /// pixel by pixel (the "Dissolve band" section of `representation.wgsl`).
@@ -36,7 +38,7 @@ pub struct ImpostorSwitch {
 impl Default for ImpostorSwitch {
     fn default() -> Self {
         Self {
-            pixels: 0.0,
+            size: DisplayPixels(0.0),
             dissolve_band: 0.0,
         }
     }
@@ -84,7 +86,7 @@ pub const REPRESENTATION_SNIPPET: helio_core::shader::ShaderSnippet =
     helio_core::wgsl_snippet!("//!use mesh_representation", "shaders/representation.wgsl");
 
 /// A mesh whose bounding radius is at least this many metres switches to its
-/// impostor at the full [`ImpostorSwitch::pixels`] width; a smaller one at a
+/// impostor at the full [`ImpostorSwitch::size`]; a smaller one at a
 /// width in proportion to its radius (`mesh_impostor_switch_width`), so it
 /// switches no nearer than a mesh of this radius would. With the default 512 px
 /// switch at a 1080-line view that is about 15 m: a grass clump a few metres
@@ -92,24 +94,24 @@ pub const REPRESENTATION_SNIPPET: helio_core::shader::ShaderSnippet =
 /// distant ones become impostors. Trees (radius 5 to 15 m) are unaffected.
 pub const IMPOSTOR_SWITCH_FULL_RADIUS: f32 = 4.0;
 
-/// The switch width, in pixels, of a mesh of bounding `radius` (the CPU twin
+/// The switch width, in display pixels, of a mesh of bounding `radius` (the CPU twin
 /// of `mesh_impostor_switch_width`).
 pub fn impostor_switch_width(radius: f32, switch: ImpostorSwitch) -> f32 {
-    switch.pixels * (radius / IMPOSTOR_SWITCH_FULL_RADIUS).min(1.0)
+    switch.size.0 * (radius / IMPOSTOR_SWITCH_FULL_RADIUS).min(1.0)
 }
 
 /// The CPU twin of `mesh_impostor_takes` for a perspective view: `distance`
 /// from the eye to the sphere's centre, `projection_y` the projection
-/// matrix's `[1][1]`.
+/// matrix's `[1][1]`, `display_height` the display's rows.
 pub fn impostor_takes(
     distance: f32,
     radius: f32,
     projection_y: f32,
-    view_height: f32,
+    display_height: f32,
     switch: ImpostorSwitch,
 ) -> bool {
     let width = impostor_switch_width(radius, switch);
-    width > 0.0 && distance > radius && radius * projection_y.abs() * view_height <= width * distance
+    width > 0.0 && distance > radius && radius * projection_y.abs() * display_height <= width * distance
 }
 
 /// The menu category of the mesh impostors' debug views.
@@ -181,7 +183,7 @@ mod tests {
     #[test]
     fn an_impostor_takes_what_is_small_on_screen() {
         let switch = ImpostorSwitch {
-            pixels: 256.0,
+            size: DisplayPixels(256.0),
             ..ImpostorSwitch::default()
         };
         // A 5 m sphere, 60 degree view, 1080 rows: 256 px wide at 36.5 m.
@@ -196,7 +198,7 @@ mod tests {
     #[test]
     fn a_small_mesh_switches_no_nearer_than_a_full_radius_mesh() {
         let switch = ImpostorSwitch {
-            pixels: 512.0,
+            size: DisplayPixels(512.0),
             ..ImpostorSwitch::default()
         };
         let p = 1.0 / (30.0f32.to_radians()).tan();
