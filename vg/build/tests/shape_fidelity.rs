@@ -588,7 +588,7 @@ pub fn cpu_ab(name: &str, mesh: &RawMesh, height: u32, out: Option<&Path>) -> Ve
     // VGFIX_KEEP_COVER: as with the project setting Keep Thin Shapes.
     let keep = std::env::var_os("VGFIX_KEEP_COVER").is_some();
     let options = BuildOptions { content_id: [1, 2], resident_levels: 2 };
-    let bytes = build_vgeo_observed(&mesh.input(), &options, keep, &mut |_| {}).unwrap();
+    let bytes = build_vgeo_observed(&mesh.input(), None, &options, keep, &mut |_| {}).unwrap();
     let r = VgeoReader::parse(&bytes).unwrap();
     let (c, rad) = mesh.bounds();
     let full = full_tris(mesh);
@@ -1291,7 +1291,7 @@ fn cpu_ladder_real_meshes() {
         let mesh = read_mesh(Path::new(&path));
         let options = BuildOptions { content_id: [1, 2], resident_levels: 2 };
         let started = std::time::Instant::now();
-        let bytes = build_vgeo_observed(&mesh.input(), &options, keep, &mut |_| {}).unwrap();
+        let bytes = build_vgeo_observed(&mesh.input(), None, &options, keep, &mut |_| {}).unwrap();
         let took = started.elapsed().as_secs_f32();
         let r = VgeoReader::parse(&bytes).unwrap();
         let (c, rad) = mesh.bounds();

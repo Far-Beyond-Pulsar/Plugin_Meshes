@@ -35,6 +35,7 @@ mod reader;
 mod charts;
 mod explain;
 mod simplify;
+mod skin;
 mod thin;
 mod widen;
 // meshopt's C++ allocator on wasm32 (no C++ standard library there).
@@ -54,6 +55,8 @@ pub use part_chains::{build_part_chains, part_chain_dag, part_row, PartChain, Pa
 pub use parts::{build_parts, group_parts, Grouping, PartsOptions, PartsStats};
 pub use helio_vg_format::parts::{density_for, quat_rotate, rank_of, survivor_scale, survives, Instance, InstanceDraw, PartsAsset, PartsPlan, PartsTuning, PartsView, ProtoLod, Prototype, PARTS_MAGIC, PARTS_VERSION};
 pub use reader::{PageView, ParseError, VgeoReader};
+pub use skin::Skin;
+pub use helio_vg_format::skin::Influences;
 
 /// Builder revision stored in the upper 16 bits of asset flags. The binary
 /// format stays readable, but derived caches from older algorithms must cook
@@ -89,7 +92,7 @@ pub fn keeps_cover(header: &helio_vg_format::VgeoHeader) -> bool {
 /// Build a `.vgeo` from a mesh. Same input and options give the same bytes
 /// regardless of thread count.
 pub fn build_vgeo(mesh: &MeshInput, opts: &BuildOptions) -> Result<Vec<u8>, BuildError> {
-    build_vgeo_observed(mesh, opts, false, &mut |_| {})
+    build_vgeo_observed(mesh, None, opts, false, &mut |_| {})
 }
 
 /// [`build_vgeo`], telling `done` each stage as it ends (a level's stages once a level).
@@ -98,14 +101,18 @@ pub fn build_vgeo(mesh: &MeshInput, opts: &BuildOptions) -> Result<Vec<u8>, Buil
 /// they did and do not fade out with distance, at the cost of a slightly
 /// different shape. A mesh that only becomes virtual geometry with more freedom
 /// (see `dag`) gets this either way.
+///
+/// With a `skin` the file also says which joints move each vertex, and its errors are bounds
+/// for every pose of a skeleton whose joints turn about their pivots (see [`Skin`]).
 pub fn build_vgeo_observed(
     mesh: &MeshInput,
+    skin: Option<&Skin>,
     opts: &BuildOptions,
     keep_cover: bool,
     done: &mut dyn FnMut(Stage),
 ) -> Result<Vec<u8>, BuildError> {
     let mut file = Err(BuildError::EmptyMesh);
-    dag::build_dag_observed(mesh, keep_cover, done, &mut |dag| {
+    dag::build_dag_observed(mesh, skin, keep_cover, done, &mut |dag| {
         file = write_vgeo(dag, mesh.attributes, mesh.attribute_stride, opts);
         !matches!(file, Err(BuildError::RootTooLarge { .. }))
     })?;

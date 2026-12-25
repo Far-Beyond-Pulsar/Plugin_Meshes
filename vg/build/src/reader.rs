@@ -9,6 +9,7 @@ use std::fmt;
 use std::sync::OnceLock;
 
 use bytemuck::Pod;
+use helio_vg_format::skin::{self, Influences};
 use helio_vg_format::*;
 
 use crate::file::*;
@@ -305,6 +306,21 @@ impl<'a> PageView<'a> {
             tris,
             attributes,
         })
+    }
+
+    /// The joints that move cluster `i` and each of its vertices (`helio_vg_format::skin`);
+    /// `None` for a cluster without `GpuCluster::FLAG_SKINNED`.
+    pub fn skin(&self, i: u32) -> Result<Option<(Vec<u16>, Vec<Influences>)>, ParseError> {
+        let c = self.cluster(i)?;
+        if c.flags & GpuCluster::FLAG_SKINNED == 0 {
+            return Ok(None);
+        }
+        let attributes: u32 = read_pod(self.bytes, c.vertex_offset as usize + 4 * (POS_BLOCK_HEADER_WORDS - 1))?;
+        let block = self.bytes.get(skin::block_offset(attributes, self.meta.attribute_stride, &c) as usize..);
+        block
+            .and_then(|b| skin::decode(b, c.vert_count() as usize))
+            .ok_or(ParseError::Truncated)
+            .map(Some)
     }
 
     /// Each local vertex's part, as an offset from the cluster's first part row

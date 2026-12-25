@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use helio_vg_format::skin::{self, Influences, INFLUENCES, WEIGHT_ONE};
 use helio_vg_format::{GpuCluster, GpuClusterBounds, PageHeader, ATTR_STRIDE, CLUSTER_MAX_VERTS, POS_BLOCK_HEADER_WORDS};
 
 const RECORD: usize = std::mem::size_of::<GpuCluster>();
@@ -45,16 +46,33 @@ enum Stream {
     Uv = Stream::Tangent as usize + 3,
     /// The parts of a composed plant's vertices.
     Part = Stream::Uv as usize + 8,
-    Count,
+    /// Of a skinned page, stored only for one: what names each joint of a vertex
+    /// ([`split_moved`]), the joints named outright, the weights after the first.
+    Joint,
+    JointLow,
+    JointHigh,
+    Weight,
+    Count = Stream::Weight as usize + INFLUENCES - 1,
 }
 
 const STREAMS: usize = Stream::Count as usize;
+
+/// A joint its predictor does not have.
+const OTHER_JOINT: u8 = INFLUENCES as u8;
+/// No further joint.
+const NO_JOINT: u8 = OTHER_JOINT + 1;
+
+/// The streams a page has.
+fn streams(skinned: bool) -> usize {
+    if skinned { STREAMS } else { Stream::Joint as usize }
+}
 
 /// A vertex as the predictions read it.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
 struct Vertex {
     lattice: [i32; 3],
     attributes: [u8; STRIDE],
+    moved: Influences,
 }
 
 impl Vertex {
@@ -258,9 +276,9 @@ fn pad4(n: usize) -> usize {
     n.next_multiple_of(4)
 }
 
-/// The streams of `page`, or `None` when it does not have the layout they
-/// describe (the caller checks the rest by joining them again).
-pub fn split(page: &[u8]) -> Option<Vec<u8>> {
+/// The streams of `page` and whether it is a skinned one, or `None` when it does not have the
+/// layout they describe (the caller checks the rest by joining them again).
+pub fn split(page: &[u8]) -> Option<(Vec<u8>, bool)> {
     let header: PageHeader = bytemuck::pod_read_unaligned(page.get(..HEADER)?);
     let clusters = header.cluster_count as usize;
     let mut out: [Vec<u8>; STREAMS] = std::array::from_fn(|_| Vec::new());
@@ -281,8 +299,10 @@ pub fn split(page: &[u8]) -> Option<Vec<u8>> {
     out[Stream::Bounds as usize] = planes(bounds, BOUNDS);
 
     let mut seen = Seen::default();
+    let mut skinned = false;
     for record in records.chunks_exact(RECORD) {
         let cluster: GpuCluster = bytemuck::pod_read_unaligned(record);
+        skinned |= cluster.flags & GpuCluster::FLAG_SKINNED != 0;
         split_cluster(page, &cluster, &mut seen, &mut out)?;
     }
 
@@ -290,13 +310,14 @@ pub fn split(page: &[u8]) -> Option<Vec<u8>> {
     for v in [header.version, header.page_id, header.cluster_count] {
         all.extend_from_slice(&v.to_le_bytes());
     }
-    for stream in &out {
+    let out = &out[..streams(skinned)];
+    for stream in out {
         all.extend_from_slice(&(stream.len() as u32).to_le_bytes());
     }
-    for stream in &out {
+    for stream in out {
         all.extend_from_slice(stream);
     }
-    Some(all)
+    Some((all, skinned))
 }
 
 fn split_cluster(page: &[u8], c: &GpuCluster, seen: &mut Seen, out: &mut [Vec<u8>; STREAMS]) -> Option<()> {
@@ -388,6 +409,32 @@ fn split_vertex(v: &Vertex, from: From, seen: &mut Seen, out: &mut [Vec<u8>; STR
         push(Stream::Uv as usize + k * 2, left as u8);
         push(Stream::Uv as usize + k * 2 + 1, (left >> 8) as u8);
     }
+    if v.moved != Influences::default() {
+        split_moved(&v.moved, &near.moved, out);
+    }
+}
+
+/// What moves a vertex, beside what moves the one `near` it: each joint as its place among
+/// those of `near`, a weight as its change from that joint's there. The first weight is what
+/// the others leave of one.
+fn split_moved(moved: &Influences, near: &Influences, out: &mut [Vec<u8>; STREAMS]) {
+    for k in 0..INFLUENCES {
+        let (joint, weight) = (moved.joints[k], moved.weights[k]);
+        if weight == 0 {
+            out[Stream::Joint as usize].push(NO_JOINT);
+            return;
+        }
+        let place = (0..INFLUENCES).find(|&n| near.weights[n] > 0 && near.joints[n] == joint);
+        out[Stream::Joint as usize].push(place.map_or(OTHER_JOINT, |n| n as u8));
+        if place.is_none() {
+            out[Stream::JointLow as usize].push(joint as u8);
+            out[Stream::JointHigh as usize].push((joint >> 8) as u8);
+        }
+        if k > 0 {
+            let guess = place.map_or(0, |n| near.weights[n]);
+            out[Stream::Weight as usize + k - 1].push(weight.wrapping_sub(guess));
+        }
+    }
 }
 
 fn read_vertices(page: &[u8], c: &GpuCluster, count: usize) -> Option<Vec<Vertex>> {
@@ -411,14 +458,21 @@ fn read_vertices(page: &[u8], c: &GpuCluster, count: usize) -> Option<Vec<Vertex
         from += n as usize;
         Some(v)
     };
-    (0..count)
-        .map(|v| {
+    let moved = if c.flags & GpuCluster::FLAG_SKINNED != 0 {
+        skin::decode(page.get(attributes + count * STRIDE..)?, count)?.1
+    } else {
+        vec![Influences::default(); count]
+    };
+    moved
+        .into_iter()
+        .enumerate()
+        .map(|(v, moved)| {
             let mut lattice = [0i32; 3];
             for axis in 0..3 {
                 lattice[axis] = anchor[axis].wrapping_add(take(bits[axis])?) as i32;
             }
             let record = attributes + v * STRIDE;
-            Some(Vertex { lattice, attributes: page.get(record..record + STRIDE)?.try_into().ok()? })
+            Some(Vertex { lattice, attributes: page.get(record..record + STRIDE)?.try_into().ok()?, moved })
         })
         .collect()
 }
@@ -451,16 +505,16 @@ fn ended() -> String {
     "vgeo: stored page ends early".into()
 }
 
-/// The page, `page_bytes` long, whose [`split`] is `streams`.
-pub fn join(streams: &[u8], page_bytes: usize) -> Result<Vec<u8>, String> {
-    let head = |k: usize| word(streams, k * 4).ok_or_else(ended);
+/// The page, `page_bytes` long, whose [`split`] is `stored`, a skinned one or not.
+pub fn join(stored: &[u8], skinned: bool, page_bytes: usize) -> Result<Vec<u8>, String> {
+    let head = |k: usize| word(stored, k * 4).ok_or_else(ended);
     let (version, page_id, cluster_count) = (head(0)?, head(1)?, head(2)?);
     let clusters = cluster_count as usize;
-    let mut at = (3 + STREAMS) * 4;
+    let mut at = (3 + streams(skinned)) * 4;
     let mut reader = Reader { streams: [&[]; STREAMS] };
-    for (k, stream) in reader.streams.iter_mut().enumerate() {
+    for (k, stream) in reader.streams.iter_mut().enumerate().take(streams(skinned)) {
         let len = head(3 + k)? as usize;
-        *stream = at.checked_add(len).and_then(|end| streams.get(at..end)).ok_or_else(ended)?;
+        *stream = at.checked_add(len).and_then(|end| stored.get(at..end)).ok_or_else(ended)?;
         at += len;
     }
     let tables = clusters
@@ -496,6 +550,7 @@ pub fn join(streams: &[u8], page_bytes: usize) -> Result<Vec<u8>, String> {
     let mut indices: Vec<u8> = Vec::with_capacity(page_bytes / 4);
     let mut attribute_words = Vec::with_capacity(clusters);
     let mut all: Vec<Vertex> = Vec::new();
+    let mut moved: Vec<Influences> = Vec::new();
     let mut vertices: Vec<Vertex> = Vec::with_capacity(CLUSTER_MAX_VERTS as usize);
     for record in &mut cluster_records {
         record.vertex_offset = positions.len() as u32;
@@ -506,6 +561,12 @@ pub fn join(streams: &[u8], page_bytes: usize) -> Result<Vec<u8>, String> {
         write_positions(&vertices, &mut positions);
         for v in &vertices {
             attributes.extend_from_slice(&v.attributes);
+        }
+        if record.flags & GpuCluster::FLAG_SKINNED != 0 {
+            moved.clear();
+            moved.extend(vertices.iter().map(|v| v.moved));
+            let block = skin::encode(&moved).ok_or("vgeo: stored page has a cluster of too many joints")?;
+            attributes.extend_from_slice(&block);
         }
     }
     let position_offset = tables;
@@ -547,6 +608,7 @@ fn join_triangles(
     indices: &mut Vec<u8>,
 ) -> Result<(), String> {
     let bad = || "vgeo: stored page names a vertex it does not hold".to_string();
+    let skinned = c.flags & GpuCluster::FLAG_SKINNED != 0;
     let mut edges = Edges::new();
     for _ in 0..c.tri_count() {
         let code = reader.next(Stream::Edge as usize)?;
@@ -575,7 +637,7 @@ fn join_triangles(
                     return Err(bad());
                 }
                 let from = predictor(vertices, made, edge, t, k);
-                let vertex = join_vertex(reader, from, all)?;
+                let vertex = join_vertex(reader, from, skinned, all)?;
                 vertices.push(vertex);
             }
         }
@@ -595,7 +657,7 @@ fn join_triangles(
     Ok(())
 }
 
-fn join_vertex(reader: &mut Reader<'_>, from: From, all: &mut Vec<Vertex>) -> Result<Vertex, String> {
+fn join_vertex(reader: &mut Reader<'_>, from: From, skinned: bool, all: &mut Vec<Vertex>) -> Result<Vertex, String> {
     if reader.next(Stream::Known as usize)? != 0 {
         let back = reader.next2(Stream::ReferenceLow as usize)? as usize;
         return all
@@ -636,8 +698,32 @@ fn join_vertex(reader: &mut Reader<'_>, from: From, all: &mut Vec<Vertex>) -> Re
         let uv = from.uv(k).wrapping_add(left as u16);
         v.attributes[8 + 2 * k..10 + 2 * k].copy_from_slice(&uv.to_le_bytes());
     }
+    if skinned {
+        v.moved = join_moved(reader, &near.moved)?;
+    }
     all.push(v);
     Ok(v)
+}
+
+fn join_moved(reader: &mut Reader<'_>, near: &Influences) -> Result<Influences, String> {
+    let mut moved = Influences::default();
+    let mut rest = WEIGHT_ONE as u8;
+    for k in 0..INFLUENCES {
+        let place = reader.next(Stream::Joint as usize)?;
+        if place >= NO_JOINT {
+            break;
+        }
+        let known = usize::from(place) < INFLUENCES;
+        moved.joints[k] =
+            if known { near.joints[usize::from(place)] } else { reader.next2(Stream::JointLow as usize)? as u16 };
+        if k > 0 {
+            let guess = if known { near.weights[usize::from(place)] } else { 0 };
+            moved.weights[k] = guess.wrapping_add(reader.next(Stream::Weight as usize + k - 1)?);
+            rest = rest.wrapping_sub(moved.weights[k]);
+        }
+    }
+    moved.weights[0] = rest;
+    Ok(moved)
 }
 
 /// A cluster's position block (`helio_vg_build::file`): the lattice's corner,

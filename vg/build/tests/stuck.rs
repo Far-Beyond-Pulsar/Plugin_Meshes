@@ -166,7 +166,7 @@ fn a_build_says_whether_it_keeps_the_cover_of_thin_shapes() {
     let mesh = fronds();
     for keep in [false, true] {
         let options = BuildOptions::default();
-        let bytes = build_vgeo_observed(&mesh.input(), &options, keep, &mut |_| {}).unwrap();
+        let bytes = build_vgeo_observed(&mesh.input(), None, &options, keep, &mut |_| {}).unwrap();
         let r = VgeoReader::parse(&bytes).unwrap();
         assert_eq!(keeps_cover(&r.header), keep);
         assert!(is_current_cook(&r.header));

@@ -340,6 +340,7 @@ pub mod debug_view;
 pub mod parts;
 pub mod report;
 pub mod run;
+pub mod skin;
 pub use run::{VgInstanceSource, VgPublished, VgRun, VgRunGate, VgRunNames, VgRunTree, INSTANCE_COUNT_WORD, INSTANCE_COUNT_WORDS, NO_REMAP};
 pub mod testing;
 
@@ -407,6 +408,9 @@ impl GpuCluster {
     /// ordinary cluster never has it, and its passes never read the bytes
     /// (WGSL `VG_CLUSTER_FLAG_PARTS`, `vgd_vertex_part`).
     pub const FLAG_PARTS: u32 = 4;
+    /// Joints move the cluster's vertices: a block after its attribute records says
+    /// which ([`skin`]). Set on every cluster of a skinned asset and on no other.
+    pub const FLAG_SKINNED: u32 = 8;
     /// `flags >> PART_SHIFT`: in an asset cooked from parts with their own
     /// level chains (`helio_vg_build::build_part_chains`), the first part row
     /// of the cluster's parts; a vertex's own row is that plus its part byte
@@ -741,6 +745,12 @@ pub struct GpuAssetHeader {
     pub flags: u32,
     /// Bounding sphere of the asset (object space): centre xyz, radius.
     pub bounds: [f32; 4],
+}
+
+impl GpuAssetHeader {
+    /// In [`Self::flags`]: joints move the asset's vertices ([`skin`]), so its places and
+    /// bounds are those of the rest pose.
+    pub const FLAG_SKINNED: u32 = 2;
 }
 
 // ── Instances (produced by the VG scene derivation, read by cull) ──────────

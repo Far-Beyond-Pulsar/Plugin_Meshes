@@ -270,7 +270,7 @@ fn one(job: &Value, o: &Options) -> Result<Value, String> {
         true => {
             lap();
             let cpu = process::cpu_seconds();
-            let file = helio_vg_build::build_vgeo_observed(&input, &helio_vg_build::BuildOptions::default(), true, &mut |_| {}).map_err(|e| format!("virtual geometry: {e}"))?;
+            let file = helio_vg_build::build_vgeo_observed(&input, None, &helio_vg_build::BuildOptions::default(), true, &mut |_| {}).map_err(|e| format!("virtual geometry: {e}"))?;
             out["vg"] = json!({"bytes": file.len(), "cook_s": lap(), "cook_cpu_s": process::cpu_seconds() - cpu});
             Some(file)
         }

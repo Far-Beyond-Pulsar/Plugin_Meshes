@@ -1,6 +1,7 @@
 //! `.vgeo` writer: cluster encoding, page packing, hierarchy, container.
 
 use bytemuck::bytes_of;
+use helio_vg_format::skin::{self, Influences};
 use helio_vg_format::*;
 use rayon::prelude::*;
 
@@ -85,6 +86,13 @@ fn cone_for(dag: &Dag, tris: &[[u32; 3]]) -> u32 {
         }
     }
     let disabled = pack_cone([0.0, 0.0, 1.0], 1.0);
+    // Of several joints each turns its part of the cluster its own way.
+    let mut moved = tris.iter().flatten().filter_map(|&v| dag.vs.skin.get(v as usize));
+    if let Some(first) = moved.next() {
+        if first.weights[1] > 0 || moved.any(|m| m != first) {
+            return disabled;
+        }
+    }
     let axis = normalize(sum);
     if normals.is_empty() || axis == [0.0; 3] {
         return disabled;
@@ -128,7 +136,7 @@ impl Lattice {
     }
 }
 
-fn encode_cluster(dag: &Dag, ci: usize, attrs: &[u8], stride: usize, lat: &Lattice) -> Enc {
+fn encode_cluster(dag: &Dag, ci: usize, attrs: &[u8], stride: usize, lat: &Lattice) -> Result<Enc, BuildError> {
     let c = &dag.clusters[ci];
     let mut verts: Vec<u32> = Vec::new();
     let mut idx = Vec::with_capacity(c.tris.len() * 3 + 3);
@@ -198,11 +206,16 @@ fn encode_cluster(dag: &Dag, ci: usize, attrs: &[u8], stride: usize, lat: &Latti
         attr.push(0);
     }
 
+    if !dag.vs.skin.is_empty() {
+        let moved: Vec<Influences> = verts.iter().map(|&v| dag.vs.skin[v as usize]).collect();
+        attr.extend(skin::encode(&moved).ok_or(BuildError::TooManyJoints)?);
+    }
+
     let decoded: Vec<V3> = q.iter().map(|&q| lat.decode(q)).collect();
     let tris = idx[..c.tris.len() * 3].chunks_exact(3).map(|t| [t[0], t[1], t[2]]);
     let bounds = GpuClusterBounds::of(&decoded, tris);
 
-    Enc {
+    Ok(Enc {
         bounds,
         tris: c.tris.len() as u32,
         verts: verts.len() as u32,
@@ -210,7 +223,7 @@ fn encode_cluster(dag: &Dag, ci: usize, attrs: &[u8], stride: usize, lat: &Latti
         attr,
         idx,
         cone: cone_for(dag, &c.tris),
-    }
+    })
 }
 
 /// What a child of a hierarchy node stands for: a group or a subtree.
@@ -311,11 +324,13 @@ pub fn write_vgeo(
     };
     let lat = Lattice { origin: lo, step };
 
+    let skinned = !dag.vs.skin.is_empty();
+
     // ── encode clusters ────────────────────────────────────────────────────
     let enc: Vec<Enc> = (0..dag.clusters.len())
         .into_par_iter()
         .map(|ci| encode_cluster(dag, ci, attrs, stride, &lat))
-        .collect();
+        .collect::<Result<_, _>>()?;
 
     // ── page packing ───────────────────────────────────────────────────────
     // Coarsest level first so root/coarse pages are a resident prefix; within
@@ -537,6 +552,9 @@ pub fn write_vgeo(
             if !dag.vertex_part.is_empty() {
                 flags |= GpuCluster::FLAG_PARTS;
             }
+            if skinned {
+                flags |= GpuCluster::FLAG_SKINNED;
+            }
             flags |= c.part << GpuCluster::PART_SHIFT;
             let rec = GpuCluster {
                 sphere: c.sphere,
@@ -601,7 +619,7 @@ pub fn write_vgeo(
             cluster_count: cluster_total,
             root_page_count,
             triangle_count: dag.source_tris as u32,
-            flags: crate::COOK_REVISION << 16,
+            flags: crate::COOK_REVISION << 16 | if skinned { GpuAssetHeader::FLAG_SKINNED } else { 0 },
             bounds,
         },
         hierarchy_offset: hierarchy_offset as u32,

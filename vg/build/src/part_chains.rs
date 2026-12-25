@@ -422,7 +422,7 @@ impl Build {
             self.named.push(true);
             self.dag.vertex_part.push(byte);
             let vs = &mut self.dag.vs;
-            vs.push_placed(vs.pos[at], vs.attr[at], vs.pid[at], vs.seam[at], vs.piece[at])
+            vs.push_placed(vs.pos[at], vs.attr[at], vs.pid[at], vs.seam[at], vs.piece[at], None)
         })
     }
 

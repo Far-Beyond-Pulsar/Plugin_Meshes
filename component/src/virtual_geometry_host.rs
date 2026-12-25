@@ -1774,7 +1774,7 @@ impl Build {
         content_id: content_words(content),
         resident_levels: 2,
     };
-    let bytes = helio_vg_build::build_vgeo_observed(&input, &options, keep_thin_shapes(), &mut |_| {})
+    let bytes = helio_vg_build::build_vgeo_observed(&input, None, &options, keep_thin_shapes(), &mut |_| {})
         .map_err(|e| helio_vg_build::explain(&e, &input))?;
     tracing::info!(
         "virtual geometry: built {} triangles into {} KiB in {:.1} s",

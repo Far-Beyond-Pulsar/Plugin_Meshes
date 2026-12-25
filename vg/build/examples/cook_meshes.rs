@@ -106,7 +106,7 @@ fn cook(path: &Path, head: &Head, o: &Options) -> Result<String, String> {
     let mut stages: BTreeMap<Stage, (f64, f64)> = BTreeMap::new();
     let begin = (Instant::now(), process::cpu_seconds());
     let mut last = begin;
-    let built = build_vgeo_observed(&input, &options, o.keep_cover, &mut |stage| {
+    let built = build_vgeo_observed(&input, None, &options, o.keep_cover, &mut |stage| {
         let now = (Instant::now(), process::cpu_seconds());
         let sum = stages.entry(stage).or_default();
         sum.0 += (now.0 - last.0).as_secs_f64();
