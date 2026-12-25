@@ -1,6 +1,6 @@
 //! What a plant's Clade is cooked from (`.agents/CLADE_PLAN.md`, "What the cook's cache key holds"): the source file, its
 //! edit layer and the cook's revisions. A project's settings are not in it, so two projects with the same plant
-//! and different rendering settings share one cook.
+//! and different rendering settings share one cook. A cook that is cancelled made nothing, and says so.
 //!
 //! No GPU. Run with `--features meshes_plugin/prepare`.
 #![cfg(feature = "prepare")]
@@ -15,7 +15,11 @@ use meshes_plugin as _;
 
 /// A leaf of 32 triangles, placed twice.
 fn plant() -> PlantSource {
-    let n = 4u32;
+    plant_of(4)
+}
+
+/// A leaf of `n` by `n` squares, placed twice.
+fn plant_of(n: u32) -> PlantSource {
     let mut leaf = SourceMesh::default();
     for y in 0..=n {
         for x in 0..=n {
@@ -40,9 +44,9 @@ fn plant() -> PlantSource {
     }
 }
 
-/// How many Clade cooks this process has run.
+/// How many cooks of the beech this process has run.
 fn cooks() -> usize {
-    editor_task_queue::global().snapshots().iter().filter(|task| task.title.starts_with("Prepare Clade")).count()
+    editor_task_queue::global().snapshots().iter().filter(|task| task.title == "Prepare Clade: beech").count()
 }
 
 /// Prepares `source` of `project` and returns how many cooks that took.
@@ -126,4 +130,51 @@ fn projects_with_the_same_plant_and_other_settings_share_its_cook() {
     std::fs::write(&first_source, edited.encode().unwrap()).unwrap();
     assert_eq!(prepare(&first, &first_source), 1, "a changed source is cooked again");
     assert!(made(&first_source) != cooked);
+}
+
+/// Packaging goes on when the preparation it waits for answers `Ok`: a cook stopped from the Tasks window
+/// must not.
+#[test]
+fn a_cancelled_cook_is_an_error_and_runs_again_when_asked() {
+    let folder = tempfile::tempdir().unwrap();
+    let source = folder.path().join("hazel.plantsrc");
+    // Large enough that a phase lasts far longer than the poll below.
+    std::fs::write(&source, plant_of(96).encode().unwrap()).unwrap();
+    let composed = clade_store::Store::of(&source, None).composed().beside;
+
+    for phase in ["Cooking levels", "Building the hierarchy"] {
+        let ticket = asset_preparation::prepare_asset(folder.path(), &source);
+        let cook = loop {
+            let running = editor_task_queue::global()
+                .snapshots()
+                .into_iter()
+                .find(|task| {
+                    task.title == "Prepare Clade: hazel"
+                        && !task.status.is_finished()
+                        && task.phase.as_ref().is_some_and(|p| p.starts_with(phase))
+                });
+            if let Some(task) = running {
+                break task.id;
+            }
+            assert_eq!(
+                ticket.poll(),
+                None,
+                "the cook ended before it was seen in \"{phase}\""
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        };
+        assert!(editor_task_queue::global().cancel(cook));
+        let error = ticket
+            .wait()
+            .expect_err("a cancelled cook is not a finished one");
+        assert!(error.contains("cancelled"), "{error}");
+        assert!(!composed.exists(), "cancelled in \"{phase}\"");
+    }
+
+    assert_eq!(
+        asset_preparation::prepare_asset(folder.path(), &source).wait(),
+        Ok(()),
+        "a cancelled cook is not kept as failed"
+    );
+    assert!(composed.exists());
 }
