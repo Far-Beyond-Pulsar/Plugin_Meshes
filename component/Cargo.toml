@@ -70,6 +70,7 @@ helio_component = { workspace = true }
 rayon = "1"
 # Tables of entities that a crowd reads by the ten thousand a frame.
 rustc-hash = "2"
+smallvec = { workspace = true }
 # Decoding the one coarse level of a block-compressed atlas for its mean look (impostor_mean_reduce).
 bcdec_rs = { version = "0.2", optional = true }
 helio = { workspace = true, optional = true }

@@ -55,6 +55,7 @@ pub mod copy_budget;
 pub mod components;
 #[cfg(feature = "gpu")]
 mod detail_memory;
+mod entity_map;
 #[cfg(feature = "gpu")]
 mod expected_geometry;
 #[cfg(feature = "gpu")]
