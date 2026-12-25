@@ -66,7 +66,7 @@ use helio_core::graph::ports::{
 use helio_core::{
     PassContext, PassIo, PortReads, PrepareContext, RenderGraph, RenderPass, Result as HelioResult,
 };
-use helio_feature_api::NodeBuild;
+use helio_feature_api::{NodeBuild, NodeDescriptor};
 use helio_pass_vg_bvh::{tree_contracts, VgBvhPass, VgBvhPorts};
 use helio_pass_vg_cull::{
     run_columns, VgCullConfig, VgCullDemand, VgCullDynamic, VgCullEarlyPass, VgCullEarlyPorts,
@@ -444,40 +444,50 @@ impl RenderPass for VgStreamEndPass {
     }
 }
 
-/// The ports of every pass of a run's chain, for the node that adds it
-/// (`NodeDescriptor::with_ports`). `RUN` indexes [`RUNS`].
-pub(crate) struct RunChainPorts<const RUN: usize>;
+/// A node that builds a run's chain.
+pub(crate) trait RunNode {
+    /// The node's ports are those of every pass of `run`'s chain, declared a
+    /// pass at a time: the passes share what they read, and a port's name is
+    /// one pass's own.
+    fn with_run_ports(self, run: &'static VgRun) -> Self;
+}
 
-pub(crate) const RUNS: [&VgRun; 4] = [
-    &VgRun::DIRECT,
-    &VgRun::SECONDARY,
-    &VgRun::FOLIAGE,
-    &VgRun::SETS,
-];
-pub(crate) const DIRECT_RUN: usize = 0;
-pub(crate) const SECONDARY_RUN: usize = 1;
-pub(crate) const FOLIAGE_RUN: usize = 2;
-pub(crate) const SETS_RUN: usize = 3;
-
-impl<const RUN: usize> Ports for RunChainPorts<RUN> {
-    fn declare(io: &mut Io) -> Self {
-        let run = RUNS[RUN];
+impl RunNode for NodeDescriptor {
+    fn with_run_ports(mut self, run: &'static VgRun) -> Self {
         if !run.registry() {
-            declare_stream_begin(io);
-            VgBvhPorts::declare(io);
-            declare_stream_end(io);
+            self = self
+                .with_declare(|io| {
+                    declare_stream_begin(io);
+                })
+                .with_ports::<VgBvhPorts>()
+                .with_declare(declare_stream_end);
         }
-        VgInputsPorts::declare(io, run);
-        VgCullEarlyPorts::declare(io, run);
-        VgCullLatePorts::declare(io, run);
-        VgRasterEarlyPorts::declare(io, run);
-        VgRasterLatePorts::declare(io, run);
-        VgHizPorts::declare(io, run, VgHizSource::PhaseZero);
         if run.builds_hiz_early {
-            VgHizPorts::declare(io, run, VgHizSource::FrameDepth);
+            self = self.with_declare(|io| {
+                VgHizPorts::declare(io, run, VgHizSource::FrameDepth);
+            });
         }
-        VgShadePorts::declare(io, run);
-        Self
+        self.with_declare(|io| {
+            VgInputsPorts::declare(io, run);
+        })
+        .with_declare(|io| {
+            VgCullEarlyPorts::declare(io, run);
+        })
+        .with_declare(|io| {
+            VgCullLatePorts::declare(io, run);
+        })
+        .with_declare(|io| {
+            VgRasterEarlyPorts::declare(io, run);
+        })
+        .with_declare(|io| {
+            VgRasterLatePorts::declare(io, run);
+        })
+        .with_declare(|io| {
+            VgHizPorts::declare(io, run, VgHizSource::PhaseZero);
+        })
+        .with_declare(|io| {
+            VgShadePorts::declare(io, run);
+        })
     }
 }
 
