@@ -266,6 +266,7 @@ impl RayOccluders {
             .tlas
             .as_ref()
             .filter(|_| instances.is_some())
+            .map(|tlas| &**tlas)
             .unwrap_or(&self.no_tlas);
         let pool = |port| ctx.rows(port).map(|h| h.buffer);
         let vertices = pool(ports.scene.vertices);
