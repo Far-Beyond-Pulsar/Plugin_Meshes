@@ -140,6 +140,9 @@ fn covered(g: &Gpu, composed: bool, texture_data: bool, masked: bool, first: u32
 /// row's own slot. `masked` picks the bin of cut-out and two-sided surfaces. `None`: the tier
 /// needs 64-bit atomics and the adapter has none.
 fn covered_by(g: &Gpu, tier: Tier, composed: bool, texture_data: bool, masked: bool, first: u32, sides: Sides) -> Option<usize> {
+    // Never row 0: DX12 clears the visibility target to 0 (the float clear cannot hold
+    // `VIS_EMPTY`), which names row 0, so an untouched pixel would count as covered.
+    let first = first.max(1);
     let binding = MaterialBindingConfig::for_device(&g.device);
     let white = g.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("white"),
