@@ -39,18 +39,15 @@ fn slice(
     program.write(queue, records, slice);
     let mut encoder = device.create_command_encoder(&Default::default());
     {
-        let mut pass = helio_core::ComputeCmds::from_wgpu(
-            encoder.begin_compute_pass(&Default::default()),
-        );
+        let mut pass =
+            helio_core::ComputeCmds::from_wgpu(encoder.begin_compute_pass(&Default::default()));
         program.record(device, &mut pass, records, &source, &sliced);
     }
     encoder.copy_buffer_to_buffer(&sliced, 0, &read, 0, sliced.size());
     queue.submit([encoder.finish()]);
     read.slice(..)
         .map_async(wgpu::MapMode::Read, |mapped| mapped.unwrap());
-    device
-        .poll(wgpu::PollType::wait_indefinitely())
-        .unwrap();
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     let bytes = read.slice(..).get_mapped_range().unwrap().to_vec();
     let mut sliced = bytemuck::pod_collect_to_vec::<u8, Draw>(&bytes);
     sliced.truncate(draws.len());
@@ -67,7 +64,12 @@ fn a_cycle_of_slices_draws_every_instance_once_at_an_even_cost() {
     // Single objects, small groups, a crowd, a culled record and one whose
     // count times the share is past 32 bits; the instances packed as the batch
     // packs them.
-    let counts = [vec![1u32; 200], vec![3, 0, 7, 2, 10_007, 5], vec![400_000_000]].concat();
+    let counts = [
+        vec![1u32; 200],
+        vec![3, 0, 7, 2, 10_007, 5],
+        vec![400_000_000],
+    ]
+    .concat();
     let mut first = 0u32;
     let draws: Vec<Draw> = counts
         .iter()
@@ -91,14 +93,20 @@ fn a_cycle_of_slices_draws_every_instance_once_at_an_even_cost() {
             let mut singles = 0;
             for (record, (from, to)) in draws.iter().zip(&sliced).enumerate() {
                 assert_eq!((from[0], from[2], from[3]), (to[0], to[2], to[3]));
-                assert!(to[1] <= from[1].div_ceil(of), "{of} runs: {from:?} -> {to:?}");
+                assert!(
+                    to[1] <= from[1].div_ceil(of),
+                    "{of} runs: {from:?} -> {to:?}"
+                );
                 if to[1] != 0 {
                     next[record].push((to[4], to[1]));
                 }
                 singles += u32::from(record < 200) * to[1];
             }
             // The single objects take turns.
-            assert!(singles <= 200u32.div_ceil(of), "{of} runs: {singles} in one");
+            assert!(
+                singles <= 200u32.div_ceil(of),
+                "{of} runs: {singles} in one"
+            );
         }
         for (draw, parts) in draws.iter().zip(&mut next) {
             parts.sort_unstable();
