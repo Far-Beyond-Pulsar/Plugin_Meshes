@@ -135,6 +135,13 @@ fn mp_part_px(kind: MpPieceKind, t: MpTuning) -> f32 {
     return select(t.min_part_px, t.min_part_px * (2.25 - 0.25 * f32(c)) / 2.0, c != 0u);
 }
 
+// `PlantTuning::max_boost`: the setting, or it scaled by the plant's choice over 3 (code c: 2 + 2 c).
+// A setting of 1 (no growth) stays 1.
+fn mp_max_boost(kind: MpPieceKind, t: MpTuning) -> f32 {
+    let c = (kind.plant >> 25u) & 3u;
+    return select(t.max_boost, t.max_boost * (2.0 + 2.0 * f32(c)) / 3.0, c != 0u && t.max_boost > 1.0);
+}
+
 // `PlantTuning::twig_px`: the setting, or it scaled by the plant's choice (code c: 1.25 - 0.25 c).
 fn mp_twig_px(kind: MpPieceKind, t: MpTuning) -> f32 {
     let c = (kind.plant >> 23u) & 3u;
@@ -161,7 +168,7 @@ fn mp_thin(kind: MpPieceKind, level_widen: f32, px_per_unit: f32, rank: u32, fra
     var out = MpThinned(1.0, level_widen, 0u);
     let diameter_px = 2.0 * kind.radius * px_per_unit;
     if t.min_part_px > 0.0 && (kind.flags & MP_KIND_FOLIAGE) != 0u {
-        let density = mp_density_for(diameter_px, mp_part_px(kind, t), t.max_boost);
+        let density = mp_density_for(diameter_px, mp_part_px(kind, t), mp_max_boost(kind, t));
         let across = (kind.flags & MP_KIND_NEEDLE) != 0u && density < 1.0;
         out.across = select(0u, 1u, across);
         let e = mp_exponents(kind);
@@ -188,7 +195,7 @@ fn mp_thin_density(kind: MpPieceKind, level_widen: f32, px_per_unit: f32, t: MpT
     let diameter_px = 2.0 * kind.radius * px_per_unit;
     var density = 1.0;
     if t.min_part_px > 0.0 && (kind.flags & MP_KIND_FOLIAGE) != 0u {
-        density = mp_density_for(diameter_px, mp_part_px(kind, t), t.max_boost);
+        density = mp_density_for(diameter_px, mp_part_px(kind, t), mp_max_boost(kind, t));
     }
     if t.min_twig_px > 0.0 && kind.tube_radius > 0.0 && diameter_px <= t.max_twig_len_px {
         let width_px = 2.0 * kind.tube_radius * level_widen * px_per_unit;
@@ -208,7 +215,7 @@ fn mp_span_density(kind: MpPieceKind, px_per_unit: f32, t: MpTuning) -> f32 {
     let diameter_px = 2.0 * kind.radius * ppu;
     var density = 1.0;
     if t.min_part_px > 0.0 && (kind.flags & MP_KIND_FOLIAGE) != 0u {
-        density = mp_density_for(diameter_px, mp_part_px(kind, t), t.max_boost);
+        density = mp_density_for(diameter_px, mp_part_px(kind, t), mp_max_boost(kind, t));
     }
     // Every piece is at most this long on screen, so where this holds the rule thins every one.
     if t.min_twig_px > 0.0 && kind.tube_radius > 0.0 && diameter_px <= t.max_twig_len_px {

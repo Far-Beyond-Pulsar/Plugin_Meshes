@@ -628,6 +628,7 @@ fn cull_settings(runtime: &VgRuntime, scale: f32) -> VgCullDynamic {
         ask_in_view: s.ask_in_view,
         sw_edge_px: s.sw_edge_px,
         sw_edge_masked_px: s.sw_edge_masked_px,
+        level_hysteresis: s.level_hysteresis,
         max_visible_clusters: s.max_visible_clusters,
         report: false,
         scope: Default::default(),

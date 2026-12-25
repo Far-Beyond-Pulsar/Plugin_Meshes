@@ -1,7 +1,9 @@
 //! Headless GPU test of the masked hardware raster on a composed instance (a plant's two-sided
 //! leaves): the cull sends a two-sided material's clusters to the masked bin, and they must reach
 //! the visibility target whether the instance is composed or not, with the row's textures read
-//! through the material texture data or not. Skips (passes) when no adapter can be created.
+//! through the material texture data or not. Sidedness is checked through every raster tier:
+//! hardware, the 64-bit atomic software kernels and the tiled fallback.
+//! Skips (passes) when no adapter can be created.
 
 use glam::{Mat4, Vec3};
 use helio_core::GpuCameraUniforms;
@@ -118,10 +120,26 @@ struct Sides {
 
 const TWO_SIDED: Sides = Sides { two_sided: true, back: false, mirrored: false };
 
-/// Covered pixels of the quad drawn through the masked hardware raster: a not alpha-tested
-/// material (a leaf), its base colour an opaque white texture, read through the
-/// texture data (`texture_data`) or the row's own slot.
+/// The raster the quad's cluster is put in.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Tier {
+    Hardware,
+    /// The 64-bit atomic software kernels.
+    Atomic,
+    /// The tiled software fallback (one-sided opaque surfaces only).
+    Tiled,
+}
+
+/// Covered pixels of the quad drawn through the hardware raster.
 fn covered(g: &Gpu, composed: bool, texture_data: bool, masked: bool, first: u32, sides: Sides) -> usize {
+    covered_by(g, Tier::Hardware, composed, texture_data, masked, first, sides).unwrap()
+}
+
+/// Covered pixels of the quad drawn through `tier`: a not alpha-tested material (a leaf), its
+/// base colour an opaque white texture, read through the texture data (`texture_data`) or the
+/// row's own slot. `masked` picks the bin of cut-out and two-sided surfaces. `None`: the tier
+/// needs 64-bit atomics and the adapter has none.
+fn covered_by(g: &Gpu, tier: Tier, composed: bool, texture_data: bool, masked: bool, first: u32, sides: Sides) -> Option<usize> {
     let binding = MaterialBindingConfig::for_device(&g.device);
     let white = g.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("white"),
@@ -204,7 +222,9 @@ fn covered(g: &Gpu, composed: bool, texture_data: bool, masked: bool, first: u32
     // The last class of the cut-out family, or of the one-sided one.
     let mut hw = [DrawIndirectArgs::default(); HW_DRAWS];
     let bin = if masked { 11 } else { 3 };
-    hw[bin] = DrawIndirectArgs { vertex_count: 384, instance_count: 1, first_vertex: 0, first_instance: 0 };
+    if tier == Tier::Hardware {
+        hw[bin] = DrawIndirectArgs { vertex_count: 384, instance_count: 1, first_vertex: 0, first_instance: 0 };
+    }
     // The draws' bases (the cull's range words).
     let mut ranges = [[0u32; 2]; HW_DRAWS];
     ranges[bin][0] = first;
@@ -222,10 +242,17 @@ fn covered(g: &Gpu, composed: bool, texture_data: bool, masked: bool, first: u32
     let composed_parts = buffer_init(g, "composed parts", &table, st);
     let hw_indirect = buffer_init(g, "hw indirect", &hw, wgpu::BufferUsages::INDIRECT);
     let hw_ranges = buffer_init(g, "hw ranges", &ranges, wgpu::BufferUsages::VERTEX);
-    let sw_meta = buffer_init(g, "sw meta", &[0u32; 4], st);
+    // The software bins' `{first, count}` and dispatches: one-sided at 0, masked after it.
+    let mut meta = [0u32; 4];
     let mut sw_dispatch = [0u32; 8];
     sw_dispatch[0..3].copy_from_slice(&[0, 1, 1]);
     sw_dispatch[4..7].copy_from_slice(&[0, 1, 1]);
+    if tier != Tier::Hardware {
+        let at = usize::from(masked);
+        meta[at * 2..at * 2 + 2].copy_from_slice(&[first, 1]);
+        sw_dispatch[at * 4] = 1;
+    }
+    let sw_meta = buffer_init(g, "sw meta", &meta, st);
     let sw_dispatch = buffer_init(g, "sw dispatch", &sw_dispatch, wgpu::BufferUsages::INDIRECT);
     let materials = buffer_init(g, "materials", &material, st);
     let material_textures = buffer_init(g, "material textures", &tex_data, st);
@@ -234,7 +261,10 @@ fn covered(g: &Gpu, composed: bool, texture_data: bool, masked: bool, first: u32
     let demand = helio_mats::create_demand_buffer(&g.device, 4);
     let feedback = helio_mats::create_feedback_buffer(&g.device);
 
-    let raster = VgRaster::new(&g.device, VgRasterConfig::default());
+    let raster = VgRaster::new(&g.device, VgRasterConfig { force_tile_fallback: tier == Tier::Tiled, ..Default::default() });
+    if tier == Tier::Atomic && raster.uses_tile_fallback() {
+        return None;
+    }
     let mut targets = VgTargets::new(&g.device, W, H, &raster);
     let inputs = VgRasterInputs {
         frame: 0,
@@ -279,7 +309,32 @@ fn covered(g: &Gpu, composed: bool, texture_data: bool, masked: bool, first: u32
     g.queue.submit([enc.finish()]);
     // Pixels whose id names the row at `first` (the zeroed rows before it hold the same cluster:
     // a draw that loses its base covers the same pixels under another row's id).
-    read_vis(g, &targets.vis).iter().filter(|v| **v != VIS_EMPTY && helio_vg_format::vis_cluster(**v) == first).count()
+    Some(if tier == Tier::Hardware {
+        read_vis(g, &targets.vis).iter().filter(|v| **v != VIS_EMPTY && helio_vg_format::vis_cluster(**v) == first).count()
+    } else {
+        // A software key is `[id, depth bits]`; depth 0 is an untouched pixel.
+        read_keys(g, &targets.sw_keys).iter().filter(|k| k[1] != 0 && helio_vg_format::vis_cluster(k[0]) == first).count()
+    })
+}
+
+fn read_keys(g: &Gpu, keys: &wgpu::Buffer) -> Vec<[u32; 2]> {
+    let size = u64::from(W * H) * 8;
+    let rb = g.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("sw keys readback"),
+        size,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut enc = g.device.create_command_encoder(&Default::default());
+    enc.copy_buffer_to_buffer(keys, 0, &rb, 0, size);
+    g.queue.submit([enc.finish()]);
+    let (tx, rx) = std::sync::mpsc::channel();
+    rb.slice(..).map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
+    g.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    rx.recv().unwrap().unwrap();
+    let v = rb.slice(..).get_mapped_range().unwrap().to_vec();
+    rb.unmap();
+    bytemuck::cast_slice(&v).to_vec()
 }
 
 /// A full cluster of a composed plant reaches the visibility target through the masked raster
@@ -325,6 +380,35 @@ fn a_one_sided_leaf_is_drawn_from_its_front_only_plain_and_composed() {
                         } else {
                             assert!(n > full * 9 / 10, "{case}: only {n} of {full} pixels drawn");
                         }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The same sidedness through the software rasters. The masked atomic kernel reads it from the
+/// material, so it draws both kinds. The opaque atomic kernel and the tiled fallback only cull
+/// back faces: the cull never sends them a two-sided surface (`surface_bin` in `vg_cull.wgsl`),
+/// and without 64-bit atomics a two-sided surface stays in the hardware raster.
+#[test]
+fn a_one_sided_leaf_is_drawn_from_its_front_only_through_the_software_rasters() {
+    let Some(g) = gpu() else { return };
+    let full = (W * H) as usize;
+    for (tier, masked, two_sided) in [(Tier::Atomic, true, true), (Tier::Atomic, true, false), (Tier::Atomic, false, false), (Tier::Tiled, false, false)] {
+        for composed in [false, true] {
+            for mirrored in [false, true] {
+                for back in [false, true] {
+                    let sides = Sides { two_sided, back, mirrored };
+                    let case = format!("{tier:?}, masked {masked}, composed {composed}, {sides:?}");
+                    let Some(n) = covered_by(&g, tier, composed, false, masked, 0, sides) else {
+                        eprintln!("skipping {case}: no 64-bit atomics");
+                        continue;
+                    };
+                    if back && !two_sided {
+                        assert_eq!(n, 0, "{case}: a back face is drawn");
+                    } else {
+                        assert!(n > full * 9 / 10, "{case}: only {n} of {full} pixels drawn");
                     }
                 }
             }

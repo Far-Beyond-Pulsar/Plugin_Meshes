@@ -67,6 +67,8 @@ pub const DEPTH_WGSL: &str = include_str!("../shaders/vg_depth.wgsl");
 pub const COMMON_WGSL: &str = include_str!("../shaders/vg_common.wgsl");
 /// A skinned instance's triangles as posed (`vgs_pose`).
 pub const POSED_WGSL: &str = include_str!("../shaders/vg_posed.wgsl");
+/// The crown shading of far composed plants, part of the shade module.
+const CROWN_WGSL: &str = include_str!("../shaders/vg_crown.wgsl");
 
 /// This crate's shader files as its modules are made from them: the texts built
 /// in (the constants above), or, while shaders start from disk
@@ -260,7 +262,8 @@ pub mod shader_source {
 {declarations}
 {}
 {velocity}
-{tint}",
+{tint}
+{CROWN_WGSL}",
             helio_mats::SPECULAR_AA_MARKER,
             helio_vg_format::WGSL,
             common_wgsl(),
