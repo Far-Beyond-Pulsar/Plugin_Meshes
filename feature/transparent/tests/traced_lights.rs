@@ -164,7 +164,8 @@ fn one_tile(count: u32) -> Vec<u32> {
     let mask_words = count.div_ceil(32);
     let sorted = LIGHT_ZBIN_PREFIX_WORDS;
     let masks = sorted + count;
-    let end = masks + mask_words;
+    // The one tile's column, then its row.
+    let end = masks + 2 * mask_words;
     words[..13].copy_from_slice(&[
         1,
         1,
@@ -184,8 +185,8 @@ fn one_tile(count: u32) -> Vec<u32> {
         words[(LIGHT_ZBIN_BINS_OFFSET + 2 * bin + 1) as usize] = count - 1;
     }
     words.extend(0..count);
-    words.extend((0..mask_words).map(|w| {
-        let left = count - 32 * w;
+    words.extend((0..2 * mask_words).map(|w| {
+        let left = count - 32 * (w % mask_words);
         if left >= 32 {
             u32::MAX
         } else {
