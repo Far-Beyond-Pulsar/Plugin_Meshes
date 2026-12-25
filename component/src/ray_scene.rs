@@ -788,7 +788,7 @@ impl WorldRayScene {
         // A new criterion re-tests every traced instance.
         if settings != self.settings {
             if settings.cut_out_micromaps != self.settings.cut_out_micromaps {
-                self.pending.extend(self.entries.keys().copied());
+                self.pending.extend(self.entries.keys());
             }
             self.settings = settings;
             self.tested_at = None;
