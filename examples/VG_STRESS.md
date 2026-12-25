@@ -581,7 +581,7 @@ One process per N; it renders six fixed camera cases offscreen (no window) and e
 A private-memory guard stops the process at `VG_STRESS_BENCH_MEM_GB` (default 14).
 
 ```powershell
-cd D:\GitHub\Pulsar-Native\crates\renderer\helio
+cd D:\GitHub\Pulsar-Native
 $env:HELIO_VG_STRESS_SKIP_PROVISION = '1'
 # Close a running vg_stress first (Windows locks the exe), or build into another target dir:
 #   $env:CARGO_TARGET_DIR = 'D:\GitHub\helio_bench_target'
