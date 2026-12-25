@@ -12,9 +12,6 @@ use skeletal_assets::skmesh::{MeshLod, SkeletalMeshAsset};
 
 use super::{SkeletalMeshComponent, rest_pose::RestPose};
 
-/// The extension of the cluster data beside a skinned mesh's file (`hero.skmesh.vgeo`).
-pub const EXTENSION: &str = "vgeo";
-
 /// What identifies the cluster data of a loaded mesh.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Clusters {
@@ -93,10 +90,7 @@ impl Clusters {
 
     /// Where the cluster data is kept.
     pub fn file(&self) -> PathBuf {
-        let mut name = self.mesh.file_name().unwrap_or_default().to_os_string();
-        name.push(".");
-        name.push(EXTENSION);
-        self.mesh.with_file_name(name)
+        skeletal_assets::skmesh::clusters_file(&self.mesh)
     }
 }
 
