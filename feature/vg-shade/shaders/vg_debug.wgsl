@@ -101,7 +101,9 @@ fn dbg_corner(cs: u32, cluster: VgCluster, pose: VgPose, blk: VgdPos, v: u32) ->
 
 /// The barycentrics pixel `px` is shaded at (`vgs_covered_bary`) in the triangle
 /// with asset-space vertices p0..p2.
+/// A volume cell is its first corner.
 fn dbg_bary(px: vec2<u32>, row_word: u32, model: mat4x4<f32>, p0: vec3<f32>, p1: vec3<f32>, p2: vec3<f32>) -> vec3<f32> {
+    if all(p0 == p1) && all(p0 == p2) { return vec3<f32>(1.0, 0.0, 0.0); }
     let ndc = vgs_pixel_ndc(vec2<f32>(px) + vec2<f32>(0.5), vec2<f32>(f32(dp.width), f32(dp.height)));
     let exact = vgs_bary(dbg_clip(row_word, model, p0), dbg_clip(row_word, model, p1), dbg_clip(row_word, model, p2), ndc);
     return vgs_covered_bary(exact);
@@ -302,6 +304,11 @@ fn vg_debug(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let e0 = s1 - s0;
                 let e1 = s2 - s0;
                 area = 0.5 * abs(e0.x * e1.y - e0.y * e1.x);
+            }
+            if vg_is_cells(cluster) {
+                let edge = vg_cell_size(cluster) * vg_cell_scale(model) / max(c0.w, 1.0e-9) * 0.5
+                    * vec2<f32>(cameras[0].proj[0][0] * f32(dp.width), cameras[0].proj[1][1] * f32(dp.height));
+                area = abs(edge.x * edge.y);
             }
             // 1/8 px^2 and below is red, 64 px^2 and above blue.
             let t = clamp((log2(max(area, 1.0e-3)) + 3.0) / 9.0, 0.0, 1.0);

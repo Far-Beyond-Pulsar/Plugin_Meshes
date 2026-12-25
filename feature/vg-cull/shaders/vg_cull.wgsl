@@ -1349,6 +1349,8 @@ fn try_cluster(inst: u32, cs: u32, ic: InstCtx) {
     var surface = 0u;
     if (params.flags & VGC_FLAG_MASKED) != 0u {
         surface = section_material_flags(ic, c.counts_material >> 16u);
+        // Volume cells are drawn by the cut-out rasters, whatever their material.
+        if (c.flags & VG_CLUSTER_FLAG_CELLS) != 0u { surface |= MATERIAL_FLAG_ALPHA_TEST; }
     }
     let one_sided = (surface & (MATERIAL_FLAG_ALPHA_TEST | MATERIAL_FLAG_DOUBLE_SIDED)) == 0u;
     let limit = select(params.sw_edge_masked_px, params.sw_edge_px, one_sided);

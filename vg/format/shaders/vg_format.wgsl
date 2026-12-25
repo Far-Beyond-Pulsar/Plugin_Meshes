@@ -38,6 +38,11 @@ const VG_CLUSTER_PART_SHIFT: u32 = 8u;
 const VG_CLUSTER_FLAG_PARTS: u32 = 4u;
 // `GpuCluster::FLAG_SKINNED`: a skin block follows the attribute records.
 const VG_CLUSTER_FLAG_SKINNED: u32 = 8u;
+// `GpuCluster::FLAG_CELLS`: the vertices are volume cells (`vg_cells.wgsl`), and the steps a
+// doubling of their size and of their uv density has in `flags`.
+const VG_CLUSTER_FLAG_CELLS: u32 = 16u;
+const VG_CELL_SIZE_STEPS: f32 = 2048.0;
+const VG_CELL_DENSITY_STEPS: f32 = 4.0;
 const VG_INST_TIER_SHIFT: u32 = 8u;
 const VG_INST_TIER_MASK: u32 = 3u;
 const VG_INST_SECTION_SHIFT: u32 = 16u;

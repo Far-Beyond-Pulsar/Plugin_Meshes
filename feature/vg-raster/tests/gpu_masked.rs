@@ -184,6 +184,10 @@ struct Alpha {
 }
 
 fn alpha_resources(g: &Gpu, double_sided: bool) -> Alpha {
+    material_resources(g, true, double_sided)
+}
+
+fn material_resources(g: &Gpu, cut_out: bool, double_sided: bool) -> Alpha {
     let binding = MaterialBindingConfig::for_device(&g.device);
     let make_texture = |w: u32, h: u32, texels: &[u8]| {
         let t = g.device.create_texture(&wgpu::TextureDescriptor {
@@ -257,12 +261,8 @@ fn alpha_resources(g: &Gpu, double_sided: bool) -> Alpha {
     material[13] = u32::MAX;
     material[14] = u32::MAX;
     material[15] = u32::MAX;
-    material[18] = helio_mats::FLAG_ALPHA_TEST
-        | if double_sided {
-            helio_mats::FLAG_DOUBLE_SIDED
-        } else {
-            0
-        };
+    let flag = |on: bool, flag: u32| if on { flag } else { 0 };
+    material[18] = flag(cut_out, helio_mats::FLAG_ALPHA_TEST) | flag(double_sided, helio_mats::FLAG_DOUBLE_SIDED);
     // MaterialTextureData single row with params.w = -1: texture ids come
     // straight from the GpuMaterial, cutoff 0.5.
     let mut tex_data = [0u32; 88];
@@ -299,6 +299,10 @@ fn apart((pos, uv, tris): (Vec<[f32; 3]>, Vec<[f32; 2]>, Vec<[u8; 3]>)) -> (Vec<
 fn scene_of((p, uv, t): (Vec<[f32; 3]>, Vec<[f32; 2]>, Vec<[u8; 3]>)) -> Scene {
     let mut pool = PagePool::default();
     pool.push_with_uvs(&p, &t, 0, 0, &uv);
+    scene_with(pool)
+}
+
+fn scene_with(pool: PagePool) -> Scene {
     let view = Mat4::IDENTITY;
     let proj = helio_core::depth::perspective(std::f32::consts::FRAC_PI_2, 1.0, 0.1);
     let camera = GpuCameraUniforms::new(
@@ -551,14 +555,9 @@ fn hardware_masked_two_sided_keeps_back_faces_and_single_sided_drops_them() {
     );
 }
 
-/// A shadow face: the holes of a leaf let light through, and the leaf shades whichever side of it
-/// the light is on, its material two-sided or not.
-#[test]
-fn a_depth_map_holds_the_cut_out_from_both_sides() {
-    use helio_pass_vg_raster::depth::{VgDepthInputs, VgDepthRaster, SHADOW_DEPTH_FORMAT};
-    let _lock = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
-    let Some(g) = gpu() else { return };
-    let raster = VgDepthRaster::new(&g.device);
+/// What a depth map holds of `s`: 1 where nothing is.
+fn depth_map(g: &Gpu, raster: &helio_pass_vg_raster::depth::VgDepthRaster, s: &Scene, alpha: &Alpha) -> Vec<f32> {
+    use helio_pass_vg_raster::depth::{VgDepthInputs, SHADOW_DEPTH_FORMAT};
     let depth = g.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("depth map"),
         size: wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
@@ -571,78 +570,106 @@ fn a_depth_map_holds_the_cut_out_from_both_sides() {
         texture_binding_view_dimension: None,
     });
     let view = depth.create_view(&Default::default());
-    for (flip, double_sided) in [(false, true), (false, false), (true, true), (true, false)] {
-        let (s, alpha) = (scene(flip), alpha_resources(&g, double_sided));
-        let st = wgpu::BufferUsages::STORAGE;
-        let mut pages = s.built.bytes.clone();
-        pages.resize(pages.len().next_multiple_of(16) + 16, 0);
-        let inst = GpuVgInstance { asset_slot: 0, flags: INST_ENABLED, lod_error_scale: 1.0, object_row: 0 };
-        let mut object = [0f32; 60];
-        object[4..20].copy_from_slice(&Mat4::IDENTITY.to_cols_array());
-        // The cull's state with every hardware draw empty but the last class of the cut-outs.
-        let bin = HW_DRAWS as u32 - 1;
-        let at = helio_pass_vg_cull::hw_draw_args_offset(0, bin) as usize / 4;
-        let mut state = vec![0u32; at + 4 + 64];
-        state[at..at + 4].copy_from_slice(&[384, 1, 0, 0]);
-        let camera = buffer_init(&g, "camera", &[s.camera], st);
-        let pages = buffer_init(&g, "pages", &pages, st);
-        let quant = buffer_init(&g, "quant", &[s.built.quant], st);
-        let visible = buffer_init(&g, "visible", &s.built.visible, st);
-        let instances = buffer_init(&g, "instances", &[inst], st);
-        let objects = buffer_init(&g, "objects", &object, st);
-        let contexts = buffer_init(&g, "contexts", &helio_vg_format::instance_context_stand_in(), st);
-        let state = buffer_init(&g, "state", &state, wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::VERTEX);
-        let view_refs: Vec<&wgpu::TextureView> = alpha.views.iter().collect();
-        let groups = raster.groups(
-            &g.device,
-            &VgDepthInputs {
-                camera: &camera,
-                pages: &pages,
-                asset_quant: &quant,
-                visible: &visible,
-                vg_instances: &instances,
-                objects: &objects,
-                contexts: &contexts,
-                poses: None,
-                materials: &alpha.materials,
-                textures: MaterialTextureBindings {
-                    material_textures: &alpha.material_textures,
-                    texture_views: &view_refs,
-                    sampler: &alpha.sampler,
-                    entries: &alpha.entries,
-                    graph_textures: &alpha.graph_textures,
-                    demand: &alpha.demand,
-                    feedback: &alpha.feedback,
-                    feedback_origin: [0, 0],
-                    version: 0,
-                },
+    let st = wgpu::BufferUsages::STORAGE;
+    let mut pages = s.built.bytes.clone();
+    pages.resize(pages.len().next_multiple_of(16) + 16, 0);
+    let inst = GpuVgInstance { asset_slot: 0, flags: INST_ENABLED, lod_error_scale: 1.0, object_row: 0 };
+    let mut object = [0f32; 60];
+    object[4..20].copy_from_slice(&Mat4::IDENTITY.to_cols_array());
+    // The cull's state with every hardware draw empty but the last class of the cut-outs.
+    let bin = HW_DRAWS as u32 - 1;
+    let at = helio_pass_vg_cull::hw_draw_args_offset(0, bin) as usize / 4;
+    let mut state = vec![0u32; at + 4 + 64];
+    state[at..at + 4].copy_from_slice(&[384, 1, 0, 0]);
+    let camera = buffer_init(g, "camera", &[s.camera], st);
+    let pages = buffer_init(g, "pages", &pages, st);
+    let quant = buffer_init(g, "quant", &[s.built.quant], st);
+    let visible = buffer_init(g, "visible", &s.built.visible, st);
+    let instances = buffer_init(g, "instances", &[inst], st);
+    let objects = buffer_init(g, "objects", &object, st);
+    let contexts = buffer_init(g, "contexts", &helio_vg_format::instance_context_stand_in(), st);
+    let state = buffer_init(g, "state", &state, wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::VERTEX);
+    let view_refs: Vec<&wgpu::TextureView> = alpha.views.iter().collect();
+    let groups = raster.groups(
+        &g.device,
+        &VgDepthInputs {
+            camera: &camera,
+            pages: &pages,
+            asset_quant: &quant,
+            visible: &visible,
+            vg_instances: &instances,
+            objects: &objects,
+            contexts: &contexts,
+            poses: None,
+            materials: &alpha.materials,
+            textures: MaterialTextureBindings {
+                material_textures: &alpha.material_textures,
+                texture_views: &view_refs,
+                sampler: &alpha.sampler,
+                entries: &alpha.entries,
+                graph_textures: &alpha.graph_textures,
+                demand: &alpha.demand,
+                feedback: &alpha.feedback,
+                feedback_origin: [0, 0],
+                version: 0,
             },
-        );
-        let mut enc = g.device.create_command_encoder(&Default::default());
-        {
-            let mut commands = helio_core::CommandRecorder::from_encoder(&mut enc);
-            let mut pass = commands.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("depth map"),
-                color_attachments: &[],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &view,
-                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            raster.draw(&mut pass, &groups, &state);
-        }
-        g.queue.submit([enc.finish()]);
-        let depths = read_vis(&g, &depth);
+        },
+    );
+    let mut enc = g.device.create_command_encoder(&Default::default());
+    {
+        let mut commands = helio_core::CommandRecorder::from_encoder(&mut enc);
+        let mut pass = commands.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("depth map"),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &view,
+                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        raster.draw(&mut pass, &groups, &state);
+    }
+    g.queue.submit([enc.finish()]);
+    read_vis(g, &depth).into_iter().map(f32::from_bits).collect()
+}
+
+/// A shadow face: the holes of a leaf let light through, and the leaf shades whichever side of it
+/// the light is on, its material two-sided or not.
+#[test]
+fn a_depth_map_holds_the_cut_out_from_both_sides() {
+    let _lock = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(g) = gpu() else { return };
+    let raster = helio_pass_vg_raster::depth::VgDepthRaster::new(&g.device);
+    for (flip, double_sided) in [(false, true), (false, false), (true, true), (true, false)] {
+        let depths = depth_map(&g, &raster, &scene(flip), &alpha_resources(&g, double_sided));
         check(
             &format!("depth map, flipped {flip}, two-sided {double_sided}"),
-            |x, y| depths[(y * W + x) as usize] != 1.0f32.to_bits(),
+            |x, y| depths[(y * W + x) as usize] != 1.0,
             false,
             false,
         );
+    }
+}
+
+/// A cell shades what it is drawn on in a still view, from behind too.
+#[test]
+fn a_depth_map_holds_the_pixels_a_cell_keeps() {
+    let _lock = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(g) = gpu() else { return };
+    let raster = helio_pass_vg_raster::depth::VgDepthRaster::new(&g.device);
+    let cells = |normal_z| [cell(12.4, 20.0, 0.6, normal_z, [0.0; 2]), cell(40.0, 22.7, 1.0, normal_z, [0.0; 2])];
+    let material = material_resources(&g, false, false);
+    let drawn = cells_drawn(&g, &material, &cells(1.0), 7.0);
+    for normal_z in [1.0, -1.0] {
+        let mut pool = PagePool::default();
+        pool.push_cells(&cells(normal_z), 7.0 / 16.0, 0, 0);
+        let depths = depth_map(&g, &raster, &scene_with(pool), &material);
+        for i in 0..depths.len() {
+            assert_eq!(depths[i] != 1.0, drawn[i].is_some(), "pixel ({}, {}), facing {normal_z}", i as u32 % W, i as u32 / W);
+        }
     }
 }
 
@@ -691,4 +718,90 @@ fn software_masked_discards_checker_holes() {
         false,
         false,
     );
+}
+
+/// A volume cell at pixel (x, y) from the picture's upper left corner, two units ahead, where a
+/// unit is 16 pixels.
+fn cell(x: f32, y: f32, cover: f32, normal_z: f32, uv: [f32; 2]) -> ([f32; 3], [u8; 16]) {
+    let look = helio_vg_format::VertexAttr { normal: [0.0, 0.0, normal_z], tangent: [1.0, 0.0, 0.0], bitangent_sign: 1.0, uv0: uv, uv1: [0.0; 2] };
+    ([(x - 32.0) / 16.0, (32.0 - y) / 16.0, -2.0], helio_vg_format::cell_record(&look, cover))
+}
+
+/// What each pixel shows of cells `pixels` large in both rasters, which must agree: the cell of
+/// the cluster, or nothing.
+fn cells_drawn(g: &Gpu, material: &Alpha, cells: &[([f32; 3], [u8; 16])], pixels: f32) -> Vec<Option<u32>> {
+    let mut pool = PagePool::default();
+    pool.push_cells(cells, pixels / 16.0, 0, 0);
+    let s = scene_with(pool);
+    let hardware: Vec<Option<u32>> = run(g, &s, material, false).vis.iter().map(|&v| (v != VIS_EMPTY).then_some(v & 127)).collect();
+    if g.int64 {
+        let software: Vec<Option<u32>> = run(g, &s, material, true).sw_keys.iter().map(|k| (k[1] != 0).then_some(k[0] & 127)).collect();
+        let differ: Vec<usize> = (0..hardware.len()).filter(|&i| hardware[i] != software[i]).collect();
+        assert!(differ.is_empty(), "{} pixels differ, the first {:?}", differ.len(), differ.first().map(|&i| (i as u32 % W, i as u32 / W, hardware[i], software[i])));
+    }
+    hardware
+}
+
+/// A cell that covers its square is the square, to the pixel, whatever its material is; squares
+/// side by side share no pixel and leave none out.
+#[test]
+fn a_full_cell_is_the_square_around_it() {
+    let _lock = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(g) = gpu() else { return };
+    // 5 x 4 cells of 4.5 pixels, off the grid of pixels, from (7.3, 9.1) on.
+    let size = 4.5;
+    let cells: Vec<_> = (0..20).map(|i| cell(7.3 + size * ((i % 5) as f32 + 0.5), 9.1 + size * ((i / 5) as f32 + 0.5), 1.0, 1.0, [0.06; 2])).collect();
+    for cut_out in [false, true] {
+        let drawn = cells_drawn(&g, &material_resources(&g, cut_out, false), &cells, size);
+        for y in 0..H {
+            for x in 0..W {
+                let at = [(x as f32 + 0.5 - 7.3) / size, (y as f32 + 0.5 - 9.1) / size];
+                let inside = at[0] >= 0.0 && at[0] < 5.0 && at[1] >= 0.0 && at[1] < 4.0;
+                let want = inside.then(|| at[1] as u32 * 5 + at[0] as u32);
+                assert_eq!(drawn[(y * W + x) as usize], want, "cut-out {cut_out}, pixel ({x}, {y})");
+            }
+        }
+    }
+}
+
+/// A cell keeps as many of its pixels as its cover says: of 16 by 16 the dither has every one of
+/// its 256 steps once, so the count is the share of them, and one off at most (the cover is
+/// stored in 255 steps).
+#[test]
+fn a_cell_keeps_the_share_it_covers() {
+    let _lock = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(g) = gpu() else { return };
+    let material = material_resources(&g, false, true);
+    for cover in [0.02f32, 0.25, 0.5, 0.73, 0.98] {
+        let kept = cells_drawn(&g, &material, &[cell(24.0, 24.0, cover, 1.0, [0.0; 2])], 16.0).iter().flatten().count() as f32;
+        assert!((kept - cover * 256.0).abs() <= 1.5, "{cover}: {kept} of 256");
+    }
+}
+
+/// A leaf's hole is none of its cells': the material is asked where the cell's leaf was picked.
+#[test]
+fn a_cell_in_a_hole_of_its_leaf_is_not_drawn() {
+    let _lock = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(g) = gpu() else { return };
+    let check = 1.0 / CHECKS as f32;
+    let on = |x: u32, y: u32| [(x as f32 + 0.5) * check, (y as f32 + 0.5) * check];
+    // Checks are opaque where x + y is even.
+    let cells: Vec<_> = (0..6).map(|i| cell(6.0 + 8.0 * i as f32, 20.0, 1.0, 1.0, on(i, 1))).collect();
+    let drawn = cells_drawn(&g, &alpha_resources(&g, true), &cells, 4.0);
+    for i in 0..6 {
+        assert_eq!(drawn.iter().filter(|d| **d == Some(i)).count(), if i % 2 == 1 { 16 } else { 0 }, "cell {i}");
+    }
+}
+
+/// A one-sided surface seen from behind is not there; a two-sided one is.
+#[test]
+fn a_cell_faces_where_its_leaf_does() {
+    let _lock = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(g) = gpu() else { return };
+    for (double_sided, both) in [(false, false), (true, true)] {
+        let cells = [cell(16.0, 16.0, 1.0, 1.0, [0.0; 2]), cell(40.0, 16.0, 1.0, -1.0, [0.0; 2])];
+        let drawn = cells_drawn(&g, &material_resources(&g, false, double_sided), &cells, 4.0);
+        let of = |i: u32| drawn.iter().filter(|d| **d == Some(i)).count();
+        assert_eq!([of(0), of(1)], [16, if both { 16 } else { 0 }], "two-sided {double_sided}");
+    }
 }

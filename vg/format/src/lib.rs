@@ -298,6 +298,8 @@ pub const DECODE_WGSL: &str = include_str!("../shaders/vg_decode.wgsl");
 /// Attribute decode (`VgVertexAttr`, `vgd_attr`); append after [`DECODE_WGSL`] in
 /// passes that shade (needs the float16-in-float32 capability).
 pub const DECODE_ATTR_WGSL: &str = include_str!("../shaders/vg_decode_attr.wgsl");
+/// Volume cells ([`GpuCluster::FLAG_CELLS`]), after [`DECODE_WGSL`].
+pub const CELLS_WGSL: &str = include_str!("../shaders/vg_cells.wgsl");
 
 /// Declarations of the two buffers [`DECODE_WGSL`] reads.
 pub fn decode_bindings_wgsl(group: u32, pool_binding: u32, quant_binding: u32) -> String {
@@ -431,19 +433,25 @@ impl GpuCluster {
     /// The most parts one asset may hold.
     pub const MAX_PARTS: u32 = 1 << (32 - Self::PART_SHIFT);
 
+    /// Steps of a doubling of a cell's size, and of its uv density, in the flags.
+    const CELL_SIZE_STEPS: f32 = 2048.0;
+    const CELL_DENSITY_STEPS: f32 = 4.0;
+
     /// The flags of a cluster of cells `size` large, over whose surface uv0 goes `uv_density`
-    /// a unit: the size as a half in the upper 16 bits, the density's logarithm in quarters in
-    /// the 8 below them.
+    /// a unit: the logarithms, of the size in the upper 16 bits (from 2^-16 on) and of the
+    /// density in the 8 below them (from 2^-32 on).
     pub fn cell_flags(size: f32, uv_density: f32) -> u32 {
-        let density = (uv_density.max(1e-9).log2() * 4.0 + 128.0).round().clamp(0.0, 255.0) as u32;
-        Self::FLAG_CELLS | density << 8 | u32::from(f32_to_f16(size)) << 16
+        let code = |x: f32, least: f32, steps: f32, most: f32| ((x.max(f32::MIN_POSITIVE).log2() - least) * steps).round().clamp(0.0, most) as u32;
+        Self::FLAG_CELLS
+            | code(uv_density, -32.0, Self::CELL_DENSITY_STEPS, 255.0) << 8
+            | code(size, -16.0, Self::CELL_SIZE_STEPS, 65535.0) << 16
     }
     /// The size of its cells; 0 of a cluster of triangles.
     pub fn cell_size(&self) -> f32 {
         if self.flags & Self::FLAG_CELLS == 0 {
             return 0.0;
         }
-        f16_to_f32((self.flags >> 16) as u16)
+        ((self.flags >> 16) as f32 / Self::CELL_SIZE_STEPS - 16.0).exp2()
     }
 
     pub fn part_index(&self) -> u32 {
@@ -1374,6 +1382,9 @@ mod tests {
         assert!(WGSL.contains(&format!("const VG_INST_REVERSED_FACES: u32 = {INST_REVERSED_FACES}u;")));
         assert!(WGSL.contains(&format!("const VG_INST_SKINNED: u32 = {INST_SKINNED}u;")));
         assert!(WGSL.contains(&format!("const VG_CLUSTER_FLAG_SKINNED: u32 = {}u;", GpuCluster::FLAG_SKINNED)));
+        assert!(WGSL.contains(&format!("const VG_CLUSTER_FLAG_CELLS: u32 = {}u;", GpuCluster::FLAG_CELLS)));
+        assert!(WGSL.contains(&format!("const VG_CELL_SIZE_STEPS: f32 = {:?};", GpuCluster::CELL_SIZE_STEPS)));
+        assert!(WGSL.contains(&format!("const VG_CELL_DENSITY_STEPS: f32 = {:?};", GpuCluster::CELL_DENSITY_STEPS)));
         let used = INST_ENABLED
             | INST_SHADOW_CASTER
             | INST_FORCE_ROOT_ONLY

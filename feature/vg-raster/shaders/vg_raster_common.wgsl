@@ -81,6 +81,26 @@ fn vg_to_screen(clip: vec4<f32>, size: vec2<f32>) -> vec4<f32> {
     return v;
 }
 
+// The square of `reach` pixels each way around `at`, drawn whole (`VG_TRI_FLOAT`): every pixel
+// whose centre is in it, so that squares side by side share none.
+fn vg_cell_setup(at: vec4<f32>, reach: vec2<f32>, size: vec2<i32>) -> VgTriSetup {
+    var s = VgTriSetup();
+    let lo = at.xy - reach;
+    let hi = at.xy + reach;
+    if (at.w <= 0.0 || !(max(max(abs(lo.x), abs(hi.x)), max(abs(lo.y), abs(hi.y))) < VG_GUARD)) {
+        s.kind = VG_TRI_CLIPPED;
+        return s;
+    }
+    s.z0 = at.z;
+    s.px0 = max(i32(ceil(lo.x - 0.5)), 0);
+    s.py0 = max(i32(ceil(lo.y - 0.5)), 0);
+    s.px1 = min(i32(ceil(hi.x - 0.5)) - 1, size.x - 1);
+    s.py1 = min(i32(ceil(hi.y - 0.5)) - 1, size.y - 1);
+    if (s.px0 > s.px1 || s.py0 > s.py1) { return s; }
+    s.kind = select(VG_TRI_FLOAT, VG_TRI_OVERSIZE, s.px1 - s.px0 >= VG_SW_MAX_EXTENT || s.py1 - s.py0 >= VG_SW_MAX_EXTENT);
+    return s;
+}
+
 fn vg_tri_setup(va: vec4<f32>, vb: vec4<f32>, vc: vec4<f32>, size: vec2<i32>, cull_back: bool, mirrored: bool) -> VgTriSetup {
     var s = VgTriSetup();
     if (va.w <= 0.0 || vb.w <= 0.0 || vc.w <= 0.0) {

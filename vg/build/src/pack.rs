@@ -216,8 +216,8 @@ fn encode_cluster(dag: &Dag, ci: usize, attrs: &[u8], stride: usize, lat: &Latti
     let tris = idx[..c.tris.len() * 3].chunks_exact(3).map(|t| [t[0], t[1], t[2]]);
     let mut bounds = GpuClusterBounds::of(&decoded, tris);
     if let Some(cells) = c.cells {
-        // A cell's square faces the view: half its diagonal around the vertex.
-        let reach = (cells.size * std::f32::consts::FRAC_1_SQRT_2).next_up();
+        // A cell's square faces the view, so it stays in the ball around its cube.
+        let reach = cells.size * 0.5 * 3.0f32.sqrt();
         bounds.half = bounds.half.map(|h| (h + reach).next_up());
         bounds.max_edge = cells.size;
     }

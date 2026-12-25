@@ -16,8 +16,11 @@
 // first (coverage, the Tier 1 depth, the dissolve and chain clip), so the alpha
 // texture is sampled only for a pixel the triangle could still win.
 //
+// A cluster of volume cells comes here whatever its material: its vertices are placed as any
+// other's, and each thread walks its cell's square instead of a triangle's box.
+//
 // Requires vg_format.wgsl, vg_bindings.wgsl, vg_decode.wgsl, vg_raster_common.wgsl,
-// vg_cluster_place.wgsl, vg_tile_count.wgsl, the vg_alpha bindings, vg_alpha.wgsl and vg_alpha_uv.wgsl.
+// vg_cluster_place.wgsl, vg_tile_count.wgsl, vg_cells.wgsl, vg_cell_place.wgsl, the vg_alpha bindings, vg_alpha.wgsl and vg_alpha_uv.wgsl.
 
 @group(1) @binding(0) var<storage, read_write> sw_keys: array<atomic<u64>>;
 @group(1) @binding(1) var hw_depth: texture_depth_2d;
@@ -103,6 +106,18 @@ fn sw_raster_masked_main(
         // `vg_tri_setup` swaps b and c itself for a mirrored transform; the uv and
         // clip w of the swapped corners follow.
         var s = vg_tri_setup(va, vb, vc, size_i, cull_back, mirrored);
+        let cells = vg_is_cells(cl);
+        if (cells) {
+            // Its three corners are the cell.
+            let reach = vg_cell_reach(cl, m) / max(va.w, 1.0e-30) * 0.5 * size_f;
+            s = vg_cell_setup(va, reach, size_i);
+            if (cull_back && !vg_cell_shows_front(cs, h, ix.x, m, (m * vec4<f32>(vgd_pos(h, ix.x), 1.0)).xyz)) {
+                s.kind = VG_TRI_EMPTY;
+            }
+            if (cuts && vg_tri_draws(s) && vga_rejects(alpha_mat, vga_alpha_level(alpha_mat, uva, 0.0))) {
+                s.kind = VG_TRI_EMPTY;
+            }
+        }
         if (!ix_valid) {
             s.kind = VG_TRI_CLIPPED;
         }
@@ -119,7 +134,7 @@ fn sw_raster_masked_main(
         } else if (s.kind == VG_TRI_OVERSIZE) {
             atomicAdd(&stats[VG_STAT_OVERSIZE_TRIS], 1u);
         } else if (s.kind != VG_TRI_EMPTY) {
-            if (s.kind == VG_TRI_FLOAT) {
+            if (s.kind == VG_TRI_FLOAT && !cells) {
                 atomicAdd(&stats[VG_STAT_FLOAT_TRIS], 1u);
             }
             let vis_index = first + idx;
@@ -144,8 +159,13 @@ fn sw_raster_masked_main(
             var lod = 0.0;
             var alpha_ready = false;
 
-            // The share of pixels the triangle's thinned part keeps.
-            let keep = vg_part_keep(ctx, cs, cl, m, ix.x);
+            // The share of pixels the triangle's thinned part, or the cell, keeps.
+            var keep = VG_COMPOSED_KEEP_ALL;
+            if (cells) {
+                keep = vg_cell_keep(cs, h, ix.x);
+            } else {
+                keep = vg_part_keep(ctx, cs, cl, m, ix.x);
+            }
             // An integer triangle's edge values step by constants
             // (`vg_int_walk_begin`); a float one evaluates each pixel.
             let walk = vg_int_walk_begin(s);
@@ -163,6 +183,8 @@ fn sw_raster_masked_main(
                     var c: vec4<f32>;
                     if (is_int) {
                         c = vg_int_walk_cover(s, walk, row_e + walk.dx * (x - s.px0));
+                    } else if (cells) {
+                        c = vec4<f32>(1.0, 0.0, 0.0, s.z0);
                     } else {
                         c = vg_tri_cover_at(s, x, y);
                     }
@@ -170,7 +192,7 @@ fn sw_raster_masked_main(
                     if (d < 0.0) { continue; }
                     if (d < textureLoad(hw_depth, vec2<i32>(x, y), 0)) { continue; }
                     if (vg_dithered_out(keep, vec2<i32>(x, y)) || vg_dissolved(vis.instance, vec2<i32>(x, y)) || vg_chain_clipped(vis.instance, vg_pixel_world(x, y, d), vec2<i32>(x, y))) { continue; }
-                    if (cuts && !alpha_ready) {
+                    if (cuts && !cells && !alpha_ready) {
                         alpha_ready = true;
                         iw = vec3<f32>(1.0 / va.w, 1.0 / vb.w, 1.0 / vc.w);
                         let e1 = uvb - uva;
@@ -185,7 +207,7 @@ fn sw_raster_masked_main(
                         lod = vga_lod_for_area(alpha_mat, uv_area, px_area);
                     }
                     // Alpha test before the race.
-                    if (cuts) {
+                    if (cuts && !cells) {
                         let wgt = c.xyz * iw;
                         let uv = (uva * wgt.x + uvb * wgt.y + uvc * wgt.z) / max(wgt.x + wgt.y + wgt.z, 1.0e-30);
                         if (vga_rejects(alpha_mat, vga_alpha_level(alpha_mat, uv, lod))) { continue; }

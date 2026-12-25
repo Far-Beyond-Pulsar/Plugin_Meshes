@@ -80,6 +80,16 @@ impl TestPage {
         Self::build_with(pool_slot, clusters, &[], skins)
     }
 
+    /// Makes cluster `i` one of volume cells of `size` (`GpuCluster::FLAG_CELLS`): each of its
+    /// triangles has one vertex three times, whose attribute row is a `cell_record`.
+    pub fn make_cells(&mut self, i: usize, size: f32, uv_density: f32) {
+        let header: PageHeader = bytemuck::pod_read_unaligned(&self.bytes[..std::mem::size_of::<PageHeader>()]);
+        let at = header.cluster_offset(i as u32);
+        let mut cluster: GpuCluster = bytemuck::pod_read_unaligned(&self.bytes[at..at + 64]);
+        cluster.flags |= GpuCluster::cell_flags(size, uv_density);
+        self.bytes[at..at + 64].copy_from_slice(bytemuck::bytes_of(&cluster));
+    }
+
     fn build_with(
         pool_slot: u32,
         clusters: &[TestCluster<'_>],

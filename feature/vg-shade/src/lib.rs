@@ -142,9 +142,11 @@ pub fn posed_wgsl(binding: u32) -> String {
 pub fn shared_decode() -> String {
     format!(
         "{}
+{}
 {}",
         helio_vg_format::DECODE_WGSL,
-        helio_vg_format::DECODE_ATTR_WGSL
+        helio_vg_format::DECODE_ATTR_WGSL,
+        helio_vg_format::CELLS_WGSL
     )
 }
 
