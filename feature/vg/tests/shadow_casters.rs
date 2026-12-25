@@ -232,15 +232,28 @@ enum Draw<'a> {
     /// The balls as composed plants an owner publishes: no object of the scene is one of them.
     Composed {
         file: &'a [u8],
+        /// How many, and whether they are published anew each frame (to time a face that redraws).
+        plants: usize,
+        detail: f32,
+        redraw: bool,
     },
 }
 
 /// An owner's published casters, as the stored foliage offers its Clade plants.
-struct Owner(helio_mesh_api::PublishedCasters);
+struct Owner {
+    casters: helio_mesh_api::PublishedCasters,
+    redraw: bool,
+    revision: std::sync::atomic::AtomicU64,
+}
 
 impl helio_mesh_api::ClusterCasterSource for Owner {
     fn revision(&self) -> u64 {
-        1
+        use std::sync::atomic::Ordering;
+        if self.redraw {
+            self.revision.fetch_add(1, Ordering::Relaxed)
+        } else {
+            self.revision.load(Ordering::Relaxed)
+        }
     }
 
     fn casters(
@@ -248,7 +261,7 @@ impl helio_mesh_api::ClusterCasterSource for Owner {
         _frame: &helio_mesh_api::ShadowSourceFrame<'_>,
         _cmds: &mut helio_core::CommandRecorder<'_>,
     ) -> Option<helio_mesh_api::PublishedCasters> {
-        Some(self.0.clone())
+        Some(self.casters.clone())
     }
 }
 
@@ -301,7 +314,7 @@ impl Side {
         let clusters = match draw {
             Draw::Clusters { file, detail, .. } => Some((file, detail)),
             Draw::Unshadowed { file } => Some((file, 1.0)),
-            Draw::Composed { file } => Some((file, FINEST)),
+            Draw::Composed { file, detail, .. } => Some((file, detail)),
             _ => None,
         };
         let mut scene = pulsar_scenedb::SceneDb::new();
@@ -444,7 +457,24 @@ impl Side {
             config.clone(),
             scene.world.gpu_mirror().cloned().expect("mirror"),
         );
-        let published = matches!(draw, Draw::Composed { .. }).then(|| {
+        let published = match draw {
+            Draw::Composed {
+                plants,
+                detail,
+                redraw,
+                ..
+            } => Some((plants, detail, redraw)),
+            _ => None,
+        }
+        .map(|(plants, detail, redraw)| {
+            // The balls' places, and past them a field of them a few metres apart.
+            let plant = |i: usize| {
+                if plants == BALLS {
+                    return placed(i, 0);
+                }
+                let (x, z) = ((i % 40) as f32, (i / 40) as f32);
+                Mat4::from_translation(Vec3::new(x * 2.5 - 50.0, 10.0, z * 2.5 - 40.0))
+            };
             let init = |label, contents: &[u8]| {
                 device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some(label),
@@ -452,19 +482,19 @@ impl Side {
                     usage: wgpu::BufferUsages::STORAGE,
                 })
             };
-            let instances: Vec<_> = (0..BALLS)
+            let instances: Vec<_> = (0..plants)
                 .map(|object_row| GpuVgInstance {
                     asset_slot: 0,
                     flags: INST_ENABLED | INST_PUBLISHED | INST_COMPOSED,
-                    lod_error_scale: FINEST,
+                    lod_error_scale: detail,
                     object_row: object_row as u32,
                 })
                 .collect();
             // Each plant's object row: its transform, its part rows from 0 (`first_index`), its
             // ranks from 0 (`index_count`).
-            let objects: Vec<_> = (0..BALLS)
+            let objects: Vec<_> = (0..plants)
                 .map(|ball| {
-                    let at = placed(ball, 0);
+                    let at = plant(ball);
                     let radius = 1.1
                         * at.x_axis
                             .length()
@@ -501,10 +531,14 @@ impl Side {
             };
             let mut parts = bytemuck::bytes_of(&header).to_vec();
             parts.extend_from_slice(bytemuck::bytes_of(&part));
-            helio_mesh_api::PublishedCasters {
-                instances: init("test published", bytemuck::cast_slice(&instances)),
-                objects: init("test published objects", bytemuck::cast_slice(&objects)),
-                composed_parts: init("test published parts", &parts),
+            Owner {
+                casters: helio_mesh_api::PublishedCasters {
+                    instances: init("test published", bytemuck::cast_slice(&instances)),
+                    objects: init("test published objects", bytemuck::cast_slice(&objects)),
+                    composed_parts: init("test published parts", &parts),
+                },
+                redraw,
+                revision: 1.into(),
             }
         });
         if let Some((_, detail)) = clusters.filter(|_| published.is_none()) {
@@ -541,7 +575,7 @@ impl Side {
         }
         let mut features = helio_feature_api::FeatureSet::new();
         if let Some(casters) = published {
-            features = features.with(Publishes(Arc::new(Owner(casters))));
+            features = features.with(Publishes(Arc::new(casters)));
         }
         let renderer = builder
             .with_external_device()
@@ -904,7 +938,12 @@ fn published_composed_plants_cast_the_shadow_of_their_mesh() {
         &device,
         &queue,
         &ball,
-        Draw::Composed { file: &file },
+        Draw::Composed {
+            file: &file,
+            plants: BALLS,
+            detail: FINEST,
+            redraw: false,
+        },
         false,
     );
     ground.settle(48);
@@ -919,4 +958,47 @@ fn published_composed_plants_cast_the_shadow_of_their_mesh() {
     );
     let error = pollster::block_on(scope.pop());
     assert!(error.is_none(), "GPU validation: {error:?}");
+}
+
+/// What drawing published plants into the sun's faces costs when they are all redrawn: the GPU
+/// time of a frame with them less that of a frame with none. Prints it; the plants are the test's
+/// balls at a detail of one texel, not cooked Clades.
+#[test]
+#[ignore = "a measurement: run alone, on the GPU it is for"]
+fn cost_of_a_thousand_published_plants() {
+    let Some((device, queue)) = common::device_with(false) else {
+        return;
+    };
+    let ball = Ball::new(192, 256);
+    let file = ball.file();
+    let time = |plants: usize, redraw: bool| {
+        let mut side = Side::lit(
+            &device,
+            &queue,
+            &ball,
+            Draw::Composed {
+                file: &file,
+                plants,
+                detail: 1.0,
+                redraw,
+            },
+            false,
+        );
+        side.settle(96);
+        let mut ms: Vec<f32> = (0..128)
+            .filter_map(|_| {
+                side.frame();
+                side.renderer.timing_snapshot().total_gpu_ms
+            })
+            .collect();
+        ms.sort_by(f32::total_cmp);
+        ms.get(ms.len() / 2).copied().expect("GPU timings")
+    };
+    for round in 0..3 {
+        let (kept, one, thousand) = (time(1000, false), time(1, true), time(1000, true));
+        eprintln!(
+            "round {round}: 1000 cached {kept:.3} ms, 1 redrawn {one:.3} ms, \
+             1000 redrawn {thousand:.3} ms"
+        );
+    }
 }
