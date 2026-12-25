@@ -958,8 +958,7 @@ impl TransparentPass {
             self.role,
             ports::Shape {
                 lamps: self.lamps.is_some(),
-                // As group 0 is laid out: bound also where the layers do not read them.
-                probes: self.probes_fit,
+                probes: self.surrounding_light() == SurroundingLight::Probes,
                 front: self.front_fits,
                 maps,
                 rays,
