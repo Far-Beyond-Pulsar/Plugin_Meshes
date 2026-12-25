@@ -74,10 +74,24 @@ mod tests {
 
     #[test]
     fn a_large_card_lends_what_one_buffer_holds_and_a_full_one_the_floor() {
-        assert_eq!(automatic(FLOOR, card(23 * GIB, 11 * GIB), 64 * MIB, MOST), MOST);
-        assert_eq!(automatic(FLOOR, card(8 * GIB, 8 * GIB), 64 * MIB, MOST), FLOOR);
-        assert_eq!(automatic(FLOOR, None, 64 * MIB, MOST), FLOOR, "a card nobody can read");
-        assert_eq!(automatic(FLOOR, None, 0, 128 * MIB), 128 * MIB, "a device with small buffers");
+        assert_eq!(
+            automatic(FLOOR, card(23 * GIB, 11 * GIB), 64 * MIB, MOST),
+            MOST
+        );
+        assert_eq!(
+            automatic(FLOOR, card(8 * GIB, 8 * GIB), 64 * MIB, MOST),
+            FLOOR
+        );
+        assert_eq!(
+            automatic(FLOOR, None, 64 * MIB, MOST),
+            FLOOR,
+            "a card nobody can read"
+        );
+        assert_eq!(
+            automatic(FLOOR, None, 0, 128 * MIB),
+            128 * MIB,
+            "a device with small buffers"
+        );
     }
 
     #[test]

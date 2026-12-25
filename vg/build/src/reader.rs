@@ -317,6 +317,9 @@ impl<'a> PageView<'a> {
             return Ok(vec![0; nv]);
         }
         let at = c.index_offset as usize + (c.tri_count() as usize * 3).next_multiple_of(4);
-        self.bytes.get(at..at + nv).map(<[u8]>::to_vec).ok_or(ParseError::Truncated)
+        self.bytes
+            .get(at..at + nv)
+            .map(<[u8]>::to_vec)
+            .ok_or(ParseError::Truncated)
     }
 }

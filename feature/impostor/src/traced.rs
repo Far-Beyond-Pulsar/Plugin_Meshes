@@ -475,8 +475,10 @@ const GRID: [Contract<Buffer>; 5] = [
 ];
 
 /// The tracer's debug image and history, for [`TraceDebugPass`].
-const IMAGES: Contract<Value<(wgpu::TextureView, wgpu::TextureView)>> =
-    Contract::value("impostor_trace_images", "helio.meshes.impostor_trace_images");
+const IMAGES: Contract<Value<(wgpu::TextureView, wgpu::TextureView)>> = Contract::value(
+    "impostor_trace_images",
+    "helio.meshes.impostor_trace_images",
+);
 
 /// The ports of [`TraceGridPass`].
 #[derive(Clone, Copy)]
@@ -543,12 +545,12 @@ impl Ports for TracePorts {
             // An earlier occluder's term, which this one multiplies (a chain:
             // with none, not this pass's own of last frame).
             earlier_visibility: io.maybe("earlier_visibility", DIRECTIONAL_VISIBILITY),
-            earlier_list: io.maybe(
-                "earlier_visibility_lights",
+            earlier_list: io.maybe("earlier_visibility_lights", DIRECTIONAL_VISIBILITY_LIGHTS),
+            visibility: io.publish("directional_visibility", DIRECTIONAL_VISIBILITY),
+            list: io.publish(
+                "directional_visibility_lights",
                 DIRECTIONAL_VISIBILITY_LIGHTS,
             ),
-            visibility: io.publish("directional_visibility", DIRECTIONAL_VISIBILITY),
-            list: io.publish("directional_visibility_lights", DIRECTIONAL_VISIBILITY_LIGHTS),
             images: io.publish("impostor_trace_images", IMAGES),
         }
     }

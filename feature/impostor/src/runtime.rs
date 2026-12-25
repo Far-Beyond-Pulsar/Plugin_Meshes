@@ -273,7 +273,11 @@ impl ImpostorRuntime {
     /// A traced grid cell's side (m, `impostors.traced_cell_metres`); the built-in 8 m before the settings apply.
     pub fn traced_cell_metres(&self) -> f32 {
         let cell = self.state().traced_cell_metres;
-        if cell > 0.0 { cell } else { crate::traced::GRID_CELL_DEFAULT }
+        if cell > 0.0 {
+            cell
+        } else {
+            crate::traced::GRID_CELL_DEFAULT
+        }
     }
 
     pub fn set_traced_cell_metres(&self, metres: f32) {
@@ -313,7 +317,10 @@ impl ImpostorRuntime {
         state
             .slots
             .iter()
-            .map(|s| s.as_ref().and_then(|s| state.names.get(&s.content).cloned()))
+            .map(|s| {
+                s.as_ref()
+                    .and_then(|s| state.names.get(&s.content).cloned())
+            })
             .collect()
     }
 
@@ -611,8 +618,10 @@ mod tests {
         assert!(second.try_recv().is_err());
         // Dropped unanswered: the asker is told.
         drop(runtime.take_batch(|_| true));
-        assert_eq!(second.try_recv().err(),
-            Some(mpsc::TryRecvError::Disconnected));
+        assert_eq!(
+            second.try_recv().err(),
+            Some(mpsc::TryRecvError::Disconnected)
+        );
         drop(session);
         assert!(!runtime.baking());
     }

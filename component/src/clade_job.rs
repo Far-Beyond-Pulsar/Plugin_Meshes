@@ -72,13 +72,22 @@ impl Details {
     pub fn to_pairs(&self) -> Vec<(String, String)> {
         let mut v = Vec::new();
         if let Some(k) = self.key {
-            v.push(("key".into(), format!("{}/{:016x}/{:016x}", k.cook_revision, k.source_hash, k.options_hash)));
+            v.push((
+                "key".into(),
+                format!(
+                    "{}/{:016x}/{:016x}",
+                    k.cook_revision, k.source_hash, k.options_hash
+                ),
+            ));
         }
         for o in &self.outputs {
             v.push((format!("out.{}", o.kind), format!("{}|{}", o.bytes, o.path)));
         }
         if let Some(w) = self.report_written {
-            v.push(("report".into(), if w { "written" } else { "not written" }.into()));
+            v.push((
+                "report".into(),
+                if w { "written" } else { "not written" }.into(),
+            ));
         }
         if let Some((e, m)) = self.layer {
             v.push(("layer".into(), format!("{e} edits, {m} materials")));
@@ -87,10 +96,20 @@ impl Details {
             v.push((format!("orphan.{i}"), o.clone()));
         }
         if !self.unknown_materials.is_empty() {
-            v.push(("unknown_materials".into(), self.unknown_materials.iter().map(u32::to_string).collect::<Vec<_>>().join(",")));
+            v.push((
+                "unknown_materials".into(),
+                self.unknown_materials
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(","),
+            ));
         }
         if let Some(passed) = self.gate {
-            v.push(("gate".into(), if passed { "passed" } else { "failed" }.into()));
+            v.push((
+                "gate".into(),
+                if passed { "passed" } else { "failed" }.into(),
+            ));
         }
         for (i, failure) in self.gate_failures.iter().enumerate() {
             v.push((format!("gate_failure.{i}"), failure.clone()));
@@ -103,18 +122,35 @@ impl Details {
         for (name, value) in pairs {
             if name == "key" {
                 let mut it = value.split('/');
-                let (rev, src, opt) = (it.next().and_then(|s| s.parse().ok()), it.next().and_then(|s| u64::from_str_radix(s, 16).ok()), it.next().and_then(|s| u64::from_str_radix(s, 16).ok()));
-                if let (Some(cook_revision), Some(source_hash), Some(options_hash)) = (rev, src, opt) {
-                    d.key = Some(Key { cook_revision, source_hash, options_hash });
+                let (rev, src, opt) = (
+                    it.next().and_then(|s| s.parse().ok()),
+                    it.next().and_then(|s| u64::from_str_radix(s, 16).ok()),
+                    it.next().and_then(|s| u64::from_str_radix(s, 16).ok()),
+                );
+                if let (Some(cook_revision), Some(source_hash), Some(options_hash)) =
+                    (rev, src, opt)
+                {
+                    d.key = Some(Key {
+                        cook_revision,
+                        source_hash,
+                        options_hash,
+                    });
                 }
             } else if let Some(kind) = name.strip_prefix("out.") {
                 if let Some((bytes, path)) = value.split_once('|') {
-                    d.outputs.push(Output { kind: kind.into(), path: path.into(), bytes: bytes.parse().unwrap_or(0) });
+                    d.outputs.push(Output {
+                        kind: kind.into(),
+                        path: path.into(),
+                        bytes: bytes.parse().unwrap_or(0),
+                    });
                 }
             } else if name == "report" {
                 d.report_written = Some(value == "written");
             } else if name == "layer" {
-                let mut n = value.split(|c: char| !c.is_ascii_digit()).filter(|s| !s.is_empty()).map(|s| s.parse::<usize>().unwrap_or(0));
+                let mut n = value
+                    .split(|c: char| !c.is_ascii_digit())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.parse::<usize>().unwrap_or(0));
                 d.layer = Some((n.next().unwrap_or(0), n.next().unwrap_or(0)));
             } else if name.starts_with("orphan.") {
                 d.orphans.push(value.clone());
@@ -147,7 +183,18 @@ pub struct Seen {
 
 impl Seen {
     pub fn of(t: &TaskSnapshot) -> Self {
-        Self { title: t.title.clone(), category: t.category.clone(), status: t.status, submitted_at: t.submitted_at, started_at: t.started_at, finished_at: t.finished_at, phase: t.phase.clone(), progress: t.progress, error: t.error.clone(), details: t.details.clone() }
+        Self {
+            title: t.title.clone(),
+            category: t.category.clone(),
+            status: t.status,
+            submitted_at: t.submitted_at,
+            started_at: t.started_at,
+            finished_at: t.finished_at,
+            phase: t.phase.clone(),
+            progress: t.progress,
+            error: t.error.clone(),
+            details: t.details.clone(),
+        }
     }
 }
 
@@ -175,7 +222,9 @@ pub struct CookJob {
 /// The newest Clade cook job of the plant named `plant` among `seen`, with its place in the queue.
 pub fn from_seen(plant: &str, seen: &[Seen], now: SystemTime) -> Option<CookJob> {
     let title = format!("{TITLE_PREFIX}{plant}");
-    let mine = |s: &&Seen| s.category == CATEGORY && (s.title == title || s.title.starts_with(&format!("{title} (")));
+    let mine = |s: &&Seen| {
+        s.category == CATEGORY && (s.title == title || s.title.starts_with(&format!("{title} (")))
+    };
     let job = seen.iter().filter(mine).max_by_key(|s| s.submitted_at)?;
     let state = match job.status {
         TaskStatus::Queued => State::Queued,
@@ -184,11 +233,23 @@ pub fn from_seen(plant: &str, seen: &[Seen], now: SystemTime) -> Option<CookJob>
         TaskStatus::Failed => State::Failed,
         TaskStatus::Cancelled => State::Cancelled,
     };
-    let mut line: Vec<&Seen> = seen.iter().filter(|s| s.category == CATEGORY && matches!(s.status, TaskStatus::Queued | TaskStatus::Running)).collect();
+    let mut line: Vec<&Seen> = seen
+        .iter()
+        .filter(|s| {
+            s.category == CATEGORY && matches!(s.status, TaskStatus::Queued | TaskStatus::Running)
+        })
+        .collect();
     line.sort_by_key(|s| (s.status != TaskStatus::Running, s.submitted_at));
     let at = line.iter().position(|s| std::ptr::eq(*s, job));
-    let ahead: Vec<String> = at.map_or_else(Vec::new, |i| line[..i].iter().map(|s| s.title.clone()).collect());
-    let elapsed = job.started_at.map(|s| job.finished_at.unwrap_or(now).duration_since(s).unwrap_or_default());
+    let ahead: Vec<String> = at.map_or_else(Vec::new, |i| {
+        line[..i].iter().map(|s| s.title.clone()).collect()
+    });
+    let elapsed = job.started_at.map(|s| {
+        job.finished_at
+            .unwrap_or(now)
+            .duration_since(s)
+            .unwrap_or_default()
+    });
     Some(CookJob {
         plant: plant.into(),
         title: job.title.clone(),
@@ -197,7 +258,10 @@ pub fn from_seen(plant: &str, seen: &[Seen], now: SystemTime) -> Option<CookJob>
         progress: job.progress,
         elapsed,
         queue_position: (state == State::Queued).then(|| at.unwrap_or(0)),
-        waiting: line.iter().filter(|s| s.status == TaskStatus::Queued).count(),
+        waiting: line
+            .iter()
+            .filter(|s| s.status == TaskStatus::Queued)
+            .count(),
         ahead,
         error: job.error.clone(),
         details: Details::from_pairs(&job.details),
@@ -206,7 +270,11 @@ pub fn from_seen(plant: &str, seen: &[Seen], now: SystemTime) -> Option<CookJob>
 
 /// [`from_seen`] over the live queue.
 pub fn snapshot(plant: &str) -> Option<CookJob> {
-    let seen: Vec<Seen> = editor_task_queue::global().snapshots().iter().map(Seen::of).collect();
+    let seen: Vec<Seen> = editor_task_queue::global()
+        .snapshots()
+        .iter()
+        .map(Seen::of)
+        .collect();
     from_seen(plant, &seen, SystemTime::now())
 }
 
@@ -219,15 +287,40 @@ mod tests {
     }
 
     fn seen(title: &str, status: TaskStatus, submitted: u64) -> Seen {
-        Seen { title: title.into(), category: CATEGORY.into(), status, submitted_at: at(submitted), started_at: (status != TaskStatus::Queued).then(|| at(submitted + 1)), finished_at: None, phase: None, progress: None, error: None, details: Vec::new() }
+        Seen {
+            title: title.into(),
+            category: CATEGORY.into(),
+            status,
+            submitted_at: at(submitted),
+            started_at: (status != TaskStatus::Queued).then(|| at(submitted + 1)),
+            finished_at: None,
+            phase: None,
+            progress: None,
+            error: None,
+            details: Vec::new(),
+        }
     }
 
     #[test]
     fn a_queued_cook_names_what_is_ahead_of_it() {
-        let all = [seen("Prepare impostor: aspen_B.mesh", TaskStatus::Running, 1), seen("Prepare impostor: beech_A.mesh", TaskStatus::Queued, 2), seen("Prepare Clade: beech_B (edited)", TaskStatus::Queued, 3), seen("Prepare Clade: hazel_B", TaskStatus::Queued, 4)];
+        let all = [
+            seen("Prepare impostor: aspen_B.mesh", TaskStatus::Running, 1),
+            seen("Prepare impostor: beech_A.mesh", TaskStatus::Queued, 2),
+            seen("Prepare Clade: beech_B (edited)", TaskStatus::Queued, 3),
+            seen("Prepare Clade: hazel_B", TaskStatus::Queued, 4),
+        ];
         let job = from_seen("beech_B", &all, at(10)).unwrap();
-        assert_eq!((job.state, job.queue_position, job.waiting), (State::Queued, Some(2), 3));
-        assert_eq!(job.ahead, ["Prepare impostor: aspen_B.mesh", "Prepare impostor: beech_A.mesh"]);
+        assert_eq!(
+            (job.state, job.queue_position, job.waiting),
+            (State::Queued, Some(2), 3)
+        );
+        assert_eq!(
+            job.ahead,
+            [
+                "Prepare impostor: aspen_B.mesh",
+                "Prepare impostor: beech_A.mesh"
+            ]
+        );
         assert!(from_seen("alder_C", &all, at(10)).is_none());
     }
 
@@ -239,21 +332,47 @@ mod tests {
         run.phase = Some("Cooking levels".into());
         run.progress = Some(0.4);
         let job = from_seen("beech_B", &[old, run], at(130)).unwrap();
-        assert_eq!((job.state, job.phase.as_deref(), job.progress, job.elapsed), (State::Running, Some("Cooking levels"), Some(0.4), Some(Duration::from_secs(29))));
+        assert_eq!(
+            (job.state, job.phase.as_deref(), job.progress, job.elapsed),
+            (
+                State::Running,
+                Some("Cooking levels"),
+                Some(0.4),
+                Some(Duration::from_secs(29))
+            )
+        );
         assert_eq!(job.queue_position, None);
     }
 
     #[test]
     fn the_jobs_details_round_trip_through_the_tasks_own_pairs() {
         let d = Details {
-            key: Some(Key { cook_revision: 4, source_hash: 0xdb29_f272_4e03_ebf1, options_hash: 0x0123 }),
-            outputs: vec![Output { kind: "clade".into(), path: "C:/p/beech_B.clade".into(), bytes: 1_234_567 }, Output { kind: "cladevg".into(), path: "C:/p/beech_B.cladevg".into(), bytes: 99 }],
+            key: Some(Key {
+                cook_revision: 4,
+                source_hash: 0xdb29_f272_4e03_ebf1,
+                options_hash: 0x0123,
+            }),
+            outputs: vec![
+                Output {
+                    kind: "clade".into(),
+                    path: "C:/p/beech_B.clade".into(),
+                    bytes: 1_234_567,
+                },
+                Output {
+                    kind: "cladevg".into(),
+                    path: "C:/p/beech_B.cladevg".into(),
+                    bytes: 99,
+                },
+            ],
             report_written: Some(true),
             layer: Some((3, 1)),
             orphans: vec!["move 00ab".into(), "delete 0001".into()],
             unknown_materials: vec![7, 9],
             gate: Some(false),
-            gate_failures: vec!["Prototype 3 ends in 138 root clusters (at most 8)".into(), "The plant has no proxy".into()],
+            gate_failures: vec![
+                "Prototype 3 ends in 138 root clusters (at most 8)".into(),
+                "The plant has no proxy".into(),
+            ],
         };
         assert_eq!(Details::from_pairs(&d.to_pairs()), d);
         assert_eq!(Details::from_pairs(&[]), Details::default());
@@ -261,6 +380,9 @@ mod tests {
         run.error = Some("no source".into());
         run.details = d.to_pairs();
         let job = from_seen("beech_B", &[run], at(5)).unwrap();
-        assert_eq!((job.state, job.error.as_deref(), job.details), (State::Failed, Some("no source"), d));
+        assert_eq!(
+            (job.state, job.error.as_deref(), job.details),
+            (State::Failed, Some("no source"), d)
+        );
     }
 }

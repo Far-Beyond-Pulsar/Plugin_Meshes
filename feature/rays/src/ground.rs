@@ -329,9 +329,12 @@ impl RenderPass for MeshGroundPass {
         let indices = ctx.rows(ports.indices);
         // An unanswered batch is asked again: without the traced scene there
         // is no ground to give.
-        let (Some(tlas), Some(instances), Some(vertices), Some(indices)) =
-            (tlas, instances.as_ref(), vertices.as_ref(), indices.as_ref())
-        else {
+        let (Some(tlas), Some(instances), Some(vertices), Some(indices)) = (
+            tlas,
+            instances.as_ref(),
+            vertices.as_ref(),
+            indices.as_ref(),
+        ) else {
             self.note(match (tlas.is_some(), instances.is_some()) {
                 (false, _) => "no TLAS this frame",
                 (true, false) => "no traced rows this frame",

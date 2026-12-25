@@ -5,7 +5,7 @@
 mod common;
 
 use helio_vg_build::{build_vgeo, BuildOptions, VgeoReader};
-use helio_vg_format::{ATTR_STRIDE};
+use helio_vg_format::ATTR_STRIDE;
 use helio_vg_stream::*;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -43,19 +43,38 @@ fn proxies_are_consistent_cuts() {
         // more than two triangles and none has one. Cracks between clusters of
         // different depth would show up as open edges.
         let uses = edge_uses(&proxy);
-        assert!(uses.values().all(|&n| n == 2), "bound {relative}: an open or non-manifold edge");
-        assert!(proxy.indices.iter().all(|&i| (i as usize) < proxy.positions.len()));
+        assert!(
+            uses.values().all(|&n| n == 2),
+            "bound {relative}: an open or non-manifold edge"
+        );
+        assert!(proxy
+            .indices
+            .iter()
+            .all(|&i| (i as usize) < proxy.positions.len()));
         // Memory: welding keeps vertices near V = T/2 for a closed mesh.
-        assert!(proxy.positions.len() * 10 < proxy.triangle_count() * 8, "bound {relative} is not welded");
+        assert!(
+            proxy.positions.len() * 10 < proxy.triangle_count() * 8,
+            "bound {relative} is not welded"
+        );
         match previous {
-            None => assert_eq!(proxy.triangle_count(), source_tris, "the finest cut is the original geometry"),
+            None => assert_eq!(
+                proxy.triangle_count(),
+                source_tris,
+                "the finest cut is the original geometry"
+            ),
             Some((triangles, error)) => {
-                assert!(proxy.triangle_count() <= triangles && proxy.error > error, "bound {relative}");
+                assert!(
+                    proxy.triangle_count() <= triangles && proxy.error > error,
+                    "bound {relative}"
+                );
             }
         }
         previous = Some((proxy.triangle_count(), proxy.error));
     }
-    assert!(previous.unwrap().0 < source_tris / 10, "the root's cut is coarse");
+    assert!(
+        previous.unwrap().0 < source_tris / 10,
+        "the root's cut is coarse"
+    );
 }
 
 /// The proxy's triangles are the reader's decode of the clusters its error
@@ -79,7 +98,11 @@ fn proxy_triangles_match_the_reader() {
             for (local, c) in page.clusters().unwrap().iter().enumerate() {
                 if c.self_error <= proxy.error && proxy.error < c.parent_error {
                     let d = page.decode_cluster(local as u32).unwrap();
-                    want.extend(d.tris.iter().map(|t| key(t.map(|i| d.positions[i as usize]))));
+                    want.extend(
+                        d.tris
+                            .iter()
+                            .map(|t| key(t.map(|i| d.positions[i as usize]))),
+                    );
                 }
             }
         }
@@ -264,9 +287,16 @@ fn the_cut_table_foresees_the_cuts() {
         let proxy = build_proxy(&source, &untextured_trace_at(relative), None).unwrap();
         assert_eq!(proxy.radius, table.radius);
         let foreseen = table.triangles_at(relative * table.radius) as usize;
-        assert!(foreseen >= proxy.triangle_count(), "{relative}: {foreseen} foreseen");
+        assert!(
+            foreseen >= proxy.triangle_count(),
+            "{relative}: {foreseen} foreseen"
+        );
         if [0.01, 0.05].contains(&relative) {
-            assert_eq!(foreseen, proxy.triangle_count(), "{relative} is a counted step");
+            assert_eq!(
+                foreseen,
+                proxy.triangle_count(),
+                "{relative} is a counted step"
+            );
         }
         // Its vertices are no further off the unit sphere than foreseen, but
         // for the error metric's own slack.
@@ -277,12 +307,19 @@ fn the_cut_table_foresees_the_cuts() {
             .fold(0.0, f32::max);
         let error = table.surface_error_at(relative * table.radius);
         assert!(error <= relative * table.radius);
-        assert!(off <= 2.0 * error + 1e-3, "{relative}: {off} off, {error} foreseen");
+        assert!(
+            off <= 2.0 * error + 1e-3,
+            "{relative}: {off} off, {error} foreseen"
+        );
     }
     let area = table.area_at(0.01 * table.radius).unwrap();
     let sphere = 4.0 * std::f32::consts::PI;
     assert!((area / sphere - 1.0).abs() < 0.05, "{area} of {sphere}");
-    assert_eq!(table.area_at(1e-6 * table.radius), None, "too fine to be measured");
+    assert_eq!(
+        table.area_at(1e-6 * table.radius),
+        None,
+        "too fine to be measured"
+    );
 }
 
 /// Loose cards vanish as they are simplified, which their error does not
@@ -375,11 +412,15 @@ fn a_fallback_cut_carries_its_vertices_attribute_records() {
     for ((p, record), uv) in proxy.positions.iter().zip(&proxy.records).zip(&proxy.uvs) {
         let attr = helio_vg_format::VertexAttr::decode(record).expect("a whole record");
         let l = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
-        let radial = attr.normal[0] * p[0] / l + attr.normal[1] * p[1] / l + attr.normal[2] * p[2] / l;
+        let radial =
+            attr.normal[0] * p[0] / l + attr.normal[1] * p[1] / l + attr.normal[2] * p[2] / l;
         worst = worst.min(radial);
         assert_eq!(attr.uv0, *uv);
     }
-    assert!(worst > 0.95, "a fallback normal {worst} off the radial direction");
+    assert!(
+        worst > 0.95,
+        "a fallback normal {worst} off the radial direction"
+    );
 }
 
 fn wait_ready(cache: &mut ProxyCache, want: usize) -> Vec<(u64, Arc<ProxyBuild>)> {

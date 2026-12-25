@@ -20,8 +20,8 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, TryRecvError};
 use std::sync::Arc;
+use std::sync::mpsc::{self, TryRecvError};
 use std::time::{Duration, Instant};
 
 use asset_preparation::{Job, TaskContext};
@@ -31,14 +31,14 @@ use helio_impostor_bake::{BakeOptions, Texel};
 use helio_impostor_format::Identity;
 use helio_mats::MaterialTextureTable;
 use helio_pass_impostor::{
-    cutout_layers, BakeAnswer, BakeBatch, BakeJob, BakeReply, BakeSlot, Baker, ImpostorRuntime,
-    MAX_LAYERS,
+    BakeAnswer, BakeBatch, BakeJob, BakeReply, BakeSlot, Baker, ImpostorRuntime, MAX_LAYERS,
+    cutout_layers,
 };
-use pulsar_scenedb::gpu::GpuMirrorHandle;
 use pulsar_scenedb::Entity;
+use pulsar_scenedb::gpu::GpuMirrorHandle;
 
-use crate::components::{placed_static_mesh, StaticMeshComponent};
-use crate::impostor_host::{baked_with, fingerprint, identity, Source};
+use crate::components::{StaticMeshComponent, placed_static_mesh};
+use crate::impostor_host::{Source, baked_with, fingerprint, identity};
 use crate::impostor_materials::{inputs, refusal, slots};
 use crate::impostor_progress::Checkpoint;
 use crate::impostor_store::Store;
@@ -55,11 +55,7 @@ const LOADING: Duration = Duration::from_millis(5);
 
 /// The job that makes the atlas `mesh` wants under `materials` (the
 /// fingerprint of what its materials are made of).
-pub(crate) fn job(
-    mesh: StaticMeshComponent,
-    options: BakeOptions,
-    materials: u128,
-) -> Job {
+pub(crate) fn job(mesh: StaticMeshComponent, options: BakeOptions, materials: u128) -> Job {
     let content = identity(&mesh).map_or(0, |identity| baked_with(identity, &options).content);
     let file = PathBuf::from(mesh.mesh_asset.as_str());
     Job::new(
@@ -143,19 +139,21 @@ fn mesh_jobs(task: &TaskContext, mesh: StaticMeshComponent) -> Result<Vec<Job>, 
     if ready.store.is_current(identity) {
         return Ok(Vec::new());
     }
-    Ok(vec![Job::new(
-        format!(
-            "impostor:{:032x}:{:032x}",
-            identity.content, identity.materials
-        ),
-        format!("Prepare impostor: {}", stage.name),
-        move |task| {
-            let _turn = gpu_turn(task)?;
-            bake(task, &mut stage, &ready, &options)
-        },
-    )
-    .exclusive(GPU_GROUP)
-    .touches(&file)])
+    Ok(vec![
+        Job::new(
+            format!(
+                "impostor:{:032x}:{:032x}",
+                identity.content, identity.materials
+            ),
+            format!("Prepare impostor: {}", stage.name),
+            move |task| {
+                let _turn = gpu_turn(task)?;
+                bake(task, &mut stage, &ready, &options)
+            },
+        )
+        .exclusive(GPU_GROUP)
+        .touches(&file),
+    ])
 }
 
 fn settings() -> helio_pass_impostor::ImpostorBakeSettings {
@@ -201,7 +199,8 @@ impl Stage {
         let _owner = helio_core::vram::root_scope("meshes.impostor.prepare");
         let mut db = engine_backend::scene::new_scene();
         pulsar_world_registry::install_scene_subsystems(&mut db);
-        let mirror = engine_backend::scene::ensure_gpu_mirror(&mut db, device.clone(), queue.clone());
+        let mirror =
+            engine_backend::scene::ensure_gpu_mirror(&mut db, device.clone(), queue.clone());
         let entity = db.world.spawn();
         let name = name(&mesh);
         db.world.insert(entity, mesh);
@@ -311,11 +310,14 @@ impl Stage {
         };
         Ok(Ready {
             identity,
-            store: Store::of(mesh, identity.unwrap_or(Identity {
-                content: 0,
-                shape: 0,
-                materials: 0,
-            })),
+            store: Store::of(
+                mesh,
+                identity.unwrap_or(Identity {
+                    content: 0,
+                    shape: 0,
+                    materials: 0,
+                }),
+            ),
             source: Source::of(mesh),
         })
     }
@@ -382,7 +384,9 @@ fn bake(
     task.set_phase(format!("{}: building the atlas's mips", stage.name));
     let impostor = job.plan.finish(sheet);
     task.set_phase(format!("{}: saving the atlas", stage.name));
-    ready.store.save_atlas(&impostor, identity, settings().compress);
+    ready
+        .store
+        .save_atlas(&impostor, identity, settings().compress);
     checkpoint.remove();
     ready.store.trim();
     task.info(format!(
@@ -745,8 +749,7 @@ impl Tracing {
             let first = flown.batch.first_texel;
             let resident = texture_tiles::resident_words(mirror, answer.tiles.iter().copied());
             let tiles: Arc<[u32]> = Arc::from(answer.tiles.as_slice());
-            let tiled =
-                tiles_verified(&tiles, &flown.resident, &resident, &mut self.seen);
+            let tiled = tiles_verified(&tiles, &flown.resident, &resident, &mut self.seen);
             let levels = verify(mirror, &answer, &flown.verified, &mut self.levels);
             if !(tiled && levels) {
                 self.tally.again += 1;
@@ -831,13 +834,33 @@ mod tests {
         // Nothing tiled read: nothing to wait for.
         assert!(tiles_verified(&[], &set(&[]), &set(&[]), &mut seen));
         // First met: not known to have been resident when the batch went.
-        assert!(!tiles_verified(&[7, 9], &set(&[]), &set(&[7, 9]), &mut seen));
+        assert!(!tiles_verified(
+            &[7, 9],
+            &set(&[]),
+            &set(&[7, 9]),
+            &mut seen
+        ));
         assert_eq!(seen, set(&[7, 9]));
         // Resident when sent and after.
-        assert!(tiles_verified(&[7, 9], &set(&[7, 9]), &set(&[7, 9]), &mut seen));
+        assert!(tiles_verified(
+            &[7, 9],
+            &set(&[7, 9]),
+            &set(&[7, 9]),
+            &mut seen
+        ));
         // Arrived only while it was on its way, or gone by the time it answered.
-        assert!(!tiles_verified(&[7, 9], &set(&[7]), &set(&[7, 9]), &mut seen));
-        assert!(!tiles_verified(&[7, 9], &set(&[7, 9]), &set(&[9]), &mut seen));
+        assert!(!tiles_verified(
+            &[7, 9],
+            &set(&[7]),
+            &set(&[7, 9]),
+            &mut seen
+        ));
+        assert!(!tiles_verified(
+            &[7, 9],
+            &set(&[7, 9]),
+            &set(&[9]),
+            &mut seen
+        ));
     }
 
     #[test]

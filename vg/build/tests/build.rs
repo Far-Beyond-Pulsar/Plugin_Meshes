@@ -25,16 +25,30 @@ fn stored_cluster_bounds_are_the_clusters_own() {
     for p in 0..r.header.asset.page_count {
         let page = r.page(p).unwrap();
         for (i, c) in page.clusters().unwrap().iter().enumerate() {
-            let (d, b) = (page.decode_cluster(i as u32).unwrap(), page.cluster_bounds(i as u32).unwrap());
+            let (d, b) = (
+                page.decode_cluster(i as u32).unwrap(),
+                page.cluster_bounds(i as u32).unwrap(),
+            );
             for a in 0..3 {
-                let far = d.positions.iter().map(|v| (f64::from(v[a]) - f64::from(b.center[a])).abs()).fold(0.0, f64::max);
-                assert!(far <= f64::from(b.half[a]) && f64::from(b.half[a]) <= far * 1.001 + 1.0e-6, "page {p} cluster {i} axis {a}: {far} {b:?}");
+                let far = d
+                    .positions
+                    .iter()
+                    .map(|v| (f64::from(v[a]) - f64::from(b.center[a])).abs())
+                    .fold(0.0, f64::max);
+                assert!(
+                    far <= f64::from(b.half[a]) && f64::from(b.half[a]) <= far * 1.001 + 1.0e-6,
+                    "page {p} cluster {i} axis {a}: {far} {b:?}"
+                );
             }
             let edge = |a: u8, b: u8| {
                 let (a, b) = (d.positions[a as usize], d.positions[b as usize]);
                 (0..3).map(|k| (a[k] - b[k]).powi(2)).sum::<f32>().sqrt()
             };
-            let longest = d.tris.iter().map(|&[a, b, c]| edge(a, b).max(edge(b, c)).max(edge(c, a))).fold(0.0, f32::max);
+            let longest = d
+                .tris
+                .iter()
+                .map(|&[a, b, c]| edge(a, b).max(edge(b, c)).max(edge(c, a)))
+                .fold(0.0, f32::max);
             assert!(b.max_edge >= longest * 0.999_999 && b.max_edge <= longest * 1.000_01);
             let radius = b.half.iter().map(|h| h * h).sum::<f32>().sqrt();
             smaller += u32::from(radius < c.sphere[3] * 0.8);
@@ -49,7 +63,12 @@ fn stored_cluster_bounds_are_the_clusters_own() {
 /// sphere.
 #[test]
 fn hierarchy_boxes_hold_what_is_below_them() {
-    fn walk(r: &VgeoReader, node: u32, groups: &mut Vec<u32>, smaller: &mut u32) -> Vec<([f32; 3], [f32; 4], f32)> {
+    fn walk(
+        r: &VgeoReader,
+        node: u32,
+        groups: &mut Vec<u32>,
+        smaller: &mut u32,
+    ) -> Vec<([f32; 3], [f32; 4], f32)> {
         let n = &r.nodes[node as usize];
         let mut all = Vec::new();
         for k in 0..NODE_FANOUT {
@@ -64,21 +83,36 @@ fn hierarchy_boxes_hold_what_is_below_them() {
                 groups.push(g);
                 let (g, b) = (r.group_refs[g as usize], n.boxes[k]);
                 let page = r.page(g.page_id).unwrap();
-                *smaller += u32::from(b.half.iter().map(|h| h * h).sum::<f32>().sqrt() < n.spheres[k][3] * 0.9);
+                *smaller += u32::from(
+                    b.half.iter().map(|h| h * h).sum::<f32>().sqrt() < n.spheres[k][3] * 0.9,
+                );
                 (g.first_cluster()..g.first_cluster() + g.cluster_count())
                     .flat_map(|i| {
                         let c = page.cluster(i).unwrap();
-                        page.decode_cluster(i).unwrap().positions.into_iter().map(move |p| (p, c.parent_sphere, c.parent_error))
+                        page.decode_cluster(i)
+                            .unwrap()
+                            .positions
+                            .into_iter()
+                            .map(move |p| (p, c.parent_sphere, c.parent_error))
                     })
                     .collect()
             };
             let (b, s) = (n.boxes[k], n.spheres[k]);
             for &(p, sphere, error) in &below {
                 for a in 0..3 {
-                    assert!((f64::from(p[a]) - f64::from(b.center[a])).abs() <= f64::from(b.half[a]), "node {node} child {k}: {p:?} outside {b:?}");
+                    assert!(
+                        (f64::from(p[a]) - f64::from(b.center[a])).abs() <= f64::from(b.half[a]),
+                        "node {node} child {k}: {p:?} outside {b:?}"
+                    );
                 }
-                let d = (0..3).map(|a| (sphere[a] - s[a]).powi(2)).sum::<f32>().sqrt();
-                assert!(sphere[3] > 1.0e20 || d + sphere[3] <= s[3] * 1.001, "node {node} child {k}: {sphere:?} outside {s:?}");
+                let d = (0..3)
+                    .map(|a| (sphere[a] - s[a]).powi(2))
+                    .sum::<f32>()
+                    .sqrt();
+                assert!(
+                    sphere[3] > 1.0e20 || d + sphere[3] <= s[3] * 1.001,
+                    "node {node} child {k}: {sphere:?} outside {s:?}"
+                );
                 assert!(error <= n.max_parent_error[k]);
             }
             all.extend(below);
@@ -197,7 +231,8 @@ fn beads(count: usize, segments: usize) -> TestMesh {
             let (r, y) = (std::f32::consts::PI * v).sin_cos();
             for j in 0..=segments {
                 let u = j as f32 / segments as f32;
-                let (sin, cos) = (std::f32::consts::TAU * (j % segments) as f32 / segments as f32).sin_cos();
+                let (sin, cos) =
+                    (std::f32::consts::TAU * (j % segments) as f32 / segments as f32).sin_cos();
                 let n = [r * cos, y, r * sin];
                 positions.push([n[0] + 1.9 * bead as f32, n[1], n[2] + 0.9]);
                 let attr = helio_vg_format::VertexAttr {
@@ -219,7 +254,13 @@ fn beads(count: usize, segments: usize) -> TestMesh {
         }
     }
     let mats = vec![0; indices.len() / 3];
-    TestMesh { positions, attributes, stride: helio_vg_format::ATTR_STRIDE as usize, indices, mats }
+    TestMesh {
+        positions,
+        attributes,
+        stride: helio_vg_format::ATTR_STRIDE as usize,
+        indices,
+        mats,
+    }
 }
 
 /// Half the triangles is about twice the error on a round surface, so eight times the error
@@ -228,7 +269,10 @@ fn beads(count: usize, segments: usize) -> TestMesh {
 fn poles_do_not_stop_simplification() {
     let file = build_vgeo(&beads(20, 18).input(), &opts()).unwrap();
     let r = VgeoReader::parse(&file).unwrap();
-    let proj = Projection { eye: [0.0, 0.0, 1.0e4], scale: 1.0e4 };
+    let proj = Projection {
+        eye: [0.0, 0.0, 1.0e4],
+        scale: 1.0e4,
+    };
     let [fine, coarse] = [0.1, 0.8].map(|error| cut_tris(&r, error, &proj).1.len());
     assert!(coarse * 4 <= fine, "{coarse} triangles of {fine}");
 }
@@ -801,5 +845,8 @@ fn a_file_takes_twenty_bytes_a_source_triangle_at_most() {
     let bytes = build_vgeo(&mesh.input(), &opts()).unwrap();
     let per_triangle = bytes.len() as f64 / mesh.tri_count() as f64;
     println!("{per_triangle:.2} bytes a source triangle");
-    assert!(per_triangle <= 20.0, "{per_triangle:.2} bytes a source triangle");
+    assert!(
+        per_triangle <= 20.0,
+        "{per_triangle:.2} bytes a source triangle"
+    );
 }

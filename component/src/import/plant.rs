@@ -16,8 +16,8 @@ use helio_asset_compat::{ConvertedScene, ConvertedSectionedMesh};
 use helio_clade_build::fidelity::Texture;
 use helio_clade_build::source::from_mesh;
 use helio_clade_format::source::{
-    MaterialRole, Piece, Placement, PlantSource, Prototype, SourceMaterial, SourceMesh,
-    EXTENSION, IDENTITY, MAX_OPACITY_SIDE,
+    EXTENSION, IDENTITY, MAX_OPACITY_SIDE, MaterialRole, Piece, Placement, PlantSource, Prototype,
+    SourceMaterial, SourceMesh,
 };
 use plugin_editor_api::SourceSurface;
 
@@ -141,7 +141,11 @@ fn source_material(
         .map(|m| m.textures.alpha_cutoff);
     let two_sided = flags & helio_mats::FLAG_DOUBLE_SIDED != 0;
     let mut base_color = converted.map_or([1.0; 3], |m| {
-        [m.gpu.base_color[0], m.gpu.base_color[1], m.gpu.base_color[2]]
+        [
+            m.gpu.base_color[0],
+            m.gpu.base_color[1],
+            m.gpu.base_color[2],
+        ]
     });
     let mut opacity = None;
     let image = named.and_then(|source| {
@@ -259,7 +263,10 @@ def Xform "Plant" {
         let bytes = std::fs::read(&imported.asset).unwrap();
         let (mesh, _) = mesh_cache::decode_asset(&bytes).unwrap();
         assert_eq!(plant.drawn_triangles(), 5);
-        assert_eq!(plant.drawn_triangles(), mesh.geometry.indices.len() as u64 / 3);
+        assert_eq!(
+            plant.drawn_triangles(),
+            mesh.geometry.indices.len() as u64 / 3
+        );
         assert_eq!((plant.meshes.len(), plant.placements.len()), (2, 4));
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -102,9 +102,7 @@ impl Importer for ModelImporter {
                     parts: Vec::new(),
                 });
             }
-            if !scene.instances.is_empty()
-                || (scene.parts.len() > 1 && !settings.combine_meshes)
-            {
+            if !scene.instances.is_empty() || (scene.parts.len() > 1 && !settings.combine_meshes) {
                 return import_parts(&scene, source, asset, previous, surfaces);
             }
             mesh_cache::write_static_mesh(scene, asset).map(|asset| Imported {
@@ -314,9 +312,9 @@ fn surfaces_of(
     // What the loader leaves of a glTF: the extensions a surface keeps and
     // the images the document holds itself.
     let document = gltf_extras::GltfDocument::read(source);
-    let complete = source.extension().is_some_and(|ext| {
-        ext.eq_ignore_ascii_case("gltf") || ext.eq_ignore_ascii_case("glb")
-    });
+    let complete = source
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("gltf") || ext.eq_ignore_ascii_case("glb"));
     let nearby = if complete {
         Vec::new()
     } else {
@@ -393,10 +391,15 @@ fn surfaces_of(
                     let resolve = |t: &Option<gltf_extras::SpecGlossTexture>| -> Option<PathBuf> {
                         let t = t.as_ref()?;
                         match (&t.file, &document) {
-                            (Some(file), _) => Some(source.parent().unwrap_or_else(|| Path::new(".")).join(file)),
-                            (None, Some(document)) => {
-                                gltf_extras::write_embedded_image(document, t.image, &images_dir, model_stem)
+                            (Some(file), _) => {
+                                Some(source.parent().unwrap_or_else(|| Path::new(".")).join(file))
                             }
+                            (None, Some(document)) => gltf_extras::write_embedded_image(
+                                document,
+                                t.image,
+                                &images_dir,
+                                model_stem,
+                            ),
                             _ => None,
                         }
                     };
@@ -409,15 +412,29 @@ fn surfaces_of(
                         specular_factor: sg.specular,
                         glossiness_factor: sg.glossiness,
                     };
-                    let uv_set = sg.texture.as_ref().or(sg.specular_texture.as_ref()).map_or(0, |t| t.uv_set);
-                    let identity = SourceUvTransform { offset: [0.0, 0.0], scale: [1.0, 1.0], rotation: 0.0 };
+                    let uv_set = sg
+                        .texture
+                        .as_ref()
+                        .or(sg.specular_texture.as_ref())
+                        .map_or(0, |t| t.uv_set);
+                    let identity = SourceUvTransform {
+                        offset: [0.0, 0.0],
+                        scale: [1.0, 1.0],
+                        rotation: 0.0,
+                    };
                     if diffuse_image.is_some() || specular_image.is_some() {
                         let stem = format!("{model_stem}_{}", file_name_safe(&material.name));
-                        if let Some((base, orm)) = spec_gloss::write_textures(&inputs, &images_dir, &stem) {
+                        if let Some((base, orm)) =
+                            spec_gloss::write_textures(&inputs, &images_dir, &stem)
+                        {
                             surface.images.retain(|i| {
-                                i.role != SourceImageRole::BaseColor && i.role != SourceImageRole::MetallicRoughness
+                                i.role != SourceImageRole::BaseColor
+                                    && i.role != SourceImageRole::MetallicRoughness
                             });
-                            for (role, path) in [(SourceImageRole::BaseColor, base), (SourceImageRole::MetallicRoughness, orm)] {
+                            for (role, path) in [
+                                (SourceImageRole::BaseColor, base),
+                                (SourceImageRole::MetallicRoughness, orm),
+                            ] {
                                 surface.images.push(SourceImage {
                                     role,
                                     path,
@@ -433,8 +450,11 @@ fn surfaces_of(
                             factors.roughness = 1.0;
                         }
                     } else {
-                        let (color, metallic, roughness) =
-                            spec_gloss::convert([sg.diffuse[0], sg.diffuse[1], sg.diffuse[2]], sg.specular, sg.glossiness);
+                        let (color, metallic, roughness) = spec_gloss::convert(
+                            [sg.diffuse[0], sg.diffuse[1], sg.diffuse[2]],
+                            sg.specular,
+                            sg.glossiness,
+                        );
                         factors.base_color = [color[0], color[1], color[2], sg.diffuse[3]];
                         factors.metallic = metallic;
                         factors.roughness = roughness;
@@ -444,13 +464,21 @@ fn surfaces_of(
                 if factors.specular_transmission > 0.0 {
                     let dir = asset.parent().unwrap_or_else(|| Path::new("."));
                     if let Some(path) = document.as_ref().and_then(|document| {
-                        document.transmission_image(slot, &dir.join(format!("{model_stem}_images")), model_stem)
+                        document.transmission_image(
+                            slot,
+                            &dir.join(format!("{model_stem}_images")),
+                            model_stem,
+                        )
                     }) {
                         surface.images.push(SourceImage {
                             role: SourceImageRole::Transmission,
                             path,
                             uv_set: 0,
-                            transform: SourceUvTransform { offset: [0.0, 0.0], scale: [1.0, 1.0], rotation: 0.0 },
+                            transform: SourceUvTransform {
+                                offset: [0.0, 0.0],
+                                scale: [1.0, 1.0],
+                                rotation: 0.0,
+                            },
                             green_down: false,
                             strength: 1.0,
                         });
@@ -596,7 +624,12 @@ mod tests {
         std::fs::write(&source, glb()).unwrap();
         let scene = crate::mesh_cache::load_model_scene(&source, &HashMap::new())
             .expect("a layer-only requirement does not fail the load");
-        let surfaces = surfaces_of(&scene, &source, &dir.join("glass.mesh"), Settings::default());
+        let surfaces = surfaces_of(
+            &scene,
+            &source,
+            &dir.join("glass.mesh"),
+            Settings::default(),
+        );
         let surface = &surfaces[0];
         let factors = surface.factors.expect("a glTF states its constants");
         assert_eq!(factors.specular_transmission, 0.5);
@@ -669,7 +702,9 @@ def Mesh "Back" {
 }
 
 fn file_name_safe(name: &str) -> String {
-    name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect()
+    name.chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect()
 }
 
 #[cfg(test)]
@@ -679,10 +714,20 @@ mod may_write_tests {
     #[test]
     fn an_import_may_write_the_mesh_its_parts_and_their_instances() {
         let asset = Path::new("models/Chair.mesh");
-        for file in ["chair.mesh", "Chair_leg.mesh", "Chair.meshinstances", "Chair.plantsrc"] {
+        for file in [
+            "chair.mesh",
+            "Chair_leg.mesh",
+            "Chair.meshinstances",
+            "Chair.plantsrc",
+        ] {
             assert!(may_write(asset, &asset.with_file_name(file)), "{file}");
         }
-        for file in ["Chair_wood.png", "Chairs.mesh", "Chair.fbx", "Chair.material"] {
+        for file in [
+            "Chair_wood.png",
+            "Chairs.mesh",
+            "Chair.fbx",
+            "Chair.material",
+        ] {
             assert!(!may_write(asset, &asset.with_file_name(file)), "{file}");
         }
         assert!(!may_write(asset, Path::new("other/Chair.mesh")));

@@ -61,7 +61,11 @@ pub fn record(
             // cannot be used by a submission).
             p.mapping = true;
             let flag = Arc::clone(&p.ready);
-            p.buffer.slice(..).map_async(wgpu::MapMode::Read, move |result| flag.store(result.is_ok(), Ordering::Release));
+            p.buffer
+                .slice(..)
+                .map_async(wgpu::MapMode::Read, move |result| {
+                    flag.store(result.is_ok(), Ordering::Release)
+                });
             return;
         }
         let _ = device.poll(wgpu::PollType::Poll);
@@ -90,12 +94,24 @@ pub fn record(
         usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    rec.copy_buffer_to_buffer(state_buffer, u64::from(state::RANGES) * 4, &buffer, 0, state_bytes);
+    rec.copy_buffer_to_buffer(
+        state_buffer,
+        u64::from(state::RANGES) * 4,
+        &buffer,
+        0,
+        state_bytes,
+    );
     for b in 0..u64::from(BIN_COUNT) {
         let from = b * u64::from(cap) * 8;
         let bytes = (rows_per_bin * 8).min(visible.size().saturating_sub(from));
         if bytes > 0 {
-            rec.copy_buffer_to_buffer(visible, from, &buffer, state_bytes + b * rows_per_bin * 8, bytes);
+            rec.copy_buffer_to_buffer(
+                visible,
+                from,
+                &buffer,
+                state_bytes + b * rows_per_bin * 8,
+                bytes,
+            );
         }
     }
     let at = state_bytes + rows_bytes;
@@ -106,7 +122,19 @@ pub fn record(
         rec.copy_buffer_to_buffer(objects, 0, &buffer, at, objects_bytes);
         rec.copy_buffer_to_buffer(parts, 0, &buffer, at + objects_bytes, parts_bytes);
     }
-    *pending = Some(Pending { buffer, ready: Arc::new(AtomicBool::new(false)), mapping: false, cap, run, rows_per_bin, instance_bytes, quant_bytes, objects_bytes, parts_bytes, parts_size });
+    *pending = Some(Pending {
+        buffer,
+        ready: Arc::new(AtomicBool::new(false)),
+        mapping: false,
+        cap,
+        run,
+        rows_per_bin,
+        instance_bytes,
+        quant_bytes,
+        objects_bytes,
+        parts_bytes,
+        parts_size,
+    });
 }
 
 fn report(p: &Pending) {
@@ -116,8 +144,16 @@ fn report(p: &Pending) {
     };
     let words: &[u32] = bytemuck::cast_slice(&data);
     let at = |i: u64| words[i as usize];
-    let range = |phase: u32, b: u32| (at(u64::from(phase * BIN_COUNT * 2 + b * 2)), at(u64::from(phase * BIN_COUNT * 2 + b * 2 + 1)));
-    let mut line = format!("{}: probe cap {} parts table {} B", p.run, p.cap, p.parts_size);
+    let range = |phase: u32, b: u32| {
+        (
+            at(u64::from(phase * BIN_COUNT * 2 + b * 2)),
+            at(u64::from(phase * BIN_COUNT * 2 + b * 2 + 1)),
+        )
+    };
+    let mut line = format!(
+        "{}: probe cap {} parts table {} B",
+        p.run, p.cap, p.parts_size
+    );
     for b in 0..BIN_COUNT {
         let (f0, c0) = range(0, b);
         let (f1, c1) = range(1, b);
@@ -125,7 +161,11 @@ fn report(p: &Pending) {
     }
     log::warn!("{line}");
     let rows_base = STATE_WORDS;
-    let header_base = rows_base + u64::from(BIN_COUNT) * p.rows_per_bin * 2 + p.instance_bytes / 4 + p.quant_bytes / 4 + p.objects_bytes / 4;
+    let header_base = rows_base
+        + u64::from(BIN_COUNT) * p.rows_per_bin * 2
+        + p.instance_bytes / 4
+        + p.quant_bytes / 4
+        + p.objects_bytes / 4;
     if p.parts_bytes >= 48 {
         let f = |w: u64| f32::from_bits(at(header_base + w));
         log::warn!(
@@ -177,7 +217,12 @@ fn report(p: &Pending) {
             a.seen.insert(instance);
         }
     }
-    log::warn!("{}: probe {} visible rows name instances past the {} read", p.run, unreadable, instance_rows);
+    log::warn!(
+        "{}: probe {} visible rows name instances past the {} read",
+        p.run,
+        unreadable,
+        instance_rows
+    );
     for (asset, a) in &assets {
         let quant = if u64::from(*asset) < p.quant_bytes / 16 {
             let q = quant_base + u64::from(*asset) * 4;
@@ -196,7 +241,13 @@ fn report(p: &Pending) {
             a.bins
         );
         if let Some(i) = a.first {
-            log_composed(p, &at, quant_base + p.quant_bytes / 4, instances_base + u64::from(i) * 4, *asset);
+            log_composed(
+                p,
+                &at,
+                quant_base + p.quant_bytes / 4,
+                instances_base + u64::from(i) * 4,
+                *asset,
+            );
         }
     }
     drop(data);
@@ -207,7 +258,11 @@ fn report(p: &Pending) {
 fn log_composed(p: &Pending, at: &dyn Fn(u64) -> u32, objects_base: u64, inst: u64, asset: u32) {
     let object = at(inst + 3);
     if u64::from(object) >= p.objects_bytes / 240 {
-        log::warn!("{}: probe asset {asset} object {object} past the {} object rows read", p.run, p.objects_bytes / 240);
+        log::warn!(
+            "{}: probe asset {asset} object {object} past the {} object rows read",
+            p.run,
+            p.objects_bytes / 240
+        );
         return;
     }
     let o = objects_base + u64::from(object) * 60;
@@ -223,7 +278,11 @@ fn log_composed(p: &Pending, at: &dyn Fn(u64) -> u32, objects_base: u64, inst: u
     for k in 0..4u64 {
         let row = u64::from(parts) + 1 + k;
         if (row + 1) * 48 > p.parts_bytes {
-            log::warn!("{}: probe asset {asset} part row {row} past the {} rows read", p.run, p.parts_bytes / 48);
+            log::warn!(
+                "{}: probe asset {asset} part row {row} past the {} rows read",
+                p.run,
+                p.parts_bytes / 48
+            );
             break;
         }
         let q = parts_base + row * 12;

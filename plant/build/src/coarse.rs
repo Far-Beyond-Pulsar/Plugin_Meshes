@@ -42,7 +42,10 @@ use rayon::prelude::*;
 use crate::acceptance::{Acceptance, Coverage};
 use crate::anatomy::{joined, Anatomy, Balance, Recipe};
 use crate::cook::DEFAULT_PIXEL_ERROR;
-use crate::fidelity::{camera_for, compare, render, samples, srgb_to_linear, within_floor, Camera, Fidelity, Image, Light, Placement, Plant, Proto, Vertex, V3};
+use crate::fidelity::{
+    camera_for, compare, render, samples, srgb_to_linear, within_floor, Camera, Fidelity, Image,
+    Light, Placement, Plant, Proto, Vertex, V3,
+};
 use crate::picture::{Cut, Cutout, Reference, Triangles};
 use crate::report::{GateTry, MergedReport, MergedVerdict};
 use crate::skeleton::{cross, length, sub};
@@ -78,7 +81,13 @@ pub struct MergeOptions {
 }
 
 impl MergeOptions {
-    pub const DEFAULT: Self = Self { acceptance: Acceptance::DEFAULT, max_area_change: MAX_AREA_CHANGE, max_bark_move: MAX_BARK_MOVE, root_triangles: 16, recipe: Recipe::DEFAULT };
+    pub const DEFAULT: Self = Self {
+        acceptance: Acceptance::DEFAULT,
+        max_area_change: MAX_AREA_CHANGE,
+        max_bark_move: MAX_BARK_MOVE,
+        root_triangles: 16,
+        recipe: Recipe::DEFAULT,
+    };
 }
 
 /// One level above a prototype's pieces: its own vertices and triangles in the prototype's space,
@@ -102,7 +111,10 @@ struct Whole<'a> {
 
 impl Whole<'_> {
     fn cut<'a>(&'a self, form: &'a Proto) -> Cut<'a> {
-        Cut { form, masks: self.masks }
+        Cut {
+            form,
+            masks: self.masks,
+        }
     }
 
     /// The level of cell size `cell`, covering what the full form does, and its bark and its foliage
@@ -120,12 +132,21 @@ impl Whole<'_> {
             let (whole, from) = self.picture.areas(&self.cut(&level));
             let (mut bark, mut foliage) = (whole, whole);
             if both {
-                let share = |k: usize| self.roles[k].as_ref().map_or(1.0, |r| r.areas(&self.cut(&parts[k])).0 / shared);
+                let share = |k: usize| {
+                    self.roles[k]
+                        .as_ref()
+                        .map_or(1.0, |r| r.areas(&self.cut(&parts[k])).0 / shared)
+                };
                 (bark, foliage) = (share(0), share(1));
             }
             let uneven = from.iter().map(|r| (r - whole).abs()).fold(0.0, f64::max);
-            let off = (bark - 1.0).abs().max((foliage - 1.0).abs()).max((whole - 1.0).abs());
-            if off <= AREA_CLOSE && (uneven <= AREA_CLOSE || self.roles[1].is_none()) || bark.min(foliage).min(whole) <= 0.0 {
+            let off = (bark - 1.0)
+                .abs()
+                .max((foliage - 1.0).abs())
+                .max((whole - 1.0).abs());
+            if off <= AREA_CLOSE && (uneven <= AREA_CLOSE || self.roles[1].is_none())
+                || bark.min(foliage).min(whole) <= 0.0
+            {
                 break;
             }
             if self.roles[1].is_some() {
@@ -155,7 +176,9 @@ impl Whole<'_> {
         // Each kept level with its line in the report.
         let mut kept: Vec<(usize, MergedLevel)> = Vec::new();
         let mut report: Vec<MergedReport> = Vec::new();
-        let Some(finest) = self.picture.finest() else { return (Vec::new(), report) };
+        let Some(finest) = self.picture.finest() else {
+            return (Vec::new(), report);
+        };
         let mut cell = FIRST_CELL * finest;
         let mut balance = Balance::NONE;
         let mut last = usize::MAX;
@@ -163,24 +186,45 @@ impl Whole<'_> {
             let tried = cell;
             cell *= CELL_STEP;
             // A level that could not be cheap at the nearest size it can pass at is not measured.
-            let unbalanced: usize = self.anatomy.level(tried, &self.opts.recipe, &balance).iter().map(|p| p.tris.len()).sum();
-            if unbalanced == 0 || unbalanced * MIN_GAIN.1 > last.saturating_mul(MIN_GAIN.0) || (kept.is_empty() && !cheap(unbalanced, a.pixel_error * finest)) {
+            let unbalanced: usize = self
+                .anatomy
+                .level(tried, &self.opts.recipe, &balance)
+                .iter()
+                .map(|p| p.tris.len())
+                .sum();
+            if unbalanced == 0
+                || unbalanced * MIN_GAIN.1 > last.saturating_mul(MIN_GAIN.0)
+                || (kept.is_empty() && !cheap(unbalanced, a.pixel_error * finest))
+            {
                 continue;
             }
             let proto = self.level(tried, &mut balance);
             let count = proto.tris.len();
             let (at, largest) = self.picture.nearest(&self.cut(&proto), accepted);
-            let bent = if self.roles[0].is_some() { self.opts.recipe.bend * tried / self.opts.max_bark_move } else { 0.0 };
+            let bent = if self.roles[0].is_some() {
+                self.opts.recipe.bend * tried / self.opts.max_bark_move
+            } else {
+                0.0
+            };
             let error = at.map_or(f32::INFINITY, |at| a.pixel_error * at.pixel.max(bent));
             let verdict = match (at, largest) {
-                (Some(at), _) if kept.is_empty() && !cheap(count, error) => MergedVerdict::NotCheaper(at.coverage),
+                (Some(at), _) if kept.is_empty() && !cheap(count, error) => {
+                    MergedVerdict::NotCheaper(at.coverage)
+                }
                 (Some(at), _) => MergedVerdict::Accepted(at.coverage),
-                (None, Some(at)) if at.coverage.accepted(&a) => MergedVerdict::RefusedArea(at.coverage),
+                (None, Some(at)) if at.coverage.accepted(&a) => {
+                    MergedVerdict::RefusedArea(at.coverage)
+                }
                 (None, Some(at)) => MergedVerdict::RefusedCoverage(at.coverage),
                 (None, None) => break,
             };
             let line = report.len();
-            report.push(MergedReport { cell: tried, triangles: count as u32, error, verdict });
+            report.push(MergedReport {
+                cell: tried,
+                triangles: count as u32,
+                error,
+                verdict,
+            });
             if !matches!(verdict, MergedVerdict::Accepted(_)) {
                 continue;
             }
@@ -203,7 +247,15 @@ impl Whole<'_> {
 
 fn by_role(proto: &Proto, foliage: &[bool]) -> [Proto; 2] {
     [false, true].map(|leafy| {
-        let mine: Vec<usize> = (0..proto.tris.len()).filter(|&ti| foliage.get(proto.tri_material[ti] as usize).copied().unwrap_or(false) == leafy).collect();
+        let mine: Vec<usize> = (0..proto.tris.len())
+            .filter(|&ti| {
+                foliage
+                    .get(proto.tri_material[ti] as usize)
+                    .copied()
+                    .unwrap_or(false)
+                    == leafy
+            })
+            .collect();
         crate::cook::sub_proto(proto, &mine)
     })
 }
@@ -221,13 +273,27 @@ fn by_role(proto: &Proto, foliage: &[bool]) -> [Proto; 2] {
 ///
 /// A level's error may be under the pieces' coarsest errors: from there on the pieces' coarser
 /// levels are never the better choice, and the caller leaves them out ([`pieces_below`]).
-pub fn prototype_levels(full: &Proto, drawn_by_pieces: &dyn Fn(f32) -> f64, foliage: &[bool], masks: &[Option<Cutout>], opts: &MergeOptions) -> (Vec<MergedLevel>, Vec<MergedReport>) {
+pub fn prototype_levels(
+    full: &Proto,
+    drawn_by_pieces: &dyn Fn(f32) -> f64,
+    foliage: &[bool],
+    masks: &[Option<Cutout>],
+    opts: &MergeOptions,
+) -> (Vec<MergedLevel>, Vec<MergedReport>) {
     if full.tris.is_empty() {
         return (Vec::new(), Vec::new());
     }
-    let Some(picture) = Reference::of(&Cut { form: full, masks }) else { return (Vec::new(), Vec::new()) };
+    let Some(picture) = Reference::of(&Cut { form: full, masks }) else {
+        return (Vec::new(), Vec::new());
+    };
     let roles = by_role(full, foliage).map(|p| Reference::of(&Cut { form: &p, masks }));
-    let whole = Whole { anatomy: Anatomy::of(full, foliage), picture, roles, masks, opts };
+    let whole = Whole {
+        anatomy: Anatomy::of(full, foliage),
+        picture,
+        roles,
+        masks,
+        opts,
+    };
     let pixel_error = opts.acceptance.pixel_error;
     whole.chain(&|count, error| count as f64 <= drawn_by_pieces(pixel_error / error))
 }
@@ -237,8 +303,15 @@ pub fn prototype_levels(full: &Proto, drawn_by_pieces: &dyn Fn(f32) -> f64, foli
 /// needs errors that rise from the pieces to the merged levels; a piece's level past the first
 /// merged one's error would push that level's error up to its own.
 pub fn pieces_below(errors: &[f32], first_merged: Option<f32>) -> usize {
-    let Some(limit) = first_merged else { return errors.len() };
-    errors.iter().take_while(|&&e| e < limit).count().max(1).min(errors.len())
+    let Some(limit) = first_merged else {
+        return errors.len();
+    };
+    errors
+        .iter()
+        .take_while(|&&e| e < limit)
+        .count()
+        .max(1)
+        .min(errors.len())
 }
 
 /// Most triangles of a plant's finest own level. Nearer than it reaches, the plant is its
@@ -262,22 +335,65 @@ pub struct ProxyLevels {
 /// ([`gate`]) in colour and light too, at the width its cover allows and narrower ones until it
 /// passes. The widest from which on it passes is where it takes over: its error is what projects to
 /// [`PROXY_PIXEL_ERROR`] there. `materials`: the plant's, as the gate draws them.
-pub fn proxy_levels(prototypes: &[Proto], placements: &[Placement], foliage: &[bool], materials: &[crate::fidelity::Material], opts: &MergeOptions) -> ProxyLevels {
-    let along: Vec<V3> = gate_directions().iter().map(|&(yaw, pitch)| camera_for([0.0; 3], 1.0, 1.0, yaw, pitch, LOOK_FOV).forward()).collect();
+pub fn proxy_levels(
+    prototypes: &[Proto],
+    placements: &[Placement],
+    foliage: &[bool],
+    materials: &[crate::fidelity::Material],
+    opts: &MergeOptions,
+) -> ProxyLevels {
+    let along: Vec<V3> = gate_directions()
+        .iter()
+        .map(|&(yaw, pitch)| camera_for([0.0; 3], 1.0, 1.0, yaw, pitch, LOOK_FOV).forward())
+        .collect();
     let split: Vec<[Proto; 2]> = prototypes.iter().map(|p| by_role(p, foliage)).collect();
     let all: Vec<&Proto> = prototypes.iter().collect();
     let masks = &Cutout::of(materials)[..];
-    let Some(picture) = Reference::new(&Placed { prototypes: &all, placements, masks }, &along) else { return ProxyLevels::default() };
-    let roles = [0, 1].map(|k| Reference::new(&Placed { prototypes: &split.iter().map(|s| &s[k]).collect::<Vec<_>>(), placements, masks }, &along));
-    let parts: Vec<Anatomy> = prototypes.par_iter().map(|p| Anatomy::of(p, foliage)).collect();
+    let Some(picture) = Reference::new(
+        &Placed {
+            prototypes: &all,
+            placements,
+            masks,
+        },
+        &along,
+    ) else {
+        return ProxyLevels::default();
+    };
+    let roles = [0, 1].map(|k| {
+        Reference::new(
+            &Placed {
+                prototypes: &split.iter().map(|s| &s[k]).collect::<Vec<_>>(),
+                placements,
+                masks,
+            },
+            &along,
+        )
+    });
+    let parts: Vec<Anatomy> = prototypes
+        .par_iter()
+        .map(|p| Anatomy::of(p, foliage))
+        .collect();
     let mut anatomy = Anatomy::placed(&parts, placements);
     anatomy.weigh(&along);
-    let whole = Whole { anatomy, picture, roles, masks, opts };
+    let whole = Whole {
+        anatomy,
+        picture,
+        roles,
+        masks,
+        opts,
+    };
     let (covering, tried) = whole.chain(&|count, _| count <= PROXY_TRIANGLES);
 
-    let full = Plant { protos: prototypes.to_vec(), placements: placements.to_vec(), materials: materials.to_vec() };
+    let full = Plant {
+        protos: prototypes.to_vec(),
+        placements: placements.to_vec(),
+        materials: materials.to_vec(),
+    };
     let radius = full.sphere().1;
-    let mut out = ProxyLevels { tried, ..ProxyLevels::default() };
+    let mut out = ProxyLevels {
+        tried,
+        ..ProxyLevels::default()
+    };
     let mut pixels: Vec<u32> = Vec::new();
     let mut k = GATE_PIXEL as f32;
     while GATE_SAMPLES / k >= GATE_MIN_PIXELS {
@@ -294,11 +410,23 @@ pub fn proxy_levels(prototypes: &[Proto], placements: &[Placement], foliage: &[b
     for level in covering {
         let widest = pixels_within_error(radius, level.error);
         let rep = Plant::single(level.proto.clone(), materials.to_vec());
-        let tries: Vec<GateTry> = truth.judge(&rep).into_iter().filter(|t| t.pixels <= widest * 1.001).collect();
+        let tries: Vec<GateTry> = truth
+            .judge(&rep)
+            .into_iter()
+            .filter(|t| t.pixels <= widest * 1.001)
+            .collect();
         let passes = tries.iter().rposition(|t| !t.passed()).map_or(0, |i| i + 1);
         // The report keeps the width that decided and the one that failed before it.
-        out.gates.extend(tries.iter().take(passes + 1).skip(passes.saturating_sub(1)).copied());
-        let Some(at) = tries.get(passes) else { continue };
+        out.gates.extend(
+            tries
+                .iter()
+                .take(passes + 1)
+                .skip(passes.saturating_sub(1))
+                .copied(),
+        );
+        let Some(at) = tries.get(passes) else {
+            continue;
+        };
         let error = PROXY_PIXEL_ERROR * 2.0 * radius / at.pixels;
         while out.levels.last().is_some_and(|l| l.error >= error) {
             out.levels.pop();
@@ -323,12 +451,22 @@ impl Triangles for Placed<'_> {
     fn each_cut<'a>(&'a self, to: &mut dyn FnMut([V3; 3], Option<([[f32; 2]; 3], &'a Cutout)>)) {
         let mut at: Vec<V3> = Vec::new();
         for pl in self.placements {
-            let Some(proto) = self.prototypes.get(pl.proto as usize) else { continue };
+            let Some(proto) = self.prototypes.get(pl.proto as usize) else {
+                continue;
+            };
             at.clear();
-            at.extend(proto.verts.iter().map(|v| crate::skeleton::apply(&pl.m, v.p)));
+            at.extend(
+                proto
+                    .verts
+                    .iter()
+                    .map(|v| crate::skeleton::apply(&pl.m, v.p)),
+            );
             for (t, &m) in proto.tris.iter().zip(&proto.tri_material) {
                 let mask = self.masks.get(m as usize).and_then(Option::as_ref);
-                to(t.map(|i| at[i as usize]), mask.map(|mask| (t.map(|i| proto.verts[i as usize].uv), mask)));
+                to(
+                    t.map(|i| at[i as usize]),
+                    mask.map(|mask| (t.map(|i| proto.verts[i as usize].uv), mask)),
+                );
             }
         }
     }
@@ -343,17 +481,41 @@ fn tri_area_vector(a: V3, b: V3, c: V3) -> V3 {
 pub fn append_placed(out: &mut Proto, proto: &Proto, m: &[[f32; 4]; 3]) {
     let a = |r: usize, c: usize| m[r][c];
     let co = [
-        [a(1, 1) * a(2, 2) - a(1, 2) * a(2, 1), a(1, 2) * a(2, 0) - a(1, 0) * a(2, 2), a(1, 0) * a(2, 1) - a(1, 1) * a(2, 0)],
-        [a(0, 2) * a(2, 1) - a(0, 1) * a(2, 2), a(0, 0) * a(2, 2) - a(0, 2) * a(2, 0), a(0, 1) * a(2, 0) - a(0, 0) * a(2, 1)],
-        [a(0, 1) * a(1, 2) - a(0, 2) * a(1, 1), a(0, 2) * a(1, 0) - a(0, 0) * a(1, 2), a(0, 0) * a(1, 1) - a(0, 1) * a(1, 0)],
+        [
+            a(1, 1) * a(2, 2) - a(1, 2) * a(2, 1),
+            a(1, 2) * a(2, 0) - a(1, 0) * a(2, 2),
+            a(1, 0) * a(2, 1) - a(1, 1) * a(2, 0),
+        ],
+        [
+            a(0, 2) * a(2, 1) - a(0, 1) * a(2, 2),
+            a(0, 0) * a(2, 2) - a(0, 2) * a(2, 0),
+            a(0, 1) * a(2, 0) - a(0, 0) * a(2, 1),
+        ],
+        [
+            a(0, 1) * a(1, 2) - a(0, 2) * a(1, 1),
+            a(0, 2) * a(1, 0) - a(0, 0) * a(1, 2),
+            a(0, 0) * a(1, 1) - a(0, 1) * a(1, 0),
+        ],
     ];
-    let sign = if crate::source::det3(m) < 0.0 { -1.0 } else { 1.0 };
+    let sign = if crate::source::det3(m) < 0.0 {
+        -1.0
+    } else {
+        1.0
+    };
     let base = out.verts.len() as u32;
     for v in &proto.verts {
-        let p: V3 = std::array::from_fn(|r| m[r][0] * v.p[0] + m[r][1] * v.p[1] + m[r][2] * v.p[2] + m[r][3]);
-        let n: V3 = std::array::from_fn(|r| (co[r][0] * v.n[0] + co[r][1] * v.n[1] + co[r][2] * v.n[2]) * sign);
+        let p: V3 = std::array::from_fn(|r| {
+            m[r][0] * v.p[0] + m[r][1] * v.p[1] + m[r][2] * v.p[2] + m[r][3]
+        });
+        let n: V3 = std::array::from_fn(|r| {
+            (co[r][0] * v.n[0] + co[r][1] * v.n[1] + co[r][2] * v.n[2]) * sign
+        });
         let l = length(n).max(1e-20);
-        out.verts.push(Vertex { p, n: n.map(|x| x / l), uv: v.uv });
+        out.verts.push(Vertex {
+            p,
+            n: n.map(|x| x / l),
+            uv: v.uv,
+        });
     }
     for t in &proto.tris {
         let t = if sign < 0.0 { [t[0], t[2], t[1]] } else { *t };
@@ -395,7 +557,17 @@ pub fn pixels_within_error(radius: f32, error: f32) -> f32 {
 
 /// The gate's cameras, as yaw and pitch.
 fn gate_directions() -> Vec<(f32, f32)> {
-    GATE_PITCHES.iter().flat_map(|&pitch| (0..GATE_YAWS).map(move |k| (k as f32 * std::f32::consts::TAU / GATE_YAWS as f32, pitch.to_radians()))).collect()
+    GATE_PITCHES
+        .iter()
+        .flat_map(|&pitch| {
+            (0..GATE_YAWS).map(move |k| {
+                (
+                    k as f32 * std::f32::consts::TAU / GATE_YAWS as f32,
+                    pitch.to_radians(),
+                )
+            })
+        })
+        .collect()
 }
 
 /// The full plant as the gate compares its forms with it, at a set of widths.
@@ -416,7 +588,10 @@ struct Gate {
 
 /// `of` for every view, [`GATE_AT_ONCE`] at a time.
 fn in_batches<T: Sync, R: Send>(items: &[T], of: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    items.chunks(GATE_AT_ONCE).flat_map(|some| some.par_iter().map(&of).collect::<Vec<_>>()).collect()
+    items
+        .chunks(GATE_AT_ONCE)
+        .flat_map(|some| some.par_iter().map(&of).collect::<Vec<_>>())
+        .collect()
 }
 
 impl Gate {
@@ -431,7 +606,19 @@ impl Gate {
         let (centre, radius) = full.sphere();
         // Whole pixels at every width are not needed: a last, partly sampled one is background.
         let side = (diameter * GATE_FRAME).ceil().max(8.0) as u32;
-        let cameras: Vec<Camera> = gate_directions().iter().map(|&(yaw, pitch)| camera_for(centre, radius, diameter / side as f32, yaw, pitch, std::f32::consts::FRAC_PI_4)).collect();
+        let cameras: Vec<Camera> = gate_directions()
+            .iter()
+            .map(|&(yaw, pitch)| {
+                camera_for(
+                    centre,
+                    radius,
+                    diameter / side as f32,
+                    yaw,
+                    pitch,
+                    std::f32::consts::FRAC_PI_4,
+                )
+            })
+            .collect();
         let views = in_batches(&cameras, |cam| {
             let drawn = samples(full, cam, side, &Light::default());
             let at = pixels
@@ -449,25 +636,49 @@ impl Gate {
                 .collect();
             (*cam, at)
         });
-        Self { side, pixels, diameter, views }
+        Self {
+            side,
+            pixels,
+            diameter,
+            views,
+        }
     }
 
     /// `rep` at every width, widest first.
     fn judge(&self, rep: &Plant) -> Vec<GateTry> {
         let measured: Vec<Vec<(Fidelity, Fidelity)>> = in_batches(&self.views, |(cam, at)| {
             let drawn = samples(rep, cam, self.side, &Light::default());
-            self.pixels.iter().zip(at).map(|(&k, (truth, floor))| (compare(&drawn.image(k, 0), truth), *floor)).collect()
+            self.pixels
+                .iter()
+                .zip(at)
+                .map(|(&k, (truth, floor))| (compare(&drawn.image(k, 0), truth), *floor))
+                .collect()
         });
         self.pixels
             .iter()
             .enumerate()
             .map(|(i, &k)| {
                 let views: Vec<(Fidelity, Fidelity)> = measured.iter().map(|v| v[i]).collect();
-                let within = views.iter().filter(|(m, floor)| within_floor(m, floor)).count() as u32;
+                let within = views
+                    .iter()
+                    .filter(|(m, floor)| within_floor(m, floor))
+                    .count() as u32;
                 // The view to report: the first that fails, else the one nearest its floor.
                 let margin = |(m, floor): &(Fidelity, Fidelity)| m.iou - floor.iou;
-                let worst = views.iter().find(|(m, floor)| !within_floor(m, floor)).or_else(|| views.iter().min_by(|a, b| margin(a).total_cmp(&margin(b)))).copied().unwrap_or_default();
-                GateTry { pixels: self.diameter / k as f32, height: self.side.div_ceil(k), views: views.len() as u32, within, worst: worst.0, worst_floor: worst.1 }
+                let worst = views
+                    .iter()
+                    .find(|(m, floor)| !within_floor(m, floor))
+                    .or_else(|| views.iter().min_by(|a, b| margin(a).total_cmp(&margin(b))))
+                    .copied()
+                    .unwrap_or_default();
+                GateTry {
+                    pixels: self.diameter / k as f32,
+                    height: self.side.div_ceil(k),
+                    views: views.len() as u32,
+                    within,
+                    worst: worst.0,
+                    worst_floor: worst.1,
+                }
             })
             .collect()
     }
@@ -477,7 +688,12 @@ impl Gate {
 fn cropped(image: &Image, w: u32) -> Image {
     let at = |x: u32, y: u32| (y * image.w + x) as usize;
     let all = || (0..w).flat_map(|y| (0..w).map(move |x| (x, y)));
-    Image { w, h: w, coverage: all().map(|(x, y)| image.coverage[at(x, y)]).collect(), rgb: all().map(|(x, y)| image.rgb[at(x, y)]).collect() }
+    Image {
+        w,
+        h: w,
+        coverage: all().map(|(x, y)| image.coverage[at(x, y)]).collect(),
+        rgb: all().map(|(x, y)| image.rgb[at(x, y)]).collect(),
+    }
 }
 
 /// The fidelity gate of one form of a plant: `rep` against `full`, with `full`'s bounding diameter
@@ -487,7 +703,10 @@ fn cropped(image: &Image, w: u32) -> Image {
 /// gives both the source's base colours).
 pub fn gate(full: &Plant, rep: &Plant, pixels: f32) -> GateTry {
     let (diameter, k) = Gate::sampling(pixels.max(1.0));
-    Gate::of(full, diameter, vec![k]).judge(rep).pop().unwrap_or_default()
+    Gate::of(full, diameter, vec![k])
+        .judge(rep)
+        .pop()
+        .unwrap_or_default()
 }
 
 /// Bands of [`MeanLook::profile`].
@@ -531,7 +750,10 @@ pub fn mean_look(plant: &Plant) -> Option<MeanLook> {
     let tall = (hi[1] - lo[1]).max(1e-9);
     let h = LOOK_HEIGHT as usize;
     // A light with no direction: a pixel's colour is its albedo.
-    let flat = Light { to_light: [0.0, 1.0, 0.0], ambient: 1.0 };
+    let flat = Light {
+        to_light: [0.0, 1.0, 0.0],
+        ambient: 1.0,
+    };
     let views = gate_directions();
     struct Seen {
         colour: [f64; 3],
@@ -543,7 +765,11 @@ pub fn mean_look(plant: &Plant) -> Option<MeanLook> {
         .map(|&(yaw, pitch)| {
             let cam = camera_for(centre, radius, 1.0, yaw, pitch, LOOK_FOV);
             let img = render(plant, &cam, LOOK_HEIGHT, LOOK_HEIGHT, LOOK_SS, &flat);
-            let mut s = Seen { colour: [0.0; 3], covered: 0.0, profile: None };
+            let mut s = Seen {
+                colour: [0.0; 3],
+                covered: 0.0,
+                profile: None,
+            };
             for (rgb, &c) in img.rgb.iter().zip(&img.coverage) {
                 // The resolved colour is the samples' linear mean over black: coverage times albedo.
                 for k in 0..3 {
@@ -552,14 +778,19 @@ pub fn mean_look(plant: &Plant) -> Option<MeanLook> {
                 s.covered += f64::from(c);
             }
             if pitch == 0.0 {
-                let (mut band, mut rows, mut width) = ([0.0f64; PROFILE_BANDS], [0u32; PROFILE_BANDS], 0usize);
+                let (mut band, mut rows, mut width) =
+                    ([0.0f64; PROFILE_BANDS], [0u32; PROFILE_BANDS], 0usize);
                 for y in 0..h {
                     let row = &img.coverage[y * h..(y + 1) * h];
-                    if let (Some(first), Some(last)) = (row.iter().position(|&c| c > 0.0), row.iter().rposition(|&c| c > 0.0)) {
+                    if let (Some(first), Some(last)) = (
+                        row.iter().position(|&c| c > 0.0),
+                        row.iter().rposition(|&c| c > 0.0),
+                    ) {
                         width = width.max(last - first + 1);
                     }
                     // The bounding diameter spans the image: a row is a height.
-                    let world_y = centre[1] + (h as f32 * 0.5 - y as f32 - 0.5) * 2.0 * radius / h as f32;
+                    let world_y =
+                        centre[1] + (h as f32 * 0.5 - y as f32 - 0.5) * 2.0 * radius / h as f32;
                     let t = (world_y - lo[1]) / tall;
                     if (0.0..1.0).contains(&t) {
                         let b = ((t * PROFILE_BANDS as f32) as usize).min(PROFILE_BANDS - 1);
@@ -567,7 +798,13 @@ pub fn mean_look(plant: &Plant) -> Option<MeanLook> {
                         rows[b] += 1;
                     }
                 }
-                s.profile = Some(std::array::from_fn(|b| if rows[b] > 0 && width > 0 { (band[b] / (f64::from(rows[b]) * width as f64)).min(1.0) } else { 0.0 }));
+                s.profile = Some(std::array::from_fn(|b| {
+                    if rows[b] > 0 && width > 0 {
+                        (band[b] / (f64::from(rows[b]) * width as f64)).min(1.0)
+                    } else {
+                        0.0
+                    }
+                }));
             }
             s
         })
@@ -576,43 +813,82 @@ pub fn mean_look(plant: &Plant) -> Option<MeanLook> {
     if covered <= 0.0 {
         return None;
     }
-    let albedo: V3 = std::array::from_fn(|k| (seen.iter().map(|s| s.colour[k]).sum::<f64>() / covered) as f32);
-    let level: Vec<&[f64; PROFILE_BANDS]> = seen.iter().filter_map(|s| s.profile.as_ref()).collect();
-    let profile: [f32; PROFILE_BANDS] = std::array::from_fn(|b| (level.iter().map(|p| p[b]).sum::<f64>() / level.len().max(1) as f64) as f32);
+    let albedo: V3 =
+        std::array::from_fn(|k| (seen.iter().map(|s| s.colour[k]).sum::<f64>() / covered) as f32);
+    let level: Vec<&[f64; PROFILE_BANDS]> =
+        seen.iter().filter_map(|s| s.profile.as_ref()).collect();
+    let profile: [f32; PROFILE_BANDS] = std::array::from_fn(|b| {
+        (level.iter().map(|p| p[b]).sum::<f64>() / level.len().max(1) as f64) as f32
+    });
 
     // The facing normals and the projected area, over the same views, without occlusion.
-    let forwards: Vec<V3> = views.iter().map(|&(yaw, pitch)| camera_for(centre, radius, 1.0, yaw, pitch, LOOK_FOV).forward()).collect();
+    let forwards: Vec<V3> = views
+        .iter()
+        .map(|&(yaw, pitch)| camera_for(centre, radius, 1.0, yaw, pitch, LOOK_FOV).forward())
+        .collect();
     let forward_sum: V3 = std::array::from_fn(|k| forwards.iter().map(|f| f[k]).sum());
     let per_placement: Vec<([f64; 3], f64)> = plant
         .placements
         .par_iter()
         .map(|pl| {
             let proto = &plant.protos[pl.proto as usize];
-            let world: Vec<V3> = proto.verts.iter().map(|v| std::array::from_fn(|r| pl.m[r][0] * v.p[0] + pl.m[r][1] * v.p[1] + pl.m[r][2] * v.p[2] + pl.m[r][3])).collect();
+            let world: Vec<V3> = proto
+                .verts
+                .iter()
+                .map(|v| {
+                    std::array::from_fn(|r| {
+                        pl.m[r][0] * v.p[0] + pl.m[r][1] * v.p[1] + pl.m[r][2] * v.p[2] + pl.m[r][3]
+                    })
+                })
+                .collect();
             let (mut normal, mut projected) = ([0.0f64; 3], 0.0f64);
             for t in &proto.tris {
-                let a = tri_area_vector(world[t[0] as usize], world[t[1] as usize], world[t[2] as usize]);
+                let a = tri_area_vector(
+                    world[t[0] as usize],
+                    world[t[1] as usize],
+                    world[t[2] as usize],
+                );
                 let area = length(a);
                 if area <= 0.0 {
                     continue;
                 }
                 // Facing a view: -sign(a . f) a / |a|, weighted by |a . f|; summed over the views.
-                let toward = -(a[0] * forward_sum[0] + a[1] * forward_sum[1] + a[2] * forward_sum[2]) / area;
+                let toward =
+                    -(a[0] * forward_sum[0] + a[1] * forward_sum[1] + a[2] * forward_sum[2]) / area;
                 for k in 0..3 {
                     normal[k] += f64::from(toward * a[k]);
                 }
-                projected += forwards.iter().map(|f| f64::from((a[0] * f[0] + a[1] * f[1] + a[2] * f[2]).abs())).sum::<f64>();
+                projected += forwards
+                    .iter()
+                    .map(|f| f64::from((a[0] * f[0] + a[1] * f[1] + a[2] * f[2]).abs()))
+                    .sum::<f64>();
             }
             (normal, projected)
         })
         .collect();
     let projected: f64 = per_placement.iter().map(|p| p.1).sum();
-    let normal: V3 = std::array::from_fn(|k| if projected > 0.0 { (per_placement.iter().map(|p| p.0[k]).sum::<f64>() / projected) as f32 } else { 0.0 });
+    let normal: V3 = std::array::from_fn(|k| {
+        if projected > 0.0 {
+            (per_placement.iter().map(|p| p.0[k]).sum::<f64>() / projected) as f32
+        } else {
+            0.0
+        }
+    });
     // A pixel is (2 radius / height)^2 of the plant's units at its centre's depth.
     let pixel_area = f64::from(2.0 * radius / LOOK_HEIGHT as f32).powi(2);
-    let visibility = if projected > 0.0 { (covered * pixel_area / projected).min(1.0) as f32 } else { 1.0 };
+    let visibility = if projected > 0.0 {
+        (covered * pixel_area / projected).min(1.0) as f32
+    } else {
+        1.0
+    };
     let pixels = (views.len() * h * h) as f64;
-    Some(MeanLook { albedo, coverage: (covered / pixels) as f32, normal, visibility, profile })
+    Some(MeanLook {
+        albedo,
+        coverage: (covered / pixels) as f32,
+        normal,
+        visibility,
+        profile,
+    })
 }
 
 #[cfg(test)]
@@ -623,9 +899,14 @@ mod tests {
     fn quad(out: &mut Proto, centre: V3, half: f32, material: u32) {
         let base = out.verts.len() as u32;
         for (x, y) in [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
-            out.verts.push(Vertex { p: [centre[0] + x * half, centre[1] + y * half, centre[2]], n: [0.0, 0.0, 1.0], uv: [0.0; 2] });
+            out.verts.push(Vertex {
+                p: [centre[0] + x * half, centre[1] + y * half, centre[2]],
+                n: [0.0, 0.0, 1.0],
+                uv: [0.0; 2],
+            });
         }
-        out.tris.extend([[base, base + 1, base + 2], [base, base + 2, base + 3]]);
+        out.tris
+            .extend([[base, base + 1, base + 2], [base, base + 2, base + 3]]);
         out.tri_material.extend([material, material]);
     }
 
@@ -636,13 +917,18 @@ mod tests {
             for a in 0..sides {
                 let t = a as f32 / sides as f32 * std::f32::consts::TAU;
                 let n = [0.0, t.cos(), t.sin()];
-                out.verts.push(Vertex { p: [len * s as f32 / segs as f32, r * n[1], r * n[2]], n, uv: [0.0; 2] });
+                out.verts.push(Vertex {
+                    p: [len * s as f32 / segs as f32, r * n[1], r * n[2]],
+                    n,
+                    uv: [0.0; 2],
+                });
             }
         }
         for s in 0..segs {
             for a in 0..sides {
                 let (i, j) = (base + s * sides + a, base + s * sides + (a + 1) % sides);
-                out.tris.extend([[i, j, j + sides], [i, j + sides, i + sides]]);
+                out.tris
+                    .extend([[i, j, j + sides], [i, j + sides, i + sides]]);
                 out.tri_material.extend([material, material]);
             }
         }
@@ -654,12 +940,21 @@ mod tests {
         tube(&mut p, 6, 12, 0.01, 2.0, 0);
         for i in 0..leaves {
             let x = 2.0 * (i as f32 + 0.5) / leaves as f32;
-            quad(&mut p, [x, 0.06 + 0.01 * (i % 3) as f32, 0.002 * (i % 5) as f32], 0.02, 1);
+            quad(
+                &mut p,
+                [x, 0.06 + 0.01 * (i % 3) as f32, 0.002 * (i % 5) as f32],
+                0.02,
+                1,
+            );
         }
         p
     }
 
-    fn levels_of(p: &Proto, drawn: &dyn Fn(f32) -> f64, opts: &MergeOptions) -> (Vec<MergedLevel>, Vec<MergedReport>) {
+    fn levels_of(
+        p: &Proto,
+        drawn: &dyn Fn(f32) -> f64,
+        opts: &MergeOptions,
+    ) -> (Vec<MergedLevel>, Vec<MergedReport>) {
         prototype_levels(p, drawn, &[false, true], &[], opts)
     }
 
@@ -670,32 +965,70 @@ mod tests {
     fn a_chain_falls_to_a_handful_of_triangles_and_keeps_its_cover() {
         let p = twig(256);
         let (levels, report) = levels_of(&p, &|_| f64::MAX, &MergeOptions::DEFAULT);
-        let accepted: Vec<&MergedReport> = report.iter().filter(|r| matches!(r.verdict, MergedVerdict::Accepted(_))).collect();
-        assert_eq!(accepted.iter().map(|r| (r.triangles, r.error)).collect::<Vec<_>>(), levels.iter().map(|l| (l.proto.tris.len() as u32, l.error)).collect::<Vec<_>>());
-        assert!(levels.len() >= 3 && levels.last().unwrap().proto.tris.len() <= 40, "{report:?}");
+        let accepted: Vec<&MergedReport> = report
+            .iter()
+            .filter(|r| matches!(r.verdict, MergedVerdict::Accepted(_)))
+            .collect();
+        assert_eq!(
+            accepted
+                .iter()
+                .map(|r| (r.triangles, r.error))
+                .collect::<Vec<_>>(),
+            levels
+                .iter()
+                .map(|l| (l.proto.tris.len() as u32, l.error))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            levels.len() >= 3 && levels.last().unwrap().proto.tris.len() <= 40,
+            "{report:?}"
+        );
         for w in levels.windows(2) {
             assert!(w[1].proto.tris.len() < w[0].proto.tris.len() && w[1].error > w[0].error);
         }
         for r in &accepted {
-            let MergedVerdict::Accepted(c) = r.verdict else { unreachable!() };
-            assert!(c.accepted(&Acceptance::DEFAULT) && c.area_within(MAX_AREA_CHANGE), "{c:?}");
+            let MergedVerdict::Accepted(c) = r.verdict else {
+                unreachable!()
+            };
+            assert!(
+                c.accepted(&Acceptance::DEFAULT) && c.area_within(MAX_AREA_CHANGE),
+                "{c:?}"
+            );
         }
         // The whole keeps its cover; each role keeps its own but for what the other hides of it.
         let whole = Reference::of(&p).unwrap();
         let full = by_role(&p, &[false, true]).map(|r| Reference::of(&r).unwrap());
         for l in &levels {
             let area = whole.areas(&l.proto).0;
-            assert!((area - 1.0).abs() < 0.03, "{} triangles: {area}", l.proto.tris.len());
+            assert!(
+                (area - 1.0).abs() < 0.03,
+                "{} triangles: {area}",
+                l.proto.tris.len()
+            );
             for (role, full) in by_role(&l.proto, &[false, true]).iter().zip(&full) {
                 let area = full.areas(role).0;
-                assert!((area - 1.0).abs() < 0.12, "{} triangles: {area}", l.proto.tris.len());
+                assert!(
+                    (area - 1.0).abs() < 0.12,
+                    "{} triangles: {area}",
+                    l.proto.tris.len()
+                );
             }
-            assert!(l.proto.tris.iter().flatten().all(|&i| (i as usize) < l.proto.verts.len()) && l.proto.tris.len() == l.proto.tri_material.len());
+            assert!(
+                l.proto
+                    .tris
+                    .iter()
+                    .flatten()
+                    .all(|&i| (i as usize) < l.proto.verts.len())
+                    && l.proto.tris.len() == l.proto.tri_material.len()
+            );
         }
         // The same input gives the same output.
         let again = levels_of(&p, &|_| f64::MAX, &MergeOptions::DEFAULT);
         assert_eq!(again.1, report);
-        assert_eq!(again.0.last().unwrap().proto.tris, levels.last().unwrap().proto.tris);
+        assert_eq!(
+            again.0.last().unwrap().proto.tris,
+            levels.last().unwrap().proto.tris
+        );
     }
 
     /// Leaves cut to a round spot, on quads four times the size: a merged level covers what is left of them, not
@@ -706,21 +1039,79 @@ mod tests {
         tube(&mut p, 6, 12, 0.01, 2.0, 0);
         for i in 0..256 {
             let at = p.verts.len();
-            quad(&mut p, [2.0 * (i as f32 + 0.5) / 256.0, 0.06 + 0.01 * (i % 3) as f32, 0.002 * (i % 5) as f32], 0.02, 1);
-            for (v, uv) in p.verts[at..].iter_mut().zip([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]) {
+            quad(
+                &mut p,
+                [
+                    2.0 * (i as f32 + 0.5) / 256.0,
+                    0.06 + 0.01 * (i % 3) as f32,
+                    0.002 * (i % 5) as f32,
+                ],
+                0.02,
+                1,
+            );
+            for (v, uv) in
+                p.verts[at..]
+                    .iter_mut()
+                    .zip([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]])
+            {
                 v.uv = uv;
             }
         }
-        let texels = (0..32 * 32).map(|i| [1.0, 1.0, 1.0, f32::from(u8::from(((i % 32) as f32 - 15.5).hypot((i / 32) as f32 - 15.5) < 8.0))]).collect();
-        let leaf = Material { albedo: Some(crate::fidelity::Texture { w: 32, h: 32, texels }), alpha_cutoff: Some(0.5), ..Material::default() };
+        let texels = (0..32 * 32)
+            .map(|i| {
+                [
+                    1.0,
+                    1.0,
+                    1.0,
+                    f32::from(u8::from(
+                        ((i % 32) as f32 - 15.5).hypot((i / 32) as f32 - 15.5) < 8.0,
+                    )),
+                ]
+            })
+            .collect();
+        let leaf = Material {
+            albedo: Some(crate::fidelity::Texture {
+                w: 32,
+                h: 32,
+                texels,
+            }),
+            alpha_cutoff: Some(0.5),
+            ..Material::default()
+        };
         let masks = Cutout::of(&[Material::default(), leaf]);
-        assert!(Cut { form: &by_role(&p, &[false, true])[1], masks: &masks }.kept() < 0.3);
-        let (levels, _) = prototype_levels(&p, &|_| f64::MAX, &[false, true], &masks, &MergeOptions::DEFAULT);
+        assert!(
+            Cut {
+                form: &by_role(&p, &[false, true])[1],
+                masks: &masks
+            }
+            .kept()
+                < 0.3
+        );
+        let (levels, _) = prototype_levels(
+            &p,
+            &|_| f64::MAX,
+            &[false, true],
+            &masks,
+            &MergeOptions::DEFAULT,
+        );
         assert!(levels.len() >= 2);
-        let seen = Reference::of(&Cut { form: &p, masks: &masks }).unwrap();
+        let seen = Reference::of(&Cut {
+            form: &p,
+            masks: &masks,
+        })
+        .unwrap();
         for l in &levels {
-            let area = seen.areas(&Cut { form: &l.proto, masks: &masks }).0;
-            assert!((area - 1.0).abs() < 0.03, "{} triangles: {area}", l.proto.tris.len());
+            let area = seen
+                .areas(&Cut {
+                    form: &l.proto,
+                    masks: &masks,
+                })
+                .0;
+            assert!(
+                (area - 1.0).abs() < 0.03,
+                "{} triangles: {area}",
+                l.proto.tris.len()
+            );
         }
     }
 
@@ -739,8 +1130,19 @@ mod tests {
             if px > long / 12.0 {
                 continue;
             }
-            let c = crate::acceptance::measure(&at(&p), &p.tris, &at(&l.proto), &l.proto.tris, px, 0.02);
-            assert!(c.iou > c.floor - 0.03 && c.area_within(0.05), "{} triangles at {px}: {c:?}", l.proto.tris.len());
+            let c = crate::acceptance::measure(
+                &at(&p),
+                &p.tris,
+                &at(&l.proto),
+                &l.proto.tris,
+                px,
+                0.02,
+            );
+            assert!(
+                c.iou > c.floor - 0.03 && c.area_within(0.05),
+                "{} triangles at {px}: {c:?}",
+                l.proto.tris.len()
+            );
             compared += 1;
         }
         assert!(compared >= 3, "{compared}");
@@ -752,10 +1154,23 @@ mod tests {
         let p = twig(256);
         let (all, _) = levels_of(&p, &|_| f64::MAX, &MergeOptions::DEFAULT);
         let (few, report) = levels_of(&p, &|_| 100.0, &MergeOptions::DEFAULT);
-        assert!(!few.is_empty() && few.len() < all.len(), "{} of {}", few.len(), all.len());
+        assert!(
+            !few.is_empty() && few.len() < all.len(),
+            "{} of {}",
+            few.len(),
+            all.len()
+        );
         assert!(few.iter().all(|l| l.proto.tris.len() <= 100), "{report:?}");
         assert!(levels_of(&p, &|_| 0.0, &MergeOptions::DEFAULT).0.is_empty());
-        assert!(prototype_levels(&Proto::default(), &|_| f64::MAX, &[], &[], &MergeOptions::DEFAULT).0.is_empty());
+        assert!(prototype_levels(
+            &Proto::default(),
+            &|_| f64::MAX,
+            &[],
+            &[],
+            &MergeOptions::DEFAULT
+        )
+        .0
+        .is_empty());
     }
 
     /// The pieces' levels end below the first merged level; without one they all stay.
@@ -775,16 +1190,33 @@ mod tests {
         let placements: Vec<Placement> = (0..12)
             .map(|k| {
                 let (s, c) = (k as f32 * 0.52).sin_cos();
-                Placement { proto: 0, m: [[c, 0.0, s, 0.0], [0.3, 1.0, 0.0, 0.25 * k as f32], [-s, 0.0, c, 0.0]] }
+                Placement {
+                    proto: 0,
+                    m: [
+                        [c, 0.0, s, 0.0],
+                        [0.3, 1.0, 0.0, 0.25 * k as f32],
+                        [-s, 0.0, c, 0.0],
+                    ],
+                }
             })
             .collect();
-        let made = proxy_levels(&[p], &placements, &[false, true], &green(), &MergeOptions::DEFAULT);
+        let made = proxy_levels(
+            &[p],
+            &placements,
+            &[false, true],
+            &green(),
+            &MergeOptions::DEFAULT,
+        );
         assert!(!made.levels.is_empty(), "{:?}", made.gates);
         assert!(made.gates.iter().filter(|g| g.passed()).count() >= made.levels.len());
         for w in made.levels.windows(2) {
             assert!(w[1].proto.tris.len() < w[0].proto.tris.len() && w[1].error > w[0].error);
         }
-        assert!(made.levels[0].proto.tris.len() < 12 * (48 * 2 + 6 * 12 * 2), "{}", made.levels[0].proto.tris.len());
+        assert!(
+            made.levels[0].proto.tris.len() < 12 * (48 * 2 + 6 * 12 * 2),
+            "{}",
+            made.levels[0].proto.tris.len()
+        );
         let none = proxy_levels(&[], &[], &[], &[], &MergeOptions::DEFAULT);
         assert!(none.levels.is_empty() && none.gates.is_empty());
     }
@@ -796,7 +1228,15 @@ mod tests {
         quad(&mut one, [3.5, 0.0, 0.0], 4.0, 0);
         for s in [2.0f32, -3.0] {
             let mut placed = Proto::default();
-            append_placed(&mut placed, &one, &[[s, 0.0, 0.0, 50.0], [0.0, s.abs(), 0.0, 0.0], [0.0, 0.0, s.abs(), 0.0]]);
+            append_placed(
+                &mut placed,
+                &one,
+                &[
+                    [s, 0.0, 0.0, 50.0],
+                    [0.0, s.abs(), 0.0, 0.0],
+                    [0.0, 0.0, s.abs(), 0.0],
+                ],
+            );
             for t in &placed.tris {
                 let at = t.map(|i| placed.verts[i as usize].p);
                 assert!(tri_area_vector(at[0], at[1], at[2])[2] > 0.0);
@@ -806,7 +1246,16 @@ mod tests {
     }
 
     fn green() -> Vec<Material> {
-        vec![Material { tint: [0.4, 0.2, 0.1], ..Material::default() }, Material { tint: [0.1, 0.6, 0.1], ..Material::default() }]
+        vec![
+            Material {
+                tint: [0.4, 0.2, 0.1],
+                ..Material::default()
+            },
+            Material {
+                tint: [0.1, 0.6, 0.1],
+                ..Material::default()
+            },
+        ]
     }
 
     /// The gate passes a plant against itself at every camera and fails one moved by a tenth of
@@ -820,7 +1269,10 @@ mod tests {
         moved.placements[0].m[1][3] = 0.2;
         let off = gate(&full, &moved, 48.0);
         assert!(off.within < off.views, "{off:?}");
-        assert!(off.worst.iou < off.worst_floor.iou || off.worst.mean_abs > off.worst_floor.mean_abs, "{off:?}");
+        assert!(
+            off.worst.iou < off.worst_floor.iou || off.worst.mean_abs > off.worst_floor.mean_abs,
+            "{off:?}"
+        );
         // Half a pixel of error: a plant 10 units across with 0.1 of error is 50 px wide.
         assert!((pixels_within_error(5.0, 0.1) - 50.0).abs() < 1e-3);
         assert_eq!(pixels_within_error(5.0, 0.0), GATE_MAX_PIXELS);
@@ -832,26 +1284,41 @@ mod tests {
     #[test]
     fn the_mean_look_follows_the_plant() {
         let mut p = Proto::default();
-        let wall = |out: &mut Proto, half_width: f32, y0: f32, y1: f32, along_z: bool, material: u32| {
-            let base = out.verts.len() as u32;
-            for (s, y) in [(-1.0f32, y0), (1.0, y0), (1.0, y1), (-1.0, y1)] {
-                let (p, n) = if along_z { ([0.0, y, s * half_width], [1.0, 0.0, 0.0]) } else { ([s * half_width, y, 0.0], [0.0, 0.0, 1.0]) };
-                out.verts.push(Vertex { p, n, uv: [0.0; 2] });
-            }
-            out.tris.extend([[base, base + 1, base + 2], [base, base + 2, base + 3]]);
-            out.tri_material.extend([material, material]);
-        };
+        let wall =
+            |out: &mut Proto, half_width: f32, y0: f32, y1: f32, along_z: bool, material: u32| {
+                let base = out.verts.len() as u32;
+                for (s, y) in [(-1.0f32, y0), (1.0, y0), (1.0, y1), (-1.0, y1)] {
+                    let (p, n) = if along_z {
+                        ([0.0, y, s * half_width], [1.0, 0.0, 0.0])
+                    } else {
+                        ([s * half_width, y, 0.0], [0.0, 0.0, 1.0])
+                    };
+                    out.verts.push(Vertex { p, n, uv: [0.0; 2] });
+                }
+                out.tris
+                    .extend([[base, base + 1, base + 2], [base, base + 2, base + 3]]);
+                out.tri_material.extend([material, material]);
+            };
         for along_z in [false, true] {
             wall(&mut p, 0.05, 0.0, 1.0, along_z, 0);
             wall(&mut p, 0.5, 1.0, 2.0, along_z, 1);
         }
         let plant = Plant::single(p, green());
         let look = mean_look(&plant).expect("a look");
-        assert!(look.albedo[1] > look.albedo[0] && look.albedo[1] > 0.4 && look.albedo[1] <= 0.6 + 1e-3, "{look:?}");
+        assert!(
+            look.albedo[1] > look.albedo[0] && look.albedo[1] > 0.4 && look.albedo[1] <= 0.6 + 1e-3,
+            "{look:?}"
+        );
         assert!(look.coverage > 0.01 && look.coverage < 0.5, "{look:?}");
-        assert!(look.profile[6] > 0.6 && look.profile[1] < 0.3 && look.profile[1] > 0.02, "{look:?}");
+        assert!(
+            look.profile[6] > 0.6 && look.profile[1] < 0.3 && look.profile[1] > 0.02,
+            "{look:?}"
+        );
         assert!(look.visibility > 0.3 && look.visibility <= 1.0, "{look:?}");
-        assert!(look.normal.iter().all(|x| x.is_finite()) && length(look.normal) <= 1.0 + 1e-4, "{look:?}");
+        assert!(
+            look.normal.iter().all(|x| x.is_finite()) && length(look.normal) <= 1.0 + 1e-4,
+            "{look:?}"
+        );
         assert_eq!(mean_look(&plant), Some(look), "deterministic");
         assert!(mean_look(&Plant::default()).is_none());
     }

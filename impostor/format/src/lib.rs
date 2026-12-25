@@ -235,8 +235,14 @@ pub fn frame_bounds(impostor: &Impostor) -> Vec<FrameBounds> {
         let b = &mut bounds[((y / fh) * d.grid + x / fw) as usize];
         let (lx, ly) = ((x % fw) as f32, (y % fh) as f32);
         let depth = texel[0] as f32 / 255.0 * 2.0 - 1.0;
-        b.uv_min = [b.uv_min[0].min(lx / fw as f32), b.uv_min[1].min(ly / fh as f32)];
-        b.uv_max = [b.uv_max[0].max((lx + 1.0) / fw as f32), b.uv_max[1].max((ly + 1.0) / fh as f32)];
+        b.uv_min = [
+            b.uv_min[0].min(lx / fw as f32),
+            b.uv_min[1].min(ly / fh as f32),
+        ];
+        b.uv_max = [
+            b.uv_max[0].max((lx + 1.0) / fw as f32),
+            b.uv_max[1].max((ly + 1.0) / fh as f32),
+        ];
         b.depth_min = b.depth_min.min(depth);
         b.depth_max = b.depth_max.max(depth);
     }
@@ -267,11 +273,22 @@ mod bounds_tests {
         let width = 16;
         depth[5 * width + 8 + 2] = [0, 255, 0, 0];
         depth[5 * width + 8 + 3] = [255, 10, 0, 0];
-        let maps = [vec![[0; 4]; 256], depth, vec![[0; 4]; 256], vec![[0; 4]; 256]];
-        let bounds = frame_bounds(&Impostor { desc, levels: vec![maps] });
+        let maps = [
+            vec![[0; 4]; 256],
+            depth,
+            vec![[0; 4]; 256],
+            vec![[0; 4]; 256],
+        ];
+        let bounds = frame_bounds(&Impostor {
+            desc,
+            levels: vec![maps],
+        });
         assert!(bounds[0].is_empty() && bounds[2].is_empty() && bounds[3].is_empty());
         let b = bounds[1];
-        assert_eq!((b.uv_min, b.uv_max), ([2.0 / 8.0, 5.0 / 8.0], [4.0 / 8.0, 6.0 / 8.0]));
+        assert_eq!(
+            (b.uv_min, b.uv_max),
+            ([2.0 / 8.0, 5.0 / 8.0], [4.0 / 8.0, 6.0 / 8.0])
+        );
         assert_eq!((b.depth_min, b.depth_max), (-1.0, 1.0));
     }
 }

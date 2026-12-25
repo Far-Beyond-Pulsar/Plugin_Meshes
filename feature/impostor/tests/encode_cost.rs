@@ -48,7 +48,11 @@ fn recording_a_draw_per_band_and_slot_costs_more_than_one_per_slot() {
     let buffer = |binding, ty| wgpu::BindGroupLayoutEntry {
         binding,
         visibility,
-        ty: wgpu::BindingType::Buffer { ty, has_dynamic_offset: false, min_binding_size: None },
+        ty: wgpu::BindingType::Buffer {
+            ty,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
         count: None,
     };
     let atlas_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -92,12 +96,17 @@ fn recording_a_draw_per_band_and_slot_costs_more_than_one_per_slot() {
                     device
                         .create_texture(&wgpu::TextureDescriptor {
                             label: None,
-                            size: wgpu::Extent3d { width: 512, height: 512, depth_or_array_layers: 1 },
+                            size: wgpu::Extent3d {
+                                width: 512,
+                                height: 512,
+                                depth_or_array_layers: 1,
+                            },
                             mip_level_count: 6,
                             sample_count: 1,
                             dimension: wgpu::TextureDimension::D2,
                             format: wgpu::TextureFormat::Rgba8Unorm,
-                            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                                | wgpu::TextureUsages::COPY_DST,
                             view_formats: &[],
                             texture_binding_view_dimension: None,
                         })
@@ -108,13 +117,34 @@ fn recording_a_draw_per_band_and_slot_costs_more_than_one_per_slot() {
                 label: None,
                 layout: &atlas_layout,
                 entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&views[0]) },
-                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&views[1]) },
-                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&views[2]) },
-                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&views[3]) },
-                    wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(&sampler) },
-                    wgpu::BindGroupEntry { binding: 6, resource: bounds.as_entire_binding() },
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniform.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&views[0]),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&views[1]),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(&views[2]),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::TextureView(&views[3]),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: wgpu::BindingResource::Sampler(&sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: bounds.as_entire_binding(),
+                    },
                 ],
             })
         })
@@ -128,7 +158,10 @@ fn recording_a_draw_per_band_and_slot_costs_more_than_one_per_slot() {
     let frame = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: None,
         layout: &frame_layout,
-        entries: &[wgpu::BindGroupEntry { binding: 0, resource: frame_uniform.as_entire_binding() }],
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: frame_uniform.as_entire_binding(),
+        }],
     });
     let args = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
@@ -173,7 +206,11 @@ fn recording_a_draw_per_band_and_slot_costs_more_than_one_per_slot() {
     let target = device
         .create_texture(&wgpu::TextureDescriptor {
             label: None,
-            size: wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
+            size: wgpu::Extent3d {
+                width: 64,
+                height: 64,
+                depth_or_array_layers: 1,
+            },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -194,7 +231,10 @@ fn recording_a_draw_per_band_and_slot_costs_more_than_one_per_slot() {
                     view: &target,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
@@ -240,5 +280,8 @@ fn recording_a_draw_per_band_and_slot_costs_more_than_one_per_slot() {
         SLOTS
     );
     let _ = queue;
-    assert!(slot_major <= band_major * 1.2, "grouping the draws by slot costs more to record");
+    assert!(
+        slot_major <= band_major * 1.2,
+        "grouping the draws by slot costs more to record"
+    );
 }

@@ -65,7 +65,13 @@ fn build(
     queue: &Arc<wgpu::Queue>,
     runtime: Option<&VgRuntime>,
 ) -> helio::Renderer {
-    build_with(device, queue, runtime, helio_feature_api::FeatureSet::new(), None)
+    build_with(
+        device,
+        queue,
+        runtime,
+        helio_feature_api::FeatureSet::new(),
+        None,
+    )
 }
 
 /// [`build`] with another plugin's `features`, over the scene rows `derived` publishes.
@@ -107,22 +113,21 @@ fn target(device: &wgpu::Device) -> wgpu::TextureView {
 }
 
 fn target_texture(device: &wgpu::Device) -> wgpu::Texture {
-    device
-        .create_texture(&wgpu::TextureDescriptor {
-            label: Some("vg graph smoke target"),
-            size: wgpu::Extent3d {
-                width: 320,
-                height: 180,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        })
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("vg graph smoke target"),
+        size: wgpu::Extent3d {
+            width: 320,
+            height: 180,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    })
 }
 
 #[test]
@@ -197,16 +202,36 @@ fn a_frame_applies_the_pool_limit_the_card_and_the_settings_give() {
     let mut limit_after_a_frame = || {
         renderer.render(&camera, &view).unwrap();
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-        let stats = runtime.with_store(|s| s.stats()).expect("the pass made the store");
+        let stats = runtime
+            .with_store(|s| s.stats())
+            .expect("the pass made the store");
         let bytes = |pages: u32| u64::from(pages) * u64::from(PAGE_BYTES);
         (bytes(stats.slot_limit), bytes(stats.slot_ceiling))
     };
     let (limit, ceiling) = limit_after_a_frame();
-    assert_eq!(limit, pool_size::FLOOR.min(ceiling), "the card has not been read");
-    runtime.set_card_memory(Some(CardMemory { budget: 64 << 30, used: 1 << 30 }));
-    assert_eq!(limit_after_a_frame().0, ceiling.min(61 << 30), "a card with room");
-    runtime.set_settings(VgRuntimeSettings { page_budget_mb: 64, ..Default::default() });
-    assert_eq!(limit_after_a_frame().0, 64 << 20, "a size set while it runs");
+    assert_eq!(
+        limit,
+        pool_size::FLOOR.min(ceiling),
+        "the card has not been read"
+    );
+    runtime.set_card_memory(Some(CardMemory {
+        budget: 64 << 30,
+        used: 1 << 30,
+    }));
+    assert_eq!(
+        limit_after_a_frame().0,
+        ceiling.min(61 << 30),
+        "a card with room"
+    );
+    runtime.set_settings(VgRuntimeSettings {
+        page_budget_mb: 64,
+        ..Default::default()
+    });
+    assert_eq!(
+        limit_after_a_frame().0,
+        64 << 20,
+        "a size set while it runs"
+    );
 }
 
 #[test]
@@ -293,12 +318,22 @@ struct Rows {
 
 fn rows(device: &wgpu::Device, asset_slot: u32, flags: u32, at: &[f32]) -> Rows {
     use wgpu::util::DeviceExt;
-    let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST;
+    let usage =
+        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST;
     let init = |label, contents: &[u8]| {
-        device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage })
+        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some(label),
+            contents,
+            usage,
+        })
     };
     let instances: Vec<GpuVgInstance> = (0..at.len() as u32)
-        .map(|object_row| GpuVgInstance { asset_slot, flags, lod_error_scale: 1.0, object_row })
+        .map(|object_row| GpuVgInstance {
+            asset_slot,
+            flags,
+            lod_error_scale: 1.0,
+            object_row,
+        })
         .collect();
     let objects: Vec<helio_mesh_api::StaticObjectRow> = at
         .iter()
@@ -306,9 +341,14 @@ fn rows(device: &wgpu::Device, asset_slot: u32, flags: u32, at: &[f32]) -> Rows 
             let mut row: helio_mesh_api::StaticObjectRow = bytemuck::Zeroable::zeroed();
             // A generation of 0 is a row of no mesh, which the tree leaves out.
             row.mesh_generation = 1;
-            row.transform = glam::Mat4::from_translation(glam::vec3(x, 0.0, 0.0)).to_cols_array_2d();
+            row.transform =
+                glam::Mat4::from_translation(glam::vec3(x, 0.0, 0.0)).to_cols_array_2d();
             row.prev_transform = row.transform;
-            row.normal_mat = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+            row.normal_mat = [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ];
             row.bounds = [x, 0.0, 0.0, 1.0];
             row
         })
@@ -340,8 +380,14 @@ impl helio_core::SceneDerivation for SceneRows {
         };
         helio_core::SceneDerivationOutput {
             buffers: vec![
-                (helio_mesh_api::VG_INSTANCE_ROWS.key(), handle(&self.0.instances, 16)),
-                (helio_mesh_api::STATIC_OBJECTS.key(), handle(&self.0.objects, 240)),
+                (
+                    helio_mesh_api::VG_INSTANCE_ROWS.key(),
+                    handle(&self.0.instances, 16),
+                ),
+                (
+                    helio_mesh_api::STATIC_OBJECTS.key(),
+                    handle(&self.0.objects, 240),
+                ),
             ],
             ..Default::default()
         }
@@ -397,7 +443,12 @@ impl helio_core::RenderPass for OwnerPass {
 
     fn publish(&self, io: &mut helio_core::PassIo) {
         let rows = &self.owner.rows;
-        for (port, buffer) in self.ports.0.into_iter().zip([&rows.instances, &rows.objects, &self.parts, &self.count]) {
+        for (port, buffer) in
+            self.ports
+                .0
+                .into_iter()
+                .zip([&rows.instances, &rows.objects, &self.parts, &self.count])
+        {
             io.publish_buffer(port, buffer);
         }
     }
@@ -415,23 +466,41 @@ impl helio_feature_api::Feature for Owner {
     fn register(&self, registrar: &mut helio_feature_api::FeatureRegistrar<'_>) {
         let owner = self.clone();
         registrar.node(
-            helio_feature_api::pass_node("test_owner", "Test Owner", "Test", "Publishes instances.", move |build| {
-                use wgpu::util::DeviceExt;
-                let init = |label, contents: &[u8]| {
-                    build.env.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some(label),
-                        contents,
-                        usage: wgpu::BufferUsages::STORAGE,
-                    })
-                };
-                let count = init("test count", bytemuck::cast_slice(&[owner.count, 0, 0, 0]));
-                let parts = init("test parts", &helio_vg_format::composed::stand_in());
-                build.env.shared(helio_mesh_api::VgRunOffers::default).offer("test", owner.gate.clone());
-                let mut io = Io::default();
-                let ports = OwnerPorts::declare(&mut io);
-                build.graph.add_pass(Box::new(OwnerPass { decls: io.into_ports(), ports, owner: owner.clone(), count, parts }));
-                Ok(())
-            })
+            helio_feature_api::pass_node(
+                "test_owner",
+                "Test Owner",
+                "Test",
+                "Publishes instances.",
+                move |build| {
+                    use wgpu::util::DeviceExt;
+                    let init = |label, contents: &[u8]| {
+                        build
+                            .env
+                            .device
+                            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                                label: Some(label),
+                                contents,
+                                usage: wgpu::BufferUsages::STORAGE,
+                            })
+                    };
+                    let count = init("test count", bytemuck::cast_slice(&[owner.count, 0, 0, 0]));
+                    let parts = init("test parts", &helio_vg_format::composed::stand_in());
+                    build
+                        .env
+                        .shared(helio_mesh_api::VgRunOffers::default)
+                        .offer("test", owner.gate.clone());
+                    let mut io = Io::default();
+                    let ports = OwnerPorts::declare(&mut io);
+                    build.graph.add_pass(Box::new(OwnerPass {
+                        decls: io.into_ports(),
+                        ports,
+                        owner: owner.clone(),
+                        count,
+                        parts,
+                    }));
+                    Ok(())
+                },
+            )
             .with_ports::<OwnerPorts>()
             .before_phase(helio_frame_api::Phase::GBuffer, 3),
         );
@@ -461,14 +530,24 @@ fn read_image(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Textur
         texture.as_image_copy(),
         wgpu::TexelCopyBufferInfo {
             buffer: &staging,
-            layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(1280), rows_per_image: None },
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(1280),
+                rows_per_image: None,
+            },
         },
         texture.size(),
     );
     queue.submit([encoder.finish()]);
-    staging.slice(..).map_async(wgpu::MapMode::Read, |r| r.expect("map"));
+    staging
+        .slice(..)
+        .map_async(wgpu::MapMode::Read, |r| r.expect("map"));
     device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-    let bytes = staging.slice(..).get_mapped_range().expect("range").to_vec();
+    let bytes = staging
+        .slice(..)
+        .get_mapped_range()
+        .expect("range")
+        .to_vec();
     bytes
 }
 
@@ -486,7 +565,12 @@ fn one_run_draws_the_scene_s_rows_and_an_owner_s() {
         return;
     }
     // A unit quad in the xy plane, facing the camera.
-    let positions = [[-0.5, -0.5, 0.0], [0.5, -0.5, 0.0], [0.5, 0.5, 0.0], [-0.5, 0.5, 0.0f32]];
+    let positions = [
+        [-0.5, -0.5, 0.0],
+        [0.5, -0.5, 0.0],
+        [0.5, 0.5, 0.0],
+        [-0.5, 0.5, 0.0f32],
+    ];
     let attributes = [0u8; 4 * helio_vg_format::ATTR_STRIDE as usize];
     let file = helio_vg_build::build_vgeo(
         &helio_vg_build::MeshInput {
@@ -496,7 +580,10 @@ fn one_run_draws_the_scene_s_rows_and_an_owner_s() {
             indices: &[0, 1, 2, 0, 2, 3],
             tri_material: &[],
         },
-        &helio_vg_build::BuildOptions { content_id: [7, 0], ..Default::default() },
+        &helio_vg_build::BuildOptions {
+            content_id: [7, 0],
+            ..Default::default()
+        },
     )
     .unwrap();
     let camera = Camera::perspective_look_at(
@@ -511,16 +598,25 @@ fn one_run_draws_the_scene_s_rows_and_an_owner_s() {
 
     let draw = |scene: bool, owner: Option<u32>| -> Vec<u8> {
         let runtime = VgRuntime::new(VgRuntimeSettings::default());
-        runtime.request_asset(7, Arc::new(helio_vg_stream::VgeoBytes::new(file.clone()).unwrap()));
+        runtime.request_asset(
+            7,
+            Arc::new(helio_vg_stream::VgeoBytes::new(file.clone()).unwrap()),
+        );
         // The asset is the runtime's only one: slot 0. The owner's second row is past its count.
         let derived = scene.then(|| {
-            Box::new(SceneRows(rows(&device, 0, INST_ENABLED, &[-1.0]))) as Box<dyn helio_core::SceneDerivation>
+            Box::new(SceneRows(rows(&device, 0, INST_ENABLED, &[-1.0])))
+                as Box<dyn helio_core::SceneDerivation>
         });
         let gate = helio_vg_format::VgRunGate::default();
         let mut features = helio_feature_api::FeatureSet::new();
         if let Some(count) = owner {
             features = features.with(Owner {
-                rows: Arc::new(rows(&device, 0, INST_ENABLED | INST_PUBLISHED, &[1.0, -1.0])),
+                rows: Arc::new(rows(
+                    &device,
+                    0,
+                    INST_ENABLED | INST_PUBLISHED,
+                    &[1.0, -1.0],
+                )),
                 count,
                 gate: gate.clone(),
             });
@@ -537,7 +633,10 @@ fn one_run_draws_the_scene_s_rows_and_an_owner_s() {
         while drawn < 4 {
             renderer.render(&camera, &view).unwrap();
             device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-            assert!(start.elapsed().as_secs() < 300, "the run's pipelines never landed");
+            assert!(
+                start.elapsed().as_secs() < 300,
+                "the run's pipelines never landed"
+            );
             if runtime.any_ready() && gate.pipelines_ready() {
                 drawn += 1;
             } else {
@@ -556,7 +655,16 @@ fn one_run_draws_the_scene_s_rows_and_an_owner_s() {
     eprintln!("covered pixels, left and right: scene {scene:?}, owner {owner:?}, both {both:?}");
     // The quad is 1 m at 4 m under a 45 degree view of 180 rows: about 54 pixels a side.
     let quad = 54 * 54;
-    assert!(scene[0] > quad * 3 / 4 && scene[1] < quad / 8, "the scene's alone: {scene:?}");
-    assert!(owner[1] > quad * 3 / 4 && owner[0] < quad / 8, "the owner's one live row alone: {owner:?}");
-    assert!(both[0] > quad * 3 / 4 && both[1] > quad * 3 / 4, "both in one frame: {both:?}");
+    assert!(
+        scene[0] > quad * 3 / 4 && scene[1] < quad / 8,
+        "the scene's alone: {scene:?}"
+    );
+    assert!(
+        owner[1] > quad * 3 / 4 && owner[0] < quad / 8,
+        "the owner's one live row alone: {owner:?}"
+    );
+    assert!(
+        both[0] > quad * 3 / 4 && both[1] > quad * 3 / 4,
+        "both in one frame: {both:?}"
+    );
 }
