@@ -147,3 +147,65 @@ fn every_live_slot_keeps_its_own_lattice_and_hierarchy_across_reuse_and_growth()
     }
     check(&store, &live, "registered again");
 }
+
+/// Releasing most assets gives their memory back: the page pool shrinks, and every page still
+/// resident holds its own bytes at the slot the residency table names.
+#[test]
+fn the_page_pool_shrinks_when_its_assets_are_released() {
+    let Some((device, queue)) = device() else {
+        eprintln!("no wgpu adapter; skipping");
+        return;
+    };
+    const PAGES: u32 = 6;
+    let config = VgStreamConfig {
+        budget_mb: 8, // 64 pages
+        initial_slots: 4,
+        grow_chunk_slots: 4,
+        async_loads: false,
+        ..Default::default()
+    };
+    let mut store = VgAssetStore::new(&device, &queue, config);
+    let source = |i: u32| FakeSource::new(u64::from(i) + 1, PAGES, PAGES);
+    let handles: Vec<_> = (0..10).map(|i| store.register(Arc::new(source(i))).expect("register")).collect();
+    while !handles.iter().all(|&h| store.is_ready(h)) {
+        store.update();
+    }
+    let full = store.stats().pool_buffer_bytes;
+    assert!(full >= 60 * u64::from(PAGE_BYTES) && full <= 64 * u64::from(PAGE_BYTES), "{full} within the budget");
+
+    // The last asset's pages are in the last slots: they have to move.
+    for &handle in &handles[..9] {
+        store.release(handle);
+    }
+    store.update();
+    let kept = handles[9];
+    let small = store.stats().pool_buffer_bytes;
+    assert_eq!(small, u64::from(PAGES + 4) * u64::from(PAGE_BYTES), "its pages and a chunk, from {full}");
+    let base = store.global_page(kept, 0).expect("registered");
+    for local in 0..PAGES {
+        let slot = store.page_slot(base + local).expect("resident");
+        let table = read_words(&device, &queue, store.buffer(VgBuffer::Residency), u64::from(base + local) * 4, 4);
+        assert_eq!(table, [slot]);
+        let at = u64::from(slot) * u64::from(PAGE_BYTES);
+        let words = read_words(&device, &queue, store.buffer(VgBuffer::PagePool), at, u64::from(PAGE_BYTES));
+        assert_eq!(bytemuck::cast_slice::<u32, u8>(&words), source(9).read_page(local).unwrap(), "page {local}");
+    }
+}
+
+/// An asset two owners asked for streams until both have released it.
+#[test]
+fn an_asset_streams_until_its_last_request_is_released() {
+    let runtime = VgRuntime::default();
+    let asset = || Arc::new(FakeSource::new(3, 2, 1));
+    let content = u128::from(3u32);
+    runtime.request_asset(content, asset());
+    runtime.request_asset(content, asset());
+    let version = runtime.asset_ready_version();
+    runtime.release_asset(content);
+    assert!(runtime.has_asset(content));
+    assert_eq!(runtime.asset_ready_version(), version, "nothing changed for the frame");
+    runtime.release_asset(content);
+    assert!(!runtime.has_asset(content));
+    assert_ne!(runtime.asset_ready_version(), version);
+    runtime.release_asset(content);
+}
