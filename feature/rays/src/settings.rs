@@ -43,6 +43,13 @@ pub static RAY_TRACING: Group = Group {
             false,
             "Saves video memory in large levels: meshes that the culling radius and angle leave out keep no ray structure, and get it back just before they are traced again. Moving very fast, distant meshes may appear in rays a moment late. Off: every loaded mesh keeps its structure",
         )),
+        live(toggle(
+            "cut_out_micromaps",
+            "Cut-out Micromaps",
+            "Ray Tracing",
+            true,
+            "Makes rays through leaves, grass and fences faster on graphics cards with opacity micromaps: the parts of each triangle that are wholly there or wholly holes are found once from its texture, and rays only test the edges. Takes a little video memory. Off: rays test every part",
+        )),
         live(integer(
             "skinned_refit_triangles",
             "Skinned Refit Budget (triangles)",
@@ -208,6 +215,9 @@ pub struct RayTracingSettings {
     pub culling_angle: f64,
     /// Only meshes traced, or about to be, hold a BLAS.
     pub stream_structures: bool,
+    /// Cut-out meshes' BLASes hold opacity micromaps, on a device that has
+    /// them.
+    pub cut_out_micromaps: bool,
     /// Triangles of skinned BLASes refit (or rebuilt) a frame, at least one
     /// BLAS's.
     pub skinned_refit_triangles: u64,
@@ -249,6 +259,7 @@ impl RayTracingSettings {
                 .clamp(0.0, 90.0)
                 .to_radians(),
             stream_structures: settings.bool("stream_structures"),
+            cut_out_micromaps: settings.bool("cut_out_micromaps"),
             skinned_refit_triangles: settings.number("skinned_refit_triangles").max(1.0) as u64,
             build_triangles: settings.number("build_triangles").max(1.0) as u64,
             mesh_updates: settings.number("mesh_updates").max(1.0) as usize,

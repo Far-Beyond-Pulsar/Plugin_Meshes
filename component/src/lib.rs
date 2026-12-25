@@ -54,6 +54,8 @@ pub mod clade_view;
 pub mod copy_budget;
 pub mod components;
 #[cfg(feature = "gpu")]
+mod cut_out_micromaps;
+#[cfg(feature = "gpu")]
 mod detail_memory;
 #[cfg(feature = "gpu")]
 mod expected_geometry;
@@ -186,9 +188,9 @@ pub fn mesh_pick_shape(
 pub fn mesh_hit(
     world: &World,
     object: Entity,
-    origin: glam::Vec3,
-    direction: glam::Vec3,
+    ray: &engine_backend::scene::pick::PickRay,
 ) -> Option<engine_backend::scene::pick::RayTest> {
+    let (origin, direction) = (ray.origin, ray.direction);
     use engine_backend::scene::pick::RayTest;
     let meshes: Vec<_> = pulsar_scene_model::attachments::enabled_components_of::<
         StaticMeshComponent,

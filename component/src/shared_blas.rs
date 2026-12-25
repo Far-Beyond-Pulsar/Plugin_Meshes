@@ -22,9 +22,11 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use helio_core::{BlasManager, SHARED_BLAS_ID};
 
-/// What one BLAS is: the loaded geometry, and each traced section's first index, index count
-/// and opacity.
-pub(crate) type SharedKey = (u128, Vec<(u32, u32, bool)>);
+use crate::cut_out_micromaps::{CutOut, Micromaps};
+
+/// What one BLAS is: the loaded geometry, each traced section's first index, index count and
+/// opacity, and what decides the parts of each that is a cut-out (empty: of none).
+pub(crate) type SharedKey = (u128, Vec<(u32, u32, bool)>, Vec<Option<CutOut>>);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SharedState {
@@ -131,6 +133,8 @@ impl<K: Clone + Eq + Hash> Ledger<K> {
 pub(crate) struct SharedInner {
     pub(crate) blas: BlasManager,
     pub(crate) ledger: Ledger<SharedKey>,
+    /// How far each structure's micromaps are; none before they are asked for.
+    pub(crate) micromaps: HashMap<SharedKey, Micromaps>,
     /// The builds recorded since the last [`Self::submit`].
     encoder: Option<wgpu::CommandEncoder>,
 }
@@ -166,6 +170,7 @@ impl SharedInner {
     pub(crate) fn release(&mut self, key: &SharedKey) {
         if let Some(id) = self.ledger.release(key) {
             self.blas.remove_blas(id);
+            self.micromaps.remove(key);
         }
     }
 }
@@ -196,6 +201,7 @@ impl SharedBlases {
             inner: Mutex::new(SharedInner {
                 blas: BlasManager::new(device.clone()),
                 ledger: Ledger::default(),
+                micromaps: HashMap::new(),
                 encoder: None,
             }),
         });
