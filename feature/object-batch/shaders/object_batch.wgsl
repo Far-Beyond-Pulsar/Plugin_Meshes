@@ -103,6 +103,8 @@ struct BatchUniforms {
     max_objects: u32,
     max_groups: u32,
     max_ranges: u32,
+    /// The world origin of the last gather from this one's (xyz).
+    origin_from: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> batch: BatchUniforms;
 
@@ -125,9 +127,11 @@ struct BatchUniforms {
 @group(0) @binding(4) var<storage, read_write> gather_count: array<atomic<u32>>;
 
 /// Each static_objects row's transform as of the last frame it was drawn,
-/// with the identity it was drawn under. Supplies per-frame motion vectors:
-/// a row's authored `prev_transform` is the transform before its last edit,
-/// which stays different from `transform` after the object stops moving.
+/// relative to that frame's world origin, with the identity it was drawn
+/// under. Supplies per-frame motion vectors
+/// whoever writes the rows: the scene join keeps `prev_transform` last
+/// frame's, but a host that writes the rows itself leaves the transform from
+/// before its last edit there, after the object has stopped too.
 struct PrevRow {
     transform: array<array<f32, 4>, 4>,
     /// (mesh_slot, mesh_generation, material_slot, material_generation);
@@ -275,6 +279,7 @@ struct GpuInstanceAabbOut {
 // renderer (virtual geometry) draws it in the main view, or a ready impostor may
 // take it over. The row stays in the batch (shadows keep drawing it).
 @group(0) @binding(7) var<storage, read> classic_suppressed_fg: array<u32>;
+@group(0) @binding(8) var<uniform> batch_fg: BatchUniforms;
 const INSTANCE_FLAG_CLASSIC_SUPPRESSED: u32 = 1u << 4u; // mirrors helio_mesh_api
 const INSTANCE_FLAG_IMPOSTOR_READY: u32 = 1u << 7u; // mirrors helio_mesh_api
 
@@ -310,6 +315,9 @@ fn gather_one(i: u32, src: u32) {
     var prev_transform = row.transform;
     if all(last.identity == identity) {
         prev_transform = last.transform;
+        for (var axis = 0u; axis < 3u; axis++) {
+            prev_transform[3][axis] += batch_fg.origin_from[axis];
+        }
         // Mirrored or unmirrored since the draws were grouped: they are
         // grouped again.
         if object_transform_mirrors(last.transform) != object_row_mirrors(row) {

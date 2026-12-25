@@ -77,8 +77,8 @@ pub fn build(p: &mut pulsar_plugins::PluginBuilder) {
         jobs: meshes_component::virtual_geometry_host::jobs,
         placed: Some(meshes_component::virtual_geometry_host::placed_jobs),
         loads_to_ask: &["mesh"],
-        // Written into the `.mesh` itself.
-        derived: &[],
+        // A static mesh's is written into its `.mesh`.
+        derived: &[meshes_component::components::CLUSTERS_EXTENSION],
     });
     #[cfg(feature = "prepare")]
     p.add(asset_preparation::AssetPreparer {

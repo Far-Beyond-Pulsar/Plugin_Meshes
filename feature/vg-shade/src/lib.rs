@@ -65,6 +65,8 @@ pub const SHADE_WGSL: &str = include_str!("../shaders/vg_shade.wgsl");
 pub const POINTS_WGSL: &str = include_str!("../shaders/vg_shade_points.wgsl");
 pub const DEPTH_WGSL: &str = include_str!("../shaders/vg_depth.wgsl");
 pub const COMMON_WGSL: &str = include_str!("../shaders/vg_common.wgsl");
+/// A skinned instance's triangles as posed (`vgs_pose`).
+pub const POSED_WGSL: &str = include_str!("../shaders/vg_posed.wgsl");
 /// The crown shading of far composed plants, part of the shade module.
 const CROWN_WGSL: &str = include_str!("../shaders/vg_crown.wgsl");
 
@@ -79,6 +81,7 @@ pub(crate) struct ShaderTexts {
     pub points: Cow<'static, str>,
     pub depth: Cow<'static, str>,
     pub common: Cow<'static, str>,
+    pub posed: Cow<'static, str>,
     pub debug: Cow<'static, str>,
 }
 
@@ -90,6 +93,7 @@ pub(crate) fn shader_texts() -> &'static ShaderTexts {
         points: shader_text("shaders/vg_shade_points.wgsl", POINTS_WGSL),
         depth: shader_text("shaders/vg_depth.wgsl", DEPTH_WGSL),
         common: shader_text("shaders/vg_common.wgsl", COMMON_WGSL),
+        posed: shader_text("shaders/vg_posed.wgsl", POSED_WGSL),
         debug: shader_text("shaders/vg_debug.wgsl", DEBUG_WGSL),
     })
 }
@@ -122,15 +126,27 @@ pub fn common_wgsl() -> String {
         shader_texts().common
     )
 }
+/// Skinned instances' poses, bound at group 0 `binding`, and their triangles
+/// ([`POSED_WGSL`]): after [`common_wgsl`] and the decode.
+pub fn posed_wgsl(binding: u32) -> String {
+    format!(
+        "{}\n{}\n{}",
+        helio_vg_format::skin::poses_binding_wgsl(0, binding),
+        helio_vg_format::skin::WGSL,
+        shader_texts().posed
+    )
+}
 /// The shared vertex decode (positions, indices, attributes): `helio_vg_format::DECODE_WGSL`
 /// followed by `DECODE_ATTR_WGSL`. The shade shaders declare `vg_page_pool` and
 /// `vg_asset_quant` themselves.
 pub fn shared_decode() -> String {
     format!(
         "{}
+{}
 {}",
         helio_vg_format::DECODE_WGSL,
-        helio_vg_format::DECODE_ATTR_WGSL
+        helio_vg_format::DECODE_ATTR_WGSL,
+        helio_vg_format::CELLS_WGSL
     )
 }
 
@@ -248,6 +264,7 @@ pub mod shader_source {
 {}
 {}
 {decode}
+{}
 {declarations}
 {}
 {velocity}
@@ -256,6 +273,7 @@ pub mod shader_source {
             helio_mats::SPECULAR_AA_MARKER,
             helio_vg_format::WGSL,
             common_wgsl(),
+            posed_wgsl(24),
             shader_texts().shade
         )
     }
@@ -412,6 +430,8 @@ impl VgShadeKernels {
         ] {
             s0.push(storage_texture_entry(binding, format));
         }
+        // The poses of skinned instances.
+        s0.push(storage_entry(24, true));
         let shade_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("VgShade shade 0"),
             entries: &s0,
@@ -530,6 +550,9 @@ pub struct VgShadeInputs<'a> {
     /// the instances an owner published read (`INST_PUBLISHED`, `INST_COMPOSED`); `None` binds
     /// stand-ins (never read).
     pub published: Option<(&'a wgpu::Buffer, &'a wgpu::Buffer)>,
+    /// The pose table of skinned instances (`helio_vg_format::skin`); `None` binds a zero row,
+    /// and they are shaded at rest.
+    pub poses: Option<&'a wgpu::Buffer>,
     pub coordinate_spaces_prev: &'a wgpu::Buffer,
     pub materials: &'a wgpu::Buffer,
     pub material_textures: helio_mats::MaterialTextureBindings<'a>,
@@ -607,7 +630,8 @@ pub struct VgShade {
     globals: wgpu::Buffer,
     dummy_keys: wgpu::Buffer,
     dummy_view_remaps: wgpu::Buffer,
-    /// Bound as the composed rows and part table while none are published.
+    /// Bound as the composed rows and part table while none are published; the first, all
+    /// zero, also as the poses while there are none.
     dummy_composed: (wgpu::Buffer, wgpu::Buffer),
 
     size: Option<Size>,
@@ -998,6 +1022,10 @@ impl VgShade {
 
     fn composed_parts<'a>(&'a self, inputs: &VgShadeInputs<'a>) -> &'a wgpu::Buffer {
         inputs.published.map_or(&self.dummy_composed.1, |c| c.1)
+    }
+
+    fn poses<'a>(&'a self, inputs: &VgShadeInputs<'a>) -> &'a wgpu::Buffer {
+        inputs.poses.unwrap_or(&self.dummy_composed.0)
     }
 
     /// The winning vis id of each pixel of the last encode (`R32Uint`,
@@ -1405,6 +1433,10 @@ impl VgShade {
                     wgpu::BindGroupEntry {
                         binding: 23,
                         resource: res(targets.velocity),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 24,
+                        resource: buf(inputs.poses.unwrap_or(&self.dummy_composed.0)),
                     },
                 ],
             });

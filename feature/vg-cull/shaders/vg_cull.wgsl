@@ -146,6 +146,8 @@ struct VgSeed {
 // (`VGC_FLAG_CURRENT_HIZ` with `VGC_FLAG_TWO_PHASE`): last frame's, in its early
 // phase (`occlusion_policy`). A 1x1 stand-in otherwise (`aux_valid` 0).
 @group(0) @binding(27) var hiz_aux_tex: texture_2d<f32>;
+// Binding 28 (`vg_poses`, the poses of skinned instances) is declared by the
+// text of `helio_vg_format::skin`.
 
 @group(1) @binding(0) var<uniform> rp: PhaseParams;
 
@@ -306,12 +308,14 @@ const SALT_SW: u32 = 0x51ed270bu;
 
 // Last frame's marks: the read-only snapshot, never written during the frame.
 fn hyst_test(key: u32) -> bool {
+    if (params.flags & VGC_FLAG_NO_HISTORY) != 0u { return false; }
     let bit = key & params.history_bits_mask;
     let w = hist_ro[bit >> 5u];
     return ((w >> (bit & 31u)) & 1u) != 0u;
 }
 
 fn hyst_mark(key: u32) {
+    if (params.flags & VGC_FLAG_NO_HISTORY) != 0u { return; }
     let bit = key & params.history_bits_mask;
     let word = params.hist_base + (bit >> 5u);
     let mask = 1u << (bit & 31u);
@@ -388,6 +392,10 @@ struct InstCtx {
     object_row: u32,
     // Where a composed instance's part rows and ranks start (unused otherwise).
     cref: VgComposedRef,
+    // A skinned instance's pose, and the sphere that holds it posed (its object
+    // row's bounds). Unused otherwise.
+    pose: VgPose,
+    posed: vec4<f32>,
     // What names the instance in the hysteresis and visibility marks
     // (`inst_identity`).
     key: u32,
@@ -476,7 +484,23 @@ fn ctx_unpack(id: u32, c: VgInstanceContext) -> InstCtx {
     if (c.flags & VG_INST_SWAYS) != 0u && id >= vg_seed.first {
         ic.key = sway_identity(ic);
     }
+    if inst_skinned(c.flags) {
+        let b = vgc_object(ctx_instance(ic), 0u).bounds;
+        ic.posed = vec4<f32>(b[0], b[1], b[2], b[3]);
+        ic.pose = vg_pose_of(vg_context_pose_row(c));
+    }
     return ic;
+}
+
+fn inst_skinned(flags: u32) -> bool { return (flags & VG_INST_SKINNED) != 0u; }
+
+// Where an error of the instance's asset stored for sphere `s` is projected: `s`
+// placed by the instance. A pose takes what is in it elsewhere, so every error of
+// a skinned instance is projected at the sphere that holds it posed: one distance
+// for all of them, so the cut stays closed (`proj_err` grows with the error alone).
+fn error_sphere(ic: InstCtx, s: vec4<f32>) -> vec4<f32> {
+    if inst_skinned(ic.flags) { return ic.posed; }
+    return vec4<f32>((ic.m * vec4<f32>(s.xyz, 1.0)).xyz, s.w * ic.scale);
 }
 
 // The context of instance `id` as its instance job wrote it this frame. A row
@@ -502,7 +526,7 @@ fn ctx_resolve(inst: VgInstance, row: StaticObjectRow) -> VgInstanceContext {
         vec4<f32>(t[2][0], t[2][1], t[2][2], t[2][3]),
         vec4<f32>(t[3][0], t[3][1], t[3][2], t[3][3]),
     );
-    var c = vg_context_of(inst, m, row.first_index, row.index_count);
+    var c = vg_context_of(inst, m, row.first_index, row.index_count, row.mesh_slot);
     if !cone_cull_allowed(m) {
         c.flags = c.flags & ~VG_INST_CONE_CULL;
     }
@@ -959,8 +983,8 @@ fn group_refines(inst: u32, sph: vec4<f32>, err: f32, px: f32, tau: f32) -> bool
 fn level_share(px: f32, tau: f32) -> u32 {
     return u32(clamp((px / tau - 1.0) / params.level_fade, 0.0, 1.0) * f32(VGC_FADE_ONE));
 }
-// A test that drops a whole refined group before its clusters must wait until the group's error
-// is above `tau * (1 + level_fade)`: below that its clusters still draw part of the pixels.
+// A cluster gives the last of its pixels to the finer side at `tau * (1 + level_fade)`, which is
+// what a test that drops a whole refined group compares with (`group_too_coarse`).
 
 // ── Binning ────────────────────────────────────────────────────────────────
 
@@ -972,10 +996,11 @@ fn tri_class(tris: u32) -> u32 {
 }
 
 // The raster of a cluster in `b` whose longest triangle edge is `edge`, both in
-// the world and with what a composed part may grow by. Software while no
+// the world and with what a composed part may grow by; no edge is over `longest`
+// however a pose stretches them. Software while no
 // triangle is wider on screen than `limit` (`sw_edge_px` of its surface): the software raster's cost is
 // the pixels of its triangles' boxes, the hardware one's the triangles.
-fn choose_bin(tris: u32, ic: InstCtx, b: VgBound, edge: f32, limit: f32, key: u32) -> u32 {
+fn choose_bin(tris: u32, ic: InstCtx, b: VgBound, edge: f32, longest: f32, limit: f32, key: u32) -> u32 {
     let hw_bin = tri_class(tris);
     if params.mode == VGC_MODE_FORCE_HW { return hw_bin; }
     let lock = (ic.flags >> VG_INST_TIER_SHIFT) & VG_INST_TIER_MASK;
@@ -985,8 +1010,9 @@ fn choose_bin(tris: u32, ic: InstCtx, b: VgBound, edge: f32, limit: f32, key: u3
     if view_clips() && bound_crosses(b, view_clip()) { return hw_bin; }
     let slope_px = 0.5 * max(cameras[0].proj[0][0] * f32(params.screen_width),
         cameras[0].proj[1][1] * f32(params.screen_height));
-    let edge_px = edge * bound_px_per_unit(b, cameras[0].view_proj, cameras[0].position_near.xyz,
+    let px_per_unit = bound_px_per_unit(b, cameras[0].view_proj, cameras[0].position_near.xyz,
         cameras[0].position_near.w, slope_px);
+    let edge_px = edge * px_per_unit;
     // Hysteresis: a cluster becomes software at `limit` (the stateless
     // rule) and one that was software last frame stays so until its edge
     // exceeds the threshold by `VGC_EDGE_HYST`.
@@ -998,7 +1024,7 @@ fn choose_bin(tris: u32, ic: InstCtx, b: VgBound, edge: f32, limit: f32, key: u3
     // A software kernel's thread walks one triangle's pixel box, so whatever
     // asked for it (a tier lock, a large edge setting) the edge is bounded.
     // Counted, so the cost of the bound is visible.
-    if !(edge_px <= VGC_SW_MAX_EDGE_PX) {
+    if !(longest * px_per_unit <= VGC_SW_MAX_EDGE_PX) {
         statx_add(VGC_STATX_SW_TOO_LARGE);
         return hw_bin;
     }
@@ -1152,15 +1178,64 @@ fn forced_level_draws(ic: InstCtx, row: u32, parent_error: f32, forced: u32) -> 
 // Whether a cluster of error `err` may ask for the finer page that replaces it (`ask_margin`).
 // What replaces it is where it is, to within its error; beside the near plane the spheres the
 // errors are projected from reach groups that lie wholly outside the view. A composed cluster's
-// box is not where its parts are drawn: it always asks.
+// box is not where its parts are drawn: it always asks. A skinned one asks where
+// its instance may.
 fn may_ask(cs: u32, ic: InstCtx, err: f32) -> bool {
-    if params.ask_margin < 0.0 || (ic.flags & VG_INST_COMPOSED) != 0u { return true; }
+    if params.ask_margin < 0.0 { return true; }
+    if inst_skinned(ic.flags) { return may_ask_within(bound_sphere(ic.posed.xyz, ic.posed.w), ic); }
     let extent = vg_load_cluster_bounds(cs >> VG_PAGE_CLUSTER_SHIFT, cs & VG_PAGE_CLUSTER_MASK);
-    let b = bound_cluster(extent, ic.m, err * ic.scale);
+    return may_ask_within(bound_cluster(extent, ic.m, err * ic.scale), ic);
+}
+
+// The same for what is inside `b`.
+fn may_ask_within(b: VgBound, ic: InstCtx) -> bool {
+    if params.ask_margin < 0.0 || (ic.flags & VG_INST_COMPOSED) != 0u { return true; }
     for (var i = 0u; i < 5u; i++) {
         if bound_outside(b, wg_ask_planes[i]) { return false; }
     }
     return !(view_clips() && bound_outside(b, view_clip()));
+}
+
+// What cluster `c` (slot `cs`) of a skinned instance occupies in its pose.
+struct PosedCluster {
+    bound: VgBound,
+    // The most its joints stretch a length.
+    stretch: f32,
+    // Whether one joint moves all of it, by `m`: a rigid cluster under another
+    // matrix. (Else `m` is the instance's.)
+    rigid: bool,
+    m: mat4x4<f32>,
+}
+
+// A vertex is placed at a weighted mean of where each of its joints takes it, so the
+// cluster is inside the box around where each joint it lists takes its rest box. A joint
+// the pose does not have leaves it at rest (`vg_skin_blend`).
+fn posed_cluster(cs: u32, c: VgCluster, extent: VgClusterBounds, ic: InstCtx) -> PosedCluster {
+    if ic.pose.joints == 0u || (c.flags & VG_CLUSTER_FLAG_SKINNED) == 0u {
+        return PosedCluster(bound_cluster(extent, ic.m, 0.0), ic.scale, true, ic.m);
+    }
+    let skin = vgd_skin(cs, c);
+    var out = PosedCluster(bound_sphere(vec3<f32>(0.0), 0.0), 0.0, skin.count == 1u, ic.m);
+    var lo = vec3<f32>(3.0e38);
+    var hi = vec3<f32>(-3.0e38);
+    // (A byte names a joint of the list.)
+    for (var i = 0u; i < min(skin.count, 256u); i++) {
+        let joint = vgd_skin_joint(skin, i);
+        var m = ic.m;
+        if joint < ic.pose.joints { m = m * vg_rows_matrix(vg_joint_rows(ic.pose.now, joint)); }
+        let b = bound_cluster(extent, m, 0.0);
+        out.stretch = max(out.stretch, vg_model_stretch(m));
+        if out.rigid {
+            out.bound = b;
+            out.m = m;
+            return out;
+        }
+        let half = abs(b.x) + abs(b.y) + abs(b.z);
+        lo = min(lo, b.c - half);
+        hi = max(hi, b.c + half);
+    }
+    out.bound = bound_aabb(lo, hi);
+    return out;
 }
 
 fn try_cluster(inst: u32, cs: u32, ic: InstCtx) {
@@ -1168,8 +1243,9 @@ fn try_cluster(inst: u32, cs: u32, ic: InstCtx) {
     let c = vg_load_cluster(cs >> VG_PAGE_CLUSTER_SHIFT, cs & VG_PAGE_CLUSTER_MASK);
     // Where its error is projected: its group's sphere, several times larger
     // than the cluster, whose own box answers everything after the cut.
-    let cw = (ic.m * vec4<f32>(c.sphere.xyz, 1.0)).xyz;
-    let rw = c.sphere.w * ic.scale;
+    let sphere = error_sphere(ic, c.sphere);
+    let cw = sphere.xyz;
+    let rw = sphere.w;
     let s_px = proj_err(c.self_error * (ic.err_scale * ic.scale), cw, rw);
 
     // The cut: a cluster is drawn when its parent group is refined (the parent
@@ -1206,6 +1282,7 @@ fn try_cluster(inst: u32, cs: u32, ic: InstCtx) {
     }
     var draw = !self_refined || !kids_resident;
     let forced = forced_level_of(ic.flags);
+    let coarser = self_refined && forced == 0u;
     var fade = VGC_FADE_ALL;
     if params.level_fade > 0.0 && forced == 0u {
         // The finer side's share of this cluster's own group, and of the group that replaces it.
@@ -1236,8 +1313,24 @@ fn try_cluster(inst: u32, cs: u32, ic: InstCtx) {
     // (A composed cluster is first asked whether any of its parts is drawn.)
     if !composed && unseen_last_frame(cluster_key(ic.key, job, c)) && defer_job(job) { return; }
     let extent = vg_load_cluster_bounds(cs >> VG_PAGE_CLUSTER_SHIFT, cs & VG_PAGE_CLUSTER_MASK);
-    var b = bound_cluster(extent, ic.m, 0.0);
+    var b: VgBound;
     var edge = extent.max_edge * ic.scale;
+    // The longest a triangle edge can be: what a software kernel must be safe with.
+    var longest = 0.0;
+    // What the normal cone turns with, and whether it does.
+    var turned = ic.m;
+    var has_cone = (ic.flags & VG_INST_CONE_CULL) != 0u;
+    if inst_skinned(ic.flags) {
+        let posed = posed_cluster(cs, c, extent, ic);
+        b = posed.bound;
+        turned = posed.m;
+        has_cone = has_cone && posed.rigid && cone_cull_allowed(turned);
+        // Joints that part stretch the edges between their vertices, up to across the cluster.
+        edge = extent.max_edge * posed.stretch;
+        if !posed.rigid { longest = 2.0 * bound_radius(b); }
+    } else {
+        b = bound_cluster(extent, ic.m, 0.0);
+    }
     var first: VgComposedPart;
     if composed {
         // A composed cluster holds parts of a bundle at one level, each thinned
@@ -1250,10 +1343,11 @@ fn try_cluster(inst: u32, cs: u32, ic: InstCtx) {
         b = bound_cluster(extent, ic.m, growth);
         edge += 2.0 * growth;
     }
+    longest = max(longest, edge);
 
     // `VGC_PLANT_ONLY`: the plant was tested whole, its pieces are not.
     let tested = !(VGC_PLANT_ONLY && composed);
-    if tested && (ic.flags & VG_INST_CONE_CULL) != 0u {
+    if tested && has_cone {
         let cone = unpack4x8snorm(c.cone);
         // cone.w = cos(half-angle of the normal cone); 1.0 disables.
         var two_sided = false;
@@ -1262,7 +1356,7 @@ fn try_cluster(inst: u32, cs: u32, ic: InstCtx) {
             two_sided = (section_material_flags(ic, c.counts_material >> 16u) & MATERIAL_FLAG_DOUBLE_SIDED) != 0u;
         }
         if cone.w < 0.9999 && !two_sided {
-            let axis = normalize((ic.m * vec4<f32>(cone.xyz, 0.0)).xyz);
+            let axis = normalize((turned * vec4<f32>(cone.xyz, 0.0)).xyz);
             let dv = b.c - cameras[0].position_near.xyz;
             let sin_a = sqrt(max(1.0 - cone.w * cone.w, 0.0));
             if dot(dv, axis) >= sin_a * length(dv) + bound_radius(b) {
@@ -1298,22 +1392,84 @@ fn try_cluster(inst: u32, cs: u32, ic: InstCtx) {
     var surface = 0u;
     if (params.flags & VGC_FLAG_MASKED) != 0u {
         surface = section_material_flags(ic, c.counts_material >> 16u);
+        // Volume cells are drawn by the cut-out rasters, whatever their material.
+        if (c.flags & VG_CLUSTER_FLAG_CELLS) != 0u { surface |= MATERIAL_FLAG_ALPHA_TEST; }
     }
     let one_sided = (surface & (MATERIAL_FLAG_ALPHA_TEST | MATERIAL_FLAG_DOUBLE_SIDED)) == 0u;
     let limit = select(params.sw_edge_masked_px, params.sw_edge_px, one_sided);
-    let bin = surface_bin(choose_bin(triangles, ic, b, edge, limit, job_key(ic.key, job)), triangles, surface);
+    let bin = surface_bin(choose_bin(triangles, ic, b, edge, longest, limit, job_key(ic.key, job)), triangles, surface);
+    if coarser { statx_add(VGC_STATX_COARSER); }
     emit_cluster(inst, cs, bin, triangles, bound_px(b), fade);
 }
 
 // Whether the group `c` was simplified into is refined: `c` is too fine to be
 // replaced by its parent.
 fn parent_refines(c: VgCluster, ic: InstCtx) -> bool {
-    let pw = (ic.m * vec4<f32>(c.parent_sphere.xyz, 1.0)).xyz;
-    let prw = c.parent_sphere.w * ic.scale;
+    let sphere = error_sphere(ic, c.parent_sphere);
+    let pw = sphere.xyz;
+    let prw = sphere.w;
     let p_px = proj_err(c.parent_error * (ic.err_scale * ic.scale), pw, prw);
     var scale_p = 1.0;
     if p_px > ic.tau * params.tau_hold { scale_p = tile_scale(pw, prw); }
     return group_refines(ic.key, c.parent_sphere, c.parent_error, p_px, ic.tau * scale_p);
+}
+
+// The largest valve scale a cluster inside `b` can have (`tile_scale` of its own
+// sphere, whose disc is inside b's rectangle). Not looked up where the rectangle
+// is wider than two of the widest footprints the valve reads: the most it can be.
+fn tile_scale_within(b: VgBound) -> f32 {
+    if params.tile_limit <= 0.0 || params.tiles_x == 0u || params.tiles_y == 0u { return 1.0; }
+    let rect = bound_px(b);
+    let size = rect.zw - rect.xy;
+    if !all(size >= vec2<f32>(0.0)) || any(size > vec2<f32>(2.0 * TILE_MAX_PX)) { return VGC_TILE_SCALE_MAX; }
+    // A footprint counts as a pixel at least, half of it past the disc's centre.
+    let last = vec2<i32>(i32(params.tiles_x) - 1, i32(params.tiles_y) - 1);
+    let lo = clamp(vec2<i32>(floor((rect.xy - 0.5) / f32(VGC_TILE))), vec2<i32>(0), last);
+    let hi = clamp(vec2<i32>(floor((rect.zw + 0.5) / f32(VGC_TILE))), vec2<i32>(0), last);
+    var g = 1.0;
+    for (var y = lo.y; y <= hi.y; y++) {
+        for (var x = lo.x; x <= hi.x; x++) {
+            g = max(g, tile_scale_of(u32(y) * params.tiles_x + u32(x)));
+        }
+    }
+    return g;
+}
+
+fn finer_page(g: ptr<function, VgGroupRef>, i: u32) -> u32 {
+    return ((*g).finer_pages[i >> 1u] >> (16u * (i & 1u))) & 0xffffu;
+}
+
+// Whether every cluster of group `gref` is refined and all of what they were
+// simplified from is resident: `try_cluster` would draw none. `c` is one of them:
+// they share the parent's sphere, which holds their own, so each has at least
+// `min_self_error` as seen from its far side. In a level's cross-fade they still
+// draw some pixels, up to the end of the band. Asks for the finer pages as the
+// clusters would.
+fn group_too_coarse(gref: VgGroupRef, c: VgCluster, ic: InstCtx) -> bool {
+    // (Root clusters share no sphere.)
+    if !(gref.min_self_error > 0.0) || c.parent_error >= INF_ERR { return false; }
+    let err = gref.min_self_error * (ic.err_scale * ic.scale);
+    let sphere = error_sphere(ic, c.parent_sphere);
+    let b = bound_sphere(sphere.xyz, sphere.w);
+    let px = proj_err(err, b.c, -b.r);
+    if !(px > ic.tau) { return false; }
+    let tau = ic.tau * tile_scale_within(b);
+    if !(px > tau * (1.0 + params.level_fade)) { return false; }
+    var g = gref;
+    let base = vg_page_base(ic.asset);
+    for (var i = 0u; i < 2u * VG_FINER_PAGE_WORDS; i++) {
+        let page = finer_page(&g, i);
+        if page == VG_NO_FINER_PAGE { break; }
+        if !vg_page_resident(base + page) { return false; }
+    }
+    let asks = may_ask_within(b, ic);
+    let ratio = proj_err(err, b.c, b.r) / tau;
+    for (var i = 0u; i < 2u * VG_FINER_PAGE_WORDS; i++) {
+        let page = finer_page(&g, i);
+        if page == VG_NO_FINER_PAGE { break; }
+        if asks { vg_want_page(base + page, ratio); } else { vg_leave_page_out(base + page); }
+    }
+    return true;
 }
 
 // `gidx` is an asset-local group-ref index.
@@ -1334,7 +1490,15 @@ fn do_group(inst: u32, gidx: u32, ic: InstCtx, ratio: f32) {
     // is drawn and none becomes a job. (Root clusters have an infinite parent
     // error and spheres of their own: always refined.) A forced level draws
     // whatever the errors say.
-    if forced_level_of(ic.flags) == 0u && !parent_refines(vg_load_cluster(slot, first), ic) { return; }
+    // Where every cluster is itself refined, none is drawn either.
+    if forced_level_of(ic.flags) == 0u {
+        let c = vg_load_cluster(slot, first);
+        if !parent_refines(c, ic) { return; }
+        if group_too_coarse(g, c, ic) {
+            stat_add(VGC_STAT_CULLED_SSE);
+            return;
+        }
+    }
     // Each cluster becomes its own job on the workgroup stack, so the 64
     // threads of the next wave test 64 clusters instead of this thread looping
     // over the group while the other 63 wait at the wave's barrier. The group
@@ -1413,8 +1577,8 @@ fn root_leaf_ok(inst_ctx: InstCtx, leaf1: u32) -> bool {
     let k = inst_ctx.err_scale * inst_ctx.scale;
     for (var i = 0u; i < count; i++) {
         let c = vg_load_cluster(slot, first + i);
-        let cw = (inst_ctx.m * vec4<f32>(c.sphere.xyz, 1.0)).xyz;
-        if proj_err(c.self_error * k, cw, c.sphere.w * inst_ctx.scale) > inst_ctx.tau * params.tau_hold { return false; }
+        let sphere = error_sphere(inst_ctx, c.sphere);
+        if proj_err(c.self_error * k, sphere.xyz, sphere.w) > inst_ctx.tau * params.tau_hold { return false; }
     }
     return true;
 }
@@ -1552,8 +1716,9 @@ fn job_instance(job: vec2<u32>) {
 
     let bound = instance_bound(root);
     if bound.w >= 0.0 {
-        var cw = (ic.m * vec4<f32>(bound.xyz, 1.0)).xyz;
-        var rw = bound.w * ic.scale;
+        let sphere = error_sphere(ic, bound);
+        var cw = sphere.xyz;
+        var rw = sphere.w;
         if VGC_PLANT_ONLY && composed && b[3] > 0.0 {
             // The plant's sphere (its row's bounds): grown to hold the plant's box (radius and half
             // height both at the sphere's radius) and what the thinning may enlarge its parts by.
@@ -1562,7 +1727,7 @@ fn job_instance(job: vec2<u32>) {
             rw = rw + PLANT_GROWTH_PX / max(proj_err(1.0, cw, rw), 1.0e-6);
         }
         var whole: VgBound;
-        if composed {
+        if composed || inst_skinned(ic.flags) {
             whole = bound_sphere(cw, rw);
         } else {
             whole = instance_box(root, ic.m);
@@ -1610,8 +1775,9 @@ fn job_asset_item(job: vec2<u32>) {
     let child = vg_nodes[parent].children[slot];
     if child == VG_NODE_INVALID { return; }
     let sph = vg_nodes[parent].spheres[slot];
-    let cw = (ic.m * vec4<f32>(sph.xyz, 1.0)).xyz;
-    let rw = sph.w * ic.scale;
+    let sphere = error_sphere(ic, sph);
+    let cw = sphere.xyz;
+    let rw = sphere.w;
     // Enter only while something below may still need drawing, against the
     // smallest threshold a group below may be held at (hysteresis).
     let mpe = vg_nodes[parent].max_parent_error[slot];
@@ -1624,7 +1790,9 @@ fn job_asset_item(job: vec2<u32>) {
         stat_add(VGC_STAT_CULLED_SSE);
         return;
     }
-    if !(VGC_PLANT_ONLY && (ic.flags & VG_INST_COMPOSED) != 0u) {
+    // (A node's box is that of the rest pose: a skinned instance's job tested the whole of
+    // it, and its clusters are tested as its pose has them.)
+    if !(VGC_PLANT_ONLY && (ic.flags & VG_INST_COMPOSED) != 0u) && !inst_skinned(ic.flags) {
         // The parts of a composed instance are enlarged by an amount only its
         // clusters know, so there the sphere, much the larger, stands in.
         var bound: VgBound;

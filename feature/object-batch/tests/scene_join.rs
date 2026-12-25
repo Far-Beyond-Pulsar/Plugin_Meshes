@@ -687,6 +687,8 @@ fn unchanged_inputs_record_nothing_and_keep_the_outputs() {
     };
     let first = derive();
     assert!(first.recorded);
+    // What the first placed stands still from now on.
+    assert!(derive().recorded);
     let second = derive();
     assert!(!second.recorded, "same inputs: nothing to record");
     let generation = |output: &SceneDerivationOutput| {

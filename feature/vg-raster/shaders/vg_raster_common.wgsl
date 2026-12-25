@@ -81,6 +81,26 @@ fn vg_to_screen(clip: vec4<f32>, size: vec2<f32>) -> vec4<f32> {
     return v;
 }
 
+// The square of `reach` pixels each way around `at`, drawn whole (`VG_TRI_FLOAT`): every pixel
+// whose centre is in it, so that squares side by side share none.
+fn vg_cell_setup(at: vec4<f32>, reach: vec2<f32>, size: vec2<i32>) -> VgTriSetup {
+    var s = VgTriSetup();
+    let lo = at.xy - reach;
+    let hi = at.xy + reach;
+    if (at.w <= 0.0 || !(max(max(abs(lo.x), abs(hi.x)), max(abs(lo.y), abs(hi.y))) < VG_GUARD)) {
+        s.kind = VG_TRI_CLIPPED;
+        return s;
+    }
+    s.z0 = at.z;
+    s.px0 = max(i32(ceil(lo.x - 0.5)), 0);
+    s.py0 = max(i32(ceil(lo.y - 0.5)), 0);
+    s.px1 = min(i32(ceil(hi.x - 0.5)) - 1, size.x - 1);
+    s.py1 = min(i32(ceil(hi.y - 0.5)) - 1, size.y - 1);
+    if (s.px0 > s.px1 || s.py0 > s.py1) { return s; }
+    s.kind = select(VG_TRI_FLOAT, VG_TRI_OVERSIZE, s.px1 - s.px0 >= VG_SW_MAX_EXTENT || s.py1 - s.py0 >= VG_SW_MAX_EXTENT);
+    return s;
+}
+
 fn vg_tri_setup(va: vec4<f32>, vb: vec4<f32>, vc: vec4<f32>, size: vec2<i32>, cull_back: bool, mirrored: bool) -> VgTriSetup {
     var s = VgTriSetup();
     if (va.w <= 0.0 || vb.w <= 0.0 || vc.w <= 0.0) {
@@ -198,6 +218,8 @@ struct VgIntWalk {
     dx: vec3<i32>,  // per pixel in x
     dy: vec3<i32>,  // per pixel in y
     inv: f32,
+    // Pixels each edge takes to cross one unit of its value; 0 for a level edge.
+    cross: vec3<f32>,
 }
 
 // The walk of `s`; all zero for a triangle that is not VG_TRI_INT.
@@ -219,7 +241,31 @@ fn vg_int_walk_begin(s: VgTriSetup) -> VgIntWalk {
         s.x2 - s.x1, s.x0 - s.x2, s.x1 - s.x0,
     ) * (256 * sg);
     w.inv = 1.0 / f32(abs(s.a2));
+    w.cross = select(vec3<f32>(0.0), 1.0 / vec3<f32>(select(vec3<i32>(1), w.dx, w.dx != vec3<i32>(0))), w.dx != vec3<i32>(0));
     return w;
+}
+
+// A box this many pixels wide or less is walked whole: its misses cost less than
+// finding each row's span.
+const VG_SPAN_MIN: i32 = 4;
+// Pixels a span is widened by at each end, over what rounding can move it: an
+// edge's crossing within the box (VG_INT_EXTENT) is off by some 1e-4.
+const VG_SPAN_SLACK: f32 = 0.004;
+
+// The first and last pixel (x) of a row of the box that the triangle can cover,
+// where its edge values at px0 are `e`: each edge that rises along the row bounds
+// it below where it crosses zero, each that falls above. It only leaves out
+// pixels `vg_int_walk_cover` misses; what it keeps is still tested, so the
+// covered pixels are the same ones.
+fn vg_int_walk_span(s: VgTriSetup, w: VgIntWalk, e: vec3<i32>) -> vec2<i32> {
+    if (s.px1 - s.px0 < VG_SPAN_MIN) { return vec2<i32>(s.px0, s.px1); }
+    let width = f32(s.px1 - s.px0);
+    let at = -vec3<f32>(e) * w.cross;
+    let rise = select(vec3<f32>(0.0), ceil(at - VG_SPAN_SLACK), w.dx > vec3<i32>(0));
+    let fall = select(vec3<f32>(width), floor(at + VG_SPAN_SLACK), w.dx < vec3<i32>(0));
+    let first = clamp(max(rise.x, max(rise.y, rise.z)), 0.0, width + 1.0);
+    let last = clamp(min(fall.x, min(fall.y, fall.z)), -1.0, width);
+    return vec2<i32>(s.px0 + i32(first), s.px0 + i32(last));
 }
 
 // (l0, l1, l2, depth) at the pixel whose normalised edge values are `e`, depth < 0

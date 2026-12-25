@@ -188,14 +188,15 @@ pub use representation::{
 pub use rows::{
     RenderGroupRow, SkinCacheRow, SkinnedVertex, StaticObjectRow, CLASSIC_SUPPRESSED, MESH_INDICES,
     MESH_POOL_VERTICES, MESH_VERTICES, OBJECTS_MOVED, OBJECTS_STRUCTURE, RENDER_GROUPS,
-    SKELETAL_SKIN_VERTICES, SKIN_CACHE, SKIN_CACHE_ROWS, SKIN_VERTICES, STATIC_OBJECTS,
+    SKELETAL_SKIN_VERTICES, SKIN_CACHE, SKIN_CACHE_ROWS, SKIN_POSES, SKIN_VERTICES, STATIC_OBJECTS,
     STATIC_OBJECT_OWNERS, VG_INSTANCES, VG_INSTANCE_ROWS,
 };
 #[cfg(feature = "gpu")]
 pub use shadow_proxies::{
-    ShadowCasterSource, ShadowProxies, ShadowProxyBuffers, ShadowProxyDrawer, ShadowProxyFace,
-    ShadowProxyState, ShadowSourceFrame, ShadowSourceJob, ShadowSourceLists, TracedCasterSource,
-    TracedGather, TracedTree, MAX_SOURCE_FACES, SHADOW_PROXY_RULE_SNIPPET, TRACED_COUNT_TREES,
+    ClusterCasterDrawer, ClusterCasterFace, ClusterCasterFrame, ShadowCasterSource, ShadowProxies,
+    ShadowProxyBuffers, ShadowProxyDrawer, ShadowProxyFace, ShadowProxyState, ShadowSourceFrame,
+    ShadowSourceJob, ShadowSourceLists, TracedCasterSource, TracedGather, TracedTree,
+    MAX_SOURCE_FACES, SHADOW_PAGES_SNIPPET, SHADOW_PROXY_RULE_SNIPPET, TRACED_COUNT_TREES,
     TRACED_DISPATCH_WORDS, TRACED_GRID_SPAN, TRACED_MAX_RADIUS, TRACED_PLACED,
     TRACED_SHADOWS_SNIPPET, TRACED_SLOTS, TRACED_TREE_BYTES,
 };

@@ -92,6 +92,7 @@
 //!   overflow drops entries and counts them in `stats[stat::BIN_OVERFLOW]`.
 
 pub mod abi;
+pub mod depth;
 pub mod graph;
 mod pass;
 mod probe;

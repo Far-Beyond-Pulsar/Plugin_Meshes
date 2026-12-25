@@ -6,6 +6,12 @@ pub const BINDINGS: &str = include_str!("../shaders/vg_bindings.wgsl");
 /// THE position/index/attribute decode, shared by every VG pass
 /// (`helio_vg_format::DECODE_WGSL`).
 pub const DECODE: &str = helio_vg_format::DECODE_WGSL;
+/// A skinned instance's vertices ([`helio_vg_format::skin`]), after [`DECODE`].
+pub const SKIN: &str = helio_vg_format::skin::WGSL;
+/// Volume cells ([`helio_vg_format::GpuCluster::FLAG_CELLS`]), and how the cut-out rasters draw
+/// one: every cluster of them is in their bins (`vg_cull.wgsl`).
+pub const CELLS: &str = helio_vg_format::CELLS_WGSL;
+pub const CELL_PLACE: &str = include_str!("../shaders/vg_cell_place.wgsl");
 pub const RASTER_COMMON: &str = include_str!("../shaders/vg_raster_common.wgsl");
 pub const HW_RASTER: &str = include_str!("../shaders/vg_hw_raster.wgsl");
 pub const SW_RASTER: &str = include_str!("../shaders/vg_sw_raster.wgsl");
@@ -14,6 +20,8 @@ pub const SW_BIN: &str = include_str!("../shaders/vg_sw_bin.wgsl");
 pub const TILE_RASTER: &str = include_str!("../shaders/vg_tile_raster.wgsl");
 /// Alpha-masked Tier 1 (`vs_masked`, `fs_masked`).
 pub const HW_RASTER_MASKED: &str = include_str!("../shaders/vg_hw_raster_masked.wgsl");
+/// The cut-out test of a depth map (`fs_depth_masked`), after [`HW_RASTER_MASKED`].
+pub const DEPTH_MASKED: &str = include_str!("../shaders/vg_depth_masked.wgsl");
 /// Alpha-masked Tier 2, 64-bit atomic kernel (`sw_raster_masked_main`).
 pub const SW_RASTER_MASKED: &str = include_str!("../shaders/vg_sw_raster_masked.wgsl");
 /// A composed cluster's part placements, computed once a part in workgroup memory (the kernels
@@ -73,14 +81,17 @@ pub fn scene_bindings() -> String {
             // The two words of a composed row, in `VgObject::rest` (the row's words from 20).
             "row.rest[VG_COMPOSED_ROW_PARTS_WORD - 20u]",
             "row.rest[VG_COMPOSED_ROW_RANK_WORD - 20u]",
+            "row.head[0]",
         ),
         helio_vg_format::composed::wgsl()
     )
 }
 
-/// Group 0 bindings 1 (page pool) and 2 (asset quant) read by [`DECODE`].
+/// Group 0 bindings 1 (page pool) and 2 (asset quant) read by [`DECODE`], and 10 (the
+/// poses) read by [`SKIN`].
 pub fn decode_bindings() -> String {
     helio_vg_format::decode_bindings_wgsl(0, 1, 2)
+        + &helio_vg_format::skin::poses_binding_wgsl(0, 10)
 }
 
 fn join(parts: &[&str]) -> String {
@@ -90,7 +101,7 @@ fn join(parts: &[&str]) -> String {
 fn scene(extra: &[&str], clip: bool) -> String {
     let db = decode_bindings();
     let sb = scene_bindings();
-    let mut parts: Vec<&str> = vec![FORMAT, &sb, &db, DECODE, chain_clip(clip)];
+    let mut parts: Vec<&str> = vec![FORMAT, &sb, &db, DECODE, SKIN, chain_clip(clip)];
     parts.extend_from_slice(extra);
     join(&parts)
 }
@@ -125,6 +136,9 @@ pub fn hw_masked_source(binding: helio_mats::MaterialBindingConfig, clip: bool) 
             &sb,
             &db,
             DECODE,
+            SKIN,
+            CELLS,
+            CELL_PLACE,
             chain_clip(clip),
             &alpha,
             helio_mats::vg_alpha::WGSL,
@@ -132,6 +146,10 @@ pub fn hw_masked_source(binding: helio_mats::MaterialBindingConfig, clip: bool) 
             &file("vg_hw_raster_masked.wgsl", HW_RASTER_MASKED)
         ])
     )
+}
+/// [`hw_masked_source`] with the fragment stage of a depth map ([`crate::depth`]).
+pub fn depth_masked_source(binding: helio_mats::MaterialBindingConfig) -> String {
+    hw_masked_source(binding, false) + &file("vg_depth_masked.wgsl", DEPTH_MASKED)
 }
 /// Tier 2 masked module (64-bit atomics); the alpha bindings are group 2 starting at binding 0.
 pub fn sw_masked_source(binding: helio_mats::MaterialBindingConfig, clip: bool) -> String {
@@ -146,6 +164,9 @@ pub fn sw_masked_source(binding: helio_mats::MaterialBindingConfig, clip: bool) 
             &sb,
             &db,
             DECODE,
+            SKIN,
+            CELLS,
+            CELL_PLACE,
             chain_clip(clip),
             RASTER_COMMON,
             CLUSTER_PLACE,
@@ -168,7 +189,11 @@ pub fn all_sources() -> Vec<(&'static str, String)> {
         mode: helio_mats::MaterialBindingMode::Expanded,
         max_textures: 11,
     };
-    let mut sources = vec![("vg_sw_bin", sw_bin_source())];
+    let mut sources = vec![
+        ("vg_sw_bin", sw_bin_source()),
+        ("vg_depth_masked (bindless)", depth_masked_source(bindless)),
+        ("vg_depth_masked (expanded)", depth_masked_source(expanded)),
+    ];
     for (clip, suffix) in [(false, ""), (true, " (chain clip)")] {
         let label =
             |name: &str| -> &'static str { Box::leak(format!("{name}{suffix}").into_boxed_str()) };

@@ -585,23 +585,45 @@ pub fn full_tris(m: &RawMesh) -> Vec<[Vert; 3]> {
         .collect()
 }
 
-pub fn cut_tris(r: &VgeoReader, sel: &[SelectedCluster]) -> Vec<[Vert; 3]> {
-    let mut out = Vec::new();
-    for s in sel {
-        let d = r.decode(s).unwrap();
-        let stride = helio_vg_format::ATTR_STRIDE as usize;
-        let vert = |i: u8| {
-            let a = VertexAttr::decode(&d.attributes[i as usize * stride..]).unwrap();
-            Vert {
-                p: d.positions[i as usize],
-                n: a.normal,
-            }
-        };
-        for t in &d.tris {
-            out.push([vert(t[0]), vert(t[1]), vert(t[2])]);
-        }
+/// What a cluster draws seen from `cam`: its triangles, or its cells as squares that face the
+/// view, as large as the share they cover.
+fn cluster_tris(r: &VgeoReader, s: &SelectedCluster, cam: &Cam) -> Vec<[Vert; 3]> {
+    let d = r.decode(s).unwrap();
+    let record = |i: u8| &d.attributes[i as usize * helio_vg_format::ATTR_STRIDE as usize..];
+    let vert = |i: u8| Vert {
+        p: d.positions[i as usize],
+        n: VertexAttr::decode(record(i)).unwrap().normal,
+    };
+    let size = s.cluster.cell_size();
+    if size == 0.0 {
+        return d.tris.iter().map(|t| t.map(vert)).collect();
     }
-    out
+    let right = norm3(cross3(cam.forward(), [0.0, 1.0, 0.0]));
+    let up = cross3(right, cam.forward());
+    d.tris
+        .iter()
+        .flat_map(|t| {
+            let (cell, half) = (
+                vert(t[0]),
+                0.5 * size * helio_vg_format::cell_cover(record(t[0])).sqrt(),
+            );
+            let corner = |x: f32, y: f32| Vert {
+                p: [0, 1, 2].map(|k| cell.p[k] + half * (x * right[k] + y * up[k])),
+                n: cell.n,
+            };
+            let [a, b, c, d] = [
+                corner(-1.0, -1.0),
+                corner(1.0, -1.0),
+                corner(1.0, 1.0),
+                corner(-1.0, 1.0),
+            ];
+            [[a, b, c], [a, c, d]]
+        })
+        .collect()
+}
+
+pub fn cut_tris(r: &VgeoReader, sel: &[SelectedCluster], cam: &Cam) -> Vec<[Vert; 3]> {
+    sel.iter().flat_map(|s| cluster_tris(r, s, cam)).collect()
 }
 
 /// Heat ramp (dark blue, cyan, green, yellow, red) of `t` in 0..1.
@@ -622,13 +644,13 @@ fn ramp(t: f32) -> V3 {
 fn cut_tris_colored(
     r: &VgeoReader,
     sel: &[SelectedCluster],
+    cam: &Cam,
     colour: &dyn Fn(&SelectedCluster, [V3; 3]) -> V3,
 ) -> Vec<[Vert; 3]> {
     let mut out = Vec::new();
     for s in sel {
-        let d = r.decode(s).unwrap();
-        for t in &d.tris {
-            let p = [0, 1, 2].map(|k| d.positions[t[k] as usize]);
+        for t in cluster_tris(r, s, cam) {
+            let p = t.map(|v| v.p);
             let c = colour(s, p);
             let n = [c[0] * 2.0 - 1.0, c[1] * 2.0 - 1.0, c[2] * 2.0 - 1.0];
             out.push(p.map(|p| Vert { p, n }));
@@ -662,10 +684,10 @@ fn debug_sheets(
             ((x >> 24) & 255) as f32 / 255.0 * 0.8 + 0.1,
         ]
     };
-    let clusters = cut_tris_colored(r, sel, &|s, _| {
+    let clusters = cut_tris_colored(r, sel, cam, &|s, _| {
         hash(s.page_id.wrapping_mul(7919) ^ s.cluster_index)
     });
-    let error = cut_tris_colored(r, sel, &|s, _| {
+    let error = cut_tris_colored(r, sel, cam, &|s, _| {
         let px = s.cluster.self_error * scale
             / dist([
                 s.cluster.sphere[0],
@@ -674,7 +696,7 @@ fn debug_sheets(
             ]);
         ramp((px.max(1e-4).log2() + 6.0) / 8.0)
     });
-    let size = cut_tris_colored(r, sel, &|_, p| {
+    let size = cut_tris_colored(r, sel, cam, &|_, p| {
         let e1 = sub3(p[1], p[0]);
         let e2 = sub3(p[2], p[0]);
         let c = cross3(e1, e2);
@@ -809,7 +831,7 @@ pub fn cpu_ab(
         content_id: [1, 2],
         resident_levels: 2,
     };
-    let bytes = build_vgeo_observed(&mesh.input(), &options, keep, &mut |_| {}).unwrap();
+    let bytes = build_vgeo_observed(&mesh.input(), None, &options, keep, &mut |_| {}).unwrap();
     let r = VgeoReader::parse(&bytes).unwrap();
     let (c, rad) = mesh.bounds();
     let full = full_tris(mesh);
@@ -832,7 +854,7 @@ pub fn cpu_ab(
                 },
             )
             .unwrap();
-        let tris = cut_tris(&r, &sel);
+        let tris = cut_tris(&r, &sel, &cam);
         let (a, b) = rayon::join(
             || raster(&tris, &cam, w, height, 2),
             || raster(&full, &cam, w, height, 2),
@@ -1223,25 +1245,27 @@ fn synthetic_shapes_keep_silhouette_and_simplify() {
             mid_ratio
         );
     }
-    let canopy = leaf_fan(4000, 1.0, 0.08, 7);
-    let rows = cpu_ab("leaf_fan", &canopy, 384, None);
-    for cam in ["near_a", "near_b", "mid_a", "mid_b"] {
-        let r = row(&rows, cam);
-        assert!(r.2.iou >= 0.999, "leaf_fan {cam}: IoU {}", r.2.iou);
-        assert!(
-            r.2.area_ratio > 0.99 && r.2.area_ratio < 1.01,
-            "leaf_fan {cam}: area {}",
-            r.2.area_ratio
-        );
+    // The far canopy is some eighty pixels, a few of which are a tenth of the overlap, so what it
+    // keeps there is the mean of several.
+    let seeds = [7, 8, 9, 10, 11, 12, 13, 14];
+    let mut far = [0.0; 2];
+    for seed in seeds {
+        let rows = cpu_ab("leaf_fan", &leaf_fan(4000, 1.0, 0.08, seed), 384, None);
+        for cam in ["near_a", "near_b", "mid_a", "mid_b"] {
+            let r = row(&rows, cam);
+            assert!(r.2.iou >= 0.999, "leaf_fan {seed} {cam}: IoU {}", r.2.iou);
+            assert!(
+                r.2.area_ratio > 0.99 && r.2.area_ratio < 1.01,
+                "leaf_fan {seed} {cam}: area {}",
+                r.2.area_ratio
+            );
+        }
+        for (sum, cam) in far.iter_mut().zip(["far_a", "vfar_a"]) {
+            *sum += row(&rows, cam).2.iou / seeds.len() as f64;
+        }
     }
     // Where a canopy drops below a few pixels per leaf it keeps most of its coverage.
-    for cam in ["far_a", "vfar_a"] {
-        assert!(
-            row(&rows, cam).2.iou >= 0.8,
-            "leaf_fan {cam} IoU {}",
-            row(&rows, cam).2.iou
-        );
-    }
+    assert!(far[0] >= 0.9 && far[1] >= 0.83, "leaf_fan far IoU {far:?}");
 }
 
 // ── part grouping ────────────────────────────────────────────────────────────────────────────
@@ -1589,7 +1613,7 @@ fn cpu_ladder_real_meshes() {
             resident_levels: 2,
         };
         let started = std::time::Instant::now();
-        let bytes = build_vgeo_observed(&mesh.input(), &options, keep, &mut |_| {}).unwrap();
+        let bytes = build_vgeo_observed(&mesh.input(), None, &options, keep, &mut |_| {}).unwrap();
         let took = started.elapsed().as_secs_f32();
         let r = VgeoReader::parse(&bytes).unwrap();
         let (c, rad) = mesh.bounds();

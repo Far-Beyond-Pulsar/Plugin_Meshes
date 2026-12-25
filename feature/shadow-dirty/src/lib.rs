@@ -143,6 +143,7 @@ impl ShadowDirtyPass {
                 helio_mesh_api::SKINNING_SNIPPET,
                 helio_mesh_api::SKIN_REACH_SNIPPET,
                 helio_mesh_api::FRUSTUM_SNIPPET,
+                helio_mesh_api::SHADOW_PAGES_SNIPPET,
                 helio_frame_api::rays::stream::SNIPPET,
             ],
         );
@@ -669,6 +670,7 @@ mod tests {
                 helio_mesh_api::SKINNING_SNIPPET,
                 helio_mesh_api::SKIN_REACH_SNIPPET,
                 helio_mesh_api::FRUSTUM_SNIPPET,
+                helio_mesh_api::SHADOW_PAGES_SNIPPET,
                 helio_frame_api::rays::stream::SNIPPET,
             ],
         );

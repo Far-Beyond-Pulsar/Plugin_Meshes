@@ -260,7 +260,7 @@ pub fn build_proxy(
             // Shared vertices decode bit-identically across clusters
             // (asset-global lattice); a seam's two sides differ in what they
             // carry and stay apart.
-            let mut map = [0u32; 128];
+            let mut map = vec![0u32; d.positions.len()];
             for (v, (p, q)) in d.positions.iter().zip(&d.lattice).enumerate() {
                 let record = d.records.get(v).copied().unwrap_or_default();
                 let next = positions.len() as u32;
@@ -652,7 +652,7 @@ fn bounding_sphere(points: &[[f32; 3]]) -> [f32; 4] {
     [c[0], c[1], c[2], r2.sqrt()]
 }
 
-/// One cluster, decoded.
+/// One cluster, decoded: volume cells as the leaves they stand for ([`cell_leaf`]).
 struct Decoded {
     positions: Vec<[f32; 3]>,
     lattice: Vec<[u32; 3]>,
@@ -660,12 +660,67 @@ struct Decoded {
     /// rest zero) for [`ProxyVertexData::Uv0`], whole for
     /// [`ProxyVertexData::Records`].
     records: Vec<[u8; ATTR_STRIDE as usize]>,
-    tris: Vec<[u8; 3]>,
+    tris: Vec<[u32; 3]>,
 }
 
 /// The uv0 of an attribute record (`helio_vg_format::VertexAttr`).
 fn uv0(record: &[u8; ATTR_STRIDE as usize]) -> [f32; 2] {
     VertexAttr::decode(record).map_or([0.0; 2], |a| a.uv0)
+}
+
+/// What a proxy vertex keeps of the record `bytes`.
+fn carried(
+    bytes: [u8; ATTR_STRIDE as usize],
+    vertices: ProxyVertexData,
+) -> [u8; ATTR_STRIDE as usize] {
+    match vertices {
+        ProxyVertexData::Records => bytes,
+        // The uv0 alone (bytes 8..12 of a `VertexAttr` record), so vertices still weld across
+        // normal seams.
+        _ => {
+            let mut kept = [0u8; ATTR_STRIDE as usize];
+            kept[8..12].copy_from_slice(&bytes[8..12]);
+            kept
+        }
+    }
+}
+
+/// A cluster of volume cells at `cells` as a leaf each: nothing that reads a stand-in turns
+/// squares to the view.
+fn decode_cells(
+    c: &GpuCluster,
+    quant: &GpuAssetQuant,
+    vertices: ProxyVertexData,
+    cells: &[[f32; 3]],
+    record: impl Fn(usize) -> Result<[u8; ATTR_STRIDE as usize], String>,
+) -> Result<Decoded, String> {
+    let (size, uv_density) = (c.cell_size(), c.cell_uv_density());
+    let mut out = Decoded {
+        positions: Vec::with_capacity(cells.len() * 3),
+        lattice: Vec::with_capacity(cells.len() * 3),
+        records: Vec::new(),
+        tris: Vec::with_capacity(cells.len()),
+    };
+    for (v, &at) in cells.iter().enumerate() {
+        let bytes = record(v)?;
+        let attr = VertexAttr::decode(&bytes).expect("a whole record");
+        let first = out.positions.len() as u32;
+        for (corner, attr) in cell_leaf(at, &attr, cell_cover(&bytes), size, uv_density) {
+            // On the asset's lattice like every vertex.
+            let q: [u32; 3] = std::array::from_fn(|a| {
+                ((corner[a] - quant.origin[a]) / quant.step)
+                    .round()
+                    .max(0.0) as u32
+            });
+            out.lattice.push(q);
+            out.positions.push(dequantize(q, quant));
+            if vertices != ProxyVertexData::Positions {
+                out.records.push(carried(attr.encode(), vertices));
+            }
+        }
+        out.tris.push([first, first + 1, first + 2]);
+    }
+    Ok(out)
 }
 
 /// CPU decode of one cluster's positions (lattice + dequantized), its
@@ -725,27 +780,27 @@ fn decode_cluster(
     let raw = page
         .get(io..io + nt * 3)
         .ok_or_else(|| "proxy: index stream out of range".to_string())?;
-    let tris: Vec<[u8; 3]> = raw.chunks_exact(3).map(|t| [t[0], t[1], t[2]]).collect();
+    let tris: Vec<[u32; 3]> = raw
+        .chunks_exact(3)
+        .map(|t| [t[0], t[1], t[2]].map(u32::from))
+        .collect();
     if tris.iter().flatten().any(|&i| i as usize >= nv) {
         return Err("proxy: triangle index out of range".into());
     }
+    let attributes = word(4)? as usize;
+    let record = |v: usize| -> Result<[u8; ATTR_STRIDE as usize], String> {
+        let at = attributes + v * ATTR_STRIDE as usize;
+        page.get(at..at + ATTR_STRIDE as usize)
+            .map(|b| b.try_into().expect("a record's bytes"))
+            .ok_or_else(|| "proxy: attribute stream out of range".to_string())
+    };
+    if c.flags & GpuCluster::FLAG_CELLS != 0 {
+        return decode_cells(c, quant, vertices, &positions, record);
+    }
     let mut records = Vec::new();
     if vertices != ProxyVertexData::Positions {
-        let attributes = word(4)? as usize;
-        let stride = ATTR_STRIDE as usize;
         for v in 0..nv {
-            let at = attributes + v * stride;
-            let bytes = page
-                .get(at..at + stride)
-                .ok_or_else(|| "proxy: attribute stream out of range".to_string())?;
-            let mut record = [0u8; ATTR_STRIDE as usize];
-            match vertices {
-                // The uv0 alone (bytes 8..12 of a `VertexAttr` record), so
-                // vertices still weld across normal seams.
-                ProxyVertexData::Uv0 => record[8..12].copy_from_slice(&bytes[8..12]),
-                _ => record.copy_from_slice(bytes),
-            }
-            records.push(record);
+            records.push(carried(record(v)?, vertices));
         }
     }
     Ok(Decoded {

@@ -9,7 +9,7 @@ use helio_clade_format::thinning::Tuning;
 use helio_pass_vg_cull::reference::{RefInstance, RefView, cut_draws};
 use helio_vg_build::{ParseError, VgeoReader};
 use helio_vg_format::composed::{self, Columns, ComposedHeader, ComposedPart};
-use helio_vg_format::{ATTR_STRIDE, GpuCluster, GpuVgInstance, VertexAttr};
+use helio_vg_format::{ATTR_STRIDE, GpuCluster, GpuVgInstance, VertexAttr, cell_cover, cell_leaf};
 use meshes_component::clade_vg::{ComposedPlacement, ComposedPlant};
 use rayon::prelude::*;
 
@@ -21,7 +21,7 @@ const LEVEL_STEP: f32 = 0.5;
 struct Cluster {
     row: GpuCluster,
     verts: Vec<Vertex>,
-    tris: Vec<[u8; 3]>,
+    tris: Vec<[u32; 3]>,
     /// Per vertex: its part, from the cluster's first part row.
     parts: Vec<u8>,
 }
@@ -291,29 +291,34 @@ impl Asset {
             for (i, row) in page.clusters()?.into_iter().enumerate() {
                 let decoded = page.decode_cluster(i as u32)?;
                 let records = decoded.attributes.chunks_exact(ATTR_STRIDE as usize);
-                let verts = decoded
-                    .positions
-                    .iter()
-                    .zip(records)
-                    .map(|(&p, r)| {
-                        VertexAttr::decode(r).map_or(
-                            Vertex {
-                                p,
-                                ..Default::default()
-                            },
-                            |a| Vertex {
-                                p,
-                                n: a.normal,
-                                uv: a.uv0,
-                            },
-                        )
-                    })
-                    .collect();
+                let points = decoded.positions.iter().zip(records);
+                let (verts, tris) = if row.cell_size() > 0.0 {
+                    leaves_of(&row, points)
+                } else {
+                    let verts = points
+                        .map(|(&p, r)| {
+                            VertexAttr::decode(r).map_or(
+                                Vertex {
+                                    p,
+                                    ..Default::default()
+                                },
+                                |a| vertex(p, &a),
+                            )
+                        })
+                        .collect();
+                    (
+                        verts,
+                        decoded.tris.iter().map(|t| t.map(u32::from)).collect(),
+                    )
+                };
+                let mut parts = page.vertex_parts(i as u32)?;
+                // Cells are of a whole mesh, which has no parts.
+                parts.resize(verts.len(), 0);
                 clusters.push(Cluster {
                     row,
                     verts,
-                    tris: decoded.tris,
-                    parts: page.vertex_parts(i as u32)?,
+                    tris,
+                    parts,
                 });
             }
         }
@@ -414,10 +419,43 @@ impl Cluster {
             });
         }
         for t in self.tris.iter().filter(|t| !gone[t[0] as usize]) {
-            out.tris.push(t.map(|i| base + u32::from(i)));
+            out.tris.push(t.map(|i| base + i));
             out.tri_material.push(self.row.material_slot());
         }
     }
+}
+
+fn vertex(p: V3, a: &VertexAttr) -> Vertex {
+    Vertex {
+        p,
+        n: a.normal,
+        uv: a.uv0,
+    }
+}
+
+/// A cluster of volume cells as the leaves they stand for: this picture turns no squares to the view.
+fn leaves_of<'a>(
+    row: &GpuCluster,
+    cells: impl Iterator<Item = (&'a V3, &'a [u8])>,
+) -> (Vec<Vertex>, Vec<[u32; 3]>) {
+    let verts: Vec<Vertex> = cells
+        .filter_map(|(&at, record)| {
+            let (attr, cover) = (VertexAttr::decode(record)?, cell_cover(record));
+            Some(cell_leaf(
+                at,
+                &attr,
+                cover,
+                row.cell_size(),
+                row.cell_uv_density(),
+            ))
+        })
+        .flatten()
+        .map(|(p, a)| vertex(p, &a))
+        .collect();
+    let tris = (0..verts.len() as u32 / 3)
+        .map(|t| [3 * t, 3 * t + 1, 3 * t + 2])
+        .collect();
+    (verts, tris)
 }
 
 fn matrix(m: &[[f32; 4]; 3]) -> Columns {
@@ -435,4 +473,44 @@ pub fn fits(plant: &ComposedPlant, placements: &[(u32, [[f32; 4]; 3])]) -> bool 
         && plant.placements.iter().zip(placements).all(|(a, b)| {
             a.prototype == b.0 && (largest_scale(&a.transform) - largest_scale(&b.1)).abs() < 1e-3
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A cell has no triangle of its own (its three corners are one point), so a far plant drawn as stored
+    /// would be nothing: it shows a leaf as large as its cover, where it is.
+    #[test]
+    fn a_cluster_of_cells_shows_a_leaf_a_cell() {
+        let (size, cover) = (0.5, 0.5);
+        let row = GpuCluster {
+            flags: GpuCluster::cell_flags(size, 1.0),
+            ..Default::default()
+        };
+        let attr = VertexAttr {
+            normal: [0.0, 1.0, 0.0],
+            tangent: [1.0, 0.0, 0.0],
+            bitangent_sign: 1.0,
+            uv0: [0.25, 0.75],
+            uv1: [0.0; 2],
+        };
+        let record = helio_vg_format::cell_record(&attr, cover);
+        let cells = [[0.0, 0.0, 0.0], [4.0, 2.0, 1.0]];
+        let (verts, tris) = leaves_of(&row, cells.iter().map(|c| (c, &record[..])));
+        assert_eq!(tris, [[0, 1, 2], [3, 4, 5]]);
+        for (cell, t) in cells.iter().zip(&tris) {
+            let p = t.map(|v| verts[v as usize].p);
+            let edge = |a: V3, b: V3| [b[0] - a[0], b[2] - a[2]];
+            let (e, f) = (edge(p[0], p[1]), edge(p[0], p[2]));
+            // Flat across the normal, and seen from all around half its area is the cell's cover.
+            assert!(p.iter().all(|p| (p[1] - cell[1]).abs() < 0.01), "{p:?}");
+            let area = 0.5 * (e[0] * f[1] - e[1] * f[0]).abs();
+            let expected = 2.0 * cover * size * size;
+            assert!(
+                (area - expected).abs() < 0.02 * expected,
+                "{area} for {expected}"
+            );
+        }
+    }
 }
