@@ -27,16 +27,17 @@
 use std::sync::Arc;
 
 use glam::{Mat4, Vec3};
-use helio_core::CoordinateSpacesFrameData;
+use helio_core::frame_values::COORDINATE_SPACES;
+use helio_core::graph::ports::{Io, Port, PortDecl, Value};
 use helio_core::{
-    PassContext, RenderGraph, RenderPass, ResourceKey, ResourceRegistry, Result as HelioResult,
+    DescriptorContext, PassContext, PassIo, RenderGraph, RenderPass, Result as HelioResult,
 };
 use helio_mesh_api::{
     DrawIndexedIndirectArgs, GpuDrawCall, GpuInstanceData, INSTANCE_FLAG_ALWAYS_VISIBLE,
 };
-use helio_mesh_api::{IndirectDispatchArgs, ObjectBatchFrameData};
+use helio_mesh_api::{IndirectDispatchArgs, ObjectBatchFrameData, OBJECT_BATCH};
 use helio_pass_hiz::HiZBuildPass;
-use helio_pass_indirect_dispatch::IndirectDispatchFrameData;
+use helio_pass_indirect_dispatch::{IndirectDispatchFrameData, INDIRECT_DISPATCH};
 use helio_pass_occlusion_cull::OcclusionCullPass;
 use wgpu::util::DeviceExt;
 
@@ -49,21 +50,16 @@ const FRONT_DIST: f32 = 2.0;
 const BEHIND_DIST: f32 = 10.0;
 const RADIUS: f32 = 0.3;
 
-/// Publishes a hand-built `object_batch`/`indirect_dispatch`/
-/// `coordinate_spaces`/`depth_texture` every frame, standing in for
-/// `ObjectBatchPass`/`IndirectDispatchPass`/`GBufferPass`/`Renderer` so this
-/// test can drive `HiZBuildPass`/`OcclusionCullPass` without SceneDB.
+/// Publishes a hand-built object batch and dispatch every frame, standing in
+/// for `ObjectBatchPass`/`IndirectDispatchPass` so this test can drive
+/// `HiZBuildPass`/`OcclusionCullPass` without SceneDB. The depth is the one the
+/// test gives the graph, the coordinate spaces the host column.
 struct SceneInjectorPass {
-    instances: Arc<wgpu::Buffer>,
-    draw_calls: Arc<wgpu::Buffer>,
-    indirect: Arc<wgpu::Buffer>,
-    compacted_indices: Arc<wgpu::Buffer>,
-    coordinate_spaces: Arc<wgpu::Buffer>,
-    depth_texture: Arc<wgpu::Texture>,
-    /// `(draw_count, 1, 1)`: what `ObjectBatchPass` writes on the GPU.
-    group_dispatch: Arc<wgpu::Buffer>,
-    draw_count: u32,
-    instance_count: u32,
+    decls: Vec<PortDecl>,
+    batch_port: Port<Value<ObjectBatchFrameData>>,
+    dispatch_port: Port<Value<IndirectDispatchFrameData>>,
+    batch: ObjectBatchFrameData,
+    dispatch: IndirectDispatchFrameData,
 }
 
 impl RenderPass for SceneInjectorPass {
@@ -71,111 +67,25 @@ impl RenderPass for SceneInjectorPass {
         "SceneInjector"
     }
 
-    fn reads(&self) -> &'static [&'static str] {
-        &[]
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
-    fn writes(&self) -> &'static [&'static str] {
-        // "depth" isn't an actual registry key this pass writes (the real
-        // "depth_texture" typed resource is published in `publish` below,
-        // by name, and read directly via `ResourceRegistry::get` -- there is
-        // no scheduler-visible name for it). `HiZBuildPass` declares `reads:
-        // ["depth"]`, so declaring the same name here is what makes the
-        // scheduler put this pass in an earlier layer than `HiZBuildPass`
-        // instead of racing them in the same parallel layer (no other
-        // declared name links them, since "depth_texture" isn't one).
-        &[
-            "object_batch",
-            "indirect_dispatch",
-            helio_core::resource_keys::COORDINATE_SPACES,
-            helio_frame_api::gbuffer::DEPTH,
-        ]
+    fn publish(&self, ports: &mut PassIo<'_>) {
+        ports.publish(self.batch_port, self.batch.clone());
+        ports.publish(self.dispatch_port, self.dispatch.clone());
     }
 
     fn render_pass_descriptor<'a>(
         &'a self,
-        _target: &'a wgpu::TextureView,
-        _depth: &'a wgpu::TextureView,
-        _resources: &'a ResourceRegistry<'a>,
+        _ctx: &DescriptorContext<'a>,
+        _storage: &'a mut helio_core::RenderFrameStorage,
     ) -> Option<wgpu::RenderPassDescriptor<'a>> {
         None
     }
 
     fn execute(&mut self, _ctx: &mut PassContext) -> HelioResult<()> {
         Ok(())
-    }
-
-    fn publish<'a>(&self, frame: &mut ResourceRegistry<'a>) {
-        // SAFETY: every field here is owned (via `Arc`) by `self`, which the
-        // graph keeps alive for the pass's entire lifetime (many frames) --
-        // `'a` is always shorter than that. Same reasoning/pattern as
-        // `HiZBuildPass::publish`'s own transmute for its `Arc` fields.
-        let instances: &'a wgpu::Buffer = unsafe { std::mem::transmute(&*self.instances) };
-        let draw_calls: &'a wgpu::Buffer = unsafe { std::mem::transmute(&*self.draw_calls) };
-        let indirect: &'a wgpu::Buffer = unsafe { std::mem::transmute(&*self.indirect) };
-        let compacted_indices: &'a wgpu::Buffer =
-            unsafe { std::mem::transmute(&*self.compacted_indices) };
-        let coordinate_spaces: &'a wgpu::Buffer =
-            unsafe { std::mem::transmute(&*self.coordinate_spaces) };
-        let depth_texture: &'a wgpu::Texture = unsafe { std::mem::transmute(&*self.depth_texture) };
-        let group_dispatch: &'a wgpu::Buffer =
-            unsafe { std::mem::transmute(&*self.group_dispatch) };
-
-        frame.write(
-            ResourceKey::new("object_batch"),
-            ObjectBatchFrameData {
-                instances,
-                aabbs: instances, // unused by OcclusionCullPass; any valid buffer satisfies the type
-                draw_calls,
-                indirect,
-                group_capacity: self.draw_count,
-                group_dispatch: IndirectDispatchArgs {
-                    buffer: group_dispatch,
-                    offset: 0,
-                },
-                readback_draw_count: self.draw_count,
-                readback_instance_count: self.instance_count,
-                opaque_ranges: &[],
-                transparent_ranges: &[],
-                forward_ranges: &[],
-                opaque_ranges_gpu: indirect,
-                transparent_ranges_gpu: indirect,
-                forward_ranges_gpu: indirect,
-                range_counts_gpu: indirect,
-                draw_counts_gpu: indirect,
-                range_slot_capacity: 0,
-                shadow_static_indirect: indirect,
-                readback_shadow_static_draw_count: 0,
-                shadow_movable_indirect: indirect,
-                readback_shadow_movable_draw_count: 0,
-                shadow_transmissive_indirect: indirect,
-                readback_shadow_transmissive_draw_count: 0,
-                shadow_static_generation: 0,
-                draw_counts: None,
-            },
-            "SceneInjector",
-        );
-        frame.write(
-            ResourceKey::new("indirect_dispatch"),
-            IndirectDispatchFrameData {
-                indirect,
-                compacted_indices,
-            },
-            "SceneInjector",
-        );
-        frame.write(
-            helio_core::resource_keys::coordinate_spaces(),
-            CoordinateSpacesFrameData {
-                coordinate_spaces,
-                coordinate_spaces_prev: coordinate_spaces,
-            },
-            "SceneInjector",
-        );
-        frame.write(
-            ResourceKey::new("depth_texture"),
-            depth_texture,
-            "SceneInjector",
-        );
     }
 }
 
@@ -392,36 +302,72 @@ fn front_object_survives_behind_object_culled_always_visible_overrides() {
         }
         queue.submit(Some(encoder.finish()));
 
+        let group_dispatch = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Test Group Dispatch"),
+            contents: bytemuck::cast_slice(&[4u32, 1, 1]),
+            usage: wgpu::BufferUsages::INDIRECT,
+        });
+        let unused = (*indirect_buf).clone();
+        let batch = ObjectBatchFrameData {
+            instances: (*instances_buf).clone(),
+            // Unused by OcclusionCullPass; any valid buffer satisfies the type.
+            aabbs: (*instances_buf).clone(),
+            draw_calls: (*draw_calls_buf).clone(),
+            indirect: unused.clone(),
+            group_capacity: 4,
+            group_dispatch: IndirectDispatchArgs {
+                buffer: group_dispatch,
+                offset: 0,
+            },
+            readback_draw_count: 4,
+            readback_instance_count: 4,
+            opaque_ranges: Arc::from([]),
+            transparent_ranges: Arc::from([]),
+            forward_ranges: Arc::from([]),
+            opaque_ranges_gpu: unused.clone(),
+            transparent_ranges_gpu: unused.clone(),
+            forward_ranges_gpu: unused.clone(),
+            range_counts_gpu: unused.clone(),
+            draw_counts_gpu: unused.clone(),
+            range_slot_capacity: 0,
+            shadow_static_indirect: unused.clone(),
+            readback_shadow_static_draw_count: 0,
+            shadow_movable_indirect: unused.clone(),
+            readback_shadow_movable_draw_count: 0,
+            shadow_transmissive_indirect: unused.clone(),
+            readback_shadow_transmissive_draw_count: 0,
+            shadow_static_generation: 0,
+            draw_counts: None,
+        };
+        let mut io = Io::with_params(Vec::new());
+        let batch_port = io.publish("object_batch", OBJECT_BATCH);
+        let dispatch_port = io.publish("indirect_dispatch", INDIRECT_DISPATCH);
         let injector = SceneInjectorPass {
-            instances: instances_buf,
-            draw_calls: draw_calls_buf,
-            indirect: Arc::clone(&indirect_buf),
-            compacted_indices: compacted_indices_buf,
-            coordinate_spaces: coordinate_spaces_buf,
-            depth_texture,
-            group_dispatch: Arc::new(device.create_buffer_init(
-                &wgpu::util::BufferInitDescriptor {
-                    label: Some("Test Group Dispatch"),
-                    contents: bytemuck::cast_slice(&[4u32, 1, 1]),
-                    usage: wgpu::BufferUsages::INDIRECT,
-                },
-            )),
-            draw_count: 4,
-            instance_count: 4,
+            decls: io.into_ports(),
+            batch_port,
+            dispatch_port,
+            batch,
+            dispatch: IndirectDispatchFrameData {
+                indirect: unused,
+                compacted_indices: (*compacted_indices_buf).clone(),
+            },
         };
 
         let hiz_pass = HiZBuildPass::new(&device, &queue, WIDTH, HEIGHT);
-        let hiz_sampler = Arc::clone(&hiz_pass.hiz_sampler);
         let stats = helio_core::FrameStats::new(&device);
-        let occlusion_pass = OcclusionCullPass::new(&device, hiz_sampler, WIDTH, HEIGHT, &stats);
+        let occlusion_pass = OcclusionCullPass::new(&device, WIDTH, HEIGHT, &stats);
 
         let mut graph = RenderGraph::new(&device, &queue);
         graph.add_pass(Box::new(injector));
         graph.add_pass(Box::new(hiz_pass));
         graph.add_pass(Box::new(occlusion_pass));
         graph.lock(WIDTH, HEIGHT);
+        let spaces = graph.host(COORDINATE_SPACES).expect("the cull reads them");
+        graph.set_buffer(spaces, &coordinate_spaces_buf);
 
-        let (target, depth) = support::frame_views(&device, WIDTH, HEIGHT);
+        // The frame's depth is the wall seeded above.
+        let (target, _) = support::frame_views(&device, WIDTH, HEIGHT);
+        let depth = depth_view;
 
         // Frame 1: `hiz_warmed_up` bypass -- passes `compacted_indices`
         // through unchanged, doesn't test anything yet.

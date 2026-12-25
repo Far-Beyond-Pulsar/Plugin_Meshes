@@ -333,7 +333,12 @@ impl SceneDerivation for SceneVgDerivation {
                 ),
                 (
                     VG_ASSET_READY,
-                    Self::handle(&self.ready, READY_ROW_BYTES, self.content_generation, self.buffer_epoch),
+                    Self::handle(
+                        &self.ready,
+                        READY_ROW_BYTES,
+                        self.content_generation,
+                        self.buffer_epoch,
+                    ),
                 ),
                 (
                     CLASSIC_SUPPRESSED,
@@ -1233,12 +1238,12 @@ impl AppState {
         }
         let vg_triangles = self
             .renderer
-            .find_pass::<helio_pass_vg_cull::VgCullEarlyPass>()
+            .offered(vg_cull_handle())
             .and_then(|pass| pass.selected_triangle_count());
         // The cull's existing async stats readback: no extra GPU stall.
         let vg_stats = self
             .renderer
-            .find_pass::<helio_pass_vg_cull::VgCullEarlyPass>()
+            .offered(vg_cull_handle())
             .and_then(|pass| pass.stats_snapshot())
             .map(|stats| stats.summary())
             .unwrap_or_default();
@@ -1801,4 +1806,11 @@ mod sampler_tests {
         let d = wgpu::SamplerDescriptor::default();
         assert_eq!(d.address_mode_u, wgpu::AddressMode::ClampToEdge);
     }
+}
+
+/// The direct run's cull handle, offered by the graph.
+fn vg_cull_handle() -> helio_core::graph::ports::Contract<
+    helio_core::graph::ports::Value<helio_pass_vg_cull::VgCullHandle>,
+> {
+    helio_pass_vg_cull::run_columns(&helio_mesh_api::VgRun::DIRECT).handle
 }

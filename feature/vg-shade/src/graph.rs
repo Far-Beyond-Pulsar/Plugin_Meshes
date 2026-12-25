@@ -8,16 +8,20 @@
 //! composed plants), whose rows are copies of those sections.
 //!
 //! It is the last pass of the virtual-geometry chain and reads what the
-//! earlier ones published: `vg_cull_inputs`, `vg_cull` and
-//! `vg_raster`. A frame without published cull inputs (virtual
-//! geometry idle) records nothing.
+//! earlier ones published on the run's cull inputs, cull and raster columns
+//! ([`helio_pass_vg_cull::run_columns`],
+//! [`helio_pass_vg_raster::raster_columns`]). A frame without published cull
+//! inputs (virtual geometry idle) records nothing.
 
-use helio_core::graph::ResourceBuilder;
-use helio_core::{
-    PassContext, PrepareContext, RenderPass, ResourceKey, Result as HelioResult, ViewGroup,
+use helio_core::graph::ports::{
+    Access, Buffer, Io, Opt, Port, PortDecl, Texture, Value,
 };
-use helio_pass_vg_cull::{VgCullFrameData, VgCullInputs};
-use helio_pass_vg_raster::{VgMaskedShare, VgRasterFrameData};
+use helio_core::{
+    PassContext, PortReads, PrepareContext, RenderEnvironment, RenderPass, Result as HelioResult,
+};
+use helio_frame_api::gbuffer;
+use helio_pass_vg_cull::{run_columns, VgCullFrameData, VgCullInputsData};
+use helio_pass_vg_raster::{raster_columns, VgMaskedShare, VgRasterFrameData};
 use helio_vg_format::VgRun;
 
 use std::sync::Arc;
@@ -193,8 +197,86 @@ fn legend(view: VgDebugView) -> Option<DebugViewLegend> {
     Some(DebugViewLegend { title, unit, stops })
 }
 
+/// The ports of [`VgShadePass`].
+#[derive(Clone, Copy)]
+pub struct VgShadePorts {
+    inputs: Opt<Value<VgCullInputsData>>,
+    cull: Opt<Value<VgCullFrameData>>,
+    raster: Opt<Value<VgRasterFrameData>>,
+    materials: Port<Buffer>,
+    material_table: Opt<Value<helio_mats::MaterialTable>>,
+    lights: Port<Buffer>,
+    environment: Opt<Value<RenderEnvironment>>,
+    spaces: Opt<Buffer>,
+    spaces_prev: Opt<Buffer>,
+    view_remaps: Option<Opt<Buffer>>,
+    culled: Opt<Value<helio_mesh_api::CulledBatchFrameData>>,
+    albedo: Port<Texture>,
+    normal: Port<Texture>,
+    orm: Port<Texture>,
+    emissive: Port<Texture>,
+    surface: Port<Texture>,
+    sss: Port<Texture>,
+    extra: Port<Texture>,
+    velocity: Port<Texture>,
+    depth: Port<Texture>,
+}
+
+impl VgShadePorts {
+    pub fn declare(io: &mut Io, run: &VgRun) -> Self {
+        let columns = run_columns(run);
+        let mut storage = |c: helio_core::graph::ports::Contract<Texture>| {
+            io.modify(c.name, c, Access::StorageWrite)
+        };
+        let [albedo, normal, orm, emissive, sss, extra, velocity] = [
+            gbuffer::ALBEDO,
+            gbuffer::NORMAL,
+            gbuffer::ORM,
+            gbuffer::EMISSIVE,
+            gbuffer::SSS,
+            gbuffer::EXTRA,
+            gbuffer::VELOCITY,
+        ]
+        .map(&mut storage);
+        Self {
+            inputs: io.maybe("cull_inputs", columns.inputs),
+            cull: io.maybe("cull_late_data", columns.cull),
+            raster: io.maybe("raster_data", raster_columns(run).raster),
+            materials: io.scene(helio_mats::MATERIALS),
+            material_table: io.maybe("material_table", helio_mats::MATERIAL_TABLE),
+            lights: io.scene(helio_light_api::SCENE_LIGHTS),
+            environment: io.host_maybe("environment", helio_core::render_environment::ENVIRONMENT),
+            spaces: io.host_maybe("coordinate_spaces", helio_core::frame_values::COORDINATE_SPACES),
+            spaces_prev: io.host_maybe(
+                "coordinate_spaces_prev",
+                helio_core::frame_values::COORDINATE_SPACES_PREV,
+            ),
+            view_remaps: run
+                .chained()
+                .then(|| io.maybe("view_remaps", helio_frame_api::lighting::VIEW_REMAPS)),
+            culled: io.maybe("culled_batch", helio_mesh_api::CULLED_BATCH),
+            albedo,
+            normal,
+            orm,
+            emissive,
+            // The final depth pass writes the tag as an attachment.
+            surface: io.modify(
+                gbuffer::SURFACE.name,
+                gbuffer::SURFACE,
+                Access::ColorAttachment,
+            ),
+            sss,
+            extra,
+            velocity,
+            depth: io.host_target("depth_target", gbuffer::DEPTH),
+        }
+    }
+}
+
 /// The shading as a graph pass.
 pub struct VgShadePass {
+    decls: Vec<PortDecl>,
+    ports: VgShadePorts,
     shade: VgShade,
     debug_mode: u32,
     tau: Option<VgTauSource>,
@@ -242,9 +324,13 @@ impl VgShadePass {
         run: &'static VgRun,
         sources: &VgShadeSources,
     ) -> Self {
+        let mut io = Io::default();
+        let ports = VgShadePorts::declare(&mut io, run);
         let mut shade = VgShade::new(device, &sources.queue);
         shade.set_kernels(sources.kernels.clone());
         Self {
+            decls: io.into_ports(),
+            ports,
             shade: if run.chained() {
                 shade.with_remaps(device)
             } else {
@@ -327,40 +413,12 @@ impl RenderPass for VgShadePass {
         self.gate.as_ref().is_none_or(|gate| gate.is_open())
     }
 
-    fn scene_buffers(&self) -> &'static [&'static str] {
-        const LIST: &[&str] = &[
-            helio_mats::MATERIALS.name(),
-            helio_light_api::SCENE_LIGHTS.name(),
-        ];
-        LIST
-    }
-
     fn name(&self) -> &'static str {
         self.run.names.shade
     }
 
-    fn reads(&self) -> &'static [&'static str] {
-        &[
-            helio_frame_api::gbuffer::GROUP,
-            helio_frame_api::gbuffer::SURFACE,
-            helio_frame_api::gbuffer::SSS,
-            helio_frame_api::gbuffer::EXTRA,
-            helio_frame_api::gbuffer::VELOCITY,
-            helio_frame_api::gbuffer::DEPTH,
-            helio_mats::MATERIAL_TEXTURES,
-            helio_core::resource_keys::RENDER_ENVIRONMENT,
-        ]
-    }
-
-    fn declare_resources(&self, builder: &mut ResourceBuilder) {
-        builder.read(self.run.inputs);
-        builder.read(self.run.cull);
-        builder.read(self.run.raster);
-        if self.run.chained() {
-            builder.read_optional(helio_frame_api::lighting::VIEW_REMAPS);
-        }
-        // The scene's mesh rows' material keys (the programs the pixels name).
-        builder.read_optional("culled_batch");
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn set_debug_mode(&mut self, mode: u32) {
@@ -397,9 +455,7 @@ impl RenderPass for VgShadePass {
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
         // The classic G-buffer pass's per-frame constants, so a material
         // evaluates identically in both paths.
-        let environment = ctx
-            .registry
-            .get::<helio_core::RenderEnvironment>(helio_core::resource_keys::render_environment());
+        let environment = ctx.ports.try_value(self.ports.environment);
         let (ambient_color, ambient_intensity) = match environment {
             Some(e) => (
                 [
@@ -416,8 +472,8 @@ impl RenderPass for VgShadePass {
             frame: ctx.frame_num as u32,
             delta_time: ctx.delta_time,
             light_count: ctx
-                .scene_buffers
-                .get(helio_light_api::SCENE_LIGHTS.key())
+                .ports
+                .rows(self.ports.lights)
                 .map_or(0, |lights| lights.row_capacity()),
             ambient_intensity,
             ambient_color,
@@ -430,102 +486,82 @@ impl RenderPass for VgShadePass {
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
-        let Some(cull_inputs) = ctx
-            .registry
-            .get::<VgCullInputs<'_>>(ResourceKey::new(self.run.inputs))
-        else {
+        let Some(data) = ctx.try_value(self.ports.inputs) else {
             return Ok(());
         };
-        let Some(cull) = ctx
-            .registry
-            .get::<VgCullFrameData<'_>>(ResourceKey::new(self.run.cull))
-        else {
-            return Ok(());
-        };
-        let Some(raster) = ctx
-            .registry
-            .get::<VgRasterFrameData<'_>>(ResourceKey::new(self.run.raster))
-        else {
-            return Ok(());
-        };
-        let Some(material_textures) = ctx
-            .registry
-            .get::<helio_mats::MaterialTextureBindings<'_>>(helio_mats::material_textures())
-        else {
-            return Ok(());
-        };
-        let Some(materials) = ctx.scene_buffers.get(helio_mats::MATERIALS.key()) else {
-            return Ok(());
-        };
-        let coordinate_spaces = ctx
-            .registry
-            .get::<helio_core::CoordinateSpacesFrameData<'_>>(
-                helio_core::resource_keys::coordinate_spaces(),
-            );
-        let (spaces, spaces_prev) = coordinate_spaces
-            .map(|c| (c.coordinate_spaces, c.coordinate_spaces_prev))
-            .unwrap_or((ctx.camera, ctx.camera));
-        let Some(gbuffer) = ctx
-            .registry
-            .get::<ViewGroup<'_, 4>>(ResourceKey::new(helio_frame_api::gbuffer::GROUP))
-        else {
-            return Ok(());
-        };
-        let reg = ctx.registry;
-        let (Some(surface_tag), Some(sss), Some(extra), Some(velocity)) = (
-            reg.texture_view(ResourceKey::new(helio_frame_api::gbuffer::SURFACE)),
-            reg.texture_view(ResourceKey::new(helio_frame_api::gbuffer::SSS)),
-            reg.texture_view(ResourceKey::new(helio_frame_api::gbuffer::EXTRA)),
-            reg.texture_view(ResourceKey::new(helio_frame_api::gbuffer::VELOCITY)),
+        let cull_inputs = data.as_inputs();
+        let (Some(cull), Some(raster)) = (
+            ctx.try_value(self.ports.cull),
+            ctx.try_value(self.ports.raster),
         ) else {
             return Ok(());
         };
+        let (Some(table), Some(materials)) = (
+            ctx.try_value(self.ports.material_table),
+            ctx.rows(self.ports.materials),
+        ) else {
+            return Ok(());
+        };
+        let views = table.view_refs();
+        let material_textures = table.bindings(&views);
+        let spaces = ctx.try_buffer(self.ports.spaces);
+        let spaces_prev = ctx.try_buffer(self.ports.spaces_prev);
+        let view_remaps = self.ports.view_remaps.and_then(|port| ctx.try_buffer(port));
+        let [albedo, normal, orm, emissive, surface_tag, sss, extra, velocity, depth] = [
+            self.ports.albedo,
+            self.ports.normal,
+            self.ports.orm,
+            self.ports.emissive,
+            self.ports.surface,
+            self.ports.sss,
+            self.ports.extra,
+            self.ports.velocity,
+            self.ports.depth,
+        ]
+        .map(|port| ctx.view(port));
 
         let inputs = VgShadeInputs {
             camera: ctx.camera,
             static_objects: cull_inputs.objects,
             published: cull_inputs.published_objects.zip(cull_inputs.composed_parts),
-            coordinate_spaces: spaces,
-            coordinate_spaces_prev: spaces_prev,
+            coordinate_spaces: spaces.as_ref().unwrap_or(ctx.camera),
+            coordinate_spaces_prev: spaces_prev.as_ref().unwrap_or(ctx.camera),
             materials: &materials.buffer,
             material_textures,
-            visible: cull.visible_clusters,
+            visible: &cull.visible_clusters,
             asset_quant: cull_inputs.stream.asset_quant,
             instances: cull_inputs.instances,
             pages: cull_inputs.stream.page_pool,
-            hw_vis: raster.vis,
-            hw_depth: raster.depth,
-            scene_depth: ctx.depth,
-            sw_keys: Some(raster.sw_keys),
+            hw_vis: &raster.vis,
+            hw_depth: &raster.depth,
+            scene_depth: &depth,
+            sw_keys: Some(&raster.sw_keys),
             remaps: cull_inputs.remaps,
-            view_remaps: reg.buffer_binding(helio_frame_api::lighting::VIEW_REMAPS),
+            view_remaps: view_remaps.as_ref(),
             debug: painted_mode(self.debug_mode).map(|mode| VgShadeDebug {
                 mode,
                 switch_pixels: self.impostor_switch.pixels,
                 stream: cull_inputs.stream,
-                cull_state: cull.state,
+                cull_state: &cull.state,
                 bin_capacity: cull.bin_capacity,
-                tile_counters: raster.tile_counters,
+                tile_counters: &raster.tile_counters,
                 tiles: raster.tiles,
                 tau_px: self.tau.as_ref().map_or(1.0, |tau| tau()),
             }),
         };
         let targets = VgShadeTargets {
-            albedo: gbuffer.views[0],
-            normal: gbuffer.views[1],
-            orm: gbuffer.views[2],
-            emissive: gbuffer.views[3],
-            surface_tag,
-            sss,
-            extra,
-            velocity,
-            depth: ctx.depth,
+            albedo: &albedo,
+            normal: &normal,
+            orm: &orm,
+            emissive: &emissive,
+            surface_tag: &surface_tag,
+            sss: &sss,
+            extra: &extra,
+            velocity: &velocity,
+            depth: &depth,
         };
-        let segments = ctx
-            .registry
-            .get::<helio_mesh_api::CulledBatchFrameData<'_>>(ResourceKey::new("culled_batch"))
-            .map(|culled| culled.segments.segments);
-        self.list_programs(segments);
+        let culled = ctx.try_value(self.ports.culled);
+        self.list_programs(culled.as_ref().map(|c| &*c.segments.segments));
         self.shade.set_classic_while_compiling(cull_inputs.classic_while_compiling);
         let mut rec = ctx.graphics_cmds();
         self.shade.encode_rec(

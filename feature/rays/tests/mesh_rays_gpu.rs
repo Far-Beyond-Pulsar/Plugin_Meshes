@@ -19,6 +19,7 @@
 use std::sync::Arc;
 
 use glam::{Mat3, Mat4, Quat, Vec2, Vec3};
+use helio_core::PortReads;
 use helio_core::{BlasGeometry, BlasManager, BlasSegment, TlasInstanceInput, TlasManager};
 use helio_frame_api::rays::stream::SurfaceDetail;
 use helio_frame_api::rays::stream::{
@@ -3166,7 +3167,8 @@ fn without_ground_rows_every_query_misses() {
 
 mod graph {
     use super::*;
-    use helio_core::{PassContext, PrepareContext, RenderPass, Result as HelioResult};
+    use helio_core::graph::ports::{Contract, Io, Port, PortDecl, Ports, Texture, Value};
+    use helio_core::{PassContext, PassIo, PrepareContext, RenderPass, Result as HelioResult};
     use helio_feature_api::{pass_node, Feature, FeatureRegistrar};
     use helio_frame_api::{FrameNode, Slot};
     use helio_mats::host_rows::MaterialComponent;
@@ -3198,11 +3200,37 @@ mod graph {
     /// set to [`HELD`], then every tracer's passes.
     struct Probe;
 
+    /// What the probe offers the test: its rows and who traces them.
+    #[derive(Clone)]
+    struct Probed {
+        tracers: Arc<[&'static str]>,
+        buffers: Arc<StreamBuffers>,
+    }
+
+    const RAY_PROBE: Contract<Value<Probed>> = Contract::value("test.ray_probe", "test.ray_probe");
+
+    fn probe_stream() -> Stream {
+        Stream::new("mesh_rays_probe", RayClass::Nearest, 6)
+    }
+
+    struct ProbeIo {
+        stream: stream::StreamPorts,
+        probed: Port<Value<Probed>>,
+    }
+
+    impl Ports for ProbeIo {
+        fn declare(io: &mut Io) -> Self {
+            Self {
+                stream: probe_stream().declare_owner(io),
+                probed: io.offer("probe", RAY_PROBE),
+            }
+        }
+    }
+
     struct ProbePass {
-        stream: Stream,
-        buffers: StreamBuffers,
-        tracers: Vec<&'static str>,
-        writes: &'static [&'static str],
+        decls: Vec<PortDecl>,
+        io: ProbeIo,
+        probed: Probed,
     }
 
     impl Feature for Probe {
@@ -3218,19 +3246,21 @@ mod graph {
                     "Passes: Test",
                     "A ray stream's consumer.",
                     |build| {
-                        let stream = Stream::new("mesh_rays_probe", RayClass::Nearest, 6);
-                        let mut writes = vec![stream.header, stream.rays, stream.hits];
-                        writes.extend(stream.surfaces);
+                        let stream = probe_stream();
+                        let (decls, io) = ProbeIo::declared(Vec::new());
                         build.graph.add_pass(Box::new(ProbePass {
-                            buffers: StreamBuffers::new(build.env.device, &stream),
-                            tracers: stream::tracer_names(build.env),
-                            writes: helio_frame_api::static_names(&writes),
-                            stream,
+                            probed: Probed {
+                                buffers: Arc::new(StreamBuffers::new(build.env.device, &stream)),
+                                tracers: stream::tracer_names(build.env).into(),
+                            },
+                            decls,
+                            io,
                         }));
                         stream::trace(build, &stream)?;
                         Ok(())
                     },
                 )
+                .with_ports::<ProbeIo>()
                 .once_per_frame()
                 .in_slot(Slot::Geometry, 50),
             );
@@ -3242,8 +3272,12 @@ mod graph {
             "RayProbe"
         }
 
-        fn writes(&self) -> &'static [&'static str] {
-            self.writes
+        fn ports(&self) -> &[PortDecl] {
+            &self.decls
+        }
+
+        fn offer(&self, io: &mut PassIo<'_>) {
+            io.publish(self.io.probed, self.probed.clone());
         }
 
         fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
@@ -3251,13 +3285,14 @@ mod graph {
                 .iter()
                 .map(|d| ray(EYE, *d, 100.0, 0.0, MASK_ALL))
                 .collect();
-            ctx.write_buffer(&self.buffers.rays, 0, bytemuck::cast_slice(&rays));
+            let buffers = &self.probed.buffers;
+            ctx.write_buffer(&buffers.rays, 0, bytemuck::cast_slice(&rays));
             ctx.write_buffer(
-                &self.buffers.header,
+                &buffers.header,
                 0,
                 bytemuck::bytes_of(&stream::StreamHeader::of(6)),
             );
-            ctx.write_buffer(&self.buffers.hits, 0, bytemuck::cast_slice(&[HELD; 6]));
+            ctx.write_buffer(&buffers.hits, 0, bytemuck::cast_slice(&[HELD; 6]));
             Ok(())
         }
 
@@ -3265,8 +3300,8 @@ mod graph {
             Ok(())
         }
 
-        fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
-            self.buffers.publish(&self.stream, frame, "RayProbe");
+        fn publish(&self, io: &mut PassIo<'_>) {
+            self.probed.buffers.publish(&self.io.stream, io);
         }
     }
 
@@ -3463,21 +3498,13 @@ mod graph {
                     config.height,
                     config.surface_format,
                 );
-        let probe = renderer
-            .find_pass::<ProbePass>()
-            .expect("no probe in the graph");
+        let probe = renderer.offered(RAY_PROBE).expect("no probe in the graph");
         let meshes = probe
             .tracers
             .iter()
             .position(|name| *name == "meshes")
             .unwrap_or_else(|| panic!("the meshes do not trace: {:?}", probe.tracers));
         let id = TracerId(meshes as u32 + 1);
-        assert!(
-            renderer
-                .find_pass::<helio_pass_mesh_rays::MeshRayPass>()
-                .is_some(),
-            "no mesh tracer in the graph"
-        );
         let target = device.create_texture(&wgpu::TextureDescriptor {
             label: None,
             size: wgpu::Extent3d {
@@ -3504,7 +3531,7 @@ mod graph {
             100.0,
         );
         let rows = |renderer: &helio::Renderer| {
-            let probe = renderer.find_pass::<ProbePass>().unwrap();
+            let probe = renderer.offered(RAY_PROBE).unwrap();
             (
                 read_from::<SceneHit>(&device, &queue, &probe.buffers.hits),
                 read_from::<SceneSurface>(
@@ -3527,6 +3554,13 @@ mod graph {
             rays.publish(&mut renderer);
             renderer.render(&camera, &view).unwrap();
         }
+        assert!(
+            renderer
+                .graph_members()
+                .iter()
+                .any(|name| name.starts_with("MeshRays ")),
+            "no mesh tracer in the graph"
+        );
         let (hits, surfaces) = rows(&renderer);
         for (k, (hit, surface)) in hits.iter().zip(&surfaces).enumerate() {
             assert_eq!(hit.tracer(), id, "ray {k}: {hit:?}");
@@ -3966,13 +4000,65 @@ mod graph {
     /// hit's (`scene_surface_pack`), so both are read with one unpacker.
     struct SurfaceProbe;
 
+    const CAMERA_RAYS: Contract<Value<Probed>> =
+        Contract::value("test.camera_rays", "test.camera_rays");
+    /// The G-buffer's surfaces at the pixels.
+    const AT_PIXELS: Contract<Value<wgpu::Buffer>> =
+        Contract::value("test.gbuffer_at_pixels", "test.gbuffer_at_pixels");
+
+    fn camera_stream() -> Stream {
+        Stream::new(
+            "mesh_rays_camera",
+            RayClass::Nearest,
+            probe_pixels().len() as u32,
+        )
+        .with_detail(SurfaceDetail::Full)
+    }
+
+    struct CameraRaysIo {
+        stream: stream::StreamPorts,
+        probed: Port<Value<Probed>>,
+    }
+
+    impl Ports for CameraRaysIo {
+        fn declare(io: &mut Io) -> Self {
+            Self {
+                stream: camera_stream().declare_owner(io),
+                probed: io.offer("camera", CAMERA_RAYS),
+            }
+        }
+    }
+
+    /// What the deferred lighting reads the surface from: the G-buffer's
+    /// albedo, normal, ORM, emissive, SSS and extra targets.
+    struct AtPixelsIo {
+        material: helio_frame_api::gbuffer::GBufferReads,
+        sss: Port<Texture>,
+        extra: Port<Texture>,
+        surfaces: Port<Value<wgpu::Buffer>>,
+    }
+
+    impl Ports for AtPixelsIo {
+        fn declare(io: &mut Io) -> Self {
+            use helio_frame_api::gbuffer::{GBufferReads, EXTRA, SSS};
+            Self {
+                material: GBufferReads::declare(io),
+                sss: io.read(SSS.name, SSS),
+                extra: io.read(EXTRA.name, EXTRA),
+                surfaces: io.offer("at_pixels", AT_PIXELS),
+            }
+        }
+    }
+
     struct CameraRaysPass {
-        stream: Stream,
-        buffers: StreamBuffers,
-        writes: &'static [&'static str],
+        decls: Vec<PortDecl>,
+        io: CameraRaysIo,
+        probed: Probed,
     }
 
     struct GBufferAtPixelsPass {
+        decls: Vec<PortDecl>,
+        io: AtPixelsIo,
         pipeline: wgpu::ComputePipeline,
         layout: wgpu::BindGroupLayout,
         pixels: wgpu::Buffer,
@@ -4002,14 +4088,6 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 ";
 
-    /// What the deferred lighting reads the surface from: the G-buffer's
-    /// group (albedo, normal, ORM, emissive) and its SSS and extra targets.
-    const GBUFFER_SURFACE: [&str; 3] = [
-        helio_frame_api::gbuffer::GROUP,
-        helio_frame_api::gbuffer::SSS,
-        helio_frame_api::gbuffer::EXTRA,
-    ];
-
     impl Feature for SurfaceProbe {
         fn id(&self) -> &'static str {
             "test.surface_probe"
@@ -4024,14 +4102,15 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                     "Camera rays and the G-buffer at the same pixels.",
                     |build| {
                         let count = probe_pixels().len() as u32;
-                        let stream = Stream::new("mesh_rays_camera", RayClass::Nearest, count)
-                            .with_detail(SurfaceDetail::Full);
-                        let mut writes = vec![stream.header, stream.rays, stream.hits];
-                        writes.extend(stream.surfaces);
+                        let stream = camera_stream();
+                        let (decls, io) = CameraRaysIo::declared(Vec::new());
                         build.graph.add_pass(Box::new(CameraRaysPass {
-                            buffers: StreamBuffers::new(build.env.device, &stream),
-                            writes: helio_frame_api::static_names(&writes),
-                            stream,
+                            probed: Probed {
+                                buffers: Arc::new(StreamBuffers::new(build.env.device, &stream)),
+                                tracers: stream::tracer_names(build.env).into(),
+                            },
+                            decls,
+                            io,
                         }));
                         stream::trace(build, &stream)?;
                         let device = build.env.device;
@@ -4102,7 +4181,10 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
                             mapped_at_creation: false,
                         });
+                        let (decls, io) = AtPixelsIo::declared(Vec::new());
                         build.graph.add_pass(Box::new(GBufferAtPixelsPass {
+                            decls,
+                            io,
                             pipeline,
                             layout,
                             pixels,
@@ -4111,6 +4193,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                         Ok(())
                     },
                 )
+                .with_ports::<CameraRaysIo>()
+                .with_ports::<AtPixelsIo>()
                 .once_per_frame()
                 .in_slot(Slot::Geometry, 50),
             );
@@ -4122,8 +4206,12 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             "CameraRays"
         }
 
-        fn writes(&self) -> &'static [&'static str] {
-            self.writes
+        fn ports(&self) -> &[PortDecl] {
+            &self.decls
+        }
+
+        fn offer(&self, io: &mut PassIo<'_>) {
+            io.publish(self.io.probed, self.probed.clone());
         }
 
         fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
@@ -4156,14 +4244,15 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                     ray(eye, dir, 1000.0, spread, MASK_ALL)
                 })
                 .collect();
-            ctx.write_buffer(&self.buffers.rays, 0, bytemuck::cast_slice(&rays));
+            let buffers = &self.probed.buffers;
+            ctx.write_buffer(&buffers.rays, 0, bytemuck::cast_slice(&rays));
             ctx.write_buffer(
-                &self.buffers.header,
+                &buffers.header,
                 0,
                 bytemuck::bytes_of(&stream::StreamHeader::of(rays.len() as u32)),
             );
             ctx.write_buffer(
-                &self.buffers.hits,
+                &buffers.hits,
                 0,
                 bytemuck::cast_slice(&vec![SceneHit::default(); rays.len()]),
             );
@@ -4174,8 +4263,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             Ok(())
         }
 
-        fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
-            self.buffers.publish(&self.stream, frame, "CameraRays");
+        fn publish(&self, io: &mut PassIo<'_>) {
+            self.probed.buffers.publish(&self.io.stream, io);
         }
     }
 
@@ -4184,27 +4273,25 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             "GBufferAtPixels"
         }
 
-        fn reads(&self) -> &'static [&'static str] {
-            &GBUFFER_SURFACE
+        fn ports(&self) -> &[PortDecl] {
+            &self.decls
+        }
+
+        fn offer(&self, io: &mut PassIo<'_>) {
+            io.publish(self.io.surfaces, self.surfaces.clone());
         }
 
         fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
-            let Some(group) = ctx.registry.read::<helio_core::ViewGroup<'_, 4>>(
-                helio_core::ResourceKey::new(helio_frame_api::gbuffer::GROUP),
-                "GBufferAtPixels",
-            ) else {
-                return Ok(());
-            };
-            let mut views: Vec<&wgpu::TextureView> = group.views.to_vec();
-            for name in [
-                helio_frame_api::gbuffer::SSS,
-                helio_frame_api::gbuffer::EXTRA,
-            ] {
-                let Some(view) = ctx.registry.get(helio_core::ResourceKey::new(name)) else {
-                    return Ok(());
-                };
-                views.push(view);
-            }
+            let material = self.io.material;
+            let views = [
+                material.albedo,
+                material.normal,
+                material.orm,
+                material.emissive,
+                self.io.sss,
+                self.io.extra,
+            ]
+            .map(|port| ctx.view(port));
             let mut entries: Vec<wgpu::BindGroupEntry<'_>> = views
                 .iter()
                 .enumerate()
@@ -4451,12 +4538,12 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             Some(2),
             "the hits are not binned by their programs (the table's and the clear coat's)"
         );
-        let probe = renderer.find_pass::<CameraRaysPass>().unwrap();
+        let probe = renderer.offered(CAMERA_RAYS).unwrap();
         let hits = read_from::<SceneHit>(&device, &queue, &probe.buffers.hits);
         let traced =
             read_from::<SceneSurface>(&device, &queue, probe.buffers.surfaces.as_ref().unwrap());
-        let gbuffer = renderer.find_pass::<GBufferAtPixelsPass>().unwrap();
-        let raster = read_from::<SceneSurface>(&device, &queue, &gbuffer.surfaces);
+        let at_pixels = renderer.offered(AT_PIXELS).unwrap();
+        let raster = read_from::<SceneSurface>(&device, &queue, &at_pixels);
         let drawn = raster.iter().filter(|s| s.base_color != 0).count();
         let traced_count = hits.iter().filter(|h| h.t > 0.0).count();
         eprintln!(
@@ -4543,8 +4630,9 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     mod emitters {
         use super::*;
         use helio_frame_api::rays::light_samples::{
-            self, LightBatch, LightBatchBuffers, LightPdfBatch, LightPdfBatchBuffers,
-            LightPdfQuery, LightQuery, LightSample, QUERY_AT,
+            self, LightBatch, LightBatchBuffers, LightBatchPorts, LightPdfBatch,
+            LightPdfBatchBuffers, LightPdfBatchPorts, LightPdfQuery, LightQuery, LightSample,
+            QUERY_AT,
         };
         use helio_frame_api::sampling::hash;
         use std::sync::Mutex;
@@ -4562,15 +4650,50 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         /// A light batch, a nearest stream and a density batch about it.
         struct EmitterProbe(Arc<Mutex<Rows>>);
 
+        /// The probe's rows, offered to the test.
+        #[derive(Clone)]
+        struct Probed {
+            lights: Arc<LightBatchBuffers>,
+            rays: Arc<StreamBuffers>,
+            pdfs: Arc<LightPdfBatchBuffers>,
+        }
+
+        const EMITTER_PROBE: Contract<Value<Probed>> =
+            Contract::value("test.emitter_probe", "test.emitter_probe");
+
+        fn batches() -> (LightBatch, Stream, LightPdfBatch) {
+            let stream = Stream::new("emitter_probe", RayClass::Nearest, CAPACITY);
+            (
+                LightBatch::new("emitter_probe", CAPACITY),
+                stream,
+                LightPdfBatch::new("emitter_probe", CAPACITY, stream),
+            )
+        }
+
+        struct EmitterIo {
+            lights: LightBatchPorts,
+            rays: stream::StreamPorts,
+            pdfs: LightPdfBatchPorts,
+            probed: Port<Value<Probed>>,
+        }
+
+        impl Ports for EmitterIo {
+            fn declare(io: &mut Io) -> Self {
+                let (batch, stream, pdf_batch) = batches();
+                Self {
+                    lights: batch.declare_owner(io),
+                    rays: stream.declare_owner(io),
+                    pdfs: pdf_batch.declare_owner(io),
+                    probed: io.offer("probe", EMITTER_PROBE),
+                }
+            }
+        }
+
         struct EmitterProbePass {
-            batch: LightBatch,
-            lights: LightBatchBuffers,
-            stream: Stream,
-            rays: StreamBuffers,
-            pdf_batch: LightPdfBatch,
-            pdfs: LightPdfBatchBuffers,
+            decls: Vec<PortDecl>,
+            io: EmitterIo,
+            probed: Probed,
             rows: Arc<Mutex<Rows>>,
-            writes: &'static [&'static str],
         }
 
         impl Feature for EmitterProbe {
@@ -4587,27 +4710,18 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                         "Passes: Test",
                         "A light batch, a stream and density questions.",
                         move |build| {
-                            let batch = LightBatch::new("emitter_probe", CAPACITY);
-                            let stream = Stream::new("emitter_probe", RayClass::Nearest, CAPACITY);
-                            let pdf_batch = LightPdfBatch::new("emitter_probe", CAPACITY, stream);
-                            let mut writes = vec![batch.header, batch.queries, batch.samples];
-                            writes.extend([stream.header, stream.rays, stream.hits]);
-                            writes.extend(stream.surfaces);
-                            writes.extend([
-                                pdf_batch.header,
-                                pdf_batch.queries,
-                                pdf_batch.densities,
-                                pdf_batch.radiances,
-                            ]);
+                            let (batch, stream, pdf_batch) = batches();
+                            let (decls, io) = EmitterIo::declared(Vec::new());
+                            let device = build.env.device;
                             build.graph.add_pass(Box::new(EmitterProbePass {
-                                lights: LightBatchBuffers::new(build.env.device, &batch),
-                                rays: StreamBuffers::new(build.env.device, &stream),
-                                pdfs: LightPdfBatchBuffers::new(build.env.device, &pdf_batch),
+                                probed: Probed {
+                                    lights: Arc::new(LightBatchBuffers::new(device, &batch)),
+                                    rays: Arc::new(StreamBuffers::new(device, &stream)),
+                                    pdfs: Arc::new(LightPdfBatchBuffers::new(device, &pdf_batch)),
+                                },
                                 rows: rows.clone(),
-                                writes: helio_frame_api::static_names(&writes),
-                                batch,
-                                stream,
-                                pdf_batch,
+                                decls,
+                                io,
                             }));
                             light_samples::sample(build, &batch)?;
                             stream::trace(build, &stream)?;
@@ -4615,6 +4729,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                             Ok(())
                         },
                     )
+                    .with_ports::<EmitterIo>()
                     .once_per_frame()
                     .in_slot(Slot::Geometry, 50),
                 );
@@ -4626,52 +4741,64 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                 "EmitterProbe"
             }
 
-            fn writes(&self) -> &'static [&'static str] {
-                self.writes
+            fn ports(&self) -> &[PortDecl] {
+                &self.decls
+            }
+
+            fn offer(&self, io: &mut PassIo<'_>) {
+                io.publish(self.io.probed, self.probed.clone());
             }
 
             fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
                 let rows = self.rows.lock().unwrap();
                 let header = |n: usize| stream::StreamHeader::of(n as u32);
                 ctx.write_buffer(
-                    &self.lights.header,
+                    &self.probed.lights.header,
                     0,
                     bytemuck::bytes_of(&header(rows.queries.len())),
                 );
                 if !rows.queries.is_empty() {
-                    ctx.write_buffer(&self.lights.queries, 0, bytemuck::cast_slice(&rows.queries));
+                    ctx.write_buffer(
+                        &self.probed.lights.queries,
+                        0,
+                        bytemuck::cast_slice(&rows.queries),
+                    );
                 }
                 ctx.write_buffer(
-                    &self.rays.header,
+                    &self.probed.rays.header,
                     0,
                     bytemuck::bytes_of(&header(rows.rays.len())),
                 );
                 if !rows.rays.is_empty() {
-                    ctx.write_buffer(&self.rays.rays, 0, bytemuck::cast_slice(&rows.rays));
+                    ctx.write_buffer(&self.probed.rays.rays, 0, bytemuck::cast_slice(&rows.rays));
                 }
                 ctx.write_buffer(
-                    &self.pdfs.header,
+                    &self.probed.pdfs.header,
                     0,
                     bytemuck::bytes_of(&header(rows.asked.len())),
                 );
                 if !rows.asked.is_empty() {
-                    ctx.write_buffer(&self.pdfs.queries, 0, bytemuck::cast_slice(&rows.asked));
+                    ctx.write_buffer(
+                        &self.probed.pdfs.queries,
+                        0,
+                        bytemuck::cast_slice(&rows.asked),
+                    );
                 }
                 Ok(())
             }
 
             fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
                 let mut cmds = ctx.graphics_cmds();
-                self.lights.clear(&mut cmds);
-                self.rays.clear(&mut cmds);
-                self.pdfs.clear(&mut cmds);
+                self.probed.lights.clear(&mut cmds);
+                self.probed.rays.clear(&mut cmds);
+                self.probed.pdfs.clear(&mut cmds);
                 Ok(())
             }
 
-            fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
-                self.lights.publish(&self.batch, frame, "EmitterProbe");
-                self.rays.publish(&self.stream, frame, "EmitterProbe");
-                self.pdfs.publish(&self.pdf_batch, frame, "EmitterProbe");
+            fn publish(&self, io: &mut PassIo<'_>) {
+                self.probed.lights.publish(&self.io.lights, io);
+                self.probed.rays.publish(&self.io.rays, io);
+                self.probed.pdfs.publish(&self.io.pdfs, io);
             }
         }
 
@@ -4927,7 +5054,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                     .collect();
             }
             frames.run(1, queue, scene, rays, renderer);
-            let probe = renderer.find_pass::<EmitterProbePass>().unwrap();
+            let probe = renderer.offered(EMITTER_PROBE).unwrap();
             let hits: Vec<SceneHit> = read_from(device, queue, &probe.rays.hits);
             let surfaces: Vec<SceneSurface> =
                 read_from(device, queue, probe.rays.surfaces.as_ref().unwrap());
@@ -4980,7 +5107,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                     .collect();
             }
             frames.run(1, queue, scene, rays, renderer);
-            let probe = renderer.find_pass::<EmitterProbePass>().unwrap();
+            let probe = renderer.offered(EMITTER_PROBE).unwrap();
             let samples: Vec<LightSample> = read_from(device, queue, &probe.lights.samples);
             points
                 .iter()
@@ -5009,7 +5136,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                 rows.queries = queries;
             }
             frames.run(1, queue, scene, rays, renderer);
-            let probe = renderer.find_pass::<EmitterProbePass>().unwrap();
+            let probe = renderer.offered(EMITTER_PROBE).unwrap();
             let samples: Vec<LightSample> = read_from(device, queue, &probe.lights.samples);
             samples[..n].to_vec()
         }
@@ -5413,7 +5540,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                     .collect();
             }
             frames.run(1, &queue, &mut scene, &mut rays, &mut renderer);
-            let probe = renderer.find_pass::<EmitterProbePass>().unwrap();
+            let probe = renderer.offered(EMITTER_PROBE).unwrap();
             let hits: Vec<SceneHit> = read_from(&device, &queue, &probe.rays.hits);
             let densities: Vec<f32> = read_from(&device, &queue, &probe.pdfs.densities);
             // A ray along a sample's packed direction (`pack_unit`, within

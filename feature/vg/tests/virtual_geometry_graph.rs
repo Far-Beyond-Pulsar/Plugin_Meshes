@@ -1,6 +1,6 @@
 //! The virtual-geometry chain inside the default deferred graph: the pass set
 //! is added in order when asked for, builds against a real device (pipelines,
-//! storage-capable G-buffer targets, `vg_hiz_late`), and an idle chain
+//! storage-capable G-buffer targets, the late pyramid), and an idle chain
 //! (nothing registered, so nothing VG-active) records nothing and produces no
 //! validation errors. Also checks the classic graph is untouched without it.
 use std::sync::Arc;
@@ -9,9 +9,8 @@ use helio::{
     required_experimental_features, required_wgpu_features, required_wgpu_limits, Camera,
     RendererBuilder, RendererConfig,
 };
+use helio_core::graph::ports::{Buffer, Io, Port, PortDecl, Ports};
 use helio_frame_api::FrameNode;
-use helio_pass_vg_cull::VgCullEarlyPass;
-use helio_pass_vg_shade::VgShadePass;
 use helio_vg_format::{GpuVgInstance, INST_ENABLED, INST_PUBLISHED, PAGE_BYTES};
 use helio_vg_stream::{pool_size, CardMemory, VgRuntime, VgRuntimeSettings};
 use pulsar_scenedb::gpu::{EngineGpuContext, GpuMirrorHandle, SceneGpuConfig, SceneGpuStore};
@@ -146,15 +145,15 @@ fn the_chain_is_absent_by_default_and_idle_without_assets() {
 
     // Classic graph: no VG pass at all.
     let classic = build(&device, &queue, None);
-    assert!(classic.find_pass::<VgCullEarlyPass>().is_none());
-    assert!(classic.find_pass::<VgShadePass>().is_none());
+    assert!(!classic.graph_members().contains(&"VgCullEarly"));
+    assert!(!classic.graph_members().contains(&"VgShade"));
 
     // Requested: present when the device supports it, absent otherwise.
     let runtime = VgRuntime::new(VgRuntimeSettings::default());
     let renderer = build(&device, &queue, Some(&runtime));
     let supported = helio_pass_vg::virtual_geometry_supported(&device);
-    assert_eq!(renderer.find_pass::<VgCullEarlyPass>().is_some(), supported);
-    assert_eq!(renderer.find_pass::<VgShadePass>().is_some(), supported);
+    assert_eq!(renderer.graph_members().contains(&"VgCullEarly"), supported);
+    assert_eq!(renderer.graph_members().contains(&"VgShade"), supported);
 
     for mut renderer in [classic, renderer] {
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -359,37 +358,47 @@ struct Owner {
 }
 
 struct OwnerPass {
+    decls: Vec<PortDecl>,
+    ports: OwnerPorts,
     owner: Owner,
     count: wgpu::Buffer,
     parts: wgpu::Buffer,
 }
 
-const KEYS: helio_vg_format::VgPublished = match helio_vg_format::VgRun::DIRECT.published() {
-    Some(keys) => keys,
-    None => panic!("the frame's run draws published rows"),
-};
+const COLUMNS: helio_mesh_api::VgPublishedInstances =
+    match helio_mesh_api::vg_published_instances(&helio_vg_format::VgRun::DIRECT) {
+        Some(columns) => columns,
+        None => panic!("the frame's run draws published rows"),
+    };
+
+/// Instances, objects, composed parts and count.
+#[derive(Clone, Copy)]
+struct OwnerPorts([Port<Buffer>; 4]);
+
+impl Ports for OwnerPorts {
+    fn declare(io: &mut Io) -> Self {
+        Self([
+            io.publish("instances", COLUMNS.instances),
+            io.publish("objects", COLUMNS.objects),
+            io.publish("composed_parts", COLUMNS.composed_parts),
+            io.publish("count", COLUMNS.count),
+        ])
+    }
+}
 
 impl helio_core::RenderPass for OwnerPass {
     fn name(&self) -> &'static str {
         "TestOwner"
     }
 
-    fn declare_resources(&self, builder: &mut helio_core::graph::ResourceBuilder) {
-        for key in [KEYS.instances, KEYS.objects, KEYS.composed_parts, KEYS.count] {
-            builder.write_buffer(key);
-        }
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
-    fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
-        // SAFETY: the buffers are the pass's, which the graph keeps past the frame's registry.
-        let own = |b: &wgpu::Buffer| -> &'a wgpu::Buffer { unsafe { std::mem::transmute(b) } };
-        for (key, buffer) in [
-            (KEYS.instances, &self.owner.rows.instances),
-            (KEYS.objects, &self.owner.rows.objects),
-            (KEYS.composed_parts, &self.parts),
-            (KEYS.count, &self.count),
-        ] {
-            frame.write_buffer(helio_core::ResourceKey::new(key), own(buffer), "TestOwner");
+    fn publish(&self, io: &mut helio_core::PassIo) {
+        let rows = &self.owner.rows;
+        for (port, buffer) in self.ports.0.into_iter().zip([&rows.instances, &rows.objects, &self.parts, &self.count]) {
+            io.publish_buffer(port, buffer);
         }
     }
 
@@ -418,9 +427,12 @@ impl helio_feature_api::Feature for Owner {
                 let count = init("test count", bytemuck::cast_slice(&[owner.count, 0, 0, 0]));
                 let parts = init("test parts", &helio_vg_format::composed::stand_in());
                 build.env.shared(helio_mesh_api::VgRunOffers::default).offer("test", owner.gate.clone());
-                build.graph.add_pass(Box::new(OwnerPass { owner: owner.clone(), count, parts }));
+                let mut io = Io::default();
+                let ports = OwnerPorts::declare(&mut io);
+                build.graph.add_pass(Box::new(OwnerPass { decls: io.into_ports(), ports, owner: owner.clone(), count, parts }));
                 Ok(())
             })
+            .with_ports::<OwnerPorts>()
             .before_phase(helio_frame_api::Phase::GBuffer, 3),
         );
     }

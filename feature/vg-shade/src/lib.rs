@@ -38,7 +38,7 @@ pub mod cpu_ref;
 mod debug;
 pub mod graph;
 pub use debug::{debug_source, VgShadeDebug, DEBUG_WGSL};
-pub use graph::{VgShadePass, VgShadeSources};
+pub use graph::{VgShadePass, VgShadePorts, VgShadeSources};
 pub use helio_vg_format::debug_view as debug_views;
 
 use bytemuck::{Pod, Zeroable};
@@ -403,7 +403,7 @@ impl VgShadeKernels {
             (22, G::EXTRA_FORMAT),
             (23, G::VELOCITY_FORMAT),
         ] {
-            s0.push(storage_texture_entry(binding, format.to_wgpu()));
+            s0.push(storage_texture_entry(binding, format));
         }
         let shade_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("VgShade shade 0"),
@@ -735,7 +735,7 @@ impl VgShade {
                     entry_point: Some("fs_remapped"),
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
-                        format: helio_frame_api::gbuffer::SURFACE_FORMAT.to_wgpu(),
+                        format: helio_frame_api::gbuffer::SURFACE_FORMAT,
                         blend: None,
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
@@ -841,7 +841,7 @@ impl VgShade {
                     entry_point: Some("fs_main"),
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
-                        format: helio_frame_api::gbuffer::SURFACE_FORMAT.to_wgpu(),
+                        format: helio_frame_api::gbuffer::SURFACE_FORMAT,
                         blend: None,
                         write_mask: wgpu::ColorWrites::ALL,
                     })],

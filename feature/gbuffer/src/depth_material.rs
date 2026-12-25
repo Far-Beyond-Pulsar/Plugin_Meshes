@@ -2,7 +2,24 @@
 //! and device-specific texture binding representation; the cut-out test is
 //! the materials' (`material_cut_out`, `helio_mats::MATERIAL_SURFACE_SNIPPET`),
 //! and without the materials plugin the stand-in is bound (nothing cut out).
-use helio_core::PassContext;
+use helio_core::graph::ports::{Buffer, Io, Opt, Port, Ports, Value};
+use helio_core::{PassContext, PortReads};
+
+/// What a depth pass with cut-outs reads of the materials.
+#[derive(Clone, Copy)]
+pub struct DepthMaterialPorts {
+    materials: Port<Buffer>,
+    table: Opt<Value<helio_mats::table::MaterialTable>>,
+}
+
+impl Ports for DepthMaterialPorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            materials: io.scene(helio_mats::MATERIALS),
+            table: io.maybe("material_textures", helio_mats::MATERIAL_TABLE),
+        }
+    }
+}
 
 pub struct DepthMaterialBindings {
     pub layout: wgpu::BindGroupLayout,
@@ -37,26 +54,31 @@ impl DepthMaterialBindings {
 
     /// Rebuild on material-pool replacement or texture publication. The return
     /// value invalidates cached shadows after an asynchronous opacity upload.
-    pub fn update(&mut self, ctx: &PassContext) -> bool {
+    pub fn update(&mut self, ctx: &PassContext, ports: &DepthMaterialPorts) -> bool {
         let stand_in = self
             .stand_in
             .get_or_insert_with(|| helio_mats::MaterialStandIn::new(&ctx.device, ctx.queue));
-        let materials = ctx
-            .scene_buffers
-            .get(helio_mats::MATERIALS.key())
+        let rows = ctx.rows(ports.materials);
+        let materials = rows
+            .as_ref()
             .map_or(stand_in.rows(), |handle| &handle.buffer);
-        let textures = ctx
-            .registry
-            .get::<helio_mats::MaterialTextureBindings<'_>>(helio_mats::material_textures())
-            .unwrap_or_else(|| stand_in.textures());
-        let key = (
-            materials.clone(),
-            textures.material_textures.clone(),
-            textures.version,
+        let table = ctx.try_value(ports.table);
+        let (material_textures, version) = table.as_deref().map_or_else(
+            || {
+                let textures = stand_in.textures();
+                (textures.material_textures.clone(), textures.version)
+            },
+            |table| (table.material_textures.clone(), table.version),
         );
+        let key = (materials.clone(), material_textures, version);
         if self.key.as_ref() == Some(&key) {
             return false;
         }
+        let views = table.as_deref().map(|table| table.view_refs());
+        let textures = match (table.as_deref(), views.as_deref()) {
+            (Some(table), Some(views)) => table.bindings(views),
+            _ => stand_in.textures(),
+        };
         let mut entries = vec![
             wgpu::BindGroupEntry {
                 binding: 0,

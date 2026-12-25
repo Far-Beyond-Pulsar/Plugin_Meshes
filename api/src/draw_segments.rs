@@ -73,22 +73,22 @@ impl DrawSegment {
 }
 
 /// This frame's per-material draw segments.
-#[derive(Clone, Copy)]
-pub struct DrawSegments<'a> {
+#[derive(Clone)]
+pub struct DrawSegments {
     /// Indirect draw records, packed per segment. Records past a segment's
     /// count have zero `instance_count`, for adapters without indirect-count
     /// draws.
-    pub indirect: &'a wgpu::Buffer,
+    pub indirect: wgpu::Buffer,
     /// One `u32` survivor count per segment, written by the GPU this frame;
     /// `None` when the device lacks `MULTI_DRAW_INDIRECT_COUNT`.
-    pub counts: Option<&'a wgpu::Buffer>,
-    pub segments: &'a [DrawSegment],
+    pub counts: Option<wgpu::Buffer>,
+    pub segments: std::sync::Arc<[DrawSegment]>,
     /// The GPU segment table (`GpuSegment` rows, one per segment), for passes that
     /// compact their own indirect records into the same segments.
-    pub table: &'a wgpu::Buffer,
+    pub table: wgpu::Buffer,
 }
 
-impl<'a> DrawSegments<'a> {
+impl DrawSegments {
     /// Whether any key is known yet. Before the first readback there is none,
     /// and passes fall back to drawing every group with the default pipeline.
     pub fn is_empty(&self) -> bool {
@@ -99,7 +99,7 @@ impl<'a> DrawSegments<'a> {
     pub fn in_bucket(
         &self,
         bucket: ShadingBucket,
-    ) -> impl Iterator<Item = (usize, &'a DrawSegment)> + 'a {
+    ) -> impl Iterator<Item = (usize, &DrawSegment)> + '_ {
         self.segments
             .iter()
             .enumerate()
@@ -107,8 +107,8 @@ impl<'a> DrawSegments<'a> {
     }
 
     /// GPU count for `segments[index]`.
-    pub fn count_slot(&self, index: usize) -> Option<crate::GpuDrawCount<'a>> {
-        self.counts.map(|buffer| crate::GpuDrawCount {
+    pub fn count_slot(&self, index: usize) -> Option<crate::GpuDrawCount<'_>> {
+        self.counts.as_ref().map(|buffer| crate::GpuDrawCount {
             buffer,
             offset: index as u64 * 4,
         })
@@ -119,7 +119,7 @@ impl<'a> DrawSegments<'a> {
         let segment = &self.segments[index];
         crate::multi_draw_indexed_indirect(
             pass,
-            self.indirect,
+            &self.indirect,
             segment.first,
             segment.capacity,
             self.count_slot(index),

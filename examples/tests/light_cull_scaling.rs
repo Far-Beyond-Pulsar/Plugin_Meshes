@@ -6,7 +6,6 @@ use meshes_examples::v3_demo_common;
 
 use glam::{Mat4, Vec3};
 use helio::{Camera, RendererBuilder, RendererConfig};
-use helio_pass_light_cull::LightCullPass;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use v3_demo_common::*;
@@ -35,8 +34,12 @@ fn read(device: &wgpu::Device, queue: &wgpu::Queue, source: &wgpu::Buffer) -> Ve
 }
 
 /// Light rows referenced by any tile in `LIGHT_ZBIN_DATA`.
-fn culled_rows(device: &wgpu::Device, queue: &wgpu::Queue, pass: &LightCullPass) -> BTreeSet<u32> {
-    let words = read(device, queue, &pass.zbin_data);
+fn culled_rows(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    zbin_data: &wgpu::Buffer,
+) -> BTreeSet<u32> {
+    let words = read(device, queue, zbin_data);
     let mut rows = BTreeSet::new();
     if words.len() < helio_light_api::LIGHT_ZBIN_PREFIX_WORDS as usize {
         return rows;
@@ -153,7 +156,9 @@ fn culling_covers_grown_light_buffers_and_follows_moving_lights() {
     let culled = culled_rows(
         &device,
         &queue,
-        renderer.find_pass::<LightCullPass>().unwrap(),
+        renderer
+            .buffer_of(helio_light_api::LIGHT_ZBIN_DATA)
+            .expect("the light bins"),
     );
     assert!(
         culled.is_subset(&light_rows),
@@ -182,7 +187,9 @@ fn culling_covers_grown_light_buffers_and_follows_moving_lights() {
     let culled = culled_rows(
         &device,
         &queue,
-        renderer.find_pass::<LightCullPass>().unwrap(),
+        renderer
+            .buffer_of(helio_light_api::LIGHT_ZBIN_DATA)
+            .expect("the light bins"),
     );
     assert!(
         culled.is_empty(),

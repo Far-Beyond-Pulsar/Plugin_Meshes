@@ -19,12 +19,12 @@ use std::time::{Duration, Instant};
 
 use engine_backend::scene::{SceneWorldExt, SpawnObject, Transform};
 use helio_component::components::ObjectMovability;
-use helio_core::{GpuCameraUniforms, PrepareContext, ResourceRegistry};
+use helio_core::{GpuCameraUniforms, PrepareContext, StandalonePorts};
 use helio_pass_object_batch::scene_join::{
-    BufferHandle, ENTITY_GENERATIONS_KEY, MATERIALS_KEY, OBJECTS_KEY, SceneBufferProjection,
-    SceneDerivation,
+    BufferHandle, SceneBufferProjection, SceneDerivation, ENTITY_GENERATIONS_KEY, MATERIALS_KEY,
+    OBJECTS_KEY, OBJECTS_MOVED_KEY, OBJECTS_STRUCTURE_KEY,
 };
-use helio_pass_object_batch::{BatchRun, ObjectBatchPass};
+use helio_pass_object_batch::{BatchInputs, BatchRun, ObjectBatchPass};
 use meshes_component::components::{MeshAssetPath, StaticMeshComponent};
 use pulsar_scenedb::{Entity, SceneDb};
 
@@ -168,7 +168,12 @@ impl Bench {
                 .world
                 .spawn_object(SpawnObject::new(format!("o{i}")))
                 .expect("spawn");
-            scene.world.get_mut::<Transform>(object).unwrap().get_mut().position = [
+            scene
+                .world
+                .get_mut::<Transform>(object)
+                .unwrap()
+                .get_mut()
+                .position = [
                 (i % 100) as f64,
                 (i / 100 % 100) as f64,
                 (i / 10_000) as f64,
@@ -268,7 +273,15 @@ impl Bench {
         if let Some(timer) = &self.timer {
             batch.write_timestamp(&timer.queries, 1);
         }
-        let registry = ResourceRegistry::empty();
+        // The batch is given the scene's rows itself; it reads no port here.
+        let ports = StandalonePorts::new(&[]);
+        let batch_inputs = BatchInputs {
+            static_objects: inputs.get(OBJECTS_KEY),
+            materials: inputs.get(MATERIALS_KEY),
+            suppressed: inputs.get(helio_mesh_api::CLASSIC_SUPPRESSED.key()),
+            structure: inputs.get(OBJECTS_STRUCTURE_KEY),
+            moved: inputs.get(OBJECTS_MOVED_KEY),
+        };
         let camera_data: GpuCameraUniforms = bytemuck::Zeroable::zeroed();
         self.last_run = self.batch.frame_for_testing(
             &PrepareContext {
@@ -278,8 +291,8 @@ impl Bench {
                 camera: &self.camera,
                 camera_data: &camera_data,
                 camera_generation: 0,
-                scene_buffers: &inputs,
-                registry: &registry,
+                scene_signature: 0,
+                ports: ports.read(),
                 resize: false,
                 width: 64,
                 height: 64,
@@ -290,6 +303,7 @@ impl Bench {
                 owns_device: true,
                 uploads: None,
             },
+            &batch_inputs,
             &mut batch,
         );
         self.frames += 1;

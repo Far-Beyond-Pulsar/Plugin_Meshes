@@ -20,13 +20,19 @@ use std::sync::Arc;
 pub mod feature;
 pub use feature::MeshCulling;
 mod portal_occurrences;
-pub use portal_occurrences::PortalOccurrencePass;
+pub use portal_occurrences::{PortalOccurrencePass, PortalOccurrencePorts};
 
 use bytemuck::{Pod, Zeroable};
-use helio_core::{PassContext, PrepareContext, RenderPass, Result as HelioResult};
+use helio_core::frame_values::{fold_depth_draws, COORDINATE_SPACES, DEPTH_DRAW_SIGNATURE};
+use helio_core::graph::ports::{Access, Buffer, Io, Opt, Port, PortDecl, Ports, Texture, Value};
+use helio_core::{
+    PassContext, PassIo, PortReads, PrepareContext, RenderPass, Result as HelioResult,
+};
+use helio_frame_api::depth::{HIZ, HIZ_SAMPLER};
 
-use helio_mesh_api::CulledBatchFrameData;
+use helio_mesh_api::{CulledBatchFrameData, DrawSegments, ObjectBatchFrameData};
 use helio_mesh_api::{DrawSegment, ShadingBucket};
+use helio_pass_indirect_dispatch::{IndirectDispatchFrameData, INDIRECT_DISPATCH};
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -66,6 +72,35 @@ const MIN_SEGMENT_CAPACITY: u32 = 64;
 /// A material key absent from the range tables this many frames loses its
 /// segment. Editing a material graph makes a new key, so keys must expire.
 const SEGMENT_EVICT_FRAMES: u64 = 300;
+
+/// The occlusion cull's ports.
+#[derive(Clone, Copy)]
+pub struct OcclusionPorts {
+    batch: Port<Value<ObjectBatchFrameData>>,
+    dispatch: Port<Value<IndirectDispatchFrameData>>,
+    spaces: Port<Buffer>,
+    hiz: Port<Texture>,
+    hiz_sampler: Port<Value<wgpu::Sampler>>,
+    /// The baked potentially-visible set, when a bake published one.
+    pvs: Opt<Value<Arc<helio_bake_api::BakedPvsData>>>,
+    culled: Port<Value<CulledBatchFrameData>>,
+    signature: Port<Value<u64>>,
+}
+
+impl Ports for OcclusionPorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            batch: io.read("object_batch", helio_mesh_api::OBJECT_BATCH),
+            dispatch: io.read("indirect_dispatch", INDIRECT_DISPATCH),
+            spaces: io.host(COORDINATE_SPACES.name, COORDINATE_SPACES),
+            hiz: io.read("hiz", HIZ),
+            hiz_sampler: io.read("hiz_sampler", HIZ_SAMPLER),
+            pvs: io.maybe("baked_pvs", helio_bake_api::BAKED_PVS),
+            culled: io.publish("culled_batch", helio_mesh_api::CULLED_BATCH),
+            signature: io.contribute("depth_draw_signature", DEPTH_DRAW_SIGNATURE, Access::Cpu),
+        }
+    }
+}
 
 /// `compact_ranges.wgsl`'s `RangeCapacity`.
 #[repr(C)]
@@ -313,6 +348,8 @@ struct SegmentTable {
     counts_supported: bool,
     /// Bumped whenever the table changes.
     generation: u64,
+    /// The keys' segments as published, shared until the table changes.
+    published: Arc<[DrawSegment]>,
 }
 
 impl SegmentTable {
@@ -325,6 +362,7 @@ impl SegmentTable {
             record_capacity: 1,
             counts_supported: false,
             generation: 0,
+            published: Arc::default(),
         }
     }
 
@@ -332,44 +370,30 @@ impl SegmentTable {
         &self.keys.segments
     }
 
+    /// What draws and compacting passes take for this frame.
+    fn published(&self) -> DrawSegments {
+        DrawSegments {
+            indirect: self.indirect_buf.clone(),
+            counts: self.counts_supported.then(|| self.counts_buf.clone()),
+            segments: self.published.clone(),
+            table: self.table_buf.clone(),
+        }
+    }
+
     /// Follows `batch`'s range tables (see [`SegmentKeys::observe`]) and
     /// uploads the table when it changed.
-    fn update(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        batch: &helio_mesh_api::ObjectBatchFrameData<'_>,
-    ) {
+    fn update(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, batch: &ObjectBatchFrameData) {
         self.counts_supported = batch.draw_counts.is_some();
         let changed = self.keys.observe([
-            (ShadingBucket::Opaque, batch.opaque_ranges),
-            (ShadingBucket::Transparent, batch.transparent_ranges),
-            (ShadingBucket::Forward, batch.forward_ranges),
+            (ShadingBucket::Opaque, &batch.opaque_ranges[..]),
+            (ShadingBucket::Transparent, &batch.transparent_ranges[..]),
+            (ShadingBucket::Forward, &batch.forward_ranges[..]),
         ]);
         if !changed {
             return;
         }
         self.generation += 1;
-        if std::env::var("PROBE_SEGMENTS").is_ok() {
-            eprintln!(
-                "PROBE segments gen={} ranges o/t/f={}/{}/{} segs={:?}",
-                self.generation,
-                batch.opaque_ranges.len(),
-                batch.transparent_ranges.len(),
-                batch.forward_ranges.len(),
-                self.keys
-                    .segments
-                    .iter()
-                    .map(|s| (
-                        s.material_class,
-                        s.graph_hash,
-                        s.bucket as u32,
-                        s.first,
-                        s.capacity
-                    ))
-                    .collect::<Vec<_>>()
-            );
-        }
+        self.published = self.keys.segments.as_slice().into();
 
         let records = self.keys.records();
         if records > self.record_capacity {
@@ -436,7 +460,8 @@ pub struct OcclusionCullPass {
     range_compact_group: helio_core::CachedBindGroup,
     segments: SegmentTable,
     cull_params_buf: wgpu::Buffer,
-    hiz_sampler: Arc<wgpu::Sampler>,
+    decls: Vec<PortDecl>,
+    ports: OcclusionPorts,
     /// The frame stats' counters (`FrameStats::buffer`) its shader adds to.
     stats_buf: wgpu::Buffer,
     /// This pass's own output -- no longer a central `GpuScene` field (see
@@ -485,8 +510,9 @@ pub struct OcclusionCullPass {
     /// Moving views need current-depth recovery before history may reject them.
     history_inputs: Option<(u64, u64, u64, u32, u32)>,
     /// ([camera, instances, draw_calls, indirect, pvs_buf, stats_buf,
-    /// compacted_indices, compacted_indices_2, coordinate_spaces], hiz_view)
-    bind_group_key: Option<([wgpu::Buffer; 9], wgpu::TextureView)>,
+    /// compacted_indices, compacted_indices_2, coordinate_spaces], hiz_view,
+    /// hiz_sampler)
+    bind_group_key: Option<([wgpu::Buffer; 9], wgpu::TextureView, wgpu::Sampler)>,
     screen_width: u32,
     screen_height: u32,
 }
@@ -494,11 +520,10 @@ pub struct OcclusionCullPass {
 impl OcclusionCullPass {
     /// Create the occlusion-cull pass.
     ///
-    /// The HiZ texture view is read from `ctx.registry.hiz` each frame (routed
-    /// by the graph). `hiz_sampler` is owned by HiZBuildPass and shared via Arc.
+    /// The HiZ pyramid and its sampler are the pass's `hiz` and
+    /// `hiz_sampler` inputs.
     pub fn new(
         device: &wgpu::Device,
-        hiz_sampler: Arc<wgpu::Sampler>,
         screen_width: u32,
         screen_height: u32,
         stats: &helio_core::FrameStats,
@@ -686,14 +711,16 @@ impl OcclusionCullPass {
         let compacted_indices_2_buf = create_compacted_indices_2_buf(device, MIN_CAPACITY);
         let compacted_indirect_buf = create_compacted_indirect_buf(device, MIN_CAPACITY);
 
+        let (decls, ports) = OcclusionPorts::declared(Vec::new());
         Self {
+            decls,
+            ports,
             pipeline,
             bgl,
             range_compaction: RangeCompaction::new(device, "OcclusionCull RangeCompaction"),
             range_compact_group: helio_core::CachedBindGroup::default(),
             segments: SegmentTable::new(device),
             cull_params_buf,
-            hiz_sampler,
             stats_buf: stats.buffer().clone(),
             compacted_indices_2_buf,
             compacted_indirect_buf,
@@ -727,7 +754,7 @@ impl OcclusionCullPass {
     fn record_range_compaction(
         &mut self,
         ctx: &mut PassContext,
-        batch: &helio_mesh_api::ObjectBatchFrameData<'_>,
+        batch: &ObjectBatchFrameData,
         source_indirect: &wgpu::Buffer,
     ) {
         let mut cmds = ctx.graphics_cmds();
@@ -751,11 +778,11 @@ impl OcclusionCullPass {
                 [
                     source_indirect,
                     &self.compacted_indirect_buf,
-                    batch.range_counts_gpu,
-                    batch.opaque_ranges_gpu,
-                    batch.transparent_ranges_gpu,
-                    batch.forward_ranges_gpu,
-                    batch.draw_counts_gpu,
+                    &batch.range_counts_gpu,
+                    &batch.opaque_ranges_gpu,
+                    &batch.transparent_ranges_gpu,
+                    &batch.forward_ranges_gpu,
+                    &batch.draw_counts_gpu,
                     &self.segments.table_buf,
                     &self.segments.indirect_buf,
                     &self.segments.counts_buf,
@@ -769,7 +796,15 @@ impl OcclusionCullPass {
         pass.set_pipeline(&self.range_compaction.pipeline);
         for bucket in 0..3u32 {
             pass.set_bind_group(0, &group, &[bucket * 256]);
-            pass.dispatch_workgroups_indirect(batch.range_counts_gpu, 16 + bucket as u64 * 12);
+            pass.dispatch_workgroups_indirect(&batch.range_counts_gpu, 16 + bucket as u64 * 12);
+        }
+    }
+
+    /// Takes the frame's resolution after a resize: the cull's mip choice and
+    /// footprint are in pixels of the pyramid, which the graph reallocates.
+    fn follow_resize(&mut self, ctx: &PrepareContext) {
+        if ctx.resize {
+            self.set_screen_size(ctx.width.max(1), ctx.height.max(1));
         }
     }
 
@@ -792,14 +827,10 @@ impl OcclusionCullPass {
         self.pvs_grid.is_some()
     }
 
-    /// Follow the `baked_pvs` frame input: upload its bitfield when a bake
+    /// Follow the `baked_pvs` input: upload its bitfield when a bake
     /// arrives or changes, drop it when it goes away.
     fn sync_pvs(&mut self, ctx: &PrepareContext) {
-        let baked =
-            ctx.registry
-                .get::<helio_bake_api::BakedPvsRef<'_>>(helio_core::ResourceKey::new(
-                    helio_bake_api::BAKED_PVS,
-                ));
+        let baked = ctx.try_value(self.ports.pvs);
         let Some(pvs) = baked
             .filter(|pvs| pvs.cell_size > 0.0 && pvs.words_per_cell > 0 && !pvs.bits.is_empty())
         else {
@@ -816,7 +847,7 @@ impl OcclusionCullPass {
         if self.pvs_grid == Some(grid) {
             return;
         }
-        let bytes: &[u8] = bytemuck::cast_slice(pvs.bits);
+        let bytes: &[u8] = bytemuck::cast_slice(&pvs.bits);
         if self.pvs_buf.size() < bytes.len() as u64 {
             self.pvs_buf = create_pvs_buf(ctx.device, bytes.len() as u64);
         }
@@ -890,100 +921,41 @@ impl RenderPass for OcclusionCullPass {
         "OcclusionCull"
     }
 
-    fn reads(&self) -> &'static [&'static str] {
-        &[
-            helio_frame_api::depth::HIZ,
-            "object_batch",
-            "indirect_dispatch",
-        ]
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
-    fn declare_resources(&self, builder: &mut helio_core::graph::ResourceBuilder) {
-        builder.read("object_batch");
-        builder.read("indirect_dispatch");
-        builder.write_buffer("culled_batch");
-        builder.write_buffer(helio_core::resource_keys::DEPTH_DRAW_SIGNATURE);
-    }
-
-    fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
+    fn publish(&self, ports: &mut PassIo<'_>) {
         // The source indirect records are refined by Hi-Z, then copied and
         // compacted into this pass's output buffer for downstream geometry.
-        //
-        // Plain (non-panicking) lookup: this is legitimately optional (a
-        // graph that omits `IndirectDispatchPass`, e.g. a focused test
-        // graph, has nothing to republish yet) -- the `else { return; }`
-        // below already handles absence gracefully, but `frame.read()`
-        // falls through to a debug-only panic on a missing key before ever
-        // returning `None`, defeating that.
-        let Some(_indirect_dispatch) = frame
-            .get::<helio_pass_indirect_dispatch::IndirectDispatchFrameData<'a>>(
-                helio_core::ResourceKey::new("indirect_dispatch"),
-            )
-        else {
-            return;
-        };
-        let compacted_indices: &'a wgpu::Buffer =
-            unsafe { std::mem::transmute(&self.compacted_indices_2_buf) };
-        let indirect: &'a wgpu::Buffer =
-            unsafe { std::mem::transmute(&self.compacted_indirect_buf) };
-        // Same frame-scoped lifetime bridge as the buffers above.
-        let segments: &'a SegmentTable = unsafe { std::mem::transmute(&self.segments) };
-        frame.write(
-            helio_core::ResourceKey::new("culled_batch"),
-            crate::CulledBatchFrameData {
-                indirect,
-                compacted_indices,
-                segments: helio_mesh_api::DrawSegments {
-                    indirect: &segments.indirect_buf,
-                    counts: segments.counts_supported.then_some(&segments.counts_buf),
-                    segments: segments.segments(),
-                    table: &segments.table_buf,
-                },
+        ports.publish(
+            self.ports.culled,
+            CulledBatchFrameData {
+                indirect: self.compacted_indirect_buf.clone(),
+                compacted_indices: self.compacted_indices_2_buf.clone(),
+                segments: self.segments.published(),
             },
-            "OcclusionCull",
         );
         // Draws switch pipelines and offsets when the table changes, so
         // depth can change with it while nothing else does.
-        helio_core::resource_keys::fold_depth_draw_signature(
-            frame,
-            segments.generation,
-            "OcclusionCull",
+        let prior = if ports.read().written(self.ports.signature) {
+            *ports.read().value(self.ports.signature)
+        } else {
+            0
+        };
+        ports.publish(
+            self.ports.signature,
+            fold_depth_draws(prior, self.segments.generation),
         );
     }
 
-    fn render_pass_descriptor<'a>(
-        &'a self,
-        _target: &'a wgpu::TextureView,
-        _depth: &'a wgpu::TextureView,
-        _resources: &'a helio_core::ResourceRegistry<'a>,
-    ) -> Option<wgpu::RenderPassDescriptor<'a>> {
-        None
-    }
-
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
-        // `set_screen_size` was previously dead code -- nothing called it, so
-        // `screen_width`/`screen_height` stayed frozen at this pass's
-        // construction-time resolution forever, while the "hiz" texture it
-        // samples (graph-pooled) DID get correctly reallocated on resize by
-        // `HiZBuildPass::on_resize`/its own `ctx.resize` handling in
-        // `prepare`. The resulting mismatch corrupts `pick_mip`'s mip-level
-        // math and `screen_radius_px`'s UV footprint sizing against the
-        // pyramid's real dimensions -- mirrors `HiZBuildPass::prepare`'s own
-        // `ctx.resize` sync so both passes agree on the current resolution.
-        if ctx.resize {
-            self.set_screen_size(ctx.width.max(1), ctx.height.max(1));
-        }
+        self.follow_resize(ctx);
 
-        let batch = ctx
-            .registry
-            .get::<helio_mesh_api::ObjectBatchFrameData<'_>>(helio_core::ResourceKey::new(
-                "object_batch",
-            ));
-        let draw_capacity = batch.map(|b| b.group_capacity).unwrap_or(0);
-        let range_slots = batch.map(|b| b.range_slot_capacity).unwrap_or(0);
-        if let Some(batch) = batch.as_ref() {
-            self.segments.update(ctx.device, ctx.queue, batch);
-        }
+        let batch = ctx.value(self.ports.batch);
+        let draw_capacity = batch.group_capacity;
+        let range_slots = batch.range_slot_capacity;
+        self.segments.update(ctx.device, ctx.queue, &batch);
         for bucket in 0..3u32 {
             let params = RangeCompactParams {
                 slots: range_slots,
@@ -1001,7 +973,7 @@ impl RenderPass for OcclusionCullPass {
         // the live counts only exist on the GPU.
         self.ensure_capacity(ctx.device, draw_capacity);
 
-        // `baked_pvs` is optional: published by helio-bake's BakeInjectPass
+        // The PVS is optional: published by helio-bake's BakeInjectPass
         // only after a bake that included a PVS (`BakeConfig::with_pvs`).
         self.sync_pvs(ctx);
         let pvs = self.pvs_grid;
@@ -1022,29 +994,9 @@ impl RenderPass for OcclusionCullPass {
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
-        let Some(batch) = ctx
-            .registry
-            .get::<helio_mesh_api::ObjectBatchFrameData<'_>>(helio_core::ResourceKey::new(
-                "object_batch",
-            ))
-        else {
-            return Ok(());
-        };
-        let Some(indirect_dispatch) = ctx
-            .registry
-            .get::<helio_pass_indirect_dispatch::IndirectDispatchFrameData<'_>>(
-            helio_core::ResourceKey::new("indirect_dispatch"),
-        ) else {
-            return Ok(());
-        };
-        let Some(coord_data) = ctx
-            .registry
-            .get::<helio_core::CoordinateSpacesFrameData<'_>>(
-                helio_core::resource_keys::coordinate_spaces(),
-            )
-        else {
-            return Ok(());
-        };
+        let batch = ctx.value(self.ports.batch);
+        let indirect_dispatch = ctx.value(self.ports.dispatch);
+        let coordinate_spaces = ctx.buffer(self.ports.spaces);
         // This frame's segments start empty: counts at zero, and records past
         // each count with zero `instance_count` for non-count draws.
         if !self.segments.segments().is_empty() {
@@ -1060,7 +1012,7 @@ impl RenderPass for OcclusionCullPass {
         // stale/uninitialized.
         let inputs = (
             ctx.camera_generation,
-            ctx.scene_buffers.content_signature(),
+            ctx.scene_signature,
             self.segments.generation,
             self.screen_width,
             self.screen_height,
@@ -1073,7 +1025,7 @@ impl RenderPass for OcclusionCullPass {
                 .size()
                 .min(self.compacted_indices_2_buf.size());
             ctx.graphics_cmds().copy_buffer_to_buffer(
-                indirect_dispatch.compacted_indices,
+                &indirect_dispatch.compacted_indices,
                 0,
                 &self.compacted_indices_2_buf,
                 0,
@@ -1088,19 +1040,14 @@ impl RenderPass for OcclusionCullPass {
             if batch.readback_instance_count > 0 {
                 self.hiz_warmed_up = true;
             }
-            self.record_range_compaction(ctx, &batch, indirect_dispatch.indirect);
+            self.record_range_compaction(ctx, &batch, &indirect_dispatch.indirect);
             return Ok(());
         }
 
         // Lazy bind-group rebuild: rebuild whenever any buffer or the
         // HiZ texture view changes (e.g. scene grows, graph reallocates on resize).
-        let hiz_view = ctx
-            .registry
-            .read_texture_view(
-                helio_core::ResourceKey::new(helio_frame_api::depth::HIZ),
-                "OcclusionCull",
-            )
-            .expect("OcclusionCull: 'hiz' view not routed by graph — is HiZBuildPass declared?");
+        let hiz_view = ctx.view(self.ports.hiz);
+        let hiz_sampler = ctx.value(self.ports.hiz_sampler);
 
         let key = (
             [
@@ -1112,9 +1059,10 @@ impl RenderPass for OcclusionCullPass {
                 self.stats_buf.clone(),
                 indirect_dispatch.compacted_indices.clone(),
                 self.compacted_indices_2_buf.clone(),
-                coord_data.coordinate_spaces.clone(),
+                coordinate_spaces.clone(),
             ],
             hiz_view.clone(),
+            (*hiz_sampler).clone(),
         );
         if self.bind_group_key.as_ref() != Some(&key) {
             self.bind_group = Some(ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1139,11 +1087,11 @@ impl RenderPass for OcclusionCullPass {
                     },
                     wgpu::BindGroupEntry {
                         binding: 4,
-                        resource: wgpu::BindingResource::TextureView(hiz_view),
+                        resource: wgpu::BindingResource::TextureView(&hiz_view),
                     },
                     wgpu::BindGroupEntry {
                         binding: 5,
-                        resource: wgpu::BindingResource::Sampler(&self.hiz_sampler),
+                        resource: wgpu::BindingResource::Sampler(&hiz_sampler),
                     },
                     wgpu::BindGroupEntry {
                         binding: 6,
@@ -1167,7 +1115,7 @@ impl RenderPass for OcclusionCullPass {
                     },
                     wgpu::BindGroupEntry {
                         binding: 12,
-                        resource: coord_data.coordinate_spaces.as_entire_binding(),
+                        resource: coordinate_spaces.as_entire_binding(),
                     },
                 ],
             }));
@@ -1186,11 +1134,11 @@ impl RenderPass for OcclusionCullPass {
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, self.bind_group.as_ref().unwrap(), &[]);
             pass.dispatch_workgroups_indirect(
-                batch.group_dispatch.buffer,
+                &batch.group_dispatch.buffer,
                 batch.group_dispatch.offset,
             );
         }
-        self.record_range_compaction(ctx, &batch, indirect_dispatch.indirect);
+        self.record_range_compaction(ctx, &batch, &indirect_dispatch.indirect);
         Ok(())
     }
 }
@@ -1277,5 +1225,63 @@ mod segment_tests {
         assert_eq!(keys.segments.len(), 1);
         assert_eq!(keys.segments[0].bucket, ShadingBucket::Opaque);
         assert_eq!(keys.segments[0].first, 0);
+    }
+}
+
+#[cfg(test)]
+mod resize_tests {
+    use super::*;
+    use helio_core::{GpuCameraUniforms, StandalonePorts};
+
+    /// A resize the graph reports must reach the cull's uniforms: the pyramid
+    /// is reallocated, and a stale size picks the wrong mips.
+    #[test]
+    fn the_cull_follows_a_resize() {
+        let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env());
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+            eprintln!("GPU_VALIDATION_SKIPPED_NO_ADAPTER: occlusion-cull resize");
+            return;
+        };
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_limits: adapter.limits(),
+            ..Default::default()
+        }))
+        .expect("adapter must create a device");
+        let stats = helio_core::FrameStats::new(&device);
+        let mut pass = OcclusionCullPass::new(&device, 64, 48, &stats);
+        let camera = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM,
+            mapped_at_creation: false,
+        });
+        let camera_data: GpuCameraUniforms = bytemuck::Zeroable::zeroed();
+        let ports = StandalonePorts::new(RenderPass::ports(&pass));
+        for (resize, width, height, expected) in [
+            (false, 64, 48, (64, 48)),
+            (true, 128, 96, (128, 96)),
+            (false, 128, 96, (128, 96)),
+        ] {
+            pass.follow_resize(&PrepareContext {
+                device: &device,
+                queue: &queue,
+                frame_num: 0,
+                camera: &camera,
+                camera_data: &camera_data,
+                camera_generation: 0,
+                scene_signature: 0,
+                ports: ports.read(),
+                resize,
+                width,
+                height,
+                delta_time: 0.0,
+                time: 0.0,
+                time_delta: 0.0,
+                world_origin: Default::default(),
+                owns_device: true,
+                uploads: None,
+            });
+            assert_eq!(pass.screen_size(), expected);
+        }
     }
 }

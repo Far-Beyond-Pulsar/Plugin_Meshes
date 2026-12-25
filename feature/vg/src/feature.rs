@@ -5,7 +5,11 @@ use helio_feature_api::{pass_node, BuildEnv, Feature, FeatureRegistrar};
 use helio_frame_api::{FrameNode, Phase};
 use helio_vg_stream::VgSettings;
 
-use crate::{add_mesh_set_virtual_geometry_passes, add_portal_virtual_geometry_passes, add_virtual_geometry_passes};
+use crate::{
+    add_mesh_set_virtual_geometry_passes, add_portal_virtual_geometry_passes, add_virtual_geometry_passes, RunChainPorts, DIRECT_RUN,
+    SECONDARY_RUN, SETS_RUN,
+};
+use crate::portal_instances::VgPortalInstancesPorts;
 use helio_pass_vg_shade::VgShadeSources;
 
 /// What every run of one graph build shades with ([`VgShadeSources`]), made
@@ -84,6 +88,7 @@ impl Feature for VgFeature {
                     Ok(())
                 },
             )
+            .with_ports::<RunChainPorts<DIRECT_RUN>>()
             .with_marker_after()
             .drawer(Phase::GBuffer, RUN_ORDER),
         );
@@ -113,6 +118,8 @@ impl Feature for VgFeature {
                     Ok(())
                 },
             )
+            .with_ports::<VgPortalInstancesPorts>()
+            .with_ports::<RunChainPorts<SECONDARY_RUN>>()
             .drawer(Phase::GBuffer, helio_portal_api::OCCLUDED_OCCURRENCE_ORDER),
         );
         registrar.node(
@@ -133,9 +140,10 @@ impl Feature for VgFeature {
                         build.env.setting::<helio_mesh_api::MeshSetLink>().is_some_and(|sets| sets.build_fading());
                     let shade = shade_sources(build.env);
                     let view = helio_frame_api::view::view_of(build.env);
+                    let device = build.env.device;
                     add_mesh_set_virtual_geometry_passes(
-                        build.graph,
-                        build.env.device,
+                        build,
+                        device,
                         &settings,
                         view,
                         &run,
@@ -146,6 +154,7 @@ impl Feature for VgFeature {
                     Ok(())
                 },
             )
+            .with_ports::<RunChainPorts<SETS_RUN>>()
             .drawer(Phase::GBuffer, SET_RUN_ORDER),
         );
     }

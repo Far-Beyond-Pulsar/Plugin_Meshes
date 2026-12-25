@@ -588,7 +588,7 @@ pub const ROOT_PARENT_ERROR: f32 = 1.0e30;
 /// through slots whose `max_parent_error` is infinite.
 ///
 /// The GPU copy of the asset header carries these leaves (see
-/// [`gpu_header_with_root_leaves`]), which lets the cull draw the roots of a distant instance
+/// [`gpu_header`]), which lets the cull draw the roots of a distant instance
 /// without walking the hierarchy (see `helio-pass-vg-cull`).
 pub fn root_leaves(nodes: &[GpuHierarchyNode], root_node: u32) -> Option<Vec<u32>> {
     let mut found: Vec<u32> = Vec::new();
@@ -618,15 +618,44 @@ pub fn root_leaves(nodes: &[GpuHierarchyNode], root_node: u32) -> Option<Vec<u32
     (!found.is_empty()).then_some(found)
 }
 
-/// GPU view of an asset header: up to [`MAX_ROOT_LEAVES`] root leaves (`leaf + 1`) are
-/// stored in the words no shader reads (`cluster_count`, `root_page_count`, `flags`),
-/// 0 = unused. More leaves than that store none (no early-out for the asset).
+/// How large a mesh is on screen, in pixels across its bounding sphere, where its
+/// [`crowding`] is told: a tree in the middle distance.
+const CROWDING_SPAN_PX: f32 = 256.0;
+
+/// About how many triangles a mesh is drawn with for every pixel of its bounding
+/// sphere's disc, cut at an error of one pixel. A solid surface takes few, because
+/// they grow with the error (statues of 100 k to 250 k triangles: 0.2 to 0.7); a
+/// plant is thousands of pieces that each keep some (trees: 5 to 16), which are
+/// far more than the pixels can show. Read off the hierarchy: the clusters whose
+/// parents are still too coarse, less the half as many they were simplified into,
+/// each counted as full.
+pub fn crowding(header: &GpuAssetHeader, nodes: &[GpuHierarchyNode], groups: &[GpuGroupRef]) -> f32 {
+    let error = 2.0 * header.bounds[3] / CROWDING_SPAN_PX;
+    let clusters: u32 = nodes
+        .iter()
+        .flat_map(|n| n.children.iter().zip(&n.max_parent_error))
+        .filter(|(child, parent_error)| **child != NODE_INVALID && **child & NODE_LEAF_BIT != 0 && **parent_error > error)
+        .filter_map(|(child, _)| groups.get((child & !NODE_LEAF_BIT) as usize))
+        .map(GpuGroupRef::cluster_count)
+        .sum();
+    let disc = std::f32::consts::PI * (CROWDING_SPAN_PX * 0.5).powi(2);
+    clusters as f32 * 0.5 * CLUSTER_MAX_TRIS as f32 / disc
+}
+
+/// Most root leaves a [`gpu_header`] holds.
 pub const MAX_ROOT_LEAVES: usize = 3;
 
-pub fn gpu_header_with_root_leaves(
+/// GPU view of an asset header, with what no shader reads replaced: up to
+/// [`MAX_ROOT_LEAVES`] root leaves (`leaf + 1`) in `cluster_count`,
+/// `root_page_count` and `flags`, 0 = unused (more leaves than that store none: no
+/// early-out for the asset), and the [`crowding`] as float bits in `triangle_count`
+/// (WGSL `vg_asset_crowding`).
+pub fn gpu_header(
     mut header: GpuAssetHeader,
     nodes: &[GpuHierarchyNode],
+    groups: &[GpuGroupRef],
 ) -> GpuAssetHeader {
+    header.triangle_count = crowding(&header, nodes, groups).to_bits();
     let leaves = root_leaves(nodes, header.root_node)
         .filter(|l| l.len() <= MAX_ROOT_LEAVES)
         .unwrap_or_default();
@@ -935,15 +964,39 @@ mod tests {
         let mut leaves = root_leaves(&nodes, 0).unwrap();
         leaves.sort();
         assert_eq!(leaves, vec![2, 9]);
-        let h = gpu_header_with_root_leaves(
+        let h = gpu_header(
             GpuAssetHeader {
                 root_node: 0,
                 ..Default::default()
             },
             &nodes,
+            &[],
         );
         assert_eq!((h.cluster_count, h.root_page_count, h.flags), (10, 3, 0)); // discovery order
         assert!(root_leaves(&[GpuHierarchyNode::default()], 0).is_none());
+    }
+
+    /// Crowding counts the clusters still to refine at an error of one pixel, and is the
+    /// same whatever the size of the mesh.
+    #[test]
+    fn crowding_is_the_triangles_a_pixel_of_the_cut_at_one_pixel() {
+        let of = |size: f32, parent_errors: [f32; 2]| {
+            let mut node = GpuHierarchyNode::default();
+            for (i, e) in parent_errors.into_iter().enumerate() {
+                node.children[i] = NODE_LEAF_BIT | i as u32;
+                node.max_parent_error[i] = e * size;
+            }
+            node.children[2] = 7; // an inner node: its leaves are counted, not it
+            node.max_parent_error[2] = f32::INFINITY;
+            let header = GpuAssetHeader { bounds: [0.0, 0.0, 0.0, size], ..Default::default() };
+            crowding(&header, &[node], &[GpuGroupRef::new(0, 0, 32), GpuGroupRef::new(0, 32, 8)])
+        };
+        let pixel = 2.0 / CROWDING_SPAN_PX;
+        let pixels = std::f32::consts::PI * CROWDING_SPAN_PX * CROWDING_SPAN_PX / 4.0;
+        let both = of(1.0, [pixel * 1.1, pixel * 4.0]);
+        assert!((both - 40.0 * 0.5 * 128.0 / pixels).abs() < 1e-6);
+        assert!((of(1.0, [pixel * 0.9, pixel * 4.0]) - both / 5.0).abs() < 1e-6);
+        assert!((of(50.0, [pixel * 1.1, pixel * 4.0]) - both).abs() < 1e-6);
     }
 
     #[test]

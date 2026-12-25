@@ -279,11 +279,12 @@ pub struct VgCullConfig {
     /// The same of cut-out and two-sided surfaces, whose software kernel reads the material for
     /// every pixel it covers. Their measured share of the means above is not known.
     pub sw_edge_masked_px: f32,
-    /// What the stored errors of an instance with a two-sided or cut-out section count, 0 to 1:
-    /// 1 as stored; 0.5 draws it as if they were half as large. A plant's stored error is that of
-    /// the worst leaf of each group: 99 % of the surface is within about 0.3 of it (measured on two
-    /// plants). Needs the materials ([`VgCullInputs::materials`]); composed plants have their own.
-    pub leaf_error: f32,
+    /// The least the stored errors of a crowded mesh count, 0 to 1: one that would be drawn with
+    /// more triangles than it has pixels ([`helio_vg_format::crowding`]) counts them down to this,
+    /// until it is drawn with about one a pixel. 1: as stored. A plant's stored error is that of the
+    /// worst leaf of each group: 99 % of the surface is within about 0.3 of it (measured on two
+    /// plants). Composed plants have their own error.
+    pub crowded_error: f32,
     /// Ask for finer pages only where the asking cluster is in the view, widened on every side by
     /// this share of its size; `None`: every cluster of the cut asks, also those outside.
     pub ask_in_view: Option<f32>,
@@ -363,7 +364,7 @@ impl Default for VgCullConfig {
             tau_px: 1.0,
             sw_edge_px: 4.0,
             sw_edge_masked_px: 4.0,
-            leaf_error: 1.0,
+            crowded_error: 1.0,
             ask_in_view: None,
             tile_density_limit: helio_vg_format::DEFAULT_TILE_DENSITY_LIMIT,
             prefetch_factor: 2.0,
@@ -438,6 +439,64 @@ pub struct VgCullInputs<'a> {
     /// this frame): only those rows are seeded. `None`: every row from
     /// [`Self::first_seeded`] on.
     pub instance_count_words: Option<&'a wgpu::Buffer>,
+}
+
+/// [`VgCullInputs`] as a run's inputs pass publishes it on its column
+/// ([`crate::VgRunColumns::inputs`]): the same fields, the buffers held by
+/// value (they are handles).
+#[derive(Clone)]
+pub struct VgCullInputsData {
+    pub instances: wgpu::Buffer,
+    pub objects: wgpu::Buffer,
+    /// [`helio_vg_stream::VgStreamBuffers::as_array`].
+    pub stream: [wgpu::Buffer; 8],
+    /// `[nodes, header, items]` of the run's instance BVH.
+    pub tree: Option<[wgpu::Buffer; 3]>,
+    pub materials: Option<wgpu::Buffer>,
+    pub instance_count: u32,
+    pub first_seeded: u32,
+    pub demand: VgCullDemand,
+    pub remaps: Option<wgpu::Buffer>,
+    pub published_objects: Option<wgpu::Buffer>,
+    pub composed_parts: Option<wgpu::Buffer>,
+    pub classic_while_compiling: bool,
+    pub instance_count_words: Option<wgpu::Buffer>,
+}
+
+impl VgCullInputsData {
+    /// The borrowed form the cull and the raster record with.
+    pub fn as_inputs(&self) -> VgCullInputs<'_> {
+        let [page_pool, residency, nodes, group_refs, asset_headers, asset_bases, asset_quant, feedback] =
+            &self.stream;
+        VgCullInputs {
+            instances: &self.instances,
+            objects: &self.objects,
+            stream: helio_vg_stream::VgStreamBuffers {
+                page_pool,
+                residency,
+                nodes,
+                group_refs,
+                asset_headers,
+                asset_bases,
+                asset_quant,
+                feedback,
+            },
+            tree: self.tree.as_ref().map(|[nodes, header, items]| VgCullTree {
+                nodes,
+                header,
+                items,
+            }),
+            materials: self.materials.as_ref(),
+            instance_count: self.instance_count,
+            first_seeded: self.first_seeded,
+            demand: self.demand,
+            remaps: self.remaps.as_ref(),
+            published_objects: self.published_objects.as_ref(),
+            composed_parts: self.composed_parts.as_ref(),
+            classic_while_compiling: self.classic_while_compiling,
+            instance_count_words: self.instance_count_words.as_ref(),
+        }
+    }
 }
 
 /// A run's instance BVH as the cull reads it (`helio-pass-vg-bvh`).
@@ -667,7 +726,7 @@ struct GpuParams {
     impostor_switch: f32,
     budget_scale: f32,
     min_instance_px: f32,
-    leaf_error: f32,
+    crowded_error: f32,
     ask_margin: f32,
     sw_edge_masked_px: f32,
 }
@@ -1580,7 +1639,7 @@ impl VgCullCore {
             } else {
                 0.0
             },
-            leaf_error: self.config.leaf_error,
+            crowded_error: self.config.crowded_error,
             ask_margin: self.config.ask_in_view.unwrap_or(-1.0),
             sw_edge_masked_px: self.config.sw_edge_masked_px,
         };

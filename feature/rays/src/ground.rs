@@ -26,7 +26,11 @@ use std::sync::Arc;
 
 use glam::DVec3;
 use helio_core::gpu_cache::BindGroupSlot;
-use helio_core::{PassContext, PrepareContext, RenderPass, ResourceKey, Result as HelioResult};
+use helio_core::graph::ports::{Access, Buffer, Io, Opt, Port, PortDecl, Ports, Value};
+use helio_core::render_environment::ENVIRONMENT;
+use helio_core::{
+    PassContext, PortReads, PrepareContext, RenderEnvironment, RenderPass, Result as HelioResult,
+};
 use helio_foliage_api::{GroundChart, GroundGeometry, GroundLink, TileFrame};
 
 use crate::{storage, MeshRayScene};
@@ -89,8 +93,50 @@ pub const GROUND_SNIPPETS: [helio_core::shader::ShaderSnippet; 6] = [
     helio_foliage_api::GROUND_SNIPPET,
 ];
 
+/// The ports of [`MeshGroundPass`]: placement's exchange, the traced scene's
+/// rows (published with the TLAS) and the mesh pools.
+#[derive(Clone, Copy)]
+pub struct MeshGroundPorts {
+    queries: Port<Buffer>,
+    hits: Port<Buffer>,
+    args: Port<Buffer>,
+    environment: Opt<Value<RenderEnvironment>>,
+    ground_rows: Opt<Value<u32>>,
+    instances: Opt<Buffer>,
+    proxy_vertices: Opt<Buffer>,
+    proxy_indices: Opt<Buffer>,
+    skinned_vertices: Opt<Buffer>,
+    vertices: Port<Buffer>,
+    indices: Port<Buffer>,
+}
+
+impl Ports for MeshGroundPorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            queries: io.read("ground_queries", helio_foliage_api::GROUND_QUERIES),
+            hits: io.modify(
+                "ground_hits",
+                helio_foliage_api::GROUND_HITS,
+                Access::StorageReadWrite,
+            ),
+            args: io.read("ground_args", helio_foliage_api::GROUND_ARGS),
+            environment: io.host_maybe("environment", ENVIRONMENT),
+            ground_rows: io.payload(helio_mesh_api::RAY_GROUND_ROWS),
+            instances: io.host_maybe("ray_instances", helio_mesh_api::RAY_INSTANCES),
+            proxy_vertices: io.host_maybe("ray_proxy_vertices", helio_mesh_api::RAY_PROXY_VERTICES),
+            proxy_indices: io.host_maybe("ray_proxy_indices", helio_mesh_api::RAY_PROXY_INDICES),
+            skinned_vertices: io
+                .host_maybe("ray_skinned_vertices", helio_mesh_api::RAY_SKINNED_VERTICES),
+            vertices: io.scene(helio_mesh_api::MESH_VERTICES),
+            indices: io.scene(helio_mesh_api::MESH_INDICES),
+        }
+    }
+}
+
 /// The meshes' answer to foliage placement's ground queries.
 pub struct MeshGroundPass {
+    decls: Vec<PortDecl>,
+    ports: MeshGroundPorts,
     ground: Arc<MeshGround>,
     link: Arc<GroundLink>,
     layout: wgpu::BindGroupLayout,
@@ -156,7 +202,10 @@ impl MeshGroundPass {
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
+        let (decls, ports) = MeshGroundPorts::declared(Vec::new());
         Some(Self {
+            decls,
+            ports,
             ground,
             link,
             layout,
@@ -242,29 +291,8 @@ impl RenderPass for MeshGroundPass {
         "MeshGround"
     }
 
-    fn reads(&self) -> &'static [&'static str] {
-        &[helio_core::resource_keys::RENDER_ENVIRONMENT]
-    }
-
-    fn declare_resources(&self, builder: &mut helio_core::graph::ResourceBuilder) {
-        // Placement's exchange: absent while foliage is not drawn.
-        builder.read_optional(helio_foliage_api::GROUND_QUERIES);
-        builder.read_optional(helio_foliage_api::GROUND_HITS);
-        builder.read_optional(helio_foliage_api::GROUND_ARGS);
-        // The traced scene's rows, published with the TLAS (none until it is
-        // built, or without ray tracing).
-        builder.read_optional(helio_mesh_api::RAY_INSTANCES);
-        builder.read_optional(helio_mesh_api::RAY_PROXY_VERTICES);
-        builder.read_optional(helio_mesh_api::RAY_PROXY_INDICES);
-        builder.read_optional(helio_mesh_api::RAY_SKINNED_VERTICES);
-    }
-
-    fn scene_buffers(&self) -> &'static [&'static str] {
-        const LIST: &[&str] = &[
-            helio_mesh_api::MESH_VERTICES.name(),
-            helio_mesh_api::MESH_INDICES.name(),
-        ];
-        LIST
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn diagnostics(&self) -> Option<String> {
@@ -272,7 +300,7 @@ impl RenderPass for MeshGroundPass {
     }
 
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
-        let rows = ctx.scene_buffers.payload(&helio_mesh_api::RAY_GROUND_ROWS);
+        let rows = ctx.ports.try_value(self.ports.ground_rows);
         let rows = rows.map_or(0, |rows| *rows);
         self.ground.set_present(rows > 0);
         if let Some(stats) = &self.stats {
@@ -286,30 +314,23 @@ impl RenderPass for MeshGroundPass {
             self.note("no batch asked");
             return Ok(());
         };
-        let binding = |name: &str| ctx.registry.buffer_binding(name);
-        let exchange = (
-            binding(helio_foliage_api::GROUND_QUERIES),
-            binding(helio_foliage_api::GROUND_HITS),
-            binding(helio_foliage_api::GROUND_ARGS),
-        );
-        let (Some(queries), Some(hits), Some(args)) = exchange else {
+        let ports = self.ports;
+        if !(ctx.written(ports.queries) && ctx.written(ports.args)) {
             self.note("placement's exchange is not published");
             return Ok(());
-        };
-        let tlas = ctx
-            .registry
-            .get::<helio_core::RenderEnvironment>(helio_core::resource_keys::render_environment())
-            .and_then(|environment| environment.tlas);
-        let instances = ctx
-            .registry
-            .get::<&wgpu::Buffer>(ResourceKey::new(helio_mesh_api::RAY_INSTANCES));
-        let pool = |key: helio_core::BufferKey| ctx.scene_buffers.get(key).map(|h| &h.buffer);
-        let vertices = pool(helio_mesh_api::MESH_VERTICES.key());
-        let indices = pool(helio_mesh_api::MESH_INDICES.key());
+        }
+        let queries = ctx.buffer(ports.queries);
+        let hits = ctx.buffer(ports.hits);
+        let args = ctx.buffer(ports.args);
+        let environment = ctx.try_value(ports.environment);
+        let tlas = environment.as_ref().and_then(|e| e.tlas.as_ref());
+        let instances = ctx.try_buffer(ports.instances);
+        let vertices = ctx.rows(ports.vertices);
+        let indices = ctx.rows(ports.indices);
         // An unanswered batch is asked again: without the traced scene there
         // is no ground to give.
         let (Some(tlas), Some(instances), Some(vertices), Some(indices)) =
-            (tlas, instances, vertices, indices)
+            (tlas, instances.as_ref(), vertices.as_ref(), indices.as_ref())
         else {
             self.note(match (tlas.is_some(), instances.is_some()) {
                 (false, _) => "no TLAS this frame",
@@ -318,26 +339,27 @@ impl RenderPass for MeshGroundPass {
             });
             return Ok(());
         };
-        let optional =
-            |name: &'static str| ctx.registry.get::<&wgpu::Buffer>(ResourceKey::new(name));
+        let proxies = ctx
+            .try_buffer(ports.proxy_vertices)
+            .zip(ctx.try_buffer(ports.proxy_indices));
+        let skinned = ctx.try_buffer(ports.skinned_vertices);
         let scene = MeshRayScene {
             tlas,
             instances,
             space_groups: None,
-            vertices,
-            indices,
-            proxies: optional(helio_mesh_api::RAY_PROXY_VERTICES)
-                .zip(optional(helio_mesh_api::RAY_PROXY_INDICES)),
-            skinned: optional(helio_mesh_api::RAY_SKINNED_VERTICES),
+            vertices: &vertices.buffer,
+            indices: &indices.buffer,
+            proxies: proxies.as_ref().map(|(v, i)| (v, i)),
+            skinned: skinned.as_ref(),
         };
         let mut cmds = ctx.graphics_cmds();
         self.record(
             ctx.device,
             &mut cmds,
             GroundBindings {
-                queries,
-                hits,
-                args,
+                queries: &queries,
+                hits: &hits,
+                args: &args,
             },
             scene,
         );

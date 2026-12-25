@@ -13,8 +13,12 @@
 //! composite ([`TransparentCompositePass`]) reads the opaque scene there.
 
 pub mod feature;
+mod ports;
 pub mod settings;
 pub use feature::TransparentDrawers;
+pub use ports::{
+    CompositePorts, TransparentDrawPorts, OIT_ACCUMULATION, OIT_REFRACTION, OIT_TRANSMITTANCE,
+};
 pub use settings::{TransparencySettings, TRANSPARENCY};
 
 use std::sync::OnceLock;
@@ -24,8 +28,11 @@ use light_grid::LightGrid;
 pub use light_grid::LIGHT_GRID_PROGRAM;
 
 use bytemuck::{Pod, Zeroable};
-use helio_core::graph::{ResourceBuilder, ResourceSize};
-use helio_core::{PassContext, PrepareContext, RenderPass, Result as HelioResult};
+use helio_core::graph::ports::{PortDecl, Ports};
+use helio_core::graph::DescriptorContext;
+use helio_core::{
+    Demands, PassContext, PortReads, PrepareContext, RenderPass, Result as HelioResult,
+};
 use helio_light_api::{BoundLamps, ForwardLampModel, ForwardLamps};
 use helio_mats::radiant::RadiantShaderKey;
 
@@ -34,12 +41,6 @@ use helio_mats::radiant::RadiantShaderKey;
 /// is composed after it.
 pub const TRANSPARENT_PROGRAM: &str = include_str!("../shaders/transparent.wgsl");
 
-/// Per-frame targets of the transparent layers (`transparent.wgsl`): the
-/// weighted radiance and coverage, the coloured transmittance of the scene
-/// behind, and the weighted refraction offset and blur level.
-pub const OIT_ACCUMULATION: &str = "mesh_transparency_accumulation";
-pub const OIT_TRANSMITTANCE: &str = "mesh_transparency_transmittance";
-pub const OIT_REFRACTION: &str = "mesh_transparency_refraction";
 /// The glass back faces' interpolated normals (their depths are in a
 /// `Depth32Float` beside them).
 const GLASS_NORMAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;
@@ -335,10 +336,16 @@ impl ShadowSource {
         }
     }
 
-    fn bind_group(&mut self, ctx: &PassContext) -> wgpu::BindGroup {
+    fn bind_group(&mut self, ctx: &PassContext, ports: &ports::LitIo) -> Option<wgpu::BindGroup> {
         match self {
-            Self::Maps(maps) => maps.bind_group(ctx).clone(),
-            Self::Rays(rays) => rays.bind_group(ctx),
+            Self::Maps(maps) => ports
+                .shadow_maps
+                .as_ref()
+                .map(|ports| maps.bind_group(ctx, ports).clone()),
+            Self::Rays(rays) => ports
+                .shadow_rays
+                .as_ref()
+                .map(|ports| rays.bind_group(ctx, ports)),
         }
     }
 }
@@ -405,12 +412,12 @@ pub struct TransparentPass {
     specular_aa: helio_mats::SpecularAa,
     /// The feedback pass's resolution (`helio_mats::FeedbackLayout`, the table's).
     feedback_layout: helio_mats::FeedbackLayout,
-    /// The frame's integrated medium (`helio_frame_api::media`), when a
-    /// media feature published one.
-    media: Option<helio_frame_api::media::MediaResources>,
-    /// The detailed media in front of each pixel, when a composite published
-    /// them and the device has room for them ([`MediumDetail::Front`]).
-    front: Option<helio_frame_api::media::MediaFront>,
+    /// What it declares, by its role and how its layers are lit.
+    decls: Vec<PortDecl>,
+    io: ports::TransparentIo,
+    /// Whether the device has room for the detailed media in front of each
+    /// pixel ([`MediumDetail::Front`]).
+    front_fits: bool,
     medium_layout: wgpu::BindGroupLayout,
     medium_group: Option<wgpu::BindGroup>,
     medium_key: Option<([wgpu::TextureView; 4], wgpu::Buffer)>,
@@ -422,10 +429,6 @@ pub struct TransparentPass {
     no_front: [wgpu::TextureView; 2],
     medium_fallback_parameters: wgpu::Buffer,
     medium_sampler: wgpu::Sampler,
-    /// A zeroed sky frame and table, bound without a sky: no atmosphere.
-    no_sky: [wgpu::Buffer; 2],
-    /// The sky radiance table's stand-in (no sky) and its sampler.
-    no_sky_radiance: wgpu::TextureView,
     sky_radiance_sampler: wgpu::Sampler,
     /// Refraction and blur levels ([`TransparencySettings`]).
     settings: TransparencySettings,
@@ -436,10 +439,9 @@ pub struct TransparentPass {
     /// What its lamps' full evaluation reads, on a device with room for it
     /// beside the shadows; without, each lamp lights as a point.
     lamps: Option<ForwardLamps>,
-    /// The probes' stand-ins (their frame, one word of records) for a frame
-    /// without GI, on a device with room for the probes beside the shadows;
+    /// Whether the device has room for the probes beside the shadows;
     /// without, the layers' indirect light is the open sky's.
-    no_probes: Option<[wgpu::Buffer; 2]>,
+    probes_fit: bool,
     /// The probes' light through the view, for the layers that are no glass
     /// ([`Self::with_light_grid`]).
     light_grid: Option<LightGrid>,
@@ -490,9 +492,6 @@ pub struct TransparentPass {
         helio_mats::feedback::DepthGroups<(usize, u64), wgpu::TextureView, wgpu::BindGroup>,
     bind_group_1_key: Option<TransparentBindGroup1Key>,
     no_zbins: wgpu::Buffer,
-    no_sun_maps: wgpu::TextureView,
-    no_sun_pages: wgpu::Buffer,
-    no_sun_frame: wgpu::Buffer,
     globals_buf: wgpu::Buffer,
     material_binding: helio_mats::MaterialBindingConfig,
     /// What the pass is for: accumulating the transparent surfaces, or the
@@ -528,13 +527,8 @@ impl TransparentPass {
     /// Refract, blur through glass and take the indirect light as `settings` say.
     pub fn with_settings(mut self, settings: TransparencySettings) -> Self {
         self.settings = settings;
-        self.program = shadowed_program(
-            self.surface_shadows(),
-            self.lamp_model(),
-            self.surrounding_light(),
-            self.medium_detail(),
-            self.material_binding,
-        );
+        self.compose_program();
+        self.redeclare();
         self
     }
 
@@ -654,22 +648,8 @@ impl TransparentPass {
         if lamps.is_some() {
             scene_entries.extend(ForwardLamps::layout_entries(LAMPS_FIRST_BINDING));
         }
-        let no_probes = (role == helio_mats::ProgramRole::Shading && Self::probes_fit(device))
-            .then(|| {
-                [
-                    (helio_gi_api::FRAME_BYTES, wgpu::BufferUsages::UNIFORM),
-                    (4, wgpu::BufferUsages::STORAGE),
-                ]
-                .map(|(size, usage)| {
-                    device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("Transparent: no probes"),
-                        size,
-                        usage,
-                        mapped_at_creation: false,
-                    })
-                })
-            });
-        if no_probes.is_some() {
+        let probes_fit = role == helio_mats::ProgramRole::Shading && Self::probes_fit(device);
+        if probes_fit {
             scene_entries.extend([
                 sky_entry(PROBES_FIRST_BINDING, helio_gi_api::FRAME_BYTES),
                 wgpu::BindGroupLayoutEntry {
@@ -722,21 +702,7 @@ impl TransparentPass {
                 });
                 array_view(&texture, 0, 1)
             });
-        let no_sky_radiance = helio_frame_api::lighting::sky::sky_radiance_stand_in(device);
         let sky_radiance_sampler = helio_frame_api::lighting::sky::sky_radiance_sampler(device);
-        let no_sky = [
-            helio_frame_api::lighting::sky::SKY_FRAME_BYTES,
-            helio_frame_api::lighting::sky::SKY_TABLE_BYTES,
-        ]
-        .map(|size| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("Transparent: no sky"),
-                size,
-                usage: wgpu::BufferUsages::UNIFORM,
-                mapped_at_creation: false,
-            })
-        });
-
         let mut material_entries = vec![
             wgpu::BindGroupLayoutEntry {
                 binding: 0,
@@ -891,13 +857,24 @@ impl TransparentPass {
         );
 
         let no_zbins = helio_light_api::zbin_stand_in(device);
-        let (no_sun_maps, no_sun_pages, no_sun_frame) =
-            helio_light_api::sun_occlusion_stand_in(device);
+        let front_fits = role == helio_mats::ProgramRole::Shading && Self::front_fits(device);
+        let (decls, io) = ports::declare(
+            role,
+            ports::Shape {
+                lamps: false,
+                probes: false,
+                front: false,
+                maps: false,
+                rays: false,
+                reactive: false,
+            },
+        );
 
-        Self {
+        let mut pass = Self {
             drew_layers: false,
-            no_sky,
-            no_sky_radiance,
+            decls,
+            io,
+            front_fits,
             sky_radiance_sampler,
             settings: TransparencySettings::default(),
             back_pipelines: Default::default(),
@@ -908,10 +885,8 @@ impl TransparentPass {
             no_glass_normals,
             shadows,
             lamps,
-            no_probes,
+            probes_fit,
             light_grid: None,
-            media: None,
-            front: None,
             medium_layout,
             medium_group: None,
             medium_key: None,
@@ -943,9 +918,6 @@ impl TransparentPass {
             bind_group_1: None,
             bind_group_1_key: None,
             no_zbins,
-            no_sun_maps,
-            no_sun_pages,
-            no_sun_frame,
             feedback_groups: Default::default(),
             globals_buf,
             material_binding,
@@ -954,7 +926,31 @@ impl TransparentPass {
             reactive_mask: false,
             timing_query: None,
             draw_slots: Default::default(),
+        };
+        if role == helio_mats::ProgramRole::Shading {
+            pass.medium_layout = Self::medium_layout(device, pass.medium_detail());
+            pass.compose(device);
         }
+        pass.redeclare();
+        pass
+    }
+
+    /// Declares the ports of what the pass is now built to read and draw.
+    fn redeclare(&mut self) {
+        let (maps, rays) = ports::Shape::shadows(self.surface_shadows());
+        let (decls, io) = ports::declare(
+            self.role,
+            ports::Shape {
+                lamps: self.lamps.is_some(),
+                probes: self.surrounding_light() == SurroundingLight::Probes,
+                front: self.front_fits,
+                maps,
+                rays,
+                reactive: self.reactive_mask,
+            },
+        );
+        self.decls = decls;
+        self.io = io;
     }
 
     /// Storage buffers its shading fragment stage binds without shadows: the
@@ -1111,6 +1107,7 @@ impl TransparentPass {
     fn set_shadows(&mut self, device: &wgpu::Device, shadows: ShadowSource) {
         self.shadows = Some(shadows);
         self.compose(device);
+        self.redeclare();
     }
 
     /// The program and its layout, by how its layers are lit, shadowed and
@@ -1123,6 +1120,10 @@ impl TransparentPass {
             Some(&self.medium_layout),
             self.shadows.as_ref(),
         );
+        self.compose_program();
+    }
+
+    fn compose_program(&mut self) {
         self.program = shadowed_program(
             self.surface_shadows(),
             self.lamp_model(),
@@ -1148,7 +1149,7 @@ impl TransparentPass {
 
     /// Where its layers' indirect light comes from.
     pub fn surrounding_light(&self) -> SurroundingLight {
-        if self.settings.bounced_light && self.no_probes.is_some() {
+        if self.settings.bounced_light && self.probes_fit {
             SurroundingLight::Probes
         } else {
             SurroundingLight::Sky
@@ -1175,32 +1176,18 @@ impl TransparentPass {
 
     /// How its layers find the medium in front of them.
     pub fn medium_detail(&self) -> MediumDetail {
-        match self.front {
-            Some(_) => MediumDetail::Front,
-            None => MediumDetail::Grid,
+        if self.front_fits {
+            MediumDetail::Front
+        } else {
+            MediumDetail::Grid
         }
-    }
-
-    /// Composite each fragment through `media` at its own depth (over a
-    /// scene colour the media were already composited into), the detailed ones
-    /// as `front` holds them where the device has room for it.
-    pub fn with_media(
-        mut self,
-        device: &wgpu::Device,
-        media: Option<helio_frame_api::media::MediaResources>,
-        front: Option<helio_frame_api::media::MediaFront>,
-    ) -> Self {
-        self.media = media;
-        self.front = front.filter(|_| media.is_some() && Self::front_fits(device));
-        self.medium_layout = Self::medium_layout(device, self.medium_detail());
-        self.compose(device);
-        self
     }
 
     /// Publish R8 transparency coverage for temporal AA. Custom templates can
     /// opt in with HELIO_TRANSPARENT_REACTIVITY and a vec4 alpha at location 2.
     pub fn with_reactive_mask(mut self) -> Self {
         self.reactive_mask = true;
+        self.redeclare();
         self
     }
 
@@ -1245,10 +1232,8 @@ struct BlurLevels {
 /// goes). The layer targets are graph-owned and therefore resize and alias
 /// with the frame like every other transient render resource.
 pub struct TransparentCompositePass {
-    input: &'static str,
-    input_alias: Option<&'static str>,
-    output: &'static str,
-    format: wgpu::TextureFormat,
+    decls: Vec<PortDecl>,
+    io: CompositePorts,
     pipeline: helio_core::shader::DeferredRender,
     layout: wgpu::BindGroupLayout,
     bindings: Option<([wgpu::TextureView; 5], wgpu::BindGroup)>,
@@ -1270,13 +1255,8 @@ pub struct TransparentCompositePass {
 }
 
 impl TransparentCompositePass {
-    pub fn new(
-        device: &wgpu::Device,
-        format: wgpu::TextureFormat,
-        input: &'static str,
-        input_alias: Option<&'static str>,
-        output: &'static str,
-    ) -> Self {
+    /// Composites into a colour of `format`.
+    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
         let float = |filterable| wgpu::TextureSampleType::Float { filterable };
         let d2 = wgpu::TextureViewDimension::D2;
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1382,11 +1362,10 @@ impl TransparentCompositePass {
                 texture_binding_view_dimension: None,
             })
             .create_view(&Default::default());
+        let (decls, io) = CompositePorts::declared(Vec::new());
         Self {
-            input,
-            input_alias,
-            output,
-            format,
+            decls,
+            io,
             pipeline,
             layout,
             bindings: None,
@@ -1501,51 +1480,19 @@ impl RenderPass for TransparentCompositePass {
         "TransparentCompositePass"
     }
 
-    fn scene_buffers(&self) -> &'static [&'static str] {
-        const LIST: &[&str] = &[helio_mats::MATERIALS.name()];
-        LIST
-    }
-
-    fn reads(&self) -> &'static [&'static str] {
-        let mut reads = vec![
-            self.input,
-            OIT_ACCUMULATION,
-            OIT_TRANSMITTANCE,
-            OIT_REFRACTION,
-        ];
-        reads.extend(self.input_alias);
-        helio_frame_api::static_names(&reads)
-    }
-
-    fn writes(&self) -> &'static [&'static str] {
-        helio_frame_api::static_names(&[self.output])
-    }
-
-    fn declare_resources(&self, builder: &mut ResourceBuilder) {
-        builder.read(self.input);
-        if let Some(alias) = self.input_alias {
-            builder.read(alias);
-        }
-        builder.read(OIT_ACCUMULATION);
-        builder.read(OIT_TRANSMITTANCE);
-        builder.read(OIT_REFRACTION);
-        builder.write_color_raw(self.output, self.format, ResourceSize::MatchSurface);
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
-        self.glass.update(
-            ctx.device,
-            ctx.queue,
-            ctx.scene_buffers.get(helio_mats::MATERIALS.key()),
-        );
+        self.glass
+            .update(ctx.device, ctx.queue, ctx.ports.rows(self.io.materials));
         Ok(())
     }
 
-    fn render_pass_descriptor_with_storage<'a>(
+    fn render_pass_descriptor<'a>(
         &'a self,
-        _target: &'a wgpu::TextureView,
-        _depth: &'a wgpu::TextureView,
-        _resources: &'a helio_core::ResourceRegistry<'a>,
+        _ctx: &DescriptorContext<'a>,
         _storage: &'a mut helio_core::RenderFrameStorage,
     ) -> Option<wgpu::RenderPassDescriptor<'a>> {
         // It opens its own passes: the blur levels, then the composite.
@@ -1553,23 +1500,21 @@ impl RenderPass for TransparentCompositePass {
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
-        let view = |name: &'static str| {
-            ctx.registry
-                .get::<&wgpu::TextureView>(helio_core::ResourceKey::new(name))
-                .map(|view| (*view).clone())
-                .ok_or_else(|| helio_core::Error::ResourceNotFound(name.to_string()))
-        };
-        let scene = view(self.input)?;
-        let accumulation = view(OIT_ACCUMULATION)?;
-        let transmittance = view(OIT_TRANSMITTANCE)?;
-        let refraction = view(OIT_REFRACTION)?;
-        let output = view(self.output)?;
+        // Without the layers (the accumulation is off) the colour passes on.
+        if !ctx.written(self.io.accumulation) {
+            ctx.forward(self.io.out, self.io.color);
+            return Ok(());
+        }
+        let scene = ctx.view(self.io.color);
+        let accumulation = ctx.view(self.io.accumulation);
+        let transmittance = ctx.view(self.io.transmittance);
+        let refraction = ctx.view(self.io.refraction);
+        let output = ctx.view(self.io.out);
 
         // The blur levels, while the scene has glass to blur behind.
         let glass = ctx
-            .scene_buffers
-            .get(helio_mats::MATERIALS.key())
-            .is_some_and(|materials| self.glass.maybe_live(materials));
+            .rows(self.io.materials)
+            .is_some_and(|materials| self.glass.maybe_live(&materials));
         if self.blur_levels == 0 || !glass {
             if self.levels.take().is_some() {
                 self.bindings = None;
@@ -1651,28 +1596,16 @@ impl RenderPass for TransparentCompositePass {
 }
 
 impl RenderPass for TransparentPass {
-    fn declare_frame_demands(
-        &mut self,
-        _ctx: &helio_core::PrepareContext,
-        demands: &mut helio_core::FrameDemands,
-    ) {
-        // Transparent surfaces are shadowed by the maps, unless traced.
-        if self.drew_layers && self.surface_shadows() == SurfaceShadows::Maps {
-            demands.demand(helio_light_api::SUN_SHADOW_MAPS);
-        }
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
-    fn scene_buffers(&self) -> &'static [&'static str] {
-        const LIST: &[&str] = &[
-            helio_mesh_api::MESH_INDICES.name(),
-            helio_mesh_api::MESH_VERTICES.name(),
-            helio_mats::MATERIALS.name(),
-            helio_light_api::SCENE_LIGHTS.name(),
-            helio_mesh_api::SKIN_CACHE_ROWS.name(),
-            helio_mesh_api::SKIN_CACHE.name(),
-            helio_mesh_api::MESH_POOL_VERTICES.name(),
-        ];
-        LIST
+    fn declare_frame_demands(&mut self, _ctx: &PrepareContext, demands: &mut Demands<'_>) {
+        // Transparent surfaces are shadowed by the maps, unless traced.
+        let maps = self.io.lit.and_then(|lit| lit.shadow_maps);
+        if let (true, Some(maps)) = (self.drew_layers, maps) {
+            maps.demand(demands);
+        }
     }
 
     /// The material variants on the screen, before the graph is.
@@ -1699,134 +1632,27 @@ impl RenderPass for TransparentPass {
         }
     }
 
-    fn reads(&self) -> &'static [&'static str] {
-        if self.role == helio_mats::ProgramRole::Feedback {
-            return &[
-                helio_mats::MATERIAL_TEXTURES,
-                helio_frame_api::gbuffer::DEPTH,
-                "object_batch",
-                "culled_batch",
-            ];
-        }
-        // The scene colour drawn over and the medium are named when the pass
-        // is built, so declared once per distinct list.
-        let mut reads = Vec::with_capacity(8);
-        reads.push(helio_mats::MATERIAL_TEXTURES);
-        if let Some(media) = self.media {
-            reads.extend([media.grid, media.parameters]);
-        }
-        if let Some(front) = self.front {
-            reads.extend([front.light, front.reach]);
-            reads.extend(front.soft);
-        }
-        reads.extend([
-            helio_frame_api::gbuffer::DEPTH,
-            helio_light_api::LIGHT_ZBINS,
-            helio_light_api::LIGHT_ZBIN_DATA,
-            helio_core::resource_keys::RENDER_ENVIRONMENT,
-            "object_batch",
-            "culled_batch",
-        ]);
-        helio_frame_api::static_names(&reads)
-    }
-
-    fn writes(&self) -> &'static [&'static str] {
-        if self.role == helio_mats::ProgramRole::Feedback {
-            return &[];
-        }
-        let mut writes = Vec::with_capacity(4);
-        writes.extend([OIT_ACCUMULATION, OIT_TRANSMITTANCE, OIT_REFRACTION]);
-        if self.reactive_mask {
-            writes.push(helio_frame_api::color::REACTIVE_MASK);
-        }
-        helio_frame_api::static_names(&writes)
-    }
-
-    fn declare_resources(&self, builder: &mut ResourceBuilder) {
-        if self.role == helio_mats::ProgramRole::Feedback {
-            // Draws into no target: the frame's depth, read-only, and the draws.
-            builder.read(helio_mats::MATERIAL_TEXTURES);
-            builder.read(helio_frame_api::gbuffer::DEPTH);
-            builder.read("object_batch");
-            builder.read("culled_batch");
-            return;
-        }
-        builder.write_color_raw(
-            OIT_ACCUMULATION,
-            ACCUMULATION_FORMAT,
-            ResourceSize::MatchSurface,
-        );
-        builder.write_color_raw(
-            OIT_TRANSMITTANCE,
-            TRANSMITTANCE_FORMAT,
-            ResourceSize::MatchSurface,
-        );
-        builder.write_color_raw(
-            OIT_REFRACTION,
-            REFRACTION_FORMAT,
-            ResourceSize::MatchSurface,
-        );
-        if self.reactive_mask {
-            builder.write_color_raw(
-                helio_frame_api::color::REACTIVE_MASK,
-                wgpu::TextureFormat::R8Unorm,
-                helio_core::graph::ResourceSize::MatchSurface,
-            );
-        }
-        builder.read(helio_mats::MATERIAL_TEXTURES);
-        if let Some(media) = self.media {
-            builder.read(media.grid);
-            builder.read(media.parameters);
-        }
-        if let Some(front) = self.front {
-            for name in [Some(front.light), Some(front.reach), front.soft] {
-                name.into_iter()
-                    .for_each(|name| builder.read_optional(name));
-            }
-        }
-        builder.read(helio_frame_api::gbuffer::DEPTH);
-        builder.read(helio_light_api::LIGHT_ZBINS);
-        builder.read(helio_light_api::LIGHT_ZBIN_DATA);
-        builder.read_optional(helio_light_api::SUN_OCCLUSION_MAPS);
-        builder.read_optional(helio_light_api::SUN_OCCLUSION_PAGES);
-        builder.read_optional(helio_light_api::SUN_OCCLUSION_FRAME);
-        builder.read_optional(helio_frame_api::lighting::sky::SKY_FRAME);
-        builder.read_optional(helio_frame_api::lighting::sky::SKY_TABLE);
-        builder.read_optional(helio_frame_api::lighting::sky::SKY_RADIANCE);
-        if let Some(lamps) = &self.lamps {
-            lamps.declare(builder);
-        }
-        if self.surrounding_light() == SurroundingLight::Probes {
-            builder.read_optional(helio_gi_api::GI_FRAME);
-            builder.read_optional(helio_gi_api::GI_PROBES);
-        }
-        match self.surface_shadows() {
-            SurfaceShadows::None => {}
-            SurfaceShadows::Maps => helio_light_api::ForwardShadows::declare(builder),
-            SurfaceShadows::Rays => helio_mesh_api::RayOccluders::declare(builder),
-        }
-        builder.read("object_batch");
-        builder.read("culled_batch");
-    }
-
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
         if self.role == helio_mats::ProgramRole::Shading {
             // Read back only when the material rows change.
             self.glass.update(
                 ctx.device,
                 ctx.queue,
-                ctx.scene_buffers.get(helio_mats::MATERIALS.key()),
+                ctx.ports.rows(self.io.scene.materials),
             );
         }
-        // The environment's ambient, as the opaque lighting takes it.
-        let (ambient_color, ambient_intensity) = ctx
-            .registry
-            .get::<helio_core::RenderEnvironment>(helio_core::resource_keys::render_environment())
+        // The environment's ambient, as the opaque lighting takes it. The
+        // feedback pass lights nothing and only reads the frame's values.
+        let environment = self.io.lit.map(|lit| ctx.ports.value(lit.environment));
+        let (ambient_color, ambient_intensity) = environment
             .map_or(([0.0; 3], 0.0), |environment| {
                 (environment.ambient_color, environment.ambient_intensity)
             });
-        let scene_lights = ctx.scene_buffers.get(helio_light_api::SCENE_LIGHTS.key());
-        let light_count = scene_lights.map_or(0, |lights| lights.row_capacity());
+        let light_count = self
+            .io
+            .lit
+            .and_then(|lit| ctx.ports.rows(lit.lights))
+            .map_or(0, |lights| lights.row_capacity());
         ctx.write_buffer(
             &self.globals_buf,
             0,
@@ -1853,16 +1679,17 @@ impl RenderPass for TransparentPass {
         Ok(())
     }
 
-    fn render_pass_descriptor_with_storage<'a>(
+    fn render_pass_descriptor<'a>(
         &'a self,
-        _target: &'a wgpu::TextureView,
-        depth: &'a wgpu::TextureView,
-        resources: &'a helio_core::ResourceRegistry<'a>,
-        storage: &'a mut helio_core::RenderFrameStorage,
+        ctx: &DescriptorContext<'a>,
+        _storage: &'a mut helio_core::RenderFrameStorage,
     ) -> Option<wgpu::RenderPassDescriptor<'a>> {
         if self.role == helio_mats::ProgramRole::Feedback {
             // A render the pass does not run in opens no render pass at all.
-            if helio_mats::feedback::skips(resources) {
+            if helio_mats::feedback::skips(
+                ctx.ports.texture(self.io.depth),
+                ctx.ports.try_value(self.io.scene.material_table).as_deref(),
+            ) {
                 return None;
             }
             // No target: the frame's depth, read-only (the pass samples it as its
@@ -1870,7 +1697,9 @@ impl RenderPass for TransparentPass {
             return Some(wgpu::RenderPassDescriptor {
                 label: Some("Transparent Feedback"),
                 color_attachments: &[],
-                depth_stencil_attachment: Some(helio_mats::feedback::depth_attachment(depth)),
+                depth_stencil_attachment: Some(helio_mats::feedback::depth_attachment(
+                    ctx.ports.view(self.io.depth),
+                )),
                 timestamp_writes: None,
                 occlusion_query_set: None,
                 multiview_mask: None,
@@ -1878,7 +1707,6 @@ impl RenderPass for TransparentPass {
         }
         // The shading pass opens its own passes (the back faces, then the
         // layers: `execute`).
-        let _ = (resources, storage);
         None
     }
 
@@ -1891,9 +1719,12 @@ impl RenderPass for TransparentPass {
         if !drew && self.role == helio_mats::ProgramRole::Shading {
             // Nothing transparent this frame: the composite still reads the
             // layers, cleared.
-            let targets = self.layer_targets(ctx)?;
-            let attachments = targets.attachments();
-            let depth = ctx.depth.clone();
+            let targets = self.layer_targets(ctx);
+            let loads = targets.iter().map(|targets| targets.attachments());
+            let Some(attachments) = loads.into_iter().next() else {
+                return Ok(());
+            };
+            let depth = ctx.view(self.io.depth);
             let descriptor =
                 Self::layers_descriptor(&attachments, &depth, self.timing_query.as_ref());
             drop(ctx.begin_render_pass(&descriptor));
@@ -1907,53 +1738,49 @@ struct LayerTargets {
     accumulation: wgpu::TextureView,
     transmittance: wgpu::TextureView,
     refraction: wgpu::TextureView,
-    reactive: Option<wgpu::TextureView>,
+    /// The mask and whether this pass clears it (its first writer).
+    reactive: Option<(wgpu::TextureView, wgpu::LoadOp<wgpu::Color>)>,
 }
 
 impl LayerTargets {
     /// The layers' attachments, cleared: no radiance, the scene behind kept
     /// whole, no refraction, no coverage.
     fn attachments(&self) -> Vec<Option<wgpu::RenderPassColorAttachment<'_>>> {
-        let cleared = |view, color| {
+        let attachment = |view, load| {
             Some(wgpu::RenderPassColorAttachment {
                 view,
                 resolve_target: None,
                 depth_slice: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(color),
+                    load,
                     store: wgpu::StoreOp::Store,
                 },
             })
         };
+        let clear = wgpu::LoadOp::Clear;
         let mut attachments = vec![
-            cleared(&self.accumulation, wgpu::Color::TRANSPARENT),
-            cleared(&self.transmittance, wgpu::Color::WHITE),
-            cleared(&self.refraction, wgpu::Color::TRANSPARENT),
+            attachment(&self.accumulation, clear(wgpu::Color::TRANSPARENT)),
+            attachment(&self.transmittance, clear(wgpu::Color::WHITE)),
+            attachment(&self.refraction, clear(wgpu::Color::TRANSPARENT)),
         ];
-        if let Some(reactive) = &self.reactive {
-            attachments.push(cleared(reactive, wgpu::Color::TRANSPARENT));
+        if let Some((reactive, load)) = &self.reactive {
+            attachments.push(attachment(reactive, *load));
         }
         attachments
     }
 }
 
 impl TransparentPass {
-    fn layer_targets(&self, ctx: &PassContext) -> HelioResult<LayerTargets> {
-        let view = |name: &'static str| {
-            ctx.registry
-                .get::<&wgpu::TextureView>(helio_core::ResourceKey::new(name))
-                .map(|view| (*view).clone())
-                .ok_or_else(|| helio_core::Error::ResourceNotFound(name.to_string()))
-        };
-        Ok(LayerTargets {
-            accumulation: view(OIT_ACCUMULATION)?,
-            transmittance: view(OIT_TRANSMITTANCE)?,
-            refraction: view(OIT_REFRACTION)?,
-            reactive: if self.reactive_mask {
-                Some(view(helio_frame_api::color::REACTIVE_MASK)?)
-            } else {
-                None
-            },
+    /// The layer targets; `None` in the feedback pass, which draws none.
+    fn layer_targets(&self, ctx: &PassContext) -> Option<LayerTargets> {
+        let targets = self.io.lit?.targets;
+        Some(LayerTargets {
+            accumulation: ctx.view(targets.accumulation),
+            transmittance: ctx.view(targets.transmittance),
+            refraction: ctx.view(targets.refraction),
+            reactive: targets
+                .reactive
+                .map(|mask| (ctx.view(mask), ctx.load_op(mask, wgpu::Color::TRANSPARENT))),
         })
     }
 
@@ -1983,11 +1810,10 @@ impl TransparentPass {
     /// way, and no before the first, so a scene without glass never allocates;
     /// glass that appears is drawn unmeasured (no back face) for those frames.
     fn scene_has_glass(&self, ctx: &PassContext) -> bool {
-        ctx.scene_buffers
-            .get(helio_mats::MATERIALS.key())
+        ctx.rows(self.io.scene.materials)
             .and_then(|materials| {
                 self.glass
-                    .answer(materials)
+                    .answer(&materials)
                     .or_else(|| self.glass.last_answer())
             })
             .unwrap_or(false)
@@ -2126,23 +1952,9 @@ impl TransparentPass {
     /// Draws the transparent layers (`TransparentPass::execute`); whether it
     /// drew (opened its passes) or found nothing to draw.
     fn record(&mut self, ctx: &mut PassContext) -> HelioResult<bool> {
-        let Some(batch) = ctx
-            .registry
-            .get::<helio_mesh_api::ObjectBatchFrameData<'_>>(helio_core::ResourceKey::new(
-                "object_batch",
-            ))
-        else {
-            return Ok(false);
-        };
-        let Some(culled) = ctx
-            .registry
-            .get::<helio_mesh_api::CulledBatchFrameData<'_>>(helio_core::ResourceKey::new(
-                "culled_batch",
-            ))
-        else {
-            return Ok(false);
-        };
-        let segments = culled.segments;
+        let batch = ctx.value(self.io.batch);
+        let culled = ctx.value(self.io.culled);
+        let segments = &culled.segments;
         if segments
             .in_bucket(helio_mesh_api::ShadingBucket::Transparent)
             .next()
@@ -2151,81 +1963,47 @@ impl TransparentPass {
             return Ok(false);
         }
 
-        let Some(vertices_handle) = ctx.scene_buffers.get(helio_mesh_api::MESH_VERTICES.key())
-        else {
-            return Ok(false);
-        };
-        let Some(indices_handle) = ctx.scene_buffers.get(helio_mesh_api::MESH_INDICES.key()) else {
+        let (Some(vertices_handle), Some(indices_handle)) = (
+            ctx.rows(self.io.scene.vertices),
+            ctx.rows(self.io.scene.indices),
+        ) else {
             return Ok(false);
         };
         let vertices = &vertices_handle.buffer;
         let indices = &indices_handle.buffer;
+        let depth = ctx.view(self.io.depth);
+        let lit = self.io.lit;
 
         // Rebuild bind group 1 (lights + z-bin data + sun occlusion + materials)
         // when buffer handles change.
-        let zbins =
-            ctx.registry
-                .get::<helio_light_api::LightZBinGrid<'_>>(helio_core::ResourceKey::new(
-                    helio_light_api::LIGHT_ZBINS,
-                ));
-        let (sun_maps, sun_pages, sun_frame) = match (
-            ctx.registry
-                .texture_binding(helio_light_api::SUN_OCCLUSION_MAPS),
-            ctx.registry
-                .buffer_binding(helio_light_api::SUN_OCCLUSION_PAGES),
-            ctx.registry
-                .buffer_binding(helio_light_api::SUN_OCCLUSION_FRAME),
-        ) {
-            (Some(m), Some(p), Some(f)) => (m.clone(), p.clone(), f.clone()),
-            _ => (
-                self.no_sun_maps.clone(),
-                self.no_sun_pages.clone(),
-                self.no_sun_frame.clone(),
-            ),
-        };
-        let lights_handle = ctx.scene_buffers.get(helio_light_api::SCENE_LIGHTS.key());
-        let lights_buf = lights_handle
-            .map(|handle| &handle.buffer)
-            .unwrap_or(batch.instances);
         let stand_in = self
             .stand_in
             .get_or_insert_with(|| helio_mats::MaterialStandIn::new(ctx.device, ctx.queue));
-        let material_textures = ctx
-            .registry
-            .get::<helio_mats::MaterialTextureBindings<'_>>(helio_mats::material_textures())
-            .unwrap_or_else(|| stand_in.textures());
+        let table = ctx.try_value(self.io.scene.material_table);
         if self.role == helio_mats::ProgramRole::Feedback
-            && helio_mats::feedback::skips(ctx.registry)
+            && helio_mats::feedback::skips(ctx.texture(self.io.depth).as_ref(), table.as_deref())
         {
             // Not a render the feedback pass runs in (its cadence, off, or a
             // multiview frame).
             return Ok(false);
         }
-        let materials_handle = ctx.scene_buffers.get(helio_mats::MATERIALS.key());
+        let views = table.as_deref().map(|table| table.view_refs());
+        let material_textures = match (table.as_deref(), views.as_deref()) {
+            (Some(table), Some(views)) => table.bindings(views),
+            _ => stand_in.textures(),
+        };
+        let materials_handle = ctx.rows(self.io.scene.materials);
         let materials_buf = materials_handle
-            .map(|handle| &handle.buffer)
-            .unwrap_or(stand_in.rows());
-        let materials_epoch = materials_handle.map_or(0, |handle| handle.epoch as usize);
-        // SceneDB epoch, not this frame's handle address: a reallocated
-        // lights buffer can land at the same address.
-        let lights_ptr = lights_handle.map_or(usize::MAX, |handle| handle.epoch as usize);
-        let bg1_key = (
-            lights_ptr,
-            zbins.map(|z| z.data.clone()),
-            sun_maps.clone(),
-            sun_pages.clone(),
-            materials_epoch,
-            material_textures.version,
-        );
+            .as_ref()
+            .map_or(stand_in.rows(), |handle| &handle.buffer);
+        let materials_epoch = materials_handle
+            .as_ref()
+            .map_or(0, |handle| handle.epoch as usize);
         let feedback = self.role == helio_mats::ProgramRole::Feedback;
         if feedback {
             // The material rows, their texture metadata and the table, with the
             // demand buffer and the guard's inputs; no lights.
-            let key = (
-                materials_epoch,
-                material_textures.version,
-                ctx.depth.clone(),
-            );
+            let key = (materials_epoch, material_textures.version, depth.clone());
             let epoch = (key.0, key.1);
             if let Some(group) = self.feedback_groups.get(epoch, &key.2) {
                 self.bind_group_1 = Some(group);
@@ -2252,7 +2030,7 @@ impl TransparentPass {
                     &mut entries,
                     7,
                     &material_textures,
-                    ctx.depth,
+                    &depth,
                 );
                 let group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("Transparent Feedback BG 1"),
@@ -2262,87 +2040,95 @@ impl TransparentPass {
                 self.feedback_groups.insert(epoch, key.2, group.clone());
                 self.bind_group_1 = Some(group);
             }
-        } else if self.bind_group_1_key.as_ref() != Some(&bg1_key) {
-            let zbin_data = zbins.map(|z| z.data).unwrap_or(&self.no_zbins);
-            let mut entries = vec![
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: lights_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: zbin_data.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&sun_maps),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: sun_pages.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: materials_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: material_textures.material_textures.as_entire_binding(),
-                },
-            ];
-            self.material_binding.append_bind_group_entries(
-                &mut entries,
-                7,
-                material_textures.texture_views,
-                material_textures.sampler,
-                material_textures.entries,
-                material_textures.graph_textures,
+        } else if let Some(lit) = &lit {
+            let lights_buf = ctx.buffer(lit.lights);
+            // Without the lights' binning (no lights installed) every tile is
+            // empty: an empty z-bin header.
+            let zbin_data = ctx
+                .try_buffer(lit.zbins)
+                .unwrap_or_else(|| self.no_zbins.clone());
+            let sun_maps = ctx.view(lit.sun_maps);
+            let sun_pages = ctx.buffer(lit.sun_pages);
+            // SceneDB epoch, not this frame's handle address: a reallocated
+            // lights buffer can land at the same address.
+            let lights_epoch = ctx
+                .rows(lit.lights)
+                .map_or(usize::MAX, |handle| handle.epoch as usize);
+            let bg1_key = (
+                lights_epoch,
+                Some(zbin_data.clone()),
+                sun_maps.clone(),
+                sun_pages.clone(),
+                materials_epoch,
+                material_textures.version,
             );
-            self.bind_group_1 = Some(ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("Transparent BG 1"),
-                layout: &self.bind_group_layout_1,
-                entries: &entries,
-            }));
-            self.bind_group_1_key = Some(bg1_key);
+            if self.bind_group_1_key.as_ref() == Some(&bg1_key) {
+                // Current: the lights, their binning and the table are the same.
+            } else {
+                let mut entries = vec![
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: lights_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: zbin_data.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&sun_maps),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: sun_pages.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: materials_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: material_textures.material_textures.as_entire_binding(),
+                    },
+                ];
+                self.material_binding.append_bind_group_entries(
+                    &mut entries,
+                    7,
+                    material_textures.texture_views,
+                    material_textures.sampler,
+                    material_textures.entries,
+                    material_textures.graph_textures,
+                );
+                self.bind_group_1 =
+                    Some(ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("Transparent BG 1"),
+                        layout: &self.bind_group_layout_1,
+                        entries: &entries,
+                    }));
+                self.bind_group_1_key = Some(bg1_key);
+            }
         }
 
         // Rebuild bind group 0 (camera + globals + instances) when buffer
         // handles change -- `batch.instances` is a `GrowableBuffer` that can
         // reallocate across frames as the scene grows, so this can't be
         // built once at construction time (mirrors `bind_group_1`'s pattern).
-        let skin_buf = ctx
-            .scene_buffers
-            .get(helio_mesh_api::SKIN_CACHE.key())
-            .map(|h| h.buffer.clone())
-            .unwrap_or_else(|| batch.instances.clone());
-        let palette_buf = ctx
-            .scene_buffers
-            .get(helio_mesh_api::SKIN_CACHE_ROWS.key())
-            .map(|h| h.buffer.clone())
-            .unwrap_or_else(|| batch.instances.clone());
-        let sky = |name, absent: &wgpu::Buffer| {
-            ctx.registry
-                .get::<&wgpu::Buffer>(helio_core::ResourceKey::new(name))
-                .unwrap_or(absent)
-                .clone()
-        };
+        // The feedback role's group 0 is the same without the lighting, which
+        // its layout binds as blanks.
+        let skin_buf = ctx.buffer(self.io.skin);
+        let palette_buf = ctx.buffer(self.io.skin_rows);
+        // Read before the pass changes itself: the bindings may borrow its stand-in.
+        let feedback_origin = material_textures.feedback_origin;
+        let sky_radiance = ctx.view(self.io.frame.sky_radiance);
         let bg0_key = [
             ctx.camera.clone(),
             batch.instances.clone(),
             skin_buf,
             palette_buf,
-            sky(helio_frame_api::lighting::sky::SKY_FRAME, &self.no_sky[0]),
-            sky(helio_frame_api::lighting::sky::SKY_TABLE, &self.no_sky[1]),
-            sun_frame,
+            ctx.buffer(self.io.frame.sky_frame),
+            ctx.buffer(self.io.frame.sky_table),
+            ctx.buffer(self.io.frame.sun_frame),
         ];
-        let sky_radiance = ctx
-            .registry
-            .get::<&wgpu::TextureView>(helio_core::ResourceKey::new(
-                helio_frame_api::lighting::sky::SKY_RADIANCE,
-            ))
-            .map_or_else(|| self.no_sky_radiance.clone(), |view| (*view).clone());
-        // Read before the pass changes itself: the bindings may borrow its stand-in.
-        let feedback_origin = material_textures.feedback_origin;
         // The glass back faces this pass draws, while the scene has glass (the
         // feedback role draws none).
         let glass = !feedback && self.scene_has_glass(ctx);
@@ -2359,25 +2145,34 @@ impl TransparentPass {
             || self.no_glass_back.clone(),
             |back| back.first_depth.clone(),
         );
-        // The probes of the frame's GI, both or neither.
-        let probes = (self.surrounding_light() == SurroundingLight::Probes)
-            .then(|| {
-                ctx.registry
-                    .buffer_binding(helio_gi_api::GI_FRAME)
-                    .zip(ctx.registry.buffer_binding(helio_gi_api::GI_PROBES))
-            })
-            .flatten()
-            .map(|(frame, probes)| [frame.clone(), probes.clone()]);
+        // The probes' buffers (zeros without GI), and whether GI made them.
+        let probes = lit.and_then(|lit| lit.probes).map(|[frame, records]| {
+            (
+                [ctx.buffer(frame), ctx.buffer(records)],
+                ctx.written(frame) && ctx.written(records),
+            )
+        });
+        let lamps_ports = lit.and_then(|lit| lit.lamps);
+        let lamps = self
+            .lamps
+            .as_mut()
+            .zip(lamps_ports)
+            .map(|(lamps, ports)| lamps.bound(ctx, &ports));
         let bg0_key = (
             bg0_key,
-            [sky_radiance, ctx.depth.clone(), glass_back, glass_normals],
-            self.lamps.as_mut().map(|lamps| lamps.bound(ctx)),
-            self.no_probes.as_ref().map(|none| {
+            [
+                sky_radiance.clone(),
+                depth.clone(),
+                glass_back,
+                glass_normals,
+            ],
+            lamps,
+            probes.as_ref().map(|(buffers, _)| {
                 (
-                    probes.as_ref().unwrap_or(none).clone(),
+                    buffers.clone(),
                     self.light_grid.as_ref().map_or_else(
                         // Any 3D texture: nothing reads it without a grid.
-                        || self.no_sky_radiance.clone(),
+                        || sky_radiance.clone(),
                         |grid| grid.view().clone(),
                     ),
                 )
@@ -2470,28 +2265,29 @@ impl TransparentPass {
 
         // The medium belongs to its producer; retain only borrowed GPU handles
         // in this derived binding cache. Without one, a zero-range bypass.
-        let view = |name: Option<&'static str>, stand_in| {
-            name.and_then(|name| {
-                ctx.registry
-                    .get::<&wgpu::TextureView>(helio_core::ResourceKey::new(name))
-            })
-            .unwrap_or(stand_in)
-            .clone()
+        let medium = lit.and_then(|lit| ctx.try_value(lit.medium));
+        let front = lit
+            .and_then(|lit| lit.front)
+            .and_then(|front| ctx.try_value(front));
+        let front = front.as_deref();
+        let view = |view: Option<&wgpu::TextureView>, stand_in: &wgpu::TextureView| {
+            view.unwrap_or(stand_in).clone()
         };
-        let front = self.front;
         let medium_views = [
-            view(self.media.map(|media| media.grid), &self.medium_fallback),
-            view(front.and_then(|front| front.soft), &self.medium_fallback),
-            view(front.map(|front| front.light), &self.no_front[0]),
-            view(front.map(|front| front.reach), &self.no_front[1]),
+            view(
+                medium.as_deref().map(|media| &media.grid),
+                &self.medium_fallback,
+            ),
+            view(
+                front.and_then(|front| front.soft.as_ref()),
+                &self.medium_fallback,
+            ),
+            view(front.map(|front| &front.light), &self.no_front[0]),
+            view(front.map(|front| &front.reach), &self.no_front[1]),
         ];
-        let medium_parameters = self
-            .media
-            .and_then(|media| {
-                ctx.registry
-                    .get::<&wgpu::Buffer>(helio_core::ResourceKey::new(media.parameters))
-            })
-            .unwrap_or(&self.medium_fallback_parameters);
+        let medium_parameters = medium
+            .as_deref()
+            .map_or(&self.medium_fallback_parameters, |media| &media.parameters);
         let medium_key = (medium_views, medium_parameters.clone());
         if self.medium_key.as_ref() != Some(&medium_key) {
             let bind = |binding, resource| wgpu::BindGroupEntry { binding, resource };
@@ -2501,7 +2297,7 @@ impl TransparentPass {
                 bind(1, wgpu::BindingResource::Sampler(&self.medium_sampler)),
                 bind(2, medium_parameters.as_entire_binding()),
             ];
-            if front.is_some() {
+            if self.front_fits {
                 entries.extend(
                     (3..)
                         .zip(in_front)
@@ -2525,18 +2321,19 @@ impl TransparentPass {
                 ),
             )
             .clone();
-        let numbers = helio_mesh_api::draw_vertices(ctx.scene_buffers, &slots).clone();
+        let pool_vertices = ctx.rows(self.io.pool_vertices).map(|handle| handle.buffer);
+        let numbers = helio_mesh_api::draw_vertices(pool_vertices.as_ref(), &slots).clone();
         let shadow_group = self
             .shadows
             .as_mut()
-            .map(|shadows| shadows.bind_group(ctx).clone());
+            .zip(lit)
+            .and_then(|(shadows, lit)| shadows.bind_group(ctx, &lit));
         // Before the layers' own passes, in the same encoder.
-        if let (Some(grid), Some(probes)) = (&mut self.light_grid, &probes) {
+        if let (Some(grid), Some((probes, true))) = (&mut self.light_grid, &probes) {
             grid.fill(ctx, probes);
         }
         // What the draws read of the frame while a pass holds it.
         let device = ctx.device.clone();
-        let registry = ctx.registry;
         let (width, height) = (ctx.width, ctx.height);
         if glass {
             // The back faces first: where light that entered a glass body
@@ -2588,10 +2385,9 @@ impl TransparentPass {
                 }
             }
         }
-        let layers = (!feedback).then(|| self.layer_targets(ctx)).transpose()?;
+        let layers = self.layer_targets(ctx);
         let attachments = layers.as_ref().map(LayerTargets::attachments);
         let timing = self.timing_query.clone();
-        let depth = ctx.depth.clone();
         let descriptor = attachments
             .as_ref()
             .map(|attachments| Self::layers_descriptor(attachments, &depth, timing.as_ref()));
@@ -2633,7 +2429,10 @@ impl TransparentPass {
                 rp.set_pipeline(pipeline);
                 segments.draw(&mut rp, index);
                 if feedback {
-                    helio_mats::feedback::note_drawn_at(registry, self.feedback_layout.divisor);
+                    helio_mats::feedback::note_drawn_at(
+                        table.as_deref(),
+                        self.feedback_layout.divisor,
+                    );
                 }
             }
         }

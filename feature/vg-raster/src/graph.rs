@@ -14,11 +14,15 @@
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use helio_core::graph::{ResourceBuilder, ResourceFormat, ResourceSize};
-use helio_core::{PassContext, PrepareContext, RenderPass, ResourceKey, Result as HelioResult};
+use helio_core::graph::ports::{
+    Access, Buffer, Contract, Io, Opt, Port, PortDecl, Texture, Value,
+};
+use helio_core::{
+    PassContext, PassIo, PortReads, PrepareContext, RenderPass, Result as HelioResult,
+};
 use helio_pass_vg_cull::{
-    range_offset, state, sw_dispatch_args_offset,
-    sw_masked_dispatch_args_offset, VgCullFrameData, VgCullInputs, ARGS_BYTE_OFFSET,
+    range_offset, run_columns, state, sw_dispatch_args_offset,
+    sw_masked_dispatch_args_offset, VgCullFrameData, VgCullInputsData, ARGS_BYTE_OFFSET,
     ARGS_PHASE_BYTES, BIN_COUNT, BIN_SW, BIN_SW_MASKED,
 };
 use helio_vg_format::VgRun;
@@ -26,29 +30,146 @@ use wgpu::util::DeviceExt;
 
 use crate::{VgChainClip, VgMaskedInputs, VgMaskedShare, VgRaster, VgRasterConfig, VgRasterInputs, VgRasterStage, VgTargets};
 
-/// [`VgRasterFrameData`] after phase 0, of the frame's own run
-/// ([`VgRun::DIRECT`]`.raster_early`; every run names its own).
-pub const KEY_RASTER_EARLY: &str = VgRun::DIRECT.raster_early;
-/// [`VgRasterFrameData`] after phase 1 (final), of
-/// the frame's own run ([`VgRun::DIRECT`]`.raster`).
-pub const KEY_RASTER: &str = VgRun::DIRECT.raster;
-
-/// What the shading reads. `Copy` so it lives in the frame
-/// registry.
+/// One run's raster columns.
 #[derive(Clone, Copy)]
-pub struct VgRasterFrameData<'a> {
+pub struct VgRasterColumns {
+    /// What the shading reads, after phase 0.
+    pub raster_early: Contract<Value<VgRasterFrameData>>,
+    /// The same after phase 1 (final).
+    pub raster: Contract<Value<VgRasterFrameData>>,
+    /// The run's [`VgRasterShared`], offered to hosts.
+    pub handle: Contract<Value<VgRasterShared>>,
+}
+
+/// `run`'s columns.
+pub const fn raster_columns(run: &VgRun) -> VgRasterColumns {
+    VgRasterColumns {
+        raster_early: Contract::<Value<VgRasterFrameData>>::value(
+            run.raster_early,
+            "helio.vg.raster_frame",
+        ),
+        raster: Contract::<Value<VgRasterFrameData>>::value(run.raster, "helio.vg.raster_frame"),
+        handle: Contract::<Value<VgRasterShared>>::value(
+            run.names.raster_early,
+            "helio.vg.raster_handle",
+        ),
+    }
+}
+
+/// What the shading reads.
+#[derive(Clone)]
+pub struct VgRasterFrameData {
     /// `R32Uint` Tier 1 ids (`abi::VIS_EMPTY` where nothing was drawn).
-    pub vis: &'a wgpu::TextureView,
+    pub vis: wgpu::TextureView,
     /// Tier 1 `Depth32Float` (reversed-Z).
-    pub depth: &'a wgpu::TextureView,
+    pub depth: wgpu::TextureView,
     /// Tier 2 keys, `width * height` of `vec2<u32>{id, depth bits}`.
-    pub sw_keys: &'a wgpu::Buffer,
+    pub sw_keys: wgpu::Buffer,
     /// Per-tile software-raster counters, `vec2<u32>{triangles, pixel hits}`
     /// (row-major, [`abi::TILE_SIZE`] pixels square); valid after the late pass.
-    pub tile_counters: &'a wgpu::Buffer,
+    pub tile_counters: wgpu::Buffer,
     pub width: u32,
     pub height: u32,
     pub tiles: [u32; 2],
+}
+
+impl VgRasterFrameData {
+    fn of(t: &VgTargets) -> Self {
+        Self {
+            vis: t.vis_view.clone(),
+            depth: t.depth_view.clone(),
+            sw_keys: t.sw_keys.clone(),
+            tile_counters: t.tile_counters.clone(),
+            width: t.width,
+            height: t.height,
+            tiles: [t.tiles_x, t.tiles_y],
+        }
+    }
+}
+
+/// The frame's portal chains, as a run drawn through them reads them.
+#[derive(Clone, Copy)]
+struct ChainPorts {
+    chains: Opt<Buffer>,
+    stages: Opt<Buffer>,
+    mask: Opt<Texture>,
+    view_remaps: Opt<Buffer>,
+}
+
+/// What both raster phases read.
+#[derive(Clone, Copy)]
+struct RecordPorts {
+    inputs: Opt<Value<VgCullInputsData>>,
+    instance_context: Opt<Buffer>,
+    materials: Port<Buffer>,
+    material_table: Opt<Value<helio_mats::MaterialTable>>,
+    chain: Option<ChainPorts>,
+}
+
+impl RecordPorts {
+    fn declare(io: &mut Io, run: &VgRun) -> Self {
+        let columns = run_columns(run);
+        Self {
+            inputs: io.maybe("cull_inputs", columns.inputs),
+            instance_context: io.maybe("instance_context", columns.instance_context),
+            materials: io.scene(helio_mats::MATERIALS),
+            material_table: io.maybe("material_table", helio_mats::MATERIAL_TABLE),
+            chain: run.chained().then(|| ChainPorts {
+                chains: io.maybe("portal_chains", helio_portal_api::PORTAL_CHAINS),
+                stages: io.maybe("portal_stages", helio_portal_api::PORTAL_STAGES),
+                mask: io.maybe("portal_mask", helio_portal_api::PORTAL_MASK),
+                view_remaps: io.maybe("view_remaps", helio_frame_api::lighting::VIEW_REMAPS),
+            }),
+        }
+    }
+}
+
+/// The ports of [`VgRasterEarlyPass`].
+#[derive(Clone, Copy)]
+pub struct VgRasterEarlyPorts {
+    record: RecordPorts,
+    cull: Opt<Value<VgCullFrameData>>,
+    out: Port<Value<VgRasterFrameData>>,
+    handle: Port<Value<VgRasterShared>>,
+}
+
+impl VgRasterEarlyPorts {
+    pub fn declare(io: &mut Io, run: &VgRun) -> Self {
+        let columns = raster_columns(run);
+        Self {
+            record: RecordPorts::declare(io, run),
+            cull: io.maybe("cull_early_data", run_columns(run).cull_early),
+            out: io.publish("raster_early_out", columns.raster_early),
+            handle: io.offer("raster_handle", columns.handle),
+        }
+    }
+}
+
+/// The ports of [`VgRasterLatePass`].
+#[derive(Clone, Copy)]
+pub struct VgRasterLatePorts {
+    record: RecordPorts,
+    early: Opt<Value<VgRasterFrameData>>,
+    cull: Opt<Value<VgCullFrameData>>,
+    out: Port<Value<VgRasterFrameData>>,
+}
+
+impl VgRasterLatePorts {
+    pub fn declare(io: &mut Io, run: &VgRun) -> Self {
+        let columns = raster_columns(run);
+        Self {
+            record: RecordPorts::declare(io, run),
+            early: io.maybe("raster_early_data", columns.raster_early),
+            cull: io.maybe("cull_late_data", run_columns(run).cull),
+            out: io.publish("raster_out", columns.raster),
+        }
+    }
+}
+
+fn declared<P>(declare: impl FnOnce(&mut Io) -> P) -> (Vec<PortDecl>, P) {
+    let mut io = Io::default();
+    let ports = declare(&mut io);
+    (io.into_ports(), ports)
 }
 
 struct Shared {
@@ -144,55 +265,6 @@ impl VgRasterShared {
     }
 }
 
-/// Cloned handles of the targets, kept so `publish` can lend them.
-struct Published {
-    vis: wgpu::TextureView,
-    depth: wgpu::TextureView,
-    sw_keys: wgpu::Buffer,
-    tile_counters: wgpu::Buffer,
-    width: u32,
-    height: u32,
-    tiles: [u32; 2],
-}
-
-impl Published {
-    fn of(t: &VgTargets) -> Self {
-        Self {
-            vis: t.vis_view.clone(),
-            depth: t.depth_view.clone(),
-            sw_keys: t.sw_keys.clone(),
-            tile_counters: t.tile_counters.clone(),
-            width: t.width,
-            height: t.height,
-            tiles: [t.tiles_x, t.tiles_y],
-        }
-    }
-
-    fn data<'a>(&self) -> VgRasterFrameData<'a> {
-        // SAFETY: the handles live in `self`, which the graph keeps alive for
-        // longer than the frame registry (same bridge as the other passes that
-        // publish pass-owned resources); they are only replaced in `execute`.
-        unsafe {
-            VgRasterFrameData {
-                vis: std::mem::transmute(&self.vis),
-                depth: std::mem::transmute(&self.depth),
-                sw_keys: std::mem::transmute(&self.sw_keys),
-                tile_counters: std::mem::transmute(&self.tile_counters),
-                width: self.width,
-                height: self.height,
-                tiles: self.tiles,
-            }
-        }
-    }
-}
-
-fn cull_inputs<'a>(
-    registry: &'a helio_core::ResourceRegistry<'a>,
-    run: &VgRun,
-) -> Option<VgCullInputs<'a>> {
-    registry.get::<VgCullInputs<'a>>(ResourceKey::new(run.inputs))
-}
-
 /// What a stage's GPU time is listed as: the pass it is part of, then the stage.
 fn stage_name(run: &VgRun, phase: u32, stage: VgRasterStage) -> &'static str {
     macro_rules! stages {
@@ -224,13 +296,13 @@ fn record_phase(
     shared: &VgRasterShared,
     ctx: &mut PassContext,
     run: &VgRun,
-    cull_key: &'static str,
+    ports: &RecordPorts,
+    cull: Opt<Value<VgCullFrameData>>,
     phase: u32,
-) -> Option<Published> {
-    let inputs = cull_inputs(ctx.registry, run)?;
-    let cull = ctx
-        .registry
-        .get::<VgCullFrameData<'_>>(ResourceKey::new(cull_key))?;
+) -> Option<VgRasterFrameData> {
+    let data = ctx.try_value(ports.inputs)?;
+    let inputs = data.as_inputs();
+    let cull = ctx.try_value(cull)?;
     let mut guard = lock(&shared.0);
     let Shared {
         raster, targets, ..
@@ -240,11 +312,14 @@ fn record_phase(
     let hw_offset = ARGS_BYTE_OFFSET + u64::from(phase) * ARGS_PHASE_BYTES;
     // Cut-out clusters need the material table; without it the cull emits none
     // either (it gets the same `materials` buffer).
-    let masked = match (
-        ctx.scene_buffers.get(helio_mats::MATERIALS.key()),
-        ctx.registry
-            .get::<helio_mats::MaterialTextureBindings<'_>>(helio_mats::material_textures()),
-    ) {
+    let material_rows = ctx.rows(ports.materials);
+    let table = ctx.try_value(ports.material_table);
+    let views = table.as_ref().map(|table| table.view_refs());
+    let textures = table
+        .as_ref()
+        .zip(views.as_ref())
+        .map(|(table, views)| table.bindings(views));
+    let masked = match (material_rows.as_ref(), textures) {
         (Some(materials), Some(material_textures)) => Some(VgMaskedInputs {
             materials: &materials.buffer,
             material_textures,
@@ -270,35 +345,44 @@ fn record_phase(
     };
     // A run drawn through portal chains: the chains it clips to, as the
     // portals published them this frame.
-    let clip = inputs.remaps.and_then(|remaps| {
-        let reg = ctx.registry;
-        Some(VgChainClip {
-            remaps,
-            chains: reg.buffer(ResourceKey::new(helio_portal_api::PORTAL_CHAINS))?,
-            stages: reg.buffer(ResourceKey::new(helio_portal_api::PORTAL_STAGES))?,
-            mask: ctx.resource_pool.get_view(helio_portal_api::PORTAL_MASK)?,
-            view_remaps: reg.buffer(ResourceKey::new(helio_frame_api::lighting::VIEW_REMAPS))?,
-        })
+    let chain = ports.chain.and_then(|chain| {
+        Some((
+            ctx.try_buffer(chain.chains)?,
+            ctx.try_buffer(chain.stages)?,
+            ctx.try_view(chain.mask)?,
+            ctx.try_buffer(chain.view_remaps)?,
+        ))
     });
+    let clip = inputs
+        .remaps
+        .zip(chain.as_ref())
+        .map(|(remaps, (chains, stages, mask, view_remaps))| VgChainClip {
+            remaps,
+            chains,
+            stages,
+            mask,
+            view_remaps,
+        });
+    let contexts = ctx.try_buffer(ports.instance_context);
     let raster_inputs = VgRasterInputs {
         frame: ctx.frame_num as u32,
         camera: ctx.camera,
         view_index: 0,
         pages: inputs.stream.page_pool,
         asset_quant: inputs.stream.asset_quant,
-        visible: cull.visible_clusters,
+        visible: &cull.visible_clusters,
         vg_instances: inputs.instances,
         objects: inputs.objects,
         published: inputs.published_objects.zip(inputs.composed_parts),
         // The contexts the run's cull wrote this frame, when it publishes them.
-        contexts: ctx.registry.buffer(ResourceKey::new(run.instance_context)),
-        hw_indirect: cull.state,
+        contexts: contexts.as_ref(),
+        hw_indirect: &cull.state,
         hw_indirect_offset: hw_offset,
-        hw_ranges: cull.state,
+        hw_ranges: &cull.state,
         hw_ranges_offset: range_offset(phase, 0),
-        sw_meta: cull.state,
+        sw_meta: &cull.state,
         sw_meta_offset_words: state::RANGES + phase * BIN_COUNT * 2 + BIN_SW * 2,
-        sw_dispatch: cull.state,
+        sw_dispatch: &cull.state,
         sw_dispatch_offset: sw_dispatch_args_offset(phase),
         masked,
         clip,
@@ -318,15 +402,17 @@ fn record_phase(
     let timer: Option<crate::VgRasterTimer<'_>> = if timed { Some(&mut time) } else { None };
     raster.encode_phase(device, queue, &mut rec, targets, &raster_inputs, phase, timer);
     if phase == 1 && crate::probe::enabled(run.names.raster_early) {
-        crate::probe::record(ctx.device, &mut rec, run.names.raster_early, cull.state, cull.visible_clusters, inputs.instances, inputs.published_objects.zip(inputs.composed_parts), inputs.stream.asset_quant, cull.bin_capacity);
+        crate::probe::record(ctx.device, &mut rec, run.names.raster_early, &cull.state, &cull.visible_clusters, inputs.instances, inputs.published_objects.zip(inputs.composed_parts), inputs.stream.asset_quant, cull.bin_capacity);
     }
-    Some(Published::of(targets))
+    Some(VgRasterFrameData::of(targets))
 }
 
 /// Phase 0: draw what the early cull selected.
 pub struct VgRasterEarlyPass {
+    decls: Vec<PortDecl>,
+    ports: VgRasterEarlyPorts,
     shared: VgRasterShared,
-    published: Option<Published>,
+    published: Option<VgRasterFrameData>,
     run: &'static VgRun,
     gate: Option<helio_vg_format::VgRunGate>,
 }
@@ -337,7 +423,10 @@ impl VgRasterEarlyPass {
     }
 
     pub fn new(shared: VgRasterShared, run: &'static VgRun) -> Self {
+        let (decls, ports) = declared(|io| VgRasterEarlyPorts::declare(io, run));
         Self {
+            decls,
+            ports,
             shared,
             published: None,
             run,
@@ -369,20 +458,16 @@ impl RenderPass for VgRasterEarlyPass {
             .set_debug_view(helio_vg_format::debug_view::VgDebugView::from_id(mode).is_some());
     }
 
-    fn reads(&self) -> &'static [&'static str] {
-        &[helio_mats::MATERIAL_TEXTURES]
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
-    fn declare_resources(&self, builder: &mut ResourceBuilder) {
-        builder.read(self.run.inputs);
-        builder.read(self.run.cull_early);
-        // Written by the run's cull when it publishes contexts; a stand-in otherwise.
-        builder.read_optional(self.run.instance_context);
-        builder.write_buffer(self.run.raster_early);
+    fn offer(&self, io: &mut PassIo) {
+        io.publish(self.ports.handle, self.shared.clone());
     }
 
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
-        if cull_inputs(ctx.registry, self.run).is_some() {
+        if ctx.ports.try_value(self.ports.record.inputs).is_some() {
             self.shared
                 .ensure_targets(ctx.device, ctx.width, ctx.height);
         }
@@ -390,32 +475,40 @@ impl RenderPass for VgRasterEarlyPass {
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
-        self.published = record_phase(&self.shared, ctx, self.run, self.run.cull_early, 0);
+        self.published = record_phase(
+            &self.shared,
+            ctx,
+            self.run,
+            &self.ports.record,
+            self.ports.cull,
+            0,
+        );
         Ok(())
     }
 
-    fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
-        if let Some(p) = &self.published {
-            frame.write(
-                ResourceKey::new(self.run.raster_early),
-                p.data(),
-                self.run.names.raster_early,
-            );
+    fn publish(&self, io: &mut PassIo) {
+        if let Some(published) = &self.published {
+            io.publish(self.ports.out, published.clone());
         }
     }
 }
 
 /// Phase 1: draw the late cull's delta.
 pub struct VgRasterLatePass {
+    decls: Vec<PortDecl>,
+    ports: VgRasterLatePorts,
     shared: VgRasterShared,
-    published: Option<Published>,
+    published: Option<VgRasterFrameData>,
     run: &'static VgRun,
     gate: Option<helio_vg_format::VgRunGate>,
 }
 
 impl VgRasterLatePass {
     pub fn new(shared: VgRasterShared, run: &'static VgRun) -> Self {
+        let (decls, ports) = declared(|io| VgRasterLatePorts::declare(io, run));
         Self {
+            decls,
+            ports,
             shared,
             published: None,
             run,
@@ -441,37 +534,29 @@ impl RenderPass for VgRasterLatePass {
         self.run.names.raster_late
     }
 
-    fn reads(&self) -> &'static [&'static str] {
-        &[helio_mats::MATERIAL_TEXTURES]
-    }
-
-    fn declare_resources(&self, builder: &mut ResourceBuilder) {
-        builder.read(self.run.raster_early);
-        builder.read(self.run.cull);
-        builder.read_optional(self.run.instance_context);
-        builder.write_buffer(self.run.raster);
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
         self.published = None;
-        if ctx
-            .registry
-            .get::<VgRasterFrameData<'_>>(ResourceKey::new(self.run.raster_early))
-            .is_none()
-        {
+        if ctx.try_value(self.ports.early).is_none() {
             return Ok(());
         }
-        self.published = record_phase(&self.shared, ctx, self.run, self.run.cull, 1);
+        self.published = record_phase(
+            &self.shared,
+            ctx,
+            self.run,
+            &self.ports.record,
+            self.ports.cull,
+            1,
+        );
         Ok(())
     }
 
-    fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
-        if let Some(p) = &self.published {
-            frame.write(
-                ResourceKey::new(self.run.raster),
-                p.data(),
-                self.run.names.raster_late,
-            );
+    fn publish(&self, io: &mut PassIo) {
+        if let Some(published) = &self.published {
+            io.publish(self.ports.out, published.clone());
         }
     }
 }
@@ -529,9 +614,38 @@ struct HizBase {
     run: Option<(wgpu::TextureView, wgpu::Buffer)>,
 }
 
+/// The ports of [`VgHizPass`].
+#[derive(Clone, Copy)]
+pub struct VgHizPorts {
+    inputs: Opt<Value<VgCullInputsData>>,
+    depth: Port<Texture>,
+    /// What phase 0 drew ([`VgHizSource::PhaseZero`]).
+    early: Option<Opt<Value<VgRasterFrameData>>>,
+    out: Port<Texture>,
+}
+
+impl VgHizPorts {
+    pub fn declare(io: &mut Io, run: &VgRun, source: VgHizSource) -> Self {
+        let columns = run_columns(run);
+        let (label, out) = match source {
+            VgHizSource::PhaseZero => ("hiz_late_out", columns.hiz_late),
+            VgHizSource::FrameDepth => ("hiz_early_out", columns.hiz_early),
+        };
+        Self {
+            inputs: io.maybe("cull_inputs", columns.inputs),
+            depth: io.host("depth", helio_frame_api::gbuffer::DEPTH),
+            early: (source == VgHizSource::PhaseZero)
+                .then(|| io.maybe("raster_early_data", raster_columns(run).raster_early)),
+            out: io.write(label, out, Access::StorageWrite),
+        }
+    }
+}
+
 /// Builds a Hi-Z pyramid ([`VgHizSource`]) into a graph texture the run's cull
 /// samples.
 pub struct VgHizPass {
+    decls: Vec<PortDecl>,
+    ports: VgHizPorts,
     run: &'static VgRun,
     source: VgHizSource,
     gate: Option<helio_vg_format::VgRunGate>,
@@ -645,7 +759,10 @@ impl VgHizPass {
                 cache: None,
             })
         };
+        let (decls, ports) = declared(|io| VgHizPorts::declare(io, run, source));
         Self {
+            decls,
+            ports,
             run,
             source,
             gate: None,
@@ -786,13 +903,6 @@ impl VgHizPass {
 }
 
 impl VgHizPass {
-    fn output(&self) -> &'static str {
-        match self.source {
-            VgHizSource::PhaseZero => self.run.hiz_late,
-            VgHizSource::FrameDepth => self.run.hiz_early,
-        }
-    }
-
     fn pass_name(&self) -> &'static str {
         match self.source {
             VgHizSource::PhaseZero => self.run.names.hiz_late,
@@ -819,19 +929,8 @@ impl RenderPass for VgHizPass {
         self.pass_name()
     }
 
-    fn declare_resources(&self, builder: &mut ResourceBuilder) {
-        // After the drawers before the run: their depth.
-        builder.read(helio_core::resource_keys::DEPTH);
-        if self.source == VgHizSource::PhaseZero {
-            builder.read(self.run.raster_early);
-        }
-        // Full mip chain is allocated for R32Float by the graph (like `hiz`).
-        builder.write_color(
-            self.output(),
-            ResourceFormat::R32Float,
-            ResourceSize::MatchSurface,
-        );
-        builder.with_extra_usage(wgpu::TextureUsages::STORAGE_BINDING);
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn on_resize(&mut self, _device: &wgpu::Device, _size: helio_core::RenderSize) {
@@ -842,30 +941,32 @@ impl RenderPass for VgHizPass {
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
         // Nothing to cull this frame: no pyramid.
-        if ctx
-            .registry
-            .get::<VgCullInputs<'_>>(ResourceKey::new(self.run.inputs))
-            .is_none()
-        {
+        if ctx.try_value(self.ports.inputs).is_none() {
             return Ok(());
         }
-        let run = match self.source {
-            VgHizSource::PhaseZero => {
-                let Some(early) = ctx
-                    .registry
-                    .get::<VgRasterFrameData<'_>>(ResourceKey::new(self.run.raster_early))
-                else {
+        let early = match self.ports.early {
+            Some(port) => {
+                let Some(early) = ctx.try_value(port) else {
                     return Ok(());
                 };
-                Some((early.depth, early.sw_keys))
+                Some(early)
             }
-            VgHizSource::FrameDepth => None,
+            None => None,
         };
-        let Some(texture) = ctx.resource_pool.get_texture(self.output()) else {
+        let Some(texture) = ctx.texture(self.ports.out) else {
             return Ok(());
         };
-        let (device, depth, width, height) = (ctx.device, ctx.depth, ctx.width, ctx.height);
-        self.record(device, &mut ctx.graphics_cmds(), texture, depth, run, width, height);
+        let depth = ctx.view(self.ports.depth);
+        let (device, width, height) = (ctx.device, ctx.width, ctx.height);
+        self.record(
+            device,
+            &mut ctx.graphics_cmds(),
+            &texture,
+            &depth,
+            early.as_ref().map(|e| (&e.depth, &e.sw_keys)),
+            width,
+            height,
+        );
         Ok(())
     }
 }

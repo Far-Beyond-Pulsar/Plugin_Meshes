@@ -113,6 +113,9 @@ fn vg_inst_composed(inst: VgInstance) -> bool { return (inst.flags & VG_INST_COM
 fn vg_inst_published(inst: VgInstance) -> bool { return (inst.flags & VG_INST_PUBLISHED) != 0u; }
 // The asset-local part row a cluster's parts start at (`GpuCluster::part_index`).
 fn vg_cluster_part(c: VgCluster) -> u32 { return c.flags >> VG_CLUSTER_PART_SHIFT; }
+// About how many triangles the asset is drawn with for every pixel it covers, at an
+// error of one pixel (`helio_vg_format::crowding`).
+fn vg_asset_crowding(h: VgAssetHeader) -> f32 { return bitcast<f32>(h.triangle_count); }
 
 const VG_PAGE_CLUSTER_SHIFT: u32 = 11u;
 const VG_PAGE_CLUSTER_MASK: u32 = 2047u;

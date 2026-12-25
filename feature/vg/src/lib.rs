@@ -62,24 +62,30 @@
 
 use std::sync::Arc;
 
-use helio_core::graph::ResourceBuilder;
-use helio_core::{
-    BufferKey, PassContext, PrepareContext, RenderGraph, RenderPass, ResourceKey,
-    Result as HelioResult,
+use helio_core::graph::ports::{
+    Buffer, Contract, Io, Opt, Port, PortDecl, Ports, Value,
 };
-use helio_pass_vg_bvh::{keys as bvh_keys, VgBvhPass};
+use helio_core::{
+    PassContext, PassIo, PortReads, PrepareContext, RenderGraph, RenderPass, Result as HelioResult,
+};
+use helio_feature_api::NodeBuild;
+use helio_pass_vg_bvh::{tree_contracts, VgBvhPass, VgBvhPorts};
 use helio_pass_vg_cull::{
-    VgCullConfig, VgCullDemand, VgCullDynamic, VgCullEarlyPass, VgCullInputs, KEY_CULL,
+    run_columns, VgCullConfig, VgCullDemand, VgCullDynamic, VgCullEarlyPass, VgCullEarlyPorts,
+    VgCullFrameData, VgCullInputsData, VgCullLatePorts,
 };
 use helio_pass_vg_raster::{
-    VgHizPass, VgHizSource, VgRasterConfig, VgRasterPasses, VgRasterShared, KEY_RASTER,
+    raster_columns, VgHizPass, VgHizPorts, VgHizSource, VgRasterConfig, VgRasterEarlyPorts,
+    VgRasterFrameData, VgRasterLatePorts, VgRasterPasses, VgRasterShared,
 };
-use helio_pass_vg_shade::{VgShadePass, VgShadeSources};
-use helio_vg_format::{VgInstanceSource, VgMode, VgPublished, VgRun, VgRunGate};
-use helio_vg_stream::{VgRuntime, VgStreamBuffers};
+use helio_pass_vg_shade::{VgShadePass, VgShadePorts, VgShadeSources};
+use helio_vg_format::{VgMode, VgRun, VgRunGate};
+use helio_vg_stream::VgRuntime;
 
-/// Ordering marker written by [`VgStreamBeginPass`].
-pub const KEY_STREAM: &str = "vg_stream";
+/// Ordering marker written by [`VgStreamBeginPass`]: the frame's run services
+/// the stream before its inputs are gathered.
+pub const VG_STREAM: Contract<Value<()>> =
+    Contract::<Value<()>>::value("vg_stream", "helio.vg.stream");
 
 /// Whether `device` can run the virtual-geometry passes: the cull's bind
 /// group needs [`helio_pass_vg_cull::STORAGE_BUFFERS`] storage buffers (the
@@ -98,27 +104,28 @@ pub fn virtual_geometry_supported(device: &wgpu::Device) -> bool {
             .contains(wgpu::Features::INDIRECT_FIRST_INSTANCE)
 }
 
-fn lock_free_stream<'a>(buffers: &'a StreamSnapshot) -> VgStreamBuffers<'a> {
-    VgStreamBuffers {
-        page_pool: &buffers.stream[0],
-        residency: &buffers.stream[1],
-        nodes: &buffers.stream[2],
-        group_refs: &buffers.stream[3],
-        asset_headers: &buffers.stream[4],
-        asset_bases: &buffers.stream[5],
-        asset_quant: &buffers.stream[6],
-        feedback: &buffers.stream[7],
-    }
-}
-
-struct StreamSnapshot {
-    stream: [wgpu::Buffer; 8],
-}
-
 /// Services the store and starts the streaming step before any VG pass
 /// records.
 pub struct VgStreamBeginPass {
+    decls: Vec<PortDecl>,
+    out: Port<Value<()>>,
     runtime: VgRuntime,
+}
+
+fn declare_stream_begin(io: &mut Io) -> Port<Value<()>> {
+    io.publish("stream_out", VG_STREAM)
+}
+
+impl VgStreamBeginPass {
+    fn new(runtime: VgRuntime) -> Self {
+        let mut io = Io::default();
+        let out = declare_stream_begin(&mut io);
+        Self {
+            decls: io.into_ports(),
+            out,
+            runtime,
+        }
+    }
 }
 
 impl RenderPass for VgStreamBeginPass {
@@ -126,8 +133,8 @@ impl RenderPass for VgStreamBeginPass {
         "VgStream"
     }
 
-    fn declare_resources(&self, builder: &mut ResourceBuilder) {
-        builder.write_buffer(KEY_STREAM);
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
@@ -143,9 +150,41 @@ impl RenderPass for VgStreamBeginPass {
     fn execute(&mut self, _ctx: &mut PassContext) -> HelioResult<()> {
         Ok(())
     }
+
+    fn publish(&self, io: &mut PassIo) {
+        io.publish(self.out, ());
+    }
 }
 
-/// An owner's rows this frame ([`VgPublished`]).
+/// Where a run's instance and object rows come from.
+#[derive(Clone, Copy)]
+enum RowPorts {
+    /// The scene's rows, and an owner's after them.
+    Scene {
+        instances: Port<Buffer>,
+        objects: Port<Buffer>,
+        published: Option<PublishedPorts>,
+    },
+    /// Columns a pass publishes ([`helio_mesh_api::vg_run_instances`]).
+    Run {
+        instances: Opt<Buffer>,
+        objects: Opt<Buffer>,
+        remaps: Option<Opt<Buffer>>,
+        count: Option<Opt<Buffer>>,
+    },
+}
+
+/// The ports of an owner's rows ([`helio_mesh_api::VgPublishedInstances`]):
+/// absent in a frame whose owner publishes nothing.
+#[derive(Clone, Copy)]
+struct PublishedPorts {
+    instances: Opt<Buffer>,
+    objects: Opt<Buffer>,
+    composed_parts: Opt<Buffer>,
+    count: Opt<Buffer>,
+}
+
+/// An owner's rows this frame.
 struct PublishedRows {
     instances: wgpu::Buffer,
     objects: wgpu::Buffer,
@@ -153,14 +192,14 @@ struct PublishedRows {
     count: wgpu::Buffer,
 }
 
-impl PublishedRows {
-    fn of(registry: &helio_core::ResourceRegistry<'_>, keys: VgPublished) -> Option<Self> {
-        let buffer = |key: &'static str| registry.buffer(ResourceKey::new(key)).cloned();
-        Some(Self {
-            instances: buffer(keys.instances)?,
-            objects: buffer(keys.objects)?,
-            composed_parts: buffer(keys.composed_parts)?,
-            count: buffer(keys.count)?,
+impl PublishedPorts {
+    fn rows(self, ctx: &PrepareContext) -> Option<PublishedRows> {
+        let buffer = |port: Opt<Buffer>| ctx.ports.try_buffer(port).cloned();
+        Some(PublishedRows {
+            instances: buffer(self.instances)?,
+            objects: buffer(self.objects)?,
+            composed_parts: buffer(self.composed_parts)?,
+            count: buffer(self.count)?,
         })
     }
 }
@@ -169,42 +208,75 @@ fn instance_rows(buffer: &wgpu::Buffer) -> u32 {
     (buffer.size() / INSTANCE_BYTES) as u32
 }
 
-struct InputsSnapshot {
-    /// What the run reads: the scene's rows (or a registry run's), or the two
-    /// sets one after the other ([`VgInputsPass::merged`]).
-    instances: wgpu::Buffer,
-    /// The scene's rows to copy before the published ones, when there are both.
-    scene_instances: Option<wgpu::Buffer>,
-    objects: wgpu::Buffer,
-    published: Option<PublishedRows>,
-    /// The count of the seeded rows, when their producer publishes one.
-    count: Option<wgpu::Buffer>,
-    /// The first row that is not in the tree.
-    first_seeded: u32,
-    /// [`VgCullInputs::classic_while_compiling`].
-    classic_while_compiling: bool,
-    remaps: Option<wgpu::Buffer>,
-    stream: StreamSnapshot,
-    /// The run's instance BVH (nodes, header, items), if it has one.
-    tree: Option<[wgpu::Buffer; 3]>,
-    materials: Option<wgpu::Buffer>,
-    instance_count: u32,
-    demand: VgCullDemand,
+/// The ports of [`VgInputsPass`].
+#[derive(Clone, Copy)]
+struct VgInputsPorts {
+    rows: RowPorts,
+    /// `[nodes, header, items]` of a run with a tree.
+    tree: Option<[Opt<Buffer>; 3]>,
+    materials: Port<Buffer>,
+    out: Port<Value<VgCullInputsData>>,
 }
 
-/// Publishes [`VgCullInputs`] (`vg_cull_inputs`) when virtual geometry has
-/// something to draw this frame.
+impl VgInputsPorts {
+    fn declare(io: &mut Io, run: &VgRun) -> Self {
+        // The frame's run services the stream first; a later run reads what it
+        // streamed.
+        if !run.registry() {
+            io.maybe("stream", VG_STREAM);
+        }
+        let tree = run.tree.map(|tree| {
+            let columns = tree_contracts(tree);
+            [
+                io.maybe("tree_nodes", columns.nodes),
+                io.maybe("tree_header", columns.header),
+                io.maybe("tree_items", columns.items),
+            ]
+        });
+        let rows = match helio_mesh_api::vg_run_instances(run) {
+            None => RowPorts::Scene {
+                instances: io.scene(helio_mesh_api::VG_INSTANCE_ROWS),
+                objects: io.scene(helio_mesh_api::STATIC_OBJECTS),
+                published: helio_mesh_api::vg_published_instances(run).map(|columns| PublishedPorts {
+                    instances: io.maybe("published_instances", columns.instances),
+                    objects: io.maybe("published_objects", columns.objects),
+                    composed_parts: io.maybe("published_composed_parts", columns.composed_parts),
+                    count: io.maybe("published_instance_count", columns.count),
+                }),
+            },
+            Some(columns) => RowPorts::Run {
+                instances: io.maybe("run_instances", columns.instances),
+                objects: io.maybe("run_objects", columns.objects),
+                remaps: columns.remaps.map(|c| io.maybe("run_remaps", c)),
+                count: columns.count.map(|c| io.maybe("run_instance_count", c)),
+            },
+        };
+        Self {
+            rows,
+            tree,
+            materials: io.scene(helio_mats::MATERIALS),
+            out: io.publish("cull_inputs_out", run_columns(run).inputs),
+        }
+    }
+}
+
+/// Publishes a run's cull inputs ([`VgCullInputsData`]) when virtual geometry
+/// has something to draw this frame.
 pub struct VgInputsPass {
+    decls: Vec<PortDecl>,
+    ports: VgInputsPorts,
     runtime: VgRuntime,
     raster: VgRasterShared,
-    snapshot: Option<InputsSnapshot>,
+    snapshot: Option<VgCullInputsData>,
     run: &'static VgRun,
-    /// The owner's rows the run draws beside the scene's: the frame's own view
-    /// only (an owner culls for no other).
-    published: Option<VgPublished>,
+    /// Whether an owner's rows are drawn beside the scene's: in the frame's own
+    /// view only (an owner culls for no other).
+    owners: bool,
     /// The scene's rows and the published ones after them, one buffer because a
     /// visible cluster names its instance by one index. Remade when they grow.
     merged: Option<wgpu::Buffer>,
+    /// What [`Self::merged`] is copied from this frame, in order.
+    merges: Option<[wgpu::Buffer; 2]>,
     /// `static_objects` of a frame whose scene has none (published rows only):
     /// one zero row, never read.
     no_objects: wgpu::Buffer,
@@ -214,6 +286,36 @@ pub struct VgInputsPass {
 const INSTANCE_BYTES: u64 = std::mem::size_of::<helio_vg_format::GpuVgInstance>() as u64;
 
 impl VgInputsPass {
+    fn new(
+        device: &wgpu::Device,
+        runtime: VgRuntime,
+        raster: VgRasterShared,
+        run: &'static VgRun,
+        owners: bool,
+        gate: Option<VgRunGate>,
+    ) -> Self {
+        let mut io = Io::default();
+        let ports = VgInputsPorts::declare(&mut io, run);
+        Self {
+            decls: io.into_ports(),
+            ports,
+            runtime,
+            raster,
+            snapshot: None,
+            run,
+            owners,
+            merged: None,
+            merges: None,
+            no_objects: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("VG No Scene Objects"),
+                size: std::mem::size_of::<helio_mesh_api::StaticObjectRow>() as u64,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            }),
+            gate,
+        }
+    }
+
     /// The buffer of [`Self::merged`] with room for `rows`.
     fn merged_for(&mut self, device: &wgpu::Device, rows: u32) -> wgpu::Buffer {
         let bytes = u64::from(rows) * INSTANCE_BYTES;
@@ -240,32 +342,13 @@ impl RenderPass for VgInputsPass {
         self.run.names.inputs
     }
 
-    fn declare_resources(&self, builder: &mut ResourceBuilder) {
-        // The frame's run services the stream first; a later run reads what
-        // it streamed.
-        if !self.run.registry() {
-            builder.read(KEY_STREAM);
-        }
-        if let Some(tree) = self.run.tree {
-            builder.read(tree.nodes);
-            builder.read(tree.header);
-            builder.read(tree.items);
-        }
-        // Absent in a frame whose owner publishes nothing.
-        if let Some(p) = self.published {
-            for key in [p.instances, p.objects, p.composed_parts, p.count] {
-                builder.read_optional(key);
-            }
-        }
-        // A producer that does not count its rows yet publishes none: every row is seeded.
-        if let Some((_, _, Some(count))) = self.run.registry_keys() {
-            builder.read_optional(count);
-        }
-        builder.write_buffer(self.run.inputs);
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
         self.snapshot = None;
+        self.merges = None;
         let settings = self.runtime.settings();
         let debug = std::env::var_os("VG_DEBUG").is_some();
         if settings.mode == VgMode::Off || !self.runtime.any_ready() {
@@ -278,82 +361,87 @@ impl RenderPass for VgInputsPass {
             }
             return Ok(());
         }
-        let reg = ctx.registry;
-        let published = self.published.and_then(|keys| PublishedRows::of(reg, keys));
-        let tree = self.run.tree.and_then(|keys| {
-            Some([
-                reg.buffer(ResourceKey::new(keys.nodes))?.clone(),
-                reg.buffer(ResourceKey::new(keys.header))?.clone(),
-                reg.buffer(ResourceKey::new(keys.items))?.clone(),
-            ])
-        });
-        let (instances, objects, remaps) = match self.run.instances {
-            VgInstanceSource::Scene { .. } => {
+        let buffer = |port: Opt<Buffer>| ctx.ports.try_buffer(port).cloned();
+        let tree = self
+            .ports
+            .tree
+            .and_then(|[nodes, header, items]| Some([buffer(nodes)?, buffer(header)?, buffer(items)?]));
+        let (instances, objects, remaps, published, count) = match self.ports.rows {
+            RowPorts::Scene { instances, objects, published } => {
+                let published = published.filter(|_| self.owners).and_then(|ports| ports.rows(ctx));
                 // The scene's rows are drawn through the tree over them: all of it or none.
-                let scene = tree.as_ref().and_then(|_| {
-                    Some((
-                        ctx.scene_buffers.get(BufferKey::of(bvh_keys::INSTANCES))?.buffer.clone(),
-                        ctx.scene_buffers.get(BufferKey::of(bvh_keys::STATIC_OBJECTS))?.buffer.clone(),
-                    ))
-                });
-                match scene {
-                    Some((instances, objects)) => (Some(instances), objects, None),
-                    None if published.is_some() => (None, self.no_objects.clone(), None),
+                let scene = tree
+                    .as_ref()
+                    .and_then(|_| Some((ctx.ports.rows(instances)?.buffer.clone(), ctx.ports.rows(objects)?.buffer.clone())));
+                let (instances, objects) = match scene {
+                    Some((instances, objects)) => (Some(instances), objects),
+                    None if published.is_some() => (None, self.no_objects.clone()),
                     None => {
                         if debug {
                             eprintln!("VgInputs: vg_instances / static_objects not published");
                         }
                         return Ok(());
                     }
-                }
+                };
+                let count = published.as_ref().map(|p| p.count.clone());
+                (instances, objects, None, published, count)
             }
-            VgInstanceSource::Registry { instances, objects, remaps, .. } => {
-                let (Some(instances), Some(objects)) = (
-                    reg.buffer(ResourceKey::new(instances)),
-                    reg.buffer(ResourceKey::new(objects)),
-                ) else {
+            RowPorts::Run {
+                instances,
+                objects,
+                remaps,
+                count,
+            } => {
+                let (Some(instances), Some(objects)) = (buffer(instances), buffer(objects)) else {
                     return Ok(());
                 };
                 // A run drawn where its instances are has no remaps.
                 let remaps = match remaps {
-                    Some(key) => match reg.buffer(ResourceKey::new(key)) {
-                        Some(remaps) => Some(remaps.clone()),
+                    Some(port) => match buffer(port) {
+                        Some(remaps) => Some(remaps),
                         None => return Ok(()),
                     },
                     None => None,
                 };
-                (Some(instances.clone()), objects.clone(), remaps)
+                // A producer that does not count its rows yet publishes none: every row is seeded.
+                (Some(instances), objects, remaps, None, count.and_then(buffer))
             }
-        };
-        let count = match self.run.registry_keys() {
-            Some((_, _, count)) => count.and_then(|key| reg.buffer(ResourceKey::new(key))).cloned(),
-            None => published.as_ref().map(|p| p.count.clone()),
         };
         let Some((stream, largest)) = self.runtime.with_store(|store| {
             let b = store.stream_buffers();
-            let stream = StreamSnapshot {
-                stream: b.as_array().map(|buffer| buffer.clone()),
-            };
-            (stream, store.largest_asset())
+            (
+                b.as_array().map(|buffer| buffer.clone()),
+                store.largest_asset(),
+            )
         }) else {
             return Ok(());
         };
+        let materials = ctx.ports.rows(self.ports.materials).map(|m| m.buffer.clone());
         self.raster
             .ensure_targets(ctx.device, ctx.width, ctx.height);
         let scene_rows = instances.as_ref().map_or(0, instance_rows);
         let instance_count = scene_rows + published.as_ref().map_or(0, |p| instance_rows(&p.instances));
         if debug {
-            eprintln!("{}: ACTIVE, instance rows {instance_count} ({scene_rows} the scene's)", self.run.names.inputs);
+            eprintln!("{}: ACTIVE, instance rows {instance_count} ({scene_rows} the run's own)", self.run.names.inputs);
         }
-        let rows = match (&instances, &published) {
-            (Some(instances), None) => instances.clone(),
+        let rows = match (instances, &published) {
+            (Some(instances), None) => instances,
             (None, Some(published)) => published.instances.clone(),
-            _ => self.merged_for(ctx.device, instance_count),
+            (Some(instances), Some(published)) => {
+                self.merges = Some([instances, published.instances.clone()]);
+                self.merged_for(ctx.device, instance_count)
+            }
+            (None, None) => return Ok(()),
         };
-        // Every row: how many are live is known only to the GPU.
-        self.snapshot = Some(InputsSnapshot {
+        self.snapshot = Some(VgCullInputsData {
+            // Every row: how many are live is known only to the GPU.
+            instance_count,
+            demand: VgCullDemand::for_instances(instance_count, largest),
             // Seeded: the published rows after the scene's, and every row of a run with no tree.
             first_seeded: if self.run.tree.is_some() { scene_rows } else { 0 },
+            instances: rows,
+            objects,
+            remaps,
             // An instance set's producer draws it classic meanwhile. The scene's own rows are drawn
             // classic too where the project turned the meshes' run off and an owner's keeps it going.
             classic_while_compiling: if self.run.registry() {
@@ -361,20 +449,12 @@ impl RenderPass for VgInputsPass {
             } else {
                 published.is_some() && (scene_rows == 0 || !settings.meshes)
             },
-            instance_count,
-            demand: VgCullDemand::for_instances(instance_count, largest),
-            instances: rows,
-            scene_instances: instances.filter(|_| published.is_some()),
-            objects,
-            published,
-            count,
-            remaps,
+            published_objects: published.as_ref().map(|p| p.objects.clone()),
+            composed_parts: published.map(|p| p.composed_parts),
+            instance_count_words: count,
             stream,
             tree: tree.filter(|_| scene_rows != 0),
-            materials: ctx
-                .scene_buffers
-                .get(helio_mats::MATERIALS.key())
-                .map(|m| m.buffer.clone()),
+            materials,
         });
         Ok(())
     }
@@ -382,57 +462,48 @@ impl RenderPass for VgInputsPass {
     /// The scene's rows and the published ones, one after the other, where the
     /// frame has both.
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
-        let Some(s) = &self.snapshot else { return Ok(()) };
-        if let (Some(scene), Some(published)) = (&s.scene_instances, &s.published) {
-            let scene_bytes = u64::from(s.first_seeded) * INSTANCE_BYTES;
-            let published_bytes = u64::from(s.instance_count - s.first_seeded) * INSTANCE_BYTES;
+        if let (Some(inputs), Some(merges)) = (&self.snapshot, &self.merges) {
             let mut rec = ctx.graphics_cmds();
-            rec.copy_buffer_to_buffer(scene, 0, &s.instances, 0, scene_bytes);
-            rec.copy_buffer_to_buffer(&published.instances, 0, &s.instances, scene_bytes, published_bytes);
+            let mut at = 0;
+            for rows in merges {
+                let bytes = u64::from(instance_rows(rows)) * INSTANCE_BYTES;
+                rec.copy_buffer_to_buffer(rows, 0, &inputs.instances, at, bytes);
+                at += bytes;
+            }
         }
         Ok(())
     }
 
-    fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
-        let Some(s) = &self.snapshot else { return };
-        // SAFETY: the buffers are clones owned by `self`, which the graph keeps
-        // alive for longer than the frame registry; they are only replaced in
-        // `prepare`, before this frame's publish.
-        let inputs: VgCullInputs<'a> = unsafe {
-            std::mem::transmute::<VgCullInputs<'_>, VgCullInputs<'a>>(VgCullInputs {
-                instances: &s.instances,
-                objects: &s.objects,
-                stream: lock_free_stream(&s.stream),
-                tree: s.tree.as_ref().map(|[nodes, header, items]| {
-                    helio_pass_vg_cull::VgCullTree {
-                        nodes,
-                        header,
-                        items,
-                    }
-                }),
-                materials: s.materials.as_ref(),
-                instance_count: s.instance_count,
-                first_seeded: s.first_seeded,
-                demand: s.demand,
-                remaps: s.remaps.as_ref(),
-                published_objects: s.published.as_ref().map(|p| &p.objects),
-                composed_parts: s.published.as_ref().map(|p| &p.composed_parts),
-                instance_count_words: s.count.as_ref(),
-                classic_while_compiling: s.classic_while_compiling,
-            })
-        };
-        frame.write(
-            ResourceKey::new(self.run.inputs),
-            inputs,
-            self.run.names.inputs,
-        );
+    fn publish(&self, io: &mut PassIo) {
+        if let Some(inputs) = &self.snapshot {
+            io.publish(self.ports.out, inputs.clone());
+        }
     }
+}
+
+/// The ports of [`VgStreamEndPass`], declared for their order alone: it
+/// records after the direct run's cull and raster.
+fn declare_stream_end(io: &mut Io) {
+    io.maybe("cull_late_data", run_columns(&VgRun::DIRECT).cull);
+    io.maybe("raster_data", raster_columns(&VgRun::DIRECT).raster);
 }
 
 /// Records the page-request readback after the last pass that appends
 /// requests, so the next frame's `VgStream` can decode it.
 pub struct VgStreamEndPass {
+    decls: Vec<PortDecl>,
     runtime: VgRuntime,
+}
+
+impl VgStreamEndPass {
+    fn new(runtime: VgRuntime) -> Self {
+        let mut io = Io::default();
+        declare_stream_end(&mut io);
+        Self {
+            decls: io.into_ports(),
+            runtime,
+        }
+    }
 }
 
 impl RenderPass for VgStreamEndPass {
@@ -440,9 +511,8 @@ impl RenderPass for VgStreamEndPass {
         "VgStreamEnd"
     }
 
-    fn declare_resources(&self, builder: &mut ResourceBuilder) {
-        builder.read(KEY_CULL);
-        builder.read(KEY_RASTER);
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
@@ -465,6 +535,63 @@ impl RenderPass for VgStreamEndPass {
     }
 }
 
+/// The ports of every pass of a run's chain, for the node that adds it
+/// (`NodeDescriptor::with_ports`). `RUN` indexes [`RUNS`].
+pub(crate) struct RunChainPorts<const RUN: usize>;
+
+pub(crate) const RUNS: [&VgRun; 3] = [&VgRun::DIRECT, &VgRun::SECONDARY, &VgRun::SETS];
+pub(crate) const DIRECT_RUN: usize = 0;
+pub(crate) const SECONDARY_RUN: usize = 1;
+pub(crate) const SETS_RUN: usize = 2;
+
+impl<const RUN: usize> Ports for RunChainPorts<RUN> {
+    fn declare(io: &mut Io) -> Self {
+        let run = RUNS[RUN];
+        if !run.registry() {
+            declare_stream_begin(io);
+            VgBvhPorts::declare(io);
+            declare_stream_end(io);
+        }
+        VgInputsPorts::declare(io, run);
+        VgCullEarlyPorts::declare(io, run);
+        VgCullLatePorts::declare(io, run);
+        VgRasterEarlyPorts::declare(io, run);
+        VgRasterLatePorts::declare(io, run);
+        VgHizPorts::declare(io, run, VgHizSource::PhaseZero);
+        if run.builds_hiz_early {
+            VgHizPorts::declare(io, run, VgHizSource::FrameDepth);
+        }
+        VgShadePorts::declare(io, run);
+        Self
+    }
+}
+
+/// Where a run's passes go: a graph, or a node's build, which keeps another
+/// feature's pass off the node's pins.
+trait PassSink {
+    fn add(&mut self, pass: Box<dyn RenderPass>);
+    /// A pass the node does not own the ports of.
+    fn add_foreign(&mut self, pass: Box<dyn RenderPass>) {
+        self.add(pass);
+    }
+}
+
+impl PassSink for RenderGraph {
+    fn add(&mut self, pass: Box<dyn RenderPass>) {
+        self.add_pass(pass);
+    }
+}
+
+impl PassSink for NodeBuild<'_, '_> {
+    fn add(&mut self, pass: Box<dyn RenderPass>) {
+        self.graph.add_pass(pass);
+    }
+
+    fn add_foreign(&mut self, pass: Box<dyn RenderPass>) {
+        self.hidden(|build| build.graph.add_pass(pass));
+    }
+}
+
 /// The settings the cull re-reads every frame, for frames rendered at `scale`
 /// of the display's resolution.
 fn cull_settings(runtime: &VgRuntime, scale: f32) -> VgCullDynamic {
@@ -476,7 +603,7 @@ fn cull_settings(runtime: &VgRuntime, scale: f32) -> VgCullDynamic {
         mode: s.mode,
         two_phase_occlusion: s.two_phase_occlusion,
         fit_surface_bins: s.fit_surface_bins,
-        leaf_error: s.leaf_error,
+        crowded_error: s.crowded_error,
         ask_in_view: s.ask_in_view,
         sw_edge_px: s.sw_edge_px,
         sw_edge_masked_px: s.sw_edge_masked_px,
@@ -593,7 +720,7 @@ pub fn add_portal_virtual_geometry_passes(
 /// set dissolves over a distance. Returns whether it was added (as [`add_virtual_geometry_passes`]).
 #[allow(clippy::too_many_arguments)] // As `add_run`.
 pub fn add_mesh_set_virtual_geometry_passes(
-    graph: &mut RenderGraph,
+    build: &mut NodeBuild<'_, '_>,
     device: &Arc<wgpu::Device>,
     settings: &helio_vg_stream::VgSettings,
     view: helio_core::ViewDescription,
@@ -612,7 +739,7 @@ pub fn add_mesh_set_virtual_geometry_passes(
     let (gate, scale) = (sets.gate.clone(), settings.render_scale);
     // The producer draws its sets classic until the run's pipelines land: it reads the gate.
     let owners = [gate.clone()];
-    add_run(graph, device, runtime, scale, view, &VgRun::SETS, Some(gate), &owners, Default::default(), shade, Some(between));
+    add_run(build, device, runtime, scale, view, &VgRun::SETS, Some(gate), &owners, Default::default(), shade, Some(between));
     true
 }
 
@@ -631,7 +758,7 @@ struct Between<'a> {
 /// too. `owners` are told when the run's pipelines landed.
 #[allow(clippy::too_many_arguments)] // One caller a run; each argument is the run's.
 fn add_run(
-    graph: &mut RenderGraph,
+    graph: &mut dyn PassSink,
     device: &Arc<wgpu::Device>,
     runtime: VgRuntime,
     render_scale: f32,
@@ -678,8 +805,7 @@ fn add_run(
         ..VgCullConfig::default()
     };
     let (cull_early, cull_late) = VgCullEarlyPass::pair_sharing(device, cull_config, run, &shade_sources.cull);
-    let publishes = run.published().filter(|_| view.is_primary());
-    let plants = publishes.is_some();
+    let plants = run.published().is_some() && view.is_primary();
     // The report counts composed plants and `clade.cull` is theirs: the run that draws the
     // owners' instances has both.
     let mut cull_early = cull_early.with_settings_source(Arc::new(move || {
@@ -709,25 +835,9 @@ fn add_run(
 
     let streams = !registry && view.is_primary();
     if streams {
-        graph.add_pass(Box::new(VgStreamBeginPass {
-            runtime: runtime.clone(),
-        }));
+        graph.add(Box::new(VgStreamBeginPass::new(runtime.clone())));
     }
-    let inputs = VgInputsPass {
-        runtime: runtime.clone(),
-        raster: raster_shared,
-        snapshot: None,
-        run,
-        published: publishes,
-        merged: None,
-        no_objects: device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("VG No Scene Objects"),
-            size: std::mem::size_of::<helio_mesh_api::StaticObjectRow>() as u64,
-            usage: wgpu::BufferUsages::STORAGE,
-            mapped_at_creation: false,
-        }),
-        gate: gate.clone(),
-    };
+    let inputs = VgInputsPass::new(device, runtime.clone(), raster_shared, run, plants, gate.clone());
     let tau_runtime = runtime.clone();
     let shade = VgShadePass::for_run(device, run, shade_sources)
         .with_tau_source(Arc::new(move || tau_runtime.drawn_tau_px() * render_scale))
@@ -740,42 +850,42 @@ fn add_run(
     }
     match gate {
         None => {
-            graph.add_pass(Box::new(VgBvhPass::new(device)));
-            graph.add_pass(Box::new(inputs));
-            graph.add_pass(Box::new(cull_early));
-            graph.add_pass(Box::new(raster.early));
-            graph.add_pass(Box::new(raster.hiz_late));
-            graph.add_pass(Box::new(cull_late));
-            graph.add_pass(Box::new(raster.late));
+            graph.add(Box::new(VgBvhPass::new(device)));
+            graph.add(Box::new(inputs));
+            graph.add(Box::new(cull_early));
+            graph.add(Box::new(raster.early));
+            graph.add(Box::new(raster.hiz_late));
+            graph.add(Box::new(cull_late));
+            graph.add(Box::new(raster.late));
             if streams {
-                graph.add_pass(Box::new(VgStreamEndPass { runtime }));
+                graph.add(Box::new(VgStreamEndPass::new(runtime)));
             }
-            graph.add_pass(Box::new(shade));
+            graph.add(Box::new(shade));
         }
         Some(gate) => {
             // Its instances are what the producer's spatial query found: no
             // tree (the cull seeds each), an exact phase against this frame's
             // depth, and for a two-pass run a Hi-Z of its own phase-0 depth
             // that the late phase retests the deferred work against.
-            graph.add_pass(Box::new(inputs));
+            graph.add(Box::new(inputs));
             if run.builds_hiz_early {
-                graph.add_pass(Box::new(
+                graph.add(Box::new(
                     VgHizPass::new(device, run, VgHizSource::FrameDepth)
                         .with_gate(gate.clone())
                         .while_wanted(tests_depth.clone()),
                 ));
             }
-            graph.add_pass(Box::new(cull_early.with_gate(gate.clone())));
-            graph.add_pass(Box::new(raster.early.with_gate(gate.clone())));
+            graph.add(Box::new(cull_early.with_gate(gate.clone())));
+            graph.add(Box::new(raster.early.with_gate(gate.clone())));
             if two_pass {
-                graph.add_pass(Box::new(raster.hiz_late.with_gate(gate.clone()).while_wanted(tests_depth)));
+                graph.add(Box::new(raster.hiz_late.with_gate(gate.clone()).while_wanted(tests_depth)));
             }
             if let Some(between) = between {
-                graph.add_pass(between.late);
+                graph.add_foreign(between.late);
             }
-            graph.add_pass(Box::new(cull_late.with_gate(gate.clone())));
-            graph.add_pass(Box::new(raster.late.with_gate(gate.clone())));
-            graph.add_pass(Box::new(shade.with_gate(gate)));
+            graph.add(Box::new(cull_late.with_gate(gate.clone())));
+            graph.add(Box::new(raster.late.with_gate(gate.clone())));
+            graph.add(Box::new(shade.with_gate(gate)));
         }
     }
 }
