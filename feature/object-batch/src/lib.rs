@@ -24,24 +24,17 @@ mod winding;
 pub use feature::ObjectBatchFeature;
 
 use bytemuck::{Pod, Zeroable};
-use helio_core::{CommandRecorder, PassContext, PrepareContext, RenderPass, Result as HelioResult};
-use helio_mesh_api::StaticObjectRow;
-use pulsar_scenedb::gpu::BufferKey;
+use helio_core::frame_values::{fold_depth_draws, DEPTH_DRAW_SIGNATURE};
+use helio_core::graph::ports::{Access, Buffer, Io, Port, PortDecl, Ports, Value};
+use helio_core::{
+    BufferHandle, CommandRecorder, PassContext, PassIo, PrepareContext, RenderPass,
+    Result as HelioResult,
+};
+use helio_mesh_api::{ObjectBatchFrameData, StaticObjectRow};
 
 mod readback;
 
 const WG: u32 = 256;
-/// The scene join's structure marker (`crate::scene_join::
-/// OBJECTS_STRUCTURE_KEY`): moves only when objects are added, removed or
-/// change what they are, not when they move.
-const STRUCTURE_KEY: &str = helio_mesh_api::OBJECTS_STRUCTURE.name();
-/// The scene join's list of the object slots a frame that only moved objects
-/// rewrote (`crate::scene_join::OBJECTS_MOVED_KEY`).
-const MOVED_KEY: &str = helio_mesh_api::OBJECTS_MOVED.name();
-/// Scene buffer of per-`static_objects`-row flags: a non-zero row is drawn by
-/// another renderer (virtual geometry), so the main view's frustum cull skips
-/// it. Shadows still see the row: the classic geometry is the shadow proxy.
-const CLASSIC_SUPPRESSED_KEY: &str = helio_mesh_api::CLASSIC_SUPPRESSED.name();
 /// Byte offset of the one-workgroup-per-group dispatch size in
 /// `dispatch_args_groups` (see `cs_prepare_groups`).
 const GROUP_DISPATCH_OFFSET: u64 = 12;
@@ -271,6 +264,80 @@ pub enum BatchRun {
 
 pub type RangeTuple = (u32, u64, u32, u32);
 
+/// The pass's ports.
+#[derive(Clone, Copy)]
+struct BatchPorts {
+    static_objects: Port<Buffer>,
+    materials: Port<Buffer>,
+    /// Per-`static_objects`-row flags: a non-zero row is drawn by another
+    /// renderer (virtual geometry), so the main view's frustum cull skips it.
+    /// Shadows still see the row: the classic geometry is the shadow proxy.
+    suppressed: Port<Buffer>,
+    /// The scene join's structure marker: moves only when objects are added,
+    /// removed or change what they are, not when they move.
+    structure: Port<Buffer>,
+    /// The scene join's list of the object slots a frame that only moved
+    /// objects rewrote.
+    moved: Port<Buffer>,
+    batch: Port<Value<ObjectBatchFrameData>>,
+    signature: Port<Value<u64>>,
+    shadow_counts: Port<Buffer>,
+}
+
+impl Ports for BatchPorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            static_objects: io.scene(helio_mesh_api::STATIC_OBJECTS),
+            materials: io.scene(helio_mats::MATERIALS),
+            suppressed: io.scene(helio_mesh_api::CLASSIC_SUPPRESSED),
+            structure: io.scene(helio_mesh_api::OBJECTS_STRUCTURE),
+            moved: io.scene(helio_mesh_api::OBJECTS_MOVED),
+            batch: io.publish("object_batch", helio_mesh_api::OBJECT_BATCH),
+            signature: io.contribute("depth_draw_signature", DEPTH_DRAW_SIGNATURE, Access::Cpu),
+            shadow_counts: io.publish(
+                helio_light_api::SHADOW_CASTER_COUNTS.name,
+                helio_light_api::SHADOW_CASTER_COUNTS,
+            ),
+        }
+    }
+}
+
+/// The scene's rows a frame of the batch reads; absent ones are `None`. The
+/// graph pass takes them from its ports, a test gives them itself.
+#[derive(Clone, Copy, Default)]
+pub struct BatchInputs<'a> {
+    pub static_objects: Option<&'a BufferHandle>,
+    pub materials: Option<&'a BufferHandle>,
+    pub suppressed: Option<&'a BufferHandle>,
+    pub structure: Option<&'a BufferHandle>,
+    pub moved: Option<&'a BufferHandle>,
+}
+
+impl BatchInputs<'_> {
+    fn object_capacity(&self) -> u32 {
+        self.static_objects.map_or(0, |h| {
+            (h.buffer.size() / std::mem::size_of::<StaticObjectRow>() as u64) as u32
+        })
+    }
+}
+
+/// The range tables as last published, shared with the frame's value so
+/// publishing allocates only when a table changed.
+#[derive(Default)]
+struct PublishedRanges {
+    opaque: std::sync::Arc<[RangeTuple]>,
+    transparent: std::sync::Arc<[RangeTuple]>,
+    forward: std::sync::Arc<[RangeTuple]>,
+}
+
+impl PublishedRanges {
+    fn follow(table: &mut std::sync::Arc<[RangeTuple]>, read: &[RangeTuple]) {
+        if **table != *read {
+            *table = read.into();
+        }
+    }
+}
+
 /// The bind groups of one moved-slot list: for the gather, and for sizing its
 /// dispatch (the latter also holds the indirect arguments as storage, which
 /// the gather itself must not bind).
@@ -430,11 +497,7 @@ impl ScratchBuffers {
             // was gathered somewhere new.
             shadow_counts: create_storage_buffer(device, "ObjBatch ShadowCounts", 28),
             prev_rows: create_storage_buffer(device, "ObjBatch PrevRows", n * PREV_ROW_BYTES),
-            sorted_position: create_storage_buffer(
-                device,
-                "ObjBatch SortedPosition",
-                (n + 2) * 4,
-            ),
+            sorted_position: create_storage_buffer(device, "ObjBatch SortedPosition", (n + 2) * 4),
             moved_args: create_indirect_buffer(device, "ObjBatch MovedArgs", 16),
         }
     }
@@ -508,17 +571,18 @@ pub struct ObjectBatchPass {
     /// Bind groups of the moved-slot gather, by list buffer.
     moved_bgs: Vec<(wgpu::Buffer, MovedBinds)>,
 
-    /// Fallback bound in `static_objects`'/`materials`' place before either
-    /// has ever been resolved (mirrors every other SceneDB-direct pass's
-    /// "bind *some* valid buffer so bind-group creation can't fail" fallback
-    /// -- `capacity`/dispatch counts are all 0 whenever this is bound, so it
-    /// is never actually dereferenced).
-    fallback_buf: wgpu::Buffer,
+    decls: Vec<PortDecl>,
+    ports: BatchPorts,
+    /// `static_objects` rows as `prepare` counted them.
+    capacity: u32,
+    ranges: PublishedRanges,
 
-    /// SceneDB buffer `classic_suppressed` (one `u32` per `static_objects` row)
-    /// when published, else a fallback. A non-zero row gets
+    /// `classic_suppressed` (one `u32` per `static_objects` row), or one zero
+    /// row before anything published it. A non-zero row gets
     /// `INSTANCE_FLAG_CLASSIC_SUPPRESSED`, so the main view skips it.
     suppress_buf: wgpu::Buffer,
+    /// One zero row: what an absent input binds outside a graph.
+    absent: wgpu::Buffer,
     suppress_key: Option<wgpu::Buffer>,
 
     /// GPU copy of every draw count consumers pass to
@@ -844,7 +908,8 @@ impl ObjectBatchPass {
             scratch_capacity as u64 * INDIRECT_ARGS_BYTES,
         );
 
-        let fallback_buf = create_dual_buffer(device, "ObjBatch Fallback", 16);
+        let (decls, ports) = BatchPorts::declared(Vec::new());
+        let absent = create_storage_buffer(device, "ObjBatch Absent", 16);
 
         Self {
             bgls,
@@ -882,9 +947,13 @@ impl ObjectBatchPass {
             use_moved: false,
             moved_list: None,
             moved_bgs: Vec::new(),
-            suppress_buf: fallback_buf.clone(),
+            decls,
+            ports,
+            capacity: 0,
+            ranges: PublishedRanges::default(),
+            suppress_buf: absent.clone(),
+            absent,
             suppress_key: None,
-            fallback_buf,
             draw_counts: Some(create_draw_counts_buffer(
                 device,
                 (MIN_SCRATCH_CAPACITY as usize * 3 + 4).max(MIN_DRAW_COUNT_SLOTS),
@@ -1536,28 +1605,23 @@ impl ObjectBatchPass {
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
     }
 
-    /// One frame of what the graph does with this pass -- `prepare`, then
-    /// what `execute` records -- on `encoder`, returning which kind of run it
-    /// recorded. For tests and benchmarks driving the pass outside a
+    /// One frame of what the graph does with this pass (`prepare`, then what
+    /// `execute` records) on `encoder` over `inputs`, returning which kind of
+    /// run it recorded. For tests and benchmarks driving the pass outside a
     /// `RenderGraph`.
     pub fn frame_for_testing(
         &mut self,
         ctx: &PrepareContext,
+        inputs: &BatchInputs<'_>,
         encoder: &mut wgpu::CommandEncoder,
     ) -> BatchRun {
-        self.prepare(ctx).expect("object batch prepare");
+        self.prepare_with(ctx, inputs);
         if self.skip_this_frame {
             return BatchRun::Skipped;
         }
-        let capacity = ctx
-            .scene_buffers
-            .get(helio_mesh_api::STATIC_OBJECTS.key())
-            .map_or(0, |h| {
-                (h.buffer.size() / std::mem::size_of::<StaticObjectRow>() as u64) as u32
-            });
         let mut cmds = CommandRecorder::from_encoder(encoder);
         if !self.transform_only {
-            self.record(&mut cmds, capacity);
+            self.record(&mut cmds, self.capacity);
             BatchRun::Full
         } else if self.use_moved {
             self.record_placements(&mut cmds);
@@ -1568,170 +1632,37 @@ impl ObjectBatchPass {
         }
     }
 
-    /// Runs one step of the asynchronous range/count readback that
-    /// `prepare()` performs each frame, for tests driving the pass outside a
-    /// `RenderGraph` (pair with [`Self::run_once_for_testing`]).
-    pub fn poll_readback_for_testing(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
-        // The run before this call has executed.
-        self.readback.run_recorded();
-        self.readback
-            .poll_and_kick_off(device, queue, &self.scratch, true);
+    /// [`RenderPass::prepare`] for a caller that has no graph: absent rows
+    /// bind the zero rows the graph's blank columns stand for.
+    fn prepare_with(&mut self, ctx: &PrepareContext, inputs: &BatchInputs<'_>) {
+        let buffer = |handle: Option<&BufferHandle>| handle.map(|h| h.buffer.clone());
+        let zeros = self.absent.clone();
+        let objects = buffer(inputs.static_objects).unwrap_or_else(|| zeros.clone());
+        let materials = buffer(inputs.materials).unwrap_or_else(|| zeros.clone());
+        let suppress = buffer(inputs.suppressed).unwrap_or_else(|| zeros.clone());
+        self.run_prepare(ctx, inputs, objects, materials, suppress);
     }
 
-    /// The readback step of a frame on which the batch did not run (nothing
-    /// it reads changed): it copies only what an earlier copy still owes.
-    pub fn poll_idle_readback_for_testing(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
-        self.readback
-            .poll_and_kick_off(device, queue, &self.scratch, true);
-    }
-}
-
-impl RenderPass for ObjectBatchPass {
-    fn scene_buffers(&self) -> &'static [&'static str] {
-        const LIST: &[&str] = &[
-            helio_mats::MATERIALS.name(),
-            helio_mesh_api::STATIC_OBJECTS.name(),
-        ];
-        LIST
-    }
-
-    fn name(&self) -> &'static str {
-        "ObjectBatch"
-    }
-
-    /// The winding flag of a placement run, and tables a run rebuilt, take
-    /// a few frames to read back.
-    fn needs_frame(&self) -> bool {
-        self.winding.busy() || self.regroup || self.readback.trailing()
-    }
-
-    /// A rebuilt graph keeps the scene's material keys, so its draws have
-    /// their segments from the first frame ([`readback`]).
-    fn inherit_persistent_state(&mut self, previous: &mut dyn RenderPass) -> bool {
-        let Some(previous) = previous.as_any_mut().downcast_mut::<Self>() else {
-            return false;
-        };
-        self.readback.inherit(&mut previous.readback);
-        true
-    }
-
-    fn render_pass_descriptor<'a>(
-        &'a self,
-        _target: &'a wgpu::TextureView,
-        _depth: &'a wgpu::TextureView,
-        _resources: &'a helio_core::ResourceRegistry<'a>,
-    ) -> Option<wgpu::RenderPassDescriptor<'a>> {
-        None // Compute-only pass -- no render pass.
-    }
-
-    fn declare_resources(&self, builder: &mut helio_core::graph::ResourceBuilder) {
-        builder.write_buffer("object_batch");
-        builder.write_buffer(helio_core::resource_keys::DEPTH_DRAW_SIGNATURE);
-    }
-
-    fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
-        let (draw_count, shadow_static_draw_count, shadow_movable_draw_count) = self.counts();
-        // SAFETY: every borrow in this struct comes out of `self`'s own
-        // owned buffers/scratch, which are pass-lifetime (owned by the
-        // RenderGraph across many frames), never frame-scoped -- so any
-        // single frame's `'a` is always shorter than the pass's real
-        // lifetime. `publish(&self, ..)` (not `&'a self`) cannot express
-        // that relationship, so the borrow checker sees an unrelated,
-        // shorter lifetime here instead; matches `ResourceRegistry::
-        // write_texture_binding`'s own transmute for the same reason.
-        let data: helio_mesh_api::ObjectBatchFrameData<'a> = unsafe {
-            std::mem::transmute(helio_mesh_api::ObjectBatchFrameData {
-                instances: &self.scratch.instances_out,
-                aabbs: &self.scratch.aabbs_out,
-                draw_calls: &self.draw_calls_out,
-                indirect: &self.indirect_out,
-                readback_draw_count: draw_count,
-                readback_instance_count: self.instance_count(),
-                group_capacity: self.scratch_capacity,
-                group_dispatch: helio_mesh_api::IndirectDispatchArgs {
-                    buffer: &self.scratch.dispatch_args_groups,
-                    offset: GROUP_DISPATCH_OFFSET,
-                },
-                opaque_ranges: self.opaque_ranges(),
-                transparent_ranges: self.transparent_ranges(),
-                forward_ranges: self.forward_ranges(),
-                opaque_ranges_gpu: &self.scratch.opaque_ranges,
-                transparent_ranges_gpu: &self.scratch.transparent_ranges,
-                forward_ranges_gpu: &self.scratch.forward_ranges,
-                range_counts_gpu: &self.scratch.range_count,
-                draw_counts_gpu: self.draw_counts.as_ref().expect("draw-count buffer"),
-                shadow_static_indirect: &self.scratch.shadow_static_indirect,
-                readback_shadow_static_draw_count: shadow_static_draw_count,
-                shadow_movable_indirect: &self.scratch.shadow_movable_indirect,
-                readback_shadow_movable_draw_count: shadow_movable_draw_count,
-                shadow_transmissive_indirect: &self.scratch.shadow_transmissive_indirect,
-                readback_shadow_transmissive_draw_count: self.readback.shadow_transmissive(),
-                shadow_static_generation: self.shadow_static_generation(),
-                draw_counts: self
-                    .supports_multi_draw_count
-                    .then(|| self.draw_counts.as_ref().expect("draw-count buffer")),
-                range_slot_capacity: self.scratch_capacity,
-            })
-        };
-        frame.write(
-            helio_core::ResourceKey::new("object_batch"),
-            data,
-            "ObjectBatch",
-        );
-        // Culling and drawing follow this frame's GPU counts, but a few
-        // fallbacks still follow these read-back ones (Hi-Z warm-up, draws
-        // without `MULTI_DRAW_INDIRECT_COUNT`), so depth can also change when
-        // they do.
-        helio_core::resource_keys::fold_depth_draw_signature(
-            frame,
-            (u64::from(draw_count) << 32) | u64::from(self.instance_count()),
-            "ObjectBatch",
-        );
-        // `[static, movable, transmissive]` shadow-caster counts, written on
-        // the GPU this frame (unlike the `readback_shadow_*` fields above,
-        // which trail by the readback latency). Lets shadow consumers skip an
-        // atlas that holds no casters.
-        let counts: &'a wgpu::Buffer = unsafe { std::mem::transmute(&self.scratch.shadow_counts) };
-        frame.write_buffer(
-            helio_core::ResourceKey::new(helio_light_api::SHADOW_CASTER_COUNTS),
-            counts,
-            "ObjectBatch",
-        );
-    }
-
-    fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
-        let static_objects_handle = ctx.scene_buffers.get(helio_mesh_api::STATIC_OBJECTS.key());
-        let capacity = static_objects_handle
-            .as_ref()
-            .map(|h| (h.buffer.size() / std::mem::size_of::<StaticObjectRow>() as u64) as u32)
-            .unwrap_or(0);
+    fn run_prepare(
+        &mut self,
+        ctx: &PrepareContext,
+        inputs: &BatchInputs<'_>,
+        static_objects_buf: wgpu::Buffer,
+        materials_buf: wgpu::Buffer,
+        suppress_buf: wgpu::Buffer,
+    ) {
+        let static_objects_handle = inputs.static_objects;
+        let (join_structure, join_moved) = (inputs.structure, inputs.moved);
+        let capacity = inputs.object_capacity();
+        self.capacity = capacity;
 
         // Growth (a `&mut self` borrow) must fully finish before we take any
-        // reference into `self` (the fallback buffer) below.
+        // reference into `self` below.
         let grew = self.ensure_capacity(ctx.device, capacity.max(1));
 
-        // Cloned (a cheap resource-handle clone, not a data copy -- same as
-        // `BufferHandle::buffer`'s own "owned clone" doc) rather than
-        // borrowed, so it doesn't tie up `self` across the `&mut self`
-        // calls below. Change-detection uses the handle's own `epoch`
-        // (bumped on every reallocation) rather than a pointer into this
-        // freshly-cloned local, which would have a different stack address
-        // every single frame and defeat the cache entirely.
-        let static_objects_epoch = static_objects_handle.as_ref().map(|h| h.epoch);
-        let static_objects_buf: wgpu::Buffer = static_objects_handle
-            .as_ref()
-            .map(|h| h.buffer.clone())
-            .unwrap_or_else(|| self.fallback_buf.clone());
-        let materials_handle = ctx.scene_buffers.get(helio_mats::MATERIALS.key());
-        let materials_buf = materials_handle
-            .as_ref()
-            .map(|h| &h.buffer)
-            .unwrap_or(&static_objects_buf);
-        let suppress_handle = ctx.scene_buffers.get(BufferKey::of(CLASSIC_SUPPRESSED_KEY));
-        let suppress_buf: wgpu::Buffer = suppress_handle
-            .as_ref()
-            .map(|h| h.buffer.clone())
-            .unwrap_or_else(|| self.fallback_buf.clone());
+        let static_objects_epoch = static_objects_handle.map(|h| h.epoch);
+        let materials_handle = inputs.materials;
+        let suppress_handle = inputs.suppressed;
         let suppress_changed = self.suppress_key.as_ref() != Some(&suppress_buf);
         if suppress_changed {
             self.suppress_buf = suppress_buf.clone();
@@ -1743,7 +1674,7 @@ impl RenderPass for ObjectBatchPass {
             materials_buf.clone(),
         );
         if grew || suppress_changed || self.bind_group_key.as_ref() != Some(&key) {
-            self.rebuild_bind_groups(ctx.device, &static_objects_buf, materials_buf);
+            self.rebuild_bind_groups(ctx.device, &static_objects_buf, &materials_buf);
             self.bind_group_key = Some(key);
         }
 
@@ -1753,7 +1684,7 @@ impl RenderPass for ObjectBatchPass {
         let (objects_epoch, objects_content) = generation(static_objects_handle);
         let (materials_epoch, materials_content) = generation(materials_handle);
         let (suppress_epoch, suppress_content) = generation(suppress_handle);
-        let inputs = [
+        let stamp = [
             objects_epoch,
             objects_content,
             materials_epoch,
@@ -1765,26 +1696,23 @@ impl RenderPass for ObjectBatchPass {
         ];
         // The scene join's structure marker, when a join feeds this pass:
         // without one every change is treated as structural.
-        let structure = ctx
-            .scene_buffers
-            .get(BufferKey::of(STRUCTURE_KEY))
-            .map(|h| (h.epoch, h.content_generation));
+        let structure = join_structure.map(|h| (h.epoch, h.content_generation));
         // Only the objects' rows moved (not the materials, capacities or the
         // structure): same objects, same meshes and materials, same sort
         // order. Their placements are all that differ.
         let placements_only = structure.is_some()
             && structure == self.last_structure
             && self.last_inputs.is_some_and(|last| {
-                last[0] == inputs[0] && last[1] != inputs[1] && last[2..] == inputs[2..]
+                last[0] == stamp[0] && last[1] != stamp[1] && last[2..] == stamp[2..]
             });
         self.last_structure = structure;
-        if self.last_inputs == Some(inputs) {
+        if self.last_inputs == Some(stamp) {
             self.skip_this_frame = self.settled;
             self.settled = true;
             // The repeat run after a change stays the kind it was.
         } else {
             let previous_inputs = self.last_inputs;
-            self.last_inputs = Some(inputs);
+            self.last_inputs = Some(stamp);
             self.settled = false;
             self.skip_this_frame = false;
             self.transform_only = placements_only;
@@ -1792,13 +1720,13 @@ impl RenderPass for ObjectBatchPass {
             // built for exactly this step of the objects' content (and the
             // list before it, which settles last frame's movers' motion
             // vectors, was complete): then only those slots need gathering.
-            let moved = ctx.scene_buffers.get(BufferKey::of(MOVED_KEY));
+            let moved = join_moved;
             let follows_last =
-                previous_inputs.is_some_and(|last| last[1].wrapping_add(1) == inputs[1]);
+                previous_inputs.is_some_and(|last| last[1].wrapping_add(1) == stamp[1]);
             self.use_moved = placements_only
                 && follows_last
                 && moved.is_some_and(|h| {
-                    h.content_generation != 0 && h.content_generation == inputs[1]
+                    h.content_generation != 0 && h.content_generation == stamp[1]
                 });
             if let (true, Some(list)) = (self.use_moved, moved) {
                 if !self
@@ -1857,6 +1785,129 @@ impl RenderPass for ObjectBatchPass {
         if !self.skip_this_frame && !self.transform_only {
             self.readback.run_recorded();
         }
+        PublishedRanges::follow(&mut self.ranges.opaque, self.readback.opaque());
+        PublishedRanges::follow(&mut self.ranges.transparent, self.readback.transparent());
+        PublishedRanges::follow(&mut self.ranges.forward, self.readback.forward());
+    }
+
+    /// Runs one step of the asynchronous range/count readback that
+    /// `prepare()` performs each frame, for tests driving the pass outside a
+    /// `RenderGraph` (pair with [`Self::run_once_for_testing`]).
+    pub fn poll_readback_for_testing(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        // The run before this call has executed.
+        self.readback.run_recorded();
+        self.readback
+            .poll_and_kick_off(device, queue, &self.scratch, true);
+    }
+
+    /// The readback step of a frame on which the batch did not run (nothing
+    /// it reads changed): it copies only what an earlier copy still owes.
+    pub fn poll_idle_readback_for_testing(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        self.readback
+            .poll_and_kick_off(device, queue, &self.scratch, true);
+    }
+}
+
+impl RenderPass for ObjectBatchPass {
+    fn name(&self) -> &'static str {
+        "ObjectBatch"
+    }
+
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
+    }
+
+    /// The winding flag of a placement run, and tables a run rebuilt, take
+    /// a few frames to read back.
+    fn needs_frame(&self) -> bool {
+        self.winding.busy() || self.regroup || self.readback.trailing()
+    }
+
+    /// A rebuilt graph keeps the scene's material keys, so its draws have
+    /// their segments from the first frame ([`readback`]).
+    fn inherit_persistent_state(&mut self, previous: &mut dyn RenderPass) -> bool {
+        let Some(previous) = previous.as_any_mut().downcast_mut::<Self>() else {
+            return false;
+        };
+        self.readback.inherit(&mut previous.readback);
+        true
+    }
+
+    fn publish(&self, ports: &mut PassIo<'_>) {
+        let (draw_count, shadow_static_draw_count, shadow_movable_draw_count) = self.counts();
+        let draw_counts_gpu = self.draw_counts.as_ref().expect("draw-count buffer");
+        ports.publish(
+            self.ports.batch,
+            ObjectBatchFrameData {
+                instances: self.scratch.instances_out.clone(),
+                aabbs: self.scratch.aabbs_out.clone(),
+                draw_calls: self.draw_calls_out.clone(),
+                indirect: self.indirect_out.clone(),
+                readback_draw_count: draw_count,
+                readback_instance_count: self.instance_count(),
+                group_capacity: self.scratch_capacity,
+                group_dispatch: helio_mesh_api::IndirectDispatchArgs {
+                    buffer: self.scratch.dispatch_args_groups.clone(),
+                    offset: GROUP_DISPATCH_OFFSET,
+                },
+                opaque_ranges: self.ranges.opaque.clone(),
+                transparent_ranges: self.ranges.transparent.clone(),
+                forward_ranges: self.ranges.forward.clone(),
+                opaque_ranges_gpu: self.scratch.opaque_ranges.clone(),
+                transparent_ranges_gpu: self.scratch.transparent_ranges.clone(),
+                forward_ranges_gpu: self.scratch.forward_ranges.clone(),
+                range_counts_gpu: self.scratch.range_count.clone(),
+                draw_counts_gpu: draw_counts_gpu.clone(),
+                shadow_static_indirect: self.scratch.shadow_static_indirect.clone(),
+                readback_shadow_static_draw_count: shadow_static_draw_count,
+                shadow_movable_indirect: self.scratch.shadow_movable_indirect.clone(),
+                readback_shadow_movable_draw_count: shadow_movable_draw_count,
+                shadow_transmissive_indirect: self.scratch.shadow_transmissive_indirect.clone(),
+                readback_shadow_transmissive_draw_count: self.readback.shadow_transmissive(),
+                shadow_static_generation: self.shadow_static_generation(),
+                draw_counts: self
+                    .supports_multi_draw_count
+                    .then(|| draw_counts_gpu.clone()),
+                range_slot_capacity: self.scratch_capacity,
+            },
+        );
+        // Culling and drawing follow this frame's GPU counts, but a few
+        // fallbacks still follow these read-back ones (Hi-Z warm-up, draws
+        // without `MULTI_DRAW_INDIRECT_COUNT`), so depth can also change when
+        // they do.
+        let prior = if ports.read().written(self.ports.signature) {
+            *ports.read().value(self.ports.signature)
+        } else {
+            0
+        };
+        ports.publish(
+            self.ports.signature,
+            fold_depth_draws(
+                prior,
+                (u64::from(draw_count) << 32) | u64::from(self.instance_count()),
+            ),
+        );
+        // `[static, movable, transmissive]` shadow-caster counts, written on
+        // the GPU this frame (unlike the `readback_shadow_*` fields above,
+        // which trail by the readback latency). Lets shadow consumers skip an
+        // atlas that holds no casters.
+        ports.publish_buffer(self.ports.shadow_counts, &self.scratch.shadow_counts);
+    }
+
+    fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
+        let read = ctx.ports;
+        let inputs = BatchInputs {
+            static_objects: read.rows(self.ports.static_objects),
+            materials: read.rows(self.ports.materials),
+            suppressed: read.rows(self.ports.suppressed),
+            structure: read.rows(self.ports.structure),
+            moved: read.rows(self.ports.moved),
+        };
+        // A column the scene has no rows for reads as the graph's blank.
+        let objects_buf = read.buffer(self.ports.static_objects).clone();
+        let materials_buf = read.buffer(self.ports.materials).clone();
+        let suppress_buf = read.buffer(self.ports.suppressed).clone();
+        self.run_prepare(ctx, &inputs, objects_buf, materials_buf, suppress_buf);
         Ok(())
     }
 
@@ -1865,16 +1916,10 @@ impl RenderPass for ObjectBatchPass {
             // Nothing the pipeline reads changed: last frame's outputs stand.
             return Ok(());
         }
-        let capacity = {
-            let handle = ctx.scene_buffers.get(helio_mesh_api::STATIC_OBJECTS.key());
-            handle
-                .map(|h| (h.buffer.size() / std::mem::size_of::<StaticObjectRow>() as u64) as u32)
-                .unwrap_or(0)
-        };
         if self.transform_only {
             self.record_placements(&mut ctx.graphics_cmds());
         } else {
-            self.record(&mut ctx.graphics_cmds(), capacity);
+            self.record(&mut ctx.graphics_cmds(), self.capacity);
         }
         Ok(())
     }

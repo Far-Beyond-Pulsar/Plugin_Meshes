@@ -3,7 +3,12 @@
 //! Dirty bits remain set until the bounded shadow scheduler renders their tile.
 
 use bytemuck::{Pod, Zeroable};
-use helio_core::{PassContext, PrepareContext, RenderPass, Result as HelioResult};
+use helio_core::frame_values::COORDINATE_SPACES;
+use helio_core::graph::ports::{Buffer, Io, Port, PortDecl, Ports, Value};
+use helio_core::{
+    PassContext, PassIo, PortReads, PrepareContext, RenderPass, Result as HelioResult,
+};
+use helio_light_api::ShadowMatricesFrameData;
 use std::sync::Arc;
 
 // ── Constants ─────────────────────────────────────────────────────────────────
@@ -33,9 +38,35 @@ struct ShadowDirtyUniforms {
     _pad: [u32; 2],
 }
 
+/// The pass's ports.
+#[derive(Clone, Copy)]
+pub struct ShadowDirtyPorts {
+    batch: Port<Value<helio_mesh_api::ObjectBatchFrameData>>,
+    views: Port<Value<ShadowMatricesFrameData>>,
+    spaces: Port<Buffer>,
+    skin_rows: Port<Buffer>,
+    skin_reach: Port<Buffer>,
+    dirty: Port<Buffer>,
+}
+
+impl Ports for ShadowDirtyPorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            batch: io.read("object_batch", helio_mesh_api::OBJECT_BATCH),
+            views: io.read("shadow_views", helio_light_api::SHADOW_VIEWS),
+            spaces: io.host(COORDINATE_SPACES.name, COORDINATE_SPACES),
+            skin_rows: io.scene(helio_mesh_api::SKIN_CACHE_ROWS),
+            skin_reach: io.scene(helio_mesh_api::SKIN_SHADOW_REACH),
+            dirty: io.publish("shadow_dirty", helio_light_api::SHADOW_DIRTY),
+        }
+    }
+}
+
 // ── Pass struct ───────────────────────────────────────────────────────────────
 
 pub struct ShadowDirtyPass {
+    decls: Vec<PortDecl>,
+    ports: ShadowDirtyPorts,
     /// `casters`, `detect`, `faces`, `finish` (see `shadow_dirty.wgsl`), run in
     /// that order.
     pipelines: [helio_core::shader::DeferredCompute; 4],
@@ -88,8 +119,6 @@ pub struct ShadowDirtyPass {
     /// shader), one entry each, and how many.
     changed_buf: wgpu::Buffer,
     changed_count_buf: wgpu::Buffer,
-    /// The skin cache's table when no skinned mesh publishes one.
-    no_skin_rows: wgpu::Buffer,
     /// The reach buffer when no skin cache publishes one: never asks.
     no_skin_reach: wgpu::Buffer,
 }
@@ -376,15 +405,12 @@ impl ShadowDirtyPass {
             mapped_at_creation: false,
         });
 
+        let (decls, ports) = ShadowDirtyPorts::declared(Vec::new());
         Self {
+            decls,
+            ports,
             pipelines,
             changed_buf,
-            no_skin_rows: device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("ShadowDirty/NoSkinRows"),
-                size: std::mem::size_of::<helio_mesh_api::SkinCacheRow>() as u64,
-                usage: wgpu::BufferUsages::STORAGE,
-                mapped_at_creation: false,
-            }),
             changed_count_buf,
             no_skin_reach: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("ShadowDirty/NoSkinReach"),
@@ -417,36 +443,19 @@ impl RenderPass for ShadowDirtyPass {
         "ShadowDirty"
     }
 
-    fn declare_resources(&self, builder: &mut helio_core::graph::ResourceBuilder) {
-        builder.read("object_batch");
-        builder.read(helio_light_api::SHADOW_MATRICES);
-        builder.write_buffer("shadow_dirty");
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
-    fn render_pass_descriptor<'a>(
-        &'a self,
-        _target: &'a wgpu::TextureView,
-        _depth: &'a wgpu::TextureView,
-        _resources: &'a helio_core::ResourceRegistry<'a>,
-    ) -> Option<wgpu::RenderPassDescriptor<'a>> {
-        None
+    fn publish(&self, ports: &mut PassIo<'_>) {
+        ports.publish_buffer(self.ports.dirty, &self.face_dirty_buf);
     }
 
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
         helio_core::cpu_scope!("ShadowDirty: prepare");
-        let shadow =
-            ctx.registry
-                .get::<helio_light_api::ShadowMatricesFrameData<'_>>(
-                    helio_light_api::shadow_matrices(),
-                );
-        let face_count = shadow
-            .as_ref()
-            .map(|s| s.shadow_count)
-            .unwrap_or(0)
-            .min(MAX_SHADOW_FACES as u32);
-        if let Some(shadow) = &shadow {
-            self.pages = shadow.budget.page_invalidation;
-        }
+        let shadow = ctx.ports.value(self.ports.views);
+        let face_count = shadow.shadow_count.min(MAX_SHADOW_FACES as u32);
+        self.pages = shadow.budget.page_invalidation;
 
         // The movable caster count, and whether it changed, are GPU-only:
         // see `last_movable_count_buf`.
@@ -462,14 +471,7 @@ impl RenderPass for ShadowDirtyPass {
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
         helio_core::cpu_scope!("ShadowDirty: execute");
-        let Some(batch) = ctx
-            .registry
-            .get::<helio_mesh_api::ObjectBatchFrameData<'_>>(helio_core::ResourceKey::new(
-                "object_batch",
-            ))
-        else {
-            return Ok(());
-        };
+        let batch = ctx.value(self.ports.batch);
         // Publish caster generation and translucency hints before `ShadowAtlasPass` schedules.
         self.control
             .set_static_generation(batch.shadow_static_generation);
@@ -481,14 +483,7 @@ impl RenderPass for ShadowDirtyPass {
         // Every movable draw the batch can produce this frame; the live count
         // is read on the GPU.
         let draw_capacity = batch.group_capacity;
-        let Some(coords) = ctx
-            .registry
-            .get::<helio_core::CoordinateSpacesFrameData<'_>>(
-                helio_core::resource_keys::coordinate_spaces(),
-            )
-        else {
-            return Ok(());
-        };
+        let spaces = ctx.buffer(self.ports.spaces);
         let required = u64::from(draw_capacity.max(1)) * 32;
         if required > self.prev_positions_buf.size() {
             self.prev_positions_buf = ctx.device.create_buffer(&wgpu::BufferDescriptor {
@@ -509,42 +504,32 @@ impl RenderPass for ShadowDirtyPass {
             });
             self.bind_group_key = None;
         }
-        let Some(shadow_data) =
-            ctx.registry
-                .get::<helio_light_api::ShadowMatricesFrameData<'_>>(
-                    helio_light_api::shadow_matrices(),
-                )
-        else {
-            return Ok(());
-        };
+        let shadow_data = ctx.value(self.ports.views);
         let face_count = shadow_data.shadow_count;
 
         if face_count == 0 {
             return Ok(());
         }
+        let matrices = shadow_data
+            .desired_matrices
+            .as_ref()
+            .unwrap_or(&shadow_data.shadow_matrices);
 
-        // Skinned casters' poses (an empty table without skinned meshes).
-        let skin_rows = ctx
-            .scene_buffers
-            .get(helio_mesh_api::SKIN_CACHE_ROWS.key())
-            .map_or(&self.no_skin_rows, |handle| &handle.buffer);
-        // The skin cache asks which skinned casters a shadow can reach.
+        // Skinned casters' poses (one zero row without skinned meshes).
+        let skin_rows = ctx.buffer(self.ports.skin_rows);
+        // The skin cache asks which skinned casters a shadow can reach. This
+        // pass writes it, so without one it has a buffer of its own.
         let skin_reach = ctx
-            .scene_buffers
-            .get(helio_mesh_api::SKIN_SHADOW_REACH.key())
-            .map_or(&self.no_skin_reach, |handle| &handle.buffer)
-            .clone();
+            .rows(self.ports.skin_reach)
+            .map_or_else(|| self.no_skin_reach.clone(), |handle| handle.buffer);
 
         // ── Lazy bind group rebuild on GrowableBuffer reallocation ─────────────
         let key = [
             batch.instances.clone(),
             batch.shadow_movable_indirect.clone(),
-            shadow_data
-                .desired_matrices
-                .unwrap_or(shadow_data.shadow_matrices)
-                .clone(),
+            matrices.clone(),
             (*self.light_dirty_buf).clone(),
-            coords.coordinate_spaces.clone(),
+            spaces.clone(),
             batch.draw_counts_gpu.clone(),
             self.changed_buf.clone(),
             skin_rows.clone(),
@@ -553,81 +538,76 @@ impl RenderPass for ShadowDirtyPass {
 
         if self.bind_group_key.as_ref() != Some(&key) {
             helio_core::cpu_scope!("ShadowDirty: rebuild bind group");
-            self.bind_group = Some(
-                ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("ShadowDirty BG"),
-                    layout: &self.bgl,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 8,
-                            resource: coords.coordinate_spaces.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 14,
-                            resource: skin_rows.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 16,
-                            resource: skin_reach.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: batch.instances.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: batch.shadow_movable_indirect.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: self.prev_positions_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: shadow_data
-                                .desired_matrices
-                                .unwrap_or(shadow_data.shadow_matrices)
-                                .as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 4,
-                            resource: self.face_dirty_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 5,
-                            resource: self.face_geom_count_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 6,
-                            resource: self.uniform_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 7,
-                            resource: self.light_dirty_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 9,
-                            resource: batch.draw_counts_gpu.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 10,
-                            resource: self.last_movable_count_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 11,
-                            resource: self.face_pages_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 12,
-                            resource: self.changed_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 13,
-                            resource: self.changed_count_buf.as_entire_binding(),
-                        },
-                    ],
-                }),
-            );
+            self.bind_group = Some(ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ShadowDirty BG"),
+                layout: &self.bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: spaces.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 14,
+                        resource: skin_rows.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 16,
+                        resource: skin_reach.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: batch.instances.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: batch.shadow_movable_indirect.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: self.prev_positions_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: matrices.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: self.face_dirty_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: self.face_geom_count_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: self.uniform_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: self.light_dirty_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 9,
+                        resource: batch.draw_counts_gpu.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 10,
+                        resource: self.last_movable_count_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 11,
+                        resource: self.face_pages_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 12,
+                        resource: self.changed_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 13,
+                        resource: self.changed_count_buf.as_entire_binding(),
+                    },
+                ],
+            }));
             self.bind_group_key = Some(key);
         }
 

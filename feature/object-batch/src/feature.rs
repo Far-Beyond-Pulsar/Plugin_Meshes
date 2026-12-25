@@ -5,7 +5,7 @@
 use helio_feature_api::{pass_node, Feature, FeatureRegistrar};
 use helio_frame_api::{FrameNode, Slot};
 
-use crate::ObjectBatchPass;
+use crate::{BatchPorts, ObjectBatchPass};
 
 /// The object batch node ([`crate`]).
 pub struct ObjectBatchFeature;
@@ -35,6 +35,7 @@ impl Feature for ObjectBatchFeature {
                     Ok(())
                 },
             )
+            .with_ports::<BatchPorts>()
             .once_per_frame()
             .in_slot(Slot::Prepare, -100),
         );

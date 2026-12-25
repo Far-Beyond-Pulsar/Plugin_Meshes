@@ -43,12 +43,12 @@ impl Feature for MeshRays {
                     build
                         .env
                         .shared(helio_foliage_api::OfferedGrounds::default)
-                        .0
-                        .push(pass.link());
+                        .offer(pass.link());
                     build.graph.add_pass(Box::new(pass));
                     Ok(())
                 },
             )
+            .with_ports::<crate::ground::MeshGroundPorts>()
             .before_phase(Phase::GBuffer, 1),
         );
         registrar.node(
@@ -62,6 +62,7 @@ impl Feature for MeshRays {
                  (GI) traces the canopy itself.",
                 crate::canopy_sky::build,
             )
+            .with_ports::<crate::canopy_sky::CanopySkyPorts>()
             .in_slot(Slot::LightingInputs, -20),
         );
     }

@@ -6,7 +6,7 @@
 //! flicker) is driven entirely by `vhs_effects.wgsl`.
 //!
 //! Demonstrates per-frame custom params via
-//! `PostProcessPass::set_custom_params`.
+//! the tone map's `PostProcessControl::set_custom_params`.
 //!
 //! Controls:
 //!   Click        — grab cursor / look
@@ -285,8 +285,8 @@ impl HelioWasmApp for Demo {
             [0.0, 0.12, 8.0, 0.2],    // _, tape jitter, jitter freq, flicker intensity
             [0.4, elapsed, 0.0, 0.0], // noise amount, animation time, _, _
         ];
-        if let Some(pass) = renderer.find_pass_mut::<helio_pass_postprocess::PostProcessPass>() {
-            pass.set_custom_params(&vhs_params);
+        if let Some(control) = renderer.offered(helio_pass_postprocess::CONTROL) {
+            control.set_custom_params(&vhs_params);
         }
 
         let target = self.cam_pos + forward;

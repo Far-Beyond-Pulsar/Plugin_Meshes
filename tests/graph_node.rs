@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 
 use engine_backend::subsystems::render::helio_renderer::{pipelines, render_features};
 use helio::{DebugDrawState, PassBuildContext, RendererConfig};
-use helio_graph_asset::{GraphAsset, NodeInstance, NodeRegistry, PinKind, validate};
+use helio_graph_asset::{GraphAsset, NodeInstance, NodeRegistry, validate};
 use pulsar_scenedb::gpu::{EngineGpuContext, GpuMirrorHandle, SceneGpuConfig, SceneGpuStore};
 
 /// Every mesh node: kind, the feature that registers it, the pass type its
@@ -140,8 +140,9 @@ fn pass_types(asset: &GraphAsset) -> Option<Vec<String>> {
     let graph = helio_graph_asset::compile(asset, &registry(), &mut env)
         .unwrap_or_else(|errors| panic!("the graph builds: {errors:?}"));
     Some(
-        (0..graph.pass_count())
-            .filter_map(|index| graph.pass_declaration(index))
+        graph
+        .pass_identities()
+        .into_iter()
             .map(|pass| pass.type_name.to_string())
             .collect(),
     )
@@ -157,10 +158,6 @@ fn every_mesh_pass_is_a_registered_node() {
             .get(kind)
             .unwrap_or_else(|| panic!("{kind} is not registered"));
         assert_eq!(registry.feature_of(kind), Some(*feature), "{kind}");
-        assert!(
-            node.generated,
-            "{kind}: pins come from what the pass declares"
-        );
         assert!(node.params.iter().any(|p| p.key == "enabled"), "{kind}");
         assert!(node.placement.is_some(), "{kind}: the preset places it");
         assert!(
@@ -252,49 +249,22 @@ fn the_graph_builds_the_nodes_and_enabled_off_bypasses_them() {
 }
 
 #[test]
-fn the_probe_gives_the_nodes_the_pins_their_passes_declare() {
+fn each_node_has_the_ports_its_passes_declare() {
     let _serial = serial();
     pulsar_plugins::deactivate();
     let registry = pipelines::graph_node_registry();
-    if pipelines::graph_pin_probe().is_none() {
-        eprintln!(
-            "GPU_VALIDATION_SKIPPED_NO_ADAPTER: mesh node pins: {:?}",
-            pipelines::graph_pin_probe_error()
-        );
-        return;
-    }
     for (kind, _, pass) in NODES {
-        let pins = registry
-            .get(kind)
-            .unwrap_or_else(|| panic!("{kind} is not registered"))
-            .pins(&Default::default());
-        // Built only with other plugins' settings (the lights'), or, for
-        // virtual geometry, where the device supports it.
-        if pass.is_none() || *kind == "helio.pass.virtual_geometry" {
+        if pass.is_none() {
             continue;
         }
+        let node = registry
+            .get(kind)
+            .unwrap_or_else(|| panic!("`{kind}` is registered"));
         assert!(
-            pins.inputs.iter().any(|p| p.ty.kind == PinKind::Flow),
-            "{kind}: {pins:?}"
-        );
-        assert!(
-            pins.outputs.iter().any(|p| p.ty.kind == PinKind::Flow),
-            "{kind}: {pins:?}"
+            !node.ports(&Default::default()).is_empty(),
+            "{kind}: its passes declare ports"
         );
     }
-    let gbuffer = registry
-        .get("helio.pass.gbuffer")
-        .expect("registered")
-        .pins(&Default::default());
-    assert!(
-        gbuffer.outputs.iter().any(|p| p.ty.kind != PinKind::Flow),
-        "the G-buffer pass writes resources: {gbuffer:?}"
-    );
-    let vg = registry
-        .get("helio.pass.virtual_geometry")
-        .expect("registered")
-        .pins(&Default::default());
-    eprintln!("VG_NODE_PINS {vg:?}");
 }
 
 #[test]
@@ -303,12 +273,7 @@ fn a_disabled_plugin_has_no_nodes_and_a_graph_naming_one_says_so() {
     pulsar_plugins::deactivate();
     let with_plugin = registry();
     let mut asset = asset_of(&with_plugin);
-    asset.nodes.push(NodeInstance {
-        id: "batches".into(),
-        kind: "helio.pass.object_batch".into(),
-        params: Default::default(),
-        position: [0.0; 2],
-    });
+    asset.nodes.push(NodeInstance::new("batches", "helio.pass.object_batch"));
 
     pulsar_plugins::activate(&pulsar_plugins::resolve(
         pulsar_plugins::installed(),

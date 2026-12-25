@@ -5,12 +5,15 @@
 use helio_feature_api::{pass_node, Feature, FeatureRegistrar, NodeBuild};
 use helio_frame_api::{FrameNode, Phase, Slot};
 
-use crate::pass::{ImpostorCullPass, ImpostorGBufferPass, SharedDraws};
+use crate::pass::{
+    ImpostorCullPass, ImpostorCullPorts, ImpostorGBufferPass, ImpostorGBufferPorts, SharedDraws,
+};
 use crate::shadow::ImpostorShadowCaster;
 use crate::traced::{
-    SharedGrid, SharedImages, SharedTraced, TraceDebugPass, TraceGridPass, TracePass,
+    SharedTraced, TraceDebugPass, TraceDebugPorts, TraceGridPass, TraceGridPorts, TracePass,
+    TracePorts,
 };
-use crate::views::ImpostorDebugPass;
+use crate::views::{ImpostorDebugPass, ImpostorDebugPorts};
 use crate::settings::{ImpostorDrawDistance, ImpostorFarHexagon, ImpostorFarQuads, ImpostorNearHull};
 use crate::{ImpostorCompute, ImpostorMarch, ImpostorRuntime, ImpostorSettings};
 use helio_frame_api::history;
@@ -119,6 +122,7 @@ impl Feature for ImpostorFeature {
                     Ok(())
                 },
             )
+            .with_ports::<ImpostorCullPorts>()
             .in_slot(Slot::Visibility, 25),
         );
         registrar.node(
@@ -132,7 +136,6 @@ impl Feature for ImpostorFeature {
                         return Ok(());
                     };
                     let view = helio_frame_api::view::view_of(build.env);
-                    let shared = build.env.shared(Shared::default).0.clone();
                     let switch = switch_of(build.env);
                     // Instances other plugins offer (stored foliage), drawn after the batch's.
                     let sources = build
@@ -145,7 +148,6 @@ impl Feature for ImpostorFeature {
                         ImpostorGBufferPass::new(
                             build.env.device,
                             runtime,
-                            shared,
                             view,
                             switch,
                             march_of(build.env),
@@ -158,6 +160,7 @@ impl Feature for ImpostorFeature {
                     Ok(())
                 },
             )
+            .with_ports::<ImpostorGBufferPorts>()
             .drawer(Phase::GBuffer, helio_mesh_api::IMPOSTOR_DRAWER_ORDER),
         );
         registrar.node(
@@ -171,7 +174,6 @@ impl Feature for ImpostorFeature {
                         return Ok(());
                     };
                     let view = helio_frame_api::view::view_of(build.env);
-                    let shared = build.env.shared(Shared::default).0.clone();
                     let switch = switch_of(build.env);
                     let late = build
                         .env
@@ -183,7 +185,6 @@ impl Feature for ImpostorFeature {
                         ImpostorGBufferPass::new(
                             build.env.device,
                             runtime,
-                            shared,
                             view,
                             switch,
                             march_of(build.env),
@@ -197,6 +198,7 @@ impl Feature for ImpostorFeature {
                     Ok(())
                 },
             )
+            .with_ports::<ImpostorGBufferPorts>()
             .drawer(Phase::GBuffer, helio_mesh_api::IMPOSTOR_LATE_DRAWER_ORDER),
         );
         registrar.node(
@@ -209,10 +211,6 @@ impl Feature for ImpostorFeature {
                     let Some(runtime) = build.env.setting::<ImpostorRuntime>().cloned() else {
                         return Ok(());
                     };
-                    if build.graph.find_pass::<ImpostorGBufferPass>().is_none() {
-                        return Ok(());
-                    }
-                    let shared = build.env.shared(Shared::default).0.clone();
                     let proxies = build
                         .env
                         .shared(helio_mesh_api::ShadowProxies::default)
@@ -221,7 +219,6 @@ impl Feature for ImpostorFeature {
                     let view = helio_frame_api::view::view_of(build.env);
                     build.graph.add_pass(Box::new(ImpostorDebugPass::new(
                         runtime,
-                        shared,
                         switch,
                         proxies,
                         view,
@@ -230,6 +227,7 @@ impl Feature for ImpostorFeature {
                     Ok(())
                 },
             )
+            .with_ports::<ImpostorDebugPorts>()
             .in_slot(Slot::Display, 21),
         );
     }
@@ -238,12 +236,6 @@ impl Feature for ImpostorFeature {
 /// What a graph's traced shadow passes share.
 #[derive(Default)]
 struct TracedShared(SharedTraced);
-
-#[derive(Default)]
-struct TracedGrid(SharedGrid);
-
-#[derive(Default)]
-struct TracedImages(SharedImages);
 
 /// Whether this graph can trace: the deferred lighting reads the visibility,
 /// and the atlases are bound as an array.
@@ -274,16 +266,12 @@ fn register_traced(registrar: &mut FeatureRegistrar<'_>) {
                 if !runtime.traced_shadows() || !traces(build) {
                     return Ok(());
                 }
-                let draws = build.env.shared(Shared::default).0.clone();
                 let traced = build.env.shared(TracedShared::default).0.clone();
-                let grid = build.env.shared(TracedGrid::default).0.clone();
                 // Casters with no instance row are offered here (`TracedCasterSource`), read every frame.
                 let proxies = build.env.shared(helio_mesh_api::ShadowProxies::default).clone();
                 build.graph.add_pass(Box::new(TraceGridPass::new(
                     build.env.device,
-                    draws,
                     traced,
-                    grid,
                     runtime.traced_first_cascade(),
                     runtime.traced_cell_metres(),
                     proxies,
@@ -291,6 +279,7 @@ fn register_traced(registrar: &mut FeatureRegistrar<'_>) {
                 Ok(())
             },
         )
+        .with_ports::<TraceGridPorts>()
         .once_per_frame()
         .in_slot(Slot::Prepare, 50),
     );
@@ -309,16 +298,14 @@ fn register_traced(registrar: &mut FeatureRegistrar<'_>) {
                 // and reads what the frame's published.
                 if !helio_frame_api::view::view_of(build.env).is_primary() {
                     if runtime.traced_shadows() && runtime.traced_in_captures() && traces(build) {
-                        let draws = build.env.shared(Shared::default).0.clone();
-                        let shown = build.env.shared(TracedImages::default).0.clone();
-                        build.graph.add_pass(Box::new(TracePass::for_capture(
-                            runtime, draws, shown, traced,
-                        )));
+                        build
+                            .graph
+                            .add_pass(Box::new(TracePass::for_capture(runtime, traced)));
                     }
                     return Ok(());
                 }
-                let grid = build.env.shared(TracedGrid::default).0.clone();
-                if build.graph.find_pass::<TraceGridPass>().is_none() {
+                // The grid's own condition.
+                if !runtime.traced_shadows() || !traces(build) {
                     return Ok(());
                 }
                 // Here, before the tracer: the history's passes stand where
@@ -326,14 +313,13 @@ fn register_traced(registrar: &mut FeatureRegistrar<'_>) {
                 if !history::request(build, history::Need::Pixels)? {
                     return Ok(());
                 }
-                let draws = build.env.shared(Shared::default).0.clone();
-                let shown = build.env.shared(TracedImages::default).0.clone();
-                build.graph.add_pass(Box::new(TracePass::new(
-                    runtime, draws, grid, shown, traced,
-                )));
+                build
+                    .graph
+                    .add_pass(Box::new(TracePass::new(runtime, traced)));
                 Ok(())
             },
         )
+        .with_ports::<TracePorts>()
         .in_slot(Slot::LightingInputs, -10),
     );
     registrar.node(
@@ -343,17 +329,19 @@ fn register_traced(registrar: &mut FeatureRegistrar<'_>) {
             "Passes: Debug",
             "The traced sun shadows' debug views over the final image.",
             |build| {
-                if build.graph.find_pass::<TracePass>().is_none() {
+                let Some(runtime) = build.env.setting::<ImpostorRuntime>().cloned() else {
+                    return Ok(());
+                };
+                if !runtime.traced_shadows() || !traces(build) {
                     return Ok(());
                 }
-                let shown = build.env.shared(TracedImages::default).0.clone();
                 build.graph.add_pass(Box::new(TraceDebugPass::new(
-                    shown,
                     build.env.frame.surface_format,
                 )));
                 Ok(())
             },
         )
+        .with_ports::<TraceDebugPorts>()
         .in_slot(Slot::Display, 20),
     );
 }

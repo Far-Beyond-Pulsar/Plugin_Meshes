@@ -8,7 +8,6 @@
 
 use helio_core::{CommandRecorder, RenderCmds};
 
-pub const TRANSMITTANCE_KEY: &str = helio_light_api::SHADOW_TRANSMITTANCE;
 pub const TRANSMITTANCE_FORMAT: wgpu::TextureFormat = helio_light_api::SHADOW_TRANSMITTANCE_FORMAT;
 
 /// Which layer of the transmittance atlas a pipeline draws.

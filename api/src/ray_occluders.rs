@@ -9,9 +9,10 @@
 //! every cut-out is solid, without a TLAS an empty one lets every ray through,
 //! so a reader keeps one pipeline whatever the frame holds.
 
-use helio_core::graph::ResourceBuilder;
-use helio_core::{PassContext, ResourceKey};
-use helio_mats::{MaterialBindingConfig, MaterialStandIn, MaterialTextureBindings};
+use helio_core::graph::ports::{Buffer, Io, Opt, Port, Value};
+use helio_core::render_environment::ENVIRONMENT;
+use helio_core::{PassContext, PortReads, RenderEnvironment};
+use helio_mats::{MaterialBindingConfig, MaterialStandIn, MaterialTable};
 
 /// What a reader of [`RayOccluders`] resolves, besides the frame's ray stream
 /// snippet (`helio_frame_api::rays::stream::SNIPPET`).
@@ -22,6 +23,54 @@ pub const RAY_OCCLUDER_SNIPPETS: [helio_core::shader::ShaderSnippet; 5] = [
     crate::RAY_CUT_OUT_SNIPPET,
     crate::RAY_OCCLUSION_SNIPPET,
 ];
+
+/// The scene rows and the material table the occluders share with a reader
+/// that draws from them too: a pass declares them once and hands the same
+/// handles to [`RayOccluderPorts::declare`].
+#[derive(Clone, Copy)]
+pub struct OccluderScene {
+    pub vertices: Port<Buffer>,
+    pub indices: Port<Buffer>,
+    pub materials: Port<Buffer>,
+    pub material_table: Opt<Value<MaterialTable>>,
+}
+
+impl OccluderScene {
+    pub fn declare(io: &mut Io) -> Self {
+        Self {
+            vertices: io.scene(crate::MESH_VERTICES),
+            indices: io.scene(crate::MESH_INDICES),
+            materials: io.scene(helio_mats::MATERIALS),
+            material_table: io.maybe("material_table", helio_mats::MATERIAL_TABLE),
+        }
+    }
+}
+
+/// The ports [`RayOccluders::bind_group`] reads.
+#[derive(Clone, Copy)]
+pub struct RayOccluderPorts {
+    environment: Port<Value<RenderEnvironment>>,
+    instances: Opt<Buffer>,
+    proxy_vertices: Opt<Buffer>,
+    proxy_indices: Opt<Buffer>,
+    skinned_vertices: Opt<Buffer>,
+    space_groups: Opt<Buffer>,
+    scene: OccluderScene,
+}
+
+impl RayOccluderPorts {
+    pub fn declare(io: &mut Io, scene: OccluderScene) -> Self {
+        Self {
+            environment: io.host("environment", ENVIRONMENT),
+            instances: io.host_maybe("ray_instances", crate::RAY_INSTANCES),
+            proxy_vertices: io.host_maybe("ray_proxy_vertices", crate::RAY_PROXY_VERTICES),
+            proxy_indices: io.host_maybe("ray_proxy_indices", crate::RAY_PROXY_INDICES),
+            skinned_vertices: io.host_maybe("ray_skinned_vertices", crate::RAY_SKINNED_VERTICES),
+            space_groups: io.host_maybe("ray_space_groups", crate::RAY_SPACE_GROUPS),
+            scene,
+        }
+    }
+}
 
 /// Where the cut-outs' alpha reads its textures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -206,66 +255,42 @@ impl RayOccluders {
         out + helio_mats::vg_alpha::WGSL
     }
 
-    /// SceneDB buffers [`Self::bind_group`] reads, for the pass's
-    /// `scene_buffers`.
-    pub const SCENE_BUFFERS: [&'static str; 3] = [
-        crate::MESH_VERTICES.name(),
-        crate::MESH_INDICES.name(),
-        helio_mats::MATERIALS.name(),
-    ];
-
-    /// The graph resources [`Self::bind_group`] reads.
-    pub fn declare(builder: &mut ResourceBuilder) {
-        for name in [
-            helio_core::resource_keys::RENDER_ENVIRONMENT,
-            crate::RAY_INSTANCES,
-            crate::RAY_PROXY_VERTICES,
-            crate::RAY_PROXY_INDICES,
-            crate::RAY_SKINNED_VERTICES,
-            crate::RAY_SPACE_GROUPS,
-            helio_mats::MATERIAL_TEXTURES,
-        ] {
-            builder.read_optional(name);
-        }
-    }
-
     /// The group over this frame's traced meshes, rebuilt when what they
     /// publish changes.
-    pub fn bind_group(&self, ctx: &PassContext) -> wgpu::BindGroup {
-        let named = |name: &'static str| {
-            ctx.registry
-                .get::<&wgpu::Buffer>(ResourceKey::new(name))
-                .unwrap_or(&self.no_rows)
-        };
-        let pool = |key: helio_core::BufferKey| ctx.scene_buffers.get(key).map(|h| &h.buffer);
-        let instances = ctx
-            .registry
-            .get::<&wgpu::Buffer>(ResourceKey::new(crate::RAY_INSTANCES));
+    pub fn bind_group(&self, ctx: &PassContext, ports: &RayOccluderPorts) -> wgpu::BindGroup {
+        let instances = ctx.try_buffer(ports.instances);
         // A structure whose rows are absent would have every hit read past
         // the stand-in: it is no structure.
-        let tlas = ctx
-            .registry
-            .get::<helio_core::RenderEnvironment>(helio_core::resource_keys::render_environment())
-            .and_then(|environment| environment.tlas)
+        let environment = ctx.value(ports.environment);
+        let tlas = environment
+            .tlas
+            .as_ref()
             .filter(|_| instances.is_some())
             .unwrap_or(&self.no_tlas);
+        let pool = |port| ctx.rows(port).map(|h| h.buffer);
+        let vertices = pool(ports.scene.vertices);
+        let indices = pool(ports.scene.indices);
+        let proxy_vertices = ctx.try_buffer(ports.proxy_vertices);
+        let proxy_indices = ctx.try_buffer(ports.proxy_indices);
+        let skinned = ctx.try_buffer(ports.skinned_vertices);
+        let spaces = ctx.try_buffer(ports.space_groups);
         let buffers = [
-            instances.unwrap_or(&self.no_rows),
-            pool(crate::MESH_VERTICES.key()).unwrap_or(&self.no_rows),
-            pool(crate::MESH_INDICES.key()).unwrap_or(&self.no_rows),
-            named(crate::RAY_PROXY_VERTICES),
-            named(crate::RAY_PROXY_INDICES),
-            named(crate::RAY_SKINNED_VERTICES),
-            ctx.registry
-                .get::<&wgpu::Buffer>(ResourceKey::new(crate::RAY_SPACE_GROUPS))
-                .unwrap_or(&self.no_spaces),
+            instances.as_ref().unwrap_or(&self.no_rows),
+            vertices.as_ref().unwrap_or(&self.no_rows),
+            indices.as_ref().unwrap_or(&self.no_rows),
+            proxy_vertices.as_ref().unwrap_or(&self.no_rows),
+            proxy_indices.as_ref().unwrap_or(&self.no_rows),
+            skinned.as_ref().unwrap_or(&self.no_rows),
+            spaces.as_ref().unwrap_or(&self.no_spaces),
         ];
-        let (rows, textures) = pool(helio_mats::MATERIALS.key())
-            .zip(
-                ctx.registry
-                    .get::<MaterialTextureBindings<'_>>(helio_mats::material_textures()),
-            )
-            .unwrap_or((self.materials.rows(), self.materials.textures()));
+        let material_rows = pool(ports.scene.materials);
+        let table = ctx.try_value(ports.scene.material_table);
+        let views = table.as_ref().map(|t| t.view_refs());
+        let published = table.as_ref().zip(views.as_ref()).map(|(t, v)| t.bindings(v));
+        let (rows, textures) = match (material_rows.as_ref(), published) {
+            (Some(rows), Some(textures)) => (rows, textures),
+            _ => (self.materials.rows(), self.materials.textures()),
+        };
         let mut entries = vec![wgpu::BindGroupEntry {
             binding: 0,
             resource: wgpu::BindingResource::AccelerationStructure(tlas),

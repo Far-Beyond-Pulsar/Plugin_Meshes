@@ -146,12 +146,12 @@
 //!                   last frame's Hi-Z), defer the rest; writes "vg_cull_early"
 //! <tier raster, early>   draws phase-0 args (`phase 0` ranges/args below)
 //! <Hi-Z build>      MUST publish a Hi-Z of the frame's depth with everything phase 0
-//!                   drew, in hardware and in compute, as `KEY_HIZ_LATE`
+//!                   drew, in hardware and in compute, as the late pyramid
 //! VgCullLatePass    phase 1: retest deferred work against that Hi-Z; writes "vg_cull"
 //! <tier raster, late>    draws the phase-1 delta (`phase 1` ranges/args below)
 //! ```
 //!
-//! If `KEY_HIZ_LATE` is absent phase 1 skips occlusion (correct, just not
+//! If the late pyramid is absent phase 1 skips occlusion (correct, just not
 //! culled). `VgCullConfig::two_phase_occlusion = false` disables occlusion and
 //! the history entirely; the late pass then does nothing.
 //!
@@ -160,13 +160,13 @@
 //! what it hides. Alone that is one phase. With
 //! [`VgCullConfig::two_pass_over_current_hiz`] the run also hides itself: the
 //! early phase keeps only what was visible last frame and last frame's pyramid
-//! ([`KEY_HIZ_EARLY`], the frame's) does not hide, and defers the rest; the
-//! late phase retests the deferred work against [`KEY_HIZ_LATE`]. Nothing this
+//! ([`VgRunColumns::hiz_last`], the frame's) does not hide, and defers the rest; the
+//! late phase retests the deferred work against [the late pyramid]. Nothing this
 //! frame's depth leaves visible is missing, so nothing pops.
 //!
 //! # Output buffers
 //!
-//! All published through [`VgCullFrameData`] (registry keys `"vg_cull_early"`
+//! All published through [`VgCullFrameData`] (columns [`VgRunColumns::cull_early`]
 //! and `"vg_cull"`). Words are `u32`.
 //!
 //! | buffer | layout |
@@ -281,36 +281,21 @@
 
 pub mod reference;
 
+mod columns;
 mod core;
 mod pass;
 
 pub use crate::core::{
-    VgCullBuffers, VgCullConfig, VgCullCore, VgCullDemand, VgCullFrame, VgCullInputs, VgCullShare,
-    VgCullTree, QUEUE_DEMAND_CEILING,
+    VgCullBuffers, VgCullConfig, VgCullCore, VgCullDemand, VgCullFrame, VgCullInputs,
+    VgCullInputsData, VgCullShare, VgCullTree, QUEUE_DEMAND_CEILING,
 };
+pub use crate::columns::{pyramid, run_columns, VgRunColumns};
 pub use crate::pass::{
-    VgCullDynamic, VgCullEarlyPass, VgCullFallbackSink, VgCullFrameData, VgCullLatePass, VgCullReportSink,
-    VgCullSettingsSource,
+    VgCullDynamic, VgCullEarlyPass, VgCullEarlyPorts, VgCullFallbackSink, VgCullFrameData,
+    VgCullHandle, VgCullLatePass, VgCullLatePorts, VgCullReportSink, VgCullSettingsSource,
 };
 
 use helio_vg_format::{GpuCluster, VgMode};
-
-// ── Registry keys ──────────────────────────────────────────────────────────
-
-// The frame's own run's keys ([`helio_vg_format::VgRun::DIRECT`], the one
-// owner of every run's keys; a pass of another run reads its run's).
-
-/// `VgCullInputs` published by the integration (T10) before the early pass.
-pub const KEY_INPUTS: &str = helio_vg_format::VgRun::DIRECT.inputs;
-/// Hi-Z texture view of the previous frame (helio-pass-hiz output).
-pub const KEY_HIZ_EARLY: &str = helio_vg_format::VgRun::DIRECT.hiz_early;
-/// Hi-Z texture view built from the phase-0 depth (a second Hi-Z build,
-/// placed between the passes). Optional.
-pub const KEY_HIZ_LATE: &str = helio_vg_format::VgRun::DIRECT.hiz_late;
-/// [`VgCullFrameData`] after phase 0.
-pub const KEY_CULL_EARLY: &str = helio_vg_format::VgRun::DIRECT.cull_early;
-/// [`VgCullFrameData`] after phase 1 (final).
-pub const KEY_CULL: &str = helio_vg_format::VgRun::DIRECT.cull;
 
 // ── Bins ───────────────────────────────────────────────────────────────────
 

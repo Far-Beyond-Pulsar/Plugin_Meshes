@@ -655,10 +655,9 @@ impl ApplicationHandler for App {
                 state.debug_overlay_enabled = !state.debug_overlay_enabled;
 
                 if let Ok(mut renderer) = state.renderer.lock() {
-                    if let Some(pass) =
-                        renderer.find_pass_mut::<helio_pass_debug_overlay::DebugOverlayPass>()
+                    if let Some(overlay) = renderer.offered(helio_pass_debug_overlay::DEBUG_OVERLAY)
                     {
-                        pass.set_enabled(state.debug_overlay_enabled);
+                        overlay.0.lock().unwrap().enabled = state.debug_overlay_enabled;
                     }
                 }
             }
@@ -675,10 +674,9 @@ impl ApplicationHandler for App {
             } => {
                 state.debug_overlay_enabled = !state.debug_overlay_enabled;
                 if let Ok(mut renderer) = state.renderer.lock() {
-                    if let Some(pass) =
-                        renderer.find_pass_mut::<helio_pass_debug_overlay::DebugOverlayPass>()
+                    if let Some(overlay) = renderer.offered(helio_pass_debug_overlay::DEBUG_OVERLAY)
                     {
-                        pass.set_enabled(state.debug_overlay_enabled);
+                        overlay.0.lock().unwrap().enabled = state.debug_overlay_enabled;
                     }
                 }
                 println!("[debug] debug overlay = {:?}", state.debug_overlay_enabled);

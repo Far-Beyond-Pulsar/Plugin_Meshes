@@ -1,7 +1,7 @@
 //! The meshes in the editor's selection mask
 //! (`helio_frame_api::Phase::SelectionMask`), for the selection outline.
 //!
-//! Two passes, sharing their buffers ([`SelectionDraws`]):
+//! Two passes, the first publishing the second's draws ([`SelectionDraws`]):
 //!
 //! - [`SelectionSelectPass`], compute before the phase: of this frame's
 //!   culled draws (the G-buffer's), each instance whose object is selected
@@ -18,82 +18,135 @@
 //! The selection costs one invocation per visible draw and per batch
 //! instance (one workgroup a group), and drawing it costs what is selected. Outside the editor neither pass records anything.
 
-use std::sync::{Arc, Mutex};
-
-use helio_core::graph::{ResourceBuilder, ResourceSize};
-use helio_core::{PassContext, PrepareContext, RenderPass, ResourceKey, Result as HelioResult};
+use helio_core::frame_values::COORDINATE_SPACES;
+use helio_core::graph::ports::{Buffer, Contract, Io, Opt, Port, PortDecl, Ports, Texture, Value};
+use helio_core::graph::DescriptorContext;
+use helio_core::{
+    PassContext, PassIo, PortReads, PrepareContext, RenderPass, Result as HelioResult,
+};
 use helio_frame_api::selection::{MASK_DEPTH, MASK_OWNER, OBJECT_REMOTE_SELECTED, OBJECT_SELECTED};
 use helio_mesh_api::{
     multi_draw_indexed_indirect, CulledBatchFrameData, DrawSlots, GpuDrawCount,
-    ObjectBatchFrameData, DRAW_SLOT_LAYOUT, DRAW_VERTEX_LAYOUT, STATIC_OBJECT_OWNERS,
+    ObjectBatchFrameData, CULLED_BATCH, DRAW_SLOT_LAYOUT, DRAW_VERTEX_LAYOUT, OBJECT_BATCH,
+    STATIC_OBJECT_OWNERS,
 };
 
 /// Bytes of one indirect draw (`DrawIndexedIndirectArgs`).
 const DRAW_BYTES: u64 = std::mem::size_of::<helio_mesh_api::DrawIndexedIndirectArgs>() as u64;
 const WORKGROUP: u32 = 64;
-/// The graph resource that orders the drawer after the selection.
-const SELECTION_DRAWS: &str = "mesh_selection_draws";
 /// The bindings of `selection_select.wgsl` each entry point uses (the
 /// pipelines' layouts are derived from the shader).
 const CULLED_BINDINGS: [u32; 11] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
 const IMPOSTOR_BINDINGS: [u32; 9] = [0, 4, 5, 6, 7, 8, 9, 10, 11];
 
-/// The selected draws, written by [`SelectionSelectPass`] and drawn by
-/// [`SelectionMaskPass`] (the two passes' shared state, one per graph).
-#[derive(Default)]
+/// The selected draws, published by [`SelectionSelectPass`] and drawn by
+/// [`SelectionMaskPass`].
+#[derive(Clone)]
 pub struct SelectionDraws {
     /// One `DrawIndexedIndirectArgs` per selected visible instance.
-    draws: Option<wgpu::Buffer>,
+    draws: wgpu::Buffer,
     /// `[count, ..]`: how many of `draws` were written (may exceed `capacity`).
-    count: Option<wgpu::Buffer>,
+    count: wgpu::Buffer,
     /// Rows `draws` and `selected` hold.
     capacity: u32,
     /// Each selected draw's instance and mask value (`selection_select.wgsl`).
-    selected: Option<wgpu::Buffer>,
+    selected: wgpu::Buffer,
     /// Whether this frame's selection ran (the editor, with selection rows and
     /// mesh owners present).
     active: bool,
 }
 
-/// The shared selection state for a graph (`BuildEnv::shared`).
-pub struct SharedSelectionDraws(pub Arc<Mutex<SelectionDraws>>);
+/// This frame's [`SelectionDraws`].
+pub const MESH_SELECTION_DRAWS: Contract<Value<SelectionDraws>> =
+    Contract::value("mesh_selection_draws", "helio.meshes.selection_draws");
 
-impl SelectionDraws {
-    fn ensure(&mut self, device: &wgpu::Device, capacity: u32) {
-        let capacity = capacity.max(1);
-        if self.draws.is_some() && capacity <= self.capacity {
-            return;
+/// The select pass's ports.
+#[derive(Clone, Copy)]
+pub struct SelectionSelectPorts {
+    batch: Port<Value<ObjectBatchFrameData>>,
+    culled: Port<Value<CulledBatchFrameData>>,
+    owners: Port<Buffer>,
+    selected: Port<Buffer>,
+    /// Without remote rows (a host that publishes none) nothing is selected
+    /// remotely.
+    remote: Port<Buffer>,
+    out: Port<Value<SelectionDraws>>,
+}
+
+impl Ports for SelectionSelectPorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            batch: io.read("object_batch", OBJECT_BATCH),
+            culled: io.read("culled_batch", CULLED_BATCH),
+            owners: io.scene(STATIC_OBJECT_OWNERS),
+            selected: io.scene(OBJECT_SELECTED),
+            remote: io.scene(OBJECT_REMOTE_SELECTED),
+            out: io.publish("mesh_selection_draws", MESH_SELECTION_DRAWS),
         }
-        let capacity = capacity.next_power_of_two();
-        let indirect = wgpu::BufferUsages::INDIRECT
-            | wgpu::BufferUsages::STORAGE
-            | wgpu::BufferUsages::COPY_DST;
-        self.draws = Some(device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Mesh Selection Draws"),
-            size: DRAW_BYTES * u64::from(capacity),
-            usage: indirect,
-            mapped_at_creation: false,
-        }));
-        self.count = Some(device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Mesh Selection Draw Count"),
-            size: 16,
-            usage: indirect,
-            mapped_at_creation: false,
-        }));
-        self.selected = Some(device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Mesh Selection Instances"),
-            size: 8 * u64::from(capacity),
-            usage: wgpu::BufferUsages::STORAGE,
-            mapped_at_creation: false,
-        }));
-        self.capacity = capacity;
     }
 }
 
-fn lock(shared: &Mutex<SelectionDraws>) -> std::sync::MutexGuard<'_, SelectionDraws> {
-    shared
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+/// The mask drawer's ports.
+#[derive(Clone, Copy)]
+pub struct SelectionMaskPorts {
+    batch: Port<Value<ObjectBatchFrameData>>,
+    draws: Opt<Value<SelectionDraws>>,
+    vertices: Port<Buffer>,
+    indices: Port<Buffer>,
+    pool_vertices: Port<Buffer>,
+    skin: Port<Buffer>,
+    skin_rows: Port<Buffer>,
+    spaces: Port<Buffer>,
+    depth: Port<Texture>,
+    owner: Port<Texture>,
+}
+
+impl Ports for SelectionMaskPorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            batch: io.read("object_batch", OBJECT_BATCH),
+            draws: io.maybe("mesh_selection_draws", MESH_SELECTION_DRAWS),
+            vertices: io.scene(helio_mesh_api::MESH_VERTICES),
+            indices: io.scene(helio_mesh_api::MESH_INDICES),
+            pool_vertices: io.scene(helio_mesh_api::MESH_POOL_VERTICES),
+            skin: io.scene(helio_mesh_api::SKIN_CACHE),
+            skin_rows: io.scene(helio_mesh_api::SKIN_CACHE_ROWS),
+            spaces: io.host(COORDINATE_SPACES.name, COORDINATE_SPACES),
+            depth: io.draw("selection_depth", MASK_DEPTH),
+            owner: io.draw("selection_owner", MASK_OWNER),
+        }
+    }
+}
+
+impl SelectionDraws {
+    fn new(device: &wgpu::Device, capacity: u32) -> Self {
+        let capacity = capacity.max(1).next_power_of_two();
+        let indirect = wgpu::BufferUsages::INDIRECT
+            | wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_DST;
+        Self {
+            draws: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Mesh Selection Draws"),
+                size: DRAW_BYTES * u64::from(capacity),
+                usage: indirect,
+                mapped_at_creation: false,
+            }),
+            count: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Mesh Selection Draw Count"),
+                size: 16,
+                usage: indirect,
+                mapped_at_creation: false,
+            }),
+            selected: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Mesh Selection Instances"),
+                size: 8 * u64::from(capacity),
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            }),
+            capacity,
+            active: false,
+        }
+    }
 }
 
 #[repr(C)]
@@ -108,8 +161,11 @@ struct SelectParams {
 /// Turns this frame's culled draws of selected objects into
 /// [`SelectionDraws`]. Compute before the selection mask phase.
 pub struct SelectionSelectPass {
+    decls: Vec<PortDecl>,
+    ports: SelectionSelectPorts,
     editor: bool,
-    shared: Arc<Mutex<SelectionDraws>>,
+    /// Made by the first `prepare`, grown with the batch.
+    output: Option<SelectionDraws>,
     pipeline: helio_core::shader::DeferredCompute,
     impostors: helio_core::shader::DeferredCompute,
     params: wgpu::Buffer,
@@ -121,7 +177,7 @@ pub struct SelectionSelectPass {
 }
 
 impl SelectionSelectPass {
-    pub fn new(device: &wgpu::Device, shared: Arc<Mutex<SelectionDraws>>) -> Self {
+    pub fn new(device: &wgpu::Device) -> Self {
         let shader = helio_core::shader::module_with(
             device,
             "Mesh Selection Select",
@@ -155,9 +211,12 @@ impl SelectionSelectPass {
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
+        let (decls, ports) = SelectionSelectPorts::declared(Vec::new());
         Self {
+            decls,
+            ports,
             editor: false,
-            shared,
+            output: None,
             pipeline,
             impostors,
             params,
@@ -172,23 +231,14 @@ impl RenderPass for SelectionSelectPass {
         "MeshSelectionSelect"
     }
 
-    fn scene_buffers(&self) -> &'static [&'static str] {
-        const KEYS: &[&str] = &[
-            STATIC_OBJECT_OWNERS.name(),
-            OBJECT_SELECTED.name(),
-            OBJECT_REMOTE_SELECTED.name(),
-        ];
-        KEYS
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
-    fn declare_resources(&self, builder: &mut ResourceBuilder) {
-        builder.read("object_batch");
-        builder.read("culled_batch");
-        builder.write_buffer(SELECTION_DRAWS);
-    }
-
-    fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
-        frame.write(ResourceKey::new(SELECTION_DRAWS), (), "MeshSelectionSelect");
+    fn publish(&self, ports: &mut PassIo<'_>) {
+        if let Some(output) = &self.output {
+            ports.publish(self.ports.out, output.clone());
+        }
     }
 
     fn set_editor_mode(&mut self, enabled: bool) {
@@ -196,49 +246,36 @@ impl RenderPass for SelectionSelectPass {
     }
 
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
-        let capacity = ctx
-            .registry
-            .get::<ObjectBatchFrameData<'_>>(ResourceKey::new("object_batch"))
-            .map_or(0, |batch| batch.group_capacity);
-        lock(&self.shared).ensure(ctx.device, capacity);
+        let capacity = ctx.ports.value(self.ports.batch).group_capacity;
+        if self
+            .output
+            .as_ref()
+            .is_none_or(|output| capacity > output.capacity)
+        {
+            self.output = Some(SelectionDraws::new(ctx.device, capacity));
+        }
         Ok(())
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
-        let mut shared = lock(&self.shared);
-        shared.active = false;
+        let Some(output) = self.output.as_mut() else {
+            return Ok(());
+        };
+        output.active = false;
         if !self.editor {
             return Ok(());
         }
-        let Some(batch) = ctx
-            .registry
-            .get::<ObjectBatchFrameData<'_>>(ResourceKey::new("object_batch"))
+        let batch = ctx.value(self.ports.batch);
+        let culled = ctx.value(self.ports.culled);
+        let (Some(owners), Some(selected)) =
+            (ctx.rows(self.ports.owners), ctx.rows(self.ports.selected))
         else {
             return Ok(());
         };
-        let Some(culled) = ctx
-            .registry
-            .get::<CulledBatchFrameData<'_>>(ResourceKey::new("culled_batch"))
-        else {
-            return Ok(());
-        };
-        let (Some(owners), Some(selected)) = (
-            ctx.scene_buffers.get(STATIC_OBJECT_OWNERS.key()),
-            ctx.scene_buffers.get(OBJECT_SELECTED.key()),
-        ) else {
-            return Ok(());
-        };
-        let (Some(draws), Some(count)) = (shared.draws.clone(), shared.count.clone()) else {
-            return Ok(());
-        };
-        // Without remote rows (a host that publishes none) nothing is selected remotely.
-        let remote = ctx
-            .scene_buffers
-            .get(OBJECT_REMOTE_SELECTED.key())
-            .map_or_else(|| self.no_count.clone(), |handle| handle.buffer.clone());
-        let Some(instances) = shared.selected.clone() else {
-            return Ok(());
-        };
+        let remote = ctx.buffer(self.ports.remote);
+        let (draws, count) = (output.draws.clone(), output.count.clone());
+        let instances = output.selected.clone();
+        let capacity = output.capacity;
         let (max_draws, gpu_count) = batch.all_draws();
         let gpu_count = gpu_count.filter(|count| count.offset % 4 == 0);
         ctx.write_buffer(
@@ -246,7 +283,7 @@ impl RenderPass for SelectionSelectPass {
             0,
             bytemuck::bytes_of(&SelectParams {
                 draw_capacity: max_draws,
-                out_capacity: shared.capacity,
+                out_capacity: capacity,
                 gpu_count: u32::from(gpu_count.is_some()),
                 count_word: gpu_count.map_or(0, |count| (count.offset / 4) as u32),
             }),
@@ -307,11 +344,11 @@ impl RenderPass for SelectionSelectPass {
             pass.set_pipeline(&self.impostors);
             pass.set_bind_group(0, &groups[1], &[]);
             pass.dispatch_workgroups_indirect(
-                batch.group_dispatch.buffer,
+                &batch.group_dispatch.buffer,
                 batch.group_dispatch.offset,
             );
         }
-        shared.active = true;
+        output.active = true;
         Ok(())
     }
 }
@@ -319,18 +356,16 @@ impl RenderPass for SelectionSelectPass {
 /// Draws [`SelectionDraws`] into the selection mask, depth only and
 /// unjittered: the meshes' drawer of `Phase::SelectionMask`.
 pub struct SelectionMaskPass {
+    decls: Vec<PortDecl>,
+    ports: SelectionMaskPorts,
     editor: bool,
-    shared: Arc<Mutex<SelectionDraws>>,
     pipeline: helio_core::shader::DeferredRender,
     draw_slots: DrawSlots,
-    /// Bound for an absent optional input (no skinned meshes, no coordinate
-    /// spaces): one identity matrix.
-    identity: wgpu::Buffer,
     bind: Option<(Vec<wgpu::Buffer>, wgpu::BindGroup)>,
 }
 
 impl SelectionMaskPass {
-    pub fn new(device: &wgpu::Device, shared: Arc<Mutex<SelectionDraws>>) -> Self {
+    pub fn new(device: &wgpu::Device) -> Self {
         let shader = helio_core::shader::module_with(
             device,
             "Mesh Selection Mask",
@@ -389,20 +424,13 @@ impl SelectionMaskPass {
                 cache: None,
             },
         );
-        let identity = wgpu::util::DeviceExt::create_buffer_init(
-            device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("Mesh Selection Identity"),
-                contents: bytemuck::bytes_of(&glam::Mat4::IDENTITY.to_cols_array()),
-                usage: wgpu::BufferUsages::STORAGE,
-            },
-        );
+        let (decls, ports) = SelectionMaskPorts::declared(Vec::new());
         Self {
+            decls,
+            ports,
             editor: false,
-            shared,
             pipeline,
             draw_slots: DrawSlots::default(),
-            identity,
             bind: None,
         }
     }
@@ -413,53 +441,29 @@ impl RenderPass for SelectionMaskPass {
         "MeshSelectionMask"
     }
 
-    fn scene_buffers(&self) -> &'static [&'static str] {
-        const KEYS: &[&str] = &[
-            helio_mesh_api::MESH_VERTICES.name(),
-            helio_mesh_api::MESH_INDICES.name(),
-            helio_mesh_api::SKIN_CACHE.name(),
-            helio_mesh_api::MESH_POOL_VERTICES.name(),
-            helio_mesh_api::SKIN_CACHE_ROWS.name(),
-        ];
-        KEYS
-    }
-
-    fn declare_resources(&self, builder: &mut ResourceBuilder) {
-        builder.read("object_batch");
-        builder.read(SELECTION_DRAWS);
-        builder.write_depth(MASK_DEPTH, ResourceSize::MatchSurface);
-        builder.write_color(
-            MASK_OWNER,
-            helio_core::graph::ResourceFormat::R32Uint,
-            ResourceSize::MatchSurface,
-        );
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn set_editor_mode(&mut self, enabled: bool) {
         self.editor = enabled;
     }
 
-    fn render_pass_descriptor_with_storage<'a>(
+    fn render_pass_descriptor<'a>(
         &'a self,
-        _target: &'a wgpu::TextureView,
-        _depth: &'a wgpu::TextureView,
-        resources: &'a helio_core::ResourceRegistry<'a>,
+        ctx: &DescriptorContext<'a>,
         storage: &'a mut helio_core::RenderFrameStorage,
     ) -> Option<wgpu::RenderPassDescriptor<'a>> {
         if !self.editor {
             return None;
         }
-        let mask =
-            resources.read_texture_view(ResourceKey::new(MASK_DEPTH), "MeshSelectionMask")?;
-        let owner =
-            resources.read_texture_view(ResourceKey::new(MASK_OWNER), "MeshSelectionMask")?;
         let color_attachments: &'a [Option<wgpu::RenderPassColorAttachment<'a>>] = storage
             .retain_boxed_slice(Box::new([Some(wgpu::RenderPassColorAttachment {
-                view: owner,
+                view: ctx.ports.view(self.ports.owner),
                 resolve_target: None,
                 depth_slice: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
+                    load: ctx.load_op(self.ports.owner, wgpu::Color::TRANSPARENT),
                     store: wgpu::StoreOp::Store,
                 },
             })]));
@@ -467,9 +471,9 @@ impl RenderPass for SelectionMaskPass {
             label: Some("Mesh Selection Mask"),
             color_attachments,
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: mask,
+                view: ctx.ports.view(self.ports.depth),
                 depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
+                    load: ctx.load_op(self.ports.depth, helio_core::depth::CLEAR),
                     store: wgpu::StoreOp::Store,
                 }),
                 stencil_ops: None,
@@ -484,53 +488,34 @@ impl RenderPass for SelectionMaskPass {
         if !self.editor {
             return Ok(());
         }
-        let (draws, count, capacity, selected) = {
-            let shared = lock(&self.shared);
-            match (
-                shared.active,
-                shared.draws.clone(),
-                shared.count.clone(),
-                shared.selected.clone(),
-            ) {
-                (true, Some(draws), Some(count), Some(instances)) => {
-                    (draws, count, shared.capacity, instances)
-                }
-                _ => return Ok(()),
-            }
-        };
-        let Some(batch) = ctx
-            .registry
-            .get::<ObjectBatchFrameData<'_>>(ResourceKey::new("object_batch"))
+        let Some(SelectionDraws {
+            draws,
+            count,
+            capacity,
+            selected,
+            active: true,
+        }) = ctx
+            .try_value(self.ports.draws)
+            .map(|draws| (*draws).clone())
         else {
             return Ok(());
         };
-        let (Some(vertices), Some(indices)) = (
-            ctx.scene_buffers.get(helio_mesh_api::MESH_VERTICES.key()),
-            ctx.scene_buffers.get(helio_mesh_api::MESH_INDICES.key()),
-        ) else {
+        let batch = ctx.value(self.ports.batch);
+        let (Some(vertices), Some(indices)) =
+            (ctx.rows(self.ports.vertices), ctx.rows(self.ports.indices))
+        else {
             return Ok(());
         };
-        let spaces = ctx
-            .registry
-            .get::<helio_core::CoordinateSpacesFrameData<'_>>(
-                helio_core::resource_keys::coordinate_spaces(),
-            )
-            .map_or(&self.identity, |spaces| spaces.coordinate_spaces);
-        let skin = ctx
-            .scene_buffers
-            .get(helio_mesh_api::SKIN_CACHE.key())
-            .map_or(&self.identity, |handle| &handle.buffer);
-        let palette = ctx
-            .scene_buffers
-            .get(helio_mesh_api::SKIN_CACHE_ROWS.key())
-            .map_or(&self.identity, |handle| &handle.buffer);
+        let spaces = ctx.buffer(self.ports.spaces);
+        let skin = ctx.buffer(self.ports.skin);
+        let palette = ctx.buffer(self.ports.skin_rows);
         let bound = vec![
             ctx.camera.clone(),
             batch.instances.clone(),
             selected,
-            spaces.clone(),
-            skin.clone(),
-            palette.clone(),
+            spaces,
+            skin,
+            palette,
         ];
         if self
             .bind
@@ -555,7 +540,10 @@ impl RenderPass for SelectionMaskPass {
         }
         // The slot indexes the selected rows.
         let slots = self.draw_slots.buffer(&ctx.device, capacity).clone();
-        let numbers = helio_mesh_api::draw_vertices(ctx.scene_buffers, &slots).clone();
+        let pool_vertices = ctx
+            .rows(self.ports.pool_vertices)
+            .map(|handle| handle.buffer);
+        let numbers = helio_mesh_api::draw_vertices(pool_vertices.as_ref(), &slots).clone();
         let gpu_count = ctx
             .device
             .features()
