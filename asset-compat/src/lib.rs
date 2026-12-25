@@ -209,9 +209,10 @@ pub fn load_scene_file_with_config<P: AsRef<Path>>(
     // working directory and fail for any glTF with external buffers.
     let mut options = solid_rs::traits::LoadOptions::default();
     options.base_dir = path.parent().map(Path::to_path_buf);
-    let solid_scene = registry
+    let mut solid_scene = registry
         .load_file_with_options(path, &options)
         .map_err(|e| AssetError::Solid(e))?;
+    apply_source_options(&mut solid_scene, &OptionValues::new());
 
     log::info!(
         "Loaded SolidRS scene '{}' - {} meshes, {} materials, {} lights",
@@ -244,11 +245,123 @@ fn import_registry() -> solid_rs::registry::Registry {
     registry
 }
 
+/// Options the loaders advertise that neither they nor this conversion act on.
+/// A model format's schema leaves them out, so the import window promises
+/// nothing it cannot do (Pulsar-Native#2662). `merge_meshes` is decided by the
+/// importer, and a mesh asset keeps no texels, cameras or loader material switch.
+const INEFFECTIVE_OPTIONS: &[&str] = &[
+    "generate_normals",
+    "triangulate",
+    "merge_vertices",
+    "merge_meshes",
+    "max_texture_size",
+    "threads",
+    "parallel",
+    "import_materials",
+    "import_cameras",
+];
+
+/// The option key of a source's up axis: `Y` (nothing turns), `Z`, or for a
+/// USD stage `Auto` (what the file declares).
+const UP_AXIS: &str = "up_axis";
+/// The option key that keeps (the default) or drops a source's animations.
+const IMPORT_ANIMATIONS: &str = "import_animations";
+
 /// Returns the import-options [`OptionsSchema`] advertised by the loader for the
 /// file extension `ext` (without leading dot), for driving a configurator UI.
 /// Returns `None` if no bundled loader handles that extension.
 pub fn options_schema_for_extension(ext: &str) -> Option<OptionsSchema> {
-    import_registry().options_schema_for_extension(ext)
+    let mut schema = import_registry().options_schema_for_extension(ext)?;
+    // The other loaders' options are their own.
+    if matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "fbx" | "obj" | "gltf" | "glb" | "usd" | "usda" | "usdc" | "usdz"
+    ) {
+        schema
+            .fields
+            .retain(|field| !INEFFECTIVE_OPTIONS.contains(&field.key.as_str()));
+    }
+    // A USD stage can declare its axis, so its default follows the file and
+    // either axis overrides it. `Auto` is last: a stored choice index keeps
+    // its meaning.
+    if ext.to_ascii_lowercase().starts_with("usd") {
+        if let Some(field) = schema.fields.iter_mut().find(|field| field.key == UP_AXIS) {
+            *field = solid_rs::configurator::OptionField::choice(
+                UP_AXIS,
+                "Up axis",
+                "The source's up axis, turned to Y up. Auto follows the file (Y if it declares none).",
+                "Auto",
+                &["Y", "Z", "Auto"],
+            );
+        }
+    }
+    Some(schema)
+}
+
+/// Apply the options no loader reads to the loaded scene: the up axis and
+/// whether to keep the animations.
+fn apply_source_options(scene: &mut solid_rs::scene::Scene, values: &OptionValues) {
+    if !values.bool_or(IMPORT_ANIMATIONS, true) {
+        scene.animations.clear();
+    }
+    // A chosen axis wins; otherwise the one the file declares (a USD stage's
+    // `upAxis`). An enum is set by name, or by index by the editor.
+    let chosen = values
+        .get(UP_AXIS)
+        .and_then(|axis| match (axis.as_str(), axis.as_i64()) {
+            (Some("Y"), _) | (_, Some(0)) => Some(false),
+            (Some("Z"), _) | (_, Some(1)) => Some(true),
+            _ => None,
+        });
+    let declared_z = scene
+        .metadata
+        .extra
+        .get("upAxis")
+        .and_then(|axis| axis.as_str())
+        == Some("Z");
+    if chosen.unwrap_or(declared_z) {
+        turn_z_up(scene);
+    }
+}
+
+/// Turn a Z-up scene Y-up by turning its root nodes and their animation keys.
+/// No node is added, so a rig gets no extra bone, and world transforms of
+/// everything below turn with the roots (inverse bind matrices stay valid).
+fn turn_z_up(scene: &mut solid_rs::scene::Scene) {
+    use solid_rs::glam::{Quat, Vec3};
+    use solid_rs::scene::AnimationTarget;
+
+    let turn = Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2);
+    let roots = scene.roots.clone();
+    for id in &roots {
+        if let Some(node) = scene.node_mut(*id) {
+            node.transform.translation = turn * node.transform.translation;
+            node.transform.rotation = turn * node.transform.rotation;
+        }
+    }
+    // Both products are linear in the key, so the tangents of a cubic spline
+    // (stored beside its values) turn the same way. Scale does not change.
+    for channel in scene
+        .animations
+        .iter_mut()
+        .flat_map(|animation| animation.channels.iter_mut())
+    {
+        match channel.target {
+            AnimationTarget::Translation(id) if roots.contains(&id) => {
+                for key in channel.values.chunks_exact_mut(3) {
+                    let turned = turn * Vec3::from_slice(key);
+                    key.copy_from_slice(&turned.to_array());
+                }
+            }
+            AnimationTarget::Rotation(id) if roots.contains(&id) => {
+                for key in channel.values.chunks_exact_mut(4) {
+                    let turned = turn * Quat::from_slice(key);
+                    key.copy_from_slice(&turned.to_array());
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Load a 3D scene file using configurator [`OptionValues`] and convert it to
@@ -275,7 +388,7 @@ pub fn load_scene_file_with_values<P: AsRef<Path>>(
     // A glTF names its `.bin` and textures relative to the file, and
     // configured loading passes no base directory. The engine-package loader reads
     // options of its own, which only configured loading hands it.
-    let solid_scene = if matches!(extension.to_ascii_lowercase().as_str(), "uasset" | "umap") {
+    let mut solid_scene = if matches!(extension.to_ascii_lowercase().as_str(), "uasset" | "umap") {
         registry.load_file_configured(path, values)
     } else {
         let mut options = values.to_load_options();
@@ -283,6 +396,7 @@ pub fn load_scene_file_with_values<P: AsRef<Path>>(
         registry.load_file_with_options(path, &options)
     }
     .map_err(AssetError::Solid)?;
+    apply_source_options(&mut solid_scene, values);
 
     log::info!(
         "Loaded SolidRS scene '{}' - {} meshes, {} materials, {} lights",
@@ -332,9 +446,10 @@ pub fn load_scene_bytes_with_config(
     let mut options = solid_rs::traits::LoadOptions::default();
     options.base_dir = base_dir.map(Path::to_path_buf);
 
-    let solid_scene = registry
+    let mut solid_scene = registry
         .load_from(Cursor::new(bytes), format_id, &options)
         .map_err(AssetError::Solid)?;
+    apply_source_options(&mut solid_scene, &OptionValues::new());
 
     log::info!(
         "Loaded embedded SolidRS scene '{}' - {} meshes, {} materials, {} lights",
@@ -373,8 +488,94 @@ pub enum AssetError {
 
 #[cfg(test)]
 mod configurator_tests {
-    use super::{options_schema_for_extension, LoadConfig, OptionValue, OptionValues};
+    use super::{
+        apply_source_options, options_schema_for_extension, LoadConfig, OptionValue, OptionValues,
+    };
     use solid_rs::configurator::keys;
+
+    #[test]
+    fn model_schemas_offer_only_options_with_an_effect() {
+        for extension in ["fbx", "obj", "gltf", "glb", "usd"] {
+            let schema = options_schema_for_extension(extension).expect("a schema");
+            for field in &schema.fields {
+                assert!(
+                    !super::INEFFECTIVE_OPTIONS.contains(&field.key.as_str()),
+                    ".{extension} offers {}",
+                    field.key
+                );
+            }
+        }
+        let fbx = options_schema_for_extension("fbx").expect("a schema");
+        for key in ["up_axis", "import_animations", "unit_scale", "flip_uv_v"] {
+            assert!(fbx.fields.iter().any(|field| field.key == key), "{key}");
+        }
+        for extension in ["usd", "usda", "usdc", "usdz"] {
+            let usd = options_schema_for_extension(extension).expect("a schema");
+            let axis = usd.fields.iter().find(|field| field.key == "up_axis");
+            let default = &axis.expect("up_axis").default;
+            assert_eq!(default.as_str(), Some("Auto"), ".{extension}");
+        }
+    }
+
+    #[test]
+    fn a_z_up_source_is_turned_y_up_and_animations_can_be_left_out() {
+        use solid_rs::glam::{Quat, Vec3};
+        use solid_rs::scene::{
+            Animation, AnimationChannel, AnimationTarget, Interpolation, Node, NodeId, Scene,
+        };
+
+        let mut scene = Scene::new();
+        let mut model = Node::new(NodeId(0), "model");
+        model.transform.translation = Vec3::Z;
+        scene.nodes.push(model);
+        scene.roots.push(NodeId(0));
+
+        apply_source_options(&mut scene, &OptionValues::new());
+        assert_eq!((scene.roots.len(), scene.nodes.len()), (1, 1));
+
+        // By index, as the editor stores a choice.
+        for axis in [OptionValue::Choice("Z".into()), OptionValue::Int(1)] {
+            let mut scene = scene.clone();
+            scene.animations.push(Animation::new("walk"));
+            let mut values = OptionValues::new();
+            values.set("up_axis", axis);
+            values.set("import_animations", OptionValue::Bool(false));
+            apply_source_options(&mut scene, &values);
+
+            assert!(scene.animations.is_empty());
+            assert_eq!((scene.roots.len(), scene.nodes.len()), (1, 1));
+            let node = scene.node(scene.roots[0]).expect("the root");
+            assert!(node.transform.translation.abs_diff_eq(Vec3::Y, 1e-6));
+            let up = node.transform.rotation * Vec3::Z;
+            assert!(up.abs_diff_eq(Vec3::Y, 1e-6), "{up}");
+        }
+
+        // A file that declares Z up is turned with no option set, keys too.
+        scene
+            .metadata
+            .extra
+            .insert("upAxis".into(), solid_rs::value::Value::String("Z".into()));
+        let mut walk = Animation::new("walk");
+        walk.channels.push(AnimationChannel {
+            target: AnimationTarget::Translation(NodeId(0)),
+            interpolation: Interpolation::Linear,
+            times: vec![0.0],
+            values: Vec3::Z.to_array().to_vec(),
+        });
+        walk.channels.push(AnimationChannel {
+            target: AnimationTarget::Rotation(NodeId(0)),
+            interpolation: Interpolation::Linear,
+            times: vec![0.0],
+            values: Quat::IDENTITY.to_array().to_vec(),
+        });
+        scene.animations.push(walk);
+        apply_source_options(&mut scene, &OptionValues::new());
+
+        let keys = &scene.animations[0].channels;
+        assert!(Vec3::from_slice(&keys[0].values).abs_diff_eq(Vec3::Y, 1e-6));
+        let up = Quat::from_slice(&keys[1].values) * Vec3::Z;
+        assert!(up.abs_diff_eq(Vec3::Y, 1e-6), "{up}");
+    }
 
     #[test]
     fn bundled_loaders_expose_configurator_schemas() {
