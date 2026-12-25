@@ -63,12 +63,12 @@
 use std::sync::Arc;
 
 use helio_core::graph::ports::{
-    Buffer, Contract, Io, Opt, Port, PortDecl, Ports, Value,
+    Buffer, Contract, Io, Opt, Port, PortDecl, Value,
 };
 use helio_core::{
     PassContext, PassIo, PortReads, PrepareContext, RenderGraph, RenderPass, Result as HelioResult,
 };
-use helio_feature_api::NodeBuild;
+use helio_feature_api::{NodeBuild, NodeDescriptor};
 use helio_pass_vg_bvh::{tree_contracts, VgBvhPass, VgBvhPorts};
 use helio_pass_vg_cull::{
     run_columns, VgCullConfig, VgCullDemand, VgCullDynamic, VgCullEarlyPass, VgCullEarlyPorts,
@@ -535,35 +535,43 @@ impl RenderPass for VgStreamEndPass {
     }
 }
 
-/// The ports of every pass of a run's chain, for the node that adds it
-/// (`NodeDescriptor::with_ports`). `RUN` indexes [`RUNS`].
-pub(crate) struct RunChainPorts<const RUN: usize>;
-
-pub(crate) const RUNS: [&VgRun; 3] = [&VgRun::DIRECT, &VgRun::SECONDARY, &VgRun::SETS];
-pub(crate) const DIRECT_RUN: usize = 0;
-pub(crate) const SECONDARY_RUN: usize = 1;
-pub(crate) const SETS_RUN: usize = 2;
-
-impl<const RUN: usize> Ports for RunChainPorts<RUN> {
-    fn declare(io: &mut Io) -> Self {
-        let run = RUNS[RUN];
-        if !run.registry() {
-            declare_stream_begin(io);
-            VgBvhPorts::declare(io);
-            declare_stream_end(io);
-        }
-        VgInputsPorts::declare(io, run);
-        VgCullEarlyPorts::declare(io, run);
-        VgCullLatePorts::declare(io, run);
-        VgRasterEarlyPorts::declare(io, run);
-        VgRasterLatePorts::declare(io, run);
-        VgHizPorts::declare(io, run, VgHizSource::PhaseZero);
-        if run.builds_hiz_early {
-            VgHizPorts::declare(io, run, VgHizSource::FrameDepth);
-        }
-        VgShadePorts::declare(io, run);
-        Self
+/// `node` with the ports of every pass of `run`'s chain, for the node that
+/// adds it.
+pub(crate) fn with_run_ports(mut node: NodeDescriptor, run: &'static VgRun) -> NodeDescriptor {
+    if !run.registry() {
+        node = node
+            .with_declare(|io| {
+                declare_stream_begin(io);
+            })
+            .with_ports::<VgBvhPorts>()
+            .with_declare(declare_stream_end);
     }
+    if run.builds_hiz_early {
+        node = node.with_declare(|io| {
+            VgHizPorts::declare(io, run, VgHizSource::FrameDepth);
+        });
+    }
+    node.with_declare(|io| {
+        VgInputsPorts::declare(io, run);
+    })
+    .with_declare(|io| {
+        VgCullEarlyPorts::declare(io, run);
+    })
+    .with_declare(|io| {
+        VgRasterEarlyPorts::declare(io, run);
+    })
+    .with_declare(|io| {
+        VgHizPorts::declare(io, run, VgHizSource::PhaseZero);
+    })
+    .with_declare(|io| {
+        VgCullLatePorts::declare(io, run);
+    })
+    .with_declare(|io| {
+        VgRasterLatePorts::declare(io, run);
+    })
+    .with_declare(|io| {
+        VgShadePorts::declare(io, run);
+    })
 }
 
 /// Where a run's passes go: a graph, or a node's build, which keeps another

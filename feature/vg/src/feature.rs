@@ -5,12 +5,12 @@ use helio_feature_api::{pass_node, BuildEnv, Feature, FeatureRegistrar};
 use helio_frame_api::{FrameNode, Phase};
 use helio_vg_stream::VgSettings;
 
-use crate::{
-    add_mesh_set_virtual_geometry_passes, add_portal_virtual_geometry_passes, add_virtual_geometry_passes, RunChainPorts, DIRECT_RUN,
-    SECONDARY_RUN, SETS_RUN,
-};
 use crate::portal_instances::VgPortalInstancesPorts;
+use crate::{
+    add_mesh_set_virtual_geometry_passes, add_portal_virtual_geometry_passes, add_virtual_geometry_passes, with_run_ports,
+};
 use helio_pass_vg_shade::VgShadeSources;
+use helio_vg_format::VgRun;
 
 /// What every run of one graph build shades with ([`VgShadeSources`]), made
 /// by whichever run is built first: one set of material kernels, so each
@@ -36,7 +36,8 @@ const _: () = assert!(RUN_ORDER > 40 && helio_mesh_api::IMPOSTOR_LATE_DRAWER_ORD
 
 /// The instance sets' run follows the direct run, whose streaming it reads: a level's sets are most of
 /// its static geometry, so what draws later is culled against them.
-const SET_RUN_ORDER: i32 = 32;
+const SET_RUN_ORDER: i32 = RUN_ORDER + 1;
+const _: () = assert!(SET_RUN_ORDER < helio_mesh_api::IMPOSTOR_DRAWER_ORDER);
 
 /// Virtual geometry ([`crate`]). Its runtime is the [`VgSettings`] setting.
 pub struct VgFeature;
@@ -59,36 +60,38 @@ impl Feature for VgFeature {
         // combined classic depth (portals and foliage included). Builds nothing
         // unless the host set up virtual geometry and the device supports it.
         registrar.node(
-            pass_node(
-                "virtual_geometry",
-                "Geometry: Virtual Geometry",
-                "Passes: Geometry",
-                "Streams, culls, rasterises and shades virtual-geometry clusters into the GBuffer: the scene's meshes and the instances an owner without a level object per instance publishes (stored foliage), in one run.",
-                |build| {
-                    let settings = build
-                        .env
-                        .setting::<VgSettings>()
-                        .cloned()
-                        .unwrap_or_default();
-                    let shade = shade_sources(build.env);
-                    let offers = build.env.shared_existing::<helio_mesh_api::VgRunOffers>().cloned();
-                    add_virtual_geometry_passes(
-                        build.graph,
-                        build.env.device,
-                        &settings,
-                        helio_frame_api::view::view_of(build.env),
-                        build
+            with_run_ports(
+                pass_node(
+                    "virtual_geometry",
+                    "Geometry: Virtual Geometry",
+                    "Passes: Geometry",
+                    "Streams, culls, rasterises and shades virtual-geometry clusters into the GBuffer: the scene's meshes and the instances an owner without a level object per instance publishes (stored foliage), in one run.",
+                    |build| {
+                        let settings = build
                             .env
-                            .setting::<helio_mesh_api::ImpostorSwitch>()
-                            .copied()
-                            .unwrap_or_default(),
-                        offers.as_ref(),
-                        &shade,
-                    );
-                    Ok(())
-                },
+                            .setting::<VgSettings>()
+                            .cloned()
+                            .unwrap_or_default();
+                        let shade = shade_sources(build.env);
+                        let offers = build.env.shared_existing::<helio_mesh_api::VgRunOffers>().cloned();
+                        add_virtual_geometry_passes(
+                            build.graph,
+                            build.env.device,
+                            &settings,
+                            helio_frame_api::view::view_of(build.env),
+                            build
+                                .env
+                                .setting::<helio_mesh_api::ImpostorSwitch>()
+                                .copied()
+                                .unwrap_or_default(),
+                            offers.as_ref(),
+                            &shade,
+                        );
+                        Ok(())
+                    },
+                ),
+                &VgRun::DIRECT,
             )
-            .with_ports::<RunChainPorts<DIRECT_RUN>>()
             .with_marker_after()
             .drawer(Phase::GBuffer, RUN_ORDER),
         );
@@ -96,65 +99,69 @@ impl Feature for VgFeature {
         // over the instances each chain shows, culled against the depth the
         // mask and the classic occurrences left.
         registrar.node(
-            pass_node(
-                "virtual_geometry_portals",
-                "Geometry: Virtual Geometry Through Portals",
-                "Passes: Geometry",
-                "Virtual geometry again through the frame's portal chains (helio_portal_api): the instances each chain shows, placed where it draws them, culled against the frame's depth after the classic occurrences and clipped to the chain. Members only while the frame has portal chains and the scene virtual-geometry instances.",
-                |build| {
-                    let settings = build
-                        .env
-                        .setting::<VgSettings>()
-                        .cloned()
-                        .unwrap_or_default();
-                    let shade = shade_sources(build.env);
-                    add_portal_virtual_geometry_passes(
-                        build.graph,
-                        build.env.device,
-                        &settings,
-                        helio_frame_api::view::view_of(build.env),
-                        &shade,
-                    );
-                    Ok(())
-                },
+            with_run_ports(
+                pass_node(
+                    "virtual_geometry_portals",
+                    "Geometry: Virtual Geometry Through Portals",
+                    "Passes: Geometry",
+                    "Virtual geometry again through the frame's portal chains (helio_portal_api): the instances each chain shows, placed where it draws them, culled against the frame's depth after the classic occurrences and clipped to the chain. Members only while the frame has portal chains and the scene virtual-geometry instances.",
+                    |build| {
+                        let settings = build
+                            .env
+                            .setting::<VgSettings>()
+                            .cloned()
+                            .unwrap_or_default();
+                        let shade = shade_sources(build.env);
+                        add_portal_virtual_geometry_passes(
+                            build.graph,
+                            build.env.device,
+                            &settings,
+                            helio_frame_api::view::view_of(build.env),
+                            &shade,
+                        );
+                        Ok(())
+                    },
+                )
+                .with_ports::<VgPortalInstancesPorts>(),
+                &VgRun::SECONDARY,
             )
-            .with_ports::<VgPortalInstancesPorts>()
-            .with_ports::<RunChainPorts<SECONDARY_RUN>>()
             .drawer(Phase::GBuffer, helio_portal_api::OCCLUDED_OCCURRENCE_ORDER),
         );
         registrar.node(
-            pass_node(
-                "virtual_geometry_sets",
-                "Geometry: Virtual Geometry For Instance Sets",
-                "Passes: Geometry",
-                "Virtual geometry over the instances of the scene's mesh instance sets, after the direct run. Members only while the scene has a set whose clusters are resident.",
-                |build| {
-                    let Some(run) = build.env.shared_existing::<helio_mesh_api::MeshSetRun>().cloned() else {
-                        return Ok(());
-                    };
-                    let Some(late) = run.take_late() else {
-                        return Ok(());
-                    };
-                    let settings = build.env.setting::<VgSettings>().cloned().unwrap_or_default();
-                    let fades =
-                        build.env.setting::<helio_mesh_api::MeshSetLink>().is_some_and(|sets| sets.build_fading());
-                    let shade = shade_sources(build.env);
-                    let view = helio_frame_api::view::view_of(build.env);
-                    let device = build.env.device;
-                    add_mesh_set_virtual_geometry_passes(
-                        build,
-                        device,
-                        &settings,
-                        view,
-                        &run,
-                        late,
-                        fades,
-                        &shade,
-                    );
-                    Ok(())
-                },
+            with_run_ports(
+                pass_node(
+                    "virtual_geometry_sets",
+                    "Geometry: Virtual Geometry For Instance Sets",
+                    "Passes: Geometry",
+                    "Virtual geometry over the instances of the scene's mesh instance sets, after the direct run. Members only while the scene has a set whose clusters are resident.",
+                    |build| {
+                        let Some(run) = build.env.shared_existing::<helio_mesh_api::MeshSetRun>().cloned() else {
+                            return Ok(());
+                        };
+                        let Some(late) = run.take_late() else {
+                            return Ok(());
+                        };
+                        let settings = build.env.setting::<VgSettings>().cloned().unwrap_or_default();
+                        let fades =
+                            build.env.setting::<helio_mesh_api::MeshSetLink>().is_some_and(|sets| sets.build_fading());
+                        let shade = shade_sources(build.env);
+                        let view = helio_frame_api::view::view_of(build.env);
+                        let device = build.env.device;
+                        add_mesh_set_virtual_geometry_passes(
+                            build,
+                            device,
+                            &settings,
+                            view,
+                            &run,
+                            late,
+                            fades,
+                            &shade,
+                        );
+                        Ok(())
+                    },
+                ),
+                &VgRun::SETS,
             )
-            .with_ports::<RunChainPorts<SETS_RUN>>()
             .drawer(Phase::GBuffer, SET_RUN_ORDER),
         );
     }
