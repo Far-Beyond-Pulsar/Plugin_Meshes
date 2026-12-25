@@ -1274,6 +1274,7 @@ mod resize_tests {
                 resize,
                 width,
                 height,
+                display: [width, height],
                 delta_time: 0.0,
                 time: 0.0,
                 time_delta: 0.0,
