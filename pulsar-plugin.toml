@@ -8,8 +8,8 @@ description = "Static, skeletal and virtual-geometry meshes: their batching, cul
 enabled_by_default = true
 provides = [
     { id = "pulsar.meshes.classes", kind = "class", members = ["StaticMeshComponent", "SkeletalMeshComponent", "LODComponent", "VirtualGeometryComponent"], version = 1 },
-    { id = "pulsar.meshes.rows", kind = "buffer", members = ["static_mesh_draw_cut_away", "static_objects", "render_groups", "builtin_mesh_vertex", "builtin_mesh_index", "skeletal_skin_vertices", "vg_instances", "scene_objects_structure", "scene_objects_moved", "classic_suppressed", "static_object_owners", "skin_cache", "skin_cache_rows", "mesh_pool_vertices", "impostor_ready", "owned_geometry", "owned_geometry_sections", "mesh_set_records", "mesh_set_cells", "mesh_sets", "mesh_set_draws"], version = 1 },
-    { id = "pulsar.meshes.api", kind = "api", members = ["helio-mesh-api", "meshes_component", "helio-pass-gbuffer", "helio-pass-object-batch", "helio-pass-indirect-dispatch", "helio-pass-occlusion-cull"], version = 1 },
+    { id = "pulsar.meshes.rows", kind = "buffer", members = ["static_mesh_draw_cut_away", "static_objects", "render_groups", "builtin_mesh_vertex", "builtin_mesh_index", "skeletal_skin_vertices", "vg_instances", "scene_objects_structure", "scene_objects_moved", "classic_suppressed", "static_object_owners", "skin_cache", "skin_cache_rows", "mesh_pool_vertices", "impostor_ready", "owned_geometry", "owned_geometry_sections", "mesh_set_records", "mesh_set_cells", "mesh_sets", "mesh_set_draws", "mesh_plant_list", "mesh_plant_count"], version = 1 },
+    { id = "pulsar.meshes.api", kind = "api", members = ["helio-mesh-api", "meshes_component", "helio-pass-gbuffer", "helio-pass-object-batch", "helio-pass-indirect-dispatch", "helio-pass-occlusion-cull", "helio-clade-format", "helio-clade-build"], version = 1 },
 ]
 requires = [
     { id = "pulsar.lights.rows", optional = true },
@@ -21,6 +21,7 @@ requires = [
     { id = "pulsar.portals.api", optional = true },
     { id = "pulsar.foliage.api", optional = true },
     { id = "pulsar.gi.api", optional = true },
+    { id = "pulsar.foliage.classes", optional = true },
 ]
 
 # The plugin's root crate (the package in this directory): the one place it
