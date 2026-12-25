@@ -487,6 +487,7 @@ impl Stage {
         globals[0..4].copy_from_slice(&(W as f32).to_le_bytes());
         globals[4..8].copy_from_slice(&(H as f32).to_le_bytes());
         globals[12..16].copy_from_slice(&1u32.to_le_bytes());
+        globals[24..28].copy_from_slice(&1f32.to_le_bytes());
         let init = |label, contents: &[u8], usage| {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some(label),

@@ -366,6 +366,7 @@ fn record_phase(
     let contexts = ctx.try_buffer(ports.instance_context);
     let raster_inputs = VgRasterInputs {
         frame: ctx.frame_num as u32,
+        render_scale: ctx.render_scale(),
         camera: ctx.camera,
         view_index: 0,
         pages: inputs.stream.page_pool,

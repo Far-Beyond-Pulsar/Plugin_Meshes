@@ -10,7 +10,9 @@ struct Globals {
     // `ImpostorSwitch`: the switch in pixels and the dissolve band past it.
     switch_pixels: f32,
     dissolve_band: f32,
-    _pad: vec2<u32>,
+    // The share of the display's resolution the frame renders at.
+    render_scale: f32,
+    _pad: u32,
 }
 
 struct ImpostorRay {
@@ -97,14 +99,14 @@ fn impostor_ray(inst: GpuInstanceData, pixel: vec2<u32>, key: u32) -> ImpostorRa
 }
 
 // What the ray finds: the march, or for a plant small on screen its cheaper
-// forms (`IMPOSTOR_FLAT_PIXELS`, `IMPOSTOR_SMALL_PIXELS`).
+// forms (`IMPOSTOR_FLAT_SIZE`, `IMPOSTOR_SMALL_SIZE`).
 fn impostor_trace_ray(ray: ImpostorRay) -> ImpostorHit {
     // The plant's width on screen, in pixels.
     let width = 2.0 * impostor.radius / max(ray.footprint, 1e-9);
-    if width < IMPOSTOR_FLAT_PIXELS {
+    if width < IMPOSTOR_FLAT_SIZE * globals.render_scale {
         return impostor_flat(ray.level, ray.lod, ray.origin, ray.direction, ray.xi);
     }
-    let views = select(IMPOSTOR_VIEWS, 1u, width < IMPOSTOR_SMALL_PIXELS);
+    let views = select(IMPOSTOR_VIEWS, 1u, width < IMPOSTOR_SMALL_SIZE * globals.render_scale);
     return impostor_march(ray.level, ray.lod, ray.origin, ray.direction, ray.xi, views, ray.reach);
 }
 

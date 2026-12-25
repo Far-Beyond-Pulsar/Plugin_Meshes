@@ -6,12 +6,15 @@
 
 use std::sync::{Arc, Mutex};
 
+use helio_core::DisplayPixels;
+
 /// What the proxies are this frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ShadowProxyState {
-    /// The renderer's [`crate::ImpostorSwitch`] in pixels: a proxy casts only
-    /// for instances no view could draw as geometry where the face is read.
-    pub switch_pixels: f32,
+    /// The renderer's [`crate::ImpostorSwitch::size`]: a proxy casts only for
+    /// instances no view could draw as geometry where the face is read. On the
+    /// display, so what the faces hold is the same at every render scale.
+    pub switch_size: DisplayPixels,
     /// Moves when a proxy's content changes, so cached faces are redrawn.
     pub revision: u64,
     /// Vertices of one proxy instance.

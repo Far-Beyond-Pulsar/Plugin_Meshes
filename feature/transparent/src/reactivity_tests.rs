@@ -218,6 +218,7 @@ fn the_suns_shadow_maps_are_asked_for_only_after_a_frame_that_drew() {
             resize: false,
             width: 8,
             height: 8,
+            display: [8, 8],
             delta_time: 0.0,
             time: 0.0,
             time_delta: 0.0,
