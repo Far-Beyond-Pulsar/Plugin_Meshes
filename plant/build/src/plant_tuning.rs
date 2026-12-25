@@ -260,6 +260,34 @@ fn choose_twig_px(nearest_views: usize, mut trial: impl FnMut(f32) -> TwigTrial)
 mod tests {
     use super::*;
 
+    /// Small leaves on a grid through a cube: each is about half a pixel at the hand-over, so the
+    /// growth cap sets how many of them are drawn.
+    #[test]
+    fn a_larger_growth_cap_draws_no_more_at_the_hand_over() {
+        use crate::cook::{PieceShape, Rep};
+        use crate::fidelity::{Material, Placement, Proto, Vertex};
+        let vertex = |x: f32, y: f32| Vertex { p: [x, y, 0.0], n: [0.0, 0.0, 1.0], uv: [0.0; 2] };
+        let leaf = Proto { verts: vec![vertex(0.0, 0.0), vertex(0.003, 0.0), vertex(0.0, 0.003)], tris: vec![[0, 1, 2]], tri_material: vec![0] };
+        let step = |i: u32| i as f32 / 9.0 - 0.5;
+        let placements = (0..1000)
+            .map(|i| {
+                let mut m = Placement::IDENTITY;
+                (m[0][3], m[1][3], m[2][3]) = (step(i % 10), step(i / 10 % 10), step(i / 100));
+                Placement { proto: 0, m }
+            })
+            .collect();
+        let pieces = Plant { protos: vec![leaf.clone()], placements, materials: vec![Material::default()] };
+        let cooked = Cooked {
+            chains: vec![vec![Rep { proto: leaf, error: 0.0, grow: 1.0, widen: 1.0 }]],
+            shapes: vec![PieceShape { centre: [0.0015, 0.0015, 0.0], radius: 0.0022, ..PieceShape::default() }],
+            materials: vec![Material::default()],
+            plant: PlantTuning::NONE,
+        };
+        let count = |max_boost| hand_over_triangles(&pieces, &cooked, &[Role::Foliage], PlantTuning { max_boost, ..PlantTuning::NONE });
+        let (setting, larger) = (count(0.0), count(8.0));
+        assert!(larger > 0.0 && larger < setting && setting < 1000.0, "{larger} {setting}");
+    }
+
     #[test]
     fn an_exponent_the_views_cannot_see_stays_one() {
         // The hornbeam's: slightly over 1 all along, for a reason that is not the leaves.
