@@ -18,10 +18,10 @@
 //!   `ComposedPart` rows), its header rewritten each frame.
 //!
 //! An owner that draws a plant through a virtual-geometry run writes, per placement, one instance
-//! with `INST_COMPOSED` and one object row a section (the section template, the plant's model
+//! with `INST_COMPOSED` and `INST_PUBLISHED` and one object row a section (the section template, the plant's model
 //! times the placement, `first_index` the parts base, `index_count` the rank offset), and publishes
-//! the part table under the run's key (`VgRun::composed_parts`). A plant drawn as its proxy is one
-//! ordinary instance (no `INST_COMPOSED`: a proxy's clusters carry no parts) with one object row a
+//! the part table under the run's key (`VgPublished::composed_parts`). A plant drawn as its proxy is one
+//! instance with `INST_PUBLISHED` alone (no `INST_COMPOSED`: a proxy's clusters carry no parts) with one object row a
 //! proxy section.
 
 /// Per owned mesh: its placements and its proxy. 52 bytes.

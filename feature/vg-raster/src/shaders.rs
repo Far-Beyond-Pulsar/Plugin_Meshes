@@ -54,7 +54,7 @@ fn chain_clip(enabled: bool) -> &'static str {
 pub fn scene_bindings() -> String {
     format!(
         "{BINDINGS}\n{}\n{}\n{}",
-        helio_vg_format::object_row_wgsl("vg_object", "VgObject", "vg_objects", "vg_composed_objects"),
+        helio_vg_format::object_row_wgsl("vg_object", "VgObject", "vg_objects", "vg_published_objects"),
         helio_vg_format::instance_context_wgsl(
             "vg_context",
             "vg_instances",

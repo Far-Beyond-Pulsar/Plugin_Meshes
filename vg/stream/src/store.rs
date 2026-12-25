@@ -291,9 +291,7 @@ impl VgAssetStore {
                 u64::from(reg.group_refs.start) * 8,
                 bytemuck::cast_slice(refs),
             );
-            // GPU view of the header: root leaves (+1) in the words no shader reads,
-            // see `helio_vg_format::gpu_header_with_root_leaves`.
-            let gpu_header = helio_vg_format::gpu_header_with_root_leaves(a.header, nodes);
+            let gpu_header = helio_vg_format::gpu_header(a.header, nodes, refs);
             self.queue.write_buffer(
                 &self.headers.buffer,
                 u64::from(reg.slot) * HEADER_BYTES,

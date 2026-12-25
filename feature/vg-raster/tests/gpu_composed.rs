@@ -11,7 +11,7 @@ use helio_pass_vg_raster::abi::*;
 use helio_pass_vg_raster::stream::PagePool;
 use helio_pass_vg_raster::*;
 use helio_vg_format::composed::{ComposedHeader, ComposedPart, ROW_PARTS_WORD, ROW_RANK_WORD};
-use helio_vg_format::{GpuVgInstance, GpuVgInstanceContext, INST_COMPOSED, INST_ENABLED};
+use helio_vg_format::{GpuVgInstance, GpuVgInstanceContext, INST_COMPOSED, INST_ENABLED, INST_PUBLISHED};
 use wgpu::util::DeviceExt;
 
 const W: u32 = 64;
@@ -198,7 +198,7 @@ fn draw(g: &Gpu, setup: Setup) -> Drawn {
     let st = wgpu::BufferUsages::STORAGE;
     let mut pages = built.bytes.clone();
     pages.extend_from_slice(&[0u8; 16]);
-    let inst = GpuVgInstance { asset_slot: 0, flags: INST_ENABLED | INST_COMPOSED, lod_error_scale: 1.0, object_row: 0 };
+    let inst = GpuVgInstance { asset_slot: 0, flags: INST_ENABLED | INST_COMPOSED | INST_PUBLISHED, lod_error_scale: 1.0, object_row: 0 };
     // A composed object row: its transform, part rows from 0, ranks from 0.
     let mut row = [0u32; 60];
     for (k, v) in Mat4::from_translation(Vec3::new(setup.row_x, 0.0, 0.0)).to_cols_array().iter().enumerate() {
@@ -270,7 +270,7 @@ fn draw(g: &Gpu, setup: Setup) -> Drawn {
         visible: &buffers.3,
         vg_instances: &buffers.4,
         objects: &buffers.5,
-        composed: Some((&buffers.6, &buffers.7)),
+        published: Some((&buffers.6, &buffers.7)),
         contexts: contexts.as_ref(),
         hw_indirect: &buffers.8,
         hw_indirect_offset: 0,
