@@ -276,7 +276,7 @@ const KERNELS: [Kernel; 12] = [
             (Cfg, true),
             (Instances, true),
             (Objects, true),
-            (SceneBounds, false),
+            (SceneBounds, true),
             (LocalRank, false),
             (BlockTotals, false),
             (KeysA, false),
@@ -374,7 +374,7 @@ const KERNELS: [Kernel; 12] = [
     Kernel {
         name: "VgBvh Finalize",
         entry: "cs_finalize",
-        bindings: &[(Header, false), (Nodes, false), (RefitBounds, false)],
+        bindings: &[(Header, false), (Nodes, false), (RefitBounds, true)],
     },
 ];
 
