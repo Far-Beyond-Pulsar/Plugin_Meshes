@@ -535,43 +535,51 @@ impl RenderPass for VgStreamEndPass {
     }
 }
 
-/// `node` with the ports of every pass of `run`'s chain, for the node that
-/// adds it.
-pub(crate) fn with_run_ports(mut node: NodeDescriptor, run: &'static VgRun) -> NodeDescriptor {
-    if !run.registry() {
-        node = node
-            .with_declare(|io| {
-                declare_stream_begin(io);
-            })
-            .with_ports::<VgBvhPorts>()
-            .with_declare(declare_stream_end);
+/// A node that builds a run's chain.
+pub(crate) trait RunNode {
+    /// The node's ports are those of every pass of `run`'s chain, declared a
+    /// pass at a time: the passes share what they read, and a port's name is
+    /// one pass's own.
+    fn with_run_ports(self, run: &'static VgRun) -> Self;
+}
+
+impl RunNode for NodeDescriptor {
+    fn with_run_ports(mut self, run: &'static VgRun) -> Self {
+        if !run.registry() {
+            self = self
+                .with_declare(|io| {
+                    declare_stream_begin(io);
+                })
+                .with_ports::<VgBvhPorts>()
+                .with_declare(declare_stream_end);
+        }
+        if run.builds_hiz_early {
+            self = self.with_declare(|io| {
+                VgHizPorts::declare(io, run, VgHizSource::FrameDepth);
+            });
+        }
+        self.with_declare(|io| {
+            VgInputsPorts::declare(io, run);
+        })
+        .with_declare(|io| {
+            VgCullEarlyPorts::declare(io, run);
+        })
+        .with_declare(|io| {
+            VgCullLatePorts::declare(io, run);
+        })
+        .with_declare(|io| {
+            VgRasterEarlyPorts::declare(io, run);
+        })
+        .with_declare(|io| {
+            VgRasterLatePorts::declare(io, run);
+        })
+        .with_declare(|io| {
+            VgHizPorts::declare(io, run, VgHizSource::PhaseZero);
+        })
+        .with_declare(|io| {
+            VgShadePorts::declare(io, run);
+        })
     }
-    if run.builds_hiz_early {
-        node = node.with_declare(|io| {
-            VgHizPorts::declare(io, run, VgHizSource::FrameDepth);
-        });
-    }
-    node.with_declare(|io| {
-        VgInputsPorts::declare(io, run);
-    })
-    .with_declare(|io| {
-        VgCullEarlyPorts::declare(io, run);
-    })
-    .with_declare(|io| {
-        VgRasterEarlyPorts::declare(io, run);
-    })
-    .with_declare(|io| {
-        VgHizPorts::declare(io, run, VgHizSource::PhaseZero);
-    })
-    .with_declare(|io| {
-        VgCullLatePorts::declare(io, run);
-    })
-    .with_declare(|io| {
-        VgRasterLatePorts::declare(io, run);
-    })
-    .with_declare(|io| {
-        VgShadePorts::declare(io, run);
-    })
 }
 
 /// Where a run's passes go: a graph, or a node's build, which keeps another
