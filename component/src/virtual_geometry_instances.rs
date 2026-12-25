@@ -510,13 +510,8 @@ impl SceneDerivation for VirtualGeometryInstances {
                 Some(section_handles),
                 Some(vg_assets),
                 Some(objects),
-            ) = (
-                owners,
-                generations,
-                section_handles,
-                vg_assets,
-                objects,
-            ) {
+            ) = (owners, generations, section_handles, vg_assets, objects)
+            {
                 let empty = &self.empty;
                 let override_handles = override_handles.map_or(empty, |h| &h.buffer);
                 let overrides = overrides.map_or(empty, |h| &h.buffer);

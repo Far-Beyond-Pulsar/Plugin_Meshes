@@ -185,11 +185,7 @@ impl GltfDocument {
     fn patched_json(&self) -> Vec<u8> {
         let mut json = self.json.clone();
         if let Some(required) = json["extensionsRequired"].as_array_mut() {
-            required.retain(|name| {
-                !name
-                    .as_str()
-                    .is_some_and(|name| LAYER_ONLY.contains(&name))
-            });
+            required.retain(|name| !name.as_str().is_some_and(|name| LAYER_ONLY.contains(&name)));
             if required.is_empty() {
                 json.as_object_mut().map(|o| o.remove("extensionsRequired"));
             }
@@ -205,40 +201,53 @@ impl GltfDocument {
         };
         extras.double_sided = material["doubleSided"].as_bool().unwrap_or(false);
         let ext = &material["extensions"];
-        if let Some(strength) = ext["KHR_materials_emissive_strength"]["emissiveStrength"].as_f64() {
+        if let Some(strength) = ext["KHR_materials_emissive_strength"]["emissiveStrength"].as_f64()
+        {
             extras.emissive_strength = (strength as f32).max(0.0);
         }
         let transmission = ext["KHR_materials_transmission"]["transmissionFactor"]
             .as_f64()
-            .or_else(|| {
-                ext["KHR_materials_transmission"]
-                    .is_object()
-                    .then_some(0.0)
-            });
-        let diffuse = ext["KHR_materials_diffuse_transmission"]["diffuseTransmissionFactor"].as_f64();
+            .or_else(|| ext["KHR_materials_transmission"].is_object().then_some(0.0));
+        let diffuse =
+            ext["KHR_materials_diffuse_transmission"]["diffuseTransmissionFactor"].as_f64();
         // Glass's weight is a share of the light, at most one. A leaf's is a
         // multiple of its colour (a dark leaf passes several times it), kept
         // to the row's bound (`helio_mats::TRANSMISSION_MAX`; the frame's
         // `surface_transmission_bound` bounds it by energy, not the colour).
         extras.specular_transmission = transmission.unwrap_or(0.0).clamp(0.0, 1.0) as f32;
-        extras.transmission =
-            diffuse.unwrap_or(0.0).clamp(0.0, helio_mats::TRANSMISSION_MAX as f64) as f32;
+        extras.transmission = diffuse
+            .unwrap_or(0.0)
+            .clamp(0.0, helio_mats::TRANSMISSION_MAX as f64) as f32;
         let sheen = &ext["KHR_materials_sheen"];
         if sheen.is_object() {
             extras.sheen_color = sheen["sheenColorFactor"]
                 .as_array()
                 .map(|c| {
-                    let at = |i: usize| c.get(i).and_then(Value::as_f64).unwrap_or(0.0).clamp(0.0, 1.0) as f32;
+                    let at = |i: usize| {
+                        c.get(i)
+                            .and_then(Value::as_f64)
+                            .unwrap_or(0.0)
+                            .clamp(0.0, 1.0) as f32
+                    };
                     [at(0), at(1), at(2)]
                 })
                 .unwrap_or([0.0; 3]);
-            extras.sheen_roughness = sheen["sheenRoughnessFactor"].as_f64().unwrap_or(0.0).clamp(0.0, 1.0) as f32;
+            extras.sheen_roughness = sheen["sheenRoughnessFactor"]
+                .as_f64()
+                .unwrap_or(0.0)
+                .clamp(0.0, 1.0) as f32;
         }
         extras.unlit = ext["KHR_materials_unlit"].is_object();
         let coat = &ext["KHR_materials_clearcoat"];
         if coat.is_object() {
-            extras.clearcoat = coat["clearcoatFactor"].as_f64().unwrap_or(0.0).clamp(0.0, 1.0) as f32;
-            extras.clearcoat_roughness = coat["clearcoatRoughnessFactor"].as_f64().unwrap_or(0.0).clamp(0.0, 1.0) as f32;
+            extras.clearcoat = coat["clearcoatFactor"]
+                .as_f64()
+                .unwrap_or(0.0)
+                .clamp(0.0, 1.0) as f32;
+            extras.clearcoat_roughness = coat["clearcoatRoughnessFactor"]
+                .as_f64()
+                .unwrap_or(0.0)
+                .clamp(0.0, 1.0) as f32;
         }
         let specular = &ext["KHR_materials_specular"];
         if specular.is_object() {
@@ -246,18 +255,30 @@ impl GltfDocument {
                 let at = |i: usize| c.get(i).and_then(Value::as_f64).unwrap_or(1.0).max(0.0) as f32;
                 extras.specular_color = [at(0), at(1), at(2)];
             }
-            extras.specular_weight = specular["specularFactor"].as_f64().unwrap_or(1.0).clamp(0.0, 1.0) as f32;
+            extras.specular_weight = specular["specularFactor"]
+                .as_f64()
+                .unwrap_or(1.0)
+                .clamp(0.0, 1.0) as f32;
         }
         if let Some(ior) = ext["KHR_materials_ior"]["ior"].as_f64() {
             // glTF: 0 stands for an infinite index (a perfect mirror); the
             // renderer's range tops out below that.
-            extras.ior = if ior == 0.0 { 4.0 } else { (ior as f32).clamp(1.0, 4.0) };
+            extras.ior = if ior == 0.0 {
+                4.0
+            } else {
+                (ior as f32).clamp(1.0, 4.0)
+            };
         }
         let volume = &ext["KHR_materials_volume"];
         if volume.is_object() {
             extras.thickness = volume["thicknessFactor"].as_f64().unwrap_or(0.0).max(0.0) as f32;
             if let Some(c) = volume["attenuationColor"].as_array() {
-                let at = |i: usize| c.get(i).and_then(Value::as_f64).unwrap_or(1.0).clamp(0.0, 1.0) as f32;
+                let at = |i: usize| {
+                    c.get(i)
+                        .and_then(Value::as_f64)
+                        .unwrap_or(1.0)
+                        .clamp(0.0, 1.0) as f32
+                };
                 extras.attenuation_color = [at(0), at(1), at(2)];
             }
             extras.attenuation_distance = volume["attenuationDistance"]
@@ -293,7 +314,10 @@ impl GltfDocument {
                 [at(0), at(1), at(2), at(3)]
             })
             .unwrap_or([1.0; 4]);
-        let glossiness = ext["glossinessFactor"].as_f64().unwrap_or(1.0).clamp(0.0, 1.0) as f32;
+        let glossiness = ext["glossinessFactor"]
+            .as_f64()
+            .unwrap_or(1.0)
+            .clamp(0.0, 1.0) as f32;
         let slot = |name: &str| {
             let info = &ext[name];
             info["index"].as_u64().and_then(|texture| {
@@ -304,7 +328,9 @@ impl GltfDocument {
                     file: if self.image_is_embedded(image) {
                         None
                     } else {
-                        self.json["images"][image]["uri"].as_str().map(percent_decode)
+                        self.json["images"][image]["uri"]
+                            .as_str()
+                            .map(percent_decode)
                     },
                 })
             })
@@ -336,7 +362,10 @@ impl GltfDocument {
         let mut slots = Vec::new();
         for (role, info) in [
             (SourceImageRole::BaseColor, &pbr["baseColorTexture"]),
-            (SourceImageRole::MetallicRoughness, &pbr["metallicRoughnessTexture"]),
+            (
+                SourceImageRole::MetallicRoughness,
+                &pbr["metallicRoughnessTexture"],
+            ),
             (SourceImageRole::Normal, &material["normalTexture"]),
             (SourceImageRole::Occlusion, &material["occlusionTexture"]),
             (SourceImageRole::Emissive, &material["emissiveTexture"]),
@@ -356,7 +385,9 @@ impl GltfDocument {
                 value
                     .as_array()
                     .map(|a| {
-                        let at = |i: usize, d: f32| a.get(i).and_then(Value::as_f64).map_or(d, |v| v as f32);
+                        let at = |i: usize, d: f32| {
+                            a.get(i).and_then(Value::as_f64).map_or(d, |v| v as f32)
+                        };
                         [at(0, default[0]), at(1, default[1])]
                     })
                     .unwrap_or(default)
@@ -379,8 +410,14 @@ impl GltfDocument {
     /// The image of material `index`'s `KHR_materials_transmission`
     /// texture: a file beside the document, or an image the document holds
     /// (written to `images_dir`). `None` without one.
-    pub fn transmission_image(&self, index: usize, images_dir: &Path, stem: &str) -> Option<PathBuf> {
-        let info = &self.json["materials"].get(index)?["extensions"]["KHR_materials_transmission"]["transmissionTexture"];
+    pub fn transmission_image(
+        &self,
+        index: usize,
+        images_dir: &Path,
+        stem: &str,
+    ) -> Option<PathBuf> {
+        let info = &self.json["materials"].get(index)?["extensions"]["KHR_materials_transmission"]
+            ["transmissionTexture"];
         let texture = info["index"].as_u64()?;
         let image = self.json["textures"][texture as usize]["source"].as_u64()? as usize;
         if self.image_is_embedded(image) {
@@ -399,7 +436,9 @@ impl GltfDocument {
     /// The materials' names, in order (empty for one without).
     pub fn material_names(&self) -> Vec<&str> {
         let materials = self.json["materials"].as_array().into_iter().flatten();
-        materials.map(|m| m["name"].as_str().unwrap_or_default()).collect()
+        materials
+            .map(|m| m["name"].as_str().unwrap_or_default())
+            .collect()
     }
 
     /// The image behind the base colour of material `index`.
@@ -414,7 +453,9 @@ impl GltfDocument {
     pub fn triangles(&self) -> Option<u64> {
         let of_mesh = |mesh: &Value| -> Option<u64> {
             mesh["primitives"].as_array()?.iter().try_fold(0, |sum, p| {
-                let accessor = p["indices"].as_u64().or_else(|| p["attributes"]["POSITION"].as_u64())?;
+                let accessor = p["indices"]
+                    .as_u64()
+                    .or_else(|| p["attributes"]["POSITION"].as_u64())?;
                 let count = self.json["accessors"].get(accessor as usize)?["count"].as_u64()?;
                 (p["mode"].as_u64().unwrap_or(4) == 4).then_some(sum + count / 3)
             })
@@ -423,13 +464,17 @@ impl GltfDocument {
         nodes
             .iter()
             .filter_map(|node| node["mesh"].as_u64())
-            .try_fold(0, |sum, mesh| Some(sum + of_mesh(self.json["meshes"].get(mesh as usize)?)?))
+            .try_fold(0, |sum, mesh| {
+                Some(sum + of_mesh(self.json["meshes"].get(mesh as usize)?)?)
+            })
     }
 
     fn image_is_embedded(&self, image: usize) -> bool {
         let entry = &self.json["images"][image];
         entry["bufferView"].is_u64()
-            || entry["uri"].as_str().is_some_and(|uri| uri.starts_with("data:"))
+            || entry["uri"]
+                .as_str()
+                .is_some_and(|uri| uri.starts_with("data:"))
     }
 
     /// The encoded bytes of embedded image `image` and the file extension its
@@ -463,10 +508,10 @@ impl GltfDocument {
         let length = view["byteLength"].as_u64()? as usize;
         let data: Vec<u8> = match self.json["buffers"][buffer]["uri"].as_str() {
             None if buffer == 0 && self.is_glb => self.bin.clone()?,
-            Some(uri) if uri.starts_with("data:") => {
-                decode_base64(uri.split_once(";base64,")?.1)?
+            Some(uri) if uri.starts_with("data:") => decode_base64(uri.split_once(";base64,")?.1)?,
+            Some(uri) => {
+                engine_fs::virtual_fs::read_file(&self.dir.join(percent_decode(uri))).ok()?
             }
-            Some(uri) => engine_fs::virtual_fs::read_file(&self.dir.join(percent_decode(uri))).ok()?,
             None => return None,
         };
         data.get(offset..offset + length).map(<[u8]>::to_vec)
@@ -539,7 +584,8 @@ pub fn loadable(source: &Path, document: Option<&GltfDocument>) -> LoadablePath 
     } else {
         let copied = document.external_files().iter().all(|file| {
             let to = scratch.join(file);
-            to.parent().is_none_or(|p| engine_fs::virtual_fs::create_dir_all(p).is_ok())
+            to.parent()
+                .is_none_or(|p| engine_fs::virtual_fs::create_dir_all(p).is_ok())
                 && engine_fs::virtual_fs::copy(&document.dir.join(file), &to).is_ok()
         });
         copied && engine_fs::virtual_fs::write_file(&target, &document.patched_json()).is_ok()
@@ -727,7 +773,10 @@ mod tests {
         assert_eq!(extras.attenuation_color, [0.25, 1.0, 0.25]);
         assert_eq!(extras.attenuation_distance, 2.0);
         assert_eq!(extras.ior, 1.5);
-        assert!(!extras.double_sided, "glTF materials are one-sided unless they say");
+        assert!(
+            !extras.double_sided,
+            "glTF materials are one-sided unless they say"
+        );
         assert_eq!(extras.clearcoat, 1.0);
         assert!(extras.unsupported.is_empty());
         assert_eq!(doc.material(1), MaterialExtras::default());
@@ -784,7 +833,11 @@ mod tests {
         assert_eq!(doc.material(1).transmission, 2.8);
         assert_eq!(doc.material(2).transmission, helio_mats::TRANSMISSION_MAX);
         assert_eq!(doc.material(3).transmission, 2.4);
-        assert_eq!(doc.material(3).specular_transmission, 1.0, "glass's weight is a share");
+        assert_eq!(
+            doc.material(3).specular_transmission,
+            1.0,
+            "glass's weight is a share"
+        );
     }
 
     #[test]

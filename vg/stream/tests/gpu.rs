@@ -405,15 +405,27 @@ fn the_page_pool_follows_its_settings_without_a_restart() {
 
     let check = || {
         for local in 0..PAGES {
-            let slot = runtime.with_store(|s| s.page_slot(page_of(s, local))).unwrap();
+            let slot = runtime
+                .with_store(|s| s.page_slot(page_of(s, local)))
+                .unwrap();
             let Some(slot) = slot else { continue };
             let bytes = runtime
                 .with_store(|s| {
                     let pool = s.buffer(VgBuffer::PagePool);
-                    read_buffer(&device, &queue, pool, u64::from(slot) * u64::from(PAGE_BYTES), 4096)
+                    read_buffer(
+                        &device,
+                        &queue,
+                        pool,
+                        u64::from(slot) * u64::from(PAGE_BYTES),
+                        4096,
+                    )
                 })
                 .unwrap();
-            assert_eq!(bytes, source.read_page(local).unwrap()[..4096], "page {local} in slot {slot}");
+            assert_eq!(
+                bytes,
+                source.read_page(local).unwrap()[..4096],
+                "page {local} in slot {slot}"
+            );
             let row = runtime
                 .with_store(|s| {
                     let row = u64::from(page_of(s, local)) * 4;
@@ -426,17 +438,32 @@ fn the_page_pool_follows_its_settings_without_a_restart() {
     runtime.set_settings(settings(2, 16));
     runtime.update(true);
     assert_eq!((stats().slot_limit, stats().resident_pages), (16, 16));
-    assert_eq!(stats().pool_buffer_bytes, 2 << 20, "the memory is given back");
+    assert_eq!(
+        stats().pool_buffer_bytes,
+        2 << 20,
+        "the memory is given back"
+    );
     check();
 
     runtime.set_settings(settings(0, 16));
     assert!(step(200) > 2);
     assert_eq!(stats().resident_pages, PAGES);
-    assert_eq!(stats().slot_limit, (helio_vg_stream::pool_size::FLOOR / u64::from(PAGE_BYTES)) as u32);
+    assert_eq!(
+        stats().slot_limit,
+        (helio_vg_stream::pool_size::FLOOR / u64::from(PAGE_BYTES)) as u32
+    );
     check();
 }
 
 /// The global id of page `local` of the only asset.
 fn page_of(store: &VgAssetStore, local: u32) -> u32 {
-    store.core().assets().next().expect("the asset").1.pages.start + local
+    store
+        .core()
+        .assets()
+        .next()
+        .expect("the asset")
+        .1
+        .pages
+        .start
+        + local
 }

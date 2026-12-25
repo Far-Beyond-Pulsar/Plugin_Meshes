@@ -27,7 +27,11 @@ fn gpu() -> Option<Gpu> {
     // The hosts' release flags (no indirect-call validation): on DX12 that path
     // drops an indirect draw's `first_instance` from `instance_index`.
     let instance = wgpu::Instance::new(
-        wgpu::InstanceDescriptor { flags: wgpu::InstanceFlags::empty(), ..helio_core::wgpu_instance_descriptor() }.with_env(),
+        wgpu::InstanceDescriptor {
+            flags: wgpu::InstanceFlags::empty(),
+            ..helio_core::wgpu_instance_descriptor()
+        }
+        .with_env(),
     );
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
@@ -43,7 +47,12 @@ fn gpu() -> Option<Gpu> {
         return None;
     }
     let opt = optional_features() & adapter.features();
-    let mut features = want | if supports_int64_atomics(opt) { opt } else { wgpu::Features::empty() };
+    let mut features = want
+        | if supports_int64_atomics(opt) {
+            opt
+        } else {
+            wgpu::Features::empty()
+        };
     if adapter.features().contains(BINDLESS_MATERIAL_FEATURES) {
         features |= BINDLESS_MATERIAL_FEATURES;
     }
@@ -58,8 +67,18 @@ fn gpu() -> Option<Gpu> {
     Some(Gpu { device, queue })
 }
 
-fn buffer_init<T: bytemuck::Pod>(g: &Gpu, label: &str, data: &[T], usage: wgpu::BufferUsages) -> wgpu::Buffer {
-    g.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents: bytemuck::cast_slice(data), usage })
+fn buffer_init<T: bytemuck::Pod>(
+    g: &Gpu,
+    label: &str,
+    data: &[T],
+    usage: wgpu::BufferUsages,
+) -> wgpu::Buffer {
+    g.device
+        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some(label),
+            contents: bytemuck::cast_slice(data),
+            usage,
+        })
 }
 
 fn read_vis(g: &Gpu, tex: &wgpu::Texture) -> Vec<u32> {
@@ -72,13 +91,30 @@ fn read_vis(g: &Gpu, tex: &wgpu::Texture) -> Vec<u32> {
     });
     let mut enc = g.device.create_command_encoder(&Default::default());
     enc.copy_texture_to_buffer(
-        wgpu::TexelCopyTextureInfo { texture: tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-        wgpu::TexelCopyBufferInfo { buffer: &rb, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bpr), rows_per_image: Some(H) } },
-        wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+        wgpu::TexelCopyTextureInfo {
+            texture: tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &rb,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(bpr),
+                rows_per_image: Some(H),
+            },
+        },
+        wgpu::Extent3d {
+            width: W,
+            height: H,
+            depth_or_array_layers: 1,
+        },
     );
     g.queue.submit([enc.finish()]);
     let (tx, rx) = std::sync::mpsc::channel();
-    rb.slice(..).map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
+    rb.slice(..)
+        .map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
     g.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     rx.recv().unwrap().unwrap();
     let v = rb.slice(..).get_mapped_range().unwrap().to_vec();
@@ -118,7 +154,11 @@ struct Sides {
     mirrored: bool,
 }
 
-const TWO_SIDED: Sides = Sides { two_sided: true, back: false, mirrored: false };
+const TWO_SIDED: Sides = Sides {
+    two_sided: true,
+    back: false,
+    mirrored: false,
+};
 
 /// The raster the quad's cluster is put in.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -131,22 +171,50 @@ enum Tier {
 }
 
 /// Covered pixels of the quad drawn through the hardware raster.
-fn covered(g: &Gpu, composed: bool, texture_data: bool, masked: bool, first: u32, sides: Sides) -> usize {
-    covered_by(g, Tier::Hardware, composed, texture_data, masked, first, sides).unwrap()
+fn covered(
+    g: &Gpu,
+    composed: bool,
+    texture_data: bool,
+    masked: bool,
+    first: u32,
+    sides: Sides,
+) -> usize {
+    covered_by(
+        g,
+        Tier::Hardware,
+        composed,
+        texture_data,
+        masked,
+        first,
+        sides,
+    )
+    .unwrap()
 }
 
 /// Covered pixels of the quad drawn through `tier`: a not alpha-tested material (a leaf), its
 /// base colour an opaque white texture, read through the texture data (`texture_data`) or the
 /// row's own slot. `masked` picks the bin of cut-out and two-sided surfaces. `None`: the tier
 /// needs 64-bit atomics and the adapter has none.
-fn covered_by(g: &Gpu, tier: Tier, composed: bool, texture_data: bool, masked: bool, first: u32, sides: Sides) -> Option<usize> {
+fn covered_by(
+    g: &Gpu,
+    tier: Tier,
+    composed: bool,
+    texture_data: bool,
+    masked: bool,
+    first: u32,
+    sides: Sides,
+) -> Option<usize> {
     // Never row 0: DX12 clears the visibility target to 0 (the float clear cannot hold
     // `VIS_EMPTY`), which names row 0, so an untouched pixel would count as covered.
     let first = first.max(1);
     let binding = MaterialBindingConfig::for_device(&g.device);
     let white = g.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("white"),
-        size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+        size: wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -156,12 +224,27 @@ fn covered_by(g: &Gpu, tier: Tier, composed: bool, texture_data: bool, masked: b
         texture_binding_view_dimension: None,
     });
     g.queue.write_texture(
-        wgpu::TexelCopyTextureInfo { texture: &white, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+        wgpu::TexelCopyTextureInfo {
+            texture: &white,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
         &[255, 255, 255, 255],
-        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4), rows_per_image: Some(1) },
-        wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(4),
+            rows_per_image: Some(1),
+        },
+        wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
     );
-    let views: Vec<wgpu::TextureView> = (0..binding.max_textures).map(|_| white.create_view(&Default::default())).collect();
+    let views: Vec<wgpu::TextureView> = (0..binding.max_textures)
+        .map(|_| white.create_view(&Default::default()))
+        .collect();
     let view_refs: Vec<&wgpu::TextureView> = views.iter().collect();
     let sampler = g.device.create_sampler(&Default::default());
 
@@ -172,10 +255,23 @@ fn covered_by(g: &Gpu, tier: Tier, composed: bool, texture_data: bool, masked: b
     }
     material[12] = 0;
     material[13..17].copy_from_slice(&[u32::MAX; 4]);
-    material[18] = if sides.two_sided { helio_mats::FLAG_DOUBLE_SIDED } else { 0 } | if texture_data { helio_mats::FLAG_TEXTURE_DATA } else { 0 };
+    material[18] = if sides.two_sided {
+        helio_mats::FLAG_DOUBLE_SIDED
+    } else {
+        0
+    } | if texture_data {
+        helio_mats::FLAG_TEXTURE_DATA
+    } else {
+        0
+    };
     // The texture data row: base colour slot 0, identity transform, the derived cutoff.
     let mut tex_data = [0u32; 88];
-    tex_data[4..8].copy_from_slice(&[0.0f32.to_bits(), 0.0f32.to_bits(), 1.0f32.to_bits(), 1.0f32.to_bits()]);
+    tex_data[4..8].copy_from_slice(&[
+        0.0f32.to_bits(),
+        0.0f32.to_bits(),
+        1.0f32.to_bits(),
+        1.0f32.to_bits(),
+    ]);
     tex_data[8..10].copy_from_slice(&[0.0f32.to_bits(), 1.0f32.to_bits()]);
     tex_data[86] = 0.5f32.to_bits();
     if !texture_data {
@@ -204,9 +300,27 @@ fn covered_by(g: &Gpu, tier: Tier, composed: bool, texture_data: bool, masked: b
 
     let view = Mat4::IDENTITY;
     let proj = helio_core::depth::perspective(std::f32::consts::FRAC_PI_2, 1.0, 0.1);
-    let camera = GpuCameraUniforms::new(view, proj, Vec3::ZERO, 0.1, 1000.0, 0, [0.0, 0.0], proj * view);
-    let flags = if composed { INST_ENABLED | INST_COMPOSED | INST_PUBLISHED } else { INST_ENABLED };
-    let inst = GpuVgInstance { asset_slot: 0, flags, lod_error_scale: 1.0, object_row: 0 };
+    let camera = GpuCameraUniforms::new(
+        view,
+        proj,
+        Vec3::ZERO,
+        0.1,
+        1000.0,
+        0,
+        [0.0, 0.0],
+        proj * view,
+    );
+    let flags = if composed {
+        INST_ENABLED | INST_COMPOSED | INST_PUBLISHED
+    } else {
+        INST_ENABLED
+    };
+    let inst = GpuVgInstance {
+        asset_slot: 0,
+        flags,
+        lod_error_scale: 1.0,
+        object_row: 0,
+    };
     // The object row: identity transform, material slot 0 (word 2); a composed one also names its
     // part rows and ranks.
     let mut row = [0u32; 60];
@@ -217,8 +331,23 @@ fn covered_by(g: &Gpu, tier: Tier, composed: bool, texture_data: bool, masked: b
     row[ROW_PARTS_WORD as usize] = 0;
     row[ROW_RANK_WORD as usize] = 0;
     // One part that never thins.
-    let header = ComposedHeader { tuning: [1.0, 1.0, 4.0, 1000.0, 0.0, 0.0, 1.0, 0.0], frame: 0, flags: 0, forced_level: 0, highlight: 0 };
-    let part = ComposedPart { centre: [0.0, 0.0, -2.0], radius: 3.0, axis: [0.0; 3], tube_radius: 0.0, piece: 0, kind: 0, level_widen: 1.0, exponents: 0 };
+    let header = ComposedHeader {
+        tuning: [1.0, 1.0, 4.0, 1000.0, 0.0, 0.0, 1.0, 0.0],
+        frame: 0,
+        flags: 0,
+        forced_level: 0,
+        highlight: 0,
+    };
+    let part = ComposedPart {
+        centre: [0.0, 0.0, -2.0],
+        radius: 3.0,
+        axis: [0.0; 3],
+        tube_radius: 0.0,
+        piece: 0,
+        kind: 0,
+        level_widen: 1.0,
+        exponents: 0,
+    };
     let mut table: Vec<u8> = bytemuck::bytes_of(&header).to_vec();
     table.extend_from_slice(bytemuck::bytes_of(&part));
 
@@ -226,7 +355,12 @@ fn covered_by(g: &Gpu, tier: Tier, composed: bool, texture_data: bool, masked: b
     let mut hw = [DrawIndirectArgs::default(); HW_DRAWS];
     let bin = if masked { 11 } else { 3 };
     if tier == Tier::Hardware {
-        hw[bin] = DrawIndirectArgs { vertex_count: 384, instance_count: 1, first_vertex: 0, first_instance: 0 };
+        hw[bin] = DrawIndirectArgs {
+            vertex_count: 384,
+            instance_count: 1,
+            first_vertex: 0,
+            first_instance: 0,
+        };
     }
     // The draws' bases (the cull's range words).
     let mut ranges = [[0u32; 2]; HW_DRAWS];
@@ -264,7 +398,13 @@ fn covered_by(g: &Gpu, tier: Tier, composed: bool, texture_data: bool, masked: b
     let demand = helio_mats::create_demand_buffer(&g.device, 4);
     let feedback = helio_mats::create_feedback_buffer(&g.device);
 
-    let raster = VgRaster::new(&g.device, VgRasterConfig { force_tile_fallback: tier == Tier::Tiled, ..Default::default() });
+    let raster = VgRaster::new(
+        &g.device,
+        VgRasterConfig {
+            force_tile_fallback: tier == Tier::Tiled,
+            ..Default::default()
+        },
+    );
     if tier == Tier::Atomic && raster.uses_tile_fallback() {
         return None;
     }
@@ -313,10 +453,16 @@ fn covered_by(g: &Gpu, tier: Tier, composed: bool, texture_data: bool, masked: b
     // Pixels whose id names the row at `first` (the zeroed rows before it hold the same cluster:
     // a draw that loses its base covers the same pixels under another row's id).
     Some(if tier == Tier::Hardware {
-        read_vis(g, &targets.vis).iter().filter(|v| **v != VIS_EMPTY && helio_vg_format::vis_cluster(**v) == first).count()
+        read_vis(g, &targets.vis)
+            .iter()
+            .filter(|v| **v != VIS_EMPTY && helio_vg_format::vis_cluster(**v) == first)
+            .count()
     } else {
         // A software key is `[id, depth bits]`; depth 0 is an untouched pixel.
-        read_keys(g, &targets.sw_keys).iter().filter(|k| k[1] != 0 && helio_vg_format::vis_cluster(k[0]) == first).count()
+        read_keys(g, &targets.sw_keys)
+            .iter()
+            .filter(|k| k[1] != 0 && helio_vg_format::vis_cluster(k[0]) == first)
+            .count()
     })
 }
 
@@ -332,7 +478,8 @@ fn read_keys(g: &Gpu, keys: &wgpu::Buffer) -> Vec<[u32; 2]> {
     enc.copy_buffer_to_buffer(keys, 0, &rb, 0, size);
     g.queue.submit([enc.finish()]);
     let (tx, rx) = std::sync::mpsc::channel();
-    rb.slice(..).map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
+    rb.slice(..)
+        .map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
     g.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     rx.recv().unwrap().unwrap();
     let v = rb.slice(..).get_mapped_range().unwrap().to_vec();
@@ -375,7 +522,11 @@ fn a_one_sided_leaf_is_drawn_from_its_front_only_plain_and_composed() {
                 }
                 for mirrored in [false, true] {
                     for back in [false, true] {
-                        let sides = Sides { two_sided, back, mirrored };
+                        let sides = Sides {
+                            two_sided,
+                            back,
+                            mirrored,
+                        };
                         let n = covered(&g, composed, false, masked, 0, sides);
                         let case = format!("masked {masked}, composed {composed}, {sides:?}");
                         if back && !two_sided {
@@ -398,11 +549,20 @@ fn a_one_sided_leaf_is_drawn_from_its_front_only_plain_and_composed() {
 fn a_one_sided_leaf_is_drawn_from_its_front_only_through_the_software_rasters() {
     let Some(g) = gpu() else { return };
     let full = (W * H) as usize;
-    for (tier, masked, two_sided) in [(Tier::Atomic, true, true), (Tier::Atomic, true, false), (Tier::Atomic, false, false), (Tier::Tiled, false, false)] {
+    for (tier, masked, two_sided) in [
+        (Tier::Atomic, true, true),
+        (Tier::Atomic, true, false),
+        (Tier::Atomic, false, false),
+        (Tier::Tiled, false, false),
+    ] {
         for composed in [false, true] {
             for mirrored in [false, true] {
                 for back in [false, true] {
-                    let sides = Sides { two_sided, back, mirrored };
+                    let sides = Sides {
+                        two_sided,
+                        back,
+                        mirrored,
+                    };
                     let case = format!("{tier:?}, masked {masked}, composed {composed}, {sides:?}");
                     let Some(n) = covered_by(&g, tier, composed, false, masked, 0, sides) else {
                         eprintln!("skipping {case}: no 64-bit atomics");

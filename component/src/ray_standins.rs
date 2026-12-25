@@ -26,7 +26,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use glam::{DMat4, DVec3, Vec3};
-use helio_mesh_api::{MeshInstanceRecord, RayInstance, RAY_INSTANCE_PROXY, RAY_INSTANCE_TWO_SIDED};
+use helio_mesh_api::{MeshInstanceRecord, RAY_INSTANCE_PROXY, RAY_INSTANCE_TWO_SIDED, RayInstance};
 use pulsar_scenedb::Entity;
 
 /// Optical depth of each brick, along any axis of its cell.
@@ -602,11 +602,13 @@ mod tests {
             held.cells.iter().all(|c| c.center.distance(eye) < 80.0),
             "those that hide most from the eye"
         );
-        assert!(of(StandinSettings {
-            on: false,
-            ..settings(100)
-        })
-        .cells
-        .is_empty());
+        assert!(
+            of(StandinSettings {
+                on: false,
+                ..settings(100)
+            })
+            .cells
+            .is_empty()
+        );
     }
 }

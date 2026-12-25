@@ -34,7 +34,14 @@ fn test_covered_bary() {
 ";
 
 /// Runs `entry` with `params` (the resolve's `Params`) and reads `words` back.
-fn run(gpu: &Gpu, module: &wgpu::ShaderModule, entry: &str, params: [u32; 8], words: u32, groups: u32) -> Vec<u32> {
+fn run(
+    gpu: &Gpu,
+    module: &wgpu::ShaderModule,
+    entry: &str,
+    params: [u32; 8],
+    words: u32,
+    groups: u32,
+) -> Vec<u32> {
     let device = &gpu.device;
     let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
         label: Some(entry),
@@ -59,8 +66,14 @@ fn run(gpu: &Gpu, module: &wgpu::ShaderModule, entry: &str, params: [u32; 8], wo
         label: None,
         layout: &pipeline.get_bind_group_layout(0),
         entries: &[
-            wgpu::BindGroupEntry { binding: 1, resource: uniform.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 10, resource: out.as_entire_binding() },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: uniform.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 10,
+                resource: out.as_entire_binding(),
+            },
         ],
     });
     let mut encoder = device.create_command_encoder(&Default::default());
@@ -72,7 +85,10 @@ fn run(gpu: &Gpu, module: &wgpu::ShaderModule, entry: &str, params: [u32; 8], wo
     }
     gpu.queue.submit([encoder.finish()]);
     let bytes = read_buffer(gpu, &out, u64::from(words) * 4);
-    bytes.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect()
+    bytes
+        .chunks_exact(4)
+        .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+        .collect()
 }
 
 #[test]
@@ -83,11 +99,22 @@ fn the_shader_helpers_match_their_twins() {
 
     for size in [[1, 1], [7, 3], [9, 17], [64, 40], [61, 53], [250, 31]] {
         let count = size[0] * size[1];
-        let got = run(&gpu, &module, "test_points", [size[0], size[1], 0, 0, count, 0, 0, 0], count * 2, count.div_ceil(64));
+        let got = run(
+            &gpu,
+            &module,
+            "test_points",
+            [size[0], size[1], 0, 0, count, 0, 0, 0],
+            count * 2,
+            count.div_ceil(64),
+        );
         for point in 0..count {
             let px = cpu_ref::point_pixel(point, size);
             let at = point as usize * 2;
-            assert_eq!(got[at], px[1] * size[0] + px[0], "{size:?}: pixel of point {point}");
+            assert_eq!(
+                got[at],
+                px[1] * size[0] + px[0],
+                "{size:?}: pixel of point {point}"
+            );
             assert_eq!(got[at + 1], point, "{size:?}: point of {px:?}");
         }
     }
@@ -95,5 +122,9 @@ fn the_shader_helpers_match_their_twins() {
     let covered = [0, 0, 0, 0, 6, 0, 0, 0];
     let got = run(&gpu, &module, "test_covered_bary", covered, 6, 1);
     let got: Vec<f32> = got.into_iter().map(f32::from_bits).collect();
-    assert_eq!(got, [0.25, 0.25, 0.5, 0.0, 1.0, 0.0], "a centre just outside a sliver stays on it");
+    assert_eq!(
+        got,
+        [0.25, 0.25, 0.5, 0.0, 1.0, 0.0],
+        "a centre just outside a sliver stays on it"
+    );
 }

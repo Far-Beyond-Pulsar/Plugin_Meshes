@@ -154,7 +154,11 @@ fn workgroup_memory_fits_the_default_limit() {
         assert!(bytes <= 16384, "{label}: {bytes} bytes of workgroup memory");
         // The kernels that hold a cluster carry the part placements.
         let holds_a_cluster = label.starts_with("vg_sw_raster") || label.starts_with("vg_sw_bin");
-        let names: Vec<_> = module.global_variables.iter().filter_map(|(_, v)| v.name.as_deref()).collect();
+        let names: Vec<_> = module
+            .global_variables
+            .iter()
+            .filter_map(|(_, v)| v.name.as_deref())
+            .collect();
         assert_eq!(names.contains(&"sh_part_place"), holds_a_cluster, "{label}");
     }
 }
@@ -167,8 +171,16 @@ fn workgroup_memory_fits_the_default_limit() {
 fn the_64_bit_software_kernels_aggregate_their_tile_counters() {
     for (label, src) in shaders::all_sources() {
         let module = validate(label, &src, Capabilities::all()).unwrap_or_else(|e| panic!("{e}"));
-        let names: Vec<_> = module.global_variables.iter().filter_map(|(_, v)| v.name.as_deref()).collect();
-        let fns: Vec<_> = module.functions.iter().filter_map(|(_, f)| f.name.as_deref()).collect();
+        let names: Vec<_> = module
+            .global_variables
+            .iter()
+            .filter_map(|(_, v)| v.name.as_deref())
+            .collect();
+        let fns: Vec<_> = module
+            .functions
+            .iter()
+            .filter_map(|(_, f)| f.name.as_deref())
+            .collect();
         let is_64 = label.starts_with("vg_sw_raster");
         assert_eq!(names.contains(&"sh_tc"), is_64, "{label}");
         assert_eq!(fns.contains(&"vg_tc_flush"), is_64, "{label}");
@@ -197,6 +209,12 @@ fn every_scene_kernel_binds_the_instance_contexts() {
             .1;
         let binding = contexts.binding.as_ref().expect("bound");
         assert_eq!((binding.group, binding.binding), (0, 9), "{label}");
-        assert!(module.functions.iter().any(|(_, f)| f.name.as_deref() == Some("vg_context")), "{label}");
+        assert!(
+            module
+                .functions
+                .iter()
+                .any(|(_, f)| f.name.as_deref() == Some("vg_context")),
+            "{label}"
+        );
     }
 }

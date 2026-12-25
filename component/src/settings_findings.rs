@@ -1,7 +1,7 @@
 //! What the Problems panel says about mesh settings that contradict each other: one that is off
 //! while others, or the level, count on it.
 
-use helio_pass_impostor::{ImpostorSettings, IMPOSTORS};
+use helio_pass_impostor::{IMPOSTORS, ImpostorSettings};
 use pulsar_findings::{Action, Category, Finding, Location, SettingsWindow, Severity};
 
 use crate::clade_settings::CLADE;
@@ -17,9 +17,19 @@ pub(crate) struct SettingsFindings {
 impl SettingsFindings {
     /// `plants_wanted`: whether a layer of the level draws its near trees as Clades. `cull_fell_back`:
     /// `clade.cull` asks for less than is tested.
-    pub(crate) fn update(&mut self, impostors: &ImpostorSettings, clade: bool, plants_wanted: bool, cull_fell_back: bool) {
+    pub(crate) fn update(
+        &mut self,
+        impostors: &ImpostorSettings,
+        clade: bool,
+        plants_wanted: bool,
+        cull_fell_back: bool,
+    ) {
         // Off is the rare case: nothing is built while both are on.
-        if impostors.enabled && (clade || !plants_wanted) && !cull_fell_back && self.published.is_empty() {
+        if impostors.enabled
+            && (clade || !plants_wanted)
+            && !cull_fell_back
+            && self.published.is_empty()
+        {
             return;
         }
         let mut found = findings(impostors, clade, plants_wanted);
@@ -34,19 +44,27 @@ impl SettingsFindings {
 }
 
 fn finding(group: &'static helio_settings::Group, title: &str, detail: &str) -> Finding {
-    Finding::new(format!("settings:{}.enabled", group.key), Category::Project, Severity::Warning, title)
-        .detail(detail)
-        .subject(group.title)
-        .location(Location::Setting {
+    Finding::new(
+        format!("settings:{}.enabled", group.key),
+        Category::Project,
+        Severity::Warning,
+        title,
+    )
+    .detail(detail)
+    .subject(group.title)
+    .location(Location::Setting {
+        window: SettingsWindow::Project,
+        namespace: pulsar_settings::project::NS.into(),
+        owner: group.key.into(),
+        key: "enabled".into(),
+    })
+    .action(
+        "Open Meshes settings",
+        Action::OpenSettings {
             window: SettingsWindow::Project,
-            namespace: pulsar_settings::project::NS.into(),
-            owner: group.key.into(),
-            key: "enabled".into(),
-        })
-        .action(
-            "Open Meshes settings",
-            Action::OpenSettings { window: SettingsWindow::Project, page: Some("Meshes".into()) },
-        )
+            page: Some("Meshes".into()),
+        },
+    )
 }
 
 fn cull_finding() -> Finding {
@@ -71,7 +89,8 @@ fn cull_finding() -> Finding {
 fn findings(impostors: &ImpostorSettings, clade: bool, plants_wanted: bool) -> Vec<Finding> {
     let mut found = Vec::new();
     let defaults = ImpostorSettings::default();
-    let tuned = impostors.switch_size != defaults.switch_size || impostors.dissolve_band != defaults.dissolve_band;
+    let tuned = impostors.switch_size != defaults.switch_size
+        || impostors.dissolve_band != defaults.dissolve_band;
     if !impostors.enabled && tuned {
         found.push(finding(
             &IMPOSTORS,
@@ -100,11 +119,26 @@ mod tests {
     fn only_a_switch_that_something_counts_on_is_reported() {
         let on = ImpostorSettings::default();
         assert!(findings(&on, true, true).is_empty());
-        assert!(findings(&on, false, false).is_empty(), "nothing asked for Clade");
-        assert_eq!(findings(&on, false, true)[0].subject.as_deref(), Some("Clade"));
-        let off = ImpostorSettings { enabled: false, ..on };
-        assert!(findings(&off, true, true).is_empty(), "off on purpose, nothing else set");
-        let tuned = ImpostorSettings { dissolve_band: 0.25, ..off };
+        assert!(
+            findings(&on, false, false).is_empty(),
+            "nothing asked for Clade"
+        );
+        assert_eq!(
+            findings(&on, false, true)[0].subject.as_deref(),
+            Some("Clade")
+        );
+        let off = ImpostorSettings {
+            enabled: false,
+            ..on
+        };
+        assert!(
+            findings(&off, true, true).is_empty(),
+            "off on purpose, nothing else set"
+        );
+        let tuned = ImpostorSettings {
+            dissolve_band: 0.25,
+            ..off
+        };
         assert_eq!(findings(&tuned, true, false).len(), 1);
     }
 }

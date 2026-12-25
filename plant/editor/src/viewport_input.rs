@@ -120,9 +120,27 @@ impl Keys {
 
     /// (forward, right, up) each -1, 0 or 1, and the boost, with the level editor's precedence.
     pub fn axes(&self) -> (f32, f32, f32, bool) {
-        let forward = if self.w { 1.0 } else if self.s { -1.0 } else { 0.0 };
-        let right = if self.d { 1.0 } else if self.a { -1.0 } else { 0.0 };
-        let up = if self.e || self.space { 1.0 } else if self.q || self.ctrl { -1.0 } else { 0.0 };
+        let forward = if self.w {
+            1.0
+        } else if self.s {
+            -1.0
+        } else {
+            0.0
+        };
+        let right = if self.d {
+            1.0
+        } else if self.a {
+            -1.0
+        } else {
+            0.0
+        };
+        let up = if self.e || self.space {
+            1.0
+        } else if self.q || self.ctrl {
+            -1.0
+        } else {
+            0.0
+        };
         (forward, right, up, self.shift)
     }
 
@@ -134,7 +152,11 @@ impl Keys {
 /// The fly speed from the editor settings (`editor/viewport/camera_move_speed`), at least [`MIN_SPEED`].
 pub fn configured_speed() -> f32 {
     engine_state::settings::global_config()
-        .get(engine_state::settings::NS_EDITOR, "viewport", "camera_move_speed")
+        .get(
+            engine_state::settings::NS_EDITOR,
+            "viewport",
+            "camera_move_speed",
+        )
         .ok()
         .and_then(|value| value.as_float().ok())
         .filter(|value| value.is_finite() && value.abs() <= f64::from(f32::MAX))
@@ -145,7 +167,11 @@ pub fn configured_speed() -> f32 {
 /// The speed after `wheel_y` pixels of wheel with the right button held.
 pub fn scrolled_speed(speed: f32, wheel_y: f32) -> f32 {
     let next = speed + wheel_y * SPEED_PER_WHEEL;
-    if next.is_finite() { next.max(MIN_SPEED) } else { speed }
+    if next.is_finite() {
+        next.max(MIN_SPEED)
+    } else {
+        speed
+    }
 }
 
 /// A free camera: an eye and the direction it looks, the renderer's convention
@@ -170,7 +196,11 @@ impl Rig {
         let right = [f64::from(cy), 0.0, f64::from(sy)];
         let f = self.forward();
         // up = right x forward
-        let up = [right[1] * f[2] - right[2] * f[1], right[2] * f[0] - right[0] * f[2], right[0] * f[1] - right[1] * f[0]];
+        let up = [
+            right[1] * f[2] - right[2] * f[1],
+            right[2] * f[0] - right[0] * f[2],
+            right[0] * f[1] - right[1] * f[0],
+        ];
         (right, up)
     }
 
@@ -188,7 +218,8 @@ impl Rig {
         let level_forward = [f64::from(sy), 0.0, f64::from(-cy)];
         let level_right = [f64::from(cy), 0.0, f64::from(sy)];
         for i in 0..3 {
-            self.eye[i] += level_right[i] * f64::from(right) * speed + level_forward[i] * f64::from(forward) * speed;
+            self.eye[i] += level_right[i] * f64::from(right) * speed
+                + level_forward[i] * f64::from(forward) * speed;
         }
         self.eye[1] += f64::from(up) * speed;
     }
@@ -213,7 +244,8 @@ impl Rig {
     /// Comes closer to `pivot` (or backs off) by `wheel_y` pixels of wheel, along the view.
     pub fn zoom(&mut self, pivot: [f64; 3], wheel_y: f32) {
         let away = self.distance(pivot);
-        let to = (away * f64::from((-wheel_y * ZOOM_PER_WHEEL).clamp(-1.0, 1.0).exp())).max(NEAREST);
+        let to =
+            (away * f64::from((-wheel_y * ZOOM_PER_WHEEL).clamp(-1.0, 1.0).exp())).max(NEAREST);
         let f = self.forward();
         for i in 0..3 {
             self.eye[i] += f[i] * (away - to);
@@ -221,14 +253,24 @@ impl Rig {
     }
 
     pub fn distance(&self, to: [f64; 3]) -> f64 {
-        (0..3).map(|i| (self.eye[i] - to[i]).powi(2)).sum::<f64>().sqrt()
+        (0..3)
+            .map(|i| (self.eye[i] - to[i]).powi(2))
+            .sum::<f64>()
+            .sqrt()
     }
 
     /// The camera that looks at `focus` from `distance` back along the current view (what F does).
     pub fn framed(&self, focus: [f64; 3], distance: f32) -> Rig {
         let f = self.forward();
         let d = f64::from(distance);
-        Rig { eye: [focus[0] - f[0] * d, focus[1] - f[1] * d, focus[2] - f[2] * d], ..*self }
+        Rig {
+            eye: [
+                focus[0] - f[0] * d,
+                focus[1] - f[1] * d,
+                focus[2] - f[2] * d,
+            ],
+            ..*self
+        }
     }
 }
 
@@ -237,7 +279,11 @@ mod tests {
     use super::*;
 
     fn rig() -> Rig {
-        Rig { eye: [0.0, 5.0, 0.0], yaw: 0.0, pitch: 0.0 }
+        Rig {
+            eye: [0.0, 5.0, 0.0],
+            yaw: 0.0,
+            pitch: 0.0,
+        }
     }
 
     #[::core::prelude::v1::test]
@@ -259,9 +305,16 @@ mod tests {
         k.set("d", false);
         k.set("e", false);
         assert_eq!(k.axes(), (-1.0, -1.0, -1.0, false));
-        k = Keys { space: true, ..Keys::default() };
+        k = Keys {
+            space: true,
+            ..Keys::default()
+        };
         assert_eq!(k.axes().2, 1.0);
-        k = Keys { ctrl: true, shift: true, ..Keys::default() };
+        k = Keys {
+            ctrl: true,
+            shift: true,
+            ..Keys::default()
+        };
         assert_eq!(k.axes(), (0.0, 0.0, -1.0, true));
         assert!(!k.set("x", true));
     }
@@ -281,18 +334,54 @@ mod tests {
     #[::core::prelude::v1::test]
     fn flying_is_level_and_boost_triples_it() {
         // Looking down at 45 degrees: W still moves along the ground.
-        let mut r = Rig { pitch: -0.7, ..rig() };
-        r.fly(&Keys { w: true, ..Keys::default() }, 10.0, 0.5);
+        let mut r = Rig {
+            pitch: -0.7,
+            ..rig()
+        };
+        r.fly(
+            &Keys {
+                w: true,
+                ..Keys::default()
+            },
+            10.0,
+            0.5,
+        );
         assert!((r.eye[2] + 5.0).abs() < 1e-9 && (r.eye[1] - 5.0).abs() < 1e-9);
         let mut r = rig();
-        r.fly(&Keys { w: true, shift: true, ..Keys::default() }, 10.0, 0.5);
+        r.fly(
+            &Keys {
+                w: true,
+                shift: true,
+                ..Keys::default()
+            },
+            10.0,
+            0.5,
+        );
         assert!((r.eye[2] + 15.0).abs() < 1e-9);
         let mut r = rig();
-        r.fly(&Keys { d: true, e: true, ..Keys::default() }, 2.0, 1.0);
+        r.fly(
+            &Keys {
+                d: true,
+                e: true,
+                ..Keys::default()
+            },
+            2.0,
+            1.0,
+        );
         assert!((r.eye[0] - 2.0).abs() < 1e-9 && (r.eye[1] - 7.0).abs() < 1e-9);
         // Turned a quarter to the right, forward is +x.
-        let mut r = Rig { yaw: std::f32::consts::FRAC_PI_2, ..rig() };
-        r.fly(&Keys { w: true, ..Keys::default() }, 1.0, 1.0);
+        let mut r = Rig {
+            yaw: std::f32::consts::FRAC_PI_2,
+            ..rig()
+        };
+        r.fly(
+            &Keys {
+                w: true,
+                ..Keys::default()
+            },
+            1.0,
+            1.0,
+        );
         assert!((r.eye[0] - 1.0).abs() < 1e-6 && r.eye[2].abs() < 1e-6);
     }
 
@@ -327,12 +416,19 @@ mod tests {
     #[::core::prelude::v1::test]
     fn turning_circles_the_plant_at_the_same_distance_and_faces_it() {
         let pivot = [0.0, 5.0, 0.0];
-        let mut r = Rig { eye: [0.0, 5.0, 12.0], yaw: 0.0, pitch: 0.0 };
+        let mut r = Rig {
+            eye: [0.0, 5.0, 12.0],
+            yaw: 0.0,
+            pitch: 0.0,
+        };
         for _ in 0..8 {
             r.turn(pivot, EIGHTH, 0.0);
             assert!((r.distance(pivot) - 12.0).abs() < 1e-3);
             let f = r.forward();
-            assert!((0..3).all(|i| (r.eye[i] + f[i] * 12.0 - pivot[i]).abs() < 1e-3), "faces the plant");
+            assert!(
+                (0..3).all(|i| (r.eye[i] + f[i] * 12.0 - pivot[i]).abs() < 1e-3),
+                "faces the plant"
+            );
         }
         r.turn(pivot, 0.0, -9.0);
         assert!(r.eye[1] > 16.0 && r.pitch == TIP.0);
@@ -341,7 +437,11 @@ mod tests {
     #[::core::prelude::v1::test]
     fn the_wheel_comes_closer_and_never_through() {
         let pivot = [0.0, 0.0, 0.0];
-        let mut r = Rig { eye: [0.0, 0.0, 10.0], yaw: 0.0, pitch: 0.0 };
+        let mut r = Rig {
+            eye: [0.0, 0.0, 10.0],
+            yaw: 0.0,
+            pitch: 0.0,
+        };
         r.zoom(pivot, 100.0);
         assert!((r.distance(pivot) - 10.0 * (-0.2f64).exp()).abs() < 1e-3);
         r.zoom(pivot, -100.0);
@@ -359,10 +459,18 @@ mod tests {
 
     #[::core::prelude::v1::test]
     fn framing_stands_back_along_the_current_view() {
-        let r = Rig { eye: [9.0, 9.0, 9.0], yaw: 0.0, pitch: 0.0 };
+        let r = Rig {
+            eye: [9.0, 9.0, 9.0],
+            yaw: 0.0,
+            pitch: 0.0,
+        };
         let f = r.framed([1.0, 2.0, 3.0], 4.0);
         // Looking along -z: the eye is 4 behind the focus, on +z.
-        assert!((f.eye[0] - 1.0).abs() < 1e-9 && (f.eye[1] - 2.0).abs() < 1e-9 && (f.eye[2] - 7.0).abs() < 1e-9);
+        assert!(
+            (f.eye[0] - 1.0).abs() < 1e-9
+                && (f.eye[1] - 2.0).abs() < 1e-9
+                && (f.eye[2] - 7.0).abs() < 1e-9
+        );
         assert_eq!((f.yaw, f.pitch), (0.0, 0.0));
     }
 }

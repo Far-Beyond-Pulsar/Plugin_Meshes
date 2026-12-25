@@ -10,7 +10,9 @@ use helio_component::asset_component::{AssetComponentRegistration, AssetReloadRe
 use helio_component::components::MovabilityRegistration;
 use helio_component::skinning::{SkeletalPoseAccess, SkinnedMeshAccess};
 use meshes_component::components::{self, SkeletalMeshComponent};
-use meshes_component::{InstancedMeshComponent, LODComponent, StaticMeshComponent, VirtualGeometryComponent};
+use meshes_component::{
+    InstancedMeshComponent, LODComponent, StaticMeshComponent, VirtualGeometryComponent,
+};
 use plugin_editor_api::AssetKind;
 
 /// Everything the plugin registers for a game (and the editor).

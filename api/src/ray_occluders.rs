@@ -287,7 +287,10 @@ impl RayOccluders {
         let material_rows = pool(ports.scene.materials);
         let table = ctx.try_value(ports.scene.material_table);
         let views = table.as_ref().map(|t| t.view_refs());
-        let published = table.as_ref().zip(views.as_ref()).map(|(t, v)| t.bindings(v));
+        let published = table
+            .as_ref()
+            .zip(views.as_ref())
+            .map(|(t, v)| t.bindings(v));
         let (rows, textures) = match (material_rows.as_ref(), published) {
             (Some(rows), Some(textures)) => (rows, textures),
             _ => (self.materials.rows(), self.materials.textures()),

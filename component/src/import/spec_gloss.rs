@@ -11,12 +11,20 @@ const DIELECTRIC: f32 = 0.04;
 const EPSILON: f32 = 1e-4;
 
 fn to_linear(c: f32) -> f32 {
-    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
 }
 
 fn to_srgb(c: f32) -> f32 {
     let c = c.clamp(0.0, 1.0);
-    if c <= 0.003_130_8 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 }
+    if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
 }
 
 fn perceived(c: [f32; 3]) -> f32 {
@@ -32,15 +40,19 @@ pub fn convert(diffuse: [f32; 3], specular: [f32; 3], glossiness: f32) -> ([f32;
     let metallic = if spec_bright < DIELECTRIC {
         0.0
     } else {
-        let b = perceived(diffuse) * one_minus / (1.0 - DIELECTRIC) + spec_bright - 2.0 * DIELECTRIC;
+        let b =
+            perceived(diffuse) * one_minus / (1.0 - DIELECTRIC) + spec_bright - 2.0 * DIELECTRIC;
         let c = DIELECTRIC - spec_bright;
         let disc = (b * b - 4.0 * DIELECTRIC * c).max(0.0);
         ((-b + disc.sqrt()) / (2.0 * DIELECTRIC)).clamp(0.0, 1.0)
     };
-    let from_diffuse = diffuse.map(|d| d * one_minus / (1.0 - DIELECTRIC) / (1.0 - metallic).max(EPSILON));
-    let from_specular = specular.map(|s| (s - DIELECTRIC * (1.0 - metallic)) / metallic.max(EPSILON));
+    let from_diffuse =
+        diffuse.map(|d| d * one_minus / (1.0 - DIELECTRIC) / (1.0 - metallic).max(EPSILON));
+    let from_specular =
+        specular.map(|s| (s - DIELECTRIC * (1.0 - metallic)) / metallic.max(EPSILON));
     let t = metallic * metallic;
-    let base = [0, 1, 2].map(|i| (from_diffuse[i] * (1.0 - t) + from_specular[i] * t).clamp(0.0, 1.0));
+    let base =
+        [0, 1, 2].map(|i| (from_diffuse[i] * (1.0 - t) + from_specular[i] * t).clamp(0.0, 1.0));
     (base, metallic, (1.0 - glossiness).clamp(0.0, 1.0))
 }
 
@@ -57,8 +69,14 @@ pub struct Inputs<'a> {
 /// (G roughness, B metallic, R full: no occlusion) textures of the
 /// conversion into `dir`, named for `stem`. `None` where an image cannot be read.
 pub fn write_textures(inputs: &Inputs, dir: &Path, stem: &str) -> Option<(PathBuf, PathBuf)> {
-    let diffuse = inputs.diffuse_image.and_then(|p| image::open(p).ok()).map(|i| i.to_rgba8());
-    let specular = inputs.specular_image.and_then(|p| image::open(p).ok()).map(|i| i.to_rgba8());
+    let diffuse = inputs
+        .diffuse_image
+        .and_then(|p| image::open(p).ok())
+        .map(|i| i.to_rgba8());
+    let specular = inputs
+        .specular_image
+        .and_then(|p| image::open(p).ok())
+        .map(|i| i.to_rgba8());
     let (width, height) = match (&diffuse, &specular) {
         (Some(d), _) => d.dimensions(),
         (None, Some(s)) => s.dimensions(),
@@ -79,17 +97,26 @@ pub fn write_textures(inputs: &Inputs, dir: &Path, stem: &str) -> Option<(PathBu
                 Some(img) => {
                     let p = img.get_pixel(x, y).0;
                     (
-                        [0, 1, 2].map(|i| to_linear(p[i] as f32 / 255.0) * inputs.diffuse_factor[i]),
+                        [0, 1, 2]
+                            .map(|i| to_linear(p[i] as f32 / 255.0) * inputs.diffuse_factor[i]),
                         p[3] as f32 / 255.0 * inputs.diffuse_factor[3],
                     )
                 }
-                None => ([inputs.diffuse_factor[0], inputs.diffuse_factor[1], inputs.diffuse_factor[2]], inputs.diffuse_factor[3]),
+                None => (
+                    [
+                        inputs.diffuse_factor[0],
+                        inputs.diffuse_factor[1],
+                        inputs.diffuse_factor[2],
+                    ],
+                    inputs.diffuse_factor[3],
+                ),
             };
             let (s, gloss) = match &specular {
                 Some(img) => {
                     let p = img.get_pixel(x, y).0;
                     (
-                        [0, 1, 2].map(|i| to_linear(p[i] as f32 / 255.0) * inputs.specular_factor[i]),
+                        [0, 1, 2]
+                            .map(|i| to_linear(p[i] as f32 / 255.0) * inputs.specular_factor[i]),
                         p[3] as f32 / 255.0 * inputs.glossiness_factor,
                     )
                 }
@@ -100,7 +127,12 @@ pub fn write_textures(inputs: &Inputs, dir: &Path, stem: &str) -> Option<(PathBu
             base.put_pixel(
                 x,
                 y,
-                image::Rgba([byte(to_srgb(color[0])), byte(to_srgb(color[1])), byte(to_srgb(color[2])), byte(alpha)]),
+                image::Rgba([
+                    byte(to_srgb(color[0])),
+                    byte(to_srgb(color[1])),
+                    byte(to_srgb(color[2])),
+                    byte(alpha),
+                ]),
             );
             orm.put_pixel(x, y, image::Rgb([255, byte(roughness), byte(metallic)]));
         }
@@ -121,11 +153,19 @@ mod tests {
     fn a_dielectric_stays_one_and_a_metal_takes_its_colour_from_the_specular() {
         // White plastic: diffuse 0.8, the dielectric's specular.
         let (base, metallic, rough) = convert([0.8; 3], [0.04; 3], 0.5);
-        assert!(metallic < 0.01 && (base[0] - 0.8).abs() < 0.02, "{base:?} {metallic}");
+        assert!(
+            metallic < 0.01 && (base[0] - 0.8).abs() < 0.02,
+            "{base:?} {metallic}"
+        );
         assert!((rough - 0.5).abs() < 1e-6);
         // Gold: no diffuse, a coloured specular.
         let (base, metallic, _) = convert([0.0; 3], [1.0, 0.77, 0.34], 0.8);
         assert!(metallic > 0.95, "{metallic}");
-        assert!((base[0] - 1.0).abs() < 0.05 && (base[1] - 0.77).abs() < 0.05 && (base[2] - 0.34).abs() < 0.05, "{base:?}");
+        assert!(
+            (base[0] - 1.0).abs() < 0.05
+                && (base[1] - 0.77).abs() < 0.05
+                && (base[2] - 0.34).abs() < 0.05,
+            "{base:?}"
+        );
     }
 }

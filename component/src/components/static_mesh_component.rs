@@ -325,7 +325,6 @@ impl LoadedMesh {
         self.warmth.0.store(Warmth::READY, Ordering::Release);
     }
 
-
     fn resident_size_bytes(&self) -> usize {
         let geometry = self.vertices.heap_bytes() + self.indices.heap_bytes();
         let sections = self
@@ -1627,7 +1626,11 @@ impl StaticMeshComponent {
     /// How far the geometry `vertices`/`indices` hold may be off the mesh's
     /// surface, in the mesh's units: 0 unless the instance shows its fallback.
     pub fn surface_error(&self) -> f32 {
-        if self.full_geometry.is_some() { self.fallback_error } else { 0.0 }
+        if self.full_geometry.is_some() {
+            self.fallback_error
+        } else {
+            0.0
+        }
     }
 
     /// The content key of the mesh's full geometry: [`Self::geometry_key`],

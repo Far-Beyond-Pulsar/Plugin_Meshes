@@ -15,9 +15,9 @@
 // The editor's text, in the Interface Language (`locales/`).
 rust_i18n::i18n!("locales", fallback = "en");
 
+mod composed;
 pub mod distance;
 pub mod document;
-mod composed;
 mod drawn;
 pub mod look;
 pub mod model;
