@@ -309,6 +309,11 @@ impl ApplicationHandler for App {
             .with_feature(helio_pass_gi::GiSettings::default().with_choices(|key| {
                 std::env::var(format!("HELIO_GI_{}", key.to_ascii_uppercase())).ok()
             }))
+            .with_feature(
+                helio_light_api::DirectSettings::default().with_choices(|key| {
+                    std::env::var(format!("HELIO_DIRECT_{}", key.to_ascii_uppercase())).ok()
+                }),
+            )
             .with_feature(helio_capture::reference_settings(
                 helio_pass_reference::ReferenceSettings::default(),
             ));
