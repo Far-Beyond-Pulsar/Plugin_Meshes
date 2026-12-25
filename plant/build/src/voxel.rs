@@ -2,10 +2,10 @@
 //! be where leaves and twigs are smaller than a pixel.
 //!
 //! A cell holds how much of its face the form covers seen along each axis ([`Voxel::depth`], as
-//! optical depth). Along any direction `d` the cell's optical depth over its side is the sum of
-//! `depth[k] * |d[k]|`, and a ray crossing part of the cell meets its share by length, so
-//! neighbouring cells add up with neither gaps nor double cover. A triangle level must turn a
-//! dropped leaf's area into a larger leaf elsewhere; a cell keeps the area where it was.
+//! optical depth). Along any direction a cell with a [`Look`] stops light by the area of its
+//! surfaces seen from there ([`Voxels::depth_along`]), and a ray crossing part of the cell meets
+//! its share by length. A triangle level must turn a dropped leaf's area into a larger leaf
+//! elsewhere; a cell keeps the area where it was.
 //!
 //! What a cell looks like is its [`Look`] ([`look`]). [`hybrid`] makes levels of cells and
 //! triangles together, [`draw`] draws them, [`score`] says how far a picture's local contrast is off.
@@ -165,15 +165,33 @@ impl Voxels {
 
     /// The optical depth met by the ray through every sample of an image (`columns` x `rows` samples
     /// `sample` apart from `corner`, on the axes `u` and `v`).
+    /// The optical depth over its side of cell `i` along `d`, of any length (the result scales
+    /// with it).
+    ///
+    /// With a [`Look`], it follows the area seen along `d`, `sqrt(d . S d)` of the normals'
+    /// ellipsoid, scaled so the three axes together hold what was measured on the faces. Adding
+    /// the axes' depths by `|d[k]|` instead (all that cells without a look have) counts a slanted
+    /// view up to 1.7 times over.
+    pub fn depth_along(&self, i: usize, d: V3) -> f32 {
+        let depth = self.cells[i].depth;
+        let Some(look) = self.looks.get(i) else {
+            return (0..3).map(|k| depth[k] * d[k].abs()).sum();
+        };
+        let s = &look.normals;
+        let seen = s[0] * d[0] * d[0] + s[1] * d[1] * d[1] + s[2] * d[2] * d[2] + 2.0 * (s[3] * d[0] * d[1] + s[4] * d[1] * d[2] + s[5] * d[2] * d[0]);
+        let axes = s[0].sqrt() + s[1].sqrt() + s[2].sqrt();
+        depth.iter().sum::<f32>() * seen.max(0.0).sqrt() / axes
+    }
+
     pub fn depths(&self, (u, v, corner): (V3, V3, [f32; 2]), sample: f32, columns: usize, rows: usize) -> Vec<f32> {
         let d = cross(u, v);
         let mut out = vec![0f32; columns * rows];
         let half: [f32; 2] = [u, v].map(|a| 0.5 * self.cell * a.iter().map(|x| x.abs()).sum::<f32>());
-        for c in &self.cells {
+        for (i, c) in self.cells.iter().enumerate() {
             let middle: V3 = std::array::from_fn(|k| self.origin[k] + (c.at[k] as f32 + 0.5) * self.cell);
             let on = |a: V3| (0..3).map(|k| middle[k] * a[k]).sum::<f32>();
             let m = [on(u) - corner[0], on(v) - corner[1]];
-            let through: f32 = (0..3).map(|k| c.depth[k] * d[k].abs()).sum::<f32>() / self.cell;
+            let through = self.depth_along(i, d) / self.cell;
             let span = |k: usize, n: usize| (((m[k] - half[k]) / sample - 0.5).ceil().max(0.0) as usize, (((m[k] + half[k]) / sample - 0.5).floor() + 1.0).clamp(0.0, n as f32) as usize);
             let ((x0, x1), (y0, y1)) = (span(0, columns), span(1, rows));
             for y in y0..y1 {
@@ -223,5 +241,20 @@ mod tests {
         assert!((kept(v.cells[0].depth[2]) - 0.5).abs() < 0.01 && v.cells[0].depth[0] == 0.0 && v.cells[0].depth[1] == 0.0);
         let image = v.depths(([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0; 2]), 0.25, 4, 4);
         assert!(image.iter().all(|&d| (kept(d) - 0.5).abs() < 0.01), "{image:?}");
+    }
+
+    /// A cell of one slanted surface stops light by the area seen: seen edge on, next to nothing.
+    #[test]
+    fn a_slanted_surface_is_seen_by_its_area() {
+        let mut p = Proto::default();
+        for q in [[0.0, 0.0, 0.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0], [0.0, 1.0, 0.0]] {
+            p.verts.push(Vertex { p: q, n: [-0.707, 0.0, 0.707], uv: [0.0; 2] });
+        }
+        p.tris = vec![[0, 1, 2], [0, 2, 3]];
+        p.tri_material = vec![0; 2];
+        let v = Voxels::seen(&p, &[Material::default()], &[true], 1.01);
+        let h = std::f32::consts::FRAC_1_SQRT_2;
+        let (on, across) = (v.depth_along(0, [-h, 0.0, h]), v.depth_along(0, [h, 0.0, h]));
+        assert!(across < 0.1 * on, "{across} {on}");
     }
 }

@@ -25,6 +25,7 @@ fn voxels_against_triangles() {
     use helio_clade_build::voxel::Voxels;
     let Some((name, plant)) = load() else { return };
     let (_, foliage, protos) = assemble(&plant);
+    let materials = textured(&plant);
     let opts = MergeOptions::DEFAULT;
     let accepted = |c: &Coverage| c.accepted(&Acceptance::DEFAULT) && c.area_within(MAX_AREA_CHANGE);
     for (i, a) in protos.iter().enumerate().take(env("PROTOS", 3.0) as usize) {
@@ -39,7 +40,7 @@ fn voxels_against_triangles() {
         let mut rows: Vec<(usize, Vec<_>)> = Vec::new();
         let mut cell = 2.0 * picture.finest().unwrap();
         while cell < 0.25 * picture.extent() {
-            let v = Voxels::of(&a.full, cell);
+            let v = Voxels::seen(&a.full, &materials, &foliage, cell);
             let (scale, curve) = picture.curve_of_depths(|view, sample, w, h| v.depths(view, sample, w, h));
             rows.push((v.cells.len(), curve.clone()));
             match from_size(&curve, accepted) {
@@ -290,7 +291,13 @@ fn sheets(name: &str, tree: &Tree) {
         .map(|&(d, kind, p)| {
             let (count, scale) = tree.placed(used[p]);
             // Cells finer than half a pixel would cost more and show nothing.
-            (kind, p, parts[p].cell(kind, today[d].triangles[used[p]] / count, 0.5 * distances[d] / PX / scale))
+            // `CELL_PX` sets the cells' size in pixels; unset, cells are as many as today's triangles.
+            let pixel = distances[d] / PX / scale;
+            let cell = match env("CELL_PX", 0.0) {
+                size if size > 0.0 => size * pixel,
+                _ => parts[p].cell(kind, today[d].triangles[used[p]] / count, 0.5 * pixel),
+            };
+            (kind, p, cell)
         })
         .collect();
     let mut levels: Vec<Level> = Vec::new();

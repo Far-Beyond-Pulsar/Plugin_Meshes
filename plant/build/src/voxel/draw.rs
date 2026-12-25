@@ -172,8 +172,7 @@ impl<'a> Frame<'a> {
             from = from.max(a.min(b));
             to = to.min(a.max(b));
         }
-        let depth = v.cells[s.cell as usize].depth;
-        let met = (0..3).map(|k| depth[k] * s.along[k].abs()).sum::<f32>() * (to - from) / v.cell;
+        let met = v.depth_along(s.cell as usize, s.along) * (to - from) / v.cell;
         (to > from && met > 0.0).then_some([s.at[2] + from, s.at[2] + to, met])
     }
 }
