@@ -23,8 +23,9 @@ mod common;
 use common::{bake, device, Paint};
 use glam::{DMat4, DVec3, DVec4, Mat3, Mat4, Vec2, Vec3, Vec4};
 use helio_core::GpuCameraUniforms;
+use helio_impostor_bake::reference::{sample, Reconstruction};
 use helio_impostor_bake::{BakeOptions, Mesh};
-use helio_impostor_format::ViewMapping;
+use helio_impostor_format::{frame_bounds, pick_frames, Impostor, ViewMapping};
 use helio_mesh_api::GpuInstanceData;
 use helio_pass_impostor::pass::{conservative_draw_source, draw_source, snippets};
 use helio_core::CommandRecorder;
@@ -353,6 +354,8 @@ struct Stage {
     device: wgpu::Device,
     queue: wgpu::Queue,
     atlas: ImpostorAtlas,
+    /// The baked maps the atlas was made from, for the reference march.
+    impostor: Impostor,
     atlas_layout: wgpu::BindGroupLayout,
     layout: wgpu::BindGroupLayout,
     pipeline_layout: wgpu::PipelineLayout,
@@ -402,6 +405,11 @@ impl Stage {
             }],
             &options,
         );
+        Some(Self::of(device, queue, impostor))
+    }
+
+    /// The stage of an already baked atlas.
+    fn of(device: wgpu::Device, queue: wgpu::Queue, impostor: Impostor) -> Self {
         let atlas_layout = ImpostorAtlas::layout(
             &device,
             wgpu::ShaderStages::VERTEX_FRAGMENT | wgpu::ShaderStages::COMPUTE,
@@ -487,7 +495,7 @@ impl Stage {
             })
         };
         let storage = wgpu::BufferUsages::STORAGE;
-        Some(Self {
+        Self {
             globals: init("globals", &globals, wgpu::BufferUsages::UNIFORM),
             instances: init(
                 "instances",
@@ -507,6 +515,7 @@ impl Stage {
                 wgpu::BufferUsages::VERTEX,
             ),
             atlas,
+            impostor,
             atlas_layout,
             layout,
             pipeline_layout,
@@ -514,7 +523,7 @@ impl Stage {
             hull_layout,
             device,
             queue,
-        })
+        }
     }
 
     fn pipeline(&self, draw: Draw, count: bool) -> wgpu::RenderPipeline {
@@ -879,8 +888,8 @@ const NEAR: [Vec3; 7] = [
     Vec3::new(400.0, 150.0, 260.0),
 ];
 
-/// Each polytope of the atlas's hulls: how many are built, empty and unusable.
-fn polytopes(stage: &Stage) -> (usize, usize, usize) {
+/// The words of the atlas's hulls, read back.
+fn hull_words(stage: &Stage) -> Vec<u32> {
     let buffer = stage.atlas.gpu().hull().expect("the hulls were built");
     let back = stage.device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
@@ -905,6 +914,12 @@ fn polytopes(stage: &Stage) -> (usize, usize, usize) {
         .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
         .collect();
     assert_eq!(words[0], 1, "the build did not run");
+    words
+}
+
+/// Each polytope of the atlas's hulls: how many are built, empty and unusable.
+fn polytopes(stage: &Stage) -> (usize, usize, usize) {
+    let words = hull_words(stage);
     let counts = words[1..].chunks_exact(145).map(|p| p[0]);
     let built = counts.clone().filter(|&c| c > 0 && c != u32::MAX).count();
     let empty = counts.clone().filter(|&c| c == 0).count();
@@ -978,6 +993,161 @@ fn the_near_hull_draws_what_the_box_draws() {
             fragments[0]
         );
     }
+}
+
+/// The 26 unit normals of the hulls' facets (`impostor_hull_build.wgsl`).
+fn hull_normals() -> Vec<Vec3> {
+    let axes = [
+        [1, 0, 0],
+        [0, 1, 0],
+        [0, 0, 1],
+        [1, 1, 0],
+        [1, -1, 0],
+        [1, 0, 1],
+        [1, 0, -1],
+        [0, 1, 1],
+        [0, 1, -1],
+        [1, 1, 1],
+        [1, 1, -1],
+        [1, -1, 1],
+        [-1, 1, 1],
+    ];
+    axes.iter()
+        .flat_map(|a: &[i32; 3]| {
+            let n = Vec3::new(a[0] as f32, a[1] as f32, a[2] as f32).normalize();
+            [n, -n]
+        })
+        .collect()
+}
+
+/// The hull holds every surface the reference march can return: random rays through the box, at every
+/// level that has hulls, against the polytope of a block of views that holds the three the ray's
+/// direction picks. A vertex set of these normals is its own polytope's, so its supports are the facets.
+///
+/// `IMPOSTOR_ATLASES`: baked raw atlases (`.pimp`, a project's `.pulsar/cache/impostor`), a path
+/// list in the platform's form, checked beside the synthetic crown.
+#[test]
+fn the_hull_holds_every_hit_of_the_reference_march() {
+    for (mapping, resolution) in [
+        (ViewMapping::Hemisphere, 128),
+        (ViewMapping::Hemisphere, 64),
+        (ViewMapping::Sphere, 128),
+    ] {
+        let Some(stage) = Stage::baked(mapping, resolution) else {
+            eprintln!("no GPU: skipped");
+            return;
+        };
+        hull_holds_hits(&stage, &format!("crown {mapping:?} {resolution}"));
+    }
+    let Some(list) = std::env::var_os("IMPOSTOR_ATLASES") else {
+        eprintln!("IMPOSTOR_ATLASES is not set: only the synthetic crown was checked");
+        return;
+    };
+    for path in std::env::split_paths(&list).filter(|p| !p.as_os_str().is_empty()) {
+        let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let (impostor, _) = helio_impostor_format::decode(&bytes)
+            .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let (device, queue) = device().expect("a GPU for IMPOSTOR_ATLASES");
+        hull_holds_hits(
+            &Stage::of(device, queue, impostor),
+            &path.display().to_string(),
+        );
+    }
+}
+
+/// 10^6 rays against `stage`'s hulls (the issue's figure, per atlas). A ray whose three frames need
+/// a block of views wider than the hulls hold is drawn through the box (`impostor_hull_block`
+/// returns none), so it has no hull to check: those are counted, not among the 10^6.
+fn hull_holds_hits(stage: &Stage, atlas: &str) {
+    const RAYS: u32 = 1_000_000;
+    let words = hull_words(stage);
+    let impostor = &stage.impostor;
+    let d = &impostor.desc;
+    let grid = d.grid;
+    let bounds = frame_bounds(impostor);
+    let normals = hull_normals();
+    // Per polytope, found when a ray first needs it: the support along each normal, in radii.
+    let mut supports: std::collections::HashMap<usize, Vec<f32>> = Default::default();
+    let mut rng = Rng(11);
+    let (mut tested, mut skipped, mut hits) = (0u32, 0u32, 0u32);
+    while tested < RAYS {
+        assert!(
+            skipped < RAYS,
+            "{atlas}: {skipped} rays have no hull and only {tested} have one"
+        );
+        let level = tested % d.mips.min(3);
+        let away = loop {
+            let v = Vec3::new(rng.f(), rng.f(), rng.f()) * 2.0 - 1.0;
+            if (0.01..=1.0).contains(&v.length_squared()) {
+                break v.normalize();
+            }
+        };
+        let origin = d.center + away * d.radius * (1.5 + 30.0 * rng.f());
+        let target =
+            d.bounds_min + (d.bounds_max - d.bounds_min) * Vec3::new(rng.f(), rng.f(), rng.f());
+        let direction = (target - origin).normalize();
+        // The block the drawer takes: the cells the direction picks, and at times a larger one.
+        let cells = pick_frames(d.mapping, -direction, grid).map(|p| p.0);
+        let first = [0, 1].map(|k| cells.iter().map(|c| c[k]).min().unwrap());
+        let last = [0, 1].map(|k| cells.iter().map(|c| c[k]).max().unwrap());
+        let needed = (last[0] - first[0]).max(last[1] - first[1]) + 1;
+        if needed > 4 {
+            skipped += 1;
+            continue;
+        }
+        tested += 1;
+        let block = needed.max(2);
+        let block = block + ((rng.f() * (5 - block) as f32) as u32).min(4 - block);
+        let random = [rng.f(), rng.f(), rng.f(), rng.f()];
+        let Some(hit) = sample(
+            impostor,
+            &bounds,
+            level,
+            Reconstruction::Stochastic,
+            origin,
+            direction,
+            random,
+        ) else {
+            continue;
+        };
+        hits += 1;
+        let corner = first.map(|c| c.min(grid - block));
+        let slot = ((level * 3 + block - 2) * grid * grid + corner[1] * grid + corner[0]) as usize;
+        let at = 1 + slot * 145;
+        let count = words[at] as usize;
+        assert!(
+            count > 0 && count <= 48,
+            "{atlas}: level {level}, block {block} at {corner:?} holds {count} vertices and was hit"
+        );
+        let support = supports.entry(slot).or_insert_with(|| {
+            let vertices: Vec<Vec3> = words[at + 1..at + 1 + 3 * count]
+                .chunks_exact(3)
+                .map(|v| {
+                    (Vec3::from_array([v[0], v[1], v[2]].map(f32::from_bits)) - d.center) / d.radius
+                })
+                .collect();
+            normals
+                .iter()
+                .map(|n| vertices.iter().map(|v| n.dot(*v)).fold(f32::MIN, f32::max))
+                .collect()
+        });
+        let point = (origin + direction * hit.t - d.center) / d.radius;
+        for (normal, &support) in normals.iter().zip(support.iter()) {
+            assert!(
+                normal.dot(point) <= support,
+                "{atlas}: level {level}, block {block} at {corner:?}: the hit {point} is {} radii outside the \
+                 hull along {normal}",
+                normal.dot(point) - support,
+            );
+        }
+    }
+    eprintln!(
+        "{atlas}: {hits} of {tested} rays hit, all inside their hulls; {skipped} skipped (no hull)"
+    );
+    assert!(
+        hits > RAYS / 50,
+        "{atlas}: only {hits} of {tested} rays hit"
+    );
 }
 
 #[test]

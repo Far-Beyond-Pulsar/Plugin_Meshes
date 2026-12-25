@@ -45,6 +45,9 @@ use helio_mesh_api::{ObjectBatchFrameData, OBJECT_BATCH, TRACED_SLOTS};
 use crate::pass::{lock, SharedDraws, DRAWS};
 use crate::{GpuImpostorDesc, ImpostorRuntime, PROXY_WGSL, VIEWS_WGSL};
 
+mod map;
+pub use map::*;
+
 /// Debug view: the traced term alone.
 pub const DEBUG_TERM: u32 = 72;
 /// Debug view: casters listed in each pixel's grid cell.
@@ -156,7 +159,7 @@ pub fn resolve_source() -> &'static str {
 }
 
 /// The snippets the traced shaders opt into.
-pub fn traced_snippets() -> [helio_core::shader::ShaderSnippet; 10] {
+pub fn traced_snippets() -> [helio_core::shader::ShaderSnippet; 11] {
     [
         helio_frame_api::sampling::HASH_SNIPPET,
         helio_frame_api::rays::stream::SNIPPET,
@@ -168,6 +171,7 @@ pub fn traced_snippets() -> [helio_core::shader::ShaderSnippet; 10] {
         helio_light_api::LIGHT_LIST_SNIPPET,
         helio_light_api::SHADOW_ATLAS_SNIPPET,
         helio_light_api::SHADOW_LOOKUP_SNIPPET,
+        helio_light_api::COARSE_SUN_FRAME_SNIPPET,
     ]
 }
 
@@ -185,6 +189,7 @@ pub fn make_all(
 ) -> std::result::Result<(), String> {
     try_make(device, GridBuilder::new)?;
     try_make(device, TraceKit::new)?;
+    try_make(device, CoarseSunBuilder::new)?;
     try_make(device, |device| DebugKit::new(device, target))?;
     Ok(())
 }
@@ -213,6 +218,12 @@ impl Traced {
     pub(crate) fn casters_traced(&self, runtime: &ImpostorRuntime) -> bool {
         self.culls.store(true, Ordering::Relaxed);
         runtime.traced_shadows() && self.available.load(Ordering::Relaxed)
+    }
+
+    /// Whether the frame's shadow culls leave the traced casters out of the
+    /// sun's faces, as [`Self::casters_traced`] answers, without asking.
+    fn casters_left_out(&self) -> bool {
+        self.culls.load(Ordering::Relaxed) && self.available.load(Ordering::Relaxed)
     }
 
     pub(crate) fn sun(&self) -> Option<wgpu::Buffer> {
@@ -348,6 +359,68 @@ fn compute(
             cache: None,
         },
     )
+}
+
+/// Group 0 of `traced_core.wgsl`: the grid, the instances it names and the
+/// atlases' depths.
+fn core_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    use Bind::{Depths, Read, Sampler};
+    layout(
+        device,
+        "Impostor Trace Core",
+        &[Read, Read, Read, Read, Read, Read, Read, Depths, Sampler],
+    )
+}
+
+/// [`core_layout`]'s group. `key` is the grid's frame, cells, references and
+/// casters, the instances, the coordinate spaces and the atlas descriptions;
+/// `depths` the depth view of each slot (`None`: nothing resident).
+fn core_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    key: &[wgpu::Buffer; 7],
+    no_atlas: &wgpu::TextureView,
+    sampler: &wgpu::Sampler,
+    depths: &dyn Fn(u32) -> Option<wgpu::TextureView>,
+) -> wgpu::BindGroup {
+    let views: Vec<wgpu::TextureView> = (0..TRACED_SLOTS)
+        .map(|slot| depths(slot).unwrap_or_else(|| no_atlas.clone()))
+        .collect();
+    let views: Vec<&wgpu::TextureView> = views.iter().collect();
+    let mut resources: Vec<_> = key.iter().map(|b| b.as_entire_binding()).collect();
+    resources.push(wgpu::BindingResource::TextureViewArray(&views));
+    resources.push(wgpu::BindingResource::Sampler(sampler));
+    group(device, layout, resources)
+}
+
+fn atlas_sampler(device: &wgpu::Device) -> wgpu::Sampler {
+    device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("Impostor Trace"),
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        ..Default::default()
+    })
+}
+
+/// A 1x1 texture no atlas slot holds.
+fn atlas_stand_in(device: &wgpu::Device) -> wgpu::TextureView {
+    device
+        .create_texture(&wgpu::TextureDescriptor {
+            label: Some("Impostor Trace No Atlas"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        })
+        .create_view(&Default::default())
 }
 
 fn group(
@@ -1092,15 +1165,8 @@ struct TraceKit {
 
 impl TraceKit {
     fn new(device: &wgpu::Device) -> Self {
-        use Bind::{
-            Depth, Depths, Float, FloatArray, Read, Sampler, Storage, StorageArray, Uint, Uniform,
-            Write,
-        };
-        let core_layout = layout(
-            device,
-            "Impostor Trace Core",
-            &[Read, Read, Read, Read, Read, Read, Read, Depths, Sampler],
-        );
+        use Bind::{Depth, Float, FloatArray, Read, Storage, StorageArray, Uint, Uniform, Write};
+        let core_layout = core_layout(device);
         let screen_layout = layout(
             device,
             "Impostor Trace Screen",
@@ -1147,38 +1213,14 @@ impl TraceKit {
         );
         let resolve = compute(device, &module, &[&resolve_layout], "resolve");
         let uniform = wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST;
-        let stand_in = |label, format| {
-            device
-                .create_texture(&wgpu::TextureDescriptor {
-                    label: Some(label),
-                    size: wgpu::Extent3d {
-                        width: 1,
-                        height: 1,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                    texture_binding_view_dimension: None,
-                })
-                .create_view(&Default::default())
-        };
         Self {
             core_layout,
             screen_layout,
             resolve_layout,
             trace,
             resolve,
-            sampler: device.create_sampler(&wgpu::SamplerDescriptor {
-                label: Some("Impostor Trace"),
-                mag_filter: wgpu::FilterMode::Linear,
-                min_filter: wgpu::FilterMode::Linear,
-                ..Default::default()
-            }),
-            no_atlas: stand_in("Impostor Trace No Atlas", wgpu::TextureFormat::Rgba8Unorm),
+            sampler: atlas_sampler(device),
+            no_atlas: atlas_stand_in(device),
             no_matrices: buffer(
                 device,
                 "Impostor Trace No Shadow Matrices",
@@ -1227,7 +1269,7 @@ pub struct TracePass {
     runtime: ImpostorRuntime,
     traced: SharedTraced,
     kit: Lazy<TraceKit>,
-    core: Option<(u64, [wgpu::Buffer; 6], wgpu::BindGroup)>,
+    core: Option<(u64, [wgpu::Buffer; 7], wgpu::BindGroup)>,
     images: Option<Images>,
     /// [`DIRECTIONAL_VISIBILITY_LIGHTS`] naming the sun, for this pass's
     /// layer.
@@ -1392,6 +1434,7 @@ impl RenderPass for TracePass {
             &grid.trees,
             &batch.instances,
             &coords,
+            &grid.descs,
         ]
         .map(wgpu::Buffer::clone);
         if self
@@ -1399,20 +1442,18 @@ impl RenderPass for TracePass {
             .as_ref()
             .is_none_or(|(held, buffers, _)| *held != revision || *buffers != key)
         {
-            let views: Vec<wgpu::TextureView> = (0..TRACED_SLOTS)
-                .map(|slot| {
-                    draws.atlas(slot).map_or_else(
-                        || kit.no_atlas.clone(),
-                        |atlas| atlas.textures()[1].create_view(&Default::default()),
-                    )
-                })
-                .collect();
-            let views: Vec<&wgpu::TextureView> = views.iter().collect();
-            let mut resources: Vec<_> = key.iter().map(|b| b.as_entire_binding()).collect();
-            resources.push(grid.descs.as_entire_binding());
-            resources.push(wgpu::BindingResource::TextureViewArray(&views));
-            resources.push(wgpu::BindingResource::Sampler(&kit.sampler));
-            let bound = group(ctx.device, &kit.core_layout, resources);
+            let bound = core_group(
+                ctx.device,
+                &kit.core_layout,
+                &key,
+                &kit.no_atlas,
+                &kit.sampler,
+                &|slot| {
+                    draws
+                        .atlas(slot)
+                        .map(|atlas| atlas.textures()[1].create_view(&Default::default()))
+                },
+            );
             self.core = Some((revision, key, bound));
         }
         drop(draws);
@@ -1832,6 +1873,12 @@ mod reach_tests {
         assert!(source.contains(&format!("const GRID_SIDE: u32 = {GRID_SIDE}u;")));
         assert!(source.contains(&format!("const GRID_SNAP: f32 = {GRID_SNAP_CELLS:.1};")));
         assert!(source.contains("let cell = bitcast<f32>(params.cascades.y);"));
+    }
+
+    #[test]
+    fn the_coarse_map_s_snap_is_its_shader_s() {
+        let snap = super::MAP_SNAP_TEXELS;
+        assert!(super::map_source().contains(&format!("const MAP_SNAP: f32 = {snap:.1};")));
     }
 
     #[test]

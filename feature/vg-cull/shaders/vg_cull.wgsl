@@ -71,6 +71,12 @@ struct CullParams {
     // `sw_edge_px` of cut-out and two-sided surfaces: their software kernel
     // reads the material for every pixel.
     sw_edge_masked_px: f32,
+    // Hysteresis of the cut: a group refined last frame holds down to
+    // `tau * tau_hold` (1: none).
+    tau_hold: f32,
+    pad_a: u32,
+    pad_b: u32,
+    pad_c: u32,
 }
 
 struct PhaseParams {
@@ -921,7 +927,7 @@ fn tile_flush(s: u32) {
 // decision (the group's own clusters, and the finer clusters it was made from)
 // evaluate this with identical inputs, so the cut has neither holes nor
 // overlaps. Hysteresis: a group refined last frame stays refined until `px`
-// drops below `tau * VGC_TAU_HOLD`, so `px <= tau` still holds for every drawn
+// drops below `tau * params.tau_hold`, so `px <= tau` still holds for every drawn
 // group and only the finer side is ever held.
 // `inst` is the instance's identity (`InstCtx::key`).
 fn group_refines(inst: u32, sph: vec4<f32>, err: f32, px: f32, tau: f32) -> bool {
@@ -929,7 +935,7 @@ fn group_refines(inst: u32, sph: vec4<f32>, err: f32, px: f32, tau: f32) -> bool
     if !(err > 0.0) { return false; }
     // Below the hold threshold both histories choose coarse. No hash lookup
     // or mark is necessary; only decisions inside the band depend on history.
-    if !(px > tau * VGC_TAU_HOLD) { return false; }
+    if !(px > tau * params.tau_hold) { return false; }
     var h = vg_hash(inst, bitcast<u32>(err));
     h = vg_hash(h, bitcast<u32>(sph.x));
     h = vg_hash(h, bitcast<u32>(sph.y));
@@ -1165,7 +1171,7 @@ fn try_cluster(inst: u32, cs: u32, ic: InstCtx) {
         // unscaled hold threshold neither the refine decision nor the prefetch
         // test can depend on it: the footprint is not computed there.
         var scale_s = 1.0;
-        if s_px > ic.tau * VGC_TAU_HOLD || s_px * params.prefetch_k > ic.tau {
+        if s_px > ic.tau * params.tau_hold || s_px * params.prefetch_k > ic.tau {
             scale_s = tile_scale(cw, rw);
         }
         let tau_s = ic.tau * scale_s;
@@ -1268,7 +1274,7 @@ fn parent_refines(c: VgCluster, ic: InstCtx) -> bool {
     let prw = c.parent_sphere.w * ic.scale;
     let p_px = proj_err(c.parent_error * (ic.err_scale * ic.scale), pw, prw);
     var scale_p = 1.0;
-    if p_px > ic.tau * VGC_TAU_HOLD { scale_p = tile_scale(pw, prw); }
+    if p_px > ic.tau * params.tau_hold { scale_p = tile_scale(pw, prw); }
     return group_refines(ic.key, c.parent_sphere, c.parent_error, p_px, ic.tau * scale_p);
 }
 
@@ -1434,7 +1440,7 @@ fn root_leaf_ok(inst_ctx: InstCtx, leaf1: u32) -> bool {
     for (var i = 0u; i < count; i++) {
         let c = vg_load_cluster(slot, first + i);
         let cw = (inst_ctx.m * vec4<f32>(c.sphere.xyz, 1.0)).xyz;
-        if proj_err(c.self_error * k, cw, c.sphere.w * inst_ctx.scale) > inst_ctx.tau * VGC_TAU_HOLD { return false; }
+        if proj_err(c.self_error * k, cw, c.sphere.w * inst_ctx.scale) > inst_ctx.tau * params.tau_hold { return false; }
     }
     return true;
 }
@@ -1638,7 +1644,7 @@ fn job_asset_item(job: vec2<u32>) {
     let mpe_px = proj_err(mpe * ic.err_scale * ic.scale, cw, rw);
     // `tile_scale_min` is >= 1: at the unscaled threshold the node is pruned
     // whatever the valve says, so the footprint is only read above it.
-    let hold_px = ic.tau * VGC_TAU_HOLD;
+    let hold_px = ic.tau * params.tau_hold;
     let forced = forced_level_of(ic.flags) != 0u;
     if !forced && (mpe_px <= hold_px || mpe_px <= hold_px * tile_scale_min(cw, rw)) {
         stat_add(VGC_STAT_CULLED_SSE);

@@ -336,6 +336,7 @@ pub fn object_words_wgsl(name: &str, words_per_row: u32, objects: &str, publishe
 }
 
 pub mod composed;
+pub mod crown;
 pub mod debug_view;
 pub mod parts;
 pub mod report;

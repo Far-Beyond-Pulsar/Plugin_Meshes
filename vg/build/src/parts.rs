@@ -1,11 +1,6 @@
-//! Smart parts: leaf-like pieces of a foliage mesh grouped into a few instanced prototypes.
-//!
-//! Cook side only (CPU, deterministic). The result is an optional blob beside the `.vgeo`
-//! (the `.vgeo` bytes are unchanged): the prototypes, one similarity transform per instance, and a
-//! `.vgeo` of the remainder (trunk, branches and every piece that matched no prototype closely
-//! enough). The runtime decides whether to draw it (`smart_parts` on a foliage volume, only with
-//! virtual geometry on): for views where a leaf is a few pixels it draws the remainder's cut plus
-//! the instances; closer than that it draws the original `.vgeo`. See `.agents/VG_SHAPE_FIDELITY.md`.
+//! Grouping of a foliage mesh's repeated leaf-like pieces into a few prototypes and one transform
+//! per copy. CPU only and deterministic. What the plant cook derives an instanced source from
+//! (`helio_clade_build::source::from_mesh`).
 //!
 //! Grouping: pieces are connected components (by exact vertex position). A piece is leaf-like when
 //! it is small against the mesh, has few triangles and is thin (flat card or needle). Leaf-like
@@ -16,17 +11,10 @@
 //! size, uvs must be identical and normals within 25 degrees after the relative rotation. The first
 //! piece of a class that fits becomes its prototype (greedy leader clustering); a class with fewer
 //! than `min_instances` members stays in the remainder.
-//!
-//! Coverage as density thins: instance `i` has a stable `rank` (a hash of its index). At density
-//! `d` in (0, 1] an instance is drawn when `rank / 2^32 < d` and is scaled by `1 / sqrt(d)` about
-//! its own centre, so the covered area is kept (a leaf is a surface: area goes with scale squared).
 
 use crate::math::*;
-use crate::mesh::{BuildError, MeshInput};
-use crate::pack::BuildOptions;
+use crate::mesh::MeshInput;
 use std::collections::HashMap;
-
-use helio_vg_format::parts::{quat_rotate, rank_of, Instance, ProtoLod, PARTS_MAGIC, PARTS_VERSION};
 
 fn splitmix(mut x: u64) -> u64 {
     x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -35,6 +23,11 @@ fn splitmix(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
+fn quat_rotate(q: [f32; 4], v: V3) -> V3 {
+    let u = [q[0], q[1], q[2]];
+    let t = scale(cross(u, v), 2.0);
+    add(add(v, scale(t, q[3])), cross(u, t))
+}
 
 #[derive(Clone, Debug)]
 pub struct PartsOptions {
@@ -47,8 +40,7 @@ pub struct PartsOptions {
     /// of their own per leaf there (a pivot, a lightmap place), and then no two leaves are alike.
     pub match_uv1: bool,
     /// A piece no rotation and uniform scale takes its prototype onto may be fitted by an affine
-    /// map (leaves scaled apart in length and width, or sheared as they were bent). Only
-    /// [`Grouping::placement`] holds such a map: the parts blob has no room for it.
+    /// map (leaves scaled apart in length and width, or sheared as they were bent).
     pub affine: bool,
     /// Largest angle between an instance's normals and its prototype's rotated normals (radians).
     pub normal_tolerance: f32,
@@ -65,19 +57,8 @@ pub struct PartsOptions {
     pub patch_angle: f32,
     /// A patch needs at least this many triangles to be a leaf candidate.
     pub patch_min_tris: usize,
-    /// Weight (0..1) of the outward position in the thinning order: 0 keeps the order random,
-    /// 1 keeps the outermost leaves first so a thinned crown keeps its silhouette.
-    pub silhouette_bias: f32,
     /// A prototype needs at least this many instances.
     pub min_instances: usize,
-    /// Parts are drawn when a leaf is at most this many pixels (stored for the runtime).
-    pub parts_leaf_px: f32,
-    /// Density thinning stops making leaves smaller than this many pixels (stored for the runtime).
-    pub min_leaf_px: f32,
-    /// A prototype level is used when its error projects to at most this many pixels (stored for the runtime).
-    pub lod_tau_px: f32,
-    /// Survivors are enlarged by at most this factor (the density floor is `1 / max_boost^2`).
-    pub max_boost: f32,
 }
 
 /// The most an affine fit may stretch a prototype more one way than another: a level's error and a
@@ -107,15 +88,10 @@ impl Default for PartsOptions {
             max_leaf_tris: 512,
             max_leaf_size_frac: 0.25,
             max_flatness: 0.35,
-            silhouette_bias: 0.0,
             segment_fused: false,
             patch_angle: 35f32.to_radians(),
             patch_min_tris: 2,
             min_instances: 3,
-            parts_leaf_px: 6.0,
-            min_leaf_px: 1.5,
-            max_boost: 2.0,
-            lod_tau_px: 0.35,
         }
     }
 }
@@ -644,6 +620,12 @@ fn fit(p: &Parts, member: &Part, leader: &Part, o: &PartsOptions) -> Option<Plac
     lands(p, member, leader, &free, o).then_some(Placement { affine: Some(free), ..similar })
 }
 
+/// One copy of a prototype.
+#[derive(Clone, Copy, Debug)]
+pub struct Instance {
+    pub proto: u32,
+}
+
 /// The grouping: prototypes (each the triangles of the piece that leads it, where the mesh has them), instances
 /// (every member of every prototype, the leading piece included) and the triangles left in the remainder.
 pub struct Grouping {
@@ -749,33 +731,22 @@ pub fn group_parts(mesh: &MeshInput, o: &PartsOptions) -> Grouping {
     let mut instances = Vec::new();
     let mut placements = Vec::new();
     let mut sizes: Vec<f32> = Vec::new();
-    let mut centres: Vec<V3> = Vec::new();
     for (pi, (l, list)) in proto_members.iter().enumerate() {
         let leader = &leaves[*l];
         protos.push(leader.tris.clone());
         stats.prototype_tris += leader.tris.len();
         for (m, pl) in list {
             let member = &leaves[*m];
-            let idx = instances.len() as u32;
             placements.push(pl.rows());
             stats.affine += usize::from(pl.affine.is_some());
-            instances.push(Instance {
-                proto: pi as u32,
-                quat: pl.quat,
-                scale: pl.scale,
-                translation: pl.translation,
-                rank: rank_of(idx),
-                source_tris: member.tris.len() as u32,
-            });
+            instances.push(Instance { proto: pi as u32 });
             stats.instanced_tris += member.tris.len();
             sizes.push(member.size);
-            centres.push(member.vcentre);
             for &t in &member.tris {
                 keep[t as usize] = false;
             }
         }
     }
-    assign_ranks(&mut instances, &centres, o.silhouette_bias);
     stats.prototypes = protos.len();
     stats.instanced = instances.len();
     sizes.sort_by(f32::total_cmp);
@@ -785,166 +756,6 @@ pub fn group_parts(mesh: &MeshInput, o: &PartsOptions) -> Grouping {
     let _ = unique_tris;
     Grouping { protos, instances, placements, remainder, stats }
 }
-
-/// Gives the instances their thinning ranks: the same set of stable hash ranks as before, handed
-/// out in the order of a priority that mixes outward position (distance from the centre in
-/// units of the bounds) with the hash, so low ranks, which survive thinning, sit on the outside.
-fn assign_ranks(instances: &mut [Instance], centres: &[V3], bias: f32) {
-    let n = instances.len();
-    if n < 2 || bias <= 0.0 {
-        return;
-    }
-    let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
-    for c in centres {
-        for k in 0..3 {
-            lo[k] = lo[k].min(c[k]);
-            hi[k] = hi[k].max(c[k]);
-        }
-    }
-    let out: Vec<f32> = centres
-        .iter()
-        .map(|c| {
-            (0..3)
-                .map(|k| {
-                    let h = ((hi[k] - lo[k]) * 0.5).max(1e-9);
-                    let d = (c[k] - (hi[k] + lo[k]) * 0.5) / h;
-                    d * d
-                })
-                .sum::<f32>()
-                .sqrt()
-        })
-        .collect();
-    let mut by_out: Vec<usize> = (0..n).collect();
-    by_out.sort_by(|&a, &b| out[b].total_cmp(&out[a]));
-    let mut frac_out = vec![0.0f32; n];
-    for (r, &i) in by_out.iter().enumerate() {
-        frac_out[i] = r as f32 / n as f32;
-    }
-    let bias = bias.clamp(0.0, 1.0);
-    let prio: Vec<f32> = (0..n)
-        .map(|i| bias * frac_out[i] + (1.0 - bias) * (instances[i].rank as f64 / 4294967296.0) as f32)
-        .collect();
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|&a, &b| prio[a].total_cmp(&prio[b]).then(a.cmp(&b)));
-    let mut ranks: Vec<u32> = instances.iter().map(|i| i.rank).collect();
-    ranks.sort_unstable();
-    for (k, &i) in order.iter().enumerate() {
-        instances[i].rank = ranks[k];
-    }
-}
-
-fn compact(p: &Parts, tris: &[u32]) -> (Vec<[f32; 3]>, Vec<u8>, Vec<u32>, Vec<u32>) {
-    let mut slot: HashMap<u32, u32> = HashMap::new();
-    let (mut pos, mut attr, mut idx, mut mat) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    for &t in tris {
-        for v in p.tri(t) {
-            let s = *slot.entry(v).or_insert_with(|| {
-                pos.push(p.pos(v));
-                attr.extend_from_slice(p.attr(v));
-                pos.len() as u32 - 1
-            });
-            idx.push(s);
-        }
-        mat.push(p.material(t));
-    }
-    (pos, attr, idx, mat)
-}
-
-/// The parts blob (header, prototypes, instances, the remainder's `.vgeo`), `None` when nothing
-/// groups.
-pub fn build_parts(mesh: &MeshInput, opts: &BuildOptions, o: &PartsOptions) -> Result<Option<(Vec<u8>, PartsStats)>, BuildError> {
-    let g = group_parts(mesh, &PartsOptions { affine: false, ..o.clone() });
-    if g.instances.is_empty() {
-        return Ok(None);
-    }
-    let p = Parts { mesh, stride: mesh.attribute_stride };
-    let (rpos, rattr, ridx, rmat) = compact(&p, &g.remainder);
-    let remainder_bytes = if ridx.is_empty() {
-        Vec::new()
-    } else {
-        crate::build_vgeo(
-            &MeshInput { positions: &rpos, attributes: &rattr, attribute_stride: mesh.attribute_stride, indices: &ridx, tri_material: &rmat },
-            opts,
-        )?
-    };
-    let mut out = Vec::new();
-    let w32 = |o: &mut Vec<u8>, v: u32| o.extend_from_slice(&v.to_le_bytes());
-    let wf = |o: &mut Vec<u8>, v: f32| o.extend_from_slice(&v.to_le_bytes());
-    out.extend_from_slice(&PARTS_MAGIC);
-    w32(&mut out, PARTS_VERSION);
-    w32(&mut out, mesh.attribute_stride as u32);
-    wf(&mut out, o.tolerance);
-    wf(&mut out, g.stats.median_leaf_size);
-    wf(&mut out, o.min_leaf_px);
-    wf(&mut out, o.parts_leaf_px);
-    wf(&mut out, o.max_boost);
-    wf(&mut out, o.lod_tau_px);
-    w32(&mut out, g.protos.len() as u32);
-    w32(&mut out, g.instances.len() as u32);
-    w32(&mut out, remainder_bytes.len() as u32);
-    for tris in &g.protos {
-        let (pos, attr, idx, mat) = compact(&p, tris);
-        let lods = proto_lods(&pos, &idx, &mat);
-        w32(&mut out, pos.len() as u32);
-        w32(&mut out, lods.len() as u32);
-        for q in &pos {
-            for c in q {
-                wf(&mut out, *c);
-            }
-        }
-        out.extend_from_slice(&attr);
-        for l in &lods {
-            w32(&mut out, (l.indices.len() / 3) as u32);
-            wf(&mut out, l.error);
-            wf(&mut out, l.grow);
-            for i in &l.indices {
-                w32(&mut out, *i);
-            }
-            for m in &l.tri_material {
-                w32(&mut out, *m);
-            }
-        }
-    }
-    for i in &g.instances {
-        w32(&mut out, i.proto);
-        for c in i.quat {
-            wf(&mut out, c);
-        }
-        wf(&mut out, i.scale);
-        for c in i.translation {
-            wf(&mut out, c);
-        }
-        w32(&mut out, i.rank);
-        w32(&mut out, i.source_tris);
-    }
-    out.extend_from_slice(&remainder_bytes);
-    Ok(Some((out, g.stats)))
-}
-
-/// Levels of a prototype: halving triangle counts down to 2, material kept only when uniform.
-fn proto_lods(pos: &[[f32; 3]], idx: &[u32], mat: &[u32]) -> Vec<ProtoLod> {
-    let area = |ix: &[u32]| -> f32 { ix.chunks_exact(3).map(|t| tri_area(pos[t[0] as usize], pos[t[1] as usize], pos[t[2] as usize])).sum() };
-    let a0 = area(idx);
-    let mut lods = vec![ProtoLod { error: 0.0, grow: 1.0, indices: idx.to_vec(), tri_material: mat.to_vec() }];
-    if mat.iter().any(|&m| m != mat[0]) {
-        return lods;
-    }
-    let Ok(adapter) = meshopt::VertexDataAdapter::new(bytemuck::cast_slice(pos), 12, 0) else { return lods };
-    let mut target = idx.len() / 3 / 2;
-    while target >= 2 {
-        let mut err = 0.0f32;
-        let out = meshopt::simplify(idx, &adapter, target * 3, f32::MAX, meshopt::SimplifyOptions::ErrorAbsolute, Some(&mut err));
-        let n = out.len() / 3;
-        if n == 0 || n >= lods.last().unwrap().indices.len() / 3 {
-            break;
-        }
-        let grow = (a0 / area(&out).max(1e-20)).sqrt().clamp(1.0, 4.0);
-        lods.push(ProtoLod { error: err, grow, indices: out, tri_material: vec![mat[0]; n] });
-        target /= 2;
-    }
-    lods
-}
-
 
 #[cfg(test)]
 mod tests {
