@@ -18,6 +18,8 @@ pub const EMISSIVE_STRENGTH: &str = "emissive_strength";
 /// their placements. The model conversion reads it
 /// (`helio_asset_compat::LoadConfig`).
 pub use helio_asset_compat::KEEP_INSTANCES;
+/// The option key for [`Settings::plant`].
+pub const PLANT: &str = "plant";
 
 const SPECULAR_CHOICES: [&str; 2] = ["ignore", "occlusion_roughness_metallic"];
 const NORMAL_CHOICES: [&str; 2] = ["opengl", "directx"];
@@ -110,6 +112,15 @@ pub fn fields(ext: &str) -> Vec<ImportField> {
             "Writes a repeated mesh once, with a .meshinstances file of where it goes, instead of \
              a copy for each. An Instanced Mesh component draws them. Has no effect with Combine \
              meshes.",
+            off(),
+        );
+        add(
+            group,
+            PLANT,
+            "Plant",
+            "Makes one mesh of the whole file and, beside it, the plant source (.plantsrc) of its \
+             repeated meshes, which is cooked into its Clade. Keeps the instances whatever \"Keep \
+             instances\" and \"Combine meshes\" say.",
             off(),
         );
     }
@@ -209,6 +220,9 @@ pub struct Settings {
     pub normals_green_down: bool,
     pub emissive_strength: f32,
     pub keep_instances: bool,
+    /// Whether a USD source is a plant: its mesh is written whole, with the
+    /// instanced plant source beside it ([`super::plant`]).
+    pub plant: bool,
 }
 
 impl Default for Settings {
@@ -219,6 +233,7 @@ impl Default for Settings {
             normals_green_down: false,
             emissive_strength: 1.0,
             keep_instances: false,
+            plant: false,
         }
     }
 }
@@ -237,6 +252,11 @@ impl Settings {
                 .map_or(1.0, |value| value.max(0.0) as f32),
             keep_instances: options
                 .get(KEEP_INSTANCES)
+                .and_then(|value| value.downcast_ref::<bool>())
+                .copied()
+                .unwrap_or(false),
+            plant: options
+                .get(PLANT)
                 .and_then(|value| value.downcast_ref::<bool>())
                 .copied()
                 .unwrap_or(false),
@@ -290,6 +310,7 @@ mod tests {
         options.insert(NORMAL_GREEN.into(), Box::new(1u64));
         options.insert(EMISSIVE_STRENGTH.into(), Box::new(4i64));
         options.insert(KEEP_INSTANCES.into(), Box::new(true));
+        options.insert(PLANT.into(), Box::new(true));
         assert_eq!(
             Settings::read(&options),
             Settings {
@@ -298,6 +319,7 @@ mod tests {
                 normals_green_down: true,
                 emissive_strength: 4.0,
                 keep_instances: true,
+                plant: true,
             }
         );
     }
