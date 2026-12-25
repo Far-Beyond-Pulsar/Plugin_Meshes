@@ -646,6 +646,7 @@ impl Rays {
                 rays: &self.buffers.rays,
                 hits: &self.buffers.hits,
                 surfaces: self.buffers.surfaces.as_ref(),
+                origins: self.buffers.origins.as_ref(),
             },
             Some(scene.rays()),
             Some(materials.bindings(&views)),
