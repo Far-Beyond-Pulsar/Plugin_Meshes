@@ -29,7 +29,8 @@
 //! count u32, part count u32, parts (48 B each), `.vgeo` length u64 and bytes; the proxy: present
 //! u32 (0 or 1), then when present its content id (2 u64), triangles u64, error f32, pixels f32,
 //! crown sky plane 4 f32, `.vgeo` length u64 and bytes; the mean look: 64 B in the layout of
-//! `helio_mesh_api::ImpostorMeanRow`, then [`MEAN_PROFILE_BANDS`] f32; for a plant cooked with an
+//! `helio_mesh_api::ImpostorMeanRow`, then [`MEAN_PROFILE_BANDS`] f32; the triangles drawn at the
+//! hand-over, when counted: the tag `HAND` and an f64; for a plant cooked with an
 //! edit layer, the layer block: per section override its material and section u32, the override
 //! count u32, the cook's options hash u64 and the tag `LAYR`; FNV-1a 64 of everything
 //! before. A game reads it; only the editor and packaging write it.
@@ -131,12 +132,18 @@ pub struct ComposedPlant {
     /// The plant's proxy, when its cook made one.
     pub proxy: Option<PlantProxy>,
     pub mean_look: MeanLook,
+    /// Triangles the plant draws at its hand-over (`helio_clade_build::plant_tuning::hand_over_of`),
+    /// counted by its cook so that a scan need not; `None`: not counted.
+    pub hand_over: Option<f64>,
 }
 
 const MAGIC: [u8; 4] = *b"CLVG";
 /// Ends the layer block, which only a plant cooked with an edit layer has: a file without one is
 /// byte for byte what it was, so no stored plant is stale for it.
 const LAYER_TAG: [u8; 4] = *b"LAYR";
+/// Starts the hand-over count, after the mean look. A file without one is read as it was, so it is
+/// no new version. No layer block starts with these bytes (its first word is a material or a count).
+const HAND_TAG: [u8; 4] = *b"HAND";
 /// 2: prototypes' clusters bundle several parts (`helio_vg_build::build_part_chains`,
 /// `GpuCluster::FLAG_PARTS`) and the part rows are in the asset's order. 3: prototype root counts,
 /// placement bounds and errors, the plant proxy and the mean look. 4: clusters are filled in the
@@ -214,6 +221,10 @@ impl ComposedPlant {
         out.extend_from_slice(bytemuck::bytes_of(&self.mean_look.mean));
         for &x in &self.mean_look.profile {
             f32_(&mut out, x);
+        }
+        if let Some(triangles) = self.hand_over {
+            out.extend_from_slice(&HAND_TAG);
+            u64_(&mut out, triangles.to_bits());
         }
         if self.options_hash != 0 || !self.section_overrides.is_empty() {
             for &(material, section) in &self.section_overrides {
@@ -327,6 +338,12 @@ impl ComposedPlant {
         for x in &mut profile {
             *x = r.f32()?;
         }
+        let hand_over = if r.bytes[r.at..].starts_with(&HAND_TAG) {
+            r.take(HAND_TAG.len())?;
+            Some(f64::from_bits(r.u64()?))
+        } else {
+            None
+        };
         let mut options_hash = 0;
         let mut section_overrides = Vec::new();
         if r.at != r.bytes.len() {
@@ -354,6 +371,7 @@ impl ComposedPlant {
             placements: placement_rows,
             proxy,
             mean_look: MeanLook { mean, profile },
+            hand_over,
         })
     }
 }
@@ -417,6 +435,7 @@ mod tests {
                 mean: ImpostorMeanRow { albedo: [0.1, 0.3, 0.05, 0.8], normal: [0.0, 0.6, 0.0, 0.7], surface: [0.4, 0.8, 0.0, 0.25], views: [0; 4] },
                 profile: [0.1, 0.2, 0.6, 0.9, 1.0, 0.9, 0.5, 0.2],
             },
+            hand_over: None,
         }
     }
 
@@ -451,6 +470,26 @@ mod tests {
         // A role-only layer: the key, no overrides.
         layered.section_overrides.clear();
         assert_eq!(ComposedPlant::decode(&layered.encode()).unwrap(), layered);
+    }
+
+    /// The hand-over count travels in the file, with or without a layer block; a file without it
+    /// is as it was.
+    #[test]
+    fn a_hand_over_count_is_stored_beside_the_layer_block() {
+        let plain = plant().encode();
+        let mut counted = plant();
+        counted.hand_over = Some(364_000.5);
+        let bytes = counted.encode();
+        assert_eq!(bytes.len(), plain.len() + 4 + 8);
+        assert_eq!(ComposedPlant::decode(&bytes).unwrap(), counted);
+        counted.options_hash = 0x1234_5678_9abc_def0;
+        counted.section_overrides = vec![(0, 2)];
+        let bytes = counted.encode();
+        assert_eq!(ComposedPlant::decode(&bytes).unwrap(), counted);
+        assert_eq!(
+            ComposedPlant::peek_options_hash(&bytes),
+            counted.options_hash
+        );
     }
 
     /// A plant whose cook made no proxy and no mean look (every cook before the hierarchy above a

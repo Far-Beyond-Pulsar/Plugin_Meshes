@@ -11,6 +11,9 @@
 //!            proxy and mean look ([`crate::clade_vg_cook`]) -> `<name>.cladevg`
 //!   gate     where that hierarchy fell short (a prototype left with many root clusters, no proxy
 //!            within the floor, no mean look): an error finding a failure, source `Clade cook#<path>`
+//!   budget   a plant drawing more than `plant_tuning::BUDGET` triangles at its hand-over: a warning
+//!            in the same source (it only reports; the plant is saved and drawn as cooked). The count
+//!            is kept in the `.cladevg`, so a scan of a current plant reads it and counts nothing
 //! ```
 //!
 //! There is no fallback to the full mesh. Nothing that failed a gate is in the composed plant, so
@@ -26,6 +29,7 @@ use std::path::Path;
 use asset_preparation::{Job, TaskContext};
 use helio_clade_build::cook::{cook_layered, CookOptions, COOK_REVISION, OPTIONS_HASH};
 use helio_clade_build::layer::{self, Layer};
+use helio_clade_build::plant_tuning::{BUDGET, hand_over_of};
 use helio_clade_build::report::{HierarchyReport, PrototypeHierarchy, ProxyReport, ReportStamp};
 use helio_clade_format::source::{PlantSource, EXTENSION};
 
@@ -88,6 +92,16 @@ fn gate_findings(name: &str, source: &Path, failures: &[helio_clade_build::repor
         .collect()
 }
 
+/// The warning for a plant that draws `triangles` at its hand-over, when that is over [`BUDGET`].
+fn budget_finding(name: &str, source: &Path, triangles: f64) -> Option<pulsar_findings::Finding> {
+    use pulsar_findings::{Category, Finding, Severity};
+    (triangles > BUDGET).then(|| {
+        Finding::new("clade-budget", Category::Project, Severity::Warning, format!("Clade plant {name} draws {triangles:.0} triangles at its hand-over, over the budget of {BUDGET:.0}"))
+            .detail(format!("Mean of the hand-over views at the default thinning. Source: {}.", source.display()))
+            .subject(name.to_string())
+    })
+}
+
 /// What a stored composed plant says of its own hierarchy: each prototype's root clusters, whether
 /// it has a proxy and a mean look. The levels tried and the gate's runs are in the task log of the
 /// cook that made it, not in the file.
@@ -102,6 +116,24 @@ fn stored_hierarchy(composed: &ComposedPlant) -> HierarchyReport {
     }
 }
 
+/// The hand-over triangles of the current stored plant `composed`: what its cook kept in it. A file
+/// without the count gets it from `count` once, and is written back with it. `None`: `count` has none.
+fn stored_hand_over(
+    store: &Store,
+    composed: &mut ComposedPlant,
+    count: impl FnOnce() -> Option<f64>,
+) -> Option<f64> {
+    if composed.hand_over.is_none() {
+        composed.hand_over = Some(count()?);
+        if let Err(error) = store.composed().save(&composed.encode()) {
+            tracing::warn!(
+                "clade: the hand-over count is not kept, so the next scan counts again ({error})"
+            );
+        }
+    }
+    composed.hand_over
+}
+
 /// What the file at `asset` of `project` needs: nothing unless it is an instanced plant source
 /// whose cooked Clade is missing or out of date.
 pub fn jobs(_task: &TaskContext, project: &Path, asset: &Path) -> Result<Vec<Job>, String> {
@@ -113,9 +145,21 @@ pub fn jobs(_task: &TaskContext, project: &Path, asset: &Path) -> Result<Vec<Job
         // A current plant keeps the verdict of the cook that made it: the same findings, from
         // what the stored file holds, so a plant that fell short stays in the Problems panel
         // across editor runs until a cook of it passes.
-        if let Ok(composed) = ComposedPlant::decode(&stored) {
+        if let Ok(mut composed) = ComposedPlant::decode(&stored) {
             let name = asset.file_stem().map_or_else(String::new, |s| s.to_string_lossy().into_owned());
-            pulsar_findings::publish(&gate_source(asset), gate_findings(&name, asset, &stored_hierarchy(&composed).failures()));
+            let mut findings = gate_findings(&name, asset, &stored_hierarchy(&composed).failures());
+            // Counting needs the pieces: with no count kept and no `.clade` that reads, the gate's findings only.
+            let store = Store::of(asset, Some(project));
+            let count = || {
+                layer_of(asset)
+                    .ok()
+                    .and_then(|layer| store.load(wanted(&bytes, &layer)))
+                    .map(|plant| hand_over_of(&plant))
+            };
+            let triangles = stored_hand_over(&store, &mut composed, count);
+            findings
+                .extend(triangles.and_then(|triangles| budget_finding(&name, asset, triangles)));
+            pulsar_findings::publish(&gate_source(asset), findings);
         }
         return Ok(Vec::new());
     }
@@ -208,7 +252,13 @@ fn cook_job(project: &Path, asset: &Path, bytes: Vec<u8>, again: bool) -> Result
         if !failures.is_empty() {
             tracing::error!("clade: {} fails the fidelity gate: {}", path.display(), job.gate_failures.join("; "));
         }
-        pulsar_findings::publish(&gate_source(&path), gate_findings(&name, &path, &failures));
+        let mut findings = gate_findings(&name, &path, &failures);
+        // Over the budget is reported, not a gate failure.
+        let triangles = hand_over_of(&plant);
+        task.info(&format!("{triangles:.0} triangles at the hand-over (budget {BUDGET:.0})"));
+        findings.extend(budget_finding(&name, &path, triangles));
+        composed.hand_over = Some(triangles);
+        pulsar_findings::publish(&gate_source(&path), findings);
         let composed_bytes = composed.encode();
         let composed_saved = composed_store.save(&composed_bytes)?;
         job.key = Some(Key { cook_revision: plant.cook_revision, source_hash: plant.source_hash, options_hash: plant.options_hash });
@@ -294,6 +344,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A stored plant without the hand-over count is counted once: the count is kept in its file.
+    #[test]
+    fn a_stored_plant_is_counted_once() {
+        let dir = std::env::temp_dir().join(format!("clade_hand_over_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::of(&dir.join("plant.plantsrc"), None);
+        let mut composed = ComposedPlant::default();
+        assert_eq!(stored_hand_over(&store, &mut composed, || None), None);
+        assert!(!store.composed().beside.exists(), "nothing to keep");
+        assert_eq!(
+            stored_hand_over(&store, &mut composed, || Some(400_000.0)),
+            Some(400_000.0)
+        );
+        let mut read =
+            ComposedPlant::decode(&std::fs::read(&store.composed().beside).unwrap()).unwrap();
+        assert_eq!(
+            stored_hand_over(&store, &mut read, || panic!("counted again")),
+            Some(400_000.0)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A stored plant tells its own verdict: a prototype with many roots, no proxy and no mean look
     /// are the failures a cook of it reported, under the same keys; one that has all three passes.
     #[test]
@@ -305,6 +377,28 @@ mod tests {
         plant.proxy = Some(PlantProxy { pixels: 40.0, ..Default::default() });
         plant.mean_look.mean.albedo[3] = 0.2;
         assert!(keys(&plant).is_empty() && stored_hierarchy(&plant).passed());
+    }
+
+    /// Only a count over the budget is reported, as a warning of the plant.
+    #[test]
+    fn a_plant_over_the_hand_over_budget_is_a_warning() {
+        let source = Path::new("trees/spruce_A/spruce_A.plantsrc");
+        assert!(budget_finding("spruce_A", source, BUDGET).is_none());
+        let f = budget_finding("spruce_A", source, BUDGET + 1.0).unwrap();
+        assert_eq!(
+            (f.key.as_str(), f.category, f.severity, f.subject.as_deref()),
+            (
+                "clade-budget",
+                pulsar_findings::Category::Project,
+                pulsar_findings::Severity::Warning,
+                Some("spruce_A")
+            )
+        );
+        assert!(
+            f.title.contains("364001")
+                && f.title.contains("364000")
+                && f.detail.contains("spruce_A.plantsrc")
+        );
     }
 
     /// One findings source a plant source; each failure an error under Project with a stable key,

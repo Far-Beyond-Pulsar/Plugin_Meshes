@@ -34,8 +34,15 @@
 //!   of every comparison are drawn alike).
 //! - Deterministic: fixed views, fixed steps, sums in view order.
 
-use crate::cook::{apply, choose_at, Cooked, Role, Thinning, DEFAULT_PIXEL_ERROR};
-use crate::fidelity::{camera_for, compare, quarter_pixel_moved, render_resolved, render_temporal, within_floor, Camera, Fidelity, Image, Light, Plant};
+use crate::cook::{
+    apply, choose_at, from_asset, roles, Cooked, Role, Thinning, DEFAULT_PIXEL_ERROR,
+};
+use crate::fidelity::{
+    camera_for, compare, quarter_pixel_moved, render_resolved, render_temporal, within_floor,
+    Camera, Fidelity, Image, Light, Material, Plant,
+};
+use helio_clade_format::cooked::Clade;
+use helio_clade_format::source::MaterialRole;
 use helio_clade_format::thinning::{quantize_exponent, PlantTuning, EXPONENT_RANGE, PART_PX, TWIG_CAPS, TWIG_PX};
 use rayon::prelude::*;
 
@@ -84,6 +91,31 @@ fn covered(img: &Image) -> f64 {
     img.coverage.iter().map(|&v| v as f64).sum()
 }
 
+/// Triangles the plant draws at its hand-over with `tuning` (the mean over the 8 hand-over views,
+/// [`Thinning::DEFAULT`], [`DEFAULT_PIXEL_ERROR`], frame 0): what [`BUDGET`] bounds.
+/// `cooked.plant` is ignored.
+pub fn hand_over_triangles(pieces: &Plant, cooked: &Cooked, roles: &[Role], tuning: PlantTuning) -> f64 {
+    let t: Vec<u64> = views(pieces)
+        .0
+        .par_iter()
+        .map(|v| choose_at(pieces, cooked, roles, &v.cam, v.h, DEFAULT_PIXEL_ERROR, &Thinning::DEFAULT, Some(0), tuning).iter().zip(&pieces.placements).filter(|(c, _)| c.scale > 0.0).map(|(c, p)| cooked.chains[p.proto as usize][c.rep].proto.tris.len() as u64).sum())
+        .collect();
+    t.iter().sum::<u64>() as f64 / t.len().max(1) as f64
+}
+
+/// [`hand_over_triangles`] of a cooked plant with the tuning it is stored with (the cook's choice
+/// and the edit layer's overrides over it).
+pub fn hand_over_of(clade: &Clade) -> f64 {
+    // The level choice reads no material: placeholders, with the roles from the file.
+    let (pieces, cooked) = from_asset(clade, vec![Material::default(); clade.materials.len()]);
+    let foliage: Vec<bool> = clade
+        .materials
+        .iter()
+        .map(|m| m.role == MaterialRole::Foliage)
+        .collect();
+    hand_over_triangles(&pieces, &cooked, &roles(&pieces, &foliage), clade.tuning)
+}
+
 /// The plant's [`PlantTuning`], chosen as the module says. `cooked.plant` is ignored.
 pub fn solve(pieces: &Plant, cooked: &Cooked, roles: &[Role]) -> PlantTuning {
     let light = Light::default();
@@ -91,21 +123,14 @@ pub fn solve(pieces: &Plant, cooked: &Cooked, roles: &[Role]) -> PlantTuning {
     let (hand_over, near) = views(pieces);
     let all: Vec<&View> = hand_over.iter().chain(&near).collect();
     let thinned = |v: &View, thin: &Thinning, plant: PlantTuning| render_temporal(&|f| apply(pieces, cooked, &choose_at(pieces, cooked, roles, &v.cam, v.h, pe, thin, Some(f), plant)), &v.cam, v.h, v.h, SS, v.frames, &light).resolved;
-    // Triangles drawn at the hand-over, the mean over its views (frame 0).
-    let triangles = |thin: &Thinning, plant: PlantTuning| -> f64 {
-        let t: Vec<u64> = hand_over
-            .par_iter()
-            .map(|v| choose_at(pieces, cooked, roles, &v.cam, v.h, pe, thin, Some(0), plant).iter().zip(&pieces.placements).filter(|(c, _)| c.scale > 0.0).map(|(c, p)| cooked.chains[p.proto as usize][c.rep].proto.tris.len() as u64).sum())
-            .collect();
-        t.iter().sum::<u64>() as f64 / t.len().max(1) as f64
-    };
+    let triangles = |plant: PlantTuning| hand_over_triangles(pieces, cooked, roles, plant);
     let thin = Thinning::DEFAULT;
     let mut plant = PlantTuning::NONE;
 
     // 1. Twig cap.
-    let largest = triangles(&thin, PlantTuning { twig_cap: TWIG_CAPS[TWIG_CAPS.len() - 1], ..plant });
+    let largest = triangles(PlantTuning { twig_cap: TWIG_CAPS[TWIG_CAPS.len() - 1], ..plant });
     plant.twig_cap = TWIG_CAPS.iter().copied().find(|&cap| {
-        let t = triangles(&thin, PlantTuning { twig_cap: cap, ..plant });
+        let t = triangles(PlantTuning { twig_cap: cap, ..plant });
         t <= BUDGET || t <= 1.05 * largest
     }).unwrap_or(TWIG_CAPS[TWIG_CAPS.len() - 1]);
 
@@ -145,7 +170,7 @@ pub fn solve(pieces: &Plant, cooked: &Cooked, roles: &[Role]) -> PlantTuning {
                 p.exponents[0] = leaf_at(p);
             }
             let n = within(&hand_over, &at_hand_over, p);
-            if n == hand_over.len() && triangles(&thin, p) <= BUDGET {
+            if n == hand_over.len() && triangles(p) <= BUDGET {
                 break 'part p;
             }
             if best.is_none_or(|(b, _)| n > b) {
@@ -171,7 +196,7 @@ pub fn solve(pieces: &Plant, cooked: &Cooked, roles: &[Role]) -> PlantTuning {
             return TwigTrial { nearest, others: 0, triangles: 0.0 };
         }
         let at_half = others.get_or_insert_with(|| references(half));
-        TwigTrial { nearest, others: within(&hand_over, &at_hand_over, p) + within(half, at_half, p), triangles: triangles(&thin, p) }
+        TwigTrial { nearest, others: within(&hand_over, &at_hand_over, p) + within(half, at_half, p), triangles: triangles(p) }
     });
     PlantTuning { twig_px, ..plant }
 }
@@ -234,6 +259,34 @@ fn choose_twig_px(nearest_views: usize, mut trial: impl FnMut(f32) -> TwigTrial)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Small leaves on a grid through a cube: each is about half a pixel at the hand-over, so the
+    /// growth cap sets how many of them are drawn.
+    #[test]
+    fn a_larger_growth_cap_draws_no_more_at_the_hand_over() {
+        use crate::cook::{PieceShape, Rep};
+        use crate::fidelity::{Material, Placement, Proto, Vertex};
+        let vertex = |x: f32, y: f32| Vertex { p: [x, y, 0.0], n: [0.0, 0.0, 1.0], uv: [0.0; 2] };
+        let leaf = Proto { verts: vec![vertex(0.0, 0.0), vertex(0.003, 0.0), vertex(0.0, 0.003)], tris: vec![[0, 1, 2]], tri_material: vec![0] };
+        let step = |i: u32| i as f32 / 9.0 - 0.5;
+        let placements = (0..1000)
+            .map(|i| {
+                let mut m = Placement::IDENTITY;
+                (m[0][3], m[1][3], m[2][3]) = (step(i % 10), step(i / 10 % 10), step(i / 100));
+                Placement { proto: 0, m }
+            })
+            .collect();
+        let pieces = Plant { protos: vec![leaf.clone()], placements, materials: vec![Material::default()] };
+        let cooked = Cooked {
+            chains: vec![vec![Rep { proto: leaf, error: 0.0, grow: 1.0, widen: 1.0 }]],
+            shapes: vec![PieceShape { centre: [0.0015, 0.0015, 0.0], radius: 0.0022, ..PieceShape::default() }],
+            materials: vec![Material::default()],
+            plant: PlantTuning::NONE,
+        };
+        let count = |max_boost| hand_over_triangles(&pieces, &cooked, &[Role::Foliage], PlantTuning { max_boost, ..PlantTuning::NONE });
+        let (setting, larger) = (count(0.0), count(8.0));
+        assert!(larger > 0.0 && larger < setting && setting < 1000.0, "{larger} {setting}");
+    }
 
     #[test]
     fn an_exponent_the_views_cannot_see_stays_one() {

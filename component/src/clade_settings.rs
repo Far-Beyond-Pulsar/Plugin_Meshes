@@ -9,7 +9,7 @@
 //! camera draws identical frames). Every one is read each frame, so all apply at once.
 
 use helio_clade_format::thinning::Tuning;
-use helio_vg_format::VgCullScope;
+use helio_vg_format::{crown::Crown, VgCullScope};
 use helio_mesh_api::quality;
 use helio_settings::{
     advanced, choice, display_pixels, following, live, number, pick, replaces, toggle, Fixed, Follows, Group,
@@ -134,6 +134,29 @@ pub static CLADE: Group = Group {
             "Draw this many times the thinned leaves and twigs, each pixel of them only part of the time, so the crown keeps its coverage in finer grain. The upscaler blends the pattern; without one it stands still as a screen door. Higher costs more, about in proportion for the thinned pieces. 1: off",
         ))),
         advanced(live(number(
+            "crown_normal_blend",
+            "Crown Shading Blend",
+            DETAIL,
+            (0.0, 1.0, 0.05),
+            0.0,
+            "Turns the leaves' shading toward the shape of the whole crown as a near tree gets small on screen, so it looks more like its distant stand-in. 0: off",
+        ))),
+        advanced(live(toggle(
+            "broad_transmission",
+            "Crown Light Through",
+            DETAIL,
+            false,
+            "Leaves of near trees that are small on screen let sunlight through as a whole crown does, so back-lit crowns glow alike on both sides of the change to the distant stand-in",
+        ))),
+        advanced(display_pixels(live(number(
+            "crown_starts_under",
+            "Crown Shading Under",
+            DETAIL,
+            (64.0, 4000.0, 16.0),
+            800.0,
+            "Crown Shading Blend and Crown Light Through start when a tree is narrower than this on the display and are full at a quarter of it",
+        )))),
+        advanced(live(number(
             "force_level",
             "Force Level",
             DEBUG,
@@ -161,6 +184,8 @@ pub struct CladeSettings {
     /// How many times the thinned pieces are drawn, each keeping the matching share of its pixels
     /// ([`helio_vg_format::composed::dither_flags`]); 1 off.
     pub dither: f32,
+    /// Far shading of near plants (`helio_vg_format::crown`).
+    pub crown: Crown,
     /// [`helio_vg_format::composed::ComposedHeader::forced_level`]: 0 none, else the level + 1.
     pub force_level: u32,
     /// What the cull tests of composed plants and their pieces.
@@ -190,6 +215,11 @@ impl CladeSettings {
             },
             temporal: settings.bool("temporal"),
             dither: n("thinned_dither"),
+            crown: Crown {
+                blend: n("crown_normal_blend"),
+                broad_transmission: settings.bool("broad_transmission"),
+                start_px: n("crown_starts_under"),
+            },
             force_level: settings.number("force_level").round().clamp(0.0, 8.0) as u32,
             cull: match settings.text("cull") {
                 "frustum" => VgCullScope::Frustum,
@@ -206,6 +236,7 @@ impl CladeSettings {
         self.tuning.min_part_px *= scale;
         self.tuning.min_twig_px *= scale;
         self.tuning.max_twig_len_px *= scale;
+        self.crown.start_px *= scale;
         self
     }
 }
@@ -233,6 +264,7 @@ mod tests {
         );
         assert!(now.enabled && !now.temporal && now.dither == 1.0 && now.force_level == 0);
         assert_eq!(now.cull, VgCullScope::Full);
+        assert_eq!(now.crown.flags(), 0, "crown shading is off by default");
     }
 
     /// The host reads them every frame: none rebuilds the renderer, and each reaches the values.

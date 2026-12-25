@@ -346,8 +346,8 @@ const _: () = assert!(BIN_COUNT * MAX_BIN_CAPACITY < helio_vg_format::MAX_VISIBL
 pub const SW_GROUP_WIDTH: u32 = helio_vg_format::SW_GROUP_WIDTH;
 /// Side of the overdraw valve's screen tiles, in pixels.
 pub const TILE_SIZE: u32 = 16;
-/// Hysteresis of the cut: a group refined last frame stays refined down to
-/// `tau / (1 + TAU_HYST)`. 25 % is wider than the frame-to-frame error jitter of
+/// The default hysteresis of the cut ([`VgCullConfig::level_hysteresis`]): a group refined last
+/// frame stays refined down to `tau / (1 + TAU_HYST)`. 25 % is wider than the frame-to-frame error jitter of
 /// a still camera and of one pixel of camera motion, and costs at most that much
 /// extra detail (never less than `tau` requires).
 pub const TAU_HYST: f32 = 0.25;
@@ -893,7 +893,6 @@ const VGC_RP_ENLARGED_MORE: f32 = {:?};",
     );
     let _ = writeln!(s, "const VGC_SW_MAX_EDGE_PX: f32 = {:?};", SW_MAX_EDGE_PX);
     for (name, v) in [
-        ("TAU_HOLD", 1.0 / (1.0 + TAU_HYST)),
         ("EDGE_HYST", EDGE_HYST),
         ("TILE_BAND", TILE_BAND),
         ("TILE_STEP_UP", TILE_STEP_UP),

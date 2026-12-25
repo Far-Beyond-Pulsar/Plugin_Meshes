@@ -303,6 +303,11 @@ fn vg_shade(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
     // The material shades in its content's space; the G-buffer holds the
     // drawn space's normal.
     surface.normal = content_to_drawn * surface.normal;
+    let header_flags = vg_composed_parts.header.flags;
+    if vg_inst_composed(inst) && (header_flags & VGS_CROWN_ANY) != 0u {
+        surface = vgs_crown_surface(surface, header_flags, input.world_position,
+            vgs_obj_vec4(row_word + VGS_OBJ_BOUNDS), space, cam.view_proj, px, f32(params.height));
+    }
     surface.flags |= select(0u, SURFACE_FLAG_NO_OVERLAYS, (input.marks & MESH_MARK_NO_DECALS) != 0u);
 
     // Debug views (cluster/triangle ids included) are written by `vg_debug.wgsl`

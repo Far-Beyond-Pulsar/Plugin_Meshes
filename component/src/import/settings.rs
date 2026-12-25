@@ -1,11 +1,10 @@
-//! The model import options that are the engine's rather than the format
-//! loader's: how a source's meshes become assets, and how its textures are
-//! read where the file does not say.
+//! The model import options: what the import window offers for each format,
+//! and the ones the importer itself reads ([`Settings`]). The others are read
+//! where the file is converted (`helio_asset_compat::LoadConfig`).
 
-use asset_import::options::ImportField;
+use asset_import::options::{Choice, FieldKind, ImportField};
 use asset_import::OptionValues;
-
-use crate::mesh_cache;
+use serde_json::Value;
 
 /// One mesh asset for the whole source instead of one per source mesh.
 pub const COMBINE_MESHES: &str = "combine_meshes";
@@ -30,70 +29,176 @@ pub use helio_asset_compat::REPAIR_STRETCHED_UVS;
 /// rigged model. The model conversion reads it.
 pub use helio_asset_compat::RIG_NODE_ANIMATIONS;
 
-/// The fields these options add to a model format's own.
-pub fn fields() -> Vec<ImportField> {
-    vec![
-        mesh_cache::bool_field(
-            COMBINE_MESHES,
-            "Combine meshes",
-            "Write one mesh asset with a material slot per source material, instead of one \
-             asset per source mesh. For a scene of many small meshes placed as a whole.",
-            false,
-        ),
-        mesh_cache::choice_field(
-            SPECULAR_TEXTURE,
-            "Specular texture",
-            "What the file's specular-colour texture holds. occlusion_roughness_metallic: \
-             occlusion in red, roughness in green, metalness in blue, as Falcor and the \
-             ORCA scenes export it.",
-            &SPECULAR_CHOICES,
-        ),
-        mesh_cache::choice_field(
-            NORMAL_GREEN,
-            "Normal map convention",
-            "Which way the normal maps' green channel points: opengl (up, the glTF way) or \
-             directx (down).",
-            &NORMAL_CHOICES,
-        ),
-        mesh_cache::number_field(
-            EMISSIVE_STRENGTH,
-            "Emissive strength",
-            "What emissive textures are multiplied by. A texture alone emits at most 1, \
-             which is dim for a lamp or a screen that lights a room.",
-            1.0,
-            (0.0, 1000.0),
-        ),
-        mesh_cache::bool_field(
-            REPAIR_STRETCHED_UVS,
-            "Repair stretched UVs",
-            "Give faces whose UVs are collapsed or stretched more than 20 to 1 new box \
-             projected ones, so their textures do not smear into streaks. Replaces authored \
-             UVs: it can leave seams, and misplace a texture meant to be read once.",
-            false,
-        ),
-        mesh_cache::bool_field(
-            RIG_NODE_ANIMATIONS,
-            "Node animations",
-            "Keep the animations of a model without a skin (a door, a landing gear): it \
-             becomes a skeletal mesh whose rigid parts follow their nodes, with one animation \
-             sequence per clip. Off, such a model is a static mesh and its animations are \
-             left out. Models with a skin always keep theirs.",
-            false,
-        ),
-    ]
+/// The source's up axis and whether its animations are kept. The model
+/// conversion reads both.
+const UP_AXIS: &str = "up_axis";
+const IMPORT_ANIMATIONS: &str = "import_animations";
+
+/// Turns the textures upside down.
+const FLIP_TEXTURES: &str = "flip_uv_v";
+
+/// The key a format's scale is stored under, which is the loaders' own. USD
+/// files say what their units are; the scale of those is not offered.
+fn scale_key(ext: &str) -> Option<&'static str> {
+    match ext {
+        "fbx" => Some("unit_scale"),
+        "gltf" | "glb" | "obj" => Some("import_scale"),
+        _ => None,
+    }
 }
 
-/// The fields only a USD source has: it composes instances, so what it draws
-/// can be far more than what it holds.
-pub fn usd_fields() -> Vec<ImportField> {
-    vec![mesh_cache::bool_field(
-        KEEP_INSTANCES,
-        "Keep instances",
-        "Write each repeated mesh once, in its own space, with a .meshinstances file of \
-         where it goes, instead of a copy per instance. An Instanced Mesh component for each set \
-         of the file draws them. Has no effect with Combine meshes.",
-        false,
-    )]
+/// The options offered for sources with the lower-case extension `ext`. Only
+/// what an import acts on belongs here.
+pub fn fields(ext: &str) -> Vec<ImportField> {
+    // Recorded motion has no mesh and no texture, which is all these are about.
+    if ext == "bvh" {
+        return Vec::new();
+    }
+    let mut fields = Vec::new();
+    let mut add = |group: &str, key: &str, label: &str, doc: &str, (kind, default)| {
+        fields.push(ImportField {
+            key: key.into(),
+            label: label.into(),
+            doc: doc.into(),
+            group: group.into(),
+            kind,
+            default,
+        });
+    };
+
+    if let Some(key) = scale_key(ext) {
+        add(
+            "Size",
+            key,
+            "Scale",
+            "Multiplies the size. For a file made in centimetres, use 0.01.",
+            number_from(1.0, (0.0001, 10000.0), 0.01),
+        );
+    }
+
+    // A USD file can declare its axis, which `Auto` follows.
+    let (axes, names): (&[&str], &[&str]) = if ext.starts_with("usd") {
+        (
+            &["Auto", "Y", "Z"],
+            &["As the file says", "Y is up", "Z is up"],
+        )
+    } else {
+        (&["Y", "Z"], &["Y is up", "Z is up"])
+    };
+    add(
+        "Size",
+        UP_AXIS,
+        "Up axis",
+        "Which way is up in the file. A model that comes in lying down is Z up.",
+        one_of(axes, names),
+    );
+
+    let group = "Meshes";
+    add(
+        group,
+        COMBINE_MESHES,
+        "Combine meshes",
+        "Makes one mesh asset of the whole file, with a slot for each material. Otherwise each \
+         mesh in the file becomes its own asset.",
+        off(),
+    );
+    if ext.starts_with("usd") {
+        add(
+            group,
+            KEEP_INSTANCES,
+            "Keep instances",
+            "Writes a repeated mesh once, with a .meshinstances file of where it goes, instead of \
+             a copy for each. An Instanced Mesh component draws them. Has no effect with Combine \
+             meshes.",
+            off(),
+        );
+    }
+
+    let group = "Materials and textures";
+    add(
+        group,
+        NORMAL_GREEN,
+        "Normal maps",
+        "Which way green points in them. If dents look like bumps, choose the other one.",
+        one_of(
+            &NORMAL_CHOICES,
+            &["Green is up (OpenGL)", "Green is down (DirectX)"],
+        ),
+    );
+    add(
+        group,
+        SPECULAR_TEXTURE,
+        "Specular texture",
+        "What the file's specular colour image holds. Some exporters store occlusion in red, \
+         roughness in green and metalness in blue.",
+        one_of(
+            &SPECULAR_CHOICES,
+            &["Not used", "Occlusion, roughness, metalness"],
+        ),
+    );
+    add(
+        group,
+        EMISSIVE_STRENGTH,
+        "Glow strength",
+        "Multiplies glowing textures. Raise it for lamps and screens that should light a room.",
+        number_from(1.0, (0.0, 1000.0), 0.5),
+    );
+    add(
+        group,
+        FLIP_TEXTURES,
+        "Flip textures vertically",
+        "For textures that appear upside down.",
+        off(),
+    );
+    add(
+        group,
+        REPAIR_STRETCHED_UVS,
+        "Repair stretched textures",
+        "Gives badly stretched faces new texture coordinates, so that their textures do not \
+         smear. Can leave seams, or misplace a texture that should appear once.",
+        off(),
+    );
+    // An OBJ file holds no animation.
+    if ext != "obj" {
+        add(
+            "Animation",
+            IMPORT_ANIMATIONS,
+            "Import animations",
+            "Off leaves every animation of the file out.",
+            (FieldKind::Bool, true.into()),
+        );
+    }
+    add(
+        "Animation",
+        RIG_NODE_ANIMATIONS,
+        "Node animations",
+        "Keeps the animations of a model without a skin, such as a door: it becomes a skeletal \
+         mesh with an animation for each clip. Models with a skin always keep theirs.",
+        off(),
+    );
+    fields
+}
+
+fn off() -> (FieldKind, Value) {
+    (FieldKind::Bool, false.into())
+}
+
+fn number_from(default: f64, (min, max): (f64, f64), step: f64) -> (FieldKind, Value) {
+    let kind = FieldKind::Float {
+        min: Some(min),
+        max: Some(max),
+        step: Some(step),
+    };
+    (kind, default.into())
+}
+
+/// One of `values`, the first by default, shown as `labels`.
+fn one_of(values: &[&str], labels: &[&str]) -> (FieldKind, Value) {
+    let choices = values.iter().zip(labels).map(|(value, label)| Choice {
+        value: (*value).into(),
+        label: (*label).into(),
+    });
+    (FieldKind::Choice(choices.collect()), values[0].into())
 }
 
 /// The engine options of an import.
@@ -171,6 +276,7 @@ fn choice(options: &OptionValues, key: &str, choices: &[&str]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mesh_cache;
 
     #[test]
     fn options_read_by_name_or_index_and_default_off() {

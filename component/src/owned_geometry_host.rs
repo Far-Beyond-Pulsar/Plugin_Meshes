@@ -660,7 +660,8 @@ impl SceneDerivation for OwnedGeometryPublisher {
                 tuning: table.clade.tuning.to_gpu(),
                 frame: self.frame,
                 flags: helio_vg_format::composed::dither_flags(table.clade.dither)
-                    | if table.clade.temporal { helio_vg_format::composed::TEMPORAL } else { 0 },
+                    | if table.clade.temporal { helio_vg_format::composed::TEMPORAL } else { 0 }
+                    | table.clade.crown.flags(),
                 forced_level: table.clade.force_level,
                 highlight: table.highlight,
             };
@@ -690,7 +691,7 @@ mod tests {
     /// (2026-12-10, every editor of a project with Clade on and no Clade layer would have).
     #[test]
     fn the_composed_part_table_binds_at_its_smallest_size_with_no_plant_laid_out() {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::LowPower,
             compatible_surface: None,
