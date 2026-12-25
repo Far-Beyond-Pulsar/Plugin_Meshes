@@ -349,6 +349,11 @@ pub struct VgCullConfig {
     /// level change does not change level back and forth. 0: the level is a pure function of the
     /// view. Default [`crate::TAU_HYST`].
     pub level_hysteresis: f32,
+    /// Width of the cross-fade between two levels, as a share of tau ([`crate::FADE_ONE`]):
+    /// while a group's projected error is in `[tau, tau * (1 + level_fade_band)]`, both levels
+    /// draw complementary pixels. It replaces the hysteresis, a step it has no use for. 0 (the
+    /// default): a level change is a step.
+    pub level_fade_band: f32,
     /// Ask for finer pages only where the asking cluster is in the view, widened on every side by
     /// this share of its size; `None`: every cluster of the cut asks, also those outside.
     pub ask_in_view: Option<f32>,
@@ -435,6 +440,7 @@ impl Default for VgCullConfig {
             sw_edge_masked_px: 4.0,
             crowded_error: 1.0,
             level_hysteresis: crate::TAU_HYST,
+            level_fade_band: 0.0,
             ask_in_view: None,
             tile_density_limit: helio_vg_format::DEFAULT_TILE_DENSITY_LIMIT,
             prefetch_factor: 2.0,
@@ -621,12 +627,23 @@ pub struct VgCullBuffers {
     pub contexts: wgpu::Buffer,
     /// Rows `contexts` holds (at least the instance rows of the frame it was sized for).
     pub context_rows: u32,
+    /// `visible` holds every entry's fade word after its bins (a level fade is on).
+    pub fade: bool,
 }
 
 impl VgCullBuffers {
     /// Word offset of the tile block in `state`.
     pub fn tile_base(&self) -> u32 {
         state::HISTORY + self.history_words
+    }
+
+    /// The first element of `visible` that holds fade words, 0 without them.
+    pub fn fade_base(&self) -> u32 {
+        if self.fade {
+            crate::BIN_COUNT * self.bin_capacity
+        } else {
+            0
+        }
     }
 
     fn tile_block_words(tiles: [u32; 2]) -> u64 {
@@ -643,7 +660,8 @@ impl VgCullBuffers {
     ) -> Self {
         let (state, history_ro) = Self::history_buffers(device, history_words, tiles);
         Self {
-            visible: Self::visible_buffer(device, bin_capacity),
+            visible: Self::visible_buffer(device, bin_capacity, false),
+            fade: false,
             state,
             queues: Self::queue_buffer(device, queue_capacity),
             history_ro,
@@ -679,11 +697,14 @@ impl VgCullBuffers {
             tiles: self.tiles,
             contexts: Self::context_buffer(device, rows),
             context_rows: rows,
+            fade: self.fade,
         }
     }
 
-    fn visible_buffer(device: &wgpu::Device, bin_capacity: u32) -> wgpu::Buffer {
-        let bytes = u64::from(crate::BIN_COUNT) * u64::from(bin_capacity) * 8;
+    fn visible_buffer(device: &wgpu::Device, bin_capacity: u32, fade: bool) -> wgpu::Buffer {
+        let entries = u64::from(crate::BIN_COUNT) * u64::from(bin_capacity);
+        // Fade words are two to an element, after the entries.
+        let bytes = (entries + if fade { entries.div_ceil(2) } else { 0 }) * 8;
         Self::entry_buffer(device, "VgCull Visible", bytes)
     }
 
@@ -716,7 +737,7 @@ impl VgCullBuffers {
             visible: if bin_capacity == self.bin_capacity {
                 self.visible.clone()
             } else {
-                Self::visible_buffer(device, bin_capacity)
+                Self::visible_buffer(device, bin_capacity, self.fade)
             },
             state: self.state.clone(),
             queues: if queue_capacity == self.queue_capacity {
@@ -731,6 +752,24 @@ impl VgCullBuffers {
             tiles: self.tiles,
             contexts: self.contexts.clone(),
             context_rows: self.context_rows,
+            fade: self.fade,
+        }
+    }
+
+    /// These buffers with or without the fade words (only `visible` is replaced).
+    fn with_fade(&self, device: &wgpu::Device, fade: bool) -> Self {
+        Self {
+            visible: Self::visible_buffer(device, self.bin_capacity, fade),
+            state: self.state.clone(),
+            queues: self.queues.clone(),
+            history_ro: self.history_ro.clone(),
+            bin_capacity: self.bin_capacity,
+            queue_capacity: self.queue_capacity,
+            history_words: self.history_words,
+            tiles: self.tiles,
+            contexts: self.contexts.clone(),
+            context_rows: self.context_rows,
+            fade,
         }
     }
 
@@ -778,6 +817,7 @@ impl VgCullBuffers {
             tiles,
             contexts: self.contexts.clone(),
             context_rows: self.context_rows,
+            fade: self.fade,
         }
     }
 }
@@ -811,7 +851,8 @@ struct GpuParams {
     sw_edge_masked_px: f32,
     /// `1 / (1 + level_hysteresis)`.
     tau_hold: f32,
-    _pad: [u32; 3],
+    level_fade: f32,
+    _pad: [u32; 2],
 }
 
 #[repr(C)]
@@ -1628,6 +1669,11 @@ impl VgCullCore {
             self.buffers = Arc::new(b.with_capacities(device, bin_cap, queue_cap));
             self.bind_cache = [None, None];
         }
+        let fade = self.config.level_fade_band > 0.0;
+        if fade != self.buffers.fade {
+            self.buffers = Arc::new(self.buffers.with_fade(device, fade));
+            self.bind_cache = [None, None];
+        }
         let tiles = [
             frame.width.max(1).div_ceil(crate::TILE_SIZE),
             frame.height.max(1).div_ceil(crate::TILE_SIZE),
@@ -1741,8 +1787,13 @@ impl VgCullCore {
             crowded_error: self.config.crowded_error,
             ask_margin: self.config.ask_in_view.unwrap_or(-1.0),
             sw_edge_masked_px: self.config.sw_edge_masked_px,
-            tau_hold: 1.0 / (1.0 + self.config.level_hysteresis.max(0.0)),
-            _pad: [0; 3],
+            tau_hold: if self.config.level_fade_band > 0.0 {
+                1.0
+            } else {
+                1.0 / (1.0 + self.config.level_hysteresis.max(0.0))
+            },
+            level_fade: self.config.level_fade_band.max(0.0),
+            _pad: [0; 2],
         };
         helio_core::upload::write_buffer(queue, &self.params_buf, 0, bytemuck::bytes_of(&params));
         self.prepared = true;

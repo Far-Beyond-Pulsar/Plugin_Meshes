@@ -29,6 +29,9 @@ pub struct VgCullFrameData {
     pub queues: wgpu::Buffer,
     pub queue_capacity: u32,
     pub bin_capacity: u32,
+    /// The first element of `visible_clusters` holding level fade words (0: no fade,
+    /// [`VgCullBuffers::fade_base`]).
+    pub fade_base: u32,
     /// 0 after the early pass, 1 after the late pass: the args/ranges block
     /// to draw (the late block is the delta).
     pub phase: u32,
@@ -41,6 +44,7 @@ fn frame_data(buffers: &VgCullBuffers, phase: u32) -> VgCullFrameData {
         queues: buffers.queues.clone(),
         queue_capacity: buffers.queue_capacity,
         bin_capacity: buffers.bin_capacity,
+        fade_base: buffers.fade_base(),
         phase,
     }
 }
@@ -284,6 +288,8 @@ pub struct VgCullDynamic {
     pub sw_edge_masked_px: f32,
     /// See [`crate::VgCullConfig::level_hysteresis`].
     pub level_hysteresis: f32,
+    /// See [`crate::VgCullConfig::level_fade_band`].
+    pub level_fade_band: f32,
     /// Ceiling on visible clusters per frame.
     pub max_visible_clusters: u32,
     /// Count the Clade frame report ([`crate::VgCullConfig::report`]).
@@ -415,6 +421,11 @@ impl RenderPass for VgCullEarlyPass {
                 s.level_hysteresis.clamp(0.0, 1.0)
             } else {
                 crate::TAU_HYST
+            };
+            core.config.level_fade_band = if s.level_fade_band.is_finite() {
+                s.level_fade_band.clamp(0.0, 1.0)
+            } else {
+                0.0
             };
             // One bin may hold a quarter of the visible-cluster budget (distant crowds put
             // nearly everything in the smallest hardware class; an even 1/8 split

@@ -351,6 +351,11 @@ pub const TILE_SIZE: u32 = 16;
 /// a still camera and of one pixel of camera motion, and costs at most that much
 /// extra detail (never less than `tau` requires).
 pub const TAU_HYST: f32 = 0.25;
+/// A level fade's full share ([`VgCullConfig::level_fade_band`]); the raster's dissolve mask
+/// (`MESH_DISSOLVE_ONE`) counts in the same units.
+pub const FADE_ONE: u32 = 32768;
+/// The fade word of a cluster that keeps every pixel (`lo | hi << 16`).
+pub const FADE_ALL: u32 = FADE_ONE << 16;
 /// Hysteresis of the software/hardware edge test: a software-class cluster stays
 /// software up to this fraction above `sw_edge_px` (entry stays at `sw_edge_px`).
 pub const EDGE_HYST: f32 = 0.15;
@@ -812,6 +817,8 @@ pub fn wgsl_constants() -> String {
     u("VGC_HW_CLASSES", HW_CLASSES);
     u("VGC_BIN_SW_MASKED", BIN_SW_MASKED);
     u("VGC_BIN_COUNT", BIN_COUNT);
+    u("VGC_FADE_ONE", FADE_ONE);
+    u("VGC_FADE_ALL", FADE_ALL);
     u("VGC_ST_BINS", state::BINS);
     u("VGC_ST_STATS", state::STATS);
     u("VGC_ST_Q_TAIL", state::Q_TAIL);

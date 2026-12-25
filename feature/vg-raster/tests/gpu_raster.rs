@@ -387,6 +387,7 @@ fn run_counting(g: &Gpu, s: &Scene, force_fallback: bool, count_tiles: bool) -> 
     let mut targets = VgTargets::new(&g.device, W, H, &raster);
     let r = resources(g, s);
     let inputs = VgRasterInputs {
+        fade_base: 0,
         frame: 0,
         render_scale: 1.0,
         camera: &r.camera,
