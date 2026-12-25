@@ -5,16 +5,35 @@
 // Batch consumers (`light_samples::sample`) additionally run `EmitterResolvePass`
 // afterwards to replace mean emission with exact textured surface emission.
 
+// The mesh's triangle by its importance at the query's own point.
 fn emitters_draw(q: LightQuery, light: u32) -> LightDraw {
-    let e = light_id_local(light);
-    let p = placed(e);
+    let p = placed(light_id_local(light));
     if !p.found { return light_draw_none(); }
     let c = light_bottom_choose(q, p.tree, p.x);
-    if !c.found || c.record >= p.shape.triangles || !(c.probability > 0.0) {
-        return light_draw_none();
-    }
-    let t = c.record;
-    let bottom = c.probability;
+    if !c.found || !(c.probability > 0.0) { return light_draw_none(); }
+    var d = emitter_triangle_draw(q, p, c.record);
+    d.radiance /= c.probability;
+    d.density *= c.probability;
+    return d;
+}
+
+// The mesh's triangle for every receiver in a box.
+fn emitters_part(b: LightTreeBox, space_flags: u32, draw: ptr<function, LightBoxDraw>, light: u32) -> LightPart {
+    let p = placed(light_id_local(light));
+    if !p.found { return LightPart(0u, 0.0); }
+    let c = light_bottom_choose_box(b, space_flags, draw, p.tree, p.x);
+    return LightPart(c.record, select(0.0, c.probability, c.found));
+}
+
+fn emitters_draw_part(q: LightQuery, light: u32, part: u32) -> LightDraw {
+    let p = placed(light_id_local(light));
+    if !p.found { return light_draw_none(); }
+    return emitter_triangle_draw(q, p, part);
+}
+
+// A point on triangle `t` of the placed emitter `p` for query `q`.
+fn emitter_triangle_draw(q: LightQuery, p: Placed, t: u32) -> LightDraw {
+    if t >= p.shape.triangles { return light_draw_none(); }
     let tri = frame_triangle(p, t);
     let u = light_query_position_uniforms(q);
     var drawn_b: vec3<f32>;
@@ -39,7 +58,7 @@ fn emitters_draw(q: LightQuery, light: u32) -> LightDraw {
     let density = point_density(tri, q.position, d, cos_l);
     let emission = emitter_mean_emission(tri_records[p.tree.record_base + t], p, tri);
     if !any(emission > vec3<f32>(0.0)) { return light_draw_none(); }
-    return LightDraw(emission / (density * bottom), d, L, density * bottom, word, false);
+    return LightDraw(emission / density, d, L, density, word, false);
 }
 
 fn emitters_at(q: LightQuery, light: u32, point: u32) -> LightDraw {
