@@ -20,6 +20,11 @@ pub const CLUSTER_MIN_TRIS: u32 = 32;
 /// 26M in 9.6 ms, and 32 measures the same within 3%, so the valve only acts
 /// on the pathological tiles (sub-pixel foliage) it exists for.
 pub const DEFAULT_TILE_DENSITY_LIMIT: f32 = 16.0;
+
+/// The least the stored errors of a crowded mesh ([`crowding`]) count unless a project says otherwise:
+/// a plant drawn at about three pixels of its worst leaf's error, which nearly all of it is within a
+/// pixel of.
+pub const DEFAULT_CROWDED_ERROR: f32 = 0.35;
 /// Streaming page size in bytes.
 pub const PAGE_BYTES: u32 = 128 * 1024;
 /// Most clusters one simplification group may have (limited in practice by

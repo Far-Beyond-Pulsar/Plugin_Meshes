@@ -95,7 +95,7 @@ impl Default for VgRuntimeSettings {
             max_visible_clusters: 4_194_304,
             two_phase_occlusion: true,
             fit_surface_bins: true,
-            crowded_error: 1.0,
+            crowded_error: helio_vg_format::DEFAULT_CROWDED_ERROR,
             ask_in_view: None,
             sw_edge_px: 4.0,
             sw_edge_masked_px: 4.0,
