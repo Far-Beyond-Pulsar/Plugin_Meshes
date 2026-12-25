@@ -45,7 +45,7 @@ fn the_shading_and_feedback_passes_build_at_the_default_limits() {
 /// The portal occurrence draw binds the vertex stage's 8 mesh buffers and the
 /// occurrence list and portal chains: 10 against the default 8. Pre-existing
 /// (not the texture entry buffer, which is fragment-only); the fix moves a
-/// frame or mesh contract (`.agents/TEXTURE_STREAMING_PLAN.md`, T-2).
+/// frame or mesh contract (`.agents/TEXTURE_STREAMING.md`, T-2).
 #[test]
 #[ignore = "T-2: the portal occurrence vertex stage needs 10 storage buffers; needs an owner decision"]
 fn the_portal_occurrence_layout_builds_at_the_default_limits() {
