@@ -23,8 +23,8 @@ use helio_core::PortReads;
 use helio_core::{BlasGeometry, BlasManager, BlasSegment, TlasInstanceInput, TlasManager};
 use helio_frame_api::rays::stream::SurfaceDetail;
 use helio_frame_api::rays::stream::{
-    self, space_of_slot, RayClass, SceneHit, SceneRay, SceneSurface, Stream, StreamBuffers,
-    TracerId, MASK_ALL, MASK_MOVABLE, MASK_STATIC, SPACE_ANY,
+    self, space_of_slot, way_through, RayClass, SceneHit, SceneRay, SceneSurface, Stream,
+    StreamBuffers, TracerId, MASK_ALL, MASK_MOVABLE, MASK_STATIC, SPACE_ANY,
 };
 use helio_mats::{MaterialProgram, MaterialPrograms};
 use helio_mesh_api::{
@@ -379,12 +379,24 @@ fn scene(gpu: &Gpu, quads: &[Quad]) -> Scene {
     }
 }
 
+/// The test texture's handle. Every physical slot shows it, but an entry on
+/// slot 0 says its texels are not here (`scene_texture_here`).
+const TEXTURE: u32 = 1;
+
+/// A test's one texture as the table binds it.
+struct TestTexture {
+    metadata: wgpu::Buffer,
+    view: wgpu::TextureView,
+    sampler: wgpu::Sampler,
+    /// Each handle on the physical slot of its number.
+    entries: wgpu::Buffer,
+}
+
 /// A material table: `rows` (`GpuMaterial`s), the materials' stand-in
 /// texture table.
 struct Materials {
     rows: wgpu::Buffer,
-    /// The rows' texture words, the table's entries, the texture at every slot, its sampler.
-    textures: Option<(wgpu::Buffer, wgpu::Buffer, wgpu::TextureView, wgpu::Sampler)>,
+    textures: Option<TestTexture>,
     stand_in: helio_mats::MaterialStandIn,
 }
 
@@ -393,7 +405,7 @@ impl Materials {
     fn views(&self, gpu: &Gpu) -> Vec<&wgpu::TextureView> {
         let binding = helio_mats::MaterialBindingConfig::for_device(&gpu.device);
         match &self.textures {
-            Some((_, _, view, _)) => vec![view; binding.max_textures],
+            Some(texture) => vec![&texture.view; binding.max_textures],
             None => Vec::new(),
         }
     }
@@ -403,11 +415,11 @@ impl Materials {
         views: &'a [&'a wgpu::TextureView],
     ) -> (&'a wgpu::Buffer, helio_mats::MaterialTextureBindings<'a>) {
         let textures = match &self.textures {
-            Some((metadata, entries, _, sampler)) => helio_mats::MaterialTextureBindings {
-                material_textures: metadata,
+            Some(texture) => helio_mats::MaterialTextureBindings {
+                material_textures: &texture.metadata,
                 texture_views: views,
-                sampler,
-                entries,
+                sampler: &texture.sampler,
+                entries: &texture.entries,
                 graph_textures: self.stand_in.textures().graph_textures,
                 // The shaders under test do not read it back: the stand-in's.
                 demand: self.stand_in.textures().demand,
@@ -539,13 +551,13 @@ fn alpha_texture(gpu: &Gpu, size: u32, alpha: impl Fn(u32, u32) -> u8) -> wgpu::
 fn cut_out_rows() -> [helio_mats::GpuMaterial; 2] {
     let mut cut_out = material(0.75, 0.0);
     cut_out.base_color = [0.0, 0.0, 0.0, 1.0];
-    cut_out.tex_base_color = 0;
+    cut_out.tex_base_color = TEXTURE;
     cut_out.flags = helio_mats::FLAG_ALPHA_TEST | helio_mats::FLAG_DOUBLE_SIDED;
     [cut_out, material(0.25, 1.0)]
 }
 
 /// A material table of `quads` over [`cut_out_rows`], the base colour
-/// texture `texture` (slot 0, repeating, linear), with the single-row
+/// texture `texture` ([`TEXTURE`], repeating, linear), with the single-row
 /// texture metadata whose `params.w = -1` takes the row's texture ids and
 /// cutoff 0.5.
 fn cut_out_materials(gpu: &Gpu, quads: &[Quad], texture: &wgpu::Texture) -> Materials {
@@ -586,7 +598,12 @@ fn textured_materials(
         mipmap_filter: wgpu::MipmapFilterMode::Linear,
         ..Default::default()
     });
-    table.textures = Some((metadata, entries, texture.create_view(&Default::default()), sampler));
+    table.textures = Some(TestTexture {
+        metadata,
+        view: texture.create_view(&Default::default()),
+        sampler,
+        entries: helio_mats::create_identity_entries(&gpu.device, TEXTURE as usize + 1),
+    });
     table
 }
 
@@ -734,6 +751,9 @@ fn trace_drawn(
             scene.map(|s| &s.programs),
             SurfaceDetail::Full,
         );
+        if let Some(surfaces) = &buffers.surfaces {
+            tracer.record_way(&gpu.device, &mut cmds, surfaces);
+        }
     }
     gpu.queue.submit([encoder.finish()]);
     Traced {
@@ -1167,6 +1187,7 @@ fn the_nearer_of_the_row_s_hit_and_the_meshes_stands() {
         specular: 6,
         subsurface: 7,
         anisotropy: 8,
+        way: 9,
     };
     let traced = trace(
         gpu,
@@ -1592,6 +1613,118 @@ fn occlusion_rows_multiply_what_the_meshes_let_through() {
     );
 }
 
+/// Nearest-hit rays pass sheets and their rows say what those let through
+/// of the light coming back: the sheets before the ray's hit alone, whichever
+/// tracer found it (another's tint kept), along the whole ray where it hit
+/// nothing (the sky through a window).
+#[test]
+fn nearest_rows_say_what_the_glass_on_their_way_lets_through() {
+    let Some(gpu) = gpu() else { return };
+    let at = |x: f32, z: f32| Mat4::from_translation(Vec3::new(x, 0.0, z));
+    let quads = [
+        // A pane at x 0, two at x 3; opaque quads one metre behind their left
+        // halves.
+        Quad {
+            transmission: SHEET_TINT,
+            transform: at(0.0, 0.0),
+            ..Default::default()
+        },
+        Quad {
+            transmission: SHEET_TINT,
+            transform: at(3.0, 0.0),
+            ..Default::default()
+        },
+        Quad {
+            transmission: SHEET_TINT,
+            transform: at(3.0, -0.5),
+            ..Default::default()
+        },
+        Quad {
+            transform: at(-1.0, -1.0),
+            ..Default::default()
+        },
+        Quad {
+            transform: at(2.0, -1.0),
+            ..Default::default()
+        },
+    ];
+    let table = materials(gpu, &[material(0.5, 0.0)]);
+    let scene = scene(gpu, &quads);
+    let from = |x: f32, z: f32, mask: u8| ray(Vec3::new(x, 0.1, z), Vec3::NEG_Z, 10.0, 0.0, mask);
+    let clear = SceneHit::default();
+    let other = |t: f32| SceneHit {
+        t,
+        a: 1 << 28,
+        b: 7,
+        c: 9,
+    };
+    let half = 512 | (512 << 10) | (512 << 20);
+    let one = Vec3::ONE;
+    let left = 1.0 - 512.0 / 1023.0;
+    // The ray, its row before the meshes trace it, what its way lets
+    // through, and where it ends (0: nowhere).
+    let cases = [
+        (from(-0.5, 2.0, MASK_ALL), clear, SHEET_TINT, 3.0),
+        (from(0.5, 2.0, MASK_ALL), clear, SHEET_TINT, 0.0),
+        (
+            from(2.5, 2.0, MASK_ALL),
+            clear,
+            SHEET_TINT * SHEET_TINT,
+            3.0,
+        ),
+        (
+            from(3.5, 2.0, MASK_ALL),
+            clear,
+            SHEET_TINT * SHEET_TINT,
+            0.0,
+        ),
+        // It starts behind the pane.
+        (from(-0.5, -0.25, MASK_ALL), clear, one, 0.75),
+        // Another tracer's hit before the pane, and between it and the quad
+        // (that kind's own glass let half through).
+        (from(-0.5, 2.0, MASK_ALL), other(1.5), one * left, 1.5),
+        (
+            from(-0.5, 2.0, MASK_ALL),
+            other(2.5),
+            SHEET_TINT * left,
+            2.5,
+        ),
+        // It sees no static caster.
+        (from(-0.5, 2.0, MASK_MOVABLE), clear, one, 0.0),
+    ];
+    let rays = cases.map(|case| case.0);
+    let held = cases.map(|case| case.1);
+    let kept = SceneSurface {
+        base_color: 0x0102_0304,
+        way: half,
+        ..Default::default()
+    };
+    let traced = trace(
+        gpu,
+        RayClass::Nearest,
+        &rays,
+        rays.len() as u32,
+        Some(&held),
+        Some(&[kept; 8]),
+        Some(&scene),
+        Some(&table),
+        1,
+    );
+    for (k, (_, held, want, end)) in cases.into_iter().enumerate() {
+        let (hit, surface) = (&traced.hits[k], &traced.surfaces[k]);
+        assert!((hit.t - end).abs() < 1e-3, "ray {k} ends at {}", hit.t);
+        let way = Vec3::from(way_through(hit, surface));
+        assert!(
+            (way - want).abs().max_element() < 2.0 / 1023.0,
+            "ray {k}: {way} want {want}"
+        );
+        if held.t > 0.0 {
+            assert_eq!(*hit, held, "ray {k}: the other tracer's hit");
+            assert_eq!(surface.base_color, kept.base_color, "ray {k}");
+        }
+    }
+}
+
 /// [`occlusion_scene`]'s rows asking about a light for a ray leaving a
 /// surface (`SceneHit::ask`, the ray-stream contract): the meshes' answer
 /// (`t`, `b`) is the unseeded rows', row for row, and the question (`a`,
@@ -1688,10 +1821,12 @@ fn a_proxy_instance_is_traced_by_its_face() {
 }
 
 /// A mesh traced through a simplified copy (`RayInstance::copy_error`): a ray
-/// from the drawn surface, which lies up to the error under the copy or over
-/// it, does not meet the copy there, whatever the instance's scale; it meets
-/// what stands further on, and the copy itself from further away than its
-/// error.
+/// from the drawn surface, which lies up to the error under the copy, does not
+/// meet the copy there, whatever the instance's scale; it meets what stands
+/// further on, and the copy itself from further away than its error. A ray that
+/// goes down onto the copy meets it however near it starts: the foot of a wall
+/// is that near the floor, and its light does not come from under it. A sheet
+/// is left from either side, so its copy is passed going down too.
 #[test]
 fn a_ray_does_not_meet_the_copy_of_the_surface_it_leaves() {
     let Some(gpu) = gpu() else { return };
@@ -1718,6 +1853,11 @@ fn a_ray_does_not_meet_the_copy_of_the_surface_it_leaves() {
             ),
             ..Default::default()
         },
+        // A leaf: a cut-out, there all over.
+        Quad {
+            flags: RAY_INSTANCE_MASKED | RAY_INSTANCE_TWO_SIDED,
+            ..copy(300.0, 1.0, 0.02)
+        },
     ];
     let scene = scene(gpu, &quads);
     let rows = [material(0.4, 0.0)];
@@ -1729,10 +1869,14 @@ fn a_ray_does_not_meet_the_copy_of_the_surface_it_leaves() {
     let way = |height: f32| Some(height / up.z);
     let cases = [
         (from(0.0, -0.01, up), None),
-        (from(0.0, 0.01, down), None),
+        (from(0.0, 0.01, down), way(0.01)),
+        (from(100.0, 0.01, down), way(0.01)),
         (from(0.0, -0.05, up), way(0.05)),
         (from(100.0, -0.01, up), way(1.01)),
         (from(200.0, -0.01, up), way(0.01)),
+        (from(300.0, -0.01, up), None),
+        (from(300.0, 0.01, down), None),
+        (from(300.0, 0.05, down), way(0.05)),
     ];
     let rays: Vec<SceneRay> = cases.iter().map(|(ray, _)| *ray).collect();
     for class in [RayClass::Nearest, RayClass::Occlusion] {
@@ -2336,7 +2480,7 @@ fn textures_are_read_at_the_ray_cone_s_footprint() {
     ];
     let texture = mip_texture(gpu, 64, |mip| colours[mip as usize]);
     let mut row = material(0.5, 0.0);
-    row.tex_base_color = 0;
+    row.tex_base_color = TEXTURE;
     let quads = [Quad {
         base_color: Vec3::ONE,
         ..Default::default()
@@ -2385,18 +2529,20 @@ fn textures_are_read_at_the_ray_cone_s_footprint() {
     }
 }
 
-/// `Full` evaluates the normal map; `Diffuse` keeps the vertex normal and
-/// the material's constant roughness (no ORM texture read).
+/// `Full` evaluates the normal map; `Diffuse` keeps the vertex normal. Both
+/// read the packed roughness and metalness: a glTF material with that map
+/// leaves its factors at 1, and a bounce lit by those alone would take
+/// painted stone for bare metal.
 #[test]
 fn diffuse_streams_skip_what_a_diffuse_consumer_does_not_read() {
     let Some(gpu) = gpu() else { return };
-    // One texture for base colour, normal map and ORM: rgb (0.75, 0.5, 1.0),
-    // a normal tilted toward +u; as ORM, roughness x0.5.
-    let texture = mip_texture(gpu, 4, |_| [191, 128, 255, 255]);
-    let mut row = material(0.8, 0.0);
-    row.tex_base_color = 0;
-    row.tex_normal = 0;
-    row.tex_roughness = 0;
+    // One texture for base colour, normal map and ORM: rgb (0.75, 0.5, 0.75),
+    // a normal tilted toward +u; as ORM, roughness x0.5 and metalness x0.75.
+    let texture = mip_texture(gpu, 4, |_| [191, 128, 191, 255]);
+    let mut row = material(0.8, 1.0);
+    row.tex_base_color = TEXTURE;
+    row.tex_normal = TEXTURE;
+    row.tex_roughness = TEXTURE;
     row.flags = helio_mats::FLAG_HAS_NORMAL_MAP;
     let quads = [Quad {
         base_color: Vec3::ONE,
@@ -2419,16 +2565,65 @@ fn diffuse_streams_skip_what_a_diffuse_consumer_does_not_read() {
             angle(n_full, Vec3::Z) > 0.3,
             "ray {k}: the full surface's normal map unread: {n_full}"
         );
+        // (The full surface's roughness is widened by the normal map's.)
         assert!(
-            (diffuse.surfaces[k].roughness() - 0.8).abs() < 0.01,
+            (diffuse.surfaces[k].roughness() - 0.4).abs() < 0.01,
             "ray {k}: diffuse roughness {}",
             diffuse.surfaces[k].roughness()
         );
         assert!(
-            full.surfaces[k].roughness() < 0.75,
+            (0.39..0.75).contains(&full.surfaces[k].roughness()),
             "ray {k}: the full surface's ORM unread: {}",
             full.surfaces[k].roughness()
         );
+        for (detail, traced) in [("full", &full), ("diffuse", &diffuse)] {
+            let metallic = traced.surfaces[k].base_color()[3];
+            assert!(
+                (metallic - 0.75).abs() < 0.01,
+                "ray {k}: {detail} metalness {metallic}"
+            );
+        }
+    }
+}
+
+/// A metalness map whose texels are not here (streamed out, or on their way)
+/// is no metal: its row's factor is 1, and white times that would send no
+/// diffuse light back from any such surface.
+#[test]
+fn a_metalness_map_on_its_way_is_not_bare_metal() {
+    let Some(gpu) = gpu() else { return };
+    let texture = mip_texture(gpu, 4, |_| [191, 128, 191, 255]);
+    let mut row = material(1.0, 1.0);
+    // Handle 0's entry is on slot 0: not here.
+    row.tex_roughness = 0;
+    // What a graph's own read of the missing map gives: white.
+    let graph = MaterialProgram {
+        template: 0,
+        graph_hash: 0x6a5e_0001_0000_0001,
+    };
+    helio_mats::register_graph_source(
+        graph.graph_hash,
+        "/*RADIANT_GRAPH_DECLARATIONS*/\n\n/*RADIANT_GRAPH_BODY*/\nroughness = 1.0;\nmetallic = 1.0;\nspecular_f0 = albedo.rgb;\n".into(),
+    );
+    let rays = rays_onto(1, 8, 0.0);
+    for program in [MaterialProgram::TABLE, graph] {
+        let quads = [Quad {
+            base_color: Vec3::ONE,
+            program,
+            ..Default::default()
+        }];
+        let scene = scene(gpu, &quads);
+        let table = textured_materials(gpu, &quad_rows(&quads, &[row]), &texture);
+        for detail in [SurfaceDetail::Full, SurfaceDetail::Diffuse] {
+            let (traced, _) = trace_detail(gpu, &rays, &scene, &table, detail);
+            for (k, surface) in traced.surfaces.iter().enumerate().take(rays.len()) {
+                let metallic = surface.base_color()[3];
+                let roughness = surface.roughness();
+                let what = format!("{program:?}, {detail:?}, ray {k}");
+                assert!(metallic < 0.01, "{what}: metalness {metallic}");
+                assert!(roughness > 0.99, "{what}: roughness {roughness}");
+            }
+        }
     }
 }
 
@@ -2525,9 +2720,9 @@ fn hit_surface_cost() {
         [255 - (mip * 30) as u8, 128, (mip * 30) as u8, 255]
     });
     let mut row = material(0.6, 0.0);
-    row.tex_base_color = 0;
-    row.tex_normal = 0;
-    row.tex_roughness = 0;
+    row.tex_base_color = TEXTURE;
+    row.tex_normal = TEXTURE;
+    row.tex_roughness = TEXTURE;
     row.flags = helio_mats::FLAG_HAS_NORMAL_MAP;
     // Graph programs: each sets its own colour (registered sources).
     let graph = |k: u32| MaterialProgram {
@@ -4152,7 +4347,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                         });
                         let surfaces = device.create_buffer(&wgpu::BufferDescriptor {
                             label: Some("gbuffer surfaces at pixels"),
-                            size: u64::from(count) * 32,
+                            size: u64::from(count) * SceneSurface::BYTES,
                             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
                             mapped_at_creation: false,
                         });
@@ -5188,12 +5383,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                 let dir = Vec3::from(stream::unpack_unit(s.dir));
                 assert!(Vec3::from(stream::unpack_unit(a.dir)).dot(dir) > 1.0 - 1e-6);
                 assert!((a.distance - s.distance).abs() <= 1e-4 * s.distance);
-                assert!(
-                    (a.pdf - s.pdf).abs() <= 1e-4 * s.pdf,
-                    "density {} against the draw's {}",
-                    a.pdf,
-                    s.pdf
-                );
+                assert_eq!(a.pdf, 0.0, "a density is a question of its own");
                 let measure = normal.dot(-dir) / (s.distance * s.distance);
                 let expected = luminance(s.radiance) * f64::from(s.pdf * measure);
                 assert!(

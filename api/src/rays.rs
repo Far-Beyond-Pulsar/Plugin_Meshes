@@ -218,8 +218,8 @@ pub struct RayInstance {
     /// How far, in object space, the traced triangles may be off the mesh's
     /// surface (a virtual-geometry mesh is traced through a simplified
     /// copy); 0: they are that surface. A ray leaves the drawn surface, so a
-    /// hit whose triangle passes this near its origin is that surface's own
-    /// copy and not something in the way: tracers pass it
+    /// hit from behind on a triangle that passes this near its origin is that
+    /// surface's own copy and not something in the way: tracers pass it
     /// (`mesh_ray_own_copy`; the drawn surface's own error comes on top,
     /// [`RAY_INSTANCE_CUT`]).
     pub copy_error: f32,

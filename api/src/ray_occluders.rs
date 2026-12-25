@@ -107,7 +107,7 @@ pub struct RayOccluders {
     no_rows: wgpu::Buffer,
     no_spaces: wgpu::Buffer,
     /// An empty structure, for a frame without one.
-    no_tlas: wgpu::Tlas,
+    no_tlas: std::sync::Arc<wgpu::Tlas>,
     group: helio_core::gpu_cache::BindGroupSlot,
 }
 
@@ -203,7 +203,7 @@ impl RayOccluders {
                 std::mem::size_of::<crate::RayInstance>(),
             ),
             no_spaces,
-            no_tlas,
+            no_tlas: std::sync::Arc::new(no_tlas),
             group: Default::default(),
         }
     }

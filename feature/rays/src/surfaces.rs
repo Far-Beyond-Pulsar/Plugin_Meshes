@@ -12,10 +12,9 @@
 //!
 //! **Detail.** One module a program, two pipelines
 //! (`MATERIAL_SURFACE_DIFFUSE`): a [`SurfaceDetail::Diffuse`] stream reads
-//! base colour and emission at the footprint with the vertex normal and the
-//! material's constant roughness and metalness; a [`SurfaceDetail::Full`]
-//! stream the whole material (normal maps, ORM, specular anti-aliasing at
-//! the footprint). A program still runs at `Diffuse` (a graph's base colour
+//! base colour, roughness, metalness and emission at the footprint with the
+//! vertex normal; a [`SurfaceDetail::Full`] stream the whole material (normal
+//! maps, occlusion, specular anti-aliasing at the footprint). A program still runs at `Diffuse` (a graph's base colour
 //! is the graph's), its unread inputs compiled away.
 //!
 //! **Stand-ins.** While a program compiles, or where it never will, its hits
