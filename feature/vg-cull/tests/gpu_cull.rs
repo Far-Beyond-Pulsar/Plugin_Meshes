@@ -4536,7 +4536,9 @@ fn a_level_fade_gives_every_pixel_to_exactly_one_level() {
     );
     let mut faded = 0usize;
     for dist in [300.0f32, 700.0] {
-        for tau in [0.5f32, 2.0, 6.0, 20.0, 100.0] {
+        // In steps finer than the band, so every group is seen inside it, where one whose clusters
+        // are all too coarse still draws some of their pixels.
+        for tau in (0..30).map(|step| 0.5 * 1.2f32.powi(step)) {
             core.config.tau_px = tau;
             set_camera(&g, &r, [31.0, 0.0, dist]);
             r.reset_feedback(&g);
