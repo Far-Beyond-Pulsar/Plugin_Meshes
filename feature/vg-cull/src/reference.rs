@@ -188,6 +188,30 @@ pub fn cut_draws_held_by(
     })
 }
 
+/// The share of a level fade a projected error `px` against `tau` has turned a group refined
+/// (`level_share` of the shader), in [`crate::FADE_ONE`]ths.
+pub fn level_share(px: f32, tau: f32, band: f32) -> u32 {
+    (((px / tau - 1.0) / band).clamp(0.0, 1.0) * crate::FADE_ONE as f32) as u32
+}
+
+/// The pixels of the fade a cluster keeps under a level cross-fade of `band`
+/// ([`crate::VgCullConfig::level_fade_band`]): dither values in `[lo, hi)`, empty when it is not
+/// drawn. Along a leaf-to-root path these intervals partition `[0, FADE_ONE)`.
+pub fn cut_fade(v: &RefView, tau: f32, band: f32, inst: &RefInstance, c: &GpuCluster, children_resident: bool) -> (u32, u32) {
+    let tau = inst.tau(tau);
+    let share = |sphere: [f32; 4], err: f32| {
+        if err >= INF_ERROR {
+            crate::FADE_ONE
+        } else if err > 0.0 {
+            level_share(instance_project(v, inst, err, sphere), tau, band)
+        } else {
+            0
+        }
+    };
+    let lo = if children_resident { share(c.sphere, c.self_error) } else { 0 };
+    (lo, share(c.parent_sphere, c.parent_error))
+}
+
 /// The parent/child rule every cut shares, whatever projects the error: `exceeds(sphere, error)`
 /// says whether that finite, positive error is over the threshold.
 fn cut_rule(

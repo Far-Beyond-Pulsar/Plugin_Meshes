@@ -21,7 +21,7 @@ use helio_pass_vg_cull::reference::{choose_bin, select_clusters, RefBox, RefInst
 use helio_pass_vg_cull::{
     pyramid, run_columns,
     state, stats, stats_ext, TileValve, TileValveSample, VgCullConfig, VgCullCore, VgCullDemand,
-    VgCullEarlyPass, VgCullFrame, VgCullInputs, VgCullShare, BIN_COUNT, BIN_SW, BIN_SW_MASKED, MAX_BIN_CAPACITY, QUEUE_DEMAND_CEILING, TILE_WORDS,
+    VgCullEarlyPass, VgCullFrame, VgCullInputs, VgCullShare, BIN_COUNT, FADE_ONE, BIN_SW, BIN_SW_MASKED, MAX_BIN_CAPACITY, QUEUE_DEMAND_CEILING, TILE_WORDS,
 };
 use helio_vg_format::*;
 use helio_vg_stream::feedback::{self, FeedbackLayout};
@@ -3850,4 +3850,77 @@ fn a_cull_scope_that_overflows_falls_back_to_full() {
     core.config.scope = VgCullScope::Full;
     scoped_frame(&g, &mut core, &c, eye, None);
     assert!(!core.fell_back());
+}
+
+/// With a level cross-fade, the intervals the cull writes for the clusters on any leaf-to-root
+/// path partition the dither's range: every pixel is drawn by exactly one level.
+#[test]
+fn a_level_fade_gives_every_pixel_to_exactly_one_level() {
+    let Some(g) = gpu() else {
+        eprintln!("skipping vg-cull GPU test: no adapter");
+        return;
+    };
+    let s = scene(false);
+    let r = upload(&g, &s);
+    let slots = s.dag.slots(&s.resident);
+    let config = VgCullConfig { level_fade_band: 0.5, initial_bin_capacity: 4096, ..stability_config() };
+    let mut core = VgCullCore::new(
+        &g.device,
+        VgCullConfig { two_phase_occlusion: false, ..config },
+    );
+    let mut faded = 0usize;
+    for dist in [300.0f32, 700.0] {
+        for tau in [0.5f32, 2.0, 6.0, 20.0, 100.0] {
+            core.config.tau_px = tau;
+            set_camera(&g, &r, [31.0, 0.0, dist]);
+            r.reset_feedback(&g);
+            begin(&g, &mut core, &r);
+            run_phase(&g, &mut core, &r, 0);
+            let b = core.buffers();
+            let st = read_words(&g, &b.state, state::WORDS as u64);
+            assert_ne!(b.fade_base(), 0);
+            let entries = BIN_COUNT as u64 * b.bin_capacity as u64;
+            let words = read_words(&g, &b.visible, u64::from(b.fade_base()) * 2 + entries);
+            // (instance, cluster index) -> [lo, hi)
+            let mut drawn = std::collections::BTreeMap::new();
+            for bin in 0..BIN_COUNT as usize {
+                let o = state::RANGES as usize + bin * 2;
+                for at in st[o]..st[o] + st[o + 1] {
+                    let (inst, slot) = (words[at as usize * 2], words[at as usize * 2 + 1]);
+                    let fade = words[(b.fade_base() * 2 + at) as usize];
+                    let (lo, hi) = (fade & 0xffff, fade >> 16);
+                    assert!(lo < hi, "an empty interval is not emitted");
+                    faded += usize::from((lo, hi) != (0, FADE_ONE));
+                    drawn.insert((inst, s.dag.index_of(slot)), (lo, hi));
+                }
+            }
+            assert!(!slots.is_empty());
+            // The third instance is outside the frustum.
+            for inst in 0..2u32 {
+                for leaf in 0..s.dag.clusters.len() {
+                    if s.dag.level[leaf] != 0 {
+                        continue;
+                    }
+                    let (mut at, mut covered) = (leaf, 0u32);
+                    loop {
+                        if let Some(&(lo, hi)) = drawn.get(&(inst, at)) {
+                            assert!(
+                                lo.abs_diff(covered) <= 2,
+                                "dist={dist} tau={tau} inst={inst} leaf={leaf}: [{lo}, {hi}) after {covered}"
+                            );
+                            covered = hi;
+                        }
+                        let Some(next) = s.dag.consumer_group[at]
+                            .and_then(|group| s.dag.produced_by[group as usize].first())
+                        else {
+                            break;
+                        };
+                        at = *next as usize;
+                    }
+                    assert_eq!(covered, FADE_ONE, "dist={dist} tau={tau} inst={inst} leaf={leaf}");
+                }
+            }
+        }
+    }
+    assert!(faded > 0, "no distance put a level change inside its fade");
 }

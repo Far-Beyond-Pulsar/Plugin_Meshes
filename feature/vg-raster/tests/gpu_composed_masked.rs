@@ -410,6 +410,7 @@ fn covered_by(
     }
     let mut targets = VgTargets::new(&g.device, W, H, &raster);
     let inputs = VgRasterInputs {
+        fade_base: 0,
         frame: 0,
         render_scale: 1.0,
         camera: &camera,
