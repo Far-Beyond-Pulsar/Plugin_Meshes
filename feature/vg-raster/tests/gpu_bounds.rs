@@ -149,7 +149,7 @@ fn run(g: &Gpu, force_fallback: bool) -> Output {
         visible: &buffers.3,
         vg_instances: &buffers.4,
         objects: &buffers.5,
-        composed: None,
+        published: None,
         contexts: None,
         hw_indirect: &buffers.6,
         hw_indirect_offset: 0,

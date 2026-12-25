@@ -1,6 +1,6 @@
 // Shared helpers of the virtual-geometry shade modules. The includer declares
 // `static_objects: array<vec4<u32>>` (the scene join's 240-byte rows as words
-// by fours), `vg_composed_words: array<vec4<u32>>` (the composed rows, same layout),
+// by fours), `vg_published_words: array<vec4<u32>>` (the published rows, same layout),
 // `vg_composed_parts: VgComposedTable`, `cameras: array<Camera, 2>` and
 // `coordinate_spaces: array<mat4x4<f32>>`; `lib.rs` composes the row accessor
 // (`vgs_row`, `vgs_row_read4`, `vgs_row_read`: `helio_vg_format::object_words_wgsl`) and the

@@ -163,7 +163,7 @@ pub struct CladeSettings {
     pub dither: f32,
     /// [`helio_vg_format::composed::ComposedHeader::forced_level`]: 0 none, else the level + 1.
     pub force_level: u32,
-    /// What the foliage run's cull tests below a whole plant.
+    /// What the cull tests of composed plants and their pieces.
     pub cull: VgCullScope,
 }
 

@@ -692,11 +692,16 @@ impl ApplicationHandler for App {
             .and_then(|v| v.trim().parse::<f32>().ok())
             .filter(|v| v.is_finite() && *v >= 0.0)
             .unwrap_or_else(|| runtime.settings().tile_density_limit);
+        let crowded_error = std::env::var("VG_STRESS_PLANT_DETAIL")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .unwrap_or_else(|| runtime.settings().crowded_error);
         runtime.set_settings(VgRuntimeSettings {
             tau_px: tau,
             mode,
             page_budget_mb,
             tile_density_limit,
+            crowded_error,
             ..runtime.settings()
         });
         println!("[Museum] VG mode {mode:?} (VG_STRESS_MODE=auto|hw|off)");

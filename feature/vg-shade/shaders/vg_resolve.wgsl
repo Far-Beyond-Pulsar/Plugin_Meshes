@@ -36,7 +36,7 @@ const FLAG_SW: u32 = 1u;
 // (`vg_shade_points.wgsl`); VGS_INVALID where no virtual geometry won.
 @group(0) @binding(10) var<storage, read_write> pixel_program: array<u32>;
 // Composed instances' rows (`static_objects`' layout) and part table.
-@group(0) @binding(13) var<storage, read> vg_composed_words: array<vec4<u32>>;
+@group(0) @binding(13) var<storage, read> vg_published_words: array<vec4<u32>>;
 @group(0) @binding(14) var<storage, read> vg_composed_parts: VgComposedTable;
 // The frame's material programs by key (`VgShade::set_programs`): an
 // open-addressed table of a power-of-two count of rows {material class, graph
