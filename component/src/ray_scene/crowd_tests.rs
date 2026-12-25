@@ -9,7 +9,7 @@ use helio_mesh_api::{PackedVertex, SkinVertex};
 use pulsar_scenedb::gpu::{EngineGpuContext, RegionClassConfig, SceneGpuConfig};
 
 use super::*;
-use crate::components::{show_own_pose, show_shared_pose, show_shared_poses};
+use crate::components::{show_own_pose, show_shared_pose};
 use crate::mesh_cache::MeshSection;
 
 fn device() -> Option<(Arc<wgpu::Device>, Arc<wgpu::Queue>)> {
@@ -133,8 +133,8 @@ impl Stage {
             &self.skins,
             &skinned,
             &mut encoder,
+            &self.stats,
         );
-        self.rays.record(&mut encoder, &self.stats);
         self.queue.submit([encoder.finish()]);
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
     }
@@ -213,71 +213,4 @@ fn a_crowd_traces_one_blas_for_each_pose() {
     stage.frame();
     stage.frames(400, 0);
     assert_eq!(stage.blases(), (0, 0));
-}
-
-/// What a crowd costs the thread that prepares a frame, where everyone moves
-/// and goes on to another shared pose every frame:
-///
-/// ```text
-/// cargo test --release -p meshes_component --lib crowd_costs -- --ignored --nocapture
-/// ```
-#[test]
-#[ignore = "a measurement"]
-fn what_a_crowd_costs_to_prepare() {
-    const PEOPLE: usize = 10_000;
-    const POSES: usize = 64;
-    let Some(mut stage) = Stage::new() else {
-        eprintln!("skipping: no GPU adapter with ray queries available");
-        return;
-    };
-    let crowd: Vec<Entity> = (0..PEOPLE).map(|_| stage.character()).collect();
-    let poses: Vec<_> = (0..POSES).map(|at| pose(at as f32 * 0.01)).collect();
-    let mut took: [Vec<f64>; 3] = Default::default();
-    for frame in 0..400 {
-        let shown: Vec<_> = (crowd.iter().enumerate())
-            .map(|(at, entity)| (*entity, poses[(at * 7 + frame) % POSES].clone()))
-            .collect();
-        show_shared_poses(&mut stage.world, &shown);
-        for (at, entity) in crowd.iter().enumerate() {
-            let owner = stage.world.get::<ComponentOwner>(*entity).unwrap().entity();
-            let mut place = stage.world.get_mut::<Transform>(owner).unwrap();
-            place.get_mut().position = [(at % 100) as f64, 0.0, (at / 100 + frame % 9) as f64];
-        }
-        stage.world.flush_gpu_mirror(&stage.queue);
-        let mut encoder = stage.device.create_command_encoder(&Default::default());
-        let mut time = |what: usize, from: Instant| {
-            if frame >= 200 {
-                took[what].push(from.elapsed().as_secs_f64() * 1e3);
-            }
-        };
-        let from = Instant::now();
-        let skinned = stage
-            .skins
-            .update(&stage.world, None, &stage.queue, &mut encoder);
-        time(0, from);
-        let from = Instant::now();
-        stage.rays.prepare(
-            &stage.world,
-            DVec3::ZERO,
-            DVec3::ZERO,
-            RayTracingSettings::default(),
-            &stage.skins,
-            &skinned,
-            &mut encoder,
-        );
-        time(1, from);
-        let from = Instant::now();
-        stage.rays.record(&mut encoder, &stage.stats);
-        time(2, from);
-        stage.queue.submit([encoder.finish()]);
-        let _ = stage.device.poll(wgpu::PollType::wait_indefinitely());
-    }
-    println!("{PEOPLE} people, {} traced", stage.rays.instance_count());
-    for (what, took) in ["skin cache", "ray scene, reading", "ray scene, recording"]
-        .iter()
-        .zip(&mut took)
-    {
-        took.sort_by(f64::total_cmp);
-        println!("{what}: {:.3} ms", took[took.len() / 2]);
-    }
 }

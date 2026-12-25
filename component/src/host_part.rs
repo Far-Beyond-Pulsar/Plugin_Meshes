@@ -99,16 +99,6 @@ pub struct MeshesHostPart {
     /// Microseconds the last frame's impostor sync and virtual-geometry sync
     /// took, reported with the frame's statistics.
     sync_micros: [u64; 2],
-    /// A frame between [`RenderHostPart::publish_frame`] and
-    /// [`RenderHostPart::finish_publishing`].
-    publishing: Option<Publishing>,
-}
-
-/// What `publish_frame` recorded so far (skinning, bottom levels), and what
-/// the ray-traced scene took of it.
-struct Publishing {
-    encoder: wgpu::CommandEncoder,
-    ray_time: std::time::Duration,
 }
 
 enum RayScene {
@@ -136,7 +126,6 @@ impl MeshesHostPart {
             expected_geometry: Default::default(),
             skin_cache: None,
             sync_micros: [0; 2],
-            publishing: None,
         }
     }
 
@@ -459,43 +448,13 @@ impl RenderHostPart for MeshesHostPart {
             profiling::profile_scope!("skin_cache.update");
             skins.update(&scene.world, view.as_ref(), &queue, &mut encoder)
         };
-        let mut ray_time = std::time::Duration::ZERO;
-        if let RayScene::Ready(rays) = &mut self.ray_scene {
-            profiling::profile_scope!("ray_scene.prepare");
-            let started = std::time::Instant::now();
-            rays.set_instance_sets(self.instanced.ray_sets());
-            rays.set_opaque_glass_shadows(transparency_settings().opaque_shadows);
-            rays.prepare(
-                &scene.world,
-                renderer.world_origin(),
-                camera.map_or(renderer.world_origin(), |camera| camera.eye),
-                settings,
-                skins,
-                &skin_frame,
-                &mut encoder,
-            );
-            ray_time = started.elapsed();
-        }
-        self.publishing = Some(Publishing { encoder, ray_time });
-    }
-
-    fn finish_publishing(&mut self, renderer: &mut helio::Renderer) {
-        let Some(Publishing {
-            mut encoder,
-            mut ray_time,
-        }) = self.publishing.take()
-        else {
-            return;
-        };
         let stats = renderer.frame_stats().clone();
-        if let Some(skins) = &self.skin_cache {
-            skins.report(&stats);
-        }
+        skins.report(&stats);
         self.impostors.report(&stats);
         self.instanced.report(&stats);
         #[cfg(feature = "prepare")]
         self.loading.follow(self.virtual_geometry.loading_meshes(), std::time::Instant::now());
-        self.detail.update(self.virtual_geometry.runtime(), renderer.device(), &stats);
+        self.detail.update(self.virtual_geometry.runtime(), &device, &stats);
         let geometry = self.virtual_geometry.geometry_bytes();
         stats.add_named(helio_mesh_api::stats::VG_FALLBACK_BYTES, geometry.fallback);
         stats.add_named(helio_mesh_api::stats::VG_CLASSIC_BYTES, geometry.classic);
@@ -510,18 +469,30 @@ impl RenderHostPart for MeshesHostPart {
             self.sync_micros[1],
         );
         if let RayScene::Ready(rays) = &mut self.ray_scene {
-            profiling::profile_scope!("ray_scene.record");
+            profiling::profile_scope!("ray_scene.prepare");
             let started = std::time::Instant::now();
-            rays.record(&mut encoder, &stats);
-            ray_time += started.elapsed();
+            rays.set_instance_sets(self.instanced.ray_sets());
+            rays.set_opaque_glass_shadows(transparency_settings().opaque_shadows);
+            rays.prepare(
+                &scene.world,
+                renderer.world_origin(),
+                camera.map_or(renderer.world_origin(), |camera| camera.eye),
+                settings,
+                skins,
+                &skin_frame,
+                &mut encoder,
+                &stats,
+            );
             stats.add_named(
                 helio_mesh_api::stats::CPU_RAY_SCENE_PREPARE_US,
-                ray_time.as_micros() as u64,
+                started.elapsed().as_micros() as u64,
             );
         }
-        // Finished beside the frame's recording: the acceleration structures'
-        // builds are encoded there.
-        renderer.submit_with_frame(encoder);
+        {
+            // The acceleration structure builds are encoded here.
+            profiling::profile_scope!("meshes publish: finish");
+            renderer.submit_with_frame(encoder.finish());
+        }
         if let RayScene::Ready(rays) = &self.ray_scene {
             if let Some(scene_rays) = rays.scene_rays() {
                 renderer
