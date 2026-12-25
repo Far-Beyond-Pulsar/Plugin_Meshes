@@ -266,6 +266,7 @@ impl Poses {
         *apart.select_nth_unstable_by(at, f32::total_cmp).1
     }
 }
+
 /// The original surface, for the influences of vertices the simplifier placed.
 pub(crate) struct Source<'a> {
     v: Vertices<'a>,
@@ -309,8 +310,10 @@ impl<'a> Source<'a> {
 }
 
 /// The influences of the vertices `result`, simplified from `input`, placed: those of the
-/// `original` surface where they are, one for all vertices at a place. `reach` is how far the
-/// simplifier may have moved them from it.
+/// `original` surface where they are, one for all vertices at a place. Of that surface only
+/// the connected piece a vertex is of counts: where a character is made of parts that reach
+/// into each other, a head into its neck, the nearest surface may be another joint's.
+/// `reach` is how far the simplifier may have moved them from it.
 pub(crate) fn of_placed(
     vs: &VertexStore,
     input: &[Tri],
@@ -340,7 +343,22 @@ pub(crate) fn of_placed(
     for &v in input.iter().flat_map(|t| &t.v) {
         there.entry(vs.pid[v as usize]).and_modify(|x| *x = v.min(*x)).or_insert(v);
     }
-    let source = Source::new(Vertices { pos: &vs.pos, moved: &vs.skin }, original);
+    let v = Vertices { pos: &vs.pos, moved: &vs.skin };
+    let mut sources: HashMap<u32, Vec<[u32; 3]>> = HashMap::new();
+    for t in original {
+        sources.entry(vs.piece[t[0] as usize]).or_default().push(t);
+    }
+    // The original triangles follow their nearest cluster, which may be of another piece: one
+    // that has none here is what its input is.
+    let mut own: HashMap<u32, Vec<[u32; 3]>> = HashMap::new();
+    for t in input {
+        let piece = vs.piece[t.v[0] as usize];
+        if !sources.contains_key(&piece) {
+            own.entry(piece).or_default().push(t.v);
+        }
+    }
+    sources.extend(own);
+    let sources: HashMap<u32, Source> = sources.into_iter().map(|(piece, t)| (piece, Source::new(v, t))).collect();
     let (mut stack, mut near) = (Stack::default(), Vec::new());
     let mut wedges: Vec<Option<Influences>> = vec![None; result.wedges as usize];
     result
@@ -349,7 +367,7 @@ pub(crate) fn of_placed(
         .map(|v| match v.pid {
             NewPid::Existing(p) => vs.skin[there[&p] as usize],
             NewPid::Wedge(w) => *wedges[w as usize]
-                .get_or_insert_with(|| source.at(v.pos, normals[w as usize], reach, &mut stack, &mut near)),
+                .get_or_insert_with(|| sources[&v.piece].at(v.pos, normals[w as usize], reach, &mut stack, &mut near)),
         })
         .collect()
 }

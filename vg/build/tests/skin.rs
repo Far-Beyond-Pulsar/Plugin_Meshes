@@ -40,6 +40,8 @@ struct Arm {
 const RADIUS: f32 = 0.25;
 const SOFT: f32 = 0.3;
 const JOINTS: usize = 4;
+/// Half the length of a part of [`Arm::of_parts`].
+const REACH: f32 = 0.6;
 
 impl Arm {
     fn new(along: usize, around: usize, moved: impl Fn(f32) -> Influences) -> Self {
@@ -69,6 +71,41 @@ impl Arm {
             }
             indices.extend([ends[0], v(0, j + 1), v(0, j)]);
             indices.extend([ends[1], v(along, j), v(along, j + 1)]);
+        }
+        Self {
+            positions,
+            indices,
+            influences,
+            parents: vec![Skin::NO_PARENT, 0, 1, 2],
+            pivots: (0..JOINTS).map(|j| [j as f32, 0.0, 0.0]).collect(),
+        }
+    }
+
+    /// The arm of a jointed doll: an ellipsoid a joint, each reaching into the next.
+    fn of_parts(along: usize, around: usize) -> Self {
+        let (mut positions, mut influences, mut indices) = (Vec::new(), Vec::new(), Vec::new());
+        for joint in 0..JOINTS {
+            let base = positions.len() as u32;
+            for i in 0..=along {
+                let (r, x) = (std::f32::consts::PI * i as f32 / along as f32).sin_cos();
+                // One vertex at each end, `around` between.
+                for j in 0..if i == 0 || i == along { 1 } else { around } {
+                    let (sin, cos) = (std::f32::consts::TAU * j as f32 / around as f32).sin_cos();
+                    positions.push([joint as f32 + 0.5 - REACH * x, RADIUS * r * cos, RADIUS * r * sin]);
+                    influences.push(Influences::rigid(joint as u16));
+                }
+            }
+            let v = |i: usize, j: usize| match i {
+                0 => base,
+                i if i == along => base + 1 + ((along - 1) * around) as u32,
+                i => base + 1 + ((i - 1) * around + j % around) as u32,
+            };
+            for j in 0..around {
+                for i in 0..along {
+                    let (a, b, c, d) = (v(i, j), v(i + 1, j), v(i, j + 1), v(i + 1, j + 1));
+                    indices.extend([[a, c, b], [b, c, d]].iter().filter(|t| t[0] != t[1] && t[1] != t[2] && t[0] != t[2]).flatten());
+                }
+            }
         }
         Self {
             positions,
@@ -251,6 +288,28 @@ fn a_posed_cut_is_within_its_error() {
         plain_fails += usize::from(apart > cut_plain.error + LATTICE);
     }
     assert!(plain_fails > 0, "poses that a build at rest passes test nothing");
+}
+
+/// Parts that reach into each other each keep their own joint: where they overlap, the
+/// nearest surface to a vertex may be another's, and one vertex that goes with it tears its
+/// part across the pose, which no coarse level survives.
+#[test]
+fn parts_that_overlap_move_with_their_own_joint() {
+    let arm = Arm::of_parts(48, 48);
+    let file = arm.build(Some(&arm.skin()));
+    let mut finer = arm.indices.len() / 3;
+    for error in [0.004, 0.012, 0.04] {
+        let cut = cut(&file, &arm, error);
+        let apart = posed_apart(&arm, &cut);
+        println!("{error}: {} triangles, posed {apart:.4} of {:.4}", cut.tris.len(), cut.error);
+        assert!(cut.tris.len() * 3 < finer * 2, "{error}: {} triangles after {finer}", cut.tris.len());
+        finer = cut.tris.len();
+        assert!(apart <= cut.error + LATTICE, "{error}: posed {apart}, its error {}", cut.error);
+        for t in &cut.tris {
+            let joints = t.map(|v| cut.vertices[v].1);
+            assert!(joints.iter().all(|j| *j == joints[0] && j.iter().count() == 1), "{error}: {joints:?}");
+        }
+    }
 }
 
 #[test]
