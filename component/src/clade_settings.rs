@@ -215,12 +215,15 @@ mod tests {
     use super::*;
     use helio_settings::{Applies, Value};
 
-    /// At the default render scale a project without keys draws what it did when these sizes were in render
-    /// pixels, to a few percent.
+    /// The render scale the tuning was measured at. Fixed: the host's default scale moves, and a size on
+    /// screen does not follow it.
+    const MEASURED_AT: f32 = 0.75;
+
+    /// At the scale it was measured at a project without keys draws what it did when these sizes were in
+    /// render pixels, to a few percent.
     #[test]
-    fn the_defaults_are_the_measured_tuning_at_the_default_scale() {
-        let scale = helio_settings::upscale::render_scale(&helio_settings::RENDERER.defaults());
-        let now = CladeSettings::default().at_scale(scale);
+    fn the_defaults_are_the_measured_tuning_at_its_scale() {
+        let now = CladeSettings::default().at_scale(MEASURED_AT);
         let near = |a: f32, b: f32| assert!((a / b - 1.0).abs() < 0.03, "{a} for {b}");
         let t = Tuning::DEFAULT;
         near(now.tuning.pixel_error, t.pixel_error);
