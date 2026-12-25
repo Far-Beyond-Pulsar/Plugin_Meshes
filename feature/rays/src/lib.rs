@@ -952,7 +952,12 @@ impl RenderPass for MeshRayPass {
             .try_buffer(mesh.proxy_vertices)
             .zip(ctx.try_buffer(mesh.proxy_indices));
         let skinned = ctx.try_buffer(mesh.skinned_vertices);
-        let scene = match (tlas, instances.as_ref(), vertices.as_ref(), indices.as_ref()) {
+        let scene = match (
+            tlas,
+            instances.as_ref(),
+            vertices.as_ref(),
+            indices.as_ref(),
+        ) {
             (Some(tlas), Some(instances), Some(vertices), Some(indices)) => Some(MeshRayScene {
                 tlas,
                 instances,
@@ -973,13 +978,8 @@ impl RenderPass for MeshRayPass {
             .map(|(table, views)| table.bindings(views));
         let materials = material_rows.as_ref().map(|m| &m.buffer).zip(textures);
         let mut cmds = ctx.graphics_cmds();
-        self.tracer().record(
-            ctx.device,
-            &mut cmds,
-            stream.bindings(),
-            scene,
-            materials,
-        );
+        self.tracer()
+            .record(ctx.device, &mut cmds, stream.bindings(), scene, materials);
         Ok(())
     }
 }

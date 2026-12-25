@@ -39,18 +39,27 @@ fn the_gbuffer_shader_is_valid() {
 #[test]
 fn the_conservative_gbuffer_shader_declares_early_depth() {
     let source = conservative_draw_source();
-    assert!(source.contains("@early_depth_test(less_equal)"), "fs_main lost its declaration");
+    assert!(
+        source.contains("@early_depth_test(less_equal)"),
+        "fs_main lost its declaration"
+    );
     validate("impostor_gbuffer_conservative", &source);
 }
 
 #[test]
 fn the_near_hull_build_shader_is_valid() {
-    validate_resolved("impostor_hull_build", &helio_pass_impostor::HullBuilder::source());
+    validate_resolved(
+        "impostor_hull_build",
+        &helio_pass_impostor::HullBuilder::source(),
+    );
 }
 
 #[test]
 fn the_occupancy_shader_is_valid() {
-    validate_resolved("impostor_tiles", &helio_pass_impostor::TileBuilder::source());
+    validate_resolved(
+        "impostor_tiles",
+        &helio_pass_impostor::TileBuilder::source(),
+    );
 }
 
 #[test]
@@ -149,8 +158,9 @@ fn the_bake_trace_shader_compiles_under_fxc() {
 #[test]
 fn the_traced_resolve_keeps_the_directional_visibility_an_array() {
     use helio_pass_impostor::traced;
-    let source = helio_core::shader::resolve_with(traced::resolve_source(), &traced::traced_snippets())
-        .into_owned();
+    let source =
+        helio_core::shader::resolve_with(traced::resolve_source(), &traced::traced_snippets())
+            .into_owned();
     let module = naga::front::wgsl::parse_str(&source).expect("the resolve shader parses");
     for wanted in ["prior", "visibility"] {
         let (_, global) = module

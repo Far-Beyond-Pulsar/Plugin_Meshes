@@ -8,7 +8,10 @@
 #![allow(dead_code)]
 
 use helio_pass_vg_cull::reference::RefAsset;
-use helio_vg_format::{GpuCluster, GpuClusterBounds, GpuGroupRef, GpuHierarchyNode, GpuNodeBox, NODE_INVALID, NODE_LEAF_BIT};
+use helio_vg_format::{
+    GpuCluster, GpuClusterBounds, GpuGroupRef, GpuHierarchyNode, GpuNodeBox, NODE_INVALID,
+    NODE_LEAF_BIT,
+};
 
 pub const INF: f32 = f32::INFINITY;
 
@@ -266,12 +269,21 @@ pub fn build(leaves: usize, interleave: bool) -> SynthDag {
         let sources: Option<Vec<u32>> = g
             .inputs
             .iter()
-            .map(|c| groups.iter().position(|p| p.outputs.contains(c)).map(|p| p as u32))
+            .map(|c| {
+                groups
+                    .iter()
+                    .position(|p| p.outputs.contains(c))
+                    .map(|p| p as u32)
+            })
             .collect();
         if let Some(mut sources) = sources {
             sources.sort_unstable();
             sources.dedup();
-            let least = g.inputs.iter().map(|&c| clusters[c as usize].self_error).fold(f32::INFINITY, f32::min);
+            let least = g
+                .inputs
+                .iter()
+                .map(|&c| clusters[c as usize].self_error)
+                .fold(f32::INFINITY, f32::min);
             group_ref = group_ref.simplified_from(least, sources);
         }
         group_refs.push(group_ref);
@@ -304,7 +316,11 @@ pub fn build(leaves: usize, interleave: bool) -> SynthDag {
             sphere: g.sphere,
             mpe: g.error,
             child: NODE_LEAF_BIT | gi as u32,
-            bounds: GpuNodeBox::holding(g.inputs.iter().map(|&c| bounds_of(&clusters[c as usize]).into())),
+            bounds: GpuNodeBox::holding(
+                g.inputs
+                    .iter()
+                    .map(|&c| bounds_of(&clusters[c as usize]).into()),
+            ),
         })
         .collect();
     items.sort_by(|a, b| a.sphere[0].partial_cmp(&b.sphere[0]).unwrap());

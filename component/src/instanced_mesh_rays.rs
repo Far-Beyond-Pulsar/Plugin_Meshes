@@ -21,7 +21,7 @@
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use glam::{DMat4, DVec3, Mat3, Mat4, Vec3};
@@ -126,7 +126,13 @@ impl NearInstances {
     #[cfg(test)]
     pub(crate) fn of(holder: Entity, count: usize) -> Self {
         Self {
-            near: vec![NearInstance { mesh: holder, world: DMat4::IDENTITY }; count],
+            near: vec![
+                NearInstance {
+                    mesh: holder,
+                    world: DMat4::IDENTITY
+                };
+                count
+            ],
             templates: HashSet::from([holder]),
             stale: true,
             ..Default::default()
@@ -215,7 +221,8 @@ impl NearInstances {
         let standins = standins.clone();
         let (tx, rx) = mpsc::channel();
         helio_tasks::submit(
-            helio_tasks::JobSpec::new("Find mesh instances near the eye for rays".to_owned()).owner("meshes"),
+            helio_tasks::JobSpec::new("Find mesh instances near the eye for rays".to_owned())
+                .owner("meshes"),
             move |task| {
                 task.set_phase("Reading instance records");
                 let near = nearest(&sets, eye, &traces);
@@ -244,7 +251,9 @@ impl NearInstances {
         let at_once = *revision != self.revision || self.near.is_empty();
         if !at_once
             && now.saturating_duration_since(since) < WAIT
-            && wanted.iter().any(|&mesh| structure(mesh) == Structure::Coming)
+            && wanted
+                .iter()
+                .any(|&mesh| structure(mesh) == Structure::Coming)
         {
             return Vec::new();
         }
@@ -303,12 +312,18 @@ impl NearInstances {
     ) {
         debug_assert!(self.rows.is_empty(), "attached twice");
         for near in &self.near {
-            let Some((geometry_id, rows)) = template(near.mesh) else { continue };
+            let Some((geometry_id, rows)) = template(near.mesh) else {
+                continue;
+            };
             let first = table.add(rows, 0);
             self.rows.push((first, rows.len() as u32));
             moved_slots.push(slots.len());
             slots.push(Entity::DANGLING);
-            instances.push(TlasInstanceInput { geometry_id, transform: transform(near.world), custom_data: first });
+            instances.push(TlasInstanceInput {
+                geometry_id,
+                transform: transform(near.world),
+                custom_data: first,
+            });
             masks.push(SET_MASK);
         }
         for cell in &self.standins.cells {
@@ -379,9 +394,17 @@ fn nearest(sets: &RaySets, eye: DVec3, traces: &impl Fn(f64, f64) -> bool) -> Ve
     for (at, set) in sets.sets.iter().enumerate() {
         let offset = Vec3::from_slice(&set.bounds).length();
         let stretch = stretch_of(set.object);
-        let reaches = set.placements.reach.read().unwrap_or_else(|p| p.into_inner()).clone();
+        let reaches = set
+            .placements
+            .reach
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
         for (cell_at, (cell, reach)) in set.placements.cells().iter().zip(&reaches).enumerate() {
-            let (min, max) = (Vec3::from(cell.min).as_dvec3(), Vec3::from(cell.max).as_dvec3());
+            let (min, max) = (
+                Vec3::from(cell.min).as_dvec3(),
+                Vec3::from(cell.max).as_dvec3(),
+            );
             // The largest piece a cell may hold, and how near its middle may be: a piece's
             // middle lies off its position, and the cell's box holds the positions.
             let reach = f64::from(Vec3::from(*reach).length()) * stretch;
@@ -389,7 +412,9 @@ fn nearest(sets: &RaySets, eye: DVec3, traces: &impl Fn(f64, f64) -> bool) -> Ve
             let center = set.object.transform_point3((min + max) * 0.5);
             let around = (max - min).length() * 0.5 * stretch + f64::from(offset) * reach;
             let distance = (center.distance(eye) - around).max(0.0);
-            if traces(distance, radius) && (set.draw_distance <= 0.0 || distance < f64::from(set.draw_distance)) {
+            if traces(distance, radius)
+                && (set.draw_distance <= 0.0 || distance < f64::from(set.draw_distance))
+            {
                 cells.push((radius / distance.max(1.0), at, cell_at));
             }
         }
@@ -399,7 +424,11 @@ fn nearest(sets: &RaySets, eye: DVec3, traces: &impl Fn(f64, f64) -> bool) -> Ve
     let (mut taken, mut dropped) = (0, false);
     while taken < cells.len() {
         let full = found.len() >= sets.most;
-        if full && found.last().is_none_or(|smallest| cells[taken].0 <= smallest.0) {
+        if full
+            && found
+                .last()
+                .is_none_or(|smallest| cells[taken].0 <= smallest.0)
+        {
             break;
         }
         let (first, mut held) = (taken, 0);
@@ -416,7 +445,8 @@ fn nearest(sets: &RaySets, eye: DVec3, traces: &impl Fn(f64, f64) -> bool) -> Ve
         dropped |= found.len() > sets.most;
         found.truncate(sets.most);
     }
-    sets.beyond.store(dropped || taken < cells.len(), Ordering::Relaxed);
+    sets.beyond
+        .store(dropped || taken < cells.len(), Ordering::Relaxed);
     sets.traced.store(found.len(), Ordering::Relaxed);
     found.into_iter().map(|(_, near)| near).collect()
 }
@@ -434,16 +464,29 @@ fn read_cells(
     for &(_, at, cell) in cells {
         let set = &sets.sets[at];
         let placements = &set.placements;
-        if open.as_ref().is_none_or(|(path, _)| *path != &placements.path) {
+        if open
+            .as_ref()
+            .is_none_or(|(path, _)| *path != &placements.path)
+        {
             // A file that cannot be read is a finding of the host's.
-            let Ok(file) = engine_fs::virtual_fs::open_read(&placements.path) else { continue };
+            let Ok(file) = engine_fs::virtual_fs::open_read(&placements.path) else {
+                continue;
+            };
             open = Some((&placements.path, file));
         }
         let Some((_, file)) = &mut open else { continue };
         let cell = &placements.cells()[cell];
-        let Ok(records) = placements.index.records(file, placements.set, cell.first, cell.count) else { continue };
+        let Ok(records) = placements
+            .index
+            .records(file, placements.set, cell.first, cell.count)
+        else {
+            continue;
+        };
         for record in records {
-            let local = Mat4::from_mat3_translation(Mat3::from_cols_array_2d(&record.columns()), record.position.into());
+            let local = Mat4::from_mat3_translation(
+                Mat3::from_cols_array_2d(&record.columns()),
+                record.position.into(),
+            );
             let world = set.object * local.as_dmat4();
             let center = world.transform_point3(Vec3::from_slice(&set.bounds).as_dvec3());
             let distance = center.distance(eye);
@@ -451,7 +494,13 @@ fn read_cells(
             if traces(distance, radius)
                 && (set.draw_distance <= 0.0 || distance < f64::from(set.draw_distance))
             {
-                found.push((radius / distance.max(1.0), NearInstance { mesh: set.mesh, world }));
+                found.push((
+                    radius / distance.max(1.0),
+                    NearInstance {
+                        mesh: set.mesh,
+                        world,
+                    },
+                ));
             }
         }
     }
@@ -459,20 +508,28 @@ fn read_cells(
 
 /// A bound on how much `m` lengthens a vector.
 fn stretch_of(m: DMat4) -> f64 {
-    (m.x_axis.truncate().length_squared() + m.y_axis.truncate().length_squared() + m.z_axis.truncate().length_squared()).sqrt()
+    (m.x_axis.truncate().length_squared()
+        + m.y_axis.truncate().length_squared()
+        + m.z_axis.truncate().length_squared())
+    .sqrt()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use helio_mesh_api::{write_mesh_instances, MeshInstanceIndex, MeshInstanceRecord};
+    use helio_mesh_api::{MeshInstanceIndex, MeshInstanceRecord, write_mesh_instances};
 
     fn sets(path: std::path::PathBuf, count: usize) -> RaySets {
         let records: Vec<MeshInstanceRecord> = (0..count)
             .map(|i| {
                 let mirror = if i % 2 == 0 { -1.0 } else { 1.0 };
                 let axes = [[mirror, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 0.5]];
-                MeshInstanceRecord::new([(i % 200) as f32 * 4.0, 0.0, (i / 200) as f32 * 4.0], axes, 0).unwrap()
+                MeshInstanceRecord::new(
+                    [(i % 200) as f32 * 4.0, 0.0, (i / 200) as f32 * 4.0],
+                    axes,
+                    0,
+                )
+                .unwrap()
             })
             .collect();
         let mut sets = [("piece".to_owned(), records)];
@@ -512,13 +569,26 @@ mod tests {
         let near = nearest(&sets, eye, &|distance, _| distance < 40.0);
         // A disc of 40 m on a grid of 4 m.
         let expected = std::f64::consts::PI * 100.0;
-        assert!((near.len() as f64 - expected).abs() < 20.0, "{}", near.len());
-        assert!(near.iter().all(|n| n.world.w_axis.truncate().distance(eye) < 40.0));
-        assert!(near.iter().any(|n| n.world.determinant() < 0.0), "mirrors stay mirrors");
+        assert!(
+            (near.len() as f64 - expected).abs() < 20.0,
+            "{}",
+            near.len()
+        );
+        assert!(
+            near.iter()
+                .all(|n| n.world.w_axis.truncate().distance(eye) < 40.0)
+        );
+        assert!(
+            near.iter().any(|n| n.world.determinant() < 0.0),
+            "mirrors stay mirrors"
+        );
         let all = nearest(&sets, eye, &|_, _| true);
         assert_eq!(all.len(), 4096);
         assert!(sets.beyond.load(Ordering::Relaxed));
-        let farthest = all.iter().map(|n| n.world.w_axis.truncate().distance(eye)).fold(0.0, f64::max);
+        let farthest = all
+            .iter()
+            .map(|n| n.world.w_axis.truncate().distance(eye))
+            .fold(0.0, f64::max);
         assert!(farthest < 200.0, "the ones around the eye: {farthest}");
         sets.most = 100;
         assert_eq!(nearest(&sets, eye, &|_, _| true).len(), 100);
@@ -530,16 +600,28 @@ mod tests {
     /// eye might hold a piece right at it.
     #[test]
     fn a_large_instance_far_off_is_traced_before_small_ones_around_the_eye() {
-        let dir = std::env::temp_dir().join(format!("pulsar_ray_sets_large_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("pulsar_ray_sets_large_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("large.meshinstances");
         let at = |position, size: f32| {
-            MeshInstanceRecord::new(position, [[size, 0.0, 0.0], [0.0, size, 0.0], [0.0, 0.0, size]], 0).unwrap()
+            MeshInstanceRecord::new(
+                position,
+                [[size, 0.0, 0.0], [0.0, size, 0.0], [0.0, 0.0, size]],
+                0,
+            )
+            .unwrap()
         };
-        let pebbles = (0..40_000).map(|i| at([(i % 200) as f32 * 4.0, 0.0, (i / 200) as f32 * 4.0], 0.5)).collect();
-        let mut file = [("pebble".to_owned(), pebbles), ("cliff".to_owned(), vec![at([402.0, 0.0, 582.0], 60.0)])];
+        let pebbles = (0..40_000)
+            .map(|i| at([(i % 200) as f32 * 4.0, 0.0, (i / 200) as f32 * 4.0], 0.5))
+            .collect();
+        let mut file = [
+            ("pebble".to_owned(), pebbles),
+            ("cliff".to_owned(), vec![at([402.0, 0.0, 582.0], 60.0)]),
+        ];
         write_mesh_instances(&mut std::fs::File::create(&path).unwrap(), &mut file).unwrap();
-        let index = Arc::new(MeshInstanceIndex::read(&mut std::fs::File::open(&path).unwrap()).unwrap());
+        let index =
+            Arc::new(MeshInstanceIndex::read(&mut std::fs::File::open(&path).unwrap()).unwrap());
         let of = |set: usize, size: f32| RaySet {
             placements: Arc::new(Placements {
                 path: path.clone(),
@@ -555,7 +637,11 @@ mod tests {
             draw_distance: 0.0,
         };
         let pebbles_first = index.sets[0].name == "pebble";
-        let sizes = if pebbles_first { [0.5, 60.0] } else { [60.0, 0.5] };
+        let sizes = if pebbles_first {
+            [0.5, 60.0]
+        } else {
+            [60.0, 0.5]
+        };
         let sets = RaySets {
             revision: 1,
             most: 256,
@@ -569,7 +655,10 @@ mod tests {
         assert_eq!(near.len(), 256);
         assert!(near[0].world.w_axis.z == 582.0, "the cliff looks largest");
         // And the pebbles kept are the nearest ones: 255 of a 4 m grid lie within 36 m.
-        let farthest = near[1..].iter().map(|n| n.world.w_axis.truncate().distance(eye)).fold(0.0, f64::max);
+        let farthest = near[1..]
+            .iter()
+            .map(|n| n.world.w_axis.truncate().distance(eye))
+            .fold(0.0, f64::max);
         assert!(farthest < 40.0, "{farthest}");
         assert!(sets.beyond.load(Ordering::Relaxed));
         let _ = std::fs::remove_dir_all(dir);
@@ -581,7 +670,12 @@ mod tests {
     fn the_old_instances_stay_until_the_new_ones_can_be_traced() {
         let mut world = pulsar_scenedb::World::new();
         let (a, b) = (world.spawn(), world.spawn());
-        let of = |mesh| vec![NearInstance { mesh, world: DMat4::IDENTITY }];
+        let of = |mesh| {
+            vec![NearInstance {
+                mesh,
+                world: DMat4::IDENTITY,
+            }]
+        };
         let start = Instant::now();
         let waiting = |revision| NearInstances {
             near: of(a),
@@ -595,10 +689,17 @@ mod tests {
         assert!(near.near == of(a) && near.is_template(b) && !near.is_stale());
         assert_eq!(near.advance(start, |_| Structure::Built), [a]);
         assert!(near.near == of(b) && !near.is_template(a) && near.is_stale());
-        assert!(near.advance(start, |_| Structure::Built).is_empty(), "nothing waits");
+        assert!(
+            near.advance(start, |_| Structure::Built).is_empty(),
+            "nothing waits"
+        );
 
         assert_eq!(waiting(1).advance(start, |_| Structure::Never), [a]);
-        assert_eq!(waiting(2).advance(start, |_| Structure::Coming), [a], "an edit");
+        assert_eq!(
+            waiting(2).advance(start, |_| Structure::Coming),
+            [a],
+            "an edit"
+        );
         let mut near = waiting(1);
         near.advance(start, |_| Structure::Coming);
         assert_eq!(near.advance(start + WAIT, |_| Structure::Coming), [a]);
@@ -609,10 +710,20 @@ mod tests {
         let mut table = RayTable::default();
         let first = table.add(&[RayInstance::default()], 0);
         let mut slots = vec![Entity::DANGLING];
-        let mut instances = vec![TlasInstanceInput { geometry_id: 1, transform: [0.0; 12], custom_data: first }];
+        let mut instances = vec![TlasInstanceInput {
+            geometry_id: 1,
+            transform: [0.0; 12],
+            custom_data: first,
+        }];
         let (mut masks, mut moved) = (vec![1u8], Vec::new());
         let mut near = NearInstances {
-            near: vec![NearInstance { mesh: Entity::DANGLING, world: DMat4::IDENTITY }; 3],
+            near: vec![
+                NearInstance {
+                    mesh: Entity::DANGLING,
+                    world: DMat4::IDENTITY
+                };
+                3
+            ],
             stale: true,
             ..Default::default()
         };
@@ -634,8 +745,23 @@ mod tests {
         );
         assert!(instances[1..].iter().all(|i| i.geometry_id == 7));
         assert_eq!(table.live(), 7);
-        assert!(near.detach(&mut slots, &mut instances, &mut masks, &mut table, &mut moved));
-        assert_eq!((slots.len(), instances.len(), masks.len(), table.live(), moved.len()), (1, 1, 1, 1, 0));
+        assert!(near.detach(
+            &mut slots,
+            &mut instances,
+            &mut masks,
+            &mut table,
+            &mut moved
+        ));
+        assert_eq!(
+            (
+                slots.len(),
+                instances.len(),
+                masks.len(),
+                table.live(),
+                moved.len()
+            ),
+            (1, 1, 1, 1, 0)
+        );
         assert!(near.is_stale(), "they come back");
     }
 }

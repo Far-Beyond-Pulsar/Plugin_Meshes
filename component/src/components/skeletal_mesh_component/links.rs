@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use pulsar_scenedb::{AssetId, Entity, World};
 
-use super::{asset_id_for_ref, path_for_ref, rest_pose, SkeletalMeshComponent};
+use super::{SkeletalMeshComponent, asset_id_for_ref, path_for_ref, rest_pose};
 
 /// Attach again every skinned mesh whose link now resolves to another file, and
 /// load again those whose skeleton does (its rest pose is read with the mesh).

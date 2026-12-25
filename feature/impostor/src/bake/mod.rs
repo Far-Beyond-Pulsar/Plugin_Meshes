@@ -15,9 +15,7 @@ mod baker;
 mod job;
 
 pub use baker::{Baker, BATCHES_PER_SUBMISSION, MAX_BATCHES_PER_SUBMISSION};
-pub use job::{
-    cutout_layers, BakeAnswer, BakeBatch, BakeDemand, BakeJob, BakeSlot, MAX_LAYERS,
-};
+pub use job::{cutout_layers, BakeAnswer, BakeBatch, BakeDemand, BakeJob, BakeSlot, MAX_LAYERS};
 
 use bytemuck::{Pod, Zeroable};
 use helio_mats::compute::MaterialKernel;

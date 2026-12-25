@@ -65,14 +65,22 @@ mod tests {
     use super::*;
 
     fn volume(center: [f64; 3]) -> CanopyVolume {
-        CanopyVolume { center, half_extents: [10.0, 5.0, 10.0], density: 0.5, crowns: 0.5 }
+        CanopyVolume {
+            center,
+            half_extents: [10.0, 5.0, 10.0],
+            density: 0.5,
+            crowns: 0.5,
+        }
     }
 
     #[test]
     fn a_volume_is_near_by_the_distance_to_its_box() {
         let v = volume([0.0, 0.0, 0.0]);
         assert!(volume_within(&v, [0.0, 0.0, 0.0], 1.0), "inside");
-        assert!(volume_within(&v, [15.0, 0.0, 0.0], 5.0), "5 m from the face");
+        assert!(
+            volume_within(&v, [15.0, 0.0, 0.0], 5.0),
+            "5 m from the face"
+        );
         assert!(!volume_within(&v, [15.0, 0.0, 0.0], 4.9));
         assert!(!volume_within(&v, [1000.0, 0.0, 0.0], 100.0));
     }

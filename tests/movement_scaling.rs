@@ -21,8 +21,8 @@ use engine_backend::scene::{SceneWorldExt, SpawnObject, Transform};
 use helio_component::components::ObjectMovability;
 use helio_core::{GpuCameraUniforms, PrepareContext, StandalonePorts};
 use helio_pass_object_batch::scene_join::{
-    BufferHandle, SceneBufferProjection, SceneDerivation, ENTITY_GENERATIONS_KEY, MATERIALS_KEY,
-    OBJECTS_KEY, OBJECTS_MOVED_KEY, OBJECTS_STRUCTURE_KEY,
+    BufferHandle, ENTITY_GENERATIONS_KEY, MATERIALS_KEY, OBJECTS_KEY, OBJECTS_MOVED_KEY,
+    OBJECTS_STRUCTURE_KEY, SceneBufferProjection, SceneDerivation,
 };
 use helio_pass_object_batch::{BatchInputs, BatchRun, ObjectBatchPass};
 use meshes_component::components::{MeshAssetPath, StaticMeshComponent};
@@ -296,6 +296,7 @@ impl Bench {
                 resize: false,
                 width: 64,
                 height: 64,
+                display: [64, 64],
                 delta_time: 0.016,
                 time: 0.0,
                 time_delta: 0.016,

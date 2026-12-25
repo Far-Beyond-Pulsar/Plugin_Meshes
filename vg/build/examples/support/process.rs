@@ -25,9 +25,16 @@ mod sys {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         pub fn GetCurrentProcess() -> *mut c_void;
-        pub fn GetProcessTimes(process: *mut c_void, created: *mut u64, exited: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
+        pub fn GetProcessTimes(
+            process: *mut c_void,
+            created: *mut u64,
+            exited: *mut u64,
+            kernel: *mut u64,
+            user: *mut u64,
+        ) -> i32;
         pub fn GlobalMemoryStatusEx(machine: *mut Machine) -> i32;
-        pub fn K32GetProcessMemoryInfo(process: *mut c_void, memory: *mut Memory, size: u32) -> i32;
+        pub fn K32GetProcessMemoryInfo(process: *mut c_void, memory: *mut Memory, size: u32)
+        -> i32;
     }
 }
 
@@ -37,7 +44,15 @@ pub fn cpu_seconds() -> f64 {
     {
         let (mut a, mut b, mut kernel, mut user) = (0u64, 0u64, 0u64, 0u64);
         // SAFETY: the four pointers are live, and a FILETIME is 8 bytes.
-        unsafe { sys::GetProcessTimes(sys::GetCurrentProcess(), &mut a, &mut b, &mut kernel, &mut user) };
+        unsafe {
+            sys::GetProcessTimes(
+                sys::GetCurrentProcess(),
+                &mut a,
+                &mut b,
+                &mut kernel,
+                &mut user,
+            )
+        };
         (kernel + user) as f64 * 1e-7
     }
     #[cfg(not(windows))]
@@ -63,7 +78,10 @@ pub fn peak_bytes() -> usize {
 pub fn free_bytes() -> Option<u64> {
     #[cfg(windows)]
     {
-        let mut machine = sys::Machine { size: std::mem::size_of::<sys::Machine>() as u32, ..Default::default() };
+        let mut machine = sys::Machine {
+            size: std::mem::size_of::<sys::Machine>() as u32,
+            ..Default::default()
+        };
         // SAFETY: `machine` is live and says its size.
         (unsafe { sys::GlobalMemoryStatusEx(&mut machine) } != 0).then_some(machine.values[1])
     }

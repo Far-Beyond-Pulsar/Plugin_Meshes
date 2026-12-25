@@ -12,16 +12,16 @@ use std::sync::{Arc, Mutex};
 use common::{bounds_of, build, SynthDag};
 use helio_core::graph::ports::{Io, Port, PortDecl, Texture};
 use helio_core::{
-    CommandRecorder, GpuCameraUniforms, PassContext, RenderGraph, RenderPass, PortReads,
+    CommandRecorder, GpuCameraUniforms, PassContext, PortReads, RenderGraph, RenderPass,
     SceneBufferProjection, SceneInput,
 };
 use helio_frame_api::depth::HIZ;
 use helio_pass_vg_bvh::gpu_types::{GpuBvhHeader, GpuBvhNode, NODE_LEAF_BIT};
 use helio_pass_vg_cull::reference::{choose_bin, select_clusters, RefBox, RefInstance, RefView};
 use helio_pass_vg_cull::{
-    pyramid, run_columns,
-    state, stats, stats_ext, TileValve, TileValveSample, VgCullConfig, VgCullCore, VgCullDemand,
-    VgCullEarlyPass, VgCullFrame, VgCullInputs, VgCullShare, BIN_COUNT, BIN_SW, BIN_SW_MASKED, MAX_BIN_CAPACITY, QUEUE_DEMAND_CEILING, TILE_WORDS,
+    pyramid, run_columns, state, stats, stats_ext, TileValve, TileValveSample, VgCullConfig,
+    VgCullCore, VgCullDemand, VgCullEarlyPass, VgCullFrame, VgCullInputs, VgCullShare, BIN_COUNT,
+    BIN_SW, BIN_SW_MASKED, FADE_ONE, MAX_BIN_CAPACITY, QUEUE_DEMAND_CEILING, TILE_WORDS,
 };
 use helio_vg_format::*;
 use helio_vg_stream::feedback::{self, FeedbackLayout};
@@ -40,7 +40,11 @@ fn gpu() -> Option<Gpu> {
     let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
     let mut adapter = None;
     // `HELIO_TEST_FALLBACK_ADAPTER` set: the software adapter only.
-    let order = if std::env::var_os("HELIO_TEST_FALLBACK_ADAPTER").is_some() { [true, true] } else { [false, true] };
+    let order = if std::env::var_os("HELIO_TEST_FALLBACK_ADAPTER").is_some() {
+        [true, true]
+    } else {
+        [false, true]
+    };
     for force_fallback_adapter in order {
         if let Ok(a) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
@@ -478,7 +482,12 @@ fn check_args(out: &PhaseOut, phase: usize, bin_capacity: u32) {
         let (first, count) = out.ranges[b];
         assert_eq!(
             &out.state[a + b * 4..a + b * 4 + 4],
-            &[helio_pass_vg_cull::hw_bin_vertex_count(b as u32), count, 0, 0],
+            &[
+                helio_pass_vg_cull::hw_bin_vertex_count(b as u32),
+                count,
+                0,
+                0
+            ],
             "hw draw args bin {b} (the base is the range word, not first_instance)"
         );
         assert_eq!(
@@ -694,7 +703,10 @@ fn a_group_of_refined_clusters_is_left_out_whole() {
         let each = upload(&g, &s);
         let taus = [0.05f32, 0.5, 2.0, 8.0];
         let run = |r: &Resources| {
-            let config = VgCullConfig { tile_density_limit: limit, ..stability_config() };
+            let config = VgCullConfig {
+                tile_density_limit: limit,
+                ..stability_config()
+            };
             let mut core = VgCullCore::new(&g.device, config);
             let mut frames = Vec::new();
             for tau in taus {
@@ -703,22 +715,39 @@ fn a_group_of_refined_clusters_is_left_out_whole() {
                 for d in [300.0, 340.0, 380.0] {
                     let (out, _) = frame_at(&g, &mut core, r, [31.0, 0.0, d]);
                     let words = read_words(&g, &r.feedback, u64::from(r.layout.words));
-                    let asked: BTreeSet<u32> = feedback::decode(&words, r.page_count).wanted.iter().map(|w| w.0).collect();
+                    let asked: BTreeSet<u32> = feedback::decode(&words, r.page_count)
+                        .wanted
+                        .iter()
+                        .map(|w| w.0)
+                        .collect();
                     let tested = out.state[stats_index(stats::CLUSTERS_TESTED)];
-                    frames.push((format!("finest_out={finest_out} limit={limit} tau={tau} distance={d}"), out.items, asked, tested));
+                    frames.push((
+                        format!("finest_out={finest_out} limit={limit} tau={tau} distance={d}"),
+                        out.items,
+                        asked,
+                        tested,
+                    ));
                 }
             }
             frames
         };
         let mut saved = 0;
-        for ((what, drawn, asked, tested), (_, drawn_each, asked_each, tested_each)) in run(&whole).into_iter().zip(run(&each)) {
+        for ((what, drawn, asked, tested), (_, drawn_each, asked_each, tested_each)) in
+            run(&whole).into_iter().zip(run(&each))
+        {
             assert!(!drawn.is_empty(), "{what}");
             assert_eq!(drawn, drawn_each, "{what}: drawn");
             assert_eq!(asked, asked_each, "{what}: asked for");
-            assert!(tested <= tested_each, "{what}: tested {tested} of {tested_each}");
+            assert!(
+                tested <= tested_each,
+                "{what}: tested {tested} of {tested_each}"
+            );
             saved += tested_each - tested;
         }
-        assert!(saved > 0, "finest_out={finest_out} limit={limit}: no group was left out");
+        assert!(
+            saved > 0,
+            "finest_out={finest_out} limit={limit}: no group was left out"
+        );
         eprintln!("finest_out={finest_out} limit={limit}: {saved} cluster tests saved");
     }
 }
@@ -733,7 +762,11 @@ fn only_what_is_in_the_view_asks_for_its_finer_page() {
     let mut s = scene(false);
     s.instances.truncate(1);
     let leaves = s.dag.leaf_count;
-    let finest: BTreeSet<u32> = s.dag.consumer_group[..leaves].iter().flatten().copied().collect();
+    let finest: BTreeSet<u32> = s.dag.consumer_group[..leaves]
+        .iter()
+        .flatten()
+        .copied()
+        .collect();
     for page in &finest {
         s.resident[*page as usize] = false;
     }
@@ -760,13 +793,30 @@ fn only_what_is_in_the_view_asks_for_its_finer_page() {
         run_phase(&g, &mut core, &r, 0);
         let words = read_words(&g, &r.feedback, u64::from(r.layout.words));
         let asked = feedback::decode(&words, r.page_count);
-        (asked.wanted.iter().map(|w| w.0).collect::<BTreeSet<u32>>(), asked.left_out as usize)
+        (
+            asked.wanted.iter().map(|w| w.0).collect::<BTreeSet<u32>>(),
+            asked.left_out as usize,
+        )
     };
-    let ((all, none_out), (view, view_out), (wide, wide_out)) = (run(None), run(Some(0.0)), run(Some(0.25)));
-    assert!(!all.is_disjoint(&finest) && none_out == 0, "{all:?}, {none_out} left out by default");
-    assert!(view.is_subset(&wide) && wide.is_subset(&all), "{view:?} {wide:?} {all:?}");
-    assert!(view.len() < wide.len(), "the margin asks for more: {view:?} {wide:?}");
-    assert_eq!((view.len() + view_out, wide.len() + wide_out), (all.len(), all.len()), "every page is asked for or counted");
+    let ((all, none_out), (view, view_out), (wide, wide_out)) =
+        (run(None), run(Some(0.0)), run(Some(0.25)));
+    assert!(
+        !all.is_disjoint(&finest) && none_out == 0,
+        "{all:?}, {none_out} left out by default"
+    );
+    assert!(
+        view.is_subset(&wide) && wide.is_subset(&all),
+        "{view:?} {wide:?} {all:?}"
+    );
+    assert!(
+        view.len() < wide.len(),
+        "the margin asks for more: {view:?} {wide:?}"
+    );
+    assert_eq!(
+        (view.len() + view_out, wide.len() + wide_out),
+        (all.len(), all.len()),
+        "every page is asked for or counted"
+    );
     // What is wholly inside the picture is asked for.
     let slope = (FOV * 0.5).tan() * W as f32 / H as f32;
     for &page in all.intersection(&finest) {
@@ -794,10 +844,7 @@ fn modes_and_tier_locks_route_to_the_right_bins() {
         },
     );
     let v = set_camera(&g, &r, [31.0, 0.0, 400.0]);
-    for mode in [
-        VgMode::Auto,
-        VgMode::ForceHwRaster,
-    ] {
+    for mode in [VgMode::Auto, VgMode::ForceHwRaster] {
         core.config.mode = mode;
         core.config.tau_px = 2.0;
         begin(&g, &mut core, &r);
@@ -1242,9 +1289,15 @@ fn redistributed_frontier_matches_reference_without_lost_or_duplicate_clusters()
     // One persistent dispatch per phase, any workgroup count, and a job queue
     // from roomy down to the minimum (shares that do not fit stay in the
     // deque): the cut is exact, nothing lost or duplicated.
-    for (max_groups, queue_capacity) in
-        [(1, 65536), (4, 65536), (256, 65536), (512, 65536), (1, 256), (256, 256), (512, 256)]
-    {
+    for (max_groups, queue_capacity) in [
+        (1, 65536),
+        (4, 65536),
+        (256, 65536),
+        (512, 65536),
+        (1, 256),
+        (256, 256),
+        (512, 256),
+    ] {
         let mut core = VgCullCore::new(
             &g.device,
             VgCullConfig {
@@ -1398,12 +1451,20 @@ fn each_surface_family_bins_the_same_clusters_by_their_triangle_count() {
     };
     let s = scene(false);
     let (cut, two) = (helio_mats::FLAG_ALPHA_TEST, helio_mats::FLAG_DOUBLE_SIDED);
-    for (flags, first) in [(0, BIN_HW), (two, BIN_HW_TWO_SIDED), (cut, BIN_HW_CUT_OUT), (cut | two, BIN_HW_CUT_OUT)] {
+    for (flags, first) in [
+        (0, BIN_HW),
+        (two, BIN_HW_TWO_SIDED),
+        (cut, BIN_HW_CUT_OUT),
+        (cut | two, BIN_HW_CUT_OUT),
+    ] {
         for sw_masked in [false, true] {
             let (out, want, _) = masked_cull(&g, &s, flags, sw_masked, false, true);
             assert!(!want.is_empty());
             let got: BTreeSet<(u32, u32)> = out.items.iter().map(|i| (i.0, i.1)).collect();
-            assert_eq!(got, want, "flags {flags}: the same clusters, only the bin differs");
+            assert_eq!(
+                got, want,
+                "flags {flags}: the same clusters, only the bin differs"
+            );
             let software = match (flags, sw_masked) {
                 (0, _) => Some(BIN_SW),
                 (_, true) => Some(BIN_SW_MASKED),
@@ -1419,15 +1480,27 @@ fn each_surface_family_bins_the_same_clusters_by_their_triangle_count() {
                 classes.insert(class);
             }
             if let Some(bin) = software {
-                assert!(out.ranges[bin as usize].1 > 0, "the scene has software-class clusters");
+                assert!(
+                    out.ranges[bin as usize].1 > 0,
+                    "the scene has software-class clusters"
+                );
             }
             check_args(&out, 0, 4096);
         }
         // Off (`fit_surface_bins`): the same clusters, every cut-out and two-sided one in one bin.
         let (out, want, _) = masked_cull(&g, &s, flags, false, false, false);
-        assert_eq!(out.items.iter().map(|i| (i.0, i.1)).collect::<BTreeSet<_>>(), want);
+        assert_eq!(
+            out.items
+                .iter()
+                .map(|i| (i.0, i.1))
+                .collect::<BTreeSet<_>>(),
+            want
+        );
         if flags != 0 {
-            assert!(out.items.iter().all(|i| i.2 == BIN_HW_CUT_OUT + 3), "flags {flags}");
+            assert!(
+                out.items.iter().all(|i| i.2 == BIN_HW_CUT_OUT + 3),
+                "flags {flags}"
+            );
         }
     }
 }
@@ -1460,15 +1533,32 @@ fn each_kind_of_surface_has_its_own_limit_for_the_software_raster() {
         run_phase(&g, &mut core, &r, 0);
         let (out, _) = collect(&g, &core, &r, 0);
         let drawn: BTreeSet<(u32, u32)> = out.items.iter().map(|i| (i.0, i.1)).collect();
-        (drawn, out.items.iter().filter(|i| i.2 == BIN_SW || i.2 == BIN_SW_MASKED).count())
+        (
+            drawn,
+            out.items
+                .iter()
+                .filter(|i| i.2 == BIN_SW || i.2 == BIN_SW_MASKED)
+                .count(),
+        )
     };
-    for (flags, solid) in [(0, true), (helio_mats::FLAG_DOUBLE_SIDED, false), (helio_mats::FLAG_ALPHA_TEST, false)] {
+    for (flags, solid) in [
+        (0, true),
+        (helio_mats::FLAG_DOUBLE_SIDED, false),
+        (helio_mats::FLAG_ALPHA_TEST, false),
+    ] {
         let (all, own) = run(flags, 4.0, 4.0);
         assert!(own > 0, "flags {flags}: some are small enough");
         let (without_solid, a) = run(flags, 0.0, 4.0);
         let (without_masked, b) = run(flags, 4.0, 0.0);
-        assert_eq!((a, b), if solid { (0, own) } else { (own, 0) }, "flags {flags}");
-        assert!(without_solid == all && without_masked == all, "flags {flags}: the same clusters");
+        assert_eq!(
+            (a, b),
+            if solid { (0, own) } else { (own, 0) },
+            "flags {flags}"
+        );
+        assert!(
+            without_solid == all && without_masked == all,
+            "flags {flags}: the same clusters"
+        );
     }
 }
 
@@ -1481,7 +1571,13 @@ fn crowded_meshes_are_cut_by_a_share_of_the_stored_error() {
         return;
     };
     let s = scene(false);
-    let cut = |v: &_, tau: f32| -> BTreeSet<(u32, u32)> { expected(&s, v, tau, VgMode::Auto).0.into_iter().map(|i| (i.0, i.1)).collect() };
+    let cut = |v: &_, tau: f32| -> BTreeSet<(u32, u32)> {
+        expected(&s, v, tau, VgMode::Auto)
+            .0
+            .into_iter()
+            .map(|i| (i.0, i.1))
+            .collect()
+    };
     let r = upload(&g, &s);
     let eye = (1..)
         .map(|i| [31.0, 0.0, 400.0 * 1.25f32.powi(i)])
@@ -1492,7 +1588,10 @@ fn crowded_meshes_are_cut_by_a_share_of_the_stored_error() {
         .unwrap();
     let run = |crowding: f32, crowded_error: f32| {
         let mut r = upload(&g, &s);
-        let header = GpuAssetHeader { triangle_count: crowding.to_bits(), ..asset_header(&s) };
+        let header = GpuAssetHeader {
+            triangle_count: crowding.to_bits(),
+            ..asset_header(&s)
+        };
         r.headers = buf(&g, "headers", &[header]);
         let v = set_camera(&g, &r, eye);
         let mut core = VgCullCore::new(
@@ -1508,11 +1607,21 @@ fn crowded_meshes_are_cut_by_a_share_of_the_stored_error() {
         begin(&g, &mut core, &r);
         run_phase(&g, &mut core, &r, 0);
         let (out, _) = collect(&g, &core, &r, 0);
-        (out.items.iter().map(|i| (i.0, i.1)).collect::<BTreeSet<_>>(), v)
+        (
+            out.items
+                .iter()
+                .map(|i| (i.0, i.1))
+                .collect::<BTreeSet<_>>(),
+            v,
+        )
     };
     let (got, v) = run(8.0, 0.5);
     assert_eq!(got, cut(&v, 2.0), "half the error is twice the threshold");
-    assert_eq!(run(2.0, 0.25).0, got, "twice the triangles, half the error, whatever is allowed");
+    assert_eq!(
+        run(2.0, 0.25).0,
+        got,
+        "twice the triangles, half the error, whatever is allowed"
+    );
     assert_eq!(run(8.0, 1.0).0, cut(&v, 1.0), "off");
     assert_eq!(run(0.5, 0.5).0, cut(&v, 1.0), "not crowded");
 }
@@ -1739,10 +1848,7 @@ fn the_sw_hw_edge_test_has_hysteresis() {
     let sw_count = |g: &Gpu, core: &mut VgCullCore, d: f32| {
         flush_history(g, core, &r);
         let (out, _) = frame_at(g, core, &r, [-87.0, 0.0, d]);
-        out.items
-            .iter()
-            .filter(|i| i.2 == BIN_SW)
-            .count()
+        out.items.iter().filter(|i| i.2 == BIN_SW).count()
     };
     let mut d = 100.0f32;
     let mut last = sw_count(&g, &mut core, d);
@@ -1768,12 +1874,7 @@ fn the_sw_hw_edge_test_has_hysteresis() {
     for frame in 0..12 {
         let d = if frame % 2 == 0 { first } else { second };
         let (out, _) = frame_at(&g, &mut core, &r, [-87.0, 0.0, d]);
-        seen.push(
-            out.items
-                .iter()
-                .filter(|i| i.2 == BIN_SW)
-                .count(),
-        );
+        seen.push(out.items.iter().filter(|i| i.2 == BIN_SW).count());
     }
     assert!(
         seen.windows(2).all(|w| w[0] == w[1]),
@@ -1804,7 +1905,11 @@ fn requests_at(
     let requests = requests(g, r);
     (
         requests.iter().map(|r| r.0).collect(),
-        requests.iter().filter(|r| r.1 >= feedback::CLASS_NEEDED).map(|r| r.0).collect(),
+        requests
+            .iter()
+            .filter(|r| r.1 >= feedback::CLASS_NEEDED)
+            .map(|r| r.0)
+            .collect(),
     )
 }
 
@@ -2344,13 +2449,16 @@ fn projected_side_px(v: &RefView, inst: &RefInstance, c: &GpuCluster) -> f32 {
     let (mut lo, mut hi) = ([f32::INFINITY; 2], [f32::NEG_INFINITY; 2]);
     for corner in 0..8 {
         let sign = |i: usize| if corner >> i & 1 == 0 { -1.0 } else { 1.0 };
-        let p: [f32; 3] = std::array::from_fn(|k| b.center[k] + (0..3).map(|i| sign(i) * b.axes[i][k]).sum::<f32>());
+        let p: [f32; 3] = std::array::from_fn(|k| {
+            b.center[k] + (0..3).map(|i| sign(i) * b.axes[i][k]).sum::<f32>()
+        });
         let d = v.view_depth(p);
         if d <= v.near {
             return f32::INFINITY;
         }
         for a in 0..2 {
-            let side = v.view[a] * p[0] + v.view[4 + a] * p[1] + v.view[8 + a] * p[2] + v.view[12 + a];
+            let side =
+                v.view[a] * p[0] + v.view[4 + a] * p[1] + v.view[8 + a] * p[2] + v.view[12 + a];
             lo[a] = lo[a].min(side * focal / d);
             hi[a] = hi[a].max(side * focal / d);
         }
@@ -2529,7 +2637,13 @@ struct Composed {
 /// 0 thins nothing; `forced` is the header's forced level word.
 fn composed_scene(g: &Gpu, s: &Scene, level: u32, forced: u32, min_part_px: f32) -> Composed {
     // The plant's own pixel error 1 is the cull's tau (1), so the cut is the reference's.
-    composed_scene_with(g, s, level << helio_vg_format::composed::KIND_LEVEL_SHIFT, forced, [1.0, 1.0, min_part_px, 1.0, 0.0, 0.0, 1.0, 0.0])
+    composed_scene_with(
+        g,
+        s,
+        level << helio_vg_format::composed::KIND_LEVEL_SHIFT,
+        forced,
+        [1.0, 1.0, min_part_px, 1.0, 0.0, 0.0, 1.0, 0.0],
+    )
 }
 
 /// [`composed_scene`] with the part's whole `kind` word and the header's tuning (`MpTuning`:
@@ -2541,7 +2655,10 @@ fn composed_scene_with(g: &Gpu, s: &Scene, kind: u32, forced: u32, tuning: [f32;
     let inst: Vec<GpuVgInstance> = s
         .instances
         .iter()
-        .map(|i| GpuVgInstance { flags: i.inst.flags | INST_COMPOSED | INST_PUBLISHED, ..i.inst })
+        .map(|i| GpuVgInstance {
+            flags: i.inst.flags | INST_COMPOSED | INST_PUBLISHED,
+            ..i.inst
+        })
         .collect();
     res.instances = buf(g, "composed instances", &inst);
     let mut rows = Vec::new();
@@ -2574,18 +2691,38 @@ fn composed_scene_with(g: &Gpu, s: &Scene, kind: u32, forced: u32, tuning: [f32;
 }
 
 fn composed_inputs(c: &Composed) -> VgCullInputs<'_> {
-    VgCullInputs { published_objects: Some(&c.objs), composed_parts: Some(&c.parts), ..c.res.inputs() }
+    VgCullInputs {
+        published_objects: Some(&c.objs),
+        composed_parts: Some(&c.parts),
+        ..c.res.inputs()
+    }
 }
 
 fn composed_frame(g: &Gpu, core: &mut VgCullCore, c: &Composed, eye: [f32; 3]) -> PhaseOut {
     set_camera(g, &c.res, eye);
     c.res.reset_feedback(g);
     let inputs = composed_inputs(c);
-    core.begin_frame(&g.device, &g.queue, &VgCullFrame { width: W, height: H }, &inputs);
+    core.begin_frame(
+        &g.device,
+        &g.queue,
+        &VgCullFrame {
+            width: W,
+            height: H,
+        },
+        &inputs,
+    );
     let mut enc = g.device.create_command_encoder(&Default::default());
     {
         let mut rec = CommandRecorder::from_encoder(&mut enc);
-        core.record_phase(&mut rec, &g.device, &g.queue, &c.res.camera, &inputs, None, 0);
+        core.record_phase(
+            &mut rec,
+            &g.device,
+            &g.queue,
+            &c.res.camera,
+            &inputs,
+            None,
+            0,
+        );
     }
     g.queue.submit([enc.finish()]);
     collect(g, core, &c.res, 0).0
@@ -2628,23 +2765,51 @@ fn the_clade_report_is_zero_unless_asked_and_then_counts_the_cut_by_level() {
     composed_frame(&g, &mut off, &c, [1.0e7, 0.0, 300.0]);
     let out_off = composed_frame(&g, &mut off, &c, eye);
     let out = out_off;
-    assert_eq!(out.state[stats_index(stats::EMITTED)] as usize, want.len(), "a composed instance draws the reference's cut");
-    assert_eq!(report_of(&out), Default::default(), "no report asked for: no counter written");
+    assert_eq!(
+        out.state[stats_index(stats::EMITTED)] as usize,
+        want.len(),
+        "a composed instance draws the reference's cut"
+    );
+    assert_eq!(
+        report_of(&out),
+        Default::default(),
+        "no report asked for: no counter written"
+    );
 
     // Asked for: the same cut, counted at level 3 (the part's), equal to the CPU reference.
     let mut on = composed_core(&g, true);
     composed_frame(&g, &mut on, &c, [1.0e7, 0.0, 300.0]);
     let out_on = composed_frame(&g, &mut on, &c, eye);
     let (off_items, out) = (out.items, out_on);
-    assert_eq!(out.state[stats_index(stats::EMITTED)] as usize, want.len(), "the report does not change the cut");
+    assert_eq!(
+        out.state[stats_index(stats::EMITTED)] as usize,
+        want.len(),
+        "the report does not change the cut"
+    );
     let r = report_of(&out);
     assert_eq!(r.level_clusters[3] as usize, want.len());
     assert_eq!(r.level_triangles[3], want_triangles);
-    assert_eq!(r.totals(), (want.len() as u32, want_triangles), "no other level is counted");
+    assert_eq!(
+        r.totals(),
+        (want.len() as u32, want_triangles),
+        "no other level is counted"
+    );
     assert_eq!(r.instances_walked, 1);
     assert_eq!((r.instances_not_ready, r.instances_impostor), (0, 0));
-    assert_eq!(r.clusters_kept + r.clusters_thinned, want.len() as u32, "every cluster is judged once");
-    assert_eq!((r.clusters_thinned, r.clusters_enlarged, r.clusters_enlarged_more), (0, 0, 0), "min_part_px 0 thins and enlarges nothing");
+    assert_eq!(
+        r.clusters_kept + r.clusters_thinned,
+        want.len() as u32,
+        "every cluster is judged once"
+    );
+    assert_eq!(
+        (
+            r.clusters_thinned,
+            r.clusters_enlarged,
+            r.clusters_enlarged_more
+        ),
+        (0, 0, 0),
+        "min_part_px 0 thins and enlarges nothing"
+    );
     // The drawn set itself is identical with and without the report.
     assert_eq!(out.items, off_items);
 }
@@ -2675,9 +2840,19 @@ fn a_forced_level_draws_that_level_of_every_piece_whatever_its_error() {
     let at_level = emitted(3, 4);
     let coarser_chain_end = emitted(3, 5);
     assert_eq!(emitted(3, 1), 0);
-    assert_eq!(emitted(3, 3), 0, "a level 3 part is not level 2, and its chain does not end before 2");
-    assert!(at_level > cut, "the forced level ignores the error test: {at_level} vs the cut's {cut}");
-    assert!(coarser_chain_end > 0 && coarser_chain_end < at_level, "only the chain's roots: {coarser_chain_end}");
+    assert_eq!(
+        emitted(3, 3),
+        0,
+        "a level 3 part is not level 2, and its chain does not end before 2"
+    );
+    assert!(
+        at_level > cut,
+        "the forced level ignores the error test: {at_level} vs the cut's {cut}"
+    );
+    assert!(
+        coarser_chain_end > 0 && coarser_chain_end < at_level,
+        "only the chain's roots: {coarser_chain_end}"
+    );
 }
 
 // ── The report and the forced level against the draw lists ──────────────────
@@ -2716,7 +2891,11 @@ fn composed_parts_scene(
 ) -> Composed {
     use helio_vg_format::composed::ComposedHeader;
     let mut c = composed_scene_with(g, s, PART_FOLIAGE, forced, tuning);
-    let header = ComposedHeader { tuning, forced_level: forced, ..Default::default() };
+    let header = ComposedHeader {
+        tuning,
+        forced_level: forced,
+        ..Default::default()
+    };
     let mut table: Vec<u8> = bytemuck::bytes_of(&header).to_vec();
     table.extend_from_slice(bytemuck::cast_slice(parts));
     c.parts = buf(g, "a row per cluster", &table);
@@ -2738,7 +2917,11 @@ fn drawn_clusters(out: &PhaseOut) -> BTreeSet<(u32, u32)> {
 /// The view-projection [`set_camera`] writes, as columns.
 fn view_projection(eye: [f32; 3]) -> [[f32; 4]; 4] {
     let eye_v = glam::Vec3::from(eye);
-    let view = glam::camera::rh::view::look_at_mat4(eye_v, glam::Vec3::new(eye[0], 0.0, 0.0), glam::Vec3::Y);
+    let view = glam::camera::rh::view::look_at_mat4(
+        eye_v,
+        glam::Vec3::new(eye[0], 0.0, 0.0),
+        glam::Vec3::Y,
+    );
     (helio_core::depth::perspective(FOV, W as f32 / H as f32, 0.1) * view).to_cols_array_2d()
 }
 
@@ -2754,13 +2937,26 @@ fn every_counter_of_the_clade_report_matches_what_was_drawn() {
     // Thinning off, then parts under 20 px thinned and enlarged up to 4 times.
     let whole = [1.0, 1.0, 0.0, 4.0, 0.0, 0.0, 1.0, 0.0];
     let thinning = [1.0, 1.0, 20.0, 4.0, 0.0, 0.0, 1.0, 0.0];
-    let header = ComposedHeader { tuning: thinning, ..Default::default() };
+    let header = ComposedHeader {
+        tuning: thinning,
+        ..Default::default()
+    };
     let (mut plain_seen, mut enlarged_seen, mut more_seen, mut thinned_seen) = (0, 0, 0, 0);
     let mut levels_seen = BTreeSet::new();
     for eye in [[31.0, 0.0, 300.0], [31.0, 0.0, 1500.0], [31.0, 0.0, 4000.0]] {
         // Every cluster of the cut: all of the scene's visible instances lie inside the frustum.
-        let cut = drawn_clusters(&composed_drawn(&g, &composed_parts_scene(&g, &s, &parts, whole, 0), false, eye));
-        let out = composed_drawn(&g, &composed_parts_scene(&g, &s, &parts, thinning, 0), true, eye);
+        let cut = drawn_clusters(&composed_drawn(
+            &g,
+            &composed_parts_scene(&g, &s, &parts, whole, 0),
+            false,
+            eye,
+        ));
+        let out = composed_drawn(
+            &g,
+            &composed_parts_scene(&g, &s, &parts, thinning, 0),
+            true,
+            eye,
+        );
         let drawn = drawn_clusters(&out);
         assert!(!drawn.is_empty() && drawn.is_subset(&cut));
 
@@ -2770,10 +2966,15 @@ fn every_counter_of_the_clade_report_matches_what_was_drawn() {
         for &(inst, slot) in &cut {
             let index = s.dag.index_of(slot);
             let matrix = s.instances[inst as usize].matrix;
-            let m: [[f32; 4]; 4] = std::array::from_fn(|c| std::array::from_fn(|r| matrix[c * 4 + r]));
+            let m: [[f32; 4]; 4] =
+                std::array::from_fn(|c| std::array::from_fn(|r| matrix[c * 4 + r]));
             let part = &parts[index];
             let survives = part_survives(&header, 0, part, &m, &vp, H as f32);
-            assert_eq!(drawn.contains(&(inst, slot)), survives, "eye {eye:?}: cluster {index} of instance {inst}");
+            assert_eq!(
+                drawn.contains(&(inst, slot)),
+                survives,
+                "eye {eye:?}: cluster {index} of instance {inst}"
+            );
             if !survives {
                 want.clusters_thinned += 1;
                 continue;
@@ -2793,8 +2994,15 @@ fn every_counter_of_the_clade_report_matches_what_was_drawn() {
                 want.clusters_enlarged += 1;
             }
         }
-        want.instances_walked = cut.iter().map(|&(inst, _)| inst).collect::<BTreeSet<_>>().len() as u32;
-        assert_eq!(want.instances_walked, 2, "the third instance is outside the frustum");
+        want.instances_walked = cut
+            .iter()
+            .map(|&(inst, _)| inst)
+            .collect::<BTreeSet<_>>()
+            .len() as u32;
+        assert_eq!(
+            want.instances_walked, 2,
+            "the third instance is outside the frustum"
+        );
         assert_eq!(report_of(&out), want, "eye {eye:?}");
         assert_eq!(out.state[stats_index(stats::EMITTED)] as usize, drawn.len());
         assert_eq!(out.state[stats_index(stats::TRIANGLES)], triangles);
@@ -2805,7 +3013,10 @@ fn every_counter_of_the_clade_report_matches_what_was_drawn() {
         plain_seen += want.clusters_kept - want.clusters_enlarged - want.clusters_enlarged_more;
     }
     // The scene exercises every bucket, or the comparisons above would prove less than they say.
-    assert!(plain_seen > 0 && enlarged_seen > 0 && more_seen > 0 && thinned_seen > 0, "{plain_seen} {enlarged_seen} {more_seen} {thinned_seen}");
+    assert!(
+        plain_seen > 0 && enlarged_seen > 0 && more_seen > 0 && thinned_seen > 0,
+        "{plain_seen} {enlarged_seen} {more_seen} {thinned_seen}"
+    );
     assert!(levels_seen.len() >= 2, "{levels_seen:?}");
 }
 
@@ -2821,17 +3032,27 @@ fn the_clade_report_counts_the_instances_it_does_not_walk() {
 
     // No asset is resident: every instance that reaches the cull is counted as not ready.
     let c = composed_parts_scene(&g, &s, &parts, whole, 0);
-    g.queue.write_buffer(&c.res.bases, 12, bytemuck::bytes_of(&0u32));
+    g.queue
+        .write_buffer(&c.res.bases, 12, bytemuck::bytes_of(&0u32));
     let out = composed_drawn(&g, &c, true, [31.0, 0.0, 300.0]);
     assert!(out.items.is_empty());
-    assert_eq!(report_of(&out), CladeFrameReport { instances_not_ready: s.instances.len() as u32, ..Default::default() });
+    assert_eq!(
+        report_of(&out),
+        CladeFrameReport {
+            instances_not_ready: s.instances.len() as u32,
+            ..Default::default()
+        }
+    );
 
     // Impostors take the instances narrower than the switch, before any frustum test.
     for i in &mut s.instances {
         i.inst.flags |= INST_IMPOSTOR;
     }
     let eye = [31.0, 0.0, 2000.0];
-    let switch = helio_mesh_api::ImpostorSwitch { pixels: 512.0, dissolve_band: 0.0 };
+    let switch = helio_mesh_api::ImpostorSwitch {
+        size: helio_core::DisplayPixels(512.0),
+        dissolve_band: 0.0,
+    };
     let c = composed_parts_scene(&g, &s, &parts, whole, 0);
     let mut core = VgCullCore::new(
         &g.device,
@@ -2854,12 +3075,26 @@ fn the_clade_report_counts_the_instances_it_does_not_walk() {
         .filter(|i| {
             let centre = glam::Vec3::new(i.matrix[12], i.matrix[13], i.matrix[14]);
             let distance = centre.distance(glam::Vec3::from(eye));
-            helio_mesh_api::impostor_takes(distance, 300.0 * i.scale(), projection_y, H as f32, switch)
+            helio_mesh_api::impostor_takes(
+                distance,
+                300.0 * i.scale(),
+                projection_y,
+                H as f32,
+                switch,
+            )
         })
         .count() as u32;
-    assert!(taken > 0 && (taken as usize) < s.instances.len(), "{taken} taken: the eye must split them");
+    assert!(
+        taken > 0 && (taken as usize) < s.instances.len(),
+        "{taken} taken: the eye must split them"
+    );
     let report = report_of(&out);
-    let walked = out.items.iter().map(|&(i, ..)| i).collect::<BTreeSet<_>>().len() as u32;
+    let walked = out
+        .items
+        .iter()
+        .map(|&(i, ..)| i)
+        .collect::<BTreeSet<_>>()
+        .len() as u32;
     assert_eq!(report.instances_impostor, taken);
     assert_eq!(report.instances_walked, walked);
     assert_eq!(report.instances_not_ready, 0);
@@ -2875,12 +3110,18 @@ fn a_forced_level_draws_exactly_that_level_and_the_shorter_chains_ends() {
     let whole = [1.0, 1.0, 0.0, 4.0, 0.0, 0.0, 1.0, 0.0];
     let coarsest = *s.dag.level.iter().max().expect("levels");
     for forced in 0..=coarsest + 1 {
-        let out = composed_drawn(&g, &composed_parts_scene(&g, &s, &parts, whole, forced + 1), false, [31.0, 0.0, 300.0]);
+        let out = composed_drawn(
+            &g,
+            &composed_parts_scene(&g, &s, &parts, whole, forced + 1),
+            false,
+            [31.0, 0.0, 300.0],
+        );
         // Instances 0 and 1 are wholly in the frustum, instance 2 wholly outside.
         let want: BTreeSet<(u32, u32)> = (0..2)
             .flat_map(|inst| (0..s.dag.clusters.len()).map(move |i| (inst, i)))
             .filter(|&(_, i)| {
-                s.dag.level[i] == forced || (s.dag.level[i] < forced && s.dag.clusters[i].parent_error == f32::INFINITY)
+                s.dag.level[i] == forced
+                    || (s.dag.level[i] < forced && s.dag.clusters[i].parent_error == f32::INFINITY)
             })
             .map(|(inst, i)| (inst, s.dag.slot_of(i)))
             .collect();
@@ -2901,23 +3142,42 @@ fn a_subtree_whose_box_is_outside_the_view_costs_no_cluster_test() {
         let r = upload(&g, s);
         let mut core = VgCullCore::new(
             &g.device,
-            VgCullConfig { two_phase_occlusion: false, initial_bin_capacity: 4096, ..Default::default() },
+            VgCullConfig {
+                two_phase_occlusion: false,
+                initial_bin_capacity: 4096,
+                ..Default::default()
+            },
         );
         core.config.root_shortcut = false;
         let (out, _) = frame_at(&g, &mut core, &r, [-87.0, 0.0, 60.0]);
         let stat = |i: u32| out.state[(state::STATS + i) as usize];
-        (out.items.len(), stat(stats::CLUSTERS_TESTED), stat(stats::CULLED_FRUSTUM))
+        (
+            out.items.len(),
+            stat(stats::CLUSTERS_TESTED),
+            stat(stats::CULLED_FRUSTUM),
+        )
     };
     let mut s = one_instance_scene(false);
     let (drawn, tested, _) = run(&s);
-    assert!(drawn > 0 && tested as usize >= drawn, "the scene shows nothing: {drawn} of {tested}");
+    assert!(
+        drawn > 0 && tested as usize >= drawn,
+        "the scene shows nothing: {drawn} of {tested}"
+    );
 
     // The leaves' boxes behind the eye; the instance's own (its root node's) stay.
     let root = s.dag.root_node as usize;
     let mut moved = 0;
-    for (_, node) in s.dag.nodes.iter_mut().enumerate().filter(|(n, _)| *n != root) {
+    for (_, node) in s
+        .dag
+        .nodes
+        .iter_mut()
+        .enumerate()
+        .filter(|(n, _)| *n != root)
+    {
         for k in 0..4 {
-            if node.children[k] != helio_vg_format::NODE_INVALID && node.children[k] & helio_vg_format::NODE_LEAF_BIT != 0 {
+            if node.children[k] != helio_vg_format::NODE_INVALID
+                && node.children[k] & helio_vg_format::NODE_LEAF_BIT != 0
+            {
                 node.boxes[k].center[2] += 1.0e4;
                 moved += 1;
             }
@@ -2925,7 +3185,11 @@ fn a_subtree_whose_box_is_outside_the_view_costs_no_cluster_test() {
     }
     assert!(moved > 0);
     let (drawn, tested, outside) = run(&s);
-    assert_eq!((drawn, tested), (0, 0), "a group outside the view was opened");
+    assert_eq!(
+        (drawn, tested),
+        (0, 0),
+        "a group outside the view was opened"
+    );
     assert!(outside > 0);
 }
 
@@ -2946,11 +3210,24 @@ fn seeded_config() -> VgCullConfig {
 }
 
 fn seeded_inputs<'a>(r: &'a Resources, counts: Option<&'a wgpu::Buffer>) -> VgCullInputs<'a> {
-    VgCullInputs { tree: None, first_seeded: 0, instance_count_words: counts, ..r.inputs() }
+    VgCullInputs {
+        tree: None,
+        first_seeded: 0,
+        instance_count_words: counts,
+        ..r.inputs()
+    }
 }
 
 fn seeded_begin(g: &Gpu, core: &mut VgCullCore, inputs: &VgCullInputs<'_>) {
-    core.begin_frame(&g.device, &g.queue, &VgCullFrame { width: W, height: H }, inputs);
+    core.begin_frame(
+        &g.device,
+        &g.queue,
+        &VgCullFrame {
+            width: W,
+            height: H,
+        },
+        inputs,
+    );
 }
 
 fn seeded_phase(
@@ -2965,7 +3242,9 @@ fn seeded_phase(
     let mut enc = g.device.create_command_encoder(&Default::default());
     {
         let mut rec = CommandRecorder::from_encoder(&mut enc);
-        core.record_phase_over(&mut rec, &g.device, &g.queue, &r.camera, inputs, hiz, aux, phase);
+        core.record_phase_over(
+            &mut rec, &g.device, &g.queue, &r.camera, inputs, hiz, aux, phase,
+        );
     }
     g.queue.submit([enc.finish()]);
     collect(g, core, r, phase as usize).0
@@ -2987,14 +3266,22 @@ fn the_instance_job_writes_a_context_for_each_instance_it_walks_and_none_for_one
     let r = upload(&g, &s);
     let mut core = VgCullCore::new(
         &g.device,
-        VgCullConfig { two_phase_occlusion: false, initial_bin_capacity: 4096, tau_px: 2.0, ..Default::default() },
+        VgCullConfig {
+            two_phase_occlusion: false,
+            initial_bin_capacity: 4096,
+            tau_px: 2.0,
+            ..Default::default()
+        },
     );
     let v = set_camera(&g, &r, [31.0, 0.0, 400.0]);
     let (want, _) = expected(&s, &v, 2.0, VgMode::Auto);
     begin(&g, &mut core, &r);
     run_phase(&g, &mut core, &r, 0);
     let (out, _) = collect(&g, &core, &r, 0);
-    assert_eq!(out.items, want, "the instance tests leave the cut of visible instances unchanged");
+    assert_eq!(
+        out.items, want,
+        "the instance tests leave the cut of visible instances unchanged"
+    );
 
     let rows = s.instances.len();
     assert!(core.buffers().context_rows as usize >= rows);
@@ -3005,13 +3292,20 @@ fn the_instance_job_writes_a_context_for_each_instance_it_walks_and_none_for_one
         let m = inst.matrix;
         assert!(c.written(), "instance {i} is walked");
         for row in 0..3 {
-            assert_eq!(c.model[row], [m[row], m[4 + row], m[8 + row], m[12 + row]], "instance {i}, model row {row}");
+            assert_eq!(
+                c.model[row],
+                [m[row], m[4 + row], m[8 + row], m[12 + row]],
+                "instance {i}, model row {row}"
+            );
         }
         assert_eq!(c.scale, inst.scale());
         assert_eq!(c.err_scale, inst.inst.lod_error_scale);
         assert_eq!(c.tau, 2.0, "the run's threshold, no budget scale");
         assert_eq!(c.flags, inst.inst.flags);
-        assert_eq!((c.asset_slot, c.object_row), (inst.inst.asset_slot, inst.inst.object_row));
+        assert_eq!(
+            (c.asset_slot, c.object_row),
+            (inst.inst.asset_slot, inst.inst.object_row)
+        );
         assert_eq!((c.parts_base, c.rank_base), (0, 0), "not composed");
     }
     // The third instance is far outside the frustum: rejected whole, before a row is written or
@@ -3019,14 +3313,22 @@ fn the_instance_job_writes_a_context_for_each_instance_it_walks_and_none_for_one
     assert!(!contexts[2].written(), "a rejected instance has no context");
     assert_eq!(statx(&out, stats_ext::INSTANCES_FRUSTUM), 1);
     assert_eq!(statx(&out, stats_ext::INSTANCES_WALKED), 2);
-    assert_eq!((statx(&out, stats_ext::INSTANCES_SMALL), statx(&out, stats_ext::INSTANCES_OCCLUDED)), (0, 0));
+    assert_eq!(
+        (
+            statx(&out, stats_ext::INSTANCES_SMALL),
+            statx(&out, stats_ext::INSTANCES_OCCLUDED)
+        ),
+        (0, 0)
+    );
     assert_eq!(statx(&out, stats_ext::SPIN_CUT), 0, "no wait was cut");
 }
 
 /// R1: an instance narrower than a pixel draws nothing; with the test off it draws the cut.
 #[test]
 fn an_instance_narrower_than_a_pixel_draws_nothing() {
-    use helio_pass_vg_cull::reference::{instance_bound, instance_width_px, select_visible_clusters};
+    use helio_pass_vg_cull::reference::{
+        instance_bound, instance_width_px, select_visible_clusters,
+    };
     let Some(g) = gpu() else {
         eprintln!("skipping vg-cull GPU test: no adapter");
         return;
@@ -3040,8 +3342,19 @@ fn an_instance_narrower_than_a_pixel_draws_nothing() {
     let asset = s.dag.asset(&slots, &lookup, &bounds);
     let bound = instance_bound(&asset).expect("the root has children");
     let width = instance_width_px(&v, &s.instances[0], bound);
-    assert!(width > 0.0 && width < 1.0, "the test needs a sub-pixel instance: {width} px");
-    assert!(select_visible_clusters(&asset, &v, 1.0, &s.instances[0], helio_pass_vg_cull::INSTANCE_MIN_PX).drawn.is_empty());
+    assert!(
+        width > 0.0 && width < 1.0,
+        "the test needs a sub-pixel instance: {width} px"
+    );
+    assert!(select_visible_clusters(
+        &asset,
+        &v,
+        1.0,
+        &s.instances[0],
+        helio_pass_vg_cull::INSTANCE_MIN_PX
+    )
+    .drawn
+    .is_empty());
 
     let config = |min_instance_px: f32| VgCullConfig {
         two_phase_occlusion: false,
@@ -3053,7 +3366,11 @@ fn an_instance_narrower_than_a_pixel_draws_nothing() {
     let (out, _) = frame_at(&g, &mut on, &r, eye);
     assert!(out.items.is_empty(), "under a pixel: nothing drawn");
     assert_eq!(statx(&out, stats_ext::INSTANCES_SMALL), 1);
-    assert_eq!(out.state[stats_index(stats::CLUSTERS_TESTED)], 0, "no cluster of it was loaded");
+    assert_eq!(
+        out.state[stats_index(stats::CLUSTERS_TESTED)],
+        0,
+        "no cluster of it was loaded"
+    );
 
     let mut off = VgCullCore::new(&g.device, config(0.0));
     let (out, _) = frame_at(&g, &mut off, &r, eye);
@@ -3098,14 +3415,19 @@ fn seeding_follows_the_producer_s_count_and_reads_no_row_past_it() {
         let mut core = VgCullCore::new(&g.device, seeded_config());
         seeded_begin(&g, &mut core, &inputs);
         let out = seeded_phase(&g, &mut core, &r, &inputs, None, None, 0);
-        assert_eq!(instances_of(&out.items), drawn.iter().copied().collect::<BTreeSet<u32>>(), "count {count:?}");
+        assert_eq!(
+            instances_of(&out.items),
+            drawn.iter().copied().collect::<BTreeSet<u32>>(),
+            "count {count:?}"
+        );
         assert_eq!(
             read_words(&g, core.seed_block_buffer(), 1),
             [live],
             "count {count:?}: the seeding covers the live rows"
         );
         // Instances reaching their job: the live rows (2 is then rejected by the frustum).
-        let reached = statx(&out, stats_ext::INSTANCES_WALKED) + statx(&out, stats_ext::INSTANCES_FRUSTUM);
+        let reached =
+            statx(&out, stats_ext::INSTANCES_WALKED) + statx(&out, stats_ext::INSTANCES_FRUSTUM);
         assert_eq!(reached, live, "count {count:?}");
         assert_eq!(out.state[stats_index(stats::JOB_OVERFLOW)], 0);
     }
@@ -3138,7 +3460,10 @@ fn a_seeded_run_loses_no_instance_to_a_queue_smaller_than_its_rows() {
     let view = set_camera(&g, &r, [0.0, 0.0, 3000.0]);
     let (all, _) = expected(&s, &view, 2.0, VgMode::Auto);
     let want: BTreeSet<Item> = all.into_iter().filter(|i| i.0 % 7 != 3).collect();
-    assert!(instances_of(&want).len() > 1000, "the test needs more drawn instances than queue slots");
+    assert!(
+        instances_of(&want).len() > 1000,
+        "the test needs more drawn instances than queue slots"
+    );
     let inputs = seeded_inputs(&r, None);
     for (max_groups, two_phase) in [(1, false), (256, false), (512, false), (512, true)] {
         let mut core = VgCullCore::new(
@@ -3152,13 +3477,20 @@ fn a_seeded_run_loses_no_instance_to_a_queue_smaller_than_its_rows() {
             },
         );
         seeded_begin(&g, &mut core, &inputs);
-        assert_eq!(core.buffers().queue_capacity, 256, "the frame names no demand");
+        assert_eq!(
+            core.buffers().queue_capacity,
+            256,
+            "the frame names no demand"
+        );
         let early = seeded_phase(&g, &mut core, &r, &inputs, None, None, 0);
         let mut items = early.items.clone();
         let mut last = early;
         if two_phase {
             last = seeded_phase(&g, &mut core, &r, &inputs, None, None, 1);
-            assert!(items.is_disjoint(&last.items), "a cluster drawn in both phases");
+            assert!(
+                items.is_disjoint(&last.items),
+                "a cluster drawn in both phases"
+            );
             items.extend(last.items.iter().copied());
         }
         let what = format!("groups={max_groups}, two_phase={two_phase}");
@@ -3167,10 +3499,17 @@ fn a_seeded_run_loses_no_instance_to_a_queue_smaller_than_its_rows() {
         assert_eq!(last.state[state::OUTSTANDING as usize], 0, "{what}");
         assert_eq!(statx(&last, stats_ext::SPIN_CUT), 0, "{what}");
         for q in 0..2 {
-            assert_eq!(last.state[(state::Q_AVAIL + q) as usize], 0, "{what}: queue {q} still counts jobs");
+            assert_eq!(
+                last.state[(state::Q_AVAIL + q) as usize],
+                0,
+                "{what}: queue {q} still counts jobs"
+            );
         }
         let words = read_words(&g, &core.buffers().queues, 2 * 2 * 256);
-        assert!(words.iter().all(|w| *w == 0), "{what}: a slot was left written");
+        assert!(
+            words.iter().all(|w| *w == 0),
+            "{what}: a slot was left written"
+        );
     }
 }
 
@@ -3178,14 +3517,33 @@ fn two_instances(swapped: bool) -> Scene {
     let dag = build(64, true);
     let resident = vec![true; dag.page_count()];
     let mk = |t: [f32; 3], s: f32, lod: f32, row: u32| {
-        RefInstance::translated_scaled(t, s, GpuVgInstance { asset_slot: 0, flags: INST_ENABLED, lod_error_scale: lod, object_row: row })
+        RefInstance::translated_scaled(
+            t,
+            s,
+            GpuVgInstance {
+                asset_slot: 0,
+                flags: INST_ENABLED,
+                lod_error_scale: lod,
+                object_row: row,
+            },
+        )
     };
     let instances = if swapped {
-        vec![mk([0.0, 0.0, 0.0], 2.0, 0.5, 0), mk([-150.0, 0.0, 0.0], 1.0, 1.0, 1)]
+        vec![
+            mk([0.0, 0.0, 0.0], 2.0, 0.5, 0),
+            mk([-150.0, 0.0, 0.0], 1.0, 1.0, 1),
+        ]
     } else {
-        vec![mk([-150.0, 0.0, 0.0], 1.0, 1.0, 0), mk([0.0, 0.0, 0.0], 2.0, 0.5, 1)]
+        vec![
+            mk([-150.0, 0.0, 0.0], 1.0, 1.0, 0),
+            mk([0.0, 0.0, 0.0], 2.0, 0.5, 1),
+        ]
     };
-    Scene { dag, resident, instances }
+    Scene {
+        dag,
+        resident,
+        instances,
+    }
 }
 
 /// The scene's rows walked through the tree and the published ones after them, seeded, are one
@@ -3220,8 +3578,13 @@ fn seeded_rows_after_the_tree_s_join_its_cut() {
         ..r.inputs()
     };
     for two_phase in [false, true] {
-        let mut core =
-            VgCullCore::new(&g.device, VgCullConfig { two_phase_occlusion: two_phase, ..seeded_config() });
+        let mut core = VgCullCore::new(
+            &g.device,
+            VgCullConfig {
+                two_phase_occlusion: two_phase,
+                ..seeded_config()
+            },
+        );
         seeded_begin(&g, &mut core, &inputs);
         let mut out = seeded_phase(&g, &mut core, &r, &inputs, None, None, 0);
         if two_phase {
@@ -3249,16 +3612,40 @@ fn a_run_over_current_depth_drops_what_it_hides_in_one_phase() {
     let inputs = seeded_inputs(&r, None);
     let mut core = VgCullCore::new(
         &g.device,
-        VgCullConfig { two_phase_occlusion: true, current_hiz: true, ..seeded_config() },
+        VgCullConfig {
+            two_phase_occlusion: true,
+            current_hiz: true,
+            ..seeded_config()
+        },
     );
     assert!(!core.two_phase());
     seeded_begin(&g, &mut core, &inputs);
-    let out = seeded_phase(&g, &mut core, &r, &inputs, Some(&hiz_texture(&g, 0.0)), None, 0);
+    let out = seeded_phase(
+        &g,
+        &mut core,
+        &r,
+        &inputs,
+        Some(&hiz_texture(&g, 0.0)),
+        None,
+        0,
+    );
     assert_eq!(out.items, want, "everything not hidden is drawn at once");
     seeded_begin(&g, &mut core, &inputs);
-    let out = seeded_phase(&g, &mut core, &r, &inputs, Some(&hiz_texture(&g, 1.0)), None, 0);
+    let out = seeded_phase(
+        &g,
+        &mut core,
+        &r,
+        &inputs,
+        Some(&hiz_texture(&g, 1.0)),
+        None,
+        0,
+    );
     assert!(out.items.is_empty());
-    assert_eq!(statx(&out, stats_ext::INSTANCES_OCCLUDED), 2, "whole instances at a time");
+    assert_eq!(
+        statx(&out, stats_ext::INSTANCES_OCCLUDED),
+        2,
+        "whole instances at a time"
+    );
 }
 
 /// A run over this frame's depth, two-pass.
@@ -3298,28 +3685,65 @@ fn a_two_pass_run_over_current_depth_defers_replays_and_drops_what_a_pyramid_hid
     assert!(p0.items.is_empty(), "a cold early phase draws nothing");
     assert_eq!(deferred(&p0), 2, "each instance is deferred whole");
     let p1 = seeded_phase(&g, &mut core, &r, &inputs, Some(&hides_nothing), None, 1);
-    assert_eq!(p1.items, want, "the late phase draws what was deferred: nothing is missing");
+    assert_eq!(
+        p1.items, want,
+        "the late phase draws what was deferred: nothing is missing"
+    );
 
     // Frame 2: last frame's visible set is drawn early; the late phase has nothing left.
     seeded_begin(&g, &mut core, &inputs);
-    let p0 = seeded_phase(&g, &mut core, &r, &inputs, Some(&hides_nothing), Some(&hides_nothing), 0);
-    assert_eq!(p0.items, want, "the early phase replays last frame's visible set");
+    let p0 = seeded_phase(
+        &g,
+        &mut core,
+        &r,
+        &inputs,
+        Some(&hides_nothing),
+        Some(&hides_nothing),
+        0,
+    );
+    assert_eq!(
+        p0.items, want,
+        "the early phase replays last frame's visible set"
+    );
     let p1 = seeded_phase(&g, &mut core, &r, &inputs, Some(&hides_nothing), None, 1);
     assert!(p1.items.is_empty());
 
     // Frame 3: last frame's pyramid hides everything (the early phase's second pyramid), this
     // frame's depth hides nothing: all deferred, then all drawn late. Nothing pops.
     seeded_begin(&g, &mut core, &inputs);
-    let p0 = seeded_phase(&g, &mut core, &r, &inputs, Some(&hides_nothing), Some(&hides_all), 0);
-    assert!(p0.items.is_empty(), "what last frame's pyramid hides waits for this frame's depth");
-    assert_eq!(p0.state[stats_index(stats::CULLED_OCCLUSION)], 0, "the early phase drops nothing on last frame's depth");
+    let p0 = seeded_phase(
+        &g,
+        &mut core,
+        &r,
+        &inputs,
+        Some(&hides_nothing),
+        Some(&hides_all),
+        0,
+    );
+    assert!(
+        p0.items.is_empty(),
+        "what last frame's pyramid hides waits for this frame's depth"
+    );
+    assert_eq!(
+        p0.state[stats_index(stats::CULLED_OCCLUSION)],
+        0,
+        "the early phase drops nothing on last frame's depth"
+    );
     let p1 = seeded_phase(&g, &mut core, &r, &inputs, Some(&hides_nothing), None, 1);
     assert_eq!(p1.items, want);
 
     // Frame 4: the depth the drawers before the run left hides everything: dropped early, whole
     // instances at a time, and nothing is left for the late phase.
     seeded_begin(&g, &mut core, &inputs);
-    let p0 = seeded_phase(&g, &mut core, &r, &inputs, Some(&hides_all), Some(&hides_nothing), 0);
+    let p0 = seeded_phase(
+        &g,
+        &mut core,
+        &r,
+        &inputs,
+        Some(&hides_all),
+        Some(&hides_nothing),
+        0,
+    );
     assert!(p0.items.is_empty());
     assert_eq!(statx(&p0, stats_ext::INSTANCES_OCCLUDED), 2);
     let p1 = seeded_phase(&g, &mut core, &r, &inputs, Some(&hides_nothing), None, 1);
@@ -3328,18 +3752,35 @@ fn a_two_pass_run_over_current_depth_defers_replays_and_drops_what_a_pyramid_hid
     // Frame 5: nothing was visible in frame 4, so all is deferred; the late phase drops what this
     // frame's depth hides.
     seeded_begin(&g, &mut core, &inputs);
-    let p0 = seeded_phase(&g, &mut core, &r, &inputs, Some(&hides_nothing), Some(&hides_nothing), 0);
+    let p0 = seeded_phase(
+        &g,
+        &mut core,
+        &r,
+        &inputs,
+        Some(&hides_nothing),
+        Some(&hides_nothing),
+        0,
+    );
     assert!(p0.items.is_empty());
     let p1 = seeded_phase(&g, &mut core, &r, &inputs, Some(&hides_all), None, 1);
     assert!(p1.items.is_empty(), "hidden by this frame's depth");
     assert!(p1.state[stats_index(stats::CULLED_OCCLUSION)] > 0);
 
     // Without the second pass the same run is one exact phase, as before.
-    let mut one = VgCullCore::new(&g.device, VgCullConfig { two_pass_over_current_hiz: false, ..two_pass_config() });
+    let mut one = VgCullCore::new(
+        &g.device,
+        VgCullConfig {
+            two_pass_over_current_hiz: false,
+            ..two_pass_config()
+        },
+    );
     assert!(!one.two_phase());
     seeded_begin(&g, &mut one, &inputs);
     let p0 = seeded_phase(&g, &mut one, &r, &inputs, Some(&hides_nothing), None, 0);
-    assert_eq!(p0.items, want, "one phase: everything not hidden is drawn at once");
+    assert_eq!(
+        p0.items, want,
+        "one phase: everything not hidden is drawn at once"
+    );
 }
 
 /// Takes the frame's depth pyramid out of the graph.
@@ -3369,7 +3810,9 @@ impl RenderPass for PyramidProbe {
         &self.decls
     }
     fn execute(&mut self, ctx: &mut PassContext) -> helio_core::Result<()> {
-        *self.taken.lock().unwrap() = ctx.texture(self.hiz).map(|t| t.create_view(&Default::default()));
+        *self.taken.lock().unwrap() = ctx
+            .texture(self.hiz)
+            .map(|t| t.create_view(&Default::default()));
         Ok(())
     }
 }
@@ -3429,7 +3872,11 @@ fn in_a_still_view_the_early_phase_hides_what_arrived_surfaces_cover() {
     let target = |format, usage| {
         g.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("still view"),
-            size: wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+            size: wgpu::Extent3d {
+                width: W,
+                height: H,
+                depth_or_array_layers: 1,
+            },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -3439,9 +3886,18 @@ fn in_a_still_view_the_early_phase_hides_what_arrived_surfaces_cover() {
             texture_binding_view_dimension: None,
         })
     };
-    let color = target(wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureUsages::empty());
-    let depth = target(wgpu::TextureFormat::Depth32Float, wgpu::TextureUsages::COPY_SRC);
-    let (color_view, depth_view) = (color.create_view(&Default::default()), depth.create_view(&Default::default()));
+    let color = target(
+        wgpu::TextureFormat::Rgba8Unorm,
+        wgpu::TextureUsages::empty(),
+    );
+    let depth = target(
+        wgpu::TextureFormat::Depth32Float,
+        wgpu::TextureUsages::COPY_SRC,
+    );
+    let (color_view, depth_view) = (
+        color.create_view(&Default::default()),
+        depth.create_view(&Default::default()),
+    );
     // What the frame's raster leaves in the depth: the sky, or the wall over all of it.
     let draw = |wall: bool| {
         let mut encoder = g.device.create_command_encoder(&Default::default());
@@ -3463,7 +3919,9 @@ fn in_a_still_view_the_early_phase_hides_what_arrived_surfaces_cover() {
     let (device, queue) = (Arc::new(g.device.clone()), Arc::new(g.queue.clone()));
     let taken = Arc::new(Mutex::new(None));
     let mut graph = RenderGraph::new(&device, &queue);
-    graph.add_pass(Box::new(helio_pass_hiz::HiZBuildPass::new(&device, &queue, W, H)));
+    graph.add_pass(Box::new(helio_pass_hiz::HiZBuildPass::new(
+        &device, &queue, W, H,
+    )));
     graph.add_pass(Box::new(PyramidProbe::new(Arc::clone(&taken))));
     graph.lock(W, H);
     let mut view = StillView {
@@ -3483,20 +3941,40 @@ fn in_a_still_view_the_early_phase_hides_what_arrived_surfaces_cover() {
     for frame in 0..8u64 {
         let wall = frame >= 5;
         view.frame = frame;
-        graph.execute(&view, &color_view, &depth_view).expect("frame");
+        graph
+            .execute(&view, &color_view, &depth_view)
+            .expect("frame");
         let last = taken.lock().unwrap().clone().expect("the frame's pyramid");
 
         seeded_begin(&g, &mut core, &inputs);
-        let early = seeded_phase(&g, &mut core, &r, &inputs, Some(&before_run), Some(&last), 0);
+        let early = seeded_phase(
+            &g,
+            &mut core,
+            &r,
+            &inputs,
+            Some(&before_run),
+            Some(&last),
+            0,
+        );
         let now = if wall { &with_wall } else { &before_run };
         seeded_phase(&g, &mut core, &r, &inputs, Some(now), None, 1);
         match frame {
             0 => {}
-            1..=5 => assert_eq!(early.items, want, "frame {frame}: nothing in front in the last frame"),
-            _ => assert!(early.items.is_empty(), "frame {frame}: {} clusters behind the wall drawn early", early.items.len()),
+            1..=5 => assert_eq!(
+                early.items, want,
+                "frame {frame}: nothing in front in the last frame"
+            ),
+            _ => assert!(
+                early.items.is_empty(),
+                "frame {frame}: {} clusters behind the wall drawn early",
+                early.items.len()
+            ),
         }
         if frame == 6 {
-            assert!(early.state[stats_index(stats::DEFERRED)] > 0, "put off, not dropped");
+            assert!(
+                early.state[stats_index(stats::DEFERRED)] > 0,
+                "put off, not dropped"
+            );
         }
         draw(wall);
     }
@@ -3514,11 +3992,16 @@ fn no_other_pyramid_takes_the_memory_of_one_the_cull_still_reads() {
     };
     let run = &VgRun::SETS;
     let (device, queue) = (Arc::new(g.device.clone()), Arc::new(g.queue.clone()));
-    let mid_frame =
-        |name, output| Box::new(helio_pass_hiz::HiZBuildPass::mid_frame(&device, &queue, W, H, name, output));
+    let mid_frame = |name, output| {
+        Box::new(helio_pass_hiz::HiZBuildPass::mid_frame(
+            &device, &queue, W, H, name, output,
+        ))
+    };
     let (early, late) = VgCullEarlyPass::pair_for(&device, two_pass_config(), run);
     let mut graph = RenderGraph::new(&device, &queue);
-    graph.add_pass(Box::new(helio_pass_hiz::HiZBuildPass::new(&device, &queue, W, H)));
+    graph.add_pass(Box::new(helio_pass_hiz::HiZBuildPass::new(
+        &device, &queue, W, H,
+    )));
     // Another drawer's, between the frame's pyramid and the run.
     let columns = run_columns(run);
     graph.add_pass(mid_frame("OtherHiZ", pyramid("other_hiz")));
@@ -3529,12 +4012,21 @@ fn no_other_pyramid_takes_the_memory_of_one_the_cull_still_reads() {
     graph.lock(W, H);
 
     let data = graph.collect_frame_debug_data();
-    let texture = |name: &str| data.resources.iter().find(|r| r.name == name).unwrap_or_else(|| panic!("no {name}"));
+    let texture = |name: &str| {
+        data.resources
+            .iter()
+            .find(|r| r.name == name)
+            .unwrap_or_else(|| panic!("no {name}"))
+    };
     let last = texture(HIZ.name);
     let early = texture(run.hiz_early);
     let late = texture(run.hiz_late);
     for other in [texture("other_hiz"), early] {
-        assert_ne!(other.alias, last.alias, "{} is written over last frame's pyramid", other.name);
+        assert_ne!(
+            other.alias, last.alias,
+            "{} is written over last frame's pyramid",
+            other.name
+        );
     }
     // Their readers follow their writers: the early cull reads both, the late cull its own.
     assert!(last.last_read_pass > early.first_write_pass);
@@ -3553,7 +4045,13 @@ fn a_seeded_run_s_marks_follow_the_instance_when_its_rows_change_order() {
     let (a, b) = (two_instances(false), two_instances(true));
     let (ra, rb) = (upload(&g, &a), upload(&g, &b));
     let eye = [31.0, 0.0, 400.0];
-    let mut core = VgCullCore::new(&g.device, VgCullConfig { two_phase_occlusion: true, ..seeded_config() });
+    let mut core = VgCullCore::new(
+        &g.device,
+        VgCullConfig {
+            two_phase_occlusion: true,
+            ..seeded_config()
+        },
+    );
     // Two frames in the first order: cold, then everything visible early.
     for _ in 0..2 {
         set_camera(&g, &ra, eye);
@@ -3568,7 +4066,11 @@ fn a_seeded_run_s_marks_follow_the_instance_when_its_rows_change_order() {
     let inputs = seeded_inputs(&rb, None);
     seeded_begin(&g, &mut core, &inputs);
     let p0 = seeded_phase(&g, &mut core, &rb, &inputs, None, None, 0);
-    assert_eq!(p0.state[stats_index(stats::DEFERRED)], 0, "no instance is new for having moved rows");
+    assert_eq!(
+        p0.state[stats_index(stats::DEFERRED)],
+        0,
+        "no instance is new for having moved rows"
+    );
     assert_eq!(p0.items, want, "drawn early, under its new row");
 }
 
@@ -3590,7 +4092,12 @@ fn a_cluster_wider_than_the_software_bound_takes_the_hardware_raster() {
     for (tau, wide) in [(1.0e5f32, true), (0.01, false)] {
         let mut core = VgCullCore::new(
             &g.device,
-            VgCullConfig { two_phase_occlusion: false, initial_bin_capacity: 4096, tau_px: tau, ..Default::default() },
+            VgCullConfig {
+                two_phase_occlusion: false,
+                initial_bin_capacity: 4096,
+                tau_px: tau,
+                ..Default::default()
+            },
         );
         begin(&g, &mut core, &r);
         run_phase(&g, &mut core, &r, 0);
@@ -3598,9 +4105,16 @@ fn a_cluster_wider_than_the_software_bound_takes_the_hardware_raster() {
         let (want, _) = expected(&s, &v, tau, VgMode::Auto);
         assert_eq!(out.items, want, "tau {tau}: the reference's bins");
         let hardware = out.items.iter().filter(|i| i.2 < BIN_SW).count();
-        assert_eq!(statx(&out, stats_ext::SW_TOO_LARGE) as usize, hardware, "tau {tau}: each one counted");
+        assert_eq!(
+            statx(&out, stats_ext::SW_TOO_LARGE) as usize,
+            hardware,
+            "tau {tau}: each one counted"
+        );
         if wide {
-            assert!(hardware > 0, "tau {tau}: the larger roots are over the bound");
+            assert!(
+                hardware > 0,
+                "tau {tau}: the larger roots are over the bound"
+            );
         } else {
             assert_eq!(hardware, 0, "tau {tau}: a leaf is a few pixels wide");
             assert!(out.items.iter().all(|i| i.2 == BIN_SW));
@@ -3642,12 +4156,19 @@ fn a_composed_cluster_whose_one_part_is_thinned_out_is_not_emitted() {
     // thinned out. Every cluster of the cut names that one part: none is emitted, each is
     // counted, and the report (which judges the same clusters) agrees.
     let thinned = run([1.0, 1.0, 1.0e6, 1.0e3, 0.0, 0.0, 1.0, 0.0]);
-    assert_eq!(thinned.state[stats_index(stats::EMITTED)], 0, "nothing of a thinned part reaches a bin");
+    assert_eq!(
+        thinned.state[stats_index(stats::EMITTED)],
+        0,
+        "nothing of a thinned part reaches a bin"
+    );
     assert!(thinned.items.is_empty());
     let dropped = statx(&thinned, stats_ext::CLUSTERS_THINNED);
     assert_eq!(dropped as usize, want.len(), "every cluster of the cut");
     let report = report_of(&thinned);
-    assert_eq!(report.clusters_thinned, dropped, "the report's thinned count is the clusters dropped");
+    assert_eq!(
+        report.clusters_thinned, dropped,
+        "the report's thinned count is the clusters dropped"
+    );
     assert_eq!(report.clusters_kept, 0);
     assert_eq!(thinned.state[stats_index(stats::TRIANGLES)], 0);
 }
@@ -3667,15 +4188,31 @@ fn a_composed_cluster_is_emitted_only_when_its_span_of_ranks_meets_the_drawn_one
     let eye = [31.0, 0.0, 300.0];
     // Parts a few pixels wide thinned to one in nine.
     let tuning = [1.0, 1.0, 1.0e6, 3.0, 0.0, 0.0, 1.0, 0.0];
-    let member = |piece: u32| ComposedPart { radius: 1.0, piece, kind: FOLIAGE, level_widen: 1.0, ..Default::default() };
-    let (rank, row) = (helio_vg_format::composed::part_rank(7, 0), ComposedPart::cluster(&[member(7)]));
+    let member = |piece: u32| ComposedPart {
+        radius: 1.0,
+        piece,
+        kind: FOLIAGE,
+        level_widen: 1.0,
+        ..Default::default()
+    };
+    let (rank, row) = (
+        helio_vg_format::composed::part_rank(7, 0),
+        ComposedPart::cluster(&[member(7)]),
+    );
     let run = |offset: u32| -> PhaseOut {
         let mut c = composed_scene_with(&g, &s, FOLIAGE, 0, tuning);
-        let header = ComposedHeader { tuning, ..Default::default() };
+        let header = ComposedHeader {
+            tuning,
+            ..Default::default()
+        };
         let mut table: Vec<u8> = bytemuck::bytes_of(&header).to_vec();
         table.extend_from_slice(bytemuck::cast_slice(&[row, member(7)]));
         c.parts = buf(&g, "a cluster's rows", &table);
-        g.queue.write_buffer(&c.objs, u64::from(ROW_RANK_WORD) * 4, bytemuck::bytes_of(&offset));
+        g.queue.write_buffer(
+            &c.objs,
+            u64::from(ROW_RANK_WORD) * 4,
+            bytemuck::bytes_of(&offset),
+        );
         let mut core = composed_core(&g, true);
         composed_frame(&g, &mut core, &c, eye)
     };
@@ -3687,14 +4224,26 @@ fn a_composed_cluster_is_emitted_only_when_its_span_of_ranks_meets_the_drawn_one
     assert!(!want.is_empty());
     // Rank 0 is drawn at any density; rank 2^31 at none under a half.
     let drawn = run(0u32.wrapping_sub(rank));
-    assert_eq!(drawn.state[stats_index(stats::EMITTED)] as usize, want.len());
+    assert_eq!(
+        drawn.state[stats_index(stats::EMITTED)] as usize,
+        want.len()
+    );
     assert_eq!(statx(&drawn, stats_ext::CLUSTERS_THINNED), 0);
     let hidden = run((1u32 << 31).wrapping_sub(rank));
     assert_eq!(hidden.state[stats_index(stats::EMITTED)], 0);
-    assert_eq!(statx(&hidden, stats_ext::CLUSTERS_THINNED) as usize, want.len());
+    assert_eq!(
+        statx(&hidden, stats_ext::CLUSTERS_THINNED) as usize,
+        want.len()
+    );
     let (kept, thinned) = (report_of(&drawn), report_of(&hidden));
-    assert_eq!((kept.clusters_kept as usize, kept.clusters_thinned), (want.len(), 0));
-    assert_eq!((thinned.clusters_kept, thinned.clusters_thinned as usize), (0, want.len()));
+    assert_eq!(
+        (kept.clusters_kept as usize, kept.clusters_thinned),
+        (want.len(), 0)
+    );
+    assert_eq!(
+        (thinned.clusters_kept, thinned.clusters_thinned as usize),
+        (0, want.len())
+    );
     assert_eq!(thinned.totals(), (0, 0), "a level counts what is emitted");
 }
 
@@ -3721,7 +4270,13 @@ fn scoped_core(g: &Gpu, scope: VgCullScope) -> VgCullCore {
 }
 
 /// One frame of a composed scene at `eye`, occluded by `hiz` where the scope reads it.
-fn scoped_frame(g: &Gpu, core: &mut VgCullCore, c: &Composed, eye: [f32; 3], hiz: Option<&wgpu::TextureView>) -> PhaseOut {
+fn scoped_frame(
+    g: &Gpu,
+    core: &mut VgCullCore,
+    c: &Composed,
+    eye: [f32; 3],
+    hiz: Option<&wgpu::TextureView>,
+) -> PhaseOut {
     occluded_frame(g, core, &c.res, &composed_inputs(c), eye, hiz)
 }
 
@@ -3736,7 +4291,15 @@ fn occluded_frame(
 ) -> PhaseOut {
     set_camera(g, res, eye);
     res.reset_feedback(g);
-    core.begin_frame(&g.device, &g.queue, &VgCullFrame { width: W, height: H }, inputs);
+    core.begin_frame(
+        &g.device,
+        &g.queue,
+        &VgCullFrame {
+            width: W,
+            height: H,
+        },
+        inputs,
+    );
     let mut enc = g.device.create_command_encoder(&Default::default());
     {
         let mut rec = CommandRecorder::from_encoder(&mut enc);
@@ -3759,30 +4322,49 @@ fn every_cull_scope_keeps_every_visible_piece_and_the_same_cut() {
     let c = composed_scene(&g, &s, 0, 0, 0.0);
     // One core a scope, kept across the views (they differ by a sideways move only, which changes no
     // projected error).
-    let mut cores = [VgCullScope::Full, VgCullScope::Frustum, VgCullScope::Plant].map(|scope| scoped_core(&g, scope));
+    let mut cores = [VgCullScope::Full, VgCullScope::Frustum, VgCullScope::Plant]
+        .map(|scope| scoped_core(&g, scope));
     let mut less_somewhere = false;
     for step in 0..24 {
         // The eye slides sideways, so the plant leaves the screen on one side.
         let eye = [31.0 + step as f32 * 25.0, 0.0, 300.0];
         let v = set_camera(&g, &c.res, eye);
-        let cut: BTreeSet<(u32, u32)> =
-            expected(&s, &v, 1.0, VgMode::Auto).0.iter().map(|&(i, slot, _)| (i, slot)).collect();
+        let cut: BTreeSet<(u32, u32)> = expected(&s, &v, 1.0, VgMode::Auto)
+            .0
+            .iter()
+            .map(|&(i, slot, _)| (i, slot))
+            .collect();
         // From far off first, so no refined groups are remembered and the cut is the stateless one.
         let [full, frustum, plant] = cores.each_mut().map(|core| {
             scoped_frame(&g, core, &c, [1.0e7, 0.0, 300.0], None);
             drawn_clusters(&scoped_frame(&g, core, &c, eye, None))
         });
-        assert!(full.is_subset(&frustum), "step {step}: the frustum scope lost a visible piece");
-        assert!(full.is_subset(&plant), "step {step}: the plant scope lost a visible piece");
-        assert!(frustum.is_subset(&cut) && plant.is_subset(&cut), "step {step}: another level was drawn");
+        assert!(
+            full.is_subset(&frustum),
+            "step {step}: the frustum scope lost a visible piece"
+        );
+        assert!(
+            full.is_subset(&plant),
+            "step {step}: the plant scope lost a visible piece"
+        );
+        assert!(
+            frustum.is_subset(&cut) && plant.is_subset(&cut),
+            "step {step}: another level was drawn"
+        );
         // With no pyramid the frustum scope tests what the full one does.
         assert_eq!(full, frustum, "step {step}");
         if !full.is_empty() {
-            assert_eq!(plant, cut, "step {step}: a plant in view draws its whole cut");
+            assert_eq!(
+                plant, cut,
+                "step {step}: a plant in view draws its whole cut"
+            );
         }
         less_somewhere |= !full.is_empty() && full.len() < plant.len();
     }
-    assert!(less_somewhere, "no view tests the difference: the full scope never dropped a piece");
+    assert!(
+        less_somewhere,
+        "no view tests the difference: the full scope never dropped a piece"
+    );
 }
 
 /// Behind an occluder: the full and plant scopes drop the plant, the frustum scope draws it (it
@@ -3799,7 +4381,15 @@ fn only_the_frustum_scope_ignores_the_depth_pyramid() {
     let eye = [31.0, 0.0, 4000.0];
     for (depth, hidden) in [(1.0f32, true), (0.0, false)] {
         let hiz = hiz_texture(&g, depth);
-        let draw = |scope| drawn_clusters(&scoped_frame(&g, &mut scoped_core(&g, scope), &c, eye, Some(&hiz)));
+        let draw = |scope| {
+            drawn_clusters(&scoped_frame(
+                &g,
+                &mut scoped_core(&g, scope),
+                &c,
+                eye,
+                Some(&hiz),
+            ))
+        };
         let full = draw(VgCullScope::Full);
         let frustum = draw(VgCullScope::Frustum);
         let plant = draw(VgCullScope::Plant);
@@ -3827,8 +4417,19 @@ fn a_mesh_is_tested_for_depth_under_every_cull_scope() {
     for (depth, hidden) in [(1.0f32, true), (0.0, false)] {
         let hiz = hiz_texture(&g, depth);
         for scope in [VgCullScope::Full, VgCullScope::Frustum, VgCullScope::Plant] {
-            let out = occluded_frame(&g, &mut scoped_core(&g, scope), &r, &r.inputs(), eye, Some(&hiz));
-            assert_eq!(drawn_clusters(&out).is_empty(), hidden, "{scope:?}, depth {depth}");
+            let out = occluded_frame(
+                &g,
+                &mut scoped_core(&g, scope),
+                &r,
+                &r.inputs(),
+                eye,
+                Some(&hiz),
+            );
+            assert_eq!(
+                drawn_clusters(&out).is_empty(),
+                hidden,
+                "{scope:?}, depth {depth}"
+            );
         }
     }
 }
@@ -3845,7 +4446,11 @@ fn the_frustum_scope_defers_no_plant() {
     let c = composed_scene(&g, &s, 0, 0, 0.0);
     let eye = [31.0, 0.0, 300.0];
     // Seeded, as a producer's plants are: no tree node above them waits either.
-    let inputs = VgCullInputs { tree: None, first_seeded: 0, ..composed_inputs(&c) };
+    let inputs = VgCullInputs {
+        tree: None,
+        first_seeded: 0,
+        ..composed_inputs(&c)
+    };
     let draw = |scope, two_phase: bool| {
         let mut core = scoped_core(&g, scope);
         core.config.current_hiz = false;
@@ -3886,7 +4491,10 @@ fn a_cull_scope_that_overflows_falls_back_to_full() {
     for (_, _, bin) in expected(&s, &v, 0.01, VgMode::Auto).0 {
         bins[bin as usize] += 1;
     }
-    assert!(bins.iter().any(|&n| n > 16), "the cut must not fit a bin: {bins:?}");
+    assert!(
+        bins.iter().any(|&n| n > 16),
+        "the cut must not fit a bin: {bins:?}"
+    );
     for _ in 0..8 {
         scoped_frame(&g, &mut core, &c, eye, None);
         g.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
@@ -3900,4 +4508,89 @@ fn a_cull_scope_that_overflows_falls_back_to_full() {
     core.config.scope = VgCullScope::Full;
     scoped_frame(&g, &mut core, &c, eye, None);
     assert!(!core.fell_back());
+}
+
+/// With a level cross-fade, the intervals the cull writes for the clusters on any leaf-to-root
+/// path partition the dither's range: every pixel is drawn by exactly one level.
+#[test]
+fn a_level_fade_gives_every_pixel_to_exactly_one_level() {
+    let Some(g) = gpu() else {
+        eprintln!("skipping vg-cull GPU test: no adapter");
+        return;
+    };
+    let s = scene(false);
+    let r = upload(&g, &s);
+    let slots = s.dag.slots(&s.resident);
+    let config = VgCullConfig {
+        level_fade_band: 0.5,
+        initial_bin_capacity: 4096,
+        ..stability_config()
+    };
+    let mut core = VgCullCore::new(
+        &g.device,
+        VgCullConfig {
+            two_phase_occlusion: false,
+            ..config
+        },
+    );
+    let mut faded = 0usize;
+    for dist in [300.0f32, 700.0] {
+        // In steps finer than the band, so every group is seen inside it, where one whose clusters
+        // are all too coarse still draws some of their pixels.
+        for tau in (0..30).map(|step| 0.5 * 1.2f32.powi(step)) {
+            core.config.tau_px = tau;
+            set_camera(&g, &r, [31.0, 0.0, dist]);
+            r.reset_feedback(&g);
+            begin(&g, &mut core, &r);
+            run_phase(&g, &mut core, &r, 0);
+            let b = core.buffers();
+            let st = read_words(&g, &b.state, state::WORDS as u64);
+            assert_ne!(b.fade_base(), 0);
+            let entries = BIN_COUNT as u64 * b.bin_capacity as u64;
+            let words = read_words(&g, &b.visible, u64::from(b.fade_base()) * 2 + entries);
+            // (instance, cluster index) -> [lo, hi)
+            let mut drawn = std::collections::BTreeMap::new();
+            for bin in 0..BIN_COUNT as usize {
+                let o = state::RANGES as usize + bin * 2;
+                for at in st[o]..st[o] + st[o + 1] {
+                    let (inst, slot) = (words[at as usize * 2], words[at as usize * 2 + 1]);
+                    let fade = words[(b.fade_base() * 2 + at) as usize];
+                    let (lo, hi) = (fade & 0xffff, fade >> 16);
+                    assert!(lo < hi, "an empty interval is not emitted");
+                    faded += usize::from((lo, hi) != (0, FADE_ONE));
+                    drawn.insert((inst, s.dag.index_of(slot)), (lo, hi));
+                }
+            }
+            assert!(!slots.is_empty());
+            // The third instance is outside the frustum.
+            for inst in 0..2u32 {
+                for leaf in 0..s.dag.clusters.len() {
+                    if s.dag.level[leaf] != 0 {
+                        continue;
+                    }
+                    let (mut at, mut covered) = (leaf, 0u32);
+                    loop {
+                        if let Some(&(lo, hi)) = drawn.get(&(inst, at)) {
+                            assert!(
+                                lo.abs_diff(covered) <= 2,
+                                "dist={dist} tau={tau} inst={inst} leaf={leaf}: [{lo}, {hi}) after {covered}"
+                            );
+                            covered = hi;
+                        }
+                        let Some(next) = s.dag.consumer_group[at]
+                            .and_then(|group| s.dag.produced_by[group as usize].first())
+                        else {
+                            break;
+                        };
+                        at = *next as usize;
+                    }
+                    assert_eq!(
+                        covered, FADE_ONE,
+                        "dist={dist} tau={tau} inst={inst} leaf={leaf}"
+                    );
+                }
+            }
+        }
+    }
+    assert!(faded > 0, "no distance put a level change inside its fade");
 }

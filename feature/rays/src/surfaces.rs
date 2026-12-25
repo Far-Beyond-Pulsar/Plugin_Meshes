@@ -488,13 +488,8 @@ impl RenderPass for MeshHitSurfacePass {
             );
         }
         let mut cmds = ctx.graphics_cmds();
-        self.surfaces.record(
-            ctx.device,
-            &mut cmds,
-            stream.bindings(),
-            scene,
-            materials,
-        );
+        self.surfaces
+            .record(ctx.device, &mut cmds, stream.bindings(), scene, materials);
         Ok(())
     }
 }

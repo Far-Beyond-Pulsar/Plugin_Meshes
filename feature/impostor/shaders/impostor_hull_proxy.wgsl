@@ -72,7 +72,7 @@ fn impostor_hull_block(inst: GpuInstanceData) -> u32 {
         return 0u;
     }
     // A flat plant samples the middle of its view's depths, which the hull does not bound.
-    if 1.998 * impostor.radius / max(footprint, 1e-9) < IMPOSTOR_FLAT_PIXELS {
+    if 1.998 * impostor.radius / max(footprint, 1e-9) < IMPOSTOR_FLAT_SIZE * globals.render_scale {
         return 0u;
     }
     // The views are those whose triangles of the mapping the directions cross. The

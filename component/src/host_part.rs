@@ -32,6 +32,7 @@ use crate::impostor_host::ImpostorHost;
 use crate::instanced_mesh_host::InstancedMeshHost;
 use crate::owned_geometry_host::OwnedGeometryHost;
 use crate::vg_settings::{VirtualGeometryMode, VirtualGeometrySettings};
+use crate::plant_objects_host::PlantObjectsHost;
 use crate::virtual_geometry_host::VirtualGeometryHost;
 
 /// The project's impostor settings.
@@ -78,6 +79,8 @@ pub struct MeshesHostPart {
     owned_geometry: OwnedGeometryHost,
     /// The meshes placed from instance files.
     instanced: InstancedMeshHost,
+    /// The mesh objects drawn as composed plants.
+    plants: PlantObjectsHost,
     /// Replaces the project's virtual-geometry settings (tests, tools).
     settings_override: Option<VirtualGeometrySettings>,
     /// The share of the display's resolution the renderer's frames have, as it was last seen:
@@ -117,6 +120,7 @@ impl MeshesHostPart {
             impostors: ImpostorHost::new(),
             owned_geometry: OwnedGeometryHost::new(),
             instanced: InstancedMeshHost::new(),
+            plants: Default::default(),
             settings_override: None,
             render_scale: 1.0,
             findings: Default::default(),
@@ -229,6 +233,7 @@ pub fn virtual_geometry_runtime_settings(
         sw_edge_masked_px: settings.compute_edge_leaves,
         prefetch_factor: settings.prefetch_factor,
         level_hysteresis: settings.level_hysteresis,
+        level_fade_band: settings.level_fade_band,
         tile_density_limit: settings.tile_density_limit,
         ..helio_vg_stream::VgRuntimeSettings::default()
     }
@@ -243,6 +248,7 @@ impl RenderHostPart for MeshesHostPart {
         config.features.insert(transparency_settings());
         config.features.insert(self.owned_geometry.link());
         config.features.insert(self.instanced.link());
+        config.features.insert(self.plants.link());
         config
     }
 
@@ -293,7 +299,11 @@ impl RenderHostPart for MeshesHostPart {
             self.impostors.mean_derivation(device),
             self.owned_geometry.derivation(device),
             self.instanced.derivation(device),
-            self.virtual_geometry.instances_derivation(device),
+            {
+                let mut instances = self.virtual_geometry.instances_derivation(device);
+                instances.set_plants(self.plants.table());
+                instances
+            },
             Box::new(lod),
         ]
     }
@@ -371,6 +381,10 @@ impl RenderHostPart for MeshesHostPart {
             self.owned_geometry.sync(scene, &mirror, self.virtual_geometry.runtime(), clade);
         }
         {
+            profiling::profile_scope!("plant_objects.sync");
+            self.plants.sync(scene, clade.enabled && clade.mesh_objects);
+        }
+        {
             profiling::profile_scope!("instanced_meshes.sync");
             self.instanced.sync(scene, &self.owned_geometry, self.virtual_geometry.runtime());
         }
@@ -404,7 +418,7 @@ impl RenderHostPart for MeshesHostPart {
         camera: Option<&helio::Camera>,
     ) {
         self.render_scale = renderer.render_scale();
-        if self.instanced.takes_rebuild() {
+        if self.instanced.takes_rebuild() | self.plants.takes_rebuild() {
             renderer.request_graph_rebuild();
         }
         if matches!(self.ray_scene, RayScene::Pending) {
@@ -548,6 +562,7 @@ mod tests {
             tau_pixels: 3.5,
             prefetch_factor: 4.5,
             level_hysteresis: 0.75,
+            level_fade_band: 0.3,
             tile_density_limit: 0.0,
             page_budget_mb: 777,
             page_uploads: 33,
@@ -568,6 +583,7 @@ mod tests {
         assert_eq!(runtime.tau_px, 3.5);
         assert_eq!(runtime.prefetch_factor, 4.5);
         assert_eq!(runtime.level_hysteresis, 0.75);
+        assert_eq!(runtime.level_fade_band, 0.3);
         assert_eq!(
             runtime.tile_density_limit, 0.0,
             "0 (valve off) is forwarded"

@@ -34,7 +34,11 @@ pub const CHAIN_CLIP_NONE: &str = "fn vg_chain_clipped(instance: u32, world: vec
 /// `embedded`, or its file's text on disk while shaders start from disk
 /// (`helio_core::shader::hot::source_text`).
 fn file(name: &str, embedded: &'static str) -> std::borrow::Cow<'static, str> {
-    helio_core::shader::hot::source_text(env!("CARGO_MANIFEST_DIR"), &format!("shaders/{name}"), embedded)
+    helio_core::shader::hot::source_text(
+        env!("CARGO_MANIFEST_DIR"),
+        &format!("shaders/{name}"),
+        embedded,
+    )
 }
 
 fn chain_clip(enabled: bool) -> &'static str {
@@ -54,7 +58,12 @@ fn chain_clip(enabled: bool) -> &'static str {
 pub fn scene_bindings() -> String {
     format!(
         "{BINDINGS}\n{}\n{}\n{}",
-        helio_vg_format::object_row_wgsl("vg_object", "VgObject", "vg_objects", "vg_published_objects"),
+        helio_vg_format::object_row_wgsl(
+            "vg_object",
+            "VgObject",
+            "vg_objects",
+            "vg_published_objects"
+        ),
         helio_vg_format::instance_context_wgsl(
             "vg_context",
             "vg_instances",
@@ -159,9 +168,7 @@ pub fn all_sources() -> Vec<(&'static str, String)> {
         mode: helio_mats::MaterialBindingMode::Expanded,
         max_textures: 11,
     };
-    let mut sources = vec![
-        ("vg_sw_bin", sw_bin_source()),
-    ];
+    let mut sources = vec![("vg_sw_bin", sw_bin_source())];
     for (clip, suffix) in [(false, ""), (true, " (chain clip)")] {
         let label =
             |name: &str| -> &'static str { Box::leak(format!("{name}{suffix}").into_boxed_str()) };

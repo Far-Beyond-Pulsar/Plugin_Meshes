@@ -38,7 +38,12 @@ pub struct MeshSetCell {
 impl MeshSetCell {
     /// The row of `cell`, whose records are `records`, with the set's first
     /// record at `base`.
-    pub fn new(cell: &MeshInstanceCell, records: &[MeshInstanceRecord], base: u32, set: u32) -> Self {
+    pub fn new(
+        cell: &MeshInstanceCell,
+        records: &[MeshInstanceRecord],
+        base: u32,
+        set: u32,
+    ) -> Self {
         let reach = records.iter().fold([0f32; 3], |most, record| {
             let m = record.columns();
             std::array::from_fn(|r| {
@@ -47,7 +52,14 @@ impl MeshSetCell {
                 most[r].max(row.sqrt() * 1.000_01)
             })
         });
-        Self { min: cell.min, first: base + cell.first, max: cell.max, count: cell.count, reach, set }
+        Self {
+            min: cell.min,
+            first: base + cell.first,
+            max: cell.max,
+            count: cell.count,
+            reach,
+            set,
+        }
     }
 }
 
@@ -189,7 +201,12 @@ pub struct MeshSetLimits {
 
 impl Default for MeshSetLimits {
     fn default() -> Self {
-        Self { shadow_triangles: 24_000_000 / 64, share_shadows: true, instances: 1 << 20, classic_triangles: 64_000_000 / 64 }
+        Self {
+            shadow_triangles: 24_000_000 / 64,
+            share_shadows: true,
+            instances: 1 << 20,
+            classic_triangles: 64_000_000 / 64,
+        }
     }
 }
 
@@ -212,7 +229,11 @@ impl MeshSetLink {
     }
 
     pub fn table(&self) -> std::sync::Arc<MeshSetTable> {
-        self.0.table.lock().unwrap_or_else(|p| p.into_inner()).clone()
+        self.0
+            .table
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     pub fn set_limits(&self, limits: MeshSetLimits) {
@@ -228,13 +249,19 @@ impl MeshSetLink {
     /// can where some set fades).
     pub fn build_fading(&self) -> bool {
         let fades = self.table().fades;
-        self.0.built_fading.store(fades, std::sync::atomic::Ordering::Release);
+        self.0
+            .built_fading
+            .store(fades, std::sync::atomic::Ordering::Release);
         fades
     }
 
     /// Whether a set fades that the graph was not built for: build it again.
     pub fn needs_rebuild(&self) -> bool {
-        self.table().fades && !self.0.built_fading.load(std::sync::atomic::Ordering::Acquire)
+        self.table().fades
+            && !self
+                .0
+                .built_fading
+                .load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub fn edit_report(&self, edit: impl FnOnce(&mut MeshSetReport)) {
@@ -253,7 +280,8 @@ impl MeshSetLink {
 pub struct MeshSetRun {
     pub gate: helio_vg_format::VgRunGate,
     late: std::sync::Arc<std::sync::Mutex<Option<Box<dyn helio_core::RenderPass>>>>,
-    tests_depth: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>>>,
+    tests_depth:
+        std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>>>,
 }
 
 impl MeshSetRun {
@@ -275,7 +303,8 @@ impl MeshSetRun {
     /// run's second half tests depth again.
     pub fn tests_depth(&self) -> Option<bool> {
         let held = self.tests_depth.lock().unwrap_or_else(|p| p.into_inner());
-        held.as_ref().map(|tests| tests.load(std::sync::atomic::Ordering::Relaxed))
+        held.as_ref()
+            .map(|tests| tests.load(std::sync::atomic::Ordering::Relaxed))
     }
 }
 
@@ -287,7 +316,12 @@ mod tests {
     fn a_cell_reaches_as_far_as_its_records_do() {
         let turned = [[0.0, 3.0, 0.0], [-0.5, 0.0, 0.0], [0.0, 0.0, 2.0]];
         let record = MeshInstanceRecord::new([1.0, 2.0, 3.0], turned, 0).unwrap();
-        let cell = MeshInstanceCell { min: record.position, first: 5, max: record.position, count: 1 };
+        let cell = MeshInstanceCell {
+            min: record.position,
+            first: 5,
+            max: record.position,
+            count: 1,
+        };
         let row = MeshSetCell::new(&cell, &[record], 100, 7);
         assert_eq!((row.first, row.count, row.set), (105, 1, 7));
         let corner = [1.0f32, -2.0, 0.5];
@@ -296,6 +330,9 @@ mod tests {
         for k in 0..3 {
             assert!((placed[k] - record.position[k]).abs() <= row.reach[k] * length);
         }
-        assert!(row.reach[1] < 3.01 && row.reach[0] < 0.51, "along each axis on its own");
+        assert!(
+            row.reach[1] < 3.01 && row.reach[0] < 0.51,
+            "along each axis on its own"
+        );
     }
 }

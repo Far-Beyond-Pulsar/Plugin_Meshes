@@ -26,10 +26,18 @@ pub(crate) struct Buffer {
 impl Buffer {
     fn new(device: &wgpu::Device, label: &'static str, unit: u64) -> Self {
         let limits = device.limits();
-        let most = limits.max_buffer_size.min(limits.max_storage_buffer_binding_size);
+        let most = limits
+            .max_buffer_size
+            .min(limits.max_storage_buffer_binding_size);
         let taken = RangeAlloc::new(1 << 12);
         let buffer = Self::make(device, label, u64::from(taken.capacity()) * unit);
-        Self { buffer, taken, unit, most: most / unit * unit, label }
+        Self {
+            buffer,
+            taken,
+            unit,
+            most: most / unit * unit,
+            label,
+        }
     }
 
     fn make(device: &wgpu::Device, label: &'static str, size: u64) -> wgpu::Buffer {
@@ -45,7 +53,12 @@ impl Buffer {
     }
 
     /// Room for `data`, written; none past what the device can bind.
-    pub(crate) fn put(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, data: &[u8]) -> Option<Range> {
+    pub(crate) fn put(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        data: &[u8],
+    ) -> Option<Range> {
         let range = self.taken.alloc((data.len() as u64 / self.unit) as u32);
         if u64::from(range.end()) * self.unit > self.most {
             self.taken.free(range);
@@ -55,7 +68,9 @@ impl Buffer {
         if size > self.buffer.size() {
             // Submitted now, so what is written next into the new buffer comes after the copy.
             let grown = Self::make(device, self.label, size);
-            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(self.label) });
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some(self.label),
+            });
             encoder.copy_buffer_to_buffer(&self.buffer, 0, &grown, 0, self.buffer.size());
             queue.submit([encoder.finish()]);
             self.buffer = grown;

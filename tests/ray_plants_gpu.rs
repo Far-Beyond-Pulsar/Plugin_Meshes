@@ -12,8 +12,8 @@ use std::sync::Arc;
 
 use glam::{DVec3, Mat3, Vec2, Vec3};
 use helio_frame_api::rays::stream::{
-    space_of_slot, surface_flags, unpack_unit, RayClass, SceneHit, SceneRay, SceneSurface, Stream, StreamBuffers, SurfaceDetail,
-    TracerId, MASK_ALL, MASK_SURFACES,
+    MASK_ALL, MASK_SURFACES, RayClass, SceneHit, SceneRay, SceneSurface, Stream, StreamBuffers,
+    SurfaceDetail, TracerId, space_of_slot, surface_flags, unpack_unit,
 };
 use helio_mesh_api::{ImpostorWant, RayPlant, RayPlantGroup, RayPlantSource, RayPlants};
 use helio_pass_mesh_rays::surfaces::MeshHitScene;
@@ -23,8 +23,8 @@ use helio_pass_mesh_rays::{
 use meshes_component::plant_cards::{PlantCard, PlantCards};
 use meshes_component::ray_scene::WorldRayScene;
 use meshes_component::skin_cache::{SkinCache, SkinCacheFrame};
-use pulsar_scenedb::gpu::{EngineGpuContext, GpuMirrorHandle, SceneGpuConfig, SceneGpuStore};
 use pulsar_scenedb::World;
+use pulsar_scenedb::gpu::{EngineGpuContext, GpuMirrorHandle, SceneGpuConfig, SceneGpuStore};
 
 const MESHES: TracerId = TracerId(3);
 /// What the measurement times with, where the device has it.
@@ -38,7 +38,10 @@ const ORIGIN: DVec3 = DVec3::new(990.0, 0.0, 0.0);
 fn gpu() -> Option<(Arc<wgpu::Device>, Arc<wgpu::Queue>)> {
     let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
     let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
-    if !adapter.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
+    if !adapter
+        .features()
+        .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
+    {
         eprintln!("no ray queries on {:?}: skipped", adapter.get_info().name);
         return None;
     }
@@ -72,12 +75,24 @@ fn card() -> PlantCard {
         }
     }
     // Right and up of the viewer in +X, in +Z and in +Y.
-    let views = [(Vec3::NEG_Z, Vec3::Y), (Vec3::X, Vec3::Y), (Vec3::X, Vec3::NEG_Z)];
+    let views = [
+        (Vec3::NEG_Z, Vec3::Y),
+        (Vec3::X, Vec3::Y),
+        (Vec3::X, Vec3::NEG_Z),
+    ];
     let triangles = views.map(|(right, up)| {
-        [Vec2::ZERO, Vec2::new(2.0, 0.0), Vec2::new(0.0, 2.0)]
-            .map(|uv| (Vec3::Y + right * (uv.x * 2.0 - 1.0) + up * (uv.y * 2.0 - 1.0), uv))
+        [Vec2::ZERO, Vec2::new(2.0, 0.0), Vec2::new(0.0, 2.0)].map(|uv| {
+            (
+                Vec3::Y + right * (uv.x * 2.0 - 1.0) + up * (uv.y * 2.0 - 1.0),
+                uv,
+            )
+        })
     });
-    PlantCard { words, triangles, reach: 1.0 }
+    PlantCard {
+        words,
+        triangles,
+        reach: 1.0,
+    }
 }
 
 /// One group about x 1000: a plant there, and one twice the size 20 m on, a quarter turn about the vertical.
@@ -104,8 +119,16 @@ impl RayPlantSource for Grove {
     fn plants_of(&self, id: u32, out: &mut Vec<RayPlant>) {
         assert_eq!(id, 4);
         let turned = |yaw: f32, scale: f32| (Mat3::from_rotation_y(yaw) * scale).to_cols_array_2d();
-        out.push(RayPlant { position: [0.0; 3], axes: turned(0.0, 1.0), kind: 0 });
-        out.push(RayPlant { position: [20.0, 0.0, 0.0], axes: turned(std::f32::consts::FRAC_PI_2, 2.0), kind: 0 });
+        out.push(RayPlant {
+            position: [0.0; 3],
+            axes: turned(0.0, 1.0),
+            kind: 0,
+        });
+        out.push(RayPlant {
+            position: [20.0, 0.0, 0.0],
+            axes: turned(std::f32::consts::FRAC_PI_2, 2.0),
+            kind: 0,
+        });
     }
 }
 
@@ -129,11 +152,20 @@ struct Bench {
 
 impl Bench {
     /// A bench whose world offers `source`'s plants, their cards those of `cards`.
-    fn new(device: Arc<wgpu::Device>, queue: Arc<wgpu::Queue>, source: Arc<dyn RayPlantSource>, cards: PlantCards) -> Self {
+    fn new(
+        device: Arc<wgpu::Device>,
+        queue: Arc<wgpu::Queue>,
+        source: Arc<dyn RayPlantSource>,
+        cards: PlantCards,
+    ) -> Self {
         let context = EngineGpuContext::new(device.clone(), queue.clone());
         let store = SceneGpuStore::new(
             &context,
-            SceneGpuConfig { classes: Vec::new(), tombstone_headroom: 0, max_cells_metadata: 0 },
+            SceneGpuConfig {
+                classes: Vec::new(),
+                tombstone_headroom: 0,
+                max_cells_metadata: 0,
+            },
         );
         let mut world = World::new();
         world.attach_gpu_mirror(GpuMirrorHandle::new(Arc::new(store), queue.clone()));
@@ -150,7 +182,10 @@ impl Bench {
         Self {
             rays: WorldRayScene::new(device.clone(), queue.clone(), cards).expect("ray queries"),
             skins: SkinCache::new(device.clone()),
-            materials: buffer("materials", std::mem::size_of::<helio_mats::GpuMaterial>() as u64),
+            materials: buffer(
+                "materials",
+                std::mem::size_of::<helio_mats::GpuMaterial>() as u64,
+            ),
             stand_in: helio_mats::MaterialStandIn::new(&device, &queue),
             empty: buffer("no meshes", 256),
             world,
@@ -172,7 +207,10 @@ impl Bench {
             &self.world,
             ORIGIN,
             eye,
-            RayTracingSettings { plant_radius, ..Default::default() },
+            RayTracingSettings {
+                plant_radius,
+                ..Default::default()
+            },
             &self.skins,
             &SkinCacheFrame::default(),
             &mut encoder,
@@ -182,7 +220,12 @@ impl Bench {
     }
 
     /// What `rays` meet, each leaving `origin`.
-    fn trace(&self, class: RayClass, rays: &[SceneRay], origin: u32) -> (Vec<SceneHit>, Vec<SceneSurface>) {
+    fn trace(
+        &self,
+        class: RayClass,
+        rays: &[SceneRay],
+        origin: u32,
+    ) -> (Vec<SceneHit>, Vec<SceneSurface>) {
         self.trace_timed(class, rays, origin, None)
     }
 
@@ -195,7 +238,8 @@ impl Bench {
     ) -> (Vec<SceneHit>, Vec<SceneSurface>) {
         let scene_rays = self.rays.scene_rays().expect("a TLAS");
         let buffer = |slot| scene_rays.buffer(slot);
-        let proxies = buffer(helio_mesh_api::RAY_PROXY_VERTICES).zip(buffer(helio_mesh_api::RAY_PROXY_INDICES));
+        let proxies = buffer(helio_mesh_api::RAY_PROXY_VERTICES)
+            .zip(buffer(helio_mesh_api::RAY_PROXY_INDICES));
         let instances = buffer(helio_mesh_api::RAY_INSTANCES).expect("rows");
         let scene = MeshRayScene {
             tlas: &scene_rays.tlas,
@@ -216,7 +260,9 @@ impl Bench {
         };
         let stream = Stream::new("ray_plants_test", class, rays.len() as u32).with_origins();
         let buffers = StreamBuffers::new(&self.device, &stream);
-        let write = |buffer: &wgpu::Buffer, offset: u64, bytes: &[u8]| self.queue.write_buffer(buffer, offset, bytes);
+        let write = |buffer: &wgpu::Buffer, offset: u64, bytes: &[u8]| {
+            self.queue.write_buffer(buffer, offset, bytes)
+        };
         write(&buffers.rays, 0, bytemuck::cast_slice(rays));
         let asked = vec![SceneHit::ask(0, origin); rays.len()];
         write(&buffers.hits, 0, bytemuck::cast_slice(&asked));
@@ -232,11 +278,13 @@ impl Bench {
             origins: buffers.origins.as_ref(),
         };
         let materials = Some((&self.materials, self.stand_in.textures()));
-        let mut tracer = MeshRayTracer::new(&self.device, &self.queue, class, MESHES).expect("the tracer");
+        let mut tracer =
+            MeshRayTracer::new(&self.device, &self.queue, class, MESHES).expect("the tracer");
         tracer.write_frame(1, |buffer, bytes| write(buffer, 0, bytes));
         let mut encoder = self.device.create_command_encoder(&Default::default());
         let programs = Arc::new(HitPrograms::new(&self.device, &self.queue, None));
-        let mut surfaces = MeshHitSurfaces::new(&self.device, programs.clone(), SurfaceDetail::Full, MESHES);
+        let mut surfaces =
+            MeshHitSurfaces::new(&self.device, programs.clone(), SurfaceDetail::Full, MESHES);
         surfaces.dispatch().set_programs(&self.device, None, write);
         programs.wait();
         surfaces.dispatch().set_programs(&self.device, None, write);
@@ -251,14 +299,27 @@ impl Bench {
             }
             tracer.record(&self.device, &mut cmds, bindings, Some(scene), materials);
             if class == RayClass::Nearest {
-                surfaces.record(&self.device, &mut cmds, bindings, Some(hit_scene), materials);
+                surfaces.record(
+                    &self.device,
+                    &mut cmds,
+                    bindings,
+                    Some(hit_scene),
+                    materials,
+                );
             }
         }
         if let Some(timed) = &timed {
             encoder.write_timestamp(timed.clock, 1);
         }
         self.queue.submit([encoder.finish()]);
-        (self.read(&buffers.hits), buffers.surfaces.as_ref().map(|s| self.read(s)).unwrap_or_default())
+        (
+            self.read(&buffers.hits),
+            buffers
+                .surfaces
+                .as_ref()
+                .map(|s| self.read(s))
+                .unwrap_or_default(),
+        )
     }
 
     fn read<T: bytemuck::Pod>(&self, buffer: &wgpu::Buffer) -> Vec<T> {
@@ -271,8 +332,12 @@ impl Bench {
         let mut encoder = self.device.create_command_encoder(&Default::default());
         encoder.copy_buffer_to_buffer(buffer, 0, &staging, 0, buffer.size());
         self.queue.submit([encoder.finish()]);
-        staging.slice(..).map_async(wgpu::MapMode::Read, |r| r.expect("map"));
-        self.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+        staging
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, |r| r.expect("map"));
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("poll");
         let bytes = staging.slice(..).get_mapped_range().expect("range");
         bytemuck::cast_slice(&bytes).to_vec()
     }
@@ -281,7 +346,12 @@ impl Bench {
 /// A ray from `from` (from the group's origin) towards `dir`, `width` wide where it starts.
 fn ray(from: [f32; 3], dir: Vec3, width: f32) -> SceneRay {
     let at = (DVec3::new(1000.0, 0.0, 0.0) - ORIGIN).as_vec3() + Vec3::from_array(from);
-    SceneRay::new(at.to_array(), 15.0, dir.to_array(), SceneRay::cone(width, 0.0, MASK_ALL))
+    SceneRay::new(
+        at.to_array(),
+        15.0,
+        dir.to_array(),
+        SceneRay::cone(width, 0.0, MASK_ALL),
+    )
 }
 
 #[test]
@@ -289,7 +359,12 @@ fn a_grove_is_met_as_its_plants_pictures() {
     let Some((device, queue)) = gpu() else { return };
     let want = ImpostorWant::new("tree.mesh", "");
     let cards = PlantCards::default();
-    let mut bench = Bench::new(device, queue, Arc::new(Grove(vec![want.clone()])), cards.clone());
+    let mut bench = Bench::new(
+        device,
+        queue,
+        Arc::new(Grove(vec![want.clone()])),
+        cards.clone(),
+    );
     let near = DVec3::new(900.0, 2.0, 0.0);
     let front = ray([5.0, 0.7, 0.5], Vec3::NEG_X, 0.0);
 
@@ -307,11 +382,27 @@ fn a_grove_is_met_as_its_plants_pictures() {
         // The picture is empty on the other side of the axis.
         (ray([5.0, 0.7, -0.5], Vec3::NEG_X, 0.0), 0.0, None),
         // From behind, the same outline with its back lit from behind.
-        (ray([-5.0, 0.7, 0.5], Vec3::X, 0.0), 5.0, lean(Vec3::NEG_Z, Vec3::NEG_X)),
-        (ray([-0.5, 0.7, 5.0], Vec3::NEG_Z, 0.0), 5.0, lean(Vec3::X, Vec3::Z)),
-        (ray([-0.5, 6.0, 0.4], Vec3::NEG_Y, 0.0), 5.0, lean(Vec3::X, Vec3::Y)),
+        (
+            ray([-5.0, 0.7, 0.5], Vec3::X, 0.0),
+            5.0,
+            lean(Vec3::NEG_Z, Vec3::NEG_X),
+        ),
+        (
+            ray([-0.5, 0.7, 5.0], Vec3::NEG_Z, 0.0),
+            5.0,
+            lean(Vec3::X, Vec3::Z),
+        ),
+        (
+            ray([-0.5, 6.0, 0.4], Vec3::NEG_Y, 0.0),
+            5.0,
+            lean(Vec3::X, Vec3::Y),
+        ),
         // The other plant: its +x is the world's -z, its right the world's -x, and all twice as far.
-        (ray([21.0, 1.4, -8.0], Vec3::Z, 0.0), 8.0, lean(Vec3::NEG_X, Vec3::NEG_Z)),
+        (
+            ray([21.0, 1.4, -8.0], Vec3::Z, 0.0),
+            8.0,
+            lean(Vec3::NEG_X, Vec3::NEG_Z),
+        ),
         (ray([19.0, 1.4, -8.0], Vec3::Z, 0.0), 0.0, None),
         // Over them both.
         (ray([-5.0, 4.5, 0.5], Vec3::X, 0.0), 0.0, None),
@@ -319,18 +410,36 @@ fn a_grove_is_met_as_its_plants_pictures() {
     let rays: Vec<SceneRay> = cases.iter().map(|case| case.0).collect();
     let (hits, surfaces) = bench.trace(RayClass::Nearest, &rays, 0);
     for (k, (_, stopped, normal)) in cases.iter().enumerate() {
-        assert!((hits[k].t - stopped).abs() < 1e-3, "ray {k} is stopped at {}, not {stopped}", hits[k].t);
+        assert!(
+            (hits[k].t - stopped).abs() < 1e-3,
+            "ray {k} is stopped at {}, not {stopped}",
+            hits[k].t
+        );
         let Some(normal) = normal else { continue };
         let surface = &surfaces[k];
         let found = Vec3::from_array(unpack_unit(surface.normal));
-        assert!(found.dot(*normal) > 0.999, "ray {k} finds the normal {found}, not {normal}");
+        assert!(
+            found.dot(*normal) > 0.999,
+            "ray {k} finds the normal {found}, not {normal}"
+        );
         let colour = Vec3::from_slice(&surface.base_color());
         let shown = Vec3::new(128.0, 255.0, 64.0) / 255.0;
-        assert!(colour.distance(shown * shown) < 0.01, "ray {k} finds {colour}");
+        assert!(
+            colour.distance(shown * shown) < 0.01,
+            "ray {k} finds {colour}"
+        );
         assert!((surface.roughness() - 0.4).abs() < 0.01 && (surface.ao() - 0.8).abs() < 0.01);
-        assert_ne!(surface.flags() & surface_flags::BROAD_TRANSMISSION, 0, "a crown lets light through");
+        assert_ne!(
+            surface.flags() & surface_flags::BROAD_TRANSMISSION,
+            0,
+            "a crown lets light through"
+        );
         // What it reflects it does not let through: all of the green, a quarter of the red.
-        assert!((surface.transmission()[0] - 0.25).abs() < 0.01, "{:?}", surface.transmission());
+        assert!(
+            (surface.transmission()[0] - 0.25).abs() < 0.01,
+            "{:?}",
+            surface.transmission()
+        );
     }
 
     // The same rays between two points: what is in the way stops them.
@@ -339,17 +448,38 @@ fn a_grove_is_met_as_its_plants_pictures() {
         assert_eq!(hit.t > 0.0, *stopped > 0.0);
     }
     // A pixel's own light ray asks for surfaces alone: the plants' shadows are drawn from their atlases.
-    let own = SceneRay { cone: SceneRay::cone(0.0, 0.0, MASK_SURFACES), ..front };
+    let own = SceneRay {
+        cone: SceneRay::cone(0.0, 0.0, MASK_SURFACES),
+        ..front
+    };
     assert_eq!(bench.trace(RayClass::Occlusion, &[own], 0).0[0].t, 0.0);
     // They stand in the world's space.
-    let spaces = [front.in_space(space_of_slot(0)), front.in_space(space_of_slot(2))];
+    let spaces = [
+        front.in_space(space_of_slot(0)),
+        front.in_space(space_of_slot(2)),
+    ];
     let (hits, _) = bench.trace(RayClass::Occlusion, &spaces, 0);
-    assert_eq!(hits.iter().map(|h| h.t > 0.0).collect::<Vec<_>>(), [true, false]);
+    assert_eq!(
+        hits.iter().map(|h| h.t > 0.0).collect::<Vec<_>>(),
+        [true, false]
+    );
     // As wide as the plant, a ray is stopped as often as the plant covers it.
-    let wide: Vec<SceneRay> = (0..1024).map(|k| ray([5.0, 0.2 + k as f32 * 1e-3, 0.5], Vec3::NEG_X, 4.0)).collect();
-    let stopped = |rays: &[SceneRay], origin| bench.trace(RayClass::Occlusion, rays, origin).0.iter().filter(|h| h.t > 0.0).count();
+    let wide: Vec<SceneRay> = (0..1024)
+        .map(|k| ray([5.0, 0.2 + k as f32 * 1e-3, 0.5], Vec3::NEG_X, 4.0))
+        .collect();
+    let stopped = |rays: &[SceneRay], origin| {
+        bench
+            .trace(RayClass::Occlusion, rays, origin)
+            .0
+            .iter()
+            .filter(|h| h.t > 0.0)
+            .count()
+    };
     let share = stopped(&wide, 0) as f32 / wide.len() as f32;
-    assert!((share - 0.5).abs() < 0.06, "{share} of the wide rays are stopped");
+    assert!(
+        (share - 0.5).abs() < 0.06,
+        "{share} of the wide rays are stopped"
+    );
 
     // A ray that leaves a leaf of the first plant passes its card; one that leaves the ground 5 m off does not.
     let leaving = [ray([0.6, 0.7, 0.5], Vec3::NEG_X, 0.0)];
@@ -360,7 +490,11 @@ fn a_grove_is_met_as_its_plants_pictures() {
     // Out of range it is not traced, back in range it is, and without its atlas it is not.
     for (eye, traced) in [(near - DVec3::X * 600.0, false), (near, true)] {
         bench.prepare(eye);
-        assert_eq!(bench.trace(RayClass::Nearest, &[front], 0).0[0].t > 0.0, traced, "eye at {eye}");
+        assert_eq!(
+            bench.trace(RayClass::Nearest, &[front], 0).0[0].t > 0.0,
+            traced,
+            "eye at {eye}"
+        );
     }
     cards.forget(CONTENT);
     bench.prepare(near);
@@ -380,7 +514,13 @@ impl Forest {
     fn group(id: u32) -> RayPlantGroup {
         let along = |cell: u32| (f64::from(cell) - f64::from(Self::SIDE / 2) + 0.5) * Self::EDGE;
         let origin = [along(id % Self::SIDE), 0.0, along(id / Self::SIDE)];
-        RayPlantGroup { id, origin, center: [origin[0], 8.0, origin[2]], half_extents: [70.0, 8.0, 70.0], count: Self::COUNT }
+        RayPlantGroup {
+            id,
+            origin,
+            center: [origin[0], 8.0, origin[2]],
+            half_extents: [70.0, 8.0, 70.0],
+            count: Self::COUNT,
+        }
     }
 }
 
@@ -402,13 +542,21 @@ impl RayPlantSource for Forest {
 
     fn groups_near(&self, eye: [f64; 3], radius: f32, out: &mut Vec<RayPlantGroup>) {
         let reach = f64::from(radius).powi(2);
-        out.extend((0..Self::SIDE * Self::SIDE).map(Self::group).filter(|g| g.distance_squared(eye) <= reach));
+        out.extend(
+            (0..Self::SIDE * Self::SIDE)
+                .map(Self::group)
+                .filter(|g| g.distance_squared(eye) <= reach),
+        );
     }
 
     fn plants_of(&self, id: u32, out: &mut Vec<RayPlant>) {
         let mut random = Random(id);
         out.extend((0..Self::COUNT).map(|k| RayPlant {
-            position: [(random.next() - 0.5) * 128.0, 0.0, (random.next() - 0.5) * 128.0],
+            position: [
+                (random.next() - 0.5) * 128.0,
+                0.0,
+                (random.next() - 0.5) * 128.0,
+            ],
             axes: {
                 let turn = Mat3::from_rotation_y(random.next() * std::f32::consts::TAU);
                 (turn * (0.7 + 0.6 * random.next())).to_cols_array_2d()
@@ -430,16 +578,23 @@ fn tree_card(seed: u32) -> PlantCard {
             _ if v < -0.7 => u.abs() < 0.04,
             _ => u.abs() < 0.6 * (1.0 - v) / 1.7,
         };
-        within && holes[(((v + 1.0) * 16.0) as usize * 32 + ((u + 1.0) * 16.0) as usize) % holes.len()]
+        within
+            && holes[(((v + 1.0) * 16.0) as usize * 32 + ((u + 1.0) * 16.0) as usize) % holes.len()]
     };
     let finest = |view: u32, x: u32, y: u32| {
-        f32::from(covers(view, (x as f32 + 0.5) / 64.0 - 1.0, (y as f32 + 0.5) / 64.0 - 1.0))
+        f32::from(covers(
+            view,
+            (x as f32 + 0.5) / 64.0 - 1.0,
+            (y as f32 + 0.5) / 64.0 - 1.0,
+        ))
     };
     for level in 0..8 {
         let side = 128 >> level;
         for i in 0..3 * side * side {
             let (view, x, y, over) = (i / (side * side), i % side, i / side % side, 1u32 << level);
-            let sum: f32 = (0..over * over).map(|k| finest(view, x * over + k % over, y * over + k / over)).sum();
+            let sum: f32 = (0..over * over)
+                .map(|k| finest(view, x * over + k % over, y * over + k / over))
+                .sum();
             let coverage = (sum / (over * over) as f32 * 255.0).ceil() as u8;
             words.push(u32::from_le_bytes([60, 110, 40, coverage]));
             words.push(u32::from_le_bytes([128, 128, 160, 60]));
@@ -447,18 +602,35 @@ fn tree_card(seed: u32) -> PlantCard {
         }
     }
     let half = 6.5;
-    let views = [(Vec3::NEG_Z, Vec3::Y), (Vec3::X, Vec3::Y), (Vec3::X, Vec3::NEG_Z)];
+    let views = [
+        (Vec3::NEG_Z, Vec3::Y),
+        (Vec3::X, Vec3::Y),
+        (Vec3::X, Vec3::NEG_Z),
+    ];
     let mut triangles = views.map(|(right, up)| {
         // Round the crown: its base's corners and past its top.
-        [Vec2::new(-0.1, 0.0), Vec2::new(1.1, 0.0), Vec2::new(0.5, 1.5)]
-            .map(|uv| (Vec3::Y * half + (right * (uv.x * 2.0 - 1.0) + up * (uv.y * 2.0 - 1.0)) * half, uv))
+        [
+            Vec2::new(-0.1, 0.0),
+            Vec2::new(1.1, 0.0),
+            Vec2::new(0.5, 1.5),
+        ]
+        .map(|uv| {
+            (
+                Vec3::Y * half + (right * (uv.x * 2.0 - 1.0) + up * (uv.y * 2.0 - 1.0)) * half,
+                uv,
+            )
+        })
     });
     // The disc's: an equilateral triangle about it.
     for (k, corner) in triangles[2].iter_mut().enumerate() {
         let out = Vec2::from_angle(k as f32 * std::f32::consts::TAU / 3.0) * 1.2;
         *corner = (Vec3::new(out.x, 1.0, -out.y) * half, out * 0.5 + 0.5);
     }
-    PlantCard { words, triangles, reach: 4.0 }
+    PlantCard {
+        words,
+        triangles,
+        reach: 4.0,
+    }
 }
 
 /// What a forest's plants cost its rays, by how far off they are traced: GPU milliseconds of a trace with the
@@ -473,21 +645,34 @@ fn what_a_forest_costs_its_rays() {
         eprintln!("skipped: no timestamps");
         return;
     }
-    let count: u32 = std::env::var("BENCH_RAYS").ok().and_then(|v| v.parse().ok()).unwrap_or(960 * 540);
-    let kinds: Vec<ImpostorWant> = (0..4).map(|k| ImpostorWant::new(format!("tree{k}.mesh"), "")).collect();
+    let count: u32 = std::env::var("BENCH_RAYS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(960 * 540);
+    let kinds: Vec<ImpostorWant> = (0..4)
+        .map(|k| ImpostorWant::new(format!("tree{k}.mesh"), ""))
+        .collect();
     let cards = PlantCards::default();
     for (k, kind) in kinds.iter().enumerate() {
         kind.publish(Some(k as u128 + 1));
         cards.set(k as u128 + 1, Some(Arc::new(tree_card(k as u32))));
     }
-    let mut bench = Bench::new(device.clone(), queue.clone(), Arc::new(Forest(kinds)), cards);
+    let mut bench = Bench::new(
+        device.clone(),
+        queue.clone(),
+        Arc::new(Forest(kinds)),
+        cards,
+    );
     let eye = DVec3::new(0.0, 2.0, 0.0);
     let from_origin = |at: Vec3| (at.as_dvec3() - ORIGIN).as_vec3().to_array();
     let mut random = Random(9);
     // Bounces off the ground: anywhere within 80 m, any way up, a probe's wide cone.
     let bounces: Vec<SceneRay> = (0..count)
         .map(|_| {
-            let (angle, away) = (random.next() * std::f32::consts::TAU, 80.0 * random.next().sqrt());
+            let (angle, away) = (
+                random.next() * std::f32::consts::TAU,
+                80.0 * random.next().sqrt(),
+            );
             let (turn, up) = (random.next() * std::f32::consts::TAU, random.next());
             let flat = (1.0 - up).sqrt();
             SceneRay::new(
@@ -506,28 +691,46 @@ fn what_a_forest_costs_its_rays() {
             SceneRay::new(
                 from_origin(Vec3::new(away * turn.cos(), 0.0, away * turn.sin())),
                 4000.0,
-                [turn.cos() * climb.cos(), climb.sin(), turn.sin() * climb.cos()],
+                [
+                    turn.cos() * climb.cos(),
+                    climb.sin(),
+                    turn.sin() * climb.cos(),
+                ],
                 SceneRay::cone(0.0015 * away, 0.0015, MASK_ALL),
             )
         })
         .collect();
-    let clock = device.create_query_set(&wgpu::QuerySetDescriptor { label: None, ty: wgpu::QueryType::Timestamp, count: 2 });
+    let clock = device.create_query_set(&wgpu::QuerySetDescriptor {
+        label: None,
+        ty: wgpu::QueryType::Timestamp,
+        count: 2,
+    });
     let ticks = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("ticks"),
         size: 16,
         usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
         mapped_at_creation: false,
     });
-    println!("| Radius (m) | Plants | Built in | Structures (MB) | Corners and pictures (MB) | Bounces (ms) | hit | Mirrors (ms) | hit | Shadows (ms) |");
+    println!(
+        "| Radius (m) | Plants | Built in | Structures (MB) | Corners and pictures (MB) | Bounces (ms) | hit | Mirrors (ms) | hit | Shadows (ms) |"
+    );
     println!("|---|---|---|---|---|---|---|---|---|---|");
-    let most: f64 = std::env::var("BENCH_RADIUS").ok().and_then(|v| v.parse().ok()).unwrap_or(4000.0);
-    for radius in [0.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0].into_iter().filter(|r| *r <= most) {
+    let most: f64 = std::env::var("BENCH_RADIUS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(4000.0);
+    for radius in [0.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0]
+        .into_iter()
+        .filter(|r| *r <= most)
+    {
         let started = std::time::Instant::now();
         let (mut frames, mut settled) = (0, 0);
         let mut plants = 0;
         while settled < 4 {
             bench.prepare_within(eye, radius);
-            device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+            device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .expect("poll");
             let now = bench.rays.plants_traced().1;
             settled = if now == plants { settled + 1 } else { 0 };
             plants = now;
@@ -538,7 +741,9 @@ fn what_a_forest_costs_its_rays() {
         let (mut still, mut bytes) = (0, 0);
         while still < 8 {
             bench.prepare_within(eye, radius);
-            device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+            device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .expect("poll");
             let now = bench.rays.own_blas_memory().bytes;
             still = if now == bytes { still + 1 } else { 0 };
             bytes = now;
@@ -546,14 +751,22 @@ fn what_a_forest_costs_its_rays() {
         let time = |class, rays: &[SceneRay]| {
             let mut runs: Vec<(f64, usize)> = (0..5)
                 .map(|_| {
-                    let timed = Timed { repeats: 8, clock: &clock };
+                    let timed = Timed {
+                        repeats: 8,
+                        clock: &clock,
+                    };
                     let (hits, _) = bench.trace_timed(class, rays, 0, Some(timed));
                     let mut encoder = device.create_command_encoder(&Default::default());
                     encoder.resolve_query_set(&clock, 0..2, &ticks, 0);
                     queue.submit([encoder.finish()]);
                     let at = bench.read::<u64>(&ticks);
-                    let ms = (at[1] - at[0]) as f64 * f64::from(queue.get_timestamp_period()) * 1e-6 / 8.0;
-                    (ms, hits.iter().filter(|h| h.t > 0.0).count() * 100 / hits.len())
+                    let ms =
+                        (at[1] - at[0]) as f64 * f64::from(queue.get_timestamp_period()) * 1e-6
+                            / 8.0;
+                    (
+                        ms,
+                        hits.iter().filter(|h| h.t > 0.0).count() * 100 / hits.len(),
+                    )
                 })
                 .collect();
             runs.sort_by(|a, b| a.0.total_cmp(&b.0));

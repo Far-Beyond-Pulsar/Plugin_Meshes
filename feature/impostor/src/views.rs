@@ -551,7 +551,10 @@ impl DrawDebugKit {
         ));
         let targets = helio_frame_api::gbuffer::color_targets();
         let hexagon = [("IMPOSTOR_FAR_HEXAGON", 1.0)];
-        let make = |layouts: &wgpu::PipelineLayout, entry: &str, cull_mode: Option<wgpu::Face>, vertex: &[(&str, f64)]| {
+        let make = |layouts: &wgpu::PipelineLayout,
+                    entry: &str,
+                    cull_mode: Option<wgpu::Face>,
+                    vertex: &[(&str, f64)]| {
             helio_core::shader::create_render_pipeline(
                 device,
                 wgpu::RenderPipelineDescriptor {
@@ -608,7 +611,12 @@ impl DrawDebugKit {
                 "IMPOSTOR_HULL_FRONT_CW",
                 f64::from(u8::from(view.front_face() == wgpu::FrontFace::Cw)),
             ));
-            make(&with_hulls, "vs_debug_hull", Some(wgpu::Face::Back), &vertex)
+            make(
+                &with_hulls,
+                "vs_debug_hull",
+                Some(wgpu::Face::Back),
+                &vertex,
+            )
         });
         Self {
             layout,
@@ -1287,9 +1295,9 @@ impl RenderPass for ImpostorDebugPass {
                 .map_or_else(Default::default, |drawer| drawer.slots(&mut self.texels));
             let params = BoxParams {
                 view: self.mode,
-                view_height: ctx.height as f32,
-                switch_pixels: state.switch_pixels,
-                slots: if state.switch_pixels > 0.0 {
+                view_height: ctx.display[1] as f32,
+                switch_pixels: state.switch_size.0,
+                slots: if state.switch_size.0 > 0.0 {
                     self.texels.len() as u32
                 } else {
                     0

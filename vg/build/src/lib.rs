@@ -20,20 +20,20 @@
 //! the collapses.
 
 pub mod batch;
+mod charts;
 mod cluster;
 mod dag;
 mod deviation;
+mod explain;
 mod file;
 mod math;
 mod mesh;
 mod nearest;
 mod pack;
-mod parts;
 mod part_chains;
 mod partition;
+mod parts;
 mod reader;
-mod charts;
-mod explain;
 mod simplify;
 mod thin;
 mod widen;
@@ -42,15 +42,18 @@ mod widen;
 mod wasm_cpp_alloc;
 
 pub use dag::{build_dag, ClusterNode, Dag, Group, Stage, NONE};
+pub use explain::explain;
 pub use file::{
     DecodedCluster, Projection, SelectedCluster, VgeoMeta, LATTICE_BITS, LATTICE_MAX,
     POS_BLOCK_HEADER_WORDS,
 };
 pub use math::sphere_contains;
 pub use mesh::{BuildError, MeshInput, VertexStore};
-pub use explain::explain;
 pub use pack::{write_vgeo, BuildOptions, MAX_ROOT_PAGES};
-pub use part_chains::{build_part_chains, part_chain_dag, part_row, PartChain, PartChainsAsset, PartChainsInput, PartLevel, PartRow, BUNDLE_TRIANGLES};
+pub use part_chains::{
+    build_part_chains, part_chain_dag, part_row, PartChain, PartChainsAsset, PartChainsInput,
+    PartLevel, PartRow, BUNDLE_TRIANGLES,
+};
 pub use parts::{group_parts, Grouping, Instance, PartsOptions, PartsStats};
 pub use reader::{PageView, ParseError, VgeoReader};
 
@@ -114,7 +117,8 @@ pub fn build_vgeo_observed(
     let mut file = file?;
     if keep_cover {
         use helio_vg_format::{GpuAssetHeader, VgeoHeader};
-        let at = std::mem::offset_of!(VgeoHeader, asset) + std::mem::offset_of!(GpuAssetHeader, flags);
+        let at =
+            std::mem::offset_of!(VgeoHeader, asset) + std::mem::offset_of!(GpuAssetHeader, flags);
         file[at] |= KEEP_COVER as u8;
     }
     Ok(file)

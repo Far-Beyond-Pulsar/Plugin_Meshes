@@ -18,8 +18,9 @@ use std::sync::Arc;
 use glam::{DVec3, Mat3, Vec3};
 use helio_core::{BlasGeometry, BlasManager, BlasSegment, TlasInstanceInput};
 use helio_mesh_api::{
-    RayInstance, RayPlant, RayPlantGroup, RayPlantSource, RayPlants, CARD_VIEWS, RAY_CARD_MASK, RAY_INSTANCE_CARD, RAY_INSTANCE_MASKED,
-    RAY_INSTANCE_PROXY, RAY_INSTANCE_TWO_SIDED, RAY_PROXY_VERTEX_BYTES,
+    CARD_VIEWS, RAY_CARD_MASK, RAY_INSTANCE_CARD, RAY_INSTANCE_MASKED, RAY_INSTANCE_PROXY,
+    RAY_INSTANCE_TWO_SIDED, RAY_PROXY_VERTEX_BYTES, RayInstance, RayPlant, RayPlantGroup,
+    RayPlantSource, RayPlants,
 };
 use helio_vg_stream::ranges::Range;
 use pulsar_scenedb::{Entity, World};
@@ -55,8 +56,13 @@ fn bake(plants: &[RayPlant], cards: &[Option<Arc<PlantCard>>]) -> (Vec<Vertex>, 
         let first = vertices.len() as u32;
         let mut largest = 0f32;
         for plant in plants.iter().filter(|p| p.kind as usize == kind) {
-            let (axes, base) = (Mat3::from_cols_array_2d(&plant.axes), Vec3::from_array(plant.position));
-            largest = (0..3).map(|axis| axes.col(axis).length()).fold(largest, f32::max);
+            let (axes, base) = (
+                Mat3::from_cols_array_2d(&plant.axes),
+                Vec3::from_array(plant.position),
+            );
+            largest = (0..3)
+                .map(|axis| axes.col(axis).length())
+                .fold(largest, f32::max);
             for (corner, uv) in card.triangles.iter().flatten() {
                 let at = base + axes * *corner;
                 vertices.push([at.x, at.y, at.z, uv.x, uv.y]);
@@ -64,7 +70,12 @@ fn bake(plants: &[RayPlant], cards: &[Option<Arc<PlantCard>>]) -> (Vec<Vertex>, 
         }
         let plants = (vertices.len() as u32 - first) / CARD_VERTICES as u32;
         if plants > 0 {
-            segments.push(Segment { kind: kind as u32, first, plants, reach: card.reach * largest });
+            segments.push(Segment {
+                kind: kind as u32,
+                first,
+                plants,
+                reach: card.reach * largest,
+            });
         }
     }
     (vertices, segments)
@@ -171,8 +182,16 @@ impl PlantScene {
     /// Bytes the plants' corners and pictures take of `pool`.
     pub(crate) fn bytes(&self, pool: &ProxyPool) -> u64 {
         pool.buffers().map_or(0, |pool| {
-            let corners: u64 = self.baked.values().map(|baked| pool.vertices.bytes(&baked.vertices)).sum();
-            let pictures: u64 = self.pictures.values().map(|picture| pool.words.bytes(&picture.words)).sum();
+            let corners: u64 = self
+                .baked
+                .values()
+                .map(|baked| pool.vertices.bytes(&baked.vertices))
+                .sum();
+            let pictures: u64 = self
+                .pictures
+                .values()
+                .map(|picture| pool.words.bytes(&picture.words))
+                .sum();
             corners + pictures
         })
     }
@@ -198,17 +217,28 @@ impl PlantScene {
     /// Follows the owners and the cards of their kinds: a group is baked from its source's kinds with a card,
     /// so another source or set of cards drops what was baked of it.
     fn follow(&mut self, world: &World, on: bool, with: &mut Baking<'_>) {
-        let mut offered: Vec<(Entity, &RayPlants)> =
-            if on { world.query::<&RayPlants>().collect() } else { Vec::new() };
+        let mut offered: Vec<(Entity, &RayPlants)> = if on {
+            world.query::<&RayPlants>().collect()
+        } else {
+            Vec::new()
+        };
         offered.sort_by_key(|(entity, _)| entity.index());
         let same = self.owners.len() == offered.len()
-            && self.owners.iter().zip(&offered).all(|(owner, (entity, plants))| owner.is(*entity, plants));
-        let revision = self.cards.revision();
-        let same_cards = self.cards_seen == revision
             && self
                 .owners
                 .iter()
-                .all(|owner| owner.source.kinds().iter().map(|kind| kind.key()).eq(owner.keys.iter().copied()));
+                .zip(&offered)
+                .all(|(owner, (entity, plants))| owner.is(*entity, plants));
+        let revision = self.cards.revision();
+        let same_cards = self.cards_seen == revision
+            && self.owners.iter().all(|owner| {
+                owner
+                    .source
+                    .kinds()
+                    .iter()
+                    .map(|kind| kind.key())
+                    .eq(owner.keys.iter().copied())
+            });
         if same && same_cards {
             return;
         }
@@ -216,8 +246,10 @@ impl PlantScene {
         let mut before = std::mem::take(&mut self.owners);
         for (entity, plants) in offered {
             let keys: Vec<Option<u128>> = plants.0.kinds().iter().map(|kind| kind.key()).collect();
-            let cards: Vec<Option<Arc<PlantCard>>> =
-                keys.iter().map(|key| key.and_then(|key| self.cards.get(key))).collect();
+            let cards: Vec<Option<Arc<PlantCard>>> = keys
+                .iter()
+                .map(|key| key.and_then(|key| self.cards.get(key)))
+                .collect();
             if let Some(at) = before.iter().position(|owner| owner.is(entity, plants)) {
                 let owner = before.swap_remove(at);
                 let kept = owner.cards.iter().zip(&cards).all(|(a, b)| match (a, b) {
@@ -231,7 +263,12 @@ impl PlantScene {
                 }
                 self.drop_groups(|(of, _), _| *of == entity, with);
             }
-            self.owners.push(Owner { entity, source: plants.0.clone(), cards, keys });
+            self.owners.push(Owner {
+                entity,
+                source: plants.0.clone(),
+                cards,
+                keys,
+            });
             self.gathered = None;
         }
         for owner in before {
@@ -239,7 +276,12 @@ impl PlantScene {
             self.gathered = None;
         }
         let owners = &self.owners;
-        let named = |card: &Arc<PlantCard>| owners.iter().flat_map(|o| o.cards.iter().flatten()).any(|c| Arc::ptr_eq(c, card));
+        let named = |card: &Arc<PlantCard>| {
+            owners
+                .iter()
+                .flat_map(|o| o.cards.iter().flatten())
+                .any(|c| Arc::ptr_eq(c, card))
+        };
         if let Some(pool) = with.pool.buffers_mut() {
             self.pictures.retain(|_, picture| {
                 let kept = named(&picture.card);
@@ -275,15 +317,25 @@ impl PlantScene {
         let at = eye.to_array();
         let mut found = Vec::new();
         let mut wanted: Vec<(GroupKey, RayPlantGroup)> = Vec::new();
-        for owner in self.owners.iter().filter(|o| o.cards.iter().any(Option::is_some)) {
+        for owner in self
+            .owners
+            .iter()
+            .filter(|o| o.cards.iter().any(Option::is_some))
+        {
             found.clear();
             owner.source.groups_near(at, radius as f32, &mut found);
-            wanted.extend(found.iter().filter(|g| g.count > 0).map(|g| ((owner.entity, g.id), *g)));
+            wanted.extend(
+                found
+                    .iter()
+                    .filter(|g| g.count > 0)
+                    .map(|g| ((owner.entity, g.id), *g)),
+            );
         }
         // The nearest last: the queue is taken from its end.
         wanted.sort_by(|(_, a), (_, b)| b.distance_squared(at).total_cmp(&a.distance_squared(at)));
         wanted.drain(..wanted.len().saturating_sub(MAX_GROUPS));
-        let keys: std::collections::HashSet<GroupKey> = wanted.iter().map(|(key, _)| *key).collect();
+        let keys: std::collections::HashSet<GroupKey> =
+            wanted.iter().map(|(key, _)| *key).collect();
         self.drop_groups(|key, _| !keys.contains(key), with);
         wanted.retain(|(key, _)| !self.baked.contains_key(key));
         self.queue = wanted;
@@ -294,7 +346,9 @@ impl PlantScene {
         let mut left = with.triangles;
         let mut plants = Vec::new();
         while let Some((key, group)) = self.queue.pop() {
-            let Some(owner) = self.owners.iter().find(|o| o.entity == key.0) else { continue };
+            let Some(owner) = self.owners.iter().find(|o| o.entity == key.0) else {
+                continue;
+            };
             plants.clear();
             owner.source.plants_of(key.1, &mut plants);
             let (vertices, segments) = bake(&plants, &owner.cards);
@@ -304,21 +358,38 @@ impl PlantScene {
             }
             let pool = with.pool.open(with.device);
             let mut rows = Vec::with_capacity(segments.len());
-            let range = pool.vertices.put(with.device, with.queue, bytemuck::cast_slice(&vertices));
-            for (range, segment) in range.iter().flat_map(|range| segments.iter().map(move |segment| (range, segment))) {
+            let range = pool
+                .vertices
+                .put(with.device, with.queue, bytemuck::cast_slice(&vertices));
+            for (range, segment) in range
+                .iter()
+                .flat_map(|range| segments.iter().map(move |segment| (range, segment)))
+            {
                 let kind = segment.kind as usize;
                 let (card, content) = (owner.cards[kind].as_ref(), owner.keys[kind]);
-                let (card, content) = (card.expect("baked with a card"), content.expect("a card has a key"));
+                let (card, content) = (
+                    card.expect("baked with a card"),
+                    content.expect("a card has a key"),
+                );
                 let words = match self.pictures.get(&content) {
                     Some(picture) => Some(picture.words),
-                    None => pool.words.put(with.device, with.queue, bytemuck::cast_slice(&card.words)),
+                    None => {
+                        pool.words
+                            .put(with.device, with.queue, bytemuck::cast_slice(&card.words))
+                    }
                 };
                 let Some(words) = words else { break };
-                self.pictures.entry(content).or_insert_with(|| Picture { card: card.clone(), words });
+                self.pictures.entry(content).or_insert_with(|| Picture {
+                    card: card.clone(),
+                    words,
+                });
                 rows.push(RayInstance {
                     first_index: 0,
                     base_vertex: range.start + segment.first,
-                    flags: RAY_INSTANCE_CARD | RAY_INSTANCE_PROXY | RAY_INSTANCE_MASKED | RAY_INSTANCE_TWO_SIDED,
+                    flags: RAY_INSTANCE_CARD
+                        | RAY_INSTANCE_PROXY
+                        | RAY_INSTANCE_MASKED
+                        | RAY_INSTANCE_TWO_SIDED,
                     material: words.start,
                     transmission: [0.0; 3],
                     instance: 0,
@@ -336,7 +407,9 @@ impl PlantScene {
                         pool.vertices.free(range);
                     }
                     let (left_out, held) = (self.queue.len() + 1, self.baked.len());
-                    tracing::warn!("Meshes: the proxy pool is as large as this device allows; {held} groups of plants are traced, {left_out} are not");
+                    tracing::warn!(
+                        "Meshes: the proxy pool is as large as this device allows; {held} groups of plants are traced, {left_out} are not"
+                    );
                     self.queue.clear();
                     break;
                 }
@@ -366,12 +439,24 @@ impl PlantScene {
                 helio_core::Movability::Static,
             );
             if let Err(error) = built {
-                tracing::warn!("Meshes: a group of {} plants could not be built for the rays ({error}); it is not traced", plants.len());
+                tracing::warn!(
+                    "Meshes: a group of {} plants could not be built for the rays ({error}); it is not traced",
+                    plants.len()
+                );
                 pool.vertices.free(range);
                 continue;
             }
             let plants = segments.iter().map(|s| s.plants).sum();
-            self.baked.insert(key, Baked { group, blas, vertices: range, rows, plants });
+            self.baked.insert(
+                key,
+                Baked {
+                    group,
+                    blas,
+                    vertices: range,
+                    rows,
+                    plants,
+                },
+            );
             self.placed = None;
             left = left.saturating_sub(triangles);
             if left == 0 {
@@ -388,7 +473,11 @@ impl PlantScene {
             return false;
         }
         let base = slots.entities.len() - self.slots.len();
-        for (k, (first, count)) in std::mem::take(&mut self.slots).into_iter().enumerate().rev() {
+        for (k, (first, count)) in std::mem::take(&mut self.slots)
+            .into_iter()
+            .enumerate()
+            .rev()
+        {
             slots.table.remove(base + k, first, count, 0);
         }
         slots.entities.truncate(base);
@@ -409,7 +498,9 @@ impl PlantScene {
             slots.entities.push(Entity::DANGLING);
             slots.instances.push(TlasInstanceInput {
                 geometry_id: baked.blas,
-                transform: [1.0, 0.0, 0.0, at.x, 0.0, 1.0, 0.0, at.y, 0.0, 0.0, 1.0, at.z],
+                transform: [
+                    1.0, 0.0, 0.0, at.x, 0.0, 1.0, 0.0, at.y, 0.0, 0.0, 1.0, at.z,
+                ],
                 custom_data: first,
             });
             slots.masks.push(RAY_CARD_MASK);
@@ -430,29 +521,61 @@ mod tests {
     use glam::Vec2;
 
     fn card(reach: f32) -> Option<Arc<PlantCard>> {
-        let triangle = |z: f32| [(Vec3::new(0.0, 0.0, z), Vec2::ZERO), (Vec3::new(1.0, 0.0, z), Vec2::X), (Vec3::new(0.0, 1.0, z), Vec2::Y)];
-        Some(Arc::new(PlantCard { words: vec![1, 1, 1, 0, 0, 0, 0, 0], triangles: [0.0, 1.0, 2.0].map(triangle), reach }))
+        let triangle = |z: f32| {
+            [
+                (Vec3::new(0.0, 0.0, z), Vec2::ZERO),
+                (Vec3::new(1.0, 0.0, z), Vec2::X),
+                (Vec3::new(0.0, 1.0, z), Vec2::Y),
+            ]
+        };
+        Some(Arc::new(PlantCard {
+            words: vec![1, 1, 1, 0, 0, 0, 0, 0],
+            triangles: [0.0, 1.0, 2.0].map(triangle),
+            reach,
+        }))
     }
 
     fn plant(x: f32, scale: f32, kind: u32) -> RayPlant {
-        RayPlant { position: [x, 0.0, 0.0], axes: (Mat3::from_rotation_y(std::f32::consts::FRAC_PI_2) * scale).to_cols_array_2d(), kind }
+        RayPlant {
+            position: [x, 0.0, 0.0],
+            axes: (Mat3::from_rotation_y(std::f32::consts::FRAC_PI_2) * scale).to_cols_array_2d(),
+            kind,
+        }
     }
 
     #[test]
     fn a_group_is_baked_kind_after_kind_without_the_plants_that_have_no_card() {
-        let plants = [plant(0.0, 1.0, 1), plant(10.0, 2.0, 0), plant(20.0, 3.0, 1), plant(30.0, 1.0, 2), plant(40.0, 1.0, 9)];
+        let plants = [
+            plant(0.0, 1.0, 1),
+            plant(10.0, 2.0, 0),
+            plant(20.0, 3.0, 1),
+            plant(30.0, 1.0, 2),
+            plant(40.0, 1.0, 9),
+        ];
         let (vertices, segments) = bake(&plants, &[card(1.0), card(0.5), None]);
         assert_eq!(vertices.len(), 3 * CARD_VERTICES);
         assert_eq!(
             segments,
             [
-                Segment { kind: 0, first: 0, plants: 1, reach: 2.0 },
-                Segment { kind: 1, first: CARD_VERTICES as u32, plants: 2, reach: 1.5 },
+                Segment {
+                    kind: 0,
+                    first: 0,
+                    plants: 1,
+                    reach: 2.0
+                },
+                Segment {
+                    kind: 1,
+                    first: CARD_VERTICES as u32,
+                    plants: 2,
+                    reach: 1.5
+                },
             ]
         );
         // The plant of kind 0: twice the size, its x turned to -z.
         let [x, y, z, u, v] = vertices[1];
-        assert!(Vec3::new(x, y, z).distance(Vec3::new(10.0, 0.0, -2.0)) < 1e-5 && (u, v) == (1.0, 0.0));
+        assert!(
+            Vec3::new(x, y, z).distance(Vec3::new(10.0, 0.0, -2.0)) < 1e-5 && (u, v) == (1.0, 0.0)
+        );
         assert_eq!(vertices[CARD_VERTICES][0], 0.0, "then kind 1's first");
         assert!(vertices[2 * CARD_VERTICES][0] >= 20.0, "and its second");
     }
@@ -482,7 +605,11 @@ mod tests {
         fn join(&mut self, geometry_id: u64) {
             let custom_data = self.table.add(&[RayInstance::default(); 2], 0);
             self.entities.push(Entity::DANGLING);
-            self.instances.push(TlasInstanceInput { geometry_id, transform: [0.0; 12], custom_data });
+            self.instances.push(TlasInstanceInput {
+                geometry_id,
+                transform: [0.0; 12],
+                custom_data,
+            });
             self.masks.push(1);
         }
 
@@ -495,9 +622,27 @@ mod tests {
     fn scene() -> PlantScene {
         let mut scene = PlantScene::new(PlantCards::default());
         for id in 0..2 {
-            let group = RayPlantGroup { id, origin: [100.0 * f64::from(id + 1), 0.0, 0.0], center: [0.0; 3], half_extents: [1.0; 3], count: 1 };
-            let rows = vec![RayInstance { flags: RAY_INSTANCE_CARD, ..RayInstance::default() }; 1 + id as usize];
-            let baked = Baked { group, blas: 90 + u64::from(id), vertices: Range { start: 0, len: 9 }, rows, plants: 5 };
+            let group = RayPlantGroup {
+                id,
+                origin: [100.0 * f64::from(id + 1), 0.0, 0.0],
+                center: [0.0; 3],
+                half_extents: [1.0; 3],
+                count: 1,
+            };
+            let rows = vec![
+                RayInstance {
+                    flags: RAY_INSTANCE_CARD,
+                    ..RayInstance::default()
+                };
+                1 + id as usize
+            ];
+            let baked = Baked {
+                group,
+                blas: 90 + u64::from(id),
+                vertices: Range { start: 0, len: 9 },
+                rows,
+                plants: 5,
+            };
             scene.baked.insert((Entity::DANGLING, id), baked);
         }
         scene
@@ -512,30 +657,54 @@ mod tests {
         let origin = DVec3::new(10.0, 0.0, 0.0);
         assert!(!plants.is_placed(origin));
         plants.attach(origin, lists.slots());
-        assert!(plants.is_placed(origin) && !plants.is_placed(DVec3::ZERO), "another frame's origin is another place");
+        assert!(
+            plants.is_placed(origin) && !plants.is_placed(DVec3::ZERO),
+            "another frame's origin is another place"
+        );
         assert_eq!((plants.len(), plants.plants()), (2, 10));
         assert_eq!(lists.geometry()[..3], [0, 1, 2]);
         for slot in 3..5 {
             let instance = lists.instances[slot];
             let nth = instance.geometry_id - 90;
-            assert_eq!(instance.transform[3], 100.0 * (nth + 1) as f32 - 10.0, "from the frame's origin");
+            assert_eq!(
+                instance.transform[3],
+                100.0 * (nth + 1) as f32 - 10.0,
+                "from the frame's origin"
+            );
             for row in 0..=nth as usize {
                 let row = lists.table.rows()[instance.custom_data as usize + row];
-                assert_eq!((row.instance as usize, row.flags), (slot, RAY_INSTANCE_CARD), "its rows name its slot");
+                assert_eq!(
+                    (row.instance as usize, row.flags),
+                    (slot, RAY_INSTANCE_CARD),
+                    "its rows name its slot"
+                );
             }
-            assert_eq!((lists.masks[slot], lists.entities[slot]), (RAY_CARD_MASK, Entity::DANGLING));
+            assert_eq!(
+                (lists.masks[slot], lists.entities[slot]),
+                (RAY_CARD_MASK, Entity::DANGLING)
+            );
             assert!(lists.moved.contains(&slot));
         }
 
         lists.moved.push(0);
         assert!(plants.detach(lists.slots()));
         assert!(!plants.detach(lists.slots()), "nothing left to take off");
-        assert_eq!((lists.geometry(), lists.table.live()), (vec![0, 1, 2], rows), "its rows are free");
-        assert_eq!((lists.masks.len(), lists.entities.len(), &lists.moved[..]), (3, 3, &[0][..]));
+        assert_eq!(
+            (lists.geometry(), lists.table.live()),
+            (vec![0, 1, 2], rows),
+            "its rows are free"
+        );
+        assert_eq!(
+            (lists.masks.len(), lists.entities.len(), &lists.moved[..]),
+            (3, 3, &[0][..])
+        );
         // A mesh takes the next slot, the tail the ones after it.
         lists.join(3);
         plants.attach(origin, lists.slots());
         assert_eq!(lists.geometry()[..4], [0, 1, 2, 3]);
-        assert_eq!(lists.table.rows()[lists.instances[4].custom_data as usize].instance, 4);
+        assert_eq!(
+            lists.table.rows()[lists.instances[4].custom_data as usize].instance,
+            4
+        );
     }
 }

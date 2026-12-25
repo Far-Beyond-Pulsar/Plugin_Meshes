@@ -69,7 +69,11 @@ fn bad(text: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, text.into())
 }
 
-fn rows<T: bytemuck::Pod>(reader: &mut (impl Read + Seek), at: u64, count: u32) -> io::Result<Vec<T>> {
+fn rows<T: bytemuck::Pod>(
+    reader: &mut (impl Read + Seek),
+    at: u64,
+    count: u32,
+) -> io::Result<Vec<T>> {
     let mut out = vec![T::zeroed(); count as usize];
     reader.seek(SeekFrom::Start(at))?;
     reader.read_exact(bytemuck::cast_slice_mut(&mut out))?;
@@ -119,9 +123,13 @@ impl MeshInstanceIndex {
         let mut sets = Vec::with_capacity(table.len());
         for (index, row) in table.iter().enumerate() {
             if row.first_cell != next_cell || row.first_record != next_record {
-                return Err(bad(format!("set {index} does not follow the one before it")));
+                return Err(bad(format!(
+                    "set {index} does not follow the one before it"
+                )));
             }
-            let end = next_cell.checked_add(row.cell_count).filter(|end| *end <= cell_count);
+            let end = next_cell
+                .checked_add(row.cell_count)
+                .filter(|end| *end <= cell_count);
             let end = end.ok_or_else(|| bad(format!("set {index} has cells past the last")))?;
             let own = cells[next_cell as usize..end as usize].to_vec();
             let mut covered = 0u32;
@@ -135,7 +143,9 @@ impl MeshInstanceIndex {
                 covered += cell.count;
             }
             if covered != row.record_count {
-                return Err(bad(format!("set {index}: its cells do not cover its records")));
+                return Err(bad(format!(
+                    "set {index}: its cells do not cover its records"
+                )));
             }
             next_cell = end;
             next_record = next_record
@@ -168,8 +178,14 @@ impl MeshInstanceIndex {
         first: u32,
         count: u32,
     ) -> io::Result<Vec<MeshInstanceRecord>> {
-        let row = self.sets.get(set).ok_or_else(|| bad(format!("the file has no set {set}")))?;
-        if first.checked_add(count).is_none_or(|end| end > row.record_count) {
+        let row = self
+            .sets
+            .get(set)
+            .ok_or_else(|| bad(format!("the file has no set {set}")))?;
+        if first
+            .checked_add(count)
+            .is_none_or(|end| end > row.record_count)
+        {
             return Err(bad("records past the set's last"));
         }
         let at = self.records_at + (u64::from(row.first_record) + u64::from(first)) * ROW_BYTES;
@@ -198,15 +214,20 @@ fn morton(q: [u64; 3]) -> u64 {
 /// them into cells.
 pub fn sort_into_cells(records: &mut [MeshInstanceRecord]) -> Vec<MeshInstanceCell> {
     let bounds = |records: &[MeshInstanceRecord]| {
-        records.iter().fold(([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]), |(min, max), r| {
-            (
-                std::array::from_fn(|k| min[k].min(r.position[k])),
-                std::array::from_fn(|k| max[k].max(r.position[k])),
-            )
-        })
+        records.iter().fold(
+            ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]),
+            |(min, max), r| {
+                (
+                    std::array::from_fn(|k| min[k].min(r.position[k])),
+                    std::array::from_fn(|k| max[k].max(r.position[k])),
+                )
+            },
+        )
     };
     let (low, high) = bounds(records);
-    let edge = (0..3).fold(1e-9f64, |e, k| e.max(f64::from(high[k]) - f64::from(low[k])));
+    let edge = (0..3).fold(1e-9f64, |e, k| {
+        e.max(f64::from(high[k]) - f64::from(low[k]))
+    });
     records.sort_by_cached_key(|r| {
         morton(std::array::from_fn(|k| {
             ((f64::from(r.position[k]) - f64::from(low[k])) / edge * f64::from(0x1f_ffffu32)) as u64
@@ -217,7 +238,12 @@ pub fn sort_into_cells(records: &mut [MeshInstanceRecord]) -> Vec<MeshInstanceCe
         .chunks(CELL_RECORDS as usize)
         .map(|chunk| {
             let (min, max) = bounds(chunk);
-            let cell = MeshInstanceCell { min, first, max, count: chunk.len() as u32 };
+            let cell = MeshInstanceCell {
+                min,
+                first,
+                max,
+                count: chunk.len() as u32,
+            };
             first += cell.count;
             cell
         })
@@ -230,8 +256,10 @@ pub fn write_mesh_instances(
     sets: &mut [(String, Vec<MeshInstanceRecord>)],
 ) -> io::Result<()> {
     let count = |n: usize| u32::try_from(n).map_err(|_| bad("too many for one file"));
-    let cells: Vec<Vec<MeshInstanceCell>> =
-        sets.iter_mut().map(|(_, records)| sort_into_cells(records)).collect();
+    let cells: Vec<Vec<MeshInstanceCell>> = sets
+        .iter_mut()
+        .map(|(_, records)| sort_into_cells(records))
+        .collect();
     let mut table = Vec::with_capacity(sets.len());
     let mut names = Vec::new();
     let (mut first_cell, mut first_record) = (0usize, 0usize);
@@ -254,7 +282,12 @@ pub fn write_mesh_instances(
     let records_at = cells_at + ROW_BYTES * first_cell as u64;
     let names_at = records_at + ROW_BYTES * first_record as u64;
     out.write_all(&MESH_INSTANCES_MAGIC)?;
-    for word in [MESH_INSTANCES_VERSION, count(sets.len())?, count(first_cell)?, count(first_record)?] {
+    for word in [
+        MESH_INSTANCES_VERSION,
+        count(sets.len())?,
+        count(first_cell)?,
+        count(first_record)?,
+    ] {
         out.write_all(&word.to_le_bytes())?;
     }
     for at in [HEADER_BYTES, cells_at, records_at, names_at] {
@@ -283,9 +316,21 @@ mod tests {
         let (s, c) = 0.7f32.sin_cos();
         let mut out = Vec::new();
         for size in [1e-3f32, 0.37, 1.0, 1.0001, 2.0, 25.0, 1000.0] {
-            out.push([[c * size, s * size, 0.0], [-s * size, c * size, 0.0], [0.0, 0.0, size]]);
-            out.push([[-size, 0.0, 0.0], [0.0, c * size, s * size], [0.0, -s * size, c * size]]);
-            out.push([[size, 0.0, 0.0], [0.4 * size, size, 0.0], [0.0, 0.1 * size, 0.02 * size]]);
+            out.push([
+                [c * size, s * size, 0.0],
+                [-s * size, c * size, 0.0],
+                [0.0, 0.0, size],
+            ]);
+            out.push([
+                [-size, 0.0, 0.0],
+                [0.0, c * size, s * size],
+                [0.0, -s * size, c * size],
+            ]);
+            out.push([
+                [size, 0.0, 0.0],
+                [0.4 * size, size, 0.0],
+                [0.0, 0.1 * size, 0.02 * size],
+            ]);
         }
         out
     }
@@ -312,9 +357,14 @@ mod tests {
 
     #[test]
     fn the_exponent_is_the_smallest_that_holds_the_matrix() {
-        let of = |v: f32| MeshInstanceRecord::new([0.0; 3], [[v, 0.0, 0.0], [0.0; 3], [0.0; 3]], 0).unwrap();
+        let of = |v: f32| {
+            MeshInstanceRecord::new([0.0; 3], [[v, 0.0, 0.0], [0.0; 3], [0.0; 3]], 0).unwrap()
+        };
         assert_eq!((of(1.0).exponent, of(1.0).axes[0]), (0, 32767));
-        assert_eq!((of(0.5).exponent, of(2.0).exponent, of(2.1).exponent), (-1, 1, 2));
+        assert_eq!(
+            (of(0.5).exponent, of(2.0).exponent, of(2.1).exponent),
+            (-1, 1, 2)
+        );
         assert_eq!(of(0.0).axes, [0; 9]);
         assert!(MeshInstanceRecord::new([f32::NAN, 0.0, 0.0], [[0.0; 3]; 3], 0).is_none());
         assert!(MeshInstanceRecord::new([0.0; 3], [[f32::INFINITY; 3]; 3], 0).is_none());
@@ -329,8 +379,12 @@ mod tests {
         (0..count)
             .map(|_| {
                 let p = [next() * 900.0, next() * 40.0, next() * 900.0];
-                MeshInstanceRecord::new(p, [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], random_of(p))
-                    .unwrap()
+                MeshInstanceRecord::new(
+                    p,
+                    [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                    random_of(p),
+                )
+                .unwrap()
             })
             .collect()
     }
@@ -349,15 +403,26 @@ mod tests {
         assert_eq!(index.sets.len(), 3);
         for (at, (name, records)) in sets.iter().enumerate() {
             let set = &index.sets[at];
-            assert_eq!((&set.name, set.record_count as usize), (name, records.len()));
-            assert_eq!(&index.records(&mut reader, at, 0, set.record_count).unwrap(), records);
+            assert_eq!(
+                (&set.name, set.record_count as usize),
+                (name, records.len())
+            );
+            assert_eq!(
+                &index.records(&mut reader, at, 0, set.record_count).unwrap(),
+                records
+            );
             for cell in &set.cells {
                 let own = &records[cell.first as usize..(cell.first + cell.count) as usize];
-                assert!(own.iter().all(|r| (0..3).all(|k| (cell.min[k]..=cell.max[k]).contains(&r.position[k]))));
+                assert!(own
+                    .iter()
+                    .all(|r| (0..3).all(|k| (cell.min[k]..=cell.max[k]).contains(&r.position[k]))));
             }
         }
         assert_eq!(index.sets[2].cells.len(), 2);
-        assert!(index.records(&mut reader, 2, 60, 6).is_err(), "no record past the set's");
+        assert!(
+            index.records(&mut reader, 2, 60, 6).is_err(),
+            "no record past the set's"
+        );
     }
 
     /// Written by the script of `.agents/MESH_INSTANCE_SETS.md`.
@@ -365,11 +430,19 @@ mod tests {
     fn a_file_a_script_wrote_is_read() {
         let mut reader = Cursor::new(include_bytes!("../tests/script.meshinstances"));
         let index = MeshInstanceIndex::read(&mut reader).unwrap();
-        let read: Vec<_> = index.sets.iter().map(|set| (set.name.as_str(), set.record_count, set.cells.len())).collect();
+        let read: Vec<_> = index
+            .sets
+            .iter()
+            .map(|set| (set.name.as_str(), set.record_count, set.cells.len()))
+            .collect();
         assert_eq!(read, [("a.mesh", 100, 2), ("b.mesh", 3, 1)]);
         let mut records = index.records(&mut reader, 0, 0, 100).unwrap();
         assert!(records.iter().all(|r| r.random == random_of(r.position)));
-        assert_eq!(sort_into_cells(&mut records), index.sets[0].cells, "sorted and cut as here");
+        assert_eq!(
+            sort_into_cells(&mut records),
+            index.sets[0].cells,
+            "sorted and cut as here"
+        );
         // Set b, by its own random values: turned about y, stretched, mirrored.
         let mut b = index.records(&mut reader, 1, 0, 3).unwrap();
         b.sort_by_key(|r| r.random);
@@ -393,8 +466,17 @@ mod tests {
         let read = |bytes: &[u8]| MeshInstanceIndex::read(&mut Cursor::new(bytes));
         assert!(read(&file).is_ok());
         assert!(read(&file[..file.len() - 40]).is_err(), "cut short");
-        assert!(read(b"{\"version\":1}").is_err(), "the format before this one");
-        for (at, value) in [(8usize, 3u32), (16, u32::MAX), (20, 199), (64 + 12, 99), (96 + 28, 65)] {
+        assert!(
+            read(b"{\"version\":1}").is_err(),
+            "the format before this one"
+        );
+        for (at, value) in [
+            (8usize, 3u32),
+            (16, u32::MAX),
+            (20, 199),
+            (64 + 12, 99),
+            (96 + 28, 65),
+        ] {
             let mut broken = file.clone();
             broken[at..at + 4].copy_from_slice(&value.to_le_bytes());
             assert!(read(&broken).is_err(), "word at {at}");
@@ -409,9 +491,17 @@ mod tests {
         let mut reader = Cursor::new(&file);
         let index = MeshInstanceIndex::read(&mut reader).unwrap();
         assert_eq!(index.sets[0].cells.len(), 15_625);
-        assert_eq!(index.records(&mut reader, 0, 999_990, 10).unwrap(), sets[0].1[999_990..]);
+        assert_eq!(
+            index.records(&mut reader, 0, 999_990, 10).unwrap(),
+            sets[0].1[999_990..]
+        );
         // Neighbours: a cell is small beside the 900 m the records fill.
-        let mean = index.sets[0].cells.iter().map(|c| c.max[0] - c.min[0]).sum::<f32>() / 15_625.0;
+        let mean = index.sets[0]
+            .cells
+            .iter()
+            .map(|c| c.max[0] - c.min[0])
+            .sum::<f32>()
+            / 15_625.0;
         assert!(mean < 45.0, "a cell is {mean} m wide on average");
     }
 }

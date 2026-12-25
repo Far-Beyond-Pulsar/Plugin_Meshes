@@ -589,7 +589,11 @@ fn clover(leaves: usize) -> TestMesh {
         for k in 0..8 {
             let a = turn + k as f32 * std::f32::consts::TAU / 8.0;
             let reach = 0.006 * (1.0 + 0.3 * (2.0 * a).cos());
-            p.push([at[0] + reach * a.cos(), at[1] - 0.002 * (k % 2) as f32, at[2] + reach * a.sin()]);
+            p.push([
+                at[0] + reach * a.cos(),
+                at[1] - 0.002 * (k % 2) as f32,
+                at[2] + reach * a.sin(),
+            ]);
         }
         for k in 0..8 {
             idx.extend([b, b + 1 + k, b + 1 + (k + 1) % 8]);
@@ -601,7 +605,11 @@ fn clover(leaves: usize) -> TestMesh {
                 for k in 0..3 {
                     let a = k as f32 * std::f32::consts::TAU / 3.0;
                     let y = 0.02 * ring as f32;
-                    p.push([at[0] + 0.0004 * a.cos() + 0.1 * y, y, at[2] + 0.0004 * a.sin()]);
+                    p.push([
+                        at[0] + 0.0004 * a.cos() + 0.1 * y,
+                        y,
+                        at[2] + 0.0004 * a.sin(),
+                    ]);
                 }
             }
             for ring in 0..3 {
@@ -614,7 +622,13 @@ fn clover(leaves: usize) -> TestMesh {
     }
     let n = idx.len() / 3;
     let attributes = attrs(&p);
-    TestMesh { positions: p, attributes, stride: 12, indices: idx, mats: vec![0; n] }
+    TestMesh {
+        positions: p,
+        attributes,
+        stride: 12,
+        indices: idx,
+        mats: vec![0; n],
+    }
 }
 
 /// Leaves that stand for others grow, stems first across; neither may leave the box of
@@ -625,7 +639,10 @@ fn every_level_stays_inside_the_mesh() {
         let dag = build_dag(&mesh.input()).unwrap();
         let span: [(f32, f32); 3] = std::array::from_fn(|k| {
             let all = mesh.positions.iter().map(|p| p[k]);
-            (all.clone().fold(f32::MAX, f32::min), all.fold(f32::MIN, f32::max))
+            (
+                all.clone().fold(f32::MAX, f32::min),
+                all.fold(f32::MIN, f32::max),
+            )
         });
         for c in &dag.clusters {
             for v in c.tris.iter().flatten() {
@@ -633,7 +650,11 @@ fn every_level_stays_inside_the_mesh() {
                 for k in 0..3 {
                     let (lo, hi) = span[k];
                     let give = 1e-5 * (hi - lo);
-                    assert!((lo - give..=hi + give).contains(&p[k]), "level {}: {p:?}", c.level);
+                    assert!(
+                        (lo - give..=hi + give).contains(&p[k]),
+                        "level {}: {p:?}",
+                        c.level
+                    );
                 }
             }
         }
@@ -689,7 +710,11 @@ fn small_solid_pieces_simplify_as_surfaces() {
                 for j in 0..N {
                     let a = base + i * (N + 1) + j;
                     let (b, c, d) = (a + N + 1, a + N + 2, a + 1);
-                    mesh.indices.extend(if side == 1 { [a, b, c, a, c, d] } else { [a, c, b, a, d, c] });
+                    mesh.indices.extend(if side == 1 {
+                        [a, b, c, a, c, d]
+                    } else {
+                        [a, c, b, a, d, c]
+                    });
                 }
             }
         }
@@ -702,6 +727,12 @@ fn small_solid_pieces_simplify_as_surfaces() {
         .filter(|c| c.self_error <= 1e-3 && c.parent_error > 1e-3)
         .map(|c| c.tris.len())
         .sum();
-    println!("{cut} of {} triangles at a thousandth of a box", mesh.tri_count());
-    assert!(cut <= BOXES * 12 * 5 / 4, "{cut} triangles for {BOXES} boxes");
+    println!(
+        "{cut} of {} triangles at a thousandth of a box",
+        mesh.tri_count()
+    );
+    assert!(
+        cut <= BOXES * 12 * 5 / 4,
+        "{cut} triangles for {BOXES} boxes"
+    );
 }

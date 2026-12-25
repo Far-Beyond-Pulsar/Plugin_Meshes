@@ -7,8 +7,8 @@
 //! The allowed error is in display pixels; each graph converts it (`helio_vg_stream::VgSettings`).
 
 use helio_settings::{
-    advanced, after_restart, choice, display_pixels, integer, live, number, only_when, pick, replaces, toggle, Group,
-    Resolved, WasUnit,
+    Group, Resolved, WasUnit, advanced, after_restart, choice, display_pixels, integer, live,
+    number, only_when, pick, replaces, toggle,
 };
 use pulsar_config::ConfigManager;
 
@@ -72,14 +72,18 @@ pub static VIRTUAL_GEOMETRY: Group = Group {
             "auto",
             "Off draws every mesh in full, whatever its own Virtual Geometry switch says. Near trees of foliage layers are not affected: Clade is their switch. Plain Drawing is for finding a fault",
         ))),
-        advanced(display_pixels(replaces("tau_pixels", WasUnit::RenderPixels, live(number(
-            "shape_error",
-            "Shape Error",
-            PAGE,
-            (0.1, 16.0, 0.01),
-            1.33,
-            "How far a simplified mesh may be from its real shape on the display. Higher draws fewer triangles and looks coarser; half the value draws up to four times as many",
-        ))))),
+        advanced(display_pixels(replaces(
+            "tau_pixels",
+            WasUnit::RenderPixels,
+            live(number(
+                "shape_error",
+                "Shape Error",
+                PAGE,
+                (0.1, 16.0, 0.01),
+                1.33,
+                "How far a simplified mesh may be from its real shape on the display. Higher draws fewer triangles and looks coarser; half the value draws up to four times as many",
+            )),
+        ))),
         advanced(live(number(
             "plant_detail",
             "Plant Detail",
@@ -97,6 +101,14 @@ pub static VIRTUAL_GEOMETRY: Group = Group {
             "How much closer to the threshold a part of a mesh must get before it changes back to the coarser level, so a camera that wavers about one distance does not make it flip. Higher keeps fine detail a little longer and draws somewhat more. 0: the level depends only on the view",
         ))),
         advanced(live(number(
+            "level_fade_band",
+            "Level Cross-fade",
+            PAGE,
+            (0.0, 1.0, 0.05),
+            0.0,
+            "While a level is about to change, both levels draw complementary pixels: the change spreads over this share of the threshold past it instead of popping at it. Costs the triangles of both levels for those parts, and replaces Level Hysteresis while it is on. 0: off",
+        ))),
+        advanced(live(number(
             "prefetch_factor",
             "Load Ahead",
             PAGE,
@@ -111,14 +123,18 @@ pub static VIRTUAL_GEOMETRY: Group = Group {
             false,
             "Close to a large mesh, parts beside the picture ask for full detail too; on, they do not, which takes less memory. Off: as before. A picture that stands still is the same; when the camera turns, the edge can be coarse for a moment",
         ))),
-        advanced(only_when("ask_in_view", "true", live(number(
-            "ask_margin",
-            "Margin Around the View (%)",
-            MEMORY,
-            (0.0, 50.0, 1.0),
-            10.0,
-            "How far beside the picture detail still loads, as a share of its width and height on every side. Higher keeps the edge sharper in a turn and takes more memory",
-        )))),
+        advanced(only_when(
+            "ask_in_view",
+            "true",
+            live(number(
+                "ask_margin",
+                "Margin Around the View (%)",
+                MEMORY,
+                (0.0, 50.0, 1.0),
+                10.0,
+                "How far beside the picture detail still loads, as a share of its width and height on every side. Higher keeps the edge sharper in a turn and takes more memory",
+            )),
+        )),
         advanced(live(number(
             "fallback_relative_error",
             "Simple Copy Error",
@@ -211,14 +227,18 @@ pub static VIRTUAL_GEOMETRY: Group = Group {
             false,
             "When the view needs more than Detail Memory, all meshes get a little coarser together until it fits. Off: Shape Error stays, and the pieces that show least wait. Shadows and reflections keep their own copies",
         ))),
-        advanced(display_pixels(only_when("coarser_when_full", "true", live(number(
-            "coarser_limit",
-            "Coarsest Shape Error When Full",
-            MEMORY,
-            (1.0, 64.0, 0.5),
-            16.0,
-            "How far Shape Error may rise while Detail Memory is full. Never below Shape Error itself",
-        ))))),
+        advanced(display_pixels(only_when(
+            "coarser_when_full",
+            "true",
+            live(number(
+                "coarser_limit",
+                "Coarsest Shape Error When Full",
+                MEMORY,
+                (1.0, 64.0, 0.5),
+                16.0,
+                "How far Shape Error may rise while Detail Memory is full. Never below Shape Error itself",
+            )),
+        ))),
         advanced(live(integer(
             "page_uploads",
             "Detail Loaded per Frame (pages)",
@@ -239,7 +259,10 @@ pub static VIRTUAL_GEOMETRY: Group = Group {
             "max_visible_clusters",
             "Most Clusters Drawn",
             LIMITS,
-            (MIN_VISIBLE_CLUSTERS as i64, MAX_VISIBLE_CLUSTERS_LIMIT as i64),
+            (
+                MIN_VISIBLE_CLUSTERS as i64,
+                MAX_VISIBLE_CLUSTERS_LIMIT as i64,
+            ),
             4_194_304,
             "The most pieces of 128 triangles one frame may draw. Memory grows only as a scene needs it; too low and pieces of meshes are missing",
         ))),
@@ -258,6 +281,8 @@ pub struct VirtualGeometrySettings {
     pub prefetch_factor: f32,
     /// Hysteresis of the level choice (`VgCullConfig::level_hysteresis`).
     pub level_hysteresis: f32,
+    /// Width of the cross-fade between levels (`VgCullConfig::level_fade_band`).
+    pub level_fade_band: f32,
     /// Overdraw valve: triangles per covered pixel one 16x16 screen tile may hold
     /// before the clusters over it are coarsened (0 = off). Only engages on
     /// pathological overdraw.
@@ -335,6 +360,7 @@ impl VirtualGeometrySettings {
             tau_pixels: f("shape_error"),
             prefetch_factor: f("prefetch_factor"),
             level_hysteresis: f("level_hysteresis"),
+            level_fade_band: f("level_fade_band"),
             tile_density_limit: f("tile_density_limit"),
             page_budget_mb: n("page_budget_mb"),
             page_uploads: n("page_uploads"),
@@ -372,14 +398,19 @@ impl VirtualGeometrySettings {
 
     /// The values in effect in `cfg`.
     pub fn from_config(cfg: &ConfigManager) -> Self {
-        Self::from_settings(&pulsar_settings::project::rendering::resolve(cfg, &VIRTUAL_GEOMETRY))
+        Self::from_settings(&pulsar_settings::project::rendering::resolve(
+            cfg,
+            &VIRTUAL_GEOMETRY,
+        ))
     }
 
     /// Every number in the range its setting has (values a tool or a test made
     /// by hand); one that is not finite becomes the default.
     pub fn sanitized(mut self) -> Self {
         let held = |key: &str, value: f32| {
-            let setting = VIRTUAL_GEOMETRY.setting(key).expect("a setting of the group");
+            let setting = VIRTUAL_GEOMETRY
+                .setting(key)
+                .expect("a setting of the group");
             setting
                 .accept(helio_settings::Value::Number(f64::from(value)))
                 .or_else(|| Some(setting.default.clone()))
@@ -389,12 +420,14 @@ impl VirtualGeometrySettings {
         self.tau_pixels = held("shape_error", self.tau_pixels);
         self.prefetch_factor = held("prefetch_factor", self.prefetch_factor);
         self.level_hysteresis = held("level_hysteresis", self.level_hysteresis);
+        self.level_fade_band = held("level_fade_band", self.level_fade_band);
         self.plant_detail = held("plant_detail", self.plant_detail);
         self.ask_margin = held("ask_margin", self.ask_margin);
         self.compute_edge = held("compute_edge", self.compute_edge);
         self.compute_edge_leaves = held("compute_edge_leaves", self.compute_edge_leaves);
         self.tile_density_limit = held("tile_density_limit", self.tile_density_limit);
-        self.fallback_relative_error = held("fallback_relative_error", self.fallback_relative_error);
+        self.fallback_relative_error =
+            held("fallback_relative_error", self.fallback_relative_error);
         self.fallback_largest_error = held("fallback_largest_error", self.fallback_largest_error);
         self.coarsest_copy_error = held("coarsest_copy_error", self.coarsest_copy_error);
         self.fallback_budget_mb = held("fallback_budget_mb", self.fallback_budget_mb as f32) as u32;
@@ -418,7 +451,9 @@ mod tests {
     use helio_settings::{Applies, Kind, Value};
 
     fn with(key: &str, value: Value) -> VirtualGeometrySettings {
-        VirtualGeometrySettings::from_settings(&VIRTUAL_GEOMETRY.resolve(|k| (k == key).then(|| value.clone())))
+        VirtualGeometrySettings::from_settings(
+            &VIRTUAL_GEOMETRY.resolve(|k| (k == key).then(|| value.clone())),
+        )
     }
 
     #[test]
@@ -429,7 +464,11 @@ mod tests {
         assert_eq!(s.tau_pixels, 1.33);
         assert_eq!(s.prefetch_factor, 2.0);
         assert_eq!(s.level_hysteresis, 0.25, "the hold the cut always had");
-        assert_eq!(s.tile_density_limit, helio_vg_format::DEFAULT_TILE_DENSITY_LIMIT);
+        assert_eq!(s.level_fade_band, 0.0, "a level change is a step unless asked");
+        assert_eq!(
+            s.tile_density_limit,
+            helio_vg_format::DEFAULT_TILE_DENSITY_LIMIT
+        );
         assert_eq!((s.page_budget_mb, s.page_uploads), (0, 16), "automatic");
         assert_eq!((s.coarser_when_full, s.coarser_limit), (false, 16.0));
         assert_eq!(s.max_visible_clusters, 4_194_304);
@@ -437,20 +476,35 @@ mod tests {
         assert_eq!((s.compute_edge, s.compute_edge_leaves), (4.0, 4.0));
         assert_eq!(s.plant_detail, helio_vg_format::DEFAULT_CROWDED_ERROR);
         assert_eq!((s.ask_in_view, s.ask_margin), (false, 10.0));
-        assert_eq!(s.fallback_relative_error, helio_vg_stream::ProxyOptions::DEFAULT_RELATIVE_ERROR);
-        assert_eq!(s.fallback_largest_error, helio_vg_stream::ProxyOptions::DEFAULT_LARGEST_ERROR);
+        assert_eq!(
+            s.fallback_relative_error,
+            helio_vg_stream::ProxyOptions::DEFAULT_RELATIVE_ERROR
+        );
+        assert_eq!(
+            s.fallback_largest_error,
+            helio_vg_stream::ProxyOptions::DEFAULT_LARGEST_ERROR
+        );
         assert_eq!((s.coarsest_copy_error, s.fallback_budget_mb), (0.0, 0));
         assert_eq!(s.copies().budget_bytes, None, "automatic");
         assert_eq!(s.swap_budget_ms, 4);
         assert_eq!(s.sanitized(), s, "the defaults are inside their own ranges");
-        assert_eq!(VirtualGeometrySettings::from_config(&ConfigManager::new()), s, "an empty database");
+        assert_eq!(
+            VirtualGeometrySettings::from_config(&ConfigManager::new()),
+            s,
+            "an empty database"
+        );
     }
 
     /// Each setting reaches the values, and none rebuilds the renderer (the host reads them every frame).
     #[test]
     fn every_setting_reaches_the_values_without_a_rebuild() {
         for s in VIRTUAL_GEOMETRY.settings {
-            assert_eq!(s.accept(s.default.clone()).as_ref(), Some(&s.default), "{}", s.key);
+            assert_eq!(
+                s.accept(s.default.clone()).as_ref(),
+                Some(&s.default),
+                "{}",
+                s.key
+            );
             assert_ne!(s.applies, Applies::Rebuild, "{}", s.key);
             let other = match (s.kind, &s.default) {
                 (_, Value::Bool(on)) => Value::Bool(!on),
@@ -458,7 +512,12 @@ mod tests {
                 (Kind::Integer { max, .. }, _) => Value::Number(max as f64),
                 _ => Value::Text("off".into()),
             };
-            assert_ne!(with(s.key, other), VirtualGeometrySettings::default(), "{}", s.key);
+            assert_ne!(
+                with(s.key, other),
+                VirtualGeometrySettings::default(),
+                "{}",
+                s.key
+            );
         }
     }
 
@@ -490,7 +549,13 @@ mod tests {
         assert_eq!((s.page_budget_mb, s.page_uploads), (64, 1));
         assert_eq!(s.coarser_limit, s.tau_pixels, "no finer than Shape Error");
         let (lo, hi) = VirtualGeometrySettings::FALLBACK_RELATIVE_ERROR_RANGE;
-        assert_eq!(with("fallback_relative_error", Value::Number(0.0)).fallback_relative_error, lo);
-        assert_eq!(with("fallback_relative_error", Value::Number(4.0)).fallback_relative_error, hi);
+        assert_eq!(
+            with("fallback_relative_error", Value::Number(0.0)).fallback_relative_error,
+            lo
+        );
+        assert_eq!(
+            with("fallback_relative_error", Value::Number(4.0)).fallback_relative_error,
+            hi
+        );
     }
 }

@@ -23,7 +23,11 @@ fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
         eprintln!("skipping: the adapter binds too few buffers");
         return None;
     }
-    pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { required_limits: limits, ..Default::default() })).ok()
+    pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        required_limits: limits,
+        ..Default::default()
+    }))
+    .ok()
 }
 
 struct Random(u32);
@@ -44,7 +48,12 @@ fn scattered(count: usize, edge: f32) -> Vec<MeshInstanceRecord> {
             let at = [(r() - 0.5) * edge, r() * 8.0, (r() - 0.5) * edge];
             let turn = Mat3::from_euler(glam::EulerRot::YXZ, r() * 6.0, r() * 6.0, r() * 6.0);
             let mirror = if r() < 0.3 { -1.0 } else { 1.0 };
-            let m = turn * Mat3::from_diagonal(Vec3::new(mirror * (0.2 + r() * 3.0), 0.2 + r(), 0.2 + r() * 0.5));
+            let m = turn
+                * Mat3::from_diagonal(Vec3::new(
+                    mirror * (0.2 + r() * 3.0),
+                    0.2 + r(),
+                    0.2 + r() * 0.5,
+                ));
             MeshInstanceRecord::new(at, m.to_cols_array_2d(), (r() * 255.0) as u8).unwrap()
         })
         .collect()
@@ -60,10 +69,22 @@ struct Scene {
 
 const SECTIONS: u32 = 2;
 
-fn scene(device: &wgpu::Device, mut records: Vec<MeshInstanceRecord>, clusters: bool, draw_distance: f32) -> Scene {
+fn scene(
+    device: &wgpu::Device,
+    mut records: Vec<MeshInstanceRecord>,
+    clusters: bool,
+    draw_distance: f32,
+) -> Scene {
     let cells: Vec<MeshSetCell> = sort_into_cells(&mut records)
         .iter()
-        .map(|cell| MeshSetCell::new(cell, &records[cell.first as usize..(cell.first + cell.count) as usize], 0, 0))
+        .map(|cell| {
+            MeshSetCell::new(
+                cell,
+                &records[cell.first as usize..(cell.first + cell.count) as usize],
+                0,
+                0,
+            )
+        })
         .collect();
     let object = Mat4::from_translation(Vec3::new(5.0, 1.0, -3.0)) * Mat4::from_rotation_y(0.4);
     let rows = object.transpose().to_cols_array_2d();
@@ -72,7 +93,12 @@ fn scene(device: &wgpu::Device, mut records: Vec<MeshInstanceRecord>, clusters: 
         object,
         prev_object: object,
         mesh_min: [-0.5, 0.0, -0.25],
-        flags: MESH_SET_ENABLED | if clusters { MESH_SET_VIRTUAL_GEOMETRY } else { 0 },
+        flags: MESH_SET_ENABLED
+            | if clusters {
+                MESH_SET_VIRTUAL_GEOMETRY
+            } else {
+                0
+            },
         mesh_max: [0.5, 2.0, 0.25],
         asset_slot: 3,
         section_first: 1,
@@ -84,14 +110,36 @@ fn scene(device: &wgpu::Device, mut records: Vec<MeshInstanceRecord>, clusters: 
         ..Default::default()
     };
     let draws: Vec<MeshSetDraw> = (0..SECTIONS)
-        .map(|i| MeshSetDraw { draw: 1 - i, first_index: 100 * i, index_count: 36, base_vertex: 7 })
+        .map(|i| MeshSetDraw {
+            draw: 1 - i,
+            first_index: 100 * i,
+            index_count: 36,
+            base_vertex: 7,
+        })
         .collect();
     let sections: Vec<StaticObjectRow> = (0..=SECTIONS)
-        .map(|i| StaticObjectRow { material_slot: 40 + i, section_index: i.wrapping_sub(1), ..bytemuck::Zeroable::zeroed() })
+        .map(|i| StaticObjectRow {
+            material_slot: 40 + i,
+            section_index: i.wrapping_sub(1),
+            ..bytemuck::Zeroable::zeroed()
+        })
         .collect();
-    let view = glam::camera::rh::view::look_at_mat4(Vec3::new(0.0, 12.0, 60.0), Vec3::new(10.0, 0.0, 0.0), Vec3::Y);
+    let view = glam::camera::rh::view::look_at_mat4(
+        Vec3::new(0.0, 12.0, 60.0),
+        Vec3::new(10.0, 0.0, 0.0),
+        Vec3::Y,
+    );
     let proj = helio_core::depth::perspective(1.0, SIZE.0 as f32 / SIZE.1 as f32, 0.1);
-    let camera = GpuCameraUniforms::new(view, proj, Vec3::new(0.0, 12.0, 60.0), 0.1, 1000.0, 1, [0.0; 2], proj * view);
+    let camera = GpuCameraUniforms::new(
+        view,
+        proj,
+        Vec3::new(0.0, 12.0, 60.0),
+        0.1,
+        1000.0,
+        1,
+        [0.0; 2],
+        proj * view,
+    );
     let storage = |bytes: &[u8]| {
         device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: None,
@@ -117,20 +165,32 @@ fn scene(device: &wgpu::Device, mut records: Vec<MeshInstanceRecord>, clusters: 
         virtual_geometry: clusters,
         ..Default::default()
     };
-    Scene { records, row, table, camera, buffers }
+    Scene {
+        records,
+        row,
+        table,
+        camera,
+        buffers,
+    }
 }
 
 impl Scene {
     /// Where the CPU says record `r` is, if the view sees it. `slack` widens (or, below 0, narrows) every test.
     fn seen(&self, r: &MeshInstanceRecord, slack: f32) -> Option<Mat4> {
         let o = self.row.object;
-        let object = Mat4::from_cols_array_2d(&[o[0], o[1], o[2], [0.0, 0.0, 0.0, 1.0]]).transpose();
-        let local = Mat4::from_mat3_translation(Mat3::from_cols_array_2d(&r.columns()), r.position.into());
+        let object =
+            Mat4::from_cols_array_2d(&[o[0], o[1], o[2], [0.0, 0.0, 0.0, 1.0]]).transpose();
+        let local =
+            Mat4::from_mat3_translation(Mat3::from_cols_array_2d(&r.columns()), r.position.into());
         let m = object * local;
         let (min, max) = (Vec3::from(self.row.mesh_min), Vec3::from(self.row.mesh_max));
         let (middle, half) = ((min + max) * 0.5, (max - min) * 0.5);
         let at = m.transform_point3(middle);
-        let axes = [m.x_axis.truncate() * half.x, m.y_axis.truncate() * half.y, m.z_axis.truncate() * half.z];
+        let axes = [
+            m.x_axis.truncate() * half.x,
+            m.y_axis.truncate() * half.y,
+            m.z_axis.truncate() * half.z,
+        ];
         for plane in &helio_core::depth::frustum_planes(self.camera.view_proj)[..5] {
             let n = Vec3::from_slice(plane);
             if n.dot(at) + plane[3] < -axes.iter().map(|a| n.dot(*a).abs()).sum::<f32>() - slack {
@@ -141,7 +201,8 @@ impl Scene {
         let forward = Vec3::from_slice(&self.camera.forward_far);
         let eye = Vec3::from_slice(&self.camera.position_near);
         let nearest = (forward.dot(at - eye) - forward.abs().dot(boxed)).max(0.1);
-        let pixels = 2.0 * boxed.length() * self.camera.proj[5].abs() * 0.5 * SIZE.1 as f32 / nearest;
+        let pixels =
+            2.0 * boxed.length() * self.camera.proj[5].abs() * 0.5 * SIZE.1 as f32 / nearest;
         if pixels < helio_pass_vg_cull::INSTANCE_MIN_PX * (1.0 - slack) {
             return None;
         }
@@ -152,17 +213,40 @@ impl Scene {
     }
 
     /// Runs the stages `frames` times, as frames do, and returns the last counters.
-    fn run(&self, device: &wgpu::Device, queue: &wgpu::Queue, cull: &mut SetCull, frames: u32) -> Vec<u32> {
+    fn run(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        cull: &mut SetCull,
+        frames: u32,
+    ) -> Vec<u32> {
         for _ in 0..frames {
             cull.follow(device, &self.table);
-            let flags = if self.table.virtual_geometry { FLAG_RUN } else { 0 };
-            let params = cull.params(&self.table, self.camera.view_proj, glam::DVec3::ZERO, SIZE.1, flags);
+            let flags = if self.table.virtual_geometry {
+                FLAG_RUN
+            } else {
+                0
+            };
+            let params = cull.params(
+                &self.table,
+                self.camera.view_proj,
+                glam::DVec3::ZERO,
+                SIZE.1,
+                flags,
+            );
             queue.write_buffer(cull.uniforms(), 0, bytemuck::bytes_of(&params));
             let mut encoder = device.create_command_encoder(&Default::default());
             {
                 let mut cmds = CommandRecorder::from_encoder(&mut encoder);
                 let [cameras, cells, sets, records, sections, draws] = &self.buffers;
-                let inputs = Inputs { cameras, cells, sets, records, sections, draws };
+                let inputs = Inputs {
+                    cameras,
+                    cells,
+                    sets,
+                    records,
+                    sections,
+                    draws,
+                };
                 cull.record(device, &mut cmds, &inputs, &self.table, None);
                 cull.count(device, &mut cmds);
             }
@@ -173,7 +257,12 @@ impl Scene {
     }
 }
 
-fn read<T: bytemuck::Pod>(device: &wgpu::Device, queue: &wgpu::Queue, buffer: &wgpu::Buffer, bytes: u64) -> Vec<T> {
+fn read<T: bytemuck::Pod>(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    buffer: &wgpu::Buffer,
+    bytes: u64,
+) -> Vec<T> {
     let staging = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
         size: bytes,
@@ -183,7 +272,9 @@ fn read<T: bytemuck::Pod>(device: &wgpu::Device, queue: &wgpu::Queue, buffer: &w
     let mut encoder = device.create_command_encoder(&Default::default());
     encoder.copy_buffer_to_buffer(buffer, 0, &staging, 0, bytes);
     queue.submit([encoder.finish()]);
-    staging.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
+    staging
+        .slice(..)
+        .map_async(wgpu::MapMode::Read, |r| r.unwrap());
     device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     let mapped = staging.slice(..).get_mapped_range().unwrap();
     bytemuck::pod_collect_to_vec(&mapped)
@@ -199,17 +290,39 @@ fn a_million_records_leave_what_the_view_sees() {
     // The first frames grow the buffers from the counts read back.
     let words = scene.run(&device, &queue, &mut cull, 8);
     let drawn = words[word::DRAWN] as usize;
-    let (inner, outer) = [-0.02f32, 0.02].map(|slack| scene.records.iter().filter(|r| scene.seen(r, slack).is_some()).count()).into();
+    let (inner, outer) = [-0.02f32, 0.02]
+        .map(|slack| {
+            scene
+                .records
+                .iter()
+                .filter(|r| scene.seen(r, slack).is_some())
+                .count()
+        })
+        .into();
     println!("{drawn} drawn of 1,000,000; the CPU says {inner} to {outer}");
-    assert!((inner..=outer).contains(&drawn) && inner > 10_000, "{inner} <= {drawn} <= {outer}");
-    assert_eq!((words[word::LOST], words[word::INSTANCES] as usize), (0, drawn));
+    assert!(
+        (inner..=outer).contains(&drawn) && inner > 10_000,
+        "{inner} <= {drawn} <= {outer}"
+    );
+    assert_eq!(
+        (words[word::LOST], words[word::INSTANCES] as usize),
+        (0, drawn)
+    );
     let count: Vec<u32> = read(&device, &queue, &cull.buffers.count, 16);
-    assert!(count.contains(&(drawn as u32)), "the run is told how many: {count:?}");
+    assert!(
+        count.contains(&(drawn as u32)),
+        "the run is told how many: {count:?}"
+    );
 
     // The rows are the records' matrices, each once.
-    let instances: Vec<GpuVgInstance> = read(&device, &queue, &cull.buffers.instances, drawn as u64 * 16);
-    let objects: Vec<StaticObjectRow> =
-        read(&device, &queue, &cull.buffers.objects, words[word::OBJECTS] as u64 * std::mem::size_of::<StaticObjectRow>() as u64);
+    let instances: Vec<GpuVgInstance> =
+        read(&device, &queue, &cull.buffers.instances, drawn as u64 * 16);
+    let objects: Vec<StaticObjectRow> = read(
+        &device,
+        &queue,
+        &cull.buffers.objects,
+        words[word::OBJECTS] as u64 * std::mem::size_of::<StaticObjectRow>() as u64,
+    );
     let key = |at: [f32; 3]| at.map(|v| (v * 64.0).round() as i32);
     let mut at: std::collections::HashMap<[i32; 3], Vec<(Mat4, u8)>> = Default::default();
     for record in &scene.records {
@@ -219,7 +332,9 @@ fn a_million_records_leave_what_the_view_sees() {
                 for dy in -1..=1 {
                     for dz in -1..=1 {
                         let k = key(place);
-                        at.entry([k[0] + dx, k[1] + dy, k[2] + dz]).or_default().push((m, record.random));
+                        at.entry([k[0] + dx, k[1] + dy, k[2] + dz])
+                            .or_default()
+                            .push((m, record.random));
                     }
                 }
             }
@@ -229,8 +344,16 @@ fn a_million_records_leave_what_the_view_sees() {
         assert_eq!(instance.asset_slot, 3);
         for section in 0..SECTIONS {
             let object = &objects[(instance.object_row + section) as usize];
-            assert_eq!(object.material_slot, 41 + section, "the section's own template");
-            assert_ne!(object.flags & helio_mesh_api::INSTANCE_FLAG_NO_DECALS, 0, "as the set says");
+            assert_eq!(
+                object.material_slot,
+                41 + section,
+                "the section's own template"
+            );
+            assert_ne!(
+                object.flags & helio_mesh_api::INSTANCE_FLAG_NO_DECALS,
+                0,
+                "as the set says"
+            );
             let held = Mat4::from_cols_array_2d(&object.transform);
             let place = held.w_axis.truncate().to_array();
             let found = at[&key(place)].iter().any(|(m, random)| {
@@ -275,7 +398,8 @@ fn classic_list(device: &wgpu::Device, queue: &wgpu::Queue, scene: &Scene, rever
         device,
         queue,
         &cull.buffers.rows,
-        u64::from(words[word::ROWS_ASKED]) * std::mem::size_of::<helio_mesh_api::GpuInstanceData>() as u64,
+        u64::from(words[word::ROWS_ASKED])
+            * std::mem::size_of::<helio_mesh_api::GpuInstanceData>() as u64,
     );
     assert_eq!(rows.len() as u32, drawn * SECTIONS);
     for (list, mirrored) in [(0, false), (2, true)] {
@@ -286,7 +410,10 @@ fn classic_list(device: &wgpu::Device, queue: &wgpu::Queue, scene: &Scene, rever
                 assert_eq!(Mat3::from_mat4(m).determinant() < 0.0, mirrored != reversed);
                 assert_eq!(row.material_id, 41 + section as u32);
                 let no_decals = scene.row.flags & MESH_SET_NO_DECALS != 0;
-                assert_eq!(row.flags & helio_mesh_api::INSTANCE_FLAG_NO_DECALS != 0, no_decals);
+                assert_eq!(
+                    row.flags & helio_mesh_api::INSTANCE_FLAG_NO_DECALS != 0,
+                    no_decals
+                );
             }
         }
     }
@@ -303,10 +430,16 @@ fn a_lower_limit_draws_fewer() {
         scene_of(clusters).run(&device, &queue, &mut cull, 6)
     };
     let shipped = MeshSetLimits::default();
-    let few = MeshSetLimits { instances: 20_000, ..shipped };
+    let few = MeshSetLimits {
+        instances: 20_000,
+        ..shipped
+    };
     let [all, less] = [shipped, few].map(|limits| run(true, limits));
     assert!(less[word::DRAWN] < all[word::DRAWN], "{less:?} of {all:?}");
-    let light = MeshSetLimits { classic_triangles: 1_000, ..shipped };
+    let light = MeshSetLimits {
+        classic_triangles: 1_000,
+        ..shipped
+    };
     let [all, less] = [shipped, light].map(|limits| run(false, limits));
     assert!(less[word::DRAWN] < all[word::DRAWN], "{less:?} of {all:?}");
 }
@@ -318,13 +451,18 @@ fn a_full_triangle_budget_keeps_the_largest_and_the_same_ones() {
     let Some((device, queue)) = gpu() else { return };
     let scene = scene(&device, scattered(200_000, 120.0), false, 0.0);
     let budget = 5_000;
-    let limits = MeshSetLimits { classic_triangles: budget, ..Default::default() };
+    let limits = MeshSetLimits {
+        classic_triangles: budget,
+        ..Default::default()
+    };
     let mut cull = SetCull::new(&device);
     cull.limit(&device, limits);
     let mut kept = || {
         let words = scene.run(&device, &queue, &mut cull, 6);
-        let bytes = u64::from(words[word::ROWS_ASKED]) * std::mem::size_of::<helio_mesh_api::GpuInstanceData>() as u64;
-        let rows: Vec<helio_mesh_api::GpuInstanceData> = read(&device, &queue, &cull.buffers.rows, bytes);
+        let bytes = u64::from(words[word::ROWS_ASKED])
+            * std::mem::size_of::<helio_mesh_api::GpuInstanceData>() as u64;
+        let rows: Vec<helio_mesh_api::GpuInstanceData> =
+            read(&device, &queue, &cull.buffers.rows, bytes);
         let mut kept: Vec<[u32; 16]> = rows.iter().map(|row| row.model.map(f32::to_bits)).collect();
         kept.sort_unstable();
         (words, kept)
@@ -332,27 +470,50 @@ fn a_full_triangle_budget_keeps_the_largest_and_the_same_ones() {
     let (words, first) = kept();
     assert!(words[word::OVER_BUDGET] > 0, "{words:?}");
     let drawn = words[word::CLASSIC_TRIANGLES];
-    assert!((budget * 9 / 10..=budget * 11 / 10).contains(&drawn), "{drawn} of {budget}");
+    assert!(
+        (budget * 9 / 10..=budget * 11 / 10).contains(&drawn),
+        "{drawn} of {budget}"
+    );
     for _ in 0..4 {
         assert!(kept().1 == first, "a still view drew other instances");
     }
     // Widths fall with distance: nothing kept is much smaller on screen than anything left out.
     let eye = Vec3::new(0.0, 12.0, 60.0);
     let forward = (Vec3::new(10.0, 0.0, 0.0) - eye).normalize();
-    let (min, max) = (Vec3::from(scene.row.mesh_min), Vec3::from(scene.row.mesh_max));
+    let (min, max) = (
+        Vec3::from(scene.row.mesh_min),
+        Vec3::from(scene.row.mesh_max),
+    );
     let width = |m: Mat4| {
         let axis = |i: usize| m.col(i).truncate() * ((max - min) * 0.5)[i];
         let half = axis(0).abs() + axis(1).abs() + axis(2).abs();
-        let nearest = forward.dot(m.transform_point3((min + max) * 0.5) - eye) - forward.abs().dot(half);
+        let nearest =
+            forward.dot(m.transform_point3((min + max) * 0.5) - eye) - forward.abs().dot(half);
         half.length() / nearest.max(0.1)
     };
     // Each is there once a section.
-    let kept: Vec<f32> = first.iter().step_by(SECTIONS as usize).map(|m| width(Mat4::from_cols_array(&m.map(f32::from_bits)))).collect();
+    let kept: Vec<f32> = first
+        .iter()
+        .step_by(SECTIONS as usize)
+        .map(|m| width(Mat4::from_cols_array(&m.map(f32::from_bits))))
+        .collect();
     let smallest = kept.iter().copied().fold(f32::MAX, f32::min);
-    let larger = |widths: &mut dyn Iterator<Item = f32>, than: f32| widths.filter(|width| *width > than).count();
-    let seen = larger(&mut scene.records.iter().filter_map(|r| scene.seen(r, -0.01)).map(width), smallest * 1.25);
+    let larger = |widths: &mut dyn Iterator<Item = f32>, than: f32| {
+        widths.filter(|width| *width > than).count()
+    };
+    let seen = larger(
+        &mut scene
+            .records
+            .iter()
+            .filter_map(|r| scene.seen(r, -0.01))
+            .map(width),
+        smallest * 1.25,
+    );
     let drawn = larger(&mut kept.iter().copied(), smallest * 1.24);
-    assert!(seen > 100 && seen <= drawn, "{seen} are clearly larger than the smallest drawn, {drawn} of them drawn");
+    assert!(
+        seen > 100 && seen <= drawn,
+        "{seen} are clearly larger than the smallest drawn, {drawn} of them drawn"
+    );
 }
 
 #[test]
@@ -366,11 +527,18 @@ fn what_finds_no_room_is_counted_and_the_rest_is_drawn() {
         assert!(cull.lost() > 0, "told: {words:?}");
         assert_eq!(cull.buffers.capacity, Capacity::START, "the bound holds");
         let count: Vec<u32> = read(&device, &queue, &cull.buffers.count, 16);
-        assert!(count.iter().all(|count| *count <= Capacity::START.instances));
+        assert!(count
+            .iter()
+            .all(|count| *count <= Capacity::START.instances));
         assert!(words[word::DRAWN] > 0);
         if !clusters {
             let draws: Vec<[u32; 5]> = read(&device, &queue, &cull.buffers.draws, 4 * 20);
-            assert!(draws.iter().all(|draw| draw[4] + draw[1] <= Capacity::START.classic_rows), "{draws:?}");
+            assert!(
+                draws
+                    .iter()
+                    .all(|draw| draw[4] + draw[1] <= Capacity::START.classic_rows),
+                "{draws:?}"
+            );
         }
     }
 }

@@ -118,20 +118,14 @@ fn mesh_assets_load_replace_and_survive_bad_input() {
     // byte-budgeted residency cache instead of parsing duplicate CPU meshes.
     let cube_residency = mesh_asset_residency(cube.mesh).expect("declared mesh residency");
     let cube_payload = cube_residency.get().expect("resident cube mesh");
-    assert_eq!(
-        cube_payload.vertices.len(),
-        cube.vertices.len()
-    );
+    assert_eq!(cube_payload.vertices.len(), cube.vertices.len());
     assert!(Arc::ptr_eq(
         &cube_payload,
         &cube_residency.get().expect("cached cube mesh")
     ));
     let sphere_prefetch = prefetch_mesh_asset(sphere.mesh).expect("sphere prefetch");
     let sphere_payload = sphere_prefetch.wait().expect("prefetched sphere mesh");
-    assert_eq!(
-        sphere_payload.vertices.len(),
-        sphere.vertices.len()
-    );
+    assert_eq!(sphere_payload.vertices.len(), sphere.vertices.len());
 
     // ── Missing and corrupt assets: an empty, invisible mesh, no panic ────
     for path in ["meshes/missing.fbx", "meshes/corrupt.fbx"] {

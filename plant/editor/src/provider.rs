@@ -33,8 +33,18 @@ impl CladeEditorProvider {
 }
 
 /// The file types, by extension, name and icon: the Clade is the asset, its source what it is built from.
-pub const FILE_TYPES: [(&str, &str, ui::IconName); 2] =
-    [(helio_clade_format::source::EXTENSION, "Clade.FileType.Source", ui::IconName::Leaf), (helio_clade_format::cooked::EXTENSION, "Clade.FileType.Cooked", ui::IconName::Tree)];
+pub const FILE_TYPES: [(&str, &str, ui::IconName); 2] = [
+    (
+        helio_clade_format::source::EXTENSION,
+        "Clade.FileType.Source",
+        ui::IconName::Leaf,
+    ),
+    (
+        helio_clade_format::cooked::EXTENSION,
+        "Clade.FileType.Cooked",
+        ui::IconName::Tree,
+    ),
+];
 
 impl BuiltinEditorProvider for CladeEditorProvider {
     fn provider_id(&self) -> &str {
@@ -64,7 +74,10 @@ impl BuiltinEditorProvider for CladeEditorProvider {
         vec![EditorMetadata {
             id: EditorId::new(EDITOR_ID),
             display_name: rust_i18n::t!("Clade.Editor.Name").to_string(),
-            supported_file_types: FILE_TYPES.iter().map(|(e, ..)| FileTypeId::new(*e)).collect(),
+            supported_file_types: FILE_TYPES
+                .iter()
+                .map(|(e, ..)| FileTypeId::new(*e))
+                .collect(),
         }]
     }
 
@@ -72,7 +85,13 @@ impl BuiltinEditorProvider for CladeEditorProvider {
         editor_id.as_str() == EDITOR_ID
     }
 
-    fn create_editor(&self, file_path: PathBuf, editor_context: &EditorContext, window: &mut Window, cx: &mut App) -> Result<Arc<dyn PanelView>, PluginError> {
+    fn create_editor(
+        &self,
+        file_path: PathBuf,
+        editor_context: &EditorContext,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Result<Arc<dyn PanelView>, PluginError> {
         let project = editor_context.project_root.clone();
         let panel = cx.new(|cx| CladeEditor::new(file_path, project, self.origin, window, cx));
         Ok(Arc::new(panel))
@@ -86,8 +105,17 @@ mod tests {
     #[test]
     fn offers_the_two_plant_file_types_for_one_editor() {
         let types = CladeEditorProvider { origin: "test" }.file_types();
-        assert_eq!(types.iter().map(|t| (t.extension.as_str(), t.display_name.as_str())).collect::<Vec<_>>(), [("plantsrc", "Clade Source"), ("clade", "Clade")]);
-        assert!(types.iter().all(|t| !t.is_creatable()), "produced by tools, never created");
+        assert_eq!(
+            types
+                .iter()
+                .map(|t| (t.extension.as_str(), t.display_name.as_str()))
+                .collect::<Vec<_>>(),
+            [("plantsrc", "Clade Source"), ("clade", "Clade")]
+        );
+        assert!(
+            types.iter().all(|t| !t.is_creatable()),
+            "produced by tools, never created"
+        );
         let editors = CladeEditorProvider { origin: "test" }.editors();
         assert_eq!(editors.len(), 1);
         assert_eq!(editors[0].supported_file_types.len(), 2);

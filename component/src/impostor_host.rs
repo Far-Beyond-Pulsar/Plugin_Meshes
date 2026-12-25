@@ -36,31 +36,31 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
-#[cfg(feature = "prepare")]
-use glam::{Vec2, Vec4};
 #[cfg(any(feature = "prepare", test))]
 use glam::Vec3;
+#[cfg(feature = "prepare")]
+use glam::{Vec2, Vec4};
 use helio_core::{SceneDerivation, SceneDerivationContext, SceneDerivationOutput};
 use helio_impostor_bake::BakeOptions;
-use helio_pass_impostor::{
-    coarsest_base, AtlasMap, AtlasTexels, ImpostorBakeSettings, TexelFormat,
-};
-use helio_impostor_format::{Identity, Impostor, ImpostorDesc, FORMAT_VERSION};
+use helio_impostor_format::{FORMAT_VERSION, Identity, Impostor, ImpostorDesc};
 use helio_mats::asset::MaterialInputs;
 use helio_mats::instance::MaterialInstanceComponent;
+use helio_pass_impostor::{
+    AtlasMap, AtlasTexels, ImpostorBakeSettings, TexelFormat, coarsest_base,
+};
 use helio_pass_impostor::{AtlasSource, ImpostorRuntime};
 use pulsar_scenedb::{
     ChangeCursor, ChangeRead, ComponentChange, ComponentChangeKind, Entity, World,
 };
 
 use crate::components::StaticMeshComponent;
+use crate::components::StaticMeshMaterialSlot;
 use crate::impostor_findings::{self as findings, Note};
 use crate::impostor_materials::{inputs, signature, slot_inputs};
 use crate::impostor_owned::Owned;
 use crate::impostor_residency as residency;
-use crate::components::StaticMeshMaterialSlot;
-use crate::impostor_store::{place, Store};
-use crate::virtual_geometry_instances::{Output, IMPOSTOR_READY_KEY, IMPOSTOR_READY_ROW_BYTES};
+use crate::impostor_store::{Store, place};
+use crate::virtual_geometry_instances::{IMPOSTOR_READY_KEY, IMPOSTOR_READY_ROW_BYTES, Output};
 
 /// Bumps whenever the same mesh and surfaces would bake differently.
 const BAKE_REVISION: u32 = 6;
@@ -513,7 +513,13 @@ fn read_stored(
         // Each material's definition and file count, for the log of a stale atlas.
         inputs_seen = materials
             .iter()
-            .map(|m| format!("{:016x}/{}", twox_hash::XxHash3_64::oneshot(&m.definition), m.files.len()))
+            .map(|m| {
+                format!(
+                    "{:016x}/{}",
+                    twox_hash::XxHash3_64::oneshot(&m.definition),
+                    m.files.len()
+                )
+            })
             .collect::<Vec<_>>()
             .join(" ");
         Identity {
@@ -559,7 +565,10 @@ fn read_stored(
         None if store.shipped => Err(Failure::Failed(NOT_PREPARED.into())),
         None => {
             // Which part of the identity moved: an atlas that keeps going stale names its cause.
-            tracing::info!("impostor: no current atlas: {} (materials {inputs_seen})", store.mismatch(identity));
+            tracing::info!(
+                "impostor: no current atlas: {} (materials {inputs_seen})",
+                store.mismatch(identity)
+            );
             Err(Failure::NotPrepared {
                 materials: identity.materials,
                 stale: store.has_stored(),
@@ -650,8 +659,8 @@ pub(crate) fn baked_with(identity: Identity, options: &BakeOptions) -> Identity 
 /// (colour and material BC7, depth with coverage and the normal BC5) and the
 /// material map starts a level down: 3.25 bytes a texel against 16.
 pub fn gpu_texels(impostor: &Impostor, compress: bool) -> AtlasTexels {
-    use helio_component::cooked_texture::{compress_level, CookFormat};
-    use helio_impostor_format::{MAPS, MAP_COLOUR, MAP_DEPTH, MAP_NORMAL, MAP_SURFACE};
+    use helio_component::cooked_texture::{CookFormat, compress_level};
+    use helio_impostor_format::{MAP_COLOUR, MAP_DEPTH, MAP_NORMAL, MAP_SURFACE, MAPS};
     use rayon::prelude::*;
     let desc = impostor.desc;
     let levels = (impostor.levels.len() as u32).min(desc.mips);
@@ -683,7 +692,13 @@ pub fn gpu_texels(impostor: &Impostor, compress: bool) -> AtlasTexels {
             format,
             first_level: first,
             levels: (first..levels)
-                .map(|l| encode(&impostor.levels[l as usize][map], desc.level_size(l)[0], cook))
+                .map(|l| {
+                    encode(
+                        &impostor.levels[l as usize][map],
+                        desc.level_size(l)[0],
+                        cook,
+                    )
+                })
                 .collect(),
         }
     });
@@ -1112,7 +1127,9 @@ impl ImpostorHost {
     /// The `impostor_ready` publisher. Install it before the instance
     /// derivation that reads it.
     pub fn ready_derivation(&mut self, device: &wgpu::Device) -> Box<ImpostorReadyPublisher> {
-        self.block_compress = device.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
+        self.block_compress = device
+            .features()
+            .contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
         Box::new(ImpostorReadyPublisher::new(device, self.runtime.clone()))
     }
 
@@ -1191,7 +1208,13 @@ impl ImpostorHost {
                     let mesh = entity
                         .and_then(|&e| world.get::<StaticMeshComponent>(e))
                         .or_else(|| self.owned.mesh(key));
-                    match prepare(wanted, mesh, self.bake.options, *materials, &mut self.prepared) {
+                    match prepare(
+                        wanted,
+                        mesh,
+                        self.bake.options,
+                        *materials,
+                        &mut self.prepared,
+                    ) {
                         Step::Waiting => {}
                         Step::Load => again.push(key),
                         Step::Failed(reason) => {
@@ -1244,7 +1267,10 @@ impl ImpostorHost {
                 match inputs(world, entity) {
                     Ok(materials) => Ok(materials),
                     Err(reason) => {
-                        let since = self.loading_materials.entry(key).or_insert_with(Instant::now);
+                        let since = self
+                            .loading_materials
+                            .entry(key)
+                            .or_insert_with(Instant::now);
                         if since.elapsed() < MATERIALS_WAIT {
                             continue;
                         }
@@ -1495,12 +1521,12 @@ impl ImpostorHost {
 /// them, for [`crate::small_vg_findings`].
 fn small_vg_settings() -> (bool, bool) {
     use engine_backend::subsystems::render::helio_renderer::project_settings;
-    let vg = crate::vg_settings::VirtualGeometrySettings::from_settings(&project_settings::resolved(
-        &crate::vg_settings::VIRTUAL_GEOMETRY,
-    ));
-    let impostors = helio_pass_impostor::ImpostorSettings::from_settings(&project_settings::resolved(
-        &helio_pass_impostor::IMPOSTORS,
-    ));
+    let vg = crate::vg_settings::VirtualGeometrySettings::from_settings(
+        &project_settings::resolved(&crate::vg_settings::VIRTUAL_GEOMETRY),
+    );
+    let impostors = helio_pass_impostor::ImpostorSettings::from_settings(
+        &project_settings::resolved(&helio_pass_impostor::IMPOSTORS),
+    );
     (vg.mode.is_on(), impostors.enabled)
 }
 
@@ -1536,7 +1562,9 @@ fn prepare(
     if prepared.contains(&key) {
         return Step::Failed("it was prepared, but no current atlas was stored".into());
     }
-    let Some(mesh) = mesh else { return Step::Waiting };
+    let Some(mesh) = mesh else {
+        return Step::Waiting;
+    };
     let job = crate::impostor_prepare::job(mesh.clone(), options, materials);
     let _ = wanted.atlas.job.set(job.key.clone());
     wanted.preparing = Some(asset_preparation::request(job));
@@ -1615,14 +1643,16 @@ pub fn vram_claims(owner: &'static str, out: &mut Vec<engine_backend::services::
             *claims.entry(label).or_default() += each;
         }
     }
-    out.extend(claims.into_iter().map(|(name, bytes)| {
-        engine_backend::services::vram::VramClaim {
-            name,
-            owner: owner.to_string(),
-            capacity: bytes,
-            used: Some(bytes),
-        }
-    }));
+    out.extend(
+        claims
+            .into_iter()
+            .map(|(name, bytes)| engine_backend::services::vram::VramClaim {
+                name,
+                owner: owner.to_string(),
+                capacity: bytes,
+                used: Some(bytes),
+            }),
+    );
 }
 
 /// A row of `impostor_ready` (the [`impostor_key`] and the slot): a resident
@@ -1754,13 +1784,21 @@ mod tests {
         let plain = serde_json::to_vec(&(dark.shape.to_le_bytes(), slots, place(&lit))).unwrap();
         assert_eq!(dark.content, twox_hash::XxHash3_128::oneshot(&plain).max(1));
         lit.material_slots.slots[0].imported_surface.emissive = [1.0; 3];
-        lit.material_slots.slots[0].imported_surface.emissive_intensity = 2.0;
+        lit.material_slots.slots[0]
+            .imported_surface
+            .emissive_intensity = 2.0;
         let surface = lit.material_slots.slots[0].imported_surface;
         let slots = [("", surface)];
         let plain = serde_json::to_vec(&(dark.shape.to_le_bytes(), slots, place(&lit))).unwrap();
         let glowing = identity(&lit).unwrap();
-        assert_ne!(glowing.content, twox_hash::XxHash3_128::oneshot(&plain).max(1));
-        assert_eq!(glowing.shape, dark.shape, "a shipped game's check is of the geometry");
+        assert_ne!(
+            glowing.content,
+            twox_hash::XxHash3_128::oneshot(&plain).max(1)
+        );
+        assert_eq!(
+            glowing.shape, dark.shape,
+            "a shipped game's check is of the geometry"
+        );
 
         // A material's glow is in the fingerprint of what it is made of.
         let material = MaterialInputs {
@@ -1769,7 +1807,10 @@ mod tests {
         };
         let before = serde_json::to_vec(&[(&material.definition, Vec::<[u8; 16]>::new())]).unwrap();
         let fingerprint_of = |m: &MaterialInputs| fingerprint(std::slice::from_ref(m)).unwrap();
-        assert_eq!(fingerprint_of(&material), twox_hash::XxHash3_128::oneshot(&before));
+        assert_eq!(
+            fingerprint_of(&material),
+            twox_hash::XxHash3_128::oneshot(&before)
+        );
         let emits = MaterialInputs {
             emits: true,
             ..material.clone()
@@ -1783,15 +1824,43 @@ mod tests {
         // Atlases stored before the bake settings existed stay current.
         assert_eq!(baked_with(identity, &BakeOptions::default()), identity);
         let options = [
-            BakeOptions { grid: 16, ..Default::default() },
-            BakeOptions { resolution: 448, ..Default::default() },
-            BakeOptions { mapping: helio_impostor_format::ViewMapping::Sphere, ..Default::default() },
-            BakeOptions { supersample: 2, ..Default::default() },
-            BakeOptions { occlusion_rays: 8, ..Default::default() },
-            BakeOptions { occlusion_range: 0.5, ..Default::default() },
-            BakeOptions { texel: 0.055, ..Default::default() },
-            BakeOptions { texel: 0.055, max_resolution: 512, ..Default::default() },
-            BakeOptions { visibility_rays: 12, ..Default::default() },
+            BakeOptions {
+                grid: 16,
+                ..Default::default()
+            },
+            BakeOptions {
+                resolution: 448,
+                ..Default::default()
+            },
+            BakeOptions {
+                mapping: helio_impostor_format::ViewMapping::Sphere,
+                ..Default::default()
+            },
+            BakeOptions {
+                supersample: 2,
+                ..Default::default()
+            },
+            BakeOptions {
+                occlusion_rays: 8,
+                ..Default::default()
+            },
+            BakeOptions {
+                occlusion_range: 0.5,
+                ..Default::default()
+            },
+            BakeOptions {
+                texel: 0.055,
+                ..Default::default()
+            },
+            BakeOptions {
+                texel: 0.055,
+                max_resolution: 512,
+                ..Default::default()
+            },
+            BakeOptions {
+                visibility_rays: 12,
+                ..Default::default()
+            },
         ];
         let mut seen = std::collections::HashSet::new();
         for o in &options {
@@ -1811,16 +1880,31 @@ mod tests {
         let mut wanted = Wanted::new(atlas.clone());
         wanted.settled = true;
         host.wanted.insert(7, wanted);
-        let budget = ImpostorBakeSettings { budget_bytes: 1 << 30, ..host.bake };
+        let budget = ImpostorBakeSettings {
+            budget_bytes: 1 << 30,
+            ..host.bake
+        };
         host.set_bake_settings(budget);
-        assert!(host.wanted.contains_key(&7), "a budget change keeps the atlas");
+        assert!(
+            host.wanted.contains_key(&7),
+            "a budget change keeps the atlas"
+        );
         let rebake = ImpostorBakeSettings {
-            options: BakeOptions { resolution: 448, ..Default::default() },
+            options: BakeOptions {
+                resolution: 448,
+                ..Default::default()
+            },
             ..budget
         };
         host.set_bake_settings(rebake);
-        assert!(host.wanted.is_empty(), "other bake options load or bake again");
-        assert!(atlases().get(&7).and_then(Weak::upgrade).is_none(), "and are asked for afresh");
+        assert!(
+            host.wanted.is_empty(),
+            "other bake options load or bake again"
+        );
+        assert!(
+            atlases().get(&7).and_then(Weak::upgrade).is_none(),
+            "and are asked for afresh"
+        );
     }
 
     #[test]
@@ -1894,7 +1978,12 @@ mod tests {
             for (m, texels) in maps.iter_mut().enumerate() {
                 for (n, t) in texels.iter_mut().enumerate() {
                     let (x, y) = (n as u32 % w, n as u32 / w);
-                    *t = [(x * 255 / w) as u8, (y * 255 / w) as u8, (40 * m) as u8, 255];
+                    *t = [
+                        (x * 255 / w) as u8,
+                        (y * 255 / w) as u8,
+                        (40 * m) as u8,
+                        255,
+                    ];
                 }
             }
         }
@@ -1911,13 +2000,21 @@ mod tests {
         assert_eq!(decoded.surface_level(), bc.surface_level());
         for (map, (d, c)) in decoded.maps.iter().zip(&bc.maps).enumerate() {
             assert_eq!(d.format, TexelFormat::Rgba8, "map {map}");
-            assert_eq!((d.first_level, d.levels.len()), (c.first_level, c.levels.len()), "map {map}");
+            assert_eq!(
+                (d.first_level, d.levels.len()),
+                (c.first_level, c.levels.len()),
+                "map {map}"
+            );
             let two = c.format == TexelFormat::Bc5;
             let level = d.first_level as usize;
             let original = &i.levels[level][map];
             for (t, o) in d.levels[0].chunks_exact(4).zip(original) {
                 // Red and green as stored, within the codec's error.
-                assert!((t[0] as i32 - o[0] as i32).abs() <= 6 && (t[1] as i32 - o[1] as i32).abs() <= 6, "map {map}: {t:?} {o:?}");
+                assert!(
+                    (t[0] as i32 - o[0] as i32).abs() <= 6
+                        && (t[1] as i32 - o[1] as i32).abs() <= 6,
+                    "map {map}: {t:?} {o:?}"
+                );
                 // A BC5 map samples blue 0 and alpha 1, as the hardware gives them.
                 if two {
                     assert_eq!((t[2], t[3]), (0, 255), "map {map}");
@@ -1947,14 +2044,20 @@ mod tests {
             return;
         };
         let (device, queue) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).expect("device");
-        assert!(!device.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC));
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+                .expect("device");
+        assert!(
+            !device
+                .features()
+                .contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
+        );
         let bc = gpu_texels(&smooth(64, 4), true);
         assert!(!helio_pass_impostor::AtlasGpu::can_take(&device, &bc));
         let decoded = Arc::new(decoded_texels(bc));
         assert!(helio_pass_impostor::AtlasGpu::can_take(&device, &decoded));
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let gpu = helio_pass_impostor::AtlasGpu::new(&device, &queue, decoded, "decoded.mesh", None);
+        let gpu =
+            helio_pass_impostor::AtlasGpu::new(&device, &queue, decoded, "decoded.mesh", None);
         gpu.advance(&queue, 0);
         assert!(gpu.is_complete());
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
@@ -1965,7 +2068,9 @@ mod tests {
     /// compressed atlas at every resolution the streaming can have resident: no hit is lost or moved.
     #[test]
     fn a_compressed_atlas_s_occupancy_loses_no_hit_at_any_streamed_resolution() {
-        use helio_pass_impostor::{coarsest_base, AtlasGpu, BatchRay, BatchTracer, ImpostorAtlas, TileBuilder};
+        use helio_pass_impostor::{
+            AtlasGpu, BatchRay, BatchTracer, ImpostorAtlas, TileBuilder, coarsest_base,
+        };
 
         let instance = wgpu::Instance::default();
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
@@ -1973,13 +2078,18 @@ mod tests {
             ..Default::default()
         }))
         .ok()
-        .filter(|adapter| adapter.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC));
+        .filter(|adapter| {
+            adapter
+                .features()
+                .contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
+        });
         let Some(adapter) = adapter else {
             eprintln!("no adapter with BC: skipped");
             return;
         };
-        let features = helio::required_wgpu_features(adapter.features() - wgpu::Features::EXPERIMENTAL_RAY_QUERY)
-            | wgpu::Features::TEXTURE_COMPRESSION_BC;
+        let features = helio::required_wgpu_features(
+            adapter.features() - wgpu::Features::EXPERIMENTAL_RAY_QUERY,
+        ) | wgpu::Features::TEXTURE_COMPRESSION_BC;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             required_features: features,
             required_limits: helio::required_wgpu_limits(adapter.limits()),
@@ -1994,10 +2104,18 @@ mod tests {
         let desc = speckled.desc;
         for (level, maps) in speckled.levels.iter_mut().enumerate() {
             let [w, _] = desc.level_size(level as u32);
-            for (n, texel) in maps[helio_impostor_format::MAP_DEPTH].iter_mut().enumerate() {
+            for (n, texel) in maps[helio_impostor_format::MAP_DEPTH]
+                .iter_mut()
+                .enumerate()
+            {
                 let (x, y) = (n as u32 % w, n as u32 / w);
                 let solid = (x / 2 + y / 2 * 31) % 37 == 0;
-                *texel = [(x / 4 * 17 + y / 4 * 29) as u8, if solid { 255 } else { 0 }, 0, 255];
+                *texel = [
+                    (x / 4 * 17 + y / 4 * 29) as u8,
+                    if solid { 255 } else { 0 },
+                    0,
+                    255,
+                ];
             }
         }
         let full = gpu_texels(&speckled, true);
@@ -2024,8 +2142,10 @@ mod tests {
                     let y = next();
                     let a = std::f32::consts::TAU * next();
                     let r = (1.0 - y * y).sqrt();
-                    let origin = desc.center + Vec3::new(r * a.cos(), y, r * a.sin()) * (3.0 * desc.radius);
-                    let target = desc.center + (Vec3::new(next(), next(), next()) * 2.0 - Vec3::ONE) * desc.radius;
+                    let origin =
+                        desc.center + Vec3::new(r * a.cos(), y, r * a.sin()) * (3.0 * desc.radius);
+                    let target = desc.center
+                        + (Vec3::new(next(), next(), next()) * 2.0 - Vec3::ONE) * desc.radius;
                     BatchRay {
                         origin: origin.to_array(),
                         level: i % desc.mips,
@@ -2078,7 +2198,10 @@ mod tests {
         // A smooth depth ramp and a coverage edge, as a bake writes them.
         let mut i = impostor(64, 1);
         let [w, _] = i.desc.level_size(0);
-        for (n, t) in i.levels[0][helio_impostor_format::MAP_DEPTH].iter_mut().enumerate() {
+        for (n, t) in i.levels[0][helio_impostor_format::MAP_DEPTH]
+            .iter_mut()
+            .enumerate()
+        {
             let (x, y) = (n as u32 % w, n as u32 / w);
             *t = [(x * 2) as u8, if y % 64 < 32 { 255 } else { 0 }, 0, 255];
         }
@@ -2090,15 +2213,28 @@ mod tests {
             let bits = u64::from_le_bytes([b[2], b[3], b[4], b[5], b[6], b[7], 0, 0]);
             let k = ((bits >> (3 * idx)) & 7) as i32;
             let v = if a > c {
-                match k { 0 => a, 1 => c, _ => ((8 - k) * a + (k - 1) * c) / 7 }
+                match k {
+                    0 => a,
+                    1 => c,
+                    _ => ((8 - k) * a + (k - 1) * c) / 7,
+                }
             } else {
-                match k { 0 => a, 1 => c, 6 => 0, 7 => 255, _ => ((6 - k) * a + (k - 1) * c) / 5 }
+                match k {
+                    0 => a,
+                    1 => c,
+                    6 => 0,
+                    7 => 255,
+                    _ => ((6 - k) * a + (k - 1) * c) / 5,
+                }
             };
             v as u8
         };
         let bw = (w / 4) as usize;
         let mut worst = [0i32; 2];
-        for (n, t) in i.levels[0][helio_impostor_format::MAP_DEPTH].iter().enumerate() {
+        for (n, t) in i.levels[0][helio_impostor_format::MAP_DEPTH]
+            .iter()
+            .enumerate()
+        {
             let (x, y) = (n % w as usize, n / w as usize);
             let block = &blocks[((y / 4) * bw + x / 4) * 16..][..16];
             let idx = (y % 4) * 4 + x % 4;
@@ -2150,7 +2286,10 @@ mod tests {
         drop((first, second));
         assert_eq!(loaded.held_bytes(), 0, "nothing keeps a copy any more");
         let late = loaded.source(0);
-        assert!(late.data.is_none(), "a late renderer has the device's textures or reloads");
+        assert!(
+            late.data.is_none(),
+            "a late renderer has the device's textures or reloads"
+        );
         assert_eq!(late.version, loaded.version_from(0));
     }
 

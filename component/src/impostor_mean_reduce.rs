@@ -11,10 +11,12 @@ use std::sync::{Arc, Mutex};
 
 use glam::{DVec3, Vec2};
 use helio_core::{SceneDerivation, SceneDerivationContext, SceneDerivationOutput};
-use helio_impostor_format::{oct_decode, oct_encode, ViewMapping, MAP_COLOUR, MAP_DEPTH, MAP_NORMAL, MAP_SURFACE};
+use helio_impostor_format::{
+    MAP_COLOUR, MAP_DEPTH, MAP_NORMAL, MAP_SURFACE, ViewMapping, oct_decode, oct_encode,
+};
 use helio_mesh_api::{
-    ImpostorMeanRow, ImpostorThumbTexel, IMPOSTOR_MAX_SLOTS, IMPOSTOR_MEAN, IMPOSTOR_MEAN_ROW_BYTES, IMPOSTOR_THUMBS,
-    IMPOSTOR_THUMB_TEXELS, IMPOSTOR_THUMB_TEXEL_BYTES,
+    IMPOSTOR_MAX_SLOTS, IMPOSTOR_MEAN, IMPOSTOR_MEAN_ROW_BYTES, IMPOSTOR_THUMB_TEXEL_BYTES,
+    IMPOSTOR_THUMB_TEXELS, IMPOSTOR_THUMBS, ImpostorMeanRow, ImpostorThumbTexel,
 };
 use helio_pass_impostor::{AtlasMap, AtlasTexels, ImpostorRuntime};
 
@@ -24,7 +26,13 @@ use crate::virtual_geometry_instances::Output;
 /// A map's coarsest stored level as RGBA8 texels, or `None` when its bytes do not match `width` x `height` x
 /// `layers`. The first layer only: the mean look has no emission.
 fn coarsest(map: &AtlasMap, width: u32, height: u32, layers: u32) -> Option<Vec<[u8; 4]>> {
-    decode_texels(map, map.levels.len().checked_sub(1)?, [width, height], layers, [0, 0, width, height])
+    decode_texels(
+        map,
+        map.levels.len().checked_sub(1)?,
+        [width, height],
+        layers,
+        [0, 0, width, height],
+    )
 }
 
 /// The mean look of an atlas: over every view, and per view of its grid (row-major by the view's cell).
@@ -72,10 +80,25 @@ impl MeanSum {
         let inv = 1.0 / self.weight;
         let f = |v: f64| (v * inv) as f32;
         ImpostorMeanRow {
-            albedo: [f(self.albedo[0]), f(self.albedo[1]), f(self.albedo[2]), (self.weight / self.texels as f64) as f32],
-            normal: [f(self.normal[0]), f(self.normal[1]), f(self.normal[2]), f(self.occlusion)],
+            albedo: [
+                f(self.albedo[0]),
+                f(self.albedo[1]),
+                f(self.albedo[2]),
+                (self.weight / self.texels as f64) as f32,
+            ],
+            normal: [
+                f(self.normal[0]),
+                f(self.normal[1]),
+                f(self.normal[2]),
+                f(self.occlusion),
+            ],
             // The surface map's transmission is stored over its scale.
-            surface: [f(self.surface[0]), f(self.surface[1]), f(self.surface[2]), f(self.surface[3]) * helio_impostor_format::TRANSMISSION_SCALE],
+            surface: [
+                f(self.surface[0]),
+                f(self.surface[1]),
+                f(self.surface[2]),
+                f(self.surface[3]) * helio_impostor_format::TRANSMISSION_SCALE,
+            ],
             views: [0; 4],
         }
     }
@@ -100,9 +123,17 @@ impl ThumbSum {
         let byte = |v: f64| (v * 255.0).round().clamp(0.0, 255.0) as u8;
         let albedo = self.albedo / self.weight;
         // Normals that cancel out leave no direction: up, as good as any.
-        let normal = oct_encode(ViewMapping::Sphere, self.normal.try_normalize().unwrap_or(DVec3::Y).as_vec3());
+        let normal = oct_encode(
+            ViewMapping::Sphere,
+            self.normal.try_normalize().unwrap_or(DVec3::Y).as_vec3(),
+        );
         ImpostorThumbTexel {
-            look: [byte(albedo.x.sqrt()), byte(albedo.y.sqrt()), byte(albedo.z.sqrt()), byte(self.weight / self.area)],
+            look: [
+                byte(albedo.x.sqrt()),
+                byte(albedo.y.sqrt()),
+                byte(albedo.z.sqrt()),
+                byte(self.weight / self.area),
+            ],
             shape: [
                 byte(f64::from(normal.x)),
                 byte(f64::from(normal.y)),
@@ -162,9 +193,14 @@ pub fn reduce_mean(texels: &AtlasTexels) -> AtlasMean {
         whole.texels += 1;
         let c = f64::from(depth[i][1]) / 255.0;
         // The normal map is on the sphere's octahedron whatever the views are laid out by.
-        let uv = Vec2::new(f32::from(normal[i][0]) / 255.0, f32::from(normal[i][1]) / 255.0);
+        let uv = Vec2::new(
+            f32::from(normal[i][0]) / 255.0,
+            f32::from(normal[i][1]) / 255.0,
+        );
         let d = oct_decode(ViewMapping::Sphere, uv);
-        let albedo = DVec3::from_array(std::array::from_fn(|k| (f64::from(colour[i][k]) / 255.0).powi(2)));
+        let albedo = DVec3::from_array(std::array::from_fn(|k| {
+            (f64::from(colour[i][k]) / 255.0).powi(2)
+        }));
         for (ty, high) in thumb_spans(y % up, up) {
             for (tx, wide) in thumb_spans(x % across, across) {
                 let sum = &mut thumbs[cell * THUMB + ty * SIDE + tx];
@@ -208,7 +244,12 @@ pub fn reduce_mean(texels: &AtlasTexels) -> AtlasMean {
     }
     let [half_width, half_height] = texels.desc.half_extent().map(half_bits);
     let mapping = u32::from(texels.desc.mapping == ViewMapping::Sphere);
-    out.whole.views = [0, grid, mapping | (half_bits(texels.desc.radius) << 16), half_width | (half_height << 16)];
+    out.whole.views = [
+        0,
+        grid,
+        mapping | (half_bits(texels.desc.radius) << 16),
+        half_width | (half_height << 16),
+    ];
     out
 }
 
@@ -285,7 +326,13 @@ impl ImpostorMeanPublisher {
         let mut output = Output::new(device, "Impostor Mean", IMPOSTOR_MEAN_ROW_BYTES);
         output.ensure(device, IMPOSTOR_MAX_SLOTS);
         let thumbs = Output::new(device, "Impostor Thumbs", IMPOSTOR_THUMB_TEXEL_BYTES);
-        Self { runtime, means, output, thumbs, seen: None }
+        Self {
+            runtime,
+            means,
+            output,
+            thumbs,
+            seen: None,
+        }
     }
 }
 
@@ -305,19 +352,28 @@ impl SceneDerivation for ImpostorMeanPublisher {
             let (rows, thumbs) = {
                 let state = self.means.state();
                 let ready = self.runtime.ready();
-                mean_rows(ready.into_iter().filter_map(|(key, slot)| state.rows.get(&key).map(|m| (slot, m.as_ref()))))
+                mean_rows(
+                    ready
+                        .into_iter()
+                        .filter_map(|(key, slot)| state.rows.get(&key).map(|m| (slot, m.as_ref()))),
+                )
             };
             self.output.ensure(ctx.device, rows.len() as u32);
-            ctx.queue.write_buffer(&self.output.buffer, 0, bytemuck::cast_slice(&rows));
+            ctx.queue
+                .write_buffer(&self.output.buffer, 0, bytemuck::cast_slice(&rows));
             self.output.content_generation += 1;
             if !thumbs.is_empty() {
                 self.thumbs.ensure(ctx.device, thumbs.len() as u32);
-                ctx.queue.write_buffer(&self.thumbs.buffer, 0, bytemuck::cast_slice(&thumbs));
+                ctx.queue
+                    .write_buffer(&self.thumbs.buffer, 0, bytemuck::cast_slice(&thumbs));
                 self.thumbs.content_generation += 1;
             }
         }
         SceneDerivationOutput {
-            buffers: vec![(IMPOSTOR_MEAN.key(), self.output.handle()), (IMPOSTOR_THUMBS.key(), self.thumbs.handle())],
+            buffers: vec![
+                (IMPOSTOR_MEAN.key(), self.output.handle()),
+                (IMPOSTOR_THUMBS.key(), self.thumbs.handle()),
+            ],
             flushed: Vec::new(),
             recorded: false,
         }
@@ -328,7 +384,7 @@ impl SceneDerivation for ImpostorMeanPublisher {
 mod tests {
     use super::*;
     use glam::Vec3;
-    use helio_impostor_format::{Impostor, ImpostorDesc, ViewMapping, MAPS};
+    use helio_impostor_format::{Impostor, ImpostorDesc, MAPS, ViewMapping};
 
     fn desc() -> ImpostorDesc {
         ImpostorDesc {
@@ -351,13 +407,17 @@ mod tests {
         let n = 16 * 16;
         let covered = |i: usize| i % 16 < 8;
         let colour = (0..n).map(|_| [181, 181, 181, 255]).collect::<Vec<_>>();
-        let depth = (0..n).map(|i| [128, if covered(i) { 255 } else { 0 }, 0, 0]).collect();
+        let depth = (0..n)
+            .map(|i| [128, if covered(i) { 255 } else { 0 }, 0, 0])
+            .collect();
         let normal = (0..n).map(|_| [128, 128, 0, 0]).collect();
         let surface = (0..n).map(|_| [255, 64, 0, 0]).collect();
         let maps: [Vec<[u8; 4]>; MAPS] = [colour, depth, normal, surface];
-        Impostor { desc: desc(), levels: vec![maps] }
+        Impostor {
+            desc: desc(),
+            levels: vec![maps],
+        }
     }
-
 
     #[test]
     fn the_mean_of_a_raw_atlas_is_over_the_covered_texels_only() {
@@ -365,16 +425,40 @@ mod tests {
         let row = mean.whole;
         // (181 / 255)^2 = 0.504
         for k in 0..3 {
-            assert!((row.albedo[k] - 0.504).abs() < 0.01, "albedo {:?}", row.albedo);
+            assert!(
+                (row.albedo[k] - 0.504).abs() < 0.01,
+                "albedo {:?}",
+                row.albedo
+            );
         }
-        assert!((row.albedo[3] - 0.5).abs() < 1e-4, "share {}", row.albedo[3]);
-        assert!((row.surface[1] - 64.0 / 255.0).abs() < 1e-4, "roughness {}", row.surface[1]);
-        assert!((row.surface[0] - 1.0).abs() < 1e-4, "spread {}", row.surface[0]);
-        assert!((row.normal[3] - 1.0).abs() < 1e-4, "occlusion {}", row.normal[3]);
+        assert!(
+            (row.albedo[3] - 0.5).abs() < 1e-4,
+            "share {}",
+            row.albedo[3]
+        );
+        assert!(
+            (row.surface[1] - 64.0 / 255.0).abs() < 1e-4,
+            "roughness {}",
+            row.surface[1]
+        );
+        assert!(
+            (row.surface[0] - 1.0).abs() < 1e-4,
+            "spread {}",
+            row.surface[0]
+        );
+        assert!(
+            (row.normal[3] - 1.0).abs() < 1e-4,
+            "occlusion {}",
+            row.normal[3]
+        );
         let len = Vec3::new(row.normal[0], row.normal[1], row.normal[2]).length();
         assert!((len - 1.0).abs() < 1e-3, "one direction everywhere: {len}");
         // A whole frame of a mesh of radius 1 reaches 1 either way: 0x3c00 is one as a half float.
-        assert_eq!(row.views, [0, 2, 0x3c00_0001, 0x3c00_3c00], "grid 2, sphere and radius, the frame's half extent");
+        assert_eq!(
+            row.views,
+            [0, 2, 0x3c00_0001, 0x3c00_3c00],
+            "grid 2, sphere and radius, the frame's half extent"
+        );
     }
 
     #[test]
@@ -382,8 +466,15 @@ mod tests {
         let mut leaf = atlas();
         leaf.desc.light_through = helio_impostor_format::LightThrough::new([1.0, 1.5, 0.25], 1.0);
         let mean = reduce_mean(&AtlasTexels::raw(&leaf));
-        assert!(mean.views.iter().all(|v| v.views == [leaf.desc.light_through.bits(), 0, 0, 0]));
-        assert_eq!(mean.whole.views, reduce_mean(&AtlasTexels::raw(&atlas())).whole.views);
+        assert!(
+            mean.views
+                .iter()
+                .all(|v| v.views == [leaf.desc.light_through.bits(), 0, 0, 0])
+        );
+        assert_eq!(
+            mean.whole.views,
+            reduce_mean(&AtlasTexels::raw(&atlas())).whole.views
+        );
     }
 
     #[test]
@@ -392,7 +483,11 @@ mod tests {
         assert_eq!(mean.views.len(), 4);
         // The left column of views (cell x 0: rows 0 and 2) is all foliage, the right one none.
         for (cell, share) in [(0, 1.0), (1, 0.0), (2, 1.0), (3, 0.0)] {
-            assert!((mean.views[cell].albedo[3] - share).abs() < 1e-4, "view {cell}: {:?}", mean.views[cell]);
+            assert!(
+                (mean.views[cell].albedo[3] - share).abs() < 1e-4,
+                "view {cell}: {:?}",
+                mean.views[cell]
+            );
         }
         assert!((mean.views[0].albedo[0] - 0.504).abs() < 0.01);
         assert_eq!(mean.views[1], ImpostorMeanRow::default());
@@ -419,14 +514,25 @@ mod tests {
         for y in 0..SIDE {
             for x in 0..SIDE {
                 let expected = match y * 8 / SIDE {
-                    0..2 => ImpostorThumbTexel { look: [181, 181, 181, 255], shape: [128, 128, 255, 128] },
-                    6..8 if x >= SIDE / 2 => ImpostorThumbTexel { look: [64, 100, 32, 255], shape: [128, 128, 200, 191] },
+                    0..2 => ImpostorThumbTexel {
+                        look: [181, 181, 181, 255],
+                        shape: [128, 128, 255, 128],
+                    },
+                    6..8 if x >= SIDE / 2 => ImpostorThumbTexel {
+                        look: [64, 100, 32, 255],
+                        shape: [128, 128, 200, 191],
+                    },
                     _ => ImpostorThumbTexel::default(),
                 };
                 assert_eq!(mean.thumbs[y * SIDE + x], expected, "texel {x}, {y}");
             }
         }
-        assert!(mean.thumbs[THUMB..2 * THUMB].iter().all(|t| *t == ImpostorThumbTexel::default()), "the empty view");
+        assert!(
+            mean.thumbs[THUMB..2 * THUMB]
+                .iter()
+                .all(|t| *t == ImpostorThumbTexel::default()),
+            "the empty view"
+        );
     }
 
     #[test]
@@ -436,13 +542,19 @@ mod tests {
             let mut held = [0.0; SIDE];
             for at in 0..frame {
                 let spans: Vec<_> = thumb_spans(at, frame).collect();
-                assert!((spans.iter().map(|s| s.1).sum::<f64>() - 1.0).abs() < 1e-6, "{at} of {frame}: {spans:?}");
+                assert!(
+                    (spans.iter().map(|s| s.1).sum::<f64>() - 1.0).abs() < 1e-6,
+                    "{at} of {frame}: {spans:?}"
+                );
                 for (t, length) in spans {
                     held[t] += length;
                 }
             }
             let share = f64::from(frame) / SIDE as f64;
-            assert!(held.iter().all(|h| (h - share).abs() < 1e-6), "{frame}: {held:?}");
+            assert!(
+                held.iter().all(|h| (h - share).abs() < 1e-6),
+                "{frame}: {held:?}"
+            );
         }
     }
 
@@ -460,13 +572,24 @@ mod tests {
         let [x, y, z, _] = mean.views[0].normal;
         assert!(Vec3::new(x, y, z).distance(along) < 0.02, "{x} {y} {z}");
         let texel = mean.thumbs[0].shape;
-        let read = oct_decode(ViewMapping::Sphere, Vec2::new(f32::from(texel[0]), f32::from(texel[1])) / 255.0);
+        let read = oct_decode(
+            ViewMapping::Sphere,
+            Vec2::new(f32::from(texel[0]), f32::from(texel[1])) / 255.0,
+        );
         assert!(read.distance(along) < 0.02, "{read}");
     }
 
     #[test]
     fn half_floats_are_the_shader_s() {
-        for (v, bits) in [(0.0, 0), (1.0, 0x3c00), (3.0, 0x4200), (0.5, 0x3800), (65504.0, 0x7bff), (1.0e9, 0x7bff), (1.0e-9, 0)] {
+        for (v, bits) in [
+            (0.0, 0),
+            (1.0, 0x3c00),
+            (3.0, 0x4200),
+            (0.5, 0x3800),
+            (65504.0, 0x7bff),
+            (1.0e9, 0x7bff),
+            (1.0e-9, 0),
+        ] {
             assert_eq!(half_bits(v), bits, "{v}");
         }
         assert_eq!(half_bits(f32::NAN), 0);
@@ -502,7 +625,13 @@ mod tests {
     #[test]
     fn the_means_follow_set_and_forget() {
         let means = ImpostorMeans::default();
-        let mean = Arc::new(AtlasMean { whole: ImpostorMeanRow { albedo: [1.0; 4], ..Default::default() }, ..Default::default() });
+        let mean = Arc::new(AtlasMean {
+            whole: ImpostorMeanRow {
+                albedo: [1.0; 4],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
         means.set(7, mean.clone());
         assert_eq!(means.state().rows.get(&7), Some(&mean));
         means.forget(7);

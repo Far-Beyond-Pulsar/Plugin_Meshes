@@ -21,6 +21,9 @@ pub fn hw_bin_for_tris(tris: u32) -> usize {
 /// Value the vis target is cleared to: "no Tier 1 geometry here".
 /// It decodes to visible-cluster index `MAX_VISIBLE_CLUSTERS - 1`, tri 127,
 /// which is therefore reserved and never a valid hit.
+///
+/// DX12 takes a clear value as floats and leaves 0 in the target instead, so a
+/// reader decides "nothing here" by the depth (`vg_resolve.wgsl`), not by the id alone.
 pub const VIS_EMPTY: u32 = 0xffff_ffff;
 
 /// Stride of one row of the scene join's `static_objects` buffer
@@ -79,14 +82,16 @@ pub struct VgRasterParams {
     /// buffer: 0 for a standalone [`SwMeta`], or the cull's
     /// `state::RANGES + phase * CULL_RANGES_PER_PHASE + BIN_SW * 2` when binding its `state`.
     pub sw_meta_word: u32,
-    /// `ImpostorSwitch::pixels` (the switch the dissolve band is measured from).
+    /// `ImpostorSwitch::size` in the frame's pixels (the switch the dissolve band is measured from).
     pub switch_pixels: f32,
     /// `ImpostorSwitch::dissolve_band`: 0 = no instance dissolves.
     pub dissolve_band: f32,
     /// The frame's number (`PassContext::frame_num`): the dissolve's dither moves with it, and the
     /// impostors of the view take the pixels the clusters leave only when both read the same one.
     pub frame: u32,
-    pub _pad: u32,
+    /// The first element of the visible list holding level fade words (the cull's
+    /// `fade_base`; 0: no level cross-fade).
+    pub fade_base: u32,
 }
 
 impl VgRasterParams {
@@ -163,10 +168,22 @@ mod tests {
     #[test]
     fn the_shaders_bounds_are_the_rust_constants() {
         let common = crate::shaders::RASTER_COMMON;
-        assert!(common.contains(&format!("const VG_SW_MAX_EXTENT: i32 = {SW_MAX_EXTENT_PX};")));
-        assert!(common.contains(&format!("const VG_SW_MAX_TILE_SPAN: u32 = {SW_MAX_TILE_SPAN}u;")));
-        assert!(common.contains(&format!("const VG_STAT_OVERSIZE_TRIS: u32 = {}u;", stat::OVERSIZE_TRIS)));
-        assert!(crate::shaders::TILE_RASTER.contains(&format!("const VG_TILE_BIN_CAP_MAX: u32 = {TILE_BIN_CAP_MAX}u;")));
-        assert!(crate::shaders::CLUSTER_PLACE.contains(&format!("const VG_PLACE_SLOTS: u32 = {}u;", helio_vg_format::CLUSTER_MAX_VERTS)));
+        assert!(common.contains(&format!(
+            "const VG_SW_MAX_EXTENT: i32 = {SW_MAX_EXTENT_PX};"
+        )));
+        assert!(common.contains(&format!(
+            "const VG_SW_MAX_TILE_SPAN: u32 = {SW_MAX_TILE_SPAN}u;"
+        )));
+        assert!(common.contains(&format!(
+            "const VG_STAT_OVERSIZE_TRIS: u32 = {}u;",
+            stat::OVERSIZE_TRIS
+        )));
+        assert!(crate::shaders::TILE_RASTER.contains(&format!(
+            "const VG_TILE_BIN_CAP_MAX: u32 = {TILE_BIN_CAP_MAX}u;"
+        )));
+        assert!(crate::shaders::CLUSTER_PLACE.contains(&format!(
+            "const VG_PLACE_SLOTS: u32 = {}u;",
+            helio_vg_format::CLUSTER_MAX_VERTS
+        )));
     }
 }

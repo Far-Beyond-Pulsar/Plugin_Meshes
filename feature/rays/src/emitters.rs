@@ -54,9 +54,8 @@ use helio_frame_api::rays::exact;
 use helio_frame_api::rays::light_samples::{
     self, BottomBuffers, BottomBuild, LightBatch, LightBatchPorts, LightPdfBatch,
     LightPdfBatchPorts, LightRecord, LightRecords, LightSampler, LightTreeNode, RecordsFrame,
-    SamplerId, BOTTOM_INFO_STRIDE, BOTTOM_NODE_ALIGN,
-    BOTTOM_RECORD_ALIGN, CHANGES_HEADER_WORDS, LIGHT_TREE_INFO, LIGHT_TREE_LEAVES,
-    LIGHT_TREE_NODES,
+    SamplerId, BOTTOM_INFO_STRIDE, BOTTOM_NODE_ALIGN, BOTTOM_RECORD_ALIGN, CHANGES_HEADER_WORDS,
+    LIGHT_TREE_INFO, LIGHT_TREE_LEAVES, LIGHT_TREE_NODES,
 };
 use helio_frame_api::rays::stream::{
     self, RayClass, SceneHit, SceneRay, SceneSurface, StreamHeader, SurfaceDetail, TracerId,
@@ -1200,10 +1199,9 @@ impl RenderPass for EmitterRecordsPass {
         let Some(payload) = self.payload.clone() else {
             return Ok(());
         };
-        let (Some(vertices), Some(indices)) = (
-            ctx.rows(self.ports.vertices),
-            ctx.rows(self.ports.indices),
-        ) else {
+        let (Some(vertices), Some(indices)) =
+            (ctx.rows(self.ports.vertices), ctx.rows(self.ports.indices))
+        else {
             return Ok(());
         };
         let (vertices, indices) = (vertices.buffer, indices.buffer);

@@ -2,7 +2,10 @@
 
 use std::collections::HashMap;
 
-use helio_vg_format::{GpuCluster, GpuClusterBounds, PageHeader, ATTR_STRIDE, CLUSTER_MAX_VERTS, POS_BLOCK_HEADER_WORDS};
+use helio_vg_format::{
+    GpuCluster, GpuClusterBounds, PageHeader, ATTR_STRIDE, CLUSTER_MAX_VERTS,
+    POS_BLOCK_HEADER_WORDS,
+};
 
 const RECORD: usize = std::mem::size_of::<GpuCluster>();
 const RECORD_WORDS: usize = RECORD / 4;
@@ -75,7 +78,9 @@ enum From {
 impl From {
     fn position(&self, axis: usize) -> i32 {
         match self {
-            Self::Edge([a, b, c]) => a.lattice[axis].wrapping_add(b.lattice[axis]).wrapping_sub(c.lattice[axis]),
+            Self::Edge([a, b, c]) => a.lattice[axis]
+                .wrapping_add(b.lattice[axis])
+                .wrapping_sub(c.lattice[axis]),
             Self::Near(v) => v.lattice[axis],
         }
     }
@@ -121,9 +126,17 @@ fn turn_frame(normal: [i32; 3], near: &Vertex) -> [[f32; 3]; 2] {
         unit([t[0] - n[0] * d, t[1] - n[1] * d, t[2] - n[2] * d])
     };
     let t = [4, 5, 6].map(|k| f32::from(near.attributes[k] as i8) / 127.0);
-    let axis = if n[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+    let axis = if n[0].abs() < 0.9 {
+        [1.0, 0.0, 0.0]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
     let u = flat(t).or_else(|| flat(axis)).unwrap_or([1.0, 0.0, 0.0]);
-    let w = [n[1] * u[2] - n[2] * u[1], n[2] * u[0] - n[0] * u[2], n[0] * u[1] - n[1] * u[0]];
+    let w = [
+        n[1] * u[2] - n[2] * u[1],
+        n[2] * u[0] - n[0] * u[2],
+        n[0] * u[1] - n[1] * u[0],
+    ];
     [u, w]
 }
 
@@ -145,14 +158,22 @@ fn turned(frame: &[[f32; 3]; 2], turn: i32) -> [i32; 3] {
 
 /// The turn nearest to `tangent` (snorm8).
 fn turn_of(frame: &[[f32; 3]; 2], tangent: [i32; 3]) -> i32 {
-    let along = |a: &[f32; 3]| tangent[0] as f32 * a[0] + tangent[1] as f32 * a[1] + tangent[2] as f32 * a[2];
+    let along = |a: &[f32; 3]| {
+        tangent[0] as f32 * a[0] + tangent[1] as f32 * a[1] + tangent[2] as f32 * a[2]
+    };
     let (x, y) = (along(&frame[0]), along(&frame[1]));
     let s = x.abs() + y.abs();
     if s < 1.0 {
         return 0;
     }
     let (x, y) = (x / s, y / s);
-    let d = if x >= 0.0 { y } else if y >= 0.0 { 2.0 - y } else { -2.0 - y };
+    let d = if x >= 0.0 {
+        y
+    } else if y >= 0.0 {
+        2.0 - y
+    } else {
+        -2.0 - y
+    };
     (d * (TURN_STEPS / 4.0)).round() as i32
 }
 
@@ -175,7 +196,10 @@ struct Edges<V> {
 
 impl<V: Copy + Default + PartialEq> Edges<V> {
     fn new() -> Self {
-        Self { ring: [[V::default(); 3]; EDGES], next: 0 }
+        Self {
+            ring: [[V::default(); 3]; EDGES],
+            next: 0,
+        }
     }
 
     fn push(&mut self, edge: [V; 3]) {
@@ -193,7 +217,9 @@ impl<V: Copy + Default + PartialEq> Edges<V> {
     fn shared(&self, t: [V; 3]) -> Option<(usize, usize)> {
         (0..self.next.min(EDGES)).find_map(|age| {
             let [a, b, _] = self.at(age);
-            (0..3).find(|&k| t[(k + 1) % 3] == b && t[(k + 2) % 3] == a).map(|k| (age, k))
+            (0..3)
+                .find(|&k| t[(k + 1) % 3] == b && t[(k + 2) % 3] == a)
+                .map(|k| (age, k))
         })
     }
 
@@ -272,7 +298,11 @@ pub fn split(page: &[u8]) -> Option<Vec<u8>> {
     let mut before = [0u32; RECORD_WORDS];
     for record in records.chunks_exact(RECORD) {
         for (k, last) in before.iter_mut().enumerate() {
-            let value = if OFFSET_WORDS.contains(&k) { 0 } else { word(record, k * 4)? };
+            let value = if OFFSET_WORDS.contains(&k) {
+                0
+            } else {
+                word(record, k * 4)?
+            };
             deltas.extend_from_slice(&value.wrapping_sub(*last).to_le_bytes());
             *last = value;
         }
@@ -299,7 +329,12 @@ pub fn split(page: &[u8]) -> Option<Vec<u8>> {
     Some(all)
 }
 
-fn split_cluster(page: &[u8], c: &GpuCluster, seen: &mut Seen, out: &mut [Vec<u8>; STREAMS]) -> Option<()> {
+fn split_cluster(
+    page: &[u8],
+    c: &GpuCluster,
+    seen: &mut Seen,
+    out: &mut [Vec<u8>; STREAMS],
+) -> Option<()> {
     let (nv, nt) = (c.vert_count() as usize, c.tri_count() as usize);
     let vertices = read_vertices(page, c, nv)?;
     let index = c.index_offset as usize;
@@ -336,12 +371,21 @@ fn split_cluster(page: &[u8], c: &GpuCluster, seen: &mut Seen, out: &mut [Vec<u8
 
 /// What the vertex at corner `k` of `t` is predicted from, `made` of the
 /// cluster's `vertices` known.
-fn predictor(vertices: &[Vertex], made: usize, shared: Option<[u8; 3]>, t: [u8; 3], k: usize) -> From {
+fn predictor(
+    vertices: &[Vertex],
+    made: usize,
+    shared: Option<[u8; 3]>,
+    t: [u8; 3],
+    k: usize,
+) -> From {
     if let Some(edge) = shared {
         return From::Edge(edge.map(|v| vertices[v as usize]));
     }
     // Its own triangle's earlier corners, else the last vertex made.
-    let near = (0..k).map(|j| t[j] as usize).find(|&v| v < made).or(made.checked_sub(1));
+    let near = (0..k)
+        .map(|j| t[j] as usize)
+        .find(|&v| v < made)
+        .or(made.checked_sub(1));
     From::Near(near.map_or_else(Vertex::default, |v| vertices[v]))
 }
 
@@ -360,19 +404,34 @@ fn split_vertex(v: &Vertex, from: From, seen: &mut Seen, out: &mut [Vec<u8>; STR
     for axis in 0..3 {
         let left = zigzag(v.lattice[axis].wrapping_sub(from.position(axis)));
         for byte in 0..3 {
-            push(Stream::Position as usize + axis * 3 + byte, (left >> (8 * byte)) as u8);
+            push(
+                Stream::Position as usize + axis * 3 + byte,
+                (left >> (8 * byte)) as u8,
+            );
         }
     }
     let snorm = |k: usize| i32::from(v.attributes[k] as i8);
     let normal = [snorm(0), snorm(1), snorm(2)];
     for k in 0..2 {
-        push(Stream::Normal as usize + k, (normal[k] - from.normal(k)) as u8);
+        push(
+            Stream::Normal as usize + k,
+            (normal[k] - from.normal(k)) as u8,
+        );
     }
     let z = normal[2].abs() - normal_z(normal[0], normal[1]);
-    push(Stream::Normal as usize + 2, ((z << 1) | i32::from(normal[2] < 0)) as u8);
+    push(
+        Stream::Normal as usize + 2,
+        ((z << 1) | i32::from(normal[2] < 0)) as u8,
+    );
     let near = from.near();
-    push(Stream::Spare as usize, v.attributes[3].wrapping_sub(near.attributes[3]));
-    push(Stream::Spare as usize + 1, v.attributes[7].wrapping_sub(near.attributes[7]));
+    push(
+        Stream::Spare as usize,
+        v.attributes[3].wrapping_sub(near.attributes[3]),
+    );
+    push(
+        Stream::Spare as usize + 1,
+        v.attributes[7].wrapping_sub(near.attributes[7]),
+    );
     let frame = turn_frame(normal, near);
     let tangent = [snorm(4), snorm(5), snorm(6)];
     let turn = turn_of(&frame, tangent);
@@ -418,14 +477,20 @@ fn read_vertices(page: &[u8], c: &GpuCluster, count: usize) -> Option<Vec<Vertex
                 lattice[axis] = anchor[axis].wrapping_add(take(bits[axis])?) as i32;
             }
             let record = attributes + v * STRIDE;
-            Some(Vertex { lattice, attributes: page.get(record..record + STRIDE)?.try_into().ok()? })
+            Some(Vertex {
+                lattice,
+                attributes: page.get(record..record + STRIDE)?.try_into().ok()?,
+            })
         })
         .collect()
 }
 
 /// `rows` (of `width` bytes) by column.
 fn planes(rows: &[u8], width: usize) -> Vec<u8> {
-    (0..width).flat_map(|k| rows.iter().skip(k).step_by(width)).copied().collect()
+    (0..width)
+        .flat_map(|k| rows.iter().skip(k).step_by(width))
+        .copied()
+        .collect()
 }
 
 /// The streams of a page, read from their starts.
@@ -457,10 +522,15 @@ pub fn join(streams: &[u8], page_bytes: usize) -> Result<Vec<u8>, String> {
     let (version, page_id, cluster_count) = (head(0)?, head(1)?, head(2)?);
     let clusters = cluster_count as usize;
     let mut at = (3 + STREAMS) * 4;
-    let mut reader = Reader { streams: [&[]; STREAMS] };
+    let mut reader = Reader {
+        streams: [&[]; STREAMS],
+    };
     for (k, stream) in reader.streams.iter_mut().enumerate() {
         let len = head(3 + k)? as usize;
-        *stream = at.checked_add(len).and_then(|end| streams.get(at..end)).ok_or_else(ended)?;
+        *stream = at
+            .checked_add(len)
+            .and_then(|end| streams.get(at..end))
+            .ok_or_else(ended)?;
         at += len;
     }
     let tables = clusters
@@ -468,7 +538,10 @@ pub fn join(streams: &[u8], page_bytes: usize) -> Result<Vec<u8>, String> {
         .and_then(|n| n.checked_add(HEADER))
         .filter(|n| *n <= page_bytes)
         .ok_or_else(ended)?;
-    let (records, bounds) = (reader.streams[Stream::Records as usize], reader.streams[Stream::Bounds as usize]);
+    let (records, bounds) = (
+        reader.streams[Stream::Records as usize],
+        reader.streams[Stream::Bounds as usize],
+    );
     if records.len() != clusters * RECORD || bounds.len() != clusters * BOUNDS {
         return Err(ended());
     }
@@ -483,7 +556,8 @@ pub fn join(streams: &[u8], page_bytes: usize) -> Result<Vec<u8>, String> {
     let mut before = [0u32; RECORD_WORDS];
     for (row, record) in cluster_records.iter_mut().enumerate() {
         for (k, last) in before.iter_mut().enumerate() {
-            let left = u32::from_le_bytes([0, 1, 2, 3].map(|b| records[(k * 4 + b) * clusters + row]));
+            let left =
+                u32::from_le_bytes([0, 1, 2, 3].map(|b| records[(k * 4 + b) * clusters + row]));
             *last = last.wrapping_add(left);
         }
         *record = bytemuck::cast(before);
@@ -532,7 +606,8 @@ pub fn join(streams: &[u8], page_bytes: usize) -> Result<Vec<u8>, String> {
         index_stream_offset: index_offset as u32,
     };
     page[..HEADER].copy_from_slice(bytemuck::bytes_of(&header));
-    page[HEADER..HEADER + clusters * RECORD].copy_from_slice(bytemuck::cast_slice(&cluster_records));
+    page[HEADER..HEADER + clusters * RECORD]
+        .copy_from_slice(bytemuck::cast_slice(&cluster_records));
     page[position_offset..attribute_offset].copy_from_slice(&positions);
     page[attribute_offset..index_offset].copy_from_slice(&attributes);
     page[index_offset..index_offset + indices.len()].copy_from_slice(&indices);
@@ -595,7 +670,11 @@ fn join_triangles(
     Ok(())
 }
 
-fn join_vertex(reader: &mut Reader<'_>, from: From, all: &mut Vec<Vertex>) -> Result<Vertex, String> {
+fn join_vertex(
+    reader: &mut Reader<'_>,
+    from: From,
+    all: &mut Vec<Vertex>,
+) -> Result<Vertex, String> {
     if reader.next(Stream::Known as usize)? != 0 {
         let back = reader.next2(Stream::ReferenceLow as usize)? as usize;
         return all
@@ -609,7 +688,8 @@ fn join_vertex(reader: &mut Reader<'_>, from: From, all: &mut Vec<Vertex>) -> Re
     for axis in 0..3 {
         let mut left = 0u32;
         for byte in 0..3 {
-            left |= u32::from(reader.next(Stream::Position as usize + axis * 3 + byte)?) << (8 * byte);
+            left |=
+                u32::from(reader.next(Stream::Position as usize + axis * 3 + byte)?) << (8 * byte);
         }
         v.lattice[axis] = from.position(axis).wrapping_add(unzigzag(left));
     }

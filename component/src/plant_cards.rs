@@ -16,8 +16,8 @@ use std::sync::{Arc, Mutex};
 
 use glam::{Vec2, Vec3};
 use helio_impostor_format::{
-    frame_basis, frame_dir, oct_decode, oct_encode, pick_frames, ViewMapping, MAP_COLOUR, MAP_DEPTH, MAP_NORMAL,
-    MAP_SURFACE, TRANSMISSION_SCALE,
+    MAP_COLOUR, MAP_DEPTH, MAP_NORMAL, MAP_SURFACE, TRANSMISSION_SCALE, ViewMapping, frame_basis,
+    frame_dir, oct_decode, oct_encode, pick_frames,
 };
 use helio_mesh_api::{CARD_TRANSMISSION_SCALE, CARD_VIEWS};
 use helio_pass_impostor::AtlasTexels;
@@ -69,7 +69,10 @@ impl Texel {
         // Where nothing is, the look is the four's plain mean: never read by a hit, but in the picture.
         let weight = |t: &Texel| if sum > 0.0 { t.coverage / sum } else { 0.25 };
         let mean = |of: &dyn Fn(&Texel) -> f32| four.iter().map(|t| of(t) * weight(t)).sum::<f32>();
-        let normal = four.iter().map(|t| t.normal * t.surface[0].max(1.0 / 255.0) * weight(t)).sum::<Vec3>();
+        let normal = four
+            .iter()
+            .map(|t| t.normal * t.surface[0].max(1.0 / 255.0) * weight(t))
+            .sum::<Vec3>();
         let mut surface: [f32; 4] = std::array::from_fn(|k| mean(&|t| t.surface[k]));
         // The mean normal's length is the spread of the normals under it.
         surface[0] = normal.length();
@@ -86,13 +89,30 @@ impl Texel {
         let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
         let [r, g, b, occlusion] = self.colour;
         // The octahedron about the viewer's axis (z here, the map's y).
-        let oct = oct_encode(ViewMapping::Sphere, Vec3::new(self.normal.x, self.normal.z, self.normal.y));
+        let oct = oct_encode(
+            ViewMapping::Sphere,
+            Vec3::new(self.normal.x, self.normal.z, self.normal.y),
+        );
         // What covers anything still stops some rays.
-        let coverage = if self.coverage > 0.0 { byte(self.coverage).max(1) } else { 0 };
+        let coverage = if self.coverage > 0.0 {
+            byte(self.coverage).max(1)
+        } else {
+            0
+        };
         let [spread, roughness, metallic, transmission] = self.surface;
         [
-            u32::from_le_bytes([byte(r.max(0.0).sqrt()), byte(g.max(0.0).sqrt()), byte(b.max(0.0).sqrt()), coverage]),
-            u32::from_le_bytes([byte(oct.x), byte(oct.y), byte(roughness), byte(transmission)]),
+            u32::from_le_bytes([
+                byte(r.max(0.0).sqrt()),
+                byte(g.max(0.0).sqrt()),
+                byte(b.max(0.0).sqrt()),
+                coverage,
+            ]),
+            u32::from_le_bytes([
+                byte(oct.x),
+                byte(oct.y),
+                byte(roughness),
+                byte(transmission),
+            ]),
             u32::from_le_bytes([byte(occlusion), byte(spread), byte(metallic), 0]),
         ]
     }
@@ -117,10 +137,18 @@ fn picture(texels: &AtlasTexels, cell: [u32; 2], level: u32) -> Option<Vec<Texel
         )?;
         Some((read, at - level, width as usize))
     };
-    let maps = [map(MAP_COLOUR)?, map(MAP_DEPTH)?, map(MAP_NORMAL)?, map(MAP_SURFACE)?];
+    let maps = [
+        map(MAP_COLOUR)?,
+        map(MAP_DEPTH)?,
+        map(MAP_NORMAL)?,
+        map(MAP_SURFACE)?,
+    ];
     let direction = frame_dir(desc.mapping, cell, desc.grid);
     let (right, up) = frame_basis(direction);
-    let (width, height) = ((desc.frame[0] >> level) as usize, (desc.frame[1] >> level) as usize);
+    let (width, height) = (
+        (desc.frame[0] >> level) as usize,
+        (desc.frame[1] >> level) as usize,
+    );
     let unorm = |v: u8| f32::from(v) / 255.0;
     Some(
         (0..width * height)
@@ -129,7 +157,10 @@ fn picture(texels: &AtlasTexels, cell: [u32; 2], level: u32) -> Option<Vec<Texel
                     let (read, shift, across) = &maps[m];
                     read[((i / width) >> shift) * across + ((i % width) >> shift)]
                 });
-                let n = oct_decode(ViewMapping::Sphere, Vec2::new(unorm(normal[0]), unorm(normal[1])));
+                let n = oct_decode(
+                    ViewMapping::Sphere,
+                    Vec2::new(unorm(normal[0]), unorm(normal[1])),
+                );
                 Texel {
                     coverage: unorm(depth[1]),
                     colour: [
@@ -139,7 +170,12 @@ fn picture(texels: &AtlasTexels, cell: [u32; 2], level: u32) -> Option<Vec<Texel
                         unorm(colour[3]),
                     ],
                     normal: Vec3::new(n.dot(right), n.dot(up), n.dot(direction)),
-                    surface: [unorm(surface[0]), unorm(surface[1]), unorm(surface[2]), unorm(surface[3])],
+                    surface: [
+                        unorm(surface[0]),
+                        unorm(surface[1]),
+                        unorm(surface[2]),
+                        unorm(surface[3]),
+                    ],
                     depth: unorm(depth[0]) * 2.0 - 1.0,
                 }
             })
@@ -157,7 +193,13 @@ fn enclosing(points: &[Vec2]) -> [Vec2; 3] {
     let sides: Vec<(Vec2, f32)> = (0..FIT_DIRECTIONS)
         .map(|i| {
             let normal = Vec2::from_angle(i as f32 * std::f32::consts::TAU / FIT_DIRECTIONS as f32);
-            (normal, points.iter().map(|p| p.dot(normal)).fold(f32::NEG_INFINITY, f32::max))
+            (
+                normal,
+                points
+                    .iter()
+                    .map(|p| p.dot(normal))
+                    .fold(f32::NEG_INFINITY, f32::max),
+            )
         })
         .collect();
     let mut best = ([first; 3], f32::INFINITY);
@@ -190,8 +232,14 @@ pub fn plant_card(texels: &AtlasTexels) -> Option<PlantCard> {
     if desc.grid < 2 {
         return None;
     }
-    let last = texels.maps.iter().map(|m| (m.first_level + m.levels.len() as u32).saturating_sub(1)).min()?;
-    let level = (0..=last).find(|l| desc.frame.iter().all(|side| side >> l <= SIDE_MOST)).unwrap_or(last);
+    let last = texels
+        .maps
+        .iter()
+        .map(|m| (m.first_level + m.levels.len() as u32).saturating_sub(1))
+        .min()?;
+    let level = (0..=last)
+        .find(|l| desc.frame.iter().all(|side| side >> l <= SIDE_MOST))
+        .unwrap_or(last);
     let [width, height] = desc.frame.map(|side| side >> level);
     let [half_width, half_height] = desc.half_extent();
     let mut triangles = [[(Vec3::ZERO, Vec2::ZERO); 3]; CARD_VIEWS];
@@ -220,13 +268,19 @@ pub fn plant_card(texels: &AtlasTexels) -> Option<PlantCard> {
         let (right, up) = frame_basis(direction);
         let middle = desc.center + direction * (depth / sum.max(1e-6) * desc.radius);
         let place = |uv: Vec2| {
-            middle + right * ((uv.x * 2.0 - 1.0) * half_width) + up * ((uv.y * 2.0 - 1.0) * half_height)
+            middle
+                + right * ((uv.x * 2.0 - 1.0) * half_width)
+                + up * ((uv.y * 2.0 - 1.0) * half_height)
         };
         let around = enclosing(&points);
         taken += (around[1] - around[0]).perp_dot(around[2] - around[0]) * 0.5;
         *triangle = around.map(|uv| (place(uv), uv));
         if direction.y.abs() < 0.5 {
-            let across = |p: &Vec2| (place(*p) - direction * direction.dot(place(*p))).with_y(0.0).length();
+            let across = |p: &Vec2| {
+                (place(*p) - direction * direction.dot(place(*p)))
+                    .with_y(0.0)
+                    .length()
+            };
             reach = reach.max(points.iter().map(across).fold(0.0, f32::max));
         }
         views.push(texels);
@@ -247,19 +301,32 @@ pub fn plant_card(texels: &AtlasTexels) -> Option<PlantCard> {
                 (0..size[0] * size[1])
                     .map(|i| {
                         let (x, y) = (2 * (i % size[0]), 2 * (i / size[0]));
-                        Texel::over([(0, 0), (1, 0), (0, 1), (1, 1)].map(|(dx, dy)| texels[((y + dy) * w + x + dx) as usize]))
+                        Texel::over(
+                            [(0, 0), (1, 0), (0, 1), (1, 1)]
+                                .map(|(dx, dy)| texels[((y + dy) * w + x + dx) as usize]),
+                        )
                     })
                     .collect()
             })
             .collect();
         levels.push((size, coarser));
     }
-    let mut words = vec![width, height, levels.len() as u32, (covered / taken).min(1.0).to_bits(), desc.light_through.bits()];
+    let mut words = vec![
+        width,
+        height,
+        levels.len() as u32,
+        (covered / taken).min(1.0).to_bits(),
+        desc.light_through.bits(),
+    ];
     debug_assert_eq!(words.len(), helio_mesh_api::CARD_HEADER_WORDS);
     for (_, views) in &levels {
         words.extend(views.iter().flatten().flat_map(Texel::words));
     }
-    Some(PlantCard { words, triangles, reach })
+    Some(PlantCard {
+        words,
+        triangles,
+        reach,
+    })
 }
 
 /// The cards of the resident atlases by content key: set when an atlas becomes resident, forgotten when it
@@ -275,7 +342,9 @@ struct Held {
 
 impl PlantCards {
     fn held(&self) -> std::sync::MutexGuard<'_, Held> {
-        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// The card of the atlas of `content` (`None`: it shows nothing).
@@ -333,14 +402,20 @@ mod tests {
         let mut maps: [Vec<[u8; 4]>; MAPS] = std::array::from_fn(|_| Vec::new());
         for i in 0..(grid * SIDE).pow(2) {
             let (x, y) = (i % (grid * SIDE), i / (grid * SIDE));
-            let normal = oct_encode(ViewMapping::Sphere, frame_dir(desc.mapping, [x / SIDE, y / SIDE], grid));
+            let normal = oct_encode(
+                ViewMapping::Sphere,
+                frame_dir(desc.mapping, [x / SIDE, y / SIDE], grid),
+            );
             let byte = |v: f32| (v * 255.0).round() as u8;
             maps[MAP_COLOUR].push([128, 255, 64, 200]);
             maps[MAP_DEPTH].push([191, if covered(x % SIDE, y % SIDE) { 255 } else { 0 }, 0, 0]);
             maps[MAP_NORMAL].push([byte(normal.x), byte(normal.y), 0, 0]);
             maps[MAP_SURFACE].push([255, 100, 10, 50]);
         }
-        Impostor { desc, levels: vec![maps] }
+        Impostor {
+            desc,
+            levels: vec![maps],
+        }
     }
 
     /// The bytes of texel `at` of view `view` at level `level`.
@@ -351,31 +426,48 @@ mod tests {
             first += (side * side) as usize * CARD_VIEWS * helio_mesh_api::CARD_TEXEL_WORDS;
             side /= 2;
         }
-        let i = first + ((view as u32 * side * side + at[1] * side + at[0]) as usize) * helio_mesh_api::CARD_TEXEL_WORDS;
+        let i = first
+            + ((view as u32 * side * side + at[1] * side + at[0]) as usize)
+                * helio_mesh_api::CARD_TEXEL_WORDS;
         [0, 1, 2].map(|k| card.words[i + k].to_le_bytes())
     }
 
     #[test]
     fn a_card_holds_each_view_down_to_a_texel() {
         // The lower left quarter of every frame.
-        let card = plant_card(&AtlasTexels::raw(&atlas(|x, y| x < 8 && y < 8))).expect("it shows something");
+        let card = plant_card(&AtlasTexels::raw(&atlas(|x, y| x < 8 && y < 8)))
+            .expect("it shows something");
         assert_eq!(card.words[..3], [SIDE, SIDE, 5]);
         let through = helio_impostor_format::LightThrough::new([1.0, 1.5, 0.25], 0.5);
         assert_eq!(card.words[4], through.bits());
         let texels: usize = [16, 8, 4, 2, 1].iter().map(|side| side * side).sum();
-        assert_eq!(card.words.len(), helio_mesh_api::CARD_HEADER_WORDS + texels * CARD_VIEWS * helio_mesh_api::CARD_TEXEL_WORDS);
+        assert_eq!(
+            card.words.len(),
+            helio_mesh_api::CARD_HEADER_WORDS
+                + texels * CARD_VIEWS * helio_mesh_api::CARD_TEXEL_WORDS
+        );
         for view in 0..CARD_VIEWS {
             let [colour, shape, rest] = texel(&card, 0, view, [3, 5]);
             assert_eq!(colour, [128, 255, 64, 255], "the atlas's colour, covered");
             // Towards the viewer is the octahedron's middle, to the maps' eight bits.
-            assert!(shape[..2].iter().all(|v| v.abs_diff(128) <= 2), "view {view}: {shape:?}");
+            assert!(
+                shape[..2].iter().all(|v| v.abs_diff(128) <= 2),
+                "view {view}: {shape:?}"
+            );
             assert_eq!(shape[2..], [100, 50]);
-            assert!(rest[1] >= 254 && rest[0] == 200 && rest[2] == 10, "{rest:?}");
+            assert!(
+                rest[1] >= 254 && rest[0] == 200 && rest[2] == 10,
+                "{rest:?}"
+            );
             assert_eq!(texel(&card, 0, view, [8, 5])[0][3], 0, "nothing beside it");
             // Coarser, what covers and what does not keep apart, then a quarter covers the whole.
             assert_eq!(texel(&card, 3, view, [0, 0])[0], [128, 255, 64, 255]);
             assert_eq!(texel(&card, 3, view, [1, 0])[0][3], 0);
-            assert_eq!(texel(&card, 4, view, [0, 0])[0], [128, 255, 64, 64], "the look of what covers, a quarter of it");
+            assert_eq!(
+                texel(&card, 4, view, [0, 0])[0],
+                [128, 255, 64, 64],
+                "the look of what covers, a quarter of it"
+            );
         }
     }
 
@@ -395,15 +487,24 @@ mod tests {
             for corner in [(4, 0), (12, 0), (4, 12), (12, 12)] {
                 let p = Vec2::new(corner.0 as f32, corner.1 as f32) / SIDE as f32;
                 for (from, to) in [(a, b), (b, c), (c, a)] {
-                    assert!((to - from).perp_dot(p - from) > -1e-4, "view {view}: {p} is outside");
+                    assert!(
+                        (to - from).perp_dot(p - from) > -1e-4,
+                        "view {view}: {p} is outside"
+                    );
                 }
             }
             // In the view's plane, half a radius towards its viewer, seen counter-clockwise from there.
             let [a, b, c] = triangle.map(|(at, _)| at);
             let normal = (b - a).cross(c - a).normalize();
-            assert!(normal.dot(DIRECTIONS[view]) > 0.9, "view {view} faces {normal}");
+            assert!(
+                normal.dot(DIRECTIONS[view]) > 0.9,
+                "view {view} faces {normal}"
+            );
             let depth = normal.dot(a - Vec3::new(0.0, 2.0, 0.0));
-            assert!((depth - (191.0 / 255.0 * 2.0 - 1.0) * 2.0).abs() < 1e-3, "view {view}: {depth}");
+            assert!(
+                (depth - (191.0 / 255.0 * 2.0 - 1.0) * 2.0).abs() < 1e-3,
+                "view {view}: {depth}"
+            );
         }
         // Its texels lie a metre either side of the axis, and the picture's plane a metre before it.
         assert!((1.0..2.0).contains(&card.reach), "{}", card.reach);

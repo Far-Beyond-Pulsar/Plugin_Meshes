@@ -58,7 +58,8 @@ impl Head {
         if size != head.clusters_at() + head.clusters {
             return Err("its length does not match its header".into());
         }
-        file.seek(SeekFrom::Start((head.meta_at()) as u64)).map_err(e)?;
+        file.seek(SeekFrom::Start((head.meta_at()) as u64))
+            .map_err(e)?;
         let mut meta = vec![0u8; head.meta];
         file.read_exact(&mut meta).map_err(e)?;
         let meta: serde_json::Value = serde_json::from_slice(&meta).map_err(|e| e.to_string())?;
@@ -127,7 +128,8 @@ impl Head {
             return Err("it has no texture coordinates: the editor has to prepare it".into());
         }
         let mut indices = vec![0u32; self.indices / 3 * 3];
-        file.read_exact(bytemuck::cast_slice_mut(&mut indices)).map_err(e)?;
+        file.read_exact(bytemuck::cast_slice_mut(&mut indices))
+            .map_err(e)?;
         let mut materials = vec![0u32; self.indices / 3];
         for (section, &(first, count)) in self.sections.iter().enumerate() {
             let to = ((first / 3) + count / 3).min(materials.len());
@@ -135,7 +137,12 @@ impl Head {
                 tris.fill(section as u32);
             }
         }
-        Ok(Mesh { positions, attributes, indices, materials })
+        Ok(Mesh {
+            positions,
+            attributes,
+            indices,
+            materials,
+        })
     }
 
     /// Replaces the file by itself with `clusters` as its cluster data.

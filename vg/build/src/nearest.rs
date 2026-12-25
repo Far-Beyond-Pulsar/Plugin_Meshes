@@ -98,7 +98,10 @@ pub(crate) struct Near {
 }
 
 impl Near {
-    pub const NONE: Self = Self { dist: f32::INFINITY, tri: u32::MAX };
+    pub const NONE: Self = Self {
+        dist: f32::INFINITY,
+        tri: u32::MAX,
+    };
 }
 
 /// What queries reuse between calls.
@@ -146,7 +149,10 @@ impl TriSet {
         let extent = (0..3).map(|k| hi[k] - lo[k]).fold(0.0f32, f32::max);
         let frame = (lo, if extent > 0.0 { 1.0 / extent } else { 1.0 });
         let code = |(i, t): (usize, &[V3; 3])| {
-            (morton3(scale(add(add(t[0], t[1]), t[2]), 1.0 / 3.0), frame), i as u32)
+            (
+                morton3(scale(add(add(t[0], t[1]), t[2]), 1.0 / 3.0), frame),
+                i as u32,
+            )
         };
         let mut order: Vec<(u64, u32)>;
         if tris.len() >= PARALLEL {
@@ -193,7 +199,15 @@ impl TriSet {
             levels.push(std::mem::replace(&mut level, up));
         }
         levels.push(level);
-        Self { tris, sorted, levels, reach, lo, cell, dims }
+        Self {
+            tris,
+            sorted,
+            levels,
+            reach,
+            lo,
+            cell,
+            dims,
+        }
     }
 
     /// `d` with room for what rounding may have added to it.
@@ -266,7 +280,9 @@ impl TriSet {
         let c = self.cell_of(p);
         let (lo, hi) = bounds(&self.tris[i as usize]);
         let (a, b) = (self.cell_of(lo), self.cell_of(hi));
-        let shell = (0..3).map(|k| (a[k] - c[k]).max(c[k] - b[k])).fold(0, i32::max);
+        let shell = (0..3)
+            .map(|k| (a[k] - c[k]).max(c[k] - b[k]))
+            .fold(0, i32::max);
         let first = |k: usize| a[k].max(c[k] - shell);
         ([shell, first(2), first(1), first(0)], i)
     }
@@ -320,13 +336,28 @@ impl TriSet {
     /// Triangles that may be the nearest of some point of triangle `t`, none
     /// of whose points is farther than `reach` from the set; false when there
     /// are more than `most`.
-    pub fn around(&self, t: &[V3; 3], reach: f32, most: usize, stack: &mut Stack, out: &mut Vec<u32>) -> bool {
+    pub fn around(
+        &self,
+        t: &[V3; 3],
+        reach: f32,
+        most: usize,
+        stack: &mut Stack,
+        out: &mut Vec<u32>,
+    ) -> bool {
         out.clear();
         let (lo, hi) = bounds(t);
         let limit = self.loose(reach);
         self.visit(lo, hi, limit, stack, |leaf| {
-            out.extend(leaf.iter().filter(|(s, _)| apart2(s, lo, hi) <= limit * limit).map(|x| x.1));
-            if out.len() > most { -1.0 } else { limit }
+            out.extend(
+                leaf.iter()
+                    .filter(|(s, _)| apart2(s, lo, hi) <= limit * limit)
+                    .map(|x| x.1),
+            );
+            if out.len() > most {
+                -1.0
+            } else {
+                limit
+            }
         });
         out.len() <= most
     }
@@ -339,9 +370,7 @@ mod tests {
     /// A bumpy grid (flat with `height` 0) of `2 n n` triangles, whose
     /// vertices tie exactly for many points.
     fn grid(n: usize, height: f32) -> Vec<[V3; 3]> {
-        let p = |x: usize, y: usize| {
-            [x as f32, y as f32, height * ((x * 7 + y * 13) % 5) as f32]
-        };
+        let p = |x: usize, y: usize| [x as f32, y as f32, height * ((x * 7 + y * 13) % 5) as f32];
         (0..n * n)
             .flat_map(|i| {
                 let (x, y) = (i % n, i / n);
@@ -372,11 +401,17 @@ mod tests {
                     .fold(Near::NONE, |best, (i, t)| set.nearer(p, t, i as u32, best));
                 for hint in [u32::MAX, i % 1058] {
                     let found = set.nearest(p, hint, &mut stack);
-                    assert_eq!((found.dist, found.tri), (all.dist, all.tri), "{p:?} hint {hint}");
+                    assert_eq!(
+                        (found.dist, found.tri),
+                        (all.dist, all.tri),
+                        "{p:?} hint {hint}"
+                    );
                 }
                 set.within(p, 1.5, &mut stack, &mut ids);
                 let near = |t: &[V3; 3]| point_tri_dist2(p, t[0], t[1], t[2]) <= 1.5 * 1.5;
-                assert!((0..set.tris.len() as u32).filter(|&i| near(&set.tris[i as usize])).eq(ids.iter().copied()));
+                assert!((0..set.tris.len() as u32)
+                    .filter(|&i| near(&set.tris[i as usize]))
+                    .eq(ids.iter().copied()));
             }
         }
     }

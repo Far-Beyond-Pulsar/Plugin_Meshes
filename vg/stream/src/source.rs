@@ -110,13 +110,20 @@ impl VgeoBytes {
         file.read_exact(&mut head)
             .map_err(|_| "vgeo: truncated header".to_string())?;
         let header: VgeoHeader = bytemuck::pod_read_unaligned(&head);
-        let storage = Storage::File { file: std::sync::Mutex::new(file), len };
+        let storage = Storage::File {
+            file: std::sync::Mutex::new(file),
+            len,
+        };
         Self::over(storage, header, len)
     }
 
     fn over(storage: Storage, header: VgeoHeader, len: u64) -> Result<Self, String> {
         Self::validate(&header, len)?;
-        let mut source = Self { storage, header, page_dir: Vec::new() };
+        let mut source = Self {
+            storage,
+            header,
+            page_dir: Vec::new(),
+        };
         let bytes = header.asset.page_count as usize * std::mem::size_of::<PageDirEntry>();
         source.page_dir =
             bytemuck::pod_collect_to_vec(&source.slice(header.page_dir_offset as usize, bytes)?);
@@ -197,12 +204,16 @@ impl VgeoSource for VgeoBytes {
     fn hierarchy(&self) -> Result<Vec<GpuHierarchyNode>, String> {
         let off = self.header.hierarchy_offset as usize;
         let n = self.header.asset.node_count as usize;
-        Ok(bytemuck::pod_collect_to_vec(&self.slice(off, n * NODE_BYTES)?))
+        Ok(bytemuck::pod_collect_to_vec(
+            &self.slice(off, n * NODE_BYTES)?,
+        ))
     }
     fn group_refs(&self) -> Result<Vec<GpuGroupRef>, String> {
         let off = self.header.group_refs_offset as usize;
         let n = self.header.asset.group_count as usize;
-        Ok(bytemuck::pod_collect_to_vec(&self.slice(off, n * GROUP_REF_BYTES)?))
+        Ok(bytemuck::pod_collect_to_vec(
+            &self.slice(off, n * GROUP_REF_BYTES)?,
+        ))
     }
     fn quant(&self) -> GpuAssetQuant {
         let o = VGEO_META_OFFSET;

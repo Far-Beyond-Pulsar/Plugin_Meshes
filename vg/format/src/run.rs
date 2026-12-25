@@ -239,13 +239,26 @@ impl VgRun {
     /// chains): they carry remaps, their surfaces are tagged and every pixel
     /// is clipped to its chain.
     pub const fn chained(&self) -> bool {
-        matches!(self.instances, VgInstanceSource::Registry { remaps: Some(_), .. })
+        matches!(
+            self.instances,
+            VgInstanceSource::Registry {
+                remaps: Some(_),
+                ..
+            }
+        )
     }
 
     /// The keys of a registry run's instances, their object rows and their count.
-    pub const fn registry_keys(&self) -> Option<(&'static str, &'static str, Option<&'static str>)> {
+    pub const fn registry_keys(
+        &self,
+    ) -> Option<(&'static str, &'static str, Option<&'static str>)> {
         match self.instances {
-            VgInstanceSource::Registry { instances, objects, count, .. } => Some((instances, objects, count)),
+            VgInstanceSource::Registry {
+                instances,
+                objects,
+                count,
+                ..
+            } => Some((instances, objects, count)),
             VgInstanceSource::Scene { .. } => None,
         }
     }
@@ -307,7 +320,9 @@ impl std::fmt::Debug for VgRunGate {
 
 impl VgRunGate {
     pub fn set(&self, open: bool) {
-        self.0.open.store(open, std::sync::atomic::Ordering::Release);
+        self.0
+            .open
+            .store(open, std::sync::atomic::Ordering::Release);
     }
 
     pub fn is_open(&self) -> bool {
@@ -378,8 +393,15 @@ mod tests {
             keys.extend([tree.nodes, tree.header, tree.items]);
         }
         match r.instances {
-            VgInstanceSource::Scene { published: p } => keys.extend([p.instances, p.objects, p.composed_parts, p.count]),
-            VgInstanceSource::Registry { instances, objects, remaps, count } => {
+            VgInstanceSource::Scene { published: p } => {
+                keys.extend([p.instances, p.objects, p.composed_parts, p.count])
+            }
+            VgInstanceSource::Registry {
+                instances,
+                objects,
+                remaps,
+                count,
+            } => {
                 keys.extend([instances, objects].into_iter().chain(remaps).chain(count));
             }
         }
@@ -399,9 +421,27 @@ mod tests {
         }
     }
 
+    /// Portals do not draw composed plants (Plugin_Meshes#54; Pulsar-Native's
+    /// `.agents/CLADE_PLAN.md`, "Portals (not built)"): composed instances are published rows
+    /// with composed parts, and the run drawn through chains binds neither.
+    #[test]
+    fn composed_instances_are_not_drawn_through_portals() {
+        assert!(VgRun::SECONDARY.chained() && VgRun::SECONDARY.published().is_none());
+        assert!(keys(&VgRun::SECONDARY)
+            .iter()
+            .all(|key| !key.contains("composed")));
+        assert!(keys(&VgRun::DIRECT)
+            .iter()
+            .any(|key| key.contains("composed")));
+    }
+
     #[test]
     fn only_the_frame_s_run_draws_the_published_rows() {
-        assert!(!VgRun::DIRECT.registry() && !VgRun::DIRECT.chained() && VgRun::DIRECT.published().is_some());
+        assert!(
+            !VgRun::DIRECT.registry()
+                && !VgRun::DIRECT.chained()
+                && VgRun::DIRECT.published().is_some()
+        );
         assert!(VgRun::DIRECT.tree.is_some() && !VgRun::DIRECT.builds_hiz_early);
         assert!(VgRun::SECONDARY.registry() && VgRun::SECONDARY.chained());
         assert!(VgRun::SETS.registry() && !VgRun::SETS.chained());
