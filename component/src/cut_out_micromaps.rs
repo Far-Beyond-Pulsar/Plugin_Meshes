@@ -22,10 +22,13 @@ use pulsar_scenedb::{DerivedRequest, Prefetch, Residency, SharedSlice};
 /// The derived-data kind of a section's [`CutOutOpacity`].
 const KIND: &str = "cut_out_micromaps";
 const VERSION: u32 = 1;
-/// How finely triangles are divided.
+/// How finely triangles are divided. Parts of a texel cost no more memory than
+/// larger ones on real plants, whose triangles are small; six levels are most
+/// of what a large card gains and hold its triangle to 1 KB
+/// (`cut_out_cost.rs` in feature/rays measures both).
 const DETAIL: CutOutDetail = CutOutDetail {
-    most_levels: 5,
-    part_texels: 4.0,
+    most_levels: 6,
+    part_texels: 1.0,
 };
 
 /// What decides a cut-out section's parts, on any scene of the device: the

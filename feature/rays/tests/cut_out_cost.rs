@@ -709,8 +709,8 @@ fn leaves_with_micromaps_stop_the_rays_their_alpha_does() {
         .collect();
     let opacity = tree
         .opacity(CutOutDetail {
-            most_levels: 5,
-            part_texels: 4.0,
+            most_levels: 6,
+            part_texels: 1.0,
         })
         .unwrap();
     assert!(opacity.decided > 0.5, "{}", opacity.decided);
