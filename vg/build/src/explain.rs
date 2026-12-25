@@ -17,7 +17,10 @@ fn unshared_corners(mesh: &MeshInput) -> usize {
         uses[v as usize] += 1;
         *places.entry(place(v)).or_default() += 1;
     }
-    let alone = mesh.indices.iter().filter(|&&v| uses[v as usize] == 1 && places[&place(v)] > 1);
+    let alone = mesh
+        .indices
+        .iter()
+        .filter(|&&v| uses[v as usize] == 1 && places[&place(v)] > 1);
     alone.count() * 100 / mesh.indices.len().max(1)
 }
 
@@ -79,6 +82,7 @@ mod tests {
         assert!(unshared_corners(&apart) >= LOOSE);
         assert!(explain(&error, &apart).contains("shared vertices"));
         assert!(explain(&error, &shared).contains("Split it"));
-        assert!(explain(&error, &shared).starts_with("RootTooLarge: its simplest version still takes 40 pages"));
+        assert!(explain(&error, &shared)
+            .starts_with("RootTooLarge: its simplest version still takes 40 pages"));
     }
 }

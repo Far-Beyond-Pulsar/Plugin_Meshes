@@ -43,7 +43,11 @@ pub struct Acceptance {
 
 impl Acceptance {
     /// Quality first: the gate's floor rule itself.
-    pub const DEFAULT: Self = Self { pixel_error: crate::cook::DEFAULT_PIXEL_ERROR, iou_slack: 0.0, max_grow: 0.0 };
+    pub const DEFAULT: Self = Self {
+        pixel_error: crate::cook::DEFAULT_PIXEL_ERROR,
+        iou_slack: 0.0,
+        max_grow: 0.0,
+    };
 }
 
 /// Largest pixel grid across the piece the measure uses (a level first chosen with the piece
@@ -70,7 +74,11 @@ pub fn directions() -> Vec<V3> {
 }
 
 fn cross(a: V3, b: V3) -> V3 {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
 }
 fn dot(a: V3, b: V3) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
@@ -82,7 +90,11 @@ fn norm(a: V3) -> V3 {
 
 /// An orthographic image basis (u, v) for looking along `d`.
 pub(crate) fn basis(d: V3) -> (V3, V3) {
-    let up = if d[1].abs() > 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+    let up = if d[1].abs() > 0.9 {
+        [1.0, 0.0, 0.0]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
     let u = norm(cross(up, d));
     (u, cross(d, u))
 }
@@ -90,32 +102,69 @@ pub(crate) fn basis(d: V3) -> (V3, V3) {
 /// Fractional coverage of triangles projected on (u, v): a grid of `nx x ny` pixels of `px`
 /// units from (`u0`, `v0`), each sampled at `k x k` points, offset by (`du`, `dv`) units.
 #[allow(clippy::too_many_arguments)] // one raster's frame: origin, grid, samples, offset
-fn coverage(tris: &[[[f32; 2]; 3]], u0: f32, v0: f32, px: f32, nx: usize, ny: usize, k: usize, du: f32, dv: f32) -> Vec<f32> {
+fn coverage(
+    tris: &[[[f32; 2]; 3]],
+    u0: f32,
+    v0: f32,
+    px: f32,
+    nx: usize,
+    ny: usize,
+    k: usize,
+    du: f32,
+    dv: f32,
+) -> Vec<f32> {
     let (fx, fy) = (nx * k, ny * k);
     let cell = px / k as f32;
     let mut hit = vec![false; fx * fy];
     for t in tris {
         // Sample (i + 0.5) * cell + u0 + du: sample space s = (u - u0 - du) / cell - 0.5.
-        let p: [[f32; 2]; 3] = t.map(|q| [(q[0] - u0 - du) / cell - 0.5, (q[1] - v0 - dv) / cell - 0.5]);
-        let area = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[1][1] - p[0][1]) * (p[2][0] - p[0][0]);
+        let p: [[f32; 2]; 3] =
+            t.map(|q| [(q[0] - u0 - du) / cell - 0.5, (q[1] - v0 - dv) / cell - 0.5]);
+        let area =
+            (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[1][1] - p[0][1]) * (p[2][0] - p[0][0]);
         if area == 0.0 {
             continue;
         }
         let s = area.signum();
-        let x0 = p.iter().map(|q| q[0]).fold(f32::MAX, f32::min).ceil().max(0.0) as usize;
-        let x1 = p.iter().map(|q| q[0]).fold(f32::MIN, f32::max).floor().min(fx as f32 - 1.0);
-        let y0 = p.iter().map(|q| q[1]).fold(f32::MAX, f32::min).ceil().max(0.0) as usize;
-        let y1 = p.iter().map(|q| q[1]).fold(f32::MIN, f32::max).floor().min(fy as f32 - 1.0);
+        let x0 = p
+            .iter()
+            .map(|q| q[0])
+            .fold(f32::MAX, f32::min)
+            .ceil()
+            .max(0.0) as usize;
+        let x1 = p
+            .iter()
+            .map(|q| q[0])
+            .fold(f32::MIN, f32::max)
+            .floor()
+            .min(fx as f32 - 1.0);
+        let y0 = p
+            .iter()
+            .map(|q| q[1])
+            .fold(f32::MAX, f32::min)
+            .ceil()
+            .max(0.0) as usize;
+        let y1 = p
+            .iter()
+            .map(|q| q[1])
+            .fold(f32::MIN, f32::max)
+            .floor()
+            .min(fy as f32 - 1.0);
         if x1 < 0.0 || y1 < 0.0 {
             continue;
         }
         let (x1, y1) = (x1 as usize, y1 as usize);
-        let edge = |a: [f32; 2], b: [f32; 2], x: f32, y: f32| s * ((b[0] - a[0]) * (y - a[1]) - (b[1] - a[1]) * (x - a[0]));
+        let edge = |a: [f32; 2], b: [f32; 2], x: f32, y: f32| {
+            s * ((b[0] - a[0]) * (y - a[1]) - (b[1] - a[1]) * (x - a[0]))
+        };
         for y in y0..=y1 {
             let row = y * fx;
             for x in x0..=x1 {
                 let (xf, yf) = (x as f32, y as f32);
-                if edge(p[0], p[1], xf, yf) >= 0.0 && edge(p[1], p[2], xf, yf) >= 0.0 && edge(p[2], p[0], xf, yf) >= 0.0 {
+                if edge(p[0], p[1], xf, yf) >= 0.0
+                    && edge(p[1], p[2], xf, yf) >= 0.0
+                    && edge(p[2], p[0], xf, yf) >= 0.0
+                {
                     hit[row + x] = true;
                 }
             }
@@ -173,13 +222,25 @@ impl Coverage {
 
 /// `level` (its triangles over its drawn positions) against `l0` (L0's triangles over the
 /// piece's positions) at pixel size `px`, with fine cells no larger than `thin / 4`.
-pub fn measure(l0_pos: &[V3], l0: &[[u32; 3]], pos: &[V3], level: &[[u32; 3]], px: f32, thin: f32) -> Coverage {
+pub fn measure(
+    l0_pos: &[V3],
+    l0: &[[u32; 3]],
+    pos: &[V3],
+    level: &[[u32; 3]],
+    px: f32,
+    thin: f32,
+) -> Coverage {
     // Sums over the directions (each direction weighs by what it covers: an edge-on leaf
     // covers nothing and says nothing).
-    let (mut inter, mut union, mut f_inter, mut f_union, mut s_l, mut s_0) = (0f64, 0f64, 0f64, 0f64, 0f64, 0f64);
+    let (mut inter, mut union, mut f_inter, mut f_union, mut s_l, mut s_0) =
+        (0f64, 0f64, 0f64, 0f64, 0f64, 0f64);
     for d in directions() {
         let (u, v) = basis(d);
-        let proj = |ps: &[V3], tris: &[[u32; 3]]| -> Vec<[[f32; 2]; 3]> { tris.iter().map(|t| t.map(|i| [dot(ps[i as usize], u), dot(ps[i as usize], v)])).collect() };
+        let proj = |ps: &[V3], tris: &[[u32; 3]]| -> Vec<[[f32; 2]; 3]> {
+            tris.iter()
+                .map(|t| t.map(|i| [dot(ps[i as usize], u), dot(ps[i as usize], v)]))
+                .collect()
+        };
         let (a, b) = (proj(l0_pos, l0), proj(pos, level));
         let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
         for q in a.iter().chain(&b).flatten() {
@@ -196,7 +257,10 @@ pub fn measure(l0_pos: &[V3], l0: &[[u32; 3]], pos: &[V3], level: &[[u32; 3]], p
         let (u0, v0) = (lo[0] - 1.5 * px, lo[1] - 1.5 * px);
         let nx = ((hi[0] - lo[0]) / px).ceil() as usize + 4;
         let ny = ((hi[1] - lo[1]) / px).ceil() as usize + 4;
-        let k = (4.0 * px / thin.max(1e-9)).ceil().clamp(1.0, (MAX_SAMPLES / (nx * ny) as f32).sqrt().floor().max(1.0)) as usize;
+        let k = (4.0 * px / thin.max(1e-9)).ceil().clamp(
+            1.0,
+            (MAX_SAMPLES / (nx * ny) as f32).sqrt().floor().max(1.0),
+        ) as usize;
         let c0 = coverage(&a, u0, v0, px, nx, ny, k, 0.0, 0.0);
         let cl = coverage(&b, u0, v0, px, nx, ny, k, 0.0, 0.0);
         let moved = coverage(&a, u0, v0, px, nx, ny, k, 0.25 * px, 0.25 * px);
@@ -204,9 +268,20 @@ pub fn measure(l0_pos: &[V3], l0: &[[u32; 3]], pos: &[V3], level: &[[u32; 3]], p
         let cell = (px as f64) * (px as f64);
         let (i, u, sl, s0) = soft(&cl, &c0);
         let (fi, fu, _, _) = soft(&moved, &c0);
-        (inter, union, f_inter, f_union, s_l, s_0) = (inter + i * cell, union + u * cell, f_inter + fi * cell, f_union + fu * cell, s_l + sl * cell, s_0 + s0 * cell);
+        (inter, union, f_inter, f_union, s_l, s_0) = (
+            inter + i * cell,
+            union + u * cell,
+            f_inter + fi * cell,
+            f_union + fu * cell,
+            s_l + sl * cell,
+            s_0 + s0 * cell,
+        );
     }
-    Coverage { iou: inter / union.max(1e-12), floor: f_inter / f_union.max(1e-12), area: s_l / s_0.max(1e-12) }
+    Coverage {
+        iou: inter / union.max(1e-12),
+        floor: f_inter / f_union.max(1e-12),
+        area: s_l / s_0.max(1e-12),
+    }
 }
 
 #[cfg(test)]
@@ -214,7 +289,10 @@ mod tests {
     use super::*;
 
     fn square(s: f32) -> (Vec<V3>, Vec<[u32; 3]>) {
-        (vec![[0.0, 0.0, 0.0], [s, 0.0, 0.0], [s, s, 0.0], [0.0, s, 0.0]], vec![[0, 1, 2], [0, 2, 3]])
+        (
+            vec![[0.0, 0.0, 0.0], [s, 0.0, 0.0], [s, s, 0.0], [0.0, s, 0.0]],
+            vec![[0, 1, 2], [0, 2, 3]],
+        )
     }
 
     /// The same geometry covers the same; the floor is below 1 and above what a much larger
@@ -223,7 +301,10 @@ mod tests {
     fn coverage_tracks_area() {
         let (p, t) = square(1.0);
         let same = measure(&p, &t, &p, &t, 0.05, 1.0);
-        assert!((same.iou - 1.0).abs() < 1e-9 && (same.area - 1.0).abs() < 1e-9, "{same:?}");
+        assert!(
+            (same.iou - 1.0).abs() < 1e-9 && (same.area - 1.0).abs() < 1e-9,
+            "{same:?}"
+        );
         assert!(same.floor < 1.0 && same.floor > 0.8, "{same:?}");
         assert!(same.accepted(&Acceptance::DEFAULT));
         let big: Vec<V3> = p.iter().map(|q| q.map(|x| x * 1.1)).collect();
@@ -237,7 +318,12 @@ mod tests {
     #[test]
     fn thin_pieces_are_measured() {
         let w = 0.001;
-        let p = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, w, 0.0], [0.0, w, 0.0]];
+        let p = vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, w, 0.0],
+            [0.0, w, 0.0],
+        ];
         let t = vec![[0, 1, 2], [0, 2, 3]];
         let wide: Vec<V3> = p.iter().map(|q| [q[0], q[1] * 1.5, q[2]]).collect();
         let c = measure(&p, &t, &wide, &t, 0.05, w);

@@ -427,7 +427,8 @@ impl VgRayProxies {
         let mut free = self.settings.budget_bytes.saturating_sub(self.live_bytes());
         let mut admitted = Vec::new();
         for (key, build) in ready {
-            let bytes = build.positions.len() as u64 * VERTEX_BYTES + build.indices.len() as u64 * 4;
+            let bytes =
+                build.positions.len() as u64 * VERTEX_BYTES + build.indices.len() as u64 * 4;
             if bytes > free {
                 log::warn!(
                     "VG ray proxy {key:#018x}: {} triangles at error {:.4} (bounds: {:.2} % of its bounding radius {:.3}, {} at most) need {} KiB; \
@@ -452,10 +453,7 @@ impl VgRayProxies {
             return;
         }
         let (new_vertices, new_indices) = admitted.iter().fold((0u32, 0u32), |(v, i), (_, b)| {
-            (
-                v + b.positions.len() as u32,
-                i + b.indices.len() as u32,
-            )
+            (v + b.positions.len() as u32, i + b.indices.len() as u32)
         });
         let fits = self.pool.as_ref().is_some_and(|p| {
             p.vertex_end + new_vertices <= p.vertex_capacity

@@ -43,13 +43,22 @@ pub const COMPUTE_COUNTS: [(&str, &str); 3] = [
 /// The array length the compute march uses on `device`; `None` where it cannot
 /// run.
 pub fn array_length(device: &wgpu::Device) -> Option<u32> {
-    if cfg!(target_arch = "wasm32") || !device.features().contains(helio_core::TEXTURE_BINDING_ARRAYS) {
+    if cfg!(target_arch = "wasm32")
+        || !device
+            .features()
+            .contains(helio_core::TEXTURE_BINDING_ARRAYS)
+    {
         return None;
     }
     let limits = device.limits();
     let length = MOST_ATLASES
         .min(limits.max_binding_array_elements_per_shader_stage / 4)
-        .min(limits.max_sampled_textures_per_shader_stage.saturating_sub(1) / 4);
+        .min(
+            limits
+                .max_sampled_textures_per_shader_stage
+                .saturating_sub(1)
+                / 4,
+        );
     (length > 0 && limits.max_storage_buffers_per_shader_stage >= STORAGE_BUFFERS).then_some(length)
 }
 
@@ -119,7 +128,11 @@ struct ComputeKit {
     resolve: wgpu::RenderPipeline,
 }
 
-fn atlas_array_layout(device: &wgpu::Device, visibility: wgpu::ShaderStages, length: u32) -> wgpu::BindGroupLayout {
+fn atlas_array_layout(
+    device: &wgpu::Device,
+    visibility: wgpu::ShaderStages,
+    length: u32,
+) -> wgpu::BindGroupLayout {
     let entry = |binding, ty, count| wgpu::BindGroupLayoutEntry {
         binding,
         visibility,
@@ -177,7 +190,9 @@ impl ComputeKit {
             })
         };
         let buffers = |list: &[(u32, wgpu::BufferBindingType)]| -> Vec<wgpu::BindGroupLayoutEntry> {
-            list.iter().map(|&(binding, ty)| buffer_entry(binding, cs, ty)).collect()
+            list.iter()
+                .map(|&(binding, ty)| buffer_entry(binding, cs, ty))
+                .collect()
         };
         let depth = wgpu::BindGroupLayoutEntry {
             binding: 17,
@@ -206,7 +221,13 @@ impl ComputeKit {
         let layouts = [
             layout(
                 "Impostor Compute Prepare",
-                &buffers(&[(6, uniform), (9, read), (10, read), (13, write), (19, write)]),
+                &buffers(&[
+                    (6, uniform),
+                    (9, read),
+                    (10, read),
+                    (13, write),
+                    (19, write),
+                ]),
             ),
             layout(
                 "Impostor Compute Gather",
@@ -228,11 +249,23 @@ impl ComputeKit {
             ),
             layout(
                 "Impostor Compute Layout",
-                &buffers(&[(6, uniform), (13, write), (14, write), (19, write), (32, write)]),
+                &buffers(&[
+                    (6, uniform),
+                    (13, write),
+                    (14, write),
+                    (19, write),
+                    (32, write),
+                ]),
             ),
             layout(
                 "Impostor Compute Fill",
-                &buffers(&[(6, uniform), (12, write), (13, write), (14, write), (15, write)]),
+                &buffers(&[
+                    (6, uniform),
+                    (12, write),
+                    (13, write),
+                    (14, write),
+                    (15, write),
+                ]),
             ),
             layout("Impostor Compute March", &marching),
         ];
@@ -250,7 +283,13 @@ impl ComputeKit {
             march_source(length).as_str(),
             crate::pass::snippets(),
         );
-        let entries = ["cs_prepare", "cs_gather", "cs_layout", "cs_fill", "cs_march"];
+        let entries = [
+            "cs_prepare",
+            "cs_gather",
+            "cs_layout",
+            "cs_fill",
+            "cs_march",
+        ];
         let pipelines = std::array::from_fn(|stage| {
             let groups = [Some(&layouts[stage]), Some(&atlas_layout)];
             let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -353,7 +392,12 @@ impl ComputeKit {
     }
 }
 
-fn buffer(device: &wgpu::Device, label: &str, size: u64, usage: wgpu::BufferUsages) -> wgpu::Buffer {
+fn buffer(
+    device: &wgpu::Device,
+    label: &str,
+    size: u64,
+    usage: wgpu::BufferUsages,
+) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
         size: size.max(16),
@@ -388,16 +432,34 @@ impl Frame {
         Self {
             screen,
             max_instances,
-            rows: buffer(device, "Impostor Compute Rows", u64::from(max_instances) * ROW_BYTES, storage),
-            items: buffer(device, "Impostor Compute Items", u64::from(max_instances) * ITEM_BYTES, storage),
+            rows: buffer(
+                device,
+                "Impostor Compute Rows",
+                u64::from(max_instances) * ROW_BYTES,
+                storage,
+            ),
+            items: buffer(
+                device,
+                "Impostor Compute Items",
+                u64::from(max_instances) * ITEM_BYTES,
+                storage,
+            ),
             state: buffer(
                 device,
                 "Impostor Compute State",
-                (STATE_DRAWS + u64::from(MAX_SLOTS) * u64::from(helio_mesh_api::IMPOSTOR_MAX_BANDS) + 1) * 4,
+                (STATE_DRAWS
+                    + u64::from(MAX_SLOTS) * u64::from(helio_mesh_api::IMPOSTOR_MAX_BANDS)
+                    + 1)
+                    * 4,
                 cleared,
             ),
             tile_data: buffer(device, "Impostor Compute Tiles", 3 * tiles * 4, cleared),
-            refs: buffer(device, "Impostor Compute Refs", u64::from(settings.max_refs) * 4, storage),
+            refs: buffer(
+                device,
+                "Impostor Compute Refs",
+                u64::from(settings.max_refs) * 4,
+                storage,
+            ),
             visibility: buffer(
                 device,
                 "Impostor Compute Visibility",
@@ -447,7 +509,9 @@ impl ComputeMarch {
     /// `None` where the device cannot run it.
     pub(crate) fn new(device: &wgpu::Device, settings: ImpostorCompute) -> Option<Self> {
         let Some(length) = array_length(device) else {
-            log::warn!("impostors: this device cannot run the compute march; the raster path draws");
+            log::warn!(
+                "impostors: this device cannot run the compute march; the raster path draws"
+            );
             return None;
         };
         Some(Self {
@@ -507,29 +571,32 @@ impl ComputeMarch {
             return;
         }
         let screen = [ctx.width, ctx.height];
-        if self.frame.as_ref().is_none_or(|frame| frame.screen != screen) {
+        if self
+            .frame
+            .as_ref()
+            .is_none_or(|frame| frame.screen != screen)
+        {
             self.frame = Some(Frame::new(device, screen, self.settings));
         }
         let Some(frame) = self.frame.as_ref() else {
             return;
         };
         let empty: &[wgpu::TextureView; 4] = self.empty.get_or_insert_with(|| {
-            let none = device
-                .create_texture(&wgpu::TextureDescriptor {
-                    label: Some("Impostor No Atlas"),
-                    size: wgpu::Extent3d {
-                        width: 1,
-                        height: 1,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                    texture_binding_view_dimension: None,
-                });
+            let none = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("Impostor No Atlas"),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
             std::array::from_fn(|map| crate::map_view(&none, map))
         });
 
@@ -540,8 +607,18 @@ impl ComputeMarch {
             .collect();
         if self.atlases.as_ref().is_none_or(|held| held.key != key) {
             let storage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
-            let table = buffer(device, "Impostor Atlas Table", u64::from(MAX_SLOTS) * 16, storage);
-            let descs = buffer(device, "Impostor Atlas Descs", u64::from(self.length) * DESC_BYTES, storage);
+            let table = buffer(
+                device,
+                "Impostor Atlas Table",
+                u64::from(MAX_SLOTS) * 16,
+                storage,
+            );
+            let descs = buffer(
+                device,
+                "Impostor Atlas Descs",
+                u64::from(self.length) * DESC_BYTES,
+                storage,
+            );
             let bounds_bytes: u64 = atlases.iter().map(|(_, gpu)| gpu.bounds().size()).sum();
             let tiles_bytes: u64 = atlases.iter().map(|(_, gpu)| gpu.tiles.size()).sum();
             let bounds = buffer(device, "Impostor Atlas Bounds", bounds_bytes, storage);
@@ -552,13 +629,20 @@ impl ComputeMarch {
                 rows[*slot as usize][0] = index as u32;
                 rows[index][1] = (bound / 16) as u32;
                 rows[index][2] = (word / 4) as u32;
-                cmds.copy_buffer_to_buffer(gpu.uniform(), 0, &descs, index as u64 * DESC_BYTES, DESC_BYTES);
+                cmds.copy_buffer_to_buffer(
+                    gpu.uniform(),
+                    0,
+                    &descs,
+                    index as u64 * DESC_BYTES,
+                    DESC_BYTES,
+                );
                 cmds.copy_buffer_to_buffer(gpu.bounds(), 0, &bounds, bound, gpu.bounds().size());
                 cmds.copy_buffer_to_buffer(&gpu.tiles, 0, &tiles, word, gpu.tiles.size());
                 bound += gpu.bounds().size();
                 word += gpu.tiles.size();
             }
-            ctx.queue.write_buffer(&table, 0, bytemuck::cast_slice(&rows));
+            ctx.queue
+                .write_buffer(&table, 0, bytemuck::cast_slice(&rows));
             let views: Vec<Vec<wgpu::TextureView>> = (0..4)
                 .map(|map| {
                     atlases
@@ -637,11 +721,14 @@ impl ComputeMarch {
                 max_per_tile: self.settings.max_per_tile,
                 _pad: 0,
             };
-            ctx.queue.write_buffer(params, 0, bytemuck::bytes_of(&values));
+            ctx.queue
+                .write_buffer(params, 0, bytemuck::bytes_of(&values));
         }
         debug_assert!(sources.iter().all(|s| s.args.size() >= ARGS_BYTES));
 
-        let bind = |label: &str, layout: &wgpu::BindGroupLayout, list: &[(u32, wgpu::BindingResource<'_>)]| {
+        let bind = |label: &str,
+                    layout: &wgpu::BindGroupLayout,
+                    list: &[(u32, wgpu::BindingResource<'_>)]| {
             let entries: Vec<_> = list
                 .iter()
                 .map(|(binding, resource)| wgpu::BindGroupEntry {
@@ -703,7 +790,10 @@ impl ComputeMarch {
                 (13, whole(&frame.state)),
                 (14, whole(&frame.tile_data)),
                 (19, whole(&frame.dispatch)),
-                (32, whole(ctx.stats().map_or(&frame.no_stats, |s| s.buffer()))),
+                (
+                    32,
+                    whole(ctx.stats().map_or(&frame.no_stats, |s| s.buffer())),
+                ),
             ],
         );
         let fill_group = bind(
@@ -816,7 +906,13 @@ mod tests {
     fn the_params_and_items_match_the_shaders() {
         assert_eq!(std::mem::size_of::<super::Params>(), 32);
         assert!(include_str!("../shaders/impostor_compute.wgsl").contains("const TILE: u32 = 8u;"));
-        assert!(include_str!("../shaders/impostor_compute.wgsl").contains("const MAX_SLOTS: u32 = 1024u;"));
-        assert!(include_str!("../shaders/impostor_compute.wgsl").contains(&format!("const MOST_SORTED: u32 = {}u;", super::MOST_PER_TILE)));
+        assert!(include_str!("../shaders/impostor_compute.wgsl")
+            .contains("const MAX_SLOTS: u32 = 1024u;"));
+        assert!(
+            include_str!("../shaders/impostor_compute.wgsl").contains(&format!(
+                "const MOST_SORTED: u32 = {}u;",
+                super::MOST_PER_TILE
+            ))
+        );
     }
 }

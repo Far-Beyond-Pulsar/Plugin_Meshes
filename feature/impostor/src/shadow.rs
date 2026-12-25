@@ -9,8 +9,8 @@ use helio_mesh_api::{
     ImpostorSwitch, ShadowProxyBuffers, ShadowProxyDrawer, ShadowProxyFace, ShadowProxyState,
 };
 
-use crate::traced::SharedTraced;
 use crate::pass::{atlas_layout, buffer_entry, lock, SharedDraws, ARGS_BYTES, PROXY_VERTICES};
+use crate::traced::SharedTraced;
 use crate::{ImpostorRuntime, MARCH_WGSL, PROXY_WGSL};
 
 const SNIPPETS: [helio_core::shader::ShaderSnippet; 2] = [
@@ -84,7 +84,10 @@ impl ImpostorShadowCaster {
         let atlas = atlas_layout(device);
         // Front faces with a conservative depth reject before the march; the
         // back faces cannot.
-        let early_depth = early_depth && device.features().contains(wgpu::Features::SHADER_EARLY_DEPTH_TEST);
+        let early_depth = early_depth
+            && device
+                .features()
+                .contains(wgpu::Features::SHADER_EARLY_DEPTH_TEST);
         let mut source = shadow_source();
         let mut constants = march.constants().to_vec();
         if early_depth {
@@ -95,7 +98,10 @@ impl ImpostorShadowCaster {
                 1,
             );
         }
-        constants.push(("IMPOSTOR_SHADOW_CONSERVATIVE", f64::from(u8::from(early_depth))));
+        constants.push((
+            "IMPOSTOR_SHADOW_CONSERVATIVE",
+            f64::from(u8::from(early_depth)),
+        ));
         let module = helio_core::shader::module_with(
             device,
             "Impostor Shadow",
@@ -120,7 +126,11 @@ impl ImpostorShadowCaster {
                 },
                 // One face of the box a ray: the march starts behind either.
                 primitive: wgpu::PrimitiveState {
-                    cull_mode: Some(if early_depth { wgpu::Face::Back } else { wgpu::Face::Front }),
+                    cull_mode: Some(if early_depth {
+                        wgpu::Face::Back
+                    } else {
+                        wgpu::Face::Front
+                    }),
                     ..Default::default()
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
@@ -161,10 +171,10 @@ impl ShadowProxyDrawer for ImpostorShadowCaster {
         let draws = lock(&self.shared);
         texels.extend(draws.atlas_texels());
         ShadowProxyState {
-            switch_pixels: if self.runtime.cast_shadows() {
-                self.switch.pixels
+            switch_size: if self.runtime.cast_shadows() {
+                self.switch.size
             } else {
-                0.0
+                Default::default()
             },
             revision: draws.revision().unwrap_or(0),
             vertices: PROXY_VERTICES,
@@ -234,7 +244,10 @@ impl ShadowProxyDrawer for ImpostorShadowCaster {
             for slot in 0..slots {
                 if let Some(atlas) = draws.atlas(slot) {
                     pass.set_bind_group(1, atlas.bind_group(), &[]);
-                    pass.draw_indirect(buffers.args, face.args_offset + u64::from(slot) * ARGS_BYTES);
+                    pass.draw_indirect(
+                        buffers.args,
+                        face.args_offset + u64::from(slot) * ARGS_BYTES,
+                    );
                 }
             }
         }

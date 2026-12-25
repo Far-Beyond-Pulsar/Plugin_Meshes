@@ -116,7 +116,9 @@ pub(crate) fn repair(vertices: &[Vertex], indices: &[u32], flip_uv_y: bool) -> O
         let uv = [0, 1, 2].map(|k| corner(k).uvs[0].unwrap_or(Vec2::ZERO));
         match mapping(p, uv) {
             Mapping::Empty => {}
-            Mapping::Stretched => stretched.push((triangle, Side::of((p[1] - p[0]).cross(p[2] - p[0])))),
+            Mapping::Stretched => {
+                stretched.push((triangle, Side::of((p[1] - p[0]).cross(p[2] - p[0]))))
+            }
             Mapping::Sound(density) => densities.push(density),
         }
     }
@@ -218,7 +220,9 @@ mod tests {
         };
         // A sound quad at a quarter of a UV unit a mesh unit, then a
         // collapsed one.
-        let mut vertices = quad(side, |i| [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]][i]);
+        let mut vertices = quad(side, |i| {
+            [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]][i]
+        });
         let sound = vertices.clone();
         vertices.extend(quad(side, |_| [0.0, 0.0]));
         let mut indices = QUAD.to_vec();
@@ -226,7 +230,10 @@ mod tests {
         let r = repair(&vertices, &indices, false).expect("stretched");
         assert_eq!(r.triangles, 2);
         for (k, &i) in r.indices.iter().enumerate().take(6) {
-            assert_eq!(r.vertices[i as usize].uvs[0], sound[QUAD[k] as usize].uvs[0]);
+            assert_eq!(
+                r.vertices[i as usize].uvs[0],
+                sound[QUAD[k] as usize].uvs[0]
+            );
         }
         let uv = |k: usize| r.vertices[r.indices[6 + k] as usize].uvs[0].unwrap();
         // Four mesh units cover one UV unit, as beside it.

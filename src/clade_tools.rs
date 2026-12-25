@@ -7,11 +7,11 @@
 
 use std::path::PathBuf;
 
-use clade_editor::distance::{report_json, why_json, View, DISTANCES};
+use clade_editor::distance::{DISTANCES, View, report_json, why_json};
 use clade_editor::document::Document;
 use helio_clade_format::thinning::Tuning;
 use pulsar_mcp::{Annotations, McpToolRegistration, ToolResult};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 /// The arguments of `clade_report`.
 const REPORT_SCHEMA: &str = r#"{
@@ -126,7 +126,10 @@ fn frame_report(arguments: &str) -> ToolResult {
 
 /// What a call names: the document and the view it is for.
 fn open(arguments: &Value) -> Result<(Document, View), String> {
-    let given = arguments.get("path").and_then(Value::as_str).ok_or("`path` is required: a .plantsrc or .clade file")?;
+    let given = arguments
+        .get("path")
+        .and_then(Value::as_str)
+        .ok_or("`path` is required: a .plantsrc or .clade file")?;
     let project = engine_state::get_project_path().map(PathBuf::from);
     let path = match &project {
         Some(p) => p.join(given),
@@ -137,23 +140,39 @@ fn open(arguments: &Value) -> Result<(Document, View), String> {
     }
     let doc = Document::open(&path, project.as_deref());
     if doc.cooked.is_none() {
-        let why = if doc.problems.is_empty() { "no cooked Clade for this plant (cook it first)".to_string() } else { doc.problems.join("; ") };
+        let why = if doc.problems.is_empty() {
+            "no cooked Clade for this plant (cook it first)".to_string()
+        } else {
+            doc.problems.join("; ")
+        };
         return Err(format!("{}: {why}", path.display()));
     }
-    let number = |key: &str, default: f32| arguments.get(key).and_then(Value::as_f64).map_or(default, |v| v as f32);
+    let number = |key: &str, default: f32| {
+        arguments
+            .get(key)
+            .and_then(Value::as_f64)
+            .map_or(default, |v| v as f32)
+    };
     let view = View {
         distance: number("distance", 20.0),
         fov_degrees: number("fov_degrees", 60.0),
         height_px: number("height_px", 1080.0),
-        frame: arguments.get("frame").and_then(Value::as_u64).map(|f| f as u32),
-        use_plant_tuning: arguments.get("use_plant_tuning").and_then(Value::as_bool).unwrap_or(true),
+        frame: arguments
+            .get("frame")
+            .and_then(Value::as_u64)
+            .map(|f| f as u32),
+        use_plant_tuning: arguments
+            .get("use_plant_tuning")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
         ..View::default()
     };
     Ok((doc, view))
 }
 
 fn arguments_of(text: &str) -> Result<Value, ToolResult> {
-    serde_json::from_str(if text.trim().is_empty() { "{}" } else { text }).map_err(|e| ToolResult::error(format!("the arguments are not JSON: {e}")))
+    serde_json::from_str(if text.trim().is_empty() { "{}" } else { text })
+        .map_err(|e| ToolResult::error(format!("the arguments are not JSON: {e}")))
 }
 
 fn report(arguments: &str) -> ToolResult {
@@ -166,7 +185,11 @@ fn report(arguments: &str) -> ToolResult {
         Err(e) => return ToolResult::error(e),
     };
     let distances: Vec<f32> = match arguments.get("distances").and_then(Value::as_array) {
-        Some(list) => list.iter().filter_map(Value::as_f64).map(|d| d as f32).collect(),
+        Some(list) => list
+            .iter()
+            .filter_map(Value::as_f64)
+            .map(|d| d as f32)
+            .collect(),
         None => DISTANCES.to_vec(),
     };
     if distances.is_empty() {
@@ -174,7 +197,9 @@ fn report(arguments: &str) -> ToolResult {
     }
     match report_json(&doc, &view, &Tuning::DEFAULT, &distances) {
         Some(levels) => ToolResult::json(&json!({ "plant": doc.chip(), "levels": levels })),
-        None => ToolResult::error("the plant's placements name a prototype its cooked file does not have (re-cook it)"),
+        None => ToolResult::error(
+            "the plant's placements name a prototype its cooked file does not have (re-cook it)",
+        ),
     }
 }
 
@@ -187,13 +212,22 @@ fn why(arguments: &str) -> ToolResult {
         Ok(x) => x,
         Err(e) => return ToolResult::error(e),
     };
-    let index = |key: &str| arguments.get(key).and_then(Value::as_u64).map(|v| v as usize);
+    let index = |key: &str| {
+        arguments
+            .get(key)
+            .and_then(Value::as_u64)
+            .map(|v| v as usize)
+    };
     let (Some(placement), Some(piece)) = (index("placement"), index("piece")) else {
-        return ToolResult::error("`placement` and `piece` are required (indexes into the plant's placements and the prototype's pieces)");
+        return ToolResult::error(
+            "`placement` and `piece` are required (indexes into the plant's placements and the prototype's pieces)",
+        );
     };
     match why_json(&doc, &view, &Tuning::DEFAULT, placement, piece) {
         Some(v) => ToolResult::json(&v),
-        None => ToolResult::error(format!("no piece {piece} in placement {placement} (or no cooked Clade)")),
+        None => ToolResult::error(format!(
+            "no piece {piece} in placement {placement} (or no cooked Clade)"
+        )),
     }
 }
 
@@ -235,13 +269,24 @@ mod tests {
     /// The schemas are JSON objects that require what the tools read.
     #[test]
     fn the_schemas_are_json_and_require_what_the_tools_read() {
-        for (schema, required) in [(REPORT_SCHEMA, &["path"][..]), (WHY_SCHEMA, &["path", "placement", "piece"][..])] {
+        for (schema, required) in [
+            (REPORT_SCHEMA, &["path"][..]),
+            (WHY_SCHEMA, &["path", "placement", "piece"][..]),
+        ] {
             let v: Value = serde_json::from_str(schema).expect("a JSON schema");
             assert_eq!(v["type"], "object");
-            let need: Vec<&str> = v["required"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+            let need: Vec<&str> = v["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
             assert_eq!(need, required);
             for key in required {
-                assert!(v["properties"][key]["description"].is_string(), "{key} needs a description");
+                assert!(
+                    v["properties"][key]["description"].is_string(),
+                    "{key} needs a description"
+                );
             }
         }
     }
@@ -271,7 +316,15 @@ mod tests {
     /// A bad call answers with an error a model can act on, never a panic.
     #[test]
     fn bad_calls_answer_with_errors() {
-        for (call, args) in [(report as fn(&str) -> ToolResult, "{}"), (report, "not json"), (report, r#"{"path":"/nowhere/missing.plantsrc"}"#), (why, r#"{"path":"/nowhere/missing.plantsrc","placement":0,"piece":0}"#)] {
+        for (call, args) in [
+            (report as fn(&str) -> ToolResult, "{}"),
+            (report, "not json"),
+            (report, r#"{"path":"/nowhere/missing.plantsrc"}"#),
+            (
+                why,
+                r#"{"path":"/nowhere/missing.plantsrc","placement":0,"piece":0}"#,
+            ),
+        ] {
             let r = call(args);
             assert!(r.is_error, "{args}");
             assert!(!r.content.is_empty());

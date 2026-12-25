@@ -326,8 +326,14 @@ fn main() {
 #[test]
 fn the_impostor_ready_row_matches_the_rust() {
     let m = module(IMPOSTOR_READY_READER, IMPOSTOR_READY_SNIPPET);
-    assert_eq!(struct_size(&m, "ImpostorReady"), std::mem::size_of::<ImpostorReadyRow>());
-    assert_eq!(std::mem::size_of::<ImpostorReadyRow>() as u64, IMPOSTOR_READY_ROW_BYTES);
+    assert_eq!(
+        struct_size(&m, "ImpostorReady"),
+        std::mem::size_of::<ImpostorReadyRow>()
+    );
+    assert_eq!(
+        std::mem::size_of::<ImpostorReadyRow>() as u64,
+        IMPOSTOR_READY_ROW_BYTES
+    );
 }
 
 /// What reads a slot's mean look and its views, as the far points do.
@@ -349,10 +355,22 @@ fn main() {
 
 #[test]
 fn the_impostor_mean_row_matches_the_rust() {
-    let m = modules(IMPOSTOR_MEAN_READER, &[IMPOSTOR_MEAN_SNIPPET, IMPOSTOR_VIEW_MAPPING_SNIPPET]);
-    assert_eq!(struct_size(&m, "ImpostorMean"), std::mem::size_of::<ImpostorMeanRow>());
-    assert_eq!(std::mem::size_of::<ImpostorMeanRow>() as u64, IMPOSTOR_MEAN_ROW_BYTES);
-    assert_eq!(struct_size(&m, "ImpostorThumbTexel"), std::mem::size_of::<ImpostorThumbTexel>());
+    let m = modules(
+        IMPOSTOR_MEAN_READER,
+        &[IMPOSTOR_MEAN_SNIPPET, IMPOSTOR_VIEW_MAPPING_SNIPPET],
+    );
+    assert_eq!(
+        struct_size(&m, "ImpostorMean"),
+        std::mem::size_of::<ImpostorMeanRow>()
+    );
+    assert_eq!(
+        std::mem::size_of::<ImpostorMeanRow>() as u64,
+        IMPOSTOR_MEAN_ROW_BYTES
+    );
+    assert_eq!(
+        struct_size(&m, "ImpostorThumbTexel"),
+        std::mem::size_of::<ImpostorThumbTexel>()
+    );
     assert_eq!(constant(&m, "IMPOSTOR_THUMB_TEXELS"), IMPOSTOR_THUMB_TEXELS);
     assert_eq!(constant(&m, "IMPOSTOR_MEAN_SLOTS"), IMPOSTOR_MAX_SLOTS);
 }
@@ -374,8 +392,16 @@ fn main() {
 /// packing gives is compared on a device: `stored_vg_gpu` of the foliage's placement.)
 #[test]
 fn the_crown_sky_floor_matches_the_rust() {
-    let m = modules(CROWN_SKY_READER, &[OWNED_COMPOSED_SNIPPET, CROWN_SKY_SNIPPET]);
-    let floor = m.constants.iter().find(|(_, c)| c.name.as_deref() == Some("CROWN_SKY_FLOOR")).expect("declared").1;
+    let m = modules(
+        CROWN_SKY_READER,
+        &[OWNED_COMPOSED_SNIPPET, CROWN_SKY_SNIPPET],
+    );
+    let floor = m
+        .constants
+        .iter()
+        .find(|(_, c)| c.name.as_deref() == Some("CROWN_SKY_FLOOR"))
+        .expect("declared")
+        .1;
     match m.global_expressions[floor.init] {
         naga::Expression::Literal(naga::Literal::F32(value)) => assert_eq!(value, CROWN_SKY_FLOOR),
         ref other => panic!("not a literal: {other:?}"),
@@ -399,13 +425,23 @@ fn main() {
 fn the_traced_grid_rows_match_the_rust() {
     let m = modules(
         TRACED_READER,
-        &[DRAW_ROWS_SNIPPET, REPRESENTATION_ROWS_SNIPPET, TRACED_SHADOWS_SNIPPET],
+        &[
+            DRAW_ROWS_SNIPPET,
+            REPRESENTATION_ROWS_SNIPPET,
+            TRACED_SHADOWS_SNIPPET,
+        ],
     );
-    assert_eq!(struct_size(&m, "TracedTree"), std::mem::size_of::<TracedTree>());
+    assert_eq!(
+        struct_size(&m, "TracedTree"),
+        std::mem::size_of::<TracedTree>()
+    );
     assert_eq!(struct_size(&m, "TracedTree") as u64, TRACED_TREE_BYTES);
     assert_eq!(constant(&m, "MESH_TRACED_PLACED"), TRACED_PLACED);
     assert_eq!(constant(&m, "MESH_TRACED_COUNT_TREES"), TRACED_COUNT_TREES);
     assert_eq!(constant(&m, "MESH_TRACED_GRID_SPAN"), TRACED_GRID_SPAN);
-    assert_eq!(constant(&m, "MESH_TRACED_DISPATCH_WORDS"), TRACED_DISPATCH_WORDS);
+    assert_eq!(
+        constant(&m, "MESH_TRACED_DISPATCH_WORDS"),
+        TRACED_DISPATCH_WORDS
+    );
     assert_eq!(constant(&m, "MESH_TRACED_SLOTS"), TRACED_SLOTS);
 }

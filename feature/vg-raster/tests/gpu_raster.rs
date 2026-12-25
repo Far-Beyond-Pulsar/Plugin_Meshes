@@ -33,7 +33,11 @@ fn gpu() -> Option<Gpu> {
     // The hosts' release flags (no indirect-call validation): on DX12 that path
     // drops an indirect draw's `first_instance` from `instance_index`.
     let instance = wgpu::Instance::new(
-        wgpu::InstanceDescriptor { flags: wgpu::InstanceFlags::empty(), ..helio_core::wgpu_instance_descriptor() }.with_env(),
+        wgpu::InstanceDescriptor {
+            flags: wgpu::InstanceFlags::empty(),
+            ..helio_core::wgpu_instance_descriptor()
+        }
+        .with_env(),
     );
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
@@ -343,12 +347,7 @@ fn run(g: &Gpu, s: &Scene, force_fallback: bool) -> Output {
     run_counting(g, s, force_fallback, true)
 }
 
-fn run_counting(
-    g: &Gpu,
-    s: &Scene,
-    force_fallback: bool,
-    count_tiles: bool,
-) -> Output {
+fn run_counting(g: &Gpu, s: &Scene, force_fallback: bool, count_tiles: bool) -> Output {
     let cfg = VgRasterConfig {
         force_tile_fallback: force_fallback,
         count_tiles,
@@ -358,7 +357,9 @@ fn run_counting(
     let mut targets = VgTargets::new(&g.device, W, H, &raster);
     let r = resources(g, s);
     let inputs = VgRasterInputs {
+        fade_base: 0,
         frame: 0,
+        render_scale: 1.0,
         camera: &r.camera,
         view_index: 0,
         pages: &r.pages,
@@ -385,7 +386,11 @@ fn run_counting(
     let texture = |format, mips, usage| {
         g.device.create_texture(&wgpu::TextureDescriptor {
             label: None,
-            size: wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+            size: wgpu::Extent3d {
+                width: W,
+                height: H,
+                depth_or_array_layers: 1,
+            },
             mip_level_count: mips,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -395,7 +400,11 @@ fn run_counting(
             texture_binding_view_dimension: None,
         })
     };
-    let frame_depth = texture(wgpu::TextureFormat::Depth32Float, 1, wgpu::TextureUsages::RENDER_ATTACHMENT);
+    let frame_depth = texture(
+        wgpu::TextureFormat::Depth32Float,
+        1,
+        wgpu::TextureUsages::RENDER_ATTACHMENT,
+    );
     let frame_depth = frame_depth.create_view(&Default::default());
     enc.begin_render_pass(&wgpu::RenderPassDescriptor {
         depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -437,7 +446,11 @@ fn run_counting(
             buffer: &top,
             layout: Default::default(),
         },
-        wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+        wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
     );
     g.queue.submit([enc.finish()]);
 
@@ -476,7 +489,10 @@ fn check_hiz(o: &Output) {
     }
     assert!(nearest_is.iter().all(|n| *n > 0), "{nearest_is:?}");
     let farthest = o.hiz.iter().copied().fold(f32::INFINITY, f32::min);
-    assert_eq!(o.hiz_top, farthest, "a level holds the farthest of the texels under it");
+    assert_eq!(
+        o.hiz_top, farthest,
+        "a level holds the farthest of the texels under it"
+    );
 }
 
 fn check_tier1(s: &Scene, o: &Output) {
@@ -592,7 +608,9 @@ fn the_two_sided_family_keeps_back_faces() {
         assert!(covered(&two) == want, "two-sided, behind {behind}");
         assert_eq!(two.depth, front.depth, "two-sided, behind {behind}");
     }
-    assert!(covered(&run(&g, &scene_of(0, true), true)).iter().all(|c| !c));
+    assert!(covered(&run(&g, &scene_of(0, true), true))
+        .iter()
+        .all(|c| !c));
 }
 
 #[test]

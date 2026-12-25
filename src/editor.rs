@@ -73,8 +73,15 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
     });
 
     // Clades, and sources with their Clade beside them: the whole tree.
-    for extension in [helio_clade_format::cooked::EXTENSION, helio_clade_format::source::EXTENSION] {
-        p.add(ThumbnailRendererRegistration { origin: p.origin(), extension, render: clade_editor::thumbnail::render });
+    for extension in [
+        helio_clade_format::cooked::EXTENSION,
+        helio_clade_format::source::EXTENSION,
+    ] {
+        p.add(ThumbnailRendererRegistration {
+            origin: p.origin(),
+            extension,
+            render: clade_editor::thumbnail::render,
+        });
     }
 
     model_thumbnails!(p; 0, 1, 2, 3, 4, 5, 6, 7, 8, 9);
@@ -98,10 +105,24 @@ mod tests {
     #[test]
     fn what_is_built_beside_an_asset_is_declared_and_the_clade_is_not() {
         let derived = asset_preparation::derived_files();
-        for name in ["beech.cladevg", "beech.cladereport", "beech.mesh.impostor", "beech.mesh.81a83d7773c7a813.impostor", "BEECH.CLADEVG"] {
+        for name in [
+            "beech.cladevg",
+            "beech.cladereport",
+            "beech.mesh.impostor",
+            "beech.mesh.81a83d7773c7a813.impostor",
+            "BEECH.CLADEVG",
+        ] {
             assert!(derived.contains(name), "{name}");
         }
-        for name in ["beech.clade", "beech.plantsrc", "beech.mesh", "beech.gltf", "impostor", "cladevg", "beech.material"] {
+        for name in [
+            "beech.clade",
+            "beech.plantsrc",
+            "beech.mesh",
+            "beech.gltf",
+            "impostor",
+            "cladevg",
+            "beech.material",
+        ] {
             assert!(!derived.contains(name), "{name}");
         }
     }
@@ -110,16 +131,25 @@ mod tests {
     fn clades_and_their_sources_have_thumbnails() {
         ui_common::asset_thumbnails::register_thumbnail_renderers();
         for name in ["a.clade", "a.plantsrc", "a.mesh"] {
-            assert!(ui_common::thumbnails::supports_thumbnail(std::path::Path::new(name)), "{name}");
+            assert!(
+                ui_common::thumbnails::supports_thumbnail(std::path::Path::new(name)),
+                "{name}"
+            );
         }
-        assert!(!ui_common::thumbnails::supports_thumbnail(std::path::Path::new("a.cladevg")));
+        assert!(!ui_common::thumbnails::supports_thumbnail(
+            std::path::Path::new("a.cladevg")
+        ));
     }
 
     #[test]
     fn the_clade_editor_opens_plant_sources_and_cooked_clades() {
         let provider = clade_editor::CladeEditorProvider::create(pulsar_plugins::origin!());
         assert_eq!(provider.provider_id(), clade_editor::PROVIDER_ID);
-        let types: Vec<String> = provider.file_types().into_iter().map(|t| t.extension).collect();
+        let types: Vec<String> = provider
+            .file_types()
+            .into_iter()
+            .map(|t| t.extension)
+            .collect();
         assert_eq!(types, ["plantsrc", "clade"]);
     }
 }

@@ -210,6 +210,56 @@ struct Uniforms {
     _pad: u32,
 }
 
+/// Bytes of a `PlantAuthored` row (key, content).
+const PLANT_TABLE_ROW_BYTES: u64 = 32;
+const PLANT_ROW_BYTES: u64 = std::mem::size_of::<helio_mesh_api::MeshPlantRow>() as u64;
+
+/// The static-mesh instances drawn as composed plants, by instance row: what the
+/// host names and the derivation reads. Cloneable; the clones share it.
+#[derive(Clone, Debug, Default)]
+pub struct PlantTable(Arc<std::sync::Mutex<PlantRows>>);
+
+#[derive(Debug, Default)]
+struct PlantRows {
+    /// `[key, content]` a row; zeros: not a plant.
+    rows: Vec<[[u32; 4]; 2]>,
+    named: usize,
+    /// Rows changed since the last upload.
+    dirty: Option<(usize, usize)>,
+    generation: u64,
+}
+
+impl PlantTable {
+    /// Names the instance at `row` as a plant (its owned-geometry key and the content of
+    /// its mesh), or with `None` as none.
+    pub fn set(&self, row: u32, plant: Option<([u32; 4], [u32; 4])>) {
+        let mut table = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let row = row as usize;
+        let value = plant.map_or([[0; 4]; 2], |(key, content)| [key, content]);
+        if row >= table.rows.len() {
+            if plant.is_none() {
+                return;
+            }
+            table.rows.resize(row + 1, [[0; 4]; 2]);
+        }
+        let old = table.rows[row];
+        if old == value {
+            return;
+        }
+        table.rows[row] = value;
+        table.named = table.named + usize::from(value != [[0; 4]; 2]) - usize::from(old != [[0; 4]; 2]);
+        table.dirty = Some(table.dirty.map_or((row, row + 1), |(from, to)| {
+            (from.min(row), to.max(row + 1))
+        }));
+        table.generation += 1;
+    }
+
+    /// How many instances are named.
+    pub fn named(&self) -> usize {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).named
+    }
+}
+
 /// A buffer the derivation owns and publishes.
 pub(crate) struct Output {
     pub(crate) label: &'static str,
@@ -279,6 +329,13 @@ pub struct VirtualGeometryInstances {
     classify: wgpu::ComputePipeline,
     compact: wgpu::ComputePipeline,
     impostors: wgpu::ComputePipeline,
+    plants: wgpu::ComputePipeline,
+    /// What the host names as plants ([`Self::set_plants`]).
+    plant_table: PlantTable,
+    /// The table on the GPU, and the listed plants and their count.
+    plant_rows: Output,
+    plant_list: Output,
+    plant_count: Output,
     uniforms: wgpu::Buffer,
     /// Bound in place of an input that is not registered (yet).
     empty: wgpu::Buffer,
@@ -314,6 +371,11 @@ impl VirtualGeometryInstances {
             classify: pipeline("cs_classify"),
             compact: pipeline("cs_compact"),
             impostors: pipeline("cs_impostors"),
+            plants: pipeline("cs_plants"),
+            plant_table: PlantTable::default(),
+            plant_rows: Output::new(device, "VG Plant Table", PLANT_TABLE_ROW_BYTES),
+            plant_list: Output::new(device, "Mesh Plant List", PLANT_ROW_BYTES),
+            plant_count: Output::new(device, "Mesh Plant Count", 16),
             uniforms: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("VG Instances Uniforms"),
                 size: std::mem::size_of::<Uniforms>() as u64,
@@ -335,6 +397,30 @@ impl VirtualGeometryInstances {
             last_signature: None,
             reported: Vec::new(),
         }
+    }
+
+    /// Reads the plants from `table`.
+    pub fn set_plants(&mut self, table: PlantTable) {
+        self.plant_table = table;
+    }
+
+    /// Brings the GPU table up to the host's: whether a plant is named, and the
+    /// table's generation.
+    fn upload_plants(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> (bool, u64) {
+        let table = Arc::clone(&self.plant_table.0);
+        let mut table = table.lock().unwrap_or_else(|p| p.into_inner());
+        let rows = u32::try_from(table.rows.len()).unwrap_or(u32::MAX);
+        if self.plant_rows.ensure(device, rows) {
+            table.dirty = Some((0, table.rows.len()));
+        }
+        if let Some((from, to)) = table.dirty.take() {
+            queue.write_buffer(
+                &self.plant_rows.buffer,
+                from as u64 * PLANT_TABLE_ROW_BYTES,
+                bytemuck::cast_slice(&table.rows[from..to]),
+            );
+        }
+        (table.named != 0, table.generation)
     }
 
     /// The runtime enable switch (on by default).
@@ -371,6 +457,8 @@ impl VirtualGeometryInstances {
             (VG_INSTANCE_COUNT_KEY, self.count.handle()),
             (LOD_SUPPRESSED_KEY, self.suppressed.handle()),
             (CLASSIC_SUPPRESSED_KEY, self.classic.handle()),
+            (helio_mesh_api::MESH_PLANT_LIST.key(), self.plant_list.handle()),
+            (helio_mesh_api::MESH_PLANT_COUNT.key(), self.plant_count.handle()),
         ]
     }
 }
@@ -453,6 +541,8 @@ impl SceneDerivation for VirtualGeometryInstances {
         let grew = grew
             | self.by_owner.ensure(ctx.device, entity_rows)
             | self.suppressed.ensure(ctx.device, entity_rows);
+        let (plants, plants_generation) = self.upload_plants(ctx.device, ctx.queue);
+        let grew = grew | (plants && self.plant_list.ensure(ctx.device, instance_rows));
         let object_rows = objects.map_or(0, |h| rows_of(h, OBJECT_ROW_BYTES));
         let grew = grew | self.classic.ensure(ctx.device, object_rows);
 
@@ -491,6 +581,8 @@ impl SceneDerivation for VirtualGeometryInstances {
                 self.by_owner.epoch,
                 self.suppressed.epoch,
                 self.classic.epoch,
+                plants_generation,
+                self.plant_list.epoch,
             ],
         );
         let mut recorded = false;
@@ -504,19 +596,15 @@ impl SceneDerivation for VirtualGeometryInstances {
             encoder.clear_buffer(&self.count.buffer, 0, None);
             encoder.clear_buffer(&self.suppressed.buffer, 0, None);
             encoder.clear_buffer(&self.classic.buffer, 0, None);
+            encoder.clear_buffer(&self.plant_count.buffer, 0, None);
             if let (
                 Some(owners),
                 Some(generations),
                 Some(section_handles),
                 Some(vg_assets),
                 Some(objects),
-            ) = (
-                owners,
-                generations,
-                section_handles,
-                vg_assets,
-                objects,
-            ) {
+            ) = (owners, generations, section_handles, vg_assets, objects)
+            {
                 let empty = &self.empty;
                 let override_handles = override_handles.map_or(empty, |h| &h.buffer);
                 let overrides = overrides.map_or(empty, |h| &h.buffer);
@@ -615,12 +703,39 @@ impl SceneDerivation for VirtualGeometryInstances {
                         instance_rows.div_ceil(WORKGROUP).max(1),
                     );
                 }
+                if plants {
+                    let listed = bind(
+                        device,
+                        &self.plants,
+                        &[
+                            entry(0, &self.uniforms),
+                            entry(1, &owners.buffer),
+                            entry(5, &section_handles.buffer),
+                            entry(6, &vg_assets.buffer),
+                            entry(7, &objects.buffer),
+                            entry(10, &self.candidates.buffer),
+                            entry(11, &self.suppressed.buffer),
+                            entry(14, &self.classic.buffer),
+                            entry(17, &self.plant_rows.buffer),
+                            entry(18, &self.plant_list.buffer),
+                            entry(19, &self.plant_count.buffer),
+                        ],
+                    );
+                    run(
+                        "Mesh Plants",
+                        &self.plants,
+                        &listed,
+                        instance_rows.div_ceil(WORKGROUP).max(1),
+                    );
+                }
                 run("VG Compact Instances", &self.compact, &compact, 1);
             }
             self.instances.content_generation += 1;
             self.count.content_generation += 1;
             self.suppressed.content_generation += 1;
             self.classic.content_generation += 1;
+            self.plant_list.content_generation += 1;
+            self.plant_count.content_generation += 1;
         }
         SceneDerivationOutput {
             buffers: self.outputs(),

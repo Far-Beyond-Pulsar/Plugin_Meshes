@@ -97,7 +97,8 @@ fn every_leaf_to_root_path_draws_exactly_one_cluster() {
                 for tau in [0.05, 0.5, 1.0, 3.0, 12.0, 100.0, 5.0e5] {
                     for (scale, lod) in [(1.0, 1.0), (0.5, 1.0), (3.0, 0.25), (1.0, 8.0)] {
                         let inst = instance(scale, lod, 0);
-                        let (slots, lookup, bounds) = (dag.slots(resident), dag.lookup(), dag.bounds());
+                        let (slots, lookup, bounds) =
+                            (dag.slots(resident), dag.lookup(), dag.bounds());
                         let asset = dag.asset(&slots, &lookup, &bounds);
 
                         let sel = select_clusters(&asset, &v, tau, &inst);
@@ -225,7 +226,14 @@ fn tier_binning_rules() {
     );
     // Mode and lock overrides.
     assert_eq!(
-        choose_bin(&view(5000.0), &auto, &c, &bounds_of(&c), VgMode::ForceHwRaster, 2.0),
+        choose_bin(
+            &view(5000.0),
+            &auto,
+            &c,
+            &bounds_of(&c),
+            VgMode::ForceHwRaster,
+            2.0
+        ),
         helio_pass_vg_cull::hw_class(c.tri_count())
     );
     let sw = RefInstance {

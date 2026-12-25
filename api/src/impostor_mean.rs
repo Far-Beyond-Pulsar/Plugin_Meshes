@@ -56,7 +56,8 @@ pub struct ImpostorThumbTexel {
 /// Bytes of an [`ImpostorThumbTexel`].
 pub const IMPOSTOR_THUMB_TEXEL_BYTES: u64 = 8;
 
-const _: () = assert!(std::mem::size_of::<ImpostorThumbTexel>() as u64 == IMPOSTOR_THUMB_TEXEL_BYTES);
+const _: () =
+    assert!(std::mem::size_of::<ImpostorThumbTexel>() as u64 == IMPOSTOR_THUMB_TEXEL_BYTES);
 
 /// The thumbs: one a view row of [`IMPOSTOR_MEAN`], in the same order (view row `r` has thumb
 /// `r - IMPOSTOR_MAX_SLOTS`), `IMPOSTOR_THUMB_TEXELS` squared texels each, rows going up the frame, published
@@ -71,5 +72,7 @@ pub const IMPOSTOR_MEAN_SNIPPET: helio_core::shader::ShaderSnippet =
 
 /// The atlas's view mapping (`//!use mesh_impostor_view_mapping`): the octahedral map of a direction to the
 /// view grid and the three views around it. The impostor feature puts the same file in front of its march.
-pub const IMPOSTOR_VIEW_MAPPING_SNIPPET: helio_core::shader::ShaderSnippet =
-    helio_core::wgsl_snippet!("//!use mesh_impostor_view_mapping", "shaders/impostor_view_mapping.wgsl");
+pub const IMPOSTOR_VIEW_MAPPING_SNIPPET: helio_core::shader::ShaderSnippet = helio_core::wgsl_snippet!(
+    "//!use mesh_impostor_view_mapping",
+    "shaders/impostor_view_mapping.wgsl"
+);

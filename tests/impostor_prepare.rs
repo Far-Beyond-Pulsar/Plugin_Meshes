@@ -39,7 +39,10 @@ fn an_asset_is_prepared_once_without_a_renderer() {
         .expect("import");
 
     // Nothing is asked of a mesh without the setting.
-    assert_eq!(asset_preparation::prepare_asset(project.path(), &mesh).wait(), Ok(()));
+    assert_eq!(
+        asset_preparation::prepare_asset(project.path(), &mesh).wait(),
+        Ok(())
+    );
     assert!(impostor_store::atlas_files(&mesh).is_empty());
 
     let mut settings = mesh_cache::read_asset_settings(&mesh);
@@ -51,12 +54,18 @@ fn an_asset_is_prepared_once_without_a_renderer() {
     let loads = [(); 2].map(|()| asset_preparation::prepare_asset(project.path(), &mesh));
     let report = loads.map(|load| load.wait());
     for task in tasks() {
-        for line in editor_task_queue::log_of_task(task.id.get()).iter().flat_map(|log| log.read_from(0).lines) {
+        for line in editor_task_queue::log_of_task(task.id.get())
+            .iter()
+            .flat_map(|log| log.read_from(0).lines)
+        {
             println!("{line}");
         }
     }
     assert_eq!(report, [Ok(()), Ok(())]);
-    println!("first preparation took {:.1} s", started.elapsed().as_secs_f32());
+    println!(
+        "first preparation took {:.1} s",
+        started.elapsed().as_secs_f32()
+    );
     let atlases = impostor_store::atlas_files(&mesh);
     assert_eq!(atlases.len(), 1, "the atlas is beside the mesh");
     assert_eq!(tasks().len(), 1);

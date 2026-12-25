@@ -4,7 +4,9 @@
 //! feedback layout, no colour target, the shading pass's own layout. A
 //! validation error here is a layout the shader does not fit.
 
-use helio_mats::{MaterialBindingConfig, MaterialBindingMode, ProgramRole, RadiantTemplateRegistry};
+use helio_mats::{
+    MaterialBindingConfig, MaterialBindingMode, ProgramRole, RadiantTemplateRegistry,
+};
 use helio_pass_forward_lit::{
     forward_program_snippets, material_layout_entries, scene_layout_entries, FORWARD_PROGRAM,
 };
@@ -21,7 +23,10 @@ fn both_roles_create_their_pipelines_at_baseline_limits() {
         eprintln!("no GPU adapter: skipped");
         return;
     };
-    let config = MaterialBindingConfig { mode: MaterialBindingMode::Expanded, max_textures: 8 };
+    let config = MaterialBindingConfig {
+        mode: MaterialBindingMode::Expanded,
+        max_textures: 8,
+    };
     let registry = RadiantTemplateRegistry::new();
     let template = registry.get(0).expect("the default template");
     for role in [ProgramRole::Shading, ProgramRole::Feedback] {
@@ -53,7 +58,11 @@ fn both_roles_create_their_pipelines_at_baseline_limits() {
             source: wgpu::ShaderSource::Wgsl(source.into()),
         });
         let mut constants = vec![("SPECULAR_AA_VARIANCE", 0.15), ("SPECULAR_AA_CLAMP", 0.2)];
-        constants.extend(helio_mats::feedback::fragment_constants_for(helio_mats::FeedbackLayout::default()).into_iter().filter(|_| feedback));
+        constants.extend(
+            helio_mats::feedback::fragment_constants_for(helio_mats::FeedbackLayout::default())
+                .into_iter()
+                .filter(|_| feedback),
+        );
         let color_targets = [Some(wgpu::ColorTargetState {
             format: wgpu::TextureFormat::Rgba16Float,
             blend: None,

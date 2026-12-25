@@ -48,6 +48,9 @@
 //! full-screen work is done once. A frame without such an owner's rows binds the
 //! scene's buffer itself.
 //!
+//! The plants' run ([`helio_mesh_api::VG_PLANTS`], [`add_plant_virtual_geometry_passes`]) draws the
+//! mesh objects shown as composed plants.
+//!
 //! The third run ([`VgRun::SETS`], [`add_mesh_set_virtual_geometry_passes`])
 //! draws the mesh instance sets right after the frame's own. Its producer culls
 //! them itself and adds what the last frame's depth hid between the run's two
@@ -62,11 +65,10 @@
 
 use std::sync::Arc;
 
-use helio_core::graph::ports::{
-    Buffer, Contract, Io, Opt, Port, PortDecl, Value,
-};
+use helio_core::graph::ports::{Buffer, Contract, Io, Opt, Port, PortDecl, Value};
 use helio_core::{
-    PassContext, PassIo, PrepareContext, RenderGraph, RenderPass, Result as HelioResult,
+    DisplayPixels, PassContext, PassIo, PrepareContext, RenderGraph, RenderPass,
+    Result as HelioResult,
 };
 use helio_feature_api::{NodeBuild, NodeDescriptor};
 use helio_pass_vg_bvh::{tree_contracts, VgBvhPass, VgBvhPorts};
@@ -171,6 +173,9 @@ enum RowPorts {
         objects: Opt<Buffer>,
         remaps: Option<Opt<Buffer>>,
         count: Option<Opt<Buffer>>,
+        /// The part table of a run whose pass publishes composed instances: its
+        /// instances are read as an owner's (`INST_PUBLISHED`).
+        composed_parts: Option<Opt<Buffer>>,
     },
 }
 
@@ -237,11 +242,14 @@ impl VgInputsPorts {
             None => RowPorts::Scene {
                 instances: io.scene(helio_mesh_api::VG_INSTANCE_ROWS),
                 objects: io.scene(helio_mesh_api::STATIC_OBJECTS),
-                published: helio_mesh_api::vg_published_instances(run).map(|columns| PublishedPorts {
-                    instances: io.maybe("published_instances", columns.instances),
-                    objects: io.maybe("published_objects", columns.objects),
-                    composed_parts: io.maybe("published_composed_parts", columns.composed_parts),
-                    count: io.maybe("published_instance_count", columns.count),
+                published: helio_mesh_api::vg_published_instances(run).map(|columns| {
+                    PublishedPorts {
+                        instances: io.maybe("published_instances", columns.instances),
+                        objects: io.maybe("published_objects", columns.objects),
+                        composed_parts: io
+                            .maybe("published_composed_parts", columns.composed_parts),
+                        count: io.maybe("published_instance_count", columns.count),
+                    }
                 }),
             },
             Some(columns) => RowPorts::Run {
@@ -249,6 +257,8 @@ impl VgInputsPorts {
                 objects: io.maybe("run_objects", columns.objects),
                 remaps: columns.remaps.map(|c| io.maybe("run_remaps", c)),
                 count: columns.count.map(|c| io.maybe("run_instance_count", c)),
+                composed_parts: helio_mesh_api::vg_run_composed_parts(run)
+                    .map(|c| io.maybe("run_composed_parts", c)),
             },
         };
         Self {
@@ -320,7 +330,11 @@ impl VgInputsPass {
     fn merged_for(&mut self, device: &wgpu::Device, rows: u32) -> wgpu::Buffer {
         let bytes = u64::from(rows) * INSTANCE_BYTES;
         // Exactly the rows bound this frame: the passes read the buffer's length as the row count.
-        if self.merged.as_ref().is_none_or(|merged| merged.size() != bytes) {
+        if self
+            .merged
+            .as_ref()
+            .is_none_or(|merged| merged.size() != bytes)
+        {
             self.merged = Some(device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("VG Instances (scene and published)"),
                 size: bytes,
@@ -362,17 +376,25 @@ impl RenderPass for VgInputsPass {
             return Ok(());
         }
         let buffer = |port: Opt<Buffer>| ctx.ports.try_buffer(port).cloned();
-        let tree = self
-            .ports
-            .tree
-            .and_then(|[nodes, header, items]| Some([buffer(nodes)?, buffer(header)?, buffer(items)?]));
+        let tree = self.ports.tree.and_then(|[nodes, header, items]| {
+            Some([buffer(nodes)?, buffer(header)?, buffer(items)?])
+        });
         let (instances, objects, remaps, published, count) = match self.ports.rows {
-            RowPorts::Scene { instances, objects, published } => {
-                let published = published.filter(|_| self.owners).and_then(|ports| ports.rows(ctx));
+            RowPorts::Scene {
+                instances,
+                objects,
+                published,
+            } => {
+                let published = published
+                    .filter(|_| self.owners)
+                    .and_then(|ports| ports.rows(ctx));
                 // The scene's rows are drawn through the tree over them: all of it or none.
-                let scene = tree
-                    .as_ref()
-                    .and_then(|_| Some((ctx.ports.rows(instances)?.buffer.clone(), ctx.ports.rows(objects)?.buffer.clone())));
+                let scene = tree.as_ref().and_then(|_| {
+                    Some((
+                        ctx.ports.rows(instances)?.buffer.clone(),
+                        ctx.ports.rows(objects)?.buffer.clone(),
+                    ))
+                });
                 let (instances, objects) = match scene {
                     Some((instances, objects)) => (Some(instances), objects),
                     None if published.is_some() => (None, self.no_objects.clone()),
@@ -391,6 +413,7 @@ impl RenderPass for VgInputsPass {
                 objects,
                 remaps,
                 count,
+                composed_parts,
             } => {
                 let (Some(instances), Some(objects)) = (buffer(instances), buffer(objects)) else {
                     return Ok(());
@@ -404,7 +427,24 @@ impl RenderPass for VgInputsPass {
                     None => None,
                 };
                 // A producer that does not count its rows yet publishes none: every row is seeded.
-                (Some(instances), objects, remaps, None, count.and_then(buffer))
+                let count = count.and_then(buffer);
+                match composed_parts {
+                    // Composed instances read their object rows and parts as an owner's do.
+                    Some(port) => {
+                        let (Some(composed_parts), Some(words)) = (buffer(port), count.clone())
+                        else {
+                            return Ok(());
+                        };
+                        let rows = PublishedRows {
+                            instances,
+                            objects: objects.clone(),
+                            composed_parts,
+                            count: words,
+                        };
+                        (None, objects, remaps, Some(rows), count)
+                    }
+                    None => (Some(instances), objects, remaps, None, count),
+                }
             }
         };
         let Some((stream, largest)) = self.runtime.with_store(|store| {
@@ -416,13 +456,22 @@ impl RenderPass for VgInputsPass {
         }) else {
             return Ok(());
         };
-        let materials = ctx.ports.rows(self.ports.materials).map(|m| m.buffer.clone());
+        let materials = ctx
+            .ports
+            .rows(self.ports.materials)
+            .map(|m| m.buffer.clone());
         self.raster
             .ensure_targets(ctx.device, ctx.width, ctx.height);
         let scene_rows = instances.as_ref().map_or(0, instance_rows);
-        let instance_count = scene_rows + published.as_ref().map_or(0, |p| instance_rows(&p.instances));
+        let instance_count = scene_rows
+            + published
+                .as_ref()
+                .map_or(0, |p| instance_rows(&p.instances));
         if debug {
-            eprintln!("{}: ACTIVE, instance rows {instance_count} ({scene_rows} the run's own)", self.run.names.inputs);
+            eprintln!(
+                "{}: ACTIVE, instance rows {instance_count} ({scene_rows} the run's own)",
+                self.run.names.inputs
+            );
         }
         let rows = match (instances, &published) {
             (Some(instances), None) => instances,
@@ -438,7 +487,11 @@ impl RenderPass for VgInputsPass {
             instance_count,
             demand: VgCullDemand::for_instances(instance_count, largest),
             // Seeded: the published rows after the scene's, and every row of a run with no tree.
-            first_seeded: if self.run.tree.is_some() { scene_rows } else { 0 },
+            first_seeded: if self.run.tree.is_some() {
+                scene_rows
+            } else {
+                0
+            },
             instances: rows,
             objects,
             remaps,
@@ -608,12 +661,11 @@ impl PassSink for NodeBuild<'_, '_> {
     }
 }
 
-/// The settings the cull re-reads every frame, for frames rendered at `scale`
-/// of the display's resolution.
-fn cull_settings(runtime: &VgRuntime, scale: f32) -> VgCullDynamic {
+/// The settings the cull re-reads every frame.
+fn cull_settings(runtime: &VgRuntime) -> VgCullDynamic {
     let s = runtime.settings();
     VgCullDynamic {
-        tau_px: runtime.drawn_tau_px() * scale,
+        tau: DisplayPixels(runtime.drawn_tau_px()),
         prefetch_factor: s.prefetch_factor,
         tile_density_limit: s.tile_density_limit,
         mode: s.mode,
@@ -624,6 +676,7 @@ fn cull_settings(runtime: &VgRuntime, scale: f32) -> VgCullDynamic {
         sw_edge_px: s.sw_edge_px,
         sw_edge_masked_px: s.sw_edge_masked_px,
         level_hysteresis: s.level_hysteresis,
+        level_fade_band: s.level_fade_band,
         max_visible_clusters: s.max_visible_clusters,
         report: false,
         scope: Default::default(),
@@ -689,7 +742,18 @@ pub fn add_virtual_geometry_passes(
         offers.set_cluster_capacity(move || run_cluster_capacity(&runtime.settings()));
     }
     let gates = offers.map(|offers| offers.gates()).unwrap_or_default();
-    add_run(graph, device, runtime, settings.render_scale, view, &VgRun::DIRECT, None, &gates, impostors, shade, None);
+    add_run(
+        graph,
+        device,
+        runtime,
+        view,
+        &VgRun::DIRECT,
+        None,
+        &gates,
+        impostors,
+        shade,
+        None,
+    );
     true
 }
 
@@ -719,7 +783,6 @@ pub fn add_portal_virtual_geometry_passes(
         graph,
         device,
         runtime,
-        settings.render_scale,
         view,
         &VgRun::SECONDARY,
         Some(gate),
@@ -753,10 +816,58 @@ pub fn add_mesh_set_virtual_geometry_passes(
         return false;
     }
     let between = Between { sets, late, fades };
-    let (gate, scale) = (sets.gate.clone(), settings.render_scale);
+    let gate = sets.gate.clone();
     // The producer draws its sets classic until the run's pipelines land: it reads the gate.
     let owners = [gate.clone()];
-    add_run(build, device, runtime, scale, view, &VgRun::SETS, Some(gate), &owners, Default::default(), shade, Some(between));
+    add_run(
+        build,
+        device,
+        runtime,
+        view,
+        &VgRun::SETS,
+        Some(gate),
+        &owners,
+        Default::default(),
+        shade,
+        Some(between),
+    );
+    true
+}
+
+/// Adds the run of the mesh objects drawn as composed plants
+/// ([`helio_mesh_api::VG_PLANTS`]), with the pass that expands them. Returns whether it was added (as
+/// [`add_virtual_geometry_passes`]).
+pub fn add_plant_virtual_geometry_passes(
+    graph: &mut RenderGraph,
+    device: &Arc<wgpu::Device>,
+    settings: &helio_vg_stream::VgSettings,
+    view: helio_core::ViewDescription,
+    plants: &helio_mesh_api::MeshPlantRun,
+    shade: &VgShadeSources,
+) -> bool {
+    let Some(runtime) = settings.runtime.and_then(VgRuntime::from_handle_id) else {
+        return false;
+    };
+    if !virtual_geometry_supported(device) {
+        return false;
+    }
+    let gate = plants.gate();
+    graph.add_pass(Box::new(VgPlantInstancesPass::new(device, plants.clone())));
+    // The objects draw classic until the run's pipelines land: the host reads the gate.
+    let owners = [gate.clone()];
+    add_run(
+        graph,
+        device,
+        runtime,
+        view,
+        &helio_mesh_api::VG_PLANTS,
+        Some(gate),
+        &owners,
+        Default::default(),
+        shade,
+        None,
+    );
+    plants.set_built();
     true
 }
 
@@ -778,7 +889,6 @@ fn add_run(
     graph: &mut dyn PassSink,
     device: &Arc<wgpu::Device>,
     runtime: VgRuntime,
-    render_scale: f32,
     view: helio_core::ViewDescription,
     run: &'static VgRun,
     gate: Option<VgRunGate>,
@@ -821,27 +931,32 @@ fn add_run(
         impostor_switch: impostors,
         ..VgCullConfig::default()
     };
-    let (cull_early, cull_late) = VgCullEarlyPass::pair_sharing(device, cull_config, run, &shade_sources.cull);
+    let (cull_early, cull_late) =
+        VgCullEarlyPass::pair_sharing(device, cull_config, run, &shade_sources.cull);
     let plants = run.published().is_some() && view.is_primary();
+    // `clade.cull` is every composed instance's.
+    let composed = plants || helio_mesh_api::vg_run_composed_parts(run).is_some();
     // The report counts composed plants and `clade.cull` is theirs: the run that draws the
     // owners' instances has both.
     let mut cull_early = cull_early.with_settings_source(Arc::new(move || {
-        let common = cull_settings(&source_runtime, render_scale);
-        if !plants {
+        let common = cull_settings(&source_runtime);
+        if !composed {
             return common;
         }
         VgCullDynamic {
-            report: source_runtime.report_requested(),
+            report: plants && source_runtime.report_requested(),
             scope: source_runtime.settings().foliage_cull,
             ..common
         }
     }));
     if plants {
         let sink_runtime = runtime.clone();
-        cull_early =
-            cull_early.with_fallback_sink(Arc::new(move |fell_back| sink_runtime.set_foliage_cull_fell_back(fell_back)));
+        cull_early = cull_early.with_fallback_sink(Arc::new(move |fell_back| {
+            sink_runtime.set_foliage_cull_fell_back(fell_back)
+        }));
         let sink_runtime = runtime.clone();
-        cull_early = cull_early.with_report_sink(Arc::new(move |report| sink_runtime.publish_report(report)));
+        cull_early = cull_early
+            .with_report_sink(Arc::new(move |report| sink_runtime.publish_report(report)));
     }
 
     // The pyramid passes of a gated run drop out while the cull tests no depth.
@@ -854,10 +969,17 @@ fn add_run(
     if streams {
         graph.add(Box::new(VgStreamBeginPass::new(runtime.clone())));
     }
-    let inputs = VgInputsPass::new(device, runtime.clone(), raster_shared, run, plants, gate.clone());
+    let inputs = VgInputsPass::new(
+        device,
+        runtime.clone(),
+        raster_shared,
+        run,
+        plants,
+        gate.clone(),
+    );
     let tau_runtime = runtime.clone();
     let shade = VgShadePass::for_run(device, run, shade_sources)
-        .with_tau_source(Arc::new(move || tau_runtime.drawn_tau_px() * render_scale))
+        .with_tau_source(Arc::new(move || DisplayPixels(tau_runtime.drawn_tau_px())))
         .with_impostor_switch(impostors);
     // The run's long pipelines compile on workers. An owner draws its instances
     // classic until they land; the scene's first draw waits for what is left.
@@ -895,7 +1017,12 @@ fn add_run(
             graph.add(Box::new(cull_early.with_gate(gate.clone())));
             graph.add(Box::new(raster.early.with_gate(gate.clone())));
             if two_pass {
-                graph.add(Box::new(raster.hiz_late.with_gate(gate.clone()).while_wanted(tests_depth)));
+                graph.add(Box::new(
+                    raster
+                        .hiz_late
+                        .with_gate(gate.clone())
+                        .while_wanted(tests_depth),
+                ));
             }
             if let Some(between) = between {
                 graph.add_foreign(between.late);
@@ -908,8 +1035,10 @@ fn add_run(
 }
 
 mod feature;
+mod plant_instances;
 mod portal_instances;
 pub use feature::VgFeature;
+pub use plant_instances::VgPlantInstancesPass;
 pub use portal_instances::VgPortalInstancesPass;
 
 /// `config` building the virtual-geometry passes for `runtime` (when the
@@ -921,9 +1050,7 @@ pub fn with_virtual_geometry(
     runtime: &helio_vg_stream::VgRuntime,
 ) -> helio::RendererConfig {
     let settings = helio_vg_stream::VgSettings::for_runtime(runtime);
-    config
-        .features
-        .insert_scaled(move |scale| settings.at_scale(scale));
+    config.features.insert(settings);
     if config.debug_mode == 0 {
         if let Some(view) = helio_vg_format::debug_view::from_env() {
             config.debug_mode = view.id();
@@ -943,13 +1070,30 @@ mod tests {
     #[test]
     fn an_owner_is_never_told_more_than_a_bin_holds() {
         let defaults = VgRuntimeSettings::default();
-        assert_eq!(run_cluster_capacity(&defaults), helio_pass_vg_cull::MAX_BIN_CAPACITY);
+        assert_eq!(
+            run_cluster_capacity(&defaults),
+            helio_pass_vg_cull::MAX_BIN_CAPACITY
+        );
         for max_visible_clusters in [0, 64, 1000, 100_000, 3_000_001, 4_194_304, u32::MAX] {
-            let told = run_cluster_capacity(&VgRuntimeSettings { max_visible_clusters, ..defaults });
-            let ceiling = (u64::from(max_visible_clusters / 4).max(16).next_power_of_two())
-                .min(u64::from(helio_pass_vg_cull::MAX_BIN_CAPACITY));
-            assert!(u64::from(told) <= ceiling, "{max_visible_clusters}: told {told}, a bin holds {ceiling}");
+            let told = run_cluster_capacity(&VgRuntimeSettings {
+                max_visible_clusters,
+                ..defaults
+            });
+            let ceiling = (u64::from(max_visible_clusters / 4)
+                .max(16)
+                .next_power_of_two())
+            .min(u64::from(helio_pass_vg_cull::MAX_BIN_CAPACITY));
+            assert!(
+                u64::from(told) <= ceiling,
+                "{max_visible_clusters}: told {told}, a bin holds {ceiling}"
+            );
         }
-        assert_eq!(run_cluster_capacity(&VgRuntimeSettings { mode: VgMode::Off, ..defaults }), 0);
+        assert_eq!(
+            run_cluster_capacity(&VgRuntimeSettings {
+                mode: VgMode::Off,
+                ..defaults
+            }),
+            0
+        );
     }
 }

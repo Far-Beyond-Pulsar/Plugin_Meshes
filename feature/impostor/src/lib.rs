@@ -9,32 +9,35 @@
 
 pub mod bake;
 mod batch;
+pub mod compute;
 mod demand;
 mod feature;
-pub mod compute;
 mod hull;
 mod lazy;
 pub mod pass;
 mod runtime;
-pub mod traced;
 mod settings;
 mod shadow;
 mod texels;
 mod tiles;
+pub mod traced;
 pub mod views;
 
 pub use bake::{
-    BakeAnswer, BakeBatch, BakeDemand, BakeJob, BakePoint, BakeResult, BakeSlot, Baker, cutout_layers, MAX_LAYERS,
+    cutout_layers, BakeAnswer, BakeBatch, BakeDemand, BakeJob, BakePoint, BakeResult, BakeSlot,
+    Baker, MAX_LAYERS,
 };
 pub use batch::{BatchHit, BatchRay, BatchTracer, MAX_RAYS};
 pub use feature::{with_impostors, ImpostorFeature};
 pub use hull::{hull_bytes, hull_layout, HullBuilder};
-pub use runtime::{
-    AtlasSource, BakeReply, BakeSession, ImpostorRuntime, SlotView, MAX_SLOTS,
+pub use runtime::{AtlasSource, BakeReply, BakeSession, ImpostorRuntime, SlotView, MAX_SLOTS};
+pub use settings::{
+    ImpostorBakeSettings, ImpostorCompute, ImpostorMarch, ImpostorSettings, IMPOSTORS,
 };
-pub use settings::{ImpostorBakeSettings, ImpostorCompute, ImpostorMarch, ImpostorSettings, IMPOSTORS};
 pub use shadow::{shadow_snippets, shadow_source};
-pub use texels::{coarsest_base, compressed_first_level, AtlasMap, AtlasTexels, TexelFormat, COARSE_SQUARE};
+pub use texels::{
+    coarsest_base, compressed_first_level, AtlasMap, AtlasTexels, TexelFormat, COARSE_SQUARE,
+};
 pub use tiles::TileBuilder;
 
 use std::sync::{Arc, Mutex, Weak};
@@ -482,18 +485,24 @@ impl AtlasGpu {
         queue.write_buffer(
             &uniform,
             0,
-            bytemuck::bytes_of(&GpuImpostorDesc::with_surface_level(&desc, texels.surface_level())),
+            bytemuck::bytes_of(&GpuImpostorDesc::with_surface_level(
+                &desc,
+                texels.surface_level(),
+            )),
         );
         let views = (desc.grid * desc.grid) as usize;
         let mut boxes = texels.bounds.clone();
         // An atlas without bounds marches its whole box.
-        boxes.resize(views.max(1), FrameBounds {
-            uv_min: [0.0; 2],
-            uv_max: [1.0; 2],
-            depth_min: -1.0,
-            depth_max: 1.0,
-            _pad: [0.0; 2],
-        });
+        boxes.resize(
+            views.max(1),
+            FrameBounds {
+                uv_min: [0.0; 2],
+                uv_max: [1.0; 2],
+                depth_min: -1.0,
+                depth_max: 1.0,
+                _pad: [0.0; 2],
+            },
+        );
         let bounds = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Impostor Frame Bounds"),
             size: std::mem::size_of_val(boxes.as_slice()) as u64,
@@ -683,12 +692,15 @@ impl AtlasGpu {
 
     /// Whether the occupancy's build has been recorded.
     pub(crate) fn tiles_recorded(&self) -> bool {
-        self.tiles_claimed.load(std::sync::atomic::Ordering::Relaxed)
+        self.tiles_claimed
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Whether the caller is the one to record the occupancy's build.
     pub(crate) fn claim_tiles(&self) -> bool {
-        !self.tiles_claimed.swap(true, std::sync::atomic::Ordering::Relaxed)
+        !self
+            .tiles_claimed
+            .swap(true, std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -779,7 +791,13 @@ impl ImpostorAtlas {
         impostor: &Impostor,
         name: &str,
     ) -> Self {
-        let gpu = AtlasGpu::new(device, queue, Arc::new(AtlasTexels::raw(impostor)), name, None);
+        let gpu = AtlasGpu::new(
+            device,
+            queue,
+            Arc::new(AtlasTexels::raw(impostor)),
+            name,
+            None,
+        );
         gpu.advance(queue, 0);
         Self::bind(device, layout, gpu)
     }
@@ -818,12 +836,20 @@ impl ImpostorAtlas {
             layout,
             entries: &entries,
         });
-        Self { gpu, bind_group, hull_group: Default::default() }
+        Self {
+            gpu,
+            bind_group,
+            hull_group: Default::default(),
+        }
     }
 
     /// The atlas's near hulls bound to `layout` ([`hull_layout`]), once they
     /// are made.
-    pub fn hull_group(&self, device: &wgpu::Device, layout: &wgpu::BindGroupLayout) -> Option<&wgpu::BindGroup> {
+    pub fn hull_group(
+        &self,
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+    ) -> Option<&wgpu::BindGroup> {
         let hull = self.gpu.hull()?;
         Some(self.hull_group.get_or_init(|| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -880,7 +906,10 @@ mod tests {
     /// the two.
     #[test]
     fn an_emission_layer_goes_up_after_the_colour_in_slices_of_one_layer() {
-        let desc = ImpostorDesc { emissive: 2.0, ..desc() };
+        let desc = ImpostorDesc {
+            emissive: 2.0,
+            ..desc()
+        };
         let layout = AtlasLayout::raw(desc, desc.mips);
         let [_, height] = desc.level_size(0);
         assert_eq!(layout.units(0, 0).unwrap().1, 2 * height);
@@ -893,7 +922,11 @@ mod tests {
                     break;
                 }
                 assert_eq!(slice.y, next);
-                assert_eq!(slice.y / height, (slice.y + slice.rows - 1) / height, "one layer");
+                assert_eq!(
+                    slice.y / height,
+                    (slice.y + slice.rows - 1) / height,
+                    "one layer"
+                );
                 next += slice.rows;
             }
             assert_eq!(next, 2 * height);
@@ -910,7 +943,12 @@ mod tests {
 
     #[test]
     fn a_compressed_layout_goes_in_block_rows_and_skips_the_material_map_s_first_level() {
-        let desc = ImpostorDesc { frame: [16, 16], square: 16, mips: 2, ..desc() };
+        let desc = ImpostorDesc {
+            frame: [16, 16],
+            square: 16,
+            mips: 2,
+            ..desc()
+        };
         let mut layout = AtlasLayout::raw(desc, 2);
         for map in 0..MAPS {
             layout.maps[map] = (TexelFormat::Bc7, compressed_first_level(map, 2));
@@ -968,9 +1006,17 @@ mod tests {
     fn the_upload_budget_grows_with_the_frame_time_and_zero_stays_zero() {
         let base = 4 << 20;
         assert_eq!(frame_upload_budget(0, 5.0), 0, "all at once stays so");
-        assert_eq!(frame_upload_budget(base, 0.0), base, "an unknown frame time");
+        assert_eq!(
+            frame_upload_budget(base, 0.0),
+            base,
+            "an unknown frame time"
+        );
         assert_eq!(frame_upload_budget(base, f32::NAN), base);
-        assert_eq!(frame_upload_budget(base, 1.0 / 144.0), base, "never below it");
+        assert_eq!(
+            frame_upload_budget(base, 1.0 / 144.0),
+            base,
+            "never below it"
+        );
         assert_eq!(frame_upload_budget(base, 1.0 / 60.0), base);
         let slow = frame_upload_budget(base, 1.0 / 30.0);
         assert!((slow as f64 / base as f64 - 2.0).abs() < 0.01, "{slow}");
@@ -999,7 +1045,11 @@ mod tests {
     fn one_write_never_carries_more_than_the_cap_whatever_the_frame_budget() {
         assert_eq!(slice_limit(100), 100);
         assert_eq!(slice_limit(MAX_WRITE_BYTES), MAX_WRITE_BYTES);
-        assert_eq!(slice_limit(u64::MAX), MAX_WRITE_BYTES, "all at once is many writes");
+        assert_eq!(
+            slice_limit(u64::MAX),
+            MAX_WRITE_BYTES,
+            "all at once is many writes"
+        );
     }
 
     #[test]
@@ -1045,7 +1095,9 @@ mod tests {
         let impostor = Impostor {
             desc,
             levels: (0..desc.mips)
-                .map(|level| std::array::from_fn(|_| vec![[0u8; 4]; desc.level_texels(level) as usize]))
+                .map(|level| {
+                    std::array::from_fn(|_| vec![[0u8; 4]; desc.level_texels(level) as usize])
+                })
                 .collect(),
         };
         let texels = Arc::new(AtlasTexels::raw(&impostor));
@@ -1053,7 +1105,13 @@ mod tests {
             content: 0x7e57,
             version: 1,
         };
-        Some(AtlasGpu::new(&device, &queue, texels, "retained test", Some(key)))
+        Some(AtlasGpu::new(
+            &device,
+            &queue,
+            texels,
+            "retained test",
+            Some(key),
+        ))
     }
 
     #[test]

@@ -51,7 +51,11 @@ const FOOTER: usize = 8;
 /// A row-major 3x4 affine transform on column vectors.
 pub type Affine = [[f32; 4]; 3];
 
-pub const IDENTITY: Affine = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+pub const IDENTITY: Affine = [
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0],
+];
 
 /// What a material is to the cook.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,7 +103,9 @@ impl std::fmt::Debug for Opacity {
 impl Opacity {
     fn is_valid(&self) -> bool {
         let sides = 1..=MAX_OPACITY_SIDE;
-        sides.contains(&self.width) && sides.contains(&self.height) && self.alpha.len() == self.width as usize * self.height as usize
+        sides.contains(&self.width)
+            && sides.contains(&self.height)
+            && self.alpha.len() == self.width as usize * self.height as usize
     }
 }
 
@@ -163,7 +169,10 @@ impl std::fmt::Display for SourceError {
             Self::Version(v) => write!(f, "plant source version {v}, expected {VERSION}"),
             Self::Truncated => write!(f, "plant source truncated"),
             Self::Checksum => write!(f, "plant source checksum mismatch"),
-            Self::TooLarge(n) => write!(f, "plant source of {n} bytes is over the {MAX_SOURCE_BYTES}-byte limit"),
+            Self::TooLarge(n) => write!(
+                f,
+                "plant source of {n} bytes is over the {MAX_SOURCE_BYTES}-byte limit"
+            ),
             Self::Invalid(why) => write!(f, "plant source invalid: {why}"),
         }
     }
@@ -181,9 +190,21 @@ impl PlantSource {
         let per_proto: Vec<u64> = self
             .prototypes
             .iter()
-            .map(|p| p.pieces.iter().map(|pc| self.meshes.get(pc.mesh as usize).map_or(0, |m| m.triangles.len() as u64)).sum())
+            .map(|p| {
+                p.pieces
+                    .iter()
+                    .map(|pc| {
+                        self.meshes
+                            .get(pc.mesh as usize)
+                            .map_or(0, |m| m.triangles.len() as u64)
+                    })
+                    .sum()
+            })
             .collect();
-        self.placements.iter().map(|p| per_proto.get(p.prototype as usize).copied().unwrap_or(0)).sum()
+        self.placements
+            .iter()
+            .map(|p| per_proto.get(p.prototype as usize).copied().unwrap_or(0))
+            .sum()
     }
 
     /// Triangles stored (each mesh once).
@@ -195,20 +216,48 @@ impl PlantSource {
     pub fn validate(&self) -> Result<(), SourceError> {
         let bad = |why: String| Err(SourceError::Invalid(why));
         let finite = |m: &Affine| m.iter().flatten().all(|v| v.is_finite());
-        if let Some(i) = self.materials.iter().position(|m| m.opacity.as_ref().is_some_and(|o| !o.is_valid())) {
+        if let Some(i) = self
+            .materials
+            .iter()
+            .position(|m| m.opacity.as_ref().is_some_and(|o| !o.is_valid()))
+        {
             return bad(format!("material {i}: an opacity of the wrong size"));
         }
         for (i, m) in self.meshes.iter().enumerate() {
             if m.triangle_material.len() != m.triangles.len() {
-                return bad(format!("mesh {i}: {} materials for {} triangles", m.triangle_material.len(), m.triangles.len()));
+                return bad(format!(
+                    "mesh {i}: {} materials for {} triangles",
+                    m.triangle_material.len(),
+                    m.triangles.len()
+                ));
             }
-            if let Some(t) = m.triangles.iter().find(|t| t.iter().any(|&v| v as usize >= m.vertices.len())) {
-                return bad(format!("mesh {i}: triangle {t:?} past {} vertices", m.vertices.len()));
+            if let Some(t) = m
+                .triangles
+                .iter()
+                .find(|t| t.iter().any(|&v| v as usize >= m.vertices.len()))
+            {
+                return bad(format!(
+                    "mesh {i}: triangle {t:?} past {} vertices",
+                    m.vertices.len()
+                ));
             }
-            if let Some(&mat) = m.triangle_material.iter().find(|&&k| k as usize >= self.materials.len()) {
-                return bad(format!("mesh {i}: material {mat} past {}", self.materials.len()));
+            if let Some(&mat) = m
+                .triangle_material
+                .iter()
+                .find(|&&k| k as usize >= self.materials.len())
+            {
+                return bad(format!(
+                    "mesh {i}: material {mat} past {}",
+                    self.materials.len()
+                ));
             }
-            if m.vertices.iter().any(|v| v.position.iter().chain(&v.normal).chain(&v.uv).any(|x| !x.is_finite())) {
+            if m.vertices.iter().any(|v| {
+                v.position
+                    .iter()
+                    .chain(&v.normal)
+                    .chain(&v.uv)
+                    .any(|x| !x.is_finite())
+            }) {
                 return bad(format!("mesh {i}: a vertex is not finite"));
             }
         }
@@ -232,9 +281,18 @@ impl PlantSource {
         self.validate()?;
         let mut w = Writer(Vec::with_capacity(self.encoded_len_estimate()));
         w.0.extend_from_slice(&MAGIC);
-        w.u32(if self.materials.iter().any(|m| m.opacity.is_some()) { VERSION_OPACITY } else { VERSION });
+        w.u32(if self.materials.iter().any(|m| m.opacity.is_some()) {
+            VERSION_OPACITY
+        } else {
+            VERSION
+        });
         w.u32(0);
-        for n in [self.materials.len(), self.meshes.len(), self.prototypes.len(), self.placements.len()] {
+        for n in [
+            self.materials.len(),
+            self.meshes.len(),
+            self.prototypes.len(),
+            self.placements.len(),
+        ] {
             w.u32(n as u32);
         }
         w.u32(0);
@@ -278,7 +336,19 @@ impl PlantSource {
     }
 
     fn encoded_len_estimate(&self) -> usize {
-        HEADER + FOOTER + self.meshes.iter().map(|m| 8 + m.vertices.len() * 32 + m.triangles.len() * 16).sum::<usize>() + self.prototypes.iter().map(|p| 4 + p.pieces.len() * 52).sum::<usize>() + self.placements.len() * 52
+        HEADER
+            + FOOTER
+            + self
+                .meshes
+                .iter()
+                .map(|m| 8 + m.vertices.len() * 32 + m.triangles.len() * 16)
+                .sum::<usize>()
+            + self
+                .prototypes
+                .iter()
+                .map(|p| 4 + p.pieces.len() * 52)
+                .sum::<usize>()
+            + self.placements.len() * 52
     }
 
     /// Reads a file's bytes: checks the magic, version, size limit and checksum, then every index.
@@ -287,7 +357,11 @@ impl PlantSource {
             return Err(SourceError::TooLarge(bytes.len() as u64));
         }
         if bytes.len() < HEADER + FOOTER {
-            return Err(if bytes.starts_with(&MAGIC) || bytes.len() < 4 { SourceError::Truncated } else { SourceError::NotASource });
+            return Err(if bytes.starts_with(&MAGIC) || bytes.len() < 4 {
+                SourceError::Truncated
+            } else {
+                SourceError::NotASource
+            });
         }
         if bytes[0..4] != MAGIC {
             return Err(SourceError::NotASource);
@@ -311,13 +385,22 @@ impl PlantSource {
         for _ in 0..counts[1] {
             let (nv, nt) = (r.u32()? as usize, r.u32()? as usize);
             r.need(nv * 32 + nt * 16)?;
-            let mut m = SourceMesh { vertices: Vec::with_capacity(nv), triangles: Vec::with_capacity(nt), triangle_material: Vec::with_capacity(nt) };
+            let mut m = SourceMesh {
+                vertices: Vec::with_capacity(nv),
+                triangles: Vec::with_capacity(nt),
+                triangle_material: Vec::with_capacity(nt),
+            };
             for _ in 0..nv {
                 let f: [f32; 8] = std::array::from_fn(|_| r.f32_unchecked());
-                m.vertices.push(SourceVertex { position: [f[0], f[1], f[2]], normal: [f[3], f[4], f[5]], uv: [f[6], f[7]] });
+                m.vertices.push(SourceVertex {
+                    position: [f[0], f[1], f[2]],
+                    normal: [f[3], f[4], f[5]],
+                    uv: [f[6], f[7]],
+                });
             }
             for _ in 0..nt {
-                m.triangles.push([r.u32_unchecked(), r.u32_unchecked(), r.u32_unchecked()]);
+                m.triangles
+                    .push([r.u32_unchecked(), r.u32_unchecked(), r.u32_unchecked()]);
                 m.triangle_material.push(r.u32_unchecked());
             }
             src.meshes.push(m);
@@ -325,15 +408,26 @@ impl PlantSource {
         for _ in 0..counts[2] {
             let n = r.u32()? as usize;
             r.need(n * 52)?;
-            let pieces = (0..n).map(|_| Piece { mesh: r.u32_unchecked(), transform: r.affine_unchecked() }).collect();
+            let pieces = (0..n)
+                .map(|_| Piece {
+                    mesh: r.u32_unchecked(),
+                    transform: r.affine_unchecked(),
+                })
+                .collect();
             src.prototypes.push(Prototype { pieces });
         }
         r.need(counts[3] as usize * 52)?;
         for _ in 0..counts[3] {
-            src.placements.push(Placement { prototype: r.u32_unchecked(), transform: r.affine_unchecked() });
+            src.placements.push(Placement {
+                prototype: r.u32_unchecked(),
+                transform: r.affine_unchecked(),
+            });
         }
         if r.o != body.len() {
-            return Err(SourceError::Invalid(format!("{} bytes after the placements", body.len() - r.o)));
+            return Err(SourceError::Invalid(format!(
+                "{} bytes after the placements",
+                body.len() - r.o
+            )));
         }
         src.validate()?;
         Ok(src)
@@ -343,7 +437,14 @@ impl PlantSource {
 /// A material as both Clade files write it.
 pub(crate) fn write_material(w: &mut Writer, m: &SourceMaterial) {
     w.u32(m.role as u32);
-    w.u32(if m.alpha_cutoff.is_some() { FLAG_ALPHA_TESTED } else { 0 } | if m.two_sided { FLAG_TWO_SIDED } else { 0 } | if m.opacity.is_some() { FLAG_OPACITY } else { 0 });
+    w.u32(
+        if m.alpha_cutoff.is_some() {
+            FLAG_ALPHA_TESTED
+        } else {
+            0
+        } | if m.two_sided { FLAG_TWO_SIDED } else { 0 }
+            | if m.opacity.is_some() { FLAG_OPACITY } else { 0 },
+    );
     w.f32(m.alpha_cutoff.unwrap_or(0.0));
     for c in m.base_color {
         w.f32(c);
@@ -371,17 +472,31 @@ pub(crate) fn read_material(r: &mut Reader) -> Result<SourceMaterial, SourceErro
     let opacity = if flags & FLAG_OPACITY != 0 {
         let (width, height) = (r.u32()?, r.u32()?);
         if width.max(height) > MAX_OPACITY_SIDE {
-            return Err(SourceError::Invalid(format!("an opacity of {width} x {height}")));
+            return Err(SourceError::Invalid(format!(
+                "an opacity of {width} x {height}"
+            )));
         }
         let n = width as usize * height as usize;
         r.need(n)?;
         let alpha = r.b[r.o..r.o + n].to_vec();
         r.o += n;
-        Some(Opacity { width, height, alpha })
+        Some(Opacity {
+            width,
+            height,
+            alpha,
+        })
     } else {
         None
     };
-    Ok(SourceMaterial { name, role, albedo, base_color, alpha_cutoff: (flags & FLAG_ALPHA_TESTED != 0).then_some(cutoff), two_sided: flags & FLAG_TWO_SIDED != 0, opacity })
+    Ok(SourceMaterial {
+        name,
+        role,
+        albedo,
+        base_color,
+        alpha_cutoff: (flags & FLAG_ALPHA_TESTED != 0).then_some(cutoff),
+        two_sided: flags & FLAG_TWO_SIDED != 0,
+        opacity,
+    })
 }
 
 pub(crate) struct Writer(pub(crate) Vec<u8>);
@@ -439,7 +554,8 @@ impl Reader<'_> {
     pub(crate) fn str(&mut self) -> Result<String, SourceError> {
         let n = self.u32()? as usize;
         self.need(n)?;
-        let s = std::str::from_utf8(&self.b[self.o..self.o + n]).map_err(|_| SourceError::Invalid("a name is not UTF-8".into()))?;
+        let s = std::str::from_utf8(&self.b[self.o..self.o + n])
+            .map_err(|_| SourceError::Invalid("a name is not UTF-8".into()))?;
         self.o += n;
         Ok(s.to_owned())
     }
@@ -451,24 +567,93 @@ mod tests {
 
     fn sample() -> PlantSource {
         let quad = SourceMesh {
-            vertices: (0..4).map(|i| SourceVertex { position: [(i & 1) as f32, (i >> 1) as f32, 0.0], normal: [0.0, 0.0, 1.0], uv: [(i & 1) as f32, (i >> 1) as f32] }).collect(),
+            vertices: (0..4)
+                .map(|i| SourceVertex {
+                    position: [(i & 1) as f32, (i >> 1) as f32, 0.0],
+                    normal: [0.0, 0.0, 1.0],
+                    uv: [(i & 1) as f32, (i >> 1) as f32],
+                })
+                .collect(),
             triangles: vec![[0, 1, 3], [0, 3, 2]],
             triangle_material: vec![1, 1],
         };
-        let stem = SourceMesh { vertices: quad.vertices.clone(), triangles: vec![[0, 1, 2]], triangle_material: vec![0] };
-        let shift = |x: f32| [[1.0, 0.0, 0.0, x], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
-        let mirror = [[-1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+        let stem = SourceMesh {
+            vertices: quad.vertices.clone(),
+            triangles: vec![[0, 1, 2]],
+            triangle_material: vec![0],
+        };
+        let shift = |x: f32| {
+            [
+                [1.0, 0.0, 0.0, x],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ]
+        };
+        let mirror = [
+            [-1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ];
         PlantSource {
             materials: vec![
-                SourceMaterial { name: "bark".into(), role: MaterialRole::Solid, albedo: "bark.png".into(), base_color: [1.0; 3], alpha_cutoff: None, two_sided: false, opacity: None },
-                SourceMaterial { name: "leaf".into(), role: MaterialRole::Foliage, albedo: "leaf.png".into(), base_color: [0.2, 0.4, 0.1], alpha_cutoff: Some(0.5), two_sided: true, opacity: None },
+                SourceMaterial {
+                    name: "bark".into(),
+                    role: MaterialRole::Solid,
+                    albedo: "bark.png".into(),
+                    base_color: [1.0; 3],
+                    alpha_cutoff: None,
+                    two_sided: false,
+                    opacity: None,
+                },
+                SourceMaterial {
+                    name: "leaf".into(),
+                    role: MaterialRole::Foliage,
+                    albedo: "leaf.png".into(),
+                    base_color: [0.2, 0.4, 0.1],
+                    alpha_cutoff: Some(0.5),
+                    two_sided: true,
+                    opacity: None,
+                },
             ],
             meshes: vec![stem, quad],
             prototypes: vec![
-                Prototype { pieces: vec![Piece { mesh: 0, transform: IDENTITY }] },
-                Prototype { pieces: vec![Piece { mesh: 0, transform: IDENTITY }, Piece { mesh: 1, transform: shift(1.0) }, Piece { mesh: 1, transform: mirror }] },
+                Prototype {
+                    pieces: vec![Piece {
+                        mesh: 0,
+                        transform: IDENTITY,
+                    }],
+                },
+                Prototype {
+                    pieces: vec![
+                        Piece {
+                            mesh: 0,
+                            transform: IDENTITY,
+                        },
+                        Piece {
+                            mesh: 1,
+                            transform: shift(1.0),
+                        },
+                        Piece {
+                            mesh: 1,
+                            transform: mirror,
+                        },
+                    ],
+                },
             ],
-            placements: vec![Placement { prototype: 0, transform: IDENTITY }, Placement { prototype: 1, transform: shift(2.0) }, Placement { prototype: 1, transform: shift(-2.0) }],
+            placements: vec![
+                Placement {
+                    prototype: 0,
+                    transform: IDENTITY,
+                },
+                Placement {
+                    prototype: 1,
+                    transform: shift(2.0),
+                },
+                Placement {
+                    prototype: 1,
+                    transform: shift(-2.0),
+                },
+            ],
         }
     }
 
@@ -488,11 +673,19 @@ mod tests {
         let plain = sample().encode().unwrap();
         assert_eq!(plain[4..8], VERSION.to_le_bytes());
         let mut s = sample();
-        s.materials[1].opacity = Some(Opacity { width: 3, height: 2, alpha: vec![0, 1, 127, 128, 254, 255] });
+        s.materials[1].opacity = Some(Opacity {
+            width: 3,
+            height: 2,
+            alpha: vec![0, 1, 127, 128, 254, 255],
+        });
         let bytes = s.encode().unwrap();
         assert_eq!(bytes[4..8], VERSION_OPACITY.to_le_bytes());
         assert_eq!(PlantSource::decode(&bytes).unwrap(), s);
-        s.materials[1].opacity = Some(Opacity { width: 3, height: 2, alpha: vec![0; 5] });
+        s.materials[1].opacity = Some(Opacity {
+            width: 3,
+            height: 2,
+            alpha: vec![0; 5],
+        });
         assert!(matches!(s.encode(), Err(SourceError::Invalid(_))));
     }
 
@@ -502,9 +695,15 @@ mod tests {
         let mut flipped = a.clone();
         flipped[40] ^= 1;
         assert_eq!(PlantSource::decode(&flipped), Err(SourceError::Checksum));
-        assert_eq!(PlantSource::decode(&a[..a.len() - 3]), Err(SourceError::Checksum));
+        assert_eq!(
+            PlantSource::decode(&a[..a.len() - 3]),
+            Err(SourceError::Checksum)
+        );
         assert_eq!(PlantSource::decode(b"MPSR"), Err(SourceError::Truncated));
-        assert_eq!(PlantSource::decode(&[0u8; 64]), Err(SourceError::NotASource));
+        assert_eq!(
+            PlantSource::decode(&[0u8; 64]),
+            Err(SourceError::NotASource)
+        );
         let mut v2 = a.clone();
         v2[4] = 3;
         assert_eq!(PlantSource::decode(&v2), Err(SourceError::Version(3)));

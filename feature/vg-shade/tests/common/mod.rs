@@ -1,6 +1,9 @@
 //! What the vg-shade GPU tests share: the device, textures, read-backs and
 //! the synthetic scene's rows. Each test binary uses a part of it.
-#![allow(dead_code, reason = "each test binary uses a part of the shared helpers")]
+#![allow(
+    dead_code,
+    reason = "each test binary uses a part of the shared helpers"
+)]
 
 use glam::Mat4;
 use helio_pass_vg_shade::shader_source;
@@ -16,11 +19,19 @@ pub fn gpu() -> Option<Gpu> {
     // The editor's flags (no validation layer, which would add indirect-call
     // validation the editor runs without); `WGPU_BACKEND` picks the backend.
     let instance = wgpu::Instance::new(
-        wgpu::InstanceDescriptor { flags: wgpu::InstanceFlags::empty(), ..helio_core::wgpu_instance_descriptor() }.with_env(),
+        wgpu::InstanceDescriptor {
+            flags: wgpu::InstanceFlags::empty(),
+            ..helio_core::wgpu_instance_descriptor()
+        }
+        .with_env(),
     );
     let mut adapter = None;
     // `HELIO_TEST_FALLBACK_ADAPTER` set: the software adapter only.
-    let order = if std::env::var_os("HELIO_TEST_FALLBACK_ADAPTER").is_some() { [true, true] } else { [false, true] };
+    let order = if std::env::var_os("HELIO_TEST_FALLBACK_ADAPTER").is_some() {
+        [true, true]
+    } else {
+        [false, true]
+    };
     for force_fallback_adapter in order {
         if let Ok(a) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,

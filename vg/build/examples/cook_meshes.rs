@@ -59,7 +59,9 @@ fn options() -> Result<Options, String> {
             "--keep-cover" => o.keep_cover = true,
             "--profile" => o.profile = true,
             "--threads" => o.threads = Some(value()?.parse().map_err(|_| "--threads: a number")?),
-            "--memory-gib" => o.memory = Some(value()?.parse().map_err(|_| "--memory-gib: a number")?),
+            "--memory-gib" => {
+                o.memory = Some(value()?.parse().map_err(|_| "--memory-gib: a number")?)
+            }
             "--out" => o.out = Some(value()?.into()),
             _ if a.starts_with("--") => return Err(format!("unknown option {a}")),
             _ => o.paths.push(a.into()),
@@ -73,8 +75,12 @@ fn options() -> Result<Options, String> {
 
 fn find(path: &Path, out: &mut Vec<PathBuf>) {
     if path.is_dir() {
-        let mut entries: Vec<PathBuf> =
-            std::fs::read_dir(path).into_iter().flatten().flatten().map(|e| e.path()).collect();
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(path)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
         entries.sort();
         for e in entries {
             if e.is_dir() || e.extension().is_some_and(|x| x == "mesh") {
@@ -87,7 +93,10 @@ fn find(path: &Path, out: &mut Vec<PathBuf>) {
 }
 
 fn name(path: &Path) -> String {
-    path.file_stem().unwrap_or_default().to_string_lossy().into_owned()
+    path.file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// Builds one file; what to say about it.
@@ -102,7 +111,10 @@ fn cook(path: &Path, head: &Head, o: &Options) -> Result<String, String> {
         tri_material: &mesh.materials,
     };
     let loaded = started.elapsed().as_secs_f64();
-    let options = BuildOptions { content_id: head.content, resident_levels: 2 };
+    let options = BuildOptions {
+        content_id: head.content,
+        resident_levels: 2,
+    };
     let mut stages: BTreeMap<Stage, (f64, f64)> = BTreeMap::new();
     let begin = (Instant::now(), process::cpu_seconds());
     let mut last = begin;
@@ -115,7 +127,10 @@ fn cook(path: &Path, head: &Head, o: &Options) -> Result<String, String> {
     });
     let wall = begin.0.elapsed().as_secs_f64();
     let triangles = head.indices / 3;
-    let mut said = format!("{triangles} triangles, {wall:.2} s, {:.0} a second", triangles as f64 / wall);
+    let mut said = format!(
+        "{triangles} triangles, {wall:.2} s, {:.0} a second",
+        triangles as f64 / wall
+    );
     if o.profile {
         let cpu = last.1 - begin.1;
         said += &format!(
@@ -125,7 +140,11 @@ fn cook(path: &Path, head: &Head, o: &Options) -> Result<String, String> {
             batch::build_memory(triangles, head.vertices) >> 20,
         );
         for (stage, (w, c)) in &stages {
-            said += &format!("\n    {:9}{w:8.2} s {:5.1} cores", format!("{stage:?}"), c / w.max(1e-9));
+            said += &format!(
+                "\n    {:9}{w:8.2} s {:5.1} cores",
+                format!("{stage:?}"),
+                c / w.max(1e-9)
+            );
         }
     }
     let bytes = built.map_err(|e| format!("{} ({said})", explain(&e, &input)))?;
@@ -175,14 +194,18 @@ fn main() -> std::process::ExitCode {
         match Head::read(&path, o.keep_cover) {
             Err(e) => fail(&path, &e),
             Ok((_, true)) if !o.force => current += 1,
-            Ok((head, _)) if head.translucent => println!("left {}: translucent surfaces stay classic", name(&path)),
+            Ok((head, _)) if head.translucent => {
+                println!("left {}: translucent surfaces stay classic", name(&path))
+            }
             Ok((head, _)) if !head.wants_virtual_geometry && !o.every => unasked += 1,
             Ok((head, _)) if head.indices < 3 => println!("left {}: no triangles", name(&path)),
             Ok((head, _)) => work.push((path, head)),
         }
     }
-    let costs: Vec<u64> =
-        work.iter().map(|(_, h)| batch::build_memory(h.indices / 3, h.vertices)).collect();
+    let costs: Vec<u64> = work
+        .iter()
+        .map(|(_, h)| batch::build_memory(h.indices / 3, h.vertices))
+        .collect();
     let budget = match o.memory {
         Some(g) => (g * (1u64 << 30) as f64) as u64,
         None => process::free_bytes().map_or(8 << 30, |b| b / 2),
@@ -195,7 +218,12 @@ fn main() -> std::process::ExitCode {
     );
     if o.list {
         for ((path, head), cost) in work.iter().zip(&costs) {
-            println!("{}: {} triangles, about {} MiB", name(path), head.indices / 3, cost >> 20);
+            println!(
+                "{}: {} triangles, about {} MiB",
+                name(path),
+                head.indices / 3,
+                cost >> 20
+            );
         }
         return 0.into();
     }
@@ -212,7 +240,10 @@ fn main() -> std::process::ExitCode {
         }
     });
     for i in too_large {
-        fail(&work[i].0, &format!("needs about {} MiB, more than the budget", costs[i] >> 20));
+        fail(
+            &work[i].0,
+            &format!("needs about {} MiB, more than the budget", costs[i] >> 20),
+        );
     }
     let seconds = started.elapsed().as_secs_f64();
     let failed = failed.into_inner();

@@ -5,6 +5,8 @@
 
 pub mod gltf_extras;
 pub mod instances;
+#[cfg(feature = "prepare")]
+mod plant;
 pub mod rig;
 pub mod settings;
 mod simpler;
@@ -63,7 +65,8 @@ impl Importer for ModelImporter {
             .extension()
             .and_then(|ext| ext.to_str())
             .is_some_and(|ext| ext.to_ascii_lowercase().starts_with("usd"));
-        let keep = usd && settings.keep_instances && !settings.combine_meshes;
+        let plant = usd && settings.plant;
+        let keep = plant || (usd && settings.keep_instances && !settings.combine_meshes);
         let scene = mesh_cache::load_import_scene(source, options, keep)?;
         // A rigged model becomes a linked skeleton, skeletal mesh and
         // animations; anything else is the static mesh it always was.
@@ -80,9 +83,26 @@ impl Importer for ModelImporter {
                 );
             }
             let surfaces = surfaces_of(&scene, source, asset, settings);
-            if !scene.instances.is_empty()
-                || (scene.parts.len() > 1 && !settings.combine_meshes)
-            {
+            if plant && !scene.instances.is_empty() {
+                #[cfg(feature = "prepare")]
+                return plant::import(&scene, source, asset, options, previous, surfaces);
+                #[cfg(not(feature = "prepare"))]
+                return Err("a plant is imported by the editor, which this build is not".into());
+            }
+            if plant {
+                tracing::warn!(
+                    source = %source.display(),
+                    "no mesh of this plant is drawn twice: it has no plant source, and is \
+                     cooked from the mesh like any other"
+                );
+                return mesh_cache::write_static_mesh(scene, asset).map(|asset| Imported {
+                    asset,
+                    outputs: Vec::new(),
+                    surfaces,
+                    parts: Vec::new(),
+                });
+            }
+            if !scene.instances.is_empty() || (scene.parts.len() > 1 && !settings.combine_meshes) {
                 return import_parts(&scene, source, asset, previous, surfaces);
             }
             mesh_cache::write_static_mesh(scene, asset).map(|asset| Imported {
@@ -104,7 +124,7 @@ impl Importer for ModelImporter {
 
 /// The files an import into `asset` writes without looking whether they are
 /// there: the mesh, one `<stem>_<mesh>.mesh` for each mesh of a source with
-/// several, and the list of their instances. A rigged model's set takes free
+/// several, and the list of their instances or the plant source. A rigged model's set takes free
 /// names. Case is ignored, as some file systems do.
 fn may_write(asset: &Path, file: &Path) -> bool {
     let lower = |part: Option<&std::ffi::OsStr>| {
@@ -115,7 +135,9 @@ fn may_write(asset: &Path, file: &Path) -> bool {
     let name = lower(file.file_stem());
     let ext = lower(file.extension());
     asset.parent() == file.parent()
-        && (ext == "mesh" || ext == instances::EXTENSION)
+        && (ext == "mesh"
+            || ext == instances::EXTENSION
+            || (ext == helio_clade_format::source::EXTENSION && name == stem))
         && (name == stem || name.starts_with(&format!("{stem}_")))
 }
 
@@ -290,9 +312,9 @@ fn surfaces_of(
     // What the loader leaves of a glTF: the extensions a surface keeps and
     // the images the document holds itself.
     let document = gltf_extras::GltfDocument::read(source);
-    let complete = source.extension().is_some_and(|ext| {
-        ext.eq_ignore_ascii_case("gltf") || ext.eq_ignore_ascii_case("glb")
-    });
+    let complete = source
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("gltf") || ext.eq_ignore_ascii_case("glb"));
     let nearby = if complete {
         Vec::new()
     } else {
@@ -369,10 +391,15 @@ fn surfaces_of(
                     let resolve = |t: &Option<gltf_extras::SpecGlossTexture>| -> Option<PathBuf> {
                         let t = t.as_ref()?;
                         match (&t.file, &document) {
-                            (Some(file), _) => Some(source.parent().unwrap_or_else(|| Path::new(".")).join(file)),
-                            (None, Some(document)) => {
-                                gltf_extras::write_embedded_image(document, t.image, &images_dir, model_stem)
+                            (Some(file), _) => {
+                                Some(source.parent().unwrap_or_else(|| Path::new(".")).join(file))
                             }
+                            (None, Some(document)) => gltf_extras::write_embedded_image(
+                                document,
+                                t.image,
+                                &images_dir,
+                                model_stem,
+                            ),
                             _ => None,
                         }
                     };
@@ -385,15 +412,29 @@ fn surfaces_of(
                         specular_factor: sg.specular,
                         glossiness_factor: sg.glossiness,
                     };
-                    let uv_set = sg.texture.as_ref().or(sg.specular_texture.as_ref()).map_or(0, |t| t.uv_set);
-                    let identity = SourceUvTransform { offset: [0.0, 0.0], scale: [1.0, 1.0], rotation: 0.0 };
+                    let uv_set = sg
+                        .texture
+                        .as_ref()
+                        .or(sg.specular_texture.as_ref())
+                        .map_or(0, |t| t.uv_set);
+                    let identity = SourceUvTransform {
+                        offset: [0.0, 0.0],
+                        scale: [1.0, 1.0],
+                        rotation: 0.0,
+                    };
                     if diffuse_image.is_some() || specular_image.is_some() {
                         let stem = format!("{model_stem}_{}", file_name_safe(&material.name));
-                        if let Some((base, orm)) = spec_gloss::write_textures(&inputs, &images_dir, &stem) {
+                        if let Some((base, orm)) =
+                            spec_gloss::write_textures(&inputs, &images_dir, &stem)
+                        {
                             surface.images.retain(|i| {
-                                i.role != SourceImageRole::BaseColor && i.role != SourceImageRole::MetallicRoughness
+                                i.role != SourceImageRole::BaseColor
+                                    && i.role != SourceImageRole::MetallicRoughness
                             });
-                            for (role, path) in [(SourceImageRole::BaseColor, base), (SourceImageRole::MetallicRoughness, orm)] {
+                            for (role, path) in [
+                                (SourceImageRole::BaseColor, base),
+                                (SourceImageRole::MetallicRoughness, orm),
+                            ] {
                                 surface.images.push(SourceImage {
                                     role,
                                     path,
@@ -409,8 +450,11 @@ fn surfaces_of(
                             factors.roughness = 1.0;
                         }
                     } else {
-                        let (color, metallic, roughness) =
-                            spec_gloss::convert([sg.diffuse[0], sg.diffuse[1], sg.diffuse[2]], sg.specular, sg.glossiness);
+                        let (color, metallic, roughness) = spec_gloss::convert(
+                            [sg.diffuse[0], sg.diffuse[1], sg.diffuse[2]],
+                            sg.specular,
+                            sg.glossiness,
+                        );
                         factors.base_color = [color[0], color[1], color[2], sg.diffuse[3]];
                         factors.metallic = metallic;
                         factors.roughness = roughness;
@@ -420,13 +464,21 @@ fn surfaces_of(
                 if factors.specular_transmission > 0.0 {
                     let dir = asset.parent().unwrap_or_else(|| Path::new("."));
                     if let Some(path) = document.as_ref().and_then(|document| {
-                        document.transmission_image(slot, &dir.join(format!("{model_stem}_images")), model_stem)
+                        document.transmission_image(
+                            slot,
+                            &dir.join(format!("{model_stem}_images")),
+                            model_stem,
+                        )
                     }) {
                         surface.images.push(SourceImage {
                             role: SourceImageRole::Transmission,
                             path,
                             uv_set: 0,
-                            transform: SourceUvTransform { offset: [0.0, 0.0], scale: [1.0, 1.0], rotation: 0.0 },
+                            transform: SourceUvTransform {
+                                offset: [0.0, 0.0],
+                                scale: [1.0, 1.0],
+                                rotation: 0.0,
+                            },
                             green_down: false,
                             strength: 1.0,
                         });
@@ -572,7 +624,12 @@ mod tests {
         std::fs::write(&source, glb()).unwrap();
         let scene = crate::mesh_cache::load_model_scene(&source, &HashMap::new())
             .expect("a layer-only requirement does not fail the load");
-        let surfaces = surfaces_of(&scene, &source, &dir.join("glass.mesh"), Settings::default());
+        let surfaces = surfaces_of(
+            &scene,
+            &source,
+            &dir.join("glass.mesh"),
+            Settings::default(),
+        );
         let surface = &surfaces[0];
         let factors = surface.factors.expect("a glTF states its constants");
         assert_eq!(factors.specular_transmission, 0.5);
@@ -645,7 +702,9 @@ def Mesh "Back" {
 }
 
 fn file_name_safe(name: &str) -> String {
-    name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect()
+    name.chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect()
 }
 
 #[cfg(test)]
@@ -655,10 +714,20 @@ mod may_write_tests {
     #[test]
     fn an_import_may_write_the_mesh_its_parts_and_their_instances() {
         let asset = Path::new("models/Chair.mesh");
-        for file in ["chair.mesh", "Chair_leg.mesh", "Chair.meshinstances"] {
+        for file in [
+            "chair.mesh",
+            "Chair_leg.mesh",
+            "Chair.meshinstances",
+            "Chair.plantsrc",
+        ] {
             assert!(may_write(asset, &asset.with_file_name(file)), "{file}");
         }
-        for file in ["Chair_wood.png", "Chairs.mesh", "Chair.fbx", "Chair.material"] {
+        for file in [
+            "Chair_wood.png",
+            "Chairs.mesh",
+            "Chair.fbx",
+            "Chair.material",
+        ] {
             assert!(!may_write(asset, &asset.with_file_name(file)), "{file}");
         }
         assert!(!may_write(asset, Path::new("other/Chair.mesh")));

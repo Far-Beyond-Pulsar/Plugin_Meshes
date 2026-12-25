@@ -56,7 +56,10 @@ fn shader_struct_sizes_match_the_uploads() {
     assert_eq!(size("CullParams"), 112);
     // The seed block: the live rows, the first of them, and padding.
     assert_eq!(size("VgSeed"), 16);
-    assert_eq!(size("VgInstanceContext"), std::mem::size_of::<helio_vg_format::GpuVgInstanceContext>() as u32);
+    assert_eq!(
+        size("VgInstanceContext"),
+        std::mem::size_of::<helio_vg_format::GpuVgInstanceContext>() as u32
+    );
     assert_eq!(size("VgBvhNode"), 32);
     assert_eq!(size("VgBvhHeader"), 128);
     assert_eq!(size("PhaseParams"), 16);
@@ -72,11 +75,19 @@ fn the_cull_declares_the_storage_buffers_it_asks_a_device_for() {
     let storage = m
         .global_variables
         .iter()
-        .filter(|(_, v)| matches!(v.space, naga::AddressSpace::Storage { .. }) && v.binding.as_ref().is_some_and(|b| b.group == 0))
+        .filter(|(_, v)| {
+            matches!(v.space, naga::AddressSpace::Storage { .. })
+                && v.binding.as_ref().is_some_and(|b| b.group == 0)
+        })
         .count();
     assert_eq!(storage as u32, helio_pass_vg_cull::STORAGE_BUFFERS);
     for name in ["hiz_tex", "hiz_aux_tex", "vg_contexts", "vg_seed"] {
-        assert!(m.global_variables.iter().any(|(_, v)| v.name.as_deref() == Some(name)), "missing {name}");
+        assert!(
+            m.global_variables
+                .iter()
+                .any(|(_, v)| v.name.as_deref() == Some(name)),
+            "missing {name}"
+        );
     }
 }
 
@@ -84,8 +95,12 @@ fn the_cull_declares_the_storage_buffers_it_asks_a_device_for() {
 #[test]
 fn the_seed_live_module_names_the_format_s_count_word() {
     let src = helio_pass_vg_cull::seed_live_source();
-    assert!(src.contains(&format!("const VGC_SEED_COUNT_WORD: u32 = {}u;", helio_vg_format::INSTANCE_COUNT_WORD)));
-    let m = naga::front::wgsl::parse_str(&src).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));
+    assert!(src.contains(&format!(
+        "const VGC_SEED_COUNT_WORD: u32 = {}u;",
+        helio_vg_format::INSTANCE_COUNT_WORD
+    )));
+    let m =
+        naga::front::wgsl::parse_str(&src).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));
     assert_eq!(m.entry_points.len(), 1);
 }
 
@@ -93,7 +108,10 @@ fn the_seed_live_module_names_the_format_s_count_word() {
 #[test]
 fn cull_shader_validates_with_the_plant_scope_override() {
     let m = module();
-    assert!(m.overrides.iter().any(|(_, o)| o.name.as_deref() == Some("VGC_PLANT_ONLY")));
+    assert!(m
+        .overrides
+        .iter()
+        .any(|(_, o)| o.name.as_deref() == Some("VGC_PLANT_ONLY")));
     let mut validator = naga::valid::Validator::new(
         naga::valid::ValidationFlags::all(),
         naga::valid::Capabilities::all(),
@@ -142,7 +160,9 @@ fn cull_shader_compiles_under_fxc() {
     .validate(&m)
     .unwrap();
     // The HLSL writer takes no overrides: their defaults (the full scope's).
-    let (m, info) = naga::back::pipeline_constants::process_overrides(&m, &info, None, &Default::default()).unwrap();
+    let (m, info) =
+        naga::back::pipeline_constants::process_overrides(&m, &info, None, &Default::default())
+            .unwrap();
     let options = naga::back::hlsl::Options {
         shader_model: naga::back::hlsl::ShaderModel::V5_1,
         fake_missing_bindings: true,
@@ -322,4 +342,20 @@ fn find_fxc() -> Option<std::path::PathBuf> {
         }
     }
     None
+}
+
+/// The traversal's workgroup memory (its job deque, emission staging with the fade words, and
+/// tile table) fits the smallest limit a device may have (wgpu's default, 16384 bytes).
+#[test]
+fn workgroup_memory_fits_the_default_limit() {
+    let m = module();
+    let mut layouter = naga::proc::Layouter::default();
+    layouter.update(m.to_ctx()).unwrap();
+    let bytes: u32 = m
+        .global_variables
+        .iter()
+        .filter(|(_, v)| v.space == naga::AddressSpace::WorkGroup)
+        .map(|(_, v)| layouter[v.ty].size)
+        .sum();
+    assert!(bytes <= 16384, "{bytes} bytes of workgroup memory");
 }

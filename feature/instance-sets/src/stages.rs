@@ -37,7 +37,9 @@ pub(crate) fn layout(
                     min_binding_size: None,
                 },
                 Slot::Read | Slot::Write => wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: matches!(slot, Slot::Read) },
+                    ty: wgpu::BufferBindingType::Storage {
+                        read_only: matches!(slot, Slot::Read),
+                    },
                     has_dynamic_offset: false,
                     min_binding_size: None,
                 },
@@ -50,7 +52,10 @@ pub(crate) fn layout(
             count: None,
         })
         .collect();
-    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some(label), entries: &entries })
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some(label),
+        entries: &entries,
+    })
 }
 
 /// `resources` bound at 0, 1, 2, ...
@@ -58,7 +63,10 @@ pub(crate) fn numbered(resources: Vec<wgpu::BindingResource<'_>>) -> Vec<wgpu::B
     resources
         .into_iter()
         .enumerate()
-        .map(|(binding, resource)| wgpu::BindGroupEntry { binding: binding as u32, resource })
+        .map(|(binding, resource)| wgpu::BindGroupEntry {
+            binding: binding as u32,
+            resource,
+        })
         .collect()
 }
 
@@ -74,7 +82,10 @@ pub(crate) fn pipeline(
         layout: Some(layout),
         module,
         entry_point: Some(entry),
-        compilation_options: wgpu::PipelineCompilationOptions { constants, ..Default::default() },
+        compilation_options: wgpu::PipelineCompilationOptions {
+            constants,
+            ..Default::default()
+        },
         cache: None,
     })
 }
@@ -91,7 +102,10 @@ pub(crate) fn dispatch(
     groups: &[(&wgpu::BindGroup, &[u32])],
     count: Groups<'_>,
 ) {
-    let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some(label), timestamp_writes: None });
+    let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
+        label: Some(label),
+        timestamp_writes: None,
+    });
     pass.set_pipeline(pipeline);
     for (index, (group, offsets)) in groups.iter().enumerate() {
         pass.set_bind_group(index as u32, *group, *offsets);
@@ -109,13 +123,19 @@ pub(crate) fn grown(held: u32, asked: u32, limit: u32) -> u32 {
         return held;
     }
     let wanted = asked.saturating_add(asked / 4);
-    wanted.checked_next_power_of_two().unwrap_or(u32::MAX).min(limit).max(held)
+    wanted
+        .checked_next_power_of_two()
+        .unwrap_or(u32::MAX)
+        .min(limit)
+        .max(held)
 }
 
 /// The most rows of `bytes` each one binding holds.
 pub(crate) fn rows_bound(device: &wgpu::Device, bytes: u64) -> u32 {
     let limits = device.limits();
-    let most = limits.max_buffer_size.min(limits.max_storage_buffer_binding_size);
+    let most = limits
+        .max_buffer_size
+        .min(limits.max_storage_buffer_binding_size);
     u32::try_from(most / bytes).unwrap_or(u32::MAX)
 }
 
@@ -139,7 +159,11 @@ pub(crate) struct Counters {
 
 impl Counters {
     pub(crate) fn new(label: &'static str, most: usize) -> Self {
-        Self { pool: ReadbackPool::new(label), most, flying: VecDeque::new() }
+        Self {
+            pool: ReadbackPool::new(label),
+            most,
+            flying: VecDeque::new(),
+        }
     }
 
     /// The counters of the earliest frame not yet taken, once.
@@ -150,7 +174,12 @@ impl Counters {
         }
         while self.flying.front()?.ready.load(Ordering::Acquire) {
             let copy = self.flying.pop_front()?;
-            let words = copy.buffer.slice(..).get_mapped_range().map(|bytes| bytemuck::pod_collect_to_vec(&bytes)).ok();
+            let words = copy
+                .buffer
+                .slice(..)
+                .get_mapped_range()
+                .map(|bytes| bytemuck::pod_collect_to_vec(&bytes))
+                .ok();
             copy.buffer.unmap();
             if copy.counts {
                 return words.map(|words| (words, copy.of));
@@ -177,7 +206,13 @@ impl Counters {
         if room {
             let buffer = self.pool.get(device, bytes);
             cmds.copy_buffer_to_buffer(counters, 0, &buffer, 0, bytes);
-            self.flying.push_back(Copy { buffer, ready: Arc::default(), mapping: false, counts: true, of });
+            self.flying.push_back(Copy {
+                buffer,
+                ready: Arc::default(),
+                mapping: false,
+                counts: true,
+                of,
+            });
         }
         room
     }

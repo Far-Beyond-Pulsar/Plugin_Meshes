@@ -373,13 +373,20 @@ fn run(g: &Gpu, s: &Scene, alpha: &Alpha, software: bool) -> Run {
     let objects = buffer_init(g, "objects", &object, st);
     let hw_indirect = buffer_init(g, "hw indirect", &hw, wgpu::BufferUsages::INDIRECT);
     // Every hardware bin's base is row 0.
-    let hw_ranges = buffer_init(g, "hw ranges", &[0u32; 2 * HW_DRAWS], wgpu::BufferUsages::VERTEX);
+    let hw_ranges = buffer_init(
+        g,
+        "hw ranges",
+        &[0u32; 2 * HW_DRAWS],
+        wgpu::BufferUsages::VERTEX,
+    );
     let sw_meta_buf = buffer_init(g, "sw meta", &sw_meta, st);
     let sw_dispatch_buf = buffer_init(g, "sw dispatch", &sw_dispatch, wgpu::BufferUsages::INDIRECT);
     let view_refs: Vec<&wgpu::TextureView> = alpha.views.iter().collect();
 
     let inputs = VgRasterInputs {
+        fade_base: 0,
         frame: 0,
+        render_scale: 1.0,
         camera: &camera,
         view_index: 0,
         pages: &pages,
@@ -474,7 +481,13 @@ fn rasters_alike_share_the_masked_pipelines() {
     let Some(g) = gpu() else { return };
     let share = VgMaskedShare::default();
     let raster = |row_dissolve| {
-        let mut raster = VgRaster::new(&g.device, VgRasterConfig { row_dissolve, ..Default::default() });
+        let mut raster = VgRaster::new(
+            &g.device,
+            VgRasterConfig {
+                row_dissolve,
+                ..Default::default()
+            },
+        );
         raster.share_masked(&share);
         raster
     };

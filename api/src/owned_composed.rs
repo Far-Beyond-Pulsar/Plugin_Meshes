@@ -103,8 +103,9 @@ pub const OWNED_PLACEMENTS: helio_core::BufferContract<OwnedPlacement> =
     helio_core::BufferContract::new("owned_placements");
 
 /// The part table of every owned composed mesh (`helio_vg_format::composed`).
-pub const OWNED_COMPOSED_PARTS: helio_core::BufferContract<helio_vg_format::composed::ComposedPart> =
-    helio_core::BufferContract::new("owned_composed_parts");
+pub const OWNED_COMPOSED_PARTS: helio_core::BufferContract<
+    helio_vg_format::composed::ComposedPart,
+> = helio_core::BufferContract::new("owned_composed_parts");
 
 /// The rows in WGSL (`//!use mesh_owned_composed`): `OwnedComposed`, `OwnedPlacement`,
 /// `owned_placement_matrix`, `owned_composed_has_proxy`.
@@ -119,7 +120,10 @@ mod tests {
     fn rows_have_their_sizes() {
         assert_eq!(std::mem::size_of::<OwnedComposedRow>(), 52);
         assert_eq!(std::mem::size_of::<OwnedPlacement>(), 96);
-        assert!(!OwnedComposedRow::default().has_proxy(), "a zeroed row has no proxy");
+        assert!(
+            !OwnedComposedRow::default().has_proxy(),
+            "a zeroed row has no proxy"
+        );
     }
 
     /// The snippet validates in a reader, and its rows are laid out as the Rust ones: the sizes,
@@ -139,42 +143,96 @@ fn main() {
 }
 ";
         let source = helio_core::shader::resolve_with(reader, &[OWNED_COMPOSED_SNIPPET]);
-        let module = naga::front::wgsl::parse_str(&source).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
-        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
-            .validate(&module)
-            .unwrap_or_else(|e| panic!("{e:?}"));
+        let module = naga::front::wgsl::parse_str(&source)
+            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("{e:?}"));
         let layout = |name: &str| -> (usize, Vec<(String, usize)>) {
             module
                 .types
                 .iter()
                 .find_map(|(_, ty)| match &ty.inner {
-                    naga::TypeInner::Struct { members, span } if ty.name.as_deref() == Some(name) => Some((
-                        *span as usize,
-                        members.iter().map(|m| (m.name.clone().unwrap_or_default(), m.offset as usize)).collect(),
-                    )),
+                    naga::TypeInner::Struct { members, span }
+                        if ty.name.as_deref() == Some(name) =>
+                    {
+                        Some((
+                            *span as usize,
+                            members
+                                .iter()
+                                .map(|m| (m.name.clone().unwrap_or_default(), m.offset as usize))
+                                .collect(),
+                        ))
+                    }
                     _ => None,
                 })
                 .unwrap_or_else(|| panic!("no struct {name}"))
         };
         let offset = |fields: &[(String, usize)], name: &str| {
-            fields.iter().find(|(n, _)| n == name).unwrap_or_else(|| panic!("no field {name}")).1
+            fields
+                .iter()
+                .find(|(n, _)| n == name)
+                .unwrap_or_else(|| panic!("no field {name}"))
+                .1
         };
         let (size, fields) = layout("OwnedComposed");
         assert_eq!(size, std::mem::size_of::<OwnedComposedRow>());
-        assert_eq!(offset(&fields, "placement_clusters"), std::mem::offset_of!(OwnedComposedRow, placement_clusters));
-        assert_eq!(offset(&fields, "proxy_clusters"), std::mem::offset_of!(OwnedComposedRow, proxy_clusters));
-        assert_eq!(offset(&fields, "proxy_asset_slot"), std::mem::offset_of!(OwnedComposedRow, proxy_asset_slot));
-        assert_eq!(offset(&fields, "proxy_section_first"), std::mem::offset_of!(OwnedComposedRow, proxy_section_first));
-        assert_eq!(offset(&fields, "proxy_section_count"), std::mem::offset_of!(OwnedComposedRow, proxy_section_count));
-        assert_eq!(offset(&fields, "proxy_error"), std::mem::offset_of!(OwnedComposedRow, proxy_error));
-        assert_eq!(offset(&fields, "proxy_pixels"), std::mem::offset_of!(OwnedComposedRow, proxy_pixels));
-        assert_eq!(offset(&fields, "proxy_sky"), std::mem::offset_of!(OwnedComposedRow, proxy_sky));
+        assert_eq!(
+            offset(&fields, "placement_clusters"),
+            std::mem::offset_of!(OwnedComposedRow, placement_clusters)
+        );
+        assert_eq!(
+            offset(&fields, "proxy_clusters"),
+            std::mem::offset_of!(OwnedComposedRow, proxy_clusters)
+        );
+        assert_eq!(
+            offset(&fields, "proxy_asset_slot"),
+            std::mem::offset_of!(OwnedComposedRow, proxy_asset_slot)
+        );
+        assert_eq!(
+            offset(&fields, "proxy_section_first"),
+            std::mem::offset_of!(OwnedComposedRow, proxy_section_first)
+        );
+        assert_eq!(
+            offset(&fields, "proxy_section_count"),
+            std::mem::offset_of!(OwnedComposedRow, proxy_section_count)
+        );
+        assert_eq!(
+            offset(&fields, "proxy_error"),
+            std::mem::offset_of!(OwnedComposedRow, proxy_error)
+        );
+        assert_eq!(
+            offset(&fields, "proxy_pixels"),
+            std::mem::offset_of!(OwnedComposedRow, proxy_pixels)
+        );
+        assert_eq!(
+            offset(&fields, "proxy_sky"),
+            std::mem::offset_of!(OwnedComposedRow, proxy_sky)
+        );
         let (size, fields) = layout("OwnedPlacement");
         assert_eq!(size, std::mem::size_of::<OwnedPlacement>());
-        assert_eq!(offset(&fields, "sphere"), std::mem::offset_of!(OwnedPlacement, sphere));
-        assert_eq!(offset(&fields, "asset_slot"), std::mem::offset_of!(OwnedPlacement, asset_slot));
-        assert_eq!(offset(&fields, "object_offset"), std::mem::offset_of!(OwnedPlacement, object_offset));
-        assert_eq!(offset(&fields, "max_error"), std::mem::offset_of!(OwnedPlacement, max_error));
-        assert_eq!(offset(&fields, "sky"), std::mem::offset_of!(OwnedPlacement, sky));
+        assert_eq!(
+            offset(&fields, "sphere"),
+            std::mem::offset_of!(OwnedPlacement, sphere)
+        );
+        assert_eq!(
+            offset(&fields, "asset_slot"),
+            std::mem::offset_of!(OwnedPlacement, asset_slot)
+        );
+        assert_eq!(
+            offset(&fields, "object_offset"),
+            std::mem::offset_of!(OwnedPlacement, object_offset)
+        );
+        assert_eq!(
+            offset(&fields, "max_error"),
+            std::mem::offset_of!(OwnedPlacement, max_error)
+        );
+        assert_eq!(
+            offset(&fields, "sky"),
+            std::mem::offset_of!(OwnedPlacement, sky)
+        );
     }
 }

@@ -170,7 +170,10 @@ fn a_glowing_mesh_bakes_its_emission_and_a_dark_one_no_layer_for_it() {
     let glowing = painted([1.0, 0.25, 0.0], 4.0);
     let desc = glowing.desc;
     assert!((desc.emissive - 4.0).abs() < 0.01, "{}", desc.emissive);
-    assert_eq!(glowing.levels[0][MAP_COLOUR].len(), 2 * desc.level_texels(0));
+    assert_eq!(
+        glowing.levels[0][MAP_COLOUR].len(),
+        2 * desc.level_texels(0)
+    );
     // The layer after the colour: sqrt of each component over the largest.
     let at = desc.level_texels(0)
         + (desc.frame[1] + desc.frame[1] / 2) as usize * desc.level_size(0)[0] as usize
@@ -180,7 +183,10 @@ fn a_glowing_mesh_bakes_its_emission_and_a_dark_one_no_layer_for_it() {
         assert!(got.abs_diff(want) <= 2, "{texel:?}");
     }
     // The rest of the atlas is what the dark mesh bakes to.
-    assert_eq!(glowing.levels[0][MAP_COLOUR][..desc.level_texels(0)], dark.levels[0][MAP_COLOUR][..]);
+    assert_eq!(
+        glowing.levels[0][MAP_COLOUR][..desc.level_texels(0)],
+        dark.levels[0][MAP_COLOUR][..]
+    );
 }
 
 /// A near drawer writes the material's own occlusion to the G-buffer
@@ -261,9 +267,7 @@ fn a_ray_goes_on_through_every_hole_to_the_surface_behind() {
     // The view along -Z.
     let front = (0..9)
         .map(|v| [v % 3, v / 3])
-        .find(|&cell| {
-            helio_impostor_format::frame_dir(ViewMapping::Sphere, cell, 3).z > 0.99
-        })
+        .find(|&cell| helio_impostor_format::frame_dir(ViewMapping::Sphere, cell, 3).z > 0.99)
         .expect("a view from the front");
     let colour = centre(&impostor, MAP_COLOUR, front);
     assert!(colour[0] > 250 && colour[1] < 5, "{colour:?}");

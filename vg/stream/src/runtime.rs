@@ -36,8 +36,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 pub struct VgRuntimeSettings {
     pub mode: VgMode,
     /// Screen-space error threshold in pixels: the one thing that drives LOD.
-    /// In display pixels: a graph's passes read it times their
-    /// [`crate::VgSettings::render_scale`].
+    /// In display pixels: the passes read it times their frame's scale
+    /// (`helio_core::DisplayPixels`).
     pub tau_px: f32,
     /// Prefetch band: child pages are requested while the projected error exceeds
     /// `tau_px / prefetch_factor`, so fine pages are resident before the cut needs
@@ -75,6 +75,8 @@ pub struct VgRuntimeSettings {
     pub sw_edge_masked_px: f32,
     /// How far under the threshold a refined group is held (`VgCullConfig::level_hysteresis`).
     pub level_hysteresis: f32,
+    /// Width of the cross-fade between levels (`VgCullConfig::level_fade_band`).
+    pub level_fade_band: f32,
     /// Whether the scene's ordinary meshes draw with virtual geometry. False while the machinery
     /// runs only for owners that draw their own instances (Clade foliage with the project's mode
     /// off): the meshes keep their classic geometry and the renderer's decision for them is no.
@@ -102,6 +104,7 @@ impl Default for VgRuntimeSettings {
             sw_edge_px: 4.0,
             sw_edge_masked_px: 4.0,
             level_hysteresis: 0.25,
+            level_fade_band: 0.0,
             meshes: true,
             foliage_cull: helio_vg_format::VgCullScope::Full,
         }
@@ -221,7 +224,11 @@ pub fn content_words(content_id: u128) -> [u64; 2] {
 /// Milliseconds since this process first asked (a monotonic clock for report leases).
 fn report_clock_ms() -> u64 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+        + 1
 }
 
 impl VgRuntime {
@@ -496,7 +503,9 @@ impl VgRuntime {
         store.set_device_polling(owns_device);
         store.after_submit();
         store.update();
-        let most = settings.coarsest_tau_px.map_or(1.0, |px| px / settings.tau_px);
+        let most = settings
+            .coarsest_tau_px
+            .map_or(1.0, |px| px / settings.tau_px);
         let raise = store.core_mut().step_pressure(most);
         self.0.raise.store(raise.to_bits(), Ordering::Relaxed);
     }
@@ -506,7 +515,11 @@ impl VgRuntime {
     /// while the settings name none.
     pub fn set_card_memory(&self, card: Option<CardMemory>) {
         let mut state = lock(&self.0.state);
-        let Some((pool, most)) = state.store.as_ref().map(|s| (s.pool_bytes(), s.pool_ceiling_bytes())) else {
+        let Some((pool, most)) = state
+            .store
+            .as_ref()
+            .map(|s| (s.pool_bytes(), s.pool_ceiling_bytes()))
+        else {
             return;
         };
         let now = state.automatic.unwrap_or(crate::pool_size::FLOOR);
@@ -622,7 +635,9 @@ impl VgRuntime {
 impl VgRuntime {
     /// Say whether the cull replaced the asked scope ([`Self::foliage_cull_fell_back`]).
     pub fn set_foliage_cull_fell_back(&self, fell_back: bool) {
-        self.0.foliage_cull_fell_back.store(fell_back, Ordering::Relaxed);
+        self.0
+            .foliage_cull_fell_back
+            .store(fell_back, Ordering::Relaxed);
     }
 
     /// Whether the cull tests plants in full although [`VgRuntimeSettings::foliage_cull`]
@@ -641,11 +656,14 @@ impl VgRuntime {
     /// counters stop on their own once it is hidden).
     pub fn request_report_for(&self, lease: std::time::Duration) {
         let until = report_clock_ms() + lease.as_millis() as u64;
-        self.0.report_lease_until.fetch_max(until, Ordering::Relaxed);
+        self.0
+            .report_lease_until
+            .fetch_max(until, Ordering::Relaxed);
     }
 
     pub fn report_requested(&self) -> bool {
-        self.0.report_requested.load(Ordering::Relaxed) || report_clock_ms() < self.0.report_lease_until.load(Ordering::Relaxed)
+        self.0.report_requested.load(Ordering::Relaxed)
+            || report_clock_ms() < self.0.report_lease_until.load(Ordering::Relaxed)
     }
 
     /// A new report sample (the frame's run's cull, a few frames old).

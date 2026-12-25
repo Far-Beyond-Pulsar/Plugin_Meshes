@@ -10,8 +10,8 @@ use crate::Mesh;
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 use helio_impostor_format::{
-    cropped_side, frame_basis, frame_dir, mip_count, oct_encode, Impostor, ImpostorDesc, LightThrough,
-    ViewMapping, MAPS, MAP_COLOUR, MAP_DEPTH, MAP_NORMAL, MAP_SURFACE,
+    cropped_side, frame_basis, frame_dir, mip_count, oct_encode, Impostor, ImpostorDesc,
+    LightThrough, ViewMapping, MAPS, MAP_COLOUR, MAP_DEPTH, MAP_NORMAL, MAP_SURFACE,
 };
 use rayon::prelude::*;
 
@@ -241,16 +241,29 @@ impl Texel {
     /// (`reach` deep, in radii) that holds the most of it. The mean of leaves metres apart is a depth where nothing
     /// is, which draws a crown as smeared sheets.
     fn over(children: [&Texel; 4], reach: f32) -> Self {
-        let within = |near: f32, c: &Texel| c.coverage > 0.0 && c.depth <= near && c.depth > near - reach;
+        let within =
+            |near: f32, c: &Texel| c.coverage > 0.0 && c.depth <= near && c.depth > near - reach;
         let layer = children
             .iter()
             .filter(|c| c.coverage > 0.0)
-            .map(|c| (children.iter().filter(|o| within(c.depth, o)).map(|o| o.coverage).sum::<f32>(), c.depth))
+            .map(|c| {
+                (
+                    children
+                        .iter()
+                        .filter(|o| within(c.depth, o))
+                        .map(|o| o.coverage)
+                        .sum::<f32>(),
+                    c.depth,
+                )
+            })
             .max_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
         let Some((_, near)) = layer else {
             return Self::empty();
         };
-        let outside = Texel { coverage: 0.0, ..Self::empty() };
+        let outside = Texel {
+            coverage: 0.0,
+            ..Self::empty()
+        };
         let mut out = Self::average(children.map(|c| if within(near, c) { c } else { &outside }));
         out.coverage = children.iter().map(|c| c.coverage).sum::<f32>() * 0.25;
         out
@@ -309,7 +322,13 @@ fn light_through(texels: &[Texel]) -> LightThrough {
     if t <= 0.0 || (d <= 0.0 && [dr, dg, db] == [0.0; 3]) {
         return LightThrough::default();
     }
-    let tint = [(r, dr), (g, dg), (b, db)].map(|(c, shift)| if c > 0.0 { (1.0 + shift / c) as f32 } else { 1.0 });
+    let tint = [(r, dr), (g, dg), (b, db)].map(|(c, shift)| {
+        if c > 0.0 {
+            (1.0 + shift / c) as f32
+        } else {
+            1.0
+        }
+    });
     LightThrough::new(tint, (d / t) as f32)
 }
 
@@ -402,8 +421,11 @@ impl Plan {
             let cell = [view % desc.grid as usize, view / desc.grid as usize];
             let y = cell[1] * fh + line % fh;
             // A texel nothing covered is the empty one, whatever traced it.
-            sheet[y * width + cell[0] * fw + x_in] =
-                if texel.coverage > 0.0 { *texel } else { Texel::empty() };
+            sheet[y * width + cell[0] * fw + x_in] = if texel.coverage > 0.0 {
+                *texel
+            } else {
+                Texel::empty()
+            };
         }
     }
 
@@ -412,7 +434,11 @@ impl Plan {
     /// spread into its empty texels. Works in the sheet: one level and its
     /// four maps at a time.
     pub fn finish(&self, sheet: Vec<Texel>) -> Impostor {
-        assert_eq!(sheet.len(), self.desc.level_texels(0), "the atlas's level 0");
+        assert_eq!(
+            sheet.len(),
+            self.desc.level_texels(0),
+            "the atlas's level 0"
+        );
         let mut atlas = sheet;
         // The largest emission of any covered texel; 0: the atlas has no
         // emission layer.
@@ -436,11 +462,7 @@ impl Plan {
             levels.push(std::array::from_fn(|m| {
                 let mut map: Vec<[u8; 4]> = atlas.par_iter().map(|t| t.quantise()[m]).collect();
                 if desc.map_layers(m) > 1 {
-                    map.par_extend(
-                        atlas
-                            .par_iter()
-                            .map(|t| t.quantise_emissive(desc.emissive)),
-                    );
+                    map.par_extend(atlas.par_iter().map(|t| t.quantise_emissive(desc.emissive)));
                 }
                 map
             }));
@@ -452,12 +474,15 @@ impl Plan {
                     .into_par_iter()
                     .map(|i| {
                         let (x, y) = (i % nw as usize * 2, i / nw as usize * 2);
-                        Texel::over([
-                            &atlas[y * w + x],
-                            &atlas[y * w + x + 1],
-                            &atlas[(y + 1) * w + x],
-                            &atlas[(y + 1) * w + x + 1],
-                        ], reach)
+                        Texel::over(
+                            [
+                                &atlas[y * w + x],
+                                &atlas[y * w + x + 1],
+                                &atlas[(y + 1) * w + x],
+                                &atlas[(y + 1) * w + x + 1],
+                            ],
+                            reach,
+                        )
                     })
                     .collect();
             }
@@ -491,7 +516,11 @@ mod sheet_tests {
     }
 
     fn texel(depth: f32, coverage: f32) -> Texel {
-        Texel { depth, coverage, ..Texel::empty() }
+        Texel {
+            depth,
+            coverage,
+            ..Texel::empty()
+        }
     }
 
     /// A texel traced at index i lands in its view's cell, row by row; an
@@ -502,7 +531,9 @@ mod sheet_tests {
         let mut sheet = plan.sheet();
         assert_eq!(sheet.len(), 64);
         // View 3 (cell 1, 1), its row 2, column 1: trace index 3 * 16 + 2 * 4 + 1.
-        let traced: Vec<Texel> = (0..plan.texels()).map(|i| texel(i as f32, if i == 5 { 0.0 } else { 1.0 })).collect();
+        let traced: Vec<Texel> = (0..plan.texels())
+            .map(|i| texel(i as f32, if i == 5 { 0.0 } else { 1.0 }))
+            .collect();
         // In two batches, as a tracer hands them out.
         plan.place(&mut sheet, 0, &traced[..40]);
         plan.place(&mut sheet, 40, &traced[40..]);
@@ -548,7 +579,9 @@ mod sheet_tests {
             }
         };
         let plan = plan_2x2();
-        let traced: Vec<Texel> = (0..plan.texels()).map(|i| of(if i % 8 == 0 { berry } else { leaf })).collect();
+        let traced: Vec<Texel> = (0..plan.texels())
+            .map(|i| of(if i % 8 == 0 { berry } else { leaf }))
+            .collect();
         let mut sheet = plan.sheet();
         plan.place(&mut sheet, 0, &traced);
         let through = plan.finish(sheet).desc.light_through;
@@ -558,16 +591,27 @@ mod sheet_tests {
             std::array::from_fn(|i| albedo[i] * amount * through.tint()[i])
         };
         for (got, want) in drawn(leaf).iter().zip(leaf.1) {
-            assert!((got - want).abs() < 0.1 * want + 0.002, "leaf {:?}", drawn(leaf));
+            assert!(
+                (got - want).abs() < 0.1 * want + 0.002,
+                "leaf {:?}",
+                drawn(leaf)
+            );
         }
         // One share for the sheet let 0.33 of the red through the berry.
         assert!(drawn(berry)[0] < 0.05, "berry {:?}", drawn(berry));
 
         // Materials that say nothing: the atlas says nothing.
         let mut sheet = plan.sheet();
-        let plain = Texel { through_shift: [0.0; 3], directional: 0.0, ..of(leaf) };
+        let plain = Texel {
+            through_shift: [0.0; 3],
+            directional: 0.0,
+            ..of(leaf)
+        };
         plan.place(&mut sheet, 0, &vec![plain; plan.texels()]);
-        assert_eq!(plan.finish(sheet).desc.light_through, LightThrough::default());
+        assert_eq!(
+            plan.finish(sheet).desc.light_through,
+            LightThrough::default()
+        );
     }
 
     /// A sheet whose covered texels glow gets an emission layer over its
@@ -596,7 +640,10 @@ mod sheet_tests {
         // sqrt(1), sqrt(1/4), 0 of the scale; the colour layer is as without it.
         assert_eq!(atlas.levels[0][MAP_COLOUR][64], [255, 128, 0, 255]);
         assert_eq!(atlas.levels[1][MAP_COLOUR][16], [255, 128, 0, 255]);
-        assert_eq!(atlas.levels[0][MAP_COLOUR][..64], dark.levels[0][MAP_COLOUR][..]);
+        assert_eq!(
+            atlas.levels[0][MAP_COLOUR][..64],
+            dark.levels[0][MAP_COLOUR][..]
+        );
     }
 
     /// Finishing in place keeps level 1 the coverage-weighted mean of the
@@ -626,7 +673,10 @@ mod square_tests {
 
     #[test]
     fn a_texel_size_scales_the_frame_with_the_mesh_and_is_capped() {
-        let by_texel = BakeOptions { texel: 0.055, ..Default::default() };
+        let by_texel = BakeOptions {
+            texel: 0.055,
+            ..Default::default()
+        };
         // A 16 m tree (radius 8): 291 texels, rounded up to 32.
         assert_eq!(square_side(&by_texel, 8.0), 320);
         // A 30 m tree is capped at 448.
@@ -637,6 +687,15 @@ mod square_tests {
         let fixed = BakeOptions::default();
         assert_eq!(square_side(&fixed, 0.2), 256);
         assert_eq!(square_side(&fixed, 15.0), 256);
-        assert_eq!(square_side(&BakeOptions { resolution: 100, ..fixed }, 1.0), 128);
+        assert_eq!(
+            square_side(
+                &BakeOptions {
+                    resolution: 100,
+                    ..fixed
+                },
+                1.0
+            ),
+            128
+        );
     }
 }

@@ -122,7 +122,10 @@ fn run_over(source: &str, entry: &str, count: usize, cover: &[[f32; 4]]) -> Opti
         mapped_at_creation: false,
     });
     queue.write_buffer(&grid, 0, bytemuck::cast_slice(cover));
-    let grid_entry = [wgpu::BindGroupEntry { binding: 6, resource: grid.as_entire_binding() }];
+    let grid_entry = [wgpu::BindGroupEntry {
+        binding: 6,
+        resource: grid.as_entire_binding(),
+    }];
     let empty = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: None,
         layout: &pipeline.get_bind_group_layout(0),
@@ -131,7 +134,10 @@ fn run_over(source: &str, entry: &str, count: usize, cover: &[[f32; 4]]) -> Opti
     let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: None,
         layout: &pipeline.get_bind_group_layout(1),
-        entries: &[wgpu::BindGroupEntry { binding: 0, resource: out.as_entire_binding() }],
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: out.as_entire_binding(),
+        }],
     });
     let mut encoder = device.create_command_encoder(&Default::default());
     {
@@ -143,7 +149,8 @@ fn run_over(source: &str, entry: &str, count: usize, cover: &[[f32; 4]]) -> Opti
     }
     encoder.copy_buffer_to_buffer(&out, 0, &read, 0, size);
     queue.submit([encoder.finish()]);
-    read.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
+    read.slice(..)
+        .map_async(wgpu::MapMode::Read, |r| r.unwrap());
     device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     let mapped = read.slice(..).get_mapped_range().expect("mapped");
     Some(bytemuck::cast_slice(&mapped).to_vec())
@@ -153,10 +160,14 @@ fn run_over(source: &str, entry: &str, count: usize, cover: &[[f32; 4]]) -> Opti
 #[test]
 fn the_staged_shader_validates() {
     let text = helio_core::shader::resolve_with(STAGED, &SNIPPETS);
-    let module = wgpu::naga::front::wgsl::parse_str(&text).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&text)));
-    wgpu::naga::valid::Validator::new(wgpu::naga::valid::ValidationFlags::all(), wgpu::naga::valid::Capabilities::all())
-        .validate(&module)
+    let module = wgpu::naga::front::wgsl::parse_str(&text)
         .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&text)));
+    wgpu::naga::valid::Validator::new(
+        wgpu::naga::valid::ValidationFlags::all(),
+        wgpu::naga::valid::Capabilities::all(),
+    )
+    .validate(&module)
+    .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&text)));
     let copies = helio_core::shader::value_array_copies(&text).unwrap();
     assert!(copies.is_empty(), "{copies:#?}");
 }
@@ -188,16 +199,35 @@ fn the_crowns_return_what_the_gap_model_says_and_hide_the_sky_it_says() {
             let c = f64::from(*c);
             let [vis, sky_back, sun_back, sun_vis] = v[i].map(f64::from);
             let close = |got: f64, want: f64, what: &str| {
-                assert!((got - want).abs() <= 1e-3 + 2e-3 * want, "{c} crowns, {what}: {got} not {want}");
+                assert!(
+                    (got - want).abs() <= 1e-3 + 2e-3 * want,
+                    "{c} crowns, {what}: {got} not {want}"
+                );
             };
             close(vis, visibility(c), "the sky through the gaps");
             close(sun_vis, vis, "the same gaps");
-            close(sky_back, returned(c, 1.0, 0.0, 1.0), "the sky the crowns pass on");
-            close(sun_back, returned(c, 0.0, f64::from(SUN), f64::from(SUN_COSINE)), "the sun the crowns pass on");
+            close(
+                sky_back,
+                returned(c, 1.0, 0.0, 1.0),
+                "the sky the crowns pass on",
+            );
+            close(
+                sun_back,
+                returned(c, 0.0, f64::from(SUN), f64::from(SUN_COSINE)),
+                "the sun the crowns pass on",
+            );
             // What is hidden is what the crowns seen stand for: never more light than the open sky sends.
-            assert!(sky_back <= 1.0 - vis + 1e-4, "{c} crowns: {sky_back} returned of {} hidden", 1.0 - vis);
+            assert!(
+                sky_back <= 1.0 - vis + 1e-4,
+                "{c} crowns: {sky_back} returned of {} hidden",
+                1.0 - vis
+            );
         }
-        assert_eq!(v[0], [1.0, 0.0, 0.0, 1.0], "no crowns: the open sky, nothing returned");
+        assert_eq!(
+            v[0],
+            [1.0, 0.0, 0.0, 1.0],
+            "no crowns: the open sky, nothing returned"
+        );
     }
 }
 
@@ -233,7 +263,8 @@ fn two_stream(crowns: f64, leaf_area: f64, sigma: [f64; 3], sun: f64, m: f64) ->
     let v = visibility(opaque);
     let lai = crowns * leaf_area;
     let rgb = sigma.map(|s| {
-        (scattered(s, DIFFUSE_EXTINCTION, lai) + sun * scattered(s, 0.5 / m.max(0.05), lai)) * (1.0 - v)
+        (scattered(s, DIFFUSE_EXTINCTION, lai) + sun * scattered(s, 0.5 / m.max(0.05), lai))
+            * (1.0 - v)
     });
     (v, rgb)
 }
@@ -257,16 +288,23 @@ fn the_staged_two_stream_canopy_returns_the_published_light() {
     let rho_cd = canopy_reflectance(par, DIFFUSE_EXTINCTION);
     assert!((rho_cd - 0.036).abs() < 0.002, "rho_cd {rho_cd}");
     let floor = through(par, DIFFUSE_EXTINCTION, 4.5);
-    assert!((0.03..0.05).contains(&floor), "PAR through LAI 4.5: {floor}");
+    assert!(
+        (0.03..0.05).contains(&floor),
+        "PAR through LAI 4.5: {floor}"
+    );
 
     let s = RayTracingSettings::default();
-    let sigma: [f64; 3] =
-        std::array::from_fn(|c| f64::from(s.canopy_leaf_reflectance[c] + s.canopy_leaf_transmittance[c]));
+    let sigma: [f64; 3] = std::array::from_fn(|c| {
+        f64::from(s.canopy_leaf_reflectance[c] + s.canopy_leaf_transmittance[c])
+    });
     let leaf_area = f64::from(s.canopy_crown_leaf_area);
     let defaults = sigma.map(|g| through(g, DIFFUSE_EXTINCTION, 4.5));
     eprintln!("the defaults' leaves, diffuse light through LAI 4.5: {defaults:.4?}");
     assert!((0.03..0.05).contains(&luminance(defaults)), "{defaults:?}");
-    assert!(defaults[1] > defaults[0] && defaults[1] > defaults[2], "greener: {defaults:?}");
+    assert!(
+        defaults[1] > defaults[0] && defaults[1] > defaults[2],
+        "greener: {defaults:?}"
+    );
 
     const STAGED_CROWNS: [f64; 6] = [0.0, 0.5, 1.0, 1.2, 2.0, 3.0];
     let sun = f64::from(SUN);
@@ -324,22 +362,36 @@ fn staged_test() {{
         return;
     };
     for (i, c) in STAGED_CROWNS.iter().enumerate() {
-        assert_eq!(v[i], [0.0, 0.0, 0.0, 1.0], "{c} crowns of no leaves: the open sky, nothing returned");
+        assert_eq!(
+            v[i],
+            [0.0, 0.0, 0.0, 1.0],
+            "{c} crowns of no leaves: the open sky, nothing returned"
+        );
         let (want_v, want) = two_stream(*c, leaf_area, sigma, sun, m);
         let got = v[6 + i].map(f64::from);
         let close = |got: f64, want: f64, what: &str| {
-            assert!((got - want).abs() <= 1e-5 + 2e-3 * want, "{c} crowns, {what}: {got} not {want}");
+            assert!(
+                (got - want).abs() <= 1e-5 + 2e-3 * want,
+                "{c} crowns, {what}: {got} not {want}"
+            );
         };
         close(got[3], want_v, "the sky through the gaps");
         for ch in 0..3 {
             close(got[ch], want[ch], "the returned light");
         }
         if *c > 0.0 {
-            assert!(got[1] > got[0] && got[1] > got[2], "{c} crowns: the returned light is green: {got:?}");
+            assert!(
+                got[1] > got[0] && got[1] > got[2],
+                "{c} crowns: the returned light is green: {got:?}"
+            );
         }
     }
     let [up, side, down, _] = v[12];
-    assert_eq!((up, side, down), (1.0, 0.5, 0.0), "the canopy's light comes from above");
+    assert_eq!(
+        (up, side, down),
+        (1.0, 0.5, 0.0),
+        "the canopy's light comes from above"
+    );
 }
 
 /// The view-marched staged shader (`shaders/canopy_sky_v3.wgsl`), read by this test alone until it
@@ -358,7 +410,11 @@ fn edge_grid() -> Vec<[f32; 4]> {
     for _z in 0..EDGE_SIDE {
         for x in 0..EDGE_SIDE {
             let west = -1024.0 + x as f32 * EDGE_CELL;
-            words.push(if west >= 0.0 { [EDGE_LAYER[0], EDGE_LAYER[1], 1.0, EDGE_CROWNS] } else { [0.0; 4] });
+            words.push(if west >= 0.0 {
+                [EDGE_LAYER[0], EDGE_LAYER[1], 1.0, EDGE_CROWNS]
+            } else {
+                [0.0; 4]
+            });
         }
     }
     words
@@ -380,7 +436,11 @@ fn edge_reference(x: f64, intercept: f64) -> f64 {
             let east = (std::f64::consts::TAU * (j as f64 + 0.5) / azimuths as f64).cos() * slope;
             // Heights at which the path is over the forest (x + y east >= 0).
             let (from, to) = if east.abs() < 1e-12 {
-                if x >= 0.0 { (0.0, f64::INFINITY) } else { (0.0, 0.0) }
+                if x >= 0.0 {
+                    (0.0, f64::INFINITY)
+                } else {
+                    (0.0, 0.0)
+                }
             } else if east > 0.0 {
                 ((-x / east).max(0.0), f64::INFINITY)
             } else if x >= 0.0 {
@@ -437,13 +497,33 @@ fn view_test() {{
             v[i][1],
             if *x >= 0.0 { column } else { 1.0 }
         );
-        assert!((f64::from(v[i][0]) - reference).abs() < 0.05, "x {x}: {} against {reference}", v[i][0]);
+        assert!(
+            (f64::from(v[i][0]) - reference).abs() < 0.05,
+            "x {x}: {} against {reference}",
+            v[i][0]
+        );
     }
-    assert!((v[0][0] - column).abs() < 0.005, "under the forest, today's: {} against {column}", v[0][0]);
-    assert!((v[0][1] - EDGE_CROWNS).abs() < 0.01, "and its crowns: {}", v[0][1]);
+    assert!(
+        (v[0][0] - column).abs() < 0.005,
+        "under the forest, today's: {} against {column}",
+        v[0][0]
+    );
+    assert!(
+        (v[0][1] - EDGE_CROWNS).abs() < 0.01,
+        "and its crowns: {}",
+        v[0][1]
+    );
     // Half the sky is behind the forest; under its crowns (8.75 m up) the point still sees some of it.
-    assert!((0.5..=0.7).contains(&v[2][0]), "at the edge, about half the sky: {}", v[2][0]);
-    assert!(v[3][0] > 0.85 && v[4][0] >= v[3][0], "a clearing sees more the farther in: {:?}", (v[3], v[4]));
+    assert!(
+        (0.5..=0.7).contains(&v[2][0]),
+        "at the edge, about half the sky: {}",
+        v[2][0]
+    );
+    assert!(
+        v[3][0] > 0.85 && v[4][0] >= v[3][0],
+        "a clearing sees more the farther in: {:?}",
+        (v[3], v[4])
+    );
     assert_eq!(v[5][0], 1.0, "far from the trees, the open sky");
 }
 
@@ -451,10 +531,14 @@ fn view_test() {{
 #[test]
 fn the_viewed_shader_validates() {
     let text = helio_core::shader::resolve_with(VIEWED, &SNIPPETS);
-    let module = wgpu::naga::front::wgsl::parse_str(&text).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&text)));
-    wgpu::naga::valid::Validator::new(wgpu::naga::valid::ValidationFlags::all(), wgpu::naga::valid::Capabilities::all())
-        .validate(&module)
+    let module = wgpu::naga::front::wgsl::parse_str(&text)
         .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&text)));
+    wgpu::naga::valid::Validator::new(
+        wgpu::naga::valid::ValidationFlags::all(),
+        wgpu::naga::valid::Capabilities::all(),
+    )
+    .validate(&module)
+    .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&text)));
     let copies = helio_core::shader::value_array_copies(&text).unwrap();
     assert!(copies.is_empty(), "{copies:#?}");
 }
