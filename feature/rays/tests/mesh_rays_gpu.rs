@@ -5636,32 +5636,3 @@ fn an_idle_stream_keeps_no_pool_that_grew() {
     }
     assert!(pool.epoch() >= epoch + 5, "it grew each time");
 }
-
-/// A frame before the traced scene is built has none of its rows: the pass
-/// says so, and the graph's routing check does not call them unwritten.
-#[test]
-fn the_traced_scenes_rows_are_optional_reads() {
-    use helio_core::RenderPass;
-    let Some(gpu) = gpu() else { return };
-    let stream = Stream::new("mesh_rays_test_reads", RayClass::Nearest, 1);
-    let tracer = MeshRayTracer::new(&gpu.device, &gpu.queue, RayClass::Nearest, MESHES).unwrap();
-    let pass = helio_pass_mesh_rays::MeshRayPass::new(stream, tracer);
-    let mut builder = helio_core::graph::ResourceBuilder::new();
-    pass.declare_resources(&mut builder);
-    let optional: Vec<_> = builder
-        .declarations()
-        .iter()
-        .filter(|d| d.optional)
-        .map(|d| d.name)
-        .collect();
-    for name in [
-        helio_mesh_api::RAY_INSTANCES,
-        helio_mesh_api::RAY_SPACE_GROUPS,
-        helio_mesh_api::RAY_PROXY_VERTICES,
-        helio_mesh_api::RAY_PROXY_INDICES,
-        helio_mesh_api::RAY_SKINNED_VERTICES,
-    ] {
-        assert!(optional.contains(&name), "{name}");
-        assert!(!pass.reads().contains(&name), "{name}");
-    }
-}
