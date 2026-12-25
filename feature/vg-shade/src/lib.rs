@@ -169,6 +169,8 @@ pub struct VgShadeGlobals {
     pub screen_width: f32,
     pub screen_height: f32,
     pub time: f32,
+    pub render_scale: f32,
+    pub _pad: [u32; 3],
 }
 
 // ── Shader sources ──────────────────────────────────────────────────────────
@@ -1738,7 +1740,7 @@ mod tests {
     fn rust_layouts() {
         assert_eq!(std::mem::size_of::<VgVisibleCluster>(), 8);
         assert_eq!(std::mem::size_of::<VgShadeParams>(), 32);
-        assert_eq!(std::mem::size_of::<VgShadeGlobals>(), 48);
+        assert_eq!(std::mem::size_of::<VgShadeGlobals>(), 64);
         assert_eq!(OBJECT_ROW_WORDS * 4, 240);
     }
 

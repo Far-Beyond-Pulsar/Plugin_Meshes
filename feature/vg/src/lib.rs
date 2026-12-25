@@ -66,7 +66,7 @@ use helio_core::graph::ports::{
     Buffer, Contract, Io, Opt, Port, PortDecl, Value,
 };
 use helio_core::{
-    PassContext, PassIo, PrepareContext, RenderGraph, RenderPass, Result as HelioResult,
+    DisplayPixels, PassContext, PassIo, PrepareContext, RenderGraph, RenderPass, Result as HelioResult,
 };
 use helio_feature_api::{NodeBuild, NodeDescriptor};
 use helio_pass_vg_bvh::{tree_contracts, VgBvhPass, VgBvhPorts};
@@ -608,12 +608,11 @@ impl PassSink for NodeBuild<'_, '_> {
     }
 }
 
-/// The settings the cull re-reads every frame, for frames rendered at `scale`
-/// of the display's resolution.
-fn cull_settings(runtime: &VgRuntime, scale: f32) -> VgCullDynamic {
+/// The settings the cull re-reads every frame.
+fn cull_settings(runtime: &VgRuntime) -> VgCullDynamic {
     let s = runtime.settings();
     VgCullDynamic {
-        tau_px: runtime.drawn_tau_px() * scale,
+        tau: DisplayPixels(runtime.drawn_tau_px()),
         prefetch_factor: s.prefetch_factor,
         tile_density_limit: s.tile_density_limit,
         mode: s.mode,
@@ -688,7 +687,7 @@ pub fn add_virtual_geometry_passes(
         offers.set_cluster_capacity(move || run_cluster_capacity(&runtime.settings()));
     }
     let gates = offers.map(|offers| offers.gates()).unwrap_or_default();
-    add_run(graph, device, runtime, settings.render_scale, view, &VgRun::DIRECT, None, &gates, impostors, shade, None);
+    add_run(graph, device, runtime, view, &VgRun::DIRECT, None, &gates, impostors, shade, None);
     true
 }
 
@@ -718,7 +717,6 @@ pub fn add_portal_virtual_geometry_passes(
         graph,
         device,
         runtime,
-        settings.render_scale,
         view,
         &VgRun::SECONDARY,
         Some(gate),
@@ -752,10 +750,10 @@ pub fn add_mesh_set_virtual_geometry_passes(
         return false;
     }
     let between = Between { sets, late, fades };
-    let (gate, scale) = (sets.gate.clone(), settings.render_scale);
+    let gate = sets.gate.clone();
     // The producer draws its sets classic until the run's pipelines land: it reads the gate.
     let owners = [gate.clone()];
-    add_run(build, device, runtime, scale, view, &VgRun::SETS, Some(gate), &owners, Default::default(), shade, Some(between));
+    add_run(build, device, runtime, view, &VgRun::SETS, Some(gate), &owners, Default::default(), shade, Some(between));
     true
 }
 
@@ -777,7 +775,6 @@ fn add_run(
     graph: &mut dyn PassSink,
     device: &Arc<wgpu::Device>,
     runtime: VgRuntime,
-    render_scale: f32,
     view: helio_core::ViewDescription,
     run: &'static VgRun,
     gate: Option<VgRunGate>,
@@ -825,7 +822,7 @@ fn add_run(
     // The report counts composed plants and `clade.cull` is theirs: the run that draws the
     // owners' instances has both.
     let mut cull_early = cull_early.with_settings_source(Arc::new(move || {
-        let common = cull_settings(&source_runtime, render_scale);
+        let common = cull_settings(&source_runtime);
         if !plants {
             return common;
         }
@@ -856,7 +853,7 @@ fn add_run(
     let inputs = VgInputsPass::new(device, runtime.clone(), raster_shared, run, plants, gate.clone());
     let tau_runtime = runtime.clone();
     let shade = VgShadePass::for_run(device, run, shade_sources)
-        .with_tau_source(Arc::new(move || tau_runtime.drawn_tau_px() * render_scale))
+        .with_tau_source(Arc::new(move || DisplayPixels(tau_runtime.drawn_tau_px())))
         .with_impostor_switch(impostors);
     // The run's long pipelines compile on workers. An owner draws its instances
     // classic until they land; the scene's first draw waits for what is left.
@@ -920,9 +917,7 @@ pub fn with_virtual_geometry(
     runtime: &helio_vg_stream::VgRuntime,
 ) -> helio::RendererConfig {
     let settings = helio_vg_stream::VgSettings::for_runtime(runtime);
-    config
-        .features
-        .insert_scaled(move |scale| settings.at_scale(scale));
+    config.features.insert(settings);
     if config.debug_mode == 0 {
         if let Some(view) = helio_vg_format::debug_view::from_env() {
             config.debug_mode = view.id();

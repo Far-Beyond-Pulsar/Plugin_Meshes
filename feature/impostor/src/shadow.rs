@@ -161,10 +161,10 @@ impl ShadowProxyDrawer for ImpostorShadowCaster {
         let draws = lock(&self.shared);
         texels.extend(draws.atlas_texels());
         ShadowProxyState {
-            switch_pixels: if self.runtime.cast_shadows() {
-                self.switch.pixels
+            switch_size: if self.runtime.cast_shadows() {
+                self.switch.size
             } else {
-                0.0
+                Default::default()
             },
             revision: draws.revision().unwrap_or(0),
             vertices: PROXY_VERTICES,

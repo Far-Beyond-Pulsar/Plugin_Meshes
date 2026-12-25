@@ -6,8 +6,8 @@ use helio_pass_gbuffer::GBufferGlobals;
 // ── Size and alignment ────────────────────────────────────────────────────────
 
 #[test]
-fn gbuffer_globals_size_is_48() {
-    assert_eq!(std::mem::size_of::<GBufferGlobals>(), 48);
+fn gbuffer_globals_size_is_64() {
+    assert_eq!(std::mem::size_of::<GBufferGlobals>(), 64);
 }
 
 #[test]
@@ -78,9 +78,9 @@ fn zeroed_bytes_are_all_zero() {
 // ── bytemuck: Pod roundtrip ───────────────────────────────────────────────────
 
 #[test]
-fn pod_bytes_of_length_is_48() {
+fn pod_bytes_of_length_is_64() {
     let g: GBufferGlobals = bytemuck::Zeroable::zeroed();
-    assert_eq!(bytemuck::bytes_of(&g).len(), 48);
+    assert_eq!(bytemuck::bytes_of(&g).len(), 64);
 }
 
 #[test]

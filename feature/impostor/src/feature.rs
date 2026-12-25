@@ -361,8 +361,8 @@ pub fn with_impostors(
     runtime.set_traced_in_captures(settings.traced_shadows_in_reflections);
     runtime.set_traced_first_cascade(settings.traced_first_cascade);
     runtime.set_traced_cell_metres(settings.traced_cell_metres);
-    config.features.insert_scaled(move |scale| settings.at_scale(scale).switch());
-    config.features.insert_scaled(move |scale| settings.at_scale(scale).march);
+    config.features.insert(settings.switch());
+    config.features.insert(settings.march);
     config.features.insert(ImpostorDrawDistance(settings.draw_distance));
     config.features.insert(ImpostorFarQuads(settings.far_quad_distance));
     config.features.insert(ImpostorFarHexagon(settings.far_hexagon));

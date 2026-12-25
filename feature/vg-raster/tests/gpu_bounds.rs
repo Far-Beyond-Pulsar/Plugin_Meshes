@@ -142,6 +142,7 @@ fn run(g: &Gpu, force_fallback: bool) -> Output {
     let mut targets = VgTargets::new(&g.device, W, H, &raster);
     let inputs = VgRasterInputs {
         frame: 0,
+        render_scale: 1.0,
         camera: &buffers.0,
         view_index: 0,
         pages: &buffers.1,
