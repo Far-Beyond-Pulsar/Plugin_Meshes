@@ -10,16 +10,16 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 use common::{bounds_of, build, SynthDag};
-use helio_core::graph::ResourceBuilder;
-use helio_core::resource_keys::DEPTH_TEXTURE;
+use helio_core::graph::ports::{Io, Port, PortDecl, Texture};
 use helio_core::{
-    CommandRecorder, GpuCameraUniforms, PassContext, RenderGraph, RenderPass, ResourceKey, ResourceRegistry,
+    CommandRecorder, GpuCameraUniforms, PassContext, RenderGraph, RenderPass, PortReads,
     SceneBufferProjection, SceneInput,
 };
 use helio_frame_api::depth::HIZ;
 use helio_pass_vg_bvh::gpu_types::{GpuBvhHeader, GpuBvhNode, NODE_LEAF_BIT};
 use helio_pass_vg_cull::reference::{choose_bin, select_clusters, RefBox, RefInstance, RefView};
 use helio_pass_vg_cull::{
+    pyramid, run_columns,
     state, stats, stats_ext, TileValve, TileValveSample, VgCullConfig, VgCullCore, VgCullDemand,
     VgCullEarlyPass, VgCullFrame, VgCullInputs, VgCullShare, BIN_COUNT, BIN_SW, BIN_SW_MASKED, MAX_BIN_CAPACITY, QUEUE_DEMAND_CEILING, TILE_WORDS,
 };
@@ -3213,25 +3213,33 @@ fn a_two_pass_run_over_current_depth_defers_replays_and_drops_what_a_pyramid_hid
 }
 
 /// Takes the frame's depth pyramid out of the graph.
-struct PyramidProbe(Arc<Mutex<Option<wgpu::TextureView>>>);
+struct PyramidProbe {
+    decls: Vec<PortDecl>,
+    hiz: Port<Texture>,
+    taken: Arc<Mutex<Option<wgpu::TextureView>>>,
+}
+
+impl PyramidProbe {
+    fn new(taken: Arc<Mutex<Option<wgpu::TextureView>>>) -> Self {
+        let mut io = Io::default();
+        let hiz = io.read(HIZ.name, HIZ);
+        Self {
+            decls: io.into_ports(),
+            hiz,
+            taken,
+        }
+    }
+}
 
 impl RenderPass for PyramidProbe {
     fn name(&self) -> &'static str {
         "PyramidProbe"
     }
-    fn declare_resources(&self, builder: &mut ResourceBuilder) {
-        builder.read(HIZ);
-    }
-    fn render_pass_descriptor<'a>(
-        &'a self,
-        _: &'a wgpu::TextureView,
-        _: &'a wgpu::TextureView,
-        _: &'a ResourceRegistry<'a>,
-    ) -> Option<wgpu::RenderPassDescriptor<'a>> {
-        None
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
     fn execute(&mut self, ctx: &mut PassContext) -> helio_core::Result<()> {
-        *self.0.lock().unwrap() = ctx.resource_pool.get_texture(HIZ).map(|t| t.create_view(&Default::default()));
+        *self.taken.lock().unwrap() = ctx.texture(self.hiz).map(|t| t.create_view(&Default::default()));
         Ok(())
     }
 }
@@ -3323,10 +3331,10 @@ fn in_a_still_view_the_early_phase_hides_what_arrived_surfaces_cover() {
     };
 
     let (device, queue) = (Arc::new(g.device.clone()), Arc::new(g.queue.clone()));
-    let pyramid = Arc::new(Mutex::new(None));
+    let taken = Arc::new(Mutex::new(None));
     let mut graph = RenderGraph::new(&device, &queue);
     graph.add_pass(Box::new(helio_pass_hiz::HiZBuildPass::new(&device, &queue, W, H)));
-    graph.add_pass(Box::new(PyramidProbe(Arc::clone(&pyramid))));
+    graph.add_pass(Box::new(PyramidProbe::new(Arc::clone(&taken))));
     graph.lock(W, H);
     let mut view = StillView {
         device,
@@ -3345,10 +3353,8 @@ fn in_a_still_view_the_early_phase_hides_what_arrived_surfaces_cover() {
     for frame in 0..8u64 {
         let wall = frame >= 5;
         view.frame = frame;
-        let mut registry = ResourceRegistry::empty();
-        registry.write(ResourceKey::<&wgpu::Texture>::new(DEPTH_TEXTURE), &depth, "test");
-        graph.execute_with_registry(&view, &color_view, &depth_view, &mut registry).expect("frame");
-        let last = pyramid.lock().unwrap().clone().expect("the frame's pyramid");
+        graph.execute(&view, &color_view, &depth_view).expect("frame");
+        let last = taken.lock().unwrap().clone().expect("the frame's pyramid");
 
         seeded_begin(&g, &mut core, &inputs);
         let early = seeded_phase(&g, &mut core, &r, &inputs, Some(&before_run), Some(&last), 0);
@@ -3384,16 +3390,17 @@ fn no_other_pyramid_takes_the_memory_of_one_the_cull_still_reads() {
     let mut graph = RenderGraph::new(&device, &queue);
     graph.add_pass(Box::new(helio_pass_hiz::HiZBuildPass::new(&device, &queue, W, H)));
     // Another drawer's, between the frame's pyramid and the run.
-    graph.add_pass(mid_frame("OtherHiZ", "other_hiz"));
-    graph.add_pass(mid_frame(run.names.hiz_early, run.hiz_early));
+    let columns = run_columns(run);
+    graph.add_pass(mid_frame("OtherHiZ", pyramid("other_hiz")));
+    graph.add_pass(mid_frame(run.names.hiz_early, columns.hiz_early));
     graph.add_pass(Box::new(early));
-    graph.add_pass(mid_frame(run.names.hiz_late, run.hiz_late));
+    graph.add_pass(mid_frame(run.names.hiz_late, columns.hiz_late));
     graph.add_pass(Box::new(late));
     graph.lock(W, H);
 
     let data = graph.collect_frame_debug_data();
     let texture = |name: &str| data.resources.iter().find(|r| r.name == name).unwrap_or_else(|| panic!("no {name}"));
-    let last = texture(HIZ);
+    let last = texture(HIZ.name);
     let early = texture(run.hiz_early);
     let late = texture(run.hiz_late);
     for other in [texture("other_hiz"), early] {

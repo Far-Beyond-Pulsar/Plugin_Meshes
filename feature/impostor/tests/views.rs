@@ -98,7 +98,7 @@ fn every_view_program_builds_on_the_editors_backends() {
             ImpostorCullPass::new(
                 device,
                 ImpostorRuntime::default(),
-                shared.clone(),
+                shared,
                 switch,
                 // A draw distance and a march other than the defaults: their
                 // pipeline constants compile on every backend.
@@ -108,7 +108,6 @@ fn every_view_program_builds_on_the_editors_backends() {
             ImpostorGBufferPass::new(
                 device,
                 ImpostorRuntime::default(),
-                shared,
                 Default::default(),
                 switch,
                 helio_pass_impostor::ImpostorMarch {

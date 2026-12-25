@@ -1109,7 +1109,7 @@ impl WorldRayScene {
         if !self.tlas_ok {
             return None;
         }
-        let mut rays = helio_frame_api::rays::SceneRays::new(self.tlas.tlas()?.clone());
+        let mut rays = helio_frame_api::rays::SceneRays::new(self.tlas.shared()?);
         if let Some(instances) = &self.instances_buffer {
             rays = rays.with(helio_mesh_api::RAY_INSTANCES, instances.clone());
         }

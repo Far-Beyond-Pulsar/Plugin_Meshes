@@ -3,21 +3,24 @@
 //! `PortalOccurrencePass`) found and the G-buffer's occurrence draw reads.
 //! The meshes' contract, as [`crate::CulledBatchFrameData`].
 
-/// Registry key of [`PortalOccurrenceFrameData`].
-pub const PORTAL_OCCURRENCES: &str = "mesh_portal_occurrences";
+use helio_core::graph::ports::{Contract, Value};
 
-#[derive(Clone, Copy)]
-pub struct PortalOccurrenceFrameData<'a> {
+/// The frame's portal occurrences ([`PortalOccurrenceFrameData`]).
+pub const PORTAL_OCCURRENCES: Contract<Value<PortalOccurrenceFrameData>> =
+    Contract::value("mesh_portal_occurrences", "helio.meshes.portal_occurrences");
+
+#[derive(Clone)]
+pub struct PortalOccurrenceFrameData {
     /// One indirect record per draw group (`first_instance` the group's
     /// offset in the two buffers below), for adapters drawing before the
     /// segments exist.
-    pub indirect: &'a wgpu::Buffer,
+    pub indirect: wgpu::Buffer,
     /// Per occurrence, the instance slot (index `instances` of
     /// [`crate::ObjectBatchFrameData`] through it).
-    pub instances: &'a wgpu::Buffer,
+    pub instances: wgpu::Buffer,
     /// Per occurrence, the chain (`helio_portal_api::PORTAL_CHAINS` row).
-    pub chains: &'a wgpu::Buffer,
+    pub chains: wgpu::Buffer,
     /// The same draws packed per material key, in the occlusion cull's
     /// segments (its table, this pass's records and counts).
-    pub segments: crate::DrawSegments<'a>,
+    pub segments: crate::DrawSegments,
 }

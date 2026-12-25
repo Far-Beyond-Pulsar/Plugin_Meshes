@@ -278,10 +278,9 @@ fn tile_depth(side: &mut Side, [x, y, size]: [u32; 3], movables: bool) -> Vec<u3
     let device = &side.device;
     let atlas = side
         .renderer
-        .find_pass::<helio_pass_shadow_matrix::ShadowAtlasPass>()
-        .map(|pass| match movables {
-            true => pass.dynamic_atlas(),
-            false => pass.static_atlas(),
+        .view_of(match movables {
+            true => helio_light_api::SHADOW_ATLAS,
+            false => helio_light_api::STATIC_SHADOW_ATLAS,
         })
         .expect("atlas");
     let source = format!(
@@ -343,10 +342,10 @@ fn frame(side: &mut Side, camera: &Camera) {
         .unwrap();
     let counts = side
         .renderer
-        .find_pass::<helio_pass_shadow::MeshShadowDrawer>()
-        .and_then(|pass| pass.last_caster_cull())
+        .offered(helio_pass_shadow::CASTER_CULL)
+        .and_then(|report| report.last())
         .filter(|(faces, _)| !faces.is_empty())
-        .map(|(faces, counts)| (faces.len(), counts.clone()));
+        .map(|(faces, counts)| (faces.len(), counts));
     if let Some((faces, counts)) = counts {
         let kept = read(&side.device, &side.queue, &counts);
         side.culled.0 += faces;
@@ -366,9 +365,9 @@ fn camera(step: u32) -> Camera {
 
 fn tiles(side: &mut Side) -> Vec<(usize, [u32; 3])> {
     side.renderer
-        .find_pass::<helio_pass_shadow_matrix::ShadowMatrixPass>()
+        .offered(helio_light_api::SHADOW_VIEWS)
+        .and_then(|views| views.residency.clone())
         .expect("shadow matrices")
-        .residency()
         .residents
         .iter()
         .enumerate()
@@ -387,9 +386,9 @@ fn tiles(side: &mut Side) -> Vec<(usize, [u32; 3])> {
 fn published(side: &mut Side, faces: &[(usize, [u32; 3])]) -> Vec<Vec<u32>> {
     let buffer = side
         .renderer
-        .find_pass::<helio_pass_shadow_matrix::ShadowMatrixPass>()
+        .offered(helio_light_api::SHADOW_VIEWS)
         .expect("shadow matrices")
-        .matrices()
+        .shadow_matrices
         .clone();
     let device = &side.device;
     let source = "@group(0) @binding(0) var<storage, read> rows: array<u32>;\n\
@@ -575,8 +574,8 @@ fn a_redraw_spread_over_frames_has_the_depth_of_a_whole_one() {
         let mut whole = side(&adapter, features, 0).await;
         let spreading = |side: &mut Side| {
             side.renderer
-                .find_pass::<helio_pass_shadow_matrix::ShadowAtlasPass>()
-                .and_then(|pass| pass.spreading())
+                .offered(helio_light_api::SHADOW_ATLAS_TARGET)
+                .and_then(|atlas| atlas.spread.map(|job| (job.face, job.next, job.slices)))
         };
         for _ in 0..200 {
             frame(&mut spread, &camera(0));

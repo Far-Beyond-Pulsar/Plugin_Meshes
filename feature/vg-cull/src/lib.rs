@@ -121,12 +121,13 @@
 //!   longest edge may be over [`SW_MAX_EDGE_PX`] on screen takes the hardware
 //!   raster whatever asked for the software one
 //!   ([`stats_ext::SW_TOO_LARGE`]).
-//! * The traversal's reads of unwritten slots and a workgroup's waves, idle and
-//!   working, have a budget for the whole dispatch ([`SLOT_SPIN_MAX`],
-//!   [`WAVE_MAX`]; [`reference::traversal_ceiling_us`] turns them into time) and
-//!   count what they cut ([`stats_ext::SPIN_CUT`]); an ordinary frame cuts
-//!   nothing. A cut leaves jobs in the queues, which the next frame would take
-//!   for its own, so the queues are emptied after one.
+//! * A workgroup's waves, waiting (for work, and for a taken slot to be written)
+//!   and working, have a budget for the whole dispatch ([`WAVE_MAX`];
+//!   [`reference::traversal_ceiling_us`] turns it into time) and count what they
+//!   cut ([`stats_ext::SPIN_CUT`]); an ordinary frame cuts nothing. A wait is a
+//!   whole wave with its barriers, never a loop on a memory read. A cut leaves
+//!   jobs in the queues, which the next frame would take for its own, so the
+//!   queues are emptied after one.
 //! * A composed cluster none of whose parts is drawn this frame is not emitted
 //!   ([`stats_ext::CLUSTERS_THINNED`]): every stage would place its vertices at
 //!   points. The cook fills clusters in the order of the parts' ranks, so the
@@ -146,12 +147,12 @@
 //!                   last frame's Hi-Z), defer the rest; writes "vg_cull_early"
 //! <tier raster, early>   draws phase-0 args (`phase 0` ranges/args below)
 //! <Hi-Z build>      MUST publish a Hi-Z of the frame's depth with everything phase 0
-//!                   drew, in hardware and in compute, as `KEY_HIZ_LATE`
+//!                   drew, in hardware and in compute, as the late pyramid
 //! VgCullLatePass    phase 1: retest deferred work against that Hi-Z; writes "vg_cull"
 //! <tier raster, late>    draws the phase-1 delta (`phase 1` ranges/args below)
 //! ```
 //!
-//! If `KEY_HIZ_LATE` is absent phase 1 skips occlusion (correct, just not
+//! If the late pyramid is absent phase 1 skips occlusion (correct, just not
 //! culled). `VgCullConfig::two_phase_occlusion = false` disables occlusion and
 //! the history entirely; the late pass then does nothing.
 //!
@@ -160,13 +161,13 @@
 //! what it hides. Alone that is one phase. With
 //! [`VgCullConfig::two_pass_over_current_hiz`] the run also hides itself: the
 //! early phase keeps only what was visible last frame and last frame's pyramid
-//! ([`KEY_HIZ_EARLY`], the frame's) does not hide, and defers the rest; the
-//! late phase retests the deferred work against [`KEY_HIZ_LATE`]. Nothing this
+//! ([`VgRunColumns::hiz_last`], the frame's) does not hide, and defers the rest; the
+//! late phase retests the deferred work against [the late pyramid]. Nothing this
 //! frame's depth leaves visible is missing, so nothing pops.
 //!
 //! # Output buffers
 //!
-//! All published through [`VgCullFrameData`] (registry keys `"vg_cull_early"`
+//! All published through [`VgCullFrameData`] (columns [`VgRunColumns::cull_early`]
 //! and `"vg_cull"`). Words are `u32`.
 //!
 //! | buffer | layout |
@@ -240,7 +241,10 @@
 //!   work, raised before work appears and lowered after; every workgroup exits
 //!   when it reads 0. A waiting workgroup only waits on running ones (a taken
 //!   slot is written by the workgroup that reserved it, without waiting), so the
-//!   dispatch may be larger than what fits on the GPU at once.
+//!   dispatch may be larger than what fits on the GPU at once. Shared jobs are
+//!   offered after they are written, and a workgroup that still meets an
+//!   unwritten slot (the head may stand at another share) goes on with its other
+//!   jobs and asks again a wave later.
 //! * Nothing is dropped at a capacity: a share that does not fit the queue stays
 //!   in the deque, a deferral that does not fit the late queue is processed in
 //!   the early phase, and a job is lost (`stats::JOB_OVERFLOW`, the queue grows)
@@ -281,36 +285,21 @@
 
 pub mod reference;
 
+mod columns;
 mod core;
 mod pass;
 
 pub use crate::core::{
-    VgCullBuffers, VgCullConfig, VgCullCore, VgCullDemand, VgCullFrame, VgCullInputs, VgCullShare,
-    VgCullTree, QUEUE_DEMAND_CEILING,
+    VgCullBuffers, VgCullConfig, VgCullCore, VgCullDemand, VgCullFrame, VgCullInputs,
+    VgCullInputsData, VgCullShare, VgCullTree, QUEUE_DEMAND_CEILING,
 };
+pub use crate::columns::{pyramid, run_columns, VgRunColumns};
 pub use crate::pass::{
-    VgCullDynamic, VgCullEarlyPass, VgCullFallbackSink, VgCullFrameData, VgCullLatePass, VgCullReportSink,
-    VgCullSettingsSource,
+    VgCullDynamic, VgCullEarlyPass, VgCullEarlyPorts, VgCullFallbackSink, VgCullFrameData,
+    VgCullHandle, VgCullLatePass, VgCullLatePorts, VgCullReportSink, VgCullSettingsSource,
 };
 
 use helio_vg_format::{GpuCluster, VgMode};
-
-// ── Registry keys ──────────────────────────────────────────────────────────
-
-// The frame's own run's keys ([`helio_vg_format::VgRun::DIRECT`], the one
-// owner of every run's keys; a pass of another run reads its run's).
-
-/// `VgCullInputs` published by the integration (T10) before the early pass.
-pub const KEY_INPUTS: &str = helio_vg_format::VgRun::DIRECT.inputs;
-/// Hi-Z texture view of the previous frame (helio-pass-hiz output).
-pub const KEY_HIZ_EARLY: &str = helio_vg_format::VgRun::DIRECT.hiz_early;
-/// Hi-Z texture view built from the phase-0 depth (a second Hi-Z build,
-/// placed between the passes). Optional.
-pub const KEY_HIZ_LATE: &str = helio_vg_format::VgRun::DIRECT.hiz_late;
-/// [`VgCullFrameData`] after phase 0.
-pub const KEY_CULL_EARLY: &str = helio_vg_format::VgRun::DIRECT.cull_early;
-/// [`VgCullFrameData`] after phase 1 (final).
-pub const KEY_CULL: &str = helio_vg_format::VgRun::DIRECT.cull;
 
 // ── Bins ───────────────────────────────────────────────────────────────────
 
@@ -496,15 +485,12 @@ pub const INSTANCE_MIN_PX: f32 = 1.0;
 /// a triangle's box is above this by more than an instance's shear can add (the edge is scaled by
 /// the transform's longest axis, which a shear may exceed by a factor of `sqrt(3)`).
 pub const SW_MAX_EDGE_PX: f32 = 128.0;
-/// Most reads of unwritten queue slots a thread makes in one traversal; past them it reads a slot
-/// once and gives the job up as lost (`queue_take`; counted in [`stats::JOB_OVERFLOW`] and
-/// [`stats_ext::SPIN_CUT`]). The slot's producer writes it right after reserving it, so an ordinary
-/// take reads it once or twice.
-pub const SLOT_SPIN_MAX: u32 = 1 << 14;
-/// Most waves a workgroup waits for work in one traversal, and most it works in one (`wave_plan`;
-/// counted in [`stats_ext::SPIN_CUT`]). Only a group that holds nothing waits, so leaving then
-/// loses parallelism, never work. A group works this long only when its jobs lead back to
-/// themselves: a wave takes at least one job, so every group would have to run 32,768 of them.
+/// Most waves a workgroup waits in one traversal, and most it works in one (`wave_plan`; counted in
+/// [`stats_ext::SPIN_CUT`]). It waits for work, where it holds nothing, so leaving loses parallelism
+/// and never work; or for the jobs of slots it took to be written, which the workgroup that reserved
+/// them does in the same wave, and leaving then loses those jobs ([`stats::JOB_OVERFLOW`]). A group
+/// works this long only when its jobs lead back to themselves: a wave takes at least one job, so
+/// every group would have to run 32,768 of them.
 pub const WAVE_MAX: u32 = 1 << 15;
 /// What the union of two spheres' radius is multiplied by (`sphere_union` in the shader and in
 /// [`reference`]): rounding slack, so an instance's bound never ends inside a sphere it holds.
@@ -630,8 +616,8 @@ pub mod stats_ext {
     /// Clusters sent to the hardware raster because an edge of theirs may be longer than
     /// [`super::SW_MAX_EDGE_PX`] (a tier lock or the edge rule asked for the software one).
     pub const SW_TOO_LARGE: u32 = 5;
-    /// Waits and workgroups the traversal cut ([`super::SLOT_SPIN_MAX`], [`super::WAVE_MAX`]): 0
-    /// unless an invariant broke. Counted without [`super::FLAG_STATS`] too.
+    /// Waits and workgroups the traversal cut ([`super::WAVE_MAX`]): 0 unless an invariant broke.
+    /// Counted without [`super::FLAG_STATS`] too.
     pub const SPIN_CUT: u32 = 6;
     /// Times the traversal read a tile whose overdraw valve coarsens (a scale above 1). Only used to
     /// keep a narrower [`helio_vg_format::VgCullScope`] from drawing what the full one does not.
@@ -835,7 +821,6 @@ pub fn wgsl_constants() -> String {
     u("VGC_FLAG_ONE_CUT_OUT_BIN", FLAG_ONE_CUT_OUT_BIN);
     u("VGC_ST_REPORT", state::REPORT);
     u("VGC_ST_STATX", state::STATS_EXT);
-    u("VGC_SLOT_SPIN_MAX", SLOT_SPIN_MAX);
     u("VGC_WAVE_MAX", WAVE_MAX);
     for (name, v) in [
         ("INSTANCES_FRUSTUM", stats_ext::INSTANCES_FRUSTUM),
@@ -1024,23 +1009,21 @@ mod tests {
     fn the_shader_s_bounds_are_the_rust_constants() {
         let constants = wgsl_constants();
         for line in [
-            format!("const VGC_SLOT_SPIN_MAX: u32 = {SLOT_SPIN_MAX}u;"),
             format!("const VGC_WAVE_MAX: u32 = {WAVE_MAX}u;"),
             format!("const VGC_SW_MAX_EDGE_PX: f32 = {SW_MAX_EDGE_PX:?};"),
         ] {
             assert!(constants.contains(&line), "missing: {line}");
         }
-        assert!(VG_CULL_WGSL.contains("p_slot_spins >= VGC_SLOT_SPIN_MAX"));
-        assert!(VG_CULL_WGSL.contains("*idle >= VGC_WAVE_MAX"));
+        // The wait for work and the wait for a taken slot.
+        assert_eq!(VG_CULL_WGSL.matches("*idle >= VGC_WAVE_MAX").count(), 2);
         assert!(VG_CULL_WGSL.contains("*worked >= VGC_WAVE_MAX"));
         // Budgets of the whole dispatch: nothing starts them over.
         assert!(!VG_CULL_WGSL.contains("*idle = 0u"));
         assert!(!VG_CULL_WGSL.contains("*worked = 0u"));
-        assert!(!VG_CULL_WGSL.contains("p_slot_spins = 0u"));
         assert!(VG_CULL_WGSL.contains("edge_px <= VGC_SW_MAX_EDGE_PX"));
         // No literal bound is left beside them.
         assert!(!VG_CULL_WGSL.contains("1048576u"));
-        assert!(SLOT_SPIN_MAX > 0 && WAVE_MAX > 0);
+        assert!(WAVE_MAX > 0);
     }
 
     /// The queue's cursors move by fetch-add alone (the crate docs, "Traversal"): the only

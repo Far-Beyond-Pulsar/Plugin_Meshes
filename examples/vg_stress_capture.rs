@@ -1280,7 +1280,7 @@ impl Capture {
         s.frames += 1;
         if let Some(bench) = &s.bench {
             self.samples.push((cpu_ms, wall_ms));
-            if let Some(bvh) = s.renderer.find_pass::<helio_pass_vg_bvh::VgBvhPass>() {
+            if let Some(bvh) = s.renderer.offered(helio_pass_vg_bvh::VG_BVH) {
                 let slot = match bvh.mode() {
                     helio_pass_vg_bvh::BvhMode::Skip => 0,
                     helio_pass_vg_bvh::BvhMode::Refit => 1,
@@ -1331,10 +1331,7 @@ impl Capture {
         };
         for i in 0..total_settle.max(1) {
             if valve_from == Some(i) {
-                if let Some(cull) = s
-                    .renderer
-                    .find_pass::<helio_pass_vg_cull::VgCullEarlyPass>()
-                {
+                if let Some(cull) = s.renderer.offered(super::vg_cull_handle()) {
                     cull.watch_tile_valve(super::vg_stress_valve::WINDOW);
                 }
             }
@@ -1359,10 +1356,7 @@ impl Capture {
             }
         }
         if valve_from.is_some() {
-            if let Some(cull) = s
-                .renderer
-                .find_pass::<helio_pass_vg_cull::VgCullEarlyPass>()
-            {
+            if let Some(cull) = s.renderer.offered(super::vg_cull_handle()) {
                 let samples = cull.tile_valve_samples_blocking(&s.device);
                 self.valve = Some(super::vg_stress_valve::summarize(
                     &samples,
@@ -1450,9 +1444,7 @@ impl Capture {
         gpu: BTreeMap<&str, f64>,
         seconds: f32,
     ) -> serde_json::Value {
-        let cull = s
-            .renderer
-            .find_pass::<helio_pass_vg_cull::VgCullEarlyPass>();
+        let cull = s.renderer.offered(super::vg_cull_handle());
         let stats = cull.and_then(|p| p.stats_snapshot());
         let (hw, sw) = stats.map_or((0, 0), |st| st.tier_split());
         let pool = s.runtime.with_store(|store| store.stats());
@@ -1534,7 +1526,7 @@ impl Capture {
         let objects = b.spawned_objects.max(1) as f64;
         let bvh_scratch = s
             .renderer
-            .find_pass::<helio_pass_vg_bvh::VgBvhPass>()
+            .offered(helio_pass_vg_bvh::VG_BVH)
             .map_or(0, |p| p.scratch_bytes());
         let private = super::vg_stress_bench::private_bytes();
         serde_json::json!({
@@ -2111,13 +2103,11 @@ fn dir_bytes(dir: &Path) -> u64 {
 /// Distribution of the Tier 2 per-tile counters of the last frame (calibration).
 /// Blocks on the GPU; capture mode only.
 fn tile_density_json(s: &AppState) -> serde_json::Value {
-    let Some(pass) = s
-        .renderer
-        .find_pass::<helio_pass_vg_raster::VgRasterEarlyPass>()
-    else {
+    let handle = helio_pass_vg_raster::raster_columns(&helio_mesh_api::VgRun::DIRECT).handle;
+    let Some(raster) = s.renderer.offered(handle) else {
         return serde_json::Value::Null;
     };
-    let Some((counters, tiles)) = pass.shared().tile_counters_blocking(&s.device, &s.queue) else {
+    let Some((counters, tiles)) = raster.tile_counters_blocking(&s.device, &s.queue) else {
         return serde_json::Value::Null;
     };
     let n = counters.len().max(1);
@@ -2200,13 +2190,21 @@ pub fn diff_stats(
     let names: std::collections::BTreeSet<&String> = before.keys().chain(after.keys()).collect();
     for name in names {
         let (Some(b), Some(a)) = (before.get(name), after.get(name)) else {
-            let side = if before.contains_key(name) { "before" } else { "after" };
+            let side = if before.contains_key(name) {
+                "before"
+            } else {
+                "after"
+            };
             let _ = writeln!(out, "{name:<28} only in the {side} capture");
             continue;
         };
         for (label, pointer) in DIFF_METRICS {
             let scale = if label.ends_with("MB") { 1e-6 } else { 1.0 };
-            let value = |s: &serde_json::Value| s.pointer(pointer).and_then(|v| v.as_f64()).map(|v| v * scale);
+            let value = |s: &serde_json::Value| {
+                s.pointer(pointer)
+                    .and_then(|v| v.as_f64())
+                    .map(|v| v * scale)
+            };
             let (vb, va) = (value(b), value(a));
             if vb.is_none() && va.is_none() {
                 continue;
@@ -2239,25 +2237,35 @@ mod diff_tests {
 
     #[test]
     fn diff_lists_every_metric_with_its_change_and_unmatched_shots() {
-        let shot = |tris: u64, ms: f64| {
-            serde_json::json!({"vg": {"selected_triangles": tris, "tier_clusters": {"hw": 10, "sw": 0}}, "gpu_ms": {"TOTAL": ms}})
-        };
+        let shot = |tris: u64, ms: f64| serde_json::json!({"vg": {"selected_triangles": tris, "tier_clusters": {"hw": 10, "sw": 0}}, "gpu_ms": {"TOTAL": ms}});
         let before = BTreeMap::from([
             ("hero".to_string(), shot(200, 4.0)),
             ("gone".to_string(), shot(1, 1.0)),
         ]);
         let after = BTreeMap::from([("hero".to_string(), shot(100, 5.0))]);
         let table = diff_stats(&before, &after);
-        assert!(table.contains("hero") && table.contains("-50.0%"), "{table}");
+        assert!(
+            table.contains("hero") && table.contains("-50.0%"),
+            "{table}"
+        );
         assert!(table.contains("+25.0%"), "{table}");
-        assert!(table.contains("gone") && table.contains("only in the before capture"), "{table}");
-        assert!(!table.contains("resident MB"), "absent metrics are skipped: {table}");
+        assert!(
+            table.contains("gone") && table.contains("only in the before capture"),
+            "{table}"
+        );
+        assert!(
+            !table.contains("resident MB"),
+            "absent metrics are skipped: {table}"
+        );
     }
 
     #[test]
     fn diff_arguments_name_two_directories() {
         let args = ["--capture-diff", "a", "b"].map(String::from);
-        assert_eq!(diff_requested(&args), Some((PathBuf::from("a"), PathBuf::from("b"))));
+        assert_eq!(
+            diff_requested(&args),
+            Some((PathBuf::from("a"), PathBuf::from("b")))
+        );
         assert_eq!(diff_requested(&args[..2]), None);
     }
 }

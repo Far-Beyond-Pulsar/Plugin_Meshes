@@ -65,8 +65,12 @@ use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use helio_core::gpu_cache::BindGroupSlot;
-use helio_core::{PassContext, PrepareContext, RenderPass, ResourceKey, Result as HelioResult};
-use helio_frame_api::rays::stream::{RayClass, Stream, Tracer, TracerId};
+use helio_core::graph::ports::{Buffer, Io, Opt, Port, PortDecl, Value};
+use helio_core::render_environment::ENVIRONMENT;
+use helio_core::{
+    PassContext, PortReads, PrepareContext, RenderEnvironment, RenderPass, Result as HelioResult,
+};
+use helio_frame_api::rays::stream::{RayClass, Stream, StreamPorts, Tracer, TracerId};
 use helio_mats::{MaterialBindingConfig, MaterialStandIn, MaterialTextureBindings};
 
 /// The hit a nearest-hit stream's row holds for a mesh (`SceneHit`'s own
@@ -604,33 +608,103 @@ impl MeshRayTracer {
     }
 }
 
+/// What both of the meshes' passes over a stream read: the traced meshes as
+/// `SceneRays` publishes them, the mesh pools and the materials.
+#[derive(Clone, Copy)]
+pub(crate) struct MeshPorts {
+    pub stream: StreamPorts,
+    pub instances: Opt<Buffer>,
+    pub proxy_vertices: Opt<Buffer>,
+    pub proxy_indices: Opt<Buffer>,
+    pub skinned_vertices: Opt<Buffer>,
+    pub vertices: Port<Buffer>,
+    pub indices: Port<Buffer>,
+    pub materials: Port<Buffer>,
+    pub material_table: Opt<Value<helio_mats::MaterialTable>>,
+}
+
+impl MeshPorts {
+    pub(crate) fn declare(io: &mut Io, stream: &Stream) -> Self {
+        Self {
+            stream: stream.declare_tracer(io),
+            instances: io.host_maybe("ray_instances", helio_mesh_api::RAY_INSTANCES),
+            proxy_vertices: io.host_maybe("ray_proxy_vertices", helio_mesh_api::RAY_PROXY_VERTICES),
+            proxy_indices: io.host_maybe("ray_proxy_indices", helio_mesh_api::RAY_PROXY_INDICES),
+            skinned_vertices: io
+                .host_maybe("ray_skinned_vertices", helio_mesh_api::RAY_SKINNED_VERTICES),
+            vertices: io.scene(helio_mesh_api::MESH_VERTICES),
+            indices: io.scene(helio_mesh_api::MESH_INDICES),
+            materials: io.scene(helio_mats::MATERIALS),
+            material_table: io.maybe("material_table", helio_mats::MATERIAL_TABLE),
+        }
+    }
+
+    /// The stream's buffers; `None` until its owner published them.
+    pub(crate) fn stream_buffers(&self, ctx: &PassContext) -> Option<OwnedStream> {
+        let ports = &self.stream;
+        if !(ctx.written(ports.header) && ctx.written(ports.rays) && ctx.written(ports.hits)) {
+            return None;
+        }
+        Some(OwnedStream {
+            header: ctx.buffer(ports.header),
+            rays: ctx.buffer(ports.rays),
+            hits: ctx.buffer(ports.hits),
+            surfaces: ports.surfaces.map(|port| ctx.buffer(port)),
+        })
+    }
+}
+
+/// [`StreamBindings`] held by value.
+pub(crate) struct OwnedStream {
+    header: wgpu::Buffer,
+    rays: wgpu::Buffer,
+    hits: wgpu::Buffer,
+    surfaces: Option<wgpu::Buffer>,
+}
+
+impl OwnedStream {
+    pub(crate) fn bindings(&self) -> StreamBindings<'_> {
+        StreamBindings {
+            header: &self.header,
+            rays: &self.rays,
+            hits: &self.hits,
+            surfaces: self.surfaces.as_ref(),
+        }
+    }
+}
+
+/// The ports of [`MeshRayPass`].
+#[derive(Clone, Copy)]
+struct MeshRayPorts {
+    mesh: MeshPorts,
+    environment: Opt<Value<RenderEnvironment>>,
+    drawn_error: Opt<Value<f32>>,
+    space_groups: Opt<Buffer>,
+}
+
 /// The meshes' trace of one stream in the graph (where the consumer's node
 /// called `stream::trace`).
 pub struct MeshRayPass {
+    decls: Vec<PortDecl>,
+    ports: MeshRayPorts,
     stream: Stream,
     tracer: MeshRayTracer,
     name: &'static str,
-    reads: &'static [&'static str],
-    writes: &'static [&'static str],
 }
 
 impl MeshRayPass {
     pub fn new(stream: Stream, tracer: MeshRayTracer) -> Self {
-        let reads = helio_frame_api::static_names(&[
-            stream.header,
-            stream.rays,
-            stream.hits,
-            helio_core::resource_keys::RENDER_ENVIRONMENT,
-            helio_mesh_api::RAY_INSTANCES,
-            helio_mesh_api::RAY_SPACE_GROUPS,
-            helio_mesh_api::RAY_PROXY_VERTICES,
-            helio_mesh_api::RAY_PROXY_INDICES,
-            helio_mesh_api::RAY_SKINNED_VERTICES,
-        ]);
+        let mut io = Io::default();
+        let ports = MeshRayPorts {
+            mesh: MeshPorts::declare(&mut io, &stream),
+            environment: io.host_maybe("environment", ENVIRONMENT),
+            drawn_error: io.payload(helio_mesh_api::RAY_DRAWN_ERROR),
+            space_groups: io.host_maybe("ray_space_groups", helio_mesh_api::RAY_SPACE_GROUPS),
+        };
         Self {
+            decls: io.into_ports(),
+            ports,
             name: helio_frame_api::static_name(&format!("MeshRays {}", stream.name)),
-            reads,
-            writes: helio_frame_api::static_names(&[stream.hits]),
             stream,
             tracer,
         }
@@ -647,25 +721,12 @@ impl RenderPass for MeshRayPass {
         self.name
     }
 
-    fn reads(&self) -> &'static [&'static str] {
-        self.reads
-    }
-
-    fn writes(&self) -> &'static [&'static str] {
-        self.writes
-    }
-
-    fn scene_buffers(&self) -> &'static [&'static str] {
-        const LIST: &[&str] = &[
-            helio_mesh_api::MESH_VERTICES.name(),
-            helio_mesh_api::MESH_INDICES.name(),
-            helio_mats::MATERIALS.name(),
-        ];
-        LIST
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
-        let drawn = ctx.scene_buffers.payload(&helio_mesh_api::RAY_DRAWN_ERROR);
+        let drawn = ctx.ports.try_value(self.ports.drawn_error);
         self.tracer
             .set_drawn_error(drawn.map_or(0.0, |pixels| *pixels));
         self.tracer.write_frame(ctx.frame_num, |buffer, bytes| {
@@ -675,54 +736,45 @@ impl RenderPass for MeshRayPass {
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
-        let binding = |name: &str| ctx.registry.buffer_binding(name);
-        let (Some(header), Some(rays), Some(hits)) = (
-            binding(self.stream.header),
-            binding(self.stream.rays),
-            binding(self.stream.hits),
-        ) else {
+        let mesh = &self.ports.mesh;
+        let Some(stream) = mesh.stream_buffers(ctx) else {
             return Ok(());
         };
-        let surfaces = self.stream.surfaces.and_then(binding);
-        let tlas = ctx
-            .registry
-            .get::<helio_core::RenderEnvironment>(helio_core::resource_keys::render_environment())
-            .and_then(|environment| environment.tlas);
-        let instances = ctx
-            .registry
-            .get::<&wgpu::Buffer>(ResourceKey::new(helio_mesh_api::RAY_INSTANCES));
-        let pool = |key: helio_core::BufferKey| ctx.scene_buffers.get(key).map(|h| &h.buffer);
-        let vertices = pool(helio_mesh_api::MESH_VERTICES.key());
-        let indices = pool(helio_mesh_api::MESH_INDICES.key());
-        let proxy = |name: &'static str| ctx.registry.get::<&wgpu::Buffer>(ResourceKey::new(name));
-        let proxies =
-            proxy(helio_mesh_api::RAY_PROXY_VERTICES).zip(proxy(helio_mesh_api::RAY_PROXY_INDICES));
-        let scene = match (tlas, instances, vertices, indices) {
+        let environment = ctx.try_value(self.ports.environment);
+        let tlas = environment.as_ref().and_then(|e| e.tlas.as_ref());
+        let instances = ctx.try_buffer(mesh.instances);
+        let vertices = ctx.rows(mesh.vertices);
+        let indices = ctx.rows(mesh.indices);
+        let space_groups = ctx.try_buffer(self.ports.space_groups);
+        let proxies = ctx
+            .try_buffer(mesh.proxy_vertices)
+            .zip(ctx.try_buffer(mesh.proxy_indices));
+        let skinned = ctx.try_buffer(mesh.skinned_vertices);
+        let scene = match (tlas, instances.as_ref(), vertices.as_ref(), indices.as_ref()) {
             (Some(tlas), Some(instances), Some(vertices), Some(indices)) => Some(MeshRayScene {
                 tlas,
                 instances,
-                space_groups: proxy(helio_mesh_api::RAY_SPACE_GROUPS),
-                vertices,
-                indices,
-                proxies,
-                skinned: proxy(helio_mesh_api::RAY_SKINNED_VERTICES),
+                space_groups: space_groups.as_ref(),
+                vertices: &vertices.buffer,
+                indices: &indices.buffer,
+                proxies: proxies.as_ref().map(|(v, i)| (v, i)),
+                skinned: skinned.as_ref(),
             }),
             _ => None,
         };
-        let materials = pool(helio_mats::MATERIALS.key()).zip(
-            ctx.registry
-                .get::<MaterialTextureBindings<'_>>(helio_mats::material_textures()),
-        );
+        let material_rows = ctx.rows(mesh.materials);
+        let table = ctx.try_value(mesh.material_table);
+        let views = table.as_ref().map(|table| table.view_refs());
+        let textures = table
+            .as_ref()
+            .zip(views.as_ref())
+            .map(|(table, views)| table.bindings(views));
+        let materials = material_rows.as_ref().map(|m| &m.buffer).zip(textures);
         let mut cmds = ctx.graphics_cmds();
         self.tracer.record(
             ctx.device,
             &mut cmds,
-            StreamBindings {
-                header,
-                rays,
-                hits,
-                surfaces,
-            },
+            stream.bindings(),
             scene,
             materials,
         );

@@ -149,13 +149,15 @@ const WG: u32 = 64u;
 const STACK_CAP: u32 = 1024u;
 const STACK_MASK: u32 = 1023u;
 const NO_JOB: vec2<u32> = vec2<u32>(0xffffffffu, 0xffffffffu);
-// Bounds on the traversal (`VGC_SLOT_SPIN_MAX`, `VGC_WAVE_MAX`, generated from
-// the Rust constants), so a broken invariant shows up as a counted cut
+// Bound on the traversal's waves (`VGC_WAVE_MAX`, generated from the Rust
+// constant), so a broken invariant shows up as a counted cut
 // (`VGC_STATX_SPIN_CUT`) instead of a device loss (never reached when the
 // invariants hold): a taken slot is written by a running workgroup right after
 // it reserved it, and an idle group only waits while some running group holds
-// work. They are budgets for the whole dispatch, not for one wait: what a
-// driver's watchdog sees is their sum.
+// work. It is a budget for the whole dispatch, not for one wait: what a driver's
+// watchdog sees is their sum. Every wait is a whole wave with its barriers,
+// never a loop on a memory read: such a loop can keep the threads it waits for
+// from running at all.
 const INF_ERR: f32 = 1.0e30;
 const HUGE_PX: f32 = 3.0e38;
 const ROOT_ONLY_TAU: f32 = 1.0e30;
@@ -167,6 +169,9 @@ const ROOT_ONLY_TAU: f32 = 1.0e30;
 var<workgroup> wg_stack: array<vec2<u32>, 1024>;
 var<workgroup> wg_top: atomic<u32>;
 var<workgroup> wg_bot: u32;
+// Threads whose taken slot was not written yet at the last wave (`queue_take`).
+var<workgroup> wg_unwritten: atomic<u32>;
+const NO_SLOT: u32 = 0xffffffffu;
 
 // One wave's plan, decided by thread 0 (`wave_plan`) and read by every thread.
 //   mode 0: exit; 1: pop `n` jobs from the deque at `base`; 2: take `n` jobs
@@ -225,9 +230,6 @@ fn stat_add(i: u32) {
 
 // The second block of counters (`stats_ext`), kept the same way.
 var<private> p_statx: array<u32, VGC_STATX_COUNT>;
-
-// Reads of unwritten queue slots this thread has made (`queue_take`).
-var<private> p_slot_spins: u32;
 
 // A wait or a workgroup that was cut. Counted whether or not the statistics
 // are on: the CPU empties the queues after one.
@@ -630,27 +632,18 @@ fn queue_put(q: u32, slot: u32, job: vec2<u32>) {
     atomicStore(&queues[w + 1u], ~job.y);
 }
 
-// The job in a slot this workgroup has taken. Its producer reserved the slot
-// and writes it without waiting on anything, so the spin is short; both words
-// are checked, so a half-written slot is never read. The spins of all of a
-// thread's takes share one budget; once it is spent, a take reads its slot once.
+// The job in a slot this workgroup has taken, or `NO_JOB` while its producer has
+// not written it: the caller asks again in its next wave. Both words are
+// checked, so a half-written slot is never read.
 fn queue_take(q: u32, slot: u32) -> vec2<u32> {
     if slot < queue_seeds(q) { return vec2<u32>(slot, 3u << 30u); }
     let w = queue_word(q, slot);
-    loop {
-        let x = atomicLoad(&queues[w]);
-        let y = atomicLoad(&queues[w + 1u]);
-        if x != 0u && y != 0u {
-            atomicStore(&queues[w], 0u);
-            atomicStore(&queues[w + 1u], 0u);
-            return vec2<u32>(~x, ~y);
-        }
-        if p_slot_spins >= VGC_SLOT_SPIN_MAX { break; }
-        p_slot_spins += 1u;
-    }
-    stat_add(VGC_STAT_JOB_OVERFLOW);
-    spin_cut();
-    return NO_JOB;
+    let x = atomicLoad(&queues[w]);
+    let y = atomicLoad(&queues[w + 1u]);
+    if x == 0u || y == 0u { return NO_JOB; }
+    atomicStore(&queues[w], 0u);
+    atomicStore(&queues[w + 1u], 0u);
+    return vec2<u32>(~x, ~y);
 }
 
 // Queued jobs not yet claimed (never more than there are: a claim in flight may
@@ -668,7 +661,8 @@ fn queue_peak(q: u32, tail: u32) {
 // does not fit the queue stays in the caller's deque: nothing is lost.
 // `outstanding` is raised first, so it never undercounts. The tail is read
 // before it is moved, so a full queue is left alone instead of pushing the tail
-// further every wave.
+// further every wave. The caller offers the slots (`queue_offer`) once their
+// jobs are written.
 fn queue_reserve(q: u32, n: u32) -> vec2<u32> {
     let end = queue_end(q);
     if atomicLoad(&state[VGC_ST_Q_TAIL + q]) >= end { return vec2<u32>(0u, 0u); }
@@ -676,10 +670,14 @@ fn queue_reserve(q: u32, n: u32) -> vec2<u32> {
     let t = atomicAdd(&state[VGC_ST_Q_TAIL + q], n);
     let got = min(n, end - min(t, end));
     if got < n { atomicSub(&state[VGC_ST_OUTSTANDING], n - got); }
-    if got > 0u { atomicAdd(&state[VGC_ST_Q_AVAIL + q], got); }
     queue_peak(q, t + n);
     if (params.flags & VGC_FLAG_STATS) != 0u { p_stats[VGC_STAT_SPILLED] += got; }
     return vec2<u32>(t, got);
+}
+
+// Lets `n` written jobs be claimed.
+fn queue_offer(q: u32, n: u32) {
+    atomicAdd(&state[VGC_ST_Q_AVAIL + q], n);
 }
 
 // Takes up to a guided-self-scheduling share of the `backlog` the caller read
@@ -691,7 +689,8 @@ fn queue_reserve(q: u32, n: u32) -> vec2<u32> {
 // puts back what was not there. Of the count it found, only what is above zero
 // is granted, and that is never more than the jobs queued and not yet granted,
 // because claims in flight only lower it. So the slots taken from the head are
-// always ones some workgroup has reserved.
+// always ones some workgroup has reserved. They may be another share's than the
+// one that was offered, and that one may not be written yet (`queue_take`).
 fn queue_claim(q: u32, backlog: u32) -> vec2<u32> {
     let want = clamp(backlog / params.max_groups, 1u, WG);
     let had = bitcast<i32>(atomicSub(&state[VGC_ST_Q_AVAIL + q], want));
@@ -710,7 +709,7 @@ fn share_job(job: vec2<u32>) {
     let t = atomicAdd(&state[VGC_ST_Q_TAIL + q], 1u);
     if t < queue_end(q) {
         queue_put(q, t, job);
-        atomicAdd(&state[VGC_ST_Q_AVAIL + q], 1u);
+        queue_offer(q, 1u);
         stat_add(VGC_STAT_SPILLED);
         queue_peak(q, t + 1u);
     } else {
@@ -1753,6 +1752,7 @@ fn wave_plan(q: u32, holding: ptr<function, bool>, idle: ptr<function, u32>, wor
     }
     let bot = wg_bot;
     let size = min(atomicLoad(&wg_top) - bot, STACK_CAP);
+    let unwritten = atomicExchange(&wg_unwritten, 0u);
     if size > 0u {
         *worked += 1u;
         // Work sharing: while the queue is short of its stock (some workgroups
@@ -1775,6 +1775,18 @@ fn wave_plan(q: u32, holding: ptr<function, bool>, idle: ptr<function, u32>, wor
         w.mode = 1u;
         w.n = take;
         w.base = top;
+        return w;
+    }
+    // Claimed jobs still being written: this workgroup holds them, so it asks
+    // again before it claims more or leaves.
+    if unwritten > 0u {
+        *idle += 1u;
+        if *idle >= VGC_WAVE_MAX {
+            atomicSub(&state[VGC_ST_OUTSTANDING], 1u);
+            atomicAdd(&state[VGC_ST_STATS + VGC_STAT_JOB_OVERFLOW], unwritten);
+            spin_cut();
+            w.mode = 0u;
+        }
         return w;
     }
     let backlog = queue_backlog(q);
@@ -1836,6 +1848,7 @@ fn cs_traverse(@builtin(local_invocation_index) lid: u32) {
     if lid == 0u {
         atomicStore(&wg_top, 0u);
         wg_bot = 0u;
+        atomicStore(&wg_unwritten, 0u);
         atomicStore(&wg_emit_n, 0u);
     }
     if lid < VGC_BIN_COUNT { atomicStore(&wg_bin_n[lid], 0u); }
@@ -1848,6 +1861,8 @@ fn cs_traverse(@builtin(local_invocation_index) lid: u32) {
     var holding = false;
     var idle = 0u;
     var worked = 0u;
+    // The queue slot this thread has taken and not read yet.
+    var slot = NO_SLOT;
     loop {
         if lid == 0u { wg_wave = wave_plan(q, &holding, &idle, &worked); }
         let w = workgroupUniformLoad(&wg_wave);
@@ -1862,11 +1877,23 @@ fn cs_traverse(@builtin(local_invocation_index) lid: u32) {
             if w.mode == 1u {
                 job = wg_stack[(w.base + lid) & STACK_MASK];
             } else {
-                job = queue_take(q, w.base + lid);
+                slot = w.base + lid;
             }
         }
-        // Pops are read before any push may reuse the slots.
+        // Pops are read before any push may reuse the slots, and the shared jobs
+        // are written before they are offered.
         workgroupBarrier();
+        if lid == 0u && w.share_n > 0u { queue_offer(q, w.share_n); }
+        if slot != NO_SLOT {
+            let taken = queue_take(q, slot);
+            if taken.y == NO_JOB.y {
+                atomicAdd(&wg_unwritten, 1u);
+            } else {
+                slot = NO_SLOT;
+                // A thread that popped a job this wave leaves the taken one for the next.
+                if job.y == NO_JOB.y { job = taken; } else { push_job(taken); }
+            }
+        }
         if job.y != NO_JOB.y { process_job(job); }
         workgroupBarrier();
         if lid < VGC_BIN_COUNT { emit_reserve(lid); }

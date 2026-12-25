@@ -592,11 +592,10 @@ mod instance_tests {
 }
 
 /// The longest one traversal dispatch can hold the GPU when every bound is reached, in
-/// microseconds: a workgroup that spends its idle waves, its working ones and one thread's slot
-/// reads, at `idle_us`, `work_us` and `read_us` each. Workgroups wait side by side, so their number
-/// does not enter.
-pub fn traversal_ceiling_us(idle_us: f64, work_us: f64, read_us: f64) -> f64 {
-    f64::from(crate::WAVE_MAX) * (idle_us + work_us) + f64::from(crate::SLOT_SPIN_MAX) * read_us
+/// microseconds: a workgroup that spends its idle waves and its working ones, at `idle_us` and
+/// `work_us` each. Workgroups wait side by side, so their number does not enter.
+pub fn traversal_ceiling_us(idle_us: f64, work_us: f64) -> f64 {
+    f64::from(crate::WAVE_MAX) * (idle_us + work_us)
 }
 
 /// The phase queue's cursors (`queue_reserve`, `queue_claim`, `queue_take` in the shader), one
@@ -621,7 +620,7 @@ pub mod queue_model {
         Look { n: u32 },
         /// Move it.
         Move { n: u32 },
-        /// Raise `avail` by what fitted, `[first, first + got)`.
+        /// The jobs are written; raise `avail` by what fitted, `[first, first + got)` (`queue_offer`).
         Publish { first: u32, got: u32 },
         Done { first: u32, got: u32 },
     }
@@ -754,7 +753,7 @@ pub mod queue_model {
         /// assumed, on the slow side: every workgroup of the dispatch reading the same words.
         #[test]
         fn a_cut_traversal_ends_before_the_driver_s_watchdog() {
-            let worst = crate::reference::traversal_ceiling_us(5.0, 20.0, 2.0);
+            let worst = crate::reference::traversal_ceiling_us(5.0, 20.0);
             assert!(worst < 1.0e6, "{worst} us");
         }
 

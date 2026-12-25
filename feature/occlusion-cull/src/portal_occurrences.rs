@@ -17,10 +17,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
-use helio_core::{PassContext, PrepareContext, RenderPass, Result as HelioResult};
+use helio_core::frame_values::COORDINATE_SPACES;
+use helio_core::graph::ports::{Buffer, Io, Opt, Port, PortDecl, Ports, Value};
+use helio_core::{
+    PassContext, PassIo, PortReads, PrepareContext, RenderPass, Result as HelioResult,
+};
 use helio_mesh_api::{
     CulledBatchFrameData, DrawSegments, ObjectBatchFrameData, PortalOccurrenceFrameData,
-    PORTAL_OCCURRENCES,
+    CULLED_BATCH, OBJECT_BATCH, PORTAL_OCCURRENCES,
 };
 
 use crate::{buffer_entry, storage_layout_entry, RangeCompactParams, RangeCompaction};
@@ -41,7 +45,35 @@ const MIN_OCCURRENCES: u32 = 1024;
 /// Workgroups along x before the dispatch folds into z.
 const GROUPS_PER_ROW: u32 = 65_535;
 
+/// The pass's ports.
+#[derive(Clone, Copy)]
+pub struct PortalOccurrencePorts {
+    batch: Port<Value<ObjectBatchFrameData>>,
+    culled: Port<Value<CulledBatchFrameData>>,
+    spaces: Port<Buffer>,
+    chains: Port<Buffer>,
+    stages: Port<Buffer>,
+    chain_count: Opt<Value<u32>>,
+    out: Port<Value<PortalOccurrenceFrameData>>,
+}
+
+impl Ports for PortalOccurrencePorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            batch: io.read("object_batch", OBJECT_BATCH),
+            culled: io.read("culled_batch", CULLED_BATCH),
+            spaces: io.host(COORDINATE_SPACES.name, COORDINATE_SPACES),
+            chains: io.optional("portal_chains", helio_portal_api::PORTAL_CHAINS),
+            stages: io.optional("portal_stages", helio_portal_api::PORTAL_STAGES),
+            chain_count: io.maybe("portal_chain_count", helio_portal_api::PORTAL_CHAIN_COUNT),
+            out: io.publish("mesh_portal_occurrences", PORTAL_OCCURRENCES),
+        }
+    }
+}
+
 pub struct PortalOccurrencePass {
+    decls: Vec<PortDecl>,
+    ports: PortalOccurrencePorts,
     count_pipeline: helio_core::shader::DeferredCompute,
     scan_pipeline: helio_core::shader::DeferredCompute,
     write_pipeline: helio_core::shader::DeferredCompute,
@@ -156,7 +188,10 @@ impl PortalOccurrencePass {
         });
         let group_capacity = 1;
         let capacity = MIN_OCCURRENCES;
+        let (decls, ports) = PortalOccurrencePorts::declared(Vec::new());
         Self {
+            decls,
+            ports,
             count_pipeline: pipeline("count_occurrences"),
             scan_pipeline: pipeline("scan_occurrences"),
             write_pipeline: pipeline("write_occurrences"),
@@ -206,8 +241,8 @@ impl PortalOccurrencePass {
         &mut self,
         device: &wgpu::Device,
         groups: u32,
-        culled: &CulledBatchFrameData<'_>,
-        batch: &ObjectBatchFrameData<'_>,
+        culled: &CulledBatchFrameData,
+        batch: &ObjectBatchFrameData,
     ) {
         if groups > self.group_capacity {
             self.group_capacity = groups.next_power_of_two();
@@ -237,6 +272,7 @@ impl PortalOccurrencePass {
         let counts = culled
             .segments
             .counts
+            .as_ref()
             .map_or((culled.segments.segments.len().max(1) * 4) as u64, |b| {
                 b.size()
             });
@@ -272,27 +308,8 @@ impl RenderPass for PortalOccurrencePass {
         self.live
     }
 
-    fn reads(&self) -> &'static [&'static str] {
-        &[
-            "object_batch",
-            "culled_batch",
-            helio_portal_api::PORTAL_CHAINS,
-            helio_portal_api::PORTAL_STAGES,
-        ]
-    }
-
-    fn declare_resources(&self, builder: &mut helio_core::graph::ResourceBuilder) {
-        builder.read("object_batch");
-        builder.read("culled_batch");
-    }
-
-    fn render_pass_descriptor<'a>(
-        &'a self,
-        _target: &'a wgpu::TextureView,
-        _depth: &'a wgpu::TextureView,
-        _resources: &'a helio_core::ResourceRegistry<'a>,
-    ) -> Option<wgpu::RenderPassDescriptor<'a>> {
-        None
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
@@ -313,14 +330,9 @@ impl RenderPass for PortalOccurrencePass {
                 self.grow(ctx.device, total);
             }
         }
-        self.chain_count = ctx
-            .registry
-            .get(helio_portal_api::PORTAL_CHAIN_COUNT)
-            .unwrap_or(0);
-        let batch = ctx
-            .registry
-            .get::<ObjectBatchFrameData<'_>>(helio_core::ResourceKey::new("object_batch"));
-        self.draw_capacity = batch.map_or(0, |batch| batch.group_capacity);
+        self.chain_count = ctx.try_value(self.ports.chain_count).map_or(0, |n| *n);
+        let batch = ctx.value(self.ports.batch);
+        self.draw_capacity = batch.group_capacity;
         let params = OccurrenceParams {
             frustum_planes: helio_core::depth::frustum_planes(ctx.camera_data.view_proj),
             draw_capacity: self.draw_capacity,
@@ -329,22 +341,17 @@ impl RenderPass for PortalOccurrencePass {
             groups_per_row: GROUPS_PER_ROW,
         };
         ctx.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
-        if let Some(batch) = batch.as_ref() {
-            let segment_count = ctx
-                .registry
-                .get::<CulledBatchFrameData<'_>>(helio_core::ResourceKey::new("culled_batch"))
-                .map_or(0, |culled| culled.segments.segments.len() as u32);
-            ctx.write_buffer(
-                &self.compaction.params,
-                0,
-                bytemuck::bytes_of(&RangeCompactParams {
-                    slots: batch.range_slot_capacity,
-                    bucket: 0,
-                    segment_count,
-                    _pad: 0,
-                }),
-            );
-        }
+        let segment_count = ctx.value(self.ports.culled).segments.segments.len() as u32;
+        ctx.write_buffer(
+            &self.compaction.params,
+            0,
+            bytemuck::bytes_of(&RangeCompactParams {
+                slots: batch.range_slot_capacity,
+                bucket: 0,
+                segment_count,
+                _pad: 0,
+            }),
+        );
         Ok(())
     }
 
@@ -352,32 +359,11 @@ impl RenderPass for PortalOccurrencePass {
         if self.chain_count == 0 || self.draw_capacity == 0 {
             return Ok(());
         }
-        let Some(batch) = ctx
-            .registry
-            .get::<ObjectBatchFrameData<'_>>(helio_core::ResourceKey::new("object_batch"))
-        else {
-            return Ok(());
-        };
-        let Some(culled) = ctx
-            .registry
-            .get::<CulledBatchFrameData<'_>>(helio_core::ResourceKey::new("culled_batch"))
-        else {
-            return Ok(());
-        };
-        let Some(spaces) = ctx
-            .registry
-            .get::<helio_core::CoordinateSpacesFrameData<'_>>(
-                helio_core::resource_keys::coordinate_spaces(),
-            )
-        else {
-            return Ok(());
-        };
-        let (Some(chains), Some(stages)) = (
-            ctx.registry.buffer_binding(helio_portal_api::PORTAL_CHAINS),
-            ctx.registry.buffer_binding(helio_portal_api::PORTAL_STAGES),
-        ) else {
-            return Ok(());
-        };
+        let batch = ctx.value(self.ports.batch);
+        let culled = ctx.value(self.ports.culled);
+        let spaces = ctx.buffer(self.ports.spaces);
+        let chains = ctx.buffer(self.ports.chains);
+        let stages = ctx.buffer(self.ports.stages);
         self.fit(ctx.device, self.draw_capacity, &culled, &batch);
         let group = self
             .bind_group
@@ -388,12 +374,12 @@ impl RenderPass for PortalOccurrencePass {
                     layout: &self.layout,
                     entries: &[
                         buffer_entry(0, &self.params),
-                        buffer_entry(1, batch.instances),
-                        buffer_entry(2, batch.draw_calls),
-                        buffer_entry(3, spaces.coordinate_spaces),
-                        buffer_entry(4, chains),
-                        buffer_entry(5, stages),
-                        buffer_entry(6, batch.draw_counts_gpu),
+                        buffer_entry(1, &batch.instances),
+                        buffer_entry(2, &batch.draw_calls),
+                        buffer_entry(3, &spaces),
+                        buffer_entry(4, &chains),
+                        buffer_entry(5, &stages),
+                        buffer_entry(6, &batch.draw_counts_gpu),
                         buffer_entry(7, &self.group_counts),
                         buffer_entry(8, &self.group_cursors),
                         buffer_entry(9, &self.instances),
@@ -443,12 +429,12 @@ impl RenderPass for PortalOccurrencePass {
                     [
                         &self.indirect,
                         &self.compacted,
-                        batch.range_counts_gpu,
-                        batch.opaque_ranges_gpu,
-                        batch.transparent_ranges_gpu,
-                        batch.forward_ranges_gpu,
+                        &batch.range_counts_gpu,
+                        &batch.opaque_ranges_gpu,
+                        &batch.transparent_ranges_gpu,
+                        &batch.forward_ranges_gpu,
                         &self.draw_counts,
-                        culled.segments.table,
+                        &culled.segments.table,
                         &self.segment_indirect,
                         &self.segment_counts,
                     ],
@@ -461,38 +447,33 @@ impl RenderPass for PortalOccurrencePass {
             });
             pass.set_pipeline(&self.compaction.pipeline);
             pass.set_bind_group(0, &compaction_group, &[0]);
-            pass.dispatch_workgroups_indirect(batch.range_counts_gpu, 16);
+            pass.dispatch_workgroups_indirect(&batch.range_counts_gpu, 16);
         }
         Ok(())
     }
 
-    fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
+    fn publish(&self, ports: &mut PassIo<'_>) {
         if self.chain_count == 0 {
             return;
         }
-        let Some(culled) =
-            frame.get::<CulledBatchFrameData<'a>>(helio_core::ResourceKey::new("culled_batch"))
-        else {
-            return;
-        };
-        // SAFETY: the buffers are this pass's, owned by the graph past the
-        // frame's registry, as the occlusion cull's publication.
-        let own =
-            |buffer: &wgpu::Buffer| -> &'a wgpu::Buffer { unsafe { std::mem::transmute(buffer) } };
-        frame.write(
-            helio_core::ResourceKey::new(PORTAL_OCCURRENCES),
+        let culled = ports.read().value(self.ports.culled);
+        ports.publish(
+            self.ports.out,
             PortalOccurrenceFrameData {
-                indirect: own(&self.indirect),
-                instances: own(&self.instances),
-                chains: own(&self.chains),
+                indirect: self.indirect.clone(),
+                instances: self.instances.clone(),
+                chains: self.chains.clone(),
                 segments: DrawSegments {
-                    indirect: own(&self.segment_indirect),
-                    counts: culled.segments.counts.map(|_| own(&self.segment_counts)),
-                    segments: culled.segments.segments,
-                    table: culled.segments.table,
+                    indirect: self.segment_indirect.clone(),
+                    counts: culled
+                        .segments
+                        .counts
+                        .as_ref()
+                        .map(|_| self.segment_counts.clone()),
+                    segments: culled.segments.segments.clone(),
+                    table: culled.segments.table.clone(),
                 },
             },
-            "PortalOccurrences",
         );
     }
 }

@@ -7,8 +7,9 @@ use helio_vg_stream::{VgRuntime, VgSettings};
 
 use crate::{
     add_foliage_virtual_geometry_passes, add_mesh_set_virtual_geometry_passes, add_portal_virtual_geometry_passes, add_virtual_geometry_passes,
-    run_cluster_capacity,
+    run_cluster_capacity, RunChainPorts, DIRECT_RUN, FOLIAGE_RUN, SECONDARY_RUN, SETS_RUN,
 };
+use crate::portal_instances::VgPortalInstancesPorts;
 use helio_pass_vg_shade::VgShadeSources;
 
 /// What every run of one graph build shades with ([`VgShadeSources`]), made
@@ -85,6 +86,7 @@ impl Feature for VgFeature {
                     Ok(())
                 },
             )
+            .with_ports::<RunChainPorts<DIRECT_RUN>>()
             .with_marker_after()
             .drawer(Phase::GBuffer, 30),
         );
@@ -114,6 +116,8 @@ impl Feature for VgFeature {
                     Ok(())
                 },
             )
+            .with_ports::<VgPortalInstancesPorts>()
+            .with_ports::<RunChainPorts<SECONDARY_RUN>>()
             .drawer(Phase::GBuffer, helio_portal_api::OCCLUDED_OCCURRENCE_ORDER),
         );
         // The same geometry for owners that publish instances of their own
@@ -159,6 +163,7 @@ impl Feature for VgFeature {
                     Ok(())
                 },
             )
+            .with_ports::<RunChainPorts<FOLIAGE_RUN>>()
             .drawer(Phase::GBuffer, FOLIAGE_RUN_ORDER),
         );
         registrar.node(
@@ -179,9 +184,10 @@ impl Feature for VgFeature {
                         build.env.setting::<helio_mesh_api::MeshSetLink>().is_some_and(|sets| sets.build_fading());
                     let shade = shade_sources(build.env);
                     let view = helio_frame_api::view::view_of(build.env);
+                    let device = build.env.device;
                     add_mesh_set_virtual_geometry_passes(
-                        build.graph,
-                        build.env.device,
+                        build,
+                        device,
                         &settings,
                         view,
                         &run,
@@ -192,6 +198,7 @@ impl Feature for VgFeature {
                     Ok(())
                 },
             )
+            .with_ports::<RunChainPorts<SETS_RUN>>()
             .drawer(Phase::GBuffer, SET_RUN_ORDER),
         );
     }

@@ -16,7 +16,11 @@
 //! rather than directly by `instance_index` — see `helio-pass-gbuffer`.
 
 use bytemuck::{Pod, Zeroable};
-use helio_core::{PassContext, PrepareContext, RenderPass, Result as HelioResult};
+use helio_core::frame_values::COORDINATE_SPACES;
+use helio_core::graph::ports::{Buffer, Io, Port, PortDecl, Ports, Value};
+use helio_core::{
+    PassContext, PassIo, PortReads, PrepareContext, RenderPass, Result as HelioResult,
+};
 
 pub mod gpu_types;
 pub use gpu_types::*;
@@ -40,7 +44,27 @@ struct CullUniforms {
 /// `MIN_SCRATCH_CAPACITY` idiom.
 const MIN_CAPACITY: u32 = 256;
 
+/// The pass's ports.
+#[derive(Clone, Copy)]
+pub struct IndirectDispatchPorts {
+    batch: Port<Value<helio_mesh_api::ObjectBatchFrameData>>,
+    spaces: Port<Buffer>,
+    out: Port<Value<IndirectDispatchFrameData>>,
+}
+
+impl Ports for IndirectDispatchPorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            batch: io.read("object_batch", helio_mesh_api::OBJECT_BATCH),
+            spaces: io.host(COORDINATE_SPACES.name, COORDINATE_SPACES),
+            out: io.publish("indirect_dispatch", INDIRECT_DISPATCH),
+        }
+    }
+}
+
 pub struct IndirectDispatchPass {
+    decls: Vec<PortDecl>,
+    ports: IndirectDispatchPorts,
     pipeline: helio_core::shader::DeferredCompute,
     bind_group_layout: wgpu::BindGroupLayout,
     uniform_buf: wgpu::Buffer,
@@ -223,7 +247,10 @@ impl IndirectDispatchPass {
         let indirect_buf = create_indirect_buf(device, MIN_CAPACITY);
         let compacted_indices_buf = create_compacted_indices_buf(device, MIN_CAPACITY);
 
+        let (decls, ports) = IndirectDispatchPorts::declared(Vec::new());
         Self {
+            decls,
+            ports,
             pipeline,
             bind_group_layout,
             uniform_buf,
@@ -311,45 +338,22 @@ impl RenderPass for IndirectDispatchPass {
         "IndirectDispatch"
     }
 
-    fn render_pass_descriptor<'a>(
-        &'a self,
-        _target: &'a wgpu::TextureView,
-        _depth: &'a wgpu::TextureView,
-        _resources: &'a helio_core::ResourceRegistry<'a>,
-    ) -> Option<wgpu::RenderPassDescriptor<'a>> {
-        None
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
-    fn declare_resources(&self, builder: &mut helio_core::graph::ResourceBuilder) {
-        builder.read("object_batch");
-        builder.write_buffer("indirect_dispatch");
-    }
-
-    fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
-        // The pass owns these buffers for the renderer lifetime; ResourceRegistry
-        // stores borrowed views for the current frame.
-        let indirect: &'a wgpu::Buffer = unsafe { std::mem::transmute(&self.indirect_buf) };
-        let compacted_indices: &'a wgpu::Buffer =
-            unsafe { std::mem::transmute(&self.compacted_indices_buf) };
-        frame.write(
-            helio_core::ResourceKey::new("indirect_dispatch"),
-            crate::IndirectDispatchFrameData {
-                indirect,
-                compacted_indices,
+    fn publish(&self, ports: &mut PassIo<'_>) {
+        ports.publish(
+            self.ports.out,
+            IndirectDispatchFrameData {
+                indirect: self.indirect_buf.clone(),
+                compacted_indices: self.compacted_indices_buf.clone(),
             },
-            "IndirectDispatch",
         );
     }
 
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
-        let Some(batch) = ctx
-            .registry
-            .get::<helio_mesh_api::ObjectBatchFrameData<'_>>(helio_core::ResourceKey::new(
-                "object_batch",
-            ))
-        else {
-            return Ok(());
-        };
+        let batch = ctx.value(self.ports.batch);
         // Sized for every group the GPU can produce this frame: the live
         // counts only exist on the GPU.
         self.ensure_capacity(ctx.device, batch.group_capacity, batch.group_capacity);
@@ -368,22 +372,8 @@ impl RenderPass for IndirectDispatchPass {
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
-        let Some(batch) = ctx
-            .registry
-            .get::<helio_mesh_api::ObjectBatchFrameData<'_>>(helio_core::ResourceKey::new(
-                "object_batch",
-            ))
-        else {
-            return Ok(());
-        };
-        let Some(coord_data) = ctx
-            .registry
-            .get::<helio_core::CoordinateSpacesFrameData<'_>>(
-                helio_core::resource_keys::coordinate_spaces(),
-            )
-        else {
-            return Ok(());
-        };
+        let batch = ctx.value(self.ports.batch);
+        let coordinate_spaces = ctx.buffer(self.ports.spaces);
 
         // Rebuild bind group if any source buffer has reallocated (handle changed).
         let key = [
@@ -394,7 +384,7 @@ impl RenderPass for IndirectDispatchPass {
             self.indirect_buf.clone(),
             self.stats_buf.clone(),
             self.compacted_indices_buf.clone(),
-            coord_data.coordinate_spaces.clone(),
+            coordinate_spaces.clone(),
         ];
         if self.bind_group_key.as_ref() != Some(&key) {
             self.bind_group = Some(ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -435,7 +425,7 @@ impl RenderPass for IndirectDispatchPass {
                     },
                     wgpu::BindGroupEntry {
                         binding: 8,
-                        resource: coord_data.coordinate_spaces.as_entire_binding(),
+                        resource: coordinate_spaces.as_entire_binding(),
                     },
                 ],
             }));
@@ -453,7 +443,10 @@ impl RenderPass for IndirectDispatchPass {
         });
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, self.bind_group.as_ref().unwrap(), &[]);
-        pass.dispatch_workgroups_indirect(batch.group_dispatch.buffer, batch.group_dispatch.offset);
+        pass.dispatch_workgroups_indirect(
+            &batch.group_dispatch.buffer,
+            batch.group_dispatch.offset,
+        );
         Ok(())
     }
 }

@@ -22,10 +22,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
-use helio_core::graph::ResourceBuilder;
-use helio_core::{PassContext, PrepareContext, RenderPass, ResourceKey, Result as HelioResult};
-use helio_pass_vg_bvh::keys as bvh_keys;
-use helio_vg_format::{GpuVgInstance, VgInstanceSource, VgRun, VgRunGate};
+use helio_core::graph::ports::{Buffer, Io, Opt, Port, PortDecl, Ports, Value};
+use helio_core::{PassContext, PassIo, PortReads, PrepareContext, RenderPass, Result as HelioResult};
+use helio_pass_vg_bvh::tree_contracts;
+use helio_vg_format::{GpuVgInstance, VgRun, VgRunGate};
 
 /// `vg_portal_instances.wgsl`'s `Params`.
 #[repr(C)]
@@ -44,17 +44,58 @@ const MIN_OBJECTS: u32 = 1024;
 const OBJECT_ROW_BYTES: u64 = std::mem::size_of::<helio_mesh_api::StaticObjectRow>() as u64;
 const INSTANCE_BYTES: u64 = std::mem::size_of::<GpuVgInstance>() as u64;
 
-/// The registry keys the run reads its instances from.
-const fn secondary_keys() -> (&'static str, &'static str, &'static str) {
-    match VgRun::SECONDARY.instances {
-        VgInstanceSource::Registry {
-            instances,
-            objects,
-            remaps: Some(remaps),
-            ..
-        } => (instances, objects, remaps),
-        VgInstanceSource::Registry { remaps: None, .. } => panic!("the secondary run has remaps"),
-        VgInstanceSource::Scene => panic!("the secondary run reads published instances"),
+/// The ports of [`VgPortalInstancesPass`].
+#[derive(Clone, Copy)]
+pub(crate) struct VgPortalInstancesPorts {
+    chains: Opt<Buffer>,
+    volumes: Opt<Buffer>,
+    chain_count: Opt<Value<u32>>,
+    tree: [Opt<Buffer>; 3],
+    instances: Port<Buffer>,
+    objects: Port<Buffer>,
+    spaces: Opt<Buffer>,
+    spaces_prev: Opt<Buffer>,
+    out_instances: Port<Buffer>,
+    out_objects: Port<Buffer>,
+    out_remaps: Port<Buffer>,
+}
+
+impl Ports for VgPortalInstancesPorts {
+    fn declare(io: &mut Io) -> Self {
+        let out = const {
+            match helio_mesh_api::vg_run_instances(&VgRun::SECONDARY) {
+                Some(columns) => columns,
+                None => panic!("the secondary run reads published instances"),
+            }
+        };
+        let remaps = match out.remaps {
+            Some(remaps) => remaps,
+            None => panic!("the secondary run has remaps"),
+        };
+        let tree = tree_contracts(VgRun::DIRECT.tree());
+        Self {
+            chains: io.maybe("portal_chains", helio_portal_api::PORTAL_CHAINS),
+            volumes: io.maybe("portal_chain_volumes", helio_portal_api::PORTAL_CHAIN_VOLUMES),
+            chain_count: io.maybe("portal_chain_count", helio_portal_api::PORTAL_CHAIN_COUNT),
+            tree: [
+                io.maybe("tree_nodes", tree.nodes),
+                io.maybe("tree_header", tree.header),
+                io.maybe("tree_items", tree.items),
+            ],
+            instances: io.scene(helio_mesh_api::VG_INSTANCE_ROWS),
+            objects: io.scene(helio_mesh_api::STATIC_OBJECTS),
+            spaces: io.host_maybe(
+                "coordinate_spaces",
+                helio_core::frame_values::COORDINATE_SPACES,
+            ),
+            spaces_prev: io.host_maybe(
+                "coordinate_spaces_prev",
+                helio_core::frame_values::COORDINATE_SPACES_PREV,
+            ),
+            out_instances: io.publish("portal_instances_out", out.instances),
+            out_objects: io.publish("portal_objects_out", out.objects),
+            out_remaps: io.publish("portal_remaps_out", remaps),
+        }
     }
 }
 
@@ -92,6 +133,8 @@ fn entry(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
 /// Publishes [`VgRun::SECONDARY`]'s instances: the frame's VG instances each
 /// live portal chain may show, placed where it draws them.
 pub struct VgPortalInstancesPass {
+    decls: Vec<PortDecl>,
+    ports: VgPortalInstancesPorts,
     pipeline: helio_core::shader::DeferredCompute,
     layout: wgpu::BindGroupLayout,
     bind_group: helio_core::CachedBindGroup,
@@ -189,7 +232,10 @@ impl VgPortalInstancesPass {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let (decls, ports) = VgPortalInstancesPorts::declared(Vec::new());
         let mut pass = Self {
+            decls,
+            ports,
             pipeline,
             layout,
             bind_group: helio_core::CachedBindGroup::default(),
@@ -242,7 +288,7 @@ impl RenderPass for VgPortalInstancesPass {
     fn is_member(&mut self, scene: &mut helio_core::SceneContent<'_>) -> bool {
         if let Some(buffers) = scene.scene_buffers() {
             let chains = helio_portal_api::portal_chain_set(buffers).is_some();
-            self.live = chains && scene.holds_rows(bvh_keys::INSTANCES);
+            self.live = chains && scene.holds_rows(helio_mesh_api::VG_INSTANCE_ROWS.name());
         }
         self.gate.set(self.live);
         self.live
@@ -252,30 +298,8 @@ impl RenderPass for VgPortalInstancesPass {
         self.gate.set(false);
     }
 
-    fn reads(&self) -> &'static [&'static str] {
-        &[
-            helio_portal_api::PORTAL_CHAINS,
-            helio_portal_api::PORTAL_CHAIN_VOLUMES,
-        ]
-    }
-
-    fn declare_resources(&self, builder: &mut ResourceBuilder) {
-        builder.read(bvh_keys::NODES);
-        builder.read(bvh_keys::HEADER);
-        builder.read(bvh_keys::ITEMS);
-        let (instances, objects, remaps) = secondary_keys();
-        builder.write_buffer(instances);
-        builder.write_buffer(objects);
-        builder.write_buffer(remaps);
-    }
-
-    fn render_pass_descriptor<'a>(
-        &'a self,
-        _target: &'a wgpu::TextureView,
-        _depth: &'a wgpu::TextureView,
-        _resources: &'a helio_core::ResourceRegistry<'a>,
-    ) -> Option<wgpu::RenderPassDescriptor<'a>> {
-        None
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
@@ -307,9 +331,9 @@ impl RenderPass for VgPortalInstancesPass {
             }
         }
         self.chain_count = ctx
-            .registry
-            .get(helio_portal_api::PORTAL_CHAIN_COUNT)
-            .unwrap_or(0);
+            .ports
+            .try_value(self.ports.chain_count)
+            .map_or(0, |count| *count);
         ctx.write_buffer(
             &self.params,
             0,
@@ -334,30 +358,24 @@ impl RenderPass for VgPortalInstancesPass {
         if self.chain_count == 0 {
             return Ok(());
         }
-        let reg = ctx.registry;
-        let (Some(nodes), Some(header), Some(items)) = (
-            reg.buffer(ResourceKey::new(bvh_keys::NODES)),
-            reg.buffer(ResourceKey::new(bvh_keys::HEADER)),
-            reg.buffer(ResourceKey::new(bvh_keys::ITEMS)),
-        ) else {
+        let [nodes, header, items] = self.ports.tree.map(|port| ctx.try_buffer(port));
+        let (Some(nodes), Some(header), Some(items)) = (nodes, header, items) else {
             return Ok(());
         };
-        let (Some(instances), Some(objects)) = (
-            ctx.scene_buffers
-                .get(helio_core::BufferKey::of(bvh_keys::INSTANCES)),
-            ctx.scene_buffers
-                .get(helio_core::BufferKey::of(bvh_keys::STATIC_OBJECTS)),
-        ) else {
+        let (Some(instances), Some(objects)) =
+            (ctx.rows(self.ports.instances), ctx.rows(self.ports.objects))
+        else {
             return Ok(());
         };
-        let Some(spaces) = reg.get::<helio_core::CoordinateSpacesFrameData<'_>>(
-            helio_core::resource_keys::coordinate_spaces(),
+        let (Some(spaces), Some(spaces_prev)) = (
+            ctx.try_buffer(self.ports.spaces),
+            ctx.try_buffer(self.ports.spaces_prev),
         ) else {
             return Ok(());
         };
         let (Some(chains), Some(volumes)) = (
-            reg.buffer_binding(helio_portal_api::PORTAL_CHAINS),
-            reg.buffer_binding(helio_portal_api::PORTAL_CHAIN_VOLUMES),
+            ctx.try_buffer(self.ports.chains),
+            ctx.try_buffer(self.ports.volumes),
         ) else {
             return Ok(());
         };
@@ -370,15 +388,15 @@ impl RenderPass for VgPortalInstancesPass {
                     layout: &self.layout,
                     entries: &[
                         entry(0, &self.params),
-                        entry(1, nodes),
-                        entry(2, header),
-                        entry(3, items),
+                        entry(1, &nodes),
+                        entry(2, &header),
+                        entry(3, &items),
                         entry(4, &instances.buffer),
                         entry(5, &objects.buffer),
-                        entry(6, spaces.coordinate_spaces),
-                        entry(7, spaces.coordinate_spaces_prev),
-                        entry(8, chains),
-                        entry(9, volumes),
+                        entry(6, &spaces),
+                        entry(7, &spaces_prev),
+                        entry(8, &chains),
+                        entry(9, &volumes),
                         entry(10, &self.instances),
                         entry(11, &self.objects),
                         entry(12, &self.remaps),
@@ -406,18 +424,9 @@ impl RenderPass for VgPortalInstancesPass {
         Ok(())
     }
 
-    fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
-        // SAFETY: the buffers are this pass's, owned by the graph past the
-        // frame's registry, as every pass's publication.
-        let own =
-            |buffer: &wgpu::Buffer| -> &'a wgpu::Buffer { unsafe { std::mem::transmute(buffer) } };
-        let (instances, objects, remaps) = secondary_keys();
-        for (key, buffer) in [
-            (instances, &self.instances),
-            (objects, &self.objects),
-            (remaps, &self.remaps),
-        ] {
-            frame.write_buffer(ResourceKey::new(key), own(buffer), "VgPortalInstances");
-        }
+    fn publish(&self, io: &mut PassIo) {
+        io.publish_buffer(self.ports.out_instances, &self.instances);
+        io.publish_buffer(self.ports.out_objects, &self.objects);
+        io.publish_buffer(self.ports.out_remaps, &self.remaps);
     }
 }

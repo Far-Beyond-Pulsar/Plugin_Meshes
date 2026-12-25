@@ -1,4 +1,5 @@
 //!use helio_prelude
+//!use frame_hash
 //!use shadow_atlas
 //!use mesh_object_row
 //!use mesh_draw_rows
@@ -205,12 +206,10 @@ struct Caster {
     class_at: u32,
 }
 
-// A number above 0 and up to 1 that is the record's own.
-fn lot(record: u32) -> f32 {
-    var h = record * 2654435761u;
-    h = (h ^ (h >> 15u)) * 2246822519u;
-    h = (h ^ (h >> 13u)) * 3266489917u;
-    return (f32((h ^ (h >> 16u)) >> 12u) + 1.0) / 1048576.0;
+// A number above 0 and up to 1 that is the placement's own. From where it stands in its set, not from where its
+// record lies in the buffer: that changes when sets are split, joined or loaded in another order.
+fn lot(placed: MeshInstanceRecord) -> f32 {
+    return 1.0 - frame_unit(frame_hash3(bitcast<vec3<u32>>(vec3<f32>(placed.x, placed.y, placed.z))).x);
 }
 
 fn caster(group: vec3<u32>, lane: u32) -> Caster {
@@ -233,7 +232,7 @@ fn caster(group: vec3<u32>, lane: u32) -> Caster {
     let texels = texels_of(face, 2.0 * radius, world.middle, radius);
     if too_small(face, texels) { return out; }
     // Drawn at a cut `c` with a chance of `(texels / c)^2`.
-    let widest = select(texels, texels / sqrt(lot(record)), params.share != 0u);
+    let widest = select(texels, texels / sqrt(lot(placed)), params.share != 0u);
     let octave = log2(clamp(widest, 0.0625, 4096.0)) + 4.0;
     return Caster(true, at, record, cell.owner, s.group, min(s.triangles / TRIANGLE_UNIT + 1u, 1u << 17u), texels,
         min(u32(octave * 8.0), CLASSES - 1u));

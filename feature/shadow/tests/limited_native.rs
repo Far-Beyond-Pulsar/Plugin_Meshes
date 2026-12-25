@@ -213,14 +213,14 @@ async fn run_default_graph(
                 .render(&camera, &target_view)
                 .expect("budgeted shadow frame");
             let (updates, texels) = renderer
-                .find_pass::<helio_pass_shadow_matrix::ShadowAtlasPass>()
+                .offered(helio_light_api::SHADOW_ATLAS_WORK)
                 .unwrap_or_else(|| {
                     panic!(
-                        "ShadowAtlasPass missing (pipeline_status={:?})",
+                        "the shadow atlas offers no work count (pipeline_status={:?})",
                         renderer.pipeline_status()
                     )
                 })
-                .last_update_work();
+                .last();
             let budget = config
                 .features
                 .get_or_default::<helio_light_api::ShadowSettings>()
@@ -232,9 +232,9 @@ async fn run_default_graph(
 
     if label == "Budgeted shadows" {
         let residency = renderer
-            .find_pass::<helio_pass_shadow_matrix::ShadowMatrixPass>()
-            .unwrap()
-            .residency();
+            .offered(helio_light_api::SHADOW_VIEWS)
+            .and_then(|views| views.residency.clone())
+            .expect("shadow residency");
         assert!(
             residency
                 .residents

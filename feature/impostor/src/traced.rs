@@ -27,17 +27,22 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bytemuck::{Pod, Zeroable};
-use helio_core::{
-    DebugViewDescriptor, DebugViewLegend, DebugViewLegendStop, PassContext, RenderPass,
-    Result as HelioResult,
+use helio_core::frame_values::COORDINATE_SPACES;
+use helio_core::graph::ports::{
+    Buffer, Contract, Io, Layout, Opt, Port, PortDecl, Ports, Texture, Value,
 };
+use helio_core::{
+    DebugViewDescriptor, DebugViewLegend, DebugViewLegendStop, PassContext, PassIo, PortReads,
+    RenderPass, Result as HelioResult,
+};
+use helio_frame_api::gbuffer;
 use helio_frame_api::history;
 use helio_frame_api::lighting::{
     DIRECTIONAL_VISIBILITY, DIRECTIONAL_VISIBILITY_LIGHTS, DIRECTIONAL_VISIBILITY_LIGHTS_BYTES,
 };
-use helio_mesh_api::TRACED_SLOTS;
+use helio_mesh_api::{ObjectBatchFrameData, OBJECT_BATCH, TRACED_SLOTS};
 
-use crate::pass::{lock, SharedDraws};
+use crate::pass::{lock, SharedDraws, DRAWS};
 use crate::{GpuImpostorDesc, ImpostorRuntime, PROXY_WGSL, VIEWS_WGSL};
 
 /// Debug view: the traced term alone.
@@ -375,30 +380,104 @@ pub struct GridBuffers {
     pub descs: wgpu::Buffer,
 }
 
-pub type SharedGrid = Arc<Mutex<Option<GridBuffers>>>;
+const fn grid_column(name: &'static str) -> Contract<Buffer> {
+    Contract::buffer(
+        name,
+        Layout {
+            id: name,
+            stride: 4,
+        },
+    )
+}
 
-/// The names the frame's grid is published under, for the tracers of its
-/// captures (a view graph shares no pass state with the frame's, only what
-/// the frame published).
-const GRID_BINDINGS: [&str; 5] = [
-    "impostor_trace_frame",
-    "impostor_trace_cells",
-    "impostor_trace_refs",
-    "impostor_trace_trees",
-    "impostor_trace_descs",
+/// The frame's grid, published for its tracer and for the tracers of its
+/// captures (the builder runs once a frame, so a view graph reads the
+/// requester's).
+const GRID: [Contract<Buffer>; 5] = [
+    grid_column("impostor_trace_frame"),
+    grid_column("impostor_trace_cells"),
+    grid_column("impostor_trace_refs"),
+    grid_column("impostor_trace_trees"),
+    grid_column("impostor_trace_descs"),
 ];
 
-impl GridBuffers {
-    fn published(registry: &helio_core::ResourceRegistry<'_>) -> Option<Self> {
-        let [frame, cells, refs, trees, descs] =
-            GRID_BINDINGS.map(|name| registry.buffer_binding(name).cloned());
-        Some(Self {
-            frame: frame?,
-            cells: cells?,
-            refs: refs?,
-            trees: trees?,
-            descs: descs?,
-        })
+/// The tracer's debug image and history, for [`TraceDebugPass`].
+const IMAGES: Contract<Value<(wgpu::TextureView, wgpu::TextureView)>> =
+    Contract::value("impostor_trace_images", "helio.meshes.impostor_trace_images");
+
+/// The ports of [`TraceGridPass`].
+#[derive(Clone, Copy)]
+pub struct TraceGridPorts {
+    draws: Opt<Value<SharedDraws>>,
+    batch: Opt<Value<ObjectBatchFrameData>>,
+    coords: Opt<Buffer>,
+    representation: Port<Buffer>,
+    sun: Port<Buffer>,
+    lights: Port<Buffer>,
+    caster_counts: Opt<Buffer>,
+    grid: [Port<Buffer>; 5],
+}
+
+impl Ports for TraceGridPorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            draws: io.maybe("impostor_draws", DRAWS),
+            batch: io.maybe("object_batch", OBJECT_BATCH),
+            coords: io.host_maybe("coordinate_spaces", COORDINATE_SPACES),
+            representation: io.scene(helio_mesh_api::CLASSIC_SUPPRESSED),
+            sun: io.scene(helio_light_api::DIRECTIONAL_LIGHTS_ROW),
+            lights: io.scene(helio_light_api::SCENE_LIGHTS),
+            caster_counts: io.maybe(
+                "shadow_caster_counts",
+                helio_light_api::SHADOW_CASTER_COUNTS,
+            ),
+            grid: GRID.map(|column| io.publish(column.name, column)),
+        }
+    }
+}
+
+/// The ports of [`TracePass`] (the frame's tracer and a capture's).
+#[derive(Clone, Copy)]
+pub struct TracePorts {
+    draws: Opt<Value<SharedDraws>>,
+    grid: [Opt<Buffer>; 5],
+    batch: Opt<Value<ObjectBatchFrameData>>,
+    coords: Opt<Buffer>,
+    depth: Port<Texture>,
+    normal: Port<Texture>,
+    pixels: Opt<Texture>,
+    lights: Port<Buffer>,
+    matrices: Opt<Buffer>,
+    earlier_visibility: Opt<Texture>,
+    earlier_list: Opt<Buffer>,
+    visibility: Port<Texture>,
+    list: Port<Buffer>,
+    images: Port<Value<(wgpu::TextureView, wgpu::TextureView)>>,
+}
+
+impl Ports for TracePorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            draws: io.maybe("impostor_draws", DRAWS),
+            grid: GRID.map(|column| io.maybe(column.name, column)),
+            batch: io.maybe("object_batch", OBJECT_BATCH),
+            coords: io.host_maybe("coordinate_spaces", COORDINATE_SPACES),
+            depth: io.read("depth", gbuffer::DEPTH),
+            normal: io.read("gbuffer_normal", gbuffer::NORMAL),
+            pixels: io.maybe("history_pixels", history::PIXELS),
+            lights: io.scene(helio_light_api::SCENE_LIGHTS),
+            matrices: io.maybe("shadow_matrices", helio_light_api::SHADOW_MATRICES),
+            // An earlier occluder's term, which this one multiplies (a chain:
+            // with none, not this pass's own of last frame).
+            earlier_visibility: io.maybe("earlier_visibility", DIRECTIONAL_VISIBILITY),
+            earlier_list: io.maybe(
+                "earlier_visibility_lights",
+                DIRECTIONAL_VISIBILITY_LIGHTS,
+            ),
+            visibility: io.publish("directional_visibility", DIRECTIONAL_VISIBILITY),
+            list: io.publish("directional_visibility_lights", DIRECTIONAL_VISIBILITY_LIGHTS),
+            images: io.publish("impostor_trace_images", IMAGES),
+        }
     }
 }
 
@@ -666,11 +745,11 @@ impl GridBuilder {
 
 /// Builds the grid before the shadow faces are culled.
 pub struct TraceGridPass {
-    draws: SharedDraws,
+    decls: Vec<PortDecl>,
+    ports: TraceGridPorts,
     /// The sources of casters with no instance row (`helio_mesh_api::TracedCasterSource`), read each frame.
     proxies: helio_mesh_api::ShadowProxies,
     traced: SharedTraced,
-    grid: SharedGrid,
     builder: Lazy<GridBuilder>,
     mode: u32,
     /// The atlas revision the descriptions were written from, and their
@@ -689,20 +768,19 @@ pub struct TraceGridPass {
 impl TraceGridPass {
     pub fn new(
         device: &wgpu::Device,
-        draws: SharedDraws,
         traced: SharedTraced,
-        grid: SharedGrid,
         first_cascade: u32,
         cell_metres: f32,
         proxies: helio_mesh_api::ShadowProxies,
     ) -> Self {
+        let (decls, ports) = TraceGridPorts::declared(Vec::new());
         Self {
+            decls,
+            ports,
             first_cascade,
             cell_metres,
-            draws,
             proxies,
             traced,
-            grid,
             builder: Lazy::new(),
             mode: 0,
             written: None,
@@ -726,30 +804,11 @@ impl RenderPass for TraceGridPass {
         self.mode = mode;
     }
 
-    fn scene_buffers(&self) -> &'static [&'static str] {
-        const LIST: &[&str] = &[
-            helio_mesh_api::CLASSIC_SUPPRESSED.name(),
-            helio_light_api::DIRECTIONAL_LIGHTS,
-            helio_light_api::LIGHT_LIST,
-        ];
-        LIST
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
-    fn render_pass_descriptor<'a>(
-        &'a self,
-        _target: &'a wgpu::TextureView,
-        _depth: &'a wgpu::TextureView,
-        _resources: &'a helio_core::ResourceRegistry<'a>,
-    ) -> Option<wgpu::RenderPassDescriptor<'a>> {
-        None
-    }
-
-    fn declare_resources(&self, builder: &mut helio_core::graph::ResourceBuilder) {
-        builder.read("object_batch");
-        builder.read_optional(helio_light_api::SHADOW_CASTER_COUNTS);
-    }
-
-    fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
+    fn publish(&self, ports: &mut PassIo<'_>) {
         if let Some(grid) = &self.listed {
             let buffers = [
                 &grid.frame,
@@ -758,38 +817,22 @@ impl RenderPass for TraceGridPass {
                 &grid.trees,
                 &grid.descs,
             ];
-            for (name, buffer) in GRID_BINDINGS.into_iter().zip(buffers) {
-                frame.write_buffer_binding(name, buffer, self.name());
+            for (port, buffer) in self.ports.grid.into_iter().zip(buffers) {
+                ports.publish_buffer(port, buffer);
             }
         }
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
         self.listed = None;
-        let batch = ctx
-            .registry
-            .get::<helio_mesh_api::ObjectBatchFrameData<'_>>(helio_core::ResourceKey::new(
-                "object_batch",
-            ));
-        let coords = ctx
-            .registry
-            .get::<helio_core::CoordinateSpacesFrameData<'_>>(
-                helio_core::resource_keys::coordinate_spaces(),
-            );
-        let representation = ctx
-            .scene_buffers
-            .get(helio_mesh_api::CLASSIC_SUPPRESSED.key());
-        let sun = ctx
-            .scene_buffers
-            .get(helio_light_api::DIRECTIONAL_LIGHTS_ROW.key());
-        let lights = ctx
-            .scene_buffers
-            .get(helio_core::BufferKey::of(helio_light_api::LIGHT_LIST));
-        let caster_counts = ctx
-            .registry
-            .get::<&wgpu::Buffer>(helio_core::ResourceKey::new(
-                helio_light_api::SHADOW_CASTER_COUNTS,
-            ));
+        let ports = self.ports;
+        let batch = ctx.try_value(ports.batch);
+        let coords = ctx.try_buffer(ports.coords);
+        let representation = ctx.rows(ports.representation);
+        let sun = ctx.rows(ports.sun);
+        let lights = ctx.rows(ports.lights);
+        let caster_counts = ctx.try_buffer(ports.caster_counts);
+        let draws_port = ctx.try_value(ports.draws);
         let (
             Some(batch),
             Some(coords),
@@ -797,7 +840,16 @@ impl RenderPass for TraceGridPass {
             Some(sun),
             Some(lights),
             Some(caster_counts),
-        ) = (batch, coords, representation, sun, lights, caster_counts)
+            Some(shared),
+        ) = (
+            batch,
+            coords,
+            representation,
+            sun,
+            lights,
+            caster_counts,
+            draws_port,
+        )
         else {
             return Ok(());
         };
@@ -827,7 +879,7 @@ impl RenderPass for TraceGridPass {
         let buffers = builder.buffers(device, casters.saturating_add(placed));
         *self.traced.frame.lock().unwrap_or_else(|p| p.into_inner()) = Some(buffers.frame.clone());
         let (slots, atlases) = {
-            let draws = lock(&self.draws);
+            let draws = lock(&shared);
             let atlases = draws.revision().unwrap_or(0);
             let texels: Vec<u32> = draws.atlas_texels().take(TRACED_SLOTS as usize).collect();
             let stale = self
@@ -888,10 +940,10 @@ impl RenderPass for TraceGridPass {
             camera: ctx.camera,
             sun: &sun.buffer,
             lights: &lights.buffer,
-            casters: batch.shadow_static_indirect,
-            caster_counts,
-            instances: batch.instances,
-            coordinate_spaces: coords.coordinate_spaces,
+            casters: &batch.shadow_static_indirect,
+            caster_counts: &caster_counts,
+            instances: &batch.instances,
+            coordinate_spaces: &coords,
             representation: &representation.buffer,
             stats: &stats,
             sources: &sources,
@@ -914,8 +966,7 @@ impl RenderPass for TraceGridPass {
             self.first_cascade,
             self.cell_metres,
         );
-        self.listed = Some(buffers.clone());
-        *self.grid.lock().unwrap_or_else(|p| p.into_inner()) = Some(buffers);
+        self.listed = Some(buffers);
         Ok(())
     }
 }
@@ -1018,7 +1069,6 @@ impl Images {
 }
 
 /// The debug images [`TraceDebugPass`] draws.
-pub type SharedImages = Arc<Mutex<Option<(wgpu::TextureView, wgpu::TextureView)>>>;
 
 /// The tracer's layouts, pipelines and fixed resources.
 struct TraceKit {
@@ -1172,10 +1222,9 @@ impl TraceKit {
 
 /// The ray per surface towards the sun, and the occluders' visibility.
 pub struct TracePass {
+    decls: Vec<PortDecl>,
+    ports: TracePorts,
     runtime: ImpostorRuntime,
-    draws: SharedDraws,
-    grid: SharedGrid,
-    shown: SharedImages,
     traced: SharedTraced,
     kit: Lazy<TraceKit>,
     core: Option<(u64, [wgpu::Buffer; 6], wgpu::BindGroup)>,
@@ -1184,6 +1233,8 @@ pub struct TracePass {
     /// layer.
     sun_list: Option<wgpu::Buffer>,
     mode: u32,
+    /// This frame's debug image and history.
+    shown: Option<(wgpu::TextureView, wgpu::TextureView)>,
     published: bool,
     /// The tracer of a capture's graph ([`Self::for_capture`]).
     capture: bool,
@@ -1193,37 +1244,27 @@ impl TracePass {
     /// The tracer of a capture (a reflection): it reads the grid the frame's
     /// graph published and keeps no history (one frame's thresholds are its
     /// coverage).
-    pub fn for_capture(
-        runtime: ImpostorRuntime,
-        draws: SharedDraws,
-        shown: SharedImages,
-        traced: SharedTraced,
-    ) -> Self {
+    pub fn for_capture(runtime: ImpostorRuntime, traced: SharedTraced) -> Self {
         Self {
             capture: true,
-            ..Self::new(runtime, draws, SharedGrid::default(), shown, traced)
+            ..Self::new(runtime, traced)
         }
     }
 
-    pub fn new(
-        runtime: ImpostorRuntime,
-        draws: SharedDraws,
-        grid: SharedGrid,
-        shown: SharedImages,
-        traced: SharedTraced,
-    ) -> Self {
+    pub fn new(runtime: ImpostorRuntime, traced: SharedTraced) -> Self {
+        let (decls, ports) = TracePorts::declared(Vec::new());
         Self {
+            decls,
+            ports,
             capture: false,
             runtime,
-            draws,
-            grid,
-            shown,
             traced,
             kit: Lazy::new(),
             core: None,
             images: None,
             sun_list: None,
             mode: 0,
+            shown: None,
             published: false,
         }
     }
@@ -1238,53 +1279,30 @@ impl RenderPass for TracePass {
         self.mode = mode;
     }
 
-    fn scene_buffers(&self) -> &'static [&'static str] {
-        &[helio_light_api::LIGHT_LIST]
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
-    fn writes(&self) -> &'static [&'static str] {
-        &[DIRECTIONAL_VISIBILITY, DIRECTIONAL_VISIBILITY_LIGHTS]
-    }
-
-    fn render_pass_descriptor<'a>(
-        &'a self,
-        _target: &'a wgpu::TextureView,
-        _depth: &'a wgpu::TextureView,
-        _resources: &'a helio_core::ResourceRegistry<'a>,
-    ) -> Option<wgpu::RenderPassDescriptor<'a>> {
-        None
-    }
-
-    fn declare_resources(&self, builder: &mut helio_core::graph::ResourceBuilder) {
-        builder.read("object_batch");
-        builder.read(helio_frame_api::gbuffer::GROUP);
-        if self.capture {
-            for name in GRID_BINDINGS {
-                builder.read_optional(name);
-            }
-        } else {
-            builder.read_optional(history::PIXELS);
+    fn publish(&self, ports: &mut PassIo<'_>) {
+        let Some(images) = self.images.as_ref() else {
+            return;
+        };
+        if let Some((debug, current)) = &self.shown {
+            ports.publish(self.ports.images, (debug.clone(), current.clone()));
         }
-        // Where the maps' cascades end this frame.
-        builder.read_optional(helio_light_api::SHADOW_MATRICES);
-        // An earlier occluder's term, which this one multiplies.
-        builder.read_optional(DIRECTIONAL_VISIBILITY);
-        builder.read_optional(DIRECTIONAL_VISIBILITY_LIGHTS);
-    }
-
-    fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
         // Only while it is the term of casters left out of the faces: a debug
         // view alone changes no lighting.
-        if let Some(images) = self.images.as_ref().filter(|_| self.published) {
-            frame.write_texture_binding(DIRECTIONAL_VISIBILITY, &images.visibility, self.name());
+        if self.published {
+            ports.publish_view(self.ports.visibility, &images.visibility);
             if let Some(list) = self.sun_list.as_ref() {
-                frame.write_buffer_binding(DIRECTIONAL_VISIBILITY_LIGHTS, list, self.name());
+                ports.publish_buffer(self.ports.list, list);
             }
         }
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
         self.published = false;
+        self.shown = None;
         // The casters leave the faces only after a frame that traced them.
         let traced = self.traced.clone();
         traced.set_available(false);
@@ -1302,51 +1320,51 @@ impl RenderPass for TracePass {
             }
             return Ok(());
         };
-        let grid = if self.capture {
-            // No casters this frame, or no atlas to march: nothing to trace.
-            let draws = lock(&self.draws);
-            let marchable = (0..TRACED_SLOTS).any(|slot| draws.atlas(slot).is_some());
-            GridBuffers::published(ctx.registry).filter(|_| marchable)
-        } else {
-            self.grid.lock().unwrap_or_else(|p| p.into_inner()).clone()
-        };
-        let Some(grid) = grid else {
+        let ports = self.ports;
+        let Some(shared) = ctx.try_value(ports.draws) else {
             return Ok(());
         };
-        let batch = ctx
-            .registry
-            .get::<helio_mesh_api::ObjectBatchFrameData<'_>>(helio_core::ResourceKey::new(
-                "object_batch",
-            ));
-        let coords = ctx
-            .registry
-            .get::<helio_core::CoordinateSpacesFrameData<'_>>(
-                helio_core::resource_keys::coordinate_spaces(),
-            );
-        let gbuffer = ctx.registry.read::<helio_core::ViewGroup<'_, 4>>(
-            helio_core::ResourceKey::new(helio_frame_api::gbuffer::GROUP),
-            "ImpostorTrace",
-        );
-        // A capture has no history: the zeroed stand-in reads as no pixel
-        // having a previous one.
-        let pixels = if self.capture {
-            Some(&kit.no_atlas)
-        } else {
-            ctx.registry.texture_binding(history::PIXELS)
-        };
-        let lights = ctx
-            .scene_buffers
-            .get(helio_core::BufferKey::of(helio_light_api::LIGHT_LIST));
-        let matrices = ctx
-            .registry
-            .get::<helio_light_api::ShadowMatricesFrameData<'_>>(helio_light_api::shadow_matrices())
-            .map_or(&kit.no_matrices, |data| data.shadow_matrices);
-        let (Some(batch), Some(coords), Some(gbuffer), Some(pixels), Some(lights)) =
-            (batch, coords, gbuffer, pixels, lights)
+        // No casters this frame: nothing was published.
+        let [Some(frame), Some(cells), Some(refs), Some(trees), Some(descs)] =
+            ports.grid.map(|port| ctx.try_buffer(port))
         else {
             return Ok(());
         };
-        let extent = ctx.depth.texture().size();
+        let grid = GridBuffers {
+            frame,
+            cells,
+            refs,
+            trees,
+            descs,
+        };
+        if self.capture {
+            // No atlas to march: nothing to trace.
+            let draws = lock(&shared);
+            if !(0..TRACED_SLOTS).any(|slot| draws.atlas(slot).is_some()) {
+                return Ok(());
+            }
+        }
+        let batch = ctx.try_value(ports.batch);
+        let coords = ctx.try_buffer(ports.coords);
+        // A capture has no history: the zeroed stand-in reads as no pixel
+        // having a previous one.
+        let pixels = if self.capture {
+            Some(kit.no_atlas.clone())
+        } else {
+            ctx.try_view(ports.pixels)
+        };
+        let lights = ctx.rows(ports.lights);
+        let matrices = ctx
+            .try_buffer(ports.matrices)
+            .unwrap_or_else(|| kit.no_matrices.clone());
+        let (Some(batch), Some(coords), Some(pixels), Some(lights)) =
+            (batch, coords, pixels, lights)
+        else {
+            return Ok(());
+        };
+        let depth = ctx.view(ports.depth);
+        let normal = ctx.view(ports.normal);
+        let extent = depth.texture().size();
         let size = [extent.width, extent.height];
         let debugging = debug_mode_ours(self.mode);
         if self
@@ -1365,15 +1383,15 @@ impl RenderPass for TracePass {
         // The other image is the last frame's.
         let previous = &images.history[1 - now];
 
-        let draws = lock(&self.draws);
+        let draws = lock(&shared);
         let revision = draws.revision().unwrap_or(0);
         let key = [
             &grid.frame,
             &grid.cells,
             &grid.refs,
             &grid.trees,
-            batch.instances,
-            coords.coordinate_spaces,
+            &batch.instances,
+            &coords,
         ]
         .map(wgpu::Buffer::clone);
         if self
@@ -1433,7 +1451,8 @@ impl RenderPass for TracePass {
             _pad: 0,
         };
         ctx.write_buffer(&kit.screen_params, 0, bytemuck::bytes_of(&params));
-        let prior = ctx.registry.texture_binding(DIRECTIONAL_VISIBILITY);
+        let prior = ctx.try_view(ports.earlier_visibility);
+        let prior_list = ctx.try_buffer(ports.earlier_list);
         let params = ResolveParams {
             size,
             settled: SETTLED_FRAMES,
@@ -1450,16 +1469,15 @@ impl RenderPass for TracePass {
             )
         });
         use wgpu::BindingResource::TextureView;
-        let normal = gbuffer.views[1];
         let screen = group(
             ctx.device,
             &kit.screen_layout,
             vec![
                 kit.screen_params.as_entire_binding(),
                 ctx.camera.as_entire_binding(),
-                TextureView(ctx.depth),
-                TextureView(normal),
-                TextureView(pixels),
+                TextureView(&depth),
+                TextureView(&normal),
+                TextureView(&pixels),
                 TextureView(previous),
                 TextureView(current),
                 TextureView(&images.debug),
@@ -1475,14 +1493,14 @@ impl RenderPass for TracePass {
                 kit.resolve_params.as_entire_binding(),
                 grid.frame.as_entire_binding(),
                 ctx.camera.as_entire_binding(),
-                TextureView(ctx.depth),
-                TextureView(normal),
+                TextureView(&depth),
+                TextureView(&normal),
                 TextureView(current),
-                TextureView(prior.unwrap_or(&kit.no_prior)),
+                TextureView(prior.as_ref().unwrap_or(&kit.no_prior)),
                 TextureView(&images.visibility),
                 sun_list.as_entire_binding(),
-                ctx.registry
-                    .buffer_binding(DIRECTIONAL_VISIBILITY_LIGHTS)
+                prior_list
+                    .as_ref()
                     .unwrap_or(&kit.no_prior_list)
                     .as_entire_binding(),
             ],
@@ -1490,8 +1508,7 @@ impl RenderPass for TracePass {
         let Some((_, _, core)) = self.core.as_ref() else {
             return Ok(());
         };
-        *self.shown.lock().unwrap_or_else(|p| p.into_inner()) =
-            Some((images.debug.clone(), current.clone()));
+        self.shown = Some((images.debug.clone(), current.clone()));
         self.published = self.runtime.traced_shadows();
         traced.set_available(true);
         if let Some(stats) = ctx.stats() {
@@ -1587,18 +1604,35 @@ impl DebugKit {
     }
 }
 
+/// The ports of [`TraceDebugPass`].
+#[derive(Clone, Copy)]
+pub struct TraceDebugPorts {
+    images: Opt<Value<(wgpu::TextureView, wgpu::TextureView)>>,
+}
+
+impl Ports for TraceDebugPorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            images: io.maybe("impostor_trace_images", IMAGES),
+        }
+    }
+}
+
 /// The debug views over the final image.
 pub struct TraceDebugPass {
-    shown: SharedImages,
+    decls: Vec<PortDecl>,
+    ports: TraceDebugPorts,
     target_format: wgpu::TextureFormat,
     kit: Lazy<DebugKit>,
     mode: u32,
 }
 
 impl TraceDebugPass {
-    pub fn new(shown: SharedImages, target_format: wgpu::TextureFormat) -> Self {
+    pub fn new(target_format: wgpu::TextureFormat) -> Self {
+        let (decls, ports) = TraceDebugPorts::declared(Vec::new());
         Self {
-            shown,
+            decls,
+            ports,
             target_format,
             kit: Lazy::new(),
             mode: 0,
@@ -1717,11 +1751,13 @@ impl RenderPass for TraceDebugPass {
         Ok(())
     }
 
-    fn render_pass_descriptor_with_storage<'a>(
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
+    }
+
+    fn render_pass_descriptor<'a>(
         &'a self,
-        target: &'a wgpu::TextureView,
-        _depth: &'a wgpu::TextureView,
-        _resources: &'a helio_core::ResourceRegistry<'a>,
+        ctx: &helio_core::DescriptorContext<'a>,
         storage: &'a mut helio_core::RenderFrameStorage,
     ) -> Option<wgpu::RenderPassDescriptor<'a>> {
         if !debug_mode_ours(self.mode) || self.kit.get().is_none() {
@@ -1729,7 +1765,7 @@ impl RenderPass for TraceDebugPass {
         }
         let color_attachments =
             storage.retain_boxed_slice(Box::new([Some(wgpu::RenderPassColorAttachment {
-                view: target,
+                view: ctx.target,
                 resolve_target: None,
                 depth_slice: None,
                 ops: wgpu::Operations {
@@ -1747,20 +1783,11 @@ impl RenderPass for TraceDebugPass {
         })
     }
 
-    fn render_pass_descriptor<'a>(
-        &'a self,
-        _target: &'a wgpu::TextureView,
-        _depth: &'a wgpu::TextureView,
-        _resources: &'a helio_core::ResourceRegistry<'a>,
-    ) -> Option<wgpu::RenderPassDescriptor<'a>> {
-        None
-    }
-
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
-        let Some((debug, history)) = self.shown.lock().unwrap_or_else(|p| p.into_inner()).clone()
-        else {
+        let Some(images) = ctx.try_value(self.ports.images) else {
             return Ok(());
         };
+        let (debug, history) = (&images.0, &images.1);
         let Some(kit) = self.kit.get().filter(|_| debug_mode_ours(self.mode)) else {
             return Ok(());
         };
@@ -1770,8 +1797,8 @@ impl RenderPass for TraceDebugPass {
             &kit.layout,
             vec![
                 kit.params.as_entire_binding(),
-                wgpu::BindingResource::TextureView(&debug),
-                wgpu::BindingResource::TextureView(&history),
+                wgpu::BindingResource::TextureView(debug),
+                wgpu::BindingResource::TextureView(history),
             ],
         );
         let Some(mut pass) = ctx.render_cmds() else {

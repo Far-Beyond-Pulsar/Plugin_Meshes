@@ -51,7 +51,7 @@ pub struct VgStreamConfig {
     pub root_uploads_per_frame: u32,
     /// Slots allocated up front.
     pub initial_slots: u32,
-    /// Slots added each time the pool grows.
+    /// The fewest slots added each time the pool grows (it grows by half).
     pub grow_chunk_slots: u32,
     /// Load page bytes on SceneDB loader threads (`Residency::prefetch`)
     /// instead of reading synchronously inside `update`.
@@ -116,8 +116,10 @@ pub struct Released {
     pub table_writes: Vec<(u32, u32)>,
 }
 
-/// Work for the GPU half after an update.
+/// Work for the GPU half after an update, in this order.
 pub struct UpdateOps {
+    /// The pool gave slots back: its pages move before anything is uploaded.
+    pub shrink: Option<PoolShrink>,
     pub uploads: Vec<Upload<Arc<PageBytes>>>,
     /// `(global page, slot or PAGE_NOT_RESIDENT)`.
     pub table_writes: Vec<(u32, u32)>,
@@ -149,6 +151,10 @@ pub struct StoreCore {
     /// The same readback's pages by error class, prefetches among them.
     demand: Demand,
     pressure: Pressure,
+    /// Slots of the assets whose root pages are not all resident yet.
+    unready: Vec<u32>,
+    /// An asset was released since the last [`Self::update`].
+    released: bool,
 }
 
 fn validate_page(bytes: &[u8], local: u32) -> Result<(), String> {
@@ -190,6 +196,8 @@ impl StoreCore {
             asked: (0, 0),
             demand: Demand::default(),
             pressure: Pressure::default(),
+            unready: Vec::new(),
+            released: false,
         }
     }
 
@@ -258,6 +266,10 @@ impl StoreCore {
 
     pub fn is_ready(&self, slot: u32) -> bool {
         self.asset(slot).is_some_and(|a| a.ready)
+    }
+    /// Whether any asset is ready.
+    pub fn any_ready(&self) -> bool {
+        self.by_content.len() > self.unready.len()
     }
     pub fn table(&self) -> &[u32] {
         &self.table
@@ -334,6 +346,12 @@ impl StoreCore {
     /// and the residency-table entries that changed.
     pub fn set_slot_limit(&mut self, slots: u32) -> (PoolShrink, Vec<(u32, u32)>) {
         let shrink = self.sched.set_limit(slots, self.frame + 1);
+        let writes = self.follow(&shrink);
+        (shrink, writes)
+    }
+
+    /// The residency-table entries a smaller pool changes, written to the shadow.
+    fn follow(&mut self, shrink: &PoolShrink) -> Vec<(u32, u32)> {
         let evicted = shrink.evicted.iter().map(|&page| (page, PAGE_NOT_RESIDENT));
         let writes: Vec<(u32, u32)> = evicted
             .chain(shrink.moved.iter().map(|&(page, _, to)| (page, to)))
@@ -344,7 +362,7 @@ impl StoreCore {
         if !writes.is_empty() {
             self.table_version += 1;
         }
-        (shrink, writes)
+        writes
     }
 
     pub fn cached_pages(&self) -> usize {
@@ -439,6 +457,7 @@ impl StoreCore {
         self.registered = self.registered.saturating_add(1);
         self.by_content.insert(hdr.content_id, slot);
         self.by_page_base.insert(page_r.start, slot);
+        self.unready.push(slot);
         self.assets[slot as usize] = Some(AssetEntry {
             content: hdr.content_id,
             refs: 1,
@@ -486,6 +505,8 @@ impl StoreCore {
         self.ref_alloc.free(a.group_refs);
         self.page_alloc.free(a.pages);
         self.free_slots.push(slot);
+        self.unready.retain(|&s| s != slot);
+        self.released = true;
         self.table_version += 1;
         Released {
             freed: true,
@@ -521,6 +542,10 @@ impl StoreCore {
         self.frame += 1;
         self.registered = 0;
         let frame = self.frame;
+        let shrink = std::mem::take(&mut self.released)
+            .then(|| self.sched.give_back())
+            .flatten();
+        let mut table_writes = shrink.as_ref().map(|s| self.follow(s)).unwrap_or_default();
         let async_loads = self.cfg.async_loads;
         let (max_up, max_root) = (self.cfg.uploads_per_frame, self.cfg.root_uploads_per_frame);
 
@@ -579,7 +604,6 @@ impl StoreCore {
             }
         });
 
-        let mut table_writes = Vec::with_capacity(uploads.len() * 2);
         for u in &uploads {
             if let Some(ev) = u.evicted {
                 self.table[ev as usize] = PAGE_NOT_RESIDENT;
@@ -599,21 +623,23 @@ impl StoreCore {
         self.caches.retain(|_, entry| frame - entry.asked <= keep);
 
         let mut ready_changed = Vec::new();
-        for (slot, a) in self.assets.iter_mut().enumerate() {
-            let Some(a) = a else { continue };
-            if !a.ready
-                && a.root_pages
-                    .iter()
-                    .all(|&p| self.sched.is_resident(a.pages.start + p))
-            {
-                a.ready = true;
-                ready_changed.push((slot as u32, true));
+        let (assets, sched) = (&mut self.assets, &self.sched);
+        self.unready.retain(|&slot| {
+            let a = assets[slot as usize].as_mut().expect("registered asset");
+            a.ready = a
+                .root_pages
+                .iter()
+                .all(|&p| sched.is_resident(a.pages.start + p));
+            if a.ready {
+                ready_changed.push((slot, true));
             }
-        }
+            !a.ready
+        });
         if !table_writes.is_empty() {
             self.table_version += 1;
         }
         UpdateOps {
+            shrink,
             uploads,
             table_writes,
             ready_changed,
