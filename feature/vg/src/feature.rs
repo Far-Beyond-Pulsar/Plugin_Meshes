@@ -3,11 +3,12 @@
 
 use helio_feature_api::{pass_node, BuildEnv, Feature, FeatureRegistrar};
 use helio_frame_api::{FrameNode, Phase};
+use helio_vg_format::VgRun;
 use helio_vg_stream::{VgRuntime, VgSettings};
 
 use crate::{
     add_foliage_virtual_geometry_passes, add_mesh_set_virtual_geometry_passes, add_portal_virtual_geometry_passes, add_virtual_geometry_passes,
-    run_cluster_capacity, RunChainPorts, DIRECT_RUN, FOLIAGE_RUN, SECONDARY_RUN, SETS_RUN,
+    run_cluster_capacity, RunNode,
 };
 use crate::portal_instances::VgPortalInstancesPorts;
 use helio_pass_vg_shade::VgShadeSources;
@@ -86,7 +87,7 @@ impl Feature for VgFeature {
                     Ok(())
                 },
             )
-            .with_ports::<RunChainPorts<DIRECT_RUN>>()
+            .with_run_ports(&VgRun::DIRECT)
             .with_marker_after()
             .drawer(Phase::GBuffer, 30),
         );
@@ -117,7 +118,7 @@ impl Feature for VgFeature {
                 },
             )
             .with_ports::<VgPortalInstancesPorts>()
-            .with_ports::<RunChainPorts<SECONDARY_RUN>>()
+            .with_run_ports(&VgRun::SECONDARY)
             .drawer(Phase::GBuffer, helio_portal_api::OCCLUDED_OCCURRENCE_ORDER),
         );
         // The same geometry for owners that publish instances of their own
@@ -163,7 +164,7 @@ impl Feature for VgFeature {
                     Ok(())
                 },
             )
-            .with_ports::<RunChainPorts<FOLIAGE_RUN>>()
+            .with_run_ports(&VgRun::FOLIAGE)
             .drawer(Phase::GBuffer, FOLIAGE_RUN_ORDER),
         );
         registrar.node(
@@ -198,7 +199,7 @@ impl Feature for VgFeature {
                     Ok(())
                 },
             )
-            .with_ports::<RunChainPorts<SETS_RUN>>()
+            .with_run_ports(&VgRun::SETS)
             .drawer(Phase::GBuffer, SET_RUN_ORDER),
         );
     }
