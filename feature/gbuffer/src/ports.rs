@@ -5,7 +5,9 @@ use helio_core::graph::ports::{Buffer, Io, Opt, Port, PortDecl, Ports, Texture, 
 use helio_core::render_environment::{RenderEnvironment, ENVIRONMENT};
 use helio_frame_api::gbuffer::{GBufferTargets, DEPTH};
 use helio_mats::ProgramRole;
-use helio_mesh_api::{CulledBatchFrameData, ObjectBatchFrameData, PortalOccurrenceFrameData};
+use helio_mesh_api::{
+    CulledBatchFrameData, DrawSegments, ObjectBatchFrameData, PortalOccurrenceFrameData,
+};
 
 /// The culled batch's instances.
 pub const BATCH: u8 = 0;
@@ -31,6 +33,8 @@ pub(crate) struct GBufferIo {
     pub(crate) targets: Option<GBufferTargets>,
     pub(crate) batch: Option<Port<Value<ObjectBatchFrameData>>>,
     pub(crate) culled: Option<Port<Value<CulledBatchFrameData>>>,
+    /// The batch's feedback: the part of the culled draws this run measures.
+    pub(crate) feedback_draws: Option<Opt<Value<DrawSegments>>>,
     pub(crate) occurrences: Option<OccurrenceIo>,
     pub(crate) vertices: Port<Buffer>,
     pub(crate) indices: Port<Buffer>,
@@ -59,6 +63,8 @@ impl GBufferIo {
             (source != CLASSIC).then(|| io.read("object_batch", helio_mesh_api::OBJECT_BATCH));
         let culled =
             (source == BATCH).then(|| io.read("culled_batch", helio_mesh_api::CULLED_BATCH));
+        let feedback_draws = (source == BATCH && role == ProgramRole::Feedback)
+            .then(|| io.maybe("mesh_feedback_draws", crate::feedback_draws::FEEDBACK_DRAWS));
         let occurrences = (source == OCCURRENCES).then(|| OccurrenceIo {
             found: io.maybe(
                 "mesh_portal_occurrences",
@@ -73,6 +79,7 @@ impl GBufferIo {
             targets,
             batch,
             culled,
+            feedback_draws,
             occurrences,
             vertices: io.scene(helio_mesh_api::MESH_VERTICES),
             indices: io.scene(helio_mesh_api::MESH_INDICES),
