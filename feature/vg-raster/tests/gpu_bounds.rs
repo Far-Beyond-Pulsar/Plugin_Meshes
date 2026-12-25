@@ -204,6 +204,7 @@ fn run(g: &Gpu, force_fallback: bool) -> Output {
     assert_eq!(raster.uses_tile_fallback(), force_fallback || !g.int64);
     let mut targets = VgTargets::new(&g.device, W, H, &raster);
     let inputs = VgRasterInputs {
+        fade_base: 0,
         frame: 0,
         render_scale: 1.0,
         camera: &buffers.0,

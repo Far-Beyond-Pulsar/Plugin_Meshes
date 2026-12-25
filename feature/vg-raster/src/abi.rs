@@ -89,7 +89,9 @@ pub struct VgRasterParams {
     /// The frame's number (`PassContext::frame_num`): the dissolve's dither moves with it, and the
     /// impostors of the view take the pixels the clusters leave only when both read the same one.
     pub frame: u32,
-    pub _pad: u32,
+    /// The first element of the visible list holding level fade words (the cull's
+    /// `fade_base`; 0: no level cross-fade).
+    pub fade_base: u32,
 }
 
 impl VgRasterParams {

@@ -8,6 +8,7 @@ All are project settings, listed as advanced.
 
 | Setting | Default | Range | What it does |
 |---|---|---|---|
+| `virtual_geometry.level_fade_band` | 0 | 0 to 1 | Cross-fade between two levels: while a group's error is within this share above the threshold, both levels draw complementary pixels (one dither value per pixel and instance), so a change of level does not pop. Replaces the hysteresis while on; costs both levels' triangles for the parts in the band. Declared in `component/src/vg_settings.rs` |
 | `virtual_geometry.level_hysteresis` | 0.25 | 0 to 1 | How much closer to the threshold part of a mesh must get before it changes back to the coarser level, so a camera wavering about one distance does not make it flip. Higher keeps fine detail a little longer and draws somewhat more. 0: the level depends only on the view. One cut serves meshes and Clades. Declared in `component/src/vg_settings.rs` |
 | `clade.crown_normal_blend` | 0 (off) | 0 to 1 | Turns the shading of a near tree's leaves toward the shape of the whole crown as the tree gets small on screen, so it looks more like its distant stand-in |
 | `clade.broad_transmission` | off | on, off | Leaves of near trees that are small on screen let sunlight through as a whole crown does |

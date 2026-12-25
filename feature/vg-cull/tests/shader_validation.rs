@@ -343,3 +343,19 @@ fn find_fxc() -> Option<std::path::PathBuf> {
     }
     None
 }
+
+/// The traversal's workgroup memory (its job deque, emission staging with the fade words, and
+/// tile table) fits the smallest limit a device may have (wgpu's default, 16384 bytes).
+#[test]
+fn workgroup_memory_fits_the_default_limit() {
+    let m = module();
+    let mut layouter = naga::proc::Layouter::default();
+    layouter.update(m.to_ctx()).unwrap();
+    let bytes: u32 = m
+        .global_variables
+        .iter()
+        .filter(|(_, v)| v.space == naga::AddressSpace::WorkGroup)
+        .map(|(_, v)| layouter[v.ty].size)
+        .sum();
+    assert!(bytes <= 16384, "{bytes} bytes of workgroup memory");
+}
