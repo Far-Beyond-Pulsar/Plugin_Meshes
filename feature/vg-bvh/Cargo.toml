@@ -12,7 +12,6 @@ helio-vg-format = { workspace = true }
 wgpu = { workspace = true }
 bytemuck = { workspace = true, features = ["derive"] }
 log = { workspace = true }
-pulsar_scenedb = { workspace = true }
 
 [dev-dependencies]
 naga = { version = "31", features = ["wgsl-in", "hlsl-out"] }

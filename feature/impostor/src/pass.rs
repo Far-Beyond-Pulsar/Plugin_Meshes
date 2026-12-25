@@ -4,7 +4,16 @@
 use std::sync::{Arc, Mutex};
 
 use helio_core::shader::deferred::{DeferredCompute, DeferredRender};
-use helio_core::{PassContext, PrepareContext, RenderPass, Result as HelioResult};
+use helio_core::frame_values::{COORDINATE_SPACES, COORDINATE_SPACES_PREV};
+use helio_core::graph::ports::{
+    Buffer, Contract, Io, Opt, Port, PortDecl, Ports, Texture, Value,
+};
+use helio_core::{
+    DescriptorContext, PassContext, PassIo, PortReads, PrepareContext, RenderPass,
+    Result as HelioResult,
+};
+use helio_frame_api::gbuffer::{self, GBufferTargets};
+use helio_mesh_api::{ObjectBatchFrameData, OBJECT_BATCH};
 
 use crate::demand::{DemandList, DemandProbe};
 use crate::lazy::Lazy;
@@ -15,8 +24,9 @@ use crate::{
     RAY_WGSL,
 };
 
-/// Resource the cull writes and the drawer reads.
-pub(crate) const DRAWS: &str = "impostor_draws";
+/// The atlases and lists the cull lays out, for the passes that draw them.
+pub(crate) const DRAWS: Contract<Value<SharedDraws>> =
+    Contract::value("impostor_draws", "helio.meshes.impostor_draws");
 /// Bytes of a slot's indirect draw (`wgpu::util::DrawIndirectArgs`).
 pub(crate) const ARGS_BYTES: u64 = helio_mesh_api::IMPOSTOR_ARGS_BYTES;
 /// A proxy box's twelve triangles (`PROXY_VERTICES` of `impostor_cull.wgsl`).
@@ -440,24 +450,48 @@ pub fn snippets() -> &'static [helio_core::shader::ShaderSnippet] {
     &SNIPPETS
 }
 
-/// The G-buffer's targets this frame, in the order of
-/// `helio_frame_api::gbuffer::color_targets`.
-fn gbuffer_views<'a>(resources: &'a helio_core::ResourceRegistry<'a>) -> Option<[&'a wgpu::TextureView; 8]> {
-    let gbuffer = resources.read::<helio_core::ViewGroup<'_, 4>>(
-        helio_core::ResourceKey::new(helio_frame_api::gbuffer::GROUP),
-        "ImpostorGBuffer",
-    )?;
-    let read = |name| resources.read(helio_core::ResourceKey::new(name), "ImpostorGBuffer");
-    Some([
-        gbuffer.views[0],
-        gbuffer.views[1],
-        gbuffer.views[2],
-        gbuffer.views[3],
-        read(helio_frame_api::gbuffer::SURFACE)?,
-        read(helio_frame_api::gbuffer::SSS)?,
-        read(helio_frame_api::gbuffer::EXTRA)?,
-        read(helio_frame_api::gbuffer::VELOCITY)?,
-    ])
+/// The ports of [`ImpostorCullPass`].
+#[derive(Clone, Copy)]
+pub struct ImpostorCullPorts {
+    batch: Opt<Value<ObjectBatchFrameData>>,
+    representation: Port<Buffer>,
+    coords: Opt<Buffer>,
+    draws: Port<Value<SharedDraws>>,
+}
+
+impl Ports for ImpostorCullPorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            batch: io.maybe("object_batch", OBJECT_BATCH),
+            representation: io.scene(helio_mesh_api::CLASSIC_SUPPRESSED),
+            coords: io.host_maybe("coordinate_spaces", COORDINATE_SPACES),
+            draws: io.publish("impostor_draws", DRAWS),
+        }
+    }
+}
+
+/// The ports of [`ImpostorGBufferPass`].
+#[derive(Clone, Copy)]
+pub struct ImpostorGBufferPorts {
+    draws: Opt<Value<SharedDraws>>,
+    batch: Opt<Value<ObjectBatchFrameData>>,
+    coords: Opt<Buffer>,
+    coords_prev: Opt<Buffer>,
+    targets: GBufferTargets,
+    depth: Port<Texture>,
+}
+
+impl Ports for ImpostorGBufferPorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            draws: io.maybe("impostor_draws", DRAWS),
+            batch: io.maybe("object_batch", OBJECT_BATCH),
+            coords: io.host_maybe("coordinate_spaces", COORDINATE_SPACES),
+            coords_prev: io.host_maybe("coordinate_spaces_prev", COORDINATE_SPACES_PREV),
+            targets: GBufferTargets::declare(io),
+            depth: io.draw("depth", gbuffer::DEPTH),
+        }
+    }
 }
 
 /// The layout of the atlases the drawer binds.
@@ -481,6 +515,8 @@ pub struct ImpostorCullPass {
     /// Instances other plugins offer, measured with the batch's.
     sources: Vec<helio_mesh_api::ImpostorSources>,
     demand: DemandProbe,
+    decls: Vec<PortDecl>,
+    ports: ImpostorCullPorts,
 }
 
 impl ImpostorCullPass {
@@ -529,7 +565,10 @@ impl ImpostorCullPass {
                 },
             )
         });
+        let (decls, ports) = ImpostorCullPorts::declared(Vec::new());
         Self {
+            decls,
+            ports,
             runtime,
             shared,
             switch,
@@ -568,23 +607,12 @@ impl RenderPass for ImpostorCullPass {
         "ImpostorCull"
     }
 
-    fn scene_buffers(&self) -> &'static [&'static str] {
-        const LIST: &[&str] = &[helio_mesh_api::CLASSIC_SUPPRESSED.name()];
-        LIST
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
-    fn render_pass_descriptor<'a>(
-        &'a self,
-        _target: &'a wgpu::TextureView,
-        _depth: &'a wgpu::TextureView,
-        _resources: &'a helio_core::ResourceRegistry<'a>,
-    ) -> Option<wgpu::RenderPassDescriptor<'a>> {
-        None
-    }
-
-    fn declare_resources(&self, builder: &mut helio_core::graph::ResourceBuilder) {
-        builder.read("object_batch");
-        builder.write_buffer(DRAWS);
+    fn publish(&self, ports: &mut PassIo<'_>) {
+        ports.publish(self.ports.draws, self.shared.clone());
     }
 
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
@@ -598,11 +626,7 @@ impl RenderPass for ImpostorCullPass {
         self.demand.collect(&self.runtime, ctx.frame_num);
         // A few slices a frame, not a whole atlas in one write.
         draws.upload(ctx.queue, &self.runtime, ctx.delta_time);
-        let batch = ctx
-            .registry
-            .get::<helio_mesh_api::ObjectBatchFrameData<'_>>(helio_core::ResourceKey::new(
-                "object_batch",
-            ));
+        let batch = ctx.ports.try_value(self.ports.batch);
         let used = self.switch.pixels > 0.0 && draws.atlases.iter().any(Option::is_some);
         draws.slots = 0;
         let Some(batch) = batch.filter(|_| used) else {
@@ -647,19 +671,9 @@ impl RenderPass for ImpostorCullPass {
         if draws.slots == 0 {
             return Ok(());
         }
-        let batch = ctx
-            .registry
-            .get::<helio_mesh_api::ObjectBatchFrameData<'_>>(helio_core::ResourceKey::new(
-                "object_batch",
-            ));
-        let coords = ctx
-            .registry
-            .get::<helio_core::CoordinateSpacesFrameData<'_>>(
-                helio_core::resource_keys::coordinate_spaces(),
-            );
-        let representation = ctx
-            .scene_buffers
-            .get(helio_mesh_api::CLASSIC_SUPPRESSED.key());
+        let batch = ctx.try_value(self.ports.batch);
+        let coords = ctx.try_buffer(self.ports.coords);
+        let representation = ctx.rows(self.ports.representation);
         let (Some(batch), Some(coords), Some(representation), Some(args), Some(visible)) = (
             batch,
             coords,
@@ -678,10 +692,10 @@ impl RenderPass for ImpostorCullPass {
             &[
                 ctx.camera,
                 &self.uniforms,
-                batch.instances,
-                batch.draw_calls,
+                &batch.instances,
+                &batch.draw_calls,
                 &representation.buffer,
-                coords.coordinate_spaces,
+                &coords,
                 &args,
                 &visible,
                 self.stats.buffer(),
@@ -714,7 +728,7 @@ impl RenderPass for ImpostorCullPass {
                     }),
             );
         }
-        let measured = self.demand.prepare(ctx, &lists, coords.coordinate_spaces);
+        let measured = self.demand.prepare(ctx, &lists, &coords);
         let mut cmds = ctx.graphics_cmds();
         cmds.clear_buffer(&args, 0, Some(slot_bytes));
         let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -727,11 +741,11 @@ impl RenderPass for ImpostorCullPass {
         }
         pass.set_bind_group(0, &group, &[]);
         pass.set_pipeline(&self.pipelines[0]);
-        pass.dispatch_workgroups_indirect(batch.group_dispatch.buffer, batch.group_dispatch.offset);
+        pass.dispatch_workgroups_indirect(&batch.group_dispatch.buffer, batch.group_dispatch.offset);
         pass.set_pipeline(&self.pipelines[1]);
         pass.dispatch_workgroups(1, 1, 1);
         pass.set_pipeline(&self.pipelines[2]);
-        pass.dispatch_workgroups_indirect(batch.group_dispatch.buffer, batch.group_dispatch.offset);
+        pass.dispatch_workgroups_indirect(&batch.group_dispatch.buffer, batch.group_dispatch.offset);
         self.demand.record(&mut pass, &measured);
         drop(pass);
         self.demand.copy(&mut cmds, &measured, ctx.frame_num);
@@ -742,7 +756,8 @@ impl RenderPass for ImpostorCullPass {
 /// The G-buffer drawer.
 pub struct ImpostorGBufferPass {
     runtime: ImpostorRuntime,
-    shared: SharedDraws,
+    decls: Vec<PortDecl>,
+    ports: ImpostorGBufferPorts,
     layout: wgpu::BindGroupLayout,
     pipeline: DeferredRender,
     /// The same draw with the far rectangle's vertex entry (`vs_far`), without culling: the bands past
@@ -781,7 +796,6 @@ impl ImpostorGBufferPass {
     pub fn new(
         device: &wgpu::Device,
         runtime: ImpostorRuntime,
-        shared: SharedDraws,
         view: helio_core::view::ViewDescription,
         switch: helio_mesh_api::ImpostorSwitch,
         march: crate::ImpostorMarch,
@@ -887,9 +901,11 @@ impl ImpostorGBufferPass {
             ));
             (make(&with_hulls, "vs_hull", Some(wgpu::Face::Back), &vertex), hulls)
         });
+        let (decls, ports) = ImpostorGBufferPorts::declared(Vec::new());
         Self {
+            decls,
+            ports,
             runtime,
-            shared,
             layout,
             pipeline,
             far_pipeline,
@@ -953,44 +969,13 @@ impl RenderPass for ImpostorGBufferPass {
         }
     }
 
-    fn reads(&self) -> &'static [&'static str] {
-        &[
-            helio_frame_api::gbuffer::GROUP,
-            helio_frame_api::gbuffer::VELOCITY,
-            "object_batch",
-            DRAWS,
-        ]
-    }
-
-    // Drawn into: what later passes read of the G-buffer holds the impostors.
-    fn writes(&self) -> &'static [&'static str] {
-        &[
-            helio_frame_api::gbuffer::GROUP,
-            helio_frame_api::gbuffer::VELOCITY,
-        ]
-    }
-
-    fn declare_resources(&self, builder: &mut helio_core::graph::ResourceBuilder) {
-        // The G-buffer opener's targets, loaded.
-        builder.read(helio_frame_api::gbuffer::GROUP);
-        builder.read("object_batch");
-        builder.read(DRAWS);
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn render_pass_descriptor<'a>(
         &'a self,
-        _target: &'a wgpu::TextureView,
-        _depth: &'a wgpu::TextureView,
-        _resources: &'a helio_core::ResourceRegistry<'a>,
-    ) -> Option<wgpu::RenderPassDescriptor<'a>> {
-        None
-    }
-
-    fn render_pass_descriptor_with_storage<'a>(
-        &'a self,
-        _target: &'a wgpu::TextureView,
-        depth: &'a wgpu::TextureView,
-        resources: &'a helio_core::ResourceRegistry<'a>,
+        ctx: &DescriptorContext<'a>,
         storage: &'a mut helio_core::RenderFrameStorage,
     ) -> Option<wgpu::RenderPassDescriptor<'a>> {
         // The compute march records its own passes; the late drawer has
@@ -998,25 +983,26 @@ impl RenderPass for ImpostorGBufferPass {
         if self.compute_frame || (self.late && self.sources.sources().is_empty()) {
             return None;
         }
-        let views = gbuffer_views(resources)?;
-        let attachments = views.map(|view| {
-            Some(wgpu::RenderPassColorAttachment {
-                view,
-                resolve_target: None,
-                depth_slice: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                },
-            })
-        });
+        let targets = self.ports.targets.ports();
+        let attachments: [Option<wgpu::RenderPassColorAttachment<'a>>; 8] =
+            std::array::from_fn(|i| {
+                Some(wgpu::RenderPassColorAttachment {
+                    view: ctx.ports.view(targets[i]),
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: ctx.load_op(targets[i], gbuffer::TARGET_CLEARS[i]),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })
+            });
         Some(wgpu::RenderPassDescriptor {
             label: Some("ImpostorGBuffer"),
             color_attachments: storage.retain_boxed_slice(Box::new(attachments)),
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: depth,
+                view: ctx.ports.view(self.ports.depth),
                 depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
+                    load: ctx.load_op(self.ports.depth, helio_core::depth::CLEAR),
                     store: wgpu::StoreOp::Store,
                 }),
                 stencil_ops: None,
@@ -1083,10 +1069,10 @@ impl RenderPass for ImpostorGBufferPass {
         // The debug views and counts are the raster program's.
         self.compute_frame = false;
         if !self.wants_debug() {
-            let resident = {
-                let draws = lock(&self.shared);
+            let resident = ctx.ports.try_value(self.ports.draws).map_or(0, |shared| {
+                let draws = lock(&shared);
                 (0..draws.slots).filter(|&slot| draws.atlas(slot).is_some()).count()
-            };
+            });
             let (view, march, stats) = (self.view, self.march, self.stats.clone());
             if let Some(compute) = self.compute.as_mut() {
                 self.compute_frame = compute.ready(ctx.device, resident, view, march, &stats);
@@ -1096,23 +1082,23 @@ impl RenderPass for ImpostorGBufferPass {
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
-        let draws = lock(&self.shared);
+        let Some(shared) = ctx.try_value(self.ports.draws) else {
+            return Ok(());
+        };
+        let draws = lock(&shared);
         if draws.slots == 0 {
             return Ok(());
         }
-        let batch = ctx
-            .registry
-            .get::<helio_mesh_api::ObjectBatchFrameData<'_>>(helio_core::ResourceKey::new(
-                "object_batch",
-            ));
-        let coords = ctx
-            .registry
-            .get::<helio_core::CoordinateSpacesFrameData<'_>>(
-                helio_core::resource_keys::coordinate_spaces(),
-            );
-        let (Some(batch), Some(coords), Some(args), Some(visible)) =
-            (batch, coords, draws.args.as_ref(), draws.visible.as_ref())
-        else {
+        let batch = ctx.try_value(self.ports.batch);
+        let coords = ctx.try_buffer(self.ports.coords);
+        let coords_prev = ctx.try_buffer(self.ports.coords_prev);
+        let (Some(batch), Some(coords), Some(coords_prev), Some(args), Some(visible)) = (
+            batch,
+            coords,
+            coords_prev,
+            draws.args.as_ref(),
+            draws.visible.as_ref(),
+        ) else {
             return Ok(());
         };
         // What other plugins offer: their instances and lists in place of the
@@ -1128,13 +1114,10 @@ impl RenderPass for ImpostorGBufferPass {
             return Ok(());
         }
         if self.compute_frame {
-            let Some(views) = gbuffer_views(ctx.registry) else {
-                return Ok(());
-            };
             let mut lists = Vec::with_capacity(offered.len() + 1);
             if !self.late {
                 lists.push(crate::compute::Source {
-                    instances: batch.instances,
+                    instances: &batch.instances,
                     visible,
                     args,
                     slots: draws.slots,
@@ -1148,14 +1131,17 @@ impl RenderPass for ImpostorGBufferPass {
                 slots: offer.slots.min(draws.slots),
                 bands: offer.bands,
             }));
+            let views = self.ports.targets.ports().map(|port| ctx.view(port));
+            let depth = ctx.view(self.ports.depth);
             if let Some(compute) = self.compute.as_mut() {
                 compute.record(
                     ctx,
                     &draws,
                     &self.globals,
-                    [coords.coordinate_spaces, coords.coordinate_spaces_prev],
+                    [&coords, &coords_prev],
                     &lists,
-                    views,
+                    std::array::from_fn(|i| &views[i]),
+                    &depth,
                 );
             }
             return Ok(());
@@ -1164,10 +1150,10 @@ impl RenderPass for ImpostorGBufferPass {
         let mut buffers = vec![
             ctx.camera,
             &self.globals,
-            batch.instances,
+            &batch.instances,
             visible,
-            coords.coordinate_spaces,
-            coords.coordinate_spaces_prev,
+            &coords,
+            &coords_prev,
         ];
         let (layout, pipeline) = match kit {
             Some(kit) => {

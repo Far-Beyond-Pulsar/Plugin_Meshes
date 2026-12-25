@@ -6,10 +6,13 @@
 //! anti-aliasing reads.
 
 use helio_feature_api::{pass_node, Feature, FeatureRegistrar};
-use helio_frame_api::{color, media, FrameNode, Phase, Slot};
+use helio_frame_api::{color, FrameNode, Phase, Slot};
 use helio_light_api::ShadowSettings;
 
-use crate::{TransparencySettings, TransparentCompositePass, TransparentPass};
+use crate::{
+    CompositePorts, TransparencySettings, TransparentCompositePass, TransparentDrawPorts,
+    TransparentPass,
+};
 
 /// The materials' specular anti-aliasing in the graph being built.
 fn specular_aa(env: &helio_feature_api::BuildEnv<'_>) -> helio_mats::SpecularAa {
@@ -56,8 +59,6 @@ impl Feature for TransparentDrawers {
                 "Passes: Post",
                 "Accumulates transparent meshes with weighted blended order-independent transparency: their radiance, the coloured share of the scene behind they let through, and where glass refracts it.",
                 |build| {
-                    let medium = media::current(build.env);
-                    let front = media::front(build.env);
                     let pass = TransparentPass::new(build.env.device, build.env.scene_format())
                         .with_specular_aa(specular_aa(build.env))
                         .with_settings(transparency(build.env))
@@ -74,7 +75,6 @@ impl Feature for TransparentDrawers {
                         .copied()
                         .unwrap_or_default();
                     let pass = pass
-                        .with_media(build.env.device, medium, front)
                         .with_lamps(helio_light_api::ForwardLamps::of(build.env));
                     let pass = if helio_light_api::shadows_traced(build.env) {
                         pass.with_traced_shadows(build.env.device, build.env.queue)
@@ -85,6 +85,7 @@ impl Feature for TransparentDrawers {
                     Ok(())
                 },
             )
+            .with_ports::<TransparentDrawPorts<false>>()
             .drawer(Phase::Transparent, 0),
         );
         registrar.node(
@@ -94,21 +95,16 @@ impl Feature for TransparentDrawers {
                 "Passes: Post",
                 "Composites the transparent layers over the scene colour: the scene behind refracted, blurred behind rough glass (blur levels made only while the scene has glass) and tinted, plus the layers' radiance.",
                 |build| {
-                    let input = color::current(build.env);
-                    let alias = color::alias(build.env);
-                    let output = "transparent_composited";
-                    build.graph.add_pass(Box::new(TransparentCompositePass::new(
+                    let pass = TransparentCompositePass::new(
                         build.env.device,
                         build.env.scene_format(),
-                        input,
-                        alias,
-                        output,
                     )
-                    .with_settings(transparency(build.env))));
-                    color::advance(build.env, output);
+                    .with_settings(transparency(build.env));
+                    build.graph.add_pass(Box::new(pass));
                     Ok(())
                 },
             )
+            .with_ports::<CompositePorts>()
             .drawer(Phase::Transparent, 1),
         );
         // The texture feedback of the accumulation (`helio_mats::feedback`): the
@@ -139,6 +135,7 @@ impl Feature for TransparentDrawers {
                     Ok(())
                 },
             )
+            .with_ports::<TransparentDrawPorts<true>>()
             .in_slot(Slot::Feedback, 20),
         );
     }

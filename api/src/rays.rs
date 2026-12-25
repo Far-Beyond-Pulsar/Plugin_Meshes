@@ -1,6 +1,8 @@
 //! The meshes as rays meet them: the ray instance rows, the space groups and
 //! the buffers a traced pass reads.
 
+use helio_core::graph::ports::{Buffer, Contract, Layout};
+
 /// Whether `device` can run a ray query against the meshes' traced scene: what every reader of the TLAS checks
 /// before it builds a pipeline that queries it.
 pub fn ray_queries_supported(device: &wgpu::Device) -> bool {
@@ -10,19 +12,31 @@ pub fn ray_queries_supported(device: &wgpu::Device) -> bool {
         && device.limits().max_tlas_instance_count > 0
 }
 
-/// Graph key of the rows that follow the frame's TLAS instance order: a
+/// The column of the rows that follow the frame's TLAS instance order: a
 /// [`RayInstance`] a traced section, an instance's sections from its custom
 /// data (its first row) on, a hit's row its custom data plus its
 /// `geometry_index`.
-pub const RAY_INSTANCES: &str = "ray_instances";
+pub const RAY_INSTANCES: Contract<Buffer> = Contract::buffer(
+    "ray_instances",
+    Layout {
+        id: "helio.meshes.ray_instance",
+        stride: std::mem::size_of::<RayInstance>() as u64,
+    },
+);
 
-/// Graph key of each TLAS instance's transform, by TLAS instance index
+/// The column of each TLAS instance's transform, by TLAS instance index
 /// ([`RayInstance::instance`]): a [`RayTransform`] an instance, the
 /// object-to-frame matrix the TLAS holds (frame space: relative to the
 /// frame's origin). What a pass shading hits without the ray query (a
 /// surface pass over hits binned by material) takes a hit's normals and
 /// tangents to the frame with. Both projections publish it beside the TLAS.
-pub const RAY_INSTANCE_TRANSFORMS: &str = "ray_instance_transforms";
+pub const RAY_INSTANCE_TRANSFORMS: Contract<Buffer> = Contract::buffer(
+    "ray_instance_transforms",
+    Layout {
+        id: "helio.meshes.ray_transform",
+        stride: std::mem::size_of::<RayTransform>() as u64,
+    },
+);
 
 /// A TLAS instance's object-to-frame transform ([`RAY_INSTANCE_TRANSFORMS`]):
 /// three rows of a 3x4 matrix (row-major, as `wgpu::TlasInstance` holds it),
@@ -46,7 +60,7 @@ impl RayTransform {
     }
 }
 
-/// Graph key of the coordinate spaces' TLAS mask groups: 256 `u32`, one a
+/// The column of the coordinate spaces' TLAS mask groups: 256 `u32`, one a
 /// space slot (`RAY_SPACE_*` bits), so a ray restricted to one space
 /// (`SceneRay::space`) is traced with the cull mask of that space's group
 /// alone. An instance's TLAS mask is one bit, `1 << (2 * group + class)`,
@@ -59,7 +73,13 @@ impl RayTransform {
 /// ([`RayInstance::space`]), which costs it the any-hit loop, never the rays
 /// of another group. Absent (a projection that traces only the world): the
 /// world's group is 0 and no other space is traced.
-pub const RAY_SPACE_GROUPS: &str = "ray_space_groups";
+pub const RAY_SPACE_GROUPS: Contract<Buffer> = Contract::buffer(
+    "ray_space_groups",
+    Layout {
+        id: "helio.u32",
+        stride: 4,
+    },
+);
 
 /// Space slots [`RAY_SPACE_GROUPS`] holds.
 pub const RAY_SPACE_SLOTS: usize = 256;
@@ -102,21 +122,39 @@ pub fn ray_space_groups(spaces: impl IntoIterator<Item = u32>) -> [u32; RAY_SPAC
     table
 }
 
-/// Graph key of the proxy pool's vertices: the triangles of the instances
+/// The column of the proxy pool's vertices: the triangles of the instances
 /// traced through a proxy ([`RAY_INSTANCE_PROXY`]), packed vertices of
 /// [`RAY_PROXY_VERTEX_BYTES`] (a `Float32x3` position, then a `Float32x2`
 /// UV), addressed as the mesh pools are (`first_index + 3p`, plus
 /// `base_vertex`).
-pub const RAY_PROXY_VERTICES: &str = "ray_proxy_vertices";
+pub const RAY_PROXY_VERTICES: Contract<Buffer> = Contract::buffer(
+    "ray_proxy_vertices",
+    Layout {
+        id: "helio.meshes.ray_proxy_vertex",
+        stride: RAY_PROXY_VERTEX_BYTES,
+    },
+);
 
-/// Graph key of the proxy pool's mesh-local `u32` indices.
-pub const RAY_PROXY_INDICES: &str = "ray_proxy_indices";
+/// The column of the proxy pool's mesh-local `u32` indices.
+pub const RAY_PROXY_INDICES: Contract<Buffer> = Contract::buffer(
+    "ray_proxy_indices",
+    Layout {
+        id: "helio.u32",
+        stride: 4,
+    },
+);
 
 /// The canopy cover grid (storage buffer of vec4: a header (origin x, origin z, cell, side) then side x side
 /// cells of (bottom, top, cover, crowns), frame-relative metres), published while the grid is held. The far
 /// sun reads the cover; the canopy's sky occlusion reads the crowns (`CanopyVolume::crowns` summed over the
 /// cell, already times the project's `ray_tracing.canopy_sky_occlusion`).
-pub const RAY_CANOPY_COVER: &str = "ray_canopy_cover";
+pub const RAY_CANOPY_COVER: Contract<Buffer> = Contract::buffer(
+    "ray_canopy_cover",
+    Layout {
+        id: "helio.vec4f",
+        stride: 16,
+    },
+);
 
 /// Bytes of a proxy pool vertex: position, then UV.
 pub const RAY_PROXY_VERTEX_BYTES: u64 = 20;
@@ -197,10 +235,16 @@ pub const RAY_PROGRAMS: helio_core::PayloadContract<helio_mats::MaterialPrograms
 /// was last refit to, a frame stale at most when the refit budget defers it).
 pub const RAY_INSTANCE_SKINNED: u32 = 8;
 
-/// Graph key of the skin cache as the frame's ray-traced scene publishes it
+/// The column of the skin cache as the frame's ray-traced scene publishes it
 /// beside its TLAS ([`SKIN_CACHE`]'s buffer): the vertices of the skinned
 /// instances it traces.
-pub const RAY_SKINNED_VERTICES: &str = "ray_skinned_vertices";
+pub const RAY_SKINNED_VERTICES: Contract<Buffer> = Contract::buffer(
+    "ray_skinned_vertices",
+    Layout {
+        id: "helio.meshes.skinned_vertex",
+        stride: std::mem::size_of::<crate::SkinnedVertex>() as u64,
+    },
+);
 
 /// [`RayInstance::flags`]: the instance's triangles are in the frame's proxy
 /// pool ([`RAY_PROXY_VERTICES`]), not the scene's mesh pools.

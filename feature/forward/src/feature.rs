@@ -6,7 +6,7 @@
 use helio_feature_api::{pass_node, Feature, FeatureRegistrar};
 use helio_frame_api::{phase_settings, FrameNode, Phase, Slot};
 
-use crate::ForwardLitPass;
+use crate::{ForwardLitPass, ForwardLitPorts};
 
 /// The materials' specular anti-aliasing in the graph being built.
 fn specular_aa(env: &helio_feature_api::BuildEnv<'_>) -> helio_mats::SpecularAa {
@@ -51,6 +51,7 @@ impl Feature for ForwardDrawers {
                     Ok(())
                 },
             )
+            .with_ports::<ForwardLitPorts<false>>()
             .with_marker_after()
             .opens(Phase::Forward, 0),
         );
@@ -88,6 +89,7 @@ impl Feature for ForwardDrawers {
                     Ok(())
                 },
             )
+            .with_ports::<ForwardLitPorts<true>>()
             .in_slot(Slot::Feedback, 15),
         );
     }

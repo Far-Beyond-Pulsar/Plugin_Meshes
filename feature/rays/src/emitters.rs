@@ -45,19 +45,22 @@
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
-use helio_core::{PassContext, PrepareContext, RenderPass, ResourceKey, Result as HelioResult};
+use helio_core::graph::ports::{Buffer, Contract, Io, Layout, Opt, Port, PortDecl, Value};
+use helio_core::{
+    PassContext, PassIo, PortReads, PrepareContext, RenderPass, Result as HelioResult,
+};
 use helio_feature_api::NodeBuild;
 use helio_frame_api::rays::exact;
 use helio_frame_api::rays::light_samples::{
-    self, BottomBuffers, BottomBuild, LightBatch, LightPdfBatch, LightRecord, LightRecords,
-    LightSampler, LightTreeNode, RecordsFrame, SamplerId, BOTTOM_INFO_STRIDE, BOTTOM_NODE_ALIGN,
+    self, BottomBuffers, BottomBuild, LightBatch, LightBatchPorts, LightPdfBatch,
+    LightPdfBatchPorts, LightRecord, LightRecords, LightSampler, LightTreeNode, RecordsFrame,
+    SamplerId, BOTTOM_INFO_STRIDE, BOTTOM_NODE_ALIGN,
     BOTTOM_RECORD_ALIGN, CHANGES_HEADER_WORDS, LIGHT_TREE_INFO, LIGHT_TREE_LEAVES,
     LIGHT_TREE_NODES,
 };
 use helio_frame_api::rays::stream::{
     self, RayClass, SceneHit, SceneRay, SceneSurface, StreamHeader, SurfaceDetail, TracerId,
 };
-use helio_mats::MaterialTextureBindings;
 use helio_mesh_api::{RayEmitterShape, RayEmitters, RayInstance, RayTransform, RAY_EMITTERS};
 
 use crate::surfaces::{HitPrograms, MeshHitScene, MeshHitSurfaces, SharedHitPrograms};
@@ -80,13 +83,23 @@ const INFO_WORDS: u64 = BOTTOM_INFO_STRIDE / 4;
 
 /// The sampler's private graph resources (its records pass publishes them,
 /// its evaluation and density passes read them).
-const TREES: &str = "mesh_emitter_trees";
-const BOTTOM_NODES: &str = "mesh_emitter_bottom_nodes";
-const BOTTOM_LEAVES: &str = "mesh_emitter_bottom_leaves";
-const BOTTOM_INFOS: &str = "mesh_emitter_bottom_infos";
-const TRI_RECORDS: &str = "mesh_emitter_triangles";
-const RESOLVE_ROWS: &str = "mesh_emitter_resolve_rows";
-const RESOLVE_TRANSFORMS: &str = "mesh_emitter_resolve_transforms";
+const fn column(name: &'static str) -> Contract<Buffer> {
+    Contract::buffer(
+        name,
+        Layout {
+            id: name,
+            stride: 4,
+        },
+    )
+}
+
+const TREES: Contract<Buffer> = column("mesh_emitter_trees");
+const BOTTOM_NODES: Contract<Buffer> = column("mesh_emitter_bottom_nodes");
+const BOTTOM_LEAVES: Contract<Buffer> = column("mesh_emitter_bottom_leaves");
+const BOTTOM_INFOS: Contract<Buffer> = column("mesh_emitter_bottom_infos");
+const TRI_RECORDS: Contract<Buffer> = column("mesh_emitter_triangles");
+const RESOLVE_ROWS: Contract<Buffer> = column("mesh_emitter_resolve_rows");
+const RESOLVE_TRANSFORMS: Contract<Buffer> = column("mesh_emitter_resolve_transforms");
 
 const EMITTER_MATH_SNIPPET: helio_core::shader::ShaderSnippet =
     helio_core::wgsl_snippet!("//!use mesh_emitter_math", "../shaders/emitter_math.wgsl");
@@ -177,29 +190,59 @@ const EVAL_BINDINGS: [light_samples::SamplerBinding; 9] = {
     ]
 };
 
+/// What every evaluation and density reads: the emitters' rows, the bottom
+/// trees the records pass publishes, and the mesh pools.
+#[derive(Clone, Copy)]
+struct CommonPorts {
+    payload: Opt<Value<RayEmitters>>,
+    trees: Opt<Buffer>,
+    infos: Opt<Buffer>,
+    nodes: Opt<Buffer>,
+    leaves: Opt<Buffer>,
+    tri_records: Opt<Buffer>,
+    vertices: Port<Buffer>,
+    indices: Port<Buffer>,
+}
+
+impl CommonPorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            payload: io.payload(RAY_EMITTERS),
+            trees: io.maybe(TREES.name, TREES),
+            infos: io.maybe(BOTTOM_INFOS.name, BOTTOM_INFOS),
+            nodes: io.maybe(BOTTOM_NODES.name, BOTTOM_NODES),
+            leaves: io.maybe(BOTTOM_LEAVES.name, BOTTOM_LEAVES),
+            tri_records: io.maybe(TRI_RECORDS.name, TRI_RECORDS),
+            vertices: io.scene(helio_mesh_api::MESH_VERTICES),
+            indices: io.scene(helio_mesh_api::MESH_INDICES),
+        }
+    }
+
+    /// The resources themselves (`None`: not this frame).
+    fn get(&self, ctx: &PassContext) -> Option<Common> {
+        Some(Common {
+            payload: ctx.try_value(self.payload)?,
+            trees: ctx.try_buffer(self.trees)?,
+            infos: ctx.try_buffer(self.infos)?,
+            nodes: ctx.try_buffer(self.nodes)?,
+            leaves: ctx.try_buffer(self.leaves)?,
+            tri_records: ctx.try_buffer(self.tri_records)?,
+            vertices: ctx.rows(self.vertices)?.buffer,
+            indices: ctx.rows(self.indices)?.buffer,
+        })
+    }
+}
+
 struct EmitterBinder {
-    payload: Option<Arc<RayEmitters>>,
+    ports: Option<CommonPorts>,
+    /// This frame's buffers, in binding order.
+    held: Vec<wgpu::Buffer>,
     stand_in: wgpu::Buffer,
 }
 
 impl light_samples::SamplerBinder for EmitterBinder {
-    fn optional_reads(&self) -> &[&'static str] {
-        const OPTIONAL: &[&str] = &[
-            TREES,
-            BOTTOM_INFOS,
-            BOTTOM_NODES,
-            BOTTOM_LEAVES,
-            TRI_RECORDS,
-        ];
-        OPTIONAL
-    }
-
-    fn scene_buffers(&self) -> &[&'static str] {
-        const BUFFERS: &[&str] = &[
-            helio_mesh_api::MESH_VERTICES.name(),
-            helio_mesh_api::MESH_INDICES.name(),
-        ];
-        BUFFERS
+    fn declare(&mut self, io: &mut Io) {
+        self.ports = Some(CommonPorts::declare(io));
     }
 
     fn bind<'a>(
@@ -207,64 +250,28 @@ impl light_samples::SamplerBinder for EmitterBinder {
         ctx: &'a PassContext<'_>,
         first_binding: u32,
     ) -> Vec<wgpu::BindGroupEntry<'a>> {
-        self.payload = ctx.scene_buffers.payload(&RAY_EMITTERS);
-        let stand_in_entries = || {
-            (0..9u32)
-                .map(|offset| wgpu::BindGroupEntry {
-                    binding: first_binding + offset,
-                    resource: self.stand_in.as_entire_binding(),
-                })
-                .collect()
+        self.held = match self.ports.and_then(|ports| ports.get(ctx)) {
+            Some(common) => vec![
+                common.payload.instances.clone(),
+                common.payload.shapes_buffer.clone(),
+                common.trees,
+                common.infos,
+                common.nodes,
+                common.leaves,
+                common.vertices,
+                common.indices,
+                common.tri_records,
+            ],
+            None => Vec::new(),
         };
-        let Some(ref emitters) = self.payload else {
-            return stand_in_entries();
-        };
-        let binding = |name: &str| {
-            ctx.registry
-                .buffer_binding(name)
-                .map(|b| b.as_entire_buffer_binding())
-        };
-        let pool = |key: helio_core::BufferKey| {
-            ctx.scene_buffers
-                .get(key)
-                .map(|h| h.buffer.as_entire_buffer_binding())
-        };
-        let (
-            Some(trees),
-            Some(infos),
-            Some(nodes),
-            Some(leaves),
-            Some(vertices),
-            Some(indices),
-            Some(tri_records),
-        ) = (
-            binding(TREES),
-            binding(BOTTOM_INFOS),
-            binding(BOTTOM_NODES),
-            binding(BOTTOM_LEAVES),
-            pool(helio_mesh_api::MESH_VERTICES.key()),
-            pool(helio_mesh_api::MESH_INDICES.key()),
-            binding(TRI_RECORDS),
-        )
-        else {
-            return stand_in_entries();
-        };
-        let bufs = [
-            emitters.instances.as_entire_buffer_binding(),
-            emitters.shapes_buffer.as_entire_buffer_binding(),
-            trees,
-            infos,
-            nodes,
-            leaves,
-            vertices,
-            indices,
-            tri_records,
-        ];
-        bufs.into_iter()
-            .enumerate()
-            .map(|(offset, resource)| wgpu::BindGroupEntry {
+        (0..EVAL_BINDINGS.len())
+            .map(|offset| wgpu::BindGroupEntry {
                 binding: first_binding + offset as u32,
-                resource: wgpu::BindingResource::Buffer(resource),
+                resource: self
+                    .held
+                    .get(offset)
+                    .unwrap_or(&self.stand_in)
+                    .as_entire_binding(),
             })
             .collect()
     }
@@ -305,7 +312,8 @@ pub fn sampler() -> LightSampler {
             bindings: &EVAL_BINDINGS,
             make_binder: Arc::new(|env, _| {
                 Box::new(EmitterBinder {
-                    payload: None,
+                    ports: None,
+                    held: Vec::new(),
                     stand_in: buffer(
                         env.device,
                         "Mesh emitter evaluation stand-in",
@@ -780,6 +788,8 @@ pub struct EmitterRecordsPass {
     plan: RecordsPlan,
     payload: Option<Arc<RayEmitters>>,
     cache: helio_core::gpu_cache::GpuCache,
+    decls: Vec<PortDecl>,
+    ports: RecordsPorts,
 }
 
 impl EmitterRecordsPass {
@@ -797,7 +807,11 @@ impl EmitterRecordsPass {
             &SNIPPETS,
         );
         let p = std::mem::size_of::<RecordsParams>() as u64;
+        let mut io = Io::default();
+        let ports = RecordsPorts::declare(&mut io, &published);
         Self {
+            decls: io.into_ports(),
+            ports,
             rows: Kernel::new(device, &module, &ROWS, p),
             bake_rows: Kernel::new(device, &module, &BAKE_ROWS, p),
             bake_power: Kernel::new(device, &module, &BAKE_POWER, p),
@@ -847,31 +861,8 @@ impl RenderPass for EmitterRecordsPass {
         "MeshEmitterRecords"
     }
 
-    fn writes(&self) -> &'static [&'static str] {
-        helio_frame_api::static_names(&[
-            self.published.records,
-            self.published.changes,
-            TREES,
-            BOTTOM_NODES,
-            BOTTOM_LEAVES,
-            BOTTOM_INFOS,
-            TRI_RECORDS,
-            RESOLVE_ROWS,
-            RESOLVE_TRANSFORMS,
-        ])
-    }
-
-    fn reads(&self) -> &'static [&'static str] {
-        &[helio_mats::MATERIAL_TEXTURES]
-    }
-
-    fn scene_buffers(&self) -> &'static [&'static str] {
-        const LIST: &[&str] = &[
-            helio_mesh_api::MESH_VERTICES.name(),
-            helio_mesh_api::MESH_INDICES.name(),
-            helio_mats::MATERIALS.name(),
-        ];
-        LIST
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn is_member(&mut self, scene: &mut helio_core::graph::SceneContent<'_>) -> bool {
@@ -896,7 +887,7 @@ impl RenderPass for EmitterRecordsPass {
 
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
         self.plan = RecordsPlan::default();
-        self.payload = ctx.scene_buffers.payload(&RAY_EMITTERS);
+        self.payload = ctx.ports.try_value(self.ports.payload);
         let Some(payload) = self.payload.clone() else {
             *self.published.frame.lock().unwrap() = RecordsFrame {
                 capacity: 0,
@@ -1164,7 +1155,7 @@ impl RenderPass for EmitterRecordsPass {
             self.surfaces.write_frame(ctx.frame_num, |buffer, bytes| {
                 ctx.write_buffer(buffer, 0, bytes)
             });
-            let programs = ctx.scene_buffers.payload(&helio_mesh_api::RAY_PROGRAMS);
+            let programs = ctx.ports.try_value(self.ports.programs);
             self.surfaces.dispatch().set_programs(
                 device,
                 programs.as_deref(),
@@ -1208,14 +1199,13 @@ impl RenderPass for EmitterRecordsPass {
         let Some(payload) = self.payload.clone() else {
             return Ok(());
         };
-        let pool =
-            |key: helio_core::BufferKey| ctx.scene_buffers.get(key).map(|h| h.buffer.clone());
         let (Some(vertices), Some(indices)) = (
-            pool(helio_mesh_api::MESH_VERTICES.key()),
-            pool(helio_mesh_api::MESH_INDICES.key()),
+            ctx.rows(self.ports.vertices),
+            ctx.rows(self.ports.indices),
         ) else {
             return Ok(());
         };
+        let (vertices, indices) = (vertices.buffer, indices.buffer);
         let device = ctx.device.clone();
         let state = &self.state;
         let unused = &self.unused;
@@ -1245,13 +1235,13 @@ impl RenderPass for EmitterRecordsPass {
         };
         let slots = payload.instance_slots;
         let groups = |n: u32| n.div_ceil(64);
-        let materials_rows = ctx
-            .scene_buffers
-            .get(helio_mats::MATERIALS.key())
-            .map(|h| h.buffer.clone());
-        let textures = ctx
-            .registry
-            .get::<MaterialTextureBindings<'_>>(helio_mats::material_textures());
+        let materials_rows = ctx.rows(self.ports.materials).map(|h| h.buffer);
+        let table = ctx.try_value(self.ports.material_table);
+        let views = table.as_ref().map(|table| table.view_refs());
+        let textures = table
+            .as_ref()
+            .zip(views.as_ref())
+            .map(|(table, views)| table.bindings(views));
         let mut cmds = ctx.graphics_cmds();
         if self.plan.write {
             let rows = self.rows.group(&self.cache, &device, &self.params, by);
@@ -1312,18 +1302,66 @@ impl RenderPass for EmitterRecordsPass {
         Ok(())
     }
 
-    fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
+    fn publish(&self, ports: &mut PassIo<'_>) {
         let s = &self.state;
-        let name = "MeshEmitterRecords";
-        frame.write_buffer_binding(self.published.records, &s.records, name);
-        frame.write_buffer_binding(self.published.changes, &s.changes, name);
-        frame.write_buffer_binding(TREES, &s.trees, name);
-        frame.write_buffer_binding(BOTTOM_NODES, &s.bottom.nodes, name);
-        frame.write_buffer_binding(BOTTOM_LEAVES, &s.bottom.leaves, name);
-        frame.write_buffer_binding(BOTTOM_INFOS, &s.bottom.infos, name);
-        frame.write_buffer_binding(TRI_RECORDS, &s.bottom.records, name);
-        frame.write_buffer_binding(RESOLVE_ROWS, &s.resolve_rows, name);
-        frame.write_buffer_binding(RESOLVE_TRANSFORMS, &s.resolve_transforms, name);
+        let p = &self.ports;
+        for (port, buffer) in [
+            (p.records, &s.records),
+            (p.changes, &s.changes),
+            (p.trees, &s.trees),
+            (p.nodes, &s.bottom.nodes),
+            (p.leaves, &s.bottom.leaves),
+            (p.infos, &s.bottom.infos),
+            (p.tri_records, &s.bottom.records),
+            (p.resolve_rows, &s.resolve_rows),
+            (p.resolve_transforms, &s.resolve_transforms),
+        ] {
+            ports.publish_buffer(port, buffer);
+        }
+    }
+}
+
+/// The ports of [`EmitterRecordsPass`].
+#[derive(Clone, Copy)]
+struct RecordsPorts {
+    payload: Opt<Value<RayEmitters>>,
+    programs: Opt<Value<helio_mats::MaterialPrograms>>,
+    vertices: Port<Buffer>,
+    indices: Port<Buffer>,
+    materials: Port<Buffer>,
+    material_table: Opt<Value<helio_mats::MaterialTable>>,
+    records: Port<Buffer>,
+    changes: Port<Buffer>,
+    trees: Port<Buffer>,
+    nodes: Port<Buffer>,
+    leaves: Port<Buffer>,
+    infos: Port<Buffer>,
+    tri_records: Port<Buffer>,
+    resolve_rows: Port<Buffer>,
+    resolve_transforms: Port<Buffer>,
+}
+
+impl RecordsPorts {
+    fn declare(io: &mut Io, published: &LightRecords) -> Self {
+        let records = published.records_contract();
+        let changes = published.changes_contract();
+        Self {
+            payload: io.payload(RAY_EMITTERS),
+            programs: io.payload(helio_mesh_api::RAY_PROGRAMS),
+            vertices: io.scene(helio_mesh_api::MESH_VERTICES),
+            indices: io.scene(helio_mesh_api::MESH_INDICES),
+            materials: io.scene(helio_mats::MATERIALS),
+            material_table: io.maybe("material_table", helio_mats::MATERIAL_TABLE),
+            records: io.publish(records.name, records),
+            changes: io.publish(changes.name, changes),
+            trees: io.publish(TREES.name, TREES),
+            nodes: io.publish(BOTTOM_NODES.name, BOTTOM_NODES),
+            leaves: io.publish(BOTTOM_LEAVES.name, BOTTOM_LEAVES),
+            infos: io.publish(BOTTOM_INFOS.name, BOTTOM_INFOS),
+            tri_records: io.publish(TRI_RECORDS.name, TRI_RECORDS),
+            resolve_rows: io.publish(RESOLVE_ROWS.name, RESOLVE_ROWS),
+            resolve_transforms: io.publish(RESOLVE_TRANSFORMS.name, RESOLVE_TRANSFORMS),
+        }
     }
 }
 
@@ -1421,21 +1459,6 @@ struct Common {
     indices: wgpu::Buffer,
 }
 
-fn common(ctx: &PassContext) -> Option<Common> {
-    let binding = |name: &str| ctx.registry.buffer_binding(name).cloned();
-    let pool = |key: helio_core::BufferKey| ctx.scene_buffers.get(key).map(|h| h.buffer.clone());
-    Some(Common {
-        payload: ctx.scene_buffers.payload(&RAY_EMITTERS)?,
-        trees: binding(TREES)?,
-        infos: binding(BOTTOM_INFOS)?,
-        nodes: binding(BOTTOM_NODES)?,
-        leaves: binding(BOTTOM_LEAVES)?,
-        tri_records: binding(TRI_RECORDS)?,
-        vertices: pool(helio_mesh_api::MESH_VERTICES.key())?,
-        indices: pool(helio_mesh_api::MESH_INDICES.key())?,
-    })
-}
-
 impl Common {
     fn by(&self, b: u32) -> Option<&wgpu::Buffer> {
         Some(match b {
@@ -1463,8 +1486,20 @@ pub struct EmitterResolvePass {
     sampler: SamplerId,
     surfaces: MeshHitSurfaces,
     cache: helio_core::gpu_cache::GpuCache,
-    reads: &'static [&'static str],
-    writes: &'static [&'static str],
+    decls: Vec<PortDecl>,
+    ports: ResolvePorts,
+}
+
+/// The ports of [`EmitterResolvePass`].
+#[derive(Clone, Copy)]
+struct ResolvePorts {
+    common: CommonPorts,
+    batch: LightBatchPorts,
+    rows: Opt<Buffer>,
+    transforms: Opt<Buffer>,
+    programs: Opt<Value<helio_mats::MaterialPrograms>>,
+    materials: Port<Buffer>,
+    material_table: Opt<Value<helio_mats::MaterialTable>>,
 }
 
 /// The points an [`EmitterResolvePass`] has evaluated, a row a query: tens of
@@ -1515,6 +1550,16 @@ impl EmitterResolvePass {
         batch: LightBatch,
         sampler: SamplerId,
     ) -> Self {
+        let mut io = Io::default();
+        let ports = ResolvePorts {
+            common: CommonPorts::declare(&mut io),
+            batch: batch.declare_answerer(&mut io),
+            rows: io.maybe(RESOLVE_ROWS.name, RESOLVE_ROWS),
+            transforms: io.maybe(RESOLVE_TRANSFORMS.name, RESOLVE_TRANSFORMS),
+            programs: io.payload(helio_mesh_api::RAY_PROGRAMS),
+            materials: io.scene(helio_mats::MATERIALS),
+            material_table: io.maybe("material_table", helio_mats::MATERIAL_TABLE),
+        };
         Self {
             params: buffer(
                 device,
@@ -1524,18 +1569,8 @@ impl EmitterResolvePass {
             ),
             surfaces: MeshHitSurfaces::new(device, programs, SurfaceDetail::Diffuse, RESOLVE),
             cache: helio_core::gpu_cache::GpuCache::new(),
-            reads: helio_frame_api::static_names(&[
-                batch.header,
-                batch.queries,
-                batch.samples,
-                TREES,
-                BOTTOM_INFOS,
-                TRI_RECORDS,
-                RESOLVE_ROWS,
-                RESOLVE_TRANSFORMS,
-                helio_mats::MATERIAL_TEXTURES,
-            ]),
-            writes: helio_frame_api::static_names(&[batch.samples]),
+            decls: io.into_ports(),
+            ports,
             batch,
             pipelines,
             sampler,
@@ -1548,21 +1583,8 @@ impl RenderPass for EmitterResolvePass {
         "MeshEmitterResolve"
     }
 
-    fn reads(&self) -> &'static [&'static str] {
-        self.reads
-    }
-
-    fn writes(&self) -> &'static [&'static str] {
-        self.writes
-    }
-
-    fn scene_buffers(&self) -> &'static [&'static str] {
-        const LIST: &[&str] = &[
-            helio_mesh_api::MESH_VERTICES.name(),
-            helio_mesh_api::MESH_INDICES.name(),
-            helio_mats::MATERIALS.name(),
-        ];
-        LIST
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn is_member(&mut self, scene: &mut helio_core::graph::SceneContent<'_>) -> bool {
@@ -1577,7 +1599,7 @@ impl RenderPass for EmitterResolvePass {
         self.surfaces.write_frame(ctx.frame_num, |buffer, bytes| {
             ctx.write_buffer(buffer, 0, bytes)
         });
-        let programs = ctx.scene_buffers.payload(&helio_mesh_api::RAY_PROGRAMS);
+        let programs = ctx.ports.try_value(self.ports.programs);
         self.surfaces.dispatch().set_programs(
             ctx.device,
             programs.as_deref(),
@@ -1588,19 +1610,22 @@ impl RenderPass for EmitterResolvePass {
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
         self.cache.end_frame();
-        let Some(common) = common(ctx) else {
+        let Some(common) = self.ports.common.get(ctx) else {
             return Ok(());
         };
-        let binding = |name: &str| ctx.registry.buffer_binding(name).cloned();
-        let (Some(header), Some(queries), Some(samples), Some(rows), Some(transforms)) = (
-            binding(self.batch.header),
-            binding(self.batch.queries),
-            binding(self.batch.samples),
-            binding(RESOLVE_ROWS),
-            binding(RESOLVE_TRANSFORMS),
+        let batch = self.ports.batch;
+        let (Some(rows), Some(transforms)) = (
+            ctx.try_buffer(self.ports.rows),
+            ctx.try_buffer(self.ports.transforms),
         ) else {
             return Ok(());
         };
+        if !(ctx.written(batch.header) && ctx.written(batch.queries)) {
+            return Ok(());
+        }
+        let header = ctx.buffer(batch.header);
+        let queries = ctx.buffer(batch.queries);
+        let samples = ctx.buffer(batch.samples);
         let device = ctx.device.clone();
         let scratch = ResolveScratch::acquire(ctx, self.batch.capacity);
         let unused = &self.pipelines.unused;
@@ -1624,13 +1649,13 @@ impl RenderPass for EmitterResolvePass {
             .pipelines
             .apply
             .group(&self.cache, &device, &self.params, by);
-        let materials_rows = ctx
-            .scene_buffers
-            .get(helio_mats::MATERIALS.key())
-            .map(|h| h.buffer.clone());
-        let textures = ctx
-            .registry
-            .get::<MaterialTextureBindings<'_>>(helio_mats::material_textures());
+        let materials_rows = ctx.rows(self.ports.materials).map(|h| h.buffer);
+        let table = ctx.try_value(self.ports.material_table);
+        let views = table.as_ref().map(|table| table.view_refs());
+        let textures = table
+            .as_ref()
+            .zip(views.as_ref())
+            .map(|(table, views)| table.bindings(views));
         let mut cmds = ctx.graphics_cmds();
         {
             let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -1676,14 +1701,25 @@ impl RenderPass for EmitterResolvePass {
 
 /// One density batch's answers for the hits on emitters (module docs).
 pub struct EmitterDensityPass {
-    batch: LightPdfBatch,
     pipelines: Arc<DensityPipelines>,
     params: wgpu::Buffer,
     sampler: SamplerId,
     tracer: TracerId,
     cache: helio_core::gpu_cache::GpuCache,
-    reads: &'static [&'static str],
-    writes: &'static [&'static str],
+    decls: Vec<PortDecl>,
+    ports: DensityPorts,
+}
+
+/// The ports of [`EmitterDensityPass`].
+#[derive(Clone, Copy)]
+struct DensityPorts {
+    common: CommonPorts,
+    batch: LightPdfBatchPorts,
+    hits: Port<Buffer>,
+    tree_nodes: Opt<Buffer>,
+    tree_leaves: Opt<Buffer>,
+    tree_info: Opt<Buffer>,
+    instances: Opt<Buffer>,
 }
 
 impl EmitterDensityPass {
@@ -1694,6 +1730,17 @@ impl EmitterDensityPass {
         sampler: SamplerId,
         tracer: TracerId,
     ) -> Self {
+        let mut io = Io::default();
+        let hits = batch.stream.hits_contract();
+        let ports = DensityPorts {
+            common: CommonPorts::declare(&mut io),
+            batch: batch.declare_answerer(&mut io),
+            hits: io.read(hits.name, hits),
+            tree_nodes: io.maybe(LIGHT_TREE_NODES.name, LIGHT_TREE_NODES),
+            tree_leaves: io.maybe(LIGHT_TREE_LEAVES.name, LIGHT_TREE_LEAVES),
+            tree_info: io.maybe(LIGHT_TREE_INFO.name, LIGHT_TREE_INFO),
+            instances: io.host_maybe("ray_instances", helio_mesh_api::RAY_INSTANCES),
+        };
         Self {
             params: buffer(
                 device,
@@ -1701,21 +1748,8 @@ impl EmitterDensityPass {
                 std::mem::size_of::<EvaluateParams>() as u64,
                 wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             ),
-            reads: helio_frame_api::static_names(&[
-                batch.header,
-                batch.queries,
-                batch.stream.hits,
-                TREES,
-                BOTTOM_NODES,
-                BOTTOM_LEAVES,
-                BOTTOM_INFOS,
-                LIGHT_TREE_NODES,
-                LIGHT_TREE_LEAVES,
-                LIGHT_TREE_INFO,
-                helio_mesh_api::RAY_INSTANCES,
-            ]),
-            writes: helio_frame_api::static_names(&[batch.densities]),
-            batch,
+            decls: io.into_ports(),
+            ports,
             pipelines,
             sampler,
             tracer,
@@ -1729,20 +1763,8 @@ impl RenderPass for EmitterDensityPass {
         "MeshEmitterDensity"
     }
 
-    fn reads(&self) -> &'static [&'static str] {
-        self.reads
-    }
-
-    fn writes(&self) -> &'static [&'static str] {
-        self.writes
-    }
-
-    fn scene_buffers(&self) -> &'static [&'static str] {
-        const LIST: &[&str] = &[
-            helio_mesh_api::MESH_VERTICES.name(),
-            helio_mesh_api::MESH_INDICES.name(),
-        ];
-        LIST
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn is_member(&mut self, scene: &mut helio_core::graph::SceneContent<'_>) -> bool {
@@ -1759,36 +1781,28 @@ impl RenderPass for EmitterDensityPass {
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
         self.cache.end_frame();
-        let Some(common) = common(ctx) else {
+        let ports = self.ports;
+        let Some(common) = ports.common.get(ctx) else {
             return Ok(());
         };
-        let binding = |name: &str| ctx.registry.buffer_binding(name).cloned();
-        let rows = ctx
-            .registry
-            .get::<&wgpu::Buffer>(ResourceKey::new(helio_mesh_api::RAY_INSTANCES))
-            .map(|b| (*b).clone());
-        let (
-            Some(header),
-            Some(queries),
-            Some(densities),
-            Some(hits),
-            Some(nodes),
-            Some(leaves),
-            Some(info),
-            Some(rows),
-        ) = (
-            binding(self.batch.header),
-            binding(self.batch.queries),
-            binding(self.batch.densities),
-            binding(self.batch.stream.hits),
-            binding(LIGHT_TREE_NODES),
-            binding(LIGHT_TREE_LEAVES),
-            binding(LIGHT_TREE_INFO),
-            rows,
-        )
-        else {
+        if !(ctx.written(ports.batch.header)
+            && ctx.written(ports.batch.queries)
+            && ctx.written(ports.hits))
+        {
+            return Ok(());
+        }
+        let (Some(nodes), Some(leaves), Some(info), Some(rows)) = (
+            ctx.try_buffer(ports.tree_nodes),
+            ctx.try_buffer(ports.tree_leaves),
+            ctx.try_buffer(ports.tree_info),
+            ctx.try_buffer(ports.instances),
+        ) else {
             return Ok(());
         };
+        let header = ctx.buffer(ports.batch.header);
+        let queries = ctx.buffer(ports.batch.queries);
+        let densities = ctx.buffer(ports.batch.densities);
+        let hits = ctx.buffer(ports.hits);
         let device = ctx.device.clone();
         let unused = &self.pipelines.unused;
         let by = |b: u32| -> &wgpu::Buffer {

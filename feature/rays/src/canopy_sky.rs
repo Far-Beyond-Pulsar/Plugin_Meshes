@@ -62,12 +62,13 @@
 //! [`Slot::LightingInputs`]: helio_frame_api::Slot::LightingInputs
 
 use bytemuck::{Pod, Zeroable};
-use helio_core::graph::{ResourceBuilder, ResourceSize};
-use helio_core::{PassContext, PrepareContext, RenderPass, ResourceKey, Result as HelioResult};
+use helio_core::graph::ports::{Access, Buffer, Io, Opt, Port, PortDecl, Ports, Texture};
+use helio_core::{PassContext, PortReads, PrepareContext, RenderPass, Result as HelioResult};
 use helio_feature_api::{BuildEnv, NodeBuild};
 use helio_frame_api::lighting::sky::{
     SKY_FRAME, SKY_FRAME_BYTES, SKY_SNIPPET, SKY_TABLE, SKY_TABLE_BYTES, SKY_TABLE_SNIPPET,
 };
+use helio_frame_api::gbuffer;
 use helio_frame_api::lighting::{indirect_occlusion, lighting_model, model};
 
 use crate::RayTracingSettings;
@@ -139,8 +140,42 @@ pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 4] = [
 /// The shader's source, before its snippets.
 pub const SOURCE: &str = include_str!("../shaders/canopy_sky.wgsl");
 
+/// The ports of [`CanopySkyPass`].
+#[derive(Clone, Copy)]
+pub struct CanopySkyPorts {
+    depth: Port<Texture>,
+    normal: Port<Texture>,
+    surface: Opt<Texture>,
+    extra: Opt<Texture>,
+    cover: Opt<Buffer>,
+    sky_frame: Opt<Buffer>,
+    sky_table: Opt<Buffer>,
+    output: Port<Texture>,
+}
+
+impl Ports for CanopySkyPorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            depth: io.read("depth", gbuffer::DEPTH),
+            normal: io.read("gbuffer_normal", gbuffer::NORMAL),
+            surface: io.maybe("gbuffer_surface", gbuffer::SURFACE),
+            extra: io.maybe("gbuffer_extra", gbuffer::EXTRA),
+            cover: io.host_maybe("ray_canopy_cover", helio_mesh_api::RAY_CANOPY_COVER),
+            sky_frame: io.maybe("sky_frame", SKY_FRAME),
+            sky_table: io.maybe("sky_table", SKY_TABLE),
+            output: io.write(
+                "indirect_occlusion_far",
+                indirect_occlusion::FAR,
+                Access::ColorAttachment,
+            ),
+        }
+    }
+}
+
 /// The canopy's sky occlusion ([`crate::canopy_sky`]).
 pub struct CanopySkyPass {
+    decls: Vec<PortDecl>,
+    ports: CanopySkyPorts,
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     params: wgpu::Buffer,
@@ -241,7 +276,7 @@ impl CanopySkyPass {
                     entry_point: Some("fs_main"),
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
-                        format: indirect_occlusion::FAR_FORMAT.to_wgpu(),
+                        format: indirect_occlusion::FAR_FORMAT,
                         blend: None,
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
@@ -278,7 +313,10 @@ impl CanopySkyPass {
                 texture_binding_view_dimension: None,
             })
             .create_view(&Default::default());
+        let (decls, ports) = CanopySkyPorts::declared(Vec::new());
         Self {
+            decls,
+            ports,
             pipeline,
             layout,
             params: buffer(
@@ -308,33 +346,8 @@ impl RenderPass for CanopySkyPass {
         "CanopySkyPass"
     }
 
-    fn reads(&self) -> &'static [&'static str] {
-        &[
-            helio_frame_api::gbuffer::GROUP,
-            helio_frame_api::gbuffer::DEPTH,
-        ]
-    }
-
-    fn declare_resources(&self, builder: &mut ResourceBuilder) {
-        builder.read_optional(helio_frame_api::gbuffer::SURFACE);
-        builder.read_optional(helio_frame_api::gbuffer::EXTRA);
-        builder.read_optional(helio_mesh_api::RAY_CANOPY_COVER);
-        builder.read_optional(SKY_FRAME);
-        builder.read_optional(SKY_TABLE);
-        builder.write_color_raw(
-            indirect_occlusion::FAR,
-            indirect_occlusion::FAR_FORMAT.to_wgpu(),
-            ResourceSize::ScaledInternal { divisor: 1 },
-        );
-    }
-
-    fn render_pass_descriptor<'a>(
-        &'a self,
-        _target: &'a wgpu::TextureView,
-        _depth: &'a wgpu::TextureView,
-        _resources: &'a helio_core::ResourceRegistry<'a>,
-    ) -> Option<wgpu::RenderPassDescriptor<'a>> {
-        None
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
@@ -344,78 +357,62 @@ impl RenderPass for CanopySkyPass {
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
-        let Some(output) = ctx.resource_pool.get_view(indirect_occlusion::FAR) else {
-            return Ok(());
-        };
-        let gbuffer = ctx.registry.read::<helio_core::ViewGroup<'_, 4>>(
-            ResourceKey::new(helio_frame_api::gbuffer::GROUP),
-            self.name(),
-        );
-        let cover = ctx
-            .registry
-            .get::<&wgpu::Buffer>(ResourceKey::new(helio_mesh_api::RAY_CANOPY_COVER))
-            .map(|buffer| (*buffer).clone());
-        // Without a grid (or a G-buffer) the texture is cleared to unoccluded and nothing is drawn.
-        let group = match (&gbuffer, cover) {
-            (Some(gbuffer), Some(cover)) => {
-                let surface = ctx
-                    .registry
-                    .get(ResourceKey::new(helio_frame_api::gbuffer::SURFACE))
-                    .unwrap_or(&self.no_surface);
-                let extra = ctx
-                    .registry
-                    .get(ResourceKey::new(helio_frame_api::gbuffer::EXTRA))
-                    .unwrap_or(&self.no_surface);
-                let sky_frame = ctx
-                    .registry
-                    .get::<&wgpu::Buffer>(ResourceKey::new(SKY_FRAME))
-                    .unwrap_or(&self.no_sky_frame);
-                let sky_table = ctx
-                    .registry
-                    .get::<&wgpu::Buffer>(ResourceKey::new(SKY_TABLE))
-                    .unwrap_or(&self.no_sky_table);
-                self.cache.end_frame();
-                Some(self.cache.bind_group(
-                    ctx.device,
-                    &wgpu::BindGroupDescriptor {
-                        label: Some("Canopy sky occlusion"),
-                        layout: &self.layout,
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: self.params.as_entire_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: ctx.camera.as_entire_binding(),
-                            },
-                            view_entry(2, ctx.depth),
-                            view_entry(3, gbuffer.views[1]),
-                            view_entry(4, extra),
-                            view_entry(5, surface),
-                            wgpu::BindGroupEntry {
-                                binding: 6,
-                                resource: cover.as_entire_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 7,
-                                resource: sky_frame.as_entire_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 8,
-                                resource: sky_table.as_entire_binding(),
-                            },
-                        ],
-                    },
-                ))
-            }
-            _ => None,
-        };
+        let ports = self.ports;
+        let output = ctx.view(ports.output);
+        // Without a grid the texture is cleared to unoccluded and nothing is drawn.
+        let group = ctx.try_buffer(ports.cover).map(|cover| {
+            let depth = ctx.view(ports.depth);
+            let normal = ctx.view(ports.normal);
+            let surface = ctx.try_view(ports.surface);
+            let extra = ctx.try_view(ports.extra);
+            let sky_frame = ctx.try_buffer(ports.sky_frame);
+            let sky_table = ctx.try_buffer(ports.sky_table);
+            self.cache.end_frame();
+            self.cache.bind_group(
+                ctx.device,
+                &wgpu::BindGroupDescriptor {
+                    label: Some("Canopy sky occlusion"),
+                    layout: &self.layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: self.params.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: ctx.camera.as_entire_binding(),
+                        },
+                        view_entry(2, &depth),
+                        view_entry(3, &normal),
+                        view_entry(4, extra.as_ref().unwrap_or(&self.no_surface)),
+                        view_entry(5, surface.as_ref().unwrap_or(&self.no_surface)),
+                        wgpu::BindGroupEntry {
+                            binding: 6,
+                            resource: cover.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 7,
+                            resource: sky_frame
+                                .as_ref()
+                                .unwrap_or(&self.no_sky_frame)
+                                .as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 8,
+                            resource: sky_table
+                                .as_ref()
+                                .unwrap_or(&self.no_sky_table)
+                                .as_entire_binding(),
+                        },
+                    ],
+                },
+            )
+        });
         let mut cmds = ctx.graphics_cmds();
         let mut pass = cmds.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("Canopy sky occlusion"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: output,
+                view: &output,
                 resolve_target: None,
                 depth_slice: None,
                 ops: wgpu::Operations {
@@ -441,8 +438,6 @@ impl RenderPass for CanopySkyPass {
         }
         Ok(())
     }
-
-    fn publish<'a>(&self, _frame: &mut helio_core::ResourceRegistry<'a>) {}
 }
 
 /// Whether the graph being built gets the pass: the primary view of a deferred graph with no indirect

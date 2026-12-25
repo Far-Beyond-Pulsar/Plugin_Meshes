@@ -8,18 +8,20 @@
 //! moved, so those are asked for whenever the camera moves; up to eight faces go
 //! through the stages as one ([`FACES`]), which is what a frame without any due costs.
 
-use helio_core::graph::ResourceBuilder;
 use helio_core::gpu_cache::GpuCache;
-use helio_core::{BufferKey, PassContext, PrepareContext, RenderPass, Result as HelioResult};
+use helio_core::graph::ports::{Buffer, Io, Port, PortDecl, Ports, Value};
+use helio_core::graph::DescriptorContext;
+use helio_core::{PassContext, PortReads, PrepareContext, RenderPass, Result as HelioResult};
 use helio_light_api::{
-    shadow_atlas_target, shadow_matrices, ShadowAtlasControl, ShadowAtlasFrameData, ShadowDirtyBuffers, ShadowFaceMode,
-    ShadowMatricesFrameData, SHADOW_ATLAS_TARGET, SHADOW_MATRICES,
+    ShadowAtlasControl, ShadowAtlasFrameData, ShadowDirtyBuffers, ShadowFaceMode,
+    ShadowMatricesFrameData, SHADOW_ATLAS_TARGET, SHADOW_DIRTY, SHADOW_VIEWS,
 };
 use helio_mesh_api::{
-    DrawSlots, MeshSetLimits, MeshSetLink, MeshSetTable, DRAW_INDEXED_INDIRECT_STRIDE, MESH_INDICES, MESH_SETS, MESH_SET_CELLS,
-    MESH_SET_DRAWS, MESH_SET_RECORDS, MESH_VERTICES, OWNED_GEOMETRY_SECTIONS,
+    DrawSlots, MeshSetLimits, MeshSetLink, MeshSetTable, DRAW_INDEXED_INDIRECT_STRIDE,
+    MESH_INDICES, MESH_SETS, MESH_SET_CELLS, MESH_SET_DRAWS, MESH_SET_RECORDS, MESH_VERTICES,
+    OWNED_GEOMETRY_SECTIONS,
 };
-use helio_pass_gbuffer::depth_material::DepthMaterialBindings;
+use helio_pass_gbuffer::depth_material::{DepthMaterialBindings, DepthMaterialPorts};
 use std::sync::Arc;
 
 use crate::stages::{self, dispatch, grown, layout, numbered, storage, Counters, Groups, Slot};
@@ -28,7 +30,8 @@ pub const SOURCE: &str = include_str!("../shaders/sets_shadow.wgsl");
 pub const DRAW_SOURCE: &str = include_str!("../shaders/sets_shadow_draw.wgsl");
 
 /// The snippets both shaders are compiled with.
-pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 5] = [
+pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 6] = [
+    helio_frame_api::sampling::HASH_SNIPPET,
     helio_light_api::SHADOW_ATLAS_SNIPPET,
     helio_mesh_api::OBJECT_ROW_SNIPPET,
     helio_mesh_api::DRAW_ROWS_SNIPPET,
@@ -130,7 +133,8 @@ struct Buffers {
 
 impl Buffers {
     fn new(device: &wgpu::Device, instances: u32, entries: u32, table: &MeshSetTable) -> Self {
-        let [cells, groups, draws] = [table.cells, table.groups, table.draws].map(|n| n.max(1).next_power_of_two());
+        let [cells, groups, draws] =
+            [table.cells, table.groups, table.draws].map(|n| n.max(1).next_power_of_two());
         let made = |label, rows: u32, bytes: u64| storage(device, label, u64::from(rows) * bytes);
         Self {
             instances,
@@ -138,12 +142,20 @@ impl Buffers {
             cells,
             groups,
             draws,
-            work: made("Mesh Set Casters Work", (word::COUNT + FACES * word::CLASSES) as u32, 4),
+            work: made(
+                "Mesh Set Casters Work",
+                (word::COUNT + FACES * word::CLASSES) as u32,
+                4,
+            ),
             dispatch: made("Mesh Set Casters Dispatch", 8, 4),
             kept_cells: made("Mesh Set Casters Cells", cells, 4 * FACES as u64),
             kept: made("Mesh Set Casters Kept", instances, 16),
             lists: made("Mesh Set Casters Ranges", groups, 16 * FACES as u64),
-            out_draws: made("Mesh Set Casters Draws", draws, DRAW_INDEXED_INDIRECT_STRIDE * FACES as u64),
+            out_draws: made(
+                "Mesh Set Casters Draws",
+                draws,
+                DRAW_INDEXED_INDIRECT_STRIDE * FACES as u64,
+            ),
             out_entries: made("Mesh Set Casters Entries", entries, 16),
         }
     }
@@ -165,8 +177,45 @@ struct Job {
     tile: [u32; 3],
 }
 
+/// The ports of [`MeshSetShadowPass`].
+#[derive(Clone, Copy)]
+pub struct MeshSetShadowPorts {
+    cells: Port<Buffer>,
+    sets: Port<Buffer>,
+    records: Port<Buffer>,
+    draws: Port<Buffer>,
+    sections: Port<Buffer>,
+    vertices: Port<Buffer>,
+    indices: Port<Buffer>,
+    views: Port<Value<ShadowMatricesFrameData>>,
+    target: Port<Value<ShadowAtlasFrameData>>,
+    materials: DepthMaterialPorts,
+}
+
+impl Ports for MeshSetShadowPorts {
+    fn declare(io: &mut Io) -> Self {
+        // Orders the drawer after the stale-face marking; its buffers are the
+        // shared dirty buffers.
+        io.optional("shadow_dirty", SHADOW_DIRTY);
+        Self {
+            cells: io.scene(MESH_SET_CELLS),
+            sets: io.scene(MESH_SETS),
+            records: io.scene(MESH_SET_RECORDS),
+            draws: io.scene(MESH_SET_DRAWS),
+            sections: io.scene(OWNED_GEOMETRY_SECTIONS),
+            vertices: io.scene(MESH_VERTICES),
+            indices: io.scene(MESH_INDICES),
+            views: io.read("shadow_views", SHADOW_VIEWS),
+            target: io.read("shadow_atlas_target", SHADOW_ATLAS_TARGET),
+            materials: DepthMaterialPorts::declare(io),
+        }
+    }
+}
+
 /// Draws the sets' casters.
 pub struct MeshSetShadowPass {
+    decls: Vec<PortDecl>,
+    io: MeshSetShadowPorts,
     link: MeshSetLink,
     dirty: ShadowDirtyBuffers,
     control: ShadowAtlasControl,
@@ -198,14 +247,34 @@ pub struct MeshSetShadowPass {
 }
 
 impl MeshSetShadowPass {
-    pub fn new(device: &wgpu::Device, link: MeshSetLink, dirty: ShadowDirtyBuffers, control: ShadowAtlasControl) -> Self {
+    pub fn new(
+        device: &wgpu::Device,
+        link: MeshSetLink,
+        dirty: ShadowDirtyBuffers,
+        control: ShadowAtlasControl,
+    ) -> Self {
         use Slot::*;
         let compute = wgpu::ShaderStages::COMPUTE;
         let list_bgl = layout(
             device,
             "Mesh Set Casters BGL",
             compute,
-            &[Uniform(true), Read, Read, Read, Read, Read, Read, Write, Write, Write, Write, Write, Write, Write],
+            &[
+                Uniform(true),
+                Read,
+                Read,
+                Read,
+                Read,
+                Read,
+                Read,
+                Write,
+                Write,
+                Write,
+                Write,
+                Write,
+                Write,
+                Write,
+            ],
         );
         let draw_bgl = layout(
             device,
@@ -220,14 +289,19 @@ impl MeshSetShadowPass {
                 immediate_size: 0,
             })
         };
-        let module = helio_core::shader::module_with(device, "Mesh Set Casters Shader", SOURCE, &SNIPPETS);
+        let module =
+            helio_core::shader::module_with(device, "Mesh Set Casters Shader", SOURCE, &SNIPPETS);
         let over = pipeline_layout("Mesh Set Casters Layout", &[Some(&list_bgl)]);
         let stage = |entry| stages::pipeline(device, &module, &over, entry, &[]);
 
         let materials = DepthMaterialBindings::new(device);
-        let source = materials.shader_source(&helio_core::shader::resolve_with(DRAW_SOURCE, &SNIPPETS));
+        let source =
+            materials.shader_source(&helio_core::shader::resolve_with(DRAW_SOURCE, &SNIPPETS));
         let shader = helio_core::shader::module(device, "Mesh Set Shadow Shader", &source);
-        let draw_layout = pipeline_layout("Mesh Set Shadow Layout", &[Some(&draw_bgl), Some(&materials.layout)]);
+        let draw_layout = pipeline_layout(
+            "Mesh Set Shadow Layout",
+            &[Some(&draw_bgl), Some(&materials.layout)],
+        );
         let draw = helio_core::shader::create_render_pipeline_deferred(
             device,
             wgpu::RenderPipelineDescriptor {
@@ -243,7 +317,10 @@ impl MeshSetShadowPass {
                             step_mode: wgpu::VertexStepMode::Vertex,
                             attributes: &[
                                 helio_mesh_api::PackedVertex::POSITION,
-                                wgpu::VertexAttribute { shader_location: 1, ..helio_mesh_api::PackedVertex::UV0 },
+                                wgpu::VertexAttribute {
+                                    shader_location: 1,
+                                    ..helio_mesh_api::PackedVertex::UV0
+                                },
                             ],
                         }),
                         Some(helio_mesh_api::DRAW_SLOT_LAYOUT),
@@ -273,7 +350,10 @@ impl MeshSetShadowPass {
                 cache: None,
             },
         );
+        let (decls, io) = MeshSetShadowPorts::declared(Vec::new());
         Self {
+            decls,
+            io,
             link,
             dirty,
             control,
@@ -295,8 +375,16 @@ impl MeshSetShadowPass {
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }),
-            totals: storage(device, "Mesh Set Casters Totals", (MAX_BATCHES * word::COUNT * 4) as u64),
-            cuts: storage(device, "Mesh Set Casters Cuts", (helio_light_api::MAX_SHADOW_FACES * 4) as u64),
+            totals: storage(
+                device,
+                "Mesh Set Casters Totals",
+                (MAX_BATCHES * word::COUNT * 4) as u64,
+            ),
+            cuts: storage(
+                device,
+                "Mesh Set Casters Cuts",
+                (helio_light_api::MAX_SHADOW_FACES * 4) as u64,
+            ),
             forget_cuts: true,
             counters: Counters::new("Mesh Set Casters Counters", 8),
             buffers: Buffers::new(device, 1 << 14, 1 << 15, &MeshSetTable::default()),
@@ -310,14 +398,24 @@ impl MeshSetShadowPass {
     /// What the faces left out. They are drawn once and then kept, so a later frame's 0 is of
     /// other faces: the most stands until all are drawn anew.
     fn report(&self, words: &[u32], faces: &[usize]) {
-        let own = words.chunks_exact(word::COUNT).flat_map(|batch| batch[word::SHARED..].chunks_exact(word::FACE));
-        for (face, words) in faces.iter().zip(own).filter(|(face, _)| **face != usize::MAX) {
+        let own = words
+            .chunks_exact(word::COUNT)
+            .flat_map(|batch| batch[word::SHARED..].chunks_exact(word::FACE));
+        for (face, words) in faces
+            .iter()
+            .zip(own)
+            .filter(|(face, _)| **face != usize::MAX)
+        {
             let (left_out, texels) = (words[word::LEFT_OUT], cut_texels(words[word::CUT]));
             self.link.edit_report(|report| {
                 report.shadow_triangles = report.shadow_triangles.max(words[word::TRIANGLES]);
-                report.shadow_lost = report.shadow_lost.max(words[word::LOST]).max(words[word::OVER_BUDGET]);
+                report.shadow_lost = report
+                    .shadow_lost
+                    .max(words[word::LOST])
+                    .max(words[word::OVER_BUDGET]);
                 if left_out > report.shadow_left_out {
-                    (report.shadow_left_out, report.shadow_texels) = (left_out, texels.ceil() as u32);
+                    (report.shadow_left_out, report.shadow_texels) =
+                        (left_out, texels.ceil() as u32);
                 }
             });
             if left_out > 0 {
@@ -336,7 +434,12 @@ impl MeshSetShadowPass {
         self.counters.forget();
         self.forget_cuts = true;
         self.link.edit_report(|report| {
-            (report.shadow_lost, report.shadow_left_out, report.shadow_texels, report.shadow_triangles) = (0, 0, 0, 0);
+            (
+                report.shadow_lost,
+                report.shadow_left_out,
+                report.shadow_texels,
+                report.shadow_triangles,
+            ) = (0, 0, 0, 0);
         });
     }
 
@@ -344,7 +447,13 @@ impl MeshSetShadowPass {
     fn follow(&mut self, device: &wgpu::Device) {
         let (mut instances, mut entries) = (self.buffers.instances, self.buffers.entries);
         if let Some((words, faces)) = self.counters.take() {
-            let most = |at: usize| words.chunks_exact(word::COUNT).map(|batch| batch[at]).max().unwrap_or(0);
+            let most = |at: usize| {
+                words
+                    .chunks_exact(word::COUNT)
+                    .map(|batch| batch[at])
+                    .max()
+                    .unwrap_or(0)
+            };
             let limit = stages::rows_bound(device, 16).min(MAX_ENTRIES);
             instances = grown(instances, most(word::KEPT), limit);
             entries = grown(entries, most(word::ENTRIES_ASKED), limit);
@@ -364,16 +473,6 @@ impl MeshSetShadowPass {
 fn cut_texels(class_at: u32) -> f32 {
     (class_at as f32 / 8.0 - 4.0).exp2()
 }
-
-const SCENE: [&str; 7] = [
-    MESH_SET_CELLS.name(),
-    MESH_SETS.name(),
-    MESH_SET_RECORDS.name(),
-    MESH_SET_DRAWS.name(),
-    OWNED_GEOMETRY_SECTIONS.name(),
-    MESH_VERTICES.name(),
-    MESH_INDICES.name(),
-];
 
 impl RenderPass for MeshSetShadowPass {
     fn name(&self) -> &'static str {
@@ -399,22 +498,14 @@ impl RenderPass for MeshSetShadowPass {
         self.buffers = Buffers::new(device, 1 << 14, 1 << 15, &MeshSetTable::default());
     }
 
-    fn scene_buffers(&self) -> &'static [&'static str] {
-        &SCENE
-    }
-
-    fn declare_resources(&self, builder: &mut ResourceBuilder) {
-        builder.read(SHADOW_MATRICES);
-        builder.read(SHADOW_ATLAS_TARGET);
-        builder.read_optional("shadow_dirty");
-        builder.read(helio_mats::MATERIAL_TEXTURES);
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn render_pass_descriptor<'a>(
         &'a self,
-        _target: &'a wgpu::TextureView,
-        _depth: &'a wgpu::TextureView,
-        _resources: &'a helio_core::ResourceRegistry<'a>,
+        _ctx: &DescriptorContext<'a>,
+        _storage: &'a mut helio_core::RenderFrameStorage,
     ) -> Option<wgpu::RenderPassDescriptor<'a>> {
         None
     }
@@ -426,29 +517,44 @@ impl RenderPass for MeshSetShadowPass {
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
-        if self.materials.update(ctx) {
+        if self.materials.update(ctx, &self.io.materials) {
             self.control.notify_textures_changed();
         }
-        let Some(materials) = self.materials.group.as_ref() else { return Ok(()) };
-        let Some(atlas) = ctx.registry.get::<ShadowAtlasFrameData<'_>>(shadow_atlas_target()) else { return Ok(()) };
-        let Some(views) = ctx.registry.get::<ShadowMatricesFrameData<'_>>(shadow_matrices()) else { return Ok(()) };
-        let Some(residency) = views.residency else { return Ok(()) };
-        let spread = atlas.spread.filter(|spread| spread.next == 0).map(|spread| Job {
-            face: spread.face,
-            gate: 0,
-            tile: [spread.tile.x, spread.tile.y, spread.tile.size],
-        });
+        let Some(materials) = self.materials.group.as_ref() else {
+            return Ok(());
+        };
+        let atlas = ctx.value(self.io.target);
+        let views = ctx.value(self.io.views);
+        let Some(residency) = views.residency.as_deref() else {
+            return Ok(());
+        };
+        let spread = atlas
+            .spread
+            .as_ref()
+            .filter(|spread| spread.next == 0)
+            .map(|spread| Job {
+                face: spread.face,
+                gate: 0,
+                tile: [spread.tile.x, spread.tile.y, spread.tile.size],
+            });
         let mut jobs: Vec<Job> = Vec::new();
         if atlas.static_work {
-            for service in atlas.selected {
+            for service in atlas.selected.iter() {
                 let light = &residency.residents[service.face / 6];
                 // A sun face is asked for whenever the static layer is open: the GPU marks a moved
                 // cascade this frame, `pending_bits` shows it only later. The gate skips a clean one.
-                let due = service.static_dirty || light.light_type == 0 || atlas.pending_bits[service.face] & STATIC_BIT != 0;
-                if due && service.mode == ShadowFaceMode::InPlace && light.flags & SKIPS_STATIC == 0 {
+                let due = service.static_dirty
+                    || light.light_type == 0
+                    || atlas.pending_bits[service.face] & STATIC_BIT != 0;
+                if due && service.mode == ShadowFaceMode::InPlace && light.flags & SKIPS_STATIC == 0
+                {
                     let tile = light.tiles[service.face % 6];
                     let gate = if service.static_dirty { 0 } else { STATIC_BIT };
-                    jobs.push(Job { face: service.face, gate, tile: [tile.x, tile.y, tile.size] });
+                    jobs.push(Job {
+                        face: service.face,
+                        gate,
+                        tile: [tile.x, tile.y, tile.size],
+                    });
                 }
             }
         }
@@ -459,16 +565,31 @@ impl RenderPass for MeshSetShadowPass {
         }
         // The spread layer has its own matrices and target.
         let mut batches: Vec<(&[Job], &wgpu::Buffer, &wgpu::TextureView)> = Vec::new();
-        if let (Some(job), Some(matrices), Some(view)) = (&spread, atlas.spread_matrices, atlas.spread_back_view) {
+        if let (Some(job), Some(matrices), Some(view)) = (
+            &spread,
+            atlas.spread_matrices.as_ref(),
+            atlas.spread_back_view.as_ref(),
+        ) {
             batches.push((std::slice::from_ref(job), matrices, view));
         }
-        let desired = views.desired_matrices.unwrap_or(views.shadow_matrices);
-        batches.extend(jobs.chunks(FACES).map(|jobs| (jobs, desired, atlas.static_face_view)));
+        let desired = views
+            .desired_matrices
+            .as_ref()
+            .unwrap_or(&views.shadow_matrices);
+        batches.extend(
+            jobs.chunks(FACES)
+                .map(|jobs| (jobs, desired, &atlas.static_face_view)),
+        );
         if batches.is_empty() {
             return Ok(());
         }
-        let held = SCENE.map(|name| ctx.scene_buffers.get(BufferKey::of(name)).map(|handle| handle.buffer.clone()));
-        let [Some(cells), Some(sets), Some(records), Some(draws), Some(sections), Some(vertices), Some(indices)] = held
+        let p = self.io;
+        let held = [
+            p.cells, p.sets, p.records, p.draws, p.sections, p.vertices, p.indices,
+        ]
+        .map(|port| ctx.rows(port).map(|handle| handle.buffer));
+        let [Some(cells), Some(sets), Some(records), Some(draws), Some(sections), Some(vertices), Some(indices)] =
+            held
         else {
             return Ok(());
         };
@@ -494,7 +615,12 @@ impl RenderPass for MeshSetShadowPass {
             for (job, face) in jobs.iter().zip(&mut faces.each) {
                 let share = (job.tile[2] as f32 / FULL_TILE).powi(2).clamp(0.25, 1.0);
                 let triangles = (self.limits.shadow_triangles as f32 * share) as u32;
-                *face = FaceJob { face: job.face as u32, gate: job.gate, triangles, _pad: 0 };
+                *face = FaceJob {
+                    face: job.face as u32,
+                    gate: job.gate,
+                    triangles,
+                    _pad: 0,
+                };
             }
             bytes[..std::mem::size_of::<Faces>()].copy_from_slice(bytemuck::bytes_of(&faces));
         }
@@ -512,18 +638,36 @@ impl RenderPass for MeshSetShadowPass {
             resources.extend(buffers.iter().map(|buffer| buffer.as_entire_binding()));
             self.groups.bind_group(
                 ctx.device,
-                &wgpu::BindGroupDescriptor { label: Some("Mesh Set Casters BG"), layout, entries: &numbered(resources) },
+                &wgpu::BindGroupDescriptor {
+                    label: Some("Mesh Set Casters BG"),
+                    layout,
+                    entries: &numbered(resources),
+                },
             )
         };
         let groups_over = |matrices: &wgpu::Buffer| {
             let list = bind(
                 &self.list_bgl,
                 &[
-                    matrices, &self.dirty.face_dirty, &cells, &sets, &records, &draws, &b.work, &b.kept_cells, &b.kept,
-                    &b.lists, &b.out_draws, &b.out_entries, &self.cuts,
+                    matrices,
+                    &self.dirty.face_dirty,
+                    &cells,
+                    &sets,
+                    &records,
+                    &draws,
+                    &b.work,
+                    &b.kept_cells,
+                    &b.kept,
+                    &b.lists,
+                    &b.out_draws,
+                    &b.out_entries,
+                    &self.cuts,
                 ],
             );
-            let draw = bind(&self.draw_bgl, &[matrices, &sets, &records, &b.out_entries, &sections]);
+            let draw = bind(
+                &self.draw_bgl,
+                &[matrices, &sets, &records, &b.out_entries, &sections],
+            );
             (list, draw)
         };
         let slots = self.slots.buffer(ctx.device, b.entries).clone();
@@ -545,19 +689,61 @@ impl RenderPass for MeshSetShadowPass {
             cmds.clear_buffer(&b.out_draws, 0, None);
             let bound: [(&wgpu::BindGroup, &[u32]); 1] = [(&list, &offset)];
             let args = |cmds: &mut helio_core::CommandRecorder<'_>| {
-                dispatch(cmds, "Mesh Set Casters Args", &self.args, &bound, Groups::Direct(1, 1));
+                dispatch(
+                    cmds,
+                    "Mesh Set Casters Args",
+                    &self.args,
+                    &bound,
+                    Groups::Direct(1, 1),
+                );
                 cmds.copy_buffer_to_buffer(&b.work, 0, &b.dispatch, 0, 32);
             };
             let faces = jobs.len() as u32;
             let over_cells = || Groups::Indirect(&b.dispatch, word::CELLS * 4);
-            dispatch(&mut cmds, "Mesh Set Casters Cells", &self.cells, &bound, Groups::Direct(table.cells.div_ceil(64).min(65_535), faces));
+            dispatch(
+                &mut cmds,
+                "Mesh Set Casters Cells",
+                &self.cells,
+                &bound,
+                Groups::Direct(table.cells.div_ceil(64).min(65_535), faces),
+            );
             args(&mut cmds);
-            dispatch(&mut cmds, "Mesh Set Casters Measure", &self.measure, &bound, over_cells());
-            dispatch(&mut cmds, "Mesh Set Casters Cut", &self.cut, &bound, Groups::Direct(faces, 1));
-            dispatch(&mut cmds, "Mesh Set Casters", &self.instances, &bound, over_cells());
+            dispatch(
+                &mut cmds,
+                "Mesh Set Casters Measure",
+                &self.measure,
+                &bound,
+                over_cells(),
+            );
+            dispatch(
+                &mut cmds,
+                "Mesh Set Casters Cut",
+                &self.cut,
+                &bound,
+                Groups::Direct(faces, 1),
+            );
+            dispatch(
+                &mut cmds,
+                "Mesh Set Casters",
+                &self.instances,
+                &bound,
+                over_cells(),
+            );
             args(&mut cmds);
-            dispatch(&mut cmds, "Mesh Set Casters Ranges", &self.ranges, &bound, Groups::Direct(1, 1));
-            dispatch(&mut cmds, "Mesh Set Casters Entries", &self.entries, &bound, Groups::Indirect(&b.dispatch, word::ENTRIES * 4));
+            dispatch(
+                &mut cmds,
+                "Mesh Set Casters Ranges",
+                &self.ranges,
+                &bound,
+                Groups::Direct(1, 1),
+            );
+            dispatch(
+                &mut cmds,
+                "Mesh Set Casters Entries",
+                &self.entries,
+                &bound,
+                Groups::Indirect(&b.dispatch, word::ENTRIES * 4),
+            );
             let bytes = (word::COUNT * 4) as u64;
             cmds.copy_buffer_to_buffer(&b.work, 0, &self.totals, at as u64 * bytes, bytes);
 
@@ -567,7 +753,10 @@ impl RenderPass for MeshSetShadowPass {
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view,
                     // The atlas pass cleared the tiles, the mesh drawer drew into them.
-                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    }),
                     stencil_ops: None,
                 }),
                 timestamp_writes: None,
@@ -584,10 +773,19 @@ impl RenderPass for MeshSetShadowPass {
                 let [x, y, size] = job.tile.map(|v| v as f32);
                 pass.set_viewport(x, y, size, size, 0.0, 1.0);
                 let first = table.draws * at as u32;
-                helio_mesh_api::multi_draw_indexed_indirect(&mut pass, &b.out_draws, first, table.draws, None);
+                helio_mesh_api::multi_draw_indexed_indirect(
+                    &mut pass,
+                    &b.out_draws,
+                    first,
+                    table.draws,
+                    None,
+                );
             }
         }
-        if !self.counters.copy(ctx.device, &mut cmds, &self.totals, counted, of) {
+        if !self
+            .counters
+            .copy(ctx.device, &mut cmds, &self.totals, counted, of)
+        {
             // What these faces left out would go unseen.
             self.control.invalidate_static();
         }

@@ -8,16 +8,22 @@
 //! dispatch`'s `IndirectDispatchFrameData`.
 //!
 //! The meshes' contract, as [`crate::ObjectBatchFrameData`].
-#[derive(Clone, Copy)]
-pub struct CulledBatchFrameData<'a> {
+use helio_core::graph::ports::{Contract, Value};
+
+/// The frame's culled batch ([`CulledBatchFrameData`]).
+pub const CULLED_BATCH: Contract<Value<CulledBatchFrameData>> =
+    Contract::value("culled_batch", "helio.meshes.culled_batch");
+
+#[derive(Clone)]
+pub struct CulledBatchFrameData {
     /// Per-range packed indirect args for groups with at least one surviving
     /// instance. Unused tail slots have zero `instance_count` for non-count
     /// multi-draw fallbacks.
-    pub indirect: &'a wgpu::Buffer,
+    pub indirect: wgpu::Buffer,
     /// Final surviving instance slots, packed per draw-call group -- index
     /// `instances` (from [`crate::ObjectBatchFrameData`]) through this.
-    pub compacted_indices: &'a wgpu::Buffer,
+    pub compacted_indices: wgpu::Buffer,
     /// The same surviving draws, packed per material key at fixed offsets:
     /// what passes drawing one pipeline per material use.
-    pub segments: crate::DrawSegments<'a>,
+    pub segments: crate::DrawSegments,
 }

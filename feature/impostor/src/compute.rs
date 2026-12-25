@@ -493,6 +493,7 @@ impl ComputeMarch {
         coords: [&wgpu::Buffer; 2],
         sources: &[Source<'_>],
         targets: [&wgpu::TextureView; 8],
+        depth: &wgpu::TextureView,
     ) {
         let device = ctx.device;
         let Some(kit) = self.kit.get() else {
@@ -729,7 +730,7 @@ impl ComputeMarch {
                 (14, whole(&frame.tile_data)),
                 (15, whole(&frame.refs)),
                 (16, whole(&frame.visibility)),
-                (17, wgpu::BindingResource::TextureView(ctx.depth)),
+                (17, wgpu::BindingResource::TextureView(depth)),
                 (20, whole(&held.descs)),
                 (30, whole(&frame.items)),
             ],
@@ -791,7 +792,7 @@ impl ComputeMarch {
             label: Some("Impostor Resolve"),
             color_attachments: &attachments,
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: ctx.depth,
+                view: depth,
                 depth_ops: Some(wgpu::Operations {
                     load: wgpu::LoadOp::Load,
                     store: wgpu::StoreOp::Store,

@@ -33,24 +33,11 @@ async fn create_pass() -> Option<OcclusionCullPass> {
         panic!("occlusion-cull GPU validation error: {error:?}");
     }));
 
-    let hiz_sampler = Arc::new(device.create_sampler(&wgpu::SamplerDescriptor {
-        label: Some("Occlusion Cull Portability Test Hi-Z Sampler"),
-        mag_filter: wgpu::FilterMode::Nearest,
-        min_filter: wgpu::FilterMode::Nearest,
-        mipmap_filter: wgpu::MipmapFilterMode::Nearest,
-        ..Default::default()
-    }));
     let stats = helio_core::FrameStats::new(&device);
 
     // The occurrences through portal chains compile on the same device.
     let _occurrences = helio_pass_occlusion_cull::PortalOccurrencePass::new(&device);
-    Some(OcclusionCullPass::new(
-        &device,
-        hiz_sampler,
-        1280,
-        720,
-        &stats,
-    ))
+    Some(OcclusionCullPass::new(&device, 1280, 720, &stats))
 }
 
 #[test]

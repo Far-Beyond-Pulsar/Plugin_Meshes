@@ -105,6 +105,7 @@ pub use pass::{
 };
 
 pub use graph::{
-    VgHizPass, VgHizSource, VgRasterEarlyPass, VgRasterFrameData, VgRasterLatePass, VgRasterPasses,
-    VgRasterShared, KEY_RASTER, KEY_RASTER_EARLY,
+    raster_columns, VgHizPass, VgHizPorts, VgHizSource, VgRasterColumns, VgRasterEarlyPass,
+    VgRasterEarlyPorts, VgRasterFrameData, VgRasterLatePass, VgRasterLatePorts, VgRasterPasses,
+    VgRasterShared,
 };

@@ -1,6 +1,6 @@
 //! The virtual-geometry chain inside the default deferred graph: the pass set
 //! is added in order when asked for, builds against a real device (pipelines,
-//! storage-capable G-buffer targets, `vg_hiz_late`), and an idle chain
+//! storage-capable G-buffer targets, the late pyramid), and an idle chain
 //! (nothing registered, so nothing VG-active) records nothing and produces no
 //! validation errors. Also checks the classic graph is untouched without it.
 use std::sync::Arc;
@@ -9,8 +9,6 @@ use helio::{
     required_experimental_features, required_wgpu_features, required_wgpu_limits, Camera,
     RendererBuilder, RendererConfig,
 };
-use helio_pass_vg_cull::VgCullEarlyPass;
-use helio_pass_vg_shade::VgShadePass;
 use helio_vg_format::PAGE_BYTES;
 use helio_vg_stream::{pool_size, CardMemory, VgRuntime, VgRuntimeSettings};
 use pulsar_scenedb::gpu::{EngineGpuContext, GpuMirrorHandle, SceneGpuConfig, SceneGpuStore};
@@ -125,15 +123,15 @@ fn the_chain_is_absent_by_default_and_idle_without_assets() {
 
     // Classic graph: no VG pass at all.
     let classic = build(&device, &queue, None);
-    assert!(classic.find_pass::<VgCullEarlyPass>().is_none());
-    assert!(classic.find_pass::<VgShadePass>().is_none());
+    assert!(!classic.graph_members().contains(&"VgCullEarly"));
+    assert!(!classic.graph_members().contains(&"VgShade"));
 
     // Requested: present when the device supports it, absent otherwise.
     let runtime = VgRuntime::new(VgRuntimeSettings::default());
     let renderer = build(&device, &queue, Some(&runtime));
     let supported = helio_pass_vg::virtual_geometry_supported(&device);
-    assert_eq!(renderer.find_pass::<VgCullEarlyPass>().is_some(), supported);
-    assert_eq!(renderer.find_pass::<VgShadePass>().is_some(), supported);
+    assert_eq!(renderer.graph_members().contains(&"VgCullEarly"), supported);
+    assert_eq!(renderer.graph_members().contains(&"VgShade"), supported);
 
     for mut renderer in [classic, renderer] {
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);

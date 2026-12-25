@@ -10,10 +10,10 @@
 //! blended dirt decals showed as flat grey patches over the walls.
 
 use bytemuck::Zeroable;
-use helio_core::{GpuCameraUniforms, PrepareContext, RenderPass, ResourceRegistry};
+use helio_core::StandalonePorts;
+use helio_core::{BufferHandle, GpuCameraUniforms, PrepareContext, RenderPass};
 use helio_mesh_host::StaticObjectComponent;
-use helio_pass_object_batch::scene_join::{BufferHandle, SceneBufferProjection};
-use helio_pass_object_batch::{BatchRun, ObjectBatchPass};
+use helio_pass_object_batch::{BatchInputs, BatchRun, ObjectBatchPass};
 use wgpu::util::DeviceExt;
 
 /// Distinct material graphs, one object each.
@@ -97,17 +97,16 @@ impl Frames {
             row_bytes: 0,
             content_generation,
         };
-        let mut inputs = SceneBufferProjection::empty();
-        inputs.insert(
-            helio_mesh_api::STATIC_OBJECTS.key(),
-            handle(&self.objects, self.placements),
-        );
-        inputs.insert(helio_mats::MATERIALS.key(), handle(&self.materials, 1));
-        inputs.insert(
-            helio_mesh_api::OBJECTS_STRUCTURE.key(),
-            handle(&self.structure, 1),
-        );
-        let registry = ResourceRegistry::empty();
+        let objects = handle(&self.objects, self.placements);
+        let materials = handle(&self.materials, 1);
+        let structure = handle(&self.structure, 1);
+        let inputs = BatchInputs {
+            static_objects: Some(&objects),
+            materials: Some(&materials),
+            structure: Some(&structure),
+            ..BatchInputs::default()
+        };
+        let ports = StandalonePorts::new(pass.ports());
         let camera_data = GpuCameraUniforms::zeroed();
         let mut encoder = self.device.create_command_encoder(&Default::default());
         let run = pass.frame_for_testing(
@@ -118,8 +117,8 @@ impl Frames {
                 camera: &self.camera,
                 camera_data: &camera_data,
                 camera_generation: 0,
-                scene_buffers: &inputs,
-                registry: &registry,
+                scene_signature: 0,
+                ports: ports.read(),
                 resize: false,
                 width: 64,
                 height: 64,
@@ -130,6 +129,7 @@ impl Frames {
                 owns_device: true,
                 uploads: None,
             },
+            &inputs,
             &mut encoder,
         );
         self.queue.submit([encoder.finish()]);
