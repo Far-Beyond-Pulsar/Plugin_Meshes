@@ -12,7 +12,9 @@ use meshes_component::{mesh_cache, mesh_files};
 use crate::document::Document;
 
 /// The files that may stand beside a plant, the source model first: it is what the plant was built from.
-const EXTENSIONS: [&str; 9] = ["gltf", "glb", "fbx", "obj", "usd", "usda", "usdc", "usdz", "mesh"];
+pub(crate) const EXTENSIONS: [&str; 9] = [
+    "gltf", "glb", "fbx", "obj", "usd", "usda", "usdc", "usdz", "mesh",
+];
 
 pub struct Original {
     pub path: PathBuf,
