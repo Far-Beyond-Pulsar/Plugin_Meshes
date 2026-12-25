@@ -9,16 +9,19 @@
 use std::sync::Arc;
 
 use glam::{Mat4, Vec3};
+use helio_core::graph::ports::{Io, PortDecl};
+use helio_core::render_environment::{RenderEnvironment, ENVIRONMENT};
 use helio_core::{
     BlasGeometry, BlasManager, BlasSegment, BufferHandle, GpuCameraUniforms, RenderPass,
-    ResourceKey, SceneBufferProjection, SceneInput, TlasInstanceInput, TlasManager,
+    SceneBufferProjection, SceneInput, TlasInstanceInput, TlasManager,
 };
 use helio_light_api::{
     ForwardLampModel, GpuLight, LightType, LIGHT_ZBINS_COUNT, LIGHT_ZBIN_BINS_OFFSET,
     LIGHT_ZBIN_PREFIX_WORDS,
 };
 use helio_mesh_api::{
-    OccluderAlpha, RayInstance, RayOccluders, MESH_INDICES, MESH_VERTICES, RAY_INSTANCES,
+    OccluderAlpha, OccluderScene, RayInstance, RayOccluderPorts, RayOccluders, MESH_INDICES,
+    MESH_VERTICES, RAY_INSTANCES,
 };
 use helio_pass_transparent::{program_snippets, SurfaceShadows};
 use wgpu::util::DeviceExt;
@@ -74,56 +77,19 @@ struct Probe {
     pipeline: wgpu::ComputePipeline,
     occluders: RayOccluders,
     group: wgpu::BindGroup,
-}
-
-/// Publishes the frame's TLAS and its rows, as the meshes' projection does.
-struct Casters {
-    tlas: TlasManager,
-    _blas: BlasManager,
-    rows: wgpu::Buffer,
-}
-
-impl RenderPass for Casters {
-    fn name(&self) -> &'static str {
-        "Casters"
-    }
-    fn writes(&self) -> &'static [&'static str] {
-        &[helio_core::resource_keys::RENDER_ENVIRONMENT, RAY_INSTANCES]
-    }
-    fn publish<'a>(&self, registry: &mut helio_core::ResourceRegistry<'a>) {
-        // The pass outlives the frame it publishes to.
-        let (tlas, rows): (&'a wgpu::Tlas, &'a wgpu::Buffer) = unsafe {
-            (
-                std::mem::transmute(self.tlas.tlas().unwrap()),
-                std::mem::transmute(&self.rows),
-            )
-        };
-        registry.write(
-            helio_core::resource_keys::render_environment(),
-            helio_core::RenderEnvironment {
-                clear_color: [0.0; 4],
-                ambient_color: [0.0; 3],
-                ambient_intensity: 0.0,
-                tlas: Some(tlas),
-            },
-            "Casters",
-        );
-        registry.write_buffer(ResourceKey::new(RAY_INSTANCES), rows, "Casters");
-    }
-    fn execute(&mut self, _ctx: &mut helio_core::PassContext) -> helio_core::Result<()> {
-        Ok(())
-    }
+    decls: Vec<PortDecl>,
+    io: RayOccluderPorts,
 }
 
 impl RenderPass for Probe {
     fn name(&self) -> &'static str {
         "Probe"
     }
-    fn reads(&self) -> &'static [&'static str] {
-        &[helio_core::resource_keys::RENDER_ENVIRONMENT, RAY_INSTANCES]
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
     fn execute(&mut self, ctx: &mut helio_core::PassContext) -> helio_core::Result<()> {
-        let occluders = self.occluders.bind_group(ctx);
+        let occluders = self.occluders.bind_group(ctx, &self.io);
         let mut cmds = ctx.graphics_cmds();
         let mut pass = cmds.begin_compute_pass(&Default::default());
         pass.set_pipeline(&self.pipeline);
@@ -429,21 +395,33 @@ fn light(
         compilation_options: Default::default(),
         cache: None,
     });
+    let mut io = Io::with_params(Vec::new());
+    let scene = OccluderScene::declare(&mut io);
+    let ports = RayOccluderPorts::declare(&mut io, scene);
     let mut graph = helio_core::RenderGraph::new_with_external_device(device, queue);
-    graph.add_pass(Box::new(Casters {
-        tlas,
-        _blas: blas,
-        rows: init(
-            bytemuck::bytes_of(&<RayInstance as bytemuck::Zeroable>::zeroed()),
-            storage,
-        ),
-    }));
     graph.add_pass(Box::new(Probe {
         pipeline,
         occluders,
         group,
+        decls: io.into_ports(),
+        io: ports,
     }));
     graph.lock(SIDE, SIDE);
+    // The frame's TLAS and its rows, as the meshes' projection gives them.
+    let environment = graph.host(ENVIRONMENT).expect("the probe traces");
+    graph.set_value(
+        environment,
+        RenderEnvironment {
+            tlas: Some(tlas.tlas().unwrap().clone()),
+            ..Default::default()
+        },
+    );
+    let rows = init(
+        bytemuck::bytes_of(&<RayInstance as bytemuck::Zeroable>::zeroed()),
+        storage,
+    );
+    let instances = graph.host(RAY_INSTANCES).expect("the probe traces");
+    graph.set_buffer(instances, &rows);
     let handles = [
         (MESH_VERTICES.key(), &vertices),
         (MESH_INDICES.key(), &indices),

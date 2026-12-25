@@ -69,15 +69,15 @@ pub const DRAW_VERTEX_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBu
     attributes: &DRAW_VERTEX_ATTRIBUTES,
 };
 
-/// The buffer a drawer binds as [`DRAW_VERTEX_LAYOUT`]. With no skin cache no
-/// vertex is looked up, and `slots`, an identity buffer as well, stands in.
+/// The buffer a drawer binds as [`DRAW_VERTEX_LAYOUT`]: `skin_vertices`, the
+/// rows of the drawer's [`crate::MESH_POOL_VERTICES`] port
+/// (`ctx.rows(port).map(|r| &r.buffer)`). With no skin cache no vertex is looked
+/// up, and `slots`, an identity buffer as well, stands in.
 pub fn draw_vertices<'a>(
-    buffers: &'a helio_core::SceneBufferProjection,
+    skin_vertices: Option<&'a wgpu::Buffer>,
     slots: &'a wgpu::Buffer,
 ) -> &'a wgpu::Buffer {
-    buffers
-        .get(crate::MESH_POOL_VERTICES.key())
-        .map_or(slots, |handle| &handle.buffer)
+    skin_vertices.unwrap_or(slots)
 }
 
 /// An identity buffer of `len` numbers, `[0, 1, 2, …]`, for vertex attributes.

@@ -435,6 +435,60 @@ pub struct VgCullInputs<'a> {
     pub instance_count_words: Option<&'a wgpu::Buffer>,
 }
 
+/// [`VgCullInputs`] as a run's inputs pass publishes it on its column
+/// ([`crate::VgRunColumns::inputs`]): the same fields, the buffers held by
+/// value (they are handles).
+#[derive(Clone)]
+pub struct VgCullInputsData {
+    pub instances: wgpu::Buffer,
+    pub objects: wgpu::Buffer,
+    /// [`helio_vg_stream::VgStreamBuffers::as_array`].
+    pub stream: [wgpu::Buffer; 8],
+    /// `[nodes, header, items]` of the run's instance BVH.
+    pub tree: Option<[wgpu::Buffer; 3]>,
+    pub materials: Option<wgpu::Buffer>,
+    pub instance_count: u32,
+    pub demand: VgCullDemand,
+    pub remaps: Option<wgpu::Buffer>,
+    pub composed_objects: Option<wgpu::Buffer>,
+    pub composed_parts: Option<wgpu::Buffer>,
+    pub instance_count_words: Option<wgpu::Buffer>,
+}
+
+impl VgCullInputsData {
+    /// The borrowed form the cull and the raster record with.
+    pub fn as_inputs(&self) -> VgCullInputs<'_> {
+        let [page_pool, residency, nodes, group_refs, asset_headers, asset_bases, asset_quant, feedback] =
+            &self.stream;
+        VgCullInputs {
+            instances: &self.instances,
+            objects: &self.objects,
+            stream: helio_vg_stream::VgStreamBuffers {
+                page_pool,
+                residency,
+                nodes,
+                group_refs,
+                asset_headers,
+                asset_bases,
+                asset_quant,
+                feedback,
+            },
+            tree: self.tree.as_ref().map(|[nodes, header, items]| VgCullTree {
+                nodes,
+                header,
+                items,
+            }),
+            materials: self.materials.as_ref(),
+            instance_count: self.instance_count,
+            demand: self.demand,
+            remaps: self.remaps.as_ref(),
+            composed_objects: self.composed_objects.as_ref(),
+            composed_parts: self.composed_parts.as_ref(),
+            instance_count_words: self.instance_count_words.as_ref(),
+        }
+    }
+}
+
 /// A run's instance BVH as the cull reads it (`helio-pass-vg-bvh`).
 #[derive(Clone, Copy)]
 pub struct VgCullTree<'a> {

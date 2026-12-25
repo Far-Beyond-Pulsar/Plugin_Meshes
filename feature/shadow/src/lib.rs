@@ -10,18 +10,22 @@ mod caster_cull;
 pub mod feature;
 mod transmittance;
 pub use feature::ShadowDrawers;
-pub use transmittance::{TRANSMITTANCE_FORMAT, TRANSMITTANCE_KEY};
+pub use transmittance::TRANSMITTANCE_FORMAT;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use helio_core::graph::ResourceBuilder;
-use helio_core::{PassContext, PrepareContext, RenderPass, Result as HelioResult};
-use helio_light_api::{
-    shadow_atlas_target, shadow_matrices, ShadowAtlasControl, ShadowAtlasFrameData,
-    ShadowDirtyBuffers, ShadowFaceMode, ShadowMatricesFrameData, MAX_SHADOW_FACES,
-    MOVABLE_COUNTS_REGION, SHADOW_ATLAS_TARGET, SHADOW_MATRICES, STATIC_COUNTS_REGION,
-    TRANSMISSIVE_COUNTS_REGION,
+use helio_core::frame_values::COORDINATE_SPACES;
+use helio_core::graph::ports::{Buffer, Contract, Io, Port, PortDecl, Ports, Value};
+use helio_core::{
+    PassContext, PassIo, PortReads, PrepareContext, RenderPass, Result as HelioResult,
 };
+use helio_light_api::{
+    ShadowAtlasControl, ShadowAtlasFrameData, ShadowDirtyBuffers, ShadowFaceMode,
+    ShadowMatricesFrameData, MAX_SHADOW_FACES, MOVABLE_COUNTS_REGION, SHADOW_ATLAS_TARGET,
+    SHADOW_DIRTY, SHADOW_VIEWS, STATIC_COUNTS_REGION, TRANSMISSIVE_COUNTS_REGION,
+};
+use helio_mesh_api::ObjectBatchFrameData;
+use helio_pass_gbuffer::depth_material::DepthMaterialPorts;
 
 const FACE_BUF_STRIDE: u64 = 256;
 const FACE_REGIONS: usize = 3;
@@ -65,8 +69,92 @@ pub fn caster_geometry() -> String {
     .into_owned()
 }
 
+/// The faces the drawer's static caster cull gave a region last frame, in
+/// region order, and the buffer of how many draws each region kept (one `u32`
+/// a face).
+#[derive(Clone, Default)]
+pub struct CasterCullReport(Arc<Mutex<Option<(Vec<usize>, wgpu::Buffer)>>>);
+
+impl CasterCullReport {
+    /// `None` on a device without indirect draw counts, and before the first cull.
+    pub fn last(&self) -> Option<(Vec<usize>, wgpu::Buffer)> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn set(&self, faces: &[usize], counts: &wgpu::Buffer) {
+        let mut last = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match last.as_mut() {
+            Some((held, buffer)) => {
+                held.clear();
+                held.extend_from_slice(faces);
+                if buffer != counts {
+                    *buffer = counts.clone();
+                }
+            }
+            None => *last = Some((faces.to_vec(), counts.clone())),
+        }
+    }
+}
+
+/// The report the mesh shadow drawer offers (`graph.offered(CASTER_CULL)`).
+pub const CASTER_CULL: Contract<Value<CasterCullReport>> =
+    Contract::<Value<CasterCullReport>>::value("mesh_caster_cull", "helio.meshes.caster_cull");
+
+/// The drawer's ports.
+#[derive(Clone, Copy)]
+pub struct MeshShadowPorts {
+    batch: Port<Value<ObjectBatchFrameData>>,
+    views: Port<Value<ShadowMatricesFrameData>>,
+    target: Port<Value<ShadowAtlasFrameData>>,
+    materials: DepthMaterialPorts,
+    /// The material rows the translucent casters are tinted with (the same
+    /// rows [`DepthMaterialPorts`] reads).
+    material_rows: Port<Buffer>,
+    spaces: Port<Buffer>,
+    vertices: Port<Buffer>,
+    indices: Port<Buffer>,
+    pool_vertices: Port<Buffer>,
+    skin: Port<Buffer>,
+    skin_rows: Port<Buffer>,
+    /// The representation rows: absent, no caster has a proxy.
+    representation: Port<Buffer>,
+    caster_cull: Port<Value<CasterCullReport>>,
+}
+
+impl Ports for MeshShadowPorts {
+    fn declare(io: &mut Io) -> Self {
+        // Orders the drawer after the stale-face marking; its buffers are the
+        // shared dirty buffers.
+        io.optional("shadow_dirty", SHADOW_DIRTY);
+        Self {
+            batch: io.read("object_batch", helio_mesh_api::OBJECT_BATCH),
+            views: io.read("shadow_views", SHADOW_VIEWS),
+            target: io.read("shadow_atlas_target", SHADOW_ATLAS_TARGET),
+            materials: DepthMaterialPorts::declare(io),
+            material_rows: io.scene(helio_mats::MATERIALS),
+            spaces: io.host(COORDINATE_SPACES.name, COORDINATE_SPACES),
+            vertices: io.scene(helio_mesh_api::MESH_VERTICES),
+            indices: io.scene(helio_mesh_api::MESH_INDICES),
+            pool_vertices: io.scene(helio_mesh_api::MESH_POOL_VERTICES),
+            skin: io.scene(helio_mesh_api::SKIN_CACHE),
+            skin_rows: io.scene(helio_mesh_api::SKIN_CACHE_ROWS),
+            representation: io.scene(helio_mesh_api::CLASSIC_SUPPRESSED),
+            caster_cull: io.offer("caster_cull_report", CASTER_CULL),
+        }
+    }
+}
+
 /// Draws mesh shadow casters into the lights plugin's shadow atlas targets.
 pub struct MeshShadowDrawer {
+    decls: Vec<PortDecl>,
+    ports: MeshShadowPorts,
+    report: CasterCullReport,
     depth_materials: helio_pass_gbuffer::depth_material::DepthMaterialBindings,
     pipeline: helio_core::shader::DeferredRender,
     transmittance: transmittance::TransmittanceDrawer,
@@ -96,14 +184,6 @@ impl MeshShadowDrawer {
     pub fn with_proxies(mut self, proxies: helio_mesh_api::ShadowProxies) -> Self {
         self.proxies = proxies;
         self
-    }
-
-    /// The faces whose static casters were culled in the last frame, in region
-    /// order, and the buffer of how many draws each kept (one `u32` a face).
-    pub fn last_caster_cull(&self) -> Option<(&[usize], &wgpu::Buffer)> {
-        self.caster_cull
-            .as_ref()
-            .map(caster_cull::CasterCull::regions)
     }
 
     pub fn new(
@@ -230,7 +310,11 @@ impl MeshShadowDrawer {
         let spread_cull =
             supports_multi_draw_count.then(|| caster_cull::CasterCull::new(device, 1));
 
+        let (decls, ports) = MeshShadowPorts::declared(Vec::new());
         Self {
+            decls,
+            ports,
+            report: CasterCullReport::default(),
             depth_materials,
             pipeline,
             transmittance,
@@ -260,34 +344,12 @@ impl RenderPass for MeshShadowDrawer {
         "MeshShadow"
     }
 
-    fn scene_buffers(&self) -> &'static [&'static str] {
-        const LIST: &[&str] = &[
-            helio_mesh_api::MESH_INDICES.name(),
-            helio_mesh_api::MESH_VERTICES.name(),
-            helio_mats::MATERIALS.name(),
-            helio_mesh_api::CLASSIC_SUPPRESSED.name(),
-            helio_mesh_api::SKIN_CACHE_ROWS.name(),
-            helio_mesh_api::SKIN_CACHE.name(),
-            helio_mesh_api::MESH_POOL_VERTICES.name(),
-        ];
-        LIST
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
-    fn declare_resources(&self, builder: &mut ResourceBuilder) {
-        builder.read("object_batch");
-        builder.read(SHADOW_MATRICES);
-        builder.read(SHADOW_ATLAS_TARGET);
-        builder.read_optional("shadow_dirty");
-        builder.read(helio_mats::MATERIAL_TEXTURES);
-    }
-
-    fn render_pass_descriptor<'a>(
-        &'a self,
-        _target: &'a wgpu::TextureView,
-        _depth: &'a wgpu::TextureView,
-        _resources: &'a helio_core::ResourceRegistry<'a>,
-    ) -> Option<wgpu::RenderPassDescriptor<'a>> {
-        None
+    fn offer(&self, ports: &mut PassIo<'_>) {
+        ports.publish(self.ports.caster_cull, self.report.clone());
     }
 
     fn prepare(&mut self, _ctx: &PrepareContext) -> HelioResult<()> {
@@ -320,60 +382,36 @@ impl RenderPass for MeshShadowDrawer {
                     .map_or(0, |cull| cull.proxy_casters);
             stats.add_named(helio_mesh_api::stats::IMPOSTOR_SHADOW_CASTERS, casters);
         }
-        if self.depth_materials.update(ctx) {
+        if self.depth_materials.update(ctx, &self.ports.materials) {
             self.control.notify_textures_changed();
         }
         if self.depth_materials.group.is_none() {
             return Ok(());
         }
-        let Some(atlas) = ctx
-            .registry
-            .get::<ShadowAtlasFrameData<'_>>(shadow_atlas_target())
+        let atlas = ctx.value(self.ports.target);
+        let batch = ctx.value(self.ports.batch);
+        let data = ctx.value(self.ports.views);
+        let Some(residency) = data.residency.as_deref() else {
+            return Ok(());
+        };
+        let spaces = ctx.buffer(self.ports.spaces);
+        let (Some(vertices), Some(indices)) =
+            (ctx.rows(self.ports.vertices), ctx.rows(self.ports.indices))
         else {
-            return Ok(());
-        };
-        let Some(batch) = ctx
-            .registry
-            .get::<helio_mesh_api::ObjectBatchFrameData<'_>>(helio_core::ResourceKey::new(
-                "object_batch",
-            ))
-        else {
-            return Ok(());
-        };
-        let Some(data) = ctx
-            .registry
-            .get::<ShadowMatricesFrameData<'_>>(shadow_matrices())
-        else {
-            return Ok(());
-        };
-        let Some(residency) = data.residency else {
-            return Ok(());
-        };
-        let Some(coords) = ctx
-            .registry
-            .get::<helio_core::CoordinateSpacesFrameData<'_>>(
-                helio_core::resource_keys::coordinate_spaces(),
-            )
-        else {
-            return Ok(());
-        };
-        let Some(vertices) = ctx.scene_buffers.get(helio_mesh_api::MESH_VERTICES.key()) else {
-            return Ok(());
-        };
-        let Some(indices) = ctx.scene_buffers.get(helio_mesh_api::MESH_INDICES.key()) else {
             return Ok(());
         };
 
-        let desired = data.desired_matrices.unwrap_or(data.shadow_matrices);
-        let spread_mat_buf = atlas.spread_matrices.unwrap_or(desired);
-        let skin = ctx.scene_buffers.get(helio_mesh_api::SKIN_CACHE.key());
-        let palette = ctx.scene_buffers.get(helio_mesh_api::SKIN_CACHE_ROWS.key());
+        let desired = data
+            .desired_matrices
+            .as_ref()
+            .unwrap_or(&data.shadow_matrices);
+        let spread_mat_buf = atlas.spread_matrices.as_ref().unwrap_or(desired);
         let key = [
             desired.clone(),
             batch.instances.clone(),
-            coords.coordinate_spaces.clone(),
-            skin.map_or_else(|| batch.instances.clone(), |h| h.buffer.clone()),
-            palette.map_or_else(|| batch.instances.clone(), |h| h.buffer.clone()),
+            spaces.clone(),
+            ctx.buffer(self.ports.skin),
+            ctx.buffer(self.ports.skin_rows),
             data.shadow_matrices.clone(),
             spread_mat_buf.clone(),
         ];
@@ -401,7 +439,7 @@ impl RenderPass for MeshShadowDrawer {
                         },
                         wgpu::BindGroupEntry {
                             binding: 3,
-                            resource: coords.coordinate_spaces.as_entire_binding(),
+                            resource: spaces.as_entire_binding(),
                         },
                         wgpu::BindGroupEntry {
                             binding: 4,
@@ -423,15 +461,13 @@ impl RenderPass for MeshShadowDrawer {
                 })
             };
             self.bg_0 = Some(tiles(desired));
-            self.bg_published = Some(tiles(data.shadow_matrices));
-            self.bg_spread = atlas.spread_matrices.map(tiles);
+            self.bg_published = Some(tiles(&data.shadow_matrices));
+            self.bg_spread = atlas.spread_matrices.as_ref().map(tiles);
             self.bg_0_key = Some(key);
         }
 
         let proxy_drawer = self.proxies.drawer();
-        let representation = ctx
-            .scene_buffers
-            .get(helio_mesh_api::CLASSIC_SUPPRESSED.key());
+        let representation = ctx.rows(self.ports.representation);
         if let Some(cull) = self.caster_cull.as_mut() {
             let state = cull.proxies(proxy_drawer.as_deref().filter(|_| representation.is_some()));
             self.sources_cast = state.switch_pixels > 0.0;
@@ -458,7 +494,7 @@ impl RenderPass for MeshShadowDrawer {
             cull.proxies(proxy_drawer.as_deref().filter(|_| representation.is_some()));
         }
 
-        let selected = atlas.selected;
+        let selected: &[_] = &atlas.selected;
         let serviced = selected.len() as u32;
         if serviced == 0 && atlas.spread.is_none() {
             return Ok(());
@@ -474,7 +510,13 @@ impl RenderPass for MeshShadowDrawer {
                 ),
             )
             .clone();
-        let numbers = helio_mesh_api::draw_vertices(ctx.scene_buffers, &slots).clone();
+        let numbers = helio_mesh_api::draw_vertices(
+            ctx.rows(self.ports.pool_vertices)
+                .map(|handle| handle.buffer)
+                .as_ref(),
+            &slots,
+        )
+        .clone();
         let bg = self.bg_0.as_ref().unwrap();
         // With the static layer closed, a face the GPU has just moved keeps its
         // published matrix (`retire.wgsl`, `STATIC_UNDRAWN`): draw with it.
@@ -572,13 +614,13 @@ impl RenderPass for MeshShadowDrawer {
                 ctx,
                 caster_cull::CullInputs {
                     shadow_matrices: desired,
-                    instances: batch.instances,
-                    coordinate_spaces: coords.coordinate_spaces,
-                    casters: batch.shadow_static_indirect,
-                    batch_counts: batch.draw_counts_gpu,
+                    instances: &batch.instances,
+                    coordinate_spaces: &spaces,
+                    casters: &batch.shadow_static_indirect,
+                    batch_counts: &batch.draw_counts_gpu,
                     face_dirty: &self.dirty_buffers.face_dirty,
                     camera: ctx.camera,
-                    representation: representation.map(|rows| &rows.buffer),
+                    representation: representation.as_ref().map(|rows| &rows.buffer),
                     view_height: ctx.height,
                     min_texels: data.budget.min_caster_texels,
                 },
@@ -594,6 +636,8 @@ impl RenderPass for MeshShadowDrawer {
                 ctx.end_gpu_scope(&mut cmds, "MeshShadow: caster cull");
             }
             self.scratch.cull = order;
+            let (faces, counts) = cull.regions();
+            self.report.set(faces, counts);
         }
 
         // Multi-frame spread slice draw into `atlas.spread_back_view`
@@ -605,8 +649,8 @@ impl RenderPass for MeshShadowDrawer {
             Some(bg_spread),
         ) = (
             atlas.spread,
-            atlas.spread_back_view,
-            atlas.spread_matrices,
+            atlas.spread_back_view.as_ref(),
+            atlas.spread_matrices.as_ref(),
             self.spread_cull.as_mut(),
             self.bg_spread.as_ref(),
         ) {
@@ -617,13 +661,13 @@ impl RenderPass for MeshShadowDrawer {
                 ctx,
                 caster_cull::CullInputs {
                     shadow_matrices: spread_matrices,
-                    instances: batch.instances,
-                    coordinate_spaces: coords.coordinate_spaces,
-                    casters: batch.shadow_static_indirect,
-                    batch_counts: batch.draw_counts_gpu,
+                    instances: &batch.instances,
+                    coordinate_spaces: &spaces,
+                    casters: &batch.shadow_static_indirect,
+                    batch_counts: &batch.draw_counts_gpu,
                     face_dirty: &self.dirty_buffers.face_dirty,
                     camera: ctx.camera,
-                    representation: representation.map(|rows| &rows.buffer),
+                    representation: representation.as_ref().map(|rows| &rows.buffer),
                     view_height: ctx.height,
                     min_texels: data.budget.min_caster_texels,
                 },
@@ -687,7 +731,7 @@ impl RenderPass for MeshShadowDrawer {
                     ),
                     None if spread_job.next == 0 => helio_mesh_api::multi_draw_indexed_indirect(
                         &mut pass,
-                        batch.shadow_static_indirect,
+                        &batch.shadow_static_indirect,
                         0,
                         batch.shadow_static_draws().0,
                         batch.shadow_static_draws().1,
@@ -704,8 +748,8 @@ impl RenderPass for MeshShadowDrawer {
                         &mut pass,
                         &helio_mesh_api::ShadowProxyBuffers {
                             shadow_matrices: spread_matrices,
-                            instances: batch.instances,
-                            coordinate_spaces: coords.coordinate_spaces,
+                            instances: &batch.instances,
+                            coordinate_spaces: &spaces,
                             face: &self.face_idx_buf,
                             visible: lists.visible,
                             args: lists.args,
@@ -722,7 +766,7 @@ impl RenderPass for MeshShadowDrawer {
                             &helio_mesh_api::ShadowProxyBuffers {
                                 shadow_matrices: desired,
                                 instances: &lists.instances,
-                                coordinate_spaces: coords.coordinate_spaces,
+                                coordinate_spaces: &spaces,
                                 face: &self.face_idx_buf,
                                 visible: &lists.visible,
                                 args: &lists.args,
@@ -763,14 +807,14 @@ impl RenderPass for MeshShadowDrawer {
             ctx.begin_gpu_scope(&mut cmds, scope);
             if max_draws > 0 {
                 let view = if is_static {
-                    atlas.static_face_view
+                    &atlas.static_face_view
                 } else {
-                    atlas.dynamic_face_view
+                    &atlas.dynamic_face_view
                 };
                 let indirect = if is_static {
-                    batch.shadow_static_indirect
+                    &batch.shadow_static_indirect
                 } else {
-                    batch.shadow_movable_indirect
+                    &batch.shadow_movable_indirect
                 };
                 let counts_region = if is_static {
                     STATIC_COUNTS_REGION
@@ -875,8 +919,8 @@ impl RenderPass for MeshShadowDrawer {
                         &mut pass,
                         &helio_mesh_api::ShadowProxyBuffers {
                             shadow_matrices: desired,
-                            instances: batch.instances,
-                            coordinate_spaces: coords.coordinate_spaces,
+                            instances: &batch.instances,
+                            coordinate_spaces: &spaces,
                             face: &self.face_idx_buf,
                             visible: lists.visible,
                             args: lists.args,
@@ -907,7 +951,7 @@ impl RenderPass for MeshShadowDrawer {
                             color_attachments: &[],
                             depth_stencil_attachment: Some(
                                 wgpu::RenderPassDepthStencilAttachment {
-                                    view: atlas.static_face_view,
+                                    view: &atlas.static_face_view,
                                     depth_ops: Some(wgpu::Operations {
                                         load: wgpu::LoadOp::Load,
                                         store: wgpu::StoreOp::Store,
@@ -925,7 +969,7 @@ impl RenderPass for MeshShadowDrawer {
                             &helio_mesh_api::ShadowProxyBuffers {
                                 shadow_matrices: desired,
                                 instances: &lists.instances,
-                                coordinate_spaces: coords.coordinate_spaces,
+                                coordinate_spaces: &spaces,
                                 face: &self.face_idx_buf,
                                 visible: &lists.visible,
                                 args: &lists.args,
@@ -949,7 +993,7 @@ impl RenderPass for MeshShadowDrawer {
         if atlas.has_transmissive && serviced > 0 {
             helio_core::cpu_scope!("MeshShadow: transmittance");
             ctx.begin_gpu_scope(&mut cmds, "MeshShadow: transmittance");
-            let materials = ctx.scene_buffers.get(helio_mats::MATERIALS.key());
+            let materials = ctx.rows(self.ports.material_rows);
             for svc in selected {
                 if svc.mode == ShadowFaceMode::Held {
                     continue;
@@ -969,13 +1013,13 @@ impl RenderPass for MeshShadowDrawer {
                     ctx.queue,
                     &mut cmds,
                     atlas.atlas_size,
-                    atlas.transmittance_face_view,
-                    atlas.transmittance_thickness_view,
-                    materials.map(|m| &m.buffer),
+                    &atlas.transmittance_face_view,
+                    atlas.transmittance_thickness_view.as_ref(),
+                    materials.as_ref().map(|m| &m.buffer),
                     face_bg,
                     face_idx_offset(svc.face, svc.static_dirty, true),
-                    atlas.static_array_view,
-                    batch.shadow_transmissive_indirect,
+                    &atlas.static_array_view,
+                    &batch.shadow_transmissive_indirect,
                     if r.flags & 16 == 0 {
                         batch.shadow_transmissive_draws().0
                     } else {

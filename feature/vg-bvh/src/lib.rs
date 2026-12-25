@@ -30,29 +30,31 @@
 //! the run's combined box is no longer than [`BvhConfig::batch_cell_extent`]
 //! on any axis, so a city block of bolts costs one node, not hundreds.
 //!
-//! # Buffer contract (what `helio-pass-vg-cull` consumes)
+//! # Columns
 //!
-//! Inputs, by [`BufferKey`] from the scene projection:
-//! * [`keys::INSTANCES`] = `"vg_instances"`: `array<GpuVgInstance>`; a row is in
-//!   the tree iff `flags & INST_ENABLED` and its `object_row` is a live
-//!   `static_objects` row with finite bounds.
-//! * `"static_objects"`: `array<StaticObjectRow>`.
-//! * `"scene_objects_structure"` (optional): rebuild vs refit discriminator.
+//! Inputs are the meshes' scene columns (`VG_INSTANCE_ROWS`, `STATIC_OBJECTS`,
+//! `OBJECTS_STRUCTURE`, the last optional: rebuild vs refit discriminator). A
+//! row is in the tree iff `flags & INST_ENABLED` and its `object_row` is a
+//! live `static_objects` row with finite bounds.
 //!
-//! Outputs, published to the graph registry as buffers (declared writes of this
-//! pass, so consumers order after it):
-//! * [`keys::NODES`] = `"vg_gcbvh_nodes"`: `array<VgBvhNode>` (32 B).
-//! * [`keys::HEADER`] = `"vg_gcbvh_header"`: `VgBvhHeader` (128 B) incl. indirect args.
-//! * [`keys::ITEMS`]  = `"vg_gcbvh_items"`: `array<u32>`, leaf item -> `vg_instances` row.
+//! Outputs are the direct run's tree columns ([`tree_contracts`]), which
+//! `helio-pass-vg-cull` reads: the nodes (`array<VgBvhNode>`, 32 B), the
+//! header (`VgBvhHeader`, 128 B, with indirect args) and the items
+//! (`array<u32>`, leaf item -> `vg_instances` row).
 //!
 //! Node and header layout: `shaders/vg_bvh_nodes.wgsl` ([`NODES_WGSL`]).
 
 use std::num::NonZeroU64;
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
-use helio_core::{CommandRecorder, PassContext, PrepareContext, RenderPass, Result as HelioResult};
-use helio_vg_format::GpuVgInstance;
-use pulsar_scenedb::gpu::BufferKey;
+use helio_core::graph::ports::{Buffer, Contract, Io, Layout, Port, PortDecl, Ports, Value};
+use helio_core::{
+    CommandRecorder, PassContext, PassIo, PortReads, PrepareContext, RenderPass,
+    Result as HelioResult,
+};
+use helio_vg_format::{GpuVgInstance, VgRun, VgRunTree};
 use wgpu::util::DeviceExt;
 
 pub mod gpu_types;
@@ -64,22 +66,99 @@ pub const NODES_WGSL: &str = include_str!("../shaders/vg_bvh_nodes.wgsl");
 /// WGSL of the build/refit kernels (needs [`NODES_WGSL`] prepended).
 pub const BUILD_WGSL: &str = include_str!("../shaders/vg_bvh_build.wgsl");
 
-/// Names of the buffers this pass reads and publishes.
-pub mod keys {
-    /// Input: `array<GpuVgInstance>` (scene buffer).
-    pub const INSTANCES: &str = helio_mesh_api::VG_INSTANCE_ROWS.name();
-    /// Input: the scene join's object rows (scene buffer).
-    pub const STATIC_OBJECTS: &str = helio_mesh_api::STATIC_OBJECTS.name();
-    /// Input: the scene join's structure marker, as in `helio-pass-object-batch`.
-    pub const STRUCTURE: &str = helio_mesh_api::OBJECTS_STRUCTURE.name();
-    /// Input: the scene join's moved-slot list (see crate docs).
-    pub const MOVED: &str = helio_mesh_api::OBJECTS_MOVED.name();
-    /// Output: `array<VgBvhNode>`.
-    pub const NODES: &str = helio_vg_format::VgRun::DIRECT.tree().nodes;
-    /// Output: `VgBvhHeader`.
-    pub const HEADER: &str = helio_vg_format::VgRun::DIRECT.tree().header;
-    /// Output: `array<u32>`, leaf item -> `vg_instances` row.
-    pub const ITEMS: &str = helio_vg_format::VgRun::DIRECT.tree().items;
+/// The columns of a run's instance BVH.
+#[derive(Clone, Copy)]
+pub struct VgTreeContracts {
+    /// `array<VgBvhNode>`.
+    pub nodes: Contract<Buffer>,
+    /// `VgBvhHeader`.
+    pub header: Contract<Buffer>,
+    /// `array<u32>`, leaf item -> instance row.
+    pub items: Contract<Buffer>,
+}
+
+/// The columns of `tree` (a run's [`VgRun::tree`]).
+pub const fn tree_contracts(tree: VgRunTree) -> VgTreeContracts {
+    VgTreeContracts {
+        nodes: Contract::buffer(
+            tree.nodes,
+            Layout {
+                id: "helio.vg.bvh_node",
+                stride: std::mem::size_of::<GpuBvhNode>() as u64,
+            },
+        ),
+        header: Contract::buffer(
+            tree.header,
+            Layout {
+                id: "helio.vg.bvh_header",
+                stride: std::mem::size_of::<GpuBvhHeader>() as u64,
+            },
+        ),
+        items: Contract::buffer(
+            tree.items,
+            Layout {
+                id: "helio.u32",
+                stride: 4,
+            },
+        ),
+    }
+}
+
+/// What a host reads of the pass while the graph owns it (diagnostics).
+#[derive(Clone, Default)]
+pub struct VgBvhHandle(Arc<HandleState>);
+
+#[derive(Default)]
+struct HandleState {
+    mode: AtomicU8,
+    scratch_bytes: AtomicU64,
+}
+
+impl VgBvhHandle {
+    /// What the last prepared frame decided.
+    pub fn mode(&self) -> BvhMode {
+        match self.0.mode.load(Ordering::Relaxed) {
+            1 => BvhMode::Refit,
+            2 => BvhMode::Rebuild,
+            _ => BvhMode::Skip,
+        }
+    }
+
+    /// Bytes of every buffer sized by instance capacity.
+    pub fn scratch_bytes(&self) -> u64 {
+        self.0.scratch_bytes.load(Ordering::Relaxed)
+    }
+}
+
+/// The direct run's [`VgBvhHandle`], offered by the graph.
+pub const VG_BVH: Contract<Value<VgBvhHandle>> =
+    Contract::<Value<VgBvhHandle>>::value("vg_bvh_status", "helio.vg.bvh_status");
+
+/// The ports of [`VgBvhPass`].
+#[derive(Clone, Copy)]
+pub struct VgBvhPorts {
+    instances: Port<Buffer>,
+    objects: Port<Buffer>,
+    structure: Port<Buffer>,
+    nodes: Port<Buffer>,
+    header: Port<Buffer>,
+    items: Port<Buffer>,
+    handle: Port<Value<VgBvhHandle>>,
+}
+
+impl Ports for VgBvhPorts {
+    fn declare(io: &mut Io) -> Self {
+        let tree = const { tree_contracts(VgRun::DIRECT.tree()) };
+        Self {
+            instances: io.scene(helio_mesh_api::VG_INSTANCE_ROWS),
+            objects: io.scene(helio_mesh_api::STATIC_OBJECTS),
+            structure: io.scene(helio_mesh_api::OBJECTS_STRUCTURE),
+            nodes: io.publish("nodes", tree.nodes),
+            header: io.publish("header", tree.header),
+            items: io.publish("items", tree.items),
+            handle: io.offer("status", VG_BVH),
+        }
+    }
 }
 
 const WG: u32 = 256;
@@ -382,6 +461,9 @@ struct Inputs {
 }
 
 pub struct VgBvhPass {
+    decls: Vec<PortDecl>,
+    ports: VgBvhPorts,
+    handle: VgBvhHandle,
     cfg: BvhConfig,
     bgls: Vec<wgpu::BindGroupLayout>,
     pipelines: Vec<helio_core::shader::DeferredCompute>,
@@ -494,7 +576,11 @@ impl VgBvhPass {
                 | wgpu::BufferUsages::COPY_DST,
         });
 
+        let (decls, ports) = VgBvhPorts::declared(Vec::new());
         Self {
+            decls,
+            ports,
+            handle: VgBvhHandle::default(),
             cfg,
             bgls,
             pipelines,
@@ -894,50 +980,43 @@ impl RenderPass for VgBvhPass {
         "VgBvh"
     }
 
-    fn render_pass_descriptor<'a>(
-        &'a self,
-        _target: &'a wgpu::TextureView,
-        _depth: &'a wgpu::TextureView,
-        _resources: &'a helio_core::ResourceRegistry<'a>,
-    ) -> Option<wgpu::RenderPassDescriptor<'a>> {
-        None // Compute only.
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
-    fn declare_resources(&self, builder: &mut helio_core::graph::ResourceBuilder) {
-        builder.write_buffer(keys::NODES);
-        builder.write_buffer(keys::HEADER);
-        builder.write_buffer(keys::ITEMS);
+    fn offer(&self, io: &mut PassIo) {
+        io.publish(self.ports.handle, self.handle.clone());
     }
 
-    fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
-        // SAFETY: the buffers are owned by this pass, which the graph keeps
-        // alive across frames; `publish(&self, ..)` cannot express that to the
-        // borrow checker (same reasoning as `helio-pass-object-batch`).
-        let nodes: &'a wgpu::Buffer = unsafe { std::mem::transmute(&self.scratch.nodes) };
-        let header: &'a wgpu::Buffer = unsafe { std::mem::transmute(&self.header) };
-        let items: &'a wgpu::Buffer = unsafe { std::mem::transmute(&self.scratch.idx_a) };
-        frame.write_buffer(helio_core::ResourceKey::new(keys::NODES), nodes, "VgBvh");
-        frame.write_buffer(helio_core::ResourceKey::new(keys::HEADER), header, "VgBvh");
-        frame.write_buffer(helio_core::ResourceKey::new(keys::ITEMS), items, "VgBvh");
+    fn publish(&self, io: &mut PassIo) {
+        io.publish_buffer(self.ports.nodes, &self.scratch.nodes);
+        io.publish_buffer(self.ports.header, &self.header);
+        io.publish_buffer(self.ports.items, &self.scratch.idx_a);
     }
 
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
-        let instances = ctx.scene_buffers.get(BufferKey::of(keys::INSTANCES));
-        let objects = ctx.scene_buffers.get(BufferKey::of(keys::STATIC_OBJECTS));
-        let (Some(instances), Some(objects)) = (instances, objects) else {
+        let (Some(instances), Some(objects)) = (
+            ctx.rows(self.ports.instances),
+            ctx.rows(self.ports.objects),
+        ) else {
             self.mode = BvhMode::Skip;
+            self.handle.0.mode.store(BvhMode::Skip as u8, Ordering::Relaxed);
             return Ok(());
         };
         let inputs = Inputs {
             instances: (instances.epoch, instances.content_generation),
             objects: (objects.epoch, objects.content_generation),
             structure: ctx
-                .scene_buffers
-                .get(BufferKey::of(keys::STRUCTURE))
+                .rows(self.ports.structure)
                 .map(|h| (h.epoch, h.content_generation)),
             rows: (instances.buffer.size() / INSTANCE_BYTES) as u32,
         };
         let mode = self.plan(ctx.device, &instances.buffer, &objects.buffer, inputs);
+        self.handle.0.mode.store(mode as u8, Ordering::Relaxed);
+        self.handle
+            .0
+            .scratch_bytes
+            .store(self.scratch_bytes(), Ordering::Relaxed);
         if mode != BvhMode::Skip {
             ctx.write_buffer(&self.cfg_uniform, 0, bytemuck::bytes_of(&self.cfg_gpu()));
         }

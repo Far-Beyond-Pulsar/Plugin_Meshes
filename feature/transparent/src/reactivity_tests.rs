@@ -1,4 +1,5 @@
 use super::*;
+use helio_core::StandalonePorts;
 
 #[test]
 fn graph_routed_coverage_is_attached_and_cleared_without_draws() {
@@ -66,21 +67,25 @@ fn graph_routed_coverage_is_attached_and_cleared_without_draws() {
             );
             // The pass opens its layers itself (`execute`), cleared even in a
             // frame with nothing to draw; the graph opens no pass for it.
-            let resources = helio_core::ResourceRegistry::empty();
+            let ports = StandalonePorts::new(pass.ports());
+            let descriptor_context = DescriptorContext {
+                target: &accumulation_view,
+                ports: ports.read(),
+            };
             let mut storage = helio_core::RenderFrameStorage::new();
             assert!(pass
-                .render_pass_descriptor_with_storage(
-                    &accumulation_view,
-                    &depth_view,
-                    &resources,
-                    &mut storage,
-                )
+                .render_pass_descriptor(&descriptor_context, &mut storage)
                 .is_none());
             let targets = LayerTargets {
                 accumulation: accumulation_view.clone(),
                 transmittance: revealage_view.clone(),
                 refraction: refraction_view.clone(),
-                reactive: pass.reactive_mask.then(|| coverage_view.clone()),
+                reactive: pass.reactive_mask.then(|| {
+                    (
+                        coverage_view.clone(),
+                        wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    )
+                }),
             };
             let attachments = targets.attachments();
             let descriptor = TransparentPass::layers_descriptor(&attachments, &depth_view, None);
@@ -200,6 +205,7 @@ fn the_suns_shadow_maps_are_asked_for_only_after_a_frame_that_drew() {
             mapped_at_creation: false,
         });
         let camera_data: helio_core::GpuCameraUniforms = bytemuck::Zeroable::zeroed();
+        let ports = StandalonePorts::new(pass.ports());
         let context = helio_core::PrepareContext {
             device: &device,
             queue: &queue,
@@ -207,8 +213,8 @@ fn the_suns_shadow_maps_are_asked_for_only_after_a_frame_that_drew() {
             camera: &camera,
             camera_data: &camera_data,
             camera_generation: 0,
-            scene_buffers: &helio_core::SceneBufferProjection::empty(),
-            registry: &helio_core::ResourceRegistry::empty(),
+            scene_signature: 0,
+            ports: ports.read(),
             resize: false,
             width: 8,
             height: 8,
@@ -221,9 +227,8 @@ fn the_suns_shadow_maps_are_asked_for_only_after_a_frame_that_drew() {
         };
         for drew in [false, true, false] {
             pass.drew_layers = drew;
-            let mut demands = helio_core::FrameDemands::default();
-            pass.declare_frame_demands(&context, &mut demands);
-            assert_eq!(demands.contains(helio_light_api::SUN_SHADOW_MAPS), drew);
+            let demanded = ports.demands(|demands| pass.declare_frame_demands(&context, demands));
+            assert_eq!(demanded.contains(&"sun_shadow_maps"), drew);
         }
     });
 }
@@ -270,9 +275,8 @@ fn the_glass_back_faces_exist_only_while_asked_for() {
                 });
             assert!(pass.glass_back.is_none(), "nothing before glass is seen");
             assert!(
-                !pass.writes().iter().any(|name| name.contains("glass_back")),
-                "the graph allocates no back faces: {:?}",
-                pass.writes()
+                !pass.ports().iter().any(|p| p.column.contains("glass_back")),
+                "the graph allocates no back faces"
             );
             pass.glass_back_for(&device, [64, 32]);
             let back = pass.glass_back.as_ref().expect("made");

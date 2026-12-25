@@ -40,17 +40,24 @@ impl Feature for InstanceSetsFeature {
                 |build| {
                     // Another view's draws of the sets would need its own lists: the main view's only.
                     let link = build.env.setting::<MeshSetLink>().cloned();
-                    let Some(link) = link.filter(|_| helio_frame_api::view::view_of(build.env).is_primary()) else {
+                    let Some(link) =
+                        link.filter(|_| helio_frame_api::view::view_of(build.env).is_primary())
+                    else {
                         return Ok(());
                     };
                     let run = build.env.shared(MeshSetRun::default).clone();
-                    let (early, late, source) = crate::cull::passes(build.env.device, link, run.clone());
+                    let (early, late, source) =
+                        crate::cull::passes(build.env.device, link, run.clone());
                     run.offer_late(Box::new(late));
-                    build.env.shared(ClassicSources::default).offer("mesh instance sets", source);
+                    build
+                        .env
+                        .shared(ClassicSources::default)
+                        .offer("mesh instance sets", source);
                     build.graph.add_pass(Box::new(early));
                     Ok(())
                 },
             )
+            .with_ports::<crate::cull::MeshSetCullPorts>()
             .before_phase(Phase::GBuffer, CULL_ORDER),
         );
 
@@ -61,17 +68,27 @@ impl Feature for InstanceSetsFeature {
                 "Passes: Scene Prep",
                 "Draws the scene's mesh instance sets into the lights' shadow atlas.",
                 |build| {
-                    let Some(link) = build.env.setting::<MeshSetLink>().cloned() else { return Ok(()) };
-                    let Some(dirty) = build.env.shared_existing::<ShadowDirtyBuffers>().cloned() else { return Ok(()) };
+                    let Some(link) = build.env.setting::<MeshSetLink>().cloned() else {
+                        return Ok(());
+                    };
+                    let Some(dirty) = build.env.shared_existing::<ShadowDirtyBuffers>().cloned()
+                    else {
+                        return Ok(());
+                    };
                     let control = build.env.shared(ShadowAtlasControl::default).clone();
-                    let pass = crate::shadow::MeshSetShadowPass::new(build.env.device, link, dirty, control);
+                    let pass = crate::shadow::MeshSetShadowPass::new(
+                        build.env.device,
+                        link,
+                        dirty,
+                        control,
+                    );
                     build.graph.add_pass(Box::new(pass));
                     Ok(())
                 },
             )
+            .with_ports::<crate::shadow::MeshSetShadowPorts>()
             .once_per_frame()
             .drawer(Phase::ShadowCasters, SHADOW_ORDER),
         );
     }
 }
-

@@ -79,6 +79,10 @@ mod snippets;
 #[cfg(feature = "gpu")]
 pub mod stats;
 pub mod vg_cost;
+#[cfg(feature = "gpu")]
+mod vg_columns;
+#[cfg(feature = "gpu")]
+pub use vg_columns::{vg_run_instances, VgRunInstances};
 
 pub use asset_types::{MeshUpload, PackedVertex, SectionedMeshUpload, SkinVertex};
 #[cfg(feature = "gpu")]
@@ -91,7 +95,7 @@ pub use crown_sky::{
     CROWN_SKY_SNIPPET,
 };
 #[cfg(feature = "gpu")]
-pub use culled_batch_frame_data::CulledBatchFrameData;
+pub use culled_batch_frame_data::{CulledBatchFrameData, CULLED_BATCH};
 #[cfg(feature = "gpu")]
 pub use draw::*;
 #[cfg(feature = "gpu")]
@@ -141,7 +145,7 @@ pub use instance_sets::{
 #[cfg(feature = "gpu")]
 pub use mesh_outline::{MeshOutline, OUTLINE_BANDS};
 #[cfg(feature = "gpu")]
-pub use object_batch_frame_data::{IndirectDispatchArgs, ObjectBatchFrameData};
+pub use object_batch_frame_data::{IndirectDispatchArgs, ObjectBatchFrameData, OBJECT_BATCH};
 #[cfg(feature = "gpu")]
 pub use owned_composed::{
     OwnedComposedRow, OwnedPlacement, OWNED_COMPOSED, OWNED_COMPOSED_PARTS, OWNED_COMPOSED_SNIPPET,
@@ -158,7 +162,9 @@ pub use owned_geometry::{
 #[cfg(feature = "gpu")]
 pub use portal_occurrence_frame_data::{PortalOccurrenceFrameData, PORTAL_OCCURRENCES};
 #[cfg(feature = "gpu")]
-pub use ray_occluders::{OccluderAlpha, RayOccluders, RAY_OCCLUDER_SNIPPETS};
+pub use ray_occluders::{
+    OccluderAlpha, OccluderScene, RayOccluderPorts, RayOccluders, RAY_OCCLUDER_SNIPPETS,
+};
 #[cfg(feature = "gpu")]
 pub use representation::{
     dissolve_level, dissolve_mask, impostor_switch_width, impostor_takes, ImpostorSwitch,

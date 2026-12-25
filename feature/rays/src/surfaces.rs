@@ -27,14 +27,15 @@
 use std::sync::Arc;
 
 use helio_core::gpu_cache::BindGroupSlot;
-use helio_core::{PassContext, PrepareContext, RenderPass, ResourceKey, Result as HelioResult};
+use helio_core::graph::ports::{Io, Opt, PortDecl, Value};
+use helio_core::{PassContext, PortReads, PrepareContext, RenderPass, Result as HelioResult};
 use helio_frame_api::rays::stream::{Answers, Stream, SurfaceDetail, TracerId};
 use helio_mats::compute::{
     MaterialDispatch, MaterialKernel, MaterialKernels, MaterialPoints, MaterialPrograms,
 };
 use helio_mats::{MaterialTextureBindings, SharedTemplateRegistry};
 
-use crate::{storage, StreamBindings};
+use crate::{storage, MeshPorts, StreamBindings};
 
 /// The meshes' hit program (`shaders/mesh_hit_surface.wgsl`): a template's
 /// surface function and a graph are composed after it.
@@ -346,11 +347,12 @@ impl MeshHitSurfaces {
 /// The meshes' surface passes of one nearest-hit stream in the graph
 /// (after every tracer traced it, `stream::trace`).
 pub struct MeshHitSurfacePass {
-    stream: Stream,
+    decls: Vec<PortDecl>,
+    mesh: MeshPorts,
+    transforms: Opt<helio_core::graph::ports::Buffer>,
+    programs: Opt<Value<helio_mats::MaterialPrograms>>,
     surfaces: MeshHitSurfaces,
     name: &'static str,
-    reads: &'static [&'static str],
-    writes: &'static [&'static str],
     /// The stream's answers, where it is exact ([`Self::exact`]).
     answers: Option<Arc<Answers>>,
     /// This frame's [`Unevaluated`].
@@ -359,22 +361,19 @@ pub struct MeshHitSurfacePass {
 
 impl MeshHitSurfacePass {
     pub fn new(stream: Stream, surfaces: MeshHitSurfaces) -> Self {
-        let reads = helio_frame_api::static_names(&[
-            stream.header,
-            stream.rays,
-            stream.hits,
-            helio_mesh_api::RAY_INSTANCES,
+        let mut io = Io::default();
+        let mesh = MeshPorts::declare(&mut io, &stream);
+        let transforms = io.host_maybe(
+            "ray_instance_transforms",
             helio_mesh_api::RAY_INSTANCE_TRANSFORMS,
-            helio_mesh_api::RAY_PROXY_VERTICES,
-            helio_mesh_api::RAY_PROXY_INDICES,
-            helio_mesh_api::RAY_SKINNED_VERTICES,
-            helio_mats::MATERIAL_TEXTURES,
-        ]);
+        );
+        let programs = io.payload(helio_mesh_api::RAY_PROGRAMS);
         Self {
+            decls: io.into_ports(),
+            mesh,
+            transforms,
+            programs,
             name: helio_frame_api::static_name(&format!("MeshHitSurfaces {}", stream.name)),
-            reads,
-            writes: helio_frame_api::static_names(&stream.surfaces.into_iter().collect::<Vec<_>>()),
-            stream,
             surfaces,
             answers: None,
             unevaluated: None,
@@ -396,21 +395,8 @@ impl RenderPass for MeshHitSurfacePass {
         self.name
     }
 
-    fn reads(&self) -> &'static [&'static str] {
-        self.reads
-    }
-
-    fn writes(&self) -> &'static [&'static str] {
-        self.writes
-    }
-
-    fn scene_buffers(&self) -> &'static [&'static str] {
-        const LIST: &[&str] = &[
-            helio_mesh_api::MESH_VERTICES.name(),
-            helio_mesh_api::MESH_INDICES.name(),
-            helio_mats::MATERIALS.name(),
-        ];
-        LIST
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn diagnostics(&self) -> Option<String> {
@@ -425,7 +411,7 @@ impl RenderPass for MeshHitSurfacePass {
         self.surfaces.write_frame(ctx.frame_num, |buffer, bytes| {
             ctx.write_buffer(buffer, 0, bytes)
         });
-        let programs = ctx.scene_buffers.payload(&helio_mesh_api::RAY_PROGRAMS);
+        let programs = ctx.ports.try_value(self.programs);
         let unevaluated =
             self.surfaces
                 .set_programs(ctx.device, programs.as_deref(), |buffer, offset, bytes| {
@@ -441,32 +427,32 @@ impl RenderPass for MeshHitSurfacePass {
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
-        let binding = |name: &str| ctx.registry.buffer_binding(name);
-        let (Some(header), Some(rays), Some(hits)) = (
-            binding(self.stream.header),
-            binding(self.stream.rays),
-            binding(self.stream.hits),
-        ) else {
+        let mesh = &self.mesh;
+        let Some(stream) = mesh.stream_buffers(ctx) else {
             return Ok(());
         };
-        let surfaces = self.stream.surfaces.and_then(binding);
-        let buffer = |name: &'static str| ctx.registry.get::<&wgpu::Buffer>(ResourceKey::new(name));
-        let pool = |key: helio_core::BufferKey| ctx.scene_buffers.get(key).map(|h| &h.buffer);
+        let instances = ctx.try_buffer(mesh.instances);
+        let transforms = ctx.try_buffer(self.transforms);
+        let vertices = ctx.rows(mesh.vertices);
+        let indices = ctx.rows(mesh.indices);
+        let proxies = ctx
+            .try_buffer(mesh.proxy_vertices)
+            .zip(ctx.try_buffer(mesh.proxy_indices));
+        let skinned = ctx.try_buffer(mesh.skinned_vertices);
         let scene = match (
-            buffer(helio_mesh_api::RAY_INSTANCES),
-            buffer(helio_mesh_api::RAY_INSTANCE_TRANSFORMS),
-            pool(helio_mesh_api::MESH_VERTICES.key()),
-            pool(helio_mesh_api::MESH_INDICES.key()),
+            instances.as_ref(),
+            transforms.as_ref(),
+            vertices.as_ref(),
+            indices.as_ref(),
         ) {
             (Some(instances), Some(transforms), Some(vertices), Some(indices)) => {
                 Some(MeshHitScene {
                     instances,
                     transforms,
-                    vertices,
-                    indices,
-                    proxies: buffer(helio_mesh_api::RAY_PROXY_VERTICES)
-                        .zip(buffer(helio_mesh_api::RAY_PROXY_INDICES)),
-                    skinned: buffer(helio_mesh_api::RAY_SKINNED_VERTICES),
+                    vertices: &vertices.buffer,
+                    indices: &indices.buffer,
+                    proxies: proxies.as_ref().map(|(v, i)| (v, i)),
+                    skinned: skinned.as_ref(),
                 })
             }
             _ => None,
@@ -476,10 +462,14 @@ impl RenderPass for MeshHitSurfacePass {
                 answers.short();
             }
         }
-        let materials = pool(helio_mats::MATERIALS.key()).zip(
-            ctx.registry
-                .get::<MaterialTextureBindings<'_>>(helio_mats::material_textures()),
-        );
+        let material_rows = ctx.rows(mesh.materials);
+        let table = ctx.try_value(mesh.material_table);
+        let views = table.as_ref().map(|table| table.view_refs());
+        let textures = table
+            .as_ref()
+            .zip(views.as_ref())
+            .map(|(table, views)| table.bindings(views));
+        let materials = material_rows.as_ref().map(|m| &m.buffer).zip(textures);
         if let Some(stats) = ctx.stats() {
             let (pending, failed) = self.surfaces.programs.compile_states();
             stats.add_named(
@@ -501,12 +491,7 @@ impl RenderPass for MeshHitSurfacePass {
         self.surfaces.record(
             ctx.device,
             &mut cmds,
-            StreamBindings {
-                header,
-                rays,
-                hits,
-                surfaces,
-            },
+            stream.bindings(),
             scene,
             materials,
         );

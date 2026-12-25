@@ -43,17 +43,20 @@ pub mod selection;
 use bytemuck::{Pod, Zeroable};
 
 pub mod depth_material;
+mod ports;
 use helio_mats::radiant::RadiantShaderKey;
 use helio_mesh_api::{
-    multi_draw_indexed_indirect, CulledBatchFrameData, DrawSlots, ObjectBatchFrameData,
-    DRAW_SLOT_LAYOUT, DRAW_VERTEX_LAYOUT,
+    multi_draw_indexed_indirect, DrawSlots, DRAW_SLOT_LAYOUT, DRAW_VERTEX_LAYOUT,
 };
+use ports::GBufferIo;
+pub use ports::{GBufferDrawPorts, BATCH, CLASSIC, OCCURRENCES};
 
 /// Debug mode id of the wireframe view (needs `POLYGON_MODE_LINE`).
 const WIREFRAME_DEBUG_MODE: u32 = 40;
-use helio_core::graph::{ResourceBuilder, ResourceSize};
+use helio_core::graph::ports::PortDecl;
+use helio_core::graph::DescriptorContext;
 use helio_core::{
-    DebugViewDescriptor, PassContext, PrepareContext, RenderPass, Result as HelioResult,
+    DebugViewDescriptor, PassContext, PortReads, PrepareContext, RenderPass, Result as HelioResult,
 };
 
 // ── Uniform types ─────────────────────────────────────────────────────────────
@@ -78,6 +81,8 @@ pub struct GBufferGlobals {
 // ── Pass struct ───────────────────────────────────────────────────────────────
 
 pub struct GBufferPass {
+    decls: Vec<PortDecl>,
+    io: GBufferIo,
     /// What the pass is for: shading the G-buffer, or the texture feedback pass
     /// that re-draws it at a reduced resolution to measure which mip each
     /// texture is read at ([`Self::feedback`], `helio_mats::feedback`).
@@ -136,9 +141,6 @@ pub struct GBufferPass {
     globals_buf: wgpu::Buffer,
     /// Debug visualisation mode forwarded to the GBuffer shader (0 = off).
     pub debug_mode: u32,
-    /// Bound for baked lighting's lightmap regions while no bake publishes
-    /// them (one region with no lightmap).
-    no_lightmap_regions: wgpu::Buffer,
     /// Whether the graph requested baked lighting's lightmap UV as the
     /// G-buffer's surface payload (`LIGHTMAP_PAYLOAD` in gbuffer.wgsl).
     lightmap_payload: bool,
@@ -146,8 +148,6 @@ pub struct GBufferPass {
     impostor_switch: helio_mesh_api::ImpostorSwitch,
     /// Offered instances may carry a dissolve level ([`Self::classic_sources`]).
     row_dissolve: bool,
-    /// Zeroed sentinel storage for scenes without skeletal assets.
-    fallback_skeletal_storage: wgpu::Buffer,
     /// What the material bind group holds without the materials plugin's
     /// texture table or material rows (default grey PBR), made on first use.
     stand_in: Option<helio_mats::MaterialStandIn>,
@@ -256,6 +256,7 @@ impl GBufferPass {
             ],
             immediate_size: 0,
         });
+        (self.decls, self.io) = ports::declare(self.role, OCCURRENCES);
         self.occurrences = Some(Occurrences {
             layout,
             pipeline_layout,
@@ -268,6 +269,7 @@ impl GBufferPass {
     /// Draws the instances of the sources offered to `sources` (`helio_mesh_api::ClassicSources`)
     /// with the same program and pipelines as the batch, after it, into the open G-buffer.
     pub fn classic_sources(mut self, sources: helio_mesh_api::ClassicSources) -> Self {
+        (self.decls, self.io) = ports::declare(self.role, CLASSIC);
         self.classic = Some(sources);
         self
     }
@@ -457,22 +459,11 @@ impl GBufferPass {
             immediate_size: 0,
         });
 
-        // Zeroed: one region with no lightmap.
-        let no_lightmap_regions = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("No lightmap regions"),
-            size: std::mem::size_of::<helio_bake_api::LightmapRegion>() as u64,
-            usage: wgpu::BufferUsages::STORAGE,
-            mapped_at_creation: false,
-        });
-
-        let fallback_skeletal_storage = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Empty skeletal storage"),
-            size: 64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let (decls, io) = ports::declare(role, BATCH);
 
         Self {
+            decls,
+            io,
             role,
             draw_slots: DrawSlots::default(),
             timing_query: None,
@@ -503,11 +494,9 @@ impl GBufferPass {
             groups_1: Default::default(),
             globals_buf,
             debug_mode: 0,
-            no_lightmap_regions,
             lightmap_payload: false,
             impostor_switch: Default::default(),
             row_dissolve: false,
-            fallback_skeletal_storage,
             stand_in: None,
         }
     }
@@ -531,20 +520,6 @@ impl GBufferPass {
 }
 
 impl RenderPass for GBufferPass {
-    fn scene_buffers(&self) -> &'static [&'static str] {
-        const LIST: &[&str] = &[
-            helio_mesh_api::MESH_INDICES.name(),
-            helio_mesh_api::MESH_VERTICES.name(),
-            helio_mats::MATERIALS.name(),
-            helio_light_api::SCENE_LIGHTS.name(),
-            helio_mesh_api::SKIN_CACHE_ROWS.name(),
-            helio_mesh_api::SKIN_CACHE.name(),
-            helio_mesh_api::MESH_POOL_VERTICES.name(),
-            helio_mesh_api::MESH_CUT_AWAY.name(),
-        ];
-        LIST
-    }
-
     /// The material variants on the screen, before the graph is.
     fn prewarm(&mut self, device: &wgpu::Device, drawing: &dyn RenderPass) {
         let Some(drawing) = drawing.as_any().downcast_ref::<Self>() else {
@@ -590,122 +565,23 @@ impl RenderPass for GBufferPass {
         occurrences.live
     }
 
-    fn declare_resources(&self, builder: &mut ResourceBuilder) {
-        if self.classic.is_some() {
-            // The opener's G-buffer (and, for the feedback pass, the finished frame's depth),
-            // loaded: the sources draw into what the batch drew.
-            builder.read(helio_frame_api::gbuffer::GROUP);
-            if self.role == helio_mats::ProgramRole::Feedback {
-                builder.read(helio_frame_api::gbuffer::DEPTH);
-            }
-            return;
-        }
-        builder.read("object_batch");
-        if self.role == helio_mats::ProgramRole::Feedback {
-            // The complete frame: the pass draws after the G-buffer phase's
-            // drawers, into no target of its own (it attaches the frame's
-            // depth, read-only, and samples it).
-            builder.read(helio_frame_api::gbuffer::GROUP);
-            builder.read(helio_frame_api::gbuffer::DEPTH);
-            if self.occurrences.is_some() {
-                builder.read(helio_mesh_api::PORTAL_OCCURRENCES);
-                builder.read(helio_portal_api::PORTAL_MASK);
-            } else {
-                builder.read("culled_batch");
-            }
-            return;
-        }
-        if self.occurrences.is_some() {
-            // The opener's G-buffer, loaded (a second writer would allocate a
-            // second set), the occurrences and the aperture mask.
-            builder.read(helio_frame_api::gbuffer::GROUP);
-            builder.read(helio_mesh_api::PORTAL_OCCURRENCES);
-            builder.read(helio_portal_api::PORTAL_MASK);
-            return;
-        }
-        builder.read("culled_batch");
-        // The 4 bundled G-buffer targets consumed together downstream as one
-        // `Tracked<GBufferViews>` (see `publish_group` below) — declared as a
-        // single named group so the generic allocator combines them itself,
-        // rather than as 4 independent `write_color_raw` calls. See
-        // `docs/helio_3_0_spec.md` §5.
-        builder.write_group(
-            helio_frame_api::gbuffer::GROUP,
-            helio_frame_api::gbuffer::GROUP_MEMBERS,
-            ResourceSize::MatchSurface,
-        );
-        builder.with_group_extra_usage(
-            helio_frame_api::gbuffer::GROUP,
-            wgpu::TextureUsages::STORAGE_BINDING,
-        );
-        // The remaining 4 G-buffer targets are each read independently
-        // downstream (no bundling) — plain single-view declarations.
-        builder.write_color_raw(
-            helio_frame_api::gbuffer::SURFACE,
-            helio_frame_api::gbuffer::SURFACE_FORMAT.to_wgpu(),
-            ResourceSize::MatchSurface,
-        );
-        builder.write_color_raw(
-            helio_frame_api::gbuffer::SSS,
-            helio_frame_api::gbuffer::SSS_FORMAT.to_wgpu(),
-            ResourceSize::MatchSurface,
-        );
-        // `gbuffer_sss`, `gbuffer_extra` and `gbuffer_velocity` are also written
-        // by storage texture when virtual geometry shades its pixels
-        // (`helio-pass-vg-shade`). Not `gbuffer_surface`: Rg16Float is not a
-        // storage format (the VG depth pass writes it as an attachment).
-        builder.with_extra_usage(wgpu::TextureUsages::STORAGE_BINDING);
-        builder.write_color_raw(
-            helio_frame_api::gbuffer::EXTRA,
-            helio_frame_api::gbuffer::EXTRA_FORMAT.to_wgpu(),
-            ResourceSize::MatchSurface,
-        );
-        builder.with_extra_usage(wgpu::TextureUsages::STORAGE_BINDING);
-        builder.write_color_raw(
-            helio_frame_api::gbuffer::VELOCITY,
-            // XY remain pixel motion. Z is the FP16 view-depth residual and W=2
-            // marks a valid correction for precise ray-query receiver origins.
-            wgpu::TextureFormat::Rgba16Float,
-            ResourceSize::MatchSurface,
-        );
-        builder.with_extra_usage(wgpu::TextureUsages::STORAGE_BINDING);
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
-    fn publish<'a>(&self, _frame: &mut helio_core::ResourceRegistry<'a>) {}
-
-    fn publish_group<'a>(
-        &self,
-        group_name: &'static str,
-        views: &[&'a wgpu::TextureView],
-        frame: &mut helio_core::ResourceRegistry<'a>,
-    ) {
-        // Turns the generically-resolved "gbuffer" write_group into the
-        // stable bundled contract downstream passes (DeferredLight, SSAO,
-        // SSR, VirtualGeometry, …) read as `frame.gbuffer`. Order matches
-        // the `write_group` call in `declare_resources` above.
-        if group_name == helio_frame_api::gbuffer::GROUP {
-            if let [albedo, normal, orm, emissive] = *views {
-                frame.write(
-                    helio_core::ResourceKey::new(helio_frame_api::gbuffer::GROUP),
-                    helio_core::ViewGroup::<4> {
-                        views: [albedo, normal, orm, emissive],
-                    },
-                    "GBufferPass",
-                );
-            }
-        }
-    }
-
-    fn render_pass_descriptor_with_storage<'a>(
+    fn render_pass_descriptor<'a>(
         &'a self,
-        _target: &'a wgpu::TextureView,
-        depth: &'a wgpu::TextureView,
-        resources: &'a helio_core::ResourceRegistry<'a>,
+        ctx: &DescriptorContext<'a>,
         storage: &'a mut helio_core::RenderFrameStorage,
     ) -> Option<wgpu::RenderPassDescriptor<'a>> {
-        if self.role == helio_mats::ProgramRole::Feedback {
-            // A render the pass does not run in opens no render pass at all.
-            if helio_mats::feedback::skips(resources) {
+        let io = &self.io;
+        let Some(targets) = io.targets else {
+            // The feedback pass. A render it does not run in opens no render
+            // pass at all.
+            if helio_mats::feedback::skips(
+                ctx.ports.texture(io.depth),
+                ctx.ports.try_value(io.table).as_deref(),
+            ) {
                 return None;
             }
             // No target: the frame's depth, read-only (the pass samples it as
@@ -719,134 +595,49 @@ impl RenderPass for GBufferPass {
                     "GBuffer Feedback"
                 }),
                 color_attachments: &[],
-                depth_stencil_attachment: Some(helio_mats::feedback::depth_attachment(depth)),
+                depth_stencil_attachment: Some(helio_mats::feedback::depth_attachment(
+                    ctx.ports.view(io.depth),
+                )),
                 timestamp_writes: None,
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-        }
-        let gbuffer = resources.read::<helio_core::ViewGroup<'_, 4>>(
-            helio_core::ResourceKey::new(helio_frame_api::gbuffer::GROUP),
-            "GBuffer",
-        )?;
-        let surface = resources.read(
-            helio_core::ResourceKey::new(helio_frame_api::gbuffer::SURFACE),
-            "GBuffer",
-        )?;
-        let sss_target = resources.read(
-            helio_core::ResourceKey::new(helio_frame_api::gbuffer::SSS),
-            "GBuffer",
-        )?;
-        let extra_target = resources.read(
-            helio_core::ResourceKey::new(helio_frame_api::gbuffer::EXTRA),
-            "GBuffer",
-        )?;
-        let velocity_target = resources.read(
-            helio_core::ResourceKey::new(helio_frame_api::gbuffer::VELOCITY),
-            "GBuffer",
-        )?;
-        // The occurrences draw into the G-buffer the phase's opener cleared
-        // (and its depth, cleared behind the openings by the portals' mask).
-        let loads = self.occurrences.is_some() || self.classic.is_some();
-        let open = |clear: wgpu::Color| {
-            if loads {
-                wgpu::LoadOp::Load
-            } else {
-                wgpu::LoadOp::Clear(clear)
-            }
         };
+        // The first drawer of a frame clears; the rest (occurrences, offered
+        // instances) draw over what it left.
         let color_attachments: &'a [Option<wgpu::RenderPassColorAttachment<'a>>] = storage
-            .retain_boxed_slice(Box::new([
-                Some(wgpu::RenderPassColorAttachment {
-                    view: gbuffer.views[0],
-                    resolve_target: None,
-                    depth_slice: None,
-                    ops: wgpu::Operations {
-                        load: open(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                }),
-                Some(wgpu::RenderPassColorAttachment {
-                    view: gbuffer.views[1],
-                    resolve_target: None,
-                    depth_slice: None,
-                    ops: wgpu::Operations {
-                        load: open(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                }),
-                Some(wgpu::RenderPassColorAttachment {
-                    view: gbuffer.views[2],
-                    resolve_target: None,
-                    depth_slice: None,
-                    ops: wgpu::Operations {
-                        load: open(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                }),
-                Some(wgpu::RenderPassColorAttachment {
-                    view: gbuffer.views[3],
-                    resolve_target: None,
-                    depth_slice: None,
-                    ops: wgpu::Operations {
-                        load: open(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                }),
-                Some(wgpu::RenderPassColorAttachment {
-                    view: surface,
-                    resolve_target: None,
-                    depth_slice: None,
-                    ops: wgpu::Operations {
-                        load: open(helio_frame_api::gbuffer::SURFACE_CLEAR),
-                        store: wgpu::StoreOp::Store,
-                    },
-                }),
-                Some(wgpu::RenderPassColorAttachment {
-                    view: sss_target,
-                    resolve_target: None,
-                    depth_slice: None,
-                    ops: wgpu::Operations {
-                        load: open(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                }),
-                Some(wgpu::RenderPassColorAttachment {
-                    view: extra_target,
-                    resolve_target: None,
-                    depth_slice: None,
-                    ops: wgpu::Operations {
-                        load: open(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                }),
-                Some(wgpu::RenderPassColorAttachment {
-                    view: velocity_target,
-                    resolve_target: None,
-                    depth_slice: None,
-                    ops: wgpu::Operations {
-                        load: open(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                }),
-            ]));
+            .retain_boxed_slice(
+                targets
+                    .ports()
+                    .into_iter()
+                    .zip(helio_frame_api::gbuffer::TARGET_CLEARS)
+                    .map(|(port, clear)| {
+                        Some(wgpu::RenderPassColorAttachment {
+                            view: ctx.ports.view(port),
+                            resolve_target: None,
+                            depth_slice: None,
+                            ops: wgpu::Operations {
+                                load: ctx.load_op(port, clear),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })
+                    })
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice(),
+            );
         Some(wgpu::RenderPassDescriptor {
             label: Some(if self.classic.is_some() {
                 "GBuffer Classic Sources"
-            } else if loads {
+            } else if self.occurrences.is_some() {
                 "GBuffer Portal Occurrences"
             } else {
                 "GBuffer"
             }),
             color_attachments,
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: depth,
+                view: ctx.ports.view(io.depth),
                 depth_ops: Some(wgpu::Operations {
-                    load: if loads {
-                        wgpu::LoadOp::Load
-                    } else {
-                        wgpu::LoadOp::Clear(helio_core::depth::CLEAR)
-                    },
+                    load: ctx.load_op(io.depth, helio_core::depth::CLEAR),
                     store: wgpu::StoreOp::Store,
                 }),
                 stencil_ops: None,
@@ -902,34 +693,24 @@ impl RenderPass for GBufferPass {
             self.uv_grid_uploaded = true;
             self.uv_grid_pixels = Vec::new();
         }
-        // Read per-scene values from the frame registry so the GBuffer globals match
-        // what the renderer configured (ambient light).
-        let (ambient_color, ambient_intensity) = if let Some(ref environment) = ctx
-            .registry
-            .get::<helio_core::RenderEnvironment>(helio_core::resource_keys::render_environment())
-            .as_ref()
-        {
-            (
-                [
-                    environment.ambient_color[0],
-                    environment.ambient_color[1],
-                    environment.ambient_color[2],
-                    1.0,
-                ],
-                environment.ambient_intensity,
-            )
-        } else {
-            // Fallback for headless / test usage without a full renderer.
-            ([0.1, 0.1, 0.15, 1.0], 0.1)
-        };
+        // Per-scene values, so the GBuffer globals match what the renderer
+        // configured (ambient light).
+        let environment = ctx.ports.value(self.io.environment);
+        let ambient_color = [
+            environment.ambient_color[0],
+            environment.ambient_color[1],
+            environment.ambient_color[2],
+            1.0,
+        ];
+        let ambient_intensity = environment.ambient_intensity;
 
         // Upload per-frame globals (O(1) — fixed-size struct).
         let globals = GBufferGlobals {
             frame: ctx.frame_num as u32,
             delta_time: ctx.delta_time,
             light_count: ctx
-                .scene_buffers
-                .get(helio_light_api::SCENE_LIGHTS.key())
+                .ports
+                .rows(self.io.lights)
                 .map_or(0, |lights| lights.row_capacity()),
             ambient_intensity,
             ambient_color,
@@ -966,49 +747,34 @@ impl RenderPass for GBufferPass {
         };
         for round in 0..rounds {
             let source = self.classic.is_some().then(|| &lists[round]);
-            let batch =
-                ctx.registry
-                    .get::<crate::ObjectBatchFrameData<'_>>(helio_core::ResourceKey::new(
-                        "object_batch",
-                    ));
-            if source.is_none() && batch.is_none() {
-                return Ok(());
-            }
+            let batch = self.io.batch.map(|port| ctx.value(port));
             // What to draw: the culled instances, or their occurrences through
             // the portal chains (with the chains' group).
             let (instances_buffer, compacted_indices, indirect, segments, occurrence_group) =
                 if let Some(list) = source {
                     let segments = helio_mesh_api::DrawSegments {
-                        indirect: &list.indirect,
+                        indirect: list.indirect.clone(),
                         counts: None,
-                        segments: &list.segments,
-                        table: &list.indirect,
+                        segments: list.segments.clone(),
+                        table: list.indirect.clone(),
                     };
                     (
-                        &list.instances,
-                        &list.visible,
-                        &list.indirect,
+                        list.instances.clone(),
+                        list.visible.clone(),
+                        list.indirect.clone(),
                         segments,
                         None,
                     )
-                } else if let Some(occurrences) = self.occurrences.as_mut() {
-                    let Some(found) = ctx
-                        .registry
-                        .get::<helio_mesh_api::PortalOccurrenceFrameData<'_>>(
-                            helio_core::ResourceKey::new(helio_mesh_api::PORTAL_OCCURRENCES),
-                        )
+                } else if let (Some(occurrences), Some(ports)) =
+                    (self.occurrences.as_mut(), self.io.occurrences)
+                {
+                    let (Some(found), Some(mask)) =
+                        (ctx.try_value(ports.found), ctx.try_view(ports.mask))
                     else {
                         return Ok(());
                     };
-                    let (Some(chains), Some(stages), Some(mask)) = (
-                        ctx.registry.buffer_binding(helio_portal_api::PORTAL_CHAINS),
-                        ctx.registry.buffer_binding(helio_portal_api::PORTAL_STAGES),
-                        ctx.registry.texture_view(helio_core::ResourceKey::new(
-                            helio_portal_api::PORTAL_MASK,
-                        )),
-                    ) else {
-                        return Ok(());
-                    };
+                    let chains = ctx.buffer(ports.chains);
+                    let stages = ctx.buffer(ports.stages);
                     let group = occurrences
                         .group
                         .get_or_create(
@@ -1031,34 +797,34 @@ impl RenderPass for GBufferPass {
                                     },
                                     wgpu::BindGroupEntry {
                                         binding: 3,
-                                        resource: wgpu::BindingResource::TextureView(mask),
+                                        resource: wgpu::BindingResource::TextureView(&mask),
                                     },
                                 ],
                             },
                         )
                         .clone();
                     (
-                        batch.expect("the batch").instances,
-                        found.instances,
-                        found.indirect,
-                        found.segments,
+                        batch.as_ref().expect("the batch").instances.clone(),
+                        found.instances.clone(),
+                        found.indirect.clone(),
+                        found.segments.clone(),
                         Some(group),
                     )
                 } else {
-                    let Some(culled) = ctx.registry.get::<crate::CulledBatchFrameData<'_>>(
-                        helio_core::ResourceKey::new("culled_batch"),
-                    ) else {
+                    let Some(culled) = self.io.culled.map(|port| ctx.value(port)) else {
                         return Ok(());
                     };
                     (
-                        batch.expect("the batch").instances,
-                        culled.compacted_indices,
-                        culled.indirect,
-                        culled.segments,
+                        batch.as_ref().expect("the batch").instances.clone(),
+                        culled.compacted_indices.clone(),
+                        culled.indirect.clone(),
+                        culled.segments.clone(),
                         None,
                     )
                 };
-            let (max_draws, draw_count) = batch.map_or((0, None), |batch| batch.all_draws());
+            let (max_draws, draw_count) = batch
+                .as_deref()
+                .map_or((0, None), |batch| batch.all_draws());
             if max_draws == 0 && source.is_none() {
                 return Ok(());
             }
@@ -1069,22 +835,19 @@ impl RenderPass for GBufferPass {
             let stand_in = self
                 .stand_in
                 .get_or_insert_with(|| helio_mats::MaterialStandIn::new(&ctx.device, ctx.queue));
-            let material_textures = ctx
-                .registry
-                .get::<helio_mats::MaterialTextureBindings<'_>>(helio_mats::material_textures())
-                .unwrap_or_else(|| stand_in.textures());
+            let table = ctx.try_value(self.io.table);
             if self.role == helio_mats::ProgramRole::Feedback
-                && helio_mats::feedback::skips(ctx.registry)
+                && helio_mats::feedback::skips(
+                    ctx.texture(self.io.depth).as_ref(),
+                    table.as_deref(),
+                )
             {
                 // Not a render the feedback pass runs in (its cadence, off, or a
                 // multiview frame).
                 return Ok(());
             }
-            let Some(vertices_handle) = ctx.scene_buffers.get(helio_mesh_api::MESH_VERTICES.key())
-            else {
-                return Ok(());
-            };
-            let Some(indices_handle) = ctx.scene_buffers.get(helio_mesh_api::MESH_INDICES.key())
+            let (Some(vertices_handle), Some(indices_handle)) =
+                (ctx.rows(self.io.vertices), ctx.rows(self.io.indices))
             else {
                 return Ok(());
             };
@@ -1092,37 +855,15 @@ impl RenderPass for GBufferPass {
             let indices = &indices_handle.buffer;
 
             // Rebuild bind group 0 when camera or instances buffers change (GrowableBuffer realloc).
-            let coord_spaces = ctx
-                .registry
-                .get::<helio_core::CoordinateSpacesFrameData<'_>>(
-                    helio_core::resource_keys::coordinate_spaces(),
-                );
-            let coordinate_spaces_buf = coord_spaces
-                .map(|c| c.coordinate_spaces)
-                .unwrap_or(ctx.camera);
-            let coordinate_spaces_prev_buf = coord_spaces
-                .map(|c| c.coordinate_spaces_prev)
-                .unwrap_or(ctx.camera);
-            let skin_handle = ctx.scene_buffers.get(helio_mesh_api::SKIN_CACHE.key());
-            let palette_handle = ctx.scene_buffers.get(helio_mesh_api::SKIN_CACHE_ROWS.key());
-            let skin_buf = skin_handle
-                .map(|handle| &handle.buffer)
-                .unwrap_or(&self.fallback_skeletal_storage);
-            let palette_buf = palette_handle
-                .map(|handle| &handle.buffer)
-                .unwrap_or(&self.fallback_skeletal_storage);
+            let coordinate_spaces_buf = ctx.buffer(self.io.spaces);
+            let coordinate_spaces_prev_buf = ctx.buffer(self.io.spaces_prev);
+            let skin_buf = ctx.buffer(self.io.skin);
+            let palette_buf = ctx.buffer(self.io.skin_rows);
             // The mesh instances' cut-away boxes; zeroes (nothing cut)
             // while no mesh has published one.
-            let cut_away_buf = ctx
-                .scene_buffers
-                .get(helio_mesh_api::MESH_CUT_AWAY.key())
-                .map(|handle| &handle.buffer)
-                .unwrap_or(&self.fallback_skeletal_storage);
+            let cut_away_buf = ctx.buffer(self.io.cut_away);
             // Baked lighting's lightmap regions, while a bake publishes them.
-            let lightmap_regions = ctx
-                .registry
-                .buffer_binding(helio_bake_api::LIGHTMAP_REGIONS)
-                .unwrap_or(&self.no_lightmap_regions);
+            let lightmap_regions = ctx.buffer(self.io.lightmap);
             let key = [
                 ctx.camera.clone(),
                 instances_buffer.clone(),
@@ -1186,28 +927,34 @@ impl RenderPass for GBufferPass {
                 self.bind_group_0_key = Some(key);
             }
 
-            // Material rows are SceneDB component data.  The pass resolves the
-            // component column by key; it must not consume a renderer-owned
-            // material table hidden inside ResourceRegistry.
-            let materials_handle = ctx.scene_buffers.get(helio_mats::MATERIALS.key());
+            // Material rows are SceneDB component data.
+            let materials_handle = ctx.rows(self.io.materials);
             let materials_buf = materials_handle
-                .map(|handle| &handle.buffer)
-                .unwrap_or(stand_in.rows());
-            let materials_epoch = materials_handle.map(|handle| handle.epoch).unwrap_or(0);
+                .as_ref()
+                .map_or(stand_in.rows(), |handle| &handle.buffer);
+            let materials_epoch = materials_handle.as_ref().map_or(0, |handle| handle.epoch);
 
             // Rebuild bind group 1 when material textures version changes (or the
             // frame depth the feedback pass samples is another view).
             let feedback = self.role == helio_mats::ProgramRole::Feedback;
-            let bound = (
-                material_textures.version,
-                materials_epoch,
-                feedback.then(|| ctx.depth.clone()),
+            let depth_view = feedback.then(|| ctx.view(self.io.depth));
+            let (version, feedback_origin) = table.as_deref().map_or_else(
+                || {
+                    let textures = stand_in.textures();
+                    (textures.version, textures.feedback_origin)
+                },
+                |table| (table.version, table.feedback_origin),
             );
-            let cached = self.groups_1.get((bound.0, bound.1), &bound.2);
+            let cached = self.groups_1.get((version, materials_epoch), &depth_view);
             if let Some(group) = cached {
                 self.bind_group_1 = Some(group);
             } else {
                 log::debug!("GBuffer: rebuilding bind group 1 (material textures version changed)");
+                let views = table.as_deref().map(|table| table.view_refs());
+                let material_textures = match (table.as_deref(), views.as_deref()) {
+                    (Some(table), Some(views)) => table.bindings(views),
+                    _ => stand_in.textures(),
+                };
                 let mut entries = vec![
                     wgpu::BindGroupEntry {
                         binding: 0,
@@ -1226,14 +973,14 @@ impl RenderPass for GBufferPass {
                     material_textures.entries,
                     material_textures.graph_textures,
                 );
-                if feedback {
+                if let Some(depth_view) = depth_view.as_ref() {
                     // The demand buffer and the guard's inputs: only the feedback
                     // pass records.
                     self.material_binding.append_feedback_bind_group_entries(
                         &mut entries,
                         2,
                         &material_textures,
-                        ctx.depth,
+                        depth_view,
                     );
                 }
                 let group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1242,7 +989,7 @@ impl RenderPass for GBufferPass {
                     entries: &entries,
                 });
                 self.groups_1
-                    .insert((bound.0, bound.1), bound.2, group.clone());
+                    .insert((version, materials_epoch), depth_view, group.clone());
                 self.bind_group_1 = Some(group);
             }
 
@@ -1251,7 +998,8 @@ impl RenderPass for GBufferPass {
                 .draw_slots
                 .buffer(&ctx.device, DrawSlots::len_of(compacted_indices.size(), 4))
                 .clone();
-            let numbers = helio_mesh_api::draw_vertices(ctx.scene_buffers, &slots).clone();
+            let pool_vertices = ctx.rows(self.io.pool_vertices).map(|handle| handle.buffer);
+            let numbers = helio_mesh_api::draw_vertices(pool_vertices.as_ref(), &slots).clone();
 
             let mut pass = ctx.render_cmds().unwrap();
             pass.set_bind_group(0, self.bind_group_0.as_ref().unwrap(), &[]);
@@ -1263,7 +1011,7 @@ impl RenderPass for GBufferPass {
                     self.feedback_layout,
                     ctx.width,
                     ctx.height,
-                    material_textures.feedback_origin,
+                    feedback_origin,
                 );
                 pass.set_viewport(x, y, width, height, 0.0, 1.0);
             } else {
@@ -1289,10 +1037,10 @@ impl RenderPass for GBufferPass {
                 };
                 if let Some(pipeline) = self.drawable_pipeline(&ctx.device, key) {
                     pass.set_pipeline(pipeline);
-                    multi_draw_indexed_indirect(&mut pass, indirect, 0, max_draws, draw_count);
+                    multi_draw_indexed_indirect(&mut pass, &indirect, 0, max_draws, draw_count);
                     if feedback {
                         helio_mats::feedback::note_drawn_at(
-                            ctx.registry,
+                            table.as_deref(),
                             self.feedback_layout.divisor,
                         );
                     }
@@ -1311,7 +1059,7 @@ impl RenderPass for GBufferPass {
                         segments.draw(&mut pass, index);
                         if feedback {
                             helio_mats::feedback::note_drawn_at(
-                                ctx.registry,
+                                table.as_deref(),
                                 self.feedback_layout.divisor,
                             );
                         }
@@ -1381,15 +1129,6 @@ impl RenderPass for GBufferPass {
             },
         ];
         VIEWS
-    }
-
-    fn reads(&self) -> &'static [&'static str] {
-        &[
-            helio_mats::MATERIAL_TEXTURES,
-            helio_core::resource_keys::RENDER_ENVIRONMENT,
-            "object_batch",
-            "culled_batch",
-        ]
     }
 }
 

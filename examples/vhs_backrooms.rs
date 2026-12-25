@@ -1280,8 +1280,8 @@ impl AppState {
                 0.0, 0.0,
             ],
         ];
-        if let Some(pass) = renderer.find_pass_mut::<helio_pass_postprocess::PostProcessPass>() {
-            pass.set_custom_params(&vhs_params);
+        if let Some(control) = renderer.offered(helio_pass_postprocess::CONTROL) {
+            control.set_custom_params(&vhs_params);
         }
     }
 

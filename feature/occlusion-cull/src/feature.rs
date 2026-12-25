@@ -2,14 +2,12 @@
 //! frame's visibility slot: the dispatch arguments before it, the frustum
 //! and occlusion test against it after.
 
-use std::sync::Arc;
-
-use helio_feature_api::{missing, pass_node, Feature, FeatureRegistrar};
+use helio_feature_api::{pass_node, Feature, FeatureRegistrar};
 use helio_frame_api::{FrameNode, Slot};
 use helio_pass_hiz::HiZBuildPass;
-use helio_pass_indirect_dispatch::IndirectDispatchPass;
+use helio_pass_indirect_dispatch::{IndirectDispatchPass, IndirectDispatchPorts};
 
-use crate::{OcclusionCullPass, PortalOccurrencePass};
+use crate::{OcclusionCullPass, OcclusionPorts, PortalOccurrencePass, PortalOccurrencePorts};
 
 /// The meshes' culling nodes ([`crate`]).
 pub struct MeshCulling;
@@ -47,6 +45,7 @@ impl Feature for MeshCulling {
                     Ok(())
                 },
             )
+            .with_ports::<IndirectDispatchPorts>()
             .in_slot(Slot::Visibility, -10),
         );
 
@@ -58,17 +57,12 @@ impl Feature for MeshCulling {
                 "Frustum and Hi-Z occlusion culling of the object batch.",
                 |build| {
                     let (iw, ih) = build.env.internal_size();
-                    let sampler = build
-                        .graph
-                        .find_pass::<HiZBuildPass>()
-                        .map(|hiz| Arc::clone(&hiz.hiz_sampler))
-                        .ok_or_else(|| missing("Occlusion Cull", "Hi-Z Build"))?;
-                    let pass =
-                        OcclusionCullPass::new(build.env.device, sampler, iw, ih, build.env.stats);
+                    let pass = OcclusionCullPass::new(build.env.device, iw, ih, build.env.stats);
                     build.graph.add_pass(Box::new(pass));
                     Ok(())
                 },
             )
+            .with_ports::<OcclusionPorts>()
             .in_slot(Slot::Visibility, 10),
         );
 
@@ -85,6 +79,7 @@ impl Feature for MeshCulling {
                     Ok(())
                 },
             )
+            .with_ports::<PortalOccurrencePorts>()
             .in_slot(Slot::Visibility, 20),
         );
     }

@@ -10,9 +10,9 @@ use std::sync::Arc;
 use helio_feature_api::{pass_node, Feature, FeatureRegistrar};
 use helio_frame_api::{FrameNode, Phase};
 use helio_light_api::{LightDirtyFlags, ShadowAtlasControl, ShadowDirtyBuffers};
-use helio_pass_shadow_dirty::ShadowDirtyPass;
+use helio_pass_shadow_dirty::{ShadowDirtyPass, ShadowDirtyPorts};
 
-use crate::MeshShadowDrawer;
+use crate::{MeshShadowDrawer, MeshShadowPorts};
 
 /// Meshes in the shadow atlas ([`crate`]).
 pub struct ShadowDrawers;
@@ -59,6 +59,7 @@ impl Feature for ShadowDrawers {
                     Ok(())
                 },
             )
+            .with_ports::<ShadowDirtyPorts>()
             .once_per_frame()
             .before_phase(Phase::ShadowCasters, 0),
         );
@@ -90,6 +91,7 @@ impl Feature for ShadowDrawers {
                     Ok(())
                 },
             )
+            .with_ports::<MeshShadowPorts>()
             .once_per_frame()
             .drawer(Phase::ShadowCasters, 0),
         );

@@ -14,16 +14,19 @@
 //! pixel counts are asked for).
 
 use bytemuck::{Pod, Zeroable};
+use helio_core::frame_values::{COORDINATE_SPACES, COORDINATE_SPACES_PREV};
+use helio_core::graph::ports::{Buffer, Io, Opt, Port, PortDecl, Ports, Texture, Value};
 use helio_core::{
-    DebugViewDescriptor, DebugViewLegend, DebugViewLegendStop, PassContext, PrepareContext,
-    RenderPass, Result as HelioResult,
+    DebugViewDescriptor, DebugViewLegend, DebugViewLegendStop, PassContext, PortReads,
+    PrepareContext, RenderPass, Result as HelioResult,
 };
-use helio_mesh_api::{REPRESENTATION_COLOURS, SWITCH_BANDS};
+use helio_frame_api::gbuffer;
+use helio_mesh_api::{ObjectBatchFrameData, OBJECT_BATCH, REPRESENTATION_COLOURS, SWITCH_BANDS};
 
 use crate::lazy::Lazy;
 use crate::pass::{
     atlas_layout, buffer_entry, cull_layout, cull_source, cull_uniforms, draw_source, lock,
-    CullUniforms, Globals, SharedDraws, ARGS_BYTES,
+    CullUniforms, Globals, SharedDraws, ARGS_BYTES, DRAWS,
 };
 use crate::{ImpostorRuntime, MAX_SLOTS};
 
@@ -920,9 +923,36 @@ pub fn make_all(
 
 /// The overlay views over the final image. A member only while one of them is
 /// selected.
+/// The ports of [`ImpostorDebugPass`].
+#[derive(Clone, Copy)]
+pub struct ImpostorDebugPorts {
+    draws: Opt<Value<SharedDraws>>,
+    batch: Opt<Value<ObjectBatchFrameData>>,
+    coords: Opt<Buffer>,
+    coords_prev: Opt<Buffer>,
+    depth: Port<Texture>,
+    representation: Port<Buffer>,
+    matrices: Opt<Buffer>,
+}
+
+impl Ports for ImpostorDebugPorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            draws: io.maybe("impostor_draws", DRAWS),
+            batch: io.maybe("object_batch", OBJECT_BATCH),
+            coords: io.host_maybe("coordinate_spaces", COORDINATE_SPACES),
+            coords_prev: io.host_maybe("coordinate_spaces_prev", COORDINATE_SPACES_PREV),
+            depth: io.read("depth", gbuffer::DEPTH),
+            representation: io.scene(helio_mesh_api::CLASSIC_SUPPRESSED),
+            matrices: io.maybe("shadow_matrices", helio_light_api::SHADOW_MATRICES),
+        }
+    }
+}
+
 pub struct ImpostorDebugPass {
+    decls: Vec<PortDecl>,
+    ports: ImpostorDebugPorts,
     runtime: ImpostorRuntime,
-    draws: SharedDraws,
     switch: helio_mesh_api::ImpostorSwitch,
     proxies: helio_mesh_api::ShadowProxies,
     view: helio_core::view::ViewDescription,
@@ -942,15 +972,16 @@ const WITHOUT: &str = "the impostor debug view shows nothing";
 impl ImpostorDebugPass {
     pub fn new(
         runtime: ImpostorRuntime,
-        draws: SharedDraws,
         switch: helio_mesh_api::ImpostorSwitch,
         proxies: helio_mesh_api::ShadowProxies,
         view: helio_core::view::ViewDescription,
         target: wgpu::TextureFormat,
     ) -> Self {
+        let (decls, ports) = ImpostorDebugPorts::declared(Vec::new());
         Self {
+            decls,
+            ports,
             runtime,
-            draws,
             switch,
             proxies,
             view,
@@ -967,20 +998,20 @@ impl ImpostorDebugPass {
     }
 
     fn execute_march(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
-        let draws = lock(&self.draws);
-        let batch = ctx
-            .registry
-            .get::<helio_mesh_api::ObjectBatchFrameData<'_>>(helio_core::ResourceKey::new(
-                "object_batch",
-            ));
-        let coords = ctx
-            .registry
-            .get::<helio_core::CoordinateSpacesFrameData<'_>>(
-                helio_core::resource_keys::coordinate_spaces(),
-            );
-        let (Some(kit), Some(batch), Some(coords)) = (self.march.get(), batch, coords) else {
+        let ports = self.ports;
+        let Some(shared) = ctx.try_value(ports.draws) else {
             return Ok(());
         };
+        let draws = lock(&shared);
+        let batch = ctx.try_value(ports.batch);
+        let coords = ctx.try_buffer(ports.coords);
+        let coords_prev = ctx.try_buffer(ports.coords_prev);
+        let (Some(kit), Some(batch), Some(coords), Some(coords_prev)) =
+            (self.march.get(), batch, coords, coords_prev)
+        else {
+            return Ok(());
+        };
+        let depth = ctx.view(ports.depth);
         let size = [ctx.width.max(1), ctx.height.max(1)];
         if self.sums.as_ref().is_none_or(|(_, held)| *held != size) {
             let texture = ctx.device.create_texture(&wgpu::TextureDescriptor {
@@ -1020,9 +1051,9 @@ impl ImpostorDebugPass {
                     kit.globals.as_entire_binding(),
                     batch.instances.as_entire_binding(),
                     visible.as_entire_binding(),
-                    coords.coordinate_spaces.as_entire_binding(),
-                    coords.coordinate_spaces_prev.as_entire_binding(),
-                    wgpu::BindingResource::TextureView(ctx.depth),
+                    coords.as_entire_binding(),
+                    coords_prev.as_entire_binding(),
+                    wgpu::BindingResource::TextureView(&depth),
                 ],
             );
             let slots = self
@@ -1080,23 +1111,11 @@ impl ImpostorDebugPass {
     }
 
     fn execute_boxes(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
-        let batch = ctx
-            .registry
-            .get::<helio_mesh_api::ObjectBatchFrameData<'_>>(helio_core::ResourceKey::new(
-                "object_batch",
-            ));
-        let coords = ctx
-            .registry
-            .get::<helio_core::CoordinateSpacesFrameData<'_>>(
-                helio_core::resource_keys::coordinate_spaces(),
-            );
-        let representation = ctx
-            .scene_buffers
-            .get(helio_mesh_api::CLASSIC_SUPPRESSED.key());
-        let matrices = ctx
-            .registry
-            .get::<helio_light_api::ShadowMatricesFrameData<'_>>(helio_light_api::shadow_matrices())
-            .map(|data| data.shadow_matrices);
+        let ports = self.ports;
+        let batch = ctx.try_value(ports.batch);
+        let coords = ctx.try_buffer(ports.coords);
+        let representation = ctx.rows(ports.representation);
+        let matrices = ctx.try_buffer(ports.matrices);
         let (Some(kit), Some(batch), Some(coords), Some(representation), Some(list), Some(texels)) = (
             self.boxes.get(),
             batch,
@@ -1107,6 +1126,7 @@ impl ImpostorDebugPass {
         ) else {
             return Ok(());
         };
+        let depth = ctx.view(ports.depth);
         let cull = group(
             ctx.device,
             "Impostor Box Cull",
@@ -1117,7 +1137,7 @@ impl ImpostorDebugPass {
                 batch.instances.as_entire_binding(),
                 batch.draw_calls.as_entire_binding(),
                 representation.buffer.as_entire_binding(),
-                coords.coordinate_spaces.as_entire_binding(),
+                coords.as_entire_binding(),
                 kit.unused[0].as_entire_binding(),
                 kit.unused[1].as_entire_binding(),
                 kit.unused[2].as_entire_binding(),
@@ -1131,7 +1151,10 @@ impl ImpostorDebugPass {
                 kit.params.as_entire_binding(),
                 kit.args.as_entire_binding(),
                 list.as_entire_binding(),
-                matrices.unwrap_or(&kit.no_matrices).as_entire_binding(),
+                matrices
+                    .as_ref()
+                    .unwrap_or(&kit.no_matrices)
+                    .as_entire_binding(),
                 texels.as_entire_binding(),
             ],
         );
@@ -1143,9 +1166,9 @@ impl ImpostorDebugPass {
                 ctx.camera.as_entire_binding(),
                 kit.draw_params.as_entire_binding(),
                 batch.instances.as_entire_binding(),
-                coords.coordinate_spaces.as_entire_binding(),
+                coords.as_entire_binding(),
                 list.as_entire_binding(),
-                wgpu::BindingResource::TextureView(ctx.depth),
+                wgpu::BindingResource::TextureView(&depth),
             ],
         );
         let mut cmds = ctx.graphics_cmds();
@@ -1158,7 +1181,7 @@ impl ImpostorDebugPass {
             pass.set_bind_group(0, &cull, &[]);
             pass.set_bind_group(1, &listing, &[]);
             pass.dispatch_workgroups_indirect(
-                batch.group_dispatch.buffer,
+                &batch.group_dispatch.buffer,
                 batch.group_dispatch.offset,
             );
         }
@@ -1223,24 +1246,8 @@ impl RenderPass for ImpostorDebugPass {
         helio_mesh_api::IMPOSTOR_DEBUG_CATEGORY
     }
 
-    fn scene_buffers(&self) -> &'static [&'static str] {
-        const LIST: &[&str] = &[helio_mesh_api::CLASSIC_SUPPRESSED.name()];
-        LIST
-    }
-
-    fn declare_resources(&self, builder: &mut helio_core::graph::ResourceBuilder) {
-        builder.read("object_batch");
-        builder.read(crate::pass::DRAWS);
-        builder.read_optional(helio_light_api::SHADOW_MATRICES);
-    }
-
-    fn render_pass_descriptor<'a>(
-        &'a self,
-        _target: &'a wgpu::TextureView,
-        _depth: &'a wgpu::TextureView,
-        _resources: &'a helio_core::ResourceRegistry<'a>,
-    ) -> Option<wgpu::RenderPassDescriptor<'a>> {
-        None
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
@@ -1326,12 +1333,7 @@ impl RenderPass for ImpostorDebugPass {
         }
         if boxed(self.mode) {
             // A box a batch instance.
-            if let Some(batch) = ctx
-                .registry
-                .get::<helio_mesh_api::ObjectBatchFrameData<'_>>(helio_core::ResourceKey::new(
-                    "object_batch",
-                ))
-            {
+            if let Some(batch) = ctx.try_value(self.ports.batch) {
                 let rows = helio_mesh_api::DrawSlots::len_of(
                     batch.instances.size(),
                     std::mem::size_of::<helio_mesh_api::GpuInstanceData>() as u64,

@@ -531,11 +531,11 @@ impl ApplicationHandler for App {
                 ..
             } => {
                 state.debug_overlay_enabled = !state.debug_overlay_enabled;
-                if let Some(pass) = state
+                if let Some(overlay) = state
                     .renderer
-                    .find_pass_mut::<helio_pass_debug_overlay::DebugOverlayPass>()
+                    .offered(helio_pass_debug_overlay::DEBUG_OVERLAY)
                 {
-                    pass.set_enabled(state.debug_overlay_enabled);
+                    overlay.0.lock().unwrap().enabled = state.debug_overlay_enabled;
                 }
                 println!("[debug] debug overlay = {:?}", state.debug_overlay_enabled);
             }

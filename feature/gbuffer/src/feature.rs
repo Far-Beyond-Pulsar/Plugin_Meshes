@@ -6,7 +6,8 @@
 use helio_feature_api::{pass_node, Feature, FeatureRegistrar};
 use helio_frame_api::{FrameNode, Phase, Slot};
 
-use crate::GBufferPass;
+use crate::selection::{SelectionMaskPorts, SelectionSelectPorts};
+use crate::{GBufferDrawPorts, GBufferPass, BATCH, CLASSIC, OCCURRENCES};
 
 /// The materials' specular anti-aliasing in the graph being built.
 fn specular_aa(env: &helio_feature_api::BuildEnv<'_>) -> helio_mats::SpecularAa {
@@ -53,7 +54,7 @@ impl Feature for GBufferDrawers {
         registrar.consumes(helio_mesh_api::MESH_CUT_AWAY);
         registrar.node(
             pass_node(
-                helio_frame_api::gbuffer::GROUP,
+                "gbuffer",
                 "Geometry: GBuffer",
                 "Passes: Geometry",
                 "Opaque meshes into the GBuffer and the scene depth; opens the G-buffer phase.",
@@ -74,6 +75,7 @@ impl Feature for GBufferDrawers {
                     Ok(())
                 },
             )
+            .with_ports::<GBufferDrawPorts<BATCH, false>>()
             .opens(Phase::GBuffer, 0),
         );
         registrar.node(
@@ -94,6 +96,7 @@ impl Feature for GBufferDrawers {
                     Ok(())
                 },
             )
+            .with_ports::<GBufferDrawPorts<OCCURRENCES, false>>()
             .drawer(Phase::GBuffer, helio_portal_api::OCCURRENCE_ORDER),
         );
         registrar.node(
@@ -117,6 +120,7 @@ impl Feature for GBufferDrawers {
                     Ok(())
                 },
             )
+            .with_ports::<GBufferDrawPorts<CLASSIC, false>>()
             .drawer(Phase::GBuffer, CLASSIC_SOURCES_ORDER),
         );
         // The texture feedback of the two above (`helio_mats::feedback`): the
@@ -146,6 +150,7 @@ impl Feature for GBufferDrawers {
                     Ok(())
                 },
             )
+            .with_ports::<GBufferDrawPorts<BATCH, true>>()
             .in_slot(Slot::Feedback, 0),
         );
         registrar.node(
@@ -172,6 +177,7 @@ impl Feature for GBufferDrawers {
                     Ok(())
                 },
             )
+            .with_ports::<GBufferDrawPorts<CLASSIC, true>>()
             .in_slot(Slot::Feedback, 5),
         );
         registrar.node(
@@ -197,6 +203,7 @@ impl Feature for GBufferDrawers {
                     Ok(())
                 },
             )
+            .with_ports::<GBufferDrawPorts<OCCURRENCES, true>>()
             .in_slot(Slot::Feedback, 10),
         );
     }
@@ -206,15 +213,6 @@ impl Feature for GBufferDrawers {
 /// ([`crate::selection`]): which culled draws are selected, then their
 /// depth.
 pub struct SelectionDrawers;
-
-/// The two selection passes' shared draws, one per graph.
-fn selection_draws(
-    env: &mut helio_feature_api::BuildEnv<'_>,
-) -> std::sync::Arc<std::sync::Mutex<crate::selection::SelectionDraws>> {
-    env.shared(|| crate::selection::SharedSelectionDraws(std::sync::Arc::default()))
-        .0
-        .clone()
-}
 
 impl Feature for SelectionDrawers {
     fn id(&self) -> &'static str {
@@ -244,14 +242,13 @@ impl Feature for SelectionDrawers {
                 "Passes: Output",
                 "Picks this frame's visible draws of selected objects for the selection mask. Editor only.",
                 |build| {
-                    let shared = selection_draws(build.env);
                     build.graph.add_pass(Box::new(crate::selection::SelectionSelectPass::new(
                         build.env.device,
-                        shared,
                     )));
                     Ok(())
                 },
             )
+            .with_ports::<SelectionSelectPorts>()
             .before_phase(Phase::SelectionMask, 0),
         );
         registrar.node(
@@ -261,14 +258,13 @@ impl Feature for SelectionDrawers {
                 "Passes: Output",
                 "Draws the selected meshes' depth into the selection mask, for the outline. Editor only.",
                 |build| {
-                    let shared = selection_draws(build.env);
                     build.graph.add_pass(Box::new(crate::selection::SelectionMaskPass::new(
                         build.env.device,
-                        shared,
                     )));
                     Ok(())
                 },
             )
+            .with_ports::<SelectionMaskPorts>()
             .drawer(Phase::SelectionMask, 0),
         );
     }
