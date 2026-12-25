@@ -144,6 +144,8 @@ use rayon::prelude::*;
 // outside chooses the keys.
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
+use crate::entity_map::EntityMap;
+
 use crate::components::{
     MeshGeometryKey, MeshSectionDraw, SkeletalMeshComponent, StaticMeshComponent, StaticMeshDraw,
 };
@@ -192,6 +194,8 @@ const LATE: Duration = Duration::from_secs(2);
 /// Frames between two counts of what is traced, for the log line.
 const STATS_EVERY: u32 = 64;
 
+/// Moved meshes a core places in one go: fewer are not worth waking another.
+const PLACED_TOGETHER: usize = 128;
 /// Frames between two looks for BLASes of shared poses nobody shows.
 const POSED_SWEEP: u32 = 64;
 
@@ -386,9 +390,67 @@ struct Entry {
     state: Result<Traced, Skip>,
 }
 
+/// The meshes below an entity: one for most (a mesh's own object), and then no
+/// allocation.
+#[derive(Default)]
+struct Below {
+    /// Every one of them, in no order.
+    meshes: smallvec::SmallVec<[Entity; 1]>,
+    /// Where each is in `meshes`, once they are more than [`Below::FEW`].
+    places: HashMap<Entity, u32>,
+}
+
+impl Below {
+    const FEW: usize = 16;
+
+    fn meshes(&self) -> &[Entity] {
+        &self.meshes
+    }
+
+    fn place(&self, entity: Entity) -> Option<usize> {
+        if self.meshes.len() > Self::FEW {
+            return self.places.get(&entity).map(|at| *at as usize);
+        }
+        self.meshes.iter().position(|mesh| *mesh == entity)
+    }
+
+    fn insert(&mut self, entity: Entity) {
+        if self.place(entity).is_some() {
+            return;
+        }
+        self.meshes.push(entity);
+        match self.meshes.len() {
+            len if len <= Self::FEW => {}
+            len if len == Self::FEW + 1 => {
+                self.places = (self.meshes.iter().copied()).zip(0..).collect();
+            }
+            len => {
+                self.places.insert(entity, len as u32 - 1);
+            }
+        }
+    }
+
+    fn remove(&mut self, entity: Entity) {
+        let Some(at) = self.place(entity) else {
+            return;
+        };
+        self.meshes.swap_remove(at);
+        if self.meshes.len() <= Self::FEW {
+            self.places = HashMap::default();
+            return;
+        }
+        self.places.remove(&entity);
+        if let Some(moved) = self.meshes.get(at) {
+            self.places.insert(*moved, at as u32);
+        }
+    }
+}
+
 /// Where a mesh that moved is now.
 struct Placed {
     matrix: DMat4,
+    /// `matrix` as the TLAS takes it.
+    transform: [f32; 12],
     center: DVec3,
     radius: f64,
     /// The culling traces it and did not before, or its BLAS is wanted and
@@ -468,9 +530,13 @@ pub struct WorldRayScene {
     posed_queue: VecDeque<BlasKey>,
     posed_swept: u32,
     next_id: u64,
-    entries: HashMap<Entity, Entry>,
+    entries: EntityMap<Entry>,
     /// Each entity's meshes: the meshes whose chain holds it.
-    below: HashMap<Entity, HashSet<Entity>>,
+    below: EntityMap<Below>,
+    /// [`Self::prepare`]'s meshes to place, empty between frames.
+    moved: EntityMap<()>,
+    /// [`Self::place`]'s working memory.
+    placed: Vec<Option<Placed>>,
     /// Meshes whose skip clears without a journaled change.
     waiting: HashSet<Entity>,
     /// Traced meshes whose BLAS is not built yet.
@@ -565,6 +631,8 @@ pub struct WorldRayScene {
     /// The tail is not what is wanted: gathered anew, or taken off for a mesh to join or leave.
     canopy_stale: bool,
     canopy_box: Option<VolumeBox>,
+    /// [`Self::prepare`] left something to [`Self::record`].
+    prepared: bool,
     /// The canopy cover grid for the far sun (`crate::canopy_cover`), its buffer, and what it was built for.
     cover: Option<crate::canopy_cover::CoverGrid>,
     cover_buffer: Option<wgpu::Buffer>,
@@ -627,8 +695,10 @@ impl WorldRayScene {
             posed_queue: VecDeque::new(),
             posed_swept: 0,
             next_id: 0,
-            entries: HashMap::default(),
-            below: HashMap::default(),
+            entries: EntityMap::default(),
+            below: EntityMap::default(),
+            moved: EntityMap::default(),
+            placed: Vec::new(),
             waiting: HashSet::default(),
             awaiting_blas: HashSet::default(),
             slots: Vec::new(),
@@ -686,16 +756,16 @@ impl WorldRayScene {
             cover_uploaded: None,
             canopy_stale: false,
             canopy_box: None,
+            prepared: false,
         })
     }
 
     /// Bring the TLAS up to date with `world`, in the frame whose world
     /// origin is `origin` and whose eye is `eye` (world space), recording
-    /// its builds into `encoder` after the skin cache's pass (`skins`, which
-    /// did `skin_frame` this frame). Call after the world's GPU mirror is
-    /// flushed (the BLASes read the mirrored geometry), then submit
-    /// `encoder` and publish [`Self::scene_rays`] with [`Self::programs`].
-    /// Adds the acceleration structures' stats to `stats`.
+    /// its BLASes' builds into `encoder` after the skin cache's pass (`skins`,
+    /// which did `skin_frame` this frame). Call after the world's GPU mirror is
+    /// flushed (the BLASes read the mirrored geometry), then let go of the
+    /// world and [`Self::record`].
     #[allow(clippy::too_many_arguments)]
     pub fn prepare(
         &mut self,
@@ -706,8 +776,8 @@ impl WorldRayScene {
         skins: &SkinCache,
         skin_frame: &SkinCacheFrame,
         encoder: &mut wgpu::CommandEncoder,
-        stats: &helio_core::FrameStats,
     ) {
+        self.prepared = false;
         let Some(mirror) = world.gpu_mirror() else {
             return;
         };
@@ -718,7 +788,7 @@ impl WorldRayScene {
         // A new criterion re-tests every traced instance.
         if settings != self.settings {
             if settings.cut_out_micromaps != self.settings.cut_out_micromaps {
-                self.pending.extend(self.entries.keys().copied());
+                self.pending.extend(self.entries.keys());
             }
             self.settings = settings;
             self.tested_at = None;
@@ -730,7 +800,7 @@ impl WorldRayScene {
         self.now = Instant::now();
         self.skinned_vertices = Some(skins.buffer().clone());
         let mut dirty = std::mem::take(&mut self.pending);
-        let mut moved = HashSet::default();
+        let mut moved = std::mem::take(&mut self.moved);
         {
             profiling::profile_scope!("ray_scene: read changes");
             self.read_changes(world, &mut dirty, &mut moved);
@@ -779,8 +849,10 @@ impl WorldRayScene {
         self.release_unused_programs();
         {
             profiling::profile_scope!("ray_scene: place moved");
-            moved.retain(|entity| !self.pending.contains(entity));
-            self.place(world, moved);
+            moved.retain(|entity, _| !self.pending.contains(entity));
+            self.place(world, moved.keys());
+            moved.clear();
+            self.moved = moved;
         }
         self.retest();
         self.drop_idle();
@@ -795,7 +867,7 @@ impl WorldRayScene {
             self.all_moved = true;
             self.near.invalidate();
             // Every emitter, culled ones too, in the new frame.
-            for (entity, entry) in &self.entries {
+            for (entity, entry) in self.entries.iter() {
                 if let Ok(traced) = &entry.state {
                     let owner = entity_bits(*entity);
                     let transform = tlas_transform(traced.world, origin);
@@ -832,6 +904,18 @@ impl WorldRayScene {
             profiling::profile_scope!("ray_scene: canopy volumes");
             self.sync_canopy(world, encoder);
             self.sync_cover(world);
+        }
+        self.prepared = true;
+    }
+
+    /// Uploads what [`Self::prepare`] changed and records the TLAS into the
+    /// same `encoder`: a crowd's worth of work that reads no world, so whoever
+    /// waits to write to it need not wait for this. Then submit `encoder` and
+    /// publish [`Self::scene_rays`] with [`Self::programs`]. Adds the
+    /// acceleration structures' stats to `stats`.
+    pub fn record(&mut self, encoder: &mut wgpu::CommandEncoder, stats: &helio_core::FrameStats) {
+        if !self.prepared {
+            return;
         }
         if self.table_dirty {
             profiling::profile_scope!("ray_scene: upload table");
@@ -1158,7 +1242,7 @@ impl WorldRayScene {
         &mut self,
         world: &World,
         dirty: &mut HashSet<Entity>,
-        moved: &mut HashSet<Entity>,
+        moved: &mut EntityMap<()>,
     ) {
         // Traced skinned meshes written without a new mesh: their pose may
         // have moved their bounds.
@@ -1216,10 +1300,16 @@ impl WorldRayScene {
                         }
                     }
                     for entity in placed.into_iter().flatten() {
-                        dirty.extend(self.below.get(&entity).into_iter().flatten());
+                        if let Some(below) = self.below.get(&entity) {
+                            dirty.extend(below.meshes());
+                        }
                     }
                     for entity in transforms {
-                        moved.extend(self.below.get(&entity).into_iter().flatten());
+                        if let Some(below) = self.below.get(&entity) {
+                            for mesh in below.meshes() {
+                                moved.insert(*mesh, ());
+                            }
+                        }
                     }
                     if !materials.is_empty() {
                         let changed: HashSet<_> = materials.into_iter().collect();
@@ -1227,7 +1317,7 @@ impl WorldRayScene {
                             self.surfaces.remove(entity);
                             revise(&mut self.material_revisions, world, *entity);
                         }
-                        for (mesh, entry) in &self.entries {
+                        for (mesh, entry) in self.entries.iter() {
                             if let Ok(traced) = &entry.state {
                                 if traced.materials.iter().any(|m| changed.contains(m)) {
                                     dirty.insert(*mesh);
@@ -1246,7 +1336,7 @@ impl WorldRayScene {
             // A first frame or a journal overflow: every mesh, from a scan.
             self.cursors = Some(Cursors::open(world));
             self.surfaces.clear();
-            dirty.extend(self.entries.keys().copied());
+            dirty.extend(self.entries.keys());
             dirty.extend(
                 world
                     .query::<&StaticMeshComponent>()
@@ -1334,7 +1424,7 @@ impl WorldRayScene {
             }
         }
         for ancestor in &entry.chain {
-            self.below.entry(*ancestor).or_default().insert(entity);
+            self.below.or_default(*ancestor).insert(entity);
         }
         match &entry.state {
             Err(skip) if skip.retried() => {
@@ -1598,7 +1688,7 @@ impl WorldRayScene {
             return;
         };
         let mut entries = std::mem::take(&mut self.entries);
-        for (entity, entry) in &mut entries {
+        for (entity, entry) in entries.iter_mut() {
             if let Ok(traced) = &mut entry.state {
                 for row in &mut traced.rows {
                     row.program = remap.get(row.program as usize).copied().unwrap_or(0);
@@ -1615,9 +1705,9 @@ impl WorldRayScene {
     fn forget(&mut self, entity: Entity, old: Entry, keep: bool) {
         self.emitters.remove_owner(entity_bits(entity));
         for ancestor in &old.chain {
-            if let Some(meshes) = self.below.get_mut(ancestor) {
-                meshes.remove(&entity);
-                if meshes.is_empty() {
+            if let Some(below) = self.below.get_mut(ancestor) {
+                below.remove(entity);
+                if below.meshes().is_empty() {
                     self.below.remove(ancestor);
                 }
             }
@@ -2086,11 +2176,13 @@ impl WorldRayScene {
     /// Re-place the traced meshes of `moved` after a transform change above
     /// them: where each is now on every core (a crowd is thousands, and its
     /// chains are read from the world), then written in turn.
-    fn place(&mut self, world: &World, moved: HashSet<Entity>) {
+    fn place(&mut self, world: &World, moved: &[Entity]) {
         let (entries, settings, eye) = (&self.entries, &self.settings, self.eye);
-        let moved: Vec<Entity> = moved.into_iter().collect();
-        let placed: Vec<Option<Placed>> = moved
+        let origin = self.origin;
+        let mut all = std::mem::take(&mut self.placed);
+        moved
             .par_iter()
+            .with_min_len(PLACED_TOGETHER)
             .map(|entity| {
                 let entry = entries.get(entity)?;
                 let traced = entry.state.as_ref().ok()?;
@@ -2104,13 +2196,14 @@ impl WorldRayScene {
                 let near = wants_built(settings, eye, traced, center, radius);
                 Some(Placed {
                     matrix,
+                    transform: tlas_transform(matrix, origin),
                     center,
                     radius,
                     changes_sides: culled != traced.culled || near != traced.near,
                 })
             })
-            .collect();
-        for (entity, placed) in moved.into_iter().zip(placed) {
+            .collect_into_vec(&mut all);
+        for (&entity, placed) in moved.iter().zip(all.drain(..)) {
             let Some(placed) = placed else {
                 continue;
             };
@@ -2119,22 +2212,25 @@ impl WorldRayScene {
             };
             traced.world = placed.matrix;
             (traced.center, traced.radius) = (placed.center, placed.radius);
-            let transform = tlas_transform(placed.matrix, self.origin);
+            let transform = placed.transform;
             if let Some(slot) = traced.slot {
                 self.instances[slot].transform = transform;
                 self.moved_slots.push(slot);
             }
             // Its emitters move with it, culled or not.
-            for (section, row) in traced.rows.iter().enumerate() {
-                if row.emitter != 0 {
-                    self.emitters
-                        .set_transform(entity_bits(entity), section as u32, transform);
+            if matches!(traced.key, BlasKey::Mesh { .. }) {
+                for (section, row) in traced.rows.iter().enumerate() {
+                    if row.emitter != 0 {
+                        self.emitters
+                            .set_transform(entity_bits(entity), section as u32, transform);
+                    }
                 }
             }
             if placed.changes_sides {
                 self.cull(entity);
             }
         }
+        self.placed = all;
     }
 
     /// Build queued BLASes, up to the frame's triangle budget.
@@ -3124,7 +3220,7 @@ impl WorldRayScene {
         for entity in &changed {
             revise(&mut self.material_revisions, world, *entity);
         }
-        for (mesh, entry) in &self.entries {
+        for (mesh, entry) in self.entries.iter() {
             let users = match &entry.state {
                 Ok(traced) => traced.materials.iter().any(|m| changed.contains(m)),
                 // A mesh left out for its materials may trace now.
