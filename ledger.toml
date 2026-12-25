@@ -46,9 +46,9 @@ category = "Rendering"
 world_registered = true
 own_gpu_columns = true
 owner = "meshes_component::components::skeletal_mesh_component"
-disposition = "render: a skinned mesh named by a typed asset id that SceneDB loads and binds; it writes the shared mesh pools plus its skin stream and bone palette, and a derived StaticMeshDraw row, so the scene join draws it like a static mesh with the palette applied in mesh space. It shows the pose its animator gives it (helio_component::skinning::SkinnedMeshAccess), its skeleton's rest pose for the bones that pose does not cover"
+disposition = "render: a skinned mesh named by a typed asset id that SceneDB loads and binds; it writes the shared mesh pools plus its skin stream and bone palette, and a derived StaticMeshDraw row, so the scene join draws it like a static mesh with the palette applied in mesh space. It shows the pose its animator gives it (helio_component::skinning::SkinnedMeshAccess), its skeleton's rest pose for the bones that pose does not cover. With virtual_geometry set it draws as clusters posed on the GPU: VirtualGeometryHost loads or prepares the .vgeo beside its mesh, and the skin cache's pose table publishes skin_poses"
 target_contract = "SceneDB#84; 03-gpu-reflection-and-rendering.md"
-test = "plugins/vendor/meshes/tests/skeletal_links.rs (a_link_resolves_when_it_is_indexed_and_a_write_does_not_look_it_up)"
+test = "plugins/vendor/meshes/tests/skeletal_links.rs (a_link_resolves_when_it_is_indexed_and_a_write_does_not_look_it_up); plugins/vendor/meshes/tests/skinned_virtual_geometry.rs"
 status = "unverified"
 
 [[class]]
@@ -644,7 +644,7 @@ status = "verified"
 [[pass]]
 crate = "helio-pass-vg"
 in_default_graph = false
-reads = ["materials", "static_objects", "vg_instances"]
+reads = ["materials", "skin_poses", "static_objects", "vg_instances"]
 owner = "helio-pass-vg"
 disposition = "keep: the kind's own, moved with it into its plugin (plugin-migration.md Phases B and C)"
 target_contract = "Phase C; plugin-migration.md"

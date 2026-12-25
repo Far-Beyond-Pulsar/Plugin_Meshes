@@ -31,6 +31,11 @@
 //!   no previous positions: at that size a pose's own motion is under a pixel,
 //!   and the instance's comes from its transform. Rays follow a crowd's poses
 //!   in turn ([`TRACED_CHANGES`]), and may be some frames behind what is drawn.
+//! - **Virtual geometry.** An instance drawn as clusters is posed where it is
+//!   drawn, from its matrices in [`helio_mesh_api::SKIN_POSES`]
+//!   (`crate::pose_table`, which the cache fills with what each instance
+//!   shows). Its vertices here are what shadows, rays and the other drawers
+//!   read, at the level of detail the mesh shows.
 //! - **What it scales with.** Memory: 32 bytes a vertex of every resident
 //!   skinned instance with a pose of its own, and of every shared pose; the
 //!   vertices are those of the level of detail the mesh shows. Compute: the
@@ -78,6 +83,7 @@ use rayon::prelude::*;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use crate::components::{ShownShared, SkeletalMeshComponent, shared_palette};
+use crate::pose_table::{PoseTable, Wanted};
 
 /// Lanes of a workgroup of the skin pass (`LANES` in `skin_cache.wgsl`).
 const LANES: u32 = 64;
@@ -182,13 +188,13 @@ struct Follow {
 
 /// First-fit ranges of the cache's vertices.
 #[derive(Default)]
-struct Ranges {
+pub(crate) struct Ranges {
     /// Free `(start, len)`, sorted, never adjacent.
     free: Vec<(u32, u32)>,
 }
 
 impl Ranges {
-    fn take(&mut self, len: u32) -> Option<u32> {
+    pub(crate) fn take(&mut self, len: u32) -> Option<u32> {
         let at = self.free.iter().position(|&(_, l)| l >= len)?;
         let (start, l) = self.free[at];
         if l == len {
@@ -199,7 +205,7 @@ impl Ranges {
         Some(start)
     }
 
-    fn give(&mut self, start: u32, len: u32) {
+    pub(crate) fn give(&mut self, start: u32, len: u32) {
         let at = self.free.partition_point(|&(s, _)| s < start);
         self.free.insert(at, (start, len));
         // Merge with the next, then the previous.
@@ -344,6 +350,9 @@ pub struct SkinCache {
     jobs: Vec<SkinJob>,
     joints: Vec<[[f32; 4]; 4]>,
     pass: SkinPass,
+    /// The poses of those drawn as virtual geometry, while any may be.
+    poses: PoseTable,
+    clusters: bool,
     frame: u64,
     epoch: u64,
     generation: u64,
@@ -444,6 +453,7 @@ impl SkinCache {
                 | wgpu::BufferUsages::COPY_SRC,
         );
         let pass = SkinPass::new(&device);
+        let poses = PoseTable::new(&device.limits());
         let reach = reach_buffer(&device, 1);
         let pool_vertices = pool_vertices(&device, INITIAL_VERTICES);
         let this = Self {
@@ -473,6 +483,8 @@ impl SkinCache {
             jobs: Vec::new(),
             joints: Vec::new(),
             pass,
+            poses,
+            clusters: false,
             frame: 0,
             epoch: 0,
             generation: 0,
@@ -505,6 +517,12 @@ impl SkinCache {
         }
     }
 
+    /// Whether the renderer draws virtual geometry: the instances that ask for it are posed for
+    /// it too ([`helio_mesh_api::SKIN_POSES`]).
+    pub fn set_clusters(&mut self, clusters: bool) {
+        self.clusters = clusters;
+    }
+
     /// The reach buffer the shadow cull fills.
     pub fn reach_buffer(&self) -> &wgpu::Buffer {
         &self.reach
@@ -531,6 +549,12 @@ impl SkinCache {
     /// The instance table ([`SkinCacheRow`] by entity row).
     pub fn rows(&self) -> &wgpu::Buffer {
         &self.rows
+    }
+
+    /// The poses of the instances drawn as virtual geometry ([`helio_mesh_api::SKIN_POSES`]),
+    /// once one was shown.
+    pub fn poses(&self) -> Option<BufferHandle> {
+        self.poses.handle()
     }
 
     /// `entity`'s range, if the cache holds it.
@@ -601,6 +625,7 @@ impl SkinCache {
                 match change.kind {
                     ComponentChangeKind::Removed => {
                         self.known.remove(&change.entity);
+                        self.poses.remove(change.entity);
                         if self.free(change.entity) | self.unfollow(change.entity) {
                             out.moved.push(change.entity);
                         }
@@ -631,6 +656,7 @@ impl SkinCache {
                 out.moved.push(entity);
             }
             self.known.retain(|entity, _| alive.contains(entity));
+            self.poses.retain(|entity| alive.contains(&entity));
             dirty.extend(alive);
         }
         for entity in &dirty {
@@ -649,6 +675,7 @@ impl SkinCache {
         let (mut out_of_view, mut listed) = (0u32, 0u32);
         let mut sharing = Vec::new();
         let mut ended = Vec::new();
+        let mut clustered = Vec::new();
         // Where each is and how large, on every core: a crowd is thousands.
         let instances: Vec<Entity> = self.known.keys().copied().collect();
         let looks: Vec<Look<'_>> = instances
@@ -660,6 +687,10 @@ impl SkinCache {
             listed += look.sections;
             let casts = !seen && self.reached.contains(&entity.index());
             out_of_view += u32::from(!seen && !known.idle);
+            if seen && look.clusters && self.clusters {
+                let shared = look.shown;
+                clustered.push(Wanted { entity: *entity, shared });
+            }
             if let Some(shown) = look.shown {
                 if seen || casts {
                     sharing.push(Sharing {
@@ -764,6 +795,12 @@ impl SkinCache {
                     }
                 }
             }
+        }
+        if self.clusters {
+            let changed = if clustered.is_empty() { &[] } else { &dirty[..] };
+            let changed: HashSet<Entity> = changed.iter().copied().collect();
+            self.poses.show(world, &clustered, &changed);
+            self.poses.upload(&self.device, queue);
         }
         self.ask_reach(out_of_view > 0, listed, queue, encoder);
         // Posed last frame and not this one: settled (its row says the
@@ -1418,7 +1455,9 @@ impl SkinCache {
             row_bytes,
             content_generation: self.generation,
         };
-        *self.published.lock().expect("skin cache buffers") = vec![
+        let poses = self.poses().map(|handle| (helio_mesh_api::SKIN_POSES.key(), handle));
+        let mut published = self.published.lock().expect("skin cache buffers");
+        *published = vec![
             (
                 helio_mesh_api::SKIN_CACHE.key(),
                 handle(&self.cache, VERTEX_BYTES),
@@ -1436,6 +1475,7 @@ impl SkinCache {
                 handle(&self.reach, REACH_ENTRY_BYTES),
             ),
         ];
+        published.extend(poses);
     }
 
     /// Bytes of the cache's buffers.
@@ -1443,7 +1483,8 @@ impl SkinCache {
         let staging = self.reach_staging.as_ref().map_or(0, |b| b.size());
         let joints = self.pass.joints.size();
         let numbers = self.pool_vertices.size();
-        self.cache.size() + self.rows.size() + self.reach.size() + staging + joints + numbers
+        let poses = self.poses.bytes();
+        self.cache.size() + self.rows.size() + self.reach.size() + staging + joints + numbers + poses
     }
 
     /// Add this frame's cache stats (`helio_mesh_api::stats`) to `stats`.
@@ -1607,6 +1648,8 @@ struct Look<'a> {
     sections: u32,
     /// Its mesh's geometry.
     geometry: u128,
+    /// It asks to be drawn as virtual geometry.
+    clusters: bool,
 }
 
 /// An instance that shows a shared pose.
@@ -1627,6 +1670,7 @@ fn look<'a>(world: &'a World, view: Option<&SkinView>, entity: Entity) -> Look<'
         shown: mesh.and_then(|_| Some(&world.get::<ShownShared>(entity)?.0)),
         sections: 0,
         geometry: mesh.map_or(0, |mesh| mesh.geometry_key.0),
+        clusters: mesh.is_some_and(|mesh| mesh.clusters().is_some()),
     };
     if let Some(view) = view
         && let Some(mesh) = mesh

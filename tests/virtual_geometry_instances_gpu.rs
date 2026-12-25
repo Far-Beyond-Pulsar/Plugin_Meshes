@@ -9,10 +9,10 @@ use bytemuck::Zeroable;
 use helio_core::{
     BufferHandle, BufferKey, SceneBufferProjection, SceneDerivation, SceneDerivationContext,
 };
-use helio_mesh_api::{INSTANCE_FLAG_VIRTUAL_GEOMETRY, StaticObjectRow};
+use helio_mesh_api::{INSTANCE_FLAG_SKINNED, INSTANCE_FLAG_VIRTUAL_GEOMETRY, StaticObjectRow};
 use helio_vg_format::{
     GpuVgInstance, INST_CONE_CULL, INST_ENABLED, INST_FORCE_ROOT_ONLY, INST_LOD_SUPPRESS,
-    INST_SHADOW_CASTER, INST_TIER_SHIFT, TierLock,
+    INST_SHADOW_CASTER, INST_SKINNED, INST_TIER_SHIFT, TierLock,
 };
 use meshes_component::components::VgOverrideGpu;
 use meshes_component::virtual_geometry_instances::{
@@ -154,6 +154,7 @@ fn scene(device: &wgpu::Device, queue: &wgpu::Queue, asset_generation: u64) -> S
     objects[3] = object_row(3, 8, [-1.0, 1.0, 1.0]); // mirrored
     objects[4].flags = 0; // virtual geometry off for this instance
     objects[6] = object_row(6, 8, [1.0, 2.0, 1.0]); // non-uniform
+    objects[6].flags |= INSTANCE_FLAG_SKINNED;
     objects[7] = object_row(7, 0, [1.0; 3]); // not placed by the join
 
     let mut override_handles = vec![[0u32; 2]; 24];
@@ -164,9 +165,10 @@ fn scene(device: &wgpu::Device, queue: &wgpu::Queue, asset_generation: u64) -> S
             flags: 0,
             lod_error_scale: 1.0,
         },
-        // Component rows never carry `INST_ENABLED`; the derivation adds it.
+        // Component rows never carry `INST_ENABLED`; the derivation adds it. What the object
+        // row says (here: not skinned) is not the component's to say.
         VgOverrideGpu {
-            flags: INST_FORCE_ROOT_ONLY | ((TierLock::SwRaster as u32) << INST_TIER_SHIFT),
+            flags: INST_FORCE_ROOT_ONLY | INST_SKINNED | ((TierLock::SwRaster as u32) << INST_TIER_SHIFT),
             lod_error_scale: 2.0,
         },
     ];
@@ -286,7 +288,8 @@ fn ready_placed_enabled_instances_become_active_with_derived_flags() {
     assert_eq!(rows[2].object_row, 3);
     assert_eq!(rows[2].flags, defaults);
     assert_eq!(rows[3].object_row, 6);
-    assert_eq!(rows[3].flags, defaults);
+    // Its joints place its clusters.
+    assert_eq!(rows[3].flags, defaults | INST_SKINNED);
 
     // The authored LOD must skip exactly the objects of active instances
     // (objects 10, 11, 13, 16); never those of inactive ones.

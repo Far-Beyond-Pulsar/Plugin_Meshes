@@ -124,6 +124,8 @@ mod small_vg_findings;
 mod old_mesh_files;
 #[cfg(feature = "gpu")]
 pub mod skin_cache;
+#[cfg(feature = "gpu")]
+mod pose_table;
 mod stored_geometry;
 /// How far a mesh matters, for a level that streams.
 pub mod streaming;

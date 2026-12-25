@@ -446,6 +446,7 @@ impl RenderHostPart for MeshesHostPart {
         });
         let skin_frame = {
             profiling::profile_scope!("skin_cache.update");
+            skins.set_clusters(self.virtual_geometry.draws());
             skins.update(&scene.world, view.as_ref(), &queue, &mut encoder)
         };
         let stats = renderer.frame_stats().clone();
