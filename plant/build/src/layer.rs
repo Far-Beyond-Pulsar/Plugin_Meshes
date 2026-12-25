@@ -14,7 +14,7 @@
 
 use helio_clade_format::fnv1a64;
 use helio_clade_format::source::{Affine, MaterialRole, Placement, PlantSource};
-use helio_clade_format::thinning::{quantize_exponent, PlantTuning, PART_PX, TWIG_CAPS, TWIG_PX};
+use helio_clade_format::thinning::{quantize_exponent, PlantTuning, MAX_BOOSTS, PART_PX, TWIG_CAPS, TWIG_PX};
 use serde_json::{json, Map, Value};
 
 pub const EXTENSION: &str = "plantedit";
@@ -85,6 +85,9 @@ pub struct Overrides {
     pub exponents: Option<[f32; 2]>,
     /// One of [`TWIG_PX`]: this plant's `min_twig_px`.
     pub twig_px: Option<f32>,
+    /// One of [`MAX_BOOSTS`]: this plant's foliage growth cap. Above the setting's 3 fewer leaves are
+    /// drawn from far away, to hold a triangle budget; the cook never chooses it.
+    pub max_boost: Option<f32>,
 }
 
 impl Default for Overrides {
@@ -94,7 +97,7 @@ impl Default for Overrides {
 }
 
 impl Overrides {
-    pub const NONE: Self = Self { level_bias: 1.0, twig_cap: None, part_px: None, exponents: None, twig_px: None };
+    pub const NONE: Self = Self { level_bias: 1.0, twig_cap: None, part_px: None, exponents: None, twig_px: None, max_boost: None };
 
     pub fn is_none(&self) -> bool {
         *self == Self::NONE
@@ -102,7 +105,7 @@ impl Overrides {
 
     /// How many rows differ from the cook's choice.
     pub fn count(&self) -> usize {
-        usize::from(self.level_bias != 1.0) + usize::from(self.twig_cap.is_some()) + usize::from(self.part_px.is_some()) + usize::from(self.exponents.is_some()) + usize::from(self.twig_px.is_some())
+        usize::from(self.level_bias != 1.0) + usize::from(self.twig_cap.is_some()) + usize::from(self.part_px.is_some()) + usize::from(self.exponents.is_some()) + usize::from(self.twig_px.is_some()) + usize::from(self.max_boost.is_some())
     }
 
     /// The tuning the decision reads: the cook's own, with these over it.
@@ -112,6 +115,7 @@ impl Overrides {
             twig_cap: self.twig_cap.unwrap_or(cooked.twig_cap),
             part_px: self.part_px.unwrap_or(cooked.part_px),
             twig_px: self.twig_px.unwrap_or(cooked.twig_px),
+            max_boost: self.max_boost.unwrap_or(cooked.max_boost),
         }
     }
 
@@ -127,6 +131,9 @@ impl Overrides {
         }
         if let Some(p) = self.twig_px.filter(|p| !TWIG_PX.contains(p)) {
             return Err(format!("twig width {p} is not one of {TWIG_PX:?}"));
+        }
+        if let Some(b) = self.max_boost.filter(|b| !MAX_BOOSTS.contains(b)) {
+            return Err(format!("leaf growth {b} is not one of {MAX_BOOSTS:?}"));
         }
         if let Some(e) = self.exponents.filter(|e| e.iter().any(|x| !x.is_finite() || quantize_exponent(*x) != *x)) {
             return Err(format!("exponents {e:?} are not on the cook's 1/256 grid in 0.5..1.5"));
@@ -151,6 +158,9 @@ impl Overrides {
         if let Some(p) = self.twig_px {
             m.insert("twig_px".into(), json!(p));
         }
+        if let Some(b) = self.max_boost {
+            m.insert("max_boost".into(), json!(b));
+        }
         Value::Object(m)
     }
 
@@ -168,11 +178,11 @@ impl Overrides {
             Some(_) => return Err("exponents must be two numbers".into()),
         };
         for k in m.keys() {
-            if !["level_bias", "twig_cap", "part_px", "exponents", "twig_px"].contains(&k.as_str()) {
+            if !["level_bias", "twig_cap", "part_px", "exponents", "twig_px", "max_boost"].contains(&k.as_str()) {
                 return Err(format!("unknown override {k}"));
             }
         }
-        let o = Self { level_bias: f("level_bias")?.unwrap_or(1.0), twig_cap: f("twig_cap")?, part_px: f("part_px")?, exponents, twig_px: f("twig_px")? };
+        let o = Self { level_bias: f("level_bias")?.unwrap_or(1.0), twig_cap: f("twig_cap")?, part_px: f("part_px")?, exponents, twig_px: f("twig_px")?, max_boost: f("max_boost")? };
         o.validate()?;
         Ok(o)
     }
@@ -379,6 +389,9 @@ impl Layer {
         if let Some(p) = self.overrides.twig_px {
             f(&mut b, b't', p);
         }
+        if let Some(boost) = self.overrides.max_boost {
+            f(&mut b, b'g', boost);
+        }
         for m in &self.materials {
             if m.is_empty() {
                 continue;
@@ -543,7 +556,7 @@ mod edit_tests {
         let p = plant();
         let layer = Layer {
             base: Some(0xfeed_beef),
-            overrides: Overrides { level_bias: 2.0, twig_cap: Some(8.0), part_px: None, exponents: Some([0.75, 1.0]), twig_px: Some(0.75) },
+            overrides: Overrides { level_bias: 2.0, twig_cap: Some(8.0), part_px: None, exponents: Some([0.75, 1.0]), twig_px: Some(0.75), max_boost: Some(6.0) },
             materials: vec![MaterialOverride { material: 1, role: Some(Role::Solid), ..Default::default() }],
             edits: vec![Edit::Move { key: key(&p, 1), to: at(1.5, 2.5) }, Edit::Delete { key: key(&p, 2) }, Edit::Add { prototype: 1, transform: at(3.0, 4.0) }],
         };
@@ -565,13 +578,13 @@ mod overrides_tests {
 
     #[test]
     fn overrides_sit_over_the_cooks_choice_and_none_changes_nothing() {
-        let cooked = PlantTuning { exponents: [0.9, 1.1], twig_cap: 8.0, part_px: 1.5, twig_px: 0.0 };
+        let cooked = PlantTuning { exponents: [0.9, 1.1], twig_cap: 8.0, part_px: 1.5, twig_px: 0.0, max_boost: 0.0 };
         assert_eq!(Overrides::NONE.apply(cooked), cooked);
         assert_eq!(Overrides::NONE.count(), 0);
-        let o = Overrides { level_bias: 2.0, twig_cap: Some(16.0), part_px: None, exponents: Some([1.0, 1.0]), twig_px: Some(0.75) };
+        let o = Overrides { level_bias: 2.0, twig_cap: Some(16.0), part_px: None, exponents: Some([1.0, 1.0]), twig_px: Some(0.75), max_boost: Some(8.0) };
         let t = o.apply(cooked);
         assert_eq!((t.twig_cap, t.part_px, t.exponents, t.twig_px), (16.0, 1.5, [1.0, 1.0], 0.75));
-        assert_eq!(o.count(), 4);
+        assert_eq!(o.count(), 5);
         assert!(o.validate().is_ok() && Overrides { level_bias: 8.0, ..o }.validate().is_err());
         assert!(Overrides { twig_cap: Some(5.0), ..Overrides::NONE }.validate().is_err());
         assert!(Overrides { twig_px: Some(0.6), ..Overrides::NONE }.validate().is_err());
@@ -580,10 +593,10 @@ mod overrides_tests {
 
     #[test]
     fn overrides_round_trip_through_json_and_bad_ones_are_refused() {
-        let o = Overrides { level_bias: 0.5, twig_cap: Some(8.0), part_px: Some(1.75), exponents: Some([0.75, 1.25]), twig_px: Some(0.5) };
+        let o = Overrides { level_bias: 0.5, twig_cap: Some(8.0), part_px: Some(1.75), exponents: Some([0.75, 1.25]), twig_px: Some(0.5), max_boost: Some(4.0) };
         assert_eq!(Overrides::from_json(&o.to_json()).unwrap(), o);
         assert_eq!(Overrides::from_json(&Overrides::NONE.to_json()).unwrap(), Overrides::NONE);
-        for bad in [json!({"level_bias": 9.0}), json!({"twig_cap": 3.0}), json!({"twig_px": 0.6}), json!({"colour": 1}), json!([1]), json!({"exponents": [1.0]})] {
+        for bad in [json!({"level_bias": 9.0}), json!({"twig_cap": 3.0}), json!({"twig_px": 0.6}), json!({"max_boost": 5.0}), json!({"colour": 1}), json!([1]), json!({"exponents": [1.0]})] {
             assert!(Overrides::from_json(&bad).is_err(), "{bad}");
         }
         let m = MaterialOverride { material: 2, role: Some(Role::Foliage), section: Some(1) };

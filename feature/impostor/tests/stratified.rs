@@ -9,19 +9,29 @@ const SIZE: u32 = 32;
 const FRAMES: u32 = 16;
 
 fn software() -> Option<(wgpu::Device, wgpu::Queue)> {
-    let instance = wgpu::Instance::default();
+    let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::LowPower,
         force_fallback_adapter: true,
         compatible_surface: None,
         ..Default::default()
     }))
-    .ok()?;
-    pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        required_limits: adapter.limits(),
-        ..Default::default()
-    }))
-    .ok()
+    .ok();
+    let device = adapter.and_then(|adapter| {
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_limits: adapter.limits(),
+            ..Default::default()
+        }))
+        .ok()
+    });
+    if device.is_none() {
+        // Straight to stderr: the harness keeps `eprintln!` of a passing test back.
+        let _ = std::io::Write::write_all(
+            &mut std::io::stderr(),
+            b"SKIPPED, not verified: no software adapter\n",
+        );
+    }
+    device
 }
 
 /// `impostor_stratified` as the shader file has it, with the steps it takes.
@@ -94,7 +104,6 @@ fn draws(device: &wgpu::Device, queue: &wgpu::Queue, frames: u32) -> Vec<[f32; 2
 #[test]
 fn a_pixels_draws_cover_the_range_evenly_over_a_few_frames() {
     let Some((device, queue)) = software() else {
-        eprintln!("skipped: no software adapter");
         return;
     };
     let all = draws(&device, &queue, FRAMES);
@@ -121,7 +130,6 @@ fn a_pixels_draws_cover_the_range_evenly_over_a_few_frames() {
 fn a_pixels_draws_stay_even_over_the_frames_whose_jitter_lands_in_one_place() {
     const LONG: u32 = 128;
     let Some((device, queue)) = software() else {
-        eprintln!("skipped: no software adapter");
         return;
     };
     let all = draws(&device, &queue, LONG);
@@ -155,7 +163,6 @@ fn a_pixels_draws_stay_even_over_the_frames_whose_jitter_lands_in_one_place() {
 #[test]
 fn the_two_draws_and_neighbouring_pixels_differ() {
     let Some((device, queue)) = software() else {
-        eprintln!("skipped: no software adapter");
         return;
     };
     let all = draws(&device, &queue, FRAMES);

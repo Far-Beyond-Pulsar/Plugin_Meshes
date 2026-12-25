@@ -9,8 +9,26 @@ use helio_mats::{MaterialRow, MaterialStandIn, SharedTemplateRegistry};
 use helio_pass_impostor::{BakeBatch, BakeJob, BakeSlot, Baker, ImpostorRuntime};
 use wgpu::util::DeviceExt;
 
+/// Says that a test did not run. Written to stderr itself, not with
+/// `eprintln!`: the harness keeps that back for a test that passes, so a run
+/// without a GPU would read as all passed.
+pub fn skipped(why: &str) {
+    use std::io::Write as _;
+    let thread = std::thread::current();
+    let test = thread.name().unwrap_or("a test");
+    let _ = writeln!(std::io::stderr(), "SKIPPED, not verified: {test}: {why}");
+}
+
 pub fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
-    let instance = wgpu::Instance::default();
+    let device = request_device();
+    if device.is_none() {
+        skipped("no GPU adapter");
+    }
+    device
+}
+
+fn request_device() -> Option<(wgpu::Device, wgpu::Queue)> {
+    let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
         ..Default::default()

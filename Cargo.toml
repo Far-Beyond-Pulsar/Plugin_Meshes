@@ -33,9 +33,10 @@ dll = ["editor", "plugin_editor_api/editor", "plugin_editor_api/shared-dylibs"]
 # Preparing meshes (impostor atlases): the editor and packaging. A game is
 # built without it.
 prepare = ["gpu", "meshes_component/prepare", "dep:asset_preparation"]
-editor = ["prepare", "dep:meshes_editor", "dep:clade_editor", "dep:pulsar_mcp", "dep:engine_state", "dep:helio-clade-format", "dep:plugin_manager", "dep:ui_level_editor", "dep:ui_common", "dep:ui", "dep:pulsar_scene_model", "meshes_component/editor", "plugin_editor_api/editor"]
+editor = ["prepare", "dep:meshes_editor", "dep:clade_editor", "dep:pulsar_mcp", "dep:engine_state", "dep:helio-clade-format", "dep:plugin_manager", "dep:ui_level_editor", "dep:ui_common", "dep:ui", "dep:pulsar_scene_model", "meshes_component/editor", "plugin_editor_api/editor", "dep:rust-i18n"]
 
 [dependencies]
+rust-i18n = { workspace = true, optional = true }
 # The meshes' api, re-exported for hosts and tests (`helio_mesh_api`).
 helio-mesh-api = { path = "api", default-features = false }
 # The ray-traced scene's settings group (`helio_pass_mesh_rays::RAY_TRACING`).

@@ -404,6 +404,29 @@ pub static IMPOSTORS: Group = Group {
             false,
             "Trace the distant trees' sun shadows in water reflections too. Off: only the main view traces them. On costs a ray per reflected pixel while reflective water is in view",
         ))),
+        advanced(only_when("traced_shadows", "true", toggle(
+            "fog_shadows",
+            "Traced Tree Shadows in Fog",
+            SHADOWS,
+            false,
+            "Give ray fog the distant trees' sun shadows from a small map of the sun's shadow, which fog reads without tracing. Only where ray fog reads the shadow maps (no ray tracing). Off: fog does not see trees that are traced",
+        ))),
+        advanced(only_when("fog_shadows", "true", integer(
+            "fog_shadow_resolution",
+            "Fog Shadow Map Size",
+            SHADOWS,
+            (256, 1024),
+            512,
+            "Texels along a side of the fog's sun map. More sharpens the shafts and takes four times the memory and work at double the size",
+        ))),
+        advanced(metres(only_when("fog_shadows", "true", integer(
+            "fog_shadow_reach",
+            "Fog Shadow Reach",
+            SHADOWS,
+            (128, 1024),
+            512,
+            "How far each way from the camera fog sees the traced trees. Farther spreads the same texels over more ground, so the shafts are softer",
+        )))),
         advanced(only_when("traced_shadows", "true", integer(
             "traced_shadow_first_cascade",
             "Near Range Kept in Shadow Maps",
@@ -572,6 +595,10 @@ pub struct ImpostorSettings {
     pub traced_shadow_block: u32,
     /// Captures (reflections) trace too.
     pub traced_shadows_in_reflections: bool,
+    /// The coarse sun map fog reads: side (texels) and reach (m).
+    pub fog_shadows: bool,
+    pub fog_shadow_resolution: u32,
+    pub fog_shadow_reach: f32,
     /// The first sun cascade traced casters leave.
     pub traced_first_cascade: u32,
     /// A traced grid cell's side (m).
@@ -646,6 +673,10 @@ impl ImpostorSettings {
             traced_shadows: settings.bool("traced_shadows"),
             traced_shadow_block: settings.number("traced_shadow_block").max(1.0) as u32,
             traced_shadows_in_reflections: settings.bool("traced_shadows_in_reflections"),
+            fog_shadows: settings.bool("fog_shadows"),
+            // The build shader runs 8x8 texels a group.
+            fog_shadow_resolution: (settings.number("fog_shadow_resolution").max(8.0) as u32) & !7,
+            fog_shadow_reach: settings.number("fog_shadow_reach").max(1.0) as f32,
             traced_first_cascade: settings.number("traced_shadow_first_cascade").max(0.0) as u32,
             traced_cell_metres: settings.number("traced_cell_metres").max(1.0) as f32,
         }
@@ -748,6 +779,9 @@ mod tests {
         assert_eq!(s.atlas_upload_bytes, 4 << 20);
         assert!(s.traced_shadows);
         assert!(!s.traced_shadows_in_reflections);
+        assert!(!s.fog_shadows);
+        assert_eq!(s.fog_shadow_resolution, 512);
+        assert_eq!(s.fog_shadow_reach, 512.0);
         assert_eq!(s.traced_shadow_block, 1);
         assert_eq!(s.traced_first_cascade, 2);
     }
@@ -817,6 +851,9 @@ mod tests {
             ("traced_shadow_block", Value::Number(2.0)),
             ("traced_shadows_in_reflections", Value::Bool(true)),
             ("traced_shadow_first_cascade", Value::Number(0.0)),
+            ("fog_shadows", Value::Bool(true)),
+            ("fog_shadow_resolution", Value::Number(1024.0)),
+            ("fog_shadow_reach", Value::Number(256.0)),
             ("traced_cell_metres", Value::Number(16.0)),
             ("near_hull", Value::Bool(true)),
             ("count_pixels", Value::Bool(true)),
@@ -910,7 +947,7 @@ mod tests {
         // Pipeline constants and graph settings.
         for key in ["enabled", "switch_size", "dissolve_band", "draw_distance", "far_quad_distance", "depth_shell",
             "views_per_ray", "mip_bias", "trilinear", "settle_magnified_coverage", "skip_empty_tiles", "near_hull", "march_range_clamp", "flat_below_size",
-            "small_plant_size", "coherent_view_pick", "far_proxy", "march_path", "compute_max_instances", "compute_tile_refs", "compute_max_per_tile", "shadow_early_depth", "traced_shadows", "traced_shadows_in_reflections", "traced_shadow_first_cascade", "traced_cell_metres"] {
+            "small_plant_size", "coherent_view_pick", "far_proxy", "march_path", "compute_max_instances", "compute_tile_refs", "compute_max_per_tile", "shadow_early_depth", "traced_shadows", "traced_shadows_in_reflections", "fog_shadows", "fog_shadow_resolution", "fog_shadow_reach", "traced_shadow_first_cascade", "traced_cell_metres"] {
             assert!(rebuilds(key), "{key}");
         }
         // Read by the host each frame.
