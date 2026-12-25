@@ -125,7 +125,14 @@ fn vg_cluster_transform(c: VgInstanceContext) -> mat4x4<f32> {
 // it once a part (`vg_cluster_place.wgsl`).
 fn vg_part_transform(c: VgInstanceContext, cl: VgCluster, m: mat4x4<f32>, offset: u32) -> mat4x4<f32> {
     return vg_composed_matrix_dithered(VgComposedRef(c.parts_base, c.rank_base), vg_cluster_part(cl) + offset, m,
-        vg_cameras[vg_params.view_index].view_proj, f32(vg_params.height));
+        vg_cameras[vg_params.view_index].view_proj, vg_composed_height());
+}
+
+// The pixels a composed part's size is measured in: the view's height, or, for a draw with no
+// screen (a shadow face, whose params are zero), the texels its camera carries (`view_info.x`).
+fn vg_composed_height() -> f32 {
+    if vg_params.height != 0u { return f32(vg_params.height); }
+    return f32(vg_cameras[vg_params.view_index].view_info.x);
 }
 
 // The matrix that places local vertex `v` of a cluster `cl` (slot `cs`) that is
@@ -158,7 +165,7 @@ fn vg_part_keep(c: VgInstanceContext, cs: u32, cl: VgCluster, m: mat4x4<f32>, v:
         return VG_COMPOSED_KEEP_ALL;
     }
     return vg_composed_keep(VgComposedRef(c.parts_base, c.rank_base), vg_cluster_part(cl) + vgd_vertex_part(cs, cl, v), m,
-        vg_cameras[vg_params.view_index].view_proj, f32(vg_params.height));
+        vg_cameras[vg_params.view_index].view_proj, vg_composed_height());
 }
 
 // Whether the dither of thinned parts leaves this pixel to what is behind

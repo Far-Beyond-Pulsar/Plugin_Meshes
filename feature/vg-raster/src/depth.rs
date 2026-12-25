@@ -25,6 +25,9 @@ pub struct VgDepthInputs<'a> {
     pub objects: &'a wgpu::Buffer,
     pub contexts: &'a wgpu::Buffer,
     pub poses: Option<&'a wgpu::Buffer>,
+    /// The object rows and part rows of the run's published instances; `None`: it has none.
+    pub published_objects: Option<&'a wgpu::Buffer>,
+    pub composed_parts: Option<&'a wgpu::Buffer>,
     pub materials: &'a wgpu::Buffer,
     pub textures: helio_mats::MaterialTextureBindings<'a>,
 }
@@ -45,7 +48,7 @@ pub struct VgDepthRaster {
     alpha: helio_core::gpu_cache::BindGroupSlot,
     scene: helio_core::gpu_cache::BindGroupSlot,
     params: wgpu::Buffer,
-    /// Bound as the composed rows and parts: no instance drawn here has them.
+    /// Bound as the composed rows and parts of a draw with none.
     no_objects: wgpu::Buffer,
     no_parts: wgpu::Buffer,
     no_poses: wgpu::Buffer,
@@ -181,8 +184,8 @@ impl VgDepthRaster {
                     bind(4, i.vg_instances),
                     bind(5, i.objects),
                     bind(6, &self.params),
-                    bind(7, &self.no_objects),
-                    bind(8, &self.no_parts),
+                    bind(7, i.published_objects.unwrap_or(&self.no_objects)),
+                    bind(8, i.composed_parts.unwrap_or(&self.no_parts)),
                     bind(9, i.contexts),
                     bind(10, i.poses.unwrap_or(&self.no_poses)),
                 ],

@@ -12,7 +12,13 @@ struct FaceJob {
     bit: u32,
     // Texels across the face, over the pixels the cull thinks its view has.
     texels: f32,
-    _pad: u32,
+    // Texels across the face.
+    tile: u32,
+    // The dirty bit the published casters are gated on (0: the layer is rebuilt).
+    gate: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 }
 
 @group(0) @binding(0) var<uniform> job: FaceJob;
@@ -23,6 +29,9 @@ struct FaceJob {
 @group(0) @binding(4) var<storage, read_write> face_camera: Camera;
 @group(0) @binding(5) var<storage, read_write> seeds: array<VgInstance>;
 @group(0) @binding(6) var<storage, read_write> seed_counts: array<atomic<u32>>;
+// An owner's casters (`helio_mesh_api::PublishedCasters`), a stand-in while there is none.
+@group(0) @binding(7) var<storage, read> published: array<VgInstance>;
+@group(0) @binding(8) var<storage, read> face_dirty: array<u32>;
 
 // How far an orthographic face's eye is: every caster is at this depth, give or
 // take its size, so its texels are one size wherever it stands. (2^24: a caster
@@ -74,6 +83,8 @@ fn cs_face() {
     camera.proj[0][0] = length(across.xyz) * scale * job.texels;
     camera.proj[1][1] = length(up.xyz) * scale * job.texels;
     camera.position_near = vec4<f32>(eye, near);
+    // What a composed part's size is measured in, for the cull and the raster.
+    camera.view_info.x = job.tile;
     face_camera = camera;
     atomicStore(&seed_counts[VG_INSTANCE_COUNT_WORD], 0u);
 }
@@ -99,4 +110,21 @@ fn cs_seed(@builtin(global_invocation_id) gid: vec3<u32>) {
     instance.flags &= ~(VG_INST_CONE_CULL | VG_INST_IMPOSTOR);
     let at = atomicAdd(&seed_counts[VG_INSTANCE_COUNT_WORD], 1u);
     seeds[at] = instance;
+}
+
+// An owner's published casters, appended after the chosen instances: every live one, into a sun's
+// face (an orthographic one, whose w row is constant) whose static layer is being drawn.
+@compute @workgroup_size(64)
+fn cs_published(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if gid.x >= arrayLength(&published) { return; }
+    var instance = published[gid.x];
+    if (instance.flags & VG_INST_ENABLED) == 0u { return; }
+    if job.face >= arrayLength(&shadow_matrices) { return; }
+    if length(row(shadow_matrices[job.face].mat, 3u).xyz) > 1e-6 { return; }
+    if job.gate != 0u && (job.face >= arrayLength(&face_dirty) || (face_dirty[job.face] & job.gate) == 0u) {
+        return;
+    }
+    instance.flags &= ~(VG_INST_CONE_CULL | VG_INST_IMPOSTOR);
+    let at = atomicAdd(&seed_counts[VG_INSTANCE_COUNT_WORD], 1u);
+    if at < arrayLength(&seeds) { seeds[at] = instance; }
 }

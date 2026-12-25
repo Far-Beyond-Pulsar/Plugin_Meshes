@@ -63,7 +63,9 @@ struct FaceJob {
     face: u32,
     bit: u32,
     texels: f32,
-    _pad: u32,
+    tile: u32,
+    gate: u32,
+    _pad: [u32; 3],
 }
 
 fn shader_source() -> String {
@@ -81,6 +83,9 @@ pub struct VgShadowCasters {
     layout: wgpu::BindGroupLayout,
     face: DeferredCompute,
     seed: DeferredCompute,
+    seed_published: DeferredCompute,
+    /// Bound as the published casters of a frame that has none.
+    no_published: wgpu::Buffer,
     jobs: wgpu::Buffer,
     camera: wgpu::Buffer,
     counts: wgpu::Buffer,
@@ -183,7 +188,7 @@ impl VgShadowCasters {
                 ty: match binding {
                     0 => wgpu::BufferBindingType::Uniform,
                     _ => wgpu::BufferBindingType::Storage {
-                        read_only: binding < 4,
+                        read_only: binding < 4 || binding > 6,
                     },
                 },
                 has_dynamic_offset: binding == 0,
@@ -193,14 +198,14 @@ impl VgShadowCasters {
         };
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("VG Shadow Faces BGL"),
-            entries: &std::array::from_fn::<_, 7, _>(|b| entry(b as u32)),
+            entries: &std::array::from_fn::<_, 9, _>(|b| entry(b as u32)),
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("VG Shadow Faces PL"),
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let [face, seed] = ["cs_face", "cs_seed"].map(|entry| {
+        let [face, seed, seed_published] = ["cs_face", "cs_seed", "cs_published"].map(|entry| {
             helio_core::shader::create_compute_pipeline_deferred(
                 device,
                 wgpu::ComputePipelineDescriptor {
@@ -240,6 +245,12 @@ impl VgShadowCasters {
             layout,
             face,
             seed,
+            seed_published,
+            no_published: buffer(
+                "VG Shadow No Published",
+                INSTANCE_BYTES,
+                wgpu::BufferUsages::STORAGE,
+            ),
             jobs: buffer(
                 "VG Shadow Face Jobs",
                 MAX_FACES as u64 * JOB_STRIDE,
@@ -330,6 +341,7 @@ impl ClusterCasterDrawer for VgShadowCasters {
             && self.raster.is_ready()
             && self.face.is_ready()
             && self.seed.is_ready()
+            && self.seed_published.is_ready()
     }
 
     fn revision(&self) -> u64 {
@@ -356,7 +368,12 @@ impl ClusterCasterDrawer for VgShadowCasters {
     ) {
         let faces = &faces[..faces.len().min(MAX_FACES)];
         let rows = (frame.instances.size() / INSTANCE_BYTES) as u32;
-        if faces.is_empty() || rows == 0 {
+        let published_rows = frame
+            .published
+            .map_or(0, |p| (p.instances.size() / INSTANCE_BYTES) as u32);
+        // The seeds: the chosen rows and every published one.
+        let seeded_rows = rows + published_rows;
+        if faces.is_empty() || seeded_rows == 0 {
             return;
         }
         let Some((stream, largest)) = self.runtime.with_store(|store| {
@@ -373,7 +390,9 @@ impl ClusterCasterDrawer for VgShadowCasters {
                 face: face.face,
                 bit: face.bit,
                 texels: face.tile[2] as f32 / VIEW_PX as f32,
-                _pad: 0,
+                tile: face.tile[2],
+                gate: face.gate,
+                _pad: [0; 3],
             }));
         }
         frame.queue.write_buffer(&self.jobs, 0, &jobs);
@@ -383,11 +402,11 @@ impl ClusterCasterDrawer for VgShadowCasters {
         if held
             .seeds
             .as_ref()
-            .is_none_or(|seeds| seeds.size() < u64::from(rows) * INSTANCE_BYTES)
+            .is_none_or(|seeds| seeds.size() < u64::from(seeded_rows) * INSTANCE_BYTES)
         {
             held.seeds = Some(frame.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("VG Shadow Seeds"),
-                size: u64::from(rows.next_power_of_two()) * INSTANCE_BYTES,
+                size: u64::from(seeded_rows.next_power_of_two()) * INSTANCE_BYTES,
                 usage: wgpu::BufferUsages::STORAGE,
                 mapped_at_creation: false,
             }));
@@ -410,12 +429,12 @@ impl ClusterCasterDrawer for VgShadowCasters {
             },
             tree: None,
             materials: Some(frame.materials),
-            instance_count: rows,
+            instance_count: seeded_rows,
             first_seeded: 0,
-            demand: VgCullDemand::for_instances(rows, largest),
+            demand: VgCullDemand::for_instances(seeded_rows, largest),
             remaps: None,
-            published_objects: None,
-            composed_parts: None,
+            published_objects: frame.published.map(|p| &p.objects),
+            composed_parts: frame.published.map(|p| &p.composed_parts),
             poses: frame.poses,
             classic_while_compiling: false,
             instance_count_words: Some(&self.counts),
@@ -444,6 +463,8 @@ impl ClusterCasterDrawer for VgShadowCasters {
                 objects: frame.objects,
                 contexts: &bins.contexts,
                 poses: frame.poses,
+                published_objects: frame.published.map(|p| &p.objects),
+                composed_parts: frame.published.map(|p| &p.composed_parts),
                 materials: frame.materials,
                 textures: frame.textures,
             },
@@ -475,6 +496,13 @@ impl ClusterCasterDrawer for VgShadowCasters {
                 whole(4, &self.camera),
                 whole(5, &seeds),
                 whole(6, &self.counts),
+                whole(
+                    7,
+                    frame
+                        .published
+                        .map_or(&self.no_published, |p| &p.instances),
+                ),
+                whole(8, frame.face_dirty),
             ];
             let mut entries = vec![wgpu::BindGroupEntry {
                 binding: 0,
@@ -510,6 +538,11 @@ impl ClusterCasterDrawer for VgShadowCasters {
                 pass.dispatch_workgroups(1, 1, 1);
                 pass.set_pipeline(&self.seed);
                 pass.dispatch_workgroups(rows.div_ceil(64), 1, 1);
+                // The published casters do not move: they belong to the static layer.
+                if published_rows > 0 && !face.moving {
+                    pass.set_pipeline(&self.seed_published);
+                    pass.dispatch_workgroups(published_rows.div_ceil(64), 1, 1);
+                }
             }
             held.cull.record_phase(
                 cmds,

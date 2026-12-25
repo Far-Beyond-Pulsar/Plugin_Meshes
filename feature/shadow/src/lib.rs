@@ -187,6 +187,9 @@ pub struct MeshShadowDrawer {
     control: ShadowAtlasControl,
     supports_multi_draw_count: bool,
     draw_slots: helio_mesh_api::DrawSlots,
+    /// Bound as the instance rows, object rows and caster marks of a cluster draw that holds only
+    /// published casters (zero: no live row, no mark).
+    no_cluster_rows: wgpu::Buffer,
 
     caster_cull: Option<caster_cull::CasterCull>,
     movable_cull: Option<caster_cull::CasterCull>,
@@ -357,6 +360,12 @@ impl MeshShadowDrawer {
             control,
             supports_multi_draw_count,
             draw_slots: helio_mesh_api::DrawSlots::default(),
+            no_cluster_rows: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("MeshShadow/NoClusterRows"),
+                size: 256,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            }),
             caster_cull,
             movable_cull,
             spread_cull,
@@ -497,6 +506,15 @@ impl RenderPass for MeshShadowDrawer {
         }
 
         let proxy_drawer = self.proxies.drawer();
+        // An owner's cluster casters are asked for only while they can be drawn.
+        let clusters_ready = self
+            .proxies
+            .clusters()
+            .is_some_and(|clusters| clusters.ready());
+        let cluster_source = self
+            .proxies
+            .cluster_source()
+            .filter(|_| clusters_ready && self.caster_cull.is_some());
         let representation = ctx.rows(self.ports.representation);
         // Casters drawn from their clusters: with the rows of the virtualised
         // instances, their owner, and a cull to choose them.
@@ -507,7 +525,7 @@ impl RenderPass for MeshShadowDrawer {
         let cluster_rows = ctx
             .rows(self.ports.vg_instances)
             .zip(ctx.rows(self.ports.objects))
-            .filter(|_| clusters.as_ref().is_some_and(|clusters| clusters.ready()));
+            .filter(|_| clusters_ready);
         let cluster_object_rows = representation
             .as_ref()
             .filter(|_| cluster_rows.is_some())
@@ -530,7 +548,10 @@ impl RenderPass for MeshShadowDrawer {
                 .iter()
                 .fold(0u64, |all, source| all.rotate_left(7) ^ source.revision())
                 .rotate_left(7)
-                ^ clusters.as_ref().map_or(0, |clusters| clusters.revision());
+                ^ clusters.as_ref().map_or(0, |clusters| clusters.revision())
+                ^ cluster_source
+                    .as_ref()
+                    .map_or(0, |source| source.revision().rotate_left(23));
             if self
                 .proxy_key
                 .replace((state, view, casters_revision))
@@ -582,6 +603,52 @@ impl RenderPass for MeshShadowDrawer {
             let row = svc.face as u64 * MATRIX_ROW_BYTES;
             cmds.copy_buffer_to_buffer(matrices, row, &self.drawn_matrices, row, MATRIX_ROW_BYTES);
         }
+
+        // The sun's static faces an owner's cluster casters go into, and their gates.
+        let static_gate = FACE_REGION_GATES[2];
+        let mut sun_faces: Vec<(usize, u32, bool)> = Vec::new();
+        if cluster_source.is_some() {
+            if let Some(spread) = atlas.spread.filter(|s| s.next == 0) {
+                if residency.residents[spread.face / 6].light_type == 0 {
+                    sun_faces.push((spread.face, 0, true));
+                }
+            }
+            for svc in selected {
+                let r = &residency.residents[svc.face / 6];
+                if atlas.static_work
+                    && svc.mode == ShadowFaceMode::InPlace
+                    && r.flags & 16 == 0
+                    && r.light_type == 0
+                {
+                    let gate = if svc.static_dirty { 0 } else { static_gate };
+                    sun_faces.push((svc.face, gate, false));
+                }
+            }
+        }
+        let published = match cluster_source.as_ref().filter(|_| !sun_faces.is_empty()) {
+            Some(source) => {
+                let write = |buffer: &wgpu::Buffer, offset: u64, bytes: &[u8]| {
+                    ctx.write_buffer(buffer, offset, bytes)
+                };
+                source.casters(
+                    &helio_mesh_api::ShadowSourceFrame {
+                        device: ctx.device,
+                        shadow_matrices: desired,
+                        face_dirty: &self.dirty_buffers.face_dirty,
+                        origin: [
+                            ctx.world_origin.x as f32,
+                            ctx.world_origin.y as f32,
+                            ctx.world_origin.z as f32,
+                            0.0,
+                        ],
+                        write: &write,
+                        cluster_casters: true,
+                    },
+                    &mut cmds,
+                )
+            }
+            None => None,
+        };
 
         // Source casters (e.g. stored foliage impostors)
         let sources = if self.sources_cast && proxy_drawer.is_some() {
@@ -638,6 +705,7 @@ impl RenderPass for MeshShadowDrawer {
                         0.0,
                     ],
                     write: &write,
+                    cluster_casters: published.is_some(),
                 };
                 for source in &sources {
                     source.prepare_faces(&frame, &source_jobs);
@@ -1099,7 +1167,16 @@ impl RenderPass for MeshShadowDrawer {
         }
 
         // Casters drawn from their clusters, into every layer drawn above.
-        if let (Some(clusters), Some((instances, objects))) = (&clusters, &cluster_rows) {
+        let cluster_rows = cluster_rows
+            .as_ref()
+            .map(|(instances, objects)| (&instances.buffer, &objects.buffer))
+            // No scene instance is drawn from clusters: the published ones alone.
+            .or_else(|| {
+                published
+                    .as_ref()
+                    .map(|_| (&self.no_cluster_rows, &self.no_cluster_rows))
+            });
+        if let (Some(clusters), Some((instances, objects))) = (&clusters, cluster_rows) {
             let face = |cull: &'_ Option<caster_cull::CasterCull>, face: usize, rebuilt: bool| {
                 let (casters, bit) = cull.as_ref()?.cluster_casters(face)?;
                 Some((casters.clone(), bit, face, rebuilt))
@@ -1109,6 +1186,14 @@ impl RenderPass for MeshShadowDrawer {
                 [tile.x, tile.y, tile.size]
             };
             let mut layers = Vec::new();
+            // The dirty bit a face's published casters are gated on; the marked casters are
+            // gated already.
+            let gate_of = |face: usize| {
+                sun_faces
+                    .iter()
+                    .find(|sun| sun.0 == face)
+                    .map_or(0, |sun| sun.1)
+            };
             if let (Some(job), Some(view)) = (
                 atlas.spread.filter(|job| job.next == 0),
                 atlas.spread_back_view.as_ref(),
@@ -1137,6 +1222,44 @@ impl RenderPass for MeshShadowDrawer {
                     }),
                 );
             }
+            // A sun face with no marked caster still takes the published ones.
+            if published.is_some() {
+                for &(sun_face, _, spread) in &sun_faces {
+                    let (view, matrices) = if spread {
+                        match atlas.spread_back_view.as_ref() {
+                            Some(view) => (view, spread_mat_buf),
+                            None => continue,
+                        }
+                    } else {
+                        (&atlas.static_face_view, desired)
+                    };
+                    if layers
+                        .iter()
+                        .any(|(f, _, _, _, moving)| f.2 == sun_face && !*moving)
+                    {
+                        continue;
+                    }
+                    let tile = if spread {
+                        atlas
+                            .spread
+                            .map(|job| [job.tile.x, job.tile.y, job.tile.size])
+                    } else {
+                        Some(tile_of(sun_face))
+                    };
+                    let Some(tile) = tile else { continue };
+                    let rebuilt = selected
+                        .iter()
+                        .find(|s| s.face == sun_face)
+                        .is_none_or(|s| s.static_dirty);
+                    layers.push((
+                        (self.no_cluster_rows.clone(), 0, sun_face, rebuilt || spread),
+                        matrices,
+                        view,
+                        tile,
+                        false,
+                    ));
+                }
+            }
             let faces: Vec<_> = layers
                 .iter()
                 .map(
@@ -1146,6 +1269,7 @@ impl RenderPass for MeshShadowDrawer {
                             matrices,
                             casters,
                             bit: *bit,
+                            gate: if *moving { 0 } else { gate_of(*face) },
                             view,
                             tile: *tile,
                             moving: *moving,
@@ -1165,8 +1289,10 @@ impl RenderPass for MeshShadowDrawer {
                         let frame = helio_mesh_api::ClusterCasterFrame {
                             device: ctx.device,
                             queue: ctx.queue,
-                            instances: &instances.buffer,
-                            objects: &objects.buffer,
+                            instances,
+                            objects,
+                            face_dirty: &self.dirty_buffers.face_dirty,
+                            published: published.as_ref(),
                             poses: poses.as_ref().map(|rows| &rows.buffer),
                             materials,
                             textures,
