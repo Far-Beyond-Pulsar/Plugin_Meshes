@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::components::StaticMeshDraw;
+use crate::components::static_mesh_draw::key_words;
 
 fn skeletal_mesh_draw_dispatch(
     mirror: &pulsar_scenedb::gpu::GpuMirrorHandle,
@@ -35,6 +36,7 @@ pulsar_scenedb::pulsar_reflection::inventory::submit! {
 /// The draw data for the skinned `mesh`: each section with its own slot's
 /// material row.
 pub(super) fn skinned_draw(mesh: &SkeletalMeshComponent) -> StaticMeshDraw {
+    let clusters = mesh.clusters();
     StaticMeshDraw {
         bounds_local: mesh.bounds_local,
         flags: helio_mesh_api::INSTANCE_FLAG_MOVABLE
@@ -43,10 +45,10 @@ pub(super) fn skinned_draw(mesh: &SkeletalMeshComponent) -> StaticMeshDraw {
                 0
             } else {
                 helio_mesh_api::INSTANCE_FLAG_NO_DECALS
-            },
-        // Skinned meshes are never virtual geometry.
-        vg_asset: [0; 4],
-        // Nor do they have impostors.
+            }
+            | clusters.map_or(0, |_| helio_mesh_api::INSTANCE_FLAG_VIRTUAL_GEOMETRY),
+        vg_asset: key_words(clusters.map_or(0, |clusters| clusters.content)),
+        // Skinned meshes have no impostors.
         impostor: [0; 4],
         sections: mesh.mesh_sections.iter().map(Into::into).collect(),
     }

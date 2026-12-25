@@ -43,7 +43,8 @@ fn mesh(movability: ObjectMovability) -> StaticMeshComponent {
             vertex(1.0, 0.0),
             vertex(0.0, 1.0),
             vertex(1.0, 1.0),
-        ].into(),
+        ]
+        .into(),
         indices: vec![0, 1, 2, 2, 1, 3].into(),
         mesh_sections: vec![
             meshes_component::mesh_cache::MeshSection {
@@ -169,7 +170,12 @@ fn place(scene: &mut SceneDb, name: &str, position: [f64; 3]) -> Entity {
         .world
         .spawn_object(SpawnObject::new(name))
         .expect("spawn object");
-    scene.world.get_mut::<Transform>(object).unwrap().get_mut().position = position;
+    scene
+        .world
+        .get_mut::<Transform>(object)
+        .unwrap()
+        .get_mut()
+        .position = position;
     object
 }
 
@@ -274,7 +280,12 @@ fn moving_a_folder_moves_the_meshes_inside_it() {
     for frame in 1..=4 {
         let x = f64::from(frame) * 2.5;
         // One write, to the folder alone.
-        scene.world.get_mut::<Transform>(folder).unwrap().get_mut().position = [x, 0.0, 0.0];
+        scene
+            .world
+            .get_mut::<Transform>(folder)
+            .unwrap()
+            .get_mut()
+            .position = [x, 0.0, 0.0];
         let out = join.run(&mut scene);
         for (n, child) in children.iter().enumerate() {
             assert_eq!(
@@ -365,7 +376,12 @@ fn a_mesh_on_a_planet_keeps_its_millimetres() {
     };
     let mut scene = SceneDb::new();
     let folder = place(&mut scene, "folder", [1000.0, 6_371_002.371, -300.0]);
-    scene.world.get_mut::<Transform>(folder).unwrap().get_mut().rotation = [0.0, 90.0, 0.0];
+    scene
+        .world
+        .get_mut::<Transform>(folder)
+        .unwrap()
+        .get_mut()
+        .rotation = [0.0, 90.0, 0.0];
     let (leaf, instance) = mesh_on(
         &mut scene,
         Some(folder),
@@ -386,8 +402,12 @@ fn a_mesh_on_a_planet_keeps_its_millimetres() {
     let origin = glam::DVec3::new(1024.0, 6_371_328.0, 0.0);
     for frame in 0..4 {
         let step = f64::from(frame) * 0.001;
-        scene.world.get_mut::<Transform>(folder).unwrap().get_mut().position =
-            [1000.0 + step, 6_371_002.371, -300.0 - step];
+        scene
+            .world
+            .get_mut::<Transform>(folder)
+            .unwrap()
+            .get_mut()
+            .position = [1000.0 + step, 6_371_002.371, -300.0 - step];
         let out = join.run_at(&mut scene, origin);
         let got = glam::Vec3::from_slice(&position_of(&join, &out, instance));
         let world = engine_backend::scene::hierarchy_transform::world_matrix_of(&scene.world, leaf)
@@ -483,10 +503,12 @@ fn hierarchical_scenes_follow_only_what_moved() {
     };
     let mut scene = SceneDb::new();
     let folder = place(&mut scene, "folder", [0.0; 3]);
-    let at = |x: f64| Transform::new(TransformValue {
-        position: [x, 0.0, 0.0],
-        ..TransformValue::default()
-    });
+    let at = |x: f64| {
+        Transform::new(TransformValue {
+            position: [x, 0.0, 0.0],
+            ..TransformValue::default()
+        })
+    };
     let (inner_object, inner) = mesh_on(&mut scene, Some(folder), at(1.0));
     let (_, other_inner) = mesh_on(&mut scene, Some(folder), at(2.0));
     let (loose_object, loose) = mesh_on(&mut scene, None, at(50.0));
@@ -538,7 +560,12 @@ fn hierarchical_scenes_follow_only_what_moved() {
     );
 
     // The whole folder moves: its contents follow, loose objects do not.
-    scene.world.get_mut::<Transform>(folder).unwrap().get_mut().position = [10.0, 0.0, 0.0];
+    scene
+        .world
+        .get_mut::<Transform>(folder)
+        .unwrap()
+        .get_mut()
+        .position = [10.0, 0.0, 0.0];
     let out = join.run(&mut scene);
     assert_eq!(position_of(&join, &out, inner), [11.0, 4.0, 0.0]);
     assert_eq!(position_of(&join, &out, other_inner), [12.0, 0.0, 0.0]);
@@ -558,7 +585,12 @@ fn hierarchical_scenes_follow_only_what_moved() {
         "same place after reparenting"
     );
     // Now it moves with the folder.
-    scene.world.get_mut::<Transform>(folder).unwrap().get_mut().position = [20.0, 0.0, 0.0];
+    scene
+        .world
+        .get_mut::<Transform>(folder)
+        .unwrap()
+        .get_mut()
+        .position = [20.0, 0.0, 0.0];
     let out = join.run(&mut scene);
     assert_eq!(position_of(&join, &out, loose), [60.0, 0.0, 0.0]);
     assert_eq!(position_of(&join, &out, inner), [21.0, 4.0, 0.0]);
@@ -577,7 +609,12 @@ fn frame_members_are_placed_in_their_frame_and_follow_the_table() {
     };
     let mut scene = SceneDb::new();
     let ship = place(&mut scene, "ship", [100.0, 0.0, 0.0]);
-    scene.world.get_mut::<Transform>(ship).unwrap().get_mut().rotation = [0.0, 30.0, 0.0];
+    scene
+        .world
+        .get_mut::<Transform>(ship)
+        .unwrap()
+        .get_mut()
+        .rotation = [0.0, 30.0, 0.0];
     let room = scene
         .world
         .spawn_object(
@@ -776,14 +813,16 @@ fn a_cut_away_mesh_publishes_its_flag_and_box() {
     }
     let flag = helio_mesh_api::INSTANCE_FLAG_CUT_AWAY;
     let out = join.run(&mut scene);
-    assert!(join
-        .mesh_rows(&out, cut)
-        .iter()
-        .all(|row| row.flags & flag != 0));
-    assert!(join
-        .mesh_rows(&out, plain)
-        .iter()
-        .all(|row| row.flags & flag == 0));
+    assert!(
+        join.mesh_rows(&out, cut)
+            .iter()
+            .all(|row| row.flags & flag != 0)
+    );
+    assert!(
+        join.mesh_rows(&out, plain)
+            .iter()
+            .all(|row| row.flags & flag == 0)
+    );
     let boxes = join.read::<[f32; 8]>(&out, helio_mesh_api::MESH_CUT_AWAY.name());
     assert_eq!(
         boxes[cut.index() as usize],
@@ -795,4 +834,98 @@ fn a_cut_away_mesh_publishes_its_flag_and_box() {
     let out = join.run(&mut scene);
     let boxes = join.read::<[f32; 8]>(&out, helio_mesh_api::MESH_CUT_AWAY.name());
     assert_eq!(boxes[cut.index() as usize], [0.0; 8]);
+}
+
+/// A row says where its object was last frame, for motion vectors, whichever way the join wrote
+/// it: every row (an object was added), the moved ones alone, or none because nothing moved.
+#[test]
+fn a_row_says_where_its_object_was_last_frame() {
+    let Some((device, queue)) = device() else {
+        eprintln!("skipping: no GPU adapter available");
+        return;
+    };
+    let mut scene = SceneDb::new();
+    let (walker_object, walker) = mesh_on(&mut scene, None, at_x(0.0));
+    let (other_object, other) = mesh_on(&mut scene, None, at_x(50.0));
+    // Enough that one of them moving is not most of the scene.
+    for n in 0..16 {
+        mesh_on(&mut scene, None, at_x(100.0 + f64::from(n)));
+    }
+    engine_backend::scene::ensure_gpu_mirror(&mut scene, Arc::clone(&device), Arc::clone(&queue));
+    let mut join = join_for(&device, &queue);
+    let to = |scene: &mut SceneDb, object: Entity, x: f64| {
+        scene
+            .world
+            .get_mut::<Transform>(object)
+            .unwrap()
+            .get_mut()
+            .position[0] = x;
+    };
+    // [last frame's, this frame's] x of the walker's and the other's rows, both sections alike.
+    let mut frame_at = |scene: &mut SceneDb, origin: f64| {
+        let out = join.run_at(scene, glam::DVec3::X * origin);
+        let moved_alone = out
+            .get(helio_pass_object_batch::scene_join::OBJECTS_MOVED_KEY)
+            .is_some_and(|list| list.content_generation != 0);
+        let [walker, other] = [walker, other].map(|instance| {
+            let rows = join.mesh_rows(&out, instance);
+            let xs = rows
+                .iter()
+                .map(|row| [row.prev_transform[3][0], row.transform[3][0]]);
+            let xs: Vec<[f32; 2]> = xs.collect();
+            assert_eq!(xs, [xs[0]; 2]);
+            xs[0]
+        });
+        (walker, other, moved_alone)
+    };
+    let mut frame = |scene: &mut SceneDb| frame_at(scene, 0.0);
+
+    assert_eq!(frame(&mut scene), ([0.0, 0.0], [50.0, 50.0], false), "new");
+    to(&mut scene, walker_object, 1.0);
+    assert_eq!(
+        frame(&mut scene).0,
+        [0.0, 1.0],
+        "moved the frame after every row was written"
+    );
+    to(&mut scene, walker_object, 2.0);
+    assert_eq!(
+        frame(&mut scene),
+        ([1.0, 2.0], [50.0, 50.0], true),
+        "still moving"
+    );
+    to(&mut scene, other_object, 51.0);
+    assert_eq!(
+        frame(&mut scene),
+        ([2.0, 2.0], [50.0, 51.0], true),
+        "one stopped, one moves"
+    );
+    let (walker_at, other_at, _) = frame(&mut scene);
+    assert_eq!(
+        (walker_at, other_at),
+        ([2.0, 2.0], [51.0, 51.0]),
+        "nothing moves"
+    );
+
+    // An object is added in the frame the walker moves, then enough that the rows' buffer grows.
+    for (added, x) in [(1, 3.0), (200, 4.0)] {
+        for n in 0..added {
+            mesh_on(&mut scene, None, at_x(200.0 + f64::from(n)));
+        }
+        to(&mut scene, walker_object, x);
+        let (walker_at, other_at, moved_alone) = frame(&mut scene);
+        assert!(!moved_alone);
+        assert_eq!(walker_at, [x as f32 - 1.0, x as f32], "{added} added");
+        assert_eq!(other_at, [51.0, 51.0]);
+    }
+    to(&mut scene, other_object, 52.0);
+    let (walker_at, other_at, _) = frame(&mut scene);
+    assert_eq!((walker_at, other_at), ([4.0, 4.0], [51.0, 52.0]));
+
+    // The world's origin follows the camera: both frames' places are from the new one, as the
+    // previous projection is.
+    to(&mut scene, walker_object, 5.0);
+    let (walker_at, other_at, _) = frame_at(&mut scene, 40.0);
+    assert_eq!((walker_at, other_at), ([-36.0, -35.0], [12.0, 12.0]));
+    let (walker_at, other_at, _) = frame_at(&mut scene, 40.0);
+    assert_eq!((walker_at, other_at), ([-35.0, -35.0], [12.0, 12.0]));
 }

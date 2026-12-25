@@ -25,8 +25,8 @@
 @group(1) @binding(3) var<storage, read_write> stats: array<atomic<u32>>;
 @group(1) @binding(4) var<storage, read> sw_meta: array<u32>;
 
-var<workgroup> sh_pos: array<vec4<f32>, 128>;
-var<workgroup> sh_uv: array<vec2<f32>, 128>;
+var<workgroup> sh_pos: array<vec4<f32>, VG_CLUSTER_MAX_VERTS>;
+var<workgroup> sh_uv: array<vec2<f32>, VG_CLUSTER_MAX_VERTS>;
 
 @compute @workgroup_size(128)
 fn sw_raster_masked_main(
@@ -58,20 +58,24 @@ fn sw_raster_masked_main(
     }
 
     // A composed cluster's parts are placed once each (`vg_cluster_place.wgsl`).
-    let part = vg_place_part(ctx, cs, cl, lid, n_verts);
-    vg_place_claim(part, lid);
+    let verts = vg_thread_vertices(lid);
+    let part = vg_place_part(ctx, cs, cl, verts, n_verts);
+    vg_place_claim(part, verts);
     workgroupBarrier();
-    vg_place_owned(ctx, cl, m, part, lid);
+    vg_place_owned(ctx, cl, m, part, verts);
     workgroupBarrier();
 
-    if (lid < n_verts) {
-        let v = vg_screen_vertex(vg_place_vertex(ctx, cl, m, part), h, lid, size_f);
-        sh_pos[lid] = v;
-        if (cuts) {
-            sh_uv[lid] = vga_uv0(cs, h, lid);
-        }
-        if (count_tiles) {
-            vg_tc_anchor_vertex(v, true, size_f);
+    for (var i = 0u; i < 2u; i++) {
+        let v = verts[i];
+        if (v < n_verts) {
+            let p = vg_screen_vertex(vg_place_vertex(ctx, cs, cl, m, part[i], v), h, v, size_f);
+            sh_pos[v] = p;
+            if (cuts) {
+                sh_uv[v] = vga_uv0(cs, h, v);
+            }
+            if (count_tiles) {
+                vg_tc_anchor_vertex(p, true, size_f);
+            }
         }
     }
     workgroupBarrier();
@@ -152,7 +156,11 @@ fn sw_raster_masked_main(
             for (var y = s.py0; y <= s.py1; y++) {
                 let row_e = walk.e + walk.dy * (y - s.py0);
                 let ty = u32(y) >> 4u;
-                for (var x = s.px0; x <= s.px1; x++) {
+                var span = vec2<i32>(s.px0, s.px1);
+                if (is_int) {
+                    span = vg_int_walk_span(s, walk, row_e);
+                }
+                for (var x = span.x; x <= span.y; x++) {
                     var c: vec4<f32>;
                     if (is_int) {
                         c = vg_int_walk_cover(s, walk, row_e + walk.dx * (x - s.px0));

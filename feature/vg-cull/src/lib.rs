@@ -253,8 +253,8 @@
 //! # Required device limits
 //!
 //! The bind group has [`STORAGE_BUFFERS`] storage buffers (the material table,
-//! the composed object and part rows, then the instance contexts, are the last
-//! four) and two sampled textures, and every pipeline uses only it and a
+//! the composed object and part rows, the instance contexts, then the poses, are
+//! the last five) and two sampled textures, and every pipeline uses only it and a
 //! uniform group; request `max_storage_buffers_per_shader_stage >=
 //! STORAGE_BUFFERS` (native adapters report far more, WebGPU defaults do not
 //! suffice; VG is off where unavailable).
@@ -266,6 +266,9 @@
 //!   children); `vg_group_refs[group_ref_base + group_id]` names the child page
 //!   to request. Leaf clusters (`FLAG_LEAF`, `group_id == NODE_INVALID`) are
 //!   never refined.
+//! * A group ref also names the pages all of its clusters were made from and
+//!   their least error: where even that is too coarse and those pages are
+//!   resident, no cluster of the group is drawn and none becomes a job.
 //! * A hierarchy leaf (`NODE_LEAF_BIT | i`) is a group ref whose clusters all
 //!   share one `parent_error`/`parent_sphere`; a node's sphere contains the
 //!   `parent_sphere` of every cluster below it and `max_parent_error[i]` is
@@ -289,11 +292,11 @@ mod columns;
 mod core;
 mod pass;
 
+pub use crate::columns::{pyramid, run_columns, VgRunColumns};
 pub use crate::core::{
     VgCullBuffers, VgCullConfig, VgCullCore, VgCullDemand, VgCullFrame, VgCullInputs,
     VgCullInputsData, VgCullShare, VgCullTree, QUEUE_DEMAND_CEILING,
 };
-pub use crate::columns::{pyramid, run_columns, VgRunColumns};
 pub use crate::pass::{
     VgCullDynamic, VgCullEarlyPass, VgCullEarlyPorts, VgCullFallbackSink, VgCullFrameData,
     VgCullHandle, VgCullLatePass, VgCullLatePorts, VgCullReportSink, VgCullSettingsSource,
@@ -479,7 +482,7 @@ impl TileValveSample {
 pub const INF_ERROR: f32 = 1.0e30;
 /// Storage buffers of the cull's bind group: what a device must allow a shader stage
 /// (`max_storage_buffers_per_shader_stage`) for virtual geometry to run.
-pub const STORAGE_BUFFERS: u32 = 22;
+pub const STORAGE_BUFFERS: u32 = 23;
 /// The default of [`VgCullConfig::min_instance_px`]: an instance that is not composed and whose
 /// whole bound is narrower on screen than this, at its nearest point, draws nothing. What it
 /// could add to the image is under one pixel.
@@ -547,7 +550,8 @@ pub mod state {
 }
 const _: () = assert!(state::WORDS <= state::HISTORY);
 const _: () = assert!(state::Q_AVAIL + 2 <= state::PHASE0_COUNTS);
-const _: () = assert!(BIN_COUNT <= state::STATS && state::PHASE0_COUNTS + BIN_COUNT <= state::RANGES);
+const _: () =
+    assert!(BIN_COUNT <= state::STATS && state::PHASE0_COUNTS + BIN_COUNT <= state::RANGES);
 // The emission staging packs the bin into 4 bits (`emit_cluster`).
 const _: () = assert!(BIN_COUNT <= 16);
 
@@ -667,7 +671,9 @@ pub struct VgCullStats {
 
 impl VgCullStats {
     /// The Clade frame report in a state read-back ([`FLAG_REPORT`] must have been set for it to hold counts).
-    pub fn report_from_state_words(words: &[u32]) -> Option<helio_vg_format::report::CladeFrameReport> {
+    pub fn report_from_state_words(
+        words: &[u32],
+    ) -> Option<helio_vg_format::report::CladeFrameReport> {
         helio_vg_format::report::CladeFrameReport::from_words(words.get(state::REPORT as usize..)?)
     }
 
@@ -677,7 +683,12 @@ impl VgCullStats {
         }
         let st = |i: u32| words[(state::STATS + i) as usize];
         // A read-back from before the second block existed has none: zero.
-        let sx = |i: u32| words.get((state::STATS_EXT + i) as usize).copied().unwrap_or(0);
+        let sx = |i: u32| {
+            words
+                .get((state::STATS_EXT + i) as usize)
+                .copied()
+                .unwrap_or(0)
+        };
         let mut tier_clusters = [0; BIN_COUNT as usize];
         for (b, slot) in tier_clusters.iter_mut().enumerate() {
             *slot = words[state::BINS as usize + b];
@@ -924,6 +935,7 @@ pub fn shader_source() -> String {
 {}
 {}
 {}
+{}
 {}",
         wgsl_constants(),
         // The material row's words and flags (the materials' snippet).
@@ -935,15 +947,33 @@ pub fn shader_source() -> String {
         helio_mesh_api::REPRESENTATION_SNIPPET.source,
         helio_vg_format::WGSL,
         // Object rows of the scene's and the published instances (`INST_PUBLISHED`).
-        helio_vg_format::object_row_wgsl("vgc_object", "StaticObjectRow", "objects", "vg_published_objects"),
+        helio_vg_format::object_row_wgsl(
+            "vgc_object",
+            "StaticObjectRow",
+            "objects",
+            "vg_published_objects"
+        ),
         // Composed instances' parts and their thinning.
         helio_vg_format::composed::wgsl(),
         helio_vg_stream::bindings_wgsl(0, 4, true),
         helio_vg_stream::WGSL,
         helio_vg_stream::WGSL_FEEDBACK,
+        // The poses of skinned instances and the joints of their clusters.
+        skin_wgsl(),
         helio_pass_vg_bvh::NODES_WGSL,
         bounds_wgsl(),
         shader_file("shaders/vg_cull.wgsl", VG_CULL_WGSL),
+    )
+}
+
+/// What the cull reads of skinned instances (`helio_vg_format::skin`), with the page decode it
+/// is written over and the binding of the poses.
+fn skin_wgsl() -> String {
+    format!(
+        "{}\n{}\n{}",
+        helio_vg_format::DECODE_WGSL,
+        helio_vg_format::skin::poses_binding_wgsl(0, 28),
+        helio_vg_format::skin::WGSL,
     )
 }
 
@@ -1027,7 +1057,7 @@ mod tests {
         // Budgets of the whole dispatch: nothing starts them over.
         assert!(!VG_CULL_WGSL.contains("*idle = 0u"));
         assert!(!VG_CULL_WGSL.contains("*worked = 0u"));
-        assert!(VG_CULL_WGSL.contains("edge_px <= VGC_SW_MAX_EDGE_PX"));
+        assert!(VG_CULL_WGSL.contains("longest * px_per_unit <= VGC_SW_MAX_EDGE_PX"));
         // No literal bound is left beside them.
         assert!(!VG_CULL_WGSL.contains("1048576u"));
         assert!(WAVE_MAX > 0);
@@ -1037,28 +1067,45 @@ mod tests {
     /// compare-exchanges left are on workgroup memory, which no other workgroup contends for.
     #[test]
     fn no_workgroup_waits_for_another_s_compare_exchange() {
-        let exchanges: Vec<&str> = VG_CULL_WGSL.lines().filter(|l| l.contains("atomicCompareExchange")).collect();
+        let exchanges: Vec<&str> = VG_CULL_WGSL
+            .lines()
+            .filter(|l| l.contains("atomicCompareExchange"))
+            .collect();
         assert!(!exchanges.is_empty());
         for line in exchanges {
-            assert!(line.contains("(&wg_"), "a compare-exchange on shared memory: {line}");
+            assert!(
+                line.contains("(&wg_"),
+                "a compare-exchange on shared memory: {line}"
+            );
         }
-        assert!(wgsl_constants().contains(&format!("const VGC_ST_Q_AVAIL: u32 = {}u;", state::Q_AVAIL)));
+        assert!(
+            wgsl_constants().contains(&format!("const VGC_ST_Q_AVAIL: u32 = {}u;", state::Q_AVAIL))
+        );
     }
 
     /// The second counter block sits after the report and inside the words the read-back copies,
     /// below the marks.
     #[test]
     fn the_second_counter_block_is_inside_the_read_back() {
-        assert_eq!(state::STATS_EXT, state::REPORT + helio_vg_format::report::word::COUNT);
-        assert!(state::STATS_EXT + stats_ext::COUNT <= state::WORDS && state::WORDS <= state::HISTORY);
+        assert_eq!(
+            state::STATS_EXT,
+            state::REPORT + helio_vg_format::report::word::COUNT
+        );
+        assert!(
+            state::STATS_EXT + stats_ext::COUNT <= state::WORDS && state::WORDS <= state::HISTORY
+        );
         assert!(stats_ext::SPIN_CUT < stats_ext::COUNT);
         let mut words = vec![0u32; state::WORDS as usize];
         words[(state::STATS_EXT + stats_ext::INSTANCES_SMALL) as usize] = 7;
         words[(state::STATS_EXT + stats_ext::CLUSTERS_THINNED) as usize] = 9;
         let s = VgCullStats::from_state_words(&words).expect("a full read-back");
-        assert_eq!((s.instances_small, s.clusters_thinned, s.spin_cut), (7, 9, 0));
+        assert_eq!(
+            (s.instances_small, s.clusters_thinned, s.spin_cut),
+            (7, 9, 0)
+        );
         // A shorter (older) read-back decodes with the block at zero.
-        let old = VgCullStats::from_state_words(&words[..state::STATS_EXT as usize]).expect("the first block");
+        let old = VgCullStats::from_state_words(&words[..state::STATS_EXT as usize])
+            .expect("the first block");
         assert_eq!(old.instances_small, 0);
     }
 }

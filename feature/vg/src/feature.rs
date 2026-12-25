@@ -60,6 +60,7 @@ impl Feature for VgFeature {
         registrar.consumes(helio_light_api::SCENE_LIGHTS);
         registrar.consumes(helio_mesh_api::VG_INSTANCE_ROWS);
         registrar.consumes(helio_mesh_api::STATIC_OBJECTS);
+        registrar.consumes(helio_mesh_api::SKIN_POSES);
         registrar.consumes(helio_mesh_api::OBJECTS_STRUCTURE);
         registrar.consumes(helio_mesh_api::MESH_PLANT_LIST);
         registrar.consumes(helio_mesh_api::MESH_PLANT_COUNT);

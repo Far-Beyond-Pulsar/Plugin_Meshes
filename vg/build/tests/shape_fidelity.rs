@@ -809,7 +809,7 @@ pub fn cpu_ab(
         content_id: [1, 2],
         resident_levels: 2,
     };
-    let bytes = build_vgeo_observed(&mesh.input(), &options, keep, &mut |_| {}).unwrap();
+    let bytes = build_vgeo_observed(&mesh.input(), None, &options, keep, &mut |_| {}).unwrap();
     let r = VgeoReader::parse(&bytes).unwrap();
     let (c, rad) = mesh.bounds();
     let full = full_tris(mesh);
@@ -1223,25 +1223,27 @@ fn synthetic_shapes_keep_silhouette_and_simplify() {
             mid_ratio
         );
     }
-    let canopy = leaf_fan(4000, 1.0, 0.08, 7);
-    let rows = cpu_ab("leaf_fan", &canopy, 384, None);
-    for cam in ["near_a", "near_b", "mid_a", "mid_b"] {
-        let r = row(&rows, cam);
-        assert!(r.2.iou >= 0.999, "leaf_fan {cam}: IoU {}", r.2.iou);
-        assert!(
-            r.2.area_ratio > 0.99 && r.2.area_ratio < 1.01,
-            "leaf_fan {cam}: area {}",
-            r.2.area_ratio
-        );
+    // The far canopy is some eighty pixels, a few of which are a tenth of the overlap, so what it
+    // keeps there is the mean of several.
+    let seeds = [7, 8, 9, 10, 11, 12, 13, 14];
+    let mut far = [0.0; 2];
+    for seed in seeds {
+        let rows = cpu_ab("leaf_fan", &leaf_fan(4000, 1.0, 0.08, seed), 384, None);
+        for cam in ["near_a", "near_b", "mid_a", "mid_b"] {
+            let r = row(&rows, cam);
+            assert!(r.2.iou >= 0.999, "leaf_fan {seed} {cam}: IoU {}", r.2.iou);
+            assert!(
+                r.2.area_ratio > 0.99 && r.2.area_ratio < 1.01,
+                "leaf_fan {seed} {cam}: area {}",
+                r.2.area_ratio
+            );
+        }
+        for (sum, cam) in far.iter_mut().zip(["far_a", "vfar_a"]) {
+            *sum += row(&rows, cam).2.iou / seeds.len() as f64;
+        }
     }
     // Where a canopy drops below a few pixels per leaf it keeps most of its coverage.
-    for cam in ["far_a", "vfar_a"] {
-        assert!(
-            row(&rows, cam).2.iou >= 0.8,
-            "leaf_fan {cam} IoU {}",
-            row(&rows, cam).2.iou
-        );
-    }
+    assert!(far[0] >= 0.9 && far[1] >= 0.83, "leaf_fan far IoU {far:?}");
 }
 
 // ── part grouping ────────────────────────────────────────────────────────────────────────────
@@ -1589,7 +1591,7 @@ fn cpu_ladder_real_meshes() {
             resident_levels: 2,
         };
         let started = std::time::Instant::now();
-        let bytes = build_vgeo_observed(&mesh.input(), &options, keep, &mut |_| {}).unwrap();
+        let bytes = build_vgeo_observed(&mesh.input(), None, &options, keep, &mut |_| {}).unwrap();
         let took = started.elapsed().as_secs_f32();
         let r = VgeoReader::parse(&bytes).unwrap();
         let (c, rad) = mesh.bounds();

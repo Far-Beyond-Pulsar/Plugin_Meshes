@@ -6,6 +6,8 @@ pub const BINDINGS: &str = include_str!("../shaders/vg_bindings.wgsl");
 /// THE position/index/attribute decode, shared by every VG pass
 /// (`helio_vg_format::DECODE_WGSL`).
 pub const DECODE: &str = helio_vg_format::DECODE_WGSL;
+/// A skinned instance's vertices ([`helio_vg_format::skin`]), after [`DECODE`].
+pub const SKIN: &str = helio_vg_format::skin::WGSL;
 pub const RASTER_COMMON: &str = include_str!("../shaders/vg_raster_common.wgsl");
 pub const HW_RASTER: &str = include_str!("../shaders/vg_hw_raster.wgsl");
 pub const SW_RASTER: &str = include_str!("../shaders/vg_sw_raster.wgsl");
@@ -73,14 +75,17 @@ pub fn scene_bindings() -> String {
             // The two words of a composed row, in `VgObject::rest` (the row's words from 20).
             "row.rest[VG_COMPOSED_ROW_PARTS_WORD - 20u]",
             "row.rest[VG_COMPOSED_ROW_RANK_WORD - 20u]",
+            "row.head[0]",
         ),
         helio_vg_format::composed::wgsl()
     )
 }
 
-/// Group 0 bindings 1 (page pool) and 2 (asset quant) read by [`DECODE`].
+/// Group 0 bindings 1 (page pool) and 2 (asset quant) read by [`DECODE`], and 10 (the
+/// poses) read by [`SKIN`].
 pub fn decode_bindings() -> String {
     helio_vg_format::decode_bindings_wgsl(0, 1, 2)
+        + &helio_vg_format::skin::poses_binding_wgsl(0, 10)
 }
 
 fn join(parts: &[&str]) -> String {
@@ -90,7 +95,7 @@ fn join(parts: &[&str]) -> String {
 fn scene(extra: &[&str], clip: bool) -> String {
     let db = decode_bindings();
     let sb = scene_bindings();
-    let mut parts: Vec<&str> = vec![FORMAT, &sb, &db, DECODE, chain_clip(clip)];
+    let mut parts: Vec<&str> = vec![FORMAT, &sb, &db, DECODE, SKIN, chain_clip(clip)];
     parts.extend_from_slice(extra);
     join(&parts)
 }
@@ -125,6 +130,7 @@ pub fn hw_masked_source(binding: helio_mats::MaterialBindingConfig, clip: bool) 
             &sb,
             &db,
             DECODE,
+            SKIN,
             chain_clip(clip),
             &alpha,
             helio_mats::vg_alpha::WGSL,
@@ -146,6 +152,7 @@ pub fn sw_masked_source(binding: helio_mats::MaterialBindingConfig, clip: bool) 
             &sb,
             &db,
             DECODE,
+            SKIN,
             chain_clip(clip),
             RASTER_COMMON,
             CLUSTER_PLACE,

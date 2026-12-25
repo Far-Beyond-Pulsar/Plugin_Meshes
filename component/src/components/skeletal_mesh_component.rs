@@ -43,6 +43,10 @@ pub use links::relink_skeletal_meshes;
 mod pose_holder;
 pub use pose_holder::{drive_held_bones, held_pose, release_held_bones, set_animated_meshes};
 mod bounds;
+mod clusters;
+#[cfg(feature = "gpu")]
+pub(crate) use clusters::Clusters;
+pub use skeletal_assets::skmesh::CLUSTERS_EXTENSION;
 mod geometry;
 pub use geometry::{SkinnedLevels, choose_skinned_levels};
 mod rest_pose;
@@ -60,6 +64,7 @@ pub struct LoadedSkeletalMesh(
     Arc<rest_pose::RestPose>,
     Arc<bounds::SkinBounds>,
     Arc<[geometry::Level]>,
+    Option<Arc<clusters::Clusters>>,
 );
 
 /// A skinned mesh placed in the scene. The authored link is a typed UUID;
@@ -81,6 +86,15 @@ pub struct SkeletalMeshComponent {
     #[property]
     #[serde(default = "yes")]
     pub receives_decals: bool,
+
+    /// Draw this mesh through virtual geometry: clusters of it, each as fine as the screen can
+    /// show, posed on the graphics card. It draws classically until its cluster data is
+    /// prepared and resident, with a blended material, and whenever the project's virtual
+    /// geometry mode is Off. Its shadow and what rays see of it follow the mesh's own levels
+    /// of detail either way.
+    #[property]
+    #[serde(default)]
+    pub virtual_geometry: bool,
 
     /// The resolved [`Self::mesh`]. SceneDB counts an `AssetId` field as a
     /// reference by itself, on both sides of every write: a field read, so a
@@ -106,6 +120,9 @@ pub struct SkeletalMeshComponent {
     levels: Arc<[geometry::Level]>,
     #[serde(skip)]
     level: usize,
+    /// What virtual geometry would draw of the loaded mesh; `None` where it cannot.
+    #[serde(skip)]
+    clusters: Option<Arc<clusters::Clusters>>,
     /// How large its renderers last had it.
     #[serde(skip)]
     seen: seen::Seen,
@@ -182,6 +199,7 @@ impl Default for SkeletalMeshComponent {
     fn default() -> Self {
         Self {
             receives_decals: true,
+            virtual_geometry: false,
             mesh: Default::default(),
             mesh_asset_id: Default::default(),
             mesh_skeleton: Default::default(),
@@ -190,6 +208,7 @@ impl Default for SkeletalMeshComponent {
             skin_bounds: Default::default(),
             levels: Default::default(),
             level: 0,
+            clusters: None,
             seen: Default::default(),
             joint_bones: Default::default(),
             diagnostics: Default::default(),
@@ -398,6 +417,7 @@ impl SkeletalMeshComponent {
         self.skin_vertices = Arc::default();
         self.levels = Arc::default();
         self.level = 0;
+        self.clusters = None;
         self.joint_bones = None;
         self.bone_palette.clear();
         self.previous_palette.clear();
@@ -563,11 +583,18 @@ fn load_skeletal_mesh(source: &str) -> Result<AssetPayload, String> {
     let rest = rest_pose::RestPose::load(&mesh);
     let bounds = bounds::SkinBounds::new(&mesh);
     let levels = geometry::levels(&mesh);
+    // Only what draws needs it.
+    let clusters = if cfg!(feature = "gpu") {
+        clusters::Clusters::of(&mesh, &rest, source)
+    } else {
+        None
+    };
     Ok(Arc::new(LoadedSkeletalMesh(
         Arc::new(mesh),
         Arc::new(rest),
         Arc::new(bounds),
         levels.into(),
+        clusters,
     )))
 }
 
@@ -579,6 +606,7 @@ fn bind_skeletal_mesh(component: &mut SkeletalMeshComponent, view: &AssetView) {
         component.load_mesh(loaded.3.clone());
         component.rest_pose = loaded.1.clone();
         component.skin_bounds = loaded.2.clone();
+        component.clusters = loaded.4.clone();
         #[cfg(feature = "gpu")]
         {
             component.slot_materials =
@@ -604,6 +632,14 @@ fn decode_skeletal_mesh_component(data: &Value) -> Result<SkeletalMeshComponent,
         .and_then(AssetRef::parse);
     component.attach_assets();
     Ok(component)
+}
+
+/// The skinned mesh `placed` is.
+#[cfg(feature = "prepare")]
+pub(crate) fn placed_skeletal_mesh(
+    placed: &asset_preparation::Placed,
+) -> Result<SkeletalMeshComponent, String> {
+    decode_skeletal_mesh_component(&placed.data)
 }
 
 fn skeletal_mesh_property_written(component: &mut SkeletalMeshComponent, property: Option<&str>) {
