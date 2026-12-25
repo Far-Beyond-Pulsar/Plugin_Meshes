@@ -7,6 +7,21 @@ use pulsar_scenedb::World;
 
 use crate::architectural_mesh::Mesh;
 
+/// Column positions along the nave (Z axis), symmetric at x = ±5.5
+pub const COLUMN_Z: &[f32] = &[-22.0, -14.0, -6.0, 2.0, 10.0, 18.0];
+
+/// Chandelier positions (x=0, hanging from y≈19.5, at z intervals)
+pub const CHANDELIER_Z: &[f32] = &[-16.0, 0.0, 16.0];
+
+/// Candle cluster positions near the altar (z ≈ -24)
+pub const CANDLES: &[(f32, f32, f32)] = &[
+    (-3.0, 1.6, -23.5),
+    (-1.5, 1.6, -23.0),
+    (0.0, 1.6, -23.5),
+    (1.5, 1.6, -23.0),
+    (3.0, 1.6, -23.5),
+];
+
 pub fn populate(world: &mut World) {
     // Limestone, mouldings, basalt, paving, oak, bronze, wax, flame, altar marble.
     let properties = [
@@ -74,7 +89,7 @@ pub fn populate(world: &mut World) {
             meshes[1].block([side * 5.4, y, 0.], [0.23, 0.12, 28.]);
         }
         meshes[0].block([side * 8.25, 12.8, 0.], [2.55, 0.15, 28.]);
-        for &z in super::COLUMN_Z {
+        for &z in COLUMN_Z {
             let center = Vec3::new(side * 5.5, 0., z);
             meshes[1].smooth_rod(center, center + Vec3::Y * 13., 0.51, 48);
             for i in 0..8 {
@@ -107,7 +122,7 @@ pub fn populate(world: &mut World) {
             );
             meshes[1].block([side * 10.55, 6., z], [0.2, 6., 0.28]);
         }
-        for pair in super::COLUMN_Z.windows(2) {
+        for pair in COLUMN_Z.windows(2) {
             meshes[1].smooth_arch(
                 Vec3::new(side * 5.5, 8., pair[0]),
                 Vec3::new(side * 5.5, 8., pair[1]),
@@ -196,7 +211,7 @@ pub fn populate(world: &mut World) {
         }
     }
     // Bronze chandeliers, suspension rods, real rings and individual candles.
-    for &z in super::CHANDELIER_Z {
+    for &z in CHANDELIER_Z {
         let center = Vec3::new(0., 15.2, z);
         meshes[5].rod(center, Vec3::new(0., 20.4, z), 0.035, 8);
         for r in [1.25, 0.9] {
@@ -210,7 +225,7 @@ pub fn populate(world: &mut World) {
             meshes[7].rod(p + Vec3::Y * 0.34, p + Vec3::Y * 0.44, 0.025, 6);
         }
     }
-    for &(x, y, z) in super::CANDLES {
+    for &(x, y, z) in CANDLES {
         for j in -1..=1 {
             let p = Vec3::new(x + j as f32 * 0.18, y - 0.3, z);
             meshes[5].rod(p - Vec3::Y * 0.6, p, 0.045, 8);

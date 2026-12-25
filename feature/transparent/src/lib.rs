@@ -255,6 +255,7 @@ pub fn program_snippets(
         helio_frame_api::lighting::sky::SKY_TABLE_SNIPPET,
         helio_frame_api::lighting::sky::SURFACE_AMBIENT_SNIPPET,
         helio_frame_api::lighting::sky::SKY_RADIANCE_SNIPPET,
+        helio_frame_api::lighting::sky::SURFACE_ENVIRONMENT_SNIPPET,
         // The probes ([`SurroundingLight::Probes`]).
         helio_gi_api::GI_COMMON_SNIPPET,
         helio_gi_api::GI_SAMPLE_SNIPPET,

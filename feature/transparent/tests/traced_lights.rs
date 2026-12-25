@@ -413,7 +413,7 @@ fn light(
     graph.set_value(
         environment,
         RenderEnvironment {
-            tlas: Some(tlas.tlas().unwrap().clone()),
+            tlas: tlas.shared(),
             ..Default::default()
         },
     );
