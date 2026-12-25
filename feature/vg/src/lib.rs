@@ -66,17 +66,17 @@ use helio_core::graph::ports::{
     Buffer, Contract, Io, Opt, Port, PortDecl, Value,
 };
 use helio_core::{
-    PassContext, PassIo, PortReads, PrepareContext, RenderGraph, RenderPass, Result as HelioResult,
+    PassContext, PassIo, PrepareContext, RenderGraph, RenderPass, Result as HelioResult,
 };
 use helio_feature_api::{NodeBuild, NodeDescriptor};
 use helio_pass_vg_bvh::{tree_contracts, VgBvhPass, VgBvhPorts};
 use helio_pass_vg_cull::{
     run_columns, VgCullConfig, VgCullDemand, VgCullDynamic, VgCullEarlyPass, VgCullEarlyPorts,
-    VgCullFrameData, VgCullInputsData, VgCullLatePorts,
+    VgCullInputsData, VgCullLatePorts,
 };
 use helio_pass_vg_raster::{
     raster_columns, VgHizPass, VgHizPorts, VgHizSource, VgRasterConfig, VgRasterEarlyPorts,
-    VgRasterFrameData, VgRasterLatePorts, VgRasterPasses, VgRasterShared,
+    VgRasterLatePorts, VgRasterPasses, VgRasterShared,
 };
 use helio_pass_vg_shade::{VgShadePass, VgShadePorts, VgShadeSources};
 use helio_vg_format::{VgMode, VgRun, VgRunGate};
