@@ -74,7 +74,9 @@ struct CullParams {
     // Hysteresis of the cut: a group refined last frame holds down to
     // `tau * tau_hold` (1: none).
     tau_hold: f32,
-    pad_a: u32,
+    // Width of the level cross-fade as a share of tau (0: none, a level change is a step).
+    // The visible buffer then holds each entry's fade word after its bins (`emit_store`).
+    level_fade: f32,
     pad_b: u32,
     pad_c: u32,
 }
@@ -207,6 +209,7 @@ var<workgroup> wg_ask_planes: array<vec4<f32>, 5>;
 const EMIT_CAP: u32 = 128u;
 var<workgroup> wg_emit: array<vec4<u32>, 128>;
 var<workgroup> wg_emit_rect: array<vec4<f32>, 128>;
+var<workgroup> wg_emit_fade: array<u32, 128>;
 var<workgroup> wg_emit_n: atomic<u32>;
 var<workgroup> wg_bin_n: array<atomic<u32>, VGC_BIN_COUNT>;
 var<workgroup> wg_bin_base: array<u32, VGC_BIN_COUNT>;
@@ -946,6 +949,19 @@ fn group_refines(inst: u32, sph: vec4<f32>, err: f32, px: f32, tau: f32) -> bool
     return refine;
 }
 
+// ── Level cross-fade ───────────────────────────────────────────────────────
+// With `level_fade` > 0 a group turns refined gradually: of the values a pixel's dither takes,
+// the share `level_share` of them is drawn from the finer side. A cluster keeps the pixels whose
+// value lies in [share of its own error, share of its parent's error). Errors grow toward the
+// root and each share is computed from the same numbers by both sides of a level change, so along
+// a leaf-to-root path the intervals partition [0, FADE_ONE): every pixel gets exactly one level.
+// Mirrors `reference::level_share`.
+fn level_share(px: f32, tau: f32) -> u32 {
+    return u32(clamp((px / tau - 1.0) / params.level_fade, 0.0, 1.0) * f32(VGC_FADE_ONE));
+}
+// A cluster gives the last of its pixels to the finer side at `tau * (1 + level_fade)`, which is
+// what a test that drops a whole refined group compares with (`group_too_coarse`).
+
 // ── Binning ────────────────────────────────────────────────────────────────
 
 fn tri_class(tris: u32) -> u32 {
@@ -1019,25 +1035,31 @@ fn surface_bin(bin: u32, triangles: u32, mflags: u32) -> u32 {
 // Stages an emitted cluster for the wave's bin reservation (`emit_reserve`,
 // `emit_commit`). The stage slot is taken before the bin rank, so a cluster
 // that finds the stage full holds no rank and every reserved slot is written.
-fn emit_cluster(inst: u32, slot: u32, bin: u32, triangles: u32, rect: vec4<f32>) {
+fn emit_cluster(inst: u32, slot: u32, bin: u32, triangles: u32, rect: vec4<f32>, fade: u32) {
     let e = atomicAdd(&wg_emit_n, 1u);
     if e < EMIT_CAP {
         let rank = atomicAdd(&wg_bin_n[bin], 1u);
         wg_emit[e] = vec4<u32>(inst, slot, bin | (rank << 4u), triangles);
         wg_emit_rect[e] = rect;
+        wg_emit_fade[e] = fade;
         return;
     }
-    emit_store(bin, atomicAdd(&state[VGC_ST_BINS + bin], 1u), inst, slot, triangles, rect);
+    emit_store(bin, atomicAdd(&state[VGC_ST_BINS + bin], 1u), inst, slot, triangles, rect, fade);
 }
 
 // Writes a cluster to entry `k` of its bin (counted as overflow past the
 // capacity: the bin counter keeps the attempted count for growth).
-fn emit_store(bin: u32, k: u32, inst: u32, slot: u32, triangles: u32, rect: vec4<f32>) {
+fn emit_store(bin: u32, k: u32, inst: u32, slot: u32, triangles: u32, rect: vec4<f32>, fade: u32) {
     if k >= params.bin_capacity {
         stat_add(VGC_STAT_VISIBLE_OVERFLOW);
         return;
     }
-    visible[bin * params.bin_capacity + k] = vec2<u32>(inst, slot);
+    let at = bin * params.bin_capacity + k;
+    visible[at] = vec2<u32>(inst, slot);
+    // Two entries' fade words to a row, past the bins. Distinct words: no two writers race.
+    if params.level_fade > 0.0 {
+        visible[VGC_BIN_COUNT * params.bin_capacity + at / 2u][at & 1u] = fade;
+    }
     // The selected triangle count is kept even when the other counters are off.
     p_stats[VGC_STAT_TRIANGLES] += triangles;
     tile_accumulate(rect, triangles);
@@ -1059,7 +1081,7 @@ fn emit_commit(lid: u32) {
     for (var e = lid; e < staged; e += WG) {
         let s = wg_emit[e];
         let bin = s.z & 15u;
-        emit_store(bin, wg_bin_base[bin] + (s.z >> 4u), s.x, s.y, s.w, wg_emit_rect[e]);
+        emit_store(bin, wg_bin_base[bin] + (s.z >> 4u), s.x, s.y, s.w, wg_emit_rect[e], wg_emit_fade[e]);
     }
 }
 
@@ -1189,6 +1211,27 @@ fn try_cluster(inst: u32, cs: u32, ic: InstCtx) {
     }
     var draw = !self_refined || !kids_resident;
     let forced = forced_level_of(ic.flags);
+    var fade = VGC_FADE_ALL;
+    if params.level_fade > 0.0 && forced == 0u {
+        // The finer side's share of this cluster's own group, and of the group that replaces it.
+        var lo = 0u;
+        if (c.flags & VGC_CLUSTER_FLAG_LEAF) == 0u && kids_resident && c.self_error > 0.0 {
+            var tau_o = ic.tau;
+            if s_px > ic.tau { tau_o = ic.tau * tile_scale(cw, rw); }
+            lo = select(level_share(s_px, tau_o), VGC_FADE_ONE, c.self_error >= INF_ERR);
+        }
+        var hi = VGC_FADE_ONE;
+        if c.parent_error < INF_ERR {
+            let pw = (ic.m * vec4<f32>(c.parent_sphere.xyz, 1.0)).xyz;
+            let prw = c.parent_sphere.w * ic.scale;
+            let p_px = proj_err(c.parent_error * (ic.err_scale * ic.scale), pw, prw);
+            var tau_p = ic.tau;
+            if p_px > ic.tau { tau_p = ic.tau * tile_scale(pw, prw); }
+            hi = select(0u, level_share(p_px, tau_p), c.parent_error > 0.0);
+        }
+        draw = lo < hi;
+        fade = lo | (hi << 16u);
+    }
     if forced != 0u {
         draw = forced_level_draws(ic, vg_cluster_part(c), c.parent_error, forced - 1u);
     }
@@ -1264,7 +1307,7 @@ fn try_cluster(inst: u32, cs: u32, ic: InstCtx) {
     let one_sided = (surface & (MATERIAL_FLAG_ALPHA_TEST | MATERIAL_FLAG_DOUBLE_SIDED)) == 0u;
     let limit = select(params.sw_edge_masked_px, params.sw_edge_px, one_sided);
     let bin = surface_bin(choose_bin(triangles, ic, b, edge, limit, job_key(ic.key, job)), triangles, surface);
-    emit_cluster(inst, cs, bin, triangles, bound_px(b));
+    emit_cluster(inst, cs, bin, triangles, bound_px(b), fade);
 }
 
 // Whether the group `c` was simplified into is refined: `c` is too fine to be
@@ -1306,7 +1349,8 @@ fn finer_page(g: ptr<function, VgGroupRef>, i: u32) -> u32 {
 // Whether every cluster of group `gref` is refined and all of what they were
 // simplified from is resident: `try_cluster` would draw none. `c` is one of them:
 // they share the parent's sphere, which holds their own, so each has at least
-// `min_self_error` as seen from its far side. Asks for the finer pages as the
+// `min_self_error` as seen from its far side. In a level's cross-fade they still
+// draw some pixels, up to the end of the band. Asks for the finer pages as the
 // clusters would.
 fn group_too_coarse(gref: VgGroupRef, c: VgCluster, ic: InstCtx) -> bool {
     // (Root clusters share no sphere.)
@@ -1316,7 +1360,7 @@ fn group_too_coarse(gref: VgGroupRef, c: VgCluster, ic: InstCtx) -> bool {
     let px = proj_err(err, b.c, -b.r);
     if !(px > ic.tau) { return false; }
     let tau = ic.tau * tile_scale_within(b);
-    if !(px > tau) { return false; }
+    if !(px > tau * (1.0 + params.level_fade)) { return false; }
     var g = gref;
     let base = vg_page_base(ic.asset);
     for (var i = 0u; i < 2u * VG_FINER_PAGE_WORDS; i++) {

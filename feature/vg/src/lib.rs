@@ -656,6 +656,7 @@ fn cull_settings(runtime: &VgRuntime) -> VgCullDynamic {
         sw_edge_px: s.sw_edge_px,
         sw_edge_masked_px: s.sw_edge_masked_px,
         level_hysteresis: s.level_hysteresis,
+        level_fade_band: s.level_fade_band,
         max_visible_clusters: s.max_visible_clusters,
         report: false,
         scope: Default::default(),

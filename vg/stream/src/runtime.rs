@@ -75,6 +75,8 @@ pub struct VgRuntimeSettings {
     pub sw_edge_masked_px: f32,
     /// How far under the threshold a refined group is held (`VgCullConfig::level_hysteresis`).
     pub level_hysteresis: f32,
+    /// Width of the cross-fade between levels (`VgCullConfig::level_fade_band`).
+    pub level_fade_band: f32,
     /// Whether the scene's ordinary meshes draw with virtual geometry. False while the machinery
     /// runs only for owners that draw their own instances (Clade foliage with the project's mode
     /// off): the meshes keep their classic geometry and the renderer's decision for them is no.
@@ -102,6 +104,7 @@ impl Default for VgRuntimeSettings {
             sw_edge_px: 4.0,
             sw_edge_masked_px: 4.0,
             level_hysteresis: 0.25,
+            level_fade_band: 0.0,
             meshes: true,
             foliage_cull: helio_vg_format::VgCullScope::Full,
         }

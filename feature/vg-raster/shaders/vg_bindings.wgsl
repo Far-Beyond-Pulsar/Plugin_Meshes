@@ -47,7 +47,8 @@ struct VgRasterParams {
     dissolve_band: f32,
     // The frame's number, as the other drawers of the view have it.
     frame:        u32,
-    _pad1:        u32,
+    // First element of `vg_visible` holding level fade words, 0: none.
+    fade_base:    u32,
 }
 
 const VG_FLAG_CULL_BACK: u32 = 1u;
@@ -155,6 +156,32 @@ fn vg_dithered_out(keep: u32, pixel: vec2<i32>) -> bool {
     return !mesh_dissolve_keeps_geometry(vec2<u32>(pixel), keep >> 16u, vg_cameras[vg_params.view_index],
         vg_params.frame, keep & 0xffffu);
 }
+
+// The level fade word of visible entry `ii`: the pixels of the fade it keeps, `lo | hi << 16`
+// (the cull's `level_share`); every pixel without a level cross-fade.
+fn vg_level_fade(ii: u32) -> u32 {
+    if vg_params.fade_base == 0u {
+        return VG_LEVEL_FADE_ALL;
+    }
+    let e = vg_visible[vg_params.fade_base + ii / 2u];
+    return select(e.instance, e.cluster_slot, (ii & 1u) == 1u);
+}
+
+// Whether another level of the same surface owns this pixel: one dither value a pixel and
+// instance (the hand-over's, so the two compose), kept by the level whose interval holds it.
+fn vg_level_faded_out(fade: u32, instance: u32, pixel: vec2<i32>) -> bool {
+    if fade == VG_LEVEL_FADE_ALL {
+        return false;
+    }
+    // The object row's `bounds` centre (words 48..51 of the row).
+    let rest = vg_object(vg_instances[instance], 0u).rest;
+    let center = vec3<f32>(bitcast<f32>(rest[28]), bitcast<f32>(rest[29]), bitcast<f32>(rest[30]));
+    let camera = vg_cameras[vg_params.view_index];
+    let value = mesh_dissolve_mask(vec2<u32>(pixel), mesh_dissolve_key(center), mesh_dissolve_frame(camera, vg_params.frame));
+    return value < (fade & 0xffffu) || value >= (fade >> 16u);
+}
+
+const VG_LEVEL_FADE_ALL: u32 = 0x80000000u;
 
 // Whether `mv` places every point at one point: a part thinned out this frame
 // (`vg_composed_place_at` collapses it to its centre), or an object of no size.
