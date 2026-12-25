@@ -276,6 +276,11 @@ pub const RAY_INSTANCE_VOLUME: u32 = 64;
 /// geometry), up to [`RAY_DRAWN_ERROR`] off the full geometry, on top of the row's `copy_error`.
 pub const RAY_INSTANCE_CUT: u32 = 128;
 
+/// [`RayInstance::flags`]: every point of its surface emits the same, its material row's
+/// `emissive.rgb * emissive.w` (the table program, no emissive texture), so a point's emission needs no
+/// material evaluation. Above the coordinate space bits.
+pub const RAY_INSTANCE_CONSTANT_EMISSION: u32 = 1 << 16;
+
 /// How far a drawn cut ([`RAY_INSTANCE_CUT`]) may be off its full geometry, in pixels at its distance: a pixel's ray
 /// starts on the drawn surface, so the traced one may stand that much over it, however exact it is. None published: 0.
 pub const RAY_DRAWN_ERROR: helio_core::PayloadContract<f32> =

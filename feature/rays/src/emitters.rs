@@ -23,6 +23,9 @@
 //!   **exact** emission is resolved by the meshes' hit programs as a hit of
 //!   the ray from the query to it: a textured emitter lights by its texels,
 //!   never by its triangle's mean (the mean is the tree's importance only).
+//!   A shape of constant emission (`RAY_INSTANCE_CONSTANT_EMISSION`: the
+//!   table program with no emissive texture) reads its material row instead,
+//!   and while every shape is one, no point is traced or evaluated.
 //! - **Densities** ([`EmitterDensityPass`]): a ray whose nearest hit is an
 //!   emitter (its row names its slot, `RayInstance::emitter`) gets the
 //!   density the light technique gives its direction at the point it left:
@@ -121,7 +124,7 @@ const EVAL_SNIPPETS: [helio_core::shader::ShaderSnippet; 3] = [
     helio_mesh_api::MESH_VERTEX_DECODE_SNIPPET,
     EMITTER_MATH_SNIPPET,
 ];
-const RESOLVE_SNIPPETS: [helio_core::shader::ShaderSnippet; 10] = [
+const RESOLVE_SNIPPETS: [helio_core::shader::ShaderSnippet; 11] = [
     stream::SNIPPET,
     stream::SURFACE_SNIPPET,
     helio_frame_api::gbuffer::SURFACE_SNIPPET,
@@ -132,6 +135,7 @@ const RESOLVE_SNIPPETS: [helio_core::shader::ShaderSnippet; 10] = [
     helio_mesh_api::RAY_ROWS_SNIPPET,
     helio_mesh_api::MESH_VERTEX_DECODE_SNIPPET,
     EMITTER_MATH_SNIPPET,
+    helio_mats::MATERIAL_ROW_SNIPPET,
 ];
 const DENSITY_SNIPPETS: [helio_core::shader::ShaderSnippet; 9] = [
     stream::SNIPPET,
@@ -438,7 +442,7 @@ const RESOLVE_PREP: Bindings = Bindings {
 };
 const RESOLVE_APPLY: Bindings = Bindings {
     entry: "emitter_resolve_apply",
-    reads: &[1, 2, 3, 4, 7, 8, 9, 14, 15],
+    reads: &[1, 2, 3, 4, 7, 8, 9, 10, 14, 15, 16],
     writes: &[11, 13],
 };
 const DENSITY: Bindings = Bindings {
@@ -1628,6 +1632,13 @@ impl RenderPass for EmitterResolvePass {
         let device = ctx.device.clone();
         let scratch = ResolveScratch::acquire(ctx, self.batch.capacity);
         let unused = &self.pipelines.unused;
+        let materials_rows = ctx.rows(self.ports.materials).map(|h| h.buffer);
+        // Every live shape of constant emission: the apply kernel alone
+        // answers, with no point traced or evaluated.
+        let constant = materials_rows.is_some()
+            && common.payload.shapes.iter().all(|s| {
+                s.serial == 0 || s.flags & helio_mesh_api::RAY_INSTANCE_CONSTANT_EMISSION != 0
+            });
         let by = |b: u32| -> &wgpu::Buffer {
             common.by(b).unwrap_or(match b {
                 9 => &header,
@@ -1637,6 +1648,7 @@ impl RenderPass for EmitterResolvePass {
                 13 => &scratch.hits,
                 14 => &scratch.resolved,
                 15 => &common.tri_records,
+                16 => materials_rows.as_ref().unwrap_or(unused),
                 _ => unused,
             })
         };
@@ -1648,7 +1660,6 @@ impl RenderPass for EmitterResolvePass {
             .pipelines
             .apply
             .group(&self.cache, &device, &self.params, by);
-        let materials_rows = ctx.rows(self.ports.materials).map(|h| h.buffer);
         let table = ctx.try_value(self.ports.material_table);
         let views = table.as_ref().map(|table| table.view_refs());
         let textures = table
@@ -1656,7 +1667,7 @@ impl RenderPass for EmitterResolvePass {
             .zip(views.as_ref())
             .map(|(table, views)| table.bindings(views));
         let mut cmds = ctx.graphics_cmds();
-        {
+        if !constant {
             let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("Mesh emitter resolve prep"),
                 timestamp_writes: None,
@@ -1665,25 +1676,27 @@ impl RenderPass for EmitterResolvePass {
             pass.set_pipeline(&self.pipelines.prep.pipeline);
             pass.dispatch_workgroups_indirect(&header, 0);
         }
-        self.surfaces.record(
-            &device,
-            &mut cmds,
-            StreamBindings {
-                header: &header,
-                rays: &scratch.rays,
-                hits: &scratch.hits,
-                surfaces: Some(&scratch.resolved),
-            },
-            Some(MeshHitScene {
-                instances: &rows,
-                transforms: &transforms,
-                vertices: &common.vertices,
-                indices: &common.indices,
-                proxies: None,
-                skinned: None,
-            }),
-            materials_rows.as_ref().zip(textures),
-        );
+        if !constant {
+            self.surfaces.record(
+                &device,
+                &mut cmds,
+                StreamBindings {
+                    header: &header,
+                    rays: &scratch.rays,
+                    hits: &scratch.hits,
+                    surfaces: Some(&scratch.resolved),
+                },
+                Some(MeshHitScene {
+                    instances: &rows,
+                    transforms: &transforms,
+                    vertices: &common.vertices,
+                    indices: &common.indices,
+                    proxies: None,
+                    skinned: None,
+                }),
+                materials_rows.as_ref().zip(textures),
+            );
+        }
         let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("Mesh emitter resolve apply"),
             timestamp_writes: None,
