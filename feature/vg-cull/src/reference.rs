@@ -197,7 +197,14 @@ pub fn level_share(px: f32, tau: f32, band: f32) -> u32 {
 /// The pixels of the fade a cluster keeps under a level cross-fade of `band`
 /// ([`crate::VgCullConfig::level_fade_band`]): dither values in `[lo, hi)`, empty when it is not
 /// drawn. Along a leaf-to-root path these intervals partition `[0, FADE_ONE)`.
-pub fn cut_fade(v: &RefView, tau: f32, band: f32, inst: &RefInstance, c: &GpuCluster, children_resident: bool) -> (u32, u32) {
+pub fn cut_fade(
+    v: &RefView,
+    tau: f32,
+    band: f32,
+    inst: &RefInstance,
+    c: &GpuCluster,
+    children_resident: bool,
+) -> (u32, u32) {
     let tau = inst.tau(tau);
     let share = |sphere: [f32; 4], err: f32| {
         if err >= INF_ERROR {
@@ -208,7 +215,11 @@ pub fn cut_fade(v: &RefView, tau: f32, band: f32, inst: &RefInstance, c: &GpuClu
             0
         }
     };
-    let lo = if children_resident { share(c.sphere, c.self_error) } else { 0 };
+    let lo = if children_resident {
+        share(c.sphere, c.self_error)
+    } else {
+        0
+    };
     (lo, share(c.parent_sphere, c.parent_error))
 }
 
