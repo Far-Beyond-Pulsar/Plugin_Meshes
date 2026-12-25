@@ -352,7 +352,8 @@ pub const PAGE_MAGIC: [u8; 4] = *b"VGPG";
 /// 5: the asset header lost the never-read `LodTable`.
 /// 6: each cluster's own box and longest edge ([`GpuClusterBounds`]).
 /// 7: a box of what is below each child of a hierarchy node ([`GpuNodeBox`]).
-/// 8: pages are stored coded (`helio-vg-codec`), found through the page directory.
+/// 8: pages are stored coded (`helio-vg-codec`), found through the page directory;
+///    a group says when all of its clusters are too coarse ([`GpuGroupRef::min_self_error`]).
 pub const FORMAT_VERSION: u32 = 8;
 
 // ── Cluster ─────────────────────────────────────────────────────────────────
@@ -672,21 +673,49 @@ pub fn gpu_header(
     header
 }
 
-/// Leaf payload: where a group's clusters live. 8 bytes.
+/// Leaf payload: where a group's clusters live, and what tells that all of them
+/// are too coarse. 28 bytes.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
 pub struct GpuGroupRef {
     pub page_id: u32,
     /// bits 0..16 first cluster index within the page, 16..32 cluster count.
     pub first_cluster_count: u32,
+    /// The least [`GpuCluster::self_error`] of its clusters; 0 when one of them
+    /// has nothing finer, or `finer_pages` could not name every page.
+    pub min_self_error: f32,
+    /// The asset's other pages that hold what its clusters were simplified
+    /// from, [`Self::NO_PAGE`] past the last.
+    pub finer_pages: [u16; GpuGroupRef::FINER_PAGES],
 }
 
 impl GpuGroupRef {
+    /// Pages [`Self::finer_pages`] can name. A group's sources lie on 2 to 5 for
+    /// nearly all groups; the few with more are tested cluster by cluster.
+    pub const FINER_PAGES: usize = 8;
+    pub const NO_PAGE: u16 = u16::MAX;
+
+    /// This group, whose clusters are all simplified ones with at least
+    /// `min_self_error`, from clusters on `pages` (its own page is left out).
+    pub fn simplified_from(mut self, min_self_error: f32, pages: impl IntoIterator<Item = u32>) -> Self {
+        let mut slots = self.finer_pages.iter_mut();
+        for page in pages.into_iter().filter(|&page| page != self.page_id) {
+            match (slots.next(), u16::try_from(page)) {
+                (Some(slot), Ok(page)) if page != Self::NO_PAGE => *slot = page,
+                _ => return Self::new(self.page_id, self.first_cluster(), self.cluster_count()),
+            }
+        }
+        self.min_self_error = min_self_error;
+        self
+    }
+
     pub fn new(page_id: u32, first: u32, count: u32) -> Self {
         debug_assert!(first <= 0xffff && count <= 0xffff);
         Self {
             page_id,
             first_cluster_count: (first & 0xffff) | (count << 16),
+            min_self_error: 0.0,
+            finer_pages: [Self::NO_PAGE; Self::FINER_PAGES],
         }
     }
     pub fn first_cluster(&self) -> u32 {
@@ -1079,7 +1108,7 @@ mod tests {
         assert_eq!(size_of::<GpuCluster>(), 64);
         assert_eq!(size_of::<GpuClusterBounds>(), 28);
         assert_eq!(size_of::<GpuHierarchyNode>(), 192);
-        assert_eq!(size_of::<GpuGroupRef>(), 8);
+        assert_eq!(size_of::<GpuGroupRef>(), 28);
         assert_eq!(size_of::<GpuAssetHeader>(), 48);
         assert_eq!(size_of::<GpuVgInstance>(), 16);
         assert_eq!(size_of::<VgeoHeader>(), 88);
