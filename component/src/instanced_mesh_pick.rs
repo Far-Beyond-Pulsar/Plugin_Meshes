@@ -8,7 +8,7 @@
 //! the record's index in its set.
 
 use engine_backend::scene::pick::{
-    InstanceInfo, PickHit, PickShape, RayTest, SelectionVolume, SubObjectFns, VolumeHits, VolumeRelation,
+    InstanceInfo, PickHit, PickRay, PickShape, RayTest, SelectionVolume, SubObjectFns, VolumeHits, VolumeRelation,
 };
 use glam::{EulerRot, Mat3, Vec3};
 use helio_mesh_api::{MeshInstanceCell, MeshInstanceRecord, OwnedGeometryWants};
@@ -176,12 +176,12 @@ pub fn pick_shape(world: &World, object: Entity) -> Option<PickShape> {
 }
 
 /// The nearest placement a local ray hits (`PickRegistration::hit`).
-pub fn hit(world: &World, object: Entity, origin: Vec3, direction: Vec3) -> Option<RayTest> {
+pub fn hit(world: &World, object: Entity, ray: &PickRay) -> Option<RayTest> {
     let sets = sets(world, object);
     if sets.is_empty() {
         return None;
     }
-    let hits = sets.iter().flat_map(|set| set.hits(world, origin, direction));
+    let hits = sets.iter().flat_map(|set| set.hits(world, ray.origin, ray.direction));
     Some(RayTest::Done(hits.map(|(_, t)| t).min_by(f32::total_cmp)))
 }
 
@@ -347,7 +347,14 @@ mod tests {
         // Along a row the nearest comes first.
         pick_ray(&world, object, Vec3::new(-5.0, 0.5, 100.5), Vec3::X, 3, &mut hits);
         assert_eq!(resolve(&world, object, hits[0].handle).unwrap().position, [0.0, 0.0, 100.0]);
-        let hit = super::hit(&world, object, Vec3::new(-5.0, 0.5, 100.5), Vec3::X);
+        let origin = Vec3::new(-5.0, 0.5, 100.5);
+        let ray = PickRay {
+            origin,
+            direction: Vec3::X,
+            world_origin: origin.as_dvec3(),
+            world_direction: glam::DVec3::X,
+        };
+        let hit = super::hit(&world, object, &ray);
         assert_eq!(hit.map(RayTest::resolve), Some(Some(5.0)));
     }
 

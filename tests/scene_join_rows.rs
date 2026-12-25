@@ -796,3 +796,74 @@ fn a_cut_away_mesh_publishes_its_flag_and_box() {
     let boxes = join.read::<[f32; 8]>(&out, helio_mesh_api::MESH_CUT_AWAY.name());
     assert_eq!(boxes[cut.index() as usize], [0.0; 8]);
 }
+
+/// A row says where its object was last frame, for motion vectors, whichever way the join wrote
+/// it: every row (an object was added), the moved ones alone, or none because nothing moved.
+#[test]
+fn a_row_says_where_its_object_was_last_frame() {
+    let Some((device, queue)) = device() else {
+        eprintln!("skipping: no GPU adapter available");
+        return;
+    };
+    let mut scene = SceneDb::new();
+    let (walker_object, walker) = mesh_on(&mut scene, None, at_x(0.0));
+    let (other_object, other) = mesh_on(&mut scene, None, at_x(50.0));
+    // Enough that one of them moving is not most of the scene.
+    for n in 0..16 {
+        mesh_on(&mut scene, None, at_x(100.0 + f64::from(n)));
+    }
+    engine_backend::scene::ensure_gpu_mirror(&mut scene, Arc::clone(&device), Arc::clone(&queue));
+    let mut join = join_for(&device, &queue);
+    let to = |scene: &mut SceneDb, object: Entity, x: f64| {
+        scene.world.get_mut::<Transform>(object).unwrap().get_mut().position[0] = x;
+    };
+    // [last frame's, this frame's] x of the walker's and the other's rows, both sections alike.
+    let mut frame_at = |scene: &mut SceneDb, origin: f64| {
+        let out = join.run_at(scene, glam::DVec3::X * origin);
+        let moved_alone = out
+            .get(helio_pass_object_batch::scene_join::OBJECTS_MOVED_KEY)
+            .is_some_and(|list| list.content_generation != 0);
+        let [walker, other] = [walker, other].map(|instance| {
+            let rows = join.mesh_rows(&out, instance);
+            let xs = rows.iter().map(|row| [row.prev_transform[3][0], row.transform[3][0]]);
+            let xs: Vec<[f32; 2]> = xs.collect();
+            assert_eq!(xs, [xs[0]; 2]);
+            xs[0]
+        });
+        (walker, other, moved_alone)
+    };
+    let mut frame = |scene: &mut SceneDb| frame_at(scene, 0.0);
+
+    assert_eq!(frame(&mut scene), ([0.0, 0.0], [50.0, 50.0], false), "new");
+    to(&mut scene, walker_object, 1.0);
+    assert_eq!(frame(&mut scene).0, [0.0, 1.0], "moved the frame after every row was written");
+    to(&mut scene, walker_object, 2.0);
+    assert_eq!(frame(&mut scene), ([1.0, 2.0], [50.0, 50.0], true), "still moving");
+    to(&mut scene, other_object, 51.0);
+    assert_eq!(frame(&mut scene), ([2.0, 2.0], [50.0, 51.0], true), "one stopped, one moves");
+    let (walker_at, other_at, _) = frame(&mut scene);
+    assert_eq!((walker_at, other_at), ([2.0, 2.0], [51.0, 51.0]), "nothing moves");
+
+    // An object is added in the frame the walker moves, then enough that the rows' buffer grows.
+    for (added, x) in [(1, 3.0), (200, 4.0)] {
+        for n in 0..added {
+            mesh_on(&mut scene, None, at_x(200.0 + f64::from(n)));
+        }
+        to(&mut scene, walker_object, x);
+        let (walker_at, other_at, moved_alone) = frame(&mut scene);
+        assert!(!moved_alone);
+        assert_eq!(walker_at, [x as f32 - 1.0, x as f32], "{added} added");
+        assert_eq!(other_at, [51.0, 51.0]);
+    }
+    to(&mut scene, other_object, 52.0);
+    let (walker_at, other_at, _) = frame(&mut scene);
+    assert_eq!((walker_at, other_at), ([4.0, 4.0], [51.0, 52.0]));
+
+    // The world's origin follows the camera: both frames' places are from the new one, as the
+    // previous projection is.
+    to(&mut scene, walker_object, 5.0);
+    let (walker_at, other_at, _) = frame_at(&mut scene, 40.0);
+    assert_eq!((walker_at, other_at), ([-36.0, -35.0], [12.0, 12.0]));
+    let (walker_at, other_at, _) = frame_at(&mut scene, 40.0);
+    assert_eq!((walker_at, other_at), ([-35.0, -35.0], [12.0, 12.0]));
+}

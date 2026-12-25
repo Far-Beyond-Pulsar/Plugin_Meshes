@@ -71,7 +71,9 @@ pub use reader::{PageView, ParseError, VgeoReader};
 /// Revision 18 simplifies small solid pieces as surfaces and bounds the deviation from the
 /// triangles each one lies over.
 /// Revision 19 is that with plants' middle levels (`thin`) and the cover of thin shapes kept.
-pub const COOK_REVISION: u32 = 19;
+/// Revision 20 leaves out triangles that fell onto an edge, which kept what is around them
+/// from being simplified.
+pub const COOK_REVISION: u32 = 20;
 
 pub fn is_current_cook(header: &helio_vg_format::VgeoHeader) -> bool {
     header.asset.flags >> 16 == COOK_REVISION

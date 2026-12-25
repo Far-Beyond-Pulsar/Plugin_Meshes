@@ -184,6 +184,55 @@ fn distant_sphere_has_bounded_density_and_sampled_surface_error() {
 }
 
 /// Position-id edge key set of triangles used exactly once ("boundary").
+/// A string of uv spheres. Each has a seam, and at its poles one vertex a segment, which
+/// share a place and differ in uv: simplified, two of them can end in one triangle.
+fn beads(count: usize, segments: usize) -> TestMesh {
+    let (mut positions, mut attributes, mut indices) = (Vec::new(), Vec::new(), Vec::new());
+    for bead in 0..count {
+        let base = positions.len() as u32;
+        for i in 0..=segments {
+            let v = i as f32 / segments as f32;
+            // At the far pole not quite 0, as exporters write it: rounded with where the bead
+            // is, some of its vertices are at one place and some beside it.
+            let (r, y) = (std::f32::consts::PI * v).sin_cos();
+            for j in 0..=segments {
+                let u = j as f32 / segments as f32;
+                let (sin, cos) = (std::f32::consts::TAU * (j % segments) as f32 / segments as f32).sin_cos();
+                let n = [r * cos, y, r * sin];
+                positions.push([n[0] + 1.9 * bead as f32, n[1], n[2] + 0.9]);
+                let attr = helio_vg_format::VertexAttr {
+                    normal: n,
+                    tangent: [-sin, 0.0, cos],
+                    bitangent_sign: 1.0,
+                    uv0: [u, v],
+                    uv1: [u, v],
+                };
+                attributes.extend(attr.encode());
+            }
+        }
+        let at = |i: usize, j: usize| base + (i * (segments + 1) + j) as u32;
+        for i in 0..segments {
+            for j in 0..segments {
+                let (a, b, c, d) = (at(i, j), at(i + 1, j), at(i, j + 1), at(i + 1, j + 1));
+                indices.extend([a, c, b, b, c, d]);
+            }
+        }
+    }
+    let mats = vec![0; indices.len() / 3];
+    TestMesh { positions, attributes, stride: helio_vg_format::ATTR_STRIDE as usize, indices, mats }
+}
+
+/// Half the triangles is about twice the error on a round surface, so eight times the error
+/// is three levels; a cut may be one finer than its error would let it.
+#[test]
+fn poles_do_not_stop_simplification() {
+    let file = build_vgeo(&beads(20, 18).input(), &opts()).unwrap();
+    let r = VgeoReader::parse(&file).unwrap();
+    let proj = Projection { eye: [0.0, 0.0, 1.0e4], scale: 1.0e4 };
+    let [fine, coarse] = [0.1, 0.8].map(|error| cut_tris(&r, error, &proj).1.len());
+    assert!(coarse * 4 <= fine, "{coarse} triangles of {fine}");
+}
+
 fn boundary_edges(vs: &VertexStore, tris: &[[u32; 3]]) -> HashSet<(u32, u32)> {
     let mut count = std::collections::HashMap::new();
     for t in tris {

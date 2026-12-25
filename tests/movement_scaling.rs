@@ -418,7 +418,7 @@ fn read_buffer(device: &wgpu::Device, queue: &wgpu::Queue, src: &wgpu::Buffer) -
 
 /// Moving only some objects takes the cheap path end to end, and what it
 /// leaves behind is exactly what rebuilding everything from the same rows
-/// would: the join's object rows byte for byte, the object batch's sorted
+/// would: the join's object rows byte for byte but for where they were before, the object batch's sorted
 /// instances slot for slot (matched by where the object is, since two full
 /// runs may order equal sort keys differently).
 #[test]
@@ -451,12 +451,18 @@ fn the_moved_rows_path_matches_a_full_rebuild() {
     ) {
         bench.queue.submit([commands]);
     }
+    // Without the previous transforms: a join that never ran has no history.
     let rows = |inputs: &SceneBufferProjection| {
-        read_buffer(
+        let bytes = read_buffer(
             &bench.device,
             &bench.queue,
             &inputs.get(OBJECTS_KEY).expect("objects").buffer,
-        )
+        );
+        let mut rows: Vec<helio_mesh_api::StaticObjectRow> = bytemuck::pod_collect_to_vec(&bytes);
+        for row in &mut rows {
+            row.prev_transform = row.transform;
+        }
+        rows
     };
     assert!(
         rows(&bench.last_inputs) == rows(&reference_inputs),

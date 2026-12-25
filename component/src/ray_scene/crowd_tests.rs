@@ -77,6 +77,7 @@ impl Stage {
         // Its first frame reads the world from scratch.
         stage.frame();
         let opaque = Surface {
+            cut_out: None,
             blended: false,
             sheet: None,
             flags: 0,

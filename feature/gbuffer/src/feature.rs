@@ -6,6 +6,7 @@
 use helio_feature_api::{pass_node, Feature, FeatureRegistrar};
 use helio_frame_api::{FrameNode, Phase, Slot};
 
+use crate::feedback_draws::{FeedbackDrawsPass, FeedbackDrawsPorts};
 use crate::selection::{SelectionMaskPorts, SelectionSelectPorts};
 use crate::{GBufferDrawPorts, GBufferPass, BATCH, CLASSIC, OCCURRENCES};
 
@@ -133,7 +134,7 @@ impl Feature for GBufferDrawers {
                 "gbuffer_feedback",
                 "Feedback: GBuffer Textures",
                 "Passes: Feedback",
-                "The G-buffer's meshes again at a fraction of the resolution, noting which mip of each material texture the visible surfaces read (texture streaming's demand). Draws no pixels.",
+                "The G-buffer's meshes again at a fraction of the resolution, a part of their instances each frame, noting which mip of each material texture the visible surfaces read (texture streaming's demand). Draws no pixels.",
                 |build| {
                     let layout = feedback_layout(build.env);
                     if !layout.enabled {
@@ -146,10 +147,12 @@ impl Feature for GBufferDrawers {
                     if let Some(templates) = build.env.setting::<helio_mats::MaterialTemplates>() {
                         pass = pass.with_template_registry(templates.opaque.clone());
                     }
+                    build.graph.add_pass(Box::new(FeedbackDrawsPass::new(build.env.device)));
                     build.graph.add_pass(Box::new(pass));
                     Ok(())
                 },
             )
+            .with_ports::<FeedbackDrawsPorts>()
             .with_ports::<GBufferDrawPorts<BATCH, true>>()
             .in_slot(Slot::Feedback, 0),
         );

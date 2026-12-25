@@ -106,6 +106,15 @@ impl DrawSegments {
             .filter(move |(_, segment)| segment.bucket == bucket)
     }
 
+    /// The indirect records the segments span.
+    pub fn records(&self) -> u32 {
+        self.segments
+            .iter()
+            .map(|segment| segment.first + segment.capacity)
+            .max()
+            .unwrap_or(0)
+    }
+
     /// GPU count for `segments[index]`.
     pub fn count_slot(&self, index: usize) -> Option<crate::GpuDrawCount<'_>> {
         self.counts.as_ref().map(|buffer| crate::GpuDrawCount {

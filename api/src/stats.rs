@@ -80,6 +80,10 @@ pub const RAY_INSTANCES_CULLED: &str = "meshes.ray_instances_culled";
 pub const RAY_STRUCTURES: &str = "meshes.ray_structures";
 pub const RAY_STRUCTURES_DROPPED: &str = "meshes.ray_structures_dropped";
 pub const RAY_INSTANCES_WAITING: &str = "meshes.ray_instances_waiting";
+/// Ray structures built with the opacity micromaps of their cut-outs, and
+/// those whose micromaps are being made (the project's Cut-out Micromaps).
+pub const RAY_MICROMAPS: &str = "meshes.ray_micromaps";
+pub const RAY_MICROMAPS_MAKING: &str = "meshes.ray_micromaps_making";
 /// Cells of untraced mesh instances the traced scene holds as stand-ins, and those left out for the
 /// project's limit (`mesh_instances.ray_standins`).
 pub const RAY_STANDINS: &str = "meshes.ray_standins";
