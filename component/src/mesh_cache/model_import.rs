@@ -3,107 +3,10 @@
 
 use super::*;
 
-use std::any::{Any, TypeId};
-use std::sync::{Mutex, OnceLock};
+use std::any::Any;
 
-pub use asset_import::options::{FieldConstraints, ImportField, OptionsSchema};
-use pulsar_reflection::{RUNTIME_TYPE_REGISTRY, RuntimeTypeInfo, TypeStructure};
-
-/// Leak a value into a `&'static` reference (tiny allocation, modal lifetime).
-#[allow(dead_code)]
-fn leak_static<T: 'static>(val: T) -> &'static T {
-    Box::leak(Box::new(val))
-}
-
-fn build_enum_type_info(label: &str, choices: &[String]) -> &'static RuntimeTypeInfo {
-    static ENUM_TYPES: OnceLock<Mutex<HashMap<(String, Vec<String>), &'static RuntimeTypeInfo>>> =
-        OnceLock::new();
-    let key = (label.to_owned(), choices.to_vec());
-    let cache = ENUM_TYPES.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(existing) = cache.lock().expect("enum type cache poisoned").get(&key) {
-        return existing;
-    }
-    let variants: Vec<&'static str> = choices
-        .iter()
-        .map(|c| Box::leak(c.clone().into_boxed_str()) as &'static str)
-        .collect();
-    let variants: &'static [&'static str] = Box::leak(variants.into_boxed_slice());
-    let info = Box::leak(Box::new(RuntimeTypeInfo {
-        type_id: TypeId::of::<u64>(),
-        type_name: Box::leak(format!("enum:{label}").into_boxed_str()),
-        size: 8,
-        align: 8,
-        structure: TypeStructure::Enum { variants },
-        color: None,
-    }));
-    cache
-        .lock()
-        .expect("enum type cache poisoned")
-        .insert(key, info);
-    info
-}
-
-fn convert_default(
-    _kind: &helio_asset_compat::OptionKind,
-    dv: &helio_asset_compat::OptionValue,
-) -> Box<dyn Any + Send> {
-    use helio_asset_compat::OptionValue as OV;
-    match dv {
-        OV::Bool(b) => Box::new(*b),
-        OV::Int(i) => Box::new(*i),
-        OV::Float(f) => Box::new(*f),
-        OV::Text(s) => Box::new(s.clone()),
-        OV::Choice(s) => Box::new(s.clone()),
-    }
-}
-
-fn convert_field(field: &helio_asset_compat::OptionField) -> ImportField {
-    use helio_asset_compat::OptionKind as OK;
-
-    let (type_info, constraints) = match &field.kind {
-        OK::Bool => (
-            RUNTIME_TYPE_REGISTRY
-                .get::<bool>()
-                .expect("bool registered"),
-            FieldConstraints::default(),
-        ),
-        OK::Int { min, max, step } => (
-            RUNTIME_TYPE_REGISTRY.get::<i64>().expect("i64 registered"),
-            FieldConstraints {
-                min: min.map(|v| v as f64),
-                max: max.map(|v| v as f64),
-                step: step.map(|v| v as f64),
-            },
-        ),
-        OK::Float { min, max, step } => (
-            RUNTIME_TYPE_REGISTRY.get::<f64>().expect("f64 registered"),
-            FieldConstraints {
-                min: *min,
-                max: *max,
-                step: *step,
-            },
-        ),
-        OK::Enum { choices } => (
-            build_enum_type_info(&field.label, choices),
-            FieldConstraints::default(),
-        ),
-        OK::Text => (
-            RUNTIME_TYPE_REGISTRY
-                .get::<String>()
-                .expect("String registered"),
-            FieldConstraints::default(),
-        ),
-    };
-
-    ImportField {
-        key: field.key.clone(),
-        label: field.label.clone(),
-        doc: field.doc.clone(),
-        type_info,
-        default: convert_default(&field.kind, &field.default),
-        constraints,
-    }
-}
+pub use asset_import::options::{ImportField, OptionsSchema};
+use pulsar_reflection::RUNTIME_TYPE_REGISTRY;
 
 /// Convert solid_rs configurator values to the engine's dynamic map.
 pub fn hashmap_from_option_values(
@@ -200,67 +103,16 @@ pub fn native_mesh_path(dest_dir: &Path, source: &Path) -> PathBuf {
     dest_dir.join(format!("{stem}.mesh"))
 }
 
-/// The import-options schema advertised for source extension `ext` (no leading
-/// dot), for driving a configurator UI: the format loader's options and the
-/// engine's own ([`crate::import::settings`]). `None` if the format isn't
-/// importable.
+/// The import options offered for source extension `ext` (no leading dot).
+/// They are the ones an import acts on ([`crate::import::settings::fields`]):
+/// the format loaders advertise more (up axis, worker threads, texture size,
+/// ...), but nothing between the file and the native mesh reads those.
+/// `None` if the format isn't importable.
 pub fn options_schema(ext: &str) -> Option<OptionsSchema> {
-    let helio_schema = helio_asset_compat::options_schema_for_extension(ext)?;
-    let mut fields: Vec<ImportField> = helio_schema.fields.iter().map(convert_field).collect();
-    fields.extend(crate::import::settings::fields());
-    if ext.to_ascii_lowercase().starts_with("usd") {
-        fields.extend(crate::import::settings::usd_fields());
-    }
-    Some(OptionsSchema { fields })
-}
-
-/// An on/off import option.
-pub(crate) fn bool_field(key: &str, label: &str, doc: &str, default: bool) -> ImportField {
-    ImportField {
-        key: key.into(),
-        label: label.into(),
-        doc: doc.into(),
-        type_info: RUNTIME_TYPE_REGISTRY
-            .get::<bool>()
-            .expect("bool registered"),
-        default: Box::new(default),
-        constraints: FieldConstraints::default(),
-    }
-}
-
-/// A number import option within `range`.
-pub(crate) fn number_field(
-    key: &str,
-    label: &str,
-    doc: &str,
-    default: f64,
-    range: (f64, f64),
-) -> ImportField {
-    ImportField {
-        key: key.into(),
-        label: label.into(),
-        doc: doc.into(),
-        type_info: RUNTIME_TYPE_REGISTRY.get::<f64>().expect("f64 registered"),
-        default: Box::new(default),
-        constraints: FieldConstraints {
-            min: Some(range.0),
-            max: Some(range.1),
-            step: Some(0.5),
-        },
-    }
-}
-
-/// An import option choosing one of `choices`, the first by default.
-pub(crate) fn choice_field(key: &str, label: &str, doc: &str, choices: &[&str]) -> ImportField {
-    let owned: Vec<String> = choices.iter().map(|choice| (*choice).to_string()).collect();
-    ImportField {
-        key: key.into(),
-        label: label.into(),
-        doc: doc.into(),
-        type_info: build_enum_type_info(label, &owned),
-        default: Box::new(owned[0].clone()),
-        constraints: FieldConstraints::default(),
-    }
+    let ext = ext.to_ascii_lowercase();
+    is_importable_model(&ext).then(|| OptionsSchema {
+        fields: crate::import::settings::fields(&ext),
+    })
 }
 
 /// Whether `ext` (without leading dot) is a source model format we import.
@@ -406,9 +258,13 @@ pub fn resolve_options(native: &Path, ext: &str) -> HashMap<String, Box<dyn Any 
             }
         }
     }
-    helio_asset_compat::options_schema_for_extension(ext)
-        .map(|s| hashmap_from_option_values(&s.default_values()))
+    let defaults = options_schema(ext)
         .unwrap_or_default()
+        .fields
+        .into_iter()
+        .map(|field| (field.key, field.default))
+        .collect();
+    option_values_from_json(&serde_json::Value::Object(defaults)).unwrap_or_default()
 }
 
 pub(crate) fn mesh_asset_from_converted_scene(
@@ -925,6 +781,48 @@ mod tests {
             .map(|i| mesh.vertices[*i as usize].position[0])
             .collect();
         assert_eq!(positions, corners);
+    }
+
+    /// The options per format, spelled out: one more appears only on purpose,
+    /// once the import does something with it.
+    #[test]
+    fn only_options_the_import_acts_on_are_offered() {
+        let shared = [
+            "combine_meshes",
+            "keep_instances",
+            "normal_map_convention",
+            "specular_texture",
+            "emissive_strength",
+            "flip_uv_v",
+            "repair_stretched_uvs",
+            "rig_node_animations",
+        ];
+        let cases = [
+            ("fbx", Some("unit_scale")),
+            ("GLTF", Some("import_scale")),
+            ("glb", Some("import_scale")),
+            ("obj", Some("import_scale")),
+            ("usda", None),
+        ];
+        for (ext, scale) in cases {
+            let fields = options_schema(ext).expect(ext).fields;
+            let keys: Vec<&str> = fields.iter().map(|f| f.key.as_str()).collect();
+            let usd = ext.starts_with("usd");
+            let expected: Vec<&str> = scale
+                .into_iter()
+                .chain(shared.into_iter().filter(|key| usd || *key != "keep_instances"))
+                .collect();
+            assert_eq!(keys, expected, ".{ext}");
+            for field in &fields {
+                assert_eq!(field.check(&field.default).as_ref(), Ok(&field.default));
+            }
+            // What an import uses when nobody chose.
+            let defaults = resolve_options(Path::new("none.mesh"), ext);
+            assert_eq!(defaults.len(), fields.len(), ".{ext}");
+        }
+        let motion = options_schema("bvh").expect("bvh");
+        assert!(motion.fields.is_empty(), "a motion file has no mesh");
+        assert_eq!(options_schema("png"), None);
     }
 
     #[test]
