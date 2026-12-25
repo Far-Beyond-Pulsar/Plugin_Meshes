@@ -106,10 +106,6 @@ unsafe impl pulsar_scenedb::Pod for StaticObjectRow {}
 /// The skinned meshes' per-vertex skin influences (a variable-length pool
 /// the skinned drawers read by instance range).
 pub const SKELETAL_SKIN_VERTICES: &str = "skeletal_skin_vertices";
-/// The skinned meshes' bone palettes: each instance's current palette
-/// followed by the palette of the pose shown before it, in one
-/// variable-length range.
-pub const SKELETAL_BONE_PALETTE: &str = "skeletal_bone_palette";
 /// The virtual-geometry instance rows (`GpuVgInstance`), one per VG-active
 /// instance, which the VG host derives and the VG passes read.
 pub const VG_INSTANCES: &str = "vg_instances";
@@ -118,12 +114,6 @@ pub const VG_INSTANCES: &str = "vg_instances";
 /// skinned drawers read by instance range.
 pub const SKIN_VERTICES: helio_core::PoolContract<SkinVertex> =
     helio_core::PoolContract::new(SKELETAL_SKIN_VERTICES);
-
-/// [`SKELETAL_BONE_PALETTE`] as a contract: a pool of joint matrices, each
-/// skinned instance's current palette then its previous one (one matrix a
-/// joint each). Read by the skin cache's pass, never by a drawer.
-pub const BONE_PALETTE: helio_core::PoolContract<[[f32; 4]; 4]> =
-    helio_core::PoolContract::new(SKELETAL_BONE_PALETTE);
 
 /// A vertex of the skin cache ([`SKIN_CACHE`]): a skinned instance's vertex
 /// as its pose places it this frame, in the mesh's space. 32 bytes, the

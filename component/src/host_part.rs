@@ -22,6 +22,7 @@
 use std::sync::Arc;
 
 use engine_backend::scene::SharedScene;
+use engine_backend::scene::lock::SceneLockExt as _;
 use engine_backend::subsystems::render::helio_renderer::RenderHostPart;
 use helio_core::SceneDerivation;
 use pulsar_scenedb::gpu::{BufferKey, GpuMirrorHandle};
@@ -309,7 +310,7 @@ impl RenderHostPart for MeshesHostPart {
         let mirror = {
             let scene = {
                 profiling::profile_scope!("meshes: scene read lock");
-                scene.read()
+                scene.read_traced()
             };
             let Some(mirror) = scene.world.gpu_mirror() else {
                 return;
@@ -380,7 +381,7 @@ impl RenderHostPart for MeshesHostPart {
             profiling::profile_scope!("virtual_geometry.apply");
             let mut store = {
                 profiling::profile_scope!("virtual_geometry.apply: scene write lock");
-                scene.write()
+                scene.write_traced()
             };
             // The budget keeps the write lock short; what is left is applied
             // on the next frames (`has_swaps` stays true).
@@ -429,7 +430,7 @@ impl RenderHostPart for MeshesHostPart {
         });
         let scene = {
             profiling::profile_scope!("meshes publish: scene read lock");
-            scene.read()
+            scene.read_traced()
         };
         let settings = {
             use engine_backend::subsystems::render::helio_renderer::project_settings;
