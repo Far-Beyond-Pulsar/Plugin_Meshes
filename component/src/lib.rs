@@ -50,9 +50,9 @@ pub mod clade_vg;
 pub mod clade_vg_cook;
 #[cfg(feature = "gpu")]
 pub mod clade_view;
+pub mod components;
 #[cfg(feature = "gpu")]
 pub mod copy_budget;
-pub mod components;
 #[cfg(feature = "gpu")]
 mod cut_out_micromaps;
 #[cfg(feature = "gpu")]
@@ -79,8 +79,6 @@ mod impostor_owned;
 pub mod impostor_prepare;
 #[cfg(feature = "prepare")]
 mod impostor_progress;
-#[cfg(feature = "prepare")]
-mod loading_status;
 #[cfg(feature = "gpu")]
 mod impostor_residency;
 /// The bake state of a mesh's impostor, for the details panel.
@@ -94,12 +92,13 @@ pub mod instanced_mesh_host;
 pub mod instanced_mesh_pick;
 #[cfg(feature = "gpu")]
 mod instanced_mesh_rays;
-mod ray_standins;
 #[cfg(feature = "gpu")]
 pub mod instanced_mesh_settings;
+mod load_cost;
+#[cfg(feature = "prepare")]
+mod loading_status;
 #[cfg(feature = "gpu")]
 mod lod_findings;
-mod load_cost;
 pub mod mesh_cache;
 pub mod mesh_files;
 #[cfg(feature = "gpu")]
@@ -107,12 +106,17 @@ pub mod mesh_materials;
 pub mod mesh_spatial;
 #[cfg(feature = "gpu")]
 pub mod mesh_tiling;
+#[cfg(feature = "prepare")]
+mod old_mesh_files;
 #[cfg(feature = "gpu")]
 pub mod owned_composed_host;
 #[cfg(feature = "gpu")]
 pub mod owned_geometry_host;
 #[cfg(feature = "gpu")]
+mod pose_table;
+#[cfg(feature = "gpu")]
 pub mod ray_scene;
+mod ray_standins;
 #[cfg(feature = "gpu")]
 mod ray_table;
 pub mod records;
@@ -121,13 +125,9 @@ mod settings_findings;
 #[cfg(feature = "gpu")]
 mod shared_blas;
 #[cfg(feature = "gpu")]
-mod small_vg_findings;
-#[cfg(feature = "prepare")]
-mod old_mesh_files;
-#[cfg(feature = "gpu")]
 pub mod skin_cache;
 #[cfg(feature = "gpu")]
-mod pose_table;
+mod small_vg_findings;
 mod stored_geometry;
 /// How far a mesh matters, for a level that streams.
 pub mod streaming;

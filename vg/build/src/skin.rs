@@ -79,7 +79,10 @@ impl Skin<'_> {
     /// `joint` and its ancestors.
     fn up(&self, joint: u32) -> impl Iterator<Item = u32> + '_ {
         std::iter::successors(Some(joint), |&j| {
-            self.parents.get(j as usize).copied().filter(|&p| p != Self::NO_PARENT)
+            self.parents
+                .get(j as usize)
+                .copied()
+                .filter(|&p| p != Self::NO_PARENT)
         })
     }
 }
@@ -95,7 +98,9 @@ pub(crate) struct Region {
 impl Region {
     /// The joints that bend a surface with these vertices.
     pub fn of(skin: &Skin, vertices: impl Iterator<Item = Influences>) -> Self {
-        let mut joints: Vec<u16> = vertices.flat_map(|v| v.iter().map(|x| x.0).collect::<Vec<_>>()).collect();
+        let mut joints: Vec<u16> = vertices
+            .flat_map(|v| v.iter().map(|x| x.0).collect::<Vec<_>>())
+            .collect();
         joints.sort_unstable();
         joints.dedup();
         // How many of the region's joints hang on each joint.
@@ -105,14 +110,20 @@ impl Region {
                 *on.entry(e).or_default() += 1;
             }
         }
-        let mut bends: Vec<u32> = on.iter().filter(|(_, &n)| n < joints.len()).map(|x| *x.0).collect();
+        let mut bends: Vec<u32> = on
+            .iter()
+            .filter(|(_, &n)| n < joints.len())
+            .map(|x| *x.0)
+            .collect();
         bends.sort_unstable();
         Self {
             pivots: bends.iter().map(|&e| skin.pivots[e as usize]).collect(),
             sides: joints
                 .iter()
                 .map(|&j| {
-                    let up = skin.up(u32::from(j)).filter_map(|e| bends.binary_search(&e).ok());
+                    let up = skin
+                        .up(u32::from(j))
+                        .filter_map(|e| bends.binary_search(&e).ok());
                     (j, up.map(|e| e as u16).collect())
                 })
                 .collect(),
@@ -144,9 +155,13 @@ impl Region {
             .collect();
         let mut bends: Vec<(f32, usize)> = (0..self.pivots.len())
             .filter_map(|e| {
-                let of = |f: fn(f32, f32) -> f32, from: f32| sides.iter().map(|s| s[e]).fold(from, f);
+                let of =
+                    |f: fn(f32, f32) -> f32, from: f32| sides.iter().map(|s| s[e]).fold(from, f);
                 let spread = of(f32::max, 0.0) - of(f32::min, 1.0);
-                let reach = vertices.iter().map(|(p, _)| dist(*p, self.pivots[e])).fold(0.0, f32::max);
+                let reach = vertices
+                    .iter()
+                    .map(|(p, _)| dist(*p, self.pivots[e]))
+                    .fold(0.0, f32::max);
                 (spread > 0.0).then_some((spread * reach, e))
             })
             .collect();
@@ -156,7 +171,9 @@ impl Region {
             .iter()
             .zip(&sides)
             .flat_map(|((p, _), sides)| {
-                bends.iter().flat_map(move |&(_, e)| scale(sub(*p, self.pivots[e]), TURN * sides[e]))
+                bends
+                    .iter()
+                    .flat_map(move |&(_, e)| scale(sub(*p, self.pivots[e]), TURN * sides[e]))
             })
             .collect();
         (floats, bends.len() * 3)
@@ -198,20 +215,33 @@ impl Motion {
     /// The turn by [`POSED`] about the unit vector `axis` through `pivot`.
     fn about(axis: V3, pivot: V3) -> Self {
         let (sin, cos) = POSED.sin_cos();
-        let across = [[0.0, -axis[2], axis[1]], [axis[2], 0.0, -axis[0]], [-axis[1], axis[0], 0.0]];
+        let across = [
+            [0.0, -axis[2], axis[1]],
+            [axis[2], 0.0, -axis[0]],
+            [-axis[1], axis[0], 0.0],
+        ];
         let turn = std::array::from_fn(|r| {
             std::array::from_fn(|c| {
                 f32::from(r == c) * cos + sin * across[r][c] + (1.0 - cos) * axis[r] * axis[c]
             })
         });
-        Self { turn, shift: sub(pivot, turn.map(|row: V3| dot(row, pivot))) }
+        Self {
+            turn,
+            shift: sub(pivot, turn.map(|row: V3| dot(row, pivot))),
+        }
     }
 
     /// This after `first`.
     fn after(&self, first: &Self) -> Self {
-        let column = |c: usize| self.turn.map(|row| (0..3).map(|k| row[k] * first.turn[k][c]).sum::<f32>());
+        let column = |c: usize| {
+            self.turn
+                .map(|row| (0..3).map(|k| row[k] * first.turn[k][c]).sum::<f32>())
+        };
         let columns = [column(0), column(1), column(2)];
-        Self { turn: std::array::from_fn(|r| columns.map(|c| c[r])), shift: self.at(first.shift) }
+        Self {
+            turn: std::array::from_fn(|r| columns.map(|c| c[r])),
+            shift: self.at(first.shift),
+        }
     }
 }
 
@@ -232,14 +262,20 @@ impl Poses {
             let all = |j: u32| skin.up(j).skip(1).fold(own(j), |m, up| own(up).after(&m));
             (0..count as u32).map(all).collect()
         };
-        Self { joints: (0..POSES).map(pose).collect() }
+        Self {
+            joints: (0..POSES).map(pose).collect(),
+        }
     }
 
     /// How far the original triangles `owned` lie from the simplified ones, `result`, in these
     /// poses: the distance of their corners and centres from it, the percentile of them the
     /// shading error takes. Nothing where all move as one.
     pub fn apart(&self, v: Vertices, owned: &[[u32; 3]], result: &[[u32; 3]]) -> f32 {
-        let mut joints = owned.iter().chain(result).flatten().flat_map(|&i| v.moved[i as usize].iter().map(|x| x.0));
+        let mut joints = owned
+            .iter()
+            .chain(result)
+            .flatten()
+            .flat_map(|&i| v.moved[i as usize].iter().map(|x| x.0));
         let first = joints.next();
         if result.is_empty() || joints.all(|j| Some(j) == first) {
             return 0.0;
@@ -251,7 +287,9 @@ impl Poses {
         for pose in &self.joints {
             let at = |i: u32| {
                 let p = v.pos[i as usize];
-                v.moved[i as usize].iter().fold([0.0; 3], |sum, (j, w)| add(sum, scale(pose[j as usize].at(p), w)))
+                v.moved[i as usize].iter().fold([0.0; 3], |sum, (j, w)| {
+                    add(sum, scale(pose[j as usize].at(p), w))
+                })
             };
             let set = TriSet::new(result.iter().map(|t| t.map(at)).collect());
             let centres = owned.iter().map(|t| centroid(&t.map(at)));
@@ -283,7 +321,14 @@ impl<'a> Source<'a> {
     /// What moves the original surface at `p`: of the triangles within `reach` that face as
     /// `normal` does, the nearest, blended over it. Through a thin limb the nearest alone may
     /// be the far side.
-    pub fn at(&self, p: V3, normal: V3, reach: f32, stack: &mut Stack, near: &mut Vec<u32>) -> Influences {
+    pub fn at(
+        &self,
+        p: V3,
+        normal: V3,
+        reach: f32,
+        stack: &mut Stack,
+        near: &mut Vec<u32>,
+    ) -> Influences {
         let nearest = self.set.nearest(p, u32::MAX, stack);
         self.set.within(p, nearest.dist.max(reach), stack, near);
         let faces = |s: u32| {
@@ -303,7 +348,10 @@ impl<'a> Source<'a> {
         let t = self.tris[s as usize];
         let (_, parts) = from(s);
         let blend = t.iter().zip(parts).flat_map(|(&v, part)| {
-            self.v.moved[v as usize].iter().map(move |(j, w)| (j, w * part)).collect::<Vec<_>>()
+            self.v.moved[v as usize]
+                .iter()
+                .map(move |(j, w)| (j, w * part))
+                .collect::<Vec<_>>()
         });
         Influences::of(blend).unwrap_or(self.v.moved[t[0] as usize])
     }
@@ -341,9 +389,15 @@ pub(crate) fn of_placed(
     // A place that was there keeps what moves it.
     let mut there: HashMap<u32, u32> = HashMap::new();
     for &v in input.iter().flat_map(|t| &t.v) {
-        there.entry(vs.pid[v as usize]).and_modify(|x| *x = v.min(*x)).or_insert(v);
+        there
+            .entry(vs.pid[v as usize])
+            .and_modify(|x| *x = v.min(*x))
+            .or_insert(v);
     }
-    let v = Vertices { pos: &vs.pos, moved: &vs.skin };
+    let v = Vertices {
+        pos: &vs.pos,
+        moved: &vs.skin,
+    };
     let mut sources: HashMap<u32, Vec<[u32; 3]>> = HashMap::new();
     for t in original {
         sources.entry(vs.piece[t[0] as usize]).or_default().push(t);
@@ -358,7 +412,10 @@ pub(crate) fn of_placed(
         }
     }
     sources.extend(own);
-    let sources: HashMap<u32, Source> = sources.into_iter().map(|(piece, t)| (piece, Source::new(v, t))).collect();
+    let sources: HashMap<u32, Source> = sources
+        .into_iter()
+        .map(|(piece, t)| (piece, Source::new(v, t)))
+        .collect();
     let (mut stack, mut near) = (Stack::default(), Vec::new());
     let mut wedges: Vec<Option<Influences>> = vec![None; result.wedges as usize];
     result
@@ -366,8 +423,9 @@ pub(crate) fn of_placed(
         .iter()
         .map(|v| match v.pid {
             NewPid::Existing(p) => vs.skin[there[&p] as usize],
-            NewPid::Wedge(w) => *wedges[w as usize]
-                .get_or_insert_with(|| sources[&v.piece].at(v.pos, normals[w as usize], reach, &mut stack, &mut near)),
+            NewPid::Wedge(w) => *wedges[w as usize].get_or_insert_with(|| {
+                sources[&v.piece].at(v.pos, normals[w as usize], reach, &mut stack, &mut near)
+            }),
         })
         .collect()
 }

@@ -111,7 +111,9 @@ pub fn impostor_takes(
     switch: ImpostorSwitch,
 ) -> bool {
     let width = impostor_switch_width(radius, switch);
-    width > 0.0 && distance > radius && radius * projection_y.abs() * display_height <= width * distance
+    width > 0.0
+        && distance > radius
+        && radius * projection_y.abs() * display_height <= width * distance
 }
 
 /// The menu category of the mesh impostors' debug views.
@@ -139,8 +141,16 @@ pub const REPRESENTATION_COLOURS: [(&str, [u8; 3]); 3] = [
 pub const SWITCH_BANDS: [(&str, f32, [u8; 3]); 7] = [
     ("Geometry, over 2x the switch", 2.0, [30, 50, 190]),
     ("Geometry, 1.25x to 2x", 1.25, [30, 180, 210]),
-    ("Geometry, about to switch (1x to 1.25x)", 1.0, [255, 230, 30]),
-    ("Impostor, just past the switch (0.8x to 1x)", 0.8, [255, 120, 15]),
+    (
+        "Geometry, about to switch (1x to 1.25x)",
+        1.0,
+        [255, 230, 30],
+    ),
+    (
+        "Impostor, just past the switch (0.8x to 1x)",
+        0.8,
+        [255, 120, 15],
+    ),
     ("Impostor, 0.5x to 0.8x", 0.5, [215, 40, 30]),
     ("Impostor, under 0.5x", 0.0, [125, 40, 150]),
     ("No ready impostor", -1.0, [70, 70, 70]),
@@ -176,7 +186,10 @@ mod tests {
             ("MESH_DEBUG_REPRESENTATION", REPRESENTATION_DEBUG_VIEW),
             ("MESH_DEBUG_SWITCH_BAND", SWITCH_BAND_DEBUG_VIEW),
         ] {
-            assert!(wgsl.contains(&format!("const {name}: u32 = {id}u;")), "{name}");
+            assert!(
+                wgsl.contains(&format!("const {name}: u32 = {id}u;")),
+                "{name}"
+            );
         }
     }
 
@@ -192,7 +205,13 @@ mod tests {
         assert!(impostor_takes(40.0, 5.0, p, 1080.0, switch));
         // Never from inside, and never without an impostor drawer.
         assert!(!impostor_takes(1.0, 5.0, p, 1.0, switch));
-        assert!(!impostor_takes(1e6, 5.0, p, 1080.0, ImpostorSwitch::default()));
+        assert!(!impostor_takes(
+            1e6,
+            5.0,
+            p,
+            1080.0,
+            ImpostorSwitch::default()
+        ));
     }
 
     #[test]
@@ -206,8 +225,14 @@ mod tests {
         // The distance a full-radius mesh switches at.
         let at = full * p * 1080.0 / 512.0;
         for radius in [0.1, 0.4, 1.0, 2.5, full] {
-            assert!(!impostor_takes(at * 0.99, radius, p, 1080.0, switch), "{radius}");
-            assert!(impostor_takes(at * 1.01, radius, p, 1080.0, switch), "{radius}");
+            assert!(
+                !impostor_takes(at * 0.99, radius, p, 1080.0, switch),
+                "{radius}"
+            );
+            assert!(
+                impostor_takes(at * 1.01, radius, p, 1080.0, switch),
+                "{radius}"
+            );
         }
         // At or past the full radius the width is the switch's.
         assert_eq!(impostor_switch_width(full * 3.0, switch), 512.0);
@@ -217,7 +242,9 @@ mod tests {
     #[test]
     fn the_wgsl_full_radius_is_the_rust_one() {
         let wgsl = include_str!("shaders/representation.wgsl");
-        assert!(wgsl.contains(&format!("const MESH_SWITCH_FULL_RADIUS: f32 = {IMPOSTOR_SWITCH_FULL_RADIUS:?};")));
+        assert!(wgsl.contains(&format!(
+            "const MESH_SWITCH_FULL_RADIUS: f32 = {IMPOSTOR_SWITCH_FULL_RADIUS:?};"
+        )));
     }
 
     /// Without a temporal resolve (no jitter) a moving pattern only shimmers, so both
@@ -225,8 +252,13 @@ mod tests {
     #[test]
     fn the_dither_stands_still_without_a_temporal_resolve() {
         let wgsl = include_str!("shaders/representation.wgsl");
-        assert!(wgsl.contains("return select(0u, frame, any(camera.jitter_frame.xy != vec2<f32>(0.0)));"));
-        assert_eq!(wgsl.matches("mesh_dissolve_mask(pixel, key, mesh_dissolve_frame(camera, frame))").count(), 2);
+        assert!(wgsl
+            .contains("return select(0u, frame, any(camera.jitter_frame.xy != vec2<f32>(0.0)));"));
+        assert_eq!(
+            wgsl.matches("mesh_dissolve_mask(pixel, key, mesh_dissolve_frame(camera, frame))")
+                .count(),
+            2
+        );
     }
 
     /// The hand-over is continuous across the switch, which is why it cannot flicker
@@ -238,7 +270,10 @@ mod tests {
             for step in 0..=1000 {
                 let ratio = 1.0 + band * step as f32 / 1000.0;
                 let level = dissolve_level(ratio, band);
-                assert!(level >= last && level - last <= DISSOLVE_ONE / 900, "{band} at {ratio}: {last} to {level}");
+                assert!(
+                    level >= last && level - last <= DISSOLVE_ONE / 900,
+                    "{band} at {ratio}: {last} to {level}"
+                );
                 last = level;
             }
             assert_eq!(dissolve_level(1.0, band), 0);
@@ -261,19 +296,33 @@ mod tests {
     /// resolve needs to show the blend instead of the dots. And its step is not the camera jitter's.
     #[test]
     fn a_pixel_changes_hands_over_the_frames_by_the_level_s_share() {
-        assert!(include_str!("shaders/representation.wgsl").contains(&format!("const MESH_DISSOLVE_STEP: u32 = {DISSOLVE_STEP}u;")));
+        assert!(
+            include_str!("shaders/representation.wgsl").contains(&format!(
+                "const MESH_DISSOLVE_STEP: u32 = {DISSOLVE_STEP}u;"
+            ))
+        );
         for (x, y, key) in [(0u32, 0u32, 0u32), (13, 7, 0x1234), (100, 41, 0xffff)] {
             for level in [DISSOLVE_ONE / 4, DISSOLVE_ONE / 2, DISSOLVE_ONE * 3 / 4] {
                 for start in [0u32, 1000, u32::MAX - 40] {
-                    let kept = (0..16).filter(|f| dissolve_mask(x, y, key, start.wrapping_add(*f)) < level).count() as f32;
+                    let kept = (0..16)
+                        .filter(|f| dissolve_mask(x, y, key, start.wrapping_add(*f)) < level)
+                        .count() as f32;
                     let want = level as f32 / DISSOLVE_ONE as f32 * 16.0;
-                    assert!((kept - want).abs() <= 2.0, "pixel ({x}, {y}) level {level} from {start}: {kept} of 16");
+                    assert!(
+                        (kept - want).abs() <= 2.0,
+                        "pixel ({x}, {y}) level {level} from {start}: {kept} of 16"
+                    );
                 }
             }
         }
         let step = f64::from(DISSOLVE_STEP) / f64::from(DISSOLVE_ONE);
         for jitter in [0.7548776662466927f64, 0.5698402905980539] {
-            assert!([step - jitter, step + jitter - 1.0].iter().all(|d| d.abs() > 0.04), "moves with the jitter");
+            assert!(
+                [step - jitter, step + jitter - 1.0]
+                    .iter()
+                    .all(|d| d.abs() > 0.04),
+                "moves with the jitter"
+            );
         }
     }
 
@@ -293,7 +342,10 @@ mod tests {
                 }
                 let share = geometry as f32 / 4096.0;
                 let want = level as f32 / DISSOLVE_ONE as f32;
-                assert!((share - want).abs() < 0.01, "key {key:x} level {level}: {share}");
+                assert!(
+                    (share - want).abs() < 0.01,
+                    "key {key:x} level {level}: {share}"
+                );
             }
         }
     }

@@ -995,12 +995,14 @@ impl RenderPass for VgBvhPass {
     }
 
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
-        let (Some(instances), Some(objects)) = (
-            ctx.rows(self.ports.instances),
-            ctx.rows(self.ports.objects),
-        ) else {
+        let (Some(instances), Some(objects)) =
+            (ctx.rows(self.ports.instances), ctx.rows(self.ports.objects))
+        else {
             self.mode = BvhMode::Skip;
-            self.handle.0.mode.store(BvhMode::Skip as u8, Ordering::Relaxed);
+            self.handle
+                .0
+                .mode
+                .store(BvhMode::Skip as u8, Ordering::Relaxed);
             return Ok(());
         };
         let inputs = Inputs {

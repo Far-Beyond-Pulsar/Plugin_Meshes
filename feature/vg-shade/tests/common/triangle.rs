@@ -3,7 +3,9 @@
 
 use crate::common::*;
 use glam::{Mat4, Vec2, Vec3, Vec4};
-use helio_pass_vg_shade::{cpu_ref, VgShade, VgShadeGlobals, VgShadeInputs, VgShadeTargets, VgVisibleCluster};
+use helio_pass_vg_shade::{
+    cpu_ref, VgShade, VgShadeGlobals, VgShadeInputs, VgShadeTargets, VgVisibleCluster,
+};
 use helio_vg_format::testing::TestPage;
 use helio_vg_format::{vis_pack, GpuVgInstance};
 use wgpu::util::DeviceExt;
@@ -49,25 +51,52 @@ impl Shaded {
 pub fn shade(gpu: &Gpu, t: &Triangle<'_>) -> Shaded {
     let device = &gpu.device;
     let init = |label: &str, data: &[u8], usage: wgpu::BufferUsages| {
-        device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents: data, usage })
+        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some(label),
+            contents: data,
+            usage,
+        })
     };
     let storage = wgpu::BufferUsages::STORAGE;
     let (w, h) = (N as f32, N as f32);
     let size = Vec2::new(w, h);
     let (view, proj, vp) = (t.view, t.proj, t.proj * t.view);
-    let cam = helio_core::GpuCameraUniforms::new(view, proj, Vec3::ZERO, 0.1, 100.0, 0, [0.0; 2], t.prev_vp);
+    let cam = helio_core::GpuCameraUniforms::new(
+        view,
+        proj,
+        Vec3::ZERO,
+        0.1,
+        100.0,
+        0,
+        [0.0; 2],
+        t.prev_vp,
+    );
     let camera = init("camera", bytemuck::cast_slice(&[cam, cam]), storage);
     let static_objects = init("static_objects", bytemuck::cast_slice(t.objects), storage);
-    let published = t
-        .published
-        .map(|(rows, parts)| (init("published rows", bytemuck::cast_slice(rows), storage), init("composed parts", parts, storage)));
+    let published = t.published.map(|(rows, parts)| {
+        (
+            init("published rows", bytemuck::cast_slice(rows), storage),
+            init("composed parts", parts, storage),
+        )
+    });
     let poses = t.poses.map(|poses| init("poses", poses, storage));
     let instances = init("instances", bytemuck::bytes_of(&t.instance), storage);
 
     let pages = init("pages", &t.page.pool(), storage);
     let asset_quant = init("asset_quant", bytemuck::bytes_of(&t.page.quant), storage);
-    let visible = init("visible", bytemuck::bytes_of(&VgVisibleCluster { instance: 0, cluster_slot: t.page.slots[0] }), storage);
-    let materials = init("materials", bytemuck::cast_slice(&material([0.8, 0.4, 0.2, 1.0], 0)), storage);
+    let visible = init(
+        "visible",
+        bytemuck::bytes_of(&VgVisibleCluster {
+            instance: 0,
+            cluster_slot: t.page.slots[0],
+        }),
+        storage,
+    );
+    let materials = init(
+        "materials",
+        bytemuck::cast_slice(&material([0.8, 0.4, 0.2, 1.0], 0)),
+        storage,
+    );
     let mut spaces = vec![0f32; 256 * 16];
     spaces[..16].copy_from_slice(&Mat4::IDENTITY.to_cols_array());
     let coordinate_spaces = init("spaces", bytemuck::cast_slice(&spaces), storage);
@@ -75,7 +104,11 @@ pub fn shade(gpu: &Gpu, t: &Triangle<'_>) -> Shaded {
     let binding = helio_mats::MaterialBindingConfig::for_device(device);
     let mut fallback = [0u32; 88];
     fallback[87] = (-1.0f32).to_bits();
-    let material_textures = init("material textures", bytemuck::cast_slice(&fallback), storage);
+    let material_textures = init(
+        "material textures",
+        bytemuck::cast_slice(&fallback),
+        storage,
+    );
     let white = texture(
         device,
         "white",
@@ -103,13 +136,18 @@ pub fn shade(gpu: &Gpu, t: &Triangle<'_>) -> Shaded {
             let pixel = Vec2::new(x as f32 + 0.5, y as f32 + 0.5);
             let ndc = cpu_ref::pixel_ndc(pixel, size);
             let p = inv * Vec4::new(ndc.x, ndc.y, 0.5, 1.0);
-            let Some(b) = cpu_ref::bary_from_ray(t.world, Vec3::ZERO, (p.truncate() / p.w).normalize()) else { continue };
+            let Some(b) =
+                cpu_ref::bary_from_ray(t.world, Vec3::ZERO, (p.truncate() / p.w).normalize())
+            else {
+                continue;
+            };
             if b.iter().any(|v| *v < 1e-3) {
                 continue;
             }
             hw_vis[i] = vis_pack(0, 0);
             hw_depth[i] = cpu_ref::depth_at(clips, b);
-            let of = |corners: &[Vec3; 3]| corners[0] * b[0] + corners[1] * b[1] + corners[2] * b[2];
+            let of =
+                |corners: &[Vec3; 3]| corners[0] * b[0] + corners[1] * b[1] + corners[2] * b[2];
             let prev = t.prev_vp * of(&t.before).extend(1.0);
             let prev_ndc = Vec2::new(prev.x, prev.y) / prev.w;
             let prev_pixel = Vec2::new((prev_ndc.x * 0.5 + 0.5) * w, (0.5 - prev_ndc.y * 0.5) * h);
@@ -134,7 +172,12 @@ pub fn shade(gpu: &Gpu, t: &Triangle<'_>) -> Shaded {
 
     use wgpu::TextureFormat as F;
     let target = |label: &str, format| {
-        texture(device, label, format, wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC)
+        texture(
+            device,
+            label,
+            format,
+            wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
+        )
     };
     let albedo = target("albedo", F::Rgba8Unorm);
     let normal_tex = target("normal", F::Rgba16Float);
@@ -150,11 +193,22 @@ pub fn shade(gpu: &Gpu, t: &Triangle<'_>) -> Shaded {
     let extra = target("extra", F::Rgba16Float);
     let velocity = target("velocity", F::Rgba16Float);
     let v = |t: &wgpu::Texture| t.create_view(&Default::default());
-    let (albedo_v, normal_v, orm_v, emissive_v, surface_v, sss_v, extra_v, velocity_v) =
-        (v(&albedo), v(&normal_tex), v(&orm), v(&emissive), v(&surface_tag), v(&sss), v(&extra), v(&velocity));
+    let (albedo_v, normal_v, orm_v, emissive_v, surface_v, sss_v, extra_v, velocity_v) = (
+        v(&albedo),
+        v(&normal_tex),
+        v(&orm),
+        v(&emissive),
+        v(&surface_tag),
+        v(&sss),
+        v(&extra),
+        v(&velocity),
+    );
     let hw_vis_v = v(&hw_vis_tex);
     let depth_view = |t: &wgpu::Texture| {
-        t.create_view(&wgpu::TextureViewDescriptor { aspect: wgpu::TextureAspect::DepthOnly, ..Default::default() })
+        t.create_view(&wgpu::TextureViewDescriptor {
+            aspect: wgpu::TextureAspect::DepthOnly,
+            ..Default::default()
+        })
     };
     let (hw_depth_v, scene_depth_v) = (depth_view(&hw_depth_tex), depth_view(&scene_depth_tex));
 
@@ -208,7 +262,11 @@ pub fn shade(gpu: &Gpu, t: &Triangle<'_>) -> Shaded {
             velocity: &velocity_v,
             depth: &scene_depth_v,
         },
-        &VgShadeGlobals { screen_width: w, screen_height: h, ..Default::default() },
+        &VgShadeGlobals {
+            screen_width: w,
+            screen_height: h,
+            ..Default::default()
+        },
     );
     gpu.queue.submit([encoder.finish()]);
 
@@ -227,5 +285,9 @@ pub fn shade(gpu: &Gpu, t: &Triangle<'_>) -> Shaded {
         let n = f16s(&normal_px, i);
         worst_normal = worst_normal.max((Vec3::new(n[0], n[1], n[2]) - *normal).length());
     }
-    Shaded { pixels: covered, worst_motion, worst_normal }
+    Shaded {
+        pixels: covered,
+        worst_motion,
+        worst_normal,
+    }
 }

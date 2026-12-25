@@ -23,7 +23,9 @@ use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use helio_core::graph::ports::{Buffer, Io, Opt, Port, PortDecl, Ports, Value};
-use helio_core::{PassContext, PassIo, PortReads, PrepareContext, RenderPass, Result as HelioResult};
+use helio_core::{
+    PassContext, PassIo, PortReads, PrepareContext, RenderPass, Result as HelioResult,
+};
 use helio_pass_vg_bvh::tree_contracts;
 use helio_vg_format::{GpuVgInstance, VgRun, VgRunGate};
 
@@ -75,7 +77,10 @@ impl Ports for VgPortalInstancesPorts {
         let tree = tree_contracts(VgRun::DIRECT.tree());
         Self {
             chains: io.maybe("portal_chains", helio_portal_api::PORTAL_CHAINS),
-            volumes: io.maybe("portal_chain_volumes", helio_portal_api::PORTAL_CHAIN_VOLUMES),
+            volumes: io.maybe(
+                "portal_chain_volumes",
+                helio_portal_api::PORTAL_CHAIN_VOLUMES,
+            ),
             chain_count: io.maybe("portal_chain_count", helio_portal_api::PORTAL_CHAIN_COUNT),
             tree: [
                 io.maybe("tree_nodes", tree.nodes),

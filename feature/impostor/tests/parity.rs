@@ -1,11 +1,11 @@
 //! The WGSL march against the CPU reference, ray for ray: the same atlas, the
 //! same rays and the same random values.
 
+use common::{device, Paint};
 use glam::{Vec2, Vec3, Vec4};
 use helio_impostor_bake::reference::{sample, Reconstruction, SHELL};
 use helio_impostor_bake::{BakeOptions, Mesh};
 use helio_impostor_format::{Impostor, ViewMapping};
-use common::{device, Paint};
 use helio_pass_impostor::{BatchRay, BatchTracer, ImpostorAtlas, MARCH_WGSL};
 
 mod common;

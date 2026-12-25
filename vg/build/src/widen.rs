@@ -37,7 +37,14 @@ pub(crate) fn covered(tris: &[[V3; 3]], step: f32, hit: &mut Vec<u64>) -> f32 {
     let mut sum = 0.0;
     for side in SIDES {
         let n = normalize(side);
-        let u = normalize(cross(n, if n[0].abs() > 0.9 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] }));
+        let u = normalize(cross(
+            n,
+            if n[0].abs() > 0.9 {
+                [0.0, 1.0, 0.0]
+            } else {
+                [1.0, 0.0, 0.0]
+            },
+        ));
         let v = cross(n, u);
         let flat = |p: V3| [dot(p, u), dot(p, v)];
         let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
@@ -47,7 +54,9 @@ pub(crate) fn covered(tris: &[[V3; 3]], step: f32, hit: &mut Vec<u64>) -> f32 {
                 hi[k] = hi[k].max(p[k]);
             }
         }
-        let step = step.max((hi[0] - lo[0]).max(hi[1] - lo[1]) / SAMPLES).max(1e-30);
+        let step = step
+            .max((hi[0] - lo[0]).max(hi[1] - lo[1]) / SAMPLES)
+            .max(1e-30);
         let row = ((hi[0] - lo[0]) / step) as usize + 1;
         let rows = ((hi[1] - lo[1]) / step) as usize + 1;
         hit.clear();
@@ -58,8 +67,14 @@ pub(crate) fn covered(tris: &[[V3; 3]], step: f32, hit: &mut Vec<u64>) -> f32 {
                 [(x - lo[0]) / step - 0.5, (y - lo[1]) / step - 0.5]
             });
             let range = |k: usize, n: usize| {
-                let (a, b) = (p[0][k].min(p[1][k]).min(p[2][k]), p[0][k].max(p[1][k]).max(p[2][k]));
-                (a.ceil().max(0.0) as usize, (b.floor() + 1.0).clamp(0.0, n as f32) as usize)
+                let (a, b) = (
+                    p[0][k].min(p[1][k]).min(p[2][k]),
+                    p[0][k].max(p[1][k]).max(p[2][k]),
+                );
+                (
+                    a.ceil().max(0.0) as usize,
+                    (b.floor() + 1.0).clamp(0.0, n as f32) as usize,
+                )
             };
             let edge = |a: [f32; 2], b: [f32; 2], x: f32, y: f32| {
                 (b[0] - a[0]) * (y - a[1]) - (b[1] - a[1]) * (x - a[0])
@@ -139,7 +154,10 @@ impl Surface<'_> {
         for &t in self.tris {
             pieces.entry(root(&mut parent, t[0])).or_default().push(t);
         }
-        pieces.into_values().map(|tris| Piece::of(tris, self.pos, fixed)).collect()
+        pieces
+            .into_values()
+            .map(|tris| Piece::of(tris, self.pos, fixed))
+            .collect()
     }
 }
 
@@ -206,14 +224,21 @@ impl Piece {
             }
         }
         pull.retain(|&p, sum| !fixed(p) && sum.1 > 0.0);
-        let along = |p: u32| pull.get(&p).map_or([0.0; 3], |(g, whole)| scale(*g, 1.0 / whole));
+        let along = |p: u32| {
+            pull.get(&p)
+                .map_or([0.0; 3], |(g, whole)| scale(*g, 1.0 / whole))
+        };
         let at = |p: u32, by: f32| add(pos[&p], scale(along(p), by));
         let covers = |by: f32| {
             let area = |t: &[u32; 3]| {
                 let [a, b, c] = t.map(|p| at(p, by));
                 0.5 * length(cross(sub(b, a), sub(c, a)))
             };
-            let rim = self.open.iter().map(|&(a, b)| dist(at(a, by), at(b, by))).sum();
+            let rim = self
+                .open
+                .iter()
+                .map(|&(a, b)| dist(at(a, by), at(b, by)))
+                .sum();
             cover(self.tris.iter().map(area).sum(), rim)
         };
         let mut by = most;
@@ -268,17 +293,27 @@ pub(crate) fn widen(
     let mut hit = Vec::new();
     let mut stack = crate::nearest::Stack::default();
     let set = crate::nearest::TriSet::new(
-        has.iter().flat_map(|p| &p.tris).map(|&t| after.at(t)).collect(),
+        has.iter()
+            .flat_map(|p| &p.tris)
+            .map(|&t| after.at(t))
+            .collect(),
     );
-    let owner: Vec<usize> =
-        has.iter().enumerate().flat_map(|(i, p)| p.tris.iter().map(move |_| i)).collect();
+    let owner: Vec<usize> = has
+        .iter()
+        .enumerate()
+        .flat_map(|(i, p)| p.tris.iter().map(move |_| i))
+        .collect();
     let mut want = vec![0.0f32; has.len()];
     // Area that came from thin pieces, less that from others.
     let mut thin = vec![0.0f32; has.len()];
     for piece in &had {
         let is_thin = piece.width() <= THIN * limit;
         let tris: Vec<[V3; 3]> = piece.tris.iter().map(|&t| before.at(t)).collect();
-        let covers = if is_thin { covered(&tris, step, &mut hit) } else { 0.0 };
+        let covers = if is_thin {
+            covered(&tris, step, &mut hit)
+        } else {
+            0.0
+        };
         for t in &tris {
             let area = 0.5 * length(cross(sub(t[1], t[0]), sub(t[2], t[0])));
             let to = owner[set.nearest(centroid(t), u32::MAX, &mut stack).tri as usize];
@@ -344,7 +379,12 @@ mod tests {
 
     #[test]
     fn a_square_is_covered_by_what_it_projects_to() {
-        let p = [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0]];
+        let p = [
+            [0.0, 0.0, 0.0],
+            [10.0, 0.0, 0.0],
+            [10.0, 10.0, 0.0],
+            [0.0, 10.0, 0.0],
+        ];
         let square = [[p[0], p[1], p[2]], [p[0], p[2], p[3]]];
         // From the front, edge on twice, and at 1 / sqrt(3) from the diagonals.
         let expect = 100.0 * (1.0 + 4.0 / 3.0f32.sqrt()) / 7.0;
@@ -362,7 +402,16 @@ mod tests {
         // The ring at the start is another group's too.
         let after = tube(1000, 3, 0.6, &mut pos);
         let fixed = |p: u32| (1000..1003).contains(&p);
-        let surfaces = (Surface { tris: &before, pos: &pos }, Surface { tris: &after, pos: &pos });
+        let surfaces = (
+            Surface {
+                tris: &before,
+                pos: &pos,
+            },
+            Surface {
+                tris: &after,
+                pos: &pos,
+            },
+        );
         let moved = widen(&surfaces.0, &surfaces.1, &fixed, 1.0);
         assert!(!moved.keys().any(|&p| fixed(p)));
         let (had, lost) = (covers(&before, &pos), covers(&after, &pos));
@@ -378,8 +427,16 @@ mod tests {
         let before = tube(0, 10, 1.0, &mut pos);
         let after = tube(1000, 3, 0.6, &mut pos);
         let none = |_: u32| false;
-        let (before, after) =
-            (Surface { tris: &before, pos: &pos }, Surface { tris: &after, pos: &pos });
+        let (before, after) = (
+            Surface {
+                tris: &before,
+                pos: &pos,
+            },
+            Surface {
+                tris: &after,
+                pos: &pos,
+            },
+        );
         // Twenty limits wide.
         assert!(widen(&before, &after, &none, 0.1).is_empty());
         assert!(widen(&before, &before, &none, 1.0).is_empty());

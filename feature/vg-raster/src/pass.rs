@@ -428,7 +428,10 @@ fn dissolve_constants(config: &VgRasterConfig) -> [(&'static str, f64); 2] {
     let on = config.impostor_switch.size.0 > 0.0 && config.impostor_switch.dissolve_band > 0.0;
     [
         ("VG_DISSOLVE", if on { 1.0 } else { 0.0 }),
-        ("VG_ROW_DISSOLVE", if config.row_dissolve { 1.0 } else { 0.0 }),
+        (
+            "VG_ROW_DISSOLVE",
+            if config.row_dissolve { 1.0 } else { 0.0 },
+        ),
     ]
 }
 
@@ -449,17 +452,20 @@ fn raster_kernel(
     entry: &str,
     constants: &[(&str, f64)],
 ) -> helio_core::shader::DeferredCompute {
-    helio_core::shader::create_compute_pipeline_deferred(device, wgpu::ComputePipelineDescriptor {
-        label: Some(label),
-        layout: Some(layout),
-        module,
-        entry_point: Some(entry),
-        compilation_options: wgpu::PipelineCompilationOptions {
-            constants,
-            zero_initialize_workgroup_memory: false,
+    helio_core::shader::create_compute_pipeline_deferred(
+        device,
+        wgpu::ComputePipelineDescriptor {
+            label: Some(label),
+            layout: Some(layout),
+            module,
+            entry_point: Some(entry),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                constants,
+                zero_initialize_workgroup_memory: false,
+            },
+            cache: None,
         },
-        cache: None,
-    })
+    )
 }
 
 struct Sw64 {
@@ -514,12 +520,13 @@ struct MaskedPipelines {
     sw: Option<(helio_core::shader::DeferredCompute, wgpu::BindGroupLayout)>,
 }
 
-
 /// The masked pipelines of the runs of one renderer. They are long, and most runs
 /// need the same: built once a run, the instance sets waited seconds for a copy of
 /// what the frame's own run had.
 #[derive(Clone, Default)]
-pub struct VgMaskedShare(std::sync::Arc<std::sync::Mutex<Vec<(MaskedKey, std::sync::Arc<MaskedSlot>)>>>);
+pub struct VgMaskedShare(
+    std::sync::Arc<std::sync::Mutex<Vec<(MaskedKey, std::sync::Arc<MaskedSlot>)>>>,
+);
 
 /// What the masked pipelines of two rasters differ by.
 #[derive(Clone, Copy, PartialEq)]
@@ -569,53 +576,56 @@ fn build_masked(device: &wgpu::Device, spec: &MaskedSpec) -> MaskedPipelines {
         &[&spec.bgl0_vertex, &hw_bgl1],
         spec.clip_bgl.as_ref().map(|(render, _)| render),
     );
-    let hw = helio_core::shader::create_render_pipeline_deferred(device, wgpu::RenderPipelineDescriptor {
-        label: Some("VG HW Raster Masked"),
-        layout: Some(&hw_layout),
-        vertex: wgpu::VertexState {
-            module: &hw_mod,
-            entry_point: Some("vs_masked"),
-            compilation_options: Default::default(),
-            buffers: &[Some(BIN_FIRST_LAYOUT)],
-        },
-        fragment: Some(wgpu::FragmentState {
-            module: &hw_mod,
-            entry_point: Some("fs_masked"),
-            compilation_options: wgpu::PipelineCompilationOptions {
-                constants: &[
-                    (
-                        helio_frame_api::view::CLIP_CONSTANT,
-                        if spec.config.clip { 1.0 } else { 0.0 },
-                    ),
-                    dissolve_constants(&spec.config)[0],
-                    dissolve_constants(&spec.config)[1],
-                ],
+    let hw = helio_core::shader::create_render_pipeline_deferred(
+        device,
+        wgpu::RenderPipelineDescriptor {
+            label: Some("VG HW Raster Masked"),
+            layout: Some(&hw_layout),
+            vertex: wgpu::VertexState {
+                module: &hw_mod,
+                entry_point: Some("vs_masked"),
+                compilation_options: Default::default(),
+                buffers: &[Some(BIN_FIRST_LAYOUT)],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &hw_mod,
+                entry_point: Some("fs_masked"),
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    constants: &[
+                        (
+                            helio_frame_api::view::CLIP_CONSTANT,
+                            if spec.config.clip { 1.0 } else { 0.0 },
+                        ),
+                        dissolve_constants(&spec.config)[0],
+                        dissolve_constants(&spec.config)[1],
+                    ],
+                    ..Default::default()
+                },
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: VIS_FORMAT,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::RED,
+                })],
+            }),
+            // One draw holds one-sided and two-sided cut-outs: the fragment stage
+            // discards the back faces of the one-sided.
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
                 ..Default::default()
             },
-            targets: &[Some(wgpu::ColorTargetState {
-                format: VIS_FORMAT,
-                blend: None,
-                write_mask: wgpu::ColorWrites::RED,
-            })],
-        }),
-        // One draw holds one-sided and two-sided cut-outs: the fragment stage
-        // discards the back faces of the one-sided.
-        primitive: wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleList,
-            cull_mode: None,
-            ..Default::default()
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(helio_core::depth::NEARER),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
         },
-        depth_stencil: Some(wgpu::DepthStencilState {
-            format: DEPTH_FORMAT,
-            depth_write_enabled: Some(true),
-            depth_compare: Some(helio_core::depth::NEARER),
-            stencil: wgpu::StencilState::default(),
-            bias: wgpu::DepthBiasState::default(),
-        }),
-        multisample: wgpu::MultisampleState::default(),
-        multiview_mask: None,
-        cache: None,
-    });
+    );
     let sw = spec.sw_bgl1.as_ref().map(|sw_bgl1| {
         let alpha_bgl = bgl(
             device,
@@ -690,51 +700,56 @@ impl VgRaster {
         let hw_mod = module(device, "VG HW Raster", shaders::hw_raster_source(clip));
         let hw_layout =
             pipeline_layout_with_clip(device, "VG HW Raster PL", &[&bgl0_vertex], clip_render);
-        let hw_pipeline = |label, cull_mode| helio_core::shader::create_render_pipeline_deferred(device, wgpu::RenderPipelineDescriptor {
-            label: Some(label),
-            layout: Some(&hw_layout),
-            vertex: wgpu::VertexState {
-                module: &hw_mod,
-                entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
-                buffers: &[Some(BIN_FIRST_LAYOUT)],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &hw_mod,
-                entry_point: Some("fs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions {
-                    constants: &[
-                        (
-                            helio_frame_api::view::CLIP_CONSTANT,
-                            if config.clip { 1.0 } else { 0.0 },
-                        ),
-                        dissolve_constants(&config)[0],
-                        dissolve_constants(&config)[1],
-                    ],
-                    ..Default::default()
+        let hw_pipeline = |label, cull_mode| {
+            helio_core::shader::create_render_pipeline_deferred(
+                device,
+                wgpu::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(&hw_layout),
+                    vertex: wgpu::VertexState {
+                        module: &hw_mod,
+                        entry_point: Some("vs_main"),
+                        compilation_options: Default::default(),
+                        buffers: &[Some(BIN_FIRST_LAYOUT)],
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &hw_mod,
+                        entry_point: Some("fs_main"),
+                        compilation_options: wgpu::PipelineCompilationOptions {
+                            constants: &[
+                                (
+                                    helio_frame_api::view::CLIP_CONSTANT,
+                                    if config.clip { 1.0 } else { 0.0 },
+                                ),
+                                dissolve_constants(&config)[0],
+                                dissolve_constants(&config)[1],
+                            ],
+                            ..Default::default()
+                        },
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: VIS_FORMAT,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::RED,
+                        })],
+                    }),
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        cull_mode,
+                        ..Default::default()
+                    },
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: DEPTH_FORMAT,
+                        depth_write_enabled: Some(true),
+                        depth_compare: Some(helio_core::depth::NEARER),
+                        stencil: wgpu::StencilState::default(),
+                        bias: wgpu::DepthBiasState::default(),
+                    }),
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: None,
                 },
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: VIS_FORMAT,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::RED,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode,
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(helio_core::depth::NEARER),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
+            )
+        };
         let hw = hw_pipeline("VG HW Raster", config.cull_back.then_some(wgpu::Face::Back));
         let hw_two_sided = hw_pipeline("VG HW Raster Two-sided", None);
 
@@ -760,7 +775,14 @@ impl VgRaster {
             );
             (
                 Some(Sw64 {
-                    pipeline: raster_kernel(device, "VG SW Raster", &pl, &m, "sw_raster_main", &dissolve),
+                    pipeline: raster_kernel(
+                        device,
+                        "VG SW Raster",
+                        &pl,
+                        &m,
+                        "sw_raster_main",
+                        &dissolve,
+                    ),
                     bgl1,
                 }),
                 None,
@@ -801,7 +823,14 @@ impl VgRaster {
                 Some(TileFallback {
                     bin: raster_kernel(device, "VG SW Bin", &bpl, &bm, "sw_bin_main", &[]),
                     bin_bgl1,
-                    raster: raster_kernel(device, "VG Tile Raster", &tpl, &tm, "tile_raster_main", &dissolve),
+                    raster: raster_kernel(
+                        device,
+                        "VG Tile Raster",
+                        &tpl,
+                        &tm,
+                        "tile_raster_main",
+                        &dissolve,
+                    ),
                     raster_bgl1,
                 }),
             )
@@ -1081,25 +1110,33 @@ impl VgRaster {
         // Tier 1.
         {
             let g0v = g0(&self.bgl0_vertex, &t.params[slot]);
-            let masked_hw = i.masked.as_ref().map(|mi| {
-                let m = self.masked_pipelines()?;
-                let alpha = self.hw_alpha.get(
-                    device,
-                    &wgpu::BindGroupDescriptor {
-                        label: Some("VG HW Masked alpha"),
-                        layout: &m.hw_bgl1,
-                        entries: &helio_mats::vg_alpha::bind_entries(
-                            self.binding,
-                            0,
-                            mi.materials,
-                            mi.material_textures,
-                        ),
-                    },
-                );
-                Some((m, alpha))
-            }).flatten();
+            let masked_hw = i
+                .masked
+                .as_ref()
+                .map(|mi| {
+                    let m = self.masked_pipelines()?;
+                    let alpha = self.hw_alpha.get(
+                        device,
+                        &wgpu::BindGroupDescriptor {
+                            label: Some("VG HW Masked alpha"),
+                            layout: &m.hw_bgl1,
+                            entries: &helio_mats::vg_alpha::bind_entries(
+                                self.binding,
+                                0,
+                                mi.materials,
+                                mi.material_textures,
+                            ),
+                        },
+                    );
+                    Some((m, alpha))
+                })
+                .flatten();
             // The surface families in the cull's order, each a draw per triangle class.
-            let families = [Some((&self.hw, None)), Some((&self.hw_two_sided, None)), masked_hw.as_ref().map(|(m, alpha)| (&m.hw, Some(alpha)))];
+            let families = [
+                Some((&self.hw, None)),
+                Some((&self.hw_two_sided, None)),
+                masked_hw.as_ref().map(|(m, alpha)| (&m.hw, Some(alpha))),
+            ];
             let classes = abi::HW_BIN_CAPS.len();
             let per_pass = if timer.is_some() { 1 } else { families.len() };
             for (at, drawn) in families.chunks(per_pass).enumerate() {
@@ -1147,7 +1184,9 @@ impl VgRaster {
                         pass.set_bind_group(CLIP_GROUP, render, &[]);
                     }
                     for (family, draws) in drawn.iter().enumerate() {
-                        let Some((pipeline, alpha)) = *draws else { continue };
+                        let Some((pipeline, alpha)) = *draws else {
+                            continue;
+                        };
                         let family = at * per_pass + family;
                         pass.set_pipeline(pipeline);
                         pass.set_bind_group(0, &g0v, &[]);
@@ -1156,7 +1195,10 @@ impl VgRaster {
                         }
                         for b in family * classes..(family + 1) * classes {
                             // Each draw's base: its bin's range word (`VgRasterInputs::hw_ranges`).
-                            pass.set_vertex_buffer(0, i.hw_ranges.slice(i.hw_ranges_offset + b as u64 * 8..));
+                            pass.set_vertex_buffer(
+                                0,
+                                i.hw_ranges.slice(i.hw_ranges_offset + b as u64 * 8..),
+                            );
                             pass.draw_indirect(i.hw_indirect, i.hw_indirect_offset + b as u64 * 16);
                         }
                     }
@@ -1202,7 +1244,9 @@ impl VgRaster {
             cpass.set_bind_group(1, &g1, &[]);
             cpass.dispatch_workgroups_indirect(i.sw_dispatch, i.sw_dispatch_offset);
             if let Some(mi) = &i.masked {
-                if let Some((pipeline, alpha_bgl)) = self.masked_pipelines().and_then(|m| m.sw.as_ref()) {
+                if let Some((pipeline, alpha_bgl)) =
+                    self.masked_pipelines().and_then(|m| m.sw.as_ref())
+                {
                     let g0m = g0(&self.bgl0_compute, &t.params_masked[slot]);
                     let g1m = device.create_bind_group(&wgpu::BindGroupDescriptor {
                         label: Some("VG SW Masked G1"),

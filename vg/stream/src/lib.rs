@@ -56,8 +56,8 @@ pub use crate::core::{PageBytes, StoreCore, VgStreamConfig, VgStreamError, PAGE_
 pub use feedback::{Feedback, FeedbackLayout};
 pub use pool_size::CardMemory;
 pub use proxy::{
-    build_proxy, measure_cuts, proxy_key, CutTable, ProxyBuild, ProxyCache, ProxyCacheStats, ProxyOptions,
-    ProxySection, ProxyState, ProxyVertexData,
+    build_proxy, measure_cuts, proxy_key, CutTable, ProxyBuild, ProxyCache, ProxyCacheStats,
+    ProxyOptions, ProxySection, ProxyState, ProxyVertexData,
 };
 pub use runtime::{
     content_words, VgAssetInfo, VgAssetMemory, VgAssetReport, VgRuntime, VgRuntimeSettings,

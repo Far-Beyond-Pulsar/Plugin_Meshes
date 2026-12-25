@@ -14,7 +14,9 @@ mod atlas;
 mod bvh;
 pub mod reference;
 
-pub use atlas::{plan, square_side, BakeOptions, Plan, Texel, REFERENCE_OCCLUSION_RANGE, TEXEL_LAYER};
+pub use atlas::{
+    plan, square_side, BakeOptions, Plan, Texel, REFERENCE_OCCLUSION_RANGE, TEXEL_LAYER,
+};
 pub use bvh::{Bvh, Hit};
 
 use glam::{Vec2, Vec3, Vec4};

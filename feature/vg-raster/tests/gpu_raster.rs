@@ -33,7 +33,11 @@ fn gpu() -> Option<Gpu> {
     // The hosts' release flags (no indirect-call validation): on DX12 that path
     // drops an indirect draw's `first_instance` from `instance_index`.
     let instance = wgpu::Instance::new(
-        wgpu::InstanceDescriptor { flags: wgpu::InstanceFlags::empty(), ..helio_core::wgpu_instance_descriptor() }.with_env(),
+        wgpu::InstanceDescriptor {
+            flags: wgpu::InstanceFlags::empty(),
+            ..helio_core::wgpu_instance_descriptor()
+        }
+        .with_env(),
     );
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
@@ -103,7 +107,11 @@ fn loose(pos: &[[f32; 3]], tris: &[[u8; 3]]) -> (Vec<[f32; 3]>, Vec<[u8; 3]>) {
             .into_iter()
             .map(|v| {
                 let p = pos[v as usize];
-                let known = if apart { None } else { out.iter().position(|q| *q == p) };
+                let known = if apart {
+                    None
+                } else {
+                    out.iter().position(|q| *q == p)
+                };
                 let at = known.unwrap_or_else(|| {
                     out.push(p);
                     out.len() - 1
@@ -369,12 +377,7 @@ fn run(g: &Gpu, s: &Scene, force_fallback: bool) -> Output {
     run_counting(g, s, force_fallback, true)
 }
 
-fn run_counting(
-    g: &Gpu,
-    s: &Scene,
-    force_fallback: bool,
-    count_tiles: bool,
-) -> Output {
+fn run_counting(g: &Gpu, s: &Scene, force_fallback: bool, count_tiles: bool) -> Output {
     let cfg = VgRasterConfig {
         force_tile_fallback: force_fallback,
         count_tiles,
@@ -413,7 +416,11 @@ fn run_counting(
     let texture = |format, mips, usage| {
         g.device.create_texture(&wgpu::TextureDescriptor {
             label: None,
-            size: wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+            size: wgpu::Extent3d {
+                width: W,
+                height: H,
+                depth_or_array_layers: 1,
+            },
             mip_level_count: mips,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -423,7 +430,11 @@ fn run_counting(
             texture_binding_view_dimension: None,
         })
     };
-    let frame_depth = texture(wgpu::TextureFormat::Depth32Float, 1, wgpu::TextureUsages::RENDER_ATTACHMENT);
+    let frame_depth = texture(
+        wgpu::TextureFormat::Depth32Float,
+        1,
+        wgpu::TextureUsages::RENDER_ATTACHMENT,
+    );
     let frame_depth = frame_depth.create_view(&Default::default());
     enc.begin_render_pass(&wgpu::RenderPassDescriptor {
         depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -465,7 +476,11 @@ fn run_counting(
             buffer: &top,
             layout: Default::default(),
         },
-        wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+        wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
     );
     g.queue.submit([enc.finish()]);
 
@@ -504,7 +519,10 @@ fn check_hiz(o: &Output) {
     }
     assert!(nearest_is.iter().all(|n| *n > 0), "{nearest_is:?}");
     let farthest = o.hiz.iter().copied().fold(f32::INFINITY, f32::min);
-    assert_eq!(o.hiz_top, farthest, "a level holds the farthest of the texels under it");
+    assert_eq!(
+        o.hiz_top, farthest,
+        "a level holds the farthest of the texels under it"
+    );
 }
 
 fn check_tier1(s: &Scene, o: &Output) {
@@ -620,7 +638,9 @@ fn the_two_sided_family_keeps_back_faces() {
         assert!(covered(&two) == want, "two-sided, behind {behind}");
         assert_eq!(two.depth, front.depth, "two-sided, behind {behind}");
     }
-    assert!(covered(&run(&g, &scene_of(0, true), true)).iter().all(|c| !c));
+    assert!(covered(&run(&g, &scene_of(0, true), true))
+        .iter()
+        .all(|c| !c));
 }
 
 #[test]
@@ -690,8 +710,13 @@ fn walking_spans_draws_what_testing_every_pixel_draws() {
         let (mut p, mut t) = (Vec::new(), Vec::new());
         for k in 0..85u8 {
             let size = (1.0 + 59.0 * rnd() * rnd()) * 2.0 / W as f32;
-            let o = [rnd() * 2.0 - 1.0 - 0.5 * size, rnd() * 2.0 - 1.0 - 0.5 * size];
-            let mut v: [[f32; 3]; 3] = std::array::from_fn(|_| [o[0] + rnd() * size, o[1] + rnd() * size, -1.0 - 0.5 * rnd()]);
+            let o = [
+                rnd() * 2.0 - 1.0 - 0.5 * size,
+                rnd() * 2.0 - 1.0 - 0.5 * size,
+            ];
+            let mut v: [[f32; 3]; 3] = std::array::from_fn(|_| {
+                [o[0] + rnd() * size, o[1] + rnd() * size, -1.0 - 0.5 * rnd()]
+            });
             match k % 5 {
                 0 => v[1][1] = v[0][1],
                 1 => v[2][0] = v[0][0],
@@ -709,7 +734,10 @@ fn walking_spans_draws_what_testing_every_pixel_draws() {
     assert!(!spans.fallback && every.fallback);
     assert!(spans.keys.iter().filter(|k| **k != 0).count() > 500);
     for (i, (a, b)) in spans.keys.iter().zip(&every.keys).enumerate() {
-        assert!(*a as u32 == *b as u32 && (*a >> 32).abs_diff(*b >> 32) <= 4, "pixel {i}: {a:#x} and {b:#x}");
+        assert!(
+            *a as u32 == *b as u32 && (*a >> 32).abs_diff(*b >> 32) <= 4,
+            "pixel {i}: {a:#x} and {b:#x}"
+        );
     }
 }
 

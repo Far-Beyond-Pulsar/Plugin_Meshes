@@ -13,7 +13,12 @@ pub fn build_memory(triangles: usize, vertices: usize) -> u64 {
 /// never with more than `budget` between those running: the largest that still
 /// fits first. Returns the jobs that alone cost more than the budget; they do
 /// not run.
-pub fn run_within(costs: &[u64], budget: u64, at_once: usize, job: impl Fn(usize) + Sync) -> Vec<usize> {
+pub fn run_within(
+    costs: &[u64],
+    budget: u64,
+    at_once: usize,
+    job: impl Fn(usize) + Sync,
+) -> Vec<usize> {
     let mut waiting: Vec<usize> = (0..costs.len()).filter(|&i| costs[i] <= budget).collect();
     waiting.sort_by_key(|&i| (std::cmp::Reverse(costs[i]), i));
     let threads = at_once.clamp(1, waiting.len().max(1));
@@ -68,7 +73,10 @@ mod tests {
         let (held, most) = (AtomicU64::new(0), AtomicU64::new(0));
         let runs: Vec<AtomicUsize> = costs.iter().map(|_| AtomicUsize::new(0)).collect();
         let too_large = run_within(&costs, budget, 16, |i| {
-            most.fetch_max(held.fetch_add(costs[i], Ordering::SeqCst) + costs[i], Ordering::SeqCst);
+            most.fetch_max(
+                held.fetch_add(costs[i], Ordering::SeqCst) + costs[i],
+                Ordering::SeqCst,
+            );
             std::thread::sleep(std::time::Duration::from_micros(200));
             held.fetch_sub(costs[i], Ordering::SeqCst);
             runs[i].fetch_add(1, Ordering::SeqCst);

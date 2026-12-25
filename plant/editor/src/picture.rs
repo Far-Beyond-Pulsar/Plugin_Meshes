@@ -3,17 +3,29 @@
 use std::sync::Arc;
 
 use gpui::*;
-use ui::skeleton::Skeleton;
 use ui::ActiveTheme as _;
+use ui::skeleton::Skeleton;
 
 use crate::editor::CladeEditor;
 use crate::model::Picture;
 
 impl CladeEditor {
     /// `picture` for a place `side` pixels on its longer side.
-    pub(crate) fn picture(&self, picture: Picture, side: f32, window: &Window) -> Option<Arc<RenderImage>> {
-        let image = self.pictures.as_ref()?.get(picture, (side * window.scale_factor()).ceil() as u32)?;
-        self.held.borrow_mut().entry(window.current_view()).or_default().push(image.clone());
+    pub(crate) fn picture(
+        &self,
+        picture: Picture,
+        side: f32,
+        window: &Window,
+    ) -> Option<Arc<RenderImage>> {
+        let image = self
+            .pictures
+            .as_ref()?
+            .get(picture, (side * window.scale_factor()).ceil() as u32)?;
+        self.held
+            .borrow_mut()
+            .entry(window.current_view())
+            .or_default()
+            .push(image.clone());
         Some(image)
     }
 
@@ -23,18 +35,44 @@ impl CladeEditor {
     }
 
     /// A small thumbnail filling its parent: quiet while it is drawn, since many may be at once.
-    pub(crate) fn thumb(&self, picture: Picture, side: f32, window: &Window, cx: &App) -> AnyElement {
+    pub(crate) fn thumb(
+        &self,
+        picture: Picture,
+        side: f32,
+        window: &Window,
+        cx: &App,
+    ) -> AnyElement {
         match self.picture(picture, side, window) {
             Some(image) => still(image),
-            None => div().size_full().p(relative(0.2)).child(div().size_full().rounded(cx.theme().radius).bg(cx.theme().skeleton)).into_any_element(),
+            None => div()
+                .size_full()
+                .p(relative(0.2))
+                .child(
+                    div()
+                        .size_full()
+                        .rounded(cx.theme().radius)
+                        .bg(cx.theme().skeleton),
+                )
+                .into_any_element(),
         }
     }
 
     /// A large one, alone on its panel.
-    pub(crate) fn large(&self, picture: Picture, side: f32, window: &Window, cx: &App) -> AnyElement {
+    pub(crate) fn large(
+        &self,
+        picture: Picture,
+        side: f32,
+        window: &Window,
+        cx: &App,
+    ) -> AnyElement {
         match self.picture(picture, side, window) {
             Some(image) => still(image),
-            None => div().id("clade-large").size_full().p_6().child(Skeleton::new().size_full().rounded(cx.theme().radius)).into_any_element(),
+            None => div()
+                .id("clade-large")
+                .size_full()
+                .p_6()
+                .child(Skeleton::new().size_full().rounded(cx.theme().radius))
+                .into_any_element(),
         }
     }
 }

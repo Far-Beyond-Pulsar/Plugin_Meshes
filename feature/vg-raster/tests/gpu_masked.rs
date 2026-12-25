@@ -290,10 +290,18 @@ fn scene(flip: bool) -> Scene {
 }
 
 /// `mesh` with every triangle's vertices its own.
-fn apart((pos, uv, tris): (Vec<[f32; 3]>, Vec<[f32; 2]>, Vec<[u8; 3]>)) -> (Vec<[f32; 3]>, Vec<[f32; 2]>, Vec<[u8; 3]>) {
+fn apart(
+    (pos, uv, tris): (Vec<[f32; 3]>, Vec<[f32; 2]>, Vec<[u8; 3]>),
+) -> (Vec<[f32; 3]>, Vec<[f32; 2]>, Vec<[u8; 3]>) {
     let corners = || tris.iter().flatten().map(|&v| v as usize);
-    let own = (0..tris.len() as u8).map(|t| [3 * t, 3 * t + 1, 3 * t + 2]).collect();
-    (corners().map(|v| pos[v]).collect(), corners().map(|v| uv[v]).collect(), own)
+    let own = (0..tris.len() as u8)
+        .map(|t| [3 * t, 3 * t + 1, 3 * t + 2])
+        .collect();
+    (
+        corners().map(|v| pos[v]).collect(),
+        corners().map(|v| uv[v]).collect(),
+        own,
+    )
 }
 
 fn scene_of((p, uv, t): (Vec<[f32; 3]>, Vec<[f32; 2]>, Vec<[u8; 3]>)) -> Scene {
@@ -383,7 +391,12 @@ fn run(g: &Gpu, s: &Scene, alpha: &Alpha, software: bool) -> Run {
     let objects = buffer_init(g, "objects", &object, st);
     let hw_indirect = buffer_init(g, "hw indirect", &hw, wgpu::BufferUsages::INDIRECT);
     // Every hardware bin's base is row 0.
-    let hw_ranges = buffer_init(g, "hw ranges", &[0u32; 2 * HW_DRAWS], wgpu::BufferUsages::VERTEX);
+    let hw_ranges = buffer_init(
+        g,
+        "hw ranges",
+        &[0u32; 2 * HW_DRAWS],
+        wgpu::BufferUsages::VERTEX,
+    );
     let sw_meta_buf = buffer_init(g, "sw meta", &sw_meta, st);
     let sw_dispatch_buf = buffer_init(g, "sw dispatch", &sw_dispatch, wgpu::BufferUsages::INDIRECT);
     let view_refs: Vec<&wgpu::TextureView> = alpha.views.iter().collect();
@@ -486,7 +499,13 @@ fn rasters_alike_share_the_masked_pipelines() {
     let Some(g) = gpu() else { return };
     let share = VgMaskedShare::default();
     let raster = |row_dissolve| {
-        let mut raster = VgRaster::new(&g.device, VgRasterConfig { row_dissolve, ..Default::default() });
+        let mut raster = VgRaster::new(
+            &g.device,
+            VgRasterConfig {
+                row_dissolve,
+                ..Default::default()
+            },
+        );
         raster.share_masked(&share);
         raster
     };

@@ -9,12 +9,12 @@
 //! camera draws identical frames). Every one is read each frame, so all apply at once.
 
 use helio_clade_format::thinning::Tuning;
-use helio_vg_format::{crown::Crown, VgCullScope};
 use helio_mesh_api::quality;
 use helio_settings::{
-    advanced, choice, display_pixels, following, live, number, pick, replaces, toggle, Fixed, Follows, Group,
-    Resolved, WasUnit,
+    Fixed, Follows, Group, Resolved, WasUnit, advanced, choice, display_pixels, following, live,
+    number, pick, replaces, toggle,
 };
+use helio_vg_format::{VgCullScope, crown::Crown};
 
 const DETAIL: &str = "Detail";
 const THINNING: &str = "Thinning";
@@ -22,7 +22,11 @@ const DEBUG: &str = "Debug";
 
 /// A size [`quality::NEAR_DETAIL`] gives, by its options.
 const fn near_detail(values: &'static [(&'static str, Fixed)]) -> Follows {
-    Follows { group: quality::GROUP, key: quality::NEAR_DETAIL, values }
+    Follows {
+        group: quality::GROUP,
+        key: quality::NEAR_DETAIL,
+        values,
+    }
 }
 
 const LEVEL_ERRORS: &[(&str, Fixed)] = &[
@@ -57,14 +61,21 @@ pub static CLADE: Group = Group {
             true,
             "Draw near trees from their separate twigs and leaves, in the foliage layers that have Virtual Geometry on. Off: those layers draw their near trees as whole meshes. It does not depend on the project's Virtual Geometry mode, which is about other meshes",
         ))),
-        advanced(display_pixels(following(near_detail(LEVEL_ERRORS), replaces("pixel_error", WasUnit::RenderPixels, live(number(
-            "level_error",
-            "Shape Error",
-            DETAIL,
-            (0.05, 8.0, 0.01),
-            0.67,
-            "How far a simplified twig or leaf may be from its real shape. Higher draws fewer triangles and looks coarser; half the value draws about twice as many",
-        )))))),
+        advanced(display_pixels(following(
+            near_detail(LEVEL_ERRORS),
+            replaces(
+                "pixel_error",
+                WasUnit::RenderPixels,
+                live(number(
+                    "level_error",
+                    "Shape Error",
+                    DETAIL,
+                    (0.05, 8.0, 0.01),
+                    0.67,
+                    "How far a simplified twig or leaf may be from its real shape. Higher draws fewer triangles and looks coarser; half the value draws about twice as many",
+                )),
+            ),
+        ))),
         advanced(live(number(
             "solid_error_scale",
             "Bark Error Scale",
@@ -73,14 +84,21 @@ pub static CLADE: Group = Group {
             Tuning::DEFAULT.solid_error_scale as f64,
             "Multiplies Shape Error for bark. Above 1, trunks and branches get coarser before leaves do, which saves triangles",
         ))),
-        advanced(display_pixels(following(near_detail(LEAF_SIZES), replaces("min_part_px", WasUnit::RenderPixels, live(number(
-            "thin_leaves_under",
-            "Thin Leaves Under",
-            THINNING,
-            (0.0, 16.0, 0.1),
-            2.7,
-            "Leaves smaller than this on the display are drawn fewer and larger, so the crown stays as full for much less work. Too high looks clumpy. 0: every leaf is drawn",
-        )))))),
+        advanced(display_pixels(following(
+            near_detail(LEAF_SIZES),
+            replaces(
+                "min_part_px",
+                WasUnit::RenderPixels,
+                live(number(
+                    "thin_leaves_under",
+                    "Thin Leaves Under",
+                    THINNING,
+                    (0.0, 16.0, 0.1),
+                    2.7,
+                    "Leaves smaller than this on the display are drawn fewer and larger, so the crown stays as full for much less work. Too high looks clumpy. 0: every leaf is drawn",
+                )),
+            ),
+        ))),
         advanced(live(number(
             "max_boost",
             "Largest Leaf Growth",
@@ -89,22 +107,33 @@ pub static CLADE: Group = Group {
             Tuning::DEFAULT.max_boost as f64,
             "How many times larger a remaining leaf may be drawn. Higher lets more leaves be left out, faster and clumpier",
         ))),
-        advanced(display_pixels(following(near_detail(TWIG_SIZES), replaces("min_twig_px", WasUnit::RenderPixels, live(number(
-            "thin_twigs_under",
-            "Thin Twigs Under",
-            THINNING,
-            (0.0, 8.0, 0.1),
-            1.3,
-            "Short twigs thinner than this on the display are drawn fewer and thicker. Too high makes bare branches look sparse. 0: every twig is drawn",
-        )))))),
-        advanced(display_pixels(replaces("max_twig_len_px", WasUnit::RenderPixels, live(number(
-            "thin_twigs_shorter",
-            "Thin Only Twigs Shorter Than",
-            THINNING,
-            (0.0, 512.0, 1.0),
-            43.0,
-            "Longer branches than this on the display are always drawn, so no limb goes missing. Lower thins less",
-        ))))),
+        advanced(display_pixels(following(
+            near_detail(TWIG_SIZES),
+            replaces(
+                "min_twig_px",
+                WasUnit::RenderPixels,
+                live(number(
+                    "thin_twigs_under",
+                    "Thin Twigs Under",
+                    THINNING,
+                    (0.0, 8.0, 0.1),
+                    1.3,
+                    "Short twigs thinner than this on the display are drawn fewer and thicker. Too high makes bare branches look sparse. 0: every twig is drawn",
+                )),
+            ),
+        ))),
+        advanced(display_pixels(replaces(
+            "max_twig_len_px",
+            WasUnit::RenderPixels,
+            live(number(
+                "thin_twigs_shorter",
+                "Thin Only Twigs Shorter Than",
+                THINNING,
+                (0.0, 512.0, 1.0),
+                43.0,
+                "Longer branches than this on the display are always drawn, so no limb goes missing. Lower thins less",
+            )),
+        ))),
         advanced(live(number(
             "max_twig_widen",
             "Largest Twig Growth",
@@ -244,7 +273,7 @@ impl CladeSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use helio_settings::{upscale::TsrQuality, Applies, Value};
+    use helio_settings::{Applies, Value, upscale::TsrQuality};
 
     /// At the render scale the tuning was measured at, a project without keys draws what it did when
     /// these sizes were in render pixels, to a few percent. (Sizes on the display stay as they are when
@@ -259,7 +288,11 @@ mod tests {
         near(now.tuning.min_twig_px, t.min_twig_px);
         near(now.tuning.max_twig_len_px, t.max_twig_len_px);
         assert_eq!(
-            (now.tuning.solid_error_scale, now.tuning.max_boost, now.tuning.max_twig_widen),
+            (
+                now.tuning.solid_error_scale,
+                now.tuning.max_boost,
+                now.tuning.max_twig_widen
+            ),
             (t.solid_error_scale, t.max_boost, t.max_twig_widen)
         );
         assert!(now.enabled && !now.temporal && now.dither == 1.0 && now.force_level == 0);
@@ -278,7 +311,12 @@ mod tests {
                 _ => Value::Number(6.0),
             };
             let changed = CLADE.resolve(|key| (key == s.key).then(|| other.clone()));
-            assert_ne!(CladeSettings::from_settings(&changed), CladeSettings::default(), "{}", s.key);
+            assert_ne!(
+                CladeSettings::from_settings(&changed),
+                CladeSettings::default(),
+                "{}",
+                s.key
+            );
         }
     }
 }

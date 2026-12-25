@@ -59,9 +59,18 @@ fn parents(asset: &SkeletalMeshAsset, rest: &RestPose) -> Vec<u32> {
 
 impl Clusters {
     /// Those of `asset`, read from the file at `source`; `None` where its levels do not agree.
-    pub(super) fn of(asset: &SkeletalMeshAsset, rest: &RestPose, source: &str) -> Option<Arc<Self>> {
+    pub(super) fn of(
+        asset: &SkeletalMeshAsset,
+        rest: &RestPose,
+        source: &str,
+    ) -> Option<Arc<Self>> {
         let lod = asset.lods.first().filter(|lod| lod.indices.len() >= 3)?;
-        let slots = |lod: &MeshLod| lod.sections.iter().map(|s| s.material_slot).collect::<Vec<_>>();
+        let slots = |lod: &MeshLod| {
+            lod.sections
+                .iter()
+                .map(|s| s.material_slot)
+                .collect::<Vec<_>>()
+        };
         if asset.joints.is_empty() || asset.lods.iter().any(|other| slots(other) != slots(lod)) {
             return None;
         }
@@ -123,7 +132,10 @@ impl SkeletalMeshComponent {
         Some(ClusterInput {
             vertices: vertices.to_vec(),
             indices: indices.to_vec(),
-            sections: sections.iter().map(|s| (s.first_index, s.index_count)).collect(),
+            sections: sections
+                .iter()
+                .map(|s| (s.first_index, s.index_count))
+                .collect(),
             influences: influences.collect(),
             parents: parents(asset, &self.rest_pose),
             pivots: pivots.collect(),
@@ -143,14 +155,21 @@ mod tests {
             indices: [0, 1, 2].repeat(slots.len()),
             sections: (0..)
                 .zip(slots)
-                .map(|(i, &material_slot)| MeshSection { first_index: i * 3, index_count: 3, material_slot })
+                .map(|(i, &material_slot)| MeshSection {
+                    first_index: i * 3,
+                    index_count: 3,
+                    material_slot,
+                })
                 .collect(),
         }
     }
 
     fn mesh(lods: Vec<MeshLod>) -> SkeletalMeshAsset {
         let mut asset = SkeletalMeshAsset::new(None);
-        asset.joints = vec![Joint { bone: "hip".into(), inverse_bind: glam::Mat4::IDENTITY.to_cols_array() }];
+        asset.joints = vec![Joint {
+            bone: "hip".into(),
+            inverse_bind: glam::Mat4::IDENTITY.to_cols_array(),
+        }];
         asset.lods = lods;
         asset
     }
@@ -191,11 +210,17 @@ mod tests {
     #[test]
     fn a_mesh_asks_for_clusters_when_it_is_told_to_and_every_slot_can_be() {
         use helio_mats::asset::{MaterialSource, SurfaceValues};
-        let mut component = SkeletalMeshComponent { clusters: of(&mesh(vec![lod(&[0])])), ..Default::default() };
+        let mut component = SkeletalMeshComponent {
+            clusters: of(&mesh(vec![lod(&[0])])),
+            ..Default::default()
+        };
         assert!(component.clusters().is_none(), "off by default");
         component.virtual_geometry = true;
         assert!(component.clusters().is_some());
-        let glass = SurfaceValues { alpha: 0.4, ..Default::default() };
+        let glass = SurfaceValues {
+            alpha: 0.4,
+            ..Default::default()
+        };
         component.slot_materials = [MaterialSource::surface(glass)].into();
         assert!(component.clusters().is_none());
     }
@@ -212,12 +237,23 @@ mod tests {
             bind_transform: Default::default(),
         };
         let skeleton = Skeleton {
-            bones: vec![bone("root", None), bone("hip", Some("root")), bone("twist", Some("hip")), bone("knee", Some("twist"))],
+            bones: vec![
+                bone("root", None),
+                bone("hip", Some("root")),
+                bone("twist", Some("hip")),
+                bone("knee", Some("twist")),
+            ],
         };
-        let rest = RestPose { bones: Default::default(), skeleton: Some(RuntimeSkeleton::new("", &skeleton).unwrap()) };
+        let rest = RestPose {
+            bones: Default::default(),
+            skeleton: Some(RuntimeSkeleton::new("", &skeleton).unwrap()),
+        };
         let mut asset = mesh(vec![]);
         asset.joints = ["knee", "hip", "tail"]
-            .map(|bone| Joint { bone: bone.into(), inverse_bind: glam::Mat4::IDENTITY.to_cols_array() })
+            .map(|bone| Joint {
+                bone: bone.into(),
+                inverse_bind: glam::Mat4::IDENTITY.to_cols_array(),
+            })
             .to_vec();
         assert_eq!(parents(&asset, &rest), [1, NO_PARENT, NO_PARENT]);
         assert_eq!(parents(&asset, &RestPose::default()), [NO_PARENT; 3]);

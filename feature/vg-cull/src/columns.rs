@@ -39,7 +39,10 @@ pub const fn pyramid(name: &'static str) -> Contract<Texture> {
 pub const fn run_columns(run: &VgRun) -> VgRunColumns {
     VgRunColumns {
         inputs: Contract::<Value<VgCullInputsData>>::value(run.inputs, "helio.vg.cull_inputs"),
-        cull_early: Contract::<Value<VgCullFrameData>>::value(run.cull_early, "helio.vg.cull_frame"),
+        cull_early: Contract::<Value<VgCullFrameData>>::value(
+            run.cull_early,
+            "helio.vg.cull_frame",
+        ),
         cull: Contract::<Value<VgCullFrameData>>::value(run.cull, "helio.vg.cull_frame"),
         instance_context: Contract::buffer(
             run.instance_context,
@@ -51,6 +54,9 @@ pub const fn run_columns(run: &VgRun) -> VgRunColumns {
         hiz_early: pyramid(run.hiz_early),
         hiz_last: pyramid(VgRun::DIRECT.hiz_early),
         hiz_late: pyramid(run.hiz_late),
-        handle: Contract::<Value<VgCullHandle>>::value(run.names.cull_early, "helio.vg.cull_handle"),
+        handle: Contract::<Value<VgCullHandle>>::value(
+            run.names.cull_early,
+            "helio.vg.cull_handle",
+        ),
     }
 }

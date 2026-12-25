@@ -91,7 +91,11 @@ impl Arm {
                 // One vertex at each end, `around` between.
                 for j in 0..if i == 0 || i == along { 1 } else { around } {
                     let (sin, cos) = (std::f32::consts::TAU * j as f32 / around as f32).sin_cos();
-                    positions.push([joint as f32 + 0.5 - REACH * x, RADIUS * r * cos, RADIUS * r * sin]);
+                    positions.push([
+                        joint as f32 + 0.5 - REACH * x,
+                        RADIUS * r * cos,
+                        RADIUS * r * sin,
+                    ]);
                     influences.push(Influences::rigid(joint as u16));
                 }
             }
@@ -103,7 +107,12 @@ impl Arm {
             for j in 0..around {
                 for i in 0..along {
                     let (a, b, c, d) = (v(i, j), v(i + 1, j), v(i, j + 1), v(i + 1, j + 1));
-                    indices.extend([[a, c, b], [b, c, d]].iter().filter(|t| t[0] != t[1] && t[1] != t[2] && t[0] != t[2]).flatten());
+                    indices.extend(
+                        [[a, c, b], [b, c, d]]
+                            .iter()
+                            .filter(|t| t[0] != t[1] && t[1] != t[2] && t[0] != t[2])
+                            .flatten(),
+                    );
                 }
             }
         }
@@ -127,17 +136,31 @@ impl Arm {
     }
 
     fn skin(&self) -> Skin<'_> {
-        Skin { influences: &self.influences, parents: &self.parents, pivots: &self.pivots }
+        Skin {
+            influences: &self.influences,
+            parents: &self.parents,
+            pivots: &self.pivots,
+        }
     }
 
     fn build(&self, skin: Option<&Skin>) -> Vec<u8> {
-        build_vgeo_observed(&self.mesh(), skin, &BuildOptions::default(), false, &mut |_| {}).unwrap()
+        build_vgeo_observed(
+            &self.mesh(),
+            skin,
+            &BuildOptions::default(),
+            false,
+            &mut |_| {},
+        )
+        .unwrap()
     }
 }
 
 fn soft(x: f32) -> Influences {
     // The last joint whose reach has begun, and how far.
-    let j = (1..JOINTS).rev().find(|&j| x > j as f32 - SOFT).unwrap_or(0);
+    let j = (1..JOINTS)
+        .rev()
+        .find(|&j| x > j as f32 - SOFT)
+        .unwrap_or(0);
     if j == 0 {
         return Influences::rigid(0);
     }
@@ -153,7 +176,10 @@ fn turn(p: V3, axis: V3, angle: f32) -> V3 {
         axis[2] * p[0] - axis[0] * p[2],
         axis[0] * p[1] - axis[1] * p[0],
     ];
-    add(add(scale(p, c), scale(x, s)), scale(axis, dot(axis, p) * (1.0 - c)))
+    add(
+        add(scale(p, c), scale(x, s)),
+        scale(axis, dot(axis, p) * (1.0 - c)),
+    )
 }
 
 /// A turn of each joint about its pivot, on top of its parent's.
@@ -182,7 +208,9 @@ impl Pose {
     }
 
     fn vertex(&self, p: V3, moved: &Influences) -> V3 {
-        moved.iter().fold([0.0; 3], |sum, (j, w)| add(sum, scale(self.joint(j as usize, p), w)))
+        moved.iter().fold([0.0; 3], |sum, (j, w)| {
+            add(sum, scale(self.joint(j as usize, p), w))
+        })
     }
 }
 
@@ -218,14 +246,20 @@ struct Cut {
 /// The clusters whose own error is at most `error` and whose parents' is above it.
 fn cut(file: &[u8], arm: &Arm, error: f32) -> Cut {
     let file = VgeoReader::parse(file).unwrap();
-    let mut out = Cut { vertices: Vec::new(), tris: Vec::new(), error: 0.0 };
+    let mut out = Cut {
+        vertices: Vec::new(),
+        tris: Vec::new(),
+        error: 0.0,
+    };
     // A file without a skin: each vertex moves as the arm does nearest to it.
     let nearest = |p: V3| {
         let d = |i: usize| {
             let q = sub(arm.positions[i], p);
             dot(q, q)
         };
-        arm.influences[(0..arm.positions.len()).min_by(|&a, &b| d(a).total_cmp(&d(b))).unwrap()]
+        arm.influences[(0..arm.positions.len())
+            .min_by(|&a, &b| d(a).total_cmp(&d(b)))
+            .unwrap()]
     };
     for page in 0..file.header.asset.page_count {
         let page = file.page(page).unwrap();
@@ -240,8 +274,10 @@ fn cut(file: &[u8], arm: &Arm, error: f32) -> Cut {
                 Some((_, moved)) => moved,
                 None => decoded.positions.iter().map(|&p| nearest(p)).collect(),
             };
-            out.vertices.extend(decoded.positions.iter().copied().zip(moved));
-            out.tris.extend(decoded.tris.iter().map(|t| t.map(|v| base + v as usize)));
+            out.vertices
+                .extend(decoded.positions.iter().copied().zip(moved));
+            out.tris
+                .extend(decoded.tris.iter().map(|t| t.map(|v| base + v as usize)));
         }
     }
     out
@@ -254,10 +290,20 @@ fn posed_apart(arm: &Arm, cut: &Cut) -> f32 {
     let mut apart = Vec::new();
     for _ in 0..12 {
         let pose = Pose::random(&mut seed, std::f32::consts::FRAC_PI_2);
-        let posed: Vec<V3> = cut.vertices.iter().map(|(p, m)| pose.vertex(*p, m)).collect();
+        let posed: Vec<V3> = cut
+            .vertices
+            .iter()
+            .map(|(p, m)| pose.vertex(*p, m))
+            .collect();
         for i in (0..arm.positions.len()).step_by(37) {
             let p = pose.vertex(arm.positions[i], &arm.influences[i]);
-            apart.push(cut.tris.iter().map(|t| apart2(p, t.map(|v| posed[v]))).fold(f32::INFINITY, f32::min).sqrt());
+            apart.push(
+                cut.tris
+                    .iter()
+                    .map(|t| apart2(p, t.map(|v| posed[v])))
+                    .fold(f32::INFINITY, f32::min)
+                    .sqrt(),
+            );
         }
     }
     apart.sort_unstable_by(f32::total_cmp);
@@ -277,17 +323,36 @@ fn a_posed_cut_is_within_its_error() {
     for error in [0.004, 0.012, 0.04, 0.12] {
         let cut_posed = cut(&file, &arm, error);
         let apart = posed_apart(&arm, &cut_posed);
-        println!("{error}: {} triangles, posed {apart:.4} of {:.4}", cut_posed.tris.len(), cut_posed.error);
-        assert!(cut_posed.tris.len() * 3 < finer * 2, "{error}: {} triangles after {finer}", cut_posed.tris.len());
+        println!(
+            "{error}: {} triangles, posed {apart:.4} of {:.4}",
+            cut_posed.tris.len(),
+            cut_posed.error
+        );
+        assert!(
+            cut_posed.tris.len() * 3 < finer * 2,
+            "{error}: {} triangles after {finer}",
+            cut_posed.tris.len()
+        );
         finer = cut_posed.tris.len();
-        assert!(apart <= cut_posed.error + LATTICE, "{error}: posed {apart}, its error {}", cut_posed.error);
+        assert!(
+            apart <= cut_posed.error + LATTICE,
+            "{error}: posed {apart}, its error {}",
+            cut_posed.error
+        );
         // The same arm without its skin in the build: right at rest, wrong posed.
         let cut_plain = cut(&plain, &arm, error);
         let apart = posed_apart(&arm, &cut_plain);
-        println!("  without the skin {} triangles, posed {apart:.4} of {:.4}", cut_plain.tris.len(), cut_plain.error);
+        println!(
+            "  without the skin {} triangles, posed {apart:.4} of {:.4}",
+            cut_plain.tris.len(),
+            cut_plain.error
+        );
         plain_fails += usize::from(apart > cut_plain.error + LATTICE);
     }
-    assert!(plain_fails > 0, "poses that a build at rest passes test nothing");
+    assert!(
+        plain_fails > 0,
+        "poses that a build at rest passes test nothing"
+    );
 }
 
 /// Parts that reach into each other each keep their own joint: where they overlap, the
@@ -301,13 +366,30 @@ fn parts_that_overlap_move_with_their_own_joint() {
     for error in [0.004, 0.012, 0.04] {
         let cut = cut(&file, &arm, error);
         let apart = posed_apart(&arm, &cut);
-        println!("{error}: {} triangles, posed {apart:.4} of {:.4}", cut.tris.len(), cut.error);
-        assert!(cut.tris.len() * 3 < finer * 2, "{error}: {} triangles after {finer}", cut.tris.len());
+        println!(
+            "{error}: {} triangles, posed {apart:.4} of {:.4}",
+            cut.tris.len(),
+            cut.error
+        );
+        assert!(
+            cut.tris.len() * 3 < finer * 2,
+            "{error}: {} triangles after {finer}",
+            cut.tris.len()
+        );
         finer = cut.tris.len();
-        assert!(apart <= cut.error + LATTICE, "{error}: posed {apart}, its error {}", cut.error);
+        assert!(
+            apart <= cut.error + LATTICE,
+            "{error}: posed {apart}, its error {}",
+            cut.error
+        );
         for t in &cut.tris {
             let joints = t.map(|v| cut.vertices[v].1);
-            assert!(joints.iter().all(|j| *j == joints[0] && j.iter().count() == 1), "{error}: {joints:?}");
+            assert!(
+                joints
+                    .iter()
+                    .all(|j| *j == joints[0] && j.iter().count() == 1),
+                "{error}: {joints:?}"
+            );
         }
     }
 }
@@ -316,12 +398,20 @@ fn parts_that_overlap_move_with_their_own_joint() {
 fn a_place_moves_as_one_in_every_cluster() {
     let arm = Arm::new(160, 48, soft);
     let file = arm.build(Some(&arm.skin()));
-    assert_ne!(VgeoReader::parse(&file).unwrap().header.asset.flags & helio_vg_format::GpuAssetHeader::FLAG_SKINNED, 0);
+    assert_ne!(
+        VgeoReader::parse(&file).unwrap().header.asset.flags
+            & helio_vg_format::GpuAssetHeader::FLAG_SKINNED,
+        0
+    );
     for error in [0.0, 0.004, 0.012, 0.04, 0.1] {
         let cut = cut(&file, &arm, error);
         let mut at: HashMap<[u32; 3], Influences> = HashMap::new();
         for (p, moved) in &cut.vertices {
-            assert_eq!(*at.entry(p.map(f32::to_bits)).or_insert(*moved), *moved, "{error}: {p:?}");
+            assert_eq!(
+                *at.entry(p.map(f32::to_bits)).or_insert(*moved),
+                *moved,
+                "{error}: {p:?}"
+            );
         }
         // The arm is closed, and so is each cut, in any pose.
         let mut edges: HashMap<[[u32; 3]; 2], i32> = HashMap::new();
@@ -329,7 +419,9 @@ fn a_place_moves_as_one_in_every_cluster() {
             let p = t.map(|v| cut.vertices[v].0.map(f32::to_bits));
             for k in 0..3 {
                 let (a, b) = (p[k], p[(k + 1) % 3]);
-                *edges.entry(if a < b { [a, b] } else { [b, a] }).or_default() += if a < b { 1 } else { -1 };
+                *edges
+                    .entry(if a < b { [a, b] } else { [b, a] })
+                    .or_default() += if a < b { 1 } else { -1 };
             }
         }
         assert!(edges.values().all(|n| *n == 0), "{error}: open edges");
@@ -341,7 +433,10 @@ fn one_joint_costs_no_triangles() {
     let arm = Arm::new(96, 32, |_| Influences::rigid(2));
     let (skinned, plain) = (arm.build(Some(&arm.skin())), arm.build(None));
     for error in [0.004, 0.012, 0.04] {
-        assert_eq!(cut(&skinned, &arm, error).tris.len(), cut(&plain, &arm, error).tris.len());
+        assert_eq!(
+            cut(&skinned, &arm, error).tris.len(),
+            cut(&plain, &arm, error).tris.len()
+        );
     }
     let [skinned, plain] = [&skinned, &plain].map(|f| VgeoReader::parse(f).unwrap());
     let page = skinned.page(0).unwrap();
@@ -354,13 +449,41 @@ fn one_joint_costs_no_triangles() {
 fn a_skin_that_does_not_fit_its_mesh_is_refused() {
     let arm = Arm::new(8, 8, soft);
     let build = |skin: Skin| {
-        build_vgeo_observed(&arm.mesh(), Some(&skin), &BuildOptions::default(), false, &mut |_| {}).map(|_| ())
+        build_vgeo_observed(
+            &arm.mesh(),
+            Some(&skin),
+            &BuildOptions::default(),
+            false,
+            &mut |_| {},
+        )
+        .map(|_| ())
     };
     assert_eq!(build(arm.skin()), Ok(()));
     let bad = Err(BuildError::BadSkin);
-    assert_eq!(build(Skin { influences: &arm.influences[1..], ..arm.skin() }), bad);
-    assert_eq!(build(Skin { parents: &[Skin::NO_PARENT, 0, 3, 2], ..arm.skin() }), bad, "a loop");
-    assert_eq!(build(Skin { parents: &arm.parents[..3], pivots: &arm.pivots[..3], ..arm.skin() }), bad, "no joint 3");
+    assert_eq!(
+        build(Skin {
+            influences: &arm.influences[1..],
+            ..arm.skin()
+        }),
+        bad
+    );
+    assert_eq!(
+        build(Skin {
+            parents: &[Skin::NO_PARENT, 0, 3, 2],
+            ..arm.skin()
+        }),
+        bad,
+        "a loop"
+    );
+    assert_eq!(
+        build(Skin {
+            parents: &arm.parents[..3],
+            pivots: &arm.pivots[..3],
+            ..arm.skin()
+        }),
+        bad,
+        "no joint 3"
+    );
 }
 
 /// The joints of a skinned page have streams of their own (`helio_vg_codec`), which a page
@@ -372,11 +495,29 @@ fn a_skinned_page_is_stored_as_streams() {
     let attribute = |p: &V3| {
         let out = [0.0, p[1], p[2]];
         let uv = [p[0], p[1]];
-        VertexAttr { normal: out, tangent: [1.0, 0.0, 0.0], bitangent_sign: 1.0, uv0: uv, uv1: uv }.encode()
+        VertexAttr {
+            normal: out,
+            tangent: [1.0, 0.0, 0.0],
+            bitangent_sign: 1.0,
+            uv0: uv,
+            uv1: uv,
+        }
+        .encode()
     };
     let attributes: Vec<u8> = arm.positions.iter().flat_map(attribute).collect();
-    let mesh = MeshInput { attributes: &attributes, attribute_stride: ATTR_STRIDE as usize, ..arm.mesh() };
-    let file = build_vgeo_observed(&mesh, Some(&arm.skin()), &BuildOptions::default(), false, &mut |_| {}).unwrap();
+    let mesh = MeshInput {
+        attributes: &attributes,
+        attribute_stride: ATTR_STRIDE as usize,
+        ..arm.mesh()
+    };
+    let file = build_vgeo_observed(
+        &mesh,
+        Some(&arm.skin()),
+        &BuildOptions::default(),
+        false,
+        &mut |_| {},
+    )
+    .unwrap();
     let read = VgeoReader::parse(&file).unwrap();
     let page = helio_vg_format::PAGE_BYTES as usize;
     let mut seed = 5u32;

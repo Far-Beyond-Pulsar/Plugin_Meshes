@@ -117,7 +117,10 @@ pub fn ladder(cuts: &CopyCuts, largest_error: f32, scale: f32) -> Vec<Cut> {
         };
         // A finer cut that is no nearer is not worth a step; one that is, for the same bytes, is
         // the better of the two.
-        if out.last().is_some_and(|coarser| cut.surface_error >= coarser.surface_error) {
+        if out
+            .last()
+            .is_some_and(|coarser| cut.surface_error >= coarser.surface_error)
+        {
             continue;
         }
         while out.last().is_some_and(|coarser| cut.bytes <= coarser.bytes) {
@@ -244,7 +247,10 @@ fn fit(copies: &[Copy], levels: &mut [usize], limit: u64) {
         .filter_map(|(copy, &level)| step(copy, level))
         .collect();
     while total > limit {
-        let Some(Reverse(Step { frees, copy, to, .. })) = steps.pop() else {
+        let Some(Reverse(Step {
+            frees, copy, to, ..
+        })) = steps.pop()
+        else {
             return;
         };
         total -= frees;
@@ -259,7 +265,11 @@ pub fn choose(copies: &[Copy], budget: Option<u64>) -> Choice {
     let limit = budget.unwrap_or(floor + AUTOMATIC_EXTRA);
     let mut levels = vec![0; copies.len()];
     fit(copies, &mut levels, limit);
-    if copies.iter().zip(&levels).any(|(copy, &level)| level < copy.current) {
+    if copies
+        .iter()
+        .zip(&levels)
+        .any(|(copy, &level)| level < copy.current)
+    {
         // A copy gets finer only as far as it would with less to spend.
         let mut careful = levels.clone();
         let less = floor + (limit.saturating_sub(floor) as f64 * (1.0 - SLACK)) as u64;
@@ -278,7 +288,9 @@ pub fn choose(copies: &[Copy], budget: Option<u64>) -> Choice {
         limit,
         asked: sum(copies, |_| 0),
         coarser: coarser().count() as u32,
-        worst: coarser().map(|i| copies[i].wrong(levels[i])).fold(0.0, f32::max),
+        worst: coarser()
+            .map(|i| copies[i].wrong(levels[i]))
+            .fold(0.0, f32::max),
     };
     Choice { levels, memory }
 }
@@ -351,12 +363,23 @@ mod tests {
     fn a_large_tile_keeps_its_hills() {
         let source = hills(256, 0.4);
         let coarse = cut(&source, ProxyOptions::fallback(0.01));
-        assert!(coarse.surface_error > 0.1, "off by {}", coarse.surface_error);
+        assert!(
+            coarse.surface_error > 0.1,
+            "off by {}",
+            coarse.surface_error
+        );
         let limited = cut(&source, ProxyOptions::fallback(0.01).at_most(0.02));
-        assert!(limited.surface_error <= 0.02, "off by {}", limited.surface_error);
+        assert!(
+            limited.surface_error <= 0.02,
+            "off by {}",
+            limited.surface_error
+        );
         assert!(limited.triangle_count() > coarse.triangle_count());
         let height = limited.positions.iter().map(|p| p[1]).fold(0.0, f32::max);
-        assert!((height - 0.2).abs() < 0.03, "hills {height} m over the middle");
+        assert!(
+            (height - 0.2).abs() < 0.03,
+            "hills {height} m over the middle"
+        );
     }
 
     /// Flat ground costs nothing whatever its size, and is asked for once.
@@ -374,7 +397,11 @@ mod tests {
             })
             .fold(0.0, f32::max);
         let proven = longest / 4096.0;
-        assert!(build.surface_error <= proven, "off by {} of {proven}", build.surface_error);
+        assert!(
+            build.surface_error <= proven,
+            "off by {} of {proven}",
+            build.surface_error
+        );
         let cuts = known(&source, None, 0.0);
         assert!(ladder(&cuts, 0.02, 1.0)[0].bytes * 8 < u64::from(build.source_triangles) * 40);
     }
@@ -408,11 +435,18 @@ mod tests {
         let source = hills(128, 0.4);
         let cuts = known(&source, None, 0.0);
         assert!(ladder(&cuts, 0.02, 10.0)[0].surface_error <= 0.002);
-        assert_eq!(ladder(&cuts, 0.02, 1e-4).len(), 1, "small: its share is enough");
+        assert_eq!(
+            ladder(&cuts, 0.02, 1e-4).len(),
+            1,
+            "small: its share is enough"
+        );
         let own = known(&source, Some(0.05), 0.1);
         assert_eq!(own.floor, 0.05 * own.table.radius);
         assert_eq!(ladder(&own, 0.02, 1.0).len(), 1);
-        assert_eq!([0.9, 1.0, 1.1, 300.0].map(scale_step), [1.0, 1.0, 2.0, 512.0]);
+        assert_eq!(
+            [0.9, 1.0, 1.1, 300.0].map(scale_step),
+            [1.0, 1.0, 2.0, 512.0]
+        );
         assert_eq!([0.0, f32::NAN].map(scale_step), [1.0, 1.0]);
     }
 
@@ -484,7 +518,11 @@ mod tests {
     }
 
     fn at(cuts: &[Cut], scale: f32, current: usize) -> Copy<'_> {
-        Copy { cuts, current, scale }
+        Copy {
+            cuts,
+            current,
+            scale,
+        }
     }
 
     /// Within the budget every copy is what is asked for.
@@ -494,7 +532,10 @@ mod tests {
         let choice = choose(&[at(&a, 1.0, 0); 3], Some(2700));
         assert_eq!(choice.levels, [0, 0, 0]);
         let memory = choice.memory;
-        assert_eq!((memory.floor, memory.extra, memory.limit, memory.asked), (300, 2400, 2700, 2700));
+        assert_eq!(
+            (memory.floor, memory.extra, memory.limit, memory.asked),
+            (300, 2400, 2700, 2700)
+        );
         assert_eq!(memory.coarser, 0);
         assert!(!memory.is_short(0.001));
     }
@@ -521,7 +562,10 @@ mod tests {
     fn the_floor_holds_over_any_budget() {
         let a = cuts(&[0.01, 0.02, 0.05], 900);
         let one = cuts(&[0.01], 5000);
-        let choice = choose(&[at(&a, 1.0, 0), at(&one, 1.0, 0), at(&[], 1.0, 0)], Some(0));
+        let choice = choose(
+            &[at(&a, 1.0, 0), at(&one, 1.0, 0), at(&[], 1.0, 0)],
+            Some(0),
+        );
         assert_eq!(choice.levels, [2, 0, 0]);
         let memory = choice.memory;
         assert_eq!((memory.floor, memory.extra, memory.limit), (5100, 0, 0));
@@ -533,7 +577,10 @@ mod tests {
     #[test]
     fn no_limit_named_is_the_floors_and_a_little_more() {
         let big = cuts(&[0.02, 5.0], AUTOMATIC_EXTRA);
-        let choice = choose(&[at(&big, 1.0, 1), at(&big, 3.0, 1), at(&big, 2.0, 1)], None);
+        let choice = choose(
+            &[at(&big, 1.0, 1), at(&big, 3.0, 1), at(&big, 2.0, 1)],
+            None,
+        );
         assert_eq!(choice.memory.limit, choice.memory.floor + AUTOMATIC_EXTRA);
         assert_eq!(choice.levels, [1, 0, 1]);
         assert!(choice.memory.is_short(0.02));

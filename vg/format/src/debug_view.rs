@@ -334,6 +334,9 @@ mod tests {
         );
         assert!(!(FIRST_ID..END_ID).contains(&PLANT_HIGHLIGHT_MODE));
         // The pixel sources are distinct, stable codes.
-        assert_eq!([pixel_source::NONE, pixel_source::HW, pixel_source::SW], [0, 1, 2]);
+        assert_eq!(
+            [pixel_source::NONE, pixel_source::HW, pixel_source::SW],
+            [0, 1, 2]
+        );
     }
 }
