@@ -163,7 +163,7 @@ pub struct CladeSettings {
     pub dither: f32,
     /// [`helio_vg_format::composed::ComposedHeader::forced_level`]: 0 none, else the level + 1.
     pub force_level: u32,
-    /// What the foliage run's cull tests below a whole plant.
+    /// What the cull tests of composed plants and their pieces.
     pub cull: VgCullScope,
 }
 
@@ -215,12 +215,12 @@ mod tests {
     use super::*;
     use helio_settings::{Applies, Value};
 
-    /// At the default render scale a project without keys draws what it did when these sizes were in render
-    /// pixels, to a few percent.
+    /// At the render scale the tuning was measured at, a project without keys draws what it did when
+    /// these sizes were in render pixels, to a few percent. (Sizes on the display stay as they are when
+    /// the default scale moves.)
     #[test]
-    fn the_defaults_are_the_measured_tuning_at_the_default_scale() {
-        let scale = helio_settings::upscale::render_scale(&helio_settings::RENDERER.defaults());
-        let now = CladeSettings::default().at_scale(scale);
+    fn the_defaults_are_the_measured_tuning_at_the_scale_it_was_measured_at() {
+        let now = CladeSettings::default().at_scale(helio_settings::upscale::QUALITY);
         let near = |a: f32, b: f32| assert!((a / b - 1.0).abs() < 0.03, "{a} for {b}");
         let t = Tuning::DEFAULT;
         near(now.tuning.pixel_error, t.pixel_error);

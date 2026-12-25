@@ -366,7 +366,7 @@ fn run_counting(
         visible: &r.visible,
         vg_instances: &r.instances,
         objects: &r.objects,
-        composed: None,
+        published: None,
         contexts: None,
         hw_indirect: &r.hw_indirect,
         hw_indirect_offset: 0,

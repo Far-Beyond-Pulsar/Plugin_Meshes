@@ -13,7 +13,7 @@
 //   vg_visible     helio-pass-vg-cull `visible_clusters`: {instance, cluster_slot}
 //   vg_instances   `vg_instances` (GpuVgInstance rows)
 //   vg_objects     scene join `static_objects` (240-byte / 60-word rows)
-//   vg_composed_objects  the rows `VG_INST_COMPOSED` instances index (same layout)
+//   vg_published_objects  the rows `VG_INST_PUBLISHED` instances index (same layout)
 //   vg_composed_parts    their part rows and this frame's thinning
 //                        (`helio_vg_format::composed`)
 //   vg_contexts          the cull's `VgInstanceContext` rows (one an instance it
@@ -62,7 +62,7 @@ const VG_SW_ROW: u32 = 32768u;
 @group(0) @binding(4) var<storage, read> vg_instances: array<VgInstance>;
 @group(0) @binding(5) var<storage, read> vg_objects:   array<VgObject>;
 @group(0) @binding(6) var<uniform>       vg_params:    VgRasterParams;
-@group(0) @binding(7) var<storage, read> vg_composed_objects: array<VgObject>;
+@group(0) @binding(7) var<storage, read> vg_published_objects: array<VgObject>;
 @group(0) @binding(8) var<storage, read> vg_composed_parts: VgComposedTable;
 // The run's instance contexts (`helio_vg_format::VgRun::instance_context`), or
 // one zero row while its cull publishes none. Read through `vg_context`

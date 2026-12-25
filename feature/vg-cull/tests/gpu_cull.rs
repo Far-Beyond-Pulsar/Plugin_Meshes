@@ -179,8 +179,10 @@ impl Resources {
             instance_count: self.instance_count,
             demand: VgCullDemand::default(),
             remaps: None,
-            composed_objects: None,
+            published_objects: None,
             composed_parts: None,
+            classic_while_compiling: false,
+            first_seeded: self.instance_count,
             instance_count_words: None,
         }
     }
@@ -193,6 +195,20 @@ impl Resources {
             &vec![0; self.layout.total_bytes() as usize],
         );
     }
+}
+
+/// The scene's asset header as the production store uploads it.
+fn asset_header(s: &Scene) -> GpuAssetHeader {
+    let header = GpuAssetHeader {
+        root_node: s.dag.root_node,
+        node_count: s.dag.nodes.len() as u32,
+        group_count: s.dag.group_refs.len() as u32,
+        page_count: s.dag.page_count() as u32,
+        cluster_count: s.dag.clusters.len() as u32,
+        root_page_count: 1,
+        ..Default::default()
+    };
+    helio_vg_format::gpu_header(header, &s.dag.nodes, &s.dag.group_refs)
 }
 
 /// The synthetic DAG as real pages: pool slot == page id, each page holds
@@ -231,19 +247,6 @@ fn upload(g: &Gpu, s: &Scene) -> Resources {
         let m = r.matrix;
         rows.extend_from_slice(&object_row(m, [m[12], m[13], m[14], 300.0 * r.scale()]));
     }
-    let header = GpuAssetHeader {
-        root_node: s.dag.root_node,
-        node_count: s.dag.nodes.len() as u32,
-        group_count: s.dag.group_refs.len() as u32,
-        page_count: s.dag.page_count() as u32,
-        cluster_count: s.dag.clusters.len() as u32,
-        root_page_count: 1,
-        triangle_count: 0,
-        flags: 0,
-        ..Default::default()
-    };
-    // As the production store uploads it: root leaves in the unread header words.
-    let header = helio_vg_format::gpu_header_with_root_leaves(header, &s.dag.nodes);
     let residency: Vec<u32> = (0..s.dag.page_count())
         .map(|p| {
             if s.resident[p] {
@@ -277,7 +280,7 @@ fn upload(g: &Gpu, s: &Scene) -> Resources {
         residency: buf(g, "residency", &residency),
         nodes: buf(g, "nodes", &s.dag.nodes),
         group_refs: buf(g, "group_refs", &s.dag.group_refs),
-        headers: buf(g, "headers", &[header]),
+        headers: buf(g, "headers", &[asset_header(s)]),
         bases: buf(g, "bases", &[[0u32, 0, 0, 1]]),
         quant: buf(
             g,
@@ -514,7 +517,6 @@ fn culls_of_one_share_use_one_set_of_pipelines() {
         &g.device,
         VgCullConfig {
             current_hiz: true,
-            seeds_instances: true,
             ..VgCullConfig::default()
         },
         &share,
@@ -1420,26 +1422,36 @@ fn each_kind_of_surface_has_its_own_limit_for_the_software_raster() {
     }
 }
 
-/// `leaf_error`: an instance with a two-sided or cut-out section is cut as if its errors were that
-/// much smaller (the whole cut, so it stays closed), any other as before; the pages asked for are
-/// those of the coarser cut.
+/// `crowded_error`: a mesh drawn with more triangles than pixels is cut as if its errors were
+/// smaller by how many more, at most to `crowded_error` (the whole cut, so it stays closed); one
+/// with fewer triangles than pixels is cut at its own.
 #[test]
-fn leaves_are_cut_by_their_share_of_the_stored_error() {
+fn crowded_meshes_are_cut_by_a_share_of_the_stored_error() {
     let Some(g) = gpu() else {
         return;
     };
     let s = scene(false);
-    let run = |flags: u32, leaf_error: f32| {
+    let cut = |v: &_, tau: f32| -> BTreeSet<(u32, u32)> { expected(&s, v, tau, VgMode::Auto).0.into_iter().map(|i| (i.0, i.1)).collect() };
+    let r = upload(&g, &s);
+    let eye = (1..)
+        .map(|i| [31.0, 0.0, 400.0 * 1.25f32.powi(i)])
+        .find(|&eye| {
+            let v = set_camera(&g, &r, eye);
+            cut(&v, 1.0) != cut(&v, 2.0)
+        })
+        .unwrap();
+    let run = |crowding: f32, crowded_error: f32| {
         let mut r = upload(&g, &s);
-        r.materials = Some(material_table(&g, flags));
-        let v = set_camera(&g, &r, [31.0, 0.0, 400.0]);
+        let header = GpuAssetHeader { triangle_count: crowding.to_bits(), ..asset_header(&s) };
+        r.headers = buf(&g, "headers", &[header]);
+        let v = set_camera(&g, &r, eye);
         let mut core = VgCullCore::new(
             &g.device,
             VgCullConfig {
                 two_phase_occlusion: false,
                 initial_bin_capacity: 4096,
                 tau_px: 1.0,
-                leaf_error,
+                crowded_error,
                 ..Default::default()
             },
         );
@@ -1448,15 +1460,11 @@ fn leaves_are_cut_by_their_share_of_the_stored_error() {
         let (out, _) = collect(&g, &core, &r, 0);
         (out.items.iter().map(|i| (i.0, i.1)).collect::<BTreeSet<_>>(), v)
     };
-    let cut = |v: &_, tau: f32| -> BTreeSet<(u32, u32)> { expected(&s, v, tau, VgMode::Auto).0.into_iter().map(|i| (i.0, i.1)).collect() };
-    for flags in [helio_mats::FLAG_DOUBLE_SIDED, helio_mats::FLAG_ALPHA_TEST] {
-        let (got, v) = run(flags, 0.5);
-        assert_eq!(got, cut(&v, 2.0), "half the error is twice the threshold");
-        assert_ne!(got, cut(&v, 1.0), "the scene tells the two apart");
-        assert_eq!(run(flags, 1.0).0, cut(&v, 1.0));
-    }
-    let (got, v) = run(0, 0.5);
-    assert_eq!(got, cut(&v, 1.0), "no leaves");
+    let (got, v) = run(8.0, 0.5);
+    assert_eq!(got, cut(&v, 2.0), "half the error is twice the threshold");
+    assert_eq!(run(2.0, 0.25).0, got, "twice the triangles, half the error, whatever is allowed");
+    assert_eq!(run(8.0, 1.0).0, cut(&v, 1.0), "off");
+    assert_eq!(run(0.5, 0.5).0, cut(&v, 1.0), "not crowded");
 }
 
 #[test]
@@ -2483,7 +2491,7 @@ fn composed_scene_with(g: &Gpu, s: &Scene, kind: u32, forced: u32, tuning: [f32;
     let inst: Vec<GpuVgInstance> = s
         .instances
         .iter()
-        .map(|i| GpuVgInstance { flags: i.inst.flags | INST_COMPOSED, ..i.inst })
+        .map(|i| GpuVgInstance { flags: i.inst.flags | INST_COMPOSED | INST_PUBLISHED, ..i.inst })
         .collect();
     res.instances = buf(g, "composed instances", &inst);
     let mut rows = Vec::new();
@@ -2516,7 +2524,7 @@ fn composed_scene_with(g: &Gpu, s: &Scene, kind: u32, forced: u32, tuning: [f32;
 }
 
 fn composed_inputs(c: &Composed) -> VgCullInputs<'_> {
-    VgCullInputs { composed_objects: Some(&c.objs), composed_parts: Some(&c.parts), ..c.res.inputs() }
+    VgCullInputs { published_objects: Some(&c.objs), composed_parts: Some(&c.parts), ..c.res.inputs() }
 }
 
 fn composed_frame(g: &Gpu, core: &mut VgCullCore, c: &Composed, eye: [f32; 3]) -> PhaseOut {
@@ -2877,11 +2885,10 @@ fn statx(out: &PhaseOut, i: u32) -> u32 {
     out.state[(state::STATS_EXT + i) as usize]
 }
 
-/// A run that seeds its instances (no tree), as the foliage and portal runs do.
+/// A run whose instances are all seeded (no tree), as the portal run's are.
 fn seeded_config() -> VgCullConfig {
     VgCullConfig {
         two_phase_occlusion: false,
-        seeds_instances: true,
         initial_bin_capacity: 4096,
         tau_px: 2.0,
         ..Default::default()
@@ -2889,7 +2896,7 @@ fn seeded_config() -> VgCullConfig {
 }
 
 fn seeded_inputs<'a>(r: &'a Resources, counts: Option<&'a wgpu::Buffer>) -> VgCullInputs<'a> {
-    VgCullInputs { tree: None, instance_count_words: counts, ..r.inputs() }
+    VgCullInputs { tree: None, first_seeded: 0, instance_count_words: counts, ..r.inputs() }
 }
 
 fn seeded_begin(g: &Gpu, core: &mut VgCullCore, inputs: &VgCullInputs<'_>) {
@@ -3129,6 +3136,79 @@ fn two_instances(swapped: bool) -> Scene {
         vec![mk([-150.0, 0.0, 0.0], 1.0, 1.0, 0), mk([0.0, 0.0, 0.0], 2.0, 0.5, 1)]
     };
     Scene { dag, resident, instances }
+}
+
+/// The scene's rows walked through the tree and the published ones after them, seeded, are one
+/// cut: the same clusters as either way alone, in one phase and in two, a row in only one of them.
+#[test]
+fn seeded_rows_after_the_tree_s_join_its_cut() {
+    let Some(g) = gpu() else {
+        eprintln!("skipping vg-cull GPU test: no adapter");
+        return;
+    };
+    // The tree holds the scene's three rows; two more follow, one of them past the count.
+    let base = scene(false);
+    let tree = upload(&g, &base);
+    let mut s = scene(false);
+    let first_seeded = s.instances.len() as u32;
+    for x in [60.0, -60.0] {
+        let mut more = s.instances[0];
+        more.matrix[13] += x;
+        more.inst.object_row = s.instances.len() as u32;
+        s.instances.push(more);
+    }
+    let r = upload(&g, &s);
+    let v = set_camera(&g, &r, [31.0, 0.0, 400.0]);
+    let (all, _) = expected(&s, &v, 2.0, VgMode::Auto);
+    let want: BTreeSet<Item> = all.into_iter().filter(|i| i.0 <= first_seeded).collect();
+    assert!(instances_of(&want).contains(&0) && instances_of(&want).contains(&first_seeded));
+    let count = buf(&g, "published count", &[1u32, 0, 0, 0]);
+    let inputs = VgCullInputs {
+        tree: tree.inputs().tree,
+        first_seeded,
+        instance_count_words: Some(&count),
+        ..r.inputs()
+    };
+    for two_phase in [false, true] {
+        let mut core =
+            VgCullCore::new(&g.device, VgCullConfig { two_phase_occlusion: two_phase, ..seeded_config() });
+        seeded_begin(&g, &mut core, &inputs);
+        let mut out = seeded_phase(&g, &mut core, &r, &inputs, None, None, 0);
+        if two_phase {
+            assert!(out.items.is_empty(), "a cold early phase defers everything");
+            out = seeded_phase(&g, &mut core, &r, &inputs, None, None, 1);
+        }
+        assert_eq!(out.items, want, "two_phase={two_phase}");
+        assert_eq!(out.state[stats_index(stats::JOB_OVERFLOW)], 0);
+        assert_eq!(out.state[state::OUTSTANDING as usize], 0);
+    }
+}
+
+/// A run drawn over other drawers: one exact phase against the depth they left.
+#[test]
+fn a_run_over_current_depth_drops_what_it_hides_in_one_phase() {
+    let Some(g) = gpu() else {
+        eprintln!("skipping vg-cull GPU test: no adapter");
+        return;
+    };
+    let s = two_instances(false);
+    let r = upload(&g, &s);
+    let v = set_camera(&g, &r, [31.0, 0.0, 400.0]);
+    let (want, _) = expected(&s, &v, 2.0, VgMode::Auto);
+    assert!(!want.is_empty());
+    let inputs = seeded_inputs(&r, None);
+    let mut core = VgCullCore::new(
+        &g.device,
+        VgCullConfig { two_phase_occlusion: true, current_hiz: true, ..seeded_config() },
+    );
+    assert!(!core.two_phase());
+    seeded_begin(&g, &mut core, &inputs);
+    let out = seeded_phase(&g, &mut core, &r, &inputs, Some(&hiz_texture(&g, 0.0)), None, 0);
+    assert_eq!(out.items, want, "everything not hidden is drawn at once");
+    seeded_begin(&g, &mut core, &inputs);
+    let out = seeded_phase(&g, &mut core, &r, &inputs, Some(&hiz_texture(&g, 1.0)), None, 0);
+    assert!(out.items.is_empty());
+    assert_eq!(statx(&out, stats_ext::INSTANCES_OCCLUDED), 2, "whole instances at a time");
 }
 
 /// A run over this frame's depth, two-pass.
@@ -3423,7 +3503,7 @@ fn a_seeded_run_s_marks_follow_the_instance_when_its_rows_change_order() {
     let (a, b) = (two_instances(false), two_instances(true));
     let (ra, rb) = (upload(&g, &a), upload(&g, &b));
     let eye = [31.0, 0.0, 400.0];
-    let mut core = VgCullCore::new(&g.device, two_pass_config());
+    let mut core = VgCullCore::new(&g.device, VgCullConfig { two_phase_occlusion: true, ..seeded_config() });
     // Two frames in the first order: cold, then everything visible early.
     for _ in 0..2 {
         set_camera(&g, &ra, eye);
@@ -3570,7 +3650,7 @@ fn a_composed_cluster_is_emitted_only_when_its_span_of_ranks_meets_the_drawn_one
 
 // ── Cull scopes (`clade.cull`): the same picture, less tested ────────────────
 
-/// A foliage-run-like cull: this frame's depth, one phase, no valve, `scope` asked for.
+/// A cull against this frame's depth, one phase, no valve, `scope` asked for.
 fn scoped_core(g: &Gpu, scope: VgCullScope) -> VgCullCore {
     let mut core = VgCullCore::new(
         &g.device,
@@ -3592,17 +3672,28 @@ fn scoped_core(g: &Gpu, scope: VgCullScope) -> VgCullCore {
 
 /// One frame of a composed scene at `eye`, occluded by `hiz` where the scope reads it.
 fn scoped_frame(g: &Gpu, core: &mut VgCullCore, c: &Composed, eye: [f32; 3], hiz: Option<&wgpu::TextureView>) -> PhaseOut {
-    set_camera(g, &c.res, eye);
-    c.res.reset_feedback(g);
-    let inputs = composed_inputs(c);
-    core.begin_frame(&g.device, &g.queue, &VgCullFrame { width: W, height: H }, &inputs);
+    occluded_frame(g, core, &c.res, &composed_inputs(c), eye, hiz)
+}
+
+/// The early phase of one frame of `inputs` (over `res`) at `eye`, occluded by `hiz`.
+fn occluded_frame(
+    g: &Gpu,
+    core: &mut VgCullCore,
+    res: &Resources,
+    inputs: &VgCullInputs<'_>,
+    eye: [f32; 3],
+    hiz: Option<&wgpu::TextureView>,
+) -> PhaseOut {
+    set_camera(g, res, eye);
+    res.reset_feedback(g);
+    core.begin_frame(&g.device, &g.queue, &VgCullFrame { width: W, height: H }, inputs);
     let mut enc = g.device.create_command_encoder(&Default::default());
     {
         let mut rec = CommandRecorder::from_encoder(&mut enc);
-        core.record_phase(&mut rec, &g.device, &g.queue, &c.res.camera, &inputs, hiz, 0);
+        core.record_phase(&mut rec, &g.device, &g.queue, &res.camera, inputs, hiz, 0);
     }
     g.queue.submit([enc.finish()]);
-    collect(g, core, &c.res, 0).0
+    collect(g, core, res, 0).0
 }
 
 /// Across views from wholly in sight to well off the screen edge, a narrower scope draws every
@@ -3670,6 +3761,51 @@ fn only_the_frustum_scope_ignores_the_depth_pyramid() {
             assert_eq!(full, frustum);
         }
     }
+}
+
+/// Meshes share the run with plants, and the scope is the plants': a hidden mesh is dropped under
+/// every one of them.
+#[test]
+fn a_mesh_is_tested_for_depth_under_every_cull_scope() {
+    let Some(g) = gpu() else {
+        eprintln!("skipping vg-cull GPU test: no adapter");
+        return;
+    };
+    let s = one_instance_scene(false);
+    let r = upload(&g, &s);
+    let eye = [31.0, 0.0, 4000.0];
+    for (depth, hidden) in [(1.0f32, true), (0.0, false)] {
+        let hiz = hiz_texture(&g, depth);
+        for scope in [VgCullScope::Full, VgCullScope::Frustum, VgCullScope::Plant] {
+            let out = occluded_frame(&g, &mut scoped_core(&g, scope), &r, &r.inputs(), eye, Some(&hiz));
+            assert_eq!(drawn_clusters(&out).is_empty(), hidden, "{scope:?}, depth {depth}");
+        }
+    }
+}
+
+/// In a two-phase cull a plant nobody saw last frame waits for the late phase, except under the
+/// frustum scope: what is not tested for depth has nothing to wait for.
+#[test]
+fn the_frustum_scope_defers_no_plant() {
+    let Some(g) = gpu() else {
+        eprintln!("skipping vg-cull GPU test: no adapter");
+        return;
+    };
+    let s = one_instance_scene(false);
+    let c = composed_scene(&g, &s, 0, 0, 0.0);
+    let eye = [31.0, 0.0, 300.0];
+    // Seeded, as a producer's plants are: no tree node above them waits either.
+    let inputs = VgCullInputs { tree: None, first_seeded: 0, ..composed_inputs(&c) };
+    let draw = |scope, two_phase: bool| {
+        let mut core = scoped_core(&g, scope);
+        core.config.current_hiz = false;
+        core.config.two_phase_occlusion = two_phase;
+        drawn_clusters(&occluded_frame(&g, &mut core, &c.res, &inputs, eye, None))
+    };
+    assert!(draw(VgCullScope::Full, true).is_empty());
+    let all = draw(VgCullScope::Full, false);
+    assert!(!all.is_empty());
+    assert_eq!(draw(VgCullScope::Frustum, true), all);
 }
 
 /// A narrower scope that overflows a bin that cannot grow is replaced by the full one, and says so.

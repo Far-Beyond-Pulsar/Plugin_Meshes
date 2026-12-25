@@ -33,42 +33,21 @@ fn read(device: &wgpu::Device, queue: &wgpu::Queue, source: &wgpu::Buffer) -> Ve
     words
 }
 
-/// Light rows referenced by any tile in `LIGHT_ZBIN_DATA`.
+/// The light rows `LIGHT_ZBIN_DATA` lists for the view.
 fn culled_rows(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     zbin_data: &wgpu::Buffer,
 ) -> BTreeSet<u32> {
     let words = read(device, queue, zbin_data);
-    let mut rows = BTreeSet::new();
-    if words.len() < helio_light_api::LIGHT_ZBIN_PREFIX_WORDS as usize {
-        return rows;
-    }
-    let num_tiles = (words[0] as usize) * (words[1] as usize);
-    let words_per_tile = words[3] as usize;
-    let dir_count = words[4] as usize;
-    let local_count = words[5] as usize;
-    let sorted_offset = words[10] as usize;
-    let masks_offset = words[11] as usize;
-    for i in 0..dir_count {
-        rows.insert(words[helio_light_api::LIGHT_ZBIN_DIR_OFFSET as usize + i]);
-    }
-    if local_count > 0 && words_per_tile > 0 {
-        for tile in 0..num_tiles {
-            for w in 0..words_per_tile {
-                let mut mask = words[masks_offset + tile * words_per_tile + w];
-                while mask != 0 {
-                    let bit = mask.trailing_zeros() as usize;
-                    mask &= mask - 1;
-                    let s = w * 32 + bit;
-                    if s < local_count {
-                        rows.insert(words[sorted_offset + s]);
-                    }
-                }
-            }
-        }
-    }
-    rows
+    let (directional, local) = (words[4] as usize, words[5] as usize);
+    let sorted = words[10] as usize;
+    let first = helio_light_api::LIGHT_ZBIN_DIR_OFFSET as usize;
+    words[first..first + directional]
+        .iter()
+        .chain(&words[sorted..sorted + local])
+        .copied()
+        .collect()
 }
 
 #[test]

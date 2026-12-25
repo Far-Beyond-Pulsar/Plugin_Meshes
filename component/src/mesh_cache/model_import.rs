@@ -1322,8 +1322,8 @@ mod tests {
         for _ in 0..2 {
             let (mesh, id) = crate::mesh_files::open_mesh_asset(&path).unwrap();
             assert_eq!(id, 9);
-            assert_eq!(mesh.vertices.is_mapped(), cfg!(windows));
-            assert_eq!(mesh.indices.is_mapped(), cfg!(windows));
+            assert!(mesh.vertices.is_mapped());
+            assert!(mesh.indices.is_mapped());
             assert_eq!(&*mesh.vertices, &asset.geometry.vertices[..]);
             assert_eq!(&*mesh.indices, &asset.geometry.indices[..]);
             assert_eq!(mesh.sections, asset.sections);
@@ -1371,8 +1371,8 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), current);
         let (mapped, id) = open_asset(&path).unwrap();
         assert_eq!(id, 9);
-        assert_eq!(mapped.vertices.is_mapped(), cfg!(windows));
-        assert_eq!(mapped.indices.is_mapped(), cfg!(windows));
+        assert!(mapped.vertices.is_mapped());
+        assert!(mapped.indices.is_mapped());
         assert_eq!(mapped.vertices, read.vertices);
         assert_eq!(&*mapped.vertices, &asset.geometry.vertices[..]);
         assert_eq!(&*mapped.indices, &asset.geometry.indices[..]);

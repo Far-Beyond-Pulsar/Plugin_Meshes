@@ -37,3 +37,5 @@ glam = { workspace = true }
 pollster = "0.4"
 helio-mesh-host = { workspace = true }
 helio-components = { workspace = true }
+helio-presets = { workspace = true }
+helio-vg-build = { workspace = true }

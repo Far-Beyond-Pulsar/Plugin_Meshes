@@ -11,7 +11,7 @@
 // (`VG_COMPOSED_KIND_CLUSTER`): the span of its parts' ranks and what bounds
 // their sizes, so the cull drops a cluster none of whose parts is drawn this
 // frame with one row read (`vg_composed_cluster_survives`). Its object row (in
-// `vg_composed_objects`) names where the asset's part rows start (word
+// `vg_published_objects`) names where the asset's part rows start (word
 // `VG_COMPOSED_ROW_PARTS_WORD`) and the placement's rank offset (word
 // `VG_COMPOSED_ROW_RANK_WORD`).
 // Thinning and enlargement are per part, so per vertex: every stage that places
