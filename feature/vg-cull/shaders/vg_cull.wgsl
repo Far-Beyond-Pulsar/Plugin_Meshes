@@ -959,8 +959,8 @@ fn group_refines(inst: u32, sph: vec4<f32>, err: f32, px: f32, tau: f32) -> bool
 fn level_share(px: f32, tau: f32) -> u32 {
     return u32(clamp((px / tau - 1.0) / params.level_fade, 0.0, 1.0) * f32(VGC_FADE_ONE));
 }
-// The reach of a level change above tau: where every cluster of a group is certainly refined.
-fn fade_reach() -> f32 { return 1.0 + max(params.level_fade, 0.0); }
+// A test that drops a whole refined group before its clusters must wait until the group's error
+// is above `tau * (1 + level_fade)`: below that its clusters still draw part of the pixels.
 
 // ── Binning ────────────────────────────────────────────────────────────────
 
