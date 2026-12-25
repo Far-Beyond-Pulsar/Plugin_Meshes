@@ -65,7 +65,7 @@ fn sw_raster_masked_main(
     workgroupBarrier();
 
     if (lid < n_verts) {
-        let v = vg_screen_vertex(vg_place_vertex(ctx, cl, m, part), h, lid, size_f);
+        let v = vg_screen_vertex(vg_place_vertex(ctx, cs, cl, m, part, lid), h, lid, size_f);
         sh_pos[lid] = v;
         if (cuts) {
             sh_uv[lid] = vga_uv0(cs, h, lid);

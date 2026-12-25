@@ -25,9 +25,10 @@
 // vertices evaluate the placement themselves.
 //
 // A cluster of an instance that is not composed skips all three: its vertices
-// are placed by the cluster's transform.
+// are placed by the cluster's transform, each by its own joints where the
+// instance is skinned (`vg_posed_transform`).
 //
-// Requires vg_format.wgsl, vg_bindings.wgsl (+ the composed rules), vg_decode.wgsl.
+// Requires vg_format.wgsl, vg_bindings.wgsl (+ the composed rules), vg_decode.wgsl, vg_skin.wgsl.
 
 // Part slots of a cluster, and placement rows: one a thread.
 const VG_PLACE_SLOTS: u32 = 128u;
@@ -62,11 +63,11 @@ fn vg_place_owned(c: VgInstanceContext, cl: VgCluster, m: mat4x4<f32>, part: u32
     }
 }
 
-// Step 3: the matrix that places this thread's vertex (`vg_vertex_transform`
+// Step 3: the matrix that places this thread's vertex `lid` (`vg_vertex_transform`
 // of it).
-fn vg_place_vertex(c: VgInstanceContext, cl: VgCluster, m: mat4x4<f32>, part: u32) -> mat4x4<f32> {
+fn vg_place_vertex(c: VgInstanceContext, cs: u32, cl: VgCluster, m: mat4x4<f32>, part: u32, lid: u32) -> mat4x4<f32> {
     if part == VG_PLACE_NONE {
-        return m;
+        return vg_posed_transform(c, cl, cs, m, lid);
     }
     if part < VG_PLACE_SLOTS {
         return sh_part_place[min(atomicLoad(&sh_part_owner[part]), VG_PLACE_SLOTS - 1u)];

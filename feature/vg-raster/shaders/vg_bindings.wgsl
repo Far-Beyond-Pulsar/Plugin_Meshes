@@ -18,6 +18,7 @@
 //                        (`helio_vg_format::composed`)
 //   vg_contexts          the cull's `VgInstanceContext` rows (one an instance it
 //                        walked), or a zero row
+//   vg_poses             the poses of skinned instances (`helio_vg_format::skin`)
 // Object rows are read through `vg_object` (`helio_vg_format::object_row_wgsl`),
 // contexts through `vg_context` (`helio_vg_format::instance_context_wgsl`).
 
@@ -69,6 +70,7 @@ const VG_SW_ROW: u32 = 32768u;
 // (`helio_vg_format::instance_context_wgsl`, appended after this text), which
 // builds the same row from the object row when the cull wrote none.
 @group(0) @binding(9) var<storage, read> vg_contexts: array<VgInstanceContext>;
+// binding 10: vg_poses (`helio_vg_format::skin::poses_binding_wgsl`)
 
 fn vg_object_matrix(row: VgObject) -> mat4x4<f32> {
     let t = row.transform;
@@ -125,11 +127,24 @@ fn vg_part_transform(c: VgInstanceContext, cl: VgCluster, m: mat4x4<f32>, offset
         vg_cameras[vg_params.view_index].view_proj, f32(vg_params.height));
 }
 
-// The matrix that places local vertex `v` of cluster `cl` (slot `cs`): `m`
-// itself, or for a composed instance its part's `vg_part_transform`.
+// The matrix that places local vertex `v` of a cluster `cl` (slot `cs`) that is
+// not composed: `m`, times what the pose of a skinned instance moves it by.
+fn vg_posed_transform(c: VgInstanceContext, cl: VgCluster, cs: u32, m: mat4x4<f32>, v: u32) -> mat4x4<f32> {
+    if (c.flags & VG_INST_SKINNED) == 0u || (cl.flags & VG_CLUSTER_FLAG_SKINNED) == 0u {
+        return m;
+    }
+    let pose = vg_pose_of(vg_context_pose_row(c));
+    if pose.joints == 0u {
+        return m;
+    }
+    return m * vg_skin_blend(vgd_skin(cs, cl), v, pose.now, pose.joints);
+}
+
+// The matrix that places local vertex `v` of cluster `cl` (slot `cs`):
+// `vg_posed_transform`, or for a composed instance its part's `vg_part_transform`.
 fn vg_vertex_transform(c: VgInstanceContext, cl: VgCluster, cs: u32, m: mat4x4<f32>, v: u32) -> mat4x4<f32> {
     if !vg_ctx_composed(c) {
-        return m;
+        return vg_posed_transform(c, cl, cs, m, v);
     }
     return vg_part_transform(c, cl, m, vgd_vertex_part(cs, cl, v));
 }

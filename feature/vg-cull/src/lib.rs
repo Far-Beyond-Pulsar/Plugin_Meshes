@@ -921,6 +921,7 @@ pub fn shader_source() -> String {
 {}
 {}
 {}
+{}
 {}",
         wgsl_constants(),
         // The material row's words and flags (the materials' snippet).
@@ -938,9 +939,22 @@ pub fn shader_source() -> String {
         helio_vg_stream::bindings_wgsl(0, 4, true),
         helio_vg_stream::WGSL,
         helio_vg_stream::WGSL_FEEDBACK,
+        // The poses of skinned instances and the joints of their clusters.
+        skin_wgsl(),
         helio_pass_vg_bvh::NODES_WGSL,
         bounds_wgsl(),
         shader_file("shaders/vg_cull.wgsl", VG_CULL_WGSL),
+    )
+}
+
+/// What the cull reads of skinned instances (`helio_vg_format::skin`), with the page decode it
+/// is written over and the binding of the poses.
+fn skin_wgsl() -> String {
+    format!(
+        "{}\n{}\n{}",
+        helio_vg_format::DECODE_WGSL,
+        helio_vg_format::skin::poses_binding_wgsl(0, 28),
+        helio_vg_format::skin::WGSL,
     )
 }
 
@@ -1024,7 +1038,7 @@ mod tests {
         // Budgets of the whole dispatch: nothing starts them over.
         assert!(!VG_CULL_WGSL.contains("*idle = 0u"));
         assert!(!VG_CULL_WGSL.contains("*worked = 0u"));
-        assert!(VG_CULL_WGSL.contains("edge_px <= VGC_SW_MAX_EDGE_PX"));
+        assert!(VG_CULL_WGSL.contains("longest * px_per_unit <= VGC_SW_MAX_EDGE_PX"));
         // No literal bound is left beside them.
         assert!(!VG_CULL_WGSL.contains("1048576u"));
         assert!(WAVE_MAX > 0);

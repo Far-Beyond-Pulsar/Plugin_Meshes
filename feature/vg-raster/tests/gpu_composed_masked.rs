@@ -247,6 +247,7 @@ fn covered(g: &Gpu, composed: bool, texture_data: bool, masked: bool, first: u32
         objects: &objects,
         published: composed.then_some((&published_objects, &composed_parts)),
         contexts: None,
+        poses: None,
         hw_indirect: &hw_indirect,
         hw_indirect_offset: 0,
         hw_ranges: &hw_ranges,

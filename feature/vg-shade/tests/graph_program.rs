@@ -164,6 +164,7 @@ fn a_graph_material_shades_virtual_geometry_with_its_graph() {
             camera: &camera,
             static_objects,
             published: None,
+            poses: None,
             coordinate_spaces: &coordinate_spaces,
             coordinate_spaces_prev: &coordinate_spaces,
             materials: &materials,

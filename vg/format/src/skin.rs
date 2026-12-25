@@ -14,7 +14,63 @@
 //! rest box has under each joint of the list. One joint moves a cluster as a whole, so
 //! its backface cone turns with it; of several the builder stores none.
 
+//!
+//! # The pose table
+//!
+//! `vg_poses`, an `array<vec4<u32>>`: a [`PoseRow`] for each mesh instance (by its entity
+//! row, the first word of its object rows), then the poses the rows point into, each joint
+//! the three rows of an affine matrix ([`JOINT_ROWS`]). Rows may share a pose: a crowd
+//! that moves together holds one. [`WGSL`] reads it, and [`blend`] is its twin here.
+
 use crate::GpuCluster;
+use bytemuck::{Pod, Zeroable};
+
+/// Places a skinned instance's vertices; append after [`crate::DECODE_WGSL`] with
+/// [`poses_binding_wgsl`] before it.
+pub const WGSL: &str = include_str!("../shaders/vg_skin.wgsl");
+
+/// Declares the pose table [`WGSL`] reads.
+pub fn poses_binding_wgsl(group: u32, binding: u32) -> String {
+    format!("@group({group}) @binding({binding}) var<storage, read> vg_poses: array<vec4<u32>>;\n")
+}
+
+/// Rows of the pose table a joint's matrix takes.
+pub const JOINT_ROWS: u32 = 3;
+
+/// A mesh instance's row of the pose table (WGSL `VgPose`). All zero, as a row never
+/// written: shown at rest.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct PoseRow {
+    /// The table's row the pose's matrices start at.
+    pub now: u32,
+    /// The same of the pose shown the frame before, for motion vectors.
+    pub before: u32,
+    /// How many joints each has; 0: the rest pose.
+    pub joints: u32,
+    pub _pad: u32,
+}
+
+/// A joint's matrix of a pose: the rows of an affine matrix from the rest pose to it.
+pub type JointRows = [[f32; 4]; JOINT_ROWS as usize];
+
+/// The matrix that moves a vertex of these influences in `pose` (WGSL `vg_skin_blend`).
+pub fn blend(vertex: &Influences, pose: &[JointRows]) -> JointRows {
+    let mut sum: JointRows = [[0.0; 4]; 3];
+    let mut total = 0.0;
+    for (&joint, &weight) in vertex.joints.iter().zip(&vertex.weights) {
+        let Some(rows) = pose.get(usize::from(joint)).filter(|_| weight > 0) else { continue };
+        let weight = f32::from(weight);
+        for (to, row) in sum.iter_mut().flatten().zip(rows.iter().flatten()) {
+            *to += row * weight;
+        }
+        total += weight;
+    }
+    if total == 0.0 {
+        return [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+    }
+    sum.map(|row| row.map(|x| x * (1.0 / total)))
+}
 
 /// The most joints that move one vertex.
 pub const INFLUENCES: usize = 4;
@@ -159,6 +215,34 @@ pub fn block_offset(attribute_offset: u32, stride: u32, cluster: &GpuCluster) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_blend_keeps_what_its_joints_agree_on() {
+        let shift = |x: f32| [[1.0, 0.0, 0.0, x], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+        let pose = [shift(1.0), shift(3.0)];
+        let half = Influences { joints: [0, 1, 0, 0], weights: [128, 127, 0, 0] };
+        let b = blend(&half, &pose);
+        assert!((b[0][0] - 1.0).abs() < 1e-6 && (b[0][3] - (128.0 + 381.0) / 255.0).abs() < 1e-6);
+        // A joint the pose lacks moves nothing; none of them is the rest pose.
+        assert_eq!(blend(&Influences { joints: [1, 7, 0, 0], ..half }, &pose), shift(3.0));
+        assert_eq!(blend(&Influences::rigid(9), &pose), shift(0.0));
+    }
+
+    #[test]
+    fn the_wgsl_validates() {
+        let src = format!(
+            "{}\n{}{}{}\n{WGSL}\n@group(0) @binding(3) var<storage, read_write> out: array<vec4<f32>>;\n\
+             @compute @workgroup_size(1) fn main() {{\n    let c = vgd_load_cluster(1u);\n    let s = vgd_skin(1u, c);\n    let p = vg_pose_of(2u);\n    out[0] = vg_skin_blend(s, 3u, p.now, p.joints) * vec4<f32>(1.0);\n}}\n",
+            crate::WGSL,
+            crate::decode_bindings_wgsl(0, 0, 1),
+            poses_binding_wgsl(0, 2),
+            crate::DECODE_WGSL,
+        );
+        let module = naga::front::wgsl::parse_str(&src).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{e:?}"));
+    }
 
     #[test]
     fn influences_keep_the_four_heaviest_and_sum_to_one() {

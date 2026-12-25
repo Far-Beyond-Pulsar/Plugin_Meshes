@@ -241,6 +241,7 @@ fn a_back_face_of_a_two_sided_material_turns_its_normal_as_the_classic_fragment_
             camera: &camera,
             static_objects: &static_objects,
             published: None,
+            poses: None,
             coordinate_spaces: &coordinate_spaces,
             coordinate_spaces_prev: &coordinate_spaces,
             materials: &materials,

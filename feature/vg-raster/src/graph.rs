@@ -376,6 +376,7 @@ fn record_phase(
         published: inputs.published_objects.zip(inputs.composed_parts),
         // The contexts the run's cull wrote this frame, when it publishes them.
         contexts: contexts.as_ref(),
+        poses: inputs.poses,
         hw_indirect: &cull.state,
         hw_indirect_offset: hw_offset,
         hw_ranges: &cull.state,

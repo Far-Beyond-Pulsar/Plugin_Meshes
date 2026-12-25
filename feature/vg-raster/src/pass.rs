@@ -128,6 +128,9 @@ pub struct VgRasterInputs<'a> {
     /// build the same context from the object rows
     /// (`helio_vg_format::instance_context_wgsl`).
     pub contexts: Option<&'a wgpu::Buffer>,
+    /// The pose table of skinned instances (`helio_vg_format::skin`); `None` binds a zero row,
+    /// and they are drawn at rest.
+    pub poses: Option<&'a wgpu::Buffer>,
     /// `abi::HW_DRAWS` x `DrawIndirectArgs`, at this byte offset, each with
     /// `first_instance` 0.
     pub hw_indirect: &'a wgpu::Buffer,
@@ -497,7 +500,8 @@ pub struct VgRaster {
     /// Bound as the composed rows and parts while none are published.
     composed_stand_in: (wgpu::Buffer, wgpu::Buffer),
     /// Bound as the instance contexts while the run's cull publishes none
-    /// (`helio_vg_format::instance_context_stand_in`: one row, not written).
+    /// (`helio_vg_format::instance_context_stand_in`: one row, not written), and as the
+    /// poses while there are none (rows of the rest pose).
     context_stand_in: wgpu::Buffer,
 }
 
@@ -659,6 +663,8 @@ impl VgRaster {
             e.push(storage_entry(8, vis, true));
             // 9: the run's instance contexts.
             e.push(storage_entry(9, vis, true));
+            // 10: the poses of skinned instances.
+            e.push(storage_entry(10, vis, true));
             e
         };
         let bgl0_vertex = bgl(device, "VG Raster G0 (vertex)", &group0(v));
@@ -1049,6 +1055,7 @@ impl VgRaster {
             .published
             .unwrap_or((&self.composed_stand_in.0, &self.composed_stand_in.1));
         let contexts = i.contexts.unwrap_or(&self.context_stand_in);
+        let poses = i.poses.unwrap_or(&self.context_stand_in);
         let g0 = |layout: &wgpu::BindGroupLayout, params_buf: &wgpu::Buffer| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("VG Raster G0"),
@@ -1064,6 +1071,7 @@ impl VgRaster {
                     bind(7, composed.0),
                     bind(8, composed.1),
                     bind(9, contexts),
+                    bind(10, poses),
                 ],
             })
         };

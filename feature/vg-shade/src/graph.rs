@@ -524,6 +524,7 @@ impl RenderPass for VgShadePass {
             camera: ctx.camera,
             static_objects: cull_inputs.objects,
             published: cull_inputs.published_objects.zip(cull_inputs.composed_parts),
+            poses: cull_inputs.poses,
             coordinate_spaces: spaces.as_ref().unwrap_or(ctx.camera),
             coordinate_spaces_prev: spaces_prev.as_ref().unwrap_or(ctx.camera),
             materials: &materials.buffer,

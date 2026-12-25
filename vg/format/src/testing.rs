@@ -3,6 +3,7 @@
 //! plain triangle lists, so pass crates can test against the same bytes the
 //! builder writes without depending on `helio-vg-build`.
 
+use crate::skin::{self, Influences};
 use crate::*;
 
 /// One cluster to place in a [`TestPage`].
@@ -63,13 +64,28 @@ pub fn dequantize(q: [u32; 3], quant: &GpuAssetQuant) -> [f32; 3] {
 
 impl TestPage {
     pub fn build(pool_slot: u32, clusters: &[TestCluster<'_>]) -> Self {
-        Self::build_with_parts(pool_slot, clusters, &[])
+        Self::build_with(pool_slot, clusters, &[], &[])
     }
 
     /// As [`Self::build`], with cluster `i` holding several parts when `parts[i]` is
     /// `Some((first_row, vertex_parts))` (`GpuCluster::FLAG_PARTS`: one byte a vertex after the
     /// triangle indices, its part as an offset from `first_row`). Missing entries hold no parts.
     pub fn build_with_parts(pool_slot: u32, clusters: &[TestCluster<'_>], parts: &[Option<(u32, Vec<u8>)>]) -> Self {
+        Self::build_with(pool_slot, clusters, parts, &[])
+    }
+
+    /// As [`Self::build`], with cluster `i`'s vertices moved by `skins[i]`
+    /// (`GpuCluster::FLAG_SKINNED`), which needs its attribute rows. Missing entries are rigid.
+    pub fn build_skinned(pool_slot: u32, clusters: &[TestCluster<'_>], skins: &[Vec<Influences>]) -> Self {
+        Self::build_with(pool_slot, clusters, &[], skins)
+    }
+
+    fn build_with(
+        pool_slot: u32,
+        clusters: &[TestCluster<'_>],
+        parts: &[Option<(u32, Vec<u8>)>],
+        skins: &[Vec<Influences>],
+    ) -> Self {
         let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
         for c in clusters {
             for p in c.positions {
@@ -156,6 +172,10 @@ impl TestPage {
                     a.extend_from_slice(&rows[v]);
                 }
             }
+            if let Some(skin) = skins.get(ci) {
+                assert_eq!(a.len(), skin.len() * ATTR_STRIDE as usize, "a skinned cluster has an attribute row a vertex");
+                a.extend_from_slice(&skin::encode(skin).expect("a cluster of too many joints"));
+            }
             attr_blocks.push(a);
         }
         let pos_off = clusters_off + n * (std::mem::size_of::<GpuCluster>() + std::mem::size_of::<GpuClusterBounds>());
@@ -204,7 +224,8 @@ impl TestPage {
                 group_id: NODE_INVALID,
                 flags: GpuCluster::FLAG_LEAF
                     | GpuCluster::FLAG_ROOT
-                    | parts_of(i).map_or(0, |(first, _)| GpuCluster::FLAG_PARTS | first << GpuCluster::PART_SHIFT),
+                    | parts_of(i).map_or(0, |(first, _)| GpuCluster::FLAG_PARTS | first << GpuCluster::PART_SHIFT)
+                    | skins.get(i).map_or(0, |_| GpuCluster::FLAG_SKINNED),
             };
             let at = hdr.cluster_offset(i as u32);
             page[at..at + 64].copy_from_slice(bytemuck::bytes_of(&rec));

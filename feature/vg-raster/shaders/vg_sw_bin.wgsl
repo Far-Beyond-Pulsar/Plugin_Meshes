@@ -51,7 +51,7 @@ fn sw_bin_main(
     workgroupBarrier();
 
     if (lid < n_verts) {
-        sh_pos[lid] = vg_screen_vertex(vg_place_vertex(ctx, cl, m, part), h, lid, size_f);
+        sh_pos[lid] = vg_screen_vertex(vg_place_vertex(ctx, cs, cl, m, part, lid), h, lid, size_f);
     }
     workgroupBarrier();
 

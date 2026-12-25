@@ -181,6 +181,7 @@ impl Resources {
             remaps: None,
             published_objects: None,
             composed_parts: None,
+            poses: None,
             classic_while_compiling: false,
             first_seeded: self.instance_count,
             instance_count_words: None,
