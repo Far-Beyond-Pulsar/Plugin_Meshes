@@ -61,6 +61,13 @@ pub static CLADE: Group = Group {
             true,
             "Draw near trees from their separate twigs and leaves, in the foliage layers that have Virtual Geometry on. Off: those layers draw their near trees as whole meshes. It does not depend on the project's Virtual Geometry mode, which is about other meshes",
         ))),
+        advanced(live(toggle(
+            "mesh_objects",
+            "Clade for Mesh Objects",
+            DETAIL,
+            false,
+            "Also draw mesh objects that have a cooked Clade (a plant source beside the mesh, or one already derived from it) twig by twig and leaf by leaf. Their shadows still come from the mesh. Off: mesh objects draw their mesh",
+        ))),
         advanced(display_pixels(following(
             near_detail(LEVEL_ERRORS),
             replaces(
@@ -208,6 +215,8 @@ pub static CLADE: Group = Group {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CladeSettings {
     pub enabled: bool,
+    /// Mesh objects with a cooked Clade are drawn as plants too.
+    pub mesh_objects: bool,
     pub tuning: Tuning,
     pub temporal: bool,
     /// How many times the thinned pieces are drawn, each keeping the matching share of its pixels
@@ -233,6 +242,7 @@ impl CladeSettings {
         let n = |key: &str| settings.number(key) as f32;
         Self {
             enabled: settings.bool("enabled"),
+            mesh_objects: settings.bool("mesh_objects"),
             tuning: Tuning {
                 pixel_error: n("level_error"),
                 solid_error_scale: n("solid_error_scale"),
@@ -297,6 +307,7 @@ mod tests {
         );
         assert!(now.enabled && !now.temporal && now.dither == 1.0 && now.force_level == 0);
         assert_eq!(now.cull, VgCullScope::Full);
+        assert!(!now.mesh_objects, "mesh objects draw their mesh by default");
         assert_eq!(now.crown.flags(), 0, "crown shading is off by default");
     }
 
