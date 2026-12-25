@@ -47,7 +47,7 @@ use std::collections::BTreeMap;
 
 use rayon::prelude::*;
 
-use helio_vg_format::{skin::Influences, VertexAttr, PAGE_BYTES};
+use helio_vg_format::{skin::Influences, VertexAttr};
 
 use crate::cluster::cluster_tris;
 use crate::deviation::{measure, Measured, Region, Surface};
@@ -55,6 +55,7 @@ use crate::math::*;
 use crate::mesh::{mark_pieces, weld, BuildError, MeshInput, Tri, VertexStore};
 use crate::pack::{write_vgeo, BuildOptions};
 use crate::partition::partition;
+use crate::room::{Footprint, Load};
 use crate::simplify::{
     simplify_group, GlobalEdges, NewAttr, NewPid, SimplifyResult,
 };
@@ -104,8 +105,6 @@ const SAMPLING_FRACTION: f32 = 0.5;
 const KEEPS_COVER: f64 = 0.98;
 /// Roots are chunked into hierarchy leaves of at most this many clusters.
 const ROOT_CHUNK: usize = 8;
-/// Upper bound on clusters per simplification group (also bounded by the page).
-const MAX_GROUP_CLUSTERS: usize = helio_vg_format::GROUP_MAX_CLUSTERS_LARGE as usize;
 
 pub struct ClusterNode {
     /// Triangles as global unified vertex ids.
@@ -317,14 +316,7 @@ pub(crate) fn build_dag_observed(
     done(Stage::Cluster);
 
     // ── levels ─────────────────────────────────────────────────────────────
-    // Largest group whose streams are guaranteed to fit one page (worst case:
-    // 128 verts/cluster, 12 B position, 3x u16 indices per triangle).
-    let group_cap = {
-        use helio_vg_format::skin::{CLUSTER_MAX_JOINTS, SKIN_STRIDE};
-        let skin = skin.map_or(0, |_| 4 + 2 * CLUSTER_MAX_JOINTS + 128 * SKIN_STRIDE);
-        let per_cluster = 64 + 128 * 12 + 128 * mesh.attribute_stride + skin + 128 * 6;
-        ((PAGE_BYTES as usize - 1024) * 9 / 10 / per_cluster).clamp(8, MAX_GROUP_CLUSTERS)
-    };
+    let footprint = Footprint::new(mesh.attribute_stride, skin.is_some(), false);
     let mut level = 0u32;
     // The first level a group did not get through.
     let mut stalled: Option<u32> = None;
@@ -336,7 +328,8 @@ pub(crate) fn build_dag_observed(
     let mut again: Option<u32> = None;
     loop {
     while cur.len() > 1 {
-        let groups = partition(&dag.vs, &cur, &dag.clusters, group_cap);
+        let loads: Vec<Load> = cur.iter().map(|&c| footprint.load_of(&dag.clusters[c as usize].tris)).collect();
+        let groups = partition(&dag.vs, &cur, &dag.clusters, &loads);
         // A group that covers everything left has no interior boundary to
         // protect.
         let whole = groups.len() == 1;

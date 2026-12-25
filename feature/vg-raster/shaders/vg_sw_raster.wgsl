@@ -1,7 +1,7 @@
 // Tier 2: compute micro-polygon rasterizer with 64-bit atomicMax.
 //
-// One workgroup (128 threads) per software-bin cluster. Phase 1: thread t < vert_count
-// decodes and projects vertex t into shared memory. Phase 2: thread t < tri_count
+// One workgroup (128 threads) per software-bin cluster. Phase 1: thread t
+// decodes and projects vertices t and t + 128 into shared memory. Phase 2: thread t < tri_count
 // rasterizes triangle t: pixel-center coverage over its (small) bbox, depth
 // tested against the Tier 1 depth, then `atomicMax` on
 // `(depth_bits << 32) | vis_id` into `sw_keys` (reversed-Z: larger = nearer, so
@@ -31,7 +31,7 @@
 // (`off` = vg_params.sw_meta_word: a standalone `SwMeta` or the cull's `state` ranges).
 @group(1) @binding(4) var<storage, read> sw_meta: array<u32>;
 
-var<workgroup> sh_pos: array<vec4<f32>, 128>;
+var<workgroup> sh_pos: array<vec4<f32>, VG_CLUSTER_MAX_VERTS>;
 
 @compute @workgroup_size(128)
 fn sw_raster_main(
@@ -61,17 +61,21 @@ fn sw_raster_main(
     }
 
     // A composed cluster's parts are placed once each (`vg_cluster_place.wgsl`).
-    let part = vg_place_part(ctx, cs, cl, lid, n_verts);
-    vg_place_claim(part, lid);
+    let verts = vg_thread_vertices(lid);
+    let part = vg_place_part(ctx, cs, cl, verts, n_verts);
+    vg_place_claim(part, verts);
     workgroupBarrier();
-    vg_place_owned(ctx, cl, m, part, lid);
+    vg_place_owned(ctx, cl, m, part, verts);
     workgroupBarrier();
 
-    if (lid < n_verts) {
-        let v = vg_screen_vertex(vg_place_vertex(ctx, cs, cl, m, part, lid), h, lid, size_f);
-        sh_pos[lid] = v;
-        if (count_tiles) {
-            vg_tc_anchor_vertex(v, true, size_f);
+    for (var i = 0u; i < 2u; i++) {
+        let v = verts[i];
+        if (v < n_verts) {
+            let p = vg_screen_vertex(vg_place_vertex(ctx, cs, cl, m, part[i], v), h, v, size_f);
+            sh_pos[v] = p;
+            if (count_tiles) {
+                vg_tc_anchor_vertex(p, true, size_f);
+            }
         }
     }
     workgroupBarrier();

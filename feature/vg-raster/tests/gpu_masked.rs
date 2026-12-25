@@ -286,8 +286,18 @@ struct Scene {
 }
 
 fn scene(flip: bool) -> Scene {
+    scene_of(grid(-1.013, -0.987, 2.0, -2.0, 4, flip))
+}
+
+/// `mesh` with every triangle's vertices its own.
+fn apart((pos, uv, tris): (Vec<[f32; 3]>, Vec<[f32; 2]>, Vec<[u8; 3]>)) -> (Vec<[f32; 3]>, Vec<[f32; 2]>, Vec<[u8; 3]>) {
+    let corners = || tris.iter().flatten().map(|&v| v as usize);
+    let own = (0..tris.len() as u8).map(|t| [3 * t, 3 * t + 1, 3 * t + 2]).collect();
+    (corners().map(|v| pos[v]).collect(), corners().map(|v| uv[v]).collect(), own)
+}
+
+fn scene_of((p, uv, t): (Vec<[f32; 3]>, Vec<[f32; 2]>, Vec<[u8; 3]>)) -> Scene {
     let mut pool = PagePool::default();
-    let (p, uv, t) = grid(-1.013, -0.987, 2.0, -2.0, 4, flip);
     pool.push_with_uvs(&p, &t, 0, 0, &uv);
     let view = Mat4::IDENTITY;
     let proj = helio_core::depth::perspective(std::f32::consts::FRAC_PI_2, 1.0, 0.1);
@@ -551,19 +561,22 @@ fn software_masked_discards_checker_holes() {
         return;
     }
     let alpha = alpha_resources(&g, true);
-    let s = scene(false);
-    let r = run(&g, &s, &alpha, true);
-    check(
-        "sw masked",
-        |x, y| r.sw_keys[(y * W + x) as usize][1] != 0,
-        false,
-        false,
-    );
-    // Nothing from Tier 1.
-    assert!(r.vis.iter().all(|v| *v == VIS_EMPTY));
-    // The surviving key carries the masked cluster's id (visible index 0).
-    let some = r.sw_keys.iter().find(|k| k[1] != 0).unwrap();
-    assert_eq!(some[0] >> 7, 0);
+    // Loose triangles: 216 vertices, more than the kernel has threads.
+    let loose = scene_of(apart(grid(-1.013, -0.987, 2.0, -2.0, 6, false)));
+    for s in [scene(false), loose] {
+        let r = run(&g, &s, &alpha, true);
+        check(
+            "sw masked",
+            |x, y| r.sw_keys[(y * W + x) as usize][1] != 0,
+            false,
+            false,
+        );
+        // Nothing from Tier 1.
+        assert!(r.vis.iter().all(|v| *v == VIS_EMPTY));
+        // The surviving key carries the masked cluster's id (visible index 0).
+        let some = r.sw_keys.iter().find(|k| k[1] != 0).unwrap();
+        assert_eq!(some[0] >> 7, 0);
+    }
 
     // Back face: single-sided drops it, two-sided keeps it.
     let back = scene(true);

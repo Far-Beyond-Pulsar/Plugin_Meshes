@@ -93,6 +93,29 @@ fn grid(x0: f32, y0: f32, size: f32, z: f32, n: usize) -> (Vec<[f32; 3]>, Vec<[u
     (pos, tris)
 }
 
+/// The mesh with its quads apart, as loose leaves are, until a cluster can name no more vertices.
+fn loose(pos: &[[f32; 3]], tris: &[[u8; 3]]) -> (Vec<[f32; 3]>, Vec<[u8; 3]>) {
+    let (mut out, mut loose) = (Vec::new(), Vec::new());
+    for quad in tris.chunks(2) {
+        let corners: std::collections::BTreeSet<u8> = quad.iter().flatten().copied().collect();
+        let apart = out.len() + corners.len() <= helio_vg_format::CLUSTER_MAX_VERTS as usize;
+        let of: std::collections::BTreeMap<u8, u8> = corners
+            .into_iter()
+            .map(|v| {
+                let p = pos[v as usize];
+                let known = if apart { None } else { out.iter().position(|q| *q == p) };
+                let at = known.unwrap_or_else(|| {
+                    out.push(p);
+                    out.len() - 1
+                });
+                (v, at as u8)
+            })
+            .collect();
+        loose.extend(quad.iter().map(|t| t.map(|v| of[&v])));
+    }
+    (out, loose)
+}
+
 fn buffer_init<T: bytemuck::Pod>(
     g: &Gpu,
     label: &str,
@@ -194,8 +217,11 @@ fn scene_of(hw_family: usize, behind: bool) -> Scene {
     // B: SW cluster, 8x8 grid (128 tris) of ~1.5 px triangles at z = -1.
     let (p, t) = grid(-0.4017, -0.3983, 0.8, -1.0, 8);
     pool.push(&p, &t, 0, 0);
-    // C: SW cluster overlapping B, farther (z = -1.5): loses where B covers.
+    // C: SW cluster overlapping B, farther (z = -1.5): loses where B covers. Its
+    // quads are apart: twice as many vertices as the kernels have threads.
     let (p, t) = grid(-0.3011, -0.2989, 1.0, -1.5, 8);
+    let (p, t) = loose(&p, &t);
+    assert!(p.len() > 250);
     pool.push(&p, &t, 0, 0);
 
     let view = Mat4::IDENTITY;

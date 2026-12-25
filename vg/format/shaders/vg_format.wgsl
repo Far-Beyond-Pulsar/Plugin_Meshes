@@ -2,7 +2,7 @@
 // a size or field-order change must be made in both (tests enforce sizes).
 
 const VG_CLUSTER_MAX_TRIS: u32 = 128u;
-const VG_CLUSTER_MAX_VERTS: u32 = 128u;
+const VG_CLUSTER_MAX_VERTS: u32 = 255u;
 const VG_VIS_TRI_BITS: u32 = 7u;
 const VG_VIS_TRI_MASK: u32 = 127u;
 const VG_VIS_CLUSTER_BITS: u32 = 25u;

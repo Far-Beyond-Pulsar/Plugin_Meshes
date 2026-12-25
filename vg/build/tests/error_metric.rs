@@ -583,13 +583,25 @@ fn stored_error_bounds_dense_deviation_on_spikes_and_noise() {
     let attrs = pos_attrs(&p);
     let dag = build_dag(&input(&p, &attrs, &idx)).unwrap();
     let tri = |t: &[u32; 3]| [0, 1, 2].map(|k| dag.vs.pos[t[k] as usize]);
-    let original = Soup::new(
-        dag.clusters
-            .iter()
-            .filter(|c| c.level == 0)
-            .flat_map(|c| c.tris.iter().map(tri))
-            .collect(),
-    );
+    let source: Vec<(&ClusterNode, [V3; 3])> =
+        dag.clusters.iter().filter(|c| c.level == 0).flat_map(|c| c.tris.iter().map(move |t| (c, tri(t)))).collect();
+    let original = Soup::new(source.iter().map(|&(_, t)| t).collect());
+    // How far `q`, on `of`'s part of the source, is from what stands for that part in the cut
+    // after `level` rounds, against the error stored there.
+    let from_its_own = |q: V3, of: &ClusterNode, level: u32| -> f32 {
+        let (mut least, mut seen) = (f32::MAX, std::collections::BTreeSet::new());
+        let mut stack = vec![of];
+        while let Some(c) = stack.pop() {
+            let group = &dag.groups[c.consumer as usize];
+            if group.level >= level {
+                let d = Soup::new(c.tris.iter().map(tri).collect()).nearest(q).0;
+                least = least.min(d / c.self_error.max(1e-12));
+            } else if seen.insert(c.consumer) {
+                stack.extend(group.produced.iter().map(|&p| &dag.clusters[p as usize]));
+            }
+        }
+        least
+    };
     let top = dag.clusters.iter().map(|c| c.level).max().unwrap();
     let mut worst = (0.0f32, 0u32);
     for level in 1..=top {
@@ -618,11 +630,15 @@ fn stored_error_bounds_dense_deviation_on_spikes_and_noise() {
                 }
             }
         }
-        // Original -> simplified, charged to the cluster it lands on.
-        for t in original.tris.iter() {
+        // Original -> simplified, charged to the cluster it lands on. Past that one's error it
+        // may have landed on a neighbour of what stands for it.
+        for (of, t) in &source {
             for q in dense_samples(t, 4) {
                 let (d, ti) = surface.nearest(q);
-                let r = d / cut[owner[ti as usize]].self_error.max(1e-12);
+                let mut r = d / cut[owner[ti as usize]].self_error.max(1e-12);
+                if r > 1.0 {
+                    r = from_its_own(q, of, level);
+                }
                 if r > worst.0 {
                     worst = (r, level);
                 }

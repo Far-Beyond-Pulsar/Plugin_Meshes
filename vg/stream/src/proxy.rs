@@ -260,7 +260,7 @@ pub fn build_proxy(
             // Shared vertices decode bit-identically across clusters
             // (asset-global lattice); a seam's two sides differ in what they
             // carry and stay apart.
-            let mut map = [0u32; 128];
+            let mut map = [0u32; CLUSTER_MAX_VERTS as usize];
             for (v, (p, q)) in d.positions.iter().zip(&d.lattice).enumerate() {
                 let record = d.records.get(v).copied().unwrap_or_default();
                 let next = positions.len() as u32;

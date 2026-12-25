@@ -82,6 +82,13 @@ fn two_parts(y0: f32, n: usize, right: u8) -> (Vec<[f32; 3]>, Vec<[u8; 3]>, Vec<
     (pos, tris, parts)
 }
 
+/// `mesh` with every triangle's vertices its own.
+fn apart((pos, tris, parts): (Vec<[f32; 3]>, Vec<[u8; 3]>, Vec<u8>)) -> (Vec<[f32; 3]>, Vec<[u8; 3]>, Vec<u8>) {
+    let corners = || tris.iter().flatten().map(|&v| v as usize);
+    let own = (0..tris.len() as u8).map(|t| [3 * t, 3 * t + 1, 3 * t + 2]).collect();
+    (corners().map(|v| pos[v]).collect(), own, corners().map(|v| parts[v]).collect())
+}
+
 fn buffer_init<T: bytemuck::Pod>(g: &Gpu, label: &str, data: &[T], usage: wgpu::BufferUsages) -> wgpu::Buffer {
     g.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents: bytemuck::cast_slice(data), usage })
 }
@@ -184,11 +191,11 @@ impl Drawn {
 
 fn draw(g: &Gpu, setup: Setup) -> Drawn {
     let mut pool = PagePool::default();
-    // Cluster 0: two 4x4 grids (64 triangles), the hardware raster; cluster 1: two 2x2 grids,
-    // the software raster. Both bundle part rows 0 (left) and setup.right (right).
+    // Cluster 0: two 4x4 grids (64 triangles), the hardware raster; cluster 1: two 4x4 grids
+    // of loose triangles, 192 vertices, the software raster. Both bundle part rows 0 (left) and setup.right (right).
     let (p, t, parts) = two_parts(0.1, 4, setup.right);
     pool.push_with_parts(&p, &t, 0, 0, 0, &parts);
-    let (p, t, parts) = two_parts(-0.8, 2, setup.right);
+    let (p, t, parts) = apart(two_parts(-0.8, 4, setup.right));
     pool.push_with_parts(&p, &t, 0, 0, 0, &parts);
     let built = pool.build();
 

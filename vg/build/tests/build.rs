@@ -505,7 +505,7 @@ fn round_trip() {
         let page = r.page(p).unwrap();
         for (i, c) in page.clusters().unwrap().into_iter().enumerate() {
             seen_clusters += 1;
-            assert!(c.tri_count() > 0 && c.tri_count() <= 128 && c.vert_count() <= 128);
+            assert!(c.tri_count() > 0 && c.tri_count() <= 128 && c.vert_count() <= CLUSTER_MAX_VERTS);
             assert!(c.parent_error >= c.self_error);
             let d = page.decode_cluster(i as u32).unwrap();
             assert_eq!(d.tris.len(), c.tri_count() as usize);

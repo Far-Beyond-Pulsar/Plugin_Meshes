@@ -41,10 +41,10 @@ use crate::thin::{regain, thin, Candidate};
 use crate::widen::Piece;
 
 /// A connected piece of the source with at most this many triangles is small:
-/// the triangles of the smallest group the partitioner typically forms (a third
-/// under its target), so it usually lies inside one group.
+/// the triangles of the smallest group the partitioner typically forms of loose
+/// pieces (a third under its target), so it usually lies inside one group.
 pub const SMALL_MAX_TRIS: usize =
-    crate::partition::TARGET_GROUP * 3 / 4 * helio_vg_format::CLUSTER_MAX_TRIS as usize;
+    crate::partition::SMALLEST_GROUP * 3 / 4 * helio_vg_format::CLUSTER_MAX_TRIS as usize;
 /// Attribute record of a [`NewVertex`].
 #[derive(Clone, Copy, Debug)]
 pub enum NewAttr {

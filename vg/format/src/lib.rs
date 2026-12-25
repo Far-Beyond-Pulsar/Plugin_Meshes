@@ -11,7 +11,9 @@ use bytemuck::{Pod, Zeroable};
 pub const WGSL: &str = include_str!("../shaders/vg_format.wgsl");
 
 pub const CLUSTER_MAX_TRIS: u32 = 128;
-pub const CLUSTER_MAX_VERTS: u32 = 128;
+/// As many as a corner's byte and the count's names. Loose leaves have two vertices or more a
+/// triangle, so a limit of one a triangle cuts their clusters off half full.
+pub const CLUSTER_MAX_VERTS: u32 = 255;
 pub const CLUSTER_MIN_TRIS: u32 = 32;
 /// Default of the overdraw valve's limit: triangles per covered pixel one
 /// 16x16 screen tile may hold before the clusters over it are coarsened.
@@ -355,7 +357,8 @@ pub const PAGE_MAGIC: [u8; 4] = *b"VGPG";
 /// 7: a box of what is below each child of a hierarchy node ([`GpuNodeBox`]).
 /// 8: pages are stored coded (`helio-vg-codec`), found through the page directory;
 ///    a group says when all of its clusters are too coarse ([`GpuGroupRef::min_self_error`]).
-pub const FORMAT_VERSION: u32 = 8;
+/// 9: a cluster has up to [`CLUSTER_MAX_VERTS`] vertices, not one a triangle at most.
+pub const FORMAT_VERSION: u32 = 9;
 
 // ── Cluster ─────────────────────────────────────────────────────────────────
 

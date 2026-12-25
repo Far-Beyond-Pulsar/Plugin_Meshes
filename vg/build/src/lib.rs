@@ -32,6 +32,7 @@ mod parts;
 mod part_chains;
 mod partition;
 mod reader;
+mod room;
 mod charts;
 mod explain;
 mod simplify;
@@ -76,7 +77,8 @@ pub use helio_vg_format::skin::Influences;
 /// Revision 19 is that with plants' middle levels (`thin`) and the cover of thin shapes kept.
 /// Revision 20 leaves out triangles that fell onto an edge, which kept what is around them
 /// from being simplified.
-pub const COOK_REVISION: u32 = 20;
+/// Revision 21 fills the clusters of loose pieces and sizes groups by what clusters share.
+pub const COOK_REVISION: u32 = 21;
 
 pub fn is_current_cook(header: &helio_vg_format::VgeoHeader) -> bool {
     header.asset.flags >> 16 == COOK_REVISION

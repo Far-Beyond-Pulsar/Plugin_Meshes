@@ -692,7 +692,7 @@ mod tests {
         let plant = helio_clade_build::cook::cook_asset(&src, 3);
         let (composed, _) = cook(&plant).expect("cooks");
         let asset = &composed.prototypes[0];
-        // (error, first row, the rows its vertices name) of every cluster with a row of its own.
+        // (its parent's error, first row, the rows its vertices name) of every cluster with a row of its own.
         let reader = helio_vg_build::VgeoReader::parse(&asset.vgeo).expect("parses");
         let mut clusters: Vec<(f32, ComposedPart, Vec<ComposedPart>)> = Vec::new();
         for page in 0..reader.page_dir.len() as u32 {
@@ -703,11 +703,11 @@ mod tests {
                 let named: std::collections::BTreeSet<u8> = view.vertex_parts(i).expect("parts").into_iter().collect();
                 if asset.parts[first].is_cluster() {
                     assert!(!named.contains(&0), "no vertex names the cluster's own row");
-                    clusters.push((cluster.self_error, asset.parts[first], named.iter().map(|&k| asset.parts[first + usize::from(k)]).collect()));
+                    clusters.push((cluster.parent_error, asset.parts[first], named.iter().map(|&k| asset.parts[first + usize::from(k)]).collect()));
                 }
             }
         }
-        // What draws the leaves from far away: the packs, all of one error (the leaves are alike).
+        // What draws the leaves from far away: no more leaves replace it.
         let largest = clusters.iter().map(|c| c.0).fold(0.0, f32::max);
         let coarsest: Vec<_> = clusters.iter().filter(|c| c.0 == largest).collect();
         let leaves: usize = coarsest.iter().map(|c| c.2.len()).sum();
