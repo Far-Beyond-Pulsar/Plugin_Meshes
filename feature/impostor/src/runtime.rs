@@ -80,6 +80,8 @@ struct State {
     count_pixels: bool,
     traced_shadows: bool,
     traced_in_captures: bool,
+    /// The coarse sun map's side (texels) and reach (m); `None`: no map.
+    fog_shadows: Option<(u32, f32)>,
     traced_rate: u32,
     /// The first sun cascade the traced casters leave.
     traced_first_cascade: u32,
@@ -237,6 +239,16 @@ impl ImpostorRuntime {
 
     pub fn set_traced_in_captures(&self, traced: bool) {
         self.state().traced_in_captures = traced;
+    }
+
+    /// The coarse sun map fog reads the traced casters from
+    /// (`impostors.fog_shadows`): its side in texels and its reach (m).
+    pub fn fog_shadows(&self) -> Option<(u32, f32)> {
+        self.state().fog_shadows
+    }
+
+    pub fn set_fog_shadows(&self, map: Option<(u32, f32)>) {
+        self.state().fog_shadows = map;
     }
 
     /// Pixels of a 2x2 per traced ray: 1 or 4 (a side of 1 or 2).

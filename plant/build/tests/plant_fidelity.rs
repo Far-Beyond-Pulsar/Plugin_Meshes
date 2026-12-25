@@ -449,6 +449,7 @@ impl M2Config {
             twig_cap: self.cap.unwrap_or(cooked.twig_cap),
             part_px: self.part.unwrap_or(cooked.part_px),
             twig_px: cooked.twig_px,
+            max_boost: cooked.max_boost,
         }
     }
 }
@@ -518,6 +519,36 @@ fn cook_options() -> helio_clade_build::cook::CookOptions {
     }
 }
 
+/// The plant's edit layer as the editor saves and the cook reads it: `<name>.plantedit` beside the
+/// source, the default (no change) when there is none. An unreadable layer stops the study.
+fn edit_layer(source: &Path) -> helio_clade_build::layer::Layer {
+    use helio_clade_build::layer;
+    let path = source.with_extension(layer::EXTENSION);
+    match std::fs::read(&path) {
+        Ok(bytes) => layer::decode(&bytes).unwrap_or_else(|e| panic!("{}: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
+        Err(e) => panic!("{}: {e}", path.display()),
+    }
+}
+
+/// The M2 study gates what was saved: the layer beside a source is read, and only there.
+#[test]
+fn the_budget_study_reads_the_edit_layer_beside_the_source() {
+    use helio_clade_build::layer::{encode, Layer, Overrides};
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let source = dir.join("layered.plantsrc");
+    let layer = Layer {
+        overrides: Overrides {
+            twig_px: Some(0.75),
+            ..Overrides::NONE
+        },
+        ..Layer::default()
+    };
+    std::fs::write(dir.join("layered.plantedit"), encode(&layer).unwrap()).unwrap();
+    assert_eq!(edit_layer(&source), layer);
+    assert_eq!(edit_layer(&dir.join("no_layer.plantsrc")), Layer::default());
+}
+
 /// The M2 budget study (`.agents/CLADE_PLAN.md`, "As built", M2): the cook's level chains with
 /// bark split into its pieces (`CLADE_SPLIT`, default 1), each configuration of
 /// `CLADE_CONFIGS` against the full plant at the plan's 48 cameras, judged on the picture the
@@ -525,10 +556,18 @@ fn cook_options() -> helio_clade_build::cook::CookOptions {
 /// every frame), with the quarter-pixel floor per camera, triangles drawn (mean over the frames),
 /// and the flicker of a moving view (a running mean of [`MOVING_HISTORY_SAMPLES`] samples) against
 /// the full plant's own (the jitter's).
+///
+/// A source's `.plantedit` layer is applied as the editor applies it: placement edits and material
+/// roles to the source (the full plant too), its overrides over the cook's choice, its level bias
+/// over `pe`. `CLADE_CONFIGS` keys win over it. The twig width override multiplies the setting, so
+/// it acts only with `twig` above 0 (the setting's default is 1).
 #[test]
 #[ignore = "reads plants outside the repository: CLADE_SOURCES"]
 fn m2_budget_study() {
-    use helio_clade_build::cook::{apply, choose_at, cook_asset_with, cook_with, from_asset, roles, split_pieces, triangles_by_role, Role};
+    use helio_clade_build::cook::{
+        apply, choose_at, cook_layered, cook_with, from_asset, roles, split_pieces,
+        triangles_by_role, Role,
+    };
     use helio_clade_build::source::{plant, Shape};
     use rayon::prelude::*;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -545,20 +584,36 @@ fn m2_budget_study() {
     }
     for item in list.split(';').filter(|s| !s.is_empty()) {
         let (name, path) = item.split_once('|').unwrap();
-        let (src, mats, foliage) = load_source(Path::new(path));
-        let full = plant(&src, Shape::Pieces, mats);
+        let (src, mats, _) = load_source(Path::new(path));
+        let layer = edit_layer(Path::new(path));
+        let edited = layer.apply_to_source(&src);
+        let foliage: Vec<bool> = edited
+            .source
+            .materials
+            .iter()
+            .map(|m| m.role == helio_clade_format::source::MaterialRole::Foliage)
+            .collect();
+        if layer != Default::default() {
+            println!("M2 {name}: .plantedit {:?}; {} edits ({} orphaned), {} material overrides ({} unknown)", layer.overrides, layer.edits.len(), edited.orphans.len(), layer.materials.len(), edited.unknown_materials.len());
+        }
+        let full = plant(&edited.source, Shape::Pieces, mats);
+        let bias = layer.overrides.level_bias;
         let started = std::time::Instant::now();
         // Through the cooked file (the `.clade` the editor prepares), unless splitting is off.
         let opts = cook_options();
         let (pieces, cooked) = if split {
             let bytes = std::fs::read(path).unwrap();
-            let encoded = cook_asset_with(&src, helio_clade_format::fnv1a64(&bytes), &opts).encode().unwrap();
+            let encoded = cook_layered(&src, helio_clade_format::fnv1a64(&bytes), &layer, &opts)
+                .0
+                .encode()
+                .unwrap();
             println!("M2 {name}: .clade {:.2} MB", encoded.len() as f64 / 1e6);
             let asset = helio_clade_format::cooked::Clade::decode(&encoded).unwrap();
             from_asset(&asset, full.materials.clone())
         } else {
             let pieces = split_pieces(&full, &foliage);
-            let cooked = cook_with(&pieces, &foliage, &opts);
+            let mut cooked = cook_with(&pieces, &foliage, &opts);
+            cooked.plant = layer.overrides.apply(cooked.plant);
             (pieces, cooked)
         };
         let stored = |f: &dyn Fn(&helio_clade_build::cook::PieceShape) -> bool| -> (usize, usize) {
@@ -594,7 +649,17 @@ fn m2_budget_study() {
                         let (solid, leaf, tube, seen) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
                         let draw = |f: u32| {
                             let ex = cfg.plant(cooked.plant);
-                            let mut chosen = choose_at(&pieces, &cooked, &only, &cam, res.height, cfg.pe, &cfg.thin, cfg.temporal.then_some(f), ex);
+                            let mut chosen = choose_at(
+                                &pieces,
+                                &cooked,
+                                &only,
+                                &cam,
+                                res.height,
+                                cfg.pe * bias,
+                                &cfg.thin,
+                                cfg.temporal.then_some(f),
+                                ex,
+                            );
                             if cfg.levels != 0 {
                                 for (p, c) in pieces.placements.iter().zip(chosen.iter_mut()) {
                                     let leafy = only[p.proto as usize] != Role::Solid;
@@ -652,7 +717,7 @@ fn m2_budget_study() {
                 let cam = camera_for(c, r, v.diameter_share, v.yaw, v.pitch, res.fov_y);
                 let truth = res.render(&full, &cam, &light);
                 for cfg in &configs {
-                    let t = res.render_temporal(&|f| apply(&pieces, &cooked, &choose_at(&pieces, &cooked, &only, &cam, res.height, cfg.pe, &cfg.thin, cfg.temporal.then_some(f), cfg.plant(cooked.plant))), &cam, &light);
+                    let t = res.render_temporal(&|f| apply(&pieces, &cooked, &choose_at(&pieces, &cooked, &only, &cam, res.height, cfg.pe * bias, &cfg.thin, cfg.temporal.then_some(f), cfg.plant(cooked.plant))), &cam, &light);
                     sheet(&t.resolved, &truth, &o.join(format!("{name}_{:.0}pct_{}-full-diffx4.png", dist * 100.0, cfg.name)));
                 }
             }

@@ -3,8 +3,8 @@
 //! `gpu_cull.rs` (`hysteresis_keeps_the_cut_still_under_jitter_and_releases_it_outside_the_band`).
 
 use bytemuck::Zeroable;
-use helio_pass_vg_cull::reference::{cut_draws_held, instance_project, RefInstance, RefView};
-use helio_pass_vg_cull::INF_ERROR;
+use helio_pass_vg_cull::reference::{cut_draws_held_by, instance_project, RefInstance, RefView};
+use helio_pass_vg_cull::{INF_ERROR, TAU_HYST};
 use helio_vg_format::{GpuCluster, GpuVgInstance};
 
 const TAU: f32 = 1.0;
@@ -18,7 +18,7 @@ fn view(away: f32) -> RefView {
 
 /// How often the level changes over `frames` as the distance alternates 5% either side of `AT`,
 /// starting `first` of it. `memory`: whether last frame's refinement is handed to the cut.
-fn level_changes(first: f32, frames: u32, memory: bool) -> u32 {
+fn level_changes(first: f32, frames: u32, memory: bool, hysteresis: f32) -> u32 {
     let mut inst = GpuVgInstance::zeroed();
     inst.lod_error_scale = 1.0;
     let inst = RefInstance::translated_scaled([0.0; 3], 1.0, inst);
@@ -35,7 +35,7 @@ fn level_changes(first: f32, frames: u32, memory: bool) -> u32 {
     for frame in 0..frames {
         let v = view(AT * if frame % 2 == 0 { first } else { 2.0 - first });
         let was = held;
-        let draws = |c: &GpuCluster| cut_draws_held(&v, TAU, &inst, c, true, &|_, _| memory && was);
+        let draws = |c: &GpuCluster| cut_draws_held_by(&v, TAU, hysteresis, &inst, c, true, &|_, _| memory && was);
         let (near, far) = (draws(&fine), draws(&coarse));
         assert!(near != far, "exactly one of the two levels is drawn");
         if level.is_some_and(|last| last != near) {
@@ -49,8 +49,14 @@ fn level_changes(first: f32, frames: u32, memory: bool) -> u32 {
 
 #[test]
 fn a_distance_wavering_about_a_level_change_changes_level_at_most_once() {
-    assert_eq!(level_changes(0.95, 32, true), 0, "refined first: held refined");
-    assert_eq!(level_changes(1.05, 32, true), 1, "coarse first: refines once and stays");
+    assert_eq!(level_changes(0.95, 32, true, TAU_HYST), 0, "refined first: held refined");
+    assert_eq!(level_changes(1.05, 32, true, TAU_HYST), 1, "coarse first: refines once and stays");
     // Without the memory the same camera changes level every frame.
-    assert_eq!(level_changes(0.95, 32, false), 31);
+    assert_eq!(level_changes(0.95, 32, false, TAU_HYST), 31);
+}
+
+/// The setting at 0 is the cut without memory, whatever was drawn last frame.
+#[test]
+fn no_hysteresis_makes_the_level_a_function_of_the_view() {
+    assert_eq!(level_changes(0.95, 32, true, 0.0), 31);
 }
