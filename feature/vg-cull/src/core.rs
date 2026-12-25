@@ -269,6 +269,10 @@ pub struct VgCullConfig {
     /// When a ready impostor takes an instance over, which this cull then
     /// skips: only on a view whose graph draws the impostors.
     pub impostor_switch: helio_mesh_api::ImpostorSwitch,
+    /// The share of the display's resolution the frame renders at
+    /// (`PrepareContext::render_scale`), which sizes on the display are
+    /// converted with.
+    pub render_scale: f32,
     /// Screen-space error threshold in pixels.
     pub tau_px: f32,
     /// A cluster none of whose triangle edges is longer than this on screen, in pixels, takes the
@@ -366,6 +370,7 @@ impl Default for VgCullConfig {
     fn default() -> Self {
         Self {
             impostor_switch: Default::default(),
+            render_scale: 1.0,
             tau_px: 1.0,
             sw_edge_px: 4.0,
             sw_edge_masked_px: 4.0,
@@ -1648,7 +1653,7 @@ impl VgCullCore {
             tiles_x: b.tiles[0],
             tiles_y: b.tiles[1],
             tile_base: b.tile_base(),
-            impostor_switch: self.config.impostor_switch.pixels,
+            impostor_switch: self.config.impostor_switch.size.at(self.config.render_scale),
             budget_scale: self.budget_scale,
             min_instance_px: if self.config.min_instance_px.is_finite() {
                 self.config.min_instance_px.max(0.0)

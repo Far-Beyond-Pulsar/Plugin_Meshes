@@ -268,6 +268,7 @@ fn covered_by(g: &Gpu, tier: Tier, composed: bool, texture_data: bool, masked: b
     let mut targets = VgTargets::new(&g.device, W, H, &raster);
     let inputs = VgRasterInputs {
         frame: 0,
+        render_scale: 1.0,
         camera: &camera,
         view_index: 0,
         pages: &pages,

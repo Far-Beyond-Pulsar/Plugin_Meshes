@@ -510,6 +510,8 @@ pub fn derive_failure(name: &str) -> Option<String> {
 
 #[cfg(feature = "prepare")]
 pub use deriving::{derive, derive_and_store, MeshData};
+#[cfg(feature = "prepare")]
+pub(crate) use deriving::{is_foliage, source_vertex};
 
 /// Deriving a source: the editor's and the packager's side, on the preparation thread.
 #[cfg(feature = "prepare")]
@@ -543,6 +545,17 @@ mod deriving {
         triangle_material: Vec<u32>,
     }
 
+    /// Whether a material is a leaf's: cut out, or seen from both sides.
+    pub(crate) fn is_foliage(alpha_cutoff: Option<f32>, two_sided: bool) -> bool {
+        alpha_cutoff.is_some() || two_sided
+    }
+
+    /// A mesh file's vertex as a plant source's: the normal as the builder's attribute record holds it.
+    pub(crate) fn source_vertex(v: &PackedVertex) -> SourceVertex {
+        let record = helio_vg_format::attr_record(v.normal, v.tangent, v.bitangent_sign(), v.tex_coords0, v.lightmap_uv());
+        SourceVertex { position: v.position, normal: helio_vg_format::VertexAttr::decode(&record).map_or([0.0; 3], |a| a.normal), uv: v.tex_coords0 }
+    }
+
     /// Which source material each triangle of the mesh has, and the materials: one a mesh section, in order (a
     /// mesh without sections: one); a section is foliage when its imported surface is cut out or seen from both
     /// sides. `surfaces`: each slot's ([`surfaces`]).
@@ -557,7 +570,7 @@ mod deriving {
             let (slot, drawn) = (data.slots.get(slot), surfaces.get(slot).cloned().unwrap_or_default());
             let surface = slot.map(|s| s.surface.clone()).unwrap_or_default();
             let alpha_cutoff = drawn.alpha_cutoff.or(surface.alpha_cutoff);
-            let foliage = alpha_cutoff.is_some() || surface.double_sided;
+            let foliage = is_foliage(alpha_cutoff, surface.double_sided);
             SourceMaterial {
                 name: slot.map(|s| s.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| format!("section {section}")),
                 role: if foliage { MaterialRole::Foliage } else { MaterialRole::Solid },
@@ -593,12 +606,7 @@ mod deriving {
             prototypes: grouped.protos,
             remainder: grouped.remainder,
         };
-        let vertices: Vec<SourceVertex> = data
-            .vertices
-            .iter()
-            .zip(attributes.chunks_exact(stride))
-            .map(|(v, record)| SourceVertex { position: v.position, normal: helio_vg_format::VertexAttr::decode(record).map_or([0.0; 3], |a| a.normal), uv: v.tex_coords0 })
-            .collect();
+        let vertices: Vec<SourceVertex> = data.vertices.iter().map(source_vertex).collect();
         let triangles: Vec<[u32; 3]> = indices.chunks_exact(3).map(|t| [t[0], t[1], t[2]]).collect();
         let flat = FlatMesh { vertices: &vertices, triangles: &triangles, triangle_material: &triangle_material };
         let (source, stats) = from_mesh::source_from_mesh(&flat, materials, &grouping).map_err(|e| e.to_string())?;

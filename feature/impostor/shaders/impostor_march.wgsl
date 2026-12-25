@@ -51,12 +51,12 @@ fn impostor_content_range(frame: ImpostorFrame, range: vec2<f32>) -> vec2<f32> {
 const IMPOSTOR_MAX_TEXELS: u32 = 192u;
 // How many of the three views around a ray it may go through.
 override IMPOSTOR_VIEWS: u32 = 3u;
-// Plants narrower on screen than this many pixels take the first view only
+// Plants narrower than this many display pixels take the first view only
 // (`impostors.small_plant_size`); 0: none do.
-override IMPOSTOR_SMALL_PIXELS: f32 = 0.0;
+override IMPOSTOR_SMALL_SIZE: f32 = 0.0;
 // Plants narrower than this take one coverage sample on the view's mid plane
 // (`impostors.flat_below_size`); 0: none do.
-override IMPOSTOR_FLAT_PIXELS: f32 = 0.0;
+override IMPOSTOR_FLAT_SIZE: f32 = 0.0;
 // One view a plant instead of one drawn per pixel
 // (`impostors.coherent_view_pick`).
 override IMPOSTOR_COHERENT_VIEW: bool = false;

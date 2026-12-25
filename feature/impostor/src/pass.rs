@@ -305,7 +305,7 @@ pub(crate) fn cull_uniforms(
     CullUniforms {
         frustum_planes: helio_core::depth::frustum_planes(ctx.camera_data.view_proj),
         view_height: ctx.height as f32,
-        switch_pixels: switch.pixels,
+        switch_pixels: switch.size.at(ctx.render_scale()),
         slot_count: slots,
         dissolve_band: switch.dissolve_band,
     }
@@ -338,10 +338,11 @@ pub(crate) struct Globals {
     screen: [f32; 2],
     frame: u32,
     drawn_normals: u32,
-    /// `ImpostorSwitch::pixels` and `dissolve_band`: what the drawer dissolves with.
+    /// `ImpostorSwitch`: its size in the frame's pixels and `dissolve_band`, what the drawer dissolves with.
     switch_pixels: f32,
     dissolve_band: f32,
-    _pad: [u32; 2],
+    render_scale: f32,
+    _pad: u32,
 }
 
 impl Globals {
@@ -355,9 +356,10 @@ impl Globals {
             screen: [ctx.width as f32, ctx.height as f32],
             frame: ctx.frame_num as u32,
             drawn_normals: u32::from(runtime.drawn_leaf_normals()),
-            switch_pixels: switch.pixels,
+            switch_pixels: switch.size.at(ctx.render_scale()),
             dissolve_band: switch.dissolve_band,
-            _pad: [0; 2],
+            render_scale: ctx.render_scale(),
+            _pad: 0,
         }
     }
 }
@@ -627,7 +629,7 @@ impl RenderPass for ImpostorCullPass {
         // A few slices a frame, not a whole atlas in one write.
         draws.upload(ctx.queue, &self.runtime, ctx.delta_time);
         let batch = ctx.ports.try_value(self.ports.batch);
-        let used = self.switch.pixels > 0.0 && draws.atlases.iter().any(Option::is_some);
+        let used = self.switch.size.0 > 0.0 && draws.atlases.iter().any(Option::is_some);
         draws.slots = 0;
         let Some(batch) = batch.filter(|_| used) else {
             return Ok(());
@@ -1047,7 +1049,7 @@ impl RenderPass for ImpostorGBufferPass {
             let near_hull = self.near_hull.is_some();
             let params = DrawDebug {
                 view: self.mode,
-                switch_pixels: self.switch.pixels,
+                switch_pixels: self.switch.size.at(ctx.render_scale()),
                 instances: self
                     .stats
                     .latest()

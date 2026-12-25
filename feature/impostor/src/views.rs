@@ -1287,9 +1287,9 @@ impl RenderPass for ImpostorDebugPass {
                 .map_or_else(Default::default, |drawer| drawer.slots(&mut self.texels));
             let params = BoxParams {
                 view: self.mode,
-                view_height: ctx.height as f32,
-                switch_pixels: state.switch_pixels,
-                slots: if state.switch_pixels > 0.0 {
+                view_height: ctx.display[1] as f32,
+                switch_pixels: state.switch_size.0,
+                slots: if state.switch_size.0 > 0.0 {
                     self.texels.len() as u32
                 } else {
                     0

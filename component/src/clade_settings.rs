@@ -244,14 +244,14 @@ impl CladeSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use helio_settings::{Applies, Value};
+    use helio_settings::{upscale::TsrQuality, Applies, Value};
 
     /// At the render scale the tuning was measured at, a project without keys draws what it did when
     /// these sizes were in render pixels, to a few percent. (Sizes on the display stay as they are when
     /// the default scale moves.)
     #[test]
     fn the_defaults_are_the_measured_tuning_at_the_scale_it_was_measured_at() {
-        let now = CladeSettings::default().at_scale(helio_settings::upscale::QUALITY);
+        let now = CladeSettings::default().at_scale(TsrQuality::Quality.render_scale());
         let near = |a: f32, b: f32| assert!((a / b - 1.0).abs() < 0.03, "{a} for {b}");
         let t = Tuning::DEFAULT;
         near(now.tuning.pixel_error, t.pixel_error);

@@ -399,6 +399,16 @@ mod tests {
         }
     }
 
+    /// Portals do not draw composed plants (Plugin_Meshes#54; Pulsar-Native's
+    /// `.agents/CLADE_PLAN.md`, "Portals (not built)"): composed instances are published rows
+    /// with composed parts, and the run drawn through chains binds neither.
+    #[test]
+    fn composed_instances_are_not_drawn_through_portals() {
+        assert!(VgRun::SECONDARY.chained() && VgRun::SECONDARY.published().is_none());
+        assert!(keys(&VgRun::SECONDARY).iter().all(|key| !key.contains("composed")));
+        assert!(keys(&VgRun::DIRECT).iter().any(|key| key.contains("composed")));
+    }
+
     #[test]
     fn only_the_frame_s_run_draws_the_published_rows() {
         assert!(!VgRun::DIRECT.registry() && !VgRun::DIRECT.chained() && VgRun::DIRECT.published().is_some());
