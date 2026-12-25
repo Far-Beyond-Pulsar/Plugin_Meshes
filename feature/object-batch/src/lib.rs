@@ -53,6 +53,9 @@ struct BatchUniforms {
     max_objects: u32,
     max_groups: u32,
     max_ranges: u32,
+    /// The world origin of the last gather from this one's: carries the
+    /// transforms `prev_rows` holds into this frame's space.
+    origin_from: [f32; 4],
 }
 
 #[repr(C)]
@@ -554,6 +557,9 @@ pub struct ObjectBatchPass {
     settled: bool,
     /// Decided in `prepare`, consumed by `execute`.
     skip_this_frame: bool,
+    /// The world origin of the last recorded run, which `prev_rows` is
+    /// relative to.
+    gathered_origin: glam::DVec3,
     /// The scene join's structure marker (`(epoch, content_generation)`)
     /// the last recorded run saw. While it is unchanged the sort, the
     /// grouping and the draw tables stand, and a change in the object rows
@@ -647,6 +653,7 @@ impl ObjectBatchPass {
                     bgl_entry_storage(5, cs, false),
                     bgl_entry_storage(6, cs, false),
                     bgl_entry_storage(7, cs, true),
+                    bgl_entry_uniform(8, cs),
                 ],
             }),
             moved: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -942,6 +949,7 @@ impl ObjectBatchPass {
             last_inputs: None,
             settled: false,
             skip_this_frame: false,
+            gathered_origin: glam::DVec3::ZERO,
             last_structure: None,
             transform_only: false,
             use_moved: false,
@@ -1064,6 +1072,7 @@ impl ObjectBatchPass {
                 bg_entry(5, &s.prev_rows),
                 bg_entry(6, &s.sorted_position),
                 bg_entry(7, &self.suppress_buf),
+                bg_entry(8, &self.batch_uniform),
             ],
         }));
 
@@ -1550,6 +1559,7 @@ impl ObjectBatchPass {
                 max_objects: self.scratch_capacity,
                 max_groups: self.scratch_capacity,
                 max_ranges: self.scratch_capacity,
+                origin_from: [0.0; 4],
             }),
         );
         // `RangeBlockUniform` reuses `dispatch_args_groups[0]` directly (the
@@ -1763,6 +1773,13 @@ impl ObjectBatchPass {
         if !self.skip_this_frame && self.transform_only {
             self.winding.placements_recorded();
         }
+        // Rows are gathered relative to the frame's origin, so what the last
+        // gather kept of them is moved along when the origin has moved since.
+        let origin_from = if self.skip_this_frame {
+            glam::DVec3::ZERO
+        } else {
+            std::mem::replace(&mut self.gathered_origin, ctx.world_origin) - ctx.world_origin
+        };
         ctx.write_buffer(
             &self.batch_uniform,
             0,
@@ -1771,6 +1788,7 @@ impl ObjectBatchPass {
                 max_objects: self.scratch_capacity,
                 max_groups: self.scratch_capacity,
                 max_ranges: self.scratch_capacity,
+                origin_from: origin_from.as_vec3().extend(0.0).to_array(),
             }),
         );
 
