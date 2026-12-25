@@ -352,6 +352,9 @@ impl RenderHostPart for MeshesHostPart {
             .unwrap_or_else(vg_settings)
             .sanitized();
         let clade = clade_settings().at_scale(self.render_scale);
+        self.owned_geometry
+            .link()
+            .set_clade_geometry_shadows(clade.geometry_shadows);
         let mirror = {
             let scene = {
                 profiling::profile_scope!("meshes: scene read lock");
