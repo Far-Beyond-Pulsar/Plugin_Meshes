@@ -15,7 +15,8 @@
 // VG_TRI_OVERSIZE; it is counted and not drawn).
 //
 // Per pixel an integer triangle steps its edge values by constants
-// (`vg_int_walk_begin`), and the tile counters are summed in workgroup memory
+// (`vg_int_walk_begin`) over the span of each row it can cover
+// (`vg_int_walk_span`), and the tile counters are summed in workgroup memory
 // (`vg_tile_count.wgsl`): see .agents/CLADE_PERF_PLAN.md, "As built, raster perf".
 //
 // Requires vg_format.wgsl, vg_bindings.wgsl, vg_decode.wgsl, vg_raster_common.wgsl,
@@ -136,7 +137,11 @@ fn sw_raster_main(
             for (var y = s.py0; y <= s.py1; y++) {
                 let row_e = walk.e + walk.dy * (y - s.py0);
                 let ty = u32(y) >> 4u;
-                for (var x = s.px0; x <= s.px1; x++) {
+                var span = vec2<i32>(s.px0, s.px1);
+                if (is_int) {
+                    span = vg_int_walk_span(s, walk, row_e);
+                }
+                for (var x = span.x; x <= span.y; x++) {
                     var d: f32;
                     if (is_int) {
                         d = vg_int_walk_cover(s, walk, row_e + walk.dx * (x - s.px0)).w;
