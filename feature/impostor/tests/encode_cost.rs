@@ -12,7 +12,7 @@ const RUNS: usize = 20;
 
 #[test]
 fn recording_a_draw_per_band_and_slot_costs_more_than_one_per_slot() {
-    let instance = wgpu::Instance::default();
+    let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::LowPower,
         force_fallback_adapter: true,
@@ -27,7 +27,11 @@ fn recording_a_draw_per_band_and_slot_costs_more_than_one_per_slot() {
         }))
         .ok()
     }) else {
-        eprintln!("skipped: no software adapter");
+        // Straight to stderr: the harness keeps `eprintln!` of a passing test back.
+        let _ = std::io::Write::write_all(
+            &mut std::io::stderr(),
+            b"SKIPPED, not verified: no software adapter\n",
+        );
         return;
     };
     let visibility = wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT;
