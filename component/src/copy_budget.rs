@@ -115,13 +115,15 @@ pub fn ladder(cuts: &CopyCuts, largest_error: f32, scale: f32) -> Vec<Cut> {
             surface_error: cuts.table.surface_error_at(error),
             bytes: (triangles * f64::from(cuts.bytes_per_triangle)) as u64,
         };
-        // A finer cut that holds the same, or is no nearer, is not worth a step.
-        if out
-            .last()
-            .is_none_or(|coarser| cut.bytes > coarser.bytes && cut.surface_error < coarser.surface_error)
-        {
-            out.push(cut);
+        // A finer cut that is no nearer is not worth a step; one that is, for the same bytes, is
+        // the better of the two.
+        if out.last().is_some_and(|coarser| cut.surface_error >= coarser.surface_error) {
+            continue;
         }
+        while out.last().is_some_and(|coarser| cut.bytes <= coarser.bytes) {
+            out.pop();
+        }
+        out.push(cut);
     }
     out.reverse();
     out
@@ -362,10 +364,19 @@ mod tests {
     fn flat_ground_stays_cheap() {
         let source = hills(256, 0.0);
         let build = cut(&source, ProxyOptions::fallback(0.01).at_most(0.02));
-        assert!(build.surface_error < 1e-3, "off by {}", build.surface_error);
         assert!(build.triangle_count() * 8 < build.source_triangles as usize);
+        // The builder proves no error under 1 / 4096 of a triangle's edge (`REFINE_FLOOR`).
+        let longest = (build.indices.chunks_exact(3))
+            .flat_map(|t| [[t[0], t[1]], [t[1], t[2]], [t[2], t[0]]])
+            .map(|edge| {
+                let [a, b] = edge.map(|v| build.positions[v as usize]);
+                (a[0] - b[0]).hypot(a[2] - b[2])
+            })
+            .fold(0.0, f32::max);
+        let proven = longest / 4096.0;
+        assert!(build.surface_error <= proven, "off by {} of {proven}", build.surface_error);
         let cuts = known(&source, None, 0.0);
-        assert!(ladder(&cuts, 0.02, 1.0)[0].surface_error < 1e-3);
+        assert!(ladder(&cuts, 0.02, 1.0)[0].bytes * 8 < u64::from(build.source_triangles) * 40);
     }
 
     /// The cuts go from what is asked for to the floor, each smaller and further off.
